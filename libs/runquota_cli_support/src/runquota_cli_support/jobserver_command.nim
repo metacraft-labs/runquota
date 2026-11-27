@@ -82,16 +82,29 @@
 ## command itself (http://www.cons.org/cracauer/sigint.html). With no daemon
 ## answering the command runs unchanged, with no jobserver.
 ##
-## A QUEUED REQUEST. When standard error is a terminal and the lease request
-## has queued for `QueueNoticeMillis`, the bridge says on one line that the
-## command is waiting for a lease, and on another when it is granted; a person
-## would otherwise see a command that hangs. Nothing is printed when standard
-## error is not a terminal or the grant is immediate.
+## A QUEUED REQUEST. When standard error is a terminal (a console on
+## Windows) and the lease request has queued for `QueueNoticeMillis`, the
+## bridge says on one line that the command is waiting for a lease, and on
+## another when it is granted; a person would otherwise see a command that
+## hangs. Nothing is printed when standard error is not a terminal or the
+## grant is immediate.
 import std/[monotimes, options, os, strutils, times]
 when defined(posix):
   import std/posix
 when defined(windows):
   import std/winlean
+
+  proc getConsoleMode(hConsoleHandle: Handle; lpMode: ptr uint32): WINBOOL {.
+    stdcall, dynlib: "kernel32", importc: "GetConsoleMode".}
+
+  proc stderrIsConsole(): bool =
+    ## Whether standard error is a console: the Windows form of
+    ## `isatty(STDERR_FILENO)`. `GetConsoleMode` succeeds only on a console
+    ## handle, whereas the C runtime's `_isatty` also answers yes for any
+    ## character device (`NUL` among them).
+    ## https://learn.microsoft.com/en-us/windows/console/getconsolemode
+    var mode: uint32
+    getConsoleMode(getStdHandle(STD_ERROR_HANDLE), addr mode) != 0
 
 import runquota_client
 import runquota_core
@@ -1272,13 +1285,14 @@ proc runJobserverVerb(args: seq[string];
     var lease: RunQuotaLease
     var resizable = false
     var pressure: SingleCommandPressure
+    let notice = newQueueNotice(stderrIsConsole())
     try:
       session = client.registerSession("runquota jobserver", clientVersion,
         options.project, options.entryPoint)
       pressure = startSingleCommandPressure()
       pressure.noteRequested()
       if not acquireBridgeLease(session, client, options, statsKey,
-          describeFailure, lease, resizable, error):
+          describeFailure, lease, resizable, error, notice):
         stderr.writeLine("runquota jobserver: " & error)
         return 1
       pressure.reportGranted(session)
@@ -1288,6 +1302,9 @@ proc runJobserverVerb(args: seq[string];
       return 1
 
     let slots = lease.slotsOf()
+    let granted = notice.grantedText(slots)
+    if granted.len > 0:
+      stderr.writeLine(granted)
     var sem: JobserverSemaphore
     try:
       sem = openJobserverSemaphore(tokensForSlots(slots))
