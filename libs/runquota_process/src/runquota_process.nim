@@ -2994,9 +2994,23 @@ when defined(posix):
   type
     GroupGuard* = object
       ## A helper process that ends a process group if THIS process dies
-      ## without ending it first (`startGroupGuard`).
+      ## without ending it first (`startGroupGuard`), and witnesses the
+      ## interrupts the whole group receives (`groupReceived`).
       pid*: Pid
       lifeline: cint ## the write end this process holds; -1 when none
+      witness: cint  ## the read end of the guard's interrupt reports; -1
+      sawInterrupt: bool
+      sawQuit: bool
+
+  var guardWitnessFd: cint = -1
+    ## In the guard process only: where it reports a SIGINT or SIGQUIT the
+    ## group received. Plain integer because a signal handler reads it.
+
+  proc guardWitness(sig: cint) {.noconv.} =
+    ## The guard's SIGINT and SIGQUIT handler: one byte to the launcher,
+    ## which `write` is async-signal-safe for.
+    var mark = if sig == SIGQUIT: 'Q' else: 'I'
+    discard posix.write(guardWitnessFd, addr mark, 1)
 
   proc guardSleepMillis(millis: int) =
     var request = Timespec(tv_sec: posix.Time(millis div 1000),
@@ -3005,8 +3019,9 @@ when defined(posix):
     discard nanosleep(request, remaining)
 
   proc startGroupGuard*(group: int; graceMillis: int): GroupGuard =
-    ## Starts a guard for process group `group`: a forked helper that waits
-    ## on a pipe whose only write end this process holds. The kernel closes
+    ## Starts a guard for process group `group`: a forked helper, a MEMBER
+    ## of that group, that waits on a pipe whose only write end this
+    ## process holds. The kernel closes
     ## that end however this process ends -- SIGKILL included -- so the
     ## guard reads end-of-file exactly when this process is gone, and then
     ## sends the group SIGTERM (with SIGCONT, so a stopped group acts on it)
@@ -3023,39 +3038,62 @@ when defined(posix):
     ## the process, and does not exist on macOS; the pipe works the same on
     ## every POSIX system and covers every process of the group.
     ##
-    ## THE GUARD IS IN A GROUP OF ITS OWN, so the group kill that ends this
-    ## process does not end it too, and it ignores the terminal's job
-    ## control and hang-up signals, which are this process's and the
-    ## command's business. It keeps no descriptor but the pipe: it would
-    ## otherwise hold this process's daemon connection and output streams
-    ## open past its death. Between fork and its exit it makes only system
+    ## THE GUARD IS IN THE COMMAND'S GROUP, never in this process's, so the
+    ## group kill that ends this process does not end it too. Being a
+    ## member also makes it a WITNESS: a signal sent to the whole group --
+    ## the terminal's ^C or ^\ when the group is in front of it -- reaches
+    ## the guard as well, and it reports each SIGINT and SIGQUIT on a
+    ## second pipe, while a signal the command sends only to itself does
+    ## not reach it (`groupReceived`). It ignores the terminal's job control
+    ## and hang-up signals and SIGTERM, which are the command's business,
+    ## and leaves the group before it ends it, so it can tell when the
+    ## group is empty. The caller must retire it (`standDown`) before it
+    ## waits for the group to empty itself. When it cannot join the group
+    ## (the group is already gone) it takes a group of its own and only
+    ## guards. It keeps no descriptor but the two pipes: it would otherwise
+    ## hold this process's daemon connection and output streams open past
+    ## its death. Between fork and its exit it makes only system
     ## calls (this process may be multi-threaded; see the descriptor
     ## hygiene notes above). Failing to start one is not fatal: the command
     ## runs as it did before guards existed. Returns a guard with pid 0 then.
     result.lifeline = -1
+    result.witness = -1
     if group <= 0:
       return
     var fds = [cint(-1), cint(-1)]
     if not createControlPipe(fds):
       return
+    var reports = [cint(-1), cint(-1)]
+    if not createControlPipe(reports):
+      discard posix.close(fds[0])
+      discard posix.close(fds[1])
+      return
     let pid = fork()
     if pid == 0:
-      discard setpgid(0, 0)
-      for sig in [SIGINT, SIGQUIT, SIGHUP, SIGTERM, SIGTSTP, SIGTTIN,
-          SIGTTOU, SIGPIPE]:
+      if setpgid(0, Pid(group)) != 0:
+        discard setpgid(0, 0)
+      for sig in [SIGHUP, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGPIPE]:
         signal(sig, SIG_IGN)
       discard posix.close(fds[1])
-      # The read end becomes stdin, everything from 3 up is closed, and the
-      # output streams go to /dev/null.
-      if dup2(fds[0], STDIN_FILENO) < 0:
+      discard posix.close(reports[0])
+      # The lifeline becomes stdin and the report pipe stdout (through
+      # descriptors above both, so neither dup2 can overwrite the other),
+      # everything from 3 up is closed, and stderr goes to /dev/null.
+      let lifelineHigh = fcntl(fds[0], F_DUPFD, cint(10))
+      let reportHigh = fcntl(reports[1], F_DUPFD, cint(10))
+      if lifelineHigh < 0 or reportHigh < 0 or
+          dup2(lifelineHigh, STDIN_FILENO) < 0 or
+          dup2(reportHigh, STDOUT_FILENO) < 0:
         childExit(1)
       closeInheritedChildFds()
       let devNull = posix.open(cstring("/dev/null"), O_WRONLY)
       if devNull >= 0:
-        discard dup2(devNull, STDOUT_FILENO)
         discard dup2(devNull, STDERR_FILENO)
         if devNull > STDERR_FILENO:
           discard posix.close(devNull)
+      guardWitnessFd = STDOUT_FILENO
+      signal(SIGINT, guardWitness)
+      signal(SIGQUIT, guardWitness)
       var token: char
       while true:
         let got = posix.read(STDIN_FILENO, addr token, 1)
@@ -3064,6 +3102,8 @@ when defined(posix):
         if got < 0 and errno == EINTR:
           continue
         childExit(0) # stood down (or an error: never act on a doubt)
+      # Out of the group first, so the waiting below sees it empty.
+      discard setpgid(0, 0)
       if kill(Pid(-group), SIGTERM) == 0:
         discard kill(Pid(-group), SIGCONT)
         var waited = 0
@@ -3073,11 +3113,43 @@ when defined(posix):
         discard kill(Pid(-group), SIGKILL)
       childExit(0)
     discard posix.close(fds[0])
+    discard posix.close(reports[1])
     if pid < 0:
       discard posix.close(fds[1])
+      discard posix.close(reports[0])
       return
+    # Joined from this side as well, so the guard is in the group before
+    # anything can signal it (whichever `setpgid` runs first wins; the
+    # other is harmless).
+    discard setpgid(pid, Pid(group))
+    setNonblock(int(reports[0]))
     result.pid = pid
     result.lifeline = fds[1]
+    result.witness = reports[0]
+
+  proc groupReceived*(guard: var GroupGuard; sig: cint;
+                      waitMillis = 0): bool =
+    ## Whether the guarded group as a whole received `sig` (SIGINT or
+    ## SIGQUIT) since the guard started, as its witness reported it. With
+    ## `waitMillis`, a report not in yet is waited for that long: a signal
+    ## sent to a group reaches its members at once, but the guard's report
+    ## may be read before the guard has run.
+    if guard.witness >= 0:
+      let deadline = getMonoTime() + initDuration(milliseconds = waitMillis)
+      while true:
+        var marks: array[16, char]
+        let got = posix.read(guard.witness, addr marks[0], marks.len)
+        for i in 0 ..< max(0, got):
+          if marks[i] == 'I': guard.sawInterrupt = true
+          elif marks[i] == 'Q': guard.sawQuit = true
+        let seen = (sig == SIGINT and guard.sawInterrupt) or
+          (sig == SIGQUIT and guard.sawQuit)
+        if seen or getMonoTime() >= deadline:
+          break
+        var pfd = TPollfd(fd: guard.witness, events: POLLIN)
+        discard poll(addr pfd, 1, 10)
+    (sig == SIGINT and guard.sawInterrupt) or
+      (sig == SIGQUIT and guard.sawQuit)
 
   proc standDown*(guard: var GroupGuard) =
     ## Retires the guard without it acting: it is killed and reaped BEFORE
@@ -3092,6 +3164,9 @@ when defined(posix):
     if guard.lifeline >= 0:
       discard posix.close(guard.lifeline)
       guard.lifeline = -1
+    if guard.witness >= 0:
+      discard posix.close(guard.witness)
+      guard.witness = -1
 
 proc waitForCompletion*(child: var LaunchedProcess; timeout = -1): ProcessCompletion =
   when defined(posix):

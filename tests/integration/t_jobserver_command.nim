@@ -756,6 +756,9 @@ when defined(posix):
       check shell.expect("rqjs$ ", 15)
       # The job still exists, so its lease is still held.
       check daemon.runningLeases().len == 1
+      # And it is really stopped: its 3 s of sleep would be over by now.
+      shell.pump(4000)
+      check "FIN42" notin shell.output
       if stopped:
         shell.send("fg\n")
         check shell.expect("FIN42", 60)
@@ -764,6 +767,79 @@ when defined(posix):
         check shell.expect("RC=0", 15)
         check daemon.noLeases()
       checkpoint shell.output
+
+    test "job_control_stop_and_background: ^Z then bg lets the job " &
+        "finish in the background, and the shell reports it Done":
+      var daemon = startDaemon("rqjsb", 4000)
+      defer: daemon.stop()
+      defer: daemon.endLeaseGroups()
+      var shell = spawnSession(@[bash, "--norc", "--noprofile", "-i"],
+        daemon.terminalEnv(), terminal = true)
+      defer: shell.finish()
+      check shell.expect("rqjs$ ", 30)
+      shell.send(quoteShell(cliPath()) & " jobserver --width 2 -- sh -c " &
+        "'echo STA$((1+1)); sleep 3; echo FIN$((40+2))'\n")
+      check shell.expect("STA2", 60)
+      sleep(300)
+      shell.send("\x1a")
+      check shell.expect("Stopped", 15)
+      check shell.expect("rqjs$ ", 15)
+      shell.send("bg\n")
+      check shell.expect("FIN42", 60)
+      # bash reports a finished background job before its next prompt.
+      let until = getMonoTime() + initDuration(seconds = 30)
+      var done = false
+      while not done and getMonoTime() < until:
+        shell.send("\n")
+        done = shell.expect("Done", 1)
+      check done
+      check daemon.noLeases()
+      checkpoint shell.output
+
+    test "foreign_stop_is_left_to_its_sender: with no terminal, a " &
+        "SIGSTOP or SIGTSTP of the command and a SIGCONT leave the bridge " &
+        "running, and it exits with the command's status":
+      # Someone pausing a build, or a supervisor throttling it, stops the
+      # command and continues it later. That is not job control: the
+      # bridge must not stop itself (nothing would continue it) nor send a
+      # stop to the group of whoever started it.
+      var daemon = startDaemon("rqjsf", 4000)
+      defer: daemon.stop()
+      defer: daemon.endLeaseGroups()
+      var bridge = spawnSession(@[cliPath(), "jobserver", "--", "sh", "-c",
+        "sleep 2; exit 7"], daemon.env, terminal = false,
+        logPath = daemon.root / "bridge.log")
+      defer: bridge.finish()
+      let child = daemon.awaitRunningLease()
+      prerequisite child > 0, "the bridge's lease never reported a child"
+      for stopSignal in [SIGSTOP, SIGTSTP]:
+        # The command the bridge THIS test started launched.
+        check kill(Pid(child), stopSignal) == 0
+        sleep(500)
+        check kill(Pid(child), SIGCONT) == 0
+      check bridge.awaitExit(30)
+      checkpoint readFile(daemon.root / "bridge.log")
+      check WIFEXITED(bridge.status) and WEXITSTATUS(bridge.status) == 7
+      check daemon.noLeases()
+
+    test "self_interrupt_does_not_interrupt_the_caller: a command that " &
+        "sends SIGINT to itself ends the bridge by SIGINT, not the " &
+        "script that ran it":
+      # Only the terminal's interrupt reaches the caller's group; a
+      # command's own `kill -INT $$` never did, with or without a bridge.
+      var daemon = startDaemon("rqjsv", 4000)
+      defer: daemon.stop()
+      defer: daemon.endLeaseGroups()
+      var shell = spawnSession(@[bash, "--norc", "--noprofile", "-c",
+        quoteShell(cliPath()) & " jobserver -- sh -c " &
+        "'sleep 0.3; kill -INT $$'; echo NEXT-RAN rc=$?"],
+        daemon.terminalEnv(), terminal = true)
+      defer: shell.finish()
+      check shell.awaitExit(60)
+      checkpoint shell.output
+      check "NEXT-RAN rc=130" in shell.output
+      check WIFEXITED(shell.status) and WEXITSTATUS(shell.status) == 0
+      check daemon.noLeases()
 
     test "group_kill_ends_the_command: SIGKILL to the bridge's process " &
         "group, as `timeout -s KILL` sends it, leaves nothing of the " &
