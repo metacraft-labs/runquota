@@ -57,10 +57,36 @@
 ## signalled; while a narrowing is owed the bridge waits on the FIFO, so it
 ## is a reader of each returned token like the tool's own.
 ##
+## JOB CONTROL. The command runs in a process group of its own, with the
+## terminal handed to it, so the bridge stands between a job-control shell
+## and the command the way a shell stands between its own parent and a job:
+## when the command's group stops (^Z, or a read from the terminal in the
+## background) the bridge takes the terminal back and stops itself with the
+## same signal, so the shell sees a stopped job and gets its prompt back; when
+## the bridge is continued (`fg`, `bg`) it hands the terminal back if it is
+## in front, and continues the command's group. The lease stays held while
+## the job is stopped: the job still exists.
+##
+## A KILLED BRIDGE. Supervisors (`timeout(1)`, IDE build runners, test
+## harnesses) end work by killing the process group they started, which holds
+## the bridge but not its command. A guard process (`startGroupGuard`) ends
+## the command's group when the bridge dies without having ended it itself.
+##
 ## EXIT STATUS: as `runquota run` -- the command's status, 128 + N for a
 ## command killed by signal N, 2 for bad arguments, 1 when no lease could be
-## had, 127 when the command could not be started. With no daemon answering
-## the command runs unchanged, with no jobserver.
+## had, 127 when the command could not be started. A command that died by
+## SIGINT, SIGTERM, SIGHUP or SIGQUIT is mirrored by the bridge dying by the
+## same signal once the lease is released -- an interrupt from the keyboard
+## by sending it to the bridge's own process group, where the terminal would
+## have sent it -- so a calling shell script stops as it would have for the
+## command itself (http://www.cons.org/cracauer/sigint.html). With no daemon
+## answering the command runs unchanged, with no jobserver.
+##
+## A QUEUED REQUEST. When standard error is a terminal and the lease request
+## has queued for `QueueNoticeMillis`, the bridge says on one line that the
+## command is waiting for a lease, and on another when it is granted; a person
+## would otherwise see a command that hangs. Nothing is printed when standard
+## error is not a terminal or the grant is immediate.
 import std/[monotimes, options, os, strutils, times]
 when defined(posix):
   import std/posix
@@ -101,6 +127,12 @@ const
   OwedPollMillis = 5
     ## How long one wait on the FIFO lasts while a narrowing is owed, between
     ## checks on the command.
+  QueueNoticeMillis* = 1000
+    ## How long a request queues before a bridge on a terminal says it is
+    ## waiting. Shorter waits are a normal admission and say nothing.
+  SupervisePollMillis = 10
+    ## How often a bridge whose lease does not resize checks its command for
+    ## an exit or a stop.
     ## How long what is left of the command's process group gets between
     ## SIGTERM and SIGKILL once the command itself has exited.
 
@@ -550,15 +582,69 @@ when defined(posix):
     signal(SIGTERM, forwardToGroup)
     signal(SIGHUP, forwardToGroup)
     signal(SIGINT, forwardToGroup)
+    signal(SIGQUIT, forwardToGroup)
 
   proc removeGroupForwarding() =
     ## Once the group is gone there is nothing to forward to, and a handler
-    ## left in place would make the bridge itself deaf to SIGINT, SIGTERM
-    ## and SIGHUP while it finishes and releases the lease.
+    ## left in place would make the bridge itself deaf to SIGINT, SIGTERM,
+    ## SIGHUP and SIGQUIT while it finishes and releases the lease.
     forwardGroup = 0
     signal(SIGTERM, SIG_DFL)
     signal(SIGHUP, SIG_DFL)
     signal(SIGINT, SIG_DFL)
+    signal(SIGQUIT, SIG_DFL)
+
+type
+  MirroredDeath* = object
+    ## How the bridge ends after its command died by a signal it mirrors.
+    signal*: cint  ## 0: it does not; it exits with its status
+    toGroup*: bool ## the signal goes to the bridge's whole process group
+
+when defined(posix):
+  proc mirroredDeath*(completion: ProcessCompletion;
+                      heldTerminal: bool): MirroredDeath =
+    ## The signal the bridge dies by after its command did: the interrupt
+    ## and termination signals, whose death a caller acts on. Any other
+    ## signal is reported as the status 128 + N, as before.
+    ##
+    ## A KEYBOARD SIGNAL GOES TO THE BRIDGE'S GROUP when the command held the
+    ## terminal. The bridge handed the terminal over only because its own
+    ## group was in front of it, so without the hand-over the terminal would
+    ## have sent ^C (SIGINT) or ^\ (SIGQUIT) to that whole group: the bridge
+    ## and, when it runs inside a script or a make, the shell or make that
+    ## started it. Such a caller ends on an interrupt only when it received
+    ## the signal itself AND its child died by it (bash's "wait and
+    ## cooperative exit", http://www.cons.org/cracauer/sigint.html), so the
+    ## bridge's own death alone would let `cmd; next` run `next`.
+    if completion.signaled and cint(completion.signal) in
+        [SIGINT, SIGTERM, SIGHUP, SIGQUIT]:
+      result.signal = cint(completion.signal)
+      result.toGroup = heldTerminal and result.signal in [SIGINT, SIGQUIT]
+
+  var RlimitCore {.importc: "RLIMIT_CORE", header: "<sys/resource.h>".}: cint
+    ## Not exported by `std/posix`.
+
+  proc dieBySignal(death: MirroredDeath) =
+    ## Ends this process by `death.signal` with its default action, so
+    ## whoever waits for it sees death by that signal rather than an exit
+    ## status; with `toGroup`, by sending it to this process's whole group
+    ## (`mirroredDeath`). SIGQUIT's default action dumps core; the bridge's
+    ## core is of no use to anyone, so the limit is lowered first. Returns
+    ## only if the signal did not end the process.
+    let sig = death.signal
+    stdout.flushFile()
+    stderr.flushFile()
+    if sig == SIGQUIT:
+      var limit: RLimit
+      if getrlimit(RlimitCore, limit) == 0:
+        limit.rlim_cur = 0
+        discard setrlimit(RlimitCore, limit)
+    signal(sig, SIG_DFL)
+    var mask, previous: Sigset
+    discard sigemptyset(mask)
+    discard sigaddset(mask, sig)
+    discard sigprocmask(SIG_UNBLOCK, mask, previous)
+    discard kill(if death.toGroup: Pid(0) else: getpid(), sig)
 
   proc swapDisposition(sig: cint; handler: proc (s: cint) {.noconv.}): proc (s: cint) {.noconv.} {.
     importc: "signal", header: "<signal.h>".}
@@ -586,6 +672,45 @@ when defined(posix):
     let previous = swapDisposition(SIGTTOU, SIG_IGN)
     discard tcsetpgrp(STDIN_FILENO, getpgrp())
     discard swapDisposition(SIGTTOU, previous)
+
+  proc followStop(child: var LaunchedProcess; group: Pid; handed: var bool) =
+    ## Passes a stop of the command on to whoever waits for the bridge, as
+    ## a shell does for a job, and continues the command when the bridge is
+    ## continued. Without this a ^Z stops only the command's group, which
+    ## owns the terminal: the bridge goes on waiting, the shell above it
+    ## never learns of a stopped job, and nothing can be typed to recover.
+    ##
+    ## The terminal comes back to the bridge's group first, where the shell
+    ## left it. The bridge then stops itself by the command's signal: a
+    ## terminal stop (SIGTSTP, SIGTTIN, SIGTTOU) goes to the bridge's whole
+    ## group, as the terminal would have sent it had the bridge not handed
+    ## the terminal on; SIGSTOP, an explicit stop of the command, stops only
+    ## the bridge. The `kill` returns once the bridge is continued -- or at
+    ## once when the kernel discards a terminal stop for an orphaned group,
+    ## whose processes nothing could continue -- and the command's group is
+    ## then continued, with the terminal if the bridge is in front of it
+    ## (`fg`) and without it otherwise (`bg`).
+    ## The lease is held throughout: the job still exists.
+    let stopSignal = child.takeStopSignal()
+    if stopSignal == 0:
+      return
+    if handed:
+      takeTerminalBack()
+      handed = false
+    if stopSignal == SIGSTOP:
+      discard kill(getpid(), SIGSTOP)
+    else:
+      discard kill(Pid(0), stopSignal)
+    handed = handTerminalTo(group)
+    if not handed:
+      discard kill(Pid(-group), SIGCONT)
+
+  proc superviseCommand(child: var LaunchedProcess; group: Pid;
+                        handed: var bool) =
+    ## Waits for a command whose lease does not resize, following its stops.
+    while not child.pollCompletion():
+      followStop(child, group, handed)
+      sleep(SupervisePollMillis)
 
   proc groupAlive(group: Pid): bool =
     kill(Pid(-group), 0) == 0
@@ -651,6 +776,41 @@ proc runUnbridged(command: seq[string]): int =
       error.msg)
     127
 
+type
+  QueueNotice* = ref object
+    ## The waiting notice of one bridge's lease request: what it said, and
+    ## when. Nil where nothing is to be said (standard error is not a
+    ## terminal).
+    said*: bool
+    queuedMillis*: int64
+
+proc newQueueNotice*(stderrIsTerminal: bool): QueueNotice =
+  if stderrIsTerminal: QueueNotice() else: nil
+
+proc hookFor(notice: QueueNotice; what: string): QueuedWaitHook =
+  ## The client library's queue hook for one request: one line once it has
+  ## queued `QueueNoticeMillis`, naming what was asked for. Nil (no hook)
+  ## for a nil notice.
+  if notice.isNil:
+    return nil
+  result = proc (queuedMillis: int64) =
+    notice.queuedMillis = queuedMillis
+    if not notice.said and queuedMillis >= QueueNoticeMillis:
+      notice.said = true
+      stderr.writeLine("runquota jobserver: waiting for " & what & " ...")
+      stderr.flushFile()
+
+proc grantedText*(notice: QueueNotice; slots: int): string =
+  ## The line said at the grant after a waiting line, or "".
+  if notice.isNil or not notice.said:
+    return ""
+  "runquota jobserver: lease granted after " &
+    formatFloat(float(notice.queuedMillis) / 1000.0, ffDecimal, 1) &
+    " s (width " & $slots & ")"
+
+proc widthText(minWidth, preferred: int): string =
+  if minWidth == preferred: $minWidth else: $minWidth & ".." & $preferred
+
 proc hostMemoryFor(options: JobserverOptions; slots: int): uint64 =
   if options.memoryGiven: options.memoryBytes
   else: DefaultMemoryPerSlot * uint64(slots)
@@ -661,7 +821,8 @@ proc acquireBridgeLease(session: var RunQuotaSession;
                         describeFailure: proc(message: string;
                           last: Diagnostic): string;
                         lease: var RunQuotaLease; resizable: var bool;
-                        error: var string): bool =
+                        error: var string;
+                        notice: QueueNotice = nil): bool =
   ## A sub-lease of the inherited parent when there is a usable one, else a
   ## host lease: one resizable request for the range when the daemon
   ## negotiates widths, otherwise negotiated down the same ladder as
@@ -676,7 +837,10 @@ proc acquireBridgeLease(session: var RunQuotaSession;
         milliCpu(uint32(options.minWidth) * 1000'u32),
         milliCpu(uint32(preferred) * 1000'u32),
         # Inside the parent's reservation unless the caller says otherwise.
-        bytes(if options.memoryGiven: options.memoryBytes else: 0'u64))
+        bytes(if options.memoryGiven: options.memoryBytes else: 0'u64),
+        whileQueued = notice.hookFor("a sub-lease of lease " &
+          $parent.get().value & " (width " & widthText(options.minWidth,
+          preferred) & ")"))
       if options.verbose:
         stderr.writeLine("runquota jobserver: sub-lease " & $lease.id.value &
           " of parent lease " & $parent.get().value)
@@ -706,7 +870,10 @@ proc acquireBridgeLease(session: var RunQuotaSession;
         milliCpu(uint32(preferred) * 1000'u32), resizable = true)
     request.commandStatsId = statsKey
     try:
-      lease = session.requestLeaseWaiting(request)
+      lease = session.requestLeaseWaiting(request,
+        whileQueued = notice.hookFor("a lease (width " &
+          widthText(options.minWidth, preferred) & ", memory " &
+          formatBinaryBytes(options.hostMemoryFor(preferred)) & ")"))
       resizable = true
       return true
     except RunQuotaClientError as refusal:
@@ -719,7 +886,9 @@ proc acquireBridgeLease(session: var RunQuotaSession;
       bytes(options.hostMemoryFor(width)))
     request.commandStatsId = statsKey
     try:
-      lease = session.requestLeaseWaiting(request)
+      lease = session.requestLeaseWaiting(request,
+        whileQueued = notice.hookFor("a lease (width " & $width &
+          ", memory " & formatBinaryBytes(options.hostMemoryFor(width)) & ")"))
       return true
     except RunQuotaClientError as refusal:
       lastError = describeFailure(refusal.msg, client.lastDiagnostic)
@@ -729,7 +898,7 @@ proc acquireBridgeLease(session: var RunQuotaSession;
 when defined(posix):
   proc followLeaseWidth(child: var LaunchedProcess; lease: var RunQuotaLease;
                         fifo: var JobserverFifo; grantedSlots: int;
-                        verbose: bool) =
+                        verbose: bool; group: Pid; handed: var bool) =
     ## While the command runs, keep the tokens in circulation equal to the
     ## lease's target: report the width held (`LeaseResized`) every
     ## `ResizePollMillis` and whenever it changes, and follow each answer.
@@ -741,6 +910,9 @@ when defined(posix):
     var nextReport = getMonoTime()
     var daemonLost = false
     while not child.pollCompletion():
+      # A stopped command returns no tokens and the width it holds stays
+      # reported: the job, and its lease, still exist.
+      followStop(child, group, handed)
       let held = fifo.served + 1
       if held < target:
         discard fifo.issueTokens(target - held)
@@ -807,11 +979,14 @@ when defined(windows):
       if sem.served + 1 <= target:
         sleep(OwedPollMillis * 4)
 
-proc runJobserver*(args: seq[string];
-                   describeFailure: proc(message: string;
-                     last: Diagnostic): string;
-                   clientVersion: string): int =
-  ## The `jobserver` verb.
+proc runJobserverVerb(args: seq[string];
+                      describeFailure: proc(message: string;
+                        last: Diagnostic): string;
+                      clientVersion: string;
+                      death: var MirroredDeath): int =
+  ## The `jobserver` verb, but for the death by a mirrored signal, which
+  ## `runJobserver` carries out once everything here (the jobserver, the
+  ## daemon connection) is closed. Sets `death` to it, or leaves it empty.
   var options: JobserverOptions
   var error = ""
   if not parseJobserverArgs(args, options, error):
@@ -857,6 +1032,7 @@ proc runJobserver*(args: seq[string];
     var lease: RunQuotaLease
     var resizable = false
     var pressure: SingleCommandPressure
+    let notice = newQueueNotice(isatty(STDERR_FILENO) != 0)
     try:
       session = client.registerSession("runquota jobserver", clientVersion,
         options.project, options.entryPoint)
@@ -865,7 +1041,7 @@ proc runJobserver*(args: seq[string];
       pressure = startSingleCommandPressure()
       pressure.noteRequested()
       if not acquireBridgeLease(session, client, options, statsKey,
-          describeFailure, lease, resizable, error):
+          describeFailure, lease, resizable, error, notice):
         stderr.writeLine("runquota jobserver: " & error)
         return 1
       pressure.reportGranted(session)
@@ -875,6 +1051,9 @@ proc runJobserver*(args: seq[string];
       return 1
 
     let slots = lease.slotsOf()
+    let granted = notice.grantedText(slots)
+    if granted.len > 0:
+      stderr.writeLine(granted)
     var fifo: JobserverFifo
     try:
       fifo = openJobserverFifo(tokensForSlots(slots))
@@ -899,6 +1078,8 @@ proc runJobserver*(args: seq[string];
 
     var code = 0
     var ran = false
+    var guard: GroupGuard
+    defer: guard.standDown()
     try:
       lease.markStarting()
       var spec = commandSpec(command, env = env, stdio = inheritStdio,
@@ -936,17 +1117,26 @@ proc runJobserver*(args: seq[string];
       if capNote.len > 0:
         stderr.writeLine("runquota jobserver: " & capNote)
       let group = Pid(child.processGroupId)
+      # Before anything that can block: from here a kill of the bridge
+      # ends the command's group too.
+      guard = startGroupGuard(int(group), LeftoverGraceMillis)
       forwardGroup = cint(group)
       installGroupForwarding()
-      let handed = handTerminalTo(group)
+      var handed = handTerminalTo(group)
       lease.markRunning(childProcessId = child.info.processId,
         processGroupId = child.info.processGroupId)
       if resizable:
-        followLeaseWidth(child, lease, fifo, slots, options.verbose)
+        followLeaseWidth(child, lease, fifo, slots, options.verbose, group,
+          handed)
+      else:
+        superviseCommand(child, group, handed)
       let completion = child.waitForCompletion()
+      let heldTerminal = handed
       if handed:
         takeTerminalBack()
       let leftovers = endLeftovers(group)
+      # The group is ended: the guard has nothing left to do.
+      guard.standDown()
       removeGroupForwarding()
       child.close()
       let returned = fifo.drainTokens()
@@ -970,6 +1160,7 @@ proc runJobserver*(args: seq[string];
         memoryCap = capBlock)
       code = exitCodeOf(completion)
       ran = true
+      death = mirroredDeath(completion, heldTerminal)
       lease.release()
       pressure.reportEnded(session)
       session.closeSession()
@@ -981,6 +1172,7 @@ proc runJobserver*(args: seq[string];
       if not ran: code = 1
     code
   elif defined(windows):
+    discard death
     if joinsInheritedBridgeWindows(getEnv("MAKEFLAGS"),
         getEnv(JobserverSemaphoreEnvVar)):
       if options.verbose:
@@ -1130,3 +1322,17 @@ proc runJobserver*(args: seq[string];
     stderr.writeLine("runquota jobserver: not available on this platform " &
       "yet (the named-semaphore jobserver has not shipped)")
     return 2
+
+proc runJobserver*(args: seq[string];
+                   describeFailure: proc(message: string;
+                     last: Diagnostic): string;
+                   clientVersion: string): int =
+  ## The `jobserver` verb. On POSIX, a command that died by SIGINT, SIGTERM,
+  ## SIGHUP or SIGQUIT is mirrored here, after the lease is released and
+  ## everything the verb opened is closed: the bridge dies by the same
+  ## signal. Returns its exit status otherwise.
+  var death: MirroredDeath
+  result = runJobserverVerb(args, describeFailure, clientVersion, death)
+  when defined(posix):
+    if death.signal != 0:
+      dieBySignal(death)

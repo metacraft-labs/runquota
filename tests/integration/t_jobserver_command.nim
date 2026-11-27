@@ -538,5 +538,340 @@ when defined(posix):
       check runq(daemon.env, ["jobserver", "--bogus", "--", "true"]).code == 2
       check runq(daemon.env, ["jobserver"]).code == 2
       check daemon.noLeases()
+
+  # -------------------------------------------------------------------
+  # Job control, a killed bridge, and the queue wait
+  # -------------------------------------------------------------------
+  #
+  # A REAL TERMINAL, NOT A STAND-IN. Stop, continue and interrupt are what a
+  # terminal driver and a job-control shell do to process groups, so these
+  # cases run a real `bash` on a real pseudo-terminal (`posix_openpt`), make
+  # it the session leader with the terminal as its controlling terminal, and
+  # type ^Z and ^C into the master side as a user would. Nothing is mocked.
+  #
+  # ONLY OUR OWN PROCESSES ARE SIGNALLED: the shell or bridge each case
+  # forked, the bridge's own group in the group-kill case (it is the group
+  # this test created for it), and, in the clean-up after a failure, the
+  # process group of a command a bridge started by this test launched, by
+  # the pid the daemon reports for its lease.
+
+  proc posixOpenpt(flags: cint): cint {.importc: "posix_openpt",
+    header: "<stdlib.h>".}
+  proc grantpt(fd: cint): cint {.importc, header: "<stdlib.h>".}
+  proc unlockpt(fd: cint): cint {.importc, header: "<stdlib.h>".}
+  proc ptsname(fd: cint): cstring {.importc, header: "<stdlib.h>".}
+  proc ioctlInt(fd: cint; request: culong; arg: cint): cint {.
+    importc: "ioctl", header: "<sys/ioctl.h>", varargs.}
+  var TIOCSCTTY {.importc, header: "<sys/ioctl.h>".}: culong
+  proc childExit(status: cint) {.importc: "_exit", header: "<unistd.h>",
+    noreturn.}
+
+  type Spawned = object
+    pid: Pid
+    master: cint   ## the terminal's master side, or -1
+    output: string ## everything read from the master so far
+    cursor: int    ## where the next `expect` starts looking
+    status: cint
+    reaped: bool
+
+  proc envList(env: StringTableRef): seq[string] =
+    for key, value in env: result.add key & "=" & value
+
+  proc spawnSession(argv: seq[string]; env: StringTableRef;
+                    terminal: bool; logPath = ""): Spawned =
+    ## Forks `argv` as the leader of a NEW process group: with `terminal`,
+    ## of a new session whose controlling terminal is a fresh pty (stdin,
+    ## stdout and stderr all on it); without, of a group of its own with
+    ## stdin on /dev/null and its output in `logPath`. Everything the child
+    ## needs is built before the fork; after it the child only makes system
+    ## calls.
+    result.master = -1
+    var slaveName = ""
+    if terminal:
+      result.master = posixOpenpt(O_RDWR or O_NOCTTY)
+      prerequisite result.master >= 0, "posix_openpt failed"
+      prerequisite grantpt(result.master) == 0 and
+        unlockpt(result.master) == 0, "cannot unlock the pty"
+      slaveName = $ptsname(result.master)
+      discard fcntl(result.master, F_SETFD, FD_CLOEXEC)
+      discard fcntl(result.master, F_SETFL,
+        fcntl(result.master, F_GETFL) or O_NONBLOCK)
+    let program = if argv[0].isAbsolute: argv[0] else: findExe(argv[0])
+    prerequisite program.len > 0, argv[0] & " is not on PATH"
+    let argvC = allocCStringArray(argv)
+    let envC = allocCStringArray(envList(env))
+    defer:
+      deallocCStringArray(argvC)
+      deallocCStringArray(envC)
+    let slaveC = slaveName.cstring
+    let logC = logPath.cstring
+    let master = result.master
+    let pid = fork()
+    if pid == 0:
+      if terminal:
+        discard setsid()
+        let slave = posix.open(slaveC, O_RDWR)
+        if slave < 0: childExit(126)
+        discard ioctlInt(slave, TIOCSCTTY, 0)
+        discard dup2(slave, 0)
+        discard dup2(slave, 1)
+        discard dup2(slave, 2)
+        if slave > 2: discard posix.close(slave)
+        discard posix.close(master)
+      else:
+        discard setpgid(0, 0)
+        let null = posix.open("/dev/null", O_RDONLY)
+        discard dup2(null, 0)
+        let log = posix.open(logC, O_WRONLY or O_CREAT or O_TRUNC,
+          Mode(0o600))
+        discard dup2(log, 1)
+        discard dup2(log, 2)
+      discard execve(program.cstring, argvC, envC)
+      childExit(127)
+    prerequisite pid > 0, "fork failed"
+    result.pid = pid
+
+  proc pump(session: var Spawned; millis: int) =
+    ## Reads whatever the terminal has for up to `millis`.
+    if session.master < 0:
+      sleep(millis)
+      return
+    var pfd = TPollfd(fd: session.master, events: POLLIN)
+    if poll(addr pfd, 1, cint(millis)) <= 0:
+      return
+    var buffer: array[4096, char]
+    while true:
+      let got = posix.read(session.master, addr buffer[0], buffer.len)
+      if got <= 0: break
+      for i in 0 ..< got: session.output.add buffer[i]
+
+  proc expect(session: var Spawned; needle: string; seconds: int): bool =
+    ## Whether `needle` appears in the terminal output after the cursor
+    ## within `seconds`; moves the cursor past it.
+    let deadline = getMonoTime() + initDuration(seconds = seconds)
+    while true:
+      let at = session.output.find(needle, session.cursor)
+      if at >= 0:
+        session.cursor = at + needle.len
+        return true
+      if getMonoTime() >= deadline: return false
+      session.pump(50)
+
+  proc send(session: Spawned; text: string) =
+    discard posix.write(session.master, text.cstring, text.len)
+
+  proc awaitExit(session: var Spawned; seconds: int): bool =
+    ## Whether the forked process exited within `seconds` (its status in
+    ## `status`), reading the terminal meanwhile so it never blocks on it.
+    let deadline = getMonoTime() + initDuration(seconds = seconds)
+    while not session.reaped:
+      var status: cint
+      let waited = waitpid(session.pid, status, WNOHANG)
+      if waited == session.pid:
+        session.status = status
+        session.reaped = true
+      elif getMonoTime() >= deadline:
+        return false
+      else:
+        session.pump(50)
+    session.pump(50)
+    true
+
+  proc finish(session: var Spawned) =
+    ## Ends the forked process if it is still there, and closes the pty.
+    if not session.reaped and session.pid > 0:
+      discard kill(session.pid, SIGKILL)
+      var status: cint
+      discard waitpid(session.pid, status, 0)
+      session.reaped = true
+    if session.master >= 0:
+      discard posix.close(session.master)
+      session.master = -1
+
+  proc runningLeases(daemon: Daemon): seq[JsonNode] =
+    let leases = parseJson(runq(daemon.env, ["leases", "--json"]).output)
+    for lease in leases["leases"]:
+      if lease["state"].getStr() == "running":
+        result.add lease
+
+  proc awaitRunningLease(daemon: Daemon; seconds = 60): int =
+    ## The pid of the command a running lease reports, once there is one.
+    let deadline = getMonoTime() + initDuration(seconds = seconds)
+    while getMonoTime() < deadline:
+      for lease in daemon.runningLeases():
+        let child = lease{"child_process_id"}.getInt()
+        if child > 0: return child
+      sleep(50)
+
+  proc endLeaseGroups(daemon: Daemon) =
+    ## Clean-up after a failure only: SIGKILL to the process group of every
+    ## command a bridge this test started still runs (the bridge put each
+    ## in a group of its own, whose id is the command's pid).
+    try:
+      for lease in daemon.runningLeases():
+        let child = lease{"child_process_id"}.getInt()
+        if child > 0: discard kill(Pid(-child), SIGKILL)
+    except CatchableError:
+      discard
+
+  proc processGone(pid: int): bool =
+    ## Gone or a zombie: a reaped-later zombie runs nothing.
+    if kill(Pid(pid), 0) != 0: return true
+    when defined(linux):
+      try:
+        let stat = readFile("/proc/" & $pid & "/stat")
+        let state = stat[stat.rfind(')') + 2]
+        return state == 'Z'
+      except IOError, OSError:
+        return true
+    else:
+      false
+
+  proc terminalEnv(daemon: Daemon): StringTableRef =
+    daemon.env.withVars({"TERM": "dumb", "PS1": "rqjs$ ",
+      "HISTFILE": "/dev/null"})
+
+  suite "runquota jobserver: job control and supervision":
+    let bash = requireTool("bash")
+
+    test "job_control_stop_and_continue: ^Z gives the shell a stopped job " &
+        "and its prompt, fg finishes the command, the lease is held " &
+        "throughout":
+      var daemon = startDaemon("rqjsz", 4000)
+      defer: daemon.stop()
+      defer: daemon.endLeaseGroups()
+      var shell = spawnSession(@[bash, "--norc", "--noprofile", "-i"],
+        daemon.terminalEnv(), terminal = true)
+      defer: shell.finish()
+      check shell.expect("rqjs$ ", 30)
+      # The markers are computed so the terminal's echo of the typed line
+      # cannot match them.
+      shell.send(quoteShell(cliPath()) & " jobserver --width 2 -- sh -c " &
+        "'echo STA$((1+1)); sleep 3; echo FIN$((40+2))'\n")
+      check shell.expect("STA2", 60)
+      sleep(300)
+      shell.send("\x1a")
+      let stopped = shell.expect("Stopped", 15)
+      check stopped
+      check shell.expect("rqjs$ ", 15)
+      # The job still exists, so its lease is still held.
+      check daemon.runningLeases().len == 1
+      if stopped:
+        shell.send("fg\n")
+        check shell.expect("FIN42", 60)
+        check shell.expect("rqjs$ ", 15)
+        shell.send("echo RC=$((0+$?))\n")
+        check shell.expect("RC=0", 15)
+        check daemon.noLeases()
+      checkpoint shell.output
+
+    test "group_kill_ends_the_command: SIGKILL to the bridge's process " &
+        "group, as `timeout -s KILL` sends it, leaves nothing of the " &
+        "command running":
+      var daemon = startDaemon("rqjsg", 4000)
+      defer: daemon.stop()
+      defer: daemon.endLeaseGroups()
+      let pids = daemon.root / "pids"
+      # The command's root and a process it started, both in the command's
+      # group and neither in the bridge's.
+      var bridge = spawnSession(@[cliPath(), "jobserver", "--", "sh", "-c",
+        "sleep 300 & echo $! > '" & pids & "'; echo $$ >> '" & pids &
+        "'; wait"], daemon.env, terminal = false,
+        logPath = daemon.root / "bridge.log")
+      defer: bridge.finish()
+      let child = daemon.awaitRunningLease()
+      prerequisite child > 0, "the bridge's lease never reported a child"
+      let until = getMonoTime() + initDuration(seconds = 30)
+      while getMonoTime() < until and
+          (not fileExists(pids) or readFile(pids).strip().splitLines().len < 2):
+        sleep(50)
+      let commandPids = readFile(pids).strip().splitLines()
+      prerequisite commandPids.len == 2, "the command did not start"
+      # The group THIS test created for the bridge (`spawnSession`).
+      check kill(Pid(-bridge.pid), SIGKILL) == 0
+      check bridge.awaitExit(30)
+      let deadline = getMonoTime() + initDuration(seconds = 15)
+      var gone = false
+      while not gone and getMonoTime() < deadline:
+        gone = true
+        for pid in commandPids:
+          if not processGone(parseInt(pid)): gone = false
+        if not gone: sleep(50)
+      checkpoint readFile(daemon.root / "bridge.log")
+      check gone
+      for pid in commandPids:
+        # Only under a defect: what the bridge THIS test started launched.
+        if not processGone(parseInt(pid)):
+          discard kill(Pid(parseInt(pid)), SIGKILL)
+
+    test "interrupt_ends_the_calling_script: ^C on a bridged command " &
+        "stops `cmd; next` and the shell dies by SIGINT":
+      var daemon = startDaemon("rqjsi", 4000)
+      defer: daemon.stop()
+      defer: daemon.endLeaseGroups()
+      var shell = spawnSession(@[bash, "--norc", "--noprofile", "-c",
+        quoteShell(cliPath()) & " jobserver -- sleep 30; echo SEC$((1+1))"],
+        daemon.terminalEnv(), terminal = true)
+      defer: shell.finish()
+      prerequisite daemon.awaitRunningLease() > 0,
+        "the bridge's lease never reported a child"
+      sleep(300)
+      shell.send("\x03")
+      check shell.awaitExit(30)
+      checkpoint shell.output
+      check "SEC2" notin shell.output
+      check WIFSIGNALED(shell.status) and WTERMSIG(shell.status) == SIGINT
+      check daemon.noLeases()
+
+    test "queued_lease_says_it_waits: a request queued behind a full " &
+        "budget prints one waiting line on a terminal and nothing " &
+        "otherwise":
+      var daemon = startDaemon("rqjsq", 2000)
+      defer: daemon.stop()
+      defer: daemon.endLeaseGroups()
+      proc holdBudget(daemon: Daemon): Process =
+        result = startProcess(cliPath(), env = daemon.env, args = ["acquire",
+          "--cpu", "2000", "--mem", "64MiB", "--", "sleep", "3"],
+          options = {poStdErrToStdOut})
+        prerequisite daemon.awaitRunningLease() > 0,
+          "the budget holder never ran"
+      # On a terminal.
+      var holder = daemon.holdBudget()
+      defer: holder.close()
+      var bridge = spawnSession(@[cliPath(), "jobserver", "--width", "1",
+        "--", "sh", "-c", "echo RAN$((1+1))"], daemon.env, terminal = true)
+      defer: bridge.finish()
+      check bridge.expect("runquota jobserver: waiting for a lease", 15)
+      check bridge.expect("RAN2", 60)
+      check bridge.awaitExit(30)
+      checkpoint bridge.output
+      check WIFEXITED(bridge.status) and WEXITSTATUS(bridge.status) == 0
+      check bridge.output.count("waiting for a lease") == 1
+      check "granted after" in bridge.output
+      check holder.waitForExit(30_000) == 0
+      # Not on a terminal: the same wait, silently.
+      var second = daemon.holdBudget()
+      defer: second.close()
+      let quiet = runq(daemon.env, ["jobserver", "--width", "1", "--",
+        "sh", "-c", "echo RAN$((1+1))"])
+      checkpoint quiet.output
+      check quiet.code == 0
+      check "RAN2" in quiet.output
+      check "waiting" notin quiet.output
+      check "granted" notin quiet.output
+      check second.waitForExit(30_000) == 0
+      check daemon.noLeases()
+
+    test "queued_lease_says_it_waits (control): an immediate grant on a " &
+        "terminal prints nothing":
+      var daemon = startDaemon("rqjsr", 2000)
+      defer: daemon.stop()
+      var bridge = spawnSession(@[cliPath(), "jobserver", "--width", "1",
+        "--", "sh", "-c", "echo RAN$((1+1))"], daemon.env, terminal = true)
+      defer: bridge.finish()
+      check bridge.expect("RAN2", 60)
+      check bridge.awaitExit(30)
+      checkpoint bridge.output
+      check "waiting" notin bridge.output
 else:
   echo "t_jobserver_command: POSIX only"

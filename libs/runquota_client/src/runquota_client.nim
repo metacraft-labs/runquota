@@ -1136,9 +1136,20 @@ proc pollNextGrantBounded*(session: var RunQuotaSession;
     raise newException(RunQuotaClientError, session.client[].lastDiagnostic.message)
   GrantPollFrame(kind: grantPollFrame, decisions: session.decodeDecisionBatch(frame))
 
+type
+  QueuedWaitHook* = proc (queuedMillis: int64) {.closure.}
+    ## Called by the `...Waiting` requests after each poll while the request
+    ## stays queued, with how long it has been queued. A caller that talks
+    ## to a person (a terminal) uses it to say the command is waiting for a
+    ## lease rather than hung; it must not touch the session.
+
+proc queuedMillisSince(start: MonoTime): int64 =
+  inMilliseconds(getMonoTime() - start)
+
 proc requestLeaseWaiting*(session: var RunQuotaSession; request: ResourceRequest;
                           pollMillis = 50; maxPolls = 0;
-                          cancelled: proc (): bool {.nimcall, gcsafe.} = nil): RunQuotaLease =
+                          cancelled: proc (): bool {.nimcall, gcsafe.} = nil;
+                          whileQueued: QueuedWaitHook = nil): RunQuotaLease =
   ## Offers `request` and waits for its grant, polling every `pollMillis`.
   ## `cancelled`, when given, is asked before each poll: once it answers
   ## true the wait stops with `RunQuotaClientError` and the request is left
@@ -1146,6 +1157,8 @@ proc requestLeaseWaiting*(session: var RunQuotaSession; request: ResourceRequest
   ## closes it). A caller whose reason to wait can disappear -- the nix
   ## build hook's holder, whose hook went away -- uses it so a queued
   ## request does not outlive that reason until it is granted.
+  ## `whileQueued`, when given, is called after each poll while the request
+  ## stays queued (see `QueuedWaitHook`).
   if not session.active:
     session.client[].lastDiagnostic = diagnostic(diagInvalidArgument, "session is not active")
     raise newException(RunQuotaClientError, session.client[].lastDiagnostic.message)
@@ -1165,6 +1178,7 @@ proc requestLeaseWaiting*(session: var RunQuotaSession; request: ResourceRequest
   if not queued:
     session.client[].lastDiagnostic = diagnostic(diagProtocol, "daemon omitted lease decision")
     raise newException(RunQuotaClientError, session.client[].lastDiagnostic.message)
+  let queuedAt = getMonoTime()
   var polls = 0
   while maxPolls <= 0 or polls < maxPolls:
     if cancelled != nil and cancelled():
@@ -1172,6 +1186,8 @@ proc requestLeaseWaiting*(session: var RunQuotaSession; request: ResourceRequest
         "the wait for a lease grant was cancelled")
       raise newException(RunQuotaClientError,
         session.client[].lastDiagnostic.message)
+    if polls > 0 and not whileQueued.isNil:
+      whileQueued(queuedMillisSince(queuedAt))
     let grants = session.pollNextGrant()
     for grant in grants:
       if grant.clientCandidateId == candidateId and not grant.queued:
@@ -1275,7 +1291,8 @@ proc requestSubLeaseWaiting*(session: var RunQuotaSession; parent: LeaseId;
                              label, commandStatsId: string;
                              cpuMin, cpuPreferred: MilliCpu;
                              memory: Bytes;
-                             pollMillis = 50; maxPolls = 0): RunQuotaLease =
+                             pollMillis = 50; maxPolls = 0;
+                             whileQueued: QueuedWaitHook = nil): RunQuotaLease =
   ## Ask for a sub-lease of `parent` with a CPU range, waiting while the
   ## parent's other sub-leases hold what it needs. The grant's
   ## `resources.cpu` is the width the daemon fitted into the range.
@@ -1325,8 +1342,11 @@ proc requestSubLeaseWaiting*(session: var RunQuotaSession; parent: LeaseId;
       "daemon omitted the sub-lease decision")
     raise newException(RunQuotaClientError,
       session.client[].lastDiagnostic.message)
+  let queuedAt = getMonoTime()
   var polls = 0
   while maxPolls <= 0 or polls < maxPolls:
+    if polls > 0 and not whileQueued.isNil:
+      whileQueued(queuedMillisSince(queuedAt))
     for grant in session.pollNextGrant():
       if grant.clientCandidateId == candidateId and not grant.queued:
         # A later denial (the parent ended while this waited) arrives here

@@ -2961,6 +2961,138 @@ proc killNow*(child: var LaunchedProcess) =
     else:
       winTerminateLeader(child)
 
+when defined(posix):
+  var waitIdPid {.importc: "P_PID", header: "<sys/wait.h>".}: cint
+  var cldStopped {.importc: "CLD_STOPPED", header: "<signal.h>".}: cint
+
+proc takeStopSignal*(child: var LaunchedProcess): cint =
+  ## The signal that stopped the launched process since the last call, or 0
+  ## when it has not stopped (or has already been reaped). Consumes only the
+  ## STOP notification: `waitid` with `WSTOPPED` alone and no `WEXITED`
+  ## never reaps an exit, so `pollCompletion` still sees that and the
+  ## kernel's totals that come with it. A launcher that does job control
+  ## (`runquota jobserver`, which runs its command in a process group of its
+  ## own) polls this beside `pollCompletion`: without it a stopped command
+  ## is indistinguishable from a running one.
+  ## waitid(2): https://pubs.opengroup.org/onlinepubs/9799919799/functions/waitid.html
+  when defined(posix):
+    if child.pid <= 0 or child.doneFlag:
+      return 0
+    var info: SigInfo
+    zeroMem(addr info, sizeof(info))
+    # `si_pid` stays 0 when nothing is reportable (WNOHANG); the struct is
+    # zeroed first because macOS does not clear it in that case.
+    if waitid(waitIdPid, Id(child.pid), info, WSTOPPED or WNOHANG) == 0 and
+        info.si_pid == Pid(child.pid) and info.si_code == cldStopped:
+      return info.si_status
+    0
+  else:
+    discard child
+    0
+
+when defined(posix):
+  type
+    GroupGuard* = object
+      ## A helper process that ends a process group if THIS process dies
+      ## without ending it first (`startGroupGuard`).
+      pid*: Pid
+      lifeline: cint ## the write end this process holds; -1 when none
+
+  proc guardSleepMillis(millis: int) =
+    var request = Timespec(tv_sec: posix.Time(millis div 1000),
+      tv_nsec: (millis mod 1000) * 1_000_000)
+    var remaining: Timespec
+    discard nanosleep(request, remaining)
+
+  proc startGroupGuard*(group: int; graceMillis: int): GroupGuard =
+    ## Starts a guard for process group `group`: a forked helper that waits
+    ## on a pipe whose only write end this process holds. The kernel closes
+    ## that end however this process ends -- SIGKILL included -- so the
+    ## guard reads end-of-file exactly when this process is gone, and then
+    ## sends the group SIGTERM (with SIGCONT, so a stopped group acts on it)
+    ## and, after `graceMillis`, SIGKILL. `standDown` retires it once this
+    ## process has ended the group itself.
+    ##
+    ## WHY A GUARD. A launcher that puts its command in a group of its own
+    ## (for the terminal and for job control) takes it out of the reach of
+    ## anyone who ends the LAUNCHER by its group, as `timeout(1)`, an IDE's
+    ## build runner and most supervisors do: they kill the launcher's group,
+    ## and the command's group runs on with nothing accounting for it. A
+    ## parent-death signal (Linux `PR_SET_PDEATHSIG`) reaches only the
+    ## direct child, fires on the death of the forking THREAD rather than
+    ## the process, and does not exist on macOS; the pipe works the same on
+    ## every POSIX system and covers every process of the group.
+    ##
+    ## THE GUARD IS IN A GROUP OF ITS OWN, so the group kill that ends this
+    ## process does not end it too, and it ignores the terminal's job
+    ## control and hang-up signals, which are this process's and the
+    ## command's business. It keeps no descriptor but the pipe: it would
+    ## otherwise hold this process's daemon connection and output streams
+    ## open past its death. Between fork and its exit it makes only system
+    ## calls (this process may be multi-threaded; see the descriptor
+    ## hygiene notes above). Failing to start one is not fatal: the command
+    ## runs as it did before guards existed. Returns a guard with pid 0 then.
+    result.lifeline = -1
+    if group <= 0:
+      return
+    var fds = [cint(-1), cint(-1)]
+    if not createControlPipe(fds):
+      return
+    let pid = fork()
+    if pid == 0:
+      discard setpgid(0, 0)
+      for sig in [SIGINT, SIGQUIT, SIGHUP, SIGTERM, SIGTSTP, SIGTTIN,
+          SIGTTOU, SIGPIPE]:
+        signal(sig, SIG_IGN)
+      discard posix.close(fds[1])
+      # The read end becomes stdin, everything from 3 up is closed, and the
+      # output streams go to /dev/null.
+      if dup2(fds[0], STDIN_FILENO) < 0:
+        childExit(1)
+      closeInheritedChildFds()
+      let devNull = posix.open(cstring("/dev/null"), O_WRONLY)
+      if devNull >= 0:
+        discard dup2(devNull, STDOUT_FILENO)
+        discard dup2(devNull, STDERR_FILENO)
+        if devNull > STDERR_FILENO:
+          discard posix.close(devNull)
+      var token: char
+      while true:
+        let got = posix.read(STDIN_FILENO, addr token, 1)
+        if got == 0:
+          break # the launcher is gone
+        if got < 0 and errno == EINTR:
+          continue
+        childExit(0) # stood down (or an error: never act on a doubt)
+      if kill(Pid(-group), SIGTERM) == 0:
+        discard kill(Pid(-group), SIGCONT)
+        var waited = 0
+        while waited < graceMillis and kill(Pid(-group), 0) == 0:
+          guardSleepMillis(20)
+          waited += 20
+        discard kill(Pid(-group), SIGKILL)
+      childExit(0)
+    discard posix.close(fds[0])
+    if pid < 0:
+      discard posix.close(fds[1])
+      return
+    result.pid = pid
+    result.lifeline = fds[1]
+
+  proc standDown*(guard: var GroupGuard) =
+    ## Retires the guard without it acting: it is killed and reaped BEFORE
+    ## the lifeline closes, so it never reads the end-of-file that would
+    ## make it end the group. Idempotent.
+    if guard.pid > 0:
+      discard kill(guard.pid, SIGKILL)
+      var status: cint
+      while waitpid(guard.pid, status, 0) < 0 and errno == EINTR:
+        discard
+      guard.pid = 0
+    if guard.lifeline >= 0:
+      discard posix.close(guard.lifeline)
+      guard.lifeline = -1
+
 proc waitForCompletion*(child: var LaunchedProcess; timeout = -1): ProcessCompletion =
   when defined(posix):
     var timedOut = false
