@@ -73,7 +73,13 @@
 ## * `a_holder_whose_hook_is_gone_still_gives_the_lease_back` (Linux) -- the
 ##   same after the worker killed the hook: the lease holder's warning goes
 ##   to a pipe nobody reads, and it must survive that (SIGPIPE ignored) to
-##   give its lease back. Mutation that fails it: SIGPIPE not ignored.
+##   give its lease back. The Nim runtime already ignores SIGPIPE at start
+##   (`system/excpt.nim`, unless built `-d:nimLegacySigpipeHandler`); the
+##   holder's own `signal(SIGPIPE, SIG_IGN)` keeps that true whatever the
+##   build. Mutation that fails it: the holder setting SIGPIPE to SIG_DFL.
+## * `a_hook_with_a_bad_test_knob_still_admits` -- a test-only bound that
+##   is not a number is ignored by the hook, not passed on to holders that
+##   would refuse it. Mutation that fails it: the hook passing it as is.
 ##
 ## ISOLATION. A private `runquotad` on a socket in a fresh 0700 scratch
 ## directory. Only the hook and the daemon this test started are signalled,
@@ -110,14 +116,15 @@ when defined(linux) or defined(macosx):
       ## (Build-Engine § Nix daemon builds under leases, "Release"). A
       ## literal, not the module's `ReleaseMisses`: a holder built with
       ## another number is what the exact check below must catch.
-    HolderDecisionBoundMillis = 350
+    HolderDecisionBoundMillis = 600
       ## The holder's own account of how long its free probes took, from the
       ## first to the decision: two probe intervals. Reading the worker's
       ## own descriptors costs ~0.1 ms whatever the host's locks, so it
-      ## measured 200-202 ms both on a quiet host and beside 3200 locks
+      ## measured 200-203 ms both on a quiet host and beside 3200 locks
       ## dropped and retaken in bulk by 8 processes plus 8 CPU-bound ones
-      ## (home-pc, 2026-11-28). A holder built with more probes (six: five
-      ## intervals, ~500 ms) exceeds it, besides reporting its count.
+      ## (home-pc, 2026-11-28). The slack beyond that is for a CI runner
+      ## whose scheduler delays the watcher's 100 ms sleeps; the exact probe
+      ## count (`SpecFreeProbes`) is what catches a holder built with more.
     ReleaseBoundMillis = 1000
       ## From the lock going free to the daemon showing no lease: the
       ## holder's probes, its release round trip and the status query's
@@ -158,7 +165,8 @@ when defined(linux) or defined(macosx):
       startupContext(fixture.rqDaemon, "the private runquotad did not bind")
     createDir(fixture.root / "store")
 
-  proc startHook(fixture: var Fixture; unknownBoundMillis = 0) =
+  proc startHook(fixture: var Fixture; unknownBoundMillis = 0;
+                 unknownBoundText = "") =
     ## The hook, with an environment that carries secrets and a session
     ## group of its own, as a daemon's might -- and nothing else of this
     ## process's, so that whatever a holder carries beyond the endpoint
@@ -174,6 +182,8 @@ when defined(linux) or defined(macosx):
     if unknownBoundMillis > 0:
       # The test-only shorter bound on unknown probes (see the header).
       env[UnknownReleaseEnvVar] = $unknownBoundMillis
+    elif unknownBoundText.len > 0:
+      env[UnknownReleaseEnvVar] = unknownBoundText
     fixture.hookEnv = env
     fixture.hook.process = startProcess(cliPath(), args = [HookVerb, "0"],
       env = env, options = {poStdErrToStdOut})
@@ -352,6 +362,11 @@ when defined(linux) or defined(macosx):
         let leaseHolders = childrenOf(pid)
         check leaseHolders.len == 1
         holderProcesses.add(leaseHolders)
+      when defined(linux):
+        # The lease holder (the watcher's child) runs with no_new_privs.
+        for pid in holderProcesses[1 .. ^1]:
+          let status = readFile("/proc" / $pid / "status")
+          check "NoNewPrivs:\t1" in status
       for pid in holderProcesses:
         let argv = processArgv(pid)
         check argv.len > 0
@@ -649,6 +664,25 @@ when defined(linux) or defined(macosx):
         check fixture.grantedBecomes(0)
         setDumpable(true)
         check noHoldersLeft(fixture.rqSocket)
+
+    test "a_hook_with_a_bad_test_knob_still_admits":
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      fixture.startHook(unknownBoundText = "two seconds")
+      fixture.send(preamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (drv, lock) = fixture.writeDrv("k")
+      let fd = fixture.takeLock(lock)
+      var answer = ""
+      for _ in 0 ..< 10:
+        answer = fixture.ask(drv, willing = true)
+        if answer != "postpone": break
+        sleep(200)
+      check answer == "decline"
+      check fixture.granted() == 2000
+      fixture.dropLock(fd)
+      check fixture.grantedBecomes(0)
 
     test "a_holder_releases_within_its_probes_of_the_lock_going_free":
       var fixture: Fixture

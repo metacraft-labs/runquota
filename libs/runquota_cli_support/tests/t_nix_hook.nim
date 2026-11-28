@@ -287,6 +287,91 @@ else:
         # The lock file already unlinked: free, without looking.
         check lockProbeAt(root, [root / "gone.lock"], 4242) == 0
 
+      test "a descriptor that cannot be looked at is unknown, never free":
+        # The listing works but each link is denied (an LSM refusing root's
+        # ptrace-read of /proc/<pid>/fd/<n> while the directory reads): an
+        # `fd` directory that can be read but not searched. A probe that
+        # skipped such a descriptor would call a held lock free.
+        let root = createTempDir("rqnixac", "")
+        defer:
+          discard execCmd("chmod -R u+rwx " & quoteShell(root))
+          removeDir(root)
+        let lock = root / "out.lock"
+        writeFile(lock, "")
+        createDir(root / "4242" / "fd")
+        createDir(root / "4242" / "fdinfo")
+        createSymlink(lock, root / "4242" / "fd" / "4")
+        writeFile(root / "4242" / "fdinfo" / "4",
+          "pos:\t0\nlock:\t1: FLOCK  ADVISORY  WRITE 4242 00:2c:9 0 EOF\n")
+        check lockProbeAt(root, [lock], 4242) == 1
+        setFilePermissions(root / "4242" / "fd", {fpUserRead})
+        if getuid() != 0:
+          check lockProbeAt(root, [lock], 4242) == -1
+        setFilePermissions(root / "4242" / "fd",
+          {fpUserRead, fpUserWrite, fpUserExec})
+        # A link that names another file is not looked at any further: a
+        # dead NFS mount behind it cannot stall the probe.
+        createSymlink("/nonexistent/elsewhere", root / "4242" / "fd" / "5")
+        check lockProbeAt(root, [lock], 4242) == 1
+
+      test "a descriptor number reused between the looks does not count":
+        # The descriptor names the lock file when it is first looked at and
+        # another file once its fdinfo has been read (the worker closed it
+        # and opened another in between): the fdinfo read may describe the
+        # other file, so the descriptor counts for nothing. THE INJECTED
+        # STEP, JUSTIFIED: such a reuse cannot be timed in a real process.
+        let root = createTempDir("rqnixre", "")
+        defer: removeDir(root)
+        let lock = root / "out.lock"
+        let other = root / "other"
+        writeFile(lock, "")
+        writeFile(other, "")
+        createDir(root / "4242" / "fd")
+        createDir(root / "4242" / "fdinfo")
+        createSymlink(lock, root / "4242" / "fd" / "4")
+        writeFile(root / "4242" / "fdinfo" / "4",
+          "pos:\t0\nlock:\t1: FLOCK  ADVISORY  WRITE 4242 00:2c:9 0 EOF\n")
+        var looks = 0
+        let reused = ProbeOps(statAt: proc (dir: cint; name: string;
+                                             info: var Stat): cint =
+          inc looks
+          let path = if looks == 1: lock else: other
+          stat(path.cstring, info))
+        let worker = openWorkerDir(root, 4242)
+        require worker >= 0
+        defer: discard posix.close(worker)
+        check lockProbeIn(worker, lockFileRefs([lock]), reused) == 0
+        check looks == 2
+        check lockProbeIn(worker, lockFileRefs([lock])) == 1
+
+      test "the worker is pinned: once it is gone, nothing is read":
+        let dir = createTempDir("rqnixpn", "")
+        defer: removeDir(dir)
+        let path = dir / "out.lock"
+        writeFile(path, "")
+        let child = fork()
+        if child == 0:
+          let fd = posix.open(path.cstring, O_RDWR)
+          if fd < 0 or flockCall(fd, LockEx) != 0: exitnow(1)
+          discard posix.sleep(30)
+          exitnow(0)
+        require child > 0
+        let worker = openWorkerDir("/proc", int(child))
+        require worker >= 0
+        defer: discard posix.close(worker)
+        var held = 0
+        for _ in 0 ..< 100:
+          held = lockProbeIn(worker, lockFileRefs([path]))
+          if held == 1: break
+          sleep(20)
+        check held == 1
+        discard kill(child, SIGKILL)
+        var status: cint
+        discard waitpid(child, status, 0)
+        # Its /proc directory is gone with it: free, whatever process gets
+        # the pid next.
+        check lockProbeIn(worker, lockFileRefs([path])) == 0
+
   when not defined(macosx):
     suite "the worker's exit":
       test "a worker's start time, and when a read of it means gone":

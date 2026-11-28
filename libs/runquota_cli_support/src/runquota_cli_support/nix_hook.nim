@@ -591,42 +591,151 @@ when defined(posix):
       fileLockProbe(pid, files)
 
   elif defined(linux):
-    proc lockProbeAt*(procRoot: string; paths: openArray[string];
-                      pid: int): int =
-      ## Linux: whether `pid` holds Nix's lock on one of `paths`, from
-      ## `<procRoot>/<pid>/fd` and `.../fdinfo` (`procRoot` is `/proc`
-      ## except in tests): each descriptor whose file -- `stat` through the
-      ## `fd` link, which reaches the open file even once it is unlinked --
-      ## has the device and inode of one of the lock files now at `paths`,
-      ## and whose `fdinfo` lists a write `flock` (`fdinfoHoldsWriteFlock`).
-      ## 1 held; 0 free (no lock file left, or none held, or the worker
-      ## gone: `ENOENT`); -1 not known (the descriptors cannot be read).
-      let files = lockFileIds(paths)
-      if files.len == 0: return 0
-      let base = procRoot / $pid
-      let dir = opendir((base / "fd").cstring)
-      if dir == nil:
-        return if osLastError() == OSErrorCode(ENOENT): 0 else: -1
+    proc openatC(dirfd: cint; path: cstring; flags: cint): cint {.
+      importc: "openat", header: "<fcntl.h>", varargs.}
+    proc readlinkatC(dirfd: cint; path: cstring; buf: cstring;
+                     size: csize_t): int {.
+      importc: "readlinkat", header: "<unistd.h>".}
+    proc fstatatC(dirfd: cint; path: cstring; st: var Stat; flags: cint): cint {.
+      importc: "fstatat", header: "<sys/stat.h>".}
+    proc fdopendirC(fd: cint): ptr DIR {.
+      importc: "fdopendir", header: "<dirent.h>".}
+    var ODirectoryC {.importc: "O_DIRECTORY", header: "<fcntl.h>".}: cint
+
+    type
+      LockFileRef* = object
+        ## A build lock file as a probe compares it: the paths a descriptor
+        ## link may name (the path given and its real path, each also with
+        ## the kernel's ` (deleted)` suffix for an unlinked file).
+        path*: string
+        names*: seq[string]
+
+      ProbeOps* = object
+        ## The one injectable step of the probe: `fstatat` through a
+        ## descriptor link, so a test can make the descriptor be reused
+        ## between the two looks (`lockProbeIn`).
+        statAt*: proc (dir: cint; name: string; info: var Stat): cint
+
+    proc systemProbeOps*(): ProbeOps =
+      ProbeOps(statAt: proc (dir: cint; name: string; info: var Stat): cint =
+        fstatatC(dir, name.cstring, info, 0))
+
+    proc lockFileRefs*(paths: openArray[string]): seq[LockFileRef] =
+      ## The names a descriptor link can show for each lock path.
+      for path in paths:
+        var file = LockFileRef(path: path)
+        var real = path
+        try: real = expandFilename(path)
+        except OSError: discard
+        for name in [path, real]:
+          for spelled in [name, name & " (deleted)"]:
+            if spelled notin file.names: file.names.add(spelled)
+        result.add(file)
+
+    proc openWorkerDir*(procRoot: string; pid: int): cint =
+      ## THE WORKER, PINNED: a directory descriptor on `<procRoot>/<pid>`
+      ## (`/proc/<pid>`), opened at the claim. Every probe reads through it
+      ## (`openat`, `readlinkat`, `fstatat`), so once the worker exits its
+      ## entries answer `ENOENT` and a process that later gets its pid is
+      ## never read. -1 when it cannot be opened.
+      cint(posix.open((procRoot / $pid).cstring,
+        O_RDONLY or O_CLOEXEC or ODirectoryC))
+
+    proc gone(error: OSErrorCode): bool =
+      ## Closed since the listing, or the worker gone: nothing to read.
+      error == OSErrorCode(ENOENT) or error == OSErrorCode(EBADF) or
+        error == OSErrorCode(ESRCH)
+
+    proc lockProbeIn*(worker: cint; files: openArray[LockFileRef];
+                      ops = systemProbeOps()): int =
+      ## Linux: whether the pinned worker (`openWorkerDir`) holds Nix's lock
+      ## on one of `files`. For each descriptor in its `fd` directory:
+      ##
+      ## 1. `readlinkat` the link -- a ptrace-read check only, no access to
+      ##    the file's filesystem, so a hung NFS or FUSE mount cannot stall
+      ##    the probe -- and keep it only when it names a lock file
+      ##    (`LockFileRef.names`);
+      ## 2. `fstatat` it and keep it only when it has the device and inode
+      ##    of the lock file now at its path;
+      ## 3. read its `fdinfo` (`fdinfoHoldsWriteFlock`);
+      ## 4. `fstatat` it again: the same device and inode, or the number
+      ##    was reused by another file between the looks and the descriptor
+      ##    does not count (the lock line's own inode is not compared: on
+      ##    overlayfs it is the lower file's).
+      ##
+      ## 1 held; 0 free (no lock file left, none held, or the worker gone);
+      ## -1 not known. Only `ENOENT`, `EBADF` or `ESRCH` mean closed or
+      ## gone; any other error (`EACCES` from an LSM that denies root's
+      ## ptrace-read while the listing works) is not known, never free.
+      var ids: seq[(uint64, uint64)] = @[]
+      for file in files:
+        var info: Stat
+        if stat(file.path.cstring, info) == 0:
+          ids.add((uint64(cast[uint32](info.st_dev)), uint64(info.st_ino)))
+      if ids.len == 0: return 0
+      if worker < 0: return -1
+      let fdDir = openatC(worker, "fd", O_RDONLY or O_CLOEXEC or ODirectoryC)
+      if fdDir < 0:
+        return if gone(osLastError()): 0 else: -1
+      let listing = fdopendirC(fdDir)
+      if listing == nil:
+        discard posix.close(fdDir)
+        return -1
+      defer: discard closedir(listing)
       var names: seq[string] = @[]
       while true:
-        let entry = readdir(dir)
+        let entry = readdir(listing)
         if entry == nil: break
         let name = $cast[cstring](addr entry.d_name[0])
         if name.len > 0 and name[0] != '.': names.add(name)
-      discard closedir(dir)
-      var unreadable = false
+      var unknown = false
+      var link = newString(4096)
       for name in names:
-        var info: Stat
-        if stat((base / "fd" / name).cstring, info) != 0:
-          continue   # closed since the listing, or not a file
-        let id = (uint64(cast[uint32](info.st_dev)), uint64(info.st_ino))
-        if id notin files: continue
-        try:
-          if fdinfoHoldsWriteFlock(readFile(base / "fdinfo" / name)):
-            return 1
-        except IOError:
-          unreadable = true
-      if unreadable: -1 else: 0
+        let n = readlinkatC(fdDir, name.cstring, link.cstring,
+          csize_t(link.len))
+        if n < 0:
+          if not gone(osLastError()): unknown = true
+          continue
+        let target = link[0 ..< n]
+        var named = false
+        for file in files:
+          if target in file.names: named = true
+        if not named: continue
+        var before, after: Stat
+        if ops.statAt(fdDir, name, before) != 0:
+          if not gone(osLastError()): unknown = true
+          continue
+        let id = (uint64(cast[uint32](before.st_dev)), uint64(before.st_ino))
+        if id notin ids: continue
+        let info = openatC(worker, ("fdinfo/" & name).cstring,
+          O_RDONLY or O_CLOEXEC)
+        if info < 0:
+          if not gone(osLastError()): unknown = true
+          continue
+        var text = newString(8192)
+        let got = posix.read(info, addr text[0], text.len)
+        discard posix.close(info)
+        if got < 0:
+          unknown = true
+          continue
+        text.setLen(got)
+        if ops.statAt(fdDir, name, after) != 0:
+          if not gone(osLastError()): unknown = true
+          continue
+        if after.st_dev != before.st_dev or after.st_ino != before.st_ino:
+          continue   # the number now names another file
+        if fdinfoHoldsWriteFlock(text):
+          return 1
+      if unknown: -1 else: 0
+
+    proc lockProbeAt*(procRoot: string; paths: openArray[string];
+                      pid: int): int =
+      ## `lockProbeIn` on `<procRoot>/<pid>`, pinned for this probe only.
+      let worker = openWorkerDir(procRoot, pid)
+      if worker < 0:
+        return if gone(osLastError()): 0 else: -1
+      defer: discard posix.close(worker)
+      lockProbeIn(worker, lockFileRefs(paths))
 
     proc lockProbe*(paths: openArray[string]; pid: int): int =
       lockProbeAt("/proc", paths, pid)
@@ -1618,6 +1727,20 @@ when defined(posix):
   proc getdtablesizeCall(): cint {.importc: "getdtablesize",
     header: "<unistd.h>".}
 
+  when defined(linux):
+    {.emit: """
+#include <unistd.h>
+#include <sys/syscall.h>
+#ifndef SYS_close_range
+#define SYS_close_range 436
+#endif
+static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
+  return (int)syscall(SYS_close_range, first, last, flags);
+}
+""".}
+    proc closeRangeC(first, last, flags: cuint): cint {.
+      importc: "rq_close_range", nodecl.}
+
   proc closeInheritedFds*() =
     ## Closes every descriptor past standard input, output and error. The
     ## hook inherits the worker's descriptors (the builder-output pipe on 4
@@ -1635,15 +1758,25 @@ when defined(posix):
         for fd in 3 ..< min(int(getdtablesizeCall()), 1 shl 16):
           fds.add(cint(fd))
     else:
-      try:
-        for _, path in walkDir("/proc/self/fd"):
-          try:
-            let fd = parseInt(extractFilename(path))
-            if fd > 2: fds.add(cint(fd))
-          except ValueError:
-            discard
-      except OSError:
-        discard
+      var listed = false
+      if dirExists("/proc/self/fd"):
+        try:
+          for _, path in walkDir("/proc/self/fd"):
+            listed = true   # 0, 1 and 2 at least are always there
+            try:
+              let fd = parseInt(extractFilename(path))
+              if fd > 2: fds.add(cint(fd))
+            except ValueError:
+              discard
+        except OSError:
+          listed = false
+      if not listed:
+        # The listing failed: close everything past 2 instead, never
+        # nothing (`close_range(2)`, Linux >= 5.9; else one by one).
+        when defined(linux):
+          if closeRangeC(3, high(cuint), 0) == 0: return
+        for fd in 3 ..< min(int(getdtablesizeCall()), 1 shl 16):
+          fds.add(cint(fd))
     for fd in fds:
       discard posix.close(fd)   # the listing's own fd is already closed: EBADF
 
@@ -1915,16 +2048,27 @@ when defined(posix):
         var now: ProcessIdentity
         if not processIdentity(worker, now) or
             not sameProcess(now, identity): 1 else: 0
+      let probe = proc (): int = lockProbe(locks, worker)
     elif defined(linux):
       var watch = watchWorker(worker)
       defer: watch.close()
+      # The worker's /proc directory, pinned at the claim: every probe
+      # reads through it, so a reused pid is never read.
+      let workerDir = openWorkerDir("/proc", worker)
+      defer:
+        if workerDir >= 0: discard posix.close(workerDir)
+      let refs = lockFileRefs(locks)
       let known = worker > 0 and watch.workerGone() != 1
       let workerGone = proc (): int = watch.workerGone()
+      let probe = proc (): int = lockProbeIn(workerDir, refs)
     else:
-      let known = false
-      let workerGone = proc (): int = 1
+      # No way to see the worker or its locks here: every probe is
+      # unknown, so the lease goes back after the unknown bound.
+      let known = worker > 0
+      let workerGone = proc (): int = -1
+      let probe = proc (): int = -1
     let how = if not known: "gone" else: probeUntilFree(
-      probe = proc (): int = lockProbe(locks, worker),
+      probe = probe,
       workerGone = workerGone,
       unknownBoundMillis = unknownBoundMillis,
       # The watcher writes nothing to the hook: its lease holder passes
@@ -1993,8 +2137,11 @@ when defined(posix):
         when defined(linux):
           # Nothing the lease holder could exec may gain privileges again
           # (darwin has no equivalent; it execs nothing).
-          discard prctlCall(PrSetNoNewPrivs, culong(1), culong(0),
-            culong(0), culong(0))
+          if prctlCall(PrSetNoNewPrivs, culong(1), culong(0), culong(0),
+              culong(0)) != 0:
+            discard emit("refused cannot set no_new_privs: " &
+              osErrorMsg(osLastError()))
+            exitnow(1)
         code = holdLease(options, clientVersion,
           cancelled = watcherGone,
           onClaim = nil,
@@ -2083,7 +2230,12 @@ when defined(posix):
     # clamps it to [1 s, `UnknownReleaseMillis`].
     let shorter = getEnv(UnknownReleaseEnvVar)
     if shorter.len > 0:
-      args.add(["--unknown-release-millis", shorter])
+      # A value that is not a number is ignored: a holder refuses arguments
+      # it cannot parse, and every build would then run unadmitted.
+      try:
+        args.add(["--unknown-release-millis", $parseInt(shorter.strip())])
+      except ValueError:
+        discard
     if state.requester.uid >= 0:
       args.add(["--uid", $state.requester.uid])
       args.add(["--gid", $(if state.requester.gid >= 0: state.requester.gid
