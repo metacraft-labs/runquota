@@ -203,9 +203,15 @@ const
   ProbeMillis* = 100
     ## How often a holder looks at `/proc/locks` (a darwin watcher, at the
     ## worker's descriptors).
-  ProcLocksScans* = 4
-    ## How many scans of `/proc/locks` must all miss a lock before one
-    ## probe takes it for free (`procLocksHeld`).
+  ProcLocksScans* = 16
+    ## How many reads of `/proc/locks` must all miss a lock before one
+    ## probe takes it for free (`procLocksProbe`). Misses come together:
+    ## while other processes drop and retake locks in bulk, a newly taken
+    ## lock sits behind thousands of others and many reads in a row can
+    ## tear past it (with four reads, one run in 20 of the release case
+    ## beside 3200 churning locks released a held build: twelve reads in a
+    ## row missed it; with sixteen, none in 20). A held lock is found by
+    ## the first read that sees it, so only a free lock pays for the rest.
   UnknownReleaseMillis* = 30_000
     ## How long a claimed holder keeps a lease whose locks it cannot see
     ## (every read of `/proc/locks` failing) before it gives it back.
@@ -781,7 +787,7 @@ static long long rq_mount_id(const char *path) {
       return 0
     let wanted = @targets   # the line visitor below is a closure
     # Only a line naming the pid as a field is parsed: a busy host has
-    # thousands of lines, and a probe reads them up to four times.
+    # thousands of lines, and a probe reads them `ProcLocksScans` times.
     let pidField = " " & $pid & " "
     var readable = false
     for _ in 0 ..< max(1, scans):
@@ -803,8 +809,8 @@ static long long rq_mount_id(const char *path) {
     ## buffer, so a held lock early in the file usually costs one page --
     ## stopping at the probe's lock. Only the lines that contain the needle
     ## are cut out and handed over: a probe of a free lock reads the whole
-    ## file up to four times, and on a busy host that is thousands of lines
-    ## each time.
+    ## file up to `ProcLocksScans` times, and on a busy host that is
+    ## thousands of lines each time.
     result = proc (needle: string; visit: proc (line: string): bool): bool =
       let fd = posix.open(path.cstring, O_RDONLY or O_CLOEXEC)
       if fd < 0:
