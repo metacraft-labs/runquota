@@ -1895,11 +1895,26 @@ proc hostMemoryAllows(daemon: var RunQuotaDaemon; leaseId: uint64;
     # (and then the sample is already read).
     if daemon.memoryPass.setAsideBytes == 0'u64 or withinReservation:
       return true
+    # ONE MAX-WAIT OF HOLDING IN ALL: once set-asides have held it that
+    # long, whichever leases and requests they were for, it is judged
+    # against the sample alone. New leases granted while a set-aside stands
+    # (a class's, within its reservation) start fresh cures of their own,
+    # and would otherwise chain the hold.
+    let now = monoMillis()
+    let maxWait = daemon.config.admissionMaxWaitMillis
+    var row = daemon.leases.getOrDefault(leaseId)
+    let heldTooLong = row.heldBySetAsideSinceMillis > 0'i64 and
+      maxWait > 0 and now - row.heldBySetAsideSinceMillis >= maxWait
     let light = judgeLightFit(daemon.memoryPass.sample,
       resources.memory.value, daemon.memoryPass.grantedBytes,
-      daemon.memoryPass.setAsideBytes, daemon.setAsideText())
+      (if heldTooLong: 0'u64 else: daemon.memoryPass.setAsideBytes),
+      daemon.setAsideText())
     if light.allowed:
       return true
+    if row.heldBySetAsideSinceMillis == 0'i64 and
+        daemon.leases.hasKey(leaseId):
+      row.heldBySetAsideSinceMillis = max(1'i64, now)
+      daemon.leases[leaseId] = row
     daemon.memoryPass.held[leaseId] = diagnostic(diagDenied,
       "waiting on host memory", light.detail)
     return false
@@ -5381,19 +5396,23 @@ proc enforceBenchmarkBounds(daemon: var RunQuotaDaemon) =
 
 proc denyQueuedThatCannotFit(daemon: var RunQuotaDaemon;
                              deniedBecause: string;
-                             counted = rejectBudget) =
+                             onlyHostMemory = false) =
   ## Deny every queued host lease that can NEVER fit what is in force now
   ## (`possible`): delivered on its session's next `GrantNext`, with the
   ## reason a fresh request of its size gets. Used after a budget change
   ## (`rebudgetQueuedLeases`) and when a sample shows the host's total
-  ## memory shrank (`tryPromoteQueued`).
+  ## memory shrank (`tryPromoteQueued`), which passes `onlyHostMemory`: then
+  ## only a lease that host memory is what refuses is denied there, and any
+  ## other cause is left to the path that owns it.
   var doomed: seq[uint64] = @[]
   for id, lease in daemon.leases.pairs:
     # A queued sub-lease waits on its parent, which no budget change touches.
     if lease.state == leaseStateQueued and lease.parentLeaseId == 0'u64:
       var reason = ""
       if not daemon.possible(lease.minimumResources(),
-          ownerKeyOf(lease.peer), reason, lease.className):
+          ownerKeyOf(lease.peer), reason, lease.className) and
+          (not onlyHostMemory or
+           reason.startsWith("lease request exceeds host memory")):
         doomed.add(id)
   for id in doomed:
     let lease = daemon.leases[id]
@@ -5408,9 +5427,9 @@ proc denyQueuedThatCannotFit(daemon: var RunQuotaDaemon;
       lease.leaseDecision(leaseDecisionDenied, diagnostic(diagDenied, reason,
         deniedBecause & "; " & daemon.refusedByText())))
     # Refused after queueing, but for the reason a fresh request of its size
-    # would be: it can never fit the budget now in force. Counted under
-    # `counted`: a shrunk host has a reason of its own.
-    daemon.admission.noteRejected(counted)
+    # would be: it can never fit the budget now in force. Counted as
+    # `budget`, one of the four reasons that add up to `total_rejected`.
+    daemon.admission.noteRejected(rejectBudget)
     daemon.removeLeaseFromTable(id)
 
 
@@ -5498,7 +5517,7 @@ proc computeSetAside(daemon: var RunQuotaDaemon;
     if other.state.isResourceActive and other.parentLeaseId == 0'u64 and
         other.grantSeq > 0'u64 and
         other.resources.resolvedMachineId() == DefaultMachineId and
-        (other.curedSinceMillis == 0'i64 or maxWait <= 0 or
+        (other.curedSinceMillis == 0'i64 or
          now - other.curedSinceMillis < maxWait):
       curing.add((other.grantSeq, id, other.resources.memory.value))
   curing.sort(proc (x, y: tuple[seq: uint64, id: uint64, memory: uint64]): int =
@@ -5516,14 +5535,13 @@ proc computeSetAside(daemon: var RunQuotaDaemon;
     let lease = daemon.leases[candidate.id]
     let memory = lease.resources.memory.value
     # How many of the curing leases were granted by the time it starved.
-    var count = 0
     var lo = 0
     var hi = curing.len
     while lo < hi:
       let mid = (lo + hi) div 2
       if curing[mid].seq <= lease.starvedGrantSeq: lo = mid + 1
       else: hi = mid
-    count = lo
+    let count = lo
     let cure = prefix[count]
     let capacity =
       if sample.availableBytes > high(uint64) - cure: high(uint64)
@@ -5535,16 +5553,22 @@ proc computeSetAside(daemon: var RunQuotaDaemon;
     if withFloor > capacity:
       continue
     var usedPct = 0.0
-    if memoryLevel(sample.totalBytes, capacity, daemon.config.memoryWarningPct,
-        daemon.config.memoryCriticalPct, usedPct) != pressureLow:
+    if memoryLevel(sample.totalBytes, capacity - min(capacity, shares),
+        daemon.config.memoryWarningPct, daemon.config.memoryCriticalPct,
+        usedPct) != pressureLow:
       # Held by the level, and no release of its curing memory would bring
-      # the level below warning: setting memory aside would hold light work
-      # for nothing.
+      # the level below warning once the requests already set aside in this
+      # pass are counted: setting memory aside would hold light work for
+      # nothing.
       continue
     shares = withShares
     daemon.memoryPass.setAsideFor[candidate.id] = memory
-    # The leases it waits on start (or continue) their one max-wait of cure.
-    for i in 0 ..< count:
+    # The leases it waits on start (or continue) their one max-wait of cure,
+    # but only when it needs them: a request that fits the sample with its
+    # floor on its own is set aside without drawing on any lease.
+    let ownNeed =
+      if memory > high(uint64) - floor: high(uint64) else: memory + floor
+    for i in 0 ..< (if ownNeed > sample.availableBytes: count else: 0):
       var curingLease = daemon.leases[curing[i].id]
       if curingLease.curedSinceMillis == 0'i64:
         curingLease.curedSinceMillis = max(1'i64, now)
@@ -5772,7 +5796,7 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
     # granted, and is refused as a fresh request of its size would be.
     daemon.memoryTotalShrunk = false
     daemon.denyQueuedThatCannotFit("the host's total memory is now " &
-      humanBytes(daemon.hostMemoryTotalBytes), rejectHostMemoryShrank)
+      humanBytes(daemon.hostMemoryTotalBytes), onlyHostMemory = true)
   for id, lease in daemon.leases.pairs:
     if lease.state == leaseStateQueued and lease.parentLeaseId == 0'u64:
       var updated = lease
@@ -5780,20 +5804,25 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
       daemon.leases[id] = updated
 
 proc runRequestedPasses(daemon: var RunQuotaDaemon;
-                        maxDecisions: uint32 = high(uint32)): seq[uint64] =
+                        maxDecisions: uint32 = high(uint32);
+                        rounds = 8): seq[uint64] =
   ## The passes asked for while one was running (`passRequested`), run now.
-  ## Bounded, so a defect that kept asking cannot spin the daemon.
-  var rounds = 0
-  while daemon.passRequested and not daemon.memoryPass.active and rounds < 8:
+  ## Bounded (`rounds`), so a defect that kept asking cannot spin the
+  ## daemon; giving up is counted (`passesAbandoned`) and logged.
+  var ran = 0
+  while daemon.passRequested and not daemon.memoryPass.active and
+      ran < rounds:
     daemon.passRequested = false
-    inc rounds
+    inc ran
     result.add(daemon.tryPromoteQueuedOnce(maxDecisions))
-  if daemon.passRequested and rounds >= 8:
+  if daemon.passRequested and not daemon.memoryPass.active:
+    inc daemon.passesAbandoned
     # Still asked for after eight: a defect keeps asking. The next event
     # (an offer, a finish, a GrantNext) runs a pass anyway.
     try:
       stderr.writeLine("runquotad: internal error: admission passes kept " &
-        "being requested; stopped after 8, the next event runs another")
+        "being requested; stopped after " & $ran & ", the next event runs " &
+        "another")
     except IOError:
       discard
 

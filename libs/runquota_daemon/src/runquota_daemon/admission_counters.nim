@@ -32,11 +32,6 @@ type
       ## the session may not take, a session the connection does not own.
     rejectInvalid = "invalid"
       ## A request that could not be read, or whose arguments are malformed.
-    rejectHostMemoryShrank = "host_memory_shrank"
-      ## A queued memory-heavy request refused when a sample showed the
-      ## host's total memory had shrunk below its memory plus the floor (a
-      ## VM resized under the daemon). APPENDED, so the earlier reasons keep
-      ## their places.
 
   AdmissionCounters* = object
     ## Monotonic from daemon start.

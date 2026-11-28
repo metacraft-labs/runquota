@@ -24,7 +24,7 @@
 ##
 ## Each case names the change that makes it fail.
 
-import std/[os, strutils, tables, unittest]
+import std/[os, strutils, tables, times, unittest]
 
 import runquota_core
 import runquota_daemon {.all.}
@@ -134,12 +134,15 @@ when defined(linux):
       createDir(root / "proc")
       writeMeminfo(root / "proc", 64'u64 * GiB, 20'u64 * GiB)
       var daemon = testDaemon(root)
+      # A wide starvation bound here: the five light offers below must all
+      # fall inside the lease's one max-wait of cure, also on a loaded host.
+      daemon.config.admissionMaxWaitMillis = 500
       let holder = daemon.offer(1, 6'u64 * GiB)
       check daemon.state(holder) == leaseStateGranted
       writeMeminfo(root / "proc", 64'u64 * GiB, 5'u64 * GiB)
       let heavy = daemon.offer(1, 8'u64 * GiB)
       check daemon.state(heavy) == leaseStateQueued
-      sleep(int(MaxWaitMillis) * 2)
+      sleep(600)
       var lights: seq[uint64] = @[]
       for _ in 0 ..< 5:
         let light = daemon.offer(2, 256'u64 * MiB)
@@ -355,11 +358,11 @@ when defined(linux):
           check decision.diagnostic.message.startsWith(
             "lease request exceeds host memory")
       check denied
-      # Counted under a reason of its own, not as a request too large for
-      # the budget. Fails when it is counted as `budget`.
-      check daemon.admission.rejected[rejectHostMemoryShrank] == 1'u64
-      check daemon.admission.rejected[rejectBudget] == 0'u64
-      check "\"host_memory_shrank\":1" in daemon.admission.rejectedJson()
+      # Counted as `budget`, one of the four reasons that add up to
+      # `total_rejected` (spec, admission counters). Fails when it is counted
+      # under any other reason.
+      check daemon.admission.rejected[rejectBudget] == 1'u64
+      check daemon.admission.totalRejected == 1'u64
       removeDir(root)
 
     test "a pass started inside another is scheduled, not lost":
@@ -377,7 +380,10 @@ when defined(linux):
       check daemon.state(light) == leaseStateQueued
       check daemon.passRequested
       daemon.memoryPass.active = false
-      # The next ordinary pass runs, and then the one that was asked for.
+      # The next ordinary pass runs, and then the one that was asked for:
+      # two passes. The ordinary one alone would grant the light request
+      # too, so the grant is not the evidence; the count is (the requested
+      # pass ran, and cleared the request).
       let before = daemon.passesRun
       discard daemon.tryPromoteQueued()
       check daemon.state(light) == leaseStateGranted
@@ -542,4 +548,111 @@ when defined(linux):
       discard daemon.offer(1, 1'u64 * GiB)
       check daemon.lastMemorySample.totalBytes == 64'u64 * GiB
       check daemon.hostMemoryTotalBytes == 64'u64 * GiB
+      removeDir(root)
+
+    test "a pass that keeps being requested is given up on, and says so":
+      # Bounded so a defect that kept asking cannot spin the daemon; the
+      # give-up is counted (and logged). Fails when it is silent.
+      let root = scratch("give-up")
+      let saved = saveEnv()
+      defer: restoreEnv(saved)
+      createDir(root / "proc")
+      writeMeminfo(root / "proc", 64'u64 * GiB, 20'u64 * GiB)
+      var daemon = testDaemon(root)
+      daemon.passRequested = true
+      discard daemon.runRequestedPasses(rounds = 0)
+      check daemon.passesAbandoned == 1'u64
+      removeDir(root)
+
+    test "a light request is held by set-asides for one max-wait in all, whatever new leases cure":
+      # The reviewer's probe: alice's 6 GiB lease cures (5 GiB available);
+      # each round 12 more class `ci` leases of 500 MiB are granted within their
+      # reservation (no set-aside holds them) and a new 8 GiB request
+      # arrives, starving a round later with the `ci` leases as fresh
+      # curing memory. Bob's light request X is held by the first
+      # set-aside; one max-wait after that first hold it is judged against
+      # the sample alone and granted. Fails when the hold is bounded only
+      # per lease (X waits behind lease after lease).
+      let root = scratch("chain-new-leases")
+      let saved = saveEnv()
+      defer: restoreEnv(saved)
+      createDir(root / "proc")
+      writeMeminfo(root / "proc", 64'u64 * GiB, 20'u64 * GiB)
+      var daemon = testDaemon(root,
+        "[reservation.ci]\ncpu-milli = 48000\nmemory-bytes = 25769803776\n")
+      discard daemon.offer(1, 6'u64 * GiB)
+      writeMeminfo(root / "proc", 64'u64 * GiB, 5'u64 * GiB)
+      discard daemon.offer(1, 8'u64 * GiB)
+      sleep(int(MaxWaitMillis) + 20)
+      let x = daemon.offer(2, 256'u64 * MiB)
+      check daemon.state(x) == leaseStateQueued
+      let firstHeld = epochTime()
+      var grantedAfter = -1.0
+      # The `ci` leases stay held (released, they would stop curing and end
+      # the hold by themselves): each round's dozen are fresh curing memory
+      # for the request that starves next.
+      for round in 0 ..< 4:
+        for _ in 0 ..< 12:
+          discard daemon.offer(2, 500'u64 * MiB, className = "ci")
+        discard daemon.offer(1, 8'u64 * GiB)
+        sleep(int(MaxWaitMillis) + 20)
+        discard daemon.tryPromoteQueued()
+        if grantedAfter < 0.0 and daemon.state(x) == leaseStateGranted:
+          grantedAfter = epochTime() - firstHeld
+      checkpoint "X granted after " & $grantedAfter & " s"
+      check grantedAfter >= 0.0
+      # Within about one max-wait (plus a round's sleep and slack).
+      check grantedAfter <= 3.0 * float(MaxWaitMillis) / 1000.0 + 0.5
+      removeDir(root)
+
+    test "rule 2 counts the requests already set aside":
+      # 64 GiB, 5 GiB available (92% in use, above warning 90); a 2 GiB
+      # lease is the curing memory (7 GiB if released: 89%, below). A (2 GiB)
+      # and B (1 GiB) both fit rule 1 and are held by the level. A is set
+      # aside: the release would bring the level below warning. With A's
+      # 2 GiB counted, B's test sees 5 GiB, 92%: B is not set aside. Fails
+      # when each request's level test ignores those already set aside.
+      let root = scratch("level-count")
+      let saved = saveEnv()
+      defer: restoreEnv(saved)
+      createDir(root / "proc")
+      writeMeminfo(root / "proc", 64'u64 * GiB, 20'u64 * GiB)
+      var daemon = testDaemon(root)
+      daemon.config.memoryWarningPct = 90.0
+      daemon.config.memoryCriticalPct = 95.0
+      discard daemon.offer(1, 2'u64 * GiB)
+      writeMeminfo(root / "proc", 64'u64 * GiB, 5'u64 * GiB)
+      let a = daemon.offer(1, 2'u64 * GiB)
+      let b = daemon.offer(1, 1'u64 * GiB)
+      check daemon.state(a) == leaseStateQueued
+      check daemon.state(b) == leaseStateQueued
+      sleep(int(MaxWaitMillis) * 2)
+      # A pass (a light offer): what it set aside stays readable after it.
+      discard daemon.offer(2, 256'u64 * MiB)
+      check daemon.memoryPass.setAsideFor.hasKey(a)
+      check not daemon.memoryPass.setAsideFor.hasKey(b)
+      removeDir(root)
+
+    test "a lease's cure starts only when a request needs it":
+      # The 8 GiB request needs 10 GiB with the floor and 20 GiB is
+      # available: it fits on its own and needs no curing memory, so the
+      # lease it would count must not start its max-wait of cure. Fails when
+      # every counted lease is stamped.
+      let root = scratch("no-cure-needed")
+      let saved = saveEnv()
+      defer: restoreEnv(saved)
+      createDir(root / "proc")
+      writeMeminfo(root / "proc", 64'u64 * GiB, 20'u64 * GiB)
+      var daemon = testDaemon(root)
+      let holder = daemon.offer(1, 6'u64 * GiB)
+      # Held by the level only (warning 65 here: 20 of 64 GiB available is
+      # 69% in use, and with the lease released 26 GiB would be 59%), so it
+      # stays queued while it fits rule 1, and is set aside once starved.
+      daemon.config.memoryWarningPct = 65.0
+      daemon.config.memoryCriticalPct = 95.0
+      let heavy = daemon.offer(1, 8'u64 * GiB)
+      sleep(int(MaxWaitMillis) * 2)
+      discard daemon.offer(2, 256'u64 * MiB)
+      check daemon.memoryPass.setAsideFor.hasKey(heavy)
+      check daemon.leases[holder].curedSinceMillis == 0'i64
       removeDir(root)

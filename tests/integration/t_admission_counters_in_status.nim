@@ -61,8 +61,10 @@ when defined(linux) or defined(macosx):
     parseJson(newStringStream(text), "", rawIntegers = true)
 
   proc rejectedSum(status: JsonNode): uint64 =
-    for reason in ["budget", "wait_limit", "refused", "invalid"]:
-      result += status["rejected"][reason].u64
+    # EVERY KEY, not a list of the known ones: a reason added later and
+    # left out of the sum would otherwise make the totals disagree silently.
+    for _, count in status["rejected"].pairs:
+      result += count.u64
 
   proc checkHistogram(status: JsonNode) =
     ## The histogram agrees with the two counters and is cumulative.

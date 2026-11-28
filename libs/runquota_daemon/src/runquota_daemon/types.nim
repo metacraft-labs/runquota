@@ -457,6 +457,13 @@ type
       ## (`grantSeq <= starvedGrantSeq`) count as memory it can wait for:
       ## a lease granted after it starved was admitted because nothing was
       ## set aside, and would make an outside-memory shortfall look curable.
+    heldBySetAsideSinceMillis*: int64
+      ## A queued request below the memory-heavy threshold: the first pass a
+      ## set-aside held it (monotonic ms; 0: never). It is held by
+      ## set-asides for at most one `admission.max-wait` in all, whichever
+      ## leases and requests they were for; after that it is judged against
+      ## the sample alone, so new leases granted while a set-aside stands
+      ## cannot chain the hold.
     curedSinceMillis*: int64
       ## A granted lease: the first pass that counted its memory as curing
       ## memory for a set-aside (monotonic ms; 0: never). It cures for at
@@ -924,6 +931,8 @@ type
       ## requests that can no longer fit with their floor are refused at the
       ## end of the pass.
     passesRun*: uint64
+    passesAbandoned*: uint64
+      ## Times `runRequestedPasses` stopped with a pass still requested.
       ## Admission passes run since start (`tryPromoteQueuedOnce`).
     passRequested*: bool
       ## An admission pass was asked for while one was running; it runs as

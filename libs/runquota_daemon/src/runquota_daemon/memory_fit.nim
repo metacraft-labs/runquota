@@ -80,7 +80,7 @@ proc availableText(sample: HostAvailableMemorySample): string =
     if sample.reclaimableCacheBytes > 0'u64:
       result.add(" + ZFS ARC above c_min " & gib(sample.reclaimableCacheBytes))
   elif sample.source == "macos-host-statistics":
-    result = "free + inactive + purgeable pages"
+    result = "free + file-backed + purgeable pages"
   else:
     result = sample.source
 

@@ -318,7 +318,12 @@ a full `admission.max-wait`: a lease cures for at most one max-wait from the
 first pass that counts it, however many requests wait on it, so light work
 is held behind it for at most that long (such a lease may itself be waiting
 for light work, as `make` under a lease waits for its jobs). It is reserved
-memory, not what the lease's processes use. Every grant in that pass,
+memory, not what the lease's processes use. A lighter request is held by
+set-asides for at most one `admission.max-wait` in all, from the first pass
+that held it, whichever leases and requests they were for; after that it is
+judged against the reading alone, so leases granted while a set-aside stands
+cannot chain the hold. The level test for a set-aside counts the requests
+already set aside in the pass. Every grant in that pass,
 lighter requests included, is judged against what is left, so lighter
 requests cannot keep taking the memory it waits for, and their reason names
 the leases they wait behind. A request held by memory used outside RunQuota,
