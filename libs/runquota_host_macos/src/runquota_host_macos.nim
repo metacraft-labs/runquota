@@ -21,6 +21,7 @@ when defined(macosx):
     VmStatistics64 {.importc: "vm_statistics64_data_t",
                      header: "<mach/mach.h>", bycopy.} = object
       free_count {.importc: "free_count".}: cuint
+      speculative_count {.importc: "speculative_count".}: cuint
       external_page_count {.importc: "external_page_count".}: cuint
       purgeable_count {.importc: "purgeable_count".}: cuint
       inactive_count {.importc: "inactive_count".}: cuint
@@ -60,14 +61,14 @@ when defined(macosx):
   proc sampleMacosAvailableMemory*(): HostAvailableMemorySample =
     ## The memory-heavy grant's one sample on macOS (reprobuild-pm
     ## `spec/Build-Engine-And-Scheduler.md` § "Memory pressure feedback",
-    ## the 2026-11-28 amendment): the free, speculative, file-backed
-    ## (`external_page_count`) and purgeable pages of one
-    ## `host_statistics64(HOST_VM_INFO64)` call, times the kernel's page
-    ## size (`vm_kernel_page_size`) -- what the kernel can hand out without
-    ## compressing or swapping anonymous memory. The counters are the ones
-    ## `vm_stat` prints as `Pages free`, `Pages speculative`, `File-backed
-    ## pages` and `Pages purgeable`. Inactive pages are not counted: many
-    ## are anonymous, and reclaiming them means compression or swap.
+    ## the 2026-11-28 amendment): `free_count` minus `speculative_count`,
+    ## plus `external_page_count` (file-backed) and `purgeable_count`, of one
+    ## `host_statistics64(HOST_VM_INFO64)` call, times the kernel's page size
+    ## (`vm_kernel_page_size`) -- what the kernel can hand out without
+    ## compressing or swapping anonymous memory. These are `vm_stat`'s
+    ## `Pages free`, `File-backed pages` and `Pages purgeable`. Inactive
+    ## pages are not counted: many are anonymous, and reclaiming them means
+    ## compression or swap.
     ## It replaces the `/usr/bin/memory_pressure -Q` process the daemon
     ## started for every sample: a call into the kernel, no process, no
     ## pipe, nothing for a concurrent spawn on another thread to inherit.
@@ -82,14 +83,16 @@ when defined(macosx):
       return unavailableMemorySample(source,
         "host_statistics64(HOST_VM_INFO64) failed: kern_return_t " & $kr)
     let page = uint64(vmKernelPageSize)
-    # THE KERNEL'S `free_count` ALREADY HOLDS THE SPECULATIVE PAGES: vm_stat
-    # prints `Pages free` as `free_count - speculative_count` and `Pages
-    # speculative` beside it (measured on m3, 2026-11-28: adding
-    # `speculative_count` to `free_count` overstated vm_stat's sum by exactly
-    # the speculative pages, 11.6 GB). So vm_stat's free + speculative is
-    # `free_count` alone.
-    let pages = uint64(stats.free_count) +
-      uint64(stats.external_page_count) + uint64(stats.purgeable_count)
+    # SPECULATIVE PAGES ARE COUNTED TWICE BY THE KERNEL'S COUNTERS: XNU's
+    # `vm_stats` puts them in `free_count`, and `vm_page_speculate` also
+    # counts each one as a pageable external page, so they are in
+    # `external_page_count` too (xnu `osfmk/vm/vm_resident.c`). They are
+    # taken out of `free_count` -- vm_stat's `Pages free` is exactly that --
+    # and counted once, among the file-backed pages.
+    let free = uint64(stats.free_count) -
+      min(uint64(stats.free_count), uint64(stats.speculative_count))
+    let pages = free + uint64(stats.external_page_count) +
+      uint64(stats.purgeable_count)
     let available = min(total, pages * page)
     HostAvailableMemorySample(ok: true, source: source, totalBytes: total,
       availableBytes: available, baseAvailableBytes: available,

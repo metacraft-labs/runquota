@@ -643,12 +643,14 @@ type
       ## Leases the rule held in this pass, with why: their waiting
       ## diagnostic, without a second read.
     setAsideBytes*: uint64
-      ## Memory set aside in this pass for held memory-heavy requests that
-      ## are starved or the head of the order: their request plus the floor.
-      ## Every later grant in the pass, a light one included, is judged
-      ## against the sample less this.
-    setAsideFor*: HashSet[uint64]
-      ## The leases `setAsideBytes` holds memory for (once each per pass).
+      ## Memory set aside, before the pass's grants, for every queued
+      ## memory-heavy request that is starved, that the ledger would grant,
+      ## and whose shortfall RunQuota can cure: their request plus the
+      ## floor. Every grant in the pass, a light one included, is judged
+      ## against the sample less this (less its own share, for a request
+      ## that holds one), and a request granted gives its share back.
+    setAsideFor*: OrderedTable[uint64, uint64]
+      ## Lease id -> the bytes set aside for it in this pass.
     reached*: HashSet[uint64]
       ## Leases this pass's plans yielded. A queued lease the pass did not
       ## reach (the decision limit) keeps the reason of the pass that last
@@ -882,17 +884,17 @@ type
       ## The current admission pass's host memory sample (see the type).
     lastMemorySample*: HostAvailableMemorySample
     lastMemorySampleMillis*: int64
+      ## The last host memory sample a memory-heavy grant decision took, and
+      ## when (monotonic milliseconds); reported by status. 0: none yet.
     lastMemorySampleUnixMillis*: int64
       ## The same moment in Unix time, for the metrics' timestamp.
     memoryProcRoot*: string
       ## Where the Linux sampler reads `meminfo` and `arcstats`:
-      ## `memorySampleProcRoot` of the daemon's scope, fixed at start.
+      ## `host_memory.memoryProcRoot` of the daemon's environment, fixed at start.
     hostMemoryTotalBytes*: uint64
-      ## The host's total memory, read once at start (0: unreadable): a
-      ## memory-heavy request whose memory plus the floor exceeds it can
-      ## never fit, and is refused when offered.
-      ## The last host memory sample a memory-heavy grant decision took, and
-      ## when (monotonic milliseconds); reported by status. 0: none yet.
+      ## The host's total memory: `MemTotal` at start, then each pass's
+      ## sample's (0: unreadable). A memory-heavy request whose memory plus
+      ## the floor exceeds it can never fit, and is refused when offered.
     memorySamples*: uint64
       ## Host memory samples taken since start: one per admission pass in
       ## which the ledger would grant a memory-heavy request, none for

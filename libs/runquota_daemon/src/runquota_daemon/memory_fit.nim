@@ -84,16 +84,6 @@ proc availableText(sample: HostAvailableMemorySample): string =
   else:
     result = sample.source
 
-proc memorySampleProcRoot*(privateScope: bool; envRoot: string): string =
-  ## The procfs root the daemon samples host memory from: `/proc`, unless
-  ## the daemon is NOT the host-wide one (`privateScope`: it serves an
-  ## endpoint other than the canonical host rendezvous, or runs with the
-  ## private endpoint scope) and `RUNQUOTA_PROC_ROOT` names another. The
-  ## host-wide daemon never takes the variable: its admission decides for
-  ## every user on the host, and must not be steered by whatever environment
-  ## happened to start it. Tests run daemons on endpoints of their own.
-  if privateScope and envRoot.len > 0: envRoot else: "/proc"
-
 proc sampleHostMemory*(procRoot: string): HostAvailableMemorySample =
   ## One reading of the host's available memory: one read of
   ## `<procRoot>/meminfo` (and of `arcstats` on a ZFS host) on Linux, one
@@ -123,9 +113,9 @@ proc judgeMemoryFit*(sample: HostAvailableMemorySample;
   ## the daemon treats it as an unavailable pressure signal, as it always
   ## has (`pressureRequired` decides).
   ##
-  ## `setAsideBytes` is memory set aside in this pass for a held
-  ## memory-heavy request ahead of this one (starved, or the head of the
-  ## order): it is taken off too.
+  ## `setAsideBytes` is memory set aside in this pass for OTHER starved
+  ## memory-heavy requests whose shortfall RunQuota can cure: it is taken
+  ## off too.
   doAssert sample.ok
   let granted = min(sample.availableBytes, grantedInPassBytes)
   let setAside = min(sample.availableBytes - granted, setAsideBytes)
@@ -145,8 +135,8 @@ proc judgeMemoryFit*(sample: HostAvailableMemorySample;
     "available " & gib(result.availableBytes) & " (" & availableText(sample) &
     (if granted > 0'u64: ", less " & gib(granted) & " granted earlier in " &
       "this admission pass" else: "") &
-    (if setAside > 0'u64: ", less " & gib(setAside) & " set aside for a " &
-      "held memory-heavy request ahead of it" else: "") &
+    (if setAside > 0'u64: ", less " & gib(setAside) & " set aside for " &
+      "starved memory-heavy requests" else: "") &
     "), request " & gib(requestBytes) & ", floor " & gib(floorBytes) &
     "; " & pctText(result.usedPct) & " of " & gib(sample.totalBytes) &
     " in use, level " & levelName(result.level) & " (warning from " &
@@ -154,10 +144,11 @@ proc judgeMemoryFit*(sample: HostAvailableMemorySample;
     "); source " & sample.source
 
 proc judgeLightFit*(sample: HostAvailableMemorySample;
-                    requestBytes, grantedInPassBytes, setAsideBytes: uint64):
-    MemoryFitVerdict =
+                    requestBytes, grantedInPassBytes, setAsideBytes: uint64;
+                    setAsideFor = ""): MemoryFitVerdict =
   ## A request BELOW the memory-heavy threshold, in a pass where memory has
-  ## been set aside for a held memory-heavy request ahead of it: it must fit
+  ## been set aside for a starved memory-heavy request (`setAsideFor` names
+  ## the leases and sizes, for the reason): it must fit
   ## what is left of the pass's sample after the pass's grants and that
   ## reservation (the reservation already holds the floor, so none is added
   ## here, and the levels are the heavy rule's alone). Without this, lighter
@@ -173,6 +164,6 @@ proc judgeLightFit*(sample: HostAvailableMemorySample;
     (if result.fits: "" else: "does not fit: ") &
     gib(left) & " left of available " & gib(sample.availableBytes) &
     " after " & gib(grantedInPassBytes) & " granted in this admission pass " &
-    "and " & gib(setAsideBytes) & " set aside for a held memory-heavy " &
-    "request ahead of it, request " & gib(requestBytes) & "; source " &
-    sample.source
+    "and " & gib(setAsideBytes) & " set aside for " &
+    (if setAsideFor.len > 0: setAsideFor else: "a starved memory-heavy request") &
+    ", request " & gib(requestBytes) & "; source " & sample.source

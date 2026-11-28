@@ -27,6 +27,7 @@ import std/[options, os, strutils, unittest]
 import runquota_core
 import runquota_daemon/host_config
 import runquota_daemon/memory_fit
+import runquota_daemon/host_memory
 when defined(linux):
   import runquota_host_linux
 
@@ -198,16 +199,16 @@ suite "judgeMemoryFit: one sample, two rules":
     check arc.allowed
     check "ZFS ARC above c_min 3.00 GiB" in arc.detail
 
-suite "which procfs root the daemon samples":
-  test "RUNQUOTA_PROC_ROOT is honoured only by a private-scope daemon":
-    # The host-wide daemon's admission must never be steered by a variable
-    # in whatever environment started it. Fails when a host-scope daemon
-    # takes the variable.
-    check memorySampleProcRoot(privateScope = true, envRoot = "/tmp/p") ==
-      "/tmp/p"
-    check memorySampleProcRoot(privateScope = false, envRoot = "/tmp/p") ==
-      "/proc"
-    check memorySampleProcRoot(privateScope = true, envRoot = "") == "/proc"
+suite "which procfs root the daemon reads host memory from":
+  test "RUNQUOTA_PROC_ROOT is honoured only with RUNQUOTA_ENDPOINT_SCOPE=private":
+    # Only a positive signal lets the variable in: the host-wide daemon and
+    # the per-user shared daemon run in the host scope, and their admission
+    # (and memory budget) must never be steered by whatever environment
+    # started them. Fails when anything but `private` honours it.
+    check memoryProcRoot(scopeEnv = "private", rootEnv = "/tmp/p") == "/tmp/p"
+    check memoryProcRoot(scopeEnv = "host", rootEnv = "/tmp/p") == "/proc"
+    check memoryProcRoot(scopeEnv = "", rootEnv = "/tmp/p") == "/proc"
+    check memoryProcRoot(scopeEnv = "private", rootEnv = "") == "/proc"
 
 when defined(linux):
   suite "sampleLinuxAvailableMemory over a procfs tree":
@@ -331,7 +332,7 @@ when defined(linux):
 
     test "this host's /proc gives a sample":
       # The real file, read once: the parser is the shipped one.
-      let s = sampleLinuxAvailableMemory()
+      let s = sampleLinuxAvailableMemory("/proc")
       check s.ok
       check s.totalBytes > 0'u64
       check s.availableBytes <= s.totalBytes + s.reclaimableCacheBytes
@@ -341,20 +342,23 @@ when defined(macosx):
   import runquota_host_macos
 
   suite "sampleMacosAvailableMemory against vm_stat":
-    test "free + speculative + file-backed + purgeable pages, times the kernel page size":
-      # vm_stat prints the same host_statistics64 counters
-      # (`Pages free`, `Pages speculative`, `File-backed pages`,
-      # `Pages purgeable`) and the page size it counts them in. The two
-      # readings are taken a moment apart, so they are compared within a
-      # margin; the formula is what is checked. Fails when inactive pages
-      # are counted, purgeable pages are counted twice, or the page size is
-      # not the kernel's.
+    test "vm_stat's free + file-backed + purgeable pages, times the kernel page size":
+      # vm_stat prints the same host_statistics64 counters and the page size
+      # it counts them in. `Pages free` is `free_count - speculative_count`;
+      # the speculative pages are file-backed, so `File-backed pages`
+      # (`external_page_count`) already holds them, and adding `Pages
+      # speculative` would count them twice. The two readings are taken a
+      # moment apart, so they are compared within a margin; the formula is
+      # what is checked. Fails when inactive or speculative pages are
+      # counted, purgeable pages are counted twice, or the page size is not
+      # the kernel's.
       let before = sampleMacosAvailableMemory()
       let (output, code) = execCmdEx("/usr/bin/vm_stat")
       let after = sampleMacosAvailableMemory()
       check code == 0
       var pageSize = 0'u64
       var free, speculative, fileBacked, purgeable, inactive = 0'u64
+      var active, anonymous = 0'u64
       for line in output.splitLines():
         if "page size of " in line:
           let tail = line.split("page size of ")[1]
@@ -372,11 +376,14 @@ when defined(macosx):
         of "File-backed pages": fileBacked = n
         of "Pages purgeable": purgeable = n
         of "Pages inactive": inactive = n
+        of "Pages active": active = n
+        of "Anonymous pages": anonymous = n
         else: discard
-      let expected = (free + speculative + fileBacked + purgeable) * pageSize
+      let expected = (free + fileBacked + purgeable) * pageSize
       echo "vm_stat: page size ", pageSize, ", free ", free, ", speculative ",
         speculative, ", file-backed ", fileBacked, ", purgeable ", purgeable,
-        ", inactive ", inactive, " -> expected ", expected,
+        ", inactive ", inactive, ", active ", active, ", anonymous ",
+        anonymous, " -> expected ", expected,
         " bytes; sampler before ", before.availableBytes, ", after ",
         after.availableBytes, ", total ", before.totalBytes
       check before.ok and after.ok
@@ -387,3 +394,16 @@ when defined(macosx):
       let margin = max(256'u64 * MiB, expected div 20)
       check expected + margin >= low
       check expected <= high + margin
+      # THE CONSISTENCY THAT SAYS SPECULATIVE PAGES ARE FILE-BACKED: every
+      # pageable page is anonymous (internal) or file-backed (external), and
+      # sits on the active, inactive or speculative queue. If speculative
+      # pages were outside `File-backed pages`, the left side would fall
+      # short of the right by all of them. Within 2% plus 64 MiB of pages,
+      # for the moment between the counters.
+      let pageable = anonymous + fileBacked
+      let queued = active + inactive + speculative
+      let slack = queued div 50 + (64'u64 * MiB) div max(1'u64, pageSize)
+      echo "anonymous + file-backed ", pageable,
+        " pages; active + inactive + speculative ", queued, " pages"
+      check pageable + slack >= queued
+      check queued + slack >= pageable

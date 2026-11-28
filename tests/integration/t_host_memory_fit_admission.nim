@@ -18,8 +18,9 @@
 ## its `runquotad.toml`.
 ##
 ## THE ONE STAND-IN: on Linux the daemon reads its memory figures from a
-## scratch directory laid out as `/proc` (`RUNQUOTA_PROC_ROOT`, which
-## `runquota_host_linux.procRoot` already honours) instead of this host's
+## scratch directory laid out as `/proc` (`RUNQUOTA_PROC_ROOT`, which a
+## daemon honours only with `RUNQUOTA_ENDPOINT_SCOPE=private`, so these
+## daemons run in the private endpoint scope) instead of this host's
 ## `/proc`. Justified because the cases need the host's available memory to
 ## be an exact figure, and to change on cue between two admission passes,
 ## and the real `/proc/meminfo` of a shared machine is neither; nor are the
@@ -104,14 +105,15 @@ type DaemonHandle = object
   process: Process
 
 proc startDaemon(socketPath, hostConfig, stateDir, procRoot: string;
-                 metricsFile = ""): DaemonHandle =
+                 metricsFile = ""; budgetFlags = true): DaemonHandle =
   ## The default memory-pressure source, `host`, which is what the rule
   ## applies to. Budgets far above any request here, so the ledger never
   ## holds one: every hold below is the memory rule's.
   var args = @["--socket", socketPath, "--host-config", hostConfig,
     "--host-identity-file", stateDir / "host-id",
-    "--ambient-sample-interval-millis", "0", "--no-write-stats",
-    "--memory-bytes", $(256'u64 * GiB), "--cpu-milli", "64000"]
+    "--ambient-sample-interval-millis", "0", "--no-write-stats"]
+  if budgetFlags:
+    args.add(["--memory-bytes", $(256'u64 * GiB), "--cpu-milli", "64000"])
   if metricsFile.len > 0:
     args.add(["--metrics-textfile", metricsFile,
       "--metrics-interval-millis", "100"])
@@ -184,6 +186,11 @@ when defined(linux):
     let privateOwner = bindPrivateBrokerOwnerToCaller()
     var policy: PrivateBrokerCallerPolicyBinding
     let root = scratchRoot("linux")
+    # The private endpoint scope: the positive signal that lets a daemon take
+    # RUNQUOTA_PROC_ROOT. The CLI and the client inherit it.
+    let hadScope = existsEnv("RUNQUOTA_ENDPOINT_SCOPE")
+    let previousScope = getEnv("RUNQUOTA_ENDPOINT_SCOPE")
+    putEnv("RUNQUOTA_ENDPOINT_SCOPE", "private")
     let socket = rendezvousDir(root, policy) / "d.sock"
     let state = hostStateDir(root)
     let procRoot = root / "proc"
@@ -445,32 +452,59 @@ when defined(linux):
       var granted = session.pollFor(56)
       check granted.lease.active and not granted.queued
       granted.lease.release()
+      # The total is the latest sample's (a VM's memory can be resized): once
+      # a pass has read 128 GiB, the 63 GiB request fits with its floor.
+      # Fails when the total is fixed at start.
+      writeMeminfo(procRoot, 128'u64 * GiB, 100'u64 * GiB)
+      var sampled = session.offer(57, 1'u64 * GiB)
+      check sampled.lease.active and not sampled.queued
+      sampled.lease.release()
+      var nowFits = session.offer(58, 63'u64 * GiB)
+      check nowFits.lease.active and not nowFits.queued
+      nowFits.lease.release()
       writeMeminfo(procRoot, 64'u64 * GiB, 20'u64 * GiB)
+      var shrunk = session.offer(59, 1'u64 * GiB)
+      check shrunk.lease.active and not shrunk.queued
+      shrunk.lease.release()
 
-    test "a held heavy request at the head of the order keeps its memory from lighter requests":
-      # 9 GiB available, floor 2 GiB: an 8 GiB request waits. It is the
-      # head of the order, so its request plus the floor is set aside from
-      # each pass's sample, and the lighter requests (256 MiB, below the
-      # memory-heavy threshold) arriving behind it are judged against what
-      # is left, nothing, and wait too. When 2 GiB
-      # more frees up, it is granted, and then they are.
-      # Fails when lighter requests are granted past it (they would keep
-      # taking the memory it waits for, and it would never be granted).
-      writeMeminfo(procRoot, 64'u64 * GiB, 9'u64 * GiB)
+    test "a starved heavy request waiting on leases' memory keeps it from lighter requests":
+      # A 6 GiB lease is granted and its tree grows: 5 GiB stays available.
+      # An 8 GiB request then waits (it needs 10 GiB with the floor). Its
+      # shortfall is memory RunQuota's own lease holds, so it is curable.
+      #  * Not yet starved, it sets nothing aside: a light request (256 MiB,
+      #    below the memory-heavy threshold) is granted. Fails when a held
+      #    request sets memory aside before it is starved (the head-of-order
+      #    rule this replaced).
+      #  * Starved (max-wait 1s here), its request plus the floor is set
+      #    aside, and light requests wait, with a reason naming the lease
+      #    they wait behind. Fails when nothing is set aside.
+      #  * When the lease ends and its memory comes back, it is granted, and
+      #    then the light requests are.
+      writeMeminfo(procRoot, 64'u64 * GiB, 20'u64 * GiB)
       check runCli("config", "set", "memory.warning", "99",
         "--file", file).code == 0
+      check runCli("config", "set", "admission.max-wait", "1s",
+        "--file", file).code == 0
+      var holder = session.offer(69, 6'u64 * GiB)
+      check holder.lease.active and not holder.queued
+      writeMeminfo(procRoot, 64'u64 * GiB, 5'u64 * GiB)
       let heavy = session.offer(70, 8'u64 * GiB)
       check heavy.queued
+      check heavy.diagnostic.message == "waiting on host memory"
+      var early = session.offer(71, 256'u64 * MiB)
+      check early.lease.active and not early.queued
+      early.lease.release()
+      sleep(1200)
       var lights: seq[uint64] = @[]
-      for i in 0 ..< 5:
-        let id = 71'u64 + uint64(i)
+      for i in 0 ..< 4:
+        let id = 72'u64 + uint64(i)
         let light = session.offer(id, 256'u64 * MiB)
         check light.queued
         check light.diagnostic.message == "waiting on host memory"
-        check "set aside" in light.diagnostic.detail
+        check "set aside for lease " in light.diagnostic.detail
+        check "10.00 GiB" in light.diagnostic.detail
         lights.add(id)
-        # Had it been granted, its tree would now hold that memory.
-        check session.pollFor(70).queued
+      holder.lease.release()
       writeMeminfo(procRoot, 64'u64 * GiB, 11'u64 * GiB)
       # Each GrantNext delivers at most one grant: collect them all.
       var decided: Table[uint64, OfferedLease]
@@ -487,6 +521,36 @@ when defined(linux):
           leases.add(decision.lease)
       for lease in leases.mitems:
         lease.release()
+      check runCli("config", "unset", "admission.max-wait",
+        "--file", file).code == 0
+      writeMeminfo(procRoot, 64'u64 * GiB, 20'u64 * GiB)
+
+    test "a starved heavy request held by memory used outside RunQuota sets nothing aside":
+      # 9 GiB available and no lease holds memory: the 8 GiB request's
+      # shortfall is outside RunQuota, which no light request's waiting can
+      # free. It waits, and light requests keep being granted. Fails when
+      # it sets memory aside (it would stall every light request on the
+      # host behind memory RunQuota cannot give back).
+      writeMeminfo(procRoot, 64'u64 * GiB, 9'u64 * GiB)
+      check runCli("config", "set", "admission.max-wait", "1s",
+        "--file", file).code == 0
+      let heavy = session.offer(80, 8'u64 * GiB)
+      check heavy.queued
+      sleep(1200)
+      for i in 0 ..< 3:
+        var light = session.offer(81'u64 + uint64(i), 256'u64 * MiB)
+        check light.lease.active and not light.queued
+        light.lease.release()
+      check session.pollFor(80).queued
+      writeMeminfo(procRoot, 64'u64 * GiB, 11'u64 * GiB)
+      var granted = session.pollFor(80)
+      for _ in 0 ..< 10:
+        if not granted.queued: break
+        granted = session.pollFor(80)
+      check granted.lease.active and not granted.queued
+      granted.lease.release()
+      check runCli("config", "unset", "admission.max-wait",
+        "--file", file).code == 0
       writeMeminfo(procRoot, 64'u64 * GiB, 20'u64 * GiB)
 
     test "an unreadable meminfo is an unavailable signal, not zero free":
@@ -505,9 +569,66 @@ when defined(linux):
     session.closeSession()
     client.close()
     daemon.stop()
+    if hadScope: putEnv("RUNQUOTA_ENDPOINT_SCOPE", previousScope)
+    else: delEnv("RUNQUOTA_ENDPOINT_SCOPE")
     restorePrivateBrokerPolicy(policy)
     restorePrivateBrokerOwner(privateOwner)
     removeScratchRoot(root)
+
+when defined(linux):
+  suite "a daemon outside the private scope ignores RUNQUOTA_PROC_ROOT":
+    test "neither its memory budget nor its samples come from the variable":
+      # A daemon on a shared endpoint scope (here a scratch socket in the
+      # host scope, as the per-user shared daemon runs) must read the real
+      # /proc for both: the built-in memory budget (75% of physical memory)
+      # and the fit rule's sample. Fails when the variable is honoured
+      # without RUNQUOTA_ENDPOINT_SCOPE=private, for either.
+      let privateOwner = bindPrivateBrokerOwnerToCaller()
+      defer: restorePrivateBrokerOwner(privateOwner)
+      let hadScope = existsEnv("RUNQUOTA_ENDPOINT_SCOPE")
+      let previousScope = getEnv("RUNQUOTA_ENDPOINT_SCOPE")
+      delEnv("RUNQUOTA_ENDPOINT_SCOPE")
+      defer:
+        if hadScope: putEnv("RUNQUOTA_ENDPOINT_SCOPE", previousScope)
+      var policy: PrivateBrokerCallerPolicyBinding
+      defer: restorePrivateBrokerPolicy(policy)
+      let root = scratchRoot("shared-scope")
+      defer: removeScratchRoot(root)
+      let socket = rendezvousDir(root, policy) / "d.sock"
+      let state = hostStateDir(root)
+      let procRoot = root / "proc"
+      createDir(procRoot)
+      # A fake host of 4 TiB, almost all free: its figures must not appear.
+      writeMeminfo(procRoot, 4096'u64 * GiB, 4000'u64 * GiB)
+      let file = root / "runquotad.toml"
+      writeFile(file, "schema = \"runquota.host-config.v1\"\n[memory]\n" &
+        "floor_bytes = 0\nwarning = \"100\"\ncritical = \"100\"\n")
+      putEnv("RUNQUOTA_SOCKET", socket)
+      var real = 0'u64
+      for line in readFile("/proc/meminfo").splitLines():
+        if line.startsWith("MemTotal:"):
+          real = parseBiggestUInt(line.splitWhitespace()[1]).uint64 * KiB
+      var daemon = startDaemon(socket, file, state, procRoot,
+        budgetFlags = false)
+      defer: daemon.stop()
+      var client = connect(endpointForPath(socket))
+      defer: client.close()
+      # The built-in budget is a share of the REAL physical memory.
+      let topology = parseJson(client.inspectionJson("topology"))
+      var budget = 0'u64
+      for machine in topology["machines"]:
+        if machine["id"].getStr == "local":
+          budget = uint64(machine["memory_bytes"].getBiggestInt)
+      check budget > 0'u64
+      check budget < real
+      # And the sample a heavy decision takes is the real host's.
+      var session = client.registerSession("memfit-shared", "1")
+      var heavy = session.offer(1, 512'u64 * MiB)
+      check heavy.lease.active and not heavy.queued
+      let sample = client.pressure()["last_sample"]
+      check uint64(sample["total_bytes"].getBiggestInt) == real
+      heavy.lease.release()
+      session.closeSession()
 
 when defined(macosx):
   suite "memory-heavy grants on macOS: the source is host_statistics64":

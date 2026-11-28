@@ -270,12 +270,11 @@ admission pass:
    count: the smaller of `size` minus `c_min` and the ARC's evictable buffers
    (`mru_evictable_data`, `mru_evictable_metadata`, `mfu_evictable_data`,
    `mfu_evictable_metadata` of `/proc/spl/kstat/zfs/arcstats`; a figure the
-   module does not print counts as nothing). On macOS it is the free,
-   speculative, file-backed and purgeable pages of
-   `host_statistics64(HOST_VM_INFO64)` (what `vm_stat` prints as `Pages
-   free`, `Pages speculative`, `File-backed pages` and `Pages purgeable`)
-   times the kernel's page size: what the kernel can hand out without
-   compressing or swapping.
+   module does not print counts as nothing). On macOS it is what `vm_stat`
+   prints as `Pages free`, `File-backed pages` and `Pages purgeable` (from
+   `host_statistics64(HOST_VM_INFO64)`; speculative pages are counted once,
+   among the file-backed ones) times the kernel's page size: what the
+   kernel can hand out without compressing or swapping.
 2. **The host is not under pressure.** The share of memory in use (total minus
    available) is below `warning`. At or above it the level is *warning*, and
    above `critical` it is *critical*. Either level holds memory-heavy
@@ -307,13 +306,19 @@ A held request waits with the reason `waiting on host memory` and the
 figures it was judged by (available, request, floor, the share in use and the
 level), and is reconsidered at the daemon's next admission pass: when a
 lease is offered, finished or released, or a waiting client asks for its
-grant. It keeps its place in the queue order: once it is starved
-(`admission.max-wait`) or is the head of the order, its request plus the
-floor is set aside from the pass's reading, and every later grant in that
-pass, lighter requests included, is judged against what is left, so lighter
-requests cannot keep taking the memory it waits for. A memory-heavy request
-whose memory plus the floor is more than the host's total memory can never
-fit, and is refused when it is offered, like a request larger than the
+grant. It keeps its place in the queue order. Before the grants of each
+pass, every queued memory-heavy request that is starved
+(`admission.max-wait`), that the budget would grant, and whose shortfall
+RunQuota's own leases will give back (its request plus the floor is at most
+the available memory plus the memory granted leases hold) has its request
+plus the floor set aside from the pass's reading; every grant in that pass,
+lighter requests included, is judged against what is left, so lighter
+requests cannot keep taking the memory it waits for, and their reason names
+the lease they wait behind. A request held by memory used outside RunQuota
+sets nothing aside: holding RunQuota's lighter work could not free that
+memory. A memory-heavy request whose memory plus the floor is more than the
+host's total memory (the latest reading's, so it follows a resized VM) can
+never fit, and is refused when it is offered, like a request larger than the
 budget.
 
 The cost is one read of `/proc/meminfo` (and of `arcstats` on a ZFS host),

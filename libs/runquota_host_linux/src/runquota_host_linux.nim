@@ -311,14 +311,16 @@ when defined(linux):
     reclaimable = min(shrinkable, evictable)
     true
 
-  proc sampleLinuxAvailableMemory*(root = procRoot()): HostAvailableMemorySample =
+  proc sampleLinuxAvailableMemory*(root: string): HostAvailableMemorySample =
     ## `MemTotal` and `MemAvailable` from `<root>/meminfo`
     ## (https://man7.org/linux/man-pages/man5/proc_meminfo.5.html), plus what
     ## the ZFS ARC can give back when `<root>/spl/kstat/zfs/arcstats` exists
     ## (`parseArcReclaimable`): the kernel leaves the ARC out of
-    ## `MemAvailable` although the ARC shrinks under pressure. `root` is `/proc` unless `RUNQUOTA_PROC_ROOT`
-    ## names another, which is how tests give the daemon figures of their
-    ## own.
+    ## `MemAvailable` although the ARC shrinks under pressure. `root` is
+    ## the caller's choice, `/proc` except
+    ## in a private-scope test daemon (`runquota_daemon/host_memory`
+    ## `memoryProcRoot`); there is deliberately no default, so no caller
+    ## picks up `RUNQUOTA_PROC_ROOT` by accident.
     const source = "linux-proc-meminfo"
     var text = ""
     try:
@@ -401,16 +403,18 @@ when defined(linux):
     except CatchableError as error:
       unavailableProcessTreeTelemetrySample("linux-procfs", rootProcessId, error.msg)
 
-  proc currentMemoryAvailable*(): uint64 =
-    try: parseMeminfoBytes(procRoot() / "meminfo", "MemAvailable")
+  proc currentMemoryAvailable*(root: string): uint64 =
+    try: parseMeminfoBytes(root / "meminfo", "MemAvailable")
     except CatchableError: 0'u64
 
-  proc totalMemory*(): uint64 =
-    try: parseMeminfoBytes(procRoot() / "meminfo", "MemTotal")
+  proc totalMemory*(root: string): uint64 =
+    ## `MemTotal` of `<root>/meminfo`, 0 when it cannot be read. The root is
+    ## explicit, as for the sampler.
+    try: parseMeminfoBytes(root / "meminfo", "MemTotal")
     except CatchableError: 0'u64
 
 else:
-  proc sampleLinuxAvailableMemory*(root = ""): HostAvailableMemorySample =
+  proc sampleLinuxAvailableMemory*(root: string): HostAvailableMemorySample =
     unavailableMemorySample("linux-proc-meminfo",
       "backend is only active on Linux")
 
@@ -421,5 +425,5 @@ else:
       "backend is only active on Linux"
     )
 
-  proc currentMemoryAvailable*(): uint64 = 0'u64
-  proc totalMemory*(): uint64 = 0'u64
+  proc currentMemoryAvailable*(root: string): uint64 = 0'u64
+  proc totalMemory*(root: string): uint64 = 0'u64

@@ -891,25 +891,13 @@ proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
   # THE HOST MEMORY THE FIT RULE READS: the procfs root (a test's only in
   # a private-scope daemon), and the total, read once.
   block:
-    # A daemon on any endpoint but the canonical host-wide one (a named
-    # `--socket`, a private-scope invocation) is not the host's authority;
-    # only the host-wide daemon is barred from `RUNQUOTA_PROC_ROOT`.
-    var privateScope = false
-    when defined(posix):
-      privateScope = effectiveConfig.endpoint.path !=
-        hostWideEndpointDir / endpointSocketName
-      try:
-        if rendezvousPolicy().scope == rendezvousPrivate:
-          privateScope = true
-      except CatchableError:
-        discard
-    result.memoryProcRoot = memorySampleProcRoot(privateScope,
-      getEnv("RUNQUOTA_PROC_ROOT", ""))
-    when defined(linux) or defined(macosx):
-      if effectiveConfig.pressureSource == pressureSourceHost:
-        let first = sampleHostMemory(result.memoryProcRoot)
-        if first.ok:
-          result.hostMemoryTotalBytes = first.totalBytes
+    # `RUNQUOTA_PROC_ROOT` only with `RUNQUOTA_ENDPOINT_SCOPE=private`
+    # (`host_memory.memoryProcRoot`): a positive signal, the same one the
+    # memory budget's `hostPhysicalMemoryBytes` takes. The total is
+    # `MemTotal` alone (no arcstats read at start); every pass's sample
+    # replaces it.
+    result.memoryProcRoot = memoryProcRootFromEnvironment()
+    result.hostMemoryTotalBytes = hostPhysicalMemoryBytes(result.memoryProcRoot)
   for row in loadLearnedEstimates(effectiveConfig.estimateDbPath):
     # A cleared declaration is no declaration: a reset deletes its row, and
     # one written as zeros by an earlier build is not loaded, so it neither
@@ -1826,6 +1814,9 @@ proc passMemorySample(daemon: var RunQuotaDaemon): HostAvailableMemorySample =
   if daemon.memoryPass.active and daemon.memoryPass.sampled:
     return daemon.memoryPass.sample
   result = sampleHostMemory(daemon.memoryProcRoot)
+  if result.ok and result.totalBytes > 0'u64:
+    # The newest total: a VM's memory can be resized under the daemon.
+    daemon.hostMemoryTotalBytes = result.totalBytes
   inc daemon.memorySamples
   daemon.lastMemorySample = result
   daemon.lastMemorySampleMillis = max(1'i64, monoMillis())
@@ -1858,8 +1849,16 @@ proc configuredPressureAvailable(daemon: var RunQuotaDaemon): bool =
       return false
     raw in ["low", "normal", "ok", "warning", "warn", "critical", "crit"]
 
+proc setAsideText(daemon: RunQuotaDaemon): string =
+  ## "lease 12 (10.00 GiB), lease 15 (6.00 GiB)": what a light request held
+  ## by the set-aside waits behind.
+  var parts: seq[string] = @[]
+  for id, bytes in daemon.memoryPass.setAsideFor.pairs:
+    parts.add("lease " & $id & " (" & gib(bytes) & ")")
+  parts.join(", ")
+
 proc hostMemoryAllows(daemon: var RunQuotaDaemon; leaseId: uint64;
-                      resources: ResourceVector; starvedOrHead: bool): bool =
+                      resources: ResourceVector): bool =
   ## THE MEMORY-HEAVY GRANT RULE, asked only of a request the ledger would
   ## grant now (`tryPromoteQueued` calls it after `fitsNow` or a reclaim
   ## width, never before): that is the grant decision the spec charges one
@@ -1868,12 +1867,11 @@ proc hostMemoryAllows(daemon: var RunQuotaDaemon; leaseId: uint64;
   ## pass (`memoryPass.held`), so its waiting diagnostic is this decision's
   ## and costs no second read.
   ##
-  ## STARVATION. A held memory-heavy request that is starved or the head of
-  ## the order (`starvedOrHead`) has its request plus the floor set aside
-  ## from the pass's sample, and every later grant in the pass is judged
-  ## against what is left -- a request below the threshold too, which then
-  ## reads the sample already taken. Otherwise lighter requests could keep
-  ## taking the memory it waits for, and it would never be granted.
+  ## STARVATION (`computeSetAside`, before the grants): memory set aside for
+  ## starved memory-heavy requests is taken off every judgement in the pass
+  ## -- a request below the threshold too, which then reads the sample
+  ## already taken -- except a request's own share. Otherwise lighter
+  ## requests could keep taking the memory it waits for.
   if not daemon.hostFitRuleApplies():
     return true
   if resources.memory.value < daemon.config.memoryPressureHeavyBytes.value:
@@ -1883,7 +1881,7 @@ proc hostMemoryAllows(daemon: var RunQuotaDaemon; leaseId: uint64;
       return true
     let light = judgeLightFit(daemon.memoryPass.sample,
       resources.memory.value, daemon.memoryPass.grantedBytes,
-      daemon.memoryPass.setAsideBytes)
+      daemon.memoryPass.setAsideBytes, daemon.setAsideText())
     if light.allowed:
       return true
     daemon.memoryPass.held[leaseId] = diagnostic(diagDenied,
@@ -1902,23 +1900,22 @@ proc hostMemoryAllows(daemon: var RunQuotaDaemon; leaseId: uint64;
       )
       return false
     return true
+  let own = daemon.memoryPass.setAsideFor.getOrDefault(leaseId, 0'u64)
   let verdict = judgeMemoryFit(memory, resources.memory.value,
     daemon.memoryPass.grantedBytes, daemon.config.memoryFloorBytes,
     daemon.config.memoryWarningPct, daemon.config.memoryCriticalPct,
-    daemon.memoryPass.setAsideBytes)
+    daemon.memoryPass.setAsideBytes - min(own,
+      daemon.memoryPass.setAsideBytes))
   if verdict.allowed:
+    # It is granted next (every caller grants on true): its share of the
+    # set-aside becomes a grant of the pass instead.
+    if own > 0'u64:
+      daemon.memoryPass.setAsideBytes -= min(own,
+        daemon.memoryPass.setAsideBytes)
+      daemon.memoryPass.setAsideFor.del(leaseId)
     return true
   daemon.memoryPass.held[leaseId] = diagnostic(diagDenied,
     "waiting on host memory", verdict.detail)
-  if starvedOrHead and daemon.memoryPass.active and
-      leaseId notin daemon.memoryPass.setAsideFor:
-    daemon.memoryPass.setAsideFor.incl(leaseId)
-    let need = resources.memory.value +
-      min(daemon.config.memoryFloorBytes,
-        high(uint64) - resources.memory.value)
-    let total = daemon.memoryPass.setAsideBytes
-    daemon.memoryPass.setAsideBytes =
-      if total > high(uint64) - need: high(uint64) else: total + need
   false
 
 proc pressureAllows(daemon: var RunQuotaDaemon; resources: ResourceVector;
@@ -2086,7 +2083,8 @@ proc waitingDiagnostic(daemon: var RunQuotaDaemon;
     # Held by the memory-heavy grant rule in this pass: its figures.
     return daemon.memoryPass.held[lease.id.value]
   if daemon.memoryPass.active and lease.id.value notin daemon.memoryPass.reached and
-      lease.queueDiagnostic.message.startsWith("waiting on host memory"):
+      lease.queueDiagnostic.message in ["waiting on host memory",
+        "waiting on host memory pressure"]:
     # Not reached by this pass (its decision limit): the last pass that
     # judged it held it on host memory, and nothing since says otherwise.
     return lease.queueDiagnostic
@@ -5352,17 +5350,82 @@ proc enforceBenchmarkBounds(daemon: var RunQuotaDaemon) =
     if daemon.activeBenchmarkCount > 0'u32:
       dec daemon.activeBenchmarkCount
 
+proc computeSetAside(daemon: var RunQuotaDaemon;
+                     pending: openArray[PendingRequest];
+                     policy: AdmissionPolicy) =
+  ## THE SET-ASIDE, BEFORE THE GRANTS OF A PASS (reprobuild-pm
+  ## `spec/Build-Engine-And-Scheduler.md` § "Memory pressure feedback",
+  ## *Starvation and requests that cannot fit*). Every queued memory-heavy
+  ## request that is starved (`admission.max-wait`), that the ledger would
+  ## grant now, and whose shortfall RunQuota itself can cure has its request
+  ## plus the floor set aside from the pass's sample. Curable: request +
+  ## floor <= the sample's available memory + the memory granted RunQuota
+  ## leases hold, which they will give back. A shortfall of memory used
+  ## outside RunQuota sets nothing aside: holding RunQuota's lighter work
+  ## cannot free it, and would stall every light request on the host.
+  ##
+  ## Decided for the whole pass before any grant, so a starved request late
+  ## in the order (another owner's lighter jobs first, by fair share) is
+  ## protected from the grants ahead of it too. The sample is read only when
+  ## there is such a request, and is the one the pass then reuses.
+  if not daemon.hostFitRuleApplies():
+    return
+  var starved: seq[(uint64, uint64)] = @[]
+  for request in pending:
+    if not request.isStarved(policy):
+      continue
+    let lease = daemon.leases[request.id]
+    let memory = lease.resources.memory.value
+    if memory < daemon.config.memoryPressureHeavyBytes.value:
+      continue
+    if not daemon.benchmarkGateAllows(lease):
+      continue
+    if not daemon.fitsNow(lease.minimumResources(), ownerKeyOf(lease.peer),
+        className = lease.className):
+      continue
+    let need = memory + min(daemon.config.memoryFloorBytes,
+      high(uint64) - memory)
+    starved.add((request.id, need))
+  if starved.len == 0:
+    return
+  let sample = daemon.passMemorySample()
+  if not sample.ok:
+    return
+  var held = 0'u64
+  for lease in daemon.leases.values:
+    if lease.state.isResourceActive and lease.parentLeaseId == 0'u64 and
+        lease.resources.resolvedMachineId() == DefaultMachineId:
+      let memory = lease.resources.memory.value
+      held = if held > high(uint64) - memory: high(uint64) else: held + memory
+  let curableUpTo =
+    if sample.availableBytes > high(uint64) - held: high(uint64)
+    else: sample.availableBytes + held
+  for (id, need) in starved:
+    if need > curableUpTo:
+      continue
+    daemon.memoryPass.setAsideFor[id] = need
+    let total = daemon.memoryPass.setAsideBytes
+    daemon.memoryPass.setAsideBytes =
+      if total > high(uint64) - need: high(uint64) else: total + need
+
+
 proc tryPromoteQueued(daemon: var RunQuotaDaemon; maxDecisions: uint32 = high(
     uint32)): seq[uint64] =
   # ONE HOST MEMORY SAMPLE PER PASS, AT MOST: the first memory-heavy
   # request the ledger would grant takes it (`hostMemoryAllows`), the rest
   # of the pass reuses it, and each grant is taken off it.
-  doAssert not daemon.memoryPass.active,
-    "tryPromoteQueued re-entered: one admission pass at a time"
+  if daemon.memoryPass.active:
+    # One admission pass at a time: a nested one would reset the pass's
+    # sample, set-aside and grants under the pass in progress. Nothing calls
+    # it re-entrantly; if something ever does, say so and decide nothing.
+    try:
+      stderr.writeLine("runquotad: internal error: an admission pass was " &
+        "started inside another; the inner one is skipped")
+    except IOError:
+      discard
+    return @[]
   daemon.memoryPass = HostMemoryPass(active: true)
   defer: daemon.memoryPass.active = false
-  # The head of the order: the first request this pass's plans yield.
-  var headSeen = false
   # Before deciding what fits, stop counting what is no longer there.
   discard daemon.reapLostLeases()
   daemon.enforceBenchmarkBounds()
@@ -5406,6 +5469,9 @@ proc tryPromoteQueued(daemon: var RunQuotaDaemon; maxDecisions: uint32 = high(
     maxWaitMillis: daemon.config.admissionMaxWaitMillis,
     capacityCpuMilli: uint64(daemon.config.cpuSlots.value),
     capacityMemoryBytes: daemon.config.memoryBytes.value)
+  # The memory set aside for starved memory-heavy requests, for the whole
+  # pass, before any grant.
+  daemon.computeSetAside(pending, policy)
   var promoted = 0'u32
   var candidate: PendingRequest
   # THE FIRST REQUEST IN ADMISSION ORDER THAT WAITS FOR CAPACITY, if any. It
@@ -5441,8 +5507,6 @@ proc tryPromoteQueued(daemon: var RunQuotaDaemon; maxDecisions: uint32 = high(
     var reservedPlan = planAdmission(reservedPending, daemon.ownerLoads(),
       policy)
     while promoted < maxDecisions and reservedPlan.next(candidate):
-      let isHead = not headSeen
-      headSeen = true
       daemon.memoryPass.reached.incl(candidate.id)
       let lease = daemon.leases[candidate.id]
       var pressureDiagnostic: Diagnostic
@@ -5456,8 +5520,7 @@ proc tryPromoteQueued(daemon: var RunQuotaDaemon; maxDecisions: uint32 = high(
         continue
       if daemon.fitsNow(minimum, ownerKeyOf(lease.peer),
           className = lease.className):
-        if not daemon.hostMemoryAllows(candidate.id, lease.resources,
-            candidate.starved or isHead):
+        if not daemon.hostMemoryAllows(candidate.id, lease.resources):
           # Not held for, like any memory pressure: no grant frees host
           # memory used outside RunQuota.
           continue
@@ -5494,8 +5557,6 @@ proc tryPromoteQueued(daemon: var RunQuotaDaemon; maxDecisions: uint32 = high(
   # free capacity changed what runs.
   var reclaim: ReclaimView
   while promoted < maxDecisions and plan.next(candidate):
-    let isHead = not headSeen
-    headSeen = true
     daemon.memoryPass.reached.incl(candidate.id)
     var lease = daemon.leases[candidate.id]
     var pressureDiagnostic: Diagnostic
@@ -5514,8 +5575,7 @@ proc tryPromoteQueued(daemon: var RunQuotaDaemon; maxDecisions: uint32 = high(
     let reclaimable =
       if fitsLedger: 0'u32 else: daemon.reclaimWidth(reclaim, lease, now)
     if (fitsLedger or reclaimable > 0'u32) and
-        not daemon.hostMemoryAllows(candidate.id, lease.resources,
-          candidate.starved or isHead):
+        not daemon.hostMemoryAllows(candidate.id, lease.resources):
       # THE LEDGER WOULD GRANT IT, HOST MEMORY DOES NOT. Not held for, as
       # memory pressure never is: capacity freeing up does not free host
       # memory used outside RunQuota.
