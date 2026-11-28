@@ -261,6 +261,20 @@ else:
           other
         check not procLocksHeld(gone, [path], 4242)
         check scans == ProcLocksScans
+        # The lock's own line, exactly: a blocked waiter of the same pid
+        # holds nothing, and another pid that ends in the same digits is
+        # another process.
+        let devIno = toHex(major, 2).toLowerAscii & ":" &
+          toHex(minor, 2).toLowerAscii & ":" & $info.st_ino
+        check not procLocksHeld(proc (): string =
+          "1: -> FLOCK  ADVISORY  WRITE 4242 " & devIno & " 0 EOF\n",
+          [path], 4242)
+        check not procLocksHeld(proc (): string =
+          "1: FLOCK  ADVISORY  WRITE 14242 " & devIno & " 0 EOF\n",
+          [path], 4242)
+        check procLocksHeld(proc (): string =
+          other & "1: -> FLOCK  ADVISORY  WRITE 4242 " & devIno &
+          " 0 EOF\n" & held, [path], 4242)
         # An unreadable /proc/locks is not a held lock either.
         check not procLocksHeld(proc (): string =
           raise newException(IOError, "no /proc"), [path], 4242)

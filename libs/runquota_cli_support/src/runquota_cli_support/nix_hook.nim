@@ -616,16 +616,36 @@ when defined(posix):
     ## 3225 of 60000 scans missed a held flock; beside per-lock churn, 8 of
     ## 60000. A scan that FINDS the lock is always right, so the first one
     ## that does answers; only `scans` misses in a row answer "free".
+    ##
+    ## Each scan is searched for the lock's own line, not parsed whole: the
+    ## file can hold thousands of lines on a busy host, and a probe that
+    ## parsed every line of four scans would delay every release (the
+    ## kernel writes `<pid> <major>:<minor>:<inode> ` with `%02x` device
+    ## numbers, `lock_get_status` in `fs/locks.c`; a blocked waiter's line,
+    ## marked `->`, holds nothing and is skipped).
+    var needles: seq[string] = @[]
+    for path in paths:
+      var info: Stat
+      if stat(path.cstring, info) == 0:
+        needles.add(" " & $pid & " " &
+          toHex(deviceMajor(info.st_dev), 2).toLowerAscii & ":" &
+          toHex(deviceMinor(info.st_dev), 2).toLowerAscii & ":" &
+          $uint64(info.st_ino) & " ")
+    if needles.len == 0:
+      return false
     for _ in 0 ..< max(1, scans):
       var text = ""
       try:
         text = readLocks()
       except IOError, OSError:
         continue
-      let locks = parseProcLocks(text)
-      for path in paths:
-        if locks.lockHeldBy(path, pid):
-          return true
+      for needle in needles:
+        var at = text.find(needle)
+        while at >= 0:
+          let lineStart = text.rfind('\n', 0, at) + 1
+          if "->" notin text[lineStart ..< at]:
+            return true
+          at = text.find(needle, at + needle.len)
     false
 
   proc anyLockHeldBy*(paths: openArray[string]; pid: int): bool =
