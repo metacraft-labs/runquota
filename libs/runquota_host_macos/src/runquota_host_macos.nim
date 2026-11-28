@@ -12,6 +12,48 @@ const libraryName* = "runquota_host_macos"
 proc libraryInfo*(): macosTypes.LibraryInfo =
   macosTypes.LibraryInfo(name: libraryName)
 
+type
+  VmPageCounts* = object
+    ## The `host_statistics64(HOST_VM_INFO64)` counters the available-memory
+    ## figure is made of, and the page size they count in. A plain record so
+    ## the formula (`macosAvailableBytes`) is pure arithmetic, testable on
+    ## every platform with numbers chosen to expose each way of getting it
+    ## wrong; the sampler fills it from the kernel.
+    freeCount*: uint64
+      ## `free_count`: free pages, speculative ones INCLUDED.
+    speculativeCount*: uint64
+      ## `speculative_count`.
+    externalCount*: uint64
+      ## `external_page_count`: file-backed pageable pages, speculative ones
+      ## included.
+    purgeableCount*: uint64
+      ## `purgeable_count`.
+    inactiveCount*: uint64
+      ## `inactive_count`: read, deliberately not counted.
+    pageSize*: uint64
+      ## `vm_kernel_page_size`.
+
+proc macosAvailableBytes*(counts: VmPageCounts; totalBytes: uint64): uint64 =
+  ## What the kernel can hand out without compressing or swapping anonymous
+  ## memory: `free_count` minus `speculative_count`, plus
+  ## `external_page_count` and `purgeable_count`, times the kernel's page
+  ## size -- vm_stat's `Pages free` + `File-backed pages` + `Pages
+  ## purgeable` (reprobuild-pm `spec/Build-Engine-And-Scheduler.md`
+  ## § "Memory pressure feedback"). Never above `totalBytes`.
+  ##
+  ## SPECULATIVE PAGES ARE COUNTED TWICE BY THE KERNEL'S COUNTERS: XNU's
+  ## `vm_stats` puts them in `free_count`, and `vm_page_speculate` also
+  ## counts each one as a pageable external page, so they are in
+  ## `external_page_count` too (xnu `osfmk/vm/vm_resident.c`). They are taken
+  ## out of `free_count` and counted once, among the file-backed pages.
+  ## Inactive pages are not counted: many are anonymous, and reclaiming them
+  ## means compression or swap.
+  let free = counts.freeCount - min(counts.freeCount, counts.speculativeCount)
+  let pages = free + counts.externalCount + counts.purgeableCount
+  if counts.pageSize > 0'u64 and pages > high(uint64) div counts.pageSize:
+    return totalBytes
+  min(totalBytes, pages * counts.pageSize)
+
 when defined(macosx):
   # host_statistics64(HOST_VM_INFO64): <mach/host_info.h>, <mach/vm_statistics.h>
   # (https://developer.apple.com/documentation/kernel/1502863-host_statistics64).
@@ -61,14 +103,8 @@ when defined(macosx):
   proc sampleMacosAvailableMemory*(): HostAvailableMemorySample =
     ## The memory-heavy grant's one sample on macOS (reprobuild-pm
     ## `spec/Build-Engine-And-Scheduler.md` § "Memory pressure feedback",
-    ## the 2026-11-28 amendment): `free_count` minus `speculative_count`,
-    ## plus `external_page_count` (file-backed) and `purgeable_count`, of one
-    ## `host_statistics64(HOST_VM_INFO64)` call, times the kernel's page size
-    ## (`vm_kernel_page_size`) -- what the kernel can hand out without
-    ## compressing or swapping anonymous memory. These are `vm_stat`'s
-    ## `Pages free`, `File-backed pages` and `Pages purgeable`. Inactive
-    ## pages are not counted: many are anonymous, and reclaiming them means
-    ## compression or swap.
+    ## the 2026-11-28 amendment): `macosAvailableBytes` of one
+    ## `host_statistics64(HOST_VM_INFO64)` call and the kernel's page size.
     ## It replaces the `/usr/bin/memory_pressure -Q` process the daemon
     ## started for every sample: a call into the kernel, no process, no
     ## pipe, nothing for a concurrent spawn on another thread to inherit.
@@ -82,18 +118,13 @@ when defined(macosx):
     if kr != 0:
       return unavailableMemorySample(source,
         "host_statistics64(HOST_VM_INFO64) failed: kern_return_t " & $kr)
-    let page = uint64(vmKernelPageSize)
-    # SPECULATIVE PAGES ARE COUNTED TWICE BY THE KERNEL'S COUNTERS: XNU's
-    # `vm_stats` puts them in `free_count`, and `vm_page_speculate` also
-    # counts each one as a pageable external page, so they are in
-    # `external_page_count` too (xnu `osfmk/vm/vm_resident.c`). They are
-    # taken out of `free_count` -- vm_stat's `Pages free` is exactly that --
-    # and counted once, among the file-backed pages.
-    let free = uint64(stats.free_count) -
-      min(uint64(stats.free_count), uint64(stats.speculative_count))
-    let pages = free + uint64(stats.external_page_count) +
-      uint64(stats.purgeable_count)
-    let available = min(total, pages * page)
+    let available = macosAvailableBytes(VmPageCounts(
+      freeCount: uint64(stats.free_count),
+      speculativeCount: uint64(stats.speculative_count),
+      externalCount: uint64(stats.external_page_count),
+      purgeableCount: uint64(stats.purgeable_count),
+      inactiveCount: uint64(stats.inactive_count),
+      pageSize: uint64(vmKernelPageSize)), total)
     HostAvailableMemorySample(ok: true, source: source, totalBytes: total,
       availableBytes: available, baseAvailableBytes: available,
       reclaimableCacheBytes: 0'u64)

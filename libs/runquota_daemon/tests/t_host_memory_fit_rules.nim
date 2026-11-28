@@ -28,6 +28,7 @@ import runquota_core
 import runquota_daemon/host_config
 import runquota_daemon/memory_fit
 import runquota_daemon/host_memory
+import runquota_host_macos
 when defined(linux):
   import runquota_host_linux
 
@@ -210,6 +211,32 @@ suite "judgeMemoryFit: one sample, two rules":
     check arc.allowed
     check "ZFS ARC above c_min 3.00 GiB" in arc.detail
 
+suite "macOS available memory, as arithmetic":
+  test "free less speculative, plus file-backed and purgeable, times the kernel page size":
+    # Fixed counters chosen so every way of getting it wrong moves the
+    # result: speculative pages counted twice (they are in free_count AND in
+    # external_page_count), inactive pages counted, the wrong page size.
+    # Pure arithmetic, so it runs and catches those on every platform; the
+    # live vm_stat comparison (macOS only) is a sanity check on top.
+    let counts = VmPageCounts(freeCount: 100_000, speculativeCount: 30_000,
+      externalCount: 50_000, purgeableCount: 5_000, inactiveCount: 70_000,
+      pageSize: 16_384)
+    let total = 128'u64 * GiB
+    # (100000 - 30000 + 50000 + 5000) pages x 16 KiB = 125000 x 16384.
+    check macosAvailableBytes(counts, total) == 125_000'u64 * 16_384'u64
+    # The three mistakes, each a different figure: speculative twice
+    # (155000 pages), inactive counted (195000), a 4 KiB page (31250 x 16K).
+    check macosAvailableBytes(counts, total) != 155_000'u64 * 16_384'u64
+    check macosAvailableBytes(counts, total) != 195_000'u64 * 16_384'u64
+    check macosAvailableBytes(counts, total) != 125_000'u64 * 4_096'u64
+    # Never above physical memory.
+    check macosAvailableBytes(counts, 1'u64 * GiB) == 1'u64 * GiB
+    # A speculative count above free (counters read a moment apart) floors
+    # at zero free pages rather than wrapping.
+    var odd = counts
+    odd.speculativeCount = 200_000
+    check macosAvailableBytes(odd, total) == 55_000'u64 * 16_384'u64
+
 suite "which procfs root the daemon reads host memory from":
   test "RUNQUOTA_PROC_ROOT is honoured only with RUNQUOTA_ENDPOINT_SCOPE=private":
     # Only a positive signal lets the variable in: the host-wide daemon and
@@ -350,7 +377,6 @@ when defined(linux):
 
 when defined(macosx):
   import std/osproc
-  import runquota_host_macos
 
   suite "sampleMacosAvailableMemory against vm_stat":
     test "vm_stat's free + file-backed + purgeable pages, times the kernel page size":
@@ -402,7 +428,10 @@ when defined(macosx):
       check pageSize > 0'u64
       let low = min(before.availableBytes, after.availableBytes)
       let high = max(before.availableBytes, after.availableBytes)
-      let margin = max(256'u64 * MiB, expected div 20)
+      # The noise is what the counters moved between the two readings that
+      # bracket vm_stat, plus a small allowance: a sanity check, not the
+      # check of the formula (that is the arithmetic case above).
+      let margin = (high - low) + 128'u64 * MiB
       check expected + margin >= low
       check expected <= high + margin
       # THE CONSISTENCY THAT SAYS SPECULATIVE PAGES ARE FILE-BACKED: every
