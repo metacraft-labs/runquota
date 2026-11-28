@@ -143,9 +143,12 @@ const
   QueueNoticeMillis* = 1000
     ## How long a request queues before a bridge on a terminal says it is
     ## waiting. Shorter waits are a normal admission and say nothing.
-  WitnessWaitMillis = 100
-    ## How long the bridge waits for the guard's report of an interrupt to
-    ## the command's whole group once the command died by it.
+  WitnessWaitMillis = 2000
+    ## How long the bridge waits at most for the guard's report of an
+    ## interrupt to the command's whole group once the command died by it,
+    ## or of a stop once the command stopped. The wait ends as soon as the
+    ## report is in, so only a signal sent to the command alone waits it
+    ## out; a loaded host can delay the guard's report well past 100 ms.
   SupervisePollMillis = 10
     ## How often a bridge whose lease does not resize checks its command for
     ## an exit or a stop.
@@ -694,18 +697,36 @@ when defined(posix):
     discard sigprocmask(SIG_UNBLOCK, mask, previous)
     discard kill(if death.toGroup: Pid(0) else: getpid(), sig)
 
+  var terminalFd: cint = -1
+    ## The session's controlling terminal (`/dev/tty`) while the command
+    ## runs, or -1 when the session has none.
+
+  proc openControllingTerminal() =
+    ## Opens the session's controlling terminal, whatever the standard
+    ## streams are: a tool reaches it through `/dev/tty` (a credential
+    ## prompt, `stty`) even when its stdin is a pipe, as make gives its
+    ## recipes, or /dev/null. Close-on-exec, so the command does not
+    ## inherit it; no controlling terminal is made of it.
+    terminalFd = posix.open(cstring("/dev/tty"),
+      O_RDWR or O_NOCTTY or O_CLOEXEC)
+
+  proc closeControllingTerminal() =
+    if terminalFd >= 0:
+      discard posix.close(terminalFd)
+      terminalFd = -1
+
   proc handTerminalTo(group: Pid): bool =
     ## Puts `group` in the terminal's foreground, as a shell does for a job
-    ## it starts, when this process is itself in front of a terminal on its
-    ## standard input; answers whether it did. Without it a tool that reads
-    ## or reconfigures the terminal (a credential prompt, a progress bar
-    ## that sets modes) would be stopped by SIGTTIN or SIGTTOU in its
-    ## background group. SIGTTOU is ignored around the call because a
+    ## it starts, when this process's group is in front of its session's
+    ## controlling terminal; answers whether it did. Without it a tool that
+    ## reads or reconfigures the terminal (a credential prompt, a progress
+    ## bar that sets modes, `stty`) would be stopped by SIGTTIN or SIGTTOU
+    ## in its background group. SIGTTOU is ignored around the call because a
     ## process changing the foreground group from the background gets one.
-    if isatty(STDIN_FILENO) == 0 or tcgetpgrp(STDIN_FILENO) != getpgrp():
+    if terminalFd < 0 or tcgetpgrp(terminalFd) != getpgrp():
       return false
     let previous = swapDisposition(SIGTTOU, SIG_IGN)
-    result = tcsetpgrp(STDIN_FILENO, group) == 0
+    result = tcsetpgrp(terminalFd, group) == 0
     discard swapDisposition(SIGTTOU, previous)
     if result:
       # The command may have touched the terminal before it was in front
@@ -713,24 +734,23 @@ when defined(posix):
       discard kill(Pid(-group), SIGCONT)
 
   proc takeTerminalBack() =
+    if terminalFd < 0:
+      return
     let previous = swapDisposition(SIGTTOU, SIG_IGN)
-    discard tcsetpgrp(STDIN_FILENO, getpgrp())
+    discard tcsetpgrp(terminalFd, getpgrp())
     discard swapDisposition(SIGTTOU, previous)
 
-  proc tcgetsid(fd: cint): Pid {.importc, header: "<termios.h>".}
-
   proc doesJobControl*(): bool =
-    ## Whether the bridge does job control for its command: its standard
-    ## input is the controlling terminal of its own session, so a shell
-    ## (or the session's terminal) can stop and continue it. With no such
-    ## terminal nothing above the bridge does job control, and a stop of
-    ## the command is someone else's -- a person pausing a build, a
-    ## supervisor throttling it, a memory cap freezing the tree -- which
-    ## whoever stopped it will continue.
-    isatty(STDIN_FILENO) != 0 and tcgetsid(STDIN_FILENO) == getsid(0)
+    ## Whether the bridge does job control for its command: its session has
+    ## a controlling terminal, so the terminal (and a shell) can stop and
+    ## continue it. With none, nothing above the bridge does job control,
+    ## and a stop of the command is someone else's -- a person pausing a
+    ## build, a supervisor throttling it, a memory cap freezing the tree --
+    ## which whoever stopped it will continue.
+    terminalFd >= 0
 
   proc followStop(child: var LaunchedProcess; group: Pid; jobControl: bool;
-                  handed: var bool) =
+                  guard: var GroupGuard; handed: var bool) =
     ## Passes a terminal stop of the command on to whoever waits for the
     ## bridge, as a shell does for a job, and continues the command when the
     ## bridge is continued. Without this a ^Z stops only the command's
@@ -739,9 +759,11 @@ when defined(posix):
     ## recover.
     ##
     ## ONLY TERMINAL STOPS, AND ONLY UNDER JOB CONTROL (`doesJobControl`):
-    ## SIGTSTP, SIGTTIN and SIGTTOU while the bridge's session has its
-    ## terminal. Any other stop -- SIGSTOP, or any stop with no terminal --
-    ## is left to whoever sent it: the bridge keeps waiting, its lease held,
+    ## SIGTSTP, SIGTTIN or SIGTTOU, sent to the command's whole group as the
+    ## terminal sends them (the guard witnessed it), while the bridge's
+    ## session has a controlling terminal. Any other stop -- SIGSTOP, any
+    ## stop sent to the command alone, any stop with no terminal -- is left
+    ## to whoever sent it: the bridge keeps waiting, its lease held,
     ## and the command finishes once that sender continues it. Stopping the
     ## bridge for such a stop would leave it stopped for good, since its
     ## sender continues the command and not the bridge, and stopping the
@@ -758,7 +780,8 @@ when defined(posix):
     ## exists.
     let stopSignal = child.takeStopSignal()
     if stopSignal == 0 or not jobControl or
-        stopSignal notin [SIGTSTP, SIGTTIN, SIGTTOU]:
+        stopSignal notin [SIGTSTP, SIGTTIN, SIGTTOU] or
+        not guard.takeGroupSignal(stopSignal, WitnessWaitMillis):
       return
     if handed:
       takeTerminalBack()
@@ -769,10 +792,11 @@ when defined(posix):
       discard kill(Pid(-group), SIGCONT)
 
   proc superviseCommand(child: var LaunchedProcess; group: Pid;
-                        jobControl: bool; handed: var bool) =
+                        jobControl: bool; guard: var GroupGuard;
+                        handed: var bool) =
     ## Waits for a command whose lease does not resize, following its stops.
     while not child.pollCompletion():
-      followStop(child, group, jobControl, handed)
+      followStop(child, group, jobControl, guard, handed)
       sleep(SupervisePollMillis)
 
   proc groupAlive(group: Pid): bool =
@@ -968,7 +992,7 @@ when defined(posix):
   proc followLeaseWidth(child: var LaunchedProcess; lease: var RunQuotaLease;
                         fifo: var JobserverFifo; grantedSlots: int;
                         verbose: bool; group: Pid; jobControl: bool;
-                        handed: var bool) =
+                        guard: var GroupGuard; handed: var bool) =
     ## While the command runs, keep the tokens in circulation equal to the
     ## lease's target: report the width held (`LeaseResized`) every
     ## `ResizePollMillis` and whenever it changes, and follow each answer.
@@ -982,7 +1006,7 @@ when defined(posix):
     while not child.pollCompletion():
       # A stopped command returns no tokens and the width it holds stays
       # reported: the job, and its lease, still exist.
-      followStop(child, group, jobControl, handed)
+      followStop(child, group, jobControl, guard, handed)
       let held = fifo.served + 1
       if held < target:
         discard fifo.issueTokens(target - held)
@@ -1150,6 +1174,8 @@ proc runJobserverVerb(args: seq[string];
     var ran = false
     var guard: GroupGuard
     defer: guard.standDown()
+    openControllingTerminal()
+    defer: closeControllingTerminal()
     try:
       lease.markStarting()
       var spec = commandSpec(command, env = env, stdio = inheritStdio,
@@ -1188,7 +1214,8 @@ proc runJobserverVerb(args: seq[string];
         stderr.writeLine("runquota jobserver: " & capNote)
       let group = Pid(child.processGroupId)
       # Before anything that can block: from here a kill of the bridge
-      # ends the command's group too.
+      # ends the command's group too. (The guard is a fork of the bridge, so
+      # it shows as a second `runquota jobserver` in the command's group.)
       guard = startGroupGuard(int(group), LeftoverGraceMillis)
       forwardGroup = cint(group)
       installGroupForwarding()
@@ -1198,9 +1225,9 @@ proc runJobserverVerb(args: seq[string];
         processGroupId = child.info.processGroupId)
       if resizable:
         followLeaseWidth(child, lease, fifo, slots, options.verbose, group,
-          jobControl, handed)
+          jobControl, guard, handed)
       else:
-        superviseCommand(child, group, jobControl, handed)
+        superviseCommand(child, group, jobControl, guard, handed)
       let completion = child.waitForCompletion()
       let heldTerminal = handed
       if handed:

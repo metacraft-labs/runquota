@@ -2995,22 +2995,31 @@ when defined(posix):
     GroupGuard* = object
       ## A helper process that ends a process group if THIS process dies
       ## without ending it first (`startGroupGuard`), and witnesses the
-      ## interrupts the whole group receives (`groupReceived`).
+      ## terminal's signals the whole group receives (`groupReceived`,
+      ## `takeGroupSignal`).
       pid*: Pid
       lifeline: cint ## the write end this process holds; -1 when none
-      witness: cint  ## the read end of the guard's interrupt reports; -1
-      sawInterrupt: bool
-      sawQuit: bool
+      witness: cint  ## the read end of the guard's reports; -1 when none
+      seen: array[64, int] ## reports read and not yet taken, per signal
 
   var guardWitnessFd: cint = -1
-    ## In the guard process only: where it reports a SIGINT or SIGQUIT the
-    ## group received. Plain integer because a signal handler reads it.
+    ## In the guard process only: where it reports a signal the group
+    ## received. Plain integer because a signal handler reads it.
 
   proc guardWitness(sig: cint) {.noconv.} =
-    ## The guard's SIGINT and SIGQUIT handler: one byte to the launcher,
-    ## which `write` is async-signal-safe for.
-    var mark = if sig == SIGQUIT: 'Q' else: 'I'
+    ## The guard's handler for the terminal's signals: the signal number as
+    ## one byte to the launcher, which `write` is async-signal-safe for.
+    var mark = char(sig and 0x3f)
     discard posix.write(guardWitnessFd, addr mark, 1)
+
+  proc witnessedSignals(): array[5, cint] =
+    ## What the terminal sends to its whole foreground group: the keyboard's
+    ## interrupt, quit and stop, and the stop for a background read or
+    ## terminal change (SIGTTIN, SIGTTOU), which the kernel also sends to
+    ## the offender's whole group. A process that signals one pid -- a
+    ## command interrupting itself, a supervisor stopping the command --
+    ## reaches no other member of the group.
+    [SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU]
 
   proc guardSleepMillis(millis: int) =
     var request = Timespec(tv_sec: posix.Time(millis div 1000),
@@ -3041,11 +3050,14 @@ when defined(posix):
     ## THE GUARD IS IN THE COMMAND'S GROUP, never in this process's, so the
     ## group kill that ends this process does not end it too. Being a
     ## member also makes it a WITNESS: a signal sent to the whole group --
-    ## the terminal's ^C or ^\ when the group is in front of it -- reaches
-    ## the guard as well, and it reports each SIGINT and SIGQUIT on a
-    ## second pipe, while a signal the command sends only to itself does
-    ## not reach it (`groupReceived`). It ignores the terminal's job control
-    ## and hang-up signals and SIGTERM, which are the command's business,
+    ## the terminal's ^C, ^\ or ^Z, or its SIGTTIN and SIGTTOU -- reaches
+    ## the guard as well, and it reports each (`witnessedSignals`) on a
+    ## second pipe instead of acting on it, while a signal sent to the
+    ## command alone does not reach it (`groupReceived`,
+    ## `takeGroupSignal`). Those signals are blocked from before the fork
+    ## until the guard's handlers are in place, so one sent in between is
+    ## reported rather than lost or acted on. It ignores hang-up and SIGTERM,
+    ## which are the command's business,
     ## and leaves the group before it ends it, so it can tell when the
     ## group is empty. The caller must retire it (`standDown`) before it
     ## waits for the group to empty itself. When it cannot join the group
@@ -3068,11 +3080,16 @@ when defined(posix):
       discard posix.close(fds[0])
       discard posix.close(fds[1])
       return
+    var blocked, launcherMask: Sigset
+    discard sigemptyset(blocked)
+    for sig in witnessedSignals():
+      discard sigaddset(blocked, sig)
+    discard pthread_sigmask(SIG_BLOCK, blocked, launcherMask)
     let pid = fork()
     if pid == 0:
       if setpgid(0, Pid(group)) != 0:
         discard setpgid(0, 0)
-      for sig in [SIGHUP, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU, SIGPIPE]:
+      for sig in [SIGHUP, SIGTERM, SIGPIPE]:
         signal(sig, SIG_IGN)
       discard posix.close(fds[1])
       discard posix.close(reports[0])
@@ -3092,8 +3109,10 @@ when defined(posix):
         if devNull > STDERR_FILENO:
           discard posix.close(devNull)
       guardWitnessFd = STDOUT_FILENO
-      signal(SIGINT, guardWitness)
-      signal(SIGQUIT, guardWitness)
+      for sig in witnessedSignals():
+        signal(sig, guardWitness)
+      var unused: Sigset
+      discard pthread_sigmask(SIG_UNBLOCK, blocked, unused)
       var token: char
       while true:
         let got = posix.read(STDIN_FILENO, addr token, 1)
@@ -3112,6 +3131,8 @@ when defined(posix):
           waited += 20
         discard kill(Pid(-group), SIGKILL)
       childExit(0)
+    var unused: Sigset
+    discard pthread_sigmask(SIG_SETMASK, launcherMask, unused)
     discard posix.close(fds[0])
     discard posix.close(reports[1])
     if pid < 0:
@@ -3127,29 +3148,38 @@ when defined(posix):
     result.lifeline = fds[1]
     result.witness = reports[0]
 
+  proc awaitWitness(guard: var GroupGuard; sig: cint; waitMillis: int) =
+    ## Reads the guard's reports until one of `sig` is in or `waitMillis`
+    ## has passed: a signal sent to a group reaches its members at once,
+    ## but the guard's report may be read before the guard has run.
+    if guard.witness < 0 or sig < 0 or sig >= cint(guard.seen.len):
+      return
+    let deadline = getMonoTime() + initDuration(milliseconds = waitMillis)
+    while true:
+      var marks: array[16, char]
+      let got = posix.read(guard.witness, addr marks[0], marks.len)
+      for i in 0 ..< max(0, got):
+        inc guard.seen[ord(marks[i]) and 0x3f]
+      if guard.seen[sig] > 0 or getMonoTime() >= deadline:
+        break
+      var pfd = TPollfd(fd: guard.witness, events: POLLIN)
+      discard poll(addr pfd, 1, 10)
+
   proc groupReceived*(guard: var GroupGuard; sig: cint;
                       waitMillis = 0): bool =
-    ## Whether the guarded group as a whole received `sig` (SIGINT or
-    ## SIGQUIT) since the guard started, as its witness reported it. With
-    ## `waitMillis`, a report not in yet is waited for that long: a signal
-    ## sent to a group reaches its members at once, but the guard's report
-    ## may be read before the guard has run.
-    if guard.witness >= 0:
-      let deadline = getMonoTime() + initDuration(milliseconds = waitMillis)
-      while true:
-        var marks: array[16, char]
-        let got = posix.read(guard.witness, addr marks[0], marks.len)
-        for i in 0 ..< max(0, got):
-          if marks[i] == 'I': guard.sawInterrupt = true
-          elif marks[i] == 'Q': guard.sawQuit = true
-        let seen = (sig == SIGINT and guard.sawInterrupt) or
-          (sig == SIGQUIT and guard.sawQuit)
-        if seen or getMonoTime() >= deadline:
-          break
-        var pfd = TPollfd(fd: guard.witness, events: POLLIN)
-        discard poll(addr pfd, 1, 10)
-    (sig == SIGINT and guard.sawInterrupt) or
-      (sig == SIGQUIT and guard.sawQuit)
+    ## Whether the guarded group as a whole received `sig` (one of the
+    ## terminal's signals) since the guard started, as its witness reported
+    ## it, waiting up to `waitMillis` for the report.
+    guard.awaitWitness(sig, waitMillis)
+    sig >= 0 and sig < cint(guard.seen.len) and guard.seen[sig] > 0
+
+  proc takeGroupSignal*(guard: var GroupGuard; sig: cint;
+                        waitMillis = 0): bool =
+    ## As `groupReceived`, but consumes one report: for a signal that can
+    ## come again (a stop), each occurrence is answered once.
+    result = guard.groupReceived(sig, waitMillis)
+    if result:
+      dec guard.seen[sig]
 
   proc standDown*(guard: var GroupGuard) =
     ## Retires the guard without it acting: it is killed and reaped BEFORE

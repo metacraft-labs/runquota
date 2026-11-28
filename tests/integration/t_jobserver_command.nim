@@ -806,8 +806,10 @@ when defined(posix):
       var daemon = startDaemon("rqjsf", 4000)
       defer: daemon.stop()
       defer: daemon.endLeaseGroups()
-      var bridge = spawnSession(@[cliPath(), "jobserver", "--", "sh", "-c",
-        "sleep 2; exit 7"], daemon.env, terminal = false,
+      # `sleep` itself as the command: a non-interactive shell ignores a
+      # SIGTSTP sent to it alone, so `sh -c` would not stop for it.
+      var bridge = spawnSession(@[cliPath(), "jobserver", "--", "sleep",
+        "8"], daemon.env, terminal = false,
         logPath = daemon.root / "bridge.log")
       defer: bridge.finish()
       let child = daemon.awaitRunningLease()
@@ -815,11 +817,91 @@ when defined(posix):
       for stopSignal in [SIGSTOP, SIGTSTP]:
         # The command the bridge THIS test started launched.
         check kill(Pid(child), stopSignal) == 0
-        sleep(500)
+        # Long enough for a bridge on a loaded host to act on the stop.
+        sleep(3000)
         check kill(Pid(child), SIGCONT) == 0
       check bridge.awaitExit(30)
       checkpoint readFile(daemon.root / "bridge.log")
-      check WIFEXITED(bridge.status) and WEXITSTATUS(bridge.status) == 7
+      check WIFEXITED(bridge.status) and WEXITSTATUS(bridge.status) == 0
+      check daemon.noLeases()
+
+    test "foreign_stop_on_a_terminal_is_left_to_its_sender: in a session " &
+        "with a controlling terminal, a SIGTSTP sent to the command alone " &
+        "and a SIGCONT leave the bridge and its caller running":
+      # The terminal stops a whole group; a supervisor that stops one pid
+      # is not job control even where a terminal exists.
+      var daemon = startDaemon("rqjst2", 4000)
+      defer: daemon.stop()
+      defer: daemon.endLeaseGroups()
+      # An interactive shell, so the bridge is a job of its own whose
+      # group a stop is not discarded for (a group with no parent outside
+      # it in the session is orphaned, and the kernel drops its stops).
+      var shell = spawnSession(@[bash, "--norc", "--noprofile", "-i"],
+        daemon.terminalEnv(), terminal = true)
+      defer: shell.finish()
+      check shell.expect("rqjs$ ", 30)
+      # `sleep` itself as the command: a non-interactive shell ignores a
+      # SIGTSTP sent to it alone, so `sh -c` would not stop at all.
+      shell.send(quoteShell(cliPath()) & " jobserver -- sleep 5; " &
+        "echo RC=$((7+$?))\n")
+      let child = daemon.awaitRunningLease()
+      prerequisite child > 0, "the bridge's lease never reported a child"
+      # The command the bridge THIS test started launched.
+      check kill(Pid(child), SIGTSTP) == 0
+      # Long enough for a bridge on a loaded host to act on the stop.
+      shell.pump(3000)
+      check kill(Pid(child), SIGCONT) == 0
+      check shell.expect("RC=7", 30)
+      checkpoint shell.output
+      check "Stopped" notin shell.output
+      check daemon.noLeases()
+
+    test "controlling_terminal_without_stdin: a command that opens " &
+        "/dev/tty while the bridge's stdin is not the terminal gets the " &
+        "terminal, as it would without the bridge":
+      # The terminal is the session's, whatever stdin is: `stty` on
+      # /dev/tty from a group that is not in front of it is stopped by
+      # SIGTTOU, so a bridge that decided from stdin left it stopped.
+      var daemon = startDaemon("rqjsd", 4000)
+      defer: daemon.stop()
+      defer: daemon.endLeaseGroups()
+      var shell = spawnSession(@[bash, "--norc", "--noprofile", "-c",
+        quoteShell(cliPath()) & " jobserver -- sh -c " &
+        "'stty -echo </dev/tty && echo OK$((1+1))' </dev/null; " &
+        "echo NEXT$((2+2))"], daemon.terminalEnv(), terminal = true)
+      defer: shell.finish()
+      check shell.awaitExit(30)
+      checkpoint shell.output
+      check "OK2" in shell.output
+      check "NEXT4" in shell.output
+      check WIFEXITED(shell.status) and WEXITSTATUS(shell.status) == 0
+      check daemon.noLeases()
+
+    test "controlling_terminal_under_make: a bridged recipe of make -j2 " &
+        "on a terminal can use /dev/tty (make gives recipes a pipe as " &
+        "stdin)":
+      var daemon = startDaemon("rqjse2", 4000)
+      defer: daemon.stop()
+      defer: daemon.endLeaseGroups()
+      let dir = daemon.root / "tty"
+      createDir(dir)
+      writeFile(dir / "Makefile",
+        "all: a b\n" &
+        "a:\n\t@" & quoteShell(cliPath()) & " jobserver -- sh -c " &
+        "'stty -echo </dev/tty && echo OK$$((1+1))'\n" &
+        "b:\n\t@sleep 1; echo B$$((2+2))\n" &
+        ".PHONY: all a b\n")
+      let make = requireTool("make")
+      var shell = spawnSession(@[bash, "--norc", "--noprofile", "-c",
+        "cd " & quoteShell(dir) & " && " & quoteShell(make) &
+        " -j2 </dev/null; echo MAKE=$((0+$?))"],
+        daemon.terminalEnv(), terminal = true)
+      defer: shell.finish()
+      check shell.awaitExit(30)
+      checkpoint shell.output
+      check "OK2" in shell.output
+      check "B4" in shell.output
+      check "MAKE=0" in shell.output
       check daemon.noLeases()
 
     test "self_interrupt_does_not_interrupt_the_caller: a command that " &
