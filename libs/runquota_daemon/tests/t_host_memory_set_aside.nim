@@ -566,7 +566,7 @@ when defined(linux):
       # And reported: in `status --json` and the metrics file. Fails when
       # the count stays inside the daemon.
       check "\"admission_passes_abandoned\":1" in daemon.statusJson()
-      check "runquota_admission_passes_abandoned_total 1\n" in
+      check "runquota_host_admission_passes_abandoned_total 1\n" in
         expositionText(capacitySnapshot(daemon.capacityCopy()))
       removeDir(root)
 
@@ -661,6 +661,9 @@ when defined(linux):
       daemon.releaseLease(leaseId(pool))
       discard daemon.tryPromoteQueued()
       check daemon.state(heavy) == leaseStateGranted
+      # It was a set-aside candidate (starved, and the ledger grants it):
+      # the pass recorded it starved and set it aside before granting it.
+      check daemon.leases[heavy].starvedRecorded
       check daemon.leases[holder].curedSinceMillis == 0'i64
       removeDir(root)
 
@@ -719,10 +722,14 @@ when defined(linux):
       check daemon.state(a) == leaseStateQueued
       check daemon.state(b) == leaseStateQueued
       sleep(int(MaxWaitMillis) * 2)
+      # The release runs the pass: B is set aside on the lease's strength
+      # (the stamp says so), and A is granted in that same pass.
       daemon.releaseLease(leaseId(p1))
-      discard daemon.tryPromoteQueued()
-      check daemon.memoryPass.setAsideFor.hasKey(b)
       check daemon.leases[holder].curedSinceMillis != 0'i64
+      # A, set aside first, is judged against the shares set aside BEFORE it
+      # (none), not against B's later 5 GiB: 3 + 2 <= 9, so it is granted.
+      # Fails when a set-aside request is judged against every other share.
+      check daemon.state(a) == leaseStateGranted
       removeDir(root)
 
     test "a light request past its hold says it is judged against the sample alone":
@@ -760,4 +767,69 @@ when defined(linux):
       checkpoint daemon.reason(light).detail
       check "judged against the sample alone" in daemon.reason(light).detail
       check "0.00 GiB set aside" notin daemon.reason(light).detail
+      removeDir(root)
+
+    proc ruleTwoControl(withB: bool): tuple[stamped: bool, aGranted: bool] =
+      ## The reviewer's E3 / E4: warning 80, 14 of 64 GiB available (78% in
+      ## use, low), alice's 6 GiB lease; A (and in E3 B), 2 GiB each, wait
+      ## on a pool of two units and starve; both units free at once.
+      let root = scratch(if withB: "e3" else: "e4")
+      let saved = saveEnv()
+      defer: restoreEnv(saved)
+      createDir(root / "proc")
+      writeMeminfo(root / "proc", 64'u64 * GiB, 20'u64 * GiB)
+      var daemon = testDaemon(root, "[pools]\nbig = 2\n")
+      daemon.config.memoryWarningPct = 80.0
+      daemon.config.memoryCriticalPct = 95.0
+      let holder = daemon.offer(1, 6'u64 * GiB)
+      let p1 = daemon.offer(1, 256'u64 * MiB, pool = "big")
+      let p2 = daemon.offer(1, 256'u64 * MiB, pool = "big")
+      writeMeminfo(root / "proc", 64'u64 * GiB, 14'u64 * GiB)
+      let a = daemon.offer(1, 2'u64 * GiB, pool = "big")
+      if withB:
+        discard daemon.offer(1, 2'u64 * GiB, pool = "big")
+      sleep(int(MaxWaitMillis) * 2)
+      daemon.releaseLease(leaseId(p1))
+      daemon.releaseLease(leaseId(p2))
+      discard daemon.tryPromoteQueued()
+      result = (daemon.leases[holder].curedSinceMillis != 0'i64,
+        daemon.state(a) == leaseStateGranted)
+      removeDir(root)
+
+    test "E3: rule 2 with the earlier shares off the sample needs the lease":
+      # A fits both rules alone (4 <= 14; 78% in use). B fits rule 1 after A
+      # (6 <= 14), but with A's 2 GiB taken off the sample the level is 81%,
+      # warning: B is set aside on the lease's strength, and the lease's
+      # cure starts. Fails when the earlier shares are not taken off
+      # (under-stamping).
+      check ruleTwoControl(withB = true).stamped
+
+    test "E4: a request that fits both rules alone stamps nothing and is granted":
+      # A alone: 4 <= 14 and 78% in use. It is set aside without drawing on
+      # the lease, and granted; the lease's cure does not start. Fails when
+      # the request's own share is taken off as well (over-stamping).
+      let control = ruleTwoControl(withB = false)
+      check control.aGranted
+      check not control.stamped
+
+    test "every lease a set-aside counts starts its cure together":
+      # Two 6 GiB leases, 5 GiB available, an 8 GiB request (10 with the
+      # floor): neither lease alone covers the shortfall, both are counted,
+      # and both start their one max-wait of cure in the same pass.
+      let root = scratch("two-leases")
+      let saved = saveEnv()
+      defer: restoreEnv(saved)
+      createDir(root / "proc")
+      writeMeminfo(root / "proc", 64'u64 * GiB, 20'u64 * GiB)
+      var daemon = testDaemon(root)
+      let first = daemon.offer(1, 6'u64 * GiB)
+      let second = daemon.offer(1, 6'u64 * GiB)
+      writeMeminfo(root / "proc", 64'u64 * GiB, 5'u64 * GiB)
+      let heavy = daemon.offer(1, 8'u64 * GiB)
+      sleep(int(MaxWaitMillis) * 2)
+      discard daemon.offer(2, 256'u64 * MiB)
+      check daemon.memoryPass.setAsideFor.hasKey(heavy)
+      check daemon.leases[first].curedSinceMillis != 0'i64
+      check daemon.leases[second].curedSinceMillis ==
+        daemon.leases[first].curedSinceMillis
       removeDir(root)

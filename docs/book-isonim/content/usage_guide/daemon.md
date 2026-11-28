@@ -324,8 +324,15 @@ memory, not what the lease's processes use. A lighter request is held by
 set-asides for at most one `admission.max-wait` in all, from the first pass
 that held it, whichever leases and requests they were for; after that it is
 judged against the reading alone, so leases granted while a set-aside stands
-cannot chain the hold. The level test for a set-aside counts the requests
-already set aside in the pass. Every grant in that pass,
+cannot chain the hold. The level test for a set-aside takes the requests
+already set aside in the pass off the available memory, and a request is set
+aside only if the level is then below warning with its curing memory
+released. A request set aside is judged, when the pass reaches it, against
+the requests set aside before it only, never those after it. Set-asides
+bound how long light work is held; they promise the heavy request nothing
+more: once its curing memory has cured, it waits like any other request, and
+RunQuota does not guarantee it a grant while lighter work keeps arriving.
+Every grant in that pass,
 lighter requests included, is judged against what is left, so lighter
 requests cannot keep taking the memory it waits for, and their reason names
 the leases they wait behind. A request held by memory used outside RunQuota,
@@ -595,6 +602,11 @@ file never delays a lease.
 | `runquota_host_cpu_busy_ratio` | gauge | Share of the host's whole CPU capacity that was busy, from the ambient sampler's latest reading. |
 | `runquota_host_cpu_foreign_ratio` | gauge | The busy share less what clients reported their running leases used. No client reports that today, so it equals the busy share. |
 | `runquota_host_ambient_reading_timestamp_seconds` | gauge | When that reading was taken. |
+| `runquota_host_memory_available_bytes` | gauge | Host memory available, as the [memory-heavy rule](#memory-heavy-requests)'s last reading read it. Present once a memory-heavy decision has taken a reading, on Linux and macOS. |
+| `runquota_host_memory_total_bytes` | gauge | Host physical memory, from the same reading. |
+| `runquota_host_memory_pressure_level` | gauge | The level from the same reading: 0 low, 1 warning, 2 critical. |
+| `runquota_host_memory_sample_timestamp_seconds` | gauge | When that reading was taken, so an old one can be told from a current one. |
+| `runquota_host_admission_passes_abandoned_total` | counter | Admission passes asked for while one was running that the daemon stopped running; normally 0. |
 | `runquota_group_*` | as above | The same live figures and counters per session group, labelled `owner_uid` and `group`. |
 | `runquota_host_pressure_{some,full}_avg{10,60,300}` | gauge | [Build-wait pressure](#build-wait-pressure): held-up time per second of wall time, decaying over 10, 60 or 300 s, summed over the invocations that report. |
 | `runquota_host_pressure_{wall,some,full}_seconds_total` | counter | The wall time pressure reports covered, and the held-up time in it. |

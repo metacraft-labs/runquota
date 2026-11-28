@@ -117,6 +117,10 @@ when defined(linux) or defined(macosx):
       checkpoint $status
       check status["host_id"].kind == JNull
       check status["total_rejected"].u64 == 0
+      # Beside the counters: admission passes abandoned (spec, status
+      # bullets). Fails when the member is missing.
+      check status.hasKey("admission_passes_abandoned")
+      check status["admission_passes_abandoned"].u64 == 0
       check status.rejectedSum == 0
       # EXACTLY the four reasons the spec names, which add up to
       # `total_rejected`: a fifth would be a change to the contract, not a

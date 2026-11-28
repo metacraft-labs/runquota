@@ -491,11 +491,11 @@ proc expositionText*(snap: CapacitySnapshot): string =
       "Unix time of the ambient reading the busy and foreign shares are from.")
     result.sample("runquota_host_ambient_reading_timestamp_seconds", "",
       fixedPoint(uint64(max(0'i64, snap.ambient.atUnixMillis)), 1000, 3))
-  result.family("runquota_admission_passes_abandoned_total", "counter",
+  result.family("runquota_host_admission_passes_abandoned_total", "counter",
     "Times the daemon stopped running admission passes that kept being " &
     "requested; the next event ran one. An internal defect's signature: " &
     "normally 0.")
-  result.sample("runquota_admission_passes_abandoned_total", "",
+  result.sample("runquota_host_admission_passes_abandoned_total", "",
     $snap.passesAbandoned)
   if snap.hostMemory.sampled:
     result.family("runquota_host_memory_available_bytes", "gauge",

@@ -1936,15 +1936,19 @@ proc hostMemoryAllows(daemon: var RunQuotaDaemon; leaseId: uint64;
       return false
     return true
   let own = daemon.memoryPass.setAsideFor.getOrDefault(leaseId, 0'u64)
-  # The OTHER requests' memory set aside. The floor is not among it: this
-  # request's own judgement adds the floor once (one floor for all).
-  let others =
-    if withinReservation: 0'u64
-    else:
-      let shares = daemon.memoryPass.setAsideBytes -
-        min(daemon.memoryPass.setAsideFloorBytes,
-          daemon.memoryPass.setAsideBytes)
-      shares - min(own, shares)
+  # The OTHER requests' memory set aside that this one is judged against.
+  # The floor is not among it: this request's own judgement adds the floor
+  # once (one floor for all). A request that is itself set aside is judged
+  # against the shares set aside BEFORE it in admission order only (they
+  # come first; a later share must not block an earlier request that
+  # fits); any other request against every share.
+  var others = 0'u64
+  if not withinReservation:
+    for id, share in daemon.memoryPass.setAsideFor.pairs:
+      if id == leaseId:
+        break
+      others = if others > high(uint64) - share: high(uint64)
+               else: others + share
   let verdict = judgeMemoryFit(memory, resources.memory.value,
     daemon.memoryPass.grantedBytes, daemon.config.memoryFloorBytes,
     daemon.config.memoryWarningPct, daemon.config.memoryCriticalPct,
