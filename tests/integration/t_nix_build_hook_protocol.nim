@@ -96,19 +96,20 @@ when defined(linux) or defined(macosx):
       ## (Build-Engine § Nix daemon builds under leases, "Release"). A
       ## literal, not the module's `ReleaseMisses`: a holder built with
       ## another number is what the exact check below must catch.
-    HolderDecisionBoundMillis = 1000
+    HolderDecisionBoundMillis = 5000
       ## The holder's own account of how long its free probes took, from the
       ## first to the decision: two probe intervals (~200 ms) on a quiet
-      ## host (227-354 ms measured on home-pc beside other builds), but a
-      ## read of `/proc/locks` waits on the kernel's lock-list lock, and
-      ## beside 3200 locks dropped and retaken by 8 processes and 8
-      ## CPU-bound ones it measured 274-722 ms. The bound catches a holder
-      ## that never decides; the exact probe count is what pins the rule.
-    ReleaseBoundMillis = 1500
+      ## host (227-354 ms measured on home-pc beside other builds). A free
+      ## probe reads all of `/proc/locks` `ProcLocksScans` (16) times, and
+      ## each read waits on the kernel's lock-list lock: beside 3200 locks
+      ## dropped and retaken by 8 processes and 8 CPU-bound ones it measured
+      ## 301-2531 ms (home-pc, 2026-11-28). The bound catches a holder that
+      ## never decides; the exact probe count is what pins the rule.
+    ReleaseBoundMillis = 6000
       ## From the lock going free to the daemon showing no lease: the
       ## holder's probes, its release round trip and the status query's
-      ## start. 245-352 ms on a quiet host; 271-993 ms under the churn load
-      ## above (home-pc, 2026-11-28).
+      ## start. 245-352 ms on a quiet host; 358-3165 ms under the churn
+      ## load above.
     LockEx = cint(2)
     LockUn = cint(8)
 
@@ -595,7 +596,7 @@ when defined(linux) or defined(macosx):
       let freed = getMonoTime()
       fixture.dropLock(fd)
       var holderMillis = -1
-      while int((getMonoTime() - freed).inMilliseconds) < 5000:
+      while int((getMonoTime() - freed).inMilliseconds) < 10_000:
         if not processLive(holder):
           holderMillis = int((getMonoTime() - freed).inMilliseconds)
           break
@@ -605,7 +606,7 @@ when defined(linux) or defined(macosx):
       # And the daemon shows the lease gone: loosely, since every status
       # query starts the CLI.
       var gone = -1
-      while int((getMonoTime() - freed).inMilliseconds) < 5000:
+      while int((getMonoTime() - freed).inMilliseconds) < 10_000:
         let asked = getMonoTime()
         if fixture.granted() == 0:
           gone = int((asked - freed).inMilliseconds)
