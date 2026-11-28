@@ -605,8 +605,8 @@ when defined(posix):
     type
       LockFileRef* = object
         ## A build lock file as a probe compares it: the paths a descriptor
-        ## link may name (the path given and its real path, each also with
-        ## the kernel's ` (deleted)` suffix for an unlinked file).
+        ## link may name (the path given, and its directory's real path
+        ## joined with its name).
         path*: string
         names*: seq[string]
 
@@ -621,23 +621,30 @@ when defined(posix):
         fstatatC(dir, name.cstring, info, 0))
 
     proc lockFileRefs*(paths: openArray[string]): seq[LockFileRef] =
-      ## The names a descriptor link can show for each lock path.
+      ## The names a descriptor link can show for each lock path: the path
+      ## itself, and the real path of its directory joined with its name
+      ## (the kernel's link is the canonical path; the directory is
+      ## resolved, not the file, so a lock file absent at this moment still
+      ## resolves through a symlinked store). An unlinked file's link ends
+      ## in ` (deleted)` and is not matched: the lock file now at the path
+      ## is another file, and Nix's lock on the old one is not the build's.
       for path in paths:
-        var file = LockFileRef(path: path)
-        var real = path
-        try: real = expandFilename(path)
-        except OSError: discard
-        for name in [path, real]:
-          for spelled in [name, name & " (deleted)"]:
-            if spelled notin file.names: file.names.add(spelled)
+        var file = LockFileRef(path: path, names: @[path])
+        try:
+          let real = expandFilename(parentDir(path)) / extractFilename(path)
+          if real != path: file.names.add(real)
+        except OSError:
+          discard
         result.add(file)
 
     proc openWorkerDir*(procRoot: string; pid: int): cint =
       ## THE WORKER, PINNED: a directory descriptor on `<procRoot>/<pid>`
       ## (`/proc/<pid>`), opened at the claim. Every probe reads through it
-      ## (`openat`, `readlinkat`, `fstatat`), so once the worker exits its
-      ## entries answer `ENOENT` and a process that later gets its pid is
-      ## never read. -1 when it cannot be opened.
+      ## (`openat`, `readlinkat`, `fstatat`), so a process that later gets
+      ## the worker's pid is never read: once the worker is reaped its
+      ## entries answer `ESRCH` (gone); while it is a zombie, `EACCES`
+      ## (not known -- its exit is the pidfd's to report). -1 when it cannot
+      ## be opened.
       cint(posix.open((procRoot / $pid).cstring,
         O_RDONLY or O_CLOEXEC or ODirectoryC))
 
@@ -688,8 +695,14 @@ when defined(posix):
       defer: discard closedir(listing)
       var names: seq[string] = @[]
       while true:
+        # readdir(3) answers nil both at the end and on an error; only
+        # errno tells them apart.
+        errno = 0
         let entry = readdir(listing)
-        if entry == nil: break
+        if entry == nil:
+          if errno != 0:
+            unknown = true
+          break
         let name = $cast[cstring](addr entry.d_name[0])
         if name.len > 0 and name[0] != '.': names.add(name)
       var link = newString(4096)
@@ -717,9 +730,10 @@ when defined(posix):
           continue
         var text = newString(8192)
         let got = posix.read(info, addr text[0], text.len)
+        let readError = osLastError()
         discard posix.close(info)
         if got < 0:
-          unknown = true
+          if not gone(readError): unknown = true
           continue
         text.setLen(got)
         if ops.statAt(fdDir, name, after) != 0:

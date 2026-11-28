@@ -324,6 +324,47 @@ else:
         createSymlink("/nonexistent/elsewhere", root / "4242" / "fd" / "5")
         check lockProbeAt(root, [lock], 4242) == 1
 
+      test "a link that does not name a lock file is never stat'ed":
+        # Only the links that name a lock file are stat'ed: anything else a
+        # worker has open may sit on a mount that does not answer.
+        let root = createTempDir("rqnixns", "")
+        defer: removeDir(root)
+        let lock = root / "out.lock"
+        let other = root / "other"
+        writeFile(lock, "")
+        writeFile(other, "")
+        createDir(root / "4242" / "fd")
+        createDir(root / "4242" / "fdinfo")
+        createSymlink(lock, root / "4242" / "fd" / "4")
+        createSymlink(other, root / "4242" / "fd" / "5")
+        writeFile(root / "4242" / "fdinfo" / "4",
+          "pos:\t0\nlock:\t1: FLOCK  ADVISORY  WRITE 4242 00:2c:9 0 EOF\n")
+        writeFile(root / "4242" / "fdinfo" / "5", "pos:\t0\n")
+        var statted: seq[string] = @[]
+        let recording = ProbeOps(statAt: proc (dir: cint; name: string;
+                                               info: var Stat): cint =
+          statted.add(name)
+          systemProbeOps().statAt(dir, name, info))
+        let worker = openWorkerDir(root, 4242)
+        require worker >= 0
+        defer: discard posix.close(worker)
+        check lockProbeIn(worker, lockFileRefs([lock]), recording) == 1
+        check "4" in statted
+        check "5" notin statted
+
+      test "a lock path resolves through a symlinked directory, absent or not":
+        # The kernel's link is the canonical path; a store reached through a
+        # symbolic link must still match, also when the lock file is absent
+        # at the moment the names are taken.
+        let root = createTempDir("rqnixsl", "")
+        defer: removeDir(root)
+        createDir(root / "real")
+        createSymlink(root / "real", root / "store")
+        let refs = lockFileRefs([root / "store" / "x.lock"])
+        check refs.len == 1
+        check (expandFilename(root / "real") / "x.lock") in refs[0].names
+        check (root / "store" / "x.lock") in refs[0].names
+
       test "a descriptor number reused between the looks does not count":
         # The descriptor names the lock file when it is first looked at and
         # another file once its fdinfo has been read (the worker closed it
@@ -515,6 +556,24 @@ else:
         broken.add(1)
         for i in 0 ..< 250: broken.add(-1)
         check drive(broken).at == 0
+
+      test "the release loop probes every 100 ms":
+        # The spec's interval, a literal: a holder built with a slower
+        # interval releases later than the spec says.
+        var pauses: seq[int] = @[]
+        var clock = 0'i64
+        var script = @[1, 0, 0, 0]
+        discard probeUntilFree(
+          probe = proc (): int =
+            result = script[0]
+            script.delete(0),
+          workerGone = proc (): int = 0,
+          warn = proc (message: string) = discard,
+          clock = proc (): int64 = clock,
+          pause = proc (millis: int) =
+            pauses.add(millis)
+            clock += int64(millis))
+        check pauses == @[100, 100, 100, 100]
 
       test "the release loop, scripted: its account and its warnings":
         var script = @[1, 0, 0, 0]
