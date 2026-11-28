@@ -77,6 +77,15 @@
 ##   (`system/excpt.nim`, unless built `-d:nimLegacySigpipeHandler`); the
 ##   holder's own `signal(SIGPIPE, SIG_IGN)` keeps that true whatever the
 ##   build. Mutation that fails it: the holder setting SIGPIPE to SIG_DFL.
+## * `a_late_claim_confirmation_leaves_no_running_lease` -- holders that
+##   confirm a claim after `ClaimConfirmMillis` (600 ms, by the test-only
+##   hook variable `RUNQUOTA_NIX_HOOK_TEST_CLAIM_DELAY_MILLIS`, which only
+##   the daemon's environment can carry) have already marked their lease
+##   as the build's; the hook postpones the build and tells them to give
+##   the grant back (`unclaim`), so `leases --json` shows no lease
+##   starting, running or supervisor-lost. Mutation that fails it: a hook
+##   that kills a late holder instead, which leaves its lease to the
+##   supervisor-lost policy until the worker exits.
 ## * `a_hook_with_a_bad_test_knob_still_admits` -- a test-only bound that
 ##   is not a number is ignored by the hook, not passed on to holders that
 ##   would refuse it. Mutation that fails it: the hook passing it as is.
@@ -166,7 +175,7 @@ when defined(linux) or defined(macosx):
     createDir(fixture.root / "store")
 
   proc startHook(fixture: var Fixture; unknownBoundMillis = 0;
-                 unknownBoundText = "") =
+                 unknownBoundText = ""; claimDelayMillis = 0) =
     ## The hook, with an environment that carries secrets and a session
     ## group of its own, as a daemon's might -- and nothing else of this
     ## process's, so that whatever a holder carries beyond the endpoint
@@ -184,6 +193,9 @@ when defined(linux) or defined(macosx):
       env[UnknownReleaseEnvVar] = $unknownBoundMillis
     elif unknownBoundText.len > 0:
       env[UnknownReleaseEnvVar] = unknownBoundText
+    if claimDelayMillis > 0:
+      # Test-only: holders confirm a claim this late (see the header).
+      env["RUNQUOTA_NIX_HOOK_TEST_CLAIM_DELAY_MILLIS"] = $claimDelayMillis
     fixture.hookEnv = env
     fixture.hook.process = startProcess(cliPath(), args = [HookVerb, "0"],
       env = env, options = {poStdErrToStdOut})
@@ -306,6 +318,17 @@ when defined(linux) or defined(macosx):
     prerequisite code == 0, "runquota leases failed: " & text
     for lease in parseJson(text)["leases"]:
       if lease["state"].getStr() == "queued": inc result
+
+  proc claimedLeases(fixture: Fixture): seq[string] =
+    ## The leases a holder has marked as its build's (`starting`,
+    ## `running`) or that the daemon keeps for a holder that died with
+    ## one (`supervisor_lost`); a lease merely granted is not among them.
+    let (code, text) = cli(privateEnv(fixture.rqSocket), ["leases", "--json"])
+    prerequisite code == 0, "runquota leases failed: " & text
+    for lease in parseJson(text)["leases"]:
+      let state = lease["state"].getStr()
+      if state in ["starting", "running", "supervisor_lost"]:
+        result.add(lease["label"].getStr() & " " & state)
 
   proc queuedBecomesZero(fixture: Fixture): bool =
     ## A queued request whose holder is gone leaves the queue when its
@@ -664,6 +687,34 @@ when defined(linux) or defined(macosx):
         check fixture.grantedBecomes(0)
         setDumpable(true)
         check noHoldersLeft(fixture.rqSocket)
+
+    test "a_late_claim_confirmation_leaves_no_running_lease":
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      fixture.startHook(claimDelayMillis = 600)
+      fixture.send(preamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (drv, lock) = fixture.writeDrv("l")
+      discard fixture.takeLock(lock)
+      # Every holder confirms 600 ms after it has marked its lease as the
+      # build's, past `ClaimConfirmMillis`: every try is postponed.
+      var answers: seq[string] = @[]
+      for _ in 0 ..< 6:
+        answers.add(fixture.ask(drv, willing = true))
+        sleep(300)
+      check "decline" notin answers
+      check "postpone" in answers
+      # A holder the hook gave up on was told to give its grant back
+      # (`unclaim`), and did: no lease is left marked as a build's, held
+      # until the worker (this test) exits.
+      var left: seq[string] = @[]
+      for _ in 0 ..< 30:
+        left = fixture.claimedLeases()
+        if left.len == 0: break
+        sleep(100)
+      checkpoint("leases left: " & $left)
+      check left.len == 0
 
     test "a_hook_with_a_bad_test_knob_still_admits":
       var fixture: Fixture

@@ -209,6 +209,13 @@ const
   UnknownReleaseMillis* = 30_000
     ## How long a claimed holder keeps a lease whose locks it cannot see
     ## (the worker's descriptors cannot be read) before it gives it back.
+  UnclaimWaitMillis* = 2000
+    ## How long the hook lets a holder it gave up on (a late confirmation)
+    ## give its grant back after `unclaim` before it kills it.
+  TestClaimDelayEnvVar* = "RUNQUOTA_NIX_HOOK_TEST_CLAIM_DELAY_MILLIS"
+    ## TEST-ONLY. In the hook's environment (the daemon's), how long its
+    ## holders wait between marking a claimed lease as the build's and
+    ## confirming the claim, so that a test can make a confirmation late.
   UnknownReleaseEnvVar* = "RUNQUOTA_NIX_HOOK_UNKNOWN_RELEASE_MILLIS"
     ## TEST-ONLY. In the hook's environment (the daemon's), a shorter bound
     ## for its holders, so that a test can see the release without waiting
@@ -1638,6 +1645,8 @@ type
     uid*, gid*: int
     endpointGroup*: int    ## -1: none (`endpointGroupFor`).
     unclaimedMillis*: int
+    testClaimDelayMillis*: int
+      ## Test-only (`TestClaimDelayEnvVar`): delay before confirming.
     unknownReleaseMillis*: int
       ## How long unknown probes may last (`UnknownReleaseMillis`, or less
       ## when the hook's test-only `UnknownReleaseEnvVar` says so).
@@ -1668,6 +1677,8 @@ proc parseHoldArgs*(args: openArray[string]; options: var HoldOptions): bool =
         if options.endpointGroup < 0 or
             options.endpointGroup > int(high(uint32)):
           return false
+      of "--test-claim-delay-millis":
+        options.testClaimDelayMillis = clamp(parseInt(value), 0, 5000)
       of "--unknown-release-millis":
         # Only ever shorter than the default, and never below a second.
         options.unknownReleaseMillis = clamp(parseInt(value), 1000,
@@ -1956,7 +1967,6 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
     except ValueError: return 1
     let locks = fields[1 .. ^1]
     if onClaim != nil: onClaim()
-    discard emit("claimed")
     try:
       lease.markStarting()
       # The worker stands in for the build: if this holder dies, the daemon
@@ -1964,6 +1974,12 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
       lease.markRunning(childProcessId = uint64(worker))
     except CatchableError:
       discard
+    if options.testClaimDelayMillis > 0:
+      sleep(options.testClaimDelayMillis)
+    # Confirmed only once the lease is the build's. A hook that stopped
+    # waiting for this (`ClaimConfirmMillis`) sends `unclaim`, and the
+    # lease goes back below (`heldUntil` returns at once).
+    discard emit("claimed")
     let how = heldUntil(worker, locks, input)
     try:
       lease.release()
@@ -2058,6 +2074,7 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
         break   # the lease holder is gone; childExited ends the watch
 
     let locks = fields[1 .. ^1]
+    var unclaimed = false
     when defined(macosx):
       var identity: ProcessIdentity
       let known = worker > 0 and processIdentity(worker, identity)
@@ -2093,9 +2110,21 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
       warn = proc (message: string) =
         let line = "warn " & message & "\n"
         discard posix.write(toChild, line.cstring, line.len),
-      # It gave up (its grant was already gone) or was killed.
-      stop = proc (): bool = childExited(child))
+      # It gave up (its grant was already gone) or was killed; or the hook
+      # gave up on its late confirmation (`unclaim`), which is passed on.
+      stop = proc (): bool =
+        if childExited(child): return true
+        var said = ""
+        if fromHook.readLine(0, said) == 1 and said == "unclaim":
+          let line = "unclaim\n"
+          discard posix.write(toChild, line.cstring, line.len)
+          unclaimed = true
+          return true
+        false)
     if how == "stopped":
+      if unclaimed:
+        discard posix.close(toChild)
+        reapWithin(child, WatcherReapMillis)
       return 0
     # How the release was decided, then the end of the pipe: the lease
     # holder gives the lease back and reports it.
@@ -2174,7 +2203,11 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
               if line.startsWith("release "):
                 result = line["release ".len .. ^1]
               elif line.startsWith("warn "):
-                discard emit(line))
+                discard emit(line)
+              elif line == "unclaim":
+                # The hook gave up waiting for the confirmation: the
+                # build was postponed, and this lease is nobody's.
+                return "unclaimed")
       except CatchableError, Defect:
         code = 1
       exitnow(cint(code))
@@ -2216,6 +2249,8 @@ when defined(posix):
       workerPid: int
       pending: Table[string, Holder]
       claimed: seq[Holder]
+      unclaiming: seq[(Holder, MonoTime)]
+        ## Holders told to give their grant back, and when to stop waiting.
       unavailableUntil: MonoTime
       warned: bool
 
@@ -2245,6 +2280,12 @@ when defined(posix):
     # Test-only: a shorter bound on unknown probes, from the hook's own
     # environment (the daemon's, which a client cannot set); the holder
     # clamps it to [1 s, `UnknownReleaseMillis`].
+    let delay = getEnv(TestClaimDelayEnvVar)
+    if delay.len > 0:
+      try:
+        args.add(["--test-claim-delay-millis", $parseInt(delay.strip())])
+      except ValueError:
+        discard
     let shorter = getEnv(UnknownReleaseEnvVar)
     if shorter.len > 0:
       # A value that is not a number is ignored: a holder refuses arguments
@@ -2302,6 +2343,36 @@ when defined(posix):
     var line = ""
     holder.nextLine(ClaimConfirmMillis, line) == 1 and line == "claimed"
 
+  proc unclaim(holder: Holder): bool =
+    ## Tells a holder whose confirmation came too late to give its grant
+    ## back; false when it cannot be told.
+    try:
+      holder.process.inputStream.write("unclaim\n")
+      holder.process.inputStream.flush()
+      true
+    except CatchableError:
+      false
+
+  proc reapUnclaiming(state: var HookState; waitAll = false) =
+    ## Forgets the holders that gave their grant back after `unclaim`, and
+    ## kills those that did not in time. `waitAll` (the hook is ending)
+    ## waits for each until its own deadline.
+    var kept: seq[(Holder, MonoTime)] = @[]
+    for (holder, deadline) in state.unclaiming:
+      if waitAll:
+        let left = int((deadline - getMonoTime()).inMilliseconds)
+        if left > 0 and holder.process.running:
+          try: discard holder.process.waitForExit(left)
+          except CatchableError: discard
+      if not holder.process.running:
+        try: holder.process.close()
+        except CatchableError: discard
+      elif getMonoTime() >= deadline:
+        holder.endHolder()
+      else:
+        kept.add((holder, deadline))
+    state.unclaiming = kept
+
   proc reapClaimed(state: var HookState) =
     ## Forgets the claimed holders that have exited, passing on what each
     ## said about its release to the client's talkative log (`-v`).
@@ -2331,6 +2402,7 @@ when defined(posix):
   proc decide*(state: var HookState; request: TryRequest): string =
     ## The reply to one `try`.
     state.reapClaimed()
+    state.reapUnclaiming()
     if state.settings.maxJobs <= 0:
       # `max-jobs = 0`: this worker never builds locally, so no lease would
       # ever be used. Declining lets Nix say so instead of postponing forever.
@@ -2412,8 +2484,18 @@ when defined(posix):
         holder.endHolder()
         return "decline"
       if not holder.claim(state.workerPid, locks):
-        # Its grant is gone; ask again on the next try.
-        holder.endHolder()
+        # No confirmation in time: its grant may be gone (it exited), or it
+        # is late and may already have marked the lease as this build's.
+        # Either way the build is postponed; a holder still there is told
+        # to give the grant back, and killed only if it has not done so
+        # within `UnclaimWaitMillis` (killing it at once would leave a
+        # lease it had marked running to the daemon's supervisor-lost
+        # policy, held until the worker exits).
+        if holder.process.running and holder.unclaim():
+          state.unclaiming.add((holder, getMonoTime() +
+            initDuration(milliseconds = UnclaimWaitMillis)))
+        else:
+          holder.endHolder()
         return "postpone"
       state.claimed.add(holder)
       return "decline"
@@ -2480,6 +2562,7 @@ when defined(posix):
     # The worker is done with this hook: no queued request outlives it.
     for _, holder in state.pending:
       holder.endHolder()
+    state.reapUnclaiming(waitAll = true)
     state.reapClaimed()
     0
 
