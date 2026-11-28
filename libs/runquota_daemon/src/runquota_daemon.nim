@@ -1939,14 +1939,20 @@ proc hostMemoryAllows(daemon: var RunQuotaDaemon; leaseId: uint64;
   # The OTHER requests' memory set aside that this one is judged against.
   # The floor is not among it: this request's own judgement adds the floor
   # once (one floor for all). A request that is itself set aside is judged
-  # against the shares set aside BEFORE it in admission order only (they
-  # come first; a later share must not block an earlier request that
-  # fits); any other request against every share.
+  # against the shares of set-aside requests THIS PASS HAS ALREADY REACHED
+  # (and held), never those it has not: the table's order is the set-aside
+  # order computed before the grants, and the pass's own order can differ
+  # (fair shares re-rank owners after each grant, and the reserved pass
+  # changes the loads), so a request the pass reaches first must not wait
+  # on one it reaches later. Any other request is judged against every
+  # share.
   var others = 0'u64
   if not withinReservation:
     for id, share in daemon.memoryPass.setAsideFor.pairs:
       if id == leaseId:
-        break
+        continue
+      if own > 0'u64 and id notin daemon.memoryPass.reached:
+        continue
       others = if others > high(uint64) - share: high(uint64)
                else: others + share
   let verdict = judgeMemoryFit(memory, resources.memory.value,

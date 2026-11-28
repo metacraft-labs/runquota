@@ -99,8 +99,9 @@ proc testDaemon(root: string; extraHostConfig = ""): RunQuotaDaemon =
     peer: userPeer(bob))
 
 proc offer(daemon: var RunQuotaDaemon; session: uint64;
-           memory: uint64; pool = ""; className = ""): uint64 =
-  var resources = resourceVector(milliCpu(1000), bytes(memory))
+           memory: uint64; pool = ""; className = "";
+           cpuMilli = 1000): uint64 =
+  var resources = resourceVector(milliCpu(cpuMilli), bytes(memory))
   if pool.len > 0:
     resources.namedPools.add(namedPoolDemand(pool, 1'u32))
   let lease = daemon.createQueuedLease(sessionId(session),
@@ -725,6 +726,7 @@ when defined(linux):
       # The release runs the pass: B is set aside on the lease's strength
       # (the stamp says so), and A is granted in that same pass.
       daemon.releaseLease(leaseId(p1))
+      check daemon.memoryPass.setAsideFor.hasKey(b)
       check daemon.leases[holder].curedSinceMillis != 0'i64
       # A, set aside first, is judged against the shares set aside BEFORE it
       # (none), not against B's later 5 GiB: 3 + 2 <= 9, so it is granted.
@@ -813,8 +815,9 @@ when defined(linux):
       check not control.stamped
 
     test "every lease a set-aside counts starts its cure together":
-      # Two 6 GiB leases, 5 GiB available, an 8 GiB request (10 with the
-      # floor): neither lease alone covers the shortfall, both are counted,
+      # Two 6 GiB leases, 3 GiB available, an 8 GiB request (10 with the
+      # floor): neither lease alone covers the shortfall (3 + 6 = 9), both
+      # are counted,
       # and both start their one max-wait of cure in the same pass.
       let root = scratch("two-leases")
       let saved = saveEnv()
@@ -824,7 +827,7 @@ when defined(linux):
       var daemon = testDaemon(root)
       let first = daemon.offer(1, 6'u64 * GiB)
       let second = daemon.offer(1, 6'u64 * GiB)
-      writeMeminfo(root / "proc", 64'u64 * GiB, 5'u64 * GiB)
+      writeMeminfo(root / "proc", 64'u64 * GiB, 3'u64 * GiB)
       let heavy = daemon.offer(1, 8'u64 * GiB)
       sleep(int(MaxWaitMillis) * 2)
       discard daemon.offer(2, 256'u64 * MiB)
@@ -832,4 +835,41 @@ when defined(linux):
       check daemon.leases[first].curedSinceMillis != 0'i64
       check daemon.leases[second].curedSinceMillis ==
         daemon.leases[first].curedSinceMillis
+      removeDir(root)
+
+    test "a set-aside request is judged against the set-asides the pass already reached":
+      # After the reviewer's reproduction, two owners under fair shares.
+      # 64 GiB, 10.1 GiB available, floor 2. Alice holds a 6 GiB lease and a
+      # 63-CPU lease (the whole CPU budget with the first); queued: bob's L1
+      # (32 CPU, class `ci`, granted within its reservation in the reserved
+      # pass), alice's A (3 GiB) and bob's B (5.5 GiB). They starve; the
+      # 63-CPU lease ends. Set aside in admission order before the grants,
+      # the table is [B, A] (bob holds less). The reserved pass grants L1,
+      # which makes bob's share the larger: the ordinary pass reaches A
+      # BEFORE B. A fits (3 + 2 <= 10.1) and B has not been reached, so A is
+      # granted and B then waits. Fails when A is judged against B's share
+      # because B comes first in the table (A waits and B is granted).
+      let root = scratch("drf-reached")
+      let saved = saveEnv()
+      defer: restoreEnv(saved)
+      createDir(root / "proc")
+      writeMeminfo(root / "proc", 64'u64 * GiB, 20'u64 * GiB)
+      var daemon = testDaemon(root,
+        "[reservation.ci]\ncpu-milli = 32000\nmemory-bytes = 67108864\n")
+      discard daemon.offer(1, 6'u64 * GiB)
+      let cpuHog = daemon.offer(1, 256'u64 * MiB, cpuMilli = 63000)
+      check daemon.state(cpuHog) == leaseStateGranted
+      writeMeminfo(root / "proc", 64'u64 * GiB, 10'u64 * GiB + 100'u64 * MiB)
+      let l1 = daemon.offer(2, 1'u64 * MiB, className = "ci",
+        cpuMilli = 32000)
+      let a = daemon.offer(1, 3'u64 * GiB)
+      let b = daemon.offer(2, 5'u64 * GiB + 512'u64 * MiB)
+      check daemon.state(l1) == leaseStateQueued
+      check daemon.state(a) == leaseStateQueued
+      check daemon.state(b) == leaseStateQueued
+      sleep(int(MaxWaitMillis) * 2)
+      daemon.releaseLease(leaseId(cpuHog))
+      check daemon.state(l1) == leaseStateGranted
+      check daemon.state(a) == leaseStateGranted
+      check daemon.state(b) == leaseStateQueued
       removeDir(root)
