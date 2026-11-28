@@ -54,12 +54,12 @@
 ##   was killed stays queued, and fails it.
 ## * `a_holder_releases_within_its_probes_of_the_lock_going_free` -- once
 ##   the worker (this test) lets go of a claimed build's lock, the holder
-##   ends between `ReleaseMisses` and `ReleaseMisses + 1` probe intervals
-##   (plus `HolderSlackMillis`) later, watched every 5 ms, and the daemon
-##   then shows no lease within `ReleaseBoundMillis`. Mutations that fail
+##   ends and the daemon shows no lease within `ReleaseBoundMillis`; and by
+##   the holder's own account, which the hook passes to the client's
+##   talkative log, it released once, after exactly three free probes,
+##   within `HolderDecisionBoundMillis` of the first. Mutations that fail
 ##   it: a holder (Linux) or watcher (darwin) that never sees the lock go
-##   free; twice `ReleaseMisses` (the holder's 600 ms and more exceed the
-##   precise bound of 550 ms).
+##   free; `ReleaseMisses = 6` (it reports six probes).
 ##
 ## ISOLATION. A private `runquotad` on a socket in a fresh 0700 scratch
 ## directory. Only the hook and the daemon this test started are signalled,
@@ -91,23 +91,24 @@ when defined(linux) or defined(macosx):
       ## The hook's own bound is under a second (`RequesterLookupMillis +
       ## ImmediateGrantMillis + ClaimConfirmMillis` plus a process start);
       ## the margin is for a loaded host.
-    HolderSlackMillis = 250
-      ## Beyond two probe intervals, in the holder's own account of how long
-      ## its three free probes took: each probe's reads (~4 ms) and the
-      ## scheduling of its 100 ms sleeps on a loaded host (227-354 ms
-      ## measured for the whole on home-pc beside other builds). Five
-      ## intervals (a holder built with six probes, ~520 ms) still exceed
-      ## it, and the probe count is checked exactly besides.
-    ReleaseBoundMillis = 1000
-      ## A lease outlives its build by `ReleaseMisses` probes `ProbeMillis`
-      ## apart plus up to one probe (~400 ms on a quiet host: 245-352 ms
-      ## measured); the rest is the release round trip and scheduling. On
-      ## a loaded host every probe's 100 ms sleep and its read of a long
-      ## `/proc/locks` stretch: beside 8 CPU-bound processes and 3200
-      ## churning locks it measured 641 and 821 ms (home-pc, 2026-11-28),
-      ## which a 600 ms bound failed. 1000 ms still fails a holder that is
-      ## late by several probe cycles (ten times `ReleaseMisses` measured
-      ## over 3 s).
+    SpecFreeProbes = 3
+      ## The spec's number of consecutive free probes before a release
+      ## (Build-Engine § Nix daemon builds under leases, "Release"). A
+      ## literal, not the module's `ReleaseMisses`: a holder built with
+      ## another number is what the exact check below must catch.
+    HolderDecisionBoundMillis = 1000
+      ## The holder's own account of how long its free probes took, from the
+      ## first to the decision: two probe intervals (~200 ms) on a quiet
+      ## host (227-354 ms measured on home-pc beside other builds), but a
+      ## read of `/proc/locks` waits on the kernel's lock-list lock, and
+      ## beside 3200 locks dropped and retaken by 8 processes and 8
+      ## CPU-bound ones it measured 274-722 ms. The bound catches a holder
+      ## that never decides; the exact probe count is what pins the rule.
+    ReleaseBoundMillis = 1500
+      ## From the lock going free to the daemon showing no lease: the
+      ## holder's probes, its release round trip and the status query's
+      ## start. 245-352 ms on a quiet host; 271-993 ms under the churn load
+      ## above (home-pc, 2026-11-28).
     LockEx = cint(2)
     LockUn = cint(8)
 
@@ -615,11 +616,10 @@ when defined(linux) or defined(macosx):
       check gone <= ReleaseBoundMillis
       # PRECISELY, from the holder's own account, which the hook passes to
       # the client's talkative log once the holder has exited: it gave the
-      # lease back once, after exactly the spec's three free probes, and
-      # within two probe intervals (plus `HolderSlackMillis`) of the first
-      # of them -- no daemon or observer latency in that figure. Literals,
-      # not the module's constants: a holder built with more probes is
-      # what this must catch.
+      # lease back once, after exactly the spec's three free probes
+      # (`SpecFreeProbes`, a literal: a holder built with more probes is
+      # what this must catch), within `HolderDecisionBoundMillis` of the
+      # first of them -- no daemon or observer latency in that figure.
       fixture.hook.process.inputStream.close()
       check fixture.hook.process.waitForExit(5000) == 0
       var elapsed = 0
@@ -636,6 +636,6 @@ when defined(linux) or defined(macosx):
         let fields = reports[0].splitWhitespace()
         check fields.len == 3 and fields[0] == "free"
         if fields.len == 3:
-          check fields[1] == "3"
-          check parseInt(fields[2]) <= 2 * 100 + HolderSlackMillis
+          check fields[1] == $SpecFreeProbes
+          check parseInt(fields[2]) <= HolderDecisionBoundMillis
       check noHoldersLeft(fixture.rqSocket)
