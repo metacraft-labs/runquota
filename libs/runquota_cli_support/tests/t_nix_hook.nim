@@ -608,6 +608,24 @@ else:
           pause = proc (millis: int) = clock += int64(millis))
         check heldAt.len == 0
 
+      test "held needs both the lock seen and the hook's confirmation":
+        # A kill and a mark exclude each other: the hook writes `confirmed`
+        # only after reading `claimed` in time, and kills instead when it
+        # gives up, so the watcher must never say `held` without it.
+        var gate = HeldGate()
+        gate.lockSeen = true
+        check not gate.sayHeld()        # held probe, no confirmation
+        check not gate.sayHeld()
+        gate.confirmed = true
+        check gate.sayHeld()            # the confirmation completes it
+        check not gate.sayHeld()        # and only once
+        var other = HeldGate()
+        other.confirmed = true
+        check not other.sayHeld()       # confirmed, lock not yet seen
+        other.lockSeen = true
+        check other.sayHeld()
+        check not other.sayHeld()
+
       test "the release loop, scripted: its account and its warnings":
         var script = @[1, 0, 0, 0]
         var clock = 0'i64

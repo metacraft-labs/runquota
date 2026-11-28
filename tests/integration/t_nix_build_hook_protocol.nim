@@ -84,9 +84,19 @@
 ##   environment can carry, clamped to 5 s; the hook warns the client
 ##   while it is set) are killed by the hook and the build postponed; no
 ##   lease is ever starting, running or supervisor-lost, and none is left
-##   once the hook stops. Mutation that fails them: a holder marking its
-##   lease as the build's before its watcher saw the lock held (the killed
-##   holder then leaves a supervisor-lost lease).
+##   once the hook stops. Positive control: the hook's talkative
+##   "confirmation late, postponed" line, at least twice. Mutation that
+##   fails them: a holder marking its lease as the build's before its
+##   watcher saw the lock held (the killed holder then leaves a
+##   supervisor-lost lease).
+## * `a_late_holder_killed_after_it_confirmed_leaves_no_lease` -- the hook
+##   kills a late holder 400 ms after giving up on it
+##   (`RUNQUOTA_NIX_HOOK_TEST_KILL_DELAY_MILLIS`, test-only, clamped to
+##   5 s), after the holder confirmed and its watcher saw the lock held:
+##   still no lease, because the watcher says `held` only once the hook has
+##   written it `confirmed`, which a hook that gives up never does.
+##   Mutation that fails it: a watcher that says `held` without
+##   `confirmed`.
 ## * `a_lease_is_marked_the_builds_only_once_its_lock_is_seen` (Linux) --
 ##   while the worker cannot be looked at, a claimed lease stays granted;
 ##   it becomes running once a probe sees the lock held.
@@ -183,7 +193,8 @@ when defined(linux) or defined(macosx):
     createDir(fixture.root / "store")
 
   proc startHook(fixture: var Fixture; unknownBoundMillis = 0;
-                 unknownBoundText = ""; claimDelayMillis = 0) =
+                 unknownBoundText = ""; claimDelayMillis = 0;
+                 killDelayMillis = 0) =
     ## The hook, with an environment that carries secrets and a session
     ## group of its own, as a daemon's might -- and nothing else of this
     ## process's, so that whatever a holder carries beyond the endpoint
@@ -204,6 +215,10 @@ when defined(linux) or defined(macosx):
     if claimDelayMillis > 0:
       # Test-only: holders confirm a claim this late (see the header).
       env["RUNQUOTA_NIX_HOOK_TEST_CLAIM_DELAY_MILLIS"] = $claimDelayMillis
+    if killDelayMillis > 0:
+      # Test-only: the hook waits this long before it kills a holder whose
+      # confirmation was late (see the header).
+      env["RUNQUOTA_NIX_HOOK_TEST_KILL_DELAY_MILLIS"] = $killDelayMillis
     fixture.hookEnv = env
     fixture.hook.process = startProcess(cliPath(), args = [HookVerb, "0"],
       env = env, options = {poStdErrToStdOut})
@@ -696,11 +711,12 @@ when defined(linux) or defined(macosx):
         setDumpable(true)
         check noHoldersLeft(fixture.rqSocket)
 
-    template lateClaims(delayMillis, tries: int) =
+    template lateClaims(delayMillis, tries: int; killDelay = 0) =
       var fixture: Fixture
       defer: fixture.stop()
       fixture.startDaemon(cpus = 2)
-      fixture.startHook(claimDelayMillis = delayMillis)
+      fixture.startHook(claimDelayMillis = delayMillis,
+        killDelayMillis = killDelay)
       fixture.send(preamble("local?real=" & fixture.root / "store",
         cores = 2, maxJobs = 4))
       let (drv, lock) = fixture.writeDrv("l")
@@ -715,9 +731,16 @@ when defined(linux) or defined(macosx):
       check "postpone" in answers
       # The client is told that the test-only delay is set.
       var warned = false
+      var late = 0
       for line in fixture.hook.transcript:
         if "RUNQUOTA_NIX_HOOK_TEST_CLAIM_DELAY_MILLIS" in line: warned = true
+        if "confirmation late, postponed" in line: inc late
       check warned
+      # Positive control: the hook did claim, more than once, and each time
+      # gave up on a holder that was still there and killed it (a hook that
+      # never claimed would pass every check below).
+      checkpoint("late confirmations: " & $late)
+      check late >= 2
       # No killed holder's lease was ever tied to the worker: none is
       # starting, running or supervisor-lost, and once the hook has stopped
       # asking, none is left at all.
@@ -736,6 +759,13 @@ when defined(linux) or defined(macosx):
     test "a_very_late_claim_confirmation_leaves_no_lease":
       # The review's case: holders 3 s late, 14 tries.
       lateClaims(3000, 14)
+
+    test "a_late_holder_killed_after_it_confirmed_leaves_no_lease":
+      # The second review's case: the hook kills a late holder only 400 ms
+      # after giving up on it, by when the holder has confirmed (600 ms)
+      # and its watcher has long seen the lock held. The hook never told
+      # the watcher `confirmed`, so the lease was never marked.
+      lateClaims(600, 6, killDelay = 400)
 
     when defined(linux):
       test "a_lease_is_marked_the_builds_only_once_its_lock_is_seen":

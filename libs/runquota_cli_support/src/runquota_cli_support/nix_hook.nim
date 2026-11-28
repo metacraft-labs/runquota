@@ -217,8 +217,13 @@ const
     ## TEST-ONLY. In the hook's environment (the daemon's), how long its
     ## holders wait before confirming a claim (clamped to 5 s), so that a
     ## test can make a confirmation late. The hook warns the client on
-    ## every build operation while it is set: a delay past
+    ## every build operation while a delay applies: a delay past
     ## `ClaimConfirmMillis` postpones every build.
+  TestKillDelayEnvVar* = "RUNQUOTA_NIX_HOOK_TEST_KILL_DELAY_MILLIS"
+    ## TEST-ONLY. In the hook's environment, how long the hook waits before
+    ## it kills a holder whose confirmation was late (clamped to 5 s), so
+    ## that a test can let that holder confirm, and its watcher see the
+    ## lock held, before the kill. Warned about like the claim delay.
   UnknownReleaseEnvVar* = "RUNQUOTA_NIX_HOOK_UNKNOWN_RELEASE_MILLIS"
     ## TEST-ONLY. In the hook's environment (the daemon's), a shorter bound
     ## for its holders, so that a test can see the release without waiting
@@ -1880,6 +1885,40 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
       else:
         rsHold
 
+  type
+    HeldGate* = object
+      ## When the watcher tells its lease holder `held` (which then marks
+      ## the lease as the build's): once a probe has seen the worker hold
+      ## the build's lock AND the hook has written `confirmed`. The hook
+      ## writes that only after reading the holder's `claimed` within
+      ## `ClaimConfirmMillis`, and kills the holder instead when it gives
+      ## up, so a kill and a mark exclude each other.
+      lockSeen*: bool   ## A probe saw the worker hold the lock.
+      confirmed*: bool  ## The hook wrote `confirmed`.
+      said*: bool       ## `held` was already said.
+
+  proc sayHeld*(gate: var HeldGate): bool =
+    ## True exactly once: the first time both conditions hold.
+    if gate.lockSeen and gate.confirmed and not gate.said:
+      gate.said = true
+      true
+    else:
+      false
+
+  proc writeAll(fd: cint; text: string): bool =
+    ## The whole of `text` to `fd`, across short writes and EINTR; false
+    ## when the reader is gone.
+    var sent = 0
+    while sent < text.len:
+      let n = posix.write(fd, unsafeAddr text[sent], text.len - sent)
+      if n > 0:
+        sent += n
+      elif n < 0 and osLastError() == OSErrorCode(EINTR):
+        continue
+      else:
+        return false
+    true
+
   proc monoMillis(): int64 =
     getMonoTime().ticks div 1_000_000
 
@@ -1985,21 +2024,31 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
     # Confirmed BEFORE anything is said to runquotad: a slow daemon must not
     # make the confirmation late (`ClaimConfirmMillis`) and postpone builds.
     discard emit("claimed")
-    # Marked as the build's only once the watcher has seen the worker hold
-    # the build's lock. Until then the lease is merely granted: a holder the
-    # hook gave up on (a late confirmation) and killed leaves nothing tied
-    # to the worker, and the daemon releases the lease with the connection.
+    # Marked as the build's only once the watcher says `held`: it has seen
+    # the worker hold the build's lock and the hook has confirmed the claim
+    # to it (`HeldGate`). Until then the lease is merely granted: a holder
+    # the hook gave up on (a late confirmation) and killed leaves nothing
+    # tied to the worker, and the daemon releases the lease with the
+    # connection. Each step is tried twice: a lease left unmarked is
+    # merely not kept for a holder that dies.
     var marked = false
     let markHeld = proc () =
       if marked: return
       marked = true
-      try:
-        lease.markStarting()
-        # The worker stands in for the build: if this holder dies, the
-        # daemon keeps the reservation until the worker is gone.
-        lease.markRunning(childProcessId = uint64(worker))
-      except CatchableError:
-        discard
+      for attempt in 0 .. 1:
+        try:
+          lease.markStarting()
+          break
+        except CatchableError:
+          discard
+      for attempt in 0 .. 1:
+        try:
+          # The worker stands in for the build: if this holder dies, the
+          # daemon keeps the reservation until the worker is gone.
+          lease.markRunning(childProcessId = uint64(worker))
+          break
+        except CatchableError:
+          discard
     let how = heldUntil(worker, locks, input, markHeld)
     try:
       lease.release()
@@ -2035,10 +2084,11 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
     ## ptrace-read access, on Linux -- can read the descriptors of the root
     ## worker, and a requester cannot limit it (`prlimit` needs the same
     ## uid). It does nothing a user could steer: its only input is the
-    ## hook's `claim` line (the hook is root too) and the kernel's view of
-    ## the worker. Its only output is the pipe to its own lease holder: the
+    ## hook's `claim` and `confirmed` lines (the hook is root too) and the
+    ## kernel's view of the worker. Its only output is the pipe to its own lease holder: the
     ## claim it forwards, `held` once a probe has seen the worker hold the
-    ## build's lock (the lease holder then marks the lease as the build's),
+    ## build's lock and the hook has confirmed the claim (`HeldGate`; the
+    ## lease holder then marks the lease as the build's),
     ## `warn` lines for the client (it cannot see the build's locks), a
     ## `release` line saying how it decided, and the end of the pipe, after
     ## which the lease holder gives the lease back. It
@@ -2048,9 +2098,11 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
     ## * Before the claim it watches the hook: the hook's end of standard
     ##   input closing means the hook is gone, and the queued lease holder
     ##   is killed (this replaces `PR_SET_PDEATHSIG`).
-    ## * It forwards the claim to the lease holder and from then on
-    ##   ignores the hook, which the worker kills when its build operation
-    ##   ends while the build it claimed may still be running.
+    ## * It forwards the claim to the lease holder, reads the one line the
+    ##   hook writes after it (`confirmed`, only when the confirmation came
+    ##   in time) and from then on ignores the hook, which the worker kills
+    ##   when its build operation ends while the build it claimed may still
+    ##   be running.
     ## * It probes every `ProbeMillis` whether the worker still holds a
     ##   `flock` on one of the build's output locks (`lockProbe`), and
     ##   decides by `releaseStep`: three free probes, or
@@ -2083,17 +2135,25 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
     var worker = 0
     try: worker = parseInt(fields[0])
     except ValueError: worker = 0
-    let forwarded = line & "\n"
-    var sent = 0
-    while sent < forwarded.len:
-      let n = posix.write(toChild, unsafeAddr forwarded[sent],
-        forwarded.len - sent)
-      if n > 0:
-        sent += n
-      elif n < 0 and osLastError() == OSErrorCode(EINTR):
-        continue
-      else:
-        break   # the lease holder is gone; childExited ends the watch
+    # A lease holder that is gone is seen by `childExited`, which ends the
+    # watch.
+    discard writeAll(toChild, line & "\n")
+    var gate = HeldGate()
+    var hookDone = false
+    let tellHeld = proc () =
+      if gate.sayHeld(): discard writeAll(toChild, "held\n")
+    let hearConfirmed = proc () =
+      # The one line the hook writes after the claim; nothing else from
+      # it is read. Whatever came with the claim is in the reader's buffer.
+      if gate.confirmed or hookDone: return
+      var said = ""
+      case fromHook.readLine(0, said)
+      of 1:
+        if said == "confirmed": gate.confirmed = true
+        hookDone = true
+      of -1: hookDone = true
+      else: discard
+      tellHeld()
 
     let locks = fields[1 .. ^1]
     when defined(macosx):
@@ -2129,19 +2189,21 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
       # The watcher writes nothing to the hook: its lease holder passes
       # the warning on.
       warn = proc (message: string) =
-        let line = "warn " & message & "\n"
-        discard posix.write(toChild, line.cstring, line.len),
-      # It gave up (its grant was already gone) or was killed.
-      stop = proc (): bool = childExited(child),
+        discard writeAll(toChild, "warn " & message & "\n"),
+      # It gave up (its grant was already gone) or was killed. Before each
+      # probe, the hook's `confirmed`, until it has come or cannot.
+      stop = proc (): bool =
+        if childExited(child): return true
+        hearConfirmed()
+        false,
       onHeld = proc () =
-        let line = "held\n"
-        discard posix.write(toChild, line.cstring, line.len))
+        gate.lockSeen = true
+        tellHeld())
     if how == "stopped":
       return 0
     # How the release was decided, then the end of the pipe: the lease
     # holder gives the lease back and reports it.
-    let report = "release " & how & "\n"
-    discard posix.write(toChild, report.cstring, report.len)
+    discard writeAll(toChild, "release " & how & "\n")
     discard posix.close(toChild)
     reapWithin(child, WatcherReapMillis)
     0
@@ -2262,6 +2324,7 @@ when defined(posix):
       claimed: seq[Holder]
       unavailableUntil: MonoTime
       warned: bool
+      testKillDelayMillis: int  ## `TestKillDelayEnvVar`, 0: none.
 
   proc nextLine(holder: Holder; waitMillis: int; line: var string): int =
     ## The holder's next line: 1 read, 0 nothing within `waitMillis`, -1 the
@@ -2278,6 +2341,12 @@ when defined(posix):
     else: return false
     true
 
+  proc testDelayMillis(name: string): int =
+    ## A test-only delay from the hook's environment, clamped to [0, 5 s];
+    ## 0 when unset or not a number.
+    try: clamp(parseInt(getEnv(name).strip()), 0, 5000)
+    except ValueError: 0
+
   proc spawnHolder(state: HookState; drvPath: string): Holder =
     let cpus = leaseCpusFor(state.settings.cores, hostCpuCount())
     let unclaimed = 2 * state.settings.pollIntervalSecs * 1000 + 1000
@@ -2286,17 +2355,14 @@ when defined(posix):
       "--cpu-milli", $(cpus * 1000),
       "--memory-bytes", $(DefaultHookMemoryPerSlot * uint64(cpus)),
       "--unclaimed-millis", $unclaimed]
-    # Test-only: a shorter bound on unknown probes, from the hook's own
-    # environment (the daemon's, which a client cannot set); the holder
-    # clamps it to [1 s, `UnknownReleaseMillis`].
     # Test-only: a late confirmation (`TestClaimDelayEnvVar`), from the
-    # same environment; the holder clamps it to 5 s.
-    let delay = getEnv(TestClaimDelayEnvVar)
-    if delay.len > 0:
-      try:
-        args.add(["--test-claim-delay-millis", $parseInt(delay.strip())])
-      except ValueError:
-        discard
+    # hook's own environment (the daemon's, which a client cannot set); the
+    # holder clamps it to 5 s.
+    let delay = testDelayMillis(TestClaimDelayEnvVar)
+    if delay > 0:
+      args.add(["--test-claim-delay-millis", $delay])
+    # Test-only: a shorter bound on unknown probes, from the same
+    # environment; the holder clamps it to [1 s, `UnknownReleaseMillis`].
     let shorter = getEnv(UnknownReleaseEnvVar)
     if shorter.len > 0:
       # A value that is not a number is ignored: a holder refuses arguments
@@ -2352,7 +2418,18 @@ when defined(posix):
     except CatchableError:
       return false
     var line = ""
-    holder.nextLine(ClaimConfirmMillis, line) == 1 and line == "claimed"
+    if holder.nextLine(ClaimConfirmMillis, line) != 1 or line != "claimed":
+      return false
+    # In time: only now may the watcher let the lease be marked as the
+    # build's (`HeldGate`). A hook that gives up never writes this, and
+    # kills the holder instead. If it cannot be written the lease is merely
+    # never marked, and the build still runs on it.
+    try:
+      holder.process.inputStream.write("confirmed\n")
+      holder.process.inputStream.flush()
+    except CatchableError:
+      discard
+    true
 
   proc reapClaimed(state: var HookState) =
     ## Forgets the claimed holders that have exited, passing on what each
@@ -2465,10 +2542,17 @@ when defined(posix):
         return "decline"
       if not holder.claim(state.workerPid, locks):
         # Its grant is gone, or it confirmed late; ask again on the next
-        # try. Killing a late holder leaves nothing behind: it marks its
-        # lease as the build's only after its watcher saw the lock held,
-        # which comes after the confirmation, so the lease is merely
-        # granted and the daemon releases it with the connection.
+        # try. Killing a late holder leaves nothing behind: its lease is
+        # marked as the build's only once the hook has written `confirmed`
+        # to its watcher, which a hook that gives up never does, so the
+        # lease is merely granted and the daemon releases it with the
+        # connection.
+        if holder.process.running:
+          stderr.write(nixLogLine("runquota: the holder for " &
+            request.drvPath & ": confirmation late, postponed",
+            level = 4) & "\n")
+          if state.testKillDelayMillis > 0:
+            sleep(state.testKillDelayMillis)
         holder.endHolder()
         return "postpone"
       state.claimed.add(holder)
@@ -2506,16 +2590,20 @@ when defined(posix):
     except CatchableError:
       # The worker went away before its first `try`: nothing to answer.
       return 0
-    if getEnv(TestClaimDelayEnvVar).len > 0:
-      # Every build operation says so: a delay past `ClaimConfirmMillis`
-      # postpones every build, which must not pass for a busy host.
-      try:
-        stderr.write(nixLogLine("runquota: the test-only " &
-          TestClaimDelayEnvVar & " is set in the build hook's " &
-          "environment; claims are confirmed late and builds may be " &
-          "postponed", level = 1) & "\n")
-      except IOError:
-        discard
+    state.testKillDelayMillis = testDelayMillis(TestKillDelayEnvVar)
+    for (name, millis) in [
+        (TestClaimDelayEnvVar, testDelayMillis(TestClaimDelayEnvVar)),
+        (TestKillDelayEnvVar, state.testKillDelayMillis)]:
+      if millis > 0:
+        # Every build operation says so: a delay past `ClaimConfirmMillis`
+        # postpones every build, which must not pass for a busy host.
+        try:
+          stderr.write(nixLogLine("runquota: the test-only " & name &
+            " (" & $millis & " ms) is set in the build hook's " &
+            "environment; claims are confirmed late or ended late and " &
+            "builds may be postponed", level = 1) & "\n")
+        except IOError:
+          discard
     var request: TryRequest
     while true:
       var more = false
