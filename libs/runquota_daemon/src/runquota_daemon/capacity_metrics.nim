@@ -126,7 +126,21 @@ type
     live*: LiveFigures
     pressure*: PressureFigures
 
+  HostMemoryFigures* = object
+    ## The memory-heavy grant rule's last host sample, for the textfile
+    ## (reprobuild-pm `spec/Build-Engine-And-Scheduler.md` § "Memory
+    ## pressure feedback": the warning and critical levels "differ only in
+    ## what status and metrics report"). Absent (`sampled` false) until a
+    ## memory-heavy decision has taken a sample, or where the rule does not
+    ## apply.
+    sampled*: bool
+    totalBytes*: uint64
+    availableBytes*: uint64
+    level*: int
+      ## 0 low, 1 warning, 2 critical.
+
   CapacitySnapshot* = object
+    hostMemory*: HostMemoryFigures
     classes*: seq[tuple[name: string, pressure: PressureFigures]]
       ## Per class, the pressure its sessions reported (`class-queue`
       ## waits among it), for the `runquota_class_*` series.
@@ -144,6 +158,7 @@ type
     ## What a snapshot is computed from, copied out of the daemon under its
     ## lock so that everything else -- filtering, parsing keys, sorting,
     ## rendering -- happens after the lock is released.
+    hostMemory*: HostMemoryFigures
     classes*: seq[tuple[name: string, pressure: PressureFigures]]
     host*: CapacityCounters
     hostPressure*: PressureFigures
@@ -329,6 +344,7 @@ proc snapshot*(copy: CapacityCopy): CapacitySnapshot =
   result.hostPressure = copy.hostPressure
   result.nowMillis = copy.nowMillis
   result.classes = copy.classes
+  result.hostMemory = copy.hostMemory
   var seen = initHashSet[string]()
   for (key, entry) in copy.groups:
     seen.incl(key)
@@ -468,6 +484,24 @@ proc expositionText*(snap: CapacitySnapshot): string =
       "Unix time of the ambient reading the busy and foreign shares are from.")
     result.sample("runquota_host_ambient_reading_timestamp_seconds", "",
       fixedPoint(uint64(max(0'i64, snap.ambient.atUnixMillis)), 1000, 3))
+  if snap.hostMemory.sampled:
+    result.family("runquota_host_memory_available_bytes", "gauge",
+      "Host memory available, as the memory-heavy grant rule's last sample " &
+      "read it (Linux: MemAvailable plus the ZFS ARC above c_min; macOS: " &
+      "free, inactive and purgeable pages).")
+    result.sample("runquota_host_memory_available_bytes", "",
+      $snap.hostMemory.availableBytes)
+    result.family("runquota_host_memory_total_bytes", "gauge",
+      "Host physical memory, from the same sample.")
+    result.sample("runquota_host_memory_total_bytes", "",
+      $snap.hostMemory.totalBytes)
+    result.family("runquota_host_memory_pressure_level", "gauge",
+      "The host's memory level from the same sample: 0 low, 1 warning " &
+      "(memory in use at or above [memory] warning), 2 critical (above " &
+      "[memory] critical). Either of the last two holds memory-heavy " &
+      "requests.")
+    result.sample("runquota_host_memory_pressure_level", "",
+      $snap.hostMemory.level)
   # Build-wait pressure: the host always (its counters never drop out),
   # and every group that has reported.
   var pressureGroups: seq[tuple[labels: string, figures: PressureFigures]]

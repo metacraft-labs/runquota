@@ -132,3 +132,20 @@ suite "labels":
     let json = capacityJson(snap(ledger, @[], 1), "null")
     check "\"name\":\"n\xEF\xBF\xBD\"" in json
     check "\xff" notin json
+
+suite "host memory level":
+  # The memory-heavy grant rule's last sample (reprobuild-pm
+  # `spec/Build-Engine-And-Scheduler.md` § "Memory pressure feedback": the
+  # warning and critical levels differ in what status and metrics report).
+  test "a sample is exported with its level, and nothing before one":
+    # Fails when the gauges are not rendered, or rendered before a sample.
+    var ledger: CapacityLedger
+    var copy = ledger.copyFor(@[], 4000, 1)
+    check "runquota_host_memory_pressure_level" notin
+      expositionText(snapshot(copy))
+    copy.hostMemory = HostMemoryFigures(sampled: true,
+      totalBytes: 64'u64 shl 30, availableBytes: 8'u64 shl 30, level: 2)
+    let text = expositionText(snapshot(copy))
+    check "runquota_host_memory_pressure_level 2\n" in text
+    check "runquota_host_memory_available_bytes 8589934592\n" in text
+    check "runquota_host_memory_total_bytes 68719476736\n" in text

@@ -72,7 +72,12 @@ type DaemonHandle = object
 
 proc startDaemon(socketPath: string; extraArgs: openArray[string];
                  capture = true): DaemonHandle =
-  var args = @["--socket", socketPath]
+  var args = @["--socket", socketPath,
+    "--memory-pressure-source", "unavailable"]
+  # Admission here must depend on the ledger alone, not on how much
+  # memory this machine happens to have free: on Linux and macOS the host
+  # source holds a memory-heavy request the host's free memory does not fit
+  # (the memory-heavy grant rule, tests/integration/t_host_memory_fit_admission).
   # CAPTURE IS TURNED ON unless the case says otherwise: it is off by
   # default (it costs more than the measurement budget allows), and these
   # cases read what the daemon records. A case that passes

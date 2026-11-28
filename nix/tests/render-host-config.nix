@@ -74,6 +74,9 @@ let
       memoryCapFactorBelowFloor = refused { enforcement.memoryCapFactor = "1.4"; };
       memoryCapFactorNotANumber = refused { enforcement.memoryCapFactor = "two"; };
       memoryCapFactorFourDecimals = refused { enforcement.memoryCapFactor = "2.0001"; };
+      memoryWarningAboveHundred = refused { memory.warning = "101"; };
+      memoryCriticalNotANumber = refused { memory.critical = "high"; };
+      memoryFloorNegative = refused { memory.floorBytes = -1; };
     };
 
     crossKeyProblems = {
@@ -102,6 +105,16 @@ let
       });
       pressureHighBelowDefaultLow = hostConfig.problems { } (evaluated {
         admission.pressureHigh = "4";
+      });
+      memoryWarningAboveCritical = hostConfig.problems { } (evaluated {
+        memory.warning = "80";
+        memory.critical = "75";
+      });
+      memoryWarningAboveDefaultCritical = hostConfig.problems { } (evaluated {
+        memory.warning = "86";
+      });
+      memoryCriticalBelowDefaultWarning = hostConfig.problems { } (evaluated {
+        memory.critical = "69";
       });
       reservedCpuAboveBudget = hostConfig.problems { } (evaluated {
         cpuMilli = 4000;
@@ -136,6 +149,13 @@ let
       });
       pressureWithinDefaults = hostConfig.problems { } (evaluated {
         admission.pressureLow = "9.5";
+      });
+      memoryFloorZero = hostConfig.problems { } (evaluated {
+        memory.floorBytes = 0;
+      });
+      memoryLevelsEqual = hostConfig.problems { } (evaluated {
+        memory.warning = "80";
+        memory.critical = "80";
       });
     };
   };

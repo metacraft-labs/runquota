@@ -105,6 +105,32 @@ type
     source*: string
     diagnostic*: Diagnostic
 
+  HostAvailableMemorySample* = object
+    ## ONE READING OF HOW MUCH MEMORY THIS HOST HAS FREE, taken for a
+    ## memory-heavy grant decision (reprobuild-pm
+    ## `spec/Build-Engine-And-Scheduler.md` § "Memory pressure feedback", the
+    ## 2026-11-28 amendment). Filled by the platform backends
+    ## (`sampleLinuxAvailableMemory`, `sampleMacosAvailableMemory`) and
+    ## judged by the daemon; a backend never decides anything itself.
+    ok*: bool
+      ## False when the figures could not be read; `detail` says why and
+      ## every figure is 0.
+    source*: string
+      ## `linux-proc-meminfo` or `macos-host-statistics`.
+    totalBytes*: uint64
+      ## Physical memory (`MemTotal`; `hw.memsize`).
+    availableBytes*: uint64
+      ## What the fit rule calls available: `baseAvailableBytes` plus
+      ## `reclaimableCacheBytes`.
+    baseAvailableBytes*: uint64
+      ## The kernel's own figure: `MemAvailable` on Linux; free, inactive
+      ## and purgeable pages times the page size on macOS.
+    reclaimableCacheBytes*: uint64
+      ## Linux with ZFS: the ARC's shrinkable part, `size` minus `c_min`
+      ## of `/proc/spl/kstat/zfs/arcstats`, which `MemAvailable` does not
+      ## count although the ARC gives it back under pressure. 0 elsewhere.
+    detail*: string
+
   HostProcessTreeTelemetrySample* = object
     rootProcessId*: uint64
     rootAlive*: bool

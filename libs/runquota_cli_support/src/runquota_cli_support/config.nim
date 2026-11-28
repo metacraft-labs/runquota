@@ -139,6 +139,16 @@ proc showFile(path: string): int =
   echo "  admission.pressure-low = " & (
     if host.pressureLowPct.isSome: $host.pressureLowPct.get
     else: "unset -> default " & $DefaultPressureLowPct)
+  echo "  memory.floor_bytes = " & (
+    if host.memoryFloorBytes.isSome:
+      describeValue(host.memoryFloorBytes.get, true)
+    else: "unset -> default " & describeValue(DefaultMemoryFloorBytes, true))
+  echo "  memory.warning = " & (
+    if host.memoryWarningPct.isSome: $host.memoryWarningPct.get
+    else: "unset -> default " & $DefaultMemoryWarningPct)
+  echo "  memory.critical = " & (
+    if host.memoryCriticalPct.isSome: $host.memoryCriticalPct.get
+    else: "unset -> default " & $DefaultMemoryCriticalPct)
   0
 
 proc showDaemon(): int =

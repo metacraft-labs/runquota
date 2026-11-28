@@ -125,6 +125,18 @@ const
     ## the rendezvous. Read and execute bits decide nothing, so a mode such
     ## as `0644` -- through which no group member could connect -- is a
     ## mistake to refuse, not a setting.
+  DefaultMemoryFloorBytes* = 2'u64 * 1024'u64 * 1024'u64 * 1024'u64
+    ## `[memory] floor_bytes` when the file sets none: the memory that must
+    ## stay available after a memory-heavy grant (reprobuild-pm
+    ## `spec/Build-Engine-And-Scheduler.md` § "Memory pressure feedback",
+    ## the 2026-11-28 amendment).
+  DefaultMemoryWarningPct* = 70.0
+    ## `[memory] warning`: the share of memory in use, in percent, from which
+    ## the host's level is warning and memory-heavy grants stop.
+  DefaultMemoryCriticalPct* = 85.0
+    ## `[memory] critical`: the share above which the level is critical.
+    ## Admission treats it as warning; status and metrics tell them apart.
+
   DefaultClassSocketMode* = 0o600
     ## Owner only: a host that declares a reservation and nothing else has
     ## reserved capacity only the daemon's own account (and root) can claim.
@@ -249,6 +261,14 @@ type
     pressureLowPct*: Option[float64]
       ## `[admission] pressure-high` / `pressure-low`, percentages 0..100,
       ## low not above high once the defaults fill an absent one.
+    memoryFloorBytes*: Option[uint64]
+      ## `[memory] floor_bytes`: what must stay available after a
+      ## memory-heavy grant; 0 is allowed (the request alone must fit).
+    memoryWarningPct*: Option[float64]
+    memoryCriticalPct*: Option[float64]
+      ## `[memory] warning` / `critical`, percentages 0..100 of memory in
+      ## use, warning not above critical once the defaults fill an absent
+      ## one.
     benchmarkAllowedUsers*: seq[string]
       ## `[benchmark] allowed-users`: user names or decimal uids (Windows:
       ## SID strings) that may take a `purpose = benchmark` lease besides the
@@ -360,6 +380,20 @@ proc parseQuoted(raw, path: string; lineNo: int): string =
   if '"' in result or '\\' in result:
     fail(path, lineNo, "unsupported string `" & text & "`: quotes and " &
       "escapes inside a string are outside the supported subset")
+
+proc parsePercent(key, value, path: string; lineNo: int): float64 =
+  ## A quoted decimal percentage from 0 to 100 (`"10"`, `"2.5"`), as the
+  ## `[admission]` and `[memory]` thresholds are written.
+  let raw = parseQuoted(value, path, lineNo)
+  var pct = -1.0
+  try:
+    pct = parseFloat(raw)
+  except ValueError:
+    discard
+  if pct < 0.0 or pct > 100.0 or pct != pct:
+    fail(path, lineNo, key & " must be a percentage from 0 to 100 " &
+      "such as \"10\" or \"2.5\", got " & value)
+  pct
 
 proc parseStringArray(raw, path: string; lineNo: int): seq[string] =
   ## A one-line array of `parseQuoted` strings: `["a", "b"]`. A trailing
@@ -568,10 +602,10 @@ proc parseHostConfig*(text, path: string;
         result.reservations[reserved] = newClassReservation()
         continue
       if section notin ["machine", "pools", "admission", "benchmark",
-          "enforcement"]:
+          "enforcement", "memory"]:
         fail(path, lineNo, "unknown table `[" & section & "]`; expected " &
-          "[machine], [pools], [admission], [benchmark], [enforcement] or " &
-          "[reservation.<class>]")
+          "[machine], [pools], [admission], [benchmark], [enforcement], " &
+          "[memory] or [reservation.<class>]")
       continue
     let eq = line.find('=')
     if eq <= 0:
@@ -656,15 +690,7 @@ proc parseHostConfig*(text, path: string;
             "\"10s\" or \"1500ms\", got " & value)
         result.admissionHorizonMillis = some(millis)
       of "pressure-high", "pressure-low":
-        let raw = parseQuoted(value, path, lineNo)
-        var pct = -1.0
-        try:
-          pct = parseFloat(raw)
-        except ValueError:
-          discard
-        if pct < 0.0 or pct > 100.0 or pct != pct:
-          fail(path, lineNo, key & " must be a percentage from 0 to 100 " &
-            "such as \"10\" or \"2.5\", got " & value)
+        let pct = parsePercent(key, value, path, lineNo)
         if key == "pressure-high": result.pressureHighPct = some(pct)
         else: result.pressureLowPct = some(pct)
       of "oversubscription":
@@ -679,6 +705,21 @@ proc parseHostConfig*(text, path: string;
         fail(path, lineNo, "unknown key `" & key & "` in [admission]; " &
           "expected order, max-wait, share-between-users, predictive, " &
           "horizon, pressure-high, pressure-low or oversubscription")
+    of "memory":
+      # The memory-heavy admission rules (reprobuild-pm
+      # `spec/RunQuota-Host-Configuration.md`, the 2026-11-28 `[memory]`
+      # amendment).
+      case key
+      of "floor_bytes":
+        # 0 is allowed: the request alone must then fit what is available.
+        result.memoryFloorBytes = some(parseInteger(value, path, lineNo))
+      of "warning":
+        result.memoryWarningPct = some(parsePercent(key, value, path, lineNo))
+      of "critical":
+        result.memoryCriticalPct = some(parsePercent(key, value, path, lineNo))
+      else:
+        fail(path, lineNo, "unknown key `" & key & "` in [memory]; " &
+          "expected floor_bytes, warning or critical")
     of "benchmark":
       case key
       of "allowed-users":
@@ -829,6 +870,15 @@ proc parseHostConfig*(text, path: string;
     fail(path, lineNo, "admission pressure-low (" & $low &
       ") is above pressure-high (" & $high & "); the gate opens below " &
       "pressure-low and closes above pressure-high")
+  # The same for the memory levels: a critical level below the warning one
+  # would name a level the host could never be at.
+  let warning = result.memoryWarningPct.get(DefaultMemoryWarningPct)
+  let critical = result.memoryCriticalPct.get(DefaultMemoryCriticalPct)
+  if warning > critical:
+    fail(path, lineNo, "memory warning (" & $warning &
+      ") is above critical (" & $critical & "); the level is warning from " &
+      "the warning share of memory in use and critical above the critical " &
+      "one, and an absent one is its default")
 
 proc readHostConfig*(path = hostConfigPath;
                      platform = currentHostConfigPlatform()): HostConfig =
@@ -970,7 +1020,8 @@ proc parseHostConfigKey*(key: string): HostConfigKey =
       "admission.pressure-low, admission.oversubscription, " &
       "reservation.CLASS.cpu-milli, reservation.CLASS.memory-bytes, " &
       "reservation.CLASS.lend, enforcement.cgroups, enforcement.job-priority, " &
-      "enforcement.qos, enforcement.memoryCap, enforcement.memoryCapFactor")
+      "enforcement.qos, enforcement.memoryCap, enforcement.memoryCapFactor, " &
+      "memory.floor_bytes, memory.warning, memory.critical")
   result = HostConfigKey(section: key[0 ..< dot], name: key[dot + 1 .. ^1])
   case result.section
   of "machine":
@@ -996,10 +1047,14 @@ proc parseHostConfigKey*(key: string): HostConfigKey =
       raise newException(HostConfigError, "unknown key `" & key &
         "`; [enforcement] has cgroups, job-priority, qos, memoryCap and " &
         "memoryCapFactor")
+  of "memory":
+    if result.name notin ["floor_bytes", "warning", "critical"]:
+      raise newException(HostConfigError, "unknown key `" & key &
+        "`; [memory] has floor_bytes, warning and critical")
   else:
     raise newException(HostConfigError, "unknown table `" & result.section &
-      "` in `" & key & "`; expected machine, pools, admission, enforcement or " &
-      "reservation.CLASS")
+      "` in `" & key & "`; expected machine, pools, admission, enforcement, " &
+      "memory or reservation.CLASS")
 
 proc `$`*(key: HostConfigKey): string = key.section & "." & key.name
 
@@ -1013,6 +1068,7 @@ proc parseHostConfigValue*(key: HostConfigKey; raw: string): uint64 =
   var multiplier = 1'u64
   if (key.section == "machine" and
       key.name in ["memory_bytes", "write_bytes_per_sec"]) or
+      (key.section == "memory" and key.name == "floor_bytes") or
       (key.section.startsWith("reservation.") and key.name == "memory-bytes"):
     let lower = text.toLowerAscii()
     for (suffix, factor) in [("gib", 1024'u64 * 1024'u64 * 1024'u64),
@@ -1058,6 +1114,7 @@ proc shapeOf(rawLine: string): LineShape =
 proc renderEntry(key: HostConfigKey; value: uint64): string =
   result = key.name & " = " & $value
   if (key.section == "machine" and key.name == "memory_bytes") or
+      (key.section == "memory" and key.name == "floor_bytes") or
       (key.section.startsWith("reservation.") and key.name == "memory-bytes"):
     let human = humanBytes(value)
     if not human.endsWith("bytes"):
@@ -1138,9 +1195,11 @@ proc hostConfigEntry*(key: HostConfigKey; raw: string): string =
       raise newException(HostConfigError, "`" & $key &
         "` takes a number such as 2 or 1.5, got `" & raw & "`")
     return key.name & " = " & text
-  if key.section in ["admission", "enforcement"]:
+  if key.section in ["admission", "enforcement"] or
+      (key.section == "memory" and key.name in ["warning", "critical"]):
     # `[enforcement] cgroups` is a quoted `on` / `off`, like
-    # `[admission] predictive`.
+    # `[admission] predictive`; `[memory] warning` a quoted percentage like
+    # `[admission] pressure-high`.
     renderAdmissionEntry(key, raw)
   else:
     renderEntry(key, parseHostConfigValue(key, raw))

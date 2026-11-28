@@ -7,7 +7,7 @@
 # anything else, so what is rendered here is that subset and nothing more.
 #
 # EVERY TABLE AND KEY THE READER ACCEPTS HAS AN OPTION HERE: `[machine]`,
-# `[pools]`, `[admission]`, `[benchmark]`, `[enforcement]` and
+# `[pools]`, `[admission]`, `[benchmark]`, `[enforcement]`, `[memory]` and
 # `[reservation.<class>]`. With `hostConfig` set the file is a link into the
 # store, and `runquota config set` refuses a link, so this module is then the
 # only way to write the file: a key it could not express could not be set on
@@ -88,6 +88,11 @@ let
   # reader fills an absent threshold with them before it compares the two.
   defaultPressureHigh = "10";
   defaultPressureLow = "5";
+
+  # `DefaultMemoryWarningPct` / `DefaultMemoryCriticalPct` of the daemon,
+  # filled in the same way before `warning` and `critical` are compared.
+  defaultMemoryWarning = "70";
+  defaultMemoryCritical = "85";
 
   nullable =
     type: description:
@@ -249,6 +254,23 @@ in
         '';
       };
 
+      memory = {
+        floorBytes = nullable types.ints.unsigned ''
+          `[memory] floor_bytes`: the memory, in bytes, that must stay
+          available after a memory-heavy grant (the daemon's default is
+          2 GiB); 0 lets the request alone fit what is available.
+        '';
+        warning = nullable percent ''
+          `[memory] warning`: the share of memory in use, a percentage such
+          as `"70"` (the daemon's default), from which the host's level is
+          warning and memory-heavy grants stop.
+        '';
+        critical = nullable percent ''
+          `[memory] critical`: the share above which the level is critical
+          (the daemon's default is `"85"`). Not below `warning`.
+        '';
+      };
+
       reservations = lib.mkOption {
         type = types.attrsOf (
           types.submodule {
@@ -323,6 +345,8 @@ in
       high =
         if cfg.admission.pressureHigh == null then defaultPressureHigh else cfg.admission.pressureHigh;
       low = if cfg.admission.pressureLow == null then defaultPressureLow else cfg.admission.pressureLow;
+      warning = if cfg.memory.warning == null then defaultMemoryWarning else cfg.memory.warning;
+      critical = if cfg.memory.critical == null then defaultMemoryCritical else cfg.memory.critical;
       # The percent type admits only what is also a JSON number.
       number = builtins.fromJSON;
       classes = builtins.attrValues cfg.reservations;
@@ -339,6 +363,9 @@ in
     ++
       lib.optional (number low > number high)
         "hostConfig.admission: pressureLow (${low}) is above pressureHigh (${high}); an unset one is the daemon's default"
+    ++
+      lib.optional (number warning > number critical)
+        "hostConfig.memory: warning (${warning}) is above critical (${critical}); an unset one is the daemon's default"
     ++
       lib.optional (!budgetFromFlags && cfg.cpuMilli != null && reserved "cpuMilli" > cfg.cpuMilli)
         "hostConfig.reservations: the classes reserve ${toString (reserved "cpuMilli")} milli-CPUs, more than cpuMilli (${toString cfg.cpuMilli})"
@@ -391,6 +418,11 @@ in
         ++ entry "qos" cfg.enforcement.qos onOff
         ++ entry "memoryCap" cfg.enforcement.memoryCap quoted
         ++ entry "memoryCapFactor" cfg.enforcement.memoryCapFactor (value: value)
+      )
+      ++ table "[memory]" (
+        entry "floor_bytes" cfg.memory.floorBytes toString
+        ++ entry "warning" cfg.memory.warning quoted
+        ++ entry "critical" cfg.memory.critical quoted
       )
       # A class declared without a key still gets its header: the reader
       # takes a table without keys as a class that reserves nothing.

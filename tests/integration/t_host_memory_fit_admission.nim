@@ -1,0 +1,455 @@
+## The memory-heavy grant rule through a real `runquotad` and the real
+## `runquota` client (reprobuild-pm `spec/Build-Engine-And-Scheduler.md`
+## § "Memory pressure feedback" and `spec/RunQuota-Host-Configuration.md`
+## § Shape, the 2026-11-28 RQE-M25 amendments):
+##
+## * a memory-heavy request that does not fit the host's available memory
+##   plus the floor waits, with the reason "waiting on host memory" and the
+##   figures, and is granted at the first admission pass after it fits;
+## * the floor, and the warning and critical levels, from the host file,
+##   written by `runquota config set` and put in force by its reload;
+## * on a ZFS host the ARC's shrinkable part counts as available;
+## * a request below the memory-heavy threshold reads nothing;
+## * status names the source (`linux-proc-meminfo`) and the last sample, and
+##   the daemon reports a pressure signal on Linux.
+##
+## A PRIVATE DAEMON, ENDPOINT AND HOST FILE, ALWAYS (see
+## `t_runquota_config_reload.nim`): nothing here touches the host's daemon or
+## its `runquotad.toml`.
+##
+## THE ONE STAND-IN: on Linux the daemon reads its memory figures from a
+## scratch directory laid out as `/proc` (`RUNQUOTA_PROC_ROOT`, which
+## `runquota_host_linux.procRoot` already honours) instead of this host's
+## `/proc`. Justified because the cases need the host's available memory to
+## be an exact figure, and to change on cue between two admission passes,
+## and the real `/proc/meminfo` of a shared machine is neither; nor are the
+## ARC figures of a ZFS host. The files are in the kernel's format and the daemon,
+## the client, the CLI and the sampler are the shipped ones: only the root
+## the sampler reads is replaced. Nothing else the daemon does reads that
+## root with these flags (ambient sampling is off).
+##
+## On macOS the daemon samples the real host (`host_statistics64`), whose
+## figures no test controls, so only what holds on any host is asserted
+## there: the source, the sample, and one sample per heavy decision.
+##
+## Each check names the change that makes it fail.
+
+import private_broker_owner
+import std/[json, os, osproc, streams, strtabs, strutils, unittest]
+
+from runquota_ipc import endpointDirectoryPermissions, endpointForPath
+import runquota_client
+import runquota_core
+import daemon_binary
+import daemon_endpoint
+from runquota_core/child_process import runCapturedProcess
+import scratch_root
+
+const
+  GiB = 1024'u64 * 1024'u64 * 1024'u64
+  MiB = 1024'u64 * 1024'u64
+  KiB = 1024'u64
+
+proc scratchRoot(name: string): string =
+  result = getTempDir() / ("rq-memfit-" & $getCurrentProcessId() & "-" & name)
+  removeDir(result)
+  createDir(result)
+
+proc rendezvousDir(root: string;
+                   fixturePolicy: var PrivateBrokerCallerPolicyBinding): string =
+  result = root / "ep"
+  createDir(result)
+  fixturePolicy = bindPrivateBrokerPolicyToCaller(privateEndpointGroup(result))
+  setFilePermissions(result, endpointDirectoryPermissions())
+
+proc hostStateDir(root: string): string =
+  result = root / "state"
+  createDir(result)
+  setFilePermissions(result, {fpUserRead, fpUserWrite, fpUserExec,
+    fpGroupRead, fpGroupExec, fpOthersRead, fpOthersExec})
+
+proc writeMeminfo(procRoot: string; total, available: uint64) =
+  ## proc_meminfo(5): figures in kibibytes, written `kB`. Replaced by a
+  ## rename, so the daemon never reads half a file.
+  let tmp = procRoot / "meminfo.tmp"
+  writeFile(tmp, "MemTotal:       " & $(total div KiB) & " kB\n" &
+    "MemFree:        " & $(available div (2'u64 * KiB)) & " kB\n" &
+    "MemAvailable:   " & $(available div KiB) & " kB\n" &
+    "Buffers:          10240 kB\n" &
+    "Cached:          204800 kB\n")
+  moveFile(tmp, procRoot / "meminfo")
+
+proc writeArcstats(procRoot: string; size, cMin: uint64) =
+  ## The OpenZFS kstat table, `name type data`, as
+  ## `/proc/spl/kstat/zfs/arcstats` prints it.
+  let dir = procRoot / "spl" / "kstat" / "zfs"
+  createDir(dir)
+  writeFile(dir / "arcstats",
+    "13 1 0x01 147 39984 7523681234 912837461234\n" &
+    "name                            type data\n" &
+    "hits                            4    81234567\n" &
+    "misses                          4    123456\n" &
+    "c                               4    " & $size & "\n" &
+    "c_min                           4    " & $cMin & "\n" &
+    "c_max                           4    " & $(4'u64 * size) & "\n" &
+    "size                            4    " & $size & "\n")
+
+type DaemonHandle = object
+  process: Process
+
+proc startDaemon(socketPath, hostConfig, stateDir, procRoot: string;
+                 metricsFile = ""): DaemonHandle =
+  ## The default memory-pressure source, `host`, which is what the rule
+  ## applies to. Budgets far above any request here, so the ledger never
+  ## holds one: every hold below is the memory rule's.
+  var args = @["--socket", socketPath, "--host-config", hostConfig,
+    "--host-identity-file", stateDir / "host-id",
+    "--ambient-sample-interval-millis", "0", "--no-write-stats",
+    "--memory-bytes", $(256'u64 * GiB), "--cpu-milli", "64000"]
+  if metricsFile.len > 0:
+    args.add(["--metrics-textfile", metricsFile,
+      "--metrics-interval-millis", "100"])
+  let env = newStringTable(modeCaseSensitive)
+  for key, value in envPairs():
+    env[key] = value
+  if procRoot.len > 0:
+    env["RUNQUOTA_PROC_ROOT"] = procRoot
+  let process = startProcess(daemonPath(), args = args, env = env,
+    options = {poStdErrToStdOut})
+  var started = false
+  try:
+    for _ in 0 ..< 400:
+      if endpointIsBound(socketPath): break
+      sleep(25)
+    doAssert endpointIsBound(socketPath), "runquotad did not bind " & socketPath
+    discard readRequiredStartupLines(process, 3, "t_host_memory_fit_admission")
+    started = true
+  finally:
+    if not started:
+      process.kill()
+      discard process.waitForExit(5000)
+      process.close()
+  DaemonHandle(process: process)
+
+proc stop(handle: var DaemonHandle) =
+  if handle.process.running:
+    handle.process.terminate()
+    discard handle.process.waitForExit(5000)
+  if handle.process.running:
+    handle.process.kill()
+    discard handle.process.waitForExit(5000)
+  handle.process.close()
+
+type CliResult = object
+  output: string
+  code: int
+
+proc runCli(args: varargs[string]): CliResult =
+  var argv: seq[string] = @[]
+  for arg in args:
+    argv.add(arg)
+  let captured = runCapturedProcess(cliPath(), argv, options = {})
+  doAssert captured.failure.len == 0, captured.failure
+  result = CliResult(output: captured.output & captured.error,
+    code: captured.exitCode)
+  checkpoint "runquota " & argv.join(" ") & " -> " & $result.code & "\n" &
+    result.output
+
+proc offer(session: var RunQuotaSession; id: uint64;
+           memory: uint64): OfferedLease =
+  let decisions = session.offerCandidates([toCandidate(id,
+    resourceRequest("job-" & $id, milliCpu(1000), bytes(memory)))])
+  doAssert decisions.len == 1
+  decisions[0]
+
+proc pollFor(session: var RunQuotaSession; id: uint64): OfferedLease =
+  ## The decision for candidate `id` from one `GrantNext`, which runs an
+  ## admission pass. A candidate with no news this pass is still queued.
+  for decision in session.pollNextGrant():
+    if decision.clientCandidateId == id:
+      return decision
+  OfferedLease(clientCandidateId: id, queued: true)
+
+proc pressure(client: var RunQuotaClient): JsonNode =
+  parseJson(client.inspectionJson("pressure"))["pressure"]
+
+when defined(linux):
+  suite "memory-heavy grants on Linux: the request must fit what is free":
+    let privateOwner = bindPrivateBrokerOwnerToCaller()
+    var policy: PrivateBrokerCallerPolicyBinding
+    let root = scratchRoot("linux")
+    let socket = rendezvousDir(root, policy) / "d.sock"
+    let state = hostStateDir(root)
+    let procRoot = root / "proc"
+    createDir(procRoot)
+    let file = root / "runquotad.toml"
+    writeFile(file, "schema = \"runquota.host-config.v1\"\n")
+    putEnv("RUNQUOTA_SOCKET", socket)
+    # 64 GiB of memory, 20 GiB of it available: 69% in use, below the
+    # default warning share of 70%.
+    writeMeminfo(procRoot, 64'u64 * GiB, 20'u64 * GiB)
+    let metrics = root / "runquota.prom"
+    var daemon = startDaemon(socket, file, state, procRoot, metrics)
+    var client = connect(endpointForPath(socket))
+    var session = client.registerSession("memfit", "1")
+
+    proc metricsShow(line: string): bool =
+      ## Whether the textfile, rewritten every 100 ms, shows `line` within
+      ## a few seconds.
+      for _ in 0 ..< 60:
+        let text = try: readFile(metrics) except IOError, OSError: ""
+        if (line & "\n") in text:
+          return true
+        sleep(100)
+      false
+
+    test "Linux reports a memory pressure signal, from /proc/meminfo":
+      # Fails when the Linux host source is still the macOS stub
+      # (`memory_pressure_available: false`, source
+      # `macos-memory_pressure`), the issue this rule closes.
+      check client.capabilities.memoryPressureAvailable
+      let status = runCli("status")
+      check "memory_pressure_available: true" in status.output
+      check "\"source\":\"linux-proc-meminfo\"" in status.output
+      check "macos-memory_pressure" notin status.output
+      let before = client.pressure()
+      check before["source"].getStr == "linux-proc-meminfo"
+      check before["level"].getStr == "notSampled"
+      check before["last_sample"].kind == JNull
+      check before["floor_bytes"].getBiggestInt == int64(2'u64 * GiB)
+      check before["warning_pct"].getFloat == 70.0
+      check before["critical_pct"].getFloat == 85.0
+
+    test "metrics carry no memory level before a sample":
+      # Fails when the gauges are exported before any heavy decision.
+      check metricsShow("runquota_host_cpu_budget_cpus 64.000")
+      check "runquota_host_memory_pressure_level" notin readFile(metrics)
+
+    test "a request below the memory-heavy threshold reads nothing":
+      # Fails when every request samples the host, or the threshold is not
+      # applied before the sample.
+      let samplesBefore = client.pressure()["samples"].getInt
+      var held: seq[RunQuotaLease] = @[]
+      for id in 1'u64 .. 5'u64:
+        let decision = session.offer(id, 511'u64 * MiB)
+        check decision.lease.active and not decision.queued
+        held.add(decision.lease)
+      check client.pressure()["samples"].getInt == samplesBefore
+      check client.pressure()["level"].getStr == "notSampled"
+      for lease in held.mitems:
+        lease.release()
+
+    test "a heavy request that does not fit waits, and is granted when it fits":
+      # 20 GiB available, floor 2 GiB: an 18 GiB request fits exactly, an
+      # 18 GiB + 1 MiB one does not.
+      # Fails when the fit rule is absent (the request is granted on its
+      # reservation alone), when the floor is not added, or when a held
+      # request is not reconsidered at the next pass.
+      let tooBig = session.offer(10, 18'u64 * GiB + MiB)
+      check tooBig.queued
+      check tooBig.diagnostic.message == "waiting on host memory"
+      check "does not fit" in tooBig.diagnostic.detail
+      check "available 20.00 GiB" in tooBig.diagnostic.detail
+      check "request 18.00 GiB, floor 2.00 GiB" in tooBig.diagnostic.detail
+      check "source linux-proc-meminfo" in tooBig.diagnostic.detail
+      let afterHold = client.pressure()
+      check afterHold["level"].getStr == "pressureLow"
+      check afterHold["last_sample"]["available_bytes"].getBiggestInt ==
+        int64(20'u64 * GiB)
+      check afterHold["last_sample"]["total_bytes"].getBiggestInt ==
+        int64(64'u64 * GiB)
+      # Still held at the next pass: nothing changed.
+      check session.pollFor(10).queued
+      # Memory frees up outside RunQuota: the next pass grants it.
+      writeMeminfo(procRoot, 64'u64 * GiB, 21'u64 * GiB)
+      var granted = session.pollFor(10)
+      check granted.lease.active and not granted.queued
+      granted.lease.release()
+
+    test "one pass judges two heavy requests against one sample":
+      # 30 GiB available (53% in use), floor 2 GiB: either 16 GiB request
+      # fits alone, both together do not.
+      # Fails when each grant in a pass is judged against the full sample
+      # (both granted), or the pass reads the host once per request.
+      writeMeminfo(procRoot, 64'u64 * GiB, 30'u64 * GiB)
+      let samplesBefore = client.pressure()["samples"].getInt
+      let decisions = session.offerCandidates([
+        toCandidate(20, resourceRequest("a", milliCpu(1000), bytes(16'u64 * GiB))),
+        toCandidate(21, resourceRequest("b", milliCpu(1000), bytes(16'u64 * GiB)))])
+      check decisions.len == 2
+      var grantedCount = 0
+      var queuedDetail = ""
+      var leases: seq[RunQuotaLease] = @[]
+      for decision in decisions:
+        if decision.lease.active and not decision.queued:
+          inc grantedCount
+          leases.add(decision.lease)
+        elif decision.queued:
+          queuedDetail = decision.diagnostic.detail
+      check grantedCount == 1
+      check "granted earlier in this admission pass" in queuedDetail
+      check client.pressure()["samples"].getInt == samplesBefore + 1
+      for lease in leases.mitems:
+        lease.release()
+      var second = session.pollFor(21)
+      if second.queued:
+        second = session.pollFor(21)
+      check second.lease.active and not second.queued
+      second.lease.release()
+
+    test "the floor comes from the host file, by config set and reload":
+      # 10 GiB available, 54 of 64 GiB in use (84%): set the warning share
+      # out of the way first, then a 9 GiB request fits only once the floor
+      # is 1 GiB or less.
+      # Fails when `[memory] floor_bytes` is not read, or a reload does not
+      # recompute it.
+      writeMeminfo(procRoot, 64'u64 * GiB, 10'u64 * GiB)
+      check runCli("config", "set", "memory.critical", "99",
+        "--file", file).code == 0
+      check runCli("config", "set", "memory.warning", "95",
+        "--file", file).code == 0
+      let held = session.offer(30, 9'u64 * GiB)
+      check held.queued
+      check "floor 2.00 GiB" in held.diagnostic.detail
+      let set = runCli("config", "set", "memory.floor_bytes", "1GiB",
+        "--file", file)
+      check set.code == 0
+      check "runquotad reloaded its host configuration" in set.output
+      check "floor_bytes = 1073741824   # 1 GiB" in readFile(file)
+      check client.pressure()["floor_bytes"].getBiggestInt == int64(GiB)
+      var granted = session.pollFor(30)
+      check granted.lease.active and not granted.queued
+      granted.lease.release()
+      let show = runCli("config", "show", "--file", file)
+      check "memory.floor_bytes = 1073741824 (1 GiB)" in show.output
+      check "memory.warning = 95.0" in show.output
+      check "memory.critical = 99.0" in show.output
+
+    test "the warning and critical levels stop a heavy request that fits":
+      # Floor 0, so only the level can hold the request.
+      # Fails when rule 2 is not applied, applied only at critical, or the
+      # levels are not read from the host file.
+      check runCli("config", "set", "memory.floor_bytes", "0",
+        "--file", file).code == 0
+      check runCli("config", "set", "memory.warning", "70",
+        "--file", file).code == 0
+      check runCli("config", "set", "memory.critical", "85",
+        "--file", file).code == 0
+      # 18 of 64 GiB available: 71.9% in use, warning.
+      writeMeminfo(procRoot, 64'u64 * GiB, 18'u64 * GiB)
+      let warned = session.offer(40, 1'u64 * GiB)
+      check warned.queued
+      check warned.diagnostic.message == "waiting on host memory"
+      check "level warning" in warned.diagnostic.detail
+      check "does not fit" notin warned.diagnostic.detail
+      check client.pressure()["level"].getStr == "pressureWarning"
+      # 8 of 64 GiB available: 87.5% in use, critical.
+      writeMeminfo(procRoot, 64'u64 * GiB, 8'u64 * GiB)
+      let stillHeld = session.pollFor(40)
+      check stillHeld.queued
+      let critical = client.pressure()
+      check critical["level"].getStr == "pressureCritical"
+      check critical["last_sample"]["used_pct"].getFloat == 87.5
+      # Metrics tell the levels apart too.
+      check metricsShow("runquota_host_memory_pressure_level 2")
+      check metricsShow("runquota_host_memory_available_bytes " &
+        $(8'u64 * GiB))
+      # Raising the warning share above the use releases it.
+      check runCli("config", "set", "memory.critical", "90",
+        "--file", file).code == 0
+      check runCli("config", "set", "memory.warning", "88",
+        "--file", file).code == 0
+      var granted = session.pollFor(40)
+      check granted.lease.active and not granted.queued
+      granted.lease.release()
+
+    test "on a ZFS host the ARC above c_min counts as available":
+      # MemAvailable 3 GiB of 64 (but the levels set to 99 to isolate the
+      # fit rule), floor 2 GiB: a 4 GiB request does not fit MemAvailable,
+      # and fits once arcstats shows 6 GiB of ARC over a 2 GiB c_min.
+      # Fails when arcstats is not read, or c_min is not subtracted.
+      check runCli("config", "set", "memory.critical", "99",
+        "--file", file).code == 0
+      check runCli("config", "set", "memory.warning", "99",
+        "--file", file).code == 0
+      check runCli("config", "unset", "memory.floor_bytes",
+        "--file", file).code == 0
+      writeMeminfo(procRoot, 64'u64 * GiB, 3'u64 * GiB)
+      let held = session.offer(50, 4'u64 * GiB)
+      check held.queued
+      check "available 3.00 GiB" in held.diagnostic.detail
+      # An ARC at its minimum gives nothing back.
+      writeArcstats(procRoot, 2'u64 * GiB, 2'u64 * GiB)
+      check session.pollFor(50).queued
+      writeArcstats(procRoot, 8'u64 * GiB, 2'u64 * GiB)
+      var granted = session.pollFor(50)
+      check granted.lease.active and not granted.queued
+      let sample = client.pressure()["last_sample"]
+      check sample["base_available_bytes"].getBiggestInt == int64(3'u64 * GiB)
+      check sample["reclaimable_cache_bytes"].getBiggestInt ==
+        int64(6'u64 * GiB)
+      check sample["available_bytes"].getBiggestInt == int64(9'u64 * GiB)
+      granted.lease.release()
+      removeDir(procRoot / "spl")
+
+    test "an unreadable meminfo is an unavailable signal, not zero free":
+      # Fails when a sample that could not be taken holds every heavy
+      # request (or grants one under --memory-pressure-required, which this
+      # daemon does not set).
+      removeFile(procRoot / "meminfo")
+      var granted = session.offer(60, 4'u64 * GiB)
+      check granted.lease.active and not granted.queued
+      let status = client.pressure()
+      check status["level"].getStr == "pressureUnavailable"
+      check not status["available"].getBool
+      granted.lease.release()
+      writeMeminfo(procRoot, 64'u64 * GiB, 20'u64 * GiB)
+
+    session.closeSession()
+    client.close()
+    daemon.stop()
+    restorePrivateBrokerPolicy(policy)
+    restorePrivateBrokerOwner(privateOwner)
+    removeScratchRoot(root)
+
+when defined(macosx):
+  suite "memory-heavy grants on macOS: the source is host_statistics64":
+    test "status names the source and the sample a heavy decision took":
+      # Fails when the macOS source still starts `memory_pressure -Q`
+      # (source `macos-memory_pressure`), or samples for a light request.
+      let privateOwner = bindPrivateBrokerOwnerToCaller()
+      defer: restorePrivateBrokerOwner(privateOwner)
+      var policy: PrivateBrokerCallerPolicyBinding
+      defer: restorePrivateBrokerPolicy(policy)
+      let root = scratchRoot("macos")
+      defer: removeScratchRoot(root)
+      let socket = rendezvousDir(root, policy) / "d.sock"
+      let state = hostStateDir(root)
+      let file = root / "runquotad.toml"
+      # Floor 0 and levels at 100: on any host the 512 MiB request fits.
+      writeFile(file, "schema = \"runquota.host-config.v1\"\n[memory]\n" &
+        "floor_bytes = 0\nwarning = \"100\"\ncritical = \"100\"\n")
+      putEnv("RUNQUOTA_SOCKET", socket)
+      var daemon = startDaemon(socket, file, state, "")
+      defer: daemon.stop()
+      var client = connect(endpointForPath(socket))
+      defer: client.close()
+      var session = client.registerSession("memfit", "1")
+      check client.capabilities.memoryPressureAvailable
+      var light = session.offer(1, 256'u64 * MiB)
+      check light.lease.active and not light.queued
+      check client.pressure()["samples"].getInt == 0
+      var heavy = session.offer(2, 512'u64 * MiB)
+      check heavy.lease.active and not heavy.queued
+      let status = client.pressure()
+      check status["source"].getStr == "macos-host-statistics"
+      check status["samples"].getInt == 1
+      check status["available"].getBool
+      let sample = status["last_sample"]
+      check sample["total_bytes"].getBiggestInt > 0
+      check sample["available_bytes"].getBiggestInt > 0
+      check sample["available_bytes"].getBiggestInt <=
+        sample["total_bytes"].getBiggestInt
+      light.lease.release()
+      heavy.lease.release()
+      session.closeSession()

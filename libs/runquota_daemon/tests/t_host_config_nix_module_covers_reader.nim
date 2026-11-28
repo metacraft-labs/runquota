@@ -6,7 +6,8 @@
 ## only writer, so a key it cannot render cannot be set there at all. It used
 ## to render `[machine] memory_bytes`, `cpu_milli` and `[pools]` and nothing
 ## else, while the reader had grown `[admission]`, `[benchmark]`,
-## `[enforcement]`, `[reservation.<class>]` and `write_bytes_per_sec`
+## `[enforcement]`, `[reservation.<class>]` and `write_bytes_per_sec` (and
+## since, `[memory]`)
 ## (reprobuild-pm
 ## `issues/2026-11-18-runquota-nix-module-host-config-renders-only-machine-and-pools.md`).
 ##
@@ -135,6 +136,9 @@ when defined(posix):
       check cfg.enforcementCgroups == some(true)
       check cfg.enforcementJobPriority == some(false)
       check cfg.enforcementQos == some(true)
+      check cfg.memoryFloorBytes == some(4294967296'u64)
+      check cfg.memoryWarningPct == some(65.0)
+      check cfg.memoryCriticalPct == some(90.5)
 
     test "the file names every table the reader knows":
       # Fails when the reader gains a table and its refusal of an unknown one
@@ -167,6 +171,9 @@ when defined(posix):
       check ShareBetweenUsersValues == ["drf", "none"]
       check DefaultPressureHighPct == 10.0
       check DefaultPressureLowPct == 5.0
+      # `defaultMemoryWarning` / `defaultMemoryCritical` of the module.
+      check DefaultMemoryWarningPct == 70.0
+      check DefaultMemoryCriticalPct == 85.0
       check MaxOversubscriptionPermille == 1000'u32
       check reservationClassProblem(repeat('a', 64)) == ""
       check reservationClassProblem(repeat('a', 65)) != ""

@@ -124,6 +124,16 @@ type
     pressureFile*: string
     pressureRequired*: bool
     memoryPressureHeavyBytes*: Bytes
+    memoryFloorBytes*: uint64
+      ## `[memory] floor_bytes` (default 2 GiB): with the host pressure
+      ## source on Linux and macOS, a memory-heavy request is granted only
+      ## while the host's available memory is at least its memory plus this.
+    memoryWarningPct*: float64
+    memoryCriticalPct*: float64
+      ## `[memory] warning` / `critical` (default 70 / 85): the share of
+      ## memory in use from which the host's level is warning, and above
+      ## which it is critical. Either level stops memory-heavy grants; they
+      ## differ only in what status and metrics report.
     estimateDbPath*: string
     estimateQueueCapacity*: int
     observationDbPath*: string
@@ -617,6 +627,19 @@ type
       ## Build-wait pressure its sessions reported, including the
       ## `class-queue` waits a pool reports for its jobs.
 
+  HostMemoryPass* = object
+    ## The host memory sample of ONE ADMISSION PASS (`tryPromoteQueued`):
+    ## taken the first time the pass judges a memory-heavy request, and not
+    ## again within it. Every lease the pass grants is added to
+    ## `grantedBytes` and judged as gone from the sample, because none of
+    ## those trees has started yet: without that, one sample could admit
+    ## two heavy requests into the same free memory.
+    active*: bool
+      ## Inside `tryPromoteQueued`. Outside a pass every judgement samples.
+    sampled*: bool
+    sample*: HostAvailableMemorySample
+    grantedBytes*: uint64
+
   PressureFileCache* = object
     path*: string
     mtimeUnix*: int64
@@ -841,6 +864,15 @@ type
       ## tables are kept for every lease, so a reload that moves a name
       ## between the two scopes finds the right figure already counted.
     pressureFileCache*: PressureFileCache
+    memoryPass*: HostMemoryPass
+      ## The current admission pass's host memory sample (see the type).
+    lastMemorySample*: HostAvailableMemorySample
+    lastMemorySampleMillis*: int64
+      ## The last host memory sample a memory-heavy grant decision took, and
+      ## when (monotonic milliseconds); reported by status. 0: none yet.
+    memorySamples*: uint64
+      ## Host memory samples taken since start: one per admission pass that
+      ## judged a memory-heavy request, none for lighter requests.
     cpuPressure*: CpuPressureGate
       ## The CPU pressure gate (reclaimed admission and widening).
     reclaimedGranted*: uint64

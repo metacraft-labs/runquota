@@ -109,6 +109,14 @@ at all (`unavailable`). Pressure is reported as *low*, *warning*, *critical* or
 *unavailable*. `--memory-pressure-required` makes an unavailable reading a
 refusal rather than something to shrug at.
 
+The budget counts leases only, so memory used outside them (services, editor
+and agent sessions, unleased compiles) is invisible to it. On Linux and macOS
+the host source therefore also checks a **memory-heavy** request (at least
+`--memory-pressure-heavy-bytes`, 512 MiB by default) against the memory the
+host actually has free: it is granted only when that is at least the request
+plus a floor (2 GiB by default), and less than 70% of memory is in use. See
+[Memory-heavy requests](/usage_guide/daemon#memory-heavy-requests).
+
 When several sessions want more than is free, the daemon tries the queued
 requests in this order:
 

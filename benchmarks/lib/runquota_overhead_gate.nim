@@ -47,6 +47,23 @@
 ## the latest run: a removed leaf whose pages are still charged lingers as
 ## a dying memory cgroup, which is part of what the `classify` stage costs.
 ##
+## THE MEMORY-FIT SWITCH (`--switch=memory-fit`, `run-64`, Linux and macOS).
+## The memory-heavy grant rule (reprobuild-pm
+## `spec/Build-Engine-And-Scheduler.md` § "Memory pressure feedback", the
+## 2026-11-28 amendment) reads the host's memory once per admission pass that
+## judges a memory-heavy request, and the spec has the gate measure what that
+## costs. Both arms' daemons count EVERY request as memory-heavy
+## (`--memory-pressure-heavy-bytes 1`), so every `run-64` admission takes the
+## heavy branch; the OFF arm's source is `unavailable` (the branch without
+## the rule), the ON arm's is `host` (the rule, with its sample). The ON
+## arm's host file sets `[memory] floor_bytes = 0` and both levels to 100, so
+## the rule samples and judges every request and holds none: the arms differ
+## by the rule's cost, not by waits on this host's memory. Before the first
+## round each arm runs one probe action and the gate refuses to run unless
+## the ON daemon reports a sample taken and the OFF daemon reports no fit
+## rule (`memoryFitConfigProblem`): otherwise the arms could be identical and
+## the gate would pass, vacuously.
+##
 ## WINDOWS has a different mechanism and no stages: one job-wide hard limit
 ## (`JOB_OBJECT_LIMIT_JOB_MEMORY`, set at process creation alongside atomic
 ## job placement, `PROC_THREAD_ATTRIBUTE_JOB_LIST`), not several cgroup
@@ -239,6 +256,40 @@ const
     ## loop) needs, so the cap is applied and never reached.
   GateMemoryCapBytes* = 1'u64 shl 30
   MemoryCapSwitch* = "memory-cap"
+  MemoryFitSwitch* = "memory-fit"
+  MemoryFitHostConfig* = "schema = \"runquota.host-config.v1\"\n" &
+    "[memory]\nfloor_bytes = 0\nwarning = \"100\"\ncritical = \"100\"\n"
+    ## Both arms' host file under `--switch=memory-fit`: the rule judges
+    ## every request and holds none, whatever this host's memory.
+
+proc memoryFitDaemonArgs*(arm: Arm): seq[string] =
+  ## The flags that make the two `memory-fit` arms differ: every request is
+  ## memory-heavy in both, and only the ON arm's source applies the rule.
+  result = @["--memory-pressure-heavy-bytes", "1"]
+  if arm == armOff:
+    result.add(["--memory-pressure-source", "unavailable"])
+  else:
+    result.add(["--memory-pressure-source", "host"])
+
+proc memoryFitConfigProblem*(pressure: array[Arm, JsonNode]): string =
+  ## "" when each arm's daemon, after the probe action, reports what its
+  ## configuration names: the ON arm the fit rule with at least one sample
+  ## taken, the OFF arm no fit rule. Otherwise why not.
+  let on = pressure[armOn]
+  let off = pressure[armOff]
+  if on.isNil or not on{"fit_rule"}.getBool(false):
+    return "the ON arm's daemon does not apply the memory-fit rule " &
+      "(its pressure report: " & $on & ")"
+  if on{"samples"}.getInt(0) < 1:
+    return "the ON arm's daemon took no host memory sample for the probe " &
+      "action (its pressure report: " & $on & ")"
+  if not on{"available"}.getBool(false):
+    return "the ON arm's host memory sample could not be taken (its " &
+      "pressure report: " & $on & ")"
+  if off.isNil or off{"fit_rule"}.getBool(false):
+    return "the OFF arm's daemon applies the memory-fit rule (its pressure " &
+      "report: " & $off & ")"
+  ""
 
 proc isMemoryCapSwitch*(switch: string): bool =
   switch == MemoryCapSwitch or switch.startsWith(MemoryCapSwitch & ":")
@@ -639,7 +690,8 @@ proc daemonEnv(): seq[string] =
   const isolation = ["RUNQUOTA_ENDPOINT_SCOPE", "RUNQUOTA_ENDPOINT_OWNER_UID",
     "RUNQUOTA_ENDPOINT_GROUP", "RUNQUOTA_SOCKET", "RUNQUOTA_USER_ENDPOINT_DIR",
     "RUNQUOTA_EXIT_WITH_PARENT", "RUNQUOTA_EXIT_WITH_PARENT_PID",
-    "RUNQUOTA_MEASUREMENT", "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"]
+    "RUNQUOTA_MEASUREMENT", "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES",
+    "RUNQUOTA_PROC_ROOT"]
   for key, value in envPairs():
     if key notin isolation:
       result.add(key & "=" & value)
@@ -671,6 +723,23 @@ proc inspectObservations(socket: string): JsonNode =
   defer: client.close()
   parseJson(client.inspectionJson("observations"))
 
+proc inspectPressure*(socket: string): JsonNode =
+  ## The daemon's `pressure` inspection subject (its `pressure` member), the
+  ## same way `inspectObservations` asks for the observation report.
+  let previousSocket = getEnv("RUNQUOTA_SOCKET", "")
+  let hadScope = existsEnv("RUNQUOTA_ENDPOINT_SCOPE")
+  let previousScope = getEnv("RUNQUOTA_ENDPOINT_SCOPE", "")
+  putEnv("RUNQUOTA_SOCKET", socket)
+  when not defined(windows):
+    putEnv("RUNQUOTA_ENDPOINT_SCOPE", "private")
+  defer:
+    putEnv("RUNQUOTA_SOCKET", previousSocket)
+    if hadScope: putEnv("RUNQUOTA_ENDPOINT_SCOPE", previousScope)
+    else: delEnv("RUNQUOTA_ENDPOINT_SCOPE")
+  var client = connectDefault()
+  defer: client.close()
+  parseJson(client.inspectionJson("pressure")){"pressure"}
+
 proc stopDaemon*(daemon: PrivateDaemon) =
   ## Ends a daemon THIS GATE started, by its pid: a soft terminate (SIGTERM
   ## on POSIX; Windows has no softer-than-`TerminateProcess` signal, so
@@ -694,7 +763,9 @@ const DaemonReadyMillis* = 60_000
   ## How long `startDaemon` waits for a daemon to answer by default.
 
 proc startDaemon*(cfg: GateConfig; root: string; arm: Arm; switches: string;
-                  readyBudgetMillis = DaemonReadyMillis): PrivateDaemon =
+                  readyBudgetMillis = DaemonReadyMillis;
+                  extraArgs: seq[string] = @[];
+                  hostConfigText = ""): PrivateDaemon =
   ## Starts the arm's private `runquotad` in `root / $arm` and returns it
   ## once it answers an observation inspection, waiting at most
   ## `readyBudgetMillis` (a parameter so a test can drive the real daemon
@@ -734,6 +805,8 @@ proc startDaemon*(cfg: GateConfig; root: string; arm: Arm; switches: string;
           "socket (" & $result.socket.len & " bytes): " & result.socket &
           "; set TMPDIR to a shorter directory")
     result.log = dir / "runquotad.log"
+    if hostConfigText.len > 0:
+      writeFile(dir / "host.toml", hostConfigText)
     var args = @[cfg.daemonBin,
       "--socket", result.socket,
       "--host-config", dir / "host.toml",
@@ -743,6 +816,7 @@ proc startDaemon*(cfg: GateConfig; root: string; arm: Arm; switches: string;
       "--cpu-milli", $cfg.cpuMilli,
       "--memory-bytes", $cfg.memoryBytes,
       "--measurement", switches]
+    args.add(extraArgs)
     # `metrics-export` writes a file only where one is named, and refuses an
     # `=on` that names none; the arm that takes it writes into its own
     # directory, at the daemon's default cadence.
@@ -1379,10 +1453,16 @@ proc run64Case*(cfg: GateConfig; scratch: string): GateCase =
       raise newException(CaseUnavailable, "the " & label &
         " binary is missing: '" & path & "'")
   let memoryCapOn = isMemoryCapSwitch(cfg.switch)
+  let memoryFitOn = cfg.switch == MemoryFitSwitch
   if cfg.switch.len > 0 and cfg.switch notin ["cgroups", "qos"] and
-      not memoryCapOn:
+      not memoryCapOn and not memoryFitOn:
     raise newException(ValueError, "unknown --switch: " & cfg.switch &
-      "; expected cgroups, qos, memory-cap or memory-cap:STAGE")
+      "; expected cgroups, qos, memory-cap, memory-cap:STAGE or memory-fit")
+  when not (defined(linux) or defined(macosx)):
+    if memoryFitOn:
+      raise newException(CaseUnavailable, "--switch=memory-fit judges the " &
+        "memory-heavy grant rule, which applies on Linux and macOS only, " &
+        "and this is " & hostOS)
   when not defined(macosx):
     if cfg.switch == "qos":
       raise newException(CaseUnavailable, "--switch=qos judges the macOS " &
@@ -1454,7 +1534,12 @@ proc run64Case*(cfg: GateConfig; scratch: string): GateCase =
   var dirs: array[Arm, string]
   for arm in Arm:
     switches[arm] = armSwitchText(cfg, arm)
-    daemons[arm] = startDaemon(cfg, scratch, arm, switches[arm])
+    if memoryFitOn:
+      daemons[arm] = startDaemon(cfg, scratch, arm, switches[arm],
+        extraArgs = memoryFitDaemonArgs(arm),
+        hostConfigText = MemoryFitHostConfig)
+    else:
+      daemons[arm] = startDaemon(cfg, scratch, arm, switches[arm])
     dirs[arm] = scratch / $arm / "work"
     createDir(dirs[arm])
   when defined(windows):
@@ -1511,6 +1596,30 @@ proc run64Case*(cfg: GateConfig; scratch: string): GateCase =
           "before": {"off": nrDyingDescendants(cgroupRoots[armOff]),
             "on": nrDyingDescendants(cgroupRoots[armOn])},
           "after": {"off": -1, "on": -1}}}
+  # THE MEMORY-FIT CONFIGURATION CHECK, before the first round: one probe
+  # action per arm, then each daemon's own pressure report must show its
+  # arm's configuration, or the run is refused (never a pass).
+  var memoryFitJson = newJNull()
+  if memoryFitOn:
+    var reports: array[Arm, JsonNode]
+    for arm in Arm:
+      let log = dirs[arm] / "memory-fit-probe.log"
+      let cost = runMeasured([cfg.cliBin, "run", "--width", "1", "--adapter",
+        "none", "--", "/bin/sh", "-c", "true"], armEnv(arm), dirs[arm], log)
+      if cost.exitStatus != 0:
+        raise newException(CaseUnavailable, "memory-fit probe action " &
+          "failed in the " & $arm & " arm (exit " & $cost.exitStatus &
+          "); log " & log)
+      reports[arm] = inspectPressure(daemons[arm].socket)
+    let problem = memoryFitConfigProblem(reports)
+    if problem.len > 0:
+      raise newException(CaseUnavailable, "memory-fit configuration " &
+        "check: " & problem)
+    memoryFitJson = %*{
+      "daemon_args": {"off": memoryFitDaemonArgs(armOff),
+        "on": memoryFitDaemonArgs(armOn)},
+      "host_config": MemoryFitHostConfig,
+      "probe_pressure": {"off": reports[armOff], "on": reports[armOn]}}
   let dying = memoryCapJson
   result.name = "run-64"
   result.run = proc (arm: Arm; round: int): RunCost =
@@ -1575,6 +1684,7 @@ proc run64Case*(cfg: GateConfig; scratch: string): GateCase =
     "cgroup_root": {"off": cgroupRoots[armOff], "on": cgroupRoots[armOn]},
     "migration_probe": probe,
     "memory_cap": memoryCapJson,
+    "memory_fit": memoryFitJson,
   }
   handedBack = true
 

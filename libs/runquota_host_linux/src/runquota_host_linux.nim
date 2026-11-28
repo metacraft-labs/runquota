@@ -233,38 +233,110 @@ when defined(linux):
       result.cumulativeMicros += row.cumulativeCpuTimeMicros
       readChildProcessIds(root, row, queue)
 
-  proc sampleLinuxMemoryPressure*(required = false): HostMemoryPressureSample =
+  # THE MEMORY-HEAVY GRANT'S ONE SAMPLE (reprobuild-pm
+  # `spec/Build-Engine-And-Scheduler.md` § "Memory pressure feedback", the
+  # 2026-11-28 amendment). It is taken once per admission decision that
+  # concerns a memory-heavy request, on the daemon's admission path, so it
+  # is one read of `meminfo` and, on a ZFS host, one of `arcstats`: no
+  # process is started and nothing is kept between samples.
+
+  proc meminfoField(line: string; key: string; value: var uint64): bool =
+    ## `MemAvailable:   1234 kB` -> 1234 * 1024. proc_meminfo(5): every
+    ## figure but the HugePages counts is in kibibytes, written `kB`.
+    if not line.startsWith(key) or line.len <= key.len or
+        line[key.len] != ':':
+      return false
+    let parts = line[key.len + 1 .. ^1].splitWhitespace()
+    if parts.len == 0:
+      return false
     try:
-      let meminfoPath = procRoot() / "meminfo"
-      let total = parseMeminfoBytes(meminfoPath, "MemTotal")
-      let available = parseMeminfoBytes(meminfoPath, "MemAvailable")
-      if total == 0'u64 or available == 0'u64:
-        return unavailablePressureSample(
-          "linux-proc-meminfo",
-          required,
-          "MemTotal or MemAvailable is missing"
-        )
-      let usedPermille = ((total - min(total, available)) * 1000'u64) div total
-      let detail = "MemAvailable=" & $available & " MemTotal=" & $total
-      if usedPermille > 850'u64:
-        return HostMemoryPressureSample(
-          level: pressureCritical,
-          available: true,
-          required: required,
-          source: "linux-proc-meminfo",
-          diagnostic: diagnostic(diagDenied, "host memory pressure is critical", detail)
-        )
-      if usedPermille >= 700'u64:
-        return HostMemoryPressureSample(
-          level: pressureWarning,
-          available: true,
-          required: required,
-          source: "linux-proc-meminfo",
-          diagnostic: diagnostic(diagDenied, "host memory pressure is warning", detail)
-        )
-      lowPressureSample("linux-proc-meminfo", required)
+      value = parseBiggestUInt(parts[0]).uint64 * 1024'u64
+      true
+    except ValueError:
+      false
+
+  proc parseArcReclaimable*(text: string; reclaimable: var uint64;
+                            problem: var string): bool =
+    ## The ZFS ARC's shrinkable part from `arcstats`: `size` minus `c_min`,
+    ## never below 0. The file is a kstat table, `name type data` per line
+    ## after two header lines (OpenZFS `module/os/linux/spl/spl-kstat.c`,
+    ## `kstat_seq_show_named`); both figures are bytes.
+    var size, cMin: uint64
+    var haveSize, haveMin = false
+    for line in text.splitLines():
+      let parts = line.splitWhitespace()
+      if parts.len != 3 or parts[0] notin ["size", "c_min"]:
+        continue
+      var value: uint64
+      try:
+        value = parseBiggestUInt(parts[2]).uint64
+      except ValueError:
+        problem = "arcstats " & parts[0] & " is not a number: " & parts[2]
+        return false
+      if parts[0] == "size":
+        size = value
+        haveSize = true
+      else:
+        cMin = value
+        haveMin = true
+    if not (haveSize and haveMin):
+      problem = "arcstats has no " & (if haveSize: "c_min" else: "size")
+      return false
+    reclaimable = if size > cMin: size - cMin else: 0'u64
+    true
+
+  proc sampleLinuxAvailableMemory*(root = procRoot()): HostAvailableMemorySample =
+    ## `MemTotal` and `MemAvailable` from `<root>/meminfo`
+    ## (https://man7.org/linux/man-pages/man5/proc_meminfo.5.html), plus the
+    ## ZFS ARC's shrinkable part when `<root>/spl/kstat/zfs/arcstats` exists:
+    ## the kernel leaves the ARC out of `MemAvailable` although the ARC
+    ## shrinks under pressure. `root` is `/proc` unless `RUNQUOTA_PROC_ROOT`
+    ## names another, which is how tests give the daemon figures of their
+    ## own.
+    const source = "linux-proc-meminfo"
+    var text = ""
+    try:
+      text = readFile(root / "meminfo")
     except CatchableError as error:
-      unavailablePressureSample("linux-proc-meminfo", required, error.msg)
+      return unavailableMemorySample(source, "cannot read " & root /
+        "meminfo: " & error.msg)
+    var total, available: uint64
+    var haveTotal, haveAvailable = false
+    for line in text.splitLines():
+      if not haveTotal and meminfoField(line, "MemTotal", total):
+        haveTotal = true
+      elif not haveAvailable and meminfoField(line, "MemAvailable", available):
+        haveAvailable = true
+      if haveTotal and haveAvailable:
+        break
+    if not haveTotal or total == 0'u64:
+      return unavailableMemorySample(source, root / "meminfo" &
+        " has no MemTotal")
+    if not haveAvailable:
+      return unavailableMemorySample(source, root / "meminfo" &
+        " has no MemAvailable (a kernel older than 3.14)")
+    var arc = 0'u64
+    let arcPath = root / "spl" / "kstat" / "zfs" / "arcstats"
+    var arcText = ""
+    var arcPresent = true
+    try:
+      arcText = readFile(arcPath)
+    except IOError, OSError:
+      # No ZFS module loaded: the ordinary case. Read as absent, not as a
+      # failure, and without a separate existence probe.
+      arcPresent = false
+    if arcPresent:
+      var problem = ""
+      if not parseArcReclaimable(arcText, arc, problem):
+        return unavailableMemorySample(source, arcPath & ": " & problem)
+    HostAvailableMemorySample(
+      ok: true,
+      source: source,
+      totalBytes: total,
+      baseAvailableBytes: available,
+      reclaimableCacheBytes: arc,
+      availableBytes:
+        if available > high(uint64) - arc: high(uint64) else: available + arc)
 
   proc sampleLinuxProcessTreeTelemetry*(rootProcessId: uint64): HostProcessTreeTelemetrySample =
     if rootProcessId == 0'u64:
@@ -312,12 +384,9 @@ when defined(linux):
     except CatchableError: 0'u64
 
 else:
-  proc sampleLinuxMemoryPressure*(required = false): HostMemoryPressureSample =
-    unavailablePressureSample(
-      "linux-proc-meminfo",
-      required,
-      "backend is only active on Linux"
-    )
+  proc sampleLinuxAvailableMemory*(root = ""): HostAvailableMemorySample =
+    unavailableMemorySample("linux-proc-meminfo",
+      "backend is only active on Linux")
 
   proc sampleLinuxProcessTreeTelemetry*(rootProcessId: uint64): HostProcessTreeTelemetrySample =
     unavailableProcessTreeTelemetrySample(

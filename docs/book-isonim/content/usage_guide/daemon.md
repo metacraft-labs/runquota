@@ -253,6 +253,64 @@ private to one build, on a socket of its own (exported to the build as
 `RUNQUOTA_SOCKET`), and stops it when the build ends; a change to the file is
 in force from the next build.
 
+### Memory-heavy requests
+
+The memory budget counts leases only. Memory used outside them (long-lived
+services, agent sessions, compiles started without a lease) is invisible to
+it, so a lease that fits the budget can still exhaust the host. On Linux and
+macOS, with the default `--memory-pressure-source host`, a request whose
+memory is at least `--memory-pressure-heavy-bytes` (512 MiB) is therefore
+granted only when both hold, judged from one reading of the host taken for
+that decision:
+
+1. **It fits.** The host's available memory is at least the request's memory
+   plus `floor_bytes`. On Linux, available memory is `MemAvailable` from
+   [`/proc/meminfo`](https://man7.org/linux/man-pages/man5/proc_meminfo.5.html),
+   plus, on a ZFS host, the ARC's shrinkable part (`size` minus `c_min` of
+   `/proc/spl/kstat/zfs/arcstats`), which the kernel does not count although
+   the ARC gives it back under pressure. On macOS it is the free, inactive and
+   purgeable pages of `host_statistics64(HOST_VM_INFO64)` times the page size.
+2. **The host is not under pressure.** The share of memory in use (total minus
+   available) is below `warning`. At or above it the level is *warning*, and
+   above `critical` it is *critical*. Either level holds memory-heavy
+   requests; the two differ only in what status reports.
+
+```toml
+[memory]
+floor_bytes = 2147483648   # memory that must stay available after the grant; default 2 GiB, 0 allowed
+warning     = "70"         # percent of memory in use from which the level is warning; default "70"
+critical    = "85"         # ... and above which it is critical; default "85"
+```
+
+`warning` may not be above `critical` (an absent one is its default). There
+are no flags for these keys; `runquota config set memory.floor_bytes 4GiB`,
+`memory.warning 75` and `memory.critical 90` write them, and a reload puts
+them in force.
+
+A held request waits with the reason `waiting on host memory` and the
+figures it was judged by (available, request, floor, the share in use and the
+level), and is reconsidered at the daemon's next admission pass: when a
+lease is offered, finished or released, or a waiting client asks for its
+grant. The cost is one read of `/proc/meminfo` (and of `arcstats` on a ZFS
+host), or one `host_statistics64` call, per admission pass that judges a
+memory-heavy request; lighter requests read nothing. Within one pass, the
+memory of every lease the pass already granted is taken off the reading,
+because none of those commands has started yet. What the rule does not
+judge is memory a granted lease has reserved but its command has not yet
+touched: two heavy grants made in different passes before the first command
+has grown both see the same free memory.
+
+`runquota status` shows `memory_pressure_available: true` and, under
+`memory_pressure`, the source (`linux-proc-meminfo` or
+`macos-host-statistics`), the floor and levels in force, how many readings
+have been taken, and the last one (`last_sample`: total, available and the
+kernel's own figure, the ZFS share, the share in use and its level); before
+the first memory-heavy decision the level is `notSampled`. On Windows the
+host source stays the `GlobalMemoryStatusEx` load reading, without the fit
+rule; the `deterministic-file` and `unavailable` sources apply no fit rule.
+
+A `runquotad` older than this table refuses a file that has it.
+
 ### Changing it: `runquota config`
 
 ```sh
@@ -388,10 +446,10 @@ Memory pressure:
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--memory-pressure-source host\|deterministic-file\|unavailable` | `host` | Where the pressure reading comes from. |
+| `--memory-pressure-source host\|deterministic-file\|unavailable` | `host` | Where the pressure reading comes from. On Linux and macOS `host` also applies the [memory-heavy fit rule](#memory-heavy-requests). |
 | `--memory-pressure-file PATH` | — | The file `deterministic-file` reads. |
 | `--memory-pressure-required` | off | Treat an unavailable reading as a refusal rather than a shrug. |
-| `--memory-pressure-heavy-bytes N` | 512 MiB | The threshold a request counts as heavy at. |
+| `--memory-pressure-heavy-bytes N` | 512 MiB | The threshold a request counts as heavy at: only a heavy request is checked against host memory, and only a heavy request reads it. |
 
 CPU pressure:
 

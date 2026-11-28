@@ -168,6 +168,9 @@ suite "e2e_runquota_multi_client_fairness":
       daemonPath(),
       args = [
         "--socket", socketPath,
+        # The ledger alone decides here, not this machine's free memory
+        # (the memory-heavy grant rule of the host source).
+        "--memory-pressure-source", "unavailable",
         # The host state -- identity and observation store -- in the scratch
         # directory, never the machine's: without it this daemon read and wrote
         # the host-wide store other daemons on the host are using.
@@ -311,6 +314,9 @@ suite "e2e_runquota_multi_client_fairness":
       daemonPath(),
       args = [
         "--socket", socketPath,
+        # The ledger alone decides here, not this machine's free memory
+        # (the memory-heavy grant rule of the host source).
+        "--memory-pressure-source", "unavailable",
         # The host state -- identity and observation store -- in the scratch
         # directory, never the machine's: without it this daemon read and wrote
         # the host-wide store other daemons on the host are using.
@@ -429,6 +435,9 @@ suite "e2e_runquota_multi_client_fairness":
       daemonPath(),
       args = [
         "--socket", socketPath,
+        # The ledger alone decides here, not this machine's free memory
+        # (the memory-heavy grant rule of the host source).
+        "--memory-pressure-source", "unavailable",
         # The host state -- identity and observation store -- in the scratch
         # directory, never the machine's: without it this daemon read and wrote
         # the host-wide store other daemons on the host are using.
@@ -565,6 +574,9 @@ suite "e2e_runquota_multi_client_fairness":
       daemonPath(),
       args = [
         "--socket", socketPath,
+        # The ledger alone decides here, not this machine's free memory
+        # (the memory-heavy grant rule of the host source).
+        "--memory-pressure-source", "unavailable",
         # The host state -- identity and observation store -- in the scratch
         # directory, never the machine's: without it this daemon read and wrote
         # the host-wide store other daemons on the host are using.
@@ -670,6 +682,9 @@ suite "e2e_runquota_multi_client_fairness":
       daemonPath(),
       args = [
         "--socket", socketPath,
+        # The ledger alone decides here, not this machine's free memory
+        # (the memory-heavy grant rule of the host source).
+        "--memory-pressure-source", "unavailable",
         # The host state -- identity and observation store -- in the scratch
         # directory, never the machine's: without it this daemon read and wrote
         # the host-wide store other daemons on the host are using.

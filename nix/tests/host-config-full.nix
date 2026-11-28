@@ -42,6 +42,11 @@
     memoryCap = "advisory";
     memoryCapFactor = "2.5";
   };
+  memory = {
+    floorBytes = 4294967296;
+    warning = "65";
+    critical = "90.5";
+  };
   reservations = {
     ci = {
       cpuMilli = 8000;

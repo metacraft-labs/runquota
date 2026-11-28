@@ -23,6 +23,7 @@ import runquota_daemon/class_sockets
 import runquota_daemon/prediction
 import runquota_daemon/host_link
 import runquota_daemon/memory_caps
+import runquota_daemon/memory_fit
 import runquota_admission
 import runquota_codec
 import runquota_core
@@ -32,6 +33,9 @@ import runquota_core/image_digest
 import runquota_core/measurement
 import runquota_host
 import runquota_host_macos
+when defined(linux):
+  # The memory-heavy grant's sample on Linux (`sampleLinuxAvailableMemory`).
+  import runquota_host_linux
 when defined(windows):
   # Windows: pull in the Windows host backend so configuredPressureSample()
   # below can route to GlobalMemoryStatusEx instead of the macOS stub (which
@@ -113,6 +117,9 @@ proc defaultDaemonConfig*(endpoint = defaultEndpoint()): DaemonConfig =
     pressureFile: "",
     pressureRequired: false,
     memoryPressureHeavyBytes: bytes(512'u64 * 1024'u64 * 1024'u64),
+    memoryFloorBytes: DefaultMemoryFloorBytes,
+    memoryWarningPct: DefaultMemoryWarningPct,
+    memoryCriticalPct: DefaultMemoryCriticalPct,
     estimateDbPath: "",
     estimateQueueCapacity: 128,
     observationDbPath: "",
@@ -226,6 +233,12 @@ proc applyPredictiveKeys(config: var DaemonConfig; host: HostConfig) =
     host.admissionHorizonMillis.get(DefaultAdmissionHorizonMillis)
   config.pressureHighPct = host.pressureHighPct.get(DefaultPressureHighPct)
   config.pressureLowPct = host.pressureLowPct.get(DefaultPressureLowPct)
+  # `[memory]`, the memory-heavy grant rule's floor and levels: file-only
+  # keys like the ones above, recomputed on every reload.
+  config.memoryFloorBytes = host.memoryFloorBytes.get(DefaultMemoryFloorBytes)
+  config.memoryWarningPct = host.memoryWarningPct.get(DefaultMemoryWarningPct)
+  config.memoryCriticalPct =
+    host.memoryCriticalPct.get(DefaultMemoryCriticalPct)
 
 proc applyBenchmarkPolicy(config: var DaemonConfig; host: HostConfig) =
   ## `[benchmark]` of the host file, or the built-in bounds. Used by start
@@ -1713,7 +1726,11 @@ proc configuredPressureSample(daemon: var RunQuotaDaemon): HostMemoryPressureSam
       # Windows: route host pressure through GlobalMemoryStatusEx-backed sampler.
       sampleWindowsMemoryPressure(daemon.config.pressureRequired)
     else:
-      sampleMacosMemoryPressure(daemon.config.pressureRequired)
+      # Linux and macOS judge memory-heavy requests by the fit rule
+      # (`hostFitRuleApplies`), which never comes here; this arm answers
+      # only for a platform with no host backend at all.
+      unavailablePressureSample("host", daemon.config.pressureRequired,
+        "no host memory backend on this platform")
   of pressureSourceUnavailable:
     unavailablePressureSample("configured-unavailable",
         daemon.config.pressureRequired)
@@ -1751,10 +1768,58 @@ proc configuredPressureSample(daemon: var RunQuotaDaemon): HostMemoryPressureSam
       unavailablePressureSample("deterministic-file",
           daemon.config.pressureRequired, "unknown level: " & raw)
 
+proc hostFitRuleApplies(daemon: RunQuotaDaemon): bool =
+  ## The memory-heavy grant rule (`memory_fit`) is in force: the host
+  ## pressure source on Linux or macOS (reprobuild-pm
+  ## `spec/Build-Engine-And-Scheduler.md` § "Memory pressure feedback", the
+  ## 2026-11-28 amendment). Windows keeps its `GlobalMemoryStatusEx` load
+  ## sampler without the rule; the deterministic-file and unavailable
+  ## sources apply no fit rule.
+  when defined(linux) or defined(macosx):
+    daemon.config.pressureSource == pressureSourceHost
+  else:
+    false
+
+proc sampleHostMemory(): HostAvailableMemorySample =
+  ## One reading of the host's available memory: one read of
+  ## `/proc/meminfo` (and of `arcstats` on a ZFS host) on Linux, one
+  ## `host_statistics64` call on macOS. No process is started.
+  when defined(linux):
+    sampleLinuxAvailableMemory()
+  elif defined(macosx):
+    sampleMacosAvailableMemory()
+  else:
+    unavailableMemorySample("host", "no host memory backend on this platform")
+
+proc passMemorySample(daemon: var RunQuotaDaemon): HostAvailableMemorySample =
+  ## The sample a memory-heavy grant decision is judged by. Within an
+  ## admission pass it is taken once, by the first decision that needs it,
+  ## and reused by the rest of the pass (the grants it made are taken off it
+  ## in `judgeMemoryFit`); outside a pass every call samples. Nothing samples
+  ## between decisions.
+  if daemon.memoryPass.active and daemon.memoryPass.sampled:
+    return daemon.memoryPass.sample
+  result = sampleHostMemory()
+  inc daemon.memorySamples
+  daemon.lastMemorySample = result
+  daemon.lastMemorySampleMillis = max(1'i64, monoMillis())
+  if daemon.memoryPass.active:
+    daemon.memoryPass.sampled = true
+    daemon.memoryPass.sample = result
+
+proc noteGrantInPass(daemon: var RunQuotaDaemon; memoryBytes: uint64) =
+  ## A lease this pass granted: its tree has not started, so a sample taken
+  ## in this pass still counts its memory as available.
+  if daemon.memoryPass.active:
+    let total = daemon.memoryPass.grantedBytes
+    daemon.memoryPass.grantedBytes =
+      if total > high(uint64) - memoryBytes: high(uint64)
+      else: total + memoryBytes
+
 proc configuredPressureAvailable(daemon: var RunQuotaDaemon): bool =
   case daemon.config.pressureSource
   of pressureSourceHost:
-    when defined(macosx) or defined(windows):
+    when defined(macosx) or defined(windows) or defined(linux):
       true
     else:
       false
@@ -1771,6 +1836,29 @@ proc pressureAllows(daemon: var RunQuotaDaemon; resources: ResourceVector;
   if resources.memory.value < daemon.config.memoryPressureHeavyBytes.value:
     diagOut = okDiagnostic()
     return true
+  if daemon.hostFitRuleApplies():
+    let memory = daemon.passMemorySample()
+    if not memory.ok:
+      # The figures could not be read: an unavailable signal, judged as
+      # every unavailable pressure signal is.
+      if daemon.config.pressureRequired:
+        diagOut = diagnostic(
+          diagDenied,
+          "waiting on host memory pressure",
+          "required memory-pressure signal unavailable from " &
+            memory.source & ": " & memory.detail
+        )
+        return false
+      diagOut = okDiagnostic()
+      return true
+    let verdict = judgeMemoryFit(memory, resources.memory.value,
+      daemon.memoryPass.grantedBytes, daemon.config.memoryFloorBytes,
+      daemon.config.memoryWarningPct, daemon.config.memoryCriticalPct)
+    if verdict.allowed:
+      diagOut = okDiagnostic()
+      return true
+    diagOut = diagnostic(diagDenied, "waiting on host memory", verdict.detail)
+    return false
   let sample = daemon.configuredPressureSample()
   if not sample.available:
     if daemon.config.pressureRequired:
@@ -2178,6 +2266,18 @@ proc capacityCopy(daemon: RunQuotaDaemon): CapacityCopy =
   for name in names:
     result.classes.add((name: name, pressure:
       daemon.classFigures.getOrDefault(name, ClassFigures()).pressure))
+  if daemon.hostFitRuleApplies() and daemon.lastMemorySampleMillis > 0 and
+      daemon.lastMemorySample.ok:
+    let sample = daemon.lastMemorySample
+    var usedPct = 0.0
+    let level = memoryLevel(sample.totalBytes, sample.availableBytes,
+      daemon.config.memoryWarningPct, daemon.config.memoryCriticalPct, usedPct)
+    result.hostMemory = HostMemoryFigures(sampled: true,
+      totalBytes: sample.totalBytes, availableBytes: sample.availableBytes,
+      level: (case level
+        of pressureWarning: 1
+        of pressureCritical: 2
+        else: 0))
 
 proc capacitySnapshot(copy: CapacityCopy): CapacitySnapshot =
   ## The capacity figures, with the ambient sampler's latest reading (taken
@@ -2762,7 +2862,60 @@ proc estimatesJson(daemon: RunQuotaDaemon): string =
       "\"expected_duration_by_width\":[" & widthsText & "]}")
   result.add("]}")
 
+proc hostMemoryPressureJson(daemon: RunQuotaDaemon): string =
+  ## The `pressure` inspection subject under the memory-heavy grant rule:
+  ## the source in use and THE LAST SAMPLE a grant decision took. Status
+  ## does not sample -- the rule's cost is one read per memory-heavy
+  ## decision and nothing between them -- so before the first such decision
+  ## the level is `notSampled` and `last_sample` is null.
+  let sample = daemon.lastMemorySample
+  let sampled = daemon.lastMemorySampleMillis > 0
+  var level = "notSampled"
+  var diagnosticText = "no memory-heavy request decided yet"
+  var available = true
+  var lastSample = "null"
+  let source =
+    if sampled: sample.source
+    else:
+      when defined(linux): "linux-proc-meminfo"
+      elif defined(macosx): "macos-host-statistics"
+      else: "host"
+  if sampled and not sample.ok:
+    level = $pressureUnavailable
+    available = false
+    diagnosticText = "host memory pressure unavailable: " & sample.detail
+  elif sampled:
+    var usedPct = 0.0
+    let sampleLevel = memoryLevel(sample.totalBytes, sample.availableBytes,
+      daemon.config.memoryWarningPct, daemon.config.memoryCriticalPct, usedPct)
+    level = $sampleLevel
+    diagnosticText =
+      if sampleLevel == pressureLow: "ok"
+      else: "host memory pressure is " & levelName(sampleLevel)
+    lastSample = "{\"age_millis\":" &
+      $max(0'i64, monoMillis() - daemon.lastMemorySampleMillis) &
+      ",\"total_bytes\":" & $sample.totalBytes &
+      ",\"available_bytes\":" & $sample.availableBytes &
+      ",\"base_available_bytes\":" & $sample.baseAvailableBytes &
+      ",\"reclaimable_cache_bytes\":" & $sample.reclaimableCacheBytes &
+      ",\"used_pct\":" & formatFloat(usedPct, ffDecimal, 2) &
+      ",\"level\":" & jsonEscape($sampleLevel) & "}"
+  "{\"pressure\":{\"level\":" & jsonEscape(level) & "," &
+    "\"available\":" & $available & "," &
+    "\"required\":" & $(daemon.config.pressureRequired) & "," &
+    "\"source\":" & jsonEscape(source) & "," &
+    "\"diagnostic\":" & jsonEscape(diagnosticText) & "," &
+    "\"fit_rule\":true," &
+    "\"heavy_bytes\":" & $daemon.config.memoryPressureHeavyBytes.value & "," &
+    "\"floor_bytes\":" & $daemon.config.memoryFloorBytes & "," &
+    "\"warning_pct\":" & $daemon.config.memoryWarningPct & "," &
+    "\"critical_pct\":" & $daemon.config.memoryCriticalPct & "," &
+    "\"samples\":" & $daemon.memorySamples & "," &
+    "\"last_sample\":" & lastSample & "}}"
+
 proc pressureJson(daemon: var RunQuotaDaemon): string =
+  if daemon.hostFitRuleApplies():
+    return daemon.hostMemoryPressureJson()
   let sample = daemon.configuredPressureSample()
   "{\"pressure\":{\"level\":" & jsonEscape($sample.level) & "," &
     "\"available\":" & $(sample.available) & "," &
@@ -5121,6 +5274,11 @@ proc enforceBenchmarkBounds(daemon: var RunQuotaDaemon) =
 
 proc tryPromoteQueued(daemon: var RunQuotaDaemon; maxDecisions: uint32 = high(
     uint32)): seq[uint64] =
+  # ONE HOST MEMORY SAMPLE PER PASS, AT MOST: the first memory-heavy
+  # decision takes it, the rest of the pass (the waiting diagnostics at its
+  # end included) reuses it, and each grant is taken off it.
+  daemon.memoryPass = HostMemoryPass(active: true)
+  defer: daemon.memoryPass.active = false
   # Before deciding what fits, stop counting what is no longer there.
   discard daemon.reapLostLeases()
   daemon.enforceBenchmarkBounds()
@@ -5212,6 +5370,7 @@ proc tryPromoteQueued(daemon: var RunQuotaDaemon; maxDecisions: uint32 = high(
       if daemon.fitsNow(minimum, ownerKeyOf(lease.peer),
           className = lease.className):
         let width = daemon.grantFromFree(candidate.id, minimum)
+        daemon.noteGrantInPass(lease.resources.memory.value)
         reservedPlan.noteGranted(candidate.owner, uint64(width),
           lease.resources.memory.value, candidate.groupKey)
         result.add(candidate.id)
@@ -5258,6 +5417,7 @@ proc tryPromoteQueued(daemon: var RunQuotaDaemon; maxDecisions: uint32 = high(
     if daemon.fitsNow(minimum, ownerKeyOf(lease.peer),
         className = lease.className):
       let width = daemon.grantFromFree(candidate.id, minimum)
+      daemon.noteGrantInPass(lease.resources.memory.value)
       plan.noteGranted(candidate.owner, uint64(width),
         lease.resources.memory.value, candidate.groupKey)
       result.add(candidate.id)
@@ -5280,6 +5440,7 @@ proc tryPromoteQueued(daemon: var RunQuotaDaemon; maxDecisions: uint32 = high(
         inc daemon.nextQueueOrder
       daemon.leases[candidate.id] = lease
       daemon.grantQueuedLease(candidate.id, false)
+      daemon.noteGrantInPass(lease.resources.memory.value)
       inc daemon.reclaimedGranted
       daemon.noteReclaimed(reclaim, lease.resources, width)
       plan.noteGranted(candidate.owner, uint64(width),

@@ -27,6 +27,10 @@ proc lowPressureSample*(source: string; required = false): HostMemoryPressureSam
     diagnostic: okDiagnostic()
   )
 
+proc unavailableMemorySample*(source, detail: string): HostAvailableMemorySample =
+  ## A `HostAvailableMemorySample` that could not be taken: every figure 0.
+  HostAvailableMemorySample(ok: false, source: source, detail: detail)
+
 proc unavailableProcessTreeTelemetrySample*(source: string; rootProcessId: uint64;
                                             detail = ""): HostProcessTreeTelemetrySample =
   HostProcessTreeTelemetrySample(
