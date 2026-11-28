@@ -727,6 +727,31 @@ when defined(posix):
     else:
       false
 
+  proc statFields(pid: int): seq[string] =
+    ## A process's state letter and parent pid, or empty: from
+    ## `/proc/<pid>/stat` on Linux, from `ps` elsewhere.
+    when defined(linux):
+      try:
+        let stat = readFile("/proc/" & $pid & "/stat")
+        result = stat[stat.rfind(')') + 2 .. ^1].splitWhitespace()
+      except IOError, OSError:
+        discard
+    else:
+      try:
+        result = execProcess("ps", args = ["-o", "state=,ppid=", "-p",
+          $pid], options = {poUsePath}).splitWhitespace()
+      except CatchableError:
+        discard
+
+  proc stateOf(pid: int): char =
+    ## The process state letter ('T' for stopped), or '?' when unknown.
+    let fields = statFields(pid)
+    if fields.len > 0: fields[0][0] else: '?'
+
+  proc parentOf(pid: int): int =
+    let fields = statFields(pid)
+    if fields.len > 1: parseInt(fields[1]) else: 0
+
   proc terminalEnv(daemon: Daemon): StringTableRef =
     daemon.env.withVars({"TERM": "dumb", "PS1": "rqjs$ ",
       "HISTFILE": "/dev/null"})
@@ -842,14 +867,36 @@ when defined(posix):
       check shell.expect("rqjs$ ", 30)
       # `sleep` itself as the command: a non-interactive shell ignores a
       # SIGTSTP sent to it alone, so `sh -c` would not stop at all.
-      shell.send(quoteShell(cliPath()) & " jobserver -- sleep 5; " &
+      shell.send(quoteShell(cliPath()) & " jobserver -- sleep 8; " &
         "echo RC=$((7+$?))\n")
       let child = daemon.awaitRunningLease()
       prerequisite child > 0, "the bridge's lease never reported a child"
-      # The command the bridge THIS test started launched.
+      let bridgePid = parentOf(child)
+      prerequisite bridgePid > 0, "cannot read the command's parent"
+      # The bridge has handed the terminal to the command's group, so it is
+      # past its start-up and in its wait (the group's id is the command's
+      # pid). Only then is the stop sent.
+      let handedBy = getMonoTime() + initDuration(seconds = 15)
+      while tcgetpgrp(shell.master) != Pid(child) and
+          getMonoTime() < handedBy:
+        shell.pump(20)
+      prerequisite tcgetpgrp(shell.master) == Pid(child),
+        "the bridge never handed the terminal to its command"
+      # The command the bridge THIS test started launched, by its pid alone.
       check kill(Pid(child), SIGTSTP) == 0
-      # Long enough for a bridge on a loaded host to act on the stop.
-      shell.pump(3000)
+      let stoppedBy = getMonoTime() + initDuration(seconds = 5)
+      while stateOf(child) != 'T' and getMonoTime() < stoppedBy:
+        shell.pump(10)
+      prerequisite stateOf(child) == 'T', "the command did not stop"
+      # For 3 s the bridge must neither stop nor stop waiting.
+      var bridgeStopped = false
+      let watchUntil = getMonoTime() + initDuration(seconds = 3)
+      while getMonoTime() < watchUntil:
+        if stateOf(bridgePid) == 'T': bridgeStopped = true
+        shell.pump(20)
+      check not bridgeStopped
+      check parentOf(child) == bridgePid
+      check stateOf(child) == 'T'
       check kill(Pid(child), SIGCONT) == 0
       check shell.expect("RC=7", 30)
       checkpoint shell.output
