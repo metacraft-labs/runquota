@@ -260,55 +260,87 @@ services, agent sessions, compiles started without a lease) is invisible to
 it, so a lease that fits the budget can still exhaust the host. On Linux and
 macOS, with the default `--memory-pressure-source host`, a request whose
 memory is at least `--memory-pressure-heavy-bytes` (512 MiB) is therefore
-granted only when both hold, judged from one reading of the host taken for
-that decision:
+granted only when both hold, judged from one reading of the host per
+admission pass:
 
 1. **It fits.** The host's available memory is at least the request's memory
    plus `floor_bytes`. On Linux, available memory is `MemAvailable` from
    [`/proc/meminfo`](https://man7.org/linux/man-pages/man5/proc_meminfo.5.html),
-   plus, on a ZFS host, the ARC's shrinkable part (`size` minus `c_min` of
-   `/proc/spl/kstat/zfs/arcstats`), which the kernel does not count although
-   the ARC gives it back under pressure. On macOS it is the free, inactive and
-   purgeable pages of `host_statistics64(HOST_VM_INFO64)` times the page size.
+   plus, on a ZFS host, what the ARC can give back, which the kernel does not
+   count: the smaller of `size` minus `c_min` and the ARC's evictable buffers
+   (`mru_evictable_data`, `mru_evictable_metadata`, `mfu_evictable_data`,
+   `mfu_evictable_metadata` of `/proc/spl/kstat/zfs/arcstats`; a figure the
+   module does not print counts as nothing). On macOS it is the free,
+   speculative, file-backed and purgeable pages of
+   `host_statistics64(HOST_VM_INFO64)` (what `vm_stat` prints as `Pages
+   free`, `Pages speculative`, `File-backed pages` and `Pages purgeable`)
+   times the kernel's page size: what the kernel can hand out without
+   compressing or swapping.
 2. **The host is not under pressure.** The share of memory in use (total minus
    available) is below `warning`. At or above it the level is *warning*, and
    above `critical` it is *critical*. Either level holds memory-heavy
-   requests; the two differ only in what status reports.
+   requests; the two differ only in what status and metrics report.
 
 ```toml
 [memory]
 floor_bytes = 2147483648   # memory that must stay available after the grant; default 2 GiB, 0 allowed
-warning     = "70"         # percent of memory in use from which the level is warning; default "70"
-critical    = "85"         # ... and above which it is critical; default "85"
+warning     = "90"         # percent of memory in use from which the level is warning; default "90"
+critical    = "95"         # ... and above which it is critical; default "95"
 ```
 
 `warning` may not be above `critical` (an absent one is its default). There
 are no flags for these keys; `runquota config set memory.floor_bytes 4GiB`,
-`memory.warning 75` and `memory.critical 90` write them, and a reload puts
-them in force.
+`memory.warning 85` and `memory.critical 97` write them, one at a time, and
+a reload puts them in force; to raise `warning` above the current
+`critical`, raise `critical` first. To make the rule never hold a request
+while keeping its readings in status, set `floor_bytes = 0`, `warning =
+"100"` and `critical = "100"`; to turn it off entirely, start the daemon with
+`--memory-pressure-source unavailable`.
+
+> **Linux behaviour changed.** Before this rule, no Linux daemon had a memory
+> pressure source: a memory-heavy request was admitted on its reservation
+> alone, whatever the host's state. A Linux host whose memory is mostly in
+> use outside RunQuota now holds memory-heavy requests it used to grant, with
+> the reason below; the figures say which rule held them.
 
 A held request waits with the reason `waiting on host memory` and the
 figures it was judged by (available, request, floor, the share in use and the
 level), and is reconsidered at the daemon's next admission pass: when a
 lease is offered, finished or released, or a waiting client asks for its
-grant. The cost is one read of `/proc/meminfo` (and of `arcstats` on a ZFS
-host), or one `host_statistics64` call, per admission pass in which the
-budget would grant a memory-heavy request; lighter requests, and requests
-still waiting for the budget, read nothing. Within one pass, the
-memory of every lease the pass already granted is taken off the reading,
-because none of those commands has started yet. What the rule does not
-judge is memory a granted lease has reserved but its command has not yet
-touched: two heavy grants made in different passes before the first command
-has grown both see the same free memory.
+grant. It keeps its place in the queue order: once it is starved
+(`admission.max-wait`) or is the head of the order, its request plus the
+floor is set aside from the pass's reading, and every later grant in that
+pass, lighter requests included, is judged against what is left, so lighter
+requests cannot keep taking the memory it waits for. A memory-heavy request
+whose memory plus the floor is more than the host's total memory can never
+fit, and is refused when it is offered, like a request larger than the
+budget.
+
+The cost is one read of `/proc/meminfo` (and of `arcstats` on a ZFS host),
+or one `host_statistics64` call, per admission pass in which the budget would
+grant a memory-heavy request; lighter requests, and requests still waiting
+for the budget, read nothing (unless memory is set aside in that pass, when
+they are judged against the reading already taken). Within one pass the
+reading is taken once, and the memory of every lease the pass already
+granted is taken off it before the next request is judged, because none of
+those commands has started yet. What the rule does not judge is memory a
+granted lease has reserved but its command has not yet touched: two heavy
+grants made in different passes before the first command has grown both see
+the same free memory.
 
 `runquota status` shows `memory_pressure_available: true` and, under
 `memory_pressure`, the source (`linux-proc-meminfo` or
 `macos-host-statistics`), the floor and levels in force, how many readings
 have been taken, and the last one (`last_sample`: total, available and the
 kernel's own figure, the ZFS share, the share in use and its level); before
-the first memory-heavy decision the level is `notSampled`. On Windows the
-host source stays the `GlobalMemoryStatusEx` load reading, without the fit
-rule; the `deterministic-file` and `unavailable` sources apply no fit rule.
+the first memory-heavy decision the level is `notSampled`. With
+`--metrics-textfile`, the textfile carries the last reading as
+`runquota_host_memory_available_bytes`, `runquota_host_memory_total_bytes`,
+`runquota_host_memory_pressure_level` (0 low, 1 warning, 2 critical) and
+`runquota_host_memory_sample_timestamp_seconds`, so an old reading can be
+told from a current one. On Windows the host source stays the
+`GlobalMemoryStatusEx` load reading, without the fit rule; the
+`deterministic-file` and `unavailable` sources apply no fit rule.
 
 A `runquotad` older than this table refuses a file that has it.
 

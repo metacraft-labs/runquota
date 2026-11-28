@@ -111,10 +111,10 @@ let
         memory.critical = "75";
       });
       memoryWarningAboveDefaultCritical = hostConfig.problems { } (evaluated {
-        memory.warning = "86";
+        memory.warning = "96";
       });
       memoryCriticalBelowDefaultWarning = hostConfig.problems { } (evaluated {
-        memory.critical = "69";
+        memory.critical = "89";
       });
       reservedCpuAboveBudget = hostConfig.problems { } (evaluated {
         cpuMilli = 4000;

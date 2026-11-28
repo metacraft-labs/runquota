@@ -255,17 +255,42 @@ when defined(linux):
     except ValueError:
       false
 
+  const arcEvictableFields = ["mru_evictable_data", "mru_evictable_metadata",
+    "mfu_evictable_data", "mfu_evictable_metadata"]
+
   proc parseArcReclaimable*(text: string; reclaimable: var uint64;
                             problem: var string): bool =
-    ## The ZFS ARC's shrinkable part from `arcstats`: `size` minus `c_min`,
-    ## never below 0. The file is a kstat table, `name type data` per line
-    ## after two header lines (OpenZFS `module/os/linux/spl/spl-kstat.c`,
-    ## `kstat_seq_show_named`); both figures are bytes.
-    var size, cMin: uint64
+    ## What the ZFS ARC can give back, from `arcstats`: the smaller of
+    ## `size` minus `c_min` (it never shrinks below `c_min`) and its
+    ## evictable buffers, `mru_evictable_data` + `mru_evictable_metadata` +
+    ## `mfu_evictable_data` + `mfu_evictable_metadata`. Headers, dbufs,
+    ## dnodes and dirty data are not evicted on demand, so crediting the
+    ## whole `size` minus `c_min` overstated it (on one host 1.6 GiB against
+    ## 80 MiB evictable). The file is a kstat table, `name type data` per
+    ## line after two header lines (OpenZFS `module/os/linux/spl/spl-kstat.c`,
+    ## `kstat_seq_show_named`); every figure is bytes.
+    ##
+    ## `size` and `c_min` must both be there, or the sample is refused. An
+    ## evictable figure this OpenZFS does not print counts as 0: no credit
+    ## is given for what cannot be read, and the sample still stands on
+    ## `MemAvailable` and the figures that are there.
+    var size, cMin, evictable: uint64
     var haveSize, haveMin = false
     for line in text.splitLines():
       let parts = line.splitWhitespace()
-      if parts.len != 3 or parts[0] notin ["size", "c_min"]:
+      if parts.len != 3:
+        continue
+      if parts[0] in arcEvictableFields:
+        try:
+          let value = parseBiggestUInt(parts[2]).uint64
+          evictable =
+            if evictable > high(uint64) - value: high(uint64)
+            else: evictable + value
+        except ValueError:
+          problem = "arcstats " & parts[0] & " is not a number: " & parts[2]
+          return false
+        continue
+      if parts[0] notin ["size", "c_min"]:
         continue
       var value: uint64
       try:
@@ -282,15 +307,16 @@ when defined(linux):
     if not (haveSize and haveMin):
       problem = "arcstats has no " & (if haveSize: "c_min" else: "size")
       return false
-    reclaimable = if size > cMin: size - cMin else: 0'u64
+    let shrinkable = if size > cMin: size - cMin else: 0'u64
+    reclaimable = min(shrinkable, evictable)
     true
 
   proc sampleLinuxAvailableMemory*(root = procRoot()): HostAvailableMemorySample =
     ## `MemTotal` and `MemAvailable` from `<root>/meminfo`
-    ## (https://man7.org/linux/man-pages/man5/proc_meminfo.5.html), plus the
-    ## ZFS ARC's shrinkable part when `<root>/spl/kstat/zfs/arcstats` exists:
-    ## the kernel leaves the ARC out of `MemAvailable` although the ARC
-    ## shrinks under pressure. `root` is `/proc` unless `RUNQUOTA_PROC_ROOT`
+    ## (https://man7.org/linux/man-pages/man5/proc_meminfo.5.html), plus what
+    ## the ZFS ARC can give back when `<root>/spl/kstat/zfs/arcstats` exists
+    ## (`parseArcReclaimable`): the kernel leaves the ARC out of
+    ## `MemAvailable` although the ARC shrinks under pressure. `root` is `/proc` unless `RUNQUOTA_PROC_ROOT`
     ## names another, which is how tests give the daemon figures of their
     ## own.
     const source = "linux-proc-meminfo"

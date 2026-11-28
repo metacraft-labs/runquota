@@ -130,10 +130,16 @@ const
     ## stay available after a memory-heavy grant (reprobuild-pm
     ## `spec/Build-Engine-And-Scheduler.md` § "Memory pressure feedback",
     ## the 2026-11-28 amendment).
-  DefaultMemoryWarningPct* = 70.0
+  DefaultMemoryWarningPct* = 90.0
     ## `[memory] warning`: the share of memory in use, in percent, from which
-    ## the host's level is warning and memory-heavy grants stop.
-  DefaultMemoryCriticalPct* = 85.0
+    ## the host's level is warning and memory-heavy grants stop. 90, not
+    ## the 70 first specified: memory in use (total minus available) cannot
+    ## be reclaimed and includes RunQuota's own leases, so a 70% level
+    ## capped RunQuota near 70% of RAM whatever `memory_bytes` said
+    ## (measured on a 125.6 GiB host at 81.7% in use: every memory-heavy
+    ## request held, while the fit rule alone would have admitted ~21 GiB).
+    ## At 90 / 95 the fit rule is the gate and the levels are the backstop.
+  DefaultMemoryCriticalPct* = 95.0
     ## `[memory] critical`: the share above which the level is critical.
     ## Admission treats it as warning; status and metrics tell them apart.
 
@@ -878,7 +884,8 @@ proc parseHostConfig*(text, path: string;
     fail(path, lineNo, "memory warning (" & $warning &
       ") is above critical (" & $critical & "); the level is warning from " &
       "the warning share of memory in use and critical above the critical " &
-      "one, and an absent one is its default")
+      "one, and an absent one is its default; to raise warning above " &
+      "critical, raise critical first")
 
 proc readHostConfig*(path = hostConfigPath;
                      platform = currentHostConfigPlatform()): HostConfig =

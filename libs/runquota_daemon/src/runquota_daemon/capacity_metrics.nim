@@ -138,6 +138,8 @@ type
     availableBytes*: uint64
     level*: int
       ## 0 low, 1 warning, 2 critical.
+    sampleUnixMillis*: int64
+      ## When the sample was taken (Unix time, milliseconds).
 
   CapacitySnapshot* = object
     hostMemory*: HostMemoryFigures
@@ -502,6 +504,12 @@ proc expositionText*(snap: CapacitySnapshot): string =
       "requests.")
     result.sample("runquota_host_memory_pressure_level", "",
       $snap.hostMemory.level)
+    result.family("runquota_host_memory_sample_timestamp_seconds", "gauge",
+      "Unix time of the sample the memory gauges are from, so an old sample " &
+      "can be told from a current one: the daemon samples only when it " &
+      "decides a memory-heavy grant.")
+    result.sample("runquota_host_memory_sample_timestamp_seconds", "",
+      fixedPoint(uint64(max(0'i64, snap.hostMemory.sampleUnixMillis)), 1000, 3))
   # Build-wait pressure: the host always (its counters never drop out),
   # and every group that has reported.
   var pressureGroups: seq[tuple[labels: string, figures: PressureFigures]]

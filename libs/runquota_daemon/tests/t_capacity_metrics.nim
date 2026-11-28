@@ -144,8 +144,13 @@ suite "host memory level":
     check "runquota_host_memory_pressure_level" notin
       expositionText(snapshot(copy))
     copy.hostMemory = HostMemoryFigures(sampled: true,
-      totalBytes: 64'u64 shl 30, availableBytes: 8'u64 shl 30, level: 2)
+      totalBytes: 64'u64 shl 30, availableBytes: 8'u64 shl 30, level: 2,
+      sampleUnixMillis: 1_795_000_000_123)
     let text = expositionText(snapshot(copy))
+    # When the sample was taken, so an old one can be told from a current
+    # one. Fails when the timestamp gauge is missing or not in seconds.
+    check "runquota_host_memory_sample_timestamp_seconds 1795000000.123\n" in
+      text
     check "runquota_host_memory_pressure_level 2\n" in text
     check "runquota_host_memory_available_bytes 8589934592\n" in text
     check "runquota_host_memory_total_bytes 68719476736\n" in text

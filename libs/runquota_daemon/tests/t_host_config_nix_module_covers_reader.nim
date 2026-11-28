@@ -172,8 +172,8 @@ when defined(posix):
       check DefaultPressureHighPct == 10.0
       check DefaultPressureLowPct == 5.0
       # `defaultMemoryWarning` / `defaultMemoryCritical` of the module.
-      check DefaultMemoryWarningPct == 70.0
-      check DefaultMemoryCriticalPct == 85.0
+      check DefaultMemoryWarningPct == 90.0
+      check DefaultMemoryCriticalPct == 95.0
       check MaxOversubscriptionPermille == 1000'u32
       check reservationClassProblem(repeat('a', 64)) == ""
       check reservationClassProblem(repeat('a', 65)) != ""

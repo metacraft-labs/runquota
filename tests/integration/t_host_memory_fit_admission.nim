@@ -35,7 +35,7 @@
 ## Each check names the change that makes it fail.
 
 import private_broker_owner
-import std/[json, os, osproc, streams, strtabs, strutils, unittest]
+import std/[json, os, osproc, streams, strtabs, strutils, tables, unittest]
 
 from runquota_ipc import endpointDirectoryPermissions, endpointForPath
 import runquota_client
@@ -79,11 +79,13 @@ proc writeMeminfo(procRoot: string; total, available: uint64) =
     "Cached:          204800 kB\n")
   moveFile(tmp, procRoot / "meminfo")
 
-proc writeArcstats(procRoot: string; size, cMin: uint64) =
+proc writeArcstats(procRoot: string; size, cMin, evictable: uint64) =
   ## The OpenZFS kstat table, `name type data`, as
-  ## `/proc/spl/kstat/zfs/arcstats` prints it.
+  ## `/proc/spl/kstat/zfs/arcstats` prints it; `evictable` is split evenly
+  ## over the four evictable buffer figures.
   let dir = procRoot / "spl" / "kstat" / "zfs"
   createDir(dir)
+  let quarter = evictable div 4
   writeFile(dir / "arcstats",
     "13 1 0x01 147 39984 7523681234 912837461234\n" &
     "name                            type data\n" &
@@ -92,7 +94,11 @@ proc writeArcstats(procRoot: string; size, cMin: uint64) =
     "c                               4    " & $size & "\n" &
     "c_min                           4    " & $cMin & "\n" &
     "c_max                           4    " & $(4'u64 * size) & "\n" &
-    "size                            4    " & $size & "\n")
+    "size                            4    " & $size & "\n" &
+    "mru_evictable_data              4    " & $quarter & "\n" &
+    "mru_evictable_metadata          4    " & $quarter & "\n" &
+    "mfu_evictable_data              4    " & $quarter & "\n" &
+    "mfu_evictable_metadata          4    " & $(evictable - 3 * quarter) & "\n")
 
 type DaemonHandle = object
   process: Process
@@ -217,8 +223,8 @@ when defined(linux):
       check before["level"].getStr == "notSampled"
       check before["last_sample"].kind == JNull
       check before["floor_bytes"].getBiggestInt == int64(2'u64 * GiB)
-      check before["warning_pct"].getFloat == 70.0
-      check before["critical_pct"].getFloat == 85.0
+      check before["warning_pct"].getFloat == 90.0
+      check before["critical_pct"].getFloat == 95.0
 
     test "metrics carry no memory level before a sample":
       # Fails when the gauges are exported before any heavy decision.
@@ -244,23 +250,24 @@ when defined(linux):
       # cannot grant yet is not one, however many passes it waits through.
       # Fails when the rule samples before the ledger check (every pass of
       # a queue of heavy requests would read the host).
-      writeMeminfo(procRoot, 512'u64 * GiB, 400'u64 * GiB)
-      var big = session.offer(5, 200'u64 * GiB)
-      check big.lease.active and not big.queued
+      # A light lease holding the whole CPU budget makes the ledger hold the
+      # heavy request; host memory (20 GiB free) would admit it.
+      var cpuHog = session.offerCandidates([toCandidate(5,
+        resourceRequest("cpu-hog", milliCpu(64000), bytes(256'u64 * MiB)))])[0]
+      check cpuHog.lease.active and not cpuHog.queued
       let samplesBefore = client.pressure()["samples"].getInt
-      let waiting = session.offer(6, 100'u64 * GiB)
+      let waiting = session.offer(6, 8'u64 * GiB)
       check waiting.queued
       check waiting.diagnostic.message == "waiting for resource budget"
       for _ in 0 ..< 5:
         check session.pollFor(6).queued
       check client.pressure()["samples"].getInt == samplesBefore
       # Once the budget frees, the grant decision samples once.
-      big.lease.release()
+      cpuHog.lease.release()
       var granted = session.pollFor(6)
       check granted.lease.active and not granted.queued
       check client.pressure()["samples"].getInt == samplesBefore + 1
       granted.lease.release()
-      writeMeminfo(procRoot, 64'u64 * GiB, 20'u64 * GiB)
 
     test "a heavy request that does not fit waits, and is granted when it fits":
       # 20 GiB available, floor 2 GiB: an 18 GiB request fits exactly, an
@@ -366,6 +373,9 @@ when defined(linux):
       check "level warning" in warned.diagnostic.detail
       check "does not fit" notin warned.diagnostic.detail
       check client.pressure()["level"].getStr == "pressureWarning"
+      # The sample's time is exported, so a dashboard can tell an old
+      # sample from a current one.
+      check metricsShow("# TYPE runquota_host_memory_sample_timestamp_seconds gauge")
       # 8 of 64 GiB available: 87.5% in use, critical.
       writeMeminfo(procRoot, 64'u64 * GiB, 8'u64 * GiB)
       let stillHeld = session.pollFor(40)
@@ -386,7 +396,7 @@ when defined(linux):
       check granted.lease.active and not granted.queued
       granted.lease.release()
 
-    test "on a ZFS host the ARC above c_min counts as available":
+    test "on a ZFS host the ARC's evictable part above c_min counts as available":
       # MemAvailable 3 GiB of 64 (but the levels set to 99 to isolate the
       # fit rule), floor 2 GiB: a 4 GiB request does not fit MemAvailable,
       # and fits once arcstats shows 6 GiB of ARC over a 2 GiB c_min.
@@ -402,9 +412,12 @@ when defined(linux):
       check held.queued
       check "available 3.00 GiB" in held.diagnostic.detail
       # An ARC at its minimum gives nothing back.
-      writeArcstats(procRoot, 2'u64 * GiB, 2'u64 * GiB)
+      writeArcstats(procRoot, 2'u64 * GiB, 2'u64 * GiB, 2'u64 * GiB)
       check session.pollFor(50).queued
-      writeArcstats(procRoot, 8'u64 * GiB, 2'u64 * GiB)
+      # 6 GiB above c_min, but only 512 MiB of it evictable: still held.
+      writeArcstats(procRoot, 8'u64 * GiB, 2'u64 * GiB, 512'u64 * MiB)
+      check session.pollFor(50).queued
+      writeArcstats(procRoot, 8'u64 * GiB, 2'u64 * GiB, 7'u64 * GiB)
       var granted = session.pollFor(50)
       check granted.lease.active and not granted.queued
       let sample = client.pressure()["last_sample"]
@@ -414,6 +427,67 @@ when defined(linux):
       check sample["available_bytes"].getBiggestInt == int64(9'u64 * GiB)
       granted.lease.release()
       removeDir(procRoot / "spl")
+
+    test "a request that can never fit host memory is refused when offered":
+      # Request plus floor above the host's total memory: no amount of
+      # freed memory admits it, so it is refused like a request larger than
+      # the budget, not left to wait. Fails when it is queued.
+      writeMeminfo(procRoot, 64'u64 * GiB, 60'u64 * GiB)
+      let refused = session.offer(55, 63'u64 * GiB)
+      check not refused.queued and not refused.lease.active
+      check refused.diagnostic.message.startsWith(
+        "lease request exceeds host memory")
+      check "floor" in refused.diagnostic.message
+      # One that fits total memory with its floor still waits normally.
+      var fits = session.offer(56, 62'u64 * GiB)
+      check fits.queued
+      writeMeminfo(procRoot, 64'u64 * GiB, 64'u64 * GiB)
+      var granted = session.pollFor(56)
+      check granted.lease.active and not granted.queued
+      granted.lease.release()
+      writeMeminfo(procRoot, 64'u64 * GiB, 20'u64 * GiB)
+
+    test "a held heavy request at the head of the order keeps its memory from lighter requests":
+      # 9 GiB available, floor 2 GiB: an 8 GiB request waits. It is the
+      # head of the order, so its request plus the floor is set aside from
+      # each pass's sample, and the lighter requests (256 MiB, below the
+      # memory-heavy threshold) arriving behind it are judged against what
+      # is left, nothing, and wait too. When 2 GiB
+      # more frees up, it is granted, and then they are.
+      # Fails when lighter requests are granted past it (they would keep
+      # taking the memory it waits for, and it would never be granted).
+      writeMeminfo(procRoot, 64'u64 * GiB, 9'u64 * GiB)
+      check runCli("config", "set", "memory.warning", "99",
+        "--file", file).code == 0
+      let heavy = session.offer(70, 8'u64 * GiB)
+      check heavy.queued
+      var lights: seq[uint64] = @[]
+      for i in 0 ..< 5:
+        let id = 71'u64 + uint64(i)
+        let light = session.offer(id, 256'u64 * MiB)
+        check light.queued
+        check light.diagnostic.message == "waiting on host memory"
+        check "set aside" in light.diagnostic.detail
+        lights.add(id)
+        # Had it been granted, its tree would now hold that memory.
+        check session.pollFor(70).queued
+      writeMeminfo(procRoot, 64'u64 * GiB, 11'u64 * GiB)
+      # Each GrantNext delivers at most one grant: collect them all.
+      var decided: Table[uint64, OfferedLease]
+      for _ in 0 ..< 40:
+        for decision in session.pollNextGrant():
+          decided[decision.clientCandidateId] = decision
+        if decided.len == 1 + lights.len: break
+      var leases: seq[RunQuotaLease] = @[]
+      for id in @[70'u64] & lights:
+        check decided.hasKey(id)
+        if decided.hasKey(id):
+          var decision = decided[id]
+          check decision.lease.active and not decision.queued
+          leases.add(decision.lease)
+      for lease in leases.mitems:
+        lease.release()
+      writeMeminfo(procRoot, 64'u64 * GiB, 20'u64 * GiB)
 
     test "an unreadable meminfo is an unavailable signal, not zero free":
       # Fails when a sample that could not be taken holds every heavy

@@ -49,15 +49,16 @@ proc sample(total, available: uint64; arc = 0'u64): HostAvailableMemorySample =
 
 suite "the [memory] table of the host file":
   test "absent, every key is the spec's default":
-    # Fails when a default moves away from the spec's 2 GiB / 70 / 85.
+    # Fails when a default moves away from the spec's 2 GiB / 90 / 95
+    # (revised 2026-11-28 from 70 / 85).
     let host = parseHostConfig("schema = \"runquota.host-config.v1\"\n",
       "host.toml")
     check host.memoryFloorBytes.isNone
     check host.memoryWarningPct.isNone
     check host.memoryCriticalPct.isNone
     check DefaultMemoryFloorBytes == 2'u64 * GiB
-    check DefaultMemoryWarningPct == 70.0
-    check DefaultMemoryCriticalPct == 85.0
+    check DefaultMemoryWarningPct == 90.0
+    check DefaultMemoryCriticalPct == 95.0
 
   test "the three keys are read":
     # Fails when the reader does not know the table or one of its keys.
@@ -93,10 +94,13 @@ suite "the [memory] table of the host file":
     # them before an absent one takes its default.
     check "memory warning (80.0) is above critical (75.0)" in
       refusal("[memory]\nwarning = \"80\"\ncritical = \"75\"\n")
-    check "memory warning (86.0) is above critical (85.0)" in
-      refusal("[memory]\nwarning = \"86\"\n")
-    check "memory warning (70.0) is above critical (69.0)" in
-      refusal("[memory]\ncritical = \"69\"\n")
+    check "memory warning (96.0) is above critical (95.0)" in
+      refusal("[memory]\nwarning = \"96\"\n")
+    check "memory warning (90.0) is above critical (89.0)" in
+      refusal("[memory]\ncritical = \"89\"\n")
+    # The refusal says how to get there: `config set` writes one key at a
+    # time, so raising warning past critical takes critical first.
+    check "raise critical first" in refusal("[memory]\nwarning = \"96\"\n")
     let equal = parseHostConfig("[memory]\nwarning = \"80\"\n" &
       "critical = \"80\"\n", "host.toml")
     check equal.memoryWarningPct == some(80.0)
@@ -194,6 +198,17 @@ suite "judgeMemoryFit: one sample, two rules":
     check arc.allowed
     check "ZFS ARC above c_min 3.00 GiB" in arc.detail
 
+suite "which procfs root the daemon samples":
+  test "RUNQUOTA_PROC_ROOT is honoured only by a private-scope daemon":
+    # The host-wide daemon's admission must never be steered by a variable
+    # in whatever environment started it. Fails when a host-scope daemon
+    # takes the variable.
+    check memorySampleProcRoot(privateScope = true, envRoot = "/tmp/p") ==
+      "/tmp/p"
+    check memorySampleProcRoot(privateScope = false, envRoot = "/tmp/p") ==
+      "/proc"
+    check memorySampleProcRoot(privateScope = true, envRoot = "") == "/proc"
+
 when defined(linux):
   suite "sampleLinuxAvailableMemory over a procfs tree":
     proc procTree(name: string): string =
@@ -207,16 +222,25 @@ when defined(linux):
         "MemAvailable:   " & $availableKib & " kB\n" &
         "Buffers:           1234 kB\n")
 
-    proc arcstats(root: string; size, cMin: uint64) =
+    proc arcstats(root: string; size, cMin: uint64;
+                  evictable: openArray[uint64] = [];
+                  evictableFields = ["mru_evictable_data",
+                    "mru_evictable_metadata", "mfu_evictable_data",
+                    "mfu_evictable_metadata"]) =
+      ## `evictable` gives the four evictable buffer figures in the order of
+      ## `evictableFields`; a field left out is not written at all.
       createDir(root / "spl" / "kstat" / "zfs")
-      writeFile(root / "spl" / "kstat" / "zfs" / "arcstats",
-        "13 1 0x01 123 33456 1234567890 9876543210\n" &
+      var text = "13 1 0x01 123 33456 1234567890 9876543210\n" &
         "name                            type data\n" &
         "hits                            4    123456\n" &
         "c                               4    " & $(size + 1) & "\n" &
         "c_min                           4    " & $cMin & "\n" &
         "c_max                           4    " & $(size * 2) & "\n" &
-        "size                            4    " & $size & "\n")
+        "size                            4    " & $size & "\n" &
+        "mru_size                        4    " & $(size div 2) & "\n"
+      for i, value in evictable:
+        text.add(alignLeft(evictableFields[i], 32) & "4    " & $value & "\n")
+      writeFile(root / "spl" / "kstat" / "zfs" / "arcstats", text)
 
     test "MemTotal and MemAvailable, in bytes":
       # Fails when the kB figures are not scaled, or a field is misread.
@@ -231,22 +255,53 @@ when defined(linux):
       check s.reclaimableCacheBytes == 0'u64
       check s.availableBytes == 3'u64 * GiB
 
-    test "with arcstats, the ARC above c_min is added":
-      # Fails when arcstats is not read, or c_min is not subtracted.
+    test "with arcstats, the ARC's evictable buffers up to size - c_min are added":
+      # The ARC gives back what it can evict, never below c_min: the smaller
+      # of size - c_min and the four evictable buffer figures. Fails when
+      # arcstats is not read, c_min is not subtracted, or the whole
+      # size - c_min is credited regardless of what is evictable.
       let root = procTree("zfs")
       defer: removeDir(root)
       meminfo(root, 16'u64 * 1024 * 1024, 2'u64 * 1024 * 1024)
-      arcstats(root, 4'u64 * GiB, 1'u64 * GiB)
-      let s = sampleLinuxAvailableMemory(root)
+      # Evictable 4 x 128 MiB = 512 MiB, below size - c_min = 3 GiB.
+      arcstats(root, 4'u64 * GiB, 1'u64 * GiB,
+        [128'u64 * MiB, 128'u64 * MiB, 128'u64 * MiB, 128'u64 * MiB])
+      var s = sampleLinuxAvailableMemory(root)
+      check s.ok
+      check s.reclaimableCacheBytes == 512'u64 * MiB
+      check s.availableBytes == 2'u64 * GiB + 512'u64 * MiB
+      # Evictable 4 x 1 GiB = 4 GiB, above size - c_min: capped at 3 GiB.
+      arcstats(root, 4'u64 * GiB, 1'u64 * GiB,
+        [1'u64 * GiB, 1'u64 * GiB, 1'u64 * GiB, 1'u64 * GiB])
+      s = sampleLinuxAvailableMemory(root)
       check s.ok
       check s.reclaimableCacheBytes == 3'u64 * GiB
       check s.availableBytes == 5'u64 * GiB
+
+    test "a missing evictable field counts as no credit, not as unavailable":
+      # An OpenZFS that does not print a figure gives no credit for it: the
+      # sample still stands on MemAvailable and the figures it does print.
+      # Fails when a missing field makes the sample unavailable, or is
+      # credited.
+      let root = procTree("zfs-old")
+      defer: removeDir(root)
+      meminfo(root, 16'u64 * 1024 * 1024, 2'u64 * 1024 * 1024)
+      arcstats(root, 4'u64 * GiB, 1'u64 * GiB)
+      var s = sampleLinuxAvailableMemory(root)
+      check s.ok
+      check s.reclaimableCacheBytes == 0'u64
+      check s.availableBytes == 2'u64 * GiB
+      arcstats(root, 4'u64 * GiB, 1'u64 * GiB, [256'u64 * MiB, 64'u64 * MiB])
+      s = sampleLinuxAvailableMemory(root)
+      check s.ok
+      check s.reclaimableCacheBytes == 320'u64 * MiB
 
     test "an ARC below c_min adds nothing":
       let root = procTree("zfs-small")
       defer: removeDir(root)
       meminfo(root, 16'u64 * 1024 * 1024, 2'u64 * 1024 * 1024)
-      arcstats(root, 1'u64 * GiB, 2'u64 * GiB)
+      arcstats(root, 1'u64 * GiB, 2'u64 * GiB,
+        [1'u64 * GiB, 1'u64 * GiB, 1'u64 * GiB, 1'u64 * GiB])
       let s = sampleLinuxAvailableMemory(root)
       check s.ok
       check s.reclaimableCacheBytes == 0'u64
@@ -280,3 +335,55 @@ when defined(linux):
       check s.ok
       check s.totalBytes > 0'u64
       check s.availableBytes <= s.totalBytes + s.reclaimableCacheBytes
+
+when defined(macosx):
+  import std/osproc
+  import runquota_host_macos
+
+  suite "sampleMacosAvailableMemory against vm_stat":
+    test "free + speculative + file-backed + purgeable pages, times the kernel page size":
+      # vm_stat prints the same host_statistics64 counters
+      # (`Pages free`, `Pages speculative`, `File-backed pages`,
+      # `Pages purgeable`) and the page size it counts them in. The two
+      # readings are taken a moment apart, so they are compared within a
+      # margin; the formula is what is checked. Fails when inactive pages
+      # are counted, purgeable pages are counted twice, or the page size is
+      # not the kernel's.
+      let before = sampleMacosAvailableMemory()
+      let (output, code) = execCmdEx("/usr/bin/vm_stat")
+      let after = sampleMacosAvailableMemory()
+      check code == 0
+      var pageSize = 0'u64
+      var free, speculative, fileBacked, purgeable, inactive = 0'u64
+      for line in output.splitLines():
+        if "page size of " in line:
+          let tail = line.split("page size of ")[1]
+          pageSize = parseBiggestUInt(tail.splitWhitespace()[0]).uint64
+        let colon = line.find(':')
+        if colon < 0: continue
+        let key = line[0 ..< colon].strip()
+        let value = line[colon + 1 .. ^1].strip().strip(chars = {'.'})
+        var n = 0'u64
+        try: n = parseBiggestUInt(value).uint64
+        except ValueError: continue
+        case key
+        of "Pages free": free = n
+        of "Pages speculative": speculative = n
+        of "File-backed pages": fileBacked = n
+        of "Pages purgeable": purgeable = n
+        of "Pages inactive": inactive = n
+        else: discard
+      let expected = (free + speculative + fileBacked + purgeable) * pageSize
+      echo "vm_stat: page size ", pageSize, ", free ", free, ", speculative ",
+        speculative, ", file-backed ", fileBacked, ", purgeable ", purgeable,
+        ", inactive ", inactive, " -> expected ", expected,
+        " bytes; sampler before ", before.availableBytes, ", after ",
+        after.availableBytes, ", total ", before.totalBytes
+      check before.ok and after.ok
+      check before.source == "macos-host-statistics"
+      check pageSize > 0'u64
+      let low = min(before.availableBytes, after.availableBytes)
+      let high = max(before.availableBytes, after.availableBytes)
+      let margin = max(256'u64 * MiB, expected div 20)
+      check expected + margin >= low
+      check expected <= high + margin

@@ -888,6 +888,28 @@ proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
     selfReportsReaped: 0'u64,
     lostLeasesReaped: 0'u64
   )
+  # THE HOST MEMORY THE FIT RULE READS: the procfs root (a test's only in
+  # a private-scope daemon), and the total, read once.
+  block:
+    # A daemon on any endpoint but the canonical host-wide one (a named
+    # `--socket`, a private-scope invocation) is not the host's authority;
+    # only the host-wide daemon is barred from `RUNQUOTA_PROC_ROOT`.
+    var privateScope = false
+    when defined(posix):
+      privateScope = effectiveConfig.endpoint.path !=
+        hostWideEndpointDir / endpointSocketName
+      try:
+        if rendezvousPolicy().scope == rendezvousPrivate:
+          privateScope = true
+      except CatchableError:
+        discard
+    result.memoryProcRoot = memorySampleProcRoot(privateScope,
+      getEnv("RUNQUOTA_PROC_ROOT", ""))
+    when defined(linux) or defined(macosx):
+      if effectiveConfig.pressureSource == pressureSourceHost:
+        let first = sampleHostMemory(result.memoryProcRoot)
+        if first.ok:
+          result.hostMemoryTotalBytes = first.totalBytes
   for row in loadLearnedEstimates(effectiveConfig.estimateDbPath):
     # A cleared declaration is no declaration: a reset deletes its row, and
     # one written as zeros by an earlier build is not loaded, so it neither
@@ -1533,6 +1555,19 @@ proc withinReservation(daemon: RunQuotaDaemon; className: string;
     return false
   true
 
+proc hostFitRuleApplies(daemon: RunQuotaDaemon): bool =
+  ## The memory-heavy grant rule (`memory_fit`) is in force: the host
+  ## pressure source on Linux or macOS (reprobuild-pm
+  ## `spec/Build-Engine-And-Scheduler.md` § "Memory pressure feedback", the
+  ## 2026-11-28 amendment). Windows keeps its `GlobalMemoryStatusEx` load
+  ## sampler without the rule; the deterministic-file and unavailable
+  ## sources apply no fit rule.
+  when defined(linux) or defined(macosx):
+    daemon.config.pressureSource == pressureSourceHost
+  else:
+    false
+
+
 proc possible(daemon: RunQuotaDaemon; resources: ResourceVector;
     owner: string; reason: var string; className = ""): bool =
   ## Can this request EVER fit the budget in force -- as opposed to fitting
@@ -1583,6 +1618,20 @@ proc possible(daemon: RunQuotaDaemon; resources: ResourceVector;
     reason = "lease request exceeds machine memory budget: " & machine.id &
         " (requested " & humanBytes(resources.memory.value) & ", budget " &
         humanBytes(machine.memoryBytes.value) & ")"
+    return false
+  if daemon.hostFitRuleApplies() and machine.id == DefaultMachineId and
+      daemon.hostMemoryTotalBytes > 0'u64 and
+      resources.memory.value >= daemon.config.memoryPressureHeavyBytes.value and
+      (resources.memory.value > daemon.hostMemoryTotalBytes or
+       daemon.config.memoryFloorBytes >
+         daemon.hostMemoryTotalBytes - resources.memory.value):
+    # THE FIT RULE CAN NEVER ADMIT IT: the request plus the floor is more
+    # than the host has, however much of it frees up. Refused like a
+    # request larger than the budget, rather than left to wait forever.
+    reason = "lease request exceeds host memory with its floor: " &
+        machine.id & " (requested " & humanBytes(resources.memory.value) &
+        " + floor " & humanBytes(daemon.config.memoryFloorBytes) &
+        ", host memory " & humanBytes(daemon.hostMemoryTotalBytes) & ")"
     return false
   if machine.id == DefaultMachineId and daemon.config.reservations.len > 0:
     # OTHER CLASSES' RESERVATIONS that this request can never use: their
@@ -1768,29 +1817,6 @@ proc configuredPressureSample(daemon: var RunQuotaDaemon): HostMemoryPressureSam
       unavailablePressureSample("deterministic-file",
           daemon.config.pressureRequired, "unknown level: " & raw)
 
-proc hostFitRuleApplies(daemon: RunQuotaDaemon): bool =
-  ## The memory-heavy grant rule (`memory_fit`) is in force: the host
-  ## pressure source on Linux or macOS (reprobuild-pm
-  ## `spec/Build-Engine-And-Scheduler.md` § "Memory pressure feedback", the
-  ## 2026-11-28 amendment). Windows keeps its `GlobalMemoryStatusEx` load
-  ## sampler without the rule; the deterministic-file and unavailable
-  ## sources apply no fit rule.
-  when defined(linux) or defined(macosx):
-    daemon.config.pressureSource == pressureSourceHost
-  else:
-    false
-
-proc sampleHostMemory(): HostAvailableMemorySample =
-  ## One reading of the host's available memory: one read of
-  ## `/proc/meminfo` (and of `arcstats` on a ZFS host) on Linux, one
-  ## `host_statistics64` call on macOS. No process is started.
-  when defined(linux):
-    sampleLinuxAvailableMemory()
-  elif defined(macosx):
-    sampleMacosAvailableMemory()
-  else:
-    unavailableMemorySample("host", "no host memory backend on this platform")
-
 proc passMemorySample(daemon: var RunQuotaDaemon): HostAvailableMemorySample =
   ## The sample a memory-heavy grant decision is judged by. Within an
   ## admission pass it is taken once, by the first decision that needs it,
@@ -1799,10 +1825,11 @@ proc passMemorySample(daemon: var RunQuotaDaemon): HostAvailableMemorySample =
   ## between decisions.
   if daemon.memoryPass.active and daemon.memoryPass.sampled:
     return daemon.memoryPass.sample
-  result = sampleHostMemory()
+  result = sampleHostMemory(daemon.memoryProcRoot)
   inc daemon.memorySamples
   daemon.lastMemorySample = result
   daemon.lastMemorySampleMillis = max(1'i64, monoMillis())
+  daemon.lastMemorySampleUnixMillis = int64(epochTime() * 1000.0)
   if daemon.memoryPass.active:
     daemon.memoryPass.sampled = true
     daemon.memoryPass.sample = result
@@ -1832,7 +1859,7 @@ proc configuredPressureAvailable(daemon: var RunQuotaDaemon): bool =
     raw in ["low", "normal", "ok", "warning", "warn", "critical", "crit"]
 
 proc hostMemoryAllows(daemon: var RunQuotaDaemon; leaseId: uint64;
-                      resources: ResourceVector): bool =
+                      resources: ResourceVector; starvedOrHead: bool): bool =
   ## THE MEMORY-HEAVY GRANT RULE, asked only of a request the ledger would
   ## grant now (`tryPromoteQueued` calls it after `fitsNow` or a reclaim
   ## width, never before): that is the grant decision the spec charges one
@@ -1840,9 +1867,28 @@ proc hostMemoryAllows(daemon: var RunQuotaDaemon; leaseId: uint64;
   ## many passes it waits through. A request held here is recorded in the
   ## pass (`memoryPass.held`), so its waiting diagnostic is this decision's
   ## and costs no second read.
-  if not daemon.hostFitRuleApplies() or
-      resources.memory.value < daemon.config.memoryPressureHeavyBytes.value:
+  ##
+  ## STARVATION. A held memory-heavy request that is starved or the head of
+  ## the order (`starvedOrHead`) has its request plus the floor set aside
+  ## from the pass's sample, and every later grant in the pass is judged
+  ## against what is left -- a request below the threshold too, which then
+  ## reads the sample already taken. Otherwise lighter requests could keep
+  ## taking the memory it waits for, and it would never be granted.
+  if not daemon.hostFitRuleApplies():
     return true
+  if resources.memory.value < daemon.config.memoryPressureHeavyBytes.value:
+    # A light request reads nothing, unless memory is set aside in this pass
+    # (and then the sample is already read).
+    if daemon.memoryPass.setAsideBytes == 0'u64:
+      return true
+    let light = judgeLightFit(daemon.memoryPass.sample,
+      resources.memory.value, daemon.memoryPass.grantedBytes,
+      daemon.memoryPass.setAsideBytes)
+    if light.allowed:
+      return true
+    daemon.memoryPass.held[leaseId] = diagnostic(diagDenied,
+      "waiting on host memory", light.detail)
+    return false
   let memory = daemon.passMemorySample()
   if not memory.ok:
     # The figures could not be read: an unavailable signal, judged as every
@@ -1858,11 +1904,21 @@ proc hostMemoryAllows(daemon: var RunQuotaDaemon; leaseId: uint64;
     return true
   let verdict = judgeMemoryFit(memory, resources.memory.value,
     daemon.memoryPass.grantedBytes, daemon.config.memoryFloorBytes,
-    daemon.config.memoryWarningPct, daemon.config.memoryCriticalPct)
+    daemon.config.memoryWarningPct, daemon.config.memoryCriticalPct,
+    daemon.memoryPass.setAsideBytes)
   if verdict.allowed:
     return true
   daemon.memoryPass.held[leaseId] = diagnostic(diagDenied,
     "waiting on host memory", verdict.detail)
+  if starvedOrHead and daemon.memoryPass.active and
+      leaseId notin daemon.memoryPass.setAsideFor:
+    daemon.memoryPass.setAsideFor.incl(leaseId)
+    let need = resources.memory.value +
+      min(daemon.config.memoryFloorBytes,
+        high(uint64) - resources.memory.value)
+    let total = daemon.memoryPass.setAsideBytes
+    daemon.memoryPass.setAsideBytes =
+      if total > high(uint64) - need: high(uint64) else: total + need
   false
 
 proc pressureAllows(daemon: var RunQuotaDaemon; resources: ResourceVector;
@@ -2029,6 +2085,11 @@ proc waitingDiagnostic(daemon: var RunQuotaDaemon;
   if daemon.memoryPass.held.hasKey(lease.id.value):
     # Held by the memory-heavy grant rule in this pass: its figures.
     return daemon.memoryPass.held[lease.id.value]
+  if daemon.memoryPass.active and lease.id.value notin daemon.memoryPass.reached and
+      lease.queueDiagnostic.message.startsWith("waiting on host memory"):
+    # Not reached by this pass (its decision limit): the last pass that
+    # judged it held it on host memory, and nothing since says otherwise.
+    return lease.queueDiagnostic
   diagnostic(diagDenied, "waiting for resource budget", "candidate does not fit current CPU, memory, IO, or pool budget")
 
 proc stateName(state: LeaseLifecycleState): string =
@@ -2295,7 +2356,8 @@ proc capacityCopy(daemon: RunQuotaDaemon): CapacityCopy =
       level: (case level
         of pressureWarning: 1
         of pressureCritical: 2
-        else: 0))
+        else: 0),
+      sampleUnixMillis: daemon.lastMemorySampleUnixMillis)
 
 proc capacitySnapshot(copy: CapacityCopy): CapacitySnapshot =
   ## The capacity figures, with the ambient sampler's latest reading (taken
@@ -5295,8 +5357,12 @@ proc tryPromoteQueued(daemon: var RunQuotaDaemon; maxDecisions: uint32 = high(
   # ONE HOST MEMORY SAMPLE PER PASS, AT MOST: the first memory-heavy
   # request the ledger would grant takes it (`hostMemoryAllows`), the rest
   # of the pass reuses it, and each grant is taken off it.
+  doAssert not daemon.memoryPass.active,
+    "tryPromoteQueued re-entered: one admission pass at a time"
   daemon.memoryPass = HostMemoryPass(active: true)
   defer: daemon.memoryPass.active = false
+  # The head of the order: the first request this pass's plans yield.
+  var headSeen = false
   # Before deciding what fits, stop counting what is no longer there.
   discard daemon.reapLostLeases()
   daemon.enforceBenchmarkBounds()
@@ -5375,6 +5441,9 @@ proc tryPromoteQueued(daemon: var RunQuotaDaemon; maxDecisions: uint32 = high(
     var reservedPlan = planAdmission(reservedPending, daemon.ownerLoads(),
       policy)
     while promoted < maxDecisions and reservedPlan.next(candidate):
+      let isHead = not headSeen
+      headSeen = true
+      daemon.memoryPass.reached.incl(candidate.id)
       let lease = daemon.leases[candidate.id]
       var pressureDiagnostic: Diagnostic
       if not daemon.benchmarkGateAllows(lease) or
@@ -5387,7 +5456,8 @@ proc tryPromoteQueued(daemon: var RunQuotaDaemon; maxDecisions: uint32 = high(
         continue
       if daemon.fitsNow(minimum, ownerKeyOf(lease.peer),
           className = lease.className):
-        if not daemon.hostMemoryAllows(candidate.id, lease.resources):
+        if not daemon.hostMemoryAllows(candidate.id, lease.resources,
+            candidate.starved or isHead):
           # Not held for, like any memory pressure: no grant frees host
           # memory used outside RunQuota.
           continue
@@ -5424,6 +5494,9 @@ proc tryPromoteQueued(daemon: var RunQuotaDaemon; maxDecisions: uint32 = high(
   # free capacity changed what runs.
   var reclaim: ReclaimView
   while promoted < maxDecisions and plan.next(candidate):
+    let isHead = not headSeen
+    headSeen = true
+    daemon.memoryPass.reached.incl(candidate.id)
     var lease = daemon.leases[candidate.id]
     var pressureDiagnostic: Diagnostic
     if not daemon.benchmarkGateAllows(lease) or
@@ -5441,7 +5514,8 @@ proc tryPromoteQueued(daemon: var RunQuotaDaemon; maxDecisions: uint32 = high(
     let reclaimable =
       if fitsLedger: 0'u32 else: daemon.reclaimWidth(reclaim, lease, now)
     if (fitsLedger or reclaimable > 0'u32) and
-        not daemon.hostMemoryAllows(candidate.id, lease.resources):
+        not daemon.hostMemoryAllows(candidate.id, lease.resources,
+          candidate.starved or isHead):
       # THE LEDGER WOULD GRANT IT, HOST MEMORY DOES NOT. Not held for, as
       # memory pressure never is: capacity freeing up does not free host
       # memory used outside RunQuota.

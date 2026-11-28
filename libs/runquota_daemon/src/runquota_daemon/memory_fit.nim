@@ -17,6 +17,12 @@
 import std/strutils
 
 import runquota_core
+when defined(linux):
+  import runquota_host_linux
+elif defined(macosx):
+  import runquota_host_macos
+else:
+  import runquota_host
 
 type
   MemoryFitVerdict* = object
@@ -78,9 +84,36 @@ proc availableText(sample: HostAvailableMemorySample): string =
   else:
     result = sample.source
 
+proc memorySampleProcRoot*(privateScope: bool; envRoot: string): string =
+  ## The procfs root the daemon samples host memory from: `/proc`, unless
+  ## the daemon is NOT the host-wide one (`privateScope`: it serves an
+  ## endpoint other than the canonical host rendezvous, or runs with the
+  ## private endpoint scope) and `RUNQUOTA_PROC_ROOT` names another. The
+  ## host-wide daemon never takes the variable: its admission decides for
+  ## every user on the host, and must not be steered by whatever environment
+  ## happened to start it. Tests run daemons on endpoints of their own.
+  if privateScope and envRoot.len > 0: envRoot else: "/proc"
+
+proc sampleHostMemory*(procRoot: string): HostAvailableMemorySample =
+  ## One reading of the host's available memory: one read of
+  ## `<procRoot>/meminfo` (and of `arcstats` on a ZFS host) on Linux, one
+  ## `host_statistics64` call on macOS. No process is started.
+  when defined(linux):
+    sampleLinuxAvailableMemory(procRoot)
+  elif defined(macosx):
+    discard procRoot
+    sampleMacosAvailableMemory()
+  else:
+    discard procRoot
+    unavailableMemorySample("host", "no host memory backend on this platform")
+
+proc saturatingSub(a, b: uint64): uint64 =
+  if a > b: a - b else: 0'u64
+
 proc judgeMemoryFit*(sample: HostAvailableMemorySample;
                      requestBytes, grantedInPassBytes, floorBytes: uint64;
-                     warningPct, criticalPct: float64): MemoryFitVerdict =
+                     warningPct, criticalPct: float64;
+                     setAsideBytes = 0'u64): MemoryFitVerdict =
   ## Both rules, from one sample. `grantedInPassBytes` is the memory of the
   ## leases this admission pass has already granted after (or with) the same
   ## sample: their trees have not started, so the sample still counts their
@@ -89,9 +122,14 @@ proc judgeMemoryFit*(sample: HostAvailableMemorySample;
   ## A sample that could not be taken (`not sample.ok`) is not judged here:
   ## the daemon treats it as an unavailable pressure signal, as it always
   ## has (`pressureRequired` decides).
+  ##
+  ## `setAsideBytes` is memory set aside in this pass for a held
+  ## memory-heavy request ahead of this one (starved, or the head of the
+  ## order): it is taken off too.
   doAssert sample.ok
   let granted = min(sample.availableBytes, grantedInPassBytes)
-  result.availableBytes = sample.availableBytes - granted
+  let setAside = min(sample.availableBytes - granted, setAsideBytes)
+  result.availableBytes = sample.availableBytes - granted - setAside
   let needed = saturatingAdd(requestBytes, floorBytes)
   result.fits = result.availableBytes >= needed
   result.level = memoryLevel(sample.totalBytes, result.availableBytes,
@@ -107,8 +145,34 @@ proc judgeMemoryFit*(sample: HostAvailableMemorySample;
     "available " & gib(result.availableBytes) & " (" & availableText(sample) &
     (if granted > 0'u64: ", less " & gib(granted) & " granted earlier in " &
       "this admission pass" else: "") &
+    (if setAside > 0'u64: ", less " & gib(setAside) & " set aside for a " &
+      "held memory-heavy request ahead of it" else: "") &
     "), request " & gib(requestBytes) & ", floor " & gib(floorBytes) &
     "; " & pctText(result.usedPct) & " of " & gib(sample.totalBytes) &
     " in use, level " & levelName(result.level) & " (warning from " &
     pctText(warningPct) & ", critical above " & pctText(criticalPct) &
     "); source " & sample.source
+
+proc judgeLightFit*(sample: HostAvailableMemorySample;
+                    requestBytes, grantedInPassBytes, setAsideBytes: uint64):
+    MemoryFitVerdict =
+  ## A request BELOW the memory-heavy threshold, in a pass where memory has
+  ## been set aside for a held memory-heavy request ahead of it: it must fit
+  ## what is left of the pass's sample after the pass's grants and that
+  ## reservation (the reservation already holds the floor, so none is added
+  ## here, and the levels are the heavy rule's alone). Without this, lighter
+  ## requests would keep taking the memory the held request waits for.
+  doAssert sample.ok
+  let left = saturatingSub(saturatingSub(sample.availableBytes,
+    grantedInPassBytes), setAsideBytes)
+  result.availableBytes = left
+  result.fits = left >= requestBytes
+  result.allowed = result.fits
+  result.level = pressureLow
+  result.detail =
+    (if result.fits: "" else: "does not fit: ") &
+    gib(left) & " left of available " & gib(sample.availableBytes) &
+    " after " & gib(grantedInPassBytes) & " granted in this admission pass " &
+    "and " & gib(setAsideBytes) & " set aside for a held memory-heavy " &
+    "request ahead of it, request " & gib(requestBytes) & "; source " &
+    sample.source

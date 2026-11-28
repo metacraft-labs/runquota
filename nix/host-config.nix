@@ -91,8 +91,8 @@ let
 
   # `DefaultMemoryWarningPct` / `DefaultMemoryCriticalPct` of the daemon,
   # filled in the same way before `warning` and `critical` are compared.
-  defaultMemoryWarning = "70";
-  defaultMemoryCritical = "85";
+  defaultMemoryWarning = "90";
+  defaultMemoryCritical = "95";
 
   nullable =
     type: description:
@@ -262,12 +262,12 @@ in
         '';
         warning = nullable percent ''
           `[memory] warning`: the share of memory in use, a percentage such
-          as `"70"` (the daemon's default), from which the host's level is
+          as `"90"` (the daemon's default), from which the host's level is
           warning and memory-heavy grants stop.
         '';
         critical = nullable percent ''
           `[memory] critical`: the share above which the level is critical
-          (the daemon's default is `"85"`). Not below `warning`.
+          (the daemon's default is `"95"`). Not below `warning`.
         '';
       };
 
