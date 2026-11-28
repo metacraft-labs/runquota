@@ -736,6 +736,53 @@ else:
       for fd in [ready[0], ready[1], go[0], go[1]]: discard posix.close(fd)
 
   suite "holder lines":
+    test "the watcher hears only a confirmed line after the claim":
+      # `confirmed` in the same read as the claim: it is in the reader's
+      # buffer, not on the descriptor, and must still be heard.
+      var channel: array[2, cint]
+      require pipe(channel) == 0
+      let both = "claim 1\tx.lock\nconfirmed\n"
+      require posix.write(channel[1], both.cstring, both.len) == both.len
+      var reader = LineReader(fd: channel[0], limit: 4096)
+      var line = ""
+      check reader.readLine(1000, line) == 1 and line == "claim 1\tx.lock"
+      var gate = HeldGate()
+      reader.hearConfirmed(gate)
+      check gate.confirmed
+      for fd in channel: discard posix.close(fd)
+      # Nothing yet: neither confirmed nor done; then the line comes.
+      require pipe(channel) == 0
+      reader = LineReader(fd: channel[0], limit: 4096)
+      gate = HeldGate()
+      reader.hearConfirmed(gate)
+      check not gate.confirmed and not gate.hookDone
+      let confirmed = "confirmed\n"
+      require posix.write(channel[1], confirmed.cstring, confirmed.len) ==
+        confirmed.len
+      sleep(20)
+      reader.hearConfirmed(gate)
+      check gate.confirmed
+      for fd in channel: discard posix.close(fd)
+      # Any other line ends the listening: a later `confirmed` is ignored.
+      require pipe(channel) == 0
+      reader = LineReader(fd: channel[0], limit: 4096)
+      gate = HeldGate()
+      let other = "unclaim\nconfirmed\n"
+      require posix.write(channel[1], other.cstring, other.len) == other.len
+      reader.hearConfirmed(gate)
+      check gate.hookDone and not gate.confirmed
+      reader.hearConfirmed(gate)
+      check not gate.confirmed
+      for fd in channel: discard posix.close(fd)
+      # The hook gone (end of file): done, never confirmed.
+      require pipe(channel) == 0
+      reader = LineReader(fd: channel[0], limit: 4096)
+      gate = HeldGate()
+      discard posix.close(channel[1])
+      reader.hearConfirmed(gate)
+      check gate.hookDone and not gate.confirmed
+      discard posix.close(channel[0])
+
     test "a release written right behind the claim is not lost":
       # A darwin watcher that decides at once (the worker already gone)
       # writes its release in the same instant as the claim: both lines

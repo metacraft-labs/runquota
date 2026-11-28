@@ -90,9 +90,10 @@
 ##   watcher saw the lock held (the killed holder then leaves a
 ##   supervisor-lost lease).
 ## * `a_late_holder_killed_after_it_confirmed_leaves_no_lease` -- the hook
-##   kills a late holder 400 ms after giving up on it
+##   kills a late holder 900 ms after giving up on it
 ##   (`RUNQUOTA_NIX_HOOK_TEST_KILL_DELAY_MILLIS`, test-only, clamped to
-##   5 s), after the holder confirmed and its watcher saw the lock held:
+##   5 s; the hook's warning that it applies it is asserted), after the
+##   holder confirmed and its watcher saw the lock held:
 ##   still no lease, because the watcher says `held` only once the hook has
 ##   written it `confirmed`, which a hook that gives up never does.
 ##   Mutation that fails it: a watcher that says `held` without
@@ -731,11 +732,18 @@ when defined(linux) or defined(macosx):
       check "postpone" in answers
       # The client is told that the test-only delay is set.
       var warned = false
+      var killWarned = false
       var late = 0
       for line in fixture.hook.transcript:
         if "RUNQUOTA_NIX_HOOK_TEST_CLAIM_DELAY_MILLIS" in line: warned = true
+        if "RUNQUOTA_NIX_HOOK_TEST_KILL_DELAY_MILLIS" in line:
+          killWarned = true
         if "confirmation late, postponed" in line: inc late
       check warned
+      # The kill delay is the point of the case that sets it: the hook
+      # says it applied it (a misspelt or ignored knob would otherwise
+      # leave a test of nothing).
+      check killWarned == (killDelay > 0)
       # Positive control: the hook did claim, more than once, and each time
       # gave up on a holder that was still there and killed it (a hook that
       # never claimed would pass every check below).
@@ -761,11 +769,13 @@ when defined(linux) or defined(macosx):
       lateClaims(3000, 14)
 
     test "a_late_holder_killed_after_it_confirmed_leaves_no_lease":
-      # The second review's case: the hook kills a late holder only 400 ms
-      # after giving up on it, by when the holder has confirmed (600 ms)
-      # and its watcher has long seen the lock held. The hook never told
-      # the watcher `confirmed`, so the lease was never marked.
-      lateClaims(600, 6, killDelay = 400)
+      # The second review's case: the hook kills a late holder 900 ms
+      # after giving up on it (250 ms), by when the holder has confirmed
+      # (600 ms; 550 ms of margin for a loaded host, while the try is
+      # still answered within `ReplyBoundMillis`) and its watcher has long
+      # seen the lock held. The hook never told the watcher `confirmed`, so the
+      # lease was never marked.
+      lateClaims(600, 6, killDelay = 900)
 
     when defined(linux):
       test "a_lease_is_marked_the_builds_only_once_its_lock_is_seen":
