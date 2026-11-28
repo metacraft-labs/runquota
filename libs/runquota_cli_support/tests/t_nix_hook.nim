@@ -575,6 +575,39 @@ else:
             clock += int64(millis))
         check pauses == @[100, 100, 100, 100]
 
+      test "the lease is the build's only from the first held probe":
+        # `held` (the lease holder then marks the lease starting and
+        # running) is said once, at the first probe that sees the lock held,
+        # never on an unknown or free one before it, nor again after it.
+        var script = @[-1, -1, 0, 1, 1, -1, 1, 0, 0, 0]
+        var probes = 0
+        var heldAt: seq[int] = @[]
+        var clock = 0'i64
+        discard probeUntilFree(
+          probe = proc (): int =
+            inc probes
+            result = script[0]
+            script.delete(0),
+          workerGone = proc (): int = 0,
+          warn = proc (message: string) = discard,
+          onHeld = proc () = heldAt.add(probes),
+          clock = proc (): int64 = clock,
+          pause = proc (millis: int) = clock += int64(millis))
+        check heldAt == @[4]
+        # A build whose lock is never seen held is never marked.
+        script = @[-1, 0, 0, 0]
+        heldAt = @[]
+        discard probeUntilFree(
+          probe = proc (): int =
+            result = script[0]
+            script.delete(0),
+          workerGone = proc (): int = 0,
+          warn = proc (message: string) = discard,
+          onHeld = proc () = heldAt.add(0),
+          clock = proc (): int64 = clock,
+          pause = proc (millis: int) = clock += int64(millis))
+        check heldAt.len == 0
+
       test "the release loop, scripted: its account and its warnings":
         var script = @[1, 0, 0, 0]
         var clock = 0'i64

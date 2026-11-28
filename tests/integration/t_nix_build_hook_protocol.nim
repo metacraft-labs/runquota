@@ -77,15 +77,23 @@
 ##   (`system/excpt.nim`, unless built `-d:nimLegacySigpipeHandler`); the
 ##   holder's own `signal(SIGPIPE, SIG_IGN)` keeps that true whatever the
 ##   build. Mutation that fails it: the holder setting SIGPIPE to SIG_DFL.
-## * `a_late_claim_confirmation_leaves_no_running_lease` -- holders that
-##   confirm a claim after `ClaimConfirmMillis` (600 ms, by the test-only
-##   hook variable `RUNQUOTA_NIX_HOOK_TEST_CLAIM_DELAY_MILLIS`, which only
-##   the daemon's environment can carry) have already marked their lease
-##   as the build's; the hook postpones the build and tells them to give
-##   the grant back (`unclaim`), so `leases --json` shows no lease
-##   starting, running or supervisor-lost. Mutation that fails it: a hook
-##   that kills a late holder instead, which leaves its lease to the
-##   supervisor-lost policy until the worker exits.
+## * `a_late_claim_confirmation_leaves_no_lease` and
+##   `a_very_late_claim_confirmation_leaves_no_lease` -- holders that
+##   confirm a claim 600 ms or 3 s late (the test-only hook variable
+##   `RUNQUOTA_NIX_HOOK_TEST_CLAIM_DELAY_MILLIS`, which only the daemon's
+##   environment can carry, clamped to 5 s; the hook warns the client
+##   while it is set) are killed by the hook and the build postponed; no
+##   lease is ever starting, running or supervisor-lost, and none is left
+##   once the hook stops. Mutation that fails them: a holder marking its
+##   lease as the build's before its watcher saw the lock held (the killed
+##   holder then leaves a supervisor-lost lease).
+## * `a_lease_is_marked_the_builds_only_once_its_lock_is_seen` (Linux) --
+##   while the worker cannot be looked at, a claimed lease stays granted;
+##   it becomes running once a probe sees the lock held.
+## * `a_stopped_runquotad_does_not_hold_up_a_claim` -- with the daemon
+##   stopped (SIGSTOP to the daemon this test started; resumed after), a
+##   granted holder still confirms its claim and the build is declined.
+##   Mutation that fails it: confirming after the daemon calls.
 ## * `a_hook_with_a_bad_test_knob_still_admits` -- a test-only bound that
 ##   is not a number is ignored by the hook, not passed on to holders that
 ##   would refuse it. Mutation that fails it: the hook passing it as is.
@@ -688,33 +696,131 @@ when defined(linux) or defined(macosx):
         setDumpable(true)
         check noHoldersLeft(fixture.rqSocket)
 
-    test "a_late_claim_confirmation_leaves_no_running_lease":
+    template lateClaims(delayMillis, tries: int) =
       var fixture: Fixture
       defer: fixture.stop()
       fixture.startDaemon(cpus = 2)
-      fixture.startHook(claimDelayMillis = 600)
+      fixture.startHook(claimDelayMillis = delayMillis)
       fixture.send(preamble("local?real=" & fixture.root / "store",
         cores = 2, maxJobs = 4))
       let (drv, lock) = fixture.writeDrv("l")
       discard fixture.takeLock(lock)
-      # Every holder confirms 600 ms after it has marked its lease as the
-      # build's, past `ClaimConfirmMillis`: every try is postponed.
+      # Every holder confirms `delayMillis` late, past `ClaimConfirmMillis`:
+      # every try is postponed, and the hook kills each late holder.
       var answers: seq[string] = @[]
-      for _ in 0 ..< 6:
+      for _ in 0 ..< tries:
         answers.add(fixture.ask(drv, willing = true))
         sleep(300)
       check "decline" notin answers
       check "postpone" in answers
-      # A holder the hook gave up on was told to give its grant back
-      # (`unclaim`), and did: no lease is left marked as a build's, held
-      # until the worker (this test) exits.
-      var left: seq[string] = @[]
-      for _ in 0 ..< 30:
-        left = fixture.claimedLeases()
-        if left.len == 0: break
-        sleep(100)
+      # The client is told that the test-only delay is set.
+      var warned = false
+      for line in fixture.hook.transcript:
+        if "RUNQUOTA_NIX_HOOK_TEST_CLAIM_DELAY_MILLIS" in line: warned = true
+      check warned
+      # No killed holder's lease was ever tied to the worker: none is
+      # starting, running or supervisor-lost, and once the hook has stopped
+      # asking, none is left at all.
+      check fixture.claimedLeases().len == 0
+      fixture.hook.process.inputStream.close()
+      discard fixture.hook.process.waitForExit(5000)
+      check fixture.grantedBecomes(0)
+      check fixture.queuedBecomesZero()
+      let left = fixture.claimedLeases()
       checkpoint("leases left: " & $left)
       check left.len == 0
+
+    test "a_late_claim_confirmation_leaves_no_lease":
+      lateClaims(600, 6)
+
+    test "a_very_late_claim_confirmation_leaves_no_lease":
+      # The review's case: holders 3 s late, 14 tries.
+      lateClaims(3000, 14)
+
+    when defined(linux):
+      test "a_lease_is_marked_the_builds_only_once_its_lock_is_seen":
+        # The worker (this test) cannot be looked at (not dumpable), so the
+        # watcher's probes cannot tell: the lease, claimed and confirmed,
+        # stays granted -- not tied to the worker -- until a probe sees the
+        # worker hold the build's lock.
+        var fixture: Fixture
+        defer:
+          setDumpable(true)
+          fixture.stop()
+        fixture.startDaemon(cpus = 2)
+        fixture.startHook()
+        fixture.send(preamble("local?real=" & fixture.root / "store",
+          cores = 2, maxJobs = 4))
+        let (drv, lock) = fixture.writeDrv("h")
+        setDumpable(false)
+        var answer = ""
+        for _ in 0 ..< 10:
+          answer = fixture.ask(drv, willing = true)
+          if answer != "postpone": break
+          sleep(200)
+        check answer == "decline"
+        sleep(500)
+        check fixture.granted() == 2000
+        check fixture.claimedLeases().len == 0
+        # The worker takes the lock and can be looked at again: the lease
+        # becomes the build's.
+        let fd = fixture.takeLock(lock)
+        setDumpable(true)
+        var marked: seq[string] = @[]
+        for _ in 0 ..< 30:
+          marked = fixture.claimedLeases()
+          if marked.len > 0: break
+          sleep(100)
+        check marked.len == 1 and marked[0].endsWith(" running")
+        fixture.dropLock(fd)
+        check fixture.grantedBecomes(0)
+
+    test "a_stopped_runquotad_does_not_hold_up_a_claim":
+      # A holder confirms its claim before it says anything to runquotad, so
+      # a daemon that does not answer (stopped here, SIGSTOP to the daemon
+      # this test started) cannot make the confirmation late and postpone
+      # the build.
+      var fixture: Fixture
+      var stopped = false
+      defer:
+        if stopped: discard kill(Pid(fixture.rqDaemon.processID), SIGCONT)
+        fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      fixture.startHook()
+      fixture.send(preamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      # A takes the budget; B's holder queues behind it.
+      let (a, lockOfA) = fixture.writeDrv("a")
+      let aFd = fixture.takeLock(lockOfA)
+      var answer = ""
+      for _ in 0 ..< 10:
+        answer = fixture.ask(a, willing = true)
+        if answer != "postpone": break
+        sleep(200)
+      check answer == "decline"
+      let (b, lockOfB) = fixture.writeDrv("b")
+      check fixture.ask(b, willing = true) == "postpone"
+      # A ends; B's holder is granted, and the hook reads that without
+      # claiming (the worker has no slot: willing = false).
+      fixture.dropLock(aFd)
+      var sawGrant = false
+      for _ in 0 ..< 20:
+        check fixture.ask(b, willing = false) == "postpone"
+        if fixture.granted() == 2000 and fixture.queued() == 0:
+          sawGrant = true
+          break
+        sleep(200)
+      require sawGrant
+      check fixture.ask(b, willing = false) == "postpone"
+      # The daemon stops answering; the claim must still be confirmed.
+      require kill(Pid(fixture.rqDaemon.processID), SIGSTOP) == 0
+      stopped = true
+      let bFd = fixture.takeLock(lockOfB)
+      check fixture.ask(b, willing = true) == "decline"
+      discard kill(Pid(fixture.rqDaemon.processID), SIGCONT)
+      stopped = false
+      fixture.dropLock(bFd)
+      check fixture.grantedBecomes(0)
 
     test "a_hook_with_a_bad_test_knob_still_admits":
       var fixture: Fixture
