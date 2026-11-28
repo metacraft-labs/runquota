@@ -225,6 +225,46 @@ else:
       check locks[0].major == 0 and locks[0].minor == 0x2c
       check locks[1].major == 0xfd and locks[1].minor == 1
 
+    when not defined(macosx):
+      test "a scan of /proc/locks that skips the lock is not its release":
+        # The kernel reads /proc/locks a page at a time and walks the lock
+        # list again for every page, so a lock held throughout can be
+        # missing from a scan while other locks come and go (measured on
+        # home-pc: 3225 of 60000 scans missed a held flock beside a process
+        # dropping and retaking 3200 locks). THE ONE FAKE HERE, JUSTIFIED: a
+        # reader that returns such a scan on demand, which a real host gives
+        # only under churn and by chance.
+        let dir = getTempDir() / "rqnixsk" & $getCurrentProcessId()
+        createDir(dir)
+        defer: removeDir(dir)
+        let path = dir / "out.lock"
+        writeFile(path, "")
+        var info: Stat
+        require stat(path.cstring, info) == 0
+        let d = uint64(info.st_dev)
+        let major = ((d shr 32) and 0xfffff000'u64) or ((d shr 8) and 0xfff'u64)
+        let minor = ((d shr 12) and 0xffffff00'u64) or (d and 0xff'u64)
+        let held = "1: FLOCK  ADVISORY  WRITE 4242 " & toHex(major, 2).toLowerAscii &
+          ":" & toHex(minor, 2).toLowerAscii & ":" & $info.st_ino & " 0 EOF\n"
+        let other = "2: POSIX  ADVISORY  WRITE 77 fd:01:12 0 EOF\n"
+        var scans = 0
+        let skipsOnce = proc (): string =
+          inc scans
+          if scans == 1: other else: other & held
+        check procLocksHeld(skipsOnce, [path], 4242)
+        check scans == 2
+        # A lock that is really gone is gone in every scan: free, after
+        # `ProcLocksScans` scans and no more.
+        scans = 0
+        let gone = proc (): string =
+          inc scans
+          other
+        check not procLocksHeld(gone, [path], 4242)
+        check scans == ProcLocksScans
+        # An unreadable /proc/locks is not a held lock either.
+        check not procLocksHeld(proc (): string =
+          raise newException(IOError, "no /proc"), [path], 4242)
+
     test "a real flock is seen while it is held and not after":
       let dir = getTempDir() / "rqnixlk" & $getCurrentProcessId()
       createDir(dir)

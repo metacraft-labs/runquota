@@ -88,10 +88,16 @@ when defined(linux) or defined(macosx):
       ## The hook's own bound is under a second (`RequesterLookupMillis +
       ## ImmediateGrantMillis + ClaimConfirmMillis` plus a process start);
       ## the margin is for a loaded host.
-    ReleaseBoundMillis = 600
+    ReleaseBoundMillis = 1000
       ## A lease outlives its build by `ReleaseMisses` probes `ProbeMillis`
-      ## apart plus up to one probe (~400 ms); the rest is the release
-      ## round trip and the status query that observes it.
+      ## apart plus up to one probe (~400 ms on a quiet host: 245-352 ms
+      ## measured); the rest is the release round trip and scheduling. On
+      ## a loaded host every probe's 100 ms sleep and its read of a long
+      ## `/proc/locks` stretch: beside 8 CPU-bound processes and 3200
+      ## churning locks it measured 641 and 821 ms (home-pc, 2026-11-28),
+      ## which a 600 ms bound failed. 1000 ms still fails a holder that is
+      ## late by several probe cycles (ten times `ReleaseMisses` measured
+      ## over 3 s).
     LockEx = cint(2)
     LockUn = cint(8)
 

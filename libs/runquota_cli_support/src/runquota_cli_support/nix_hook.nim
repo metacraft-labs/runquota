@@ -203,6 +203,9 @@ const
   ProbeMillis* = 100
     ## How often a holder looks at `/proc/locks` (a darwin watcher, at the
     ## worker's descriptors).
+  ProcLocksScans* = 4
+    ## How many scans of `/proc/locks` must all miss a lock before one
+    ## probe takes it for free (`procLocksHeld`).
   ReleaseMisses* = 3
     ## Consecutive free probes before a holder decides the build has ended.
     ## The lease therefore outlives its build by at most
@@ -600,6 +603,31 @@ when defined(posix):
           files.add((uint64(cast[uint32](info.st_dev)), uint64(info.st_ino)))
       fileLockProbe(pid, files)
 
+  proc procLocksHeld*(readLocks: proc (): string; paths: openArray[string];
+                      pid: int; scans = ProcLocksScans): bool =
+    ## Whether `pid` holds a lock on one of `paths` by `/proc/locks`, as
+    ## `readLocks` returns it, reading it up to `scans` times: once is not
+    ## enough. The kernel produces `/proc/locks` a page at a time and walks
+    ## the lock list again for each page (`seq_read`, `locks_start` in
+    ## `fs/locks.c`), so when locks ahead of ours are dropped between two
+    ## pages, ours moves back past the point already read and is missing
+    ## from that scan although it was held throughout. Measured on home-pc
+    ## (2026-11-28): beside a process dropping and retaking 3200 flocks,
+    ## 3225 of 60000 scans missed a held flock; beside per-lock churn, 8 of
+    ## 60000. A scan that FINDS the lock is always right, so the first one
+    ## that does answers; only `scans` misses in a row answer "free".
+    for _ in 0 ..< max(1, scans):
+      var text = ""
+      try:
+        text = readLocks()
+      except IOError, OSError:
+        continue
+      let locks = parseProcLocks(text)
+      for path in paths:
+        if locks.lockHeldBy(path, pid):
+          return true
+    false
+
   proc anyLockHeldBy*(paths: openArray[string]; pid: int): bool =
     ## Whether the process `pid` holds Nix's lock on one of `paths` (a
     ## `flock(2)` on the file now at that path). Never takes, tests or
@@ -608,16 +636,7 @@ when defined(posix):
     when defined(macosx):
       lockProbe(paths, pid) == 1
     else:
-      var text = ""
-      try:
-        text = readFile("/proc/locks")
-      except IOError:
-        return false
-      let locks = parseProcLocks(text)
-      for path in paths:
-        if locks.lockHeldBy(path, pid):
-          return true
-      false
+      procLocksHeld(proc (): string = readFile("/proc/locks"), paths, pid)
 
 # ---------------------------------------------------------------------------
 # The requester
