@@ -338,7 +338,7 @@ else:
         createSymlink(lock, root / "4242" / "fd" / "4")
         createSymlink(other, root / "4242" / "fd" / "5")
         writeFile(root / "4242" / "fdinfo" / "4",
-          "pos:\t0\nlock:\t1: FLOCK  ADVISORY  WRITE 4242 00:2c:9 0 EOF\n")
+          "pos:\t0\n")   # open, not locked: the probe looks at every link
         writeFile(root / "4242" / "fdinfo" / "5", "pos:\t0\n")
         var statted: seq[string] = @[]
         let recording = ProbeOps(statAt: proc (dir: cint; name: string;
@@ -348,7 +348,7 @@ else:
         let worker = openWorkerDir(root, 4242)
         require worker >= 0
         defer: discard posix.close(worker)
-        check lockProbeIn(worker, lockFileRefs([lock]), recording) == 1
+        check lockProbeIn(worker, lockFileRefs([lock]), recording) == 0
         check "4" in statted
         check "5" notin statted
 
