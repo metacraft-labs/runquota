@@ -608,10 +608,11 @@ when defined(posix):
       ## A lock file as `/proc/locks` names it: device and inode.
       major*, minor*, inode*: uint64
 
-    LockLines* = proc (visit: proc (line: string): bool): bool
-      ## One read of `/proc/locks`: calls `visit` with each line until it
-      ## answers true (found: the rest is not read), and answers false when
-      ## the file could not be read at all.
+    LockLines* = proc (needle: string; visit: proc (line: string): bool): bool
+      ## One read of `/proc/locks`: calls `visit` with each line that
+      ## contains `needle` (a reader may pass others too) until it answers
+      ## true (found: the rest is not read), and answers false when the
+      ## file could not be read at all.
 
   proc procLocksLineHolds*(line: string; pid: int; target: LockTarget): bool =
     ## Whether one `/proc/locks` line is a lock `pid` holds on `target`.
@@ -661,7 +662,7 @@ when defined(posix):
     var readable = false
     for _ in 0 ..< max(1, scans):
       var found = false
-      let ok = read(proc (line: string): bool =
+      let ok = read(pidField, proc (line: string): bool =
         if pidField notin line: return false
         for target in wanted:
           if procLocksLineHolds(line, pid, target):
@@ -673,9 +674,12 @@ when defined(posix):
     if readable: 0 else: -1
 
   proc procLocksFile*(): LockLines =
-    ## `/proc/locks`, read in 16 KiB chunks and handed over a line at a
-    ## time, so that a probe that finds its lock early stops reading.
-    result = proc (visit: proc (line: string): bool): bool =
+    ## `/proc/locks`, read in 16 KiB chunks, so that a probe that finds its
+    ## lock early stops reading. Only the lines that contain the needle
+    ## are cut out of a chunk and handed over: a probe of a free lock reads
+    ## the whole file up to four times, and on a busy host that is
+    ## thousands of lines each time.
+    result = proc (needle: string; visit: proc (line: string): bool): bool =
       let fd = posix.open("/proc/locks", O_RDONLY or O_CLOEXEC)
       if fd < 0:
         return false
@@ -689,14 +693,19 @@ when defined(posix):
           return false
         if n == 0: break
         carry.add(chunk[0 ..< n])
-        var start = 0
-        while true:
-          let nl = carry.find('\n', start)
-          if nl < 0: break
-          if visit(carry[start ..< nl]): return true
-          start = nl + 1
-        carry = carry[start .. ^1]
-      if carry.len > 0: discard visit(carry)
+        # Whole lines only: the tail after the last newline waits for the
+        # next chunk.
+        let complete = carry.rfind('\n') + 1
+        var at = carry.find(needle)
+        while at >= 0 and at < complete:
+          let lineStart = carry.rfind('\n', 0, at) + 1
+          var lineEnd = carry.find('\n', at)
+          if lineEnd < 0: lineEnd = carry.len
+          if visit(carry[lineStart ..< lineEnd]): return true
+          at = carry.find(needle, lineEnd)
+        carry = carry[complete .. ^1]
+      if carry.len > 0 and needle in carry:
+        discard visit(carry)
       true
 
   proc procStartTime*(pid: int): string =

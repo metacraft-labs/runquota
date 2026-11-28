@@ -232,7 +232,9 @@ else:
       # on demand; the real file is read in the cases below.
       proc fakeLocks(texts: seq[string]; reads: ref int;
                      visited: ref int = nil; failing = false): LockLines =
-        result = proc (visit: proc (line: string): bool): bool =
+        # Passes every line, which a reader may: the probe filters too.
+        result = proc (needle: string;
+                       visit: proc (line: string): bool): bool =
           let text = texts[min(reads[], texts.len - 1)]
           inc reads[]
           if failing: return false
@@ -293,7 +295,8 @@ else:
         check reads[] == ProcLocksScans
         # One readable miss among failures is a miss.
         reads[] = 0
-        let mixed: LockLines = proc (visit: proc (line: string): bool): bool =
+        let mixed: LockLines = proc (needle: string;
+                                     visit: proc (line: string): bool): bool =
           inc reads[]
           reads[] == ProcLocksScans
         check procLocksProbe(mixed, [nvme], 4242) == 0
@@ -318,9 +321,10 @@ else:
         # Every line the chunked reader hands over is a whole line of the
         # real file (none split at a chunk boundary).
         var lines = 0
-        check procLocksFile()(proc (line: string): bool =
+        check procLocksFile()("ADVISORY", proc (line: string): bool =
           inc lines
-          check parseProcLocks(line).len == 1 or "->" in line or line.len == 0
+          check "ADVISORY" in line
+          check parseProcLocks(line).len == 1 or "->" in line
           false)
         check lines > 0
         # A worker's start time pins it; a gone pid has none.
