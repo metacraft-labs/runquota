@@ -307,19 +307,25 @@ figures it was judged by (available, request, floor, the share in use and the
 level), and is reconsidered at the daemon's next admission pass: when a
 lease is offered, finished or released, or a waiting client asks for its
 grant. It keeps its place in the queue order. Before the grants of each
-pass, every queued memory-heavy request that is starved
-(`admission.max-wait`), that the budget would grant, and whose shortfall
-RunQuota's own leases will give back (its request plus the floor is at most
-the available memory plus the memory granted leases hold) has its request
-plus the floor set aside from the pass's reading; every grant in that pass,
-lighter requests included, is judged against what is left, so lighter
-requests cannot keep taking the memory it waits for, and their reason names
-the lease they wait behind. A request held by memory used outside RunQuota
-sets nothing aside: holding RunQuota's lighter work could not free that
-memory. A memory-heavy request whose memory plus the floor is more than the
-host's total memory (the latest reading's, so it follows a resized VM) can
-never fit, and is refused when it is offered, like a request larger than the
-budget.
+pass, memory is set aside for queued memory-heavy requests that are starved
+(`admission.max-wait`) and that the budget would grant, taken in admission
+order, each only while the running total set aside, its own request plus
+the floor included, is at most the available memory plus the memory held by
+leases that were already granted when it became starved: memory RunQuota's
+own leases will give back. Every grant in that pass, lighter requests
+included, is judged against what is left, so lighter requests cannot keep
+taking the memory it waits for, and their reason names the lease they wait
+behind. A request held by memory used outside RunQuota, or by leases granted
+after it starved, sets nothing aside. A set-aside lapses after it has stood
+for another `admission.max-wait` without the request being granted (a lease
+that would free the memory may itself be waiting for light work, as `make`
+under a lease waits for its jobs); the request then waits like any other.
+Grants within a class reservation are not held by a set-aside, and a request
+that could enter only by predictive admission sets nothing aside. A
+memory-heavy request whose memory plus the floor is more than the host's
+total memory (the latest reading's, so it follows a resized VM) can never
+fit, and is refused when it is offered, or while it waits once a reading
+shows the total has shrunk below it, like a request larger than the budget.
 
 The cost is one read of `/proc/meminfo` (and of `arcstats` on a ZFS host),
 or one `host_statistics64` call, per admission pass in which the budget would

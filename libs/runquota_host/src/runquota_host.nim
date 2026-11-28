@@ -1,7 +1,27 @@
+import std/os
+
 import runquota_core
 import runquota_host/types
 
 export types
+
+proc procRootFor*(scopeEnv, rootEnv: string): string =
+  ## The procfs root RunQuota reads this host from -- host memory, and the
+  ## process trees a launcher measures: `/proc`, unless the endpoint scope
+  ## is explicitly `private` (`RUNQUOTA_ENDPOINT_SCOPE=private`, one
+  ## invocation's own daemon and clients) and `RUNQUOTA_PROC_ROOT` names
+  ## another. A POSITIVE SIGNAL ONLY: the host-wide daemon and the per-user
+  ## shared daemon, and the launchers that talk to them, run in the host
+  ## scope, and nothing they measure or admit may be steered by whatever
+  ## environment started them. Tests run private daemons and give them
+  ## figures of their own this way.
+  if scopeEnv == "private" and rootEnv.len > 0: rootEnv else: "/proc"
+
+proc procRootFromEnvironment*(): string =
+  ## `procRootFor` of this process's environment. Read once by each caller
+  ## (a daemon at start, a launcher per launch), and passed down.
+  procRootFor(getEnv("RUNQUOTA_ENDPOINT_SCOPE", ""),
+    getEnv("RUNQUOTA_PROC_ROOT", ""))
 
 const libraryName* = "runquota_host"
 

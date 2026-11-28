@@ -4,7 +4,7 @@
 ## `runquota_daemon/host_config`), so `defaultDaemonConfig` and `runquota
 ## config show` both need the number, and need the same number.
 
-import std/os
+import runquota_host
 
 when defined(windows):
   import runquota_host_windows
@@ -21,12 +21,11 @@ proc memoryProcRoot*(scopeEnv, rootEnv: string): string =
   ## daemon run in the host scope, and neither their memory budget nor
   ## their admission may be steered by whatever environment started them.
   ## Tests run private daemons and give them figures of their own this way.
-  if scopeEnv == "private" and rootEnv.len > 0: rootEnv else: "/proc"
+  procRootFor(scopeEnv, rootEnv)
 
 proc memoryProcRootFromEnvironment*(): string =
   ## `memoryProcRoot` of this process's environment.
-  memoryProcRoot(getEnv("RUNQUOTA_ENDPOINT_SCOPE", ""),
-    getEnv("RUNQUOTA_PROC_ROOT", ""))
+  procRootFromEnvironment()
 
 proc hostPhysicalMemoryBytes*(procRoot = memoryProcRootFromEnvironment()):
     uint64 =

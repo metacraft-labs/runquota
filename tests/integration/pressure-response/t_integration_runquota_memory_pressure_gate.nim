@@ -114,7 +114,7 @@ proc waitForProcessTelemetry(processId: uint64): HostProcessTreeTelemetrySample 
       # asked the macOS sampler -- which is a stub there -- and could never
       # observe the child.
       when defined(linux):
-        sampleLinuxProcessTreeTelemetry(processId)
+        sampleLinuxProcessTreeTelemetry("/proc", processId)
       elif defined(windows):
         sampleWindowsProcessTreeTelemetry(processId)
       else:

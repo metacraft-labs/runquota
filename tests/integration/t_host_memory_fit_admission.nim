@@ -537,11 +537,18 @@ when defined(linux):
       let heavy = session.offer(80, 8'u64 * GiB)
       check heavy.queued
       sleep(1200)
-      for i in 0 ..< 3:
+      # The light leases stay held: granted after the request starved, they
+      # must not make its outside-memory shortfall look curable (10 <= 9 +
+      # 1.5 GiB once six are held). Fails when every held lease counts.
+      var held: seq[RunQuotaLease] = @[]
+      for i in 0 ..< 6:
         var light = session.offer(81'u64 + uint64(i), 256'u64 * MiB)
+        checkpoint "light " & $i & ": " & light.diagnostic.detail
         check light.lease.active and not light.queued
-        light.lease.release()
+        held.add(light.lease)
       check session.pollFor(80).queued
+      for lease in held.mitems:
+        lease.release()
       writeMeminfo(procRoot, 64'u64 * GiB, 11'u64 * GiB)
       var granted = session.pollFor(80)
       for _ in 0 ..< 10:
@@ -549,6 +556,55 @@ when defined(linux):
         granted = session.pollFor(80)
       check granted.lease.active and not granted.queued
       granted.lease.release()
+      check runCli("config", "unset", "admission.max-wait",
+        "--file", file).code == 0
+      writeMeminfo(procRoot, 64'u64 * GiB, 20'u64 * GiB)
+
+    test "two starved requests curable from one lease set aside only what it can cure":
+      # A 6 GiB lease holds the memory, 5 GiB is available, and two 8 GiB
+      # requests starve. Only the first (in admission order) is set aside:
+      # 10 <= 5 + 6, but 20 > 11. Fails when each is judged alone (20 GiB set
+      # aside, and the two block each other when the lease ends).
+      writeMeminfo(procRoot, 64'u64 * GiB, 20'u64 * GiB)
+      check runCli("config", "set", "admission.max-wait", "1s",
+        "--file", file).code == 0
+      var holder = session.offer(90, 6'u64 * GiB)
+      check holder.lease.active and not holder.queued
+      writeMeminfo(procRoot, 64'u64 * GiB, 5'u64 * GiB)
+      check session.offer(91, 8'u64 * GiB).queued
+      check session.offer(92, 8'u64 * GiB).queued
+      sleep(1200)
+      let light = session.offer(93, 256'u64 * MiB)
+      check light.queued
+      checkpoint light.diagnostic.detail
+      check "(10.00 GiB)" in light.diagnostic.detail
+      check light.diagnostic.detail.count("lease ") == 1
+      holder.lease.release()
+      writeMeminfo(procRoot, 64'u64 * GiB, 11'u64 * GiB)
+      var decided: Table[uint64, OfferedLease]
+      for _ in 0 ..< 40:
+        for decision in session.pollNextGrant():
+          decided[decision.clientCandidateId] = decision
+        if decided.hasKey(91) and decided.hasKey(93): break
+      check decided.hasKey(91)
+      check decided.hasKey(93)
+      var leases: seq[RunQuotaLease] = @[]
+      for id in [91'u64, 93'u64]:
+        if decided.hasKey(id):
+          var d = decided[id]
+          check d.lease.active and not d.queued
+          leases.add(d.lease)
+      # The second is still waiting; withdrawn so the next case starts clean.
+      writeMeminfo(procRoot, 64'u64 * GiB, 30'u64 * GiB)
+      for _ in 0 ..< 40:
+        for decision in session.pollNextGrant():
+          decided[decision.clientCandidateId] = decision
+        if decided.hasKey(92): break
+      if decided.hasKey(92):
+        var d = decided[92]
+        leases.add(d.lease)
+      for lease in leases.mitems:
+        lease.release()
       check runCli("config", "unset", "admission.max-wait",
         "--file", file).code == 0
       writeMeminfo(procRoot, 64'u64 * GiB, 20'u64 * GiB)

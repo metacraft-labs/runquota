@@ -278,6 +278,9 @@ type
       ## Running when `profiles` or `sizingData` is on.
     ioTotals*: IoTotals
       ## Read at the root's exit, before the reap (`sizingData`).
+    procRoot*: string
+      ## Where the tree is walked on Linux: `procRootFromEnvironment`, read
+      ## once at launch.
     treeWalks*: uint32
       ## How many times this launch has read its process tree while waiting
       ## (POSIX). The cost of `tree-sampling` and `profiles` is this count

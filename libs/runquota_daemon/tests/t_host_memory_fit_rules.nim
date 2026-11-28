@@ -192,6 +192,17 @@ suite "judgeMemoryFit: one sample, two rules":
     check "less 8.00 GiB granted earlier in this admission pass" in
       second.detail
 
+  test "the level is the sample's, before anything is set aside":
+    # 30 of 64 GiB available (53% in use, low); 24 GiB set aside for
+    # starved requests leaves 6 GiB, which would read as 91% in use. The
+    # set-aside decides what fits, not the host's level. Fails when the
+    # level is computed after the set-aside.
+    let verdict = judgeMemoryFit(sample(64'u64 * GiB, 30'u64 * GiB),
+      1'u64 * GiB, 0, 2'u64 * GiB, 90.0, 95.0, setAsideBytes = 24'u64 * GiB)
+    check verdict.level == pressureLow
+    check verdict.fits
+    check verdict.allowed
+
   test "the ZFS ARC's shrinkable part counts as available":
     # Fails when only MemAvailable is used.
     let arc = judgeMemoryFit(sample(64'u64 * GiB, 1'u64 * GiB, 3'u64 * GiB),

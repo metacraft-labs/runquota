@@ -15,6 +15,7 @@ when defined(windows):
 import runquota_core
 import runquota_core/cpu_profile
 import runquota_core/measurement
+import runquota_host
 when defined(linux):
   import runquota_host_linux
 import runquota_host_macos
@@ -1883,6 +1884,7 @@ when defined(windows):
       processCount: 0'u32,
       telemetrySource: launchTelemetrySource(treeSampling),
       lastTelemetrySampleSeconds: 0.0,
+      procRoot: procRootFromEnvironment(),
       treeSampling: treeSampling,
       info: LaunchResult(
         processId: processId,
@@ -2493,6 +2495,7 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
       processCount: 0'u32,
       telemetrySource: launchTelemetrySource(treeSampling),
       lastTelemetrySampleSeconds: 0.0,
+      procRoot: procRootFromEnvironment(),
       treeSampling: treeSampling,
       profiles: profiles,
       sizingData: sizingData,
@@ -2748,7 +2751,7 @@ proc pollCompletion*(child: var LaunchedProcess): bool =
         inc child.treeWalks
         let sample =
           when defined(linux):
-            sampleLinuxProcessTreeTelemetry(uint64(child.pid))
+            sampleLinuxProcessTreeTelemetry(child.procRoot, uint64(child.pid))
           else:
             sampleMacosProcessTreeTelemetry(uint64(child.pid))
         if treeDue:

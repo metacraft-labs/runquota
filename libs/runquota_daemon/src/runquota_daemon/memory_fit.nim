@@ -122,8 +122,11 @@ proc judgeMemoryFit*(sample: HostAvailableMemorySample;
   result.availableBytes = sample.availableBytes - granted - setAside
   let needed = saturatingAdd(requestBytes, floorBytes)
   result.fits = result.availableBytes >= needed
-  result.level = memoryLevel(sample.totalBytes, result.availableBytes,
-    warningPct, criticalPct, result.usedPct)
+  # THE LEVEL IS THE SAMPLE'S, before anything is set aside (less only what
+  # this pass has granted, whose trees have not started): a set-aside
+  # decides what fits, not how full the host is.
+  result.level = memoryLevel(sample.totalBytes,
+    sample.availableBytes - granted, warningPct, criticalPct, result.usedPct)
   result.allowed = result.fits and result.level == pressureLow
   var why: seq[string] = @[]
   if not result.fits:

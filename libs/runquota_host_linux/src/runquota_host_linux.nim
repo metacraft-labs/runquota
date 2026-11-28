@@ -51,9 +51,6 @@ when defined(linux):
     clockTicksPerSecond = max(1'u64, uint64(sysconf(SC_CLK_TCK)))
     pageSizeBytes = max(1'u64, uint64(sysconf(SC_PAGESIZE)))
 
-  proc procRoot(): string =
-    getEnv("RUNQUOTA_PROC_ROOT", "/proc")
-
   proc parseMeminfoBytes(path, key: string): uint64 =
     for line in readFile(path).splitLines():
       let parts = line.splitWhitespace()
@@ -317,9 +314,9 @@ when defined(linux):
     ## the ZFS ARC can give back when `<root>/spl/kstat/zfs/arcstats` exists
     ## (`parseArcReclaimable`): the kernel leaves the ARC out of
     ## `MemAvailable` although the ARC shrinks under pressure. `root` is
-    ## the caller's choice, `/proc` except
-    ## in a private-scope test daemon (`runquota_daemon/host_memory`
-    ## `memoryProcRoot`); there is deliberately no default, so no caller
+    ## the caller's: `runquota_host.procRootFromEnvironment`, which is
+    ## `/proc` unless the endpoint scope is explicitly private. There is
+    ## deliberately no default and no environment read here, so no caller
     ## picks up `RUNQUOTA_PROC_ROOT` by accident.
     const source = "linux-proc-meminfo"
     var text = ""
@@ -366,7 +363,11 @@ when defined(linux):
       availableBytes:
         if available > high(uint64) - arc: high(uint64) else: available + arc)
 
-  proc sampleLinuxProcessTreeTelemetry*(rootProcessId: uint64): HostProcessTreeTelemetrySample =
+  proc sampleLinuxProcessTreeTelemetry*(root: string; rootProcessId: uint64):
+      HostProcessTreeTelemetrySample =
+    ## The tree under `rootProcessId`, walked in `<root>` (`/proc`, or what
+    ## `runquota_host.procRootFromEnvironment` chose: the root is passed
+    ## explicitly, as for the memory sample).
     if rootProcessId == 0'u64:
       return unavailableProcessTreeTelemetrySample(
         "linux-procfs",
@@ -374,7 +375,7 @@ when defined(linux):
         "root process id is zero"
       )
     try:
-      let totals = processTreeRows(procRoot(), rootProcessId)
+      let totals = processTreeRows(root, rootProcessId)
       if totals.processes == 0:
         return HostProcessTreeTelemetrySample(
           rootProcessId: rootProcessId,
@@ -418,7 +419,9 @@ else:
     unavailableMemorySample("linux-proc-meminfo",
       "backend is only active on Linux")
 
-  proc sampleLinuxProcessTreeTelemetry*(rootProcessId: uint64): HostProcessTreeTelemetrySample =
+  proc sampleLinuxProcessTreeTelemetry*(root: string; rootProcessId: uint64):
+      HostProcessTreeTelemetrySample =
+    discard root
     unavailableProcessTreeTelemetrySample(
       "linux-procfs",
       rootProcessId,

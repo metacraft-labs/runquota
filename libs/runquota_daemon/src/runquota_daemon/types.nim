@@ -442,6 +442,22 @@ type
     majorPageFaults*: uint64
     pressureEvents*: uint32
     queueDiagnostic*: Diagnostic
+    grantSeq*: uint64
+      ## The daemon's grant count when this lease was granted (1 for the
+      ## first grant); 0 while queued. Orders grants for the set-aside.
+    starvedRecorded*: bool
+    starvedGrantSeq*: uint64
+      ## A queued memory-heavy request: whether it has been seen starved,
+      ## and the grant count at that moment. Only leases granted by then
+      ## (`grantSeq <= starvedGrantSeq`) count as memory it can wait for:
+      ## a lease granted after it starved was admitted because nothing was
+      ## set aside, and would make an outside-memory shortfall look curable.
+    setAsideSinceMillis*: int64
+    setAsideLapsed*: bool
+      ## When memory was first set aside for this request (monotonic ms; 0:
+      ## never), and whether that set-aside has lapsed: it stands for one
+      ## more `admission.max-wait`, then the request waits like any other
+      ## and sets nothing aside again.
     groupKey*: string
       ## The session group of the session that made the request, copied at
       ## request time: a lease whose supervisor was lost outlives its session
@@ -895,6 +911,13 @@ type
       ## The host's total memory: `MemTotal` at start, then each pass's
       ## sample's (0: unreadable). A memory-heavy request whose memory plus
       ## the floor exceeds it can never fit, and is refused when offered.
+    memoryTotalShrunk*: bool
+      ## A sample showed a smaller total than the one before: queued
+      ## requests that can no longer fit with their floor are refused at the
+      ## end of the pass.
+    passRequested*: bool
+      ## An admission pass was asked for while one was running; it runs as
+      ## soon as that one ends (`runRequestedPasses`).
     memorySamples*: uint64
       ## Host memory samples taken since start: one per admission pass in
       ## which the ledger would grant a memory-heavy request, none for
