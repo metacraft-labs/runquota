@@ -206,6 +206,9 @@ const
   ProcLocksScans* = 4
     ## How many scans of `/proc/locks` must all miss a lock before one
     ## probe takes it for free (`procLocksHeld`).
+  UnknownReleaseMillis* = 30_000
+    ## How long a claimed holder keeps a lease whose locks it cannot see
+    ## (every read of `/proc/locks` failing) before it gives it back.
   ReleaseMisses* = 3
     ## Consecutive free probes before a holder decides the build has ended.
     ## The lease therefore outlives its build by at most
@@ -628,14 +631,135 @@ when defined(posix):
         return true
     false
 
-  proc lockTargetsOf*(paths: openArray[string]): seq[LockTarget] =
-    ## The lock files now at `paths`; a path that does not exist (Nix
-    ## unlinks a lock file when it is done with it) has none.
+  proc unescapeMountPath(field: string): string =
+    ## A mount point as `/proc/self/mountinfo` writes it: space, tab,
+    ## newline and backslash as three-digit octal escapes (`\040`).
+    var i = 0
+    while i < field.len:
+      if field[i] == '\\' and i + 3 < field.len and
+          field[i + 1] in {'0' .. '7'} and field[i + 2] in {'0' .. '7'} and
+          field[i + 3] in {'0' .. '7'}:
+        result.add(char((ord(field[i + 1]) - 48) * 64 +
+          (ord(field[i + 2]) - 48) * 8 + (ord(field[i + 3]) - 48)))
+        i += 4
+      else:
+        result.add(field[i])
+        inc i
+
+  proc mountinfoDevice*(mountinfo: string; mountId: int; realPath: string;
+                        major, minor: var uint64): bool =
+    ## The device of the superblock a file is on, as `/proc/locks` names it
+    ## (`inode->i_sb->s_dev`): field 3 (`major:minor`, decimal) of its
+    ## mount's line in `/proc/self/mountinfo`
+    ## (https://man7.org/linux/man-pages/man5/proc_pid_mountinfo.5.html).
+    ## The mount is the one whose id is `mountId` (`statx` `STATX_MNT_ID`)
+    ## when that is known (>= 0), else the one whose mount point is the
+    ## longest prefix of `realPath` (the last such line: a later mount on
+    ## the same point hides an earlier one). `stat`'s `st_dev` can differ:
+    ## a btrfs subvolume reports an anonymous device of its own.
+    var bestLen = -1
+    for line in mountinfo.splitLines():
+      let fields = line.splitWhitespace()
+      if fields.len < 5: continue
+      let device = fields[2].split(':')
+      if device.len != 2: continue
+      var maj, mnr: uint64
+      try:
+        maj = uint64(parseBiggestUInt(device[0]))
+        mnr = uint64(parseBiggestUInt(device[1]))
+      except ValueError:
+        continue
+      if mountId >= 0:
+        var id = -1
+        try: id = parseInt(fields[0])
+        except ValueError: continue
+        if id == mountId:
+          major = maj
+          minor = mnr
+          return true
+      else:
+        let point = unescapeMountPath(fields[4])
+        let within = point == "/" or realPath == point or
+          realPath.startsWith(point & "/")
+        if within and point.len >= bestLen:
+          bestLen = point.len
+          major = maj
+          minor = mnr
+    bestLen >= 0
+
+  when defined(linux):
+    {.emit: """
+#include <sys/stat.h>
+#include <fcntl.h>
+static long long rq_mount_id(const char *path) {
+#if defined(STATX_MNT_ID)
+  struct statx st;
+  if (statx(AT_FDCWD, path, 0, STATX_MNT_ID, &st) != 0) return -1;
+  if ((st.stx_mask & STATX_MNT_ID) == 0) return -1;
+  return (long long)st.stx_mnt_id;
+#else
+  (void)path;
+  return -1;
+#endif
+}
+""".}
+    proc rqMountId(path: cstring): clonglong {.importc: "rq_mount_id", nodecl.}
+
+  type
+    LockFile* = object
+      ## A lock path and the device `/proc/locks` will name for it, found
+      ## once (the mount does not change; the inode does when Nix unlinks
+      ## and recreates the file, so it is read at every probe).
+      path*: string
+      major*, minor*: uint64
+      deviceKnown*: bool
+
+  proc resolveLockFiles*(paths: openArray[string];
+                         mountinfo = ""): seq[LockFile] =
+    ## Each path's superblock device: from `/proc/self/mountinfo` on Linux
+    ## (`mountinfoDevice`, `mountinfo` read when not given), else -- and
+    ## when that fails -- from `stat`.
+    var table = mountinfo
+    when defined(linux):
+      if table.len == 0:
+        try: table = readFile("/proc/self/mountinfo")
+        except IOError: table = ""
     for path in paths:
+      var file = LockFile(path: path)
+      when defined(linux):
+        if table.len > 0:
+          let id = int(rqMountId(path.cstring))
+          var real = path
+          try: real = expandFilename(path)
+          except OSError: real = path
+          file.deviceKnown = mountinfoDevice(table, id, real, file.major,
+            file.minor)
+          if not file.deviceKnown and id >= 0:
+            file.deviceKnown = mountinfoDevice(table, -1, real, file.major,
+              file.minor)
+      if not file.deviceKnown:
+        var info: Stat
+        if stat(path.cstring, info) == 0:
+          file.major = deviceMajor(info.st_dev)
+          file.minor = deviceMinor(info.st_dev)
+          file.deviceKnown = true
+      result.add(file)
+
+  proc lockTargetsOf*(files: openArray[LockFile]): seq[LockTarget] =
+    ## The lock files now at their paths; a path that does not exist (Nix
+    ## unlinks a lock file when it is done with it) has none.
+    for file in files:
       var info: Stat
-      if stat(path.cstring, info) == 0:
-        result.add(LockTarget(major: deviceMajor(info.st_dev),
-          minor: deviceMinor(info.st_dev), inode: uint64(info.st_ino)))
+      if stat(file.path.cstring, info) == 0:
+        var target = LockTarget(major: deviceMajor(info.st_dev),
+          minor: deviceMinor(info.st_dev), inode: uint64(info.st_ino))
+        if file.deviceKnown:
+          target.major = file.major
+          target.minor = file.minor
+        result.add(target)
+
+  proc lockTargetsOf*(paths: openArray[string]): seq[LockTarget] =
+    lockTargetsOf(resolveLockFiles(paths))
 
   proc procLocksProbe*(read: LockLines; targets: openArray[LockTarget];
                        pid: int; scans = ProcLocksScans): int =
@@ -673,18 +797,20 @@ when defined(posix):
       if ok: readable = true
     if readable: 0 else: -1
 
-  proc procLocksFile*(): LockLines =
-    ## `/proc/locks`, read in 16 KiB chunks, so that a probe that finds its
-    ## lock early stops reading. Only the lines that contain the needle
-    ## are cut out of a chunk and handed over: a probe of a free lock reads
-    ## the whole file up to four times, and on a busy host that is
-    ## thousands of lines each time.
+  proc procLocksFile*(path = "/proc/locks"; chunkBytes = 16384): LockLines =
+    ## `path` (`/proc/locks`), read up to `chunkBytes` at a time -- the
+    ## kernel's `seq_read` returns about one page per read whatever the
+    ## buffer, so a held lock early in the file usually costs one page --
+    ## stopping at the probe's lock. Only the lines that contain the needle
+    ## are cut out and handed over: a probe of a free lock reads the whole
+    ## file up to four times, and on a busy host that is thousands of lines
+    ## each time.
     result = proc (needle: string; visit: proc (line: string): bool): bool =
-      let fd = posix.open("/proc/locks", O_RDONLY or O_CLOEXEC)
+      let fd = posix.open(path.cstring, O_RDONLY or O_CLOEXEC)
       if fd < 0:
         return false
       defer: discard posix.close(fd)
-      var chunk = newString(16384)
+      var chunk = newString(max(1, chunkBytes))
       var carry = ""
       while true:
         let n = posix.read(fd, addr chunk[0], chunk.len)
@@ -708,22 +834,90 @@ when defined(posix):
         discard visit(carry)
       true
 
-  proc procStartTime*(pid: int): string =
+  proc procStartTimeOf*(pid: int; error: var OSErrorCode): string =
     ## Field 22 of `/proc/<pid>/stat`, the process's start time in clock
     ## ticks since boot (https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html),
-    ## read after the `)` that ends the command name; "" when the process
-    ## is gone. A pid and its start time name one process.
-    try:
-      let stat = readFile("/proc" / $pid / "stat")
-      let close = stat.rfind(')')
-      if close < 0: return ""
-      let fields = stat[close + 2 .. ^1].splitWhitespace()
-      # Fields after the name start at field 3 (state).
-      if fields.len >= 20: fields[19] else: ""
-    except CatchableError:
+    ## read after the `)` that ends the command name. "" with `error` set
+    ## when it cannot be read: `ENOENT`/`ESRCH` when the process is gone,
+    ## another code (`EACCES` under `hidepid=1`) when it is not readable.
+    error = OSErrorCode(0)
+    let fd = posix.open(("/proc" / $pid / "stat").cstring, O_RDONLY or O_CLOEXEC)
+    if fd < 0:
+      error = osLastError()
+      return ""
+    defer: discard posix.close(fd)
+    var stat = newString(4096)
+    let n = posix.read(fd, addr stat[0], stat.len)
+    if n <= 0:
+      error = if n < 0: osLastError() else: OSErrorCode(ESRCH)
+      return ""
+    stat.setLen(n)
+    let close = stat.rfind(')')
+    if close < 0 or close + 2 > stat.len:
+      error = OSErrorCode(EINVAL)
+      return ""
+    let fields = stat[close + 2 .. ^1].splitWhitespace()
+    # Fields after the name start at field 3 (state); field 22 is [19].
+    if fields.len >= 20: fields[19]
+    else:
+      error = OSErrorCode(EINVAL)
       ""
 
+  proc procStartTime*(pid: int): string =
+    ## `procStartTimeOf` without the error: "" when it cannot be read.
+    var error: OSErrorCode
+    procStartTimeOf(pid, error)
+
+  proc startTimeVerdict*(started, now: string; error: OSErrorCode): int =
+    ## Whether a worker pinned at `started` is gone, from a later read
+    ## (`now`, `error`): 1 gone (another start time: the pid was reused;
+    ## or `ENOENT`/`ESRCH`), 0 there, -1 not known (any other error, such
+    ## as `EACCES` under `hidepid=1`, which is not proof of an exit).
+    if error == OSErrorCode(0):
+      if started.len == 0 or now == started: 0 else: 1
+    elif error == OSErrorCode(ENOENT) or error == OSErrorCode(ESRCH): 1
+    else: -1
+
+  when defined(linux):
+    proc syscallPidfdOpen(number: clong; pid: Pid; flags: cuint): clong {.
+      importc: "syscall", header: "<unistd.h>", varargs.}
+
+    const SysPidfdOpen = clong(434)
+      ## `pidfd_open(2)`, Linux >= 5.3, the same number on every
+      ## architecture (it is past the unified syscall table's split).
+
+    type
+      WorkerWatch* = object
+        ## How a claimed holder knows its worker has exited: a pidfd when
+        ## the kernel gives one (readable once the process exits, whatever
+        ## `/proc` lets this user see), else the start-time pin.
+        pid*: int
+        pidfd*: cint
+        started*: string
+
+    proc watchWorker*(pid: int): WorkerWatch =
+      result = WorkerWatch(pid: pid, pidfd: cint(-1))
+      let fd = syscallPidfdOpen(SysPidfdOpen, Pid(pid), 0)
+      if fd >= 0:
+        result.pidfd = cint(fd)
+        discard fcntl(result.pidfd, F_SETFD, FD_CLOEXEC)
+      else:
+        result.started = procStartTime(pid)
+
+    proc workerGone*(watch: WorkerWatch): int =
+      ## 1 gone, 0 there, -1 not known (`startTimeVerdict`).
+      if watch.pidfd >= 0:
+        var fds = [TPollfd(fd: watch.pidfd, events: POLLIN)]
+        return if poll(addr fds[0], Tnfds(1), 0) > 0: 1 else: 0
+      var error: OSErrorCode
+      let now = procStartTimeOf(watch.pid, error)
+      startTimeVerdict(watch.started, now, error)
+
   when not defined(macosx):
+    proc lockProbe*(files: openArray[LockFile]; pid: int): int =
+      ## Linux: as below, with the devices resolved once.
+      procLocksProbe(procLocksFile(), lockTargetsOf(files), pid)
+
     proc lockProbe*(paths: openArray[string]; pid: int): int =
       ## Linux: whether `pid` holds Nix's lock on one of `paths`: 1 held, 0
       ## free, -1 not known (`procLocksProbe` on `/proc/locks`).
@@ -1660,32 +1854,98 @@ when defined(posix):
         quit(0)
 
   type
-    HeldUntil = proc (worker: int; locks: seq[string]): string {.closure.}
+    HeldUntil = proc (worker: int; locks: seq[string];
+                      input: ref LineReader): string {.closure.}
       ## Returns when the claimed build is over and the lease must go back,
       ## with how that was decided (`probeUntilFree`), for the hook's log.
+      ## `input` is the reader the claim came from: whatever followed the
+      ## claim in the same read is in its buffer, not on the descriptor.
 
-  proc probeUntilFree(probe: proc (): int; workerGone: proc (): bool;
-                      stop: proc (): bool = nil): string =
-    ## Probes every `ProbeMillis` until `ReleaseMisses` probes in a row find
-    ## the build's locks free (`probe`: 1 held, 0 free, -1 not known, which
-    ## counts as neither), or the worker is gone, or `stop` says so. Returns
-    ## the decision as `free <probes> <ms>`: the free probes it took and the
-    ## milliseconds from the first of them to the decision -- what a test
-    ## can hold the holder to without the daemon's or the observer's
-    ## latency in it -- or `gone`/`stopped`.
-    var misses = 0
-    var firstFree = getMonoTime()
-    while misses < ReleaseMisses:
-      sleep(ProbeMillis)
+  type
+    ReleaseState* = object
+      ## Where a claimed holder stands between probes (`releaseStep`).
+      freeRun*: int            ## Free probes in a row.
+      firstFreeMillis*: int64  ## When the first of them was taken.
+      unknownSince*: int64     ## When unknown probes began; -1: none.
+      warnedUnknown*: bool     ## The client was told it cannot be seen.
+
+    ReleaseStep* = enum
+      rsHold            ## Keep the lease; probe again.
+      rsWarnUnknown     ## Keep it, and tell the client once that the
+                        ## build's locks cannot be seen.
+      rsReleaseFree     ## `ReleaseMisses` free probes in a row: give it back.
+      rsReleaseUnknown  ## `UnknownReleaseMillis` of unknown probes in a
+                        ## row: give it back, and tell the client.
+
+  proc initReleaseState*(): ReleaseState =
+    ReleaseState(unknownSince: -1)
+
+  proc releaseStep*(state: var ReleaseState; probe: int;
+                    nowMillis: int64): ReleaseStep =
+    ## One probe's verdict (`probe`: 1 held, 0 free, -1 not known) at
+    ## `nowMillis`. A free probe counts towards `ReleaseMisses`; a held one
+    ## resets the count; an unknown one does not count and also resets it,
+    ## so the three free probes are always consecutive readable ones. The
+    ## first unknown probe after the claim tells the client, once; after
+    ## `UnknownReleaseMillis` of unknown probes in a row the lease goes back,
+    ## so a host whose locks cannot be read loses admission for the build
+    ## instead of holding a lease nobody can release.
+    case probe
+    of 1:
+      state.freeRun = 0
+      state.unknownSince = -1
+      rsHold
+    of 0:
+      if state.freeRun == 0: state.firstFreeMillis = nowMillis
+      inc state.freeRun
+      state.unknownSince = -1
+      if state.freeRun >= ReleaseMisses: rsReleaseFree else: rsHold
+    else:
+      state.freeRun = 0
+      if state.unknownSince < 0: state.unknownSince = nowMillis
+      if nowMillis - state.unknownSince >= UnknownReleaseMillis:
+        rsReleaseUnknown
+      elif not state.warnedUnknown:
+        state.warnedUnknown = true
+        rsWarnUnknown
+      else:
+        rsHold
+
+  proc monoMillis(): int64 =
+    getMonoTime().ticks div 1_000_000
+
+  proc probeUntilFree*(probe: proc (): int; workerGone: proc (): int;
+                       warn: proc (message: string);
+                       stop: proc (): bool = nil;
+                       clock: proc (): int64 = monoMillis;
+                       pause: proc (millis: int) = nil): string =
+    ## Probes every `ProbeMillis` until `releaseStep` says to give the lease
+    ## back, or the worker is gone (`workerGone`: 1 gone, 0 there, -1 not
+    ## known, which is not gone), or `stop` says so. `warn` tells the
+    ## client (through the hook). Returns the decision: `free <probes> <ms>`
+    ## (the free probes and the milliseconds from the first of them -- what
+    ## a test can hold the holder to without the daemon's or the observer's
+    ## latency), `unknown <ms>`, `gone` or `stopped`. `clock` and `pause`
+    ## are injectable so that the decision can be driven by a script.
+    var state = initReleaseState()
+    while true:
+      if pause != nil: pause(ProbeMillis) else: sleep(ProbeMillis)
       if stop != nil and stop(): return "stopped"
-      if workerGone(): return "gone"
-      case probe()
-      of 1: misses = 0
-      of 0:
-        if misses == 0: firstFree = getMonoTime()
-        inc misses
-      else: discard   # unreadable: neither held nor free
-    "free " & $misses & " " & $((getMonoTime() - firstFree).inMilliseconds)
+      if workerGone() == 1: return "gone"
+      let now = clock()
+      case state.releaseStep(probe(), now)
+      of rsHold: discard
+      of rsWarnUnknown:
+        warn("cannot see this build's locks (/proc/locks unreadable); " &
+          "its lease is held until they can be seen, at most " &
+          $(UnknownReleaseMillis div 1000) & " s")
+      of rsReleaseFree:
+        return "free " & $state.freeRun & " " & $(now - state.firstFreeMillis)
+      of rsReleaseUnknown:
+        warn("still cannot see this build's locks after " &
+          $(UnknownReleaseMillis div 1000) & " s; its lease is given " &
+          "back and the build runs unadmitted")
+        return "unknown " & $(now - state.unknownSince)
 
   proc holdLease(options: HoldOptions; clientVersion: string;
                  cancelled: proc (): bool {.nimcall, gcsafe.};
@@ -1720,11 +1980,12 @@ when defined(posix):
         return 0
       discard emit("refused " & failure.msg.replace('\n', ' '))
       return 1
-    var input = LineReader(fd: 0, limit: ClaimLineLimit)
+    let input = new(LineReader)
+    input[] = LineReader(fd: 0, limit: ClaimLineLimit)
     var line = ""
     let answer =
       if emit("granted " & $lease.resources.cpu.value):
-        input.readLine(options.unclaimedMillis, line)
+        input[].readLine(options.unclaimedMillis, line)
       else: -1
     if answer != 1 or not line.startsWith("claim "):
       # Never claimed: the derivation was built by someone else, the worker
@@ -1750,7 +2011,7 @@ when defined(posix):
       lease.markRunning(childProcessId = uint64(worker))
     except CatchableError:
       discard
-    let how = heldUntil(worker, locks)
+    let how = heldUntil(worker, locks, input)
     try:
       lease.release()
       session.closeSession()
@@ -1767,6 +2028,10 @@ when defined(posix):
       ## hook until its grant is claimed, and once claimed holds the lease
       ## while the worker holds the build's output locks (`/proc/locks`).
       closeInheritedFds()
+      # A write to a pipe whose reader is gone (the hook, after its build
+      # operation) is an error to handle, not a signal that kills the
+      # holder before it gives its lease back.
+      signal(SIGPIPE, SIG_IGN)
       var options: HoldOptions
       if not parseHoldArgs(args, options):
         discard emit("refused bad holder arguments")
@@ -1789,14 +2054,17 @@ when defined(posix):
       tieToHook(true, hook)
       holdLease(options, clientVersion, cancelled = nil,
         onClaim = proc () = tieToHook(false, hook),
-        heldUntil = proc (worker: int; locks: seq[string]): string =
+        heldUntil = proc (worker: int; locks: seq[string];
+                          input: ref LineReader): string =
           # The worker is pinned by its start time (field 22 of
           # /proc/<pid>/stat), so a reused pid is a gone worker.
-          let started = procStartTime(worker)
-          if started.len == 0: return "gone"
+          let watch = watchWorker(worker)
+          if watch.workerGone() == 1: return "gone"
+          let files = resolveLockFiles(locks)
           probeUntilFree(
-            probe = proc (): int = lockProbe(locks, worker),
-            workerGone = proc (): bool = procStartTime(worker) != started))
+            probe = proc (): int = lockProbe(files, worker),
+            workerGone = proc (): int = watch.workerGone(),
+            warn = proc (message: string) = discard emit("warn " & message)))
 
   else:
     proc childExited(child: Pid): bool =
@@ -1880,9 +2148,15 @@ when defined(posix):
       let locks = fields[1 .. ^1]
       let how = if not known: "gone" else: probeUntilFree(
         probe = proc (): int = lockProbe(locks, worker),
-        workerGone = proc (): bool =
+        workerGone = proc (): int =
           var now: ProcessIdentity
-          not processIdentity(worker, now) or not sameProcess(now, identity),
+          if not processIdentity(worker, now) or
+              not sameProcess(now, identity): 1 else: 0,
+        # The watcher writes nothing to the hook: its lease holder passes
+        # the warning on.
+        warn = proc (message: string) =
+          let line = "warn " & message & "\n"
+          discard posix.write(toChild, line.cstring, line.len),
         # It gave up (its grant was already gone) or was killed.
         stop = proc (): bool = childExited(child))
       if how == "stopped":
@@ -1944,15 +2218,19 @@ when defined(posix):
           code = holdLease(options, clientVersion,
             cancelled = watcherGone,
             onClaim = nil,
-            heldUntil = proc (worker: int; locks: seq[string]): string =
+            heldUntil = proc (worker: int; locks: seq[string];
+                              input: ref LineReader): string =
               # Until the watcher closes the pipe (or dies), keeping how
-              # the watcher decided.
+              # the watcher decided and passing its warnings to the hook.
+              # The same reader as the claim's: a watcher that decides at
+              # once writes its release right behind the claim.
               result = "watcher gone"
-              var input = LineReader(fd: 0, limit: ClaimLineLimit)
               var line = ""
-              while input.readLine(-1, line) >= 0:
+              while input[].readLine(-1, line) >= 0:
                 if line.startsWith("release "):
-                  result = line["release ".len .. ^1])
+                  result = line["release ".len .. ^1]
+                elif line.startsWith("warn "):
+                  discard emit(line))
         except CatchableError, Defect:
           code = 1
         exitnow(cint(code))
@@ -2074,13 +2352,18 @@ when defined(posix):
     ## said about its release to the client's talkative log (`-v`).
     var kept: seq[Holder] = @[]
     for holder in state.claimed:
+      # What it has said since: a warning for the client (it cannot see
+      # the build's locks), or how it gave its lease back.
+      var line = ""
+      while holder.output.readLine(0, line) == 1:
+        if line.startsWith("released "):
+          stderr.write(nixLogLine("runquota: a lease was given back (" &
+            line["released ".len .. ^1] & ")", level = 4) & "\n")
+        elif line.startsWith("warn "):
+          stderr.write(nixLogLine("runquota: " & line["warn ".len .. ^1],
+            level = 1) & "\n")
       if holder.process.running: kept.add(holder)
       else:
-        var line = ""
-        while holder.output.readLine(0, line) == 1:
-          if line.startsWith("released "):
-            stderr.write(nixLogLine("runquota: a lease was given back (" &
-              line["released ".len .. ^1] & ")", level = 4) & "\n")
         try: holder.process.close()
         except CatchableError: discard
     state.claimed = kept

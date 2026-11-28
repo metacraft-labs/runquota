@@ -268,6 +268,9 @@ else:
           "6: FLOCK  ADVISORY  WRITE 4242 103:02:1235 0 EOF", 4242, nvme)
         check not procLocksLineHolds(
           "7: FLOCK  ADVISORY  WRITE 4242 103:03:1234 0 EOF", 4242, nvme)
+        # Only the major differs.
+        check not procLocksLineHolds(
+          "8: FLOCK  ADVISORY  WRITE 4242 104:02:1234 0 EOF", 4242, nvme)
         check not procLocksLineHolds("garbage", 4242, nvme)
 
       test "a read of /proc/locks that skips the lock is not its release":
@@ -317,21 +320,201 @@ else:
         check reads[] == 0
         check lockTargetsOf([getTempDir() / "rq-no-such.lock"]).len == 0
 
-      test "the real /proc/locks, read in chunks, line by line":
-        # Every line the chunked reader hands over is a whole line of the
-        # real file (none split at a chunk boundary).
-        var lines = 0
+      test "the chunked reader hands over exactly the needle's whole lines":
+        # A synthetic file of several pages, read in chunks far smaller
+        # than a line so that every line straddles a boundary somewhere:
+        # what the reader hands over is what a whole read, filtered, holds.
+        let dir = createTempDir("rqnixck", "")
+        defer: removeDir(dir)
+        var text = ""
+        for i in 1 .. 3000:
+          let pid = if i mod 7 == 0: 4242 else: 77
+          text.add($i & ": POSIX  ADVISORY  WRITE " & $pid & " fd:01:" & $i &
+            " 0 EOF\n")
+        let path = dir / "locks"
+        writeFile(path, text)
+        var expected: seq[string] = @[]
+        for line in readFile(path).splitLines():
+          if " 4242 " in line: expected.add(line)
+        for chunkBytes in [7, 100, 4096, 1 shl 20]:
+          var got: seq[string] = @[]
+          check procLocksFile(path, chunkBytes)(" 4242 ",
+            proc (line: string): bool =
+              got.add(line)
+              false)
+          check got == expected
+        # Stopping at the first hit is observable: one line handed over.
+        var visited = 0
+        check procLocksFile(path, 100)(" 4242 ", proc (line: string): bool =
+          inc visited
+          true)
+        check visited == 1
+        # A file that cannot be opened is unreadable, not empty.
+        check not procLocksFile(dir / "missing")(" 4242 ",
+          proc (line: string): bool = false)
+        # And the real /proc/locks: every line handed over is a whole lock
+        # line.
+        var real = 0
         check procLocksFile()("ADVISORY", proc (line: string): bool =
-          inc lines
-          check "ADVISORY" in line
+          inc real
           check parseProcLocks(line).len == 1 or "->" in line
           false)
-        check lines > 0
-        # A worker's start time pins it; a gone pid has none.
-        check procStartTime(getCurrentProcessId()).len > 0
-        check procStartTime(getCurrentProcessId()) ==
-          procStartTime(getCurrentProcessId())
-        check procStartTime(high(int32)) == ""
+        check real > 0
+
+      test "a worker's start time, and when a read of it means gone":
+        # Field 22 as awk reads it (the test binary's name has no space).
+        let me = getCurrentProcessId()
+        let awk = execCmdEx("awk '{print $22}' /proc/" & $me & "/stat")
+        check awk.exitCode == 0
+        check procStartTime(me) == awk.output.strip()
+        # A process started later has a later start time.
+        var child = startProcess("/bin/sh", args = ["-c", "sleep 5"])
+        defer:
+          child.kill()
+          discard child.waitForExit()
+          child.close()
+        sleep(20)
+        check parseBiggestUInt(procStartTime(child.processID)) >=
+          parseBiggestUInt(procStartTime(me))
+        # The pinned comparison: another start time is a reused pid.
+        check startTimeVerdict("100", "100", OSErrorCode(0)) == 0
+        check startTimeVerdict("100", "200", OSErrorCode(0)) == 1
+        check startTimeVerdict("100", "", OSErrorCode(ENOENT)) == 1
+        check startTimeVerdict("100", "", OSErrorCode(ESRCH)) == 1
+        # hidepid=1 answers EACCES: not proof of an exit.
+        check startTimeVerdict("100", "", OSErrorCode(EACCES)) == -1
+        check startTimeVerdict("", "", OSErrorCode(EACCES)) == -1
+        var error: OSErrorCode
+        check procStartTimeOf(high(int32), error) == ""
+        check error == OSErrorCode(ENOENT)
+
+      test "a worker's exit seen through a pidfd, and through the pin":
+        let child = fork()
+        if child == 0:
+          discard posix.sleep(30)
+          exitnow(0)
+        require child > 0
+        let watch = watchWorker(int(child))
+        let pinned = WorkerWatch(pid: int(child), pidfd: -1,
+          started: procStartTime(int(child)))
+        check watch.workerGone() == 0
+        check pinned.workerGone() == 0
+        discard kill(child, SIGKILL)
+        var status: cint
+        discard waitpid(child, status, 0)
+        check watch.workerGone() == 1      # a pidfd on Linux >= 5.3
+        check pinned.workerGone() == 1     # ENOENT once it is reaped
+        if watch.pidfd >= 0: discard posix.close(watch.pidfd)
+
+      test "the device a lock line names comes from the file's mount":
+        # A fabricated mountinfo whose devices differ from what stat says
+        # (a btrfs subvolume reports an anonymous device of its own; the
+        # lock line names the superblock's).
+        let table = "36 25 0:999 / / rw - btrfs /dev/x rw\n" &
+          "42 36 0:57 /home /home rw - btrfs /dev/x rw\n" &
+          "50 36 0:70 / /tmp/with\\040space rw - tmpfs tmpfs rw\n" &
+          "51 36 0:71 / /homework rw - tmpfs tmpfs rw\n"
+        var major, minor: uint64
+        check mountinfoDevice(table, 42, "", major, minor)
+        check major == 0 and minor == 57
+        check mountinfoDevice(table, -1, "/home/u/x.lock", major, minor)
+        check minor == 57
+        check mountinfoDevice(table, -1, "/tmp/with space/x.lock", major,
+          minor)
+        check minor == 70
+        # A prefix only at a path boundary: /homework is not under /home.
+        check mountinfoDevice(table, -1, "/homework/x.lock", major, minor)
+        check minor == 71
+        check mountinfoDevice(table, -1, "/var/x.lock", major, minor)
+        check minor == 999
+        check not mountinfoDevice(table, 7, "", major, minor)
+        # A real file resolved against that table: the table's device, not
+        # stat's (the file is not on mount 42..51, so the longest prefix,
+        # "/", decides).
+        let dir = createTempDir("rqnixmi", "")
+        defer: removeDir(dir)
+        writeFile(dir / "x.lock", "")
+        var info: Stat
+        require stat((dir / "x.lock").cstring, info) == 0
+        let files = resolveLockFiles([dir / "x.lock"], mountinfo = table)
+        check files.len == 1 and files[0].deviceKnown
+        check files[0].major == 0 and files[0].minor == 999
+        let targets = lockTargetsOf(files)
+        check targets.len == 1 and targets[0].minor == 999
+        check targets[0].inode == uint64(info.st_ino)
+        # The real table agrees with /proc/locks for a real flock (the case
+        # below holds one); here, that it resolves at all.
+        check resolveLockFiles([dir / "x.lock"])[0].deviceKnown
+
+      test "the release decision, scripted":
+        proc drive(probes: seq[int]; stepMillis = 100'i64):
+            tuple[at: int, step: ReleaseStep, warned: int] =
+          var state = initReleaseState()
+          var now = 0'i64
+          for i, probe in probes:
+            now += stepMillis
+            let step = state.releaseStep(probe, now)
+            if step == rsWarnUnknown: inc result.warned
+            if step in {rsReleaseFree, rsReleaseUnknown}:
+              return (i + 1, step, result.warned)
+          (0, rsHold, result.warned)
+        # A held probe between frees starts the count again.
+        check drive(@[0, 0, 1, 0, 0, 0]) == (6, rsReleaseFree, 0)
+        # So does an unknown one, and it is not counted.
+        check drive(@[0, -1, 0, 0, 0]) == (5, rsReleaseFree, 1)
+        check drive(@[0, 0, -1, 0, 0]).at == 0
+        # Unknown probes: one warning, then the lease goes back after 30 s
+        # of them in a row, counted from the first (100 ms apart: the 301st).
+        var unknowns = newSeq[int](400)
+        for i in 0 ..< unknowns.len: unknowns[i] = -1
+        check drive(unknowns) == (301, rsReleaseUnknown, 1)
+        # A readable probe ends an unknown run: the 30 s start again.
+        var broken = newSeq[int](200)
+        for i in 0 ..< broken.len: broken[i] = -1
+        broken.add(1)
+        for i in 0 ..< 250: broken.add(-1)
+        check drive(broken).at == 0
+
+      test "the release loop, scripted: its account and its warnings":
+        var script = @[1, 0, 0, 0]
+        var clock = 0'i64
+        var warnings: seq[string] = @[]
+        let how = probeUntilFree(
+          probe = proc (): int =
+            result = script[0]
+            script.delete(0),
+          workerGone = proc (): int = 0,
+          warn = proc (message: string) = warnings.add(message),
+          clock = proc (): int64 = clock,
+          pause = proc (millis: int) = clock += int64(millis))
+        check how == "free 3 200"
+        check warnings.len == 0
+        clock = 0
+        let unknown = probeUntilFree(
+          probe = proc (): int = -1,
+          workerGone = proc (): int = 0,
+          warn = proc (message: string) = warnings.add(message),
+          clock = proc (): int64 = clock,
+          pause = proc (millis: int) = clock += int64(millis))
+        check unknown == "unknown 30000"
+        check warnings.len == 2
+        check "cannot see this build's locks" in warnings[0]
+        check "given back" in warnings[1]
+        # A worker whose liveness cannot be told is not gone.
+        clock = 0
+        script = @[0, 0, 0]
+        check probeUntilFree(probe = proc (): int =
+            result = script[0]
+            script.delete(0),
+          workerGone = proc (): int = -1,
+          warn = proc (message: string) = discard,
+          clock = proc (): int64 = clock,
+          pause = proc (millis: int) = clock += int64(millis)) == "free 3 200"
+        check probeUntilFree(probe = proc (): int = 1,
+          workerGone = proc (): int = 1,
+          warn = proc (message: string) = discard,
+          pause = proc (millis: int) = discard) == "gone"
+
 
     test "a real flock is seen while it is held and not after":
       let dir = getTempDir() / "rqnixlk" & $getCurrentProcessId()
@@ -396,6 +579,26 @@ else:
       var status: cint
       discard waitpid(holder, status, 0)
       for fd in [ready[0], ready[1], go[0], go[1]]: discard posix.close(fd)
+
+  suite "holder lines":
+    test "a release written right behind the claim is not lost":
+      # A darwin watcher that decides at once (the worker already gone)
+      # writes its release in the same instant as the claim: both lines
+      # arrive in one read, and the second stays in the reader's buffer,
+      # which is why the lease holder keeps reading from that reader.
+      var channel: array[2, cint]
+      require pipe(channel) == 0
+      let both = "claim 1\tx.lock\nrelease gone\n"
+      require posix.write(channel[1], both.cstring, both.len) == both.len
+      discard posix.close(channel[1])
+      let reader = new(LineReader)
+      reader[] = LineReader(fd: channel[0], limit: 4096)
+      var line = ""
+      check reader[].readLine(1000, line) == 1 and line == "claim 1\tx.lock"
+      check reader[].readLine(1000, line) == 1 and line == "release gone"
+      check reader[].readLine(1000, line) == -1
+      # A second reader on the same descriptor would have found nothing.
+      discard posix.close(channel[0])
 
   suite "holder descriptors":
     test "a holder closes every descriptor it inherited past 0-2":
