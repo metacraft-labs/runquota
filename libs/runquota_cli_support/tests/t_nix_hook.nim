@@ -1,6 +1,7 @@
 ## The pieces of `runquota nix-build-hook` that do not need a nix-daemon:
 ## the worker's wire format, the settings it reads, the lease width, the
-## derivation's output locks, `/proc/locks`, and finding the requester of a
+## derivation's output locks, the lock probe of the worker's descriptors,
+## the worker's exit, the release decision, and finding the requester of a
 ## connection. The daemon end to end is
 ## `tests/integration/t_nix_daemon_builds_within_budget`.
 ##
@@ -8,6 +9,13 @@
 ## `flock(1)` holding a real lock, and a real client process (this binary,
 ## re-executed) connected to a real listening socket that this process
 ## accepts, exactly the shape of a nix-daemon worker and its client.
+##
+## TWO MORE FAKES, JUSTIFIED: a fabricated `<root>/<pid>/fd` and `fdinfo`
+## (links to real files, kernel-format text), because an fdinfo that
+## cannot be read or a worker gone cannot be had on demand from the real
+## /proc (the real one is probed in `real locks`); and scripted probe
+## sequences with an injected clock for the release decision, because 30 s
+## of unreadable descriptors cannot be waited out in a unit test.
 ##
 ## The privilege drop is tested through `CredentialOps`, the injectable
 ## layer of its four system calls and its status read: a real drop needs
@@ -20,7 +28,11 @@
 ## Mutations that fail a case here: reading `cores` from the wrong setting or
 ## treating `cores = 0` as one CPU, or not capping it at the host (`width`);
 ## dropping the `.lock` suffix or the `<drv>.<output>` form (`lock paths`);
-## counting a blocked waiter's `->` line as a holder (`proc locks`); taking
+## an fdinfo without a write-flock line taken for a held lock, or a lock on
+## another file taken for the build's (`lock probes`); no pidfd where the
+## kernel has one, or an unreaped worker taken for gone by the pin (`the
+## worker's exit`); an unknown probe counted toward the free ones, or no
+## release after the unknown bound (`the release decision`); taking
 ## the session group from this process's environment instead of the
 ## client's (`requester`); keeping a setting other than the four, or
 ## allocating an over-long string instead of skipping it (`wire format`);
@@ -31,12 +43,12 @@
 ##
 ## ON DARWIN the same cases run against darwin's sources: the lock is seen
 ## through the holder process's descriptor list (`FWASLOCKED` on an open
-## descriptor of the lock file) instead of `/proc/locks`; the requester
+## descriptor of the lock file) instead of `/proc/<pid>/fdinfo`; the requester
 ## through the worker's descriptors and the kernel's socket list instead of
 ## `sock_diag`, and its environment from `KERN_PROCARGS2`; the credential
 ## check reads `KERN_PROC_PID` instead of `/proc/self/status`. Mutations
 ## that fail a case there: a lock probe that ignores `FWASLOCKED` or the
-## inode (`proc locks`); an owner lookup that answers -1, or a client
+## inode (`real locks`); an owner lookup that answers -1, or a client
 ## process found without matching its socket's pcb (`requester`); a holder
 ## that closes no descriptor because there is no `/proc/self/fd` (`holder
 ## descriptors`). `KERN_PROCARGS2` parsing and both platforms' credential
@@ -214,153 +226,69 @@ else:
       expect ValueError:
         discard parseDrvOutputs("not a derivation")
 
-  suite "proc locks":
-    test "a blocked waiter is not a holder":
-      let locks = parseProcLocks(
-        "1: FLOCK  ADVISORY  WRITE 4242 00:2c:859165123 0 EOF\n" &
-        "1: -> FLOCK  ADVISORY  WRITE 4343 00:2c:859165123 0 EOF\n" &
-        "2: POSIX  ADVISORY  READ 77 fd:01:12 128 128\n")
-      check locks.len == 2
-      check locks[0].pid == 4242 and locks[0].inode == 859165123'u64
-      check locks[0].major == 0 and locks[0].minor == 0x2c
-      check locks[1].major == 0xfd and locks[1].minor == 1
+  suite "lock probes":
+    test "fdinfo: a write flock held through the file, and nothing else":
+      # Kernel-format fdinfo (fs/locks.c, show_fd_locks; proc_pid_fdinfo(5)).
+      let head = "pos:\t0\nflags:\t02100002\nmnt_id:\t31\nino:\t1234\n"
+      check fdinfoHoldsWriteFlock(head &
+        "lock:\t1: FLOCK  ADVISORY  WRITE 4242 103:02:1234 0 EOF\n")
+      # A device past two hex digits changes nothing: no device is parsed.
+      check fdinfoHoldsWriteFlock(head &
+        "lock:\t7: FLOCK  ADVISORY  WRITE 4242 00:100:2 0 EOF\n")
+      # A read flock, a POSIX lock, an OFD lock: not Nix's output lock.
+      check not fdinfoHoldsWriteFlock(head &
+        "lock:\t1: FLOCK  ADVISORY  READ 4242 103:02:1234 0 EOF\n")
+      check not fdinfoHoldsWriteFlock(head &
+        "lock:\t1: POSIX  ADVISORY  WRITE 4242 103:02:1234 0 EOF\n")
+      check not fdinfoHoldsWriteFlock(head &
+        "lock:\t1: OFDLCK ADVISORY  WRITE -1 103:02:1234 0 EOF\n")
+      # An open file with no lock: free.
+      check not fdinfoHoldsWriteFlock(head)
+      check not fdinfoHoldsWriteFlock("")
 
-    when not defined(macosx):
-      # THE ONE FAKE HERE, JUSTIFIED: a `/proc/locks` reader that returns a
-      # given text, because the lines a real host writes (an NVMe or a
-      # tmpfs device number, a read that missed a held lock) cannot be had
-      # on demand; the real file is read in the cases below.
-      proc fakeLocks(texts: seq[string]; reads: ref int;
-                     visited: ref int = nil; failing = false): LockLines =
-        # Passes every line, which a reader may: the probe filters too.
-        result = proc (needle: string;
-                       visit: proc (line: string): bool): bool =
-          let text = texts[min(reads[], texts.len - 1)]
-          inc reads[]
-          if failing: return false
-          for line in text.splitLines():
-            if visited != nil: inc visited[]
-            if visit(line): return true
-          true
+    when defined(linux):
+      test "the worker's descriptors, fabricated: held, free, unknown":
+        # A fabricated <root>/<pid>/fd and fdinfo, as /proc lays them out:
+        # the fd entries are links to the files the worker has open.
+        let root = createTempDir("rqnixfd", "")
+        defer:
+          discard execCmd("chmod -R u+rwx " & quoteShell(root))
+          removeDir(root)
+        let lock = root / "out.lock"
+        let other = root / "other"
+        writeFile(lock, "")
+        writeFile(other, "")
+        createDir(root / "4242" / "fd")
+        createDir(root / "4242" / "fdinfo")
+        createSymlink(other, root / "4242" / "fd" / "3")
+        writeFile(root / "4242" / "fdinfo" / "3",
+          "pos:\t0\nlock:\t1: FLOCK  ADVISORY  WRITE 4242 00:2c:9 0 EOF\n")
+        createSymlink(lock, root / "4242" / "fd" / "4")
+        writeFile(root / "4242" / "fdinfo" / "4", "pos:\t0\nflags:\t02\n")
+        # The lock file is open but not locked; the other file's lock is
+        # not a build lock.
+        check lockProbeAt(root, [lock], 4242) == 0
+        writeFile(root / "4242" / "fdinfo" / "4",
+          "pos:\t0\nlock:\t1: FLOCK  ADVISORY  WRITE 4242 00:2c:9 0 EOF\n")
+        check lockProbeAt(root, [lock], 4242) == 1
+        # An fdinfo that cannot be read: not known.
+        setFilePermissions(root / "4242" / "fdinfo" / "4", {})
+        if getuid() != 0:
+          check lockProbeAt(root, [lock], 4242) == -1
+        setFilePermissions(root / "4242" / "fdinfo" / "4", {fpUserRead})
+        # The descriptors themselves cannot be listed: not known.
+        setFilePermissions(root / "4242" / "fd", {})
+        if getuid() != 0:
+          check lockProbeAt(root, [lock], 4242) == -1
+        setFilePermissions(root / "4242" / "fd",
+          {fpUserRead, fpUserWrite, fpUserExec})
+        # The worker gone (no /proc/<pid>): free.
+        check lockProbeAt(root, [lock], 9999) == 0
+        # The lock file already unlinked: free, without looking.
+        check lockProbeAt(root, [root / "gone.lock"], 4242) == 0
 
-      const
-        nvme = LockTarget(major: 0x103, minor: 0x02, inode: 1234)
-        tmpfs = LockTarget(major: 0x00, minor: 0x100, inode: 2)
-        dm = LockTarget(major: 0xfd, minor: 0x01, inode: 12)
-
-      test "kernel-format lines: device numbers wider than two digits":
-        # `%02x` is a minimum width (fs/locks.c, lock_get_status).
-        check procLocksLineHolds(
-          "1: FLOCK  ADVISORY  WRITE 4242 103:02:1234 0 EOF", 4242, nvme)
-        check procLocksLineHolds(
-          "2: FLOCK  ADVISORY  WRITE 4242 00:100:2 0 EOF", 4242, tmpfs)
-        check procLocksLineHolds(
-          "3: POSIX  ADVISORY  WRITE 4242 fd:01:12 0 EOF", 4242, dm)
-        # A blocked waiter of the same pid holds nothing.
-        check not procLocksLineHolds(
-          "4: -> FLOCK  ADVISORY  WRITE 4242 103:02:1234 0 EOF", 4242, nvme)
-        # Another pid, even one ending in the same digits.
-        check not procLocksLineHolds(
-          "5: FLOCK  ADVISORY  WRITE 14242 103:02:1234 0 EOF", 4242, nvme)
-        # Another file on the same device, and the same inode number on
-        # another device.
-        check not procLocksLineHolds(
-          "6: FLOCK  ADVISORY  WRITE 4242 103:02:1235 0 EOF", 4242, nvme)
-        check not procLocksLineHolds(
-          "7: FLOCK  ADVISORY  WRITE 4242 103:03:1234 0 EOF", 4242, nvme)
-        # Only the major differs.
-        check not procLocksLineHolds(
-          "8: FLOCK  ADVISORY  WRITE 4242 104:02:1234 0 EOF", 4242, nvme)
-        check not procLocksLineHolds("garbage", 4242, nvme)
-
-      test "a read of /proc/locks that skips the lock is not its release":
-        # The kernel reads /proc/locks a page at a time and walks the lock
-        # list again for every page, so a lock held throughout can be
-        # missing from a read while other locks come and go (measured on
-        # home-pc: 3225 of 60000 reads missed a held flock beside a process
-        # dropping and retaking 3200 locks).
-        let other = "9: POSIX  ADVISORY  WRITE 77 fd:01:99 0 EOF"
-        let held = "1: FLOCK  ADVISORY  WRITE 4242 103:02:1234 0 EOF"
-        let reads = new(int)
-        check procLocksProbe(fakeLocks(@[other, other & "\n" & held], reads),
-          [nvme], 4242) == 1
-        check reads[] == 2
-        # A lock that is really gone is gone in every read: free after
-        # `ProcLocksScans` reads, and no more.
-        reads[] = 0
-        check procLocksProbe(fakeLocks(@[other], reads), [nvme], 4242) == 0
-        check reads[] == ProcLocksScans
-
-      test "a probe that cannot read /proc/locks is neither held nor free":
-        let reads = new(int)
-        check procLocksProbe(fakeLocks(@[""], reads, failing = true), [nvme],
-          4242) == -1
-        check reads[] == ProcLocksScans
-        # One readable miss among failures is a miss.
-        reads[] = 0
-        let mixed: LockLines = proc (needle: string;
-                                     visit: proc (line: string): bool): bool =
-          inc reads[]
-          reads[] == ProcLocksScans
-        check procLocksProbe(mixed, [nvme], 4242) == 0
-
-      test "a probe stops reading at its lock, and reads nothing for none":
-        var text = "1: FLOCK  ADVISORY  WRITE 4242 103:02:1234 0 EOF"
-        for i in 2 .. 1000:
-          text.add("\n" & $i & ": POSIX  ADVISORY  WRITE 77 fd:01:" & $i &
-            " 0 EOF")
-        let reads = new(int)
-        let visited = new(int)
-        check procLocksProbe(fakeLocks(@[text], reads, visited), [nvme],
-          4242) == 1
-        check visited[] == 1
-        # Every lock file already unlinked: free, without a read.
-        reads[] = 0
-        check procLocksProbe(fakeLocks(@[text], reads), [], 4242) == 0
-        check reads[] == 0
-        check lockTargetsOf([getTempDir() / "rq-no-such.lock"]).len == 0
-
-      test "the chunked reader hands over exactly the needle's whole lines":
-        # A synthetic file of several pages, read in chunks far smaller
-        # than a line so that every line straddles a boundary somewhere:
-        # what the reader hands over is what a whole read, filtered, holds.
-        let dir = createTempDir("rqnixck", "")
-        defer: removeDir(dir)
-        var text = ""
-        for i in 1 .. 3000:
-          let pid = if i mod 7 == 0: 4242 else: 77
-          text.add($i & ": POSIX  ADVISORY  WRITE " & $pid & " fd:01:" & $i &
-            " 0 EOF\n")
-        let path = dir / "locks"
-        writeFile(path, text)
-        var expected: seq[string] = @[]
-        for line in readFile(path).splitLines():
-          if " 4242 " in line: expected.add(line)
-        for chunkBytes in [7, 100, 4096, 1 shl 20]:
-          var got: seq[string] = @[]
-          check procLocksFile(path, chunkBytes)(" 4242 ",
-            proc (line: string): bool =
-              got.add(line)
-              false)
-          check got == expected
-        # Stopping at the first hit is observable: one line handed over.
-        var visited = 0
-        check procLocksFile(path, 100)(" 4242 ", proc (line: string): bool =
-          inc visited
-          true)
-        check visited == 1
-        # A file that cannot be opened is unreadable, not empty.
-        check not procLocksFile(dir / "missing")(" 4242 ",
-          proc (line: string): bool = false)
-        # And the real /proc/locks: every line handed over is a whole lock
-        # line.
-        var real = 0
-        check procLocksFile()("ADVISORY", proc (line: string): bool =
-          inc real
-          check parseProcLocks(line).len == 1 or "->" in line
-          false)
-        check real > 0
-
+  when not defined(macosx):
+    suite "the worker's exit":
       test "a worker's start time, and when a read of it means gone":
         # Field 22 as awk reads it (the test binary's name has no space).
         let me = getCurrentProcessId()
@@ -388,13 +316,27 @@ else:
         check procStartTimeOf(high(int32), error) == ""
         check error == OSErrorCode(ENOENT)
 
+      proc kernelAtLeast(major, minor: int): bool =
+        var name: Utsname
+        if uname(name) != 0: return false
+        let parts = ($cast[cstring](addr name.release[0])).split({'.', '-'})
+        try:
+          let (a, b) = (parseInt(parts[0]), parseInt(parts[1]))
+          a > major or (a == major and b >= minor)
+        except ValueError, IndexDefect:
+          false
+
       test "a worker's exit seen through a pidfd, and through the pin":
         let child = fork()
         if child == 0:
           discard posix.sleep(30)
           exitnow(0)
         require child > 0
-        let watch = watchWorker(int(child))
+        var watch = watchWorker(int(child))
+        defer: watch.close()
+        # pidfd_open(2) is Linux >= 5.3; there the watch must have one.
+        if kernelAtLeast(5, 3):
+          check watch.pidfd >= 0
         let pinned = WorkerWatch(pid: int(child), pidfd: -1,
           started: procStartTime(int(child)))
         check watch.workerGone() == 0
@@ -402,50 +344,54 @@ else:
         discard kill(child, SIGKILL)
         var status: cint
         discard waitpid(child, status, 0)
-        check watch.workerGone() == 1      # a pidfd on Linux >= 5.3
+        check watch.workerGone() == 1
         check pinned.workerGone() == 1     # ENOENT once it is reaped
-        if watch.pidfd >= 0: discard posix.close(watch.pidfd)
 
-      test "the device a lock line names comes from the file's mount":
-        # A fabricated mountinfo whose devices differ from what stat says
-        # (a btrfs subvolume reports an anonymous device of its own; the
-        # lock line names the superblock's).
-        let table = "36 25 0:999 / / rw - btrfs /dev/x rw\n" &
-          "42 36 0:57 /home /home rw - btrfs /dev/x rw\n" &
-          "50 36 0:70 / /tmp/with\\040space rw - tmpfs tmpfs rw\n" &
-          "51 36 0:71 / /homework rw - tmpfs tmpfs rw\n"
-        var major, minor: uint64
-        check mountinfoDevice(table, 42, "", major, minor)
-        check major == 0 and minor == 57
-        check mountinfoDevice(table, -1, "/home/u/x.lock", major, minor)
-        check minor == 57
-        check mountinfoDevice(table, -1, "/tmp/with space/x.lock", major,
-          minor)
-        check minor == 70
-        # A prefix only at a path boundary: /homework is not under /home.
-        check mountinfoDevice(table, -1, "/homework/x.lock", major, minor)
-        check minor == 71
-        check mountinfoDevice(table, -1, "/var/x.lock", major, minor)
-        check minor == 999
-        check not mountinfoDevice(table, 7, "", major, minor)
-        # A real file resolved against that table: the table's device, not
-        # stat's (the file is not on mount 42..51, so the longest prefix,
-        # "/", decides).
-        let dir = createTempDir("rqnixmi", "")
-        defer: removeDir(dir)
-        writeFile(dir / "x.lock", "")
-        var info: Stat
-        require stat((dir / "x.lock").cstring, info) == 0
-        let files = resolveLockFiles([dir / "x.lock"], mountinfo = table)
-        check files.len == 1 and files[0].deviceKnown
-        check files[0].major == 0 and files[0].minor == 999
-        let targets = lockTargetsOf(files)
-        check targets.len == 1 and targets[0].minor == 999
-        check targets[0].inode == uint64(info.st_ino)
-        # The real table agrees with /proc/locks for a real flock (the case
-        # below holds one); here, that it resolves at all.
-        check resolveLockFiles([dir / "x.lock"])[0].deviceKnown
+      test "an exited worker not yet reaped: the pidfd sees it, the pin not":
+        # The worker exits but its parent (here, this test) has not reaped
+        # it: /proc/<pid>/stat still reads, with the same start time, so the
+        # pin says it is there; the pidfd is readable at the exit itself.
+        if kernelAtLeast(5, 3):
+          let child = fork()
+          if child == 0:
+            discard posix.usleep(200_000)
+            exitnow(0)
+          require child > 0
+          var watch = watchWorker(int(child))
+          defer: watch.close()
+          let pinned = WorkerWatch(pid: int(child), pidfd: -1,
+            started: procStartTime(int(child)))
+          check watch.pidfd >= 0
+          var waited = 0
+          while watch.workerGone() != 1 and waited < 5000:
+            sleep(20)
+            waited += 20
+          check watch.workerGone() == 1
+          check pinned.workerGone() == 0
+          var status: cint
+          discard waitpid(child, status, 0)
+          check pinned.workerGone() == 1
 
+      test "without a pidfd the watch falls back to the start-time pin":
+        pidfdDisabledForTests = true
+        defer: pidfdDisabledForTests = false
+        let child = fork()
+        if child == 0:
+          discard posix.sleep(30)
+          exitnow(0)
+        require child > 0
+        var watch = watchWorker(int(child))
+        defer: watch.close()
+        check watch.pidfd == -1
+        check watch.started.len > 0
+        check watch.workerGone() == 0
+        discard kill(child, SIGKILL)
+        var status: cint
+        discard waitpid(child, status, 0)
+        check watch.workerGone() == 1
+
+  suite "the release decision":
+    when true:
       test "the release decision, scripted":
         proc drive(probes: seq[int]; stepMillis = 100'i64):
             tuple[at: int, step: ReleaseStep, warned: int] =
@@ -503,7 +449,7 @@ else:
           pause = proc (millis: int) = clock += int64(millis))
         check unknown == "unknown 30000"
         check warnings.len == 2
-        check "cannot see this build's locks" in warnings[0]
+        check "cannot see the build's locks" in warnings[0]
         check "given back" in warnings[1]
         # A worker whose liveness cannot be told is not gone.
         clock = 0
@@ -519,8 +465,7 @@ else:
           workerGone = proc (): int = 1,
           warn = proc (message: string) = discard,
           pause = proc (millis: int) = discard) == "gone"
-
-
+  suite "real locks":
     test "a real flock is seen while it is held and not after":
       let dir = getTempDir() / "rqnixlk" & $getCurrentProcessId()
       createDir(dir)
@@ -528,7 +473,7 @@ else:
       let path = dir / "out.lock"
       writeFile(path, "")
       # The holder is a child forked here that takes `flock(2)` itself, so
-      # the pid in /proc/locks is the process this test kills (a `flock(1)`
+      # the process whose descriptors are probed is the one killed (a `flock(1)`
       # command forks its command, which would keep the lock alive).
       let holder = fork()
       if holder == 0:

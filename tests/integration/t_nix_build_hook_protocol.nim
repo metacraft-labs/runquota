@@ -43,14 +43,14 @@
 ## * `a_queued_holder_dies_with_a_killed_hook` -- the worker kills the hook
 ##   while one holder is claimed and one queued: the queued one dies and
 ##   its request leaves the daemon's queue, the claimed one stays until the
-##   worker lets go. Mutations that fail it: no `PR_SET_PDEATHSIG` (Linux);
-##   a darwin watcher that ignores its hook's pipe closing.
+##   worker lets go. Mutation that fails it: a watcher that ignores its
+##   hook's pipe closing.
 ## * `a_stopped_queued_holder_is_still_ended_with_its_hook` -- a queued
 ##   lease holder its requester stopped (SIGSTOP) is still ended when the
 ##   hook stops, and its request leaves the queue. Mutation that fails it:
-##   a darwin hook that kills the watcher but not its process group.
+##   a hook that kills the watcher but not its process group.
 ## * In `every_try_is_answered_in_bound` the queue is empty once the hook
-##   has stopped; a darwin lease holder that does not notice its watcher
+##   has stopped; a lease holder that does not notice its watcher
 ##   was killed stays queued, and fails it.
 ## * `a_holder_releases_within_its_probes_of_the_lock_going_free` -- once
 ##   the worker (this test) lets go of a claimed build's lock, the holder
@@ -58,8 +58,22 @@
 ##   the holder's own account, which the hook passes to the client's
 ##   talkative log, it released once, after exactly three free probes,
 ##   within `HolderDecisionBoundMillis` of the first. Mutations that fail
-##   it: a holder (Linux) or watcher (darwin) that never sees the lock go
-##   free; `ReleaseMisses = 6` (it reports six probes).
+##   it: a watcher that never sees the lock go free; `ReleaseMisses = 6`
+##   (it reports six probes).
+## * `a_holder_that_cannot_see_the_locks_warns_then_gives_the_lease_back`
+##   (Linux) -- the worker (this process) makes itself non-dumpable, so the
+##   watcher, this user's in an unprivileged test, cannot read its `fd` and
+##   `fdinfo`: the client is told once, through the hook's next try, and
+##   the lease goes back after the bound with a second warning, though the
+##   lock is still held. TEST-ONLY KNOB, JUSTIFIED: the hook's environment
+##   variable `UnknownReleaseEnvVar` shortens the bound from 30 s to 2 s
+##   (the holder clamps it to [1 s, 30 s], and only the daemon's own
+##   environment, which no client sets, can carry it). Mutations that fail
+##   it: no warning; an unknown probe counted as held forever.
+## * `a_holder_whose_hook_is_gone_still_gives_the_lease_back` (Linux) -- the
+##   same after the worker killed the hook: the lease holder's warning goes
+##   to a pipe nobody reads, and it must survive that (SIGPIPE ignored) to
+##   give its lease back. Mutation that fails it: SIGPIPE not ignored.
 ##
 ## ISOLATION. A private `runquotad` on a socket in a fresh 0700 scratch
 ## directory. Only the hook and the daemon this test started are signalled,
@@ -69,10 +83,10 @@
 ## one SIGSTOP of the stopped-holder case. The scratch
 ## directory is removed at the end.
 ##
-## Linux and darwin, like the hook's requester lookup and release probe. On
-## darwin a holder is two processes, the watcher the hook starts and the
-## lease holder it forks; the secrets case checks both, and the cases that
-## end with no holder left look for either.
+## Linux and darwin, like the hook's requester lookup and release probe. A
+## holder is two processes, the watcher the hook starts and the lease
+## holder it forks; the secrets case checks both, and the cases that end
+## with no holder left look for either.
 
 when defined(linux) or defined(macosx):
   import std/[json, monotimes, os, osproc, posix, streams, strtabs, strutils,
@@ -146,7 +160,7 @@ when defined(linux) or defined(macosx):
       startupContext(fixture.rqDaemon, "the private runquotad did not bind")
     createDir(fixture.root / "store")
 
-  proc startHook(fixture: var Fixture) =
+  proc startHook(fixture: var Fixture; unknownBoundMillis = 0) =
     ## The hook, with an environment that carries secrets and a session
     ## group of its own, as a daemon's might -- and nothing else of this
     ## process's, so that whatever a holder carries beyond the endpoint
@@ -159,6 +173,9 @@ when defined(linux) or defined(macosx):
     env["GITHUB_TOKEN"] = EnvSecret
     env["NIX_CONFIG"] = "access-tokens = github.com=" & EnvSecret
     env["RUNQUOTA_SESSION"] = "hook-env-group"
+    if unknownBoundMillis > 0:
+      # The test-only shorter bound on unknown probes (see the header).
+      env[UnknownReleaseEnvVar] = $unknownBoundMillis
     fixture.hookEnv = env
     fixture.hook.process = startProcess(cliPath(), args = [HookVerb, "0"],
       env = env, options = {poStdErrToStdOut})
@@ -328,17 +345,15 @@ when defined(linux) or defined(macosx):
         sleep(200)
       check answer == "decline"
       check fixture.granted() == 2000
-      # The holder: one child of the hook, holding the lease. On darwin that
-      # child is the watcher and the lease is held by ITS child; both are
-      # checked.
+      # The holder: one child of the hook, the watcher; the lease is held by
+      # ITS child. Both are checked.
       let holders = childrenOf(fixture.hook.process.processID)
       check holders.len == 1
       var holderProcesses = holders
-      when defined(macosx):
-        for pid in holders:
-          let leaseHolders = childrenOf(pid)
-          check leaseHolders.len == 1
-          holderProcesses.add(leaseHolders)
+      for pid in holders:
+        let leaseHolders = childrenOf(pid)
+        check leaseHolders.len == 1
+        holderProcesses.add(leaseHolders)
       for pid in holderProcesses:
         let argv = processArgv(pid)
         check argv.len > 0
@@ -410,16 +425,15 @@ when defined(linux) or defined(macosx):
       check elapsed <= ReplyBoundMillis
       check fixture.hook.process.waitForExit(5000) == 0
       # Its queued holder stopped with it, and its request left the queue
-      # (on darwin the hook killed the watcher, and the lease holder saw
+      # (the hook killed the watcher's group, and the lease holder saw
       # its watcher gone); the claimed one holds on while the worker
       # builds, and lets go when the worker does.
       check fixture.queuedBecomesZero()
       check fixture.granted() == 4000
       fixture.dropLock(firstFd)
       check fixture.grantedBecomes(0)
-      # Neither holder is left: the queued one stopped with the hook (on
-      # darwin, its lease holder noticed its watcher was gone), the claimed
-      # one when the worker let go.
+      # Neither holder is left: the queued one stopped with the hook (its
+      # watcher's group was killed), the claimed one when the worker let go.
       check noHoldersLeft(fixture.rqSocket)
       for line in fixture.hook.transcript:
         check holdsNoSecret(line)
@@ -496,7 +510,7 @@ when defined(linux) or defined(macosx):
       let withB = holdersOf(fixture.rqSocket).len
       # The worker kills the hook (as it does when its build operation
       # ends); the hook cannot end its holders itself. B's holder dies with
-      # it (Linux: PR_SET_PDEATHSIG; darwin: the watcher sees the hook's
+      # it (the watcher sees the hook's
       # pipe close and kills its lease holder), and B's request leaves the
       # queue. A's claimed holder outlives the hook.
       fixture.hook.process.kill()
@@ -508,16 +522,15 @@ when defined(linux) or defined(macosx):
         remaining = holdersOf(fixture.rqSocket).len
         if remaining < withB: break
         sleep(100)
-      # A's holder alone: one process on Linux, a watcher and its lease
-      # holder on darwin.
-      check remaining == (when defined(macosx): 2 else: 1)
+      # A's holder alone: a watcher and its lease holder.
+      check remaining == 2
       fixture.dropLock(aFd)
       check fixture.grantedBecomes(0)
       check noHoldersLeft(fixture.rqSocket)
 
     test "a_stopped_queued_holder_is_still_ended_with_its_hook":
       # The requester can stop its own lease holder (same uid). A stopped
-      # holder notices nothing, so the hook itself must end it: on darwin
+      # holder notices nothing, so the hook itself must end it:
       # that holder is the watcher's child, and killing the watcher alone
       # would leave its request queued for good. THE ONE SIGNAL THIS FILE
       # SENDS TO A PROCESS IT DID NOT START: SIGSTOP to a holder of its own
@@ -544,17 +557,15 @@ when defined(linux) or defined(macosx):
       for pid in childrenOf(fixture.hook.process.processID):
         if pid notin before: queuedHolder = pid
       require queuedHolder > 0
-      # The process holding B's request: the holder on Linux, the
-      # watcher's child on darwin.
+      # The process holding B's request: the watcher's child.
       var leaseHolder = queuedHolder
-      when defined(macosx):
-        for _ in 0 ..< 20:
-          let kids = childrenOf(queuedHolder)
-          if kids.len == 1:
-            leaseHolder = kids[0]
-            break
-          sleep(50)
-        require leaseHolder != queuedHolder
+      for _ in 0 ..< 20:
+        let kids = childrenOf(queuedHolder)
+        if kids.len == 1:
+          leaseHolder = kids[0]
+          break
+        sleep(50)
+      require leaseHolder != queuedHolder
       require kill(Pid(leaseHolder), SIGSTOP) == 0
       # The hook stops being asked; it ends its queued holder on the way out.
       fixture.send(wireString("try") & wireU64(1) & wireString("s") &
@@ -566,6 +577,80 @@ when defined(linux) or defined(macosx):
       fixture.dropLock(aFd)
       check fixture.grantedBecomes(0)
       check noHoldersLeft(fixture.rqSocket)
+
+    when defined(linux):
+      proc setDumpable(on: bool) =
+        ## This process is the worker. Not dumpable, its /proc/<pid>/fd and
+        ## fdinfo belong to root, and the watcher -- this user's, in an
+        ## unprivileged test -- cannot read them: the probe cannot tell.
+        proc prctlCall(option: cint; arg2: culong): cint {.
+          varargs, importc: "prctl", header: "<sys/prctl.h>".}
+        doAssert prctlCall(cint(4), culong(if on: 1 else: 0)) == 0
+
+      proc claimOne(fixture: var Fixture; tag: string): cint =
+        let (drv, lock) = fixture.writeDrv(tag)
+        result = fixture.takeLock(lock)
+        var answer = ""
+        for _ in 0 ..< 10:
+          answer = fixture.ask(drv, willing = true)
+          if answer != "postpone": break
+          sleep(200)
+        check answer == "decline"
+        check fixture.granted() == 2000
+
+      test "a_holder_that_cannot_see_the_locks_warns_then_gives_the_lease_back":
+        var fixture: Fixture
+        defer:
+          setDumpable(true)
+          fixture.stop()
+        fixture.startDaemon(cpus = 2)
+        fixture.startHook(unknownBoundMillis = 2000)
+        fixture.send(preamble("local?real=" & fixture.root / "store",
+          cores = 2, maxJobs = 4))
+        discard fixture.claimOne("u")
+        # The build goes on (its lock stays held), but its locks can no
+        # longer be seen: the client is told, through the hook's next try.
+        setDumpable(false)
+        sleep(800)
+        let (other, _) = fixture.writeDrv("v")
+        check fixture.ask(other, willing = false) == "postpone"
+        check fixture.granted() == 2000
+        var warned = false
+        for line in fixture.hook.transcript:
+          if "cannot see the build's locks" in line: warned = true
+        check warned
+        # After the bound (2 s here, 30 s in production) the lease goes back
+        # although the lock is still held, with a second warning.
+        check fixture.grantedBecomes(0)
+        check fixture.ask(other, willing = false) == "postpone"
+        var gaveBack = false
+        for line in fixture.hook.transcript:
+          if "given back" in line and "unadmitted" in line: gaveBack = true
+        check gaveBack
+        setDumpable(true)
+        check noHoldersLeft(fixture.rqSocket)
+
+      test "a_holder_whose_hook_is_gone_still_gives_the_lease_back":
+        # The worker kills the hook at the end of its build operation; a
+        # claimed holder's warnings then go to a pipe nobody reads. It must
+        # survive that write (SIGPIPE ignored) to give its lease back: a
+        # holder killed by SIGPIPE leaves its lease to the supervisor-lost
+        # policy, held until the worker (this test) exits.
+        var fixture: Fixture
+        defer:
+          setDumpable(true)
+          fixture.stop()
+        fixture.startDaemon(cpus = 2)
+        fixture.startHook(unknownBoundMillis = 2000)
+        fixture.send(preamble("local?real=" & fixture.root / "store",
+          cores = 2, maxJobs = 4))
+        discard fixture.claimOne("w")
+        fixture.hook.process.kill()
+        discard fixture.hook.process.waitForExit(5000)
+        setDumpable(false)
+        check fixture.grantedBecomes(0)
+        setDumpable(true)
+        check noHoldersLeft(fixture.rqSocket)
 
     test "a_holder_releases_within_its_probes_of_the_lock_going_free":
       var fixture: Fixture
@@ -583,7 +668,7 @@ when defined(linux) or defined(macosx):
         sleep(200)
       check answer == "decline"
       check fixture.granted() == 2000
-      # The holder: the hook's one child (on darwin, the watcher, which
+      # The holder: the hook's one child (the watcher, which
       # exits once its lease holder has given the lease back).
       let holders = childrenOf(fixture.hook.process.processID)
       check holders.len == 1

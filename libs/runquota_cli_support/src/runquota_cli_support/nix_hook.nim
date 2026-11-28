@@ -75,35 +75,37 @@
 ## * gets only the RunQuota endpoint variables of the daemon's environment
 ##   and the requester's session variables, never the rest of either;
 ## * once its grant is claimed for a derivation, holds the lease for exactly
-##   as long as the worker holds that derivation's output locks
-##   (`/proc/locks`). The worker takes them before asking the hook, keeps
-##   them for the whole build, and releases them when the build ends,
-##   succeeds or fails, or when the worker dies. The holder releases the
-##   lease after `ReleaseMisses` consecutive probes `ProbeMillis` apart find
-##   the locks free (the worker re-takes them microseconds after the
-##   `# decline`, so one free probe is not the end of the build);
+##   as long as the worker holds that derivation's output locks. The worker
+##   takes them before asking the hook, keeps them for the whole build, and
+##   releases them when the build ends, succeeds or fails, or when the
+##   worker dies;
 ## * reports the worker as the lease's child, so a holder that is killed
 ##   leaves the reservation in place until the worker is gone (the daemon's
 ##   supervisor-lost policy);
-## * dies with the hook while its grant is unclaimed, so no queued request
+## * stops with the hook while its grant is unclaimed, so no queued request
 ##   outlives the build operation that made it, and leaves the hook's
 ##   process group, which the worker kills when that operation ends, so a
 ##   claimed lease is still given back after it.
 ##
-## ON DARWIN the holder is two processes, because the release signal needs
-## root there: no `/proc/locks` exists, and the kernel shows a process's
-## descriptors (where the worker's output locks are) only to root or to the
-## same uid. The process the hook starts stays as the hook's user and is the
-## WATCHER (`watchHolder`); it forks the LEASE HOLDER, which drops to the
-## requester and holds the lease exactly as above. The watcher forwards the
-## claim, probes the worker's descriptors every `ProbeMillis`
-## (`anyLockHeldBy`: an open descriptor on the lock file that took a
-## `flock`), and after `ReleaseMisses` free probes closes the pipe to the
-## lease holder, which then gives the lease back. Before the claim the
-## watcher stands in for `PR_SET_PDEATHSIG`: when the hook's end of its
-## standard input closes, it kills the queued lease holder; and a lease
-## holder whose watcher is gone stops waiting for its grant
-## (`requestLeaseWaiting`'s `cancelled`).
+## THE HOLDER IS TWO PROCESSES, on Linux and darwin alike, because the
+## release signal needs root: whether the worker still holds a lock is in
+## the worker's own descriptors, which the kernel shows only to root or to
+## a process with ptrace-read access (Linux: `/proc/<pid>/fd` and
+## `/proc/<pid>/fdinfo`; darwin: `proc_pidfdinfo`). The process the hook
+## starts keeps the hook's user and is the WATCHER (`watchHolder`); it forks
+## the LEASE HOLDER, which drops to the requester and holds the lease as
+## above. The watcher forwards the claim, probes the worker's descriptors
+## every `ProbeMillis` (`lockProbe`: an open descriptor on the lock file
+## through which a write `flock` is held), and decides by `releaseStep`:
+## `ReleaseMisses` free probes in a row (the worker re-takes the locks
+## microseconds after the `# decline`, so one free probe is not the end of
+## the build), or `UnknownReleaseMillis` of probes that could not tell
+## (after warning the client once), or the worker gone. It then closes the
+## pipe to the lease holder, which gives the lease back. Before the claim
+## the watcher watches the hook: when the hook's end of its standard input
+## closes, it kills the queued lease holder; and a lease holder whose
+## watcher is gone stops waiting for its grant (`requestLeaseWaiting`'s
+## `cancelled`).
 ##
 ## THE REQUESTER. The worker serves one client connection. The hook is the
 ## worker's child; it finds the worker's accepted socket (the one that
@@ -164,24 +166,26 @@
 ##   `NoGroupGid`, never keeps root's group.
 ## * A holder closes every file descriptor it inherited past standard
 ##   input, output and error before it does anything else.
-## * The darwin watcher, which keeps the hook's credential, takes input only
-##   from the hook (the `claim` line, bounded) and from the kernel; it
-##   writes nothing to the hook, opens no file and takes no lock, and its
-##   only effect is closing the pipe to its own lease holder or killing that
-##   child.
+## * The watcher, which keeps the hook's credential, takes input only from
+##   the hook (the `claim` line, bounded) and from the kernel; it writes
+##   nothing to the hook, opens nothing but the worker's `/proc` entries
+##   (Linux) and takes no lock; its only effects are lines to its own lease
+##   holder (the claim, warnings, how it decided), the end of that pipe, and
+##   killing that child.
 ## * No file is written, and no path is created; the only files read are
 ##   `/proc` entries and the derivation (a regular file, bounded).
 ##
 ## PLATFORMS. The hook and its holder are POSIX code (process groups, `poll`
 ## on pipes, the privilege drop). The requester lookup and the release probe
-## are Linux (`sock_diag`, `/proc`, `/proc/locks`) and darwin (`libproc`,
-## `sysctl`, see `nix_hook_darwin`). Elsewhere on POSIX the lookup reports
-## the requester unknown and the release probe reads `/proc/locks`. Where
-## there is no POSIX -- Windows, which has no `nix-daemon` build hook -- only
-## the portable parts are compiled (the wire format, the settings, the
-## derivation, `/proc/locks` and `KERN_PROCARGS2` parsers, the session and
-## credential checks), and the verb refuses, naming the platform, with a
-## non-zero exit (`runNixBuildHook`).
+## are Linux (`sock_diag`, `/proc`) and darwin (`libproc`, `sysctl`, see
+## `nix_hook_darwin`). Elsewhere on POSIX the lookup reports the requester
+## unknown and the release probe cannot tell (so a claimed lease goes back
+## after `UnknownReleaseMillis`). Where there is no POSIX -- Windows, which
+## has no `nix-daemon` build hook -- only the portable parts are compiled
+## (the wire format, the settings, the derivation, `fdinfo` and
+## `KERN_PROCARGS2` parsers, the session and credential checks), and the
+## verb refuses, naming the platform, with a non-zero exit
+## (`runNixBuildHook`).
 
 import std/[json, monotimes, os, osproc, streams, strtabs, strutils, tables,
   times, uri]
@@ -201,20 +205,14 @@ const
   HookVerb* = "nix-build-hook"
   HoldFlag* = "--hold"
   ProbeMillis* = 100
-    ## How often a holder looks at `/proc/locks` (a darwin watcher, at the
-    ## worker's descriptors).
-  ProcLocksScans* = 16
-    ## How many reads of `/proc/locks` must all miss a lock before one
-    ## probe takes it for free (`procLocksProbe`). Misses come together:
-    ## while other processes drop and retake locks in bulk, a newly taken
-    ## lock sits behind thousands of others and many reads in a row can
-    ## tear past it (with four reads, one run in 20 of the release case
-    ## beside 3200 churning locks released a held build: twelve reads in a
-    ## row missed it; with sixteen, none in 20). A held lock is found by
-    ## the first read that sees it, so only a free lock pays for the rest.
+    ## How often a holder's watcher looks at the worker's descriptors.
   UnknownReleaseMillis* = 30_000
     ## How long a claimed holder keeps a lease whose locks it cannot see
-    ## (every read of `/proc/locks` failing) before it gives it back.
+    ## (the worker's descriptors cannot be read) before it gives it back.
+  UnknownReleaseEnvVar* = "RUNQUOTA_NIX_HOOK_UNKNOWN_RELEASE_MILLIS"
+    ## TEST-ONLY. In the hook's environment (the daemon's), a shorter bound
+    ## for its holders, so that a test can see the release without waiting
+    ## 30 s; it can only shorten the bound, to no less than a second.
   ReleaseMisses* = 3
     ## Consecutive free probes before a holder decides the build has ended.
     ## The lease therefore outlives its build by at most
@@ -258,13 +256,13 @@ const
   SessionValueLimit* = 64
     ## Bound on the priority and cache-TTL values taken from a client.
   ClaimLineLimit* = 1024 * 1024
-    ## Bound on one `claim` line from the hook to a darwin holder's watcher
+    ## Bound on one `claim` line from the hook to a holder's watcher
     ## (a worker pid and one lock path per output, each path at most
     ## `DrvPathLimit` plus an output name).
   HolderLineLimit* = 4096
     ## Bound on one line from a holder to the hook.
   WatcherReapMillis* = 10_000
-    ## How long a darwin watcher waits for its lease holder to give its
+    ## How long a watcher waits for its lease holder to give its
     ## lease back and exit before it kills it.
   SessionVars* = [SessionGroupEnvVar, SessionPriorityEnvVar,
     SessionCacheTtlEnvVar]
@@ -546,299 +544,97 @@ when defined(posix):
     result.setLen(got)
 
 # ---------------------------------------------------------------------------
-# /proc/locks
+# Lock probes: does the worker still hold a build's lock?
 # ---------------------------------------------------------------------------
+#
+# Both platforms answer from the WORKER'S OWN DESCRIPTORS, never from a
+# host-wide list: the worker keeps a lock file open exactly as long as it
+# holds Nix's lock on it (`PathLocks`, `src/libstore/unix/pathlocks.cc`: the
+# descriptor is kept only once its `flock` succeeded, and closing it is the
+# release). Reading another uid's descriptors needs root (darwin) or
+# ptrace-read access (Linux), which is why the probe runs in the holder's
+# root watcher. A probe answers 1 held, 0 free, -1 not known.
 
-type
-  ProcLock* = object
-    kind*: string   ## `FLOCK`, `POSIX`, `OFDLCK`, ...
-    pid*: int
-    major*, minor*: uint64
-    inode*: uint64
-
-proc parseProcLocks*(text: string): seq[ProcLock] =
-  ## Lines such as `1: FLOCK  ADVISORY  WRITE 3708106 00:2c:859165123 0 EOF`
-  ## (https://man7.org/linux/man-pages/man5/proc_locks.5.html). A blocked
-  ## waiter's line carries `->` after the number and is skipped: it holds
-  ## nothing. Malformed lines are skipped.
-  for line in text.splitLines():
-    let fields = line.splitWhitespace()
-    if fields.len < 6 or fields[1] == "->":
-      continue
-    let device = fields[5].split(':')
-    if device.len != 3: continue
-    try:
-      result.add(ProcLock(kind: fields[1], pid: parseInt(fields[4]),
-        major: fromHex[uint64](device[0]), minor: fromHex[uint64](device[1]),
-        inode: parseBiggestUInt(device[2])))
-    except ValueError:
-      discard
+proc fdinfoHoldsWriteFlock*(fdinfo: string): bool =
+  ## Whether a Linux `/proc/<pid>/fdinfo/<fd>` lists a write `flock` held
+  ## through that open file: a line `lock:\t<id>: FLOCK  ADVISORY  WRITE
+  ## <pid> <maj>:<min>:<ino> 0 EOF`. The kernel lists, under `lock:`, the
+  ## locks owned by that open file description (`show_fd_locks` in
+  ## `fs/locks.c`; https://man7.org/linux/man-pages/man5/proc_pid_fdinfo.5.html),
+  ## so a blocked waiter does not appear and each read is one snapshot of
+  ## one file's locks, taken under that inode's lock.
+  for line in fdinfo.splitLines():
+    if not line.startsWith("lock:"): continue
+    let fields = line["lock:".len .. ^1].splitWhitespace()
+    # <id>: <kind> <class> <type> ...; a waiter would carry `->` at [1].
+    if fields.len >= 4 and fields[1] == "FLOCK" and fields[3] == "WRITE":
+      return true
+  false
 
 when defined(posix):
-  proc deviceMajor(dev: Dev): uint64 =
-    ## glibc's `major()` for a 64-bit `dev_t`.
-    let d = uint64(dev)
-    ((d shr 32) and 0xfffff000'u64) or ((d shr 8) and 0x00000fff'u64)
-
-  proc deviceMinor(dev: Dev): uint64 =
-    let d = uint64(dev)
-    ((d shr 12) and 0xffffff00'u64) or (d and 0x000000ff'u64)
-
-  proc lockHeldBy*(locks: openArray[ProcLock]; path: string; pid: int): bool =
-    ## Whether `pid` holds a lock on the file now at `path`.
-    var info: Stat
-    if stat(path.cstring, info) != 0:
-      return false
-    let major = deviceMajor(info.st_dev)
-    let minor = deviceMinor(info.st_dev)
-    for lock in locks:
-      if lock.pid == pid and lock.inode == uint64(info.st_ino) and
-          lock.major == major and lock.minor == minor:
-        return true
-    false
+  proc lockFileIds(paths: openArray[string]): seq[(uint64, uint64)] =
+    ## The (device, inode) of each lock file now at its path; a path that
+    ## does not exist (Nix unlinks a lock file when it is done) has none.
+    for path in paths:
+      var info: Stat
+      if stat(path.cstring, info) == 0:
+        result.add((uint64(cast[uint32](info.st_dev)), uint64(info.st_ino)))
 
   when defined(macosx):
     proc lockProbe*(paths: openArray[string]; pid: int): int =
       ## Darwin: whether `pid` holds Nix's lock on one of `paths`: 1 held,
-      ## 0 free, -1 its descriptors could not all be read. Darwin has no
-      ## `/proc/locks`; the kernel's list of `pid`'s descriptors says which
-      ## files it has open and whether a `flock` was taken through each
-      ## (`fileLockProbe`). Reading another uid's list needs root, which
-      ## only the watcher of a root hook has.
-      var files: seq[(uint64, uint64)] = @[]
-      for path in paths:
-        var info: Stat
-        if stat(path.cstring, info) == 0:
-          files.add((uint64(cast[uint32](info.st_dev)), uint64(info.st_ino)))
+      ## 0 free, -1 its descriptors could not all be read. The kernel's
+      ## list of `pid`'s descriptors says which files it has open and
+      ## whether a `flock` was taken through each (`fileLockProbe`).
+      let files = lockFileIds(paths)
+      if files.len == 0: return 0
       fileLockProbe(pid, files)
 
-  type
-    LockTarget* = object
-      ## A lock file as `/proc/locks` names it: device and inode.
-      major*, minor*, inode*: uint64
-
-    LockLines* = proc (needle: string; visit: proc (line: string): bool): bool
-      ## One read of `/proc/locks`: calls `visit` with each line that
-      ## contains `needle` (a reader may pass others too) until it answers
-      ## true (found: the rest is not read), and answers false when the
-      ## file could not be read at all.
-
-  proc procLocksLineHolds*(line: string; pid: int; target: LockTarget): bool =
-    ## Whether one `/proc/locks` line is a lock `pid` holds on `target`.
-    ## The kernel writes `<id>: <kind> <mode> <type> <pid> <maj>:<min>:<ino>
-    ## <start> <end>` with `%02x` device numbers, which are a MINIMUM width
-    ## (`lock_get_status`, `fs/locks.c`): an NVMe device is `103:02`, a
-    ## tmpfs or overlay minor past 255 is `00:100`, so the fields are parsed
-    ## as numbers, never compared as two-digit text. A blocked waiter's line
-    ## (`<id>: -> ...`) holds nothing.
-    for lock in parseProcLocks(line):
-      if lock.pid == pid and lock.inode == target.inode and
-          lock.major == target.major and lock.minor == target.minor:
-        return true
-    false
-
-  proc unescapeMountPath(field: string): string =
-    ## A mount point as `/proc/self/mountinfo` writes it: space, tab,
-    ## newline and backslash as three-digit octal escapes (`\040`).
-    var i = 0
-    while i < field.len:
-      if field[i] == '\\' and i + 3 < field.len and
-          field[i + 1] in {'0' .. '7'} and field[i + 2] in {'0' .. '7'} and
-          field[i + 3] in {'0' .. '7'}:
-        result.add(char((ord(field[i + 1]) - 48) * 64 +
-          (ord(field[i + 2]) - 48) * 8 + (ord(field[i + 3]) - 48)))
-        i += 4
-      else:
-        result.add(field[i])
-        inc i
-
-  proc mountinfoDevice*(mountinfo: string; mountId: int; realPath: string;
-                        major, minor: var uint64): bool =
-    ## The device of the superblock a file is on, as `/proc/locks` names it
-    ## (`inode->i_sb->s_dev`): field 3 (`major:minor`, decimal) of its
-    ## mount's line in `/proc/self/mountinfo`
-    ## (https://man7.org/linux/man-pages/man5/proc_pid_mountinfo.5.html).
-    ## The mount is the one whose id is `mountId` (`statx` `STATX_MNT_ID`)
-    ## when that is known (>= 0), else the one whose mount point is the
-    ## longest prefix of `realPath` (the last such line: a later mount on
-    ## the same point hides an earlier one). `stat`'s `st_dev` can differ:
-    ## a btrfs subvolume reports an anonymous device of its own.
-    var bestLen = -1
-    for line in mountinfo.splitLines():
-      let fields = line.splitWhitespace()
-      if fields.len < 5: continue
-      let device = fields[2].split(':')
-      if device.len != 2: continue
-      var maj, mnr: uint64
-      try:
-        maj = uint64(parseBiggestUInt(device[0]))
-        mnr = uint64(parseBiggestUInt(device[1]))
-      except ValueError:
-        continue
-      if mountId >= 0:
-        var id = -1
-        try: id = parseInt(fields[0])
-        except ValueError: continue
-        if id == mountId:
-          major = maj
-          minor = mnr
-          return true
-      else:
-        let point = unescapeMountPath(fields[4])
-        let within = point == "/" or realPath == point or
-          realPath.startsWith(point & "/")
-        if within and point.len >= bestLen:
-          bestLen = point.len
-          major = maj
-          minor = mnr
-    bestLen >= 0
-
-  when defined(linux):
-    {.emit: """
-#include <sys/stat.h>
-#include <fcntl.h>
-static long long rq_mount_id(const char *path) {
-#if defined(STATX_MNT_ID)
-  struct statx st;
-  if (statx(AT_FDCWD, path, 0, STATX_MNT_ID, &st) != 0) return -1;
-  if ((st.stx_mask & STATX_MNT_ID) == 0) return -1;
-  return (long long)st.stx_mnt_id;
-#else
-  (void)path;
-  return -1;
-#endif
-}
-""".}
-    proc rqMountId(path: cstring): clonglong {.importc: "rq_mount_id", nodecl.}
-
-  type
-    LockFile* = object
-      ## A lock path and the device `/proc/locks` will name for it, found
-      ## once (the mount does not change; the inode does when Nix unlinks
-      ## and recreates the file, so it is read at every probe).
-      path*: string
-      major*, minor*: uint64
-      deviceKnown*: bool
-
-  proc resolveLockFiles*(paths: openArray[string];
-                         mountinfo = ""): seq[LockFile] =
-    ## Each path's superblock device: from `/proc/self/mountinfo` on Linux
-    ## (`mountinfoDevice`, `mountinfo` read when not given), else -- and
-    ## when that fails -- from `stat`.
-    var table = mountinfo
-    when defined(linux):
-      if table.len == 0:
-        try: table = readFile("/proc/self/mountinfo")
-        except IOError: table = ""
-    for path in paths:
-      var file = LockFile(path: path)
-      when defined(linux):
-        if table.len > 0:
-          let id = int(rqMountId(path.cstring))
-          var real = path
-          try: real = expandFilename(path)
-          except OSError: real = path
-          file.deviceKnown = mountinfoDevice(table, id, real, file.major,
-            file.minor)
-          if not file.deviceKnown and id >= 0:
-            file.deviceKnown = mountinfoDevice(table, -1, real, file.major,
-              file.minor)
-      if not file.deviceKnown:
-        var info: Stat
-        if stat(path.cstring, info) == 0:
-          file.major = deviceMajor(info.st_dev)
-          file.minor = deviceMinor(info.st_dev)
-          file.deviceKnown = true
-      result.add(file)
-
-  proc lockTargetsOf*(files: openArray[LockFile]): seq[LockTarget] =
-    ## The lock files now at their paths; a path that does not exist (Nix
-    ## unlinks a lock file when it is done with it) has none.
-    for file in files:
-      var info: Stat
-      if stat(file.path.cstring, info) == 0:
-        var target = LockTarget(major: deviceMajor(info.st_dev),
-          minor: deviceMinor(info.st_dev), inode: uint64(info.st_ino))
-        if file.deviceKnown:
-          target.major = file.major
-          target.minor = file.minor
-        result.add(target)
-
-  proc lockTargetsOf*(paths: openArray[string]): seq[LockTarget] =
-    lockTargetsOf(resolveLockFiles(paths))
-
-  proc procLocksProbe*(read: LockLines; targets: openArray[LockTarget];
-                       pid: int; scans = ProcLocksScans): int =
-    ## Whether `pid` holds a lock on one of `targets`: 1 held, 0 free, -1
-    ## not known (every read failed; a caller must not take that for
-    ## free). Reads `/proc/locks` up to `scans` times, because once is not
-    ## enough: the kernel produces it a page at a time and walks the lock
-    ## list again for each page (`seq_read`, `locks_start` in `fs/locks.c`),
-    ## so when locks ahead of ours are dropped between two pages, ours moves
-    ## back past the point already read and is missing from that read
-    ## although it was held throughout. Measured on home-pc (2026-11-28):
-    ## beside a process dropping and retaking 3200 flocks, 3225 of 60000
-    ## reads missed a held flock; beside per-lock churn, 8 of 60000. A read
-    ## that FINDS the lock is always right, so the first one that does
-    ## answers, and it stops reading there; only `scans` readable misses in
-    ## a row answer free. No target (every lock file already unlinked) is
-    ## free at once, with no read.
-    if targets.len == 0:
-      return 0
-    let wanted = @targets   # the line visitor below is a closure
-    # Only a line naming the pid as a field is parsed: a busy host has
-    # thousands of lines, and a probe reads them `ProcLocksScans` times.
-    let pidField = " " & $pid & " "
-    var readable = false
-    for _ in 0 ..< max(1, scans):
-      var found = false
-      let ok = read(pidField, proc (line: string): bool =
-        if pidField notin line: return false
-        for target in wanted:
-          if procLocksLineHolds(line, pid, target):
-            found = true
-            return true
-        false)
-      if found: return 1
-      if ok: readable = true
-    if readable: 0 else: -1
-
-  proc procLocksFile*(path = "/proc/locks"; chunkBytes = 16384): LockLines =
-    ## `path` (`/proc/locks`), read up to `chunkBytes` at a time -- the
-    ## kernel's `seq_read` returns about one page per read whatever the
-    ## buffer, so a held lock early in the file usually costs one page --
-    ## stopping at the probe's lock. Only the lines that contain the needle
-    ## are cut out and handed over: a probe of a free lock reads the whole
-    ## file up to `ProcLocksScans` times, and on a busy host that is
-    ## thousands of lines each time.
-    result = proc (needle: string; visit: proc (line: string): bool): bool =
-      let fd = posix.open(path.cstring, O_RDONLY or O_CLOEXEC)
-      if fd < 0:
-        return false
-      defer: discard posix.close(fd)
-      var chunk = newString(max(1, chunkBytes))
-      var carry = ""
+  elif defined(linux):
+    proc lockProbeAt*(procRoot: string; paths: openArray[string];
+                      pid: int): int =
+      ## Linux: whether `pid` holds Nix's lock on one of `paths`, from
+      ## `<procRoot>/<pid>/fd` and `.../fdinfo` (`procRoot` is `/proc`
+      ## except in tests): each descriptor whose file -- `stat` through the
+      ## `fd` link, which reaches the open file even once it is unlinked --
+      ## has the device and inode of one of the lock files now at `paths`,
+      ## and whose `fdinfo` lists a write `flock` (`fdinfoHoldsWriteFlock`).
+      ## 1 held; 0 free (no lock file left, or none held, or the worker
+      ## gone: `ENOENT`); -1 not known (the descriptors cannot be read).
+      let files = lockFileIds(paths)
+      if files.len == 0: return 0
+      let base = procRoot / $pid
+      let dir = opendir((base / "fd").cstring)
+      if dir == nil:
+        return if osLastError() == OSErrorCode(ENOENT): 0 else: -1
+      var names: seq[string] = @[]
       while true:
-        let n = posix.read(fd, addr chunk[0], chunk.len)
-        if n < 0:
-          if osLastError() == OSErrorCode(EINTR): continue
-          return false
-        if n == 0: break
-        carry.add(chunk[0 ..< n])
-        # Whole lines only: the tail after the last newline waits for the
-        # next chunk.
-        let complete = carry.rfind('\n') + 1
-        var at = carry.find(needle)
-        while at >= 0 and at < complete:
-          let lineStart = carry.rfind('\n', 0, at) + 1
-          var lineEnd = carry.find('\n', at)
-          if lineEnd < 0: lineEnd = carry.len
-          if visit(carry[lineStart ..< lineEnd]): return true
-          at = carry.find(needle, lineEnd)
-        carry = carry[complete .. ^1]
-      if carry.len > 0 and needle in carry:
-        discard visit(carry)
-      true
+        let entry = readdir(dir)
+        if entry == nil: break
+        let name = $cast[cstring](addr entry.d_name[0])
+        if name.len > 0 and name[0] != '.': names.add(name)
+      discard closedir(dir)
+      var unreadable = false
+      for name in names:
+        var info: Stat
+        if stat((base / "fd" / name).cstring, info) != 0:
+          continue   # closed since the listing, or not a file
+        let id = (uint64(cast[uint32](info.st_dev)), uint64(info.st_ino))
+        if id notin files: continue
+        try:
+          if fdinfoHoldsWriteFlock(readFile(base / "fdinfo" / name)):
+            return 1
+        except IOError:
+          unreadable = true
+      if unreadable: -1 else: 0
+
+    proc lockProbe*(paths: openArray[string]; pid: int): int =
+      lockProbeAt("/proc", paths, pid)
+
+  else:
+    proc lockProbe*(paths: openArray[string]; pid: int): int =
+      ## Elsewhere: not known.
+      -1
 
   proc procStartTimeOf*(pid: int; error: var OSErrorCode): string =
     ## Field 22 of `/proc/<pid>/stat`, the process's start time in clock
@@ -885,28 +681,37 @@ static long long rq_mount_id(const char *path) {
     else: -1
 
   when defined(linux):
-    proc syscallPidfdOpen(number: clong; pid: Pid; flags: cuint): clong {.
-      importc: "syscall", header: "<unistd.h>", varargs.}
-
-    const SysPidfdOpen = clong(434)
-      ## `pidfd_open(2)`, Linux >= 5.3, the same number on every
-      ## architecture (it is past the unified syscall table's split).
+    {.emit: """
+#include <unistd.h>
+#include <sys/syscall.h>
+#ifndef SYS_pidfd_open
+#define SYS_pidfd_open 434
+#endif
+static long rq_pidfd_open(int pid) {
+  return syscall(SYS_pidfd_open, pid, 0);
+}
+""".}
+    proc rqPidfdOpen(pid: cint): clong {.importc: "rq_pidfd_open", nodecl.}
 
     type
       WorkerWatch* = object
-        ## How a claimed holder knows its worker has exited: a pidfd when
-        ## the kernel gives one (readable once the process exits, whatever
-        ## `/proc` lets this user see), else the start-time pin.
+        ## How a watcher knows its worker has exited: a pidfd when the
+        ## kernel gives one (`pidfd_open(2)`, Linux >= 5.3; readable once the
+        ## process exits, whatever `/proc` lets anyone see, and close-on-exec
+        ## by default), else the start-time pin.
         pid*: int
         pidfd*: cint
         started*: string
 
+    var pidfdDisabledForTests* = false
+      ## Set by tests only, to exercise the start-time pin.
+
     proc watchWorker*(pid: int): WorkerWatch =
       result = WorkerWatch(pid: pid, pidfd: cint(-1))
-      let fd = syscallPidfdOpen(SysPidfdOpen, Pid(pid), 0)
+      let fd = if pidfdDisabledForTests: -1'i64
+               else: int64(rqPidfdOpen(cint(pid)))
       if fd >= 0:
         result.pidfd = cint(fd)
-        discard fcntl(result.pidfd, F_SETFD, FD_CLOEXEC)
       else:
         result.started = procStartTime(pid)
 
@@ -914,20 +719,18 @@ static long long rq_mount_id(const char *path) {
       ## 1 gone, 0 there, -1 not known (`startTimeVerdict`).
       if watch.pidfd >= 0:
         var fds = [TPollfd(fd: watch.pidfd, events: POLLIN)]
-        return if poll(addr fds[0], Tnfds(1), 0) > 0: 1 else: 0
+        let ready = poll(addr fds[0], Tnfds(1), 0)
+        if ready > 0 and (fds[0].revents and (POLLIN or POLLHUP)) != 0:
+          return 1
+        return 0
       var error: OSErrorCode
       let now = procStartTimeOf(watch.pid, error)
       startTimeVerdict(watch.started, now, error)
 
-  when not defined(macosx):
-    proc lockProbe*(files: openArray[LockFile]; pid: int): int =
-      ## Linux: as below, with the devices resolved once.
-      procLocksProbe(procLocksFile(), lockTargetsOf(files), pid)
-
-    proc lockProbe*(paths: openArray[string]; pid: int): int =
-      ## Linux: whether `pid` holds Nix's lock on one of `paths`: 1 held, 0
-      ## free, -1 not known (`procLocksProbe` on `/proc/locks`).
-      procLocksProbe(procLocksFile(), lockTargetsOf(paths), pid)
+    proc close*(watch: var WorkerWatch) =
+      if watch.pidfd >= 0:
+        discard posix.close(watch.pidfd)
+        watch.pidfd = -1
 
   proc anyLockHeldBy*(paths: openArray[string]; pid: int): bool =
     ## Whether the process `pid` holds Nix's lock on one of `paths` (a
@@ -1709,10 +1512,13 @@ type
     uid*, gid*: int
     endpointGroup*: int    ## -1: none (`endpointGroupFor`).
     unclaimedMillis*: int
+    unknownReleaseMillis*: int
+      ## How long unknown probes may last (`UnknownReleaseMillis`, or less
+      ## when the hook's test-only `UnknownReleaseEnvVar` says so).
 
 proc parseHoldArgs*(args: openArray[string]; options: var HoldOptions): bool =
   options = HoldOptions(uid: -1, gid: -1, endpointGroup: -1,
-    unclaimedMillis: 10_000)
+    unclaimedMillis: 10_000, unknownReleaseMillis: UnknownReleaseMillis)
   var i = 0
   try:
     while i < args.len:
@@ -1736,6 +1542,10 @@ proc parseHoldArgs*(args: openArray[string]; options: var HoldOptions): bool =
         if options.endpointGroup < 0 or
             options.endpointGroup > int(high(uint32)):
           return false
+      of "--unknown-release-millis":
+        # Only ever shorter than the default, and never below a second.
+        options.unknownReleaseMillis = clamp(parseInt(value), 1000,
+          UnknownReleaseMillis)
       of "--unclaimed-millis":
         options.unclaimedMillis = clamp(parseInt(value), 0, 3_600_000)
       else: return false
@@ -1785,9 +1595,9 @@ when defined(posix):
       elif waitMillis >= 0 and getMonoTime() >= deadline:
         return 0
 
-  when defined(macosx):
+  when true:
     proc watcherGone(): bool {.nimcall, gcsafe.} =
-      ## A darwin lease holder's test, while its request is queued, of
+      ## A lease holder's test, while its request is queued, of
       ## whether its watcher is still there: nothing is written on the pipe
       ## from the watcher before the claim, and a claim comes only after the
       ## grant, so standard input readable (data or end of file) means the
@@ -1841,23 +1651,7 @@ when defined(posix):
     proc prctlCall(option: cint; arg2: culong): cint {.
       varargs, importc: "prctl", header: "<sys/prctl.h>".}
 
-    const
-      PrSetPdeathsig = cint(1)
-      PrSetNoNewPrivs = cint(38)
-
-  proc tieToHook(tied: bool; hook: Pid) =
-    ## While its grant is unclaimed a holder dies with the hook that started
-    ## it, so no queued request outlives the hook (`PR_SET_PDEATHSIG`,
-    ## https://man7.org/linux/man-pages/man2/prctl.2.html; set after the
-    ## privilege drop, which clears it). Once claimed it must outlive the hook,
-    ## which the worker kills as soon as its build operation is over.
-    ## (Darwin has no `PR_SET_PDEATHSIG`; its watcher stands in for it, see
-    ## `watchHolder`.)
-    when defined(linux):
-      discard prctlCall(PrSetPdeathsig,
-        culong(if tied: SIGKILL else: cint(0)))
-      if tied and getppid() != hook:
-        quit(0)
+    const PrSetNoNewPrivs = cint(38)
 
   type
     HeldUntil = proc (worker: int; locks: seq[string];
@@ -1874,6 +1668,7 @@ when defined(posix):
       firstFreeMillis*: int64  ## When the first of them was taken.
       unknownSince*: int64     ## When unknown probes began; -1: none.
       warnedUnknown*: bool     ## The client was told it cannot be seen.
+      unknownBoundMillis*: int ## How long unknown probes may last.
 
     ReleaseStep* = enum
       rsHold            ## Keep the lease; probe again.
@@ -1883,8 +1678,9 @@ when defined(posix):
       rsReleaseUnknown  ## `UnknownReleaseMillis` of unknown probes in a
                         ## row: give it back, and tell the client.
 
-  proc initReleaseState*(): ReleaseState =
-    ReleaseState(unknownSince: -1)
+  proc initReleaseState*(unknownBoundMillis = UnknownReleaseMillis):
+      ReleaseState =
+    ReleaseState(unknownSince: -1, unknownBoundMillis: unknownBoundMillis)
 
   proc releaseStep*(state: var ReleaseState; probe: int;
                     nowMillis: int64): ReleaseStep =
@@ -1909,7 +1705,7 @@ when defined(posix):
     else:
       state.freeRun = 0
       if state.unknownSince < 0: state.unknownSince = nowMillis
-      if nowMillis - state.unknownSince >= UnknownReleaseMillis:
+      if nowMillis - state.unknownSince >= state.unknownBoundMillis:
         rsReleaseUnknown
       elif not state.warnedUnknown:
         state.warnedUnknown = true
@@ -1923,6 +1719,7 @@ when defined(posix):
   proc probeUntilFree*(probe: proc (): int; workerGone: proc (): int;
                        warn: proc (message: string);
                        stop: proc (): bool = nil;
+                       unknownBoundMillis = UnknownReleaseMillis;
                        clock: proc (): int64 = monoMillis;
                        pause: proc (millis: int) = nil): string =
     ## Probes every `ProbeMillis` until `releaseStep` says to give the lease
@@ -1933,7 +1730,7 @@ when defined(posix):
     ## a test can hold the holder to without the daemon's or the observer's
     ## latency), `unknown <ms>`, `gone` or `stopped`. `clock` and `pause`
     ## are injectable so that the decision can be driven by a script.
-    var state = initReleaseState()
+    var state = initReleaseState(unknownBoundMillis)
     while true:
       if pause != nil: pause(ProbeMillis) else: sleep(ProbeMillis)
       if stop != nil and stop(): return "stopped"
@@ -1942,15 +1739,15 @@ when defined(posix):
       case state.releaseStep(probe(), now)
       of rsHold: discard
       of rsWarnUnknown:
-        warn("cannot see this build's locks (/proc/locks unreadable); " &
-          "its lease is held until they can be seen, at most " &
-          $(UnknownReleaseMillis div 1000) & " s")
+        warn("cannot see the build's locks (the worker's descriptors " &
+          "cannot be read); its lease is held until they can be seen, at " &
+          "most " & $(unknownBoundMillis div 1000) & " s")
       of rsReleaseFree:
         return "free " & $state.freeRun & " " & $(now - state.firstFreeMillis)
       of rsReleaseUnknown:
-        warn("still cannot see this build's locks after " &
-          $(UnknownReleaseMillis div 1000) & " s; its lease is given " &
-          "back and the build runs unadmitted")
+        warn("still cannot see the build's locks after " &
+          $(unknownBoundMillis div 1000) & " s; its lease is given back " &
+          "and the build runs unadmitted")
         return "unknown " & $(now - state.unknownSince)
 
   proc holdLease(options: HoldOptions; clientVersion: string;
@@ -2027,221 +1824,198 @@ when defined(posix):
     discard emit("released " & how)
     0
 
-  when not defined(macosx):
-    proc runHolder*(args: seq[string]; clientVersion: string): int =
-      ## `runquota nix-build-hook --hold ...`: one lease for one derivation
-      ## build (`holdLease`). It drops to the requester, ties itself to the
-      ## hook until its grant is claimed, and once claimed holds the lease
-      ## while the worker holds the build's output locks (`/proc/locks`).
-      closeInheritedFds()
-      # A write to a pipe whose reader is gone (the hook, after its build
-      # operation) is an error to handle, not a signal that kills the
-      # holder before it gives its lease back.
-      signal(SIGPIPE, SIG_IGN)
-      var options: HoldOptions
-      if not parseHoldArgs(args, options):
-        discard emit("refused bad holder arguments")
-        return 2
-      let hook = getppid()
-      try:
-        discard dropPrivilegesWith(systemCredentialOps(), options.uid,
-          options.gid, options.endpointGroup)
-      except CatchableError as failure:
-        discard emit("refused cannot act as the requester: " & failure.msg)
-        return 1
-      when defined(linux):
-        # Nothing this process could exec may gain privileges again.
-        discard prctlCall(PrSetNoNewPrivs, culong(1), culong(0), culong(0),
-          culong(0))
-      # Out of the hook's process group: the worker kills that group when its
-      # build operation ends, and a claimed holder still has to give its lease
-      # back after that.
-      discard setsid()
-      tieToHook(true, hook)
-      holdLease(options, clientVersion, cancelled = nil,
-        onClaim = proc () = tieToHook(false, hook),
-        heldUntil = proc (worker: int; locks: seq[string];
-                          input: ref LineReader): string =
-          # The worker is pinned by its start time (field 22 of
-          # /proc/<pid>/stat), so a reused pid is a gone worker.
-          let watch = watchWorker(worker)
-          if watch.workerGone() == 1: return "gone"
-          let files = resolveLockFiles(locks)
-          probeUntilFree(
-            probe = proc (): int = lockProbe(files, worker),
-            workerGone = proc (): int = watch.workerGone(),
-            warn = proc (message: string) = discard emit("warn " & message)))
+  proc childExited(child: Pid): bool =
+    ## Whether the watcher's lease holder has exited (it is reaped then).
+    var status: cint
+    let reaped = waitpid(child, status, WNOHANG)
+    reaped == child or (reaped < 0 and osLastError() != OSErrorCode(EINTR))
 
-  else:
-    proc childExited(child: Pid): bool =
-      ## Whether the watcher's lease holder has exited (it is reaped then).
-      var status: cint
-      let reaped = waitpid(child, status, WNOHANG)
-      reaped == child or (reaped < 0 and osLastError() != OSErrorCode(EINTR))
+  proc reapWithin(child: Pid; millis: int) =
+    ## Waits for the lease holder to exit, and kills it (its own child, by
+    ## a pid that cannot be reused before it is reaped) if it has not
+    ## within `millis`.
+    let deadline = getMonoTime() + initDuration(milliseconds = millis)
+    while getMonoTime() < deadline:
+      if childExited(child): return
+      sleep(20)
+    discard kill(child, SIGKILL)
+    var status: cint
+    discard waitpid(child, status, 0)
 
-    proc reapWithin(child: Pid; millis: int) =
-      ## Waits for the lease holder to exit, and kills it (its own child, by
-      ## a pid that cannot be reused before it is reaped) if it has not
-      ## within `millis`.
-      let deadline = getMonoTime() + initDuration(milliseconds = millis)
-      while getMonoTime() < deadline:
-        if childExited(child): return
-        sleep(20)
-      discard kill(child, SIGKILL)
-      var status: cint
-      discard waitpid(child, status, 0)
+  proc watchHolder(child: Pid; toChild: cint;
+                   unknownBoundMillis: int): int =
+    ## THE WATCHER, on Linux and darwin. It keeps the hook's credential
+    ## (root, under a multi-user daemon) because only root -- with
+    ## ptrace-read access, on Linux -- can read the descriptors of the root
+    ## worker, and a requester cannot limit it (`prlimit` needs the same
+    ## uid). It does nothing a user could steer: its only input is the
+    ## hook's `claim` line (the hook is root too) and the kernel's view of
+    ## the worker. Its only output is the pipe to its own lease holder: the
+    ## claim it forwards, `warn` lines for the client (it cannot see the
+    ## build's locks), a `release` line saying how it decided, and the end
+    ## of the pipe, after which the lease holder gives the lease back. It
+    ## writes nothing to the hook, opens nothing but the worker's `/proc`
+    ## entries (Linux) and takes no lock.
+    ##
+    ## * Before the claim it watches the hook: the hook's end of standard
+    ##   input closing means the hook is gone, and the queued lease holder
+    ##   is killed (this replaces `PR_SET_PDEATHSIG`).
+    ## * It forwards the claim to the lease holder and from then on
+    ##   ignores the hook, which the worker kills when its build operation
+    ##   ends while the build it claimed may still be running.
+    ## * It probes every `ProbeMillis` whether the worker still holds a
+    ##   `flock` on one of the build's output locks (`lockProbe`), and
+    ##   decides by `releaseStep`: three free probes, or
+    ##   `unknownBoundMillis` of probes that could not tell, or the worker
+    ##   gone (a pidfd on Linux, else the start-time pin; on darwin the
+    ##   start time from `libproc`).
+    # Standard output and error are the pipe to the hook, and they belong
+    # to the lease holder: the hook reads the end of that pipe as the
+    # holder's exit, which must not wait for this process.
+    let devNull = posix.open("/dev/null", O_RDWR)
+    if devNull >= 0:
+      discard dup2(devNull, 1)
+      discard dup2(devNull, 2)
+      discard posix.close(devNull)
+    var fromHook = LineReader(fd: 0, limit: ClaimLineLimit)
+    var line = ""
+    while true:
+      if childExited(child):
+        return 0
+      let got = fromHook.readLine(ProbeMillis, line)
+      if got < 0:
+        # The hook is gone before it claimed this lease.
+        discard kill(child, SIGKILL)
+        var status: cint
+        discard waitpid(child, status, 0)
+        return 0
+      if got == 1 and line.startsWith("claim "):
+        break
+    let fields = line["claim ".len .. ^1].split('\t')
+    var worker = 0
+    try: worker = parseInt(fields[0])
+    except ValueError: worker = 0
+    let forwarded = line & "\n"
+    var sent = 0
+    while sent < forwarded.len:
+      let n = posix.write(toChild, unsafeAddr forwarded[sent],
+        forwarded.len - sent)
+      if n > 0:
+        sent += n
+      elif n < 0 and osLastError() == OSErrorCode(EINTR):
+        continue
+      else:
+        break   # the lease holder is gone; childExited ends the watch
 
-    proc watchHolder(child: Pid; toChild: cint): int =
-      ## THE WATCHER, darwin's stand-in for `/proc/locks` and
-      ## `PR_SET_PDEATHSIG`. It keeps the hook's credential (root, under a
-      ## multi-user daemon) because only root can read the descriptors of
-      ## the root worker, and it does nothing a user could steer: its only
-      ## input is the hook's `claim` line (the hook is root too); it reads
-      ## the kernel's view of the worker; its only output is closing the
-      ## pipe to its lease holder, which then gives the lease back. It
-      ## writes nothing to the hook, opens no file and takes no lock.
-      ##
-      ## * Before the claim it watches the hook: the hook's end of standard
-      ##   input closing means the hook is gone, and the queued lease holder
-      ##   is killed, as `PR_SET_PDEATHSIG` kills a Linux holder.
-      ## * It forwards the claim to the lease holder and from then on
-      ##   ignores the hook, which the worker kills when its build operation
-      ##   ends while the build it claimed may still be running.
-      ## * It probes every `ProbeMillis` whether the worker -- the same
-      ##   process, by its start time -- still holds a `flock` on one of the
-      ##   build's output locks (`anyLockHeldBy`), and after `ReleaseMisses`
-      ##   free probes, or once the worker is gone, closes the pipe.
-      # Standard output and error are the pipe to the hook, and they belong
-      # to the lease holder: the hook reads the end of that pipe as the
-      # holder's exit, which must not wait for this process.
-      let devNull = posix.open("/dev/null", O_RDWR)
-      if devNull >= 0:
-        discard dup2(devNull, 1)
-        discard dup2(devNull, 2)
-        discard posix.close(devNull)
-      var fromHook = LineReader(fd: 0, limit: ClaimLineLimit)
-      var line = ""
-      while true:
-        if childExited(child):
-          return 0
-        let got = fromHook.readLine(ProbeMillis, line)
-        if got < 0:
-          # The hook is gone before it claimed this lease.
-          discard kill(child, SIGKILL)
-          var status: cint
-          discard waitpid(child, status, 0)
-          return 0
-        if got == 1 and line.startsWith("claim "):
-          break
-      let fields = line["claim ".len .. ^1].split('\t')
-      var worker = 0
-      try: worker = parseInt(fields[0])
-      except ValueError: worker = 0
-      let forwarded = line & "\n"
-      var sent = 0
-      while sent < forwarded.len:
-        let n = posix.write(toChild, unsafeAddr forwarded[sent],
-          forwarded.len - sent)
-        if n > 0:
-          sent += n
-        elif n < 0 and osLastError() == OSErrorCode(EINTR):
-          continue
-        else:
-          break   # the lease holder is gone; childExited ends the watch
-
+    let locks = fields[1 .. ^1]
+    when defined(macosx):
       var identity: ProcessIdentity
       let known = worker > 0 and processIdentity(worker, identity)
-      let locks = fields[1 .. ^1]
-      let how = if not known: "gone" else: probeUntilFree(
-        probe = proc (): int = lockProbe(locks, worker),
-        workerGone = proc (): int =
-          var now: ProcessIdentity
-          if not processIdentity(worker, now) or
-              not sameProcess(now, identity): 1 else: 0,
-        # The watcher writes nothing to the hook: its lease holder passes
-        # the warning on.
-        warn = proc (message: string) =
-          let line = "warn " & message & "\n"
-          discard posix.write(toChild, line.cstring, line.len),
-        # It gave up (its grant was already gone) or was killed.
-        stop = proc (): bool = childExited(child))
-      if how == "stopped":
-        return 0
-      # How the release was decided, then the end of the pipe: the lease
-      # holder gives the lease back and reports it.
-      let report = "release " & how & "\n"
-      discard posix.write(toChild, report.cstring, report.len)
-      discard posix.close(toChild)
-      reapWithin(child, WatcherReapMillis)
-      0
+      let workerGone = proc (): int =
+        var now: ProcessIdentity
+        if not processIdentity(worker, now) or
+            not sameProcess(now, identity): 1 else: 0
+    elif defined(linux):
+      var watch = watchWorker(worker)
+      defer: watch.close()
+      let known = worker > 0 and watch.workerGone() != 1
+      let workerGone = proc (): int = watch.workerGone()
+    else:
+      let known = false
+      let workerGone = proc (): int = 1
+    let how = if not known: "gone" else: probeUntilFree(
+      probe = proc (): int = lockProbe(locks, worker),
+      workerGone = workerGone,
+      unknownBoundMillis = unknownBoundMillis,
+      # The watcher writes nothing to the hook: its lease holder passes
+      # the warning on.
+      warn = proc (message: string) =
+        let line = "warn " & message & "\n"
+        discard posix.write(toChild, line.cstring, line.len),
+      # It gave up (its grant was already gone) or was killed.
+      stop = proc (): bool = childExited(child))
+    if how == "stopped":
+      return 0
+    # How the release was decided, then the end of the pipe: the lease
+    # holder gives the lease back and reports it.
+    let report = "release " & how & "\n"
+    discard posix.write(toChild, report.cstring, report.len)
+    discard posix.close(toChild)
+    reapWithin(child, WatcherReapMillis)
+    0
 
-    proc runHolder*(args: seq[string]; clientVersion: string): int =
-      ## `runquota nix-build-hook --hold ...` on darwin: TWO PROCESSES. The
-      ## process the hook starts stays as the hook's user and becomes the
-      ## watcher (`watchHolder`); its child drops to the requester and holds
-      ## the lease (`holdLease`). The child talks to the hook directly on
-      ## standard output; its standard input is a pipe from the watcher,
-      ## which forwards the claim and closes the pipe when the build is over.
-      closeInheritedFds()
-      var options: HoldOptions
-      if not parseHoldArgs(args, options):
-        discard emit("refused bad holder arguments")
-        return 2
-      # A write to a pipe whose reader is gone is an error to handle, not a
-      # signal that kills the process.
-      signal(SIGPIPE, SIG_IGN)
-      # Out of the hook's process group, both processes: the worker kills
-      # that group when its build operation ends, and a claimed lease must
-      # still be given back after that.
-      discard setsid()
-      var toChild: array[2, cint]
-      if pipe(toChild) != 0:
-        discard emit("refused cannot create the holder's pipe: " &
-          osErrorMsg(osLastError()))
-        return 1
-      let child = fork()
-      if child < 0:
-        discard emit("refused cannot fork the holder: " &
-          osErrorMsg(osLastError()))
-        return 1
-      if child == 0:
-        # The lease holder.
-        discard posix.close(toChild[1])
-        discard dup2(toChild[0], 0)
-        discard posix.close(toChild[0])
-        # THE FORKED CHILD NEVER RETURNS into the caller's code: whatever
-        # happens, it ends here with `exitnow` (no exit handlers of the
-        # process it was forked from run).
-        var code = 1
-        try:
-          try:
-            discard dropPrivilegesWith(systemCredentialOps(), options.uid,
-              options.gid, options.endpointGroup)
-          except CatchableError as failure:
-            discard emit("refused cannot act as the requester: " &
-              failure.msg)
-            exitnow(1)
-          code = holdLease(options, clientVersion,
-            cancelled = watcherGone,
-            onClaim = nil,
-            heldUntil = proc (worker: int; locks: seq[string];
-                              input: ref LineReader): string =
-              # Until the watcher closes the pipe (or dies), keeping how
-              # the watcher decided and passing its warnings to the hook.
-              # The same reader as the claim's: a watcher that decides at
-              # once writes its release right behind the claim.
-              result = "watcher gone"
-              var line = ""
-              while input[].readLine(-1, line) >= 0:
-                if line.startsWith("release "):
-                  result = line["release ".len .. ^1]
-                elif line.startsWith("warn "):
-                  discard emit(line))
-        except CatchableError, Defect:
-          code = 1
-        exitnow(cint(code))
+  proc runHolder*(args: seq[string]; clientVersion: string): int =
+    ## `runquota nix-build-hook --hold ...`: TWO PROCESSES. The
+    ## process the hook starts stays as the hook's user and becomes the
+    ## watcher (`watchHolder`); its child drops to the requester and holds
+    ## the lease (`holdLease`). The child talks to the hook directly on
+    ## standard output; its standard input is a pipe from the watcher,
+    ## which forwards the claim and closes the pipe when the build is over.
+    closeInheritedFds()
+    var options: HoldOptions
+    if not parseHoldArgs(args, options):
+      discard emit("refused bad holder arguments")
+      return 2
+    # A write to a pipe whose reader is gone is an error to handle, not a
+    # signal that kills the process.
+    signal(SIGPIPE, SIG_IGN)
+    # Out of the hook's process group, both processes: the worker kills
+    # that group when its build operation ends, and a claimed lease must
+    # still be given back after that.
+    discard setsid()
+    var toChild: array[2, cint]
+    if pipe(toChild) != 0:
+      discard emit("refused cannot create the holder's pipe: " &
+        osErrorMsg(osLastError()))
+      return 1
+    let child = fork()
+    if child < 0:
+      discard emit("refused cannot fork the holder: " &
+        osErrorMsg(osLastError()))
+      return 1
+    if child == 0:
+      # The lease holder.
+      discard posix.close(toChild[1])
+      discard dup2(toChild[0], 0)
       discard posix.close(toChild[0])
-      watchHolder(child, toChild[1])
+      # THE FORKED CHILD NEVER RETURNS into the caller's code: whatever
+      # happens, it ends here with `exitnow` (no exit handlers of the
+      # process it was forked from run).
+      var code = 1
+      try:
+        try:
+          discard dropPrivilegesWith(systemCredentialOps(), options.uid,
+            options.gid, options.endpointGroup)
+        except CatchableError as failure:
+          discard emit("refused cannot act as the requester: " &
+            failure.msg)
+          exitnow(1)
+        when defined(linux):
+          # Nothing the lease holder could exec may gain privileges again
+          # (darwin has no equivalent; it execs nothing).
+          discard prctlCall(PrSetNoNewPrivs, culong(1), culong(0),
+            culong(0), culong(0))
+        code = holdLease(options, clientVersion,
+          cancelled = watcherGone,
+          onClaim = nil,
+          heldUntil = proc (worker: int; locks: seq[string];
+                            input: ref LineReader): string =
+            # Until the watcher closes the pipe (or dies), keeping how
+            # the watcher decided and passing its warnings to the hook.
+            # The same reader as the claim's: a watcher that decides at
+            # once writes its release right behind the claim.
+            result = "watcher gone"
+            var line = ""
+            while input[].readLine(-1, line) >= 0:
+              if line.startsWith("release "):
+                result = line["release ".len .. ^1]
+              elif line.startsWith("warn "):
+                discard emit(line))
+      except CatchableError, Defect:
+        code = 1
+      exitnow(cint(code))
+    discard posix.close(toChild[0])
+    watchHolder(child, toChild[1], options.unknownReleaseMillis)
 
 # ---------------------------------------------------------------------------
 # The hook
@@ -2304,6 +2078,12 @@ when defined(posix):
       "--cpu-milli", $(cpus * 1000),
       "--memory-bytes", $(DefaultHookMemoryPerSlot * uint64(cpus)),
       "--unclaimed-millis", $unclaimed]
+    # Test-only: a shorter bound on unknown probes, from the hook's own
+    # environment (the daemon's, which a client cannot set); the holder
+    # clamps it to [1 s, `UnknownReleaseMillis`].
+    let shorter = getEnv(UnknownReleaseEnvVar)
+    if shorter.len > 0:
+      args.add(["--unknown-release-millis", shorter])
     if state.requester.uid >= 0:
       args.add(["--uid", $state.requester.uid])
       args.add(["--gid", $(if state.requester.gid >= 0: state.requester.gid
@@ -2320,7 +2100,7 @@ when defined(posix):
     ## cannot be reused before it is waited for). SIGKILL, so a stopped
     ## holder cannot hold the worker here.
     ##
-    ## On darwin the process is the watcher, and the lease holder is its
+    ## The process is the watcher, and the lease holder is its
     ## child, running as the requester, who can stop it (same uid) so that
     ## it never notices its watcher die. The watcher made itself a process
     ## group leader (`setsid`) before it forked, so the group is killed
@@ -2330,7 +2110,7 @@ when defined(posix):
     ## between the two is not killed here; it stops waiting when it sees
     ## its watcher's pipe close, unless its requester stopped it.)
     try:
-      when defined(macosx):
+      block:
         let pid = Pid(holder.process.processID)
         discard kill(-pid, SIGKILL)
       if holder.process.running:
