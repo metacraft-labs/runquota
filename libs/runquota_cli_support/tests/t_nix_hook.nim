@@ -309,6 +309,16 @@ else:
           check lockProbeAt(root, [lock], 4242) == -1
         setFilePermissions(root / "4242" / "fd",
           {fpUserRead, fpUserWrite, fpUserExec})
+        # A lock path that cannot be stat'ed for another reason than its
+        # absence (EACCES: a directory on the way cannot be searched) is not
+        # proof that Nix unlinked it: unknown, never free.
+        createDir(root / "guarded")
+        writeFile(root / "guarded" / "in.lock", "")
+        setFilePermissions(root / "guarded", {fpUserRead})
+        if getuid() != 0:
+          check lockProbeAt(root, [root / "guarded" / "in.lock"], 4242) == -1
+        setFilePermissions(root / "guarded",
+          {fpUserRead, fpUserWrite, fpUserExec})
         # A link that names another file is not looked at any further: a
         # dead NFS mount behind it cannot stall the probe.
         createSymlink("/nonexistent/elsewhere", root / "4242" / "fd" / "5")

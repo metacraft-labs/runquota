@@ -668,11 +668,15 @@ when defined(posix):
       ## gone; any other error (`EACCES` from an LSM that denies root's
       ## ptrace-read while the listing works) is not known, never free.
       var ids: seq[(uint64, uint64)] = @[]
+      var unknown = false
       for file in files:
         var info: Stat
         if stat(file.path.cstring, info) == 0:
           ids.add((uint64(cast[uint32](info.st_dev)), uint64(info.st_ino)))
-      if ids.len == 0: return 0
+        elif osLastError() notin [OSErrorCode(ENOENT), OSErrorCode(ENOTDIR)]:
+          # Not proof that the file was unlinked (an LSM, a hung mount).
+          unknown = true
+      if ids.len == 0: return (if unknown: -1 else: 0)
       if worker < 0: return -1
       let fdDir = openatC(worker, "fd", O_RDONLY or O_CLOEXEC or ODirectoryC)
       if fdDir < 0:
@@ -688,7 +692,6 @@ when defined(posix):
         if entry == nil: break
         let name = $cast[cstring](addr entry.d_name[0])
         if name.len > 0 and name[0] != '.': names.add(name)
-      var unknown = false
       var link = newString(4096)
       for name in names:
         let n = readlinkatC(fdDir, name.cstring, link.cstring,
