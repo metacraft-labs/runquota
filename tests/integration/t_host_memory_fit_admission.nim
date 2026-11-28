@@ -577,7 +577,7 @@ when defined(linux):
       let light = session.offer(93, 256'u64 * MiB)
       check light.queued
       checkpoint light.diagnostic.detail
-      check "(10.00 GiB)" in light.diagnostic.detail
+      check "(8.00 GiB) and one floor of 2.00 GiB" in light.diagnostic.detail
       check light.diagnostic.detail.count("lease ") == 1
       holder.lease.release()
       writeMeminfo(procRoot, 64'u64 * GiB, 11'u64 * GiB)

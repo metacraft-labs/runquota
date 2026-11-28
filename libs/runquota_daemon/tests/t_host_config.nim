@@ -165,7 +165,7 @@ suite "host config: the built-in memory budget":
     check FallbackMemoryBudgetBytes == 17_179_869_184'u64
 
   test "is what defaultDaemonConfig uses on this host":
-    let physical = hostPhysicalMemoryBytes()
+    let physical = hostPhysicalMemoryBytes(memoryProcRootFromEnvironment())
     # Every platform RunQuota runs on reads it; a 0 here is a broken backend.
     check physical > 0'u64
     let config = defaultDaemonConfig(defaultEndpoint())

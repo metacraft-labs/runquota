@@ -77,7 +77,9 @@ const DefaultAdmissionHorizonMillis* = 10_000'i64
   ## `admission.horizon`: how far ahead a reclaimed grant's CPU must be
   ## predicted free.
 
-proc defaultDaemonConfig*(endpoint = defaultEndpoint()): DaemonConfig =
+proc defaultDaemonConfig*(endpoint = defaultEndpoint();
+                          procRoot = memoryProcRootFromEnvironment()):
+    DaemonConfig =
   ## The built-in budget is proportional to the host: one core per logical
   ## processor, and `DefaultMemoryBudgetPercent` (75%) of physical memory --
   ## the flat 16 GiB it replaced (`FallbackMemoryBudgetBytes`) survives only
@@ -86,7 +88,9 @@ proc defaultDaemonConfig*(endpoint = defaultEndpoint()): DaemonConfig =
   ## small for a workstation and too large for a laptop, and a host file
   ## remains the way to say anything else.
   let cpu = milliCpu(max(1, countProcessors()) * 1000)
-  let memory = bytes(defaultMemoryBudgetBytes(hostPhysicalMemoryBytes()))
+  # THE ONE ROOT, chosen here and kept in the config: the budget below and
+  # every sample the daemon takes read it (`initDaemon`).
+  let memory = bytes(defaultMemoryBudgetBytes(hostPhysicalMemoryBytes(procRoot)))
   # THE DAEMON'S OWN EXECUTABLE, read once here so every denial can name it
   # (`refusedByText`). A DIAGNOSTIC MUST NEVER BE THE THING THAT FAILS: a
   # platform that will not answer leaves the path empty and the denial names
@@ -117,6 +121,7 @@ proc defaultDaemonConfig*(endpoint = defaultEndpoint()): DaemonConfig =
     pressureFile: "",
     pressureRequired: false,
     memoryPressureHeavyBytes: bytes(512'u64 * 1024'u64 * 1024'u64),
+    procRoot: procRoot,
     memoryFloorBytes: DefaultMemoryFloorBytes,
     memoryWarningPct: DefaultMemoryWarningPct,
     memoryCriticalPct: DefaultMemoryCriticalPct,
@@ -896,7 +901,9 @@ proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
     # memory budget's `hostPhysicalMemoryBytes` takes. The total is
     # `MemTotal` alone (no arcstats read at start); every pass's sample
     # replaces it.
-    result.memoryProcRoot = memoryProcRootFromEnvironment()
+    result.memoryProcRoot =
+      if effectiveConfig.procRoot.len > 0: effectiveConfig.procRoot
+      else: "/proc"
     result.hostMemoryTotalBytes = hostPhysicalMemoryBytes(result.memoryProcRoot)
   for row in loadLearnedEstimates(effectiveConfig.estimateDbPath):
     # A cleared declaration is no declaration: a reset deletes its row, and
@@ -1854,12 +1861,13 @@ proc configuredPressureAvailable(daemon: var RunQuotaDaemon): bool =
     raw in ["low", "normal", "ok", "warning", "warn", "critical", "crit"]
 
 proc setAsideText(daemon: RunQuotaDaemon): string =
-  ## "lease 12 (10.00 GiB), lease 15 (6.00 GiB)": what a light request held
-  ## by the set-aside waits behind.
+  ## "lease 12 (8.00 GiB), lease 15 (3.00 GiB) and one floor of 2.00 GiB":
+  ## what a light request held by the set-aside waits behind.
   var parts: seq[string] = @[]
   for id, bytes in daemon.memoryPass.setAsideFor.pairs:
     parts.add("lease " & $id & " (" & gib(bytes) & ")")
-  parts.join(", ")
+  parts.join(", ") & " and one floor of " &
+    gib(daemon.memoryPass.setAsideFloorBytes)
 
 proc hostMemoryAllows(daemon: var RunQuotaDaemon; leaseId: uint64;
                       resources: ResourceVector;
@@ -1909,10 +1917,15 @@ proc hostMemoryAllows(daemon: var RunQuotaDaemon; leaseId: uint64;
       return false
     return true
   let own = daemon.memoryPass.setAsideFor.getOrDefault(leaseId, 0'u64)
+  # The OTHER requests' memory set aside. The floor is not among it: this
+  # request's own judgement adds the floor once (one floor for all).
   let others =
     if withinReservation: 0'u64
-    else: daemon.memoryPass.setAsideBytes - min(own,
-      daemon.memoryPass.setAsideBytes)
+    else:
+      let shares = daemon.memoryPass.setAsideBytes -
+        min(daemon.memoryPass.setAsideFloorBytes,
+          daemon.memoryPass.setAsideBytes)
+      shares - min(own, shares)
   let verdict = judgeMemoryFit(memory, resources.memory.value,
     daemon.memoryPass.grantedBytes, daemon.config.memoryFloorBytes,
     daemon.config.memoryWarningPct, daemon.config.memoryCriticalPct,
@@ -1921,9 +1934,13 @@ proc hostMemoryAllows(daemon: var RunQuotaDaemon; leaseId: uint64;
     # It is granted next (every caller grants on true): its share of the
     # set-aside becomes a grant of the pass instead.
     if own > 0'u64:
-      daemon.memoryPass.setAsideBytes -= min(own,
-        daemon.memoryPass.setAsideBytes)
       daemon.memoryPass.setAsideFor.del(leaseId)
+      if daemon.memoryPass.setAsideFor.len == 0:
+        daemon.memoryPass.setAsideBytes = 0'u64
+        daemon.memoryPass.setAsideFloorBytes = 0'u64
+      else:
+        daemon.memoryPass.setAsideBytes -= min(own,
+          daemon.memoryPass.setAsideBytes)
     return true
   daemon.memoryPass.held[leaseId] = diagnostic(diagDenied,
     "waiting on host memory", verdict.detail)
@@ -5363,7 +5380,8 @@ proc enforceBenchmarkBounds(daemon: var RunQuotaDaemon) =
       dec daemon.activeBenchmarkCount
 
 proc denyQueuedThatCannotFit(daemon: var RunQuotaDaemon;
-                             deniedBecause: string) =
+                             deniedBecause: string;
+                             counted = rejectBudget) =
   ## Deny every queued host lease that can NEVER fit what is in force now
   ## (`possible`): delivered on its session's next `GrantNext`, with the
   ## reason a fresh request of its size gets. Used after a budget change
@@ -5390,8 +5408,9 @@ proc denyQueuedThatCannotFit(daemon: var RunQuotaDaemon;
       lease.leaseDecision(leaseDecisionDenied, diagnostic(diagDenied, reason,
         deniedBecause & "; " & daemon.refusedByText())))
     # Refused after queueing, but for the reason a fresh request of its size
-    # would be: it can never fit the budget now in force.
-    daemon.admission.noteRejected(rejectBudget)
+    # would be: it can never fit the budget now in force. Counted under
+    # `counted`: a shrunk host has a reason of its own.
+    daemon.admission.noteRejected(counted)
     daemon.removeLeaseFromTable(id)
 
 
@@ -5414,21 +5433,30 @@ proc computeSetAside(daemon: var RunQuotaDaemon;
   ## protected from the grants ahead of it too. The sample is read only when
   ## there is such a request, and is the one the pass then reuses.
   ##
-  ## THREE BOUNDS (the spec's revision after the third review):
+  ## THE BOUNDS (the spec's revision after four reviews):
   ##
-  ## * A RUNNING TOTAL, in admission order: each request is set aside only
-  ##   while everything set aside so far, its own request plus the floor
-  ##   included, is at most what can be cured for it. Two requests that one
-  ##   released lease could cure would otherwise both be set aside, block
-  ##   each other, and block all light work.
-  ## * ONLY LEASES GRANTED BEFORE IT STARVED count as curable memory
-  ##   (`starvedGrantSeq`). A light lease granted beside it while nothing
-  ##   was set aside would otherwise make an outside-memory shortfall look
-  ##   curable.
-  ## * A LAPSE: a set-aside stands for one more `admission.max-wait`. A
-  ##   curing lease may itself wait for light work (`make` under a lease,
-  ##   whose jobs take top-level leases); after the lapse the request waits
-  ##   like any other and sets nothing aside again.
+  ## * A RUNNING TOTAL, in admission order: a request is set aside only
+  ##   while the requests set aside so far, its own included, plus ONE
+  ##   floor for all of them, is at most the sample's available memory plus
+  ##   its curing memory. Two requests that one released lease could cure
+  ##   would otherwise both be set aside, block each other, and block all
+  ##   light work.
+  ## * CURING MEMORY is what leases reserved that were already granted when
+  ##   the request became starved (`starvedGrantSeq`), are still held, and
+  ##   have not yet cured for a full `admission.max-wait`
+  ##   (`curedSinceMillis`). A lease granted after the request starved was
+  ##   admitted because nothing was set aside, and would make an
+  ##   outside-memory shortfall look curable.
+  ## * THE BOUND IS PER CURING LEASE. A lease cures for at most one
+  ##   max-wait from the first pass that counts it, however many requests
+  ##   wait on it, so a stream of heavy arrivals cannot chain set-asides and
+  ##   hold light work behind it indefinitely (a curing lease may itself wait
+  ##   for light work: `make` under a lease, whose jobs take top-level
+  ##   leases).
+  ## * THE LEVEL: a request is set aside only when releasing its curing
+  ##   memory would bring rule 2's level below warning. A request held by the
+  ##   level alone that no release could lower would hold light work for
+  ##   nothing.
   ##
   ## Only a request the LEDGER GRANTS NOW is considered (`fitsNow`). One that
   ## could enter only by predictive reclaim sets nothing aside: reclaim
@@ -5451,8 +5479,6 @@ proc computeSetAside(daemon: var RunQuotaDaemon;
       lease.starvedRecorded = true
       lease.starvedGrantSeq = daemon.totalGranted
       daemon.leases[request.id] = lease
-    if lease.setAsideLapsed:
-      continue
     if not daemon.benchmarkGateAllows(lease):
       continue
     if not daemon.fitsNow(lease.minimumResources(), ownerKeyOf(lease.peer),
@@ -5464,39 +5490,69 @@ proc computeSetAside(daemon: var RunQuotaDaemon;
   let sample = daemon.passMemorySample()
   if not sample.ok:
     return
+  # THE LEASES THAT CAN STILL CURE, in grant order, with prefix sums: a
+  # request's curing memory is the sum of those granted by its
+  # `starvedGrantSeq`, one binary search away.
+  var curing: seq[tuple[seq: uint64, id: uint64, memory: uint64]] = @[]
+  for id, other in daemon.leases.pairs:
+    if other.state.isResourceActive and other.parentLeaseId == 0'u64 and
+        other.grantSeq > 0'u64 and
+        other.resources.resolvedMachineId() == DefaultMachineId and
+        (other.curedSinceMillis == 0'i64 or maxWait <= 0 or
+         now - other.curedSinceMillis < maxWait):
+      curing.add((other.grantSeq, id, other.resources.memory.value))
+  curing.sort(proc (x, y: tuple[seq: uint64, id: uint64, memory: uint64]): int =
+    cmp(x.seq, y.seq))
+  var prefix = newSeq[uint64](curing.len + 1)
+  for i, entry in curing:
+    prefix[i + 1] =
+      if prefix[i] > high(uint64) - entry.memory: high(uint64)
+      else: prefix[i] + entry.memory
+  let floor = daemon.config.memoryFloorBytes
   var plan = planAdmission(candidates, daemon.ownerLoads(), policy)
   var candidate: PendingRequest
-  var total = 0'u64
+  var shares = 0'u64
   while plan.next(candidate):
-    var lease = daemon.leases[candidate.id]
+    let lease = daemon.leases[candidate.id]
     let memory = lease.resources.memory.value
-    let need = memory + min(daemon.config.memoryFloorBytes,
-      high(uint64) - memory)
-    var held = 0'u64
-    for other in daemon.leases.values:
-      if other.state.isResourceActive and other.parentLeaseId == 0'u64 and
-          other.grantSeq > 0'u64 and other.grantSeq <= lease.starvedGrantSeq and
-          other.resources.resolvedMachineId() == DefaultMachineId:
-        let otherMemory = other.resources.memory.value
-        held =
-          if held > high(uint64) - otherMemory: high(uint64)
-          else: held + otherMemory
-    let curable =
-      if sample.availableBytes > high(uint64) - held: high(uint64)
-      else: sample.availableBytes + held
-    let withIt = if total > high(uint64) - need: high(uint64) else: total + need
-    if withIt > curable:
+    # How many of the curing leases were granted by the time it starved.
+    var count = 0
+    var lo = 0
+    var hi = curing.len
+    while lo < hi:
+      let mid = (lo + hi) div 2
+      if curing[mid].seq <= lease.starvedGrantSeq: lo = mid + 1
+      else: hi = mid
+    count = lo
+    let cure = prefix[count]
+    let capacity =
+      if sample.availableBytes > high(uint64) - cure: high(uint64)
+      else: sample.availableBytes + cure
+    let withShares =
+      if shares > high(uint64) - memory: high(uint64) else: shares + memory
+    let withFloor =
+      if withShares > high(uint64) - floor: high(uint64) else: withShares + floor
+    if withFloor > capacity:
       continue
-    if lease.setAsideSinceMillis == 0'i64:
-      lease.setAsideSinceMillis = max(1'i64, now)
-      daemon.leases[candidate.id] = lease
-    elif maxWait > 0 and now - lease.setAsideSinceMillis >= maxWait:
-      lease.setAsideLapsed = true
-      daemon.leases[candidate.id] = lease
+    var usedPct = 0.0
+    if memoryLevel(sample.totalBytes, capacity, daemon.config.memoryWarningPct,
+        daemon.config.memoryCriticalPct, usedPct) != pressureLow:
+      # Held by the level, and no release of its curing memory would bring
+      # the level below warning: setting memory aside would hold light work
+      # for nothing.
       continue
-    total = withIt
-    daemon.memoryPass.setAsideFor[candidate.id] = need
-  daemon.memoryPass.setAsideBytes = total
+    shares = withShares
+    daemon.memoryPass.setAsideFor[candidate.id] = memory
+    # The leases it waits on start (or continue) their one max-wait of cure.
+    for i in 0 ..< count:
+      var curingLease = daemon.leases[curing[i].id]
+      if curingLease.curedSinceMillis == 0'i64:
+        curingLease.curedSinceMillis = max(1'i64, now)
+        daemon.leases[curing[i].id] = curingLease
+  if daemon.memoryPass.setAsideFor.len > 0:
+    daemon.memoryPass.setAsideFloorBytes = floor
+    daemon.memoryPass.setAsideBytes =
+      if shares > high(uint64) - floor: high(uint64) else: shares + floor
 
 
 proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
@@ -5505,6 +5561,7 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
   # request the ledger would grant takes it (`hostMemoryAllows`), the rest
   # of the pass reuses it, and each grant is taken off it.
   daemon.memoryPass = HostMemoryPass(active: true)
+  inc daemon.passesRun
   defer: daemon.memoryPass.active = false
   # Before deciding what fits, stop counting what is no longer there.
   discard daemon.reapLostLeases()
@@ -5715,7 +5772,7 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
     # granted, and is refused as a fresh request of its size would be.
     daemon.memoryTotalShrunk = false
     daemon.denyQueuedThatCannotFit("the host's total memory is now " &
-      humanBytes(daemon.hostMemoryTotalBytes))
+      humanBytes(daemon.hostMemoryTotalBytes), rejectHostMemoryShrank)
   for id, lease in daemon.leases.pairs:
     if lease.state == leaseStateQueued and lease.parentLeaseId == 0'u64:
       var updated = lease
@@ -5731,6 +5788,14 @@ proc runRequestedPasses(daemon: var RunQuotaDaemon;
     daemon.passRequested = false
     inc rounds
     result.add(daemon.tryPromoteQueuedOnce(maxDecisions))
+  if daemon.passRequested and rounds >= 8:
+    # Still asked for after eight: a defect keeps asking. The next event
+    # (an offer, a finish, a GrantNext) runs a pass anyway.
+    try:
+      stderr.writeLine("runquotad: internal error: admission passes kept " &
+        "being requested; stopped after 8, the next event runs another")
+    except IOError:
+      discard
 
 proc tryPromoteQueued(daemon: var RunQuotaDaemon; maxDecisions: uint32 = high(
     uint32)): seq[uint64] =

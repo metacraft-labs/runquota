@@ -309,17 +309,21 @@ lease is offered, finished or released, or a waiting client asks for its
 grant. It keeps its place in the queue order. Before the grants of each
 pass, memory is set aside for queued memory-heavy requests that are starved
 (`admission.max-wait`) and that the budget would grant, taken in admission
-order, each only while the running total set aside, its own request plus
-the floor included, is at most the available memory plus the memory held by
-leases that were already granted when it became starved: memory RunQuota's
-own leases will give back. Every grant in that pass, lighter requests
-included, is judged against what is left, so lighter requests cannot keep
-taking the memory it waits for, and their reason names the lease they wait
-behind. A request held by memory used outside RunQuota, or by leases granted
-after it starved, sets nothing aside. A set-aside lapses after it has stood
-for another `admission.max-wait` without the request being granted (a lease
-that would free the memory may itself be waiting for light work, as `make`
-under a lease waits for its jobs); the request then waits like any other.
+order: each only while the requests set aside so far, its own included, plus
+one floor for all of them, is at most the available memory plus its curing
+memory, and only when releasing that memory would bring the level below
+warning. Curing memory is what leases reserved that were already granted
+when the request became starved, are still held, and have not yet cured for
+a full `admission.max-wait`: a lease cures for at most one max-wait from the
+first pass that counts it, however many requests wait on it, so light work
+is held behind it for at most that long (such a lease may itself be waiting
+for light work, as `make` under a lease waits for its jobs). It is reserved
+memory, not what the lease's processes use. Every grant in that pass,
+lighter requests included, is judged against what is left, so lighter
+requests cannot keep taking the memory it waits for, and their reason names
+the leases they wait behind. A request held by memory used outside RunQuota,
+by leases granted after it starved, or by a level no release could lower,
+sets nothing aside.
 Grants within a class reservation are not held by a set-aside, and a request
 that could enter only by predictive admission sets nothing aside. A
 memory-heavy request whose memory plus the floor is more than the host's

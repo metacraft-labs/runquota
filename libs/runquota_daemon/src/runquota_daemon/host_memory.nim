@@ -27,10 +27,11 @@ proc memoryProcRootFromEnvironment*(): string =
   ## `memoryProcRoot` of this process's environment.
   procRootFromEnvironment()
 
-proc hostPhysicalMemoryBytes*(procRoot = memoryProcRootFromEnvironment()):
-    uint64 =
+proc hostPhysicalMemoryBytes*(procRoot: string): uint64 =
   ## Total physical memory in bytes: `GlobalMemoryStatusEx` on Windows,
   ## `MemTotal` from `<procRoot>/meminfo` on Linux, `hw.memsize` on macOS.
+  ## The root is the caller's (no default): the daemon passes the one it
+  ## chose at start, so its budget and its samples read the same host.
   ## 0 when it cannot be read, which the budget turns into its fallback.
   when defined(windows):
     discard procRoot

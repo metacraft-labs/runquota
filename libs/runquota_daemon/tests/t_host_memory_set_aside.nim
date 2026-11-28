@@ -223,7 +223,7 @@ when defined(linux):
       let light = daemon.offer(2, 256'u64 * MiB)
       check daemon.state(light) == leaseStateQueued
       checkpoint daemon.reason(light).detail
-      check ("lease " & $first & " (10.00 GiB)") in daemon.reason(light).detail
+      check ("lease " & $first & " (8.00 GiB)") in daemon.reason(light).detail
       check ("lease " & $second & " ") notin daemon.reason(light).detail
       # The lease ends: 11 GiB available. The first is granted (its own
       # share is not held against it, and nothing else is set aside).
@@ -254,12 +254,12 @@ when defined(linux):
       check daemon.state(heavy) == leaseStateQueued
       removeDir(root)
 
-    test "a set-aside lapses after another max-wait, and light work flows again":
+    test "a lease cures for one max-wait, then light work flows again":
       # The curing lease may itself wait on light work (make under a lease,
-      # whose jobs take top-level leases). The set-aside stands for one more
-      # max-wait; then it lapses, the light request is granted, and the
-      # request sets nothing aside again. Fails when a set-aside never
-      # lapses (the curing lease's own jobs would wait forever).
+      # whose jobs take top-level leases). It cures for one max-wait from
+      # the first pass that counts it; then the light request is granted.
+      # Fails when the bound never ends (the curing lease's own jobs would
+      # wait forever).
       let root = scratch("lapse")
       let saved = saveEnv()
       defer: restoreEnv(saved)
@@ -355,6 +355,11 @@ when defined(linux):
           check decision.diagnostic.message.startsWith(
             "lease request exceeds host memory")
       check denied
+      # Counted under a reason of its own, not as a request too large for
+      # the budget. Fails when it is counted as `budget`.
+      check daemon.admission.rejected[rejectHostMemoryShrank] == 1'u64
+      check daemon.admission.rejected[rejectBudget] == 0'u64
+      check "\"host_memory_shrank\":1" in daemon.admission.rejectedJson()
       removeDir(root)
 
     test "a pass started inside another is scheduled, not lost":
@@ -372,7 +377,169 @@ when defined(linux):
       check daemon.state(light) == leaseStateQueued
       check daemon.passRequested
       daemon.memoryPass.active = false
-      discard daemon.runRequestedPasses()
+      # The next ordinary pass runs, and then the one that was asked for.
+      let before = daemon.passesRun
+      discard daemon.tryPromoteQueued()
       check daemon.state(light) == leaseStateGranted
       check not daemon.passRequested
+      check daemon.passesRun == before + 2
+      removeDir(root)
+
+    test "set-asides do not chain: a lease cures for one max-wait, whoever waits on it":
+      # Three 8 GiB requests wait on one 6 GiB lease (5 GiB available).
+      # The first starves and is set aside; bob's light request waits. One
+      # max-wait after the lease first cured, the other two are starved too,
+      # each with a fresh clock of its own -- but the lease no longer cures,
+      # so nothing is set aside and bob's light request is granted. Fails
+      # when the bound is per request (B and then C would each hold light
+      # work for another max-wait, and so on).
+      let root = scratch("chain")
+      let saved = saveEnv()
+      defer: restoreEnv(saved)
+      createDir(root / "proc")
+      writeMeminfo(root / "proc", 64'u64 * GiB, 20'u64 * GiB)
+      var daemon = testDaemon(root)
+      discard daemon.offer(1, 6'u64 * GiB)
+      writeMeminfo(root / "proc", 64'u64 * GiB, 5'u64 * GiB)
+      discard daemon.offer(1, 8'u64 * GiB)
+      sleep(int(MaxWaitMillis) * 2)
+      let held = daemon.offer(2, 256'u64 * MiB)
+      check daemon.state(held) == leaseStateQueued
+      # B and C arrive now and starve one max-wait later, when the lease's
+      # own cure has run out.
+      discard daemon.offer(1, 8'u64 * GiB)
+      discard daemon.offer(1, 8'u64 * GiB)
+      sleep(int(MaxWaitMillis) + 20)
+      let light = daemon.offer(2, 256'u64 * MiB)
+      checkpoint daemon.reason(light).detail
+      check daemon.state(light) == leaseStateGranted
+      check daemon.state(held) == leaseStateGranted
+      removeDir(root)
+
+    test "a stream of heavy arrivals does not hold light work beyond one max-wait":
+      # One new 8 GiB request per max-wait, all waiting on the same 6 GiB
+      # lease. Bob offers a light request each round. From the first round
+      # that is a max-wait past the lease's first cure, every light request
+      # is granted. Fails when each arrival restarts the bound (the
+      # reviewer's probe: 6 of 6 rounds blocked).
+      let root = scratch("stream")
+      let saved = saveEnv()
+      defer: restoreEnv(saved)
+      createDir(root / "proc")
+      writeMeminfo(root / "proc", 64'u64 * GiB, 20'u64 * GiB)
+      var daemon = testDaemon(root)
+      discard daemon.offer(1, 6'u64 * GiB)
+      writeMeminfo(root / "proc", 64'u64 * GiB, 5'u64 * GiB)
+      var blocked = 0
+      var grantedAfterBound = 0
+      for round in 0 ..< 6:
+        discard daemon.offer(1, 8'u64 * GiB)
+        sleep(int(MaxWaitMillis) + 20)
+        let light = daemon.offer(2, 256'u64 * MiB)
+        if daemon.state(light) == leaseStateGranted:
+          if round >= 2: inc grantedAfterBound
+        else:
+          inc blocked
+      checkpoint "blocked " & $blocked & " of 6 rounds"
+      check blocked <= 2
+      check grantedAfterBound == 4
+      removeDir(root)
+
+    test "a request held only by the level sets nothing aside when no release would lower it":
+      # 64 GiB, 5 GiB available: 92% in use, above warning (90). A 3 GiB
+      # request fits rule 1 exactly (3 + 2 = 5) and is held by the level
+      # alone. A 1 GiB lease is all that could be released: 6 GiB available
+      # would still be 90.6% in use, warning. So nothing is set aside and
+      # light work flows. With a 2 GiB lease (89.1%, below warning) the
+      # release would lower the level, and the request is set aside. Fails
+      # when the level after release is not checked.
+      block small:
+        let root = scratch("level-small")
+        let saved = saveEnv()
+        defer: restoreEnv(saved)
+        createDir(root / "proc")
+        writeMeminfo(root / "proc", 64'u64 * GiB, 20'u64 * GiB)
+        var daemon = testDaemon(root,
+          "") # warning 99 in testDaemon; the case needs the defaults
+        daemon.config.memoryWarningPct = 90.0
+        daemon.config.memoryCriticalPct = 95.0
+        discard daemon.offer(1, 1'u64 * GiB)
+        writeMeminfo(root / "proc", 64'u64 * GiB, 5'u64 * GiB)
+        let heavy = daemon.offer(1, 3'u64 * GiB)
+        check daemon.state(heavy) == leaseStateQueued
+        check "level warning" in daemon.reason(heavy).detail
+        sleep(int(MaxWaitMillis) * 2)
+        let light = daemon.offer(2, 256'u64 * MiB)
+        checkpoint daemon.reason(light).detail
+        check daemon.state(light) == leaseStateGranted
+        removeDir(root)
+      block enough:
+        let root = scratch("level-enough")
+        let saved = saveEnv()
+        defer: restoreEnv(saved)
+        createDir(root / "proc")
+        writeMeminfo(root / "proc", 64'u64 * GiB, 20'u64 * GiB)
+        var daemon = testDaemon(root, "")
+        daemon.config.memoryWarningPct = 90.0
+        daemon.config.memoryCriticalPct = 95.0
+        discard daemon.offer(1, 2'u64 * GiB)
+        writeMeminfo(root / "proc", 64'u64 * GiB, 5'u64 * GiB)
+        let heavy = daemon.offer(1, 3'u64 * GiB)
+        check daemon.state(heavy) == leaseStateQueued
+        sleep(int(MaxWaitMillis) * 2)
+        let light = daemon.offer(2, 256'u64 * MiB)
+        check daemon.state(light) == leaseStateQueued
+        removeDir(root)
+
+    test "one floor for the whole set-aside":
+      # A 6 GiB lease, 3 GiB available, 9 GiB curable. Two starved 3 GiB
+      # requests: with one floor for both, 3 + 3 + 2 = 8 <= 9, so both are
+      # set aside; with a floor each, 5 + 5 = 10 > 9 would leave the second
+      # out. Fails when the floor is counted per request.
+      let root = scratch("one-floor")
+      let saved = saveEnv()
+      defer: restoreEnv(saved)
+      createDir(root / "proc")
+      writeMeminfo(root / "proc", 64'u64 * GiB, 20'u64 * GiB)
+      var daemon = testDaemon(root)
+      discard daemon.offer(1, 6'u64 * GiB)
+      writeMeminfo(root / "proc", 64'u64 * GiB, 3'u64 * GiB)
+      let a = daemon.offer(1, 3'u64 * GiB)
+      let b = daemon.offer(1, 3'u64 * GiB)
+      sleep(int(MaxWaitMillis) * 2)
+      let light = daemon.offer(2, 256'u64 * MiB)
+      check daemon.state(light) == leaseStateQueued
+      checkpoint daemon.reason(light).detail
+      check ("lease " & $a & " ") in daemon.reason(light).detail
+      check ("lease " & $b & " ") in daemon.reason(light).detail
+      removeDir(root)
+
+    test "the budget and the samples read the one root fixed at start":
+      # The memory budget (75% of physical memory) is computed in
+      # `defaultDaemonConfig`; the samples by the daemon. The environment
+      # changes between the two: both must still read the root chosen once.
+      # Fails when the daemon reads the environment again at start.
+      let root = scratch("one-root")
+      let saved = saveEnv()
+      defer: restoreEnv(saved)
+      createDir(root / "a")
+      createDir(root / "b")
+      writeMeminfo(root / "a", 64'u64 * GiB, 60'u64 * GiB)
+      writeMeminfo(root / "b", 128'u64 * GiB, 120'u64 * GiB)
+      putEnv("RUNQUOTA_ENDPOINT_SCOPE", "private")
+      putEnv("RUNQUOTA_PROC_ROOT", root / "a")
+      var config = defaultDaemonConfig(unixEndpoint(root / "rq.sock"))
+      putEnv("RUNQUOTA_PROC_ROOT", root / "b")
+      config.pressureSource = pressureSourceHost
+      config.estimateDbPath = root / "estimates.db"
+      config.observationDbPath = root / "observations.db"
+      config.hostConfigPath = root / "absent.toml"
+      config.writeStatsDisabled = true
+      var daemon = initDaemon(config)
+      daemon.sessions[1'u64] = SessionRow(id: sessionId(1'u64),
+        name: "alice", peer: userPeer(alice))
+      check config.memoryBytes.value == 48'u64 * GiB
+      discard daemon.offer(1, 1'u64 * GiB)
+      check daemon.lastMemorySample.totalBytes == 64'u64 * GiB
+      check daemon.hostMemoryTotalBytes == 64'u64 * GiB
       removeDir(root)

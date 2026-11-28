@@ -124,6 +124,11 @@ type
     pressureFile*: string
     pressureRequired*: bool
     memoryPressureHeavyBytes*: Bytes
+    procRoot*: string
+      ## The procfs root host memory is read from, chosen once by
+      ## `defaultDaemonConfig` (`runquota_host.procRootFromEnvironment`) and
+      ## used by the memory budget and by every sample alike. Empty means
+      ## `/proc`.
     memoryFloorBytes*: uint64
       ## `[memory] floor_bytes` (default 2 GiB): with the host pressure
       ## source on Linux and macOS, a memory-heavy request is granted only
@@ -452,12 +457,11 @@ type
       ## (`grantSeq <= starvedGrantSeq`) count as memory it can wait for:
       ## a lease granted after it starved was admitted because nothing was
       ## set aside, and would make an outside-memory shortfall look curable.
-    setAsideSinceMillis*: int64
-    setAsideLapsed*: bool
-      ## When memory was first set aside for this request (monotonic ms; 0:
-      ## never), and whether that set-aside has lapsed: it stands for one
-      ## more `admission.max-wait`, then the request waits like any other
-      ## and sets nothing aside again.
+    curedSinceMillis*: int64
+      ## A granted lease: the first pass that counted its memory as curing
+      ## memory for a set-aside (monotonic ms; 0: never). It cures for at
+      ## most one `admission.max-wait` from then, however many requests wait
+      ## on it, so light work is held behind it for at most that long.
     groupKey*: string
       ## The session group of the session that made the request, copied at
       ## request time: a lease whose supervisor was lost outlives its session
@@ -666,7 +670,11 @@ type
       ## against the sample less this (less its own share, for a request
       ## that holds one), and a request granted gives its share back.
     setAsideFor*: OrderedTable[uint64, uint64]
-      ## Lease id -> the bytes set aside for it in this pass.
+      ## Lease id -> its request's memory set aside in this pass. One floor
+      ## for all of them is part of `setAsideBytes` (`setAsideFloorBytes`).
+    setAsideFloorBytes*: uint64
+      ## The one floor included in `setAsideBytes` while anything is set
+      ## aside; 0 otherwise.
     reached*: HashSet[uint64]
       ## Leases this pass's plans yielded. A queued lease the pass did not
       ## reach (the decision limit) keeps the reason of the pass that last
@@ -915,6 +923,8 @@ type
       ## A sample showed a smaller total than the one before: queued
       ## requests that can no longer fit with their floor are refused at the
       ## end of the pass.
+    passesRun*: uint64
+      ## Admission passes run since start (`tryPromoteQueuedOnce`).
     passRequested*: bool
       ## An admission pass was asked for while one was running; it runs as
       ## soon as that one ends (`runRequestedPasses`).

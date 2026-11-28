@@ -99,7 +99,7 @@ proc showFile(path: string): int =
     echo "  a daemon will refuse to start on this file; a reload keeps " &
       "the budget it has"
     return 1
-  let physical = hostPhysicalMemoryBytes()
+  let physical = hostPhysicalMemoryBytes(memoryProcRootFromEnvironment())
   let defaultMemory = defaultMemoryBudgetBytes(physical)
   if host.sourcePath.len == 0:
     echo "  (no file: every key is its built-in default)"
