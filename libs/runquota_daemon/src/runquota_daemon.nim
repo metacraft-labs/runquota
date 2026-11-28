@@ -1831,34 +1831,49 @@ proc configuredPressureAvailable(daemon: var RunQuotaDaemon): bool =
       return false
     raw in ["low", "normal", "ok", "warning", "warn", "critical", "crit"]
 
+proc hostMemoryAllows(daemon: var RunQuotaDaemon; leaseId: uint64;
+                      resources: ResourceVector): bool =
+  ## THE MEMORY-HEAVY GRANT RULE, asked only of a request the ledger would
+  ## grant now (`tryPromoteQueued` calls it after `fitsNow` or a reclaim
+  ## width, never before): that is the grant decision the spec charges one
+  ## sample to. A request that waits for the budget reads nothing, however
+  ## many passes it waits through. A request held here is recorded in the
+  ## pass (`memoryPass.held`), so its waiting diagnostic is this decision's
+  ## and costs no second read.
+  if not daemon.hostFitRuleApplies() or
+      resources.memory.value < daemon.config.memoryPressureHeavyBytes.value:
+    return true
+  let memory = daemon.passMemorySample()
+  if not memory.ok:
+    # The figures could not be read: an unavailable signal, judged as every
+    # unavailable pressure signal is.
+    if daemon.config.pressureRequired:
+      daemon.memoryPass.held[leaseId] = diagnostic(
+        diagDenied,
+        "waiting on host memory pressure",
+        "required memory-pressure signal unavailable from " &
+          memory.source & ": " & memory.detail
+      )
+      return false
+    return true
+  let verdict = judgeMemoryFit(memory, resources.memory.value,
+    daemon.memoryPass.grantedBytes, daemon.config.memoryFloorBytes,
+    daemon.config.memoryWarningPct, daemon.config.memoryCriticalPct)
+  if verdict.allowed:
+    return true
+  daemon.memoryPass.held[leaseId] = diagnostic(diagDenied,
+    "waiting on host memory", verdict.detail)
+  false
+
 proc pressureAllows(daemon: var RunQuotaDaemon; resources: ResourceVector;
                     diagOut: var Diagnostic): bool =
   if resources.memory.value < daemon.config.memoryPressureHeavyBytes.value:
     diagOut = okDiagnostic()
     return true
   if daemon.hostFitRuleApplies():
-    let memory = daemon.passMemorySample()
-    if not memory.ok:
-      # The figures could not be read: an unavailable signal, judged as
-      # every unavailable pressure signal is.
-      if daemon.config.pressureRequired:
-        diagOut = diagnostic(
-          diagDenied,
-          "waiting on host memory pressure",
-          "required memory-pressure signal unavailable from " &
-            memory.source & ": " & memory.detail
-        )
-        return false
-      diagOut = okDiagnostic()
-      return true
-    let verdict = judgeMemoryFit(memory, resources.memory.value,
-      daemon.memoryPass.grantedBytes, daemon.config.memoryFloorBytes,
-      daemon.config.memoryWarningPct, daemon.config.memoryCriticalPct)
-    if verdict.allowed:
-      diagOut = okDiagnostic()
-      return true
-    diagOut = diagnostic(diagDenied, "waiting on host memory", verdict.detail)
-    return false
+    # Judged by `hostMemoryAllows`, once the ledger would grant the request.
+    diagOut = okDiagnostic()
+    return true
   let sample = daemon.configuredPressureSample()
   if not sample.available:
     if daemon.config.pressureRequired:
@@ -2011,6 +2026,9 @@ proc waitingDiagnostic(daemon: var RunQuotaDaemon;
   var pressureDiagnostic: Diagnostic
   if not daemon.pressureAllows(lease.resources, pressureDiagnostic):
     return pressureDiagnostic
+  if daemon.memoryPass.held.hasKey(lease.id.value):
+    # Held by the memory-heavy grant rule in this pass: its figures.
+    return daemon.memoryPass.held[lease.id.value]
   diagnostic(diagDenied, "waiting for resource budget", "candidate does not fit current CPU, memory, IO, or pool budget")
 
 proc stateName(state: LeaseLifecycleState): string =
@@ -5275,8 +5293,8 @@ proc enforceBenchmarkBounds(daemon: var RunQuotaDaemon) =
 proc tryPromoteQueued(daemon: var RunQuotaDaemon; maxDecisions: uint32 = high(
     uint32)): seq[uint64] =
   # ONE HOST MEMORY SAMPLE PER PASS, AT MOST: the first memory-heavy
-  # decision takes it, the rest of the pass (the waiting diagnostics at its
-  # end included) reuses it, and each grant is taken off it.
+  # request the ledger would grant takes it (`hostMemoryAllows`), the rest
+  # of the pass reuses it, and each grant is taken off it.
   daemon.memoryPass = HostMemoryPass(active: true)
   defer: daemon.memoryPass.active = false
   # Before deciding what fits, stop counting what is no longer there.
@@ -5369,6 +5387,10 @@ proc tryPromoteQueued(daemon: var RunQuotaDaemon; maxDecisions: uint32 = high(
         continue
       if daemon.fitsNow(minimum, ownerKeyOf(lease.peer),
           className = lease.className):
+        if not daemon.hostMemoryAllows(candidate.id, lease.resources):
+          # Not held for, like any memory pressure: no grant frees host
+          # memory used outside RunQuota.
+          continue
         let width = daemon.grantFromFree(candidate.id, minimum)
         daemon.noteGrantInPass(lease.resources.memory.value)
         reservedPlan.noteGranted(candidate.owner, uint64(width),
@@ -5414,8 +5436,17 @@ proc tryPromoteQueued(daemon: var RunQuotaDaemon; maxDecisions: uint32 = high(
       # on a condition no grant can change.
       continue
     let minimum = lease.minimumResources()
-    if daemon.fitsNow(minimum, ownerKeyOf(lease.peer),
-        className = lease.className):
+    let fitsLedger = daemon.fitsNow(minimum, ownerKeyOf(lease.peer),
+      className = lease.className)
+    let reclaimable =
+      if fitsLedger: 0'u32 else: daemon.reclaimWidth(reclaim, lease, now)
+    if (fitsLedger or reclaimable > 0'u32) and
+        not daemon.hostMemoryAllows(candidate.id, lease.resources):
+      # THE LEDGER WOULD GRANT IT, HOST MEMORY DOES NOT. Not held for, as
+      # memory pressure never is: capacity freeing up does not free host
+      # memory used outside RunQuota.
+      continue
+    if fitsLedger:
       let width = daemon.grantFromFree(candidate.id, minimum)
       daemon.noteGrantInPass(lease.resources.memory.value)
       plan.noteGranted(candidate.owner, uint64(width),
@@ -5423,8 +5454,7 @@ proc tryPromoteQueued(daemon: var RunQuotaDaemon; maxDecisions: uint32 = high(
       result.add(candidate.id)
       inc promoted
       reclaim.built = false
-    elif (let width = daemon.reclaimWidth(reclaim, lease, now);
-          width > 0'u32):
+    elif (let width = reclaimable; width > 0'u32):
       # ADMISSION INTO THE TAIL: the minimum does not fit the granted widths
       # but fits the CPU the running leases' shapes predict free over the
       # horizon. Granted at its minimum, marked reclaimed (its launcher runs

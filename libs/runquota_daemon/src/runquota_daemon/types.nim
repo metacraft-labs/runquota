@@ -639,6 +639,9 @@ type
     sampled*: bool
     sample*: HostAvailableMemorySample
     grantedBytes*: uint64
+    held*: Table[uint64, Diagnostic]
+      ## Leases the rule held in this pass, with why: their waiting
+      ## diagnostic, without a second read.
 
   PressureFileCache* = object
     path*: string
@@ -871,8 +874,9 @@ type
       ## The last host memory sample a memory-heavy grant decision took, and
       ## when (monotonic milliseconds); reported by status. 0: none yet.
     memorySamples*: uint64
-      ## Host memory samples taken since start: one per admission pass that
-      ## judged a memory-heavy request, none for lighter requests.
+      ## Host memory samples taken since start: one per admission pass in
+      ## which the ledger would grant a memory-heavy request, none for
+      ## lighter requests or for requests still waiting for the budget.
     cpuPressure*: CpuPressureGate
       ## The CPU pressure gate (reclaimed admission and widening).
     reclaimedGranted*: uint64

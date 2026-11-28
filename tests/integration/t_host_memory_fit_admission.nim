@@ -239,6 +239,29 @@ when defined(linux):
       for lease in held.mitems:
         lease.release()
 
+    test "a heavy request waiting for the budget reads nothing":
+      # The grant decision is what costs a sample: a request the ledger
+      # cannot grant yet is not one, however many passes it waits through.
+      # Fails when the rule samples before the ledger check (every pass of
+      # a queue of heavy requests would read the host).
+      writeMeminfo(procRoot, 512'u64 * GiB, 400'u64 * GiB)
+      var big = session.offer(5, 200'u64 * GiB)
+      check big.lease.active and not big.queued
+      let samplesBefore = client.pressure()["samples"].getInt
+      let waiting = session.offer(6, 100'u64 * GiB)
+      check waiting.queued
+      check waiting.diagnostic.message == "waiting for resource budget"
+      for _ in 0 ..< 5:
+        check session.pollFor(6).queued
+      check client.pressure()["samples"].getInt == samplesBefore
+      # Once the budget frees, the grant decision samples once.
+      big.lease.release()
+      var granted = session.pollFor(6)
+      check granted.lease.active and not granted.queued
+      check client.pressure()["samples"].getInt == samplesBefore + 1
+      granted.lease.release()
+      writeMeminfo(procRoot, 64'u64 * GiB, 20'u64 * GiB)
+
     test "a heavy request that does not fit waits, and is granted when it fits":
       # 20 GiB available, floor 2 GiB: an 18 GiB request fits exactly, an
       # 18 GiB + 1 MiB one does not.

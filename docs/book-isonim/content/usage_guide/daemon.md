@@ -292,8 +292,9 @@ figures it was judged by (available, request, floor, the share in use and the
 level), and is reconsidered at the daemon's next admission pass: when a
 lease is offered, finished or released, or a waiting client asks for its
 grant. The cost is one read of `/proc/meminfo` (and of `arcstats` on a ZFS
-host), or one `host_statistics64` call, per admission pass that judges a
-memory-heavy request; lighter requests read nothing. Within one pass, the
+host), or one `host_statistics64` call, per admission pass in which the
+budget would grant a memory-heavy request; lighter requests, and requests
+still waiting for the budget, read nothing. Within one pass, the
 memory of every lease the pass already granted is taken off the reading,
 because none of those commands has started yet. What the rule does not
 judge is memory a granted lease has reserved but its command has not yet
