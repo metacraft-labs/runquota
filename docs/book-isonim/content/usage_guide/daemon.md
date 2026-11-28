@@ -315,7 +315,9 @@ memory, and only when releasing that memory would bring the level below
 warning. Curing memory is what leases reserved that were already granted
 when the request became starved, are still held, and have not yet cured for
 a full `admission.max-wait`: a lease cures for at most one max-wait from the
-first pass that counts it, however many requests wait on it, so light work
+first pass that sets memory aside on its strength (when the fit or the
+level, counting the requests already set aside, would not allow the request
+without that lease's memory), however many requests wait on it, so light work
 is held behind it for at most that long (such a lease may itself be waiting
 for light work, as `make` under a lease waits for its jobs). It is reserved
 memory, not what the lease's processes use. A lighter request is held by
@@ -334,7 +336,8 @@ that could enter only by predictive admission sets nothing aside. A
 memory-heavy request whose memory plus the floor is more than the host's
 total memory (the latest reading's, so it follows a resized VM) can never
 fit, and is refused when it is offered, or while it waits once a reading
-shows the total has shrunk below it, like a request larger than the budget.
+shows the total has shrunk below it, like a request larger than the budget;
+both count as `budget` among the refusal reasons of `runquota status --json`.
 
 The cost is one read of `/proc/meminfo` (and of `arcstats` on a ZFS host),
 or one `host_statistics64` call, per admission pass in which the budget would

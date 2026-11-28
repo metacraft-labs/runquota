@@ -1905,10 +1905,14 @@ proc hostMemoryAllows(daemon: var RunQuotaDaemon; leaseId: uint64;
     var row = daemon.leases.getOrDefault(leaseId)
     let heldTooLong = row.heldBySetAsideSinceMillis > 0'i64 and
       maxWait > 0 and now - row.heldBySetAsideSinceMillis >= maxWait
-    let light = judgeLightFit(daemon.memoryPass.sample,
-      resources.memory.value, daemon.memoryPass.grantedBytes,
-      (if heldTooLong: 0'u64 else: daemon.memoryPass.setAsideBytes),
-      daemon.setAsideText())
+    let light =
+      if heldTooLong:
+        judgeLightFit(daemon.memoryPass.sample, resources.memory.value,
+          daemon.memoryPass.grantedBytes, 0'u64, "", heldTooLong = true)
+      else:
+        judgeLightFit(daemon.memoryPass.sample, resources.memory.value,
+          daemon.memoryPass.grantedBytes, daemon.memoryPass.setAsideBytes,
+          daemon.setAsideText())
     if light.allowed:
       return true
     if row.heldBySetAsideSinceMillis == 0'i64 and
@@ -2386,6 +2390,7 @@ proc capacityCopy(daemon: RunQuotaDaemon): CapacityCopy =
   for name in names:
     result.classes.add((name: name, pressure:
       daemon.classFigures.getOrDefault(name, ClassFigures()).pressure))
+  result.passesAbandoned = daemon.passesAbandoned
   if daemon.hostFitRuleApplies() and daemon.lastMemorySampleMillis > 0 and
       daemon.lastMemorySample.ok:
     let sample = daemon.lastMemorySample
@@ -2714,6 +2719,7 @@ proc statusJson(daemon: RunQuotaDaemon): string =
     order.add(jsonEscape($key))
   base & ",\"host_id\":" & daemon.hostIdJson() &
     "," & daemon.admission.rejectedJson() &
+    ",\"admission_passes_abandoned\":" & $daemon.passesAbandoned &
     "," & daemon.admission.waitJson() &
     "," & daemon.budgetAndReservedJson() &
     ",\"admission_max_wait_millis\":" &
@@ -5561,14 +5567,23 @@ proc computeSetAside(daemon: var RunQuotaDaemon;
       # pass are counted: setting memory aside would hold light work for
       # nothing.
       continue
+    let earlierShares = shares
     shares = withShares
     daemon.memoryPass.setAsideFor[candidate.id] = memory
-    # The leases it waits on start (or continue) their one max-wait of cure,
-    # but only when it needs them: a request that fits the sample with its
-    # floor on its own is set aside without drawing on any lease.
-    let ownNeed =
-      if memory > high(uint64) - floor: high(uint64) else: memory + floor
-    for i in 0 ..< (if ownNeed > sample.availableBytes: count else: 0):
+    # SET ASIDE ON THE LEASES' STRENGTH when rule 1 or rule 2, counting the
+    # requests already set aside, would not allow it without their memory:
+    # it does not fit the sample after them (`withFloor`, the running total
+    # included, above the sample's available memory), or the level with
+    # their shares taken off is not low. Then the leases it waits on start
+    # (or continue) their one max-wait of cure. A request that fits both
+    # rules on its own is set aside without drawing on any lease.
+    var unaidedPct = 0.0
+    let needsCure = withFloor > sample.availableBytes or
+      memoryLevel(sample.totalBytes,
+        sample.availableBytes - min(sample.availableBytes, earlierShares),
+        daemon.config.memoryWarningPct, daemon.config.memoryCriticalPct,
+        unaidedPct) != pressureLow
+    for i in 0 ..< (if needsCure: count else: 0):
       var curingLease = daemon.leases[curing[i].id]
       if curingLease.curedSinceMillis == 0'i64:
         curingLease.curedSinceMillis = max(1'i64, now)
@@ -5817,7 +5832,7 @@ proc runRequestedPasses(daemon: var RunQuotaDaemon;
     result.add(daemon.tryPromoteQueuedOnce(maxDecisions))
   if daemon.passRequested and not daemon.memoryPass.active:
     inc daemon.passesAbandoned
-    # Still asked for after eight: a defect keeps asking. The next event
+    # Still asked for after `rounds`: a defect keeps asking. The next event
     # (an offer, a finish, a GrantNext) runs a pass anyway.
     try:
       stderr.writeLine("runquotad: internal error: admission passes kept " &

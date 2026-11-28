@@ -29,6 +29,7 @@ import std/[os, strutils, tables, times, unittest]
 import runquota_core
 import runquota_daemon {.all.}
 import runquota_daemon/host_config
+import runquota_daemon/capacity_metrics
 import runquota_ipc
 
 const
@@ -562,6 +563,11 @@ when defined(linux):
       daemon.passRequested = true
       discard daemon.runRequestedPasses(rounds = 0)
       check daemon.passesAbandoned == 1'u64
+      # And reported: in `status --json` and the metrics file. Fails when
+      # the count stays inside the daemon.
+      check "\"admission_passes_abandoned\":1" in daemon.statusJson()
+      check "runquota_admission_passes_abandoned_total 1\n" in
+        expositionText(capacitySnapshot(daemon.capacityCopy()))
       removeDir(root)
 
     test "a light request is held by set-asides for one max-wait in all, whatever new leases cure":
@@ -600,9 +606,11 @@ when defined(linux):
         if grantedAfter < 0.0 and daemon.state(x) == leaseStateGranted:
           grantedAfter = epochTime() - firstHeld
       checkpoint "X granted after " & $grantedAfter & " s"
-      check grantedAfter >= 0.0
-      # Within about one max-wait (plus a round's sleep and slack).
-      check grantedAfter <= 3.0 * float(MaxWaitMillis) / 1000.0 + 0.5
+      # Granted at all (-1 means never), and within about one max-wait: the
+      # hold ends after one max-wait, and the first pass after that is the
+      # end of the round in which it ends (one round's sleep of slack).
+      check grantedAfter > 0.0
+      check grantedAfter <= 2.0 * float(MaxWaitMillis + 20) / 1000.0 + 0.25
       removeDir(root)
 
     test "rule 2 counts the requests already set aside":
@@ -633,26 +641,123 @@ when defined(linux):
       check not daemon.memoryPass.setAsideFor.hasKey(b)
       removeDir(root)
 
-    test "a lease's cure starts only when a request needs it":
-      # The 8 GiB request needs 10 GiB with the floor and 20 GiB is
-      # available: it fits on its own and needs no curing memory, so the
-      # lease it would count must not start its max-wait of cure. Fails when
-      # every counted lease is stamped.
+    test "a lease's cure does not start for a request that needs no lease":
+      # The 8 GiB request waits on a pool, not on memory, and starves there.
+      # When the pool frees, 20 GiB is available: it fits both rules on its
+      # own, is set aside and granted in the same pass, and draws on no
+      # lease, so alice's 6 GiB lease must not start its max-wait of cure.
+      # Fails when every lease a set-aside could count is stamped.
       let root = scratch("no-cure-needed")
       let saved = saveEnv()
       defer: restoreEnv(saved)
       createDir(root / "proc")
       writeMeminfo(root / "proc", 64'u64 * GiB, 20'u64 * GiB)
-      var daemon = testDaemon(root)
+      var daemon = testDaemon(root, "[pools]\nbig = 1\n")
       let holder = daemon.offer(1, 6'u64 * GiB)
-      # Held by the level only (warning 65 here: 20 of 64 GiB available is
-      # 69% in use, and with the lease released 26 GiB would be 59%), so it
-      # stays queued while it fits rule 1, and is set aside once starved.
-      daemon.config.memoryWarningPct = 65.0
-      daemon.config.memoryCriticalPct = 95.0
-      let heavy = daemon.offer(1, 8'u64 * GiB)
+      let pool = daemon.offer(1, 256'u64 * MiB, pool = "big")
+      let heavy = daemon.offer(1, 8'u64 * GiB, pool = "big")
+      check daemon.state(heavy) == leaseStateQueued
       sleep(int(MaxWaitMillis) * 2)
-      discard daemon.offer(2, 256'u64 * MiB)
-      check daemon.memoryPass.setAsideFor.hasKey(heavy)
+      daemon.releaseLease(leaseId(pool))
+      discard daemon.tryPromoteQueued()
+      check daemon.state(heavy) == leaseStateGranted
       check daemon.leases[holder].curedSinceMillis == 0'i64
+      removeDir(root)
+
+    test "a set-aside held by the level is on its lease's strength, and ends with its cure":
+      # The reviewer's reproduction. 64 GiB, warning 80; alice's 6 GiB
+      # lease, then 10.1 GiB available: an 8 GiB request fits rule 1 (10 GiB
+      # with the floor) but is held by the level (84% in use). Released, the
+      # lease would give 16.1 GiB (75%), so the request is set aside -- on
+      # the lease's strength, which starts its one max-wait of cure. A light
+      # request finds 0.1 GiB left and waits; one offered several max-waits
+      # later is granted at once. Fails when only rule 1 starts a cure (the
+      # lease would cure, and hold light work, forever).
+      let root = scratch("level-stamp")
+      let saved = saveEnv()
+      defer: restoreEnv(saved)
+      createDir(root / "proc")
+      writeMeminfo(root / "proc", 64'u64 * GiB, 20'u64 * GiB)
+      var daemon = testDaemon(root)
+      daemon.config.memoryWarningPct = 80.0
+      daemon.config.memoryCriticalPct = 95.0
+      let holder = daemon.offer(1, 6'u64 * GiB)
+      check daemon.state(holder) == leaseStateGranted
+      writeMeminfo(root / "proc", 64'u64 * GiB, 10'u64 * GiB + 100'u64 * MiB)
+      let heavy = daemon.offer(1, 8'u64 * GiB)
+      check daemon.state(heavy) == leaseStateQueued
+      sleep(int(MaxWaitMillis) * 2)
+      let first = daemon.offer(2, 256'u64 * MiB)
+      check daemon.memoryPass.setAsideFor.hasKey(heavy)
+      check daemon.state(first) == leaseStateQueued
+      check daemon.leases[holder].curedSinceMillis != 0'i64
+      sleep(int(MaxWaitMillis) * 4)
+      let late = daemon.offer(2, 256'u64 * MiB)
+      check daemon.state(late) == leaseStateGranted
+      removeDir(root)
+
+    test "a request that fits alone but not after the running total starts its lease's cure":
+      # 9 GiB available, alice's 6 GiB lease. A (3 GiB) and B (5 GiB) wait
+      # on a pool of two units, held by two light leases, and starve. One
+      # unit frees: both are candidates. A fits the sample with the floor
+      # (5 <= 9); B fits alone too (7 <= 9) but not after A (3 + 5 + 2 = 10 >
+      # 9), so it is set aside on the lease's strength, and the lease's cure
+      # starts. Fails when only a request's own need is compared with the
+      # sample.
+      let root = scratch("running-total-stamp")
+      let saved = saveEnv()
+      defer: restoreEnv(saved)
+      createDir(root / "proc")
+      writeMeminfo(root / "proc", 64'u64 * GiB, 20'u64 * GiB)
+      var daemon = testDaemon(root, "[pools]\nbig = 2\n")
+      let holder = daemon.offer(1, 6'u64 * GiB)
+      let p1 = daemon.offer(1, 256'u64 * MiB, pool = "big")
+      discard daemon.offer(1, 256'u64 * MiB, pool = "big")
+      writeMeminfo(root / "proc", 64'u64 * GiB, 9'u64 * GiB)
+      let a = daemon.offer(1, 3'u64 * GiB, pool = "big")
+      let b = daemon.offer(1, 5'u64 * GiB, pool = "big")
+      check daemon.state(a) == leaseStateQueued
+      check daemon.state(b) == leaseStateQueued
+      sleep(int(MaxWaitMillis) * 2)
+      daemon.releaseLease(leaseId(p1))
+      discard daemon.tryPromoteQueued()
+      check daemon.memoryPass.setAsideFor.hasKey(b)
+      check daemon.leases[holder].curedSinceMillis != 0'i64
+      removeDir(root)
+
+    test "a light request past its hold says it is judged against the sample alone":
+      # The heavy threshold is raised to 8 GiB here, so a 6 GiB request is
+      # light. A 9 GiB request is set aside on alice's 6 GiB lease (5 GiB
+      # available); the 6 GiB light request X is held. Class `ci` leases
+      # granted meanwhile cure a second 9 GiB request that starves a
+      # max-wait later, so a set-aside still stands -- but X has been held
+      # a full max-wait and is judged against the sample alone, where 5 GiB
+      # does not fit it either. Its reason must say so, not name a set-aside
+      # of nothing. Fails when the capped reason reads "0.00 GiB set aside".
+      let root = scratch("capped-reason")
+      let saved = saveEnv()
+      defer: restoreEnv(saved)
+      createDir(root / "proc")
+      writeMeminfo(root / "proc", 64'u64 * GiB, 20'u64 * GiB)
+      var daemon = testDaemon(root,
+        "[reservation.ci]\ncpu-milli = 16000\nmemory-bytes = 12884901888\n")
+      daemon.config.memoryPressureHeavyBytes = bytes(8'u64 * GiB)
+      discard daemon.offer(1, 6'u64 * GiB)
+      writeMeminfo(root / "proc", 64'u64 * GiB, 5'u64 * GiB)
+      discard daemon.offer(1, 9'u64 * GiB)
+      sleep(int(MaxWaitMillis) + 20)
+      let light = daemon.offer(2, 6'u64 * GiB)
+      check daemon.state(light) == leaseStateQueued
+      check "set aside for lease" in daemon.reason(light).detail
+      # 12 GiB of `ci` leases (1 GiB each, light under the raised threshold).
+      for _ in 0 ..< 12:
+        discard daemon.offer(2, 1'u64 * GiB, className = "ci")
+      discard daemon.offer(1, 9'u64 * GiB)
+      sleep(int(MaxWaitMillis) + 20)
+      discard daemon.tryPromoteQueued()
+      check daemon.memoryPass.setAsideBytes > 0'u64
+      check daemon.state(light) == leaseStateQueued
+      checkpoint daemon.reason(light).detail
+      check "judged against the sample alone" in daemon.reason(light).detail
+      check "0.00 GiB set aside" notin daemon.reason(light).detail
       removeDir(root)

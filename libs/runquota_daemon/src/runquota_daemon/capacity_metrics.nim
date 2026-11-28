@@ -143,6 +143,9 @@ type
 
   CapacitySnapshot* = object
     hostMemory*: HostMemoryFigures
+    passesAbandoned*: uint64
+      ## Times the daemon stopped running admission passes that kept being
+      ## requested (an internal defect's signature; normally 0).
     classes*: seq[tuple[name: string, pressure: PressureFigures]]
       ## Per class, the pressure its sessions reported (`class-queue`
       ## waits among it), for the `runquota_class_*` series.
@@ -161,6 +164,7 @@ type
     ## lock so that everything else -- filtering, parsing keys, sorting,
     ## rendering -- happens after the lock is released.
     hostMemory*: HostMemoryFigures
+    passesAbandoned*: uint64
     classes*: seq[tuple[name: string, pressure: PressureFigures]]
     host*: CapacityCounters
     hostPressure*: PressureFigures
@@ -347,6 +351,7 @@ proc snapshot*(copy: CapacityCopy): CapacitySnapshot =
   result.nowMillis = copy.nowMillis
   result.classes = copy.classes
   result.hostMemory = copy.hostMemory
+  result.passesAbandoned = copy.passesAbandoned
   var seen = initHashSet[string]()
   for (key, entry) in copy.groups:
     seen.incl(key)
@@ -486,6 +491,12 @@ proc expositionText*(snap: CapacitySnapshot): string =
       "Unix time of the ambient reading the busy and foreign shares are from.")
     result.sample("runquota_host_ambient_reading_timestamp_seconds", "",
       fixedPoint(uint64(max(0'i64, snap.ambient.atUnixMillis)), 1000, 3))
+  result.family("runquota_admission_passes_abandoned_total", "counter",
+    "Times the daemon stopped running admission passes that kept being " &
+    "requested; the next event ran one. An internal defect's signature: " &
+    "normally 0.")
+  result.sample("runquota_admission_passes_abandoned_total", "",
+    $snap.passesAbandoned)
   if snap.hostMemory.sampled:
     result.family("runquota_host_memory_available_bytes", "gauge",
       "Host memory available, as the memory-heavy grant rule's last sample " &

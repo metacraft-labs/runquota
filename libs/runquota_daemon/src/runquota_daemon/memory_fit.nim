@@ -148,7 +148,7 @@ proc judgeMemoryFit*(sample: HostAvailableMemorySample;
 
 proc judgeLightFit*(sample: HostAvailableMemorySample;
                     requestBytes, grantedInPassBytes, setAsideBytes: uint64;
-                    setAsideFor = ""): MemoryFitVerdict =
+                    setAsideFor = ""; heldTooLong = false): MemoryFitVerdict =
   ## A request BELOW the memory-heavy threshold, in a pass where memory has
   ## been set aside for a starved memory-heavy request (`setAsideFor` names
   ## the leases and sizes, for the reason): it must fit
@@ -156,6 +156,10 @@ proc judgeLightFit*(sample: HostAvailableMemorySample;
   ## reservation (the reservation already holds the floor, so none is added
   ## here, and the levels are the heavy rule's alone). Without this, lighter
   ## requests would keep taking the memory the held request waits for.
+  ##
+  ## `heldTooLong`: it has been held by set-asides for a full max-wait
+  ## already, and is judged against the sample alone (`setAsideBytes` 0);
+  ## the reason says so rather than naming a set-aside of nothing.
   doAssert sample.ok
   let left = saturatingSub(saturatingSub(sample.availableBytes,
     grantedInPassBytes), setAsideBytes)
@@ -166,7 +170,12 @@ proc judgeLightFit*(sample: HostAvailableMemorySample;
   result.detail =
     (if result.fits: "" else: "does not fit: ") &
     gib(left) & " left of available " & gib(sample.availableBytes) &
-    " after " & gib(grantedInPassBytes) & " granted in this admission pass " &
-    "and " & gib(setAsideBytes) & " set aside for " &
-    (if setAsideFor.len > 0: setAsideFor else: "a starved memory-heavy request") &
+    " after " & gib(grantedInPassBytes) & " granted in this admission pass" &
+    (if heldTooLong:
+      " (held by set-asides for a full max-wait already, so judged " &
+        "against the sample alone)"
+     else:
+      " and " & gib(setAsideBytes) & " set aside for " &
+        (if setAsideFor.len > 0: setAsideFor
+         else: "a starved memory-heavy request")) &
     ", request " & gib(requestBytes) & "; source " & sample.source

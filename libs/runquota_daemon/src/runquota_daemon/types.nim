@@ -931,9 +931,10 @@ type
       ## requests that can no longer fit with their floor are refused at the
       ## end of the pass.
     passesRun*: uint64
-    passesAbandoned*: uint64
-      ## Times `runRequestedPasses` stopped with a pass still requested.
       ## Admission passes run since start (`tryPromoteQueuedOnce`).
+    passesAbandoned*: uint64
+      ## Times `runRequestedPasses` stopped with a pass still requested;
+      ## reported in `status --json` and the metrics file.
     passRequested*: bool
       ## An admission pass was asked for while one was running; it runs as
       ## soon as that one ends (`runRequestedPasses`).

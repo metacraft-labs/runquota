@@ -37,7 +37,7 @@
 ## it, which is all a hostile peer needs.
 
 when defined(linux) or defined(macosx):
-  import std/[json, os, osproc, streams, strutils, times, unittest]
+  import std/[algorithm, json, os, osproc, streams, strutils, times, unittest]
 
   import runquota_client
   import runquota_core
@@ -59,6 +59,11 @@ when defined(linux) or defined(macosx):
     prerequisite code == 0, "runquota status --json exit " & $code & ": " &
       text
     parseJson(newStringStream(text), "", rawIntegers = true)
+
+  proc rejectedKeys(status: JsonNode): seq[string] =
+    for key, _ in status["rejected"].pairs:
+      result.add(key)
+    result.sort()
 
   proc rejectedSum(status: JsonNode): uint64 =
     # EVERY KEY, not a list of the known ones: a reason added later and
@@ -113,6 +118,11 @@ when defined(linux) or defined(macosx):
       check status["host_id"].kind == JNull
       check status["total_rejected"].u64 == 0
       check status.rejectedSum == 0
+      # EXACTLY the four reasons the spec names, which add up to
+      # `total_rejected`: a fifth would be a change to the contract, not a
+      # detail. Fails when a reason is added or dropped.
+      check status.rejectedKeys == @["budget", "invalid", "refused",
+        "wait_limit"]
       check status["total_wait_micros"].u64 == 0
       check status["budget"]["cpu_milli"].u64 == uint64(BudgetMilli)
       check status["budget"]["memory_bytes"].u64 == BudgetMemory
