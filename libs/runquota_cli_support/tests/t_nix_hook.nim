@@ -226,58 +226,108 @@ else:
       check locks[1].major == 0xfd and locks[1].minor == 1
 
     when not defined(macosx):
-      test "a scan of /proc/locks that skips the lock is not its release":
+      # THE ONE FAKE HERE, JUSTIFIED: a `/proc/locks` reader that returns a
+      # given text, because the lines a real host writes (an NVMe or a
+      # tmpfs device number, a read that missed a held lock) cannot be had
+      # on demand; the real file is read in the cases below.
+      proc fakeLocks(texts: seq[string]; reads: ref int;
+                     visited: ref int = nil; failing = false): LockLines =
+        result = proc (visit: proc (line: string): bool): bool =
+          let text = texts[min(reads[], texts.len - 1)]
+          inc reads[]
+          if failing: return false
+          for line in text.splitLines():
+            if visited != nil: inc visited[]
+            if visit(line): return true
+          true
+
+      const
+        nvme = LockTarget(major: 0x103, minor: 0x02, inode: 1234)
+        tmpfs = LockTarget(major: 0x00, minor: 0x100, inode: 2)
+        dm = LockTarget(major: 0xfd, minor: 0x01, inode: 12)
+
+      test "kernel-format lines: device numbers wider than two digits":
+        # `%02x` is a minimum width (fs/locks.c, lock_get_status).
+        check procLocksLineHolds(
+          "1: FLOCK  ADVISORY  WRITE 4242 103:02:1234 0 EOF", 4242, nvme)
+        check procLocksLineHolds(
+          "2: FLOCK  ADVISORY  WRITE 4242 00:100:2 0 EOF", 4242, tmpfs)
+        check procLocksLineHolds(
+          "3: POSIX  ADVISORY  WRITE 4242 fd:01:12 0 EOF", 4242, dm)
+        # A blocked waiter of the same pid holds nothing.
+        check not procLocksLineHolds(
+          "4: -> FLOCK  ADVISORY  WRITE 4242 103:02:1234 0 EOF", 4242, nvme)
+        # Another pid, even one ending in the same digits.
+        check not procLocksLineHolds(
+          "5: FLOCK  ADVISORY  WRITE 14242 103:02:1234 0 EOF", 4242, nvme)
+        # Another file on the same device, and the same inode number on
+        # another device.
+        check not procLocksLineHolds(
+          "6: FLOCK  ADVISORY  WRITE 4242 103:02:1235 0 EOF", 4242, nvme)
+        check not procLocksLineHolds(
+          "7: FLOCK  ADVISORY  WRITE 4242 103:03:1234 0 EOF", 4242, nvme)
+        check not procLocksLineHolds("garbage", 4242, nvme)
+
+      test "a read of /proc/locks that skips the lock is not its release":
         # The kernel reads /proc/locks a page at a time and walks the lock
         # list again for every page, so a lock held throughout can be
-        # missing from a scan while other locks come and go (measured on
-        # home-pc: 3225 of 60000 scans missed a held flock beside a process
-        # dropping and retaking 3200 locks). THE ONE FAKE HERE, JUSTIFIED: a
-        # reader that returns such a scan on demand, which a real host gives
-        # only under churn and by chance.
-        let dir = getTempDir() / "rqnixsk" & $getCurrentProcessId()
-        createDir(dir)
-        defer: removeDir(dir)
-        let path = dir / "out.lock"
-        writeFile(path, "")
-        var info: Stat
-        require stat(path.cstring, info) == 0
-        let d = uint64(info.st_dev)
-        let major = ((d shr 32) and 0xfffff000'u64) or ((d shr 8) and 0xfff'u64)
-        let minor = ((d shr 12) and 0xffffff00'u64) or (d and 0xff'u64)
-        let held = "1: FLOCK  ADVISORY  WRITE 4242 " & toHex(major, 2).toLowerAscii &
-          ":" & toHex(minor, 2).toLowerAscii & ":" & $info.st_ino & " 0 EOF\n"
-        let other = "2: POSIX  ADVISORY  WRITE 77 fd:01:12 0 EOF\n"
-        var scans = 0
-        let skipsOnce = proc (): string =
-          inc scans
-          if scans == 1: other else: other & held
-        check procLocksHeld(skipsOnce, [path], 4242)
-        check scans == 2
-        # A lock that is really gone is gone in every scan: free, after
-        # `ProcLocksScans` scans and no more.
-        scans = 0
-        let gone = proc (): string =
-          inc scans
-          other
-        check not procLocksHeld(gone, [path], 4242)
-        check scans == ProcLocksScans
-        # The lock's own line, exactly: a blocked waiter of the same pid
-        # holds nothing, and another pid that ends in the same digits is
-        # another process.
-        let devIno = toHex(major, 2).toLowerAscii & ":" &
-          toHex(minor, 2).toLowerAscii & ":" & $info.st_ino
-        check not procLocksHeld(proc (): string =
-          "1: -> FLOCK  ADVISORY  WRITE 4242 " & devIno & " 0 EOF\n",
-          [path], 4242)
-        check not procLocksHeld(proc (): string =
-          "1: FLOCK  ADVISORY  WRITE 14242 " & devIno & " 0 EOF\n",
-          [path], 4242)
-        check procLocksHeld(proc (): string =
-          other & "1: -> FLOCK  ADVISORY  WRITE 4242 " & devIno &
-          " 0 EOF\n" & held, [path], 4242)
-        # An unreadable /proc/locks is not a held lock either.
-        check not procLocksHeld(proc (): string =
-          raise newException(IOError, "no /proc"), [path], 4242)
+        # missing from a read while other locks come and go (measured on
+        # home-pc: 3225 of 60000 reads missed a held flock beside a process
+        # dropping and retaking 3200 locks).
+        let other = "9: POSIX  ADVISORY  WRITE 77 fd:01:99 0 EOF"
+        let held = "1: FLOCK  ADVISORY  WRITE 4242 103:02:1234 0 EOF"
+        let reads = new(int)
+        check procLocksProbe(fakeLocks(@[other, other & "\n" & held], reads),
+          [nvme], 4242) == 1
+        check reads[] == 2
+        # A lock that is really gone is gone in every read: free after
+        # `ProcLocksScans` reads, and no more.
+        reads[] = 0
+        check procLocksProbe(fakeLocks(@[other], reads), [nvme], 4242) == 0
+        check reads[] == ProcLocksScans
+
+      test "a probe that cannot read /proc/locks is neither held nor free":
+        let reads = new(int)
+        check procLocksProbe(fakeLocks(@[""], reads, failing = true), [nvme],
+          4242) == -1
+        check reads[] == ProcLocksScans
+        # One readable miss among failures is a miss.
+        reads[] = 0
+        let mixed: LockLines = proc (visit: proc (line: string): bool): bool =
+          inc reads[]
+          reads[] == ProcLocksScans
+        check procLocksProbe(mixed, [nvme], 4242) == 0
+
+      test "a probe stops reading at its lock, and reads nothing for none":
+        var text = "1: FLOCK  ADVISORY  WRITE 4242 103:02:1234 0 EOF"
+        for i in 2 .. 1000:
+          text.add("\n" & $i & ": POSIX  ADVISORY  WRITE 77 fd:01:" & $i &
+            " 0 EOF")
+        let reads = new(int)
+        let visited = new(int)
+        check procLocksProbe(fakeLocks(@[text], reads, visited), [nvme],
+          4242) == 1
+        check visited[] == 1
+        # Every lock file already unlinked: free, without a read.
+        reads[] = 0
+        check procLocksProbe(fakeLocks(@[text], reads), [], 4242) == 0
+        check reads[] == 0
+        check lockTargetsOf([getTempDir() / "rq-no-such.lock"]).len == 0
+
+      test "the real /proc/locks, read in chunks, line by line":
+        # Every line the chunked reader hands over is a whole line of the
+        # real file (none split at a chunk boundary).
+        var lines = 0
+        check procLocksFile()(proc (line: string): bool =
+          inc lines
+          check parseProcLocks(line).len == 1 or "->" in line or line.len == 0
+          false)
+        check lines > 0
+        # A worker's start time pins it; a gone pid has none.
+        check procStartTime(getCurrentProcessId()).len > 0
+        check procStartTime(getCurrentProcessId()) ==
+          procStartTime(getCurrentProcessId())
+        check procStartTime(high(int32)) == ""
 
     test "a real flock is seen while it is held and not after":
       let dir = getTempDir() / "rqnixlk" & $getCurrentProcessId()

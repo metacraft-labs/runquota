@@ -31,6 +31,20 @@ proc childrenOf*(pid: int): seq[int] =
       if processIdentity(candidate, identity) and identity.ppid == pid:
         result.add(candidate)
 
+proc processLive*(pid: int): bool =
+  ## Whether `pid` is a running process (not gone, not a zombie waiting
+  ## for its parent to reap it).
+  when defined(linux):
+    try:
+      let stat = readFile("/proc" / $pid / "stat")
+      let fields = stat[stat.rfind(')') + 2 .. ^1].splitWhitespace()
+      fields.len > 0 and fields[0] != "Z"
+    except CatchableError:
+      false
+  elif defined(macosx):
+    var identity: ProcessIdentity
+    processIdentity(pid, identity)
+
 proc processArgv*(pid: int): seq[string] =
   when defined(linux):
     try:

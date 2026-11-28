@@ -52,11 +52,14 @@
 ## * In `every_try_is_answered_in_bound` the queue is empty once the hook
 ##   has stopped; a darwin lease holder that does not notice its watcher
 ##   was killed stays queued, and fails it.
-## * `a_lease_ends_within_half_a_second_of_its_build` -- once the worker
-##   (this test) lets go of a claimed build's lock, the lease is gone within
-##   `ReleaseBoundMillis`, and the holder has exited. Mutations that fail
+## * `a_holder_releases_within_its_probes_of_the_lock_going_free` -- once
+##   the worker (this test) lets go of a claimed build's lock, the holder
+##   ends between `ReleaseMisses` and `ReleaseMisses + 1` probe intervals
+##   (plus `HolderSlackMillis`) later, watched every 5 ms, and the daemon
+##   then shows no lease within `ReleaseBoundMillis`. Mutations that fail
 ##   it: a holder (Linux) or watcher (darwin) that never sees the lock go
-##   free; ten times `ReleaseMisses`.
+##   free; twice `ReleaseMisses` (the holder's 600 ms and more exceed the
+##   precise bound of 550 ms).
 ##
 ## ISOLATION. A private `runquotad` on a socket in a fresh 0700 scratch
 ## directory. Only the hook and the daemon this test started are signalled,
@@ -88,6 +91,13 @@ when defined(linux) or defined(macosx):
       ## The hook's own bound is under a second (`RequesterLookupMillis +
       ## ImmediateGrantMillis + ClaimConfirmMillis` plus a process start);
       ## the margin is for a loaded host.
+    HolderSlackMillis = 250
+      ## Beyond two probe intervals, in the holder's own account of how long
+      ## its three free probes took: each probe's reads (~4 ms) and the
+      ## scheduling of its 100 ms sleeps on a loaded host (227-354 ms
+      ## measured for the whole on home-pc beside other builds). Five
+      ## intervals (a holder built with six probes, ~520 ms) still exceed
+      ## it, and the probe count is checked exactly besides.
     ReleaseBoundMillis = 1000
       ## A lease outlives its build by `ReleaseMisses` probes `ProbeMillis`
       ## apart plus up to one probe (~400 ms on a quiet host: 245-352 ms
@@ -555,7 +565,7 @@ when defined(linux) or defined(macosx):
       check fixture.grantedBecomes(0)
       check noHoldersLeft(fixture.rqSocket)
 
-    test "a_lease_ends_within_half_a_second_of_its_build":
+    test "a_holder_releases_within_its_probes_of_the_lock_going_free":
       var fixture: Fixture
       defer: fixture.stop()
       fixture.startDaemon(cpus = 2)
@@ -571,22 +581,28 @@ when defined(linux) or defined(macosx):
         sleep(200)
       check answer == "decline"
       check fixture.granted() == 2000
+      # The holder: the hook's one child (on darwin, the watcher, which
+      # exits once its lease holder has given the lease back).
+      let holders = childrenOf(fixture.hook.process.processID)
+      check holders.len == 1
+      let holder = if holders.len > 0: holders[0] else: 0
       # The build runs a while: the lease stays while the lock is held.
       sleep(1000)
       check fixture.granted() == 2000
-      # The build ends (the worker lets go of the lock): the lease ends
-      # within the bound, measured from the moment the lock went free to
-      # the START of the first status query that shows it gone. Each query
-      # starts the CLI (tens of ms; 50-150 ms on a loaded host), and the
-      # release happened before that query's end: timing to the end
-      # charges the holder with the observer's start-up (which is how
-      # Linux reached 471 ms), timing to the start can undercount by at
-      # most one query. What the bound then holds is the holder's ~400 ms
-      # (three free probes 100 ms apart, plus one) and the release round
-      # trip, with ~200 ms for scheduling on a loaded host. A holder late
-      # by a probe cycle or more still fails it.
+      check processLive(holder)
+      # The build ends (the worker lets go of the lock).
       let freed = getMonoTime()
       fixture.dropLock(fd)
+      var holderMillis = -1
+      while int((getMonoTime() - freed).inMilliseconds) < 5000:
+        if not processLive(holder):
+          holderMillis = int((getMonoTime() - freed).inMilliseconds)
+          break
+        sleep(5)
+      echo "holder ended ", holderMillis, " ms after its build"
+      check holderMillis >= 0 and holderMillis <= ReleaseBoundMillis
+      # And the daemon shows the lease gone: loosely, since every status
+      # query starts the CLI.
       var gone = -1
       while int((getMonoTime() - freed).inMilliseconds) < 5000:
         let asked = getMonoTime()
@@ -597,4 +613,29 @@ when defined(linux) or defined(macosx):
       echo "lease ended ", gone, " ms after its build"
       check gone >= 0
       check gone <= ReleaseBoundMillis
+      # PRECISELY, from the holder's own account, which the hook passes to
+      # the client's talkative log once the holder has exited: it gave the
+      # lease back once, after exactly the spec's three free probes, and
+      # within two probe intervals (plus `HolderSlackMillis`) of the first
+      # of them -- no daemon or observer latency in that figure. Literals,
+      # not the module's constants: a holder built with more probes is
+      # what this must catch.
+      fixture.hook.process.inputStream.close()
+      check fixture.hook.process.waitForExit(5000) == 0
+      var elapsed = 0
+      discard fixture.nextReply(elapsed)   # drain what is left
+      var reports: seq[string] = @[]
+      for line in fixture.hook.transcript:
+        let at = line.find("a lease was given back (")
+        if at >= 0:
+          reports.add(line[at + "a lease was given back (".len ..
+            line.find(')', at) - 1])
+      echo "holder reports: ", reports
+      check reports.len == 1
+      if reports.len == 1:
+        let fields = reports[0].splitWhitespace()
+        check fields.len == 3 and fields[0] == "free"
+        if fields.len == 3:
+          check fields[1] == "3"
+          check parseInt(fields[2]) <= 2 * 100 + HolderSlackMillis
       check noHoldersLeft(fixture.rqSocket)
