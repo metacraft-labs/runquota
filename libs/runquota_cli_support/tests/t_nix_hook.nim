@@ -490,8 +490,13 @@ else:
         check how == "free 3 200"
         check warnings.len == 0
         clock = 0
+        # Unknown for 400 probes (40 s), then free: a holder that never
+        # gives up on unknown probes ends with "free", not by hanging here.
+        var calls = 0
         let unknown = probeUntilFree(
-          probe = proc (): int = -1,
+          probe = proc (): int =
+            inc calls
+            if calls <= 400: -1 else: 0,
           workerGone = proc (): int = 0,
           warn = proc (message: string) = warnings.add(message),
           clock = proc (): int64 = clock,
