@@ -110,20 +110,18 @@ when defined(linux) or defined(macosx):
       ## (Build-Engine § Nix daemon builds under leases, "Release"). A
       ## literal, not the module's `ReleaseMisses`: a holder built with
       ## another number is what the exact check below must catch.
-    HolderDecisionBoundMillis = 5000
+    HolderDecisionBoundMillis = 350
       ## The holder's own account of how long its free probes took, from the
-      ## first to the decision: two probe intervals (~200 ms) on a quiet
-      ## host (227-354 ms measured on home-pc beside other builds). A free
-      ## probe reads all of `/proc/locks` `ProcLocksScans` (16) times, and
-      ## each read waits on the kernel's lock-list lock: beside 3200 locks
-      ## dropped and retaken by 8 processes and 8 CPU-bound ones it measured
-      ## 301-2531 ms (home-pc, 2026-11-28). The bound catches a holder that
-      ## never decides; the exact probe count is what pins the rule.
-    ReleaseBoundMillis = 6000
+      ## first to the decision: two probe intervals. Reading the worker's
+      ## own descriptors costs ~0.1 ms whatever the host's locks, so it
+      ## measured 200-202 ms both on a quiet host and beside 3200 locks
+      ## dropped and retaken in bulk by 8 processes plus 8 CPU-bound ones
+      ## (home-pc, 2026-11-28). A holder built with more probes (six: five
+      ## intervals, ~500 ms) exceeds it, besides reporting its count.
+    ReleaseBoundMillis = 1000
       ## From the lock going free to the daemon showing no lease: the
       ## holder's probes, its release round trip and the status query's
-      ## start. 245-352 ms on a quiet host; 358-3165 ms under the churn
-      ## load above.
+      ## start. 228-319 ms under the churn load above.
     LockEx = cint(2)
     LockUn = cint(8)
 
