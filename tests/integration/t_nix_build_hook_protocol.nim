@@ -2677,7 +2677,13 @@ int main(int argc, char **argv) {
           cores = 2, maxJobs = 4))
         let (a, lockOfA) = fixture.writeDrv("a")
         let aFd = fixture.takeLock(lockOfA)
-        check fixture.settle(a) == "decline"
+        let answer = fixture.settle(a)
+        check answer == "decline"
+        if answer != "decline":
+          echo("variant " & variant & "; the hook " &
+            (if fixture.hook.process.running: "runs" else: "exited " &
+             $fixture.hook.process.peekExitCode()) & "; it wrote: " &
+            fixture.hook.transcript.join(" | ") & fixture.hook.buffer)
         check not fixture.transcriptHas("adopted ")
         when defined(linux):
           for _ in 0 ..< 30:

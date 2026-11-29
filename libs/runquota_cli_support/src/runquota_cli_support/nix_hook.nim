@@ -3933,7 +3933,12 @@ static int rq_ho_recv(int fd, void *buf, int len, int *fds, int maxfds,
   for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
     if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
     int count = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+    /* A cut message's header may claim more descriptors than reached the
+       buffer (darwin): read only what is in it, never past it. */
     int *got = (int *)CMSG_DATA(c);
+    char *end = control + m.msg_controllen;
+    int room = (int)((end - (char *)got) / (int)sizeof(int));
+    if (count > room) { count = room < 0 ? 0 : room; overflow = 1; }
     for (int i = 0; i < count; i++) {
       fcntl(got[i], F_SETFD, FD_CLOEXEC);
       if (*nfds < maxfds) fds[(*nfds)++] = got[i];
