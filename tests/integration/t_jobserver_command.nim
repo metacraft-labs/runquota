@@ -686,14 +686,22 @@ when defined(posix):
 
   proc finish(session: var Spawned) =
     ## Ends the forked process if it is still there, and closes the pty.
+    ##
+    ## The master is closed BEFORE the blocking wait. On macOS a session
+    ## leader that exits with output still queued on its terminal waits in
+    ## the tty close for that output to drain, and nothing reads the master
+    ## any more, so a wait with the master open never returns (seen on m3:
+    ## a SIGKILLed bash sat in state `E` for two hours). Closing the master
+    ## hangs the terminal up and discards the queue; Linux discards it at
+    ## exit anyway.
+    if session.master >= 0:
+      discard posix.close(session.master)
+      session.master = -1
     if not session.reaped and session.pid > 0:
       discard kill(session.pid, SIGKILL)
       var status: cint
       discard waitpid(session.pid, status, 0)
       session.reaped = true
-    if session.master >= 0:
-      discard posix.close(session.master)
-      session.master = -1
 
   proc runningLeases(daemon: Daemon): seq[JsonNode] =
     let leases = parseJson(runq(daemon.env, ["leases", "--json"]).output)
