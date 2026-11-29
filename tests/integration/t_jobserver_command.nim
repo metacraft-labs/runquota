@@ -139,6 +139,15 @@ when defined(posix):
       daemon.stopped = true
     removeDir(daemon.root)
 
+  proc killDaemon(daemon: var Daemon) =
+    ## Loses the daemon THIS test started at once: SIGKILL, so its sockets
+    ## close under its clients. Stopped politely, it would first wait for
+    ## the leases it holds to end, and nothing would be lost.
+    daemon.process.kill()
+    discard daemon.process.waitForExit(10_000)
+    stopOwned(daemon.process)
+    daemon.stopped = true
+
   proc noLeases(daemon: Daemon): bool =
     runq(daemon.env, ["leases", "--json"]).output.strip() == "{\"leases\":[]}"
 
@@ -1603,8 +1612,7 @@ when defined(posix):
           command = parseInt(line[4 .. ^1].strip())
       prerequisite command > 0, "the command never said its pid"
       prerequisite bridge.awaitHandedTo(command), "no hand-over"
-      stopOwned(daemon.process)
-      daemon.stopped = true
+      daemon.killDaemon()
       check bridge.awaitHandedTo(bridge.pid, 10)
       check bridge.awaitExit(30)
       checkpoint bridge.output
@@ -1630,8 +1638,7 @@ when defined(posix):
       defer: bridge.close()
       let command = pidFromFile(pidFile, 30)
       prerequisite command > 0, "the command never started"
-      stopOwned(daemon.process)
-      daemon.stopped = true
+      daemon.killDaemon()
       let code = bridge.waitForExit(30_000)
       checkpoint bridge.outputStream.readAll()
       check code == 1
@@ -1677,8 +1684,7 @@ when defined(posix):
           defer: process.close()
           prerequisite pidFromFile(pidFile, 30) > 0, "the command never ran"
           sleep(500)
-          stopOwned(daemon.process)
-          daemon.stopped = true
+          daemon.killDaemon()
           let text = process.outputStream.readAll()
           discard process.waitForExit(30_000)
           checkpoint "width " & width & ", " & body & ": " & text
@@ -1699,8 +1705,12 @@ when defined(posix):
       defer: daemon.endLeaseGroups()
       var shell = daemon.interactiveShell()
       defer: shell.finish()
+      # The terminal access is retried, as in
+      # `a_background_read_is_followed`: on macOS one interrupted by the
+      # background stop fails once continued instead of being restarted.
       shell.send(quoteShell(cliPath()) & " jobserver -- sh -c " &
-        "'stty -echo </dev/tty; echo OK$((1+1))' &\n")
+        "'n=0; until stty -echo </dev/tty; do n=$((n+1)); " &
+        "[ $n -lt 10 ] || break; done; echo OK$((1+1))' &\n")
       prerequisite daemon.awaitRunningLease() > 0, "the bridge never ran"
       proc awaitStopped(shell: var Spawned): bool =
         let until = getMonoTime() + initDuration(seconds = 15)
@@ -1754,8 +1764,13 @@ when defined(posix):
       defer: daemon.endLeaseGroups()
       var shell = daemon.interactiveShell()
       defer: shell.finish()
+      # The reader retries, as in `a_background_read_is_followed`: the
+      # terminal stops it once (SIGTTIN) before the bridge can give it the
+      # terminal, and on macOS a read interrupted so fails once continued
+      # instead of being restarted.
       shell.send(quoteShell(cliPath()) & " jobserver -- sleep 4 | " &
-        "{ sleep 1.5; read x </dev/tty; echo GOT$((1+1))=$x; cat; }\n")
+        "{ sleep 1.5; n=0; until read x </dev/tty; do n=$((n+1)); " &
+        "[ $n -lt 3 ] || break; done; echo GOT$((1+1))=$x; cat; }\n")
       let child = daemon.awaitRunningLease()
       prerequisite child > 0, "the bridge's lease never reported a child"
       prerequisite shell.awaitHandedTo(child), "no hand-over"
