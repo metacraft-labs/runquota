@@ -6,6 +6,10 @@
     nixpkgs.follows = "nixos-modules/nixpkgs-unstable";
     flake-parts.follows = "nixos-modules/flake-parts";
     git-hooks.follows = "nixos-modules/git-hooks-nix";
+    # devops-modules reads Reprobuild from the same pin set
+    # (metacraft-github-actions, below). Following ours keeps one record of
+    # it in the lock, so the two cannot name different Reprobuild revisions.
+    nixos-modules.inputs.metacraft-github-actions.follows = "metacraft-github-actions";
 
     # Interface catalog consumed by the selected reprobuild SDK. Keep this
     # immutable pin independent of an older workspace catalog checkout.
