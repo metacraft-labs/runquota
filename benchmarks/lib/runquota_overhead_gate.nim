@@ -204,6 +204,11 @@ type
       ## baseline in both arms.
     cliBin*: string
       ## The `runquota` CLI, for the `run-64` case.
+    cliOffBin*: string
+      ## `--cli-off`: another `runquota` CLI for the OFF arm's `run-64`
+      ## actions, so the arms differ only by the launcher build (both arms
+      ## take the baseline measurements, with one daemon build). "" runs
+      ## both arms with `cliBin`.
     baseline*: MeasurementSet
       ## Measurements on in BOTH arms (`--baseline`), so the one under test
       ## is judged on top of them. Needed for a measurement that only has
@@ -676,8 +681,9 @@ proc armMeasurements*(measure: string; arm: Arm;
 proc armMeasurementSet*(cfg: GateConfig; arm: Arm): MeasurementSet =
   ## The measurements `arm` takes: the measurement under test on top of the
   ## baseline in the ON arm, or, when the gate judges an enforcement switch
-  ## (`--switch`), the baseline in both arms.
-  if cfg.switch.len > 0: cfg.baseline
+  ## (`--switch`) or a launcher build (`--cli-off`), the baseline in both
+  ## arms.
+  if cfg.switch.len > 0 or cfg.cliOffBin.len > 0: cfg.baseline
   else: armMeasurements(cfg.measure, arm, cfg.baseline)
 
 proc armSwitchText*(cfg: GateConfig; arm: Arm): string =
@@ -1757,8 +1763,12 @@ proc run64Case*(cfg: GateConfig; scratch: string): GateCase =
   when defined(windows):
     let self = getAppFilename()
   else:
-    let script = run64Script(cfg.cliBin,
-      (if defaultPath: Run64DefaultStatsKey else: ""))
+    # The OFF arm's actions use `--cli-off` when it is given (a launcher
+    # build A/B); otherwise both arms use the same CLI.
+    let scripts: array[Arm, string] = [
+      run64Script((if cfg.cliOffBin.len > 0: cfg.cliOffBin else: cfg.cliBin),
+        (if defaultPath: Run64DefaultStatsKey else: "")),
+      run64Script(cfg.cliBin, (if defaultPath: Run64DefaultStatsKey else: ""))]
   proc armEnv(arm: Arm): seq[string] =
     runEnv(daemons[arm].socket, switches[arm], cgroupRoots[arm],
       (if cfg.switch == "qos": (if arm == armOn: "on" else: "off") else: ""),
@@ -1857,7 +1867,7 @@ proc run64Case*(cfg: GateConfig; scratch: string): GateCase =
       let daemon = daemons[arm]
       let before = processCpuSeconds(daemon.pid)
       let log = scratch / $arm / "run.log"
-      result = runMeasured(["/bin/sh", "-c", script], armEnv(arm),
+      result = runMeasured(["/bin/sh", "-c", scripts[arm]], armEnv(arm),
         dirs[arm], log)
       if dying.kind == JObject and
           dying["nr_dying_descendants"].kind == JObject:
@@ -1896,6 +1906,7 @@ proc run64Case*(cfg: GateConfig; scratch: string): GateCase =
     "loop_turns_per_action": run64LoopTurns,
     "cpu_milli": cfg.cpuMilli,
     "cgroup_root": {"off": cgroupRoots[armOff], "on": cgroupRoots[armOn]},
+    "cli_off": (if cfg.cliOffBin.len > 0: %cfg.cliOffBin else: newJNull()),
     "migration_probe": probe,
     "migration_probe_basis": "the fork path's own migration, timed alone; " &
       "placed launches take it only without clone3 (with LD_PRELOAD)",
@@ -2047,6 +2058,9 @@ runquota_overhead_gate --case=reprobuild-64|run-64|cargo-jobserver|synthetic [op
 
   run-64:
     --daemon=PATH --cli=PATH --cpu-milli=4000 --memory-bytes=8589934592
+    --cli-off=PATH   the OFF arm's actions run this runquota CLI instead
+                     of --cli: a launcher build against another (no
+                     --switch; both arms take the baseline measurements)
 
   synthetic:
     --burn-iterations=N --inject-percent=0
@@ -2069,6 +2083,7 @@ proc parseGateArgs*(args: openArray[string]): GateConfig =
     of "--measure": result.measure = value
     of "--switch": result.switch = value
     of "--cli": result.cliBin = value
+    of "--cli-off": result.cliOffBin = value
     of "--baseline":
       for name in value.split(','):
         var m: Measurement
@@ -2098,6 +2113,11 @@ proc parseGateArgs*(args: openArray[string]): GateConfig =
       raise newException(ValueError, "unknown argument: " & arg)
   if result.caseName.len == 0:
     raise newException(ValueError, "--case is required")
+  if result.cliOffBin.len > 0 and
+      (result.caseName != "run-64" or result.switch.len > 0):
+    raise newException(ValueError, "--cli-off compares two launcher " &
+      "builds on --case=run-64 alone: no --switch with it, so the arms " &
+      "differ only by the build")
   if result.policy.minRounds < 2 or
       result.policy.maxRounds < result.policy.minRounds:
     raise newException(ValueError,
