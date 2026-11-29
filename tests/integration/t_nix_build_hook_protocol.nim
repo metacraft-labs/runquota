@@ -2031,6 +2031,83 @@ int main(int argc, char **argv) {
       check fixture.queued() == 0
       fixture.dropLock(fFd)
 
+    test "an_unwilling_remote_postpone_keeps_a_granted_lease":
+      # (The reviewer's case, review of 64e14c8.) `build-remote` postpones
+      # whenever the worker has no free slot (amWilling = 0), even for a
+      # derivation this host could build (`canBuildLocally = amWilling &&
+      # couldBuildLocally`). The worker is merely busy: the lease stays.
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      fixture.startHook(extraEnv = fixture.fakeEnv("die;postpone"))
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (a, lockOfA) = fixture.writeDrv("a")
+      let aFd = fixture.takeLock(lockOfA)
+      check fixture.settle(a) == "decline"
+      let (f, lockOfF) = fixture.writeDrv("f")
+      let fFd = fixture.takeLock(lockOfF)
+      check fixture.ask(f, willing = true, platform = ForeignSystem) ==
+        "postpone"
+      check fixture.queued() == 1
+      fixture.dropLock(aFd)
+      check fixture.queuedBecomesZero()
+      check fixture.granted() == 2000
+      sleep(3 * HolderGrantPollMillis)
+      check fixture.ask(f, willing = false, platform = ForeignSystem) ==
+        "postpone"
+      sleep(500)
+      check fixture.granted() == 2000
+      fixture.dropLock(fFd)
+
+    test "a_stopped_lease_holder_does_not_stop_its_watcher":
+      # The lease holder runs as the requester, who can stop it. Its
+      # watcher forwards each `extend` the hook sends; a stopped lease
+      # holder stops reading, and a watcher that waited for room in that
+      # pipe would stop reading its own input, and then the hook would
+      # block writing to it. This test is the hook: it starts one holder
+      # itself, waits for its grant, stops the lease holder (THE SECOND
+      # SIGNAL THIS FILE SENDS TO A PROCESS IT DID NOT START: SIGSTOP, then
+      # SIGCONT, to its holder's lease holder, as the requester could), and
+      # writes 30 000 `extend`s (over 200 KiB, three times a pipe's room on
+      # both platforms) without blocking for more than 10 s.
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      var env = newStringTable(modeCaseSensitive)
+      env["RUNQUOTA_ENDPOINT_SCOPE"] = "private"
+      env["RUNQUOTA_SOCKET"] = fixture.rqSocket
+      var holder = startProcess(cliPath(), args = [HookVerb, HoldFlag,
+        "--label", "nix stopped", "--cpu-milli", "2000",
+        "--memory-bytes", $(1024 * 1024 * 1024), "--unclaimed-millis",
+        "60000"], env = env, options = {poStdErrToStdOut})
+      defer:
+        try:
+          holder.inputStream.close()
+          discard holder.waitForExit(10_000)
+          holder.close()
+        except CatchableError:
+          discard
+      var reader = LineReader(fd: cint(holder.outputHandle), limit: 4096)
+      var line = ""
+      check reader.readLine(10_000, line) == 1
+      check line.startsWith("granted ")
+      let leaseHolders = childrenOf(holder.processID)
+      require leaseHolders.len == 1
+      discard kill(Pid(leaseHolders[0]), SIGSTOP)
+      defer: discard kill(Pid(leaseHolders[0]), SIGCONT)
+      let input = cint(holder.inputHandle)
+      discard fcntl(input, F_SETFL, fcntl(input, F_GETFL) or O_NONBLOCK)
+      let deadline = getMonoTime() + initDuration(milliseconds = 10_000)
+      var written = 0
+      while written < 30_000 and getMonoTime() < deadline:
+        let n = posix.write(input, cstring("extend\n"), 7)
+        if n == 7: inc written
+        else: sleep(5)
+      check written == 30_000
+      discard kill(Pid(leaseHolders[0]), SIGCONT)
+      check fixture.granted() == 2000
+
     test "output_written_with_the_machine_line_is_relayed":
       var fixture: Fixture
       defer: fixture.stop()

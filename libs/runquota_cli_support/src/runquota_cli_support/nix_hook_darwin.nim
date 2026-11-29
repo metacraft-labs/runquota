@@ -70,11 +70,12 @@ struct rq_xunpgen { u_int32_t xug_len; u_int xug_count; u_int64_t xug_gen;
    count, or -errno; -E2BIG when they do not all fit in `cap` or in the
    kernel's answer (a list filled to the brim may have been cut short), so
    a caller never takes part of the list for all of it. */
-static int rq_darwin_list_fds(int pid, int *fds, unsigned *types, int cap) {
+static int rq_darwin_list_fds_slack(int pid, int *fds, unsigned *types,
+                                    int cap, int slack) {
   int bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
   if (bytes <= 0) return -(errno ? errno : ESRCH);
   /* Room for descriptors opened between the two calls. */
-  int room = bytes / (int)sizeof(struct proc_fdinfo) + 32;
+  int room = bytes / (int)sizeof(struct proc_fdinfo) + slack;
   struct proc_fdinfo *list = calloc((size_t)room, sizeof(struct proc_fdinfo));
   if (list == NULL) return -ENOMEM;
   bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, list,
@@ -88,6 +89,10 @@ static int rq_darwin_list_fds(int pid, int *fds, unsigned *types, int cap) {
   }
   free(list);
   return n;
+}
+
+static int rq_darwin_list_fds(int pid, int *fds, unsigned *types, int cap) {
+  return rq_darwin_list_fds_slack(pid, fds, types, cap, 32);
 }
 
 /* An AF_UNIX socket fd of `pid`: 1 with its own pcb handle, its peer's
@@ -268,6 +273,9 @@ static int rq_darwin_argmax(void) {
   proc rqListPids(pids: ptr cint; cap: cint): cint {.
     importc: "rq_darwin_list_pids", nodecl.}
   proc rqFdRoom(pid: cint): cint {.importc: "rq_darwin_fd_room", nodecl.}
+  proc rqListFdsSlack(pid: cint; fds: ptr cint; types: ptr cuint; cap,
+                      slack: cint): cint {.
+    importc: "rq_darwin_list_fds_slack", nodecl.}
   proc rqPidRoom(): cint {.importc: "rq_darwin_pid_room", nodecl.}
   proc rqSocketOwner(pcb, peer: culonglong; uid: var cuint): cint {.
     importc: "rq_darwin_socket_owner", nodecl.}
@@ -288,8 +296,6 @@ static int rq_darwin_argmax(void) {
     FdListLimit = 1 shl 21
       ## Bound on the descriptors listed (launchd allows about 2^18 per
       ## process); a longer list is reported as not read, never truncated.
-      ## Descriptors read per process (a process with more is read up to
-      ## this many).
     PidListLimit = 1 shl 17
 
   type
@@ -326,6 +332,21 @@ static int rq_darwin_argmax(void) {
     var fds = newSeq[cint](room)
     var types = newSeq[cuint](room)
     let n = rqListFds(cint(pid), addr fds[0], addr types[0], cint(room))
+    if n < 0: return
+    ok = true
+    for i in 0 ..< int(n):
+      result.add(DarwinFd(fd: int(fds[i]), kind: uint32(types[i])))
+
+  proc listFdsForTests*(pid, cap, slack: int; ok: var bool): seq[DarwinFd] =
+    ## TEST SEAM for `listFds`'s refusals: `cap` entries of room on this
+    ## side and `slack` spare entries in the kernel's answer. A cap below
+    ## the count, or no slack (a list that fills the answer may have been
+    ## cut short), must be reported as not read.
+    ok = false
+    var fds = newSeq[cint](max(1, cap))
+    var types = newSeq[cuint](max(1, cap))
+    let n = rqListFdsSlack(cint(pid), addr fds[0], addr types[0], cint(cap),
+      cint(slack))
     if n < 0: return
     ok = true
     for i in 0 ..< int(n):

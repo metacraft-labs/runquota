@@ -654,16 +654,22 @@ proc add*(buffer: SecretBuffer; bytes: pointer; count: int) =
     let old = buffer.data
     let oldCap = buffer.cap
     # While both blocks hold the bytes, the signal-time wipe zeroes both:
-    # the view names the new block before anything is copied into it.
+    # the view names the new block before anything is copied into it (the
+    # fence keeps the copy from being moved above the publication), and
+    # the old block is zeroed while it is still named, before the view
+    # drops it.
     if buffer.registered:
       publishSecret(old, oldCap, fresh, cap)
+      atomicSignalFence(ATOMIC_SEQ_CST)
     if buffer.used > 0: copyMem(fresh, old, buffer.used)
     buffer.data = fresh
     buffer.cap = cap
-    if buffer.registered:
-      publishSecret(fresh, cap)
     if old != nil:
       zeroMem(old, oldCap)
+    if buffer.registered:
+      atomicSignalFence(ATOMIC_SEQ_CST)
+      publishSecret(fresh, cap)
+    if old != nil:
       buffer.release(old, oldCap)
   copyMem(cast[pointer](cast[int](buffer.data) + buffer.used), bytes, count)
   buffer.used += count
@@ -2367,44 +2373,139 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
     proc closeRangeC(first, last, flags: cuint): cint {.
       importc: "rq_close_range", nodecl.}
 
-  proc closeInheritedFds*() =
+  type
+    CloseRangeOp* = proc (first, last: cuint): cint {.nimcall.}
+      ## `close_range(first, last, 0)`; injectable so a test can make it
+      ## fail. nil: the system call.
+    FdListOp* = proc (fds: var seq[cint]): bool {.nimcall.}
+      ## Lists this process's open descriptors; false when it cannot.
+      ## Injectable so a test can make the listing fail. nil: the system's
+      ## (`listOpenFds`).
+
+  when defined(linux):
+    proc closeRangeForTests*(first, last: cuint): cint =
+      closeRangeC(first, last, 0)
+
+  proc listOpenFds(fds: var seq[cint]): bool {.nimcall.} =
+    ## This process's open descriptors, from the kernel: `/proc/self/fd` on
+    ## Linux (https://man7.org/linux/man-pages/man5/proc_pid_fd.5.html),
+    ## `proc_pidinfo(PROC_PIDLISTFDS)` on darwin (`listFds`). The whole list
+    ## is taken before anything is closed. False when it cannot be had.
+    fds.setLen(0)
+    when defined(macosx):
+      var listed = false
+      for entry in listFds(getCurrentProcessId(), listed):
+        fds.add(cint(entry.fd))
+      listed
+    elif defined(linux):
+      proc dirfdC(dir: ptr DIR): cint {.importc: "dirfd",
+        header: "<dirent.h>".}
+      let dir = opendir("/proc/self/fd")
+      if dir == nil: return false
+      let own = dirfdC(dir)
+      while true:
+        errno = 0
+        let entry = readdir(dir)
+        if entry == nil:
+          let failed = errno != 0
+          discard closedir(dir)
+          return not failed
+        let name = $cast[cstring](addr entry.d_name[0])
+        if name.len == 0 or name[0] == '.': continue
+        try:
+          let fd = cint(parseInt(name))
+          if fd != own: fds.add(fd)
+        except ValueError:
+          discard
+    else:
+      false
+
+  when defined(macosx):
+    proc sysctlbynameC(name: cstring; oldp: pointer; oldlenp: ptr csize_t;
+                       newp: pointer; newlen: csize_t): cint {.
+      importc: "sysctlbyname", header: "<sys/sysctl.h>".}
+
+  var RlimInfinity {.importc: "RLIM_INFINITY", header: "<sys/resource.h>".}:
+    typeof(RLimit().rlim_max)
+
+  proc descriptorCeiling*(): int =
+    ## One past the highest descriptor this process can have: the smaller
+    ## of the HARD `RLIMIT_NOFILE` (descriptors opened under a higher soft
+    ## limit survive its lowering, so the soft one is not enough) and the
+    ## kernel's own per-process ceiling, `fs.nr_open` on Linux,
+    ## `kern.maxfilesperproc` on darwin (a darwin hard limit may be set
+    ## above it); whichever of the two can be read; 2^20 when neither can.
+    ## (NixOS and launchd raise the limit to about 2^20, so the old fixed
+    ## 65536 left descriptors open.) Used only when the open descriptors
+    ## cannot be listed. RESIDUAL: a descriptor opened while the kernel's
+    ## ceiling was higher, after which root lowered it (`fs.nr_open`,
+    ## `kern.maxfilesperproc`), lies above this bound and stays open; no
+    ## call tells the highest open descriptor without the listing that
+    ## already failed.
+    var kernel = -1
+    when defined(linux):
+      try: kernel = parseInt(readFile("/proc/sys/fs/nr_open").strip())
+      except CatchableError: discard
+    elif defined(macosx):
+      var value: cint
+      var size = csize_t(sizeof(value))
+      if sysctlbynameC("kern.maxfilesperproc", addr value, addr size, nil,
+          0) == 0 and value > 0:
+        kernel = int(value)
+    var limit: RLimit
+    if getrlimit(RLIMIT_NOFILE, limit) == 0 and
+        limit.rlim_max != RlimInfinity:
+      let hard = int(limit.rlim_max)
+      return (if kernel > 0: min(hard, kernel) else: hard)
+    if kernel > 0: kernel else: 1 shl 20
+
+  proc closeAllFdsBut*(keep: openArray[cint]; closeRange: CloseRangeOp = nil;
+                       listFdsOp: FdListOp = nil) =
+    ## In the forked child, before `exec`: closes EVERY descriptor past
+    ## standard error that is not in `keep` (ascending). On Linux first by
+    ## `close_range(2)` over the gaps between the kept ones. If any of those
+    ## calls fails (a kernel before 5.9, a seccomp filter), or on darwin,
+    ## the open descriptors are listed and each closed; if they cannot be
+    ## listed, every number from 3 up to `descriptorCeiling` is closed. (The
+    ## hook is single-threaded, so the allocation the listing needs is safe
+    ## after `fork`.)
+    when defined(linux):
+      var ranged = true
+      var first = cint(3)
+      for fd in keep:
+        if fd >= first:
+          if fd > first:
+            let rc = if closeRange != nil: closeRange(cuint(first), cuint(fd - 1))
+                     else: closeRangeC(cuint(first), cuint(fd - 1), 0)
+            if rc != 0:
+              ranged = false
+              break
+          first = fd + 1
+      if ranged:
+        let rc = if closeRange != nil: closeRange(cuint(first), high(cuint))
+                 else: closeRangeC(cuint(first), high(cuint), 0)
+        if rc == 0: return
+    var open: seq[cint] = @[]
+    let listed = if listFdsOp != nil: listFdsOp(open) else: listOpenFds(open)
+    if listed:
+      for fd in open:
+        if fd > 2 and fd notin keep: discard posix.close(fd)
+      return
+    let top = descriptorCeiling()
+    for fd in 3 ..< top:
+      if cint(fd) notin keep: discard posix.close(cint(fd))
+
+  proc closeInheritedFds*(closeRange: CloseRangeOp = nil;
+                          listFdsOp: FdListOp = nil) =
     ## Closes every descriptor past standard input, output and error. The
     ## hook inherits the worker's descriptors (the builder-output pipe on 4
     ## and 5 among them) and its other holders' pipes; none of them is this
-    ## holder's to keep, and a holder that runs as a user must not carry root's.
-    var fds: seq[cint] = @[]
-    when defined(macosx):
-      # No `/proc/self/fd`: the kernel lists this process's descriptors.
-      # When it cannot, every possible descriptor is closed instead: a
-      # holder must not keep what it inherited because a listing failed.
-      var listed = false
-      for entry in listFds(getCurrentProcessId(), listed):
-        if entry.fd > 2: fds.add(cint(entry.fd))
-      if not listed:
-        for fd in 3 ..< min(int(getdtablesizeCall()), 1 shl 16):
-          fds.add(cint(fd))
-    else:
-      var listed = false
-      if dirExists("/proc/self/fd"):
-        try:
-          for _, path in walkDir("/proc/self/fd"):
-            listed = true   # 0, 1 and 2 at least are always there
-            try:
-              let fd = parseInt(extractFilename(path))
-              if fd > 2: fds.add(cint(fd))
-            except ValueError:
-              discard
-        except OSError:
-          listed = false
-      if not listed:
-        # The listing failed: close everything past 2 instead, never
-        # nothing (`close_range(2)`, Linux >= 5.9; else one by one).
-        when defined(linux):
-          if closeRangeC(3, high(cuint), 0) == 0: return
-        for fd in 3 ..< min(int(getdtablesizeCall()), 1 shl 16):
-          fds.add(cint(fd))
-    for fd in fds:
-      discard posix.close(fd)   # the listing's own fd is already closed: EBADF
+    ## holder's to keep, and a holder that runs as a user must not carry
+    ## root's. The same routine as the remote-builder child's
+    ## (`closeAllFdsBut` with nothing kept): `close_range`, else the listed
+    ## descriptors, else every number up to `descriptorCeiling`, never the
+    ## old fixed 65536. `closeRange` and `listFdsOp` are test seams.
+    closeAllFdsBut([], closeRange, listFdsOp)
 
   when defined(linux):
     proc prctlCall(option: cint; arg2: culong): cint {.
@@ -2551,6 +2652,21 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
       else:
         return false
     true
+
+  proc writeWithoutBlocking(fd: cint; text: string): bool =
+    ## All of `text` (at most `PIPE_BUF` bytes, so a pipe takes it whole or
+    ## not at all) to `fd` if it fits now; false, writing nothing, when the
+    ## pipe is full or the reader is gone.
+    let flags = fcntl(fd, F_GETFL)
+    if flags < 0: return false
+    discard fcntl(fd, F_SETFL, flags or O_NONBLOCK)
+    var n = -1
+    while true:
+      n = posix.write(fd, unsafeAddr text[0], text.len)
+      if n < 0 and osLastError() == OSErrorCode(EINTR): continue
+      break
+    discard fcntl(fd, F_SETFL, flags)
+    n == text.len
 
   proc monoMillis(): int64 =
     getMonoTime().ticks div 1_000_000
@@ -2804,8 +2920,12 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
         break
       if got == 1 and line == "extend":
         # The hook is relaying to the remote builder: the lease holder's
-        # unclaimed time starts again (bounded there).
-        discard writeAll(toChild, "extend\n")
+        # unclaimed time starts again (bounded there). Written without
+        # blocking, and dropped when the pipe is full: the lease holder
+        # runs as the requester, who can stop it, and a stopped lease
+        # holder must not stop this watcher (nor, through its full input,
+        # the hook).
+        discard writeWithoutBlocking(toChild, "extend\n")
     let fields = line["claim ".len .. ^1].split('\t')
     var worker = 0
     try: worker = parseInt(fields[0])
@@ -3351,123 +3471,6 @@ when defined(posix):
       state.remote.pid = 0
       state.remote.closeRemoteFds()
 
-  type
-    CloseRangeOp* = proc (first, last: cuint): cint {.nimcall.}
-      ## `close_range(first, last, 0)`; injectable so a test can make it
-      ## fail. nil: the system call.
-    FdListOp* = proc (fds: var seq[cint]): bool {.nimcall.}
-      ## Lists this process's open descriptors; false when it cannot.
-      ## Injectable so a test can make the listing fail. nil: the system's
-      ## (`listOpenFds`).
-
-  when defined(linux):
-    proc closeRangeForTests*(first, last: cuint): cint =
-      closeRangeC(first, last, 0)
-
-  proc listOpenFds(fds: var seq[cint]): bool {.nimcall.} =
-    ## This process's open descriptors, from the kernel: `/proc/self/fd` on
-    ## Linux (https://man7.org/linux/man-pages/man5/proc_pid_fd.5.html),
-    ## `proc_pidinfo(PROC_PIDLISTFDS)` on darwin (`listFds`). The whole list
-    ## is taken before anything is closed. False when it cannot be had.
-    fds.setLen(0)
-    when defined(macosx):
-      var listed = false
-      for entry in listFds(getCurrentProcessId(), listed):
-        fds.add(cint(entry.fd))
-      listed
-    elif defined(linux):
-      proc dirfdC(dir: ptr DIR): cint {.importc: "dirfd",
-        header: "<dirent.h>".}
-      let dir = opendir("/proc/self/fd")
-      if dir == nil: return false
-      let own = dirfdC(dir)
-      while true:
-        errno = 0
-        let entry = readdir(dir)
-        if entry == nil:
-          let failed = errno != 0
-          discard closedir(dir)
-          return not failed
-        let name = $cast[cstring](addr entry.d_name[0])
-        if name.len == 0 or name[0] == '.': continue
-        try:
-          let fd = cint(parseInt(name))
-          if fd != own: fds.add(fd)
-        except ValueError:
-          discard
-    else:
-      false
-
-  when defined(macosx):
-    proc sysctlbynameC(name: cstring; oldp: pointer; oldlenp: ptr csize_t;
-                       newp: pointer; newlen: csize_t): cint {.
-      importc: "sysctlbyname", header: "<sys/sysctl.h>".}
-
-  var RlimInfinity {.importc: "RLIM_INFINITY", header: "<sys/resource.h>".}:
-    typeof(RLimit().rlim_max)
-
-  proc descriptorCeiling*(): int =
-    ## One past the highest descriptor this process can have: the smaller
-    ## of the HARD `RLIMIT_NOFILE` (descriptors opened under a higher soft
-    ## limit survive its lowering, so the soft one is not enough) and the
-    ## kernel's own per-process ceiling, `fs.nr_open` on Linux,
-    ## `kern.maxfilesperproc` on darwin (a darwin hard limit may be set
-    ## above it); whichever of the two can be read; 2^20 when neither can.
-    ## (NixOS and launchd raise the limit to about 2^20, so the old fixed
-    ## 65536 left descriptors open.)
-    var kernel = -1
-    when defined(linux):
-      try: kernel = parseInt(readFile("/proc/sys/fs/nr_open").strip())
-      except CatchableError: discard
-    elif defined(macosx):
-      var value: cint
-      var size = csize_t(sizeof(value))
-      if sysctlbynameC("kern.maxfilesperproc", addr value, addr size, nil,
-          0) == 0 and value > 0:
-        kernel = int(value)
-    var limit: RLimit
-    if getrlimit(RLIMIT_NOFILE, limit) == 0 and
-        limit.rlim_max != RlimInfinity:
-      let hard = int(limit.rlim_max)
-      return (if kernel > 0: min(hard, kernel) else: hard)
-    if kernel > 0: kernel else: 1 shl 20
-
-  proc closeAllFdsBut*(keep: openArray[cint]; closeRange: CloseRangeOp = nil;
-                       listFdsOp: FdListOp = nil) =
-    ## In the forked child, before `exec`: closes EVERY descriptor past
-    ## standard error that is not in `keep` (ascending). On Linux first by
-    ## `close_range(2)` over the gaps between the kept ones. If any of those
-    ## calls fails (a kernel before 5.9, a seccomp filter), or on darwin,
-    ## the open descriptors are listed and each closed; if they cannot be
-    ## listed, every number from 3 up to `descriptorCeiling` is closed. (The
-    ## hook is single-threaded, so the allocation the listing needs is safe
-    ## after `fork`.)
-    when defined(linux):
-      var ranged = true
-      var first = cint(3)
-      for fd in keep:
-        if fd >= first:
-          if fd > first:
-            let rc = if closeRange != nil: closeRange(cuint(first), cuint(fd - 1))
-                     else: closeRangeC(cuint(first), cuint(fd - 1), 0)
-            if rc != 0:
-              ranged = false
-              break
-          first = fd + 1
-      if ranged:
-        let rc = if closeRange != nil: closeRange(cuint(first), high(cuint))
-                 else: closeRangeC(cuint(first), high(cuint), 0)
-        if rc == 0: return
-    var open: seq[cint] = @[]
-    let listed = if listFdsOp != nil: listFdsOp(open) else: listOpenFds(open)
-    if listed:
-      for fd in open:
-        if fd > 2 and fd notin keep: discard posix.close(fd)
-      return
-    let top = descriptorCeiling()
-    for fd in 3 ..< top:
-      if cint(fd) notin keep: discard posix.close(cint(fd))
-
   proc startRemote(state: var HookState): string =
     ## Starts the remote-builder child and writes it the preamble; "" when
     ## it runs, else why it could not be started. See the module header and
@@ -3917,13 +3920,19 @@ when defined(posix):
           if outcome == roLocal:
             answer = state.decide(request)
             outcome = roAnswer
-          elif outcome == roAnswer and answer == "postpone":
+          elif outcome == roAnswer and answer == "postpone" and
+              request.amWilling:
             # The child postpones a derivation that holds a local lease
-            # (granted or queued, from a try that took the local path after
-            # an earlier child died). `build-remote` postpones only when a
-            # machine for it exists but is busy and this host cannot build
-            # it, so a local build would fail: the postpone is passed on
-            # and the lease given back now, not left to expire.
+            # (granted or queued, from a try that took the local path). With
+            # a free local slot (`amWilling`), `build-remote` postpones only
+            # when a machine for it exists but is busy and this host cannot
+            # build it (`canBuildLocally = amWilling && couldBuildLocally`,
+            # `rightType && !canBuildLocally`, `build-remote.cc`), so a
+            # local build would fail: the postpone is passed on and the
+            # lease given back now. Without a free slot it postpones every
+            # derivation it has a machine type for, whether or not this host
+            # could build it, so the lease is kept, as `decide` keeps a
+            # grant while the worker is busy.
             let holder = state.pending.getOrDefault(request.drvPath)
             if holder != nil:
               state.pending.del(request.drvPath)

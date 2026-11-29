@@ -1770,8 +1770,26 @@ else:
           1,
         unclaimedMillis = 3000, extensionMillis = 300_000, clock = clock)
       check extended.answer == 0
-      check now >= 300_000
-      check now <= 303_000
+      # Exactly the unclaimed time plus the extension (fails when the
+      # ceiling drops the unclaimed time: it would end at 300 000).
+      check now == 303_000
+      # Five `extend`s a second apart, then silence: the grant goes back
+      # one unclaimed time after the LAST `extend` (5 000 + 3 000), not
+      # after the extensions are added up on the old deadline.
+      now = 0
+      var sent = 0
+      let stopped = waitForClaim(
+        proc (waitMillis: int; line: var string): int =
+          if sent < 5:
+            inc sent
+            now += 1000
+            line = "extend"
+            return 1
+          now += waitMillis
+          0,
+        unclaimedMillis = 3000, extensionMillis = 300_000, clock = clock)
+      check stopped.answer == 0
+      check now == 8000
 
   when defined(linux):
     proc kernelCeiling(): int =
@@ -1861,3 +1879,64 @@ else:
         if parts.len == 3:
           checkpoint(text[0 ..< max(0, got)])
           check parts[0] == "false" or parts[1] == parts[2]
+
+  # -------------------------------------------------------------------------
+  # Review round 4
+  # -------------------------------------------------------------------------
+
+  proc holderHighFdClosed(): string =
+    ## In a forked child: a descriptor at 70000 (the soft limit raised),
+    ## then the holder's own `closeInheritedFds` with close_range and the
+    ## listing both failing; whether 70000 is still open, written to fd 20.
+    var fds: array[2, cint]
+    doAssert pipe(fds) == 0
+    let pid = fork()
+    if pid == 0:
+      discard dup2(fds[1], 20)
+      var limit: RLimit
+      discard getrlimit(RLIMIT_NOFILE, limit)
+      if limit.rlim_max != RlimInfinityT and int(limit.rlim_max) <= 70_001:
+        discard posix.write(20, cstring("nolimit"), 7)
+        exitnow(0)
+      limit.rlim_cur = typeof(limit.rlim_cur)(
+        if limit.rlim_max == RlimInfinityT: 100_000
+        else: min(100_000, int(limit.rlim_max)))
+      if setrlimit(RLIMIT_NOFILE, limit) != 0:
+        discard posix.write(20, cstring("nolimit"), 7)
+        exitnow(0)
+      let null = posix.open("/dev/null", O_RDWR)
+      discard dup2(null, 70_000)
+      # Everything past 2 goes, the reporting pipe included, so the answer
+      # is the exit status: 0 closed, 1 still open.
+      closeInheritedFds(failingCloseRange, failingLister)
+      exitnow(if fcntl(70_000, F_GETFD) >= 0: 1 else: 0)
+    discard posix.close(fds[1])
+    var text = newString(16)
+    let got = posix.read(fds[0], addr text[0], text.len)
+    discard posix.close(fds[0])
+    var status: cint
+    discard waitpid(pid, status, 0)
+    if got > 0: return text[0 ..< got]
+    if WIFEXITED(status) and WEXITSTATUS(status) == 0: "closed" else: "open"
+
+  suite "remote builders: the holder's descriptors past 65536":
+    test "closeInheritedFds closes a descriptor above 65536 when listing fails":
+      let answer = holderHighFdClosed()
+      if answer == "nolimit":
+        skip()    # the hard limit allows no descriptor above 65536 here
+      else:
+        check answer == "closed"
+
+  when defined(macosx):
+    suite "remote builders: darwin's descriptor list, its refusals":
+      test "too little room on either side is reported as not read":
+        var ok = true
+        let all = listFdsForTests(getpid(), 1 shl 16, 32, ok)
+        check ok
+        check all.len >= 3
+        # Fewer entries of room than descriptors: refused, not truncated.
+        discard listFdsForTests(getpid(), 2, 32, ok)
+        check not ok
+        # No slack: a kernel answer filled to the brim may have been cut.
+        discard listFdsForTests(getpid(), 1 shl 16, 0, ok)
+        check not ok
