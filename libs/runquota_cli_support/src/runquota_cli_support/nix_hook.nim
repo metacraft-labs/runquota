@@ -3947,9 +3947,9 @@ static int rq_ho_recv(int fd, void *buf, int len, int *fds, int maxfds,
 
   const
     HandoffConnectMillis* = 50
-      ## How long the next hook waits for the previous one to answer (the
-      ## connection itself is immediate on a Unix socket); past it there is
-      ## no handoff.
+      ## Added to `HandoffMillis` for the next hook's whole receipt (the
+      ## connection itself is immediate on a Unix socket, and fails at once
+      ## when no hook listens).
     HandoffMillis* = 1000
       ## The bound on a whole handoff, on each side: the next hook's receipt
       ## of every holder, and the previous hook's wait for its `ok`.
