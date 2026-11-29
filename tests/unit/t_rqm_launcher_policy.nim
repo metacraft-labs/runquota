@@ -27,6 +27,16 @@
 ##   regression" -- and no report without a breach.
 ## * `parseByteSize` / `formatBinaryBytes`: binary suffixes, refusals, one
 ##   decimal.
+## * `narrowedDefaultMemoryCapMode`, the default for one launch when the
+##   host file sets no mode, one assertion per rule: off where the platform
+##   default is off; off on Linux without placement; advisory for a derived
+##   command id; advisory on Linux below an unsafe unit; kill otherwise.
+##   Mutations: dropping the placement rule (a Linux launch without a root
+##   is then kill, and says "not enforced" on every launch), dropping the
+##   derived-key rule (`make help` then caps `make all` with a kill), and
+##   dropping the unit rule (a kill below `OOMPolicy=stop`). And
+##   `narrowsDefault`: unset and `off` take the narrowed default; a size,
+##   a mode or `none` is the run's own. Mutation: narrowing a size.
 ##
 ## NO MOCKS: pure functions over values.
 
@@ -325,6 +335,58 @@ suite "memoryCapReport":
       treePeakBytes: 1'u64 * GiB), killed = false) == ""
     check memoryCapReport("x", "k", learnedGrant,
       FinishMemoryCap(present: false), killed = false) == ""
+
+suite "the default narrowed for one launch":
+  proc narrowed(os: string; explicitKey = true; placementOff = false;
+                unitUnsafe = ""): MemoryCapModeChoice =
+    narrowedDefaultMemoryCapMode(MemoryCapDefaultFacts(os: os,
+      explicitStatsKey: explicitKey, placementOff: placementOff,
+      unitUnsafe: unitUnsafe))
+
+  test "kill for a given command id where a kill is safe":
+    for os in ["linux", "macos"]:
+      checkpoint(os)
+      let choice = narrowed(os)
+      check choice.mode == mcmKill
+      check choice.reason == ""
+
+  test "off where the platform default is off, whatever else holds":
+    for os in ["windows", "freebsd"]:
+      checkpoint(os)
+      check narrowed(os).mode == mcmOff
+      check narrowed(os, explicitKey = false).mode == mcmOff
+
+  test "Linux without placement: off, quietly, with the reason":
+    let choice = narrowed("linux", placementOff = true)
+    check choice.mode == mcmOff
+    check "[enforcement] cgroups is off" in choice.reason
+    check narrowed("linux", explicitKey = false, placementOff = true).mode ==
+      mcmOff
+    # macOS has no placement to follow.
+    check narrowed("macos", placementOff = true).mode == mcmKill
+
+  test "a derived command id: advisory, on Linux and macOS":
+    for os in ["linux", "macos"]:
+      checkpoint(os)
+      let choice = narrowed(os, explicitKey = false)
+      check choice.mode == mcmAdvisory
+      check "derived command id" in choice.reason
+
+  test "Linux below an unsafe unit: advisory, naming why":
+    let choice = narrowed("linux",
+      unitUnsafe = "user@1000.service: OOMPolicy=stop")
+    check choice.mode == mcmAdvisory
+    check "OOMPolicy=stop" in choice.reason
+    # A unit is a Linux fact; macOS ignores one.
+    check narrowed("macos", unitUnsafe = "x").mode == mcmKill
+
+  test "only an unset or `off` variable takes the narrowed default":
+    for value in ["", "  ", "off", " off "]:
+      checkpoint(value)
+      check narrowsDefault(value)
+    for value in ["none", "kill", "advisory", "1G", "512M", "junk"]:
+      checkpoint(value)
+      check not narrowsDefault(value)
 
 suite "sizes":
   test "parseByteSize takes bytes and binary suffixes, and nothing else":

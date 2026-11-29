@@ -389,9 +389,18 @@ the cgroup root and its `Delegate=` and `OOMPolicy=`, read with `systemctl
 show`. systemd applies a unit's `OOMPolicy=` to an out-of-memory kill
 anywhere below it, so a unit without `Delegate=yes`, or with `OOMPolicy=stop`
 or `kill`, could be stopped whole because one task passed its memory cap;
-`runquota status` then adds a `memory_cap_unsafe:` line saying why. On such
-a host set `memoryCap = "off"` (the cap is on by default on Linux) or keep
-placement off until the unit is repaired.
+`runquota status` then adds a `memory_cap_unsafe:` line saying why. Where
+the host file does not set `memoryCap`, a launch checks this itself and
+caps in `advisory` mode instead of `kill` on such a host. It keeps the
+answer for ten minutes as a `user.runquota.memory-cap-unit` attribute on
+the unit's cgroup (or, where that cgroup cannot carry one, in a file in
+the user's runtime directory), so a launch normally reads one attribute
+and does not run `systemctl`. A root with no systemd unit above it, such
+as one in a container without systemd, gets `advisory` too: nothing says
+a kill there is safe. `runquota status` reports the host's mode, without
+`RUNQUOTA_MEMORY_CAP`. A host file that sets `memoryCap = "kill"` is applied as
+written, so on such a host set `memoryCap = "off"` or `"advisory"`, or keep
+placement off, until the unit is repaired.
 
 The record is the client's: it describes the host and user of the `runquota`
 process that prints it, because the cgroups are the launcher's, not the
@@ -460,9 +469,27 @@ that exceeds its cap is reported, never learned: the launcher prints what the
 cap was, the peak, and both ways to say the growth is expected. A run that
 exceeds a cap computed from the free budget is told it is not a regression.
 
-The cap is **on by default (`kill`) on Linux and macOS**, and **off by
-default on Windows**. On Linux it also needs [placement](#priority-below-admission),
-because the cap is a cgroup. A host chooses the mode in its host file:
+The cap is **on by default on Linux and macOS**, and **off by default on
+Windows**. When the host file does not choose a mode, each launch narrows
+the default for safety:
+
+- On Linux the cap needs [placement](#priority-below-admission), because it
+  is a cgroup. Where placement is off, the default cap is off, and nothing
+  is printed about it.
+- A command id that `runquota run` or `runquota jobserver` derived from the
+  program name (`run/<program>@<project>`, used when there is no
+  `--stats-key`) is shared by every command with that program in the
+  project, such as `make help` and `make all`. A cap learned from one would
+  wrongly stop the other, so with a derived id the default cap is
+  `advisory`: measured and reported, never killed. `runquota acquire --
+  CMD` without `--stats-key` is treated the same way. Give `--stats-key`
+  for a cap that kills.
+- On Linux, where a kill below the enclosing systemd unit is unsafe (see
+  `memory_cap_unsafe` above), the default cap is `advisory`.
+- Otherwise it is `kill`.
+
+A mode the host file names is applied as written. A host chooses the mode
+in its host file:
 
 ```toml
 [enforcement]

@@ -245,7 +245,10 @@ in
               grant's memory cap: nothing (`off`, Windows's default),
               measure and report a breach (`advisory`), or kill the tree that
               passes it (`kill`, the default on Linux and macOS). Unset
-              leaves the platform's default.
+              leaves the platform's default, which each launch narrows:
+              off on Linux without placement, advisory for a derived
+              command id or below a systemd unit where a kill is unsafe.
+              A mode set here is applied as is.
             '';
         memoryCapFactor = nullable memoryCapFactor ''
           `[enforcement] memoryCapFactor`: the factor runquotad multiplies a

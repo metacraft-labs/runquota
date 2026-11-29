@@ -943,6 +943,21 @@ proc enforcementQosOn*(problem: var string;
     problem = failure.msg
     false
 
+proc enforcementMemoryCapSetting*(problem: var string;
+                                  path = hostConfigPath):
+    Option[MemoryCapMode] =
+  ## `[enforcement] memoryCap` as the host file sets it, or none when it
+  ## does not (absent, or a file that cannot be read or parsed, with
+  ## `problem` set). A launcher tells the two apart because only a default
+  ## is narrowed for the launch (`narrowedDefaultMemoryCapMode`); a mode
+  ## the file names is the host's choice.
+  problem = ""
+  try:
+    readHostConfig(path).enforcementMemoryCap
+  except CatchableError as failure:
+    problem = failure.msg
+    none(MemoryCapMode)
+
 proc enforcementMemoryCapMode*(problem: var string;
                                path = hostConfigPath): MemoryCapMode =
   ## `[enforcement] memoryCap` of the host file, for a LAUNCHING CLIENT
@@ -952,12 +967,7 @@ proc enforcementMemoryCapMode*(problem: var string;
   ## parsed answers the same default with `problem` set, as if it were
   ## absent: a launcher never fails over a setting it only consults, and a
   ## host file that does not parse also stops the daemon, which says why.
-  problem = ""
-  try:
-    readHostConfig(path).enforcementMemoryCap.get(defaultMemoryCapMode())
-  except CatchableError as failure:
-    problem = failure.msg
-    defaultMemoryCapMode()
+  enforcementMemoryCapSetting(problem, path).get(defaultMemoryCapMode())
 
 proc defaultMemoryBudgetBytes*(physicalBytes: uint64): uint64 =
   ## `DefaultMemoryBudgetPercent` of `physicalBytes`, or

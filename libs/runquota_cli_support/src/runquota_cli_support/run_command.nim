@@ -51,6 +51,9 @@ import runquota_process
 import runquota_protocol
 import runquota_cli_support/run_adapters
 import runquota_daemon/host_config
+import runquota_process/cgroup_placement
+import runquota_process/memory_cap_unit
+import runquota_core/memory_cap
 
 const
   RunLeaseMemoryBytes* = 128'u64 * 1024'u64 * 1024'u64
@@ -344,22 +347,40 @@ proc launcherQosOn*(): bool =
 
 var hostFileProblemSaid = false
   ## Whether this process has said that the host file could not be read
-  ## for the memory cap's mode (`launcherMemoryCapMode`).
+  ## for the memory cap's mode (`launcherMemoryCapSetting`).
 
-proc launcherMemoryCapMode*(): MemoryCapMode =
-  ## The host file's `[enforcement] memoryCap` for RunQuota's CLI launchers
-  ## (`defaultMemoryCapMode` when absent: `kill` on Linux and macOS, `off`
-  ## on Windows). A host file that cannot be read or parsed gives the same
-  ## default: a launcher never fails over a setting it only consults.
+proc launcherMemoryCapSetting*(): Option[MemoryCapMode] =
+  ## The host file's `[enforcement] memoryCap` for RunQuota's CLI launchers,
+  ## or none when the file does not set it. A file that cannot be read or
+  ## parsed is treated as not setting it (a launcher never fails over a
+  ## setting it only consults), and that is said once per process: the
+  ## default it falls back to is kill on Linux and macOS, so a file that
+  ## meant `off` must not change what a launch does without a word.
   var problem = ""
-  result = enforcementMemoryCapMode(problem)
+  result = enforcementMemoryCapSetting(problem)
   if problem.len > 0 and not hostFileProblemSaid:
-    # The fallback is the platform default, which is kill on Linux and
-    # macOS: a file that meant `off` and cannot be read must not change
-    # what a launch does without a word. Said once per process.
     hostFileProblemSaid = true
     stderr.writeLine("runquota: warning: cannot read " & hostConfigPath &
-      " (" & problem & "); the memory cap is at its default, " & $result)
+      " (" & problem & "); the memory cap is at its default (" &
+      $defaultMemoryCapMode() & " on this OS, narrowed for each launch)")
+
+proc launcherMemoryCapMode*(explicitStatsKey: bool;
+                            root: CgroupRoot): MemoryCapModeChoice =
+  ## The memory-cap mode for one launch by RunQuota's CLI launchers: the
+  ## host file's mode when it sets one; otherwise, when
+  ## `RUNQUOTA_MEMORY_CAP` names no mode or size of its own
+  ## (`narrowsDefault`), the platform default narrowed by this launch's facts
+  ## (`defaultMemoryCapModeAt`: off on Linux without placement, advisory for
+  ## a derived command id or below an unsafe unit); else the platform
+  ## default as is, for the variable to refine. `explicitStatsKey` is
+  ## whether the command id was given with `--stats-key`; `root` is where
+  ## placement puts the tree.
+  let setting = launcherMemoryCapSetting()
+  if setting.isSome:
+    return MemoryCapModeChoice(mode: setting.get)
+  if not narrowsDefault(memoryCapFromEnvironment()):
+    return MemoryCapModeChoice(mode: defaultMemoryCapMode())
+  defaultMemoryCapModeAt(explicitStatsKey, root)
 
 proc memoryCapEnvRefusal*(): string =
   ## Why this process's `RUNQUOTA_MEMORY_CAP` is not a value a launcher
@@ -492,10 +513,13 @@ proc runRun*(args: seq[string];
   # Where the tree runs below admission; with `--cap`, a leaf of its own at
   # the granted width.
   var placement: TreePlacement
+  # One root for the placement and the memory cap's default, which follows
+  # it on Linux (`launcherMemoryCapMode`).
+  let cgroupRoot = launcherCgroupRoot()
   try:
     placement = session.treePlacement(lease,
       capMilli = (if options.cap: uint64(lease.resources.cpu.value) else: 0'u64),
-      root = launcherCgroupRoot(),
+      root = cgroupRoot,
       jobPriorityOn = launcherJobPriorityOn(),
       qosOn = launcherQosOn())
   except RunQuotaClientError as failure:
@@ -505,16 +529,19 @@ proc runRun*(args: seq[string];
 
   # THE MEMORY CAP: the grant's, as the host file and `RUNQUOTA_MEMORY_CAP`
   # say to apply it. The variable was validated before the daemon was asked.
-  let memoryCap = resolveMemoryCap(lease.memoryCap, launcherMemoryCapMode(),
+  let capMode = launcherMemoryCapMode(options.statsKey.len > 0, cgroupRoot)
+  let memoryCap = resolveMemoryCap(lease.memoryCap, capMode.mode,
     memoryCapFromEnvironment(),
-    nested = parentLeaseFromEnvironment().isSome)
+    nested = parentLeaseFromEnvironment().isSome, modeReason = capMode.reason)
   if options.verbose:
     stderr.writeLine("runquota run: memory cap " &
       (if memoryCap.capBytes > 0'u64:
         $memoryCap.capBytes & " bytes (" & $memoryCap.basis & ", " &
           $memoryCap.action & ")"
        elif memoryCap.measure: "lifted; measured"
-       else: "none: " & memoryCap.reason))
+       else: "none: " & memoryCap.reason) &
+      (if memoryCap.capBytes > 0'u64 and capMode.reason.len > 0:
+        "; " & capMode.reason else: ""))
 
   var code = 0
   var ran = false

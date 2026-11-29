@@ -14,6 +14,8 @@
 ##
 ## Static-helper library rules apply (no `ref` types): `runquota_core` is
 ## linked into the static helpers.
+import std/strutils
+
 
 const
   DefaultMemoryCapFactorMilli* = 2_000'u32
@@ -133,12 +135,85 @@ func defaultMemoryCapMode*(os = CurrentMemoryCapOs): MemoryCapMode =
   ##
   ## WHY ON. On Linux and macOS no overhead gate run has measured a cost the
   ## operator's rule lets stand: macOS passed, and Linux's runs are
-  ## inconclusive, with intervals that include zero, on a shared host. The
-  ## gate stays open there, and a conclusive cost from a clean run turns
+  ## inconclusive on a shared host. The gate stays open there: a conclusive
+  ## cost on a dedicated host, or one that a second run reproduces, turns
   ## this default off again. Windows stays off until its own gate run
-  ## settles. On Linux the cap is a cgroup leaf, so it applies only where
-  ## placement has a usable root; elsewhere the launch reports it not
-  ## enforced and goes on.
+  ## settles.
+  ##
+  ## This is the platform's default before a launch's own facts narrow it;
+  ## a launcher applies `narrowedDefaultMemoryCapMode`.
   case os
   of "linux", "macos": mcmKill
   else: mcmOff
+
+type
+  MemoryCapDefaultFacts* = object
+    ## What a launch knows that narrows the default mode
+    ## (`narrowedDefaultMemoryCapMode`). Only consulted when the host file
+    ## does not set `[enforcement] memoryCap` and `RUNQUOTA_MEMORY_CAP`
+    ## names no mode or size for the run.
+    os*: string
+      ## `CurrentMemoryCapOs` spelling.
+    explicitStatsKey*: bool
+      ## The launch's command id was given (`--stats-key`, Reprobuild's
+      ## per-action id), not derived as `run/<program>@<project>`.
+    placementOff*: bool
+      ## Linux: placement is switched off (no `[enforcement] cgroups` and no
+      ## `RUNQUOTA_CGROUP_ROOT`), so there is no cgroup root to cap in.
+    unitUnsafe*: string
+      ## Linux: why a kill below the systemd unit enclosing the root could
+      ## stop the whole unit (`OOMPolicy=stop`, missing delegation, or a
+      ## policy that could not be read); "" when safe or not consulted.
+
+  MemoryCapModeChoice* = object
+    ## The mode a launch applies, and why when the default was narrowed.
+    mode*: MemoryCapMode
+    reason*: string
+      ## "" when the mode is the host file's or the platform default as is.
+
+func narrowedDefaultMemoryCapMode*(facts: MemoryCapDefaultFacts):
+    MemoryCapModeChoice =
+  ## The default mode for one launch: `defaultMemoryCapMode` narrowed for
+  ## safety, never widened. The rules, in order:
+  ##
+  ## 1. Off where the platform default is off (Windows).
+  ## 2. Linux, placement off: off. The cap is a cgroup leaf, so without a
+  ##    root it could not be enforced, and a default the user never chose
+  ##    must not print "not enforced" on every launch. A launch where
+  ##    placement is on gets the cap.
+  ## 3. A derived command id: advisory. `run/<program>@<project>` is shared
+  ##    by unrelated commands (`make help` and `make all`), so a cap learned
+  ##    from the smaller one would kill the larger one on every attempt (a
+  ##    breach is never learned). Advisory still measures and reports.
+  ## 4. Linux, a kill unsafe below the enclosing unit: advisory. systemd
+  ##    applies the unit's `OOMPolicy=` to an OOM kill anywhere below it, so
+  ##    one task's cap kill could stop the whole unit.
+  ## 5. Otherwise the platform default, `kill`.
+  ##
+  ## An explicit host-file mode or per-run mode is never narrowed: those are
+  ## choices, and `runquota status` reports a unit that makes them unsafe.
+  let base = defaultMemoryCapMode(facts.os)
+  if base == mcmOff:
+    return MemoryCapModeChoice(mode: mcmOff, reason:
+      "memory cap off (off by default on " & facts.os & ")")
+  if facts.os == "linux" and facts.placementOff:
+    return MemoryCapModeChoice(mode: mcmOff, reason:
+      "memory cap off (on by default only where placement is on, and " &
+      "[enforcement] cgroups is off)")
+  if not facts.explicitStatsKey:
+    return MemoryCapModeChoice(mode: mcmAdvisory, reason:
+      "advisory by default for a derived command id, which unrelated " &
+      "commands share (give --stats-key for a kill cap)")
+  if facts.os == "linux" and facts.unitUnsafe.len > 0:
+    return MemoryCapModeChoice(mode: mcmAdvisory, reason:
+      "advisory by default: a kill is unsafe below the enclosing unit (" &
+      facts.unitUnsafe & ")")
+  MemoryCapModeChoice(mode: base)
+
+func narrowsDefault*(envValue: string): bool =
+  ## Whether a launch whose `RUNQUOTA_MEMORY_CAP` is `envValue` takes the
+  ## narrowed default: unset, or `off` (which lifts the cap and measures in
+  ## the default's mode). A size, `advisory`, `kill` or `none` is the run's
+  ## own choice.
+  let value = envValue.strip()
+  value.len == 0 or value == "off"

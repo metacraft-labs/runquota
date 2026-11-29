@@ -1611,15 +1611,19 @@ proc runJobserverVerb(args: seq[string];
       # Below admission: the tree runs in its session group's cgroup where
       # this host allows it; a bridge inside a parent lease's tree stays
       # where its parent put it (`runquota_exec.treePlacement`).
-      let placement = session.treePlacement(lease, root = launcherCgroupRoot(),
+      let cgroupRoot = launcherCgroupRoot()
+      let placement = session.treePlacement(lease, root = cgroupRoot,
         jobPriorityOn = launcherJobPriorityOn(),
         qosOn = launcherQosOn())
       spec.applyPlacement(placement)
       # The memory cap, as `runquota run` applies it; a bridge inside a
       # parent lease's tree applies none (its parent's cap covers it).
-      let memoryCap = resolveMemoryCap(lease.memoryCap,
-        launcherMemoryCapMode(), memoryCapFromEnvironment(),
-        nested = parentLeaseFromEnvironment().isSome)
+      let capMode = launcherMemoryCapMode(options.statsKey.len > 0,
+        cgroupRoot)
+      let memoryCap = resolveMemoryCap(lease.memoryCap, capMode.mode,
+        memoryCapFromEnvironment(),
+        nested = parentLeaseFromEnvironment().isSome,
+        modeReason = capMode.reason)
       spec.applyMemoryCap(memoryCap)
       try:
         child = launchProcess(spec)
@@ -1851,9 +1855,13 @@ proc runJobserverVerb(args: seq[string];
       # The bridge's whole width is out as tokens: a sub-lease of its lease
       # would count the same slots twice (see the module header).
       spec.unsetEnv = @[ParentLeaseEnvVar]
-      let memoryCap = resolveMemoryCap(lease.memoryCap,
-        launcherMemoryCapMode(), memoryCapFromEnvironment(),
-        nested = parentLeaseFromEnvironment().isSome)
+      # No cgroups on Windows: the root only says placement is off.
+      let capMode = launcherMemoryCapMode(options.statsKey.len > 0,
+        launcherCgroupRoot())
+      let memoryCap = resolveMemoryCap(lease.memoryCap, capMode.mode,
+        memoryCapFromEnvironment(),
+        nested = parentLeaseFromEnvironment().isSome,
+        modeReason = capMode.reason)
       spec.applyMemoryCap(memoryCap)
       var child: LaunchedProcess
       try:

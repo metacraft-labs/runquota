@@ -780,6 +780,25 @@ when defined(linux):
     result = newString(got)
     for i in 0 ..< got: result[i] = value[i]
 
+  proc readCgroupRecord*(dir, name: string): string =
+    ## A RunQuota record (a `user.runquota.*` extended attribute, up to 64
+    ## bytes) on the cgroup directory `dir`, or "" when it has none.
+    var value: array[64, char]
+    let got = getxattr(cstring(dir), cstring(name), addr value[0],
+      csize_t(value.len))
+    if got <= 0:
+      return ""
+    result = newString(got)
+    for i in 0 ..< got: result[i] = value[i]
+
+  proc writeCgroupRecord*(dir, name, value: string): string =
+    ## Write a RunQuota record on the cgroup directory `dir`; "" when it was
+    ## written, else why not.
+    if setxattr(cstring(dir), cstring(name), cstring(value),
+        csize_t(value.len), 0) != 0:
+      return $strerror(errno)
+    ""
+
 proc cgroupDelegationMarked*(dir: string): bool =
   ## Whether `dir` carries systemd's delegation mark: its `user.delegate` or
   ## `trusted.delegate` extended attribute is "1". The system manager writes

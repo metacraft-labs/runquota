@@ -1,4 +1,4 @@
-import std/[json, os, osproc, strutils, times]
+import std/[json, options, os, osproc, strutils, times]
 
 import runquota_client
 import runquota_client/pressure_text
@@ -19,7 +19,10 @@ import runquota_cli_support/jobserver_command
 import runquota_cli_support/sizing_command
 import runquota_cli_support/vm_command
 import runquota_cli_support/expect_growth_command
-import runquota_cli_support/memory_cap_unit
+import runquota_process/memory_cap_unit
+import runquota_process/cgroup_placement
+import runquota_core/memory_cap
+import runquota_daemon/host_config
 
 proc wantsVersion*(args: openArray[string]): bool =
   args.len == 1 and args[0] in ["--version", "-V"]
@@ -273,6 +276,21 @@ proc withEnforcement(daemonJson: string; record: EnforcementRecord;
       "enforcement": parseJson(record.toJson()),
       "measurement": parseJson(measurement.toJson())})
 
+proc statusMemoryCapMode(root: CgroupRoot; unitUnsafe: string):
+    MemoryCapMode =
+  ## The memory-cap mode `runquota status` reports: the host's, as a launch
+  ## with a given command id and no `RUNQUOTA_MEMORY_CAP` would apply it
+  ## under `root`, with `unitUnsafe` the answer for the units above it (""
+  ## when not known yet or safe). The per-run variable is not the host's
+  ## state, so it is not consulted. Pure after the host file is read:
+  ## status asks no manager and records nothing for the launchers.
+  let setting = launcherMemoryCapSetting()
+  if setting.isSome:
+    return setting.get
+  narrowedDefaultMemoryCapMode(MemoryCapDefaultFacts(os: CurrentMemoryCapOs,
+    explicitStatsKey: true, placementOff: root.state == crsOff,
+    unitUnsafe: unitUnsafe)).mode
+
 proc printStatus(json: bool): int =
   var client = connectDefault()
   defer: client.close()
@@ -289,15 +307,21 @@ proc printStatus(json: bool): int =
   # THE MEMORY-CAP MODE the host file sets for this client's launchers goes
   # into the record too, so the record says whether a cap is off, advisory
   # or enforced here.
+  # The mode is the one a launch with a given command id (`--stats-key`)
+  # would apply: the file's, or the narrowed default, with the unit's
+  # answer below once it is known (`statusMemoryCapMode`).
   # Read-only: a status query asks no manager and writes nothing.
-  let enforcement = hostEnforcementRecord(launcherCgroupRoot(mayAsk = false),
+  let statusRoot = launcherCgroupRoot(mayAsk = false)
+  var statusCapMode = statusMemoryCapMode(statusRoot, "")
+  var enforcement = hostEnforcementRecord(statusRoot,
     jobPriorityOn = launcherJobPriorityOn(),
     qosOn = launcherQosOn(),
-    memoryCapMode = launcherMemoryCapMode())
+    memoryCapMode = statusCapMode)
   # TRAP 2, the unit enclosing the task leaves: with placement on, the
   # unit's `Delegate=` and `OOMPolicy=` decide whether one task's cap kill
-  # could stop the whole unit (`runquota_cli_support/memory_cap_unit`).
-  # Read here, by `systemctl show`, and never on the launch path.
+  # could stop the whole unit (`runquota_process/memory_cap_unit`).
+  # Read here, by `systemctl show`, in full; a launch whose kill is only
+  # the default reads a cached verdict instead and falls back to advisory.
   # Every unit above the root is checked, up to the user manager.
   var memoryUnits: seq[EnclosingUnit]
   var memoryUnitPolicies: seq[UnitPolicy]
@@ -308,6 +332,14 @@ proc printStatus(json: bool): int =
       memoryUnits.add(EnclosingUnit())
     for unit in memoryUnits:
       memoryUnitPolicies.add(queryUnitPolicy(unit))
+    let narrowed = statusMemoryCapMode(statusRoot,
+      unitsUnsafeReason(memoryUnits, memoryUnitPolicies))
+    if narrowed != statusCapMode:
+      statusCapMode = narrowed
+      enforcement = hostEnforcementRecord(statusRoot,
+        jobPriorityOn = launcherJobPriorityOn(),
+        qosOn = launcherQosOn(),
+        memoryCapMode = statusCapMode)
   if json:
     let daemonJson =
       if statusJson.len > 0: statusJson else: inspectionStatusJson(status)
@@ -1123,11 +1155,16 @@ proc runDebugAcquire(args: seq[string]): int =
       # each of its jobs through `acquire` could not be bounded by RunQuota
       # at all -- its jobs beyond the free budget failed instead of waiting.
       # A budget refusal, a later denial and a lost connection still raise.
+      # One root for the placement and the memory cap's default, which
+      # follows it on Linux (`launcherMemoryCapMode`).
+      let cgroupRoot = launcherCgroupRoot()
+      let capMode = launcherMemoryCapMode(statsKey.len > 0, cgroupRoot)
       let execution = session.runWithLease(request, command,
-          waitForQueued = true, cgroupRoot = launcherCgroupRoot(),
+          waitForQueued = true, cgroupRoot = cgroupRoot,
           jobPriorityOn = launcherJobPriorityOn(),
           qosOn = launcherQosOn(),
-          memoryCapMode = launcherMemoryCapMode())
+          memoryCapMode = capMode.mode,
+          memoryCapModeReason = capMode.reason)
       if execution.memoryCapNote.len > 0:
         stderr.writeLine("runquota acquire: " & execution.memoryCapNote)
       stdout.write(execution.process.stdout)

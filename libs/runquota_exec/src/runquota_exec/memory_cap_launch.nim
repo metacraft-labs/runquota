@@ -52,13 +52,17 @@ proc actionOf(mode: MemoryCapMode): MemoryCapAction =
   if mode == mcmAdvisory: mcaAdvisory else: mcaKill
 
 proc resolveMemoryCap*(grant: GrantMemoryCap; hostMode: MemoryCapMode;
-                       envValue: string; nested: bool): MemoryCapResolution =
+                       envValue: string; nested: bool;
+                       modeReason = ""): MemoryCapResolution =
   ## THE SWITCH AND THE PER-RUN OVERRIDE. `hostMode` is the host file's
   ## `[enforcement] memoryCap` (`defaultMemoryCapMode` when absent or
   ## unreadable: `kill` on Linux and macOS, `off` on Windows);
   ## `envValue` is `RUNQUOTA_MEMORY_CAP` (empty when unset); `nested` is true
   ## for a launcher that itself runs inside a leased tree
-  ## (`RUNQUOTA_PARENT_LEASE` set).
+  ## (`RUNQUOTA_PARENT_LEASE` set). `modeReason` says why `hostMode` is
+  ## what it is when the launcher narrowed a default
+  ## (`MemoryCapModeChoice.reason`); it is the reason given when that mode
+  ## is off.
   ##
   ## * unset: the host file decides; with it on, the grant's cap in its mode.
   ## * `off`: the cap is LIFTED for this run. Where the host file has the cap
@@ -128,6 +132,7 @@ proc resolveMemoryCap*(grant: GrantMemoryCap; hostMode: MemoryCapMode;
     result.reason =
       if noneForRun: "memory cap off for this run (" & MemoryCapEnvVar &
         "=none)"
+      elif modeReason.len > 0: modeReason
       else: "memory cap off (the host file's [enforcement] memoryCap is " &
         "off, or absent on an OS where the cap is off by default)"
     return
