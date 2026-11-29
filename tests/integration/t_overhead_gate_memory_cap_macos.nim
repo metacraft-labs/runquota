@@ -28,6 +28,14 @@
 ##   whose cap is left out is refused as vacuous. Mutations: the arm
 ##   environment leaving the cap out (the ON arm shows `mclNone`); a
 ##   launcher that never kills (the ON arm shows `mclUnknown`).
+## * `reprobuild-64`'s check (`reprobuildMemoryCapState`,
+##   `reprobuildMemoryCapLevel`), from the cap the engine's build header says
+##   its actions ran under, checked every round. Mutations: accepting "will
+##   be enforced" (no action has run with the cap yet), another size, the
+##   host file's mode or a nested build as the gate's cap; letting the case
+##   take a switch Reprobuild's actions do not take (`cgroups`, `qos`, a
+##   Linux stage). A real `reprobuild-64` run needs a Reprobuild engine,
+##   which the tests do not build; the gate run on a host is that check.
 ## * The warning (`dyldInsertWarning`) the gate prints when its own
 ##   environment sets `DYLD_INSERT_LIBRARIES`. Mutation: ignoring it.
 ##
@@ -95,6 +103,61 @@ when defined(macosx):
         check not argv[at + 1].startsWith("run/sh@")
       check "--verbose" in argv
       check argv.find("--stats-key") < argv.find("--")
+
+    test "reprobuild-64: the engine's build header names each arm's cap":
+      # The header as the engine prints it (`runQuotaEnforcementHeaderLine`).
+      const head = "runQuota enforcement: Reprobuild's actions are bounded " &
+        "by admission only for CPU (not placed for CPU); their memory cap: "
+      const tail = "; for RunQuota's launchers here, cgroups: unavailable"
+      let on = head & "kill at 1G (RUNQUOTA_MEMORY_CAP=1G), enforced: " &
+        "each capped action by a footprint walk of its tree" & tail
+      check reprobuildMemoryCapState("x\n" & on & "\ny\n") ==
+        "kill at 1G (RUNQUOTA_MEMORY_CAP=1G), enforced: each capped " &
+        "action by a footprint walk of its tree"
+      check reprobuildMemoryCapLevel(reprobuildMemoryCapState(on)) ==
+        mclTracked
+      let off = head & "off (the host file's [enforcement] memoryCap is " &
+        "off or absent, and RUNQUOTA_MEMORY_CAP is unset)" & tail
+      check reprobuildMemoryCapLevel(reprobuildMemoryCapState(off)) == mclNone
+      # Each of these would make the ON arm no different from the OFF arm,
+      # or cap it at another size: none passes for the gate's cap.
+      for state in [
+          # No action has run with the cap in place yet.
+          "kill at 1G (RUNQUOTA_MEMORY_CAP=1G), will be enforced: each " &
+            "capped action by a footprint walk of its tree",
+          "kill at 2G (RUNQUOTA_MEMORY_CAP=2G), enforced: each capped " &
+            "action by a footprint walk of its tree",
+          "advisory (host file), enforced: each capped action by a " &
+            "footprint walk of its tree",
+          "kill (host file), enforced: each capped action by a footprint " &
+            "walk of its tree",
+          "not applied: this build runs inside a parent lease's tree, " &
+            "whose launcher applies the cap",
+          "kill at 1G (RUNQUOTA_MEMORY_CAP=1G), memory cap not enforced: x",
+          "does not apply: this build ran its actions without RunQuota " &
+            "leases, and a launch with no grant has no cap",
+          ""]:
+        check reprobuildMemoryCapLevel(state) == mclUnknown
+      # An engine that predates the cap on its actions states nothing.
+      check reprobuildMemoryCapState("runQuota: active (lease authority)\n") ==
+        ""
+      # Wired to the arms: the ON arm's tracked cap against the OFF arm's
+      # none, and an ON arm that showed none refused as vacuous.
+      let arms = memoryCapArms("memory-cap", macos = true)
+      check memoryCapConfigProblem(arms, [mclNone, mclTracked]) == ""
+      check "vacuous" in memoryCapConfigProblem(arms, [mclNone, mclNone])
+
+    test "reprobuild-64 refuses the switches Reprobuild's actions do not take":
+      for switch in ["cgroups", "qos", "memory-cap:leaf"]:
+        var cfg = parseGateArgs(["--case=reprobuild-64", "--switch=" & switch])
+        cfg.daemonBin = daemonPath()
+        cfg.engineBin = cfg.daemonBin
+        cfg.fixtureDir = currentSourcePath().parentDir.parentDir.parentDir /
+          "benchmarks" / "fixtures" / "reprobuild-64-actions"
+        let scratch = createTempDir("rqgmcx", "")
+        defer: removeDir(scratch)
+        expect CaseUnavailable, ValueError:
+          discard makeCase(cfg, scratch)
 
     test "the gate warns when DYLD_INSERT_LIBRARIES is set":
       check dyldInsertWarning(["PATH=/bin"]) == ""

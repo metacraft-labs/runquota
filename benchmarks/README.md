@@ -57,6 +57,15 @@ placed, so `reprobuild-64` refuses the switch. Before the rounds the gate
 also times the migration alone (300 children each writing themselves into a
 leaf's `cgroup.procs`) and reports it as `case_details.migration_probe`.
 
+`reprobuild-64` takes plain `--switch=memory-cap` on macOS, where Reprobuild
+applies the cap to its own actions: the OFF arm's engine runs with
+`RUNQUOTA_MEMORY_CAP` unset, the ON arm's with `1G`. Every round the gate
+reads the cap the engine's build header says its actions ran under (`their
+memory cap: ...`) and refuses the run unless the OFF arm's is off and the ON
+arm's is `kill at 1G (RUNQUOTA_MEMORY_CAP=1G), enforced`. Neither arm inherits
+a memory cap or a parent lease from the gate's own environment. On Linux and
+Windows the case still refuses the switch; use `run-64` there.
+
 `--switch=memory-cap` judges the Linux per-task memory cap, with placement
 on in BOTH arms (each under a gate-owned root of its own) so only the cap
 differs: the whole mechanism against none of it. `--switch=memory-cap:STAGE`

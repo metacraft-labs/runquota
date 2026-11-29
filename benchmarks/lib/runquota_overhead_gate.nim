@@ -82,7 +82,10 @@
 ## * `reprobuild-64`: a 64-action Reprobuild build
 ##   (`benchmarks/fixtures/reprobuild-64-actions`) against a private
 ##   `runquotad`, the engine run in-process (`REPRO_DAEMON=off`) so the
-##   client-side switch reaches the process that launches the actions.
+##   client-side switch reaches the process that launches the actions. On
+##   macOS it also judges `--switch=memory-cap`: Reprobuild caps its own
+##   actions, and the engine's build header says with what, which the case
+##   checks against each arm every round (`reprobuildMemoryCapLevel`).
 ## * `cargo-jobserver`: a wide cargo test under `runquota jobserver`. Not
 ##   available until `runquota jobserver` exists; the case refuses with exit
 ##   status 4 rather than passing.
@@ -520,14 +523,17 @@ proc armMeasurements*(measure: string; arm: Arm;
       "' is not implemented yet, so it has no cost to measure")
   baseline + {m}
 
+proc armMeasurementSet*(cfg: GateConfig; arm: Arm): MeasurementSet =
+  ## The measurements `arm` takes: the measurement under test on top of the
+  ## baseline in the ON arm, or, when the gate judges an enforcement switch
+  ## (`--switch`), the baseline in both arms.
+  if cfg.switch.len > 0: cfg.baseline
+  else: armMeasurements(cfg.measure, arm, cfg.baseline)
+
 proc armSwitchText*(cfg: GateConfig; arm: Arm): string =
-  ## The measurement switches of `arm`: the measurement under test on top
-  ## of the baseline in the ON arm, or, when the gate judges an
-  ## enforcement switch (`--switch`), the baseline in both arms.
-  if cfg.switch.len > 0:
-    formatMeasurementSwitches(cfg.baseline)
-  else:
-    formatMeasurementSwitches(armMeasurements(cfg.measure, arm, cfg.baseline))
+  ## `armMeasurementSet` as the switch text the arm's daemon and clients
+  ## are given.
+  formatMeasurementSwitches(armMeasurementSet(cfg, arm))
 
 proc firstArm*(round: int): Arm =
   ## Which arm a round runs first: OFF in even rounds, ON in odd ones, so an
@@ -845,21 +851,31 @@ proc copyFixture(source, dest: string) =
     if kind == pcFile:
       copyFile(path, dest / path.extractFilename)
 
-proc reprobuildEnv(root: string; arm: Arm; socket, switches: string):
-    seq[string] =
+proc reprobuildEnv(root: string; arm: Arm; socket, switches: string;
+                   memoryCap = ""): seq[string] =
   ## The engine's environment. Everything it would share with the user's
   ## own builds -- the build daemon, the stores, the action cache, the
   ## RunQuota endpoint -- is redirected into this arm's scratch.
+  ## `memoryCap` is the arm's `RUNQUOTA_MEMORY_CAP` ("" leaves it unset).
+  ##
+  ## Never inherited: a memory cap or a parent lease from whoever started
+  ## the gate. An inherited cap would cap both arms' actions; a parent
+  ## lease names a lease of another daemon than the arm's, and an engine
+  ## that sees one applies no cap of its own to its actions (it takes them
+  ## to be inside a capped tree already).
   const dropped = ["RUNQUOTA_SOCKET", "RUNQUOTA_MEASUREMENT",
     "RUNQUOTA_ENDPOINT_SCOPE", "REPRO_DAEMON", "REPROBUILD_NO_RUNQUOTA",
     "REPROBUILD_AUTO_RUNQUOTA", "REPROBUILD_WORK_ROOT",
     "REPROBUILD_ACTION_CACHE_ROOT", "REPROBUILD_STORE_ROOT",
-    "REPRO_STORE_ROOT", "REPRO_LOCAL_STORE", "REPRO_CACHE_DISABLE"]
+    "REPRO_STORE_ROOT", "REPRO_LOCAL_STORE", "REPRO_CACHE_DISABLE",
+    "RUNQUOTA_PARENT_LEASE", MemoryCapEnvVar, MemoryCapStageEnvVar]
   for key, value in envPairs():
     if key notin dropped:
       result.add(key & "=" & value)
   let dir = root / $arm
   result.add("RUNQUOTA_SOCKET=" & socket)
+  if memoryCap.len > 0:
+    result.add(MemoryCapEnvVar & "=" & memoryCap)
   when not defined(windows):
     result.add("RUNQUOTA_ENDPOINT_SCOPE=private")
   result.add("RUNQUOTA_MEASUREMENT=" & switches)
@@ -879,14 +895,63 @@ proc reprobuildEnv(root: string; arm: Arm; socket, switches: string):
 const fixtureActionCount = 64
   ## `benchmarks/fixtures/reprobuild-64-actions/repro.nim`'s `actionCount`.
 
+const reprobuildMemoryCapMarker = "their memory cap: "
+  ## Where the engine's build header (`runQuota enforcement: ...`) states
+  ## the memory cap its actions ran under.
+
+proc reprobuildMemoryCapState*(log: string): string =
+  ## The engine's own statement of the memory cap of the build's actions,
+  ## from its build header: "off (...)", "kill at 1G (RUNQUOTA_MEMORY_CAP=1G),
+  ## enforced: ...", and so on; "" when the log has no such header (an
+  ## engine that predates the cap on Reprobuild's actions).
+  for line in log.splitLines():
+    let at = line.find(reprobuildMemoryCapMarker)
+    if at < 0:
+      continue
+    var state = line[at + reprobuildMemoryCapMarker.len .. ^1]
+    let tail = state.find("; for RunQuota's launchers")
+    if tail >= 0:
+      state = state[0 ..< tail]
+    return state.strip()
+  ""
+
+proc reprobuildMemoryCapLevel*(state: string): MemoryCapLevel =
+  ## `reprobuildMemoryCapState` classified against the gate's arms (macOS):
+  ## `mclNone` for a cap that is off; `mclTracked` for kill mode at the
+  ## gate's own cap, with the engine saying an action ran with it in place
+  ## ("enforced", not "will be enforced", which it says before any has);
+  ## otherwise `mclUnknown`, which matches no arm: a cap the host file
+  ## turned on, another size, advisory mode, a cap not enforced or not
+  ## applied, or no statement at all.
+  if state == "off" or state.startsWith("off ("):
+    return mclNone
+  let gateCap = "kill at " & GateMemoryCap & " (" & MemoryCapEnvVar & "=" &
+    GateMemoryCap & "), enforced: "
+  if state.startsWith(gateCap):
+    return mclTracked
+  mclUnknown
+
 proc reprobuildCase(cfg: GateConfig; scratch: string): GateCase =
-  if cfg.switch.len > 0:
-    # Reprobuild's per-action launches do not place their trees, so both
-    # arms would run the same build and the gate would pass a cost it never
-    # measured.
+  let memoryCapOn = isMemoryCapSwitch(cfg.switch)
+  if cfg.switch.len > 0 and not memoryCapOn:
+    # Reprobuild's per-action launches do not place their trees for CPU or
+    # set their priority, so both arms would run the same build and the
+    # gate would pass a cost it never measured.
     raise newException(CaseUnavailable, "the reprobuild-64 case cannot " &
       "judge --switch=" & cfg.switch & ": Reprobuild's actions are not " &
-      "placed in cgroups; use --case=run-64")
+      "placed in cgroups or given a priority policy; use --case=run-64")
+  # THE MEMORY CAP IS REPROBUILD'S OWN to apply to its actions (each capped
+  # action's tree measured by RunQuota's launch library), so this case can
+  # judge it. Only on macOS so far: on Linux the arms would need a cgroup
+  # root for the engine, and on Windows the engine path is untried; both
+  # judge it with run-64 instead.
+  when not defined(macosx):
+    if memoryCapOn:
+      raise newException(CaseUnavailable, "the reprobuild-64 case judges " &
+        "--switch=memory-cap on macOS only so far; use --case=run-64")
+  var memoryArms: array[Arm, MemoryCapArm]
+  if memoryCapOn:
+    memoryArms = memoryCapArms(cfg.switch)   # ValueError: a usage error
   for (label, path) in [("runquotad", cfg.daemonBin),
                         ("reprobuild engine", cfg.engineBin)]:
     if path.len == 0 or not fileExists(path):
@@ -896,7 +961,7 @@ proc reprobuildCase(cfg: GateConfig; scratch: string): GateCase =
     raise newException(CaseUnavailable, "no fixture at " & cfg.fixtureDir)
   let clientSide = block:
     var any = false
-    for m in armMeasurements(cfg.measure, armOn, cfg.baseline):
+    for m in armMeasurementSet(cfg, armOn):
       if measurementRegistry[m].side == measuredByClient:
         any = true
     any
@@ -924,13 +989,16 @@ proc reprobuildCase(cfg: GateConfig; scratch: string): GateCase =
   var switches: array[Arm, string]
   var projects: array[Arm, string]
   for arm in Arm:
-    switches[arm] = formatMeasurementSwitches(armMeasurements(cfg.measure, arm, cfg.baseline))
+    switches[arm] = armSwitchText(cfg, arm)
     daemons[arm] = startDaemon(cfg, scratch, arm, switches[arm])
     reported[$arm] = verifyDaemonMeasurements(daemons[arm], arm,
-      armMeasurements(cfg.measure, arm, cfg.baseline))
+      armMeasurementSet(cfg, arm))
     projects[arm] = scratch / $arm / "project"
     copyFixture(cfg.fixtureDir, projects[arm])
   let engine = cfg.engineBin
+  # The engine's statement of each arm's cap, from its last round (a ref:
+  # the report written after the rounds reads what they left).
+  let engineCapStates = newJObject()
   result.name = "reprobuild-64"
   result.run = proc (arm: Arm; round: int): RunCost =
     let daemon = daemons[arm]
@@ -938,7 +1006,8 @@ proc reprobuildCase(cfg: GateConfig; scratch: string): GateCase =
     let log = scratch / $arm / "build.log"
     result = runMeasured(
       [engine, "build", "--tool-provisioning=path", "--log=summary"],
-      reprobuildEnv(scratch, arm, daemon.socket, switches[arm]),
+      reprobuildEnv(scratch, arm, daemon.socket, switches[arm],
+        memoryArms[arm].cap),
       projects[arm], log)
     let after = settledDaemonCpuSeconds(daemon.pid)
     result.daemonCpuSeconds = after - before
@@ -956,6 +1025,23 @@ proc reprobuildCase(cfg: GateConfig; scratch: string): GateCase =
       raise newException(OSError, "the " & $arm & " build (round " &
         $round & ") did not schedule " & $fixtureActionCount &
         " actions; see " & log)
+    # THE CONFIGURATION CHECK, EVERY ROUND: the engine's own statement of
+    # the cap its actions ran under must be the arm's. An ON arm whose
+    # engine ignores the variable, sees a parent lease or failed to put the
+    # cap in place, or an OFF arm a host file caps, would make the arms
+    # identical, and the gate would pass a cost it never measured.
+    if memoryCapOn and result.exitStatus == 0:
+      let state =
+        try: reprobuildMemoryCapState(readFile(log))
+        except IOError: ""
+      var observed: array[Arm, MemoryCapLevel] =
+        [memoryArms[armOff].level, memoryArms[armOn].level]
+      observed[arm] = reprobuildMemoryCapLevel(state)
+      let problem = memoryCapConfigProblem(memoryArms, observed)
+      if problem.len > 0:
+        raise newException(OSError, problem & " (round " & $round &
+          "; the engine's build header: '" & state & "'; see " & log & ")")
+      engineCapStates[$arm] = %state
     if result.exitStatus != 0:
       var tail = ""
       try:
@@ -976,6 +1062,15 @@ proc reprobuildCase(cfg: GateConfig; scratch: string): GateCase =
     "memory_bytes": $cfg.memoryBytes,
     "daemon_reported_measurements": reported,
   }
+  if memoryCapOn:
+    result.details["memory_cap"] = %*{
+      "arms": {
+        "off": {"cap": memoryArms[armOff].cap,
+                "level": $memoryArms[armOff].level},
+        "on": {"cap": memoryArms[armOn].cap,
+               "level": $memoryArms[armOn].level}},
+      "checked": "every round, from the engine's build header",
+      "engine_state": engineCapStates}
   handedBack = true
 
 # ---------------------------------------------------------------------------
@@ -1601,7 +1696,10 @@ runquota_overhead_gate --case=reprobuild-64|run-64|cargo-jobserver|synthetic [op
                               placement steps): :STAGE is refused, and the
                               plain switch judges the whole mechanism
                               against none, the same as Linux's own plain
-                              switch
+                              switch. macOS: plain memory-cap only, on
+                              run-64 or reprobuild-64 (the engine's own
+                              actions capped, checked every round from its
+                              build header)
   --budget-percent=1          allowed overhead
   --precision-percent=0.5     required 95% interval half-width
   --min-rounds=10 --max-rounds=200 --max-minutes=90
