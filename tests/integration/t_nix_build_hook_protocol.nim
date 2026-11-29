@@ -258,7 +258,10 @@
 ## * `a_stopped_runquotad_does_not_hold_up_a_claim` -- with the daemon
 ##   stopped (SIGSTOP to the daemon this test started; resumed after), a
 ##   granted holder still confirms its claim and the build is declined.
-##   Mutation that fails it: confirming after the daemon calls.
+##   The daemon is stopped only once the hook has said it read the
+##   holder's grant (`requireHookGrant`), never on the daemon's own view,
+##   which comes up to a holder poll earlier. Mutation that fails it:
+##   confirming after the daemon calls.
 ## * `a_hook_with_a_bad_test_knob_still_admits` -- a test-only bound that
 ##   is not a number is ignored by the hook, not passed on to holders that
 ##   would refuse it. Mutation that fails it: the hook passing it as is.
@@ -763,6 +766,66 @@ when defined(linux) or defined(macosx):
     check elapsed <= ReplyBoundMillis
     if elapsed > ReplyBoundMillis:
       checkpoint("reply '" & result & "' took " & $elapsed & " ms")
+
+  proc transcriptHas(fixture: Fixture; text: string): bool =
+    for line in fixture.hook.transcript:
+      if text in line: return true
+    false
+
+  proc hookGrantWait(fixture: var Fixture; drvPath: string): string =
+    ## Asks about `drvPath` with no free slot (`willing = false`, so nothing
+    ## is claimed) until the hook says it has read its holder's grant. ""
+    ## once it has; otherwise why not: an answer other than `postpone`, or
+    ## no such line within its own bound of 20 tries 200 ms apart (about
+    ## 4 s, longer on a loaded host since each try takes its time too).
+    ##
+    ## The daemon's own view (`granted`, `queued`) is not enough before a
+    ## willing try that must claim: the daemon grants at once, but the
+    ## holder passes the grant on only at its next poll of the daemon
+    ## (`HolderGrantPollMillis`), and a try that comes before the hook has
+    ## read it finds nothing to claim and is postponed. On a loaded host
+    ## that gap outlasts any fixed sleep.
+    ##
+    ## It returns its finding instead of checking it: a `check` in a proc
+    ## does not fail the enclosing test (`requireHookGrant` does).
+    let said = "the holder for " & drvPath & ": granted "
+    for _ in 0 ..< 20:
+      let answer = fixture.ask(drvPath, willing = false)
+      if answer != "postpone":
+        return "an unwilling try of " & drvPath & " was answered '" &
+          answer & "', not 'postpone'"
+      if fixture.transcriptHas(said): return ""
+      sleep(200)
+    "the hook never said it read the grant for " & drvPath
+
+  template requireHookGrant(fixture: untyped; drvPath: string) =
+    ## Fails the test that uses it, by name, unless the hook says it has
+    ## read `drvPath`'s grant (`hookGrantWait`).
+    let grantWait = fixture.hookGrantWait(drvPath)
+    if grantWait.len > 0: checkpoint(grantWait)
+    require grantWait.len == 0
+
+  proc claimFailure(fixture: var Fixture; drvPath: string): string =
+    ## A willing try of a derivation whose grant the hook has read: "" when
+    ## it is claimed (`# decline`), otherwise the answer and which of the
+    ## two causes it was, a confirmation that missed `ClaimConfirmMillis`
+    ## (the hook says so) or no grant left to claim.
+    let answer = fixture.ask(drvPath, willing = true)
+    if answer == "decline": return ""
+    "answered '" & answer & "': " &
+      (if fixture.transcriptHas("the holder for " & drvPath &
+            ": confirmation late"):
+         "the hook reported a late confirmation of the claim"
+       else:
+         "the hook reported no late confirmation: it had no grant to claim")
+
+  template checkClaimed(fixture: untyped; drvPath: string) =
+    ## Fails the test that uses it, by name and with the cause, unless a
+    ## willing try of `drvPath` is claimed (`claimFailure`). A template:
+    ## a `check` in a proc does not fail the enclosing test.
+    let claimFailed = fixture.claimFailure(drvPath)
+    if claimFailed.len > 0: checkpoint(claimFailed)
+    check claimFailed.len == 0
 
   proc writeDrv(fixture: var Fixture; tag: string): tuple[drv, lock: string] =
     ## A derivation in the hook's `real=` store, and its output's lock file
@@ -1306,22 +1369,18 @@ when defined(linux) or defined(macosx):
       let (b, lockOfB) = fixture.writeDrv("b")
       check fixture.ask(b, willing = true) == "postpone"
       # A ends; B's holder is granted, and the hook reads that without
-      # claiming (the worker has no slot: willing = false).
+      # claiming (the worker has no slot: willing = false). Waited for in
+      # the hook's own words, not the daemon's: the daemon grants before
+      # the holder passes the grant on, and a daemon stopped in between
+      # would leave the hook nothing to claim.
       fixture.dropLock(aFd)
-      var sawGrant = false
-      for _ in 0 ..< 20:
-        check fixture.ask(b, willing = false) == "postpone"
-        if fixture.granted() == 2000 and fixture.queued() == 0:
-          sawGrant = true
-          break
-        sleep(200)
-      require sawGrant
-      check fixture.ask(b, willing = false) == "postpone"
+      fixture.requireHookGrant(b)
+      check fixture.granted() == 2000 and fixture.queued() == 0
       # The daemon stops answering; the claim must still be confirmed.
       require kill(Pid(fixture.rqDaemon.processID), SIGSTOP) == 0
       stopped = true
       let bFd = fixture.takeLock(lockOfB)
-      check fixture.ask(b, willing = true) == "decline"
+      fixture.checkClaimed(b)
       discard kill(Pid(fixture.rqDaemon.processID), SIGCONT)
       stopped = false
       fixture.dropLock(bFd)
@@ -1504,11 +1563,6 @@ when defined(linux) or defined(macosx):
     ## Everything the hook writes until it closes its output.
     while fixture.nextLine().len > 0 or fixture.hook.buffer.len > 0:
       discard
-
-  proc transcriptHas(fixture: Fixture; text: string): bool =
-    for line in fixture.hook.transcript:
-      if text in line: return true
-    false
 
   proc leaseLabels(fixture: Fixture): seq[string] =
     let (code, text) = cli(privateEnv(fixture.rqSocket), ["leases", "--json"])
@@ -2065,7 +2119,11 @@ int main(int argc, char **argv) {
       check fixture.granted() == 2000
       # The daemon has granted it; the holder learns of it at its next poll
       # (`HolderGrantPollMillis`, 200 ms) and only then says `granted`.
-      sleep(3 * HolderGrantPollMillis)
+      # Waiting for the hook to say it read the grant makes the case's
+      # precondition explicit (the relay starts with a grant the hook
+      # knows of); the keep-alive reads the holder's event itself, so this
+      # is not a race the fixed sleep lost.
+      fixture.requireHookGrant(b)
       let (f, _) = fixture.writeDrv("f")
       fixture.send(tryRequest(f, true, ForeignSystem))
       var elapsed = 0
@@ -2077,7 +2135,7 @@ int main(int argc, char **argv) {
       check answer == "postpone"
       # The grant is still there, and claimed at once.
       check fixture.granted() == 2000
-      check fixture.ask(b, willing = true) == "decline"
+      fixture.checkClaimed(b)
       check fixture.granted() == 2000
       fixture.dropLock(bFd)
       check fixture.grantedBecomes(0)
@@ -2102,7 +2160,7 @@ int main(int argc, char **argv) {
       fixture.dropLock(aFd)
       check fixture.queuedBecomesZero()
       check fixture.granted() == 2000
-      sleep(3 * HolderGrantPollMillis)
+      fixture.requireHookGrant(b)
       let (f, _) = fixture.writeDrv("f")
       fixture.send(tryRequest(f, true, ForeignSystem))
       var elapsed = 0
@@ -2113,7 +2171,7 @@ int main(int argc, char **argv) {
       check answer == "postpone"
       check fixture.transcriptHas("rq-fake-remote: still connecting")
       check fixture.granted() == 2000
-      check fixture.ask(b, willing = true) == "decline"
+      fixture.checkClaimed(b)
       fixture.dropLock(bFd)
       check fixture.grantedBecomes(0)
 
@@ -2431,8 +2489,8 @@ int main(int argc, char **argv) {
       # a ends: b's holder is granted, and the next hook claims it.
       fixture.dropLock(aFd)
       check fixture.queuedBecomesZero()
-      sleep(3 * HolderGrantPollMillis)
-      check fixture.ask(b, willing = true) == "decline"
+      fixture.requireHookGrant(b)
+      fixture.checkClaimed(b)
       let after = fixture.leaseIds("b")
       check after.len == 1
       if after.len == 1: check after[0][0] == ids[0]
@@ -2800,8 +2858,8 @@ int main(int argc, char **argv) {
       check fixture.leaseIds("b") == @[(ids[0], "queued")]
       fixture.dropLock(aFd)
       check fixture.queuedBecomesZero()
-      sleep(3 * HolderGrantPollMillis)
-      check fixture.ask(b, willing = true) == "decline"
+      fixture.requireHookGrant(b)
+      fixture.checkClaimed(b)
 
     test "stale_files_of_gone_workers_are_removed":
       # A hook killed while listening leaves its socket behind. Files of a

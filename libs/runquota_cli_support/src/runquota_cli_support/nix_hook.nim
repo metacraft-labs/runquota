@@ -3126,6 +3126,7 @@ when defined(posix):
       event: string        ## The first event line, once read.
       dead: bool           ## Its output ended.
       adopted: bool
+      drvPath: string      ## The derivation it holds a lease for.
 
     RemoteChild = object
       ## The remote-builder child (`nix __build-remote`), while one runs.
@@ -3183,6 +3184,18 @@ when defined(posix):
     of 1: holder.event = (if line.len > 0: line else: "exited")
     of -1: holder.event = "exited"
     else: return false
+    if holder.event.startsWith("granted "):
+      # Talkative (`-v`): the moment the hook knows of the grant, which is
+      # when a try can claim it. The daemon grants earlier, and the holder
+      # passes the grant on only at its next poll, so this line, not the
+      # daemon's view, says that the next willing try finds a lease. (A
+      # holder adopted with its event already read was said by the hook
+      # that read it.)
+      try:
+        stderr.write(nixLogLine("runquota: the holder for " &
+          holder.drvPath & ": " & holder.event, level = 4) & "\n")
+      except IOError:
+        discard
     true
 
   proc testDelayMillis(name: string): int =
@@ -3225,7 +3238,7 @@ when defined(posix):
       env = holderEnv(state.requester), options = {poStdErrToStdOut})
     Holder(process: process, input: cint(process.inputHandle),
       output: LineReader(fd: cint(process.outputHandle),
-        limit: HolderLineLimit))
+        limit: HolderLineLimit), drvPath: drvPath)
 
   proc closeHandles(holder: Holder) =
     ## Lets go of the holder without ending it: closes this hook's ends
@@ -4848,6 +4861,7 @@ static int rq_ho_holds_pcb(int pid, unsigned long long pcb) {
           break receiving
         drvs.add(parts[0])
         received.add(Holder(input: fds[0], adopted: true, event: parts[1],
+          drvPath: parts[0],
           output: LineReader(fd: fds[1], limit: HolderLineLimit,
             buffer: parts[2])))
     # `ok` only while the bound holds: a late `ok` could reach a previous
