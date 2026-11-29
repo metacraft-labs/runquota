@@ -343,8 +343,9 @@ proc macosTreeMembers*(rootProcessId: uint64): seq[MacosTreeMember] =
 
 proc stillMacosTreeMember*(member: MacosTreeMember): bool =
   ## Whether `member.pid` is still the process the walk found (same start
-  ## time). A zombie still answers: its pid cannot be reused until it is
-  ## reaped.
+  ## time). A zombie answers false: `proc_pidinfo(PROC_PIDTBSDINFO)`
+  ## returns nothing for one (measured on macOS 26.5.1), and it runs
+  ## nothing a signal could end.
   when defined(macosx):
     var now: MacosProcessIdentity
     readIdentity(DarwinPid(member.pid), now) and
@@ -422,6 +423,34 @@ when defined(macosx):
     ## Returns the number of BYTES written (unlike `proc_listchildpids`),
     ## or a value <= 0 on failure.
   proc geteuid(): uint32 {.importc, header: "<unistd.h>".}
+  type
+    ExternProc {.importc: "struct extern_proc", header: "<sys/proc.h>",
+                 bycopy.} = object
+      p_stat {.importc.}: cchar
+    KinfoProc {.importc: "struct kinfo_proc", header: "<sys/sysctl.h>",
+                bycopy.} = object
+      kp_proc {.importc.}: ExternProc
+
+  var
+    KERN_PROC {.importc, header: "<sys/sysctl.h>".}: cint
+    KERN_PROC_PID {.importc, header: "<sys/sysctl.h>".}: cint
+
+  proc kernelProcessState(pid: DarwinPid; state: var uint32): bool =
+    ## `p_stat` of `pid` (`SSTOP`, `SZOMB`, ...) from `sysctl`
+    ## {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid}, the interface `ps` reads a
+    ## process's state from. Unlike `proc_pidinfo(PROC_PIDTBSDINFO)`, it
+    ## answers for a zombie too. False when the process cannot be read (it
+    ## is gone: the kernel then returns no `kinfo_proc`).
+    ## sysctl(3): https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/sysctl.3.html
+    var info: KinfoProc
+    var size = csize_t(sizeof(info))
+    var mib = [CTL_KERN, KERN_PROC, KERN_PROC_PID, cint(pid)]
+    if sysctl(addr mib[0], 4, addr info, addr size, nil, 0) != 0 or
+        size != csize_t(sizeof(info)):
+      return false
+    state = uint32(uint8(info.kp_proc.p_stat))
+    true
+
   proc procListPgrpPids(group: DarwinPid; buffer: pointer;
                         bufferSize: cint): cint {.
     importc: "proc_listpgrppids", header: "<libproc.h>".}
@@ -435,14 +464,14 @@ when defined(macosx):
 
 proc liveMacosTreeMember*(member: MacosTreeMember): bool =
   ## Whether `member.pid` is still the process that was found (same start
-  ## time) AND has not exited: unlike `stillMacosTreeMember`, a zombie does
-  ## not count, since it runs nothing and holds nothing.
+  ## time) and has not exited. A zombie does not count: it runs nothing
+  ## and holds nothing, and `proc_pidinfo(PROC_PIDTBSDINFO)` returns
+  ## nothing for one, so the read itself fails.
   when defined(macosx):
     var now: MacosProcessIdentity
     readIdentity(DarwinPid(member.pid), now) and
       now.startSeconds == member.startSeconds and
-      now.startMicroseconds == member.startMicroseconds and
-      now.status != SZOMB
+      now.startMicroseconds == member.startMicroseconds
   else:
     discard member
     false
@@ -469,8 +498,8 @@ proc macosOwnProcessesSince*(since: MacosTreeMember): seq[MacosTreeMember] =
           if pid <= 0:
             continue
           var identity: MacosProcessIdentity
-          if readIdentity(pid, identity) and identity.status != SZOMB and
-              identity.notEarlier(since):
+          # A zombie is not listed: `readIdentity` fails for one.
+          if readIdentity(pid, identity) and identity.notEarlier(since):
             result.add(MacosTreeMember(pid: pid,
               startSeconds: identity.startSeconds,
               startMicroseconds: identity.startMicroseconds))
@@ -556,13 +585,20 @@ proc macosGroupHasStoppedMember*(group: int32): bool =
   ## member with `proc_pidinfo` (libproc.h,
   ## https://github.com/apple-oss-distributions/xnu/blob/main/libsyscall/wrappers/libproc/libproc.h).
   ##
+  ## Each member's state is read with `sysctl` `KERN_PROC_PID`
+  ## (`kernelProcessState`), which answers for a ZOMBIE too: a zombie is
+  ## not stopped, and a command that never reaps a child (a process that
+  ## `exec`ed from a shell that had started one) keeps one in its group for
+  ## its whole life. `proc_pidinfo` cannot tell a zombie from a process it
+  ## failed to read, since it returns nothing for both.
+  ##
   ## FAILS CLOSED. The caller must not act on a doubt, so every failure
   ## answers true: a listing that fails (`proc_listpgrppids` answers 0 then,
   ## not -1, since it divides `proc_listpids`'s byte count, which is 0 on
   ## failure: libproc.c in the same tree), an empty listing (the caller asks
   ## about a group that has at least one member, its command), and a listed
-  ## member that cannot be read (it exited between the listing and the
-  ## read, or the read failed; either way its state is unknown).
+  ## member whose state cannot be read (it exited and was reaped between
+  ## the listing and the read, or the read failed).
   when defined(macosx):
     if group <= 0:
       return true
@@ -577,9 +613,8 @@ proc macosGroupHasStoppedMember*(group: int32): bool =
         for index in 0 ..< int(count):
           if pids[index] <= 0:
             return true
-          var identity: MacosProcessIdentity
-          if not readIdentity(pids[index], identity) or
-              identity.status == SSTOP:
+          var state: uint32
+          if not kernelProcessState(pids[index], state) or state == SSTOP:
             return true
         return false
       capacity *= 4
