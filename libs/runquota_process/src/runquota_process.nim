@@ -1,4 +1,4 @@
-import std/[monotimes, os, strutils, times]
+import std/[math, monotimes, os, strutils, times]
 
 when defined(posix):
   import std/posix
@@ -27,6 +27,7 @@ import runquota_process/types as processTypes
 import runquota_process/enforcement
 import runquota_process/job_priority
 import runquota_process/qos_priority
+import runquota_process/exit_watch
 
 export processTypes, enforcement, job_priority, qos_priority
 
@@ -1907,6 +1908,7 @@ when defined(windows):
       processGroupId: int(processId),
       stdoutFd: -1,
       stderrFd: -1,
+      exitWatchFd: -1,
       stdoutLimit: spec.stdoutLimit,
       stderrLimit: spec.stderrLimit,
       startedSeconds: epochTime(),
@@ -2543,6 +2545,7 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
       processGroupId: pgid,
       stdoutFd: int(stdoutPipe[0]),
       stderrFd: int(stderrPipe[0]),
+      exitWatchFd: openExitWatch(int(pid)),
       stdoutLimit: spec.stdoutLimit,
       stderrLimit: spec.stderrLimit,
       startedSeconds: epochTime(),
@@ -2841,6 +2844,8 @@ proc pollCompletion*(child: var LaunchedProcess): bool =
         child.runningFlag = false
         child.waitStatus = int(status)
         child.doneSeconds = epochTime()
+        # The root is reaped: its exit descriptor has done its work.
+        closeFd(child.exitWatchFd)
       elif waited < 0:
         if errno != EINTR:
           child.doneFlag = true
@@ -3541,6 +3546,41 @@ when defined(posix):
       discard posix.close(guard.witness)
       guard.witness = -1
 
+const FallbackWaitMillis = 10
+  ## How often a wait looks when nothing can wake it: no exit descriptor
+  ## (`exit_watch`), or a reaped root whose descendants still hold its
+  ## output pipes open.
+
+proc nextWaitMillis*(child: LaunchedProcess; timeout: int): int =
+  ## How long `waitForCompletion` may block before something it does is
+  ## due: the next tree sample (`tree-sampling`), the next profile reading
+  ## (`profiles` / `sizing-data`), the next reading of a macOS memory cap,
+  ## or the timeout (`timeout` ms after the launch, -1 for none). -1 when
+  ## nothing is due at all: only the exit or output can end the wait. Never
+  ## negative otherwise; 0 when something is already due.
+  result = -1
+  proc consider(r: var int; millis: float) =
+    let m = max(0, int(ceil(millis)))
+    if r < 0 or m < r: r = m
+  let now = epochTime()
+  if timeout >= 0:
+    result.consider(child.startedSeconds * 1000.0 + float(timeout) -
+      now * 1000.0)
+  if not child.doneFlag:
+    if child.treeSampling:
+      result.consider((max(child.lastTelemetrySampleSeconds,
+        child.startedSeconds) + treeSampleIntervalSeconds - now) * 1000.0)
+    if child.profiles or child.sizingData:
+      let sinceLaunch = getMonoTime().ticks div 1_000_000 -
+        child.launchMonoMillis
+      if child.profileSampler.started:
+        result.consider(float(child.profileSampler.nextDueMillis() -
+          sinceLaunch))
+    when defined(macosx):
+      if child.memoryCap.active:
+        result.consider((max(child.memoryCap.lastReadingSeconds,
+          child.startedSeconds) + MemoryCapIntervalSeconds - now) * 1000.0)
+
 proc waitForCompletion*(child: var LaunchedProcess; timeout = -1): ProcessCompletion =
   when defined(posix):
     var timedOut = false
@@ -3587,18 +3627,32 @@ proc waitForCompletion*(child: var LaunchedProcess; timeout = -1): ProcessComple
         closeFd(child.stderrFd)
         break
 
-      if child.stdoutFd >= 0 or child.stderrFd >= 0:
-        var fds: array[0..1, TPollfd]
-        var count = 0
-        if child.stdoutFd >= 0:
-          fds[count] = TPollfd(fd: cint(child.stdoutFd), events: POLLIN, revents: 0)
-          inc count
-        if child.stderrFd >= 0:
-          fds[count] = TPollfd(fd: cint(child.stderrFd), events: POLLIN, revents: 0)
-          inc count
-        discard poll(addr fds[0], Tnfds(count), 10)
-      else:
-        sleep(10)
+      # BLOCK UNTIL SOMETHING HAPPENS: the root's exit (its exit
+      # descriptor, `runquota_process/exit_watch`), output on a captured
+      # pipe, the next sample that is due, or the timeout. Without an exit
+      # descriptor (an older kernel), or once the root is reaped and only
+      # its descendants' pipes are left to drain, the wait still looks at
+      # least every `FallbackWaitMillis`.
+      var fds: array[0..2, TPollfd]
+      var count = 0
+      if child.exitWatchFd >= 0:
+        fds[count] = TPollfd(fd: cint(child.exitWatchFd), events: POLLIN,
+          revents: 0)
+        inc count
+      if child.stdoutFd >= 0:
+        fds[count] = TPollfd(fd: cint(child.stdoutFd), events: POLLIN, revents: 0)
+        inc count
+      if child.stderrFd >= 0:
+        fds[count] = TPollfd(fd: cint(child.stderrFd), events: POLLIN, revents: 0)
+        inc count
+      var wait = child.nextWaitMillis(timeout)
+      if child.exitWatchFd < 0 and (wait < 0 or wait > FallbackWaitMillis):
+        wait = FallbackWaitMillis
+      inc child.waitWakeups
+      if count > 0:
+        discard poll(addr fds[0], Tnfds(count), cint(wait))
+      elif wait != 0:
+        sleep(if wait < 0: FallbackWaitMillis else: wait)
 
     if timedOut:
       child.completion = child.buildCompletion(timedOut = true)
@@ -3667,8 +3721,18 @@ proc waitForCompletion*(child: var LaunchedProcess; timeout = -1): ProcessComple
         finalizeMemoryCap(child)
         break
 
-      # Windows: short sleep so we don't burn a core polling the pipe / tree.
-      sleep(10)
+      # BLOCK ON THE PROCESS HANDLE until the root exits, the next sample is
+      # due or the timeout comes (`nextWaitMillis`). Anonymous pipes cannot
+      # be waited on, so while a captured pipe is open the wait still looks
+      # at least every `FallbackWaitMillis` to drain it; with inherited
+      # stdio nothing but the exit or a due sample ends the wait.
+      var wait = child.nextWaitMillis(timeout)
+      let outputOpen = not (child.winStdoutClosed and child.winStderrClosed)
+      if outputOpen and (wait < 0 or wait > FallbackWaitMillis):
+        wait = FallbackWaitMillis
+      inc child.waitWakeups
+      discard waitForSingleObject(processHandle,
+        (if wait < 0: INFINITE else: int32(wait)))
 
     if timedOut:
       child.completion = child.buildCompletion(timedOut = true)

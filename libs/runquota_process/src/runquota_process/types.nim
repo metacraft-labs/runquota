@@ -238,6 +238,15 @@ type
     processGroupId*: int
     stdoutFd*: int
     stderrFd*: int
+    exitWatchFd*: int
+      ## POSIX: a descriptor that becomes readable when the root exits
+      ## (`runquota_process/exit_watch`: Linux its pidfd, macOS a kqueue),
+      ## which `waitForCompletion` polls so the exit ends the wait at once;
+      ## -1 when none could be had, and the wait then looks every 10 ms.
+    waitWakeups*: int
+      ## How many times `waitForCompletion` woke before the root finished:
+      ## one per sample due, per output chunk, and the exit, not one per
+      ## 10 ms.
     stdoutLimit*: int
     stderrLimit*: int
     startedSeconds*: float
