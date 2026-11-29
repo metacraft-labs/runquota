@@ -55,6 +55,14 @@
 ##   Mutations: exporting `none` for the default arm (the real probe then
 ##   shows no cap), and accepting a value that is not a number as the granted cap.
 ##
+## * `reprobuild-64` judges the whole cap on Linux too: its engine's
+##   environment carries the arm's cgroup root and never an inherited one,
+##   and `memory-cap:STAGE` / `memory-cap:default` are refused there (the
+##   per-action launches have no stages, and the default path is the
+##   launchers'), before any binary is looked for. Mutation: not dropping
+##   an inherited `RUNQUOTA_CGROUP_ROOT` (the OFF arm's engine then gets
+##   the gate's own).
+##
 ## NO MOCKS: the real CLI and daemon (`daemon_binary`), the real cgroups of
 ## a test-owned root (`cgroup_test_root`). Linux only: the cap is a cgroup.
 
@@ -159,6 +167,34 @@ when defined(linux):
       let script = run64Script("/bin/runquota", Run64DefaultStatsKey)
       check ("--stats-key " & Run64DefaultStatsKey) in script
       check "--stats-key" notin run64Script("/bin/runquota")
+
+    test "reprobuild-64: the arm's cgroup root, and the whole cap only":
+      let hadRoot = existsEnv("RUNQUOTA_CGROUP_ROOT")
+      let priorRoot = getEnv("RUNQUOTA_CGROUP_ROOT")
+      putEnv("RUNQUOTA_CGROUP_ROOT", "/sys/fs/cgroup/inherited")
+      defer:
+        if hadRoot: putEnv("RUNQUOTA_CGROUP_ROOT", priorRoot)
+        else: delEnv("RUNQUOTA_CGROUP_ROOT")
+      let placed = reprobuildEnv("/s", armOn, "/sock", "", "4G",
+        "/sys/fs/cgroup/u/gate-engine-on.slice")
+      check "RUNQUOTA_CGROUP_ROOT=/sys/fs/cgroup/u/gate-engine-on.slice" in
+        placed
+      check "RUNQUOTA_MEMORY_CAP=4G" in placed
+      let unplaced = reprobuildEnv("/s", armOff, "/sock", "")
+      for env in [placed, unplaced]:
+        check "RUNQUOTA_CGROUP_ROOT=/sys/fs/cgroup/inherited" notin env
+      for entry in unplaced:
+        check not entry.startsWith("RUNQUOTA_CGROUP_ROOT=")
+      for switch in ["memory-cap:leaf", "memory-cap:default"]:
+        checkpoint(switch)
+        var cfg = parseGateArgs(["--case=reprobuild-64", "--switch=" & switch])
+        let scratch = createTempDir("rqgrb", "")
+        defer: removeDir(scratch)
+        try:
+          discard makeCase(cfg, scratch)
+          check false
+        except CaseUnavailable as refusal:
+          check "whole memory cap" in refusal.msg
 
     test "the switch is parsed as given":
       let cfg = parseGateArgs(["--case=run-64", "--switch=memory-cap:leaf"])

@@ -22,7 +22,8 @@
 ## to run if the answer is not the arm's configuration: a gate that compared
 ## two identical daemons would pass every measurement, vacuously.
 ##
-## THE MEMORY-CAP SWITCH (`--switch=memory-cap[:STAGE]`, `run-64` only).
+## THE MEMORY-CAP SWITCH (`--switch=memory-cap[:STAGE]`, `run-64`; plain
+## `memory-cap` on `reprobuild-64` too, see that case).
 ## The per-task memory cap must add no measurable overhead, so it is judged
 ## one stage of its Linux mechanism at a time (`MemoryCapStage`:
 ## `controller`, `leaf`, `limits`, `classify`, each including the ones
@@ -128,9 +129,11 @@
 ##   (`benchmarks/fixtures/reprobuild-64-actions`) against a private
 ##   `runquotad`, the engine run in-process (`REPRO_DAEMON=off`) so the
 ##   client-side switch reaches the process that launches the actions. On
-##   macOS it also judges `--switch=memory-cap`: Reprobuild caps its own
-##   actions, and the engine's build header says with what, which the case
-##   checks against each arm every round (`reprobuildMemoryCapLevel`).
+##   macOS and Linux it also judges plain `--switch=memory-cap`: Reprobuild
+##   caps its own actions, and the engine's build header says with what,
+##   which the case checks against each arm every round
+##   (`reprobuildMemoryCapLevel`); on Linux each arm's engine has a
+##   gate-owned cgroup root of its own.
 ## * `cargo-jobserver`: a wide cargo test under `runquota jobserver`. Not
 ##   available until `runquota jobserver` exists; the case refuses with exit
 ##   status 4 rather than passing.
@@ -265,6 +268,9 @@ type
       ## macOS: the launcher reads the tree against the gate's cap in kill
       ## mode. The probe that allocates past the cap is killed for it and
       ## reported (`memoryCapProbeLevelMacos`); macOS has no cgroup to show.
+      ## `reprobuild-64` (macOS and Linux): the engine's build header says
+      ## its actions ran under the gate's cap in kill mode, enforced
+      ## (`reprobuildMemoryCapLevel`).
     mclUnknown = "unknown"
       ## Anything else (the probe failed, or another cap was applied).
 
@@ -1012,13 +1018,15 @@ proc copyFixture(source, dest: string) =
     if kind == pcFile:
       copyFile(path, dest / path.extractFilename)
 
-proc reprobuildEnv(root: string; arm: Arm; socket, switches: string;
-                   memoryCap = ""): seq[string] =
+proc reprobuildEnv*(root: string; arm: Arm; socket, switches: string;
+                   memoryCap = ""; cgroupRoot = ""): seq[string] =
   ## The engine's environment. Everything it would share with the user's
   ## own builds -- the build daemon, the stores, the action cache, the
   ## RunQuota endpoint -- is redirected into this arm's scratch.
   ## `memoryCap` is the arm's `RUNQUOTA_MEMORY_CAP`; "" is
-  ## `GateNoMemoryCap`, the cap off (see `runEnv`).
+  ## `GateNoMemoryCap`, the cap off (see `runEnv`). `cgroupRoot` is the
+  ## arm's `RUNQUOTA_CGROUP_ROOT` (Linux, `--switch=memory-cap`: where the
+  ## engine places a capped action's memory-only leaf); "" sets none.
   ##
   ## Never inherited: a memory cap or a parent lease from whoever started
   ## the gate. An inherited cap would cap both arms' actions; a parent
@@ -1030,12 +1038,15 @@ proc reprobuildEnv(root: string; arm: Arm; socket, switches: string;
     "REPROBUILD_AUTO_RUNQUOTA", "REPROBUILD_WORK_ROOT",
     "REPROBUILD_ACTION_CACHE_ROOT", "REPROBUILD_STORE_ROOT",
     "REPRO_STORE_ROOT", "REPRO_LOCAL_STORE", "REPRO_CACHE_DISABLE",
-    "RUNQUOTA_PARENT_LEASE", MemoryCapEnvVar, MemoryCapStageEnvVar]
+    "RUNQUOTA_PARENT_LEASE", MemoryCapEnvVar, MemoryCapStageEnvVar,
+    "RUNQUOTA_CGROUP_ROOT"]
   for key, value in envPairs():
     if key notin dropped:
       result.add(key & "=" & value)
   let dir = root / $arm
   result.add("RUNQUOTA_SOCKET=" & socket)
+  if cgroupRoot.len > 0:
+    result.add("RUNQUOTA_CGROUP_ROOT=" & cgroupRoot)
   result.add(MemoryCapEnvVar & "=" &
     (if memoryCap.len > 0: memoryCap else: GateNoMemoryCap))
   when not defined(windows):
@@ -1086,7 +1097,8 @@ proc reprobuildMemoryCapState*(log: string): string =
 
 proc reprobuildMemoryCapLevel*(state: string;
                                cap = ReprobuildGateMemoryCap): MemoryCapLevel =
-  ## `reprobuildMemoryCapState` classified against the gate's arms (macOS):
+  ## `reprobuildMemoryCapState` classified against the gate's arms (macOS
+  ## and Linux):
   ## `mclNone` for a cap that is off; `mclTracked` for kill mode at `cap`, with the engine saying an action ran with it in place
   ## ("enforced", not "will be enforced", which it says before any has);
   ## otherwise `mclUnknown`, which matches no arm: a cap the host file
@@ -1100,6 +1112,9 @@ proc reprobuildMemoryCapLevel*(state: string;
     return mclTracked
   mclUnknown
 
+proc gateCgroupRoot(): string
+proc removeGateCgroups(root: string)
+
 proc reprobuildCase(cfg: GateConfig; scratch: string): GateCase =
   let memoryCapOn = isMemoryCapSwitch(cfg.switch)
   if cfg.switch.len > 0 and not memoryCapOn:
@@ -1111,17 +1126,48 @@ proc reprobuildCase(cfg: GateConfig; scratch: string): GateCase =
       "placed in cgroups or given a priority policy; use --case=run-64")
   # THE MEMORY CAP IS REPROBUILD'S OWN to apply to its actions (each capped
   # action's tree measured by RunQuota's launch library), so this case can
-  # judge it. Only on macOS so far: on Linux the arms would need a cgroup
-  # root for the engine, and on Windows the engine path is untried; both
-  # judge it with run-64 instead.
-  when not defined(macosx):
+  # judge it, on macOS and Linux. The WHOLE MECHANISM only: Reprobuild's
+  # per-action launches have no stages to compare (on Linux a capped action
+  # gets a memory-only leaf of its own under the root and an uncapped one
+  # stays in the build's cgroup; on macOS the launcher's own readings), so
+  # `memory-cap:STAGE` and `memory-cap:default` are refused here. Windows's
+  # engine path is untried; it judges the cap with run-64.
+  when defined(windows):
     if memoryCapOn:
       raise newException(CaseUnavailable, "the reprobuild-64 case judges " &
-        "--switch=memory-cap on macOS only so far; use --case=run-64")
+        "--switch=memory-cap on macOS and Linux; use --case=run-64")
+  if memoryCapOn:
+    # An unknown stage, or a stage on macOS, is a usage error, as on run-64.
+    discard memoryCapArms(cfg.switch)
+  if memoryCapOn and cfg.switch != MemoryCapSwitch:
+    raise newException(CaseUnavailable, "the reprobuild-64 case judges " &
+      "the whole memory cap (--switch=memory-cap): Reprobuild's per-action " &
+      "launches have no stages to compare, and its default path is not the " &
+      "launchers' (use --case=run-64 for --switch=" & cfg.switch & ")")
   var memoryArms: array[Arm, MemoryCapArm]
   if memoryCapOn:
-    memoryArms = memoryCapArms(cfg.switch)   # ValueError: a usage error
-    memoryArms[armOn].cap = ReprobuildGateMemoryCap
+    memoryArms = [MemoryCapArm(cap: GateNoMemoryCap, stage: "",
+      level: mclNone), MemoryCapArm(cap: ReprobuildGateMemoryCap, stage: "",
+      level: mclTracked)]
+  # LINUX: each arm's engine gets a gate-owned cgroup root of its own, as
+  # run-64's arms do, so a capped action's memory-only leaf is placed (the
+  # engine says "not enforced: no cgroup root" without one, and the check
+  # refuses the arm). The OFF arm's engine places nothing (its cap is off,
+  # so its policy never resolves a root), but every build's header reads
+  # the root for its enforcement record, probing the cgroups above it and,
+  # with the host file silent, the systemd units: the OFF arm gets a root
+  # too, so both arms pay that and differ only by the cap.
+  var engineRoots: array[Arm, string]
+  when defined(linux):
+    if memoryCapOn:
+      let gateRoot = gateCgroupRoot()
+      if gateRoot.len == 0:
+        raise newException(CaseUnavailable, "--switch=memory-cap on " &
+          "reprobuild-64 needs a delegated cgroup v2 subtree for this user, " &
+          "and there is none")
+      for arm in Arm:
+        engineRoots[arm] = (gateRoot.changeFileExt("") & "-engine-" & $arm &
+          ".slice")
   for (label, path) in [("runquotad", cfg.daemonBin),
                         ("reprobuild engine", cfg.engineBin)]:
     if path.len == 0 or not fileExists(path):
@@ -1155,6 +1201,9 @@ proc reprobuildCase(cfg: GateConfig; scratch: string): GateCase =
     if not handedBack:
       for arm in Arm:
         stopDaemon(daemons[arm])
+      try:
+        for arm in Arm: removeGateCgroups(engineRoots[arm])
+      except CatchableError: discard
   var reported = newJObject()
   var switches: array[Arm, string]
   var projects: array[Arm, string]
@@ -1177,7 +1226,7 @@ proc reprobuildCase(cfg: GateConfig; scratch: string): GateCase =
     result = runMeasured(
       [engine, "build", "--tool-provisioning=path", "--log=summary"],
       reprobuildEnv(scratch, arm, daemon.socket, switches[arm],
-        memoryArms[arm].cap),
+        memoryArms[arm].cap, engineRoots[arm]),
       projects[arm], log)
     let after = settledDaemonCpuSeconds(daemon.pid)
     result.daemonCpuSeconds = after - before
@@ -1212,6 +1261,11 @@ proc reprobuildCase(cfg: GateConfig; scratch: string): GateCase =
         raise newException(OSError, problem & " (round " & $round &
           "; the engine's build header: '" & state & "'; see " & log & ")")
       engineCapStates[$arm] = %state
+      # The header's "enforced" is evidence from the launches themselves:
+      # the engine says it only once an action's launch reported its cap in
+      # place (before that, "will be enforced", which the check refuses).
+      # The leaves cannot be checked after the round: the engine removes
+      # its `memory-capped` directory when the build ends.
     if result.exitStatus != 0:
       var tail = ""
       try:
@@ -1224,6 +1278,9 @@ proc reprobuildCase(cfg: GateConfig; scratch: string): GateCase =
   result.stop = proc () =
     for arm in Arm:
       stopDaemon(daemons[arm])
+    try:
+      for arm in Arm: removeGateCgroups(engineRoots[arm])
+    except CatchableError: discard
   result.details = %*{
     "engine": cfg.engineBin,
     "daemon": cfg.daemonBin,
@@ -1240,7 +1297,11 @@ proc reprobuildCase(cfg: GateConfig; scratch: string): GateCase =
         "on": {"cap": memoryArms[armOn].cap,
                "level": $memoryArms[armOn].level}},
       "checked": "every round, from the engine's build header",
-      "engine_state": engineCapStates}
+      "engine_state": engineCapStates,
+      "cgroup_root":
+        when defined(linux):
+          %*{"off": engineRoots[armOff], "on": engineRoots[armOn]}
+        else: newJNull()}
   handedBack = true
 
 # ---------------------------------------------------------------------------
@@ -1931,8 +1992,9 @@ runquota_overhead_gate --case=reprobuild-64|run-64|cargo-jobserver|synthetic [op
                               differ only by the client's RUNQUOTA_CGROUP_ROOT
                               (off / a gate-owned root), or, for qos (macOS),
                               by its RUNQUOTA_QOS (off / on); run-64 only
-  --switch=memory-cap[:STAGE] judge the memory cap (Linux and Windows);
-                              run-64 only. Linux: placement on in both
+  --switch=memory-cap[:STAGE] judge the memory cap (Linux, macOS and
+                              Windows) on run-64; plain memory-cap also on
+                              reprobuild-64 (below). Linux: placement on in both
                               arms, the whole mechanism against none, or
                               STAGE (controller-root|controller|leaf|limits|classify)
                               against the stage before it (controller-root
@@ -1946,9 +2008,11 @@ runquota_overhead_gate --case=reprobuild-64|run-64|cargo-jobserver|synthetic [op
                               plain switch judges the whole mechanism
                               against none, the same as Linux's own plain
                               switch. macOS: plain memory-cap only, on
-                              run-64 or reprobuild-64 (the engine's own
-                              actions capped, checked every round from its
-                              build header)
+                              run-64 or reprobuild-64. reprobuild-64 takes
+                              plain memory-cap on macOS and Linux (the
+                              engine's own actions capped, checked every
+                              round from its build header; on Linux each
+                              arm's engine has a gate-owned cgroup root)
   --budget-percent=1          allowed overhead
   --precision-percent=0.5     required 95% interval half-width
   --min-rounds=10 --max-rounds=200 --max-minutes=90
