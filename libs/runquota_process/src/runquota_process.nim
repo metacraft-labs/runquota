@@ -2127,11 +2127,15 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
     defer: deallocCStringArray(envp)
     let shellArgvC = allocCStringArray(shellArgv)
     defer: deallocCStringArray(shellArgvC)
-    # THE CHILD WRITES ITSELF INTO ITS CGROUP when the spec names one
-    # (Linux), right after an ordinary `fork` and before it does anything
-    # else, so no descendant can start outside the leaf. An ordinary fork
-    # keeps libc's fork handlers, which LD_PRELOAD shims that hook fork and
-    # execve rely on. The parent opens the leaf's `cgroup.procs` before the
+    # A PLACED TREE STARTS IN ITS CGROUP when the spec names one (Linux):
+    # created there by `clone3(CLONE_INTO_CGROUP)` (below), or, where that
+    # cannot be used (a launcher under LD_PRELOAD or `/etc/ld.so.preload`, a
+    # kernel that refuses it), by the FORK PATH described here: the child
+    # writes itself into its leaf right after an ordinary `fork` and before
+    # it does anything else, so no descendant can start outside the leaf.
+    # An ordinary fork keeps libc's fork handlers, which LD_PRELOAD shims
+    # that hook fork and execve rely on. The parent opens the leaf's
+    # `cgroup.procs` before the
     # fork; the child writes "0" (itself) to it and reports the result on a
     # pipe, then waits for the parent's verdict. If the leaf vanished in
     # between (another launcher's clean-up removed it: ENOENT / ENODEV), the
@@ -2157,7 +2161,8 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
     var fallbackNiceWanted = spec.placementFallbackNice
     # THE MEMORY CAP (Linux): a tree with a cap, or one only measured by the
     # cap's mechanism (`memoryCapMeasure`), gets a leaf of its own with the
-    # cap's limits (`memoryCapTarget`), is spawned into it by `clone3`, and
+    # cap's limits (`memoryCapTarget`), is spawned into it (by `clone3`, as
+    # every placed tree is), and
     # is classified from the leaf's counters after its root is reaped. None
     # of it can fail the launch: what could not be done is reported in
     # `memoryCapProblem`, and the tree runs without it.
@@ -2259,16 +2264,21 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
           if memoryPrep.problem.len > 0:
             memoryCapProblem = memoryPrep.problem
           memoryClassify = memoryStage >= mcsClassify and memoryPrep.limits
-          # CLONE3 FROM THE `limits` STAGE ON, INTO A LEAF OF ITS OWN. Not
-          # when this launcher runs with `LD_PRELOAD` set, or with a
-          # non-empty `/etc/ld.so.preload` (the same preload, host-wide):
-          # a shim that hooks
-          # `fork` (a build monitor following the tree) relies on the C
-          # library's fork handlers, which the raw `clone3` skips. The fork
-          # path below puts the child in the same leaf before it executes
-          # anything, so the cap is the same either way.
-          useClone3 = memoryStage >= mcsLimits and target.freshLeaf and
-            getEnv("LD_PRELOAD").len == 0 and not systemPreloadSet()
+        # EVERY PLACED TREE IS CREATED IN ITS LEAF BY `clone3`: the shared
+        # leaf of its group, a leaf of its own (a memory or CPU cap), at
+        # every memory-cap stage. The fork path's migration -- the child's
+        # write into `cgroup.procs` -- takes the kernel's cgroup threadgroup
+        # lock for writing, which waits for an RCU grace period: measured
+        # 2026-11-29 on Linux 6.18 at 16.7 ms for one launch, the whole of
+        # placement's per-launch cost there. `clone3` takes none of it.
+        # Not when this launcher runs with `LD_PRELOAD` set, or with a
+        # non-empty `/etc/ld.so.preload` (the same preload, host-wide): a
+        # shim that hooks `fork` (a build monitor following the tree)
+        # relies on the C library's fork handlers, which the raw `clone3`
+        # skips. The fork path below puts the child in the same leaf before
+        # it executes anything, so the placement is the same either way.
+        if procsFd >= 0:
+          useClone3 = getEnv("LD_PRELOAD").len == 0 and not systemPreloadSet()
         if procsFd >= 0 and useClone3:
           leafFd = openLeafDir(target, leafProblem, leafVanished)
         if procsFd >= 0 and leafFd < 0:

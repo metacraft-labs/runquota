@@ -592,21 +592,27 @@ proc envValue(env: openArray[string]; key: string): string =
       return entry[key.len + 1 .. ^1]
   ""
 
+proc hostPreloadSet*(): bool =
+  ## Whether this host preloads libraries into every program
+  ## (`/etc/ld.so.preload` names one): the launchers then keep the fork path,
+  ## as under `LD_PRELOAD` (ld.so(8)). Always false off Linux.
+  when defined(linux): preloadFileSet("/etc/ld.so.preload")
+  else: false
+
 proc memoryCapSpawnPath*(arm: MemoryCapArm; launcherEnv: openArray[string]):
     string =
-  ## How the arm's launchers create a capped tree, from the arm's stage and
-  ## the environment they run with: `clone3` (into the leaf) from the
-  ## `limits` stage on; `fork` (and the child's own join) below that stage
-  ## or when `LD_PRELOAD` is set in the launcher's environment, because a
-  ## raw clone3 skips the C library's fork handlers that preload shims
-  ## rely on; `uncapped` for an arm with no cap. Derived, not observed: a
-  ## kernel or seccomp filter that refuses clone3 also falls back to fork,
-  ## which the tree cannot see from inside.
-  if arm.level == mclNone:
-    return "uncapped"
-  if arm.level != mclLimits:
-    return "fork"
-  if envValue(launcherEnv, "LD_PRELOAD").len > 0: "fork" else: "clone3"
+  ## How the arm's launchers create a placed tree, from the environment
+  ## they run with: `clone3` (into its leaf) for every placed tree, capped
+  ## or not and at every stage; `fork` (and the child's own join into the
+  ## leaf) when `LD_PRELOAD` is set in the launcher's environment, because
+  ## a raw clone3 skips the C library's fork handlers that preload shims
+  ## rely on. Every arm of the memory-cap switch is placed, so the arm
+  ## itself does not change it. Derived, not observed: a kernel or seccomp
+  ## filter that refuses clone3 also falls back to fork, which the tree
+  ## cannot see from inside.
+  discard arm
+  if envValue(launcherEnv, "LD_PRELOAD").len > 0 or hostPreloadSet(): "fork"
+  else: "clone3"
 
 proc dyldInsertWarning*(gateEnv: openArray[string]): string =
   ## macOS's counterpart of `ldPreloadWarning`: the warning the gate prints
@@ -624,16 +630,16 @@ proc dyldInsertWarning*(gateEnv: openArray[string]): string =
 proc ldPreloadWarning*(gateEnv: openArray[string]): string =
   ## The warning the gate prints when its own environment sets
   ## `LD_PRELOAD` (an agent harness's command-trace shim, for one): its
-  ## clients inherit it, so their capped trees take the fork path, and a
-  ## `limits` or `classify` verdict is then a verdict on the fork, not on
-  ## clone3. "" when it is not set.
+  ## clients inherit it, so their placed trees take the fork path and pay
+  ## the migration into their leaf, and a placement or memory-cap verdict
+  ## is then a verdict on the fork, not on clone3. "" when it is not set.
   let preload = envValue(gateEnv, "LD_PRELOAD")
   if preload.len == 0:
     return ""
   "WARNING: LD_PRELOAD is set in the gate's environment (" & preload &
-    "); the launchers inherit it and create capped trees with the " &
-    "ordinary fork instead of clone3, so a limits or classify verdict " &
-    "from this run is a verdict on the fork path"
+    "); the launchers inherit it and create placed trees with the " &
+    "ordinary fork instead of clone3, so a placement or memory-cap " &
+    "verdict from this run is a verdict on the fork path"
 
 proc nrDyingDescendants*(root: string): int =
   ## `nr_dying_descendants` of `root`'s `cgroup.stat`, -1 when unreadable.
@@ -1683,6 +1689,8 @@ proc run64Case*(cfg: GateConfig; scratch: string): GateCase =
         $setting.get & "\", so no launch here takes the default")
   var cgroupRoots: array[Arm, string] = ["off", "off"]
   var probe = newJNull()
+  var placementSpawnPath = ""
+    ## `--switch=cgroups`: how the ON arm's launchers create placed trees.
   let gateRoot =
     if cfg.switch == "cgroups" or memoryCapOn: gateCgroupRoot() else: ""
   # The memory-cap switch places BOTH arms, each under a root of its own:
@@ -1716,6 +1724,16 @@ proc run64Case*(cfg: GateConfig; scratch: string): GateCase =
         "delegated cgroup v2 subtree for this user, and there is none")
     cgroupRoots[armOn] = gateRoot
     probe = migrationProbe(gateRoot)
+    # The ON arm's launchers create their placed trees by clone3, unless
+    # they inherit LD_PRELOAD from the gate (then by fork and the
+    # migration the probe above times): said, and recorded below.
+    let placementWarning = ldPreloadWarning(@["LD_PRELOAD=" &
+      getEnv("LD_PRELOAD")])
+    if placementWarning.len > 0:
+      stderr.writeLine(placementWarning)
+    placementSpawnPath =
+      if getEnv("LD_PRELOAD").len > 0 or hostPreloadSet(): "fork"
+      else: "clone3"
   # macOS has no cgroups: both arms run unplaced, and only the cap differs.
   when defined(linux):
     if memoryCapOn:
@@ -1879,6 +1897,10 @@ proc run64Case*(cfg: GateConfig; scratch: string): GateCase =
     "cpu_milli": cfg.cpuMilli,
     "cgroup_root": {"off": cgroupRoots[armOff], "on": cgroupRoots[armOn]},
     "migration_probe": probe,
+    "migration_probe_basis": "the fork path's own migration, timed alone; " &
+      "placed launches take it only without clone3 (with LD_PRELOAD)",
+    "placement_spawn_path":
+      (if placementSpawnPath.len > 0: %placementSpawnPath else: newJNull()),
     "memory_cap": memoryCapJson,
     "memory_fit": memoryFitJson,
   }

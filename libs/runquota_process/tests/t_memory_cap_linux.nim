@@ -48,14 +48,18 @@
 ##   executes. Mutation: clone into the group directory instead of the leaf
 ##   (the kernel refuses a directory with controllers enabled for its
 ##   children, the launch falls back to the fork, and the test sees no
-##   `clone3`).
+##   `clone3`). An UNCAPPED placed tree is created in its group's shared
+##   leaf by `clone3` too (fork only with `LD_PRELOAD`), so no placed launch
+##   pays the migration's threadgroup lock. Mutation: keeping the fork for
+##   uncapped trees.
 ## * The gate's stages (`RUNQUOTA_MEMORY_CAP_STAGE`) apply cumulatively:
 ##   `controller-root` enables the memory controller in the root only, so
 ##   the group directory has it and the shared leaf does not;
 ##   `controller` enables the memory controller and leaves the tree in the
 ##   shared leaf; `leaf` adds a leaf of its own with no limit; `limits` adds
-##   the limits and `clone3`; `classify` adds the measurement. Mutation:
-##   ignoring the stage (every stage then looks like `classify`).
+##   the limits; `classify` adds the measurement. Every stage spawns by
+##   `clone3`, as every placed tree does. Mutation: ignoring the stage
+##   (every stage then looks like `classify`).
 ## * The pure rules: the stage names, the leaf's `memory.max` text, the
 ##   target of each stage, the `memory.events.local` parser and the verdict
 ##   table (including `capReached`), and the capability record's memory
@@ -284,6 +288,11 @@ when defined(linux):
 
   var savedPreload = ""
   var hadPreload = false
+
+  let hostPreload = preloadFileSet("/etc/ld.so.preload")
+    ## A host that preloads into every program keeps the fork path for
+    ## every launch, whatever the launcher's own environment: `clone3` is
+    ## expected only where it is not set.
 
   proc clearLauncherPreload() =
     ## The launcher's own `LD_PRELOAD` decides between `clone3` and the
@@ -731,7 +740,7 @@ when defined(linux):
         var info: LaunchResult
         let viaClone3 = runToEnd(cappedSpec([app, "--report-cgroup"],
           testRoot, "clone3", 64 * MiB), info)
-        check info.spawnedByClone3
+        check info.spawnedByClone3 == not hostPreload
         check info.memoryCapApplied
         check info.cgroupPath.extractFilename.startsWith(CapLeafPrefix)
         check viaClone3.stdout.strip() ==
@@ -745,20 +754,33 @@ when defined(linux):
           64 * MiB)
         spec.unsetEnv = @["LD_PRELOAD"]
         let viaFork = runToEnd(spec, info)
-        clearLauncherPreload()
+        delEnv("LD_PRELOAD")
         check not info.spawnedByClone3
         check info.memoryCapApplied
         check info.cgroupPath.extractFilename.startsWith(CapLeafPrefix)
         check viaFork.stdout.strip() ==
           info.cgroupPath[CgroupMountPoint.len .. ^1]
-        # An uncapped tree: the shared leaf, the ordinary fork.
+        # An uncapped placed tree: the shared leaf, by `clone3` too, so no
+        # placed launch pays the migration's threadgroup lock. Mutation:
+        # keeping the fork for uncapped trees (this then sees a fork).
         var uncapped = commandSpec([app, "--report-cgroup"])
         uncapped.cgroup = targetFor(CgroupRoot(state: crsExplicit,
           path: testRoot), "clone3", sessionPriorityNormal, reclaimed = false)
         let plain = runToEnd(uncapped, info)
-        check not info.spawnedByClone3
+        check info.spawnedByClone3 == not hostPreload
         check info.cgroupPath.extractFilename == SharedLeafName
         check plain.stdout.strip() == info.cgroupPath[CgroupMountPoint.len .. ^1]
+        # The same uncapped tree from a launcher with LD_PRELOAD: the
+        # ordinary fork and the child's own join, into the same leaf.
+        putEnv("LD_PRELOAD", "/nonexistent-runquota-test-preload.so")
+        var preloaded = uncapped
+        preloaded.unsetEnv = @["LD_PRELOAD"]
+        let plainFork = runToEnd(preloaded, info)
+        delEnv("LD_PRELOAD")
+        check not info.spawnedByClone3
+        check info.cgroupPath.extractFilename == SharedLeafName
+        check plainFork.stdout.strip() ==
+          info.cgroupPath[CgroupMountPoint.len .. ^1]
 
     test "the gate's stages apply cumulatively":
       if testRoot.len == 0:
@@ -808,20 +830,22 @@ when defined(linux):
         let controller = staged("controller", info, leafMax)
         check info.cgroupPath.extractFilename == SharedLeafName
         check leafMax == "max"      # the memory files exist: controller on
-        check not info.spawnedByClone3 and not info.memoryCapApplied
+        # Every stage spawns by `clone3`, as every placed tree does, so the
+        # stages differ only by the cap's own steps.
+        check info.spawnedByClone3 == not hostPreload and not info.memoryCapApplied
         check not controller.memoryCapMeasured
         let leaf = staged("leaf", info, leafMax)
         check info.cgroupPath.extractFilename.startsWith(CapLeafPrefix)
         check leafMax == "max"
-        check not info.spawnedByClone3 and not info.memoryCapApplied
+        check info.spawnedByClone3 == not hostPreload and not info.memoryCapApplied
         check not leaf.memoryCapMeasured
         let limits = staged("limits", info, leafMax)
         check leafMax == $(64 * MiB)
-        check info.spawnedByClone3 and info.memoryCapApplied
+        check info.spawnedByClone3 == not hostPreload and info.memoryCapApplied
         check not limits.memoryCapMeasured
         let classify = staged("classify", info, leafMax)
         check leafMax == $(64 * MiB)
-        check info.spawnedByClone3 and info.memoryCapApplied
+        check info.spawnedByClone3 == not hostPreload and info.memoryCapApplied
         check classify.memoryCapMeasured
         check classify.memoryPeakBytes > 0
 
