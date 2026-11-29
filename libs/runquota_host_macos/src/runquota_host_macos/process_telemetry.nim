@@ -581,8 +581,7 @@ proc macosEnvironmentListHas*(member: MacosTreeMember; name,
 
 proc macosGroupHasStoppedMember*(group: int32): bool =
   ## Whether any process of process group `group` is stopped (`p_stat`
-  ## `SSTOP`). Lists the group with `proc_listpgrppids` and reads each
-  ## member with `proc_pidinfo` (libproc.h,
+  ## `SSTOP`). Lists the group with `proc_listpgrppids` (libproc.h,
   ## https://github.com/apple-oss-distributions/xnu/blob/main/libsyscall/wrappers/libproc/libproc.h).
   ##
   ## Each member's state is read with `sysctl` `KERN_PROC_PID`

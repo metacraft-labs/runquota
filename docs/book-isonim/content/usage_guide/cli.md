@@ -582,8 +582,9 @@ command in a process group of its own and acts for it the way a shell acts for
 a job: it hands the command the terminal when it has it, passes ^Z and
 background reads on as a stopped job, and forwards SIGINT, SIGTERM, SIGHUP and
 SIGQUIT to the command's group. Otherwise (inside a script or a `make`, or when
-its own group is already orphaned when it starts, as when it leads a session of
-its own on a terminal, `ssh -t host runquota jobserver -- ...`) the command
+its session has a controlling terminal and its own group is already orphaned
+when it starts, as when it leads a session of its own on a terminal,
+`ssh -t host runquota jobserver -- ...`) the command
 stays in `jobserver`'s group, where the terminal treats the two exactly as it
 would treat the command alone.
 

@@ -93,8 +93,8 @@
 ## -- on Linux every remaining descendant, the bridge being their reaper
 ## (`becomeSubreaper`); on macOS, which re-parents an orphan to launchd at
 ## once, what is still below the bridge and every process of the user that
-## carries this bridge's `RUNQUOTA_JOBSERVER_FIFO` in its environment
-## (`markLeftovers`), so only a process executed without that variable
+## carries this bridge's FIFO path in the `RUNQUOTA_JOBSERVER_TREE` list of
+## its environment (`markLeftovers`), so only a process executed without that variable
 ## escapes there.
 ##
 ## EXIT STATUS: as `runquota run` -- the command's status, 128 + N for a
