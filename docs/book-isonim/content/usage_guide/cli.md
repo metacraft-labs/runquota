@@ -576,12 +576,26 @@ job. `jobserver` reports the width it holds to the daemon every 100 ms and
 follows the answer. `MAKEFLAGS`' `-jN` and `RUNQUOTA_RUN_WIDTH` give the width
 at start.
 
-**The command runs in its own process group**, and gets the terminal when
-`jobserver` has it. SIGINT, SIGTERM and SIGHUP are forwarded to the group. When
-the command exits, anything left in its group is ended (SIGTERM, then SIGKILL
-after two seconds), since it would otherwise keep running after the lease is
-released. A process meant to outlive the build leaves the group, as daemons
-do. Then the lease is finished, with the command's CPU totals, and released,
+**Job control.** When `jobserver` is a job of its own (an interactive shell
+started it, or a supervisor gave it a process group of its own), it runs the
+command in a process group of its own and acts for it the way a shell acts for
+a job: it hands the command the terminal when it has it, passes ^Z and
+background reads on as a stopped job, and forwards SIGINT, SIGTERM, SIGHUP and
+SIGQUIT to the command's group. Otherwise (inside a script or a `make`, or when
+its own group is already orphaned when it starts, as when it leads a session of
+its own on a terminal, `ssh -t host runquota jobserver -- ...`) the command
+stays in `jobserver`'s group, where the terminal treats the two exactly as it
+would treat the command alone.
+
+**What the command leaves is ended** (SIGTERM, then SIGKILL after two seconds)
+when it exits, since it would otherwise keep running after the lease is
+released. With job control that is whatever is left in the command's group, and
+a process meant to outlive the build leaves the group, as daemons do. Without
+it, every process the command started that is still running in the same
+session is ended; a process meant to outlive the build starts a session of its
+own (`setsid`). So under `ssh -t host runquota jobserver -- bash -i`, a
+background job of that shell that is still running when the shell exits is
+ended. Then the lease is finished, with the command's CPU totals, and released,
 which returns every slot to the host (or to the parent) whatever the tokens'
 fate.
 
