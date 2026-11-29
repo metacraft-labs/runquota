@@ -410,6 +410,8 @@ when defined(macosx):
     PROC_UID_ONLY {.importc, header: "<libproc.h>".}: uint32
     SZOMB {.importc, header: "<sys/proc.h>".}: uint32
       ## `p_stat` of a process that has exited and not been reaped.
+    SSTOP {.importc, header: "<sys/proc.h>".}: uint32
+      ## `p_stat` of a stopped process.
 
   proc sysctl(name: ptr cint; namelen: cuint; oldp: pointer;
               oldlenp: ptr csize_t; newp: pointer; newlen: csize_t): cint {.
@@ -420,6 +422,10 @@ when defined(macosx):
     ## Returns the number of BYTES written (unlike `proc_listchildpids`),
     ## or a value <= 0 on failure.
   proc geteuid(): uint32 {.importc, header: "<unistd.h>".}
+  proc procListPgrpPids(group: DarwinPid; buffer: pointer;
+                        bufferSize: cint): cint {.
+    importc: "proc_listpgrppids", header: "<libproc.h>".}
+    ## Returns the NUMBER of pids written, or -1.
 
   proc notEarlier(identity: MacosProcessIdentity;
                   since: MacosTreeMember): bool =
@@ -533,3 +539,33 @@ proc macosEnvironmentHas*(member: MacosTreeMember; entry: string): bool =
     discard member
     discard entry
     false
+
+proc macosGroupHasStoppedMember*(group: int32): bool =
+  ## Whether any process of process group `group` is stopped (`p_stat`
+  ## `SSTOP`). Lists the group with `proc_listpgrppids` and reads each
+  ## member with `proc_pidinfo` (libproc.h,
+  ## https://github.com/apple-oss-distributions/xnu/blob/main/libsyscall/wrappers/libproc/libproc.h).
+  ## A group that cannot be listed answers true: the caller must not act on
+  ## a doubt.
+  when defined(macosx):
+    if group <= 0:
+      return true
+    var capacity = 64
+    for _ in 0 ..< MaxChildListAttempts:
+      var pids = newSeq[DarwinPid](capacity)
+      let count = procListPgrpPids(group, addr pids[0],
+        cint(capacity * sizeof(DarwinPid)))
+      if count < 0:
+        return true
+      if int(count) < capacity:
+        for index in 0 ..< int(count):
+          var identity: MacosProcessIdentity
+          if pids[index] > 0 and readIdentity(pids[index], identity) and
+              identity.status == SSTOP:
+            return true
+        return false
+      capacity *= 4
+    true
+  else:
+    discard group
+    true

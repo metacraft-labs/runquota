@@ -137,6 +137,8 @@ import runquota_core
 import runquota_core/byte_sizes
 import runquota_exec
 import runquota_process
+when defined(macosx):
+  import runquota_host_macos
 import runquota_protocol
 import runquota_cli_support/run_command
 
@@ -920,6 +922,9 @@ when defined(posix):
     terminal: cint   ## the session's controlling terminal, or -1
     handed: bool     ## the bridge put the command's group in front
     joined: bool     ## the bridge joined the command's group (orphaned)
+    parent: Pid      ## the bridge's parent when it last looked
+    orphaned: bool   ## the bridge's own group was orphaned then
+    joinRefused: bool ## the kernel refused the join (a session leader)
 
   proc ownGroupOrphaned(): bool =
     ## Whether the bridge's own process group is ORPHANED: no member has a
@@ -939,7 +944,7 @@ when defined(posix):
     let theirs = getsid(parent)
     theirs < 0 or theirs != session or getpgid(parent) == getpgrp()
 
-  proc joinCommandGroup(job: var JobControl): bool {.used.} =
+  proc joinCommandGroup(job: var JobControl): bool =
     ## For a bridge whose group is orphaned: joins the command's group,
     ## which is orphaned then too (its only member with a parent outside
     ## it, the bridge, has its parent outside the session), so the kernel
@@ -951,12 +956,31 @@ when defined(posix):
     ## it (`leaveCommandGroup`). False when the kernel refuses (a session
     ## leader cannot change its group).
     if setpgid(0, job.group) != 0:
+      job.joinRefused = true
       return false
     job.joined = true
     job.handed = false
     forwardTarget = cint(job.command)
     forwardKeyboard = false
     true
+
+  proc joinWhenNoneStopped(job: var JobControl): bool =
+    ## Joins the command's group (`joinCommandGroup`) only while none of
+    ## its members is stopped, on macOS. A group that becomes orphaned with
+    ## a stopped member is sent SIGHUP and SIGCONT (POSIX, `_exit`
+    ## "consequences of process termination", and XNU's `fixjobc`, which
+    ## applies the rule to `setpgid` as well:
+    ## https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_proc.c),
+    ## and SIGHUP would end the command where the kernel should only refuse
+    ## it the terminal. Linux applies the rule only at a process's exit,
+    ## not at `setpgid`, so there the bridge joins at once. What remains on
+    ## macOS is the instant between looking at the members and the join.
+    if job.joined or job.joinRefused:
+      return job.joined
+    when defined(macosx):
+      if macosGroupHasStoppedMember(int32(job.group)):
+        return false
+    joinCommandGroup(job)
 
   proc leaveCommandGroup(job: var JobControl) =
     ## Back out of the command's group (`joinCommandGroup`) into a group of
@@ -1063,17 +1087,22 @@ when defined(posix):
       job.handed = handTerminalTo(job.terminal, job.group)
       if job.handed:
         return
-    if ownGroupOrphaned():
-      # Joining on macOS would orphan the command's group while the
-      # command is stopped, and XNU then sends that group SIGHUP (POSIX
-      # "orphaned process group"), which ends the command; there a
-      # continued terminal access fails with EINTR instead of being
-      # restarted (measured on m3, macOS 26.5.1), so continuing it is
-      # enough. Linux restarts it, so there the bridge joins.
+    if job.orphaned or ownGroupOrphaned():
+      job.orphaned = true
+      # Linux joins first: the continued command restarts its terminal
+      # access at once and must find its group orphaned already, and Linux
+      # sends no SIGHUP for a stopped member at a join. macOS joins only
+      # once nothing in the group is stopped (`joinWhenNoneStopped`), so it
+      # continues the command first; if the command stops again before the
+      # join, the next turn continues it and tries again.
       when defined(linux):
         if stopSignal != SIGTSTP:
-          discard joinCommandGroup(job)
-      discard kill(Pid(-job.group), SIGCONT)
+          discard joinWhenNoneStopped(job)
+        discard kill(Pid(-job.group), SIGCONT)
+      else:
+        discard kill(Pid(-job.group), SIGCONT)
+        if stopSignal != SIGTSTP:
+          discard joinWhenNoneStopped(job)
       return
     if job.handed:
       takeTerminalBack(job.terminal, job.group)
@@ -1099,6 +1128,17 @@ when defined(posix):
       continuedFlag = 0
       if not job.handed and not job.joined and job.terminal >= 0:
         job.handed = handTerminalTo(job.terminal, job.group)
+    if job.terminal >= 0 and not job.joined and not job.joinRefused:
+      # An orphaned group is joined as soon as it is seen, before the
+      # command touches the terminal, so the command is refused it (EIO)
+      # as it would be alone rather than stopped first. The parent is
+      # looked at every turn; the group is judged again when it changes.
+      let parent = getppid()
+      if parent != job.parent:
+        job.parent = parent
+        job.orphaned = ownGroupOrphaned()
+      if job.orphaned:
+        discard joinWhenNoneStopped(job)
     followOwnGroup(job)
     followStop(child, job, guard)
 
