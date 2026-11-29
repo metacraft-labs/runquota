@@ -1564,13 +1564,15 @@ when defined(posix):
         "sleep 0.3\n" &
         "(sleep 300 >/dev/null 2>&1 & echo $! > " & quoteShell(sibling) &
         ")\nwait\n"
-      var caller = startProcess(requireTool("sh"), env = daemon.env,
-        args = ["-c", script], options = {poStdErrToStdOut})
-      defer: caller.close()
-      let text = caller.outputStream.readAll()
-      let code = caller.waitForExit(60_000)
-      checkpoint text
-      check code == 0
+      # The caller leads a group of its own, so the bridge it starts with &
+      # (no job control) shares that group with the sibling; its output
+      # goes to a file, so no pipe of this process reaches either orphan.
+      var caller = spawnSession(@[requireTool("sh"), "-c", script],
+        daemon.env, terminal = false, logPath = daemon.root / "caller.log")
+      defer: caller.finish()
+      check caller.awaitExit(60)
+      checkpoint readFile(daemon.root / "caller.log")
+      check WIFEXITED(caller.status) and WEXITSTATUS(caller.status) == 0
       let leftover = pidFromFile(own)
       let spared = pidFromFile(sibling)
       prerequisite leftover > 0, "the command never started its leftover"
