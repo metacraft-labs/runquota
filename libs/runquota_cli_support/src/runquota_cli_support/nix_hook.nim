@@ -3160,6 +3160,9 @@ when defined(posix):
       workerStart: string
         ## The worker's start time, which with its pid names the handoff
         ## socket and pins the worker in the peer checks (`handoffName`).
+      workerUnique: uint64
+        ## darwin: the worker's unique id (this hook's parent's, read at
+        ## start), which a peer's parent must be; 0 when unknown.
       lastExtend: MonoTime
         ## When granted holders were last told `extend` (`readRemoteLine`).
       local: Table[string, bool]
@@ -3910,8 +3913,7 @@ static int rq_ho_peer(int fd, int *pid, int *uid) {
    6.12, 2026-11-29); from 6.16 a stale pidfd (PIDFD_STALE) that already
    polls readable, so `pidfdExited` decides. -ESRCH is accepted as "gone"
    as defence only. -ENOPROTOOPT where the kernel lacks the option, and on
-   darwin,
-   which has no pidfds; anything else (-EMFILE, -ENFILE, -EPERM from a
+   darwin, which has no pidfds; anything else (-EMFILE, -ENFILE, -EPERM from a
    seccomp filter, -ENODATA with no peer pid recorded) says nothing about
    the peer. See net/core/sock.c, `sk_getsockopt`, case SO_PEERPIDFD:
    https://github.com/torvalds/linux/blob/v6.12/net/core/sock.c */
@@ -4003,6 +4005,152 @@ static int rq_ho_is_pipe(int fd) {
   struct stat st;
   return fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode);
 }
+
+#if defined(__linux__)
+#include <dirent.h>
+#include <stdio.h>
+#include <sys/time.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <linux/sock_diag.h>
+#include <linux/unix_diag.h>
+/* The inode of the socket at the other end of the Unix connection `fd`,
+   or -errno: asked of the kernel through sock_diag (NETLINK_SOCK_DIAG,
+   unix_diag with UDIAG_SHOW_PEER for this socket's own inode; see
+   sock_diag(7)). Fails (-ENOENT, -EPROTONOSUPPORT) on a kernel built
+   without CONFIG_UNIX_DIAG. Waits at most 1 s for the answer. */
+static long long rq_ho_unix_peer_ino(int fd) {
+  struct stat st;
+  if (fstat(fd, &st) != 0) return -errno;
+  int nl = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_SOCK_DIAG);
+  if (nl < 0) return -errno;
+  struct timeval tv = { 1, 0 };
+  setsockopt(nl, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  struct { struct nlmsghdr nlh; struct unix_diag_req r; } req;
+  memset(&req, 0, sizeof req);
+  req.nlh.nlmsg_len = sizeof req;
+  req.nlh.nlmsg_type = SOCK_DIAG_BY_FAMILY;
+  req.nlh.nlmsg_flags = NLM_F_REQUEST;
+  req.r.sdiag_family = AF_UNIX;
+  req.r.udiag_states = ~0U;
+  req.r.udiag_ino = (unsigned)st.st_ino;
+  req.r.udiag_show = UDIAG_SHOW_PEER;
+  req.r.udiag_cookie[0] = req.r.udiag_cookie[1] = ~0U;   /* no cookie */
+  struct sockaddr_nl sa; memset(&sa, 0, sizeof sa); sa.nl_family = AF_NETLINK;
+  if (sendto(nl, &req, sizeof req, 0, (struct sockaddr *)&sa, sizeof sa) < 0) {
+    int e = errno; close(nl); return -e;
+  }
+  long long result = -ENOENT;
+  char buf[8192];
+  ssize_t n = recv(nl, buf, sizeof buf, 0);
+  if (n < 0) { int e = errno; close(nl); return -e; }
+  struct nlmsghdr *h = (struct nlmsghdr *)buf;
+  for (; NLMSG_OK(h, (size_t)n); h = NLMSG_NEXT(h, n)) {
+    if (h->nlmsg_type == NLMSG_ERROR) {
+      struct nlmsgerr *err = (struct nlmsgerr *)NLMSG_DATA(h);
+      result = err->error < 0 ? err->error : -EPROTO;
+      break;
+    }
+    if (h->nlmsg_type != SOCK_DIAG_BY_FAMILY) continue;
+    struct unix_diag_msg *m = (struct unix_diag_msg *)NLMSG_DATA(h);
+    if (m->udiag_ino != (unsigned)st.st_ino) continue;
+    int len = (int)(h->nlmsg_len - NLMSG_LENGTH(sizeof *m));
+    struct rtattr *a = (struct rtattr *)(m + 1);
+    for (; RTA_OK(a, len); a = RTA_NEXT(a, len))
+      if (a->rta_type == UNIX_DIAG_PEER &&
+          RTA_PAYLOAD(a) >= sizeof(unsigned))
+        result = *(unsigned *)RTA_DATA(a);
+    break;
+  }
+  close(nl);
+  return result;
+}
+
+/* 1 when process `pid` has a descriptor on the socket with inode `ino`
+   (a `socket:[ino]` link in /proc/<pid>/fd), 0 when it has none, -errno
+   when its descriptors cannot be listed (it is gone, or not ours). */
+static int rq_ho_holds_ino(int pid, unsigned long long ino) {
+  char dir[64], path[128], link[64], want[64];
+  snprintf(dir, sizeof dir, "/proc/%d/fd", pid);
+  snprintf(want, sizeof want, "socket:[%llu]", ino);
+  DIR *d = opendir(dir);
+  if (!d) return -errno;
+  int found = 0;
+  struct dirent *e;
+  while (!found && (e = readdir(d)) != NULL) {
+    if (e->d_name[0] == '.') continue;
+    snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
+    ssize_t n = readlink(path, link, sizeof link - 1);
+    if (n <= 0) continue;
+    link[n] = 0;
+    if (strcmp(link, want) == 0) found = 1;
+  }
+  closedir(d);
+  return found;
+}
+#endif
+
+#ifdef __APPLE__
+#include <stdint.h>
+#include <stdlib.h>
+#include <libproc.h>
+#include <sys/proc_info.h>
+/* PROC_PIDUNIQIDENTIFIERINFO (17) and its result: XNU's private
+   bsd/sys/proc_info_private.h (56 bytes, asserted there). A process's
+   unique id is never reused within a boot; p_puniqueid is its parent's at
+   fork. */
+struct rq_ho_uniq {
+  uint8_t uuid[16]; uint64_t uniqueid; uint64_t puniqueid;
+  int32_t idversion; uint32_t reserve2; uint64_t reserve3, reserve4;
+};
+_Static_assert(sizeof(struct rq_ho_uniq) == 56, "proc_uniqidentifierinfo");
+
+/* The unique id of `pid` and of its parent; -errno when it cannot be read
+   (the process is gone). */
+static int rq_ho_uniq(int pid, unsigned long long *self,
+                      unsigned long long *parent) {
+  struct rq_ho_uniq u; memset(&u, 0, sizeof u);
+  int n = proc_pidinfo(pid, 17, 0, &u, sizeof u);
+  if (n != (int)sizeof u) return errno ? -errno : -ESRCH;
+  *self = u.uniqueid; *parent = u.puniqueid;
+  return 0;
+}
+
+/* The kernel's (address-permuted) name for the socket at the other end of
+   this process's Unix connection `fd`: PROC_PIDFDSOCKETINFO's
+   unsi_conn_pcb; 0 when it cannot be read. */
+static unsigned long long rq_ho_peer_pcb(int fd) {
+  struct socket_fdinfo si;
+  int n = proc_pidfdinfo(getpid(), fd, PROC_PIDFDSOCKETINFO, &si, sizeof si);
+  if (n != (int)sizeof si || si.psi.soi_kind != SOCKINFO_UN) return 0;
+  return si.psi.soi_proto.pri_un.unsi_conn_pcb;
+}
+
+/* 1 when process `pid` has a descriptor on the Unix socket named `pcb`
+   (PROC_PIDLISTFDS, then PROC_PIDFDSOCKETINFO per socket), 0 when none,
+   -errno when its descriptors cannot be listed. */
+static int rq_ho_holds_pcb(int pid, unsigned long long pcb) {
+  int size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
+  if (size <= 0) return errno ? -errno : -ESRCH;
+  size += 64 * (int)sizeof(struct proc_fdinfo);   /* room to grow */
+  struct proc_fdinfo *fds = malloc((size_t)size);
+  if (!fds) return -ENOMEM;
+  size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, size);
+  if (size <= 0) { int e = errno ? -errno : -ESRCH; free(fds); return e; }
+  int found = 0;
+  for (int i = 0; !found && i < size / (int)sizeof *fds; i++) {
+    if (fds[i].proc_fdtype != PROX_FDTYPE_SOCKET) continue;
+    struct socket_fdinfo si;
+    int n = proc_pidfdinfo(pid, fds[i].proc_fd, PROC_PIDFDSOCKETINFO, &si,
+                           sizeof si);
+    if (n == (int)sizeof si && si.psi.soi_kind == SOCKINFO_UN &&
+        si.psi.soi_pcb == pcb)
+      found = 1;
+  }
+  free(fds);
+  return found;
+}
+#endif
 """.}
   proc rqHoListen(path: cstring; len: cint): cint {.
     importc: "rq_ho_listen", nodecl.}
@@ -4012,6 +4160,18 @@ static int rq_ho_is_pipe(int fd) {
   proc rqHoPeer(fd: cint; pid, uid: var cint): cint {.
     importc: "rq_ho_peer", nodecl.}
   proc rqHoPeerPidfd(fd: cint): cint {.importc: "rq_ho_peer_pidfd", nodecl.}
+  when defined(linux):
+    proc rqHoUnixPeerIno(fd: cint): clonglong {.
+      importc: "rq_ho_unix_peer_ino", nodecl.}
+    proc rqHoHoldsIno(pid: cint; ino: culonglong): cint {.
+      importc: "rq_ho_holds_ino", nodecl.}
+  when defined(macosx):
+    proc rqHoUniq(pid: cint; self, parent: var culonglong): cint {.
+      importc: "rq_ho_uniq", nodecl.}
+    proc rqHoPeerPcb(fd: cint): culonglong {.
+      importc: "rq_ho_peer_pcb", nodecl.}
+    proc rqHoHoldsPcb(pid: cint; pcb: culonglong): cint {.
+      importc: "rq_ho_holds_pcb", nodecl.}
   proc rqHoSend(fd: cint; buf: pointer; len: cint; fds: ptr cint;
                 nfds: cint): cint {.importc: "rq_ho_send", nodecl.}
   proc rqHoRecv(fd: cint; buf: pointer; len: cint; fds: ptr cint;
@@ -4052,9 +4212,15 @@ static int rq_ho_is_pipe(int fd) {
       ## 1 (EMSGSIZE), so its tests use 512.
     TestNoPidFallbackEnvVar* = "RUNQUOTA_NIX_HOOK_TEST_NO_PID_FALLBACK"
       ## TEST-ONLY. In the daemon's environment, inherited by the hook (any
-      ## non-empty value): the accepting hook never falls back to its peer's pid to learn whether
-      ## the peer has exited, so a test sees the pidfd path decide alone
-      ## (a peer whose pidfd cannot be had then counts as running).
+      ## non-empty value): the accepting hook never falls back to its
+      ## peer's pid to learn whether the peer has exited, so a test sees
+      ## the pidfd path decide alone (a peer whose pidfd cannot be had then
+      ## counts as running).
+    TestNoPidfdEnvVar* = "RUNQUOTA_NIX_HOOK_TEST_NO_PIDFD"
+      ## TEST-ONLY. In the daemon's environment, inherited by the hook (any
+      ## non-empty value): the hook acts as on a Linux kernel without
+      ## SO_PEERPIDFD (below 6.5), so a test exercises the pid-based
+      ## identification on a host whose kernel has it.
     TestHandoffIgnoreOkEnvVar* = "RUNQUOTA_NIX_HOOK_TEST_HANDOFF_IGNORE_OK"
       ## TEST-ONLY. In the hook's environment: the previous hook treats a
       ## handoff as failed even after the next hook's `ok`, so a test can
@@ -4205,7 +4371,74 @@ static int rq_ho_is_pipe(int fd) {
     let n = recv(SocketHandle(fd), addr c, 1, MSG_PEEK or MsgDontWaitHo)
     n == 0
 
-  proc checkPeer(state: HookState; fd: cint; gone: var bool): string =
+  const ExitedButHeld = "has exited, and the connection it opened is " &
+    "still held by another process"
+
+  proc peerEndProblem(state: HookState; fd: cint; pid: int;
+                      hasPidfd: bool; parent: var int;
+                      parentStart: var string): string =
+    ## Whether process `pid` is the one at the other end of THIS connection
+    ## (it holds the socket there), read so that a later process given the
+    ## same pid cannot pass for it; "" when it is, with its parent (and,
+    ## on Linux, the parent's start time) read meanwhile. The reason it is
+    ## not, otherwise.
+    ##
+    ## darwin: LOCAL_PEERPID names the last process to use the peer socket,
+    ## not its connector, and LOCAL_PEERTOKEN is looked up at the call
+    ## (XNU `uipc_usrreq.c`), so neither pins a process. The process must
+    ## hold the peer socket (its PROC_PIDFDSOCKETINFO pcb is this
+    ## connection's `unsi_conn_pcb`), keep one unique id across the check
+    ## (PROC_PIDUNIQIDENTIFIERINFO; unique ids are not reused within a
+    ## boot), and `parent` is then its parent's unique id compared by the
+    ## caller with the worker's (see `checkPeer`).
+    ##
+    ## Linux: with a pidfd the process is pinned already; it must also
+    ## hold the peer socket when sock_diag can name that socket. Without a
+    ## pidfd (below Linux 6.5, or an error taking it) the process at the
+    ## pid must hold the peer socket (its inode from unix_diag, matched
+    ## against `/proc/<pid>/fd`) before and after its parent is read, with
+    ## one start time throughout; when unix_diag is missing it cannot be
+    ## identified, and is refused.
+    parent = -1
+    parentStart = ""
+    when defined(macosx):
+      let pcb = rqHoPeerPcb(fd)
+      if pcb == 0: return "cannot be identified (its socket cannot be read)"
+      var u1, p1, u2, p2: culonglong
+      if rqHoUniq(cint(pid), u1, p1) != 0:
+        return "exited while it was being identified"
+      let holds = rqHoHoldsPcb(cint(pid), pcb)
+      if holds < 0 or rqHoUniq(cint(pid), u2, p2) != 0 or u2 != u1:
+        return "exited while it was being identified"
+      if holds == 0:
+        return "does not hold the other end of this connection"
+      parent = 0
+      parentStart = $uint64(p1)
+      ""
+    else:
+      let ino = rqHoUnixPeerIno(fd)
+      if ino <= 0:
+        if hasPidfd:
+          # The pidfd pins the process; without sock_diag the peer socket
+          # cannot be named, and the pidfd alone decides.
+          parent = parentOf(pid)
+          parentStart = if parent > 0: workerStartOf(parent) else: ""
+          return ""
+        return "cannot be identified (no unix_diag to name its socket)"
+      let start1 = workerStartOf(pid)
+      let holds1 = rqHoHoldsIno(cint(pid), culonglong(ino))
+      parent = parentOf(pid)
+      parentStart = if parent > 0: workerStartOf(parent) else: ""
+      let holds2 = rqHoHoldsIno(cint(pid), culonglong(ino))
+      let start2 = workerStartOf(pid)
+      if holds1 < 0 or holds2 < 0 or start1.len == 0 or start1 != start2:
+        return "exited while it was being identified"
+      if holds1 == 0 or holds2 == 0:
+        return "does not hold the other end of this connection"
+      ""
+
+  proc checkPeer(state: HookState; fd: cint; gone: var bool;
+                 requireEnd = true): string =
     ## Why the peer on `fd` is not this worker's next hook, or "". `gone`
     ## is set (with a reason) for a peer that has LEFT before it could be
     ## identified: its uid is this hook's own, it has closed its end, and
@@ -4217,10 +4450,19 @@ static int rq_ho_is_pipe(int fd) {
     ## zombie).
     ## Both platforms decide such a peer the same way: it is taken as the
     ## worker's next hook that gave up, never refused as a stranger. A
-    ## peer whose process is still there is checked in full, so on Linux
-    ## a stranger that closed but is still running is refused; darwin
-    ## has no such evidence once the peer has closed. Only the daemon's
-    ## user can connect at all (the directory).
+    ## peer known to have exited whose connection is still open (a child
+    ## it forked holds it) is refused as having "exited while it was being
+    ## identified": its pid may name another process by now. Any other
+    ## peer is checked in full: with `requireEnd`, the process must hold
+    ## the other end of this very connection, read so that no later
+    ## process given its pid passes for it (`peerEndProblem`), and it must
+    ## be a child of the worker (darwin: by unique id; Linux: by pid and
+    ## start time, the pid pinned by the pidfd or by the held socket).
+    ## Without `requireEnd` (the next hook's first look, before the
+    ## previous hook has accepted: no process holds that end yet) only the
+    ## uid, the pid and the parent are checked; the next hook checks in
+    ## full before it says `ok`. Only the daemon's user can connect at all
+    ## (the directory).
     var pid, uid: cint
     gone = false
     let rc = rqHoPeer(fd, pid, uid)
@@ -4234,7 +4476,8 @@ static int rq_ho_is_pipe(int fd) {
     # The peer's process, where the kernel can name it exactly (Linux 6.5+:
     # SO_PEERPIDFD); otherwise only its pid, which a later process may have
     # been given.
-    let pidfd = rqHoPeerPidfd(fd)
+    let pidfd = if getEnv(TestNoPidfdEnvVar).len > 0: cint(-ENOPROTOOPT)
+                else: rqHoPeerPidfd(fd)   # test-only: as below Linux 6.5
     defer:
       if pidfd >= 0: discard posix.close(pidfd)
     # Only these errors say the peer is gone (no task left to name); any
@@ -4250,13 +4493,24 @@ static int rq_ho_is_pipe(int fd) {
         peerHungUp(fd):
       gone = true
       return "has exited before it could be identified"
-    if reaped:
-      # Reaped, but its connection is still open: a child it forked holds
-      # it. Its pid may already name another process, which must not be
-      # judged in its place; refused, and the listener kept.
-      return "exited while it was being identified"
-    let parent = parentOf(int(pid))
-    let parentStart = if parent > 0: workerStartOf(parent) else: ""
+    if reaped or (pidfd >= 0 and pidfdExited(pidfd)):
+      # Exited (reaped, or its pidfd polls readable), but its connection is
+      # still open: a child it forked holds it. Its pid may already name
+      # another process, which must not be judged in its place; refused,
+      # and the listener kept.
+      return ExitedButHeld
+    var parent = -1
+    var parentStart = ""
+    if requireEnd and not peerHungUp(fd):
+      # A connection every holder has closed cannot be held, and nothing
+      # sent on it reaches anyone (the sends fail and the attempt is
+      # spent); only a live connection must be held by the process judged.
+      let problem = state.peerEndProblem(fd, int(pid), pidfd >= 0, parent,
+        parentStart)
+      if problem.len > 0: return problem
+    else:
+      parent = parentOf(int(pid))
+      parentStart = if parent > 0: workerStartOf(parent) else: ""
     # Read through the pid: still the peer only if the peer is still
     # running now (a running process keeps its pid).
     if pidfd >= 0 and pidfdExited(pidfd):
@@ -4264,6 +4518,18 @@ static int rq_ho_is_pipe(int fd) {
         gone = true
         return "has exited before it could be identified"
       return "exited while it was being identified"
+    when defined(macosx):
+      if parent == 0:
+        # By unique id: `parentStart` holds the parent's (see
+        # `peerEndProblem`).
+        let basic = handoffPeerProblem(int(pid), int(uid), state.workerPid,
+          state.workerStart, getCurrentProcessId(), int(geteuid()),
+          state.workerPid, state.workerStart)
+        if basic.len > 0: return basic
+        if state.workerUnique == 0 or
+            parentStart != $state.workerUnique:
+          return "is not a child of this hook's worker"
+        return ""
     handoffPeerProblem(int(pid), int(uid), parent, parentStart,
       getCurrentProcessId(), int(geteuid()), state.workerPid,
       state.workerStart)
@@ -4455,7 +4721,7 @@ static int rq_ho_is_pipe(int fd) {
     defer: discard posix.close(conn)
     var departed = false   # unused: the next hook refuses any listener
                            # it cannot identify, departed or not
-    let problem = state.checkPeer(conn, departed)
+    let problem = state.checkPeer(conn, departed, requireEnd = false)
     if problem.len > 0:
       chainWarn("the process on the holder handoff socket " & problem &
         "; no holders adopted")
@@ -4512,6 +4778,15 @@ static int rq_ho_is_pipe(int fd) {
     # `ok` only while the bound holds: a late `ok` could reach a previous
     # hook that has given up (it then lets go of the holders without ending
     # them, so they would still be ours; but we do not count on that).
+    if complete and getMonoTime() < deadline:
+      # In full now that the previous hook has accepted: the process
+      # holding the other end of this connection must be a child of the
+      # worker (`checkPeer`).
+      let problem = state.checkPeer(conn, departed)
+      if problem.len > 0:
+        chainWarn("the process on the holder handoff socket " & problem &
+          "; no holders adopted")
+        complete = false
     if complete and getMonoTime() < deadline:
       complete = writeAll(conn, "ok")
     else:
@@ -4809,6 +5084,14 @@ static int rq_ho_is_pipe(int fd) {
     # refuses the connection (ECONNREFUSED): either way the attempt ends
     # at once, at no cost and without a word.
     state.workerStart = workerStartOf(state.workerPid)
+    when defined(macosx):
+      # The worker's unique id: this hook's parent's, as XNU recorded it at
+      # fork (PROC_PIDUNIQIDENTIFIERINFO); kept only while the worker is
+      # still this hook's parent.
+      var me, parentUnique: culonglong
+      if rqHoUniq(cint(getCurrentProcessId()), me, parentUnique) == 0 and
+          getppid() == Pid(state.workerPid):
+        state.workerUnique = uint64(parentUnique)
     state.adoptHolders()
     state.testKillDelayMillis = testDelayMillis(TestKillDelayEnvVar)
     # Every build operation says so when a test-only delay applies: a claim

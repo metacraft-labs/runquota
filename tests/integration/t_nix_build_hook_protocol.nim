@@ -369,12 +369,15 @@ when defined(linux) or defined(macosx):
     # once it exits it stays a zombie until this process ends. SIGCHLD at
     # its default (a parent that ignores it would have its children reaped
     # by the kernel).
+    # With a fourth argument "fork" the peer is a `handoff-connect-fork`
+    # one instead: it forks a child that keeps the connection, and exits.
     closeInheritedFds()
     signal(SIGCHLD, SIG_DFL)
+    let mode = if paramCount() >= 4 and paramStr(4) == "fork":
+                 "handoff-connect-fork" else: "handoff-connect-close"
     let child = fork()
     if child == 0:
-      let args = allocCStringArray([getAppFilename(),
-        "handoff-connect-close", paramStr(2)])
+      let args = allocCStringArray([getAppFilename(), mode, paramStr(2)])
       discard execv(getAppFilename().cstring, args)
       exitnow(127)
     writeFile(paramStr(3), $child)
@@ -412,18 +415,45 @@ when defined(linux) or defined(macosx):
       quit(0)
     of "handoff-connect-fork":
       # Connects, forks a child that keeps the connection open (and says
-      # whether anything came on it), writes the child's pid, and exits.
+      # whether anything came on it), writes the child's pid, and then:
+      # exits (no third argument); with "handover", closes its own copy
+      # and stays (the connector no longer holds the connection, its child
+      # does); with "child-sends", stays holding its copy while the child
+      # sends one byte first (darwin then reports the child as the peer).
+      # It leads a process group of its own, so a test can kill the child
+      # with it whatever happens.
+      discard setpgid(0, 0)
+      let mode = if paramCount() >= 3: paramStr(3) else: ""
       let fd = socket(AF_UNIX, SOCK_STREAM, 0)
       if connect(fd, cast[ptr SockAddr](addr address), length) != 0:
         echo "connect failed"
         quit(2)
       let child = fork()
       if child == 0:
+        if mode == "child-sends":
+          discard posix.send(fd, cstring("x"), 1, 0)
         var buffer = newString(64)
-        let got = posix.recv(fd, addr buffer[0], buffer.len, 0)
-        if got > 0: writeFile(paramStr(2) & ".forked-got", $got)
+        if mode == "handover":
+          # It does not touch the connection until the hook has decided:
+          # on darwin any use (recv, poll) makes it the process
+          # LOCAL_PEERPID names (XNU `so_update_last_owner_locked`, from
+          # `soreceive` and `sopoll`), and the case wants the connector
+          # named. Then it looks, without waiting, for what came.
+          sleep(4000)
+          discard fcntl(fd.cint, F_SETFL, fcntl(fd.cint, F_GETFL) or O_NONBLOCK)
+          let got = posix.recv(fd, addr buffer[0], buffer.len, 0)
+          if got > 0: writeFile(paramStr(2) & ".forked-got", $got)
+          writeFile(paramStr(2) & ".forked-checked", "")
+        else:
+          let got = posix.recv(fd, addr buffer[0], buffer.len, 0)
+          if got > 0: writeFile(paramStr(2) & ".forked-got", $got)
         while true: sleep(1000)
       echo "child ", child
+      if mode == "handover":
+        discard posix.close(fd)
+      if mode in ["handover", "child-sends"]:
+        writeFile(paramStr(2) & ".forker-ready", $child)
+        while true: sleep(1000)
       quit(0)
     of "handoff-connect-close":
       # Connects and closes at once; then exits, or with a third argument
@@ -2225,6 +2255,24 @@ int main(int argc, char **argv) {
     handoffName(getCurrentProcessId(), workerStartOf(getCurrentProcessId()),
       fixture.root / ("runquota-nix-hook-" & $geteuid()))
 
+  proc kernelHasPeerPidfd(): bool =
+    ## Whether this kernel offers SO_PEERPIDFD (Linux 6.5+).
+    when defined(linux):
+      var pair: array[2, cint]
+      if socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0: return false
+      defer:
+        discard posix.close(pair[0])
+        discard posix.close(pair[1])
+      var pidfd: cint = -1
+      var size = SockLen(sizeof(pidfd))
+      if getsockopt(SocketHandle(pair[0]), SOL_SOCKET, 77, addr pidfd,
+          addr size) != 0:
+        return false
+      discard posix.close(pidfd)
+      true
+    else:
+      false
+
   proc nextHook(fixture: var Fixture): HookRun =
     ## The worker's next hook (the test starts it, as the worker would after
     ## an `# accept`); returns the previous one, still running.
@@ -2973,6 +3021,12 @@ int main(int argc, char **argv) {
 
     for (linger, pidfdOnly) in [(false, false), (true, false), (false, true)]:
       if pidfdOnly and not defined(linux): continue
+      if pidfdOnly and not kernelHasPeerPidfd():
+        # Without SO_PEERPIDFD (Linux below 6.5) there is no pidfd to
+        # decide alone; the pid-based path is tested elsewhere.
+        echo "  [SKIPPED] a_peer_that_closed_before_the_accept_and_exited" &
+          "_by_its_pidfd_alone: this kernel has no SO_PEERPIDFD"
+        continue
       test "a_peer_that_closed_before_the_accept" &
           (if linger: "_and_still_runs" else: "_and_exited") &
           (if pidfdOnly: "_by_its_pidfd_alone" else: ""):
@@ -3213,9 +3267,9 @@ int main(int argc, char **argv) {
         # connection, and exits; it is reaped. The kernel can no longer name
         # it, its pid may already name another process (a child of the
         # worker, say), and its connection is still open. It must be refused
-        # without being judged by its pid ("exited while it was being
-        # identified", not "is not a child"), sent nothing, and the listener
-        # kept, so the real next hook still adopts. A reused pid cannot be
+        # without being judged by its pid ("... the connection it opened is
+        # still held ...", not "is not a child"), sent nothing, and the
+        # listener kept, so the real next hook still adopts. A reused pid cannot be
         # arranged from a test; the message shows the pid was not consulted.
         var fixture: Fixture
         defer: fixture.stop()
@@ -3243,9 +3297,9 @@ int main(int argc, char **argv) {
           if child > 0: break
           sleep(100)
         check child > 0
-        # THE CHILD, KILLED: a process this test's helper started.
-        defer:
-          if child > 0: discard kill(Pid(child), SIGKILL)
+        # THE CHILD, KILLED: with its process group (the helper's), so it
+        # is killed even if its pid was never read.
+        defer: discard kill(Pid(-forker), SIGKILL)
         var reaped = false
         for _ in 0 ..< 50:
           if kill(Pid(forker), 0) != 0 and errno == ESRCH:
@@ -3262,10 +3316,160 @@ int main(int argc, char **argv) {
         let (b, _) = fixture.writeDrv("b")
         check fixture.ask(b, willing = true) == "postpone"
         discard previous.readAvailable(500)
-        check previous.runHas("exited while it was being identified")
+        check previous.runHas("the connection it opened is still held")
         check fixture.transcriptHas("adopted 1 queued holder")
         check fixture.leaseIds("b") == @[(ids[0], "queued")]
         # Nothing reached the stranger's child.
+        check not fileExists(name & ".forked-got")
+        fixture.dropLock(aFd)
+
+  suite "the holder handoff, review round 11":
+    test "a_zombie_connector_whose_child_keeps_the_connection_is_refused":
+      # (The reviewer's case, review of 802dfc3..c7904f2.) A helper P (it
+      # never reaps) forks Q; Q connects, forks R, which keeps the
+      # connection, and exits: a zombie, its connection still open. It is
+      # refused (on Linux, its pidfd polls readable while the connection
+      # is open: "... the connection it opened is still held by another
+      # process"), nothing reaches R, and the real next hook still adopts.
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold"),
+        builderLog = fixture.root / "builder.log")
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (aFd, ids) = fixture.queueBehind(["b"])
+      discard fixture.acceptRemote()
+      sleep(300)
+      let firstPid = fixture.hook.process.processID
+      # SIGSTOP/SIGCONT to a hook this test started (see round 6).
+      discard kill(Pid(firstPid), SIGSTOP)
+      let name = fixture.testHandoffName()
+      let outPath = fixture.root / "zombie.out"
+      var parent = startProcess(getAppFilename(), args = ["zombie-parent",
+        name, outPath, "fork"], options = {})
+      var zombie = 0
+      defer:
+        if zombie > 0: discard kill(Pid(-zombie), SIGKILL)   # R, with Q's group
+        parent.kill()
+        discard parent.waitForExit(3000)
+        parent.close()
+      for _ in 0 ..< 50:
+        if fileExists(outPath):
+          let text = readFile(outPath).strip()
+          if text.len > 0:
+            zombie = parseInt(text)
+            break
+        sleep(100)
+      check zombie > 0
+      when defined(linux):
+        var state = ' '
+        for _ in 0 ..< 50:
+          try:
+            let stat = readFile("/proc" / $zombie / "stat")
+            state = stat[stat.rfind(')') + 2]
+          except CatchableError:
+            state = '?'
+          if state == 'Z': break
+          sleep(100)
+        check state == 'Z'
+      else:
+        sleep(1000)
+      discard kill(Pid(firstPid), SIGCONT)
+      sleep(500)
+      var previous = fixture.nextHook()
+      defer: endRun(previous)
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (b, _) = fixture.writeDrv("b")
+      check fixture.ask(b, willing = true) == "postpone"
+      discard previous.readAvailable(500)
+      check previous.runHas("connected to the holder handoff socket; refused")
+      when defined(linux):
+        check previous.runHas("the connection it opened is still held")
+      check fixture.transcriptHas("adopted 1 queued holder")
+      check fixture.leaseIds("b") == @[(ids[0], "queued")]
+      check not fileExists(name & ".forked-got")
+      fixture.dropLock(aFd)
+
+    for (mode, noPidfd) in [("handover", false), ("handover", true),
+                            ("child-sends", false)]:
+      if noPidfd and not defined(linux): continue
+      test "a_peer_whose_" & (if mode == "handover":
+          "connector_handed_the_connection_on" else:
+          "strangers_child_used_the_connection") & "_is_refused" &
+          (if noPidfd: "_without_a_pidfd" else: ""):
+        # handover: a child of the worker (this test starts it) connects,
+        # forks R, which keeps the connection, closes its own copy and
+        # stays running: the pid the kernel reports names a child of the
+        # worker that does NOT hold the other end of this connection, the
+        # stand-in for a pid given to another process. Refused ("does not
+        # hold the other end of this connection"), nothing reaches R, and
+        # the real next hook adopts. `_without_a_pidfd`: the same through
+        # the pid-based path (TEST-ONLY KNOB, JUSTIFIED:
+        # `RUNQUOTA_NIX_HOOK_TEST_NO_PIDFD`, the daemon's environment, acts
+        # as a kernel below 6.5 so the path runs on this host).
+        # child-sends: a stranger (not a child of the worker) connects and
+        # stays; its child sends a byte first and keeps the connection
+        # (darwin then reports the child as the peer). Refused as not a
+        # child of the worker, and the real next hook adopts.
+        var fixture: Fixture
+        defer: fixture.stop()
+        fixture.startDaemon(cpus = 2)
+        fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold") &
+          (if noPidfd: @[(TestNoPidfdEnvVar, "1")] else: @[]),
+          builderLog = fixture.root / "builder.log")
+        fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+          cores = 2, maxJobs = 4))
+        let (aFd, ids) = fixture.queueBehind(["b"])
+        discard fixture.acceptRemote()
+        sleep(300)
+        let firstPid = fixture.hook.process.processID
+        # SIGSTOP/SIGCONT to a hook this test started (see round 6).
+        discard kill(Pid(firstPid), SIGSTOP)
+        let name = fixture.testHandoffName()
+        var helper = 0
+        var direct: Process = nil
+        if mode == "handover":
+          direct = startProcess(getAppFilename(), args = [
+            "handoff-connect-fork", name, mode], options = {})
+          helper = direct.processID
+        else:
+          helper = fixture.startDetached(["handoff-connect-fork", name, mode],
+            fixture.root / "forker.out")
+        # THE HELPER AND ITS CHILD, KILLED: its process group.
+        defer:
+          discard kill(Pid(-helper), SIGKILL)
+          if direct != nil:
+            discard direct.waitForExit(3000)
+            direct.close()
+        for _ in 0 ..< 50:
+          if fileExists(name & ".forker-ready"): break
+          sleep(100)
+        check fileExists(name & ".forker-ready")
+        sleep(300)
+        discard kill(Pid(firstPid), SIGCONT)
+        sleep(500)
+        var previous = fixture.nextHook()
+        defer: endRun(previous)
+        fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+          cores = 2, maxJobs = 4))
+        let (b, _) = fixture.writeDrv("b")
+        check fixture.ask(b, willing = true) == "postpone"
+        discard previous.readAvailable(500)
+        let reason = if mode == "handover":
+                       "does not hold the other end of this connection"
+                     else: "is not a child of this hook's worker"
+        check previous.runHas(reason)
+        if not previous.runHas(reason):
+          for line in previous.transcript: checkpoint("previous | " & line)
+        if mode == "handover":
+          for _ in 0 ..< 80:
+            if fileExists(name & ".forked-checked"): break
+            sleep(100)
+          check fileExists(name & ".forked-checked")
+        check fixture.transcriptHas("adopted 1 queued holder")
+        check fixture.leaseIds("b") == @[(ids[0], "queued")]
         check not fileExists(name & ".forked-got")
         fixture.dropLock(aFd)
 
