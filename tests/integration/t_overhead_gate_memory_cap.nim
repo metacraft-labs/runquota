@@ -45,15 +45,27 @@
 ##   (`ldPreloadWarning`) the gate prints when its own environment sets it.
 ##   Mutation: ignoring the environment.
 ##
+## * THE DEFAULT PATH (`memory-cap:default`): the ON arm leaves
+##   `RUNQUOTA_MEMORY_CAP` unset (`runEnv` exports nothing for it), its
+##   probe is accepted at `mclLimits` at whatever cap the grant carries and
+##   never at `max`, an ON arm that capped in advisory mode is refused with
+##   the reason, the `run-64` actions name one command id, and the switch is
+##   a usage error on macOS. Through the real CLI and daemon, with no host
+##   file and a root of its own, the ON arm's probe shows a kill leaf.
+##   Mutations: exporting `none` for the default arm (the real probe then
+##   shows no cap), and accepting a value that is not a number as the granted cap.
+##
 ## NO MOCKS: the real CLI and daemon (`daemon_binary`), the real cgroups of
 ## a test-owned root (`cgroup_test_root`). Linux only: the cap is a cgroup.
 
 when defined(linux):
-  import std/[os, strutils, tempfiles, unittest]
+  import std/[options, os, strutils, tempfiles, unittest]
 
   import runquota_core
   import runquota_exec
   import runquota_process
+  import runquota_process/memory_cap_unit
+  import runquota_daemon/host_config
   import cgroup_test_root
   import daemon_binary
 
@@ -101,6 +113,52 @@ when defined(linux):
                   "memory-cap:limits:x"]:
         expect ValueError:
           discard memoryCapArms(bad)
+
+    test "the default path: unset in the ON arm, any granted cap, one id":
+      let arms = memoryCapArms("memory-cap:default")
+      check arms[armOff].cap == GateNoMemoryCap
+      check arms[armOff].level == mclNone
+      check arms[armOn].cap == GateDefaultMemoryCap
+      check arms[armOn].stage == ""
+      check arms[armOn].level == mclLimits
+      check armCapBytes(arms[armOn]) == 0'u64
+      check armCapBytes(arms[armOff]) == GateMemoryCapBytes
+      check capReportText(arms[armOn]) == "unset (the default path)"
+      check capReportText(arms[armOff]) == GateNoMemoryCap
+      expect ValueError:
+        discard memoryCapArms("memory-cap:default", macos = true)
+      # The ON arm exports no RUNQUOTA_MEMORY_CAP at all; the OFF arm
+      # exports `none`, whatever the gate's own environment carries.
+      let hadCap = existsEnv(MemoryCapEnvVar)
+      let priorCap = getEnv(MemoryCapEnvVar)
+      putEnv(MemoryCapEnvVar, "kill")
+      defer:
+        if hadCap: putEnv(MemoryCapEnvVar, priorCap)
+        else: delEnv(MemoryCapEnvVar)
+      let onEnv = runEnv("/s", "", "/r", memoryCap = arms[armOn])
+      let offEnv = runEnv("/s", "", "/r", memoryCap = arms[armOff])
+      for entry in onEnv:
+        check not entry.startsWith(MemoryCapEnvVar & "=")
+      check (MemoryCapEnvVar & "=" & GateNoMemoryCap) in offEnv
+      # Any numeric cap is the default path's grant; `max` is not a cap.
+      const granted = "cgroup=/u/r/group-x/cap-1-2\nmemory=1\n" &
+        "max=17179869184\noomgroup=1\n"
+      check memoryCapProbeLevel(granted, 0'u64) == mclLimits
+      check memoryCapProbeLevel(granted, GateMemoryCapBytes) == mclUnknown
+      check memoryCapProbeLevel("cgroup=/u/r/group-x/cap-1-2\nmemory=1\n" &
+        "max=max\noomgroup=1\n", 0'u64) == mclLeaf
+      check memoryCapProbeLevel("cgroup=/u/r/group-x/cap-1-2\nmemory=1\n" &
+        "max=garbled\noomgroup=1\n", 0'u64) == mclUnknown
+      # An ON arm that capped in advisory mode (a leaf without a limit) is
+      # refused, and the refusal says the default was narrowed.
+      let advisory = memoryCapConfigProblem(arms, [mclNone, mclLeaf])
+      check "unset, the default path" in advisory
+      check "advisory mode" in advisory
+      check memoryCapConfigProblem(arms, [mclNone, mclLimits]) == ""
+      # Both arms' actions name the same command id.
+      let script = run64Script("/bin/runquota", Run64DefaultStatsKey)
+      check ("--stats-key " & Run64DefaultStatsKey) in script
+      check "--stats-key" notin run64Script("/bin/runquota")
 
     test "the switch is parsed as given":
       let cfg = parseGateArgs(["--case=run-64", "--switch=memory-cap:leaf"])
@@ -263,6 +321,46 @@ when defined(linux):
         let real = probeMemoryCapLevel(cfg.cliBin, runEnv(daemon.socketPath,
           switches, root, memoryCap = arms[armOn]), scratch)
         echo "  the ON arm through the real CLI shows '" & $real.level & "'"
+
+    test "the default path through the real CLI and daemon caps in kill mode":
+      var problem = ""
+      if root.len == 0:
+        echo "SKIPPED: " & reason
+        skip()
+      elif enforcementMemoryCapSetting(problem).isSome:
+        echo "SKIPPED: " & hostConfigPath & " names a memory-cap mode"
+        skip()
+      else:
+        let scratch = createTempDir("rqgmd", "")
+        defer: removeDir(scratch)
+        var cfg = parseGateArgs(["--case=run-64",
+          "--switch=memory-cap:default"])
+        cfg.daemonBin = daemonPath()
+        cfg.cliBin = cliPath()
+        let switches = armSwitchText(cfg, armOn)
+        let daemon = gate.startDaemon(cfg, scratch, armOn, switches)
+        defer: stopDaemon(daemon)
+        let arms = memoryCapArms("memory-cap:default")
+        let onRoot = freshRoot()
+        # What a launch decides for the units above this root: kill where
+        # they are safe, advisory where not (and then the gate refuses).
+        # Asked as a launch asks, so this records the real verdict on the
+        # nearest unit's cgroup, as the probe's own launch would.
+        let unsafe = memoryCapUnitUnsafeAtLaunch(onRoot)
+        echo "  units above the root: " &
+          (if unsafe.len == 0: "safe, kill branch checked"
+           else: "unsafe (" & unsafe & "), advisory branch checked")
+        let probed = probeMemoryCapLevel(cfg.cliBin, runEnv(daemon.socketPath,
+          switches, onRoot, memoryCap = arms[armOn]), scratch,
+          armCapBytes(arms[armOn]))
+        checkpoint "probe output: " & probed.output
+        if unsafe.len == 0:
+          check probed.level == mclLimits
+          check memoryCapConfigProblem(arms, [mclNone, probed.level]) == ""
+        else:
+          check probed.level == mclLeaf
+          check "advisory mode" in memoryCapConfigProblem(arms,
+            [mclNone, probed.level])
 
     test "the test root is left empty":
       if root.len > 0:

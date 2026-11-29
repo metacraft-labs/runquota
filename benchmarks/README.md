@@ -83,6 +83,7 @@ exactly one:
 | `memory-cap:leaf` | `1G`, `controller` | `1G`, `leaf` (a leaf of its own per tree, no limits) |
 | `memory-cap:limits` | `1G`, `leaf` | `1G`, `limits` (`memory.max`, `memory.swap.max`, `memory.oom.group`, and `clone3`) |
 | `memory-cap:classify` | `1G`, `limits` | `1G`, `classify` (the reads at the end of each tree) |
+| `memory-cap:default` (Linux) | `RUNQUOTA_MEMORY_CAP=none` | variable unset: the default, narrowed per launch, through the cached systemd-unit check, at the grant's cap |
 
 The bottom arm sets `RUNQUOTA_MEMORY_CAP=none`: the cap mode off for the
 run, whatever the host file says. The cap is on by default on Linux and
@@ -92,6 +93,26 @@ never mixed into theirs. `RUNQUOTA_MEMORY_CAP=off` would not do: it lifts
 the cap but, where the mode is on, still measures the tree in a leaf of its
 own. A `reprobuild-64` run needs an engine built against a RunQuota that
 accepts `none`; an older one refuses the build.
+
+`memory-cap:default` measures what a host gets without choosing a mode:
+the ON arm leaves `RUNQUOTA_MEMORY_CAP` unset, so each launch takes the
+default, and on Linux with placement on and a given command id it reads
+the verdict cached on the systemd units above its root (one extended
+attribute; `systemctl show` when the verdict is older than ten minutes)
+before it caps in kill mode at the cap the daemon granted. Both arms'
+actions run with `--stats-key gate.run64-default`, because a derived
+command id narrows the default to advisory, which never checks the units.
+The gate refuses a host whose `/etc/runquota/runquotad.toml` names a
+`memoryCap` mode (exit 4), and refuses an ON arm that caps in advisory
+mode, which happens where the units above the root make a kill unsafe.
+Its ON rounds run as production does: under the cap learned from the
+warm-up (the factor times the actions' peak, a few MiB here), with
+admission charging the learned figure, while the OFF arm learns nothing. A
+tree killed at that cap fails its round and the run is reported unmeasured
+(exit 5). The probe and the warm-up pay the first `systemctl show`; rounds
+pay one extended-attribute read per launch, except when the cached
+verdict ages past ten minutes during the run, or on a host where neither
+the unit's cgroup nor the user's runtime directory can hold it.
 
 Before the rounds each arm runs one probe through `runquota run` that
 prints what its own cgroup carries, and the gate refuses the run (exit 4)
