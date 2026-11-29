@@ -1855,9 +1855,11 @@ when defined(posix):
       let outLog = daemon.root / "out.log"
       let bridgePidFile = daemon.root / "bridge.pid"
       let commandPidFile = daemon.root / "command.pid"
+      let commandGroupFile = daemon.root / "command.pgid"
       let inner = daemon.root / "inner.sh"
       let bridge = "exec " & quoteShell(cliPath()) & " jobserver -- sh -c " &
-        quoteShell("echo $$ > " & quoteShell(commandPidFile) & "; sleep " &
+        quoteShell("ps -o pgid= -p $$ > " & quoteShell(commandGroupFile) &
+          "; echo $$ > " & quoteShell(commandPidFile) & "; sleep " &
           readDelay & "; n=0; " &
           "until dd if=/dev/tty of=/dev/null bs=1 count=1; do " &
           "n=$((n+1)); [ $n -lt 20 ] || break; done; echo TRIES=$n; " &
@@ -1874,7 +1876,9 @@ when defined(posix):
       prerequisite bridgePid > 0, "the bridge never started"
       let commandPid = pidFromFile(commandPidFile, 30)
       prerequisite commandPid > 0, "the command never started"
-      result.sameGroup = getpgid(Pid(commandPid)) == getpgid(Pid(bridgePid))
+      # Read by the command itself, before it reads the terminal: both may
+      # be gone by the time this process could look.
+      result.sameGroup = pidFromFile(commandGroupFile) == bridgePid
       result.share = -1.0
       let until = getMonoTime() + initDuration(seconds = 20)
       while not result.done and getMonoTime() < until:
