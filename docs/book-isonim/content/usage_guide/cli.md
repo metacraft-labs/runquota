@@ -536,7 +536,12 @@ form) in a fresh private directory, removed when the command ends.
 The command gets `MAKEFLAGS` and `CARGO_MAKEFLAGS` (the inherited `MAKEFLAGS`
 words, minus any job count or jobserver, followed by
 ` -jN --jobserver-auth=fifo:PATH`), `RUNQUOTA_JOBSERVER_FIFO`,
-`RUNQUOTA_RUN_WIDTH` and `RUNQUOTA_RUN_STATS_KEY`.
+`RUNQUOTA_JOBSERVER_TREE`, `RUNQUOTA_RUN_WIDTH` and `RUNQUOTA_RUN_STATS_KEY`.
+`RUNQUOTA_JOBSERVER_TREE` lists the FIFO of every `jobserver` the command runs
+under, a nested one included; on macOS it is how `jobserver` recognises what
+the command left running once those processes have been re-parented (see
+[the variable](/reference/environment_variables)). It is exported on Linux
+too.
 
 **An explicit width overrides a jobserver** in make and ninja: `make -j8` or
 `ninja -j8` would run 8 jobs whatever the jobserver holds. For a command whose
