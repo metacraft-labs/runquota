@@ -3200,7 +3200,10 @@ when defined(posix):
           guardSleepMillis(20)
           waited += 20
         # Only to a group that still exists: once it has emptied, its id
-        # may be taken by a new group that is nobody's here to kill.
+        # may be taken by a new group that is nobody's here to kill. No test
+        # covers this check: it matters only when the group empties and a
+        # new group takes its id within the same few microseconds, which no
+        # test can bring about on demand.
         if kill(Pid(-group), 0) == 0:
           discard kill(Pid(-group), SIGKILL)
       childExit(0)
