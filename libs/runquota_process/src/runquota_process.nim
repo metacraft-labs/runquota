@@ -2346,6 +2346,11 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
         # still within what admission predicted, so failing the launch
         # would cost the work for nothing.
         discard posix.nice(cint(niceWanted))
+      # SIGPIPE AT ITS DEFAULT. The launcher's runtime ignores SIGPIPE for
+      # itself, and an ignored disposition survives the exec: a command
+      # whose reader went away would then get EPIPE and complain ("Broken
+      # pipe") instead of ending quietly, as it does without a launcher.
+      signal(SIGPIPE, SIG_DFL)
       if spec.cwd.len > 0 and chdir(cstring(spec.cwd)) != 0:
         childExit(126)
       if spec.stdio == captureStdio:
@@ -3000,7 +3005,14 @@ when defined(posix):
       pid*: Pid
       lifeline: cint ## the write end this process holds; -1 when none
       witness: cint  ## the read end of the guard's reports; -1 when none
-      seen: array[64, int] ## reports read and not yet taken, per signal
+      reported: array[64, bool]    ## a report of the signal is held
+      reportedAt: array[64, MonoTime] ## when it was read
+
+  when defined(linux):
+    proc prctlSubreaper(option: cint; arg: culong): cint {.
+      importc: "prctl", header: "<sys/prctl.h>", varargs.}
+    const PrSetChildSubreaper = cint(36)
+      ## `PR_SET_CHILD_SUBREAPER` (<linux/prctl.h>).
 
   var guardWitnessFd: cint = -1
     ## In the guard process only: where it reports a signal the group
@@ -3026,6 +3038,14 @@ when defined(posix):
       tv_nsec: (millis mod 1000) * 1_000_000)
     var remaining: Timespec
     discard nanosleep(request, remaining)
+
+  proc noGroupGuard*(): GroupGuard =
+    ## A guard that was never started: no process, no pipes.
+    GroupGuard(pid: 0, lifeline: -1, witness: -1)
+
+  proc witnessing*(guard: GroupGuard): bool =
+    ## Whether the guard runs and reports what its group receives.
+    guard.witness >= 0
 
   proc startGroupGuard*(group: int; graceMillis: int): GroupGuard =
     ## Starts a guard for process group `group`: a forked helper, a MEMBER
@@ -3068,8 +3088,7 @@ when defined(posix):
     ## calls (this process may be multi-threaded; see the descriptor
     ## hygiene notes above). Failing to start one is not fatal: the command
     ## runs as it did before guards existed. Returns a guard with pid 0 then.
-    result.lifeline = -1
-    result.witness = -1
+    result = noGroupGuard()
     if group <= 0:
       return
     var fds = [cint(-1), cint(-1)]
@@ -3080,9 +3099,13 @@ when defined(posix):
       discard posix.close(fds[0])
       discard posix.close(fds[1])
       return
+    # Blocked across the fork: the witnessed signals until the guard's
+    # handlers are in place, and the ones it ignores until it ignores them.
     var blocked, launcherMask: Sigset
     discard sigemptyset(blocked)
     for sig in witnessedSignals():
+      discard sigaddset(blocked, sig)
+    for sig in [SIGHUP, SIGTERM, SIGPIPE]:
       discard sigaddset(blocked, sig)
     discard pthread_sigmask(SIG_BLOCK, blocked, launcherMask)
     let pid = fork()
@@ -3148,38 +3171,133 @@ when defined(posix):
     result.lifeline = fds[1]
     result.witness = reports[0]
 
-  proc awaitWitness(guard: var GroupGuard; sig: cint; waitMillis: int) =
-    ## Reads the guard's reports until one of `sig` is in or `waitMillis`
-    ## has passed: a signal sent to a group reaches its members at once,
-    ## but the guard's report may be read before the guard has run.
-    if guard.witness < 0 or sig < 0 or sig >= cint(guard.seen.len):
-      return
-    let deadline = getMonoTime() + initDuration(milliseconds = waitMillis)
+  proc drainWitness*(guard: var GroupGuard): bool =
+    ## Reads every report the guard has sent and stamps each with the time
+    ## it was read. Answers false once the guard's end is closed (it is
+    ## gone), and then stops reading. A caller drains on every turn of its
+    ## wait, so a stamp is within one turn of when the signal came.
+    if guard.witness < 0:
+      return false
+    result = true
     while true:
       var marks: array[16, char]
       let got = posix.read(guard.witness, addr marks[0], marks.len)
-      for i in 0 ..< max(0, got):
-        inc guard.seen[ord(marks[i]) and 0x3f]
-      if guard.seen[sig] > 0 or getMonoTime() >= deadline:
-        break
+      if got == 0:
+        # The guard is gone: nothing more will come, and polling a closed
+        # pipe would answer at once, forever.
+        discard posix.close(guard.witness)
+        guard.witness = -1
+        return false
+      if got < 0:
+        return
+      let now = getMonoTime()
+      for i in 0 ..< got:
+        let sig = ord(marks[i]) and 0x3f
+        guard.reported[sig] = true
+        guard.reportedAt[sig] = now
+
+  proc reportedSince*(guard: var GroupGuard; sig: cint; since: MonoTime;
+                      waitMillis = 0): bool =
+    ## Whether the guarded group as a whole received `sig` (one of the
+    ## terminal's signals) at `since` or later, by the guard's report.
+    ## A report not in yet is waited for up to `waitMillis`: a signal sent
+    ## to a group reaches its members at once, but the guard may run after
+    ## the caller saw what the signal did. An older report says nothing
+    ## about this signal: the command may have ignored that one.
+    if sig < 0 or sig >= cint(guard.reported.len):
+      return false
+    let deadline = getMonoTime() + initDuration(milliseconds = waitMillis)
+    while true:
+      let open = guard.drainWitness()
+      if guard.reported[sig] and guard.reportedAt[sig] >= since:
+        return true
+      if not open or getMonoTime() >= deadline:
+        return false
       var pfd = TPollfd(fd: guard.witness, events: POLLIN)
       discard poll(addr pfd, 1, 10)
 
-  proc groupReceived*(guard: var GroupGuard; sig: cint;
-                      waitMillis = 0): bool =
-    ## Whether the guarded group as a whole received `sig` (one of the
-    ## terminal's signals) since the guard started, as its witness reported
-    ## it, waiting up to `waitMillis` for the report.
-    guard.awaitWitness(sig, waitMillis)
-    sig >= 0 and sig < cint(guard.seen.len) and guard.seen[sig] > 0
+  proc forgetReports*(guard: var GroupGuard; signals: openArray[cint]) =
+    ## Drops what the guard has reported of `signals`, after reading what
+    ## it has sent: a report answered once (a stop followed) must not pair
+    ## with a later signal.
+    discard guard.drainWitness()
+    for sig in signals:
+      if sig >= 0 and sig < cint(guard.reported.len):
+        guard.reported[sig] = false
 
-  proc takeGroupSignal*(guard: var GroupGuard; sig: cint;
-                        waitMillis = 0): bool =
-    ## As `groupReceived`, but consumes one report: for a signal that can
-    ## come again (a stop), each occurrence is answered once.
-    result = guard.groupReceived(sig, waitMillis)
-    if result:
-      dec guard.seen[sig]
+  proc becomeSubreaper*(): bool =
+    ## Linux: makes this process the reaper of its orphaned descendants
+    ## (`PR_SET_CHILD_SUBREAPER`), so what a command it started leaves
+    ## behind stays below it and can be found (`endDescendants`). False
+    ## elsewhere, and when the kernel refuses.
+    ## https://man7.org/linux/man-pages/man2/PR_SET_CHILD_SUBREAPER.2const.html
+    when defined(linux):
+      prctlSubreaper(PrSetChildSubreaper, culong(1)) == 0
+    else:
+      false
+
+  proc descendantPids(): seq[int] =
+    let me = uint64(getpid())
+    when defined(linux):
+      for pid in linuxDescendantPids(me):
+        result.add int(pid)
+    elif defined(macosx):
+      for member in macosTreeMembers(me):
+        if uint64(member.pid) != me:
+          result.add int(member.pid)
+
+  proc livingDescendants(): seq[int] =
+    ## This process's descendants that still run. Children of its own that
+    ## have exited are reaped on the way (a subreaper inherits orphans and
+    ## must reap them); another process's zombie is its parent's to reap.
+    for pid in descendantPids():
+      var status: cint
+      if waitpid(Pid(pid), status, WNOHANG) == Pid(pid):
+        continue
+      when defined(linux):
+        try:
+          let stat = readFile("/proc/" & $pid & "/stat")
+          if stat[stat.rfind(')') + 2] == 'Z':
+            continue
+        except IOError, OSError:
+          continue
+      if kill(Pid(pid), 0) == 0:
+        result.add pid
+
+  proc endDescendants*(graceMillis: int): bool =
+    ## Ends every process still descended from this one: SIGTERM (with
+    ## SIGCONT, so a stopped one acts on it), then SIGKILL after
+    ## `graceMillis`. Answers whether anything was left. For a launcher
+    ## whose command shares its process group, where the group cannot be
+    ## ended because it is the caller's. On Linux, with `becomeSubreaper`,
+    ## that is everything the command left, however it was orphaned; on
+    ## macOS only what is still found below this process -- a process whose
+    ## parent exited has been re-parented to launchd and is out of reach.
+    var pending = livingDescendants()
+    if pending.len == 0:
+      return false
+    result = true
+    for pid in pending:
+      discard kill(Pid(pid), SIGTERM)
+      discard kill(Pid(pid), SIGCONT)
+    var waited = 0
+    while waited < graceMillis:
+      sleep(20)
+      waited += 20
+      pending = livingDescendants()
+      if pending.len == 0:
+        return
+      # Orphans of the ones just ended arrive below this process; they get
+      # the same notice.
+      for pid in pending:
+        discard kill(Pid(pid), SIGTERM)
+    var settle = 0
+    while pending.len > 0 and settle < 1000:
+      for pid in pending:
+        discard kill(Pid(pid), SIGKILL)
+      sleep(20)
+      settle += 20
+      pending = livingDescendants()
 
   proc standDown*(guard: var GroupGuard) =
     ## Retires the guard without it acting: it is killed and reaped BEFORE

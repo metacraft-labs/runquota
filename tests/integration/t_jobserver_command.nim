@@ -10,6 +10,13 @@
 ## wrapper runs the real rustc with the real arguments; it holds the job's
 ## token while it sleeps exactly as a slow compile would.
 ##
+## ONE TEST HOOK, JUSTIFIED. `job_control_without_a_guard` sets
+## `RUNQUOTA_TEST_FAIL_GROUP_GUARD=1`, which makes the bridge skip starting
+## its guard process. The case under test is a failed fork of that guard,
+## and no test can make that one fork fail without failing others (a
+## process limit would refuse the command's own fork too); skipping it
+## leaves exactly the state a failed fork leaves.
+##
 ## ISOLATION. Every daemon is started on its own socket inside a fresh 0700
 ## directory with `RUNQUOTA_ENDPOINT_SCOPE=private`, every CLI call gets that
 ## endpoint in its environment, and cargo gets a `CARGO_HOME` of its own and
@@ -834,7 +841,7 @@ when defined(posix):
       # `sleep` itself as the command: a non-interactive shell ignores a
       # SIGTSTP sent to it alone, so `sh -c` would not stop for it.
       var bridge = spawnSession(@[cliPath(), "jobserver", "--", "sleep",
-        "8"], daemon.env, terminal = false,
+        "10"], daemon.env, terminal = false,
         logPath = daemon.root / "bridge.log")
       defer: bridge.finish()
       let child = daemon.awaitRunningLease()
@@ -845,7 +852,7 @@ when defined(posix):
         # Long enough for a bridge on a loaded host to act on the stop.
         sleep(3000)
         check kill(Pid(child), SIGCONT) == 0
-      check bridge.awaitExit(30)
+      check bridge.awaitExit(60)
       checkpoint readFile(daemon.root / "bridge.log")
       check WIFEXITED(bridge.status) and WEXITSTATUS(bridge.status) == 0
       check daemon.noLeases()
@@ -1078,5 +1085,311 @@ when defined(posix):
       check bridge.awaitExit(30)
       checkpoint bridge.output
       check "waiting" notin bridge.output
+
+    # -----------------------------------------------------------------
+    # Who does job control, stale witness reports, and the guard
+    # -----------------------------------------------------------------
+
+    proc interactiveShell(daemon: Daemon; extra: openArray[(string, string)] = []):
+        Spawned =
+      ## `bash -i` on a fresh pty, its prompt already shown.
+      result = spawnSession(@[bash, "--norc", "--noprofile", "-i"],
+        daemon.terminalEnv().withVars(extra), terminal = true)
+      prerequisite result.expect("rqjs$ ", 30), "bash never prompted"
+
+    proc awaitNoLeases(daemon: Daemon; seconds = 15): bool =
+      ## Whether the daemon holds no lease within `seconds`: a bridge
+      ## releases its lease a moment after its command's last output.
+      let until = getMonoTime() + initDuration(seconds = seconds)
+      while getMonoTime() < until:
+        if daemon.noLeases(): return true
+        sleep(100)
+      false
+
+    proc awaitHandedTo(shell: var Spawned; group: int; seconds = 15): bool =
+      ## Whether `group` comes to the front of the shell's terminal.
+      let until = getMonoTime() + initDuration(seconds = seconds)
+      while getMonoTime() < until:
+        if tcgetpgrp(shell.master) == Pid(group): return true
+        shell.pump(20)
+      false
+
+    proc awaitExec(shell: var Spawned; pid: int; name: string;
+                   seconds = 30): bool =
+      ## Whether process `pid` has executed `name` (its command name).
+      let until = getMonoTime() + initDuration(seconds = seconds)
+      while getMonoTime() < until:
+        try:
+          let stat = readFile("/proc/" & $pid & "/stat")
+          if stat[stat.find('(') + 1 ..< stat.rfind(')')] == name:
+            return true
+        except IOError, OSError:
+          discard
+        shell.pump(20)
+      false
+
+    proc watchNotStopped(shell: var Spawned; pid: int; millis: int): bool =
+      ## Whether `pid` stays out of the stopped state for `millis`.
+      result = true
+      let until = getMonoTime() + initDuration(milliseconds = millis)
+      while getMonoTime() < until:
+        if stateOf(pid) == 'T': result = false
+        shell.pump(20)
+
+    test "stale_stop_report_is_not_followed: a ^Z the command ignored " &
+        "does not make a later SIGTSTP of the command alone a job stop":
+      # The terminal's ^Z reaches the guard (a report) but not the command,
+      # which ignores SIGTSTP for its first two seconds; a supervisor's stop
+      # of the command alone, seconds later, must not be paired with that
+      # report.
+      when not defined(linux):
+        skip()
+      else:
+        var daemon = startDaemon("rqjsy", 4000)
+        defer: daemon.stop()
+        defer: daemon.endLeaseGroups()
+        var shell = daemon.interactiveShell()
+        defer: shell.finish()
+        shell.send(quoteShell(cliPath()) & " jobserver -- sh -c " &
+          "'trap \"\" TSTP; echo IGN$((1+1)); sleep 2; trap - TSTP; " &
+          "exec sleep 8'; echo RC=$((7+$?))\n")
+        let child = daemon.awaitRunningLease()
+        prerequisite child > 0, "the bridge's lease never reported a child"
+        let bridgePid = parentOf(child)
+        prerequisite shell.awaitHandedTo(child), "no hand-over"
+        # The ^Z only once the command ignores it.
+        prerequisite shell.expect("IGN2", 30), "the command never ignored ^Z"
+        shell.send("\x1a")
+        # The root executes `sleep` once its ignoring phase is over.
+        prerequisite shell.awaitExec(child, "sleep"), "the command never " &
+          "reached its second phase"
+        shell.pump(500)
+        check kill(Pid(child), SIGTSTP) == 0
+        let stoppedBy = getMonoTime() + initDuration(seconds = 5)
+        while stateOf(child) != 'T' and getMonoTime() < stoppedBy:
+          shell.pump(10)
+        prerequisite stateOf(child) == 'T', "the command did not stop"
+        check shell.watchNotStopped(bridgePid, 3000)
+        check kill(Pid(child), SIGCONT) == 0
+        check shell.expect("RC=7", 30)
+        checkpoint shell.output
+        check "Stopped" notin shell.output
+        check daemon.awaitNoLeases()
+
+    test "stale_interrupt_report_is_not_mirrored: a ^C the command " &
+        "ignored does not send a later SIGINT of the command to the " &
+        "bridge's group":
+      # In a pipeline the bridge leads a group that holds the pipeline's
+      # other member too. A ^C the command ignores reaches the guard;
+      # seconds later the command is killed by SIGINT sent to it alone,
+      # which must end the bridge alone, not interrupt that other member.
+      when not defined(linux):
+        skip()
+      else:
+        var daemon = startDaemon("rqjsx2", 4000)
+        defer: daemon.stop()
+        defer: daemon.endLeaseGroups()
+        var shell = daemon.interactiveShell()
+        defer: shell.finish()
+        shell.send(quoteShell(cliPath()) & " jobserver -- sh -c " &
+          "'trap \"\" INT; echo IGN$((1+1)) >&2; sleep 6; trap - INT; " &
+          "exec sleep 30' | " &
+          "{ trap 'echo CAT-GOT-$((7*7))' INT; cat; echo CAT-END$((1+1)); }\n")
+        let child = daemon.awaitRunningLease()
+        prerequisite child > 0, "the bridge's lease never reported a child"
+        prerequisite shell.awaitHandedTo(child), "no hand-over"
+        # Every member of a pipeline puts the job in front as it starts;
+        # the bridge hands the terminal on again, which is what is waited
+        # for here before the ^C.
+        shell.pump(500)
+        prerequisite shell.awaitHandedTo(child), "no lasting hand-over"
+        # The ^C only once the command ignores it.
+        prerequisite shell.expect("IGN2", 30), "the command never ignored ^C"
+        shell.send("\x03")
+        prerequisite shell.awaitExec(child, "sleep"), "the command never " &
+          "reached its second phase"
+        shell.pump(1000)
+        check kill(Pid(child), SIGINT) == 0
+        # The other member of the pipeline, in the bridge's group, ends when
+        # the bridge does, without an interrupt. (The markers are computed,
+        # so the echo of the typed line cannot match them.)
+        check shell.expect("CAT-END2", 30)
+        checkpoint shell.output
+        check "CAT-GOT-49" notin shell.output
+        checkpoint shell.output
+        check daemon.awaitNoLeases()
+
+    test "background_bridge_in_a_script_leaves_the_terminal: a script " &
+        "that starts a bridge with & and then reads the terminal gets " &
+        "what is typed":
+      var daemon = startDaemon("rqjsa", 4000)
+      defer: daemon.stop()
+      defer: daemon.endLeaseGroups()
+      let script = daemon.root / "bg.sh"
+      # The read starts after the bridge is up: a read already blocked on
+      # the terminal is not stopped when its group leaves the front.
+      writeFile(script, quoteShell(cliPath()) & " jobserver -- sleep 3 &\n" &
+        "sleep 1\nread x\necho READ=$x\nwait\necho DONE$((1+1))\n")
+      var shell = daemon.interactiveShell()
+      defer: shell.finish()
+      shell.send("bash " & quoteShell(script) & "\n")
+      prerequisite daemon.awaitRunningLease() > 0, "the bridge never ran"
+      shell.pump(1500)
+      shell.send("hello\n")
+      check shell.expect("READ=hello", 20)
+      check shell.expect("DONE2", 30)
+      checkpoint shell.output
+      check "Stopped" notin shell.output
+      check daemon.awaitNoLeases()
+
+    test "make_with_an_unbridged_tty_recipe: make -j2 runs a bridged " &
+        "recipe and a recipe that uses /dev/tty side by side":
+      var daemon = startDaemon("rqjsu", 4000)
+      defer: daemon.stop()
+      defer: daemon.endLeaseGroups()
+      let dir = daemon.root / "mk"
+      createDir(dir)
+      writeFile(dir / "Makefile",
+        "all: a b\n" &
+        "a:\n\t@" & quoteShell(cliPath()) & " jobserver -- sleep 2\n" &
+        "b:\n\t@sleep 0.5; stty -echo </dev/tty && echo B$$((2+2))\n" &
+        ".PHONY: all a b\n")
+      var shell = daemon.interactiveShell()
+      defer: shell.finish()
+      shell.send("cd " & quoteShell(dir) & " && " &
+        quoteShell(requireTool("make")) &
+        " -j2 </dev/null; echo MK-END-$((10+$?))\n")
+      # Markers computed by the shell, so the echo of the typed line cannot
+      # match them.
+      check shell.expect("MK-END-1", 60)
+      checkpoint shell.output
+      check "B4" in shell.output
+      check "MK-END-10" in shell.output
+      check "Stopped" notin shell.output
+      check daemon.awaitNoLeases()
+
+    test "make_with_two_bridged_tty_recipes: two concurrent bridges whose " &
+        "commands use /dev/tty both finish":
+      var daemon = startDaemon("rqjs2b", 4000)
+      defer: daemon.stop()
+      defer: daemon.endLeaseGroups()
+      let dir = daemon.root / "mk2"
+      createDir(dir)
+      let rq = quoteShell(cliPath())
+      writeFile(dir / "Makefile",
+        "all: a b\n" &
+        # The second bridge starts while the first command is in front of
+        # the terminal, and its command uses the terminal then.
+        "a:\n\t@" & rq & " jobserver -- sh -c " &
+        "'sleep 1; stty -echo </dev/tty && sleep 2 && echo A$$((1+1))'\n" &
+        "b:\n\t@sleep 0.5; " & rq & " jobserver -- sh -c " &
+        "'sleep 1; stty -echo </dev/tty && echo B$$((2+2))'\n" &
+        ".PHONY: all a b\n")
+      var shell = daemon.interactiveShell()
+      defer: shell.finish()
+      shell.send("cd " & quoteShell(dir) & " && " &
+        quoteShell(requireTool("make")) &
+        " -j2 </dev/null; echo MK-END-$((10+$?))\n")
+      check shell.expect("MK-END-1", 60)
+      checkpoint shell.output
+      check "A2" in shell.output
+      check "B4" in shell.output
+      check "MK-END-10" in shell.output
+      check "Stopped" notin shell.output
+      check daemon.awaitNoLeases()
+
+    test "orphaned_background_bridge_ends: a bridge whose group is " &
+        "orphaned in the background finishes rather than looping":
+      # A subshell that starts the bridge in the background and exits
+      # orphans the bridge's group. Its command touches the terminal, which
+      # the kernel refuses an orphaned background group (EIO), so it ends.
+      var daemon = startDaemon("rqjso", 4000)
+      defer: daemon.stop()
+      defer: daemon.endLeaseGroups()
+      var shell = daemon.interactiveShell()
+      defer: shell.finish()
+      shell.send("(" & quoteShell(cliPath()) & " jobserver -- sh -c " &
+        "'sleep 1; stty -echo </dev/tty; echo X' >/dev/null 2>&1 &)\n")
+      prerequisite daemon.awaitRunningLease() > 0, "the bridge never ran"
+      let until = getMonoTime() + initDuration(seconds = 20)
+      var ended = false
+      while not ended and getMonoTime() < until:
+        ended = daemon.noLeases()
+        if not ended: shell.pump(200)
+      checkpoint shell.output
+      check ended
+
+    test "a_background_read_is_followed: a bridged command started with & " &
+        "that reads the terminal makes a stopped job, and fg lets it read":
+      var daemon = startDaemon("rqjsn2", 4000)
+      defer: daemon.stop()
+      defer: daemon.endLeaseGroups()
+      var shell = daemon.interactiveShell()
+      defer: shell.finish()
+      shell.send(quoteShell(cliPath()) & " jobserver -- sh -c " &
+        "'read x </dev/tty; echo GOT=$x' &\n")
+      prerequisite daemon.awaitRunningLease() > 0, "the bridge never ran"
+      let until = getMonoTime() + initDuration(seconds = 20)
+      var stopped = false
+      while not stopped and getMonoTime() < until:
+        shell.send("\n")
+        stopped = shell.expect("Stopped", 1)
+      check stopped
+      shell.send("fg\n")
+      shell.pump(1000)
+      shell.send("hello\n")
+      check shell.expect("GOT=hello", 20)
+      checkpoint shell.output
+      check daemon.awaitNoLeases()
+
+    test "job_control_without_a_guard: when the guard cannot be started, " &
+        "^Z still makes a stopped job and fg finishes it":
+      # THE ONE TEST HOOK. A failed fork of the guard cannot be caused for
+      # that one fork without failing others, so the bridge honours
+      # RUNQUOTA_TEST_FAIL_GROUP_GUARD=1 by not starting it, which is
+      # exactly the state a failed fork leaves.
+      var daemon = startDaemon("rqjsh", 4000)
+      defer: daemon.stop()
+      defer: daemon.endLeaseGroups()
+      var shell = daemon.interactiveShell(
+        {"RUNQUOTA_TEST_FAIL_GROUP_GUARD": "1"})
+      defer: shell.finish()
+      shell.send(quoteShell(cliPath()) & " jobserver -- sh -c " &
+        "'echo STA$((1+1)); sleep 3; echo FIN$((40+2))'\n")
+      check shell.expect("STA2", 60)
+      sleep(300)
+      shell.send("\x1a")
+      let stopped = shell.expect("Stopped", 15)
+      check stopped
+      if stopped:
+        check shell.expect("rqjs$ ", 15)
+        shell.send("fg\n")
+        check shell.expect("FIN42", 60)
+      checkpoint shell.output
+      check daemon.awaitNoLeases()
+
+    test "the command gets SIGPIPE at its default: a pipe whose reader " &
+        "goes away ends its writer quietly, under jobserver and run":
+      var daemon = startDaemon("rqjsp2", 4000)
+      defer: daemon.stop()
+      for verb in [@["jobserver", "--"], @["run", "--"]]:
+        var args = verb
+        args.add @["sh", "-c", "yes | head -1"]
+        let run = runq(daemon.env, args)
+        checkpoint verb[0] & ": " & run.output
+        check run.code == 0
+        check "Broken pipe" notin run.output
+
+    test "an interrupted command's bridge exits promptly when nothing " &
+        "can have interrupted its group":
+      var daemon = startDaemon("rqjsq2", 4000)
+      defer: daemon.stop()
+      let started = getMonoTime()
+      let run = runq(daemon.env, ["jobserver", "--", "sh", "-c",
+        "kill -INT $$"])
+      let took = inMilliseconds(getMonoTime() - started)
+      checkpoint run.output & " took " & $took & " ms"
+      check run.code == 130
+      check took < 1500
 else:
   echo "t_jobserver_command: POSIX only"

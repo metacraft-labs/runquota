@@ -230,6 +230,28 @@ when defined(linux):
       result.cumulativeMicros += row.cumulativeCpuTimeMicros
       readChildProcessIds(root, row, queue)
 
+  proc linuxDescendantPids*(rootProcessId: uint64): seq[uint64] =
+    ## Every process under ``rootProcessId`` (not the root itself), found
+    ## breadth first through each task's ``children`` file, zombies
+    ## included. Always the real `/proc`: the answer names processes to
+    ## signal, so no injected procfs root (`procRootFor`) may steer it.
+    let root = "/proc"
+    var queue = @[rootProcessId]
+    var seen = initHashSet[uint64]()
+    var index = 0
+    while index < queue.len:
+      let pid = queue[index]
+      inc index
+      if pid in seen:
+        continue
+      seen.incl(pid)
+      var row: LinuxProcessRow
+      if not readProcessRow(root, pid, row):
+        continue
+      if pid != rootProcessId:
+        result.add pid
+      readChildProcessIds(root, row, queue)
+
   # THE MEMORY-HEAVY GRANT'S ONE SAMPLE (reprobuild-pm
   # `spec/Build-Engine-And-Scheduler.md` § "Memory pressure feedback", the
   # 2026-11-28 amendment). It is taken once per admission decision that
@@ -430,3 +452,6 @@ else:
 
   proc currentMemoryAvailable*(root: string): uint64 = 0'u64
   proc totalMemory*(root: string): uint64 = 0'u64
+
+  proc linuxDescendantPids*(rootProcessId: uint64): seq[uint64] =
+    discard rootProcessId

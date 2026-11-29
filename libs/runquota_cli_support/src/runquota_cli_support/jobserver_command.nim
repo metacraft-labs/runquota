@@ -57,29 +57,44 @@
 ## signalled; while a narrowing is owed the bridge waits on the FIFO, so it
 ## is a reader of each returned token like the tool's own.
 ##
-## JOB CONTROL. The command runs in a process group of its own, with the
-## terminal handed to it, so the bridge stands between a job-control shell
-## and the command the way a shell stands between its own parent and a job:
-## when the command's group stops (^Z, or a read from the terminal in the
-## background) the bridge takes the terminal back and stops itself with the
-## same signal, so the shell sees a stopped job and gets its prompt back; when
-## the bridge is continued (`fg`, `bg`) it hands the terminal back if it is
-## in front, and continues the command's group. The lease stays held while
-## the job is stopped: the job still exists.
+## WHO DOES JOB CONTROL (`leadsItsGroup`). A bridge that leads its own
+## process group -- a job-control shell made it a job, or a supervisor
+## started it in a session or group of its own -- gives its command a group
+## of its own and stands between the shell and the command the way a shell
+## stands between its own parent and a job: when its group is in front of
+## the session's controlling terminal it hands the terminal to the command's
+## group; when that group stops by a signal the terminal sent it (^Z, or a
+## read from the terminal in the background) the bridge takes the terminal
+## back and stops itself with the same signal, so the shell sees a stopped
+## job; when the bridge is continued (`fg`, `bg`) it hands the terminal back
+## if it is in front, and continues the command's group. The lease stays
+## held while the job is stopped: the job still exists. A bridge that does
+## not lead its group -- inside a script, a make -- leaves its command in
+## that group, the caller's, where ^Z, ^C, a background read and a group
+## kill reach the command and the bridge together, exactly as without it.
 ##
 ## A KILLED BRIDGE. Supervisors (`timeout(1)`, IDE build runners, test
-## harnesses) end work by killing the process group they started, which holds
-## the bridge but not its command. A guard process (`startGroupGuard`) ends
-## the command's group when the bridge dies without having ended it itself.
+## harnesses) end work by killing the process group they started. When the
+## command has a group of its own that kill does not reach it, so a guard
+## process (`startGroupGuard`) ends the command's group when the bridge dies
+## without having ended it itself.
+##
+## LEFTOVERS. What the command leaves running when it exits is ended
+## (SIGTERM, then SIGKILL after two seconds): its whole group when it has
+## one; otherwise, since that group is the caller's, its remaining
+## descendants by pid -- on Linux all of them, the bridge being their
+## reaper (`becomeSubreaper`); on macOS those still found below the bridge,
+## so a process whose parent has already exited escapes there.
 ##
 ## EXIT STATUS: as `runquota run` -- the command's status, 128 + N for a
 ## command killed by signal N, 2 for bad arguments, 1 when no lease could be
 ## had, 127 when the command could not be started. A command that died by
 ## SIGINT, SIGTERM, SIGHUP or SIGQUIT is mirrored by the bridge dying by the
-## same signal once the lease is released -- an interrupt from the keyboard
-## by sending it to the bridge's own process group, where the terminal would
-## have sent it -- so a calling shell script stops as it would have for the
-## command itself (http://www.cons.org/cracauer/sigint.html). With no daemon
+## same signal once the lease is released -- for a group leader whose
+## command held the terminal, an interrupt the terminal sent by sending it
+## to the bridge's own process group, where the terminal would have sent it
+## -- so a calling shell script stops as it would have for the command
+## itself (http://www.cons.org/cracauer/sigint.html). With no daemon
 ## answering the command runs unchanged, with no jobserver.
 ##
 ## A QUEUED REQUEST. When standard error is a terminal (a console on
@@ -123,6 +138,9 @@ const
     ## The Windows sibling of `JobserverFifoEnvVar`: the bridge's semaphore
     ## name. A nested `runquota jobserver` that finds it, and finds `MAKEFLAGS`
     ## still naming it, joins this jobserver instead of taking its own lease.
+  GuardFailureTestVar = "RUNQUOTA_TEST_FAIL_GROUP_GUARD"
+    ## Test-only: "1" makes the bridge skip its guard process, the state a
+    ## failed fork of it leaves (no test can fail that one fork alone).
   DefaultMemoryPerSlot* = 512'u64 * 1024'u64 * 1024'u64
     ## What a host lease reserves per granted slot when `--mem` is not
     ## given. A nominal figure: the bridge cannot know the tool's footprint,
@@ -143,6 +161,14 @@ const
   QueueNoticeMillis* = 1000
     ## How long a request queues before a bridge on a terminal says it is
     ## waiting. Shorter waits are a normal admission and say nothing.
+  StopFreshnessMillis = 1000
+    ## How recent the guard's report of a stop signal must be, when the
+    ## command is seen stopped, for the stop to count as the terminal's.
+    ## A stop by the default action follows its signal at once.
+  InterruptFreshnessMillis = 5000
+    ## The same for an interrupt, counted back from when the command is
+    ## seen dead: a command may clean up for a while before it dies by the
+    ## interrupt it received (make waiting for its recipes).
   WitnessWaitMillis = 2000
     ## How long the bridge waits at most for the guard's report of an
     ## interrupt to the command's whole group once the command died by it,
@@ -585,9 +611,15 @@ proc slotsForTarget*(targetMilli: uint32): int =
 # ---------------------------------------------------------------------------
 
 when defined(posix):
-  var forwardGroup: cint = 0
-    ## The process group of the command THIS process started, or 0. Plain
-    ## integer because a signal handler may touch nothing else.
+  var forwardTarget: cint = 0
+    ## Where a forwarded signal goes: minus the command's process group when
+    ## the command has a group of its own, the command's pid when it shares
+    ## the bridge's group, 0 when there is no command. Plain integer because
+    ## a signal handler may touch nothing else.
+  var forwardKeyboard: bool = true
+    ## Whether SIGINT and SIGQUIT are forwarded too. Not when the command
+    ## shares the bridge's group: the terminal sent them to both, and tools
+    ## read a second interrupt as "abort now".
   var receivedSignals: cint = 0
     ## A bit (1 shl N) for each signal N the bridge itself received and
     ## forwarded. Written by the handler only.
@@ -596,14 +628,14 @@ when defined(posix):
     ## What the forwarded signals were set to when the bridge started.
   let forwardedSignals = [SIGTERM, SIGHUP, SIGINT, SIGQUIT]
 
-  proc forwardToGroup(signal: cint) {.noconv.} =
-    ## The command runs in its own group, so a signal sent to the bridge --
-    ## by `kill`, or by a terminal that still has the bridge in front --
-    ## would otherwise not reach it, and the bridge would then release the
-    ## lease with the command still running.
+  proc forwardSignal(signal: cint) {.noconv.} =
+    ## A signal sent to the bridge alone would otherwise not reach the
+    ## command, and the bridge would release the lease with the command
+    ## still running. Recorded either way, for `mirroredDeath`.
     receivedSignals = receivedSignals or (cint(1) shl signal)
-    if forwardGroup > 0:
-      discard kill(Pid(-forwardGroup), signal)
+    if forwardTarget != 0 and
+        (forwardKeyboard or (signal != SIGINT and signal != SIGQUIT)):
+      discard kill(Pid(forwardTarget), signal)
 
   proc swapDisposition(sig: cint; handler: proc (s: cint) {.noconv.}): proc (s: cint) {.noconv.} {.
     importc: "signal", header: "<signal.h>".}
@@ -612,23 +644,25 @@ when defined(posix):
   proc isIgnored(handler: Disposition): bool =
     cast[pointer](handler) == cast[pointer](SIG_IGN)
 
-  proc installGroupForwarding() =
-    ## Forwards each of the signals to the group, except one the bridge
-    ## inherited IGNORED: a command started in the background by a shell
-    ## without job control has SIGINT and SIGQUIT ignored, inherits that
-    ## through the exec, and must not be interrupted through the bridge
-    ## either.
+  proc installForwarding(target: cint; keyboard: bool) =
+    ## Forwards each of the signals to `target` (`forwardTarget`), except
+    ## one the bridge inherited IGNORED: a command started in the background
+    ## by a shell without job control has SIGINT and SIGQUIT ignored,
+    ## inherits that through the exec, and must not be interrupted through
+    ## the bridge either.
+    forwardTarget = target
+    forwardKeyboard = keyboard
     for i, sig in forwardedSignals:
-      inheritedDispositions[i] = swapDisposition(sig, forwardToGroup)
+      inheritedDispositions[i] = swapDisposition(sig, forwardSignal)
       if inheritedDispositions[i].isIgnored:
         discard swapDisposition(sig, SIG_IGN)
 
-  proc removeGroupForwarding() =
+  proc removeForwarding() =
     ## Once the group is gone there is nothing to forward to, and a handler
     ## left in place would make the bridge itself deaf to SIGINT, SIGTERM,
     ## SIGHUP and SIGQUIT while it finishes and releases the lease. Each
     ## signal gets back the disposition the bridge inherited.
-    forwardGroup = 0
+    forwardTarget = 0
     for i, sig in forwardedSignals:
       discard swapDisposition(sig, inheritedDispositions[i])
 
@@ -697,59 +731,56 @@ when defined(posix):
     discard sigprocmask(SIG_UNBLOCK, mask, previous)
     discard kill(if death.toGroup: Pid(0) else: getpid(), sig)
 
-  var terminalFd: cint = -1
-    ## The session's controlling terminal (`/dev/tty`) while the command
-    ## runs, or -1 when the session has none.
+  proc leadsItsGroup*(): bool =
+    ## Whether the bridge leads its own process group: a job-control shell
+    ## made it a job, or a supervisor started it in a session or group of
+    ## its own. Only then does it give its command a group of its own and
+    ## do job control for it. Otherwise its group is its caller's -- a
+    ## script, a make -- whose other members may need the terminal, and the
+    ## command stays in that group, where the kernel treats it exactly as
+    ## it would without the bridge: ^Z, ^C, a background read and a group
+    ## kill reach the command and the bridge together.
+    getpgrp() == getpid()
 
-  proc openControllingTerminal() =
-    ## Opens the session's controlling terminal, whatever the standard
-    ## streams are: a tool reaches it through `/dev/tty` (a credential
-    ## prompt, `stty`) even when its stdin is a pipe, as make gives its
-    ## recipes, or /dev/null. Close-on-exec, so the command does not
-    ## inherit it; no controlling terminal is made of it.
-    terminalFd = posix.open(cstring("/dev/tty"),
-      O_RDWR or O_NOCTTY or O_CLOEXEC)
+  proc openControllingTerminal(): cint =
+    ## The session's controlling terminal (`/dev/tty`), whatever the
+    ## standard streams are, or -1 when the session has none. A tool
+    ## reaches it through `/dev/tty` (a credential prompt, `stty`) even when
+    ## its stdin is a pipe or /dev/null. Close-on-exec, so the command does
+    ## not inherit it; no controlling terminal is made of it.
+    posix.open(cstring("/dev/tty"), O_RDWR or O_NOCTTY or O_CLOEXEC)
 
-  proc closeControllingTerminal() =
-    if terminalFd >= 0:
-      discard posix.close(terminalFd)
-      terminalFd = -1
-
-  proc handTerminalTo(group: Pid): bool =
-    ## Puts `group` in the terminal's foreground, as a shell does for a job
-    ## it starts, when this process's group is in front of its session's
-    ## controlling terminal; answers whether it did. Without it a tool that
-    ## reads or reconfigures the terminal (a credential prompt, a progress
-    ## bar that sets modes, `stty`) would be stopped by SIGTTIN or SIGTTOU
-    ## in its background group. SIGTTOU is ignored around the call because a
-    ## process changing the foreground group from the background gets one.
-    if terminalFd < 0 or tcgetpgrp(terminalFd) != getpgrp():
+  proc handTerminalTo(terminal: cint; group: Pid): bool =
+    ## Puts `group` in front of `terminal`, as a shell does for a job it
+    ## starts, when the bridge's group is in front of it; answers whether
+    ## it did. Without it a tool that reads or reconfigures the terminal (a
+    ## credential prompt, a progress bar that sets modes, `stty`) would be
+    ## stopped by SIGTTIN or SIGTTOU in its background group.
+    ##
+    ## SIGTTOU IS NOT IGNORED around the change: a bridge in front makes it
+    ## without one, and a bridge moved to the background between the check
+    ## and the change is stopped by the kernel like any job, rather than
+    ## taking the terminal from whoever is in front now.
+    if terminal < 0 or tcgetpgrp(terminal) != getpgrp():
       return false
-    let previous = swapDisposition(SIGTTOU, SIG_IGN)
-    result = tcsetpgrp(terminalFd, group) == 0
-    discard swapDisposition(SIGTTOU, previous)
+    result = tcsetpgrp(terminal, group) == 0
     if result:
       # The command may have touched the terminal before it was in front
       # and been stopped for it; it is in front now.
       discard kill(Pid(-group), SIGCONT)
 
-  proc takeTerminalBack() =
-    if terminalFd < 0:
+  proc takeTerminalBack(terminal: cint; group: Pid) =
+    ## Gives the terminal back to the bridge's group, only while `group`
+    ## (the command's, which the bridge put there) is still in front: it is
+    ## the bridge's to return, and nobody else's to take. SIGTTOU is ignored
+    ## around the call because the bridge's group is then in the background.
+    if terminal < 0 or tcgetpgrp(terminal) != group:
       return
     let previous = swapDisposition(SIGTTOU, SIG_IGN)
-    discard tcsetpgrp(terminalFd, getpgrp())
+    discard tcsetpgrp(terminal, getpgrp())
     discard swapDisposition(SIGTTOU, previous)
 
-  proc doesJobControl*(): bool =
-    ## Whether the bridge does job control for its command: its session has
-    ## a controlling terminal, so the terminal (and a shell) can stop and
-    ## continue it. With none, nothing above the bridge does job control,
-    ## and a stop of the command is someone else's -- a person pausing a
-    ## build, a supervisor throttling it, a memory cap freezing the tree --
-    ## which whoever stopped it will continue.
-    terminalFd >= 0
-
-  proc followStop(child: var LaunchedProcess; group: Pid; jobControl: bool;
+  proc followStop(child: var LaunchedProcess; group: Pid; terminal: cint;
                   guard: var GroupGuard; handed: var bool) =
     ## Passes a terminal stop of the command on to whoever waits for the
     ## bridge, as a shell does for a job, and continues the command when the
@@ -758,12 +789,14 @@ when defined(posix):
     ## above it never learns of a stopped job, and nothing can be typed to
     ## recover.
     ##
-    ## ONLY TERMINAL STOPS, AND ONLY UNDER JOB CONTROL (`doesJobControl`):
-    ## SIGTSTP, SIGTTIN or SIGTTOU, sent to the command's whole group as the
-    ## terminal sends them (the guard witnessed it), while the bridge's
-    ## session has a controlling terminal. Any other stop -- SIGSTOP, any
-    ## stop sent to the command alone, any stop with no terminal -- is left
-    ## to whoever sent it: the bridge keeps waiting, its lease held,
+    ## ONLY TERMINAL STOPS, AND ONLY UNDER JOB CONTROL: SIGTSTP, SIGTTIN or
+    ## SIGTTOU, sent to the command's whole group as the terminal sends
+    ## them -- the guard reported one just before the stop
+    ## (`StopFreshnessMillis`) -- while the bridge leads its group and its
+    ## session has a controlling `terminal`. With no guard (its fork
+    ## failed) a terminal stop is followed on its signal alone. Any other
+    ## stop -- SIGSTOP, a stop sent to the command alone, a stop with no
+    ## terminal -- is left to whoever sent it: the bridge keeps waiting, its lease held,
     ## and the command finishes once that sender continues it. Stopping the
     ## bridge for such a stop would leave it stopped for good, since its
     ## sender continues the command and not the bridge, and stopping the
@@ -778,25 +811,42 @@ when defined(posix):
     ## with the terminal if the bridge is in front of it (`fg`) and without
     ## it otherwise (`bg`). The lease is held throughout: the job still
     ## exists.
+    # Every turn, so each report is stamped within a turn of its arrival.
+    discard guard.drainWitness()
+    # A TERMINAL TAKEN BACK BY THE SHELL. In a pipeline (`runquota jobserver
+    # -- cargo build | tee log`) every member the shell starts puts the
+    # job's group in front of the terminal as it starts, which can be just
+    # after the bridge handed it on; the command would then run in the
+    # background. While the bridge means to have handed it, and the
+    # terminal is back on the bridge's own group, it is handed on again.
+    if handed and terminal >= 0 and tcgetpgrp(terminal) == getpgrp():
+      discard handTerminalTo(terminal, group)
     let stopSignal = child.takeStopSignal()
-    if stopSignal == 0 or not jobControl or
-        stopSignal notin [SIGTSTP, SIGTTIN, SIGTTOU] or
-        not guard.takeGroupSignal(stopSignal, WitnessWaitMillis):
+    if stopSignal == 0 or terminal < 0 or
+        stopSignal notin [SIGTSTP, SIGTTIN, SIGTTOU]:
+      return
+    let since = getMonoTime() -
+      initDuration(milliseconds = StopFreshnessMillis)
+    if guard.witnessing and
+        not guard.reportedSince(stopSignal, since, WitnessWaitMillis):
       return
     if handed:
-      takeTerminalBack()
+      takeTerminalBack(terminal, group)
       handed = false
     discard kill(Pid(0), stopSignal)
-    handed = handTerminalTo(group)
+    handed = handTerminalTo(terminal, group)
     if not handed:
       discard kill(Pid(-group), SIGCONT)
+    # This stop is answered: whatever else the group received around it
+    # (a tool that re-sends its stop to its group, as vi does) is spent.
+    guard.forgetReports([SIGTSTP, SIGTTIN, SIGTTOU])
 
   proc superviseCommand(child: var LaunchedProcess; group: Pid;
-                        jobControl: bool; guard: var GroupGuard;
+                        terminal: cint; guard: var GroupGuard;
                         handed: var bool) =
     ## Waits for a command whose lease does not resize, following its stops.
     while not child.pollCompletion():
-      followStop(child, group, jobControl, guard, handed)
+      followStop(child, group, terminal, guard, handed)
       sleep(SupervisePollMillis)
 
   proc groupAlive(group: Pid): bool =
@@ -832,6 +882,9 @@ when defined(posix):
     stderr.flushFile()
     let argv = allocCStringArray(command)
     defer: deallocCStringArray(argv)
+    # The runtime ignores SIGPIPE for itself; the command gets its default,
+    # as `launchProcess` gives it.
+    signal(SIGPIPE, SIG_DFL)
     discard execvp(command[0].cstring, argv)
     stderr.writeLine("runquota jobserver: cannot start " & command[0] & ": " &
       $strerror(errno))
@@ -991,7 +1044,7 @@ proc acquireBridgeLease(session: var RunQuotaSession;
 when defined(posix):
   proc followLeaseWidth(child: var LaunchedProcess; lease: var RunQuotaLease;
                         fifo: var JobserverFifo; grantedSlots: int;
-                        verbose: bool; group: Pid; jobControl: bool;
+                        verbose: bool; group: Pid; terminal: cint;
                         guard: var GroupGuard; handed: var bool) =
     ## While the command runs, keep the tokens in circulation equal to the
     ## lease's target: report the width held (`LeaseResized`) every
@@ -1006,7 +1059,7 @@ when defined(posix):
     while not child.pollCompletion():
       # A stopped command returns no tokens and the width it holds stays
       # reported: the job, and its lease, still exist.
-      followStop(child, group, jobControl, guard, handed)
+      followStop(child, group, terminal, guard, handed)
       let held = fifo.served + 1
       if held < target:
         discard fifo.issueTokens(target - held)
@@ -1172,14 +1225,27 @@ proc runJobserverVerb(args: seq[string];
 
     var code = 0
     var ran = false
-    var guard: GroupGuard
+    # JOB CONTROL ONLY FOR A GROUP LEADER (`leadsItsGroup`). A leader gives
+    # its command a group of its own, hands it the terminal, follows its
+    # terminal stops and runs a guard; otherwise the command shares the
+    # bridge's group, and what is left of it is ended by pid, below this
+    # process, which on Linux becomes its orphans' reaper for that.
+    let leader = leadsItsGroup()
+    let terminal = if leader: openControllingTerminal() else: cint(-1)
+    defer:
+      if terminal >= 0: discard posix.close(terminal)
+    if not leader:
+      discard becomeSubreaper()
+    var guard = noGroupGuard()
     defer: guard.standDown()
-    openControllingTerminal()
-    defer: closeControllingTerminal()
+    var group = Pid(0)
+    var handed = false
+    var child: LaunchedProcess
+    var launched = false
     try:
       lease.markStarting()
       var spec = commandSpec(command, env = env, stdio = inheritStdio,
-        createProcessGroup = true)
+        createProcessGroup = leader)
       # The bridge's whole width is out as tokens: a sub-lease of its lease
       # would count the same slots twice (see the module header).
       spec.unsetEnv = @[ParentLeaseEnvVar]
@@ -1196,9 +1262,9 @@ proc runJobserverVerb(args: seq[string];
         launcherMemoryCapMode(), memoryCapFromEnvironment(),
         nested = parentLeaseFromEnvironment().isSome)
       spec.applyMemoryCap(memoryCap)
-      var child: LaunchedProcess
       try:
         child = launchProcess(spec)
+        launched = true
       except CatchableError as failure:
         lease.finish(outcome = launchFailed())
         lease.release()
@@ -1212,35 +1278,48 @@ proc runJobserverVerb(args: seq[string];
       let capNote = memoryCap.memoryCapNotEnforced(child.info)
       if capNote.len > 0:
         stderr.writeLine("runquota jobserver: " & capNote)
-      let group = Pid(child.processGroupId)
-      # Before anything that can block: from here a kill of the bridge
-      # ends the command's group too. (The guard is a fork of the bridge, so
-      # it shows as a second `runquota jobserver` in the command's group.)
-      guard = startGroupGuard(int(group), LeftoverGraceMillis)
-      forwardGroup = cint(group)
-      installGroupForwarding()
-      var handed = handTerminalTo(group)
-      let jobControl = doesJobControl()
+      if leader:
+        group = Pid(child.processGroupId)
+        # Before anything that can block: from here a kill of the bridge
+        # ends the command's group too. (The guard is a fork of the bridge,
+        # so it shows as a second `runquota jobserver` in the command's
+        # group.)
+        if getEnv(GuardFailureTestVar) != "1":
+          guard = startGroupGuard(int(group), LeftoverGraceMillis)
+        installForwarding(-cint(group), keyboard = true)
+        handed = handTerminalTo(terminal, group)
+      else:
+        installForwarding(cint(child.info.processId), keyboard = false)
       lease.markRunning(childProcessId = child.info.processId,
         processGroupId = child.info.processGroupId)
       if resizable:
         followLeaseWidth(child, lease, fifo, slots, options.verbose, group,
-          jobControl, guard, handed)
+          terminal, guard, handed)
       else:
-        superviseCommand(child, group, jobControl, guard, handed)
+        superviseCommand(child, group, terminal, guard, handed)
       let completion = child.waitForCompletion()
+      launched = false
       let heldTerminal = handed
       if handed:
-        takeTerminalBack()
-      # Whether the whole group was interrupted, asked only when it matters
-      # (a short wait for the witness's report), and before the guard -- a
-      # member of the group -- is retired so the leftovers can be ended.
-      let groupInterrupted = completion.signaled and
-        cint(completion.signal) in [SIGINT, SIGQUIT] and
-        guard.groupReceived(cint(completion.signal), WitnessWaitMillis)
+        takeTerminalBack(terminal, group)
+        handed = false
+      # Whether the whole group was interrupted -- asked only where it can
+      # matter: the command held the terminal, died by an interrupt, and
+      # the bridge did not receive (and forward) that interrupt itself --
+      # and before the guard, a member of the group, is retired so the
+      # leftovers can be ended.
+      let deathSignal = cint(completion.signal)
+      let groupInterrupted = heldTerminal and completion.signaled and
+        deathSignal in [SIGINT, SIGQUIT] and
+        not receivedItself(deathSignal) and
+        guard.reportedSince(deathSignal, getMonoTime() -
+          initDuration(milliseconds = InterruptFreshnessMillis),
+          WitnessWaitMillis)
       guard.standDown()
-      let leftovers = endLeftovers(group)
-      removeGroupForwarding()
+      let leftovers =
+        if leader: endLeftovers(group)
+        else: endDescendants(LeftoverGraceMillis)
+      removeForwarding()
       child.close()
       let returned = fifo.drainTokens()
       if options.verbose:
@@ -1264,7 +1343,7 @@ proc runJobserverVerb(args: seq[string];
       code = exitCodeOf(completion)
       ran = true
       death = mirroredDeath(completion, heldTerminal, groupInterrupted,
-        receivedItself(cint(completion.signal)))
+        receivedItself(deathSignal))
       lease.release()
       pressure.reportEnded(session)
       session.closeSession()
@@ -1274,6 +1353,21 @@ proc runJobserverVerb(args: seq[string];
       stderr.writeLine("runquota jobserver: " &
         describeFailure(failure.msg, client.lastDiagnostic))
       if not ran: code = 1
+      if launched:
+        # Lost while the command still runs (marking it running failed):
+        # nothing would hold its lease or end it, so the terminal comes
+        # back and the command is ended as its leftovers would be.
+        if handed:
+          takeTerminalBack(terminal, group)
+        guard.standDown()
+        if leader:
+          discard endLeftovers(group)
+        else:
+          discard kill(Pid(child.info.processId), SIGTERM)
+          discard endDescendants(LeftoverGraceMillis)
+        removeForwarding()
+        discard child.waitForCompletion()
+        child.close()
     code
   elif defined(windows):
     discard death
