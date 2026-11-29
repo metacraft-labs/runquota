@@ -23,8 +23,11 @@
 ## -- are exactly the ones a host with those accounts makes. `/etc/passwd`
 ## and `/etc/group` are bind-mounted over with the test's accounts inside the
 ## private mount namespace, so names (`ci`, `member`) resolve as on a real
-## host; nothing outside the namespace sees them. No root and no persistent
-## change on the host: the namespace ends with the test.
+## host; nothing outside the namespace sees them. The host's name-service
+## cache (nscd / nsncd), which would answer from the host's database instead
+## of those files, is hidden there by an empty tmpfs over its socket's
+## directory. No root and no persistent change on the host: the namespace
+## ends with the test.
 ##
 ## Accounts, as the scenario expects them on every platform:
 ##
@@ -176,6 +179,25 @@ proc prepareAccounts*(root: string) =
       if mountCall(source.cstring, target.cstring, nil, msBind, nil) != 0:
         raise newException(OSError, "bind-mounting " & source & " over " &
           target & ": " & $strerror(errno))
+    # THE HOST'S NAME-SERVICE CACHE MUST NOT ANSWER IN HERE. glibc asks
+    # nscd (nsncd on NixOS) over its socket before it reads /etc/group, and
+    # that daemon answers from the HOST's account database, never from the
+    # files bound above: `getgrnam("ci")` then fails in the daemon (its
+    # start is refused) and `getgrnam("rqgrp")` fails in every client (the
+    # endpoint degrades to owner-only 0700). An empty tmpfs over the
+    # socket's directory, in this private mount namespace only, makes glibc
+    # fall back to the files, as on a host without a cache. tmpfs may be
+    # mounted by a user namespace's root in a mount namespace it owns, which
+    # `enterAccountsHost` arranges; a failure is raised, not ignored.
+    var hidden: seq[string] = @[]
+    for dir in ["/run/nscd", "/var/run/nscd"]:
+      if not dirExists(dir): continue
+      let real = expandFilename(dir)   # /var/run is often a link to /run
+      if real in hidden: continue
+      if mountCall("tmpfs", real.cstring, "tmpfs", 0, nil) != 0:
+        raise newException(OSError, "hiding the name-service cache at " &
+          real & ": " & $strerror(errno))
+      hidden.add(real)
   else:
     discard root
 
