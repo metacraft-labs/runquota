@@ -211,11 +211,13 @@
 ## * A holder closes every file descriptor it inherited past standard
 ##   input, output and error before it does anything else.
 ## * The watcher, which keeps the hook's credential, takes input only from
-##   the hook (the `claim` line, bounded) and from the kernel; it writes
-##   nothing to the hook, opens nothing but the worker's `/proc` entries
-##   (Linux) and takes no lock; its only effects are lines to its own lease
-##   holder (the claim, warnings, how it decided), the end of that pipe, and
-##   killing that child.
+##   the hook (the `extend`, `claim` and `confirmed` lines, bounded) and
+##   from the kernel; it writes nothing to the hook, opens nothing but the
+##   worker's `/proc` entries (Linux) and takes no lock; its only effects
+##   are lines to its own lease holder (`extend` before the claim, the
+##   claim, `held`, warnings, how it decided), the end of that pipe, and
+##   killing that child. A lease holder honours `extend` only within
+##   `RelayExtensionMillis` past its unclaimed time (`waitForClaim`).
 ## * No file is written, and no path is created; the only files read are
 ##   `/proc` entries and the derivation (a regular file, bounded).
 ##
@@ -604,10 +606,13 @@ type
 
 type
   SecretView = object
-    ## What the signal-time wipe zeroes: one block. Immutable once
-    ## published (`publishSecret`).
+    ## What the signal-time wipe zeroes: one block, or two while the buffer
+    ## grows (the old block and the new one the bytes are being copied
+    ## into). Immutable once published (`publishSecret`).
     data: pointer
     cap: int
+    data2: pointer
+    cap2: int
 
 var secretView {.global.}: ptr SecretView
   ## The registered buffer's block for the signal-time wipe, published as
@@ -615,15 +620,18 @@ var secretView {.global.}: ptr SecretView
   ## with an acquire load, so a handler never sees a block paired with
   ## another block's size, whatever the compiler or CPU reorders.
 
-proc publishSecret(data: pointer; cap: int) =
+proc publishSecret(data: pointer; cap: int; data2: pointer = nil;
+                   cap2 = 0) =
   ## Replaces the published view. The old one is freed after the store: a
   ## signal handler runs on this thread, to completion, so none can be
   ## reading it then.
   var view: ptr SecretView = nil
-  if data != nil:
+  if data != nil or data2 != nil:
     view = cast[ptr SecretView](alloc0(sizeof(SecretView)))
     view.data = data
     view.cap = cap
+    view.data2 = data2
+    view.cap2 = cap2
   let old = atomicLoadN(addr secretView, ATOMIC_ACQUIRE)
   atomicStoreN(addr secretView, view, ATOMIC_RELEASE)
   if old != nil: dealloc(old)
@@ -643,9 +651,13 @@ proc add*(buffer: SecretBuffer; bytes: pointer; count: int) =
     var cap = max(4096, buffer.cap * 2)
     while cap < buffer.used + count: cap *= 2
     let fresh = alloc0(cap)
-    if buffer.used > 0: copyMem(fresh, buffer.data, buffer.used)
     let old = buffer.data
     let oldCap = buffer.cap
+    # While both blocks hold the bytes, the signal-time wipe zeroes both:
+    # the view names the new block before anything is copied into it.
+    if buffer.registered:
+      publishSecret(old, oldCap, fresh, cap)
+    if buffer.used > 0: copyMem(fresh, old, buffer.used)
     buffer.data = fresh
     buffer.cap = cap
     if buffer.registered:
@@ -672,11 +684,14 @@ proc contents*(buffer: SecretBuffer): string =
 proc wipe*(buffer: SecretBuffer) =
   ## Zeroes the bytes and gives the memory back.
   if buffer == nil: return
+  # Zeroed while still published, so a SIGTERM in between finds nothing
+  # left unzeroed; unpublished before the memory is given back.
+  if buffer.data != nil:
+    zeroMem(buffer.data, buffer.cap)
   if buffer.registered:
     publishSecret(nil, 0)
     buffer.registered = false
   if buffer.data != nil:
-    zeroMem(buffer.data, buffer.cap)
     buffer.release(buffer.data, buffer.cap)
   buffer.data = nil
   buffer.cap = 0
@@ -692,10 +707,15 @@ proc wipeRegisteredSecret*() =
   ## does before the hook dies (`installSecretWipe`). Only a store loop, so
   ## it is safe in a signal handler.
   let view = atomicLoadN(addr secretView, ATOMIC_ACQUIRE)
-  if view != nil and view.data != nil:
-    let data = cast[ptr UncheckedArray[uint8]](view.data)
-    for i in 0 ..< view.cap:
-      data[i] = 0
+  if view != nil:
+    if view.data != nil:
+      let data = cast[ptr UncheckedArray[uint8]](view.data)
+      for i in 0 ..< view.cap:
+        data[i] = 0
+    if view.data2 != nil:
+      let data = cast[ptr UncheckedArray[uint8]](view.data2)
+      for i in 0 ..< view.cap2:
+        data[i] = 0
 
 type
   CaptureStream = ref object of Stream
@@ -2576,6 +2596,32 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
           "and the build runs unadmitted")
         return "unknown " & $(now - state.unknownSince)
 
+  proc waitForClaim*(readLine: proc (waitMillis: int; line: var string): int;
+                     unclaimedMillis, extensionMillis: int;
+                     clock: proc (): int64 = monoMillis):
+      tuple[answer: int, line: string] =
+    ## A granted lease holder's wait for its claim. The grant is kept
+    ## `unclaimedMillis`; each `extend` (which the hook sends, through the
+    ## watcher, while it waits on the remote builder) starts that time
+    ## again, but never past `extensionMillis` after the first deadline, so
+    ## a hook stuck on a remote builder cannot pin the lease. Returns
+    ## `readLine`'s answer for the first other line (1 with the line, -1 at
+    ## the end of input), or 0 once the time is up. `readLine` and `clock`
+    ## are injectable so the bound can be tested without waiting.
+    let start = clock()
+    let ceiling = start + int64(unclaimedMillis + extensionMillis)
+    var deadline = start + int64(unclaimedMillis)
+    while true:
+      let left = int(deadline - clock())
+      if left <= 0:
+        return (0, "")
+      var line = ""
+      let answer = readLine(left, line)
+      if answer == 1 and line == "extend":
+        deadline = min(clock() + int64(unclaimedMillis), ceiling)
+        continue
+      return (answer, line)
+
   proc holdLease(options: HoldOptions; clientVersion: string;
                  cancelled: proc (): bool {.nimcall, gcsafe.};
                  onClaim: proc () {.closure.};
@@ -2584,8 +2630,12 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
     ## for one derivation build. Speaks to the hook in lines on standard
     ## input and output: it writes `granted <milli>`, `unavailable <why>` or
     ## `refused <why>`; the hook writes `claim <worker pid> <lock path>...`
-    ## (tab separated), which the holder confirms with `claimed`. While the
-    ## request is queued, `cancelled` (when given) is asked every poll.
+    ## (tab separated), which the holder confirms with `claimed`. Before the
+    ## claim, while granted, it also accepts `extend` (forwarded by the
+    ## watcher while the hook waits on the remote builder), which restarts
+    ## its unclaimed time within `RelayExtensionMillis` (`waitForClaim`).
+    ## While the request is queued, `cancelled` (when given) is asked every
+    ## poll.
     var client: RunQuotaClient
     try:
       client = connectDefault()
@@ -2612,27 +2662,14 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
     let input = new(LineReader)
     input[] = LineReader(fd: 0, limit: ClaimLineLimit)
     var line = ""
-    # Unclaimed, the grant is kept `unclaimedMillis`; each `extend` the
-    # hook sends while it waits on the remote builder (through the watcher)
-    # starts that time again, up to `RelayExtensionMillis` past the first.
     var answer = -1
     if emit("granted " & $lease.resources.cpu.value):
-      let start = getMonoTime()
-      let ceiling = start + initDuration(milliseconds =
-        options.unclaimedMillis + RelayExtensionMillis)
-      var deadline = start + initDuration(milliseconds =
-        options.unclaimedMillis)
-      while true:
-        let left = int((deadline - getMonoTime()).inMilliseconds)
-        if left <= 0:
-          answer = 0
-          break
-        answer = input[].readLine(left, line)
-        if answer == 1 and line == "extend":
-          deadline = min(getMonoTime() + initDuration(milliseconds =
-            options.unclaimedMillis), ceiling)
-          continue
-        break
+      let waited = waitForClaim(
+        proc (waitMillis: int; got: var string): int =
+          input[].readLine(waitMillis, got),
+        options.unclaimedMillis, RelayExtensionMillis)
+      answer = waited.answer
+      line = waited.line
     if answer != 1 or not line.startsWith("claim "):
       # Never claimed: the derivation was built by someone else, the worker
       # went away, or it is still waiting for a local build slot. Give the
@@ -2717,9 +2754,10 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
     ## ptrace-read access, on Linux -- can read the descriptors of the root
     ## worker, and a requester cannot limit it (`prlimit` needs the same
     ## uid). It does nothing a user could steer: its only input is the
-    ## hook's `claim` and `confirmed` lines (the hook is root too) and the
-    ## kernel's view of the worker. Its only output is the pipe to its own
-    ## lease holder: the claim it forwards, `held` once a probe has seen the worker hold the
+    ## hook's `extend`, `claim` and `confirmed` lines (the hook is root too)
+    ## and the kernel's view of the worker. Its only output is the pipe to
+    ## its own lease holder: each `extend` it forwards before the claim (the
+    ## lease holder bounds them), the claim it forwards, `held` once a probe has seen the worker hold the
     ## build's lock and the hook has confirmed the claim (`HeldGate`; the
     ## lease holder then marks the lease as the build's),
     ## `warn` lines for the client (it cannot see the build's locks), a
@@ -2967,6 +3005,8 @@ when defined(posix):
       builderFds: array[2, bool]
         ## Whether descriptors 4 and 5 (the worker's builder-output pipe)
         ## were open when the hook started.
+      lastExtend: MonoTime
+        ## When granted holders were last told `extend` (`readRemoteLine`).
       local: Table[string, bool]
         ## `canBuildLocally` per derivation, which does not change within a
         ## build operation.
@@ -3363,31 +3403,34 @@ when defined(posix):
                        newp: pointer; newlen: csize_t): cint {.
       importc: "sysctlbyname", header: "<sys/sysctl.h>".}
 
-  var RlimInfinity* {.importc: "RLIM_INFINITY", header: "<sys/resource.h>".}:
+  var RlimInfinity {.importc: "RLIM_INFINITY", header: "<sys/resource.h>".}:
     typeof(RLimit().rlim_max)
 
-  proc descriptorCeiling(): int =
-    ## One past the highest descriptor this process can have: the HARD
-    ## `RLIMIT_NOFILE` (descriptors opened under a higher soft limit
-    ## survive its lowering, so the soft one is not enough). Where that is
-    ## unlimited, the kernel's own per-process ceiling: `fs.nr_open` on
-    ## Linux, `kern.maxfilesperproc` on darwin; 2^20 when even that cannot
-    ## be read. (NixOS and launchd raise the limit to about 2^20, so the
-    ## old fixed 65536 left descriptors open.)
-    var limit: RLimit
-    if getrlimit(RLIMIT_NOFILE, limit) == 0 and
-        limit.rlim_max != RlimInfinity:
-      return int(limit.rlim_max)
+  proc descriptorCeiling*(): int =
+    ## One past the highest descriptor this process can have: the smaller
+    ## of the HARD `RLIMIT_NOFILE` (descriptors opened under a higher soft
+    ## limit survive its lowering, so the soft one is not enough) and the
+    ## kernel's own per-process ceiling, `fs.nr_open` on Linux,
+    ## `kern.maxfilesperproc` on darwin (a darwin hard limit may be set
+    ## above it); whichever of the two can be read; 2^20 when neither can.
+    ## (NixOS and launchd raise the limit to about 2^20, so the old fixed
+    ## 65536 left descriptors open.)
+    var kernel = -1
     when defined(linux):
-      try: return parseInt(readFile("/proc/sys/fs/nr_open").strip())
+      try: kernel = parseInt(readFile("/proc/sys/fs/nr_open").strip())
       except CatchableError: discard
     elif defined(macosx):
       var value: cint
       var size = csize_t(sizeof(value))
       if sysctlbynameC("kern.maxfilesperproc", addr value, addr size, nil,
           0) == 0 and value > 0:
-        return int(value)
-    1 shl 20
+        kernel = int(value)
+    var limit: RLimit
+    if getrlimit(RLIMIT_NOFILE, limit) == 0 and
+        limit.rlim_max != RlimInfinity:
+      let hard = int(limit.rlim_max)
+      return (if kernel > 0: min(hard, kernel) else: hard)
+    if kernel > 0: kernel else: 1 shl 20
 
   proc closeAllFdsBut*(keep: openArray[cint]; closeRange: CloseRangeOp = nil;
                        listFdsOp: FdListOp = nil) =
@@ -3478,7 +3521,10 @@ when defined(posix):
     sorted.sort()
     let pid = fork()
     if pid == 0:
-      # The child: no allocation, no Nim exception, only system calls.
+      # The child. It allocates (the descriptor list in `closeAllFdsBut`),
+      # which is safe here only because the hook is single-threaded: no
+      # other thread can hold the allocator's lock across the fork. Beyond
+      # that, only system calls, and no Nim exception escapes.
       discard dup2(toChild[0], 0)
       discard dup2(fromChild[1], 1)
       discard dup2(fromChild[1], 2)
@@ -3551,11 +3597,18 @@ when defined(posix):
 
   proc readRemoteLine(state: var HookState; line: var string): int =
     ## The child's next line, with no bound of its own, telling the granted
-    ## holders `extend` every `ExtendTickMillis` while it waits.
+    ## holders `extend` whenever `ExtendTickMillis` have passed since the
+    ## last time, however often the child writes: a child that logs every
+    ## half second must not starve the keep-alive.
     while true:
-      result = state.remote.output.readLine(ExtendTickMillis, line)
+      let now = getMonoTime()
+      if (now - state.lastExtend).inMilliseconds >= ExtendTickMillis:
+        state.extendGranted()
+        state.lastExtend = now
+      let left = ExtendTickMillis -
+        int((getMonoTime() - state.lastExtend).inMilliseconds)
+      result = state.remote.output.readLine(max(1, left), line)
       if result != 0: return
-      state.extendGranted()
 
   proc relayTry(state: var HookState; request: TryRequest;
                 answer: var string): RelayOutcome =
@@ -3864,15 +3917,17 @@ when defined(posix):
           if outcome == roLocal:
             answer = state.decide(request)
             outcome = roAnswer
-          elif outcome == roAnswer and answer == "postpone" and
-              request.amWilling:
-            # The child postpones a derivation whose local lease is already
-            # granted (it took the local path on an earlier try): build it
-            # here now rather than leave the grant to expire.
+          elif outcome == roAnswer and answer == "postpone":
+            # The child postpones a derivation that holds a local lease
+            # (granted or queued, from a try that took the local path after
+            # an earlier child died). `build-remote` postpones only when a
+            # machine for it exists but is busy and this host cannot build
+            # it, so a local build would fail: the postpone is passed on
+            # and the lease given back now, not left to expire.
             let holder = state.pending.getOrDefault(request.drvPath)
-            if holder != nil and holder.readEvent(0) and
-                holder.event.startsWith("granted "):
-              answer = state.decide(request)
+            if holder != nil:
+              state.pending.del(request.drvPath)
+              holder.endHolder()
       except CatchableError, Defect:
         # EVERY `try` IS ANSWERED. An error here must not leave the worker
         # reading a reply that never comes (the build would fail); declining

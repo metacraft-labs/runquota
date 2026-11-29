@@ -72,7 +72,13 @@
 ## (fails with Nim's `Whitespace`, mutant U1's untrimmed `@` path); an
 ## over-long `builders` naming machines (mutant U7); a descriptor above
 ## 65536 closed by the listing and by the hard-limit loop (fails with the
-## old 65536 ceiling).
+## old 65536 ceiling). Review round 3: the holder's wait for its claim
+## (`waitForClaim`, with an injected reader and clock): a claim, a timeout,
+## and `extend`s for ever that still end at the 5 min ceiling (fails when
+## the ceiling is removed); the descriptor ceiling capped at the kernel's
+## (darwin: a hard limit lowered to 10^7, above `kern.maxfilesperproc`);
+## and, on darwin, a descriptor list too long to hold reported as not read
+## rather than truncated.
 ##
 ## WITHOUT POSIX (Windows) the hook is not built: what is tested there is
 ## that the verb refuses, naming the platform, with a non-zero exit; the
@@ -1668,6 +1674,9 @@ else:
       check canBuildLocally(s, "x86_64-linux", ["kvm\vfoo"], noBuilder)
       check not canBuildLocally(s, "x", [], proc (): string = "/bin/sh")
 
+  var RlimInfinityT {.importc: "RLIM_INFINITY",
+    header: "<sys/resource.h>".}: typeof(RLimit().rlim_max)
+
   proc failingLister(fds: var seq[cint]): bool {.nimcall.} = false
 
   proc highFdClosed(closeRange: CloseRangeOp; lister: FdListOp): string =
@@ -1682,11 +1691,11 @@ else:
       var limit: RLimit
       discard getrlimit(RLIMIT_NOFILE, limit)
       let want = 100_000
-      if limit.rlim_max != RlimInfinity and int(limit.rlim_max) <= 70_001:
+      if limit.rlim_max != RlimInfinityT and int(limit.rlim_max) <= 70_001:
         discard posix.write(20, cstring("nolimit"), 7)
         exitnow(0)
       limit.rlim_cur = typeof(limit.rlim_cur)(
-        if limit.rlim_max == RlimInfinity: want
+        if limit.rlim_max == RlimInfinityT: want
         else: min(want, int(limit.rlim_max)))
       if setrlimit(RLIMIT_NOFILE, limit) != 0:
         discard posix.write(20, cstring("nolimit"), 7)
@@ -1716,3 +1725,139 @@ else:
       else:
         check listed == "closed"
         check highFdClosed(failingCloseRange, failingLister) == "closed"
+
+  # -------------------------------------------------------------------------
+  # Review round 3
+  # -------------------------------------------------------------------------
+
+  suite "remote builders: the unclaimed time and its extension":
+    test "a claim, a timeout, and extensions that stop at the ceiling":
+      var now = 0'i64
+      let clock = proc (): int64 = now
+      # No line at all: the grant goes back at the unclaimed time.
+      let quiet = waitForClaim(
+        proc (waitMillis: int; line: var string): int =
+          now += waitMillis
+          0,
+        unclaimedMillis = 3000, extensionMillis = 300_000, clock = clock)
+      check quiet.answer == 0
+      check now == 3000
+      # A claim is returned as it comes.
+      now = 0
+      let claimed = waitForClaim(
+        proc (waitMillis: int; line: var string): int =
+          now += 100
+          line = "claim 42\t/nix/store/x.lock"
+          1,
+        unclaimedMillis = 3000, extensionMillis = 300_000, clock = clock)
+      check claimed.answer == 1
+      check claimed.line == "claim 42\t/nix/store/x.lock"
+      # `extend` every second, for ever: the grant still goes back, at the
+      # unclaimed time plus the extension and no later. (Without the
+      # ceiling the extensions would go on until the script ends: answer
+      # -1, far past it.)
+      now = 0
+      var calls = 0
+      let extended = waitForClaim(
+        proc (waitMillis: int; line: var string): int =
+          inc calls
+          if calls > 1_000_000: return -1
+          if waitMillis < 1000:
+            now += waitMillis
+            return 0
+          now += 1000
+          line = "extend"
+          1,
+        unclaimedMillis = 3000, extensionMillis = 300_000, clock = clock)
+      check extended.answer == 0
+      check now >= 300_000
+      check now <= 303_000
+
+  when defined(linux):
+    proc kernelCeiling(): int =
+      parseInt(readFile("/proc/sys/fs/nr_open").strip())
+  elif defined(macosx):
+    proc sysctlbynameT(name: cstring; oldp: pointer; oldlenp: ptr csize_t;
+                       newp: pointer; newlen: csize_t): cint {.
+      importc: "sysctlbyname", header: "<sys/sysctl.h>".}
+    proc kernelCeiling(): int =
+      var value: cint
+      var size = csize_t(sizeof(value))
+      doAssert sysctlbynameT("kern.maxfilesperproc", addr value, addr size,
+        nil, 0) == 0
+      int(value)
+
+  suite "remote builders: the descriptor ceiling":
+    test "the ceiling is the hard limit, capped at the kernel's own":
+      # In a forked child: a hard limit above the kernel's per-process
+      # ceiling (darwin allows one: lowering an unlimited hard limit to
+      # 10^7, above `kern.maxfilesperproc`) must not raise the ceiling past
+      # what the kernel lets a process have.
+      var fds: array[2, cint]
+      doAssert pipe(fds) == 0
+      let pid = fork()
+      if pid == 0:
+        var limit: RLimit
+        discard getrlimit(RLIMIT_NOFILE, limit)
+        if limit.rlim_max == RlimInfinityT:
+          limit.rlim_max = typeof(limit.rlim_max)(10_000_000)
+          if limit.rlim_cur == RlimInfinityT or
+              int(limit.rlim_cur) > 10_000_000:
+            limit.rlim_cur = limit.rlim_max
+          discard setrlimit(RLIMIT_NOFILE, limit)
+        let answer = $descriptorCeiling() & " " & $kernelCeiling()
+        discard posix.write(fds[1], cstring(answer), answer.len)
+        exitnow(0)
+      discard posix.close(fds[1])
+      var text = newString(64)
+      let got = posix.read(fds[0], addr text[0], text.len)
+      discard posix.close(fds[0])
+      var status: cint
+      discard waitpid(pid, status, 0)
+      let parts = text[0 ..< max(0, got)].splitWhitespace()
+      check parts.len == 2
+      if parts.len == 2:
+        check parseInt(parts[0]) <= parseInt(parts[1])
+        check parseInt(parts[0]) > 0
+
+  when defined(macosx):
+    import runquota_cli_support/nix_hook_darwin
+
+    suite "remote builders: darwin's descriptor list":
+      test "a list too long to hold is a failure, never a truncated success":
+        # More than 65536 descriptors open (in a forked child, with the soft
+        # limit raised): `listFds` must list them all, or say it could not.
+        var fds: array[2, cint]
+        doAssert pipe(fds) == 0
+        let pid = fork()
+        if pid == 0:
+          var limit: RLimit
+          discard getrlimit(RLIMIT_NOFILE, limit)
+          limit.rlim_cur = typeof(limit.rlim_cur)(100_000)
+          if setrlimit(RLIMIT_NOFILE, limit) != 0:
+            discard posix.write(fds[1], cstring("nolimit"), 7)
+            exitnow(0)
+          let null = posix.open("/dev/null", O_RDWR)
+          var opened = 0
+          for fd in 3 ..< 70_010:
+            if cint(fd) != fds[1] and cint(fd) != null:
+              if dup2(null, cint(fd)) >= 0: inc opened
+          var ok = false
+          let listed = listFds(getpid(), ok)
+          var open = 0
+          for fd in 0 ..< 70_100:
+            if fcntl(cint(fd), F_GETFD) >= 0: inc open
+          let answer = $ok & " " & $listed.len & " " & $open
+          discard posix.write(fds[1], cstring(answer), answer.len)
+          exitnow(0)
+        discard posix.close(fds[1])
+        var text = newString(64)
+        let got = posix.read(fds[0], addr text[0], text.len)
+        discard posix.close(fds[0])
+        var status: cint
+        discard waitpid(pid, status, 0)
+        let parts = text[0 ..< max(0, got)].splitWhitespace()
+        check parts.len == 3
+        if parts.len == 3:
+          checkpoint(text[0 ..< max(0, got)])
+          check parts[0] == "false" or parts[1] == parts[2]

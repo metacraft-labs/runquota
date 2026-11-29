@@ -132,6 +132,21 @@
 ##   build operation the idle child's last words reach the worker. Fails
 ##   without `stopRemote` (mutant I10).
 ##
+## Review round 3:
+##
+## * `a_chatty_slow_relay_does_not_cost_a_granted_local_lease` -- the same
+##   slow answer, with the child logging every 500 ms: the keep-alive is
+##   sent by time, not only on a quiet read. Fails at a3fcef9 and when
+##   `extend` is sent only on a read timeout.
+## * `a_remote_postpone_gives_back_a_granted_local_lease` (replaces round
+##   2's `a_postpone_for_a_derivation_already_leased_builds_it_locally`,
+##   whose rule was reversed) -- a first child dies (the derivation takes
+##   the local path, its holder is granted later), a second child
+##   postpones it: `# postpone` is passed on and the lease given back
+##   within 1 s, not at the end of its unclaimed time. Models what the real
+##   `build-remote` can do (one child never declines and then postpones).
+##   Fails at a3fcef9 and when the holder is not ended.
+##
 ## NOT TESTED, BY CONSTRUCTION: that the hook installs its SIGTERM handler
 ## (`installSecretWipe`, mutant I8) and that it wipes the preamble right
 ## before it ends as the child did (mutant I16). Both act only inside the
@@ -377,6 +392,18 @@ when defined(linux) or defined(macosx):
         sleep(parseInt(getEnv("RQTEST_FAKE_SLOW_MILLIS", "5000")))
         fakeSay("# postpone")
       of "bye":
+        fakeSay("# postpone")
+      of "chatty-slow-postpone":
+        # Slow, like "slow-postpone", but logging every 500 ms meanwhile
+        # (`build-remote` logs while it connects): the hook's keep-alive
+        # for granted holders must not depend on a silent child.
+        let total = parseInt(getEnv("RQTEST_FAKE_SLOW_MILLIS", "5000"))
+        var waited = 0
+        while waited < total:
+          fakeSay("@nix " & $(%*{"action": "msg", "level": 4,
+            "msg": "rq-fake-remote: still connecting"}))
+          sleep(500)
+          waited += 500
         fakeSay("# postpone")
       of "accept-burst":
         # The machine line and log lines in ONE write: the hook reads them
@@ -1923,14 +1950,53 @@ int main(int argc, char **argv) {
       fixture.dropLock(bFd)
       check fixture.grantedBecomes(0)
 
-    test "a_postpone_for_a_derivation_already_leased_builds_it_locally":
-      # The child declined f once (so f took the local path and its holder
-      # was granted while the worker had no slot); now the child postpones
-      # f. A claimable local lease is used instead of left to expire.
+    test "a_chatty_slow_relay_does_not_cost_a_granted_local_lease":
+      # As `a_slow_relay_does_not_cost_a_granted_local_lease`, but the
+      # remote builder logs every 500 ms while it takes 5 s: a keep-alive
+      # sent only when a read times out would never be sent.
       var fixture: Fixture
       defer: fixture.stop()
       fixture.startDaemon(cpus = 2)
-      fixture.startHook(extraEnv = fixture.fakeEnv("decline,postpone"))
+      fixture.startHook(extraEnv = fixture.fakeEnv("chatty-slow-postpone") &
+        @[("RQTEST_FAKE_SLOW_MILLIS", "5000")])
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (a, lockOfA) = fixture.writeDrv("a")
+      let aFd = fixture.takeLock(lockOfA)
+      check fixture.settle(a) == "decline"
+      let (b, lockOfB) = fixture.writeDrv("b")
+      let bFd = fixture.takeLock(lockOfB)
+      check fixture.ask(b, willing = true) == "postpone"
+      fixture.dropLock(aFd)
+      check fixture.queuedBecomesZero()
+      check fixture.granted() == 2000
+      sleep(3 * HolderGrantPollMillis)
+      let (f, _) = fixture.writeDrv("f")
+      fixture.send(tryRequest(f, true, ForeignSystem))
+      var elapsed = 0
+      var answer = ""
+      let deadline = getMonoTime() + initDuration(milliseconds = 15_000)
+      while answer.len == 0 and getMonoTime() < deadline:
+        answer = fixture.nextReply(elapsed)
+      check answer == "postpone"
+      check fixture.transcriptHas("rq-fake-remote: still connecting")
+      check fixture.granted() == 2000
+      check fixture.ask(b, willing = true) == "decline"
+      fixture.dropLock(bFd)
+      check fixture.grantedBecomes(0)
+
+    test "a_remote_postpone_gives_back_a_granted_local_lease":
+      # `build-remote` answers `# postpone` only when a machine for the
+      # derivation exists but is busy and this host cannot build it
+      # (`build-remote.cc`), and one child never declines and then
+      # postpones. A derivation can hold a granted local lease at that
+      # moment only after an earlier child died (its try then took the
+      # local path). The postpone wins: the lease is given back at once and
+      # `# postpone` passed on (a local build of it would fail).
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      fixture.startHook(extraEnv = fixture.fakeEnv("die;postpone"))
       fixture.send(remotePreamble("local?real=" & fixture.root / "store",
         cores = 2, maxJobs = 4))
       # A local derivation holds the whole budget, so f's holder queues.
@@ -1939,22 +2005,31 @@ int main(int argc, char **argv) {
       check fixture.settle(a) == "decline"
       let (f, lockOfF) = fixture.writeDrv("f")
       let fFd = fixture.takeLock(lockOfF)
+      # The first child dies on f's try: the local path, a queued holder.
       check fixture.ask(f, willing = true, platform = ForeignSystem) ==
         "postpone"
       check fixture.queued() == 1
-      # a ends: f's holder is granted, unclaimed.
       fixture.dropLock(aFd)
       check fixture.queuedBecomesZero()
       check fixture.granted() == 2000
-      # The daemon has granted it; the holder learns of it at its next poll
-      # (`HolderGrantPollMillis`, 200 ms) and only then says `granted`.
       sleep(3 * HolderGrantPollMillis)
+      # The second child postpones f: passed on, and f's grant goes back.
       check fixture.ask(f, willing = true, platform = ForeignSystem) ==
-        "decline"
+        "postpone"
+      check fixture.remoteStarts().len == 2
       check fixture.remoteTries().len == 2
-      check fixture.granted() == 2000
+      # Given back now, not at the end of its unclaimed time (3 s from the
+      # grant, at least 2 s from here): within 1 s.
+      var back = false
+      let until = getMonoTime() + initDuration(milliseconds = 1000)
+      while getMonoTime() < until:
+        if fixture.granted() == 0:
+          back = true
+          break
+        sleep(50)
+      check back
+      check fixture.queued() == 0
       fixture.dropLock(fFd)
-      check fixture.grantedBecomes(0)
 
     test "output_written_with_the_machine_line_is_relayed":
       var fixture: Fixture
