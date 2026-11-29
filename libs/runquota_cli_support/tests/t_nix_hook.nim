@@ -56,6 +56,18 @@
 ## `setgroups`/`setgid`/`setuid` leave behind needs root and is not tested
 ## here (the injected ops only show that the target gid reaches setgroups).
 ##
+## Remote builders (the chain to `nix __build-remote`): the worker's
+## local-build rule, unreadable platform settings left unjudged,
+## `builder-rpc-v0`, the preamble kept verbatim only when `builders` names a
+## machine (as `expandBuilderLines` reads it), the preamble's buffer zeroing
+## every block it gives back (an injected release checks each one), the
+## signal-time wipe, and the child's descriptors closed when `close_range`
+## fails in the middle or at all (an injected `close_range`, in a forked
+## child). Mutations that fail a case: the middle failure ignored; the
+## fallback loop started above the highest kept descriptor; `builder-rpc-v0`
+## dropped; growth without zeroing; an over-long `extra-platforms` left at
+## its default; `builders` judged by emptiness alone.
+##
 ## WITHOUT POSIX (Windows) the hook is not built: what is tested there is
 ## that the verb refuses, naming the platform, with a non-zero exit; the
 ## cases above are reported skipped.
@@ -1326,36 +1338,184 @@ else:
       let s = settingsOf([("cores", "2")])
       check canBuildLocally(s, "anything-else", ["anything"], noBuilder)
 
+  var releasedDirty {.global.} = 0
+  var releasedTotal {.global.} = 0
+
+  proc checkingRelease(p: pointer; n: int) {.nimcall, raises: [], tags: [].} =
+    ## Stands in for the buffer's release: counts any byte left unzeroed.
+    let bytes = cast[ptr UncheckedArray[uint8]](p)
+    for i in 0 ..< n:
+      if bytes[i] != 0:
+        inc releasedDirty
+        break
+    inc releasedTotal
+    dealloc(p)
+
   suite "remote builders: the preamble":
-    test "kept verbatim exactly when builders is set":
+    test "kept verbatim exactly when builders names a machine":
       let wire = setting("access-tokens", "github.com=secret") &
-        setting("builders", "@/etc/nix/machines") &
+        setting("builders", "ssh-ng://b aarch64-linux") &
         setting("cores", "2") & wireU64(0)
-      var preamble = ""
+      var preamble = newSecretBuffer()
       let s = readHookSettings(newStringStream(wire & wireString("try")),
         preamble)
-      check s.builders == "@/etc/nix/machines"
-      check preamble == wire           # every byte, the credential included
+      check s.builders == "ssh-ng://b aarch64-linux"
+      check s.hasMachines
+      check preamble.contents() == wire   # every byte, the credential too
       # ...and it is not part of the settings object, which is logged.
       check "secret" notin $s
+      preamble.wipe()
+      check preamble.len == 0
 
-    test "not kept when builders is empty or absent":
-      var preamble = "stale"
-      discard readHookSettings(newStringStream(setting("access-tokens", "x") &
-        setting("builders", "") & wireU64(0)), preamble)
-      check preamble == ""
-      preamble = "stale"
+    test "not kept when builders names no machine":
+      let dir = createTempDir("rqnixmachines", "")
+      defer: removeDir(dir)
+      writeFile(dir / "empty", "# nothing\n\n  ;  \n")
+      for builders in ["", " ; ", "# only a comment",
+                       "@" & dir / "missing", "@" & dir / "empty"]:
+        var preamble = newSecretBuffer()
+        let s = readHookSettings(newStringStream(setting("access-tokens", "x") &
+          setting("builders", builders) & wireU64(0)), preamble)
+        check preamble.len == 0
+        check not s.hasMachines
+      var preamble = newSecretBuffer()
       discard readHookSettings(newStringStream(setting("access-tokens", "x") &
         wireU64(0)), preamble)
-      check preamble == ""
+      check preamble.len == 0
 
     test "a preamble over the bound is not kept, and says so":
       let wire = setting("builders", "x") &
         setting("extra-big", repeat('z', PreambleLimit + 16)) & wireU64(0)
-      var preamble = ""
+      var preamble = newSecretBuffer()
       let s = readHookSettings(newStringStream(wire), preamble)
-      check preamble == ""
+      check preamble.len == 0
       check s.preambleTooLarge
+
+    test "growing the buffer zeroes what it gives back":
+      releasedDirty = 0
+      releasedTotal = 0
+      var buffer = newSecretBuffer(release = checkingRelease)
+      let chunk = repeat('s', 1000)
+      for _ in 0 ..< 200:        # 200 kB: several growths
+        buffer.add(chunk)
+      check buffer.len == 200_000
+      check buffer.contents() == repeat('s', 200_000)
+      buffer.wipe()
+      check releasedTotal >= 2
+      check releasedDirty == 0
+
+    test "the signal-time wipe clears the registered buffer":
+      var buffer = newSecretBuffer()
+      buffer.add("github.com=secret-token")
+      buffer.registerForSignals()
+      buffer.add(repeat('t', 50_000))     # grows: the registration follows
+      wipeRegisteredSecret()
+      check buffer.contents() == repeat('\0', buffer.len)
+      buffer.wipe()
+
+  suite "remote builders: which builders name machines":
+    test "the expansion of build-remote's machine list":
+      # `expandBuilderLines` in `src/libstore/machines.cc`: lines, `#`
+      # comments, `;`-separated entries, `@file` read and expanded, a
+      # missing file skipped.
+      let dir = createTempDir("rqnixmachines", "")
+      defer: removeDir(dir)
+      writeFile(dir / "one", "# a builder\nssh-ng://b aarch64-linux\n")
+      writeFile(dir / "nested", "@" & dir / "one" & "\n")
+      writeFile(dir / "blank", "\n#x\n ; ;\n")
+      check buildersHaveMachines("ssh-ng://b aarch64-linux")
+      check buildersHaveMachines("@" & dir / "one")
+      check buildersHaveMachines("@" & dir / "nested")
+      check buildersHaveMachines("@" & dir / "missing; ssh://c x86_64-linux")
+      check not buildersHaveMachines("")
+      check not buildersHaveMachines("@" & dir / "missing")
+      check not buildersHaveMachines("@" & dir / "blank")
+      check not buildersHaveMachines("# ssh-ng://b aarch64-linux")
+      # What cannot be read (other than a missing file) is not judged: the
+      # child would fail on it, and says so itself.
+      check buildersHaveMachines("@" & dir)
+      # A file that names itself would recurse forever in Nix; bounded here.
+      writeFile(dir / "self", "@" & dir / "self" & "\n")
+      check buildersHaveMachines("@" & dir / "self")
+
+  suite "remote builders: settings over their bound":
+    test "an extra-platforms or external-builders that cannot be read keeps the platform unjudged":
+      let longPlatforms = settingsOf([("system", "x86_64-linux"),
+        ("extra-platforms", repeat("p-linux ", 1000))])
+      check longPlatforms.platformUnknown
+      check canBuildLocally(longPlatforms, "aarch64-linux", [], noBuilder)
+      let badExternal = settingsOf([("system", "x86_64-linux"),
+        ("external-builders", "not json")])
+      check badExternal.platformUnknown
+      check canBuildLocally(badExternal, "aarch64-linux", [], noBuilder)
+      let longExternal = settingsOf([("system", "x86_64-linux"),
+        ("external-builders", "[" & repeat(" ", ExternalBuildersLimit) & "]")])
+      check longExternal.platformUnknown
+      # Features are still judged.
+      let s = settingsOf([("system", "x86_64-linux"),
+        ("extra-platforms", repeat("p-linux ", 1000)),
+        ("system-features", "kvm")])
+      check not canBuildLocally(s, "aarch64-linux", ["rq-x"], noBuilder)
+
+    test "builder-rpc-v0 with dynamic derivations (Nix 2.36.0)":
+      let s = settingsOf([("system", "x86_64-linux"),
+        ("system-features", "kvm"),
+        ("experimental-features", "nix-command dynamic-derivations")])
+      check canBuildLocally(s, "x86_64-linux", ["builder-rpc-v0"], noBuilder)
+      let without = settingsOf([("system", "x86_64-linux"),
+        ("system-features", "kvm")])
+      check not canBuildLocally(without, "x86_64-linux", ["builder-rpc-v0"],
+        noBuilder)
+
+  var closeRangeCalls {.global.} = 0
+
+  proc failingCloseRange(first, last: cuint): cint {.nimcall.} = -1
+
+  proc failingSecondCloseRange(first, last: cuint): cint {.nimcall.} =
+    ## The first call really closes (where the kernel has close_range),
+    ## the second fails.
+    inc closeRangeCalls
+    if closeRangeCalls == 2: return -1
+    when defined(linux): closeRangeForTests(first, last)
+    else: -1
+
+  proc openAfterClosing(keep: seq[cint];
+                        closeRange: CloseRangeOp): string =
+    ## In a forked child: descriptors 3..19 open (on /dev/null) and 20 a
+    ## pipe to this process; `closeAllFdsBut(keep & 20)`; then which of
+    ## 3..20 are still open, written to the pipe.
+    var fds: array[2, cint]
+    doAssert pipe(fds) == 0
+    let pid = fork()
+    if pid == 0:
+      discard dup2(fds[1], 20)
+      let null = posix.open("/dev/null", O_RDWR)
+      for fd in 3 .. 19:
+        if cint(fd) != null: discard dup2(null, cint(fd))
+      var all = keep
+      all.add(20)
+      closeAllFdsBut(all, closeRange)
+      var open = ""
+      for fd in 3 .. 20:
+        if fcntl(cint(fd), F_GETFD) >= 0:
+          open.add($fd & ",")
+      discard posix.write(20, cstring(open), open.len)
+      exitnow(0)
+    discard posix.close(fds[1])
+    var text = newString(256)
+    let got = posix.read(fds[0], addr text[0], text.len)
+    discard posix.close(fds[0])
+    var status: cint
+    discard waitpid(pid, status, 0)
+    text[0 ..< max(0, got)]
+
+  suite "remote builders: the child's descriptors":
+    test "every descriptor not kept is closed, close_range or not":
+      check openAfterClosing(@[cint(5), 9], nil) == "5,9,20,"
+      check openAfterClosing(@[cint(5), 9], failingCloseRange) == "5,9,20,"
+      closeRangeCalls = 0
+      check openAfterClosing(@[cint(5), 9], failingSecondCloseRange) ==
+        "5,9,20,"
 
   suite "remote builders: the try relayed":
     test "a try is read with its platform and features, and re-encoded":

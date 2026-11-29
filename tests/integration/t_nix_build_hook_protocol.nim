@@ -86,6 +86,35 @@
 ## * `a_failed_remote_build_fails_the_hook_with_its_status` -- the hook
 ##   exits with the remote builder's status (3).
 ##
+## Review round 1 (suite "the remote-builder chain, review round 1"):
+##
+## * `a_relayed_derivation_the_child_does_not_take_is_leased_locally` -- a
+##   `# decline`, a `# decline-permanently`, a death before the reply and a
+##   reply that is not one each make the derivation take the local path: a
+##   lease, then `# decline`. Mutation that fails it (and the next four
+##   cases): answering `# decline` without the local path.
+## * `without_machines_a_foreign_derivation_takes_the_local_path_and_nothing_starts`
+##   -- `builders` empty, `@<file>` with no file (Nix's default shape), and
+##   a file of comments only: no child, the local path.
+## * `a_line_over_the_bound_is_misbehaviour` -- a line past
+##   `RemoteLineLimit` is answered at once, through the local path.
+## * `a_child_killed_after_accept_kills_the_hook_with_the_same_signal`.
+## * `a_child_that_closes_its_output_but_lingers_is_not_waited_for` -- the
+##   hook ends within a bound, not after the child's 30 s.
+## * `no_program_and_an_exec_failure_take_the_local_path` -- reported once.
+## * `an_oversize_preamble_starts_no_child_and_takes_the_local_path`.
+## * `the_childs_signals_are_reset_as_nix_resets_its_hooks` -- the hook is
+##   started with SIGTERM ignored and SIGHUP and SIGINT blocked; the child,
+##   a C probe (a Nim child would reset SIGPIPE itself, so it cannot report
+##   what it inherited), finds all four signals at their default and
+##   unblocked. Mutation that fails it: not resetting them before `exec`.
+## * `a_worker_gone_before_the_child_starts_is_not_read` -- with the
+##   worker (a shell) gone, the child is `nix` on PATH, by the name found
+##   there. THE WINDOW BETWEEN THE TWO `getppid` CHECKS (before and after
+##   reading the worker's executable) IS NOT TESTED: it needs the worker's
+##   pid reused by another process within microseconds, which a test
+##   cannot arrange; the check after the read is reviewed, not tested.
+##
 ## * `a_queued_holder_dies_with_a_killed_hook` -- the worker kills the hook
 ##   while one holder is claimed and one queued: the queued one dies and
 ##   its request leaves the daemon's queue, the claimed one stays until the
@@ -310,6 +339,34 @@ when defined(linux) or defined(macosx):
       of "die":
         fakeRecord("dying before the reply")
         return 7
+      of "longline":
+        # One line longer than the hook's bound, with no reply after it.
+        stderr.write(repeat('x', RemoteLineLimit + 16))
+        stderr.flushFile()
+        sleep(30_000)
+        return 0
+      of "accept-killed":
+        # Accepts, names the machine, then dies by a signal mid-build.
+        fakeSay("# accept")
+        fakeSay(FakeMachine)
+        fakeRecord("killing itself")
+        discard kill(getpid(), SIGKILL)
+        sleep(30_000)
+        return 0
+      of "accept-linger":
+        # Accepts and finishes the conversation, then closes its output
+        # but does not exit: the hook must not wait for it forever.
+        fakeSay("# accept")
+        fakeSay(FakeMachine)
+        for _ in 0'u64 ..< input.readWireU64():
+          discard fakeReadRaw(input, ignored)
+        for _ in 0'u64 ..< input.readWireU64():
+          discard fakeReadRaw(input, ignored)
+        fakeRecord("lingering")
+        for fd in [1, 2, 4, 5]: discard posix.close(cint(fd))
+        sleep(30_000)
+        fakeRecord("lingered to the end")
+        return 0
       of "bad":
         fakeSay("# maybe")
         # A misbehaving builder that would then hang: the hook must not
@@ -1255,6 +1312,15 @@ when defined(linux) or defined(macosx):
       if result != "postpone": return
       sleep(200)
 
+  proc settle(fixture: var Fixture; drv: string; platform = LocalSystem;
+              features: openArray[string] = []): string =
+    ## Asks until the hook stops postponing: a derivation answered by the
+    ## local path takes a lease first (`decide`).
+    for _ in 0 ..< 10:
+      result = fixture.ask(drv, willing = true, platform, features)
+      if result != "postpone": return
+      sleep(200)
+
   suite "the remote-builder chain":
     test "a_foreign_derivation_is_built_by_the_remote_builder_without_a_lease":
       var fixture: Fixture
@@ -1343,8 +1409,7 @@ when defined(linux) or defined(macosx):
       fixture.send(remotePreamble("local?real=" & fixture.root / "store",
         cores = 2, maxJobs = 4))
       let (f, _) = fixture.writeDrv("f")
-      check fixture.ask(f, willing = true, platform = ForeignSystem) ==
-        "decline"
+      check fixture.settle(f, platform = ForeignSystem) == "decline"
       let starts = fixture.remoteStarts()
       check starts.len == 1
       if starts.len == 1:
@@ -1381,27 +1446,40 @@ when defined(linux) or defined(macosx):
       check fixture.hook.process.waitForExit(5000) == 0
       check fixture.remoteLog().len == 0
 
-    test "without_builders_a_foreign_derivation_is_declined_and_nothing_started":
-      var fixture: Fixture
-      defer: fixture.stop()
-      fixture.startDaemon(cpus = 2)
-      fixture.startHook(extraEnv = fixture.fakeEnv("accept"))
-      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
-        cores = 2, maxJobs = 4, builders = ""))
-      let (f, _) = fixture.writeDrv("f")
-      check fixture.ask(f, willing = true, platform = ForeignSystem) ==
-        "decline"
-      # A missing feature makes it foreign too; still nothing to relay to.
-      check fixture.ask(f, willing = true, features = ["rq-remote-only"]) ==
-        "decline"
-      check fixture.granted() == 0
-      check fixture.remoteLog().len == 0
-      check childrenOf(fixture.hook.process.processID).len == 0
+    test "without_machines_a_foreign_derivation_takes_the_local_path_and_nothing_starts":
+      # `builders` empty, Nix's default `@<conf>/machines` naming a file
+      # that does not exist, and one that holds only comments and blank
+      # entries: `nix __build-remote` would find no machine and answer
+      # `# decline-permanently` (`expandBuilderLines`, `machines.empty()`),
+      # so none is started. The derivation takes the local path: a lease,
+      # then `# decline` (the worker reports that it cannot build it).
+      for builders in ["", "@" & "MISSING", "@" & "EMPTY"]:
+        var fixture: Fixture
+        defer: fixture.stop()
+        fixture.startDaemon(cpus = 8)
+        writeFile(fixture.root / "empty-machines",
+          "# no machines\n\n ; \n# ssh-ng://commented-out x86_64-linux\n")
+        let named = builders.replace("MISSING",
+          fixture.root / "conf" / "machines").replace("EMPTY",
+          fixture.root / "empty-machines")
+        fixture.startHook(extraEnv = fixture.fakeEnv("accept"))
+        fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+          cores = 2, maxJobs = 4, builders = named))
+        let (f, lockOfF) = fixture.writeDrv("f")
+        let fFd = fixture.takeLock(lockOfF)
+        check fixture.settle(f, platform = ForeignSystem) == "decline"
+        check fixture.granted() == 2000
+        fixture.dropLock(fFd)
+        check fixture.grantedBecomes(0)
+        # A missing feature makes it foreign too; still nothing to relay to.
+        check fixture.settle(f, features = ["rq-remote-only"]) == "decline"
+        check fixture.remoteLog().len == 0
+        if fixture.remoteLog().len != 0: checkpoint("builders = " & named)
 
     test "the_remote_builders_answers_are_relayed_but_decline_permanently_is_not":
       var fixture: Fixture
       defer: fixture.stop()
-      fixture.startDaemon(cpus = 2)
+      fixture.startDaemon(cpus = 8)
       fixture.startHook(extraEnv = fixture.fakeEnv(
         "postpone,plain-decline,decline-permanently"))
       fixture.send(remotePreamble("local?real=" & fixture.root / "store",
@@ -1411,19 +1489,17 @@ when defined(linux) or defined(macosx):
       check fixture.ask(f, willing = true, features = ["rq-remote-only"]) ==
         "postpone"
       check fixture.transcriptHas("rq-fake-remote: postpone " & f)
-      check fixture.ask(f, willing = true, features = ["rq-remote-only"]) ==
-        "decline"
+      check fixture.settle(f, features = ["rq-remote-only"]) == "decline"
       check ("rq-fake-remote plain line for " & f) in fixture.hook.transcript
       # Not passed on: the worker would stop asking the hook, and local
       # builds would run without leases.
-      check fixture.ask(f, willing = true, features = ["rq-remote-only"]) ==
-        "decline"
+      check fixture.settle(f, features = ["rq-remote-only"]) == "decline"
       # And the rest of the build operation asks no remote builder ...
-      check fixture.ask(f, willing = true, platform = ForeignSystem) ==
-        "decline"
+      check fixture.settle(f, platform = ForeignSystem) == "decline"
       check fixture.remoteTries().len == 3
       check fixture.remoteStarts().len == 1
       # ... while a local derivation still takes a lease.
+      check fixture.grantedBecomes(0)
       let (a, lockOfA) = fixture.writeDrv("a")
       let aFd = fixture.takeLock(lockOfA)
       check fixture.leaseLocal(a) == "decline"
@@ -1434,7 +1510,7 @@ when defined(linux) or defined(macosx):
     test "a_remote_builder_that_dies_or_misbehaves_is_declined_and_replaced":
       var fixture: Fixture
       defer: fixture.stop()
-      fixture.startDaemon(cpus = 2)
+      fixture.startDaemon(cpus = 8)
       fixture.startHook(extraEnv = fixture.fakeEnv(
         "die;bad;decline-exit;decline"))
       fixture.send(remotePreamble("local?real=" & fixture.root / "store",
@@ -1442,22 +1518,18 @@ when defined(linux) or defined(macosx):
       let (f, _) = fixture.writeDrv("f")
       # Dies after reading the try: declined (Nix would fail the build),
       # with a warning naming its exit.
-      check fixture.ask(f, willing = true, platform = ForeignSystem) ==
-        "decline"
+      check fixture.settle(f, platform = ForeignSystem) == "decline"
       check fixture.transcriptHas("exited with status 7")
       # The next one answers something that is not a reply and would hang:
       # killed at once, declined, warned about.
-      check fixture.ask(f, willing = true, platform = ForeignSystem) ==
-        "decline"
+      check fixture.settle(f, platform = ForeignSystem) == "decline"
       check fixture.transcriptHas("not a build-hook reply")
       # A third answers and exits while idle; the next try finds it gone
       # and starts a fourth, which answers it: no warning for that one.
-      check fixture.ask(f, willing = true, platform = ForeignSystem) ==
-        "decline"
+      check fixture.settle(f, platform = ForeignSystem) == "decline"
       sleep(500)
       let warnings = fixture.hook.transcript.len
-      check fixture.ask(f, willing = true, platform = ForeignSystem) ==
-        "decline"
+      check fixture.settle(f, platform = ForeignSystem) == "decline"
       check fixture.remoteStarts().len == 4
       check fixture.remoteTries().len == 4
       var warnedAgain = false
@@ -1487,3 +1559,265 @@ when defined(linux) or defined(macosx):
       fixture.drainToEnd()
       # The worker reads the hook's status as the remote build's.
       check fixture.hook.process.waitForExit(5000) == 3
+
+  # -------------------------------------------------------------------------
+  # Review round 1 (2026-11-29): the local fallback, signals, bounds, the
+  # program, and the hook's own exit.
+  # -------------------------------------------------------------------------
+
+  const
+    SignalProbeSource = """
+/* A non-Nim program, so that what it reports is what it inherited (a Nim
+   program resets SIGPIPE itself at start). Two modes:
+     launch PROGRAM ARGS...  ignore SIGTERM, block SIGHUP and SIGINT, exec;
+     __build-remote V        report, into $RQTEST_PROBE_LOG, whether SIGPIPE,
+                             SIGTERM, SIGINT and SIGHUP are ignored or
+                             blocked, then exit 3 without a reply. */
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+  if (argc >= 3 && strcmp(argv[1], "launch") == 0) {
+    signal(SIGTERM, SIG_IGN);
+    sigset_t set; sigemptyset(&set);
+    sigaddset(&set, SIGHUP); sigaddset(&set, SIGINT);
+    sigprocmask(SIG_BLOCK, &set, NULL);
+    execv(argv[2], argv + 2);
+    return 127;
+  }
+  int sigs[4] = {SIGPIPE, SIGTERM, SIGINT, SIGHUP};
+  const char *names[4] = {"PIPE", "TERM", "INT", "HUP"};
+  sigset_t mask; sigprocmask(SIG_BLOCK, NULL, &mask);
+  FILE *log = fopen(getenv("RQTEST_PROBE_LOG"), "w");
+  if (!log) return 4;
+  for (int i = 0; i < 4; i++) {
+    struct sigaction old; sigaction(sigs[i], NULL, &old);
+    fprintf(log, "%s ignored=%d blocked=%d\n", names[i],
+      old.sa_handler == SIG_IGN, sigismember(&mask, sigs[i]));
+  }
+  fclose(log);
+  return 3;
+}
+"""
+
+  proc rawWait(pid: int; millis: int; status: var cint): bool =
+    ## Waits for this test's child `pid` without Nim's `Process`, so that
+    ## a death by a signal can be told from an exit code; false when it is
+    ## still running after `millis`.
+    let deadline = getMonoTime() + initDuration(milliseconds = millis)
+    while getMonoTime() < deadline:
+      if waitpid(Pid(pid), status, WNOHANG) == Pid(pid): return true
+      sleep(20)
+    false
+
+  proc acceptForeign(fixture: var Fixture): string =
+    ## A foreign derivation relayed and accepted; its path.
+    let (f, _) = fixture.writeDrv("f")
+    check fixture.ask(f, willing = true, platform = ForeignSystem) == "accept"
+    check fixture.nextLine() == FakeMachine
+    f
+
+  suite "the remote-builder chain, review round 1":
+    test "a_relayed_derivation_the_child_does_not_take_is_leased_locally":
+      # The hook and the worker can disagree about what is local (the
+      # worker's store features are fixed when it opens its store, so a
+      # trusted `--option system-features` makes them differ). So nothing
+      # the child declines, or fails to answer, reaches the worker as a
+      # `# decline` without a lease: it takes the local path (`decide`).
+      for plan in ["decline", "decline-permanently", "die", "bad"]:
+        var fixture: Fixture
+        defer: fixture.stop()
+        fixture.startDaemon(cpus = 8)
+        fixture.startHook(extraEnv = fixture.fakeEnv(plan))
+        fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+          cores = 2, maxJobs = 4))
+        let (f, lockOfF) = fixture.writeDrv("f")
+        let fFd = fixture.takeLock(lockOfF)
+        check fixture.settle(f, platform = ForeignSystem) == "decline"
+        check fixture.granted() == 2000
+        check fixture.remoteTries().len >= 1
+        if fixture.granted() != 2000: checkpoint("plan " & plan)
+        fixture.dropLock(fFd)
+        check fixture.grantedBecomes(0)
+
+    test "a_line_over_the_bound_is_misbehaviour":
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 8)
+      fixture.startHook(extraEnv = fixture.fakeEnv("longline"))
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (f, lockOfF) = fixture.writeDrv("f")
+      let fFd = fixture.takeLock(lockOfF)
+      let started = getMonoTime()
+      check fixture.settle(f, platform = ForeignSystem) == "decline"
+      # Not after the child's 30 s sleep: at the bound.
+      check (getMonoTime() - started).inMilliseconds < 10_000
+      check fixture.transcriptHas("longer than " & $RemoteLineLimit)
+      check fixture.granted() == 2000
+      fixture.dropLock(fFd)
+
+    test "a_child_killed_after_accept_kills_the_hook_with_the_same_signal":
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      fixture.startHook(extraEnv = fixture.fakeEnv("accept-killed"),
+        builderLog = fixture.root / "builder.log")
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      discard fixture.acceptForeign()
+      fixture.send(wireStrings([]) & wireStrings(["out"]))
+      fixture.hook.process.inputStream.close()
+      var status: cint
+      check rawWait(fixture.hook.process.processID, 10_000, status)
+      # The worker sees the build killed, as it would see its own hook.
+      check WIFSIGNALED(status)
+      if WIFSIGNALED(status): check WTERMSIG(status) == SIGKILL
+      else: checkpoint("the hook " & (if WIFEXITED(status): "exited " &
+        $WEXITSTATUS(status) else: "ended " & $status))
+
+    test "a_child_that_closes_its_output_but_lingers_is_not_waited_for":
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      fixture.startHook(extraEnv = fixture.fakeEnv("accept-linger"),
+        builderLog = fixture.root / "builder.log")
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      discard fixture.acceptForeign()
+      fixture.send(wireStrings([]) & wireStrings(["out"]))
+      fixture.hook.process.inputStream.close()
+      var status: cint
+      # A bounded wait (as Nix's `Pid::kill` bounds its own), then a kill:
+      # well under the child's 30 s.
+      check rawWait(fixture.hook.process.processID, 5_000, status)
+      check "lingering" in fixture.remoteLog()
+      check "lingered to the end" notin fixture.remoteLog()
+
+    test "no_program_and_an_exec_failure_take_the_local_path":
+      for broken in ["missing", "not-a-program"]:
+        var fixture: Fixture
+        defer: fixture.stop()
+        fixture.startDaemon(cpus = 8)
+        createDir(fixture.root / "bin")
+        if broken == "not-a-program":
+          # Executable, but no `#!` and not a binary: `execve` fails
+          # (ENOEXEC).
+          writeFile(fixture.root / "bin" / "nix", "not a program\n")
+          setFilePermissions(fixture.root / "bin" / "nix",
+            {fpUserRead, fpUserExec})
+        fixture.startHook(extraEnv = fixture.fakeEnv("accept") &
+          @[("NIX_BIN_DIR", fixture.root / "bin")])
+        fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+          cores = 2, maxJobs = 4))
+        let (f, lockOfF) = fixture.writeDrv("f")
+        let fFd = fixture.takeLock(lockOfF)
+        check fixture.settle(f, platform = ForeignSystem) == "decline"
+        check fixture.granted() == 2000
+        check fixture.transcriptHas(if broken == "missing": "no `nix`"
+                                    else: "cannot run")
+        fixture.dropLock(fFd)
+        check fixture.grantedBecomes(0)
+        # Reported once; the next foreign derivation takes the local path
+        # without another attempt.
+        let warnings = fixture.hook.transcript.len
+        let (g, _) = fixture.writeDrv("g")
+        check fixture.settle(g, platform = ForeignSystem) == "decline"
+        for line in fixture.hook.transcript[warnings .. ^1]:
+          check "no `nix`" notin line and "cannot run" notin line
+        check fixture.remoteLog().len == 0
+
+    test "an_oversize_preamble_starts_no_child_and_takes_the_local_path":
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 8)
+      fixture.startHook(extraEnv = fixture.fakeEnv("accept"))
+      # The usual preamble plus one setting that takes it over the bound.
+      var big = remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4)
+      big.setLen(big.len - 8)               # the terminating 0
+      big.add(wireU64(1) & wireString("zz-oversize") &
+        wireString(repeat('o', PreambleLimit)) & wireU64(0))
+      fixture.send(big)
+      let (f, lockOfF) = fixture.writeDrv("f")
+      let fFd = fixture.takeLock(lockOfF)
+      check fixture.settle(f, platform = ForeignSystem) == "decline"
+      check fixture.transcriptHas("larger than " & $PreambleLimit)
+      check fixture.granted() == 2000
+      check fixture.remoteLog().len == 0
+      fixture.dropLock(fFd)
+
+    test "the_childs_signals_are_reset_as_nix_resets_its_hooks":
+      # The hook is started with SIGTERM ignored and SIGHUP and SIGINT
+      # blocked (by the probe in `launch` mode), and SIGPIPE ignored by the
+      # Nim runtime; the child, the same probe, must find none of that.
+      let cc = findExe("cc")
+      prerequisite cc.len > 0, "cc is not on PATH (a prerequisite)"
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 8)
+      writeFile(fixture.root / "probe.c", SignalProbeSource)
+      let (built, code) = execCmdEx(quoteShell(cc) & " -o " &
+        quoteShell(fixture.root / "probe") & " " &
+        quoteShell(fixture.root / "probe.c"))
+      prerequisite code == 0, "cannot build the probe: " & built
+      createDir(fixture.root / "bin")
+      createSymlink(fixture.root / "probe", fixture.root / "bin" / "nix")
+      var env = newStringTable(modeCaseSensitive)
+      env["RUNQUOTA_ENDPOINT_SCOPE"] = "private"
+      env["RUNQUOTA_SOCKET"] = fixture.rqSocket
+      env["NIX_BIN_DIR"] = fixture.root / "bin"
+      env["RQTEST_PROBE_LOG"] = fixture.root / "probe.log"
+      fixture.hookEnv = env
+      fixture.hook.process = startProcess(fixture.root / "probe",
+        args = ["launch", cliPath(), HookVerb, "0"], env = env,
+        options = {poStdErrToStdOut})
+      fixture.hook.started = true
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (f, _) = fixture.writeDrv("f")
+      discard fixture.settle(f, platform = ForeignSystem)
+      prerequisite fileExists(fixture.root / "probe.log"),
+        "the probe did not run"
+      let report = readFile(fixture.root / "probe.log")
+      echo report
+      for name in ["PIPE", "TERM", "INT", "HUP"]:
+        check (name & " ignored=0 blocked=0") in report
+
+    test "a_worker_gone_before_the_child_starts_is_not_read":
+      # The hook names the daemon's executable from its worker, its parent,
+      # only while `getppid()` still names it: a worker that has exited
+      # (the hook is then a child of init or a subreaper) has no
+      # executable to take, and a process that reused its pid is not it.
+      # Here the "worker" is a shell that starts the hook and exits; the
+      # child must then be `nix` on PATH, not the shell.
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 8)
+      createDir(fixture.root / "pathbin")
+      createSymlink(getAppFilename(), fixture.root / "pathbin" / "nix")
+      var env = newStringTable(modeCaseSensitive)
+      env["RUNQUOTA_ENDPOINT_SCOPE"] = "private"
+      env["RUNQUOTA_SOCKET"] = fixture.rqSocket
+      env[FakeLogVar] = fixture.root / "remote.log"
+      env[FakeActionsVar] = "decline"
+      env["PATH"] = fixture.root / "pathbin" & ":" & getEnv("PATH")
+      fixture.hookEnv = env
+      # `exec 3<&0`: a background job's standard input would otherwise be
+      # /dev/null. The shell sleeps while the hook starts (so the hook's
+      # worker is the shell), then exits.
+      fixture.hook.process = startProcess("/bin/sh", args = ["-c",
+        "exec 3<&0; \"$0\" \"$@\" <&3 & sleep 1; exit 0",
+        cliPath(), HookVerb, "0"], env = env, options = {poStdErrToStdOut})
+      fixture.hook.started = true
+      discard fixture.hook.process.waitForExit(5000)
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (f, _) = fixture.writeDrv("f")
+      check fixture.settle(f, platform = ForeignSystem) == "decline"
+      let starts = fixture.remoteStarts()
+      check starts.len == 1
+      if starts.len == 1:
+        check starts[0].field("argv0") == fixture.root / "pathbin" / "nix"
