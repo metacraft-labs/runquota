@@ -433,7 +433,9 @@ when defined(linux) or defined(macosx):
         if mode == "child-sends":
           discard posix.send(fd, cstring("x"), 1, 0)
         var buffer = newString(64)
-        if mode == "handover":
+        if mode == "handover-shut":
+          discard posix.shutdown(SocketHandle(fd), SHUT_WR)
+        if mode in ["handover", "handover-shut"]:
           # It does not touch the connection until the hook has decided:
           # on darwin any use (recv, poll) makes it the process
           # LOCAL_PEERPID names (XNU `so_update_last_owner_locked`, from
@@ -449,9 +451,9 @@ when defined(linux) or defined(macosx):
           if got > 0: writeFile(paramStr(2) & ".forked-got", $got)
         while true: sleep(1000)
       echo "child ", child
-      if mode == "handover":
+      if mode in ["handover", "handover-shut"]:
         discard posix.close(fd)
-      if mode in ["handover", "child-sends"]:
+      if mode in ["handover", "handover-shut", "child-sends"]:
         writeFile(paramStr(2) & ".forker-ready", $child)
         while true: sleep(1000)
       quit(0)
@@ -508,6 +510,25 @@ when defined(linux) or defined(macosx):
         quit(2)
       echo "serving"
       let conn = accept(fd, nil, nil).cint
+      if variant == "handover":
+        # It (a child of the worker) accepts, hands the connection to a
+        # child R and closes its own copy; R sends one well-formed record
+        # and the end, and waits for the `ok` (written to `<name>.ok`).
+        let child = fork()
+        if child == 0:
+          var pair: array[2, cint]
+          doAssert pipe(pair) == 0
+          sendRecord(conn, "/nix/store/x-h.drv\0\0", pair)
+          sendRecord(conn, "", [])
+          var ok = newString(2)
+          var pfd = [TPollfd(fd: conn, events: POLLIN)]
+          if poll(addr pfd[0], Tnfds(1), 4000) > 0 and
+              posix.recv(SocketHandle(conn), addr ok[0], 2, 0) == 2:
+            writeFile(paramStr(2) & ".ok", ok)
+          while true: sleep(1000)
+        discard posix.close(conn)
+        writeFile(paramStr(2) & ".handed", $child)
+        while true: sleep(1000)
       # Every descriptor it sends is one end of a fresh pipe (or socket
       # pair), and it keeps ONLY the other end: a sent read end, or socket,
       # that someone still holds makes a write to the kept end succeed; a
@@ -3261,67 +3282,73 @@ int main(int argc, char **argv) {
 
   suite "the holder handoff, review round 10":
     when defined(linux):
-      test "a_reaped_peer_whose_child_keeps_the_connection_is_refused":
-        # (After the reviewer's case, review of 21f3fc3..802dfc3.) A process
-        # of the daemon's user connects, forks a child that inherits the
-        # connection, and exits; it is reaped. The kernel can no longer name
-        # it, its pid may already name another process (a child of the
-        # worker, say), and its connection is still open. It must be refused
-        # without being judged by its pid ("... the connection it opened is
-        # still held ...", not "is not a child"), sent nothing, and the
-        # listener kept, so the real next hook still adopts. A reused pid cannot be
-        # arranged from a test; the message shows the pid was not consulted.
-        var fixture: Fixture
-        defer: fixture.stop()
-        fixture.startDaemon(cpus = 2)
-        fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold") &
-          @[(TestNoPidFallbackEnvVar, "1")],
-          builderLog = fixture.root / "builder.log")
-        fixture.send(remotePreamble("local?real=" & fixture.root / "store",
-          cores = 2, maxJobs = 4))
-        let (aFd, ids) = fixture.queueBehind(["b"])
-        discard fixture.acceptRemote()
-        sleep(300)
-        let firstPid = fixture.hook.process.processID
-        # SIGSTOP/SIGCONT to a hook this test started (see round 6).
-        discard kill(Pid(firstPid), SIGSTOP)
-        let name = fixture.testHandoffName()
-        let outPath = fixture.root / "forker.out"
-        let forker = fixture.startDetached(["handoff-connect-fork", name],
-          outPath)
-        var child = 0
-        for _ in 0 ..< 50:
-          if fileExists(outPath):
-            for line in readFile(outPath).splitLines():
-              if line.startsWith("child "): child = parseInt(line[6 .. ^1])
-          if child > 0: break
-          sleep(100)
-        check child > 0
-        # THE CHILD, KILLED: with its process group (the helper's), so it
-        # is killed even if its pid was never read.
-        defer: discard kill(Pid(-forker), SIGKILL)
-        var reaped = false
-        for _ in 0 ..< 50:
-          if kill(Pid(forker), 0) != 0 and errno == ESRCH:
-            reaped = true
-            break
-          sleep(100)
-        check reaped
-        discard kill(Pid(firstPid), SIGCONT)
-        sleep(500)
-        var previous = fixture.nextHook()
-        defer: endRun(previous)
-        fixture.send(remotePreamble("local?real=" & fixture.root / "store",
-          cores = 2, maxJobs = 4))
-        let (b, _) = fixture.writeDrv("b")
-        check fixture.ask(b, willing = true) == "postpone"
-        discard previous.readAvailable(500)
-        check previous.runHas("the connection it opened is still held")
-        check fixture.transcriptHas("adopted 1 queued holder")
-        check fixture.leaseIds("b") == @[(ids[0], "queued")]
-        # Nothing reached the stranger's child.
-        check not fileExists(name & ".forked-got")
-        fixture.dropLock(aFd)
+      for noPidfd in [false, true]:
+        test "a_reaped_peer_whose_child_keeps_the_connection_is_refused" &
+            (if noPidfd: "_without_a_pidfd" else: ""):
+          # (After the reviewer's case, review of 21f3fc3..802dfc3.) A process
+          # of the daemon's user connects, forks a child that inherits the
+          # connection, and exits; it is reaped. The kernel can no longer name
+          # it, its pid may already name another process (a child of the
+          # worker, say), and its connection is still open. It must be refused
+          # without being judged by its pid ("... the connection it opened is
+          # still held ...", not "is not a child"), sent nothing, and the
+          # listener kept, so the real next hook still adopts. A reused pid cannot be
+          # arranged from a test; the message shows the pid was not consulted.
+          var fixture: Fixture
+          defer: fixture.stop()
+          fixture.startDaemon(cpus = 2)
+          # `_without_a_pidfd` (TEST-ONLY KNOB, `RUNQUOTA_NIX_HOOK_TEST_NO_PIDFD`):
+          # the same through the pid-based path, where the connector's pid no
+          # longer names a process.
+          fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold") &
+            (if noPidfd: @[(TestNoPidfdEnvVar, "1")]
+             else: @[(TestNoPidFallbackEnvVar, "1")]),
+            builderLog = fixture.root / "builder.log")
+          fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+            cores = 2, maxJobs = 4))
+          let (aFd, ids) = fixture.queueBehind(["b"])
+          discard fixture.acceptRemote()
+          sleep(300)
+          let firstPid = fixture.hook.process.processID
+          # SIGSTOP/SIGCONT to a hook this test started (see round 6).
+          discard kill(Pid(firstPid), SIGSTOP)
+          let name = fixture.testHandoffName()
+          let outPath = fixture.root / "forker.out"
+          let forker = fixture.startDetached(["handoff-connect-fork", name],
+            outPath)
+          var child = 0
+          for _ in 0 ..< 50:
+            if fileExists(outPath):
+              for line in readFile(outPath).splitLines():
+                if line.startsWith("child "): child = parseInt(line[6 .. ^1])
+            if child > 0: break
+            sleep(100)
+          check child > 0
+          # THE CHILD, KILLED: with its process group (the helper's), so it
+          # is killed even if its pid was never read.
+          defer: discard kill(Pid(-forker), SIGKILL)
+          var reaped = false
+          for _ in 0 ..< 50:
+            if kill(Pid(forker), 0) != 0 and errno == ESRCH:
+              reaped = true
+              break
+            sleep(100)
+          check reaped
+          discard kill(Pid(firstPid), SIGCONT)
+          sleep(500)
+          var previous = fixture.nextHook()
+          defer: endRun(previous)
+          fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+            cores = 2, maxJobs = 4))
+          let (b, _) = fixture.writeDrv("b")
+          check fixture.ask(b, willing = true) == "postpone"
+          discard previous.readAvailable(500)
+          check previous.runHas("the connection it opened is still held")
+          check fixture.transcriptHas("adopted 1 queued holder")
+          check fixture.leaseIds("b") == @[(ids[0], "queued")]
+          # Nothing reached the stranger's child.
+          check not fileExists(name & ".forked-got")
+          fixture.dropLock(aFd)
 
   suite "the holder handoff, review round 11":
     test "a_zombie_connector_whose_child_keeps_the_connection_is_refused":
@@ -3393,9 +3420,10 @@ int main(int argc, char **argv) {
       fixture.dropLock(aFd)
 
     for (mode, noPidfd) in [("handover", false), ("handover", true),
-                            ("child-sends", false)]:
+                            ("child-sends", false), ("handover-shut", false),
+                            ("handover-shut", true)]:
       if noPidfd and not defined(linux): continue
-      test "a_peer_whose_" & (if mode == "handover":
+      test "a_peer_whose_" & (if mode == "handover-shut": "shut_" else: "") & (if mode != "child-sends":
           "connector_handed_the_connection_on" else:
           "strangers_child_used_the_connection") & "_is_refused" &
           (if noPidfd: "_without_a_pidfd" else: ""):
@@ -3430,7 +3458,7 @@ int main(int argc, char **argv) {
         let name = fixture.testHandoffName()
         var helper = 0
         var direct: Process = nil
-        if mode == "handover":
+        if mode != "child-sends":
           direct = startProcess(getAppFilename(), args = [
             "handoff-connect-fork", name, mode], options = {})
           helper = direct.processID
@@ -3457,13 +3485,13 @@ int main(int argc, char **argv) {
         let (b, _) = fixture.writeDrv("b")
         check fixture.ask(b, willing = true) == "postpone"
         discard previous.readAvailable(500)
-        let reason = if mode == "handover":
+        let reason = if mode != "child-sends":
                        "does not hold the other end of this connection"
                      else: "is not a child of this hook's worker"
         check previous.runHas(reason)
         if not previous.runHas(reason):
           for line in previous.transcript: checkpoint("previous | " & line)
-        if mode == "handover":
+        if mode != "child-sends":
           for _ in 0 ..< 80:
             if fileExists(name & ".forked-checked"): break
             sleep(100)
@@ -3471,5 +3499,144 @@ int main(int argc, char **argv) {
         check fixture.transcriptHas("adopted 1 queued holder")
         check fixture.leaseIds("b") == @[(ids[0], "queued")]
         check not fileExists(name & ".forked-got")
+        fixture.dropLock(aFd)
+
+  suite "the holder handoff, review round 12":
+    test "a_previous_hook_that_fails_the_full_check_gets_no_ok":
+      # The next hook's look at the previous hook right after it connects
+      # cannot see who holds the other end (nobody does before the accept);
+      # its full check before `ok` must. Here a child of the worker listens
+      # (it passes the first look), accepts, hands the connection to its
+      # own child R and closes its copy; R sends a well-formed record and
+      # the end. The next hook refuses (on Linux the listener no longer
+      # holds the connection; on darwin R, which used it last, is not a
+      # child of the worker), says no `ok`, and adopts nothing.
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      let name = fixture.testHandoffName()
+      var server = startProcess(getAppFilename(),
+        args = ["handoff-serve-bad", name, "handover"],
+        options = {poStdErrToStdOut})
+      defer:
+        # THE SERVER AND ITS CHILD, KILLED: R's pid, from the server.
+        if fileExists(name & ".handed"):
+          try: discard kill(Pid(parseInt(readFile(name & ".handed"))),
+                            SIGKILL)
+          except ValueError: discard
+        try:
+          server.kill()
+          discard server.waitForExit(5000)
+          server.close()
+        except CatchableError:
+          discard
+      var reader = LineReader(fd: cint(server.outputHandle), limit: 4096)
+      var line = ""
+      check reader.readLine(5000, line) == 1 and line == "serving"
+      fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold"))
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (a, lockOfA) = fixture.writeDrv("a")
+      let aFd = fixture.takeLock(lockOfA)
+      check fixture.settle(a) == "decline"
+      check not fixture.transcriptHas("adopted ")
+      check fixture.transcriptHas("no holders adopted")
+      sleep(500)
+      check not fileExists(name & ".ok")
+      fixture.dropLock(aFd)
+
+    when defined(linux):
+      for withPidfd in [false, true]:
+        test "without_unix_diag_" & (if withPidfd:
+            "a_pidfd_alone_identifies_the_next_hook" else:
+            "and_without_a_pidfd_the_next_hook_is_refused"):
+          # TEST-ONLY KNOBS, JUSTIFIED: `RUNQUOTA_NIX_HOOK_TEST_NO_UNIX_DIAG`
+          # (and, for the refusal, `RUNQUOTA_NIX_HOOK_TEST_NO_PIDFD`), the
+          # daemon's environment, act as a kernel built without unix_diag
+          # (and below 6.5). With a pidfd the next hook is identified by it
+          # alone and adopts; with neither, it cannot be identified: the
+          # previous hook refuses it and keeps listening, and the queued
+          # holder is not handed on.
+          var fixture: Fixture
+          defer: fixture.stop()
+          fixture.startDaemon(cpus = 2)
+          fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold") &
+            @[(TestNoUnixDiagEnvVar, "1")] &
+            (if withPidfd: @[] else: @[(TestNoPidfdEnvVar, "1")]),
+            builderLog = fixture.root / "builder.log")
+          fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+            cores = 2, maxJobs = 4))
+          let (aFd, ids) = fixture.queueBehind(["b"])
+          discard fixture.acceptRemote()
+          sleep(300)
+          var previous = fixture.nextHook()
+          defer: endRun(previous)
+          fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+            cores = 2, maxJobs = 4))
+          let (b, _) = fixture.writeDrv("b")
+          check fixture.ask(b, willing = true) == "postpone"
+          discard previous.readAvailable(500)
+          if withPidfd:
+            check fixture.transcriptHas("adopted 1 queued holder")
+            check fixture.leaseIds("b") == @[(ids[0], "queued")]
+          else:
+            check previous.runHas("cannot be identified (no unix_diag")
+            check not fixture.transcriptHas("adopted ")
+          fixture.dropLock(aFd)
+
+      test "a_half_closed_connection_is_never_sent_to":
+        # Without unix_diag but with a pidfd (TEST-ONLY KNOB,
+        # `RUNQUOTA_NIX_HOOK_TEST_NO_UNIX_DIAG`), who holds the other end
+        # cannot be seen; the pidfd pins the connector. A child of the worker
+        # connects, forks R, which shuts down its writing (shutdown(2)
+        # SHUT_WR: it still receives), and closes its own copy. The
+        # connection reads as hung up, so nothing is sent on it: the
+        # previous hook spends its attempt and ends its queued holder, and R
+        # receives nothing.
+        var fixture: Fixture
+        defer: fixture.stop()
+        fixture.startDaemon(cpus = 2)
+        fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold") &
+          @[(TestNoUnixDiagEnvVar, "1")],
+          builderLog = fixture.root / "builder.log")
+        fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+          cores = 2, maxJobs = 4))
+        let (aFd, ids) = fixture.queueBehind(["b"])
+        discard fixture.acceptRemote()
+        sleep(300)
+        let firstPid = fixture.hook.process.processID
+        # SIGSTOP/SIGCONT to a hook this test started (see round 6).
+        discard kill(Pid(firstPid), SIGSTOP)
+        let name = fixture.testHandoffName()
+        var direct = startProcess(getAppFilename(), args = [
+          "handoff-connect-fork", name, "handover-shut"], options = {})
+        let helper = direct.processID
+        # THE HELPER AND ITS CHILD, KILLED: its process group.
+        defer:
+          discard kill(Pid(-helper), SIGKILL)
+          discard direct.waitForExit(3000)
+          direct.close()
+        for _ in 0 ..< 50:
+          if fileExists(name & ".forker-ready"): break
+          sleep(100)
+        check fileExists(name & ".forker-ready")
+        sleep(300)
+        discard kill(Pid(firstPid), SIGCONT)
+        for _ in 0 ..< 80:
+          if fileExists(name & ".forked-checked"): break
+          sleep(100)
+        check fileExists(name & ".forked-checked")
+        check not fileExists(name & ".forked-got")
+        # The attempt was spent: the old request is gone.
+        var gone = false
+        for _ in 0 ..< 30:
+          var seen = false
+          for (id, _) in fixture.leaseIds("b"):
+            if id == ids[0]: seen = true
+          if not seen:
+            gone = true
+            break
+          sleep(100)
+        check gone
         fixture.dropLock(aFd)
 
