@@ -70,12 +70,14 @@ struct rq_xunpgen { u_int32_t xug_len; u_int xug_count; u_int64_t xug_gen;
    count, or -errno; -E2BIG when they do not all fit in `cap` or in the
    kernel's answer (a list filled to the brim may have been cut short), so
    a caller never takes part of the list for all of it. */
-static int rq_darwin_list_fds_slack(int pid, int *fds, unsigned *types,
-                                    int cap, int slack) {
+static int rq_darwin_list_fds_room(int pid, int *fds, unsigned *types,
+                                   int cap, int fixed_room) {
   int bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
   if (bytes <= 0) return -(errno ? errno : ESRCH);
-  /* Room for descriptors opened between the two calls. */
-  int room = bytes / (int)sizeof(struct proc_fdinfo) + slack;
+  /* Room for descriptors opened between the two calls (a test may fix
+     it, to make the kernel's answer fill it). */
+  int room = fixed_room > 0 ? fixed_room
+           : bytes / (int)sizeof(struct proc_fdinfo) + 32;
   struct proc_fdinfo *list = calloc((size_t)room, sizeof(struct proc_fdinfo));
   if (list == NULL) return -ENOMEM;
   bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, list,
@@ -92,7 +94,7 @@ static int rq_darwin_list_fds_slack(int pid, int *fds, unsigned *types,
 }
 
 static int rq_darwin_list_fds(int pid, int *fds, unsigned *types, int cap) {
-  return rq_darwin_list_fds_slack(pid, fds, types, cap, 32);
+  return rq_darwin_list_fds_room(pid, fds, types, cap, 0);
 }
 
 /* An AF_UNIX socket fd of `pid`: 1 with its own pcb handle, its peer's
@@ -273,9 +275,9 @@ static int rq_darwin_argmax(void) {
   proc rqListPids(pids: ptr cint; cap: cint): cint {.
     importc: "rq_darwin_list_pids", nodecl.}
   proc rqFdRoom(pid: cint): cint {.importc: "rq_darwin_fd_room", nodecl.}
-  proc rqListFdsSlack(pid: cint; fds: ptr cint; types: ptr cuint; cap,
-                      slack: cint): cint {.
-    importc: "rq_darwin_list_fds_slack", nodecl.}
+  proc rqListFdsRoom(pid: cint; fds: ptr cint; types: ptr cuint; cap,
+                     room: cint): cint {.
+    importc: "rq_darwin_list_fds_room", nodecl.}
   proc rqPidRoom(): cint {.importc: "rq_darwin_pid_room", nodecl.}
   proc rqSocketOwner(pcb, peer: culonglong; uid: var cuint): cint {.
     importc: "rq_darwin_socket_owner", nodecl.}
@@ -337,16 +339,16 @@ static int rq_darwin_argmax(void) {
     for i in 0 ..< int(n):
       result.add(DarwinFd(fd: int(fds[i]), kind: uint32(types[i])))
 
-  proc listFdsForTests*(pid, cap, slack: int; ok: var bool): seq[DarwinFd] =
+  proc listFdsForTests*(pid, cap, room: int; ok: var bool): seq[DarwinFd] =
     ## TEST SEAM for `listFds`'s refusals: `cap` entries of room on this
-    ## side and `slack` spare entries in the kernel's answer. A cap below
-    ## the count, or no slack (a list that fills the answer may have been
-    ## cut short), must be reported as not read.
+    ## side and, when `room` > 0, exactly that many entries in the
+    ## kernel's answer. A cap below the count, or an answer filled to its
+    ## room (which may have been cut short), must be reported as not read.
     ok = false
     var fds = newSeq[cint](max(1, cap))
     var types = newSeq[cuint](max(1, cap))
-    let n = rqListFdsSlack(cint(pid), addr fds[0], addr types[0], cint(cap),
-      cint(slack))
+    let n = rqListFdsRoom(cint(pid), addr fds[0], addr types[0], cint(cap),
+      cint(room))
     if n < 0: return
     ok = true
     for i in 0 ..< int(n):

@@ -1931,12 +1931,12 @@ else:
     suite "remote builders: darwin's descriptor list, its refusals":
       test "too little room on either side is reported as not read":
         var ok = true
-        let all = listFdsForTests(getpid(), 1 shl 16, 32, ok)
+        let all = listFdsForTests(getpid(), 1 shl 16, 0, ok)
         check ok
         check all.len >= 3
         # Fewer entries of room than descriptors: refused, not truncated.
-        discard listFdsForTests(getpid(), 2, 32, ok)
+        discard listFdsForTests(getpid(), 2, 0, ok)
         check not ok
-        # No slack: a kernel answer filled to the brim may have been cut.
-        discard listFdsForTests(getpid(), 1 shl 16, 0, ok)
+        # A kernel answer filled to its room may have been cut short.
+        discard listFdsForTests(getpid(), 1 shl 16, 2, ok)
         check not ok
