@@ -480,12 +480,14 @@ proc macosOwnProcessesSince*(since: MacosTreeMember): seq[MacosTreeMember] =
   else:
     discard since
 
-proc macosEnvironmentHas*(member: MacosTreeMember; entry: string): bool =
-  ## Whether `member` was executed with `entry` ("NAME=value", compared
-  ## whole) in its environment. Reads the process's argument area with
-  ## `sysctl` {CTL_KERN, KERN_PROCARGS2, pid}, the interface `ps -E` uses:
-  ## an `int` argc, the executable path, NUL padding, argc arguments, then
-  ## the environment strings, each NUL-terminated
+proc macosEnvironmentListHas*(member: MacosTreeMember; name,
+                              element: string): bool =
+  ## Whether `member` was executed with `name` in its environment whose
+  ## value, read as a ':'-separated list, holds `element` as one of its
+  ## items. Reads the process's argument area with `sysctl`
+  ## {CTL_KERN, KERN_PROCARGS2, pid}, the interface `ps -E` uses: an `int`
+  ## argc, the executable path, NUL padding, argc arguments, then the
+  ## environment strings, each NUL-terminated
   ## (https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_sysctl.c,
   ## `sysctl_procargsx`; sysctl(3):
   ## https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/sysctl.3.html).
@@ -497,7 +499,7 @@ proc macosEnvironmentHas*(member: MacosTreeMember; entry: string): bool =
   ## process that was found: the identity is checked AFTER the read, so an
   ## answer never describes a process that reused the pid.
   when defined(macosx):
-    if member.pid <= 0 or entry.len == 0:
+    if member.pid <= 0 or name.len == 0 or element.len == 0:
       return false
     var argmax: cint
     var size = csize_t(sizeof(argmax))
@@ -525,19 +527,27 @@ proc macosEnvironmentHas*(member: MacosTreeMember; entry: string): bool =
       inc at
       inc skipped
     # The environment, up to the first empty string.
+    let prefix = name & "="
     var found = false
     while at < length and area[at] != '\0':
       let start = at
       while at < length and area[at] != '\0': inc at
-      if at - start == entry.len and
-          equalMem(addr area[start], unsafeAddr entry[0], entry.len):
-        found = true
-        break
+      let entry = area[start ..< at]
+      if entry.len > prefix.len and entry[0 ..< prefix.len] == prefix:
+        var item = ""
+        for c in entry[prefix.len .. ^1] & ":":
+          if c == ':':
+            if item == element:
+              found = true
+            item = ""
+          else:
+            item.add c
       inc at
     found and stillMacosTreeMember(member)
   else:
     discard member
-    discard entry
+    discard name
+    discard element
     false
 
 proc macosGroupHasStoppedMember*(group: int32): bool =

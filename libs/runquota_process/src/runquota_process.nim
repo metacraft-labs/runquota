@@ -3292,23 +3292,31 @@ when defined(posix):
     ## (`markLeftovers`). Zero-valued: no mark, only what is still found
     ## below the launcher. Inert on Linux, where the subreaper keeps every
     ## orphan below the launcher.
-    entry*: string
-      ## "NAME=value" that the launcher put in the command's environment
-      ## and that no process outside the command's tree can carry.
+    name*: string
+      ## The environment variable, a ':'-separated list, that the launcher
+      ## put `element` in for its command: every process descended from the
+      ## command carries it, including the tree of a nested launcher, which
+      ## appends its own element rather than replacing the list.
+    element*: string
+      ## The launcher's own item in that list, which no process outside
+      ## the command's tree can carry.
     root*: MacosTreeMember
       ## The command's root as launched; every descendant started after it.
 
-  proc markLeftovers*(rootPid: int; entry: string): LeftoverMark =
+  proc markLeftovers*(rootPid: int; name, element: string): LeftoverMark =
     ## The mark of a command just launched as `rootPid` (still this
-    ## process's unreaped child, so its pid names it) with `entry` in its
-    ## environment. Zero-valued off macOS, or when the root cannot be read.
+    ## process's unreaped child, so its pid names it) with `element` in the
+    ## list `name` of its environment. Zero-valued off macOS, or when the
+    ## root cannot be read.
     when defined(macosx):
       if rootPid > 0 and rootPid <= int(high(int32)) and
           readMacosTreeMember(int32(rootPid), result.root):
-        result.entry = entry
+        result.name = name
+        result.element = element
     else:
       discard rootPid
-      discard entry
+      discard name
+      discard element
 
   proc inOwnSession(pid: int; session: Pid): bool =
     ## Whether `pid` is still in `session` (this process's). A process that
@@ -3358,7 +3366,8 @@ when defined(posix):
         seq[MacosTreeMember] =
       ## The live processes the command left: those still found below this
       ## process by ancestry, and those of this user, started since the
-      ## command's root, that carry `mark.entry` in their environment
+      ## command's root, that carry `mark.element` in the list
+      ## `mark.name` of their environment
       ## (re-parented to launchd when their parent exited, which is at once
       ## on macOS). Each environment is read once per process
       ## (`verdicts`), so a re-collection during the grace period costs one
@@ -3369,7 +3378,7 @@ when defined(posix):
         if member.pid != int32(me) and liveMacosTreeMember(member) and
             inOwnSession(int(member.pid), session):
           result.add(member)
-      if mark.entry.len == 0 or mark.root.pid <= 0:
+      if mark.element.len == 0 or mark.root.pid <= 0:
         return
       for member in macosOwnProcessesSince(mark.root):
         if member.pid == int32(me) or member in result or
@@ -3383,7 +3392,7 @@ when defined(posix):
             ours = verdict
             break
         if not known:
-          ours = macosEnvironmentHas(member, mark.entry)
+          ours = macosEnvironmentListHas(member, mark.name, mark.element)
           verdicts.add((member, ours))
         if ours:
           result.add(member)
@@ -3407,7 +3416,8 @@ when defined(posix):
     ## to launchd at once, so after a command is killed nothing it started
     ## is below this process any more. What is ended there is what is still
     ## found below this process, and every process of this user started
-    ## since the command's root that carries `mark.entry` in its environment
+    ## since the command's root that carries `mark.element` in the list
+    ## `mark.name` of its environment
     ## (`macosLeftovers`). A process executed with an environment lacking
     ## it (`env -i`) escapes once its parent has exited, which after the
     ## command's exit is every process it left. Every process is named by

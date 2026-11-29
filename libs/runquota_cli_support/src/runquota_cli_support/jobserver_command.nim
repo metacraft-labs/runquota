@@ -147,6 +147,14 @@ const
     ## Exported to the command: the bridge's FIFO. A nested
     ## `runquota jobserver` that finds it, and finds `MAKEFLAGS` still naming
     ## it, joins this jobserver instead of taking a lease of its own.
+  JobserverTreeEnvVar* = "RUNQUOTA_JOBSERVER_TREE"
+    ## Exported to the command: the FIFO paths of every bridge the command
+    ## runs under, outermost first, ':'-separated. A nested bridge appends
+    ## its own path rather than replacing the list (as it replaces
+    ## `JobserverFifoEnvVar`), so every process of a bridge's tree, a nested
+    ## bridge's tree included, carries that bridge's path: on macOS it is
+    ## how the bridge recognises what its command left once launchd has
+    ## adopted it (`markLeftovers`).
   JobserverSemaphoreEnvVar* = "RUNQUOTA_JOBSERVER_SEMAPHORE"
     ## The Windows sibling of `JobserverFifoEnvVar`: the bridge's semaphore
     ## name. A nested `runquota jobserver` that finds it, and finds `MAKEFLAGS`
@@ -619,6 +627,11 @@ when defined(windows):
       inc taken
     sem.served -= taken
     result = taken
+
+proc treeWith*(inherited, path: string): string =
+  ## `JobserverTreeEnvVar` for a bridge's command: the inherited list with
+  ## the bridge's own FIFO path appended.
+  if inherited.len > 0: inherited & ":" & path else: path
 
 proc slotsForTarget*(targetMilli: uint32): int =
   ## The whole slots a target asks for: never more than it allows (a token
@@ -1529,6 +1542,8 @@ proc runJobserverVerb(args: seq[string];
     let makeflags = bridgeMakeflags(getEnv("MAKEFLAGS"), slots, fifo.path)
     let env = @["MAKEFLAGS=" & makeflags, "CARGO_MAKEFLAGS=" & makeflags,
       JobserverFifoEnvVar & "=" & fifo.path,
+      JobserverTreeEnvVar & "=" & treeWith(getEnv(JobserverTreeEnvVar),
+        fifo.path),
       WidthEnvVar & "=" & $slots, StatsKeyEnvVar & "=" & statsKey]
     if options.verbose:
       say("runquota jobserver: lease " & $lease.id.value &
@@ -1614,8 +1629,8 @@ proc runJobserverVerb(args: seq[string];
         # The FIFO path is in a fresh 0700 `mkdtemp` directory that exists
         # until this bridge removes it, so no process outside the command's
         # tree can carry this entry.
-        mark = markLeftovers(int(child.info.processId),
-          JobserverFifoEnvVar & "=" & fifo.path)
+        mark = markLeftovers(int(child.info.processId), JobserverTreeEnvVar,
+          fifo.path)
       let markDelay = testMarkRunningDelayMillis()
       if markDelay > 0:
         say("runquota jobserver: test knob " &

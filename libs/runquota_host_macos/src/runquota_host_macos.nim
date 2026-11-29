@@ -145,6 +145,6 @@ export process_telemetry.readMacosProcessDiskIo,
   process_telemetry.readMacosTreeMember,
   process_telemetry.liveMacosTreeMember,
   process_telemetry.macosOwnProcessesSince,
-  process_telemetry.macosEnvironmentHas,
   process_telemetry.macosGroupHasStoppedMember,
+  process_telemetry.macosEnvironmentListHas,
   process_tracker
