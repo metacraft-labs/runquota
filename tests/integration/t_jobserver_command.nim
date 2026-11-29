@@ -17,6 +17,14 @@
 ## process limit would refuse the command's own fork too); skipping it
 ## leaves exactly the state a failed fork leaves.
 ##
+## ONE PRELOADED SHIM, JUSTIFIED. `stop_after_bg_is_followed` preloads
+## `tests/support/delay_sigcont_shim.c` (built here from source) into the
+## bridge, delaying the return of its kill(-group, SIGCONT). The defect it
+## guards against is an ordering inside the bridge (stop reports cleared
+## after the command is continued) that loses only when the command's next
+## stop is reported within microseconds; nothing outside the bridge can
+## widen that window, and the shim changes nothing but the timing.
+##
 ## THE TEST BINARY AS A HELPER. With `RQJS_HELPER=setsid-sleep` in its
 ## environment this binary starts a session of its own (`setsid`) and sleeps:
 ## a daemon a command leaves behind, made without a `setsid(1)` tool, which
@@ -35,8 +43,8 @@
 ## rather than skips, since a skip here would read as a bridge that works.
 
 when defined(posix):
-  import std/[algorithm, json, monotimes, os, osproc, posix, streams,
-    strtabs, strutils, times, unittest]
+  import std/[algorithm, json, monotimes, os, osproc, posix, sequtils,
+    streams, strtabs, strutils, times, unittest]
 
   import runquota_client
   import daemon_binary
@@ -1705,12 +1713,26 @@ when defined(posix):
       var daemon = startDaemon("rqjsbg", 4000)
       defer: daemon.stop()
       defer: daemon.endLeaseGroups()
+      # The shim (see the file header) holds the bridge for 300 ms right
+      # after each kill(-group, SIGCONT), so the command's next stop is
+      # reported before the bridge's next step, every time.
+      let shim = daemon.root / "delay_sigcont_shim.so"
+      let mark = daemon.root / "shim.loaded"
+      let build = execCmdEx(quoteShell(requireTool("cc")) & " -shared -fPIC -o " &
+        quoteShell(shim) & " " &
+        quoteShell(currentSourcePath().parentDir.parentDir / "support" /
+          "delay_sigcont_shim.c"))
+      prerequisite build.exitCode == 0, "cannot build the shim: " & build.output
+      let preload = when defined(macosx): "DYLD_INSERT_LIBRARIES"
+                    else: "LD_PRELOAD"
       var shell = daemon.interactiveShell()
       defer: shell.finish()
       # The terminal access is retried, as in
       # `a_background_read_is_followed`: on macOS one interrupted by the
       # background stop fails once continued instead of being restarted.
-      shell.send(quoteShell(cliPath()) & " jobserver -- sh -c " &
+      shell.send(preload & "=" & quoteShell(shim) & " DELAYCONT_US=300000 " &
+        "DELAYCONT_MARK=" & quoteShell(mark) & " " &
+        quoteShell(cliPath()) & " jobserver -- sh -c " &
         "'n=0; until stty -echo </dev/tty; do n=$((n+1)); " &
         "[ $n -lt 10 ] || break; done; echo OK$((1+1))' &\n")
       prerequisite daemon.awaitRunningLease() > 0, "the bridge never ran"
@@ -1731,6 +1753,9 @@ when defined(posix):
       let ok = shell.expect("OK2", 20)
       checkpoint shell.output
       check ok
+      # The shim was loaded and delayed the bridge: the test tested what it
+      # means to.
+      check fileExists(mark)
       check daemon.awaitNoLeases()
 
     test "fg_after_bg_hands_the_terminal: ^Z, bg, then fg gives the command " &
@@ -1743,6 +1768,8 @@ when defined(posix):
       shell.send(quoteShell(cliPath()) & " jobserver -- sh -c " &
         "'echo STA$((1+1)); sleep 3; read x </dev/tty; echo GOT$((1+1))=$x'\n")
       check shell.expect("STA2", 60)
+      let child = daemon.awaitRunningLease()
+      prerequisite child > 0, "the bridge's lease never reported a child"
       shell.pump(500)
       shell.send("\x1a")
       check shell.expect("Stopped", 15)
@@ -1750,8 +1777,12 @@ when defined(posix):
       shell.send("bg\n")
       shell.pump(500)
       shell.send("fg\n")
+      # The terminal is the command's again at once, while it still sleeps
+      # and before it touches the terminal: a bridge that handed it on only
+      # at the command's next terminal stop would pass the read below too.
+      check shell.awaitHandedTo(child, 2)
       # The command's sleep ends about two seconds later, in front.
-      shell.pump(4000)
+      shell.pump(3000)
       shell.send("hello\n")
       let got = shell.expect("GOT2=hello", 20)
       checkpoint shell.output
@@ -1797,9 +1828,14 @@ when defined(posix):
       let outLog = daemon.root / "out.log"
       let bridgePidFile = daemon.root / "bridge.pid"
       let inner = daemon.root / "inner.sh"
+      # A RETRYING reader: `dd` names the error, so the log shows whether
+      # each read was refused (EIO, the outcome alone) or interrupted by a
+      # stop (EINTR) and tried again.
       writeFile(inner, "set -m\n" & quoteShell(cliPath()) &
-        " jobserver -- sh -c " & quoteShell("sleep 1; stty -echo </dev/tty; " &
-          "echo STTY-RC=$?; sleep 1; echo X-DONE") & " >" & quoteShell(outLog) &
+        " jobserver -- sh -c " & quoteShell("sleep 1; n=0; " &
+          "until dd if=/dev/tty of=/dev/null bs=1 count=1; do " &
+          "n=$((n+1)); [ $n -lt 20 ] || break; done; echo TRIES=$n; " &
+          "echo X-DONE") & " >" & quoteShell(outLog) &
         " 2>&1 &\necho $! > " & quoteShell(bridgePidFile) & "\nexit 0\n")
       var shell = daemon.interactiveShell()
       defer: shell.finish()
@@ -1814,10 +1850,12 @@ when defined(posix):
         if sample >= 0.0: share = sample
         done = fileExists(outLog) and "X-DONE" in readFile(outLog)
         if not done: shell.pump(200)
-      checkpoint (if fileExists(outLog): readFile(outLog) else: "no output") &
-        "\nCPU share " & $share
+      let output = if fileExists(outLog): readFile(outLog) else: ""
+      checkpoint output & "\nCPU share " & $share
       check done
       check share < 0.5
+      check "Input/output error" in output
+      check "Interrupted" notin output
       check daemon.awaitNoLeases()
 
     test "keyboard_interrupt_reaches_the_pipeline: ^C on a bridged command " &
@@ -1852,11 +1890,20 @@ when defined(posix):
         "run and acquire":
       var daemon = startDaemon("rqjsig", 4000)
       defer: daemon.stop()
+      let rq = quoteShell(cliPath())
       for verb in ["jobserver --", "run --", "acquire --cpu 1000 --mem 64MiB --"]:
-        let run = daemon.bashLine(quoteShell(cliPath()) & " " & verb &
+        let run = daemon.bashLine(rq & " " & verb &
           " sh -c 'kill -INT $$; echo SURVIVED$((1+1))' & wait", 60)
         checkpoint verb & ": " & run.output
         check "SURVIVED2" in run.output
+      # A bridge inside it that joins its jobserver executes its command in
+      # place; the command keeps SIGINT ignored there too.
+      let nested = daemon.bashLine(rq & " jobserver -- sh -c " &
+        quoteShell(rq & " jobserver --verbose -- sh -c " &
+          quoteShell("kill -INT $$; echo SURVIVED$((1+1))")) & " & wait", 60)
+      checkpoint "nested: " & nested.output
+      check "joining the jobserver" in nested.output
+      check "SURVIVED2" in nested.output
 
     test "shared_group_setsid_leftover_is_spared: a process the command " &
         "left in a session of its own outlives the bridge":
@@ -1879,6 +1926,10 @@ when defined(posix):
 
     test "shared_group_orphans_are_reaped: an orphan that exits while the " &
         "command still runs does not stay a zombie of the bridge":
+      # On macOS this holds by the platform: an orphan goes to launchd,
+      # never to the bridge, so the bridge has no adopted zombie to reap.
+      # The test still runs there, as a check that nothing the bridge does
+      # leaves a zombie child of its own.
       var daemon = startDaemon("rqjsz2", 4000)
       defer: daemon.stop()
       var bridge = startProcess(cliPath(), env = daemon.env,
@@ -1897,6 +1948,117 @@ when defined(posix):
           inc zombies
       check bridge.waitForExit(30_000) == 0
       check zombies == 0
+
+    test "tostop_bridge_message_does_not_spin: with `stty tostop`, a " &
+        "message the bridge writes while its command holds the terminal " &
+        "neither loops nor stops the job":
+      # The daemon is lost while the command runs, so a verbose resizable
+      # bridge says it cannot report its width, from a group that is not in
+      # front of a terminal with TOSTOP set.
+      var daemon = startDaemon("rqjstt", 4000)
+      defer: daemon.stop()
+      defer: daemon.endLeaseGroups()
+      var shell = daemon.interactiveShell()
+      defer: shell.finish()
+      shell.send("stty tostop\n")
+      check shell.expect("rqjs$ ", 15)
+      shell.send(quoteShell(cliPath()) & " jobserver --verbose --width 1:2 " &
+        "-- sh -c 'sleep 4; echo DONE$((1+1))'; echo RC=$((7+$?))\n")
+      let child = daemon.awaitRunningLease()
+      prerequisite child > 0, "the bridge's lease never reported a child"
+      prerequisite shell.awaitHandedTo(child), "no hand-over"
+      let bridgePid = parentOf(child)
+      daemon.killDaemon()
+      var share = -1.0
+      let until = getMonoTime() + initDuration(seconds = 15)
+      var done = false
+      while not done and getMonoTime() < until:
+        let sample = cpuShareOf(bridgePid)
+        if sample >= 0.0: share = sample
+        done = "RC=7" in shell.output
+        if not done: shell.pump(200)
+      checkpoint shell.output & "\nCPU share " & $share
+      check "DONE2" in shell.output
+      check done
+      check "cannot report the width" in shell.output
+      check share < 0.5
+
+    test "broken_stderr_does_not_end_the_command: a bridge whose standard " &
+        "error is a pipe nobody reads runs its command to its end":
+      var daemon = startDaemon("rqjsse", 4000)
+      defer: daemon.stop()
+      let flag = daemon.root / "finished"
+      let rc = daemon.root / "rc"
+      # Standard error goes into a pipe whose reader has exited, so every
+      # write the verbose bridge makes fails (EPIPE).
+      # The bridge starts half a second after `true` has exited.
+      let run = daemon.bashLine("{ sleep 0.5; " & quoteShell(cliPath()) &
+        " jobserver --verbose -- sh -c " &
+        quoteShell("sleep 1; echo yes > " & quoteShell(flag)) &
+        " >/dev/null; echo $? > " & quoteShell(rc) & "; } 2>&1 | true", 60,
+        daemon.env.withVars({"RUNQUOTA_TEST_MARK_RUNNING_DELAY_MS": "500"}))
+      checkpoint run.output
+      let finished = fileExists(flag)
+      check finished
+      check fileExists(rc) and readFile(rc).strip() == "0"
+
+    test "stopped_leftover_is_continued_before_it_is_killed: a leftover " &
+        "that stopped itself acts on the SIGTERM within the grace period":
+      # Without a SIGCONT beside it, a SIGTERM waits for a stopped process
+      # to be continued, so it would only be ended by SIGKILL.
+      for leader in [true, false]:
+        var daemon = startDaemon("rqjssc", 4000)
+        defer: daemon.stop()
+        let termed = daemon.root / "termed"
+        let leftover = "trap " & quoteShell("echo TERMED > " &
+          quoteShell(termed) & "; exit 0") & " TERM; kill -STOP $$; " &
+          "sleep 300 & wait"
+        let command = @[cliPath(), "jobserver", "--", "sh", "-c",
+          "sh -c " & quoteShell(leftover) & " >/dev/null 2>&1 & " &
+          "sleep 1; exit 0"]
+        if leader:
+          # A group of its own: the bridge leads it (`endLeftovers`).
+          var bridge = spawnSession(command, daemon.env, terminal = false,
+            logPath = daemon.root / "bridge.log")
+          defer: bridge.finish()
+          check bridge.awaitExit(30)
+        else:
+          # In its caller's group: by pid (`endDescendants`). The caller
+          # leads a group of its own, so the stopped leftover never sits in
+          # this process's group.
+          var caller = spawnSession(@[requireTool("sh"), "-c",
+            command.mapIt(quoteShell(it)).join(" ")], daemon.env,
+            terminal = false, logPath = daemon.root / "caller.log")
+          defer: caller.finish()
+          check caller.awaitExit(30)
+        let until = getMonoTime() + initDuration(seconds = 3)
+        while not fileExists(termed) and getMonoTime() < until:
+          sleep(50)
+        checkpoint "leader: " & $leader
+        check fileExists(termed)
+
+    test "nested_bridge_leftovers_are_ended: what a nested bridge's command " &
+        "leaves is ended even when the outer command exits first":
+      # The inner bridge takes a lease of its own (MAKEFLAGS emptied, so it
+      # does not join). The outer command exits while the inner one runs;
+      # the inner command has left a process that ignores SIGTERM.
+      var daemon = startDaemon("rqjsnb", 4000)
+      defer: daemon.stop()
+      let rq = quoteShell(cliPath())
+      let pidFile = daemon.root / "stubborn.pid"
+      let inner = "(trap '' TERM; exec sleep 300) >/dev/null 2>&1 & " &
+        "echo $! > " & quoteShell(pidFile) & "; sleep 30"
+      let run = daemon.bashLine(rq & " jobserver -- sh -c " &
+        quoteShell("MAKEFLAGS= " & rq & " jobserver -- sh -c " &
+          quoteShell(inner) & " & sleep 1; exit 0"), 60)
+      checkpoint run.output
+      let stubborn = pidFromFile(pidFile)
+      prerequisite stubborn > 0, "the inner command never started"
+      let gone = goneWithin(stubborn, 6)
+      check gone
+      if not gone:
+        # Only under a defect: the process THIS test's command started.
+        discard kill(Pid(stubborn), SIGKILL)
 
 else:
   echo "t_jobserver_command: POSIX only"
