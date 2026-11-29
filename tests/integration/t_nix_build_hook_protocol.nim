@@ -382,7 +382,7 @@ when defined(linux) or defined(macosx):
 
   if paramCount() >= 2 and paramStr(1) in ["handoff-connect",
       "handoff-squat-full", "handoff-probe", "handoff-serve-bad",
-      "handoff-hold", "handoff-connect-close"]:
+      "handoff-hold", "handoff-connect-close", "handoff-connect-fork"]:
     # Nothing of the test's: its pipes (the shell's output, a hook's
     # input) must not stay open in a process the test does not wait for.
     closeInheritedFds()
@@ -409,6 +409,21 @@ when defined(linux) or defined(macosx):
       discard fcntl(fd.cint, F_SETFL, fcntl(fd.cint, F_GETFL) or O_NONBLOCK)
       var buffer = newString(65536)
       while posix.recv(fd, addr buffer[0], buffer.len, 0) > 0: discard
+      quit(0)
+    of "handoff-connect-fork":
+      # Connects, forks a child that keeps the connection open (and says
+      # whether anything came on it), writes the child's pid, and exits.
+      let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+      if connect(fd, cast[ptr SockAddr](addr address), length) != 0:
+        echo "connect failed"
+        quit(2)
+      let child = fork()
+      if child == 0:
+        var buffer = newString(64)
+        let got = posix.recv(fd, addr buffer[0], buffer.len, 0)
+        if got > 0: writeFile(paramStr(2) & ".forked-got", $got)
+        while true: sleep(1000)
+      echo "child ", child
       quit(0)
     of "handoff-connect-close":
       # Connects and closes at once; then exits, or with a third argument
@@ -3001,10 +3016,15 @@ int main(int argc, char **argv) {
           if fileExists(outPath) and "closed" in readFile(outPath): break
           sleep(100)
         if not linger:
+          # Reaped, not merely a zombie, so the reaped answer is what the
+          # hook gets (EINVAL before Linux 6.16, a stale pidfd from 6.16).
+          var reaped = false
           for _ in 0 ..< 50:
-            if not processLive(closer): break
+            if kill(Pid(closer), 0) != 0 and errno == ESRCH:
+              reaped = true
+              break
             sleep(100)
-          check not processLive(closer)
+          check reaped
         discard kill(Pid(firstPid), SIGCONT)
         sleep(500)
         var previous = fixture.nextHook()
@@ -3184,4 +3204,68 @@ int main(int argc, char **argv) {
       check (getMonoTime() - started).inMilliseconds < 1000
       check not fixture.transcriptHas("handoff")
       check not fixture.transcriptHas("adopted")
+
+  suite "the holder handoff, review round 10":
+    when defined(linux):
+      test "a_reaped_peer_whose_child_keeps_the_connection_is_refused":
+        # (After the reviewer's case, review of 21f3fc3..802dfc3.) A process
+        # of the daemon's user connects, forks a child that inherits the
+        # connection, and exits; it is reaped. The kernel can no longer name
+        # it, its pid may already name another process (a child of the
+        # worker, say), and its connection is still open. It must be refused
+        # without being judged by its pid ("exited while it was being
+        # identified", not "is not a child"), sent nothing, and the listener
+        # kept, so the real next hook still adopts. A reused pid cannot be
+        # arranged from a test; the message shows the pid was not consulted.
+        var fixture: Fixture
+        defer: fixture.stop()
+        fixture.startDaemon(cpus = 2)
+        fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold") &
+          @[(TestNoPidFallbackEnvVar, "1")],
+          builderLog = fixture.root / "builder.log")
+        fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+          cores = 2, maxJobs = 4))
+        let (aFd, ids) = fixture.queueBehind(["b"])
+        discard fixture.acceptRemote()
+        sleep(300)
+        let firstPid = fixture.hook.process.processID
+        # SIGSTOP/SIGCONT to a hook this test started (see round 6).
+        discard kill(Pid(firstPid), SIGSTOP)
+        let name = fixture.testHandoffName()
+        let outPath = fixture.root / "forker.out"
+        let forker = fixture.startDetached(["handoff-connect-fork", name],
+          outPath)
+        var child = 0
+        for _ in 0 ..< 50:
+          if fileExists(outPath):
+            for line in readFile(outPath).splitLines():
+              if line.startsWith("child "): child = parseInt(line[6 .. ^1])
+          if child > 0: break
+          sleep(100)
+        check child > 0
+        # THE CHILD, KILLED: a process this test's helper started.
+        defer:
+          if child > 0: discard kill(Pid(child), SIGKILL)
+        var reaped = false
+        for _ in 0 ..< 50:
+          if kill(Pid(forker), 0) != 0 and errno == ESRCH:
+            reaped = true
+            break
+          sleep(100)
+        check reaped
+        discard kill(Pid(firstPid), SIGCONT)
+        sleep(500)
+        var previous = fixture.nextHook()
+        defer: endRun(previous)
+        fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+          cores = 2, maxJobs = 4))
+        let (b, _) = fixture.writeDrv("b")
+        check fixture.ask(b, willing = true) == "postpone"
+        discard previous.readAvailable(500)
+        check previous.runHas("exited while it was being identified")
+        check fixture.transcriptHas("adopted 1 queued holder")
+        check fixture.leaseIds("b") == @[(ids[0], "queued")]
+        # Nothing reached the stranger's child.
+        check not fileExists(name & ".forked-got")
+        fixture.dropLock(aFd)
 

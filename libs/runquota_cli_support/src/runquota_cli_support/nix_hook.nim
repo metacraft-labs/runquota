@@ -3905,10 +3905,12 @@ static int rq_ho_peer(int fd, int *pid, int *uid) {
    refers to the very process that connected, so it cannot be confused with
    a later process given the same pid. The kernel installs it close-on-exec
    (`pidfd_prepare` -> `__pidfd_prepare`, `get_unused_fd_flags(O_CLOEXEC)`,
-   kernel/fork.c). Errors: -EINVAL when the peer has no task any more, i.e.
-   it has been reaped (`pidfd_prepare`'s `pid_has_task` check; measured on
-   Linux 6.12, 2026-11-29), -ESRCH from kernels that report a gone task
-   that way; -ENOPROTOOPT where the kernel lacks the option, and on darwin,
+   kernel/fork.c). A reaped peer: before Linux 6.16, -EINVAL (it has no
+   task any more: `pidfd_prepare`'s `pid_has_task` check; measured on Linux
+   6.12, 2026-11-29); from 6.16 a stale pidfd (PIDFD_STALE) that already
+   polls readable, so `pidfdExited` decides. -ESRCH is accepted as "gone"
+   as defence only. -ENOPROTOOPT where the kernel lacks the option, and on
+   darwin,
    which has no pidfds; anything else (-EMFILE, -ENFILE, -EPERM from a
    seccomp filter, -ENODATA with no peer pid recorded) says nothing about
    the peer. See net/core/sock.c, `sk_getsockopt`, case SO_PEERPIDFD:
@@ -4049,8 +4051,8 @@ static int rq_ho_is_pipe(int fd) {
       ## deadline. Linux raises 1 to its floor (4608 bytes); darwin refuses
       ## 1 (EMSGSIZE), so its tests use 512.
     TestNoPidFallbackEnvVar* = "RUNQUOTA_NIX_HOOK_TEST_NO_PID_FALLBACK"
-      ## TEST-ONLY. In the hook's environment (any non-empty value): the
-      ## accepting hook never falls back to its peer's pid to learn whether
+      ## TEST-ONLY. In the daemon's environment, inherited by the hook (any
+      ## non-empty value): the accepting hook never falls back to its peer's pid to learn whether
       ## the peer has exited, so a test sees the pidfd path decide alone
       ## (a peer whose pidfd cannot be had then counts as running).
     TestHandoffIgnoreOkEnvVar* = "RUNQUOTA_NIX_HOOK_TEST_HANDOFF_IGNORE_OK"
@@ -4248,6 +4250,11 @@ static int rq_ho_is_pipe(int fd) {
         peerHungUp(fd):
       gone = true
       return "has exited before it could be identified"
+    if reaped:
+      # Reaped, but its connection is still open: a child it forked holds
+      # it. Its pid may already name another process, which must not be
+      # judged in its place; refused, and the listener kept.
+      return "exited while it was being identified"
     let parent = parentOf(int(pid))
     let parentStart = if parent > 0: workerStartOf(parent) else: ""
     # Read through the pid: still the peer only if the peer is still
