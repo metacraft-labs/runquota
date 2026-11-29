@@ -3847,7 +3847,8 @@ static int rq_ho_listen(const char *path, int len) {
 /* A NON-BLOCKING connection to `path`: a listener whose backlog is full
    (EAGAIN) or a connection that would wait (EINPROGRESS) is given up at
    once, so no listener can hold the hook. The socket stays non-blocking;
-   every read and write on it waits through poll(2), under a deadline. */
+   the reads on it wait through poll(2) under the handoff's deadline, and
+   its one write (`ok`, two bytes) is to an empty send buffer. */
 static int rq_ho_connect(const char *path, int len) {
   struct sockaddr_un a;
   socklen_t alen = rq_ho_addr(&a, path, len);
@@ -3861,11 +3862,13 @@ static int rq_ho_connect(const char *path, int len) {
   return fd;
 }
 
+/* An accepted connection, non-blocking: every send on it waits through
+   poll(2) under the handoff's deadline (`sendHolders`). */
 static int rq_ho_accept(int lfd) {
   int fd = accept(lfd, NULL, NULL);
   if (fd < 0) return -errno;
   fcntl(fd, F_SETFD, FD_CLOEXEC);
-  fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
+  fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
   return fd;
 }
 
@@ -3915,12 +3918,16 @@ static int rq_ho_send(int fd, const void *buf, int len, const int *fds,
 
 /* Reads up to `len` bytes and the descriptors that came with them (made
    close-on-exec). Returns the bytes read, or -errno: -EMSGSIZE when the
-   ancillary data was cut (MSG_CTRUNC: more descriptors than room), with
-   every descriptor received closed. *nfds is the count kept. */
+   ancillary data was cut (MSG_CTRUNC) or held more than `maxfds`, with
+   every descriptor received closed. *nfds is the count kept. The control
+   buffer has room for 64 descriptors, far more than a record may carry,
+   because darwin installs every descriptor sent even when the buffer
+   cannot show them (a message cut short leaks what it cannot show); 64
+   leaves a sender that sends more than that the only way to leak. */
 static int rq_ho_recv(int fd, void *buf, int len, int *fds, int maxfds,
                       int *nfds) {
   struct msghdr m; struct iovec v;
-  char control[CMSG_SPACE(4 * sizeof(int))];
+  char control[CMSG_SPACE(64 * sizeof(int))];
   memset(&m, 0, sizeof m);
   v.iov_base = buf; v.iov_len = (size_t)len;
   m.msg_iov = &v; m.msg_iovlen = 1;
@@ -3933,6 +3940,7 @@ static int rq_ho_recv(int fd, void *buf, int len, int *fds, int maxfds,
   for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
     if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
     int count = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+    if (count < 0) count = 0;
     /* A cut message's header may claim more descriptors than reached the
        buffer (darwin): read only what is in it, never past it. */
     int *got = (int *)CMSG_DATA(c);
@@ -4068,11 +4076,16 @@ static int rq_ho_is_pipe(int fd) {
     (if dir.len > 0: dir else: handoffDir()) /
       ($workerPid & "-" & workerStart & ".sock")
 
-  proc removeStaleHandoffs*(dir: string) =
+  proc removeStaleHandoffs*(dir: string;
+      startOf: proc (pid: int): string {.nimcall.} = workerStartOf) =
     ## Removes the sockets and lock files in `dir` whose worker is gone:
     ## `<pid>-<start>.sock` / `.lock` where the process `pid` does not
     ## exist or started at another time. A hook killed while listening
-    ## leaves its socket file behind; this is what removes it.
+    ## leaves its socket file behind; this is what removes it, and it is
+    ## also what removes lock files (a hook never removes its own: see
+    ## `closeHandoff`). `startOf` reads a process's start time ("" when it
+    ## cannot); a test seam, so a live process whose start cannot be read
+    ## can be arranged.
     try:
       for kind, path in walkDir(dir):
         if kind == pcDir: continue
@@ -4086,7 +4099,16 @@ static int rq_ho_is_pipe(int fd) {
         var pid = 0
         try: pid = parseInt(stem[0 ..< dash])
         except ValueError: continue
-        if workerStartOf(pid) != stem[dash + 1 .. ^1]:
+        if pid <= 0: continue
+        # Only a worker PROVEN gone: no such process (ESRCH), or one whose
+        # start time is read and differs (the pid was reused). A failed
+        # read proves nothing, and removes nothing.
+        let gone =
+          if kill(Pid(pid), 0) != 0 and errno == ESRCH: true
+          else:
+            let start = startOf(pid)
+            start.len > 0 and start != stem[dash + 1 .. ^1]
+        if gone:
           discard posix.unlink(path.cstring)
     except OSError:
       discard
@@ -4151,6 +4173,32 @@ static int rq_ho_is_pipe(int fd) {
   proc noListener(): HandoffListener =
     HandoffListener(fd: -1, lockFd: -1)
 
+  proc sendBounded(conn: cint; record: string; fds: openArray[cint];
+                   deadline: MonoTime): bool =
+    ## One record on the non-blocking connection, by `deadline`: the
+    ## descriptors ride with its first byte (`rq_ho_send`), and what a
+    ## short send leaves is sent on, waiting through poll(2).
+    var sent = 0
+    var first = true
+    while sent < record.len:
+      let left = int((deadline - getMonoTime()).inMilliseconds)
+      if left <= 0: return false
+      var pfd = [TPollfd(fd: conn, events: POLLOUT)]
+      if poll(addr pfd[0], Tnfds(1), cint(left)) <= 0: continue
+      var n: cint
+      if first:
+        n = rqHoSend(conn, unsafeAddr record[0], cint(record.len),
+          (if fds.len > 0: unsafeAddr fds[0] else: nil), cint(fds.len))
+      else:
+        n = cint(posix.send(SocketHandle(conn), unsafeAddr record[sent],
+          record.len - sent, 0))
+        if n < 0: n = -cint(errno)
+      if n == -EAGAIN or n == -EINTR: continue
+      if n <= 0: return false
+      first = false
+      sent += int(n)
+    true
+
   proc sendHolders(state: var HookState; conn: cint; sent: var int): bool =
     ## The previous hook's side, once the peer is checked: one record per
     ## pending holder (its derivation, event and buffered output, with its
@@ -4163,23 +4211,20 @@ static int rq_ho_is_pipe(int fd) {
       if text.len > 0: dieAfter = parseInt(text)
     except ValueError:
       discard
+    let deadline = getMonoTime() + initDuration(milliseconds = HandoffMillis)
     for drv, holder in state.pending:
       if holder.input < 0 or holder.output.fd < 0: return false
       let payload = drv & "\0" & holder.event & "\0" & holder.output.buffer
       if payload.len > HandoffRecordLimit: return false
-      let record = u32(payload.len) & payload
-      var fds = [holder.input, holder.output.fd]
-      if rqHoSend(conn, unsafeAddr record[0], cint(record.len), addr fds[0],
-          2) != cint(record.len):
+      if not sendBounded(conn, u32(payload.len) & payload,
+          [holder.input, holder.output.fd], deadline):
         return false
       inc sent
       if dieAfter >= 0 and sent >= dieAfter:
         exitnow(9)   # test-only: die mid-handoff
-    let last = u32(0)
-    if rqHoSend(conn, unsafeAddr last[0], 4, nil, 0) != 4: return false
+    if not sendBounded(conn, u32(0), [], deadline): return false
     var ok = ""
-    let acknowledged = readFull(conn, ok, 2, getMonoTime() +
-      initDuration(milliseconds = HandoffMillis)) and ok == "ok"
+    let acknowledged = readFull(conn, ok, 2, deadline) and ok == "ok"
     acknowledged and getEnv(TestHandoffIgnoreOkEnvVar).len == 0
 
   proc letGo(state: var HookState; handedOff: var seq[Process]) =
@@ -4200,16 +4245,23 @@ static int rq_ho_is_pipe(int fd) {
         holder.closeHandles()
     state.pending.clear()
 
-  proc offerHolders(state: var HookState; listener: cint;
-                    handedOff: var seq[Process]; notes: var seq[string]):
-      bool =
-    ## One connection on the handoff socket. True once this hook's pending
-    ## holders are no longer its own: handed off, or sent part-way (then
-    ## let go, never ended: the next hook may own them). A peer that fails
-    ## the checks is refused (warned once per hook) and the socket kept
-    ## for the real next hook.
-    let conn = rqHoAccept(listener)
-    if conn < 0: return false
+  proc closeHandoff(listener: var HandoffListener)
+
+  var ONoFollowHo {.importc: "O_NOFOLLOW", header: "<fcntl.h>".}: cint
+
+  proc offerHolders(state: var HookState; listener: var HandoffListener;
+                    handedOff: var seq[Process]; notes: var seq[string]) =
+    ## One connection on the handoff socket. A peer that fails the checks
+    ## is refused (warned once per hook) and the socket kept for the real
+    ## next hook. A peer that passes them gets this hook's ONE attempt: the
+    ## hook stops listening and releases the lock first (so a newer hook of
+    ## the worker can listen at once, and a dead connection cannot keep
+    ## this one listening), then sends. Afterwards the pending holders are
+    ## no longer offered to anyone: handed off; or sent part-way, then let
+    ## go without being ended (the next hook may own them); or, when not
+    ## one was sent, ended at once.
+    let conn = rqHoAccept(listener.fd)
+    if conn < 0: return
     defer: discard posix.close(conn)
     let problem = state.checkPeer(conn)
     if problem.len > 0:
@@ -4219,13 +4271,15 @@ static int rq_ho_is_pipe(int fd) {
         notes.add(nixLogLine("runquota: a process that " & problem &
           " connected to the holder handoff socket; refused (further " &
           "refusals by this hook are not reported)") & "\n")
-      return false
+      return
+    closeHandoff(listener)
     var sent = 0
     let handed = state.sendHolders(conn, sent)
     if handed or sent > 0:
       state.letGo(handedOff)
-      return true
-    false
+    else:
+      for _, holder in state.pending: holder.endHolder()
+      state.pending.clear()
 
   proc adoptHolders(state: var HookState) =
     ## The next hook's side, right after the preamble: the previous hook's
@@ -4258,9 +4312,9 @@ static int rq_ho_is_pipe(int fd) {
         var pfd = [TPollfd(fd: conn, events: POLLIN)]
         if poll(addr pfd[0], Tnfds(1), cint(left)) <= 0: continue
         var header = newString(4)
-        var fds: array[4, cint]
+        var fds: array[64, cint]
         var nfds: cint = 0
-        let n = rqHoRecv(conn, addr header[0], 4, addr fds[0], 4, nfds)
+        let n = rqHoRecv(conn, addr header[0], 4, addr fds[0], 64, nfds)
         if n < 0 and -n == EAGAIN: continue
         proc closeReceived() =
           for i in 0 ..< int(nfds): discard posix.close(fds[i])
@@ -4319,7 +4373,10 @@ static int rq_ho_is_pipe(int fd) {
     ## holders; the directory fails `handoffDirProblem` (warned); or an
     ## older hook of this worker is still listening (it holds the lock:
     ## one listener per worker; its holders are offered, this hook's are
-    ## ended at the end of its remote build). Stale files of gone workers
+    ## ended at once by `relayAccepted`). An older hook releases the lock
+    ## the moment a checked peer connects, before sending, so a newer hook
+    ## is refused only while the older one still waits for its next hook.
+    ## Stale files of gone workers
     ## are removed first, and a stale socket at this worker's name (its
     ## lock free) is replaced.
     result = noListener()
@@ -4332,7 +4389,7 @@ static int rq_ho_is_pipe(int fd) {
       return
     removeStaleHandoffs(dir)
     let lock = posix.open((name & ".lock").cstring,
-      O_RDWR or O_CREAT or O_CLOEXEC, 0o600)
+      O_RDWR or O_CREAT or O_CLOEXEC or ONoFollowHo, 0o600)
     if lock < 0:
       chainWarn("holder handoff disabled: cannot open its lock (" &
         osErrorMsg(osLastError()) & ")")
@@ -4341,7 +4398,7 @@ static int rq_ho_is_pipe(int fd) {
       discard posix.close(lock)
       try:
         stderr.write(nixLogLine("runquota: an older hook of this worker " &
-          "still offers its holders; this hook's are not handed off",
+          "still offers its holders; this hook's queued holders are ended",
           level = 4) & "\n")
       except IOError:
         discard
@@ -4353,6 +4410,9 @@ static int rq_ho_is_pipe(int fd) {
       chainWarn("holder handoff disabled: cannot listen on its socket (" &
         osErrorMsg(OSErrorCode(-fd)) & ")")
       return
+    # The socket file itself is the user's alone too (the directory is what
+    # keeps others out; this is a second wall).
+    discard chmod(name.cstring, 0o600)
     var info: Stat
     if stat(name.cstring, info) != 0:
       discard posix.close(fd)
@@ -4364,7 +4424,10 @@ static int rq_ho_is_pipe(int fd) {
   proc closeHandoff(listener: var HandoffListener) =
     ## Stops listening, once (a second call does nothing): unlinks the
     ## socket file only if it is still the one this hook bound (same device
-    ## and inode), then releases the lock.
+    ## and inode), then releases the lock. The lock FILE stays: a hook that
+    ## unlinked it would race a newer hook that has just opened it (the
+    ## newer one would lock an unlinked file while a third locks a new one);
+    ## `removeStaleHandoffs` removes it once the worker is gone.
     if listener.fd < 0: return
     discard posix.close(listener.fd)
     listener.fd = -1
@@ -4393,6 +4456,12 @@ static int rq_ho_is_pipe(int fd) {
     ## read (it waits); nothing is dropped.
     var listener = state.openHandoff()
     var handedOff: seq[Process] = @[]
+    if listener.fd < 0:
+      # No handoff for this hook: its queued holders will never be claimed
+      # (the worker's later `try`s go to a new hook), so they are ended now,
+      # not at the end of the remote build; their derivations request again.
+      for _, holder in state.pending: holder.endHolder()
+      state.pending.clear()
     defer:
       closeHandoff(listener)
       for _, holder in state.pending:
@@ -4443,8 +4512,7 @@ static int rq_ho_is_pipe(int fd) {
         if errno == EINTR: continue
         break
       if listener.fd >= 0 and (fds[1].revents and POLLIN) != 0:
-        if state.offerHolders(listener.fd, handedOff, notes):
-          closeHandoff(listener)
+        state.offerHolders(listener, handedOff, notes)
       if notes.len > 0 and atLineStart:
         for note in notes: pendingOut.add(note)
         notes = @[]

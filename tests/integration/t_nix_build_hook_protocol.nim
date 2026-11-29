@@ -421,34 +421,70 @@ when defined(linux) or defined(macosx):
         quit(2)
       echo "serving"
       let conn = accept(fd, nil, nil).cint
-      var sent: seq[string] = @[]
-      proc pipeEnds(): array[2, cint] =
-        doAssert pipe(result) == 0
-        var info: Stat
-        for pipeEnd in result:
-          discard fstat(pipeEnd, info)
-          sent.add($info.st_ino)
+      # Every descriptor it sends is one end of a fresh pipe (or socket
+      # pair), and it keeps ONLY the other end: a sent read end, or socket,
+      # that someone still holds makes a write to the kept end succeed; a
+      # sent write end still held keeps the kept read end from reaching end
+      # of file. Once its sent copies are closed, `leaked` counts what the
+      # hook kept.
+      var sentEnds: seq[cint] = @[]
+      var probes: seq[(cint, bool)] = @[]   # (kept end, kept is a writer)
+      proc ends(n: int; sockets = false): seq[cint] =
+        for k in 0 ..< n:
+          var pair: array[2, cint]
+          if sockets:
+            doAssert socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0
+            result.add(pair[0])
+            probes.add((pair[1], true))
+          else:
+            doAssert pipe(pair) == 0
+            if k mod 2 == 0:
+              result.add(pair[0])           # send the read end
+              probes.add((pair[1], true))   # keep the writer
+            else:
+              result.add(pair[1])           # send the write end
+              probes.add((pair[0], false))  # keep the reader
+        for e in result: sentEnds.add(e)
       case variant
       of "sockets":
-        var pair: array[2, cint]
-        doAssert socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0
-        sendRecord(conn, "/nix/store/x-s.drv\0\0", pair)
+        sendRecord(conn, "/nix/store/x-s.drv\0\0", ends(2, sockets = true))
       of "sixfds":
-        # More descriptors than the receiver has room for: its ancillary
-        # data is cut (MSG_CTRUNC).
-        let p1 = pipeEnds()
-        let p2 = pipeEnds()
-        let p3 = pipeEnds()
-        sendRecord(conn, "/nix/store/x-t.drv\0\0",
-          [p1[0], p1[1], p2[0], p2[1], p3[0], p3[1]])
+        # More descriptors than a record may carry (darwin installs them
+        # all even when the receiver's buffer cannot show them).
+        sendRecord(conn, "/nix/store/x-t.drv\0\0", ends(6))
+      of "duplicate":
+        # Two records for one derivation: the second is refused, and the
+        # first one's descriptors must not be kept either.
+        sendRecord(conn, "/nix/store/x-d.drv\0\0", ends(2))
+        sendRecord(conn, "/nix/store/x-d.drv\0\0", ends(2))
+      of "endfds":
+        # A good record, then an end record that carries descriptors: not
+        # an end, so nothing is adopted.
+        sendRecord(conn, "/nix/store/x-e.drv\0\0", ends(2))
+        sendRecord(conn, "", ends(2))
       else:
-        # The same pipe pair in every record (the kernel duplicates it per
+        # One pair of ends in every record (the kernel duplicates them per
         # message), one record more than the limit.
-        let p = pipeEnds()
+        let pair = ends(2)
         for i in 0 .. HandoffHolderLimit:
-          sendRecord(conn, "/nix/store/x-" & $i & ".drv\0\0", p)
-      sendRecord(conn, "", [])
-      writeFile(paramStr(2) & ".sent", sent.join(" "))
+          sendRecord(conn, "/nix/store/x-" & $i & ".drv\0\0", pair)
+      if variant != "endfds":
+        sendRecord(conn, "", [])
+      for e in sentEnds: discard posix.close(e)
+      var leaked = -1
+      for _ in 0 ..< 100:
+        leaked = 0
+        for (kept, isWriter) in probes:
+          discard fcntl(kept, F_SETFL, fcntl(kept, F_GETFL) or O_NONBLOCK)
+          if isWriter:
+            if posix.write(kept, cstring("x"), 1) == 1: inc leaked
+          else:
+            var c: char
+            if posix.read(kept, addr c, 1) < 0 and errno == EAGAIN:
+              inc leaked
+        if leaked == 0: break
+        sleep(100)
+      writeFile(paramStr(2) & ".leak", $leaked)
       while true: sleep(1000)
 
   type
@@ -1297,7 +1333,11 @@ when defined(linux) or defined(macosx):
 
   proc fakeEnv(fixture: Fixture; actions: string):
       seq[(string, string)] =
-    @[(FakeLogVar, fixture.root / "remote.log"), (FakeActionsVar, actions)]
+    ## The fake's log and plan, and the hooks' temporary directory: the
+    ## fixture's own, so the handoff directory under it is this case's and
+    ## nothing left on the host (another run's directory) changes it.
+    @[(FakeLogVar, fixture.root / "remote.log"), (FakeActionsVar, actions),
+      ("TMPDIR", fixture.root)]
 
   proc remoteLog(fixture: Fixture): seq[string] =
     if fileExists(fixture.root / "remote.log"):
@@ -2119,11 +2159,9 @@ int main(int argc, char **argv) {
 
   proc handoffEnv(fixture: Fixture; actions: string; holdMillis = 8000):
       seq[(string, string)] =
-    ## The fake's plan, a remote build held `holdMillis`, and the hooks'
-    ## temporary directory (darwin's handoff sockets live under it for an
-    ## unprivileged daemon).
-    fixture.fakeEnv(actions) & @[("RQTEST_FAKE_HOLD_MILLIS", $holdMillis),
-      ("TMPDIR", fixture.root)]
+    ## The fake's plan (with the hooks' temporary directory, see
+    ## `fakeEnv`) and a remote build held `holdMillis`.
+    fixture.fakeEnv(actions) & @[("RQTEST_FAKE_HOLD_MILLIS", $holdMillis)]
 
   proc testHandoffName(fixture: Fixture): string =
     ## The name both hooks use: this test is their worker.
@@ -2338,7 +2376,11 @@ int main(int argc, char **argv) {
       # sudoers allows it without a password). Both are prerequisites. The
       # directory's parents are opened to others for this case, so only
       # the directory's own mode stands between them: the mutation that
-      # creates it 0777 lets the bind through and fails this case.
+      # creates it 0777 lets the bind through and fails this case. The
+      # connect half has two walls, the directory and the socket file's
+      # own mode (0600): the mutation that opens both (directory 0777,
+      # socket 0777) lets the connect through and fails it too; opening
+      # either one alone does not.
       let base = "/tmp" / ("rqhandoff-" & $getCurrentProcessId())
       createDir(base)
       setFilePermissions(base, {fpUserRead, fpUserWrite, fpUserExec,
@@ -2442,31 +2484,43 @@ int main(int argc, char **argv) {
       check fixture.leaseIds("c").len == 0
       fixture.dropLock(aFd)
 
-    when defined(macosx):
-      test "a_handoff_directory_open_to_others_disables_the_handoff":
-        var fixture: Fixture
-        defer: fixture.stop()
-        fixture.startDaemon(cpus = 2)
-        let dir = fixture.root / ("runquota-nix-hook-" & $geteuid())
-        createDir(dir)
-        setFilePermissions(dir, {fpUserRead, fpUserWrite, fpUserExec,
-          fpGroupRead, fpGroupExec, fpOthersRead, fpOthersExec})
-        fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold"),
-          builderLog = fixture.root / "builder.log")
-        fixture.send(remotePreamble("local?real=" & fixture.root / "store",
-          cores = 2, maxJobs = 4))
-        let (aFd, ids) = fixture.queueBehind(["b"])
-        discard fixture.acceptRemote()
-        var previous = fixture.nextHook()
-        defer: endRun(previous)
-        fixture.send(remotePreamble("local?real=" & fixture.root / "store",
-          cores = 2, maxJobs = 4))
-        let (b, _) = fixture.writeDrv("b")
-        check fixture.ask(b, willing = true) == "postpone"
-        check not fixture.transcriptHas("adopted ")
-        check previous.runHas("open to others")
-        discard previous.process.waitForExit(15_000)
-        fixture.dropLock(aFd)
+    test "a_handoff_directory_open_to_others_disables_the_handoff":
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      let dir = fixture.root / ("runquota-nix-hook-" & $geteuid())
+      createDir(dir)
+      setFilePermissions(dir, {fpUserRead, fpUserWrite, fpUserExec,
+        fpGroupRead, fpGroupExec, fpOthersRead, fpOthersExec})
+      fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold"),
+        builderLog = fixture.root / "builder.log")
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (aFd, ids) = fixture.queueBehind(["b"])
+      discard fixture.acceptRemote()
+      var previous = fixture.nextHook()
+      defer: endRun(previous)
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (b, _) = fixture.writeDrv("b")
+      check fixture.ask(b, willing = true) == "postpone"
+      check not fixture.transcriptHas("adopted ")
+      check previous.runHas("open to others")
+      # Not listening, the previous hook ended its queued holder at once,
+      # not at the end of its 8 s remote build: the next hook's try made a
+      # new request, and the old one is gone.
+      var oldGone = false
+      for _ in 0 ..< 20:
+        var seen = false
+        for (id, _) in fixture.leaseIds("b"):
+          if id == ids[0]: seen = true
+        if not seen:
+          oldGone = true
+          break
+        sleep(100)
+      check oldGone
+      check previous.process.running   # its remote build still runs
+      fixture.dropLock(aFd)
 
   suite "the holder handoff, review round 5":
     test "two_overlapping_remote_builds_hand_the_holder_on_twice":
@@ -2654,7 +2708,7 @@ int main(int argc, char **argv) {
         limit.rlim_cur = typeof(limit.rlim_cur)(min(8192,
           int(limit.rlim_max)))
         discard setrlimit(RLIMIT_NOFILE, limit)
-      for variant in ["sockets", "sixfds", "many"]:
+      for variant in ["sockets", "sixfds", "duplicate", "endfds", "many"]:
         var fixture: Fixture
         defer: fixture.stop()
         fixture.startDaemon(cpus = 2)
@@ -2685,20 +2739,134 @@ int main(int argc, char **argv) {
              $fixture.hook.process.peekExitCode()) & "; it wrote: " &
             fixture.hook.transcript.join(" | ") & fixture.hook.buffer)
         check not fixture.transcriptHas("adopted ")
-        when defined(linux):
-          for _ in 0 ..< 30:
-            if fileExists(name & ".sent"): break
-            sleep(100)
-          let sent = readFile(name & ".sent").splitWhitespace()
-          var kept: seq[string] = @[]
-          for _, path in walkDir("/proc" / $fixture.hook.process.processID /
-              "fd"):
-            try:
-              let link = expandSymlink(path)
-              for ino in sent:
-                if link == "pipe:[" & ino & "]": kept.add(link)
-            except OSError:
-              discard
-          check kept.len == 0
-          if kept.len > 0: checkpoint(variant & " kept " & kept.join(" "))
+        # Nothing it was sent is kept open, on either platform: probed by
+        # the sender (see `handoff-serve-bad`).
+        for _ in 0 ..< 150:
+          if fileExists(name & ".leak"): break
+          sleep(100)
+        let leak = if fileExists(name & ".leak"):
+                     readFile(name & ".leak").strip() else: "no report"
+        check leak == "0"
+        if leak != "0": checkpoint(variant & " leaked " & leak)
         fixture.dropLock(aFd)
+
+  suite "the holder handoff, review round 6":
+    test "a_slow_handoff_does_not_leave_the_older_hook_listening":
+      # (The reviewer's case, review of f24a621..7bac34c.) The previous hook
+      # is stopped when the next one connects, so the next one times out,
+      # adopts nothing and asks again; then the previous hook resumes and
+      # accepts that dead connection. It must use its one attempt: stop
+      # listening, release the lock, find the peer gone and end its holders
+      # at once, so no duplicate request is left and the next hook can
+      # listen and hand on at its own accept.
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      fixture.startHook(extraEnv = fixture.handoffEnv(
+        "accept-hold:20000;accept-hold:20000"),
+        builderLog = fixture.root / "builder.log")
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (aFd, ids) = fixture.queueBehind(["b"])
+      discard fixture.acceptRemote()
+      sleep(300)
+      let firstPid = fixture.hook.process.processID
+      # THE FOURTH SIGNAL THIS FILE SENDS: SIGSTOP and SIGCONT to a hook
+      # this test started, to make its handoff slow.
+      discard kill(Pid(firstPid), SIGSTOP)
+      var first = fixture.nextHook()
+      defer:
+        discard kill(Pid(firstPid), SIGCONT)
+        endRun(first)
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (b, _) = fixture.writeDrv("b")
+      check fixture.ask(b, willing = true) == "postpone"
+      check not fixture.transcriptHas("adopted ")
+      discard kill(Pid(firstPid), SIGCONT)
+      # One request for b remains: the next hook's.
+      var single = false
+      var mine = -1
+      for _ in 0 ..< 30:
+        let now = fixture.leaseIds("b")
+        if now.len == 1 and now[0][0] != ids[0]:
+          single = true
+          mine = now[0][0]
+          break
+        sleep(100)
+      check single
+      # The next hook accepts a foreign derivation and can listen: the hook
+      # after it adopts b with that request.
+      let (g, _) = fixture.writeDrv("g")
+      check fixture.ask(g, willing = true, platform = ForeignSystem) ==
+        "accept"
+      check fixture.nextLine() == FakeMachine
+      fixture.send(wireStrings([]) & wireStrings(["out"]))
+      fixture.hook.process.inputStream.close()
+      sleep(300)
+      var second = fixture.nextHook()
+      defer: endRun(second)
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      check fixture.ask(b, willing = true) == "postpone"
+      check fixture.transcriptHas("adopted 1 queued holder")
+      check fixture.leaseIds("b") == @[(mine, "queued")]
+      fixture.dropLock(aFd)
+
+    test "one_listener_per_worker":
+      # While a hook of the worker listens (here stopped, so its next hook
+      # never reached it), a newer hook that accepts does not displace it:
+      # it does not listen (it says so) and ends its own queued holder at
+      # once. The older one's socket is left in place.
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      fixture.startHook(extraEnv = fixture.handoffEnv(
+        "accept-hold:20000;accept-hold:20000"),
+        builderLog = fixture.root / "builder.log")
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (aFd, _) = fixture.queueBehind(["b"])
+      discard fixture.acceptRemote()
+      sleep(300)
+      let name = fixture.testHandoffName()
+      var before: Stat
+      check stat(name.cstring, before) == 0
+      let firstPid = fixture.hook.process.processID
+      discard kill(Pid(firstPid), SIGSTOP)   # (see the previous case)
+      var first = fixture.nextHook()
+      defer:
+        discard kill(Pid(firstPid), SIGCONT)
+        endRun(first)
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (c, _) = fixture.writeDrv("c")
+      let cLock = fixture.takeLock(fixture.root / "store" /
+        (repeat('o', 32) & "-c.lock"))
+      discard cLock
+      check fixture.ask(c, willing = true) == "postpone"
+      var cIds: seq[int] = @[]
+      for _ in 0 ..< 20:
+        for (id, _) in fixture.leaseIds("c"): cIds.add(id)
+        if cIds.len > 0: break
+        sleep(100)
+      check cIds.len == 1
+      let (g, _) = fixture.writeDrv("g")
+      check fixture.ask(g, willing = true, platform = ForeignSystem) ==
+        "accept"
+      check fixture.transcriptHas("an older hook of this worker")
+      check fixture.nextLine() == FakeMachine
+      # Its queued holder was ended at once.
+      var cGone = false
+      for _ in 0 ..< 20:
+        if fixture.leaseIds("c").len == 0:
+          cGone = true
+          break
+        sleep(100)
+      check cGone
+      # The older hook's socket is the same file.
+      var after: Stat
+      check stat(name.cstring, after) == 0
+      check after.st_ino == before.st_ino
+      fixture.dropLock(aFd)
+

@@ -1989,3 +1989,28 @@ else:
       # A socket file in the handoff directory, on both platforms (Linux
       # used an abstract name until review).
       check handoffName(42, "777", "/d") == "/d/42-777.sock"
+
+    test "stale cleanup removes only what is proven gone":
+      # A failed read of a live process's start time proves nothing: its
+      # files stay. Removed: a pid with no process (ESRCH), and a live pid
+      # whose start time is read and differs (the pid was reused). The
+      # reader is the seam: it fails for every pid here, except where a
+      # start time is given.
+      let dir = createTempDir("rqstale", "")
+      defer: removeDir(dir)
+      let me = getCurrentProcessId()
+      writeFile(dir / ($me & "-1.sock"), "")         # live, read fails
+      writeFile(dir / ($me & "-1.sock.lock"), "")
+      writeFile(dir / "1-1.sock", "")                # pid 1: EPERM, live
+      writeFile(dir / "999999-1.sock", "")           # no such process
+      writeFile(dir / "999999-1.sock.lock", "")
+      removeStaleHandoffs(dir, proc (pid: int): string = "")
+      check fileExists(dir / ($me & "-1.sock"))
+      check fileExists(dir / ($me & "-1.sock.lock"))
+      check fileExists(dir / "1-1.sock")
+      check not fileExists(dir / "999999-1.sock")
+      check not fileExists(dir / "999999-1.sock.lock")
+      # Read, and different: removed.
+      removeStaleHandoffs(dir, proc (pid: int): string = "2")
+      check not fileExists(dir / ($me & "-1.sock"))
+      check not fileExists(dir / ($me & "-1.sock.lock"))
