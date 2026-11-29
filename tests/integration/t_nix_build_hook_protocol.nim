@@ -36,9 +36,55 @@
 ##   and the one after gets a fresh lease. Mutation that fails it: claiming
 ##   without the holder's confirmation.
 ##
-## NO MOCKS. The hook, its holders and the daemon are the shipped binaries;
-## the worker is this process, writing exactly what Nix's `HookInstance` and
-## `DerivationBuildingGoal::tryBuildHook` write.
+## NO MOCKS but one. The hook, its holders and the daemon are the shipped
+## binaries; the worker is this process, writing exactly what Nix's
+## `HookInstance` and `DerivationBuildingGoal::tryBuildHook` write.
+##
+## THE FAKE REMOTE BUILDER, JUSTIFIED. The remote-builder cases (suite "the
+## remote-builder chain") need the hook's child, `nix __build-remote`, to
+## answer `# postpone`, `# decline-permanently`, something that is not a
+## reply, or to die after reading a `try` or while idle, at a chosen
+## moment, and to record exactly what it received (the preamble byte for
+## byte, the `try`, the input paths, its argv, process group and open
+## descriptors). The real one does none of that on demand. So the child is
+## this binary, which the hook runs because it is the worker's executable
+## (or `$NIX_BIN_DIR/nix`, a link to it) and which then speaks the protocol
+## as `src/nix/build-remote/build-remote.cc` does (`fakeRemoteBuilder`).
+## The real `nix __build-remote`, with a real remote store, is covered by
+## `t_nix_daemon_builds_within_budget` ("remote_and_local_builds_together").
+##
+## * `a_foreign_derivation_is_built_by_the_remote_builder_without_a_lease`
+##   -- a derivation for a platform this host does not build is relayed
+##   with its features and accepted; the hook passes on the machine line,
+##   the remote builder's messages, the rest of the conversation and its
+##   exit status; no lease is taken, the queued holder of a local
+##   derivation is ended at the accept and the claimed one is kept; the
+##   remote builder got the preamble byte for byte, ran as the worker's
+##   executable with the hook's verbosity, in the hook's process group,
+##   with descriptors 0, 1, 2, 4 and 5 only, and its descriptor 4 reached
+##   the worker's builder log. Mutations that fail it: a hook that declines
+##   what it cannot build (before chaining); one that relays to a child
+##   started without the preamble, or that passes it the hook's other
+##   descriptors.
+## * `nix_bin_dir_names_the_remote_builder_when_set` -- `$NIX_BIN_DIR/nix`
+##   comes first, as for Nix's own default hook.
+## * `a_local_derivation_takes_a_lease_and_the_remote_builder_is_not_started`
+##   -- by `system`, `extra-platforms` and `system-features`; nothing is
+##   started. Mutation that fails it: relaying every derivation.
+## * `without_builders_a_foreign_derivation_is_declined_and_nothing_started`.
+## * `the_remote_builders_answers_are_relayed_but_decline_permanently_is_not`
+##   -- `# postpone` and `# decline` pass, with the lines before them;
+##   `# decline-permanently` becomes `# decline`, no later derivation is
+##   relayed, and a local one is still leased. Mutation that fails it:
+##   passing `# decline-permanently` on.
+## * `a_remote_builder_that_dies_or_misbehaves_is_declined_and_replaced` --
+##   one that dies after reading a `try`, and one that answers something
+##   that is not a reply and then hangs, are each answered `# decline` at
+##   once with a warning, and the next `try` starts a new one; one that
+##   exits while idle is replaced silently. Mutations that fail it: waiting
+##   for a reply that never comes; not restarting.
+## * `a_failed_remote_build_fails_the_hook_with_its_status` -- the hook
+##   exits with the remote builder's status (3).
 ##
 ## * `a_queued_holder_dies_with_a_killed_hook` -- the worker kills the hook
 ##   while one holder is claimed and one queued: the queued one dies and
@@ -163,6 +209,143 @@ when defined(linux) or defined(macosx):
   proc flockCall(fd: cint; operation: cint): cint {.
     importc: "flock", header: "<sys/file.h>".}
 
+  # -------------------------------------------------------------------------
+  # The fake remote builder: this binary, run by the hook as
+  # `<program> __build-remote <verbosity>` (see the header for why it is a
+  # fake). It speaks the build-hook protocol as `nix __build-remote` does
+  # (`src/nix/build-remote/build-remote.cc`): the settings preamble, then
+  # `try` requests answered on standard error, and after `# accept` the
+  # machine line, the inputs and wanted outputs, and its exit status. It
+  # records what it received in `FakeLogVar`'s file and answers as
+  # `FakeActionsVar` says: `;`-separated lists, the k-th for the k-th child
+  # started, each a `,`-separated list of answers to its successive tries.
+  # -------------------------------------------------------------------------
+
+  const
+    FakeLogVar = "RQTEST_FAKE_REMOTE_LOG"
+    FakeActionsVar = "RQTEST_FAKE_REMOTE_ACTIONS"
+    FakeMachine = "rq-fake-machine://builder"
+
+  proc fakeRecord(line: string) =
+    let log = open(getEnv(FakeLogVar), fmAppend)
+    log.write(line & "\n")
+    log.close()
+
+  proc fakeSay(line: string) =
+    stderr.write(line & "\n")
+    stderr.flushFile()
+
+  proc fakeReadRaw(input: Stream; raw: var string): string =
+    ## One wire string, also appended raw (length, bytes, padding) to `raw`.
+    let length = input.readWireU64()
+    raw.add(wireU64(length))
+    result = input.readStr(int(length))
+    raw.add(result)
+    let padding = (8 - int(length mod 8)) mod 8
+    raw.add(input.readStr(padding))
+
+  proc fakeOpenFds(): seq[int] =
+    ## The descriptors this process was started with, by `fcntl(F_GETFD)`
+    ## (portable; read before this process opens anything).
+    for fd in 0 ..< 256:
+      if fcntl(cint(fd), F_GETFD) >= 0: result.add(fd)
+
+  proc fakeRemoteBuilder(): int =
+    let fds = fakeOpenFds()
+    var index = 0
+    if fileExists(getEnv(FakeLogVar)):
+      for line in lines(getEnv(FakeLogVar)):
+        if line.startsWith("start "): inc index
+    fakeRecord("start " & $index & " argv0=" & paramStr(0) & " verbosity=" &
+      (if paramCount() >= 2: paramStr(2) else: "") & " ppid=" &
+      $getppid() & " pgrp=" & $getpgrp() & " fds=" & fds.join(","))
+    let input = newFileStream(stdin)
+    # The preamble, kept raw, as `build-remote` reads it.
+    var raw = ""
+    while true:
+      let flag = input.readWireU64()
+      raw.add(wireU64(flag))
+      if flag == 0: break
+      discard fakeReadRaw(input, raw)
+      discard fakeReadRaw(input, raw)
+    writeFile(getEnv(FakeLogVar) & ".preamble." & $index, raw)
+    let plans = getEnv(FakeActionsVar).split(';')
+    let actions = (if index < plans.len: plans[index] else: "decline").split(',')
+    var tries = 0
+    while true:
+      var word = ""
+      try:
+        word = input.readStr(int(input.readWireU64()))
+        discard input.readStr((8 - word.len mod 8) mod 8)
+      except IOError, EOFError:
+        fakeRecord("eof")
+        return 0
+      if word != "try":
+        fakeRecord("eof")
+        return 0
+      var ignored = ""
+      let willing = input.readWireU64()
+      let platform = fakeReadRaw(input, ignored)
+      let drv = fakeReadRaw(input, ignored)
+      var features: seq[string] = @[]
+      for _ in 0'u64 ..< input.readWireU64():
+        features.add(fakeReadRaw(input, ignored))
+      fakeRecord("try " & $willing & " " & platform & " " & drv & " " &
+        features.join(","))
+      let action = if tries < actions.len: actions[tries] else: actions[^1]
+      inc tries
+      case action
+      of "decline", "postpone", "decline-permanently":
+        fakeSay("@nix " & $(%*{"action": "msg", "level": 1,
+          "msg": "rq-fake-remote: " & action & " " & drv}))
+        fakeSay("# " & action)
+      of "plain-decline":
+        # A line that is not a structured message: passed on as it is.
+        fakeSay("rq-fake-remote plain line for " & drv)
+        fakeSay("# decline")
+      of "decline-exit":
+        fakeSay("# decline")
+        fakeRecord("exiting idle")
+        return 0
+      of "die":
+        fakeRecord("dying before the reply")
+        return 7
+      of "bad":
+        fakeSay("# maybe")
+        # A misbehaving builder that would then hang: the hook must not
+        # wait for it.
+        sleep(30_000)
+        return 0
+      of "accept", "accept-fail":
+        fakeSay("@nix " & $(%*{"action": "msg", "level": 1,
+          "msg": "rq-fake-remote: connecting for " & drv}))
+        fakeSay("# accept")
+        fakeSay(FakeMachine)
+        var inputs, outputs: seq[string] = @[]
+        for _ in 0'u64 ..< input.readWireU64():
+          inputs.add(fakeReadRaw(input, ignored))
+        for _ in 0'u64 ..< input.readWireU64():
+          outputs.add(fakeReadRaw(input, ignored))
+        fakeRecord("accepted inputs=" & inputs.join(",") & " outputs=" &
+          outputs.join(","))
+        # The remote's build log goes to descriptor 4, as `log-fd=4` makes
+        # the remote store's ssh write it (`machines.cc`).
+        discard posix.write(cint(4), cstring("rq-fake-builder-output " & drv &
+          "\n"), ("rq-fake-builder-output " & drv & "\n").len)
+        fakeSay("@nix " & $(%*{"action": "msg", "level": 0,
+          "msg": "rq-fake-remote: built " & drv}))
+        # The worker closes its end after the wanted outputs.
+        var rest = ""
+        try: rest = input.readAll()
+        except IOError: discard
+        fakeRecord("stdin closed after " & $rest.len & " more bytes")
+        return (if action == "accept": 0 else: 3)
+      else:
+        fakeSay("# decline")
+
+  if paramCount() >= 1 and paramStr(1) == "__build-remote":
+    quit(fakeRemoteBuilder())
+
   type
     HookRun = object
       process: Process
@@ -195,7 +378,9 @@ when defined(linux) or defined(macosx):
 
   proc startHook(fixture: var Fixture; unknownBoundMillis = 0;
                  unknownBoundText = ""; claimDelayMillis = 0;
-                 killDelayMillis = 0) =
+                 killDelayMillis = 0;
+                 extraEnv: openArray[(string, string)] = [];
+                 builderLog = "") =
     ## The hook, with an environment that carries secrets and a session
     ## group of its own, as a daemon's might -- and nothing else of this
     ## process's, so that whatever a holder carries beyond the endpoint
@@ -220,9 +405,21 @@ when defined(linux) or defined(macosx):
       # Test-only: the hook waits this long before it kills a holder whose
       # confirmation was late (see the header).
       env["RUNQUOTA_NIX_HOOK_TEST_KILL_DELAY_MILLIS"] = $killDelayMillis
+    for (key, value) in extraEnv: env[key] = value
     fixture.hookEnv = env
-    fixture.hook.process = startProcess(cliPath(), args = [HookVerb, "0"],
-      env = env, options = {poStdErrToStdOut})
+    if builderLog.len == 0:
+      fixture.hook.process = startProcess(cliPath(), args = [HookVerb, "0"],
+        env = env, options = {poStdErrToStdOut})
+    else:
+      # As Nix starts its hook (`HookInstance`): descriptor 4 is the
+      # builder-output pipe's write side and 5 its read side. Here 4 is a
+      # file the test reads afterwards and 5 is `/dev/null`. `exec`, so the
+      # hook is the process this test started and the test is its parent,
+      # as the worker is.
+      env["RQTEST_BUILDER_LOG"] = builderLog
+      fixture.hook.process = startProcess("/bin/sh", args = ["-c",
+        "exec \"$0\" \"$@\" 4>>\"$RQTEST_BUILDER_LOG\" 5</dev/null",
+        cliPath(), HookVerb, "0"], env = env, options = {poStdErrToStdOut})
     fixture.hook.started = true
 
   proc stop(fixture: var Fixture) =
@@ -260,9 +457,11 @@ when defined(linux) or defined(macosx):
       wireU64(1) & wireString("store") & wireString(store) &
       wireU64(0)
 
-  proc tryRequest(drvPath: string; willing: bool): string =
+  proc tryRequest(drvPath: string; willing: bool;
+                  platform = "x86_64-linux";
+                  features: openArray[string] = []): string =
     wireString("try") & wireU64(if willing: 1 else: 0) &
-      wireString("x86_64-linux") & wireString(drvPath) & wireStrings([])
+      wireString(platform) & wireString(drvPath) & wireStrings(features)
 
   proc nextReply(fixture: var Fixture; elapsed: var int): string =
     ## The hook's next `# ` reply, with how long it took; every other line
@@ -289,9 +488,11 @@ when defined(linux) or defined(macosx):
       if got <= 0: return ""
       fixture.hook.buffer.add(chunk[0 ..< got])
 
-  proc ask(fixture: var Fixture; drvPath: string; willing: bool): string =
+  proc ask(fixture: var Fixture; drvPath: string; willing: bool;
+           platform = "x86_64-linux";
+           features: openArray[string] = []): string =
     ## One `try`, answered within the bound.
-    fixture.send(tryRequest(drvPath, willing))
+    fixture.send(tryRequest(drvPath, willing, platform, features))
     var elapsed = 0
     result = fixture.nextReply(elapsed)
     check result.len > 0
@@ -954,3 +1155,335 @@ when defined(linux) or defined(macosx):
           check fields[1] == $SpecFreeProbes
           check parseInt(fields[2]) <= HolderDecisionBoundMillis
       check noHoldersLeft(fixture.rqSocket)
+
+  # -------------------------------------------------------------------------
+  # The remote-builder chain (Build-Engine § Nix daemon builds under leases,
+  # "Remote builders"): with the fake remote builder above.
+  # -------------------------------------------------------------------------
+
+  const
+    LocalSystem = "x86_64-linux"
+      ## The preamble's `system`, a string: the host's own does not matter,
+      ## the hook judges the platform the worker sends against it.
+    ForeignSystem = "rq-foreign-system"
+
+  proc remotePreamble(store: string; cores, maxJobs: int;
+                      builders = "ssh-ng://rq-fake " & ForeignSystem): string =
+    ## `preamble` plus what decides where a derivation is built. The
+    ## settings are in the worker's order (sorted by name, as
+    ## `globalConfig.getSettings` fills a `std::map`).
+    wireU64(1) & wireString("access-tokens") & wireString(SettingSecret) &
+      wireU64(1) & wireString("builders") & wireString(builders) &
+      wireU64(1) & wireString("build-poll-interval") & wireString("1") &
+      wireU64(1) & wireString("cores") & wireString($cores) &
+      wireU64(1) & wireString("experimental-features") &
+      wireString("nix-command") &
+      wireU64(1) & wireString("extra-big") &
+      wireString(repeat('z', 2 * 1024 * 1024)) &
+      wireU64(1) & wireString("extra-platforms") & wireString("i686-linux") &
+      wireU64(1) & wireString("max-jobs") & wireString($maxJobs) &
+      wireU64(1) & wireString("netrc-file") &
+      wireString("/run/secrets/" & EnvSecret) &
+      wireU64(1) & wireString("store") & wireString(store) &
+      wireU64(1) & wireString("system") & wireString(LocalSystem) &
+      wireU64(1) & wireString("system-features") &
+      wireString("benchmark big-parallel") &
+      wireU64(0)
+
+  proc fakeEnv(fixture: Fixture; actions: string):
+      seq[(string, string)] =
+    @[(FakeLogVar, fixture.root / "remote.log"), (FakeActionsVar, actions)]
+
+  proc remoteLog(fixture: Fixture): seq[string] =
+    if fileExists(fixture.root / "remote.log"):
+      for line in lines(fixture.root / "remote.log"): result.add(line)
+
+  proc remoteStarts(fixture: Fixture): seq[string] =
+    for line in fixture.remoteLog():
+      if line.startsWith("start "): result.add(line)
+
+  proc remoteTries(fixture: Fixture): seq[string] =
+    for line in fixture.remoteLog():
+      if line.startsWith("try "): result.add(line)
+
+  proc field(line, name: string): string =
+    for part in line.splitWhitespace():
+      if part.startsWith(name & "="): return part[name.len + 1 .. ^1]
+    ""
+
+  proc nextLine(fixture: var Fixture): string =
+    ## The hook's next line of any kind ("" at the end or after the bound).
+    let started = getMonoTime()
+    let fd = cint(fixture.hook.process.outputHandle)
+    while true:
+      let nl = fixture.hook.buffer.find('\n')
+      if nl >= 0:
+        result = fixture.hook.buffer[0 ..< nl]
+        fixture.hook.buffer = fixture.hook.buffer[nl + 1 .. ^1]
+        fixture.hook.transcript.add(result)
+        return
+      let left = 2 * ReplyBoundMillis -
+        int((getMonoTime() - started).inMilliseconds)
+      if left <= 0: return ""
+      var fds = [TPollfd(fd: fd, events: POLLIN)]
+      if poll(addr fds[0], Tnfds(1), cint(left)) <= 0: continue
+      var chunk = newString(4096)
+      let got = posix.read(fd, addr chunk[0], chunk.len)
+      if got <= 0: return ""
+      fixture.hook.buffer.add(chunk[0 ..< got])
+
+  proc drainToEnd(fixture: var Fixture) =
+    ## Everything the hook writes until it closes its output.
+    while fixture.nextLine().len > 0 or fixture.hook.buffer.len > 0:
+      discard
+
+  proc transcriptHas(fixture: Fixture; text: string): bool =
+    for line in fixture.hook.transcript:
+      if text in line: return true
+    false
+
+  proc leaseLabels(fixture: Fixture): seq[string] =
+    let (code, text) = cli(privateEnv(fixture.rqSocket), ["leases", "--json"])
+    prerequisite code == 0, "runquota leases failed: " & text
+    for lease in parseJson(text)["leases"]:
+      result.add(lease["label"].getStr())
+
+  proc leaseLocal(fixture: var Fixture; drv: string): string =
+    ## Asks until a local derivation is admitted (or not).
+    for _ in 0 ..< 10:
+      result = fixture.ask(drv, willing = true)
+      if result != "postpone": return
+      sleep(200)
+
+  suite "the remote-builder chain":
+    test "a_foreign_derivation_is_built_by_the_remote_builder_without_a_lease":
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      fixture.startHook(extraEnv = fixture.fakeEnv("accept"),
+        builderLog = fixture.root / "builder.log")
+      # Read now: once the hook has exited it has no process group.
+      let hookGroup = getpgid(Pid(fixture.hook.process.processID))
+      let store = "local?real=" & fixture.root / "store"
+      let sent = remotePreamble(store, cores = 2, maxJobs = 4)
+      fixture.send(sent)
+      # A local derivation takes the whole budget and is claimed; a second
+      # one queues behind it. Both are this hook's holders when the remote
+      # builder starts.
+      let (a, lockOfA) = fixture.writeDrv("a")
+      let aFd = fixture.takeLock(lockOfA)
+      check fixture.leaseLocal(a) == "decline"
+      let (b, _) = fixture.writeDrv("b")
+      check fixture.ask(b, willing = true) == "postpone"
+      check fixture.queued() == 1
+      check fixture.remoteStarts().len == 0     # nothing asked it yet
+      # A derivation for a platform this host does not build: relayed with
+      # its features, and accepted by the remote builder.
+      let (f, _) = fixture.writeDrv("f")
+      check fixture.ask(f, willing = true, platform = ForeignSystem,
+        features = ["big-parallel", "rq-f2"]) == "accept"
+      check fixture.nextLine() == FakeMachine
+      # The remote builder's structured message came before the reply.
+      check fixture.transcriptHas("rq-fake-remote: connecting for " & f)
+      # It took no lease, and the queued holder was ended (its derivation
+      # queues again through the worker's next hook); the claimed one
+      # holds on.
+      check fixture.queuedBecomesZero()
+      check fixture.granted() == 2000
+      for label in fixture.leaseLabels():
+        check "-f.drv" notin label
+      # The rest of the conversation: the input paths and wanted outputs,
+      # then the worker's end closes; the hook relays the builder's last
+      # message and exits with its status.
+      fixture.send(wireStrings(["/nix/store/" & repeat('i', 32) & "-in"]) &
+        wireStrings(["out"]))
+      fixture.hook.process.inputStream.close()
+      fixture.drainToEnd()
+      check fixture.hook.process.waitForExit(5000) == 0
+      check fixture.transcriptHas("rq-fake-remote: built " & f)
+      check readFile(fixture.root / "builder.log") ==
+        "rq-fake-builder-output " & f & "\n"
+      # What the remote builder received: the whole preamble, byte for
+      # byte (credentials included: it is the program Nix would have given
+      # them to), the try as the worker sent it, and the conversation.
+      check readFile(fixture.root / "remote.log.preamble.0") == sent
+      let starts = fixture.remoteStarts()
+      check starts.len == 1
+      if starts.len == 1:
+        let start = starts[0]
+        # The program is the worker's own executable (this test stands in
+        # for the worker), with the verbosity the worker gave the hook.
+        check sameFile(start.field("argv0"), getAppFilename())
+        check start.field("verbosity") == "0"
+        check start.field("ppid") == $fixture.hook.process.processID
+        check start.field("pgrp") == $hookGroup
+        # Standard streams and the builder pipe, nothing else: not the
+        # holders' pipes, which the hook had open when it started it.
+        check start.field("fds") == "0,1,2,4,5"
+      check fixture.remoteTries() ==
+        @["try 1 " & ForeignSystem & " " & f & " big-parallel,rq-f2"]
+      check ("accepted inputs=/nix/store/" & repeat('i', 32) &
+        "-in outputs=out") in fixture.remoteLog()
+      check "stdin closed after 0 more bytes" in fixture.remoteLog()
+      # The local build lets go as usual.
+      fixture.dropLock(aFd)
+      check fixture.grantedBecomes(0)
+      check noHoldersLeft(fixture.rqSocket)
+
+    test "nix_bin_dir_names_the_remote_builder_when_set":
+      # Nix's own default hook is `$NIX_BIN_DIR/nix` when the daemon's
+      # environment sets it (`getNixBin`).
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      createDir(fixture.root / "bin")
+      createSymlink(getAppFilename(), fixture.root / "bin" / "nix")
+      fixture.startHook(extraEnv = fixture.fakeEnv("decline") &
+        @[("NIX_BIN_DIR", fixture.root / "bin")])
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (f, _) = fixture.writeDrv("f")
+      check fixture.ask(f, willing = true, platform = ForeignSystem) ==
+        "decline"
+      let starts = fixture.remoteStarts()
+      check starts.len == 1
+      if starts.len == 1:
+        check starts[0].field("argv0") == fixture.root / "bin" / "nix"
+
+    test "a_local_derivation_takes_a_lease_and_the_remote_builder_is_not_started":
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      fixture.startHook(extraEnv = fixture.fakeEnv("accept"))
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      # Local by the platform (`system`, and `extra-platforms`), with
+      # features the local store has: leased, never relayed.
+      let (a, lockOfA) = fixture.writeDrv("a")
+      let aFd = fixture.takeLock(lockOfA)
+      check fixture.leaseLocal(a) == "decline"
+      check fixture.granted() == 2000
+      fixture.dropLock(aFd)
+      check fixture.grantedBecomes(0)
+      let (c, lockOfC) = fixture.writeDrv("c")
+      let cFd = fixture.takeLock(lockOfC)
+      var answer = ""
+      for _ in 0 ..< 10:
+        answer = fixture.ask(c, willing = true, platform = "i686-linux",
+          features = ["benchmark"])
+        if answer != "postpone": break
+        sleep(200)
+      check answer == "decline"
+      check fixture.granted() == 2000
+      fixture.dropLock(cFd)
+      check fixture.grantedBecomes(0)
+      fixture.hook.process.inputStream.close()
+      check fixture.hook.process.waitForExit(5000) == 0
+      check fixture.remoteLog().len == 0
+
+    test "without_builders_a_foreign_derivation_is_declined_and_nothing_started":
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      fixture.startHook(extraEnv = fixture.fakeEnv("accept"))
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4, builders = ""))
+      let (f, _) = fixture.writeDrv("f")
+      check fixture.ask(f, willing = true, platform = ForeignSystem) ==
+        "decline"
+      # A missing feature makes it foreign too; still nothing to relay to.
+      check fixture.ask(f, willing = true, features = ["rq-remote-only"]) ==
+        "decline"
+      check fixture.granted() == 0
+      check fixture.remoteLog().len == 0
+      check childrenOf(fixture.hook.process.processID).len == 0
+
+    test "the_remote_builders_answers_are_relayed_but_decline_permanently_is_not":
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      fixture.startHook(extraEnv = fixture.fakeEnv(
+        "postpone,plain-decline,decline-permanently"))
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (f, _) = fixture.writeDrv("f")
+      # Foreign by a feature the local store lacks.
+      check fixture.ask(f, willing = true, features = ["rq-remote-only"]) ==
+        "postpone"
+      check fixture.transcriptHas("rq-fake-remote: postpone " & f)
+      check fixture.ask(f, willing = true, features = ["rq-remote-only"]) ==
+        "decline"
+      check ("rq-fake-remote plain line for " & f) in fixture.hook.transcript
+      # Not passed on: the worker would stop asking the hook, and local
+      # builds would run without leases.
+      check fixture.ask(f, willing = true, features = ["rq-remote-only"]) ==
+        "decline"
+      # And the rest of the build operation asks no remote builder ...
+      check fixture.ask(f, willing = true, platform = ForeignSystem) ==
+        "decline"
+      check fixture.remoteTries().len == 3
+      check fixture.remoteStarts().len == 1
+      # ... while a local derivation still takes a lease.
+      let (a, lockOfA) = fixture.writeDrv("a")
+      let aFd = fixture.takeLock(lockOfA)
+      check fixture.leaseLocal(a) == "decline"
+      check fixture.granted() == 2000
+      fixture.dropLock(aFd)
+      check fixture.grantedBecomes(0)
+
+    test "a_remote_builder_that_dies_or_misbehaves_is_declined_and_replaced":
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      fixture.startHook(extraEnv = fixture.fakeEnv(
+        "die;bad;decline-exit;decline"))
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (f, _) = fixture.writeDrv("f")
+      # Dies after reading the try: declined (Nix would fail the build),
+      # with a warning naming its exit.
+      check fixture.ask(f, willing = true, platform = ForeignSystem) ==
+        "decline"
+      check fixture.transcriptHas("exited with status 7")
+      # The next one answers something that is not a reply and would hang:
+      # killed at once, declined, warned about.
+      check fixture.ask(f, willing = true, platform = ForeignSystem) ==
+        "decline"
+      check fixture.transcriptHas("not a build-hook reply")
+      # A third answers and exits while idle; the next try finds it gone
+      # and starts a fourth, which answers it: no warning for that one.
+      check fixture.ask(f, willing = true, platform = ForeignSystem) ==
+        "decline"
+      sleep(500)
+      let warnings = fixture.hook.transcript.len
+      check fixture.ask(f, willing = true, platform = ForeignSystem) ==
+        "decline"
+      check fixture.remoteStarts().len == 4
+      check fixture.remoteTries().len == 4
+      var warnedAgain = false
+      for line in fixture.hook.transcript[warnings .. ^1]:
+        if "remote builder" in line and "status" in line: warnedAgain = true
+      check not warnedAgain
+      # The killed one is gone, not left behind.
+      check "exiting idle" in fixture.remoteLog()
+      fixture.hook.process.inputStream.close()
+      check fixture.hook.process.waitForExit(5000) == 0
+      check childrenGone(fixture.hook.process.processID)
+
+    test "a_failed_remote_build_fails_the_hook_with_its_status":
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      fixture.startHook(extraEnv = fixture.fakeEnv("accept-fail"),
+        builderLog = fixture.root / "builder.log")
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (f, _) = fixture.writeDrv("f")
+      check fixture.ask(f, willing = true, platform = ForeignSystem) ==
+        "accept"
+      check fixture.nextLine() == FakeMachine
+      fixture.send(wireStrings([]) & wireStrings(["out"]))
+      fixture.hook.process.inputStream.close()
+      fixture.drainToEnd()
+      # The worker reads the hook's status as the remote build's.
+      check fixture.hook.process.waitForExit(5000) == 3

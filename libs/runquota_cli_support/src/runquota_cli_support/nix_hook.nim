@@ -137,16 +137,56 @@
 ## its environment is read (`KERN_PROCARGS2`), since darwin has no
 ## descriptor that pins a process.
 ##
+## REMOTE BUILDERS. The hook takes the place of Nix's own remote-builder
+## hook (`nix __build-remote`, the default `build-hook`), so it chains to
+## it: a derivation this host CANNOT build locally goes to a child
+## `nix __build-remote`, which decides whether and where to build it
+## remotely, and the hook relays the whole conversation; every other
+## derivation is admitted by a lease as above. Remote builds take no lease.
+##
+## * "Cannot build locally" is the worker's own rule (`localBuildResult` in
+##   `DerivationBuildingGoal::tryToBuild`,
+##   https://github.com/NixOS/nix/blob/2.35.2/src/libstore/build/derivation-building-goal.cc#L397-L435):
+##   an `external-builders` entry for the platform makes it local;
+##   otherwise `max-jobs = 0`, a platform that is neither `system` nor in
+##   `extra-platforms` (unless the builder is `builtin:`), or a required
+##   feature missing from the local store's `system-features` makes it
+##   remote (`canBuildLocally`). The settings come from the preamble.
+## * The child is started at the first such derivation, as the program Nix
+##   itself would run (`getNixBin`, `src/nix/self-exe.cc`): `$NIX_BIN_DIR/nix`,
+##   else the daemon's own executable (the worker's), else `nix` on `PATH`
+##   (`remoteProgramFrom`). It gets the preamble verbatim, the hook's
+##   environment, descriptors 4 and 5, and the hook's process group: what
+##   Nix gives its hook (`src/libstore/unix/build/hook-instance.cc`).
+## * A relayed `try` is answered by the child; the lines it writes before
+##   its reply go to the worker unchanged. `# decline-permanently` is
+##   answered `# decline` (passing it on would switch off the leases of the
+##   local builds too). After `# accept` the hook passes on the machine line
+##   and then copies bytes both ways until the child's output ends, and
+##   exits with the child's status: the worker gives this hook to that build
+##   and starts another for its later `try`s
+##   (`DerivationBuildingGoal::buildWithHook`).
+## * A child that dies, cannot be written to or misbehaves is killed and
+##   reaped, that `try` is declined with a warning, and the next one starts a
+##   new child. With no `builders` there is no child: such a derivation is
+##   declined, as before.
+##
 ## WHEN THERE IS NO RUNQUOTAD, builds still run: the hook answers
 ## `# decline`, says once per build operation that the builds are unadmitted,
 ## and tries the daemon again after `UnavailableRetryMillis`.
 ##
 ## SECURITY, in one list (each item is a rule the code below keeps):
 ##
-## * Settings other than `cores`, `max-jobs`, `build-poll-interval` and
-##   `store` are drained through a fixed scratch buffer and never become a
-##   string; nothing this program writes (to the worker, to a holder, to
-##   argv or to an environment) contains a setting.
+## * Settings other than `cores`, `max-jobs`, `build-poll-interval`,
+##   `store` and the six that decide where a derivation is built (`system`,
+##   `extra-platforms`, `system-features`, `experimental-features`,
+##   `external-builders`, `builders`) are drained through a fixed scratch
+##   buffer and never become a string; nothing this program writes (to the
+##   worker, to a holder, to argv or to an environment) contains a setting.
+##   The one exception is the remote-builder child, which gets the
+##   preamble verbatim, as Nix would give it to its own hook: the bytes are
+##   kept in memory only while `builders` is set, at most `PreambleLimit`,
+##   and cleared when the hook exits.
 ## * Every length read from the worker is bounded; a string over its bound
 ##   is skipped, not allocated, so the stream never loses its place. A
 ##   stream that cannot be followed is answered `# decline-permanently`.
@@ -191,8 +231,8 @@
 ## verb refuses, naming the platform, with a non-zero exit
 ## (`runNixBuildHook`).
 
-import std/[json, monotimes, os, osproc, streams, strtabs, strutils, tables,
-  times, uri]
+import std/[algorithm, json, monotimes, os, osproc, streams, strtabs,
+  strutils, tables, times, uri]
 
 when defined(posix):
   import std/posix
@@ -260,6 +300,29 @@ const
     ## names no group 65534; a gid no group has grants nothing there too.)
   SettingNameLimit* = 256
   SettingValueLimit* = 4096
+  ExternalBuildersLimit* = 64 * 1024
+    ## Bound on the `external-builders` setting (JSON, a list of programs).
+  PlatformLimit* = 256
+    ## Bound on a platform name in a `try` (`x86_64-linux`).
+  FeatureNameLimit* = 1024
+    ## Bound on one required feature in a `try`.
+  PreambleLimit* = 16 * 1024 * 1024
+    ## Bound on the settings preamble kept for the remote-builder child; a
+    ## larger one turns the chain off for that build operation.
+  RemoteLineLimit* = 1024 * 1024
+    ## Bound on one line from the remote-builder child; a longer one is
+    ## misbehaviour (the child is killed and that `try` declined).
+  RemoteDrainMillis* = 2000
+    ## At the end of a build operation, how long the hook waits for an idle
+    ## remote-builder child to exit after its input closes, before it kills
+    ## it.
+  RemoteHookArg* = "__build-remote"
+    ## The argument that makes `nix` run its remote-builder hook
+    ## (`src/nix/main.cc`).
+  ChainSettings* = ["system", "extra-platforms", "system-features",
+    "experimental-features", "external-builders", "builders"]
+    ## The settings that decide whether a derivation can be built here
+    ## (`canBuildLocally`) and whether there is a remote builder to ask.
   DrvPathLimit* = 4096
   FeatureCountLimit* = 1 shl 16
   DrvFileLimit* = 16 * 1024 * 1024
@@ -366,11 +429,23 @@ proc wireStrings*(values: openArray[string]): string =
 type
   HookSettings* = object
     ## The settings this hook reads from the worker's preamble; nothing else
-    ## of the preamble is kept.
+    ## of the preamble is parsed (the raw preamble, kept only for the
+    ## remote-builder child, is not part of this object).
     cores*: int            ## `cores`; 0 means every CPU.
     maxJobs*: int          ## `max-jobs`; 0 means no local builds.
     pollIntervalSecs*: int ## `build-poll-interval`, at least 1.
     store*: string         ## `store`, to find the real store directory.
+    system*: string        ## `system`; "" when the preamble has none.
+    extraPlatforms*: seq[string]       ## `extra-platforms`.
+    systemFeatures*: seq[string]       ## `system-features`.
+    systemFeaturesKnown*: bool         ## The preamble carried it.
+    experimentalFeatures*: seq[string] ## `experimental-features`.
+    externalBuilderSystems*: seq[string]
+      ## Every platform an `external-builders` entry lists.
+    builders*: string      ## `builders`, raw; "" means no remote builder.
+    preambleTooLarge*: bool
+      ## `builders` is set but the preamble was over `PreambleLimit`, so it
+      ## was not kept and no remote builder can be started.
 
   DrvOutput* = object
     name*: string
@@ -379,6 +454,12 @@ type
   TryRequest* = object
     amWilling*: bool
     drvPath*: string   ## Empty when the worker sent one over `DrvPathLimit`.
+    platform*: string  ## The derivation's platform (`drv->platform`).
+    features*: seq[string]
+      ## The derivation's required features (`getRequiredSystemFeatures`).
+    relayable*: bool
+      ## Every field was within its bound, so the request can be written to
+      ## the remote-builder child exactly as the worker wrote it.
 
 proc parseNixInt(value: string; fallback, low, high: int): int =
   ## A setting's integer, clamped to `low .. high`; anything that does not
@@ -388,17 +469,40 @@ proc parseNixInt(value: string; fallback, low, high: int): int =
   try: clamp(parseInt(value.strip()), low, high)
   except ValueError: fallback
 
-proc readHookSettings*(input: Stream): HookSettings =
-  ## Reads the preamble. Only four settings are kept; every other value
-  ## (credentials among them) is drained without being stored.
+proc externalBuilderSystemsOf(value: string): seq[string] =
+  ## The platforms the `external-builders` setting lists: its value is the
+  ## JSON the worker serialises, `[{"systems": [...], "program": ..., ...}]`
+  ## (https://nix.dev/manual/nix/latest/command-ref/conf-file.html#conf-external-builders).
+  ## Anything that is not that shape lists nothing.
+  try:
+    let node = parseJson(value)
+    if node.kind != JArray: return
+    for entry in node:
+      if entry.kind == JObject and entry.hasKey("systems") and
+          entry["systems"].kind == JArray:
+        for system in entry["systems"]:
+          if system.kind == JString: result.add(system.getStr())
+  except CatchableError:
+    discard
+
+proc readSettingsFrom(input: Stream): HookSettings =
+  ## The preamble's settings. Only `cores`, `max-jobs`,
+  ## `build-poll-interval`, `store` and `ChainSettings` are parsed; every
+  ## other value (credentials among them) is drained without being stored.
   result = HookSettings(cores: 0, maxJobs: 1, pollIntervalSecs: 5)
   var name, value: string
   while input.readWireU64() != 0'u64:
     if not input.readWireString(name, SettingNameLimit) or
-        name notin ["cores", "max-jobs", "build-poll-interval", "store"]:
+        (name notin ["cores", "max-jobs", "build-poll-interval", "store"] and
+         name notin ChainSettings):
       input.skipWireString()
       continue
-    if not input.readWireString(value, SettingValueLimit):
+    let limit = if name == "external-builders": ExternalBuildersLimit
+                else: SettingValueLimit
+    if not input.readWireString(value, limit):
+      # Over its bound. A `builders` that long is still a list of
+      # machines; anything else is left at its default.
+      if name == "builders": result.builders = "(over the bound)"
       continue
     case name
     of "cores": result.cores = parseNixInt(value, 0, 0, 1 shl 20)
@@ -406,13 +510,82 @@ proc readHookSettings*(input: Stream): HookSettings =
     of "build-poll-interval":
       result.pollIntervalSecs = parseNixInt(value, 5, 1, 3600)
     of "store": result.store = value
+    of "system": result.system = value.strip()
+    of "extra-platforms": result.extraPlatforms = value.splitWhitespace()
+    of "system-features":
+      result.systemFeatures = value.splitWhitespace()
+      result.systemFeaturesKnown = true
+    of "experimental-features":
+      result.experimentalFeatures = value.splitWhitespace()
+    of "external-builders":
+      result.externalBuilderSystems = externalBuilderSystemsOf(value)
+    of "builders": result.builders = value.strip()
     else: discard
+
+proc readHookSettings*(input: Stream): HookSettings =
+  ## Reads the preamble without keeping it (`readSettingsFrom`).
+  readSettingsFrom(input)
+
+type
+  CaptureStream = ref object of Stream
+    ## Reads through `inner` and keeps a copy of every byte read, up to
+    ## `limit` (past it, the copy is cleared and `overflow` set).
+    inner: Stream
+    captured: string
+    limit: int
+    overflow: bool
+
+proc clearSecret*(text: var string) =
+  ## Overwrites `text` before it is dropped: the preamble carries
+  ## credentials, which must not stay in freed memory. A string that still
+  ## shares a literal's storage is made its own first (`prepareMutation`),
+  ## so the literal is never written.
+  if text.len > 0:
+    prepareMutation(text)
+    zeroMem(addr text[0], text.len)
+  text = ""
+
+proc captureReadData(s: Stream; buffer: pointer; bufLen: int): int {.
+    nimcall, raises: [Defect, IOError, OSError], tags: [ReadIOEffect],
+    gcsafe.} =
+  let capture = CaptureStream(s)
+  result = capture.inner.readData(buffer, bufLen)
+  if result > 0 and not capture.overflow:
+    if capture.captured.len + result > capture.limit:
+      capture.overflow = true
+      clearSecret(capture.captured)
+    else:
+      let at = capture.captured.len
+      capture.captured.setLen(at + result)
+      copyMem(addr capture.captured[at], buffer, result)
+
+proc readHookSettings*(input: Stream; preamble: var string): HookSettings =
+  ## Reads the preamble and, when `builders` names remote builders, keeps
+  ## its bytes verbatim in `preamble` for the remote-builder child (the
+  ## stream Nix writes to its own hook, `HookInstance::HookInstance`).
+  ## `preamble` is "" otherwise, and when the preamble is over
+  ## `PreambleLimit` (`preambleTooLarge` then says so).
+  clearSecret(preamble)
+  let capture = CaptureStream(inner: input, limit: PreambleLimit)
+  capture.readDataImpl = captureReadData
+  try:
+    result = readSettingsFrom(capture)
+  except CatchableError:
+    clearSecret(capture.captured)
+    raise
+  if result.builders.len == 0:
+    clearSecret(capture.captured)
+  elif capture.overflow:
+    result.preambleTooLarge = true
+  else:
+    preamble = move(capture.captured)
 
 proc readTry*(input: Stream; request: var TryRequest): bool =
   ## The next request. False at end of input or on anything but `try`, which
   ## both mean the worker is done with the hook. Raises `ValueError` when
   ## the stream can no longer be followed (a feature list longer than
-  ## `FeatureCountLimit`).
+  ## `FeatureCountLimit`). A field over its bound is skipped and makes the
+  ## request not `relayable`.
   var word: string
   try:
     if not input.readWireString(word, 16):
@@ -421,16 +594,32 @@ proc readTry*(input: Stream; request: var TryRequest): bool =
     return false
   if word != "try":
     return false
+  request.relayable = true
   request.amWilling = input.readWireU64() != 0'u64
-  input.skipWireString()                       # the platform
+  if not input.readWireString(request.platform, PlatformLimit):
+    request.relayable = false
   if not input.readWireString(request.drvPath, DrvPathLimit):
     request.drvPath = ""
+    request.relayable = false
   let features = input.readWireU64()
   if features > uint64(FeatureCountLimit):
     raise newException(ValueError, "list of " & $features & " features")
+  request.features = @[]
+  var feature = ""
   for _ in 0'u64 ..< features:
-    input.skipWireString()
+    if input.readWireString(feature, FeatureNameLimit):
+      request.features.add(feature)
+    else:
+      request.relayable = false
   true
+
+proc tryWire*(request: TryRequest): string =
+  ## A `try` in the worker's encoding (`tryBuildHook`: the word, whether it
+  ## would build locally now, the platform, the derivation and the required
+  ## features), as the hook relays it to the remote-builder child.
+  wireString("try") & wireU64(if request.amWilling: 1 else: 0) &
+    wireString(request.platform) & wireString(request.drvPath) &
+    wireStrings(request.features)
 
 proc hostCpuCount*(): int =
   ## What Nix gives a build when `cores = 0`
@@ -535,6 +724,155 @@ proc outputLockPaths*(drvPath: string; outputs: openArray[DrvOutput];
       result.add(realStorePath(output.path, store) & ".lock")
     else:
       result.add(realStorePath(drvPath, store) & "." & output.name & ".lock")
+
+# ---------------------------------------------------------------------------
+# Remote builders: can this host build a derivation?
+# ---------------------------------------------------------------------------
+
+proc skipAterm(text: string; pos: var int; depth = 0) =
+  ## Skips one ATerm value at `pos`: a string, a list `[...]` or a tuple
+  ## `(...)` of values. Nesting is bounded, so a hostile file cannot
+  ## exhaust the stack.
+  if depth > 64:
+    raise newException(ValueError, "nested too deeply")
+  if pos >= text.len:
+    raise newException(ValueError, "unexpected end")
+  case text[pos]
+  of '"':
+    discard parseAtermString(text, pos)
+  of '[', '(':
+    let close = if text[pos] == '[': ']' else: ')'
+    inc pos
+    var first = true
+    while pos < text.len and text[pos] != close:
+      if not first: expectChar(text, pos, ',')
+      first = false
+      skipAterm(text, pos, depth + 1)
+    expectChar(text, pos, close)
+  else:
+    raise newException(ValueError, "unexpected '" & $text[pos] & "' at " &
+      $pos)
+
+proc drvBuilder*(text: string): string =
+  ## The builder of a derivation in Nix's ATerm form
+  ## (https://nix.dev/manual/nix/latest/protocols/derivation-aterm.html):
+  ## the fifth field of `Derive(outputs, inputDrvs, inputSrcs, platform,
+  ## builder, args, env)`, or of the fields after the version string of
+  ## `DrvWithVersion(...)`. Raises `ValueError` on anything else.
+  var pos = 0
+  if text.startsWith("Derive("):
+    pos = "Derive(".len
+  elif text.startsWith("DrvWithVersion("):
+    pos = "DrvWithVersion(".len
+    discard parseAtermString(text, pos)
+    expectChar(text, pos, ',')
+  else:
+    raise newException(ValueError, "not a derivation")
+  for _ in 0 ..< 4:        # outputs, input derivations, sources, platform
+    skipAterm(text, pos)
+    expectChar(text, pos, ',')
+  parseAtermString(text, pos)
+
+proc localStoreFeatures*(settings: HookSettings):
+    tuple[known: bool, features: seq[string]] =
+  ## The local store's system features, as the worker sees them
+  ## (`worker.store.config.systemFeatures`): the store URI's own
+  ## `system-features` parameter when it names one; else the
+  ## `system-features` setting plus `ca-derivations` and `recursive-nix`
+  ## when those experimental features are on
+  ## (`Store::Config::getDefaultSystemFeatures`, `src/libstore/store-api.cc`).
+  ## Not known when the preamble carried neither.
+  let fromUri = storeUriParam(settings.store, "system-features")
+  if fromUri.len > 0:
+    return (true, fromUri.splitWhitespace())
+  if not settings.systemFeaturesKnown:
+    return (false, @[])
+  result = (true, settings.systemFeatures)
+  for feature in ["ca-derivations", "recursive-nix"]:
+    if feature in settings.experimentalFeatures and
+        feature notin result.features:
+      result.features.add(feature)
+
+proc canBuildLocally*(settings: HookSettings; platform: string;
+                      features: openArray[string];
+                      builder: proc (): string): bool =
+  ## Whether the worker could build this derivation itself, by its own rule
+  ## (`localBuildResult` in `DerivationBuildingGoal::tryToBuild`,
+  ## https://github.com/NixOS/nix/blob/2.35.2/src/libstore/build/derivation-building-goal.cc#L397-L435;
+  ## the same in Nix 2.34 and Determinate Nix 3.21.9):
+  ##
+  ## * an external builder for the platform: yes, whatever else holds
+  ##   (`findExternalDerivationBuilderIfSupported`);
+  ## * `max-jobs = 0`: no;
+  ## * a platform that is neither `system` nor in `extra-platforms`: no,
+  ##   unless its builder begins `builtin:` (`isBuiltin`). `builder` reads
+  ##   it from the derivation, and is called only in that case; when it
+  ##   raises, the derivation is kept local (never offloaded on a guess);
+  ## * a required feature missing from `localStoreFeatures`: no.
+  ##
+  ## A setting the preamble did not carry is not judged.
+  if platform in settings.externalBuilderSystems:
+    return true
+  if settings.maxJobs <= 0:
+    return false
+  if settings.system.len > 0 and platform != settings.system and
+      platform notin settings.extraPlatforms:
+    var program = ""
+    try:
+      program = builder()
+    except CatchableError:
+      return true
+    if not program.startsWith("builtin:"):
+      return false
+  let local = localStoreFeatures(settings)
+  if local.known:
+    for feature in features:
+      if feature notin local.features:
+        return false
+  true
+
+when defined(posix):
+  proc usableProgram(path: string): bool =
+    ## A regular file this process may execute. `/proc/<pid>/exe` of a
+    ## process whose executable was deleted reads `<path> (deleted)`.
+    if path.len == 0 or path.endsWith(" (deleted)"):
+      return false
+    var info: Stat
+    stat(path.cstring, info) == 0 and S_ISREG(info.st_mode) and
+      access(path.cstring, X_OK) == 0
+
+  proc remoteProgramFrom*(nixBinDir, workerExe, onPath: string): string =
+    ## The program to run as `nix __build-remote`: the one Nix runs as its
+    ## own default `build-hook` (`getNixBin`, `src/nix/self-exe.cc`, made the
+    ## default in `src/nix/main.cc`). `$NIX_BIN_DIR/nix` when `NIX_BIN_DIR`
+    ## is set (unconditionally, as Nix does: "" when it is not usable);
+    ## else the daemon's own executable (`workerExe`, see
+    ## `workerExecutable`); else `nix` on `PATH` (`onPath`). "" when none is
+    ## a regular executable file.
+    if nixBinDir.len > 0:
+      let path = nixBinDir / "nix"
+      return (if usableProgram(path): path else: "")
+    if usableProgram(workerExe): return workerExe
+    if usableProgram(onPath): return onPath
+    ""
+
+  when defined(macosx):
+    proc procPidPath(pid: cint; buffer: pointer; size: uint32): cint {.
+      importc: "proc_pidpath", header: "<libproc.h>".}
+
+  proc workerExecutable*(pid: int): string =
+    ## The executable of process `pid` (the worker: a fork of `nix-daemon`,
+    ## so the daemon's own executable). Linux: the `/proc/<pid>/exe` link;
+    ## darwin: `proc_pidpath` (`libproc.h`). "" when it cannot be read.
+    when defined(linux):
+      try: expandSymlink("/proc" / $pid / "exe")
+      except OSError: ""
+    elif defined(macosx):
+      var buffer = newString(4096)   # PROC_PIDPATHINFO_MAXSIZE
+      let n = procPidPath(cint(pid), addr buffer[0], uint32(buffer.len))
+      if n <= 0: "" else: buffer[0 ..< n]
+    else:
+      ""
 
 when defined(posix):
   proc readRegularFile*(path: string; limit: int): string =
@@ -2322,6 +2660,12 @@ when defined(posix):
       output: LineReader   ## What the holder writes.
       event: string        ## The first event line, once read.
 
+    RemoteChild = object
+      ## The remote-builder child (`nix __build-remote`), while one runs.
+      pid: Pid             ## 0: none.
+      input: cint          ## Its standard input (the hook writes); -1.
+      output: LineReader   ## Its standard output and error, one pipe.
+
     HookState = object
       settings: HookSettings
       requester: Requester
@@ -2333,6 +2677,19 @@ when defined(posix):
       unavailableUntil: MonoTime
       warned: bool
       testKillDelayMillis: int  ## `TestKillDelayEnvVar`, 0: none.
+      preamble: string     ## Verbatim, for the remote-builder child; "" when
+                           ## there is no remote builder to ask.
+      verbosity: string    ## The verbosity the worker gave the hook.
+      chainOff: bool       ## No derivation goes to a remote builder any more
+                           ## (it said `# decline-permanently`, or none can
+                           ## be started).
+      remote: RemoteChild
+      builderFds: array[2, bool]
+        ## Whether descriptors 4 and 5 (the worker's builder-output pipe)
+        ## were open when the hook started.
+      local: Table[string, bool]
+        ## `canBuildLocally` per derivation, which does not change within a
+        ## build operation.
 
   proc nextLine(holder: Holder; waitMillis: int; line: var string): int =
     ## The holder's next line: 1 read, 0 nothing within `waitMillis`, -1 the
@@ -2593,15 +2950,409 @@ when defined(posix):
     except IOError:
       false
 
+  # -------------------------------------------------------------------------
+  # Remote builders: the `nix __build-remote` child
+  # -------------------------------------------------------------------------
+
+  type
+    FdInputStream = ref object of Stream
+      ## The worker's requests, read straight from descriptor 0 with no
+      ## buffering: after a remote build's `# accept` the hook copies the
+      ## rest of that descriptor to the child as bytes, and nothing may be
+      ## left behind in a buffer.
+      fd: cint
+
+  proc fdReadData(s: Stream; buffer: pointer; bufLen: int): int {.
+      nimcall, raises: [Defect, IOError, OSError], tags: [ReadIOEffect],
+      gcsafe.} =
+    let stream = FdInputStream(s)
+    while result < bufLen:
+      let n = posix.read(stream.fd, cast[pointer](cast[int](buffer) + result),
+        bufLen - result)
+      if n > 0:
+        result += n
+      elif n < 0 and errno == EINTR:
+        continue
+      else:
+        break
+
+  proc newFdInputStream(fd: cint): FdInputStream =
+    result = FdInputStream(fd: fd)
+    result.readDataImpl = fdReadData
+
+  proc chainWarn(message: string) =
+    ## A warning to the client about the remote builder. Unlike `warn`, not
+    ## once per build operation: each says what happened to one derivation.
+    try:
+      stderr.write(nixLogLine("runquota: " & message) & "\n")
+      stderr.flushFile()
+    except IOError:
+      discard
+
+  proc statusText(status: cint): string =
+    if WIFEXITED(status): "exited with status " & $WEXITSTATUS(status)
+    elif WIFSIGNALED(status): "was killed by signal " & $WTERMSIG(status)
+    else: "ended (wait status " & $status & ")"
+
+  proc exitCodeOf(status: cint): int =
+    ## The hook's own exit code for a child's wait status: its exit code, or
+    ## 128 plus the signal that killed it.
+    if WIFEXITED(status): int(WEXITSTATUS(status))
+    elif WIFSIGNALED(status): 128 + int(WTERMSIG(status))
+    else: 1
+
+  proc setCloseOnExec(fd: cint) =
+    discard fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) or FD_CLOEXEC)
+
+  proc closeRemoteFds(remote: var RemoteChild) =
+    if remote.input >= 0:
+      discard posix.close(remote.input)
+      remote.input = -1
+    if remote.output.fd >= 0:
+      discard posix.close(remote.output.fd)
+      remote.output.fd = -1
+    remote.output.buffer = ""
+
+  proc killRemote(state: var HookState): cint =
+    ## Kills and reaps the child (its own child, by a pid that cannot be
+    ## reused before it is reaped); its wait status.
+    if state.remote.pid <= 0: return 0
+    discard kill(state.remote.pid, SIGKILL)
+    discard waitpid(state.remote.pid, result, 0)
+    state.remote.pid = 0
+    state.remote.closeRemoteFds()
+
+  proc reapRemoteIfExited(state: var HookState) =
+    ## Forgets a child that has exited since it last answered (it is
+    ## reaped): the next relayed `try` starts a new one.
+    if state.remote.pid <= 0: return
+    var status: cint
+    if waitpid(state.remote.pid, status, WNOHANG) == state.remote.pid:
+      state.remote.pid = 0
+      state.remote.closeRemoteFds()
+
+  proc closeAllFdsBut(keep: openArray[cint]) =
+    ## In the forked child, before `exec`: closes every descriptor past
+    ## standard error that is not in `keep` (ascending).
+    var first = cint(3)
+    when defined(linux):
+      for fd in keep:
+        if fd >= first:
+          if fd > first: discard closeRangeC(cuint(first), cuint(fd - 1), 0)
+          first = fd + 1
+      if closeRangeC(cuint(first), high(cuint), 0) == 0: return
+    let top = cint(min(int(getdtablesizeCall()), 1 shl 16))
+    for fd in first ..< top:
+      if fd notin keep: discard posix.close(fd)
+
+  proc startRemote(state: var HookState): string =
+    ## Starts the remote-builder child and writes it the preamble; "" when
+    ## it runs, else why it could not be started. See the module header and
+    ## Build-Engine § Nix daemon builds under leases, "Remote builders":
+    ## the program Nix would run as its own hook, `__build-remote` and the
+    ## verbosity, the hook's environment, standard input from the hook,
+    ## standard output and error to it, descriptors 4 and 5 as the hook has
+    ## them and nothing else, default signal dispositions, an empty signal
+    ## mask, and the hook's process group (so the worker's kill of that
+    ## group reaches it, as it reaches Nix's own hook).
+    let workerExe =
+      if int(getppid()) == state.workerPid: workerExecutable(state.workerPid)
+      else: ""
+    let program = remoteProgramFrom(getEnv("NIX_BIN_DIR"), workerExe,
+      findExe("nix"))
+    if program.len == 0:
+      return "no `nix` to run as the remote builder (NIX_BIN_DIR, the " &
+        "daemon's executable '" & workerExe & "' and PATH were tried)"
+    var toChild, fromChild, failure: array[2, cint]
+    if pipe(toChild) != 0:
+      return "cannot create a pipe: " & osErrorMsg(osLastError())
+    if pipe(fromChild) != 0:
+      let error = osErrorMsg(osLastError())
+      discard posix.close(toChild[0]); discard posix.close(toChild[1])
+      return "cannot create a pipe: " & error
+    if pipe(failure) != 0:
+      let error = osErrorMsg(osLastError())
+      for fd in [toChild[0], toChild[1], fromChild[0], fromChild[1]]:
+        discard posix.close(fd)
+      return "cannot create a pipe: " & error
+    for fd in [toChild[1], fromChild[0], failure[0], failure[1]]:
+      setCloseOnExec(fd)
+    # Everything the child needs is built before the fork: after it, the
+    # child only makes system calls.
+    var env: seq[string] = @[]
+    for key, value in envPairs(): env.add(key & "=" & value)
+    let argv = allocCStringArray([program, RemoteHookArg, state.verbosity])
+    let envp = allocCStringArray(env)
+    var keep: seq[cint] = @[]
+    if state.builderFds[0]: keep.add(4)
+    if state.builderFds[1]: keep.add(5)
+    keep.add(failure[1])
+    var sorted = keep
+    sorted.sort()
+    let pid = fork()
+    if pid == 0:
+      # The child: no allocation, no Nim exception, only system calls.
+      discard dup2(toChild[0], 0)
+      discard dup2(fromChild[1], 1)
+      discard dup2(fromChild[1], 2)
+      closeAllFdsBut(sorted)
+      for sig in [SIGPIPE, SIGTERM, SIGINT, SIGHUP]:
+        signal(sig, SIG_DFL)
+      var none, old: Sigset
+      discard sigemptyset(none)
+      discard sigprocmask(SIG_SETMASK, none, old)
+      discard execve(argv[0], argv, envp)
+      var code = cint(errno)
+      discard posix.write(failure[1], addr code, sizeof(code))
+      exitnow(127)
+    deallocCStringArray(argv)
+    deallocCStringArray(envp)
+    discard posix.close(toChild[0])
+    discard posix.close(fromChild[1])
+    discard posix.close(failure[1])
+    if pid < 0:
+      let error = osErrorMsg(osLastError())
+      for fd in [toChild[1], fromChild[0], failure[0]]:
+        discard posix.close(fd)
+      return "cannot fork: " & error
+    # The child closes its end of `failure` by `exec` (close-on-exec), or
+    # writes `errno` there when `exec` fails.
+    var code: cint
+    var got = 0
+    while true:
+      got = posix.read(failure[0], addr code, sizeof(code))
+      if got < 0 and errno == EINTR: continue
+      break
+    discard posix.close(failure[0])
+    if got == sizeof(code):
+      var status: cint
+      discard waitpid(pid, status, 0)
+      discard posix.close(toChild[1])
+      discard posix.close(fromChild[0])
+      return "cannot run " & program & ": " & osErrorMsg(OSErrorCode(code))
+    state.remote = RemoteChild(pid: pid, input: toChild[1],
+      output: LineReader(fd: fromChild[0], limit: RemoteLineLimit))
+    # If it cannot be written the child has already gone; the relay that
+    # follows sees that and says so.
+    discard writeAll(toChild[1], state.preamble)
+    ""
+
+  type
+    RelayOutcome = enum
+      roAnswer     ## `answer` is the reply to write.
+      roAccepted   ## The child accepted; the machine line is in `answer`.
+
+  proc relayTry(state: var HookState; request: TryRequest;
+                answer: var string): RelayOutcome =
+    ## One `try` the hook cannot build locally, relayed to the child.
+    answer = "decline"
+    if state.chainOff:
+      return roAnswer
+    state.reapRemoteIfExited()
+    if state.remote.pid <= 0:
+      let problem = state.startRemote()
+      if problem.len > 0:
+        state.chainOff = true
+        chainWarn(problem & "; derivations this host cannot build are " &
+          "declined")
+        return roAnswer
+    let drv = request.drvPath
+    if not writeAll(state.remote.input, tryWire(request)):
+      let status = state.killRemote()
+      chainWarn("the remote builder (nix " & RemoteHookArg & ") " &
+        statusText(status) & " before it was asked about " & drv &
+        ", which is declined")
+      return roAnswer
+    var line = ""
+    while true:
+      if state.remote.output.readLine(-1, line) != 1:
+        let tooLong = state.remote.output.buffer.len > RemoteLineLimit
+        let status = state.killRemote()
+        chainWarn("the remote builder (nix " & RemoteHookArg & ") " &
+          (if tooLong: "wrote a line longer than " & $RemoteLineLimit &
+             " bytes and " & statusText(status) & " (killed)"
+           else: statusText(status)) &
+          " before it answered about " & drv & ", which is declined")
+        return roAnswer
+      if not line.startsWith("# "):
+        # A structured log message or a plain line: the worker's to read,
+        # unchanged and in order (`tryBuildHook` handles both).
+        try:
+          stderr.write(line & "\n")
+          stderr.flushFile()
+        except IOError:
+          discard
+        continue
+      let word = line[2 .. ^1]
+      case word
+      of "decline", "postpone":
+        answer = word
+        return roAnswer
+      of "decline-permanently":
+        # Not passed on: the worker would stop asking this hook anything,
+        # and its local builds would run without leases.
+        state.chainOff = true
+        try:
+          stderr.write(nixLogLine("runquota: the remote builder declined " &
+            "permanently; derivations this host cannot build are declined " &
+            "for the rest of this build operation", level = 4) & "\n")
+        except IOError:
+          discard
+        return roAnswer
+      of "accept":
+        var machine = ""
+        if state.remote.output.readLine(-1, machine) != 1:
+          let status = state.killRemote()
+          chainWarn("the remote builder (nix " & RemoteHookArg & ") " &
+            "accepted " & drv & " but " & statusText(status) &
+            " before naming the machine; it is declined")
+          return roAnswer
+        answer = machine
+        return roAccepted
+      else:
+        let status = state.killRemote()
+        chainWarn("the remote builder (nix " & RemoteHookArg &
+          ") answered '" & word & "', which is not a build-hook reply; " &
+          "it was killed (" & statusText(status) & ") and " & drv &
+          " is declined")
+        return roAnswer
+
+  proc relayAccepted(state: var HookState; machine: string): int =
+    ## After the child's `# accept`: the rest of the conversation, as bytes,
+    ## until the child's output ends; the child's status as an exit code.
+    ## The worker hands this hook to the build (`buildWithHook`) and starts
+    ## another for its later `try`s, so this hook's queued holders will
+    ## never be claimed: they are ended now (their derivations queue again
+    ## through the next hook). Its claimed holders give their leases back on
+    ## their own; they are no longer read.
+    for _, holder in state.pending:
+      holder.endHolder()
+    state.pending.clear()
+    for holder in state.claimed:
+      try: holder.process.close()
+      except CatchableError: discard
+    state.claimed = @[]
+    if not reply("accept"):
+      discard state.killRemote()
+      return 1
+    try:
+      stderr.write(machine & "\n")
+      stderr.flushFile()
+    except IOError:
+      discard state.killRemote()
+      return 1
+    # Whatever the child wrote after the machine line is already in the
+    # reader's buffer.
+    if state.remote.output.buffer.len > 0:
+      discard writeAll(2, state.remote.output.buffer)
+      state.remote.output.buffer = ""
+    var workerOpen = true
+    var chunk = newString(65536)
+    while true:
+      var fds = [TPollfd(fd: state.remote.output.fd, events: POLLIN),
+                 TPollfd(fd: 0, events: POLLIN)]
+      let count = if workerOpen: 2 else: 1
+      let ready = poll(addr fds[0], Tnfds(count), -1)
+      if ready < 0:
+        if errno == EINTR: continue
+        break
+      if workerOpen and (fds[1].revents and (POLLIN or POLLHUP or
+          POLLERR)) != 0:
+        let n = posix.read(0, addr chunk[0], chunk.len)
+        if n > 0:
+          if not writeAll(state.remote.input, chunk[0 ..< n]):
+            # The child no longer reads; what it says next still comes.
+            workerOpen = false
+        elif n < 0 and errno == EINTR:
+          discard
+        else:
+          workerOpen = false
+        if not workerOpen and state.remote.input >= 0:
+          discard posix.close(state.remote.input)
+          state.remote.input = -1
+      if (fds[0].revents and (POLLIN or POLLHUP or POLLERR)) != 0:
+        let n = posix.read(state.remote.output.fd, addr chunk[0], chunk.len)
+        if n > 0:
+          discard writeAll(2, chunk[0 ..< n])
+        elif n < 0 and errno == EINTR:
+          discard
+        else:
+          break
+    var status: cint
+    discard waitpid(state.remote.pid, status, 0)
+    state.remote.pid = 0
+    state.remote.closeRemoteFds()
+    exitCodeOf(status)
+
+  proc stopRemote(state: var HookState) =
+    ## At the end of a build operation: the idle child's input closes, so it
+    ## exits (`build-remote` returns at the end of its input); what it still
+    ## writes goes to the worker. One that has not exited within
+    ## `RemoteDrainMillis` is killed.
+    if state.remote.pid <= 0: return
+    if state.remote.input >= 0:
+      discard posix.close(state.remote.input)
+      state.remote.input = -1
+    let deadline = getMonoTime() + initDuration(milliseconds = RemoteDrainMillis)
+    var line = ""
+    while getMonoTime() < deadline:
+      let left = int((deadline - getMonoTime()).inMilliseconds)
+      let got = state.remote.output.readLine(max(0, left), line)
+      if got == 1:
+        try: stderr.write(line & "\n")
+        except IOError: discard
+      elif got < 0:
+        break
+    discard state.killRemote()
+
+  proc buildsLocally(state: var HookState; request: TryRequest): bool =
+    ## `canBuildLocally` for this request, once per derivation. The builder
+    ## is read from the derivation only when the platform does not match.
+    if request.drvPath.len == 0:
+      return true   # declined by `decide`, as before
+    if request.drvPath in state.local:
+      return state.local[request.drvPath]
+    let settings = state.settings
+    let drvPath = request.drvPath
+    result = canBuildLocally(settings, request.platform, request.features,
+      proc (): string =
+        drvBuilder(readRegularFile(realStorePath(drvPath, settings.store),
+          DrvFileLimit)))
+    state.local[request.drvPath] = result
+
+  proc answerRemote(state: var HookState; request: TryRequest;
+                    machine: var string): RelayOutcome =
+    ## The reply to a `try` for a derivation this host cannot build.
+    machine = "decline"
+    if state.preamble.len == 0 or not request.relayable:
+      # No remote builder to ask: declined, as before remote builders were
+      # chained (the worker then reports that it cannot build it).
+      if state.settings.preambleTooLarge and not state.chainOff:
+        state.chainOff = true
+        chainWarn("the settings preamble is larger than " &
+          $PreambleLimit & " bytes, so no remote builder is started; " &
+          "derivations this host cannot build are declined")
+      return roAnswer
+    state.relayTry(request, machine)
+
   proc runNixBuildHook*(args: seq[string]; clientVersion: string): int =
     ## The `nix-build-hook` verb: `build-hook = <runquota> nix-build-hook` in
     ## `nix.conf` (Nix appends the verbosity), or `--hold` for a holder.
     if args.len >= 1 and args[0] == HoldFlag:
       return runHolder(args[1 .. ^1], clientVersion)
-    let input = newFileStream(stdin)
-    var state = HookState(workerPid: int(getppid()), endpointGroup: -1)
+    let input = newFdInputStream(0)
+    var state = HookState(workerPid: int(getppid()), endpointGroup: -1,
+      remote: RemoteChild(input: -1, output: LineReader(fd: -1)))
+    # Nix appends its verbosity as the last argument (`HookInstance`); the
+    # remote-builder child gets the same.
+    state.verbosity = "0"
+    if args.len > 0 and args[^1].len > 0 and args[^1].allCharsInSet(Digits):
+      state.verbosity = args[^1]
+    # Whether the worker's builder-output pipe is here, before this process
+    # opens anything that could take descriptor 4 or 5.
+    state.builderFds = [fcntl(4, F_GETFD) >= 0, fcntl(5, F_GETFD) >= 0]
     try:
-      state.settings = readHookSettings(input)
+      state.settings = readHookSettings(input, state.preamble)
     except CatchableError:
       # The worker went away before its first `try`: nothing to answer.
       return 0
@@ -2645,8 +3396,15 @@ when defined(posix):
         break
       if not more: break
       var answer = "decline"
+      var outcome = roAnswer
       try:
-        answer = state.decide(request)
+        if state.buildsLocally(request):
+          answer = state.decide(request)
+        else:
+          # Not a local build: Nix's own remote-builder hook decides, and
+          # no lease is taken (Build-Engine § Nix daemon builds under
+          # leases, "Remote builders").
+          outcome = state.answerRemote(request, answer)
       except CatchableError, Defect:
         # EVERY `try` IS ANSWERED. An error here must not leave the worker
         # reading a reply that never comes (the build would fail); declining
@@ -2654,11 +3412,19 @@ when defined(posix):
         state.warn("build hook error (" & getCurrentExceptionMsg() &
           "); building unadmitted")
         answer = "decline"
+        outcome = roAnswer
+      if outcome == roAccepted:
+        # The rest of this hook's life is that remote build's.
+        let code = state.relayAccepted(answer)
+        clearSecret(state.preamble)
+        return code
       if not reply(answer): break
     # The worker is done with this hook: no queued request outlives it.
     for _, holder in state.pending:
       holder.endHolder()
     state.reapClaimed()
+    state.stopRemote()
+    clearSecret(state.preamble)
     0
 
 else:

@@ -1238,3 +1238,188 @@ else:
         discard readRegularFile(dir / "f.drv", 1024)
       expect IOError:
         discard readRegularFile(dir / "missing.drv", 1024)
+
+  # -------------------------------------------------------------------------
+  # Remote builders: which derivations go to `nix __build-remote`
+  # -------------------------------------------------------------------------
+
+  proc setting(name, value: string): string =
+    wireU64(1) & wireString(name) & wireString(value)
+
+  proc settingsOf(entries: openArray[(string, string)]): HookSettings =
+    var wire = ""
+    for (name, value) in entries: wire.add(setting(name, value))
+    wire.add(wireU64(0))
+    readHookSettings(newStringStream(wire))
+
+  proc noBuilder(): string =
+    ## The builder must not be needed: the platform already decides.
+    raise newException(AssertionDefect, "the builder was read")
+
+  suite "remote builders: the worker's rule":
+    test "the platform: system, extra-platforms and builtin builders":
+      let s = settingsOf([("system", "x86_64-linux"),
+        ("extra-platforms", "i686-linux x86_64-v3-linux"),
+        ("system-features", "kvm big-parallel")])
+      check s.system == "x86_64-linux"
+      check canBuildLocally(s, "x86_64-linux", [], noBuilder)
+      check canBuildLocally(s, "i686-linux", [], noBuilder)
+      check canBuildLocally(s, "x86_64-v3-linux", ["kvm"], noBuilder)
+      check not canBuildLocally(s, "aarch64-linux", [],
+        proc (): string = "/bin/sh")
+      # `isBuiltin`: a `builtin:` builder runs anywhere, whatever the
+      # platform (`builtins.fetchurl` derivations say `system = "builtin"`).
+      check canBuildLocally(s, "builtin", [],
+        proc (): string = "builtin:fetchurl")
+      check canBuildLocally(s, "aarch64-linux", [],
+        proc (): string = "builtin:buildenv")
+      # A builder that cannot be read keeps the derivation local (the
+      # behaviour before remote builders were chained): never offloaded
+      # on a guess.
+      check canBuildLocally(s, "aarch64-linux", [],
+        proc (): string = raise newException(IOError, "unreadable"))
+
+    test "the features: every required one must be the local store's":
+      let s = settingsOf([("system", "x86_64-linux"),
+        ("system-features", "kvm big-parallel nixos-test")])
+      check canBuildLocally(s, "x86_64-linux", ["kvm", "nixos-test"],
+        noBuilder)
+      check not canBuildLocally(s, "x86_64-linux", ["kvm", "rq-remote"],
+        noBuilder)
+      check not canBuildLocally(s, "x86_64-linux", ["ca-derivations"],
+        noBuilder)
+
+    test "the local store's features follow getDefaultSystemFeatures":
+      # `ca-derivations` and `recursive-nix` are added when those
+      # experimental features are on (`Store::Config::
+      # getDefaultSystemFeatures`).
+      let xp = settingsOf([("system", "x86_64-linux"),
+        ("system-features", "kvm"),
+        ("experimental-features", "nix-command ca-derivations recursive-nix")])
+      check canBuildLocally(xp, "x86_64-linux", ["ca-derivations"], noBuilder)
+      check canBuildLocally(xp, "x86_64-linux", ["recursive-nix"], noBuilder)
+      # The store URI's own `system-features` wins over the setting.
+      let uri = settingsOf([("system", "x86_64-linux"),
+        ("system-features", "kvm"),
+        ("store", "local?system-features=rq-a%20rq-b")])
+      check canBuildLocally(uri, "x86_64-linux", ["rq-a", "rq-b"], noBuilder)
+      check not canBuildLocally(uri, "x86_64-linux", ["kvm"], noBuilder)
+
+    test "an external builder for the platform makes it local":
+      # `findExternalDerivationBuilderIfSupported`: checked before
+      # max-jobs and the features.
+      let s = settingsOf([("system", "aarch64-darwin"),
+        ("max-jobs", "0"),
+        ("external-builders",
+         """[{"systems":["aarch64-linux"],"program":"/x","args":[]}]""")])
+      check s.externalBuilderSystems == @["aarch64-linux"]
+      check canBuildLocally(s, "aarch64-linux", ["kvm"], noBuilder)
+      check not canBuildLocally(s, "aarch64-darwin", [], noBuilder)
+
+    test "max-jobs = 0 builds nothing locally":
+      let s = settingsOf([("system", "x86_64-linux"), ("max-jobs", "0")])
+      check not canBuildLocally(s, "x86_64-linux", [], noBuilder)
+
+    test "a setting the preamble does not carry is not judged":
+      # The worker always sends every setting; without them the derivation
+      # stays local, which is what the hook did before chaining.
+      let s = settingsOf([("cores", "2")])
+      check canBuildLocally(s, "anything-else", ["anything"], noBuilder)
+
+  suite "remote builders: the preamble":
+    test "kept verbatim exactly when builders is set":
+      let wire = setting("access-tokens", "github.com=secret") &
+        setting("builders", "@/etc/nix/machines") &
+        setting("cores", "2") & wireU64(0)
+      var preamble = ""
+      let s = readHookSettings(newStringStream(wire & wireString("try")),
+        preamble)
+      check s.builders == "@/etc/nix/machines"
+      check preamble == wire           # every byte, the credential included
+      # ...and it is not part of the settings object, which is logged.
+      check "secret" notin $s
+
+    test "not kept when builders is empty or absent":
+      var preamble = "stale"
+      discard readHookSettings(newStringStream(setting("access-tokens", "x") &
+        setting("builders", "") & wireU64(0)), preamble)
+      check preamble == ""
+      preamble = "stale"
+      discard readHookSettings(newStringStream(setting("access-tokens", "x") &
+        wireU64(0)), preamble)
+      check preamble == ""
+
+    test "a preamble over the bound is not kept, and says so":
+      let wire = setting("builders", "x") &
+        setting("extra-big", repeat('z', PreambleLimit + 16)) & wireU64(0)
+      var preamble = ""
+      let s = readHookSettings(newStringStream(wire), preamble)
+      check preamble == ""
+      check s.preambleTooLarge
+
+  suite "remote builders: the try relayed":
+    test "a try is read with its platform and features, and re-encoded":
+      let wire = wireString("try") & wireU64(1) & wireString("aarch64-linux") &
+        wireString("/nix/store/abc-x.drv") & wireStrings(["kvm", "big"])
+      var request: TryRequest
+      check readTry(newStringStream(wire), request)
+      check request.platform == "aarch64-linux"
+      check request.features == @["kvm", "big"]
+      check request.relayable
+      check tryWire(request) == wire
+
+    test "a try with a field over its bound is not relayable":
+      let wire = wireString("try") & wireU64(1) &
+        wireString(repeat('p', 4096)) & wireString("/nix/store/abc-x.drv") &
+        wireStrings([])
+      var request: TryRequest
+      check readTry(newStringStream(wire), request)
+      check not request.relayable
+
+  suite "remote builders: the derivation's builder":
+    test "the fifth field of the ATerm":
+      check drvBuilder("Derive([(\"out\",\"/nix/store/o-x\",\"\",\"\")]," &
+        "[(\"/nix/store/d-y.drv\",[\"out\"])],[\"/nix/store/s-z\"]," &
+        "\"x86_64-linux\",\"/bin/sh\",[\"-c\",\"x\"],[(\"a\",\"b\")])") ==
+        "/bin/sh"
+      check drvBuilder("Derive([(\"out\",\"\",\"r:sha256\",\"\")],[],[]," &
+        "\"builtin\",\"builtin:fetchurl\",[],[])") == "builtin:fetchurl"
+      # Dynamic-derivation inputs nest their output lists.
+      check drvBuilder("DrvWithVersion(\"xp-dyn-drv\",[(\"out\",\"\",\"\",\"\")]," &
+        "[(\"/nix/store/d-y.drv\",([\"out\"],[(\"o\",([\"a\"],[]))]))],[]," &
+        "\"x86_64-linux\",\"builtin:x\",[],[])") == "builtin:x"
+      expect ValueError:
+        discard drvBuilder("Derive([],[],[],\"x86_64-linux\"")
+
+  suite "remote builders: the program":
+    test "NIX_BIN_DIR, then the daemon's own executable, then PATH":
+      let dir = createTempDir("rqnixbin", "")
+      defer: removeDir(dir)
+      createDir(dir / "bin")
+      writeFile(dir / "bin" / "nix", "#!/bin/sh\n")
+      setFilePermissions(dir / "bin" / "nix", {fpUserRead, fpUserExec})
+      writeFile(dir / "daemon-nix", "#!/bin/sh\n")
+      setFilePermissions(dir / "daemon-nix", {fpUserRead, fpUserExec})
+      writeFile(dir / "path-nix", "#!/bin/sh\n")
+      setFilePermissions(dir / "path-nix", {fpUserRead, fpUserExec})
+      writeFile(dir / "not-executable", "")
+      check remoteProgramFrom(dir / "bin", dir / "daemon-nix",
+        dir / "path-nix") == dir / "bin" / "nix"
+      check remoteProgramFrom("", dir / "daemon-nix", dir / "path-nix") ==
+        dir / "daemon-nix"
+      check remoteProgramFrom("", "", dir / "path-nix") == dir / "path-nix"
+      # A deleted executable (`/proc/<pid>/exe` of an upgraded daemon) or
+      # one that is not a regular executable file is passed over.
+      check remoteProgramFrom("", dir / "daemon-nix (deleted)",
+        dir / "path-nix") == dir / "path-nix"
+      check remoteProgramFrom("", dir / "not-executable", "") == ""
+      check remoteProgramFrom("", dir, "") == ""
+      # NIX_BIN_DIR names a directory; Nix uses it unconditionally, so a
+      # NIX_BIN_DIR without a usable `nix` finds nothing (as Nix's own
+      # default hook would fail to start).
+      check remoteProgramFrom(dir / "nothing", dir / "daemon-nix", "") == ""
+
+    test "the daemon's own executable is the worker's":
+      # This process stands in for the worker: its executable is this test.
+      let exe = workerExecutable(getCurrentProcessId())
+      check exe.len > 0 and sameFile(exe, getAppFilename())
