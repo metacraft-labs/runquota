@@ -2956,9 +2956,11 @@ int main(int argc, char **argv) {
       check holder.running
       fixture.dropLock(aFd)
 
-    for linger in [false, true]:
+    for (linger, pidfdOnly) in [(false, false), (true, false), (false, true)]:
+      if pidfdOnly and not defined(linux): continue
       test "a_peer_that_closed_before_the_accept" &
-          (if linger: "_and_still_runs" else: "_and_exited"):
+          (if linger: "_and_still_runs" else: "_and_exited") &
+          (if pidfdOnly: "_by_its_pidfd_alone" else: ""):
         # (After the reviewer's case.) A process of the daemon's user that
         # is NOT a child of the worker connects and closes while the
         # previous hook is stopped. Once it has exited it cannot be
@@ -2972,7 +2974,13 @@ int main(int argc, char **argv) {
         var fixture: Fixture
         defer: fixture.stop()
         fixture.startDaemon(cpus = 2)
-        fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold"),
+        # TEST-ONLY KNOB, JUSTIFIED (the `_by_its_pidfd_alone` variant):
+        # `RUNQUOTA_NIX_HOOK_TEST_NO_PID_FALLBACK` (the daemon's
+        # environment) turns off the pid-based check, so the reaped peer is
+        # judged by what SO_PEERPIDFD alone says (on Linux 6.12, EINVAL:
+        # no task left); otherwise the pid check would decide it too.
+        fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold") &
+          (if pidfdOnly: @[(TestNoPidFallbackEnvVar, "1")] else: @[]),
           builderLog = fixture.root / "builder.log")
         fixture.send(remotePreamble("local?real=" & fixture.root / "store",
           cores = 2, maxJobs = 4))

@@ -3901,10 +3901,18 @@ static int rq_ho_peer(int fd, int *pid, int *uid) {
 #endif
 }
 
-/* The peer's pidfd (close-on-exec), or -errno. SO_PEERPIDFD (Linux 6.5+,
-   socket(7)) refers to the very process that connected, so it cannot be
-   confused with a later process given the same pid. -ENOPROTOOPT where the
-   kernel lacks it, and on darwin, which has no pidfds. */
+/* The peer's pidfd, or -errno. SO_PEERPIDFD (Linux 6.5+, socket(7))
+   refers to the very process that connected, so it cannot be confused with
+   a later process given the same pid. The kernel installs it close-on-exec
+   (`pidfd_prepare` -> `__pidfd_prepare`, `get_unused_fd_flags(O_CLOEXEC)`,
+   kernel/fork.c). Errors: -EINVAL when the peer has no task any more, i.e.
+   it has been reaped (`pidfd_prepare`'s `pid_has_task` check; measured on
+   Linux 6.12, 2026-11-29), -ESRCH from kernels that report a gone task
+   that way; -ENOPROTOOPT where the kernel lacks the option, and on darwin,
+   which has no pidfds; anything else (-EMFILE, -ENFILE, -EPERM from a
+   seccomp filter, -ENODATA with no peer pid recorded) says nothing about
+   the peer. See net/core/sock.c, `sk_getsockopt`, case SO_PEERPIDFD:
+   https://github.com/torvalds/linux/blob/v6.12/net/core/sock.c */
 static int rq_ho_peer_pidfd(int fd) {
 #if defined(__linux__)
 #ifndef SO_PEERPIDFD
@@ -3913,7 +3921,6 @@ static int rq_ho_peer_pidfd(int fd) {
   int pidfd = -1; socklen_t len = sizeof pidfd;
   if (getsockopt(fd, SOL_SOCKET, SO_PEERPIDFD, &pidfd, &len) != 0)
     return -errno;
-  fcntl(pidfd, F_SETFD, FD_CLOEXEC);
   return pidfd;
 #else
   (void)fd;
@@ -4041,6 +4048,11 @@ static int rq_ho_is_pipe(int fd) {
       ## fill it with a few records and see the sends give up at their
       ## deadline. Linux raises 1 to its floor (4608 bytes); darwin refuses
       ## 1 (EMSGSIZE), so its tests use 512.
+    TestNoPidFallbackEnvVar* = "RUNQUOTA_NIX_HOOK_TEST_NO_PID_FALLBACK"
+      ## TEST-ONLY. In the hook's environment (any non-empty value): the
+      ## accepting hook never falls back to its peer's pid to learn whether
+      ## the peer has exited, so a test sees the pidfd path decide alone
+      ## (a peer whose pidfd cannot be had then counts as running).
     TestHandoffIgnoreOkEnvVar* = "RUNQUOTA_NIX_HOOK_TEST_HANDOFF_IGNORE_OK"
       ## TEST-ONLY. In the hook's environment: the previous hook treats a
       ## handoff as failed even after the next hook's `ok`, so a test can
@@ -4170,7 +4182,7 @@ static int rq_ho_is_pipe(int fd) {
     var pfd = [TPollfd(fd: pidfd, events: POLLIN)]
     poll(addr pfd[0], Tnfds(1), 0) > 0 and (pfd[0].revents and POLLIN) != 0
 
-  proc processExited*(pid: int): bool =
+  proc processExited(pid: int): bool =
     ## Without a pidfd: no process `pid` (ESRCH), or, on Linux, one that has
     ## exited and is not yet reaped (a zombie, state Z or X in
     ## `/proc/<pid>/stat`, proc(5)), which still answers kill(pid, 0).
@@ -4223,10 +4235,14 @@ static int rq_ho_is_pipe(int fd) {
     let pidfd = rqHoPeerPidfd(fd)
     defer:
       if pidfd >= 0: discard posix.close(pidfd)
-    let exactly = pidfd >= 0 or (pidfd != -ENOPROTOOPT and pidfd != -EINVAL)
+    # Only these errors say the peer is gone (no task left to name); any
+    # other (no such option, no descriptor to spare, a filter) says nothing,
+    # and the pid-based check decides (`rq_ho_peer_pidfd`).
+    let reaped = pidfd == -EINVAL or pidfd == -ESRCH
     proc exited(): bool =
       if pidfd >= 0: pidfdExited(pidfd)
-      elif exactly: true   # the kernel has no process left to name
+      elif reaped: true
+      elif getEnv(TestNoPidFallbackEnvVar).len > 0: false   # test-only
       else: processExited(int(pid))
     if mine and int(pid) != getCurrentProcessId() and exited() and
         peerHungUp(fd):
@@ -4818,6 +4834,10 @@ static int rq_ho_is_pipe(int fd) {
         "the test-only " & TestHandoffSndbufEnvVar & " is set in the " &
         "build hook's environment to " & getEnv(TestHandoffSndbufEnvVar) &
         ", not a size from 1 to " & $high(cint) & "; ignored")
+    if getEnv(TestNoPidFallbackEnvVar).len > 0:
+      notices.add("the test-only " & TestNoPidFallbackEnvVar & " is set " &
+        "in the build hook's environment: a hook handing its holders on " &
+        "learns whether its peer has exited only from the peer's pidfd")
     if getEnv(TestHandoffDieAfterEnvVar).len > 0:
       notices.add("the test-only " & TestHandoffDieAfterEnvVar & " is set " &
         "in the build hook's environment: a hook handing its queued " &
