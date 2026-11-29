@@ -3901,6 +3901,26 @@ static int rq_ho_peer(int fd, int *pid, int *uid) {
 #endif
 }
 
+/* The peer's pidfd (close-on-exec), or -errno. SO_PEERPIDFD (Linux 6.5+,
+   socket(7)) refers to the very process that connected, so it cannot be
+   confused with a later process given the same pid. -ENOPROTOOPT where the
+   kernel lacks it, and on darwin, which has no pidfds. */
+static int rq_ho_peer_pidfd(int fd) {
+#if defined(__linux__)
+#ifndef SO_PEERPIDFD
+#define SO_PEERPIDFD 77
+#endif
+  int pidfd = -1; socklen_t len = sizeof pidfd;
+  if (getsockopt(fd, SOL_SOCKET, SO_PEERPIDFD, &pidfd, &len) != 0)
+    return -errno;
+  fcntl(pidfd, F_SETFD, FD_CLOEXEC);
+  return pidfd;
+#else
+  (void)fd;
+  return -ENOPROTOOPT;
+#endif
+}
+
 /* One record: `len` bytes and up to two descriptors, in one sendmsg so the
    descriptors travel with the record's first byte. */
 static int rq_ho_send(int fd, const void *buf, int len, const int *fds,
@@ -3982,6 +4002,7 @@ static int rq_ho_is_pipe(int fd) {
   proc rqHoAccept(fd: cint): cint {.importc: "rq_ho_accept", nodecl.}
   proc rqHoPeer(fd: cint; pid, uid: var cint): cint {.
     importc: "rq_ho_peer", nodecl.}
+  proc rqHoPeerPidfd(fd: cint): cint {.importc: "rq_ho_peer_pidfd", nodecl.}
   proc rqHoSend(fd: cint; buf: pointer; len: cint; fds: ptr cint;
                 nfds: cint): cint {.importc: "rq_ho_send", nodecl.}
   proc rqHoRecv(fd: cint; buf: pointer; len: cint; fds: ptr cint;
@@ -4143,6 +4164,27 @@ static int rq_ho_is_pipe(int fd) {
   var MsgDontWaitHo {.importc: "MSG_DONTWAIT", header: "<sys/socket.h>".}:
     cint
 
+  proc pidfdExited(pidfd: cint): bool =
+    ## The process of `pidfd` has exited: a pidfd polls readable once its
+    ## process has exited, reaped or not (pidfd_open(2)).
+    var pfd = [TPollfd(fd: pidfd, events: POLLIN)]
+    poll(addr pfd[0], Tnfds(1), 0) > 0 and (pfd[0].revents and POLLIN) != 0
+
+  proc processExited*(pid: int): bool =
+    ## Without a pidfd: no process `pid` (ESRCH), or, on Linux, one that has
+    ## exited and is not yet reaped (a zombie, state Z or X in
+    ## `/proc/<pid>/stat`, proc(5)), which still answers kill(pid, 0).
+    if kill(Pid(pid), 0) != 0 and errno == ESRCH: return true
+    when defined(linux):
+      try:
+        let stat = readFile("/proc" / $pid / "stat")
+        let close = stat.rfind(')')
+        if close >= 0 and close + 2 < stat.len:
+          return stat[close + 2] in {'Z', 'X'}
+      except CatchableError:
+        return false
+    false
+
   proc peerHungUp(fd: cint): bool =
     ## The peer has closed its end: nothing left to read and end of file.
     var c: char
@@ -4155,8 +4197,10 @@ static int rq_ho_is_pipe(int fd) {
     ## identified: its uid is this hook's own, it has closed its end, and
     ## either its pid is no longer reported (darwin answers LOCAL_PEERPID,
     ## LOCAL_PEEREPID and LOCAL_PEERTOKEN with ENOTCONN once the peer has
-    ## closed, measured on m3) or the process with that pid no longer
-    ## exists (Linux keeps the pid; its parent can no longer be read).
+    ## closed, measured on m3) or its process has exited (Linux keeps the
+    ## pid: with SO_PEERPIDFD, Linux 6.5+, the peer's own process has
+    ## exited, reaped or not; elsewhere no process has that pid, or it is a
+    ## zombie).
     ## Both platforms decide such a peer the same way: it is taken as the
     ## worker's next hook that gave up, never refused as a stranger. A
     ## peer whose process is still there is checked in full, so on Linux
@@ -4173,13 +4217,31 @@ static int rq_ho_is_pipe(int fd) {
         return "has left before it could be identified"
       return "its credentials cannot be read: " &
         osErrorMsg(OSErrorCode(-rc))
-    if mine and int(pid) != getCurrentProcessId() and
-        kill(Pid(pid), 0) != 0 and errno == ESRCH and peerHungUp(fd):
+    # The peer's process, where the kernel can name it exactly (Linux 6.5+:
+    # SO_PEERPIDFD); otherwise only its pid, which a later process may have
+    # been given.
+    let pidfd = rqHoPeerPidfd(fd)
+    defer:
+      if pidfd >= 0: discard posix.close(pidfd)
+    let exactly = pidfd >= 0 or (pidfd != -ENOPROTOOPT and pidfd != -EINVAL)
+    proc exited(): bool =
+      if pidfd >= 0: pidfdExited(pidfd)
+      elif exactly: true   # the kernel has no process left to name
+      else: processExited(int(pid))
+    if mine and int(pid) != getCurrentProcessId() and exited() and
+        peerHungUp(fd):
       gone = true
       return "has exited before it could be identified"
     let parent = parentOf(int(pid))
-    handoffPeerProblem(int(pid), int(uid), parent,
-      (if parent > 0: workerStartOf(parent) else: ""),
+    let parentStart = if parent > 0: workerStartOf(parent) else: ""
+    # Read through the pid: still the peer only if the peer is still
+    # running now (a running process keeps its pid).
+    if pidfd >= 0 and pidfdExited(pidfd):
+      if mine and peerHungUp(fd):
+        gone = true
+        return "has exited before it could be identified"
+      return "exited while it was being identified"
+    handoffPeerProblem(int(pid), int(uid), parent, parentStart,
       getCurrentProcessId(), int(geteuid()), state.workerPid,
       state.workerStart)
 
@@ -4291,6 +4353,16 @@ static int rq_ho_is_pipe(int fd) {
 
   proc closeHandoff(listener: var HandoffListener)
 
+  proc testHandoffSndbuf(): int =
+    ## `TestHandoffSndbufEnvVar` as a send-buffer size, or 0 when it is
+    ## unset or not a number in 1 .. high(cint) (then ignored and warned
+    ## about: a conversion past cint would raise a Defect mid-relay).
+    try:
+      let value = parseInt(getEnv(TestHandoffSndbufEnvVar).strip())
+      if value >= 1 and value <= int(high(cint)): value else: 0
+    except ValueError:
+      0
+
   var ONoFollowHo {.importc: "O_NOFOLLOW", header: "<fcntl.h>".}: cint
 
   proc offerHolders(state: var HookState; listener: var HandoffListener;
@@ -4303,23 +4375,20 @@ static int rq_ho_is_pipe(int fd) {
     ## this one listening), then sends. Afterwards the pending holders are
     ## no longer offered to anyone: handed off; or sent part-way, then let
     ## go without being ended (the next hook may own them); or, when not
-    ## one was sent, ended at once. A peer that has already closed its end
-    ## and whose uid is this hook's own counts as checked (it is the next
-    ## hook that gave up waiting; darwin no longer reports its pid), and
-    ## gets nothing.
+    ## one was sent, ended at once. A peer that has left before it could be
+    ## identified (`checkPeer`) is taken as the next hook that gave up: it
+    ## is sent nothing, the attempt is spent, and the holders are ended at
+    ## once, with a note in the build log.
     let conn = rqHoAccept(listener.fd)
     if conn < 0: return
     defer: discard posix.close(conn)
     # TEST-ONLY: a small send buffer, so a peer that does not read fills
     # it after a few records (see `TestHandoffSndbufEnvVar`).
-    let sndbuf = getEnv(TestHandoffSndbufEnvVar)
-    if sndbuf.len > 0:
-      try:
-        var size = cint(parseInt(sndbuf))
-        discard setsockopt(SocketHandle(conn), SOL_SOCKET, SO_SNDBUF,
-          addr size, SockLen(sizeof(size)))
-      except ValueError:
-        discard
+    let sndbuf = testHandoffSndbuf()
+    if sndbuf > 0:
+      var size = cint(sndbuf)
+      discard setsockopt(SocketHandle(conn), SOL_SOCKET, SO_SNDBUF,
+        addr size, SockLen(sizeof(size)))
     var gone = false
     let problem = state.checkPeer(conn, gone)
     if gone:
@@ -4361,8 +4430,9 @@ static int rq_ho_is_pipe(int fd) {
     let conn = rqHoConnect(name.cstring, cint(name.len))
     if conn < 0: return
     defer: discard posix.close(conn)
-    var listenerGone = false   # a listener that hung up: nothing to adopt
-    let problem = state.checkPeer(conn, listenerGone)
+    var departed = false   # unused: the next hook refuses any listener
+                           # it cannot identify, departed or not
+    let problem = state.checkPeer(conn, departed)
     if problem.len > 0:
       chainWarn("the process on the holder handoff socket " & problem &
         "; no holders adopted")
@@ -4711,8 +4781,10 @@ static int rq_ho_is_pipe(int fd) {
     # offers its queued holders now (`adoptHolders`). Tried whatever this
     # operation's `builders` says: the previous hook's operation may have
     # named machines while this one does not (a trusted client's
-    # `--builders ''`). Where no hook listens, the socket file is missing
-    # and the attempt ends at the failed connect, at no cost.
+    # `--builders ''`). Where no hook listens, the socket file is missing,
+    # or (a listener that was killed) left until its worker is gone, which
+    # refuses the connection (ECONNREFUSED): either way the attempt ends
+    # at once, at no cost and without a word.
     state.workerStart = workerStartOf(state.workerPid)
     state.adoptHolders()
     state.testKillDelayMillis = testDelayMillis(TestKillDelayEnvVar)
@@ -4738,9 +4810,14 @@ static int rq_ho_is_pipe(int fd) {
         "in the build hook's environment: a hook handing its holders on " &
         "treats every handoff as failed")
     if getEnv(TestHandoffSndbufEnvVar).len > 0:
-      notices.add("the test-only " & TestHandoffSndbufEnvVar & " is set " &
-        "in the build hook's environment: a hook handing its holders on " &
-        "uses that small a send buffer")
+      notices.add(if testHandoffSndbuf() > 0:
+        "the test-only " & TestHandoffSndbufEnvVar & " is set in the " &
+        "build hook's environment: a hook handing its holders on uses " &
+        "that small a send buffer"
+      else:
+        "the test-only " & TestHandoffSndbufEnvVar & " is set in the " &
+        "build hook's environment to " & getEnv(TestHandoffSndbufEnvVar) &
+        ", not a size from 1 to " & $high(cint) & "; ignored")
     if getEnv(TestHandoffDieAfterEnvVar).len > 0:
       notices.add("the test-only " & TestHandoffDieAfterEnvVar & " is set " &
         "in the build hook's environment: a hook handing its queued " &

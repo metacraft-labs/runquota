@@ -363,6 +363,23 @@ when defined(linux) or defined(macosx):
       copyMem(CMSG_DATA(header), unsafeAddr fds[0], fds.len * sizeof(cint))
     discard sendmsg(SocketHandle(fd), addr message, 0)
 
+  if paramCount() >= 3 and paramStr(1) == "zombie-parent":
+    # Starts this binary as a `handoff-connect-close` peer, writes its pid
+    # to the file named by the third argument, and never waits for it, so
+    # once it exits it stays a zombie until this process ends. SIGCHLD at
+    # its default (a parent that ignores it would have its children reaped
+    # by the kernel).
+    closeInheritedFds()
+    signal(SIGCHLD, SIG_DFL)
+    let child = fork()
+    if child == 0:
+      let args = allocCStringArray([getAppFilename(),
+        "handoff-connect-close", paramStr(2)])
+      discard execv(getAppFilename().cstring, args)
+      exitnow(127)
+    writeFile(paramStr(3), $child)
+    while true: sleep(1000)
+
   if paramCount() >= 2 and paramStr(1) in ["handoff-connect",
       "handoff-squat-full", "handoff-probe", "handoff-serve-bad",
       "handoff-hold", "handoff-connect-close"]:
@@ -3033,4 +3050,130 @@ int main(int argc, char **argv) {
       check fixture.transcriptHas("adopted 1 queued holder")
       check fixture.leaseIds("b") == @[(ids[0], "queued")]
       fixture.dropLock(aFd)
+
+  suite "the holder handoff, review round 8":
+    test "an_out_of_range_send_buffer_knob_does_not_crash_the_previous_hook":
+      # (The reviewer's case, review of 307414d..058f28e.) A knob value past
+      # a C int is ignored and warned about; it does not raise mid-relay.
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold") &
+        @[(TestHandoffSndbufEnvVar, "99999999999")],
+        builderLog = fixture.root / "builder.log")
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (aFd, ids) = fixture.queueBehind(["b"])
+      discard fixture.acceptRemote()
+      sleep(300)
+      var previous = fixture.nextHook()
+      defer: endRun(previous)
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (b, _) = fixture.writeDrv("b")
+      check fixture.ask(b, willing = true) == "postpone"
+      discard previous.readAvailable(1000)
+      check previous.process.running
+      check not previous.runHas("Defect")
+      check previous.runHas("not a size from 1 to")
+      check fixture.transcriptHas("adopted 1 queued holder")
+      check fixture.leaseIds("b") == @[(ids[0], "queued")]
+      fixture.dropLock(aFd)
+
+    when defined(linux):
+      test "a_zombie_peer_is_taken_as_exited":
+        # (After the reviewer's case.) A process of the daemon's user that
+        # is not a child of the worker connects, closes and exits, but is
+        # never reaped: its parent (this binary in `zombie-parent` mode,
+        # SIGCHLD at its default) never waits for it. A zombie still
+        # answers kill(pid, 0) and still shows its parent; it has exited
+        # all the same, and is taken as the next hook that gave up.
+        var fixture: Fixture
+        defer: fixture.stop()
+        fixture.startDaemon(cpus = 2)
+        fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold"),
+          builderLog = fixture.root / "builder.log")
+        fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+          cores = 2, maxJobs = 4))
+        let (aFd, ids) = fixture.queueBehind(["b"])
+        discard fixture.acceptRemote()
+        sleep(300)
+        let firstPid = fixture.hook.process.processID
+        # SIGSTOP/SIGCONT to a hook this test started (see round 6).
+        discard kill(Pid(firstPid), SIGSTOP)
+        let outPath = fixture.root / "zombie.out"
+        var parent = startProcess(getAppFilename(), args = ["zombie-parent",
+          fixture.testHandoffName(), outPath], options = {})
+        defer:
+          parent.kill()
+          discard parent.waitForExit(3000)
+          parent.close()
+        var zombie = 0
+        for _ in 0 ..< 50:
+          if fileExists(outPath):
+            let text = readFile(outPath).strip()
+            if text.len > 0:
+              zombie = parseInt(text)
+              break
+          sleep(100)
+        check zombie > 0
+        var state = ' '
+        for _ in 0 ..< 50:
+          try:
+            let stat = readFile("/proc" / $zombie / "stat")
+            state = stat[stat.rfind(')') + 2]
+          except CatchableError:
+            state = '?'
+          if state == 'Z': break
+          sleep(100)
+        check state == 'Z'
+        discard kill(Pid(firstPid), SIGCONT)
+        sleep(500)
+        var previous = fixture.nextHook()
+        defer: endRun(previous)
+        fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+          cores = 2, maxJobs = 4))
+        let (b, _) = fixture.writeDrv("b")
+        check fixture.ask(b, willing = true) == "postpone"
+        discard previous.readAvailable(500)
+        check previous.runHas("has exited before it could be identified")
+        check not fixture.transcriptHas("adopted ")
+        var renewed = false
+        for _ in 0 ..< 20:
+          let now = fixture.leaseIds("b")
+          if now.len == 1 and now[0][0] != ids[0]:
+            renewed = true
+            break
+          sleep(100)
+        check renewed
+        fixture.dropLock(aFd)
+
+    test "a_killed_listeners_socket_file_keeps_a_local_only_hook_quiet":
+      # (After the reviewer's case.) A listener that was killed leaves its
+      # socket file until its worker is gone; a next hook (here one whose
+      # operation names no machine) connects, is refused (ECONNREFUSED),
+      # and goes on at once without a word.
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      let name = fixture.testHandoffName()
+      createDir(parentDir(name))
+      setFilePermissions(parentDir(name), {fpUserRead, fpUserWrite, fpUserExec})
+      var address: Sockaddr_un
+      let length = impostorAddress(name, address)
+      let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+      check bindSocket(fd, cast[ptr SockAddr](addr address), length) == 0
+      check listen(fd, 4) == 0
+      discard posix.close(fd)   # the listener is gone; its file stays
+      var info: Stat
+      check stat(name.cstring, info) == 0
+      fixture.startHook(extraEnv = @[("TMPDIR", fixture.root)])
+      let started = getMonoTime()
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4, builders = ""))
+      let (a, _) = fixture.writeDrv("a")
+      discard fixture.ask(a, willing = true)
+      check (getMonoTime() - started).inMilliseconds < 1000
+      check not fixture.transcriptHas("handoff")
+      check not fixture.transcriptHas("adopted")
 
