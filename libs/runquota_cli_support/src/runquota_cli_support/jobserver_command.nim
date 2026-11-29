@@ -1146,10 +1146,16 @@ when defined(posix):
     let argv = allocCStringArray(command)
     defer: deallocCStringArray(argv)
     # The runtime ignores SIGPIPE for itself; the command gets its default,
-    # as `launchProcess` gives it.
+    # as `launchProcess` gives it. SIGINT and SIGQUIT get back what this
+    # process inherited: the runtime replaced SIGINT with its own handler,
+    # which the exec would reset to the default even when it was inherited
+    # ignored (`inheritedIgnored`).
     signal(SIGPIPE, SIG_DFL)
+    for sig in [SIGINT, SIGQUIT]:
+      if inheritedIgnored(sig):
+        signal(sig, SIG_IGN)
     discard execvp(command[0].cstring, argv)
-    stderr.writeLine("runquota jobserver: cannot start " & command[0] & ": " &
+    say("runquota jobserver: cannot start " & command[0] & ": " &
       $strerror(errno))
     127
 
