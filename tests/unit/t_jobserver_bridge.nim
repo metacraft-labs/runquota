@@ -184,3 +184,14 @@ suite "a range asked of an older daemon":
     resources.cpu = milliCpu(16000)
     check widthForPeer(range, NegotiatedWidthsMinor, 8000, resources) == range
     check resources.cpu.value == 16000'u32
+
+suite "RUNQUOTA_JOBSERVER_TREE":
+  test "a bridge appends its own FIFO path to the inherited list":
+    check treeWith("", "/tmp/a/fifo") == "/tmp/a/fifo"
+    check treeWith("/x/fifo", "/tmp/b/fifo") == "/x/fifo:/tmp/b/fifo"
+
+  test "a ':' or '%' in a path is encoded, so no path splits the list":
+    check treeItem("/tmp/a:b/fifo") == "/tmp/a%3Ab/fifo"
+    check treeItem("/t%/f") == "/t%25/f"
+    check treeItem("/t%3A/f") == "/t%253A/f"
+    check treeWith("/x/fifo", "/tmp/a:b/fifo") == "/x/fifo:/tmp/a%3Ab/fifo"
