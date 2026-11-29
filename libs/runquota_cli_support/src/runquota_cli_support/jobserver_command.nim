@@ -73,7 +73,8 @@
 ## it while the job is in front gets it (`followOwnGroup`, `followStop`),
 ## so the rest of a pipeline (`cmd | less`) reads the terminal as it would
 ## without the bridge. A `fg` of the running bridge (SIGCONT) hands the
-## terminal on again. A bridge whose own group is orphaned joins its
+## terminal on again. A bridge whose own group is orphaned does not stop
+## for its command: it continues it, and on Linux first joins the
 ## command's group, so the command is refused the terminal (EIO) as it
 ## would be alone (`joinCommandGroup`). A bridge that does not lead its
 ## group -- inside a script, a make -- leaves its command in that group,
@@ -895,7 +896,7 @@ when defined(posix):
     let theirs = getsid(parent)
     theirs < 0 or theirs != session or getpgid(parent) == getpgrp()
 
-  proc joinCommandGroup(job: var JobControl): bool =
+  proc joinCommandGroup(job: var JobControl): bool {.used.} =
     ## For a bridge whose group is orphaned: joins the command's group,
     ## which is orphaned then too (its only member with a parent outside
     ## it, the bridge, has its parent outside the session), so the kernel
@@ -987,9 +988,11 @@ when defined(posix):
     ##   to the command's group, which is continued. Nothing stops.
     ## * The bridge's group is orphaned: nobody could continue a stop of it,
     ##   and the kernel discards one. A SIGTSTP is then discarded for the
-    ##   command too (it is continued). For SIGTTIN or SIGTTOU the bridge
-    ##   joins the command's group (`joinCommandGroup`) and continues it, so
-    ##   its terminal access fails with EIO, as it would alone.
+    ##   command too (it is continued). For SIGTTIN or SIGTTOU on Linux the
+    ##   bridge joins the command's group (`joinCommandGroup`) and continues
+    ##   it, so its terminal access, which Linux restarts, fails with EIO, as
+    ##   it would alone; on macOS it only continues it, and the interrupted
+    ##   access fails with EINTR.
     ## * Otherwise the stop is the job's: the terminal comes back to the
     ##   bridge's group, the bridge sends the same signal to its own group,
     ##   as the terminal would have had the bridge not handed it on, and is
@@ -1018,8 +1021,15 @@ when defined(posix):
       if job.handed:
         return
     if ownGroupOrphaned():
-      if stopSignal != SIGTSTP:
-        discard joinCommandGroup(job)
+      # Joining on macOS would orphan the command's group while the
+      # command is stopped, and XNU then sends that group SIGHUP (POSIX
+      # "orphaned process group"), which ends the command; there a
+      # continued terminal access fails with EINTR instead of being
+      # restarted (measured on m3, macOS 26.5.1), so continuing it is
+      # enough. Linux restarts it, so there the bridge joins.
+      when defined(linux):
+        if stopSignal != SIGTSTP:
+          discard joinCommandGroup(job)
       discard kill(Pid(-job.group), SIGCONT)
       return
     if job.handed:
