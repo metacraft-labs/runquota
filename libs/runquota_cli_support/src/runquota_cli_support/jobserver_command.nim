@@ -628,10 +628,22 @@ when defined(windows):
     sem.served -= taken
     result = taken
 
+proc treeItem*(path: string): string =
+  ## A FIFO path as an item of `JobserverTreeEnvVar`: '%' written `%25` and
+  ## ':' written `%3A`, so a ':' in the temporary directory cannot split
+  ## the path into two items of the ':'-separated list. Each bridge looks
+  ## for its own path encoded the same way, so items are only ever
+  ## compared whole and never decoded.
+  for c in path:
+    case c
+    of '%': result.add "%25"
+    of ':': result.add "%3A"
+    else: result.add c
+
 proc treeWith*(inherited, path: string): string =
   ## `JobserverTreeEnvVar` for a bridge's command: the inherited list with
-  ## the bridge's own FIFO path appended.
-  if inherited.len > 0: inherited & ":" & path else: path
+  ## the bridge's own FIFO path appended (`treeItem`).
+  if inherited.len > 0: inherited & ":" & treeItem(path) else: treeItem(path)
 
 proc slotsForTarget*(targetMilli: uint32): int =
   ## The whole slots a target asks for: never more than it allows (a token
@@ -1630,7 +1642,7 @@ proc runJobserverVerb(args: seq[string];
         # until this bridge removes it, so no process outside the command's
         # tree can carry this entry.
         mark = markLeftovers(int(child.info.processId), JobserverTreeEnvVar,
-          fifo.path)
+          treeItem(fifo.path))
       let markDelay = testMarkRunningDelayMillis()
       if markDelay > 0:
         say("runquota jobserver: test knob " &
