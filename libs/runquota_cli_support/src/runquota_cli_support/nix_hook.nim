@@ -4009,6 +4009,7 @@ static int rq_ho_is_pipe(int fd) {
 #if defined(__linux__)
 #include <dirent.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/time.h>
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
@@ -4094,8 +4095,16 @@ static long long rq_ho_unix_peer_ino(int fd) {
     return -errno;
   long long own = rq_ho_unix_diag_query(pair[0]);
   close(pair[0]); close(pair[1]);
+  /* Test-only (RUNQUOTA_NIX_HOOK_TEST_UNIX_DIAG_PROBE_FAILS, the daemon's
+     environment): the probe fails for a reason that says nothing. */
+  const char *fail = getenv("RUNQUOTA_NIX_HOOK_TEST_UNIX_DIAG_PROBE_FAILS");
+  if (fail && *fail) own = -ENOBUFS;
   if (own == -ENOENT || own == -EOPNOTSUPP || own == RQ_HO_NO_UNIX_DIAG)
     return RQ_HO_NO_UNIX_DIAG;
+  /* The probe itself failed (no descriptor, no buffer, no answer in 1 s):
+     nothing is known about unix_diag, so that error is the answer, not
+     the connection's ENOENT, which would read as another namespace. */
+  if (own < 0) return own;
   return r;
 }
 
@@ -4254,6 +4263,12 @@ static int rq_ho_holds_pcb(int pid, unsigned long long pcb) {
       ## TEST-ONLY. In the daemon's environment, inherited by the hook (any
       ## non-empty value): the hook acts as on a Linux kernel built without
       ## unix_diag (CONFIG_UNIX_DIAG), so a test sees what it does then.
+    TestUnixDiagProbeFailsEnvVar* =
+      "RUNQUOTA_NIX_HOOK_TEST_UNIX_DIAG_PROBE_FAILS"
+      ## TEST-ONLY. In the daemon's environment, inherited by the hook (any
+      ## non-empty value): the hook's question about a socket pair of its
+      ## own (`rq_ho_unix_peer_ino`) fails with ENOBUFS, so a test sees a
+      ## failed probe refuse as "could not be identified".
     TestNoPidfdEnvVar* = "RUNQUOTA_NIX_HOOK_TEST_NO_PIDFD"
       ## TEST-ONLY. In the daemon's environment, inherited by the hook (any
       ## non-empty value): the hook acts as on a Linux kernel without
@@ -5189,6 +5204,10 @@ static int rq_ho_holds_pcb(int pid, unsigned long long pcb) {
       notices.add("the test-only " & TestNoPidfdEnvVar & " is set in the " &
         "build hook's environment: a hook handing its holders on acts as " &
         "on a kernel without SO_PEERPIDFD")
+    if getEnv(TestUnixDiagProbeFailsEnvVar).len > 0:
+      notices.add("the test-only " & TestUnixDiagProbeFailsEnvVar & " is " &
+        "set in the build hook's environment: a hook handing its holders " &
+        "on fails its unix_diag probe")
     if getEnv(TestNoUnixDiagEnvVar).len > 0:
       notices.add("the test-only " & TestNoUnixDiagEnvVar & " is set in " &
         "the build hook's environment: a hook handing its holders on acts " &

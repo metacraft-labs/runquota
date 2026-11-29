@@ -3691,64 +3691,76 @@ int main(int argc, char **argv) {
       fixture.dropLock(aFd)
 
     when defined(linux):
-      test "a_connector_in_another_network_namespace_is_refused":
-        # (After the reviewer's probe, review of bc6e6c7..d586b82.) A child
-        # of the worker in a network namespace of its own (`unshare -rn`: a
-        # user namespace mapping root to this user, and a new network
-        # namespace; the same uid on the host) connects, forks R, which
-        # keeps the connection, and closes its own copy. Its socket lives in
-        # its namespace, where the hook's unix_diag cannot see it (ENOENT,
-        # although unix_diag is present): it cannot be identified, it is
-        # refused, nothing reaches R, and the real next hook adopts.
-        # ANOTHER NAMESPACE, HOW: util-linux `unshare -rn`, which needs
-        # unprivileged user namespaces (a prerequisite).
-        let (probeOut, probeCode) = execCmdEx("unshare -rn true")
-        prerequisite probeCode == 0,
-          "cannot make a user and network namespace: " & probeOut
-        var fixture: Fixture
-        defer: fixture.stop()
-        fixture.startDaemon(cpus = 2)
-        fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold"),
-          builderLog = fixture.root / "builder.log")
-        fixture.send(remotePreamble("local?real=" & fixture.root / "store",
-          cores = 2, maxJobs = 4))
-        let (aFd, ids) = fixture.queueBehind(["b"])
-        discard fixture.acceptRemote()
-        sleep(300)
-        let firstPid = fixture.hook.process.processID
-        # SIGSTOP/SIGCONT to a hook this test started (see round 6).
-        discard kill(Pid(firstPid), SIGSTOP)
-        let name = fixture.testHandoffName()
-        var direct = startProcess(findExe("unshare"), args = ["-rn",
-          getAppFilename(), "handoff-connect-fork", name, "handover"],
-          options = {})
-        let helper = direct.processID   # unshare execs the helper in place
-        # THE HELPER AND ITS CHILD, KILLED: its process group.
-        defer:
-          discard kill(Pid(-helper), SIGKILL)
-          discard direct.waitForExit(3000)
-          direct.close()
-        for _ in 0 ..< 50:
-          if fileExists(name & ".forker-ready"): break
-          sleep(100)
-        check fileExists(name & ".forker-ready")
-        sleep(300)
-        discard kill(Pid(firstPid), SIGCONT)
-        sleep(500)
-        var previous = fixture.nextHook()
-        defer: endRun(previous)
-        fixture.send(remotePreamble("local?real=" & fixture.root / "store",
-          cores = 2, maxJobs = 4))
-        let (b, _) = fixture.writeDrv("b")
-        check fixture.ask(b, willing = true) == "postpone"
-        discard previous.readAvailable(500)
-        check previous.runHas("its socket is in another network namespace")
-        check fixture.transcriptHas("adopted 1 queued holder")
-        check fixture.leaseIds("b") == @[(ids[0], "queued")]
-        for _ in 0 ..< 80:
-          if fileExists(name & ".forked-checked"): break
-          sleep(100)
-        check fileExists(name & ".forked-checked")
-        check not fileExists(name & ".forked-got")
-        fixture.dropLock(aFd)
+      for probeFails in [false, true]:
+        test "a_connector_in_another_network_namespace_is_refused" &
+            (if probeFails: "_even_when_the_probe_fails" else: ""):
+          # (After the reviewer's probe, review of bc6e6c7..d586b82.) A child
+          # of the worker in a network namespace of its own (`unshare -rn`: a
+          # user namespace mapping root to this user, and a new network
+          # namespace; the same uid on the host) connects, forks R, which
+          # keeps the connection, and closes its own copy. Its socket lives in
+          # its namespace, where the hook's unix_diag cannot see it (ENOENT,
+          # although unix_diag is present): it cannot be identified, it is
+          # refused, nothing reaches R, and the real next hook adopts.
+          # ANOTHER NAMESPACE, HOW: util-linux `unshare -rn`, which needs
+          # unprivileged user namespaces (a prerequisite).
+          let (probeOut, probeCode) = execCmdEx("unshare -rn true")
+          prerequisite probeCode == 0,
+            "cannot make a user and network namespace: " & probeOut
+          var fixture: Fixture
+          defer: fixture.stop()
+          fixture.startDaemon(cpus = 2)
+          # `_even_when_the_probe_fails` (TEST-ONLY KNOB,
+          # `RUNQUOTA_NIX_HOOK_TEST_UNIX_DIAG_PROBE_FAILS`): the hook's
+          # question about its own socket pair fails (ENOBUFS), so nothing is
+          # known about unix_diag; still refused, but as "could not be
+          # identified", not as another namespace.
+          fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold") &
+            (if probeFails: @[(TestUnixDiagProbeFailsEnvVar, "1")] else: @[]),
+            builderLog = fixture.root / "builder.log")
+          fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+            cores = 2, maxJobs = 4))
+          let (aFd, ids) = fixture.queueBehind(["b"])
+          discard fixture.acceptRemote()
+          sleep(300)
+          let firstPid = fixture.hook.process.processID
+          # SIGSTOP/SIGCONT to a hook this test started (see round 6).
+          discard kill(Pid(firstPid), SIGSTOP)
+          let name = fixture.testHandoffName()
+          var direct = startProcess(findExe("unshare"), args = ["-rn",
+            getAppFilename(), "handoff-connect-fork", name, "handover"],
+            options = {})
+          let helper = direct.processID   # unshare execs the helper in place
+          # THE HELPER AND ITS CHILD, KILLED: its process group.
+          defer:
+            discard kill(Pid(-helper), SIGKILL)
+            discard direct.waitForExit(3000)
+            direct.close()
+          for _ in 0 ..< 50:
+            if fileExists(name & ".forker-ready"): break
+            sleep(100)
+          check fileExists(name & ".forker-ready")
+          sleep(300)
+          discard kill(Pid(firstPid), SIGCONT)
+          sleep(500)
+          var previous = fixture.nextHook()
+          defer: endRun(previous)
+          fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+            cores = 2, maxJobs = 4))
+          let (b, _) = fixture.writeDrv("b")
+          check fixture.ask(b, willing = true) == "postpone"
+          discard previous.readAvailable(500)
+          if probeFails:
+            check previous.runHas("its socket cannot be named")
+            check not previous.runHas("another network namespace")
+          else:
+            check previous.runHas("its socket is in another network namespace")
+          check fixture.transcriptHas("adopted 1 queued holder")
+          check fixture.leaseIds("b") == @[(ids[0], "queued")]
+          for _ in 0 ..< 80:
+            if fileExists(name & ".forked-checked"): break
+            sleep(100)
+          check fileExists(name & ".forked-checked")
+          check not fileExists(name & ".forked-got")
+          fixture.dropLock(aFd)
 
