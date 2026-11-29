@@ -969,6 +969,13 @@ proc reprobuildEnv(root: string; arm: Arm; socket, switches: string;
 const fixtureActionCount = 64
   ## `benchmarks/fixtures/reprobuild-64-actions/repro.nim`'s `actionCount`.
 
+const ReprobuildGateMemoryCap* = "4G"
+  ## The ON arm's per-run cap on `reprobuild-64`. Not `GateMemoryCap`: the
+  ## cap applies to every action of the build, Reprobuild's own included,
+  ## and the interface extraction of the fixture's `repro.nim` (a Nim
+  ## compile) peaks at about 1 GiB, which `GateMemoryCap` kills (measured
+  ## on m1-mini, 2026-11-29). 4 GiB is applied and never reached.
+
 const reprobuildMemoryCapMarker = "their memory cap: "
   ## Where the engine's build header (`runQuota enforcement: ...`) states
   ## the memory cap its actions ran under.
@@ -989,18 +996,18 @@ proc reprobuildMemoryCapState*(log: string): string =
     return state.strip()
   ""
 
-proc reprobuildMemoryCapLevel*(state: string): MemoryCapLevel =
+proc reprobuildMemoryCapLevel*(state: string;
+                               cap = ReprobuildGateMemoryCap): MemoryCapLevel =
   ## `reprobuildMemoryCapState` classified against the gate's arms (macOS):
-  ## `mclNone` for a cap that is off; `mclTracked` for kill mode at the
-  ## gate's own cap, with the engine saying an action ran with it in place
+  ## `mclNone` for a cap that is off; `mclTracked` for kill mode at `cap`, with the engine saying an action ran with it in place
   ## ("enforced", not "will be enforced", which it says before any has);
   ## otherwise `mclUnknown`, which matches no arm: a cap the host file
   ## turned on, another size, advisory mode, a cap not enforced or not
   ## applied, or no statement at all.
   if state == "off" or state.startsWith("off ("):
     return mclNone
-  let gateCap = "kill at " & GateMemoryCap & " (" & MemoryCapEnvVar & "=" &
-    GateMemoryCap & "), enforced: "
+  let gateCap = "kill at " & cap & " (" & MemoryCapEnvVar & "=" & cap &
+    "), enforced: "
   if state.startsWith(gateCap):
     return mclTracked
   mclUnknown
@@ -1026,6 +1033,7 @@ proc reprobuildCase(cfg: GateConfig; scratch: string): GateCase =
   var memoryArms: array[Arm, MemoryCapArm]
   if memoryCapOn:
     memoryArms = memoryCapArms(cfg.switch)   # ValueError: a usage error
+    memoryArms[armOn].cap = ReprobuildGateMemoryCap
   for (label, path) in [("runquotad", cfg.daemonBin),
                         ("reprobuild engine", cfg.engineBin)]:
     if path.len == 0 or not fileExists(path):

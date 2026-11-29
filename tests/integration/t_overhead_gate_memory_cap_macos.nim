@@ -109,10 +109,10 @@ when defined(macosx):
       const head = "runQuota enforcement: Reprobuild's actions are bounded " &
         "by admission only for CPU (not placed for CPU); their memory cap: "
       const tail = "; for RunQuota's launchers here, cgroups: unavailable"
-      let on = head & "kill at 1G (RUNQUOTA_MEMORY_CAP=1G), enforced: " &
+      let on = head & "kill at 4G (RUNQUOTA_MEMORY_CAP=4G), enforced: " &
         "each capped action by a footprint walk of its tree" & tail
       check reprobuildMemoryCapState("x\n" & on & "\ny\n") ==
-        "kill at 1G (RUNQUOTA_MEMORY_CAP=1G), enforced: each capped " &
+        "kill at 4G (RUNQUOTA_MEMORY_CAP=4G), enforced: each capped " &
         "action by a footprint walk of its tree"
       check reprobuildMemoryCapLevel(reprobuildMemoryCapState(on)) ==
         mclTracked
@@ -123,9 +123,10 @@ when defined(macosx):
       # or cap it at another size: none passes for the gate's cap.
       for state in [
           # No action has run with the cap in place yet.
-          "kill at 1G (RUNQUOTA_MEMORY_CAP=1G), will be enforced: each " &
+          "kill at 4G (RUNQUOTA_MEMORY_CAP=4G), will be enforced: each " &
             "capped action by a footprint walk of its tree",
-          "kill at 2G (RUNQUOTA_MEMORY_CAP=2G), enforced: each capped " &
+          # run-64's cap, which kills the fixture's interface extraction.
+          "kill at 1G (RUNQUOTA_MEMORY_CAP=1G), enforced: each capped " &
             "action by a footprint walk of its tree",
           "advisory (host file), enforced: each capped action by a " &
             "footprint walk of its tree",
@@ -133,7 +134,7 @@ when defined(macosx):
             "walk of its tree",
           "not applied: this build runs inside a parent lease's tree, " &
             "whose launcher applies the cap",
-          "kill at 1G (RUNQUOTA_MEMORY_CAP=1G), memory cap not enforced: x",
+          "kill at 4G (RUNQUOTA_MEMORY_CAP=4G), memory cap not enforced: x",
           "does not apply: this build ran its actions without RunQuota " &
             "leases, and a launch with no grant has no cap",
           ""]:
