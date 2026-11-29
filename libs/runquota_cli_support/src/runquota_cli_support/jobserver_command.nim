@@ -662,6 +662,38 @@ when defined(posix):
   proc isIgnored(handler: Disposition): bool =
     cast[pointer](handler) == cast[pointer](SIG_IGN)
 
+  template unstoppableWrites*(body: untyped) =
+    ## Runs `body`, the bridge's own writes to standard error, with SIGTTOU
+    ## BLOCKED, and drops any error they raise. With the terminal's TOSTOP
+    ## set, a write from a group not in front of it stops the writer with
+    ## SIGTTOU; a bridge that catches SIGTTOU (`installJobSignals`) would
+    ## have the kernel restart the refused write after each one, for ever.
+    ## A blocked SIGTTOU makes the kernel allow the write instead (POSIX,
+    ## "General Terminal Interface" 11.1.4, "Terminal Access Control",
+    ## https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/V1_chap11.html),
+    ## and one the job's other members cause meanwhile stays pending for the
+    ## bridge's handler. A failed write (a closed or broken standard error)
+    ## must never end the command the bridge supervises.
+    block:
+      var blocked, previous: Sigset
+      discard sigemptyset(blocked)
+      discard sigaddset(blocked, SIGTTOU)
+      discard pthread_sigmask(SIG_BLOCK, blocked, previous)
+      try:
+        body
+      except IOError, OSError:
+        discard
+      finally:
+        var unused: Sigset
+        discard pthread_sigmask(SIG_SETMASK, previous, unused)
+
+  proc say(line: string) =
+    ## One line of the bridge's own to standard error, written whatever the
+    ## terminal and standard error are (`unstoppableWrites`).
+    unstoppableWrites:
+      stderr.writeLine(line)
+      stderr.flushFile()
+
   proc installForwarding(target: cint; keyboard: bool) =
     ## Forwards each of the signals to `target` (`forwardTarget`), except
     ## one the bridge inherited IGNORED: a command started in the background
@@ -739,6 +771,17 @@ when defined(posix):
   proc receivedItself(sig: cint): bool =
     ## Whether the bridge itself received `sig` (and forwarded it).
     (receivedSignals and (cint(1) shl sig)) != 0
+
+when defined(windows):
+  proc say(line: string) =
+    ## One line of the bridge's own to standard error. A failed write (a
+    ## closed or broken standard error) must never end the command the
+    ## bridge supervises.
+    try:
+      stderr.writeLine(line)
+      stderr.flushFile()
+    except IOError, OSError:
+      discard
 
 type
   MirroredDeath* = object
@@ -1132,7 +1175,7 @@ proc runUnbridged(command: seq[string]): int =
     child.close()
     exitCodeOf(completion)
   except CatchableError as error:
-    stderr.writeLine("runquota jobserver: cannot start " & command[0] & ": " &
+    say("runquota jobserver: cannot start " & command[0] & ": " &
       error.msg)
     127
 
@@ -1161,8 +1204,7 @@ proc hookFor(notice: QueueNotice; what: string): QueuedWaitHook =
     # a width ladder queues once per width it tries.
     if not notice.said and notice.waitedMillis >= QueueNoticeMillis:
       notice.said = true
-      stderr.writeLine("runquota jobserver: waiting for " & what & " ...")
-      stderr.flushFile()
+      say("runquota jobserver: waiting for " & what & " ...")
 
 proc grantedText*(notice: QueueNotice; slots: int): string =
   ## The line said at the grant after a waiting line, or "".
@@ -1208,7 +1250,7 @@ proc acquireBridgeLease(session: var RunQuotaSession;
           (if options.memoryGiven: formatBinaryBytes(options.memoryBytes)
            else: "within the parent's") & ")"))
       if options.verbose:
-        stderr.writeLine("runquota jobserver: sub-lease " & $lease.id.value &
+        say("runquota jobserver: sub-lease " & $lease.id.value &
           " of parent lease " & $parent.get().value)
       return true
     except RunQuotaClientError as refusal:
@@ -1218,11 +1260,11 @@ proc acquireBridgeLease(session: var RunQuotaSession;
       # THE PARENT IS UNUSABLE -- stale, ended, or another user's. There is
       # nothing to wait behind, so the host is the right place to ask; a
       # leftover variable must not make the command unrunnable.
-      stderr.writeLine("runquota jobserver: " & ParentLeaseEnvVar & "=" &
+      say("runquota jobserver: " & ParentLeaseEnvVar & "=" &
         $parent.get().value & " cannot be used (" & refusal.msg &
         "); taking a host lease")
   elif parent.isSome:
-    stderr.writeLine("runquota jobserver: the daemon predates sub-leases; " &
+    say("runquota jobserver: the daemon predates sub-leases; " &
       "taking a host lease although " & ParentLeaseEnvVar & " is set")
   var lastError = ""
   if client.supportsNegotiatedWidths():
@@ -1292,7 +1334,7 @@ when defined(posix):
           let answer = lease.reportResized(milliCpu(uint32(width) * 1000'u32))
           let wanted = slotsForTarget(answer.cpuTargetMilli)
           if verbose and wanted != target:
-            stderr.writeLine("runquota jobserver: lease " & $lease.id.value &
+            say("runquota jobserver: lease " & $lease.id.value &
               " target " & $wanted & " (holding " & $width & ")")
           target = wanted
           lastReported = width
@@ -1305,7 +1347,7 @@ when defined(posix):
           let failure = getCurrentException()
           daemonLost = true
           if verbose:
-            stderr.writeLine("runquota jobserver: cannot report the width (" &
+            say("runquota jobserver: cannot report the width (" &
               failure.msg & "); keeping " & $width)
         nextReport = now + initDuration(milliseconds = ResizePollMillis)
       if fifo.served + 1 <= target:
@@ -1337,14 +1379,14 @@ when defined(windows):
           let answer = lease.reportResized(milliCpu(uint32(width) * 1000'u32))
           let wanted = slotsForTarget(answer.cpuTargetMilli)
           if verbose and wanted != target:
-            stderr.writeLine("runquota jobserver: lease " & $lease.id.value &
+            say("runquota jobserver: lease " & $lease.id.value &
               " target " & $wanted & " (holding " & $width & ")")
           target = wanted
           lastReported = width
         except RunQuotaClientError as failure:
           daemonLost = true
           if verbose:
-            stderr.writeLine("runquota jobserver: cannot report the width (" &
+            say("runquota jobserver: cannot report the width (" &
               failure.msg & "); keeping " & $width)
         nextReport = now + initDuration(milliseconds = ResizePollMillis)
       if sem.served + 1 <= target:
@@ -1361,23 +1403,23 @@ proc runJobserverVerb(args: seq[string];
   var options: JobserverOptions
   var error = ""
   if not parseJobserverArgs(args, options, error):
-    stderr.writeLine("runquota jobserver: " & error)
+    say("runquota jobserver: " & error)
     return 2
   let capRefusal = memoryCapEnvRefusal()
   if capRefusal.len > 0:
-    stderr.writeLine("runquota jobserver: " & capRefusal)
+    say("runquota jobserver: " & capRefusal)
     return 2
   var removed: seq[string] = @[]
   let command = stripWidthFlags(options.command, removed)
   if removed.len > 0 and options.verbose:
-    stderr.writeLine("runquota jobserver: removed " & removed.join(" ") &
+    say("runquota jobserver: removed " & removed.join(" ") &
       " from the command line: an explicit width overrides the jobserver")
 
   when defined(posix):
     if joinsInheritedBridge(getEnv("MAKEFLAGS"),
         getEnv(JobserverFifoEnvVar)):
       if options.verbose:
-        stderr.writeLine("runquota jobserver: joining the jobserver at " &
+        say("runquota jobserver: joining the jobserver at " &
           getEnv(JobserverFifoEnvVar))
       return execInPlace(command)
 
@@ -1390,9 +1432,9 @@ proc runJobserverVerb(args: seq[string];
     if not tryConnectDefault(client, failure):
       let fallback = unleasedFallback("runquota jobserver", failure)
       if fallback.message.len > 0:
-        stderr.writeLine(fallback.message)
+        say(fallback.message)
       elif options.verbose:
-        stderr.writeLine("runquota jobserver: no daemon reached (" &
+        say("runquota jobserver: no daemon reached (" &
           failureReason(failure) & "); running the command unchanged")
       if not fallback.run:
         return StrictRefusalExitCode
@@ -1413,23 +1455,23 @@ proc runJobserverVerb(args: seq[string];
       pressure.noteRequested()
       if not acquireBridgeLease(session, client, options, statsKey,
           describeFailure, lease, resizable, error, notice):
-        stderr.writeLine("runquota jobserver: " & error)
+        say("runquota jobserver: " & error)
         return 1
       pressure.reportGranted(session)
     except RunQuotaClientError as failure:
-      stderr.writeLine("runquota jobserver: " &
+      say("runquota jobserver: " &
         describeFailure(failure.msg, client.lastDiagnostic))
       return 1
 
     let slots = lease.slotsOf()
     let granted = notice.grantedText(slots)
     if granted.len > 0:
-      stderr.writeLine(granted)
+      say(granted)
     var fifo: JobserverFifo
     try:
       fifo = openJobserverFifo(tokensForSlots(slots))
     except OSError as failure:
-      stderr.writeLine("runquota jobserver: " & failure.msg)
+      say("runquota jobserver: " & failure.msg)
       try:
         lease.release()
         session.closeSession()
@@ -1443,7 +1485,7 @@ proc runJobserverVerb(args: seq[string];
       JobserverFifoEnvVar & "=" & fifo.path,
       WidthEnvVar & "=" & $slots, StatsKeyEnvVar & "=" & statsKey]
     if options.verbose:
-      stderr.writeLine("runquota jobserver: lease " & $lease.id.value &
+      say("runquota jobserver: lease " & $lease.id.value &
         " width " & $slots & ", " & $fifo.served & " tokens at " & fifo.path &
         ": " & command.join(" "))
 
@@ -1496,15 +1538,15 @@ proc runJobserverVerb(args: seq[string];
         lease.finish(outcome = launchFailed())
         lease.release()
         session.closeSession()
-        stderr.writeLine("runquota jobserver: cannot start " & command[0] &
+        say("runquota jobserver: cannot start " & command[0] &
           ": " & failure.msg)
         return 127
       if options.verbose:
-        stderr.writeLine("runquota jobserver: " &
+        say("runquota jobserver: " &
           placement.placementNote(child.info))
       let capNote = memoryCap.memoryCapNotEnforced(child.info)
       if capNote.len > 0:
-        stderr.writeLine("runquota jobserver: " & capNote)
+        say("runquota jobserver: " & capNote)
       job.command = Pid(child.info.processId)
       if leader:
         job.group = Pid(child.processGroupId)
@@ -1513,7 +1555,7 @@ proc runJobserverVerb(args: seq[string];
         # so it shows as a second `runquota jobserver` in the command's
         # group.)
         if getEnv(GuardFailureTestVar) == "1":
-          stderr.writeLine("runquota jobserver: test knob " &
+          say("runquota jobserver: test knob " &
             GuardFailureTestVar & "=1 applied: no guard process")
         else:
           guard = startGroupGuard(int(job.group), LeftoverGraceMillis)
@@ -1530,7 +1572,7 @@ proc runJobserverVerb(args: seq[string];
           JobserverFifoEnvVar & "=" & fifo.path)
       let markDelay = testMarkRunningDelayMillis()
       if markDelay > 0:
-        stderr.writeLine("runquota jobserver: test knob " &
+        say("runquota jobserver: test knob " &
           MarkRunningDelayTestVar & "=" & $markDelay & " applied")
         sleep(markDelay)
       lease.markRunning(childProcessId = child.info.processId,
@@ -1574,7 +1616,7 @@ proc runJobserverVerb(args: seq[string];
       child.close()
       let returned = fifo.drainTokens()
       if options.verbose:
-        stderr.writeLine("runquota jobserver: returned " & $returned & " of " &
+        say("runquota jobserver: returned " & $returned & " of " &
           $fifo.served & " tokens" &
           (if leftovers: "; ended what the command left in its group" else: ""))
       # The FIFO goes before the finish and the release, in the order the
@@ -1582,8 +1624,9 @@ proc runJobserverVerb(args: seq[string];
       fifo.closeJobserverFifo()
       let outcome = finishOutcome(completion)
       let capBlock = completion.finishMemoryCap(memoryCap)
-      printMemoryCapReport(memoryCapReport(command.join(" "), statsKey,
-        lease.memoryCap, capBlock, killed = outcome.kind == lfCapExceeded))
+      unstoppableWrites:
+        printMemoryCapReport(memoryCapReport(command.join(" "), statsKey,
+          lease.memoryCap, capBlock, killed = outcome.kind == lfCapExceeded))
       lease.finish(outcome = outcome,
         peakMemoryBytes = completion.peakResidentMemoryBytes,
         processCount = completion.processCount,
@@ -1600,7 +1643,7 @@ proc runJobserverVerb(args: seq[string];
       # soon as it ended. A daemon that went away can surface as a client
       # error or as the socket's own (a write into a closed connection:
       # EPIPE), so both are handled here.
-      stderr.writeLine("runquota jobserver: " &
+      say("runquota jobserver: " &
         (if failure of RunQuotaClientError:
           describeFailure(failure.msg, client.lastDiagnostic)
          else: failure.msg))
@@ -1628,7 +1671,7 @@ proc runJobserverVerb(args: seq[string];
     if joinsInheritedBridgeWindows(getEnv("MAKEFLAGS"),
         getEnv(JobserverSemaphoreEnvVar)):
       if options.verbose:
-        stderr.writeLine("runquota jobserver: joining the jobserver at " &
+        say("runquota jobserver: joining the jobserver at " &
           getEnv(JobserverSemaphoreEnvVar))
       # POSIX replaces this process with the command (`execvp`) so there is no
       # extra layer; Windows has no such primitive, so the command runs as a
@@ -1647,9 +1690,9 @@ proc runJobserverVerb(args: seq[string];
     if not tryConnectDefault(client, failure):
       let fallback = unleasedFallback("runquota jobserver", failure)
       if fallback.message.len > 0:
-        stderr.writeLine(fallback.message)
+        say(fallback.message)
       elif options.verbose:
-        stderr.writeLine("runquota jobserver: no daemon reached (" &
+        say("runquota jobserver: no daemon reached (" &
           failureReason(failure) & "); running the command unchanged")
       if not fallback.run:
         return StrictRefusalExitCode
@@ -1668,23 +1711,23 @@ proc runJobserverVerb(args: seq[string];
       pressure.noteRequested()
       if not acquireBridgeLease(session, client, options, statsKey,
           describeFailure, lease, resizable, error, notice):
-        stderr.writeLine("runquota jobserver: " & error)
+        say("runquota jobserver: " & error)
         return 1
       pressure.reportGranted(session)
     except RunQuotaClientError as failure:
-      stderr.writeLine("runquota jobserver: " &
+      say("runquota jobserver: " &
         describeFailure(failure.msg, client.lastDiagnostic))
       return 1
 
     let slots = lease.slotsOf()
     let granted = notice.grantedText(slots)
     if granted.len > 0:
-      stderr.writeLine(granted)
+      say(granted)
     var sem: JobserverSemaphore
     try:
       sem = openJobserverSemaphore(tokensForSlots(slots))
     except OSError as failure:
-      stderr.writeLine("runquota jobserver: " & failure.msg)
+      say("runquota jobserver: " & failure.msg)
       try:
         lease.release()
         session.closeSession()
@@ -1698,7 +1741,7 @@ proc runJobserverVerb(args: seq[string];
       JobserverSemaphoreEnvVar & "=" & sem.name,
       WidthEnvVar & "=" & $slots, StatsKeyEnvVar & "=" & statsKey]
     if options.verbose:
-      stderr.writeLine("runquota jobserver: lease " & $lease.id.value &
+      say("runquota jobserver: lease " & $lease.id.value &
         " width " & $slots & ", " & $sem.served & " tokens via semaphore " &
         sem.name & ": " & command.join(" "))
 
@@ -1729,12 +1772,12 @@ proc runJobserverVerb(args: seq[string];
         lease.finish(outcome = launchFailed())
         lease.release()
         session.closeSession()
-        stderr.writeLine("runquota jobserver: cannot start " & command[0] &
+        say("runquota jobserver: cannot start " & command[0] &
           ": " & failure.msg)
         return 127
       let capNote = memoryCap.memoryCapNotEnforced(child.info)
       if capNote.len > 0:
-        stderr.writeLine("runquota jobserver: " & capNote)
+        say("runquota jobserver: " & capNote)
       lease.markRunning(childProcessId = child.info.processId,
         processGroupId = child.info.processGroupId)
       if resizable:
@@ -1746,7 +1789,7 @@ proc runJobserverVerb(args: seq[string];
       child.close()
       let returned = sem.drainTokens()
       if options.verbose:
-        stderr.writeLine("runquota jobserver: returned " & $returned & " of " &
+        say("runquota jobserver: returned " & $returned & " of " &
           $sem.served & " tokens" &
           (if leftovers: "; ended what the command left in its job" else: ""))
       # The semaphore handle goes before the finish and the release, in the
@@ -1770,12 +1813,12 @@ proc runJobserverVerb(args: seq[string];
       pressure.reportEnded(session)
       session.closeSession()
     except RunQuotaClientError as failure:
-      stderr.writeLine("runquota jobserver: " &
+      say("runquota jobserver: " &
         describeFailure(failure.msg, client.lastDiagnostic))
       if not ran: code = 1
     code
   else:
-    stderr.writeLine("runquota jobserver: not available on this platform " &
+    say("runquota jobserver: not available on this platform " &
       "yet (the named-semaphore jobserver has not shipped)")
     return 2
 
