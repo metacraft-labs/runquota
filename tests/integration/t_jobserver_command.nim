@@ -2006,36 +2006,39 @@ when defined(posix):
         "that stopped itself acts on the SIGTERM within the grace period":
       # Without a SIGCONT beside it, a SIGTERM waits for a stopped process
       # to be continued, so it would only be ended by SIGKILL.
-      for leader in [true, false]:
-        var daemon = startDaemon("rqjssc", 4000)
-        defer: daemon.stop()
-        let termed = daemon.root / "termed"
-        let leftover = "trap " & quoteShell("echo TERMED > " &
-          quoteShell(termed) & "; exit 0") & " TERM; kill -STOP $$; " &
-          "sleep 300 & wait"
-        let command = @[cliPath(), "jobserver", "--", "sh", "-c",
-          "sh -c " & quoteShell(leftover) & " >/dev/null 2>&1 & " &
-          "sleep 1; exit 0"]
-        if leader:
-          # A group of its own: the bridge leads it (`endLeftovers`).
-          var bridge = spawnSession(command, daemon.env, terminal = false,
-            logPath = daemon.root / "bridge.log")
-          defer: bridge.finish()
-          check bridge.awaitExit(30)
-        else:
-          # In its caller's group: by pid (`endDescendants`). The caller
-          # leads a group of its own, so the stopped leftover never sits in
-          # this process's group.
-          var caller = spawnSession(@[requireTool("sh"), "-c",
-            command.mapIt(quoteShell(it)).join(" ")], daemon.env,
-            terminal = false, logPath = daemon.root / "caller.log")
-          defer: caller.finish()
-          check caller.awaitExit(30)
-        let until = getMonoTime() + initDuration(seconds = 3)
-        while not fileExists(termed) and getMonoTime() < until:
-          sleep(50)
-        checkpoint "leader: " & $leader
-        check fileExists(termed)
+      #
+      # ONLY A BRIDGE SHARING ITS CALLER'S GROUP IS TESTED. When the bridge
+      # leads its group, the end of its command's group is preceded by the
+      # guard's retirement, and the guard is the last member whose parent
+      # is outside the group: its exit orphans the group, and the kernel
+      # itself sends a group so orphaned with a stopped member SIGHUP and
+      # SIGCONT (POSIX `_exit`, "Consequences of Process Termination";
+      # measured on Linux 6.12: the stopped leftover received SIGHUP before
+      # the bridge's SIGTERM). The leader path's own SIGCONT is therefore
+      # masked by the kernel's, and no test can tell whether it is sent.
+      var daemon = startDaemon("rqjssc", 4000)
+      defer: daemon.stop()
+      let termed = daemon.root / "termed"
+      let leftover = "trap " & quoteShell("echo TERMED > " &
+        quoteShell(termed) & "; exit 0") & " TERM; kill -STOP $$; " &
+        "sleep 300 & wait"
+      let command = @[cliPath(), "jobserver", "--", "sh", "-c",
+        "sh -c " & quoteShell(leftover) & " >/dev/null 2>&1 & " &
+        "sleep 1; exit 0"]
+      # The caller leads a group of its own and stays alive (the `; exit`
+      # keeps the shell from replacing itself with the bridge, which would
+      # then lead the group), so the group holding the stopped leftover is
+      # never orphaned and only the bridge can continue the leftover.
+      var caller = spawnSession(@[requireTool("sh"), "-c",
+        command.mapIt(quoteShell(it)).join(" ") & "; exit $?"], daemon.env,
+        terminal = false, logPath = daemon.root / "caller.log")
+      defer: caller.finish()
+      check caller.awaitExit(30)
+      let until = getMonoTime() + initDuration(seconds = 3)
+      while not fileExists(termed) and getMonoTime() < until:
+        sleep(50)
+      checkpoint readFile(daemon.root / "caller.log")
+      check fileExists(termed)
 
     test "nested_bridge_leftovers_are_ended: what a nested bridge's command " &
         "leaves is ended even when the outer command exits first":
@@ -2048,8 +2051,9 @@ when defined(posix):
       let pidFile = daemon.root / "stubborn.pid"
       let inner = "(trap '' TERM; exec sleep 300) >/dev/null 2>&1 & " &
         "echo $! > " & quoteShell(pidFile) & "; sleep 30"
-      let run = daemon.bashLine(rq & " jobserver -- sh -c " &
-        quoteShell("MAKEFLAGS= " & rq & " jobserver -- sh -c " &
+      # One slot each, so the inner lease fits beside the outer one.
+      let run = daemon.bashLine(rq & " jobserver --width 1 -- sh -c " &
+        quoteShell("MAKEFLAGS= " & rq & " jobserver --width 1 -- sh -c " &
           quoteShell(inner) & " & sleep 1; exit 0"), 60)
       checkpoint run.output
       let stubborn = pidFromFile(pidFile)
