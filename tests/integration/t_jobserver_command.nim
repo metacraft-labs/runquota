@@ -1171,10 +1171,13 @@ when defined(posix):
       false
 
     proc commandNameOf(pid: int): string =
-      ## The kernel's command name of `pid` (the executable's file name, as
-      ## `exec` set it), or "" when it cannot be read: from
-      ## `/proc/<pid>/stat` on Linux, from `ps -o ucomm=` elsewhere (macOS
-      ## has no /proc; `ucomm` is the accounting name, `p_comm`).
+      ## The command name of `pid` (the file name it was executed by), or
+      ## "" when it cannot be read: from `/proc/<pid>/stat` on Linux, from
+      ## the last component of `ps -o comm=` elsewhere. Not `ucomm`
+      ## (`p_comm`): macOS takes that from the file the path resolves to,
+      ## and nixpkgs' coreutils there are symlinks to one `coreutils`
+      ## binary (measured on m3, macOS 26.5.1: `exec sleep` reads `ucomm`
+      ## "coreutils", `comm` "sleep").
       when defined(linux):
         try:
           let stat = readFile("/proc/" & $pid & "/stat")
@@ -1183,8 +1186,8 @@ when defined(posix):
           discard
       else:
         try:
-          result = execProcess("ps", args = ["-o", "ucomm=", "-p", $pid],
-            options = {poUsePath}).strip()
+          result = execProcess("ps", args = ["-ww", "-o", "comm=", "-p",
+            $pid], options = {poUsePath}).strip().extractFilename()
         except CatchableError:
           discard
 
