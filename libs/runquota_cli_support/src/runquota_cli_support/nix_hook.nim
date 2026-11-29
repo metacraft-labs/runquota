@@ -4016,18 +4016,14 @@ static int rq_ho_is_pipe(int fd) {
 #include <linux/unix_diag.h>
 /* RQ_HO_NO_UNIX_DIAG: this kernel has no unix_diag. */
 #define RQ_HO_NO_UNIX_DIAG (-1000000LL)
-/* The inode of the socket at the other end of the Unix connection `fd`:
-   asked of the kernel through sock_diag (NETLINK_SOCK_DIAG, unix_diag with
-   UDIAG_SHOW_PEER for this socket's own inode; see sock_diag(7)). 0 when
-   no process holds that socket any more: the kernel reports an orphaned
-   peer's inode as 0 (`sock_i_ino` of a socket with no file), or no peer.
-   RQ_HO_NO_UNIX_DIAG when the kernel has no unix_diag: no NETLINK_SOCK_DIAG
-   at all, or -ENOENT / -EOPNOTSUPP for a query of THIS socket, which
-   exists while we hold it, so "not found" can only mean no handler for
-   AF_UNIX (sock_diag answers -ENOENT when the family's module is missing,
-   net/core/sock_diag.c). Any other failure (-EMFILE, a timeout after 1 s,
-   -EPERM from a filter) is -errno and says nothing. */
-static long long rq_ho_unix_peer_ino(int fd) {
+/* One unix_diag query (NETLINK_SOCK_DIAG, UDIAG_SHOW_PEER for the inode of
+   the socket `fd`; see sock_diag(7)): the peer's inode, 0 when no process
+   holds the peer any more (the kernel reports an orphaned peer's inode as
+   0, `sock_i_ino` of a socket with no file) or there is no peer, or the
+   kernel's -errno as it came. RQ_HO_NO_UNIX_DIAG only when there is no
+   NETLINK_SOCK_DIAG at all. An empty or unrecognised reply is -EPROTO
+   (refused, never read as "nobody holds it"). Waits at most 1 s. */
+static long long rq_ho_unix_diag_query(int fd) {
   struct stat st;
   if (fstat(fd, &st) != 0) return -errno;
   int nl = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_SOCK_DIAG);
@@ -4052,7 +4048,7 @@ static long long rq_ho_unix_peer_ino(int fd) {
   if (sendto(nl, &req, sizeof req, 0, (struct sockaddr *)&sa, sizeof sa) < 0) {
     int e = errno; close(nl); return -e;
   }
-  long long result = 0;   /* no peer attribute: nobody holds a peer */
+  long long result = -EPROTO;   /* nothing recognised: refused */
   char buf[8192];
   ssize_t n = recv(nl, buf, sizeof buf, 0);
   if (n < 0) { int e = errno; close(nl); return -e; }
@@ -4061,14 +4057,12 @@ static long long rq_ho_unix_peer_ino(int fd) {
     if (h->nlmsg_type == NLMSG_ERROR) {
       struct nlmsgerr *err = (struct nlmsgerr *)NLMSG_DATA(h);
       result = err->error < 0 ? err->error : -EPROTO;
-      if (result == -ENOENT || result == -EOPNOTSUPP)
-        result = RQ_HO_NO_UNIX_DIAG;
       break;
     }
     if (h->nlmsg_type != SOCK_DIAG_BY_FAMILY) continue;
     struct unix_diag_msg *m = (struct unix_diag_msg *)NLMSG_DATA(h);
-    if (m->udiag_ino != (unsigned)st.st_ino) { result = -EPROTO; continue; }
-    result = 0;
+    if (m->udiag_ino != (unsigned)st.st_ino) continue;
+    result = 0;   /* found; no peer attribute: nobody holds a peer */
     int len = (int)(h->nlmsg_len - NLMSG_LENGTH(sizeof *m));
     struct rtattr *a = (struct rtattr *)(m + 1);
     for (; RTA_OK(a, len); a = RTA_NEXT(a, len))
@@ -4079,6 +4073,30 @@ static long long rq_ho_unix_peer_ino(int fd) {
   }
   close(nl);
   return result;
+}
+
+/* The inode of the socket at the other end of the Unix connection `fd`,
+   as `rq_ho_unix_diag_query` gives it, or RQ_HO_NO_UNIX_DIAG when this
+   kernel has no unix_diag. -ENOENT for the connection is ambiguous: the
+   family's handler may be missing (sock_diag answers -ENOENT then,
+   net/core/sock_diag.c), or the socket may live in another network
+   namespace (an accepted socket is made in the CONNECTOR's namespace,
+   `unix_stream_connect`, and unix_diag sees only the asking socket's
+   namespace). So the kernel is asked once more about a socket pair made
+   here and now in this process's own namespace: only if that is not
+   found either is unix_diag absent; otherwise the connection's -ENOENT
+   stands, and the peer is refused. */
+static long long rq_ho_unix_peer_ino(int fd) {
+  long long r = rq_ho_unix_diag_query(fd);
+  if (r != -ENOENT && r != -EOPNOTSUPP) return r;
+  int pair[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0)
+    return -errno;
+  long long own = rq_ho_unix_diag_query(pair[0]);
+  close(pair[0]); close(pair[1]);
+  if (own == -ENOENT || own == -EOPNOTSUPP || own == RQ_HO_NO_UNIX_DIAG)
+    return RQ_HO_NO_UNIX_DIAG;
+  return r;
 }
 
 /* 1 when process `pid` has a descriptor on the socket with inode `ino`
@@ -4455,6 +4473,11 @@ static int rq_ho_holds_pcb(int pid, unsigned long long pcb) {
         return ""
       if ino == NoUnixDiag:
         return "cannot be identified (no unix_diag to name its socket)"
+      if ino == -ENOENT:
+        # unix_diag is present (`rq_ho_unix_peer_ino`), yet it does not see
+        # this connection: the socket lives in another network namespace.
+        return "could not be identified (its socket is in another " &
+          "network namespace)"
       if ino < 0:
         return "could not be identified (its socket cannot be named: " &
           osErrorMsg(OSErrorCode(-ino)) & ")"

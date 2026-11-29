@@ -510,6 +510,21 @@ when defined(linux) or defined(macosx):
         quit(2)
       echo "serving"
       let conn = accept(fd, nil, nil).cint
+      if variant == "halfclose":
+        # It (a child of the worker) accepts, sends one well-formed record
+        # and the end, then shuts down its writing and stays, holding the
+        # connection; an `ok` that comes is written to `<name>.ok`.
+        var pair: array[2, cint]
+        doAssert pipe(pair) == 0
+        sendRecord(conn, "/nix/store/x-q.drv\0\0", pair)
+        sendRecord(conn, "", [])
+        discard posix.shutdown(SocketHandle(conn), SHUT_WR)
+        var ok = newString(2)
+        var pfd = [TPollfd(fd: conn, events: POLLIN)]
+        if poll(addr pfd[0], Tnfds(1), 4000) > 0 and
+            posix.recv(SocketHandle(conn), addr ok[0], 2, 0) == 2:
+          writeFile(paramStr(2) & ".ok", ok)
+        while true: sleep(1000)
       if variant == "handover":
         # It (a child of the worker) accepts, hands the connection to a
         # child R and closes its own copy; R sends one well-formed record
@@ -3638,5 +3653,102 @@ int main(int argc, char **argv) {
             break
           sleep(100)
         check gone
+        fixture.dropLock(aFd)
+
+  suite "the holder handoff, review round 13":
+    test "a_previous_hook_that_hangs_up_before_the_ok_gets_none":
+      # A child of the worker listens (it passes every check, holding the
+      # connection it accepted), sends a well-formed record and the end,
+      # then shuts down its writing and stays. The next hook says no `ok`
+      # to a previous hook that has hung up, and adopts nothing.
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      let name = fixture.testHandoffName()
+      var server = startProcess(getAppFilename(),
+        args = ["handoff-serve-bad", name, "halfclose"],
+        options = {poStdErrToStdOut})
+      defer:
+        try:
+          server.kill()
+          discard server.waitForExit(5000)
+          server.close()
+        except CatchableError:
+          discard
+      var reader = LineReader(fd: cint(server.outputHandle), limit: 4096)
+      var line = ""
+      check reader.readLine(5000, line) == 1 and line == "serving"
+      fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold"))
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (a, lockOfA) = fixture.writeDrv("a")
+      let aFd = fixture.takeLock(lockOfA)
+      check fixture.settle(a) == "decline"
+      check not fixture.transcriptHas("adopted ")
+      check fixture.transcriptHas("has closed the connection")
+      sleep(500)
+      check not fileExists(name & ".ok")
+      fixture.dropLock(aFd)
+
+    when defined(linux):
+      test "a_connector_in_another_network_namespace_is_refused":
+        # (After the reviewer's probe, review of bc6e6c7..d586b82.) A child
+        # of the worker in a network namespace of its own (`unshare -rn`: a
+        # user namespace mapping root to this user, and a new network
+        # namespace; the same uid on the host) connects, forks R, which
+        # keeps the connection, and closes its own copy. Its socket lives in
+        # its namespace, where the hook's unix_diag cannot see it (ENOENT,
+        # although unix_diag is present): it cannot be identified, it is
+        # refused, nothing reaches R, and the real next hook adopts.
+        # ANOTHER NAMESPACE, HOW: util-linux `unshare -rn`, which needs
+        # unprivileged user namespaces (a prerequisite).
+        let (probeOut, probeCode) = execCmdEx("unshare -rn true")
+        prerequisite probeCode == 0,
+          "cannot make a user and network namespace: " & probeOut
+        var fixture: Fixture
+        defer: fixture.stop()
+        fixture.startDaemon(cpus = 2)
+        fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold"),
+          builderLog = fixture.root / "builder.log")
+        fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+          cores = 2, maxJobs = 4))
+        let (aFd, ids) = fixture.queueBehind(["b"])
+        discard fixture.acceptRemote()
+        sleep(300)
+        let firstPid = fixture.hook.process.processID
+        # SIGSTOP/SIGCONT to a hook this test started (see round 6).
+        discard kill(Pid(firstPid), SIGSTOP)
+        let name = fixture.testHandoffName()
+        var direct = startProcess(findExe("unshare"), args = ["-rn",
+          getAppFilename(), "handoff-connect-fork", name, "handover"],
+          options = {})
+        let helper = direct.processID   # unshare execs the helper in place
+        # THE HELPER AND ITS CHILD, KILLED: its process group.
+        defer:
+          discard kill(Pid(-helper), SIGKILL)
+          discard direct.waitForExit(3000)
+          direct.close()
+        for _ in 0 ..< 50:
+          if fileExists(name & ".forker-ready"): break
+          sleep(100)
+        check fileExists(name & ".forker-ready")
+        sleep(300)
+        discard kill(Pid(firstPid), SIGCONT)
+        sleep(500)
+        var previous = fixture.nextHook()
+        defer: endRun(previous)
+        fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+          cores = 2, maxJobs = 4))
+        let (b, _) = fixture.writeDrv("b")
+        check fixture.ask(b, willing = true) == "postpone"
+        discard previous.readAvailable(500)
+        check previous.runHas("its socket is in another network namespace")
+        check fixture.transcriptHas("adopted 1 queued holder")
+        check fixture.leaseIds("b") == @[(ids[0], "queued")]
+        for _ in 0 ..< 80:
+          if fileExists(name & ".forked-checked"): break
+          sleep(100)
+        check fileExists(name & ".forked-checked")
+        check not fileExists(name & ".forked-got")
         fixture.dropLock(aFd)
 
