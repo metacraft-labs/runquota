@@ -317,3 +317,35 @@ suite "host config: the memory cap's default":
     check enforcementMemoryCapMode(problem, path) ==
       defaultMemoryCapMode()
     check "memoryCap" in problem
+
+suite "host config: placement's default":
+  test "on by default on Linux, off elsewhere; the file's setting wins":
+    # Placement passed its overhead gate on 2026-11-29 once its trees were
+    # spawned with clone3, so a host file that does not set
+    # `[enforcement] cgroups` gets it on Linux. The setting tells a silent
+    # file from one that names the value, because only a default that
+    # cannot be had resolves to off. Mutation: the old default (off).
+    check DefaultCgroupsOn == defined(linux)
+    let dir = getTempDir() / ("rq-cgroups-default-" & $getCurrentProcessId())
+    createDir(dir)
+    defer: removeDir(dir)
+    var problem = ""
+    let absent = dir / "absent.toml"
+    check enforcementCgroupsSetting(problem, absent).isNone
+    check problem == ""
+    check enforcementCgroupsOn(problem, absent) == DefaultCgroupsOn
+    let silent = dir / "silent.toml"
+    writeFile(silent, "[enforcement]\nmemoryCap = \"kill\"\n")
+    check enforcementCgroupsSetting(problem, silent).isNone
+    check enforcementCgroupsOn(problem, silent) == DefaultCgroupsOn
+    for (text, value) in [("on", true), ("off", false)]:
+      let path = dir / (text & ".toml")
+      writeFile(path, "[enforcement]\ncgroups = \"" & text & "\"\n")
+      check enforcementCgroupsSetting(problem, path) == some(value)
+      check enforcementCgroupsOn(problem, path) == value
+    # An unreadable file: the default, and why.
+    let broken = dir / "broken.toml"
+    writeFile(broken, "[enforcement]\ncgroups = \"sometimes\"\n")
+    check enforcementCgroupsSetting(problem, broken).isNone
+    check problem.len > 0
+    check enforcementCgroupsOn(problem, broken) == DefaultCgroupsOn

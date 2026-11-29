@@ -40,13 +40,15 @@
 ##
 ## NO MOCKS: pure functions over values.
 
-import std/[strutils, unittest]
+import std/[options, strutils, unittest]
 
 import runquota_core
 import runquota_core/byte_sizes
 import runquota_exec
 import runquota_process
 import runquota_protocol
+import runquota_cli_support/run_command
+import runquota_daemon/host_config
 
 const
   MiB = 1024'u64 * 1024'u64
@@ -338,10 +340,10 @@ suite "memoryCapReport":
 
 suite "the default narrowed for one launch":
   proc narrowed(os: string; explicitKey = true; placementOff = false;
-                unitUnsafe = ""): MemoryCapModeChoice =
+                unitUnsafe = ""; placementReason = ""): MemoryCapModeChoice =
     narrowedDefaultMemoryCapMode(MemoryCapDefaultFacts(os: os,
       explicitStatsKey: explicitKey, placementOff: placementOff,
-      unitUnsafe: unitUnsafe))
+      unitUnsafe: unitUnsafe, placementReason: placementReason))
 
   test "kill for a given command id where a kill is safe":
     for os in ["linux", "macos"]:
@@ -357,9 +359,11 @@ suite "the default narrowed for one launch":
       check narrowed(os, explicitKey = false).mode == mcmOff
 
   test "Linux without placement: off, quietly, with the reason":
-    let choice = narrowed("linux", placementOff = true)
+    let choice = narrowed("linux", placementOff = true,
+      placementReason = "turned off by RUNQUOTA_CGROUP_ROOT=off")
     check choice.mode == mcmOff
-    check "[enforcement] cgroups is off" in choice.reason
+    check "follows placement, which is turned off by RUNQUOTA_CGROUP_ROOT=off" in
+      choice.reason
     check narrowed("linux", explicitKey = false, placementOff = true).mode ==
       mcmOff
     # macOS has no placement to follow.
@@ -387,6 +391,29 @@ suite "the default narrowed for one launch":
     for value in ["none", "kill", "advisory", "1G", "512M", "junk"]:
       checkpoint(value)
       check not narrowsDefault(value)
+
+suite "the placement switch a launcher reads":
+  test "the variable, else the file, else the default by default":
+    # Mutations: passing byDefault false for a silent file (a default the
+    # host cannot have would then be reported unavailable, not off); a
+    # broken file treated as silent (it would turn placement on).
+    var read = 0
+    proc silent(problem: var string): Option[bool] =
+      inc read
+      none(bool)
+    proc fileOn(problem: var string): Option[bool] = some(true)
+    proc fileOff(problem: var string): Option[bool] = some(false)
+    proc broken(problem: var string): Option[bool] =
+      problem = "cannot parse"
+      none(bool)
+    check placementSwitch("/sys/fs/cgroup/x", silent) == (false, false, "")
+    check placementSwitch("off", silent) == (false, false, "")
+    check read == 0                      # the variable decides alone
+    check placementSwitch("", silent) == (DefaultCgroupsOn, true, "")
+    check placementSwitch("  ", silent) == (DefaultCgroupsOn, true, "")
+    check placementSwitch("", fileOn) == (true, false, "")
+    check placementSwitch("", fileOff) == (false, false, "")
+    check placementSwitch("", broken) == (false, false, "cannot parse")
 
 suite "sizes":
   test "parseByteSize takes bytes and binary suffixes, and nothing else":

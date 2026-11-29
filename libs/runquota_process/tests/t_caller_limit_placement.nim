@@ -105,10 +105,10 @@ proc reset() =
   yesNote = ""
 
 proc resolve(own: string; agentScope = ""; explicit = "";
-             mayAsk = true): CgroupRoot =
+             mayAsk = true; byDefault = false): CgroupRoot =
   resolveCgroupRoot(explicit, "0::" & own & "\n", 1000, hostSwitchOn = true,
     isLinux = true, read = fakeRead, agentScope = agentScope,
-    delegated = fakeDelegated, mayAsk = mayAsk)
+    delegated = fakeDelegated, mayAsk = mayAsk, switchByDefault = byDefault)
 
 suite "placement under a caller's limits":
   test "no limit: the default root; a limit above the common ancestor does not count":
@@ -138,6 +138,36 @@ suite "placement under a caller's limits":
     # The launcher already moved into the caller leaf: the same holder.
     let again = resolve(User & "/app.slice/run-2.scope/caller")
     check again.path == scope & "/runquota"
+
+  test "a default never takes a caller's cgroup as its holder, nor asks":
+    # Placement on only by default places under runquota.slice itself or
+    # not at all: a caller's limited cgroup, delegated or not, makes it off,
+    # with the reason, and systemd is never asked. The default root with no
+    # limit in the way is taken as usual. Mutations: returning the holder
+    # root for a default (the caller's processes would be moved by
+    # default); asking systemd from the default's resolution.
+    reset()
+    check resolve(User & "/app.slice/run-1.scope",
+      byDefault = true).state == crsDefault
+    let scope = Mount & User & "/app.slice/run-2.scope"
+    files[scope & "/memory.max"] = "8589934592"
+    delegatedDirs.add(scope)
+    delegationCalls = 0
+    let quiet = resolve(User & "/app.slice/run-2.scope", byDefault = true)
+    check quiet.state == crsOff
+    check quiet.holder == ""
+    check "never takes as its holder" in quiet.reason
+    # Not delegated, or not yet known: off too, and nothing was asked.
+    delegatedDirs.setLen(0)
+    let unknown = resolve(User & "/app.slice/run-2.scope", byDefault = true)
+    check unknown.state == crsOff
+    check "not yet determined" in unknown.reason
+    for answer in [quiet, unknown]:
+      check not answer.usable
+    # The same cgroup with the switch the host file turns on: the holder
+    # (once delegated), or a reported refusal, as before.
+    delegatedDirs.add(scope)
+    check resolve(User & "/app.slice/run-2.scope").holder == scope
 
   test "only the marker's exact name is left":
     reset()

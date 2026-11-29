@@ -449,7 +449,8 @@ proc defaultMemoryCapModeAt*(explicitStatsKey: bool; root: CgroupRoot;
   ## unit is asked only when nothing earlier already rules out a kill, and
   ## only where there is a root to cap in.
   var facts = MemoryCapDefaultFacts(os: CurrentMemoryCapOs,
-    explicitStatsKey: explicitStatsKey, placementOff: root.state == crsOff)
+    explicitStatsKey: explicitStatsKey, placementOff: root.state == crsOff,
+    placementReason: root.reason)
   let choice = narrowedDefaultMemoryCapMode(facts)
   if choice.mode != mcmKill or facts.os != "linux" or
       root.state notin {crsDefault, crsExplicit} or root.path.len == 0:

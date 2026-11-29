@@ -305,23 +305,36 @@ competes for CPU at its group's priority:
 | `reclaimed/shared` | 1 | trees of a reclaimed grant (also at nice +10) |
 | `memory-capped/cap-<pid>-<n>` | not written (the kernel's default) | one memory-capped tree of a launcher that places its trees for memory only, such as a build tool whose own CPU policy must not change; it gets no `cpu.max` either |
 
-**Placement is off by default.** A host turns it on in its host file, which
-every user's `runquota` reads at each launch:
+**Placement is on by default on Linux** wherever the host can place trees
+under `runquota.slice`: a cgroup v2 hierarchy and a subtree systemd delegates
+to you. Where it cannot (a container without systemd, a system service, or a
+`runquota` started inside a cgroup with a limit, such as a `systemd-run
+--scope -p MemoryMax=...`), the default placement is simply off, and nothing
+is printed about it. Placing trees inside such a limited cgroup moves your
+own processes into a child of it, so only a host file that sets
+`cgroups = "on"`, or `RUNQUOTA_CGROUP_ROOT`, does that. A host file that
+cannot be read leaves placement off. A host turns it
+off, or on explicitly, in its host file, which every user's `runquota`
+reads at each launch:
 
 ```toml
 [enforcement]
-cgroups = "on"
+cgroups = "off"
 ```
 
-(`runquota config set enforcement.cgroups on`). `RUNQUOTA_CGROUP_ROOT=off`
-turns it off for one user or shell, and `RUNQUOTA_CGROUP_ROOT=<path>` turns
-it on under another root ([environment variables](/reference/environment_variables)).
+(`runquota config set enforcement.cgroups off`). A host file that sets
+`cgroups = "on"` asks for placement, and a launch that cannot place then
+says why in `runquota status` and with `--verbose`.
+`RUNQUOTA_CGROUP_ROOT=off` turns it off for one user or shell, and
+`RUNQUOTA_CGROUP_ROOT=<path>` turns it on under another root
+([environment variables](/reference/environment_variables)).
 The default root is `runquota.slice` below your own `user@<uid>.service`
 cgroup, the subtree systemd delegates to you with the `cpu` controller.
 `<name>` is the group name with every byte outside `[A-Za-z0-9_:@-]` written
-as `%XX`. The command is forked as usual and writes itself into its
-directory before it runs, so nothing it starts escapes; the last tree out of
-a directory removes it.
+as `%XX`. The command is created in its directory (`clone3` with
+`CLONE_INTO_CGROUP`), so nothing it starts escapes and it never has to move
+there; under `LD_PRELOAD` it is forked as usual and writes itself into its
+directory before it runs. The last tree out of a directory removes it.
 `runquota session set --priority` also changes the weight of the group's
 directory when it exists. A launcher that itself runs inside a leased tree
 leaves its command where the outer launcher put it.
@@ -474,8 +487,10 @@ Windows**. When the host file does not choose a mode, each launch narrows
 the default for safety:
 
 - On Linux the cap needs [placement](#priority-below-admission), because it
-  is a cgroup. Where placement is off, the default cap is off, and nothing
-  is printed about it.
+  is a cgroup. Placement is on by default too, so the default cap is
+  enforced wherever the host can place trees. Where placement is off (the
+  host file or `RUNQUOTA_CGROUP_ROOT=off` turns it off, or the host cannot
+  place), the default cap is off, and nothing is printed about it.
 - A command id that `runquota run` or `runquota jobserver` derived from the
   program name (`run/<program>@<project>`, used when there is no
   `--stats-key`) is shared by every command with that program in the

@@ -289,6 +289,7 @@ proc statusMemoryCapMode(root: CgroupRoot; unitUnsafe: string):
     return setting.get
   narrowedDefaultMemoryCapMode(MemoryCapDefaultFacts(os: CurrentMemoryCapOs,
     explicitStatsKey: true, placementOff: root.state == crsOff,
+    placementReason: root.reason,
     unitUnsafe: unitUnsafe)).mode
 
 proc printStatus(json: bool): int =

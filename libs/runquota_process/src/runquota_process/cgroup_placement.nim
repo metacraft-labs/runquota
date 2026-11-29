@@ -1280,7 +1280,7 @@ proc resolveCgroupRoot*(envValue, procSelfCgroup: string; uid: int;
                         read: CgroupFileRead = readCgroupInterfaceFile;
                         agentScope = "";
                         delegated: CgroupDelegationRead = cgroupDelegated;
-                        mayAsk = true):
+                        mayAsk = true; switchByDefault = false):
     CgroupRoot =
   ## The root a launcher of user `uid` places trees under, from the value of
   ## `RUNQUOTA_CGROUP_ROOT`, the host file's `[enforcement] cgroups`
@@ -1289,9 +1289,25 @@ proc resolveCgroupRoot*(envValue, procSelfCgroup: string; uid: int;
   ##
   ## PRECEDENCE: the variable's `off` wins over everything; an explicit root
   ## in it turns placement on under that root; with the variable unset the
-  ## host switch decides, and it is off unless the host file turns it on
-  ## (placement has not passed the overhead gate; the specification's
-  ## enforcement switches).
+  ## host switch decides (`[enforcement] cgroups`, on by default on Linux
+  ## since 2026-11-29: placement passed its overhead gate once its trees
+  ## were spawned with `clone3`).
+  ##
+  ## A DEFAULT TAKES ONLY THE PLAIN DEFAULT ROOT. `switchByDefault` says
+  ## the switch is on only because the host file does not set it. Such a
+  ## default places trees only under `runquota.slice` itself (`crsDefault`
+  ## with no holder). Anything else is `crsOff` with the reason, not
+  ## `crsUnavailable`: no cgroup v2, no delegated subtree, and a caller
+  ## under a limited cgroup (other than the agent session's scope), whose
+  ## delegated cgroup would become the holder. Making a caller's cgroup the
+  ## holder moves the caller's own processes into a child of it
+  ## (`prepareHolder`), which a host file or `RUNQUOTA_CGROUP_ROOT` must ask
+  ## for. Nobody chose placement there, so it applies nothing (no fallback
+  ## nice) and the memory cap that follows it says nothing. The default's
+  ## resolution never asks systemd (`mayAsk` false), so it costs no
+  ## `systemctl` on any launch, and `runquota status` sees what a launch
+  ## does. A switch the host file turns on, or a root the variable names,
+  ## that cannot be had stays `crsUnavailable` and is reported.
   ##
   ## THE CALLER'S LIMITS, for a default or explicit root alike: the deepest
   ## limited cgroup between the launcher and the root, other than the
@@ -1300,13 +1316,30 @@ proc resolveCgroupRoot*(envValue, procSelfCgroup: string; uid: int;
   ## the real ones unless a test answers them. With placement off nothing
   ## is read.
   let value = envValue.strip()
+  if value.len == 0 and hostSwitchOn and switchByDefault:
+    let resolved = resolveCgroupRoot(value, procSelfCgroup, uid, hostSwitchOn,
+      isLinux, read, agentScope, delegated, mayAsk = false,
+      switchByDefault = false)
+    if resolved.state == crsDefault and resolved.holder.len == 0:
+      return resolved
+    let why =
+      if resolved.holder.len > 0:
+        "the launcher runs under the limited cgroup " & resolved.holder &
+          ", which a default never takes as its holder; set " &
+          "[enforcement] cgroups = \"on\" or " & CgroupRootEnvVar &
+          " to place inside it"
+      else: resolved.reason
+    return CgroupRoot(state: crsOff, reason: "off: on by default only " &
+      "where this host can place trees under runquota.slice, and here it " &
+      "cannot (" & why & ")")
   if value == CgroupRootOff:
     return CgroupRoot(state: crsOff,
       reason: "turned off by " & CgroupRootEnvVar & "=off")
   if value.len == 0 and not hostSwitchOn:
     return CgroupRoot(state: crsOff,
-      reason: "off by default (the host file does not set [enforcement] " &
-        "cgroups = \"on\")")
+      reason: "off ([enforcement] cgroups is off for this launcher: the " &
+        "host file turns it off, the caller passed no host switch, or this " &
+        "OS has no cgroups)")
   if not isLinux:
     return CgroupRoot(state: crsUnavailable,
       reason: "cgroups exist only on Linux")
@@ -1398,7 +1431,8 @@ proc memoryOnlyPlacement*(root: CgroupRoot): CgroupTarget =
 # The host
 # ---------------------------------------------------------------------------
 
-proc currentCgroupRoot*(hostSwitchOn = false; mayAsk = true): CgroupRoot =
+proc currentCgroupRoot*(hostSwitchOn = false; mayAsk = true;
+                        switchByDefault = false): CgroupRoot =
   ## The root for this process, from its environment, the host switch the
   ## caller read (`[enforcement] cgroups`; a library caller that reads no
   ## host file passes nothing, so only an explicit root turns placement on)
@@ -1423,9 +1457,11 @@ proc currentCgroupRoot*(hostSwitchOn = false; mayAsk = true): CgroupRoot =
       except IOError, OSError:
         own = ""
     resolveCgroupRoot(value, own, uid, hostSwitchOn,
-      agentScope = getEnv(AgentSessionScopeEnvVar).strip(), mayAsk = mayAsk)
+      agentScope = getEnv(AgentSessionScopeEnvVar).strip(), mayAsk = mayAsk,
+      switchByDefault = switchByDefault)
   else:
-    resolveCgroupRoot(getEnv(CgroupRootEnvVar), "", 0, hostSwitchOn)
+    resolveCgroupRoot(getEnv(CgroupRootEnvVar), "", 0, hostSwitchOn,
+      switchByDefault = switchByDefault)
 
 proc readSmall(path: string): string =
   try: readFile(path) except IOError, OSError: ""

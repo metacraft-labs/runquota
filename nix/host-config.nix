@@ -223,7 +223,9 @@ in
       enforcement = {
         cgroups = nullable types.bool ''
           `[enforcement] cgroups`: RunQuota's launchers place their trees in
-          cgroups (Linux). Rendered `"on"` or `"off"`.
+          cgroups (Linux). Rendered `"on"` or `"off"`. Unset leaves the
+          default: on on Linux wherever the host can place trees, quietly
+          off where it cannot.
         '';
         jobPriority = nullable types.bool ''
           `[enforcement] job-priority`: the Windows key. The reader accepts

@@ -158,8 +158,11 @@ type
       ## The launch's command id was given (`--stats-key`, Reprobuild's
       ## per-action id), not derived as `run/<program>@<project>`.
     placementOff*: bool
-      ## Linux: placement is switched off (no `[enforcement] cgroups` and no
-      ## `RUNQUOTA_CGROUP_ROOT`), so there is no cgroup root to cap in.
+      ## Linux: placement is off (the host file or `RUNQUOTA_CGROUP_ROOT=off`
+      ## turns it off, or it is on only by default and this host cannot
+      ## place trees), so there is no cgroup root to cap in.
+    placementReason*: string
+      ## Why placement is off, for the reason this rule gives.
     unitUnsafe*: string
       ## Linux: why a kill below the systemd unit enclosing the root could
       ## stop the whole unit (`OOMPolicy=stop`, missing delegation, or a
@@ -198,8 +201,9 @@ func narrowedDefaultMemoryCapMode*(facts: MemoryCapDefaultFacts):
       "memory cap off (off by default on " & facts.os & ")")
   if facts.os == "linux" and facts.placementOff:
     return MemoryCapModeChoice(mode: mcmOff, reason:
-      "memory cap off (on by default only where placement is on, and " &
-      "[enforcement] cgroups is off)")
+      "memory cap off (it follows placement, which is " &
+      (if facts.placementReason.len > 0: facts.placementReason else: "off") &
+      ")")
   if not facts.explicitStatsKey:
     return MemoryCapModeChoice(mode: mcmAdvisory, reason:
       "advisory by default for a derived command id, which unrelated " &

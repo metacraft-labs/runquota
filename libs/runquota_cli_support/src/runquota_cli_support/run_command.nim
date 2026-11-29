@@ -295,20 +295,40 @@ proc runUnleased(command: seq[string]; env: seq[string]): int =
       error.msg)
     127
 
+proc placementSwitch*(rootEnv: string;
+                      setting: proc (problem: var string): Option[bool]):
+    tuple[switchOn, byDefault: bool; problem: string] =
+  ## The host switch a launcher hands `currentCgroupRoot`: with
+  ## `RUNQUOTA_CGROUP_ROOT` set the variable decides and the host file is
+  ## not read (`setting` is not called); otherwise the file's
+  ## `[enforcement] cgroups`, or `DefaultCgroupsOn` with `byDefault` when
+  ## the file does not set it, so a default the host cannot have resolves
+  ## to off. A file that cannot be read or parsed turns placement OFF, with
+  ## `problem`: a broken file must not turn on what it may have turned off.
+  if rootEnv.strip().len > 0:
+    return (false, false, "")
+  var problem = ""
+  let value = setting(problem)
+  if problem.len > 0:
+    return (false, false, problem)
+  (value.get(DefaultCgroupsOn), value.isNone, "")
+
 proc launcherCgroupRoot*(mayAsk = true): CgroupRoot =
   ## The cgroup root RunQuota's CLI launchers place trees under: the
-  ## variable, then the host file's `[enforcement] cgroups` (off when
-  ## absent). A host file that cannot be read or parsed leaves placement off
-  ## and says why: a launcher never fails over a setting it only consults.
+  ## variable, then the host file's `[enforcement] cgroups`, on by default
+  ## on Linux (`DefaultCgroupsOn`). A default the host cannot have resolves
+  ## to off with the reason (`resolveCgroupRoot`'s `switchByDefault`). A
+  ## host file that cannot be read or parsed leaves placement off and says
+  ## why: a launcher never fails over a setting it only consults.
   ## `mayAsk` false for a command that only reports or adjusts (`status`,
   ## `session set`): it never asks systemd or records anything, and a
   ## caller's cgroup whose delegation is not yet known reads as such.
-  var switchOn = false
-  var problem = ""
-  if getEnv(CgroupRootEnvVar).strip().len == 0:
-    switchOn = enforcementCgroupsOn(problem)
-  result = currentCgroupRoot(switchOn, mayAsk)
-  if problem.len > 0 and result.state == crsOff:
+  let (switchOn, byDefault, problem) = placementSwitch(
+    getEnv(CgroupRootEnvVar),
+    proc (problem: var string): Option[bool] =
+      enforcementCgroupsSetting(problem))
+  result = currentCgroupRoot(switchOn, mayAsk, switchByDefault = byDefault)
+  if problem.len > 0:
     result.reason = "off: the host file could not be read (" & problem & ")"
 
 proc launcherJobPriorityOn*(): bool =

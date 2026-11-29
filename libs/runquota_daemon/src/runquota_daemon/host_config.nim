@@ -901,19 +901,35 @@ proc readHostConfig*(path = hostConfigPath;
         path & ": cannot read runquota host configuration: " & err.msg)
   parseHostConfig(text, path, platform)
 
+const DefaultCgroupsOn* = defined(linux)
+  ## `[enforcement] cgroups` when the host file does not set it: on on
+  ## Linux, where placement passed its overhead gate on 2026-11-29 once its
+  ## trees were spawned with `clone3` (inconclusive, both intervals
+  ## including zero, under the operator's rule of that day); there are no
+  ## cgroups elsewhere. A default that cannot be had on the host resolves to
+  ## off (`resolveCgroupRoot`'s `switchByDefault`).
+
+proc enforcementCgroupsSetting*(problem: var string;
+                                path = hostConfigPath): Option[bool] =
+  ## `[enforcement] cgroups` as the host file sets it, or none when it does
+  ## not (absent, or a file that cannot be read or parsed, with `problem`
+  ## set). A launcher tells the two apart because a default placement that
+  ## cannot be had is off, while one the file asks for is reported.
+  problem = ""
+  try:
+    readHostConfig(path).enforcementCgroups
+  except CatchableError as failure:
+    problem = failure.msg
+    none(bool)
+
 proc enforcementCgroupsOn*(problem: var string;
                            path = hostConfigPath): bool =
   ## `[enforcement] cgroups` of the host file, for a LAUNCHING CLIENT
-  ## (RunQuota's CLI launchers, Reprobuild's build header): true only when
-  ## the file turns it on. A file that cannot be read or parsed answers
-  ## false with `problem` set: a launcher never fails over a setting it
-  ## only consults.
-  problem = ""
-  try:
-    readHostConfig(path).enforcementCgroups.get(false)
-  except CatchableError as failure:
-    problem = failure.msg
-    false
+  ## (RunQuota's CLI launchers, Reprobuild's build header): the file's
+  ## setting, or `DefaultCgroupsOn` when it does not set it. A file that
+  ## cannot be read or parsed answers the default with `problem` set: a
+  ## launcher never fails over a setting it only consults.
+  enforcementCgroupsSetting(problem, path).get(DefaultCgroupsOn)
 
 proc enforcementJobPriorityOn*(problem: var string;
                                path = hostConfigPath): bool =
