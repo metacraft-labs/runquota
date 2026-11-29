@@ -3874,19 +3874,26 @@ static int rq_ho_accept(int lfd) {
 
 /* The peer's pid and uid, from the kernel: SO_PEERCRED on Linux,
    LOCAL_PEERCRED and LOCAL_PEERPID on darwin. 0, or -errno. */
+/* The peer's pid and uid. *uid is set (and *pid is -1) when only the pid
+   cannot be read: darwin answers LOCAL_PEERPID with ENOTCONN once the peer
+   has closed its end, while LOCAL_PEERCRED still answers (measured on m3,
+   2026-11-29). */
 static int rq_ho_peer(int fd, int *pid, int *uid) {
 #ifdef __APPLE__
   struct xucred cred; socklen_t clen = sizeof cred;
+  *pid = -1; *uid = -1;
   if (getsockopt(fd, 0 /* SOL_LOCAL */, LOCAL_PEERCRED, &cred, &clen) != 0)
     return -errno;
   if (cred.cr_version != XUCRED_VERSION) return -EPROTO;
+  *uid = (int)cred.cr_uid;
   pid_t p = 0; socklen_t plen = sizeof p;
   if (getsockopt(fd, 0 /* SOL_LOCAL */, LOCAL_PEERPID, &p, &plen) != 0)
     return -errno;
-  *pid = (int)p; *uid = (int)cred.cr_uid;
+  *pid = (int)p;
   return 0;
 #else
   struct ucred cred; socklen_t clen = sizeof cred;
+  *pid = -1; *uid = -1;
   if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) != 0)
     return -errno;
   *pid = (int)cred.pid; *uid = (int)cred.uid;
@@ -4127,10 +4134,28 @@ static int rq_ho_is_pipe(int fd) {
       return "is not a child of this hook's worker"
     ""
 
-  proc checkPeer(state: HookState; fd: cint): string =
+  var MsgDontWaitHo {.importc: "MSG_DONTWAIT", header: "<sys/socket.h>".}:
+    cint
+
+  proc peerHungUp(fd: cint): bool =
+    ## The peer has closed its end: nothing left to read and end of file.
+    var c: char
+    let n = recv(SocketHandle(fd), addr c, 1, MSG_PEEK or MsgDontWaitHo)
+    n == 0
+
+  proc checkPeer(state: HookState; fd: cint; gone: var bool): string =
+    ## Why the peer on `fd` is not this worker's next hook, or "". `gone`
+    ## is set when the peer cannot be checked only because it has already
+    ## closed its end while its uid is this hook's own: a next hook that
+    ## gave up waiting (darwin then no longer reports its pid). Only the
+    ## daemon's user can connect at all (the directory), so this is never
+    ## a stranger.
     var pid, uid: cint
+    gone = false
     let rc = rqHoPeer(fd, pid, uid)
     if rc != 0:
+      if uid >= 0 and int(uid) == int(geteuid()) and peerHungUp(fd):
+        gone = true
       return "its credentials cannot be read: " &
         osErrorMsg(OSErrorCode(-rc))
     let parent = parentOf(int(pid))
@@ -4259,12 +4284,16 @@ static int rq_ho_is_pipe(int fd) {
     ## this one listening), then sends. Afterwards the pending holders are
     ## no longer offered to anyone: handed off; or sent part-way, then let
     ## go without being ended (the next hook may own them); or, when not
-    ## one was sent, ended at once.
+    ## one was sent, ended at once. A peer that has already closed its end
+    ## and whose uid is this hook's own counts as checked (it is the next
+    ## hook that gave up waiting; darwin no longer reports its pid), and
+    ## gets nothing.
     let conn = rqHoAccept(listener.fd)
     if conn < 0: return
     defer: discard posix.close(conn)
-    let problem = state.checkPeer(conn)
-    if problem.len > 0:
+    var gone = false
+    let problem = state.checkPeer(conn, gone)
+    if problem.len > 0 and not gone:
       if not state.warnedRefusedPeer:
         state.warnedRefusedPeer = true
         # Into the relay's stream, at a line boundary (`relayAccepted`).
@@ -4274,7 +4303,9 @@ static int rq_ho_is_pipe(int fd) {
       return
     closeHandoff(listener)
     var sent = 0
-    let handed = state.sendHolders(conn, sent)
+    # A peer already gone is sent nothing (it cannot be checked); its
+    # attempt is spent all the same, and the holders are ended below.
+    let handed = not gone and state.sendHolders(conn, sent)
     if handed or sent > 0:
       state.letGo(handedOff)
     else:
@@ -4295,7 +4326,8 @@ static int rq_ho_is_pipe(int fd) {
     let conn = rqHoConnect(name.cstring, cint(name.len))
     if conn < 0: return
     defer: discard posix.close(conn)
-    let problem = state.checkPeer(conn)
+    var listenerGone = false   # a listener that hung up: nothing to adopt
+    let problem = state.checkPeer(conn, listenerGone)
     if problem.len > 0:
       chainWarn("the process on the holder handoff socket " & problem &
         "; no holders adopted")
