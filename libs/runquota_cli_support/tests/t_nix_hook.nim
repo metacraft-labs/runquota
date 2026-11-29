@@ -1986,6 +1986,6 @@ else:
       check handoffDirProblem(dir / "missing", create = false) != ""
 
     test "the name is the worker's":
-      check handoffName(42, "777", "/d") ==
-        (when defined(macosx): "/d/42-777.sock"
-         else: "runquota-nix-hook/42/777")
+      # A socket file in the handoff directory, on both platforms (Linux
+      # used an abstract name until review).
+      check handoffName(42, "777", "/d") == "/d/42-777.sock"

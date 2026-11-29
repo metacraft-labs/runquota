@@ -111,7 +111,11 @@ proc fakeRemoteBuilder(): int =
       features.add(fakeReadRaw(input, ignored))
     fakeRecord("try " & $willing & " " & platform & " " & drv & " " &
       features.join(","))
-    let action = if tries < actions.len: actions[tries] else: actions[^1]
+    var action = if tries < actions.len: actions[tries] else: actions[^1]
+    var holdMillis = parseInt(getEnv("RQTEST_FAKE_HOLD_MILLIS", "3000"))
+    if ':' in action:
+      holdMillis = parseInt(action.split(':')[1])
+      action = action.split(':')[0]
     inc tries
     case action
     of "decline", "postpone", "decline-permanently":
@@ -188,9 +192,11 @@ proc fakeRemoteBuilder(): int =
         fakeSay("@nix " & $(%*{"action": "msg", "level": 0,
           "msg": "rq-fake-remote: failed " & drv}))
         return 1
-    of "accept-hold":
-      # Accepts and holds the remote build `RQTEST_FAKE_HOLD_MILLIS`
-      # (the next hook arrives meanwhile), then fails it.
+    of "accept-hold", "accept-chatty-hold":
+      # Accepts and holds the remote build `RQTEST_FAKE_HOLD_MILLIS` (or
+      # the milliseconds after `:`, per child), then fails it. The chatty
+      # one first writes about 1 MiB of log lines, more than a pipe holds,
+      # as a remote build's log can.
       fakeSay("# accept")
       fakeSay(FakeMachine)
       for _ in 0'u64 ..< input.readWireU64():
@@ -198,7 +204,12 @@ proc fakeRemoteBuilder(): int =
       for _ in 0'u64 ..< input.readWireU64():
         discard fakeReadRaw(input, ignored)
       fakeRecord("holding " & drv)
-      sleep(parseInt(getEnv("RQTEST_FAKE_HOLD_MILLIS", "3000")))
+      if action == "accept-chatty-hold":
+        let line = "@nix " & $(%*{"action": "msg", "level": 4,
+          "msg": "rq-fake-remote: chatter " & repeat('c', 1000)})
+        for _ in 0 ..< 1000: fakeSay(line)
+        fakeRecord("chattered")
+      sleep(holdMillis)
       return 1
     of "longline":
       # One line longer than the hook's bound, with no reply after it.

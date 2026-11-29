@@ -153,19 +153,37 @@
 ## its_watcher` (30 000 `extend`s into a holder whose lease holder is
 ## stopped; fails when the watcher's forward blocks).
 ##
-## The holder handoff (suite "the holder handoff"), with two hooks of one
-## worker (this test): a queued holder adopted by the next hook with the
-## same lease row and later claimed; an impostor (this binary, started so
-## that its parent is not the worker) refused while the real next hook
-## still adopts; a squatter on the Linux name, which only switches the
-## handoff off (on darwin the stale file is replaced); no next hook, so the
-## holders are ended; a previous hook that dies mid-handoff (test-only
-## knob `RUNQUOTA_NIX_HOOK_TEST_HANDOFF_DIE_AFTER`, justified in the case),
-## so nothing is adopted; and, on darwin, a handoff directory open to
-## others, which disables it. Mutations that fail them: the handoff
-## switched off; the peer checks skipped; a partial handoff adopted. A
-## wrong uid needs a second account and is unit-tested
-## (`handoffPeerProblem`).
+## The holder handoff (suites "the holder handoff" and "..., review round
+## 5"), with two or three hooks of one worker (this test), the socket a
+## file in a 0700 directory under the hooks' temporary directory on both
+## platforms: a queued holder adopted by the next hook with the same lease
+## row and later claimed; impostors of the same user (this binary, started
+## so that its parent is not the worker) refused, warned about once, while
+## the real next hook still adopts; a listener with a full backlog at the
+## name, which must not hold the hook; ANOTHER USER, which can neither
+## connect nor bind (Linux: a subordinate uid in an unprivileged user
+## namespace; darwin: `sudo -n -u nobody`; both prerequisites); no next
+## hook; a previous hook that dies mid-handoff (test-only knob
+## `RUNQUOTA_NIX_HOOK_TEST_HANDOFF_DIE_AFTER`); two overlapping remote
+## builds (the first hook must remove only its own socket); a chatty
+## remote build while the worker reads nothing; an adopted holder that
+## dies (asked for again, never built unadmitted); a previous hook that
+## misses the `ok` (test-only knob `RUNQUOTA_NIX_HOOK_TEST_HANDOFF_IGNORE_
+## OK`: it must let go without killing); stale files of gone workers
+## removed and a live worker's kept; malformed handoffs from a child of the
+## worker (sockets for pipes, six descriptors, too many records) refused
+## with nothing left open; and, on darwin, a directory open to others.
+## Mutations that fail them, each: the handoff switched off; the peer
+## checks skipped; a partial handoff adopted; the directory created 0777
+## without the mode check; a blocking connection; an unlink by name, twice;
+## a blocking relay write; the adopted-holder-died branch removed; a
+## warning per refusal; a partial handoff ended with signals; no pipe
+## check; no record limit; no stale removal; lock files taken for stale
+## sockets. NOT separately falsifiable: the `MSG_CTRUNC` check (a cut
+## record also has the wrong descriptor count, which refuses it first) and
+## skipping the handoff on hosts with no machines (it only saves a
+## connection attempt). A wrong uid's refusal by the peer checks is
+## unit-tested (`handoffPeerProblem`); another user never reaches them.
 ##
 ## NOT TESTED, BY CONSTRUCTION: that the hook installs its SIGTERM handler
 ## (`installSecretWipe`, mutant I8) and that it wipes the preamble right
@@ -305,30 +323,56 @@ when defined(linux) or defined(macosx):
   # `<program> __build-remote <verbosity>`.
   runFakeRemoteBuilderIfAsked()
 
-  # THE IMPOSTORS of the handoff cases: this binary, started so that its
-  # parent is NOT the worker (the test), as `handoff-connect <name>` (a
-  # process that connects to a hook's handoff socket and reports what it
-  # got) or `handoff-squat <name>` (one that takes the name first and
-  # accepts whoever connects). Linux names are abstract; darwin's are paths.
-  proc impostorAddress(name: string; address: var Sockaddr_un): SockLen =
+  # THE IMPOSTORS of the handoff cases: this binary, in one of these modes
+  # (`<path>` is a handoff socket's path):
+  # * `handoff-connect <path>`: started so that its parent is NOT the worker
+  #   (the test); connects and reports how many bytes it was sent;
+  # * `handoff-squat-full <path>`: takes the name with a listener whose
+  #   backlog it fills itself (listen(0) and one connection), then waits;
+  # * `handoff-probe <path> <dir>`: run as ANOTHER user; tries to connect to
+  #   `<path>` and to bind a new socket in `<dir>`, and prints both errnos;
+  # * `handoff-serve-bad <path> <variant>`: a child of the worker (so it
+  #   passes the peer checks) that offers malformed holders: `sockets`
+  #   (socket pairs instead of pipes), `sixfds` (six descriptors in one
+  #   record) or `many` (more records than `HandoffHolderLimit`); it writes
+  #   the inodes of the pipes it sent to `<path>.sent`.
+  proc impostorAddress(path: string; address: var Sockaddr_un): SockLen =
     zeroMem(addr address, sizeof(address))
     address.sun_family = TSa_Family(AF_UNIX)
-    when defined(macosx):
-      for i, c in name: address.sun_path[i] = c
-      SockLen(sizeof(address))
-    else:
-      for i, c in name: address.sun_path[i + 1] = c
-      SockLen(sizeof(address.sun_family) + 1 + name.len)
+    for i, c in path: address.sun_path[i] = c
+    SockLen(sizeof(address))
+
+  proc sendRecord(fd: cint; payload: string; fds: openArray[cint]) =
+    ## A handoff record as the hook sends one, with `fds` attached.
+    var record = newString(4)
+    for i in 0 ..< 4: record[i] = char((payload.len shr (8 * i)) and 0xff)
+    record.add(payload)
+    var iov = IOVec(iov_base: addr record[0], iov_len: csize_t(record.len))
+    var control = newString(256)
+    var message: Tmsghdr
+    message.msg_iov = addr iov
+    message.msg_iovlen = 1
+    if fds.len > 0:
+      message.msg_control = addr control[0]
+      message.msg_controllen = SockLen(CMSG_SPACE(csize_t(fds.len *
+        sizeof(cint))))
+      let header = CMSG_FIRSTHDR(addr message)
+      header.cmsg_level = SOL_SOCKET
+      header.cmsg_type = SCM_RIGHTS
+      header.cmsg_len = SockLen(CMSG_LEN(csize_t(fds.len * sizeof(cint))))
+      copyMem(CMSG_DATA(header), unsafeAddr fds[0], fds.len * sizeof(cint))
+    discard sendmsg(SocketHandle(fd), addr message, 0)
 
   if paramCount() >= 2 and paramStr(1) in ["handoff-connect",
-      "handoff-squat"]:
+      "handoff-squat-full", "handoff-probe", "handoff-serve-bad"]:
     # Nothing of the test's: its pipes (the shell's output, a hook's
     # input) must not stay open in a process the test does not wait for.
     closeInheritedFds()
     var address: Sockaddr_un
     let length = impostorAddress(paramStr(2), address)
-    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-    if paramStr(1) == "handoff-connect":
+    case paramStr(1)
+    of "handoff-connect":
+      let fd = socket(AF_UNIX, SOCK_STREAM, 0)
       if connect(fd, cast[ptr SockAddr](addr address), length) != 0:
         echo "connect failed"
         quit(2)
@@ -336,17 +380,76 @@ when defined(linux) or defined(macosx):
       let got = posix.recv(fd, addr buffer[0], buffer.len, 0)
       echo "received ", got, " bytes"
       quit(0)
+    of "handoff-squat-full":
+      createDir(parentDir(paramStr(2)))
+      setFilePermissions(parentDir(paramStr(2)),
+        {fpUserRead, fpUserWrite, fpUserExec})
+      let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+      if bindSocket(fd, cast[ptr SockAddr](addr address), length) != 0 or
+          listen(fd, 0) != 0:
+        echo "bind failed"
+        quit(2)
+      # Fill the backlog of 0 with one connection of its own, never
+      # accepted (Linux keeps one pending connection beyond the backlog).
+      for _ in 0 ..< 4:
+        let c = socket(AF_UNIX, SOCK_STREAM, 0)
+        discard fcntl(c.cint, F_SETFL, fcntl(c.cint, F_GETFL) or O_NONBLOCK)
+        discard connect(c, cast[ptr SockAddr](addr address), length)
+      echo "squatting"
+      while true: sleep(1000)
+    of "handoff-probe":
+      let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+      let connected = connect(fd, cast[ptr SockAddr](addr address), length)
+      let connectErr = if connected == 0: 0 else: int(errno)
+      var other: Sockaddr_un
+      let otherLength = impostorAddress(paramStr(3) / "squat.sock", other)
+      let fd2 = socket(AF_UNIX, SOCK_STREAM, 0)
+      let bound = bindSocket(fd2, cast[ptr SockAddr](addr other), otherLength)
+      let bindErr = if bound == 0: 0 else: int(errno)
+      echo "connect=", connectErr, " bind=", bindErr
+      quit(0)
     else:
+      let variant = paramStr(3)
+      createDir(parentDir(paramStr(2)))
+      setFilePermissions(parentDir(paramStr(2)),
+        {fpUserRead, fpUserWrite, fpUserExec})
+      discard posix.unlink(paramStr(2).cstring)
+      let fd = socket(AF_UNIX, SOCK_STREAM, 0)
       if bindSocket(fd, cast[ptr SockAddr](addr address), length) != 0 or
           listen(fd, 4) != 0:
         echo "bind failed"
         quit(2)
-      echo "squatting"
-      while true:
-        let conn = accept(fd, nil, nil)
-        if conn.cint >= 0:
-          sleep(2000)
-          discard posix.close(conn)
+      echo "serving"
+      let conn = accept(fd, nil, nil).cint
+      var sent: seq[string] = @[]
+      proc pipeEnds(): array[2, cint] =
+        doAssert pipe(result) == 0
+        var info: Stat
+        for pipeEnd in result:
+          discard fstat(pipeEnd, info)
+          sent.add($info.st_ino)
+      case variant
+      of "sockets":
+        var pair: array[2, cint]
+        doAssert socketpair(AF_UNIX, SOCK_STREAM, 0, pair) == 0
+        sendRecord(conn, "/nix/store/x-s.drv\0\0", pair)
+      of "sixfds":
+        # More descriptors than the receiver has room for: its ancillary
+        # data is cut (MSG_CTRUNC).
+        let p1 = pipeEnds()
+        let p2 = pipeEnds()
+        let p3 = pipeEnds()
+        sendRecord(conn, "/nix/store/x-t.drv\0\0",
+          [p1[0], p1[1], p2[0], p2[1], p3[0], p3[1]])
+      else:
+        # The same pipe pair in every record (the kernel duplicates it per
+        # message), one record more than the limit.
+        let p = pipeEnds()
+        for i in 0 .. HandoffHolderLimit:
+          sendRecord(conn, "/nix/store/x-" & $i & ".drv\0\0", p)
+      sendRecord(conn, "", [])
+      writeFile(paramStr(2) & ".sent", sent.join(" "))
+      while true: sleep(1000)
 
   type
     HookRun = object
@@ -2087,6 +2190,26 @@ int main(int argc, char **argv) {
         check ids[0][1] == "queued"
         result.ids.add(ids[0][0])
 
+  proc readAvailable(run: var HookRun; millis: int): int =
+    ## Reads what `run` has written within `millis`, line by line, into its
+    ## transcript; the number of lines.
+    let deadline = getMonoTime() + initDuration(milliseconds = millis)
+    let fd = cint(run.process.outputHandle)
+    while getMonoTime() < deadline:
+      var fds = [TPollfd(fd: fd, events: POLLIN)]
+      let left = int((deadline - getMonoTime()).inMilliseconds)
+      if poll(addr fds[0], Tnfds(1), cint(max(1, left))) <= 0: continue
+      var chunk = newString(65536)
+      let got = posix.read(fd, addr chunk[0], chunk.len)
+      if got <= 0: break
+      run.buffer.add(chunk[0 ..< got])
+      while true:
+        let nl = run.buffer.find('\n')
+        if nl < 0: break
+        run.transcript.add(run.buffer[0 ..< nl])
+        run.buffer = run.buffer[nl + 1 .. ^1]
+        inc result
+
   proc runHas(run: HookRun; text: string): bool =
     for line in run.transcript:
       if text in line: return true
@@ -2137,10 +2260,11 @@ int main(int argc, char **argv) {
       check fixture.granted() == 2000
 
     test "an_impostor_is_refused_and_the_next_hook_still_adopts":
-      # A process that is not a child of the worker connects to the hook's
-      # socket first: refused, given nothing, and the socket stays for the
-      # real next hook. (A wrong uid needs a second account: the rule is
-      # unit-tested in t_nix_hook, `handoffPeerProblem`.)
+      # Processes of the daemon's user that are not children of the worker
+      # connect to the hook's socket first: refused, given nothing, warned
+      # about once, and the socket stays for the real next hook. (Another
+      # user cannot reach the socket at all: `no_other_user_can_connect_or_
+      # bind`; a wrong uid's refusal is unit-tested, `handoffPeerProblem`.)
       var fixture: Fixture
       defer: fixture.stop()
       fixture.startDaemon(cpus = 2)
@@ -2150,13 +2274,14 @@ int main(int argc, char **argv) {
         cores = 2, maxJobs = 4))
       let (aFd, ids) = fixture.queueBehind(["b"])
       discard fixture.acceptRemote()
-      let impostor = fixture.startDetached(["handoff-connect",
-        fixture.testHandoffName()], fixture.root / "impostor.out")
-      for _ in 0 ..< 50:
-        if not processLive(impostor): break
-        sleep(100)
-      check readFile(fixture.root / "impostor.out").strip() ==
-        "received 0 bytes"
+      for n in 1 .. 2:
+        let impostor = fixture.startDetached(["handoff-connect",
+          fixture.testHandoffName()], fixture.root / ("impostor" & $n & ".out"))
+        for _ in 0 ..< 50:
+          if not processLive(impostor): break
+          sleep(100)
+        check readFile(fixture.root / ("impostor" & $n & ".out")).strip() ==
+          "received 0 bytes"
       var previous = fixture.nextHook()
       defer: endRun(previous)
       fixture.send(remotePreamble("local?real=" & fixture.root / "store",
@@ -2165,58 +2290,102 @@ int main(int argc, char **argv) {
       check fixture.ask(b, willing = true) == "postpone"
       check fixture.transcriptHas("adopted 1 queued holder")
       check fixture.leaseIds("b") == @[(ids[0], "queued")]
+      # Warned once, not once per refusal (the previous hook's stream, read
+      # now: the worker would read it as the remote build's log).
+      discard previous.readAvailable(500)
+      var warnings = 0
+      for line in previous.transcript:
+        if "connected to the holder handoff socket; refused" in line:
+          inc warnings
+      check warnings == 1
       fixture.dropLock(aFd)
 
-    test "a_squatter_on_the_name_only_disables_the_handoff":
-      # Linux: an abstract name is anyone's to take. A squatter that takes
-      # it first makes the previous hook unable to listen, and the next
-      # hook refuses it (not a child of the worker): no holder is passed,
-      # nothing else changes. Darwin: the name is a path in a 0700
-      # directory of the daemon's user; a file left there is replaced.
+    test "a_full_listener_on_the_name_does_not_hold_the_hook":
+      # A listener at the worker's name whose backlog is full (only the
+      # daemon's user could make one: the directory is its alone; here the
+      # test is that user). The hook's connection never waits: it gives up
+      # at once and answers its first try within the usual bound. (Until
+      # review the connection blocked, and on Linux any local user could
+      # make such a listener on the abstract name then used: the hook and
+      # its worker hung for good.)
       var fixture: Fixture
       defer: fixture.stop()
       fixture.startDaemon(cpus = 2)
-      let squatter = fixture.startDetached(["handoff-squat",
+      let squatter = fixture.startDetached(["handoff-squat-full",
         fixture.testHandoffName()], fixture.root / "squatter.out")
       defer: discard kill(Pid(squatter), SIGKILL)
-      when defined(macosx):
-        createDir(fixture.root / ("runquota-nix-hook-" & $geteuid()))
-        setFilePermissions(fixture.root / ("runquota-nix-hook-" &
-          $geteuid()), {fpUserRead, fpUserWrite, fpUserExec})
       for _ in 0 ..< 50:
         if fileExists(fixture.root / "squatter.out") and
             "squatting" in readFile(fixture.root / "squatter.out"): break
         sleep(100)
-      fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold"),
+      check "squatting" in readFile(fixture.root / "squatter.out")
+      fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold"))
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (a, lockOfA) = fixture.writeDrv("a")
+      let aFd = fixture.takeLock(lockOfA)
+      check fixture.settle(a) == "decline"
+      check not fixture.transcriptHas("adopted ")
+      fixture.dropLock(aFd)
+
+    test "no_other_user_can_connect_or_bind":
+      # The handoff directory is the daemon's user's alone (0700): another
+      # user can neither connect to a hook's socket nor bind a name in it.
+      # ANOTHER UID, HOW: on Linux, an unprivileged user namespace with
+      # subordinate ids (`unshare --map-auto --map-root-user`, then
+      # `setpriv` to an id mapped to one of this user's subuids: a
+      # different uid on the host); on darwin, `sudo -n -u nobody` (m3's
+      # sudoers allows it without a password). Both are prerequisites. The
+      # directory's parents are opened to others for this case, so only
+      # the directory's own mode stands between them: the mutation that
+      # creates it 0777 lets the bind through and fails this case.
+      let base = "/tmp" / ("rqhandoff-" & $getCurrentProcessId())
+      createDir(base)
+      setFilePermissions(base, {fpUserRead, fpUserWrite, fpUserExec,
+        fpGroupRead, fpGroupExec, fpOthersRead, fpOthersExec})
+      defer: removeDir(base)
+      copyFile(getAppFilename(), base / "probe")
+      setFilePermissions(base / "probe", {fpUserRead, fpUserWrite,
+        fpUserExec, fpGroupRead, fpGroupExec, fpOthersRead, fpOthersExec})
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      var env = fixture.handoffEnv("accept-hold")
+      for i, entry in env:
+        if entry[0] == "TMPDIR": env[i] = ("TMPDIR", base)
+      fixture.startHook(extraEnv = env,
         builderLog = fixture.root / "builder.log")
       fixture.send(remotePreamble("local?real=" & fixture.root / "store",
         cores = 2, maxJobs = 4))
-      let (aFd, ids) = fixture.queueBehind(["b"])
+      let (aFd, _) = fixture.queueBehind(["b"])
       discard fixture.acceptRemote()
-      sleep(300)
-      var previous = fixture.nextHook()
-      defer: endRun(previous)
-      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
-        cores = 2, maxJobs = 4))
-      let (b, _) = fixture.writeDrv("b")
-      check fixture.ask(b, willing = true) == "postpone"
-      when defined(macosx):
-        check fixture.transcriptHas("adopted 1 queued holder")
-        check fixture.leaseIds("b") == @[(ids[0], "queued")]
+      let dir = base / ("runquota-nix-hook-" & $geteuid())
+      let name = handoffName(getCurrentProcessId(),
+        workerStartOf(getCurrentProcessId()), dir)
+      for _ in 0 ..< 30:
+        if fileExists(name) or symlinkExists(name) or dirExists(name): break
+        var info: Stat
+        if stat(name.cstring, info) == 0: break
+        sleep(100)
+      when defined(linux):
+        # `newuidmap` maps subordinate ids only for a process whose gid is
+        # its user's primary group (the test may run under `sg`), hence the
+        # `sg` back to it.
+        let primary = $getgrgid(getpwuid(getuid()).pw_gid).gr_name
+        let command = "sg " & quoteShell(primary) & " -c " & quoteShell(
+          "unshare --user --map-auto --map-root-user " &
+          "setpriv --reuid=1000 --regid=1000 --clear-groups " &
+          quoteShell(base / "probe") & " handoff-probe " & quoteShell(name) &
+          " " & quoteShell(dir))
       else:
-        check not fixture.transcriptHas("adopted ")
-        check fixture.transcriptHas("no holders adopted")
-        check previous.runHas("holder handoff disabled")
-        # b asked again: a new request, not the old one.
-        # (The previous hook still holds the old request until its remote
-        # build ends; it is not handed over.)
-        var fresh = false
-        for _ in 0 ..< 30:
-          for (id, _) in fixture.leaseIds("b"):
-            if id != ids[0]: fresh = true
-          if fresh: break
-          sleep(100)
-        check fresh
+        let command = "sudo -n -u nobody " & quoteShell(base / "probe") &
+          " handoff-probe " & quoteShell(name) & " " & quoteShell(dir)
+      let (output, code) = execCmdEx(command)
+      prerequisite code == 0 and "connect=" in output,
+        "cannot run the probe as another user: " & output
+      echo output.strip()
+      check ("connect=" & $EACCES) in output
+      check ("bind=" & $EACCES) in output
       fixture.dropLock(aFd)
 
     test "with_no_next_hook_the_holders_are_ended":
@@ -2297,4 +2466,233 @@ int main(int argc, char **argv) {
         check not fixture.transcriptHas("adopted ")
         check previous.runHas("open to others")
         discard previous.process.waitForExit(15_000)
+        fixture.dropLock(aFd)
+
+  suite "the holder handoff, review round 5":
+    test "two_overlapping_remote_builds_hand_the_holder_on_twice":
+      # The first hook's remote build (2 s) ends while the second hook's
+      # (8 s) still runs and listens: the first must remove only its own
+      # socket file, never the second's, so the third hook still adopts.
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      fixture.startHook(extraEnv = fixture.handoffEnv(
+        "accept-hold:2000;accept-hold:8000"),
+        builderLog = fixture.root / "builder.log")
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (aFd, ids) = fixture.queueBehind(["b"])
+      discard fixture.acceptRemote()
+      var first = fixture.nextHook()
+      defer: endRun(first)
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (b, _) = fixture.writeDrv("b")
+      check fixture.ask(b, willing = true) == "postpone"
+      check fixture.transcriptHas("adopted 1 queued holder")
+      # The second hook accepts another foreign derivation, and listens.
+      let (g, _) = fixture.writeDrv("g")
+      check fixture.ask(g, willing = true, platform = ForeignSystem) ==
+        "accept"
+      check fixture.nextLine() == FakeMachine
+      fixture.send(wireStrings([]) & wireStrings(["out"]))
+      fixture.hook.process.inputStream.close()
+      # The first remote build ends, and its hook with it.
+      discard first.process.waitForExit(10_000)
+      var second = fixture.nextHook()
+      defer: endRun(second)
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      check fixture.ask(b, willing = true) == "postpone"
+      check fixture.transcriptHas("adopted 1 queued holder")
+      check fixture.leaseIds("b") == @[(ids[0], "queued")]
+      fixture.dropLock(aFd)
+
+    test "a_chatty_remote_build_does_not_stall_the_handoff":
+      # The remote builder writes about 1 MiB of log right after `# accept`.
+      # The worker (this test) reads none of it while it starts the next
+      # hook, as a real worker blocked in that hook's first try does: the
+      # previous hook must buffer it and keep serving the handoff.
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      fixture.startHook(extraEnv = fixture.handoffEnv("accept-chatty-hold"),
+        builderLog = fixture.root / "builder.log")
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (aFd, ids) = fixture.queueBehind(["b"])
+      discard fixture.acceptRemote()
+      for _ in 0 ..< 50:
+        if "chattered" in fixture.remoteLog(): break
+        sleep(100)
+      var previous = fixture.nextHook()
+      defer: endRun(previous)
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (b, _) = fixture.writeDrv("b")
+      check fixture.ask(b, willing = true) == "postpone"
+      check fixture.transcriptHas("adopted 1 queued holder")
+      check fixture.leaseIds("b") == @[(ids[0], "queued")]
+      fixture.dropLock(aFd)
+
+    test "an_adopted_holder_that_dies_is_asked_for_again_not_built_unadmitted":
+      # THE THIRD SIGNAL THIS FILE SENDS TO A PROCESS IT DID NOT START:
+      # SIGKILL to the process group of an adopted holder (its watcher, the
+      # previous hook's child), as an operator or a crash could end it.
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold"),
+        builderLog = fixture.root / "builder.log")
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (aFd, ids) = fixture.queueBehind(["b"])
+      var watcher = 0
+      for pid in childrenOf(fixture.hook.process.processID):
+        if "-b.drv" in processArgv(pid).join(" "): watcher = pid
+      require watcher > 0
+      discard fixture.acceptRemote()
+      var previous = fixture.nextHook()
+      defer: endRun(previous)
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (b, _) = fixture.writeDrv("b")
+      check fixture.ask(b, willing = true) == "postpone"
+      check fixture.transcriptHas("adopted 1 queued holder")
+      discard kill(Pid(-watcher), SIGKILL)
+      for _ in 0 ..< 30:
+        if fixture.leaseIds("b").len == 0 or
+            fixture.leaseIds("b")[0][0] != ids[0]: break
+        sleep(100)
+      # Asked again: a new request, queued behind a; never a decline.
+      check fixture.ask(b, willing = true) == "postpone"
+      check not fixture.transcriptHas("unadmitted")
+      var renewed = false
+      for _ in 0 ..< 30:
+        for (id, _) in fixture.leaseIds("b"):
+          if id != ids[0]: renewed = true
+        if renewed: break
+        sleep(100)
+      check renewed
+      fixture.dropLock(aFd)
+
+    test "a_previous_hook_that_misses_the_ok_lets_go_without_killing":
+      # TEST-ONLY KNOB, JUSTIFIED: `RUNQUOTA_NIX_HOOK_TEST_HANDOFF_IGNORE_OK`
+      # (the daemon's environment) makes the previous hook treat a handoff
+      # as failed although the next hook said `ok`, which is otherwise a
+      # race on the bound. The previous hook must then only close its ends:
+      # the next hook owns the holder, and it survives the previous hook's
+      # end with its lease row.
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold",
+        holdMillis = 2000) & @[(TestHandoffIgnoreOkEnvVar, "1")],
+        builderLog = fixture.root / "builder.log")
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (aFd, ids) = fixture.queueBehind(["b"])
+      discard fixture.acceptRemote()
+      var previous = fixture.nextHook()
+      defer: endRun(previous)
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (b, _) = fixture.writeDrv("b")
+      check fixture.ask(b, willing = true) == "postpone"
+      check fixture.transcriptHas("adopted 1 queued holder")
+      discard previous.process.waitForExit(10_000)
+      sleep(500)
+      check fixture.leaseIds("b") == @[(ids[0], "queued")]
+      fixture.dropLock(aFd)
+      check fixture.queuedBecomesZero()
+      sleep(3 * HolderGrantPollMillis)
+      check fixture.ask(b, willing = true) == "decline"
+
+    test "stale_files_of_gone_workers_are_removed":
+      # A hook killed while listening leaves its socket behind. Files of a
+      # worker that no longer exists are removed when a hook next listens.
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      let dir = fixture.root / ("runquota-nix-hook-" & $geteuid())
+      createDir(dir)
+      setFilePermissions(dir, {fpUserRead, fpUserWrite, fpUserExec})
+      writeFile(dir / "999999-1.sock", "")
+      writeFile(dir / "999999-1.sock.lock", "")
+      # A live process with the wrong start time: its pid was reused.
+      writeFile(dir / ($getCurrentProcessId() & "-0.sock"), "")
+      # A live worker's files (the private runquotad stands in for one):
+      # kept, the lock file included.
+      let live = fixture.rqDaemon.processID
+      let liveName = $live & "-" & workerStartOf(live) & ".sock"
+      writeFile(dir / liveName, "")
+      writeFile(dir / (liveName & ".lock"), "")
+      fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold"),
+        builderLog = fixture.root / "builder.log")
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (aFd, _) = fixture.queueBehind(["b"])
+      discard fixture.acceptRemote()
+      sleep(300)
+      check not fileExists(dir / "999999-1.sock")
+      check not fileExists(dir / "999999-1.sock.lock")
+      check not fileExists(dir / ($getCurrentProcessId() & "-0.sock"))
+      check fileExists(dir / liveName)
+      check fileExists(dir / (liveName & ".lock"))
+      fixture.dropLock(aFd)
+
+    test "a_malformed_handoff_is_refused_and_leaves_nothing_open":
+      # A child of the worker (this binary, started by the test, so it
+      # passes the peer checks) offers holders the hook must refuse: socket
+      # pairs instead of pipes, six descriptors in one record (more than
+      # the receiver has room for: its ancillary data is cut), or more
+      # records than the limit. The hook adopts nothing, answers, and (on
+      # Linux, where its descriptors can be read) keeps none of them open.
+      var limit: RLimit
+      discard getrlimit(RLIMIT_NOFILE, limit)
+      if int(limit.rlim_cur) < 8192:
+        limit.rlim_cur = typeof(limit.rlim_cur)(min(8192,
+          int(limit.rlim_max)))
+        discard setrlimit(RLIMIT_NOFILE, limit)
+      for variant in ["sockets", "sixfds", "many"]:
+        var fixture: Fixture
+        defer: fixture.stop()
+        fixture.startDaemon(cpus = 2)
+        let name = fixture.testHandoffName()
+        var server = startProcess(getAppFilename(),
+          args = ["handoff-serve-bad", name, variant],
+          options = {poStdErrToStdOut})
+        defer:
+          try:
+            server.kill()
+            discard server.waitForExit(5000)
+            server.close()
+          except CatchableError:
+            discard
+        var reader = LineReader(fd: cint(server.outputHandle), limit: 4096)
+        var line = ""
+        check reader.readLine(5000, line) == 1 and line == "serving"
+        fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold"))
+        fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+          cores = 2, maxJobs = 4))
+        let (a, lockOfA) = fixture.writeDrv("a")
+        let aFd = fixture.takeLock(lockOfA)
+        check fixture.settle(a) == "decline"
+        check not fixture.transcriptHas("adopted ")
+        when defined(linux):
+          for _ in 0 ..< 30:
+            if fileExists(name & ".sent"): break
+            sleep(100)
+          let sent = readFile(name & ".sent").splitWhitespace()
+          var kept: seq[string] = @[]
+          for _, path in walkDir("/proc" / $fixture.hook.process.processID /
+              "fd"):
+            try:
+              let link = expandSymlink(path)
+              for ino in sent:
+                if link == "pipe:[" & ino & "]": kept.add(link)
+            except OSError:
+              discard
+          check kept.len == 0
+          if kept.len > 0: checkpoint(variant & " kept " & kept.join(" "))
         fixture.dropLock(aFd)
