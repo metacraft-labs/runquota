@@ -3199,7 +3199,10 @@ when defined(posix):
         while waited < graceMillis and kill(Pid(-group), 0) == 0:
           guardSleepMillis(20)
           waited += 20
-        discard kill(Pid(-group), SIGKILL)
+        # Only to a group that still exists: once it has emptied, its id
+        # may be taken by a new group that is nobody's here to kill.
+        if kill(Pid(-group), 0) == 0:
+          discard kill(Pid(-group), SIGKILL)
       childExit(0)
     var unused: Sigset
     discard pthread_sigmask(SIG_SETMASK, launcherMask, unused)

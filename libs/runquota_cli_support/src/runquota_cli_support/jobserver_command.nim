@@ -1061,8 +1061,10 @@ when defined(posix):
 
   proc endLeftovers*(group: Pid): bool =
     ## Ends what is left of the command's process group after the command
-    ## itself has exited: SIGTERM, then SIGKILL after a grace period.
-    ## Answers whether anything was left.
+    ## itself has exited: SIGTERM (with SIGCONT, so a stopped member acts
+    ## on it), then SIGKILL after a grace period, only while the group still
+    ## exists (its id may name another group once it has emptied). Answers
+    ## whether anything was left.
     ##
     ## THESE PROCESSES ARE THE COMMAND'S OWN: the group was created for it
     ## by this process and nothing else joins it. They would otherwise go
@@ -1075,6 +1077,7 @@ when defined(posix):
       return false
     result = true
     discard kill(Pid(-group), SIGTERM)
+    discard kill(Pid(-group), SIGCONT)
     var waited = 0
     while waited < LeftoverGraceMillis and groupAlive(group):
       sleep(20)
