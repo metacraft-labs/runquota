@@ -140,7 +140,14 @@ const
     ## still naming it, joins this jobserver instead of taking its own lease.
   GuardFailureTestVar = "RUNQUOTA_TEST_FAIL_GROUP_GUARD"
     ## Test-only: "1" makes the bridge skip its guard process, the state a
-    ## failed fork of it leaves (no test can fail that one fork alone).
+    ## failed fork of it leaves (no test can fail that one fork alone). Said
+    ## on stderr when applied.
+  MarkRunningDelayTestVar = "RUNQUOTA_TEST_MARK_RUNNING_DELAY_MS"
+    ## Test-only: milliseconds the bridge waits, once the command runs and
+    ## holds the terminal, before telling the daemon it runs -- the window in
+    ## which a test can lose the daemon at exactly that point. Clamped to
+    ## `MaxMarkRunningDelayMillis`; said on stderr when applied.
+  MaxMarkRunningDelayMillis = 10_000
   DefaultMemoryPerSlot* = 512'u64 * 1024'u64 * 1024'u64
     ## What a host lease reserves per granted slot when `--mem` is not
     ## given. A nominal figure: the bridge cannot know the tool's footprint,
@@ -742,6 +749,15 @@ when defined(posix):
     ## kill reach the command and the bridge together.
     getpgrp() == getpid()
 
+  proc testMarkRunningDelayMillis(): int =
+    ## `MarkRunningDelayTestVar`, clamped to 0 .. `MaxMarkRunningDelayMillis`;
+    ## 0 when unset or not a whole number.
+    try:
+      clamp(parseInt(getEnv(MarkRunningDelayTestVar, "0")), 0,
+        MaxMarkRunningDelayMillis)
+    except ValueError:
+      0
+
   proc openControllingTerminal(): cint =
     ## The session's controlling terminal (`/dev/tty`), whatever the
     ## standard streams are, or -1 when the session has none. A tool
@@ -813,14 +829,6 @@ when defined(posix):
     ## exists.
     # Every turn, so each report is stamped within a turn of its arrival.
     discard guard.drainWitness()
-    # A TERMINAL TAKEN BACK BY THE SHELL. In a pipeline (`runquota jobserver
-    # -- cargo build | tee log`) every member the shell starts puts the
-    # job's group in front of the terminal as it starts, which can be just
-    # after the bridge handed it on; the command would then run in the
-    # background. While the bridge means to have handed it, and the
-    # terminal is back on the bridge's own group, it is handed on again.
-    if handed and terminal >= 0 and tcgetpgrp(terminal) == getpgrp():
-      discard handTerminalTo(terminal, group)
     let stopSignal = child.takeStopSignal()
     if stopSignal == 0 or terminal < 0 or
         stopSignal notin [SIGTSTP, SIGTTIN, SIGTTOU]:
@@ -1284,12 +1292,20 @@ proc runJobserverVerb(args: seq[string];
         # ends the command's group too. (The guard is a fork of the bridge,
         # so it shows as a second `runquota jobserver` in the command's
         # group.)
-        if getEnv(GuardFailureTestVar) != "1":
+        if getEnv(GuardFailureTestVar) == "1":
+          stderr.writeLine("runquota jobserver: test knob " &
+            GuardFailureTestVar & "=1 applied: no guard process")
+        else:
           guard = startGroupGuard(int(group), LeftoverGraceMillis)
         installForwarding(-cint(group), keyboard = true)
         handed = handTerminalTo(terminal, group)
       else:
         installForwarding(cint(child.info.processId), keyboard = false)
+      let markDelay = testMarkRunningDelayMillis()
+      if markDelay > 0:
+        stderr.writeLine("runquota jobserver: test knob " &
+          MarkRunningDelayTestVar & "=" & $markDelay & " applied")
+        sleep(markDelay)
       lease.markRunning(childProcessId = child.info.processId,
         processGroupId = child.info.processGroupId)
       if resizable:
@@ -1347,11 +1363,15 @@ proc runJobserverVerb(args: seq[string];
       lease.release()
       pressure.reportEnded(session)
       session.closeSession()
-    except RunQuotaClientError as failure:
+    except CatchableError as failure:
       # The command already ran (or never started); losing the daemon at the
-      # end must not change its verdict.
+      # end must not change its verdict. A daemon that went away can surface
+      # as a client error or as the socket's own (a write into a closed
+      # connection: EPIPE), so both are handled here.
       stderr.writeLine("runquota jobserver: " &
-        describeFailure(failure.msg, client.lastDiagnostic))
+        (if failure of RunQuotaClientError:
+          describeFailure(failure.msg, client.lastDiagnostic)
+         else: failure.msg))
       if not ran: code = 1
       if launched:
         # Lost while the command still runs (marking it running failed):

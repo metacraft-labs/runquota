@@ -755,6 +755,43 @@ when defined(posix):
     let fields = statFields(pid)
     if fields.len > 0: fields[0][0] else: '?'
 
+  proc cpuShareOf(pid: int): float =
+    ## CPU time over wall time since `pid` started, or -1 when it cannot be
+    ## read: from `/proc/<pid>/stat` and `/proc/uptime` on Linux, from
+    ## `ps -o time=,etime=` elsewhere.
+    when defined(linux):
+      try:
+        let stat = readFile("/proc/" & $pid & "/stat")
+        let fields = stat[stat.rfind(')') + 2 .. ^1].splitWhitespace()
+        let ticks = float(sysconf(SC_CLK_TCK))
+        let cpu = (parseFloat(fields[11]) + parseFloat(fields[12])) / ticks
+        let started = parseFloat(fields[19]) / ticks
+        let uptime = parseFloat(readFile("/proc/uptime").splitWhitespace()[0])
+        let wall = uptime - started
+        result = if wall > 0.2: cpu / wall else: -1.0
+      except CatchableError:
+        result = -1.0
+    else:
+      proc seconds(text: string): float =
+        ## `[[dd-]hh:]mm:ss[.ff]` as seconds.
+        var rest = text
+        var days = 0.0
+        let dash = rest.find('-')
+        if dash >= 0:
+          days = parseFloat(rest[0 ..< dash])
+          rest = rest[dash + 1 .. ^1]
+        for part in rest.split(':'):
+          result = result * 60.0 + parseFloat(part)
+        result += days * 86400.0
+      try:
+        let parts = execProcess("ps", args = ["-o", "time=,etime=", "-p",
+          $pid], options = {poUsePath}).splitWhitespace()
+        if parts.len < 2: return -1.0
+        let wall = seconds(parts[1])
+        result = if wall > 0.2: seconds(parts[0]) / wall else: -1.0
+      except CatchableError:
+        result = -1.0
+
   proc parentOf(pid: int): int =
     let fields = statFields(pid)
     if fields.len > 1: parseInt(fields[1]) else: 0
@@ -1198,9 +1235,9 @@ when defined(posix):
         let child = daemon.awaitRunningLease()
         prerequisite child > 0, "the bridge's lease never reported a child"
         prerequisite shell.awaitHandedTo(child), "no hand-over"
-        # Every member of a pipeline puts the job in front as it starts;
-        # the bridge hands the terminal on again, which is what is waited
-        # for here before the ^C.
+        # The shell puts a pipeline's group in front as its members start,
+        # which can come after the bridge handed the terminal on; the test
+        # needs the hand-over to have lasted before its ^C.
         shell.pump(500)
         prerequisite shell.awaitHandedTo(child), "no lasting hand-over"
         # The ^C only once the command ignores it.
@@ -1309,15 +1346,27 @@ when defined(posix):
       var shell = daemon.interactiveShell()
       defer: shell.finish()
       shell.send("(" & quoteShell(cliPath()) & " jobserver -- sh -c " &
-        "'sleep 1; stty -echo </dev/tty; echo X' >/dev/null 2>&1 &)\n")
-      prerequisite daemon.awaitRunningLease() > 0, "the bridge never ran"
+        "'sleep 1; stty -echo </dev/tty; sleep 2; echo X' " &
+        ">/dev/null 2>&1 &)\n")
+      let child = daemon.awaitRunningLease()
+      prerequisite child > 0, "the bridge never ran"
+      let bridgePid = parentOf(child)
+      prerequisite bridgePid > 0, "cannot read the command's parent"
+      # The bridge's CPU share over its life, sampled until it is gone: a
+      # bridge that spins (a stop-and-continue loop, a poll with no wait)
+      # spends most of its time on the CPU; a waiting one almost none.
+      var share = -1.0
       let until = getMonoTime() + initDuration(seconds = 20)
       var ended = false
       while not ended and getMonoTime() < until:
+        let sample = cpuShareOf(bridgePid)
+        if sample >= 0.0: share = sample
         ended = daemon.noLeases()
         if not ended: shell.pump(200)
-      checkpoint shell.output
+      checkpoint shell.output & "\nCPU share " & $share
       check ended
+      check share >= 0.0
+      check share < 0.5
 
     test "a_background_read_is_followed: a bridged command started with & " &
         "that reads the terminal makes a stopped job, and fg lets it read":
@@ -1391,5 +1440,98 @@ when defined(posix):
       checkpoint run.output & " took " & $took & " ms"
       check run.code == 130
       check took < 1500
+
+    # Leftovers of a command that shares the bridge's process group. The
+    # CLI started here is not its group's leader (it is in this test's
+    # group), so its command stays in that group and what the command
+    # leaves running is ended by pid.
+
+    proc pidFromFile(path: string; seconds = 15): int =
+      let until = getMonoTime() + initDuration(seconds = seconds)
+      while getMonoTime() < until:
+        if fileExists(path):
+          let text = readFile(path).strip()
+          if text.len > 0: return parseInt(text)
+        sleep(20)
+
+    proc goneWithin(pid: int; seconds: int): bool =
+      let until = getMonoTime() + initDuration(seconds = seconds)
+      while getMonoTime() < until:
+        if processGone(pid): return true
+        sleep(50)
+      processGone(pid)
+
+    test "shared_group_leftovers_are_ended: a process the command left, " &
+        "orphaned before the command exited, is ended after it":
+      var daemon = startDaemon("rqjsl", 4000)
+      defer: daemon.stop()
+      let pidFile = daemon.root / "leftover.pid"
+      # The command's own child starts `sleep` in the background and exits
+      # at once, so `sleep` is orphaned while the command still runs.
+      let run = runq(daemon.env, ["jobserver", "--", "sh", "-c",
+        "sh -c 'sleep 300 >/dev/null 2>&1 & echo $! > " &
+        quoteShell(pidFile) & "'; sleep 0.5; exit 0"])
+      checkpoint run.output
+      check run.code == 0
+      let leftover = pidFromFile(pidFile)
+      prerequisite leftover > 0, "the command never started its leftover"
+      let gone = goneWithin(leftover, 3)
+      check gone
+      if not gone:
+        # Only under a defect: the process the command THIS test ran left.
+        discard kill(Pid(leftover), SIGKILL)
+
+    test "shared_group_leftovers_are_killed: a leftover that ignores " &
+        "SIGTERM is ended by SIGKILL after the grace period":
+      var daemon = startDaemon("rqjsk2", 4000)
+      defer: daemon.stop()
+      let pidFile = daemon.root / "stubborn.pid"
+      let run = runq(daemon.env, ["jobserver", "--", "sh", "-c",
+        "(trap '' TERM; exec sleep 300) >/dev/null 2>&1 & echo $! > " &
+        quoteShell(pidFile) & "; exit 0"])
+      checkpoint run.output
+      check run.code == 0
+      let leftover = pidFromFile(pidFile)
+      prerequisite leftover > 0, "the command never started its leftover"
+      let gone = goneWithin(leftover, 3)
+      check gone
+      if not gone:
+        discard kill(Pid(leftover), SIGKILL)
+
+    test "daemon_lost_before_running_is_reported: when the daemon is lost " &
+        "as the bridge reports its command running, the command is ended, " &
+        "the terminal comes back and the bridge exits 1":
+      # RUNQUOTA_TEST_MARK_RUNNING_DELAY_MS holds the bridge, its command
+      # already running with the terminal, before it reports it running:
+      # the only way to lose the daemon at exactly that point. The daemon
+      # stopped here is the one this test started.
+      var daemon = startDaemon("rqjsd5", 4000)
+      defer: daemon.stop()
+      var shell = daemon.interactiveShell(
+        {"RUNQUOTA_TEST_MARK_RUNNING_DELAY_MS": "4000"})
+      defer: shell.finish()
+      shell.send(quoteShell(cliPath()) & " jobserver -- sh -c " &
+        "'echo PID=$$; echo STA$((1+1)); sleep 30'; echo RC=$((10+$?))\n")
+      check shell.expect("STA2", 30)
+      var command = 0
+      for line in shell.output.splitLines():
+        if line.startsWith("PID="):
+          command = parseInt(line[4 .. ^1].strip())
+      prerequisite command > 0, "the command never said its pid"
+      prerequisite shell.awaitHandedTo(command), "no hand-over"
+      stopOwned(daemon.process)
+      daemon.stopped = true
+      check shell.expect("RC=1", 15)
+      shell.pump(200)
+      checkpoint shell.output
+      check "RC=11" in shell.output
+      check "test knob RUNQUOTA_TEST_MARK_RUNNING_DELAY_MS=4000" in
+        shell.output
+      let gone = goneWithin(command, 5)
+      check gone
+      check tcgetpgrp(shell.master) == shell.pid
+      if not gone:
+        # Only under a defect: the command the bridge THIS test started.
+        discard kill(Pid(-command), SIGKILL)
 else:
   echo "t_jobserver_command: POSIX only"
