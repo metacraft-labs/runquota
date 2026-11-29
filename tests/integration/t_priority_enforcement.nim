@@ -325,6 +325,14 @@ when defined(linux):
   let scratch = scratchDir("rq-prio")
   let socket = scratch / "d.sock"
   let groupTag = $getCurrentProcessId()
+  let baseNice = int(getpriority(PRIO_PROCESS, Id(0)))
+    ## The nice this test runs at, which every tree it launches inherits.
+    ## The reclaimed nice is an INCREMENT (`nice(2)` in the child before
+    ## `exec`), so a reclaimed burner reads `baseNice + ReclaimedNiceIncrement`.
+    ## The suite is often itself started niced (an agent harness runs it at
+    ## +5), and an absolute expectation then fails on a correct launcher.
+    ## The kernel clamps nice at 19, so a base above 9 fails the check
+    ## rather than passing it vacuously.
   var daemon: Process
   var daemonStarted = false
   let cpus = cpuSetForTest()
@@ -466,7 +474,7 @@ when defined(linux):
           for record in burners:
             check record.cgroup == relativeCgroup(testRoot / ReclaimedDirName /
               SharedLeafName)
-            check record.nice == ReclaimedNiceIncrement
+            check record.nice == baseNice + ReclaimedNiceIncrement
         let best = min(alone)
         let bestBeside = min(beside)
         let slowdown = bestBeside / best - 1.0

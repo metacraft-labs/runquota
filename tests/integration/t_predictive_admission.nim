@@ -101,7 +101,8 @@
 ## names the mechanism that IS used (nice +10), so the missing mechanism is a
 ## visible capability record, never a silent pass. The lower weight on macOS
 ## is `nice` (`setpriority` through `nice(2)` in the child before `exec`,
-## inherited by the tree): the second job's own `getpriority` reads 10.
+## inherited by the tree): the second job's own `getpriority` reads 10
+## above the test's own nice.
 ## Background QoS for reclaimed trees is not implemented yet, so not used here.
 
 when defined(linux) or defined(macosx):
@@ -144,6 +145,15 @@ when defined(linux) or defined(macosx):
     quit(0)
 
   let self = getAppFilename()
+  let baseNice = int(getpriority(PRIO_PROCESS, Id(0)))
+    ## The nice this test runs at, which every job it starts inherits. The
+    ## reclaimed nice is an INCREMENT (`nice(2)` in the child before
+    ## `exec`), so a reclaimed tree reads `baseNice + ReclaimedNiceIncrement`
+    ## and a tree at its own weight reads `baseNice`. The suite is often
+    ## itself started niced (an agent harness runs it at +5), and an
+    ## absolute expectation then fails on a correct launcher. The kernel
+    ## clamps nice at 19, so a base above 9 fails the reclaimed checks
+    ## rather than passing them vacuously.
 
   const
     ProfileSlackMilli = 12
@@ -411,7 +421,7 @@ when defined(linux) or defined(macosx):
           " s after the first"
         # Sanity: under declared widths the second waits for the first.
         check run.second.startNs >= run.first.endNs
-        check run.second.nice == 0
+        check run.second.nice == baseNice
         check reclaimedGranted(socket) == 0
       # PREDICTIVE ADMISSION.
       let root = scratchDir("rqtailp")
@@ -450,8 +460,8 @@ when defined(linux) or defined(macosx):
       check run.second.startNs >= run.first.wideEndNs
       check run.second.startNs < run.first.endNs
       # Reclaimed, so at the lower weight; the first is not.
-      check run.second.nice == 10
-      check run.first.nice == 0
+      check run.second.nice == baseNice + ReclaimedNiceIncrement
+      check run.first.nice == baseNice
       check reclaimedGranted(socket) == 1
       when defined(linux):
         if cgroupRoot.len > 0:
@@ -547,7 +557,7 @@ when defined(linux) or defined(macosx):
         seconds(first.endNs - first.startNs), " s"
       check second.startNs >= firstStart + 8_500_000_000'i64
       check second.startNs < first.endNs
-      check second.nice == 10
+      check second.nice == baseNice + ReclaimedNiceIncrement
       check reclaimedGranted(socket) == 1
 
     test "reclaimed admission never grants memory beyond the budget":
@@ -628,7 +638,7 @@ when defined(linux) or defined(macosx):
       let first = timesOf(firstDir)
       let second = timesOf(otherDir)
       check second.startNs < first.endNs
-      check second.nice == 10
+      check second.nice == baseNice + ReclaimedNiceIncrement
       check reclaimedGranted(socket) == 1
       check peak <= memoryBudget
       holderSession.closeSession()
@@ -673,7 +683,7 @@ when defined(linux) or defined(macosx):
       checkpoint "admission: " &
         $inspect(socket, "status")["admission_prediction"]
       let first = timesOf(root / "a")
-      check timesOf(root / "b").nice == 0
+      check timesOf(root / "b").nice == baseNice
       var inTail, afterEnd = 0
       for name in ["c", "d", "e"]:
         let t = timesOf(root / name)
@@ -682,9 +692,9 @@ when defined(linux) or defined(macosx):
           seconds(first.wideEndNs - first.startNs), " s, first ended at ",
           seconds(first.endNs - first.startNs), " s), nice ", t.nice
         if t.startNs >= first.wideEndNs and t.startNs < first.endNs and
-            t.nice == 10:
+            t.nice == baseNice + ReclaimedNiceIncrement:
           inc inTail
-        elif t.startNs >= first.endNs and t.nice == 0:
+        elif t.startNs >= first.endNs and t.nice == baseNice:
           inc afterEnd
       # Two reclaimed in the tail, the third at its own weight after it.
       check inTail == 2
@@ -710,7 +720,7 @@ when defined(linux) or defined(macosx):
       let prediction = inspect(socket, "status")["admission_prediction"]
       checkpoint $prediction
       check run.second.startNs >= run.first.endNs
-      check run.second.nice == 0
+      check run.second.nice == baseNice
       check reclaimedGranted(socket) == 0
       check "background" in prediction["last_reclaim_decision"].getStr
       check prediction["host_busy_source"].getStr ==
@@ -734,7 +744,7 @@ when defined(linux) or defined(macosx):
       let run = pair(root, env, 1.5, 1.5)
       checkpoint run.outputs
       check run.second.startNs >= run.first.endNs
-      check run.second.nice == 0
+      check run.second.nice == baseNice
       check reclaimedGranted(socket) == 0
 
     test "capture off in the daemon: nothing learned, nothing reclaimed":
@@ -752,7 +762,7 @@ when defined(linux) or defined(macosx):
       let run = pair(root, env, 1.5, 1.5)
       checkpoint run.outputs
       check run.second.startNs >= run.first.endNs
-      check run.second.nice == 0
+      check run.second.nice == baseNice
       check reclaimedGranted(socket) == 0
       let prediction = inspect(socket, "status")["admission_prediction"]
       check prediction["predictive"].getBool
