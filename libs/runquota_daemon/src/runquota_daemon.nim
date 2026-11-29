@@ -3846,7 +3846,7 @@ proc handleHello(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     connection.sendError(frame.header.requestId, diagnostic(diagDenied,
       verdict.refusal,
       "namespace tokens describe the client; the daemon checks them " &
-        "against the peer's /proc/<pid>/status NSpid and uid_map"))
+        "against the peer's /proc/<pid>/status NSpid, ns/user and uid_map"))
     return false
   let difference = verdict.difference
   if peer.kind != peerIdentityUnavailable and not difference.user and

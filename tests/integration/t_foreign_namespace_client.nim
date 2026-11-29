@@ -29,6 +29,13 @@
 ##   the declared-uid refusal, or to have its connection watched in its
 ##   child's place -- is refused, because the daemon checks the claim against
 ##   what the kernel shows of the peer (`runquota_daemon/peer_namespaces`).
+## * a client in a SIBLING user namespace of the daemon's -- two agent
+##   sessions, each `unshare --user --map-user=<uid>`, so both namespaces map
+##   only this uid onto itself and their `uid_map`s read alike from either
+##   side -- is served, not refused as a host client lying about its
+##   namespace (reprobuild-pm issue
+##   `2026-11-25-runquotad-refuses-a-client-in-a-sibling-user-namespace-whose-uid-map-reads-like-its-own.md`).
+##   The daemon for this case runs in a namespace of its own, started here.
 ##
 ## No mocks. Every process is one this file started (or the namespace init
 ## that `unshare` forked for it, found through `/proc/<unshare>/task/*/children`
@@ -44,6 +51,8 @@ when not defined(linux):
     test "a lost supervisor in another pid namespace does not pin its lease":
       skip()
     test "a host client cannot claim another namespace to skip a check":
+      skip()
+    test "a client in a sibling user namespace with the daemon's map is served":
       skip()
 else:
   import std/[json, os, osproc, posix, streams, strtabs, strutils, times, unittest]
@@ -245,6 +254,56 @@ else:
           rqHelloOk
         # And the uid check it wanted to skip is still applied to it.
         check exchangeHello(socket, pid, 0'u64, "m1-lease").kind == rqError
+
+      test "a client in a sibling user namespace with the daemon's map is served":
+        # The daemon in one user namespace, the client in another, both made
+        # by `unshare --user --map-user=<this uid>`: each maps only this uid
+        # onto itself, so the client's uid_map, read from the daemon's side,
+        # is exactly the daemon's own. Both stay in the host pid namespace,
+        # so the peer IS the client and its pid is the Hello's.
+        let uid = $getuid()
+        let sibRoot = scratchDir("rqsib")
+        let sibSocket = sibRoot / "d.sock"
+        let sibEnv = privateEnv(sibSocket)
+        let sibDaemon = launchOwned(sibRoot, sibSocket, sibEnv,
+          daemonArgs(sibRoot, sibSocket, ["--cpu-milli", $BudgetMilli]),
+          launcher = [unshareExe, "--user", "--map-user=" & uid],
+          what = "the daemon in its own user namespace")
+        defer:
+          sibDaemon.stopOwned()
+          removeDir(sibRoot)
+        # The namespaces really are two, and the maps really read alike: the
+        # condition of the issue, checked rather than assumed.
+        let daemonNs = expandSymlink("/proc/" & $sibDaemon.processID &
+                                     "/ns/user")
+        let probe = startProcess(unshareExe, env = sibEnv, args = ["--user",
+          "--map-user=" & uid, "/bin/sh", "-c",
+          "readlink /proc/self/ns/user; cat /proc/self/uid_map"],
+          options = {poStdErrToStdOut})
+        let probeText = probe.outputStream.readAll()
+        discard probe.waitForExit()
+        probe.close()
+        let probeLines = probeText.strip().splitLines()
+        prerequisite probeLines.len >= 2, "unshare probe failed: " & probeText
+        check probeLines[0].strip() != daemonNs
+        check readFile("/proc/" & $sibDaemon.processID & "/uid_map")
+          .splitWhitespace() == probeLines[1].splitWhitespace()
+        # The shipped client, in its own sibling namespace: it reports that
+        # namespace in its Hello, truthfully. Strict, so a refused Hello
+        # fails the run instead of running the command without a lease.
+        var strictEnv = newStringTable(modeCaseSensitive)
+        for k, v in sibEnv: strictEnv[k] = v
+        strictEnv["RUNQUOTA_STRICT"] = "1"
+        let p = startProcess(unshareExe, env = strictEnv, args = ["--user",
+          "--map-user=" & uid, cliPath(), "run", "--verbose", "--width", "1",
+          "--", trueCommand()], options = {poStdErrToStdOut})
+        defer: p.close()
+        let code = p.waitForExit(30_000)
+        let output = p.outputStream.readAll()
+        checkpoint(output)
+        check code == 0
+        check "lease " in output
+        check "claims another user namespace" notin output
 
   finally:
     daemon.stopOwned()
