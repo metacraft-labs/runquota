@@ -3014,6 +3014,7 @@ proc killNow*(child: var LaunchedProcess) =
 
 when defined(posix):
   var waitIdPid {.importc: "P_PID", header: "<sys/wait.h>".}: cint
+  var waitIdAll {.importc: "P_ALL", header: "<sys/wait.h>".}: cint
   var cldStopped {.importc: "CLD_STOPPED", header: "<signal.h>".}: cint
 
 proc takeStopSignal*(child: var LaunchedProcess): cint =
@@ -3306,15 +3307,29 @@ when defined(posix):
       discard rootPid
       discard entry
 
+  proc inOwnSession(pid: int; session: Pid): bool =
+    ## Whether `pid` is still in `session` (this process's). A process that
+    ## started a session of its own (`setsid`) has declared that it outlives
+    ## whoever started it -- a daemon such as sccache, an ssh ControlPersist
+    ## master or gpg-agent -- and the clean-up spares it and everything in
+    ## its session, as the process-group clean-up spares a process that
+    ## left the group. getsid(2):
+    ## https://pubs.opengroup.org/onlinepubs/9799919799/functions/getsid.html
+    let theirs = getsid(Pid(pid))
+    theirs >= 0 and theirs == session
+
   when defined(linux):
     proc livingDescendants(): seq[int] =
-      ## This process's descendants that still run. Children of its own
-      ## that have exited are reaped on the way (a subreaper inherits
-      ## orphans and must reap them); another process's zombie is its
-      ## parent's to reap.
+      ## This process's descendants that still run in its session.
+      ## Children of its own that have exited are reaped on the way (a
+      ## subreaper inherits orphans and must reap them); another process's
+      ## zombie is its parent's to reap.
+      let session = getsid(0)
       for pid in linuxDescendantPids(uint64(getpid())):
         var status: cint
         if waitpid(Pid(pid), status, WNOHANG) == Pid(pid):
+          continue
+        if not inOwnSession(int(pid), session):
           continue
         try:
           let stat = readFile("/proc/" & $pid & "/stat")
@@ -3346,13 +3361,16 @@ when defined(posix):
       ## (`verdicts`), so a re-collection during the grace period costs one
       ## listing and one `proc_pidinfo` per process of this user.
       let me = getpid()
+      let session = getsid(0)
       for member in macosTreeMembers(uint64(me)):
-        if member.pid != int32(me) and liveMacosTreeMember(member):
+        if member.pid != int32(me) and liveMacosTreeMember(member) and
+            inOwnSession(int(member.pid), session):
           result.add(member)
       if mark.entry.len == 0 or mark.root.pid <= 0:
         return
       for member in macosOwnProcessesSince(mark.root):
-        if member.pid == int32(me) or member in result:
+        if member.pid == int32(me) or member in result or
+            not inOwnSession(int(member.pid), session):
           continue
         var known = false
         var ours = false
@@ -3374,6 +3392,10 @@ when defined(posix):
     ## whose command shares its process group, where the group cannot be
     ## ended because it is the caller's.
     ##
+    ## A PROCESS IN A SESSION OF ITS OWN IS SPARED on both: it started that
+    ## session (`setsid`) to outlive the build, as a daemon does
+    ## (`inOwnSession`).
+    ##
     ## LINUX: every process still descended from this one. With
     ## `becomeSubreaper` that is everything the command left, however it
     ## was orphaned.
@@ -3383,9 +3405,10 @@ when defined(posix):
     ## is below this process any more. What is ended there is what is still
     ## found below this process, and every process of this user started
     ## since the command's root that carries `mark.entry` in its environment
-    ## (`macosLeftovers`). A process that executed with an environment
-    ## lacking it (`env -i`) after its parent exited escapes. Every process
-    ## is named by pid AND start time and checked before each signal.
+    ## (`macosLeftovers`). A process executed with an environment lacking
+    ## it (`env -i`) escapes once its parent has exited, which after the
+    ## command's exit is every process it left. Every process is named by
+    ## pid AND start time and checked before each signal.
     when defined(linux):
       discard mark
       var pending = livingDescendants()
@@ -3450,6 +3473,30 @@ when defined(posix):
       discard graceMillis
       discard mark
       result = false
+
+  proc reapAdoptedOrphans*(keep: int) =
+    ## Linux, for a subreaper (`becomeSubreaper`) while its command runs:
+    ## reaps every orphan it adopted that has exited, so they do not stay
+    ## zombies (each holding a pid) until the command ends. `keep` is the
+    ## command, whose exit its launcher reaps itself: `waitid` with
+    ## `WNOWAIT` looks at an exited child without reaping it, and the loop
+    ## stops at the command. The caller must have no other child it waits
+    ## for. A no-op elsewhere.
+    ## waitid(2): https://man7.org/linux/man-pages/man2/waitid.2.html
+    when defined(linux):
+      while true:
+        var info: SigInfo
+        zeroMem(addr info, sizeof(info))
+        if waitid(waitIdAll, Id(0), info, WEXITED or WNOHANG or WNOWAIT) != 0:
+          return
+        let pid = info.si_pid
+        if pid <= 0 or pid == Pid(keep):
+          return
+        var status: cint
+        if waitpid(pid, status, WNOHANG) != pid:
+          return
+    else:
+      discard keep
 
   proc standDown*(guard: var GroupGuard) =
     ## Retires the guard without it acting: it is killed and reaped BEFORE

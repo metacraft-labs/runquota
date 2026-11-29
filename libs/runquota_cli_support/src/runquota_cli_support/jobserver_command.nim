@@ -859,8 +859,11 @@ when defined(posix):
   proc superviseCommand(child: var LaunchedProcess; group: Pid;
                         terminal: cint; guard: var GroupGuard;
                         handed: var bool) =
-    ## Waits for a command whose lease does not resize, following its stops.
+    ## Waits for a command whose lease does not resize, following its stops
+    ## (a leader) or reaping the orphans it adopted (`reapAdoptedOrphans`).
     while not child.pollCompletion():
+      if group == 0:
+        reapAdoptedOrphans(int(child.info.processId))
       followStop(child, group, terminal, guard, handed)
       sleep(SupervisePollMillis)
 
@@ -1074,6 +1077,8 @@ when defined(posix):
     while not child.pollCompletion():
       # A stopped command returns no tokens and the width it holds stays
       # reported: the job, and its lease, still exist.
+      if group == 0:
+        reapAdoptedOrphans(int(child.info.processId))
       followStop(child, group, terminal, guard, handed)
       let held = fifo.served + 1
       if held < target:
