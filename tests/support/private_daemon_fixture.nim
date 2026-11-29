@@ -26,6 +26,7 @@ when defined(posix):
   import std/[os, osproc, posix, streams, strtabs, strutils, tempfiles]
 
   import daemon_binary
+  import daemon_endpoint
 
   type
     LockState* = enum
@@ -154,11 +155,22 @@ when defined(posix):
 
   proc awaitSocket*(daemon: Process; socket: string;
                     budgetMillis = 30_000): bool =
-    ## Generous: the host these run on is shared and often loaded, and a
-    ## daemon that exits ends the wait at once.
+    ## True once the daemon's socket ACCEPTS A CONNECTION, so the caller can
+    ## connect at once. Generous: the host these run on is shared and often
+    ## loaded, and a daemon that exits ends the wait at once.
+    ##
+    ## NOT "A SOCKET EXISTS". The daemon binds (the inode appears), sets the
+    ## socket's mode and only then listens; a connect in between is refused.
+    ## This used to return on `isSocket`, and on a loaded host
+    ## `t_build_wait_pressure` connected inside that window and failed with
+    ## `Connection refused`. The probe is
+    ## `daemon_endpoint.endpointAcceptsConnections`; the one connection it
+    ## makes ends before `Hello`, which the daemon counts in
+    ## `connections_failed` and reports once on its output (no caller of
+    ## this asserts either).
     var waited = 0
     while waited < budgetMillis:
-      if isSocket(socket): return true
+      if endpointAcceptsConnections(socket): return true
       if not daemon.running: return false
       sleep(25)
       waited += 25
