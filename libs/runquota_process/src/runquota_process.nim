@@ -31,6 +31,42 @@ import runquota_process/qos_priority
 export processTypes, enforcement, job_priority, qos_priority
 
 const libraryName* = "runquota_process"
+
+when defined(posix):
+  # THE DISPOSITIONS THIS PROCESS INHERITED, recorded before the Nim runtime
+  # replaces them. The runtime installs a SIGINT handler while it starts
+  # (`registerSignalHandler` in system/excpt.nim), so by the time any Nim
+  # code runs, a SIGINT the process inherited IGNORED -- as every command a
+  # shell without job control starts in the background has it (POSIX,
+  # "Shell Command Language" 2.11 / 2.9.3.1,
+  # https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html)
+  # -- no longer reads as ignored, and an `exec` resets the handler to the
+  # default. A C constructor runs before `main`, hence before the runtime,
+  # and records what was inherited with `sigaction`
+  # (https://pubs.opengroup.org/onlinepubs/9799919799/functions/sigaction.html).
+  {.emit: """/*TYPESECTION*/
+#include <signal.h>
+static int runquotaInheritedIgnored[65];
+__attribute__((constructor)) static void runquotaRecordInheritedSignals(void) {
+  int sigs[2] = {SIGINT, SIGQUIT};
+  for (int i = 0; i < 2; i++) {
+    struct sigaction old;
+    if (sigaction(sigs[i], NULL, &old) == 0 && old.sa_handler == SIG_IGN)
+      runquotaInheritedIgnored[sigs[i]] = 1;
+  }
+}
+static int runquotaSignalInheritedIgnored(int sig) {
+  return sig > 0 && sig < 65 ? runquotaInheritedIgnored[sig] : 0;
+}
+""".}
+  proc signalInheritedIgnoredC(sig: cint): cint {.
+    importc: "runquotaSignalInheritedIgnored", nodecl.}
+
+  proc inheritedIgnored*(sig: cint): bool =
+    ## Whether this process inherited `sig` ignored. Known for SIGINT and
+    ## SIGQUIT (recorded before the Nim runtime changes SIGINT); false for
+    ## any other signal.
+    signalInheritedIgnoredC(sig) != 0
 const DefaultOutputLimit* = 1_048_576
 
 when defined(posix):
@@ -2067,6 +2103,8 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
     let program = resolveProgram(spec.argv[0], execSearchPath(childEnv))
     let shellArgv = shellFallbackArgv(program, spec.argv)
     let execFailureText = execFailurePrefix(program, spec.argv, childEnv)
+    let ignoreInterrupt = inheritedIgnored(SIGINT)
+    let ignoreQuit = inheritedIgnored(SIGQUIT)
 
     var stdoutPipe = [cint(-1), cint(-1)]
     var stderrPipe = [cint(-1), cint(-1)]
@@ -2351,6 +2389,14 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
       # whose reader went away would then get EPIPE and complain ("Broken
       # pipe") instead of ending quietly, as it does without a launcher.
       signal(SIGPIPE, SIG_DFL)
+      # SIGINT AND SIGQUIT AS INHERITED. An interrupt the launcher inherited
+      # ignored stays ignored for the command, as it would without a
+      # launcher: the exec alone would reset the runtime's SIGINT handler
+      # to the default (`inheritedIgnored`).
+      if ignoreInterrupt:
+        signal(SIGINT, SIG_IGN)
+      if ignoreQuit:
+        signal(SIGQUIT, SIG_IGN)
       if spec.cwd.len > 0 and chdir(cstring(spec.cwd)) != 0:
         childExit(126)
       if spec.stdio == captureStdio:

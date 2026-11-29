@@ -658,13 +658,17 @@ when defined(posix):
     ## Forwards each of the signals to `target` (`forwardTarget`), except
     ## one the bridge inherited IGNORED: a command started in the background
     ## by a shell without job control has SIGINT and SIGQUIT ignored,
-    ## inherits that through the exec, and must not be interrupted through
-    ## the bridge either.
+    ## inherits that through the exec (`launchProcess` keeps it so), and
+    ## must not be interrupted through the bridge either. Whether SIGINT was
+    ## inherited ignored is asked of `inheritedIgnored`, recorded before the
+    ## Nim runtime replaced it with its own handler; what `signal` returns
+    ## for SIGINT here is that handler.
     forwardTarget = target
     forwardKeyboard = keyboard
     for i, sig in forwardedSignals:
       inheritedDispositions[i] = swapDisposition(sig, forwardSignal)
-      if inheritedDispositions[i].isIgnored:
+      if inheritedDispositions[i].isIgnored or inheritedIgnored(sig):
+        inheritedDispositions[i] = SIG_IGN
         discard swapDisposition(sig, SIG_IGN)
 
   proc removeForwarding() =
