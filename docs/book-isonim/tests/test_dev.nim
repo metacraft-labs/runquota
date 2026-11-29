@@ -13,7 +13,7 @@
 ## and a real file write, because the subject is a filesystem watcher: a stub
 ## clock or a stub directory would be exactly as happy with the watch removed.
 
-import std/[unittest, os]
+import std/[unittest, os, strutils]
 import ../src/dev   # newDocsDevServer + (re-exported) dev_server API
 
 suite "RunQuota book dev server (themed live-reload wiring)":
