@@ -218,6 +218,9 @@ type
       ## group directory's `cgroup.subtree_control`, so the leaf has the
       ## memory interface files. Set for a tree with a memory cap (or a
       ## measured one), at every stage of `MemoryCapStage`.
+    memoryRootOnly*: bool
+      ## With `memory`: enable it in the root's `cgroup.subtree_control`
+      ## only, not in the group directory's (`mcsControllerRoot`).
     memoryMax*: string
       ## "" writes no memory limit. Otherwise the leaf's `memory.max` text
       ## (bytes, or `max` for a tree that is only measured), written
@@ -238,7 +241,16 @@ type
     ## How much of the Linux memory-cap mechanism a launch applies. Only the
     ## overhead gate asks for less than all of it (`MemoryCapStageEnvVar`),
     ## so that each stage's cost can be measured on its own; each stage
-    ## includes the ones before it.
+    ## includes the ones before it. The gate compares each stage with the
+    ## one before it, except `mcsControllerRoot` and `mcsController`, which
+    ## it compares each with no cap.
+    mcsControllerRoot = "controller-root"
+      ## `+memory` in the root's `cgroup.subtree_control` only: the group
+      ## directory gets a memory cgroup of its own and the tree, left in its
+      ## leaf, is charged to it, one level above where `mcsController`
+      ## charges it. Not a mechanism a cap can use (the leaf has no memory
+      ## files): it is the overhead gate's measure of whether the memory
+      ## controller's cost grows with each level a charge walks.
     mcsController = "controller"
       ## `+memory` in the root's and the group's `cgroup.subtree_control`
       ## only; the tree stays in the leaf it would have had without a cap.
@@ -473,6 +485,7 @@ proc memoryCapTarget*(target: CgroupTarget; capBytes: uint64;
   if not target.placed:
     return
   result.memory = true
+  result.memoryRootOnly = stage == mcsControllerRoot
   if stage >= mcsLeaf:
     if not result.isCapLeaf:
       result.leafName = capLeafName(launcherPid, sequence)
@@ -1738,7 +1751,9 @@ proc prepareTarget*(target: CgroupTarget; problem: var string;
           vanished):
         return false
       if not enableCpuBelow(dir, problem, vanished): return false
-    if memoryOn:
+    # `mcsControllerRoot` stops at the root: the group directory has the
+    # memory files and its leaves are charged to it.
+    if memoryOn and not target.memoryRootOnly:
       var memoryProblem = ""
       var gone = false
       memoryOn = enableControllerBelow(dir, "memory", memoryProblem, gone)
@@ -1748,7 +1763,7 @@ proc prepareTarget*(target: CgroupTarget; problem: var string;
         return false
       if not memoryOn:
         memory.problem = "memory controller not enabled: " & memoryProblem
-    memory.controller = memoryOn
+    memory.controller = memoryOn and not target.memoryRootOnly
     let leaf = target.leafPath
     if target.freshLeaf:
       if not ensureFreshDir(leaf, problem, vanished, memory.leafTaken):

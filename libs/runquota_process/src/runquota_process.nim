@@ -2162,7 +2162,8 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
         let stageText = getEnv(MemoryCapStageEnvVar)
         if not parseMemoryCapStage(stageText, memoryStage):
           memoryStageProblem = MemoryCapStageEnvVar & "='" & stageText &
-            "' is not controller, leaf, limits or classify; the whole " &
+            "' is not controller-root, controller, leaf, limits or " &
+            "classify; the whole " &
             "mechanism applies"
         target = memoryCapTarget(target, spec.memoryCapBytes,
           spec.memoryCapAction, memoryStage, getCurrentProcessId(),

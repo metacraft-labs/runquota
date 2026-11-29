@@ -50,6 +50,8 @@
 ##   children, the launch falls back to the fork, and the test sees no
 ##   `clone3`).
 ## * The gate's stages (`RUNQUOTA_MEMORY_CAP_STAGE`) apply cumulatively:
+##   `controller-root` enables the memory controller in the root only, so
+##   the group directory has it and the shared leaf does not;
 ##   `controller` enables the memory controller and leaves the tree in the
 ##   shared leaf; `leaf` adds a leaf of its own with no limit; `limits` adds
 ##   the limits and `clone3`; `classify` adds the measurement. Mutation:
@@ -306,6 +308,8 @@ suite "memory cap rules":
     var stage: MemoryCapStage
     check parseMemoryCapStage("", stage) and stage == mcsClassify
     check parseMemoryCapStage("controller", stage) and stage == mcsController
+    check parseMemoryCapStage("controller-root", stage) and
+      stage == mcsControllerRoot
     check parseMemoryCapStage(" leaf ", stage) and stage == mcsLeaf
     check parseMemoryCapStage("limits", stage) and stage == mcsLimits
     check parseMemoryCapStage("classify", stage) and stage == mcsClassify
@@ -324,6 +328,13 @@ suite "memory cap rules":
     let controller = memoryCapTarget(shared, 32 * MiB, mcaKill, mcsController,
       42, 7)
     check controller.memory
+    check not controller.memoryRootOnly
+    let rootOnly = memoryCapTarget(shared, 32 * MiB, mcaKill,
+      mcsControllerRoot, 42, 7)
+    check rootOnly.memory and rootOnly.memoryRootOnly
+    check rootOnly.leafName == SharedLeafName
+    check not rootOnly.freshLeaf
+    check rootOnly.memoryMax == ""
     check controller.leafName == SharedLeafName
     check not controller.freshLeaf
     check controller.memoryMax == ""
@@ -755,7 +766,7 @@ when defined(linux):
         skip()
       else:
         proc staged(stage: string; info: var LaunchResult;
-                    leafMax: var string): ProcessCompletion =
+                    leafMax: var string; group = "stages"): ProcessCompletion =
           putEnv(MemoryCapStageEnvVar, stage)
           clearLauncherPreload()
           defer:
@@ -763,11 +774,37 @@ when defined(linux):
             restoreLauncherPreload()
           let spec = cappedSpec(["/bin/sh", "-c",
             "cat /sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)/memory.max"],
-            testRoot, "stages", 64 * MiB)
+            testRoot, group, 64 * MiB)
           result = runToEnd(spec, info)
           leafMax = result.stdout.strip()
         var info: LaunchResult
         var leafMax = ""
+        # `controller-root`, in a group of its own: the group directory has
+        # the memory files and does not pass the controller on, so the
+        # shared leaf has none and the tree is charged to the group.
+        # Read from inside the tree: the group directory goes with its last
+        # tree.
+        putEnv(MemoryCapStageEnvVar, "controller-root")
+        clearLauncherPreload()
+        let rootOnlySpec = cappedSpec(["/bin/sh", "-c",
+          "d=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup); " &
+          "[ -e \"$d/memory.max\" ] && echo leaf=1 || echo leaf=0; " &
+          "[ -e \"${d%/*}/memory.max\" ] && echo group=1 || echo group=0; " &
+          "echo \"below=$(cat \"${d%/*}/cgroup.subtree_control\")\""],
+          testRoot, "rootonly", 64 * MiB)
+        let rootOnly =
+          try: runToEnd(rootOnlySpec, info)
+          finally:
+            delEnv(MemoryCapStageEnvVar)
+            restoreLauncherPreload()
+        checkpoint "controller-root: " & rootOnly.stdout
+        check info.cgroupPath.extractFilename == SharedLeafName
+        check "leaf=0" in rootOnly.stdout   # no memory files in the leaf
+        check "group=1" in rootOnly.stdout  # the group directory has them
+        check "below=" in rootOnly.stdout
+        check "memory" notin rootOnly.stdout.split("below=")[^1]
+        check not info.memoryCapApplied
+        check not rootOnly.memoryCapMeasured
         let controller = staged("controller", info, leafMax)
         check info.cgroupPath.extractFilename == SharedLeafName
         check leafMax == "max"      # the memory files exist: controller on

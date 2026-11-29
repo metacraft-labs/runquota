@@ -26,7 +26,9 @@
 ## The per-task memory cap must add no measurable overhead, so it is judged
 ## one stage of its Linux mechanism at a time (`MemoryCapStage`:
 ## `controller`, `leaf`, `limits`, `classify`, each including the ones
-## before it), with cgroup placement ON IN BOTH ARMS so only the cap
+## before it; `controller-root`, the controller enabled in the root only, is
+## the measure of whether its cost grows per level, and like `controller`
+## it is compared with no cap), with cgroup placement ON IN BOTH ARMS so only the cap
 ## differs. Each arm has a gate-owned cgroup root of its own, because
 ## enabling the memory controller on a root is itself what the first stage
 ## costs. The bottom arm is the cap mode off: `RUNQUOTA_MEMORY_CAP` unset,
@@ -200,6 +202,9 @@ type
     ## end of the tree, invisible from inside, so it shows as `limits`.
     mclNone = "none"
       ## No memory controller on the tree's cgroup.
+    mclControllerRoot = "controller-root"
+      ## No memory controller on the tree's cgroup (the shared leaf), but
+      ## one on the group directory above it, which it is charged to.
     mclController = "controller"
       ## The memory controller, in the group's shared leaf.
     mclLeaf = "leaf"
@@ -243,6 +248,7 @@ proc memoryCapArms*(switch: string; macos = defined(macosx)):
   ##
   ##   switch                  OFF arm                  ON arm
   ##   memory-cap              unset                    cap 1G, all stages
+  ##   memory-cap:controller-root unset                 cap 1G, controller-root
   ##   memory-cap:controller   unset                    cap 1G, controller
   ##   memory-cap:leaf         cap 1G, controller       cap 1G, leaf
   ##   memory-cap:limits       cap 1G, leaf             cap 1G, limits
@@ -271,6 +277,7 @@ proc memoryCapArms*(switch: string; macos = defined(macosx)):
   proc capped(stage: MemoryCapStage): MemoryCapArm =
     MemoryCapArm(cap: GateMemoryCap, stage: $stage, level:
       case stage
+      of mcsControllerRoot: mclControllerRoot
       of mcsController: mclController
       of mcsLeaf: mclLeaf
       of mcsLimits, mcsClassify: mclLimits)
@@ -283,8 +290,9 @@ proc memoryCapArms*(switch: string; macos = defined(macosx)):
   var stage: MemoryCapStage
   if name.len == 0 or not parseMemoryCapStage(name, stage):
     raise newException(ValueError, "unknown memory-cap stage '" & name &
-      "'; expected controller, leaf, limits or classify")
+      "'; expected controller-root, controller, leaf, limits or classify")
   case stage
+  of mcsControllerRoot: [none, capped(mcsControllerRoot)]
   of mcsController: [none, capped(mcsController)]
   of mcsLeaf: [capped(mcsController), capped(mcsLeaf)]
   of mcsLimits: [capped(mcsLeaf), capped(mcsLimits)]
@@ -294,9 +302,13 @@ const memoryCapProbeScript* =
   "p=$(sed -n 's/^0:://p' /proc/self/cgroup); d=/sys/fs/cgroup$p; " &
   "echo \"cgroup=$p\"; if [ -e \"$d/memory.max\" ]; then echo memory=1; " &
   "echo \"max=$(cat \"$d/memory.max\")\"; " &
-  "echo \"oomgroup=$(cat \"$d/memory.oom.group\")\"; else echo memory=0; fi"
+  "echo \"oomgroup=$(cat \"$d/memory.oom.group\")\"; else echo memory=0; fi; " &
+  "if [ -e \"${d%/*}/memory.max\" ]; then echo parentmemory=1; " &
+  "else echo parentmemory=0; fi"
   ## Run as the action of one `runquota run`: what the tree's own cgroup
-  ## carries, one `key=value` per line.
+  ## carries, one `key=value` per line, and whether the directory above it
+  ## has the memory files (`parentmemory`, which tells `controller-root`
+  ## from no memory controller at all).
 
 const memoryCapProbeScriptMacos* =
   "perl -e '$x = \"a\"; $x x= 1280 * 1024 * 1024; sleep 1; " &
@@ -361,7 +373,7 @@ proc memoryCapProbeLevelMacos*(probeOutput: string; exitStatus: int;
 proc memoryCapProbeLevel*(probeOutput: string; capBytes: uint64):
     MemoryCapLevel =
   ## The level `memoryCapProbeScript`'s output shows (`MemoryCapLevel`).
-  var cgroup, memory, max, oomGroup = ""
+  var cgroup, memory, max, oomGroup, parentMemory = ""
   var seen = false
   for line in probeOutput.splitLines():
     let eq = line.find('=')
@@ -375,11 +387,27 @@ proc memoryCapProbeLevel*(probeOutput: string; capBytes: uint64):
     of "memory": memory = value
     of "max": max = value
     of "oomgroup": oomGroup = value
+    of "parentmemory": parentMemory = value
     else: discard
   if not seen or cgroup.len == 0:
     return mclUnknown
   if memory == "0":
-    return mclNone
+    # The group directory above a shared leaf carries the memory files only
+    # when the root enabled the controller for it (`controller-root`).
+    # Without the probe's `parentmemory` line (an older probe) nothing is
+    # claimed about the parent, and the tree reads as uncapped.
+    # Only a placed tree counts: the shared leaf of a group (or reclaimed)
+    # directory. A tree left in the launcher's own cgroup (placement
+    # refused) also has a parent with memory files, a systemd slice's.
+    let parentName = cgroup.parentDir.extractFilename
+    let placedShared = cgroup.extractFilename == SharedLeafName and
+      (parentName.startsWith(GroupDirPrefix) or
+       parentName == ReclaimedDirName)
+    if parentMemory == "1" and placedShared:
+      return mclControllerRoot
+    if parentMemory in ["0", ""]:
+      return mclNone
+    return mclUnknown
   if memory != "1":
     return mclUnknown
   let ownLeaf = cgroup.extractFilename.startsWith(CapLeafPrefix)
@@ -1566,8 +1594,9 @@ runquota_overhead_gate --case=reprobuild-64|run-64|cargo-jobserver|synthetic [op
   --switch=memory-cap[:STAGE] judge the memory cap (Linux and Windows);
                               run-64 only. Linux: placement on in both
                               arms, the whole mechanism against none, or
-                              STAGE (controller|leaf|limits|classify)
-                              against the stage before it. Windows has no
+                              STAGE (controller-root|controller|leaf|limits|classify)
+                              against the stage before it (controller-root
+                              and controller against none). Windows has no
                               stages (one job-wide limit, not several
                               placement steps): :STAGE is refused, and the
                               plain switch judges the whole mechanism

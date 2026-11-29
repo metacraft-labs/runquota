@@ -12,7 +12,12 @@
 ## * The argument parsing: `--switch=memory-cap[:STAGE]` reaches the
 ##   configuration as given.
 ## * The probe (`memoryCapProbeLevel`): the level a tree's own cgroup shows
-##   (none, controller, leaf, limits), from the probe script's output.
+##   (none, controller, leaf, limits), from the probe script's output, and
+##   `controller-root`: no memory files on the tree's shared leaf but on the
+##   group directory above it. Each real-launch arm gets a root of its own,
+##   as in the gate. Mutation: the placement enabling the controller in the
+##   group directory at `controller-root` too (the ON arm then shows
+##   `controller` and the check refuses it).
 ## * THE CONFIGURATION CHECK PASSES ONLY ARMS THAT REALLY APPLY THEIR
 ##   STAGE, AND REFUSES A VACUOUS ON ARM, with real launches: for every
 ##   switch, each arm's environment, exactly as the gate builds it
@@ -83,6 +88,14 @@ when defined(linux):
         else:
           check rank(arms[armOn].level) == rank(arms[armOff].level) + 1
         previous = stage
+      # `controller-root` is a measurement beside the chain, not a step of
+      # it: the controller in the root only, against no cap.
+      let rootOnly = memoryCapArms("memory-cap:controller-root")
+      check rootOnly[armOff].cap == "" and rootOnly[armOff].stage == ""
+      check rootOnly[armOff].level == mclNone
+      check rootOnly[armOn].cap == GateMemoryCap
+      check rootOnly[armOn].stage == "controller-root"
+      check rootOnly[armOn].level == mclControllerRoot
       for bad in ["memory-cap:", "memory-cap:none", "memory-capx",
                   "memory-cap:limits:x"]:
         expect ValueError:
@@ -106,6 +119,19 @@ when defined(linux):
         "max=max\noomgroup=0\n", GateMemoryCapBytes) == mclController
       check memoryCapProbeLevel("cgroup=/u/r/group-x/shared\nmemory=0\n",
         GateMemoryCapBytes) == mclNone
+      # The group directory above the shared leaf has the memory files:
+      # the controller enabled in the root only.
+      check memoryCapProbeLevel("cgroup=/u/r/group-x/shared\nmemory=0\n" &
+        "parentmemory=1\n", GateMemoryCapBytes) == mclControllerRoot
+      check memoryCapProbeLevel("cgroup=/u/r/group-x/shared\nmemory=0\n" &
+        "parentmemory=0\n", GateMemoryCapBytes) == mclNone
+      check memoryCapProbeLevel("cgroup=/u/r/group-x/cap-1-2\nmemory=0\n" &
+        "parentmemory=1\n", GateMemoryCapBytes) == mclUnknown
+      # A tree left in the launcher's own cgroup (placement refused): its
+      # slice has memory files, but it is not placed, so it is no level the
+      # check could accept for controller-root.
+      check memoryCapProbeLevel("cgroup=/user.slice/u/app.slice/x.scope\n" &
+        "memory=0\nparentmemory=1\n", GateMemoryCapBytes) == mclUnknown
       check memoryCapProbeLevel("", GateMemoryCapBytes) == mclUnknown
 
     test "the check refuses an arm that is not at its level":
@@ -144,6 +170,16 @@ when defined(linux):
 
     var reason = ""
     let root = delegatedMemoryTestRoot(reason)
+    var armRoots: seq[string]
+      ## One fresh root per arm of each switch, as the gate gives each arm
+      ## a root of its own: an arm's probe reads the directory above its
+      ## leaf, which another arm's controller in a shared root would change.
+
+    proc freshRoot(): string =
+      var why = ""
+      result = delegatedMemoryTestRoot(why)
+      doAssert result.len > 0, why
+      armRoots.add result
 
     proc parseSize(text: string): uint64 =
       ## A size with an optional binary suffix (K, M, G, T).
@@ -189,13 +225,14 @@ when defined(linux):
         echo "SKIPPED: " & reason
         skip()
       else:
-        for switch in ["memory-cap", "memory-cap:controller",
+        for switch in ["memory-cap", "memory-cap:controller-root",
+                       "memory-cap:controller",
                        "memory-cap:leaf", "memory-cap:limits",
                        "memory-cap:classify"]:
           let arms = memoryCapArms(switch)
           var observed: array[Arm, MemoryCapLevel]
           for arm in Arm:
-            observed[arm] = launchedLevel(arms[arm], root,
+            observed[arm] = launchedLevel(arms[arm], freshRoot(),
               switch.replace(":", "-") & "-" & $arm)
           checkpoint switch & ": off " & $observed[armOff] & ", on " &
             $observed[armOn]
@@ -235,3 +272,5 @@ when defined(linux):
     test "the test root is left empty":
       if root.len > 0:
         check removeTestRoot(root) == ""
+      for armRoot in armRoots:
+        check removeTestRoot(armRoot) == ""
