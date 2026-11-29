@@ -81,10 +81,13 @@
 ##
 ## LEFTOVERS. What the command leaves running when it exits is ended
 ## (SIGTERM, then SIGKILL after two seconds): its whole group when it has
-## one; otherwise, since that group is the caller's, its remaining
-## descendants by pid -- on Linux all of them, the bridge being their
-## reaper (`becomeSubreaper`); on macOS those still found below the bridge,
-## so a process whose parent has already exited escapes there.
+## one; otherwise, since that group is the caller's, by pid (`endDescendants`)
+## -- on Linux every remaining descendant, the bridge being their reaper
+## (`becomeSubreaper`); on macOS, which re-parents an orphan to launchd at
+## once, what is still below the bridge and every process of the user that
+## carries this bridge's `RUNQUOTA_JOBSERVER_FIFO` in its environment
+## (`markLeftovers`), so only a process that dropped that variable after its
+## parent exited escapes there.
 ##
 ## EXIT STATUS: as `runquota run` -- the command's status, 128 + N for a
 ## command killed by signal N, 2 for bad arguments, 1 when no lease could be
@@ -1236,8 +1239,10 @@ proc runJobserverVerb(args: seq[string];
     # JOB CONTROL ONLY FOR A GROUP LEADER (`leadsItsGroup`). A leader gives
     # its command a group of its own, hands it the terminal, follows its
     # terminal stops and runs a guard; otherwise the command shares the
-    # bridge's group, and what is left of it is ended by pid, below this
-    # process, which on Linux becomes its orphans' reaper for that.
+    # bridge's group, and what is left of it is ended by pid: on Linux below
+    # this process, which becomes its orphans' reaper for that; on macOS
+    # also wherever launchd adopted it, recognised by the FIFO path in its
+    # environment (`markLeftovers`).
     let leader = leadsItsGroup()
     let terminal = if leader: openControllingTerminal() else: cint(-1)
     defer:
@@ -1250,6 +1255,7 @@ proc runJobserverVerb(args: seq[string];
     var handed = false
     var child: LaunchedProcess
     var launched = false
+    var mark: LeftoverMark
     try:
       lease.markStarting()
       var spec = commandSpec(command, env = env, stdio = inheritStdio,
@@ -1301,6 +1307,11 @@ proc runJobserverVerb(args: seq[string];
         handed = handTerminalTo(terminal, group)
       else:
         installForwarding(cint(child.info.processId), keyboard = false)
+        # The FIFO path is in a fresh 0700 `mkdtemp` directory that exists
+        # until this bridge removes it, so no process outside the command's
+        # tree can carry this entry.
+        mark = markLeftovers(int(child.info.processId),
+          JobserverFifoEnvVar & "=" & fifo.path)
       let markDelay = testMarkRunningDelayMillis()
       if markDelay > 0:
         stderr.writeLine("runquota jobserver: test knob " &
@@ -1334,7 +1345,7 @@ proc runJobserverVerb(args: seq[string];
       guard.standDown()
       let leftovers =
         if leader: endLeftovers(group)
-        else: endDescendants(LeftoverGraceMillis)
+        else: endDescendants(LeftoverGraceMillis, mark)
       removeForwarding()
       child.close()
       let returned = fifo.drainTokens()
@@ -1384,7 +1395,7 @@ proc runJobserverVerb(args: seq[string];
           discard endLeftovers(group)
         else:
           discard kill(Pid(child.info.processId), SIGTERM)
-          discard endDescendants(LeftoverGraceMillis)
+          discard endDescendants(LeftoverGraceMillis, mark)
         removeForwarding()
         discard child.waitForCompletion()
         child.close()

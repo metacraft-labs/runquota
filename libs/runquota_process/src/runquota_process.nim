@@ -3236,68 +3236,174 @@ when defined(posix):
     else:
       false
 
-  proc descendantPids(): seq[int] =
-    let me = uint64(getpid())
-    when defined(linux):
-      for pid in linuxDescendantPids(me):
-        result.add int(pid)
-    elif defined(macosx):
-      for member in macosTreeMembers(me):
-        if uint64(member.pid) != me:
-          result.add int(member.pid)
+  type LeftoverMark* = object
+    ## How a launcher whose command shares its process group recognises, on
+    ## macOS, what the command left after the processes' parents exited
+    ## (`markLeftovers`). Zero-valued: no mark, only what is still found
+    ## below the launcher. Inert on Linux, where the subreaper keeps every
+    ## orphan below the launcher.
+    entry*: string
+      ## "NAME=value" that the launcher put in the command's environment
+      ## and that no process outside the command's tree can carry.
+    root*: MacosTreeMember
+      ## The command's root as launched; every descendant started after it.
 
-  proc livingDescendants(): seq[int] =
-    ## This process's descendants that still run. Children of its own that
-    ## have exited are reaped on the way (a subreaper inherits orphans and
-    ## must reap them); another process's zombie is its parent's to reap.
-    for pid in descendantPids():
-      var status: cint
-      if waitpid(Pid(pid), status, WNOHANG) == Pid(pid):
-        continue
-      when defined(linux):
+  proc markLeftovers*(rootPid: int; entry: string): LeftoverMark =
+    ## The mark of a command just launched as `rootPid` (still this
+    ## process's unreaped child, so its pid names it) with `entry` in its
+    ## environment. Zero-valued off macOS, or when the root cannot be read.
+    when defined(macosx):
+      if rootPid > 0 and rootPid <= int(high(int32)) and
+          readMacosTreeMember(int32(rootPid), result.root):
+        result.entry = entry
+    else:
+      discard rootPid
+      discard entry
+
+  when defined(linux):
+    proc livingDescendants(): seq[int] =
+      ## This process's descendants that still run. Children of its own
+      ## that have exited are reaped on the way (a subreaper inherits
+      ## orphans and must reap them); another process's zombie is its
+      ## parent's to reap.
+      for pid in linuxDescendantPids(uint64(getpid())):
+        var status: cint
+        if waitpid(Pid(pid), status, WNOHANG) == Pid(pid):
+          continue
         try:
           let stat = readFile("/proc/" & $pid & "/stat")
           if stat[stat.rfind(')') + 2] == 'Z':
             continue
         except IOError, OSError:
           continue
-      if kill(Pid(pid), 0) == 0:
-        result.add pid
+        if kill(Pid(pid), 0) == 0:
+          result.add int(pid)
 
-  proc endDescendants*(graceMillis: int): bool =
-    ## Ends every process still descended from this one: SIGTERM (with
-    ## SIGCONT, so a stopped one acts on it), then SIGKILL after
+  when defined(macosx):
+    proc signalLeftover(member: MacosTreeMember; signal: cint) =
+      ## Signals `member` only while its pid still names the process that
+      ## was found (same start time): a pid the kernel has reused for
+      ## another process is never signalled. macOS has no process handle
+      ## to signal through, so what remains is the instant between this
+      ## check and the `kill`.
+      if stillMacosTreeMember(member):
+        discard kill(Pid(member.pid), signal)
+
+    proc macosLeftovers(mark: LeftoverMark;
+                        verdicts: var seq[(MacosTreeMember, bool)]):
+        seq[MacosTreeMember] =
+      ## The live processes the command left: those still found below this
+      ## process by ancestry, and those of this user, started since the
+      ## command's root, that carry `mark.entry` in their environment
+      ## (re-parented to launchd when their parent exited, which is at once
+      ## on macOS). Each environment is read once per process
+      ## (`verdicts`), so a re-collection during the grace period costs one
+      ## listing and one `proc_pidinfo` per process of this user.
+      let me = getpid()
+      for member in macosTreeMembers(uint64(me)):
+        if member.pid != int32(me) and liveMacosTreeMember(member):
+          result.add(member)
+      if mark.entry.len == 0 or mark.root.pid <= 0:
+        return
+      for member in macosOwnProcessesSince(mark.root):
+        if member.pid == int32(me) or member in result:
+          continue
+        var known = false
+        var ours = false
+        for (seen, verdict) in verdicts:
+          if seen == member:
+            known = true
+            ours = verdict
+            break
+        if not known:
+          ours = macosEnvironmentHas(member, mark.entry)
+          verdicts.add((member, ours))
+        if ours:
+          result.add(member)
+
+  proc endDescendants*(graceMillis: int; mark = LeftoverMark()): bool =
+    ## Ends what the command this process launched left running: SIGTERM
+    ## (with SIGCONT, so a stopped one acts on it), then SIGKILL after
     ## `graceMillis`. Answers whether anything was left. For a launcher
     ## whose command shares its process group, where the group cannot be
-    ## ended because it is the caller's. On Linux, with `becomeSubreaper`,
-    ## that is everything the command left, however it was orphaned; on
-    ## macOS only what is still found below this process -- a process whose
-    ## parent exited has been re-parented to launchd and is out of reach.
-    var pending = livingDescendants()
-    if pending.len == 0:
-      return false
-    result = true
-    for pid in pending:
-      discard kill(Pid(pid), SIGTERM)
-      discard kill(Pid(pid), SIGCONT)
-    var waited = 0
-    while waited < graceMillis:
-      sleep(20)
-      waited += 20
-      pending = livingDescendants()
+    ## ended because it is the caller's.
+    ##
+    ## LINUX: every process still descended from this one. With
+    ## `becomeSubreaper` that is everything the command left, however it
+    ## was orphaned.
+    ##
+    ## MACOS has no subreaper: a process whose parent exits is re-parented
+    ## to launchd at once, so after a command is killed nothing it started
+    ## is below this process any more. What is ended there is what is still
+    ## found below this process, and every process of this user started
+    ## since the command's root that carries `mark.entry` in its environment
+    ## (`macosLeftovers`). A process that executed with an environment
+    ## lacking it (`env -i`) after its parent exited escapes. Every process
+    ## is named by pid AND start time and checked before each signal.
+    when defined(linux):
+      discard mark
+      var pending = livingDescendants()
       if pending.len == 0:
-        return
-      # Orphans of the ones just ended arrive below this process; they get
-      # the same notice.
+        return false
+      result = true
       for pid in pending:
         discard kill(Pid(pid), SIGTERM)
-    var settle = 0
-    while pending.len > 0 and settle < 1000:
-      for pid in pending:
-        discard kill(Pid(pid), SIGKILL)
-      sleep(20)
-      settle += 20
-      pending = livingDescendants()
+        discard kill(Pid(pid), SIGCONT)
+      var waited = 0
+      while waited < graceMillis:
+        sleep(20)
+        waited += 20
+        pending = livingDescendants()
+        if pending.len == 0:
+          return
+        # Orphans of the ones just ended arrive below this process; they
+        # get the same notice.
+        for pid in pending:
+          discard kill(Pid(pid), SIGTERM)
+      var settle = 0
+      while pending.len > 0 and settle < 1000:
+        for pid in pending:
+          discard kill(Pid(pid), SIGKILL)
+        sleep(20)
+        settle += 20
+        pending = livingDescendants()
+    elif defined(macosx):
+      var verdicts: seq[(MacosTreeMember, bool)]
+      var pending = macosLeftovers(mark, verdicts)
+      if pending.len == 0:
+        return false
+      result = true
+      var noticed: seq[MacosTreeMember]
+      proc notify(pending: seq[MacosTreeMember];
+                  noticed: var seq[MacosTreeMember]) =
+        # Each process is told once: a SIGTERM repeated every round would
+        # keep interrupting the clean-up it asks for.
+        for member in pending:
+          if member notin noticed:
+            signalLeftover(member, SIGTERM)
+            signalLeftover(member, SIGCONT)
+            noticed.add(member)
+      notify(pending, noticed)
+      var waited = 0
+      while waited < graceMillis:
+        sleep(50)
+        waited += 50
+        pending = macosLeftovers(mark, verdicts)
+        if pending.len == 0:
+          return
+        # What the ones just ended leave behind gets the same notice.
+        notify(pending, noticed)
+      var settle = 0
+      while pending.len > 0 and settle < 1000:
+        for member in pending:
+          signalLeftover(member, SIGKILL)
+        sleep(20)
+        settle += 20
+        pending = macosLeftovers(mark, verdicts)
+    else:
+      discard graceMillis
+      discard mark
+      result = false
 
   proc standDown*(guard: var GroupGuard) =
     ## Retires the guard without it acting: it is killed and reaped BEFORE

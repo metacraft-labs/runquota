@@ -25,6 +25,7 @@ when defined(macosx):
 
     ProcBsdInfo {.importc: "struct proc_bsdinfo",
                    header: "<sys/proc_info.h>", bycopy.} = object
+      pbi_status {.importc.}: uint32
       pbi_pid {.importc.}: uint32
       pbi_ppid {.importc.}: uint32
       pbi_start_tvsec {.importc.}: uint64
@@ -57,6 +58,9 @@ when defined(macosx):
       ppid: uint64
       startSeconds: uint64
       startMicroseconds: uint64
+      status: uint32
+        ## `pbi_status`: `SZOMB` for a process that has exited and waits
+        ## for its parent to reap it.
 
   proc procPidInfo(pid, flavor: cint; arg: uint64; buffer: pointer;
                    bufferSize: cint): cint {.
@@ -88,7 +92,8 @@ when defined(macosx):
       pid: uint64(info.pbi_pid),
       ppid: uint64(info.pbi_ppid),
       startSeconds: info.pbi_start_tvsec,
-      startMicroseconds: info.pbi_start_tvusec
+      startMicroseconds: info.pbi_start_tvusec,
+      status: info.pbi_status
     )
     true
 
@@ -383,4 +388,148 @@ proc readMacosTreeMember*(pid: int32; member: var MacosTreeMember): bool =
   else:
     discard pid
     discard member
+    false
+
+# ---------------------------------------------------------------------------
+# Finding what a command left once its parents are gone
+# ---------------------------------------------------------------------------
+#
+# On macOS a process whose parent exits is re-parented to launchd at once
+# (pid 1; there is no subreaper), so a walk by ancestry from the launcher
+# stops finding it the moment its parent is gone. What the process keeps is
+# the environment it was executed with. A launcher that gives its command a
+# value no other process can have (a path inside a fresh `mkdtemp`
+# directory) can therefore recognise every process that inherited it, by
+# reading each candidate's environment with `sysctl` `KERN_PROCARGS2`.
+
+when defined(macosx):
+  var
+    CTL_KERN {.importc, header: "<sys/sysctl.h>".}: cint
+    KERN_ARGMAX {.importc, header: "<sys/sysctl.h>".}: cint
+    KERN_PROCARGS2 {.importc, header: "<sys/sysctl.h>".}: cint
+    PROC_UID_ONLY {.importc, header: "<libproc.h>".}: uint32
+    SZOMB {.importc, header: "<sys/proc.h>".}: uint32
+      ## `p_stat` of a process that has exited and not been reaped.
+
+  proc sysctl(name: ptr cint; namelen: cuint; oldp: pointer;
+              oldlenp: ptr csize_t; newp: pointer; newlen: csize_t): cint {.
+    importc, header: "<sys/sysctl.h>".}
+  proc procListPids(kind, typeinfo: uint32; buffer: pointer;
+                    bufferSize: cint): cint {.
+    importc: "proc_listpids", header: "<libproc.h>".}
+    ## Returns the number of BYTES written (unlike `proc_listchildpids`),
+    ## or a value <= 0 on failure.
+  proc geteuid(): uint32 {.importc, header: "<unistd.h>".}
+
+  proc notEarlier(identity: MacosProcessIdentity;
+                  since: MacosTreeMember): bool =
+    identity.startSeconds > since.startSeconds or
+      (identity.startSeconds == since.startSeconds and
+       identity.startMicroseconds >= since.startMicroseconds)
+
+proc liveMacosTreeMember*(member: MacosTreeMember): bool =
+  ## Whether `member.pid` is still the process that was found (same start
+  ## time) AND has not exited: unlike `stillMacosTreeMember`, a zombie does
+  ## not count, since it runs nothing and holds nothing.
+  when defined(macosx):
+    var now: MacosProcessIdentity
+    readIdentity(DarwinPid(member.pid), now) and
+      now.startSeconds == member.startSeconds and
+      now.startMicroseconds == member.startMicroseconds and
+      now.status != SZOMB
+  else:
+    discard member
+    false
+
+proc macosOwnProcessesSince*(since: MacosTreeMember): seq[MacosTreeMember] =
+  ## The live processes of this effective user that started no earlier than
+  ## `since` (a command's root: its descendants all started after it), each
+  ## named by its pid and start time. `proc_listpids(PROC_UID_ONLY, euid)`
+  ## lists them; one `proc_pidinfo` each reads the start time. Processes of
+  ## another user are not listed: this process could not signal them.
+  ## https://github.com/apple-oss-distributions/xnu/blob/main/libsyscall/wrappers/libproc/libproc.h
+  when defined(macosx):
+    var capacity = 1024
+    for _ in 0 ..< MaxChildListAttempts:
+      var pids = newSeq[DarwinPid](capacity)
+      let bytes = procListPids(PROC_UID_ONLY, geteuid(), addr pids[0],
+        cint(capacity * sizeof(DarwinPid)))
+      if bytes <= 0:
+        return
+      let count = int(bytes) div sizeof(DarwinPid)
+      if count < capacity:
+        for index in 0 ..< count:
+          let pid = pids[index]
+          if pid <= 0:
+            continue
+          var identity: MacosProcessIdentity
+          if readIdentity(pid, identity) and identity.status != SZOMB and
+              identity.notEarlier(since):
+            result.add(MacosTreeMember(pid: pid,
+              startSeconds: identity.startSeconds,
+              startMicroseconds: identity.startMicroseconds))
+        return
+      # A full buffer may be a truncated list: ask again with more room.
+      capacity *= 4
+  else:
+    discard since
+
+proc macosEnvironmentHas*(member: MacosTreeMember; entry: string): bool =
+  ## Whether `member` was executed with `entry` ("NAME=value", compared
+  ## whole) in its environment. Reads the process's argument area with
+  ## `sysctl` {CTL_KERN, KERN_PROCARGS2, pid}, the interface `ps -E` uses:
+  ## an `int` argc, the executable path, NUL padding, argc arguments, then
+  ## the environment strings, each NUL-terminated
+  ## (https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_sysctl.c,
+  ## `sysctl_procargsx`; sysctl(3):
+  ## https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/sysctl.3.html).
+  ## That is the environment as it was at the process's last `execve`;
+  ## later `setenv`/`unsetenv` calls inside the process do not change it.
+  ##
+  ## False when the area cannot be read (a zombie has none; the kernel
+  ## refuses another user's), and when `member.pid` no longer names the
+  ## process that was found: the identity is checked AFTER the read, so an
+  ## answer never describes a process that reused the pid.
+  when defined(macosx):
+    if member.pid <= 0 or entry.len == 0:
+      return false
+    var argmax: cint
+    var size = csize_t(sizeof(argmax))
+    var mib = [CTL_KERN, KERN_ARGMAX, 0.cint]
+    if sysctl(addr mib[0], 2, addr argmax, addr size, nil, 0) != 0 or
+        argmax <= 0:
+      return false
+    var area = newString(int(argmax))
+    size = csize_t(argmax)
+    mib = [CTL_KERN, KERN_PROCARGS2, cint(member.pid)]
+    if sysctl(addr mib[0], 3, addr area[0], addr size, nil, 0) != 0 or
+        int(size) < sizeof(cint):
+      return false
+    let length = int(size)
+    var argc: cint
+    copyMem(addr argc, addr area[0], sizeof(cint))
+    var at = sizeof(cint)
+    # The executable path, then the NUL padding after it.
+    while at < length and area[at] != '\0': inc at
+    while at < length and area[at] == '\0': inc at
+    # The arguments.
+    var skipped = 0
+    while at < length and skipped < int(argc):
+      while at < length and area[at] != '\0': inc at
+      inc at
+      inc skipped
+    # The environment, up to the first empty string.
+    var found = false
+    while at < length and area[at] != '\0':
+      let start = at
+      while at < length and area[at] != '\0': inc at
+      if at - start == entry.len and
+          equalMem(addr area[start], unsafeAddr entry[0], entry.len):
+        found = true
+        break
+      inc at
+    found and stillMacosTreeMember(member)
+  else:
+    discard member
+    discard entry
     false
