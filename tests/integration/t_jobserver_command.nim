@@ -1159,17 +1159,31 @@ when defined(posix):
         shell.pump(20)
       false
 
+    proc commandNameOf(pid: int): string =
+      ## The kernel's command name of `pid` (the executable's file name, as
+      ## `exec` set it), or "" when it cannot be read: from
+      ## `/proc/<pid>/stat` on Linux, from `ps -o ucomm=` elsewhere (macOS
+      ## has no /proc; `ucomm` is the accounting name, `p_comm`).
+      when defined(linux):
+        try:
+          let stat = readFile("/proc/" & $pid & "/stat")
+          result = stat[stat.find('(') + 1 ..< stat.rfind(')')]
+        except IOError, OSError:
+          discard
+      else:
+        try:
+          result = execProcess("ps", args = ["-o", "ucomm=", "-p", $pid],
+            options = {poUsePath}).strip()
+        except CatchableError:
+          discard
+
     proc awaitExec(shell: var Spawned; pid: int; name: string;
                    seconds = 30): bool =
       ## Whether process `pid` has executed `name` (its command name).
       let until = getMonoTime() + initDuration(seconds = seconds)
       while getMonoTime() < until:
-        try:
-          let stat = readFile("/proc/" & $pid & "/stat")
-          if stat[stat.find('(') + 1 ..< stat.rfind(')')] == name:
-            return true
-        except IOError, OSError:
-          discard
+        if commandNameOf(pid) == name:
+          return true
         shell.pump(20)
       false
 
@@ -1187,9 +1201,7 @@ when defined(posix):
       # which ignores SIGTSTP for its first two seconds; a supervisor's stop
       # of the command alone, seconds later, must not be paired with that
       # report.
-      when not defined(linux):
-        skip()
-      else:
+      block:
         var daemon = startDaemon("rqjsy", 4000)
         defer: daemon.stop()
         defer: daemon.endLeaseGroups()
@@ -1228,9 +1240,7 @@ when defined(posix):
       # other member too. A ^C the command ignores reaches the guard;
       # seconds later the command is killed by SIGINT sent to it alone,
       # which must end the bridge alone, not interrupt that other member.
-      when not defined(linux):
-        skip()
-      else:
+      block:
         var daemon = startDaemon("rqjsx2", 4000)
         defer: daemon.stop()
         defer: daemon.endLeaseGroups()
@@ -1383,8 +1393,16 @@ when defined(posix):
       defer: daemon.endLeaseGroups()
       var shell = daemon.interactiveShell()
       defer: shell.finish()
+      # THE READ IS RETRIED. On macOS a read of the terminal that the
+      # background stop (SIGTTIN) interrupted fails once the job is
+      # continued, rather than being restarted as on Linux: measured on
+      # macOS 26.5.1 (m3), `sh -c 'read x </dev/tty'` started with & in an
+      # interactive bash, then `fg`, ends with status 128 and reads nothing,
+      # with and without the bridge. A tool that wants its input reads
+      # again; a bounded loop does that, and is a no-op on Linux.
       shell.send(quoteShell(cliPath()) & " jobserver -- sh -c " &
-        "'read x </dev/tty; echo GOT=$x' &\n")
+        "'n=0; until read x </dev/tty; do n=$((n+1)); " &
+        "[ $n -lt 3 ] || break; done; echo GOT=$x' &\n")
       prerequisite daemon.awaitRunningLease() > 0, "the bridge never ran"
       let until = getMonoTime() + initDuration(seconds = 20)
       var stopped = false
@@ -1395,8 +1413,9 @@ when defined(posix):
       shell.send("fg\n")
       shell.pump(1000)
       shell.send("hello\n")
-      check shell.expect("GOT=hello", 20)
+      let got = shell.expect("GOT=hello", 20)
       checkpoint shell.output
+      check got
       check daemon.awaitNoLeases()
 
     test "job_control_without_a_guard: when the guard cannot be started, " &
@@ -1505,6 +1524,43 @@ when defined(posix):
       check gone
       if not gone:
         discard kill(Pid(leftover), SIGKILL)
+
+    test "shared_group_leftovers_spare_a_sibling: an orphan in the same " &
+        "process group that the command did not start survives the clean-up":
+      # The bridge shares its caller's group, so the group holds processes
+      # that are not the command's: here a sibling the calling script
+      # orphans (re-parented away, as the command's own leftover is) while
+      # the command runs. Only the command's leftover may be ended.
+      var daemon = startDaemon("rqjss", 4000)
+      defer: daemon.stop()
+      let own = daemon.root / "own.pid"
+      let sibling = daemon.root / "sibling.pid"
+      let script = quoteShell(cliPath()) & " jobserver -- sh -c " &
+        quoteShell("sleep 1; (sleep 300 >/dev/null 2>&1 & echo $! > " &
+          quoteShell(own) & "); exit 0") & " &\n" &
+        "sleep 0.3\n" &
+        "(sleep 300 >/dev/null 2>&1 & echo $! > " & quoteShell(sibling) &
+        ")\nwait\n"
+      var caller = startProcess(requireTool("sh"), env = daemon.env,
+        args = ["-c", script], options = {poStdErrToStdOut})
+      defer: caller.close()
+      let text = caller.outputStream.readAll()
+      let code = caller.waitForExit(60_000)
+      checkpoint text
+      check code == 0
+      let leftover = pidFromFile(own)
+      let spared = pidFromFile(sibling)
+      prerequisite leftover > 0, "the command never started its leftover"
+      prerequisite spared > 0, "the script never started its sibling"
+      let gone = goneWithin(leftover, 3)
+      check gone
+      let survived = not processGone(spared)
+      check survived
+      # Both are processes THIS test's script started.
+      if not gone:
+        discard kill(Pid(leftover), SIGKILL)
+      if survived:
+        discard kill(Pid(spared), SIGKILL)
 
     test "daemon_lost_before_running_is_reported: when the daemon is lost " &
         "as the bridge reports its command running, the command is ended, " &
