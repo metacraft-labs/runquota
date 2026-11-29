@@ -1096,9 +1096,13 @@ when defined(posix):
               " target " & $wanted & " (holding " & $width & ")")
           target = wanted
           lastReported = width
-        except RunQuotaClientError as failure:
+        except RunQuotaClientError, OSError, IOError:
           # The daemon went away: keep the width held, as a lease of fixed
-          # width would, and let the command finish.
+          # width would, and let the command finish. Every transport error
+          # means that: a client error, and the socket's own (a write into
+          # a connection the daemon closed fails with EPIPE, which std/net
+          # raises as an OSError).
+          let failure = getCurrentException()
           daemonLost = true
           if verbose:
             stderr.writeLine("runquota jobserver: cannot report the width (" &
@@ -1339,6 +1343,10 @@ proc runJobserverVerb(args: seq[string];
       if handed:
         takeTerminalBack(terminal, group)
         handed = false
+      # The command's verdict, settled before anything that talks to the
+      # daemon: a daemon lost at the finish must not change it.
+      code = exitCodeOf(completion)
+      ran = true
       # Whether the whole group was interrupted -- asked only where it can
       # matter: the command held the terminal, died by an interrupt, and
       # the bridge did not receive (and forward) that interrupt itself --
@@ -1352,6 +1360,8 @@ proc runJobserverVerb(args: seq[string];
           initDuration(milliseconds = InterruptFreshnessMillis),
           WitnessWaitMillis)
       guard.standDown()
+      death = mirroredDeath(completion, heldTerminal, groupInterrupted,
+        receivedItself(deathSignal))
       let leftovers =
         if leader: endLeftovers(group)
         else: endDescendants(LeftoverGraceMillis, mark)
@@ -1376,18 +1386,15 @@ proc runJobserverVerb(args: seq[string];
         cpuProfile = completion.cpuProfile,
         sizing = completion.finishSizing(),
         memoryCap = capBlock)
-      code = exitCodeOf(completion)
-      ran = true
-      death = mirroredDeath(completion, heldTerminal, groupInterrupted,
-        receivedItself(deathSignal))
       lease.release()
       pressure.reportEnded(session)
       session.closeSession()
     except CatchableError as failure:
       # The command already ran (or never started); losing the daemon at the
-      # end must not change its verdict. A daemon that went away can surface
-      # as a client error or as the socket's own (a write into a closed
-      # connection: EPIPE), so both are handled here.
+      # end must not change its verdict: `code` and `death` were settled as
+      # soon as it ended. A daemon that went away can surface as a client
+      # error or as the socket's own (a write into a closed connection:
+      # EPIPE), so both are handled here.
       stderr.writeLine("runquota jobserver: " &
         (if failure of RunQuotaClientError:
           describeFailure(failure.msg, client.lastDiagnostic)
