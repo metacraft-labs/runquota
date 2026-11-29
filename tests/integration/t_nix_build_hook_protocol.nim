@@ -147,6 +147,26 @@
 ##   `build-remote` can do (one child never declines and then postpones).
 ##   Fails at a3fcef9 and when the holder is not ended.
 ##
+## Review round 4: `an_unwilling_remote_postpone_keeps_a_granted_lease`
+## (the reviewer's case: a postpone while the worker has no free slot keeps
+## the lease; fails at 64e14c8) and `a_stopped_lease_holder_does_not_stop_
+## its_watcher` (30 000 `extend`s into a holder whose lease holder is
+## stopped; fails when the watcher's forward blocks).
+##
+## The holder handoff (suite "the holder handoff"), with two hooks of one
+## worker (this test): a queued holder adopted by the next hook with the
+## same lease row and later claimed; an impostor (this binary, started so
+## that its parent is not the worker) refused while the real next hook
+## still adopts; a squatter on the Linux name, which only switches the
+## handoff off (on darwin the stale file is replaced); no next hook, so the
+## holders are ended; a previous hook that dies mid-handoff (test-only
+## knob `RUNQUOTA_NIX_HOOK_TEST_HANDOFF_DIE_AFTER`, justified in the case),
+## so nothing is adopted; and, on darwin, a handoff directory open to
+## others, which disables it. Mutations that fail them: the handoff
+## switched off; the peer checks skipped; a partial handoff adopted. A
+## wrong uid needs a second account and is unit-tested
+## (`handoffPeerProblem`).
+##
 ## NOT TESTED, BY CONSTRUCTION: that the hook installs its SIGTERM handler
 ## (`installSecretWipe`, mutant I8) and that it wipes the preamble right
 ## before it ends as the child did (mutant I16). Both act only inside the
@@ -246,6 +266,7 @@ when defined(linux) or defined(macosx):
   import daemon_binary
   import private_daemon_fixture
   import process_listing
+  import fake_remote_builder
   import runquota_cli_support/nix_hook
 
   const
@@ -279,212 +300,53 @@ when defined(linux) or defined(macosx):
   proc flockCall(fd: cint; operation: cint): cint {.
     importc: "flock", header: "<sys/file.h>".}
 
-  # -------------------------------------------------------------------------
-  # The fake remote builder: this binary, run by the hook as
-  # `<program> __build-remote <verbosity>` (see the header for why it is a
-  # fake). It speaks the build-hook protocol as `nix __build-remote` does
-  # (`src/nix/build-remote/build-remote.cc`): the settings preamble, then
-  # `try` requests answered on standard error, and after `# accept` the
-  # machine line, the inputs and wanted outputs, and its exit status. It
-  # records what it received in `FakeLogVar`'s file and answers as
-  # `FakeActionsVar` says: `;`-separated lists, the k-th for the k-th child
-  # started, each a `,`-separated list of answers to its successive tries.
-  # -------------------------------------------------------------------------
+  # The fake remote builder (see the header): `tests/support/
+  # fake_remote_builder.nim`. This binary is it when run as
+  # `<program> __build-remote <verbosity>`.
+  runFakeRemoteBuilderIfAsked()
 
-  const
-    FakeLogVar = "RQTEST_FAKE_REMOTE_LOG"
-    FakeActionsVar = "RQTEST_FAKE_REMOTE_ACTIONS"
-    FakeMachine = "rq-fake-machine://builder"
+  # THE IMPOSTORS of the handoff cases: this binary, started so that its
+  # parent is NOT the worker (the test), as `handoff-connect <name>` (a
+  # process that connects to a hook's handoff socket and reports what it
+  # got) or `handoff-squat <name>` (one that takes the name first and
+  # accepts whoever connects). Linux names are abstract; darwin's are paths.
+  proc impostorAddress(name: string; address: var Sockaddr_un): SockLen =
+    zeroMem(addr address, sizeof(address))
+    address.sun_family = TSa_Family(AF_UNIX)
+    when defined(macosx):
+      for i, c in name: address.sun_path[i] = c
+      SockLen(sizeof(address))
+    else:
+      for i, c in name: address.sun_path[i + 1] = c
+      SockLen(sizeof(address.sun_family) + 1 + name.len)
 
-  proc fakeRecord(line: string) =
-    let log = open(getEnv(FakeLogVar), fmAppend)
-    log.write(line & "\n")
-    log.close()
-
-  proc fakeSay(line: string) =
-    stderr.write(line & "\n")
-    stderr.flushFile()
-
-  proc fakeReadRaw(input: Stream; raw: var string): string =
-    ## One wire string, also appended raw (length, bytes, padding) to `raw`.
-    let length = input.readWireU64()
-    raw.add(wireU64(length))
-    result = input.readStr(int(length))
-    raw.add(result)
-    let padding = (8 - int(length mod 8)) mod 8
-    raw.add(input.readStr(padding))
-
-  proc fakeOpenFds(): seq[int] =
-    ## The descriptors this process was started with, by `fcntl(F_GETFD)`
-    ## (portable; read before this process opens anything).
-    for fd in 0 ..< 256:
-      if fcntl(cint(fd), F_GETFD) >= 0: result.add(fd)
-
-  proc fakeRemoteBuilder(): int =
-    let fds = fakeOpenFds()
-    var index = 0
-    if fileExists(getEnv(FakeLogVar)):
-      for line in lines(getEnv(FakeLogVar)):
-        if line.startsWith("start "): inc index
-    fakeRecord("start " & $index & " argv0=" & paramStr(0) & " verbosity=" &
-      (if paramCount() >= 2: paramStr(2) else: "") & " ppid=" &
-      $getppid() & " pgrp=" & $getpgrp() & " fds=" & fds.join(","))
-    let input = newFileStream(stdin)
-    # The preamble, kept raw, as `build-remote` reads it.
-    var raw = ""
-    while true:
-      let flag = input.readWireU64()
-      raw.add(wireU64(flag))
-      if flag == 0: break
-      discard fakeReadRaw(input, raw)
-      discard fakeReadRaw(input, raw)
-    writeFile(getEnv(FakeLogVar) & ".preamble." & $index, raw)
-    let plans = getEnv(FakeActionsVar).split(';')
-    let actions = (if index < plans.len: plans[index] else: "decline").split(',')
-    var tries = 0
-    while true:
-      var word = ""
-      try:
-        word = input.readStr(int(input.readWireU64()))
-        discard input.readStr((8 - word.len mod 8) mod 8)
-      except IOError, EOFError:
-        fakeRecord("eof")
-        if "bye" in actions:
-          # Says something after its input ended, as the worker's build
-          # operation ends: the hook must still pass it on.
-          fakeSay("@nix " & $(%*{"action": "msg", "level": 1,
-            "msg": "rq-fake-remote: bye"}))
-          sleep(300)
-        return 0
-      if word != "try":
-        fakeRecord("eof")
-        return 0
-      var ignored = ""
-      let willing = input.readWireU64()
-      let platform = fakeReadRaw(input, ignored)
-      let drv = fakeReadRaw(input, ignored)
-      var features: seq[string] = @[]
-      for _ in 0'u64 ..< input.readWireU64():
-        features.add(fakeReadRaw(input, ignored))
-      fakeRecord("try " & $willing & " " & platform & " " & drv & " " &
-        features.join(","))
-      let action = if tries < actions.len: actions[tries] else: actions[^1]
-      inc tries
-      case action
-      of "decline", "postpone", "decline-permanently":
-        fakeSay("@nix " & $(%*{"action": "msg", "level": 1,
-          "msg": "rq-fake-remote: " & action & " " & drv}))
-        fakeSay("# " & action)
-      of "plain-decline":
-        # A line that is not a structured message: passed on as it is.
-        fakeSay("rq-fake-remote plain line for " & drv)
-        fakeSay("# decline")
-      of "decline-exit":
-        fakeSay("# decline")
-        fakeRecord("exiting idle")
-        return 0
-      of "die":
-        fakeRecord("dying before the reply")
-        return 7
-      of "slow-postpone":
-        # A remote builder that takes long to answer (an ssh connection
-        # timing out), past a granted holder's unclaimed time.
-        sleep(parseInt(getEnv("RQTEST_FAKE_SLOW_MILLIS", "5000")))
-        fakeSay("# postpone")
-      of "bye":
-        fakeSay("# postpone")
-      of "chatty-slow-postpone":
-        # Slow, like "slow-postpone", but logging every 500 ms meanwhile
-        # (`build-remote` logs while it connects): the hook's keep-alive
-        # for granted holders must not depend on a silent child.
-        let total = parseInt(getEnv("RQTEST_FAKE_SLOW_MILLIS", "5000"))
-        var waited = 0
-        while waited < total:
-          fakeSay("@nix " & $(%*{"action": "msg", "level": 4,
-            "msg": "rq-fake-remote: still connecting"}))
-          sleep(500)
-          waited += 500
-        fakeSay("# postpone")
-      of "accept-burst":
-        # The machine line and log lines in ONE write: the hook reads them
-        # together, and must pass on what follows the machine line.
-        stderr.write("# accept\n" & FakeMachine & "\n" &
-          "@nix " & $(%*{"action": "msg", "level": 1,
-            "msg": "rq-fake-remote: burst one"}) & "\n" &
-          "@nix " & $(%*{"action": "msg", "level": 1,
-            "msg": "rq-fake-remote: burst two"}) & "\n")
-        stderr.flushFile()
-        for _ in 0'u64 ..< input.readWireU64():
-          discard fakeReadRaw(input, ignored)
-        for _ in 0'u64 ..< input.readWireU64():
-          discard fakeReadRaw(input, ignored)
-        var rest = ""
-        try: rest = input.readAll()
-        except IOError: discard
-        return 0
-      of "longline":
-        # One line longer than the hook's bound, with no reply after it.
-        stderr.write(repeat('x', RemoteLineLimit + 16))
-        stderr.flushFile()
-        sleep(30_000)
-        return 0
-      of "accept-killed":
-        # Accepts, names the machine, then dies by a signal mid-build.
-        fakeSay("# accept")
-        fakeSay(FakeMachine)
-        fakeRecord("killing itself")
-        discard kill(getpid(), SIGKILL)
-        sleep(30_000)
-        return 0
-      of "accept-linger":
-        # Accepts and finishes the conversation, then closes its output
-        # but does not exit: the hook must not wait for it forever.
-        fakeSay("# accept")
-        fakeSay(FakeMachine)
-        for _ in 0'u64 ..< input.readWireU64():
-          discard fakeReadRaw(input, ignored)
-        for _ in 0'u64 ..< input.readWireU64():
-          discard fakeReadRaw(input, ignored)
-        fakeRecord("lingering")
-        for fd in [1, 2, 4, 5]: discard posix.close(cint(fd))
-        sleep(30_000)
-        fakeRecord("lingered to the end")
-        return 0
-      of "bad":
-        fakeSay("# maybe")
-        # A misbehaving builder that would then hang: the hook must not
-        # wait for it.
-        sleep(30_000)
-        return 0
-      of "accept", "accept-fail":
-        fakeSay("@nix " & $(%*{"action": "msg", "level": 1,
-          "msg": "rq-fake-remote: connecting for " & drv}))
-        fakeSay("# accept")
-        fakeSay(FakeMachine)
-        var inputs, outputs: seq[string] = @[]
-        for _ in 0'u64 ..< input.readWireU64():
-          inputs.add(fakeReadRaw(input, ignored))
-        for _ in 0'u64 ..< input.readWireU64():
-          outputs.add(fakeReadRaw(input, ignored))
-        fakeRecord("accepted inputs=" & inputs.join(",") & " outputs=" &
-          outputs.join(","))
-        # The remote's build log goes to descriptor 4, as `log-fd=4` makes
-        # the remote store's ssh write it (`machines.cc`).
-        discard posix.write(cint(4), cstring("rq-fake-builder-output " & drv &
-          "\n"), ("rq-fake-builder-output " & drv & "\n").len)
-        fakeSay("@nix " & $(%*{"action": "msg", "level": 0,
-          "msg": "rq-fake-remote: built " & drv}))
-        # The worker closes its end after the wanted outputs.
-        var rest = ""
-        try: rest = input.readAll()
-        except IOError: discard
-        fakeRecord("stdin closed after " & $rest.len & " more bytes")
-        return (if action == "accept": 0 else: 3)
-      else:
-        fakeSay("# decline")
-
-  if paramCount() >= 1 and paramStr(1) == "__build-remote":
-    quit(fakeRemoteBuilder())
+  if paramCount() >= 2 and paramStr(1) in ["handoff-connect",
+      "handoff-squat"]:
+    # Nothing of the test's: its pipes (the shell's output, a hook's
+    # input) must not stay open in a process the test does not wait for.
+    closeInheritedFds()
+    var address: Sockaddr_un
+    let length = impostorAddress(paramStr(2), address)
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    if paramStr(1) == "handoff-connect":
+      if connect(fd, cast[ptr SockAddr](addr address), length) != 0:
+        echo "connect failed"
+        quit(2)
+      var buffer = newString(64)
+      let got = posix.recv(fd, addr buffer[0], buffer.len, 0)
+      echo "received ", got, " bytes"
+      quit(0)
+    else:
+      if bindSocket(fd, cast[ptr SockAddr](addr address), length) != 0 or
+          listen(fd, 4) != 0:
+        echo "bind failed"
+        quit(2)
+      echo "squatting"
+      while true:
+        let conn = accept(fd, nil, nil)
+        if conn.cint >= 0:
+          sleep(2000)
+          discard posix.close(conn)
 
   type
     HookRun = object
@@ -1434,10 +1296,11 @@ when defined(linux) or defined(macosx):
       check fixture.nextLine() == FakeMachine
       # The remote builder's structured message came before the reply.
       check fixture.transcriptHas("rq-fake-remote: connecting for " & f)
-      # It took no lease, and the queued holder was ended (its derivation
-      # queues again through the worker's next hook); the claimed one
-      # holds on.
-      check fixture.queuedBecomesZero()
+      # It took no lease. The queued holder is kept while the remote build
+      # runs, offered to the worker's next hook (the holder handoff); the
+      # claimed one holds on.
+      sleep(300)
+      check fixture.queued() == 1
       check fixture.granted() == 2000
       for label in fixture.leaseLabels():
         check "-f.drv" notin label
@@ -1450,6 +1313,9 @@ when defined(linux) or defined(macosx):
       fixture.drainToEnd()
       check fixture.hook.process.waitForExit(5000) == 0
       check fixture.transcriptHas("rq-fake-remote: built " & f)
+      # No next hook came before the remote build ended: the queued holder
+      # was ended with it (its derivation would queue again).
+      check fixture.queuedBecomesZero()
       check readFile(fixture.root / "builder.log") ==
         "rq-fake-builder-output " & f & "\n"
       # What the remote builder received: the whole preamble, byte for
@@ -2141,3 +2007,294 @@ int main(int argc, char **argv) {
       check fixture.hook.process.waitForExit(5000) == 0
       check fixture.transcriptHas("rq-fake-remote: bye")
       check "eof" in fixture.remoteLog()
+
+  # -------------------------------------------------------------------------
+  # The holder handoff (Build-Engine § Nix daemon builds under leases,
+  # "Holders across a remote build's `# accept`"): at a remote `# accept`
+  # the hook passes its queued holders to the worker's next hook.
+  # -------------------------------------------------------------------------
+
+  proc handoffEnv(fixture: Fixture; actions: string; holdMillis = 8000):
+      seq[(string, string)] =
+    ## The fake's plan, a remote build held `holdMillis`, and the hooks'
+    ## temporary directory (darwin's handoff sockets live under it for an
+    ## unprivileged daemon).
+    fixture.fakeEnv(actions) & @[("RQTEST_FAKE_HOLD_MILLIS", $holdMillis),
+      ("TMPDIR", fixture.root)]
+
+  proc testHandoffName(fixture: Fixture): string =
+    ## The name both hooks use: this test is their worker.
+    handoffName(getCurrentProcessId(), workerStartOf(getCurrentProcessId()),
+      fixture.root / ("runquota-nix-hook-" & $geteuid()))
+
+  proc nextHook(fixture: var Fixture): HookRun =
+    ## The worker's next hook (the test starts it, as the worker would after
+    ## an `# accept`); returns the previous one, still running.
+    result = fixture.hook
+    fixture.hook = HookRun()
+    fixture.hook.process = startProcess(cliPath(), args = [HookVerb, "0"],
+      env = fixture.hookEnv, options = {poStdErrToStdOut})
+    fixture.hook.started = true
+
+  proc endRun(run: var HookRun) =
+    try:
+      if run.started:
+        if run.process.running:
+          run.process.kill()
+          discard run.process.waitForExit(10_000)
+        run.process.close()
+    except CatchableError:
+      discard
+    run.started = false
+
+  proc leaseIds(fixture: Fixture; tag: string): seq[(int, string)] =
+    ## (id, state) of every lease of the derivation `<...>-<tag>.drv`.
+    let (code, text) = cli(privateEnv(fixture.rqSocket), ["leases", "--json"])
+    prerequisite code == 0, "runquota leases failed: " & text
+    for lease in parseJson(text)["leases"]:
+      if lease["label"].getStr().endsWith("-" & tag & ".drv"):
+        result.add((lease["id"].getInt(), lease["state"].getStr()))
+
+  proc acceptRemote(fixture: var Fixture): string =
+    ## A foreign derivation accepted by the fake, the worker's conversation
+    ## sent and its end closed, as the worker does; the hook relays on.
+    let (f, _) = fixture.writeDrv("f")
+    check fixture.ask(f, willing = true, platform = ForeignSystem) == "accept"
+    check fixture.nextLine() == FakeMachine
+    fixture.send(wireStrings([]) & wireStrings(["out"]))
+    fixture.hook.process.inputStream.close()
+    f
+
+  proc queueBehind(fixture: var Fixture; tags: openArray[string]):
+      tuple[aFd: cint, ids: seq[int]] =
+    ## A local derivation `a` takes the whole budget; each of `tags` queues
+    ## behind it. Their lease ids.
+    let (a, lockOfA) = fixture.writeDrv("a")
+    result.aFd = fixture.takeLock(lockOfA)
+    check fixture.settle(a) == "decline"
+    for tag in tags:
+      let (drv, lock) = fixture.writeDrv(tag)
+      discard fixture.takeLock(lock)
+      check fixture.ask(drv, willing = true) == "postpone"
+    for _ in 0 ..< 20:
+      if fixture.queued() == tags.len: break
+      sleep(100)
+    check fixture.queued() == tags.len
+    for tag in tags:
+      let ids = fixture.leaseIds(tag)
+      check ids.len == 1
+      if ids.len == 1:
+        check ids[0][1] == "queued"
+        result.ids.add(ids[0][0])
+
+  proc runHas(run: HookRun; text: string): bool =
+    for line in run.transcript:
+      if text in line: return true
+    false
+
+  proc startDetached(fixture: Fixture; args: openArray[string];
+                     output: string): int =
+    ## This binary with `args`, started by a shell that exits at once, so
+    ## its parent is not the worker (this test); its pid.
+    var sh = startProcess("/bin/sh", args = @["-c",
+      "\"$0\" \"$@\" >\"$RQTEST_OUT\" 2>&1 </dev/null & echo $!",
+      getAppFilename()] & @args,
+      env = newStringTable({"RQTEST_OUT": output}, modeCaseSensitive),
+      options = {poStdErrToStdOut})
+    defer: sh.close()
+    result = parseInt(sh.outputStream.readAll().strip())
+    discard sh.waitForExit(5000)
+
+  suite "the holder handoff":
+    test "a_queued_holder_survives_an_accept_with_its_lease":
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold"),
+        builderLog = fixture.root / "builder.log")
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (aFd, ids) = fixture.queueBehind(["b"])
+      discard fixture.acceptRemote()
+      var previous = fixture.nextHook()
+      defer: endRun(previous)
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (b, _) = fixture.writeDrv("b")
+      # The next hook has b's holder: still queued, the same lease row
+      # (so the same place in the queue and the same starvation clock).
+      check fixture.ask(b, willing = true) == "postpone"
+      check fixture.transcriptHas("adopted 1 queued holder")
+      check fixture.leaseIds("b") == @[(ids[0], "queued")]
+      # a ends: b's holder is granted, and the next hook claims it.
+      fixture.dropLock(aFd)
+      check fixture.queuedBecomesZero()
+      sleep(3 * HolderGrantPollMillis)
+      check fixture.ask(b, willing = true) == "decline"
+      let after = fixture.leaseIds("b")
+      check after.len == 1
+      if after.len == 1: check after[0][0] == ids[0]
+      check fixture.granted() == 2000
+
+    test "an_impostor_is_refused_and_the_next_hook_still_adopts":
+      # A process that is not a child of the worker connects to the hook's
+      # socket first: refused, given nothing, and the socket stays for the
+      # real next hook. (A wrong uid needs a second account: the rule is
+      # unit-tested in t_nix_hook, `handoffPeerProblem`.)
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold"),
+        builderLog = fixture.root / "builder.log")
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (aFd, ids) = fixture.queueBehind(["b"])
+      discard fixture.acceptRemote()
+      let impostor = fixture.startDetached(["handoff-connect",
+        fixture.testHandoffName()], fixture.root / "impostor.out")
+      for _ in 0 ..< 50:
+        if not processLive(impostor): break
+        sleep(100)
+      check readFile(fixture.root / "impostor.out").strip() ==
+        "received 0 bytes"
+      var previous = fixture.nextHook()
+      defer: endRun(previous)
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (b, _) = fixture.writeDrv("b")
+      check fixture.ask(b, willing = true) == "postpone"
+      check fixture.transcriptHas("adopted 1 queued holder")
+      check fixture.leaseIds("b") == @[(ids[0], "queued")]
+      fixture.dropLock(aFd)
+
+    test "a_squatter_on_the_name_only_disables_the_handoff":
+      # Linux: an abstract name is anyone's to take. A squatter that takes
+      # it first makes the previous hook unable to listen, and the next
+      # hook refuses it (not a child of the worker): no holder is passed,
+      # nothing else changes. Darwin: the name is a path in a 0700
+      # directory of the daemon's user; a file left there is replaced.
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      let squatter = fixture.startDetached(["handoff-squat",
+        fixture.testHandoffName()], fixture.root / "squatter.out")
+      defer: discard kill(Pid(squatter), SIGKILL)
+      when defined(macosx):
+        createDir(fixture.root / ("runquota-nix-hook-" & $geteuid()))
+        setFilePermissions(fixture.root / ("runquota-nix-hook-" &
+          $geteuid()), {fpUserRead, fpUserWrite, fpUserExec})
+      for _ in 0 ..< 50:
+        if fileExists(fixture.root / "squatter.out") and
+            "squatting" in readFile(fixture.root / "squatter.out"): break
+        sleep(100)
+      fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold"),
+        builderLog = fixture.root / "builder.log")
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (aFd, ids) = fixture.queueBehind(["b"])
+      discard fixture.acceptRemote()
+      sleep(300)
+      var previous = fixture.nextHook()
+      defer: endRun(previous)
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (b, _) = fixture.writeDrv("b")
+      check fixture.ask(b, willing = true) == "postpone"
+      when defined(macosx):
+        check fixture.transcriptHas("adopted 1 queued holder")
+        check fixture.leaseIds("b") == @[(ids[0], "queued")]
+      else:
+        check not fixture.transcriptHas("adopted ")
+        check fixture.transcriptHas("no holders adopted")
+        check previous.runHas("holder handoff disabled")
+        # b asked again: a new request, not the old one.
+        # (The previous hook still holds the old request until its remote
+        # build ends; it is not handed over.)
+        var fresh = false
+        for _ in 0 ..< 30:
+          for (id, _) in fixture.leaseIds("b"):
+            if id != ids[0]: fresh = true
+          if fresh: break
+          sleep(100)
+        check fresh
+      fixture.dropLock(aFd)
+
+    test "with_no_next_hook_the_holders_are_ended":
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold",
+        holdMillis = 1500), builderLog = fixture.root / "builder.log")
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (aFd, _) = fixture.queueBehind(["b", "c"])
+      discard fixture.acceptRemote()
+      # The remote build ends after 1.5 s and no next hook came: the queued
+      # requests leave the queue, as before the handoff.
+      discard fixture.hook.process.waitForExit(10_000)
+      check fixture.queuedBecomesZero()
+      fixture.dropLock(aFd)
+      check fixture.grantedBecomes(0)
+      check noHoldersLeft(fixture.rqSocket)
+
+    test "an_old_hook_that_dies_mid_handoff_passes_nothing":
+      # TEST-ONLY KNOB, JUSTIFIED: `RUNQUOTA_NIX_HOOK_TEST_HANDOFF_DIE_AFTER`
+      # (the daemon's environment, which no client sets) makes the previous
+      # hook exit after sending one of its two holders: a death at that
+      # exact point cannot be arranged from outside. The handoff is all or
+      # nothing: the next hook adopts neither, both requests leave the
+      # queue, and the next try asks afresh.
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold") &
+        @[(TestHandoffDieAfterEnvVar, "1")],
+        builderLog = fixture.root / "builder.log")
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (aFd, ids) = fixture.queueBehind(["b", "c"])
+      discard fixture.acceptRemote()
+      var previous = fixture.nextHook()
+      defer: endRun(previous)
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      check previous.process.waitForExit(5000) == 9
+      let (b, _) = fixture.writeDrv("b")
+      check fixture.ask(b, willing = true) == "postpone"
+      check not fixture.transcriptHas("adopted ")
+      var renewed = false
+      for _ in 0 ..< 30:
+        let now = fixture.leaseIds("b")
+        if now.len == 1 and now[0][0] != ids[0]:
+          renewed = true
+          break
+        sleep(100)
+      check renewed
+      check fixture.leaseIds("c").len == 0
+      fixture.dropLock(aFd)
+
+    when defined(macosx):
+      test "a_handoff_directory_open_to_others_disables_the_handoff":
+        var fixture: Fixture
+        defer: fixture.stop()
+        fixture.startDaemon(cpus = 2)
+        let dir = fixture.root / ("runquota-nix-hook-" & $geteuid())
+        createDir(dir)
+        setFilePermissions(dir, {fpUserRead, fpUserWrite, fpUserExec,
+          fpGroupRead, fpGroupExec, fpOthersRead, fpOthersExec})
+        fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold"),
+          builderLog = fixture.root / "builder.log")
+        fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+          cores = 2, maxJobs = 4))
+        let (aFd, ids) = fixture.queueBehind(["b"])
+        discard fixture.acceptRemote()
+        var previous = fixture.nextHook()
+        defer: endRun(previous)
+        fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+          cores = 2, maxJobs = 4))
+        let (b, _) = fixture.writeDrv("b")
+        check fixture.ask(b, willing = true) == "postpone"
+        check not fixture.transcriptHas("adopted ")
+        check previous.runHas("open to others")
+        discard previous.process.waitForExit(15_000)
+        fixture.dropLock(aFd)

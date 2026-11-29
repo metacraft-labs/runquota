@@ -1940,3 +1940,52 @@ else:
         # A kernel answer filled to its room may have been cut short.
         discard listFdsForTests(getpid(), 1 shl 16, 2, ok)
         check not ok
+
+  # -------------------------------------------------------------------------
+  # The holder handoff: who may take part, and where
+  # -------------------------------------------------------------------------
+
+  suite "the holder handoff: peers and directory":
+    test "a peer must be another process of this user, a child of the same worker":
+      let start = "12345"
+      check handoffPeerProblem(peerPid = 20, peerUid = 0, peerParent = 7,
+        peerParentStart = start, myPid = 10, myUid = 0, workerPid = 7,
+        workerStart = start) == ""
+      # Another uid (a local user on a Linux abstract name).
+      check "uid 1000" in handoffPeerProblem(20, 1000, 7, start, 10, 0, 7,
+        start)
+      # Not a child of this worker: another worker's hook, or an impostor
+      # reparented to init.
+      check "not a child" in handoffPeerProblem(20, 0, 1, "1", 10, 0, 7,
+        start)
+      # The worker's pid, but another start time: the worker is gone and
+      # its pid reused.
+      check "not a child" in handoffPeerProblem(20, 0, 7, "99999", 10, 0, 7,
+        start)
+      # Itself.
+      check handoffPeerProblem(10, 0, 7, start, 10, 0, 7, start) != ""
+      # The worker's start time unknown: never trusted.
+      check handoffPeerProblem(20, 0, 7, "", 10, 0, 7, "") != ""
+
+    test "the handoff directory must be this user's alone":
+      let dir = createTempDir("rqhandoff", "")
+      defer: removeDir(dir)
+      let good = dir / "good"
+      check handoffDirProblem(good, create = true) == ""
+      var info: Stat
+      check stat(good.cstring, info) == 0
+      check (int(info.st_mode) and 0o777) == 0o700
+      let open = dir / "open"
+      createDir(open)
+      setFilePermissions(open, {fpUserRead, fpUserWrite, fpUserExec,
+        fpGroupRead, fpGroupExec})
+      check "open to others" in handoffDirProblem(open, create = false)
+      createSymlink(good, dir / "link")
+      check "not a directory" in handoffDirProblem(dir / "link",
+        create = false)
+      check handoffDirProblem(dir / "missing", create = false) != ""
+
+    test "the name is the worker's":
+      check handoffName(42, "777", "/d") ==
+        (when defined(macosx): "/d/42-777.sock"
+         else: "runquota-nix-hook/42/777")

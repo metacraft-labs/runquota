@@ -41,6 +41,16 @@
 ##   before remote builders were chained) fails it: Nix then reports that
 ##   it cannot build the foreign derivations.
 ##
+## * `steady_remote_accepts_do_not_requeue_local_derivations` -- a budget
+##   of one build, four local derivations and six foreign ones accepted one
+##   at a time by a remote builder (a fake, justified in the case): each
+##   local derivation keeps ONE lease request from its first try to its
+##   grant, because the hook at each accept hands its queued holders to
+##   the next. Without the handoff (the code before it, and the mutation
+##   that switches it off) the waiting ones are requested again at every
+##   accept: up to six lease rows each, and waits of 26-29 s instead of
+##   6-10 s (home-pc, 2026-11-29).
+##
 ## THE STAND-IN REMOTE MACHINE, JUSTIFIED. No second machine is available
 ## to a test, so the remote builder is `ssh-ng://localhost`, which Nix runs
 ## without ssh (`fakeSSH`, `src/libstore/ssh.cc`; Nix's own
@@ -99,12 +109,17 @@
 ## the first leases and the later builds would never start.
 
 when defined(linux) or defined(macosx):
-  import std/[json, os, osproc, posix, streams, strtabs, strutils, times,
-    unittest]
+  import std/[json, os, osproc, posix, streams, strtabs, strutils, tables,
+    times, unittest]
 
   import daemon_binary
+  import fake_remote_builder
   import private_daemon_fixture
   import process_listing
+
+  # The steady-remote case's remote builder (see the header): this binary,
+  # when the hook runs it as `$NIX_BIN_DIR/nix __build-remote`.
+  runFakeRemoteBuilderIfAsked()
 
   const
     BudgetCpus = 4
@@ -181,7 +196,8 @@ builtins.genList (i: builtins.derivation {
     ## Where the builder finds `sleep` and `cat`.
     parentDir(tool("sleep"))
 
-  proc writeNixConf(root: string; hook: bool; remote = false) =
+  proc writeNixConf(root: string; hook: bool; remote = false;
+                    builders = "") =
     createDir(root / "conf")
     writeFile(root / "conf" / "nix.conf",
       "build-users-group =\n" &
@@ -192,7 +208,9 @@ builtins.genList (i: builtins.derivation {
       "build-poll-interval = 1\n" &
       "build-hook = " & (if hook: cliPath() & " nix-build-hook" else: "") &
       "\n" &
-      (if remote: "builders = @" & root / "machines" & "\n" else: ""))
+      (if remote: "builders = @" & root / "machines" & "\n"
+       elif builders.len > 0: "builders = " & builders & "\n"
+       else: ""))
 
   proc writeRemoteBuilder(root: string) =
     ## THE STAND-IN REMOTE MACHINE (see the header): `ssh-ng://localhost`,
@@ -226,7 +244,9 @@ builtins.genList (i: builtins.derivation {
       " - 2 1 - -\n")
 
   proc startNix(fixture: var NixFixture; root: string; rqSocket: string;
-                hook = true; remote = false) =
+                hook = true; remote = false; budgetCpus = BudgetCpus;
+                daemonEnv: openArray[(string, string)] = [];
+                builders = "") =
     ## A private runquotad (unless `rqSocket` is given: then the hook points
     ## at it whether or not anything listens) and a private nix-daemon whose
     ## build hook is the shipped CLI. Fills `fixture` as it goes, so a caller
@@ -238,7 +258,7 @@ builtins.genList (i: builtins.derivation {
       let env = privateEnv(fixture.rqSocket)
       fixture.rqDaemon = startProcess(daemonPath(), env = env,
         args = daemonArgs(root, fixture.rqSocket,
-          ["--cpu-milli", $(BudgetCpus * 1000),
+          ["--cpu-milli", $(budgetCpus * 1000),
            "--memory-bytes", $(64'u64 * 1024 * 1024 * 1024)]),
         options = {poStdErrToStdOut})
       fixture.rqStarted = true
@@ -246,7 +266,7 @@ builtins.genList (i: builtins.derivation {
         startupContext(fixture.rqDaemon, "the private runquotad did not bind")
     else:
       fixture.rqSocket = rqSocket
-    writeNixConf(root, hook, remote)
+    writeNixConf(root, hook, remote, builders)
     if remote: writeRemoteBuilder(root)
     fixture.nixSocket = root / "nix.sock"
     let store = root / "store"
@@ -263,6 +283,7 @@ builtins.genList (i: builtins.derivation {
     # The daemon's OWN environment names a group. The leases must not land
     # in it: they belong to the requesters.
     env["RUNQUOTA_SESSION"] = "nix-daemon-env"
+    for (key, value) in daemonEnv: env[key] = value
     fixture.nixDaemon = startProcess(tool("nix-daemon"), env = env,
       args = ["--store", "local?store=" & store & "&state=" & root / "state" &
         "&log=" & root / "log"], options = {poStdErrToStdOut})
@@ -604,3 +625,90 @@ builtins.genList (i: builtins.derivation {
         sleep(250)
       check heldAfter == 0
       check noHoldersLeft(fixture.rqSocket)
+
+    test "steady_remote_accepts_do_not_requeue_local_derivations":
+      # A connection's local derivations wait in a contended queue (a
+      # budget of one build) while its foreign ones are accepted by a
+      # remote builder one after another (one slot, each held 3 s), so the
+      # worker starts a new hook at every accept. Each queued local
+      # derivation must keep ONE lease request from first try to grant:
+      # the hook at each accept hands its queued holders to the next
+      # (Build-Engine § Nix daemon builds under leases, "Holders across a
+      # remote build's `# accept`"). Without the handoff each accept ends
+      # them and the next hook requests again: a new lease row, a new
+      # starvation clock, the back of the group's queue.
+      #
+      # THE REMOTE BUILDER IS A FAKE, JUSTIFIED: this binary, run by the
+      # hook as `$NIX_BIN_DIR/nix __build-remote` (`tests/support/
+      # fake_remote_builder.nim`, action `slot-accept`). The case needs a
+      # STEADY stream of accepts over many seconds, one at a time, on both
+      # platforms; the ssh-ng stand-in cannot build on darwin at all and
+      # its builds are too short to overlap the next hook. The fake takes a
+      # one-slot lock as `build-remote` takes a machine's slot, postpones
+      # while it is held, accepts, holds the build 3 s and fails it (the
+      # foreign derivations fail; `--keep-going` builds the rest). Everything
+      # the case measures -- the hooks, their holders, the worker and
+      # runquotad -- is real.
+      let root = scratchDir("rqnix")
+      var fixture: NixFixture
+      defer:
+        fixture.stopNix()
+        removeScratch(root)
+      createDir(root / "bin")
+      createSymlink(getAppFilename(), root / "bin" / "nix")
+      fixture.startNix(root, "", budgetCpus = Cores,
+        builders = "ssh-ng://rq-fake " & RemoteSystem,
+        daemonEnv = [("NIX_BIN_DIR", root / "bin"),
+          (FakeAllVar, "slot-accept"), (FakeSlotVar, root / "slot"),
+          ("RQTEST_FAKE_HOLD_MILLIS", "3000"),
+          (FakeLogVar, root / "remote.log"), ("TMPDIR", root)])
+      var env = newStringTable(modeCaseSensitive)
+      for key, value in fixture.clientEnv: env[key] = value
+      env["RUNQUOTA_SESSION"] = "nixs-s"
+      let build = startProcess(tool("nix-build"), workingDir = root,
+        env = env,
+        args = ["--store", fixture.storeUri, root / "mixed.nix",
+          "--argstr", "tag", "s", "--argstr", "count", $Derivations,
+          "--argstr", "remoteCount", "6",
+          "--argstr", "ledger", root / "ledger",
+          "--argstr", "flock", tool("flock"),
+          "--argstr", "script", root / "worker.sh",
+          "--argstr", "toolPath", toolDir(),
+          "--argstr", "seconds", "2", "--no-out-link", "--keep-going",
+          "-v"],
+        options = {poStdErrToStdOut})
+      fixture.clients.add(build)
+      # Every lease row of each local derivation, sampled every 100 ms.
+      var rows: Table[string, seq[int]]
+      var firstSeen, grantedAt: Table[string, float]
+      while build.running:
+        let (code, text) = cli(fixture.rqEnv, ["leases", "--json"])
+        if code == 0:
+          for lease in parseJson(text)["leases"]:
+            let label = lease["label"].getStr()
+            if "-w-s-" notin label: continue
+            let id = lease["id"].getInt()
+            if id notin rows.mgetOrPut(label, @[]): rows[label].add(id)
+            if label notin firstSeen: firstSeen[label] = epochTime()
+            if lease["state"].getStr() != "queued" and
+                label notin grantedAt:
+              grantedAt[label] = epochTime()
+        sleep(100)
+      let (_, output) = build.finish(30)
+      var accepts = 0
+      if fileExists(root / "remote.log"):
+        for line in lines(root / "remote.log"):
+          if line.startsWith("holding "): inc accepts
+      echo "remote accepts: ", accepts
+      check accepts >= 3
+      let ledger = readLedger(root)
+      check ledger.starts == Derivations * Cores
+      if ledger.starts != Derivations * Cores: echo output
+      check rows.len == Derivations
+      for label, ids in rows:
+        echo label, ": lease rows ", ids, " waited ",
+          formatFloat(grantedAt.getOrDefault(label, epochTime()) -
+            firstSeen[label], ffDecimal, 1), " s"
+        check ids.len == 1
+      check noHoldersLeft(fixture.rqSocket)
+
