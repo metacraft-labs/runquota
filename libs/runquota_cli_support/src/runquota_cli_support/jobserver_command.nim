@@ -1571,8 +1571,25 @@ proc runJobserverVerb(args: seq[string];
     # this process, which becomes its orphans' reaper for that; on macOS
     # also wherever launchd adopted it, recognised by the FIFO path in its
     # environment (`markLeftovers`).
-    let leader = leadsItsGroup()
-    let terminal = if leader: openControllingTerminal() else: cint(-1)
+    #
+    # A BRIDGE ALREADY ORPHANED DOES NO JOB CONTROL. When its own group is
+    # orphaned as it starts (a script made it a job and has exited, or it
+    # leads a session of its own), nothing could continue a stop of that
+    # group, and the kernel refuses its members the terminal (EIO) rather
+    # than stopping them. A command in a group of its own would instead be
+    # stopped, since the bridge, its parent, sits outside that group in the
+    # same session. So the command stays in the bridge's group, where the
+    # kernel treats it exactly as it would alone.
+    let leads = leadsItsGroup()
+    let sessionTerminal = if leads: openControllingTerminal() else: cint(-1)
+    let orphanedAtStart = sessionTerminal >= 0 and ownGroupOrphaned()
+    let leader = leads and not orphanedAtStart
+    if orphanedAtStart:
+      discard posix.close(sessionTerminal)
+      if options.verbose:
+        say("runquota jobserver: this job's process group is orphaned; " &
+          "the command runs in it, with no job control")
+    let terminal = if leader: sessionTerminal else: cint(-1)
     defer:
       if terminal >= 0: discard posix.close(terminal)
     if not leader:
