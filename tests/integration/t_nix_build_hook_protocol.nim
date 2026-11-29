@@ -364,7 +364,8 @@ when defined(linux) or defined(macosx):
     discard sendmsg(SocketHandle(fd), addr message, 0)
 
   if paramCount() >= 2 and paramStr(1) in ["handoff-connect",
-      "handoff-squat-full", "handoff-probe", "handoff-serve-bad"]:
+      "handoff-squat-full", "handoff-probe", "handoff-serve-bad",
+      "handoff-hold", "handoff-connect-close"]:
     # Nothing of the test's: its pipes (the shell's output, a hook's
     # input) must not stay open in a process the test does not wait for.
     closeInheritedFds()
@@ -379,6 +380,30 @@ when defined(linux) or defined(macosx):
       var buffer = newString(64)
       let got = posix.recv(fd, addr buffer[0], buffer.len, 0)
       echo "received ", got, " bytes"
+      quit(0)
+    of "handoff-hold":
+      # A peer that passes the checks (the test starts it: a child of the
+      # worker) and does not read for 8 s; then it reads what came.
+      let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+      if connect(fd, cast[ptr SockAddr](addr address), length) != 0:
+        quit(2)
+      writeFile(paramStr(2) & ".held", "connected")
+      sleep(8_000)
+      discard fcntl(fd.cint, F_SETFL, fcntl(fd.cint, F_GETFL) or O_NONBLOCK)
+      var buffer = newString(65536)
+      while posix.recv(fd, addr buffer[0], buffer.len, 0) > 0: discard
+      quit(0)
+    of "handoff-connect-close":
+      # Connects and closes at once; then exits, or with a third argument
+      # "linger" stays running (so its parent can still be read).
+      let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+      if connect(fd, cast[ptr SockAddr](addr address), length) != 0:
+        echo "connect failed"
+        quit(2)
+      discard posix.close(fd)
+      echo "closed"
+      if paramCount() >= 3 and paramStr(3) == "linger":
+        while true: sleep(1000)
       quit(0)
     of "handoff-squat-full":
       createDir(parentDir(paramStr(2)))
@@ -2868,5 +2893,144 @@ int main(int argc, char **argv) {
       var after: Stat
       check stat(name.cstring, after) == 0
       check after.st_ino == before.st_ino
+      fixture.dropLock(aFd)
+
+  suite "the holder handoff, review round 7":
+    test "a_peer_that_never_reads_cannot_hold_the_previous_hook":
+      # (The reviewer's case, review of 8bb149e..307414d.) TEST-ONLY KNOB,
+      # JUSTIFIED: `RUNQUOTA_NIX_HOOK_TEST_HANDOFF_SNDBUF` (the daemon's
+      # environment) shrinks the accepting hook's send buffer so eight
+      # records fill it; with the default buffer, records that pass the
+      # record limit cannot fill it from a test. A child of the worker
+      # connects and does not read for 8 s; the remote build ends 3 s
+      # after the accept, and the previous hook still relays it and exits
+      # (its sends give up at the handoff's deadline), the peer still
+      # holding its socket.
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold",
+        holdMillis = 3000) & @[(TestHandoffSndbufEnvVar,
+        (when defined(macosx): "512" else: "1"))],
+        builderLog = fixture.root / "builder.log")
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 8))
+      let (aFd, _) = fixture.queueBehind(
+        ["b", "c", "d", "e", "f2", "g2", "h", "i"])
+      discard fixture.acceptRemote()
+      sleep(300)
+      let name = fixture.testHandoffName()
+      var holder = startProcess(getAppFilename(),
+        args = ["handoff-hold", name], options = {poParentStreams})
+      defer:
+        if holder.running: holder.kill()
+        discard holder.waitForExit(5000)
+        holder.close()
+      for _ in 0 ..< 30:
+        if fileExists(name & ".held"): break
+        sleep(100)
+      check fileExists(name & ".held")
+      let started = getMonoTime()
+      let code = fixture.hook.process.waitForExit(6000)
+      let took = (getMonoTime() - started).inMilliseconds
+      checkpoint("the hook exited " & $code & " after " & $took & " ms")
+      check took < 5000
+      check code == 1   # the fake fails its remote build
+      check holder.running
+      fixture.dropLock(aFd)
+
+    for linger in [false, true]:
+      test "a_peer_that_closed_before_the_accept" &
+          (if linger: "_and_still_runs" else: "_and_exited"):
+        # (After the reviewer's case.) A process of the daemon's user that
+        # is NOT a child of the worker connects and closes while the
+        # previous hook is stopped. Once it has exited it cannot be
+        # identified on either platform: it is taken as the next hook that
+        # gave up, the previous hook's attempt is spent and its queued
+        # holder ended (said in its output), and the real next hook adopts
+        # nothing and asks again. Still running, Linux reads its parent
+        # and refuses it, keeping the listener for the real next hook;
+        # darwin reports no pid once the peer has closed, so the same as
+        # exited.
+        var fixture: Fixture
+        defer: fixture.stop()
+        fixture.startDaemon(cpus = 2)
+        fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold"),
+          builderLog = fixture.root / "builder.log")
+        fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+          cores = 2, maxJobs = 4))
+        let (aFd, ids) = fixture.queueBehind(["b"])
+        discard fixture.acceptRemote()
+        sleep(300)
+        let firstPid = fixture.hook.process.processID
+        # SIGSTOP/SIGCONT to a hook this test started (see round 6).
+        discard kill(Pid(firstPid), SIGSTOP)
+        let outPath = fixture.root / "closer.out"
+        let closer = fixture.startDetached((if linger:
+          @["handoff-connect-close", fixture.testHandoffName(), "linger"]
+          else: @["handoff-connect-close", fixture.testHandoffName()]),
+          outPath)
+        defer:
+          if linger: discard kill(Pid(closer), SIGKILL)
+        for _ in 0 ..< 50:
+          if fileExists(outPath) and "closed" in readFile(outPath): break
+          sleep(100)
+        if not linger:
+          for _ in 0 ..< 50:
+            if not processLive(closer): break
+            sleep(100)
+          check not processLive(closer)
+        discard kill(Pid(firstPid), SIGCONT)
+        sleep(500)
+        var previous = fixture.nextHook()
+        defer: endRun(previous)
+        fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+          cores = 2, maxJobs = 4))
+        let (b, _) = fixture.writeDrv("b")
+        check fixture.ask(b, willing = true) == "postpone"
+        discard previous.readAvailable(500)
+        let refused = linger and defined(linux)
+        if refused:
+          check fixture.transcriptHas("adopted 1 queued holder")
+          check fixture.leaseIds("b") == @[(ids[0], "queued")]
+          check previous.runHas("is not a child of this hook's worker")
+        else:
+          check not fixture.transcriptHas("adopted ")
+          check previous.runHas(
+            (when defined(macosx): "has left before it could be identified"
+             else: "has exited before it could be identified"))
+          var renewed = false
+          for _ in 0 ..< 20:
+            let now = fixture.leaseIds("b")
+            if now.len == 1 and now[0][0] != ids[0]:
+              renewed = true
+              break
+            sleep(100)
+          check renewed
+        fixture.dropLock(aFd)
+
+    test "a_next_hook_whose_operation_names_no_machine_still_adopts":
+      # A trusted client's `--builders ''` for the next build operation:
+      # its hook connects all the same and adopts the previous hook's
+      # queued holder, rather than leaving it queued for the previous
+      # hook's whole remote build.
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold"),
+        builderLog = fixture.root / "builder.log")
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (aFd, ids) = fixture.queueBehind(["b"])
+      discard fixture.acceptRemote()
+      sleep(300)
+      var previous = fixture.nextHook()
+      defer: endRun(previous)
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4, builders = ""))
+      let (b, _) = fixture.writeDrv("b")
+      check fixture.ask(b, willing = true) == "postpone"
+      check fixture.transcriptHas("adopted 1 queued holder")
+      check fixture.leaseIds("b") == @[(ids[0], "queued")]
       fixture.dropLock(aFd)
 

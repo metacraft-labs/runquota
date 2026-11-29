@@ -4014,6 +4014,12 @@ static int rq_ho_is_pipe(int fd) {
       ## TEST-ONLY. In the hook's environment (the daemon's), the number of
       ## holders the previous hook sends before it exits, mid-handoff, so a
       ## test can see the next hook refuse an incomplete one.
+    TestHandoffSndbufEnvVar* = "RUNQUOTA_NIX_HOOK_TEST_HANDOFF_SNDBUF"
+      ## TEST-ONLY. In the hook's environment: the send buffer (SO_SNDBUF,
+      ## bytes) of the accepting hook's handoff connection, so a test can
+      ## fill it with a few records and see the sends give up at their
+      ## deadline. Linux raises 1 to its floor (4608 bytes); darwin refuses
+      ## 1 (EMSGSIZE), so its tests use 512.
     TestHandoffIgnoreOkEnvVar* = "RUNQUOTA_NIX_HOOK_TEST_HANDOFF_IGNORE_OK"
       ## TEST-ONLY. In the hook's environment: the previous hook treats a
       ## handoff as failed even after the next hook's `ok`, so a test can
@@ -4145,19 +4151,32 @@ static int rq_ho_is_pipe(int fd) {
 
   proc checkPeer(state: HookState; fd: cint; gone: var bool): string =
     ## Why the peer on `fd` is not this worker's next hook, or "". `gone`
-    ## is set when the peer cannot be checked only because it has already
-    ## closed its end while its uid is this hook's own: a next hook that
-    ## gave up waiting (darwin then no longer reports its pid). Only the
-    ## daemon's user can connect at all (the directory), so this is never
-    ## a stranger.
+    ## is set (with a reason) for a peer that has LEFT before it could be
+    ## identified: its uid is this hook's own, it has closed its end, and
+    ## either its pid is no longer reported (darwin answers LOCAL_PEERPID,
+    ## LOCAL_PEEREPID and LOCAL_PEERTOKEN with ENOTCONN once the peer has
+    ## closed, measured on m3) or the process with that pid no longer
+    ## exists (Linux keeps the pid; its parent can no longer be read).
+    ## Both platforms decide such a peer the same way: it is taken as the
+    ## worker's next hook that gave up, never refused as a stranger. A
+    ## peer whose process is still there is checked in full, so on Linux
+    ## a stranger that closed but is still running is refused; darwin
+    ## has no such evidence once the peer has closed. Only the daemon's
+    ## user can connect at all (the directory).
     var pid, uid: cint
     gone = false
     let rc = rqHoPeer(fd, pid, uid)
+    let mine = uid >= 0 and int(uid) == int(geteuid())
     if rc != 0:
-      if uid >= 0 and int(uid) == int(geteuid()) and peerHungUp(fd):
+      if mine and pid < 0 and peerHungUp(fd):
         gone = true
+        return "has left before it could be identified"
       return "its credentials cannot be read: " &
         osErrorMsg(OSErrorCode(-rc))
+    if mine and int(pid) != getCurrentProcessId() and
+        kill(Pid(pid), 0) != 0 and errno == ESRCH and peerHungUp(fd):
+      gone = true
+      return "has exited before it could be identified"
     let parent = parentOf(int(pid))
     handoffPeerProblem(int(pid), int(uid), parent,
       (if parent > 0: workerStartOf(parent) else: ""),
@@ -4291,8 +4310,24 @@ static int rq_ho_is_pipe(int fd) {
     let conn = rqHoAccept(listener.fd)
     if conn < 0: return
     defer: discard posix.close(conn)
+    # TEST-ONLY: a small send buffer, so a peer that does not read fills
+    # it after a few records (see `TestHandoffSndbufEnvVar`).
+    let sndbuf = getEnv(TestHandoffSndbufEnvVar)
+    if sndbuf.len > 0:
+      try:
+        var size = cint(parseInt(sndbuf))
+        discard setsockopt(SocketHandle(conn), SOL_SOCKET, SO_SNDBUF,
+          addr size, SockLen(sizeof(size)))
+      except ValueError:
+        discard
     var gone = false
     let problem = state.checkPeer(conn, gone)
+    if gone:
+      # Into the relay's stream, at a line boundary (`relayAccepted`).
+      notes.add(nixLogLine("runquota: the process that connected to the " &
+        "holder handoff socket " & problem & "; taken as this worker's " &
+        "next hook that gave up: this hook's queued holders are ended " &
+        "(their derivations request again)") & "\n")
     if problem.len > 0 and not gone:
       if not state.warnedRefusedPeer:
         state.warnedRefusedPeer = true
@@ -4673,10 +4708,13 @@ static int rq_ho_is_pipe(int fd) {
       # The worker went away before its first `try`: nothing to answer.
       return 0
     # The previous hook of this worker, if it is relaying a remote build,
-    # offers its queued holders now (`adoptHolders`).
+    # offers its queued holders now (`adoptHolders`). Tried whatever this
+    # operation's `builders` says: the previous hook's operation may have
+    # named machines while this one does not (a trusted client's
+    # `--builders ''`). Where no hook listens, the socket file is missing
+    # and the attempt ends at the failed connect, at no cost.
     state.workerStart = workerStartOf(state.workerPid)
-    if state.settings.hasMachines:
-      state.adoptHolders()
+    state.adoptHolders()
     state.testKillDelayMillis = testDelayMillis(TestKillDelayEnvVar)
     # Every build operation says so when a test-only delay applies: a claim
     # delay past `ClaimConfirmMillis` postpones every build, which must not
@@ -4699,6 +4737,10 @@ static int rq_ho_is_pipe(int fd) {
       notices.add("the test-only " & TestHandoffIgnoreOkEnvVar & " is set " &
         "in the build hook's environment: a hook handing its holders on " &
         "treats every handoff as failed")
+    if getEnv(TestHandoffSndbufEnvVar).len > 0:
+      notices.add("the test-only " & TestHandoffSndbufEnvVar & " is set " &
+        "in the build hook's environment: a hook handing its holders on " &
+        "uses that small a send buffer")
     if getEnv(TestHandoffDieAfterEnvVar).len > 0:
       notices.add("the test-only " & TestHandoffDieAfterEnvVar & " is set " &
         "in the build hook's environment: a hook handing its queued " &
