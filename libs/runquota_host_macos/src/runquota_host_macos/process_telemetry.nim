@@ -555,8 +555,14 @@ proc macosGroupHasStoppedMember*(group: int32): bool =
   ## `SSTOP`). Lists the group with `proc_listpgrppids` and reads each
   ## member with `proc_pidinfo` (libproc.h,
   ## https://github.com/apple-oss-distributions/xnu/blob/main/libsyscall/wrappers/libproc/libproc.h).
-  ## A group that cannot be listed answers true: the caller must not act on
-  ## a doubt.
+  ##
+  ## FAILS CLOSED. The caller must not act on a doubt, so every failure
+  ## answers true: a listing that fails (`proc_listpgrppids` answers 0 then,
+  ## not -1, since it divides `proc_listpids`'s byte count, which is 0 on
+  ## failure: libproc.c in the same tree), an empty listing (the caller asks
+  ## about a group that has at least one member, its command), and a listed
+  ## member that cannot be read (it exited between the listing and the
+  ## read, or the read failed; either way its state is unknown).
   when defined(macosx):
     if group <= 0:
       return true
@@ -565,12 +571,14 @@ proc macosGroupHasStoppedMember*(group: int32): bool =
       var pids = newSeq[DarwinPid](capacity)
       let count = procListPgrpPids(group, addr pids[0],
         cint(capacity * sizeof(DarwinPid)))
-      if count < 0:
+      if count <= 0:
         return true
       if int(count) < capacity:
         for index in 0 ..< int(count):
+          if pids[index] <= 0:
+            return true
           var identity: MacosProcessIdentity
-          if pids[index] > 0 and readIdentity(pids[index], identity) and
+          if not readIdentity(pids[index], identity) or
               identity.status == SSTOP:
             return true
         return false
