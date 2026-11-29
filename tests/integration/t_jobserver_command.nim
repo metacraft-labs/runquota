@@ -28,7 +28,9 @@
 ## THE TEST BINARY AS A HELPER. With `RQJS_HELPER=setsid-sleep` in its
 ## environment this binary starts a session of its own (`setsid`) and sleeps:
 ## a daemon a command leaves behind, made without a `setsid(1)` tool, which
-## macOS does not ship. Only commands under test get that variable.
+## macOS does not ship. With `RQJS_HELPER=tty-reader` it reads the terminal
+## as a process that never reaps its children does. Only commands under test
+## get that variable.
 ##
 ## ISOLATION. Every daemon is started on its own socket inside a fresh 0700
 ## directory with `RUNQUOTA_ENDPOINT_SCOPE=private`, every CLI call gets that
@@ -54,6 +56,30 @@ when defined(posix):
   if getEnv(HelperVar) == "setsid-sleep":
     discard setsid()
     sleep(300_000)
+    quit(0)
+  if getEnv(HelperVar) == "tty-reader":
+    # A reader that never reaps a child (unlike a shell, whose `wait`
+    # reaps every child), so a zombie its exec'ing parent left stays in
+    # its process group: after `RQJS_DELAY_MS`, twenty reads of the
+    # terminal, each failure named.
+    try:
+      sleep(parseInt(getEnv("RQJS_DELAY_MS", "0")))
+    except ValueError:
+      discard
+    for _ in 1 .. 20:
+      let fd = posix.open("/dev/tty", O_RDONLY)
+      if fd < 0:
+        echo "ERR open ", $strerror(errno)
+        continue
+      var b: char
+      let got = posix.read(fd, addr b, 1)
+      let failure = errno
+      discard posix.close(fd)
+      if got >= 0:
+        echo "READ"
+        break
+      echo "ERR ", $strerror(failure)
+    echo "X-DONE"
     quit(0)
 
   type CliResult = tuple[code: int, output: string]
@@ -1830,6 +1856,8 @@ when defined(posix):
       let got = shell.expect("GOT2=hello", 20)
       check got
       when defined(macosx):
+        # REQUIRED, not tolerated: this is the specified macOS limitation.
+        # A future fix changes the specification and this check together.
         check shell.expect("Stopped", 15)
         shell.send("fg\n")
       let finished = shell.expect("RDONE2", 20)
@@ -1841,7 +1869,7 @@ when defined(posix):
       check daemon.awaitNoLeases()
 
     proc orphanedJob(daemon: Daemon; bridgeDelay, scriptDelay,
-                     readDelay: string):
+                     readDelay: string; reader = ""):
         tuple[output: string, share: float, done: bool, sameGroup: bool] =
       ## A bridge made a job by a `set -m` script, started `bridgeDelay`
       ## seconds after the job; the script exits `scriptDelay` seconds after
@@ -1851,7 +1879,8 @@ when defined(posix):
       ## names the error, so the log shows whether each read was refused
       ## (EIO, what the command alone gets in an orphaned group) or
       ## interrupted by a stop (EINTR) and tried again. Also answers whether
-      ## the command ran in the bridge's own process group.
+      ## the command ran in the bridge's own process group. A `reader`
+      ## given replaces the `dd` loop (it must end by printing X-DONE).
       let outLog = daemon.root / "out.log"
       let bridgePidFile = daemon.root / "bridge.pid"
       let commandPidFile = daemon.root / "command.pid"
@@ -1860,10 +1889,11 @@ when defined(posix):
       let bridge = "exec " & quoteShell(cliPath()) & " jobserver -- sh -c " &
         quoteShell("ps -o pgid= -p $$ > " & quoteShell(commandGroupFile) &
           "; echo $$ > " & quoteShell(commandPidFile) & "; sleep " &
-          readDelay & "; n=0; " &
-          "until dd if=/dev/tty of=/dev/null bs=1 count=1; do " &
-          "n=$((n+1)); [ $n -lt 20 ] || break; done; echo TRIES=$n; " &
-          "echo X-DONE") & " >" & quoteShell(outLog) & " 2>&1"
+          readDelay & "; " &
+          (if reader.len > 0: reader else: "n=0; " &
+            "until dd if=/dev/tty of=/dev/null bs=1 count=1; do " &
+            "n=$((n+1)); [ $n -lt 20 ] || break; done; echo TRIES=$n; " &
+            "echo X-DONE")) & " >" & quoteShell(outLog) & " 2>&1"
       # `( ...; exec bridge ) &` is a job of its own whose leader becomes
       # the bridge, so the bridge leads its group.
       writeFile(inner, "set -m\n(sleep " & bridgeDelay & "; " & bridge &
@@ -1900,6 +1930,9 @@ when defined(posix):
       let run = daemon.orphanedJob("0.5", "0", "0")
       checkpoint run.output & "\nCPU share " & $run.share
       check run.done
+      # On Linux this check alone tells the fixed bridge from one that gives
+      # the command a group of its own: there the stopped read is restarted
+      # once the bridge joins, so the output is EIO either way. Keep it.
       check run.sameGroup
       check run.share < 0.5
       check "Input/output error" in run.output
@@ -1916,6 +1949,26 @@ when defined(posix):
       checkpoint run.output & "\nCPU share " & $run.share
       check run.done
       check run.share < 0.5
+      check "Input/output error" in run.output
+      check "Interrupted" notin run.output
+      check daemon.awaitNoLeases()
+
+    test "orphaned_later_bridge_ends_despite_a_zombie: a zombie the " &
+        "command never reaps does not keep the bridge from joining":
+      # macOS joins only while no member of the command's group is stopped,
+      # and the kernel answers nothing about a zombie's details: a zombie
+      # must count as not stopped, or the join never happens and every read
+      # is stopped and interrupted instead of refused.
+      var daemon = startDaemon("rqjsoz", 4000)
+      defer: daemon.stop()
+      defer: daemon.endLeaseGroups()
+      # The zombie exists from the start, before the script exits and
+      # orphans the bridge's group; the reader waits 1.5 s, past the join.
+      let run = daemon.orphanedJob("0", "0.5", "0",
+        reader = "(exit 0) & RQJS_HELPER=tty-reader RQJS_DELAY_MS=1500 " &
+          "exec " & quoteShell(getAppFilename()))
+      checkpoint run.output & "\nCPU share " & $run.share
+      check run.done
       check "Input/output error" in run.output
       check "Interrupted" notin run.output
       check daemon.awaitNoLeases()
@@ -2130,6 +2183,9 @@ when defined(posix):
         "shared-group command and a nested bridge's command leave is ended":
       # The bridge's FIFO, and so the path in RUNQUOTA_JOBSERVER_TREE, lies
       # under TMPDIR; a ':' in it must not split the path in that list.
+      # Only macOS reads the list; on Linux the bridge finds its leftovers
+      # as their subreaper, so this test passes there whatever the list
+      # holds, and the encoding is checked by the unit test of `treeItem`.
       var daemon = startDaemon("rqjscl", 4000)
       defer: daemon.stop()
       let tmp = daemon.root / "t:mp"
@@ -2161,6 +2217,54 @@ when defined(posix):
       check stubbornGone
       if not stubbornGone:
         discard kill(Pid(stubborn), SIGKILL)
+
+    test "session_leader_bridge_has_no_job_control: a bridge leading its " &
+        "own session on a terminal runs its command in its own group, ^C " &
+        "ends it by SIGINT, and a background job left in the session is " &
+        "ended at exit":
+      # A session leader's group is orphaned by definition (its parent is
+      # outside the session), so the bridge does no job control there, as
+      # under `ssh -t host runquota jobserver -- ...` or a terminal emulator
+      # running it directly.
+      var daemon = startDaemon("rqjssl", 4000)
+      defer: daemon.stop()
+      let pgidFile = daemon.root / "command.pgid"
+      var bridge = spawnSession(@[cliPath(), "jobserver", "--", "sh", "-c",
+        "ps -o pgid= -p $$ > " & quoteShell(pgidFile) & "; sleep 30"],
+        daemon.terminalEnv(), terminal = true)
+      defer: bridge.finish()
+      let commandGroup = pidFromFile(pgidFile, 30)
+      prerequisite commandGroup > 0, "the command never started"
+      check commandGroup == bridge.pid
+      bridge.send("\x03")
+      check bridge.awaitExit(15)
+      checkpoint bridge.output
+      check WIFSIGNALED(bridge.status) and WTERMSIG(bridge.status) == SIGINT
+      check daemon.awaitNoLeases()
+
+      # An interactive shell in it: its background job takes a group of its
+      # own but stays in the session, and is ended when the bridge's command
+      # exits (the bridge ends what its command left by pid, sparing only
+      # another session).
+      let jobFile = daemon.root / "job.pid"
+      var second = spawnSession(@[cliPath(), "jobserver", "--", "bash",
+        "--norc", "--noprofile", "-i"], daemon.terminalEnv(),
+        terminal = true)
+      defer: second.finish()
+      check second.expect("rqjs$ ", 30)
+      second.send("sleep 300 & echo $! > " & quoteShell(jobFile) & "\n")
+      let job = pidFromFile(jobFile, 15)
+      prerequisite job > 0, "the background job never started"
+      check getpgid(Pid(job)) != second.pid
+      check getsid(Pid(job)) == second.pid
+      second.send("exit\n")
+      check second.awaitExit(15)
+      let gone = goneWithin(job, 5)
+      checkpoint second.output
+      check gone
+      if not gone:
+        # Only under a defect: the job THIS test's shell started.
+        discard kill(Pid(job), SIGKILL)
 
 else:
   echo "t_jobserver_command: POSIX only"
