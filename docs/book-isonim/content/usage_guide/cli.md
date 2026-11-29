@@ -389,8 +389,9 @@ the cgroup root and its `Delegate=` and `OOMPolicy=`, read with `systemctl
 show`. systemd applies a unit's `OOMPolicy=` to an out-of-memory kill
 anywhere below it, so a unit without `Delegate=yes`, or with `OOMPolicy=stop`
 or `kill`, could be stopped whole because one task passed its memory cap;
-`runquota status` then adds a `memory_cap_unsafe:` line saying why. Keep the
-memory cap and placement off on such a host until the unit is repaired.
+`runquota status` then adds a `memory_cap_unsafe:` line saying why. On such
+a host set `memoryCap = "off"` (the cap is on by default on Linux) or keep
+placement off until the unit is repaired.
 
 The record is the client's: it describes the host and user of the `runquota`
 process that prints it, because the cgroups are the launcher's, not the
@@ -459,20 +460,23 @@ that exceeds its cap is reported, never learned: the launcher prints what the
 cap was, the peak, and both ways to say the growth is expected. A run that
 exceeds a cap computed from the free budget is told it is not a regression.
 
-The cap is **off by default**. A host turns it on in its host file:
+The cap is **on by default (`kill`) on Linux and macOS**, and **off by
+default on Windows**. On Linux it also needs [placement](#priority-below-admission),
+because the cap is a cgroup. A host chooses the mode in its host file:
 
 ```toml
 [enforcement]
-memoryCap = "kill"       # or "advisory": measure and report, kill nothing
+memoryCap = "kill"       # "advisory": measure and report, kill nothing; "off": no cap
 memoryCapFactor = 2      # at least 1.5
 ```
 
-(`runquota config set enforcement.memoryCap kill`,
+(`runquota config set enforcement.memoryCap off`,
 `runquota config set enforcement.memoryCapFactor 2.5`). For one run,
 `RUNQUOTA_MEMORY_CAP` overrides it ([environment variables](/reference/environment_variables)):
 `off` lifts the cap (the tree is still measured, so a successful run records
-its new peak), a size such as `8G` is that run's cap, and `advisory` or
-`kill` sets the mode.
+its new peak), `none` runs without the cap at all (nothing is measured, as
+with `memoryCap = "off"`), a size such as `8G` is that run's cap, and
+`advisory` or `kill` sets the mode.
 
 **How each platform enforces it.** On **Linux** the tree gets a cgroup of its
 own (with [placement](#priority-below-admission) on) whose `memory.max` is the

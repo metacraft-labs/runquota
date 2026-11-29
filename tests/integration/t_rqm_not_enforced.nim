@@ -8,8 +8,9 @@
 ## `acquire -- CMD` and `jobserver` print `memory cap not enforced: <why>` on
 ## stderr as the command starts, as an unenforceable `--cap` does, and the
 ## command still runs. `RUNQUOTA_MEMORY_CAP=1G` makes a cap apply with no
-## host file; with the variable unset and the host file's cap off, nothing
-## applies and nothing is said.
+## host file; with `RUNQUOTA_MEMORY_CAP=none` nothing applies and nothing is
+## said. With the variable unset and no host file, the platform default
+## (kill on Linux and macOS) applies, and Linux says it is not enforced.
 ##
 ## Falsifying mutation: `memoryCapNotEnforced` answering "" -- every launcher
 ## then runs the uncapped tree with nothing said.
@@ -17,9 +18,10 @@
 ## No mocks: the built `runquotad` and `runquota`, real commands.
 
 when defined(posix):
-  import std/[strtabs, strutils, unittest]
+  import std/[os, strtabs, strutils, unittest]
 
   import rqm_daemon
+  import runquota_daemon/host_config
 
   proc withCap(daemon: RqmDaemon; value: string): StringTableRef =
     result = privateEnv(daemon.socket)
@@ -50,7 +52,22 @@ when defined(posix):
         else:
           check "runquota " & verb & ": memory cap not enforced: " in
             capped.output
-        let uncapped = cli(daemon.withCap(""), args)
+        # The cap ruled out for the run: nothing to enforce, nothing said.
+        let uncapped = cli(daemon.withCap("none"), args)
         checkpoint(uncapped.output)
         check uncapped.code == 0
         check "memory cap not" notin uncapped.output
+        # The variable unset and no host file: the platform default, kill
+        # on Linux and macOS. Linux has no root here, so it says so; macOS
+        # needs none. Only where the host file leaves the mode to the
+        # default. Mutation: reading an absent key as off -> Linux says
+        # nothing.
+        if not fileExists(hostConfigPath):
+          let silent = cli(daemon.withCap(""), args)
+          checkpoint(silent.output)
+          check silent.code == 0
+          when defined(macosx):
+            check "memory cap not" notin silent.output
+          elif defined(linux):
+            check "runquota " & verb & ": memory cap not enforced: " in
+              silent.output

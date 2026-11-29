@@ -113,8 +113,8 @@ proc linuxMemoryCapEntry(placementOn: bool; placementReason: string;
   case mode
   of mcmOff:
     entry(emMemoryCap, elAdmissionOnly, MemoryCapAdmissionHow,
-      joinGap(trap, "memory cap off (the host file does not set [enforcement] " &
-        "memoryCap; the memory controller is available)"))
+      joinGap(trap, "memory cap off ([enforcement] memoryCap is off for " &
+        "this launcher; the memory controller is available)"))
   of mcmAdvisory:
     entry(emMemoryCap, elDegraded, LinuxMemoryAdvisoryHow,
       joinGap(trap, "advisory mode: a tree past its cap is reported, not " &
@@ -190,7 +190,7 @@ proc macosMemoryCapEntry(mode: MemoryCapMode): EnforcementEntry =
   case mode
   of mcmOff:
     entry(emMemoryCap, elNone, "admission (memory reservation)",
-      "off by default (the host file does not set [enforcement] memoryCap)")
+      "off ([enforcement] memoryCap is off for this launcher)")
   of mcmAdvisory:
     entry(emMemoryCap, elNone,
       "footprint read every 100 ms by the launcher, reported, never killed",
@@ -250,7 +250,8 @@ proc windowsMemoryCapEntry(mode: MemoryCapMode): EnforcementEntry =
   case mode
   of mcmOff:
     entry(emMemoryCap, elAdmissionOnly, "admission (memory reservation)",
-      "off by default (the host file does not set [enforcement] memoryCap)")
+      "off ([enforcement] memoryCap is off for this launcher; off by " &
+        "default on Windows)")
   of mcmAdvisory:
     entry(emMemoryCap, elNone,
       "the Job Object's peak commit, reported, never killed",

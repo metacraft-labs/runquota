@@ -342,12 +342,24 @@ proc launcherQosOn*(): bool =
   else:
     false
 
+var hostFileProblemSaid = false
+  ## Whether this process has said that the host file could not be read
+  ## for the memory cap's mode (`launcherMemoryCapMode`).
+
 proc launcherMemoryCapMode*(): MemoryCapMode =
   ## The host file's `[enforcement] memoryCap` for RunQuota's CLI launchers
-  ## (`mcmOff` when absent). A host file that cannot be read or parsed leaves
-  ## the cap off: a launcher never fails over a setting it only consults.
+  ## (`defaultMemoryCapMode` when absent: `kill` on Linux and macOS, `off`
+  ## on Windows). A host file that cannot be read or parsed gives the same
+  ## default: a launcher never fails over a setting it only consults.
   var problem = ""
-  enforcementMemoryCapMode(problem)
+  result = enforcementMemoryCapMode(problem)
+  if problem.len > 0 and not hostFileProblemSaid:
+    # The fallback is the platform default, which is kill on Linux and
+    # macOS: a file that meant `off` and cannot be read must not change
+    # what a launch does without a word. Said once per process.
+    hostFileProblemSaid = true
+    stderr.writeLine("runquota: warning: cannot read " & hostConfigPath &
+      " (" & problem & "); the memory cap is at its default, " & $result)
 
 proc memoryCapEnvRefusal*(): string =
   ## Why this process's `RUNQUOTA_MEMORY_CAP` is not a value a launcher

@@ -27,7 +27,8 @@ const
     ## smaller declaration is a typo, not an expectation.
   MemoryCapEnvVar* = "RUNQUOTA_MEMORY_CAP"
     ## The launcher's per-run override: `off` lifts the cap for this run,
-    ## a size is this run's cap, `advisory` / `kill` set the mode.
+    ## `none` turns the mode off for it (nothing measured), a size is this
+    ## run's cap, `advisory` / `kill` set the mode.
   MemoryCapStageEnvVar* = "RUNQUOTA_MEMORY_CAP_STAGE"
     ## Overhead gate only: how much of the Linux mechanism a launch applies,
     ## so each stage can be measured separately.
@@ -117,3 +118,27 @@ proc breached*(cap: FinishMemoryCap): bool =
   ## Whether the block reports any breach short of a kill. A kill is the
   ## finish's own conclusion (`lfCapExceeded`), not a flag.
   cap.present and (cap.capReached or cap.exceededAdvisory)
+
+const CurrentMemoryCapOs* =
+  # This build's OS, spelled as `defaultMemoryCapMode` takes it.
+  when defined(linux): "linux"
+  elif defined(macosx): "macos"
+  elif defined(windows): "windows"
+  else: hostOS
+
+func defaultMemoryCapMode*(os = CurrentMemoryCapOs): MemoryCapMode =
+  ## The mode a launcher applies when the host file does not set
+  ## `[enforcement] memoryCap`: `kill` on Linux and macOS, `off` on Windows
+  ## and on every other OS.
+  ##
+  ## WHY ON. On Linux and macOS no overhead gate run has measured a cost the
+  ## operator's rule lets stand: macOS passed, and Linux's runs are
+  ## inconclusive, with intervals that include zero, on a shared host. The
+  ## gate stays open there, and a conclusive cost from a clean run turns
+  ## this default off again. Windows stays off until its own gate run
+  ## settles. On Linux the cap is a cgroup leaf, so it applies only where
+  ## placement has a usable root; elsewhere the launch reports it not
+  ## enforced and goes on.
+  case os
+  of "linux", "macos": mcmKill
+  else: mcmOff

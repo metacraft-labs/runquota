@@ -256,8 +256,8 @@ type
       ## `[enforcement] memoryCap`, `"off"`, `"advisory"` or `"kill"`: what
       ## RunQuota's launchers on this host do with each grant's memory cap
       ## (every OS). Read by the LAUNCHING CLIENT, which enforces the cap; the
-      ## daemon only validates it. Off when absent, until the overhead gate
-      ## lets it on.
+      ## daemon only validates it. Absent, the launcher applies
+      ## `defaultMemoryCapMode`: kill on Linux and macOS, off on Windows.
     memoryCapFactorMilli*: Option[uint32]
       ## `[enforcement] memoryCapFactor`, a number of at least 1.5, kept in
       ## thousandths: the factor `runquotad` multiplies a command's largest
@@ -946,16 +946,18 @@ proc enforcementQosOn*(problem: var string;
 proc enforcementMemoryCapMode*(problem: var string;
                                path = hostConfigPath): MemoryCapMode =
   ## `[enforcement] memoryCap` of the host file, for a LAUNCHING CLIENT
-  ## (RunQuota's CLI launchers, Reprobuild): `mcmOff` unless the file turns
-  ## the cap on. A file that cannot be read or parsed answers `mcmOff` with
-  ## `problem` set: a launcher never fails over a setting it only consults.
-  ## Mirrors `enforcementCgroupsOn`.
+  ## (RunQuota's CLI launchers, Reprobuild): the file's mode, or this OS's
+  ## default (`defaultMemoryCapMode`: `kill` on Linux and macOS, `off` on
+  ## Windows) when the file does not set it. A file that cannot be read or
+  ## parsed answers the same default with `problem` set, as if it were
+  ## absent: a launcher never fails over a setting it only consults, and a
+  ## host file that does not parse also stops the daemon, which says why.
   problem = ""
   try:
-    readHostConfig(path).enforcementMemoryCap.get(mcmOff)
+    readHostConfig(path).enforcementMemoryCap.get(defaultMemoryCapMode())
   except CatchableError as failure:
     problem = failure.msg
-    mcmOff
+    defaultMemoryCapMode()
 
 proc defaultMemoryBudgetBytes*(physicalBytes: uint64): uint64 =
   ## `DefaultMemoryBudgetPercent` of `physicalBytes`, or

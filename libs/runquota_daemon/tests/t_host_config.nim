@@ -265,3 +265,55 @@ suite "host config: editing":
     for _ in walkDir(dir):
       inc entries
     check entries == 1
+
+suite "host config: the memory cap's default":
+  # The operator's 2026-11-29 decision: the per-task memory cap is on (kill)
+  # by default on Linux and macOS, and stays off on Windows until its own
+  # overhead gate is settled. A launcher reads the mode from the host file,
+  # so these pin what it reads when the file is silent, and that the file
+  # can still turn the cap off.
+  test "kill on Linux and macOS, off on Windows and on any other OS":
+    check defaultMemoryCapMode("linux") == mcmKill
+    check defaultMemoryCapMode("macos") == mcmKill
+    check defaultMemoryCapMode("windows") == mcmOff
+    check defaultMemoryCapMode("freebsd") == mcmOff
+
+  test "a missing host file gives this OS's default":
+    let dir = getTempDir() / ("runquota-t-host-config-cap-missing-" & $getCurrentProcessId())
+    removeDir(dir)
+    var problem = "stale"
+    check enforcementMemoryCapMode(problem, dir / "runquotad.toml") ==
+      defaultMemoryCapMode()
+    check problem == ""
+    when defined(linux) or defined(macosx):
+      check enforcementMemoryCapMode(problem, dir / "runquotad.toml") ==
+        mcmKill
+
+  test "a file without the key gives the default; the key overrides it":
+    let dir = getTempDir() / ("runquota-t-host-config-cap-key-" & $getCurrentProcessId())
+    removeDir(dir)
+    createDir(dir)
+    defer: removeDir(dir)
+    let path = dir / "runquotad.toml"
+    writeFile(path, "[enforcement]\nmemoryCapFactor = 2\n")
+    var problem = "stale"
+    check enforcementMemoryCapMode(problem, path) ==
+      defaultMemoryCapMode()
+    check problem == ""
+    for (value, mode) in [("off", mcmOff), ("advisory", mcmAdvisory),
+                          ("kill", mcmKill)]:
+      writeFile(path, "[enforcement]\nmemoryCap = \"" & value & "\"\n")
+      check enforcementMemoryCapMode(problem, path) == mode
+      check problem == ""
+
+  test "a file that does not parse gives the default, with the reason":
+    let dir = getTempDir() / ("runquota-t-host-config-cap-bad-" & $getCurrentProcessId())
+    removeDir(dir)
+    createDir(dir)
+    defer: removeDir(dir)
+    let path = dir / "runquotad.toml"
+    writeFile(path, "[enforcement]\nmemoryCap = \"sometimes\"\n")
+    var problem = ""
+    check enforcementMemoryCapMode(problem, path) ==
+      defaultMemoryCapMode()
+    check "memoryCap" in problem

@@ -242,9 +242,10 @@ in
             ])
             ''
               `[enforcement] memoryCap`: what RunQuota's launchers do with each
-              grant's memory cap: nothing (`off`, the daemon's default),
+              grant's memory cap: nothing (`off`, Windows's default),
               measure and report a breach (`advisory`), or kill the tree that
-              passes it (`kill`).
+              passes it (`kill`, the default on Linux and macOS). Unset
+              leaves the platform's default.
             '';
         memoryCapFactor = nullable memoryCapFactor ''
           `[enforcement] memoryCapFactor`: the factor runquotad multiplies a

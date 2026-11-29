@@ -115,6 +115,26 @@ suite "resolveMemoryCap":
       check kill.capBytes == 2'u64 * GiB and kill.action == mcaKill
       check kill.basis == mcbLearned
 
+  test "none turns the cap mode off for this run, whatever the file says":
+    # The cap is on by default on Linux and macOS, so a run that must have
+    # no cap mechanism at all (the overhead gate's bottom arm) says so.
+    # Unlike `off`, nothing is measured. Mutation: `none` lifts like `off`
+    # (measured where the file has the cap on) -> `measure` is true for
+    # kill and advisory.
+    for mode in [mcmOff, mcmAdvisory, mcmKill]:
+      checkpoint($mode)
+      for grant in [learnedGrant, noGrant]:
+        let r = resolveMemoryCap(grant, mode, "none", false)
+        check r.error.len == 0
+        check r.capBytes == 0'u64 and not r.measure and not r.applies
+        check r.basis == mcbNone
+        check r.reason == "memory cap off for this run (" & MemoryCapEnvVar &
+          "=none)"
+        check r.reason.startsWith("memory cap off")
+    check resolveMemoryCap(learnedGrant, mcmKill, " none ", false).reason ==
+      "memory cap off for this run (" & MemoryCapEnvVar & "=none)"
+    check "none" in resolveMemoryCap(learnedGrant, mcmKill, "NONE", false).error
+
   test "anything else is refused, naming the variable":
     for value in ["on", "OFF", "Kill", "0", "-1G", "1.5G", "2GB", "lots", "1K2"]:
       checkpoint(value)
@@ -128,7 +148,7 @@ suite "resolveMemoryCap":
 
   test "a nested launcher applies no cap, whatever the file and the variable":
     for mode in [mcmOff, mcmAdvisory, mcmKill]:
-      for value in ["", "off", "advisory", "kill", "4G"]:
+      for value in ["", "off", "none", "advisory", "kill", "4G"]:
         checkpoint($mode & " " & value)
         let r = resolveMemoryCap(learnedGrant, mode, value, nested = true)
         check r.error.len == 0

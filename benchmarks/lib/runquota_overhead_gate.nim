@@ -31,13 +31,15 @@
 ## it is compared with no cap), with cgroup placement ON IN BOTH ARMS so only the cap
 ## differs. Each arm has a gate-owned cgroup root of its own, because
 ## enabling the memory controller on a root is itself what the first stage
-## costs. The bottom arm is the cap mode off: `RUNQUOTA_MEMORY_CAP` unset,
-## and the host file the launching client reads leaving `[enforcement]
-## memoryCap` off. The other arms set `RUNQUOTA_MEMORY_CAP` to a per-run cap
-## far above the work's need, and `RUNQUOTA_MEMORY_CAP_STAGE`, paired so
-## that each comparison adds exactly one stage (`memoryCapArms`). Not
-## `RUNQUOTA_MEMORY_CAP=off`: that LIFTS the cap but, where the host file
-## turns the cap on, still measures the tree in a leaf of its own. Before the
+## costs. The bottom arm is the cap mode off: `RUNQUOTA_MEMORY_CAP=none`,
+## which turns the mode off for the run whatever the host file the launching
+## client reads says (the cap is on by default on Linux and macOS, so an
+## unset variable would cap the bottom arm too). The other arms set
+## `RUNQUOTA_MEMORY_CAP` to a per-run cap far above the work's need, and
+## `RUNQUOTA_MEMORY_CAP_STAGE`, paired so that each comparison adds exactly
+## one stage (`memoryCapArms`). Not `RUNQUOTA_MEMORY_CAP=off`: that LIFTS
+## the cap but, where the host file turns the cap on, still measures the
+## tree in a leaf of its own. Before the
 ## first round each arm runs one probe through `runquota run` that reports
 ## what its own cgroup carries, and the gate refuses to run unless each arm
 ## is at the level its configuration names (`memoryCapConfigProblem`): an
@@ -69,7 +71,7 @@
 ## job placement, `PROC_THREAD_ATTRIBUTE_JOB_LIST`), not several cgroup
 ## placement steps, so `--switch=memory-cap:STAGE` is refused there and the
 ## plain switch judges the whole mechanism against none, the same shape as
-## Linux's own plain switch. The OFF arm leaves `RUNQUOTA_MEMORY_CAP` unset;
+## Linux's own plain switch. The OFF arm sets `RUNQUOTA_MEMORY_CAP=none`;
 ## the ON arm sets it to the same per-run cap Linux uses, far above the
 ## work's need, so the limit applies and is never reached. Before the first
 ## round each arm runs its own probe (`--win-memcap-probe`, this binary's
@@ -242,8 +244,9 @@ type
   MemoryCapArm* = object
     ## One arm of a memory-cap comparison.
     cap*: string
-      ## `RUNQUOTA_MEMORY_CAP` for the arm's clients; "" leaves it unset
-      ## (the host file's mode decides: the bottom arm).
+      ## `RUNQUOTA_MEMORY_CAP` for the arm's clients (`GateNoMemoryCap` for
+      ## the bottom arm). "" is the same as `GateNoMemoryCap`: every gate
+      ## client runs with the cap off unless its arm names one (`runEnv`).
     stage*: string
       ## `RUNQUOTA_MEMORY_CAP_STAGE`; "" leaves it unset (the whole
       ## mechanism).
@@ -255,6 +258,9 @@ const
     ## The ON arm's per-run cap: far above what one `run-64` action (a shell
     ## loop) needs, so the cap is applied and never reached.
   GateMemoryCapBytes* = 1'u64 shl 30
+  GateNoMemoryCap* = "none"
+    ## The bottom arm's `RUNQUOTA_MEMORY_CAP`: the cap mode off for the run,
+    ## no cap and no measurement, whatever the host file says.
   MemoryCapSwitch* = "memory-cap"
   MemoryFitSwitch* = "memory-fit"
   MemoryFitHostConfig* = "schema = \"runquota.host-config.v1\"\n" &
@@ -301,17 +307,17 @@ proc memoryCapArms*(switch: string; macos = defined(macosx)):
   ## mechanism against none of it:
   ##
   ##   switch                  OFF arm                  ON arm
-  ##   memory-cap              unset                    cap 1G, all stages
-  ##   memory-cap:controller-root unset                 cap 1G, controller-root
-  ##   memory-cap:controller   unset                    cap 1G, controller
+  ##   memory-cap              none                     cap 1G, all stages
+  ##   memory-cap:controller-root none                  cap 1G, controller-root
+  ##   memory-cap:controller   none                     cap 1G, controller
   ##   memory-cap:leaf         cap 1G, controller       cap 1G, leaf
   ##   memory-cap:limits       cap 1G, leaf             cap 1G, limits
   ##   memory-cap:classify     cap 1G, limits           cap 1G, classify
   ##
-  ## "unset" is the cap mode off: no `RUNQUOTA_MEMORY_CAP`, so the host
-  ## file's mode decides, and with its `memoryCap` off (absent) the tree is
-  ## placed exactly as without the feature. A per-run size is a cap in
-  ## kill mode when the host file leaves the cap off. The configuration
+  ## "none" is the cap mode off for the run (`RUNQUOTA_MEMORY_CAP=none`):
+  ## whatever the host file's `memoryCap`, the tree is placed exactly as
+  ## without the feature. A per-run size is a cap in the host file's mode,
+  ## kill when the file turns the cap off or is silent. The configuration
   ## check (`memoryCapConfigProblem`) refuses a host where either arm does
   ## not show its level. ValueError for an unknown stage.
   ##
@@ -320,7 +326,7 @@ proc memoryCapArms*(switch: string; macos = defined(macosx)):
   ## no cap against a 1 GiB cap in kill mode, whose ON arm must show
   ## `mclTracked`. The stages are the Linux cgroup mechanism's and are a
   ## usage error there.
-  let none = MemoryCapArm(cap: "", stage: "", level: mclNone)
+  let none = MemoryCapArm(cap: GateNoMemoryCap, stage: "", level: mclNone)
   if macos:
     if switch == MemoryCapSwitch:
       return [none, MemoryCapArm(cap: GateMemoryCap, stage: "",
@@ -930,7 +936,8 @@ proc reprobuildEnv(root: string; arm: Arm; socket, switches: string;
   ## The engine's environment. Everything it would share with the user's
   ## own builds -- the build daemon, the stores, the action cache, the
   ## RunQuota endpoint -- is redirected into this arm's scratch.
-  ## `memoryCap` is the arm's `RUNQUOTA_MEMORY_CAP` ("" leaves it unset).
+  ## `memoryCap` is the arm's `RUNQUOTA_MEMORY_CAP`; "" is
+  ## `GateNoMemoryCap`, the cap off (see `runEnv`).
   ##
   ## Never inherited: a memory cap or a parent lease from whoever started
   ## the gate. An inherited cap would cap both arms' actions; a parent
@@ -948,8 +955,8 @@ proc reprobuildEnv(root: string; arm: Arm; socket, switches: string;
       result.add(key & "=" & value)
   let dir = root / $arm
   result.add("RUNQUOTA_SOCKET=" & socket)
-  if memoryCap.len > 0:
-    result.add(MemoryCapEnvVar & "=" & memoryCap)
+  result.add(MemoryCapEnvVar & "=" &
+    (if memoryCap.len > 0: memoryCap else: GateNoMemoryCap))
   when not defined(windows):
     result.add("RUNQUOTA_ENDPOINT_SCOPE=private")
   result.add("RUNQUOTA_MEASUREMENT=" & switches)
@@ -1300,8 +1307,12 @@ proc runEnv*(socket, switches, cgroupRoot: string; qos = "";
   result.add("RUNQUOTA_CGROUP_ROOT=" & cgroupRoot)
   if qos.len > 0:
     result.add("RUNQUOTA_QOS=" & qos)
-  if memoryCap.cap.len > 0:
-    result.add(MemoryCapEnvVar & "=" & memoryCap.cap)
+  # THE CAP IS OFF UNLESS THE ARM NAMES ONE. It is on by default on Linux
+  # and macOS, so leaving the variable unset would put it in both arms of
+  # every other switch (`cgroups`, `qos`, `memory-fit`, the baseline) and
+  # mix its cost into theirs, which earlier verdicts did not carry.
+  result.add(MemoryCapEnvVar & "=" &
+    (if memoryCap.cap.len > 0: memoryCap.cap else: GateNoMemoryCap))
   if memoryCap.stage.len > 0:
     result.add(MemoryCapStageEnvVar & "=" & memoryCap.stage)
 
@@ -1398,7 +1409,7 @@ proc run64CaseWindowsMemoryCap(cfg: GateConfig; scratch: string): GateCase =
   ## `--switch=memory-cap` on Windows. No stages: the mechanism has none --
   ## one job-wide hard limit, set or not, not several cgroup-placement
   ## steps -- so this judges the whole mechanism in one comparison. The OFF
-  ## arm leaves `RUNQUOTA_MEMORY_CAP` unset; the ON arm sets it to
+  ## arm sets `RUNQUOTA_MEMORY_CAP=none`; the ON arm sets it to
   ## `GateMemoryCap`, far above what one run-64 action needs, so the cap
   ## applies (`JOB_OBJECT_LIMIT_JOB_MEMORY`) and is never reached -- the
   ## same "applied, never breached" shape the Linux arms use (module

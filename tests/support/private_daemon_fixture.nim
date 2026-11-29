@@ -113,10 +113,16 @@ when defined(posix):
 
   proc privateEnv*(socket: string): StringTableRef =
     ## The environment the per-user launcher gives its daemon and every
-    ## client: the explicit private policy and the socket.
+    ## client: the explicit private policy and the socket. The memory cap is
+    ## off for every client (`RUNQUOTA_MEMORY_CAP=none`): it is on by
+    ## default on Linux and macOS, so without this the host's
+    ## `/etc/runquota/runquotad.toml`, or its absence, would decide where a
+    ## test's trees are placed and what its launchers print. A test about
+    ## the cap sets the variable itself.
     result = cleanEnvironment()
     result["RUNQUOTA_ENDPOINT_SCOPE"] = "private"
     result["RUNQUOTA_SOCKET"] = socket
+    result["RUNQUOTA_MEMORY_CAP"] = "none"
 
   proc daemonArgs*(root, socket: string; extra: openArray[string] = []):
       seq[string] =

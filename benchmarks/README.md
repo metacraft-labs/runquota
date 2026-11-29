@@ -59,7 +59,7 @@ leaf's `cgroup.procs`) and reports it as `case_details.migration_probe`.
 
 `reprobuild-64` takes plain `--switch=memory-cap` on macOS, where Reprobuild
 applies the cap to its own actions: the OFF arm's engine runs with
-`RUNQUOTA_MEMORY_CAP` unset, the ON arm's with `4G`. That is not `run-64`'s
+`RUNQUOTA_MEMORY_CAP=none`, the ON arm's with `4G`. That is not `run-64`'s
 `1G`, because the cap applies to every action of the build, Reprobuild's own
 included, and the interface extraction of the fixture's `repro.nim` peaks at
 about 1 GiB. Every round the gate reads the cap the engine's build header says
@@ -77,17 +77,21 @@ exactly one:
 
 | Switch | OFF arm | ON arm |
 |---|---|---|
-| `memory-cap` | `RUNQUOTA_MEMORY_CAP` unset (cap mode off) | `RUNQUOTA_MEMORY_CAP=1G`, every stage |
-| `memory-cap:controller` | `RUNQUOTA_MEMORY_CAP` unset | `1G`, `RUNQUOTA_MEMORY_CAP_STAGE=controller` (`+memory` on the root and the group) |
+| `memory-cap` | `RUNQUOTA_MEMORY_CAP=none` (cap mode off) | `RUNQUOTA_MEMORY_CAP=1G`, every stage |
+| `memory-cap:controller-root` | `RUNQUOTA_MEMORY_CAP=none` | `1G`, `RUNQUOTA_MEMORY_CAP_STAGE=controller-root` (`+memory` on the root only) |
+| `memory-cap:controller` | `RUNQUOTA_MEMORY_CAP=none` | `1G`, `RUNQUOTA_MEMORY_CAP_STAGE=controller` (`+memory` on the root and the group) |
 | `memory-cap:leaf` | `1G`, `controller` | `1G`, `leaf` (a leaf of its own per tree, no limits) |
 | `memory-cap:limits` | `1G`, `leaf` | `1G`, `limits` (`memory.max`, `memory.swap.max`, `memory.oom.group`, and `clone3`) |
 | `memory-cap:classify` | `1G`, `limits` | `1G`, `classify` (the reads at the end of each tree) |
 
-The bottom arm leaves `RUNQUOTA_MEMORY_CAP` unset, so the host file the
-launching client reads decides, and a gate host leaves `[enforcement]
-memoryCap` off. `RUNQUOTA_MEMORY_CAP=off` would not do: it lifts the cap
-but, where the host file turns the cap on, still measures the tree in a
-leaf of its own.
+The bottom arm sets `RUNQUOTA_MEMORY_CAP=none`: the cap mode off for the
+run, whatever the host file says. The cap is on by default on Linux and
+macOS, so an unset variable would cap the bottom arm too, and every gate
+client of the other switches runs with `none` as well, so the cap's cost is
+never mixed into theirs. `RUNQUOTA_MEMORY_CAP=off` would not do: it lifts
+the cap but, where the mode is on, still measures the tree in a leaf of its
+own. A `reprobuild-64` run needs an engine built against a RunQuota that
+accepts `none`; an older one refuses the build.
 
 Before the rounds each arm runs one probe through `runquota run` that
 prints what its own cgroup carries, and the gate refuses the run (exit 4)

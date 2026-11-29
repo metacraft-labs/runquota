@@ -28,18 +28,16 @@
 ##   real launch then shows a lower level, and the check that must accept
 ##   fails); a check that accepts any level (the vacuous arm is accepted).
 ## * The bottom arm through the REAL `runquota` CLI and a real private
-##   `runquotad`: with `RUNQUOTA_MEMORY_CAP` unset its tree has no memory
-##   cap at all. Mutation: an environment that leaks a cap into the bottom
-##   arm (the probe then shows one).
+##   `runquotad`: with `RUNQUOTA_MEMORY_CAP=none` its tree has no memory
+##   cap at all, whatever the host file says (the cap is on by default on
+##   Linux). Mutation: an environment that leaks a cap into the bottom arm
+##   (the probe then shows one).
 ##
-## THE ONE STAND-IN: `resolveArm`. Turning `RUNQUOTA_MEMORY_CAP` and the
-## host file's mode into a launch's cap is the launching client's resolver,
-## which is not in this tree yet. The test resolves each arm with the
-## client's documented rule (unset: the host mode, off on a gate host;
-## `off`: cap 0, measured only when the host mode is not off; a size: that
-## cap, in kill mode when the host leaves the cap off; `advisory` / `kill`:
-## the mode) and launches through the real `runquota_process` launcher.
-## Once the resolver lands, the real-CLI case below covers every arm.
+## Each arm's `RUNQUOTA_MEMORY_CAP` is turned into a launch's cap by the
+## launching client's own resolver (`resolveMemoryCap`), with the host
+## file's mode as this host's default (`defaultMemoryCapMode`) and a grant
+## that carries a budget cap, as the gate's private daemon gives a first run
+## of the probe, and launched through the real `runquota_process` launcher.
 ##
 ## * The report's spawn path (`memoryCapSpawnPath`): `clone3` for a capped
 ##   arm at the `limits` stage or later, `fork` below it or when
@@ -54,6 +52,7 @@ when defined(linux):
   import std/[os, strutils, tempfiles, unittest]
 
   import runquota_core
+  import runquota_exec
   import runquota_process
   import cgroup_test_root
   import daemon_binary
@@ -65,7 +64,8 @@ when defined(linux):
       let order = [mclNone, mclController, mclLeaf, mclLimits]
       proc rank(level: MemoryCapLevel): int = order.find(level)
       let whole = memoryCapArms("memory-cap")
-      check whole[armOff].cap == "" and whole[armOff].level == mclNone
+      check whole[armOff].cap == GateNoMemoryCap
+      check whole[armOff].level == mclNone
       check whole[armOn].cap == GateMemoryCap
       check whole[armOn].stage == ""
       check whole[armOn].level == mclLimits
@@ -74,9 +74,9 @@ when defined(linux):
         let arms = memoryCapArms("memory-cap:" & stage)
         check arms[armOn].stage == stage
         check arms[armOn].cap == GateMemoryCap
-        # The OFF arm is the stage before: unset for the first stage.
+        # The OFF arm is the stage before: none for the first stage.
         if previous == "off":
-          check arms[armOff].cap == ""
+          check arms[armOff].cap == GateNoMemoryCap
           check arms[armOff].stage == ""
         else:
           check arms[armOff].cap == GateMemoryCap
@@ -91,7 +91,8 @@ when defined(linux):
       # `controller-root` is a measurement beside the chain, not a step of
       # it: the controller in the root only, against no cap.
       let rootOnly = memoryCapArms("memory-cap:controller-root")
-      check rootOnly[armOff].cap == "" and rootOnly[armOff].stage == ""
+      check rootOnly[armOff].cap == GateNoMemoryCap
+      check rootOnly[armOff].stage == ""
       check rootOnly[armOff].level == mclNone
       check rootOnly[armOn].cap == GateMemoryCap
       check rootOnly[armOn].stage == "controller-root"
@@ -181,27 +182,17 @@ when defined(linux):
       doAssert result.len > 0, why
       armRoots.add result
 
-    proc parseSize(text: string): uint64 =
-      ## A size with an optional binary suffix (K, M, G, T).
-      let unit = text[^1]
-      let digits = if unit in {'K', 'M', 'G', 'T'}: text[0 ..< ^1] else: text
-      let shift = case unit
-        of 'K': 10
-        of 'M': 20
-        of 'G': 30
-        of 'T': 40
-        else: 0
-      uint64(parseBiggestUInt(digits)) shl shift
-
     proc resolveArm(arm: MemoryCapArm; spec: var CommandSpec) =
-      ## The launching client's rule for `RUNQUOTA_MEMORY_CAP`, with the
-      ## host file's mode off (the stand-in; see the header).
-      case arm.cap
-      of "", "off", "advisory", "kill":
-        discard               # host mode off: no cap, nothing measured
-      else:
-        spec.memoryCapBytes = parseSize(arm.cap)
-        spec.memoryCapAction = mcaKill
+      ## The launching client's rule for `RUNQUOTA_MEMORY_CAP`, with this
+      ## host's default mode and a grant that carries a budget cap, as the
+      ## gate's private daemon grants a first run (see the header): an arm
+      ## that left the variable unset would then be capped at it, and the
+      ## check would see it.
+      let resolution = resolveMemoryCap(GrantMemoryCap(known: true,
+        capBytes: 8'u64 shl 30, basis: mcbBudget), defaultMemoryCapMode(),
+        arm.cap, nested = false)
+      doAssert resolution.error.len == 0, resolution.error
+      spec.applyMemoryCap(resolution)
 
     proc launchedLevel(arm: MemoryCapArm; root, group: string):
         MemoryCapLevel =
@@ -237,11 +228,12 @@ when defined(linux):
           checkpoint switch & ": off " & $observed[armOff] & ", on " &
             $observed[armOn]
           check memoryCapConfigProblem(arms, observed) == ""
-        # The vacuous ON arm: the cap left out, the stage still asked for.
+        # The vacuous ON arm: the cap left out (the mode off for the run),
+        # the stage still asked for.
         let arms = memoryCapArms("memory-cap")
         var leftOut = arms[armOn]
-        leftOut.cap = ""
-        let vacuous = launchedLevel(leftOut, root, "vacuous")
+        leftOut.cap = GateNoMemoryCap
+        let vacuous = launchedLevel(leftOut, freshRoot(), "vacuous")
         check vacuous == mclNone
         check "vacuous" in memoryCapConfigProblem(arms, [mclNone, vacuous])
 
@@ -259,8 +251,11 @@ when defined(linux):
         let daemon = gate.startDaemon(cfg, scratch, armOff, switches)
         defer: stopDaemon(daemon)
         let arms = memoryCapArms("memory-cap")
+        # A root of its own: one a capped launch has used carries the
+        # memory controller in its group directory, which the probe reads.
+        let offRoot = freshRoot()
         let probed = probeMemoryCapLevel(cfg.cliBin, runEnv(daemon.socketPath,
-          switches, root, memoryCap = arms[armOff]), scratch)
+          switches, offRoot, memoryCap = arms[armOff]), scratch)
         checkpoint "probe output: " & probed.output
         check probed.level == mclNone
         # The real ON arm, reported for the record: it shows the full cap
