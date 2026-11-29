@@ -115,6 +115,32 @@
 ##   pid reused by another process within microseconds, which a test
 ##   cannot arrange; the check after the read is reviewed, not tested.
 ##
+## Review round 2 (suite "the remote-builder chain, review round 2"):
+##
+## * `a_slow_relay_does_not_cost_a_granted_local_lease` -- a granted,
+##   unclaimed holder outlives a remote builder that answers after 5 s
+##   (past its 3 s unclaimed time): the hook sends it `extend` while it
+##   waits, and the next try claims it. Fails at b1b0ad9 and when the
+##   holder ignores `extend`.
+## * `a_postpone_for_a_derivation_already_leased_builds_it_locally` -- the
+##   child postpones a derivation whose local lease is granted: the local
+##   path claims it. Fails at b1b0ad9 and without that branch.
+## * `output_written_with_the_machine_line_is_relayed` -- log lines in the
+##   same write as `# accept` and the machine line are not lost. Fails when
+##   the reader's buffer after the machine line is dropped (mutant I4).
+## * `an_idle_child_is_stopped_and_heard_at_the_end` -- at the end of the
+##   build operation the idle child's last words reach the worker. Fails
+##   without `stopRemote` (mutant I10).
+##
+## NOT TESTED, BY CONSTRUCTION: that the hook installs its SIGTERM handler
+## (`installSecretWipe`, mutant I8) and that it wipes the preamble right
+## before it ends as the child did (mutant I16). Both act only inside the
+## dying hook process, whose memory no test can read after it is gone; the
+## injected release seam (`SecretBuffer`) observes a buffer in the test's
+## own process, not the hook's. The wipe routine itself, the buffer's
+## zeroing on growth and on `wipe`, and a wipe during the preamble's read
+## are unit-tested in `t_nix_hook`.
+##
 ## * `a_queued_holder_dies_with_a_killed_hook` -- the worker kills the hook
 ##   while one holder is claimed and one queued: the queued one dies and
 ##   its request leaves the daemon's queue, the claimed one stays until the
@@ -308,6 +334,12 @@ when defined(linux) or defined(macosx):
         discard input.readStr((8 - word.len mod 8) mod 8)
       except IOError, EOFError:
         fakeRecord("eof")
+        if "bye" in actions:
+          # Says something after its input ended, as the worker's build
+          # operation ends: the hook must still pass it on.
+          fakeSay("@nix " & $(%*{"action": "msg", "level": 1,
+            "msg": "rq-fake-remote: bye"}))
+          sleep(300)
         return 0
       if word != "try":
         fakeRecord("eof")
@@ -339,6 +371,30 @@ when defined(linux) or defined(macosx):
       of "die":
         fakeRecord("dying before the reply")
         return 7
+      of "slow-postpone":
+        # A remote builder that takes long to answer (an ssh connection
+        # timing out), past a granted holder's unclaimed time.
+        sleep(parseInt(getEnv("RQTEST_FAKE_SLOW_MILLIS", "5000")))
+        fakeSay("# postpone")
+      of "bye":
+        fakeSay("# postpone")
+      of "accept-burst":
+        # The machine line and log lines in ONE write: the hook reads them
+        # together, and must pass on what follows the machine line.
+        stderr.write("# accept\n" & FakeMachine & "\n" &
+          "@nix " & $(%*{"action": "msg", "level": 1,
+            "msg": "rq-fake-remote: burst one"}) & "\n" &
+          "@nix " & $(%*{"action": "msg", "level": 1,
+            "msg": "rq-fake-remote: burst two"}) & "\n")
+        stderr.flushFile()
+        for _ in 0'u64 ..< input.readWireU64():
+          discard fakeReadRaw(input, ignored)
+        for _ in 0'u64 ..< input.readWireU64():
+          discard fakeReadRaw(input, ignored)
+        var rest = ""
+        try: rest = input.readAll()
+        except IOError: discard
+        return 0
       of "longline":
         # One line longer than the hook's bound, with no reply after it.
         stderr.write(repeat('x', RemoteLineLimit + 16))
@@ -1821,3 +1877,115 @@ int main(int argc, char **argv) {
       check starts.len == 1
       if starts.len == 1:
         check starts[0].field("argv0") == fixture.root / "pathbin" / "nix"
+
+  suite "the remote-builder chain, review round 2":
+    test "a_slow_relay_does_not_cost_a_granted_local_lease":
+      # A local derivation's holder is granted while the worker has no free
+      # slot; then the worker asks about a foreign one and the remote
+      # builder takes 5 s to answer, past the holder's unclaimed time
+      # (2 x build-poll-interval + 1 s = 3 s). The hook keeps the grant
+      # alive while it waits on the child, so the next try claims it.
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      fixture.startHook(extraEnv = fixture.fakeEnv("slow-postpone") &
+        @[("RQTEST_FAKE_SLOW_MILLIS", "5000")])
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      # a holds the budget, so b's holder queues; a ends and b's holder is
+      # granted, unclaimed (its countdown starts).
+      let (a, lockOfA) = fixture.writeDrv("a")
+      let aFd = fixture.takeLock(lockOfA)
+      check fixture.settle(a) == "decline"
+      let (b, lockOfB) = fixture.writeDrv("b")
+      let bFd = fixture.takeLock(lockOfB)
+      check fixture.ask(b, willing = true) == "postpone"
+      check fixture.queued() == 1
+      fixture.dropLock(aFd)
+      check fixture.queuedBecomesZero()
+      check fixture.granted() == 2000
+      # The daemon has granted it; the holder learns of it at its next poll
+      # (`HolderGrantPollMillis`, 200 ms) and only then says `granted`.
+      sleep(3 * HolderGrantPollMillis)
+      let (f, _) = fixture.writeDrv("f")
+      fixture.send(tryRequest(f, true, ForeignSystem))
+      var elapsed = 0
+      # Twice ReplyBoundMillis is the helper's limit; this reply is slow.
+      var answer = ""
+      let deadline = getMonoTime() + initDuration(milliseconds = 15_000)
+      while answer.len == 0 and getMonoTime() < deadline:
+        answer = fixture.nextReply(elapsed)
+      check answer == "postpone"
+      # The grant is still there, and claimed at once.
+      check fixture.granted() == 2000
+      check fixture.ask(b, willing = true) == "decline"
+      check fixture.granted() == 2000
+      fixture.dropLock(bFd)
+      check fixture.grantedBecomes(0)
+
+    test "a_postpone_for_a_derivation_already_leased_builds_it_locally":
+      # The child declined f once (so f took the local path and its holder
+      # was granted while the worker had no slot); now the child postpones
+      # f. A claimable local lease is used instead of left to expire.
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      fixture.startHook(extraEnv = fixture.fakeEnv("decline,postpone"))
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      # A local derivation holds the whole budget, so f's holder queues.
+      let (a, lockOfA) = fixture.writeDrv("a")
+      let aFd = fixture.takeLock(lockOfA)
+      check fixture.settle(a) == "decline"
+      let (f, lockOfF) = fixture.writeDrv("f")
+      let fFd = fixture.takeLock(lockOfF)
+      check fixture.ask(f, willing = true, platform = ForeignSystem) ==
+        "postpone"
+      check fixture.queued() == 1
+      # a ends: f's holder is granted, unclaimed.
+      fixture.dropLock(aFd)
+      check fixture.queuedBecomesZero()
+      check fixture.granted() == 2000
+      # The daemon has granted it; the holder learns of it at its next poll
+      # (`HolderGrantPollMillis`, 200 ms) and only then says `granted`.
+      sleep(3 * HolderGrantPollMillis)
+      check fixture.ask(f, willing = true, platform = ForeignSystem) ==
+        "decline"
+      check fixture.remoteTries().len == 2
+      check fixture.granted() == 2000
+      fixture.dropLock(fFd)
+      check fixture.grantedBecomes(0)
+
+    test "output_written_with_the_machine_line_is_relayed":
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      fixture.startHook(extraEnv = fixture.fakeEnv("accept-burst"),
+        builderLog = fixture.root / "builder.log")
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      discard fixture.acceptForeign()
+      fixture.send(wireStrings([]) & wireStrings(["out"]))
+      fixture.hook.process.inputStream.close()
+      fixture.drainToEnd()
+      check fixture.hook.process.waitForExit(5000) == 0
+      check fixture.transcriptHas("rq-fake-remote: burst one")
+      check fixture.transcriptHas("rq-fake-remote: burst two")
+
+    test "an_idle_child_is_stopped_and_heard_at_the_end":
+      # At the end of the build operation the hook closes the idle child's
+      # input, passes on what it still says, and reaps it.
+      var fixture: Fixture
+      defer: fixture.stop()
+      fixture.startDaemon(cpus = 2)
+      fixture.startHook(extraEnv = fixture.fakeEnv("bye"))
+      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+        cores = 2, maxJobs = 4))
+      let (f, _) = fixture.writeDrv("f")
+      check fixture.ask(f, willing = true, platform = ForeignSystem) ==
+        "postpone"
+      fixture.hook.process.inputStream.close()
+      fixture.drainToEnd()
+      check fixture.hook.process.waitForExit(5000) == 0
+      check fixture.transcriptHas("rq-fake-remote: bye")
+      check "eof" in fixture.remoteLog()

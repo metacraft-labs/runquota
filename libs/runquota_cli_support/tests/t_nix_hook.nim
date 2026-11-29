@@ -66,7 +66,13 @@
 ## child). Mutations that fail a case: the middle failure ignored; the
 ## fallback loop started above the highest kept descriptor; `builder-rpc-v0`
 ## dropped; growth without zeroing; an over-long `extra-platforms` left at
-## its default; `builders` judged by emptiness alone.
+## its default; `builders` judged by emptiness alone. Review round 2: a SIGTERM
+## wipe during the preamble's read (fails when the capture buffer is not
+## registered); Nix's separators and trim in `builders` and set settings
+## (fails with Nim's `Whitespace`, mutant U1's untrimmed `@` path); an
+## over-long `builders` naming machines (mutant U7); a descriptor above
+## 65536 closed by the listing and by the hard-limit loop (fails with the
+## old 65536 ceiling).
 ##
 ## WITHOUT POSIX (Windows) the hook is not built: what is tested there is
 ## that the verb refuses, naming the platform, with a non-zero exit; the
@@ -1583,3 +1589,130 @@ else:
       # This process stands in for the worker: its executable is this test.
       let exe = workerExecutable(getCurrentProcessId())
       check exe.len > 0 and sameFile(exe, getAppFilename())
+
+  # -------------------------------------------------------------------------
+  # Review round 2
+  # -------------------------------------------------------------------------
+
+  type
+    WipingStream = ref object of Stream
+      ## Reads through `inner`, and calls `wipeRegisteredSecret` (what the
+      ## SIGTERM handler calls) once `after` bytes have been read: a signal
+      ## arriving while the preamble is still being read.
+      inner: Stream
+      read: int
+      after: int
+      fired: bool
+
+  proc wipingReadData(s: Stream; buffer: pointer; bufLen: int): int {.
+      nimcall, raises: [Defect, IOError, OSError], tags: [ReadIOEffect],
+      gcsafe.} =
+    let stream = WipingStream(s)
+    result = stream.inner.readData(buffer, bufLen)
+    stream.read += max(0, result)
+    if not stream.fired and stream.read >= stream.after:
+      stream.fired = true
+      wipeRegisteredSecret()
+
+  suite "remote builders: review round 2":
+    test "a SIGTERM while the preamble is read wipes what was captured":
+      let wire = setting("access-tokens", "github.com=secret-token") &
+        setting("builders", "ssh-ng://b aarch64-linux") & wireU64(0)
+      # The wipe fires right after the 8-byte flag that follows the first
+      # setting (8 + 8 + 16 + 8 + 24 = 64 bytes, the credential in them).
+      let stream = WipingStream(inner: newStringStream(wire), after: 72)
+      stream.readDataImpl = wipingReadData
+      var preamble = newSecretBuffer()
+      discard readHookSettings(stream, preamble)
+      check stream.fired
+      # What was read before the wipe is zeros now; what came after is not.
+      let kept = preamble.contents()
+      check kept.len == wire.len
+      check "secret-token" notin kept
+      check kept[0 ..< 64] == repeat('\0', 64)
+      preamble.wipe()
+
+    test "builders are read with Nix's own separators and trim":
+      let dir = createTempDir("rqnixmachines", "")
+      defer: removeDir(dir)
+      writeFile(dir / "one", "ssh-ng://b aarch64-linux\n")
+      # `trim` after the `@` (" \n\r\t", `src/libutil/util.cc`).
+      check buildersHaveMachines("@ " & dir / "one")
+      check buildersHaveMachines("@\t" & dir / "one" & " ")
+      # A vertical tab or form feed is not whitespace to Nix: an entry of
+      # one is an entry (a machine Nix would then fail to parse).
+      check buildersHaveMachines("\v")
+      check buildersHaveMachines("\f")
+      var preamble = newSecretBuffer()
+      let s = readHookSettings(newStringStream(setting("builders", "\v") &
+        wireU64(0)), preamble)
+      check s.hasMachines
+      preamble.wipe()
+
+    test "builders over their bound name machines":
+      var preamble = newSecretBuffer()
+      let wire = setting("builders", repeat("ssh-ng://b x86_64-linux;", 300)) &
+        wireU64(0)
+      let s = readHookSettings(newStringStream(wire), preamble)
+      check s.hasMachines
+      check preamble.contents() == wire
+      preamble.wipe()
+
+    test "set settings are split on Nix's separators only":
+      # `tokenizeString` with " \t\n\r" (`BaseSetting<StringSet>::parse`):
+      # "kvm\vfoo" is one feature, not "kvm" and "foo".
+      let s = settingsOf([("system", "x86_64-linux"),
+        ("system-features", "kvm\vfoo big-parallel"),
+        ("extra-platforms", "i686-linux\vx")])
+      check not canBuildLocally(s, "x86_64-linux", ["foo"], noBuilder)
+      check canBuildLocally(s, "x86_64-linux", ["kvm\vfoo"], noBuilder)
+      check not canBuildLocally(s, "x", [], proc (): string = "/bin/sh")
+
+  proc failingLister(fds: var seq[cint]): bool {.nimcall.} = false
+
+  proc highFdClosed(closeRange: CloseRangeOp; lister: FdListOp): string =
+    ## In a forked child: the soft descriptor limit raised so that a
+    ## descriptor above 65536 can exist, one opened there, then
+    ## `closeAllFdsBut([20])`; whether it is still open, written to fd 20.
+    var fds: array[2, cint]
+    doAssert pipe(fds) == 0
+    let pid = fork()
+    if pid == 0:
+      discard dup2(fds[1], 20)
+      var limit: RLimit
+      discard getrlimit(RLIMIT_NOFILE, limit)
+      let want = 100_000
+      if limit.rlim_max != RlimInfinity and int(limit.rlim_max) <= 70_001:
+        discard posix.write(20, cstring("nolimit"), 7)
+        exitnow(0)
+      limit.rlim_cur = typeof(limit.rlim_cur)(
+        if limit.rlim_max == RlimInfinity: want
+        else: min(want, int(limit.rlim_max)))
+      if setrlimit(RLIMIT_NOFILE, limit) != 0:
+        discard posix.write(20, cstring("nolimit"), 7)
+        exitnow(0)
+      let null = posix.open("/dev/null", O_RDWR)
+      discard dup2(null, 70_000)
+      closeAllFdsBut([cint(20)], closeRange, lister)
+      let answer = if fcntl(70_000, F_GETFD) >= 0: "open" else: "closed"
+      discard posix.write(20, cstring(answer), answer.len)
+      exitnow(0)
+    discard posix.close(fds[1])
+    var text = newString(64)
+    let got = posix.read(fds[0], addr text[0], text.len)
+    discard posix.close(fds[0])
+    var status: cint
+    discard waitpid(pid, status, 0)
+    text[0 ..< max(0, got)]
+
+  suite "remote builders: descriptors past 65536":
+    test "a descriptor above 65536 is closed, listed or not":
+      # The fallback when close_range fails lists the open descriptors
+      # (`/proc/self/fd`, `PROC_PIDLISTFDS`); when that fails too, it closes
+      # up to the hard descriptor limit.
+      let listed = highFdClosed(failingCloseRange, nil)
+      if listed == "nolimit":
+        skip()    # the hard limit allows no descriptor above 65536 here
+      else:
+        check listed == "closed"
+        check highFdClosed(failingCloseRange, failingLister) == "closed"

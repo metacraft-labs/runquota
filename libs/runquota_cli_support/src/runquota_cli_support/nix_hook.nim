@@ -328,6 +328,19 @@ const
     ## After the child's output ends, how long the hook waits for it to
     ## exit before it kills it: the 500 ms Nix 2.35 gives its own hook
     ## between SIGTERM and SIGKILL (`HookInstance`, `pid.setKillTimeout`).
+  RelayExtensionMillis* = 300_000
+    ## How much longer than its unclaimed time a granted holder keeps its
+    ## grant while the hook is busy relaying a `try` to the remote builder
+    ## (it tells its holders `extend` every `ExtendTickMillis`). A bound, so
+    ## a remote builder that never answers cannot pin a lease: 5 min covers
+    ## two connection attempts that time out at the TCP level (Linux gives
+    ## up a connect after about 127 s, `tcp_syn_retries` = 6, and ssh sets
+    ## no ConnectTimeout by default), after which the grant goes back and
+    ## the derivation queues again.
+  ExtendTickMillis* = 1000
+    ## How often the hook tells its granted holders `extend` while it waits
+    ## on the remote builder. Below the shortest unclaimed time (3 s, at
+    ## `build-poll-interval = 1`).
   RemoteHookArg* = "__build-remote"
     ## The argument that makes `nix` run its remote-builder hook
     ## (`src/nix/main.cc`).
@@ -489,6 +502,18 @@ proc parseNixInt(value: string; fallback, low, high: int): int =
   try: clamp(parseInt(value.strip()), low, high)
   except ValueError: fallback
 
+const NixSeparators = {' ', '\t', '\n', '\r'}
+  ## What Nix splits a set setting on (`tokenizeString`'s default,
+  ## `src/libutil/include/nix/util/strings.hh`) and what its `trim` removes
+  ## (`src/libutil/util.cc`): not `\v` or `\f`, which Nim's `Whitespace`
+  ## includes.
+
+proc nixTokens*(value: string): seq[string] =
+  ## A set setting's members as Nix reads them (`BaseSetting<StringSet>::
+  ## parse`, `tokenizeString`).
+  for token in value.split(NixSeparators):
+    if token.len > 0: result.add(token)
+
 proc externalBuilderSystemsOf(value: string; systems: var seq[string]): bool =
   ## The platforms the `external-builders` setting lists: its value is the
   ## JSON the worker serialises, `[{"systems": [...], "program": ..., ...}]`
@@ -540,17 +565,17 @@ proc readSettingsFrom(input: Stream): HookSettings =
     of "build-poll-interval":
       result.pollIntervalSecs = parseNixInt(value, 5, 1, 3600)
     of "store": result.store = value
-    of "system": result.system = value.strip()
-    of "extra-platforms": result.extraPlatforms = value.splitWhitespace()
+    of "system": result.system = value
+    of "extra-platforms": result.extraPlatforms = nixTokens(value)
     of "system-features":
-      result.systemFeatures = value.splitWhitespace()
+      result.systemFeatures = nixTokens(value)
       result.systemFeaturesKnown = true
     of "experimental-features":
-      result.experimentalFeatures = value.splitWhitespace()
+      result.experimentalFeatures = nixTokens(value)
     of "external-builders":
       if not externalBuilderSystemsOf(value, result.externalBuilderSystems):
         result.platformUnknown = true
-    of "builders": result.builders = value.strip()
+    of "builders": result.builders = value   # read as Nix reads it
     else: discard
 
 proc readHookSettings*(input: Stream): HookSettings =
@@ -577,11 +602,31 @@ type
     release: SecretRelease
     registered: bool
 
-var
-  secretData {.global.}: pointer
-  secretCap {.global.}: int
-    ## The buffer registered for the signal-time wipe
-    ## (`registerForSignals`): raw memory, which a signal handler may zero.
+type
+  SecretView = object
+    ## What the signal-time wipe zeroes: one block. Immutable once
+    ## published (`publishSecret`).
+    data: pointer
+    cap: int
+
+var secretView {.global.}: ptr SecretView
+  ## The registered buffer's block for the signal-time wipe, published as
+  ## ONE pointer to an immutable `SecretView` with a release store and read
+  ## with an acquire load, so a handler never sees a block paired with
+  ## another block's size, whatever the compiler or CPU reorders.
+
+proc publishSecret(data: pointer; cap: int) =
+  ## Replaces the published view. The old one is freed after the store: a
+  ## signal handler runs on this thread, to completion, so none can be
+  ## reading it then.
+  var view: ptr SecretView = nil
+  if data != nil:
+    view = cast[ptr SecretView](alloc0(sizeof(SecretView)))
+    view.data = data
+    view.cap = cap
+  let old = atomicLoadN(addr secretView, ATOMIC_ACQUIRE)
+  atomicStoreN(addr secretView, view, ATOMIC_RELEASE)
+  if old != nil: dealloc(old)
 
 proc defaultRelease(p: pointer; n: int) {.nimcall, raises: [], tags: [].} =
   dealloc(p)
@@ -604,8 +649,7 @@ proc add*(buffer: SecretBuffer; bytes: pointer; count: int) =
     buffer.data = fresh
     buffer.cap = cap
     if buffer.registered:
-      secretData = fresh
-      secretCap = cap
+      publishSecret(fresh, cap)
     if old != nil:
       zeroMem(old, oldCap)
       buffer.release(old, oldCap)
@@ -629,8 +673,7 @@ proc wipe*(buffer: SecretBuffer) =
   ## Zeroes the bytes and gives the memory back.
   if buffer == nil: return
   if buffer.registered:
-    secretData = nil
-    secretCap = 0
+    publishSecret(nil, 0)
     buffer.registered = false
   if buffer.data != nil:
     zeroMem(buffer.data, buffer.cap)
@@ -642,16 +685,16 @@ proc wipe*(buffer: SecretBuffer) =
 proc registerForSignals*(buffer: SecretBuffer) =
   ## Makes this the buffer `wipeRegisteredSecret` zeroes (one at a time).
   buffer.registered = true
-  secretData = buffer.data
-  secretCap = buffer.cap
+  publishSecret(buffer.data, buffer.cap)
 
 proc wipeRegisteredSecret*() =
   ## Zeroes the registered buffer in place: what the hook's SIGTERM handler
   ## does before the hook dies (`installSecretWipe`). Only a store loop, so
   ## it is safe in a signal handler.
-  let data = cast[ptr UncheckedArray[uint8]](secretData)
-  if data != nil:
-    for i in 0 ..< secretCap:
+  let view = atomicLoadN(addr secretView, ATOMIC_ACQUIRE)
+  if view != nil and view.data != nil:
+    let data = cast[ptr UncheckedArray[uint8]](view.data)
+    for i in 0 ..< view.cap:
       data[i] = 0
 
 type
@@ -702,13 +745,16 @@ proc readHookSettings*(input: Stream; preamble: var SecretBuffer):
   let capture = CaptureStream(inner: input, limit: PreambleLimit,
     captured: newSecretBuffer(preamble.release))
   capture.readDataImpl = captureReadData
+  # Covered by the signal-time wipe from its first byte (the hook installs
+  # the SIGTERM handler before it reads the preamble).
+  capture.captured.registerForSignals()
   try:
     result = readSettingsFrom(capture)
   except CatchableError:
     capture.captured.wipe()
     raise
-  result.hasMachines = result.builders == OverBoundBuilders or
-    buildersHaveMachines(result.builders)
+  # `OverBoundBuilders` is itself an entry, so it names a machine.
+  result.hasMachines = buildersHaveMachines(result.builders)
   if not result.hasMachines:
     capture.captured.wipe()
   elif capture.overflow:
@@ -920,7 +966,7 @@ proc localStoreFeatures*(settings: HookSettings):
   ## Not known when the preamble carried neither.
   let fromUri = storeUriParam(settings.store, "system-features")
   if fromUri.len > 0:
-    return (true, fromUri.splitWhitespace())
+    return (true, nixTokens(fromUri))
   if not settings.systemFeaturesKnown:
     return (false, @[])
   result = (true, settings.systemFeatures)
@@ -1054,11 +1100,11 @@ proc expandsToMachines(builders: string; depth: int): bool =
     let hash = line.find('#')
     if hash >= 0: line.setLen(hash)
     for rawEntry in line.split(';'):
-      let entry = rawEntry.strip(chars = {' ', '\t', '\n', '\r'})
+      let entry = rawEntry.strip(chars = NixSeparators)
       if entry.len == 0: continue
       if entry[0] != '@': return true
       if depth >= MachinesDepthLimit: return true
-      let path = entry[1 .. ^1].strip(chars = {' ', '\t', '\n', '\r'})
+      let path = entry[1 .. ^1].strip(chars = NixSeparators)
       when defined(posix):
         var info: Stat
         if stat(path.cstring, info) != 0:
@@ -2566,10 +2612,27 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
     let input = new(LineReader)
     input[] = LineReader(fd: 0, limit: ClaimLineLimit)
     var line = ""
-    let answer =
-      if emit("granted " & $lease.resources.cpu.value):
-        input[].readLine(options.unclaimedMillis, line)
-      else: -1
+    # Unclaimed, the grant is kept `unclaimedMillis`; each `extend` the
+    # hook sends while it waits on the remote builder (through the watcher)
+    # starts that time again, up to `RelayExtensionMillis` past the first.
+    var answer = -1
+    if emit("granted " & $lease.resources.cpu.value):
+      let start = getMonoTime()
+      let ceiling = start + initDuration(milliseconds =
+        options.unclaimedMillis + RelayExtensionMillis)
+      var deadline = start + initDuration(milliseconds =
+        options.unclaimedMillis)
+      while true:
+        let left = int((deadline - getMonoTime()).inMilliseconds)
+        if left <= 0:
+          answer = 0
+          break
+        answer = input[].readLine(left, line)
+        if answer == 1 and line == "extend":
+          deadline = min(getMonoTime() + initDuration(milliseconds =
+            options.unclaimedMillis), ceiling)
+          continue
+        break
     if answer != 1 or not line.startsWith("claim "):
       # Never claimed: the derivation was built by someone else, the worker
       # went away, or it is still waiting for a local build slot. Give the
@@ -2701,6 +2764,10 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
         return 0
       if got == 1 and line.startsWith("claim "):
         break
+      if got == 1 and line == "extend":
+        # The hook is relaying to the remote builder: the lease holder's
+        # unclaimed time starts again (bounded there).
+        discard writeAll(toChild, "extend\n")
     let fields = line["claim ".len .. ^1].split('\t')
     var worker = 0
     try: worker = parseInt(fields[0])
@@ -3248,18 +3315,90 @@ when defined(posix):
     CloseRangeOp* = proc (first, last: cuint): cint {.nimcall.}
       ## `close_range(first, last, 0)`; injectable so a test can make it
       ## fail. nil: the system call.
+    FdListOp* = proc (fds: var seq[cint]): bool {.nimcall.}
+      ## Lists this process's open descriptors; false when it cannot.
+      ## Injectable so a test can make the listing fail. nil: the system's
+      ## (`listOpenFds`).
 
   when defined(linux):
     proc closeRangeForTests*(first, last: cuint): cint =
       closeRangeC(first, last, 0)
 
-  proc closeAllFdsBut*(keep: openArray[cint]; closeRange: CloseRangeOp = nil) =
-    ## In the forked child, before `exec`: closes every descriptor past
-    ## standard error that is not in `keep` (ascending). On Linux by
-    ## `close_range(2)` over the gaps between the kept ones; if ANY of those
-    ## calls fails (a kernel before 5.9, a seccomp filter), every descriptor
-    ## from 3 up is closed one by one instead, so a failure in the middle
-    ## leaves no gap.
+  proc listOpenFds(fds: var seq[cint]): bool {.nimcall.} =
+    ## This process's open descriptors, from the kernel: `/proc/self/fd` on
+    ## Linux (https://man7.org/linux/man-pages/man5/proc_pid_fd.5.html),
+    ## `proc_pidinfo(PROC_PIDLISTFDS)` on darwin (`listFds`). The whole list
+    ## is taken before anything is closed. False when it cannot be had.
+    fds.setLen(0)
+    when defined(macosx):
+      var listed = false
+      for entry in listFds(getCurrentProcessId(), listed):
+        fds.add(cint(entry.fd))
+      listed
+    elif defined(linux):
+      proc dirfdC(dir: ptr DIR): cint {.importc: "dirfd",
+        header: "<dirent.h>".}
+      let dir = opendir("/proc/self/fd")
+      if dir == nil: return false
+      let own = dirfdC(dir)
+      while true:
+        errno = 0
+        let entry = readdir(dir)
+        if entry == nil:
+          let failed = errno != 0
+          discard closedir(dir)
+          return not failed
+        let name = $cast[cstring](addr entry.d_name[0])
+        if name.len == 0 or name[0] == '.': continue
+        try:
+          let fd = cint(parseInt(name))
+          if fd != own: fds.add(fd)
+        except ValueError:
+          discard
+    else:
+      false
+
+  when defined(macosx):
+    proc sysctlbynameC(name: cstring; oldp: pointer; oldlenp: ptr csize_t;
+                       newp: pointer; newlen: csize_t): cint {.
+      importc: "sysctlbyname", header: "<sys/sysctl.h>".}
+
+  var RlimInfinity* {.importc: "RLIM_INFINITY", header: "<sys/resource.h>".}:
+    typeof(RLimit().rlim_max)
+
+  proc descriptorCeiling(): int =
+    ## One past the highest descriptor this process can have: the HARD
+    ## `RLIMIT_NOFILE` (descriptors opened under a higher soft limit
+    ## survive its lowering, so the soft one is not enough). Where that is
+    ## unlimited, the kernel's own per-process ceiling: `fs.nr_open` on
+    ## Linux, `kern.maxfilesperproc` on darwin; 2^20 when even that cannot
+    ## be read. (NixOS and launchd raise the limit to about 2^20, so the
+    ## old fixed 65536 left descriptors open.)
+    var limit: RLimit
+    if getrlimit(RLIMIT_NOFILE, limit) == 0 and
+        limit.rlim_max != RlimInfinity:
+      return int(limit.rlim_max)
+    when defined(linux):
+      try: return parseInt(readFile("/proc/sys/fs/nr_open").strip())
+      except CatchableError: discard
+    elif defined(macosx):
+      var value: cint
+      var size = csize_t(sizeof(value))
+      if sysctlbynameC("kern.maxfilesperproc", addr value, addr size, nil,
+          0) == 0 and value > 0:
+        return int(value)
+    1 shl 20
+
+  proc closeAllFdsBut*(keep: openArray[cint]; closeRange: CloseRangeOp = nil;
+                       listFdsOp: FdListOp = nil) =
+    ## In the forked child, before `exec`: closes EVERY descriptor past
+    ## standard error that is not in `keep` (ascending). On Linux first by
+    ## `close_range(2)` over the gaps between the kept ones. If any of those
+    ## calls fails (a kernel before 5.9, a seccomp filter), or on darwin,
+    ## the open descriptors are listed and each closed; if they cannot be
+    ## listed, every number from 3 up to `descriptorCeiling` is closed. (The
+    ## hook is single-threaded, so the allocation the listing needs is safe
+    ## after `fork`.)
     when defined(linux):
       var ranged = true
       var first = cint(3)
@@ -3276,9 +3415,15 @@ when defined(posix):
         let rc = if closeRange != nil: closeRange(cuint(first), high(cuint))
                  else: closeRangeC(cuint(first), high(cuint), 0)
         if rc == 0: return
-    let top = cint(min(int(getdtablesizeCall()), 1 shl 16))
-    for fd in cint(3) ..< top:
-      if fd notin keep: discard posix.close(fd)
+    var open: seq[cint] = @[]
+    let listed = if listFdsOp != nil: listFdsOp(open) else: listOpenFds(open)
+    if listed:
+      for fd in open:
+        if fd > 2 and fd notin keep: discard posix.close(fd)
+      return
+    let top = descriptorCeiling()
+    for fd in 3 ..< top:
+      if cint(fd) notin keep: discard posix.close(cint(fd))
 
   proc startRemote(state: var HookState): string =
     ## Starts the remote-builder child and writes it the preamble; "" when
@@ -3391,6 +3536,27 @@ when defined(posix):
 
   const RemoteName = "the remote builder (nix " & RemoteHookArg & ")"
 
+  proc extendGranted(state: var HookState) =
+    ## Tells every granted, unclaimed holder of this hook to keep its grant
+    ## a while longer: the worker cannot claim it while it waits on the
+    ## remote builder (Build-Engine § Nix daemon builds under leases,
+    ## "Remote builders", the relay's bound on grants).
+    for _, holder in state.pending:
+      if holder.readEvent(0) and holder.event.startsWith("granted "):
+        try:
+          holder.process.inputStream.write("extend\n")
+          holder.process.inputStream.flush()
+        except CatchableError:
+          discard
+
+  proc readRemoteLine(state: var HookState; line: var string): int =
+    ## The child's next line, with no bound of its own, telling the granted
+    ## holders `extend` every `ExtendTickMillis` while it waits.
+    while true:
+      result = state.remote.output.readLine(ExtendTickMillis, line)
+      if result != 0: return
+      state.extendGranted()
+
   proc relayTry(state: var HookState; request: TryRequest;
                 answer: var string): RelayOutcome =
     ## One `try` the hook judges it cannot build locally, relayed to the
@@ -3418,7 +3584,7 @@ when defined(posix):
       return roLocal
     var line = ""
     while true:
-      if state.remote.output.readLine(-1, line) != 1:
+      if state.readRemoteLine(line) != 1:
         let tooLong = state.remote.output.buffer.len > RemoteLineLimit
         let status = state.killRemote()
         chainWarn(RemoteName & " " &
@@ -3457,7 +3623,7 @@ when defined(posix):
         return roLocal
       of "accept":
         var machine = ""
-        if state.remote.output.readLine(-1, machine) != 1:
+        if state.readRemoteLine(machine) != 1:
           let status = state.killRemote()
           chainWarn(RemoteName & " accepted " & drv & " but " &
             statusText(status) & " before naming the machine; it takes " &
@@ -3634,17 +3800,17 @@ when defined(posix):
     # Whether the worker's builder-output pipe is here, before this process
     # opens anything that could take descriptor 4 or 5.
     state.builderFds = [fcntl(4, F_GETFD) >= 0, fcntl(5, F_GETFD) >= 0]
+    # The preamble's bytes are zeroed on every exit: at the end of the
+    # build operation, after a remote build, and on SIGTERM, which Nix 2.35
+    # and later send to the hook's group before SIGKILL; the handler is in
+    # place before the first byte is captured. SIGKILL (Nix 2.34's only
+    # signal, and 2.35's after 500 ms) cannot be caught.
+    installSecretWipe()
     try:
       state.settings = readHookSettings(input, state.preamble)
     except CatchableError:
       # The worker went away before its first `try`: nothing to answer.
       return 0
-    # The preamble's bytes are zeroed on every exit from here: at the end
-    # of the build operation, after a remote build, and on SIGTERM, which
-    # Nix 2.35 and later send to the hook's group before SIGKILL. SIGKILL
-    # (Nix 2.34's only signal, and 2.35's after 500 ms) cannot be caught.
-    state.preamble.registerForSignals()
-    installSecretWipe()
     state.testKillDelayMillis = testDelayMillis(TestKillDelayEnvVar)
     # Every build operation says so when a test-only delay applies: a claim
     # delay past `ClaimConfirmMillis` postpones every build, which must not
@@ -3698,6 +3864,15 @@ when defined(posix):
           if outcome == roLocal:
             answer = state.decide(request)
             outcome = roAnswer
+          elif outcome == roAnswer and answer == "postpone" and
+              request.amWilling:
+            # The child postpones a derivation whose local lease is already
+            # granted (it took the local path on an earlier try): build it
+            # here now rather than leave the grant to expire.
+            let holder = state.pending.getOrDefault(request.drvPath)
+            if holder != nil and holder.readEvent(0) and
+                holder.event.startsWith("granted "):
+              answer = state.decide(request)
       except CatchableError, Defect:
         # EVERY `try` IS ANSWERED. An error here must not leave the worker
         # reading a reply that never comes (the build would fail); declining
