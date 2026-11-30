@@ -22,6 +22,15 @@ Larger Nix expressions live here, so `flake.nix` stays a wiring file.
   `darwinModules.runquotad`. Provisions **both** directories in an activation
   script, then runs the daemon under launchd.
 
+Both modules put their own account in the group of every class socket whose
+`socketGroup` names a group, because a daemon that binds its class sockets
+itself can give a socket only a group it is in and refuses to start otherwise.
+The NixOS module does it through `extraGroups`, and not under socket
+activation, where systemd applies the group. The nix-darwin module, whose
+daemon always binds its sockets, does it through `users.groups.<name>.members`;
+nix-darwin manages only the groups in `users.knownGroups`, so the module fails
+evaluation for a group not listed there.
+
 The daemon never creates either directory itself. A path any caller can create
 is a path any caller can create *differently*, so the owner, the group and the
 mode are decided once, by installation. For the rendezvous directory the group

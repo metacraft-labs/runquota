@@ -148,15 +148,7 @@ let
       cpuMilli = localMachine || valuesOf "--cpu-milli" != [ ];
       memoryBytes = localMachine || valuesOf "--memory-bytes" != [ ];
     };
-in
-{
-  path = "/etc/runquota/runquotad.toml";
 
-  # The class sockets a configuration declares, for a module that has
-  # systemd create them (socket activation): one entry per reservation, with
-  # the values the daemon would apply itself. The daemon checks the socket
-  # it is handed against its own reading of the file, so these must agree.
-  inherit classSocketModes;
   classSockets =
     cfg:
     lib.mapAttrsToList (name: class: {
@@ -166,6 +158,30 @@ in
       group = class.socketGroup;
       mode = if class.socketMode == null then "0600" else class.socketMode;
     }) cfg.reservations;
+in
+{
+  path = "/etc/runquota/runquotad.toml";
+
+  # The class sockets a configuration declares, for a module that has
+  # systemd create them (socket activation): one entry per reservation, with
+  # the values the daemon would apply itself. The daemon checks the socket
+  # it is handed against its own reading of the file, so these must agree.
+  inherit classSocketModes;
+  inherit classSockets;
+
+  # The named groups of a configuration's class sockets, each once; a
+  # decimal gid names no group and is left out. A daemon that binds its
+  # class sockets itself can give a socket only a group its account is in,
+  # and refuses to start otherwise, so a module puts its account in each.
+  classSocketGroups =
+    cfg:
+    lib.unique (
+      map (class: class.group) (
+        builtins.filter (class: class.group != null && builtins.match "[0-9]+" class.group == null) (
+          classSockets cfg
+        )
+      )
+    );
 
   # Relative to /etc, for `environment.etc`.
   etcName = "runquota/runquotad.toml";

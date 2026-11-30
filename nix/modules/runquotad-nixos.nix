@@ -37,13 +37,8 @@ let
   classSockets = if cfg.hostConfig == null then [ ] else hostConfigLib.classSockets cfg.hostConfig;
   classSocketUnit = class: "runquotad-class-${class.name}";
   # The named groups of the class sockets (a decimal gid names no group).
-  classSocketGroups = lib.unique (
-    map (class: class.group) (
-      builtins.filter (
-        class: class.group != null && builtins.match "[0-9]+" class.group == null
-      ) classSockets
-    )
-  );
+  classSocketGroups =
+    if cfg.hostConfig == null then [ ] else hostConfigLib.classSocketGroups cfg.hostConfig;
   activationSockets = [
     "runquotad.socket"
   ]

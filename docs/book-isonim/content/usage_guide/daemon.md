@@ -187,6 +187,14 @@ socket-mode  = "0660"       # "0600" | "0660" | "0666"; default "0600"
   created as declared fails (exit 2, naming the class, the socket and what is
   missing, for example that the daemon's account is not in group `ci`), and
   such a reload is refused with everything in force unchanged.
+  The Nix modules give their own account that membership for every class
+  whose `socketGroup` names a group (a decimal gid joins nothing): the NixOS
+  module through `extraGroups`, unless socket activation applies the group,
+  and the nix-darwin module as one of the group's `members`. nix-darwin
+  writes the members only of a group listed in `users.knownGroups`, so such
+  a group must be declared there with a gid, or the evaluation fails naming
+  it. A daemon already running gains a group it newly joined when it next
+  starts.
 - The socket is created with exactly the declared owner, group and mode; it
   never appears at its path with a wider mode or another group, even for an
   instant.

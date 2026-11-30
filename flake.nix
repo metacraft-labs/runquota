@@ -239,6 +239,52 @@
               }
             ];
           };
+          # The darwin module's class socket groups. launchd hands the job no
+          # sockets, so the daemon always binds its class sockets itself and
+          # can give one only a group its account is in: the account joins
+          # each class's named group. nix-darwin has no `extraGroups`, so it
+          # joins as one of the group's `members`, and nix-darwin writes the
+          # members only of a group in `knownGroups`. `ci` is such a group,
+          # declared by the host with its gid; the decimal gid of `gpu` names
+          # no group and joins nothing.
+          darwinClassGroupEval = nix-darwin.lib.darwinSystem {
+            modules = [
+              self.darwinModules.runquotad
+              {
+                nixpkgs.hostPlatform = "aarch64-darwin";
+                system.stateVersion = 5;
+                system.primaryUser = hostState.user;
+                users.knownGroups = [ "ci" ];
+                users.groups.ci = {
+                  gid = 610;
+                  members = [ "bob" ];
+                };
+                services.runquotad.enable = true;
+                services.runquotad.hostConfig.reservations = {
+                  ci = {
+                    socketGroup = "ci";
+                    socketMode = "0660";
+                  };
+                  gpu.socketGroup = "2000";
+                };
+              }
+            ];
+          };
+          # A class socket group nix-darwin does not manage: the module could
+          # list the account as a member and nix-darwin would never write it,
+          # so the daemon would refuse to start. Refused at evaluation.
+          darwinUnknownClassGroupEval = nix-darwin.lib.darwinSystem {
+            modules = [
+              self.darwinModules.runquotad
+              {
+                nixpkgs.hostPlatform = "aarch64-darwin";
+                system.stateVersion = 5;
+                system.primaryUser = hostState.user;
+                services.runquotad.enable = true;
+                services.runquotad.hostConfig.reservations.ci.socketGroup = "github-runners";
+              }
+            ];
+          };
           # The idle period without socket activation must be refused: nothing
           # would start the daemon again after it idled out.
           nixosIdleWithoutSocketEval = inputs.nixos-modules.inputs.nixpkgs.lib.nixosSystem {
@@ -582,6 +628,22 @@
                   nixosClassGroups =
                     builtins.toJSON
                       nixosClassGroupEval.config.users.users.${hostState.user}.extraGroups;
+                  # The members of the host's `ci` group: its own, and the
+                  # daemon's account. No group is made of the decimal gid.
+                  darwinClassGroupMembers = builtins.toJSON (
+                    pkgs.lib.sort (a: b: a < b) darwinClassGroupEval.config.users.groups.ci.members
+                  );
+                  darwinGidGroupDeclared = builtins.toJSON (darwinClassGroupEval.config.users.groups ? "2000");
+                  darwinClassGroupFailures = builtins.toJSON (
+                    map (assertion: assertion.message) (
+                      builtins.filter (assertion: !assertion.assertion) darwinClassGroupEval.config.assertions
+                    )
+                  );
+                  darwinUnknownClassGroupFailures = builtins.toJSON (
+                    map (assertion: assertion.message) (
+                      builtins.filter (assertion: !assertion.assertion) darwinUnknownClassGroupEval.config.assertions
+                    )
+                  );
                   nixosSocketGroups =
                     builtins.toJSON
                       nixosSocketEval.config.users.users.${hostState.user}.extraGroups;
@@ -690,6 +752,17 @@
                   # binds the socket, and needs none under socket activation.
                   test "$nixosClassGroups" = '["ci"]'
                   test "$nixosSocketGroups" = '[]'
+                  # The darwin account joins the named class group as one of
+                  # its members, nothing is made of a decimal gid, and a group
+                  # nix-darwin does not manage is refused by name.
+                  test "$darwinClassGroupMembers" = '["bob","${hostState.user}"]' \
+                    || { echo "darwin ci members: $darwinClassGroupMembers" >&2; exit 1; }
+                  test "$darwinGidGroupDeclared" = 'false'
+                  test "$darwinClassGroupFailures" = '[]' \
+                    || { echo "darwin class group failures: $darwinClassGroupFailures" >&2; exit 1; }
+                  printf '%s' "$darwinUnknownClassGroupFailures" | grep -F '`github-runners`' \
+                    || { echo "darwin unknown class group failures: $darwinUnknownClassGroupFailures" >&2; exit 1; }
+                  printf '%s' "$darwinUnknownClassGroupFailures" | grep -F 'users.knownGroups'
                   test "$nixosSocketSockets" = '["runquotad.socket","runquotad-class-ci.socket","runquotad-class-gpu.socket"]'
                   # The service is started only through the socket, serves
                   # the same endpoint, and carries the idle period.
