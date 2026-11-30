@@ -29,7 +29,20 @@ The NixOS module does it through `extraGroups`, and not under socket
 activation, where systemd applies the group. The nix-darwin module, whose
 daemon always binds its sockets, does it through `users.groups.<name>.members`;
 nix-darwin manages only the groups in `users.knownGroups`, so the module fails
-evaluation for a group not listed there.
+evaluation for a group not listed there. Its member entry merges with the
+host's own: listing the daemon's account there too lists it twice, and
+`lib.mkForce` on that group's `members` drops the module's entry.
+
+Under socket activation the class sockets are systemd's, and a NixOS switch
+never restarts a changed `.socket` unit, nor compares a service that is not
+running (an idle socket-activated daemon). So the NixOS module adds
+`runquotad-class-sockets.service`, a oneshot that stays active and is
+restarted by a switch that changes any class socket's owner, group or mode:
+it compares each class socket with its declaration and, for one that differs,
+stops the daemon and restarts that socket unit. While the daemon runs the
+same change restarts it rather than reloading it. `nix/tests/class-socket-switch.nix`
+(`checks.<linux system>.nixos-class-socket-switch`) is a NixOS VM test of both
+cases; it is the only test here that boots a machine.
 
 The daemon never creates either directory itself. A path any caller can create
 is a path any caller can create *differently*, so the owner, the group and the
@@ -70,5 +83,6 @@ Nix half is held on every change without building the flake's check.
 `nix-darwin` is not a direct input of this flake; the check reaches it through
 `inputs.nixos-modules.inputs.nix-darwin`, and a full `darwinSystem` evaluation
 succeeds through that path. Neither module has been *activated* on a real host
-by this repository's tests — evaluation is what is claimed here, and it is
-claimed equally for both.
+by this repository's tests. Apart from the NixOS VM test of a class socket
+switch above, which activates the NixOS module in a VM, evaluation is what is
+claimed here; the nix-darwin module has only been evaluated.

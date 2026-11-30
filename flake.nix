@@ -539,6 +539,16 @@
             # Keep the original complete hook, with its native source inputs.
             pre-commit-check = pre-commit-check.overrideAttrs (_: buildSourceEnv);
             package-build = runquota;
+          }
+          # A switch that changes a class socket, in a NixOS VM (Linux only:
+          # it boots a VM). Built from the nixpkgs the NixOS evaluations use.
+          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            nixos-class-socket-switch = import ./nix/tests/class-socket-switch.nix {
+              nixosTest = inputs.nixos-modules.inputs.nixpkgs.legacyPackages.${system}.testers.runNixOSTest;
+              runquotadModule = self.nixosModules.runquotad;
+            };
+          }
+          // {
 
             # Both install steps, put through their real module systems and
             # asserted on their OUTPUT. The strings compared here are the

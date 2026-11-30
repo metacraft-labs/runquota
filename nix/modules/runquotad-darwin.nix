@@ -166,7 +166,11 @@ in
         `users.knownGroups`, so such a group must be declared there with a
         `gid`, or the evaluation fails naming it. A decimal gid joins
         nothing. The daemon gains a group it newly joined when it next
-        starts, not at a reload.
+        starts, not at a reload: activation prints the refused reload and
+        how to restart it. The module's entry merges with the members the
+        host declares, so a host that lists the daemon's account there too
+        lists it twice, and one that sets that group's `members` with
+        `lib.mkForce` drops the module's entry and the daemon's membership.
       '';
     };
   };
@@ -237,9 +241,15 @@ in
     ''
     + lib.optionalString (cfg.hostConfig != null) ''
       # A changed budget is a RELOAD, never a restart: the running daemon
-      # keeps every session and lease. No daemon answering is not an error.
-      RUNQUOTA_SOCKET='${endpointDir}/${hostState.endpointSocketName}' \
-        '${cfg.package}/bin/runquota' config reload || true
+      # keeps every session and lease. A reload that does not happen fails
+      # no activation (no daemon answering is not an error), but it is
+      # printed: the daemon may have refused the file, for example a class
+      # socket group its running process does not hold yet.
+      if ! reloadOutput=$(RUNQUOTA_SOCKET='${endpointDir}/${hostState.endpointSocketName}' \
+        '${cfg.package}/bin/runquota' config reload 2>&1); then
+        printf 'runquotad did not reload %s:\n%s\n' '${hostConfigLib.path}' "$reloadOutput" >&2
+        printf 'If runquotad is running, restart it to apply the file: sudo launchctl kickstart -k system/org.metacraft-labs.runquotad\n' >&2
+      fi
     '';
 
     # A LINK INTO THE STORE, on purpose: `runquota config set` refuses a
