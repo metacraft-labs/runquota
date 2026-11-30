@@ -228,10 +228,12 @@ behaviour, where any client may name any class. `runquota pressure report
 gives every declared class a socket that only its user can reach and ignores
 the socket keys: its directory is the user's alone.
 
-The reader accepts exactly this shape: a `schema` string, positive integers in
-`[machine]` and `[pools]`, `_` between digits, the `[admission]` keys above
-(plain double-quoted strings without escapes, and `order` as a one-line
-array of them), and `#` comments. Anything else
+The reader accepts exactly this shape: an optional `schema` string; the
+tables `[machine]`, `[pools]`, `[admission]`, `[reservation.<class>]`,
+`[memory]`, `[enforcement]` and `[benchmark]`, each with only its own keys
+and each value in the form its key documents (an integer may put `_`
+between digits, a string is plain double-quoted without escapes, an array
+fits on one line); and `#` comments. Anything else
 is refused with the file and line, and the daemon exits **2** without starting,
 because a budget file that was half-read would look configured when it is not.
 A missing file is not an error, and the daemon never creates the file or its
