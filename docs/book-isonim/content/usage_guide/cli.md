@@ -7,6 +7,7 @@ order: 2
 ```text
 usage:
   runquota --version
+  runquota --help
   runquota status [--json]
   runquota sessions --json
   runquota leases --json
@@ -29,9 +30,11 @@ usage:
   runquota acquire --cpu MILLI --mem SIZE [--label TEXT] [--machine ID] [--stats-key KEY] [--benchmark] [-- COMMAND [ARG...]]
 ```
 
-There is no `--help`. Any invocation the CLI does not recognise prints this
-usage and exits **0** — so if you get the usage back, look at what you typed.
-`--version` is accepted only as the sole argument.
+`runquota --help` prints this usage on stdout and exits **0**. Any other
+invocation the CLI does not recognise, no arguments at all included, is a usage
+error: the usage goes to stderr and the exit is **2**, as for a bad argument to
+any verb below. `--version` and `--help` are accepted only as the sole
+argument.
 
 The `stats` verbs have a page of their own:
 [Reading the history](/usage_guide/stats).
@@ -53,9 +56,9 @@ The `stats` verbs have a page of their own:
 | `runquota daemon status` | Same as `status`. |
 
 > **`--json` is mandatory** on `sessions`, `leases`, `topology` and
-> `observations`. Without it you fall through to the usage text and a zero exit
-> — which is easy to mistake for "there is nothing to report". These four have
-> no text renderer; the JSON *is* the answer.
+> `observations`. Without it the invocation is a
+> [usage error](#the-runquota-cli). These four have no text renderer; the JSON
+> *is* the answer.
 
 ### Session group counters
 

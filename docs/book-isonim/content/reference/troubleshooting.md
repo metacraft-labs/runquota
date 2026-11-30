@@ -118,11 +118,12 @@ Set `RUNQUOTA_STRICT=1` to make the launcher refuse instead (exit 1, the
 command is not started), for example in CI, where work outside the budget is
 worse than work that does not start.
 
-## `runquota <something>` printed the usage text and exited 0
+## `runquota <something>` printed the usage text and exited 2
 
-The CLI has no `--help`; usage is what you get for anything it does not
-recognise. The most common cause is a missing `--json` — `sessions`, `leases`,
-`topology` and `observations` all require it and have no text renderer.
+The CLI did not recognise the invocation, a
+[usage error](/usage_guide/cli#the-runquota-cli). The most common cause is a
+missing `--json` — `sessions`, `leases`, `topology` and `observations` all
+require it and have no text renderer.
 
 ## Lease counts look wrong after a client crashed
 
