@@ -5421,20 +5421,30 @@ const MaxRememberedExecutions = 4096
 proc afterExecutionIds(daemon: RunQuotaDaemon; lease: LeaseRow;
                        sizing: FinishSizing): Option[seq[string]] =
   ## The client's `after` list (lease ids of its own session) as the
-  ## execution ids this daemon recorded for those leases. A lease of
-  ## another session, one that never finished, or one evicted from
-  ## ``observationExecutionIds`` is dropped: the list may only name
-  ## executions of the same run, and the daemon cannot vouch for one it no
-  ## longer remembers. Declared-but-empty stays declared (``some(@[])``).
+  ## execution ids this daemon recorded for those leases.
+  ## Declared-but-empty stays declared (``some(@[])``).
+  ##
+  ## A LIST WITH ONE ID THIS DAEMON CANNOT TRANSLATE IS NOT DECLARED AT ALL
+  ## (``none``, stored NULL): a lease of another session, one that never
+  ## finished, or one evicted from ``observationExecutionIds``. Dropping
+  ## only that id used to store the rest as the declared list, and the
+  ## sizing replay then made the execution ready when the remaining
+  ## prerequisites finished -- possibly before the dropped one, so the
+  ## replayed peak and makespan were computed for a dependency graph the
+  ## build did not have, with nothing recording that an edge was lost. With
+  ## no list the replay falls back to its positional order, which keeps
+  ## every earlier execution ahead of this one.
   if not sizing.afterKnown:
     return none(seq[string])
   var ids: seq[string] = @[]
   for raw in sizing.afterLeases:
-    if daemon.observationExecutionIds.hasKey(raw):
-      let entry = daemon.observationExecutionIds[raw]
-      if entry.sessionId == lease.sessionId.value and
-          entry.executionId notin ids:
-        ids.add(entry.executionId)
+    if not daemon.observationExecutionIds.hasKey(raw):
+      return none(seq[string])
+    let entry = daemon.observationExecutionIds[raw]
+    if entry.sessionId != lease.sessionId.value:
+      return none(seq[string])
+    if entry.executionId notin ids:
+      ids.add(entry.executionId)
   some(ids)
 
 proc captureObservation(daemon: var RunQuotaDaemon; lease: LeaseRow;
