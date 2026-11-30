@@ -32,9 +32,14 @@
 ## * macOS memory: the libproc tree reader (`runquota_host_macos`
 ##   `sampleMacosProcessTreeTelemetryNative`) sums `pti_resident_size`;
 ##   taking the maximum instead fails job_peak_is_tree_sum.
-## * `after` over the wire: a finish naming an earlier lease of its session
-##   records that lease's execution id; one naming another session's lease
-##   records nothing for it. Mutation: storing the lease ids verbatim.
+## * `after` over the wire: a finish naming earlier leases of its session
+##   records their execution ids. A list with one id the daemon cannot
+##   translate -- another session's lease, or a lease that never finished
+##   -- is stored NULL, not declared, so the replay falls back to its
+##   positional order instead of reading a list that lost an edge.
+##   Mutations: storing the lease ids verbatim fails the translation;
+##   dropping only the untranslatable id (the old rule) stores the rest as
+##   a declared list and fails both NULL checks.
 ## * quantile_and_baseline_reported and
 ##   offline_replay_matches_daemon: see the cases.
 ## * Capture off: `sizing` and `profile` answer `capture-off` with exit 4,
@@ -341,8 +346,15 @@ when defined(linux) or defined(macosx):
         lease.id.value
       let first = session.runOne("first")
       let foreignLease = foreign.runOne("foreign")
+      # THE CONTROL: every id translates, so the list is declared.
       discard session.runOne("second", FinishSizing(afterKnown: true,
-        afterLeases: @[first, foreignLease, 999_999'u64]))
+        afterLeases: @[first]))
+      # One id of no lease of this session: the whole list is not declared.
+      discard session.runOne("unknown", FinishSizing(afterKnown: true,
+        afterLeases: @[first, 999_999'u64]))
+      # One lease of ANOTHER session: likewise.
+      discard session.runOne("foreign-edge", FinishSizing(afterKnown: true,
+        afterLeases: @[first, foreignLease]))
       discard session.runOne("root", FinishSizing(afterKnown: true))
       session.closeSession()
       foreign.closeSession()
@@ -354,6 +366,8 @@ when defined(linux) or defined(macosx):
         ids[row.commandStatsId] = row
       check ids["first"].afterExecutionIds.isNone
       check ids["second"].afterExecutionIds == some(@[ids["first"].executionId])
+      check ids["unknown"].afterExecutionIds.isNone
+      check ids["foreign-edge"].afterExecutionIds.isNone
       check ids["root"].afterExecutionIds == some(newSeq[string]())
       for run in store.readRuns():
         if run.runId == ids["first"].runId:
