@@ -4314,7 +4314,11 @@ proc openObservationRun(daemon: var RunQuotaDaemon; session: SessionRow) =
       if session.project.len > 0: some(session.project) else: none(string),
     entryPoint:
       if session.entryPoint.len > 0: some(session.entryPoint)
-      else: none(string)
+      else: none(string),
+    # THE SESSION'S OWNER, FROM PEER CREDENTIALS (schema 10), so a run with
+    # no executions is still its owner's: sizing scopes candidate runs by
+    # it. Its `users` row was queued at the Hello, ahead of this one.
+    ownerUid: ownerIdOf(session.peer)
   ))
 
 proc selfReportExecutionKey(id: LeaseId): string =
@@ -4812,7 +4816,9 @@ proc captureDeferredBatch(daemon: var RunQuotaDaemon;
     gitCommit: none(string),
     gitBranch: none(string),
     captureCompleteness: msg.completeness,
-    droppedObservations: int64(msg.droppedObservations) + int64(contradictory)
+    droppedObservations: int64(msg.droppedObservations) + int64(contradictory),
+    # From peer credentials, like the rows' own `owner_uid` below.
+    ownerUid: ownerIdOf(context.peer)
   ))
   for record in msg.records:
     let startedAt = int64(record.startedAtUnixMillis)
