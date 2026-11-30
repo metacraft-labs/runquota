@@ -397,6 +397,10 @@ package runquota:
       when not defined(windows):
         if name == "t_shared_endpoint_second_uid":
           appendRegisteredActionToolIdentityRefs(executed.id, ["chmod", "cp", "mv", "rm", "printf"])
+        elif name == "t_participant_reads_aggregates_only":
+          # Its build users run these from the Nix store (`requiredFixtureTools`).
+          appendRegisteredActionToolIdentityRefs(executed.id,
+            ["chmod", "cp", "rm", "printf", "id", "grep"])
       run("test-" & name, build = executed.id, owningPackage = "runquota")
       testRuns.add(executed)
     discard collect("test-builds", testBuilds)
