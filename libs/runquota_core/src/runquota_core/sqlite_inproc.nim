@@ -171,6 +171,11 @@ type
   ExtendedCodes = proc (db: Db; onoff: cint): cint {.cdecl, gcsafe.}
   LibVersion = proc (): cstring {.cdecl, gcsafe.}
   LibInt = proc (): cint {.cdecl, gcsafe.}
+  AuthorizerFn = proc (userData: pointer; action: cint;
+                       a1, a2, a3, a4: cstring): cint {.cdecl, gcsafe.}
+  SetAuthorizer = proc (db: Db; fn: AuthorizerFn;
+                        userData: pointer): cint {.cdecl, gcsafe.}
+  LimitFn = proc (db: Db; id: cint; value: cint): cint {.cdecl, gcsafe.}
 
 var
   sqlOpen: OpenV2
@@ -200,6 +205,8 @@ var
   sqlLibVersion: LibVersion
   sqlLibVersionNumber: LibInt
   sqlThreadsafe: LibInt
+  sqlSetAuthorizer: SetAuthorizer
+  sqlLimit: LimitFn
   libraryLoaded = false
   libraryReportBuffer: array[1024, char]
     ## Which library was loaded, or why none was. A fixed buffer and not a
@@ -260,6 +267,11 @@ proc loadFrom(path: string; problem: var string): bool =
   bindSym(sqlLibVersion, "sqlite3_libversion")
   bindSym(sqlLibVersionNumber, "sqlite3_libversion_number")
   bindSym(sqlThreadsafe, "sqlite3_threadsafe")
+  # The guard on an extension declaration (``runConfinedSqlScript``). A
+  # library built without the authorizer (SQLITE_OMIT_AUTHORIZATION) is
+  # refused like one missing any other function RunQuota calls.
+  bindSym(sqlSetAuthorizer, "sqlite3_set_authorizer")
+  bindSym(sqlLimit, "sqlite3_limit")
   let version = int(sqlLibVersionNumber())
   if version < minimumSqliteVersion:
     problem = path & ": SQLite " & $sqlLibVersion() & " is older than " &
@@ -803,6 +815,41 @@ proc rollbackIfOpen(db: Db) =
   if not db.isNil and sqlGetAutocommit(db) == 0:
     discard execSimple(db, "rollback")
 
+proc execScript(db: Db; sql: string; output: var string): SqlOutcome =
+  ## Runs the statements of ``sql`` on ``db`` one by one, stopping at the
+  ## first that fails, every row appended to ``output``.
+  var remaining = 0
+  let text = cstring(sql)
+  var cursor = text
+  let total = sql.len
+  while true:
+    remaining = total - (cast[int](cursor) - cast[int](text))
+    if remaining <= 0:
+      break
+    var stmt: Stmt = nil
+    var tail: cstring = nil
+    # THE LENGTH INCLUDES THE TERMINATOR (a Nim string is NUL-terminated).
+    # Without it SQLite cannot tell the text is terminated and copies the
+    # whole remainder before compiling one statement, which made a script
+    # of N statements cost O(N^2): a seeded store of a hundred thousand
+    # rows took minutes to write.
+    if sqlPrepare(db, cursor, cint(remaining + 1), addr stmt, addr tail) !=
+        SQLITE_OK:
+      return failure(db, "")
+    if tail.isNil or tail == cursor:
+      if not stmt.isNil:
+        discard sqlFinalize(stmt)
+      break
+    cursor = tail
+    if stmt.isNil:
+      # Whitespace or a comment: nothing to run.
+      continue
+    let stepped = stepAll(db, stmt, output)
+    discard sqlFinalize(stmt)
+    if not stepped.ok:
+      return stepped
+  SqlOutcome(ok: true)
+
 proc runSqlScript*(path, sql: string): SqlOutcome {.gcsafe.} =
   ## Runs a script of SQL text against ``path`` on a fresh connection, the
   ## way the ``sqlite3`` tool ran it with ``-batch -bail``: statement by
@@ -820,43 +867,86 @@ proc runSqlScript*(path, sql: string): SqlOutcome {.gcsafe.} =
       return
     defer: closeConnection(db)
     var output = ""
-    var remaining = 0
-    let text = cstring(sql)
-    var cursor = text
-    let total = sql.len
-    while true:
-      remaining = total - (cast[int](cursor) - cast[int](text))
-      if remaining <= 0:
-        break
-      var stmt: Stmt = nil
-      var tail: cstring = nil
-      # THE LENGTH INCLUDES THE TERMINATOR (a Nim string is NUL-terminated).
-      # Without it SQLite cannot tell the text is terminated and copies the
-      # whole remainder before compiling one statement, which made a script
-      # of N statements cost O(N^2): a seeded store of a hundred thousand
-      # rows took minutes to write.
-      if sqlPrepare(db, cursor, cint(remaining + 1), addr stmt, addr tail) !=
-          SQLITE_OK:
-        result = failure(db, "")
-        result.output = output
-        return
-      if tail.isNil or tail == cursor:
-        if not stmt.isNil:
-          discard sqlFinalize(stmt)
-        break
-      cursor = tail
-      if stmt.isNil:
-        # Whitespace or a comment: nothing to run.
-        continue
-      let stepped = stepAll(db, stmt, output)
-      discard sqlFinalize(stmt)
-      if not stepped.ok:
-        # The close in the ``defer`` rolls back whatever was open, exactly as
-        # the tool's exit did.
-        result = stepped
-        result.output = output
-        return
-    result = SqlOutcome(ok: true, output: output)
+    result = execScript(db, sql, output)
+    # The close in the ``defer`` rolls back whatever a failure left open,
+    # exactly as the tool's exit did.
+    result.output = output
+
+const
+  SQLITE_DENY = 1.cint
+  SQLITE_LIMIT_ATTACHED = 7.cint
+  authCreateIndex = 1.cint
+  authCreateTable = 2.cint
+  authInsert = 18.cint
+  authRead = 20.cint
+  authSelect = 21.cint
+  authUpdate = 23.cint
+  authAlterTable = 26.cint
+  authFunction = 31.cint
+    ## The action codes of https://www.sqlite.org/c3ref/c_alter_table.html
+    ## that the confined phase may allow. Every other code -- attach,
+    ## detach, pragma, transaction, savepoint, every drop, delete, trigger,
+    ## view, virtual table, temp object, reindex, analyze -- is denied.
+
+proc confinedAuthorizer(userData: pointer; action: cint;
+                        a1, a2, a3, a4: cstring): cint {.cdecl, gcsafe.} =
+  ## Allows creating, altering and indexing ONE table of the main database
+  ## and the schema writes those imply; denies everything else. A denial
+  ## fails the statement's prepare with "not authorized", so the script
+  ## stops there and the connection's close rolls the transaction back.
+  ##
+  ## ``a1`` .. ``a4`` are as https://www.sqlite.org/c3ref/set_authorizer.html
+  ## gives them per action; ``a3`` is the database name.
+  let table = cast[ptr string](userData)[]
+  proc text(c: cstring): string = (if c.isNil: "" else: $c)
+  let mainDb = text(a3) == "main"
+  let allowed =
+    case action
+    of authCreateTable: mainDb and text(a1) == table
+    of authAlterTable: text(a1) == "main" and text(a2) == table
+    of authCreateIndex:
+      mainDb and text(a2) == table and text(a1).startsWith(table & "__")
+    of authInsert, authUpdate:
+      # The schema table, which creating or altering a table writes.
+      mainDb and text(a1) in ["sqlite_master", "sqlite_schema"]
+    of authRead, authSelect, authFunction: true
+    else: false
+  if allowed: SQLITE_OK else: SQLITE_DENY
+
+proc runConfinedSqlScript*(path, before, confined, after,
+                           table: string): SqlOutcome {.gcsafe.} =
+  ## Runs ``before``, then ``confined``, then ``after`` on ONE fresh
+  ## connection, stopping at the first failure; a failure anywhere rolls
+  ## back whatever transaction the scripts opened. While ``confined`` runs,
+  ## an authorizer allows only creating, altering and indexing ``table``
+  ## (``confinedAuthorizer``), and the connection may attach no database
+  ## at all (``SQLITE_LIMIT_ATTACHED`` 0, for every phase).
+  ##
+  ## For DDL RunQuota composed from a client's declaration: the composer is
+  ## what keeps client text out of the statement, and this is the second
+  ## guard, for the day the composer is wrong.
+  {.cast(gcsafe).}:
+    var db: Db = nil
+    result = openConnection(path, db)
+    if not result.ok:
+      return
+    defer: closeConnection(db)
+    discard sqlLimit(db, SQLITE_LIMIT_ATTACHED, 0)
+    var output = ""
+    result = execScript(db, before, output)
+    if not result.ok:
+      result.output = output
+      return
+    var guarded = table
+    if sqlSetAuthorizer(db, confinedAuthorizer, addr guarded) != SQLITE_OK:
+      return failure(db, "installing the authorizer")
+    result = execScript(db, confined, output)
+    discard sqlSetAuthorizer(db, nil, nil)
+    if not result.ok:
+      result.output = output
+      return
+    result = execScript(db, after, output)
+    result.output = output
 
 proc runOnLease(db: Db; statements: openArray[BoundStatement];
                 transaction: bool; output: var string): SqlOutcome =

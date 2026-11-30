@@ -5,10 +5,12 @@ import runquota_protocol/client_namespaces
 import runquota_protocol/virtual_machines
 import runquota_codec
 import runquota_core
+import runquota_core/extension_schema
 
 export protocolTypes
 export client_namespaces
 export virtual_machines
+export extension_schema
 
 const libraryName* = "runquota_protocol"
 const RqspMagic* = "RQSP"
@@ -20,7 +22,11 @@ const ClassSocketsServed* = defined(linux)
   ## each platform has to be shown to do before its daemon relies on it.
   ## Until then a daemon elsewhere announces `ClassesMinor` and keeps that
   ## minor's behaviour (the class block accepted on its one socket).
-const RqspProtocolMinor* = (when ClassSocketsServed: 14'u16 else: 14'u16)
+const RqspProtocolMinor* = (when ClassSocketsServed: 15'u16 else: 15'u16)
+  ## MINOR 15 (`ExtensionSchemaMinor`) ON BOTH ARMS, as minor 14
+  ## (`MemoryCapMinor`) was before it: the declarative extension ladder is
+  ## every platform's.
+  ##
   ## MINOR 14 (`MemoryCapMinor`) ON BOTH ARMS. The memory cap is a feature of
   ## every platform's daemon (the daemon computes the figure; each OS's
   ## launcher enforces it with its own mechanism), so a daemon that does not
@@ -197,6 +203,21 @@ const MemoryCapMinor* = 14'u16
   ##   only on a connection whose client announced this minor or above. An
   ##   older client announces nothing and is sent exactly the bytes minor 13
   ##   sent it.
+const ExtensionSchemaMinor* = 15'u16
+  ## The first minor at which `DeclareExtension` carries an extension's
+  ## ladder AS DATA (`runquota_core/extension_schema`): steps of
+  ## create-table, add-column and create-index operations, which the daemon
+  ## turns into DDL itself. Below it the ladder was SQL text the daemon ran
+  ## with its own rights on the whole store. In both directions:
+  ##
+  ## * A DAEMON at this minor reads the data form from a client that
+  ##   announced this minor or above (`ClientMinorToken`), and answers any
+  ##   other client's `DeclareExtension` -- which carries SQL -- with
+  ##   `refused-format`, running none of it.
+  ## * A CLIENT sends the data form to a daemon at this minor or above, and
+  ##   to an older daemon the DDL `extension_schema.composeLadder` renders
+  ##   from the same steps, so what that daemon runs is still RunQuota's
+  ##   composition and not text a product wrote.
 const ClientMinorToken* = "rqsp-minor="
   ## The `Hello.desiredCapabilities` token by which a client announces the
   ## protocol minor it decodes (`rqsp-minor=14`): what lets a daemon add
@@ -1915,19 +1936,122 @@ proc wireReal*(value: float64): ExtensionCellWire =
 proc wireRealValue*(cell: ExtensionCellWire): float64 =
   cast[float64](cell.realBits)
 
-proc encodeDeclareExtension*(msg: DeclareExtensionMessage): string =
+proc writeLiteral(w: var BinaryWriter; value: ExtensionLiteral) =
+  ## An extension-row cell (`encodeExtensionRow`'s layout).
+  case value.kind
+  of elkText:
+    w.writeU8(uint8(ord(extCellText)))
+    w.writeString(value.text)
+    w.writeU64(0'u64)
+    w.writeU64(0'u64)
+  of elkInteger:
+    w.writeU8(uint8(ord(extCellInt)))
+    w.writeString("")
+    w.writeU64(cast[uint64](value.integer))
+    w.writeU64(0'u64)
+  of elkReal:
+    w.writeU8(uint8(ord(extCellReal)))
+    w.writeString("")
+    w.writeU64(0'u64)
+    w.writeU64(cast[uint64](value.real))
+
+proc readLiteral(r: var BinaryReader; value: var ExtensionLiteral): bool =
+  ## A NULL cell is not a literal: a default or an allowed value is a value.
+  var kindRaw: uint8
+  var text: string
+  var number, realBits: uint64
+  if not r.readU8(kindRaw): return false
+  if not r.readString(text): return false
+  if not r.readU64(number): return false
+  if not r.readU64(realBits): return false
+  if kindRaw == uint8(ord(extCellText)):
+    value = ExtensionLiteral(kind: elkText, text: text)
+  elif kindRaw == uint8(ord(extCellInt)):
+    value = ExtensionLiteral(kind: elkInteger, integer: cast[int64](number))
+  elif kindRaw == uint8(ord(extCellReal)):
+    value = ExtensionLiteral(kind: elkReal, real: cast[float64](realBits))
+  else:
+    return false
+  true
+
+proc writeColumnSpec(w: var BinaryWriter; spec: ExtensionColumnSpec) =
+  w.writeString(spec.name)
+  w.writeU8(uint8(ord(spec.columnType)))
+  w.writeU8((if spec.required: 1'u8 else: 0'u8) or
+    (if spec.hasDefault: 2'u8 else: 0'u8))
+  if spec.hasDefault:
+    w.writeLiteral(spec.defaultValue)
+  w.writeU32(uint32(spec.allowedValues.len))
+  for value in spec.allowedValues:
+    w.writeLiteral(value)
+
+proc readColumnSpec(r: var BinaryReader; spec: var ExtensionColumnSpec): bool =
+  var name: string
+  var typeRaw, flags: uint8
+  var count: uint32
+  if not r.readString(name): return false
+  if not r.readU8(typeRaw): return false
+  if typeRaw < uint8(ord(low(ExtensionColumnType))) or
+      typeRaw > uint8(ord(high(ExtensionColumnType))):
+    return false
+  if not r.readU8(flags): return false
+  # AN UNKNOWN FLAG IS REFUSED, NOT IGNORED: a later minor that gives a
+  # bit a meaning must not have it silently dropped by this one.
+  if (flags and not 3'u8) != 0: return false
+  spec = ExtensionColumnSpec(name: name,
+    columnType: ExtensionColumnType(typeRaw),
+    required: (flags and 1'u8) != 0, hasDefault: (flags and 2'u8) != 0)
+  if spec.hasDefault and not r.readLiteral(spec.defaultValue): return false
+  if not r.readU32(count): return false
+  if count > uint32(maxExtensionAllowedValues): return false
+  for _ in 0 ..< count:
+    var value: ExtensionLiteral
+    if not r.readLiteral(value): return false
+    spec.allowedValues.add(value)
+  true
+
+proc encodeDeclareExtension*(msg: DeclareExtensionMessage;
+                             asData = true): string =
+  ## ``asData``: the ladder as data, for a daemon at `ExtensionSchemaMinor`
+  ## or above (``msg.steps``). Otherwise the SQL form an older daemon reads
+  ## (``msg.migrations``).
   var w = writer()
   w.writeU64(msg.sessionId.value)
   w.writeString(msg.extensionId)
   w.writeString(msg.owner)
   w.writeU32(msg.schemaVersion)
-  w.writeU32(uint32(msg.migrations.len))
-  for step in msg.migrations:
-    w.writeString(step)
+  if not asData:
+    w.writeU32(uint32(msg.migrations.len))
+    for step in msg.migrations:
+      w.writeString(step)
+    return w.data
+  w.writeU32(uint32(msg.steps.len))
+  for step in msg.steps:
+    w.writeU32(uint32(step.operations.len))
+    for op in step.operations:
+      w.writeU8(extensionOperationWireKind(op.kind))
+      case op.kind
+      of eokCreateTable:
+        w.writeU32(uint32(op.columns.len))
+        for spec in op.columns:
+          w.writeColumnSpec(spec)
+      of eokAddColumn:
+        w.writeColumnSpec(op.column)
+      of eokCreateIndex:
+        w.writeString(op.indexName)
+        w.writeU8(if op.unique: 1'u8 else: 0'u8)
+        w.writeU32(uint32(op.indexColumns.len))
+        for name in op.indexColumns:
+          w.writeString(name)
   w.data
 
 proc decodeDeclareExtension*(payload: string;
-                             msg: var DeclareExtensionMessage): bool =
+                             msg: var DeclareExtensionMessage;
+                             asData = true): bool =
+  ## ``asData``: read the ladder as data (a client that announced
+  ## `ExtensionSchemaMinor` or above); otherwise as SQL text, which a daemon
+  ## at that minor reads only to refuse. Every count is bounded before
+  ## anything is allocated for it, and trailing bytes are refused.
   var r = reader(payload)
   var sessionRaw: uint64
   var extensionId, owner: string
@@ -1938,18 +2062,60 @@ proc decodeDeclareExtension*(payload: string;
   if not r.readU32(schemaVersion): return false
   if not r.readU32(stepCount): return false
   if stepCount > uint32(MaxExtensionMigrations): return false
-  var migrations: seq[string] = @[]
-  for _ in 0 ..< stepCount:
-    var step: string
-    if not r.readString(step): return false
-    migrations.add(step)
   msg = DeclareExtensionMessage(
     sessionId: sessionId(sessionRaw),
     extensionId: extensionId,
     owner: owner,
-    schemaVersion: schemaVersion,
-    migrations: migrations)
-  true
+    schemaVersion: schemaVersion)
+  if not asData:
+    for _ in 0 ..< stepCount:
+      var step: string
+      if not r.readString(step): return false
+      msg.migrations.add(step)
+    return r.remaining == 0
+  for _ in 0 ..< stepCount:
+    var opCount: uint32
+    if not r.readU32(opCount): return false
+    if opCount > uint32(maxExtensionOperationsPerStep): return false
+    var step = ExtensionStep()
+    for _ in 0 ..< opCount:
+      var kindRaw: uint8
+      if not r.readU8(kindRaw): return false
+      if kindRaw == extensionOperationWireKind(eokCreateTable):
+        var count: uint32
+        if not r.readU32(count): return false
+        if count > uint32(maxExtensionColumnsPerTable): return false
+        var op = ExtensionOperation(kind: eokCreateTable)
+        for _ in 0 ..< count:
+          var spec: ExtensionColumnSpec
+          if not r.readColumnSpec(spec): return false
+          op.columns.add(spec)
+        step.operations.add(op)
+      elif kindRaw == extensionOperationWireKind(eokAddColumn):
+        var spec: ExtensionColumnSpec
+        if not r.readColumnSpec(spec): return false
+        step.operations.add(ExtensionOperation(kind: eokAddColumn,
+          column: spec))
+      elif kindRaw == extensionOperationWireKind(eokCreateIndex):
+        var name: string
+        var unique: uint8
+        var count: uint32
+        if not r.readString(name): return false
+        if not r.readU8(unique): return false
+        if unique > 1'u8: return false
+        if not r.readU32(count): return false
+        if count > uint32(maxExtensionIndexColumns): return false
+        var op = ExtensionOperation(kind: eokCreateIndex, indexName: name,
+          unique: unique == 1'u8)
+        for _ in 0 ..< count:
+          var column: string
+          if not r.readString(column): return false
+          op.indexColumns.add(column)
+        step.operations.add(op)
+      else:
+        return false
+    msg.steps.add(step)
+  r.remaining == 0
 
 proc encodeExtensionDeclared*(msg: ExtensionDeclaredMessage): string =
   var w = writer()

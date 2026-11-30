@@ -161,6 +161,18 @@ schema version and a forward-only migration ladder. RunQuota creates
 `ext_<extension_id>`, migrates it forward, accepts an older client unchanged,
 and refuses one declaring a version it cannot reach.
 
+**The ladder is data, never SQL.** Each step lists operations of three kinds:
+create the table (once, first), add a column, create an index. A column has a
+name, a type (`text`, `integer`, `real` or `blob`), whether it is required,
+and optionally a default and a set of allowed values. RunQuota writes the DDL
+itself, always adding the `host_id`/`execution_id` key and the foreign key to
+`executions`, and runs it on a connection that may touch only the extension's
+own table: no other table, no `attach`, no `pragma`, no transaction control.
+A ladder that breaks a rule is refused as `refused-format` before anything
+runs. A client older than protocol minor 15 sends its ladder as SQL text; the
+daemon refuses that as `refused-format` too and runs none of it, because the
+text would otherwise run with the daemon's rights on every user's rows.
+
 **RunQuota never interprets an extension column.** It creates, migrates, prunes
 and merges those tables; what is in them is the declaring product's business.
 That is structural rather than a matter of care: no concrete extension table

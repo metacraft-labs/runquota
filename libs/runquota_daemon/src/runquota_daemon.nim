@@ -4575,7 +4575,13 @@ proc toDeclaration(msg: DeclareExtensionMessage): ExtensionDeclaration =
     extensionId: msg.extensionId,
     owner: msg.owner,
     schemaVersion: int64(msg.schemaVersion),
-    migrations: msg.migrations)
+    steps: msg.steps)
+
+proc declaresAsData(context: ConnectionContext): bool =
+  ## Whether this connection's `DeclareExtension` carries its ladder as data
+  ## (`ExtensionSchemaMinor`). A client below that minor sends SQL text,
+  ## which this daemon reads only to refuse.
+  context.clientMinor >= ExtensionSchemaMinor
 
 var declarationLock: Lock
   ## Serializes the store half of every `DeclareExtension`, which runs
@@ -4615,9 +4621,21 @@ proc prepareDeclaration(store: ObservationStore; captureOn: bool;
       store.isNil:
     return
   var msg: DeclareExtensionMessage
-  if not decodeDeclareExtension(frame.payload, msg):
+  if not decodeDeclareExtension(frame.payload, msg,
+      asData = context.declaresAsData()):
     return
   if not context.ownsSession(msg.sessionId.value):
+    return
+  if not context.declaresAsData():
+    # AN SQL LADDER IS REFUSED, AND NONE OF IT RUNS. It is client text, and
+    # a step of it ran with this daemon's rights on every table of the
+    # store: it could drop the spine's immutability triggers or attach a
+    # file of the client's choosing. Nothing reaches the store.
+    result.outcome = eoRefusedFormat
+    result.present = true
+    result.requestId = frame.header.requestId
+    result.status = store.status
+    result.report = store.report
     return
   acquire(declarationLock)
   try:
@@ -4641,9 +4659,10 @@ proc declareClientExtension(daemon: var RunQuotaDaemon;
   ## Register a client's extension (M17), answering with the store's own
   ## outcome.
   ##
-  ## RUNQUOTA DOES NOT READ THE LADDER. The migration statements are the
-  ## product's, run verbatim; nothing here parses them, and nothing here
-  ## knows what a column of this extension means (OS-5). Every refusal the
+  ## RUNQUOTA COMPOSES THE LADDER'S DDL ITSELF, from the declarative steps
+  ## the client sent (`ExtensionSchemaMinor`); a client's SQL text is
+  ## refused in `prepareDeclaration` and never run. Nothing here knows what
+  ## a column of this extension means (OS-5). Every refusal the
   ## store can make is passed through by NAME, because "refused" and
   ## "accepted an older client" must never be told apart by their side
   ## effects alone.
@@ -4753,7 +4772,7 @@ proc recordClientExtensionRow(daemon: var RunQuotaDaemon;
       extensionId: msg.extensionId,
       owner: "",
       schemaVersion: int64(msg.schemaVersion),
-      migrations: @[]),
+      steps: @[]),
     ExtensionRow(
       hostId: daemon.observationHostId,
       executionId: recorded.executionId,
@@ -7379,7 +7398,8 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     if prepared.requestId != frame.header.requestId:
       prepared = PreparedDeclaration()
     var msg: DeclareExtensionMessage
-    if not decodeDeclareExtension(frame.payload, msg):
+    if not decodeDeclareExtension(frame.payload, msg,
+        asData = context.declaresAsData()):
       connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
           "invalid DeclareExtension payload"))
       return

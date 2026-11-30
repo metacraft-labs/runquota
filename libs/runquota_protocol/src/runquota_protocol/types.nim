@@ -1,5 +1,6 @@
 import runquota_core
 import runquota_core/cpu_profile
+import runquota_core/extension_schema
 import runquota_codec
 
 export cpu_profile
@@ -964,10 +965,15 @@ type
     extensionId*: string
     owner*: string
     schemaVersion*: uint32
+    steps*: seq[ExtensionStep]
+      ## ``steps[i]`` takes the table from version ``i`` to ``i + 1``: the
+      ## ladder as data (`ExtensionSchemaMinor`), which the daemon composes
+      ## into DDL itself.
     migrations*: seq[string]
-      ## ``migrations[i]`` takes the table from version ``i`` to ``i + 1``.
-      ## Passed through to the store verbatim; RunQuota runs these
-      ## statements and does not read them.
+      ## The SQL text of a ladder, which a client below
+      ## `ExtensionSchemaMinor` sends and a client at it sends only to an
+      ## older daemon (rendered by `extension_schema.composeLadder`). A
+      ## daemon at that minor decodes it only to refuse it.
 
   ExtensionDeclaredMessage* = object
     ## What happened, in the store's own vocabulary.

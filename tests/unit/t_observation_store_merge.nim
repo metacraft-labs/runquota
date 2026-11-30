@@ -73,43 +73,30 @@ const
   alienId = "m15m_alien"
   fixtureOwner = "runquota-m15"
 
-  knownV1Ddl = """
-create table ext_m15m_known (
-  host_id text not null,
-  execution_id text not null,
-  known_label text not null,
-  primary key (host_id, execution_id),
-  foreign key (host_id, execution_id)
-    references executions(host_id, execution_id)
-);
-"""
+# The ladders are data; RunQuota composes the key and the foreign key.
 
-  knownV2Step = """
-alter table ext_m15m_known add column known_weight real;
-"""
+proc knownV1Step(): ExtensionStep =
+  ExtensionStep(operations: @[createTable([
+    column("known_label", ectText, required = true)])])
 
-  alienV1Ddl = """
-create table ext_m15m_alien (
-  host_id text not null,
-  execution_id text not null,
-  alien_label text not null,
-  primary key (host_id, execution_id),
-  foreign key (host_id, execution_id)
-    references executions(host_id, execution_id)
-);
-"""
+proc knownV2Step(): ExtensionStep =
+  ExtensionStep(operations: @[addColumn(column("known_weight", ectReal))])
+
+proc alienV1Step(): ExtensionStep =
+  ExtensionStep(operations: @[createTable([
+    column("alien_label", ectText, required = true)])])
 
 proc knownV1(): ExtensionDeclaration =
   ExtensionDeclaration(extensionId: knownId, owner: fixtureOwner,
-    schemaVersion: 1, migrations: @[knownV1Ddl])
+    schemaVersion: 1, steps: @[knownV1Step()])
 
 proc knownV2(): ExtensionDeclaration =
   ExtensionDeclaration(extensionId: knownId, owner: fixtureOwner,
-    schemaVersion: 2, migrations: @[knownV1Ddl, knownV2Step])
+    schemaVersion: 2, steps: @[knownV1Step(), knownV2Step()])
 
 proc alienV1(): ExtensionDeclaration =
   ExtensionDeclaration(extensionId: alienId, owner: fixtureOwner,
-    schemaVersion: 1, migrations: @[alienV1Ddl])
+    schemaVersion: 1, steps: @[alienV1Step()])
 
 # ---------------------------------------------------------------------------
 # Spine fixtures

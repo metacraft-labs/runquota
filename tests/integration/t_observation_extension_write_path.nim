@@ -42,18 +42,6 @@ import daemon_endpoint
 const
   ProbeExtension = "m17_probe"
   ProbeKey = "m17-write-path"
-  probeDdl = """
-create table ext_m17_probe (
-  host_id text not null,
-  execution_id text not null,
-  probe_label text,
-  probe_count integer,
-  probe_ratio real,
-  primary key (host_id, execution_id),
-  foreign key (host_id, execution_id)
-    references executions(host_id, execution_id)
-);
-"""
   MiB = 1024'u64 * 1024'u64
 
 proc scratchRoot(name: string): string =
@@ -160,10 +148,18 @@ template withWedgeDeadline(seconds: float; body: untyped) =
     wedgeArmed = false
     joinThread(wedgeThread)
 
+proc probeLadder(): seq[ExtensionStep] =
+  ## Three nullable payload columns, one per storage class the write path
+  ## carries; RunQuota composes the key and the foreign key.
+  @[ExtensionStep(operations: @[createTable([
+    column("probe_label", ectText),
+    column("probe_count", ectInteger),
+    column("probe_ratio", ectReal)])])]
+
 proc probeDeclaration(): tuple[id, owner: string; version: int64;
-    ladder: seq[string]] =
+    ladder: seq[ExtensionStep]] =
   (id: ProbeExtension, owner: "m17-test", version: 1'i64,
-   ladder: @[probeDdl])
+   ladder: probeLadder())
 
 proc declareProbe(session: var RunQuotaSession): string =
   let d = probeDeclaration()
@@ -455,7 +451,7 @@ suite "observation_extension_write_path":
     #
     # It matters more on this message than on a row. A declaration is DDL
     # against a HOST-WIDE store: it creates a table every user's rows will
-    # sit beside, and the statements are the client's own, run verbatim.
+    # sit beside, in the shape the client's ladder describes.
     # A connection naming a session it never opened has no business
     # running one.
     let root = scratchRoot("declconn")
@@ -479,7 +475,7 @@ suite "observation_extension_write_path":
       var otherSession = other.registerSession("m17-decl-other", "0.1.0")
       otherSession.id = ownerSession.id
       check otherSession.declareExtension(ProbeExtension, "m17-test", 1,
-        [probeDdl]) == "unknown-session"
+        probeLadder()) == "unknown-session"
 
       # NON-VACUITY, and it is the whole point: the IDENTICAL declaration
       # from the connection that really registered that session is
@@ -511,7 +507,7 @@ suite "observation_extension_write_path":
       # accepting it would mean writing rows into a shape that is not the
       # one the client described while the registry claims otherwise.
       let refusal = session.declareExtension(ProbeExtension, "m17-test", 3,
-        [probeDdl])
+        probeLadder())
       check refusal == "refused-unstorable-version"
       # AND THE CONVERSE, without which the check above would pass on an
       # implementation that refused everything.

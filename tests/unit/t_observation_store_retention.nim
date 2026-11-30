@@ -53,35 +53,19 @@ const
   betaId = "m15r_beta"
   probeOwner = "runquota-m15"
 
-  alphaDdl = """
-create table ext_m15r_alpha (
-  host_id text not null,
-  execution_id text not null,
-  alpha_label text not null,
-  primary key (host_id, execution_id),
-  foreign key (host_id, execution_id)
-    references executions(host_id, execution_id)
-);
-"""
-
-  betaDdl = """
-create table ext_m15r_beta (
-  host_id text not null,
-  execution_id text not null,
-  beta_label text not null,
-  primary key (host_id, execution_id),
-  foreign key (host_id, execution_id)
-    references executions(host_id, execution_id)
-);
-"""
+proc labelLadder(label: string): seq[ExtensionStep] =
+  ## One required text column; RunQuota composes the key and the foreign
+  ## key to ``executions``.
+  @[ExtensionStep(operations: @[createTable([
+    column(label, ectText, required = true)])])]
 
 proc alphaV1(): ExtensionDeclaration =
   ExtensionDeclaration(extensionId: alphaId, owner: probeOwner,
-    schemaVersion: 1, migrations: @[alphaDdl])
+    schemaVersion: 1, steps: labelLadder("alpha_label"))
 
 proc betaV1(): ExtensionDeclaration =
   ExtensionDeclaration(extensionId: betaId, owner: probeOwner,
-    schemaVersion: 1, migrations: @[betaDdl])
+    schemaVersion: 1, steps: labelLadder("beta_label"))
 
 # ---------------------------------------------------------------------------
 # Fixtures

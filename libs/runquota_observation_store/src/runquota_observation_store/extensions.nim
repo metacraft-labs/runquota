@@ -41,7 +41,11 @@
 
 import std/[options, strutils, tables]
 
+import runquota_core/extension_schema
+
 import ./ids, ./schema, ./sqlite_cli, ./store, ./types
+
+export extension_schema
 
 const
   extensionTablePrefix* = "ext_"
@@ -64,10 +68,15 @@ const
 
 type
   ExtensionDeclaration* = object
-    ## What a client says about its own extension. ``migrations[i]`` takes
-    ## the extension's table from version ``i`` to version ``i + 1``, so
-    ## ``migrations[0]`` is the ``create table`` and the ladder is
-    ## forward-only exactly as the spine's is.
+    ## What a client says about its own extension. ``steps[i]`` takes the
+    ## extension's table from version ``i`` to version ``i + 1``, so
+    ## ``steps[0]`` creates the table and the ladder is forward-only exactly
+    ## as the spine's is.
+    ##
+    ## THE LADDER IS DATA, NEVER SQL (`runquota_core/extension_schema`):
+    ## RunQuota composes the DDL for ``ext_<extension_id>`` from it, and a
+    ## ladder that breaks a rule of the declarative form is refused before
+    ## anything runs (``eoRefusedFormat``).
     ##
     ## The ladder is what makes a declared version STORABLE. A client that
     ## declares version N and carries fewer than N steps has named a
@@ -75,7 +84,7 @@ type
     extensionId*: string
     owner*: string
     schemaVersion*: int64
-    migrations*: seq[string]
+    steps*: seq[ExtensionStep]
 
   ExtensionOutcome* = enum
     ## The result of declaring an extension. Four acceptances and five
@@ -91,6 +100,9 @@ type
     eoRefusedShape = "refused-shape"
     eoRefusedMigrationFailed = "refused-migration-failed"
     eoRefusedOwner = "refused-owner"
+    eoRefusedFormat = "refused-format"
+      ## The ladder is not a declarative ladder RunQuota can compose (or,
+      ## from the daemon, a client sent SQL text): nothing ran.
 
   ExtensionWrite* = enum
     ## The result of writing one extension row.
@@ -383,7 +395,7 @@ proc ladderCovers(declaration: ExtensionDeclaration; upTo: int64): bool =
   ## Whether the declaration carries the DDL to reach version ``upTo``.
   ## This is what "a version this database can store" means: a version is
   ## storable exactly when there is a step for every version below it.
-  upTo >= 1 and declaration.migrations.len >= int(upTo)
+  upTo >= 1 and declaration.steps.len >= int(upTo)
 
 proc declareExtension*(store: ObservationStore;
                        declaration: ExtensionDeclaration): ExtensionOutcome =
@@ -409,6 +421,12 @@ proc declareExtension*(store: ObservationStore;
     return eoRefusedIdentifier
   if declaration.schemaVersion < 1:
     return eoRefusedUnstorableVersion
+  # THE WHOLE LADDER IS CHECKED, not only the steps this declaration will
+  # run: a ladder with a bad step above the registered version would be
+  # refused on the day a later declaration reaches it, with rows already
+  # written under the versions below.
+  if ladderProblem(declaration.extensionId, declaration.steps).len > 0:
+    return eoRefusedFormat
 
   let tableName = extensionTableName(declaration.extensionId)
   # THE AUTHORITATIVE READ, AND IT STAYS ONE. This is the read that fills
@@ -423,10 +441,10 @@ proc declareExtension*(store: ObservationStore;
   if existing.isNone:
     if not ladderCovers(declaration, declaration.schemaVersion):
       return eoRefusedUnstorableVersion
-    var sql = "begin immediate;\n"
+    var ddl = ""
     for step in 0 ..< int(declaration.schemaVersion):
-      sql.add(declaration.migrations[step] & "\n")
-    sql.add(extensionShapeGate(tableName))
+      ddl.add(composeStep(declaration.extensionId, declaration.steps[step]))
+    var sql = extensionShapeGate(tableName)
     sql.add("insert into extension_registry (extension_id, schema_version, " &
       "owner, table_name, registered_at_unix_millis) values (" &
       encodeText(declaration.extensionId) & ", " &
@@ -434,7 +452,8 @@ proc declareExtension*(store: ObservationStore;
       encodeText(declaration.owner) & ", " & encodeText(tableName) & ", " &
       encodeInt(registeredAt) & ");\n")
     sql.add("commit;\n")
-    if not store.runStatement(sql):
+    if not store.runDeclarationScript("begin immediate;\n", ddl, sql,
+        tableName):
       # The shape gate and a failing migration step are told apart by what
       # the store recorded, because they are refusals of different things:
       # one says the client's table is not joinable to the spine, the other
@@ -482,15 +501,17 @@ proc declareExtension*(store: ObservationStore;
   if not ladderCovers(declaration, declaration.schemaVersion):
     return eoRefusedUnstorableVersion
 
-  var sql = "begin immediate;\n"
+  var ddl = ""
   for step in int(registered.schemaVersion) ..< int(declaration.schemaVersion):
-    sql.add(declaration.migrations[step] & "\n")
+    ddl.add(composeStep(declaration.extensionId, declaration.steps[step]))
+  var sql = ""
   sql.add("update extension_registry set schema_version = " &
     encodeInt(declaration.schemaVersion) & " where extension_id = " &
     encodeText(declaration.extensionId) & ";\n")
   sql.add(extensionShapeGate(tableName))
   sql.add("commit;\n")
-  if not store.runStatement(sql):
+  if not store.runDeclarationScript("begin immediate;\n", ddl, sql,
+      tableName):
     if isContention(store.lastError): return eoUnavailable
     return if extensionShapeConstraint in store.lastError: eoRefusedShape
            else: eoRefusedMigrationFailed

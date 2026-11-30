@@ -11,9 +11,13 @@ import runquota_core
 import runquota_core/measurement
 import runquota_ipc
 import runquota_protocol
+import runquota_core/extension_schema
 
 export clientTypes
 export clientStandalone
+# The ladder type ``declareExtension`` takes, so a product that imports
+# only the client can write one.
+export extension_schema
 
 const libraryName* = "runquota_client"
 
@@ -1478,9 +1482,17 @@ proc markVirtualMachineStarted*(lease: var RunQuotaLease; processId: uint64;
 
 proc declareExtension*(session: var RunQuotaSession;
                        extensionId, owner: string; schemaVersion: int64;
-                       migrations: openArray[string]): string =
+                       steps: openArray[ExtensionStep]): string =
   ## Register an extension, returning "" on acceptance and the daemon's
   ## outcome name on refusal.
+  ##
+  ## THE LADDER IS DATA (`runquota_core/extension_schema`): ``steps[i]``
+  ## takes the table from version ``i`` to ``i + 1``, and RunQuota composes
+  ## the DDL. A ladder that breaks a rule of the declarative form is
+  ## answered `refused-format` here, without a round trip, exactly as the
+  ## daemon would answer it. A daemon below `ExtensionSchemaMinor` takes
+  ## SQL text; it is sent the DDL RunQuota's composer renders from the same
+  ## steps, so what it runs is still RunQuota's composition.
   ##
   ## OVER THE SOCKET, for the same reason ``queryStats`` is: this library
   ## does not link the observation store and must not. A product owns its
@@ -1488,21 +1500,24 @@ proc declareExtension*(session: var RunQuotaSession;
   ## only place those two meet is here.
   ##
   ## REQUEST/RESPONSE, unlike a row. This is not an observation: it
-  ## happens once per client, its payload is a DDL ladder rather than a
-  ## measurement, and its answer decides whether any row may be sent at
-  ## all. Making it one-way would leave a client writing rows into a
-  ## table that was refused, and finding out never.
-  var steps: seq[string] = @[]
-  for step in migrations:
-    steps.add(step)
-  let msg = DeclareExtensionMessage(
+  ## happens once per client, and its answer decides whether any row may
+  ## be sent at all. Making it one-way would leave a client writing rows
+  ## into a table that was refused, and finding out never.
+  if ladderProblem(extensionId, steps).len > 0:
+    return "refused-format"
+  let asData =
+    session.client[].capabilities.protocolMinor >= ExtensionSchemaMinor
+  var msg = DeclareExtensionMessage(
     sessionId: session.id,
     extensionId: extensionId,
     owner: owner,
-    schemaVersion: uint32(max(0'i64, schemaVersion)),
-    migrations: steps)
+    schemaVersion: uint32(max(0'i64, schemaVersion)))
+  if asData:
+    msg.steps = @steps
+  else:
+    msg.migrations = composeLadder(extensionId, steps)
   let requestId = session.client[].requestFrame(rqDeclareExtension,
-    encodeDeclareExtension(msg))
+    encodeDeclareExtension(msg, asData))
   let frame = session.client[].readResponse(requestId)
   if frame.header.messageKind != rqExtensionDeclared:
     session.client[].lastDiagnostic = diagnostic(diagProtocol,

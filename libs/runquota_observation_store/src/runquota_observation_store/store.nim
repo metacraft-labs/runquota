@@ -805,6 +805,29 @@ proc runStatement*(store: ObservationStore; sql: string): bool =
   ## extension tables and MUST NOT interpret their columns (OS-5).
   store.execute(sql)
 
+proc runDeclarationScript*(store: ObservationStore;
+                           before, confined, after, table: string): bool =
+  ## Runs an extension declaration: ``before`` and ``after`` are RunQuota's
+  ## own bookkeeping (the transaction, the registry, the shape check), and
+  ## ``confined`` is the DDL composed from the client's declaration, which
+  ## runs under an authorizer that lets it touch ``table`` alone
+  ## (``sqlite_inproc.runConfinedSqlScript``). One connection, one
+  ## transaction.
+  ##
+  ## A FAILURE NEVER DEGRADES THE STORE. The script rolled back whole, so
+  ## the store is exactly as it was before the declaration, and a refused
+  ## declaration must leave every other table readable and writable
+  ## (§ Declaration Failure Must Not Wedge The Store). A store that really
+  ## cannot be written is found by the next spine write, as always.
+  if not store.captureEnabled:
+    return false
+  let outcome = runConfinedSqlScript(store.path, before, confined, after,
+    table)
+  if not outcome.ok:
+    store.lastError = outcome.error.strip()
+    return false
+  true
+
 proc runQuery*(store: ObservationStore; sql: string;
                params: openArray[SqlValue] = []): seq[seq[string]] =
   ## The read half of ``runStatement``, with the same reason to exist.

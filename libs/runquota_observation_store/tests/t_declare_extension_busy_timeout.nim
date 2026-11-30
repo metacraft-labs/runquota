@@ -36,14 +36,10 @@ var
   holderLocked: Atomic[bool]
   holderDone: Atomic[bool]
 
-proc extensionDdl(extensionId: string): string =
-  "create table " & extensionTableName(extensionId) & " (\n" &
-  "  host_id text not null,\n" &
-  "  execution_id text not null,\n" &
-  "  note text not null,\n" &
-  "  primary key (host_id, execution_id),\n" &
-  "  foreign key (host_id, execution_id)\n" &
-  "    references executions(host_id, execution_id)\n);"
+proc extensionLadder(): seq[ExtensionStep] =
+  ## One payload column; RunQuota composes the key and the foreign key.
+  @[ExtensionStep(operations: @[createTable([
+    column("note", ectText, required = true)])])]
 
 proc hold(path: string) {.thread.} =
   {.cast(gcsafe).}:
@@ -73,7 +69,7 @@ suite "declare_extension_busy_timeout":
     let began = epochTime()
     let outcome = store.declareExtension(ExtensionDeclaration(
       extensionId: declaredExtension, owner: declaredOwner,
-      schemaVersion: 1, migrations: @[extensionDdl(declaredExtension)]))
+      schemaVersion: 1, steps: extensionLadder()))
     let waited = epochTime() - began
     let doneWhenAnswered = holderDone.load()
     let statusAfter = store.status
@@ -90,5 +86,5 @@ suite "declare_extension_busy_timeout":
     # The store is still usable, and the declaration succeeds when retried.
     check store.declareExtension(ExtensionDeclaration(
       extensionId: declaredExtension, owner: declaredOwner,
-      schemaVersion: 1, migrations: @[extensionDdl(declaredExtension)])) ==
+      schemaVersion: 1, steps: extensionLadder())) ==
       eoCreated

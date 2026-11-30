@@ -57,6 +57,20 @@ really exist, `ext_test_execution` and `ext_repro_action`, are M19 and M17;
 the mechanism was deliberately built and gated against a synthetic
 extension so that no one product's shape decided what it can express.
 
+**The ladder is data, and RunQuota writes the SQL.** A ladder step is a list
+of operations (create the table, add a column, create an index), and RunQuota
+composes the DDL from it (`runquota_core/extension_schema`): the key columns,
+the primary key and the foreign key to `executions` are always its own, and a
+default or an allowed value is written by its own literal encoder. The
+composed statements run on a connection of their own under an SQLite
+authorizer that allows creating, altering and indexing `ext_<extension_id>`
+and nothing else, with no database attachable
+(`sqlite_inproc.runConfinedSqlScript`). A ladder that breaks a rule is
+refused as `refused-format` before anything runs, and so is the SQL text a
+client older than protocol minor 15 sends: until then a ladder was SQL the
+daemon ran with its own rights on the whole store, and one declaration could
+drop the spine's immutability triggers or write a file of its choosing.
+
 **Attaching a row asks the database nothing.** Admitting a row needs two
 facts from `extension_registry` — that the extension is registered, and
 what schema version this database carries — and both were read out of the

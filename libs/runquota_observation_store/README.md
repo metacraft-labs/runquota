@@ -43,7 +43,10 @@ Repository posture and state-boundary requirements: `../../docs/database.md`.
   identifying its physical media as SSD or HDD. Unknown fields still take
   part in the profile hash and change the profile when detection changes.
 - `declareExtension(store, declaration)` is how a product attaches its own
-  facts. It creates the table from the declaration's forward-only ladder,
+  facts. The ladder is data (`runquota_core/extension_schema`), never SQL:
+  RunQuota composes the DDL and runs it confined to the extension's own
+  table, and a ladder that breaks a rule is refused as `refused-format`.
+  It creates the table from the declaration's forward-only ladder,
   migrates it when the client is newer, accepts an older client unchanged,
   and REFUSES a client declaring a version this database has no route to —
   the extension-level form of the refusal `openObservationStore` already

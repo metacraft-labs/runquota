@@ -133,39 +133,27 @@ const
   vendorExtension = "m16x_vendor"
   fixtureOwner = "runquota-m16"
 
-  knownDdl = """
-create table ext_m16x_action (
-  host_id text not null,
-  execution_id text not null,
-  action_label text,
-  branch_label text,
-  log_path text,
-  wall_millis integer,
-  weight real,
-  primary key (host_id, execution_id),
-  foreign key (host_id, execution_id)
-    references executions(host_id, execution_id)
-);
-"""
+proc knownLadder(): seq[ExtensionStep] =
+  ## Nullable payload columns of every type the redaction pass rewrites or
+  ## carries; RunQuota composes the key and the foreign key.
+  @[ExtensionStep(operations: @[createTable([
+    column("action_label", ectText),
+    column("branch_label", ectText),
+    column("log_path", ectText),
+    column("wall_millis", ectInteger),
+    column("weight", ectReal)])])]
 
-  vendorDdl = """
-create table ext_m16x_vendor (
-  host_id text not null,
-  execution_id text not null,
-  vendor_path text not null,
-  primary key (host_id, execution_id),
-  foreign key (host_id, execution_id)
-    references executions(host_id, execution_id)
-);
-"""
+proc vendorLadder(): seq[ExtensionStep] =
+  @[ExtensionStep(operations: @[createTable([
+    column("vendor_path", ectText, required = true)])])]
 
 proc knownDeclaration(): ExtensionDeclaration =
   ExtensionDeclaration(extensionId: knownExtension, owner: fixtureOwner,
-    schemaVersion: 1, migrations: @[knownDdl])
+    schemaVersion: 1, steps: knownLadder())
 
 proc vendorDeclaration(): ExtensionDeclaration =
   ExtensionDeclaration(extensionId: vendorExtension, owner: fixtureOwner,
-    schemaVersion: 1, migrations: @[vendorDdl])
+    schemaVersion: 1, steps: vendorLadder())
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -998,13 +986,16 @@ suite "observation_store_export":
 
   # -------------------------------------------------------------------
   test "a table the pass cannot address is refused, not silently skipped":
-    # THE ONE BRANCH A WELL-BEHAVED CLIENT REACHES BY BEING WELL BEHAVED.
-    # The pass addresses rows by `rowid`, and a product is entitled to
-    # declare its extension table `without rowid` — the shape gate asks for
-    # the two key columns and a foreign key, and this has both. A pass that
-    # SKIPPED such a table would report a policy it had not applied
-    # everywhere, which is the quiet failure this milestone exists to
-    # forbid; so the export refuses as a whole and leaves nothing behind.
+    # THE ONE BRANCH A STORE FROM THE FIELD REACHES WITHOUT BEING DAMAGED.
+    # The pass addresses rows by `rowid`, and while an extension's ladder
+    # was SQL text a product was entitled to declare its table `without
+    # rowid` -- the shape gate asks for the two key columns and a foreign
+    # key, and such a table has both. The declarative ladder RunQuota
+    # composes today cannot produce one, but stores written before it
+    # still hold them, and a pass that SKIPPED such a table would report a
+    # policy it had not applied everywhere, which is the quiet failure this
+    # milestone exists to forbid; so the export refuses as a whole and
+    # leaves nothing behind.
     let dir = scratchDir("norowid")
     defer:
       closePooledConnections()
@@ -1025,14 +1016,25 @@ create table ext_m16x_rowidless (
 """
     let store = openObservationStore(local)
     check store.captureEnabled
-    let declaration = ExtensionDeclaration(extensionId: rowidlessId,
-      owner: fixtureOwner, schemaVersion: 1, migrations: @[rowidlessDdl])
-    # The declaration is ACCEPTED — this is a legal extension, not a
-    # malformed one, which is what makes the refusal below load-bearing.
-    check store.declareExtension(declaration) == eoCreated
-    check store.insertExtensionRow(declaration, ExtensionRow(
-      hostId: localHost, executionId: "exec-1", columns: @["label"],
-      values: @[extText(secretAbsolutePath)])) == ewWritten
+    # Built as a daemon that ran the SQL ladder left it: the table the
+    # client's DDL created, the registry row naming it, and one row holding
+    # a secret. Written directly, because no declaration can write it now.
+    check store.runStatement(rowidlessDdl &
+      "insert into extension_registry (extension_id, schema_version, " &
+      "owner, table_name, registered_at_unix_millis) values (" &
+      encodeText(rowidlessId) & ", 1, " & encodeText(fixtureOwner) & ", " &
+      encodeText(extensionTableName(rowidlessId)) & ", 1000);\n" &
+      "insert into " & extensionTableName(rowidlessId) &
+      " (host_id, execution_id, label) values (" & encodeText(localHost) &
+      ", 'exec-1', " & encodeText(secretAbsolutePath) & ");\n")
+    # The store accepts it as a legal extension, not a malformed one, which
+    # is what makes the refusal below load-bearing: re-declaring it at the
+    # version it is registered at is up to date.
+    check store.declareExtension(ExtensionDeclaration(
+      extensionId: rowidlessId, owner: fixtureOwner, schemaVersion: 1,
+      steps: @[ExtensionStep(operations: @[createTable([
+        column("label", ectText, required = true)])])])) == eoUpToDate
+    check store.extensionRowCount(rowidlessId) == 1
 
     let artifact = dir / "export.sqlite"
     let report = exportObservationStore(local, artifact, rpDefault)

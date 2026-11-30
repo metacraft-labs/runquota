@@ -69,14 +69,11 @@ proc scratchDir(name: string): string =
   removeDir(result)
   createDir(result)
 
-proc extensionDdl(): string =
-  "create table " & extensionTableName(probeExtension) & " (\n" &
-  "  host_id text not null,\n" &
-  "  execution_id text not null,\n" &
-  "  probe_payload text not null,\n" &
-  "  primary key (host_id, execution_id),\n" &
-  "  foreign key (host_id, execution_id)\n" &
-  "    references executions(host_id, execution_id)\n);"
+proc extensionLadder(): seq[ExtensionStep] =
+  ## One required text column; RunQuota composes the key and the foreign
+  ## key to ``executions``.
+  @[ExtensionStep(operations: @[createTable([
+    column("probe_payload", ectText, required = true)])])]
 
 proc executionInsert(id, hostId: string; startedAt: int64): string =
   "insert into executions (execution_id, host_id, host_profile_id, run_id, " &
@@ -108,7 +105,7 @@ proc seedStore(path, hostId: string; executions: int; firstStartedAt: int64;
     startedAtUnixMillis: 1_000, captureCompleteness: ccComplete))
   doAssert store.declareExtension(ExtensionDeclaration(
     extensionId: probeExtension, owner: "runquota-m15s", schemaVersion: 1,
-    migrations: @[extensionDdl()])) == eoCreated
+    steps: extensionLadder())) == eoCreated
 
   var sql = "begin immediate;\n"
   for i in 0 ..< executions:

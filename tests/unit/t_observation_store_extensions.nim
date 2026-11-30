@@ -6,6 +6,13 @@
 ## converse. The inspection clause is
 ## ``t_observation_store_extension_boundary``.
 ##
+## The ladder is DATA (``runquota_core/extension_schema``), and RunQuota
+## composes the DDL from it. So the refusals of a ladder are the rules of
+## that form (``eoRefusedFormat``: a key column declared as payload, a
+## second ``create table``, an added required column with no default), and
+## a step that fails at run time is one whose composed DDL meets a table
+## already there (``eoRefusedMigrationFailed``, rolled back whole).
+##
 ## No mocks: real SQLite files, written by `sqlite3` and read back by the
 ## same code the daemon uses. The extension is SYNTHETIC on purpose. The
 ## two extensions that will really exist — the generic test-execution layer
@@ -44,78 +51,52 @@ const
   probeId = "m12_probe"
   probeOwner = "runquota-m12"
 
-  probeV1Ddl = """
-create table ext_m12_probe (
-  host_id text not null,
-  execution_id text not null,
-  probe_label text not null,
-  probe_count integer not null,
-  primary key (host_id, execution_id),
-  foreign key (host_id, execution_id)
-    references executions(host_id, execution_id)
-);
-"""
+# The ladder is DATA (`runquota_core/extension_schema`): RunQuota composes
+# the `create table`, the spine key and the foreign key to `executions`, so
+# a step lists only the payload columns.
 
-  probeV2Step = """
-alter table ext_m12_probe add column probe_weight real;
-"""
+proc probeV1Step(): ExtensionStep =
+  ExtensionStep(operations: @[createTable([
+    column("probe_label", ectText, required = true),
+    column("probe_count", ectInteger, required = true)])])
 
-  # An extension table with no spine key and no foreign key. The
-  # specification requires both, and a table without them cannot be joined
-  # to an execution or cascaded from one.
-  unkeyedDdl = """
-create table ext_m12_unkeyed (
-  host_id text not null,
-  execution_id text not null,
-  probe_label text not null
-);
-"""
+proc probeV2Step(): ExtensionStep =
+  ExtensionStep(operations: @[addColumn(column("probe_weight", ectReal))])
 
-  # The DDL of an extension whose REGISTRY ROW exists and whose TABLE does
-  # not. It is never run -- an absent table is the whole point of the
-  # fixture -- and it is spelled out anyway so the declaration refused
-  # against it is a real one a client could have made.
-  ghostDdl = """
-create table ext_m12_ghost (
-  host_id text not null,
-  execution_id text not null,
-  probe_label text not null,
-  primary key (host_id, execution_id),
-  foreign key (host_id, execution_id)
-    references executions(host_id, execution_id)
-);
-"""
-
-  # A second extension, used only to prove the prune is ONE transaction.
-  guardDdl = """
-create table ext_m12_guard (
-  host_id text not null,
-  execution_id text not null,
-  probe_label text not null,
-  primary key (host_id, execution_id),
-  foreign key (host_id, execution_id)
-    references executions(host_id, execution_id)
-);
-"""
+proc labelOnlyStep(): ExtensionStep =
+  ## The ladder of ``m12_ghost`` and ``m12_guard``. For the ghost it is
+  ## never run -- an absent table is the whole point of that fixture -- and
+  ## it is spelled out anyway so the declaration refused against it is a
+  ## real one a client could have made. ``m12_guard`` is a second extension
+  ## used only to prove the prune is ONE transaction.
+  ExtensionStep(operations: @[createTable([
+    column("probe_label", ectText, required = true)])])
 
 proc probeV1(): ExtensionDeclaration =
   ExtensionDeclaration(extensionId: probeId, owner: probeOwner,
-    schemaVersion: 1, migrations: @[probeV1Ddl])
+    schemaVersion: 1, steps: @[probeV1Step()])
 
 proc probeV2(): ExtensionDeclaration =
   ExtensionDeclaration(extensionId: probeId, owner: probeOwner,
-    schemaVersion: 2, migrations: @[probeV1Ddl, probeV2Step])
+    schemaVersion: 2, steps: @[probeV1Step(), probeV2Step()])
 
 proc probeV3WithoutItsStep(): ExtensionDeclaration =
-  ## A client that DECLARES version 3 and carries the DDL for two. This is
-  ## what "an unknown-newer schema version" is at the extension layer: a
+  ## A client that DECLARES version 3 and carries the ladder for two. This
+  ## is what "an unknown-newer schema version" is at the extension layer: a
   ## version this database has no route to, because nobody gave it one.
   ExtensionDeclaration(extensionId: probeId, owner: probeOwner,
-    schemaVersion: 3, migrations: @[probeV1Ddl, probeV2Step])
+    schemaVersion: 3, steps: @[probeV1Step(), probeV2Step()])
 
 proc guardV1(): ExtensionDeclaration =
   ExtensionDeclaration(extensionId: "m12_guard", owner: probeOwner,
-    schemaVersion: 1, migrations: @[guardDdl])
+    schemaVersion: 1, steps: @[labelOnlyStep()])
+
+proc malformed(steps: seq[ExtensionStep]; version = 1'i64):
+    ExtensionDeclaration =
+  ## A declaration of ``m12_malformed`` carrying ``steps``, for the ladders
+  ## the declarative form refuses (``eoRefusedFormat``).
+  ExtensionDeclaration(extensionId: "m12_malformed", owner: probeOwner,
+    schemaVersion: version, steps: steps)
 
 # ---------------------------------------------------------------------------
 # Spine fixtures
@@ -390,14 +371,91 @@ suite "observation_store_extensions":
     check userVersion(path) == versionBefore
     check store.captureEnabled
 
-    # A table without the spine key and the foreign key is refused, and
-    # nothing of it survives: no table, no registry row.
-    check store.declareExtension(ExtensionDeclaration(
-      extensionId: "m12_unkeyed", owner: probeOwner, schemaVersion: 1,
-      migrations: @[unkeyedDdl])) == eoRefusedShape
-    check not store.extensionTableExists("ext_m12_unkeyed")
+    # A LADDER THE DECLARATIVE FORM DOES NOT ALLOW is refused before
+    # anything runs, and nothing of it survives: no table, no registry row.
+    # (A table without the spine key and the foreign key -- what this
+    # clause refused while the ladder was SQL -- can no longer be declared:
+    # RunQuota composes both into every `create table`.) Three rules, each
+    # on its own declaration so one cannot hide behind another:
+    # * a payload column named after one of RunQuota's key columns, which
+    #   would collide with the key the composer adds;
+    check store.declareExtension(malformed(@[ExtensionStep(operations: @[
+      createTable([column("host_id", ectText),
+                   column("probe_label", ectText)])])])) == eoRefusedFormat
+    # * a second `create table`, which would make the ladder's first step
+    #   something other than the table's creation;
+    check store.declareExtension(malformed(@[probeV1Step(),
+      ExtensionStep(operations: @[createTable([
+        column("probe_extra", ectText)])])], version = 2)) == eoRefusedFormat
+    # * an added required column with no default, which SQLite itself
+    #   refuses on a table that may already hold rows. Declared at version
+    #   1 on purpose: the step that breaks the rule is ABOVE the version
+    #   this declaration would run, and the whole ladder is still refused,
+    #   so a store cannot accept a ladder today that it must refuse on the
+    #   day a later declaration reaches the bad step.
+    check store.declareExtension(malformed(@[probeV1Step(),
+      ExtensionStep(operations: @[addColumn(
+        column("probe_extra", ectText, required = true))])])) ==
+      eoRefusedFormat
+    check not store.extensionTableExists("ext_m12_malformed")
     check store.readExtensionRegistry().len == 1
     check store.captureEnabled
+    # THE CONTROL for the last arm: the same ladder with a default on the
+    # added column is a ladder RunQuota accepts, so the refusal above was
+    # for the missing default and not for anything else in the ladder.
+    check ladderProblem("m12_malformed", [probeV1Step(),
+      ExtensionStep(operations: @[addColumn(
+        column("probe_extra", ectText, required = true).withDefault(
+          textLiteral("none")))])]) == ""
+
+  test "a ladder step that fails to run is rolled back, not half-applied":
+    # THE RUN-TIME FAILURE, which a declarative ladder can still meet: the
+    # ladder passed every rule, and the DDL composed from it fails against
+    # this store. The obstacle is an `ext_m12_clash` that something other
+    # than a declaration created, so the composed `create table` fails with
+    # "already exists". (While the ladder was SQL a client could also write
+    # a step that simply did not parse; it can no longer.) The declaration
+    # must be refused as a failed migration, leave no registry row, and
+    # leave the store readable and writable -- the failure M20 saw was a
+    # declaration failing inside `begin immediate` and every table then
+    # reading as empty.
+    let dir = scratchDir("clash")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let store = openObservationStore(dir / "o.sqlite")
+    check store.captureEnabled
+    seedSpine(store, "host-a")
+    check store.insertExecution(execution("host-a", "exec-a", 1000))
+    check store.declareExtension(probeV1()) == eoCreated
+    check store.insertExtensionRow(probeV1(),
+      probeRow("host-a", "exec-a", "alpha", 3)) == ewWritten
+    check store.runStatement("create table ext_m12_clash (blocker integer);")
+
+    check store.declareExtension(ExtensionDeclaration(
+      extensionId: "m12_clash", owner: probeOwner, schemaVersion: 1,
+      steps: @[labelOnlyStep()])) == eoRefusedMigrationFailed
+    check "already exists" in store.lastError
+
+    # ROLLED BACK WHOLE: no registry row for the clash, and the obstacle
+    # is the table it was before (the composed columns are not in it).
+    check store.readExtensionRegistry().len == 1
+    check "probe_label" notin store.tableSql("ext_m12_clash")
+    # THE STORE STILL WORKS, for the spine and for the other extension.
+    check store.captureEnabled
+    check store.readExecutions().len == 1
+    check store.readExtensionColumns(probeId, ["probe_label"]) == @[@["alpha"]]
+    check store.insertExecution(execution("host-a", "exec-b", 2000))
+    check store.insertExtensionRow(probeV1(),
+      probeRow("host-a", "exec-b", "beta", 5)) == ewWritten
+
+    # THE CONVERSE: with the obstacle gone the same declaration is created,
+    # so the refusal above was the clash and not the ladder.
+    check store.runStatement("drop table ext_m12_clash;")
+    check store.declareExtension(ExtensionDeclaration(
+      extensionId: "m12_clash", owner: probeOwner, schemaVersion: 1,
+      steps: @[labelOnlyStep()])) == eoCreated
+    check store.extensionTableExists("ext_m12_clash")
 
   test "a second owner cannot declare somebody else's extension":
     # THE OWNER WAS WRITE-ONCE AND NEVER READ AGAIN. It was recorded at
@@ -572,7 +630,9 @@ suite "observation_store_extensions":
 
     # A version-1 spine carrying an extension already at ITS version 2.
     let created = runSqlite(path,
-      frozenSpineV1 & frozenSpineV1Rows & probeV1Ddl & probeV2Step &
+      frozenSpineV1 & frozenSpineV1Rows &
+      composeStep(probeId, probeV1Step()) &
+      composeStep(probeId, probeV2Step()) &
       "insert into ext_m12_probe values ('host-v1', 'exec-old', 'alpha', " &
       "3, 0.25);\n" &
       "insert into extension_registry values ('m12_probe', 2, 'runquota-m12'," &
@@ -802,7 +862,7 @@ suite "observation_store_extensions":
     # declares EQUALS the one the registry records, so every comparison
     # downstream of the missing-table check would have said yes.
     let ghost = ExtensionDeclaration(extensionId: "m12_ghost",
-      owner: probeOwner, schemaVersion: 1, migrations: @[ghostDdl])
+      owner: probeOwner, schemaVersion: 1, steps: @[labelOnlyStep()])
     check store.declareExtension(ghost) == eoRefusedShape
     check store.captureEnabled
 

@@ -55,17 +55,6 @@ const
     ## makes that rescue have to happen six times running.
   OtherUid = 4042'i64
   ProbeExtensionId = "m13a_wire_probe"
-  probeDdl = """
-create table ext_m13a_wire_probe (
-  host_id text not null,
-  execution_id text not null,
-  probe_label text,
-  probe_count integer,
-  primary key (host_id, execution_id),
-  foreign key (host_id, execution_id)
-    references executions(host_id, execution_id)
-);
-"""
   MiB = 1024'u64 * 1024'u64
   ObservedPeakBytes = 800'u64 * MiB
   LearnedConservativeBytes = 1000'u64 * MiB
@@ -461,7 +450,9 @@ suite "observation_query_interface":
       # ------------------------------------------------------------------
       let declaration = ExtensionDeclaration(
         extensionId: ProbeExtensionId, owner: "runquota-m13a",
-        schemaVersion: 1, migrations: @[probeDdl])
+        schemaVersion: 1, steps: @[ExtensionStep(operations: @[createTable([
+          column("probe_label", ectText),
+          column("probe_count", ectInteger)])])])
       check store.declareExtension(declaration) == eoCreated
       var attached = 0
       for row in store.readExecutions():
