@@ -7,8 +7,8 @@
 ##   decoder fails the equality.
 ## * The decoder refuses what it must not guess at: an unknown operation
 ##   kind, an unknown column type, an unknown flag bit, a NULL default, a
-##   unique flag other than 0 or 1, counts over their bounds, and trailing
-##   bytes. Each mutated payload is built from a valid one by changing one
+##   unique flag other than 0 or 1, step, column, allowed-value and
+##   index-column counts over their bounds, and trailing bytes. Each mutated payload is built from a valid one by changing one
 ##   byte, so the refusal is about that byte. Mutation: accepting any of
 ##   them (dropping its check) fails its case.
 ## * The SQL form, the bytes a minor-14 client sends, decodes with
@@ -86,6 +86,26 @@ suite "extension_schema_codec":
       mutated(firstType + 2, uint8(ord(extCellNull))), decoded)
     # Trailing bytes.
     check not decodeDeclareExtension(good & "\0", decoded)
+    # Column, allowed-value and index-column counts over their bounds.
+    var wide = DeclareExtensionMessage(extensionId: "probe", owner: "o",
+      schemaVersion: 1)
+    var columns: seq[ExtensionColumnSpec] = @[]
+    for i in 0 .. maxExtensionColumnsPerTable:
+      columns.add(column("c" & $i, ectText))
+    wide.steps = @[ExtensionStep(operations: @[createTable(columns)])]
+    check not decodeDeclareExtension(encodeDeclareExtension(wide), decoded)
+    var allowed: seq[ExtensionLiteral] = @[]
+    for i in 0 .. maxExtensionAllowedValues:
+      allowed.add(integerLiteral(i))
+    wide.steps = @[ExtensionStep(operations: @[createTable([
+      column("c", ectInteger, allowed = allowed)])])]
+    check not decodeDeclareExtension(encodeDeclareExtension(wide), decoded)
+    var indexColumns: seq[string] = @[]
+    for i in 0 .. maxExtensionIndexColumns:
+      indexColumns.add("c" & $i)
+    wide.steps = @[ExtensionStep(operations: @[createIndex("i",
+      indexColumns)])]
+    check not decodeDeclareExtension(encodeDeclareExtension(wide), decoded)
     # A step count over the bound.
     var tooMany = DeclareExtensionMessage(extensionId: "probe", owner: "o",
       schemaVersion: 1)

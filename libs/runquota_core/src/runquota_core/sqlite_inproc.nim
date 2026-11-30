@@ -878,15 +878,18 @@ const
   authCreateIndex = 1.cint
   authCreateTable = 2.cint
   authInsert = 18.cint
+  authPragma = 19.cint
   authRead = 20.cint
   authSelect = 21.cint
   authUpdate = 23.cint
   authAlterTable = 26.cint
+  authReindex = 27.cint
   authFunction = 31.cint
     ## The action codes of https://www.sqlite.org/c3ref/c_alter_table.html
     ## that the confined phase may allow. Every other code -- attach,
-    ## detach, pragma, transaction, savepoint, every drop, delete, trigger,
-    ## view, virtual table, temp object, reindex, analyze -- is denied.
+    ## detach, transaction, savepoint, every drop, delete, trigger, view,
+    ## virtual table, temp object, analyze, and every pragma and reindex
+    ## but the two below -- is denied.
 
 proc confinedAuthorizer(userData: pointer; action: cint;
                         a1, a2, a3, a4: cstring): cint {.cdecl, gcsafe.} =
@@ -900,12 +903,30 @@ proc confinedAuthorizer(userData: pointer; action: cint;
   let table = cast[ptr string](userData)[]
   proc text(c: cstring): string = (if c.isNil: "" else: $c)
   let mainDb = text(a3) == "main"
+  # The table's own indexes: those the composer names `<table>__<name>`,
+  # and the one SQLite builds for a composite primary key,
+  # `sqlite_autoindex_<table>_<N>` (build.c, `sqlite3CreateIndex`).
+  proc ownIndex(name: string): bool =
+    if name.startsWith(table & "__"):
+      return true
+    let auto = "sqlite_autoindex_" & table & "_"
+    name.len > auto.len and name.startsWith(auto) and
+      name[auto.len .. ^1].allCharsInSet({'0' .. '9'})
   let allowed =
     case action
     of authCreateTable: mainDb and text(a1) == table
     of authAlterTable: text(a1) == "main" and text(a2) == table
     of authCreateIndex:
-      mainDb and text(a2) == table and text(a1).startsWith(table & "__")
+      mainDb and text(a2) == table and ownIndex(text(a1))
+    of authReindex:
+      # Creating an index fills it through a reindex of that index
+      # (build.c, `sqlite3RefillIndex`).
+      mainDb and ownIndex(text(a1))
+    of authPragma:
+      # Adding a column with a CHECK constraint re-checks the table with
+      # `pragma quick_check(<table>)` (alter.c,
+      # `sqlite3AlterFinishAddColumn`).
+      text(a1) == "quick_check" and text(a2) == table and mainDb
     of authInsert, authUpdate:
       # The schema table, which creating or altering a table writes.
       mainDb and text(a1) in ["sqlite_master", "sqlite_schema"]

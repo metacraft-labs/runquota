@@ -1503,6 +1503,8 @@ proc declareExtension*(session: var RunQuotaSession;
   ## happens once per client, and its answer decides whether any row may
   ## be sent at all. Making it one-way would leave a client writing rows
   ## into a table that was refused, and finding out never.
+  if not isExtensionId(extensionId):
+    return "refused-identifier"
   if ladderProblem(extensionId, steps).len > 0:
     return "refused-format"
   let asData =

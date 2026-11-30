@@ -417,7 +417,8 @@ proc declareExtension*(store: ObservationStore;
   ##   client described while the registry claims otherwise.
   if not store.captureEnabled:
     return eoUnavailable
-  if not isStorableIdentifier(declaration.extensionId):
+  if not isStorableIdentifier(declaration.extensionId) or
+      not isExtensionId(declaration.extensionId):
     return eoRefusedIdentifier
   if declaration.schemaVersion < 1:
     return eoRefusedUnstorableVersion

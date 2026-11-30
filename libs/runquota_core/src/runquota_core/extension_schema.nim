@@ -47,6 +47,34 @@ const
   maxExtensionIndexColumns* = 16
   extensionKeyColumns* = ["host_id", "execution_id"]
     ## RunQuota's, in every extension table; never a payload column name.
+  sqliteKeywords* = [
+    "abort", "action", "add", "after", "all", "alter", "always", "analyze",
+    "and", "as", "asc", "attach", "autoincrement", "before", "begin",
+    "between", "by", "cascade", "case", "cast", "check", "collate", "column",
+    "commit", "conflict", "constraint", "create", "cross", "current",
+    "current_date", "current_time", "current_timestamp", "database",
+    "default", "deferrable", "deferred", "delete", "desc", "detach",
+    "distinct", "do", "drop", "each", "else", "end", "escape", "except",
+    "exclude", "exclusive", "exists", "explain", "fail", "filter", "first",
+    "following", "for", "foreign", "from", "full", "generated", "glob",
+    "group", "groups", "having", "if", "ignore", "immediate", "in", "index",
+    "indexed", "initially", "inner", "insert", "instead", "intersect",
+    "into", "is", "isnull", "join", "key", "last", "left", "like", "limit",
+    "match", "materialized", "natural", "no", "not", "nothing", "notnull",
+    "null", "nulls", "of", "offset", "on", "or", "order", "others", "outer",
+    "over", "partition", "plan", "pragma", "preceding", "primary", "query",
+    "raise", "range", "recursive", "references", "regexp", "reindex",
+    "release", "rename", "replace", "restrict", "returning", "right",
+    "rollback", "row", "rows", "savepoint", "select", "set", "table", "temp",
+    "temporary", "then", "ties", "to", "transaction", "trigger", "unbounded",
+    "union", "unique", "update", "using", "vacuum", "values", "view",
+    "virtual", "when", "where", "window", "with", "without"]
+    ## The 147 keywords of https://www.sqlite.org/lang_keywords.html. A name
+    ## is written into DDL and into a row's insert unquoted, so a keyword
+    ## is refused as a name rather than quoted.
+  rowidAliases* = ["rowid", "oid", "_rowid_"]
+    ## A column with one of these names shadows the table's row id, which
+    ## RunQuota's own maintenance (export redaction) addresses rows by.
 
 type
   ExtensionColumnType* = enum
@@ -153,17 +181,26 @@ proc createIndex*(name: string; columns: openArray[string];
     indexColumns: @columns)
 
 proc isExtensionIdentifier*(name: string): bool =
-  ## A lowercase letter or ``_``, then lowercase letters, digits and ``_``,
-  ## at most 64 bytes. Identifiers that pass are written into DDL unquoted;
-  ## nothing else ever is.
+  ## A lowercase letter, then lowercase letters, digits and ``_``, at most
+  ## 64 bytes, and neither an SQLite keyword nor a name of the row id.
+  ## Identifiers that pass are written into DDL and into a row's insert
+  ## unquoted; nothing else ever is. The first character is a letter, as
+  ## the row path's own rule (``isStorableIdentifier``) requires, so a
+  ## column that can be declared can also be written.
   if name.len == 0 or name.len > maxExtensionIdentifierLength:
     return false
-  if name[0] notin {'a' .. 'z', '_'}:
+  if name[0] notin {'a' .. 'z'}:
     return false
   for c in name:
     if c notin {'a' .. 'z', '0' .. '9', '_'}:
       return false
-  true
+  name notin sqliteKeywords and name notin rowidAliases
+
+proc isExtensionId*(extensionId: string): bool =
+  ## An extension id: an identifier (``isExtensionIdentifier``) without
+  ## ``__``, which composes table names (``ext_<id>``) and index names
+  ## (``ext_<id>__<name>``) that cannot collide.
+  isExtensionIdentifier(extensionId) and "__" notin extensionId
 
 proc extensionTableNameOf*(extensionId: string): string =
   "ext_" & extensionId
@@ -199,6 +236,12 @@ proc columnProblem(spec: ExtensionColumnSpec; added: bool): string =
     let problem = literalProblem(spec.defaultValue)
     if problem.len > 0:
       return "the default of `" & spec.name & "`: " & problem
+    # A default the column's own constraint refuses would fail every row
+    # that omits the column, silently: a row write has no answer.
+    if spec.allowedValues.len > 0 and
+        spec.defaultValue notin spec.allowedValues:
+      return "the default of `" & spec.name & "` is not one of its " &
+        "allowed values"
   if spec.allowedValues.len > maxExtensionAllowedValues:
     return "`" & spec.name & "` allows more than " &
       $maxExtensionAllowedValues & " values"
@@ -220,6 +263,10 @@ proc ladderProblem*(extensionId: string;
   ## refused halfway up would leave a table no declared version describes.
   if not isExtensionIdentifier(extensionId):
     return "extension id `" & extensionId & "` is not a lowercase identifier"
+  if "__" in extensionId:
+    # `ext_<id>__<index>` names an index; an id holding `__` could name
+    # another extension's index as its table.
+    return "extension id `" & extensionId & "` holds `__`"
   if extensionTableNameOf(extensionId).len > maxExtensionIdentifierLength:
     return "extension id `" & extensionId & "` is too long for its table name"
   if steps.len == 0:
@@ -253,8 +300,9 @@ proc ladderProblem*(extensionId: string;
             return at & "column `" & spec.name & "` is declared twice"
           columns.add(spec.name)
       of eokAddColumn:
-        if not created:
-          return at & "a column is added before the table is created"
+        if not created or i == 0:
+          return at & "a column is added in a later step than the create; " &
+            "step 0 creates the table"
         let problem = columnProblem(op.column, added = true)
         if problem.len > 0:
           return at & problem

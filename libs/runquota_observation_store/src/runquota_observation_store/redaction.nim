@@ -555,8 +555,18 @@ proc redactCopy(path: string; active: set[RedactionCategory];
           assignments.add(quoteIdentifier(column) & " = " &
             encodeText(rewritten))
       if assignments.len > 0:
+        # THE ROW ID IS PARSED, NEVER PASTED. A table may hold a column that
+        # shadows `rowid` (an extension table written before such names
+        # were reserved), and then `fields[0]` is that column's text, which
+        # a client wrote. Only an integer is written back into the SQL.
+        var rowId: BiggestInt
+        try:
+          rowId = parseBiggestInt(fields[0])
+        except ValueError:
+          report.detail = "a row of " & table & " has no integer rowid"
+          return false
         updates.add("update " & quoteIdentifier(table) & " set " &
-          assignments.join(", ") & " where rowid = " & fields[0] & ";\n")
+          assignments.join(", ") & " where rowid = " & $rowId & ";\n")
 
   var sql = "begin immediate;\n"
   for line in triggers:
