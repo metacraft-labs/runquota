@@ -63,11 +63,12 @@ suite "class_socket_codec":
   test "the minor number":
     check ClassSocketsMinor == 13'u16
     check ClassSocketsMinor > ClassesMinor
-    # Every platform's daemon announces at least the memory cap's minor
-    # (14), which passes this one; whether class sockets exist is
-    # `ClassSocketsServed`, and no client gates on the minor for them.
+    # Every platform's daemon announces at least the declarative
+    # extension ladder's minor (15), which passes this one; whether class
+    # sockets exist is `ClassSocketsServed`, and no client gates on the
+    # minor for them.
     check RqspProtocolMinor >= ClassSocketsMinor
-    check RqspProtocolMinor == MemoryCapMinor
+    check RqspProtocolMinor == ExtensionSchemaMinor
 
   test "the shared socket's HelloOk is the minor-12 bytes":
     check encodeHelloOk(sample()) == minor12HelloOk(sample())
