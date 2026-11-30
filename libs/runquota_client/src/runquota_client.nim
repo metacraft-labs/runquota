@@ -377,13 +377,7 @@ proc connectForClass*(className: string; endpoint = defaultEndpoint();
   if problem.len > 0:
     raiseClassRefused("", className, "the class " & classEnvVarName &
       " names is invalid: " & problem)
-  var classSocket: Endpoint
-  try:
-    classSocket = classEndpoint(endpoint, className)
-  except ClassEndpointError as error:
-    raiseClassRefused(classSocketPathFor(endpoint.path, className,
-      endpoint.kind, endpoint.rendezvousPath), className, error.msg)
-  if not classSocketExists(classSocket):
+  proc fallbackToSharedEndpoint(why: string): RunQuotaClient =
     # NO SOCKET FOR THE CLASS: the shared endpoint, where a daemon with
     # class sockets answers that the host declares no such class and one
     # that predates them serves the class as at minor 12. No daemon there
@@ -391,10 +385,17 @@ proc connectForClass*(className: string; endpoint = defaultEndpoint();
     try:
       return connect(endpoint, clientName, clientVersion)
     except CatchableError as error:
-      raiseClassRefused(classSocket.path, className,
-        "there is no socket for the class, and no daemon answered at the " &
-        "shared endpoint " & endpoint.path & " either (" &
+      raiseClassRefused("", className, why & ", and no daemon answered " &
+        "at the shared endpoint " & endpoint.path & " either (" &
         error.msg.strip() & ")")
+  var classSocket: Endpoint
+  try:
+    classSocket = classEndpoint(endpoint, className)
+  except ClassEndpointError as error:
+    raiseClassRefused(classSocketPathFor(endpoint.path, className,
+      endpoint.kind, endpoint.rendezvousPath), className, error.msg)
+  if not classSocketExists(classSocket):
+    return fallbackToSharedEndpoint("there is no socket for the class")
   when defined(posix):
     if classSocket.kind == endpointUnixSocket:
       var info: Stat
@@ -407,6 +408,30 @@ proc connectForClass*(className: string; endpoint = defaultEndpoint();
     result = connect(classSocket, clientName, clientVersion)
   except OSError as error:
     let code = error.errorCode
+    when defined(windows):
+      # A NAMED PIPE'S "EXISTS" CHECK IS ONLY EVER THIS CONNECT ATTEMPT
+      # (`classSocketExists`'s own comment: it cannot list one cheaply, so
+      # its `endpointNamedPipe` arm always answers `true` and leaves the
+      # real check to here). `ERROR_FILE_NOT_FOUND` (2) and
+      # `ERROR_PATH_NOT_FOUND` (3) are that check failing -- no daemon ever
+      # created this class's pipe -- which is exactly the POSIX branch
+      # above treats as "no socket for the class", not a refusal: a
+      # Windows daemon never serves class sockets at all
+      # (`runquota_protocol.ClassSocketsServed`), so naming any class there
+      # used to refuse the connection outright instead of ever reaching
+      # the shared endpoint a real daemon was serving.
+      #
+      # THIS FALLBACK IS WHY, ON WINDOWS, A CLASS IS CLAIMABLE BY ANYONE ON
+      # THE SHARED PIPE, AS AT MINOR 12, UNTIL WINDOWS SERVES CLASS PIPES.
+      # `connectEndpoint`'s owner check (reprobuild-pm
+      # `issues/2026-11-12-the-windows-host-wide-pipe-is-neither-shared-nor-protected-against-squatting.md`)
+      # answers WHICH daemon this client trusts on either pipe; it does not
+      # give classes their own access control on Windows, because there is
+      # no class pipe here for a daemon to serve one on. Any account
+      # already trusted to open the shared pipe at all can register for,
+      # and so claim, any class through it.
+      if code == 2'i32 or code == 3'i32:
+        return fallbackToSharedEndpoint("there is no socket for the class")
     let why =
       if code != 0: osErrorMsg(OSErrorCode(code)).strip()
       else: error.msg.strip()

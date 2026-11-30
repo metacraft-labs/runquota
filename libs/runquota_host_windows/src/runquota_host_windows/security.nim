@@ -70,6 +70,12 @@ when defined(windows):
 
     ReadControl = 0x00020000'i32
     FileObjectType = 1'i32              # SE_FILE_OBJECT
+    KernelObjectType = 6'i32
+      ## SE_OBJECT_TYPE's SE_KERNEL_OBJECT (accctrl.h; Microsoft Learn,
+      ## "SE_OBJECT_TYPE enumeration": SE_UNKNOWN_OBJECT_TYPE=0,
+      ## SE_FILE_OBJECT=1, SE_SERVICE=2, SE_PRINTER=3, SE_REGISTRY_KEY=4,
+      ## SE_LMSHARE=5, SE_KERNEL_OBJECT=6 -- "GetSecurityInfo ... support
+      ## all types of kernel objects", a named pipe instance included.
     OwnerSecurityInformation = 0x1'i32
     DaclSecurityInformation = 0x4'i32
     TokenUserClass = 1'i32
@@ -133,6 +139,34 @@ when defined(windows):
     # { PSID Sid; DWORD Attributes; }: the first pointer-sized field points
     # at the SID, inside the same buffer.
     sidText(cast[ptr pointer](addr buffer[0])[])
+
+  proc kernelObjectOwnerSid*(handle: Handle): tuple[sid: string;
+      errorCode: int] =
+    ## The owner SID of an already-open kernel object handle (a named pipe
+    ## instance, here), read from the object itself with
+    ## ``GetSecurityInfo(SE_KERNEL_OBJECT)``.
+    ##
+    ## NEVER ``GetNamedPipeServerProcessId`` + a process's token. That pid
+    ## is a connection attribute the named pipe file system records, not a
+    ## live reference: J. Forshaw, "Windows Exploitation Tricks: Spoofing
+    ## Named Pipe Client PID" (Project Zero, 2019,
+    ## https://projectzero.google/2019/09/windows-exploitation-tricks-spoofing.html),
+    ## showed it can be made to report a pid of the caller's choosing, and
+    ## Windows reusing pids means even an honestly-recorded one can later
+    ## name an unrelated process. ``GetSecurityInfo`` on the handle this
+    ## process itself holds has no such gap: the owner is fixed when the
+    ## pipe's first instance is created and cannot be changed by whoever
+    ## connects to a later instance.
+    ##
+    ## ``errorCode`` is 0 on success; ``sid`` is "" exactly when it is not.
+    var owner: pointer = nil
+    var descriptor: pointer = nil
+    let status = getSecurityInfo(handle, KernelObjectType,
+      OwnerSecurityInformation, addr owner, nil, nil, nil, addr descriptor)
+    if status != 0:
+      return ("", int(status))
+    defer: discard localFreeW(descriptor)
+    (sidText(owner), 0)
 
   proc accountNameOfSid*(sid: string): string =
     ## ``DOMAIN\name`` for a string SID, or "" when it does not resolve.

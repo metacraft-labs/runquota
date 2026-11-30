@@ -7,6 +7,7 @@ order: 2
 ```text
 usage:
   runquota --version
+  runquota --help
   runquota status [--json]
   runquota sessions --json
   runquota leases --json
@@ -29,9 +30,11 @@ usage:
   runquota acquire --cpu MILLI --mem SIZE [--label TEXT] [--machine ID] [--stats-key KEY] [--benchmark] [-- COMMAND [ARG...]]
 ```
 
-There is no `--help`. Any invocation the CLI does not recognise prints this
-usage and exits **0** — so if you get the usage back, look at what you typed.
-`--version` is accepted only as the sole argument.
+`runquota --help` prints this usage on stdout and exits **0**. Any other
+invocation the CLI does not recognise, no arguments at all included, is a usage
+error: the usage goes to stderr and the exit is **2**, as for a bad argument to
+any verb below. `--version` and `--help` are accepted only as the sole
+argument.
 
 The `stats` verbs have a page of their own:
 [Reading the history](/usage_guide/stats).
@@ -53,9 +56,9 @@ The `stats` verbs have a page of their own:
 | `runquota daemon status` | Same as `status`. |
 
 > **`--json` is mandatory** on `sessions`, `leases`, `topology` and
-> `observations`. Without it you fall through to the usage text and a zero exit
-> — which is easy to mistake for "there is nothing to report". These four have
-> no text renderer; the JSON *is* the answer.
+> `observations`. Without it the invocation is a
+> [usage error](#the-runquota-cli). These four have no text renderer; the JSON
+> *is* the answer.
 
 ### Session group counters
 
@@ -600,12 +603,12 @@ with it takes a *sub-lease* of that parent: its slots come out of the
 parent's grant and never from the host's budget, so a nested build cannot
 wait on the host behind its own parent. The daemon fits the sub-lease's width
 to what the parent's other sub-leases leave and queues it while not even the
-minimum fits. A parent that is unknown or has ended makes `jobserver` fall back
-to an ordinary lease (and say so); a width larger than the parent's is
-refused. Inside a bridge, the jobserver is the nesting mechanism: the command
-does not get `RUNQUOTA_PARENT_LEASE`, and a `runquota jobserver` started
-inside it joins the existing jobserver and takes no lease of its own, as a
-recursive make does. A sub-lease keeps its granted width for the command's
+minimum fits. A parent that is unknown, has ended or belongs to another user
+makes `jobserver` fall back to an ordinary lease (and say so); a width larger
+than the parent's is refused. Inside a bridge, the jobserver is the nesting
+mechanism: the command does not get `RUNQUOTA_PARENT_LEASE`, and a
+`runquota jobserver` started inside it joins the existing jobserver and takes
+no lease of its own, as a recursive make does. A sub-lease keeps its granted width for the command's
 lifetime.
 
 **The width moves while the command runs.** An ordinary (not nested) lease is
