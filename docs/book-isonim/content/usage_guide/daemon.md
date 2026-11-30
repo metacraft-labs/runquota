@@ -835,12 +835,15 @@ the class's `socketOwner`, `socketGroup` and `socketMode` as its
 `runquota config set` instead cannot declare them, so a socket-activated
 daemon refuses one that declares a class. Since such a daemon refuses a reload
 that changes a class socket, a switch that changes a class's `socketOwner`,
-`socketGroup` or `socketMode` stops the daemon and restarts that class's socket
-unit, whether the daemon was running or idle (which ends every lease on the
-host; the next connection starts it again). The module's
-`runquotad-class-sockets.service` does this, because a NixOS switch never
-restarts a changed socket unit by itself. Every other `hostConfig` change is
-still deployed as a reload. The nix-darwin service keeps running
+`socketGroup` or `socketMode` stops the daemon, which ends every lease on the
+host; the next connection starts it again. While the daemon runs, the switch
+restarts it together with all of its socket units, `runquotad.socket`
+included. While it is idle, the module's `runquotad-class-sockets.service`
+restarts only the class sockets that changed, because a NixOS switch never
+restarts a changed socket unit by itself, nor a service that is not running.
+Every other `hostConfig` change is still deployed as a reload. Rolling back to
+a generation older than this mechanism does not apply a class socket change:
+restart `runquotad.service` and its socket units by hand. The nix-darwin service keeps running
 unconditionally.
 
 ## When things go wrong at runtime

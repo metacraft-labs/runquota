@@ -39,8 +39,11 @@ running (an idle socket-activated daemon). So the NixOS module adds
 `runquotad-class-sockets.service`, a oneshot that stays active and is
 restarted by a switch that changes any class socket's owner, group or mode:
 it compares each class socket with its declaration and, for one that differs,
-stops the daemon and restarts that socket unit. While the daemon runs the
-same change restarts it rather than reloading it. `nix/tests/class-socket-switch.nix`
+stops the daemon and restarts that socket unit. While the daemon runs, the
+same change restarts it rather than reloading it, together with all of its
+socket units, `runquotad.socket` included. Rolling back to a generation older
+than this mechanism does not apply a class socket change; restart the daemon
+and its socket units by hand. `nix/tests/class-socket-switch.nix`
 (`checks.<linux system>.nixos-class-socket-switch`) is a NixOS VM test of both
 cases; it is the only test here that boots a machine.
 

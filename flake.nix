@@ -715,6 +715,16 @@
                       services.runquotad.hostConfig.reservations.ci.socketMode = pkgs.lib.mkForce "0666";
                     });
                   };
+                  # A decimal id with a leading zero is refused for a socket
+                  # systemd creates.
+                  nixosLeadingZeroFailures = builtins.toJSON (
+                    map (assertion: assertion.message) (
+                      builtins.filter (assertion: !assertion.assertion)
+                        (nixosSocketChanged {
+                          services.runquotad.hostConfig.reservations.ci.socketGroup = pkgs.lib.mkForce "0610";
+                        }).config.assertions
+                    )
+                  );
                   nixosSocketGroups =
                     builtins.toJSON
                       nixosSocketEval.config.users.users.${hostState.user}.extraGroups;
@@ -840,6 +850,8 @@
                   # binds itself, stays a reload.
                   test "$nixosClassSocketSwitch" = '{"boundMode":"reload","budget":"reload","group":"restart","mode":"restart","owner":"restart"}' \
                     || { echo "nixos class socket switch: $nixosClassSocketSwitch" >&2; exit 1; }
+                  printf '%s' "$nixosLeadingZeroFailures" | grep -F 'reservations.ci.socketGroup: the decimal id \"0610\" has a leading zero' \
+                    || { echo "leading zero failures: $nixosLeadingZeroFailures" >&2; exit 1; }
                   test "$nixosSocketSockets" = '["runquotad.socket","runquotad-class-ci.socket","runquotad-class-gpu.socket"]'
                   # The service is started only through the socket, serves
                   # the same endpoint, and carries the idle period.

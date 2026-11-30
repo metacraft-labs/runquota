@@ -155,11 +155,15 @@ in
         Each `hostConfig.reservations` entry gets a socket unit of its own,
         and the sockets are systemd's, so the daemon cannot re-apply a
         changed one at reload. A change to a class socket's `socketOwner`,
-        `socketGroup` or `socketMode` therefore STOPS the daemon and
-        restarts that socket unit at the next switch, whether or not the
-        daemon is running then (`runquotad-class-sockets.service` does it),
-        dropping every lease on the host; the next connection starts the
-        daemon again. Any other change to `hostConfig` is still a reload.
+        `socketGroup` or `socketMode` therefore stops the daemon at the next
+        switch, dropping every lease on the host, and the next connection
+        starts it again. While the daemon runs, the switch restarts it with
+        ALL of its socket units, `runquotad.socket` included; while it is
+        idle, `runquotad-class-sockets.service` restarts only the class
+        sockets that changed. Any other change to `hostConfig` is still a
+        reload. Rolling back to a generation older than this mechanism does
+        not apply a class socket change: restart `runquotad.service` and its
+        socket units by hand.
       '';
     };
 
@@ -229,6 +233,32 @@ in
         assertion = false;
         message = "services.runquotad.${problem}";
       }) (hostConfigLib.problems { inherit (cfg) extraArgs; } cfg.hostConfig)
+    )
+    # A decimal id with a leading zero, under socket activation: systemd
+    # refuses it as `SocketUser=` / `SocketGroup=`, and the apply script would
+    # compare "0610" with the "610" the socket reports and stop the daemon at
+    # every run. Write the id without the zero.
+    ++ lib.optionals cfg.socketActivation (
+      lib.concatMap (
+        class:
+        map
+          (key: {
+            assertion = false;
+            message = "services.runquotad.hostConfig.reservations.${class.name}.${key.option}: the decimal id \"${key.value}\" has a leading zero, which systemd refuses for a socket; write it without one.";
+          })
+          (
+            builtins.filter (key: key.value != null && builtins.match "0[0-9]+" key.value != null) [
+              {
+                option = "socketOwner";
+                value = class.owner;
+              }
+              {
+                option = "socketGroup";
+                value = class.group;
+              }
+            ]
+          )
+      ) classSockets
     );
 
     users.users.${cfg.user} = lib.mkIf (cfg.user == hostState.user) {
@@ -355,7 +385,10 @@ in
         # lists independently, and in a VM this ran while systemd was still
         # giving a just-created socket its owner. Starting an active socket
         # unit does nothing; one whose start is under way is waited for.
-        systemctl start ${lib.escapeShellArgs (lib.tail activationSockets)}
+        # A socket that fails to start or restart does not stop the others
+        # from being handled; the unit fails at the end instead.
+        failed=0
+        systemctl start ${lib.escapeShellArgs (lib.tail activationSockets)} || failed=1
         changed=()
         while read -r unit path owner group mode; do
           # A decimal id is compared as a number, a name as a name.
@@ -370,9 +403,12 @@ in
         done <<'EOF'
         ${classSocketDeclarations}EOF
         if [ ''${#changed[@]} -gt 0 ]; then
-          systemctl stop runquotad.service
-          systemctl restart "''${changed[@]}"
+          systemctl stop runquotad.service || failed=1
+          # One call: systemd queues every restart, so one that fails does
+          # not keep the rest from happening.
+          systemctl restart "''${changed[@]}" || failed=1
         fi
+        exit "$failed"
       '';
     };
 
