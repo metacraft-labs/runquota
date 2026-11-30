@@ -36,6 +36,29 @@ let
   # checks it against its own reading of the host file.
   classSockets = if cfg.hostConfig == null then [ ] else hostConfigLib.classSockets cfg.hostConfig;
   classSocketUnit = class: "runquotad-class-${class.name}";
+  # The owner and group a class socket gets: the class's keys, else the
+  # daemon's account, which is what the daemon expects when it checks it.
+  classSocketUser = class: if class.owner == null then cfg.user else class.owner;
+  classSocketGroup = class: if class.group == null then cfg.group else class.group;
+  # WHAT A CHANGED CLASS SOCKET NEEDS: A RESTART, NOT A RELOAD. Under socket
+  # activation every class socket is systemd's, and the daemon refuses a
+  # reload that changes one (it cannot re-apply what systemd owns). Yet
+  # switch-to-configuration never restarts a changed `.socket` unit; it
+  # restarts a changed SERVICE, and then stops every socket unit the service
+  # lists in `Sockets=` and starts it again from the new configuration
+  # (`handle_modified_unit` in switch-to-configuration-ng). So each class
+  # socket's owner, group and mode are the service's restart triggers: a
+  # change to one restarts the service with its sockets, and a change to
+  # anything else in the host file stays a reload (`reloadTriggers`). A
+  # class added or dropped changes `Sockets=` and so restarts it already.
+  classSocketRestartTriggers = map (
+    class:
+    builtins.toJSON {
+      inherit (class) name mode;
+      owner = classSocketUser class;
+      group = classSocketGroup class;
+    }
+  ) classSockets;
   # The named groups of the class sockets (a decimal gid names no group).
   classSocketGroups =
     if cfg.hostConfig == null then [ ] else hostConfigLib.classSocketGroups cfg.hostConfig;
@@ -111,6 +134,13 @@ in
         the first connection, holding that connection queued meanwhile; the
         service is then started ONLY through the socket. `false` (the
         default) keeps the always-running unit.
+
+        Each `hostConfig.reservations` entry gets a socket unit of its own,
+        and the sockets are systemd's, so the daemon cannot re-apply a
+        changed one at reload. A change to a class socket's `socketOwner`,
+        `socketGroup` or `socketMode` therefore RESTARTS the service and its
+        socket units at the next switch, dropping every lease on the host;
+        any other change to `hostConfig` is still a reload.
       '';
     };
 
@@ -276,8 +306,8 @@ in
             socketConfig = {
               Service = "runquotad.service";
               FileDescriptorName = "class-${class.name}";
-              SocketUser = if class.owner == null then cfg.user else class.owner;
-              SocketGroup = if class.group == null then cfg.group else class.group;
+              SocketUser = classSocketUser class;
+              SocketGroup = classSocketGroup class;
               SocketMode = class.mode;
               DirectoryMode = hostState.endpointDirectoryMode;
             };
@@ -335,6 +365,7 @@ in
       # socket's bound path with; it refuses one bound anywhere else.
       environment.RUNQUOTA_SOCKET = endpointPath;
       reloadTriggers = lib.optional (cfg.hostConfig != null) (hostConfigLib.render cfg.hostConfig);
+      restartTriggers = lib.optionals cfg.socketActivation classSocketRestartTriggers;
     };
   };
 }

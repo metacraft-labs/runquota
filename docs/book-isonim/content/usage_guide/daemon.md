@@ -833,7 +833,11 @@ true`, and `services.runquotad.idleExitAfter = SECONDS` adds the idle period
 the class's `socketOwner`, `socketGroup` and `socketMode` as its
 `SocketUser`, `SocketGroup` and `SocketMode`; a host file written with
 `runquota config set` instead cannot declare them, so a socket-activated
-daemon refuses one that declares a class. The nix-darwin service keeps running
+daemon refuses one that declares a class. Since such a daemon refuses a reload
+that changes a class socket, a switch that changes a class's `socketOwner`,
+`socketGroup` or `socketMode` restarts the service together with its socket
+units (which ends every lease on the host); every other `hostConfig` change
+is still deployed as a reload. The nix-darwin service keeps running
 unconditionally.
 
 ## When things go wrong at runtime

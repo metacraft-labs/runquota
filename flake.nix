@@ -285,6 +285,45 @@
               }
             ];
           };
+          # WHAT A SWITCH DOES WITH A CHANGED CLASS SOCKET. switch-to-configuration
+          # never restarts a changed `.socket` unit; it restarts a changed
+          # service, and with it every socket unit the service lists in
+          # `Sockets=` (stopped, then started from the new configuration). A
+          # service whose unit differs only in `X-Reload-Triggers` is
+          # reloaded instead (`compare_units` in switch-to-configuration-ng).
+          # Under socket activation the daemon refuses a reload that changes
+          # a class socket, so a change of a class socket's owner, group or
+          # mode must change the service unit beyond its reload triggers,
+          # and a change to anything else in the host file must not.
+          nixosServiceUnitBeyondReload =
+            eval:
+            builtins.filter (line: !pkgs.lib.hasPrefix "X-Reload-Triggers=" line) (
+              pkgs.lib.splitString "\n" (
+                builtins.unsafeDiscardStringContext eval.config.systemd.units."runquotad.service".text
+              )
+            );
+          nixosServiceUnitText =
+            eval: builtins.unsafeDiscardStringContext eval.config.systemd.units."runquotad.service".text;
+          # "restart": the switch restarts the service and its sockets;
+          # "reload": only the reload triggers differ; "none": no change.
+          nixosSwitchAction =
+            before: after:
+            if nixosServiceUnitBeyondReload before != nixosServiceUnitBeyondReload after then
+              "restart"
+            else if nixosServiceUnitText before != nixosServiceUnitText after then
+              "reload"
+            else
+              "none";
+          nixosSocketChanged =
+            module:
+            nixosSocketEval.extendModules {
+              modules = [ module ];
+            };
+          nixosClassGroupChanged =
+            module:
+            nixosClassGroupEval.extendModules {
+              modules = [ module ];
+            };
           # The idle period without socket activation must be refused: nothing
           # would start the daemon again after it idled out.
           nixosIdleWithoutSocketEval = inputs.nixos-modules.inputs.nixpkgs.lib.nixosSystem {
@@ -644,6 +683,28 @@
                       builtins.filter (assertion: !assertion.assertion) darwinUnknownClassGroupEval.config.assertions
                     )
                   );
+                  # The switch's action on the service for each change (see
+                  # `nixosSwitchAction`).
+                  nixosClassSocketSwitch = builtins.toJSON {
+                    mode = nixosSwitchAction nixosSocketEval (nixosSocketChanged {
+                      services.runquotad.hostConfig.reservations.ci.socketMode = pkgs.lib.mkForce "0666";
+                    });
+                    group = nixosSwitchAction nixosSocketEval (nixosSocketChanged {
+                      services.runquotad.hostConfig.reservations.ci.socketGroup = pkgs.lib.mkForce "github-runners";
+                    });
+                    owner = nixosSwitchAction nixosSocketEval (nixosSocketChanged {
+                      services.runquotad.hostConfig.reservations.ci.socketOwner = "gosti";
+                    });
+                    # A budget change under socket activation stays a reload.
+                    budget = nixosSwitchAction nixosSocketEval (nixosSocketChanged {
+                      services.runquotad.hostConfig.cpuMilli = 4000;
+                    });
+                    # A daemon that binds its class sockets itself re-applies
+                    # a changed mode at reload: no restart.
+                    boundMode = nixosSwitchAction nixosClassGroupEval (nixosClassGroupChanged {
+                      services.runquotad.hostConfig.reservations.ci.socketMode = pkgs.lib.mkForce "0666";
+                    });
+                  };
                   nixosSocketGroups =
                     builtins.toJSON
                       nixosSocketEval.config.users.users.${hostState.user}.extraGroups;
@@ -763,6 +824,12 @@
                   printf '%s' "$darwinUnknownClassGroupFailures" | grep -F '`github-runners`' \
                     || { echo "darwin unknown class group failures: $darwinUnknownClassGroupFailures" >&2; exit 1; }
                   printf '%s' "$darwinUnknownClassGroupFailures" | grep -F 'users.knownGroups'
+                  # A class socket's owner, group or mode change restarts the
+                  # socket-activated service with its sockets; anything else
+                  # in the host file, and any change to a socket the daemon
+                  # binds itself, stays a reload.
+                  test "$nixosClassSocketSwitch" = '{"boundMode":"reload","budget":"reload","group":"restart","mode":"restart","owner":"restart"}' \
+                    || { echo "nixos class socket switch: $nixosClassSocketSwitch" >&2; exit 1; }
                   test "$nixosSocketSockets" = '["runquotad.socket","runquotad-class-ci.socket","runquotad-class-gpu.socket"]'
                   # The service is started only through the socket, serves
                   # the same endpoint, and carries the idle period.
