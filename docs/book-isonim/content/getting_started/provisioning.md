@@ -191,10 +191,12 @@ Every table of the host file has options: `memoryBytes`, `cpuMilli`,
 `critical`); and `reservations.<class>` (`cpuMilli`, `memoryBytes`, `lend`). The names are
 the file's keys in camelCase, and the on/off keys are booleans. A value the
 daemon would refuse fails the evaluation. One case is left to the daemon:
-reservations that do not fit a budget the configuration does not declare (the
-built-in default, or a `--cpu-milli`, `--memory-bytes` or `--machine` flag in
-`extraArgs`). The daemon refuses that file when it reloads, and keeps the
-budget it had. A pool name holds only letters, digits, `_` and `-`.
+reservations that do not fit a budget the configuration does not declare: the
+built-in default, or a flag in `extraArgs` that pins it. `--cpu-milli` pins
+the CPU budget, `--memory-bytes` the memory budget, and `--machine local=...`
+both; each dimension a flag does not pin is still checked, and a `--machine`
+for any other machine pins neither. The daemon refuses that file when it
+reloads, and keeps the budget it had. A pool name holds only letters, digits, `_` and `-`.
 
 It is rendered to `/etc/runquota/runquotad.toml` as a link into the store, and
 a change is applied by **reloading** the daemon (`ExecReload` runs `runquota

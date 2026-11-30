@@ -161,8 +161,10 @@ in
         these options are the only way to set a key. A value the daemon's
         reader would refuse fails the evaluation instead, except a
         reservation judged against a budget this configuration does not
-        declare (the built-in default, or a budget flag in `extraArgs`):
-        the daemon refuses that file at reload.
+        declare (the built-in default, or a dimension a flag in
+        `extraArgs` pins: `--cpu-milli` the CPU, `--memory-bytes` the
+        memory, `--machine local=...` both): the daemon refuses that file
+        at reload.
 
         `null` (the default) writes no file and leaves the directory for
         `runquota config set` to write into, as root.
@@ -179,18 +181,10 @@ in
     ]
     # What the daemon's reader would refuse across keys, refused here.
     ++ lib.optionals (cfg.hostConfig != null) (
-      map
-        (problem: {
-          assertion = false;
-          message = "services.runquotad.${problem}";
-        })
-        (
-          hostConfigLib.problems {
-            budgetFromFlags = lib.any (
-              arg: lib.any (flag: arg == flag || lib.hasPrefix "${flag}=" arg) hostConfigLib.budgetFlags
-            ) cfg.extraArgs;
-          } cfg.hostConfig
-        )
+      map (problem: {
+        assertion = false;
+        message = "services.runquotad.${problem}";
+      }) (hostConfigLib.problems { inherit (cfg) extraArgs; } cfg.hostConfig)
     );
 
     users.users.${cfg.user} = lib.mkIf (cfg.user == hostState.user) {

@@ -140,7 +140,10 @@
             ];
           };
           # A host budget the daemon's reader would refuse: the classes
-          # reserve more CPU than the declared budget.
+          # reserve more CPU than the declared budget. The `--machine` flag
+          # names a machine other than `local`, so it leaves the local
+          # budget to the file and the module must still judge it (reprobuild-pm
+          # issue 2026-11-21-runquota-nix-modules-skip-the-reservation-check-on-a-machine-flag-the-daemon-ignores-for-it).
           nixosOverReservedEval = inputs.nixos-modules.inputs.nixpkgs.lib.nixosSystem {
             modules = [
               self.nixosModules.runquotad
@@ -153,6 +156,10 @@
                 };
                 system.stateVersion = "24.05";
                 services.runquotad.enable = true;
+                services.runquotad.extraArgs = [
+                  "--machine"
+                  "x=1000,1024"
+                ];
                 services.runquotad.hostConfig = {
                   cpuMilli = 4000;
                   reservations.ci.cpuMilli = 6000;
@@ -168,6 +175,10 @@
                 system.stateVersion = 5;
                 system.primaryUser = hostState.user;
                 services.runquotad.enable = true;
+                services.runquotad.extraArgs = [
+                  "--machine"
+                  "x=1000,1024"
+                ];
                 services.runquotad.hostConfig = {
                   cpuMilli = 4000;
                   reservations.ci.cpuMilli = 6000;

@@ -146,7 +146,9 @@ starvation bound still holds for other work, over the capacity the
 reservations leave it. The reservations
 together must fit the budget itself (the target does not make room for
 them): a file that breaks this does not start the daemon, and a reload of
-it is refused. `oversubscription` is a fraction from `"0"` to `"1"`; memory
+it is refused. The budget is the `local` machine's after the flags: a
+`--machine local=CPU_MILLI,MEMORY_BYTES` flag sets both of its figures, and
+the file's `[machine]` keys then size nothing. `oversubscription` is a fraction from `"0"` to `"1"`; memory
 is never oversubscribed. `runquota status` shows each class's reservation,
 what it holds and borrows, and what is held for it; `runquota pressure`
 shows each class's queue time (see [Build-wait pressure](#build-wait-pressure)).

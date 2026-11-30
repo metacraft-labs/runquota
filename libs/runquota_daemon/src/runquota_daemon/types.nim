@@ -91,8 +91,10 @@ type
     cpuSlots*: Option[MilliCpu]      ## `--cpu-milli`
     pools*: Table[string, uint32]    ## `--pool NAME=UNITS`
     machines*: bool
-      ## `--machine` was given: the topology is the command line's, so the
-      ## file's `[machine]` keys have nothing to size.
+      ## `--machine` was given: the topology is the command line's. The
+      ## file's `[machine]` keys have nothing to size only when one of them
+      ## names the `local` machine (`localMachinePinned`); otherwise they
+      ## are still the local budget, under `--cpu-milli`/`--memory-bytes`.
     cpuShareGroups*: HashSet[string] ## `--cpu-share-group ID=...`
     admissionMaxWaitMillis*: Option[int64]
       ## `--admission-max-wait-millis`, over the file's `admission.max-wait`.

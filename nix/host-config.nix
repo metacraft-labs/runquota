@@ -123,6 +123,31 @@ let
   # of 64 bits are a refusal to report, not an evaluation that aborts.
   maxInt = 9223372036854775807;
   sum = lib.foldl' (total: next: if total > maxInt - next then maxInt else total + next) 0;
+
+  # Which dimensions of the budget `extraArgs` pins, so that the reservations
+  # are judged against a budget this configuration does not hold. Read the
+  # way `runquotad` reads its arguments: a flag and its value are two
+  # arguments. A flag wins over the file for its own dimension only
+  # (`resolveBudget` in `libs/runquota_daemon`): `--cpu-milli` the CPU,
+  # `--memory-bytes` the memory. `--machine local=CPU,MEMORY,...` pins the
+  # local machine whole, both dimensions; a `--machine` that names another
+  # machine leaves the local budget to the file, so it pins nothing here.
+  pinnedBudget =
+    extraArgs:
+    let
+      count = builtins.length extraArgs;
+      # The value each occurrence of `flag` is given.
+      valuesOf =
+        flag:
+        map (i: builtins.elemAt extraArgs (i + 1)) (
+          builtins.filter (i: builtins.elemAt extraArgs i == flag) (lib.range 0 (count - 2))
+        );
+      localMachine = lib.any (lib.hasPrefix "local=") (valuesOf "--machine");
+    in
+    {
+      cpuMilli = localMachine || valuesOf "--cpu-milli" != [ ];
+      memoryBytes = localMachine || valuesOf "--memory-bytes" != [ ];
+    };
 in
 {
   path = "/etc/runquota/runquotad.toml";
@@ -316,15 +341,6 @@ in
     };
   };
 
-  # The `runquotad` flags that set the budget. A flag wins over the file, so
-  # with one in `extraArgs` the reservations are judged against a budget
-  # this configuration does not hold.
-  budgetFlags = [
-    "--cpu-milli"
-    "--memory-bytes"
-    "--machine"
-  ];
-
   # What the reader would refuse although every option is well-formed by
   # itself: the rules it judges across keys, the class names, and an
   # admission order that is empty or lists a key twice. Empty when there is
@@ -336,14 +352,14 @@ in
   # to it (the class names). And a check added to a list type sees each
   # definition by itself, before two modules' lists are joined (the order).
   #
-  # The reservations are compared with the budget only where this
-  # configuration sets one and no flag does (`budgetFromFlags`). Against a
-  # built-in default (a share of the machine's memory, its processor count)
-  # or a `runquotad` flag, only the daemon can judge, and it does: it
-  # refuses the file.
+  # The reservations are compared with the budget one dimension at a time,
+  # only where this configuration sets it and no flag in `extraArgs` pins it
+  # (`pinnedBudget`). Against a built-in default (a share of the machine's
+  # memory, its processor count) or a `runquotad` flag, only the daemon can
+  # judge, and it does: it refuses the file.
   problems =
     {
-      budgetFromFlags ? false,
+      extraArgs ? [ ],
     }:
     cfg:
     let
@@ -356,6 +372,7 @@ in
       # The percent type admits only what is also a JSON number.
       number = builtins.fromJSON;
       classes = builtins.attrValues cfg.reservations;
+      pinned = pinnedBudget extraArgs;
       reserved = key: sum (map (class: if class.${key} == null then 0 else class.${key}) classes);
     in
     map (
@@ -373,11 +390,11 @@ in
       lib.optional (number warning > number critical)
         "hostConfig.memory: warning (${warning}) is above critical (${critical}); an unset one is the daemon's default"
     ++
-      lib.optional (!budgetFromFlags && cfg.cpuMilli != null && reserved "cpuMilli" > cfg.cpuMilli)
+      lib.optional (!pinned.cpuMilli && cfg.cpuMilli != null && reserved "cpuMilli" > cfg.cpuMilli)
         "hostConfig.reservations: the classes reserve ${toString (reserved "cpuMilli")} milli-CPUs, more than cpuMilli (${toString cfg.cpuMilli})"
     ++
       lib.optional
-        (!budgetFromFlags && cfg.memoryBytes != null && reserved "memoryBytes" > cfg.memoryBytes)
+        (!pinned.memoryBytes && cfg.memoryBytes != null && reserved "memoryBytes" > cfg.memoryBytes)
         "hostConfig.reservations: the classes reserve ${toString (reserved "memoryBytes")} bytes, more than memoryBytes (${toString cfg.memoryBytes})";
 
   render =

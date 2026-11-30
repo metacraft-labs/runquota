@@ -383,6 +383,16 @@ proc applyClassKeys(config: var DaemonConfig; host: HostConfig) =
   config.memoryCapFactorMilli =
     host.memoryCapFactorMilli.get(DefaultMemoryCapFactorMilli)
 
+proc localMachinePinned*(config: DaemonConfig): bool =
+  ## Whether a `--machine local=...` flag pinned the local machine. Only
+  ## then are its figures the budget in force and the file's `[machine]`
+  ## keys without effect: a `--machine` that names other machines leaves the
+  ## local budget to `--cpu-milli`, `--memory-bytes`, the file and the
+  ## defaults. (`normalizeTopology` adds a `local` machine only when no
+  ## `--machine` was given, so with the flag set a `local` entry is the
+  ## flag's.)
+  config.budgetFlags.machines and config.machines.hasKey(DefaultMachineId)
+
 proc resolveBudget*(config: var DaemonConfig; host: HostConfig) =
   ## The budget from the bottom up: the built-in defaults, then `host`, then
   ## the flags in `config.budgetFlags`. Used at start and by every reload, so
@@ -416,6 +426,17 @@ proc resolveBudget*(config: var DaemonConfig; host: HostConfig) =
     if flags.cpuSlots.isSome: flags.cpuSlots.get
     elif host.cpuMilli.isSome: milliCpu(host.cpuMilli.get)
     else: config.builtinCpuSlots
+  # A `--machine local=...` flag pins the local machine whole: its figures
+  # are the budget in force (`normalizeTopology` copies them over this
+  # budget at start), and the file's `[machine]` keys size nothing
+  # (`pinnedKeys` reports `machine`). Taken here, so the reservations below
+  # are judged against the budget the daemon will admit against, at start
+  # and on reload alike. A `--machine` that names other machines only
+  # leaves the local budget to the flags, the file and the defaults above.
+  if config.localMachinePinned:
+    let local = config.machines[DefaultMachineId]
+    config.cpuSlots = local.cpuSlots
+    config.memoryBytes = local.memoryBytes
   # RESERVATIONS MUST FIT THE BUDGET IN FORCE, judged against the budget
   # this resolution arrives at (a flag may pin it below the file's). A file
   # whose reservations do not fit is refused like a file that does not
@@ -2812,10 +2833,14 @@ proc leasesJson(daemon: RunQuotaDaemon; onlySession = sessionId(0)): string =
     "}")
   result.add("]}")
 
-proc pinnedKeys*(flags: BudgetFlags): seq[string] =
+proc pinnedKeys*(config: DaemonConfig): seq[string] =
   ## The host-file keys a flag overrides for this launch, in the file's own
-  ## spelling (`HostConfigReloadedMessage.pinnedByFlags`).
-  if flags.machines:
+  ## spelling (`HostConfigReloadedMessage.pinnedByFlags`). The whole
+  ## `machine` table only under `--machine local=...` (`localMachinePinned`):
+  ## a `--machine` for other machines leaves the file's `[machine]` keys
+  ## the local budget, so only `--cpu-milli` and `--memory-bytes` pin them.
+  let flags = config.budgetFlags
+  if config.localMachinePinned:
     result.add("machine")
   else:
     if flags.memoryBytes.isSome:
@@ -2910,7 +2935,7 @@ proc topologyJson(daemon: RunQuotaDaemon): string =
     "\"reloads\":" & $daemon.hostConfigReloads & "," &
     "\"reloads_refused\":" & $daemon.hostConfigReloadsRefused & "," &
     "\"pinned_by_flags\":[")
-  for i, key in daemon.config.budgetFlags.pinnedKeys:
+  for i, key in daemon.config.pinnedKeys:
     if i > 0:
       result.add(",")
     result.add(jsonEscape(key))
@@ -5985,15 +6010,11 @@ proc reloadHostConfig*(daemon: var RunQuotaDaemon; owner = ""):
   ## told it had no effect.
   let host = readHostConfig(daemon.config.hostConfigPath)
   var next = daemon.config
+  # Raises when the reservations do not fit the budget in force, which
+  # `resolveBudget` takes from a `--machine local=...` flag where there is
+  # one: then `next.cpuSlots`/`memoryBytes` already describe that machine.
   next.resolveBudget(host)
-  if next.budgetFlags.machines:
-    # `--machine` pinned the topology; `config.cpuSlots`/`memoryBytes`
-    # describe its `local` machine (see `normalizeTopology`), not the file.
-    if next.machines.hasKey(DefaultMachineId):
-      let local = next.machines[DefaultMachineId]
-      next.cpuSlots = local.cpuSlots
-      next.memoryBytes = local.memoryBytes
-  elif next.machines.hasKey(DefaultMachineId):
+  if not next.localMachinePinned and next.machines.hasKey(DefaultMachineId):
     var local = next.machines[DefaultMachineId]
     local.cpuSlots = next.cpuSlots
     local.memoryBytes = next.memoryBytes
@@ -6003,13 +6024,6 @@ proc reloadHostConfig*(daemon: var RunQuotaDaemon; owner = ""):
         next.cpuShareGroups.hasKey(group):
       next.cpuShareGroups[group] = cpuShareGroup(group, next.cpuSlots)
   next.hostConfigSource = host.sourcePath
-  # The reservations govern the `local` machine, whose figures a pinned
-  # topology may set apart from the file's.
-  let reservationRefusal = reservationProblem(next.reservations,
-    next.cpuSlots, next.memoryBytes)
-  if reservationRefusal.len > 0:
-    raise newException(HostConfigError, host.sourcePath & ": " &
-      reservationRefusal)
   # THE CLASS SOCKETS LAST, because they are the one part of a reload with
   # an effect outside this process: every check above has passed, so a
   # refusal here is the only way the reload can still fail, and it leaves
@@ -6049,7 +6063,7 @@ proc reloadHostConfig*(daemon: var RunQuotaDaemon; owner = ""):
     memoryBytes: daemon.config.memoryBytes.value,
     cpuMilli: daemon.config.cpuSlots.value,
     pools: pools,
-    pinnedByFlags: daemon.config.budgetFlags.pinnedKeys,
+    pinnedByFlags: daemon.config.pinnedKeys,
     promotedLeases: uint32(promoted.len),
     memoryInUse: usage.memory,
     cpuInUse: usage.cpu)
