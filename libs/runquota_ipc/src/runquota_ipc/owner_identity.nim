@@ -114,6 +114,68 @@ when defined(windows):
     result = processUserSid(process)
     discard closeHandle(process)
 
+  const
+    TokenGroupsClass = 2'i32
+      ## ``TOKEN_INFORMATION_CLASS`` ``TokenGroups``.
+    SeGroupEnabled = 0x00000004'u32
+    SeGroupUseForDenyOnly = 0x00000010'u32
+    AdministratorsSid = "S-1-5-32-544"
+      ## ``BUILTIN\Administrators``.
+
+  proc tokenHasEnabledAdministrators(token: WinHandle): bool =
+    ## Whether the token carries ``BUILTIN\Administrators`` ENABLED. A
+    ## filtered (non-elevated) token of an administrator carries it as
+    ## deny-only, which is not membership for this purpose: a user who has
+    ## not elevated is not acting as an administrator.
+    ## https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-token_groups
+    var needed: int32 = 0
+    discard getTokenInformation(token, TokenGroupsClass, nil, 0, addr needed)
+    if needed <= 0:
+      return false
+    var buffer = newString(needed)
+    if getTokenInformation(token, TokenGroupsClass, addr buffer[0], needed,
+        addr needed) == 0:
+      return false
+    # TOKEN_GROUPS is { DWORD GroupCount; SID_AND_ATTRIBUTES Groups[]; } and
+    # SID_AND_ATTRIBUTES is { PSID Sid; DWORD Attributes; }, so the array
+    # starts at pointer alignment and each entry takes two pointer sizes.
+    let count = int(cast[ptr uint32](addr buffer[0])[])
+    let base = sizeof(pointer)
+    let stride = 2 * sizeof(pointer)
+    if count < 0 or base + count * stride > buffer.len:
+      return false
+    for i in 0 ..< count:
+      let entry = base + i * stride
+      let sid = cast[ptr pointer](addr buffer[entry])[]
+      let attributes =
+        cast[ptr uint32](addr buffer[entry + sizeof(pointer)])[]
+      if (attributes and SeGroupEnabled) == 0 or
+          (attributes and SeGroupUseForDenyOnly) != 0:
+        continue
+      var text: ptr uint16 = nil
+      if convertSidToStringSidW(sid, addr text) == 0 or text == nil:
+        continue
+      let name = $cast[WideCString](text)
+      discard localFree(text)
+      if name == AdministratorsSid:
+        return true
+    false
+
+  proc processIdIsElevatedAdministrator*(processId: int32): bool =
+    ## Whether the process ``processId`` runs with ``BUILTIN\Administrators``
+    ## enabled in its token (an elevated administrator). False when the
+    ## process or its token cannot be opened: privilege is never granted to
+    ## a caller the daemon could not examine.
+    let process = openProcess(ProcessQueryLimitedInformation, 0'i32,
+      processId)
+    if process == 0:
+      return false
+    var token: WinHandle = 0
+    if openProcessToken(process, TokenQueryAccess, addr token) != 0:
+      result = tokenHasEnabledAdministrators(token)
+      discard closeHandle(token)
+    discard closeHandle(process)
+
   proc currentProcessUserSid*(): string =
     ## The user SID of this process's own token, or "".
     processUserSid(getCurrentProcess())
