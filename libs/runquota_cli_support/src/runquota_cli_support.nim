@@ -1240,7 +1240,24 @@ proc probeRowCount(client: var RunQuotaClient; subject: StatsSubject;
   ## an answer and must not become one: the probe only ever upgrades
   ## `unknown-key` to `no-rows-in-scope`, so losing it leaves the stricter
   ## of the two verdicts standing.
+  ##
+  ## ROWS ARE COUNTED THROUGH THE RANKING, which is an aggregate and widens
+  ## for every participant: a widened export or execution listing returns
+  ## only the caller's own rows to anybody but a host administrator, and
+  ## the count of rows withheld from a scope is an aggregate that stays in
+  ## the answer. A ranking entry's `sample_count` is the number of
+  ## executions behind it.
   try:
+    case subject
+    of statsSubjectExport, statsSubjectExecutions:
+      let widened = client.queryStats(statsSubjectRanking, statsKey,
+        scope = statsScopeWireHost, span = profileSpanWireAll,
+        limit = StatsProbeLimit)
+      var rows = 0
+      for entry in widened.rankings:
+        rows += int(min(entry.sampleCount, uint64(high(int32))))
+      return rows
+    else: discard
     let widened = client.queryStats(subject, statsKey,
       scope = statsScopeWireHost, span = profileSpanWireAll,
       limit = StatsProbeLimit)

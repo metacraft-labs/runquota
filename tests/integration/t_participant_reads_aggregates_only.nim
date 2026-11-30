@@ -310,6 +310,9 @@ else:
     ("explain-a.json", "explain \"$(< " & ASessionMarker & ")\""),
     ("status.json", "status --json"),
     ("pressure.json", "pressure --json"),
+    # The HUMAN renderer too: it read every group's `owner_uid` and crashed
+    # on another owner's group, which carries none.
+    ("pressure.txt", "pressure"),
     ("stats-export.json", "stats export --all-users --json"),
     ("stats-export-a.json", "stats export " & ADoneKey & " --all-users --json"),
     ("stats-top.json", "stats top --all-users --json"),
@@ -869,6 +872,18 @@ else:
             check sessions.anyIt(strOf(it, "group") == BGroup and
               intOf(it, "session_id") > 0)
           check AGroup notin rawText(bDir / "pressure.json")
+          # I6: NOTHING of A's identity anywhere in `status --json`: not in
+          # `capacity.groups`, not in `virtual_machines`, not in
+          # `session_groups` or `pressure` (each checked above). Mutation:
+          # rendering `capacity.groups` without the viewer puts A's group
+          # name here.
+          check AGroup notin rawText(bDir / "status.json")
+          # I7: the human `pressure` renders another owner's group by its
+          # figures, and does not crash. Mutation: reading `owner_uid` of
+          # an `other_owner` group without a nil check (the old renderer)
+          # exits with a defect and an empty output.
+          check "group of another owner" in rawText(bDir / "pressure.txt")
+          check AGroup notin rawText(bDir / "pressure.txt")
 
           # -------------------------------------------------------------
           # C: the ADMINISTRATOR, the daemon's own uid, while A still holds.

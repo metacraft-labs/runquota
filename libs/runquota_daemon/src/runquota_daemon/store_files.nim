@@ -39,6 +39,8 @@ proc createStoreFile*(path: string): string =
   if path.len == 0 or fileExists(path):
     return ""
   when defined(posix):
+    # O_EXCL fails on any existing name, a symlink included, so the store
+    # is never created through a link.
     let fd = posix.open(path.cstring, O_WRONLY or O_CREAT or O_EXCL or
       O_CLOEXEC, Mode(StoreFileMode))
     if fd < 0:
@@ -66,8 +68,18 @@ proc narrowStoreFiles*(path: string): string =
   ## the daemon's alone; otherwise the first file that is not, and the
   ## access found on it.
   for file in storeFiles(path):
+    if symlinkExists(file):
+      # A link would have the mode applied to whatever it points at, and
+      # its own mode read back as 0777: refuse rather than follow it.
+      return file & " is a symbolic link; the store's files must be " &
+        "regular files of the daemon's account"
     if not fileExists(file):
       continue
+    when defined(posix):
+      var info: Stat
+      if lstat(file.cstring, info) == 0 and info.st_uid != getuid():
+        return file & " is owned by uid " & $info.st_uid &
+          ", not by the daemon's account (uid " & $getuid() & ")"
     if segmentFileMode(file) != StoreFileMode:
       discard setSegmentFileMode(file, StoreFileMode)
     let mode = segmentFileMode(file)

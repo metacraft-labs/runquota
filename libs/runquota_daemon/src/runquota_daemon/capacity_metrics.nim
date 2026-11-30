@@ -609,10 +609,15 @@ proc liveJson(live: LiveFigures): string =
     ",\"pending_requests\":" & $live.pendingRequests &
     ",\"oldest_pending_wait_millis\":" & $live.oldestPendingWaitMillis
 
-proc capacityJson*(snap: CapacitySnapshot; textfile: string): string =
+proc capacityJson*(snap: CapacitySnapshot; textfile: string;
+                   namesGroup: proc (ownerKnown: bool; ownerUid: int64): bool {.
+                     closure.} = nil): string =
   ## The snapshot as the `capacity` member of `runquota status --json`:
   ## the same figures as the text file, in the daemon's integer units.
   ## `textfile` is a JSON value describing the writer (or `null`).
+  ## ``namesGroup``, when given, says whether the reader may see a group's
+  ## name and owner; a group it may not see is listed by its figures only
+  ## (`"other_owner":true`).
   result = "{\"cpu_budget_milli\":" & $snap.cpuBudgetMilli &
     ",\"host\":{" & liveJson(snap.hostLive) & "," &
       countersJson(snap.hostCounters)
@@ -628,10 +633,14 @@ proc capacityJson*(snap: CapacitySnapshot; textfile: string): string =
   for i, group in snap.groups:
     if i > 0:
       result.add(",")
-    result.add("{\"owner_uid\":" &
-      (if group.ownerKnown: $group.ownerUid else: "null") &
-      ",\"name\":" & jsonString(group.name) & "," & liveJson(group.live) &
-      "," & countersJson(group.counters) & "}")
+    if namesGroup.isNil or namesGroup(group.ownerKnown, group.ownerUid):
+      result.add("{\"owner_uid\":" &
+        (if group.ownerKnown: $group.ownerUid else: "null") &
+        ",\"name\":" & jsonString(group.name) & "," & liveJson(group.live) &
+        "," & countersJson(group.counters) & "}")
+    else:
+      result.add("{\"other_owner\":true," & liveJson(group.live) &
+        "," & countersJson(group.counters) & "}")
   result.add("],\"textfile\":" & textfile & "}")
 
 # ---------------------------------------------------------------------------
