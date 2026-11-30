@@ -600,12 +600,12 @@ with it takes a *sub-lease* of that parent: its slots come out of the
 parent's grant and never from the host's budget, so a nested build cannot
 wait on the host behind its own parent. The daemon fits the sub-lease's width
 to what the parent's other sub-leases leave and queues it while not even the
-minimum fits. A parent that is unknown or has ended makes `jobserver` fall back
-to an ordinary lease (and say so); a width larger than the parent's is
-refused. Inside a bridge, the jobserver is the nesting mechanism: the command
-does not get `RUNQUOTA_PARENT_LEASE`, and a `runquota jobserver` started
-inside it joins the existing jobserver and takes no lease of its own, as a
-recursive make does. A sub-lease keeps its granted width for the command's
+minimum fits. A parent that is unknown, has ended or belongs to another user
+makes `jobserver` fall back to an ordinary lease (and say so); a width larger
+than the parent's is refused. Inside a bridge, the jobserver is the nesting
+mechanism: the command does not get `RUNQUOTA_PARENT_LEASE`, and a
+`runquota jobserver` started inside it joins the existing jobserver and takes
+no lease of its own, as a recursive make does. A sub-lease keeps its granted width for the command's
 lifetime.
 
 **The width moves while the command runs.** An ordinary (not nested) lease is
