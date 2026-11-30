@@ -2927,13 +2927,14 @@ when defined(windows):
     if getNamedPipeClientProcessId(pipe, addr clientPid) == 0:
       return
     identity.processId = uint64(clientPid)
-    let sid = processIdUserSid(clientPid)
+    let (sid, elevated) = processIdUserSidAndElevation(clientPid)
     if sid.len == 0:
       return
     let principal = sidPrincipal(sid)
     identity.kind = peerIdentityProcess
     identity.sid = principal.principal
     identity.userId = uint64(principal.ownerId)
+    identity.elevatedAdministrator = elevated
 
 proc peerIdentity*(connection: LocalConnection): PeerIdentity =
   case connection.kind

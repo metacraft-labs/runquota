@@ -202,8 +202,9 @@ proc classify(view: var StatsAnswerView; hasRows: bool; keyNamed: bool;
     view.caveats.add(
       "the filters applied here found nothing, but at least " & $probeRows &
       " row(s) for this query exist on the host under a wider scope or " &
-      "another hardware profile — retry with --all-users and/or " &
-      "--all-profiles.")
+      "another hardware profile — retry with --all-profiles, or with " &
+      "--all-users (another user's rows are listed only to a host " &
+      "administrator; anybody else gets rankings over them).")
   elif keyNamed:
     view.status = asUnknownKey
     view.caveats.add(

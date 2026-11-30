@@ -717,18 +717,34 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
   # with mode 0600 before SQLite opens it, and the store, `-wal` and `-shm`
   # are narrowed to it once open. A file that cannot be narrowed turns
   # capture off, so no row is written where another user can read it.
-  if config.observationDbPath.len > 0 and
-      dirExists(config.observationDbPath.parentDir):
-    let created = createStoreFile(config.observationDbPath)
-    if created.len > 0:
-      stderr.writeLine("runquotad: observation store: " & created)
-  result.store = openObservationStore(config.observationDbPath,
-    createParent = createParent)
-  if result.store.captureEnabled:
-    let exposed = narrowStoreFiles(config.observationDbPath)
-    if exposed.len > 0:
-      result.store.degradeCapture(
-        "runquota observation store: " & exposed & "; capture disabled")
+  #
+  # NARROWED BEFORE IT OPENS as well as after: a store that then fails to
+  # open (corrupt, newer than this build, no SQLite library) still holds
+  # every row it ever recorded, and must not stay readable by others.
+  var exposed = ""
+  let dbPath = config.observationDbPath
+  if dbPath.len > 0:
+    let parent = dbPath.parentDir
+    if parent.len > 0 and not dirExists(parent) and createParent:
+      # An explicitly named store whose directory is missing: made here,
+      # so the store file below is created with its mode rather than by
+      # SQLite with the umask's.
+      try: createDir(parent)
+      except OSError: discard
+    if parent.len == 0 or dirExists(parent):
+      let created = createStoreFile(dbPath)
+      if created.len > 0:
+        exposed = created
+      if exposed.len == 0:
+        exposed = narrowStoreFiles(dbPath)
+  result.store = openObservationStore(dbPath, createParent = createParent)
+  if exposed.len == 0 and dbPath.len > 0:
+    exposed = narrowStoreFiles(dbPath)
+  if exposed.len > 0 and result.store.captureEnabled:
+    result.store.degradeCapture(
+      "runquota observation store: " & exposed & "; capture disabled")
+  elif exposed.len > 0:
+    stderr.writeLine("runquotad: observation store: " & exposed)
   if result.store.captureEnabled:
     # Identity first, and from the machine rather than from the database:
     # `host_id` is not derived from the hostname, the address, or anything
@@ -3260,9 +3276,11 @@ proc ioPressureJson(daemon: RunQuotaDaemon): string =
     ",\"held\":" & $daemon.ioGateHeldIds.len &
     ",\"io_heavy_rate_bytes\":" & $daemon.config.ioHeavyRateBytes & "}"
 
-proc virtualMachinesJson(daemon: RunQuotaDaemon): string =
+proc virtualMachinesJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
   ## Every registered VM, with what it is charged and why
-  ## (`vm_records.virtualMachineJson`), ordered by lease id.
+  ## (`vm_records.virtualMachineJson`), ordered by lease id. ANOTHER
+  ## OWNER'S VM is shown by its charge only (`host_administrator.sees`):
+  ## no name, pid, CID or owner.
   var ids: seq[uint64] = @[]
   for id in daemon.virtualMachines.keys:
     ids.add(id)
@@ -3276,6 +3294,7 @@ proc virtualMachinesJson(daemon: RunQuotaDaemon): string =
     var state = "unknown"
     var owner = "null"
     var charged = row.chargeMilli
+    var visible = viewer.administrator
     if daemon.leases.hasKey(id):
       let lease = daemon.leases[id]
       state = lease.state.stateName
@@ -3283,6 +3302,11 @@ proc virtualMachinesJson(daemon: RunQuotaDaemon): string =
         owner = $lease.peer.userId
       if lease.state.isResourceActive:
         charged = lease.resources.cpu.value
+      visible = viewer.sees(ownerIdOf(lease.peer))
+    if not visible:
+      result.add("{\"other_owner\":true,\"state\":" & jsonEscape(state) &
+        ",\"charged_cpu_milli\":" & $charged & "}")
+      continue
     result.add(row.virtualMachineJson(now, state, owner, charged))
   result.add("]")
 
@@ -3470,7 +3494,9 @@ proc statusJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
     "," & daemon.admissionClassesJson() &
     ",\"session_groups\":" & daemon.sessionGroupsJson(viewer) &
     ",\"capacity\":" & capacityJson(capacitySnapshot(daemon.capacityCopy()),
-      metricsTextfileJson(daemon.config)) &
+      metricsTextfileJson(daemon.config),
+      proc (ownerKnown: bool; ownerUid: int64): bool =
+        viewer.sees(if ownerKnown: some(ownerUid) else: none(int64))) &
     ",\"pressure\":" & daemon.pressureJson(psAll, "", viewer) &
     ",\"admission_prediction\":" & daemon.admissionPredictionJson() &
     ",\"io_pressure\":" & daemon.ioPressureJson() &
@@ -3480,7 +3506,7 @@ proc statusJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
        else: "null") &
     # Registered VMs and what each is charged; the link listener (host) and
     # this daemon's own link to its host (guest).
-    ",\"virtual_machines\":" & daemon.virtualMachinesJson() &
+    ",\"virtual_machines\":" & daemon.virtualMachinesJson(viewer) &
     ",\"vm_link\":" & daemon.vmLinkJson() &
     ",\"host_link\":" & hostLinkJson() &
     # THIS RUN, and the lease file that carries its running leases to the
@@ -5300,6 +5326,18 @@ proc openObservationRun(daemon: var RunQuotaDaemon; session: SessionRow) =
   ## verdict is the two rows read together.
   if not daemon.observationCaptureEnabled:
     return
+  # THE OWNER'S `users` ROW GOES FIRST. It is queued at the Hello, but not
+  # when capture was off then (the store still being verified), and
+  # `runs_owner_is_a_user` aborts a run naming an owner with no row --
+  # taking the whole writer batch, every user's rows in it, with it. So
+  # the owner is noted again here, which queues the row only if it was
+  # never confirmed. A principal the ledger refuses (an id collision) is
+  # recorded as no owner rather than the colliding one.
+  var owner = ownerIdOf(session.peer)
+  let principal = ownerPrincipalOf(session.peer)
+  if principal.isSome and
+      daemon.noteOwner(principal.get, none(string)).len > 0:
+    owner = none(int64)
   let runId = opaqueId("run-")
   daemon.observationRunIds[session.id.value] = runId
   # NOT DISCARDED WHEN THE QUEUE REFUSES IT: owed, and offered again ahead
@@ -5328,8 +5366,8 @@ proc openObservationRun(daemon: var RunQuotaDaemon; session: SessionRow) =
       else: none(string),
     # THE SESSION'S OWNER, FROM PEER CREDENTIALS (schema 11), so a run with
     # no executions is still its owner's: sizing scopes candidate runs by
-    # it. Its `users` row was queued at the Hello, ahead of this one.
-    ownerUid: ownerIdOf(session.peer)
+    # it. Its `users` row is queued ahead of this one (above).
+    ownerUid: owner
   ))
 
 proc noteRunLoss(daemon: var RunQuotaDaemon; sessionId: uint64;

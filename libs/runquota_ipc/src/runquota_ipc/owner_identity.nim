@@ -161,18 +161,22 @@ when defined(windows):
         return true
     false
 
-  proc processIdIsElevatedAdministrator*(processId: int32): bool =
-    ## Whether the process ``processId`` runs with ``BUILTIN\Administrators``
-    ## enabled in its token (an elevated administrator). False when the
-    ## process or its token cannot be opened: privilege is never granted to
-    ## a caller the daemon could not examine.
+  proc processIdUserSidAndElevation*(processId: int32):
+      tuple[sid: string, elevated: bool] =
+    ## The user SID of the process ``processId`` and whether its token has
+    ## ``BUILTIN\Administrators`` enabled (an elevated administrator), both
+    ## from ONE open of ONE token, so the two always describe the same
+    ## process. ("", false) when the process or its token cannot be opened:
+    ## privilege is never granted to a caller the daemon could not examine.
     let process = openProcess(ProcessQueryLimitedInformation, 0'i32,
       processId)
     if process == 0:
-      return false
+      return ("", false)
     var token: WinHandle = 0
     if openProcessToken(process, TokenQueryAccess, addr token) != 0:
-      result = tokenHasEnabledAdministrators(token)
+      result.sid = tokenUserSid(token)
+      result.elevated = result.sid.len > 0 and
+        tokenHasEnabledAdministrators(token)
       discard closeHandle(token)
     discard closeHandle(process)
 

@@ -9,9 +9,9 @@
 ##
 ## * POSIX: root (uid 0) and the daemon's own account;
 ## * Windows: LocalSystem (``S-1-5-18``), the daemon's own account, and a
-##   process whose token has ``BUILTIN\Administrators`` enabled -- an
-##   elevated administrator. A filtered token carries the group as
-##   deny-only and does not count.
+##   process whose token had ``BUILTIN\Administrators`` enabled when the
+##   connection was accepted -- an elevated administrator. A filtered
+##   token carries the group as deny-only and does not count.
 ##
 ## A peer whose credentials the transport could not report is never one.
 
@@ -34,8 +34,10 @@ proc peerIsHostAdministrator*(peer: PeerIdentity;
     let owner = ownerIdOf(peer)
     if owner.isSome and owner.get == daemonOwnerId:
       return true
-    peer.processId != 0'u64 and
-      processIdIsElevatedAdministrator(int32(peer.processId))
+    # Read at accept, from the same token as the SID (`runquota_ipc`
+    # `readPeerSidFromHandle`): never by re-opening a pid that may since
+    # name another process.
+    peer.elevatedAdministrator
   else:
     peer.userId == 0'u64 or int64(peer.userId) == daemonOwnerId
 
