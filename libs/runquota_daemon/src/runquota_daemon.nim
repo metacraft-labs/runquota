@@ -13,6 +13,7 @@ import runquota_daemon/types as daemonTypes
 import runquota_daemon/windows_service
 import runquota_daemon/host_config
 import runquota_daemon/benchmark_policy
+import runquota_daemon/host_administrator
 import runquota_daemon/host_memory
 import runquota_daemon/reload_report
 import runquota_daemon/child_identity
@@ -2793,7 +2794,10 @@ proc encodeDecisionsFor(context: ConnectionContext;
     decision.memoryCap = context.capFor(decision.memoryCap)
   encodeLeaseDecisionBatch(stripped)
 
-proc sessionsJson(daemon: RunQuotaDaemon): string =
+proc sessionsJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
+  ## Every open session. ANOTHER OWNER'S SESSION is shown by capacity only
+  ## (`host_administrator.sees`): it is counted, and its name, version and
+  ## group are not shown to anybody but its owner or a host administrator.
   var ids: seq[uint64] = @[]
   for id in daemon.sessions.keys:
     ids.add(id)
@@ -2803,6 +2807,9 @@ proc sessionsJson(daemon: RunQuotaDaemon): string =
     if i > 0:
       result.add(",")
     let session = daemon.sessions[id]
+    if not viewer.sees(ownerIdOf(session.peer)):
+      result.add("{\"other_owner\":true}")
+      continue
     result.add("{" &
       "\"id\":" & $session.id.value & "," &
       "\"name\":" & jsonEscape(session.name) & "," &
@@ -2812,7 +2819,7 @@ proc sessionsJson(daemon: RunQuotaDaemon): string =
     "}")
   result.add("]}")
 
-proc sessionGroupsJson(daemon: RunQuotaDaemon): string =
+proc sessionGroupsJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
   ## Per-group grant, usage and wait counters, for `runquota status`.
   ## INSPECTION OUTPUT ONLY: nothing reads it back, and it is not wire or
   ## persistent state.
@@ -2847,10 +2854,16 @@ proc sessionGroupsJson(daemon: RunQuotaDaemon): string =
         heldMemory += lease.resources.memory.value
     if i > 0:
       result.add(",")
+    # ANOTHER OWNER'S GROUP is shown by its counters only: no name, no
+    # owner (`host_administrator.sees`).
+    let visible = viewer.sees(
+      if group.ownerKnown: some(group.ownerUid) else: none(int64))
     result.add("{" &
-      "\"name\":" & jsonEscape(group.name) & "," &
-      "\"owner_uid\":" &
-        (if group.ownerKnown: $group.ownerUid else: "null") & "," &
+      (if visible:
+         "\"name\":" & jsonEscape(group.name) & "," &
+         "\"owner_uid\":" &
+           (if group.ownerKnown: $group.ownerUid else: "null") & ","
+       else: "\"other_owner\":true,") &
       "\"priority\":" & jsonEscape(sessionPriorityName(group.priority)) & "," &
       "\"class\":" &
         (if group.className.len > 0: jsonEscape(group.className)
@@ -3025,7 +3038,7 @@ proc capacitySnapshot(copy: CapacityCopy): CapacitySnapshot =
   result.ambient = ambient
 
 proc pressureJson(daemon: RunQuotaDaemon; scope: PressureScope;
-                  groupName: string): string =
+                  groupName: string; viewer: Viewer): string =
   ## The `QueryPressure` answer, and the `pressure` member of `status
   ## --json`: the host, the groups that have reported (optionally only those
   ## named `groupName`), the open sessions that have reported, and the
@@ -3050,10 +3063,17 @@ proc pressureJson(daemon: RunQuotaDaemon; scope: PressureScope;
       if not first:
         result.add(",")
       first = false
-      result.add("{\"owner_uid\":" &
-        (if group.ownerKnown: $group.ownerUid else: "null") &
-        ",\"name\":" & jsonEscape(group.name) & "," &
-        pressureFiguresJson(group.pressure, now) & "}")
+      # Another owner's group is named only to that owner or a host
+      # administrator; anybody else gets its figures.
+      if viewer.sees(
+          if group.ownerKnown: some(group.ownerUid) else: none(int64)):
+        result.add("{\"owner_uid\":" &
+          (if group.ownerKnown: $group.ownerUid else: "null") &
+          ",\"name\":" & jsonEscape(group.name) & "," &
+          pressureFiguresJson(group.pressure, now) & "}")
+      else:
+        result.add("{\"other_owner\":true," &
+          pressureFiguresJson(group.pressure, now) & "}")
     result.add("]")
   if scope == psAll:
     var ids: seq[uint64]
@@ -3079,6 +3099,10 @@ proc pressureJson(daemon: RunQuotaDaemon; scope: PressureScope;
       var ownerUid: int64
       var name: string
       groupKeyParts(session.groupKey, ownerKnown, ownerUid, name)
+      if not viewer.sees(ownerIdOf(session.peer)):
+        result.add("{\"other_owner\":true," &
+          pressureFiguresJson(session.pressure, now) & "}")
+        continue
       result.add("{\"session_id\":" & $id & ",\"name\":" &
         jsonEscape(session.name) & ",\"group\":" & jsonEscape(name) &
         ",\"owner_uid\":" & (if ownerKnown: $ownerUid else: "null") & "," &
@@ -3402,7 +3426,7 @@ proc hardwareIdJson(daemon: RunQuotaDaemon): string =
     jsonEscape(daemon.observationHardwareId)
   else: "null"
 
-proc statusJson(daemon: RunQuotaDaemon): string =
+proc statusJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
   ## The `status` inspection subject: the wire status, as JSON, with the
   ## session groups and the capacity figures beside it.
   ##
@@ -3429,10 +3453,10 @@ proc statusJson(daemon: RunQuotaDaemon): string =
     ",\"admission_share_between_users\":" &
       jsonEscape($daemon.config.shareBetweenUsers) &
     "," & daemon.admissionClassesJson() &
-    ",\"session_groups\":" & daemon.sessionGroupsJson() &
+    ",\"session_groups\":" & daemon.sessionGroupsJson(viewer) &
     ",\"capacity\":" & capacityJson(capacitySnapshot(daemon.capacityCopy()),
       metricsTextfileJson(daemon.config)) &
-    ",\"pressure\":" & daemon.pressureJson(psAll, "") &
+    ",\"pressure\":" & daemon.pressureJson(psAll, "", viewer) &
     ",\"admission_prediction\":" & daemon.admissionPredictionJson() &
     ",\"io_pressure\":" & daemon.ioPressureJson() &
     # `[machine] write_bytes_per_sec`: reported, never admitted against.
@@ -3449,7 +3473,12 @@ proc statusJson(daemon: RunQuotaDaemon): string =
     ",\"run_id\":" & jsonEscape(runIdText(daemon.runId)) &
     ",\"lease_file\":" & daemon.leaseFileJson() & "}"
 
-proc leasesJson(daemon: RunQuotaDaemon; onlySession = sessionId(0)): string =
+proc leasesJson(daemon: RunQuotaDaemon; viewer: Viewer;
+                onlySession = sessionId(0)): string =
+  ## Every lease, or one session's. ANOTHER OWNER'S LEASE is shown by
+  ## capacity only (`host_administrator.sees`): its id, state, purpose,
+  ## resources and width, and none of its label, command, session, process
+  ## ids, VM name or diagnostic text.
   var ids: seq[uint64] = @[]
   for id, lease in daemon.leases.pairs:
     if onlySession.value == 0 or lease.sessionId.value == onlySession.value:
@@ -3460,6 +3489,16 @@ proc leasesJson(daemon: RunQuotaDaemon; onlySession = sessionId(0)): string =
     if i > 0:
       result.add(",")
     let lease = daemon.leases[id]
+    if not viewer.sees(ownerIdOf(lease.peer)):
+      result.add("{" &
+        "\"id\":" & $lease.id.value & "," &
+        "\"other_owner\":true," &
+        "\"state\":" & jsonEscape(lease.state.stateName) & "," &
+        "\"purpose\":" & jsonEscape(lease.purpose.purposeName) & "," &
+        "\"resources\":" & inspectionResourceJson(lease.resources) & "," &
+        "\"width\":{\"granted_milli\":" & $lease.grantCpuMilli & "}" &
+      "}")
+      continue
     result.add("{" &
       "\"id\":" & $lease.id.value & "," &
       "\"session_id\":" & $lease.sessionId.value & "," &
@@ -4253,8 +4292,14 @@ proc sizingAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
   for id in daemon.sessions.keys:
     if daemon.observationRunIds.hasKey(id):
       openRuns.incl(daemon.observationRunIds[id])
+  # A PROFILE OR A SIZING ANSWER IS AN AGGREGATE over every owner's runs
+  # and widens for any participant. AN EXPORT IS ROWS: widened, it returns
+  # another owner's runs only to a host administrator (`host_administrator`)
+  # and the caller's own to everybody else.
+  let allUsers = msg.allUsers and (msg.what != swExport or
+    context.peer.peerIsHostAdministrator(daemonOwnerId()))
   let query = SizingQuery(project: msg.project, entryPoint: msg.entryPoint,
-    sinceUnixMillis: max(0'i64, now - since), allUsers: msg.allUsers,
+    sinceUnixMillis: max(0'i64, now - since), allUsers: allUsers,
     ownerUid: statsOwnerUid(context), allProfiles: msg.allProfiles,
     currentProfile: daemon.observationProfileId, openRunIds: openRuns)
   let hostWrite =
@@ -4415,14 +4460,27 @@ proc statsAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
   of statsSubjectExecutions, statsSubjectRanking, statsSubjectExtensionRows,
       statsSubjectExport:
     let owner = statsOwnerUid(context)
+    # A PARTICIPANT'S WIDENED QUERY RETURNS AGGREGATES ONLY. A ranking is an
+    # aggregate per key and widens to the whole host; execution rows,
+    # extension rows and an export of another owner go only to that owner
+    # or to a host administrator (`host_administrator`). For anybody else
+    # those subjects stay scoped to the caller's own rows, and the answer
+    # says so through `scopeApplied` rather than refusing: the caller still
+    # gets every row it may see.
+    var scope = request.scope
+    if scope == statsScopeWireHost and
+        request.subject != statsSubjectRanking and
+        not context.peer.peerIsHostAdministrator(daemonOwnerId()):
+      scope = statsScopeWireOwner
+    result.scopeApplied = scope
     let query = RowQuery(
       statsKey: request.statsKey,
-      scope: request.scope.toStore,
+      scope: scope.toStore,
       ownerUid: owner,
       span: span,
       profileId: profileId,
       limit: int(request.limit))
-    if request.scope == statsScopeWireOwner and owner.isSome:
+    if scope == statsScopeWireOwner and owner.isSome:
       result.ownerUidPresent = true
       result.ownerUid = uint64(owner.get)
     if request.subject == statsSubjectExport:
@@ -4501,24 +4559,26 @@ proc statsAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
           maxDurationMillis: nonNegative(entry.maxDurationMillis)))
       if result.rankings.len > 0:
         result.knowledge = statsKnowledgeWireKnown
-    if request.scope == statsScopeWireOwner and owner.isNone:
+    if scope == statsScopeWireOwner and owner.isNone:
       result.diagnostic = diagnostic(diagDenied,
         "the transport did not report peer credentials",
         "a uid-scoped query is answered empty rather than widened")
 
 proc inspectionJson(daemon: var RunQuotaDaemon;
-    request: InspectionRequestMessage): string =
+    request: InspectionRequestMessage; viewer: Viewer): string =
+  ## ``viewer`` is the caller (`host_administrator`): another owner's
+  ## sessions, groups and leases are shown to it by capacity only.
   case request.subject
   of "sessions":
-    daemon.sessionsJson()
+    daemon.sessionsJson(viewer)
   of "observations":
     daemon.observationsJson()
   of "leases":
-    daemon.leasesJson()
+    daemon.leasesJson(viewer)
   of "explain":
-    daemon.leasesJson(request.sessionId)
+    daemon.leasesJson(viewer, request.sessionId)
   of "status":
-    daemon.statusJson()
+    daemon.statusJson(viewer)
   of "estimates":
     daemon.estimatesJson()
   of "pressure":
@@ -8798,7 +8858,8 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       return
     connection.sendResponse(rqPressureAnswer, frame.header.requestId,
       encodePressureAnswer(PressureAnswerMessage(
-        json: daemon.pressureJson(msg.scope, msg.groupName))))
+        json: daemon.pressureJson(msg.scope, msg.groupName,
+          viewerOf(context.peer, daemonOwnerId())))))
   of rqPressureAnswer:
     connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
         "PressureAnswer is the daemon's answer, not a request"))
@@ -9199,7 +9260,8 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       rqInspectionResponse,
       frame.header.requestId,
       encodeInspectionResponse(InspectionResponseMessage(
-          json: daemon.inspectionJson(msg)))
+          json: daemon.inspectionJson(msg,
+            viewerOf(context.peer, daemonOwnerId()))))
     )
   else:
     # A kind this daemon knows but does not accept from a client (a
