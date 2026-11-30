@@ -11,7 +11,7 @@
 ## registered in ``extension_registry``.
 
 const
-  spineSchemaVersion* = 10'i64
+  spineSchemaVersion* = 11'i64
     ## The schema version this build understands. A database whose
     ## ``user_version`` exceeds it is REFUSED, never degraded (see
     ## ``openObservationStore``).
@@ -569,9 +569,78 @@ begin
 end;
 """
 
+  # VERSION 11: A RUN HAS AN OWNER. The owner of the session that registered
+  # the run, recorded by the daemon from peer credentials like
+  # `executions.owner_uid` and never declared by a client. Until now a run's
+  # owner could only be inferred from its executions, so a run with none
+  # (every action cached, admission refused, capture dropped its rows)
+  # belonged to nobody: a query scoped to its owner could not find it, and
+  # only a query over every user could count it.
+  #
+  # THE BACKFILL GIVES AN EXISTING RUN AN OWNER ONLY WHERE ITS EXECUTIONS
+  # SETTLE IT: every one of them names an owner, and all name the same one.
+  # A run with no executions, with one whose owner is unknown, or with two
+  # owners keeps NULL, "the owner is unknown", because docs/database.md holds
+  # a wrong owner worse than an absent one. `runs` has no immutability
+  # trigger, so the update needs none lifted.
+  #
+  # THE REFERENCE TO `users` IS A TRIGGER, as `executions`' is (version 6),
+  # and for the same reason: SQLite cannot add a constraint to an existing
+  # column. Every owner the backfill copies already has a `users` row,
+  # because version 6's trigger made it so for the executions it copies
+  # from. The owner never changes once written, and a `users` row a run
+  # names is kept like one an execution names, so `users_referenced_are_kept`
+  # is re-created to cover both.
+  migrationV11 = """
+alter table runs add column owner_uid integer;
+
+update runs set owner_uid = (
+  select min(e.owner_uid) from executions e
+  where e.host_id = runs.host_id and e.run_id = runs.run_id)
+where exists (
+    select 1 from executions e
+    where e.host_id = runs.host_id and e.run_id = runs.run_id)
+  and not exists (
+    select 1 from executions e
+    where e.host_id = runs.host_id and e.run_id = runs.run_id
+      and e.owner_uid is null)
+  and (select count(distinct e.owner_uid) from executions e
+       where e.host_id = runs.host_id and e.run_id = runs.run_id) = 1;
+
+create index runs_by_owner on runs(owner_uid);
+
+create trigger runs_owner_is_a_user
+before insert on runs
+when new.owner_uid is not null
+  and not exists (select 1 from users where owner_uid = new.owner_uid)
+begin
+  select raise(abort,
+    'runquota: runs.owner_uid names no users row (constraint)');
+end;
+
+create trigger runs_owner_is_immutable
+before update of owner_uid on runs
+when new.owner_uid is not old.owner_uid
+begin
+  select raise(abort,
+    'runquota: runs.owner_uid is recorded once and never changes (constraint)');
+end;
+
+drop trigger users_referenced_are_kept;
+
+create trigger users_referenced_are_kept
+before delete on users
+when exists (select 1 from executions where owner_uid = old.owner_uid)
+  or exists (select 1 from runs where owner_uid = old.owner_uid)
+begin
+  select raise(abort,
+    'runquota: users rows referenced by executions or runs are never deleted (constraint)');
+end;
+"""
+
   migrations* = [migrationV1, migrationV2, migrationV3, migrationV4,
                  migrationV5, migrationV6, migrationV7, migrationV8,
-                 migrationV9, migrationV10]
+                 migrationV9, migrationV10, migrationV11]
     ## Index ``i`` migrates ``user_version`` ``i`` to ``i + 1``.
 
 static:

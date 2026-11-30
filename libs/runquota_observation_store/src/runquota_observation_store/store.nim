@@ -295,7 +295,8 @@ const
     "run_id", "host_id", "tool", "tool_version", "invocation_kind",
     "started_at_unix_millis", "finished_at_unix_millis", "exit_status",
     "workspace_id", "profile", "git_commit", "git_branch",
-    "capture_completeness", "dropped_observations", "project", "entry_point"]
+    "capture_completeness", "dropped_observations", "project", "entry_point",
+    "owner_uid"]
 
   executionColumns = [
     "execution_id", "host_id", "host_profile_id", "run_id",
@@ -355,7 +356,7 @@ proc runValues(row: RunRow): seq[SqlValue] =
     optText(row.workspaceId), optText(row.profile),
     optText(row.gitCommit), optText(row.gitBranch),
     sqlText($row.captureCompleteness), sqlInt(row.droppedObservations),
-    optText(row.project), optText(row.entryPoint)]
+    optText(row.project), optText(row.entryPoint), optInt(row.ownerUid)]
 
 proc afterText*(ids: Option[seq[string]]): Option[string] =
   ## ``executions.after_execution_ids``: comma-separated, '' for a declared
@@ -713,7 +714,7 @@ proc readRuns*(store: ObservationStore): seq[RunRow] =
     selectText("workspace_id"), selectText("profile"),
     selectText("git_commit"), selectText("git_branch"),
     selectText("capture_completeness"), selectInt("dropped_observations"),
-    selectText("project"), selectText("entry_point")
+    selectText("project"), selectText("entry_point"), selectInt("owner_uid")
   ].join(" || '|' || ") & " from runs order by host_id, run_id;"
   for row in store.query(sql):
     result.add(RunRow(
@@ -732,7 +733,8 @@ proc readRuns*(store: ObservationStore): seq[RunRow] =
       captureCompleteness: parseEnum[CaptureCompleteness](decodeText(row[12])),
       droppedObservations: parseBiggestInt(row[13]),
       project: decodeOptText(row[14]),
-      entryPoint: decodeOptText(row[15])))
+      entryPoint: decodeOptText(row[15]),
+      ownerUid: decodeOptInt(row[16])))
 
 proc readExecutions*(store: ObservationStore): seq[ExecutionRow] =
   let sql = "select " & [

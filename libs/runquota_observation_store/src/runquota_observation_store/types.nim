@@ -120,6 +120,11 @@ type
     entryPoint*: Option[string]
       ## Sizing declarations of the session (schema 8). ``none``: not
       ## declared.
+    ownerUid*: Option[int64]
+      ## The owner of the session that registered the run (schema 11),
+      ## from peer credentials, never client-declared. ``none`` (NULL, never
+      ## 0) where the transport reported none. A run has one whether or not
+      ## it has executions.
 
   ExecutionRow* = object
     executionId*: string

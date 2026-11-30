@@ -370,6 +370,87 @@ when defined(linux) or defined(macosx):
         if run.runId == ids["first"].runId:
           check run.project == some("sizing-after")
 
+    test "a run without executions is its owner's":
+      # Schema 11: the daemon records the registering session's owner on its
+      # run, so a run with no executions is still the caller's and sizing
+      # counts it `empty` in the caller's own scope. Falsifying mutations:
+      # leaving `ownerUid` out of `openObservationRun` stores NULL (the
+      # first checks fail), and scoping runs by their executions again (the
+      # old `owned` filter in `readSizingRuns`) drops the empty run from the
+      # caller's scope, so `candidates` reads 1. The other owner's run is
+      # the control that the scope is the owner's and not everybody's.
+      let root = scratchDir("rqszowner")
+      defer: removeDir(root)
+      let socket = root / "ep" / "d.sock"
+      var daemon = startDaemon(root, socket, extra =
+        ["--ambient-sample-interval-millis", "0"])
+      defer:
+        if daemon != nil: stopOwned(daemon)
+      prerequisite awaitSocket(daemon, socket),
+        daemon.startupContext("the daemon did not bind " & socket)
+      prerequisite awaitCapture(socket), "capture never came on"
+      putEnv("RUNQUOTA_ENDPOINT_SCOPE", "private")
+      putEnv("RUNQUOTA_SOCKET", socket)
+      var client = connectDefault()
+      var empty = client.registerSession("owner-empty", "0.1.0", "owned",
+        "build")
+      empty.closeSession()
+      var full = client.registerSession("owner-full", "0.1.0", "owned",
+        "build")
+      var request = resourceRequest("owned-one", milliCpu(1000),
+        bytes(64 * MiB))
+      request.commandStatsId = "owned-one"
+      var lease = full.requestLease(request)
+      lease.markStarting()
+      lease.markRunning(childProcessId = uint64(getCurrentProcessId()))
+      lease.finish(outcome = succeeded())
+      lease.release()
+      full.closeSession()
+      client.close()
+      let first = daemon
+      daemon = nil
+      let store = stoppedStore(first, root)
+      let me = int64(getuid())
+      var mine = 0
+      var hostId = ""
+      for run in store.readRuns():
+        if run.project == some("owned"):
+          check run.ownerUid == some(me)
+          hostId = run.hostId
+          inc mine
+      check mine == 2
+      # ANOTHER OWNER'S RUN in the same project, also without executions.
+      # Written into the stopped daemon's store (no second account is
+      # available to a test); the daemon reads it as it reads its own.
+      let other = me + 1
+      check store.recordUser(other, pkUid, $other, none(string))
+      check store.insertRun(RunRow(runId: "other-empty", hostId: hostId,
+        tool: "other", toolVersion: "1", invocationKind: "build",
+        startedAtUnixMillis: (getTime().toUnix - 60) * 1000,
+        captureCompleteness: ccComplete, project: some("owned"),
+        entryPoint: some("build"), ownerUid: some(other))), store.lastError
+      closePooledConnections()
+      daemon = startDaemon(root, socket, extra =
+        ["--ambient-sample-interval-millis", "0"])
+      prerequisite awaitSocket(daemon, socket),
+        daemon.startupContext("the daemon did not restart on " & socket)
+      prerequisite awaitCapture(socket), "capture never came on again"
+      let (code, answer, text) = sizingJson(socket, ["sizing", "--project",
+        "owned", "--cpus", "2", "--since", "1d", "--json"])
+      checkpoint text
+      check code == 0
+      check answer{"scope"}.getStr() == "owner"
+      check answer{"runs"}{"candidates"}.getInt() == 2
+      check answer{"runs"}{"empty"}.getInt() == 1
+      check answer{"runs"}{"replayed"}.getInt() == 1
+      let (wideCode, wide, wideText) = sizingJson(socket, ["sizing",
+        "--project", "owned", "--cpus", "2", "--since", "1d", "--all-users",
+        "--json"])
+      checkpoint wideText
+      check wideCode == 0
+      check wide{"runs"}{"candidates"}.getInt() == 3
+      check wide{"runs"}{"empty"}.getInt() == 2
+
   # ------------------------------------------------------------------------
   # The synthetic store for the replay cases.
   # ------------------------------------------------------------------------
