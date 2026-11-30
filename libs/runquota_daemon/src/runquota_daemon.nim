@@ -14,6 +14,7 @@ import runquota_daemon/windows_service
 import runquota_daemon/host_config
 import runquota_daemon/benchmark_policy
 import runquota_daemon/host_administrator
+import runquota_daemon/store_files
 import runquota_daemon/host_memory
 import runquota_daemon/reload_report
 import runquota_daemon/child_identity
@@ -694,8 +695,22 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
   # An explicitly named store may have its directory made for it; the
   # DEFAULT one lives in the provisioned host-state directory, which the
   # daemon must never create (see `openObservationStore`).
+  # THE FILES ARE THE DAEMON'S ALONE (`store_files`): the store is created
+  # with mode 0600 before SQLite opens it, and the store, `-wal` and `-shm`
+  # are narrowed to it once open. A file that cannot be narrowed turns
+  # capture off, so no row is written where another user can read it.
+  if config.observationDbPath.len > 0 and
+      dirExists(config.observationDbPath.parentDir):
+    let created = createStoreFile(config.observationDbPath)
+    if created.len > 0:
+      stderr.writeLine("runquotad: observation store: " & created)
   result.store = openObservationStore(config.observationDbPath,
     createParent = createParent)
+  if result.store.captureEnabled:
+    let exposed = narrowStoreFiles(config.observationDbPath)
+    if exposed.len > 0:
+      result.store.degradeCapture(
+        "runquota observation store: " & exposed & "; capture disabled")
   if result.store.captureEnabled:
     # Identity first, and from the machine rather than from the database:
     # `host_id` is not derived from the hostname, the address, or anything
