@@ -43,6 +43,25 @@ when defined(windows):
     ERROR_PIPE_CONNECTED = 535'i32
     ERROR_NO_DATA = 232'i32
     ERROR_BROKEN_PIPE = 109'i32
+    ERROR_FILE_NOT_FOUND_W = 2'i32
+    ERROR_PATH_NOT_FOUND_W = 3'i32
+    # Windows: the Security Quality of Service bits `CreateFile`'s
+    # `dwFlagsAndAttributes` accepts (winbase.h; Microsoft Learn,
+    # "CreateFileW function", the dwFlagsAndAttributes parameter's SQOS
+    # table names these flags but its current rendering drops their
+    # hex column -- these are the standard, unchanged-since-NT values).
+    # `SECURITY_IMPERSONATION` (0x00020000) is what a client gets WITHOUT
+    # this flag: the server can fully impersonate it. With
+    # `SECURITY_IDENTIFICATION`, a server can only learn who the client
+    # is, never act as it -- so a server this client goes on to refuse
+    # (the owner check below) can impersonate nothing.
+    SECURITY_SQOS_PRESENT_W = 0x00100000'i32
+    SECURITY_IDENTIFICATION_W = 0x00010000'i32
+    LocalSystemSid = "S-1-5-18"
+      ## The well-known SID of the `LocalSystem` account: what the shipped
+      ## MSI service's pipe is owned by when it sets an explicit owner
+      ## (`Store-Daemon-And-Multi-User-Coordination.md` § "A client
+      ## authenticates the daemon": "the service account... S-1-5-18").
 
   type
     WinHandle = winlean.Handle
@@ -1796,6 +1815,30 @@ when defined(windows):
     )
     if result == INVALID_HANDLE_VALUE:
       raiseLastWinError("CreateNamedPipeW failed for " & name)
+    # NOT GIVEN AN EXPLICIT OWNER HERE, DELIBERATELY NOT YET. A LocalSystem
+    # (or any elevated) token's default OWNER is `BUILTIN\Administrators`
+    # (`TokenOwner`), not the account actually running this daemon
+    # (`TokenUser`) -- measured on the shipped MSI service's pipe (`O:BA`)
+    # by `reprobuild-pm`
+    # `issues/2026-11-12-the-windows-host-wide-pipe-is-neither-shared-nor-protected-against-squatting.md`.
+    # `connectEndpoint`'s client-side owner check is `TokenUser`-based, so
+    # it refuses this daemon's own pipe when it runs elevated or as
+    # LocalSystem, not only a squatter's -- a real, open gap (see that
+    # issue's *Update*). FIXING IT HERE, BY RE-OWNING THE HANDLE
+    # `CreateNamedPipeW` JUST RETURNED, DOES NOT WORK: Windows denies
+    # `WRITE_OWNER` on a fresh access check (confirmed empirically:
+    # `DuplicateHandle` requesting it fails `ERROR_ACCESS_DENIED`) unless
+    # the DACL already grants it or the caller holds
+    # `SeTakeOwnershipPrivilege`, and the nil security descriptor passed
+    # above does not grant it. The only safe fix is to build the FULL
+    # security descriptor -- an explicit owner AND an explicit DACL
+    # together, at this `CreateNamedPipeW` call, the way
+    # `segment_mode.initSegmentSecurity` already does for files -- because
+    # passing a descriptor with an owner but no DACL does not inherit the
+    # default DACL, it makes the pipe open to everyone instead. Building
+    # that DACL is decision 1 (who may open the pipe at all), which stays
+    # with the operator; this is deliberately NOT done until that answer
+    # comes back.
 
   proc connectClient(handle: WinHandle): bool =
     # Windows: ConnectNamedPipe returns 0 with last-error ERROR_PIPE_CONNECTED
@@ -1820,6 +1863,56 @@ when defined(windows):
     if err == ERROR_PIPE_CONNECTED or err == ERROR_NO_DATA:
       return true
     false
+
+when defined(windows):
+  const
+    TrustedDaemonSidEnvVar* = "RUNQUOTA_TRUSTED_DAEMON_SID"
+      ## Names an additional account (its string SID) a client accepts as
+      ## the pipe's owner, beside `LocalSystem` and this process's own
+      ## account -- for a service account other than `LocalSystem`. Unset:
+      ## only the two built-in anchors are accepted.
+
+  proc trustedDaemonOwnerSids(): seq[string] =
+    ## FIXED anchors, resolved from THIS process's own token and from
+    ## configuration -- never from anything read off any pipe at connect
+    ## time. A client that instead trusted whatever account the SHARED
+    ## endpoint happened to be owned by would let a squatter of THAT pipe
+    ## define what every class pipe trusts too, which is exactly the hole
+    ## this check exists to close (ct-review, condition 1).
+    result = @[LocalSystemSid]
+    let own = windowsSecurity.processUserSid()
+    if own.len > 0:
+      result.add(own)
+    let configured = getEnv(TrustedDaemonSidEnvVar).strip()
+    if configured.len > 0:
+      result.add(configured.toUpperAscii)
+
+  proc requireTrustedPipeOwner(handle: WinHandle; path: string) =
+    ## Refuses a pipe this process did not create, and whose owner is
+    ## none of `trustedDaemonOwnerSids()` -- read from the CONNECTED
+    ## HANDLE with `GetSecurityInfo`, never from
+    ## `GetNamedPipeServerProcessId` (a spoofable connection attribute,
+    ## `kernelObjectOwnerSid`'s own doc comment has the citation). Raises
+    ## `EndpointTrustError` (an `OSError` whose `errorCode` stays 0, so a
+    ## caller that maps `ERROR_FILE_NOT_FOUND`/`ERROR_PATH_NOT_FOUND` to a
+    ## "no daemon there" fallback -- `runquota_client.connectForClass`'s
+    ## class-pipe path -- never mistakes a mismatch for an absent pipe and
+    ## never falls back past it (ct-review, condition 2): an owner
+    ## mismatch is refused outright, the same as a host that denies the
+    ## class, not retried anywhere else and never run unleased.
+    let (ownerSid, errorCode) = windowsSecurity.kernelObjectOwnerSid(handle)
+    if errorCode != 0:
+      discard closeHandle(handle)
+      raise newException(EndpointTrustError,
+        "runquota pipe " & path & ": could not read its owner (Windows " &
+        "error " & $errorCode & "); a peer whose identity cannot be " &
+        "obtained is refused like a mismatched one")
+    if ownerSid.toUpperAscii notin trustedDaemonOwnerSids():
+      discard closeHandle(handle)
+      raise newException(EndpointTrustError,
+        "runquota pipe " & path & " is owned by " & ownerSid &
+        ", not by LocalSystem (" & LocalSystemSid & ") or this account's " &
+        "own SID; refusing it rather than trusting whoever created it")
 
 proc connectEndpoint*(endpoint: Endpoint;
                       policy: RendezvousPolicy): LocalConnection =
@@ -1863,6 +1956,13 @@ proc connectEndpoint*(endpoint: Endpoint;
       # was serving, and `runquota acquire` then ran its command standalone,
       # with no lease and no word said: reproduced on Windows CI, where the
       # killed-owner e2e saw the CLI's child running and no session.
+      #
+      # SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION: without it a named
+      # pipe server gets SECURITY_IMPERSONATION by default and can act as
+      # this client; with it, a server this client goes on to refuse (the
+      # owner check below) can only ever learn who connected, never
+      # impersonate it (ct-review, ahead of ``reprobuild-pm``
+      # `issues/2026-11-12-the-windows-host-wide-pipe-is-neither-shared-nor-protected-against-squatting.md`).
       let wide = newWideCString(endpoint.path)
       var handle: WinHandle = INVALID_HANDLE_VALUE
       let deadline = getMonoTime() +
@@ -1874,7 +1974,7 @@ proc connectEndpoint*(endpoint: Endpoint;
           0'i32,
           nil,
           OPEN_EXISTING_W,
-          0'i32,
+          SECURITY_SQOS_PRESENT_W or SECURITY_IDENTIFICATION_W,
           0
         )
         if handle != INVALID_HANDLE_VALUE:
@@ -1890,6 +1990,7 @@ proc connectEndpoint*(endpoint: Endpoint;
         # Returns as soon as an instance is free (or at once if the pipe
         # has gone, which the next CreateFileW then reports).
         discard waitNamedPipeW(wide, int32(min(remaining, 250'i64)))
+      requireTrustedPipeOwner(handle, endpoint.path)
       LocalConnection(kind: endpointNamedPipe, pipeHandle: int(handle), endpoint: endpoint)
     else:
       raise newException(OSError, "named-pipe endpoints are only supported on Windows")
