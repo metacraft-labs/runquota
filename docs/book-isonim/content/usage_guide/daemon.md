@@ -112,21 +112,30 @@ and widening is unaffected. `runquota status --json` reports all of it under
 lease. The thresholds are percentages from 0 to 100, and `pressure-low` may
 not be above `pressure-high`.
 
-The same gate holds back ordinary grants too, because a host whose
-processors are taken by work RunQuota does not lease gains nothing from more
-leases. While the gate is closed, a request that fits the budget is granted
-only while what RunQuota's running leases hold is below `pressure-floor`
-(milli-CPU; by default a quarter of the CPU budget, at least one slot), so
-outside work cannot shut leased work out and RunQuota's own load changes
-nothing. Above the floor it waits, and `runquota leases --json` says
-`waiting on CPU pressure`. None waits for ever: the first request held is
-granted after `pressure-max-hold` (default `60s`), then the next one is timed,
-so under pressure that never lifts one lease per interval still reaches every
-waiter in order. Under a closed gate a request with a width range gets its
-minimum. Reservations of a class are not held, and with no pressure reading
-nothing is. `admission_prediction` reports the floor, the bound, how many
-requests the gate held in the last pass, how long the oldest has waited, and
-how many the timer granted:
+The same gate holds back ordinary grants too, whether or not `predictive`
+is on, because a host whose processors are already queued for gains nothing
+from more leases. While the gate is closed, a request that fits the budget is
+granted only while what RunQuota's running leases hold is below
+`pressure-floor` (milli-CPU; by default a quarter of the CPU budget, at
+least one slot), so outside work cannot shut leased work out. The signal
+does not say whose threads are waiting: pressure from RunQuota's own leases
+(more threads than the widths they declared, or oversubscription) closes the
+gate as outside work does, and above the floor their new grants wait too. A
+floor of the whole CPU budget turns this off. Above the floor a request
+waits, `runquota leases --json` says `waiting on CPU pressure`, and an
+immediate request (`RequestLease`, the C
+`rq_lease_request`) is refused with that reason. None waits for ever: each
+held request counts from when the gate first held it in its current closure,
+and one that has waited `pressure-max-hold` (default `60s`) is granted at its
+minimum, at most one per interval for the whole host and the first in
+admission order, so under pressure that never lifts one lease per interval
+still reaches every waiter. The lease row marks such a grant
+(`gate_timer_grant`). Every grant under a closed gate is at the request's
+minimum width. What a class is granted within its reservation is not held,
+what it borrows beyond it is, and with no pressure reading nothing is held.
+`admission_prediction` reports the floor, the bound, the requests the gate
+held in the last pass (`gate_held`, `gate_held_leases`), how long the oldest
+of them has waited, and how many the timer granted:
 
 ```toml
 [admission]

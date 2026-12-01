@@ -111,6 +111,10 @@ type
       ## At least one reading has been attempted.
     closures*: uint64
       ## How many times the gate has closed (for inspection).
+    closedAtMillis*: int64
+      ## When it last closed (the reading's time; 0: never). A request the
+      ## gate held before then waited through an opening, and its wait
+      ## starts again.
 
 proc parseCpuPressure*(text: string): CpuPressureSample =
   ## The ``some`` line's ``avg10`` from a PSI file:
@@ -270,6 +274,7 @@ proc observe*(gate: var CpuPressureGate; sample: CpuPressureSample;
     return
   if not gate.closed and sample.someAvg10Pct > highPct:
     gate.closed = true
+    gate.closedAtMillis = nowMillis
     inc gate.closures
   elif gate.closed and sample.someAvg10Pct < lowPct:
     gate.closed = false

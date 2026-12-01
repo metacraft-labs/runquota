@@ -82,6 +82,14 @@ when defined(posix):
   root = scratchDir("rqwidth")
   socket = root / "d.sock"
   writePressure(0.0)
+  # THE GATE ON DECLARED GRANTS STAYS OUT OF THESE CASES: a floor of the
+  # whole budget means a request that fits the ledger is never held by CPU
+  # pressure, so the high pressure the widening case writes stops widening
+  # and nothing else (the declared-grant gate is
+  # t_cpu_pressure_holds_declared_grants's).
+  writeFile(root / "host.toml", "schema = \"runquota.host-config.v1\"\n" &
+    "[admission]\n" &
+    "pressure-floor = \"" & $BudgetMilli & "\"\n")
   daemon = launchOwned(root, socket, privateEnv(socket),
     daemonArgs(root, socket,
       ["--cpu-milli", $BudgetMilli, "--memory-bytes", $(64'u64 * GiB),
