@@ -1,4 +1,4 @@
-import std/[heapqueue, locks, monotimes, os, strutils, tables, times]
+import std/[heapqueue, locks, monotimes, os, sequtils, strutils, tables, times]
 
 import runquota_core/process_owned
 import runquota_core/sqlite_inproc
@@ -201,6 +201,12 @@ proc addMissingColumns(path: string): bool =
   if "max_peak_session" notin present:
     script.add("alter table learned_estimates add column max_peak_session " &
       "text not null default '';\n")
+  # WHO TAUGHT THE ROW (`LearnedEstimateRow.taughtBy`), as comma-separated
+  # owner ids. An old row gets '' -- taught by nobody the daemon can name --
+  # which shows its scope to an administrator only.
+  if "taught_by" notin present:
+    script.add("alter table learned_estimates add column taught_by " &
+      "text not null default '';\n")
   if script.len == 0:
     return true
   runSqlite(path, script).ok
@@ -229,6 +235,7 @@ proc initEstimateSchema(path: string): bool =
       last_breach_unix_millis integer not null default 0,
       max_peak_unix_millis integer not null default 0,
       max_peak_session text not null default '',
+      taught_by text not null default '',
       primary key (scope, command_stats_id, schema_version)
     );
     pragma journal_mode = WAL;
@@ -245,7 +252,8 @@ proc loadLearnedEstimates*(path: string): seq[LearnedEstimateRow] =
            updated_unix_millis, max_observed_peak_bytes,
            declared_cap_bytes, declared_by_uid, declared_unix_millis,
            last_breach_cap_bytes, last_breach_peak_bytes,
-           last_breach_unix_millis, max_peak_unix_millis, max_peak_session
+           last_breach_unix_millis, max_peak_unix_millis, max_peak_session,
+           taught_by
       from learned_estimates
      where schema_version = ?""", [sqlInt(int64(EstimateSchemaVersion))])
   # A STORE THAT WOULD NOT ANSWER YIELDS NO ESTIMATES, not a partial set.
@@ -259,9 +267,14 @@ proc loadLearnedEstimates*(path: string): seq[LearnedEstimateRow] =
   for line in run.output.splitLines():
     if line.len > 0:
       let row = line.split('|')
-      if row.len == 16:
+      if row.len == 17:
         try:
+          var taughtBy: seq[int64] = @[]
+          for owner in row[16].split(','):
+            if owner.len > 0:
+              taughtBy.add(int64(parseBiggestInt(owner)))
           result.add(LearnedEstimateRow(
+            taughtBy: taughtBy,
             scope: row[0],
             commandStatsId: row[1],
             conservativeMemoryBytes: parseUInt(row[2]),
@@ -291,8 +304,9 @@ const estimateUpsert = """
       sample_count, last_outcome, updated_unix_millis,
       max_observed_peak_bytes, declared_cap_bytes, declared_by_uid,
       declared_unix_millis, last_breach_cap_bytes, last_breach_peak_bytes,
-      last_breach_unix_millis, max_peak_unix_millis, max_peak_session
-    ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      last_breach_unix_millis, max_peak_unix_millis, max_peak_session,
+      taught_by
+    ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     on conflict(scope, command_stats_id, schema_version) do update set
       conservative_memory_bytes = excluded.conservative_memory_bytes,
       recent_peak_memory_bytes = excluded.recent_peak_memory_bytes,
@@ -307,7 +321,8 @@ const estimateUpsert = """
       last_breach_peak_bytes = excluded.last_breach_peak_bytes,
       last_breach_unix_millis = excluded.last_breach_unix_millis,
       max_peak_unix_millis = excluded.max_peak_unix_millis,
-      max_peak_session = excluded.max_peak_session"""
+      max_peak_session = excluded.max_peak_session,
+      taught_by = excluded.taught_by"""
 
 proc storedInt(value: uint64): SqlValue =
   ## An unsigned figure as the store's signed 64-bit integer, SATURATING at
@@ -337,7 +352,8 @@ proc upsertStatement(row: LearnedEstimateRow): BoundStatement =
     storedInt(row.lastBreachUnixMillis),
     storedInt(row.maxPeakUnixMillis),
     # the separator the reader splits on never reaches the store
-    sqlText(row.maxPeakSession.replace('|', '_')))
+    sqlText(row.maxPeakSession.replace('|', '_')),
+    sqlText(row.taughtBy.mapIt($it).join(",")))
 
 proc writeBatch(path: string; rows: seq[LearnedEstimateRow]): bool =
   ## Commits ``rows`` in one transaction on a pooled connection, every value

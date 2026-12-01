@@ -88,11 +88,12 @@
 ##     either `viewer.sees` check in `pressureJson`.
 ## I8. B's `estimates` (through `tests/support/participant_client`: the
 ##     subject has no CLI verb) carries every learned row's figures but
-##     withholds the scope of a session B does not have open: the rows the
-##     finished `runquota acquire` leases taught come back `scope_withheld`,
-##     and the session name never appears. Mutation: drop the
-##     `viewer.administrator or row.scope in ownScopes` test in
-##     `estimatesJson` -- the scope comes back named.
+##     withholds the scope of a row B did not teach: the row A's declarer
+##     session taught (`rqpr/a-taught`, in session `ASession`) comes back
+##     `scope_withheld`, and A's session name never appears, in a learned row
+##     or a CPU estimate's key. Mutation: drop the `visible` test in
+##     `estimatesJson` -- the scope comes back named. (B taught rows under
+##     `session:runquota acquire` itself, so that name is B's to see.)
 ## I9. B's `topology --json` lists A's declared pool (declared through
 ##     `participant_client declare-pool`, held open by A) as
 ##     `{"other_owner":true, units, source}`, never by its name or owner.
@@ -114,7 +115,7 @@
 ##     proves A's row really was recorded, so S2 is not vacuous.
 ## C2. The admin's sizing export is scoped `host` and carries A's execution.
 ##     Mutation: as C1.
-## C4. The admin's `estimates` names the `runquota acquire` scope and its
+## C4. The admin's `estimates` names A's session scope and its
 ##     `topology --json` lists A's pool by name with A's owner id, and its
 ##     `leases --json` names the pool on A's pool lease: the rows I8, I9 and
 ##     I11 withhold exist. Mutation: drop `viewer.administrator or` from
@@ -184,8 +185,10 @@ else:
     BGroup = "rqpr-b-group"
     APool = "rqpr-a-pool-identifying"
       ## A's declared pool: its name is an identifying detail.
-    AcquireScope = "session:runquota acquire"
-      ## The scope of the rows a finished `runquota acquire` lease teaches.
+    ASession = "rqpr-a-session-identifying"
+      ## The name of the session A's declarer opens and teaches a row in:
+      ## an identifying detail.
+    ATaughtKey = "rqpr/a-taught"
 
   var clientBinary = ""
     ## `tests/support/participant_client`, built in the preflight.
@@ -705,8 +708,8 @@ else:
             # a declaration is in force only while a session that made it
             # is open.
             clientBinary & " declare-pool " & APool & " 3 " & aDir &
-              "/pool-declared " & releaseFlag & " 2> " & aDir &
-              "/pool.err &",
+              "/pool-declared " & releaseFlag & " " & ASession & " 2> " &
+              aDir & "/pool.err &",
             "j=0",
             "while [ ! -e " & aDir & "/pool-declared ] && [ $j -lt 300 ]; do",
             "  " & sleepTool & " 0.1",
@@ -966,9 +969,9 @@ else:
           # I8: the learned rows' figures, without another session's name.
           let bEstimates = elemsOf(readJson(bDir / "estimates.json"),
             "estimates")
-          check bEstimates.anyIt(it{"scope_withheld"}.getBool and
-            it{"scope"}.kind == JNull)
-          check AcquireScope notin rawText(bDir / "estimates.json")
+          check bEstimates.anyIt(strOf(it, "command_stats_id") == ATaughtKey and
+            it{"scope_withheld"}.getBool and it{"scope"}.kind == JNull)
+          check ASession notin rawText(bDir / "estimates.json")
           # I9: A's pool by its units only.
           check fileExists(aDir / "pool-declared")
           let bPools = elemsOf(readJson(bDir / "topology.json"), "pools")
@@ -1023,7 +1026,8 @@ else:
           check elemsOf(readJson(adminDir / "pressure.json"), "groups").anyIt(
             strOf(it, "name") == AGroup and intOf(it, "owner_uid") == aUid)
           check elemsOf(readJson(adminDir / "estimates.json"),     # C4
-            "estimates").anyIt(strOf(it, "scope") == AcquireScope)
+            "estimates").anyIt(strOf(it, "scope") == "session:" & ASession and
+            strOf(it, "command_stats_id") == ATaughtKey)
           check elemsOf(readJson(adminDir / "topology.json"), "pools").anyIt(
             strOf(it, "name") == APool and strOf(it, "owner") == $aUid)
           check APool in rawText(adminDir / "leases.json")

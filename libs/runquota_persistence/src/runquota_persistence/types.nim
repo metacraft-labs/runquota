@@ -35,6 +35,13 @@ type
       ## was recorded and the name of the session that ran it, so a cap kill
       ## can name the run its cap was learned from. 0 and "" when not
       ## recorded (a row from before these columns).
+    taughtBy*: seq[int64]
+      ## The owner ids (peer credentials) whose finishes taught this row,
+      ## ascending and distinct. The row's figures are the host's, shared
+      ## by every user of the command; its `scope` (a session name) is an
+      ## identifying detail of these owners, and goes only to them and to a
+      ## host administrator. Bounded by the accounts that run on the host.
+      ## Empty for a row written before it existed: such a row is nobody's.
 
   EstimateStore* = ref object
     mode*: PersistenceMode
