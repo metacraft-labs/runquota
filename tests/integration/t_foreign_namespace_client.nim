@@ -33,8 +33,9 @@
 ## No mocks. Every process is one this file started (or the namespace init
 ## that `unshare` forked for it, found through `/proc/<unshare>/task/*/children`
 ## and signalled only by that recorded pid); nothing else is signalled.
-## Linux only; elsewhere every case is reported skipped. A host that does not
-## allow unprivileged user namespaces fails the prerequisite loudly.
+## Linux only; elsewhere every case is reported skipped. On a host that does
+## not allow unprivileged user namespaces, the two cases that need one FAIL,
+## each naming the missing prerequisite; the third still runs.
 
 when not defined(linux):
   import std/unittest
@@ -59,6 +60,20 @@ else:
   const BudgetMilli = 2000
 
   let unshareExe = findExe("unshare")
+
+  template whenNamespaces(problem: string; body: untyped) =
+    ## Runs `body`, the case, when the host can create the namespaces it
+    ## needs. Otherwise the case FAILS, with `problem` -- what is missing --
+    ## in its report, and the binary goes on to the next case. A failure,
+    ## not a skip: a host that cannot run the case has not shown the
+    ## property holds. Not `require`: that ends the whole binary at the
+    ## first such case (`abortOnError`), skipping the other cases and the
+    ## suite's clean-up.
+    if problem.len > 0:
+      checkpoint "MISSING PREREQUISITE: " & problem
+      fail()
+    else:
+      body
 
   proc nsArgs(command: seq[string]): seq[string] =
     ## `--kill-child`: should this test stop the `unshare` it started, the
@@ -129,89 +144,100 @@ else:
     suite "foreign_namespace_client":
       prerequisite awaitSocket(daemon, socket),
         daemon.startupContext("the daemon did not bind " & socket)
-      prerequisite unshareExe.len > 0, "no unshare on PATH"
-      block probe:
+      # THE NAMESPACE PREREQUISITE FAILS THE CASES THAT NEED IT, BY NAME. It
+      # used to be a suite-level `prerequisite`, whose IOError escaped
+      # `unittest` and ended the binary: the report was an unhandled
+      # exception, and the third case -- which needs no namespace -- never
+      # ran. Now each case that needs one fails, naming what is missing, and
+      # the others still run.
+      var nsProblem = ""
+      if unshareExe.len == 0:
+        nsProblem = "no unshare on PATH"
+      else:
         let p = startProcess(unshareExe, args = nsArgs(@["true"]),
                              options = {poStdErrToStdOut})
         let output = p.outputStream.readAll()
         let code = p.waitForExit()
         p.close()
-        prerequisite code == 0,
-          "unprivileged user and pid namespaces are not available: " & output
+        if code != 0:
+          nsProblem = "unprivileged user and pid namespaces are not " &
+            "available: " & output.strip()
 
       test "a client in its own user and pid namespace is served as its host uid":
-        let pidFile = root / "inner.pid"
-        var clientEnv = newStringTable(modeCaseSensitive)
-        for k, v in env: clientEnv[k] = v
-        clientEnv["RUNQUOTA_SESSION"] = "rqns-session"
-        let p = startProcess(unshareExe, env = clientEnv, args = nsArgs(@[
-          cliPath(), "run", "--verbose", "--width", "1", "--", "/bin/sh", "-c",
-          "echo $$ > '" & pidFile & "'; sleep 3"]),
-          options = {poStdErrToStdOut})
-        defer:
-          if p.running:
-            p.kill()
-            discard p.waitForExit()
-          p.close()
-        let lease = waitRunningLease(env, 15_000)
-        prerequisite lease.kind == JObject, "no lease of this client reached running"
-        let host = namespaceInit(p.processID)
-        check host > 0
-        # The group the client named, owned by the uid the KERNEL names: this
-        # test's uid, which is root inside the namespace.
-        let (_, statusText) = cli(env, ["status", "--json"])
-        let groups = parseJson(statusText)["session_groups"]
-        var owner = -1
-        for g in groups:
-          if g["name"].getStr == "rqns-session": owner = g["owner_uid"].getInt
-        check owner == int(getuid())
-        # The child is watched through the peer -- the supervisor, pid 1 of the
-        # namespace, by its host pid -- never by the pid it reported.
-        check lease["foreign_pid_namespace"].getBool
-        check lease["child_process_id"].getInt == host
-        let output = p.outputStream.readAll()
-        check p.waitForExit() == 0
-        checkpoint(output)
-        check "lease " in output
-        check "no daemon reached" notin output
-        let inner = parseInt(readFile(pidFile).strip())
-        check inner != host
-        check inner < 100   # the namespace's own numbering, not a host pid
+        whenNamespaces(nsProblem):
+          let pidFile = root / "inner.pid"
+          var clientEnv = newStringTable(modeCaseSensitive)
+          for k, v in env: clientEnv[k] = v
+          clientEnv["RUNQUOTA_SESSION"] = "rqns-session"
+          let p = startProcess(unshareExe, env = clientEnv, args = nsArgs(@[
+            cliPath(), "run", "--verbose", "--width", "1", "--", "/bin/sh", "-c",
+            "echo $$ > '" & pidFile & "'; sleep 3"]),
+            options = {poStdErrToStdOut})
+          defer:
+            if p.running:
+              p.kill()
+              discard p.waitForExit()
+            p.close()
+          let lease = waitRunningLease(env, 15_000)
+          prerequisite lease.kind == JObject, "no lease of this client reached running"
+          let host = namespaceInit(p.processID)
+          check host > 0
+          # The group the client named, owned by the uid the KERNEL names: this
+          # test's uid, which is root inside the namespace.
+          let (_, statusText) = cli(env, ["status", "--json"])
+          let groups = parseJson(statusText)["session_groups"]
+          var owner = -1
+          for g in groups:
+            if g["name"].getStr == "rqns-session": owner = g["owner_uid"].getInt
+          check owner == int(getuid())
+          # The child is watched through the peer -- the supervisor, pid 1 of the
+          # namespace, by its host pid -- never by the pid it reported.
+          check lease["foreign_pid_namespace"].getBool
+          check lease["child_process_id"].getInt == host
+          let output = p.outputStream.readAll()
+          check p.waitForExit() == 0
+          checkpoint(output)
+          check "lease " in output
+          check "no daemon reached" notin output
+          let inner = parseInt(readFile(pidFile).strip())
+          check inner != host
+          check inner < 100   # the namespace's own numbering, not a host pid
 
       test "a lost supervisor in another pid namespace does not pin its lease":
-        let p = startProcess(unshareExe, env = env, args = nsArgs(@[
-          cliPath(), "run", "--width", "1", "--", "/bin/sh", "-c", "sleep 60"]),
-          options = {poStdErrToStdOut})
-        defer:
-          if p.running:
-            p.kill()
-            discard p.waitForExit()
-          p.close()
-        let lease = waitRunningLease(env, 15_000)
-        prerequisite lease.kind == JObject, "no lease of this client reached running"
-        let host = namespaceInit(p.processID)
-        prerequisite host > 0, "the namespace init was not found"
-        # Kill the namespace's init (the supervisor) by the pid recorded above:
-        # the kernel then ends every process in that pid namespace.
-        check kill(Pid(host), SIGKILL) == 0
-        discard p.waitForExit()
-        # A request for the whole budget is admitted only once the lost lease
-        # is released. Watched by its foreign pid (pid 2: the host's kthreadd)
-        # it never would be, and this would wait out its bound.
-        # `true` as this host has it: there is no `/bin/true` on NixOS.
-        let wide = startProcess(cliPath(), env = env, args = ["run",
-          "--verbose", "--width", "2", "--", trueCommand()],
-          options = {poStdErrToStdOut})
-        defer: wide.close()
-        # On POSIX `waitForExit` kills a process still running at the end of
-        # its bound, so a request still waiting after 20 s reads as exit 137.
-        let code = wide.waitForExit(20_000)
-        let text = wide.outputStream.readAll()
-        checkpoint(text)
-        check code == 0
-        check "lease " in text
-        for remaining in leasesJson(env):
-          check remaining["id"].getInt != lease["id"].getInt
+        whenNamespaces(nsProblem):
+          let p = startProcess(unshareExe, env = env, args = nsArgs(@[
+            cliPath(), "run", "--width", "1", "--", "/bin/sh", "-c", "sleep 60"]),
+            options = {poStdErrToStdOut})
+          defer:
+            if p.running:
+              p.kill()
+              discard p.waitForExit()
+            p.close()
+          let lease = waitRunningLease(env, 15_000)
+          prerequisite lease.kind == JObject, "no lease of this client reached running"
+          let host = namespaceInit(p.processID)
+          prerequisite host > 0, "the namespace init was not found"
+          # Kill the namespace's init (the supervisor) by the pid recorded above:
+          # the kernel then ends every process in that pid namespace.
+          check kill(Pid(host), SIGKILL) == 0
+          discard p.waitForExit()
+          # A request for the whole budget is admitted only once the lost lease
+          # is released. Watched by its foreign pid (pid 2: the host's kthreadd)
+          # it never would be, and this would wait out its bound.
+          # `true` as this host has it: there is no `/bin/true` on NixOS.
+          let wide = startProcess(cliPath(), env = env, args = ["run",
+            "--verbose", "--width", "2", "--", trueCommand()],
+            options = {poStdErrToStdOut})
+          defer: wide.close()
+          # On POSIX `waitForExit` kills a process still running at the end of
+          # its bound, so a request still waiting after 20 s reads as exit 137.
+          let code = wide.waitForExit(20_000)
+          let text = wide.outputStream.readAll()
+          checkpoint(text)
+          check code == 0
+          check "lease " in text
+          for remaining in leasesJson(env):
+            check remaining["id"].getInt != lease["id"].getInt
       test "a host client cannot claim another namespace to skip a check":
         # The lie a host client could tell: other namespaces, to be excused
         # from the declared-uid refusal or to have its connection watched in

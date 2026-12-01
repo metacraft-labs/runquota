@@ -52,10 +52,21 @@ when defined(posix):
   const IsolationKeys* = ["RUNQUOTA_ENDPOINT_SCOPE", "RUNQUOTA_ENDPOINT_OWNER_UID",
     "RUNQUOTA_ENDPOINT_GROUP", "RUNQUOTA_SOCKET", "RUNQUOTA_USER_ENDPOINT_DIR",
     "RUNQUOTA_EXIT_WITH_PARENT", "RUNQUOTA_EXIT_WITH_PARENT_PID",
+    "RUNQUOTA_PARENT_LEASE", "RUNQUOTA_RUN_WIDTH",
     "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"]
     ## Removed from every child's environment before the fixture sets its
     ## own: an inherited value of any of them would point the daemon at
     ## something other than the scratch endpoint, or change its lifetime.
+    ##
+    ## `RUNQUOTA_PARENT_LEASE` and `RUNQUOTA_RUN_WIDTH` are the lease and the
+    ## granted width an OUTER launcher gives its tree: reprobuild exports
+    ## both to every leased action, so under `repro test` this test process
+    ## inherits them, and so does `runquota run`'s tree. They name state in
+    ## the outer daemon. The scratch daemon has no such lease, and a client
+    ## that inherits them behaves as a sub-lease client of it: `jobserver`
+    ## reports the parent lease unknown, `run` and `acquire` treat the
+    ## memory cap as their launcher's, and `run --cap` reports the tree as
+    ## placed by its launcher -- none of which the test is about.
 
   proc prerequisite*(condition: bool; message = "fixture prerequisite failed") =
     ## Always active, in every build mode; raises so the test's own `defer`s

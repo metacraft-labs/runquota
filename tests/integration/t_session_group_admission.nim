@@ -106,6 +106,7 @@ when defined(posix):
   import runquota_ipc
   import runquota_protocol
   import daemon_binary
+  import host_setuid_tools
   import private_daemon_fixture
 
   const
@@ -235,15 +236,18 @@ when defined(posix):
 
   proc startFixture(tag: string; extra: openArray[string] = [];
                     launcher: seq[string] = @[]; slots = HostSlots;
-                    admission = ""): Fixture =
+                    admission = ""; toolsOnPath: seq[string] = @[]): Fixture =
     ## A private daemon with a `slots`-slot CPU budget (4 by default).
     ## `launcher`, when given, is the command the daemon is started under
     ## (`unshare ...`); `admission`, when given, is the body of the host
-    ## file's `[admission]` table, read at start.
+    ## file's `[admission]` table, read at start. `toolsOnPath` are tools
+    ## (absolute paths) whose directories go at the front of the launcher's
+    ## `PATH`, for a launcher that runs them by name.
     result.root = scratchDir(tag)
     result.socket = result.root / "rq.sock"
     result.env = privateEnv(result.socket)
     cleanGroupEnv(result.env)
+    addToolDirsToPath(result.env, toolsOnPath)
     if admission.len > 0:
       writeHostConfig(result.root, admission)
     var args = daemonArgs(result.root, result.socket,
@@ -639,6 +643,10 @@ when defined(posix):
       # credentials name another uid, and its attributes are unchanged.
       let unshareExe = findExe("unshare")
       let nsenterExe = findExe("nsenter")
+      # The host's set-user-id helper, which `unshare --map-users` runs by
+      # name: found where hosts install it, not only on this PATH.
+      let newuidmapExe = findSetuidTool("newuidmap")
+      let newgidmapExe = findSetuidTool("newgidmap")
       let subUid = subordinateUidStart()
       let subGid = subordinateGidStart()
       let uid = int64(getuid())
@@ -675,14 +683,16 @@ when defined(posix):
         check changed["priority"].getStr() == "urgent"
         check changed["cache_deadline_unix_millis"].kind == JNull
       elif unshareExe.len == 0 or nsenterExe.len == 0 or subUid < 0 or
-          subGid < 0 or findExe("newuidmap").len == 0:
-        echo "  NOT RUN: a second uid needs unshare, nsenter, newuidmap and " &
-          "a subordinate uid and gid range for this user (found unshare=" &
-          unshareExe & " nsenter=" & nsenterExe & " subuid=" & $subUid &
-          " subgid=" & $subGid & ")"
+          subGid < 0 or newuidmapExe.len == 0 or newgidmapExe.len == 0:
+        echo "  NOT RUN: a second uid needs unshare, nsenter, newuidmap, " &
+          "newgidmap and a subordinate uid and gid range for this user " &
+          "(found unshare=" & unshareExe & " nsenter=" & nsenterExe &
+          " newuidmap=" & newuidmapExe & " newgidmap=" & newgidmapExe &
+          " subuid=" & $subUid & " subgid=" & $subGid & ")"
         check false
       else:
-        var fixture = startFixture("sgauid", launcher = @[unshareExe,
+        var fixture = startFixture("sgauid",
+          toolsOnPath = @[newuidmapExe, newgidmapExe], launcher = @[unshareExe,
           "--user",
           "--map-users=" & $uid & ":" & $uid & ":1",
           "--map-users=0:" & $subUid & ":1",

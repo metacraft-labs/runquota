@@ -37,8 +37,9 @@
 ##
 ## No mocks. Every process is one this file started. Linux only (the mount
 ## namespace and tmpfs's size limit); elsewhere every case is reported
-## skipped. A host that does not allow unprivileged user namespaces fails the
-## prerequisite loudly, as `t_foreign_namespace_client` does.
+## skipped. On a host that does not allow unprivileged user namespaces every
+## case FAILS, naming the missing prerequisite, as in
+## `t_foreign_namespace_client`.
 
 const CaseNames = [
   "a daemon on a full endpoint file system serves and says why it publishes no table",
@@ -141,9 +142,29 @@ exit 0
       if line.startsWith("runquotad listening"): return line
     ""
 
+  template whenNamespaces(problem: string; body: untyped) =
+    ## Runs `body`, the case, when the host can create the namespaces it
+    ## needs. Otherwise the case FAILS, with `problem` -- what is missing --
+    ## in its report, and the binary goes on to the next case. A failure,
+    ## not a skip: a host that cannot run the case has not shown the
+    ## property holds. Not `require`: that ends the whole binary at the
+    ## first such case (`abortOnError`), skipping the other cases and the
+    ## suite's clean-up.
+    if problem.len > 0:
+      checkpoint "MISSING PREREQUISITE: " & problem
+      fail()
+    else:
+      body
+
   suite "stats_table_on_a_full_filesystem":
-    prerequisite unshareExe.len > 0, "no unshare on PATH"
-    block probe:
+    # THE NAMESPACE PREREQUISITE FAILS EACH CASE, BY NAME. It used to be a
+    # suite-level `prerequisite`, whose IOError escaped `unittest` and ended
+    # the binary with an unhandled exception instead of a report of the
+    # cases.
+    var nsProblem = ""
+    if unshareExe.len == 0:
+      nsProblem = "no unshare on PATH"
+    else:
       let p = startProcess(unshareExe,
         args = ["--user", "--map-root-user", "--mount", "--pid", "--fork",
           "--kill-child", "--mount-proc", "true"],
@@ -151,46 +172,50 @@ exit 0
       let output = p.outputStream.readAll()
       let code = p.waitForExit()
       p.close()
-      prerequisite code == 0,
-        "unprivileged user, mount and pid namespaces are not available: " &
-          output
+      if code != 0:
+        nsProblem = "unprivileged user, mount and pid namespaces are not " &
+          "available: " & output.strip()
 
     # The control runs first: what an orderly stop of a healthy daemon looks
     # like here is what the full case is compared against.
-    let roomy = runOn("room")
-    let full = runOn("full")
+    var roomy, full: Outcome
+    if nsProblem.len == 0:
+      roomy = runOn("room")
+      full = runOn("full")
 
     test CaseNames[0]:
-      checkpoint "harness: " & $full.harnessCode & " " & full.harnessOutput
-      checkpoint "daemon exit: " & full.daemonCode
-      checkpoint "daemon output: " & full.daemonOutput
-      checkpoint "client: " & full.cliCode & " " & full.cliOutput
-      # 90: the tmpfs could not be mounted. 91: the filler left room.
-      check full.harnessCode == 0
-      # NOT 135 (128 + SIGBUS): the daemon was still there to be stopped, and
-      # stopped the way the healthy one did.
-      check full.daemonCode == roomy.daemonCode
-      check full.daemonCode != $(128 + int(SIGBUS))
-      # It served: a client was answered over the socket.
-      check full.cliCode == "0"
-      # And it said why there is no table, on the line readers already read:
-      # the file and the errno.
-      let line = full.listeningLine
-      check "published stats table: not publishing (cannot allocate" in line
-      check full.tablePath in line
-      check $strerror(ENOSPC) in line
-      check "socket remains authoritative" in line
-      # Nothing half-made is left where a reader would look for the table.
-      for entry in full.listing:
-        check not entry.startsWith("stats-table")
+      whenNamespaces(nsProblem):
+        checkpoint "harness: " & $full.harnessCode & " " & full.harnessOutput
+        checkpoint "daemon exit: " & full.daemonCode
+        checkpoint "daemon output: " & full.daemonOutput
+        checkpoint "client: " & full.cliCode & " " & full.cliOutput
+        # 90: the tmpfs could not be mounted. 91: the filler left room.
+        check full.harnessCode == 0
+        # NOT 135 (128 + SIGBUS): the daemon was still there to be stopped, and
+        # stopped the way the healthy one did.
+        check full.daemonCode == roomy.daemonCode
+        check full.daemonCode != $(128 + int(SIGBUS))
+        # It served: a client was answered over the socket.
+        check full.cliCode == "0"
+        # And it said why there is no table, on the line readers already read:
+        # the file and the errno.
+        let line = full.listeningLine
+        check "published stats table: not publishing (cannot allocate" in line
+        check full.tablePath in line
+        check $strerror(ENOSPC) in line
+        check "socket remains authoritative" in line
+        # Nothing half-made is left where a reader would look for the table.
+        for entry in full.listing:
+          check not entry.startsWith("stats-table")
 
     test CaseNames[1]:
-      checkpoint "harness: " & $roomy.harnessCode & " " & roomy.harnessOutput
-      checkpoint "daemon exit: " & roomy.daemonCode
-      checkpoint "daemon output: " & roomy.daemonOutput
-      checkpoint "client: " & roomy.cliCode & " " & roomy.cliOutput
-      check roomy.harnessCode == 0
-      check roomy.cliCode == "0"
-      check ("published stats table: " & roomy.tablePath & " slots=") in
-        roomy.listeningLine
-      check "stats-table" in roomy.listing
+      whenNamespaces(nsProblem):
+        checkpoint "harness: " & $roomy.harnessCode & " " & roomy.harnessOutput
+        checkpoint "daemon exit: " & roomy.daemonCode
+        checkpoint "daemon output: " & roomy.daemonOutput
+        checkpoint "client: " & roomy.cliCode & " " & roomy.cliOutput
+        check roomy.harnessCode == 0
+        check roomy.cliCode == "0"
+        check ("published stats table: " & roomy.tablePath & " slots=") in
+          roomy.listeningLine
+        check "stats-table" in roomy.listing

@@ -46,6 +46,9 @@ import std/[os, osproc, streams, strtabs, strutils]
 when defined(linux):
   import std/posix
 
+  import host_setuid_tools
+  import host_true_command
+
 type
   Account* = object
     name*: string
@@ -94,8 +97,11 @@ when defined(linux):
     if entry == nil: "" else: $entry.pw_name
 
   proc tool(name: string): string =
-    ## A host tool, from PATH or its usual place. `newuidmap` must be the
-    ## set-user-id one the distribution installs.
+    ## A host tool, from PATH or its usual place. `newuidmap` and `newgidmap`
+    ## must be the set-user-id ones the distribution installs, which are
+    ## looked for where hosts put them (`host_setuid_tools`).
+    if name in ["newuidmap", "newgidmap"]:
+      return findSetuidTool(name)
     result = findExe(name)
     if result.len == 0 and fileExists("/usr/bin/" & name):
       result = "/usr/bin/" & name
@@ -117,33 +123,62 @@ proc accountsUnavailable*(): string =
   else:
     "no two-account helper for this platform yet"
 
+when defined(linux):
+  proc runInAccountsHost(command: string; env: StringTableRef):
+      tuple[code: int, output: string] =
+    ## `command`, as the root of a user and mount namespace with this user's
+    ## subordinate ids mapped to 1 and up.
+    let user = currentUserName()
+    let uids = subordinateRange("/etc/subuid", user, int(getuid()))
+    let gids = subordinateRange("/etc/subgid", user, int(getgid()))
+    # `unshare` runs `newuidmap` and `newgidmap` by name: give it the ones
+    # `accountsUnavailable` found, whether or not they are on our PATH.
+    addToolDirsToPath(env, [tool("newuidmap"), tool("newgidmap")])
+    let count = min(min(uids.count, gids.count), 65536) - 1
+    let process = startProcess(tool("unshare"), args = [
+        "--user", "--map-root-user",
+        "--map-users=1:" & $uids.start & ":" & $count,
+        "--map-groups=1:" & $gids.start & ":" & $count,
+        "--setgroups=allow", "--mount", "--fork", "--", command],
+      env = env, options = {poStdErrToStdOut})
+    let output = process.outputStream.readAll()
+    let code = process.waitForExit()
+    process.close()
+    (code: code, output: output)
+
+proc accountsHostProblem*(): string =
+  ## Why the accounts host cannot be ENTERED here although its tools and id
+  ## ranges exist, or "". Asked by entering it once with a command that does
+  ## nothing: a host that forbids unprivileged user namespaces, or forbids
+  ## writing their id maps (Ubuntu 24.04's AppArmor restriction does:
+  ## "unshare: cannot open /proc/self/setgroups: Permission denied"), fails
+  ## here, so the scenario reports that prerequisite by name instead of an
+  ## exit status the reader must decode.
+  when defined(linux):
+    var env = newStringTable(modeCaseSensitive)
+    for key, value in envPairs():
+      env[key] = value
+    let (code, output) = runInAccountsHost(trueCommand(), env)
+    if code == 0: ""
+    else: "unprivileged user namespaces with this user's subordinate ids " &
+      "mapped cannot be entered here (unshare exited " & $code & "): " &
+      output.strip()
+  else:
+    "no two-account helper for this platform"
+
 proc enterAccountsHost*(scenario: string; extraEnv: openArray[(string,
                         string)] = []): tuple[code: int, output: string] =
   ## Run this test binary again, as the root of a host where the accounts
   ## can exist, with `InsideEnvVar` set to `scenario`. Returns its exit code
   ## and output.
   when defined(linux):
-    let user = currentUserName()
-    let uids = subordinateRange("/etc/subuid", user, int(getuid()))
-    let gids = subordinateRange("/etc/subgid", user, int(getgid()))
     var env = newStringTable(modeCaseSensitive)
     for key, value in envPairs():
       env[key] = value
     env[InsideEnvVar] = scenario
     for (key, value) in extraEnv:
       env[key] = value
-    let count = min(min(uids.count, gids.count), 65536) - 1
-    let process = startProcess(tool("unshare"), args = [
-        "--user", "--map-root-user",
-        "--map-users=1:" & $uids.start & ":" & $count,
-        "--map-groups=1:" & $gids.start & ":" & $count,
-        "--setgroups=allow", "--mount", "--fork", "--",
-        getAppFilename()],
-      env = env, options = {poStdErrToStdOut})
-    let output = process.outputStream.readAll()
-    let code = process.waitForExit()
-    process.close()
-    (code: code, output: output)
+    runInAccountsHost(getAppFilename(), env)
   else:
     (code: 1, output: "no two-account helper for this platform")
 

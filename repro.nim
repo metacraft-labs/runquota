@@ -331,8 +331,20 @@ package runquota:
         executePolicy = makeDepfilePolicy(depfile, suppressMonitorShimSeed = true)
       # Preserve the native harness's bound, kill grace and closed stdin.
       # GNU timeout places the child tree in its own process group.
+      #
+      # AND ITS CGROUP RULE: no test writes the user's real cgroup root.
+      # `scripts/run_tests.sh` exports `RUNQUOTA_CGROUP_ROOT=off`, so
+      # RunQuota's launchers in the tests place nothing below the user's
+      # delegated subtree; the tests about placement name a root of their own
+      # (`tests/support/cgroup_test_root.nim`). Without the same setting here,
+      # a test run by `repro test` would place its trees in the user's
+      # `runquota.slice`, shared with every launcher the user runs meanwhile.
+      # Declared on the action (`extraEnv`) rather than inherited, so it is
+      # part of the action's key and an exported value cannot change a
+      # result the cache then serves for another.
       let executed = shell(
         command = "timeout --kill-after=10 600 " & quoteShell(output) & " </dev/null",
+        extraEnv = [("RUNQUOTA_CGROUP_ROOT", "off")],
         after = executeAfter,
         extraInputs = @[output, "build/bin/runquota" & exeSuffix,
                          "build/bin/runquotad" & exeSuffix],
