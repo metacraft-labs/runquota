@@ -24,14 +24,17 @@
 ## NO MOCKS: the built `runquotad`, a real store, real file modes.
 
 when defined(posix):
+  import private_broker_owner
   import std/[os, osproc, posix, strutils, unittest]
 
+  from runquota_ipc import endpointDirectoryPermissions
   import runquota_client
   import runquota_core
   import runquota_observation_store
   import runquota_protocol
   import daemon_binary
   import daemon_endpoint
+  import pinned_cpu_pressure
 
   const MiB = 1024'u64 * 1024'u64
 
@@ -39,6 +42,18 @@ when defined(posix):
     result = getTempDir() / (name & "-" & $getCurrentProcessId())
     removeDir(result)
     createDir(result)
+
+  proc rendezvousDir(root: string;
+                     fixturePolicy: var PrivateBrokerCallerPolicyBinding):
+      string =
+    ## A private endpoint directory the client trusts: the caller's own,
+    ## with the fixture's group bound as the private broker policy, so a
+    ## host whose configured daemon owner is another uid does not refuse it.
+    result = root / "ep"
+    createDir(result)
+    fixturePolicy = bindPrivateBrokerPolicyToCaller(
+      privateEndpointGroup(result))
+    setFilePermissions(result, endpointDirectoryPermissions())
 
   proc modeOf(path: string): int =
     var info: Stat
@@ -53,7 +68,8 @@ when defined(posix):
                "--host-identity-file", root / "host-id",
                "--observation-db", root / "observations.sqlite3",
                "--measurement", "capture=on",
-               "--ambient-sample-interval-millis", "0"],
+               "--ambient-sample-interval-millis", "0"] &
+             pinnedCpuPressureArgs(root),
       options = {poStdErrToStdOut})
     discard umask(Mode(0o022))
     for _ in 0 ..< 400:
@@ -102,10 +118,13 @@ when defined(posix):
 
   suite "observation store files are the daemon's":
     test "created_0600":
+      let privateOwner = bindPrivateBrokerOwnerToCaller()
+      defer: restorePrivateBrokerOwner(privateOwner)
       let root = scratchRoot("rq-store-files-new")
       defer: removeDir(root)
-      let socket = root / "ep" / "d.sock"
-      createDir(root / "ep")
+      var endpointPolicy: PrivateBrokerCallerPolicyBinding
+      defer: restorePrivateBrokerPolicy(endpointPolicy)
+      let socket = rendezvousDir(root, endpointPolicy) / "d.sock"
       let db = root / "observations.sqlite3"
       let daemon = startDaemon(root, socket)
       try:
@@ -124,10 +143,13 @@ when defined(posix):
         closePooledConnections()
 
     test "narrowed_at_start":
+      let privateOwner = bindPrivateBrokerOwnerToCaller()
+      defer: restorePrivateBrokerOwner(privateOwner)
       let root = scratchRoot("rq-store-files-old")
       defer: removeDir(root)
-      let socket = root / "ep" / "d.sock"
-      createDir(root / "ep")
+      var endpointPolicy: PrivateBrokerCallerPolicyBinding
+      defer: restorePrivateBrokerPolicy(endpointPolicy)
+      let socket = rendezvousDir(root, endpointPolicy) / "d.sock"
       let db = root / "observations.sqlite3"
       var daemon = startDaemon(root, socket)
       try:
@@ -169,6 +191,7 @@ elif defined(windows):
   import runquota_protocol
   import runquota_daemon/store_files
   import daemon_binary
+  import pinned_cpu_pressure
   import windows_daemon_fixture
 
   const MiB = 1024'u64 * 1024'u64
@@ -299,7 +322,7 @@ elif defined(windows):
       "--ambient-sample-interval-millis", "0",
       "--memory-pressure-source", "unavailable",
       "--observation-db", dbPath,
-      "--measurement", "capture=on"]
+      "--measurement", "capture=on"] & pinnedCpuPressureArgs(result.root)
     for arg in extraArgs: args.add(arg)
     launchOwned(result, args)
 
