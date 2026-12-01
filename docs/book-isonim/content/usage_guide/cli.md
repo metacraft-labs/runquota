@@ -116,7 +116,7 @@ wraps.
 | `admission_passes_abandoned` | Admission passes asked for while a pass was running that the daemon stopped running after eight in a row; the next event ran one. An internal defect's signature: normally 0. Also `runquota_host_admission_passes_abandoned_total` in the metrics file. |
 | `total_wait_micros` | The monotonic time the grants in `total_granted` (sub-leases included) spent queued, summed. `Δtotal_wait_micros / Δtotal_granted` between two scrapes is the mean admission delay. |
 | `lease_wait_histogram` | The same waits as a cumulative Prometheus-style histogram: `le_micros` (1 ms to 10 min), `buckets[i]` (waits at most `le_micros[i]`), `count` (= `total_granted`) and `sum_micros` (= `total_wait_micros`). |
-| `budget` | What the daemon enforces now, after any reload: `cpu_milli`, `memory_bytes`, `io_slots` and `pools` (the host-wide pools, name to units; pools a session declared are per owner and listed by `topology --json`). |
+| `budget` | What the daemon enforces now, after any reload: `cpu_milli`, `memory_bytes`, `io_slots` and `pools` (the host-wide pools, name to units; pools a session declared are per owner and listed by `topology --json`, by name only to their owner or a host administrator: anybody else sees another owner's pool as `{"other_owner":true}` with its units and source). |
 | `reserved` | What granted host leases hold of it now, in the same shape (CPU at each lease's current charge). Sub-leases are part of their parent and are not added again. |
 
 ## `runquota session set`
