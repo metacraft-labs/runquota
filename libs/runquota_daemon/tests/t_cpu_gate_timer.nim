@@ -14,7 +14,9 @@
 ##   lets the second through at once.
 ## * A WAIT COUNTS ONLY FROM THE CURRENT CLOSURE. Mutation: dropping
 ##   `since < closedAtMillis` from `gateTimerDue` lets a request held before
-##   an opening through as soon as the gate closes again.
+##   an opening through as soon as the gate closes again. (The CPU gate's
+##   own closure is what the admission pass hands it when only that gate
+##   holds a request.)
 ## * THE OLDEST HELD WAIT IS ONLY OVER WHAT THE LAST PASS HELD. Mutation:
 ##   reading every queued lease's stamp in `oldestGateHeldMillis` reports a
 ##   request that now waits on the ledger.
@@ -48,11 +50,16 @@ proc testDaemon(root: string): RunQuotaDaemon =
 proc reading(pct: float64): CpuPressureSample =
   CpuPressureSample(available: true, someAvg10Pct: pct)
 
+proc due(daemon: var RunQuotaDaemon; id: uint64; now: int64): bool =
+  ## The timer as the admission pass asks it when only the CPU gate holds
+  ## the request: against the CPU gate's own closure.
+  daemon.gateTimerDue(id, now, daemon.cpuPressure.closedAtMillis)
+
 proc queued(id: uint64): LeaseRow =
   LeaseRow(id: leaseId(id), state: leaseStateQueued)
 
 suite "the CPU pressure gate's timer":
-  test "one request per interval, each from its own time, from the current closure":
+  test "one request per interval, each from its own time and closure":
     let root = getTempDir() / ("rq-gate-timer-" & $getCurrentProcessId())
     removeDir(root)
     createDir(root)
@@ -65,18 +72,18 @@ suite "the CPU pressure gate's timer":
     check daemon.cpuPressure.closedAtMillis == 100'i64
 
     # Both first held at 200: each records it, neither passes yet.
-    check not daemon.gateTimerDue(5'u64, 200'i64)
-    check not daemon.gateTimerDue(6'u64, 200'i64)
+    check not daemon.due(5'u64, 200'i64)
+    check not daemon.due(6'u64, 200'i64)
     check daemon.leases[5'u64].gateHeldSinceMillis == 200'i64
-    check not daemon.gateTimerDue(5'u64, 1_199'i64)
+    check not daemon.due(5'u64, 1_199'i64)
     # Waited the hold: the first passes, and takes the interval.
-    check daemon.gateTimerDue(5'u64, 1_200'i64)
+    check daemon.due(5'u64, 1_200'i64)
     daemon.noteGateTimerGrant(5'u64, 1_200'i64)
     check daemon.leases[5'u64].grantedOnGateTimer
     check daemon.gateTimerGrants == 1'u64
     # The second has waited as long, but one passed within the interval.
-    check not daemon.gateTimerDue(6'u64, 1_300'i64)
-    check daemon.gateTimerDue(6'u64, 2_200'i64)
+    check not daemon.due(6'u64, 1_300'i64)
+    check daemon.due(6'u64, 2_200'i64)
 
     # The gate opens while the second waits (on the ledger, say), then
     # closes again: its wait starts over from the new closure.
@@ -85,10 +92,10 @@ suite "the CPU pressure gate's timer":
     check not daemon.cpuPressure.closed
     daemon.cpuPressure.observe(reading(50.0), DefaultPressureHighPct,
       DefaultPressureLowPct, 5_000'i64)
-    check not daemon.gateTimerDue(6'u64, 5_000'i64)
+    check not daemon.due(6'u64, 5_000'i64)
     check daemon.leases[6'u64].gateHeldSinceMillis == 5_000'i64
-    check not daemon.gateTimerDue(6'u64, 5_999'i64)
-    check daemon.gateTimerDue(6'u64, 6_000'i64)
+    check not daemon.due(6'u64, 5_999'i64)
+    check daemon.due(6'u64, 6_000'i64)
 
   test "the oldest held wait is over what the last pass held":
     let root = getTempDir() / ("rq-gate-oldest-" & $getCurrentProcessId())
