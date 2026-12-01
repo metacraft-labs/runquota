@@ -281,6 +281,13 @@ verdict_script="$(dirname "$0")/test_case_verdict.sh"
 log_offset=0
 copy_new_log_bytes() {
   local log="$1" size
+  # THE LOG MAY NOT EXIST YET. The test is started in the background with
+  # `>"${test_log}" &`, and the backgrounded shell opens that file only once
+  # it runs; the first copy can come first. `wc -c <missing` then fails, and
+  # under `set -e` that aborted the whole runner, reporting a failed run
+  # whose test never got to write a line (seen 2026-12-01 on a loaded host).
+  # Nothing has been written yet, so there is nothing to copy.
+  [ -e "${log}" ] || return 0
   size=$(wc -c <"${log}" | tr -d '[:space:]')
   if [ "${size}" -gt "${log_offset}" ]; then
     { tail -c +"$((log_offset + 1))" "${log}" || :; } |
