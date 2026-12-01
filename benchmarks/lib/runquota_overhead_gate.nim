@@ -211,6 +211,19 @@ type
       ## baseline in both arms.
     cliBin*: string
       ## The `runquota` CLI, for the `run-64` case.
+    actionTurns*: int
+      ## `--action-turns` (`run-64`): each action's loop count, the same in
+      ## both arms. The default (`run64LoopTurns`) runs about 0.3 s per
+      ## action, under the profile's first interval (1 s), so a
+      ## measurement read at that cadence (`profiles`, `io-series`) is
+      ## never taken in it and is judged VACUOUSLY; ten times the default
+      ## runs each action past it.
+    actionIoClass*: string
+      ## `--io-class` (`run-64`): every action declares this I/O class, in
+      ## both arms, and both daemons get `--io-slots 64` so the class's slot
+      ## charge holds nothing back. With `io-heavy` the ON arm's daemon reads
+      ## the I/O pressure signal (`--measure=io-pressure`) in every pass
+      ## that judges one; with no class it never would, vacuously.
     cliOffBin*: string
       ## `--cli-off`: another `runquota` CLI for the OFF arm's `run-64`
       ## actions, so the arms differ only by the launcher build (both arms
@@ -1342,17 +1355,19 @@ const
     ## `benchmarks/fixtures/reprobuild-64-actions/repro.nim`'s `iterations`.
   migrationProbeSamples = 300
 
-proc run64Script*(cli: string; statsKey = ""): string =
+proc run64Script*(cli: string; statsKey = ""; turns = run64LoopTurns;
+                  ioClass = ""): string =
   ## The driver: start 64 `runquota run` processes, wait for each, fail if
   ## any failed. Each action writes its loop count to `out-N.txt`, which the
   ## case counts and removes after the run. `statsKey` gives every action
   ## that command id (`memory-cap:default`); "" lets each derive its own.
   let keyArgs =
-    if statsKey.len > 0: " --stats-key " & quoteShell(statsKey) else: ""
+    (if statsKey.len > 0: " --stats-key " & quoteShell(statsKey) else: "") &
+    (if ioClass.len > 0: " --io-class " & quoteShell(ioClass) else: "")
   "fail=0; pids=''; i=0; while [ $i -lt " & $run64ActionCount & " ]; do " &
     quoteShell(cli) & " run --width 1 --adapter none" & keyArgs &
     " -- sh -c " &
-    quoteShell("j=0; while [ $j -lt " & $run64LoopTurns &
+    quoteShell("j=0; while [ $j -lt " & $turns &
       " ]; do j=$((j+1)); done; echo $j > out-$0.txt") & " $i & " &
     "pids=\"$pids $!\"; i=$((i+1)); done; " &
     "for p in $pids; do wait $p || fail=1; done; exit $fail"
@@ -1549,9 +1564,12 @@ proc run64RunWindows(cfg: GateConfig; arm: Arm; daemon: PrivateDaemon;
   ## -- `run64Script`'s shell `&`/`wait` fan-out, without a POSIX shell.
   var argvs: seq[seq[string]]
   for i in 0 ..< run64ActionCount:
-    argvs.add(@[cfg.cliBin, "run", "--width", "1", "--adapter", "none",
-      "--", self, "--run64-spin", $run64LoopTurns,
+    var argv = @[cfg.cliBin, "run", "--width", "1", "--adapter", "none"]
+    if cfg.actionIoClass.len > 0:
+      argv.add(["--io-class", cfg.actionIoClass])
+    argv.add(["--", self, "--run64-spin", $cfg.actionTurns,
       dir / ("out-" & $i & ".txt")])
+    argvs.add(argv)
   let before = processCpuSeconds(daemon.pid)
   # `runMeasuredFanOut` exists on Windows only; this round is reached only
   # from `run64Case`'s Windows branch, and the guard keeps the gate
@@ -1567,7 +1585,7 @@ proc run64RunWindows(cfg: GateConfig; arm: Arm; daemon: PrivateDaemon;
   var ran = 0
   for kind, path in walkDir(dir):
     if kind == pcFile and path.extractFilename.startsWith("out-"):
-      if readFile(path).strip() == $run64LoopTurns: inc ran
+      if readFile(path).strip() == $cfg.actionTurns: inc ran
       removeFile(path)
   if result.exitStatus != 0 or ran != run64ActionCount:
     raise newException(OSError, "the " & $arm & " run had " &
@@ -1626,7 +1644,8 @@ proc run64CaseWindowsMemoryCap(cfg: GateConfig; scratch: string): GateCase =
     "cli": cfg.cliBin,
     "daemon": cfg.daemonBin,
     "actions": run64ActionCount,
-    "loop_turns_per_action": run64LoopTurns,
+    "loop_turns_per_action": cfg.actionTurns,
+    "action_io_class": cfg.actionIoClass,
     "mechanism": "windows-job-object",
     "memory_cap": {
       "cap": {"off": capReportText(memoryArms[armOff]),
@@ -1760,12 +1779,15 @@ proc run64Case*(cfg: GateConfig; scratch: string): GateCase =
   var dirs: array[Arm, string]
   for arm in Arm:
     switches[arm] = armSwitchText(cfg, arm)
+    let ioArgs =
+      if cfg.actionIoClass.len > 0: @["--io-slots", "64"] else: @[]
     if memoryFitOn:
       daemons[arm] = startDaemon(cfg, scratch, arm, switches[arm],
-        extraArgs = memoryFitDaemonArgs(arm),
+        extraArgs = memoryFitDaemonArgs(arm) & ioArgs,
         hostConfigText = MemoryFitHostConfig)
     else:
-      daemons[arm] = startDaemon(cfg, scratch, arm, switches[arm])
+      daemons[arm] = startDaemon(cfg, scratch, arm, switches[arm],
+        extraArgs = ioArgs)
     dirs[arm] = scratch / $arm / "work"
     createDir(dirs[arm])
   when defined(windows):
@@ -1775,8 +1797,10 @@ proc run64Case*(cfg: GateConfig; scratch: string): GateCase =
     # build A/B); otherwise both arms use the same CLI.
     let scripts: array[Arm, string] = [
       run64Script((if cfg.cliOffBin.len > 0: cfg.cliOffBin else: cfg.cliBin),
-        (if defaultPath: Run64DefaultStatsKey else: "")),
-      run64Script(cfg.cliBin, (if defaultPath: Run64DefaultStatsKey else: ""))]
+        (if defaultPath: Run64DefaultStatsKey else: ""), cfg.actionTurns,
+        cfg.actionIoClass),
+      run64Script(cfg.cliBin, (if defaultPath: Run64DefaultStatsKey else: ""),
+        cfg.actionTurns, cfg.actionIoClass)]
   proc armEnv(arm: Arm): seq[string] =
     runEnv(daemons[arm].socket, switches[arm], cgroupRoots[arm],
       (if cfg.switch == "qos": (if arm == armOn: "on" else: "off") else: ""),
@@ -1889,7 +1913,7 @@ proc run64Case*(cfg: GateConfig; scratch: string): GateCase =
       var ran = 0
       for kind, path in walkDir(dirs[arm]):
         if kind == pcFile and path.extractFilename.startsWith("out-"):
-          if readFile(path).strip() == $run64LoopTurns: inc ran
+          if readFile(path).strip() == $cfg.actionTurns: inc ran
           removeFile(path)
       if result.exitStatus != 0 or ran != run64ActionCount:
         var tail = ""
@@ -1911,7 +1935,8 @@ proc run64Case*(cfg: GateConfig; scratch: string): GateCase =
     "cli": cfg.cliBin,
     "daemon": cfg.daemonBin,
     "actions": run64ActionCount,
-    "loop_turns_per_action": run64LoopTurns,
+    "loop_turns_per_action": cfg.actionTurns,
+    "action_io_class": cfg.actionIoClass,
     "cpu_milli": cfg.cpuMilli,
     "cgroup_root": {"off": cgroupRoots[armOff], "on": cgroupRoots[armOn]},
     "cli_off": (if cfg.cliOffBin.len > 0: %cfg.cliOffBin else: newJNull()),
@@ -2069,6 +2094,11 @@ runquota_overhead_gate --case=reprobuild-64|run-64|cargo-jobserver|synthetic [op
     --cli-off=PATH   the OFF arm's actions run this runquota CLI instead
                      of --cli: a launcher build against another (no
                      --switch; both arms take the baseline measurements)
+    --action-turns=N each action's loop count, both arms (default 150000,
+                     about 0.3 s: under the profile's first interval, so a
+                     measurement taken at that cadence needs more)
+    --io-class=CLASS every action declares this I/O class, both arms, with
+                     64 IO slots (io-heavy makes io-pressure read)
 
   synthetic:
     --burn-iterations=N --inject-percent=0
@@ -2081,7 +2111,7 @@ exit: 0 pass, 1 fail, 2 usage, 3 inconclusive, 4 case unavailable,
 proc parseGateArgs*(args: openArray[string]): GateConfig =
   result = GateConfig(policy: defaultGatePolicy(), maxSeconds: 90 * 60,
     measure: "all", burnIterations: 200_000_000, disturbanceEvery: 25,
-    cpuMilli: 4000, memoryBytes: 8'u64 shl 30)
+    cpuMilli: 4000, memoryBytes: 8'u64 shl 30, actionTurns: run64LoopTurns)
   for arg in args:
     let eq = arg.find('=')
     let key = if eq < 0: arg else: arg[0 ..< eq]
@@ -2091,6 +2121,8 @@ proc parseGateArgs*(args: openArray[string]): GateConfig =
     of "--measure": result.measure = value
     of "--switch": result.switch = value
     of "--cli": result.cliBin = value
+    of "--action-turns": result.actionTurns = parseInt(value)
+    of "--io-class": result.actionIoClass = value
     of "--cli-off": result.cliOffBin = value
     of "--baseline":
       for name in value.split(','):
