@@ -5711,7 +5711,8 @@ proc cpuGateInForce(daemon: var RunQuotaDaemon; now: int64;
   daemon.refreshCpuPressure(now)
   daemon.gateClosedNow()
 
-proc gateTimerDue(daemon: var RunQuotaDaemon; id: uint64; now: int64): bool =
+proc gateTimerDue(daemon: var RunQuotaDaemon; id: uint64; now: int64;
+                  closedAtMillis: int64): bool =
   ## NO STARVATION: whether a request the gate holds has waited long enough
   ## to go past it. Each held request records when the gate first held it
   ## (`gateHeldSinceMillis`, per request, so reordering by fairness does
@@ -5730,8 +5731,17 @@ proc gateTimerDue(daemon: var RunQuotaDaemon; id: uint64; now: int64): bool =
   ## before the gate last closed waited through an opening (it then waited
   ## on the ledger, not on pressure), so its time starts again rather than
   ## letting it past the moment the gate closes anew.
+  ##
+  ## ONE TIMER FOR EVERY GATE THAT HOLDS DECLARED GRANTS. ``closedAtMillis``
+  ## is the EARLIEST closure among the gates holding the request now: its
+  ## wait restarts only when every one of them closed after it began, so a
+  ## second gate closing while the first held it all along does not restart
+  ## it (a gate that flaps each `pressure-max-hold` would otherwise starve
+  ## it). With the CPU gate alone that is the CPU gate's own closure. The
+  ## host-wide interval is shared too: gates neither each let one request
+  ## through per interval nor starve one between them.
   let since = daemon.leases[id].gateHeldSinceMillis
-  if since == 0'i64 or since < daemon.cpuPressure.closedAtMillis:
+  if since == 0'i64 or since < closedAtMillis:
     daemon.leases[id].gateHeldSinceMillis = max(now, 1'i64)
     return false
   let hold = daemon.config.pressureMaxHoldMillis
@@ -5933,7 +5943,8 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
     # one its timer lets through goes on to the memory check.
     var onGateTimer = false
     if fitsLedger and daemon.cpuGateInForce(now, charged):
-      if not daemon.gateTimerDue(candidate.id, now):
+      if not daemon.gateTimerDue(candidate.id, now,
+          daemon.cpuPressure.closedAtMillis):
         # HELD BY CPU PRESSURE, not by capacity: the processors are busy
         # with work the ledger does not see. It does not hold capacity for
         # itself (no `headWaiter`: narrowing a lease would not help), and
