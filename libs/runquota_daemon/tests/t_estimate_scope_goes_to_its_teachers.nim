@@ -16,15 +16,25 @@
 ##   Mutations: granting the scope to a caller with an open session of that
 ##   name (the rule before owners were recorded), or to anyone who taught
 ##   some row under the scope, names it to B.
-## * WITHHELD ROWS COME LAST. A withheld row is listed after every row the
-##   viewer may name, whatever its key: in key order its place would bound
-##   the hidden name. Mutation: listing in key order puts A's
-##   `session:alice-private` row before B's `session:bob-own`.
+## * WITHHELD ROWS COME LAST, AND IN THE ORDER OF WHAT THEY SHOW. A
+##   withheld row is listed after every row the viewer may name, and the
+##   withheld rows are ordered by their own text (command id first), never
+##   by key: in key order a withheld row's place would bound the hidden
+##   name. Mutations: listing in key order puts A's `session:alice-private`
+##   row before B's `session:bob-own`; not sorting the withheld rows lists
+##   A's `session:aaa` row (`zzz-cmd`) before `cmd-a`.
+## * A CPU ESTIMATE'S KEY FOLLOWS ITS OWN TEACHERS. A CPU estimate A taught
+##   comes back to B with `key` null and `scope_withheld`, and to A and the
+##   administrator with its key. Mutation: granting the CPU key to anyone
+##   with an owner id (or to anyone who taught a memory row of that scope)
+##   names it to B.
 ##
-##   What this cannot hide is the shared figure itself: a row's figures are
-##   the host's by design, so B, teaching the SAME command under a guessed
-##   name, joins A's row and sees its sample count. That needs the name and
-##   the command id both, and is the estimate path the spec makes host-wide.
+##   NOT HIDDEN, by the host-wide design of the estimate path: a withheld
+##   row shows its command id, and a row's figures are shared by everyone
+##   who runs that command under that session name. So B, guessing a name,
+##   can confirm it by finishing (or merely being granted) that command in
+##   a session of that name: the shared row's figures or its sample count
+##   show whether A's row existed.
 ## * THE TEACHERS SEE IT. A sees its scope, B sees its own, an administrator
 ##   sees both. Mutation: an `estimatesJson` that withholds every scope from
 ##   a non-administrator fails A's and B's own.
@@ -38,7 +48,7 @@
 ## No mocks: the daemon's own learn path (`updateEstimateFromFinish`) and its
 ## real SQLite estimate store, closed and reopened.
 
-import std/[json, options, os, tables, unittest]
+import std/[json, options, os, strutils, tables, unittest]
 
 import runquota_core
 import runquota_core/sqlite_inproc
@@ -125,13 +135,23 @@ suite "a learned estimate's scope goes to the owners who taught it":
     daemon.teach(2, "cmd-b", bob)
     daemon.openSession(4, "legacy", alice)
     daemon.teach(4, "cmd-legacy", alice)
+    # A row whose key sorts first and whose text sorts last.
+    daemon.openSession(5, "aaa", alice)
+    daemon.teach(5, "zzz-cmd", alice)
+    # A CPU estimate alice taught.
+    daemon.foldCpuEstimateFromFinish(LeaseRow(sessionId: sessionId(1),
+      commandStatsId: "cmd-cpu", peer: alice,
+      resources: resourceVector(milliCpu(1000), bytes(64'u64 * 1024 * 1024))),
+      LeaseFinishedMessage(sessionId: sessionId(1), totals: FinishTotals(
+        known: true, cpuUserMicros: 900_000'u64, durationMillis: 1_000'u64)))
+    check daemon.cpuEstimates.len == 1
     # The rows were learned: the checks below are not vacuous.
-    check daemon.estimates.len == 3
+    check daemon.estimates.len == 4
     # BOB GUESSES alice's session name, opens a session under it, and
     # teaches a row of its own there for another command.
     daemon.openSession(3, "alice-private", bob)
     daemon.teach(3, "cmd-guess", bob)
-    check daemon.estimates.len == 4
+    check daemon.estimates.len == 5
 
     var bobs = daemon.scopes(viewerFor(bob))
     check bobs["cmd-a"] == ""
@@ -139,13 +159,27 @@ suite "a learned estimate's scope goes to the owners who taught it":
     check bobs["cmd-guess"] == "session:alice-private"
     # Withheld rows last: every named row precedes every withheld one, though
     # `session:alice-private` sorts before `session:bob-own`.
+    let bobsAnswer = parseJson(daemon.estimatesJson(viewerFor(bob)))
     var seenWithheld = false
-    for row in parseJson(daemon.estimatesJson(viewerFor(bob)))["estimates"]:
+    var withheldCommands: seq[string] = @[]
+    for row in bobsAnswer["estimates"]:
       if row{"scope_withheld"}.getBool:
         seenWithheld = true
+        withheldCommands.add(row["command_stats_id"].getStr)
       else:
         check not seenWithheld
     check seenWithheld
+    check withheldCommands == @["cmd-a", "cmd-legacy", "zzz-cmd"]
+    # The CPU estimate alice taught: withheld from bob, named to alice.
+    let bobsCpu = bobsAnswer["cpu_estimates"]
+    check bobsCpu.len == 1
+    check bobsCpu[0]["key"].kind == JNull
+    check bobsCpu[0]{"scope_withheld"}.getBool
+    check bobsCpu[0]["command_stats_id"].getStr == "cmd-cpu"
+    check not ($bobsCpu).contains("alice-private")
+    let alicesCpu = parseJson(daemon.estimatesJson(viewerFor(alice)))[
+      "cpu_estimates"]
+    check alicesCpu[0]["key"].getStr == "session:alice-private\0cmd-cpu"
     var alices = daemon.scopes(viewerFor(alice))
     check alices["cmd-a"] == "session:alice-private"
     check alices["cmd-b"] == ""
@@ -161,7 +195,7 @@ suite "a learned estimate's scope goes to the owners who taught it":
       "'session:legacy';")
     check blanked.ok
     daemon.restart(root)
-    check daemon.estimates.len == 4
+    check daemon.estimates.len == 5
     bobs = daemon.scopes(viewerFor(bob))
     check bobs["cmd-a"] == ""
     check bobs["cmd-b"] == "session:bob-own"
