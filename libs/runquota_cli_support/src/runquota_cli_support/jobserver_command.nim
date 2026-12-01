@@ -44,7 +44,10 @@
 ## bridge removes `RUNQUOTA_PARENT_LEASE` from its command's environment (its
 ## whole width is already out as tokens), and a `runquota jobserver` started
 ## inside another bridge's tree joins that bridge's jobserver, as a recursive
-## make joins its parent's.
+## make joins its parent's. A `runquota run` or `runquota acquire` started
+## there takes its width from the bridge's tokens too, and reports itself
+## under the bridge's lease, which the bridge exports for that alone as
+## `RUNQUOTA_BRIDGE_LEASE` (`bridge_join`).
 ##
 ## A MOVING WIDTH. Against a daemon that negotiates widths, a host lease is
 ## one request for the range MIN..PREF, declared resizable: the daemon may
@@ -141,12 +144,11 @@ when defined(macosx):
   import runquota_host_macos
 import runquota_protocol
 import runquota_cli_support/run_command
+import runquota_cli_support/jobserver_env
+
+export jobserver_env
 
 const
-  JobserverFifoEnvVar* = "RUNQUOTA_JOBSERVER_FIFO"
-    ## Exported to the command: the bridge's FIFO. A nested
-    ## `runquota jobserver` that finds it, and finds `MAKEFLAGS` still naming
-    ## it, joins this jobserver instead of taking a lease of its own.
   JobserverTreeEnvVar* = "RUNQUOTA_JOBSERVER_TREE"
     ## Exported to the command: the FIFO paths of every bridge the command
     ## runs under, outermost first, ':'-separated. A nested bridge appends
@@ -262,22 +264,6 @@ proc bridgeMakeflags*(inherited: string; slots: int; fifoPath: string):
       kept.add word
   result = (if kept.len > 0: " " & kept.join(" ") else: "")
   result.add " -j" & $max(1, slots) & " --jobserver-auth=fifo:" & fifoPath
-
-proc fifoNamedByMakeflags*(makeflags: string): string =
-  ## The FIFO a `MAKEFLAGS` names (its last `--jobserver-auth=fifo:` word,
-  ## which is the one make itself honours), or "".
-  for word in makeflags.splitWhitespace():
-    const prefix = "--jobserver-auth=fifo:"
-    if word.startsWith(prefix):
-      result = word[prefix.len .. ^1]
-
-proc joinsInheritedBridge*(makeflags, bridgeFifo: string): bool =
-  ## Whether this process runs inside another bridge's jobserver: the
-  ## bridge's marker names a FIFO and the `MAKEFLAGS` the tools below it
-  ## pass on still names the same one. A marker alone is not enough -- a
-  ## tool in between may have started its own jobserver, and then that one
-  ## is what this process's implicit token belongs to.
-  bridgeFifo.len > 0 and fifoNamedByMakeflags(makeflags) == bridgeFifo
 
 proc bridgeMakeflagsWindows*(inherited: string; slots: int; semName: string):
     string =
@@ -1310,9 +1296,12 @@ proc acquireBridgeLease(session: var RunQuotaSession;
   let parent = parentLeaseFromEnvironment()
   if parent.isSome and client.supportsSubLeases():
     try:
+      # MIN clamped to the parent's grant when its supervisor said what
+      # that was; the daemon fits the grant into the range.
+      let minMilli = clampMinToParent(uint32(options.minWidth) * 1000'u32)
       lease = session.requestSubLeaseWaiting(parent.get(), label, statsKey,
-        milliCpu(uint32(options.minWidth) * 1000'u32),
-        milliCpu(uint32(preferred) * 1000'u32),
+        milliCpu(minMilli),
+        milliCpu(max(minMilli, uint32(preferred) * 1000'u32)),
         # Inside the parent's reservation unless the caller says otherwise.
         bytes(if options.memoryGiven: options.memoryBytes else: 0'u64),
         whileQueued = notice.hookFor("a sub-lease of lease " &
@@ -1487,8 +1476,7 @@ proc runJobserverVerb(args: seq[string];
       " from the command line: an explicit width overrides the jobserver")
 
   when defined(posix):
-    if joinsInheritedBridge(getEnv("MAKEFLAGS"),
-        getEnv(JobserverFifoEnvVar)):
+    if inheritedJobserver().fifo.len > 0:
       if options.verbose:
         say("runquota jobserver: joining the jobserver at " &
           getEnv(JobserverFifoEnvVar))
@@ -1556,7 +1544,11 @@ proc runJobserverVerb(args: seq[string];
       JobserverFifoEnvVar & "=" & fifo.path,
       JobserverTreeEnvVar & "=" & treeWith(getEnv(JobserverTreeEnvVar),
         fifo.path),
-      WidthEnvVar & "=" & $slots, StatsKeyEnvVar & "=" & statsKey]
+      WidthEnvVar & "=" & $slots, StatsKeyEnvVar & "=" & statsKey,
+      # The bridge's own lease, for a nested `runquota run` or `acquire`
+      # that joins it to report under; never `RUNQUOTA_PARENT_LEASE`
+      # (removed below), since the bridge's width is out as tokens.
+      BridgeLeaseEnvVar & "=" & $lease.id.value]
     if options.verbose:
       say("runquota jobserver: lease " & $lease.id.value &
         " width " & $slots & ", " & $fifo.served & " tokens at " & fifo.path &
@@ -1607,7 +1599,7 @@ proc runJobserverVerb(args: seq[string];
         createProcessGroup = leader)
       # The bridge's whole width is out as tokens: a sub-lease of its lease
       # would count the same slots twice (see the module header).
-      spec.unsetEnv = @[ParentLeaseEnvVar]
+      spec.unsetEnv = @[ParentLeaseEnvVar, ParentCpuMilliEnvVar]
       # Below admission: the tree runs in its session group's cgroup where
       # this host allows it; a bridge inside a parent lease's tree stays
       # where its parent put it (`runquota_exec.treePlacement`).
@@ -1833,7 +1825,11 @@ proc runJobserverVerb(args: seq[string];
     let makeflags = bridgeMakeflagsWindows(getEnv("MAKEFLAGS"), slots, sem.name)
     let env = @["MAKEFLAGS=" & makeflags, "CARGO_MAKEFLAGS=" & makeflags,
       JobserverSemaphoreEnvVar & "=" & sem.name,
-      WidthEnvVar & "=" & $slots, StatsKeyEnvVar & "=" & statsKey]
+      WidthEnvVar & "=" & $slots, StatsKeyEnvVar & "=" & statsKey,
+      # The bridge's own lease, for a nested `runquota run` or `acquire`
+      # that joins it to report under; never `RUNQUOTA_PARENT_LEASE`
+      # (removed below), since the bridge's width is out as tokens.
+      BridgeLeaseEnvVar & "=" & $lease.id.value]
     if options.verbose:
       say("runquota jobserver: lease " & $lease.id.value &
         " width " & $slots & ", " & $sem.served & " tokens via semaphore " &
@@ -1854,7 +1850,7 @@ proc runJobserverVerb(args: seq[string];
         createProcessGroup = false)
       # The bridge's whole width is out as tokens: a sub-lease of its lease
       # would count the same slots twice (see the module header).
-      spec.unsetEnv = @[ParentLeaseEnvVar]
+      spec.unsetEnv = @[ParentLeaseEnvVar, ParentCpuMilliEnvVar]
       # No cgroups on Windows: the root only says placement is off.
       let capMode = launcherMemoryCapMode(options.statsKey.len > 0,
         launcherCgroupRoot())

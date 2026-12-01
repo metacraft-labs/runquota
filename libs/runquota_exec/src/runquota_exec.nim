@@ -292,9 +292,98 @@ proc parentLeaseEnvEntry*(lease: RunQuotaLease): string =
   ## the host behind its own parent.
   ParentLeaseEnvVar & "=" & $lease.id.value
 
+proc parentCpuEnvEntry*(lease: RunQuotaLease): string =
+  ## `RUNQUOTA_PARENT_CPU_MILLI=<granted CPU>`, set wherever
+  ## `parentLeaseEnvEntry` is: a nested client clamps its minimum to it.
+  ParentCpuMilliEnvVar & "=" & $lease.resources.cpu.value
+
 proc memoryCapFromEnvironment*(): string =
   ## `RUNQUOTA_MEMORY_CAP` as this process inherited it, "" when unset.
   getEnv(MemoryCapEnvVar)
+
+proc runWithGrantedLease*(session: var RunQuotaSession;
+                          lease: var RunQuotaLease; commandStatsId: string;
+                          command: CommandSpec; releaseAfterFinish = true;
+                          exportParentLease = true;
+                          placeTree = true;
+                          cgroupRoot = currentCgroupRoot();
+                          jobPriorityOn = currentJobPriorityOn();
+                          qosOn = currentQosOn();
+                          memoryCapMode = mcmOff;
+                          memoryCapEnv = memoryCapFromEnvironment();
+                          memoryCapModeReason = ""):
+    LeaseExecutionResult =
+  ## `runWithLease` for a lease the caller already holds: a sub-lease of an
+  ## inherited parent, say, which is not asked for with a `ResourceRequest`.
+  ## The parameters are `runWithLease`'s; `commandStatsId` is the key the
+  ## lease was requested under, which the memory-cap report names.
+  result = LeaseExecutionResult(
+    state: esWaitingForLease
+  )
+  result.leaseId = lease.id.value
+  try:
+    # Resolved before the lease is marked starting, so a refused variable
+    # releases a lease that never started anything (the `finally` below).
+    let cap = resolveMemoryCap(lease.memoryCap, memoryCapMode, memoryCapEnv,
+      nested = parentLeaseFromEnvironment().isSome,
+      modeReason = memoryCapModeReason)
+    if cap.error.len > 0:
+      raise newException(ValueError, cap.error)
+    result.state = esStarting
+    lease.markStarting()
+    var spec = command
+    # A reclaimed grant runs at the lower weight, whatever the caller asked.
+    spec.niceIncrement = max(spec.niceIncrement, lease.reclaimedNice())
+    spec.applyMemoryCap(cap)
+    if placeTree:
+      spec.applyPlacement(session.treePlacement(lease, root = cgroupRoot,
+        jobPriorityOn = jobPriorityOn, qosOn = qosOn))
+    if exportParentLease:
+      spec.env.add(lease.parentLeaseEnvEntry())
+      spec.env.add(lease.parentCpuEnvEntry())
+    var child = launchProcess(spec)
+    result.memoryCapNote = cap.memoryCapNotEnforced(child.info)
+    result.backend = child.info.backend
+    result.cgroupPath = child.info.cgroupPath
+    result.cgroupProblem = child.info.cgroupProblem
+    result.state = esRunning
+    lease.markRunning(
+      childProcessId = child.info.processId,
+      processGroupId = child.info.processGroupId,
+      cleanupRegistered = true
+    )
+    let completion = child.waitForCompletion()
+    child.close()
+    let outcome = finishOutcome(completion)
+    let capBlock = completion.finishMemoryCap(cap)
+    lease.finish(
+      outcome = outcome,
+      peakMemoryBytes = completion.peakResidentMemoryBytes,
+      processCount = completion.processCount,
+      totals = completion.totals,
+      cpuProfile = completion.cpuProfile,
+      sizing = completion.finishSizing(),
+      memoryCap = capBlock
+    )
+    result.memoryCapReport = memoryCapReport(command.argv.join(" "),
+      commandStatsId, lease.memoryCap, capBlock,
+      killed = outcome.kind == lfCapExceeded)
+    result.process = completion
+    result.stdoutBytes = completion.stdoutBytes
+    result.stderrBytes = completion.stderrBytes
+    result.leaseFinishedSent = true
+    result.state = esFinished
+  except CatchableError:
+    if lease.active and lease.state == leaseClientStarting:
+      lease.finish(outcome = launchFailed())
+      result.leaseFinishedSent = true
+      result.state = esFinished
+    raise
+  finally:
+    if releaseAfterFinish and lease.active:
+      lease.release()
+      result.leaseReleased = true
+      result.state = esReleased
 
 proc runWithLease*(session: var RunQuotaSession; request: ResourceRequest;
                    command: CommandSpec; releaseAfterFinish = true;
@@ -327,77 +416,17 @@ proc runWithLease*(session: var RunQuotaSession; request: ResourceRequest;
   ## before anything is launched, and the lease is released.
   ## `memoryCapModeReason` says why the mode is what it is when the caller
   ## narrowed a default (`MemoryCapModeChoice.reason`).
-  result = LeaseExecutionResult(
-    state: esWaitingForLease
-  )
   var lease =
     if waitForQueued:
       session.requestLeaseWaiting(request)
     else:
       session.requestLease(request)
-  result.leaseId = lease.id.value
-  try:
-    # Resolved before the lease is marked starting, so a refused variable
-    # releases a lease that never started anything (the `finally` below).
-    let cap = resolveMemoryCap(lease.memoryCap, memoryCapMode, memoryCapEnv,
-      nested = parentLeaseFromEnvironment().isSome,
-      modeReason = memoryCapModeReason)
-    if cap.error.len > 0:
-      raise newException(ValueError, cap.error)
-    result.state = esStarting
-    lease.markStarting()
-    var spec = command
-    # A reclaimed grant runs at the lower weight, whatever the caller asked.
-    spec.niceIncrement = max(spec.niceIncrement, lease.reclaimedNice())
-    spec.applyMemoryCap(cap)
-    if placeTree:
-      spec.applyPlacement(session.treePlacement(lease, root = cgroupRoot,
-        jobPriorityOn = jobPriorityOn, qosOn = qosOn))
-    if exportParentLease:
-      spec.env.add(lease.parentLeaseEnvEntry())
-    var child = launchProcess(spec)
-    result.memoryCapNote = cap.memoryCapNotEnforced(child.info)
-    result.backend = child.info.backend
-    result.cgroupPath = child.info.cgroupPath
-    result.cgroupProblem = child.info.cgroupProblem
-    result.state = esRunning
-    lease.markRunning(
-      childProcessId = child.info.processId,
-      processGroupId = child.info.processGroupId,
-      cleanupRegistered = true
-    )
-    let completion = child.waitForCompletion()
-    child.close()
-    let outcome = finishOutcome(completion)
-    let capBlock = completion.finishMemoryCap(cap)
-    lease.finish(
-      outcome = outcome,
-      peakMemoryBytes = completion.peakResidentMemoryBytes,
-      processCount = completion.processCount,
-      totals = completion.totals,
-      cpuProfile = completion.cpuProfile,
-      sizing = completion.finishSizing(),
-      memoryCap = capBlock
-    )
-    result.memoryCapReport = memoryCapReport(command.argv.join(" "),
-      request.commandStatsId, lease.memoryCap, capBlock,
-      killed = outcome.kind == lfCapExceeded)
-    result.process = completion
-    result.stdoutBytes = completion.stdoutBytes
-    result.stderrBytes = completion.stderrBytes
-    result.leaseFinishedSent = true
-    result.state = esFinished
-  except CatchableError:
-    if lease.active and lease.state == leaseClientStarting:
-      lease.finish(outcome = launchFailed())
-      result.leaseFinishedSent = true
-      result.state = esFinished
-    raise
-  finally:
-    if releaseAfterFinish and lease.active:
-      lease.release()
-      result.leaseReleased = true
-      result.state = esReleased
+  session.runWithGrantedLease(lease, request.commandStatsId, command,
+    releaseAfterFinish = releaseAfterFinish,
+    exportParentLease = exportParentLease, placeTree = placeTree,
+    cgroupRoot = cgroupRoot, jobPriorityOn = jobPriorityOn, qosOn = qosOn,
+    memoryCapMode = memoryCapMode, memoryCapEnv = memoryCapEnv,
+    memoryCapModeReason = memoryCapModeReason)
 
 proc runWithLease*(session: var RunQuotaSession; request: ResourceRequest;
                    argv: openArray[string]; cwd = ""; env: openArray[string] = [];

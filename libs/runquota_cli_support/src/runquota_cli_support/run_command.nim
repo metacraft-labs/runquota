@@ -1,8 +1,8 @@
 ## `runquota run`: take a CPU lease, hand the grant to the command through an
 ## adapter, run it, release the lease.
 ##
-##   runquota run [--width MIN[:PREF]] [--stats-key KEY] [--adapter NAME]
-##                [--cap] [--verbose] -- COMMAND [ARG...]
+##   runquota run [--width MIN[:PREF]] [--mem SIZE] [--stats-key KEY]
+##                [--adapter NAME] [--cap] [--verbose] -- COMMAND [ARG...]
 ##
 ## This is the bridge for build tools that have no RunQuota client of
 ## their own: the tool keeps its own parallelism, and this wrapper makes
@@ -40,6 +40,18 @@
 ## is reported on stderr: refusing would make `--cap` unusable in a command
 ## line shared across operating systems, and the gap is in the capability
 ## record.
+##
+## NESTED. Started under a parent lease (`RUNQUOTA_PARENT_LEASE`, which a
+## supervising client exports to the tree it launches), the lease is a
+## SUB-LEASE of that parent, taken out of the parent's width and memory and
+## never from the host ledger: asking the host would wait behind the
+## parent whenever it holds the budget. It reserves no memory of its own
+## unless `--mem` is given, and a sub-lease the parent can never hold
+## (`denied`) exits 1 at once. A variable that names no live lease (refused
+## as an invalid argument) is said and falls through to what follows; a
+## daemon that predates sub-leases gets a host lease, as before. Started
+## inside a `runquota jobserver` bridge's tree, it takes its width as the
+## bridge's tokens instead and never asks the host (`bridge_join`).
 import std/[cpuinfo, options, os, strutils]
 when defined(posix):
   import std/posix
@@ -51,6 +63,8 @@ import runquota_process
 import runquota_protocol
 import runquota_cli_support/run_adapters
 import runquota_cli_support/launcher_enforcement
+import runquota_cli_support/bridge_join
+import runquota_core/byte_sizes
 import runquota_daemon/host_config
 import runquota_process/cgroup_placement
 import runquota_process/memory_cap_unit
@@ -78,6 +92,10 @@ type
     minWidth*: int
     preferredWidth*: int
       ## 0 until resolved: the default depends on the host.
+    memoryBytes*: uint64
+    memoryGiven*: bool
+      ## `--mem`: the lease's memory. Without it a host lease declares
+      ## `RunLeaseMemoryBytes` and a sub-lease none of its own.
     statsKey*: string
     project*: string
     entryPoint*: string
@@ -172,6 +190,14 @@ proc parseRunArgs*(args: seq[string]; options: var RunOptions;
           "(MIN <= PREF)"
         return false
       i += 2
+    of "--mem":
+      if i + 1 >= args.len or
+          not parseByteSize(args[i + 1], options.memoryBytes):
+        error = "--mem takes a size: bytes, or a whole number with a " &
+          "K, M, G or T (KiB ... TiB) suffix, above 0"
+        return false
+      options.memoryGiven = true
+      i += 2
     of "--project":
       if i + 1 >= args.len or args[i + 1].len == 0:
         error = "--project needs a value"
@@ -219,7 +245,7 @@ proc parseRunArgs*(args: seq[string]; options: var RunOptions;
     return true
   if options.command.len == 0:
     error = "missing command; usage: runquota run [--width MIN[:PREF]] " &
-      "[--stats-key KEY] [--adapter NAME] -- COMMAND [ARG...]"
+      "[--mem SIZE] [--stats-key KEY] [--adapter NAME] -- COMMAND [ARG...]"
     return false
   true
 
@@ -356,6 +382,41 @@ proc chooseAdapter(options: RunOptions): int =
   of "": detectAdapter(options.command)
   else: findAdapter(options.adapter)
 
+when defined(posix):
+  proc runInsideBridge(options: RunOptions; statsKey: string;
+                       adapterIndex: int; clientVersion: string;
+                       jobserver: InheritedJobserver): int =
+    ## `run` inside a jobserver bridge's tree: the width is the bridge's
+    ## tokens (`bridge_join`), handed to the command through the adapter
+    ## and `RUNQUOTA_RUN_WIDTH` exactly as a granted width would be.
+    if options.cap:
+      # The tree is the bridge's; a leaf of its own would move it out.
+      stderr.writeLine("runquota run: --cap not enforced: the command " &
+        "runs inside a jobserver bridge's tree, at the width of the " &
+        "bridge's tokens it took")
+    let adapters = registry()
+    let preferred = preferredWidthFor(options, statsKey)
+    let commandFor = proc (width: int): CommandSpec =
+      var command = options.command
+      var env = @[WidthEnvVar & "=" & $width, StatsKeyEnvVar & "=" & statsKey]
+      if adapterIndex >= 0:
+        let outcome = applyAdapter(adapters[adapterIndex], options.command,
+          width)
+        command = outcome.argv
+        env.add outcome.env
+        if options.verbose:
+          for note in outcome.notes:
+            stderr.writeLine("runquota run: " & adapters[adapterIndex].name &
+              ": " & note)
+      if options.verbose:
+        stderr.writeLine("runquota run: width " & $width & ": " &
+          command.join(" "))
+      commandSpec(command, env = env, stdio = inheritStdio,
+        createProcessGroup = false)
+    runInsideBridge(jobserver, "runquota run", clientVersion,
+      "run " & baseName(options.command[0]), statsKey, options.minWidth,
+      preferred, options.verbose, commandFor).code
+
 proc runRun*(args: seq[string];
              describeFailure: proc(message: string; last: Diagnostic): string;
              clientVersion: string): int =
@@ -378,6 +439,17 @@ proc runRun*(args: seq[string];
     else: deriveStatsKey(options.command, getCurrentDir())
   let adapterIndex = chooseAdapter(options)
   let adapters = registry()
+
+  # THE NEAREST SUPERVISOR DECIDES WHERE THE WIDTH COMES FROM. A bridge
+  # removes `RUNQUOTA_PARENT_LEASE` from its command's environment, so a
+  # parent lease seen here was exported below any bridge this process runs
+  # in, and is the nearer of the two.
+  let parent = parentLeaseFromEnvironment()
+  when defined(posix):
+    let jobserver = inheritedJobserver()
+    if parent.isNone and jobserver.fifo.len > 0:
+      return runInsideBridge(options, statsKey, adapterIndex, clientVersion,
+        jobserver)
 
   var client: RunQuotaClient
   var failure: ConnectFailure
@@ -409,16 +481,63 @@ proc runRun*(args: seq[string];
   try:
     pressure.noteRequested()
     let preferred = preferredWidthFor(options, statsKey)
+    let label = "run " & baseName(options.command[0])
+    if parent.isSome and client.supportsSubLeases():
+      # A SUB-LEASE OF THE PARENT, never a host lease: the parent holds the
+      # width this tree may use, and the host may have nothing else left.
+      # No memory of its own unless `--mem` says otherwise.
+      try:
+        # MIN clamped to the parent's grant when its supervisor said what
+        # that was; otherwise as asked, and a minimum wider than the parent
+        # is denied.
+        let minMilli = clampMinToParent(uint32(options.minWidth) * 1000'u32)
+        lease = session.requestSubLeaseWaiting(parent.get(), label, statsKey,
+          milliCpu(minMilli),
+          milliCpu(max(minMilli, uint32(preferred) * 1000'u32)),
+          bytes(if options.memoryGiven: options.memoryBytes else: 0'u64))
+        granted = true
+        if options.verbose:
+          stderr.writeLine("runquota run: sub-lease " & $lease.id.value &
+            " of parent lease " & $parent.get().value)
+      except RunQuotaClientError as refusal:
+        if client.lastDiagnostic.code != diagInvalidArgument:
+          # `denied`: the parent can never hold it. Final, at once: a host
+          # lease would not make it fit, and waiting would not either.
+          stderr.writeLine("runquota run: no sub-lease of parent lease " &
+            $parent.get().value & ": " &
+            describeFailure(refusal.msg, client.lastDiagnostic))
+          return 1
+        # THE PARENT IS UNUSABLE -- stale, ended, or another user's. There
+        # is nothing to wait behind; a leftover variable must not make the
+        # command unrunnable.
+        stderr.writeLine("runquota run: " & ParentLeaseEnvVar & "=" &
+          $parent.get().value & " cannot be used (" & refusal.msg & ")" &
+          (when defined(posix):
+            (if jobserver.fifo.len > 0: "; joining the jobserver bridge"
+             else: "; taking a host lease")
+           else: "; taking a host lease"))
+        when defined(posix):
+          if jobserver.fifo.len > 0:
+            session.closeSession()
+            client.close()
+            return runInsideBridge(options, statsKey, adapterIndex,
+              clientVersion, jobserver)
+    elif parent.isSome:
+      stderr.writeLine("runquota run: the daemon predates sub-leases; " &
+        "taking a host lease although " & ParentLeaseEnvVar & " is set")
     # A daemon that negotiates widths is asked once, for the range: it
     # grants the widest width that is free. An older one grants a single
     # value whole or refuses it, so the range is walked down a ladder.
     let ladder =
-      if client.supportsNegotiatedWidths(): @[preferred]
+      if granted: @[]
+      elif client.supportsNegotiatedWidths(): @[preferred]
       else: widthLadder(preferred, options.minWidth)
     var lastError = ""
     for width in ladder:
-      var request = resourceRequest("run " & baseName(options.command[0]),
-        milliCpu(uint32(width) * 1000'u32), bytes(RunLeaseMemoryBytes))
+      var request = resourceRequest(label,
+        milliCpu(uint32(width) * 1000'u32),
+        bytes(if options.memoryGiven: options.memoryBytes
+              else: RunLeaseMemoryBytes))
       if client.supportsNegotiatedWidths():
         # Not resizable: the width reaches the command once, as a flag.
         request = request.withWidthRange(
@@ -447,7 +566,7 @@ proc runRun*(args: seq[string];
   let slots = grantedSlots(lease)
   var command = options.command
   var env = @[WidthEnvVar & "=" & $slots, StatsKeyEnvVar & "=" & statsKey,
-    lease.parentLeaseEnvEntry()]
+    lease.parentLeaseEnvEntry(), lease.parentCpuEnvEntry()]
   if adapterIndex >= 0:
     let outcome = applyAdapter(adapters[adapterIndex], options.command, slots)
     command = outcome.argv

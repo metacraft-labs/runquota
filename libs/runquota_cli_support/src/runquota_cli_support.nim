@@ -16,6 +16,7 @@ import runquota_cli_support/config
 import runquota_cli_support/nix_hook
 import runquota_cli_support/run_command
 import runquota_cli_support/jobserver_command
+import runquota_cli_support/bridge_join
 import runquota_cli_support/sizing_command
 import runquota_cli_support/vm_command
 import runquota_cli_support/expect_growth_command
@@ -1022,9 +1023,33 @@ proc runPressure(programName: string; args: seq[string]): int =
     return 1
   0
 
+proc printAcquireExecution(execution: LeaseExecutionResult): int =
+  ## What `acquire -- CMD` says once its command has run under a lease: the
+  ## command's captured output, then its status.
+  if execution.memoryCapNote.len > 0:
+    stderr.writeLine("runquota acquire: " & execution.memoryCapNote)
+  stdout.write(execution.process.stdout)
+  stderr.write(execution.process.stderr)
+  printMemoryCapReport(execution.memoryCapReport)
+  if execution.process.exited:
+    return execution.process.exitCode
+  if execution.process.signaled:
+    return 128 + execution.process.signal
+  1
+
 proc runDebugAcquire(args: seq[string]): int =
+  ## `runquota acquire`. Started under a parent lease
+  ## (`RUNQUOTA_PARENT_LEASE`) it takes a SUB-LEASE of that parent rather
+  ## than a host lease: `--cpu` as asked, no memory of its own unless
+  ## `--mem` is given, and a denial exits 1 at once. Started inside a
+  ## `runquota jobserver` bridge's tree it takes `--cpu` (in whole slots) as
+  ## the bridge's free tokens instead and never asks the host
+  ## (`bridge_join`); `--mem` is ignored there, the bridge's lease holding
+  ## the memory. A `--benchmark` request and the form without a command
+  ## keep asking the host in both places.
   var cpu = 1000'u32
   var memory = 128'u64 * 1024'u64 * 1024'u64
+  var memoryGiven = false
   var label = "debug"
   var machineId = ""
   var statsKey = ""
@@ -1042,6 +1067,7 @@ proc runDebugAcquire(args: seq[string]): int =
     of "--mem":
       if i + 1 >= args.len: return 2
       memory = parseMemory(args[i + 1])
+      memoryGiven = true
       i += 2
     of "--label":
       if i + 1 >= args.len: return 2
@@ -1082,6 +1108,30 @@ proc runDebugAcquire(args: seq[string]): int =
     if capRefusal.len > 0:
       stderr.writeLine("runquota acquire: " & capRefusal)
       return 2
+  # THE NEAREST SUPERVISOR DECIDES WHERE THE WIDTH COMES FROM: a bridge
+  # removes `RUNQUOTA_PARENT_LEASE` from its command's environment, so a
+  # parent lease seen here is nearer than any bridge (as in `runquota run`).
+  let parent = parentLeaseFromEnvironment()
+  let joinsBridge = command.len > 0 and not benchmark and parent.isNone
+  when defined(posix):
+    let jobserver = inheritedJobserver()
+    proc acquireInsideBridge(): int =
+      if memoryGiven:
+        stderr.writeLine("runquota acquire: --mem ignored inside a " &
+          "jobserver bridge: the bridge's lease holds the memory")
+      let slots = max(1, (int(cpu) + 999) div 1000)
+      let run = runInsideBridge(jobserver, "runquota acquire", versionString(),
+        label, statsKey, slots, slots, false,
+        # In this process's group, as `runquota run` keeps its command: the
+        # terminal's interrupt then reaches the command itself.
+        proc (width: int): CommandSpec =
+          commandSpec(command, createProcessGroup = false))
+      if run.ran:
+        stdout.write(run.completion.stdout)
+        stderr.write(run.completion.stderr)
+      run.code
+    if joinsBridge and jobserver.fifo.len > 0:
+      return acquireInsideBridge()
   # NO DAEMON IS NOT AN ERROR (OS-4, §"Standalone mode"). The CodeTracer
   # test runner explicitly MAY run without RunQuota and Reprobuild has
   # direct-mode invocations, so refusing here would fail work that has
@@ -1146,6 +1196,59 @@ proc runDebugAcquire(args: seq[string]): int =
   # error reaches the dispatcher the `defer` above has closed the client and
   # the diagnostic's detail is gone with it.
   try:
+    if parent.isSome and not benchmark and client.supportsSubLeases():
+      # A SUB-LEASE OF THE PARENT, never a host lease: the parent holds the
+      # width this tree may use, and the host may have nothing else left.
+      var lease: RunQuotaLease
+      var granted = false
+      try:
+        # MIN clamped to the parent's grant when its supervisor said what
+        # that was; the daemon fits the grant into MIN..`--cpu`.
+        lease = session.requestSubLeaseWaiting(parent.get(), label, statsKey,
+          milliCpu(clampMinToParent(cpu)), milliCpu(cpu),
+          bytes(if memoryGiven: memory else: 0'u64))
+        granted = true
+      except RunQuotaClientError as refusal:
+        if client.lastDiagnostic.code != diagInvalidArgument:
+          # `denied`: the parent can never hold it. Final, at once.
+          raise
+        # THE PARENT IS UNUSABLE -- stale, ended, or another user's: there
+        # is nothing to wait behind, and a leftover variable must not make
+        # the command unrunnable.
+        when defined(posix):
+          let toBridge = command.len > 0 and jobserver.fifo.len > 0
+        else:
+          let toBridge = false
+        stderr.writeLine("runquota acquire: " & ParentLeaseEnvVar & "=" &
+          $parent.get().value & " cannot be used (" & refusal.msg & ")" &
+          (if toBridge: "; joining the jobserver bridge"
+           else: "; taking a host lease"))
+        when defined(posix):
+          if toBridge:
+            session.closeSession()
+            client.close()
+            return acquireInsideBridge()
+      if granted:
+        if command.len > 0:
+          let cgroupRoot = launcherCgroupRoot()
+          let capMode = launcherMemoryCapMode(statsKey.len > 0, cgroupRoot)
+          let execution = session.runWithGrantedLease(lease, statsKey,
+            commandSpec(command), cgroupRoot = cgroupRoot,
+            jobPriorityOn = launcherJobPriorityOn(),
+            qosOn = launcherQosOn(),
+            memoryCapMode = capMode.mode,
+            memoryCapModeReason = capMode.reason)
+          result = printAcquireExecution(execution)
+          session.closeSession()
+          return result
+        echo "lease " & $lease.id & " granted"
+        lease.release()
+        session.closeSession()
+        echo "lease " & $lease.id & " released"
+        return 0
+    elif parent.isSome and not benchmark:
+      stderr.writeLine("runquota acquire: the daemon predates sub-leases; " &
+        "taking a host lease although " & ParentLeaseEnvVar & " is set")
     if command.len > 0:
       # A REQUEST THAT DOES NOT FIT RIGHT NOW WAITS. A queue is not a
       # refusal (reprobuild-pm spec/RunQuota-Protocol-And-Client-Libraries.md
@@ -1165,17 +1268,9 @@ proc runDebugAcquire(args: seq[string]): int =
           qosOn = launcherQosOn(),
           memoryCapMode = capMode.mode,
           memoryCapModeReason = capMode.reason)
-      if execution.memoryCapNote.len > 0:
-        stderr.writeLine("runquota acquire: " & execution.memoryCapNote)
-      stdout.write(execution.process.stdout)
-      stderr.write(execution.process.stderr)
-      printMemoryCapReport(execution.memoryCapReport)
+      result = printAcquireExecution(execution)
       session.closeSession()
-      if execution.process.exited:
-        return execution.process.exitCode
-      if execution.process.signaled:
-        return 128 + execution.process.signal
-      return 1
+      return result
     # The no-command form waits for a queued grant too, for the same reason.
     var lease = session.requestLeaseWaiting(request)
     echo "lease " & $lease.id & " granted"

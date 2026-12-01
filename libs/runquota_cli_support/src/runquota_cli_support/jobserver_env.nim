@@ -1,0 +1,66 @@
+## How a process finds the `runquota jobserver` bridge it runs under.
+##
+## A bridge gives its command `MAKEFLAGS` and `CARGO_MAKEFLAGS` naming its
+## FIFO (`--jobserver-auth=fifo:PATH`, GNU make 4.4's spelling:
+## https://www.gnu.org/software/make/manual/html_node/POSIX-Jobserver.html)
+## and `RUNQUOTA_JOBSERVER_FIFO=PATH`. A process runs inside that bridge's
+## jobserver when the marker and the flags still name the same FIFO: a
+## nested `runquota jobserver` then joins it, and a nested `runquota run`
+## or `runquota acquire` takes its width from it as tokens. Both find it
+## here, the same way.
+##
+## Kept apart from `jobserver_command` so that `run_command`, which that
+## module imports, can use it too.
+import std/[os, strutils]
+
+const
+  JobserverFifoEnvVar* = "RUNQUOTA_JOBSERVER_FIFO"
+    ## Exported to the command: the bridge's FIFO. A nested
+    ## `runquota jobserver` that finds it, and finds `MAKEFLAGS` still naming
+    ## it, joins this jobserver instead of taking a lease of its own.
+  JobserverFlagsVars* = ["MAKEFLAGS", "CARGO_MAKEFLAGS"]
+    ## Where a bridge's jobserver is named, in the order they are read.
+    ## Make reads the first; cargo and the tools it starts read the second,
+    ## and a tool between the bridge and this process may have passed on
+    ## only one of them.
+
+proc fifoNamedByMakeflags*(makeflags: string): string =
+  ## The FIFO a `MAKEFLAGS` names (its last `--jobserver-auth=fifo:` word,
+  ## which is the one make itself honours), or "".
+  for word in makeflags.splitWhitespace():
+    const prefix = "--jobserver-auth=fifo:"
+    if word.startsWith(prefix):
+      result = word[prefix.len .. ^1]
+
+proc joinsInheritedBridge*(makeflags, bridgeFifo: string): bool =
+  ## Whether this process runs inside another bridge's jobserver: the
+  ## bridge's marker names a FIFO and the `MAKEFLAGS` the tools below it
+  ## pass on still names the same one. A marker alone is not enough -- a
+  ## tool in between may have started its own jobserver, and then that one
+  ## is what this process's implicit token belongs to.
+  bridgeFifo.len > 0 and fifoNamedByMakeflags(makeflags) == bridgeFifo
+
+proc jobCountOfMakeflags*(makeflags: string): int =
+  ## The job count a `MAKEFLAGS` names (its last `-jN` word), or 0 when it
+  ## names none. For a bridge's flags it is the width the bridge was
+  ## granted when it started its command.
+  for word in makeflags.splitWhitespace():
+    if word.len > 2 and word.startsWith("-j") and
+        word[2 .. ^1].allCharsInSet({'0' .. '9'}) and word.len <= 8:
+      result = parseInt(word[2 .. ^1])
+
+type
+  InheritedJobserver* = object
+    ## The bridge's jobserver this process runs inside, or none (`fifo` "").
+    fifo*: string
+    jobs*: int ## the bridge's `-jN`: its width at its command's start; 0 unknown
+
+proc inheritedJobserver*(): InheritedJobserver =
+  ## The bridge's jobserver named by this process's environment, read from
+  ## `MAKEFLAGS`, else `CARGO_MAKEFLAGS` (`JobserverFlagsVars`), each held
+  ## against `RUNQUOTA_JOBSERVER_FIFO` (`joinsInheritedBridge`).
+  let marker = getEnv(JobserverFifoEnvVar)
+  for name in JobserverFlagsVars:
+    let flags = getEnv(name)
+    if joinsInheritedBridge(flags, marker):
+      return InheritedJobserver(fifo: marker, jobs: jobCountOfMakeflags(flags))

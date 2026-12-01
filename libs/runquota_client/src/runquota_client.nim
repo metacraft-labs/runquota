@@ -1290,12 +1290,29 @@ const ParentLeaseEnvVar* = "RUNQUOTA_PARENT_LEASE"
   ## sub-lease of that lease instead of a host lease, rather than queueing
   ## on the host behind its own parent.
 
-proc parentLeaseFromEnvironment*(): Option[LeaseId] =
-  ## The parent lease named by `RUNQUOTA_PARENT_LEASE`, or none. A value that
-  ## is not a positive decimal lease id is treated as absent: the variable is
-  ## a scheduling hint inherited through arbitrary process trees, and a
-  ## malformed one must not make every client below it fail.
-  let text = getEnv(ParentLeaseEnvVar).strip()
+const ParentCpuMilliEnvVar* = "RUNQUOTA_PARENT_CPU_MILLI"
+  ## Set beside `RUNQUOTA_PARENT_LEASE`, by the same supervising client, to
+  ## the CPU (milli-CPU) that lease was granted. The parent's width is known
+  ## only to the parent and the daemon, and the daemon refuses a sub-lease
+  ## whose minimum exceeds it as one that can never be granted; a nested
+  ## client clamps its minimum to this value instead
+  ## (`clampMinToParent`). Without it the minimum is sent as asked.
+
+const BridgeLeaseEnvVar* = "RUNQUOTA_BRIDGE_LEASE"
+  ## Set by a `runquota jobserver` bridge for its command, to the id of the
+  ## bridge's own lease. Only a supervising client that joins the bridge
+  ## (takes its width as the bridge's jobserver tokens) reads it, to report
+  ## itself as a reporting-only sub-lease of that lease. It is deliberately
+  ## not `RUNQUOTA_PARENT_LEASE`: the bridge has already handed its whole
+  ## width out as tokens, so a sub-lease that took width from the bridge's
+  ## lease would count the same slots twice.
+
+proc leaseIdFromEnvironment(name: string): Option[LeaseId] =
+  ## The lease id a variable holds, or none. A value that is not a positive
+  ## decimal lease id is treated as absent: these variables are scheduling
+  ## hints inherited through arbitrary process trees, and a malformed one
+  ## must not make every client below it fail.
+  let text = getEnv(name).strip()
   if text.len == 0 or text.len > 20:
     return none(LeaseId)
   for ch in text:
@@ -1306,6 +1323,37 @@ proc parentLeaseFromEnvironment*(): Option[LeaseId] =
     if value == 0'u64: none(LeaseId) else: some(leaseId(uint64(value)))
   except ValueError:
     none(LeaseId)
+
+proc parentLeaseFromEnvironment*(): Option[LeaseId] =
+  ## The parent lease named by `RUNQUOTA_PARENT_LEASE`, or none (absent or
+  ## malformed).
+  leaseIdFromEnvironment(ParentLeaseEnvVar)
+
+proc parentCpuMilliFromEnvironment*(): Option[uint32] =
+  ## The parent's granted CPU named by `RUNQUOTA_PARENT_CPU_MILLI`, or none
+  ## (absent, malformed or zero): a hint, so a bad value is ignored, never
+  ## fatal.
+  let text = getEnv(ParentCpuMilliEnvVar).strip()
+  if text.len == 0 or text.len > 10 or not text.allCharsInSet({'0' .. '9'}):
+    return none(uint32)
+  try:
+    let value = parseBiggestUInt(text)
+    if value == 0'u64 or value > uint64(high(uint32)): none(uint32)
+    else: some(uint32(value))
+  except ValueError:
+    none(uint32)
+
+proc clampMinToParent*(minMilli: uint32): uint32 =
+  ## A sub-lease's minimum, clamped to the parent's granted CPU when the
+  ## supervisor that set `RUNQUOTA_PARENT_LEASE` also said what that was
+  ## (`RUNQUOTA_PARENT_CPU_MILLI`); unchanged otherwise.
+  let parentCpu = parentCpuMilliFromEnvironment()
+  if parentCpu.isSome: min(minMilli, parentCpu.get()) else: minMilli
+
+proc bridgeLeaseFromEnvironment*(): Option[LeaseId] =
+  ## The bridge lease named by `RUNQUOTA_BRIDGE_LEASE`, or none (absent or
+  ## malformed).
+  leaseIdFromEnvironment(BridgeLeaseEnvVar)
 
 proc supportsSubLeases*(client: RunQuotaClient): bool =
   ## Whether the daemon understands `RequestSubLease`. Below
@@ -1386,6 +1434,40 @@ proc requestSubLeaseWaiting*(session: var RunQuotaSession; parent: LeaseId;
     "timed out waiting for sub-lease grant")
   raise newException(RunQuotaClientError,
     session.client[].lastDiagnostic.message)
+
+const
+  ReportingSubLeaseCpuMilli* = 1'u32
+    ## What a reporting-only sub-lease asks for: what it uses of its parent,
+    ## which is nothing. One thousandth of a slot, the smallest range the
+    ## daemon accepts (`0 < minimum`). Its work runs on width that is
+    ## already accounted for elsewhere (a jobserver token, a parent's
+    ## implicit slot); the sub-lease exists only so the run is recorded.
+  ReportingSubLeaseMemoryBytes* = 4096'u64
+    ## The memory a reporting-only sub-lease asks for: one page, nominal.
+  ReportingSubLeaseWaitMillis* = 2000
+    ## How long a reporting-only sub-lease may queue before it is abandoned
+    ## and the work runs unreported. The work must never wait on its own
+    ## record.
+
+proc requestReportingSubLease*(session: var RunQuotaSession; parent: LeaseId;
+                               label, commandStatsId: string): RunQuotaLease =
+  ## A REPORTING-ONLY sub-lease of `parent`: one that reserves nothing
+  ## (`ReportingSubLeaseCpuMilli`, `ReportingSubLeaseMemoryBytes`) and exists
+  ## so that the work is started, finished with its totals and recorded
+  ## under `commandStatsId` like any lease. Being a sub-lease, it takes
+  ## nothing from the host ledger.
+  ##
+  ## Abandoned when not granted within `ReportingSubLeaseWaitMillis`. Raises
+  ## `RunQuotaClientError` on a refusal, a denial or that timeout; the caller
+  ## then runs its work unreported, never on a host lease. A request
+  ## abandoned while queued stays queued in the session (which then refuses
+  ## `CloseSession`); closing the CONNECTION withdraws it, so a caller that
+  ## gives up closes the client.
+  const pollMillis = 50
+  session.requestSubLeaseWaiting(parent, label, commandStatsId,
+    milliCpu(ReportingSubLeaseCpuMilli), milliCpu(ReportingSubLeaseCpuMilli),
+    bytes(ReportingSubLeaseMemoryBytes), pollMillis = pollMillis,
+    maxPolls = max(1, ReportingSubLeaseWaitMillis div pollMillis))
 
 # ---------------------------------------------------------------------------
 # Virtual machines (`VirtualMachinesMinor`)
