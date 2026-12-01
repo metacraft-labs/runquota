@@ -136,16 +136,6 @@ when defined(posix):
       check exclusive.queued
       var normal = session.requestLease(request(1000, ioNormal))
       check normal.active
-      # A request that cannot wait is refused with the gate's reason, and
-      # is never timed (it does not delay the waiters' timer).
-      var refused = false
-      try:
-        var nowait = session.requestLease(request(1000, ioHeavy))
-        nowait.release()
-      except RunQuotaClientError:
-        refused = true
-        check client.lastDiagnostic.message == "waiting on I/O pressure"
-      check refused
       check client.leaseRow(heavy.lease.id)["diagnostic"]["message"].getStr() ==
         "waiting on I/O pressure"
       let io = client.status()["io_pressure"]
@@ -163,6 +153,17 @@ when defined(posix):
       check not client.leaseRow(heavy.lease.id)["io_class_learned"].getBool()
       check client.leaseRow(exclusive.lease.id)["io_class"].getStr() ==
         "exclusive-io"
+      # After the status checks (its own pass would count it as held too):
+      # a request that cannot wait is refused with the gate's reason, and
+      # is never timed (it does not delay the waiters' timer).
+      var refused = false
+      try:
+        var nowait = session.requestLease(request(1000, ioHeavy))
+        nowait.release()
+      except RunQuotaClientError:
+        refused = true
+        check client.lastDiagnostic.message == "waiting on I/O pressure"
+      check refused
 
       # 2: one is let through after the hold, and the other not within half
       # a hold of it: one timer grant per interval host-wide.
