@@ -106,6 +106,8 @@ when defined(posix):
       defer: removeDir(root)
       let socket = root / "ep" / "d.sock"
       createDir(root / "ep")
+      # A private endpoint directory: the client refuses any other mode.
+      check chmod((root / "ep").cstring, Mode(0o700)) == 0
       let db = root / "observations.sqlite3"
       let daemon = startDaemon(root, socket)
       try:
@@ -128,6 +130,8 @@ when defined(posix):
       defer: removeDir(root)
       let socket = root / "ep" / "d.sock"
       createDir(root / "ep")
+      # A private endpoint directory: the client refuses any other mode.
+      check chmod((root / "ep").cstring, Mode(0o700)) == 0
       let db = root / "observations.sqlite3"
       var daemon = startDaemon(root, socket)
       try:
