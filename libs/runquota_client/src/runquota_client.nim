@@ -130,6 +130,35 @@ proc acceptingReclaimed*(request: ResourceRequest): ResourceRequest =
       preferredMilli: request.resources.cpu.value)
   result.width.acceptsReclaimed = true
 
+proc ensureWidthBlock(request: var ResourceRequest) =
+  ## A request for one CPU value gets a block with both ends equal, so a
+  ## flag can travel (as ``acceptingReclaimed`` does).
+  if not request.width.present:
+    request.width = WidthRange(present: true,
+      minMilli: request.resources.cpu.value,
+      preferredMilli: request.resources.cpu.value)
+
+proc withIoClass*(request: ResourceRequest; io: IoClass): ResourceRequest =
+  ## DECLARES the request's I/O class (`--io-class`): `io-heavy` and
+  ## `exclusive-io` are charged IO slots as they always were, and the
+  ## daemon applies no learned class over it, a declared `normal` included.
+  ## A daemon below `IoMinor` reads only the class, as before.
+  result = request
+  result.resources.ioClass = io
+  result.ensureWidthBlock()
+  result.width.ioChoice = icDeclared
+
+proc withLearnedIoClass*(request: ResourceRequest;
+                         learned: IoClass): ResourceRequest =
+  ## Sends the class this client LEARNED for the command (from RunQuota's
+  ## figures): judged by the I/O pressure gate only, never charged an IO
+  ## slot. ``learned`` is `normal` or `io-heavy`; exclusivity is only ever
+  ## declared, so `exclusive-io` is sent as `io-heavy`.
+  result = request
+  result.ensureWidthBlock()
+  result.width.ioChoice = icLearned
+  result.width.learnedIoClass = (if learned == ioNormal: ioNormal else: ioHeavy)
+
 proc benchmarkRequest*(request: ResourceRequest): ResourceRequest =
   result = request
   result.purpose = leasePurposeBenchmark
@@ -1792,6 +1821,11 @@ proc supportsFinishTotals*(client: RunQuotaClient): bool =
   ## `HelloOk` reported protocol minor `FinishTotalsMinor` or later.
   client.capabilities.protocolMinor >= FinishTotalsMinor
 
+proc supportsIo*(client: RunQuotaClient): bool =
+  ## Whether the daemon reads a finish's I/O series and wait, and answers
+  ## with learned I/O classes (`IoMinor`).
+  client.capabilities.protocolMinor >= IoMinor
+
 proc supportsMemoryCap*(client: RunQuotaClient): bool =
   ## Whether the daemon computes memory caps and reads what a launcher
   ## reports of one (the `lfCapExceeded` finish, the finish's memory-cap
@@ -1870,8 +1904,12 @@ proc finish*(lease: var RunQuotaLease; outcome = succeeded();
     diagnostic: finishDiagnostic,
     totals: (if carriesTotals: totals else: FinishTotals(known: false)),
     cpuProfile: (if carriesTotals: cpuProfile else: noCpuProfile()),
-    sizing: (if lease.session[].client[].supportsSizing(): sizing
-             else: noFinishSizing()),
+    sizing: (if not lease.session[].client[].supportsSizing():
+               noFinishSizing()
+             elif not lease.session[].client[].supportsIo():
+               # An older daemon refuses the I/O section's presence bit.
+               (var older = sizing; older.ioProfile = noIoProfile(); older)
+             else: sizing),
     wantExpectedDuration: asks,
     memoryCap: (if capSupported: memoryCap
                 else: FinishMemoryCap(present: false))

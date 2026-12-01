@@ -33,6 +33,23 @@ export processTypes, enforcement, job_priority, qos_priority
 
 const libraryName* = "runquota_process"
 
+proc sampling(child: LaunchedProcess): bool =
+  ## Whether the launch reads its tree at the profile cadence: for a CPU
+  ## profile, the sizing memory profile, or the I/O series.
+  child.profiles or child.sizingData or child.ioSeries
+
+proc ioReadingOf(sample: HostProcessTreeTelemetrySample): IoReading =
+  ## A tree reading's I/O figures, as the profile sampler takes them.
+  IoReading(known: sample.ioKnown, bytes: sample.ioBytes,
+    waitKnown: sample.ioWaitKnown, waitMicros: sample.ioWaitMicros)
+
+proc finalIoReading(io: IoTotals): IoReading =
+  ## The tree's I/O total at the reap, which closes the I/O series' tail as
+  ## the `wait4` CPU total closes the profile's. On Linux it is the same
+  ## task I/O accounting the series reads; on macOS the root's own bytes,
+  ## below the series' sum, so the sampler's clamp leaves the tail as read.
+  IoReading(known: io.known, bytes: io.readBytes + io.writeBytes)
+
 when defined(posix):
   # THE DISPOSITIONS THIS PROCESS INHERITED, recorded before the Nim runtime
   # replaces them. The runtime installs a SIGINT handler while it starts
@@ -1455,15 +1472,18 @@ when defined(posix):
         majorPageFaults: child.rusageMajorFaults,
         durationMillis: uint64(max(0'i64,
           child.reapMonoMillis - child.launchMonoMillis)))
-      if child.profiles or child.sizingData:
+      if child.sampling:
         var sampler = child.profileSampler
         sampler.finish(child.reapMonoMillis - child.launchMonoMillis,
-          result.totals.totalCpuMicros)
+          result.totals.totalCpuMicros,
+          finalIo = child.ioTotals.finalIoReading())
         if child.profiles:
           result.cpuProfile = sampler.profile()
         result.memoryProfileMiB = sampler.memoryProfileMiB()
         if child.sizingData:
           result.memoryProfile = sampler.memoryProfile()
+        if child.ioSeries:
+          result.ioProfile = sampler.ioProfile()
     result.io = child.ioTotals
     if child.memoryCap.active:
       result.memoryCapBytes = child.memoryCap.capBytes
@@ -1579,11 +1599,30 @@ when defined(windows):
     (child.winStdoutClosed and child.winStderrClosed) or
       epochTime() - child.doneSeconds >= winLingeringPipeDrainSeconds
 
+  proc winSampleProfile(child: var LaunchedProcess) =
+    ## The I/O series' reading when it is due: one Job Object query, whose
+    ## CPU and I/O counts are the whole tree's so far.
+    if not child.ioSeries or child.winJobHandle == 0:
+      return
+    let sinceLaunch = getMonoTime().ticks div 1_000_000 -
+      child.launchMonoMillis
+    if not child.profileSampler.due(sinceLaunch):
+      return
+    var userMicros, kernelMicros = 0'u64
+    var processCount = 0'u32
+    var io: IoTotals
+    readJobAccounting(Handle(child.winJobHandle), userMicros, kernelMicros,
+      processCount, io)
+    if io.known:
+      child.profileSampler.observe(sinceLaunch, userMicros + kernelMicros,
+        io = ioReading(io.readBytes + io.writeBytes))
+
   proc winSampleTelemetry(child: var LaunchedProcess; force = false) =
     # Windows: sample the live process tree's RSS / process count via the
     # Windows host backend, throttled to ~10Hz like the POSIX path. Peak RSS
     # cannot be read after the tree exits, so callers must sample while it is
     # still alive.
+    child.winSampleProfile()
     if not child.treeSampling:
       return
     let now = epochTime()
@@ -1776,7 +1815,16 @@ when defined(windows):
   proc launchWindowsProcess(spec: CommandSpec): LaunchedProcess =
     if spec.argv.len == 0:
       raise newException(ValueError, "empty argv")
-    let treeSampling = measureTreeSampling in clientMeasurements()
+    let windowsMeasurements = clientMeasurements()
+    let treeSampling = measureTreeSampling in windowsMeasurements
+    # THE I/O SERIES FROM THE JOB OBJECT: its accounting is cumulative for
+    # the whole tree (exited members included), so one query per profile
+    # interval is the tree's reading. No CPU profile is taken here: the
+    # `profiles` measurement stays Linux and macOS.
+    let windowsIoSeries = measureIoSeries in windowsMeasurements
+    var windowsSampler = initCpuProfileSampler()
+    if windowsIoSeries:
+      windowsSampler.start(0'i64)
     let cwd = if spec.cwd.len > 0: spec.cwd else: getCurrentDir()
     let prepared = prepareWindowsArgv(spec.argv)
     let cmdLine = buildWindowsCommandLine(prepared.argv)
@@ -1933,6 +1981,9 @@ when defined(windows):
       lastTelemetrySampleSeconds: 0.0,
       procRoot: procRootFromEnvironment(),
       treeSampling: treeSampling,
+      ioSeries: windowsIoSeries,
+      profileSampler: windowsSampler,
+      launchMonoMillis: getMonoTime().ticks div 1_000_000,
       info: LaunchResult(
         processId: processId,
         processGroupId: processId,
@@ -2105,6 +2156,11 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
     # there). Inert
     # elsewhere.
     let sizingData = measureSizingData in measurements and
+      (defined(linux) or defined(macosx))
+    # THE I/O SERIES where the tree's I/O can be read at the profile
+    # cadence: Linux `/proc/<pid>/io`, macOS `proc_pid_rusage` (Windows
+    # reads it from the Job Object, `winLaunch`).
+    let ioSeries = measureIoSeries in measurements and
       (defined(linux) or defined(macosx))
 
     # Everything the child needs between fork and exec is composed here, while
@@ -2546,7 +2602,7 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
              else: "the root could not be read")
           close(memoryCap.tracker)
     var sampler = initCpuProfileSampler()
-    if profiles or sizingData:
+    if profiles or sizingData or ioSeries:
       # The profile's clock starts at 0, the launch.
       sampler.start(0'i64)
     LaunchedProcess(
@@ -2572,6 +2628,7 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
       treeSampling: treeSampling,
       profiles: profiles,
       sizingData: sizingData,
+      ioSeries: ioSeries,
       profileSampler: sampler,
       launchMonoMillis: getMonoTime().ticks div 1_000_000,
       info: LaunchResult(
@@ -2740,6 +2797,12 @@ proc buildCompletion(child: LaunchedProcess; timedOut: bool): ProcessCompletion 
         durationMillis: result.elapsedMillis)
     # The tree's I/O from the same Job Object query: every finish carries it.
     result.io = child.ioTotals
+    if child.ioSeries and child.profileSampler.started:
+      var sampler = child.profileSampler
+      sampler.finish(int64(result.elapsedMillis),
+        child.rusageUserMicros + child.rusageSysMicros,
+        finalIo = child.ioTotals.finalIoReading())
+      result.ioProfile = sampler.ioProfile()
     if not timedOut and child.waitStatus >= 0:
       result.exited = true
       result.exitCode = child.waitStatus
@@ -2805,7 +2868,7 @@ proc pollCompletion*(child: var LaunchedProcess): bool =
       # costs one walk of the tree per interval and nothing in between.
       let sinceLaunch = getMonoTime().ticks div 1_000_000 -
         child.launchMonoMillis
-      let profileDue = (child.profiles or child.sizingData) and
+      let profileDue = child.sampling and
         child.profileSampler.due(sinceLaunch)
       # A CAPPED TREE IS READ AT THE SAME CADENCE, on the same rule (not at
       # the first poll, then once per interval), from its tracker: kernel
@@ -2834,7 +2897,8 @@ proc pollCompletion*(child: var LaunchedProcess): bool =
         inc child.treeWalks
         let sample =
           when defined(linux):
-            sampleLinuxProcessTreeTelemetry(child.procRoot, uint64(child.pid))
+            sampleLinuxProcessTreeTelemetry(child.procRoot, uint64(child.pid),
+              withIo = child.ioSeries and profileDue)
           else:
             sampleMacosProcessTreeTelemetry(uint64(child.pid))
         if treeDue:
@@ -2845,10 +2909,11 @@ proc pollCompletion*(child: var LaunchedProcess): bool =
               child.peakResidentMemoryBytes = sample.residentMemoryBytes
             if sample.processCount > child.processCount:
               child.processCount = sample.processCount
-        if (child.profiles or child.sizingData) and
+        if child.sampling and
             sample.diagnostic.code == diagOk and sample.cumulativeCpuKnown:
           child.profileSampler.observe(sinceLaunch,
-            sample.cumulativeCpuTimeMicros, sample.residentMemoryBytes)
+            sample.cumulativeCpuTimeMicros, sample.residentMemoryBytes,
+            io = (if child.ioSeries: sample.ioReadingOf() else: IoReading()))
         # A JOB'S PEAK IS ITS TREE'S SUM. With `sizing-data` on, every walk
         # the memory profile takes also raises the finish's peak, so sizing
         # sees four 1-GiB processes running together as 4 GiB even with
@@ -3589,7 +3654,7 @@ proc nextWaitMillis*(child: LaunchedProcess; timeout: int): int =
     if child.treeSampling:
       result.consider((max(child.lastTelemetrySampleSeconds,
         child.startedSeconds) + treeSampleIntervalSeconds - now) * 1000.0)
-    if child.profiles or child.sizingData:
+    if child.sampling:
       let sinceLaunch = getMonoTime().ticks div 1_000_000 -
         child.launchMonoMillis
       if child.profileSampler.started:
@@ -3832,4 +3897,4 @@ proc finishSizing*(completion: ProcessCompletion): FinishSizing =
   ## which every launch takes. ``after`` is the caller's to declare: only a client
   ## that knows its graph can.
   FinishSizing(memoryProfile: completion.memoryProfile, io: completion.io,
-    afterKnown: false, afterLeases: @[])
+    afterKnown: false, afterLeases: @[], ioProfile: completion.ioProfile)

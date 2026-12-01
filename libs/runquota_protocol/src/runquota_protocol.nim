@@ -20,7 +20,10 @@ const ClassSocketsServed* = defined(linux)
   ## each platform has to be shown to do before its daemon relies on it.
   ## Until then a daemon elsewhere announces `ClassesMinor` and keeps that
   ## minor's behaviour (the class block accepted on its one socket).
-const RqspProtocolMinor* = (when ClassSocketsServed: 14'u16 else: 14'u16)
+const RqspProtocolMinor* = (when ClassSocketsServed: 15'u16 else: 15'u16)
+  ## MINOR 15 (`IoMinor`) ON BOTH ARMS, for the reason minor 14 was: the
+  ## I/O figures are every platform's.
+  ##
   ## MINOR 14 (`MemoryCapMinor`) ON BOTH ARMS. The memory cap is a feature of
   ## every platform's daemon (the daemon computes the figure; each OS's
   ## launcher enforces it with its own mechanism), so a daemon that does not
@@ -197,6 +200,16 @@ const MemoryCapMinor* = 14'u16
   ##   only on a connection whose client announced this minor or above. An
   ##   older client announces nothing and is sent exactly the bytes minor 13
   ##   sent it.
+const IoMinor* = 15'u16
+  ## The first daemon minor that reads the tree's I/O SERIES and BLOCK-I/O
+  ## WAIT in a finish (presence bit 7 of its totals block, after the
+  ## memory-cap block) and folds them into the learned I/O class
+  ## (reprobuild-pm Build-Engine-And-Scheduler.md, § Resource Vectors, "I/O
+  ## pressure as an admission input"). Client to daemon, gated as every
+  ## earlier minor: an older daemon refuses an unknown presence bit, so a
+  ## client sends the section only to a daemon at this minor or above, and
+  ## drops it otherwise. The I/O TOTALS are not behind it: they travel in
+  ## the sizing block's I/O section (`SizingMinor`).
 const ClientMinorToken* = "rqsp-minor="
   ## The `Hello.desiredCapabilities` token by which a client announces the
   ## protocol minor it decodes (`rqsp-minor=14`): what lets a daemon add
@@ -691,6 +704,11 @@ const WidthResizableBit = 1'u32
   ## absent rather than as a malformed frame.
 const WidthAcceptsReclaimedBit = 2'u32
   ## Bit 1: ``WidthRange.acceptsReclaimed`` (``ReclaimedGrantsMinor``).
+const WidthIoChoiceShift = 2'u32
+const WidthIoChoiceMask = 3'u32 shl WidthIoChoiceShift
+  ## Bits 2-3 of a width block's flags (`IoMinor`): who chose the I/O class.
+  ## 0 nobody, 1 declared, 2 learned `normal`, 3 learned `io-heavy`. An
+  ## older daemon ignores them, as it does every reserved flag.
 const DecisionReclaimedBit = 1'u32
   ## Bit 0 of a decision's flags (the trailing block of a decision batch,
   ## and the trailing word of ``LeaseGranted``): a reclaimed grant. Other
@@ -738,7 +756,12 @@ proc writeWidthFields(w: var BinaryWriter; width: WidthRange) =
   var flags = 0'u32
   if width.resizable: flags = flags or WidthResizableBit
   if width.acceptsReclaimed: flags = flags or WidthAcceptsReclaimedBit
-  w.writeU32(flags)
+  let choice =
+    case width.ioChoice
+    of icNone: 0'u32
+    of icDeclared: 1'u32
+    of icLearned: (if width.learnedIoClass == ioNormal: 2'u32 else: 3'u32)
+  w.writeU32(flags or (choice shl WidthIoChoiceShift))
 
 proc readWidthFields(r: var BinaryReader; width: var WidthRange): bool =
   ## Structural only. Whether the range is well formed (non-zero minimum,
@@ -751,6 +774,15 @@ proc readWidthFields(r: var BinaryReader; width: var WidthRange): bool =
   width.present = true
   width.resizable = (flags and WidthResizableBit) != 0'u32
   width.acceptsReclaimed = (flags and WidthAcceptsReclaimedBit) != 0'u32
+  case (flags and WidthIoChoiceMask) shr WidthIoChoiceShift
+  of 1'u32: width.ioChoice = icDeclared
+  of 2'u32:
+    width.ioChoice = icLearned
+    width.learnedIoClass = ioNormal
+  of 3'u32:
+    width.ioChoice = icLearned
+    width.learnedIoClass = ioHeavy
+  else: width.ioChoice = icNone
   true
 
 proc encodeLeaseRequest*(msg: LeaseRequestMessage): string =
@@ -1339,9 +1371,13 @@ const
     ## The lease ids this execution declared it waited on (`SizingMinor`).
   finishBlockMemoryCap = 64'u32
     ## The launcher's memory-cap block (`MemoryCapMinor`).
+  finishBlockIoProfile = 128'u32
+    ## The tree's I/O series and block-I/O wait (`IoMinor`).
   finishBlockKnownBits = finishBlockTotals or finishBlockProfile or
     finishBlockWantExpected or finishBlockMemoryProfile or finishBlockIo or
-    finishBlockAfter or finishBlockMemoryCap
+    finishBlockAfter or finishBlockMemoryCap or finishBlockIoProfile
+  finishIoWaitKnownBit = 1'u8
+    ## The I/O section's flags byte: the wait was measured.
   finishCapReachedBit = 1'u8
   finishExceededAdvisoryBit = 2'u8
   finishCapKnownFlags = finishCapReachedBit or finishExceededAdvisoryBit
@@ -1402,6 +1438,8 @@ proc writeFinishTotalsBlock(w: var BinaryWriter; totals: FinishTotals;
     sizing.afterLeases.len <= MaxAfterLeases
   if sendsAfter: bits = bits or finishBlockAfter
   if memoryCap.present: bits = bits or finishBlockMemoryCap
+  let sendsIo = sizing.ioProfile.present or sizing.ioProfile.waitKnown
+  if sendsIo: bits = bits or finishBlockIoProfile
   if bits == 0'u32:
     return
   w.writeU32(bits)
@@ -1435,6 +1473,20 @@ proc writeFinishTotalsBlock(w: var BinaryWriter; totals: FinishTotals;
   # The memory-cap block last, in bit order like the sizing fields.
   if memoryCap.present:
     w.writeFinishMemoryCap(memoryCap)
+  # THE I/O SECTION (`IoMinor`): the series (interval 0 and no samples when
+  # only the wait was measured), then the flags byte and the wait.
+  if sendsIo:
+    let present = sizing.ioProfile.present
+    let count =
+      if present: min(sizing.ioProfile.samplesKiB.len, MaxCpuProfileSamples)
+      else: 0
+    w.writeU32(if present: sizing.ioProfile.intervalMillis else: 0'u32)
+    w.writeU16(uint16(count))
+    for i in 0 ..< count:
+      w.writeU32(sizing.ioProfile.samplesKiB[i])
+    w.writeU8(if sizing.ioProfile.waitKnown: finishIoWaitKnownBit else: 0'u8)
+    w.writeU64(if sizing.ioProfile.waitKnown: sizing.ioProfile.waitMicros
+               else: 0'u64)
 
 proc readFinishTotalsBlock(r: var BinaryReader; totals: var FinishTotals;
                            profile: var CpuProfile;
@@ -1501,6 +1553,29 @@ proc readFinishTotalsBlock(r: var BinaryReader; totals: var FinishTotals;
       sizing.afterLeases.add(id)
   if (bits and finishBlockMemoryCap) != 0'u32:
     if not r.readFinishMemoryCap(memoryCap): return false
+  if (bits and finishBlockIoProfile) != 0'u32:
+    # Bounded like the CPU profile; an interval without samples, or
+    # samples without an interval, is not a series anyone sent.
+    var interval: uint32
+    var count: uint16
+    if not r.readU32(interval): return false
+    if not r.readU16(count): return false
+    if int(count) > MaxCpuProfileSamples or
+        (interval == 0'u32) != (count == 0'u16):
+      return false
+    sizing.ioProfile = IoProfile(intervalMillis: interval, samplesKiB: @[])
+    for i in 0 ..< int(count):
+      var value: uint32
+      if not r.readU32(value): return false
+      sizing.ioProfile.samplesKiB.add(value)
+    var flags: uint8
+    var wait: uint64
+    if not r.readU8(flags): return false
+    if (flags and not finishIoWaitKnownBit) != 0'u8: return false
+    if not r.readU64(wait): return false
+    sizing.ioProfile.waitKnown = (flags and finishIoWaitKnownBit) != 0'u8
+    sizing.ioProfile.waitMicros =
+      if sizing.ioProfile.waitKnown: wait else: 0'u64
   true
 
 type LeaseFinishedDecode* = enum

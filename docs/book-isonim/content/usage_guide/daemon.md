@@ -178,14 +178,23 @@ gate. `runquota status --json` reports it under `io_pressure`.
 
 A request's I/O class is `normal` unless something says otherwise. A
 client can declare one (`runquota run --io-class io-heavy`,
-`runquota acquire --io-class ...`, or the C ABI), and a declared
+`runquota acquire --io-class ...`, or the C ABI with `RQ_IO_CLASS_DECLARED` OR-ed into `ioClass`), and a declared
 `io-heavy` or `exclusive-io` class is also charged I/O slots (one, or all
 of them). The daemon also learns the class from each command's finishes:
 one whose I/O rate is above `io-heavy-rate` (default `64MiB/s`) is learned
-`io-heavy`. A learned class is applied to a request sent as `normal`, and
-it is judged by the I/O gate only, never charged an I/O slot.
-`runquota leases --json` shows each lease's effective `io_class` and
-whether it was learned (`io_class_learned`).
+`io-heavy`, and so is one whose tasks spend more than half their active
+time (block-I/O wait plus CPU time) waiting on the disk. The rate comes
+from the I/O totals every finish carries; the wait, and an I/O shape over
+the run, come from the launcher's I/O series, the `io-series` measurement
+(`RUNQUOTA_MEASUREMENT=io-series=on`, off by default), and the wait only
+where the kernel counts it (`sysctl kernel.task_delayacct=1` on Linux).
+Each figure is the 90th percentile of the command's last 16 runs, so a
+command is learned `io-heavy` once at least two of its last ten were. A
+learned class is applied to a request that arrives as `normal` and that
+declares no class, and it is judged by the I/O gate only, never charged
+an I/O slot. `runquota leases --json` shows each lease's effective
+`io_class` and whether it was learned (`io_class_learned`), and
+`runquota estimates --json` what each command has taught the daemon.
 
 ```toml
 [admission]

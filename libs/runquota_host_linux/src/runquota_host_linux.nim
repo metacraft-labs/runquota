@@ -46,6 +46,10 @@ when defined(linux):
       cumulativeCpuTimeMicros: uint64
         ## utime + stime + cutime + cstime: this process and every
         ## descendant it has reaped (proc(5), fields 14-17).
+      blkioWaitMicros: uint64
+        ## `delayacct_blkio_ticks` (proc(5), field 42): the time the
+        ## process waited on block I/O. 0 unless task delay accounting is
+        ## on (`taskDelayAccountingOn`).
 
   let
     clockTicksPerSecond = max(1'u64, uint64(sysconf(SC_CLK_TCK)))
@@ -98,8 +102,8 @@ when defined(linux):
       return false
     var field = 2    # the ')' ends field 2
     var i = closeParen + 1
-    var values: array[24, int64]   # field N at index N - 1, up to field 24
-    while i < content.len and field < 24:
+    var values: array[42, int64]   # field N at index N - 1, up to field 42
+    while i < content.len and field < 42:
       while i < content.len and content[i] in {' ', '\n'}:
         inc i
       if i >= content.len:
@@ -111,13 +115,24 @@ when defined(linux):
         negative = true
         inc i
       while i < content.len and content[i] in {'0' .. '9'}:
-        number = number * 10 + int64(ord(content[i]) - ord('0'))
+        # SATURATING: the fields between 24 and 42 include addresses
+        # (`startcode`, `kstkesp`, ...) printed as unsigned 64-bit values,
+        # which do not fit an int64. None of them is used; field 42 and the
+        # ones before 24 always fit.
+        let digit = int64(ord(content[i]) - ord('0'))
+        if number > (high(int64) - digit) div 10:
+          number = high(int64)
+        else:
+          number = number * 10 + digit
         inc i
       while i < content.len and content[i] notin {' ', '\n'}:
         inc i   # field 3, the state letter, is not a number
       values[field - 1] = if negative: -number else: number
     if field < 24:
       return false
+    # Field 42 exists on every kernel since 2.6.18; a shorter line (an
+    # injected test procfs) leaves it 0, which the caller reports as
+    # unknown unless delay accounting is on.
     let rssPages = values[23]
     let utime = uint64(max(0'i64, values[13]))
     let stime = uint64(max(0'i64, values[14]))
@@ -133,7 +148,10 @@ when defined(linux):
       residentMemoryBytes:
         if rssPages > 0: uint64(rssPages) * pageSizeBytes else: 0'u64,
       cpuTimeMicros: ticksToMicros(utime + stime),
-      cumulativeCpuTimeMicros: ticksToMicros(utime + stime + cutime + cstime))
+      cumulativeCpuTimeMicros: ticksToMicros(utime + stime + cutime + cstime),
+      blkioWaitMicros:
+        if field >= 42: ticksToMicros(uint64(max(0'i64, values[41])))
+        else: 0'u64)
     true
 
   proc parseProcessStat(pid: uint64; content: string;
@@ -202,14 +220,70 @@ when defined(linux):
     if not readTaskChildren:
       readChildrenFile(taskRoot & "/" & $row.pid & "/children", children)
 
+  proc parseProcessIo*(content: openArray[char]; bytes: var uint64): bool =
+    ## ``read_bytes`` + ``write_bytes`` of a ``/proc/<pid>/io`` (proc(5)):
+    ## the bytes the process caused to be fetched from and sent to storage,
+    ## its own and (for a thread-group leader) those of the threads and
+    ## children it has reaped (the kernel adds a reaped child's counts to
+    ## its parent's in ``wait_task_zombie``, as it does its CPU time). False
+    ## when either line is missing.
+    var sum = 0'u64
+    var found = 0
+    var i = 0
+    while i < content.len:
+      var lineEnd = i
+      while lineEnd < content.len and content[lineEnd] != '\n':
+        inc lineEnd
+      var key = ""
+      var j = i
+      while j < lineEnd and content[j] != ':':
+        key.add(content[j])
+        inc j
+      if key == "read_bytes" or key == "write_bytes":
+        inc j
+        while j < lineEnd and content[j] == ' ':
+          inc j
+        var value = 0'u64
+        var digits = false
+        while j < lineEnd and content[j] in {'0' .. '9'}:
+          value = value * 10'u64 + uint64(ord(content[j]) - ord('0'))
+          digits = true
+          inc j
+        if not digits:
+          return false
+        sum += value
+        inc found
+      i = lineEnd + 1
+    if found != 2:
+      return false
+    bytes = sum
+    true
+
+  proc taskDelayAccountingOn(root: string): bool =
+    ## Whether the kernel counts block-I/O delay per task
+    ## (``kernel.task_delayacct``, off by default since Linux 5.14:
+    ## https://docs.kernel.org/accounting/delay-accounting.html). Off,
+    ## ``delayacct_blkio_ticks`` is always 0, and a zero nobody measured
+    ## must not be reported as a wait of zero.
+    var buffer: array[procReadCapacity, char]
+    var length = 0
+    readSmallFile(root & "/sys/kernel/task_delayacct", buffer, length) and
+      length > 0 and buffer[0] == '1'
+
   type
     TreeTotals = object
       processes: int
       residentBytes: uint64
       cpuMicros: uint64
       cumulativeMicros: uint64
+      ioBytes: uint64
+      ioMissing: int
+        ## Members whose ``io`` file could not be read (another user's
+        ## setuid program): the bytes are then a lower bound.
+      blkioMicros: uint64
 
-  proc processTreeRows(root: string; rootProcessId: uint64): TreeTotals =
+  proc processTreeRows(root: string; rootProcessId: uint64;
+                       withIo = false): TreeTotals =
     ## Walks the tree under ``rootProcessId`` breadth first and sums it.
     ## Nothing per process is kept beyond the queue of pids still to visit.
     var queue = @[rootProcessId]
@@ -228,6 +302,18 @@ when defined(linux):
       result.residentBytes += row.residentMemoryBytes
       result.cpuMicros += row.cpuTimeMicros
       result.cumulativeMicros += row.cumulativeCpuTimeMicros
+      if withIo:
+        # ONE MORE READ PER MEMBER, beside the stat read, and only for the
+        # I/O series (`io-series`).
+        result.blkioMicros += row.blkioWaitMicros
+        var buffer: array[procReadCapacity, char]
+        var length = 0
+        var bytes = 0'u64
+        if readSmallFile(root & "/" & $pid & "/io", buffer, length) and
+            parseProcessIo(buffer.toOpenArray(0, length - 1), bytes):
+          result.ioBytes += bytes
+        else:
+          inc result.ioMissing
       readChildProcessIds(root, row, queue)
 
   proc linuxDescendantPids*(rootProcessId: uint64): seq[uint64] =
@@ -385,7 +471,8 @@ when defined(linux):
       availableBytes:
         if available > high(uint64) - arc: high(uint64) else: available + arc)
 
-  proc sampleLinuxProcessTreeTelemetry*(root: string; rootProcessId: uint64):
+  proc sampleLinuxProcessTreeTelemetry*(root: string; rootProcessId: uint64;
+                                        withIo = false):
       HostProcessTreeTelemetrySample =
     ## The tree under `rootProcessId`, walked in `<root>` (`/proc`, or what
     ## `runquota_host.procRootFromEnvironment` chose: the root is passed
@@ -397,7 +484,7 @@ when defined(linux):
         "root process id is zero"
       )
     try:
-      let totals = processTreeRows(root, rootProcessId)
+      let totals = processTreeRows(root, rootProcessId, withIo)
       if totals.processes == 0:
         return HostProcessTreeTelemetrySample(
           rootProcessId: rootProcessId,
@@ -420,6 +507,13 @@ when defined(linux):
         cpuTimeMicros: totals.cpuMicros,
         cumulativeCpuTimeMicros: totals.cumulativeMicros,
         cumulativeCpuKnown: true,
+        # The bytes are known when at least one member's `io` was read; one
+        # that could not be is left out, so the figure is a lower bound
+        # then, never a guess.
+        ioBytes: totals.ioBytes,
+        ioKnown: withIo and totals.ioMissing < totals.processes,
+        ioWaitMicros: totals.blkioMicros,
+        ioWaitKnown: withIo and taskDelayAccountingOn(root),
         source: "linux-procfs",
         diagnostic: okDiagnostic()
       )
@@ -441,7 +535,8 @@ else:
     unavailableMemorySample("linux-proc-meminfo",
       "backend is only active on Linux")
 
-  proc sampleLinuxProcessTreeTelemetry*(root: string; rootProcessId: uint64):
+  proc sampleLinuxProcessTreeTelemetry*(root: string; rootProcessId: uint64;
+                                        withIo = false):
       HostProcessTreeTelemetrySample =
     discard root
     unavailableProcessTreeTelemetrySample(

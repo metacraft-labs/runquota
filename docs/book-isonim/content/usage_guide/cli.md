@@ -12,6 +12,7 @@ usage:
   runquota sessions --json
   runquota leases --json
   runquota topology --json
+  runquota estimates --json
   runquota observations --json
   runquota explain SESSION_ID
   runquota daemon start|status
@@ -25,9 +26,9 @@ usage:
   runquota stats capture [--json]
   runquota stats top [KEY] [--limit N] [--all-users] [--all-profiles] [--json]
   runquota stats export [KEY] [--limit N] [--all-users] [--all-profiles] [--json]
-  runquota run [--width N|MIN:PREF] [--stats-key KEY] [--adapter NAME|none|list] [--verbose] -- COMMAND [ARG...]
+  runquota run [--width N|MIN:PREF] [--stats-key KEY] [--io-class CLASS] [--adapter NAME|none|list] [--verbose] -- COMMAND [ARG...]
   runquota jobserver [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--verbose] -- COMMAND [ARG...]
-  runquota acquire --cpu MILLI --mem SIZE [--label TEXT] [--machine ID] [--stats-key KEY] [--benchmark] [-- COMMAND [ARG...]]
+  runquota acquire --cpu MILLI --mem SIZE [--label TEXT] [--machine ID] [--stats-key KEY] [--io-class CLASS] [--benchmark] [-- COMMAND [ARG...]]
 ```
 
 `runquota --help` prints this usage on stdout and exits **0**. Any other
@@ -47,6 +48,7 @@ The `stats` verbs have a page of their own:
 | `runquota sessions --json` | The registered sessions. |
 | `runquota leases --json` | Every lease the daemon is tracking. |
 | `runquota topology --json` | The configured machines and CPU share groups — the budget, as the daemon sees it. |
+| `runquota estimates --json` | What the daemon has learned per command stats key: memory, the CPU shape, and the I/O rate, I/O-wait share, I/O shape and the learned I/O class (`learned_io_class`). |
 | `runquota observations --json` | The recording subsystem: whether capture is on, which store is open, and every counter about what has been accepted, refused, queued or dropped. |
 | `runquota explain SESSION_ID` | The leases belonging to one session. |
 | `runquota pressure [--group G] [--json]` | [Build-wait pressure](#build-wait-pressure) per host, session group and open session. |

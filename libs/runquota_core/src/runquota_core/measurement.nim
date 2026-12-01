@@ -68,6 +68,11 @@ type
       ## (Linux PSI `full` avg10 of `/proc/pressure/io`, the macOS IOKit
       ## block-storage busy share, Windows `% Idle Time`). Off, the signal
       ## is never read and the I/O gate holds nothing.
+    measureIoSeries = "io-series"
+      ## Client: the tree's I/O series (bytes per profile interval) and its
+      ## block-I/O wait, read beside the CPU reading at the profile cadence
+      ## (one `/proc/<pid>/io` read per member on Linux), sent with the
+      ## finish and folded into the learned I/O class.
 
   MeasurementSide* = enum
     ## Where a measurement is taken, and therefore where its switch is read.
@@ -128,6 +133,10 @@ const
     # it on: one file or counter read per admission pass that has an
     # I/O-heavy request to judge, at most every 500 ms.
     measureIoPressure: MeasurementInfo(side: measuredByDaemon,
+      implemented: true, defaultOn: false),
+    # IMPLEMENTED, AND OFF BY DEFAULT until the overhead gate passes with
+    # it on: one more read per member per profile interval.
+    measureIoSeries: MeasurementInfo(side: measuredByClient,
       implemented: true, defaultOn: false),
   ]
 

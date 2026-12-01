@@ -86,6 +86,11 @@ type
       ## `RUNQUOTA_ENTRY_POINT` to the client library.
     adapter*: string ## "" = detect, "none" = no adaptation
     cap*: bool
+    ioClass*: IoClass
+    ioClassDeclared*: bool
+      ## `--io-class`: the class is DECLARED (charged IO slots when not
+      ## `normal`, and never replaced by a learned one). Absent, the daemon
+      ## applies the class it learned for the command.
     verbose*: bool
     listAdapters*: bool
     command*: seq[string]
@@ -206,6 +211,12 @@ proc parseRunArgs*(args: seq[string]; options: var RunOptions;
     of "--cap":
       options.cap = true
       inc i
+    of "--io-class":
+      if i + 1 >= args.len or not parseIoClassName(args[i + 1], options.ioClass):
+        error = "--io-class takes normal, io-heavy or exclusive-io"
+        return false
+      options.ioClassDeclared = true
+      i += 2
     of "--verbose", "-v":
       options.verbose = true
       inc i
@@ -219,7 +230,7 @@ proc parseRunArgs*(args: seq[string]; options: var RunOptions;
     return true
   if options.command.len == 0:
     error = "missing command; usage: runquota run [--width MIN[:PREF]] " &
-      "[--stats-key KEY] [--adapter NAME] -- COMMAND [ARG...]"
+      "[--stats-key KEY] [--io-class CLASS] [--adapter NAME] -- COMMAND [ARG...]"
     return false
   true
 
@@ -428,6 +439,8 @@ proc runRun*(args: seq[string];
         # is reclaimed (`reclaimedNice`), so this launcher may receive one.
         request = request.acceptingReclaimed()
       request.commandStatsId = statsKey
+      if options.ioClassDeclared:
+        request = request.withIoClass(options.ioClass)
       try:
         lease = session.requestLeaseWaiting(request)
         granted = true

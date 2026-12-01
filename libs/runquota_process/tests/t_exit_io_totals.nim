@@ -43,6 +43,7 @@ import runquota_process
 const
   WriteMiB = 8
   WriteArgument = "--write-synced"
+  WriteSlowArgument = "--write-synced-slow"
   MiB = 1024'u64 * 1024'u64
 
 when defined(linux) or defined(macosx):
@@ -66,9 +67,15 @@ when defined(linux) or defined(macosx):
   if paramCount() == 3 and paramStr(1) == WriteArgument:
     writeSynced(paramStr(2), parseInt(paramStr(3)))
     quit(0)
+  if paramCount() == 3 and paramStr(1) == WriteSlowArgument:
+    # Write, then stay alive past the profile's first interval, so the
+    # series takes a reading of the live tree before the reap.
+    writeSynced(paramStr(2), parseInt(paramStr(3)))
+    sleep(1600)
+    quit(0)
 
-  proc runWriter(target: string): ProcessCompletion =
-    let writer = quoteShell(getAppFilename()) & " " & WriteArgument & " " &
+  proc runWriter(target: string; mode = WriteArgument): ProcessCompletion =
+    let writer = quoteShell(getAppFilename()) & " " & mode & " " &
       quoteShell(target) & " " & $WriteMiB
     # Linux: the writer is a CHILD of the root shell, which waits for it
     # (the `; exit 0` keeps the shell from exec'ing it in place). macOS has
@@ -135,13 +142,66 @@ when defined(linux) or defined(macosx):
       check completion.io.known
       check completion.io.writeBytes >= uint64(WriteMiB) * MiB
 
+  suite "the I/O series (io-series)":
+    # Build-Engine-And-Scheduler.md, "I/O in the totals and the shape": the
+    # profile's parallel I/O series, read at the profile cadence from the
+    # live tree (Linux `/proc/<pid>/io`, macOS `proc_pid_rusage`).
+    # Mutations: not reading the members' I/O in the tree walk leaves the
+    # series empty; reading it without the switch fails the control.
+    let dir = getEnv("RUNQUOTA_TEST_DISK_DIR", getCurrentDir())
+    let target = dir / ("rq-io-series-" & $getCurrentProcessId())
+    let measurementBefore = getEnv("RUNQUOTA_MEASUREMENT")
+    let measurementWasSet = existsEnv("RUNQUOTA_MEASUREMENT")
+
+    teardown:
+      if measurementWasSet:
+        putEnv("RUNQUOTA_MEASUREMENT", measurementBefore)
+      else:
+        delEnv("RUNQUOTA_MEASUREMENT")
+
+    test "with io-series on, the series accounts for what the tree wrote":
+      require(not onTmpfs(dir))
+      putEnv("RUNQUOTA_MEASUREMENT", "all=off,io-series=on")
+      defer: removeFile(target)
+      let completion = runWriter(target, WriteSlowArgument)
+      check completion.exited
+      check completion.exitCode == 0
+      let io = completion.ioProfile
+      var sumKiB = 0'u64
+      for value in io.samplesKiB:
+        sumKiB += uint64(value)
+      checkpoint "series " & $io.samplesKiB & " every " & $io.intervalMillis &
+        " ms, wait known " & $io.waitKnown & " " & $io.waitMicros & " us"
+      check io.present
+      check io.intervalMillis == 1000'u32
+      check sumKiB * 1024'u64 >= uint64(WriteMiB) * MiB
+      # The CPU profile is not taken: only the series was asked for.
+      check not completion.cpuProfile.present
+      when defined(linux):
+        # The wait is a measurement only where the kernel counts it.
+        let delayacct = (try: readFile("/proc/sys/kernel/task_delayacct").
+          strip() == "1" except IOError: false)
+        check io.waitKnown == delayacct
+      else:
+        check not io.waitKnown
+
+    test "with io-series off, no series":
+      require(not onTmpfs(dir))
+      putEnv("RUNQUOTA_MEASUREMENT", "all=off,profiles=on")
+      defer: removeFile(target)
+      let completion = runWriter(target, WriteSlowArgument)
+      check completion.exited
+      check completion.cpuProfile.present
+      check not completion.ioProfile.present
+      check not completion.ioProfile.waitKnown
+
 when defined(windows):
   import std/winlean
 
   proc flushFileBuffers(h: Handle): WINBOOL
     {.stdcall, dynlib: "kernel32", importc: "FlushFileBuffers".}
 
-  if paramCount() == 3 and paramStr(1) == WriteArgument:
+  if paramCount() == 3 and paramStr(1) in [WriteArgument, WriteSlowArgument]:
     var f = open(paramStr(2), fmWrite)
     var chunk = newString(1024 * 1024)
     for _ in 0 ..< parseInt(paramStr(3)):
@@ -149,6 +209,8 @@ when defined(windows):
     f.flushFile()
     discard flushFileBuffers(Handle(get_osfhandle(getFileHandle(f))))
     f.close()
+    if paramStr(1) == WriteSlowArgument:
+      sleep(1600)
     quit(0)
 
   suite "exit io totals (Windows)":
@@ -173,6 +235,24 @@ when defined(windows):
       # `WriteTransferCount` counts every byte the tree passed to WriteFile,
       # the file's and the console's: at least what was written.
       check completion.io.writeBytes >= uint64(WriteMiB) * MiB
+
+    test "io-series: the Job Object's counts per interval":
+      putEnv("RUNQUOTA_MEASUREMENT", "all=off,io-series=on")
+      defer: removeFile(target)
+      var child = launchProcess(commandSpec(["cmd.exe", "/c",
+        getAppFilename(), WriteSlowArgument, target, $WriteMiB]))
+      let completion = child.waitForCompletion(60_000)
+      child.close()
+      check completion.exitCode == 0
+      let io = completion.ioProfile
+      var sumKiB = 0'u64
+      for value in io.samplesKiB:
+        sumKiB += uint64(value)
+      checkpoint "series " & $io.samplesKiB & " every " & $io.intervalMillis
+      check io.present
+      check sumKiB * 1024'u64 >= uint64(WriteMiB) * MiB
+      check not io.waitKnown
+      check not completion.cpuProfile.present
 
 suite "cgroup io.stat":
 

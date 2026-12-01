@@ -153,6 +153,17 @@ type
       ## use between two readings. Meaningful only when
       ## ``cumulativeCpuKnown``.
     cumulativeCpuKnown*: bool
+    ioBytes*: uint64
+      ## Storage bytes the tree has read and written so far, summed over the
+      ## live members, each counting itself and (Linux) the descendants it
+      ## reaped. Read only when the launcher takes the I/O series
+      ## (`io-series`); meaningful only when ``ioKnown``.
+    ioKnown*: bool
+    ioWaitMicros*: uint64
+      ## Time the tree's live members have waited on block I/O (Linux
+      ## `delayacct_blkio_ticks`); meaningful only when ``ioWaitKnown``,
+      ## which needs the kernel's task delay accounting on.
+    ioWaitKnown*: bool
     footprintBytes*: uint64
       ## The physical footprint of the processes alive in the tree now,
       ## summed: what the operating system charges each process for its
@@ -202,6 +213,15 @@ type
     ioClass*: IoClass
     processCount*: uint32
     namedPools*: seq[NamedPoolDemand]
+
+proc parseIoClassName*(text: string; io: var IoClass): bool =
+  ## `normal`, `io-heavy` or `exclusive-io`, exactly (the one spelling of
+  ## `--io-class` and of inspection output). False for anything else.
+  for candidate in IoClass:
+    if text == $candidate:
+      io = candidate
+      return true
+  false
 
 proc resourceVector*(cpu: MilliCpu; memory: Bytes): ResourceVector =
   ResourceVector(

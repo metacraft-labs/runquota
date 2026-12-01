@@ -38,6 +38,7 @@ proc renderUsage*(programName: string): string =
     "  " & programName & " sessions --json\n" &
     "  " & programName & " leases --json\n" &
     "  " & programName & " topology --json\n" &
+    "  " & programName & " estimates --json\n" &
     "  " & programName & " observations --json\n" &
     "  " & programName & " explain SESSION_ID\n" &
     "  " & programName & " daemon start [RUNQUOTAD_ARG...]\n" &
@@ -90,7 +91,7 @@ proc renderUsage*(programName: string): string =
     "    column is on the row, so jq does the ranking, percentiles and diffing.\n" &
     "    stats exit codes: 0 rows returned, 3 no answer (no-data/unknown-key/\n" &
     "    no-rows-in-scope), 4 no instrument (capture-off/daemon-unreachable/denied)\n" &
-    "  " & programName & " run [--width N|MIN:PREF] [--stats-key KEY] [--project P] [--entry-point E] [--adapter NAME|none|list] [--cap] [--verbose] -- COMMAND [ARG...]\n" &
+    "  " & programName & " run [--width N|MIN:PREF] [--stats-key KEY] [--io-class CLASS] [--project P] [--entry-point E] [--adapter NAME|none|list] [--cap] [--verbose] -- COMMAND [ARG...]\n" &
     "    runs COMMAND under a CPU lease and passes the grant to it through an\n" &
     "    adapter (nim, go, nextest, nix, pnpm, yarn, playwright; --adapter list);\n" &
     "    --cap holds the tree to the granted width (Linux cgroup cpu.max; said\n" &
@@ -102,7 +103,7 @@ proc renderUsage*(programName: string): string =
     "    of N-1 tokens for an N-slot grant, through MAKEFLAGS/CARGO_MAKEFLAGS;\n" &
     "    with RUNQUOTA_PARENT_LEASE set the lease is a sub-lease of that parent.\n" &
     "    Exit statuses as for run\n" &
-    "  " & programName & " acquire --cpu MILLI --mem SIZE [--label TEXT] [--machine ID] [--stats-key KEY] [--project P] [--entry-point E] [--benchmark] [-- COMMAND [ARG...]]\n" &
+    "  " & programName & " acquire --cpu MILLI --mem SIZE [--label TEXT] [--machine ID] [--stats-key KEY] [--io-class CLASS] [--project P] [--entry-point E] [--benchmark] [-- COMMAND [ARG...]]\n" &
     "    --project/--entry-point declare what the session works for (sizing);\n" &
     "    they override RUNQUOTA_PROJECT/RUNQUOTA_ENTRY_POINT"
 
@@ -1032,9 +1033,20 @@ proc runDebugAcquire(args: seq[string]): int =
   var project = ""
   var entryPoint = ""
   var command: seq[string] = @[]
+  var ioClass = ioNormal
+  var ioClassDeclared = false
   var i = 0
   while i < args.len:
     case args[i]
+    of "--io-class":
+      # A DECLARED class (charged IO slots when not `normal`, and never
+      # replaced by a learned one); absent, the daemon applies the class it
+      # learned for `--stats-key`.
+      if i + 1 >= args.len or not parseIoClassName(args[i + 1], ioClass):
+        echo "--io-class takes normal, io-heavy or exclusive-io"
+        return 2
+      ioClassDeclared = true
+      i += 2
     of "--cpu":
       if i + 1 >= args.len: return 2
       cpu = uint32(parseUInt(args[i + 1]))
@@ -1111,6 +1123,8 @@ proc runDebugAcquire(args: seq[string]): int =
   var request = resourceRequest(label, milliCpu(cpu), bytes(memory))
   if machineId.len > 0:
     request = request.forMachine(machineId)
+  if ioClassDeclared:
+    request = request.withIoClass(ioClass)
   var estimateSource = esNone
   if statsKey.len > 0:
     request.commandStatsId = statsKey
@@ -1471,6 +1485,11 @@ proc runThinApp*(programName: string): int =
       of "topology":
         if args.len == 2 and args[1] == "--json":
           return printInspection("topology")
+      of "estimates":
+        # The daemon's learned estimates per command stats key: memory,
+        # the CPU shape, and the learned I/O class with its figures.
+        if args.len == 2 and args[1] == "--json":
+          return printInspection("estimates")
       of "observations":
         # Whether capture is on, which store is open, and how many
         # in-flight client reports were accepted, refused or dropped.

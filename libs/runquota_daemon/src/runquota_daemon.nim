@@ -3137,8 +3137,27 @@ proc estimatesJson(daemon: RunQuotaDaemon): string =
       widthsText.add("{\"cpu_milli\":" & $width &
         ",\"expected_duration_millis\":" &
         $estimate.expectedDurationMillis(width) & "}")
+    var ioShapeText = ""
+    if estimate.hasIoShape:
+      for k, value in estimate.ioShape():
+        if k > 0:
+          ioShapeText.add(",")
+        ioShapeText.add($value)
     result.add("{\"key\":" & jsonEscape(key) & "," &
       "\"totals_seen\":" & $estimate.totalsSeen & "," &
+      # The learned I/O figures and the class they give at this host's
+      # `admission.io-heavy-rate`.
+      "\"io_learned\":" & $estimate.ioLearned & "," &
+      "\"conservative_io_rate_bytes\":" &
+        (if estimate.ioLearned: $estimate.conservativeIoRateBytes()
+         else: "null") & "," &
+      "\"conservative_io_wait_permille\":" &
+        (if estimate.ioWaitMeasured: $estimate.conservativeIoWaitPermille()
+         else: "null") & "," &
+      "\"learned_io_class\":" & jsonEscape(
+        $estimate.learnedIoClass(daemon.config.ioHeavyRateBytes)) & "," &
+      "\"io_shape_kib_per_sec\":" &
+        (if estimate.hasIoShape: "[" & ioShapeText & "]" else: "null") & "," &
       "\"conservative_cpu_millis\":" & $estimate.conservativeCpuMillis() & "," &
       "\"profiles_folded\":" & $estimate.profilesFolded & "," &
       "\"contended_skipped\":" & $estimate.contendedSkipped & "," &
@@ -4156,11 +4175,48 @@ proc rangedResources(effective: ResourceVector;
   if width.present:
     result.cpu = milliCpu(width.minMilli)
 
+proc resolveIoClass(daemon: RunQuotaDaemon; lease: var LeaseRow;
+                    width: WidthRange) =
+  ## The class the I/O pressure gate judges a request by
+  ## (Build-Engine-And-Scheduler.md, "The learned I/O class", amended
+  ## 2026-12-01). A class the client DECLARED is used as sent, and is what
+  ## the IO-slot ledger charges (``resources.ioClass``). A class the client
+  ## sent as LEARNED, or the one the daemon learned for the command when
+  ## the client chose none and sent `normal`, sets only the effective class:
+  ## it is never charged, and never lowers a declared class.
+  let choice = if width.present: width.ioChoice else: icNone
+  lease.effectiveIoClass = lease.resources.ioClass
+  lease.ioClassLearned = false
+  if choice == icDeclared or lease.resources.ioClass != ioNormal:
+    return
+  if choice == icLearned:
+    lease.effectiveIoClass = width.learnedIoClass
+    lease.ioClassLearned = true
+    return
+  # NOBODY CHOSE: apply what this daemon learned for the command, so an
+  # oblivious launcher is classed too.
+  if lease.commandStatsId.len == 0 or
+      not daemon.sessions.hasKey(lease.sessionId.value):
+    return
+  let key = estimateTableKey(
+    daemon.sessions[lease.sessionId.value].sessionScope(),
+    lease.commandStatsId)
+  if not daemon.cpuEstimates.hasKey(key):
+    return
+  let estimate = daemon.cpuEstimates[key]
+  if estimate.ioLearned:
+    lease.effectiveIoClass =
+      estimate.learnedIoClass(daemon.config.ioHeavyRateBytes)
+    lease.ioClassLearned = true
+
 proc recordWidth(daemon: var RunQuotaDaemon; id: uint64;
                  width: WidthRange) =
   ## Store a queued host lease's range. While queued its `resources.cpu`
-  ## holds the preferred width; the grant narrows it to what fits.
+  ## holds the preferred width; the grant narrows it to what fits. Its
+  ## effective I/O class is resolved here too, from the same block's flags
+  ## (`resolveIoClass`).
   var lease = daemon.leases[id]
+  daemon.resolveIoClass(lease, width)
   if width.present:
     lease.cpuMinMilli = width.minMilli
     lease.cpuPreferredMilli = width.preferredMilli
@@ -4407,6 +4463,12 @@ proc foldCpuEstimateFromFinish(daemon: var RunQuotaDaemon; lease: LeaseRow;
   var estimate = daemon.cpuEstimates.getOrDefault(key)
   estimate.fold(finish.totals, finish.cpuProfile,
     lease.resources.cpu.value, verdict)
+  # THE I/O FIGURES, from the same finish, in memory with the rest of the
+  # key's estimate: the rate from the totals every finish carries, the
+  # wait share and the shape where the launcher took the series. They are
+  # not published in the shared aggregate table; a planning client asks
+  # the socket for the learned class (`learnedIoClassFor`).
+  estimate.foldIo(finish.totals, finish.sizing.io, finish.sizing.ioProfile)
   daemon.cpuEstimates[key] = estimate
 
 proc openObservationRun(daemon: var RunQuotaDaemon; session: SessionRow) =

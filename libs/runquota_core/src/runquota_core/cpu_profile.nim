@@ -62,6 +62,38 @@ type
     intervalMillis*: uint32
     samples*: seq[uint16]
 
+  IoReading* = object
+    ## One cumulative I/O reading of a running tree, beside its CPU reading
+    ## (reprobuild-pm Build-Engine-And-Scheduler.md, "I/O in the totals and
+    ## the shape"): the bytes it has read from and written to storage so
+    ## far (Linux ``read_bytes`` + ``write_bytes`` of ``/proc/<pid>/io``,
+    ## macOS ``ri_diskio_bytesread`` + ``ri_diskio_byteswritten``, summed
+    ## over the live members), and, where the OS gives it cheaply, the time
+    ## its tasks have waited on block I/O (Linux ``delayacct_blkio_ticks``,
+    ## field 42 of ``/proc/<pid>/stat``, when task delay accounting is on).
+    known*: bool
+    bytes*: uint64
+    waitKnown*: bool
+    waitMicros*: uint64
+
+  IoProfile* = object
+    ## The tree's storage bytes (read + written) per interval, in KiB,
+    ## saturating at ``high(uint32)``, on the CPU profile's intervals, and
+    ## the block-I/O wait over the run. ``intervalMillis == 0`` means no
+    ## series was taken; the wait stands on its own (``waitKnown``).
+    ##
+    ## A sample holds the bytes of its whole span: a late reading's sample
+    ## covers a little more than the interval, exactly as the CPU sample's
+    ## span does, and the bytes are not spread over instants nobody looked
+    ## at.
+    intervalMillis*: uint32
+    samplesKiB*: seq[uint32]
+    waitKnown*: bool
+    waitMicros*: uint64
+      ## The largest cumulative wait read over the live members: a lower
+      ## bound, since a member that exits takes its wait with it (no reaped
+      ## share exists for it, unlike CPU's ``cutime``).
+
   CpuProfileSampler* = object
     ## Folds cumulative CPU readings of a running tree into a bounded
     ## profile. See ``observe`` and ``finish``.
@@ -86,6 +118,27 @@ type
       ## The largest tree resident set seen in each sample (memory profile
       ## for sizing; merged by maximum).
     pendingPeakRssBytes: uint64
+    ioSeen: bool
+      ## At least one I/O reading was supplied.
+    ioBoundaryBytes: uint64
+    lastIoBytes: uint64
+      ## Clamped like ``lastCpuMicros``: a member leaving the tree never
+      ## makes an interval's bytes negative.
+    ioBytes: seq[uint64]
+      ## Bytes in each completed sample (merged by sum).
+    waitSeen: bool
+    lastWaitMicros: uint64
+
+proc ioReading*(bytes: uint64; waitMicros = -1'i64): IoReading =
+  ## A known byte reading, and a known wait when ``waitMicros >= 0``.
+  IoReading(known: true, bytes: bytes, waitKnown: waitMicros >= 0'i64,
+    waitMicros: uint64(max(0'i64, waitMicros)))
+
+proc noIoProfile*(): IoProfile =
+  IoProfile(intervalMillis: 0'u32, samplesKiB: @[])
+
+proc present*(profile: IoProfile): bool =
+  profile.intervalMillis > 0'u32 and profile.samplesKiB.len > 0
 
 proc noCpuProfile*(): CpuProfile =
   CpuProfile(intervalMillis: 0'u32, samples: @[])
@@ -147,20 +200,24 @@ proc coarsen(sampler: var CpuProfileSampler) =
   var cpu: seq[uint64] = @[]
   var span: seq[int64] = @[]
   var rss: seq[uint64] = @[]
+  var io: seq[uint64] = @[]
   var i = 0
   while i < sampler.cpuMicros.len:
     if i + 1 < sampler.cpuMicros.len:
       cpu.add(sampler.cpuMicros[i] + sampler.cpuMicros[i + 1])
       span.add(sampler.spanMillis[i] + sampler.spanMillis[i + 1])
       rss.add(max(sampler.peakRssBytes[i], sampler.peakRssBytes[i + 1]))
+      io.add(sampler.ioBytes[i] + sampler.ioBytes[i + 1])
     else:
       cpu.add(sampler.cpuMicros[i])
       span.add(sampler.spanMillis[i])
       rss.add(sampler.peakRssBytes[i])
+      io.add(sampler.ioBytes[i])
     i += 2
   sampler.cpuMicros = cpu
   sampler.spanMillis = span
   sampler.peakRssBytes = rss
+  sampler.ioBytes = io
   sampler.intervalMillis = sampler.intervalMillis * 2'u32
 
 proc clampedReading(sampler: var CpuProfileSampler; cpuMicros: uint64): uint64 =
@@ -168,8 +225,21 @@ proc clampedReading(sampler: var CpuProfileSampler; cpuMicros: uint64): uint64 =
     sampler.lastCpuMicros = cpuMicros
   sampler.lastCpuMicros
 
+proc noteIo(sampler: var CpuProfileSampler; io: IoReading) =
+  ## Fold an I/O reading in, clamped: the cumulative figures never fall.
+  if io.known:
+    sampler.ioSeen = true
+    if io.bytes > sampler.lastIoBytes:
+      sampler.lastIoBytes = io.bytes
+  if io.waitKnown:
+    sampler.waitSeen = true
+    if io.waitMicros > sampler.lastWaitMicros:
+      sampler.lastWaitMicros = io.waitMicros
+
 proc closeSample(sampler: var CpuProfileSampler; nowMillis: int64;
                  cpuMicros: uint64) =
+  sampler.ioBytes.add(sampler.lastIoBytes - sampler.ioBoundaryBytes)
+  sampler.ioBoundaryBytes = sampler.lastIoBytes
   sampler.cpuMicros.add(cpuMicros - sampler.boundaryCpuMicros)
   sampler.spanMillis.add(max(1'i64, nowMillis - sampler.boundaryMillis))
   sampler.peakRssBytes.add(sampler.pendingPeakRssBytes)
@@ -178,7 +248,8 @@ proc closeSample(sampler: var CpuProfileSampler; nowMillis: int64;
   sampler.boundaryCpuMicros = cpuMicros
 
 proc observe*(sampler: var CpuProfileSampler; nowMillis: int64;
-              cpuMicros: uint64; residentBytes = 0'u64) =
+              cpuMicros: uint64; residentBytes = 0'u64;
+              io = IoReading()) =
   ## One reading of the tree: its cumulative CPU time (own plus reaped
   ## descendants, of every live process in it) and, optionally, its summed
   ## resident set. A reading taken before the current interval is due only
@@ -193,6 +264,7 @@ proc observe*(sampler: var CpuProfileSampler; nowMillis: int64;
     return
   if residentBytes > sampler.pendingPeakRssBytes:
     sampler.pendingPeakRssBytes = residentBytes
+  sampler.noteIo(io)
   let cpu = sampler.clampedReading(cpuMicros)
   if nowMillis < sampler.nextDueMillis():
     return
@@ -201,7 +273,7 @@ proc observe*(sampler: var CpuProfileSampler; nowMillis: int64;
     sampler.coarsen()
 
 proc finish*(sampler: var CpuProfileSampler; nowMillis: int64;
-             cpuMicros: uint64) =
+             cpuMicros: uint64; finalIo = IoReading()) =
   ## The root has exited and ``cpuMicros`` is the tree's final total (the
   ## launcher's ``wait4`` figure, which also covers CPU used since the last
   ## reading). Closes the last, partial sample.
@@ -209,14 +281,23 @@ proc finish*(sampler: var CpuProfileSampler; nowMillis: int64;
   ## A tail shorter than half an interval is folded into the previous
   ## sample rather than standing alone: a 30 ms tail's mean is mostly
   ## noise, and the sums keep the folded sample's mean exact.
+  ## ``finalIo`` is the tree's I/O total at the reap where the launcher has
+  ## one (the same rusage that gives the CPU total); like the CPU, it
+  ## closes the I/O of the tail. It only counts when a series is being
+  ## taken: a total alone makes no series.
   if not sampler.started:
     return
+  if sampler.ioSeen:
+    sampler.noteIo(IoReading(known: finalIo.known, bytes: finalIo.bytes))
   let cpu = sampler.clampedReading(cpuMicros)
   let tail = nowMillis - sampler.boundaryMillis
-  if tail <= 0 and cpu == sampler.boundaryCpuMicros:
+  if tail <= 0 and cpu == sampler.boundaryCpuMicros and
+      sampler.lastIoBytes == sampler.ioBoundaryBytes:
     return
   if sampler.cpuMicros.len > 0 and tail * 2 < int64(sampler.intervalMillis):
     sampler.cpuMicros[^1] += cpu - sampler.boundaryCpuMicros
+    sampler.ioBytes[^1] += sampler.lastIoBytes - sampler.ioBoundaryBytes
+    sampler.ioBoundaryBytes = sampler.lastIoBytes
     sampler.spanMillis[^1] += max(0'i64, tail)
     sampler.peakRssBytes[^1] = max(sampler.peakRssBytes[^1],
       sampler.pendingPeakRssBytes)
@@ -240,6 +321,21 @@ proc profile*(sampler: CpuProfileSampler): CpuProfile =
     let span = uint64(max(1'i64, sampler.spanMillis[i]))
     result.samples.add(saturatingU16(
       (sampler.cpuMicros[i] + span div 2'u64) div span))
+
+proc ioProfile*(sampler: CpuProfileSampler): IoProfile =
+  ## The I/O series so far, on the CPU profile's intervals, and the wait.
+  ## No series when no I/O reading was supplied: a series of zeros would
+  ## claim a tree that did no I/O.
+  result = noIoProfile()
+  result.waitKnown = sampler.waitSeen
+  result.waitMicros = sampler.lastWaitMicros
+  if not sampler.ioSeen or sampler.ioBytes.len == 0:
+    return
+  result.intervalMillis = sampler.intervalMillis
+  for value in sampler.ioBytes:
+    let kib = (value + 512'u64) div 1024'u64
+    result.samplesKiB.add(
+      if kib > uint64(high(uint32)): high(uint32) else: uint32(kib))
 
 proc memoryProfileMiB*(sampler: CpuProfileSampler): seq[uint16] =
   ## The largest summed resident set seen in each sample, in MiB
@@ -305,6 +401,9 @@ type
       ## declaration.
     afterLeases*: seq[uint64]
       ## Lease ids of the same session, at most ``MaxAfterLeases``.
+    ioProfile*: IoProfile
+      ## The tree's I/O series and block-I/O wait (`io-series`), sent to a
+      ## daemon that announced `IoMinor`.
 
 proc noMemoryProfile*(): MemoryProfile =
   MemoryProfile(intervalMillis: 0'u32, samplesMiB: @[])
@@ -319,11 +418,12 @@ proc peakBytes*(profile: MemoryProfile): uint64 =
 
 proc noFinishSizing*(): FinishSizing =
   FinishSizing(memoryProfile: noMemoryProfile(), io: IoTotals(known: false),
-    afterKnown: false, afterLeases: @[])
+    afterKnown: false, afterLeases: @[], ioProfile: noIoProfile())
 
 proc any*(sizing: FinishSizing): bool =
   ## Whether a finish has any sizing figure to carry.
-  sizing.memoryProfile.present or sizing.io.known or sizing.afterKnown
+  sizing.memoryProfile.present or sizing.io.known or sizing.afterKnown or
+    sizing.ioProfile.present or sizing.ioProfile.waitKnown
 
 proc memoryProfile*(sampler: CpuProfileSampler): MemoryProfile =
   ## The sampler's memory readings as a profile, on its intervals. No

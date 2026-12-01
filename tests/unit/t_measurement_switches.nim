@@ -118,7 +118,11 @@ suite "measurement switch parser":
     check implementedMeasurements() ==
       {measureCapture, measureAmbientSampling, measureTreeSampling,
        measureProfiles, measurePressureReports, measureSizingData,
-       measureMetricsExport, measureIoPressure}
+       measureMetricsExport, measureIoPressure, measureIoSeries}
+    # The I/O series is the launching client's, off by default.
+    check measurementRegistry[measureIoSeries].implemented
+    check measurementRegistry[measureIoSeries].side == measuredByClient
+    check not measurementRegistry[measureIoSeries].defaultOn
     check not measurementRegistry[measureMetricsExport].defaultOn
 
   test "capture and tree-sampling are off by default, ambient sampling on":

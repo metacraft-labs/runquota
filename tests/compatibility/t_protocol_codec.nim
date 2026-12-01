@@ -463,3 +463,45 @@ suite "RQSP protocol and codec":
     var kind: RqspMessageKind
     check messageKindFromWire(37'u16, kind) and kind == rqRetireDaemon
     check messageKindFromWire(38'u16, kind) and kind == rqDaemonRetirement
+
+suite "the I/O choice in the width flags (IoMinor)":
+  # Bits 2-3 of the width block's flags: who chose the I/O class. A
+  # declared class rides in `resources.ioClass` (charged); a learned one
+  # only in the flags (never charged). Mutations: writing a learned class
+  # into `resources.ioClass` makes the ledger charge it; dropping the bits
+  # in the decoder makes every choice `icNone`.
+  proc requestWith(width: WidthRange; io = ioNormal): LeaseRequestMessage =
+    var resources = resourceVector(milliCpu(1000), bytes(128))
+    resources.ioClass = io
+    LeaseRequestMessage(sessionId: sessionId(1), label: "x",
+      commandStatsId: "k", resources: resources, deadline: noDeadline(),
+      priority: priorityNormal, purpose: leasePurposeWork,
+      metadata: metadataNone(), width: width)
+
+  test "every choice round-trips":
+    for (choice, learned, io) in [(icNone, ioNormal, ioNormal),
+        (icDeclared, ioNormal, ioExclusive), (icLearned, ioNormal, ioNormal),
+        (icLearned, ioHeavy, ioNormal)]:
+      let width = WidthRange(present: true, minMilli: 1000,
+        preferredMilli: 1000, ioChoice: choice, learnedIoClass: learned)
+      var decoded: LeaseRequestMessage
+      check decodeLeaseRequest(encodeLeaseRequest(requestWith(width, io)),
+        decoded)
+      check decoded.width.ioChoice == choice
+      check decoded.resources.ioClass == io
+      if choice == icLearned:
+        check decoded.width.learnedIoClass == learned
+
+  test "no choice writes the flags a minor-14 client wrote":
+    let plain = WidthRange(present: true, minMilli: 1000, preferredMilli: 1000,
+      acceptsReclaimed: true)
+    var chosen = plain
+    chosen.ioChoice = icDeclared
+    let a = encodeLeaseRequest(requestWith(plain))
+    let b = encodeLeaseRequest(requestWith(chosen))
+    check a.len == b.len
+    var differing = 0
+    for i in 0 ..< a.len:
+      if a[i] != b[i]: inc differing
+    # Only the flags word's low byte changes.
+    check differing == 1
