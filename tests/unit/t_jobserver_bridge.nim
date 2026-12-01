@@ -6,7 +6,7 @@
 ## NO MOCKS: every case is a value in and a value out. The behaviour against
 ## real tools and a real daemon is in `tests/integration/t_jobserver_command.nim`
 ## and `tests/integration/t_sub_lease_admission.nim`.
-import std/[options, os, posix, strutils, unittest]
+import std/[options, os, osproc, posix, strutils, unittest]
 
 import runquota_client
 import runquota_core
@@ -197,6 +197,69 @@ suite "following a moving width":
       check fifo.served == 2
       discard posix.close(reader)
       discard posix.close(writer)
+
+suite "giving unused width back":
+  test "at least half the tokens unused, and at least one":
+    check idleEnoughToNarrow(7, 7)
+    check idleEnoughToNarrow(7, 4)
+    check not idleEnoughToNarrow(7, 3)
+    check idleEnoughToNarrow(2, 1)
+    check idleEnoughToNarrow(1, 1)
+    # A 1-slot bridge serves no token: nothing to give back.
+    check not idleEnoughToNarrow(0, 0)
+    check not idleEnoughToNarrow(4, 0)
+
+  test "the minimum plus the tokens in use, never below one":
+    check narrowedSlots(1, 7, 7) == 1
+    check narrowedSlots(1, 7, 6) == 2
+    check narrowedSlots(2, 7, 4) == 5
+    check narrowedSlots(0, 3, 3) == 1
+    # More counted in the FIFO than served (a token returned between the
+    # two looks) is no token in use, not a negative one.
+    check narrowedSlots(1, 2, 3) == 1
+
+  when defined(posix):
+    test "the unused tokens are counted without taking any":
+      var fifo = openJobserverFifo(5)
+      defer: fifo.closeJobserverFifo()
+      check fifo.idleTokens() == 5
+      check fifo.idleTokens() == 5
+      let reader = posix.open(fifo.path.cstring, O_RDONLY or O_NONBLOCK)
+      check reader >= 0
+      var held: array[2, char]
+      check posix.read(reader, addr held[0], held.len) == 2
+      check fifo.idleTokens() == 3
+      check fifo.served == 5
+      discard posix.close(reader)
+
+  when defined(linux):
+    test "a process blocked reading the FIFO is a waiting reader":
+      var fifo = openJobserverFifo(0)
+      defer: fifo.closeJobserverFifo()
+      # A process that holds the FIFO open and sleeps: not waiting for it.
+      let sleeper = startProcess("/bin/sh", args = ["-c",
+        "exec 3<>" & quoteShell(fifo.path) & "; exec sleep 5"],
+        options = {})
+      defer: sleeper.close()
+      # A process blocked in read(2) on it, as a jobserver client is.
+      let reader = startProcess("/bin/sh", args = ["-c",
+        "exec head -c 1 " & quoteShell(fifo.path) & " >/dev/null"],
+        options = {})
+      defer: reader.close()
+      var seenReader = false
+      for _ in 0 ..< 100:
+        if tokenReaderWaiting(reader.processID, fifo.path):
+          seenReader = true
+          break
+        sleep(20)
+      check seenReader
+      check not tokenReaderWaiting(sleeper.processID, fifo.path)
+      # Its own other pipe is not the FIFO.
+      check not tokenReaderWaiting(reader.processID, fifo.path & ".other")
+      sleeper.terminate()
+      check fifo.issueTokens(1) == 1
+      check reader.waitForExit(5000) == 0
+      discard sleeper.waitForExit(5000)
 
 suite "a range asked of an older daemon":
   test "below the negotiated-widths minor, the range becomes one value":

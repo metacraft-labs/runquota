@@ -94,6 +94,7 @@
 when defined(posix):
   import std/[json, os, strtabs, strutils, unittest]
 
+  import runquota_protocol
   import nested_clients_fixture
   import ../support/reasoned_skip
 
@@ -617,7 +618,16 @@ echo "bridge-width=$RUNQUOTA_RUN_WIDTH"
 env -u MAKEFLAGS -u CARGO_MAKEFLAGS -u RUNQUOTA_JOBSERVER_FIFO timeout -k 2 5 "$RQN_CLI" run --width 1 --stats-key control -- echo control-ran
 echo "control-rc=$?"
 """)
-      let outer = daemon.runOuter(["jobserver", "--width", "1:8",
+      # The bridge must hold the whole budget while the nested run asks.
+      # A bridge that narrows itself gives its idle width back, and the
+      # nested run would then be admitted at the host, which is not what
+      # this control is about. So it is told the daemon predates client
+      # narrowing (`RUNQUOTA_TEST_ASSUME_DAEMON_MINOR`), as a bridge that
+      # keeps its grant.
+      let env = newStringTable(modeCaseSensitive)
+      for key, value in daemon.env: env[key] = value
+      env["RUNQUOTA_TEST_ASSUME_DAEMON_MINOR"] = $(ClientNarrowMinor - 1)
+      let outer = daemon.runWith(env, ["jobserver", "--width", "1:8",
         "--stats-key", "bridge", "--", "sh", script], OuterBoundSeconds)
       checkpoint outer.output
       prerequisite "bridge-width=8" in outer.output,
