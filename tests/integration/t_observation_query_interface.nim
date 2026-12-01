@@ -244,7 +244,7 @@ suite "observation_query_interface":
     let socketPath = rendezvousDir(root, endpointPolicy1) / "d.sock"
     let state = hostStateDir(root)
     let identityFile = state / "host-id"
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     check fileExists(daemonPath())
 
     putEnv("RUNQUOTA_SOCKET", socketPath)
@@ -684,7 +684,7 @@ suite "observation_query_interface":
     defer: restorePrivateBrokerPolicy(endpointPolicy3)
     let socketPath = rendezvousDir(root, endpointPolicy3) / "d.sock"
     let state = hostStateDir(root)
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
 
     putEnv("RUNQUOTA_SOCKET", socketPath)
     var daemon = startDaemon(socketPath,

@@ -181,7 +181,7 @@ suite "extension_rows_do_not_query_the_registry":
     defer: restorePrivateBrokerPolicy(endpointPolicy1)
     let socketPath = rendezvousDir(root, endpointPolicy1) / "d.sock"
     let state = hostStateDir(root)
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     require fileExists(daemonPath())
 
     putEnv("RUNQUOTA_SOCKET", socketPath)
@@ -366,7 +366,7 @@ suite "extension_rows_do_not_query_the_registry":
     defer: restorePrivateBrokerPolicy(endpointPolicy3)
     let socketPath = rendezvousDir(root, endpointPolicy3) / "d.sock"
     let state = hostStateDir(root)
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     require fileExists(daemonPath())
 
     putEnv("RUNQUOTA_SOCKET", socketPath)

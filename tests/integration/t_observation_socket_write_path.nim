@@ -29,7 +29,8 @@ import std/[json, options, os, osproc, streams, strutils, tables,
   unittest]
 
 
-from runquota_ipc import endpointDirectoryPermissions, sendFrame, receiveFrame
+from runquota_ipc import endpointDirectoryPermissions, sendFrame, receiveFrame,
+  segmentFileMode
 import runquota_client
 import runquota_core
 import runquota_observation_store
@@ -266,7 +267,7 @@ suite "observation_socket_write_path":
     # database: `--host-identity-file` moves the whole host state, and the
     # store follows it. If the daemon needed a path to capture, this path
     # would not exist at the end of the test.
-    let expectedDb = state / "observations.sqlite3"
+    let expectedDb = state / "observations" / "observations.sqlite3"
     check fileExists(daemonPath())
     check not fileExists(expectedDb)
 
@@ -376,7 +377,7 @@ suite "observation_socket_write_path":
     let socketPath = rendezvousDir(root, endpointPolicy2) / "d.sock"
     let state = hostStateDir(root)
     let identityFile = state / "host-id"
-    let expectedDb = state / "observations.sqlite3"
+    let expectedDb = state / "observations" / "observations.sqlite3"
     check fileExists(daemonPath())
 
     putEnv("RUNQUOTA_SOCKET", socketPath)
@@ -509,7 +510,7 @@ suite "observation_socket_write_path":
     let socketPath = rendezvousDir(root, endpointPolicy) / "d.sock"
     let state = hostStateDir(root)
     let identityFile = state / "host-id"
-    let defaultDb = state / "observations.sqlite3"
+    let defaultDb = state / "observations" / "observations.sqlite3"
 
     putEnv("RUNQUOTA_SOCKET", socketPath)
     var daemon = startDaemon(socketPath,
@@ -550,7 +551,7 @@ suite "observation_socket_write_path":
     let socketPath = rendezvousDir(root, endpointPolicy3) / "d.sock"
     let state = hostStateDir(root)
     let identityFile = state / "host-id"
-    let defaultDb = state / "observations.sqlite3"
+    let defaultDb = state / "observations" / "observations.sqlite3"
 
     putEnv("RUNQUOTA_SOCKET", socketPath)
     var daemon = startDaemon(socketPath,
@@ -714,7 +715,7 @@ suite "observation_socket_write_path":
     defer: restorePrivateBrokerPolicy(endpointPolicy5)
     let socketPath = rendezvousDir(root, endpointPolicy5) / "d.sock"
     let identityFile = locked / "nostate" / "host-id"
-    let expectedDb = locked / "nostate" / "observations.sqlite3"
+    let expectedDb = locked / "nostate" / "observations" / "observations.sqlite3"
 
     putEnv("RUNQUOTA_SOCKET", socketPath)
     var daemon = startDaemon(socketPath, ["--host-identity-file", identityFile])
@@ -793,7 +794,7 @@ suite "observation_socket_write_path":
         fpGroupRead, fpGroupWrite, fpGroupExec,
         fpOthersRead, fpOthersWrite, fpOthersExec})
     let identityFile = state / "host-id"
-    let expectedDb = state / "observations.sqlite3"
+    let expectedDb = state / "observations" / "observations.sqlite3"
 
     putEnv("RUNQUOTA_SOCKET", socketPath)
     var daemon = startDaemon(socketPath, ["--host-identity-file", identityFile])
@@ -837,6 +838,78 @@ suite "observation_socket_write_path":
     check store.readExecutions().len == 0
     check store.readRuns().len == 0
     closePooledConnections(expectedDb)
+
+  test "an already-provisioned host migrates its legacy store into the new subdirectory":
+    let privateOwner = bindPrivateBrokerOwnerToCaller()
+    defer: restorePrivateBrokerOwner(privateOwner)
+    # BEFORE observationDbDirName EXISTED, the default store lived
+    # directly beside the identity file. An already-provisioned host's
+    # daemon wrote there; this simulates exactly that by naming the OLD
+    # path explicitly, the one way this test can put a store where a
+    # pre-upgrade daemon would have left it without waiting for a real
+    # upgrade.
+    let root = scratchRoot("upgrade")
+    defer: removeScratchRoot(root)
+    var endpointPolicy7: PrivateBrokerCallerPolicyBinding
+    defer: restorePrivateBrokerPolicy(endpointPolicy7)
+    let socketPath = rendezvousDir(root, endpointPolicy7) / "d.sock"
+    let state = hostStateDir(root)
+    let identityFile = state / "host-id"
+    let legacyDb = state / "observations.sqlite3"
+    let newDir = state / "observations"
+    let newDb = newDir / "observations.sqlite3"
+
+    putEnv("RUNQUOTA_SOCKET", socketPath)
+    var oldDaemon = startDaemon(socketPath,
+      ["--host-identity-file", identityFile, "--observation-db", legacyDb])
+    var legacyRows = 0
+    try:
+      var client = connectDefault()
+      discard client.completeOneExecution("legacy", false)
+      discard client.observations()
+      # WHILE THE DAEMON IS STILL RUNNING: `stop` is `TerminateProcess` on
+      # Windows, with no graceful shutdown to drain the writer's queue
+      # into the file first, so a row waited for only after the daemon
+      # has already been killed may never land at all.
+      legacyRows = waitForExecutions(legacyDb, 1).len
+      client.close()
+    finally:
+      stop(oldDaemon)
+      closePooledConnections()
+    check fileExists(identityFile)
+    check fileExists(legacyDb)
+    check not dirExists(newDir)
+    check legacyRows == 1
+
+    # THE UPGRADE: the SAME identity file, no --observation-db named --
+    # the default resolution now points one directory deeper, and this
+    # daemon has never seen this host state directory before.
+    var daemon = startDaemon(socketPath, ["--host-identity-file", identityFile])
+    var migratedRows = 0
+    try:
+      check daemon.startupLines[1].contains("capture enabled")
+      var client = connectDefault()
+      discard client.completeOneExecution("after-upgrade", false)
+      discard client.observations()
+      migratedRows = waitForExecutions(newDb, 2).len
+      client.close()
+    finally:
+      stop(daemon)
+      closePooledConnections()
+
+    # MOVED, NOT COPIED: nothing is left at the old path, and the row
+    # from before the upgrade is still there alongside the new one --
+    # an upgrade that lost it would read back 1, not 2.
+    check not fileExists(legacyDb)
+    check fileExists(newDb)
+    check migratedRows == 2
+    when defined(windows):
+      # BORN NARROW: this subdirectory did not exist before this run,
+      # so narrowStoreDirectory created it -- even though the host
+      # state directory one level up already existed, already
+      # provisioned, and is never itself retrofitted.
+      check (segmentFileMode(newDir) and 0o077) == 0
+    closePooledConnections(newDb)
 
   # -------------------------------------------------------------------------
   # REFUSAL: a hostile client reporting against somebody else's lease
@@ -1146,7 +1219,7 @@ suite "observation_socket_write_path":
     defer: restorePrivateBrokerPolicy(endpointPolicy9)
     let socketPath = rendezvousDir(root, endpointPolicy9) / "d.sock"
     let state = hostStateDir(root)
-    let expectedDb = state / "observations.sqlite3"
+    let expectedDb = state / "observations" / "observations.sqlite3"
     let readyPath = root / "child-ready"
 
     putEnv("RUNQUOTA_SOCKET", socketPath)
@@ -1243,7 +1316,7 @@ suite "observation_socket_write_path":
     defer: restorePrivateBrokerPolicy(endpointPolicy10)
     let socketPath = rendezvousDir(root, endpointPolicy10) / "d.sock"
     let state = hostStateDir(root)
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
 
     putEnv("RUNQUOTA_SOCKET", socketPath)
     var daemon = startDaemon(socketPath,
