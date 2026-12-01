@@ -1360,6 +1360,50 @@ proc supportsSubLeases*(client: RunQuotaClient): bool =
   ## `SubLeaseMinor` a client takes a host lease instead.
   client.capabilities.protocolMinor >= SubLeaseMinor
 
+proc offerSubLease*(session: var RunQuotaSession; parent: LeaseId;
+                    clientCandidateId: uint64;
+                    label, commandStatsId: string;
+                    cpuMin, cpuPreferred: MilliCpu;
+                    memory: Bytes): seq[OfferedLease] =
+  ## Ask for a sub-lease of `parent` with a CPU range WITHOUT waiting: the
+  ## daemon's decision batch as it answers, which holds one decision for
+  ## `clientCandidateId` -- granted, queued or denied -- exactly as
+  ## `offerCandidates` answers a host lease. A queued sub-lease is delivered
+  ## later by `pollNextGrant` under the same candidate id, and a denial
+  ## decided later (the parent ended) the same way. For a scheduler that
+  ## keeps many requests outstanding and must not block on one; a caller
+  ## that has nothing else to do uses `requestSubLeaseWaiting`.
+  ##
+  ## Raises `RunQuotaClientError` with `lastDiagnostic` set when the daemon
+  ## refuses the request outright: `diagInvalidArgument` means the PARENT is
+  ## unusable (unknown, ended, or another owner's) and the caller may fall
+  ## back to a host lease; `diagUnsupportedVersion` that the daemon predates
+  ## sub-leases.
+  if not session.active:
+    session.client[].lastDiagnostic = diagnostic(diagInvalidArgument,
+      "session is not active")
+    raise newException(RunQuotaClientError,
+      session.client[].lastDiagnostic.message)
+  if not session.client[].supportsSubLeases():
+    session.client[].lastDiagnostic = diagnostic(diagUnsupportedVersion,
+      "daemon (protocol minor " &
+      $session.client[].capabilities.protocolMinor &
+      ") predates sub-leases")
+    raise newException(RunQuotaClientError,
+      session.client[].lastDiagnostic.message)
+  let msg = RequestSubLeaseMessage(
+    sessionId: session.id,
+    parentLeaseId: parent,
+    clientCandidateId: clientCandidateId,
+    label: label,
+    commandStatsId: commandStatsId,
+    cpuMinMilli: cpuMin.value,
+    cpuPreferredMilli: cpuPreferred.value,
+    memoryBytes: memory.value)
+  let requestId = session.client[].requestFrame(rqRequestSubLease,
+    encodeRequestSubLease(msg))
+  session.decodeDecisionBatch(session.client[].readResponse(requestId))
+
 proc requestSubLeaseWaiting*(session: var RunQuotaSession; parent: LeaseId;
                              label, commandStatsId: string;
                              cpuMin, cpuPreferred: MilliCpu;
@@ -1374,32 +1418,9 @@ proc requestSubLeaseWaiting*(session: var RunQuotaSession; parent: LeaseId;
   ## `diagInvalidArgument` means the PARENT is unusable (unknown, ended, or
   ## another owner's) and the caller may fall back to a host lease;
   ## `diagDenied` means the request can never fit the parent.
-  if not session.active:
-    session.client[].lastDiagnostic = diagnostic(diagInvalidArgument,
-      "session is not active")
-    raise newException(RunQuotaClientError,
-      session.client[].lastDiagnostic.message)
-  if not session.client[].supportsSubLeases():
-    session.client[].lastDiagnostic = diagnostic(diagUnsupportedVersion,
-      "daemon (protocol minor " &
-      $session.client[].capabilities.protocolMinor &
-      ") predates sub-leases")
-    raise newException(RunQuotaClientError,
-      session.client[].lastDiagnostic.message)
   let candidateId = session.client[].nextRequestId + 1'u64
-  let msg = RequestSubLeaseMessage(
-    sessionId: session.id,
-    parentLeaseId: parent,
-    clientCandidateId: candidateId,
-    label: label,
-    commandStatsId: commandStatsId,
-    cpuMinMilli: cpuMin.value,
-    cpuPreferredMilli: cpuPreferred.value,
-    memoryBytes: memory.value)
-  let requestId = session.client[].requestFrame(rqRequestSubLease,
-    encodeRequestSubLease(msg))
-  let decisions = session.decodeDecisionBatch(
-    session.client[].readResponse(requestId))
+  let decisions = session.offerSubLease(parent, candidateId, label,
+    commandStatsId, cpuMin, cpuPreferred, memory)
   var queued = false
   for decision in decisions:
     if decision.clientCandidateId == candidateId:
