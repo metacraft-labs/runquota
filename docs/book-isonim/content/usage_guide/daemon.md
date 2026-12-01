@@ -157,6 +157,43 @@ A `runquotad` older than `pressure-hold-grants` refuses a file that sets it,
 as it refuses an unknown key: it does not start, and a reload is refused.
 Upgrade the daemon before setting it.
 
+
+A second gate watches the disk. CPU pressure says runnable threads wait for
+a processor; I/O pressure says tasks wait for storage, and only the second
+says that more CPU-bound work fits while more disk-bound work does not. The
+I/O gate reads, on Linux, the *full* `avg10` of `/proc/pressure/io` (the
+share of time every task was stalled on I/O at once, so saturation rather
+than mere activity), on macOS the busy share of the block-storage drivers,
+and on Windows `\PhysicalDisk(_Total)\% Idle Time` (busy = 100 − idle). It
+closes above `io-pressure-high` (default 60) and opens below
+`io-pressure-low` (default 30). While it is closed, a request whose I/O
+class is `io-heavy` or `exclusive-io` waits (`waiting on I/O pressure`),
+and every other request is admitted as before, so idle processors keep
+filling with work that does not need the disk. It has no floor, and it
+shares `pressure-max-hold` with the CPU gate: one timer per request,
+whichever gate held it, and at most one request let through per interval
+host-wide. Reading the signal is the `io-pressure` measurement, off by
+default: start the daemon with `--measurement io-pressure=on` to use the
+gate. `runquota status --json` reports it under `io_pressure`.
+
+A request's I/O class is `normal` unless something says otherwise. A
+client can declare one (`runquota run --io-class io-heavy`,
+`runquota acquire --io-class ...`, or the C ABI), and a declared
+`io-heavy` or `exclusive-io` class is also charged I/O slots (one, or all
+of them). The daemon also learns the class from each command's finishes:
+one whose I/O rate is above `io-heavy-rate` (default `64MiB/s`) is learned
+`io-heavy`. A learned class is applied to a request sent as `normal`, and
+it is judged by the I/O gate only, never charged an I/O slot.
+`runquota leases --json` shows each lease's effective `io_class` and
+whether it was learned (`io_class_learned`).
+
+```toml
+[admission]
+io-pressure-high = "60"
+io-pressure-low = "30"
+io-heavy-rate = "64MiB/s"
+```
+
 A `runquotad` older than this table refuses a file that has it: it does not
 start, and a reload is refused with the budget in force unchanged. Upgrade
 the daemon before adding the table.

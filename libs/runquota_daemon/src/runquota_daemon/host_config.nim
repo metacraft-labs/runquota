@@ -33,6 +33,7 @@ import std/[options, os, strutils, tables]
 
 import runquota_core/memory_cap
 import ./cpu_pressure
+import ./io_pressure
 
 when defined(posix):
   import std/posix
@@ -272,6 +273,16 @@ type
       ## is closed, host leases are still granted as long as what the ledger
       ## charges running host leases is below it. Absent: a quarter of the
       ## CPU budget, at least one slot.
+    ioPressureHighPct*: Option[float64]
+    ioPressureLowPct*: Option[float64]
+      ## `[admission] io-pressure-high` / `io-pressure-low`, percentages
+      ## 0..100 of the I/O pressure signal (`io_pressure`), low not above
+      ## high once the defaults (60, 30) fill an absent one.
+    ioHeavyRateBytes*: Option[uint64]
+      ## `[admission] io-heavy-rate`, bytes per second: a command whose
+      ## learned I/O rate is above it is learned `io-heavy`. Absent:
+      ## `DefaultIoHeavyRateBytes`. The daemon runs no disk benchmark of its
+      ## own; a host whose storage sustains much more (or less) sets it.
     pressureMaxHoldMillis*: Option[int64]
       ## `[admission] pressure-max-hold`, a positive duration: how long the
       ## first request the gate holds may wait before it is granted at its
@@ -401,6 +412,45 @@ proc parseQuoted(raw, path: string; lineNo: int): string =
   if '"' in result or '\\' in result:
     fail(path, lineNo, "unsupported string `" & text & "`: quotes and " &
       "escapes inside a string are outside the supported subset")
+
+const
+  DefaultIoHeavyRateBytes* = 64'u64 * 1024'u64 * 1024'u64
+    ## `admission.io-heavy-rate` when the file does not set it: 64 MiB/s.
+
+proc parseByteRate*(raw: string; bytes: var uint64): bool =
+  ## A positive byte rate: a whole number with an optional unit
+  ## (`KiB`, `MiB`, `GiB`, `KB`, `MB`, `GB`, any case) and an optional
+  ## `/s`: `67108864`, `64MiB`, `64MiB/s`, `500 MB/s`. False for zero,
+  ## anything else, or a value that overflows.
+  var text = raw.strip().replace("_", "")
+  if text.toLowerAscii().endsWith("/s"):
+    text = text[0 ..< text.len - 2].strip()
+  var multiplier = 1'u64
+  let lower = text.toLowerAscii()
+  for (suffix, factor) in [("gib", 1024'u64 * 1024'u64 * 1024'u64),
+                           ("mib", 1024'u64 * 1024'u64),
+                           ("kib", 1024'u64),
+                           ("gb", 1_000_000_000'u64),
+                           ("mb", 1_000_000'u64),
+                           ("kb", 1_000'u64)]:
+    if lower.endsWith(suffix):
+      text = text[0 ..< text.len - suffix.len].strip()
+      multiplier = factor
+      break
+  if text.len == 0:
+    return false
+  for ch in text:
+    if ch notin {'0' .. '9'}:
+      return false
+  var base = 0'u64
+  try:
+    base = uint64(parseBiggestUInt(text))
+  except ValueError:
+    return false
+  if base == 0'u64 or base > high(uint64) div multiplier:
+    return false
+  bytes = base * multiplier
+  true
 
 proc parsePercent(key, value, path: string; lineNo: int): float64 =
   ## A quoted decimal percentage from 0 to 100 (`"10"`, `"2.5"`), as the
@@ -714,6 +764,16 @@ proc parseHostConfig*(text, path: string;
         let pct = parsePercent(key, value, path, lineNo)
         if key == "pressure-high": result.pressureHighPct = some(pct)
         else: result.pressureLowPct = some(pct)
+      of "io-pressure-high", "io-pressure-low":
+        let pct = parsePercent(key, value, path, lineNo)
+        if key == "io-pressure-high": result.ioPressureHighPct = some(pct)
+        else: result.ioPressureLowPct = some(pct)
+      of "io-heavy-rate":
+        var rate = 0'u64
+        if not parseByteRate(parseQuoted(value, path, lineNo), rate):
+          fail(path, lineNo, "io-heavy-rate must be a positive byte rate " &
+            "such as \"64MiB/s\" or \"500MB/s\", got " & value)
+        result.ioHeavyRateBytes = some(rate)
       of "pressure-floor":
         let raw = parseQuoted(value, path, lineNo)
         var milli = 0'u64
@@ -757,7 +817,8 @@ proc parseHostConfig*(text, path: string;
         fail(path, lineNo, "unknown key `" & key & "` in [admission]; " &
           "expected order, max-wait, share-between-users, predictive, " &
           "horizon, pressure-high, pressure-low, pressure-floor, " &
-          "pressure-max-hold, pressure-hold-grants or oversubscription")
+          "pressure-max-hold, pressure-hold-grants, io-pressure-high, " &
+          "io-pressure-low, io-heavy-rate or oversubscription")
     of "memory":
       # The memory-heavy admission rules (reprobuild-pm
       # `spec/RunQuota-Host-Configuration.md`, the 2026-11-28 `[memory]`
@@ -923,6 +984,12 @@ proc parseHostConfig*(text, path: string;
     fail(path, lineNo, "admission pressure-low (" & $low &
       ") is above pressure-high (" & $high & "); the gate opens below " &
       "pressure-low and closes above pressure-high")
+  let ioHigh = result.ioPressureHighPct.get(DefaultIoPressureHighPct)
+  let ioLow = result.ioPressureLowPct.get(DefaultIoPressureLowPct)
+  if ioLow > ioHigh:
+    fail(path, lineNo, "admission io-pressure-low (" & $ioLow &
+      ") is above io-pressure-high (" & $ioHigh & "); the I/O gate opens " &
+      "below io-pressure-low and closes above io-pressure-high")
   # The same for the memory levels: a critical level below the warning one
   # would name a level the host could never be at.
   let warning = result.memoryWarningPct.get(DefaultMemoryWarningPct)
@@ -1101,7 +1168,8 @@ proc parseHostConfigKey*(key: string): HostConfigKey =
       "admission.predictive, admission.horizon, admission.pressure-high, " &
       "admission.pressure-low, admission.pressure-floor, " &
       "admission.pressure-max-hold, admission.pressure-hold-grants, " &
-      "admission.oversubscription, " &
+      "admission.io-pressure-high, admission.io-pressure-low, " &
+      "admission.io-heavy-rate, admission.oversubscription, " &
       "reservation.CLASS.cpu-milli, reservation.CLASS.memory-bytes, " &
       "reservation.CLASS.lend, enforcement.cgroups, enforcement.job-priority, " &
       "enforcement.qos, enforcement.memoryCap, enforcement.memoryCapFactor, " &
@@ -1121,11 +1189,13 @@ proc parseHostConfigKey*(key: string): HostConfigKey =
     if result.name notin ["order", "max-wait", "share-between-users",
         "predictive", "horizon", "pressure-high", "pressure-low",
         "pressure-floor", "pressure-max-hold", "pressure-hold-grants",
+        "io-pressure-high", "io-pressure-low", "io-heavy-rate",
         "oversubscription"]:
       raise newException(HostConfigError, "unknown key `" & key &
         "`; [admission] has order, max-wait, share-between-users, " &
         "predictive, horizon, pressure-high, pressure-low, pressure-floor, " &
-        "pressure-max-hold, pressure-hold-grants and oversubscription")
+        "pressure-max-hold, pressure-hold-grants, io-pressure-high, " &
+        "io-pressure-low, io-heavy-rate and oversubscription")
   of "enforcement":
     if result.name notin ["cgroups", "job-priority", "qos", "memoryCap",
         "memoryCapFactor"]:

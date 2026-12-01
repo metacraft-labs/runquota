@@ -152,6 +152,11 @@ proc defaultDaemonConfig*(endpoint = defaultEndpoint();
     pressureHoldGrantsLimit: 0'u32,
     pressureLowPct: DefaultPressureLowPct,
     cpuPressureFile: DefaultCpuPressureFile,
+    ioPressureHighPct: DefaultIoPressureHighPct,
+    ioPressureLowPct: DefaultIoPressureLowPct,
+    ioHeavyRateBytes: DefaultIoHeavyRateBytes,
+    ioPressureFile: DefaultIoPressureFile,
+    ioPressureOn: measureIoPressure in defaultMeasurements(),
     hostBusyFile: ""
   )
 
@@ -183,6 +188,8 @@ proc daemonMeasurements*(config: DaemonConfig): MeasurementSet =
     result.incl(measureAmbientSampling)
   if config.metricsTextfilePath.len > 0:
     result.incl(measureMetricsExport)
+  if config.ioPressureOn:
+    result.incl(measureIoPressure)
 
 proc applyDaemonMeasurementSwitches*(config: var DaemonConfig;
                                      switches: openArray[string]): string =
@@ -222,6 +229,7 @@ proc applyDaemonMeasurementSwitches*(config: var DaemonConfig;
   if measureMetricsExport in namedOn and config.metricsTextfilePath.len == 0:
     return "--measurement metrics-export=on needs --metrics-textfile PATH"
   config.captureOn = measureCapture in measurements
+  config.ioPressureOn = measureIoPressure in measurements
   if measureAmbientSampling notin measurements:
     config.ambientSampleIntervalMillis = 0
   if measureMetricsExport notin measurements:
@@ -244,6 +252,10 @@ proc applyPredictiveKeys(config: var DaemonConfig; host: HostConfig) =
     host.pressureMaxHoldMillis.get(DefaultPressureMaxHoldMillis)
   config.pressureHoldGrantsLimit = host.pressureHoldGrantsLimit.get(0'u32)
   config.pressureLowPct = host.pressureLowPct.get(DefaultPressureLowPct)
+  config.ioPressureHighPct =
+    host.ioPressureHighPct.get(DefaultIoPressureHighPct)
+  config.ioPressureLowPct = host.ioPressureLowPct.get(DefaultIoPressureLowPct)
+  config.ioHeavyRateBytes = host.ioHeavyRateBytes.get(DefaultIoHeavyRateBytes)
   # `[memory]`, the memory-heavy grant rule's floor and levels: file-only
   # keys like the ones above, recomputed on every reload.
   config.memoryFloorBytes = host.memoryFloorBytes.get(DefaultMemoryFloorBytes)
@@ -880,6 +892,7 @@ proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
   effectiveConfig.observationDbPath = effectiveObservationDbPath(config)
   result = RunQuotaDaemon(
     config: effectiveConfig,
+    ioPressureReader: initIoPressureReader(effectiveConfig.ioPressureFile),
     state: dsStarting,
     namespaces: currentNamespaces(),
     nextSessionId: 1'u64,
@@ -2166,6 +2179,28 @@ proc waitingDiagnostic(daemon: var RunQuotaDaemon;
   if daemon.memoryPass.held.hasKey(lease.id.value):
     # Held by the memory-heavy grant rule in this pass: its figures.
     return daemon.memoryPass.held[lease.id.value]
+  if lease.id.value in daemon.gateHeldIds and
+      lease.id.value in daemon.ioGateHeldIds:
+    # Held by both gates: the one timer lets it through past both.
+    return diagnostic(diagDenied, "waiting on CPU and I/O pressure",
+      "the CPU pressure gate is closed (last reading " &
+      $daemon.cpuPressure.lastSample.someAvg10Pct & "%) and so is the I/O " &
+      "pressure gate (last reading " &
+      $daemon.ioPressure.lastSample.someAvg10Pct & "%, and this request is " &
+      $lease.effectiveIoClass & (if lease.ioClassLearned: ", learned" else: "") &
+      "); a request held for admission.pressure-max-hold is let through, " &
+      "one per interval")
+  if lease.id.value in daemon.ioGateHeldIds:
+    # Held by the I/O pressure gate: the disk is saturated and this request
+    # would add to its queue. Work that is not I/O-heavy goes ahead.
+    return diagnostic(diagDenied, "waiting on I/O pressure",
+      "the I/O pressure gate is closed (it closed above " &
+      "admission.io-pressure-high and opens below admission.io-pressure-low; " &
+      "last reading " & $daemon.ioPressure.lastSample.someAvg10Pct &
+      "%) and this request is " & $lease.effectiveIoClass &
+      (if lease.ioClassLearned: " (learned for its command)" else: "") &
+      "; a request held for admission.pressure-max-hold is let through, " &
+      "one per interval")
   if lease.id.value in daemon.gateHeldIds:
     # Fits the ledger, held by the CPU pressure gate.
     return diagnostic(diagDenied, "waiting on CPU pressure",
@@ -2622,6 +2657,27 @@ proc admissionPredictionJson(daemon: RunQuotaDaemon): string =
     ",\"last_reclaim_decision\":" & jsonEscape(daemon.lastReclaimDecision) &
     "}"
 
+proc ioPressureJson(daemon: RunQuotaDaemon): string =
+  ## The I/O pressure gate as in force: whether the signal is measured, its
+  ## source and last reading, the thresholds, the gate's state, and the
+  ## requests it held in the last pass. The timer it shares with the CPU
+  ## gate is reported once, under `admission_prediction`.
+  let gate = daemon.ioPressure
+  let available = gate.read and gate.lastSample.available
+  "{\"measured\":" & $daemon.config.ioPressureOn &
+    ",\"source\":" & jsonEscape(daemon.config.ioPressureFile) &
+    ",\"read\":" & $gate.read &
+    ",\"available\":" & $available &
+    ",\"full_avg10_pct\":" &
+      (if available: $gate.lastSample.someAvg10Pct else: "null") &
+    ",\"detail\":" & jsonEscape(gate.lastSample.detail) &
+    ",\"high_pct\":" & $daemon.config.ioPressureHighPct &
+    ",\"low_pct\":" & $daemon.config.ioPressureLowPct &
+    ",\"gate_closed\":" & $gate.closed &
+    ",\"closures\":" & $gate.closures &
+    ",\"held\":" & $daemon.ioGateHeldIds.len &
+    ",\"io_heavy_rate_bytes\":" & $daemon.config.ioHeavyRateBytes & "}"
+
 proc virtualMachinesJson(daemon: RunQuotaDaemon): string =
   ## Every registered VM, with what it is charged and why
   ## (`vm_records.virtualMachineJson`), ordered by lease id.
@@ -2825,6 +2881,7 @@ proc statusJson(daemon: RunQuotaDaemon): string =
       metricsTextfileJson(daemon.config)) &
     ",\"pressure\":" & daemon.pressureJson(psAll, "") &
     ",\"admission_prediction\":" & daemon.admissionPredictionJson() &
+    ",\"io_pressure\":" & daemon.ioPressureJson() &
     # `[machine] write_bytes_per_sec`: reported, never admitted against.
     ",\"write_bytes_per_sec\":" &
       (if daemon.config.writeBytesPerSec > 0: $daemon.config.writeBytesPerSec
@@ -2855,6 +2912,11 @@ proc leasesJson(daemon: RunQuotaDaemon; onlySession = sessionId(0)): string =
       "\"state\":" & jsonEscape(lease.state.stateName) & "," &
       "\"purpose\":" & jsonEscape(lease.purpose.purposeName) & "," &
       "\"resources\":" & inspectionResourceJson(lease.resources) & "," &
+      # THE CLASS THE I/O GATE JUDGES IT BY, beside the one it is charged
+      # by (`resources.io_class`, as the client sent it): a learned class
+      # is judged by the gate only and charges no IO slot.
+      "\"io_class\":" & jsonEscape($lease.effectiveIoClass) & "," &
+      "\"io_class_learned\":" & $lease.ioClassLearned & "," &
       "\"peak_memory_bytes\":" & $lease.peakMemoryBytes & "," &
       "\"process_count\":" & $lease.processCount & "," &
       # WHICH PROCESS A `supervisor_lost` LEASE IS WAITING FOR. Without it an
@@ -4069,7 +4131,9 @@ proc createQueuedLease(daemon: var RunQuotaDaemon; sessionId: SessionId;
     className: daemon.groupFor(session.groupKey).className,
     queuedAtMillis: monoMillis(),
     queuedAtMicros: monoMicros(),
-    requestedAtUnixMillis: unixMillisNow()
+    requestedAtUnixMillis: unixMillisNow(),
+    effectiveIoClass: resources.ioClass,
+    ioClassLearned: false
   )
   daemon.leases[id.value] = result
   daemon.capacity.touchGroup(session.groupKey, result.queuedAtMillis)
@@ -5198,6 +5262,16 @@ proc refreshCpuPressure(daemon: var RunQuotaDaemon; now: int64) =
     daemon.cpuPressure.observe(readCpuPressure(daemon.config.cpuPressureFile),
       daemon.config.pressureHighPct, daemon.config.pressureLowPct, now)
 
+proc refreshIoPressure(daemon: var RunQuotaDaemon; now: int64) =
+  ## Read the I/O pressure signal into its gate, at most every
+  ## `CpuPressureReadIntervalMillis` (500 ms), and only where a pass has an
+  ## io-heavy or exclusive-io request to judge. With the `io-pressure`
+  ## measurement off nothing is read, and the gate (never read) holds
+  ## nothing.
+  if daemon.config.ioPressureOn and daemon.ioPressure.due(now):
+    daemon.ioPressure.observe(daemon.ioPressureReader.read(),
+      daemon.config.ioPressureHighPct, daemon.config.ioPressureLowPct, now)
+
 proc isHostLeaseHolding(lease: LeaseRow): bool =
   lease.parentLeaseId == 0'u64 and
     lease.state in {leaseStateGranted, leaseStateStarting, leaseStateRunning}
@@ -5702,6 +5776,32 @@ proc hostChargedCpuMilli(daemon: RunQuotaDaemon): uint64 =
     if lease.parentLeaseId == 0'u64 and lease.state.isResourceActive:
       result += uint64(lease.resources.cpu.value)
 
+proc isIoHeavy(lease: LeaseRow): bool =
+  ## Whether the I/O pressure gate judges this request: its effective
+  ## class (declared, or learned) is io-heavy or exclusive-io.
+  lease.effectiveIoClass in {ioHeavy, ioExclusive}
+
+proc ioGateInForce(daemon: var RunQuotaDaemon; id: uint64; now: int64): bool =
+  ## Whether the I/O pressure gate holds back this request (reprobuild-pm
+  ## Build-Engine-And-Scheduler.md, § Resource Vectors, "I/O pressure as
+  ## an admission input", approved 2026-12-01), before the shared timer is
+  ## looked at. Only an io-heavy or exclusive-io request is judged, on
+  ## either path (fitting the ledger or admitted into the tail); every
+  ## other request passes, so the CPUs held I/O work would have used go to
+  ## the next request in order (backfill). No floor: a saturated disk is
+  ## the reason to hold I/O-heavy work whoever saturated it. The signal is
+  ## read only here, for such a request, and an open gate or no signal
+  ## (the `io-pressure` measurement off included) holds nothing.
+  if not daemon.leases[id].isIoHeavy:
+    return false
+  daemon.refreshIoPressure(now)
+  daemon.ioPressure.lastSample.available and daemon.ioPressure.closed
+
+proc noteIoGateHeld(daemon: var RunQuotaDaemon; id: uint64) =
+  ## The I/O gate held this request in this pass: named in its queue
+  ## diagnostic and counted under `io_pressure.held`.
+  daemon.ioGateHeldIds.incl(id)
+
 proc gateClosedNow(daemon: RunQuotaDaemon): bool =
   ## The gate as last read: closed on a signal that was available.
   daemon.cpuPressure.lastSample.available and daemon.cpuPressure.closed
@@ -5949,6 +6049,7 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
   var charged = daemon.hostChargedCpuMilli()
   daemon.gateHeldInLastPass = 0'u64
   daemon.gateHeldIds.clear()
+  daemon.ioGateHeldIds.clear()
   while promoted < maxDecisions and plan.next(candidate):
     daemon.memoryPass.reached.incl(candidate.id)
     var lease = daemon.leases[candidate.id]
@@ -5971,14 +6072,26 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
     # no host memory sample however many passes it waits through; only the
     # one its timer lets through goes on to the memory check.
     var onGateTimer = false
-    if fitsLedger and daemon.cpuGateInForce(now, charged):
-      if not daemon.gateTimerDue(candidate.id, now,
-          daemon.cpuPressure.closedAtMillis):
-        # HELD BY CPU PRESSURE, not by capacity: the processors are busy
-        # with work the ledger does not see. It does not hold capacity for
-        # itself (no `headWaiter`: narrowing a lease would not help), and
-        # nothing is widened while anything waits.
-        daemon.noteGateHeld(candidate.id)
+    let heldByCpu = fitsLedger and daemon.cpuGateInForce(now, charged)
+    let heldByIo = (fitsLedger or reclaimable > 0'u32) and
+      daemon.ioGateInForce(candidate.id, now)
+    if heldByCpu or heldByIo:
+      let closedAt = max(
+        (if heldByCpu: daemon.cpuPressure.closedAtMillis else: 0'i64),
+        (if heldByIo: daemon.ioPressure.closedAtMillis else: 0'i64))
+      if not daemon.gateTimerDue(candidate.id, now, closedAt):
+        # HELD BY PRESSURE, not by capacity: the processors are busy with
+        # work the ledger does not see (the CPU gate), or the disk is
+        # saturated and this request is I/O-heavy (the I/O gate). It does
+        # not hold capacity for itself (no `headWaiter`: narrowing a lease
+        # would not help, and the CPUs it would have used go to the next
+        # request, backfill), and nothing is widened while anything waits.
+        if heldByCpu:
+          daemon.noteGateHeld(candidate.id)
+        else:
+          inc daemon.gateHeldInLastPass
+        if heldByIo:
+          daemon.noteIoGateHeld(candidate.id)
         waiting = true
         continue
       onGateTimer = true
@@ -6015,6 +6128,10 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
         lease.growOrder = daemon.nextQueueOrder
         inc daemon.nextQueueOrder
       daemon.leases[candidate.id] = lease
+      if onGateTimer:
+        # An io-heavy request admitted into the tail past the closed I/O
+        # gate on the shared timer.
+        daemon.noteGateTimerGrant(candidate.id, now)
       daemon.grantQueuedLease(candidate.id, false)
       daemon.noteGrantInPass(lease.resources.memory.value)
       charged += uint64(width)

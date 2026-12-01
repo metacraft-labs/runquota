@@ -9,9 +9,15 @@ type
   MonotonicMillis* = distinct uint64
 
   IoClass* = enum
-    ioNormal
-    ioHeavy
-    ioExclusive
+    ## A request's I/O weight (reprobuild-pm Build-Engine-And-Scheduler.md,
+    ## § Resource Vectors). The string is the one spelling of the CLI's
+    ## `--io-class` and of inspection output. The wire carries the ordinal.
+    ioNormal = "normal"
+    ioHeavy = "io-heavy"
+      ## Charged one IO slot when declared; held by a closed I/O pressure
+      ## gate whether declared or learned.
+    ioExclusive = "exclusive-io"
+      ## Charged every IO slot when declared; held like io-heavy.
 
   CaptureCompleteness* = enum
     ## Per-run and per-row honesty about whether the observation window is

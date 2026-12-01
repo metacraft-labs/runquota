@@ -12,6 +12,7 @@ import ./cpu_shape
 import ./capacity_metrics
 import ./admission_counters
 import ./cpu_pressure
+import ./io_pressure
 import ./peer_namespaces
 import ./vm_records
 import ./host_config
@@ -19,6 +20,7 @@ import ./host_config
 export cpu_shape
 export vm_records
 export cpu_pressure
+export io_pressure
 export capacity_metrics
 export admission_counters
 export peer_namespaces
@@ -319,6 +321,21 @@ type
     cpuPressureFile*: string
       ## Where the CPU pressure signal is read (`--cpu-pressure-file`,
       ## default `/proc/pressure/cpu`).
+    ioPressureHighPct*: float64
+    ioPressureLowPct*: float64
+      ## `admission.io-pressure-high` / `io-pressure-low` (defaults 60 and
+      ## 30): the I/O pressure gate closes above the first and opens below
+      ## the second (`io_pressure`), separately from the CPU gate.
+    ioPressureFile*: string
+      ## Where the I/O pressure signal is read (`--io-pressure-file`, read
+      ## as PSI text; the default `/proc/pressure/io` means the platform's
+      ## native signal, `io_pressure.IoPressureReader`).
+    ioHeavyRateBytes*: uint64
+      ## `admission.io-heavy-rate` (default 64 MiB/s): a command whose
+      ## learned I/O rate is above it is learned `io-heavy`.
+    ioPressureOn*: bool
+      ## Whether the `io-pressure` measurement is on. Off, the I/O signal
+      ## is never read and the I/O gate holds nothing.
     hostBusyFile*: string
       ## `--host-cpu-busy-file`: where predictive admission reads the host's
       ## busy CPU share (a percentage) instead of the ambient sampler's
@@ -555,13 +572,23 @@ type
       ## Arrival order among growth candidates: taken from the queue-order
       ## counter when the lease last fell below the width it grows towards.
     gateHeldSinceMillis*: int64
-      ## When the CPU pressure gate first held this queued request
-      ## (monotonic; 0: not held). Kept per request, so fairness reordering
-      ## the queue does not restart anyone's wait; restarted when it
-      ## predates the gate's current closure (`gateTimerDue`).
+      ## When a pressure gate (CPU or I/O, ONE time per request whichever
+      ## held it) first held this queued request (monotonic; 0: not held).
+      ## Kept per request, so fairness reordering the queue does not
+      ## restart anyone's wait; restarted when it predates the latest
+      ## closure of the gates that hold it (`gateTimerDue`).
     grantedOnGateTimer*: bool
-      ## Granted past a closed CPU pressure gate because it had waited
-      ## `pressure-max-hold` (inspection says so).
+      ## Granted past a closed pressure gate (CPU or I/O) because it had
+      ## waited `pressure-max-hold` (inspection says so).
+    effectiveIoClass*: IoClass
+      ## The I/O class the I/O pressure gate judges this request by: the
+      ## class the client sent, or, for one sent as `normal` by a client
+      ## that chose none, the class learned for its command stats key.
+    ioClassLearned*: bool
+      ## Whether ``effectiveIoClass`` was learned. A learned class is judged
+      ## only by the I/O gate and charges no IO slot (``resources.ioClass``
+      ## stays as the client sent it); a class the client sent keeps the IO
+      ## slot charge.
     chargeSinceMillis*: int64
       ## Monotonic milliseconds since which `resources.cpu` has been the
       ## charge; the group's CPU-time counter integrates each charge over
@@ -969,8 +996,15 @@ type
     cpuPressure*: CpuPressureGate
       ## The CPU pressure gate (reclaimed admission, widening, and since the
       ## 2026-12-01 amendment declared-width grants above the floor).
+    ioPressure*: CpuPressureGate
+      ## The I/O pressure gate: the same hysteresis on the I/O signal, with
+      ## its own thresholds. It holds only io-heavy and exclusive-io work.
+    ioPressureReader*: IoPressureReader
+      ## What reads the I/O signal (it keeps state between reads on macOS
+      ## and Windows, whose figures are rates).
     gateTimerGrantTimes*: seq[int64]
-      ## When the CPU pressure gate let requests through on their timer
+      ## When a pressure gate (CPU or I/O: the timer is SHARED) let requests
+      ## through on their timer
       ## (monotonic), the last `pressure-max-hold` of them and no older: a
       ## SLIDING window, so at most `pressure-hold-grants` such grants fall
       ## in any `pressure-max-hold` (a fixed interval would let nearly twice
@@ -980,6 +1014,9 @@ type
       ## Requests the gate held in the last admission pass.
     gateHeldIds*: HashSet[uint64]
       ## Which they were, so their queue diagnostic says why they wait.
+      ## Held by the CPU gate.
+    ioGateHeldIds*: HashSet[uint64]
+      ## Held by the I/O gate in the last pass (a request can be in both).
     gateTimerGrants*: uint64
       ## Requests granted since start because they had waited
       ## `pressure-max-hold` under a closed gate.

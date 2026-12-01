@@ -370,7 +370,7 @@ suite "e2e_runquota_multi_client_fairness":
       let ioBoundSnapshot = runCli(["leases", "--json"])
       check ioBoundSnapshot.contains("io-heavy-active")
       check ioBoundSnapshot.contains("io-heavy-queued")
-      check ioBoundSnapshot.contains("\"io_class\":\"ioHeavy\"")
+      check ioBoundSnapshot.contains("\"io_class\":\"io-heavy\"")
       check ioBoundSnapshot.contains("\"state\":\"queued\"")
 
       let nonIoDecisions = sessionOther.offerAndReceive([
@@ -387,7 +387,7 @@ suite "e2e_runquota_multi_client_fairness":
       check mixedStatus.queuedLeases == 1'u32
       let mixedSnapshot = runCli(["leases", "--json"])
       check mixedSnapshot.contains("non-io-while-io-queued")
-      check mixedSnapshot.contains("\"io_class\":\"ioNormal\"")
+      check mixedSnapshot.contains("\"io_class\":\"normal\"")
 
       finishLease(nonIo, progressOther)
       let afterNonIoProgress = readStatus()

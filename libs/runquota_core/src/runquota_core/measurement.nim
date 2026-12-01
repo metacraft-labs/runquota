@@ -63,6 +63,11 @@ type
       ## declarations made once per session and are not behind it.
     measureMetricsExport = "metrics-export"
       ## Daemon: the periodic metrics text file for capacity tools.
+    measureIoPressure = "io-pressure"
+      ## Daemon: the host I/O pressure signal behind the I/O admission gate
+      ## (Linux PSI `full` avg10 of `/proc/pressure/io`, the macOS IOKit
+      ## block-storage busy share, Windows `% Idle Time`). Off, the signal
+      ## is never read and the I/O gate holds nothing.
 
   MeasurementSide* = enum
     ## Where a measurement is taken, and therefore where its switch is read.
@@ -118,6 +123,11 @@ const
     # IMPLEMENTED, AND OFF BY DEFAULT: the daemon writes the file only
     # where `runquotad --metrics-textfile PATH` names one.
     measureMetricsExport: MeasurementInfo(side: measuredByDaemon,
+      implemented: true, defaultOn: false),
+    # IMPLEMENTED, AND OFF BY DEFAULT until the overhead gate passes with
+    # it on: one file or counter read per admission pass that has an
+    # I/O-heavy request to judge, at most every 500 ms.
+    measureIoPressure: MeasurementInfo(side: measuredByDaemon,
       implemented: true, defaultOn: false),
   ]
 

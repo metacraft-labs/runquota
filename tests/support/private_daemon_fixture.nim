@@ -136,7 +136,9 @@ when defined(posix):
     ## as it was before the pressure gate (and makes no reclaimed grant), so
     ## a widening test does not pass or fail with the shared host's own CPU
     ## pressure. A test about the gate writes the file (or passes its own
-    ## `--cpu-pressure-file`, which comes later and wins).
+    ## `--cpu-pressure-file`, which comes later and wins). The I/O pressure
+    ## signal likewise (`--io-pressure-file`, `root/io-pressure`): an I/O
+    ## gate test writes it; every other test reads no host disk pressure.
     result = @["--socket", socket,
       "--host-config", root / "host.toml",
       "--host-identity-file", root / "host-id",
@@ -144,7 +146,8 @@ when defined(posix):
       "--no-write-stats",
       "--ambient-sample-interval-millis", "0",
       "--memory-pressure-source", "unavailable",
-      "--cpu-pressure-file", root / "cpu-pressure"]
+      "--cpu-pressure-file", root / "cpu-pressure",
+      "--io-pressure-file", root / "io-pressure"]
     for arg in extra: result.add(arg)
 
   proc launch*(root, socket: string; env: StringTableRef;

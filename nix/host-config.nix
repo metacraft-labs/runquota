@@ -50,6 +50,15 @@ let
   };
   # A decimal percentage from 0 to 100, as the file quotes it.
   percent = types.strMatching "(100(\\.0+)?|[1-9]?[0-9](\\.[0-9]+)?)";
+  # A positive byte rate as `parseByteRate` reads it: a whole number, an
+  # optional unit and an optional `/s` (`"64MiB/s"`, `"500MB"`).
+  byteRate =
+    types.addCheck
+      (types.strMatching "[0-9]{1,19} ?([KMG]i?B|[kmg]i?b)?(/s)?")
+      (text: builtins.match "0+ ?([KMG]i?B|[kmg]i?b)?(/s)?" text == null)
+    // {
+      description = "positive byte rate such as \"64MiB/s\" or \"500MB/s\"";
+    };
   # A decimal fraction from 0 to 1 with at most three decimals.
   fraction = types.strMatching "(0(\\.[0-9]{1,3})?|1(\\.0{1,3})?)";
   # The memory-cap factor as the file writes it (a bare number, at most
@@ -91,6 +100,9 @@ let
   # reader fills an absent threshold with them before it compares the two.
   defaultPressureHigh = "22";
   defaultPressureLow = "14";
+  # `DefaultIoPressureHighPct` / `DefaultIoPressureLowPct`, likewise.
+  defaultIoPressureHigh = "60";
+  defaultIoPressureLow = "30";
 
   # `DefaultMemoryWarningPct` / `DefaultMemoryCriticalPct` of the daemon,
   # filled in the same way before `warning` and `critical` are compared.
@@ -261,6 +273,19 @@ in
           of the budget, at least 2. Rendered
           quoted.
         '';
+        ioPressureHigh = nullable percent ''
+          `[admission] io-pressure-high`: the I/O pressure (Linux PSI `full`
+          avg10, the disk busy share on macOS and Windows), a percentage,
+          above which io-heavy and exclusive-io requests are held.
+        '';
+        ioPressureLow = nullable percent ''
+          `[admission] io-pressure-low`: the I/O pressure below which they
+          are admitted again. Not above `ioPressureHigh`.
+        '';
+        ioHeavyRate = nullable byteRate ''
+          `[admission] io-heavy-rate`: the learned I/O rate above which a
+          command is learned io-heavy, such as `"64MiB/s"`.
+        '';
         oversubscription = nullable fraction ''
           `[admission] oversubscription`: the CPU oversubscription target, a
           fraction of the budget from `"0"` to `"1"` with at most three
@@ -408,6 +433,13 @@ in
       high =
         if cfg.admission.pressureHigh == null then defaultPressureHigh else cfg.admission.pressureHigh;
       low = if cfg.admission.pressureLow == null then defaultPressureLow else cfg.admission.pressureLow;
+      ioHigh =
+        if cfg.admission.ioPressureHigh == null then
+          defaultIoPressureHigh
+        else
+          cfg.admission.ioPressureHigh;
+      ioLow =
+        if cfg.admission.ioPressureLow == null then defaultIoPressureLow else cfg.admission.ioPressureLow;
       warning = if cfg.memory.warning == null then defaultMemoryWarning else cfg.memory.warning;
       critical = if cfg.memory.critical == null then defaultMemoryCritical else cfg.memory.critical;
       # The percent type admits only what is also a JSON number.
@@ -427,6 +459,9 @@ in
     ++
       lib.optional (number low > number high)
         "hostConfig.admission: pressureLow (${low}) is above pressureHigh (${high}); an unset one is the daemon's default"
+    ++
+      lib.optional (number ioLow > number ioHigh)
+        "hostConfig.admission: ioPressureLow (${ioLow}) is above ioPressureHigh (${ioHigh}); an unset one is the daemon's default"
     ++
       lib.optional (number warning > number critical)
         "hostConfig.memory: warning (${warning}) is above critical (${critical}); an unset one is the daemon's default"
@@ -467,6 +502,9 @@ in
         ++ entry "pressure-floor" cfg.admission.pressureFloor (value: quoted (toString value))
         ++ entry "pressure-max-hold" cfg.admission.pressureMaxHold quoted
         ++ entry "pressure-hold-grants" cfg.admission.pressureHoldGrants (value: quoted (toString value))
+        ++ entry "io-pressure-high" cfg.admission.ioPressureHigh quoted
+        ++ entry "io-pressure-low" cfg.admission.ioPressureLow quoted
+        ++ entry "io-heavy-rate" cfg.admission.ioHeavyRate quoted
         ++ entry "oversubscription" cfg.admission.oversubscription quoted
       )
       ++ table "[benchmark]" (

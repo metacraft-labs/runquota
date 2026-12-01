@@ -37,6 +37,7 @@
 import std/[options, os, strutils, tables, unittest]
 
 import runquota_daemon/cpu_pressure
+import runquota_daemon/io_pressure
 import runquota_daemon/host_config
 
 const
@@ -128,6 +129,9 @@ when defined(posix):
       check cfg.admissionHorizonMillis == some(10_000'i64)
       check cfg.pressureHighPct == some(12.5)
       check cfg.pressureLowPct == some(4.0)
+      check cfg.ioPressureHighPct == some(70.0)
+      check cfg.ioPressureLowPct == some(20.0)
+      check cfg.ioHeavyRateBytes == some(128'u64 * 1024'u64 * 1024'u64)
       check cfg.oversubscriptionPermille == some(125'u32)
       check cfg.benchmarkAllowedUsers == @["alice", "1001"]
       check cfg.benchmarkAllowedGroups == @["bench"]
@@ -171,6 +175,9 @@ when defined(posix):
       check ShareBetweenUsersValues == ["drf", "none"]
       check DefaultPressureHighPct == 22.0
       check DefaultPressureLowPct == 14.0
+      # `defaultIoPressureHigh` / `defaultIoPressureLow` of the module.
+      check DefaultIoPressureHighPct == 60.0
+      check DefaultIoPressureLowPct == 30.0
       # `defaultMemoryWarning` / `defaultMemoryCritical` of the module.
       check DefaultMemoryWarningPct == 90.0
       check DefaultMemoryCriticalPct == 95.0

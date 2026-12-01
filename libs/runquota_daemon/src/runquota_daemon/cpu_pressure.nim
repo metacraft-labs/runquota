@@ -120,6 +120,10 @@ const
 
 type
   CpuPressureSample* = object
+    ## One reading of a pressure signal on the gate's 0..100 scale. The
+    ## I/O gate (``io_pressure``) reuses this type and the gate below: its
+    ## reading (PSI *full* avg10, or a disk busy share) sits in the same
+    ## field, whose name is the CPU signal's.
     available*: bool
     someAvg10Pct*: float64
     detail*: string
@@ -140,14 +144,16 @@ type
       ## gate held before then waited through an opening, and its wait
       ## starts again.
 
-proc parseCpuPressure*(text: string): CpuPressureSample =
-  ## The ``some`` line's ``avg10`` from a PSI file:
+proc parsePsiAvg10*(text, line: string): CpuPressureSample =
+  ## The ``avg10`` of one line of a PSI file (``some`` or ``full``):
   ## ``some avg10=1.23 avg60=0.40 avg300=0.10 total=123456``. Unavailable,
   ## with the reason, when there is no such line or field or it is not a
-  ## number in 0..100.
-  for line in text.splitLines():
-    let fields = line.strip().splitWhitespace()
-    if fields.len == 0 or fields[0] != "some":
+  ## number in 0..100. Shared by the CPU signal (``some``) and the I/O
+  ## signal (``full``, ``io_pressure``), which is why the line is a
+  ## parameter.
+  for row in text.splitLines():
+    let fields = row.strip().splitWhitespace()
+    if fields.len == 0 or fields[0] != line:
       continue
     for field in fields[1 .. ^1]:
       if field.startsWith("avg10="):
@@ -163,8 +169,12 @@ proc parseCpuPressure*(text: string): CpuPressureSample =
             detail: "avg10 out of range: " & raw)
         return CpuPressureSample(available: true, someAvg10Pct: value)
     return CpuPressureSample(available: false,
-      detail: "the some line has no avg10")
-  CpuPressureSample(available: false, detail: "no some line")
+      detail: "the " & line & " line has no avg10")
+  CpuPressureSample(available: false, detail: "no " & line & " line")
+
+proc parseCpuPressure*(text: string): CpuPressureSample =
+  ## The ``some`` line's ``avg10`` from a PSI file.
+  parsePsiAvg10(text, "some")
 
 proc readCpuPressureFile(path: string): CpuPressureSample =
   ## Read and parse a PSI-format file. Portable text: the same on every
