@@ -481,7 +481,13 @@ config show` and `runquota topology --json` name each pool's source (`flag`,
 `host-file`, `declared`). They list a declared pool once for each user that
 declares it, with that user's figure, and `topology` gives the user's owner
 id as `owner` (`null` for a connection that reported no credentials; all such
-connections count as one user).
+connections count as one user). A declared pool is its user's own record: you
+see your own pools by name, and another user's only by their figure and
+source (`"other_owner":true` in `topology`), after the named ones. A host
+administrator (root or the daemon's account; on Windows LocalSystem, the
+daemon's account or an elevated administrator) sees every pool by name. The
+same holds for another user's lease in `leases --json` and `explain`: a pool
+it demands is named only when the host file or a flag sizes it.
 
 The host file's keys are bare TOML keys, so a pool whose name contains `.` or
 `/` (`nim_pty.pty-serial`, `host/linker`) cannot be written there; such a pool

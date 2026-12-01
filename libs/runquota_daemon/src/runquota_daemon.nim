@@ -2847,6 +2847,28 @@ proc statusJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
     ",\"vm_link\":" & daemon.vmLinkJson() &
     ",\"host_link\":" & hostLinkJson() & "}"
 
+proc otherOwnerResourceJson(daemon: RunQuotaDaemon;
+                            resources: ResourceVector): string =
+  ## ``inspectionResourceJson`` for ANOTHER OWNER'S lease: the same figures,
+  ## but a named pool only the host file or a flag sizes keeps its name; a
+  ## pool the owner declared is that owner's and comes as
+  ## ``{"other_owner_pool":true,"units":N}``.
+  var shown = resources
+  shown.namedPools = @[]
+  result = inspectionResourceJson(shown)
+  var pools = "["
+  for i, demand in resources.namedPools:
+    if i > 0:
+      pools.add(",")
+    if daemon.config.isHostWidePool(demand.name):
+      pools.add("{\"name\":" & jsonEscape(demand.name) & ",\"units\":" &
+        $demand.units & "}")
+    else:
+      pools.add("{\"other_owner_pool\":true,\"units\":" & $demand.units &
+        "}")
+  pools.add("]")
+  result = result.replace("\"named_pools\":[]", "\"named_pools\":" & pools)
+
 proc leasesJson(daemon: RunQuotaDaemon; viewer: Viewer;
                 onlySession = sessionId(0)): string =
   ## Every lease, or one session's. ANOTHER OWNER'S LEASE is shown by
@@ -2869,7 +2891,8 @@ proc leasesJson(daemon: RunQuotaDaemon; viewer: Viewer;
         "\"other_owner\":true," &
         "\"state\":" & jsonEscape(lease.state.stateName) & "," &
         "\"purpose\":" & jsonEscape(lease.purpose.purposeName) & "," &
-        "\"resources\":" & inspectionResourceJson(lease.resources) & "," &
+        "\"resources\":" & daemon.otherOwnerResourceJson(lease.resources) &
+          "," &
         "\"width\":{\"granted_milli\":" & $lease.grantCpuMilli & "}" &
       "}")
       continue
@@ -2994,15 +3017,25 @@ proc topologyJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
     for name in declared.keys:
       if not daemon.config.isHostWidePool(name):
         pools.add((name: name, owner: owner, declared: true))
+  # Rows the viewer may not name go LAST, ordered by their figures only: in
+  # name order, a hidden row's place among the named ones would bound its
+  # name.
+  proc hidden(pool: tuple[name, owner: string; declared: bool]): bool =
+    pool.declared and not viewer.sees(poolOwnerId(pool.owner))
   pools.sort(proc (a, b: tuple[name, owner: string; declared: bool]): int =
-    result = cmp(a.name, b.name)
-    if result == 0:
-      result = cmp(a.owner, b.owner))
+    result = cmp(a.hidden, b.hidden)
+    if result == 0 and a.hidden:
+      result = cmp(daemon.config.poolCapFor(a.owner, a.name),
+        daemon.config.poolCapFor(b.owner, b.name))
+    elif result == 0:
+      result = cmp(a.name, b.name)
+      if result == 0:
+        result = cmp(a.owner, b.owner))
   result.add("],\"pools\":[")
   for i, pool in pools:
     if i > 0:
       result.add(",")
-    if pool.declared and not viewer.sees(poolOwnerId(pool.owner)):
+    if pool.hidden:
       result.add("{\"other_owner\":true,\"units\":" &
         $daemon.config.poolCapFor(pool.owner, pool.name) & ",\"source\":" &
         jsonEscape(daemon.config.poolCapSource(pool.name, pool.owner)) & "}")
@@ -3132,7 +3165,17 @@ proc estimatesJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
       widthsText.add("{\"cpu_milli\":" & $width &
         ",\"expected_duration_millis\":" &
         $estimate.expectedDurationMillis(width) & "}")
-    result.add("{\"key\":" & jsonEscape(key) & "," &
+    # The key is `<scope>\0<command id>`: its scope is withheld as the
+    # learned rows' is.
+    let separator = key.find('\0')
+    let keyScope = if separator >= 0: key[0 ..< separator] else: key
+    let keyText =
+      if viewer.administrator or keyScope in ownScopes:
+        "\"key\":" & jsonEscape(key)
+      else:
+        "\"key\":null,\"scope_withheld\":true,\"command_stats_id\":" &
+          jsonEscape(if separator >= 0: key[separator + 1 .. ^1] else: "")
+    result.add("{" & keyText & "," &
       "\"totals_seen\":" & $estimate.totalsSeen & "," &
       "\"conservative_cpu_millis\":" & $estimate.conservativeCpuMillis() & "," &
       "\"profiles_folded\":" & $estimate.profilesFolded & "," &

@@ -98,10 +98,15 @@
 ##     `{"other_owner":true, units, source}`, never by its name or owner.
 ##     Mutation: drop the `viewer.sees` check on declared pools in
 ##     `topologyJson`.
-## I10. B's `config show` renders that pool by its units and does not
-##     crash. Mutation: reading `name` of an `other_owner` pool
-##     (`runquota_cli_support/config` without the `other_owner` branch)
-##     exits with a defect.
+## I10. B's `config show` renders that pool by its units. Mutation: reading
+##     `name` of an `other_owner` pool (`runquota_cli_support/config` without
+##     the `other_owner` branch) raises a KeyError the verb reports as "could
+##     not ask runquotad", so the pool line is missing.
+## I11. A's declarer also HOLDS A LEASE demanding its pool: B's `leases
+##     --json` shows that lease by capacity, its pool as
+##     `{"other_owner_pool":true}`, and never the pool's name. Mutation:
+##     render another owner's lease resources with `inspectionResourceJson`
+##     (not `otherOwnerResourceJson`) and the name comes back.
 ## C1. The administrator control: the daemon's own uid runs
 ##     `stats export --all-users --json` and gets scope `host` with A's row
 ##     owned by A's uid. Mutation: drop the daemon-own-uid clause of
@@ -110,8 +115,9 @@
 ## C2. The admin's sizing export is scoped `host` and carries A's execution.
 ##     Mutation: as C1.
 ## C4. The admin's `estimates` names the `runquota acquire` scope and its
-##     `topology --json` lists A's pool by name with A's owner id: the rows
-##     I8 and I9 withhold exist. Mutation: drop `viewer.administrator or` from
+##     `topology --json` lists A's pool by name with A's owner id, and its
+##     `leases --json` names the pool on A's pool lease: the rows I8, I9 and
+##     I11 withhold exist. Mutation: drop `viewer.administrator or` from
 ##     `sees` (topology) or from `estimatesJson` (estimates).
 ## C3. The admin's `leases --json`, `explain` and `sessions --json` show A's
 ##     held lease with its stats key and session id, and A's group; its
@@ -962,6 +968,12 @@ else:
           check "a pool another owner's open sessions declared = 3" in
             rawText(bDir / "config.txt")
           check APool notin rawText(bDir / "config.txt")
+          # I11: A's pool lease, by capacity only.
+          check elemsOf(readJson(bDir / "leases.json"), "leases").anyIt(
+            it.isOtherOwner and elemsOf(it{"resources"}, "named_pools").anyIt(
+              it{"other_owner_pool"}.getBool))
+          check APool notin rawText(bDir / "leases.json")
+          check APool notin rawText(bDir / "explain-a.json")
 
           # -------------------------------------------------------------
           # C: the ADMINISTRATOR, the daemon's own uid, while A still holds.
@@ -1000,6 +1012,7 @@ else:
             "estimates").anyIt(strOf(it, "scope") == AcquireScope)
           check elemsOf(readJson(adminDir / "topology.json"), "pools").anyIt(
             strOf(it, "name") == APool and strOf(it, "owner") == $aUid)
+          check APool in rawText(adminDir / "leases.json")
         finally:
           writeFile(releaseFlag, "release\n")
           if not aBuild.isNil:
