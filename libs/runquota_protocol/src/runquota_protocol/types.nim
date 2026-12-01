@@ -148,6 +148,16 @@ type
       ## reports protocol minor >= `MemoryCapMinor`, for the reason
       ## `rqDeclarePools` gives.
     rqGrowthExpectation = 57
+    rqLeaseNarrow = 58
+      ## The lease holder lowers its own target (`LeaseNarrowMessage`).
+      ## Answered with `rqLeaseResize`, under `rqLeaseResized`'s ownership
+      ## rules. Sent only to a daemon whose `HelloOk` reports protocol minor
+      ## >= `ClientNarrowMinor`.
+    rqDeclareLeasePlan = 59
+      ## The lease holder states the width it plans to use from now on
+      ## (`DeclareLeasePlanMessage`), as advice to predictive admission.
+      ## Answered with `rqLeaseResize`; same rules and minor as
+      ## `rqLeaseNarrow`.
 
   MessageKind* = RqspMessageKind
 
@@ -652,6 +662,28 @@ type
     sessionId*: SessionId
     leaseId*: LeaseId
     cpuCurrentMilli*: uint32
+
+  LeaseNarrowMessage* = object
+    ## `rqLeaseNarrow`: the target the holder lowers its lease to. The
+    ## daemon clamps it up to the lease's minimum width and to what its own
+    ## sub-leases hold; a value at or above the target in force changes
+    ## nothing. The lowered target becomes the lease's floor.
+    sessionId*: SessionId
+    leaseId*: LeaseId
+    cpuTargetMilli*: uint32
+
+  LeasePlanPhase* = object
+    ## One phase of a declared plan: the width the holder plans to use, for
+    ## ``expectedMillis`` (0: until the run ends).
+    cpuMilli*: uint32
+    expectedMillis*: uint32
+
+  DeclareLeasePlanMessage* = object
+    ## `rqDeclareLeasePlan`: the phases from now on, in order, at most
+    ## `MaxLeasePlanPhases`. A new declaration replaces the previous one.
+    sessionId*: SessionId
+    leaseId*: LeaseId
+    phases*: seq[LeasePlanPhase]
 
   LeaseResizeMessage* = object
     ## `rqLeaseResize`: the width the lease should follow now. Widening is

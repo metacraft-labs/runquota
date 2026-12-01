@@ -2774,6 +2774,18 @@ proc statusJson(daemon: RunQuotaDaemon): string =
     ",\"vm_link\":" & daemon.vmLinkJson() &
     ",\"host_link\":" & hostLinkJson() & "}"
 
+proc planJson(plan: openArray[LeasePlanPhase]): string =
+  ## A declared plan as inspected: `null` when none, else its phases.
+  if plan.len == 0:
+    return "null"
+  result = "["
+  for i, phase in plan:
+    if i > 0:
+      result.add(",")
+    result.add("{\"cpu_milli\":" & $phase.cpuMilli &
+      ",\"expected_millis\":" & $phase.expectedMillis & "}")
+  result.add("]")
+
 proc leasesJson(daemon: RunQuotaDaemon; onlySession = sessionId(0)): string =
   var ids: seq[uint64] = @[]
   for id, lease in daemon.leases.pairs:
@@ -2818,7 +2830,9 @@ proc leasesJson(daemon: RunQuotaDaemon; onlySession = sessionId(0)): string =
         ",\"resizable\":" & $lease.resizable &
         ",\"target_milli\":" & $lease.cpuTargetMilli &
         ",\"current_milli\":" & $lease.cpuCurrentMilli &
-        ",\"wanted_milli\":" & $lease.growWantedMilli & "}," &
+        ",\"wanted_milli\":" & $lease.growWantedMilli &
+        ",\"floor_milli\":" & $lease.floorCpuMilli &
+        ",\"plan\":" & planJson(lease.plan) & "}," &
       # Granted into predicted slack (predictive admission): its tree runs
       # at the lower weight.
       "\"reclaimed\":" & $lease.reclaimed & "," &
@@ -5165,6 +5179,12 @@ proc forecastOf(daemon: RunQuotaDaemon; lease: LeaseRow;
   ## reclaimed one is already a bet on a prediction.
   result = LeaseForecast(chargeMilli: lease.resources.cpu.value,
     elapsedMillis: now - lease.grantedAtMillis)
+  if lease.plan.len > 0:
+    # A DECLARED PLAN replaces the learned shape for the rest of the run:
+    # the holder knows its phases better than the history of its key does.
+    result.plan = lease.plan
+    result.planElapsedMillis = now - lease.planDeclaredAtMillis
+    return
   if lease.reclaimed or lease.resizable or lease.commandStatsId.len == 0 or
       not daemon.sessions.hasKey(lease.sessionId.value):
     return
@@ -5310,7 +5330,8 @@ proc narrowFor(daemon: var RunQuotaDaemon; waiterId: uint64) =
   ## request lacks comes back to the ledger as their tokens are returned.
   ##
   ## ONLY WIDTH ADDED BY WIDENING IS TAKEN BACK: a lease is never narrowed
-  ## below the width it was granted, nor below what its own sub-leases hold.
+  ## below its floor (the width it was granted, or less if its holder gave
+  ## width back itself), nor below what its own sub-leases hold.
   ## The grant is what admission promised; widening lent the rest, from
   ## slots nothing was waiting for, and a waiter is what ends the loan.
   ##
@@ -5336,7 +5357,7 @@ proc narrowFor(daemon: var RunQuotaDaemon; waiterId: uint64) =
     if lease.cpuCurrentMilli > lease.cpuTargetMilli:
       let coming = lease.cpuCurrentMilli - lease.cpuTargetMilli
       deficit = (if deficit > coming: deficit - coming else: 0'u32)
-    let floor = max(lease.grantCpuMilli, lease.subHeldCpuMilli)
+    let floor = max(lease.floorCpuMilli, lease.subHeldCpuMilli)
     if lease.cpuTargetMilli > floor:
       narrowable.add((lease.cpuTargetMilli - floor, id))
   if deficit == 0'u32 or narrowable.len == 0:
@@ -5723,6 +5744,7 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
       daemon.freeCpuFor(minimum, lease.className))
     lease.resources.cpu = milliCpu(width)
     lease.grantCpuMilli = width
+    lease.floorCpuMilli = width
     lease.cpuTargetMilli = width
     lease.cpuCurrentMilli = width
     if lease.resizable and width < lease.growWantedMilli:
@@ -5828,6 +5850,7 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
       # grant, so nothing is granted from free capacity on top of it.
       lease.resources.cpu = milliCpu(width)
       lease.grantCpuMilli = width
+      lease.floorCpuMilli = width
       lease.cpuTargetMilli = width
       lease.cpuCurrentMilli = width
       lease.reclaimed = true
@@ -6973,6 +6996,81 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       frame.header.requestId,
       context.encodeDecisionsFor(LeaseDecisionBatchMessage(
           sessionId: msg.sessionId, decisions: @[decision])))
+  of rqLeaseNarrow, rqDeclareLeasePlan:
+    # The holder gives width back (`LeaseNarrow`) or states its plan
+    # (`DeclareLeasePlan`). Both are answered with the target in force, under
+    # the ownership rules of the other two lease-holder frames below.
+    var sessionRaw = sessionId(0)
+    var leaseRaw = leaseId(0)
+    var narrowTo = 0'u32
+    var phases: seq[LeasePlanPhase] = @[]
+    var decoded = false
+    if frame.header.messageKind == rqLeaseNarrow:
+      var msg: LeaseNarrowMessage
+      decoded = decodeLeaseNarrow(frame.payload, msg)
+      sessionRaw = msg.sessionId
+      leaseRaw = msg.leaseId
+      narrowTo = msg.cpuTargetMilli
+    else:
+      var msg: DeclareLeasePlanMessage
+      decoded = decodeDeclareLeasePlan(frame.payload, msg)
+      sessionRaw = msg.sessionId
+      leaseRaw = msg.leaseId
+      phases = msg.phases
+    if not decoded:
+      connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
+          "invalid " & (if frame.header.messageKind == rqLeaseNarrow:
+            "LeaseNarrow" else: "DeclareLeasePlan") & " payload"))
+      return
+    var owned = false
+    for id in context.sessionIds:
+      if id.value == sessionRaw.value:
+        owned = true
+    if not owned or not daemon.sessions.hasKey(sessionRaw.value):
+      connection.sendError(frame.header.requestId, diagnostic(
+          diagInvalidArgument, "unknown session id"))
+      return
+    var lease: LeaseRow
+    if not daemon.requireOwnedLease(context, connection, frame.header.requestId,
+        sessionRaw, leaseRaw, lease):
+      return
+    if not lease.resizableHolds():
+      connection.sendError(frame.header.requestId, diagnostic(
+          diagInvalidArgument, "lease is not a running resizable host lease",
+          "only a granted, starting or running lease whose request declared " &
+          "resizable can be narrowed or given a plan"))
+      return
+    if frame.header.messageKind == rqLeaseNarrow:
+      # Never below the range's minimum nor below what the lease's own
+      # sub-leases hold; at or above the target in force it changes nothing
+      # (growing is `LeaseGrowRequest`'s, in admission passes).
+      let target = max(narrowTo, max(lease.cpuMinMilli, lease.subHeldCpuMilli))
+      if target < lease.cpuTargetMilli:
+        lease.cpuTargetMilli = target
+        # GIVING WIDTH BACK GIVES UP THE PROMISE: the target is the new floor
+        # and the width the lease grows towards, so the end-of-pass widening
+        # does not hand it straight back. Growing again is a request, and
+        # what it gains is lent.
+        lease.floorCpuMilli = min(lease.floorCpuMilli, target)
+        lease.growWantedMilli = target
+    else:
+      # Each phase's width clamped to the lease's range.
+      for phase in phases.mitems:
+        phase.cpuMilli = min(max(phase.cpuMilli, lease.cpuMinMilli),
+          lease.cpuPreferredMilli)
+      lease.plan = phases
+      lease.planDeclaredAtMillis = monoMillis()
+    daemon.leases[leaseRaw.value] = lease
+    daemon.setLeaseCharge(leaseRaw.value, lease.resizeCharge())
+    # The slots a narrowing returns go to waiting work in this same pass, as
+    # each token comes back (the charge is max(target, current)).
+    discard daemon.tryPromoteQueued(
+      defaultFlowControlLimits().maxLeaseDecisionsPerBatch)
+    let now = daemon.leases[leaseRaw.value]
+    connection.sendResponse(rqLeaseResize, frame.header.requestId,
+      encodeLeaseResize(LeaseResizeMessage(sessionId: sessionRaw,
+        leaseId: leaseRaw, cpuTargetMilli: now.cpuTargetMilli,
+        cpuChargedMilli: now.resources.cpu.value)))
   of rqLeaseResized, rqLeaseGrowRequest:
     # Both report on, or ask about, a RESIZABLE lease and are answered with
     # the target in force (`LeaseResize`): RQSP is request and response, so

@@ -22,7 +22,10 @@ const ClassSocketsServed* = defined(linux)
   ## each platform has to be shown to do before its daemon relies on it.
   ## Until then a daemon elsewhere announces `ClassesMinor` and keeps that
   ## minor's behaviour (the class block accepted on its one socket).
-const RqspProtocolMinor* = (when ClassSocketsServed: 15'u16 else: 15'u16)
+const RqspProtocolMinor* = (when ClassSocketsServed: 16'u16 else: 16'u16)
+  ## MINOR 16 (`ClientNarrowMinor`) ON BOTH ARMS: a client may narrow its own
+  ## resizable lease and declare its plan on every platform.
+  ##
   ## MINOR 15 (`ExtensionSchemaMinor`) ON BOTH ARMS, as minor 14
   ## (`MemoryCapMinor`) was before it: the declarative extension ladder is
   ## every platform's.
@@ -203,6 +206,17 @@ const MemoryCapMinor* = 14'u16
   ##   only on a connection whose client announced this minor or above. An
   ##   older client announces nothing and is sent exactly the bytes minor 13
   ##   sent it.
+const ClientNarrowMinor* = 16'u16
+  ## The first minor at which a resizable lease's holder may lower its own
+  ## target (`rqLeaseNarrow`) and declare the width it plans to use
+  ## (`rqDeclareLeasePlan`). A client sends neither to an older daemon; there
+  ## it keeps its target and waits to be narrowed.
+
+const MaxLeasePlanPhases* = 32
+  ## The most phases one `DeclareLeasePlan` may carry: a plan is a handful of
+  ## phases (a parallel bulk, a tail), and the bound keeps a declaration's
+  ## size and the prediction's walk over it small whatever a client sends.
+
 const ExtensionSchemaMinor* = 15'u16
   ## The first minor at which `DeclareExtension` carries an extension's
   ## ladder AS DATA (`runquota_core/extension_schema`): steps of
@@ -2701,6 +2715,59 @@ proc decodeLeaseResized*(payload: string;
   if r.remaining != 0: return false
   msg = LeaseResizedMessage(sessionId: sessionId(sessionRaw),
     leaseId: leaseId(leaseRaw), cpuCurrentMilli: current)
+  true
+
+proc encodeLeaseNarrow*(msg: LeaseNarrowMessage): string =
+  var w = writer()
+  w.writeU64(msg.sessionId.value)
+  w.writeU64(msg.leaseId.value)
+  w.writeU32(msg.cpuTargetMilli)
+  w.data
+
+proc decodeLeaseNarrow*(payload: string; msg: var LeaseNarrowMessage): bool =
+  var r = reader(payload)
+  var sessionRaw, leaseRaw: uint64
+  var target: uint32
+  if not r.readU64(sessionRaw): return false
+  if not r.readU64(leaseRaw): return false
+  if not r.readU32(target): return false
+  if r.remaining != 0: return false
+  msg = LeaseNarrowMessage(sessionId: sessionId(sessionRaw),
+    leaseId: leaseId(leaseRaw), cpuTargetMilli: target)
+  true
+
+proc encodeDeclareLeasePlan*(msg: DeclareLeasePlanMessage): string =
+  ## A u32 count, then (cpu_milli u32, expected_millis u32) per phase.
+  var w = writer()
+  w.writeU64(msg.sessionId.value)
+  w.writeU64(msg.leaseId.value)
+  w.writeU32(uint32(msg.phases.len))
+  for phase in msg.phases:
+    w.writeU32(phase.cpuMilli)
+    w.writeU32(phase.expectedMillis)
+  w.data
+
+proc decodeDeclareLeasePlan*(payload: string;
+                             msg: var DeclareLeasePlanMessage): bool =
+  ## Refuses more than `MaxLeasePlanPhases` phases before reading them, so a
+  ## count from the wire never sizes an allocation, and refuses a payload
+  ## whose length disagrees with its count.
+  var r = reader(payload)
+  var sessionRaw, leaseRaw: uint64
+  var count: uint32
+  if not r.readU64(sessionRaw): return false
+  if not r.readU64(leaseRaw): return false
+  if not r.readU32(count): return false
+  if count > uint32(MaxLeasePlanPhases): return false
+  var phases = newSeqOfCap[LeasePlanPhase](int(count))
+  for _ in 0'u32 ..< count:
+    var phase: LeasePlanPhase
+    if not r.readU32(phase.cpuMilli): return false
+    if not r.readU32(phase.expectedMillis): return false
+    phases.add(phase)
+  if r.remaining != 0: return false
+  msg = DeclareLeasePlanMessage(sessionId: sessionId(sessionRaw),
+    leaseId: leaseId(leaseRaw), phases: phases)
   true
 
 proc encodeLeaseResize*(msg: LeaseResizeMessage): string =

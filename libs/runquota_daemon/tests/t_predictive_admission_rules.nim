@@ -70,6 +70,43 @@ suite "predicted demand over the horizon":
     check forecast(4_210).predictedDemandMilli(0) == 1000'u32
     check forecast(4_190).predictedDemandMilli(0) == 3000'u32
 
+proc planned(elapsed: int64): LeaseForecast =
+  ## A declared plan: 8 CPUs for 4 s, then 2 for 2 s, then 1 to the end.
+  ## The shape says 3 throughout the first 7 points; the plan must win.
+  LeaseForecast(chargeMilli: 8000, shapeKnown: true, shape: tailShape(),
+    expectedDurationMillis: 12_000, elapsedMillis: elapsed,
+    plan: @[LeasePlanPhase(cpuMilli: 8000, expectedMillis: 4_000),
+            LeasePlanPhase(cpuMilli: 2000, expectedMillis: 2_000),
+            LeasePlanPhase(cpuMilli: 1000, expectedMillis: 0)],
+    planElapsedMillis: elapsed)
+
+suite "a declared plan replaces the learned shape":
+  # Mutation: ignoring `plan` in `predictedDemandMilli` answers the shape's
+  # 3000 (or the charge) where these expect the plan's phases.
+  test "demand now is the phase at now":
+    check planned(1_000).predictedDemandMilli(0) == 8000'u32
+    check planned(4_000).predictedDemandMilli(0) == 2000'u32
+    check planned(7_000).predictedDemandMilli(0) == 1000'u32
+
+  test "a window takes the widest phase it reaches, its end exclusive":
+    check planned(3_000).predictedDemandMilli(2_000) == 8000'u32
+    check planned(4_500).predictedDemandMilli(1_500) == 2000'u32
+    check planned(4_500).predictedDemandMilli(1_501) == 2000'u32
+    check planned(5_000).predictedDemandMilli(5_000) == 2000'u32
+    check planned(6_000).predictedDemandMilli(10_000) == 1000'u32
+
+  test "past a plan with no open phase, the charge":
+    var f = planned(9_000)
+    f.plan = @[LeasePlanPhase(cpuMilli: 2000, expectedMillis: 1_000)]
+    check f.predictedDemandMilli(0) == 8000'u32
+    f.planElapsedMillis = 500
+    check f.predictedDemandMilli(0) == 2000'u32
+
+  test "a clock that went backwards reads the charge":
+    var f = planned(0)
+    f.planElapsedMillis = -5
+    check f.predictedDemandMilli(1_000) == 8000'u32
+
 suite "background demand and predicted free CPU":
   test "foreign work runs first on the processors the budget leaves out":
     # 32 processors, a 4-CPU budget: 28 CPUs of foreign work cost nothing.

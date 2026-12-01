@@ -95,7 +95,14 @@ With `predictive = "on"`, a queued request whose minimum width does not fit
 the granted widths can still be granted, at its minimum, when the running
 leases' learned CPU curves say that much CPU will be free for the whole
 horizon: a test run that saturated the host for a minute and now runs on one
-core is predicted at one core, not at its grant. Such a grant is marked
+core is predicted at one core, not at its grant. A client that knows its own plan
+better than the curve does can say so: a resizable lease's holder may
+declare the width it plans to use, phase by phase, and that plan replaces
+the learned curve for the rest of its run; it may also give width back
+itself, which lowers the lease's charge as its workers finish and becomes
+the width the daemon never narrows it below (growing again is a request,
+and what it gains is lent). `runquota leases --json` shows each lease's
+`floor_milli` and declared `plan`. Such a grant is marked
 **reclaimed**. Only launchers that run a reclaimed tree at a lower
 scheduling weight ask for one (`runquota acquire -- COMMAND` and `runquota
 run`, which start it at nice +10), memory, I/O slots and pools must still fit

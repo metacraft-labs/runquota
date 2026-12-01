@@ -40,6 +40,11 @@ type
     owner*: ptr RqClient
     session*: RunQuotaSession
 
+  RqLeasePlanPhase* {.exportc: "rq_lease_plan_phase".} = object
+    ## One phase of a declared plan (`rq_lease_declare_plan`): the width
+    ## planned, in milli-CPU, for `expected_millis` (0: until the end).
+    cpuMilli*: uint32
+    expectedMillis*: uint32
   RqLease* {.exportc: "rq_lease".} = object
     owner*: ptr RqSession
     lease*: RunQuotaLease

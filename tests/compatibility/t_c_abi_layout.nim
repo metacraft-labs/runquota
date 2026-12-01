@@ -8,7 +8,8 @@ suite "RunQuota C ABI layout":
     check rq_resource_request_v1_size() == uint32(sizeof(RqResourceRequestV1))
     let version = rq_abi_version()
     check version.major == 1'u16
-    check version.minor == 0'u16
+    # Minor 1: `rq_lease_narrow` and `rq_lease_declare_plan` were added.
+    check version.minor == 1'u16
 
   test "status codes keep their v1 numeric values":
     check ord(rqOk) == 0

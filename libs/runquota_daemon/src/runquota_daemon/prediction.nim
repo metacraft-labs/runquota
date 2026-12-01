@@ -35,6 +35,8 @@
 import std/strutils
 
 import ./cpu_shape
+import runquota_protocol/types as protocolTypes
+export protocolTypes.LeasePlanPhase
 
 type
   LeaseForecast* = object
@@ -47,6 +49,10 @@ type
       ## At its granted width; 0 when unknown.
     elapsedMillis*: int64
       ## Since its grant.
+    plan*: seq[LeasePlanPhase]
+    planElapsedMillis*: int64
+      ## The phases its holder declared and the time since the declaration.
+      ## A declared plan replaces the shape (`predictedDemandMilli`).
 
 proc readable(lease: LeaseForecast): bool =
   lease.shapeKnown and lease.expectedDurationMillis > 0'u64 and
@@ -58,9 +64,40 @@ proc pointIndex(fraction: float64): int =
   ## ``[k, k+1) / ShapePoints``), clamped to the last point.
   min(ShapePoints - 1, max(0, int(fraction * float64(ShapePoints))))
 
+proc plannedDemandMilli(lease: LeaseForecast; horizonMillis: int64): uint32 =
+  ## The widest declared phase overlapping ``[now, now + horizonMillis]``,
+  ## phases laid end to end from the declaration; an ``expectedMillis`` of
+  ## 0 runs to the end of the run. The window's end is exclusive, as for a
+  ## shape. Past the last phase, and before the declaration (a clock that
+  ## went backwards), the lease is predicted at its charge.
+  let fromMillis = lease.planElapsedMillis
+  if fromMillis < 0:
+    return lease.chargeMilli
+  let toMillis = fromMillis + max(0'i64, horizonMillis)
+  var start = 0'i64
+  var found = false
+  for phase in lease.plan:
+    let open = phase.expectedMillis == 0'u32
+    let stop = start + int64(phase.expectedMillis)
+    # Overlap of [start, stop) with [from, to], or the point `from` itself
+    # when the window is empty.
+    let reaches = if open: true else: fromMillis < stop
+    let begun = if toMillis > fromMillis: start < toMillis else: start <= fromMillis
+    if reaches and begun:
+      result = max(result, phase.cpuMilli)
+      found = true
+    if open:
+      break
+    start = stop
+  if not found:
+    result = lease.chargeMilli
+
 proc predictedDemandMilli*(lease: LeaseForecast; horizonMillis: int64): uint32 =
   ## The lease's predicted demand over ``[now, now + horizonMillis]``; see
-  ## the module header. ``horizonMillis = 0`` is its demand now.
+  ## the module header. ``horizonMillis = 0`` is its demand now. A declared
+  ## plan, when there is one, replaces the learned shape.
+  if lease.plan.len > 0:
+    return lease.plannedDemandMilli(horizonMillis)
   if not lease.readable:
     return lease.chargeMilli
   let expected = float64(lease.expectedDurationMillis)

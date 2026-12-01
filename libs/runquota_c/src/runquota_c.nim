@@ -3,12 +3,14 @@ import std/strutils
 import runquota_c/types as cTypes
 import runquota_client
 import runquota_core
+import runquota_protocol
 
 export cTypes
 
 const libraryName* = "runquota_c"
 const RqAbiMajor* = 1'u16
-const RqAbiMinor* = 0'u16
+const RqAbiMinor* = 1'u16
+  ## 1: `rq_lease_narrow` and `rq_lease_declare_plan` (protocol minor 16).
 
 proc libraryInfo*(): cTypes.LibraryInfo =
   cTypes.LibraryInfo(name: libraryName)
@@ -150,6 +152,68 @@ proc rq_lease_release*(lease: ptr RqLease): RqStatus {.exportc, cdecl.} =
     rqOk
   except CatchableError as error:
     lease.owner.owner.setError(toStatusMessage(error.msg), error.msg)
+
+proc statusOf(code: DiagnosticCode): RqStatus =
+  ## A diagnostic's status, by its code -- not by matching words in its
+  ## message, which a reworded message would silently turn into another
+  ## status.
+  case code
+  of diagOk: rqOk
+  of diagUnsupportedVersion: rqErrUnsupportedVersion
+  of diagDenied: rqErrDenied
+  of diagInvalidArgument: rqErrInvalidArgument
+  of diagProtocol: rqErrProtocol
+  else: rqErrInternal
+
+proc noteResize(lease: ptr RqLease; answer: LeaseResizeMessage;
+                outTargetMilli: ptr uint32): RqStatus =
+  if outTargetMilli != nil:
+    outTargetMilli[] = answer.cpuTargetMilli
+  lease.owner.owner.setError(rqOk, "")
+
+proc noteResizeFailure(lease: ptr RqLease; message: string): RqStatus =
+  lease.owner.owner.setError(
+    statusOf(lease.owner.owner.client.lastDiagnostic.code), message)
+
+proc rq_lease_narrow*(lease: ptr RqLease; cpuTargetMilli: uint32;
+                      outTargetMilli: ptr uint32): RqStatus {.exportc, cdecl.} =
+  ## Give width back: lower a resizable lease's target (`narrowTo`). On
+  ## success `*out_target_milli` (when not NULL) is the target in force.
+  ## `RQ_ERR_UNSUPPORTED_VERSION` against a daemon below protocol minor 16;
+  ## `RQ_ERR_INVALID_ARGUMENT` for a lease that is not a running resizable
+  ## host lease. ABI minor 1.
+  if lease == nil:
+    return rqErrInvalidArgument
+  try:
+    let answer = lease.lease.narrowTo(milliCpu(cpuTargetMilli))
+    noteResize(lease, answer, outTargetMilli)
+  except CatchableError as error:
+    noteResizeFailure(lease, error.msg)
+
+proc rq_lease_declare_plan*(lease: ptr RqLease; phases: ptr RqLeasePlanPhase;
+                            count: csize_t;
+                            outTargetMilli: ptr uint32): RqStatus {.exportc, cdecl.} =
+  ## Declare the width this resizable lease plans to use from now on
+  ## (`declarePlan`): `count` phases at `phases` (NULL only when `count` is
+  ## 0, which clears the plan). More than 32 phases is
+  ## `RQ_ERR_INVALID_ARGUMENT`, refused before anything is sent. ABI minor 1.
+  if lease == nil or (phases == nil and count != 0):
+    return rqErrInvalidArgument
+  if count > csize_t(MaxLeasePlanPhases):
+    return lease.owner.owner.setError(rqErrInvalidArgument,
+      "a plan holds at most " & $MaxLeasePlanPhases & " phases, got " &
+      $count)
+  var plan = newSeq[LeasePlanPhase](int(count))
+  if count > 0:
+    let raw = cast[ptr UncheckedArray[RqLeasePlanPhase]](phases)
+    for i in 0 ..< int(count):
+      plan[i] = LeasePlanPhase(cpuMilli: raw[i].cpuMilli,
+        expectedMillis: raw[i].expectedMillis)
+  try:
+    let answer = lease.lease.declarePlan(plan)
+    noteResize(lease, answer, outTargetMilli)
+  except CatchableError as error:
+    noteResizeFailure(lease, error.msg)
 
 proc rq_last_error_json*(client: ptr RqClient; outJson: ptr cstring;
                          outLen: ptr csize_t): RqStatus {.exportc, cdecl.} =
