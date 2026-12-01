@@ -46,7 +46,7 @@ Classes:
 | `check-static-helpers` | within | `test` | `bash scripts/static_helper_gate.sh` | |
 | `test-dev-shell` | ci | `ci.yml` | | Job `test`, on every leg. The test enters `nix develop` itself, from a scratch repository and from a copy of this one. |
 | `dev-docs` | tool | | | Serves the documentation site locally. |
-| `build-docs` | tool | | | Builds the documentation site; `docs-pages.yml` builds and deploys it. |
+| `build-docs` | tool | | | Builds the documentation site; `docs-pages.yml` builds and deploys it, after running the book's own `test` recipe (`docs/book-isonim/Justfile`) in the book's flake shell. |
 | `serve-docs` | tool | | | Serves the documentation site locally. |
 | `open-docs` | tool | | | Opens the documentation site. |
 | `test-ci-engine-lock` | ci | `ci-reprobuild.yml` | `python3 tests/test_ci_engine_reads_committed_lock.py` | Linux legs, against the engine the workflow installed. |

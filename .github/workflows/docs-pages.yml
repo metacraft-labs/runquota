@@ -8,7 +8,11 @@ name: Docs — GitHub Pages
 # using the modern Pages flow (configure-pages + upload-pages-artifact +
 # deploy-pages). The site is self-contained: its flake (docs/book-isonim/flake.nix)
 # declares the isonim-docs framework + toolchain as inputs, so the build needs
-# no sibling checkouts.
+# no sibling checkouts. Before building, the workflow runs the book's own
+# `just test` in the same shell; no other workflow runs it. Pull requests into
+# `dev` and `stable` that touch the book run the tests and the build, but
+# publish nothing. `agents` is not a trigger: the agent landing branch runs no
+# CI.
 
 on:
   push:
@@ -16,6 +20,13 @@ on:
     branches: [dev, stable]
     paths:
       - "docs/book-isonim/**"
+      - "tests/unit/t_docs_book_content.nim"
+      - ".github/workflows/docs-pages.yml"
+  pull_request:
+    branches: [dev, stable]
+    paths:
+      - "docs/book-isonim/**"
+      - "tests/unit/t_docs_book_content.nim"
       - ".github/workflows/docs-pages.yml"
   workflow_dispatch:
 
@@ -24,9 +35,11 @@ permissions:
   pages: write
   id-token: write
 
+# Deploys share one group and are never cancelled. A pull request's runs are
+# grouped per pull request, and a new push cancels the run it superseded.
 concurrency:
-  group: pages
-  cancel-in-progress: false
+  group: ${{ github.event_name == 'pull_request' && format('{0}-{1}', github.workflow, github.ref) || 'pages' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -44,7 +57,16 @@ jobs:
       - name: Nix build cache
         uses: DeterminateSystems/magic-nix-cache-action@main
 
+      # The book's `just test` (docs/book-isonim/Justfile): the content-graph
+      # suite, the retired-async-API gate, the build and the dev-server suite,
+      # in the book's flake shell, against the committed
+      # docs/book-isonim/flake.lock (--no-update-lock-file).
+      - name: Run the book's tests
+        run: |
+          nix develop ./docs/book-isonim --no-update-lock-file --command just --justfile docs/book-isonim/Justfile --working-directory docs/book-isonim test
+
       - name: Configure Pages
+        if: github.event_name != 'pull_request'
         uses: actions/configure-pages@v5
 
       - name: Build static site
@@ -55,6 +77,7 @@ jobs:
           '
 
       - name: Upload Pages artifact
+        if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v3
         with:
           path: docs/book-isonim/public
@@ -62,6 +85,7 @@ jobs:
   deploy:
     name: Deploy to Pages
     needs: build
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     environment:
       name: github-pages

@@ -95,6 +95,13 @@ checks that catch a writer's mistakes must not be the ones that only run in a
 workspace nobody has. `just test` here runs all of them, so a writer working in this
 directory gets the same answer without changing directories.
 
+CI runs the same `just test`: the docs workflow
+(`.github/workflows/docs-pages.yml`) runs it in this book's flake shell, from
+the committed `flake.lock`, before it builds the site, on pushes to `dev` and
+`stable` and on pull requests into them. The retired-API gate imports its
+scanner from the `isonim` input that lock pins, so the lock must name an
+`isonim` revision that has `isonim/testing/legacy_api_gate`.
+
 ## Adding a page
 
 Drop a Markdown file with front matter into the right `content/<section>/`
