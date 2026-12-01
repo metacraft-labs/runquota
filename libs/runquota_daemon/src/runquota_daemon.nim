@@ -858,6 +858,21 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
           retentionReport = "retention every " &
             $config.retentionSweepIntervalMillis & "ms when idle (" &
             describe(config.retentionPolicy) & ")"
+      # WINDOWS ONLY (`store_files`'s own doc comment): `-wal`/`-shm` take
+      # the directory's inherited DACL, not the narrowed one
+      # `narrowStoreFiles` already applied above, whenever SQLite creates
+      # them -- which includes the FIRST write after this daemon started,
+      # not only a later recreation. The startup narrow calls run before
+      # either file exists, so they never catch this on their own. A FIXED
+      # SHORT interval, independent of retention's own (which defaults to
+      # an hour -- long enough to leave every fresh store exposed from its
+      # first write until retention's first pass): this is three small
+      # files' DACLs, cheap enough to check every second for as long as
+      # capture stays on.
+      when defined(windows):
+        const storeFileNarrowIntervalMillis = 1_000
+        startStoreFileNarrower(dbPath, storeFileNarrowIntervalMillis,
+          result.store)
       result.identityReport =
         "runquota observation store " & result.store.path &
           ": host " & identity.hostId & "; hardware profile " &
@@ -11165,6 +11180,8 @@ proc serve*(config: DaemonConfig): int =
     stopEstimateStore(sharedDaemon.daemon.estimateStore)
     stopAmbientSampler()
     stopRetentionSweeper()
+    when defined(windows):
+      if storeFileNarrowerActive(): stopStoreFileNarrower()
     stopObservationWriter()
     deinitLock(sharedDaemon.lock)
     deinitConnectionQueue()
@@ -11524,6 +11541,8 @@ proc serve*(config: DaemonConfig): int =
       # leave its final drain queued behind a transaction nothing was
       # waiting on any more.
       stopRetentionSweeper()
+      when defined(windows):
+        if storeFileNarrowerActive(): stopStoreFileNarrower()
       stopObservationWriter()
       # EVERY WRITER HAS STOPPED, so the pooled SQLite connections are idle
       # and nothing will take one again. Closing them is what checkpoints

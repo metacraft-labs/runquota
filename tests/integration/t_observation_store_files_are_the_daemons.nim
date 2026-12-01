@@ -153,6 +153,225 @@ when defined(posix):
       check modeOf(db) == 0o600
       check openObservationStore(db).readExecutions().len == rowsBefore + 1
       closePooledConnections()
+elif defined(windows):
+  ## WINDOWS: the same two POSIX clauses, plus a third this platform alone
+  ## needs. Mode 0600/0640 becomes the projected mode of a protected DACL
+  ## (`runquota_ipc/segment_mode`); "the daemon's account" is the SID
+  ## `createStoreFile`/`narrowStoreFiles` restrict to, read back the same
+  ## way. NO MOCKS: the built `runquotad.exe`, a real store, real DACLs
+  ## read and widened with the real Win32 security APIs.
+  import std/[os, osproc, strutils, unittest, winlean]
+
+  import runquota_client
+  import runquota_core
+  import runquota_ipc
+  import runquota_observation_store
+  import runquota_protocol
+  import runquota_daemon/store_files
+  import daemon_binary
+  import windows_daemon_fixture
+
+  const MiB = 1024'u64 * 1024'u64
+
+  proc setFileSecurityW(fileName: WideCString; securityInformation: int32;
+                        securityDescriptor: pointer): WINBOOL {.
+    stdcall, dynlib: "advapi32.dll", importc: "SetFileSecurityW".}
+  proc convertStringSecurityDescriptorToSecurityDescriptorW(
+    sddl: WideCString; revision: int32; descriptor: ptr pointer;
+    size: ptr int32): WINBOOL {.
+    stdcall, dynlib: "advapi32.dll",
+    importc: "ConvertStringSecurityDescriptorToSecurityDescriptorW".}
+
+  const
+    DaclSecurityInformationFlag = 0x00000004'i32
+    # A DACL ONLY (no "O:" clause): widens access without touching the
+    # file's owner, the same shape SQLite recreating `-wal`/`-shm` under
+    # the directory's inherited DACL would leave (an owner the daemon
+    # still recognises, access it should not have granted).
+    EveryoneFullAccessSddl = "D:(A;;GA;;;WD)"
+
+  proc widenFileDacl(path: string) =
+    ## Simulates "this file is readable beyond the daemon's account" --
+    ## either an older daemon's broader DACL (`narrowed_at_start`) or
+    ## `-wal`/`-shm` freshly recreated by SQLite under the directory's own
+    ## DACL while the daemon keeps running (`renarrowed_while_running`).
+    var descriptor: pointer = nil
+    var size: int32 = 0
+    doAssert convertStringSecurityDescriptorToSecurityDescriptorW(
+      newWideCString(EveryoneFullAccessSddl), 1'i32, addr descriptor,
+      addr size) != 0, "building the widened DACL for " & path
+    doAssert setFileSecurityW(newWideCString(path),
+      DaclSecurityInformationFlag, descriptor) != 0,
+      "widening " & path & "'s DACL: " & $osLastError()
+
+  proc oneLease(pipe: string) =
+    putEnv("RUNQUOTA_SOCKET", pipe)
+    var client = runquota_client.connectDefault()
+    var session = client.registerSession("store-files-win", "0.1.0")
+    var request = resourceRequest("store-files-win", milliCpu(1000),
+      bytes(64'u64 * MiB))
+    request.commandStatsId = "store-files-win"
+    var lease = session.requestLease(request)
+    lease.markStarting()
+    lease.markRunning(childProcessId = uint64(getCurrentProcessId()))
+    lease.finish(outcome = succeeded(), peakMemoryBytes = 1_000_000'u64,
+      processCount = 1'u32)
+    lease.release()
+    session.closeSession()
+    client.close()
+
+  proc awaitCapture(pipe: string): bool =
+    ## Capture comes on after the pipe is bound, once the store has been
+    ## opened and checked; a session opened before that is not recorded.
+    putEnv("RUNQUOTA_SOCKET", pipe)
+    for _ in 0 ..< 600:
+      try:
+        var client = runquota_client.connectDefault()
+        let text = client.inspectionJson("observations")
+        client.close()
+        if "\"capture_enabled\":true" in text:
+          return true
+      except CatchableError:
+        discard
+      sleep(50)
+
+  proc forceFlush(pipe: string) =
+    ## `flushObservationWriter` (`runquota_observation_store/writer.nim`)
+    ## runs only for an `rqStatsQuery`/`rqQuerySizing` frame
+    ## (`runquota_daemon.nim`'s drain-before-decode) -- an inspection
+    ## answer does not reach it. `windows_daemon_fixture.stop` is
+    ## `TerminateProcess` on Windows (`std/osproc.terminate`'s own
+    ## documented Windows behaviour), with no graceful shutdown to flush
+    ## what has not landed in the file yet, so a test that stops the
+    ## daemon and then reads the file directly must force this itself
+    ## first, with a real stats query.
+    putEnv("RUNQUOTA_SOCKET", pipe)
+    var client = runquota_client.connectDefault()
+    discard client.queryStats(statsSubjectExecutions)
+    client.close()
+
+  proc awaitWalFile(db: string): bool =
+    for _ in 0 ..< 200:
+      if fileExists(db & "-wal"): return true
+      sleep(50)
+    false
+
+  proc awaitNarrowedMode(file: string; budgetMillis = 15_000): bool =
+    ## `-wal`/`-shm` are narrowed by `startStoreFileNarrower`'s background
+    ## thread, not by the write that creates them: a brand-new file is
+    ## narrowed on that thread's own cadence, not necessarily by the
+    ## instant this process notices it exists.
+    var waited = 0
+    while waited < budgetMillis:
+      if fileExists(file) and segmentFileMode(file) == StoreFileMode:
+        return true
+      sleep(100)
+      waited += 100
+    false
+
+  proc startStoreDaemon(prefix, dbPath: string;
+                        extraArgs: openArray[string] = []): Daemon =
+    ## NOT `windows_daemon_fixture.daemonArgs`: it bakes in
+    ## `--no-write-stats`, which the daemon REFUSES together with
+    ## `--measurement capture=on` ("contradicts"). Built directly instead,
+    ## keeping every OTHER redirection `daemonArgs` makes (nothing of this
+    ## test's mutable state reaches outside `result.root`).
+    result.root = scratchDir(prefix)
+    result.pipe = uniquePipe()
+    result.env = hostEnv(result.pipe)
+    var args = @["--socket", result.pipe,
+      "--host-config", result.root / "host.toml",
+      "--host-identity-file", result.root / "host-id",
+      "--ambient-sample-interval-millis", "0",
+      "--memory-pressure-source", "unavailable",
+      "--observation-db", dbPath,
+      "--measurement", "capture=on"]
+    for arg in extraArgs: args.add(arg)
+    launchOwned(result, args)
+
+  suite "observation store files are the daemon's":
+    test "created_0600":
+      let root = scratchDir("rqm-store-files-win-new")
+      defer: removeDir(root)
+      let db = root / "observations.sqlite3"
+      var daemon = startStoreDaemon("rqm-store-files-win-new-d", db)
+      try:
+        check awaitCapture(daemon.pipe)
+        oneLease(daemon.pipe)
+        check awaitWalFile(db)
+        for file in [db, db & "-wal", db & "-shm"]:
+          checkpoint file
+          check awaitNarrowedMode(file)
+      finally:
+        stop(daemon)
+
+    test "narrowed_at_start":
+      let root = scratchDir("rqm-store-files-win-old")
+      defer: removeDir(root)
+      let db = root / "observations.sqlite3"
+      var daemon = startStoreDaemon("rqm-store-files-win-old-d", db)
+      try:
+        check awaitCapture(daemon.pipe)
+        oneLease(daemon.pipe)
+        forceFlush(daemon.pipe)
+      finally:
+        stop(daemon)
+      # What an older daemon, or SQLite recreating the file, left behind.
+      widenFileDacl(db)
+      check segmentFileMode(db) != StoreFileMode
+      let rowsBefore = openObservationStore(db).readExecutions().len
+      closePooledConnections()
+      check rowsBefore >= 1
+      daemon = startStoreDaemon("rqm-store-files-win-old-d2", db)
+      try:
+        check awaitCapture(daemon.pipe)
+        check segmentFileMode(db) == StoreFileMode
+        oneLease(daemon.pipe)
+        forceFlush(daemon.pipe)
+      finally:
+        stop(daemon)
+      check segmentFileMode(db) == StoreFileMode
+      check openObservationStore(db).readExecutions().len == rowsBefore + 1
+      closePooledConnections()
+
+    test "renarrowed_while_running":
+      ## THE GAP THIS PINS: `-wal`/`-shm` SQLite recreates partway through
+      ## the daemon's life take the directory's inherited DACL, not the
+      ## narrowed one applied once at start -- so a store narrowed only at
+      ## start can be broadly readable again, with capture still on, until
+      ## the NEXT restart. `store_files.startStoreFileNarrower` (wired into
+      ## `runquota_daemon.nim` on the retention sweeper's own interval) is
+      ## the fix: it re-narrows on that interval for the rest of the
+      ## daemon's life. Falsifying mutation: remove the
+      ## `startStoreFileNarrower` call (or the loop it starts) and this
+      ## widened `-wal` stays widened until the daemon is restarted, which
+      ## this test never does.
+      let root = scratchDir("rqm-store-files-win-renarrow")
+      defer: removeDir(root)
+      let db = root / "observations.sqlite3"
+      var daemon = startStoreDaemon("rqm-store-files-win-renarrow-d", db,
+        ["--retention-sweep-interval-millis", "300",
+         "--retention-max-executions", "1000000",
+         "--retention-max-execution-age-millis", "-1"])
+      try:
+        check awaitCapture(daemon.pipe)
+        oneLease(daemon.pipe)
+        check awaitWalFile(db)
+        widenFileDacl(db & "-wal")
+        check segmentFileMode(db & "-wal") != StoreFileMode
+        var renarrowed = false
+        for _ in 0 ..< 150:
+          if segmentFileMode(db & "-wal") == StoreFileMode:
+            renarrowed = true
+            break
+          sleep(100)
+        check renarrowed
+        # The daemon never restarted, and never stopped being this test's
+        # own process: the re-narrow happened while it kept running.
+        let stillRunning = daemon.process.running
+        check stillRunning
+      finally:
+        stop(daemon)
 else:
   import std/unittest
   suite "observation store files are the daemon's":
