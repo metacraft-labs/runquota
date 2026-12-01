@@ -184,20 +184,23 @@ suite "an extension ladder is data":
       check store.captureEnabled
     # The control: everything the guard is meant to let through, through the
     # same call.
-    check store.runDeclarationScript("begin immediate;\n",
+    let controlRan = store.runDeclarationScript("begin immediate;\n",
       "create table " & table & " (x integer, host_id text, " &
         "execution_id text, primary key (host_id, execution_id), " &
         "foreign key (host_id, execution_id) references " &
         "executions(host_id, execution_id));\n" &
       "alter table " & table & " add column y text;\n" &
       "create index " & table & "__by_x on " & table & "(x);\n",
-      "commit;\n", table), store.lastError
+      "commit;\n", table)
+    checkpoint store.lastError
+    check controlRan
     check store.extensionTableExists(table)
     # And after the confined phase the guard is gone: RunQuota's own
     # bookkeeping in `after` is not confined.
-    check store.runDeclarationScript("begin immediate;\n", "",
-      "insert into hosts values ('h2', 1, 'b');\ncommit;\n", table),
-      store.lastError
+    let afterRan = store.runDeclarationScript("begin immediate;\n", "",
+      "insert into hosts values ('h2', 1, 'b');\ncommit;\n", table)
+    checkpoint store.lastError
+    check afterRan
 
   test "a table not joined to the spine is refused when a declaration migrates it":
     let dir = scratchDir("shape")

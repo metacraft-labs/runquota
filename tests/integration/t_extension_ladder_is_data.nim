@@ -178,7 +178,7 @@ when defined(linux) or defined(macosx):
       putEnv("RUNQUOTA_SOCKET", socketPath)
       let daemon = startDaemon(socketPath, state / "host-id")
       try:
-        var client = connectDefault()
+        var client = runquota_client.connectDefault()
         check client.capabilities.protocolMinor >= ExtensionSchemaMinor
         var session = client.registerSession("ladder-data", "0.1.0")
         let steps = [ExtensionStep(operations: @[createTable([
