@@ -73,7 +73,8 @@ when not defined(posix):
     test "a member connects and is served; a non-member is refused by the KERNEL":
       skip()
 else:
-  import std/[os, osproc, posix, strutils, tables, times, unittest, sequtils]
+  import std/[os, osproc, posix, strutils, tables, tempfiles, times, unittest,
+              sequtils]
 
   import daemon_binary
   import private_broker_owner
@@ -155,6 +156,145 @@ else:
     # leaves Nix's build-user separation and the kernel permission checks intact.
     @["--no-out-link", "--option", "sandbox", "false", expression]
 
+  # ---------------------------------------------------------------------------
+  # Bounded Nix calls.
+  #
+  # On a host whose Nix store is below `min-free`, every store operation
+  # starts an automatic garbage collection and then waits for the global GC
+  # lock while any other collection holds it; Nix prints `running auto-GC to
+  # free <n> bytes` and `waiting for the big garbage collector lock...` and
+  # waits with no bound (`min-free` in
+  # https://nix.dev/manual/nix/latest/command-ref/conf-file.html). An
+  # unbounded `nix-build` here then ran into `scripts/run_tests.sh`'s 600 s
+  # per-test bound and the report said nothing about why (observed on a
+  # macOS host whose store sat below `min-free`). So every Nix call
+  # in this file has a bound, its output goes to a file (nothing can block
+  # on a pipe nobody reads), and a call that outlives its bound is stopped
+  # and reported with the GC line Nix printed, when it printed one.
+  #
+  # Local to this test, deliberately: RunQuota does not depend on
+  # Reprobuild, whose `repro_core/host_nix_calls` is the production form of
+  # the same bound.
+  # ---------------------------------------------------------------------------
+
+  const
+    nixProbeLimitMs = 60_000
+      ## `nix-store --version` and a trivial derivation: seconds on a
+      ## healthy host. A minute is the "cheap probe" bound the issue proposes.
+    nixBuildLimitMs = 240_000
+      ## One fixture build that runs to completion (the ids probe, the
+      ## member client): it builds a one-line script, so this is generous,
+      ## and it still leaves the 600 s per-test bound room to report.
+    nixGcWaitMarkers = ["waiting for the big garbage collector lock",
+                        "running auto-GC to free",
+                        "waiting for auto-GC to finish"]
+      ## What Nix prints when a store operation waits for, or starts, a
+      ## garbage collection (src/libstore/gc.cc).
+
+  type BoundedRun = object
+    output: string     ## stdout and stderr, merged
+    exitCode: int
+    timedOut: bool     ## the bound passed and the process was stopped
+
+  proc gcWaitLineIn(text: string): string =
+    ## The first line of `text` carrying a GC-wait marker, or "".
+    for line in text.splitLines():
+      for marker in nixGcWaitMarkers:
+        if marker in line:
+          return line.strip()
+
+  proc startLogged(exe: string; args: openArray[string]; log: string): Process =
+    ## `exe args…` with stdout and stderr appended to `log`. Through the
+    ## fixture's Nix-store `bash` (never an assumed `/bin/sh`) only for the
+    ## redirection: `exec` replaces it, so a signal sent to the returned
+    ## process reaches `exe` itself.
+    startProcess(fixtureTools["bash"],
+      args = @["-c", "exec \"$@\" >> \"$0\" 2>&1", log, exe] & @args,
+      options = {})
+
+  proc stopProcess(p: Process) =
+    ## SIGTERM, then SIGKILL after five seconds; reaped either way. Nix
+    ## treats SIGTERM as an interrupt, and a client waiting for the GC lock
+    ## holds nothing.
+    try: p.terminate() except OSError: discard
+    # osproc's timed `waitForExit` sends SIGKILL itself when the timeout
+    # passes, then keeps waiting until the process is reaped.
+    discard p.waitForExit(5_000)
+
+  proc runBounded(exe: string; args: openArray[string]; limitMs: int):
+      BoundedRun =
+    ## Run `exe args…` to completion or until `limitMs` passes, whichever is
+    ## first; a process still running then is stopped.
+    let (logFile, log) = createTempFile("rq-m13d-nix-", ".log")
+    logFile.close()
+    defer: removeFile(log)
+    var p = startLogged(exe, args, log)
+    try:
+      let deadline = epochTime() + limitMs.float / 1000.0
+      while p.peekExitCode() == -1 and epochTime() < deadline:
+        sleep(100)
+      if p.peekExitCode() == -1:
+        result.timedOut = true
+        stopProcess(p)
+      result.exitCode = p.waitForExit()
+    finally:
+      p.close()
+    result.output = readFile(log)
+
+  proc boundMessage(what: string; limitMs: int; output: string): string =
+    ## Why a bounded Nix call was stopped, naming the GC-lock wait when Nix
+    ## printed one.
+    let line = gcWaitLineIn(output)
+    if line.len > 0:
+      what & " did not finish within " & $(limitMs div 1000) & " s: it " &
+        "was waiting for Nix's garbage collector (Nix printed \"" & line &
+        "\"). Host condition: another garbage collection holds Nix's GC " &
+        "lock, or free space on the Nix store is below Nix's `min-free`, so " &
+        "every store operation starts an automatic collection and waits for " &
+        "that lock. Wait for the collection to finish, or lower `min-free`, " &
+        "and rerun. Output:\n" & output
+    else:
+      what & " did not finish within " & $(limitMs div 1000) & " s and Nix " &
+        "printed no garbage-collector wait. Output:\n" & output
+
+  proc nixHealthProblem(): string =
+    ## "" when this host's Nix can run a build now; otherwise why not. A
+    ## cheap probe run BEFORE the fixture's builds, so a host whose every
+    ## store operation waits for the garbage collector is reported in a
+    ## minute rather than discovered by the per-test timeout.
+    let nixBuild = nixBuildExe()
+    if nixBuild.len == 0:
+      return "nix-build is not on PATH"
+    # Next to `nix-build`: the same Nix, talking to the same store. Not
+    # resolved through the link (multi-call `nix`, see `nixBuildExe`).
+    let nixStore = parentDir(nixBuild) / "nix-store"
+    let version = runBounded(nixStore, ["--version"], nixProbeLimitMs)
+    if version.timedOut:
+      return boundMessage("`nix-store --version`", nixProbeLimitMs,
+        version.output)
+    if version.exitCode != 0:
+      return "`nix-store --version` exited " & $version.exitCode & ": " &
+        version.output
+    let workDir = createTempDir("rq-m13d-nix-probe-", "")
+    defer: removeDir(workDir)
+    let expression = workDir / "probe.nix"
+    # A name with a nonce: a real build, never a cached answer.
+    writeFile(expression,
+      "derivation {\n" &
+      "  name = \"rq-m13d-nix-probe-" & $getCurrentProcessId() & "-" &
+        $int(epochTime() * 1000.0) & "\";\n" &
+      "  system = builtins.currentSystem;\n" &
+      "  builder = builtins.storePath \"" & fixtureTools["bash"] & "\";\n" &
+      "  args = [ \"-c\" \"echo ok > $out\" ];\n" &
+      "}\n")
+    let built = runBounded(nixBuild, buildArgs(expression), nixProbeLimitMs)
+    if built.timedOut:
+      return boundMessage("a trivial `nix-build`", nixProbeLimitMs,
+        built.output)
+    if built.exitCode != 0:
+      return "a trivial `nix-build` exited " & $built.exitCode & ": " &
+        built.output
+
   proc script(lines: varargs[string]): string =
     ## Joined with EXPLICIT newlines, and that is not a style preference. Nim
     ## strips the leading newline of every triple-quoted literal, so a shell
@@ -193,10 +333,15 @@ else:
 
   proc runAsSecondUid(label, body: string): string =
     ## Runs `body` as a Nix build user and returns what it wrote to `$out`.
+    ## Bounded (`nixBuildLimitMs`); a build that outlives it is stopped and
+    ## reported, naming the GC-lock wait when Nix printed one.
     let (workDir, expression) = prepareBuild(label, body)
-    let built = execProcess(nixBuildExe(),
-      args = buildArgs(expression),
-      env = nil, options = {poStdErrToStdOut})
+    let run = runBounded(nixBuildExe(), buildArgs(expression), nixBuildLimitMs)
+    if run.timedOut:
+      echo "  " & boundMessage("nix-build for " & label, nixBuildLimitMs,
+        run.output)
+      return ""
+    let built = run.output
     var storePath = ""
     for line in built.splitLines():
       let trimmed = line.strip()
@@ -220,10 +365,21 @@ else:
     ## reading its script -- so it is remembered and cleaned up once the
     ## process is gone. A suite that leaves litter in `/tmp` on every
     ## run is a suite nobody will keep running.
+    ##
+    ## Its output goes to `<workDir>/nix-build.log` (`backgroundBuildLog`),
+    ## not to a pipe nobody reads, so a caller that gives up waiting can say
+    ## what Nix printed -- in particular a garbage-collector wait.
     let (workDir, expression) = prepareBuild(label, body)
     backgroundWorkDirs.add(workDir)
-    startProcess(nixBuildExe(), args = buildArgs(expression),
-      options = {poStdErrToStdOut})
+    startLogged(nixBuildExe(), buildArgs(expression),
+      workDir / "nix-build.log")
+
+  proc backgroundBuildLog(): string =
+    ## What the most recent `startAsSecondUid` build printed so far.
+    if backgroundWorkDirs.len > 0:
+      let log = backgroundWorkDirs[^1] / "nix-build.log"
+      if fileExists(log):
+        return readFile(log)
 
   proc cleanBackgroundWorkDirs() =
     for workDir in backgroundWorkDirs:
@@ -320,7 +476,12 @@ else:
     test "a real second uid is available, in a group THIS uid is not in":
       check nixBuildExe().len > 0
       check probeBinary.len > 0
-      if nixBuildExe().len > 0 and probeBinary.len > 0:
+      # Before any fixture build: can this host's Nix build at all, now?
+      let nixProblem = if nixBuildExe().len > 0: nixHealthProblem() else: ""
+      if nixProblem.len > 0:
+        echo "  NOT RUN: " & nixProblem
+      check nixProblem.len == 0
+      if nixBuildExe().len > 0 and probeBinary.len > 0 and nixProblem.len == 0:
         # The probe is asked about a path that does not exist; all that is
         # wanted here is the credentials it reports, and they come from
         # `getuid`/`getgroups` rather than from `id`.
@@ -446,6 +607,16 @@ else:
           check fileExists(readyFlag)
           if not captureReady and fileExists(daemonLog):
             echo readFile(daemonLog)
+          if not captureReady:
+            # The daemon's build never got going: say what Nix printed, and
+            # name a garbage-collector wait when that is what it was doing.
+            let buildLog = backgroundBuildLog()
+            let gcLine = gcWaitLineIn(buildLog)
+            if gcLine.len > 0:
+              echo "  " & boundMessage("the daemon's nix-build", 60_000,
+                buildLog)
+            else:
+              echo "  the daemon's nix-build printed:\n" & buildLog
           require captureReady
           if fileExists(readyFlag):
             let socketStat = parseReport(readFile(rv / "socket-stat"))
