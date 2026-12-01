@@ -1794,6 +1794,35 @@ when defined(windows):
     ## that failed as `additionalInfo`) and sets `errorCode` correctly.
     raiseOSError(osLastError(), prefix)
 
+  var cachedPipeSecurity: PipeSecurity
+  var pipeSecurityBuilt = false
+
+  proc pipeSecurity(): ptr PipeSecurity =
+    ## Built ONCE per daemon process and reused for every instance this
+    ## accept loop creates -- group-SID lookup is a real syscall, and the
+    ## descriptor is immutable once built, so there is nothing instance-
+    ## specific to recompute. See `segment_mode.initPipeSecurity`'s doc
+    ## comment for what this descriptor expresses and why a pipe needs an
+    ## explicit owner that a plain mode-projecting `SegmentSecurity` does
+    ## not.
+    ##
+    ## OPERATOR DECISION, 2026-12-01 (recorded in `reprobuild-pm`
+    ## `issues/2026-11-12-the-windows-host-wide-pipe-is-neither-shared-nor-protected-against-squatting.md`):
+    ## "a runquota group, matching Linux and macOS... owner = the daemon
+    ## account (LocalSystem or the configured service account); DACL =
+    ## the daemon account and SYSTEM full control, the runquota group
+    ## read/write, nobody else; the same for class pipes." The group name
+    ## is `RUNQUOTA_ENDPOINT_GROUP` (default `runquota`), the SAME
+    ## variable `rendezvousPolicy`'s POSIX branch already reads, so the
+    ## two platforms agree on the one knob that names it.
+    if not pipeSecurityBuilt:
+      let ownerSid = processTokenUserSid()
+      let groupName = getEnv("RUNQUOTA_ENDPOINT_GROUP", defaultRendezvousGroup)
+      let groupSid = lookupLocalAccountSid(groupName)
+      initPipeSecurity(cachedPipeSecurity, ownerSid, groupSid)
+      pipeSecurityBuilt = true
+    addr cachedPipeSecurity
+
   proc createServerPipe(name: string; first: bool): WinHandle =
     # Windows: per CreateNamedPipeW, FILE_FLAG_FIRST_PIPE_INSTANCE (0x80000) is
     # required on the first instance to detect path collisions. Subsequent
@@ -1803,6 +1832,20 @@ when defined(windows):
       openMode = openMode or 0x00080000'i32  # FILE_FLAG_FIRST_PIPE_INSTANCE
     let mode = PIPE_TYPE_BYTE_W or PIPE_READMODE_BYTE_W or PIPE_WAIT_W or
       PIPE_REJECT_REMOTE_CLIENTS_W
+    let security = pipeSecurity()
+    # A SECURITY DESCRIPTOR BUILT HERE, NOT APPLIED AFTERWARDS: the same
+    # "created with its mode, not given it afterwards" rule
+    # `segment_mode`'s own header explains for files, and the only way to
+    # set an OWNER at all without hitting the `WRITE_OWNER`-access wall a
+    # post-creation `SetSecurityInfo` runs into (confirmed empirically
+    # while investigating this; see the issue's *Update 2026-11-30*).
+    # `security.ok` false (the group did not resolve and `buildAcl`-style
+    # construction failed for some other reason, or this process's own
+    # `TokenUser` could not be read) falls through to `nil`: the pipe
+    # still gets Windows's own default DACL rather than refusing to
+    # serve at all -- the same "host without the group degrades, it does
+    # not refuse" rule `rendezvousPolicy` already applies on POSIX.
+    let attrs = if security.ok: addr security.attributes else: nil
     result = createNamedPipeW(
       newWideCString(name),
       openMode,
@@ -1811,34 +1854,10 @@ when defined(windows):
       DefaultPipeBufferSize,
       DefaultPipeBufferSize,
       0'i32,
-      nil
+      attrs
     )
     if result == INVALID_HANDLE_VALUE:
       raiseLastWinError("CreateNamedPipeW failed for " & name)
-    # NOT GIVEN AN EXPLICIT OWNER HERE, DELIBERATELY NOT YET. A LocalSystem
-    # (or any elevated) token's default OWNER is `BUILTIN\Administrators`
-    # (`TokenOwner`), not the account actually running this daemon
-    # (`TokenUser`) -- measured on the shipped MSI service's pipe (`O:BA`)
-    # by `reprobuild-pm`
-    # `issues/2026-11-12-the-windows-host-wide-pipe-is-neither-shared-nor-protected-against-squatting.md`.
-    # `connectEndpoint`'s client-side owner check is `TokenUser`-based, so
-    # it refuses this daemon's own pipe when it runs elevated or as
-    # LocalSystem, not only a squatter's -- a real, open gap (see that
-    # issue's *Update*). FIXING IT HERE, BY RE-OWNING THE HANDLE
-    # `CreateNamedPipeW` JUST RETURNED, DOES NOT WORK: Windows denies
-    # `WRITE_OWNER` on a fresh access check (confirmed empirically:
-    # `DuplicateHandle` requesting it fails `ERROR_ACCESS_DENIED`) unless
-    # the DACL already grants it or the caller holds
-    # `SeTakeOwnershipPrivilege`, and the nil security descriptor passed
-    # above does not grant it. The only safe fix is to build the FULL
-    # security descriptor -- an explicit owner AND an explicit DACL
-    # together, at this `CreateNamedPipeW` call, the way
-    # `segment_mode.initSegmentSecurity` already does for files -- because
-    # passing a descriptor with an owner but no DACL does not inherit the
-    # default DACL, it makes the pipe open to everyone instead. Building
-    # that DACL is decision 1 (who may open the pipe at all), which stays
-    # with the operator; this is deliberately NOT done until that answer
-    # comes back.
 
   proc connectClient(handle: WinHandle): bool =
     # Windows: ConnectNamedPipe returns 0 with last-error ERROR_PIPE_CONNECTED

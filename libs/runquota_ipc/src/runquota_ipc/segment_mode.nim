@@ -405,6 +405,126 @@ when defined(windows):
       DaclSecurityInformation or ProtectedDaclSecurityInformation,
       nil, nil, addr sec.acl[0], nil) == 0'u32
 
+  # ---------------------------------------------------------------------
+  # PIPE SECURITY: an explicit owner, not just a DACL.
+  #
+  # Operator decision, 2026-12-01 (recorded in full in `reprobuild-pm`
+  # `issues/2026-11-12-the-windows-host-wide-pipe-is-neither-shared-nor-protected-against-squatting.md`):
+  # "a runquota group, matching Linux and macOS... owner = the daemon
+  # account (LocalSystem or the configured service account); DACL = the
+  # daemon account and SYSTEM full control, the runquota group
+  # read/write, nobody else; the same for class pipes."
+  #
+  # UNLIKE A SEGMENT FILE, A PIPE NEEDS AN EXPLICIT *OWNER*, NOT ONLY A
+  # DACL. `SegmentSecurity`/`initSegmentSecurity` above never calls
+  # `SetSecurityDescriptorOwner` -- a file's reported owner is never a
+  # trust decision anywhere in this codebase, only its DACL-projected
+  # mode is. A pipe's owner IS the trust decision
+  # (`connectEndpoint.requireTrustedPipeOwner`, read with
+  # `GetSecurityInfo`), and Windows computes a NEW object's owner from
+  # the creating token's `TokenOwner` when the descriptor does not name
+  # one -- `BUILTIN\Administrators` for an elevated or `LocalSystem`
+  # token, not the account actually running it (`TokenUser`), exactly
+  # the mismatch the issue measured on the shipped MSI service's pipe
+  # (`O:BA`, not `O:SY`). So this descriptor sets the owner explicitly.
+  proc setSecurityDescriptorOwner(sd: pointer; owner: Sid;
+      defaulted: WINBOOL): WINBOOL {.
+    stdcall, dynlib: "advapi32.dll", importc: "SetSecurityDescriptorOwner".}
+  proc lookupAccountNameW(systemName, accountName: WideCString; sid: pointer;
+      sidSize: ptr uint32; domain: pointer; domainSize: ptr uint32;
+      use: ptr int32): WINBOOL {.
+    stdcall, dynlib: "advapi32.dll", importc: "LookupAccountNameW".}
+
+  proc processTokenUserSid*(): SidBytes =
+    ## This process's own ``TokenUser`` SID -- the account actually
+    ## running it, as opposed to ``processOwnerSids``' ``TokenOwner``
+    ## (which is ``BUILTIN\Administrators`` for an elevated or
+    ## ``LocalSystem`` token, not useful as a pipe's explicit owner: see
+    ## `initPipeSecurity`'s doc comment for why that distinction is the
+    ## whole point here).
+    tokenSid(TokenUserClass)
+
+  proc lookupLocalAccountSid*(name: string): SidBytes =
+    ## The SID of a local account or group named ``name`` (``"runquota"``,
+    ## here), or empty when it does not resolve -- an unprovisioned host,
+    ## exactly as `lookupGroupGid` returns -1 for the same reason on POSIX.
+    ## Never raises: the caller degrades, it does not fail.
+    var sidSize = 0'u32
+    var domainSize = 0'u32
+    var use: int32 = 0
+    discard lookupAccountNameW(nil, newWideCString(name), nil, addr sidSize,
+      nil, addr domainSize, addr use)
+    if sidSize == 0: return @[]
+    var sidBuf = newSeq[byte](int(sidSize))
+    var domainBuf = newSeq[Utf16Char](max(1, int(domainSize)))
+    if lookupAccountNameW(nil, newWideCString(name), addr sidBuf[0],
+        addr sidSize, addr domainBuf[0], addr domainSize, addr use) == 0:
+      return @[]
+    sidBuf
+
+  type PipeSecurity* = object
+    ## A security descriptor for a RunQuota named pipe, with its own
+    ## explicit owner and a protected three-entry DACL: the owner and
+    ## `LocalSystem` get full control (collapsed to one entry when the
+    ## owner already IS `LocalSystem`), `groupSid` gets read+write (a
+    ## client's duplex connect) when it resolves, and nobody else gets
+    ## anything. Build with `initPipeSecurity`, keep alive and unmoved
+    ## while `CreateNamedPipeW` runs, and pass `attributes`.
+    ok*: bool
+    descriptor: seq[byte]
+    acl: seq[byte]
+    ownerStorage: SidBytes
+      ## `SetSecurityDescriptorOwner` stores the POINTER it is given, not
+      ## a copy (unlike `AddAccessAllowedAce`, which copies a SID into
+      ## the ACL it is building) -- confirmed the hard way: the owner SID
+      ## passed as a local that went out of scope once `initPipeSecurity`
+      ## returned left `CreateNamedPipeW` reading freed memory,
+      ## "The security ID structure is invalid" with every byte of the
+      ## descriptor itself still intact. Kept here so it lives exactly as
+      ## long as the descriptor that points into it.
+    attributes*: SECURITY_ATTRIBUTES
+
+  proc initPipeSecurity*(sec: var PipeSecurity; ownerSid: SidBytes;
+                        groupSid: SidBytes) =
+    sec.ok = false
+    if ownerSid.len == 0: return
+    let systemSid = wellKnownSid(WinLocalSystemSid)
+    if systemSid.len == 0: return
+    var entries: seq[(uint32, SidBytes)] = @[(FileAllAccess, ownerSid)]
+    if systemSid != ownerSid:
+      entries.add((FileAllAccess, systemSid))
+    if groupSid.len > 0:
+      entries.add((GenericRead or GenericWrite, groupSid))
+    var size = 8 # sizeof(ACL)
+    for (_, sid) in entries:
+      size += 8 + sid.len
+    size = (size + 3) and not 3
+    sec.acl = newSeq[byte](size)
+    if initializeAcl(addr sec.acl[0], uint32(size), AclRevision) == 0:
+      return
+    for (mask, sid) in entries:
+      if addAccessAllowedAce(addr sec.acl[0], AclRevision, mask,
+          sidAt(sid)) == 0:
+        return
+    sec.descriptor = newSeq[byte](SecurityDescriptorMinLength)
+    let sd = addr sec.descriptor[0]
+    if initializeSecurityDescriptor(sd, SecurityDescriptorRevision) == 0:
+      return
+    sec.ownerStorage = ownerSid
+    if setSecurityDescriptorOwner(sd, sidAt(sec.ownerStorage),
+        WINBOOL(0)) == 0:
+      return
+    if setSecurityDescriptorDacl(sd, WINBOOL(1), addr sec.acl[0],
+        WINBOOL(0)) == 0:
+      return
+    if setSecurityDescriptorControl(sd, SeDaclProtected,
+        SeDaclProtected) == 0:
+      return
+    sec.attributes = SECURITY_ATTRIBUTES(
+      nLength: int32(sizeof(SECURITY_ATTRIBUTES)),
+      lpSecurityDescriptor: sd, bInheritHandle: WINBOOL(0))
+    sec.ok = true
+
 proc segmentFileMode*(path: string): int =
   ## The mode of the segment file at ``path`` -- the kernel's on POSIX, the
   ## DACL's projection on Windows -- or -1 when it cannot be read.
