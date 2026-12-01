@@ -29,6 +29,13 @@ type
     lastBreachUnixMillis*: uint64
       ## The last run that passed its cap: the cap, its peak and the time,
       ## so a report can say "exceeded its cap of N at T". All 0 when none.
+    taughtBy*: seq[int64]
+      ## The owner ids (peer credentials) whose finishes taught this row,
+      ## ascending and distinct. The row's figures are the host's, shared
+      ## by every user of the command; its `scope` (a session name) is an
+      ## identifying detail of these owners, and goes only to them and to a
+      ## host administrator. Bounded by the accounts that run on the host.
+      ## Empty for a row written before it existed: such a row is nobody's.
 
   EstimateStore* = ref object
     mode*: PersistenceMode

@@ -73,6 +73,8 @@ suite "the memory-cap columns of the learned-estimate store":
     check row.maxObservedPeakBytes == 0'u64
     check row.declaredCapBytes == 0'u64
     check row.lastBreachUnixMillis == 0'u64
+    # Taught by nobody the daemon can name: a row from before `taught_by`.
+    check row.taughtBy.len == 0
 
     # Opening again adds no column twice.
     check loadLearnedEstimates(path).len == 1
@@ -84,6 +86,7 @@ suite "the memory-cap columns of the learned-estimate store":
       if fields.len >= 2: names.add(fields[1])
     for column in MemoryCapColumns:
       check names.count(column) == 1
+    check names.count("taught_by") == 1
 
     var updated = row
     updated.maxObservedPeakBytes = 4_000'u64

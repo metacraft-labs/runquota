@@ -608,6 +608,25 @@ proc estimateTableKey(scope, commandStatsId: string): string =
 proc sessionScope(session: SessionRow): string =
   "session:" & session.name
 
+proc addOwner(owners: var seq[int64]; owner: Option[int64]) =
+  ## Adds ``owner`` to an ascending, distinct list; nothing for a peer the
+  ## transport could not identify.
+  if owner.isNone:
+    return
+  let at = owners.lowerBound(owner.get)
+  if at < owners.len and owners[at] == owner.get:
+    return
+  owners.insert(owner.get, at)
+
+proc noteScopeOwner(daemon: var RunQuotaDaemon; scope: string;
+                    owner: Option[int64]) =
+  ## Records that ``owner`` taught an estimate under ``scope``
+  ## (``estimateScopeOwners``).
+  if owner.isNone:
+    return
+  daemon.estimateScopeOwners.mgetOrPut(scope, initHashSet[int64]()).incl(
+    owner.get)
+
 proc effectiveObservationDbPath*(config: DaemonConfig): string =
   ## Where this daemon's observation store lives, given its configuration.
   ##
@@ -969,6 +988,8 @@ proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
       inc result.declarationCount
     else:
       result.estimateScopes.incl(row.scope)
+      for owner in row.taughtBy:
+        result.noteScopeOwner(row.scope, some(owner))
   if not deferCapture:
     result.installCapture(openCapture(effectiveConfig,
       createParent = config.observationDbPath.len > 0,
@@ -3074,21 +3095,19 @@ proc estimatesJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
   ## ``viewer`` is the caller (`host_administrator`). The figures are the
   ## host's, as the estimate path is (a command's cost is a property of the
   ## work). A LEARNED ROW'S ``scope`` is the launching session's name, an
-  ## identifying detail of whoever ran it. The row records no owner, so by
-  ## ``sees``'s rule (an owner the daemon cannot identify is nobody's) the
-  ## name goes only to an administrator, or to a caller that has an open
-  ## session of that name and so knows it already; anybody else gets
-  ## ``"scope":null,"scope_withheld":true``.
+  ## identifying detail of the owners whose finishes taught rows under it
+  ## (``estimateScopeOwners``). It goes only to those owners and to an
+  ## administrator; anybody else gets ``"scope":null,"scope_withheld":true``.
+  ## Having a session of that name open grants nothing: a session name is
+  ## the client's choice, so a guessed one would confirm that the scope
+  ## exists. A row written before owners were recorded is nobody's.
   ##
   ## A growth declaration's ``declared_by_uid`` stays: a declaration is one
   ## host-wide record every launcher honours, and who made it is printed to
   ## every user by design, so the next reader knows who raised a cap.
-  var ownScopes = initHashSet[string]()
-  if viewer.owner.isSome:
-    for session in daemon.sessions.values:
-      let owner = ownerIdOf(session.peer)
-      if owner.isSome and owner.get == viewer.owner.get:
-        ownScopes.incl(session.sessionScope())
+  proc visible(scope: string): bool =
+    viewer.administrator or (viewer.owner.isSome and
+      viewer.owner.get in daemon.estimateScopeOwners.getOrDefault(scope))
   var keys: seq[string] = @[]
   for key in daemon.estimates.keys:
     keys.add(key)
@@ -3108,7 +3127,7 @@ proc estimatesJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
       result.add(",")
     first = false
     let scopeText =
-      if viewer.administrator or row.scope in ownScopes:
+      if visible(row.scope):
         "\"scope\":" & jsonEscape(row.scope)
       else:
         "\"scope\":null,\"scope_withheld\":true"
@@ -3170,7 +3189,7 @@ proc estimatesJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
     let separator = key.find('\0')
     let keyScope = if separator >= 0: key[0 ..< separator] else: key
     let keyText =
-      if viewer.administrator or keyScope in ownScopes:
+      if visible(keyScope):
         "\"key\":" & jsonEscape(key)
       else:
         "\"key\":null,\"scope_withheld\":true,\"command_stats_id\":" &
@@ -4361,8 +4380,10 @@ proc updateEstimateFromFinish(daemon: var RunQuotaDaemon; lease: LeaseRow;
   if not row.learnFromFinish(clamped, observed,
       uint64(clientInt64(lease.resources.memory.value)), nowUnixMillis()):
     return
+  row.taughtBy.addOwner(ownerIdOf(lease.peer))
   daemon.estimates[key] = row
   daemon.estimateScopes.incl(scope)
+  daemon.noteScopeOwner(scope, ownerIdOf(lease.peer))
   # Queued on every finish; the store's writer decides how soon it reaches
   # the disk (`runquota_persistence.DefaultEstimateRefreshIntervalMillis`).
   discard enqueueEstimateWrite(daemon.estimateStore, row)
@@ -4465,6 +4486,7 @@ proc foldCpuEstimateFromFinish(daemon: var RunQuotaDaemon; lease: LeaseRow;
   estimate.fold(finish.totals, finish.cpuProfile,
     lease.resources.cpu.value, verdict)
   daemon.cpuEstimates[key] = estimate
+  daemon.noteScopeOwner(scope, ownerIdOf(lease.peer))
 
 proc openObservationRun(daemon: var RunQuotaDaemon; session: SessionRow) =
   ## One ``runs`` row per registered session. The row is written once, at
