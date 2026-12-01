@@ -51,6 +51,34 @@ const StoreFileMode* = 0o600
 proc storeFiles*(path: string): array[3, string] =
   [path, path & "-wal", path & "-shm"]
 
+proc migrateLegacyObservationDb*(legacyPath, newPath: string): string =
+  ## Moves an already-provisioned host's store from where it lived before
+  ## it had a subdirectory of its own (directly beside the identity
+  ## file) into ``newPath``, the first time this daemon starts after the
+  ## upgrade. "" when there was nothing to do -- no legacy store, or
+  ## ``newPath`` already has one, which is never overwritten; otherwise
+  ## why the move could not be completed. Never raises.
+  if legacyPath.len == 0 or newPath.len == 0 or legacyPath == newPath:
+    return ""
+  if not fileExists(legacyPath): return ""
+  if fileExists(newPath):
+    return newPath & " already exists; the legacy store at " & legacyPath &
+      " was left where it was rather than overwriting it"
+  let newDir = newPath.parentDir
+  if newDir.len > 0 and not dirExists(newDir):
+    return newDir & " does not exist yet; the legacy store at " &
+      legacyPath & " could not be moved into it"
+  for files in [(legacyPath, newPath), (legacyPath & "-wal", newPath & "-wal"),
+      (legacyPath & "-shm", newPath & "-shm")]:
+    let (old, new) = files
+    if fileExists(old):
+      try:
+        moveFile(old, new)
+      except OSError as error:
+        return "could not move " & old & " to " & new & " (" &
+          error.msg.strip() & ")"
+  ""
+
 when defined(windows):
   const ERROR_ALREADY_EXISTS_W = 183'i32
 

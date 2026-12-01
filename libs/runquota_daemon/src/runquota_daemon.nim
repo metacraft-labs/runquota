@@ -735,25 +735,50 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
   let dbPath = config.observationDbPath
   if dbPath.len > 0:
     let parent = dbPath.parentDir
-    if parent.len > 0 and not dirExists(parent) and createParent:
-      # An explicitly named store whose directory is missing: made here,
-      # so the store file below is created with its mode rather than by
-      # SQLite with the umask's. On Windows, BORN with an inheritable
-      # owner-and-LocalSystem-only DACL (narrowStoreDirectory), so
-      # whatever SQLite creates under it later -- the store file and,
-      # eventually, -wal/-shm -- is narrow from its own first instant,
-      # never the directory's wider ambient default. NEVER for an
-      # ALREADY-EXISTING directory: that may be the host-wide state
-      # directory `hostStateDirectoryRefusal` below verifies and refuses
-      # rather than silently repairs, and narrowing it here first would
-      # erase the evidence that check exists to act on.
-      when defined(windows):
-        let madeNarrow = narrowStoreDirectory(parent)
-        if madeNarrow.len > 0:
-          exposed = madeNarrow
-      else:
-        try: createDir(parent)
-        except OSError: discard
+    if parent.len > 0 and not dirExists(parent):
+      let grandparent = parent.parentDir
+      # Allowed to create the store's own directory in two cases: an
+      # explicitly named store (createParent), or -- the default path,
+      # now its own subdirectory below the host-wide state directory
+      # (`identity.observationDbDirName`) -- when that ALREADY-PROVISIONED
+      # directory exists. The host-wide directory itself is still never
+      # created by this code (see `openObservationStore`): only a
+      # directory one level below something already there is.
+      if createParent or (grandparent.len > 0 and dirExists(grandparent)):
+        # Made here, so the store file below is created with its mode
+        # rather than by SQLite with the umask's. On Windows, BORN with
+        # an inheritable owner-and-LocalSystem-only DACL
+        # (narrowStoreDirectory), so whatever SQLite creates under it
+        # later -- the store file and, eventually, -wal/-shm -- is
+        # narrow from its own first instant, never the directory's
+        # wider ambient default. NEVER for an ALREADY-EXISTING
+        # directory: that may be the host-wide state directory
+        # `hostStateDirectoryRefusal` below verifies and refuses rather
+        # than silently repairs, and narrowing it here first would
+        # erase the evidence that check exists to act on -- which is
+        # exactly why this directory, one level below it, is what gets
+        # created fresh instead of the host-wide one itself.
+        when defined(windows):
+          let madeNarrow = narrowStoreDirectory(parent)
+          if madeNarrow.len > 0:
+            exposed = madeNarrow
+        else:
+          try: createDir(parent)
+          except OSError: discard
+    if exposed.len == 0 and not createParent and dirExists(parent):
+      # AN ALREADY-PROVISIONED HOST'S STORE MAY STILL BE AT THE OLD,
+      # PRE-SUBDIRECTORY LOCATION -- directly beside the identity file,
+      # where every version before this one put it. Checked on every
+      # default-path start, not only the one that just created the
+      # subdirectory above: the legacy file can arrive (an operator's
+      # own copy, or a daemon that predates this fix) after the
+      # subdirectory already exists. Never for an explicitly named
+      # store: an operator who passed --observation-db chose that exact
+      # file, which nothing here moves.
+      let legacyPath = parent.parentDir / extractFilename(dbPath)
+      let migrated = migrateLegacyObservationDb(legacyPath, dbPath)
+      if migrated.len > 0:
+        exposed = migrated
     if exposed.len == 0 and (parent.len == 0 or dirExists(parent)):
       let created = createStoreFile(dbPath)
       if created.len > 0:

@@ -286,7 +286,7 @@ suite "stats_cli_verbs":
     let onSocket = rendezvousDir(onRoot, endpointPolicy2) / "d.sock"
     require privateEndpointGroup(offSocket.parentDir) == privateEndpointGroup(onSocket.parentDir)
     let onState = hostStateDir(onRoot)
-    let dbPath = onState / "observations.sqlite3"
+    let dbPath = onState / "observations" / "observations.sqlite3"
     putEnv("RUNQUOTA_SOCKET", onSocket)
     var onDaemon = startDaemon(onSocket,
       ["--host-identity-file", onState / "host-id",
@@ -346,7 +346,7 @@ suite "stats_cli_verbs":
     defer: restorePrivateBrokerPolicy(endpointPolicy3)
     let socketPath = rendezvousDir(root, endpointPolicy3) / "d.sock"
     let state = hostStateDir(root)
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     putEnv("RUNQUOTA_SOCKET", socketPath)
     var daemon = startDaemon(socketPath,
       ["--host-identity-file", state / "host-id",
@@ -404,7 +404,7 @@ suite "stats_cli_verbs":
     defer: restorePrivateBrokerPolicy(endpointPolicyLimit)
     let socketPath = rendezvousDir(root, endpointPolicyLimit) / "d.sock"
     let state = hostStateDir(root)
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     putEnv("RUNQUOTA_SOCKET", socketPath)
     var daemon = startDaemon(socketPath,
       ["--host-identity-file", state / "host-id",
@@ -475,7 +475,7 @@ suite "stats_cli_verbs":
     defer: restorePrivateBrokerPolicy(endpointPolicy4)
     let socketPath = rendezvousDir(root, endpointPolicy4) / "d.sock"
     let state = hostStateDir(root)
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     putEnv("RUNQUOTA_SOCKET", socketPath)
     var daemon = startDaemon(socketPath,
       ["--host-identity-file", state / "host-id",
@@ -610,7 +610,7 @@ suite "stats_cli_verbs":
     defer: restorePrivateBrokerPolicy(endpointPolicy5)
     let socketPath = rendezvousDir(root, endpointPolicy5) / "d.sock"
     let state = hostStateDir(root)
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     putEnv("RUNQUOTA_SOCKET", socketPath)
     var daemon = startDaemon(socketPath,
       ["--host-identity-file", state / "host-id",

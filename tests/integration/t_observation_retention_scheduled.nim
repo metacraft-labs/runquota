@@ -335,7 +335,7 @@ suite "observation_retention_scheduled":
     let socketPath = rendezvousDir(root, endpointPolicy1) / "d.sock"
     let state = hostStateDir(root)
     let identityFile = state / "host-id"
-    let expectedDb = state / "observations.sqlite3"
+    let expectedDb = state / "observations" / "observations.sqlite3"
     check fileExists(daemonPath())
 
     putEnv("RUNQUOTA_SOCKET", socketPath)
@@ -453,7 +453,7 @@ suite "observation_retention_scheduled":
     let socketPath = rendezvousDir(root, endpointPolicy2) / "d.sock"
     let state = hostStateDir(root)
     let identityFile = state / "host-id"
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     let hostId = mintIdentity(identityFile)
     seedStore(dbPath, hostId, seededExecutions, unixMillisNow() - 400_000)
     check executionCount(dbPath) == seededExecutions
@@ -622,7 +622,7 @@ suite "observation_retention_scheduled":
     let socketPath = rendezvousDir(root, endpointPolicy) / "d.sock"
     let state = hostStateDir(root)
     let identityFile = state / "host-id"
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     let hostId = mintIdentity(identityFile)
     seedStore(dbPath, hostId, seededExecutions, unixMillisNow() - 400_000)
     check executionCount(dbPath) == seededExecutions
@@ -765,7 +765,7 @@ suite "observation_retention_scheduled":
     let socketPath = rendezvousDir(root, endpointPolicy3) / "d.sock"
     let state = hostStateDir(root)
     let identityFile = state / "host-id"
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     let hostId = mintIdentity(identityFile)
     seedStore(dbPath, hostId, 40, unixMillisNow() - 40)
     check executionCount(dbPath) == 40
@@ -821,7 +821,7 @@ suite "observation_retention_scheduled":
     let socketPath = rendezvousDir(root, endpointPolicy4) / "d.sock"
     let state = hostStateDir(root)
     let identityFile = state / "host-id"
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     let hostId = mintIdentity(identityFile)
     seedStore(dbPath, hostId, 40, unixMillisNow() - 40)
     check executionCount(dbPath) == 40
@@ -890,7 +890,7 @@ suite "observation_retention_scheduled":
     let socketPath = rendezvousDir(root, endpointPolicy5) / "d.sock"
     let state = hostStateDir(root)
     let identityFile = state / "host-id"
-    let defaultDb = state / "observations.sqlite3"
+    let defaultDb = state / "observations" / "observations.sqlite3"
 
     putEnv("RUNQUOTA_SOCKET", socketPath)
     var daemon = startDaemon(socketPath,
@@ -926,10 +926,14 @@ suite "observation_retention_scheduled":
     let socketPath = rendezvousDir(root, endpointPolicy6) / "d.sock"
     let state = hostStateDir(root)
     let identityFile = state / "host-id"
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     # A FILE THAT IS NOT A DATABASE, and big enough that `quick_check`
     # reads a header rather than an empty file — an empty path is the
-    # "create it" case and is not this one.
+    # "create it" case and is not this one. Its directory is made by
+    # hand here: the daemon, not this test, is what would ordinarily
+    # create it, and this fixture must plant the corrupt file before
+    # the daemon ever starts.
+    createDir(dbPath.parentDir)
     writeFile(dbPath, "SQLite format 3\x00" & repeat("\xa5", 4096))
     let untouched = readFile(dbPath)
 
@@ -984,7 +988,7 @@ suite "observation_retention_scheduled":
     # the client anything went wrong.
     let root = scratchRoot("ro")
     let state = hostStateDir(root)
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     defer:
       setFilePermissions(state, {fpUserRead, fpUserWrite, fpUserExec})
       for suffix in ["", "-wal", "-shm"]:
