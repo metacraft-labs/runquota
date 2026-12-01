@@ -29,6 +29,7 @@ when defined(posix):
   import runquota_client
   import runquota_core
   import runquota_observation_store
+  import runquota_protocol
   import daemon_binary
   import daemon_endpoint
 
