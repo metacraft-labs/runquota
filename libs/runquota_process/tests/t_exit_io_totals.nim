@@ -1,6 +1,9 @@
-## The storage bytes a launcher reports for a tree (`sizing-data`): what the
-## tree wrote is in the completion's `io`, in bytes, for a root whose
-## waited-for child did the writing.
+## The storage bytes a launcher reports for a tree: what the tree wrote is
+## in the completion's `io`, in bytes, for a root whose waited-for child did
+## the writing. EVERY completion carries them, whatever `sizing-data` says
+## (reprobuild-pm Build-Engine-And-Scheduler.md, § Resource Vectors, "I/O in
+## the totals and the shape"): they come from the wait the launcher performs
+## anyway, so they cost nothing to take.
 ##
 ## THE PROPERTY, AND THE LAUNCHER IT IS ABOUT. A launcher that is NOT ROOT
 ## must get this figure on Linux. Once a task has exited, Linux shows its
@@ -20,7 +23,10 @@
 ##   user;
 ## * dropping the `* 512`: the figure is 512 times too small and fails the
 ##   lower bound;
-## * reporting without `sizing-data`: fails the control case.
+## * reporting them only under `sizing-data` (as before 2026-12-01): fails
+##   the case with the switch off;
+## * Windows: dropping the Job Object's `IoInfo` (as before 2026-12-01):
+##   `io.known` is false.
 ##
 ## On macOS the figure is the root's own bytes (no reaped-children share),
 ## so the root is the writer itself there.
@@ -119,16 +125,71 @@ when defined(linux) or defined(macosx):
       check completion.io.writeBytes >= written
       check completion.io.writeBytes < written * 2'u64
 
-    test "without sizing-data no io totals are reported":
-      putEnv("RUNQUOTA_MEASUREMENT", "sizing-data=off")
+    test "every finish carries them: sizing-data off, io totals known":
+      require(not onTmpfs(dir))
+      putEnv("RUNQUOTA_MEASUREMENT", "all=off")
       defer: removeFile(target)
       let completion = runWriter(target)
       check completion.exited
       check completion.exitCode == 0
-      check not completion.io.known
+      check completion.io.known
+      check completion.io.writeBytes >= uint64(WriteMiB) * MiB
 
-when not (defined(linux) or defined(macosx)):
-  import ../../../tests/support/reasoned_skip
-  platformUnavailable(
-    "t_exit_io_totals", "Linux and macOS",
-    "the storage bytes come from the reaping wait4's rusage, a POSIX call")
+when defined(windows):
+  import std/winlean
+
+  proc flushFileBuffers(h: Handle): WINBOOL
+    {.stdcall, dynlib: "kernel32", importc: "FlushFileBuffers".}
+
+  if paramCount() == 3 and paramStr(1) == WriteArgument:
+    var f = open(paramStr(2), fmWrite)
+    var chunk = newString(1024 * 1024)
+    for _ in 0 ..< parseInt(paramStr(3)):
+      f.write(chunk)
+    f.flushFile()
+    discard flushFileBuffers(Handle(get_osfhandle(getFileHandle(f))))
+    f.close()
+    quit(0)
+
+  suite "exit io totals (Windows)":
+    let dir = getEnv("RUNQUOTA_TEST_DISK_DIR", getCurrentDir())
+    let target = dir / ("rq-exit-io-" & $getCurrentProcessId())
+
+    test "the Job Object counts a grandchild's writes, sizing-data off":
+      # `cmd /c` starts the writer as a child: the Job Object accounts the
+      # whole tree, so the writer's bytes are in the totals although the
+      # root did not write them.
+      putEnv("RUNQUOTA_MEASUREMENT", "all=off")
+      defer: removeFile(target)
+      var child = launchProcess(commandSpec(["cmd.exe", "/c",
+        getAppFilename(), WriteArgument, target, $WriteMiB]))
+      let completion = child.waitForCompletion(60_000)
+      child.close()
+      check completion.exited
+      check completion.exitCode == 0
+      checkpoint "io known " & $completion.io.known & ", written " &
+        $completion.io.writeBytes
+      check completion.io.known
+      # `WriteTransferCount` counts every byte the tree passed to WriteFile,
+      # the file's and the console's: at least what was written.
+      check completion.io.writeBytes >= uint64(WriteMiB) * MiB
+
+suite "cgroup io.stat":
+
+  test "rbytes and wbytes are summed over the devices":
+    let text = "259:0 rbytes=4096 wbytes=8192 rios=1 wios=2 dbytes=0 dios=0\n" &
+      "8:0 rbytes=100 wbytes=200 rios=1 wios=1 dbytes=0 dios=0\n"
+    let io = parseCgroupIoStat(text)
+    check io.known
+    check io.readBytes == 4196'u64
+    check io.writeBytes == 8392'u64
+
+  test "an empty io.stat is zero bytes, measured":
+    # The kernel lists only devices the cgroup did I/O on: no line means
+    # none, which IS a measurement (the controller was there).
+    let io = parseCgroupIoStat("")
+    check io.known
+    check io.writeBytes == 0'u64
+
+  test "a malformed figure is not a measurement":
+    check not parseCgroupIoStat("259:0 rbytes=x wbytes=1\n").known

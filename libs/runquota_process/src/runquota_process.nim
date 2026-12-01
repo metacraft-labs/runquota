@@ -680,7 +680,13 @@ when defined(windows):
     )
 
   proc readJobAccounting(job: Handle; userMicros, kernelMicros: var uint64;
-                         processCount: var uint32) =
+                         processCount: var uint32; io: var IoTotals) =
+    ## The Job Object's CPU, process count and I/O for the WHOLE tree.
+    ## ``io`` is ``IoInfo.ReadTransferCount`` / ``WriteTransferCount``: the
+    ## bytes every process of the job passed to read and write calls
+    ## (https://learn.microsoft.com/windows/win32/api/winnt/ns-winnt-io_counters),
+    ## which on Windows include file-cache hits and non-disk handles. It is
+    ## the figure the platform gives, unknown when the query fails.
     var info: JobBasicAndIoAccountingW
     var ret: int32 = 0
     if queryInformationJobObject(
@@ -698,6 +704,8 @@ when defined(windows):
       if info.BasicInfo.TotalKernelTime > 0:
         kernelMicros = uint64(info.BasicInfo.TotalKernelTime div 10)
       processCount = uint32(max(int32(0), info.BasicInfo.TotalProcesses))
+      io = IoTotals(known: true, readBytes: info.IoInfo.ReadTransferCount,
+        writeBytes: info.IoInfo.WriteTransferCount)
 
   proc applyMemoryCapHard*(job: Handle; capBytes: uint64) =
     ## `kill` mode's enforced half: a job-wide commit limit
@@ -1347,14 +1355,15 @@ when defined(posix):
     ## What neither can see is a descendant re-parented away before it was
     ## waited for; see `runquota_core/cpu_profile`.
     when defined(macosx):
-      # `sizing-data`: LOOK AT THE EXIT WITHOUT CONSUMING IT, read the
+      # EVERY FINISH: LOOK AT THE EXIT WITHOUT CONSUMING IT, read the
       # zombie's IO counters, then reap it below as always (Linux takes
-      # the counters from the `wait4` below instead). `waitid` with
+      # the counters from the `wait4` below instead). One `waitid` and one
+      # `proc_pid_rusage` per launch, at its end. `waitid` with
       # `WNOWAIT` leaves the child waitable, so the `wait4` that follows
       # returns at once with the same status and the rusage.
       # The cap's watch reads the root's high-water mark from the same
       # zombie: its own peak, however short, and however soon it exited.
-      let wantIo = child.sizingData and not child.ioTotals.known
+      let wantIo = not child.ioTotals.known
       let wantPeak = child.memoryCap.active and not child.memoryCap.rootPeakRead
       if wantIo or wantPeak:
         var info: SigInfo
@@ -1411,8 +1420,9 @@ when defined(posix):
       child.rusageMajorFaults = uint64(max(0'i64, int64(usage.ru_majflt)))
       child.reapMonoMillis = getMonoTime().ticks div 1_000_000
       when defined(linux):
-        # `sizing-data`: the tree's storage bytes are in the same rusage.
-        if child.sizingData and not child.ioTotals.known:
+        # The tree's storage bytes are in the same rusage: every finish
+        # carries them, whatever `sizing-data` says.
+        if not child.ioTotals.known:
           child.ioTotals = ioTotalsFromRusage(usage)
 
   proc buildCompletion(child: LaunchedProcess; status: cint; elapsedMillis: uint64;
@@ -1454,8 +1464,7 @@ when defined(posix):
         result.memoryProfileMiB = sampler.memoryProfileMiB()
         if child.sizingData:
           result.memoryProfile = sampler.memoryProfile()
-    if child.sizingData:
-      result.io = child.ioTotals
+    result.io = child.ioTotals
     if child.memoryCap.active:
       result.memoryCapBytes = child.memoryCap.capBytes
       result.memoryCapProblem = child.memoryCap.problem
@@ -2685,6 +2694,14 @@ proc buildCompletion(child: LaunchedProcess; timedOut: bool): ProcessCompletion 
       child.telemetrySource)
     when defined(linux):
       classifyMemoryCap(child, result)
+      # A TREE IN A LEAF OF ITS OWN: the leaf's `io.stat` counts every
+      # process that ran there, a descendant re-parented away from the
+      # launcher included, so it replaces the rusage figure where the io
+      # controller reaches the leaf (`readLeafIo`). Read here, before
+      # `close` removes the leaf.
+      let leafIo = readLeafIo(child.cgroupTarget)
+      if leafIo.known:
+        result.io = leafIo
     else:
       result.memoryCapBytes = child.memoryCapBytes
   elif defined(windows):
@@ -2721,6 +2738,8 @@ proc buildCompletion(child: LaunchedProcess; timedOut: bool): ProcessCompletion 
         maxRssBytes: child.peakResidentMemoryBytes,
         majorPageFaults: 0'u64,
         durationMillis: result.elapsedMillis)
+    # The tree's I/O from the same Job Object query: every finish carries it.
+    result.io = child.ioTotals
     if not timedOut and child.waitStatus >= 0:
       result.exited = true
       result.exitCode = child.waitStatus
@@ -2923,7 +2942,7 @@ proc pollCompletion*(child: var LaunchedProcess): bool =
         var kernelMicros = 0'u64
         var jobProcessCount = 0'u32
         readJobAccounting(Handle(child.winJobHandle), userMicros, kernelMicros,
-          jobProcessCount)
+          jobProcessCount, child.ioTotals)
         child.rusageKnown = true
         child.rusageUserMicros = userMicros
         child.rusageSysMicros = kernelMicros
@@ -3712,7 +3731,7 @@ proc waitForCompletion*(child: var LaunchedProcess; timeout = -1): ProcessComple
           var kernelMicros = 0'u64
           var jobProcessCount = 0'u32
           readJobAccounting(Handle(child.winJobHandle), userMicros,
-            kernelMicros, jobProcessCount)
+            kernelMicros, jobProcessCount, child.ioTotals)
           child.rusageKnown = true
           child.rusageUserMicros = userMicros
           child.rusageSysMicros = kernelMicros
@@ -3809,8 +3828,8 @@ proc close*(child: var LaunchedProcess) =
 
 proc finishSizing*(completion: ProcessCompletion): FinishSizing =
   ## The sizing figures a finish carries for this completion: the memory
-  ## profile and the IO bytes when the launch took them (`sizing-data`),
-  ## absent otherwise. ``after`` is the caller's to declare: only a client
+  ## profile when the launch took it (`sizing-data`), and the IO bytes,
+  ## which every launch takes. ``after`` is the caller's to declare: only a client
   ## that knows its graph can.
   FinishSizing(memoryProfile: completion.memoryProfile, io: completion.io,
     afterKnown: false, afterLeases: @[])

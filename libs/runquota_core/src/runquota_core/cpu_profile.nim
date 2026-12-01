@@ -278,17 +278,25 @@ type
     samplesMiB*: seq[uint16]
 
   IoTotals* = object
-    ## Bytes the tree caused to be read from and written to storage
-    ## (Linux ``ru_inblock`` / ``ru_oublock`` of the ``wait4`` that reaped
-    ## the root, times 512, which include its waited-for descendants; macOS
-    ## ``ri_diskio_bytesread`` / ``ri_diskio_byteswritten`` of the root,
-    ## which do NOT include its reaped descendants).
+    ## Bytes the tree caused to be read from and written to storage. Every
+    ## finish carries them (they come from the wait the launcher performs
+    ## anyway), whatever ``sizing-data`` says. Linux: ``ru_inblock`` /
+    ## ``ru_oublock`` of the ``wait4`` that reaped the root, times 512,
+    ## which include its waited-for descendants, or, for a tree in a cgroup
+    ## leaf of its own that the io controller reaches, the leaf's
+    ## ``io.stat`` ``rbytes`` / ``wbytes``, which also count descendants
+    ## re-parented away. macOS: ``ri_diskio_bytesread`` /
+    ## ``ri_diskio_byteswritten`` of the root, which do NOT include its
+    ## reaped descendants. Windows: the Job Object's ``ReadTransferCount``
+    ## / ``WriteTransferCount``, the whole tree's read and write calls.
     known*: bool
     readBytes*: uint64
     writeBytes*: uint64
 
   FinishSizing* = object
-    ## Everything a finish carries for sizing (`sizing-data`).
+    ## Everything a finish carries for sizing: the memory profile and
+    ## ``after`` under `sizing-data`, and the I/O totals on every finish
+    ## (they travel in this block on the wire, `finishBlockIo`).
     memoryProfile*: MemoryProfile
     io*: IoTotals
     afterKnown*: bool

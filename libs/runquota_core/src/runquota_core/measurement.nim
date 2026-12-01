@@ -57,8 +57,9 @@ type
     measurePressureReports = "pressure-reports"
       ## Client: build-wait pressure counters, sent to the daemon.
     measureSizingData = "sizing-data"
-      ## Client: the memory profile, the tree's IO bytes and the `after`
-      ## declarations sizing replay needs. Project and entry point are
+      ## Client: the memory profile and the `after` declarations sizing
+      ## replay needs. The tree's IO bytes are not behind it: every finish
+      ## carries them, from the wait the launcher performs anyway. Project and entry point are
       ## declarations made once per session and are not behind it.
     measureMetricsExport = "metrics-export"
       ## Daemon: the periodic metrics text file for capacity tools.
@@ -110,8 +111,8 @@ const
       implemented: true, defaultOn: false),
     # IMPLEMENTED (Linux, macOS), AND OFF BY DEFAULT until the overhead gate passes
     # with it on: the launcher reads its tree at the profile cadence for a
-    # memory profile, reads the root's IO counters once at its exit, and
-    # Reprobuild sends each action's `after` list.
+    # memory profile, and Reprobuild sends each action's `after` list. (The
+    # root's IO counters, read once at its exit, are no longer behind it.)
     measureSizingData: MeasurementInfo(side: measuredByClient,
       implemented: true, defaultOn: false),
     # IMPLEMENTED, AND OFF BY DEFAULT: the daemon writes the file only

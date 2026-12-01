@@ -105,6 +105,7 @@ when defined(posix):
 
 import runquota_core
 import runquota_core/sha256
+import runquota_core/cpu_profile
 
 const
   CgroupRootEnvVar* = "RUNQUOTA_CGROUP_ROOT"
@@ -2268,6 +2269,56 @@ proc readLeafMemory*(target: CgroupTarget; events: var MemoryEvents;
   else:
     problem = "cgroups exist only on Linux"
     false
+
+proc parseCgroupIoStat*(text: string): IoTotals =
+  ## The ``rbytes`` / ``wbytes`` of a cgroup v2 ``io.stat``, summed over its
+  ## devices (one line per device the cgroup did I/O on:
+  ## ``259:0 rbytes=4096 wbytes=8192 rios=1 ...``,
+  ## https://docs.kernel.org/admin-guide/cgroup-v2.html#io-interface-files).
+  ## No line is no I/O, which is a measurement. A figure that is not a
+  ## number makes the whole reading unknown, never a partial sum.
+  result = IoTotals(known: true)
+  for line in text.splitLines():
+    for field in line.splitWhitespace():
+      let eq = field.find('=')
+      if eq <= 0:
+        continue
+      let key = field[0 ..< eq]
+      if key != "rbytes" and key != "wbytes":
+        continue
+      var value = 0'u64
+      try:
+        value = uint64(parseBiggestUInt(field[eq + 1 .. ^1]))
+      except ValueError:
+        return IoTotals(known: false)
+      if key == "rbytes":
+        result.readBytes += value
+      else:
+        result.writeBytes += value
+
+proc readLeafIo*(target: CgroupTarget): IoTotals =
+  ## The tree's storage bytes from its OWN leaf's ``io.stat``, read with the
+  ## memory counters, after the root was reaped and before the leaf is
+  ## removed. Unlike the ``wait4`` rusage it counts every process that ran
+  ## in the leaf, a descendant re-parented away from the launcher included,
+  ## and the writeback the kernel charged to it. Unknown for a shared leaf
+  ## (other trees' bytes are in it), and where the io controller does not
+  ## reach the leaf (``io.stat`` exists only then; placement enables no
+  ## controller for it, so this is the host's delegation: systemd delegates
+  ## ``cpu memory pids`` to a user manager by default, and ``io`` only where
+  ## a unit asks for it).
+  when defined(linux):
+    if target.root.len == 0 or not target.leafName.startsWith(CapLeafPrefix):
+      return IoTotals(known: false)
+    var text = ""
+    var problem = ""
+    var vanished = false
+    if not readCgroupFile(target.leafPath / "io.stat", text, problem,
+        vanished):
+      return IoTotals(known: false)
+    parseCgroupIoStat(text)
+  else:
+    IoTotals(known: false)
 
 type
   MemoryProbe* = object
