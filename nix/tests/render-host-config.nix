@@ -66,6 +66,9 @@ let
       poolNameWithDot = refused { pools."a.b" = 1; };
       oversubscriptionPercent = refused { admission.oversubscription = "10"; };
       pressureAboveHundred = refused { admission.pressureHigh = "101"; };
+      pressureFloorZero = refused { admission.pressureFloor = 0; };
+      pressureFloorAbove32Bits = refused { admission.pressureFloor = 4294967296; };
+      pressureMaxHoldZero = refused { admission.pressureMaxHold = "0ms"; };
       benchmarkUserWithQuote = refused { benchmark.allowedUsers = [ "a\"b" ]; };
       benchmarkUserWithComma = refused { benchmark.allowedUsers = [ "a,b" ]; };
       benchmarkHoldZero = refused { benchmark.maxHold = "0m"; };

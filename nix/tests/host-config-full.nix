@@ -24,6 +24,8 @@
     horizon = "10s";
     pressureHigh = "12.5";
     pressureLow = "4";
+    pressureFloor = 3000;
+    pressureMaxHold = "45s";
     oversubscription = "0.125";
   };
   benchmark = {

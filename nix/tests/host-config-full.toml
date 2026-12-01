@@ -19,6 +19,8 @@ predictive = "on"
 horizon = "10s"
 pressure-high = "12.5"
 pressure-low = "4"
+pressure-floor = "3000"
+pressure-max-hold = "45s"
 oversubscription = "0.125"
 
 [benchmark]
