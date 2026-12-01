@@ -2167,11 +2167,12 @@ proc waitingDiagnostic(daemon: var RunQuotaDaemon;
   if lease.id.value in daemon.gateHeldIds:
     # Fits the ledger, held by the CPU pressure gate.
     return diagnostic(diagDenied, "waiting on CPU pressure",
-      "the host's CPU pressure (" &
-      $daemon.cpuPressure.lastSample.someAvg10Pct & "%) is above " &
-      "admission.pressure-high and RunQuota's leases hold at least " &
-      "admission.pressure-floor; the first request held is granted after " &
-      "admission.pressure-max-hold")
+      "the CPU pressure gate is closed (it closed above " &
+      "admission.pressure-high and opens below admission.pressure-low; " &
+      "last reading " & $daemon.cpuPressure.lastSample.someAvg10Pct &
+      "%) and RunQuota's leases hold at least admission.pressure-floor; " &
+      "a request held for admission.pressure-max-hold is let through, one " &
+      "per interval")
   if daemon.memoryPass.active and lease.id.value notin daemon.memoryPass.reached and
       lease.queueDiagnostic.message in ["waiting on host memory",
         "waiting on host memory pressure"]:
@@ -2558,6 +2559,14 @@ proc effectivePressureFloorMilli(daemon: RunQuotaDaemon): uint64 =
   else:
     max(uint64(SlotMilli), uint64(daemon.config.cpuSlots.value) div 4'u64)
 
+proc oldestGateHeldMillis(daemon: RunQuotaDaemon; now: int64): int64 =
+  ## How long the longest-held queued request has waited on the gate; -1
+  ## when none is held.
+  result = -1'i64
+  for lease in daemon.leases.values:
+    if lease.state == leaseStateQueued and lease.gateHeldSinceMillis > 0'i64:
+      result = max(result, now - lease.gateHeldSinceMillis)
+
 proc admissionPredictionJson(daemon: RunQuotaDaemon): string =
   ## Predictive admission and the CPU pressure gate, as in force.
   let gate = daemon.cpuPressure
@@ -2582,8 +2591,9 @@ proc admissionPredictionJson(daemon: RunQuotaDaemon): string =
     ",\"pressure_floor_milli\":" & $daemon.effectivePressureFloorMilli() &
     ",\"pressure_max_hold_millis\":" & $daemon.config.pressureMaxHoldMillis &
     ",\"gate_held\":" & $daemon.gateHeldInLastPass &
-    ",\"gate_oldest_held_millis\":" & (if daemon.gateHeadId == 0'u64: "null"
-      else: $(monoMillis() - daemon.gateHeadSinceMillis)) &
+    ",\"gate_oldest_held_millis\":" & (
+      let oldest = daemon.oldestGateHeldMillis(monoMillis());
+      if oldest < 0: "null" else: $oldest) &
     ",\"gate_timer_grants\":" & $daemon.gateTimerGrants &
     ",\"reclaimed_granted\":" & $daemon.reclaimedGranted &
     ",\"last_reclaim_decision\":" & jsonEscape(daemon.lastReclaimDecision) &
@@ -5658,48 +5668,57 @@ proc computeSetAside(daemon: var RunQuotaDaemon;
 
 
 proc hostChargedCpuMilli(daemon: RunQuotaDaemon): uint64 =
-  ## What the ledger charges every running host lease, in milli-CPU.
+  ## What the ledger charges every resource-active host lease (granted,
+  ## starting, running, or with its supervisor lost but still charged), in
+  ## milli-CPU. Sub-leases are carved from their parent's charge and are
+  ## not added again.
   for lease in daemon.leases.values:
-    if lease.isHostLeaseHolding():
+    if lease.parentLeaseId == 0'u64 and lease.state.isResourceActive:
       result += uint64(lease.resources.cpu.value)
 
 proc cpuGateHolds(daemon: var RunQuotaDaemon; id: uint64; now: int64;
-                  firstHeldSeen: var bool): bool =
+                  charged: uint64; firstExpiredSeen: var bool): bool =
   ## Whether the CPU pressure gate holds back a request whose minimum fits
   ## the ledger (reprobuild-pm Build-Engine-And-Scheduler.md, "CPU pressure
   ## gates declared-width admission too", approved 2026-12-01).
+  ## ``charged`` is what the ledger charges host leases at this point of
+  ## the pass.
   ##
-  ## * BELOW THE FLOOR NOTHING IS HELD: while what the ledger charges host
-  ##   leases is under `effectivePressureFloorMilli`, a grant goes ahead,
-  ##   so work outside RunQuota cannot shut leased work out, and pressure
-  ##   RunQuota's own leases cause (they are above the floor, and the ledger
-  ##   already bounds them) changes nothing. The pressure signal is read
-  ##   only past this check, so a pass that grants within the floor reads
-  ##   nothing.
-  ## * AN OPEN GATE, OR NO SIGNAL, HOLDS NOTHING: without a reading the
-  ##   gate cannot tell, and admission is as it was before the gate held
-  ##   declared grants.
-  ## * NO STARVATION: the first request the gate holds in a pass is timed
-  ##   (`gateHeadId`); once it has waited `pressure-max-hold` it is granted
-  ##   anyway, and the timer restarts for the next. Under pressure that
-  ##   never lifts, one lease per interval still reaches every waiter in
-  ##   admission order.
-  if daemon.hostChargedCpuMilli() < daemon.effectivePressureFloorMilli():
+  ## * BELOW THE FLOOR NOTHING IS HELD: while ``charged`` is under
+  ##   `effectivePressureFloorMilli`, a grant goes ahead, so work outside
+  ##   RunQuota cannot shut leased work out, and pressure RunQuota's own
+  ##   leases cause (they are above the floor, and the ledger already bounds
+  ##   them) changes nothing. The pressure signal is read only past this
+  ##   check.
+  ## * AN OPEN GATE, OR NO SIGNAL, HOLDS NOTHING.
+  ## * NO STARVATION: each held request records when the gate first held it
+  ##   (`gateHeldSinceMillis`, per request, so reordering by fairness does
+  ##   not restart a wait). The first request in admission order that has
+  ##   waited `pressure-max-hold` is let through, at most one per that
+  ##   interval host-wide, so under pressure that never lifts one lease per
+  ##   interval still reaches every waiter in order.
+  ## * A REQUEST THAT CANNOT WAIT (`RequestLease`, `noWaitLeaseId`) is held,
+  ##   and so refused as one that does not fit is; it is never timed.
+  if charged < daemon.effectivePressureFloorMilli():
     return false
   daemon.refreshCpuPressure(now)
   let gate = daemon.cpuPressure
   if not (gate.lastSample.available and gate.closed):
-    daemon.gateHeadId = 0'u64
     return false
-  if not firstHeldSeen:
-    firstHeldSeen = true
-    if daemon.gateHeadId != id:
-      daemon.gateHeadId = id
-      daemon.gateHeadSinceMillis = now
-    elif now - daemon.gateHeadSinceMillis >= daemon.config.pressureMaxHoldMillis:
-      daemon.gateHeadId = 0'u64
-      inc daemon.gateTimerGrants
-      return false
+  if id != daemon.noWaitLeaseId and daemon.leases.hasKey(id):
+    var lease = daemon.leases[id]
+    if lease.gateHeldSinceMillis == 0'i64:
+      lease.gateHeldSinceMillis = max(now, 1'i64)
+      daemon.leases[id] = lease
+    elif not firstExpiredSeen and
+        now - lease.gateHeldSinceMillis >= daemon.config.pressureMaxHoldMillis:
+      firstExpiredSeen = true
+      if daemon.lastGateTimerGrantMillis == 0'i64 or
+          now - daemon.lastGateTimerGrantMillis >=
+            daemon.config.pressureMaxHoldMillis:
+        daemon.lastGateTimerGrantMillis = now
+        inc daemon.gateTimerGrants
+        return false
   inc daemon.gateHeldInLastPass
   daemon.gateHeldIds.incl(id)
   true
@@ -5772,6 +5791,16 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
   var waiting = false
   var grantedInPass = initHashSet[uint64]()
 
+  proc closedForRange(daemon: var RunQuotaDaemon; lease: LeaseRow;
+                      minimum: ResourceVector; now: int64): bool =
+    ## Whether a grant must be at its minimum because the gate is closed.
+    ## Only a ranged request asks, and it reads the signal fresh (rate
+    ## limited), so a stale reading never decides its width.
+    if lease.cpuPreferredMilli <= minimum.cpu.value:
+      return false
+    daemon.refreshCpuPressure(now)
+    daemon.gateClosedNow()
+
   proc grantFromFree(daemon: var RunQuotaDaemon; id: uint64;
                      minimum: ResourceVector; atMinimum = false): uint32 =
     ## Grant a queued host lease whose minimum fits: THE WIDEST VALUE IN
@@ -5819,7 +5848,8 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
           # memory used outside RunQuota. Within its reservation, no
           # set-aside holds it either.
           continue
-        let width = daemon.grantFromFree(candidate.id, minimum)
+        let width = daemon.grantFromFree(candidate.id, minimum,
+          atMinimum = daemon.closedForRange(lease, minimum, now))
         daemon.noteGrantInPass(lease.resources.memory.value)
         reservedPlan.noteGranted(candidate.owner, uint64(width),
           lease.resources.memory.value, candidate.groupKey)
@@ -5853,7 +5883,8 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
   var reclaim: ReclaimView
   # THE CPU PRESSURE GATE ON DECLARED GRANTS: what it held in this pass, and
   # whether its first held request has been seen (`cpuGateHolds`).
-  var firstGateHeldSeen = false
+  var firstExpiredSeen = false
+  var charged = daemon.hostChargedCpuMilli()
   daemon.gateHeldInLastPass = 0'u64
   daemon.gateHeldIds.clear()
   while promoted < maxDecisions and plan.next(candidate):
@@ -5880,8 +5911,8 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
       # memory pressure never is: capacity freeing up does not free host
       # memory used outside RunQuota.
       continue
-    if fitsLedger and daemon.cpuGateHolds(candidate.id, now,
-        firstGateHeldSeen):
+    if fitsLedger and daemon.cpuGateHolds(candidate.id, now, charged,
+        firstExpiredSeen):
       # HELD BY CPU PRESSURE, not by capacity: the processors are busy with
       # work the ledger does not see. It does not hold capacity for itself
       # (no `headWaiter`: narrowing a lease would not help), and nothing is
@@ -5890,7 +5921,8 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
       continue
     if fitsLedger:
       let width = daemon.grantFromFree(candidate.id, minimum,
-        atMinimum = daemon.gateClosedNow())
+        atMinimum = daemon.closedForRange(lease, minimum, now))
+      charged += uint64(width)
       daemon.noteGrantInPass(lease.resources.memory.value)
       plan.noteGranted(candidate.owner, uint64(width),
         lease.resources.memory.value, candidate.groupKey)
@@ -7004,7 +7036,12 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       msg.purpose
     )
     daemon.recordWidth(queued.id.value, msg.width)
+    # IT CANNOT WAIT: the CPU pressure gate may refuse it, as a request that
+    # does not fit is refused, but must not time it -- it is gone after this
+    # pass, and timing it would restart nothing for those who do wait.
+    daemon.noWaitLeaseId = queued.id.value
     discard daemon.tryPromoteQueued(defaultFlowControlLimits().maxLeaseDecisionsPerBatch)
+    daemon.noWaitLeaseId = 0'u64
     if daemon.leases[queued.id.value].state != leaseStateGranted:
       let deniedDiagnostic = daemon.leases[queued.id.value].queueDiagnostic
       # `RequestLease` does not wait: a request that fits the budget but not

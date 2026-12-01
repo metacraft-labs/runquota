@@ -15,19 +15,25 @@
 ##    (floor 2) and pressure at 50%, a 1-slot request that fits waits, its
 ##    diagnostic says "waiting on CPU pressure", and the status counts it.
 ##    Mutation: not calling `cpuGateHolds` grants it at once.
-## 3. NO STARVATION, ONE AT A TIME: the first held request is granted once
-##    it has waited `pressure-max-hold` (2 s here), not before, at its
-##    minimum width; the second is then timed in turn and granted about one
-##    hold later. Mutations: never granting on the timer (`cpuGateHolds`
-##    without its timer branch) leaves both queued; not restarting the timer
-##    (`gateHeadId` kept) grants the second at once.
+## 3. NO STARVATION, ONE AT A TIME: each held request records when the gate
+##    first held it; the first in order that has waited `pressure-max-hold`
+##    (2 s here) is granted, not before, at its minimum width, and at most
+##    one per interval, so the second (which has also waited 2 s by then) is
+##    granted about one hold later. A `RequestLease` arriving meanwhile
+##    cannot wait: it is refused with the gate's reason, and does not delay
+##    the waiter's grant. Mutations: never granting on the timer
+##    (`cpuGateHolds` without its timer branch) leaves both queued; dropping
+##    the once-per-interval bound (`lastGateTimerGrantMillis`) grants the
+##    second at once; not holding a request that cannot wait grants the
+##    `RequestLease`.
 ## 4. UNDER A CLOSED GATE A RANGE IS GRANTED ITS MINIMUM; once the gate
 ##    opens, a fitting request is granted at once and a range gets the widest
 ##    width that is free again. Mutation: `grantFromFree` ignoring
 ##    `atMinimum` grants the closed-gate range its widest width.
-## 5. NO SIGNAL HOLDS NOTHING: with the pressure file missing, a fitting
-##    request above the floor is granted at once. Mutation: treating an
-##    unavailable reading as closed holds it.
+## 5. NO SIGNAL HOLDS NOTHING: after the gate has CLOSED, the pressure
+##    file goes missing; a held request is then granted. Mutation: dropping
+##    `lastSample.available` from `cpuGateHolds` keeps it held, since the
+##    closed state outlives the reading.
 ##
 ## NO MOCKS: the built `runquotad`, a real socket, the real client library.
 ## The one substitution is the CPU pressure signal, which the daemon reads
@@ -122,6 +128,7 @@ when defined(posix):
       var first = session.requestLease(fixed(3000))
       check first.active
       # 2: 3 of 8 charged, above the floor of 2; 1 slot fits but is held.
+      let start = getMonoTime()
       let held = session.offerOne(fixed(1000))
       check held.queued
       check client.diagnosticOf(held.lease.id) == "waiting on CPU pressure"
@@ -130,13 +137,22 @@ when defined(posix):
       # A second request, also held, behind it.
       let second = session.offerOne(ranged(1000, 4000))
       check second.queued
+      # A request that cannot wait is refused, with the gate's reason, and
+      # (below) does not delay the waiter.
+      var refused = false
+      try:
+        var nowait = session.requestLease(fixed(1000))
+        nowait.release()
+      except RunQuotaClientError:
+        refused = true
+        check client.lastDiagnostic.message == "waiting on CPU pressure"
+      check refused
       # 3: the first is granted only after the maximum hold, at its minimum.
-      let start = getMonoTime()
       var firstHeld = session.nextGrant(MaxHoldMillis + 3000)
       let waited = (getMonoTime() - start).inMilliseconds
       check firstHeld.active
       check firstHeld.resources.cpu.value == 1000'u32
-      check waited >= MaxHoldMillis - 700
+      check waited >= MaxHoldMillis - 100
       check client.prediction()["gate_timer_grants"].getInt() == 1
       # ...and the second only about one hold later, not at once, and at the
       # minimum of its 1..4 range, since the gate is still closed.
@@ -165,15 +181,20 @@ when defined(posix):
       var client = connectDefault()
       defer: client.close()
       var session = client.registerSession("no-signal", "1")
-      removeFile(root / "cpu-pressure")
+      writePressure(50.0)
       settle()
       var big = session.requestLease(fixed(4000))
       check big.active
-      # Above the floor, and no reading: granted at once.
-      let more = session.offerOne(fixed(1000))
-      check not more.queued
-      var moreLease = more.lease
-      moreLease.release()
+      # Above the floor, the gate closed: held.
+      let held = session.offerOne(fixed(1000))
+      check held.queued
+      check client.prediction()["cpu_pressure"]["gate_closed"].getBool()
+      # The reading goes away; the closed state is left, but nothing is held.
+      removeFile(root / "cpu-pressure")
+      settle()
+      var released = session.nextGrant(MaxHoldMillis div 2)
+      check released.active
+      if released.active: released.release()
       big.release()
       session.closeSession()
       writePressure(0.0)

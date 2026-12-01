@@ -546,6 +546,10 @@ type
       ## The width the lease grows towards: its preferred width, or less
       ## when its client asked for less (`LeaseGrowRequest`).
     growOrder*: uint64
+    gateHeldSinceMillis*: int64
+      ## When the CPU pressure gate first held this queued request
+      ## (monotonic; 0: not held). Kept per request, so fairness reordering
+      ## the queue does not restart anyone's wait.
       ## Arrival order among growth candidates: taken from the queue-order
       ## counter when the lease last fell below the width it grows towards.
     chargeSinceMillis*: int64
@@ -955,11 +959,14 @@ type
     cpuPressure*: CpuPressureGate
       ## The CPU pressure gate (reclaimed admission, widening, and since the
       ## 2026-12-01 amendment declared-width grants above the floor).
-    gateHeadId*: uint64
-    gateHeadSinceMillis*: int64
-      ## The first request in admission order the gate holds, and since when
-      ## (monotonic). 0 when none. Its wait is what `pressure-max-hold`
-      ## bounds; the timer restarts for the next one when it is granted.
+    lastGateTimerGrantMillis*: int64
+      ## When the CPU pressure gate last let a request through on its timer
+      ## (monotonic; 0: never). At most one such grant per
+      ## `pressure-max-hold`, so pressure that never lifts still admits one
+      ## lease per interval.
+    noWaitLeaseId*: uint64
+      ## The request a `RequestLease` is deciding now: it cannot wait, so the
+      ## gate may refuse it but never times it (0 otherwise).
     gateHeldInLastPass*: uint64
       ## Requests the gate held in the last admission pass.
     gateHeldIds*: HashSet[uint64]
