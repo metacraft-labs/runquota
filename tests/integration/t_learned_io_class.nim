@@ -63,127 +63,132 @@ when defined(posix):
        # ONE IO SLOT, the default, named so the case does not depend on it.
        "--io-slots", "1",
        "--measurement", "io-pressure=on"]))
-  putEnv("RUNQUOTA_ENDPOINT_SCOPE", "private")
-  putEnv("RUNQUOTA_SOCKET", socket)
-  delEnv("RUNQUOTA_SESSION")
-  delEnv("RUNQUOTA_SESSION_PRIORITY")
+  # THE DAEMON STOPS HOWEVER THE CASES END: a setup step that raises (a
+  # refused finish, say) must not leave a private daemon behind.
+  try:
+    putEnv("RUNQUOTA_ENDPOINT_SCOPE", "private")
+    putEnv("RUNQUOTA_SOCKET", socket)
+    delEnv("RUNQUOTA_SESSION")
+    delEnv("RUNQUOTA_SESSION_PRIORITY")
 
-  proc request(key: string): ResourceRequest =
-    result = resourceRequest("io", milliCpu(1000), bytes(GiB))
-    result.commandStatsId = key
+    proc request(key: string): ResourceRequest =
+      result = resourceRequest("io", milliCpu(1000), bytes(GiB))
+      result.commandStatsId = key
 
-  proc teach(session: var RunQuotaSession; key: string; bytes: uint64;
-             ioKnown = true) =
-    ## One finish of `key` that ran 1 s and moved `bytes`.
-    var lease = session.requestLease(request(key))
-    doAssert lease.active
-    var sizing = noFinishSizing()
-    sizing.io = IoTotals(known: ioKnown, readBytes: bytes div 2,
-      writeBytes: bytes - bytes div 2)
-    lease.finish(succeeded(), totals = FinishTotals(known: true,
-      cpuUserMicros: 200_000, durationMillis: 1000), sizing = sizing)
+    proc teach(session: var RunQuotaSession; key: string; bytes: uint64;
+               ioKnown = true) =
+      ## One finish of `key` that ran 1 s and moved `bytes`.
+      var lease = session.requestLease(request(key))
+      doAssert lease.active
+      # A finish is for a lease that ran: say so first, as a launcher does.
+      lease.markRunning()
+      var sizing = noFinishSizing()
+      sizing.io = IoTotals(known: ioKnown, readBytes: bytes div 2,
+        writeBytes: bytes - bytes div 2)
+      lease.finish(succeeded(), totals = FinishTotals(known: true,
+        cpuUserMicros: 200_000, durationMillis: 1000), sizing = sizing)
 
-  proc offerOne(session: var RunQuotaSession;
-                request: ResourceRequest): OfferedLease =
-    let offered = session.offerCandidates([toCandidate(1'u64, request)])
-    doAssert offered.len == 1
-    offered[0]
+    proc offerOne(session: var RunQuotaSession;
+                  request: ResourceRequest): OfferedLease =
+      let offered = session.offerCandidates([toCandidate(1'u64, request)])
+      doAssert offered.len == 1
+      offered[0]
 
-  proc nextGrant(session: var RunQuotaSession; millis: int): RunQuotaLease =
-    let deadline = getMonoTime() + initDuration(milliseconds = millis)
-    while getMonoTime() < deadline:
-      for grant in session.pollNextGrant():
-        if not grant.queued and grant.lease.active:
-          return grant.lease
-      sleep(20)
+    proc nextGrant(session: var RunQuotaSession; millis: int): RunQuotaLease =
+      let deadline = getMonoTime() + initDuration(milliseconds = millis)
+      while getMonoTime() < deadline:
+        for grant in session.pollNextGrant():
+          if not grant.queued and grant.lease.active:
+            return grant.lease
+        sleep(20)
 
-  proc leaseRow(client: var RunQuotaClient; id: LeaseId): JsonNode =
-    for row in parseJson(client.inspectionJson("leases"))["leases"]:
-      if row["id"].getBiggestInt() == BiggestInt(id.value):
-        return row
-    newJNull()
+    proc leaseRow(client: var RunQuotaClient; id: LeaseId): JsonNode =
+      for row in parseJson(client.inspectionJson("leases"))["leases"]:
+        if row["id"].getBiggestInt() == BiggestInt(id.value):
+          return row
+      newJNull()
 
-  suite "the learned I/O class":
-    var client = connectDefault()
-    var session = client.registerSession("learn-io", "1")
-    # 1 GiB/s: far above the default 64 MiB/s.
-    session.teach("heavy-writer", 1024'u64 * MiB)
-    session.teach("light-writer", 4'u64 * MiB)
-    session.teach("no-io-reported", 1024'u64 * MiB, ioKnown = false)
+    suite "the learned I/O class":
+      var client = connectDefault()
+      var session = client.registerSession("learn-io", "1")
+      # 1 GiB/s: far above the default 64 MiB/s.
+      session.teach("heavy-writer", 1024'u64 * MiB)
+      session.teach("light-writer", 4'u64 * MiB)
+      session.teach("no-io-reported", 1024'u64 * MiB, ioKnown = false)
 
-    test "two learned io-heavy leases run together on one IO slot":
-      var a = session.requestLease(request("heavy-writer"))
-      var b = session.requestLease(request("heavy-writer"))
-      check a.active
-      check b.active
-      for lease in [a, b]:
-        let row = client.leaseRow(lease.id)
-        check row["io_class"].getStr() == "io-heavy"
-        check row["io_class_learned"].getBool()
-        # Charged as sent: normal.
-        check row["resources"]["io_class"].getStr() == "normal"
-      a.release()
-      b.release()
+      test "two learned io-heavy leases run together on one IO slot":
+        var a = session.requestLease(request("heavy-writer"))
+        var b = session.requestLease(request("heavy-writer"))
+        check a.active
+        check b.active
+        for lease in [a, b]:
+          let row = client.leaseRow(lease.id)
+          check row["io_class"].getStr() == "io-heavy"
+          check row["io_class_learned"].getBool()
+          # Charged as sent: normal.
+          check row["resources"]["io_class"].getStr() == "normal"
+        a.release()
+        b.release()
 
-    test "two declared io-heavy leases serialise on one IO slot":
-      var a = session.requestLease(
-        request("declared").withIoClass(ioHeavy))
-      check a.active
-      check not client.leaseRow(a.id)["io_class_learned"].getBool()
-      check client.leaseRow(a.id)["resources"]["io_class"].getStr() ==
-        "io-heavy"
-      let b = session.offerOne(request("declared").withIoClass(ioHeavy))
-      check b.queued
-      a.release()
-      var granted = session.nextGrant(3000)
-      check granted.active
-      if granted.active: granted.release()
+      test "two declared io-heavy leases serialise on one IO slot":
+        var a = session.requestLease(
+          request("declared").withIoClass(ioHeavy))
+        check a.active
+        check not client.leaseRow(a.id)["io_class_learned"].getBool()
+        check client.leaseRow(a.id)["resources"]["io_class"].getStr() ==
+          "io-heavy"
+        let b = session.offerOne(request("declared").withIoClass(ioHeavy))
+        check b.queued
+        a.release()
+        var granted = session.nextGrant(3000)
+        check granted.active
+        if granted.active: granted.release()
 
-    test "a closed gate holds the learned class; a declared normal is not raised":
-      writePsi(root / "io-pressure", 80.0)
-      sleep(600)
-      let held = session.offerOne(request("heavy-writer"))
-      check held.queued
-      let row = client.leaseRow(held.lease.id)
-      check row["diagnostic"]["message"].getStr() == "waiting on I/O pressure"
-      check "learned" in row["diagnostic"]["detail"].getStr()
-      var declaredNormal = session.requestLease(
-        request("heavy-writer").withIoClass(ioNormal))
-      check declaredNormal.active
-      check client.leaseRow(declaredNormal.id)["io_class"].getStr() == "normal"
-      declaredNormal.release()
-      writePsi(root / "io-pressure", 0.0)
-      sleep(600)
-      var granted = session.nextGrant(3000)
-      check granted.active
-      if granted.active: granted.release()
+      test "a closed gate holds the learned class; a declared normal is not raised":
+        writePsi(root / "io-pressure", 80.0)
+        sleep(600)
+        let held = session.offerOne(request("heavy-writer"))
+        check held.queued
+        let row = client.leaseRow(held.lease.id)
+        check row["diagnostic"]["message"].getStr() == "waiting on I/O pressure"
+        check "learned" in row["diagnostic"]["detail"].getStr()
+        var declaredNormal = session.requestLease(
+          request("heavy-writer").withIoClass(ioNormal))
+        check declaredNormal.active
+        check client.leaseRow(declaredNormal.id)["io_class"].getStr() == "normal"
+        declaredNormal.release()
+        writePsi(root / "io-pressure", 0.0)
+        sleep(600)
+        var granted = session.nextGrant(3000)
+        check granted.active
+        if granted.active: granted.release()
 
-    test "little I/O, or none reported, is not classed":
-      var light = session.requestLease(request("light-writer"))
-      check client.leaseRow(light.id)["io_class"].getStr() == "normal"
-      light.release()
-      var unknown = session.requestLease(request("no-io-reported"))
-      check client.leaseRow(unknown.id)["io_class"].getStr() == "normal"
-      check not client.leaseRow(unknown.id)["io_class_learned"].getBool()
-      unknown.release()
+      test "little I/O, or none reported, is not classed":
+        var light = session.requestLease(request("light-writer"))
+        check client.leaseRow(light.id)["io_class"].getStr() == "normal"
+        light.release()
+        var unknown = session.requestLease(request("no-io-reported"))
+        check client.leaseRow(unknown.id)["io_class"].getStr() == "normal"
+        check not client.leaseRow(unknown.id)["io_class_learned"].getBool()
+        unknown.release()
 
-    test "the estimate shows what was learned":
-      let estimates = parseJson(client.inspectionJson("estimates"))
-      var found = false
-      for row in estimates["cpu_estimates"]:
-        if row["key"].getStr().endsWith("heavy-writer"):
-          found = true
-          check row["learned_io_class"].getStr() == "io-heavy"
-          check row["conservative_io_rate_bytes"].getBiggestInt() >=
-            BiggestInt(1000'u64 * MiB)
-      check found
+      test "the estimate shows what was learned":
+        let estimates = parseJson(client.inspectionJson("estimates"))
+        var found = false
+        for row in estimates["cpu_estimates"]:
+          if row["key"].getStr().endsWith("heavy-writer"):
+            found = true
+            check row["learned_io_class"].getStr() == "io-heavy"
+            check row["conservative_io_rate_bytes"].getBiggestInt() >=
+              BiggestInt(1000'u64 * MiB)
+        check found
 
-    session.closeSession()
-    client.close()
-
-  daemon.terminate()
-  discard daemon.waitForExit(5000)
-  daemon.close()
+      session.closeSession()
+      client.close()
+  finally:
+    daemon.terminate()
+    discard daemon.waitForExit(5000)
+    daemon.close()
 else:
   import std/unittest
   suite "the learned I/O class":
