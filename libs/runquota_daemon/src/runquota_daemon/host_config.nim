@@ -267,6 +267,15 @@ type
     pressureLowPct*: Option[float64]
       ## `[admission] pressure-high` / `pressure-low`, percentages 0..100,
       ## low not above high once the defaults fill an absent one.
+    pressureFloorMilli*: Option[uint32]
+      ## `[admission] pressure-floor`, milli-CPU: while the CPU pressure gate
+      ## is closed, host leases are still granted as long as what the ledger
+      ## charges running host leases is below it. Absent: a quarter of the
+      ## CPU budget, at least one slot.
+    pressureMaxHoldMillis*: Option[int64]
+      ## `[admission] pressure-max-hold`, a positive duration: how long the
+      ## first request the gate holds may wait before it is granted at its
+      ## minimum width anyway. Absent: 60 s.
     memoryFloorBytes*: Option[uint64]
       ## `[memory] floor_bytes`: what must stay available after a
       ## memory-heavy grant; 0 is allowed (the request alone must fit).
@@ -699,6 +708,25 @@ proc parseHostConfig*(text, path: string;
         let pct = parsePercent(key, value, path, lineNo)
         if key == "pressure-high": result.pressureHighPct = some(pct)
         else: result.pressureLowPct = some(pct)
+      of "pressure-floor":
+        let raw = parseQuoted(value, path, lineNo)
+        var milli = 0'u64
+        try:
+          milli = parseBiggestUInt(raw)
+        except ValueError:
+          fail(path, lineNo, "pressure-floor must be a whole number of " &
+            "milli-CPU such as \"4000\", got " & value)
+        if milli == 0'u64 or milli > uint64(high(uint32)):
+          fail(path, lineNo, "pressure-floor must be from 1 to " &
+            $high(uint32) & " milli-CPU, got " & value)
+        result.pressureFloorMilli = some(uint32(milli))
+      of "pressure-max-hold":
+        var millis = 0'i64
+        if not parseDurationMillis(parseQuoted(value, path, lineNo), millis) or
+            millis <= 0:
+          fail(path, lineNo, "pressure-max-hold must be a positive duration " &
+            "such as \"60s\" or \"1500ms\", got " & value)
+        result.pressureMaxHoldMillis = some(millis)
       of "oversubscription":
         var permille = 0'u32
         if not parseOversubscriptionPermille(parseQuoted(value, path, lineNo),
@@ -710,7 +738,8 @@ proc parseHostConfig*(text, path: string;
       else:
         fail(path, lineNo, "unknown key `" & key & "` in [admission]; " &
           "expected order, max-wait, share-between-users, predictive, " &
-          "horizon, pressure-high, pressure-low or oversubscription")
+          "horizon, pressure-high, pressure-low, pressure-floor, " &
+          "pressure-max-hold or oversubscription")
     of "memory":
       # The memory-heavy admission rules (reprobuild-pm
       # `spec/RunQuota-Host-Configuration.md`, the 2026-11-28 `[memory]`
@@ -1052,7 +1081,8 @@ proc parseHostConfigKey*(key: string): HostConfigKey =
       "`; expected machine.memory_bytes, machine.cpu_milli, pools.NAME or " &
       "admission.order, admission.max-wait, admission.share-between-users, " &
       "admission.predictive, admission.horizon, admission.pressure-high, " &
-      "admission.pressure-low, admission.oversubscription, " &
+      "admission.pressure-low, admission.pressure-floor, " &
+      "admission.pressure-max-hold, admission.oversubscription, " &
       "reservation.CLASS.cpu-milli, reservation.CLASS.memory-bytes, " &
       "reservation.CLASS.lend, enforcement.cgroups, enforcement.job-priority, " &
       "enforcement.qos, enforcement.memoryCap, enforcement.memoryCapFactor, " &
@@ -1071,11 +1101,11 @@ proc parseHostConfigKey*(key: string): HostConfigKey =
   of "admission":
     if result.name notin ["order", "max-wait", "share-between-users",
         "predictive", "horizon", "pressure-high", "pressure-low",
-        "oversubscription"]:
+        "pressure-floor", "pressure-max-hold", "oversubscription"]:
       raise newException(HostConfigError, "unknown key `" & key &
         "`; [admission] has order, max-wait, share-between-users, " &
-        "predictive, horizon, pressure-high, pressure-low and " &
-        "oversubscription")
+        "predictive, horizon, pressure-high, pressure-low, pressure-floor, " &
+        "pressure-max-hold and oversubscription")
   of "enforcement":
     if result.name notin ["cgroups", "job-priority", "qos", "memoryCap",
         "memoryCapFactor"]:

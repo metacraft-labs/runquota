@@ -302,6 +302,14 @@ type
       ## `admission.pressure-high` / `pressure-low` (percent of CPU *some*
       ## pressure): the CPU pressure gate closes above the first and opens
       ## below the second (`cpu_pressure`).
+    pressureFloorMilli*: uint32
+      ## `admission.pressure-floor`: while the gate is closed, host leases
+      ## are still granted while the CPU charged to running host leases is
+      ## below it. 0: the default, a quarter of the CPU budget, at least one
+      ## slot (`effectivePressureFloorMilli`).
+    pressureMaxHoldMillis*: int64
+      ## `admission.pressure-max-hold`, default 60 s: how long the first
+      ## request the gate holds waits before it is granted anyway.
     cpuPressureFile*: string
       ## Where the CPU pressure signal is read (`--cpu-pressure-file`,
       ## default `/proc/pressure/cpu`).
@@ -945,7 +953,20 @@ type
       ## which the ledger would grant a memory-heavy request, none for
       ## lighter requests or for requests still waiting for the budget.
     cpuPressure*: CpuPressureGate
-      ## The CPU pressure gate (reclaimed admission and widening).
+      ## The CPU pressure gate (reclaimed admission, widening, and since the
+      ## 2026-12-01 amendment declared-width grants above the floor).
+    gateHeadId*: uint64
+    gateHeadSinceMillis*: int64
+      ## The first request in admission order the gate holds, and since when
+      ## (monotonic). 0 when none. Its wait is what `pressure-max-hold`
+      ## bounds; the timer restarts for the next one when it is granted.
+    gateHeldInLastPass*: uint64
+      ## Requests the gate held in the last admission pass.
+    gateHeldIds*: HashSet[uint64]
+      ## Which they were, so their queue diagnostic says why they wait.
+    gateTimerGrants*: uint64
+      ## Requests granted since start because they had waited
+      ## `pressure-max-hold` under a closed gate.
     reclaimedGranted*: uint64
       ## Reclaimed grants made since start.
     lastReclaimDecision*: string

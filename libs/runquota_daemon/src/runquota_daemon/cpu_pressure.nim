@@ -74,6 +74,9 @@ const
     ## Above this, reclaimed admission and widening stop.
   DefaultPressureLowPct* = 5.0
     ## Below this, they resume.
+  DefaultPressureMaxHoldMillis* = 60_000'i64
+    ## How long the first request the closed gate holds waits before it is
+    ## granted at its minimum width anyway (`admission.pressure-max-hold`).
   CpuPressureReadIntervalMillis* = 500'i64
     ## The most often the signal is read. The kernel recomputes ``avg10``
     ## every two seconds, so reading it more often learns nothing.
