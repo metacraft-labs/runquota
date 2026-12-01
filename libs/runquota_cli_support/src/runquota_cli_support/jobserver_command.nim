@@ -80,7 +80,12 @@
 ## Linux (`tokenReaderWaiting`, through `/proc`). macOS offers no way to see
 ## it, so there every token being out for the poll counts as a waiting
 ## reader: a wrong guess costs one grow request, whose width is narrowed
-## back after one poll unused. Elsewhere the bridge does not narrow, because
+## back after one poll unused. So that a command that never reads a token
+## does not repeat that every two polls, growth backs off there
+## (`GrowBackoff`): after a grow whose tokens were narrowed back unused, the
+## next waits twice as long as the last, from one poll up to
+## `MaxGrowBackoffMillis`, and the wait resets once a token from a grow is
+## taken. Elsewhere the bridge does not narrow, because
 ## a narrowed make it could not see waiting would stay at its minimum for
 ## the rest of its run.
 ##
@@ -1511,6 +1516,45 @@ proc demandSeen*(evidence: ReaderEvidence; idle: int;
   of evidenceObservedReader: idle == 0 and readerWaiting
   of evidenceAllTokensOut: idle == 0
 
+const MaxGrowBackoffMillis* = 30_000
+  ## The longest a bridge that guesses demand (`evidenceAllTokensOut`) waits
+  ## between grow requests whose tokens went unused.
+
+type
+  GrowBackoff* = object
+    ## Spacing of grow requests where demand is guessed rather than seen
+    ## (macOS). Times are milliseconds on any monotonic clock.
+    waitMillis*: int ## the wait after the last unused grow; 0: none
+    notBefore*: int64 ## the next grow may be asked from here on
+    standing*: bool ## a grow was asked and none of its tokens taken yet
+
+proc mayGrow*(backoff: GrowBackoff; nowMillis: int64): bool =
+  ## Whether a grow may be asked now.
+  nowMillis >= backoff.notBefore
+
+proc noteGrow*(backoff: var GrowBackoff) =
+  ## A grow was asked.
+  backoff.standing = true
+
+proc noteGrowTokenTaken*(backoff: var GrowBackoff) =
+  ## The command took a token while a grow stood: the guess was right, so
+  ## the next one waits for nothing.
+  if backoff.standing:
+    backoff.standing = false
+    backoff.waitMillis = 0
+    backoff.notBefore = 0
+
+proc noteNarrowed*(backoff: var GrowBackoff; nowMillis: int64) =
+  ## The bridge narrowed itself. With a grow standing, none of whose tokens
+  ## was taken, the guess was wrong: the next grow waits twice as long as
+  ## the last (one poll the first time), at most `MaxGrowBackoffMillis`.
+  if backoff.standing:
+    backoff.standing = false
+    backoff.waitMillis =
+      if backoff.waitMillis == 0: ResizePollMillis
+      else: min(backoff.waitMillis * 2, MaxGrowBackoffMillis)
+    backoff.notBefore = nowMillis + backoff.waitMillis
+
 type
   SelfNarrowing = object
     ## The state of a bridge giving back width its command does not use
@@ -1520,6 +1564,7 @@ type
     idleSince: Option[MonoTime] ## since when half the tokens sat unused
     waitingSince: Option[MonoTime] ## since when a reader waits, all out
     growAsked: bool ## a grow request stands since the last narrowing
+    backoff: GrowBackoff ## used only where demand is guessed
 
 proc daemonMinorForNarrowing(client: RunQuotaClient): uint16 =
   ## The daemon's protocol minor, or `AssumeDaemonMinorTestVar` when that is
@@ -1557,6 +1602,10 @@ proc selfNarrowingFor(client: RunQuotaClient; options: JobserverOptions;
   else:
     result.enabled = true
 
+proc monoMillis(at: MonoTime): int64 =
+  ## `at` in milliseconds, for `GrowBackoff`.
+  at.ticks div 1_000_000
+
 when defined(posix):
   proc followDemand(narrowing: var SelfNarrowing; lease: var RunQuotaLease;
                     fifo: JobserverFifo; commandPid: int; target: var int;
@@ -1586,15 +1635,26 @@ when defined(posix):
               " tokens unused)")
           target = inForce
           narrowing.growAsked = false
+          narrowing.backoff.noteNarrowed(monoMillis(now))
     else:
       narrowing.idleSince = none(MonoTime)
+    # Where demand is guessed, a token of a grow taken shows the guess was
+    # right (`GrowBackoff`).
+    when PlatformReaderEvidence == evidenceAllTokensOut:
+      if tokens > 0 and idle < tokens:
+        narrowing.backoff.noteGrowTokenTaken()
     # The /proc walk only where it is the evidence, and only once every
     # token is out.
     let readerWaiting =
       when PlatformReaderEvidence == evidenceObservedReader:
         idle == 0 and tokenReaderWaiting(commandPid, fifo.path)
       else: false
-    if not narrowing.growAsked and target < narrowing.preferredSlots and
+    let backedOff =
+      when PlatformReaderEvidence == evidenceAllTokensOut:
+        not narrowing.backoff.mayGrow(monoMillis(now))
+      else: false
+    if not narrowing.growAsked and not backedOff and
+        target < narrowing.preferredSlots and
         demandSeen(PlatformReaderEvidence, idle, readerWaiting):
       if narrowing.waitingSince.isNone:
         narrowing.waitingSince = some(now)
@@ -1603,6 +1663,7 @@ when defined(posix):
         let answer = lease.requestGrow(
           milliCpu(uint32(narrowing.preferredSlots) * 1000'u32))
         narrowing.growAsked = true
+        narrowing.backoff.noteGrow()
         let inForce = slotsForTarget(answer.cpuTargetMilli)
         if verbose:
           say("runquota jobserver: lease " & $lease.id.value & " asked to " &

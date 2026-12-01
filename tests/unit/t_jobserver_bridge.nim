@@ -202,6 +202,93 @@ suite "giving unused width back":
     # Where neither holds, nothing is ever demand (and nothing narrows).
     check not demandSeen(evidenceNone, idle = 0, readerWaiting = true)
 
+  test "growth backs off: each unused grow doubles the wait, up to 30 s":
+    var backoff: GrowBackoff
+    check backoff.mayGrow(0)
+    backoff.noteGrow()
+    # Narrowed back with none of its tokens taken: wait one poll.
+    backoff.noteNarrowed(1_000)
+    check backoff.waitMillis == ResizePollMillis
+    check not backoff.mayGrow(1_000 + ResizePollMillis - 1)
+    check backoff.mayGrow(1_000 + ResizePollMillis)
+    var expected = ResizePollMillis
+    for _ in 1 .. 20:
+      backoff.noteGrow()
+      backoff.noteNarrowed(5_000)
+      expected = min(expected * 2, MaxGrowBackoffMillis)
+      check backoff.waitMillis == expected
+    check backoff.waitMillis == MaxGrowBackoffMillis
+    check not backoff.mayGrow(5_000 + MaxGrowBackoffMillis - 1)
+    check backoff.mayGrow(5_000 + MaxGrowBackoffMillis)
+
+  test "a narrowing with no grow standing does not back off":
+    var backoff: GrowBackoff
+    backoff.noteNarrowed(1_000)
+    check backoff.waitMillis == 0
+    check backoff.mayGrow(1_000)
+
+  test "the wait resets as soon as a token from a grow is taken":
+    var backoff: GrowBackoff
+    for _ in 1 .. 6:
+      backoff.noteGrow()
+      backoff.noteNarrowed(0)
+    check backoff.waitMillis == ResizePollMillis * 32
+    backoff.noteGrow()
+    backoff.noteGrowTokenTaken()
+    check backoff.waitMillis == 0
+    check backoff.mayGrow(0)
+    # The grow was used, so narrowing afterwards (the work ended) starts
+    # no wait, and the next unused grow waits one poll again.
+    backoff.noteNarrowed(10_000)
+    check backoff.mayGrow(10_000)
+    backoff.noteGrow()
+    backoff.noteNarrowed(20_000)
+    check backoff.waitMillis == ResizePollMillis
+    # A token taken with no grow standing changes nothing.
+    backoff.noteGrowTokenTaken()
+    check backoff.waitMillis == ResizePollMillis
+
+  test "a command that never reads a token asks to grow about " &
+      "log2(30 s / poll) times per 30 s, on a host that is always free":
+    # The macOS bridge on a free host with `sleep` under it, tick by tick
+    # (`OwedPollMillis * 4`): every token out counts as demand, so after a
+    # poll of it the bridge asks to grow and is widened at once; the new
+    # tokens then sit unused, and after a poll of that it narrows back.
+    const Tick = 20
+    var backoff: GrowBackoff
+    var widened = false
+    var since = 0 # when the current condition began
+    var grows: seq[int] = @[]
+    var now = 0
+    while now < 120_000:
+      if widened:
+        # Every token idle: narrow after one poll of it.
+        if now - since >= ResizePollMillis:
+          backoff.noteNarrowed(now)
+          widened = false
+          since = now
+      else:
+        # Every token out: demand for one poll, then grow when allowed.
+        if now - since >= ResizePollMillis and backoff.mayGrow(now):
+          backoff.noteGrow()
+          grows.add now
+          widened = true
+          since = now
+      now += Tick
+    proc inWindow(fromMs: int): int =
+      for at in grows:
+        if at >= fromMs and at < fromMs + 30_000: inc result
+    # log2(30 s / 100 ms) is about 8.2; the first window also holds the
+    # first ask, which waits for nothing.
+    checkpoint "grows at " & $grows
+    check inWindow(0) <= 10
+    check inWindow(0) >= 7
+    # Once at the cap, one ask per 30 s plus its two polls.
+    check inWindow(60_000) <= 1
+    check inWindow(90_000) <= 1
+    # Without the backoff the same loop asks about every 200 ms.
+    check grows.len < 20
+
   test "which evidence each platform has":
     when defined(linux):
       check PlatformReaderEvidence == evidenceObservedReader
