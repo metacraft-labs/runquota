@@ -23,7 +23,7 @@
 ## `runquota run`, so without this the tests would measure their runner.
 
 when defined(posix):
-  import std/[json, monotimes, os, osproc, streams, strtabs, strutils, times]
+  import std/[algorithm, json, monotimes, os, osproc, streams, strtabs, strutils, times]
 
   import daemon_binary
   import private_daemon_fixture
@@ -69,8 +69,37 @@ when defined(posix):
     writeFile(result, "#!/bin/sh\n" & body)
     setFilePermissions(result, {fpUserRead, fpUserWrite, fpUserExec})
 
+  proc writeFakeNim*(daemon: var NestedDaemon): string =
+    ## A stand-in `nim` in the scratch directory, named so that `runquota
+    ## run`'s `nim` adapter recognises `nim c ...` and passes the width as
+    ## `--parallelBuild:N`: the explicit form a client inside a bridge takes
+    ## tokens for. It prints `TAG width=<RUNQUOTA_RUN_WIDTH>
+    ## parallelBuild=<N>` and then runs the script given after TAG, if any,
+    ## with `sh`. Its path is also in the environment as `RQN_NIM`.
+    ##
+    ## JUSTIFIED STAND-IN: the behaviour under test is what the client gives
+    ## its command, and a real compile would add minutes and nothing else.
+    createDir(daemon.root / "bin")
+    result = daemon.writeScript("bin/nim", """
+[ "$1" = c ] && shift
+pb=none
+case "$1" in --parallelBuild:*) pb=${1#--parallelBuild:}; shift ;; esac
+tag=$1; shift
+echo "$tag width=$RUNQUOTA_RUN_WIDTH parallelBuild=$pb"
+if [ $# -gt 0 ]; then exec sh "$@"; fi
+""")
+    daemon.env["RQN_NIM"] = result
+
+  proc runWith*(daemon: var NestedDaemon; env: StringTableRef;
+                args: openArray[string]; seconds: int): OuterRun
+
   proc runOuter*(daemon: var NestedDaemon; args: openArray[string];
                  seconds: int): OuterRun =
+    ## `runWith` the daemon's own environment.
+    daemon.runWith(daemon.env, args, seconds)
+
+  proc runWith*(daemon: var NestedDaemon; env: StringTableRef;
+                args: openArray[string]; seconds: int): OuterRun =
     ## `runquota ARGS` with the daemon's environment, stderr merged into
     ## stdout. A run still going after `seconds` reads as exit -1, and is
     ## ended: first by stopping the daemon this test started, which ends
@@ -78,7 +107,7 @@ when defined(posix):
     ## daemon keeps running its command, by ending the outer process this
     ## test started (SIGTERM, which a supervising client forwards to its
     ## command, then SIGKILL).
-    var process = startProcess(cliPath(), env = daemon.env, args = args,
+    var process = startProcess(cliPath(), env = env, args = args,
       options = {poStdErrToStdOut})
     defer: process.close()
     let deadline = getMonoTime() + initDuration(seconds = seconds)
@@ -151,3 +180,38 @@ when defined(posix):
       for group in status["session_groups"]:
         result.groupCpu += group{"held_cpu_milli"}.getBiggestInt()
         result.groupMemory += group{"held_memory_bytes"}.getBiggestInt()
+
+  proc withBridgeVariables*(env: StringTableRef; fifoPath: string):
+      StringTableRef =
+    ## `env` plus the variables a bridge gives its command, naming
+    ## `fifoPath` as its FIFO and a lease that does not exist: what a
+    ## process finds when the bridge that set them has ended.
+    result = newStringTable(modeCaseSensitive)
+    for key, value in env: result[key] = value
+    result["RUNQUOTA_JOBSERVER_FIFO"] = fifoPath
+    result["MAKEFLAGS"] = " -j4 --jobserver-auth=fifo:" & fifoPath
+    result["CARGO_MAKEFLAGS"] = result["MAKEFLAGS"]
+    result["RUNQUOTA_BRIDGE_LEASE"] = "987654"
+
+  proc peakConcurrency*(logPath: string): tuple[peak, jobs: int] =
+    ## The deepest overlap of `+ ns` / `- ns` intervals written by jobs to
+    ## `logPath`. Ends sort before starts on a tie, so back-to-back jobs do
+    ## not count as overlapping.
+    if not fileExists(logPath): return
+    var events: seq[(int64, int)] = @[]
+    for line in readFile(logPath).splitLines():
+      let parts = line.splitWhitespace()
+      if parts.len != 2: continue
+      let stamp = parseBiggestInt(parts[1])
+      if parts[0] == "+":
+        events.add((stamp, 1))
+        inc result.jobs
+      elif parts[0] == "-":
+        events.add((stamp, -1))
+    events.sort(proc (a, b: (int64, int)): int =
+      result = cmp(a[0], b[0])
+      if result == 0: result = cmp(a[1], b[1]))
+    var depth = 0
+    for (_, delta) in events:
+      depth += delta
+      result.peak = max(result.peak, depth)

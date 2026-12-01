@@ -13,17 +13,36 @@
 ## THE SHAPE. An 8-CPU budget, all of it held by `runquota jobserver
 ## --width 1:8`, whose command runs nested clients:
 ##
-## - `runquota run --width 2:4` gets width 4 (three tokens and the implicit
-##   one its own process holds) and gives it to its command;
+## - `runquota run --width 2:4 -- nim c ...` gets width 4 (three tokens and
+##   the implicit one its own process holds) and gives it to its command as
+##   `--parallelBuild:4`: the `nim` adapter passes the width explicitly,
+##   which is what a client takes tokens for;
 ## - `runquota acquire --cpu 2000` runs;
-## - a `runquota run` whose program does not exist (the error path) and one
-##   killed by SIGTERM while it holds seven tokens (the signal path) are
-##   followed by `runquota run --width 8`, which gets width 8 only if both
-##   returned theirs.
+## - a `runquota run` whose program does not exist (the error path), and
+##   ones sent SIGTERM, SIGHUP and SIGUSR1 while they hold seven tokens (the
+##   signal paths), are each followed by `runquota run --width 8`, which gets
+##   width 8 only if every token came back.
 ##
 ## Each nested client must appear to the daemon as a reporting-only
 ## sub-lease of the bridge's lease (one thousandth of a slot, 4 KiB), and
 ## the host ledger must hold one lease, the bridge's.
+##
+## TOKENS ONLY FOR A COMMAND THAT USES THEM. A client whose command takes
+## no width flag holds only its implicit token and leaves the bridge's
+## tokens to the command, which reaches the bridge itself through
+## `MAKEFLAGS`. `runquota run --width 1:4 -- make` of four one-second
+## recipes in a 4-wide bridge runs all four at once; a client that held the
+## tokens itself left make one job at a time.
+##
+## A SIGNAL DURING THE WAIT FOR TOKENS. A client that is still collecting
+## tokens when it is sent SIGTERM gives back the ones it read and exits 143
+## without running its command. The wait is about a tenth of a second, too
+## short to hit, so the test lengthens it with `RUNQUOTA_TEST_TOKEN_WAIT_MS`
+## (a test knob the client names on stderr when applied).
+##
+## A PATH THAT IS NOT THE BRIDGE'S FIFO. Variables left behind by a bridge
+## that has ended, naming a missing path or a regular file, give width 1 and
+## a notice; the file is never written.
 ##
 ## NO STARVATION. Inside a bridge the minimum is the implicit token: a
 ## client takes further tokens only while they are free and starts within
@@ -41,11 +60,13 @@
 ## behind the bridge until `timeout(1)` ends it. That is what shows the
 ## budget really is held by the bridge.
 ##
-## No mocks: the shipped `runquota` and `runquotad`, a private daemon, and
-## `/bin/sh` scripts standing in for the build the bridge runs.
+## No mocks: the shipped `runquota` and `runquotad`, a private daemon, GNU
+## make, and `/bin/sh` scripts standing in for the build the bridge runs.
+## One stand-in, justified in the fixture (`writeFakeNim`): a `nim` that
+## only prints the width it was given.
 
 when defined(posix):
-  import std/[json, os, strutils, unittest]
+  import std/[json, os, strtabs, strutils, unittest]
 
   import nested_clients_fixture
 
@@ -78,24 +99,36 @@ when defined(posix):
         "its lease and return every token":
       var daemon = startNestedDaemon("rqbrj", 8000)
       defer: daemon.stop()
+      discard daemon.writeFakeNim()
+      discard daemon.writeScript("record.sh", """
+"$RQN_CLI" leases --json > "$RQN_DIR/run-leases.json"
+""")
+      discard daemon.writeScript("hold.sh", """
+touch "$RQN_DIR/signalled-started"
+exec sleep 60
+""")
       let script = daemon.writeScript("bridge.sh", """
 echo "bridge-width=$RUNQUOTA_RUN_WIDTH"
-"$RQN_CLI" status --json > "$RQN_DIR/status-before.json"
-"$RQN_CLI" run --width 2:4 --stats-key inner-run -- sh -c 'echo "inner-ran width=$RUNQUOTA_RUN_WIDTH"; "$RQN_CLI" leases --json > "$RQN_DIR/run-leases.json"; "$RQN_CLI" status --json > "$RQN_DIR/status-during.json"'
+"$RQN_CLI" run --width 2:4 --stats-key inner-run -- "$RQN_NIM" c inner-ran "$RQN_DIR/record.sh"
 echo "inner-run-rc=$?"
 "$RQN_CLI" acquire --cpu 2000 --stats-key inner-acquire -- sh -c 'echo acquire-ran; "$RQN_CLI" leases --json > "$RQN_DIR/acquire-leases.json"'
 echo "inner-acquire-rc=$?"
 "$RQN_CLI" run --width 8 --stats-key inner-missing -- "$RQN_DIR/no-such-program"
 echo "missing-rc=$?"
-"$RQN_CLI" run --width 8 --stats-key inner-signalled -- sh -c 'touch "$RQN_DIR/signalled-started"; exec sleep 60' &
-pid=$!
-n=0
-while [ ! -e "$RQN_DIR/signalled-started" ] && [ $n -lt 400 ]; do sleep 0.05; n=$((n + 1)); done
-kill -TERM $pid
-wait $pid
-echo "signalled-rc=$?"
-"$RQN_CLI" run --width 8 --stats-key inner-full -- sh -c 'echo "full width=$RUNQUOTA_RUN_WIDTH"'
-echo "full-rc=$?"
+"$RQN_CLI" run --width 8 --stats-key after-missing -- "$RQN_NIM" c after-missing
+for sig in TERM HUP USR1; do
+  rm -f "$RQN_DIR/signalled-started"
+  "$RQN_CLI" run --width 8 --stats-key inner-signalled -- "$RQN_NIM" c signalled "$RQN_DIR/hold.sh" &
+  pid=$!
+  n=0
+  while [ ! -e "$RQN_DIR/signalled-started" ] && [ $n -lt 400 ]; do sleep 0.05; n=$((n + 1)); done
+  kill -$sig $pid
+  wait $pid
+  rc=$?
+  # 128 + the signal's number, which differs between Linux and macOS.
+  if [ $rc -eq $((128 + $(kill -l $sig))) ]; then echo "signalled-$sig-died-by-it"; else echo "signalled-$sig-rc=$rc"; fi
+  "$RQN_CLI" run --width 8 --stats-key after-signal -- "$RQN_NIM" c after-$sig
+done
 """)
       let outer = daemon.runOuter(["jobserver", "--width", "1:8",
         "--stats-key", "bridge", "--", "sh", script], OuterBoundSeconds)
@@ -105,16 +138,19 @@ echo "full-rc=$?"
         "the bridge was not granted the whole 8-CPU budget:\n" & outer.output
       check not outer.timedOut
       check outer.code == 0
-      # Width 4 from the bridge's tokens, given to the command.
-      check "inner-ran width=4" in outer.output
+      # Width 4 from the bridge's tokens, given to the command explicitly.
+      check "inner-ran width=4 parallelBuild=4" in outer.output
       check "inner-run-rc=0" in outer.output
       check "acquire-ran" in outer.output
       check "inner-acquire-rc=0" in outer.output
       check "missing-rc=127" in outer.output
-      check "signalled-rc=143" in outer.output
-      # Every token came back from the error and the signal paths.
-      check "full width=8" in outer.output
-      check "full-rc=0" in outer.output
+      # The signal reached the command, which died by it.
+      for sig in ["TERM", "HUP", "USR1"]:
+        check ("signalled-" & sig & "-died-by-it") in outer.output
+      # Every token came back from the error and each signal path.
+      check "after-missing width=8 parallelBuild=8" in outer.output
+      for sig in ["TERM", "HUP", "USR1"]:
+        check ("after-" & sig & " width=8 parallelBuild=8") in outer.output
       checkReportingSubLease(readJsonFile(daemon.root / "run-leases.json"),
         "inner-run")
       checkReportingSubLease(
@@ -157,9 +193,14 @@ echo "inner-acquire-rc=$?"
     test "a client holding every token does not starve a nested one":
       var daemon = startNestedDaemon("rqbrs", 8000)
       defer: daemon.stop()
+      discard daemon.writeFakeNim()
+      discard daemon.writeScript("nested.sh", """
+"$RQN_CLI" run --width 2:4 --stats-key nested -- "$RQN_NIM" c nested
+echo "nested-rc=$?"
+""")
       let script = daemon.writeScript("starve.sh", """
 echo "bridge-width=$RUNQUOTA_RUN_WIDTH"
-"$RQN_CLI" run --width 4:8 --stats-key holder -- sh -c 'echo "holder width=$RUNQUOTA_RUN_WIDTH"; "$RQN_CLI" run --width 2:4 --stats-key nested -- sh -c '"'"'echo "nested width=$RUNQUOTA_RUN_WIDTH"'"'"'; echo "nested-rc=$?"'
+"$RQN_CLI" run --width 4:8 --stats-key holder -- "$RQN_NIM" c holder "$RQN_DIR/nested.sh"
 echo "holder-rc=$?"
 """)
       let outer = daemon.runOuter(["jobserver", "--width", "1:8",
@@ -171,10 +212,100 @@ echo "holder-rc=$?"
       check outer.code == 0
       # The holder took every token, so the nested run has only its
       # implicit one, and starts with it.
-      check "holder width=8" in outer.output
-      check "nested width=1" in outer.output
+      check "holder width=8 parallelBuild=8" in outer.output
+      check "nested width=1 parallelBuild=1" in outer.output
       check "nested-rc=0" in outer.output
       check "holder-rc=0" in outer.output
+
+    test "a command that takes no width flag gets the bridge's tokens " &
+        "itself":
+      # Four one-second recipes, each logging its start and end, under
+      # `runquota run --width 1:4 -- make` in a 4-wide bridge. make is a
+      # jobserver client: with the bridge's three tokens free it runs all
+      # four at once.
+      var daemon = startNestedDaemon("rqbrh", 4000)
+      defer: daemon.stop()
+      let make = findExe("make")
+      prerequisite make.len > 0, "make is not on PATH (it is in the " &
+        "development shell; run the suite from `nix develop`)"
+      let log = daemon.root / "jobs.log"
+      writeFile(daemon.root / "Makefile",
+        "all: a b c d\n" &
+        "a b c d:\n" &
+        "\t@echo \"+ $$(date +%s%N)\" >> '" & log & "'; sleep 1; " &
+        "echo \"- $$(date +%s%N)\" >> '" & log & "'\n")
+      let script = daemon.writeScript("hoard.sh", """
+echo "bridge-width=$RUNQUOTA_RUN_WIDTH"
+"$RQN_CLI" run --width 1:4 --stats-key make-run --verbose -- make -s -f "$RQN_DIR/Makefile"
+echo "make-run-rc=$?"
+""")
+      let outer = daemon.runOuter(["jobserver", "--width", "4",
+        "--stats-key", "bridge", "--", "sh", script], OuterBoundSeconds)
+      checkpoint outer.output
+      prerequisite "bridge-width=4" in outer.output,
+        "the bridge was not granted width 4:\n" & outer.output
+      check not outer.timedOut
+      check "make-run-rc=0" in outer.output
+      let measured = peakConcurrency(log)
+      checkpoint "jobs " & $measured.jobs & ", peak " & $measured.peak
+      check measured.jobs == 4
+      # The bridge's whole width: three tokens and make's implicit one.
+      check measured.peak == 4
+
+    test "a signal during the wait for tokens returns the tokens read":
+      var daemon = startNestedDaemon("rqbrw", 8000)
+      defer: daemon.stop()
+      discard daemon.writeFakeNim()
+      # The holder takes four of the seven tokens; the waiter wants seven,
+      # reads the three that are free and waits for the rest, which only
+      # the holder's end would return. SIGTERM ends the wait.
+      discard daemon.writeScript("holder.sh", """
+RUNQUOTA_TEST_TOKEN_WAIT_MS=10000 "$RQN_CLI" run --width 8 --stats-key waiter -- "$RQN_NIM" c waiter-ran &
+pid=$!
+sleep 1
+kill -TERM $pid
+wait $pid
+echo "waiter-rc=$?"
+""")
+      let script = daemon.writeScript("wait.sh", """
+echo "bridge-width=$RUNQUOTA_RUN_WIDTH"
+"$RQN_CLI" run --width 5 --stats-key holder -- "$RQN_NIM" c holder "$RQN_DIR/holder.sh"
+"$RQN_CLI" run --width 8 --stats-key full -- "$RQN_NIM" c full
+""")
+      let outer = daemon.runOuter(["jobserver", "--width", "1:8",
+        "--stats-key", "bridge", "--", "sh", script], OuterBoundSeconds)
+      checkpoint outer.output
+      prerequisite "bridge-width=8" in outer.output,
+        "the bridge was not granted the whole 8-CPU budget:\n" & outer.output
+      check not outer.timedOut
+      check outer.code == 0
+      check "holder width=5 parallelBuild=5" in outer.output
+      # The knob was applied, so the wait really was in progress.
+      check "RUNQUOTA_TEST_TOKEN_WAIT_MS=10000 applied" in outer.output
+      check "waiter-rc=143" in outer.output
+      check "waiter-ran" notin outer.output
+      # Every token came back: the waiter's three and the holder's four.
+      check "full width=8 parallelBuild=8" in outer.output
+
+    test "variables naming a missing path or a regular file give width 1 " &
+        "and never write to it":
+      var daemon = startNestedDaemon("rqbrp", 8000)
+      defer: daemon.stop()
+      discard daemon.writeFakeNim()
+      let regular = daemon.root / "regular"
+      writeFile(regular, "ABCDEFGH")
+      for (name, path) in [("missing", daemon.root / "gone"),
+                           ("regular", regular)]:
+        var env = daemon.env.withBridgeVariables(path)
+        let run = daemon.runWith(env, ["run", "--width", "1:4", "--stats-key",
+          name, "--", daemon.env["RQN_NIM"], "c", name], OuterBoundSeconds)
+        checkpoint run.output
+        check run.code == 0
+        check (name & " width=1 parallelBuild=1") in run.output
+        check "cannot use the jobserver at " & path in run.output
+        # Said once, not contradicted by a line claiming it joined.
+        check "joined the jobserver" notin run.output
+      check readFile(regular) == "ABCDEFGH"
 
     test "control: without the bridge's jobserver the nested run queues " &
         "at the host behind the bridge":
