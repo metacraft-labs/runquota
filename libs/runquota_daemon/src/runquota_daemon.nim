@@ -738,10 +738,23 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
     if parent.len > 0 and not dirExists(parent) and createParent:
       # An explicitly named store whose directory is missing: made here,
       # so the store file below is created with its mode rather than by
-      # SQLite with the umask's.
-      try: createDir(parent)
-      except OSError: discard
-    if parent.len == 0 or dirExists(parent):
+      # SQLite with the umask's. On Windows, BORN with an inheritable
+      # owner-and-LocalSystem-only DACL (narrowStoreDirectory), so
+      # whatever SQLite creates under it later -- the store file and,
+      # eventually, -wal/-shm -- is narrow from its own first instant,
+      # never the directory's wider ambient default. NEVER for an
+      # ALREADY-EXISTING directory: that may be the host-wide state
+      # directory `hostStateDirectoryRefusal` below verifies and refuses
+      # rather than silently repairs, and narrowing it here first would
+      # erase the evidence that check exists to act on.
+      when defined(windows):
+        let madeNarrow = narrowStoreDirectory(parent)
+        if madeNarrow.len > 0:
+          exposed = madeNarrow
+      else:
+        try: createDir(parent)
+        except OSError: discard
+    if exposed.len == 0 and (parent.len == 0 or dirExists(parent)):
       let created = createStoreFile(dbPath)
       if created.len > 0:
         exposed = created

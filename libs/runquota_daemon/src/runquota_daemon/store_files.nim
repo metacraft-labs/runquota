@@ -15,7 +15,21 @@
 ##   (https://www.sqlite.org/tempfiles.html), so they follow it.
 ## * Windows: the same mode written as a protected DACL of the owner,
 ##   LocalSystem and Administrators (`runquota_ipc/segment_mode`), on the
-##   store and on the `-wal` and `-shm` files that exist after it opened.
+##   store file itself. BORN NARROW IS THE PRIMARY GUARANTEE for `-wal` and
+##   `-shm` WHEN THIS CODE CREATES THE DIRECTORY (`narrowStoreDirectory`,
+##   `segment_mode.initSegmentDirectorySecurity`): an inheritable,
+##   owner-and-`LocalSystem`-only DACL, so a file SQLite creates under it --
+##   at the first write, or at any later recreation -- is this narrow from
+##   the instant it exists, never the directory's wider ambient default
+##   for even one handle's lifetime. An ALREADY-EXISTING directory is never
+##   retrofitted here -- it may be the host-wide state directory
+##   `hostStateDirectoryRefusal` verifies and REFUSES rather than repairs,
+##   and silently narrowing it first would erase the evidence that check
+##   exists to act on. `startStoreFileNarrower`'s periodic pass is kept as
+##   a DEFENSIVE check behind the directory guarantee, not the primary
+##   mechanism: it degrades capture if a file is ever found wider than
+##   expected, which the directory ACL means it should not be, for a
+##   directory this code itself created.
 ##
 ## A file that cannot be narrowed is reported, and the caller turns capture
 ## off (OS-4): rows are not written where another user can read them.
@@ -25,7 +39,8 @@ when defined(posix):
 
 when defined(windows):
   import std/[locks, winlean]
-  from runquota_ipc/segment_mode import SegmentSecurity, initSegmentSecurity
+  from runquota_ipc/segment_mode import SegmentSecurity, initSegmentSecurity,
+    initSegmentDirectorySecurity
 
 import std/[os, strutils]
 
@@ -35,6 +50,42 @@ const StoreFileMode* = 0o600
 
 proc storeFiles*(path: string): array[3, string] =
   [path, path & "-wal", path & "-shm"]
+
+when defined(windows):
+  const ERROR_ALREADY_EXISTS_W = 183'i32
+
+  proc narrowStoreDirectory*(path: string): string =
+    ## Creates the store's own directory BORN NARROW -- an inheritable
+    ## DACL granting only the daemon's account and ``LocalSystem``, so
+    ## whatever SQLite creates under it from this point on (the store
+    ## file, and ``-wal``/``-shm`` at the first write or any later
+    ## recreation) is this narrow from its own first instant. "" on
+    ## success, including when the directory already exists; otherwise
+    ## why not. The parent of ``path`` must exist.
+    ##
+    ## NEVER RETROFITS AN EXISTING DIRECTORY. An already-there directory
+    ## may be the DEFAULT host-wide state directory, which
+    ## `hostStateDirectoryRefusal` verifies on every start and REFUSES
+    ## (capture off) rather than repairs when it is writable by a
+    ## principal other than its owner -- an invisible fix here would be
+    ## exactly the invisible failure that check exists to surface instead
+    ## (`t_observation_socket_write_path.nim`'s "an untrusted host state
+    ## directory refuses the identity, not the daemon"). Narrowing is
+    ## safe only for a directory nothing has judged yet: one this call
+    ## itself is creating.
+    if path.len == 0 or dirExists(path): return ""
+    var security: SegmentSecurity
+    initSegmentDirectorySecurity(security)
+    if not security.ok:
+      return path & ": cannot be restricted to the daemon's account " &
+        "(its security descriptor could not be built)"
+    if createDirectoryW(newWideCString(path),
+        addr security.attributes) == 0:
+      let err = osLastError()
+      if OSErrorCode(ERROR_ALREADY_EXISTS_W) != err:
+        return path & ": cannot be created with its own account's " &
+          "inheritable DACL (" & osErrorMsg(err) & ")"
+    ""
 
 proc createStoreFile*(path: string): string =
   ## Creates the store file empty with ``StoreFileMode`` when it does not
@@ -111,19 +162,19 @@ proc narrowStoreFiles*(path: string): string =
   ""
 
 when defined(windows):
-  ## RE-NARROWED WHILE RUNNING, NOT ONLY AT START. `-wal` and `-shm` are
-  ## SQLite's own files: `runSqlScript` (`runquota_observation_store`'s
-  ## "schema, migrations, maintenance" path -- retention's pruning passes
-  ## included) opens and closes its OWN connection per call, and SQLite
-  ## deletes `-wal`/`-shm` when the LAST open connection to a WAL-mode
-  ## database closes, recreating them on the next. A file Windows creates
-  ## takes the DIRECTORY's inherited DACL, not the narrowed one
-  ## `narrowStoreFiles` already applied once -- so a store narrowed only at
-  ## daemon start can be broadly readable again minutes into a long-running
-  ## daemon's life, silently, with capture still on. This loop is the
-  ## Windows-only fix: narrow again on a short interval for the rest of the
-  ## daemon's life, with the SAME "cannot be narrowed -> capture off"
-  ## policy the startup path already has.
+  ## THE DEFENSIVE BACKSTOP, NOT THE PRIMARY MECHANISM. `narrowStoreDirectory`
+  ## is what keeps `-wal`/`-shm` narrow now: an inheritable DACL on the
+  ## store's own directory means SQLite -- which opens and closes its own
+  ## connections per `runSqlScript` call ("schema, migrations,
+  ## maintenance", retention's pruning passes included, each able to
+  ## delete and recreate `-wal`/`-shm` on a WAL-mode database) -- creates
+  ## them already narrow, with no window, every time. This loop exists
+  ## for when that is somehow not true: a directory from before this
+  ## fix, an operator's own change to it, anything this code did not
+  ## anticipate. It checks every second and, on finding a file wider
+  ## than expected, applies the SAME "cannot be narrowed -> capture off"
+  ## policy the startup path already has -- a signal that the PRIMARY
+  ## guarantee failed, not a quiet, expected fix-up.
   ##
   ## POSIX NEEDS NONE OF THIS: SQLite there creates `-wal`/`-shm` with the
   ## database file's own mode (sqlite.org/tempfiles.html), so a recreated
