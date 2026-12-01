@@ -30,11 +30,12 @@
 ## two different uids without root, and the owner key the daemon derives
 ## from that identity (`ownerKeyOf`) is the production one.
 
-import std/[os, strutils, tables, unittest]
+import std/[options, os, strutils, tables, unittest]
 
 import runquota_core
 import runquota_daemon {.all.}
 import runquota_daemon/host_config
+import runquota_daemon/host_administrator
 import runquota_ipc
 import runquota_protocol
 
@@ -220,11 +221,20 @@ suite "a declared pool is scoped to the principal that declared it":
     check bobs.pools[0].source == "declared"
     let alices = daemon.declare(3, [("serial", 2'u32)])
     check alices.pools[0].inForce == 2'u32
-    let json = daemon.topologyJson()
+    let json = daemon.topologyJson(Viewer(administrator: true))
     check ("{\"name\":\"serial\",\"units\":2,\"source\":\"declared\"," &
       "\"owner\":\"" & $alice & "\"}") in json
     check ("{\"name\":\"serial\",\"units\":1,\"source\":\"declared\"," &
       "\"owner\":\"" & $bob & "\"}") in json
+    # BOB, A PARTICIPANT, sees bob's own pool by name and alice's by its units
+    # only: a declared pool is a per-user record. Mutation: drop the
+    # `viewer.sees` test in `topologyJson` and alice's row comes back named.
+    let bobsView = daemon.topologyJson(Viewer(owner: some(int64(bob)),
+      administrator: false))
+    check ("{\"name\":\"serial\",\"units\":1,\"source\":\"declared\"," &
+      "\"owner\":\"" & $bob & "\"}") in bobsView
+    check "{\"other_owner\":true,\"units\":2,\"source\":\"declared\"}" in bobsView
+    check ("\"" & $alice & "\"") notin bobsView
     # A reload answers with the pools in force for the owner who asked:
     # alice sees her own `serial = 2`, never bob's figure, and an owner
     # that declared nothing sees no declared pool at all.
