@@ -312,11 +312,12 @@ proc printStatus(json: bool): int =
   # would apply: the file's, or the narrowed default, with the unit's
   # answer below once it is known (`statusMemoryCapMode`).
   # Read-only: a status query asks no manager and writes nothing.
+  # The `qos` and `job-priority` switches are resolved by
+  # `launcherEnforcementRecord`, the resolution every launcher and
+  # Reprobuild's build header share (`launcher_enforcement`).
   let statusRoot = launcherCgroupRoot(mayAsk = false)
   var statusCapMode = statusMemoryCapMode(statusRoot, "")
-  var enforcement = hostEnforcementRecord(statusRoot,
-    jobPriorityOn = launcherJobPriorityOn(),
-    qosOn = launcherQosOn(),
+  var enforcement = launcherEnforcementRecord(statusRoot,
     memoryCapMode = statusCapMode)
   # TRAP 2, the unit enclosing the task leaves: with placement on, the
   # unit's `Delegate=` and `OOMPolicy=` decide whether one task's cap kill
@@ -337,9 +338,7 @@ proc printStatus(json: bool): int =
       unitsUnsafeReason(memoryUnits, memoryUnitPolicies))
     if narrowed != statusCapMode:
       statusCapMode = narrowed
-      enforcement = hostEnforcementRecord(statusRoot,
-        jobPriorityOn = launcherJobPriorityOn(),
-        qosOn = launcherQosOn(),
+      enforcement = launcherEnforcementRecord(statusRoot,
         memoryCapMode = statusCapMode)
   if json:
     let daemonJson =
