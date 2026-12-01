@@ -54,7 +54,7 @@ let
   # optional unit and an optional `/s` (`"64MiB/s"`, `"500MB"`).
   byteRate =
     types.addCheck
-      (types.strMatching "[0-9]{1,19} ?([KMG]i?B|[kmg]i?b)?(/s)?")
+      (types.strMatching "[0-9]{1,9} ?([KMG]i?B|[kmg]i?b)?(/s)?")
       (text: builtins.match "0+ ?([KMG]i?B|[kmg]i?b)?(/s)?" text == null)
     // {
       description = "positive byte rate such as \"64MiB/s\" or \"500MB/s\"";

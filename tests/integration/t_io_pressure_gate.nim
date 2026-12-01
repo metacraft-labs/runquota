@@ -44,6 +44,7 @@ when defined(posix):
   import runquota_client
   import runquota_core
   import runquota_protocol
+  import runquota_daemon/io_pressure
   import daemon_binary
   import private_daemon_fixture
 
@@ -124,7 +125,7 @@ when defined(posix):
       var client = connectDefault()
       defer: client.close()
       var session = client.registerSession("io-gate", "1")
-      writePsi(root / "io-pressure", 0.0, 80.0)
+      writePsi(root / "io-pressure", 80.0, 80.0)
       settle()
 
       # 1: io-heavy and exclusive-io wait; a normal request is granted.
@@ -135,15 +136,26 @@ when defined(posix):
       check exclusive.queued
       var normal = session.requestLease(request(1000, ioNormal))
       check normal.active
+      # A request that cannot wait is refused with the gate's reason, and
+      # is never timed (it does not delay the waiters' timer).
+      var refused = false
+      try:
+        var nowait = session.requestLease(request(1000, ioHeavy))
+        nowait.release()
+      except RunQuotaClientError:
+        refused = true
+        check client.lastDiagnostic.message == "waiting on I/O pressure"
+      check refused
       check client.leaseRow(heavy.lease.id)["diagnostic"]["message"].getStr() ==
         "waiting on I/O pressure"
       let io = client.status()["io_pressure"]
       check io["gate_closed"].getBool()
       check io["available"].getBool()
-      check io["full_avg10_pct"].getFloat() == 80.0
+      check io["reading_pct"].getFloat() == 80.0
       check io["high_pct"].getFloat() == 60.0
       check io["low_pct"].getFloat() == 30.0
       check io["source"].getStr() == root / "io-pressure"
+      check io["psi_line"].getStr() == LinuxIoPressureLine
       check io["held"].getInt() == 2
       # 5: the lease rows say which class each is judged by, and that it was
       # declared, not learned.
@@ -158,18 +170,25 @@ when defined(posix):
       check first.active
       check (getMonoTime() - start).inMilliseconds >= MaxHoldMillis - 100
       check client.status()["admission_prediction"]["gate_timer_grants"].getInt() == 1
+      # The exclusive request needs every IO slot: the io-heavy lease gives
+      # its slot back first, so from here only the gate and its timer hold
+      # it. It has waited longer than the hold, so what keeps it queued now
+      # is the one-grant-per-interval bound alone.
+      if first.active: first.release()
       var early = session.nextGrant(MaxHoldMillis div 4)
       check not early.active
-      # The exclusive request needs every IO slot: the io-heavy lease gives
-      # its slot back, so from here only the gate holds it.
-      if first.active: first.release()
 
-      # 3: between low and high the gate stays closed; below low the other
-      # is granted at once (well inside the next timer interval).
-      writePsi(root / "io-pressure", 0.0, 45.0)
+      # 3: between low and high the gate stays closed. Only a pass reads the
+      # signal, so a probe request makes one before the status is read.
+      writePsi(root / "io-pressure", 45.0, 45.0)
       settle()
+      var probe = session.requestLease(request(1000, ioNormal))
+      probe.release()
+      check client.status()["io_pressure"]["reading_pct"].getFloat() == 45.0
       check client.status()["io_pressure"]["gate_closed"].getBool()
-      writePsi(root / "io-pressure", 0.0, 20.0)
+      # Below low the held request is granted at once, well inside the next
+      # timer interval.
+      writePsi(root / "io-pressure", 20.0, 20.0)
       settle()
       var second = session.nextGrant(MaxHoldMillis div 2)
       check second.active
@@ -192,7 +211,7 @@ when defined(posix):
       defer: client.close()
       var session = client.registerSession("both-gates", "1")
       writePsi(root / "cpu-pressure", 50.0, 0.0)
-      writePsi(root / "io-pressure", 0.0, 80.0)
+      writePsi(root / "io-pressure", 80.0, 80.0)
       settle()
       # Below the CPU floor: granted. Then above it, both gates closed.
       var base = session.requestLease(request(3000, ioNormal))
@@ -231,7 +250,7 @@ when defined(posix):
       var client = connectDefault()
       defer: client.close()
       var session = client.registerSession("io-off", "1")
-      writePsi(root / "io-pressure", 0.0, 95.0)
+      writePsi(root / "io-pressure", 95.0, 95.0)
       settle()
       var heavy = session.requestLease(request(1000, ioHeavy))
       check heavy.active

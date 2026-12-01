@@ -25,49 +25,60 @@ proc psiText(some, full: float64): string =
 
 suite "PSI full avg10":
 
-  test "the full line is read, not the some line":
+  test "the configured PSI line is read, not the other":
+    # `LinuxIoPressureLine` is the one place the choice lives.
     let s = parseIoPressure(psiText(91.5, 12.25))
     check s.available
-    check abs(s.someAvg10Pct - 12.25) < 1e-9
+    let expected = if LinuxIoPressureLine == "full": 12.25 else: 91.5
+    check abs(s.someAvg10Pct - expected) < 1e-9
 
   test "the CPU parser still reads the some line of the same text":
     let s = parseCpuPressure(psiText(91.5, 12.25))
     check s.available
     check abs(s.someAvg10Pct - 91.5) < 1e-9
 
-  test "a file without a full line is unavailable, never zero":
-    let s = parseIoPressure("some avg10=50.00 avg60=0.00 avg300=0.00 total=0\n")
+  test "a file without the line is unavailable, never zero":
+    let other = if LinuxIoPressureLine == "full": "some" else: "full"
+    let s = parseIoPressure(other & " avg10=50.00 avg60=0.00 avg300=0.00 total=0\n")
     check not s.available
-    check "full" in s.detail
+    check LinuxIoPressureLine in s.detail
 
   test "a malformed or out-of-range avg10 is unavailable":
-    check not parseIoPressure("full avg10=abc avg60=0 avg300=0 total=0").available
-    check not parseIoPressure("full avg10=101.0 avg60=0 avg300=0 total=0").available
-    check not parseIoPressure("full avg60=1.0 total=0").available
+    let line = LinuxIoPressureLine
+    check not parseIoPressure(line & " avg10=abc avg60=0 avg300=0 total=0").available
+    check not parseIoPressure(line & " avg10=101.0 avg60=0 avg300=0 total=0").available
+    check not parseIoPressure(line & " avg60=1.0 total=0").available
 
 suite "normalizations":
 
-  test "Windows: busy is 100 minus idle, clamped":
-    check abs(ioBusyFromIdlePct(100.0).someAvg10Pct - 0.0) < 1e-9
-    check abs(ioBusyFromIdlePct(25.0).someAvg10Pct - 75.0) < 1e-9
-    # PDH reports idle above 100 on some multi-spindle totals: clamp.
-    check ioBusyFromIdlePct(140.0).someAvg10Pct == 0.0
-    check ioBusyFromIdlePct(-5.0).someAvg10Pct == 100.0
-    check not ioBusyFromIdlePct(0.0 / 0.0).available
+  test "Windows: the busiest disk, busy = 100 - its idle, clamped":
+    # Per instance, `_Total` left out: a sum or mean over disks would hide
+    # one saturated disk among idle ones.
+    check abs(ioBusyFromIdlePcts(@[("0 C:", 95.0), ("1 D:", 25.0),
+      ("_Total", 120.0)]).someAvg10Pct - 75.0) < 1e-9
+    check ioBusyFromIdlePcts(@[("0 C:", 140.0)]).someAvg10Pct == 0.0
+    check ioBusyFromIdlePcts(@[("0 C:", -5.0)]).someAvg10Pct == 100.0
+    check not ioBusyFromIdlePcts(@[("_Total", 50.0)]).available
+    check not ioBusyFromIdlePcts(@[]).available
+    check not ioBusyFromIdlePcts(@[("0 C:", 0.0 / 0.0)]).available
 
-  test "macOS: busy time over wall time, per driver, clamped":
-    # Two drivers, one second of wall time: 0.9 s and 0.3 s busy is a mean
-    # busy share of 60 %.
-    let s = ioBusyShare(busyDeltaNanos = 1_200_000_000'u64,
-      wallDeltaNanos = 1_000_000_000'u64, drivers = 2)
+  test "macOS: the busiest driver's requests in flight, 25 per request":
+    # `Total Time` sums every request's latency: over the wall time it is
+    # the mean number of requests in flight. Two drivers over one second:
+    # 0.4 s and 2.0 s of request time are 0.4 and 2.0 in flight; the
+    # busiest reads 2.0 * 25 = 50.
+    let s = ioInFlightPressure(@[400_000_000'u64, 2_000_000_000'u64],
+      wallDeltaNanos = 1_000_000_000'u64)
     check s.available
-    check abs(s.someAvg10Pct - 60.0) < 1e-9
-    # Overlapping requests can add up to more than the wall time.
-    check ioBusyShare(5_000_000_000'u64, 1_000_000_000'u64, 1).someAvg10Pct == 100.0
+    check abs(s.someAvg10Pct - 50.0) < 1e-9
+    check InFlightPressureScale == 25.0
+    # Four or more in flight reads 100.
+    check ioInFlightPressure(@[5_000_000_000'u64], 1_000_000_000'u64).
+      someAvg10Pct == 100.0
 
   test "macOS: no interval or no driver is unavailable":
-    check not ioBusyShare(1'u64, 0'u64, 1).available
-    check not ioBusyShare(1'u64, 1_000'u64, 0).available
+    check not ioInFlightPressure(@[1'u64], 0'u64).available
+    check not ioInFlightPressure(@[], 1_000'u64).available
 
 suite "the I/O gate uses the shared hysteresis":
 

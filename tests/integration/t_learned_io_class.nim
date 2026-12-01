@@ -45,7 +45,10 @@ when defined(posix):
     MiB = 1024'u64 * 1024'u64
 
   proc writePsi(path: string; full: float64) =
-    writeFile(path & ".tmp", "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n" &
+    # The same figure on both lines: the gate reads one of them
+    # (`io_pressure.LinuxIoPressureLine`), and this case is not about which.
+    writeFile(path & ".tmp", "some avg10=" & formatFloat(full, ffDecimal, 2) &
+      " avg60=0.00 avg300=0.00 total=0\n" &
       "full avg10=" & formatFloat(full, ffDecimal, 2) &
       " avg60=0.00 avg300=0.00 total=0\n")
     moveFile(path & ".tmp", path)

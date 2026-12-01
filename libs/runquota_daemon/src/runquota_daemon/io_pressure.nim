@@ -8,26 +8,31 @@
 ## fits while more disk-bound work does not. The gate it drives holds only
 ## requests whose I/O class is ``io-heavy`` or ``exclusive-io``.
 ##
-## WHAT IT READS, normalized to 0..100 on every platform:
+## WHAT IT READS, normalized to 0..100 on every platform, and on macOS and
+## Windows THE BUSIEST DISK (one saturated disk among idle ones is what
+## matters; a mean over disks would hide it):
 ##
-## * LINUX: the *full* ``avg10`` of ``/proc/pressure/io``
-##   (https://docs.kernel.org/accounting/psi.html): the share of the last
-##   ten seconds in which EVERY non-idle task was stalled on I/O at once.
-##   ``full``, not ``some``: ``some`` rises with mere activity (one task
-##   waiting on a read while the others run), ``full`` only with saturation.
-## * MACOS: the busy share of the block-storage drivers from IOKit, the
-##   ``Statistics`` dictionary of every ``IOBlockStorageDriver``
+## * LINUX: the ``avg10`` of one line of ``/proc/pressure/io``
+##   (https://docs.kernel.org/accounting/psi.html), ``LinuxIoPressureLine``.
+##   The choice lives there alone, because it is a decision with a cost
+##   either way: *full* (every non-idle task stalled on I/O at once) is what
+##   the approved design names, but runnable CPU-bound work on a CPU clears
+##   *full* for it, so the gate's own backfill can hide a saturated disk;
+##   *some* (at least one task waiting on I/O, weighted by non-idle CPUs) is
+##   not masked that way, but reads high for one I/O-bound job on an
+##   otherwise idle host.
+## * MACOS: the requests in flight on the busiest block-storage driver,
+##   from IOKit's ``Statistics`` of every ``IOBlockStorageDriver``
 ##   (``Total Time (Read)`` + ``Total Time (Write)``, cumulative
-##   nanoseconds the driver spent serving requests,
-##   https://developer.apple.com/documentation/iokit/iostoragedriver), as
-##   the increase since the previous reading over the wall time between
-##   them, averaged over the drivers (the counterpart of Windows' ``_Total``
-##   instance). Requests that overlap can add up to more than the wall time;
-##   the share is clamped at 100.
-## * WINDOWS: ``\PhysicalDisk(_Total)\% Idle Time`` through PDH
+##   nanoseconds summed over every request served,
+##   https://developer.apple.com/documentation/iokit/iostoragedriver). The
+##   increase over the wall time between two readings is the MEAN NUMBER
+##   OF REQUESTS IN FLIGHT (latencies of concurrent requests add up), not a
+##   busy share; ``InFlightPressureScale`` maps it to 0..100.
+## * WINDOWS: ``\PhysicalDisk(*)\% Idle Time`` through PDH
 ##   (https://learn.microsoft.com/windows/win32/perfctrs/using-the-pdh-functions-to-consume-counter-data),
-##   busy = 100 - idle, clamped to 0..100 (``_Total`` idle can read above
-##   100 on hosts with several disks).
+##   every instance but ``_Total`` (which sums or averages them), busy =
+##   100 - the lowest idle, clamped to 0..100.
 ##
 ## The macOS and Windows figures are RATES over the interval since the
 ## previous reading, so their reader keeps state between reads (the IOKit
@@ -49,6 +54,14 @@
 import ./cpu_pressure
 
 const
+  LinuxIoPressureLine* = "full"
+    ## Which line of ``/proc/pressure/io`` (and of a ``--io-pressure-file``)
+    ## the gate reads: "full" or "some". The module header says what each
+    ## costs; this constant is the only place the choice is made.
+  InFlightPressureScale* = 25.0
+    ## macOS: pressure units per request in flight on the busiest driver,
+    ## so 60 (the default close point) is 2.4 requests in flight on average
+    ## and 30 (the reopen point) 1.2; four or more read 100.
   DefaultIoPressureFile* = "/proc/pressure/io"
   DefaultIoPressureHighPct* = 60.0
     ## Above this, io-heavy and exclusive-io requests are held.
@@ -56,28 +69,44 @@ const
     ## Below this, they are admitted again.
 
 proc parseIoPressure*(text: string): CpuPressureSample =
-  ## The ``full`` line's ``avg10`` from a PSI file.
-  parsePsiAvg10(text, "full")
+  ## The ``LinuxIoPressureLine`` line's ``avg10`` from a PSI file.
+  parsePsiAvg10(text, LinuxIoPressureLine)
 
-proc ioBusyFromIdlePct*(idlePct: float64): CpuPressureSample =
-  ## Windows: the disk's busy share from PDH's ``% Idle Time``.
-  if idlePct != idlePct:
-    return CpuPressureSample(available: false, detail: "idle time is NaN")
+proc ioBusyFromIdlePcts*(instances: openArray[(string, float64)]):
+    CpuPressureSample =
+  ## Windows: the busiest disk's busy share, 100 - the lowest ``% Idle
+  ## Time`` over the instances, ``_Total`` left out. Unavailable with no
+  ## disk, or a reading that is not a number.
+  var lowest = Inf
+  var disks = 0
+  for (name, idle) in instances:
+    if name == "_Total":
+      continue
+    if idle != idle:
+      return CpuPressureSample(available: false,
+        detail: "idle time of " & name & " is NaN")
+    lowest = min(lowest, idle)
+    inc disks
+  if disks == 0:
+    return CpuPressureSample(available: false, detail: "no physical disk")
   CpuPressureSample(available: true,
-    someAvg10Pct: min(100.0, max(0.0, 100.0 - idlePct)))
+    someAvg10Pct: min(100.0, max(0.0, 100.0 - lowest)))
 
-proc ioBusyShare*(busyDeltaNanos, wallDeltaNanos: uint64;
-                  drivers: int): CpuPressureSample =
-  ## macOS: the mean busy share of ``drivers`` block-storage drivers whose
-  ## busy time summed to ``busyDeltaNanos`` over ``wallDeltaNanos``.
+proc ioInFlightPressure*(requestNanos: openArray[uint64];
+                         wallDeltaNanos: uint64): CpuPressureSample =
+  ## macOS: each driver's request time over ``wallDeltaNanos`` is its mean
+  ## number of requests in flight; the busiest, times
+  ## ``InFlightPressureScale``, clamped to 100.
   if wallDeltaNanos == 0'u64:
     return CpuPressureSample(available: false, detail: "no time elapsed")
-  if drivers < 1:
+  if requestNanos.len == 0:
     return CpuPressureSample(available: false,
       detail: "no block-storage driver")
-  let pct = float64(busyDeltaNanos) / float64(wallDeltaNanos) /
-    float64(drivers) * 100.0
-  CpuPressureSample(available: true, someAvg10Pct: min(100.0, max(0.0, pct)))
+  var busiest = 0.0
+  for nanos in requestNanos:
+    busiest = max(busiest, float64(nanos) / float64(wallDeltaNanos))
+  CpuPressureSample(available: true,
+    someAvg10Pct: min(100.0, busiest * InFlightPressureScale))
 
 proc readPsiFile(path: string): CpuPressureSample =
   let text =
@@ -118,6 +147,9 @@ when defined(macosx):
     {.cdecl, dynlib: IoKitLib, importc: "IOIteratorNext".}
   proc ioObjectRelease(obj: MachPort): int32
     {.cdecl, dynlib: IoKitLib, importc: "IOObjectRelease".}
+  proc ioRegistryEntryGetRegistryEntryID(entry: MachPort;
+    entryId: ptr uint64): int32
+    {.cdecl, dynlib: IoKitLib, importc: "IORegistryEntryGetRegistryEntryID".}
   proc ioRegistryEntryCreateCFProperty(entry: MachPort; key: CFTypeRef;
     allocator: pointer; options: uint32): CFTypeRef
     {.cdecl, dynlib: IoKitLib, importc: "IORegistryEntryCreateCFProperty".}
@@ -145,13 +177,14 @@ when defined(macosx):
     else:
       0'u64
 
-  proc readBlockStorageBusyNanos(busy: var uint64;
-                                 drivers: var int): bool =
-    ## Sum ``Total Time (Read)`` + ``Total Time (Write)`` over every
-    ## ``IOBlockStorageDriver``. ``IOServiceGetMatchingServices`` consumes
-    ## the matching dictionary; the iterator and each service are released.
-    busy = 0'u64
-    drivers = 0
+  proc readBlockStorageRequestNanos(
+      drivers: var seq[(uint64, uint64)]): bool =
+    ## ``Total Time (Read)`` + ``Total Time (Write)`` of every
+    ## ``IOBlockStorageDriver``, keyed by its registry entry id so the next
+    ## reading compares each driver with itself.
+    ## ``IOServiceGetMatchingServices`` consumes the matching dictionary;
+    ## the iterator and each service are released.
+    drivers.setLen(0)
     var iter: MachPort = 0
     # Port 0 is ``kIOMainPortDefault`` (``kIOMasterPortDefault``).
     if ioServiceGetMatchingServices(0, ioServiceMatching("IOBlockStorageDriver"),
@@ -169,10 +202,12 @@ when defined(macosx):
       let service = ioIteratorNext(iter)
       if service == 0:
         break
+      var entryId = 0'u64
       let stats = ioRegistryEntryCreateCFProperty(service, statsKey, nil, 0)
       if stats != nil:
-        busy += numberIn(stats, readKey) + numberIn(stats, writeKey)
-        inc drivers
+        if ioRegistryEntryGetRegistryEntryID(service, addr entryId) == 0:
+          drivers.add((entryId,
+            numberIn(stats, readKey) + numberIn(stats, writeKey)))
         cfRelease(stats)
       discard ioObjectRelease(service)
     true
@@ -195,7 +230,9 @@ when defined(windows):
     PdhErrorSuccess = 0'i32
     PdhFmtDouble = 0x00000200'u32
     PdhFmtNoCap100 = 0x00008000'u32
-    DiskIdleCounter = "\\PhysicalDisk(_Total)\\% Idle Time"
+    PdhMoreData = cast[int32](0x800007D2'u32)
+      ## `PDH_MORE_DATA`: the buffer-sizing call's expected answer.
+    DiskIdleCounter = "\\PhysicalDisk(*)\\% Idle Time"
 
   proc pdhOpenQueryW(dataSource: WideCString; userData: uint;
     query: ptr PdhHandle): int32
@@ -205,11 +242,20 @@ when defined(windows):
     {.stdcall, dynlib: "pdh.dll", importc: "PdhAddEnglishCounterW".}
   proc pdhCollectQueryData(query: PdhHandle): int32
     {.stdcall, dynlib: "pdh.dll", importc: "PdhCollectQueryData".}
-  proc pdhGetFormattedCounterValue(counter: PdhHandle; format: uint32;
-    counterType: ptr uint32; value: ptr PdhCounterValueDouble): int32
-    {.stdcall, dynlib: "pdh.dll", importc: "PdhGetFormattedCounterValue".}
   proc pdhCloseQuery(query: PdhHandle): int32
     {.stdcall, dynlib: "pdh.dll", importc: "PdhCloseQuery".}
+
+  type
+    PdhFmtCounterValueItemDouble {.pure.} = object
+      ## ``PDH_FMT_COUNTERVALUE_ITEM_W`` read as a double: the instance
+      ## name, then the value (``PDH_FMT_COUNTERVALUE``).
+      szName: WideCString
+      value: PdhCounterValueDouble
+
+  proc pdhGetFormattedCounterArrayW(counter: PdhHandle; format: uint32;
+    bufferSize: ptr uint32; itemCount: ptr uint32;
+    items: pointer): int32
+    {.stdcall, dynlib: "pdh.dll", importc: "PdhGetFormattedCounterArrayW".}
 
 type
   IoPressureReader* = object
@@ -219,7 +265,9 @@ type
       ## other path for a PSI-format override.
     when defined(macosx):
       baselined: bool
-      lastBusyNanos: uint64
+      lastDrivers: seq[(uint64, uint64)]
+        ## Each driver's registry entry id and request time at the last
+        ## reading.
       lastWallNanos: int64
     when defined(windows):
       query: PdhHandle
@@ -240,25 +288,28 @@ proc close*(reader: var IoPressureReader) =
 
 proc readNative(reader: var IoPressureReader): CpuPressureSample =
   when defined(macosx):
-    var busy = 0'u64
-    var drivers = 0
-    if not readBlockStorageBusyNanos(busy, drivers):
+    var drivers: seq[(uint64, uint64)] = @[]
+    if not readBlockStorageRequestNanos(drivers):
       return CpuPressureSample(available: false,
         detail: "IOServiceGetMatchingServices(IOBlockStorageDriver) failed")
     let wall = getMonoTime().ticks
-    if not reader.baselined or busy < reader.lastBusyNanos or
-        wall <= reader.lastWallNanos:
-      # The first reading, or the drivers changed (a disk detached and its
-      # counters went with it): take a new baseline.
-      reader.baselined = true
-      reader.lastBusyNanos = busy
-      reader.lastWallNanos = wall
-      return CpuPressureSample(available: false,
-        detail: "IOKit block-storage busy time: baseline taken")
-    result = ioBusyShare(busy - reader.lastBusyNanos,
-      uint64(wall - reader.lastWallNanos), drivers)
-    reader.lastBusyNanos = busy
+    let first = not reader.baselined or wall <= reader.lastWallNanos
+    # Each driver against its own previous reading; a driver that is new
+    # (a disk attached) or whose counter went back (re-registered) has no
+    # interval yet and counts nothing this time.
+    var deltas: seq[uint64] = @[]
+    for (entryId, nanos) in drivers:
+      for (lastId, lastNanos) in reader.lastDrivers:
+        if lastId == entryId and nanos >= lastNanos:
+          deltas.add(nanos - lastNanos)
+    let interval = uint64(max(0'i64, wall - reader.lastWallNanos))
+    reader.baselined = true
+    reader.lastDrivers = drivers
     reader.lastWallNanos = wall
+    if first:
+      return CpuPressureSample(available: false,
+        detail: "IOKit block-storage request time: baseline taken")
+    result = ioInFlightPressure(deltas, interval)
   elif defined(windows):
     if reader.query == 0:
       if pdhOpenQueryW(nil, 0, addr reader.query) != PdhErrorSuccess:
@@ -277,14 +328,29 @@ proc readNative(reader: var IoPressureReader): CpuPressureSample =
       reader.collected = true
       return CpuPressureSample(available: false,
         detail: DiskIdleCounter & ": baseline taken")
-    var value: PdhCounterValueDouble
-    var counterType: uint32 = 0
-    if pdhGetFormattedCounterValue(reader.counter,
-        PdhFmtDouble or PdhFmtNoCap100, addr counterType, addr value) !=
-        PdhErrorSuccess:
+    # Every instance: the first call sizes the buffer, the second fills it
+    # (https://learn.microsoft.com/windows/win32/api/pdh/nf-pdh-pdhgetformattedcounterarrayw).
+    var bufferSize = 0'u32
+    var itemCount = 0'u32
+    let sizing = pdhGetFormattedCounterArrayW(reader.counter,
+      PdhFmtDouble or PdhFmtNoCap100, addr bufferSize, addr itemCount, nil)
+    if sizing != PdhMoreData or bufferSize == 0'u32:
       return CpuPressureSample(available: false,
-        detail: "PdhGetFormattedCounterValue(" & DiskIdleCounter & ") failed")
-    ioBusyFromIdlePct(value.doubleValue)
+        detail: "PdhGetFormattedCounterArrayW(" & DiskIdleCounter &
+          ") sizing failed")
+    var buffer = newSeq[byte](int(bufferSize))
+    if pdhGetFormattedCounterArrayW(reader.counter,
+        PdhFmtDouble or PdhFmtNoCap100, addr bufferSize, addr itemCount,
+        addr buffer[0]) != PdhErrorSuccess:
+      return CpuPressureSample(available: false,
+        detail: "PdhGetFormattedCounterArrayW(" & DiskIdleCounter & ") failed")
+    let items = cast[ptr UncheckedArray[PdhFmtCounterValueItemDouble]](
+      addr buffer[0])
+    var instances: seq[(string, float64)] = @[]
+    for i in 0 ..< int(itemCount):
+      if items[i].value.cStatus == 0'u32:
+        instances.add(($items[i].szName, items[i].value.doubleValue))
+    ioBusyFromIdlePcts(instances)
   else:
     readPsiFile(DefaultIoPressureFile)
 

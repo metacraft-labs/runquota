@@ -2753,12 +2753,11 @@ proc buildCompletion(child: LaunchedProcess; timedOut: bool): ProcessCompletion 
       classifyMemoryCap(child, result)
       # A TREE IN A LEAF OF ITS OWN: the leaf's `io.stat` counts every
       # process that ran there, a descendant re-parented away from the
-      # launcher included, so it replaces the rusage figure where the io
-      # controller reaches the leaf (`readLeafIo`). Read here, before
-      # `close` removes the leaf.
-      let leafIo = readLeafIo(child.cgroupTarget)
-      if leafIo.known:
-        result.io = leafIo
+      # launcher included, but a write only once writeback submits it; the
+      # rusage counted it when it was dirtied. Where the io controller
+      # reaches the leaf, the larger of each (`combineIo`). Read here,
+      # before `close` removes the leaf.
+      result.io = combineIo(result.io, readLeafIo(child.cgroupTarget))
     else:
       result.memoryCapBytes = child.memoryCapBytes
   elif defined(windows):

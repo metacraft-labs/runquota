@@ -378,10 +378,11 @@ type
     ## finish carries them (they come from the wait the launcher performs
     ## anyway), whatever ``sizing-data`` says. Linux: ``ru_inblock`` /
     ## ``ru_oublock`` of the ``wait4`` that reaped the root, times 512,
-    ## which include its waited-for descendants, or, for a tree in a cgroup
-    ## leaf of its own that the io controller reaches, the leaf's
-    ## ``io.stat`` ``rbytes`` / ``wbytes``, which also count descendants
-    ## re-parented away. macOS: ``ri_diskio_bytesread`` /
+    ## which include its waited-for descendants; for a tree in a cgroup
+    ## leaf of its own that the io controller reaches, the larger of each
+    ## figure and the leaf's ``io.stat`` ``rbytes`` / ``wbytes`` (which
+    ## also count descendants re-parented away, but a write only once it
+    ## is written back). macOS: ``ri_diskio_bytesread`` /
     ## ``ri_diskio_byteswritten`` of the root, which do NOT include its
     ## reaped descendants. Windows: the Job Object's ``ReadTransferCount``
     ## / ``WriteTransferCount``, the whole tree's read and write calls.

@@ -271,5 +271,21 @@ suite "cgroup io.stat":
     check io.known
     check io.writeBytes == 0'u64
 
+  test "the leaf's bytes and the rusage are combined by the larger of each":
+    # `io.stat` counts writes when writeback submits them, which can come
+    # after the root is reaped: a tree that dirtied 1 GiB of page cache and
+    # exited reads little there, while the rusage counted the pages when
+    # they were dirtied. The leaf also counts descendants the rusage never
+    # saw. Each is a lower bound; the larger is the better one. Mutation:
+    # replacing the rusage by the leaf (as first written) loses the 1 GiB.
+    let rusage = IoTotals(known: true, readBytes: 100, writeBytes: 1 shl 30)
+    let leaf = IoTotals(known: true, readBytes: 5000, writeBytes: 4096)
+    let both = combineIo(rusage, leaf)
+    check both.known
+    check both.readBytes == 5000'u64
+    check both.writeBytes == 1'u64 shl 30
+    check combineIo(IoTotals(known: false), leaf) == leaf
+    check combineIo(rusage, IoTotals(known: false)) == rusage
+
   test "a malformed figure is not a measurement":
     check not parseCgroupIoStat("259:0 rbytes=x wbytes=1\n").known

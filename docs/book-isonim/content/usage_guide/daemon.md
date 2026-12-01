@@ -162,9 +162,10 @@ A second gate watches the disk. CPU pressure says runnable threads wait for
 a processor; I/O pressure says tasks wait for storage, and only the second
 says that more CPU-bound work fits while more disk-bound work does not. The
 I/O gate reads, on Linux, the *full* `avg10` of `/proc/pressure/io` (the
-share of time every task was stalled on I/O at once, so saturation rather
-than mere activity), on macOS the busy share of the block-storage drivers,
-and on Windows `\PhysicalDisk(_Total)\% Idle Time` (busy = 100 − idle). It
+share of time every task was stalled on I/O at once); on macOS the requests
+in flight on the busiest block-storage driver, 25 points per request; and
+on Windows the busiest `\PhysicalDisk(*)` instance's `% Idle Time` (busy =
+100 − idle). It
 closes above `io-pressure-high` (default 60) and opens below
 `io-pressure-low` (default 30). While it is closed, a request whose I/O
 class is `io-heavy` or `exclusive-io` waits (`waiting on I/O pressure`),

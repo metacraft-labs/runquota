@@ -2668,8 +2668,11 @@ proc ioPressureJson(daemon: RunQuotaDaemon): string =
     ",\"source\":" & jsonEscape(daemon.config.ioPressureFile) &
     ",\"read\":" & $gate.read &
     ",\"available\":" & $available &
-    ",\"full_avg10_pct\":" &
+    # The 0..100 reading, whatever the platform; on Linux the avg10 of the
+    # PSI line named beside it.
+    ",\"reading_pct\":" &
       (if available: $gate.lastSample.someAvg10Pct else: "null") &
+    ",\"psi_line\":" & jsonEscape(LinuxIoPressureLine) &
     ",\"detail\":" & jsonEscape(gate.lastSample.detail) &
     ",\"high_pct\":" & $daemon.config.ioPressureHighPct &
     ",\"low_pct\":" & $daemon.config.ioPressureLowPct &

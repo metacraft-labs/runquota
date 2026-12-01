@@ -2296,6 +2296,17 @@ proc parseCgroupIoStat*(text: string): IoTotals =
       else:
         result.writeBytes += value
 
+proc combineIo*(rusage, leaf: IoTotals): IoTotals =
+  ## The tree's I/O from the reaping rusage and its leaf's ``io.stat``,
+  ## each a lower bound of a different kind: the rusage counts writes when
+  ## pages are dirtied but misses descendants re-parented away; ``io.stat``
+  ## counts every process of the leaf but a write only when writeback
+  ## submits it, which can be after the reap. The larger of each figure.
+  if not leaf.known: return rusage
+  if not rusage.known: return leaf
+  IoTotals(known: true, readBytes: max(rusage.readBytes, leaf.readBytes),
+    writeBytes: max(rusage.writeBytes, leaf.writeBytes))
+
 proc readLeafIo*(target: CgroupTarget): IoTotals =
   ## The tree's storage bytes from its OWN leaf's ``io.stat``, read with the
   ## memory counters, after the root was reaped and before the leaf is
