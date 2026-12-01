@@ -236,6 +236,17 @@ in
           `[admission] pressure-low`: the CPU pressure below which they
           resume. Not above `pressureHigh`.
         '';
+        pressureFloor = nullable positive32 ''
+          `[admission] pressure-floor`: milli-CPU. While the CPU pressure
+          gate is closed, host leases are still granted while what the
+          ledger charges running host leases is below it. Unset: a quarter
+          of the CPU budget, at least one slot. Rendered quoted.
+        '';
+        pressureMaxHold = nullable positiveDuration ''
+          `[admission] pressure-max-hold`: how long the first request the
+          closed gate holds may wait before it is granted at its minimum
+          width anyway, at most one per such interval. Unset: `"60s"`.
+        '';
         oversubscription = nullable fraction ''
           `[admission] oversubscription`: the CPU oversubscription target, a
           fraction of the budget from `"0"` to `"1"` with at most three
@@ -439,6 +450,8 @@ in
         ++ entry "horizon" cfg.admission.horizon quoted
         ++ entry "pressure-high" cfg.admission.pressureHigh quoted
         ++ entry "pressure-low" cfg.admission.pressureLow quoted
+        ++ entry "pressure-floor" cfg.admission.pressureFloor (value: quoted (toString value))
+        ++ entry "pressure-max-hold" cfg.admission.pressureMaxHold quoted
         ++ entry "oversubscription" cfg.admission.oversubscription quoted
       )
       ++ table "[benchmark]" (
