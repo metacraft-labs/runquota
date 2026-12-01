@@ -1067,6 +1067,19 @@ proc canBuildLocally*(settings: HookSettings; platform: string;
         return false
   true
 
+
+type
+  LookupClock* = proc (): MonoTime {.closure, gcsafe.}
+    ## The requester lookup's clock (`getMonoTime` when nil). A test that
+    ## needs the budget to run out hands it a clock that has moved past the
+    ## deadline, so the verdict does not depend on how fast this host walks
+    ## its processes.
+  LookupStep* = proc () {.closure, gcsafe.}
+    ## Called before each process the lookup examines: a test's injected
+    ## delay, to prove a case does not depend on the walk's speed.
+
+proc defaultLookupClock(): MonoTime = getMonoTime()
+
 when defined(posix):
   proc usableProgram(path: string): bool =
     ## A regular file this process may execute. `/proc/<pid>/exe` of a
@@ -1771,10 +1784,15 @@ when defined(linux):
       discard
 
   proc findRequester*(workerPid: int;
-                      budgetMillis = RequesterLookupMillis): Requester =
+                      budgetMillis = RequesterLookupMillis;
+                      clock: LookupClock = nil;
+                      beforeStep: LookupStep = nil): Requester =
     ## The client of the daemon worker `workerPid` (see the module header).
-    ## Returns within about `budgetMillis`.
-    let deadline = getMonoTime() + initDuration(milliseconds = budgetMillis)
+    ## Returns within about `budgetMillis`; a negative budget has no
+    ## deadline. `clock` and `beforeStep` are the tests' handles on time
+    ## (see `LookupClock`).
+    let now: LookupClock = if clock.isNil: LookupClock(defaultLookupClock) else: clock
+    let deadline = now() + initDuration(milliseconds = max(0, budgetMillis))
     result = Requester(uid: -1, gid: -1, how: "the client was not found")
     var accepted: seq[UnixSocketInfo] = @[]
     for inode in socketInodesOf(workerPid):
@@ -1813,7 +1831,8 @@ when defined(linux):
     # /proc lists pids in ascending order, so the first holder found is
     # the lowest pid: the client before any child it forked.
     for kind, dir in walkDir("/proc"):
-      if getMonoTime() > deadline:
+      if not beforeStep.isNil: beforeStep()
+      if budgetMillis >= 0 and now() > deadline:
         result.how = "no client process found within " & $budgetMillis &
           " ms"
         return
@@ -1870,13 +1889,16 @@ elif defined(macosx):
     result.sessionFromEnviron(environ)
 
   proc findRequester*(workerPid: int;
-                      budgetMillis = RequesterLookupMillis): Requester =
+                      budgetMillis = RequesterLookupMillis;
+                      clock: LookupClock = nil;
+                      beforeStep: LookupStep = nil): Requester =
     ## The client of the daemon worker `workerPid` on darwin (see the
     ## module header): the worker's accepted socket from its descriptors,
     ## the uid that created the client's end from the kernel's socket list,
     ## then a process of that uid holding the client's end. Returns within
-    ## about `budgetMillis`.
-    let deadline = getMonoTime() + initDuration(milliseconds = budgetMillis)
+    ## about `budgetMillis`; a negative budget has no deadline.
+    let now: LookupClock = if clock.isNil: LookupClock(defaultLookupClock) else: clock
+    let deadline = now() + initDuration(milliseconds = max(0, budgetMillis))
     result = Requester(uid: -1, gid: -1, how: "the client was not found")
     var accepted: seq[UnixSocketEnd] = @[]
     for socket in unixSocketsOf(workerPid):
@@ -1923,7 +1945,8 @@ elif defined(macosx):
     # Ascending, so the first holder found is the lowest pid: the client
     # before any child it forked (pids wrap, so this is a preference only).
     for pid in allPids():
-      if getMonoTime() > deadline:
+      if not beforeStep.isNil: beforeStep()
+      if budgetMillis >= 0 and now() > deadline:
         result.how = "no client process found within " & $budgetMillis &
           " ms"
         return
@@ -1937,7 +1960,9 @@ elif defined(macosx):
     result.how = "no process of uid " & $result.uid & " holds the client end"
 else:
   proc findRequester*(workerPid: int;
-                      budgetMillis = RequesterLookupMillis): Requester =
+                      budgetMillis = RequesterLookupMillis;
+                      clock: LookupClock = nil;
+                      beforeStep: LookupStep = nil): Requester =
     Requester(uid: -1, gid: -1,
       how: "requester lookup is Linux and darwin only")
 
