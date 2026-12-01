@@ -1154,6 +1154,14 @@ proc ownerKeyOf(peer: PeerIdentity): string =
   let owner = ownerIdOf(peer)
   if owner.isSome: $owner.get else: "?"
 
+proc poolOwnerId(key: string): Option[int64] =
+  ## The owner id an ``ownerKeyOf`` key names; none for `?`, an owner the
+  ## transport could not identify.
+  try:
+    some(int64(parseBiggestInt(key)))
+  except ValueError:
+    none(int64)
+
 proc sessionGroupKey(peer: PeerIdentity; name: string): string =
   ## A group is the pair (owner, name). The owner key holds no `/`, so the
   ## first `/` separates the two whatever the name contains.
@@ -3627,7 +3635,10 @@ proc pinnedKeys*(config: DaemonConfig): seq[string] =
   for name in names:
     result.add("pools." & name)
 
-proc topologyJson(daemon: RunQuotaDaemon): string =
+proc topologyJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
+  ## ``viewer`` is the caller (`host_administrator`): ANOTHER OWNER'S
+  ## DECLARED POOL is a per-user record, so it is listed by its units and
+  ## source only, as ``{"other_owner":true,...}``, without its name or owner.
   var machineIds: seq[string] = @[]
   for id in daemon.config.machines.keys:
     machineIds.add(id)
@@ -3682,6 +3693,11 @@ proc topologyJson(daemon: RunQuotaDaemon): string =
   for i, pool in pools:
     if i > 0:
       result.add(",")
+    if pool.declared and not viewer.sees(poolOwnerId(pool.owner)):
+      result.add("{\"other_owner\":true,\"units\":" &
+        $daemon.config.poolCapFor(pool.owner, pool.name) & ",\"source\":" &
+        jsonEscape(daemon.config.poolCapSource(pool.name, pool.owner)) & "}")
+      continue
     result.add("{\"name\":" & jsonEscape(pool.name) & ",\"units\":" &
       $daemon.config.poolCapFor(pool.owner, pool.name) & ",\"source\":" &
       jsonEscape(daemon.config.poolCapSource(pool.name, pool.owner)))
@@ -3712,7 +3728,25 @@ proc topologyJson(daemon: RunQuotaDaemon): string =
     result.add(jsonEscape(key))
   result.add("]}}")
 
-proc estimatesJson(daemon: RunQuotaDaemon): string =
+proc estimatesJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
+  ## ``viewer`` is the caller (`host_administrator`). The figures are the
+  ## host's, as the estimate path is (a command's cost is a property of the
+  ## work). A LEARNED ROW'S ``scope`` is the launching session's name, an
+  ## identifying detail of whoever ran it. The row records no owner, so by
+  ## ``sees``'s rule (an owner the daemon cannot identify is nobody's) the
+  ## name goes only to an administrator, or to a caller that has an open
+  ## session of that name and so knows it already; anybody else gets
+  ## ``"scope":null,"scope_withheld":true``.
+  ##
+  ## A growth declaration's ``declared_by_uid`` stays: a declaration is one
+  ## host-wide record every launcher honours, and who made it is printed to
+  ## every user by design, so the next reader knows who raised a cap.
+  var ownScopes = initHashSet[string]()
+  if viewer.owner.isSome:
+    for session in daemon.sessions.values:
+      let owner = ownerIdOf(session.peer)
+      if owner.isSome and owner.get == viewer.owner.get:
+        ownScopes.incl(session.sessionScope())
   var keys: seq[string] = @[]
   for key in daemon.estimates.keys:
     keys.add(key)
@@ -3731,8 +3765,13 @@ proc estimatesJson(daemon: RunQuotaDaemon): string =
     if not first:
       result.add(",")
     first = false
+    let scopeText =
+      if viewer.administrator or row.scope in ownScopes:
+        "\"scope\":" & jsonEscape(row.scope)
+      else:
+        "\"scope\":null,\"scope_withheld\":true"
     result.add("{" &
-      "\"scope\":" & jsonEscape(row.scope) & "," &
+      scopeText & "," &
       "\"command_stats_id\":" & jsonEscape(row.commandStatsId) & "," &
       "\"conservative_memory_bytes\":" & $row.conservativeMemoryBytes & "," &
       "\"recent_peak_memory_bytes\":" & $row.recentPeakMemoryBytes & "," &
@@ -4621,11 +4660,11 @@ proc inspectionJson(daemon: var RunQuotaDaemon;
   of "status":
     daemon.statusJson(viewer)
   of "estimates":
-    daemon.estimatesJson()
+    daemon.estimatesJson(viewer)
   of "pressure":
     daemon.pressureJson()
   of "topology":
-    daemon.topologyJson()
+    daemon.topologyJson(viewer)
   else:
     "{\"error\":\"unknown inspection subject\"}"
 

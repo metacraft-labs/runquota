@@ -86,6 +86,22 @@
 ##     shows another owner's group and session by figures only, never A's
 ##     group name, and B's own group and session by name. Mutations: drop
 ##     either `viewer.sees` check in `pressureJson`.
+## I8. B's `estimates` (through `tests/support/participant_client`: the
+##     subject has no CLI verb) carries every learned row's figures but
+##     withholds the scope of a session B does not have open: the rows the
+##     finished `runquota acquire` leases taught come back `scope_withheld`,
+##     and the session name never appears. Mutation: drop the
+##     `viewer.administrator or row.scope in ownScopes` test in
+##     `estimatesJson` -- the scope comes back named.
+## I9. B's `topology --json` lists A's declared pool (declared through
+##     `participant_client declare-pool`, held open by A) as
+##     `{"other_owner":true, units, source}`, never by its name or owner.
+##     Mutation: drop the `viewer.sees` check on declared pools in
+##     `topologyJson`.
+## I10. B's `config show` renders that pool by its units and does not
+##     crash. Mutation: reading `name` of an `other_owner` pool
+##     (`runquota_cli_support/config` without the `other_owner` branch)
+##     exits with a defect.
 ## C1. The administrator control: the daemon's own uid runs
 ##     `stats export --all-users --json` and gets scope `host` with A's row
 ##     owned by A's uid. Mutation: drop the daemon-own-uid clause of
@@ -93,6 +109,10 @@
 ##     proves A's row really was recorded, so S2 is not vacuous.
 ## C2. The admin's sizing export is scoped `host` and carries A's execution.
 ##     Mutation: as C1.
+## C4. The admin's `estimates` names the `runquota acquire` scope and its
+##     `topology --json` lists A's pool by name with A's owner id: the rows
+##     I8 and I9 withhold exist. Mutation: drop `viewer.administrator or` from
+##     `sees` (topology) or from `estimatesJson` (estimates).
 ## C3. The admin's `leases --json`, `explain` and `sessions --json` show A's
 ##     held lease with its stats key and session id, and A's group; its
 ##     `pressure --json` names A's group. Mutation: drop
@@ -156,6 +176,13 @@ else:
       ## A's session group name: an identifying detail. Distinct from every
       ## stats key so a substring check on one cannot match the other.
     BGroup = "rqpr-b-group"
+    APool = "rqpr-a-pool-identifying"
+      ## A's declared pool: its name is an identifying detail.
+    AcquireScope = "session:runquota acquire"
+      ## The scope of the rows a finished `runquota acquire` lease teaches.
+
+  var clientBinary = ""
+    ## `tests/support/participant_client`, built in the preflight.
 
   proc ownerOf(path: string): int64 =
     var info: Stat
@@ -327,7 +354,9 @@ else:
     ("profile-own.json", "profile --project " & Project & " --json"),
     ("sizing-wide.json", "sizing --project " & Project &
       " --cpus 1 --all-users --json"),
-    ("sizing-own.json", "sizing --project " & Project & " --cpus 1 --json")]
+    ("sizing-own.json", "sizing --project " & Project & " --cpus 1 --json"),
+    ("topology.json", "topology --json"),
+    ("config.txt", "config show")]
 
   proc queryLines(cli, outDir, aSessionFile: string): seq[string] =
     ## Shell lines running every query into `outDir/<file>`, stderr beside
@@ -336,6 +365,10 @@ else:
       result.add(cli & " " & args.replace(ASessionMarker, aSessionFile) &
         " > " & quoteShell(outDir / file) &
         " 2> " & quoteShell(outDir / (file & ".err")) & " || true")
+    # `estimates` has no CLI verb: the library client asks for it.
+    result.add(clientBinary & " inspect estimates > " &
+      quoteShell(outDir / "estimates.json") & " 2> " &
+      quoteShell(outDir / "estimates.json.err") & " || true")
 
   proc clientExports(socketPath: string; memberGid, daemonUid: int64):
       seq[string] =
@@ -492,6 +525,21 @@ else:
         if fileExists(binaryPath):
           check chmod(binaryPath.cstring, Mode(0o755)) == 0
           probeBinary = binaryPath
+        let clientPath = toolDir / "participant_client"
+        var clientArgs = @["c", "--threads:on",
+          "--nimcache:build/nimcache/participant_client_participant_reads",
+          "--out:" & clientPath]
+        when defined(release):
+          clientArgs.add("-d:release")
+        clientArgs.add("tests/support/participant_client.nim")
+        let clientBuild = execProcess(compiler, args = clientArgs,
+          env = nil, options = {poStdErrToStdOut})
+        if not fileExists(clientPath):
+          echo clientBuild
+        check fileExists(clientPath)
+        if fileExists(clientPath):
+          check chmod(clientPath.cstring, Mode(0o755)) == 0
+          clientBinary = clientPath
         copyFile(daemonPath(), toolDir / "runquotad")
         copyFile(cliPath(), toolDir / "runquota")
         check chmod((toolDir / "runquotad").cstring, Mode(0o755)) == 0
@@ -647,6 +695,17 @@ else:
               aDir & "/sessions.err || true",
             cli & " leases --json > " & aDir & "/leases.json 2> " &
               aDir & "/leases.err || true",
+            # A's DECLARED POOL, held by its own session until the release:
+            # a declaration is in force only while a session that made it
+            # is open.
+            clientBinary & " declare-pool " & APool & " 3 " & aDir &
+              "/pool-declared " & releaseFlag & " 2> " & aDir &
+              "/pool.err &",
+            "j=0",
+            "while [ ! -e " & aDir & "/pool-declared ] && [ $j -lt 300 ]; do",
+            "  " & sleepTool & " 0.1",
+            "  j=$((j+1))",
+            "done",
             "chmod 0644 " & aDir & "/* || true",
             "echo held > " & aDir & "/held",
             "chmod 0644 " & aDir & "/held || true",
@@ -898,6 +957,25 @@ else:
           # exits with a defect and an empty output.
           check "group of another owner" in rawText(bDir / "pressure.txt")
           check AGroup notin rawText(bDir / "pressure.txt")
+          # I8: the learned rows' figures, without another session's name.
+          let bEstimates = elemsOf(readJson(bDir / "estimates.json"),
+            "estimates")
+          check bEstimates.anyIt(it{"scope_withheld"}.getBool and
+            it{"scope"}.kind == JNull)
+          check AcquireScope notin rawText(bDir / "estimates.json")
+          # I9: A's pool by its units only.
+          check fileExists(aDir / "pool-declared")
+          let bPools = elemsOf(readJson(bDir / "topology.json"), "pools")
+          check bPools.anyIt(it.isOtherOwner and intOf(it, "units") == 3)
+          for pool in bPools:
+            if pool.isOtherOwner:
+              check not pool.hasKey("name")
+              check not pool.hasKey("owner")
+          check APool notin rawText(bDir / "topology.json")
+          # I10: the human renderer of the same answer.
+          check "a pool another owner's open sessions declared = 3" in
+            rawText(bDir / "config.txt")
+          check APool notin rawText(bDir / "config.txt")
 
           # -------------------------------------------------------------
           # C: the ADMINISTRATOR, the daemon's own uid, while A still holds.
@@ -932,6 +1010,10 @@ else:
             strOf(it, "session_group") == AGroup)
           check elemsOf(readJson(adminDir / "pressure.json"), "groups").anyIt(
             strOf(it, "name") == AGroup and intOf(it, "owner_uid") == aUid)
+          check elemsOf(readJson(adminDir / "estimates.json"),     # C4
+            "estimates").anyIt(strOf(it, "scope") == AcquireScope)
+          check elemsOf(readJson(adminDir / "topology.json"), "pools").anyIt(
+            strOf(it, "name") == APool and strOf(it, "owner") == $aUid)
         finally:
           writeFile(releaseFlag, "release\n")
           if not aBuild.isNil:
