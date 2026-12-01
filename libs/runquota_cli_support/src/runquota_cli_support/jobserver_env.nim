@@ -22,7 +22,8 @@ const
     ## Where a bridge's jobserver is named, in the order they are read.
     ## Make reads the first; cargo and the tools it starts read the second,
     ## and a tool between the bridge and this process may have passed on
-    ## only one of them.
+    ## only one of them. The first that names any jobserver decides
+    ## (`inheritedJobserver`).
 
 proc fifoNamedByMakeflags*(makeflags: string): string =
   ## The FIFO a `MAKEFLAGS` names (its last `--jobserver-auth=fifo:` word,
@@ -55,12 +56,31 @@ type
     fifo*: string
     jobs*: int ## the bridge's `-jN`: its width at its command's start; 0 unknown
 
+proc namesAJobserver*(makeflags: string): bool =
+  ## Whether a `MAKEFLAGS` names any jobserver at all: a FIFO, a pipe's
+  ## descriptors (`--jobserver-auth=R,W`, or the older `--jobserver-fds=`)
+  ## or a Windows semaphore.
+  for word in makeflags.splitWhitespace():
+    if word.startsWith("--jobserver-auth=") or
+        word.startsWith("--jobserver-fds="):
+      return true
+
 proc inheritedJobserver*(): InheritedJobserver =
-  ## The bridge's jobserver named by this process's environment, read from
-  ## `MAKEFLAGS`, else `CARGO_MAKEFLAGS` (`JobserverFlagsVars`), each held
-  ## against `RUNQUOTA_JOBSERVER_FIFO` (`joinsInheritedBridge`).
+  ## The bridge's jobserver named by this process's environment, or none.
+  ##
+  ## THE FIRST VARIABLE THAT NAMES ANY JOBSERVER DECIDES, alone:
+  ## `MAKEFLAGS`, else `CARGO_MAKEFLAGS` when `MAKEFLAGS` names none
+  ## (`JobserverFlagsVars`). It joins only when that variable names the
+  ## bridge's FIFO and the marker agrees (`joinsInheritedBridge`). A make
+  ## between the bridge and this process that started its own jobserver
+  ## rewrites `MAKEFLAGS` and leaves `CARGO_MAKEFLAGS` naming the bridge;
+  ## this process's implicit token then belongs to that make's jobserver,
+  ## and reading `CARGO_MAKEFLAGS` instead would put it in the wrong one.
   let marker = getEnv(JobserverFifoEnvVar)
   for name in JobserverFlagsVars:
     let flags = getEnv(name)
-    if joinsInheritedBridge(flags, marker):
-      return InheritedJobserver(fifo: marker, jobs: jobCountOfMakeflags(flags))
+    if namesAJobserver(flags):
+      if joinsInheritedBridge(flags, marker):
+        return InheritedJobserver(fifo: marker,
+          jobs: jobCountOfMakeflags(flags))
+      return

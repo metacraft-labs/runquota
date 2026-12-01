@@ -1040,12 +1040,14 @@ proc printAcquireExecution(execution: LeaseExecutionResult): int =
 proc runDebugAcquire(args: seq[string]): int =
   ## `runquota acquire`. Started under a parent lease
   ## (`RUNQUOTA_PARENT_LEASE`) it takes a SUB-LEASE of that parent rather
-  ## than a host lease: `--cpu` as asked, no memory of its own unless
+  ## than a host lease: `--cpu`, its minimum clamped to the parent's grant
+  ## (`RUNQUOTA_PARENT_CPU_MILLI`), no memory of its own unless
   ## `--mem` is given, and a denial exits 1 at once. Started inside a
-  ## `runquota jobserver` bridge's tree it takes `--cpu` (in whole slots) as
-  ## the bridge's free tokens instead and never asks the host
-  ## (`bridge_join`); `--mem` is ignored there, the bridge's lease holding
-  ## the memory. A `--benchmark` request and the form without a command
+  ## `runquota jobserver` bridge's tree it joins the bridge instead and
+  ## never asks the host (`bridge_join`): it passes its command no width,
+  ## so it holds only its implicit token and leaves the bridge's tokens to
+  ## the command; `--mem` is ignored there, the bridge's lease holding the
+  ## memory. A `--benchmark` request and the form without a command
   ## keep asking the host in both places.
   var cpu = 1000'u32
   var memory = 128'u64 * 1024'u64 * 1024'u64
@@ -1120,8 +1122,10 @@ proc runDebugAcquire(args: seq[string]): int =
         stderr.writeLine("runquota acquire: --mem ignored inside a " &
           "jobserver bridge: the bridge's lease holds the memory")
       let slots = max(1, (int(cpu) + 999) div 1000)
+      # `acquire` passes its command no width, so it takes no tokens beyond
+      # its implicit one: the command takes the bridge's tokens itself.
       let run = runInsideBridge(jobserver, "runquota acquire", versionString(),
-        label, statsKey, slots, slots, false,
+        label, statsKey, slots, slots, explicitWidth = false, verbose = false,
         # In this process's group, as `runquota run` keeps its command: the
         # terminal's interrupt then reaches the command itself.
         proc (width: int): CommandSpec =

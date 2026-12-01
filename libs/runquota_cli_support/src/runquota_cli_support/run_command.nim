@@ -388,7 +388,9 @@ when defined(posix):
                        jobserver: InheritedJobserver): int =
     ## `run` inside a jobserver bridge's tree: the width is the bridge's
     ## tokens (`bridge_join`), handed to the command through the adapter
-    ## and `RUNQUOTA_RUN_WIDTH` exactly as a granted width would be.
+    ## and `RUNQUOTA_RUN_WIDTH` exactly as a granted width would be. A
+    ## command no adapter bounds gets width 1 here, and takes the bridge's
+    ## tokens itself.
     if options.cap:
       # The tree is the bridge's; a leaf of its own would move it out.
       stderr.writeLine("runquota run: --cap not enforced: the command " &
@@ -413,9 +415,16 @@ when defined(posix):
           command.join(" "))
       commandSpec(command, env = env, stdio = inheritStdio,
         createProcessGroup = false)
+    # Tokens are taken only for a command given its width explicitly: one
+    # an adapter recognises and bounds. Anything else (make, cargo, a
+    # script) is left to take the bridge's tokens itself through
+    # `MAKEFLAGS`. The adapters are pure functions of argv, so asking one
+    # at width 1 says whether it applies without running anything.
+    let explicitWidth = adapterIndex >= 0 and
+      applyAdapter(adapters[adapterIndex], options.command, 1).applied
     runInsideBridge(jobserver, "runquota run", clientVersion,
       "run " & baseName(options.command[0]), statsKey, options.minWidth,
-      preferred, options.verbose, commandFor).code
+      preferred, explicitWidth, options.verbose, commandFor).code
 
 proc runRun*(args: seq[string];
              describeFailure: proc(message: string; last: Diagnostic): string;

@@ -13,15 +13,24 @@
 ##
 ## 1. The width. The client holds one implicit token, as every jobserver
 ##    client does (its parent in the bridge's tree started it with one), and
-##    that is its minimum here, whatever MIN it was given. It takes further
-##    tokens only while they are free, up to `PREF - 1` (PREF clamped to the
-##    bridge's `-jN`), and starts its command within `TokenWaitMillis` with
-##    whatever it got. It never blocks for more: a client already holding
-##    tokens would otherwise starve a nested one, whose tokens come back
-##    only when its own ancestor ends. If the FIFO cannot be opened (the
-##    bridge is gone and left its variables behind), it runs at width 1 on
-##    its implicit token, as GNU make runs `-j1` when its jobserver is
-##    unavailable; it never asks the host.
+##    that is its minimum here, whatever MIN it was given.
+##    - It takes further tokens ONLY WHEN IT PASSES THE WIDTH TO ITS COMMAND
+##      EXPLICITLY (`explicitWidth`: `run`'s adapters, `-j N`,
+##      `--parallelBuild:N`). Otherwise it holds just the implicit token and
+##      leaves the bridge's tokens to its command, which reaches the bridge
+##      through `MAKEFLAGS` itself (make, cargo and ninja are jobserver
+##      clients): a client that held them would leave its own make waiting
+##      for tokens nobody returns until the make ends.
+##    - It takes them only while they are free, up to `PREF - 1` (PREF
+##      clamped to the bridge's `-jN`), and starts its command within
+##      `TokenWaitMillis` with whatever it got. It never blocks for more: a
+##      client already holding tokens would otherwise starve a nested one,
+##      whose tokens come back only when its own ancestor ends.
+##    - A path that cannot be opened, or is not a FIFO (the bridge is gone
+##      and left its variables behind, or something else is at its path),
+##      is not used and never written: the client says so once and runs at
+##      width 1 on its implicit token, as GNU make runs `-j1` when its
+##      jobserver is unavailable. It never asks the host.
 ## 2. The record. It reports itself to the daemon as a REPORTING-ONLY
 ##    sub-lease of the bridge's lease (`RUNQUOTA_BRIDGE_LEASE`;
 ##    `requestReportingSubLease`): one thousandth of a slot and 4 KiB, taken
@@ -37,14 +46,20 @@
 ##    bridge's is: no placement and no memory cap of its own, the bridge's
 ##    covering it.
 ## 4. The tokens go back as the command ends: on success, on failure, when
-##    it cannot be started, and when the client is sent SIGTERM or SIGHUP
-##    (forwarded to the command, which ends; then the tokens go back). A
-##    termination signal that arrives while the client still collects
-##    tokens ends that, and the tokens already read go back.
+##    it cannot be started, and when the client is sent a signal whose
+##    default would end it (`ReturnSignals`). While the command runs, such a
+##    signal is forwarded to it, and the tokens go back when it ends; SIGINT
+##    and SIGQUIT, which a terminal already sends the command (it shares the
+##    client's process group), are not sent a second time. Before the
+##    command runs, the signal ends the collecting of tokens, the tokens
+##    read go back, and the client exits 128 + the signal. A signal the
+##    client inherited IGNORED stays ignored (`nohup`, a background job's
+##    SIGINT): its command inherits that, as it would without the client.
 ##
-## A client killed by SIGKILL loses its tokens, as any jobserver client
-## does; the bridge counts what came back when its command ends.
-import std/[monotimes, options, os, times]
+## A client killed by SIGKILL (or stopped and never continued) loses its
+## tokens, as any jobserver client does; nothing can run in it then. The
+## bridge counts what came back when its command ends.
+import std/[monotimes, options, os, strutils, times]
 when defined(posix):
   import std/posix
 
@@ -69,6 +84,14 @@ type
   CommandForWidth* = proc (width: int): CommandSpec {.closure.}
     ## Builds the command for the width the client took.
 
+const
+  TokenWaitTestVar = "RUNQUOTA_TEST_TOKEN_WAIT_MS"
+    ## Test-only: milliseconds a client collects tokens instead of
+    ## `TokenWaitMillis`, clamped to `MaxTokenWaitTestMillis` and said on
+    ## stderr when applied. The real wait is too short for a test to send a
+    ## signal into it reliably.
+  MaxTokenWaitTestMillis = 10_000
+
 const TokenWaitMillis* = 100
   ## How long a client collects free tokens before it starts its command
   ## with what it has: one resize poll of the bridge
@@ -90,36 +113,86 @@ when defined(posix):
     ## The pid of the command this process started, or 0. Plain integers:
     ## a signal handler may touch nothing else.
 
-  proc onTermination(signal: cint) {.noconv.} =
+  let
+    forwardedSignals = [SIGTERM, SIGHUP, SIGALRM, SIGPIPE, SIGUSR1, SIGUSR2,
+      SIGXCPU, SIGXFSZ]
+      ## Signals whose default would end the client with its tokens unread
+      ## back, sent to the command while it runs.
+    keyboardSignals = [SIGINT, SIGQUIT]
+      ## The same, but sent by a terminal to the whole foreground process
+      ## group, the command included: not sent to it a second time.
+
+  proc onReturnSignal(signal: cint) {.noconv.} =
     if signalTarget > 0:
       discard kill(Pid(signalTarget), signal)
     elif pendingSignal == 0:
       pendingSignal = signal
 
-  proc onInterrupt(signal: cint) {.noconv.} =
-    ## SIGINT from a terminal reaches a command in this process's group by
-    ## itself; forwarding it too would deliver it twice. Before there is a
-    ## command it ends the wait for tokens.
+  proc onKeyboardSignal(signal: cint) {.noconv.} =
     if signalTarget == 0 and pendingSignal == 0:
       pendingSignal = signal
 
+  proc sigactionQuery(sig: cint; act, old: ptr Sigaction): cint {.
+    importc: "sigaction", header: "<signal.h>".}
+    ## `sigaction(2)` with a null new action: asks without changing.
+    ## `std/posix` binds no form that takes a null one.
+
+  proc ignoredAtStart(sig: cint): bool =
+    ## Whether `sig` was ignored when this process started. SIGINT and
+    ## SIGQUIT are asked of `runquota_process.inheritedIgnored`, recorded
+    ## before the Nim runtime replaced SIGINT; the runtime leaves the
+    ## others alone, so their current disposition is the inherited one.
+    if sig == SIGINT or sig == SIGQUIT:
+      return inheritedIgnored(sig)
+    var current: Sigaction
+    sigactionQuery(sig, nil, addr current) == 0 and
+      current.sa_handler == SIG_IGN
+
   proc installBridgeSignals() =
     # Handlers, not SIG_IGN: an ignored disposition survives exec and the
-    # command would inherit it.
-    signal(SIGTERM, onTermination)
-    signal(SIGHUP, onTermination)
-    signal(SIGINT, onInterrupt)
+    # command would inherit it. One inherited ignored is left as it is.
+    for sig in forwardedSignals:
+      if not ignoredAtStart(sig): signal(sig, onReturnSignal)
+    for sig in keyboardSignals:
+      if not ignoredAtStart(sig): signal(sig, onKeyboardSignal)
+
+  proc tokenWaitMillis(who: string): int =
+    ## `TokenWaitMillis`, or the test knob's value (said when applied).
+    result = TokenWaitMillis
+    let text = getEnv(TokenWaitTestVar)
+    if text.len > 0:
+      try:
+        result = max(0, min(parseInt(text), MaxTokenWaitTestMillis))
+        stderr.writeLine(who & ": test knob " & TokenWaitTestVar & "=" &
+          $result & " applied")
+      except ValueError:
+        discard
 
   type BridgeTokens* = object
     ## Tokens read from a bridge's FIFO, held until they are given back.
     fd*: cint
     held*: string ## the bytes read, written back as they were
 
-  proc openBridgeFifo*(path: string): cint =
+  proc openBridgeFifo*(path: string; why: var string): cint =
     ## The FIFO, read-write (this process both takes and returns tokens) and
-    ## non-blocking (the wait below polls, so a signal can end it). -1 when
-    ## it cannot be opened.
-    posix.open(path.cstring, O_RDWR or O_NONBLOCK or O_CLOEXEC)
+    ## non-blocking (the wait below polls, so a signal can end it). -1, with
+    ## `why`, when it cannot be opened or what is there is not a FIFO:
+    ## writing tokens into a file that happens to be at the path would
+    ## change it, and reading it would take its bytes for tokens.
+    result = posix.open(path.cstring, O_RDWR or O_NONBLOCK or O_CLOEXEC)
+    if result < 0:
+      why = $strerror(errno)
+      return
+    var info: Stat
+    if fstat(result, info) != 0 or not S_ISFIFO(info.st_mode):
+      why = "not a FIFO"
+      discard posix.close(result)
+      result = -1
+
+  proc openBridgeFifo*(path: string): cint =
+    ## `openBridgeFifo` without the reason.
+    var why = ""
+    openBridgeFifo(path, why)
 
   proc takeTokens*(tokens: var BridgeTokens; wanted: int;
                    waitMillis = TokenWaitMillis): bool =
@@ -195,33 +268,44 @@ when defined(posix):
 
   proc runInsideBridge*(jobserver: InheritedJobserver; who, clientVersion,
                         label, statsKey: string;
-                        minWidth, preferredWidth: int;
+                        minWidth, preferredWidth: int; explicitWidth: bool;
                         verbose: bool; commandFor: CommandForWidth):
       BridgeRun =
     ## Runs the command inside the bridge `jobserver` names, as the module
     ## header describes. `who` prefixes what is said ("runquota run").
+    ## `explicitWidth` says whether the command is given its width
+    ## explicitly (a flag); only then are tokens taken for it.
     ## Exit status: the command's, 128 + N for a command killed by signal
     ## N or a wait for tokens ended by signal N, 127 when the command cannot
     ## be started.
     # MIN is not waited for here: the implicit token is the minimum.
     discard minWidth
-    let wanted = bridgeWidthWanted(preferredWidth, jobserver.jobs)
+    let wanted =
+      if explicitWidth: bridgeWidthWanted(preferredWidth, jobserver.jobs)
+      else: 1
     installBridgeSignals()
-    var tokens = BridgeTokens(fd: openBridgeFifo(jobserver.fifo))
+    var why = ""
+    var tokens = BridgeTokens(fd: -1)
+    if wanted > 1:
+      tokens.fd = openBridgeFifo(jobserver.fifo, why)
+    elif not fileExists(jobserver.fifo) and not symlinkExists(jobserver.fifo):
+      # Nothing taken, so nothing opened; a path that is gone is still said.
+      why = "it does not exist"
     defer: tokens.giveTokensBack()
-    if tokens.fd < 0:
-      stderr.writeLine(who & ": cannot open the jobserver at " &
-        jobserver.fifo & " (" & $strerror(errno) &
-        "); running at width 1")
-    elif not tokens.takeTokens(wanted - 1):
+    if why.len > 0:
+      stderr.writeLine(who & ": cannot use the jobserver at " &
+        jobserver.fifo & " (" & why & "); running at width 1")
+    elif tokens.fd >= 0 and
+        not tokens.takeTokens(wanted - 1, tokenWaitMillis(who)):
       tokens.giveTokensBack()
       result.code = 128 + int(pendingSignal)
       return
     result.width = 1 + tokens.held.len
-    if verbose:
+    if verbose and why.len == 0:
       stderr.writeLine(who & ": joined the jobserver at " & jobserver.fifo &
         ": width " & $result.width & " (" & $tokens.held.len &
-        " tokens and the implicit one)")
+        " tokens and the implicit one" &
+        (if explicitWidth: ")" else: "; the command takes its own)"))
 
     var client: RunQuotaClient
     var failure: ConnectFailure
