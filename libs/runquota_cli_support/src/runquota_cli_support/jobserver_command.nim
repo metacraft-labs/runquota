@@ -81,10 +81,13 @@
 ##     narrow it back to the floor when other work waits.
 ## A sub-lease cannot narrow itself (its width is its parent's), and against
 ## an older daemon nothing changes: the lease keeps its target until the
-## daemon narrows it. "A reader waiting" is observed on Linux only
-## (`tokenReaderWaiting`, through `/proc`); elsewhere the bridge does not
-## narrow, because a narrowed make it could not see waiting would stay at
-## its minimum for the rest of its run.
+## daemon narrows it. "A reader waiting" (`demandSeen`) is observed on
+## Linux (`tokenReaderWaiting`, through `/proc`). macOS offers no way to see
+## it, so there every token being out for the poll counts as a waiting
+## reader: a wrong guess costs one grow request, whose width is narrowed
+## back after one poll unused. Elsewhere the bridge does not narrow, because
+## a narrowed make it could not see waiting would stay at its minimum for
+## the rest of its run.
 ##
 ## WHO DOES JOB CONTROL (`leadsItsGroup`). A bridge that leads its own
 ## process group -- a job-control shell made it a job, or a supervisor
@@ -1561,10 +1564,27 @@ when defined(linux):
           pending.add child
     false
 
-  const ReaderWaitObservable* = true
-    ## Whether this platform can tell that a reader waits for a token.
-else:
-  const ReaderWaitObservable* = false
+type
+  ReaderEvidence* = enum
+    ## What a bridge on this platform takes as a reader waiting for a token.
+    evidenceNone ## nothing: the bridge does not narrow itself
+    evidenceObservedReader ## a reader seen waiting (`tokenReaderWaiting`)
+    evidenceAllTokensOut ## every token out of the FIFO, the reader unseen
+
+const PlatformReaderEvidence* =
+  when defined(linux): evidenceObservedReader
+  elif defined(macosx): evidenceAllTokensOut
+  else: evidenceNone
+
+proc demandSeen*(evidence: ReaderEvidence; idle: int;
+                 readerWaiting: bool): bool =
+  ## Whether one look shows the command waiting for a token it cannot have:
+  ## every token out of the FIFO (`idle` is 0) and, where a reader can be
+  ## observed, one seen waiting. Asked to grow once it holds for a poll.
+  case evidence
+  of evidenceNone: false
+  of evidenceObservedReader: idle == 0 and readerWaiting
+  of evidenceAllTokensOut: idle == 0
 
 type
   SelfNarrowing = object
@@ -1604,7 +1624,7 @@ proc selfNarrowingFor(client: RunQuotaClient; options: JobserverOptions;
       say("runquota jobserver: the daemon (protocol minor " & $minor &
         ") predates client-initiated narrowing; the lease keeps its " &
         "target until the daemon narrows it")
-  elif not ReaderWaitObservable:
+  elif PlatformReaderEvidence == evidenceNone:
     if options.verbose:
       say("runquota jobserver: a reader waiting for a token cannot be " &
         "observed on this platform; the lease keeps its target until the " &
@@ -1643,9 +1663,14 @@ when defined(posix):
           narrowing.growAsked = false
     else:
       narrowing.idleSince = none(MonoTime)
-    if idle == 0 and not narrowing.growAsked and
-        target < narrowing.preferredSlots and
-        tokenReaderWaiting(commandPid, fifo.path):
+    # The /proc walk only where it is the evidence, and only once every
+    # token is out.
+    let readerWaiting =
+      when PlatformReaderEvidence == evidenceObservedReader:
+        idle == 0 and tokenReaderWaiting(commandPid, fifo.path)
+      else: false
+    if not narrowing.growAsked and target < narrowing.preferredSlots and
+        demandSeen(PlatformReaderEvidence, idle, readerWaiting):
       if narrowing.waitingSince.isNone:
         narrowing.waitingSince = some(now)
       elif now - narrowing.waitingSince.get() >= poll:

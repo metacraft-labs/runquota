@@ -35,9 +35,10 @@
 ##    its whole width, and two concurrent idle bridges run one after the
 ##    other, as before.
 ##
-## Linux only: the bridge observes "a reader waiting for a token" through
-## `/proc`, and narrows only where it can observe that (elsewhere it would
-## strand a narrowed make at its minimum).
+## Linux and macOS: Linux observes "a reader waiting for a token" through
+## `/proc`; macOS cannot, and takes every token being out for a poll as one.
+## Elsewhere the bridge does not narrow (it would strand a narrowed make at
+## its minimum), so this file has no cases there.
 ##
 ## NO MOCKS, EXCEPT ONE, JUSTIFIED. Each make recipe is a small shell job
 ## that logs its start and end with a wall-clock stamp and sleeps for a known
@@ -53,7 +54,7 @@
 ## with that endpoint in their environment. Only processes this file started
 ## are signalled: the daemons, through their `Process`.
 
-when defined(linux):
+when defined(linux) or defined(macosx):
   import std/[algorithm, json, monotimes, os, osproc, streams, strtabs,
     strutils, times, unittest]
 

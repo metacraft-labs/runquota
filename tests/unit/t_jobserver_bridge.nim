@@ -218,6 +218,29 @@ suite "giving unused width back":
     # two looks) is no token in use, not a negative one.
     check narrowedSlots(1, 2, 3) == 1
 
+  test "demand to grow: a reader seen waiting, or on macOS every token out":
+    # Linux observes the reader: every token out is not enough alone.
+    check demandSeen(evidenceObservedReader, idle = 0, readerWaiting = true)
+    check not demandSeen(evidenceObservedReader, idle = 0,
+      readerWaiting = false)
+    check not demandSeen(evidenceObservedReader, idle = 1,
+      readerWaiting = true)
+    # macOS cannot observe one, so every token out for the poll counts as a
+    # waiting reader; a token still in the FIFO never does.
+    check demandSeen(evidenceAllTokensOut, idle = 0, readerWaiting = false)
+    check not demandSeen(evidenceAllTokensOut, idle = 2,
+      readerWaiting = false)
+    # Where neither holds, nothing is ever demand (and nothing narrows).
+    check not demandSeen(evidenceNone, idle = 0, readerWaiting = true)
+
+  test "which evidence each platform has":
+    when defined(linux):
+      check PlatformReaderEvidence == evidenceObservedReader
+    elif defined(macosx):
+      check PlatformReaderEvidence == evidenceAllTokensOut
+    else:
+      check PlatformReaderEvidence == evidenceNone
+
   when defined(posix):
     test "the unused tokens are counted without taking any":
       var fifo = openJobserverFifo(5)
