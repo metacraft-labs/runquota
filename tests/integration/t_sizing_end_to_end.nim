@@ -177,6 +177,16 @@ when defined(linux) or defined(macosx):
         return candidate
     ""
 
+  proc sizingJson(socket: string; args: openArray[string]):
+      tuple[code: int, json: JsonNode, text: string] =
+    let (code, text) = cli(privateEnv(socket), args)
+    var node: JsonNode = nil
+    try:
+      node = parseJson(text)
+    except CatchableError:
+      discard
+    (code, node, text)
+
   suite "sizing data from the launcher":
     test "job_peak_is_tree_sum":
       # 4 GiB held at once plus headroom for the host: below this the case
@@ -427,11 +437,14 @@ when defined(linux) or defined(macosx):
       # available to a test); the daemon reads it as it reads its own.
       let other = me + 1
       check store.recordUser(other, pkUid, $other, none(string))
-      check store.insertRun(RunRow(runId: "other-empty", hostId: hostId,
+      let otherRunWritten = store.insertRun(RunRow(runId: "other-empty",
+        hostId: hostId,
         tool: "other", toolVersion: "1", invocationKind: "build",
         startedAtUnixMillis: (getTime().toUnix - 60) * 1000,
         captureCompleteness: ccComplete, project: some("owned"),
-        entryPoint: some("build"), ownerUid: some(other))), store.lastError
+        entryPoint: some("build"), ownerUid: some(other)))
+      checkpoint store.lastError
+      check otherRunWritten
       closePooledConnections()
       daemon = startDaemon(root, socket, extra =
         ["--ambient-sample-interval-millis", "0"])
@@ -548,16 +561,6 @@ when defined(linux) or defined(macosx):
         sampledAtUnixMillis: started + 1_000, cpuBusyPct: 10.0,
         memAvailableBytes: GiB, foreignRssBytes: int64(200 + k) * MiB))
     doAssert store.appendBatch(runs, execs), store.lastError
-
-  proc sizingJson(socket: string; args: openArray[string]):
-      tuple[code: int, json: JsonNode, text: string] =
-    let (code, text) = cli(privateEnv(socket), args)
-    var node: JsonNode = nil
-    try:
-      node = parseJson(text)
-    except CatchableError:
-      discard
-    (code, node, text)
 
   proc exportLines(socket: string; args: openArray[string]): string =
     ## stdout only: the export's status line goes to stderr.
