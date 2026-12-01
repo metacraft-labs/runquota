@@ -442,6 +442,13 @@ for test_file in "${test_files[@]}"; do
     log_offset=0
     copy_new_log_bytes "${test_log}"
   else
+    # THE LOG EXISTS BEFORE THE BACKGROUND JOB STARTS. The redirection below
+    # is performed by the background shell, so without this the first
+    # `copy_new_log_bytes` could run before that shell had created the file;
+    # its `wc -c <log` then fails, and under `set -e` that ends the whole
+    # runner mid-suite ("No such file or directory" at the size read, no
+    # summary). Seen twice on a loaded host on 2026-12-01.
+    : >"${test_log}"
     "${timeout_bin}" --kill-after="${test_kill_grace}" "${test_timeout}" \
       "./build/test-bin/${test_name}" </dev/null >"${test_log}" 2>&1 &
     bounded_pgid=$!
