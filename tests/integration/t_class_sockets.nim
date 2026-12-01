@@ -58,6 +58,8 @@
 ## credentials. The daemon never runs as the invoking user, so nothing here
 ## can touch the host's daemon or its endpoint.
 
+import ../support/reasoned_skip
+
 when defined(linux):
   import std/[json, os, osproc, posix, sets, streams, strtabs,
     strutils, tables, tempfiles, times, unittest]
@@ -770,4 +772,4 @@ else:
       test name:
         # No two-account helper for this platform yet
         # (`tests/support/class_socket_accounts`).
-        skip()
+        skipBecause("no two-account helper for this platform yet (tests/support/class_socket_accounts)")

@@ -733,3 +733,9 @@ when defined(linux) or defined(macosx):
       checkpoint profileText
       check profileCode == 4
       check profile{"status"}.getStr() == "capture-off"
+
+when not (defined(linux) or defined(macosx)):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_sizing_end_to_end", "Linux and macOS",
+    "the launcher profiles a tree only on Linux (/proc) and macOS (libproc)")

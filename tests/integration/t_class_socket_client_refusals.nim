@@ -127,3 +127,9 @@ when defined(posix):
       stopped = true
       check not isSocket(root / "class-gpu.sock")
       refused(runWithClass(env, "gpu"), "gpu", root / "class-gpu.sock")
+
+when not defined(posix):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_class_socket_client_refusals", "POSIX",
+    "class sockets are Unix-domain sockets")

@@ -237,4 +237,7 @@ when defined(posix):
   removeDir(daemonRoot)
   removeDir(root)
 else:
-  echo "t_refused_endpoint_warns_or_refuses: POSIX only"
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_refused_endpoint_warns_or_refuses", "POSIX",
+    "its fixtures drive a private runquotad over a Unix-domain socket and POSIX process APIs; the Windows named-pipe daemon has its own tests")

@@ -29,7 +29,7 @@
 ##
 ## NO MOCKS: the real compiler, the real config files, the real checkout.
 
-import std/[compilesettings, json, os, osproc, streams, strtabs, strutils]
+import std/[compilesettings, json, os, osproc, streams, strtabs, strutils, unittest]
 
 const
   SelfNimcache = querySetting(nimcacheDir)
@@ -208,9 +208,13 @@ if controlGot.len > 0:
       pass("with the config off, this file resolves outside the checkout: " &
            controlGot)
 
-if failures > 0:
-  echo "nimcache-locality: FAILED, ", failures, " failure(s): a Nim build in ",
-    "this checkout can reach a nimcache that other checkouts share.  See the ",
-    "header of config.nims."
-  quit(1)
-echo "nimcache-locality: PASS"
+# THE VERDICT IS A UNITTEST CASE, so the suite runner counts it: it reads
+# `[OK]` / `[FAILED]` lines, and a binary that prints none fails as having run
+# nothing (`scripts/test_case_verdict.sh`).
+suite "nimcache-locality":
+  test "every Nim compile in this checkout keeps its nimcache inside it":
+    if failures > 0:
+      echo "nimcache-locality: FAILED, ", failures, " failure(s): a Nim build ",
+        "in this checkout can reach a nimcache that other checkouts share.  ",
+        "See the header of config.nims."
+    check failures == 0

@@ -34,6 +34,7 @@
 
 import private_broker_owner
 import std/[options, os, osproc, streams, strutils, times, unittest]
+import ../support/reasoned_skip
 
 when defined(posix):
   import std/posix
@@ -317,12 +318,14 @@ suite "stats_table_publication":
       check waitForPublished(tablePath, PublishedKey, 10_000, published)
 
       if not syscallCountAvailable():
-        # SKIPPED LOUDLY. Linux exposes no cheap per-task syscall counter,
-        # and a silent skip here would leave the milestone's headline clause
-        # looking asserted when nothing measured it.
-        echo "  SKIPPED: no kernel syscall counter on this platform; " &
-          "the zero-syscall clause was NOT executed"
+        # SKIPPED, NOT PASSED. Linux and Windows expose no cheap per-task
+        # syscall counter (nim-shm-lease `syscount.nim`), so the headline
+        # clause is not measured there, and the case reports `[SKIPPED]` with
+        # that reason rather than `[OK]` for a clause that never ran. macOS
+        # has the counter, so its absence there is a failure, not a skip.
         check defined(linux) or defined(windows)
+        skipBecause("no kernel syscall counter on this platform; " &
+          "the zero-syscall clause was NOT executed")
       else:
         var table = openStatsTable(tablePath)
         check table.available

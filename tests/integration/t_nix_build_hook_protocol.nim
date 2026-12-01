@@ -3822,3 +3822,9 @@ int main(int argc, char **argv) {
           check not fileExists(name & ".forked-got")
           fixture.dropLock(aFd)
 
+
+when not (defined(linux) or defined(macosx)):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_nix_build_hook_protocol", "Linux and macOS",
+    "the hook is built only on POSIX, and its requester lookup and release probe exist on Linux and darwin")

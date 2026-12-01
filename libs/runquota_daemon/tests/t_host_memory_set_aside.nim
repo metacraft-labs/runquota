@@ -873,3 +873,9 @@ when defined(linux):
       check daemon.state(a) == leaseStateGranted
       check daemon.state(b) == leaseStateQueued
       removeDir(root)
+
+when not defined(linux):
+  import ../../../tests/support/reasoned_skip
+  platformUnavailable(
+    "t_host_memory_set_aside", "Linux",
+    "host memory is read from a scratch directory laid out as /proc (RUNQUOTA_PROC_ROOT), the Linux reader's test hook")

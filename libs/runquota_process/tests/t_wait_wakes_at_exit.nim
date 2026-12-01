@@ -122,3 +122,9 @@ when defined(posix):
         check heldCompletion.exited
         check "root-done" in heldCompletion.stdout
         check epochTime() - started < 2.0)
+
+when not defined(posix):
+  import ../../../tests/support/reasoned_skip
+  platformUnavailable(
+    "t_wait_wakes_at_exit", "POSIX",
+    "the wait under test is the POSIX launcher's; Windows waits on its process handle, covered by the Windows suite")

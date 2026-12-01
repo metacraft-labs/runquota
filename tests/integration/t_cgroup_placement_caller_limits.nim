@@ -563,3 +563,8 @@ when defined(linux):
         check output.field("holder_root_exists_after") == "false"
         check inner.endsWith("/inner")
 
+when not defined(linux):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_cgroup_placement_caller_limits", "Linux",
+    "cgroup placement under a caller's limit is a Linux cgroup v2 mechanism")

@@ -121,3 +121,9 @@ when defined(posix):
               check ", mcaAdvisory)" in given.output
               check "kill is unsafe" in given.output
             check "memory cap not" notin given.output
+
+when not defined(posix):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_rqm_not_enforced", "POSIX",
+    "its fixtures drive a private runquotad over a Unix-domain socket and POSIX process APIs; the Windows named-pipe daemon has its own tests")

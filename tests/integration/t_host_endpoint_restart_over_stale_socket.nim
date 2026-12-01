@@ -248,5 +248,7 @@ when defined(posix):
         check daemon.exitWithin(ExitBudgetMillis) == 0
         check not pathExists(socket)
 else:
-  echo "t_host_endpoint_restart_over_stale_socket: POSIX only (the endpoint " &
-    "is a named pipe on Windows, reached by name and never left behind)"
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_host_endpoint_restart_over_stale_socket", "POSIX",
+    "the endpoint is a named pipe on Windows, reached by name and never left behind")

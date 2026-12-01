@@ -121,3 +121,9 @@ when defined(posix):
 
   stopOwned(daemon)
   removeDir(root)
+
+when not defined(posix):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_acquire_waits_for_a_queued_grant", "POSIX",
+    "its fixtures drive a private runquotad over a Unix-domain socket and POSIX process APIs; the Windows named-pipe daemon has its own tests")

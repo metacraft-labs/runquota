@@ -756,3 +756,9 @@ when defined(linux) or defined(macosx):
       check reclaimedGranted(socket) == 0
       let prediction = inspect(socket, "status")["admission_prediction"]
       check prediction["predictive"].getBool
+
+when not (defined(linux) or defined(macosx)):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_predictive_admission", "Linux and macOS",
+    "the launcher profiles a tree only on Linux (/proc) and macOS (libproc)")

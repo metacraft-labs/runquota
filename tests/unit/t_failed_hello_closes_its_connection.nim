@@ -37,6 +37,7 @@
 ## descriptor open: the client-side count check fails in every case, and the
 ## stub times out waiting for end of stream and exits non-zero.
 
+import ../support/reasoned_skip
 import std/[os, unittest]
 
 when defined(linux):
@@ -215,6 +216,4 @@ else:
   # pass-with-zero-cases).
   suite "a failed Hello closes the connection it opened":
     test "Linux only (/proc/self/fd)":
-      echo "t_failed_hello_closes_its_connection: NOT EXERCISED on this " &
-        "platform; its descriptor inventory is Linux's /proc/self/fd"
-      skip()
+      skipBecause("its descriptor inventory is Linux's /proc/self/fd")

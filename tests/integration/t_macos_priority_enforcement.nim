@@ -503,3 +503,9 @@ when defined(macosx):
     removeDir(scratch)
   except OSError:
     discard
+
+when not defined(macosx):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_macos_priority_enforcement", "macOS",
+    "it enforces priority through macOS task policies; Linux has t_priority_enforcement")

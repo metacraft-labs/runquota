@@ -130,3 +130,9 @@ when defined(windows):
       let stillRunning = daemon.process.running
       check stillRunning
       check noLeases(daemon)
+
+when not defined(windows):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_class_sockets_windows", "Windows",
+    "it tests connectForClass's named-pipe fallback, which exists only on Windows")

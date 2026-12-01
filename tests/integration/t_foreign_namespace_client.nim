@@ -43,17 +43,19 @@
 ## Linux only; elsewhere every case is reported skipped. A host that does not
 ## allow unprivileged user namespaces fails the prerequisite loudly.
 
+import ../support/reasoned_skip
+
 when not defined(linux):
   import std/unittest
   suite "foreign_namespace_client":
     test "a client in its own user and pid namespace is served as its host uid":
-      skip()
+      skipBecause("user and pid namespaces are Linux's")
     test "a lost supervisor in another pid namespace does not pin its lease":
-      skip()
+      skipBecause("user and pid namespaces are Linux's")
     test "a host client cannot claim another namespace to skip a check":
-      skip()
+      skipBecause("user and pid namespaces are Linux's")
     test "a client in a sibling user namespace with the daemon's map is served":
-      skip()
+      skipBecause("user and pid namespaces are Linux's")
 else:
   import std/[json, os, osproc, posix, streams, strtabs, strutils, times, unittest]
 

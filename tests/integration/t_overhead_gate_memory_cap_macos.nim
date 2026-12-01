@@ -218,5 +218,7 @@ when defined(macosx):
         let cost = gateCase.run(arm, 0)
         check cost.exitStatus == 0
 else:
-  echo "t_overhead_gate_memory_cap_macos: the macOS arm of the memory-cap " &
-    "switch; nothing to test on this OS"
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_overhead_gate_memory_cap_macos", "macOS",
+    "it is the macOS arm of the memory-cap switch")

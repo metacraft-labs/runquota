@@ -205,3 +205,9 @@ when defined(linux):
         check peak > 2'u64 * single
         check peak >= uint64(holders * holdMiB) * 1024'u64 * 1024'u64 * 3'u64 div 4'u64
         check completion.processCount >= uint32(holders + 1)
+
+when not defined(linux):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_tree_sampler_cost_and_peak", "Linux",
+    "the tree sampler under test walks /proc")

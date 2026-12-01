@@ -456,3 +456,9 @@ when defined(linux) or defined(macosx):
 
     test "a tree burning 8 CPUs for 10 s then 2 for 20 s yields that curve (with tree sampling)":
       curveCase("profiles=on,tree-sampling=on")
+
+when not (defined(linux) or defined(macosx)):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_finish_totals_and_profiles", "Linux and macOS",
+    "the launcher profiles a tree only on Linux (/proc) and macOS (libproc)")

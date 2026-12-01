@@ -432,3 +432,9 @@ when defined(posix):
       check daemon.running
 
   stopOwned(daemon)
+
+when not defined(posix):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_negotiated_widths", "POSIX",
+    "its fixtures drive a private runquotad over a Unix-domain socket and POSIX process APIs; the Windows named-pipe daemon has its own tests (t_negotiated_widths_windows)")

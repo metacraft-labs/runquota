@@ -371,3 +371,9 @@ when defined(linux) or defined(macosx):
       check badCode == 2
       for i in 0 ..< sessions.len:
         sessions[i].closeSession()
+
+when not (defined(linux) or defined(macosx)):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_build_wait_pressure", "Linux and macOS",
+    "its fixtures drive a private runquotad over a Unix-domain socket and POSIX process APIs; the Windows named-pipe daemon has its own tests (t_build_wait_pressure_windows)")

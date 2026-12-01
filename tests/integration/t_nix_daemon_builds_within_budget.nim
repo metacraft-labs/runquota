@@ -712,3 +712,9 @@ builtins.genList (i: builtins.derivation {
         check ids.len == 1
       check noHoldersLeft(fixture.rqSocket)
 
+
+when not (defined(linux) or defined(macosx)):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_nix_daemon_builds_within_budget", "Linux and macOS",
+    "there is no nix-daemon on Windows, and the hook is built only on POSIX")

@@ -84,6 +84,8 @@
 ## that the verb refuses, naming the platform, with a non-zero exit; the
 ## cases above are reported skipped.
 
+import ../../../tests/support/reasoned_skip
+
 when not defined(posix):
   import std/[strutils, unittest]
 
@@ -98,7 +100,7 @@ when not defined(posix):
 
   suite "the hook on POSIX":
     test "wire format, widths, locks, requester, privilege drop":
-      skip()
+      skipBecause("the build hook runs only on POSIX; here the verb refuses, which the \"platform\" suite asserts")
 else:
   import std/[os, osproc, posix, streams, strtabs, strutils, tables, tempfiles,
     times, unittest]
@@ -1721,7 +1723,7 @@ else:
       # up to the hard descriptor limit.
       let listed = highFdClosed(failingCloseRange, nil)
       if listed == "nolimit":
-        skip()    # the hard limit allows no descriptor above 65536 here
+        skipBecause("the hard descriptor limit allows no descriptor above 65536 on this host")
       else:
         check listed == "closed"
         check highFdClosed(failingCloseRange, failingLister) == "closed"
@@ -1923,7 +1925,7 @@ else:
     test "closeInheritedFds closes a descriptor above 65536 when listing fails":
       let answer = holderHighFdClosed()
       if answer == "nolimit":
-        skip()    # the hard limit allows no descriptor above 65536 here
+        skipBecause("the hard descriptor limit allows no descriptor above 65536 on this host")
       else:
         check answer == "closed"
 

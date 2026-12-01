@@ -70,4 +70,7 @@ when defined(windows):
       check WindowsQueuePressureScale == DefaultPressureHighPct
       check WindowsQueuePressureScale / 2.0 == DefaultPressureLowPct
 else:
-  echo "t_cpu_pressure_windows: Windows only"
+  import ../../../tests/support/reasoned_skip
+  platformUnavailable(
+    "t_cpu_pressure_windows", "Windows",
+    "it tests the PDH Processor Queue Length reader, which exists only on Windows")

@@ -401,3 +401,9 @@ when defined(linux):
         check removeTestRoot(root) == ""
       for armRoot in armRoots:
         check removeTestRoot(armRoot) == ""
+
+when not defined(linux):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_overhead_gate_memory_cap", "Linux",
+    "the memory-cap switch's arms differ by a Linux cgroup v2 cap")

@@ -142,3 +142,9 @@ when defined(linux):
         "select count(*) from learned_estimates;")
       check learned.ok
       check learned.output.strip() == $keys.len
+
+when not defined(linux):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_capture_runs_sqlite_in_process", "Linux",
+    "not ported: its fixture is the Unix-socket private daemon, and its cases have been run on Linux only")

@@ -130,3 +130,9 @@ when defined(posix):
       let status = cli(privateEnv(socket))
       checkpoint status.output
       check status.code == 0
+
+when not defined(posix):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_daemon_fixture_owns_until_bound", "POSIX",
+    "it tests the POSIX per-suite daemon helpers")

@@ -151,4 +151,7 @@ when defined(windows):
       neighbourSession.closeSession()
       session.closeSession()
 else:
-  echo "t_negotiated_widths_windows: Windows only"
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_negotiated_widths_windows", "Windows",
+    "it is the named-pipe twin of t_negotiated_widths")

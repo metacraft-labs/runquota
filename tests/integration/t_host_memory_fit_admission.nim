@@ -727,3 +727,9 @@ when defined(macosx):
       light.lease.release()
       heavy.lease.release()
       session.closeSession()
+
+when not (defined(linux) or defined(macosx)):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_host_memory_fit_admission", "Linux and macOS",
+    "the memory-heavy grant rule exists only on Linux and macOS")

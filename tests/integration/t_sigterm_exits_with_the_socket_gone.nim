@@ -68,6 +68,7 @@
 ## unless the accept loop accepted the connection and a worker answered it,
 ## and both of those are downstream of the arming.
 
+import ../support/reasoned_skip
 import private_broker_owner
 import std/[monotimes, os, osproc, strutils, times, unittest]
 
@@ -305,7 +306,7 @@ suite "sigterm_exits_with_the_socket_gone":
 
       removeDir(root)
     else:
-      skip()
+      skipBecause("there is no SIGTERM on Windows; runquotad's stop request comes from the Service Control Manager there")
 
   test "a TERMed daemon exits after its whole scratch tree has been removed":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
@@ -346,4 +347,4 @@ suite "sigterm_exits_with_the_socket_gone":
 
       removeDir(root)
     else:
-      skip()
+      skipBecause("there is no SIGTERM on Windows; runquotad's stop request comes from the Service Control Manager there")

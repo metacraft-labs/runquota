@@ -64,3 +64,9 @@ when defined(linux):
         check not completion.memoryCapMeasured
         check cgroupDirsBelow(root).len == 0
         check removeTestRoot(root) == ""
+
+when not defined(linux):
+  import ../../../tests/support/reasoned_skip
+  platformUnavailable(
+    "t_memory_cap_no_oom_group", "Linux",
+    "memory.oom.group is a Linux cgroup v2 file")

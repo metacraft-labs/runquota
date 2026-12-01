@@ -126,3 +126,9 @@ when defined(linux) or defined(macosx):
       check completion.exited
       check completion.exitCode == 0
       check not completion.io.known
+
+when not (defined(linux) or defined(macosx)):
+  import ../../../tests/support/reasoned_skip
+  platformUnavailable(
+    "t_exit_io_totals", "Linux and macOS",
+    "the storage bytes come from the reaping wait4's rusage, a POSIX call")

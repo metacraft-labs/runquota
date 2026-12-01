@@ -43,6 +43,8 @@
 ## burners, so the workload depends on nothing outside this file (as
 ## `t_windows_job_object_cpu` and `t_windows_reclaimed_priority` already do).
 
+import ../support/reasoned_skip
+
 when defined(windows):
   import std/[monotimes, os, osproc, strutils, tempfiles, unittest]
   import std/winlean
@@ -153,8 +155,7 @@ when defined(windows):
   suite "windows priority tiering below admission":
     test "an over-spawning low-priority tool yields to a high-priority build":
       if cores() < 2:
-        checkpoint "priority classes only decide a contest under CPU contention"
-        skip()
+        skipBecause("priority classes only decide a contest under CPU contention, which needs at least 2 cores")
       else:
         let cpu = cores() - 1
         let dir = createTempDir("rqtier", "")
@@ -195,4 +196,6 @@ when defined(windows):
         # Windows's periodic anti-starvation boosts of the below-normal swarm.
         check highCpu > lowCpu * 2'u64
 else:
-  echo "t_windows_priority_tiering: Windows only"
+  platformUnavailable(
+    "t_windows_priority_tiering", "Windows",
+    "Windows priority classes are a Windows mechanism")

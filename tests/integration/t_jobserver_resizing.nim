@@ -252,3 +252,9 @@ when defined(posix):
         waiterLease.release()
       waiterSession.closeSession()
       neighbourSession.closeSession()
+
+when not defined(posix):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_jobserver_resizing", "POSIX",
+    "it drives GNU make's POSIX jobserver pipe")

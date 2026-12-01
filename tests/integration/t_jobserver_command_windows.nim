@@ -181,4 +181,7 @@ when defined(windows):
       check "returned 3 of 3 tokens" in run.output
       check daemon.noLeases()
 else:
-  echo "t_jobserver_command_windows: Windows only"
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_jobserver_command_windows", "Windows",
+    "it is the named-pipe twin of t_jobserver_command")

@@ -14,6 +14,8 @@
 ## worker is THIS BINARY re-invoked (as the portable `t_child_process_*` tests
 ## already do), so there is no shell and no external tool.
 
+import ../support/reasoned_skip
+
 when defined(windows):
   import std/[json, os, osproc, strutils, times, unittest]
 
@@ -73,8 +75,7 @@ when defined(windows):
     test "cap_enforced_end_to_end: --cap holds a four-burner tree near one " &
         "core; the uncapped control of the same work uses several":
       if cores() < 3:
-        checkpoint "a CPU cap is only observable on a multi-core host"
-        skip()
+        skipBecause("a CPU cap is only observable on a host with at least 3 cores")
       else:
         var daemon = startDaemon("rqrunw", 8000)
         defer: daemon.stop()
@@ -109,4 +110,6 @@ when defined(windows):
         # makes the capped run look like this one.
         check freeMicros > capMicros * 2'i64
 else:
-  echo "t_run_command_windows: Windows only"
+  platformUnavailable(
+    "t_run_command_windows", "Windows",
+    "it is the named-pipe and Job Object twin of t_run_command")

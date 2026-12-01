@@ -303,3 +303,9 @@ when defined(posix):
         for r in outcome.rounds:
           check r.offWall > 0 and r.onWall > 0
           check r.offCpu > 0 and r.onCpu > 0
+
+when not defined(posix):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_overhead_gate_detects_overhead", "POSIX",
+    "its real-process case times children through the POSIX wait4 rusage path")

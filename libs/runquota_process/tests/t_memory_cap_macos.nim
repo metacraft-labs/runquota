@@ -466,5 +466,7 @@ when defined(macosx):
       check done.memoryPeakSource == mpsPoll
       check done.memoryPeakBytes >= 48'u64 * MiB
 else:
-  echo "t_memory_cap_macos: the launcher-judged cap is macOS's; nothing to " &
-    "test on this OS"
+  import ../../../tests/support/reasoned_skip
+  platformUnavailable(
+    "t_memory_cap_macos", "macOS",
+    "the launcher-judged cap that reads a tree's physical footprint is macOS's")

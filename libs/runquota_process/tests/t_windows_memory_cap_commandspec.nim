@@ -188,4 +188,7 @@ when defined(windows):
       check completion.memoryPeakBytes == 0
       check completion.memoryPeakSource == mpsNone
 else:
-  echo "t_windows_memory_cap_commandspec: Windows only"
+  import ../../../tests/support/reasoned_skip
+  platformUnavailable(
+    "t_windows_memory_cap_commandspec", "Windows",
+    "the Job Object memory cap is a Windows mechanism")

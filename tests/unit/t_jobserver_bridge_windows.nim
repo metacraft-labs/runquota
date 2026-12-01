@@ -75,4 +75,7 @@ when defined(windows):
       check sem.withholdTokens(4, waitMillis = 20) == 3
       check sem.served == 2
 else:
-  echo "t_jobserver_bridge_windows: Windows only"
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_jobserver_bridge_windows", "Windows",
+    "it drives the Windows named-semaphore bridge; the POSIX FIFO bridge is t_jobserver_bridge")

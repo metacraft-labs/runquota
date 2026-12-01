@@ -60,3 +60,9 @@ when defined(linux):
         check completion.memoryPeakBytes == 0
         check completion.memoryPeakSource == mpsNone
         check removeTestRoot(root) == ""
+
+when not defined(linux):
+  import ../../../tests/support/reasoned_skip
+  platformUnavailable(
+    "t_memory_cap_no_peak", "Linux",
+    "memory.peak is a Linux cgroup v2 file")

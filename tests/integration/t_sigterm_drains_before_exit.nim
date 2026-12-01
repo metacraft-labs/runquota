@@ -32,6 +32,7 @@
 ## NO MOCKS. The real `runquotad` binary, a real socket, the shipped client,
 ## a real signal, and the database file the daemon left behind.
 
+import ../support/reasoned_skip
 import private_broker_owner
 import std/[os, osproc, streams, strutils, times, unittest]
 
@@ -170,4 +171,4 @@ suite "sigterm_drains_before_exit":
 
       removeDir(root)
     else:
-      skip()
+      skipBecause("there is no SIGTERM on Windows; runquotad's stop request comes from the Service Control Manager there")

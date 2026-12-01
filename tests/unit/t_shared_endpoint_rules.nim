@@ -27,6 +27,7 @@
 ## No mocks. Real directories, real modes, real groups this host already
 ## has, and a real bound socket.
 
+import ../support/reasoned_skip
 import private_broker_owner
 import std/[os, osproc, streams, strutils, unittest]
 import daemon_endpoint
@@ -332,7 +333,7 @@ suite "shared_endpoint_fixed_path":
         check not dirExists(hostWideEndpointDir)
 
     else:
-      skip()
+      skipBecause("the fixed endpoint directory is POSIX's; on Windows the endpoint is a named pipe")
 
 when defined(posix):
   suite "shared_endpoint_group_boundary_rules":
@@ -583,7 +584,7 @@ else:
         "group- or other-WRITABLE is refused whatever the group says",
         "a merely loose 0755 rendezvous is refused as an unverified mode"]:
       test name:
-        skip()
+        skipBecause("the rendezvous directory, its group and its modes do not exist on Windows, where the endpoint is a named pipe")
 
   suite "shared_endpoint_socket_mode":
     for name in [
@@ -591,7 +592,7 @@ else:
         "with NO resolvable group, the rendezvous degrades to 0700 / 0600",
         "the two scopes are not the same policy, stated as an inequality"]:
       test name:
-        skip()
+        skipBecause("the rendezvous directory, its group and its modes do not exist on Windows, where the endpoint is a named pipe")
 
 suite "shared_endpoint_per_user_state_is_unaffected":
   # THE CLAUSE A CORRECT-LOOKING WIDENING WOULD DESTROY. Making the budget

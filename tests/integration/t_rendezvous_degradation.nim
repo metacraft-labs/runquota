@@ -41,6 +41,7 @@
 ## `trustOk` for a named pipe because "there is no directory to own and no
 ## mode to widen". So on Windows every case is reported skipped.
 
+import ../support/reasoned_skip
 import private_broker_owner
 
 when not defined(posix):
@@ -52,7 +53,7 @@ when not defined(posix):
         "an UNRESOLVABLE group degrades to owner-only, and SAYS so",
         "the two daemons differ in every observable the ruling is about"]:
       test name:
-        skip()
+        skipBecause("the rendezvous directory, its group and its modes do not exist on Windows, where the endpoint is a named pipe")
 else:
   import std/[os, osproc, posix, streams, strutils, unittest]
 

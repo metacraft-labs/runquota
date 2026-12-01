@@ -121,3 +121,9 @@ when defined(windows):
       except ClassSocketRefusedError as error:
         refusalMsg = error.msg
       check "owned by" in refusalMsg
+
+when not defined(windows):
+  import ../../../tests/support/reasoned_skip
+  platformUnavailable(
+    "t_windows_pipe_owner_trust", "Windows",
+    "it squats a Windows named pipe; POSIX endpoints are Unix-domain sockets whose owner and mode are checked elsewhere")

@@ -343,4 +343,7 @@ when defined(linux) or defined(macosx):
       check code == 0
       check ("host_id: " & status["host_id"].getStr) in text
 else:
-  echo "t_admission_counters_in_status: POSIX only"
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_admission_counters_in_status", "Linux and macOS",
+    "its fixtures drive a private runquotad over a Unix-domain socket and POSIX process APIs; the Windows named-pipe daemon has its own tests")

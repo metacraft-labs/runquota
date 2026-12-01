@@ -329,13 +329,18 @@ package runquota:
             "outer monitor injection adds variables. Execution always reruns.",
           actionId = "runquota.test_dependencies." & name))
         executePolicy = makeDepfilePolicy(depfile, suppressMonitorShimSeed = true)
-      # Preserve the native harness's bound, kill grace and closed stdin.
-      # GNU timeout places the child tree in its own process group.
+      # Preserve the native harness's bound, kill grace and closed stdin
+      # (GNU timeout places the child tree in its own process group), and
+      # judge what the binary RAN, not only how it exited: a binary that
+      # reported no case, or skipped one without a reason, fails here as it
+      # does under `scripts/run_tests.sh` (`scripts/run_test_binary.sh`).
       let executed = shell(
-        command = "timeout --kill-after=10 600 " & quoteShell(output) & " </dev/null",
+        command = "bash scripts/run_test_binary.sh " & quoteShell(output),
         after = executeAfter,
         extraInputs = @[output, "build/bin/runquota" & exeSuffix,
-                         "build/bin/runquotad" & exeSuffix],
+                         "build/bin/runquotad" & exeSuffix,
+                         "scripts/run_test_binary.sh",
+                         "scripts/test_case_verdict.sh"],
         cacheable = not isolatesEnvironment,
         dependencyPolicy = executePolicy,
         actionId = "runquota.test_execute." & name)

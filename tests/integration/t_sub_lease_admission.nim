@@ -318,4 +318,7 @@ when defined(posix):
   stopOwned(daemon)
   removeDir(root)
 else:
-  echo "t_sub_lease_admission: POSIX only"
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_sub_lease_admission", "POSIX",
+    "its fixtures drive a private runquotad over a Unix-domain socket and POSIX process APIs; the Windows named-pipe daemon has its own tests")

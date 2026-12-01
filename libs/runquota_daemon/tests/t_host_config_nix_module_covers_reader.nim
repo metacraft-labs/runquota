@@ -180,3 +180,9 @@ when defined(posix):
       check reservationClassProblem("a.b") != ""
       # `classSocketModes` of nix/host-config.nix.
       check ClassSocketModes == ["0600", "0660", "0666"]
+
+when not defined(posix):
+  import ../../../tests/support/reasoned_skip
+  platformUnavailable(
+    "t_host_config_nix_module_covers_reader", "POSIX",
+    "there is no Nix in the Windows loop, and the fixture uses the POSIX reservation keys")

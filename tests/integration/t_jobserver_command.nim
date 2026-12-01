@@ -2267,4 +2267,7 @@ when defined(posix):
         discard kill(Pid(job), SIGKILL)
 
 else:
-  echo "t_jobserver_command: POSIX only"
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_jobserver_command", "POSIX",
+    "its fixtures drive a private runquotad over a Unix-domain socket and POSIX process APIs; the Windows named-pipe daemon has its own tests (t_jobserver_command_windows)")

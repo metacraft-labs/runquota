@@ -219,4 +219,7 @@ when defined(windows):
       check raced.grandchild == AboveNormalPriorityClass
       check raced.child != BelowNormalPriorityClass
 else:
-  echo "t_windows_reclaimed_priority: Windows only"
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_windows_reclaimed_priority", "Windows",
+    "Windows priority classes are a Windows mechanism")

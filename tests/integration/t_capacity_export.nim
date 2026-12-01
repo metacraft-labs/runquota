@@ -428,3 +428,9 @@ when defined(linux) or defined(macosx):
       # the mean is the statistic because a lock held by the writer shows
       # as a minority of long waits, which a percentile can step over.
       check ratio <= MaxRatio
+
+when not (defined(linux) or defined(macosx)):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_capacity_export", "Linux and macOS",
+    "its fixtures drive a private runquotad over a Unix-domain socket and POSIX process APIs; the Windows named-pipe daemon has its own tests (t_capacity_export_windows)")

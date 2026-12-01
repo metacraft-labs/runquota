@@ -136,3 +136,9 @@ when defined(posix):
         check code == 2
         check expected in output
         check not fileExists(socket)
+
+when not defined(posix):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_measurement_switch_daemon", "POSIX",
+    "its fixtures drive a private runquotad over a Unix-domain socket and POSIX process APIs; the Windows named-pipe daemon has its own tests")

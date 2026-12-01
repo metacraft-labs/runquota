@@ -602,3 +602,9 @@ when defined(posix):
       check isSocket(endpoint.path)
       replacement.close()
       check not isSocket(endpoint.path)
+
+when not defined(posix):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_private_endpoint_policy", "POSIX",
+    "private endpoints are Unix-domain sockets with POSIX owners and modes")

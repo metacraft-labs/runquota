@@ -1,6 +1,7 @@
 ## No mocks: real child processes, a real daemon, and the actual benchmark
 ## build script. The benchmark gets its own source/output tree so it cannot
 ## replace applications being exercised by concurrent integration tests.
+import ../support/reasoned_skip
 import private_broker_owner
 import std/[json, os, osproc, sha1, strtabs, strutils, tempfiles, unittest]
 
@@ -261,7 +262,7 @@ suite "m5_process_exec_bench_contract":
         if dirExists(binDir):
           removeDir(binDir)
     else:
-      skip()
+      skipBecause("the case is written for POSIX exec's PATH search and is not ported to Windows")
 
   test "argv[0] reaches the child as the caller wrote it, not as it resolved":
     when defined(posix):
@@ -289,7 +290,7 @@ suite "m5_process_exec_bench_contract":
         if dirExists(binDir):
           removeDir(binDir)
     else:
-      skip()
+      skipBecause("an argv[0] apart from the program path is a POSIX exec property")
 
   test "a program the kernel cannot exec directly still runs through the shell":
     when defined(posix):
@@ -314,7 +315,7 @@ suite "m5_process_exec_bench_contract":
         if dirExists(scriptDir):
           removeDir(scriptDir)
     else:
-      skip()
+      skipBecause("a program the kernel cannot exec directly (ENOEXEC) is a POSIX exec case")
 
   test "process running predicate does not consume completion status":
     var child = launchProcess(commandSpec([getAppFilename(), FixtureExit7]))
@@ -346,7 +347,7 @@ suite "m5_process_exec_bench_contract":
       check completion.exited
       check completion.exitCode == 1
     else:
-      skip()
+      skipBecause("a child reaped behind the launcher's back is a POSIX waitpid case")
 
   test "lease-bound helper and CLI use real daemon protocol":
     let privateOwner = bindPrivateBrokerOwnerToCaller()

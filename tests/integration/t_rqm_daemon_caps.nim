@@ -305,3 +305,9 @@ when defined(posix):
       row = client.learnedRow("measured")
       check row.figure("max_observed_peak_bytes") == 1'u64 * GiB
       session.closeSession()
+
+when not defined(posix):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_rqm_daemon_caps", "POSIX",
+    "its fixtures drive a private runquotad over a Unix-domain socket and POSIX process APIs; the Windows named-pipe daemon has its own tests")

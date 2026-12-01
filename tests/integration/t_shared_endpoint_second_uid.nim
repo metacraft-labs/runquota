@@ -59,6 +59,8 @@
 ## the second uids here are Nix build users. Every case is reported skipped
 ## on Windows.
 
+import ../support/reasoned_skip
+
 when not defined(posix):
   import std/unittest
 
@@ -67,11 +69,11 @@ when not defined(posix):
         "the probe and the shipped binaries are placed where a second uid can reach them",
         "a real second uid is available, in a group THIS uid is not in"]:
       test name:
-        skip()
+        skipBecause("the rendezvous directory, its group and its modes do not exist on Windows, where the endpoint is a named pipe")
 
   suite "shared_endpoint_second_uid_group_boundary":
     test "a member connects and is served; a non-member is refused by the KERNEL":
-      skip()
+      skipBecause("the rendezvous directory, its group and its modes do not exist on Windows, where the endpoint is a named pipe")
 else:
   import std/[os, osproc, posix, strutils, tables, tempfiles, times, unittest,
               sequtils]

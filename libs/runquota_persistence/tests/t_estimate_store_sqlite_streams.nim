@@ -50,6 +50,7 @@
 ## contention regression holds a real read transaction, then releases it while
 ## the production estimate writer initializes WAL and commits its first row.
 
+import ../../../tests/support/reasoned_skip
 import std/[os, osproc, streams, strutils, tempfiles, unittest]
 
 import runquota_core/child_process
@@ -154,7 +155,7 @@ proc releaseReader(path: string) {.thread.} =
 suite "estimate store sqlite streams":
   test "a diagnostic past the pipe buffer neither wedges nor reaches stdout":
     when defined(windows):
-      skip()
+      skipBecause("the case pins a POSIX pipe-buffer wedge and is not ported to Windows")
     else:
       let work = createTempDir("runquota_estimate_streams_", "")
       defer:

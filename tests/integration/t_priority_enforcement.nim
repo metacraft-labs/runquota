@@ -634,3 +634,9 @@ when defined(linux):
     removeDir(scratch)
   except OSError:
     discard
+
+when not defined(linux):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_priority_enforcement", "Linux",
+    "it enforces priority through Linux cgroup v2 weights; macOS has t_macos_priority_enforcement")

@@ -24,6 +24,7 @@
 ## SECOND real user connect and be attributed correctly; see the milestone
 ## report for that clause's status.
 
+import ../support/reasoned_skip
 import private_broker_owner
 import std/[options, os, osproc, streams, strutils, unittest]
 
@@ -352,7 +353,7 @@ else:
         "a real daemon REFUSES an endpoint directory owned by another uid",
         "a real daemon accepts a directory it created itself, at 0750"]:
       test name:
-        skip()
+        skipBecause("the rendezvous directory, its group and its modes do not exist on Windows, where the endpoint is a named pipe")
 
 suite "scope_boundary_enforcement_owner_uid":
   test "a client declaring somebody else's uid is REFUSED, and one declaring its own is not":
