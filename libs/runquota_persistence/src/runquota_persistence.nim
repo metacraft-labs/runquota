@@ -269,10 +269,15 @@ proc loadLearnedEstimates*(path: string): seq[LearnedEstimateRow] =
       let row = line.split('|')
       if row.len == 17:
         try:
+          # A malformed owner is dropped, not the row: the figures are
+          # still the host's, and an owner the store cannot name is nobody.
           var taughtBy: seq[int64] = @[]
           for owner in row[16].split(','):
             if owner.len > 0:
-              taughtBy.add(int64(parseBiggestInt(owner)))
+              try:
+                taughtBy.add(int64(parseBiggestInt(owner)))
+              except ValueError:
+                discard
           result.add(LearnedEstimateRow(
             taughtBy: taughtBy,
             scope: row[0],
@@ -437,7 +442,12 @@ proc pendingKey(scope, commandStatsId: string): string =
     commandStatsId & ":"
 
 proc encodePending(row: LearnedEstimateRow): string =
-  ## The key, the thirteen numbers, then the length-prefixed session. Written and read in this module only.
+  ## The key, the thirteen numbers, then the owners who taught the row
+  ## (`taughtBy`, `;`-separated, possibly none), then the length-prefixed
+  ## session, last because a session name may hold any separator. Written
+  ## and read in this module only. Every field of the row is carried: a
+  ## field left out here is a field the writer stores as its default and
+  ## overwrites on disk.
   pendingKey(row.scope, row.commandStatsId) &
     $row.conservativeMemoryBytes & "," & $row.recentPeakMemoryBytes & "," &
     $row.sampleCount & "," & $row.lastOutcome & "," & $row.updatedUnixMillis &
@@ -445,6 +455,7 @@ proc encodePending(row: LearnedEstimateRow): string =
     $row.declaredByUid & "," & $row.declaredUnixMillis & "," &
     $row.lastBreachCapBytes & "," & $row.lastBreachPeakBytes & "," &
     $row.lastBreachUnixMillis & "," & $row.maxPeakUnixMillis & "," &
+    row.taughtBy.mapIt($it).join(";") & "," &
     $row.maxPeakSession.len & ":" & row.maxPeakSession
 
 proc decodePending(encoded: string): LearnedEstimateRow =
@@ -457,12 +468,17 @@ proc decodePending(encoded: string): LearnedEstimateRow =
     let width = parseInt(encoded[at ..< colon])
     fields[f] = encoded[colon + 1 ..< colon + 1 + width]
     at = colon + 1 + width + 1
-  let numbers = encoded[at .. ^1].split(',', maxsplit = 13)
+  let numbers = encoded[at .. ^1].split(',', maxsplit = 14)
+  var taughtBy: seq[int64] = @[]
+  for owner in numbers[13].split(';'):
+    if owner.len > 0:
+      taughtBy.add(int64(parseBiggestInt(owner)))
   # the session last, length-prefixed: a name may hold the separator
-  let tail = numbers[13]
+  let tail = numbers[14]
   let colon = tail.find(':')
   let session = tail[colon + 1 .. ^1]
   LearnedEstimateRow(
+    taughtBy: taughtBy,
     scope: fields[0],
     commandStatsId: fields[1],
     conservativeMemoryBytes: parseUInt(numbers[0]),
@@ -502,6 +518,9 @@ type
     ## synchronously (`writeEstimateNow`) and never reaches this queue, and
     ## learning never changes them.
     conservative, maxPeak, breachCap, breachPeak: uint64
+    teachers: int
+      ## How many owners taught the row: a new teacher changes who may see
+      ## the row's scope, which is a decision too, so it commits at once.
 
   KeyState = object
     committedAt: MonoTime
@@ -551,7 +570,7 @@ proc `<`(a, b: DueEntry): bool = a.due < b.due
 proc decisionFigures(row: LearnedEstimateRow): DecisionFigures =
   DecisionFigures(conservative: row.conservativeMemoryBytes,
     maxPeak: row.maxObservedPeakBytes, breachCap: row.lastBreachCapBytes,
-    breachPeak: row.lastBreachPeakBytes)
+    breachPeak: row.lastBreachPeakBytes, teachers: row.taughtBy.len)
 
 proc refreshInterval(): Duration =
   initDuration(milliseconds = writerRefreshMillis)

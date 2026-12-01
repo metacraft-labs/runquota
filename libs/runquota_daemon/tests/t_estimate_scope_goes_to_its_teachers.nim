@@ -6,14 +6,25 @@
 ## the session whose finishes taught the row, an identifying detail of the
 ## users who ran it (RunQuota-Observation-Store § Scoping on a shared host).
 ## A row records the owners who taught it (`LearnedEstimateRow.taughtBy`,
-## column `taught_by`), and `estimatesJson` names a scope only to those
-## owners and to a host administrator. What is asserted, each with the
-## mutation it fails under:
+## column `taught_by`), and `estimatesJson` names a row's scope only to
+## the owners who taught THAT row and to a host administrator. What is
+## asserted, each with the mutation it fails under:
 ##
-## * A GUESSED NAME CONFIRMS NOTHING. B opens a session under the name A's
-##   rows were taught in and still sees A's row with its scope withheld.
-##   Mutation: granting the scope to a caller with an open session of that
-##   name (the rule before owners were recorded) names it to B.
+## * A GUESSED NAME DOES NOT NAME ANOTHER OWNER'S ROW. B opens a session
+##   under the name A's row was taught in, and even teaches a row of its own
+##   there for another command; A's row still comes back withheld to B.
+##   Mutations: granting the scope to a caller with an open session of that
+##   name (the rule before owners were recorded), or to anyone who taught
+##   some row under the scope, names it to B.
+## * WITHHELD ROWS COME LAST. A withheld row is listed after every row the
+##   viewer may name, whatever its key: in key order its place would bound
+##   the hidden name. Mutation: listing in key order puts A's
+##   `session:alice-private` row before B's `session:bob-own`.
+##
+##   What this cannot hide is the shared figure itself: a row's figures are
+##   the host's by design, so B, teaching the SAME command under a guessed
+##   name, joins A's row and sees its sample count. That needs the name and
+##   the command id both, and is the estimate path the spec makes host-wide.
 ## * THE TEACHERS SEE IT. A sees its scope, B sees its own, an administrator
 ##   sees both. Mutation: an `estimatesJson` that withholds every scope from
 ##   a non-administrator fails A's and B's own.
@@ -116,12 +127,25 @@ suite "a learned estimate's scope goes to the owners who taught it":
     daemon.teach(4, "cmd-legacy", alice)
     # The rows were learned: the checks below are not vacuous.
     check daemon.estimates.len == 3
-    # BOB GUESSES alice's session name and opens a session under it.
+    # BOB GUESSES alice's session name, opens a session under it, and
+    # teaches a row of its own there for another command.
     daemon.openSession(3, "alice-private", bob)
+    daemon.teach(3, "cmd-guess", bob)
+    check daemon.estimates.len == 4
 
     var bobs = daemon.scopes(viewerFor(bob))
     check bobs["cmd-a"] == ""
     check bobs["cmd-b"] == "session:bob-own"
+    check bobs["cmd-guess"] == "session:alice-private"
+    # Withheld rows last: every named row precedes every withheld one, though
+    # `session:alice-private` sorts before `session:bob-own`.
+    var seenWithheld = false
+    for row in parseJson(daemon.estimatesJson(viewerFor(bob)))["estimates"]:
+      if row{"scope_withheld"}.getBool:
+        seenWithheld = true
+      else:
+        check not seenWithheld
+    check seenWithheld
     var alices = daemon.scopes(viewerFor(alice))
     check alices["cmd-a"] == "session:alice-private"
     check alices["cmd-b"] == ""
@@ -137,7 +161,7 @@ suite "a learned estimate's scope goes to the owners who taught it":
       "'session:legacy';")
     check blanked.ok
     daemon.restart(root)
-    check daemon.estimates.len == 3
+    check daemon.estimates.len == 4
     bobs = daemon.scopes(viewerFor(bob))
     check bobs["cmd-a"] == ""
     check bobs["cmd-b"] == "session:bob-own"
