@@ -2606,13 +2606,24 @@ proc effectivePressureHoldGrants(daemon: RunQuotaDaemon): uint32 =
     max(MinPressureHoldGrants, uint32(uint64(daemon.config.cpuSlots.value) div
       (uint64(SlotMilli) * uint64(PressureHoldGrantsPerSlots))))
 
+
+proc pressureHeldIds(daemon: RunQuotaDaemon): seq[uint64] =
+  ## Every request a pressure gate (CPU, I/O or both) held in the last
+  ## pass, once each and in id order: the set `gate_held` counts.
+  for id in daemon.gateHeldIds:
+    result.add(id)
+  for id in daemon.ioGateHeldIds:
+    if id notin daemon.gateHeldIds:
+      result.add(id)
+  result.sort()
+
 proc oldestGateHeldMillis(daemon: RunQuotaDaemon; now: int64): int64 =
   ## How long the longest-held queued request has waited on the gate; -1
   ## when none is held.
   ## Only the requests the last pass held on the gate count: one that
   ## waits on the ledger now is not waiting on pressure.
   result = -1'i64
-  for id in daemon.gateHeldIds:
+  for id in daemon.pressureHeldIds():
     if daemon.leases.hasKey(id):
       let since = daemon.leases[id].gateHeldSinceMillis
       if since > 0'i64:
@@ -2645,7 +2656,7 @@ proc admissionPredictionJson(daemon: RunQuotaDaemon): string =
     ",\"gate_held\":" & $daemon.gateHeldInLastPass &
     ",\"gate_held_leases\":" & (
       var ids = "["
-      for id in daemon.gateHeldIds:
+      for id in daemon.pressureHeldIds():
         if ids.len > 1: ids.add(",")
         ids.add($id)
       ids & "]") &
@@ -4469,8 +4480,8 @@ proc foldCpuEstimateFromFinish(daemon: var RunQuotaDaemon; lease: LeaseRow;
   # THE I/O FIGURES, from the same finish, in memory with the rest of the
   # key's estimate: the rate from the totals every finish carries, the
   # wait share and the shape where the launcher took the series. They are
-  # not published in the shared aggregate table; a planning client asks
-  # the socket for the learned class (`learnedIoClassFor`).
+  # not published in the shared aggregate table. The daemon applies the
+  # learned class itself (`resolveIoClass`); planning clients send none.
   estimate.foldIo(finish.totals, finish.sizing.io, finish.sizing.ioProfile)
   daemon.cpuEstimates[key] = estimate
 
@@ -6141,9 +6152,17 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
     let heldByIo = (fitsLedger or reclaimable > 0'u32) and
       daemon.ioGateInForce(candidate.id, now)
     if heldByCpu or heldByIo:
-      let closedAt = max(
-        (if heldByCpu: daemon.cpuPressure.closedAtMillis else: 0'i64),
-        (if heldByIo: daemon.ioPressure.closedAtMillis else: 0'i64))
+      # THE EARLIEST CLOSURE of the gates holding it now: if any of them
+      # has been closed since before the request's time began, the hold
+      # has been continuous, and a closure of the OTHER gate meanwhile
+      # (a CPU gate flapping at 10/5 under a disk that stays saturated)
+      # must not restart the wait, or the request could starve.
+      let closedAt =
+        if heldByCpu and heldByIo:
+          min(daemon.cpuPressure.closedAtMillis,
+            daemon.ioPressure.closedAtMillis)
+        elif heldByCpu: daemon.cpuPressure.closedAtMillis
+        else: daemon.ioPressure.closedAtMillis
       if not daemon.gateTimerDue(candidate.id, now, closedAt):
         # HELD BY PRESSURE, not by capacity: the processors are busy with
         # work the ledger does not see (the CPU gate), or the disk is

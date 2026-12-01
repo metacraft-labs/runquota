@@ -348,7 +348,9 @@ proc readNative(reader: var IoPressureReader): CpuPressureSample =
       addr buffer[0])
     var instances: seq[(string, float64)] = @[]
     for i in 0 ..< int(itemCount):
-      if items[i].value.cStatus == 0'u32:
+      # PDH_CSTATUS_VALID_DATA (0) and PDH_CSTATUS_NEW_DATA (1) both carry
+      # a value; anything else is a counter with nothing to say.
+      if items[i].value.cStatus <= 1'u32:
         instances.add(($items[i].szName, items[i].value.doubleValue))
     ioBusyFromIdlePcts(instances)
   else:

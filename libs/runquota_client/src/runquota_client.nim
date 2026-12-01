@@ -110,8 +110,12 @@ proc withWidthRange*(request: ResourceRequest; minimum, preferred: MilliCpu;
   ## daemon's CPU budget, so it does not ask for the impossible).
   result = request
   result.resources.cpu = preferred
+  # The I/O choice travels in the same block's flags: a range set after
+  # `withIoClass` or `withLearnedIoClass` keeps it.
   result.width = WidthRange(present: true, minMilli: minimum.value,
-    preferredMilli: preferred.value, resizable: resizable)
+    preferredMilli: preferred.value, resizable: resizable,
+    ioChoice: request.width.ioChoice,
+    learnedIoClass: request.width.learnedIoClass)
 
 proc acceptingReclaimed*(request: ResourceRequest): ResourceRequest =
   ## Says this client may be given a RECLAIMED grant: one admitted at the

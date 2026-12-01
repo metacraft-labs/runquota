@@ -214,6 +214,15 @@ suite "I/O series":
     check io.waitKnown
     check io.waitMicros == 900_000'u64
 
+  test "a short tail's I/O folds into the last sample":
+    # A tail under half an interval joins the sample before it, its bytes
+    # included. Mutation: folding only the CPU loses the tail's bytes.
+    var sampler = initCpuProfileSampler()
+    sampler.start(0)
+    sampler.observe(1000, 1_000_000, io = ioReading(1024 * KiB))
+    sampler.finish(1200, 1_200_000, finalIo = ioReading(1536 * KiB))
+    check sampler.ioProfile().samplesKiB == @[1536'u32]
+
   test "the final I/O total closes the tail":
     var sampler = initCpuProfileSampler()
     sampler.start(0)

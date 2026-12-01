@@ -238,6 +238,61 @@ when defined(posix):
       base.release()
       session.closeSession()
 
+    test "the other gate closing does not restart a held request's wait":
+      # A request the I/O gate holds from the start, under a disk that
+      # stays saturated; halfway through, the CPU gate closes too. Its wait
+      # is NOT restarted (the I/O gate held it all along), so it goes
+      # through one hold after it was first held. Mutation: restarting on
+      # the latest closure of the holding gates (`max`) pushes it a whole
+      # hold past the CPU gate's closure, and a CPU gate that flaps every
+      # hold would starve it.
+      let root = scratchDir("rqiogate4")
+      let socket = root / "d.sock"
+      var daemon = startDaemon(root, socket, ioMeasured = true)
+      defer:
+        daemon.terminate()
+        discard daemon.waitForExit(5000)
+        daemon.close()
+      useDaemon(socket)
+      var client = connectDefault()
+      defer: client.close()
+      var session = client.registerSession("flap", "1")
+      writePsi(root / "cpu-pressure", 0.0, 0.0)
+      writePsi(root / "io-pressure", 80.0, 80.0)
+      settle()
+      # Above the CPU floor (2000 of 8000), so the CPU gate applies once it
+      # closes.
+      var base = session.requestLease(request(3000, ioNormal))
+      check base.active
+      let start = getMonoTime()
+      let held = session.offerOne(request(1000, ioHeavy))
+      check held.queued
+      check client.leaseRow(held.lease.id)["diagnostic"]["message"].getStr() ==
+        "waiting on I/O pressure"
+      sleep(MaxHoldMillis div 3)
+      # The CPU gate closes now; a probe request makes the pass that reads
+      # it (it cannot wait, and the closed CPU gate refuses it).
+      writePsi(root / "cpu-pressure", 50.0, 0.0)
+      settle()
+      try:
+        var probe = session.requestLease(request(1000, ioNormal))
+        probe.release()
+      except RunQuotaClientError:
+        discard
+      check client.status()["admission_prediction"]["cpu_pressure"][
+        "gate_closed"].getBool()
+      check client.leaseRow(held.lease.id)["diagnostic"]["message"].getStr() ==
+        "waiting on CPU and I/O pressure"
+      var granted = session.nextGrant(MaxHoldMillis + 3000)
+      let waited = (getMonoTime() - start).inMilliseconds
+      check granted.active
+      checkpoint "granted after " & $waited & " ms"
+      check waited >= MaxHoldMillis - 100
+      check waited < MaxHoldMillis + 1000
+      if granted.active: granted.release()
+      base.release()
+      session.closeSession()
+
     test "with the io-pressure measurement off nothing is read or held":
       let root = scratchDir("rqiogate3")
       let socket = root / "d.sock"
@@ -269,6 +324,8 @@ else:
       # covered by `t_io_pressure` on Windows.
       skip()
     test "one request held by both gates is timed once":
+      skip()
+    test "the other gate closing does not restart a held request's wait":
       skip()
     test "with the io-pressure measurement off nothing is read or held":
       skip()
