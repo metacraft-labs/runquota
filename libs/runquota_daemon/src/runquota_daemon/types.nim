@@ -721,15 +721,14 @@ type
       ## Every scope (launching session name) `estimates` holds a learned
       ## row in, so a per-command question is one lookup per scope rather
       ## than a walk of every row (`growthExpectation`).
-    estimateScopeOwners*: Table[string, HashSet[int64]]
-      ## Per scope, the owners whose finishes taught a learned memory row
-      ## (`LearnedEstimateRow.taughtBy`, loaded with the rows) or a CPU
-      ## estimate under it. A scope is a session name, an identifying detail
-      ## of these owners: `estimatesJson` names it only to them and to an
-      ## administrator.
     declarationCount*: int
       ## Growth declarations held in `estimates` (`DeclarationScope`),
       ## bounded by `MaxDeclarations`.
+    cpuEstimateTeachers*: Table[string, seq[int64]]
+      ## Per CPU estimate key, the owners whose finishes taught it, ascending
+      ## and distinct: as `LearnedEstimateRow.taughtBy` is for a memory row,
+      ## and held in memory as the CPU estimates are. `estimatesJson` names
+      ## the key's scope only to them and to an administrator.
     cpuEstimates*: Table[string, CpuShapeEstimate]
       ## The learned CPU estimate per estimate key: totals, uncontended
       ## durations per width and the CPU shape (``cpu_shape``). In memory

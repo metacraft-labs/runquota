@@ -96,6 +96,10 @@ suite "the memory-cap columns of the learned-estimate store":
     updated.lastBreachCapBytes = 2_000'u64
     updated.lastBreachPeakBytes = 2_100'u64
     updated.lastBreachUnixMillis = 1_800_000_000_001'u64
+    # Who taught it, through the writer's queue and back: a negative owner
+    # id is a Windows SID's. Mutation: a queue encoding without `taughtBy`
+    # stores '' and the row below comes back taught by nobody.
+    updated.taughtBy = @[-7_000_000_000'i64, 1000'i64]
     let store = startEstimateStore(path)
     check enqueueEstimateWrite(store, updated)
     check waitForRow(path, "cc foo.c",
