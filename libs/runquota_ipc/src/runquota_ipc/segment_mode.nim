@@ -104,6 +104,8 @@ when defined(windows):
     SeDaclProtected = 0x1000'u16
     AccessAllowedAceType = 0'u8
     InheritOnlyAce = 0x08'u8
+    ObjectInheritAce = 0x01'u32
+    ContainerInheritAce = 0x02'u32
     TokenQuery = 0x0008'u32
     TokenUserClass = 1'i32
     TokenOwnerClass = 4'i32
@@ -165,6 +167,9 @@ when defined(windows):
   proc addAccessAllowedAce(acl: pointer; revision: uint32; mask: uint32;
       sid: Sid): WINBOOL {.
     stdcall, dynlib: "advapi32.dll", importc: "AddAccessAllowedAce".}
+  proc addAccessAllowedAceEx(acl: pointer; revision: uint32;
+      aceFlags: uint32; mask: uint32; sid: Sid): WINBOOL {.
+    stdcall, dynlib: "advapi32.dll", importc: "AddAccessAllowedAceEx".}
   proc initializeSecurityDescriptor(sd: pointer; revision: uint32): WINBOOL {.
     stdcall, dynlib: "advapi32.dll", importc: "InitializeSecurityDescriptor".}
   proc setSecurityDescriptorDacl(sd: pointer; present: WINBOOL; acl: pointer;
@@ -404,6 +409,74 @@ when defined(windows):
     setNamedSecurityInfoW(newWideCString(path), SeFileObject,
       DaclSecurityInformation or ProtectedDaclSecurityInformation,
       nil, nil, addr sec.acl[0], nil) == 0'u32
+
+  # ---------------------------------------------------------------------
+  # THE STORE'S DIRECTORY, INHERITABLE AND NARROWER THAN A MODE.
+  # ---------------------------------------------------------------------
+  #
+  # A file narrowed AFTER it exists (`applySegmentMode`, or the periodic
+  # re-narrow in `runquota_daemon/store_files`) still has a window: SQLite
+  # creates `-wal`/`-shm` under whatever DACL the DIRECTORY hands out by
+  # default, and a handle another account opened in that window keeps its
+  # access for as long as it holds it, however quickly the window closes.
+  # BORN NARROW closes it instead: two ACEs on the directory itself,
+  # `OBJECT_INHERIT_ACE` so every file Windows creates under it is this
+  # narrow from its own moment of creation, with nothing in between.
+  #
+  # ONLY THE DAEMON'S ACCOUNT AND SYSTEM -- narrower than a file's own
+  # DACL (which also grants `BUILTIN\Administrators`, the usual Windows
+  # root analogue). An administrator who genuinely needs the directory
+  # can still take ownership of it, the standard Windows override; this
+  # DACL does not stand in that way, it simply does not hand out a
+  # standing grant an administrator has not asked for. If anything else
+  # ever needs to read this directory, that is a reason to name it here
+  # explicitly, not a reason to widen it quietly.
+  const directoryInheritFlags =
+    ObjectInheritAce or ContainerInheritAce
+
+  proc buildDirectoryAcl(sec: var SegmentSecurity): bool =
+    if sec.owner.len == 0 or sec.system.len == 0: return false
+    var entries: seq[(uint32, SidBytes)] = @[(FileAllAccess, sec.owner)]
+    if sec.system != sec.owner:
+      entries.add((FileAllAccess, sec.system))
+    var size = 8
+    for (_, sid) in entries: size += 8 + sid.len
+    size = (size + 3) and not 3
+    sec.acl = newSeq[byte](size)
+    if initializeAcl(addr sec.acl[0], uint32(size), AclRevision) == 0:
+      return false
+    for (mask, sid) in entries:
+      if addAccessAllowedAceEx(addr sec.acl[0], AclRevision,
+          directoryInheritFlags, mask, sidAt(sid)) == 0:
+        return false
+    true
+
+  proc initSegmentDirectorySecurity*(sec: var SegmentSecurity) =
+    ## A descriptor for a NEW directory, owned by the token's default
+    ## owner, whose DACL grants only that owner and `LocalSystem` --
+    ## inheritably, so a file Windows creates under it is born with the
+    ## same narrow access, never the directory's own (potentially wider)
+    ## ambient default.
+    sec.ok = false
+    sec.owner = tokenSid(TokenOwnerClass)
+    sec.system = wellKnownSid(WinLocalSystemSid)
+    if sec.owner.len == 0: return
+    if not sec.buildDirectoryAcl(): return
+    sec.descriptor = newSeq[byte](SecurityDescriptorMinLength)
+    let sd = addr sec.descriptor[0]
+    if initializeSecurityDescriptor(sd, SecurityDescriptorRevision) == 0:
+      return
+    if setSecurityDescriptorDacl(sd, WINBOOL(1), addr sec.acl[0],
+        WINBOOL(0)) == 0:
+      return
+    if setSecurityDescriptorControl(sd, SeDaclProtected,
+        SeDaclProtected) == 0:
+      return
+    sec.attributes = SECURITY_ATTRIBUTES(
+      nLength: int32(sizeof(SECURITY_ATTRIBUTES)),
+      lpSecurityDescriptor: sd,
+      bInheritHandle: WINBOOL(0))
+    sec.ok = true
 
 proc segmentFileMode*(path: string): int =
   ## The mode of the segment file at ``path`` -- the kernel's on POSIX, the

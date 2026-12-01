@@ -256,6 +256,20 @@ elif defined(windows):
       sleep(50)
     false
 
+  proc isOwnerAndSystemOnly(path: string): bool =
+    ## NOT ``== StoreFileMode``: a file BORN narrow by directory
+    ## inheritance gets the owner's and SYSTEM's FULL ``FileAllAccess``
+    ## (mode ``0700``, root-analogue bits discarded the same as
+    ## ``StoreFileMode``'s), while a file EXPLICITLY narrowed by
+    ## ``narrowStoreFiles``/``startStoreFileNarrower`` gets exactly the
+    ## owner's read+write (mode ``0600``). Both are equally narrow --
+    ## nobody but the owner (and the root-analogue SYSTEM/Administrators,
+    ## which `segmentFileMode`'s own projection already discards) has any
+    ## access -- so the invariant that actually matters is "no group or
+    ## other bit", not which of the two shapes produced it.
+    let mode = segmentFileMode(path)
+    mode >= 0 and (mode and 0o077) == 0
+
   proc awaitNarrowedMode(file: string; budgetMillis = 15_000): bool =
     ## `-wal`/`-shm` are narrowed by `startStoreFileNarrower`'s background
     ## thread, not by the write that creates them: a brand-new file is
@@ -370,6 +384,52 @@ elif defined(windows):
         # own process: the re-narrow happened while it kept running.
         let stillRunning = daemon.process.running
         check stillRunning
+      finally:
+        stop(daemon)
+
+    test "born_narrow":
+      ## THE RACE THIS PINS, DISTINCT FROM `renarrowed_while_running`'s:
+      ## for a directory THIS DAEMON ITSELF CREATES (an explicitly named
+      ## ``--observation-db`` whose directory does not exist yet),
+      ## `narrowStoreDirectory` gives it an inheritable owner-and-SYSTEM
+      ## DACL at the moment of creation, so a file SQLite creates under
+      ## it later never takes a wider ambient default even for the
+      ## instant it would take `startStoreFileNarrower`'s backstop pass
+      ## to catch it. This test polls far faster (5 ms) than that
+      ## backstop's interval (1000 ms): a mode already narrow this soon
+      ## after `-wal` exists cannot be the backstop's doing, only the
+      ## directory having been narrow since its own creation.
+      ##
+      ## NOT an already-existing directory: `narrowStoreDirectory` never
+      ## retrofits one (see its own doc comment -- an existing directory
+      ## may be the host-wide state directory `hostStateDirectoryRefusal`
+      ## verifies and REFUSES rather than repairs, and this test must not
+      ## pin behaviour that would defeat that check).
+      let root = scratchDir("rqm-store-files-win-bornnarrow")
+      defer: removeDir(root)
+      let storeDir = root / "state"
+      check not dirExists(storeDir)
+      let db = storeDir / "observations.sqlite3"
+      var daemon = startStoreDaemon("rqm-store-files-win-bornnarrow-d", db)
+      try:
+        check awaitCapture(daemon.pipe)
+        # BORN NARROW, BEFORE ANY LEASE: narrowStoreDirectory creates the
+        # directory at daemon startup, ahead of
+        # createStoreFile/openObservationStore -- by the time the daemon
+        # is ready to serve, the directory it just made is already
+        # narrow.
+        check isOwnerAndSystemOnly(storeDir)
+        oneLease(daemon.pipe)
+        var sawWal = false
+        var narrowAtFirstSight = false
+        for _ in 0 ..< 2000:
+          if fileExists(db & "-wal"):
+            sawWal = true
+            narrowAtFirstSight = isOwnerAndSystemOnly(db & "-wal")
+            break
+          sleep(5)
+        check sawWal
+        check narrowAtFirstSight
       finally:
         stop(daemon)
 else:
