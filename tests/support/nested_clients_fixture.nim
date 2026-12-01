@@ -72,8 +72,12 @@ when defined(posix):
   proc runOuter*(daemon: var NestedDaemon; args: openArray[string];
                  seconds: int): OuterRun =
     ## `runquota ARGS` with the daemon's environment, stderr merged into
-    ## stdout. A run still going after `seconds` is ended by stopping the
-    ## daemon this test started and reads as exit -1.
+    ## stdout. A run still going after `seconds` reads as exit -1, and is
+    ## ended: first by stopping the daemon this test started, which ends
+    ## every client waiting on it; then, since a bridge that has lost its
+    ## daemon keeps running its command, by ending the outer process this
+    ## test started (SIGTERM, which a supervising client forwards to its
+    ## command, then SIGKILL).
     var process = startProcess(cliPath(), env = daemon.env, args = args,
       options = {poStdErrToStdOut})
     defer: process.close()
@@ -84,6 +88,11 @@ when defined(posix):
     if timedOut:
       stopOwned(daemon.process)
       daemon.stopped = true
+      if process.running:
+        process.terminate()
+        discard process.waitForExit(10_000)
+      if process.running:
+        process.kill()
     let text = process.outputStream.readAll()
     let code = process.waitForExit(30_000)
     ((if timedOut: -1 else: code), text, timedOut)

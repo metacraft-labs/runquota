@@ -57,7 +57,11 @@ when defined(posix):
     ReportingCpuMilli = 1
     ReportingMemoryBytes = 4096
 
-  proc checkReportingSubLease(leases: JsonNode; key: string) =
+  template checkReportingSubLease(answer: JsonNode; key: string) =
+    ## A TEMPLATE, not a proc: `std/unittest`'s `check` marks the case
+    ## failed only when it expands inside the `test` body. Inside a proc a
+    ## failing check is printed and the case still reports OK.
+    let leases = answer
     let bridge = leases.leaseByStatsKey("bridge")
     let inner = leases.leaseByStatsKey(key)
     checkpoint key & " in " & (if leases.isNil: "missing" else: $leases)
