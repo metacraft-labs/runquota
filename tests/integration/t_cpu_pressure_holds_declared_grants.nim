@@ -10,30 +10,32 @@
 ##
 ## 1. BELOW THE FLOOR NOTHING IS HELD: under a closed gate, with nothing
 ##    charged, a request is granted at once. Mutation: dropping the floor
-##    check in `cpuGateHolds` holds it.
+##    check in `cpuGateInForce` holds it.
 ## 2. ABOVE THE FLOOR A FITTING REQUEST IS HELD: with 3 of 8 slots charged
 ##    (floor 2) and pressure at 50%, a 1-slot request that fits waits, its
 ##    diagnostic says "waiting on CPU pressure", and the status counts it.
-##    Mutation: not calling `cpuGateHolds` grants it at once.
+##    Mutation: not calling `cpuGateInForce` grants it at once.
 ## 3. NO STARVATION, ONE AT A TIME: each held request records when the gate
 ##    first held it; the first in order that has waited `pressure-max-hold`
 ##    (2 s here) is granted, not before, at its minimum width, and at most
 ##    one per interval, so the second (which has also waited 2 s by then) is
-##    granted about one hold later. A `RequestLease` arriving meanwhile
-##    cannot wait: it is refused with the gate's reason, and does not delay
-##    the waiter's grant. Mutations: never granting on the timer
-##    (`cpuGateHolds` without its timer branch) leaves both queued; dropping
-##    the once-per-interval bound (`lastGateTimerGrantMillis`) grants the
-##    second at once; not holding a request that cannot wait grants the
-##    `RequestLease`.
+##    granted about one hold later, in that order; the lease row says each
+##    was granted on the timer. A `RequestLease` arriving meanwhile cannot
+##    wait: it is refused with the gate's reason. Mutations: never granting
+##    on the timer (`gateTimerDue` always false) leaves both queued;
+##    dropping the once-per-interval bound (`lastGateTimerGrantMillis`)
+##    grants the second at once; not holding a request that cannot wait
+##    grants the `RequestLease`; not marking the lease
+##    (`noteGateTimerGrant`) fails `gate_timer_grant`.
 ## 4. UNDER A CLOSED GATE A RANGE IS GRANTED ITS MINIMUM; once the gate
 ##    opens, a fitting request is granted at once and a range gets the widest
 ##    width that is free again. Mutation: `grantFromFree` ignoring
 ##    `atMinimum` grants the closed-gate range its widest width.
 ## 5. NO SIGNAL HOLDS NOTHING: after the gate has CLOSED, the pressure
 ##    file goes missing; a held request is then granted. Mutation: dropping
-##    `lastSample.available` from `cpuGateHolds` keeps it held, since the
-##    closed state outlives the reading.
+##    `lastSample.available` from `gateClosedNow` keeps it held, since the
+##    closed state outlives the reading -- and it is then let through
+##    only on the timer, which `gate_timer_grants` shows.
 ##
 ## NO MOCKS: the built `runquotad`, a real socket, the real client library.
 ## The one substitution is the CPU pressure signal, which the daemon reads
@@ -42,7 +44,7 @@
 ## shared host's own pressure.
 
 when defined(posix):
-  import std/[json, monotimes, os, osproc, strutils, times, unittest]
+  import std/[json, monotimes, os, osproc, sequtils, strutils, times, unittest]
 
   import runquota_client
   import runquota_core
@@ -107,10 +109,14 @@ when defined(posix):
   proc prediction(client: var RunQuotaClient): JsonNode =
     parseJson(client.inspectionJson("status"))["admission_prediction"]
 
-  proc diagnosticOf(client: var RunQuotaClient; id: LeaseId): string =
+  proc rowOf(client: var RunQuotaClient; id: LeaseId): JsonNode =
     for row in parseJson(client.inspectionJson("leases"))["leases"]:
       if row["id"].getBiggestInt() == BiggestInt(id.value):
-        return row["diagnostic"]["message"].getStr()
+        return row
+    newJNull()
+
+  proc diagnosticOf(client: var RunQuotaClient; id: LeaseId): string =
+    client.rowOf(id)["diagnostic"]["message"].getStr()
 
   proc settle() =
     ## Past the daemon's read interval (500 ms), so the next pass that needs
@@ -133,6 +139,8 @@ when defined(posix):
       check held.queued
       check client.diagnosticOf(held.lease.id) == "waiting on CPU pressure"
       check client.prediction()["gate_held"].getInt() >= 1
+      check BiggestInt(held.lease.id.value) in
+        client.prediction()["gate_held_leases"].getElems().mapIt(it.getBiggestInt())
       check client.prediction()["cpu_pressure"]["gate_closed"].getBool()
       # A second request, also held, behind it.
       let second = session.offerOne(ranged(1000, 4000))
@@ -151,7 +159,10 @@ when defined(posix):
       var firstHeld = session.nextGrant(MaxHoldMillis + 3000)
       let waited = (getMonoTime() - start).inMilliseconds
       check firstHeld.active
+      # In admission order: the first held, not the second.
+      check firstHeld.id.value == held.lease.id.value
       check firstHeld.resources.cpu.value == 1000'u32
+      check client.rowOf(firstHeld.id)["gate_timer_grant"].getBool()
       check waited >= MaxHoldMillis - 100
       check client.prediction()["gate_timer_grants"].getInt() == 1
       # ...and the second only about one hold later, not at once, and at the
@@ -160,6 +171,7 @@ when defined(posix):
       check not early.active
       var secondHeld = session.nextGrant(MaxHoldMillis + 3000)
       check secondHeld.active
+      check secondHeld.id.value == second.lease.id.value
       check secondHeld.resources.cpu.value == 1000'u32
       check client.prediction()["gate_timer_grants"].getInt() == 2
 
@@ -170,6 +182,7 @@ when defined(posix):
       var opened = session.requestLease(ranged(1000, 6000))
       check opened.active
       check opened.resources.cpu.value == 3000'u32
+      check not client.rowOf(opened.id)["gate_timer_grant"].getBool()
       check not client.prediction()["cpu_pressure"]["gate_closed"].getBool()
       opened.release()
       secondHeld.release()
@@ -192,8 +205,15 @@ when defined(posix):
       # The reading goes away; the closed state is left, but nothing is held.
       removeFile(root / "cpu-pressure")
       settle()
+      let timerGrantsBefore = client.prediction()["gate_timer_grants"].getInt()
       var released = session.nextGrant(MaxHoldMillis div 2)
       check released.active
+      # Released because the signal went, not by the timer: a pass that
+      # had kept holding it would have let it through only on the timer.
+      check client.prediction()["gate_timer_grants"].getInt() ==
+        timerGrantsBefore
+      if released.active:
+        check not client.rowOf(released.id)["gate_timer_grant"].getBool()
       if released.active: released.release()
       big.release()
       session.closeSession()
