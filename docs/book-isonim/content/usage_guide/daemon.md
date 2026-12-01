@@ -112,6 +112,28 @@ and widening is unaffected. `runquota status --json` reports all of it under
 lease. The thresholds are percentages from 0 to 100, and `pressure-low` may
 not be above `pressure-high`.
 
+The same gate holds back ordinary grants too, because a host whose
+processors are taken by work RunQuota does not lease gains nothing from more
+leases. While the gate is closed, a request that fits the budget is granted
+only while what RunQuota's running leases hold is below `pressure-floor`
+(milli-CPU; by default a quarter of the CPU budget, at least one slot), so
+outside work cannot shut leased work out and RunQuota's own load changes
+nothing. Above the floor it waits, and `runquota leases --json` says
+`waiting on CPU pressure`. None waits for ever: the first request held is
+granted after `pressure-max-hold` (default `60s`), then the next one is timed,
+so under pressure that never lifts one lease per interval still reaches every
+waiter in order. Under a closed gate a request with a width range gets its
+minimum. Reservations of a class are not held, and with no pressure reading
+nothing is. `admission_prediction` reports the floor, the bound, how many
+requests the gate held in the last pass, how long the oldest has waited, and
+how many the timer granted:
+
+```toml
+[admission]
+pressure-floor = "4000"      # milli-CPU
+pressure-max-hold = "60s"
+```
+
 A `runquotad` older than this table refuses a file that has it: it does not
 start, and a reload is refused with the budget in force unchanged. Upgrade
 the daemon before adding the table.

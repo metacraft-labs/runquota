@@ -209,6 +209,33 @@ suite "the host file's predictive keys":
       checkpoint bad
       check refused
 
+  test "the declared-grant gate's keys read, and bad values are refused":
+    # `admission.pressure-floor` (milli-CPU) and `pressure-max-hold` (a
+    # duration). Mutation: dropping either branch of the reader refuses a
+    # file that names it as an unknown key.
+    let host = parsed("pressure-floor = \"3000\"\npressure-max-hold = \"90s\"\n")
+    check host.pressureFloorMilli == some(3000'u32)
+    check host.pressureMaxHoldMillis == some(90_000'i64)
+    check parsed("").pressureFloorMilli.isNone
+    check parsed("").pressureMaxHoldMillis.isNone
+    for bad in ["pressure-floor = \"0\"\n", "pressure-floor = \"-5\"\n",
+                "pressure-floor = \"lots\"\n",
+                "pressure-floor = \"99999999999\"\n",
+                "pressure-max-hold = \"0s\"\n",
+                "pressure-max-hold = \"soon\"\n"]:
+      var refused = false
+      try:
+        discard parsed(bad)
+      except HostConfigError as err:
+        refused = true
+        checkpoint err.msg
+      checkpoint bad
+      check refused
+    check hostConfigEntry(parseHostConfigKey("admission.pressure-floor"),
+      "4000") == "pressure-floor = \"4000\""
+    check hostConfigEntry(parseHostConfigKey("admission.pressure-max-hold"),
+      "2m") == "pressure-max-hold = \"2m\""
+
   test "config set accepts and renders the keys":
     let key = parseHostConfigKey("admission.predictive")
     check hostConfigEntry(key, "on") == "predictive = \"on\""
