@@ -65,7 +65,7 @@ type
       ## Daemon: the periodic metrics text file for capacity tools.
     measureIoPressure = "io-pressure"
       ## Daemon: the host I/O pressure signal behind the I/O admission gate
-      ## (Linux PSI `full` avg10 of `/proc/pressure/io`, the macOS IOKit
+      ## (Linux PSI `some` avg10 of `/proc/pressure/io`, the macOS IOKit
       ## block-storage busy share, Windows `% Idle Time`). Off, the signal
       ## is never read and the I/O gate holds nothing.
     measureIoSeries = "io-series"

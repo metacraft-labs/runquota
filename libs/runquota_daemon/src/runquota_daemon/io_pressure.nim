@@ -12,15 +12,16 @@
 ## Windows THE BUSIEST DISK (one saturated disk among idle ones is what
 ## matters; a mean over disks would hide it):
 ##
-## * LINUX: the ``avg10`` of one line of ``/proc/pressure/io``
-##   (https://docs.kernel.org/accounting/psi.html), ``LinuxIoPressureLine``.
-##   The choice lives there alone, because it is a decision with a cost
-##   either way: *full* (every non-idle task stalled on I/O at once) is what
-##   the approved design names, but runnable CPU-bound work on a CPU clears
-##   *full* for it, so the gate's own backfill can hide a saturated disk;
-##   *some* (at least one task waiting on I/O, weighted by non-idle CPUs) is
-##   not masked that way, but reads high for one I/O-bound job on an
-##   otherwise idle host.
+## * LINUX: the *some* ``avg10`` of ``/proc/pressure/io``
+##   (https://docs.kernel.org/accounting/psi.html), ``LinuxIoPressureLine``:
+##   the share of time at least one task waited on I/O, weighted by the
+##   non-idle CPUs. The operator chose *some* on 2026-12-02 over the *full*
+##   line the design first named: runnable CPU-bound work on a CPU clears
+##   *full* for it, so the gate's own backfill of idle CPUs would hide a
+##   saturated disk and make the gate oscillate, while *some* is not masked
+##   that way. Its cost: one I/O-bound job on an otherwise idle host reads
+##   high and holds the next io-heavy request (the timer still lets one
+##   through per `pressure-max-hold`).
 ## * MACOS: the requests in flight on the busiest block-storage driver,
 ##   from IOKit's ``Statistics`` of every ``IOBlockStorageDriver``
 ##   (``Total Time (Read)`` + ``Total Time (Write)``, cumulative
@@ -54,10 +55,11 @@
 import ./cpu_pressure
 
 const
-  LinuxIoPressureLine* = "full"
+  LinuxIoPressureLine* = "some"
     ## Which line of ``/proc/pressure/io`` (and of a ``--io-pressure-file``)
-    ## the gate reads: "full" or "some". The module header says what each
-    ## costs; this constant is the only place the choice is made.
+    ## the gate reads: "some" (the operator's decision, 2026-12-02) or
+    ## "full". The module header says what each costs; this constant is the
+    ## only place the choice is made.
   InFlightPressureScale* = 25.0
     ## macOS: pressure units per request in flight on the busiest driver,
     ## so 60 (the default close point) is 2.4 requests in flight on average

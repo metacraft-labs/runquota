@@ -274,7 +274,7 @@ in
           quoted.
         '';
         ioPressureHigh = nullable percent ''
-          `[admission] io-pressure-high`: the I/O pressure (Linux PSI `full`
+          `[admission] io-pressure-high`: the I/O pressure (Linux PSI `some`
           avg10, the disk busy share on macOS and Windows), a percentage,
           above which io-heavy and exclusive-io requests are held.
         '';

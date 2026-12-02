@@ -1,6 +1,7 @@
 ## The I/O pressure signal (reprobuild-pm Build-Engine-And-Scheduler.md,
 ## § Resource Vectors, "I/O pressure as an admission input"): Linux's PSI
-## *full* avg10 of `/proc/pressure/io`, the macOS block-storage busy share,
+## `LinuxIoPressureLine` avg10 of `/proc/pressure/io` (the *some* line, the
+## operator's choice), the macOS busiest driver's requests in flight,
 ## Windows' `\PhysicalDisk(_Total)\% Idle Time`, each normalized to 0..100
 ## and judged by its own hysteresis (defaults high 60, low 30).
 ##
@@ -23,7 +24,7 @@ proc psiText(some, full: float64): string =
     "full avg10=" & formatFloat(full, ffDecimal, 2) &
     " avg60=0.00 avg300=0.00 total=0\n"
 
-suite "PSI full avg10":
+suite "PSI avg10 of the configured line":
 
   test "the configured PSI line is read, not the other":
     # `LinuxIoPressureLine` is the one place the choice lives.
@@ -87,22 +88,27 @@ suite "the I/O gate uses the shared hysteresis":
     check DefaultIoPressureLowPct == 30.0
 
   test "closes above high, holds between, opens below low":
+    # The figure on both lines: this case is about the thresholds.
     var gate: CpuPressureGate
-    gate.observe(parseIoPressure(psiText(0, 61)), DefaultIoPressureHighPct,
+    gate.observe(parseIoPressure(psiText(61, 61)), DefaultIoPressureHighPct,
       DefaultIoPressureLowPct, 1)
     check gate.closed
-    gate.observe(parseIoPressure(psiText(0, 45)), DefaultIoPressureHighPct,
+    gate.observe(parseIoPressure(psiText(45, 45)), DefaultIoPressureHighPct,
       DefaultIoPressureLowPct, 600)
     check gate.closed
-    gate.observe(parseIoPressure(psiText(0, 29)), DefaultIoPressureHighPct,
+    gate.observe(parseIoPressure(psiText(29, 29)), DefaultIoPressureHighPct,
       DefaultIoPressureLowPct, 1200)
     check not gate.closed
+
+  test "the operator's choice: Linux reads the some line":
+    # 2026-12-02: *some*, because the gate's backfill clears *full*.
+    check LinuxIoPressureLine == "some"
 
 suite "the reader":
 
   test "an override file is read as PSI text on every platform":
     let (file, path) = createTempFile("rq-io-psi", ".txt")
-    file.write(psiText(3.0, 77.5))
+    file.write(psiText(77.5, 77.5))
     file.close()
     defer: removeFile(path)
     var reader = initIoPressureReader(path)
@@ -117,7 +123,7 @@ suite "the reader":
     check "/nonexistent/rq-io-pressure" in s.detail
 
   when defined(linux):
-    test "Linux: the native reading is the kernel's full avg10":
+    test "Linux: the native reading is the kernel's avg10 of the line":
       if not fileExists(DefaultIoPressureFile):
         skip()
       else:

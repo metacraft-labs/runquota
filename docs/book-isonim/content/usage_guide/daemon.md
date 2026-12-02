@@ -161,8 +161,9 @@ Upgrade the daemon before setting it.
 A second gate watches the disk. CPU pressure says runnable threads wait for
 a processor; I/O pressure says tasks wait for storage, and only the second
 says that more CPU-bound work fits while more disk-bound work does not. The
-I/O gate reads, on Linux, the *full* `avg10` of `/proc/pressure/io` (the
-share of time every task was stalled on I/O at once); on macOS the requests
+I/O gate reads, on Linux, the *some* `avg10` of `/proc/pressure/io` (the
+share of time at least one task waited on I/O, which work running beside it
+does not hide); on macOS the requests
 in flight on the busiest block-storage driver, 25 points per request; and
 on Windows the busiest `\PhysicalDisk(*)` instance's `% Idle Time` (busy =
 100 − idle). It
