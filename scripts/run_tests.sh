@@ -25,7 +25,10 @@ set -euo pipefail
 # inherited /var/folders TMPDIR enough that a fixture's directory and socket
 # name exceed that limit. Keep one private, short root for the whole harness.
 if [[ ${OSTYPE:-} == darwin* ]]; then
-  runquota_test_tmp=$(mktemp -d /tmp/rqtest.XXXXXXXX)
+  # Resolved: on macOS `/tmp` is a symlink to `/private/tmp`, and Nix refuses
+  # a store whose path goes through a symlink, which the Nix-daemon tests
+  # create under TMPDIR. `/private/tmp/...` is still short.
+  runquota_test_tmp=$(cd "$(mktemp -d /tmp/rqtest.XXXXXXXX)" && pwd -P)
   export TMPDIR="$runquota_test_tmp"
   cleanup_test_tmp() {
     local status=$?
