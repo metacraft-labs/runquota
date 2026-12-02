@@ -8306,6 +8306,16 @@ type
     ready: Cond
     stopping: bool
     items: seq[QueuedConnection]
+    idleWorkers: int
+      ## Workers waiting in `dequeueConnection` for a connection to serve. A
+      ## worker that has been signalled stays counted here until it wakes and
+      ## takes one, so `items.len >= idleWorkers` means every idle worker
+      ## already has a queued connection waiting for it.
+    workers: seq[ptr Thread[void]]
+      ## Every worker started, so the shutdown can join them all. Each
+      ## `Thread` is allocated on its own and never moved: Nim's thread
+      ## wrapper keeps the object's address for the thread's whole life, so
+      ## they cannot live in a seq that grows.
 
 var sharedDaemon: SharedDaemon
 var connectionQueue: ConnectionQueue
@@ -8549,27 +8559,112 @@ proc stopMetricsWriter() =
   finally:
     release(metricsLock)
 
+# ---------------------------------------------------------------------------
+# The connection workers: one per open connection, started on demand.
+#
+# WHAT WAS WRONG. A worker serves one connection for that connection's whole
+# life (`handleSharedConnection` reads frames until EOF), and the pool was a
+# fixed `max(4, min(32, countProcessors()))`. The accept loop admitted and
+# queued every connection whether or not a worker was free. Every `repro`
+# invocation holds a connection to the per-user daemon for its whole run
+# (reprobuild-pm `spec/RunQuota-Host-Configuration.md`, "A daemon from another
+# build makes way", "An adopted daemon is held"), so a host with as many
+# concurrent invocations as the pool had workers left the next client's
+# `Hello` queued and never read. It blocked at 0 s CPU until something outside
+# timed it out. Being admitted, the queued connection was also counted as
+# open, so a retiring daemon could never reach zero connections and go
+# (reprobuild-pm
+# `issues/2026-12-03-runquotad-held-connections-exhaust-its-worker-pool-and-hang-every-new-client.md`).
+#
+# WHAT IT IS NOW. `connectionWorkerCount()` workers are started with the
+# daemon, as before, so a burst of short connections pays no thread start.
+# Beyond them, a connection queued while no worker is idle starts a worker of
+# its own (`enqueueConnection`). A worker whose connection ends goes back to
+# waiting and serves the next one, so the pool settles at the largest number
+# of connections that were ever open at once. The bound on that number is the
+# one connections already had: the process's descriptor limit, at which
+# `accept` itself fails.
+#
+# A WORKER THAT CANNOT BE STARTED REFUSES ONE CONNECTION, never all of them.
+# `enqueueConnection` answers false, and the accept loop closes that
+# connection, undoes its admission and counts it as a failed connection with
+# the reason. Its client sees the daemon close the connection, an error it
+# reports, instead of waiting for an answer that will never come.
+# ---------------------------------------------------------------------------
+
 proc connectionWorkerCount(): int =
+  ## The workers started with the daemon. More start as connections need
+  ## them; see the section above.
   max(4, min(32, countProcessors()))
+
+proc connectionWorker() {.thread, gcsafe.}
+  ## Defined below, beside `handleSharedConnection`, which it runs.
 
 proc initConnectionQueue() =
   initLock(connectionQueue.lock)
   initCond(connectionQueue.ready)
   connectionQueue.stopping = false
   connectionQueue.items = @[]
+  connectionQueue.idleWorkers = 0
+  connectionQueue.workers = @[]
 
 proc deinitConnectionQueue() =
   deinitCond(connectionQueue.ready)
   deinitLock(connectionQueue.lock)
 
-proc enqueueConnection(accepted: AcceptedConnection; socketClass = "") =
+proc startConnectionWorkerLocked(failure: var string): bool =
+  ## Starts one more connection worker. The caller holds
+  ## `connectionQueue.lock`: the new thread's first act is to take that lock
+  ## in `dequeueConnection`, so it simply waits until the caller is done. On
+  ## failure, `failure` says why and nothing is left allocated.
+  let worker = cast[ptr Thread[void]](allocShared0(sizeof(Thread[void])))
+  try:
+    createThread(worker[], connectionWorker)
+  except ResourceExhaustedError as error:
+    deallocShared(worker)
+    failure = "cannot start a connection worker: " & error.msg
+    return false
+  connectionQueue.workers.add(worker)
+  true
+
+proc startConnectionWorkers(count: int): int =
+  ## Starts the workers the daemon begins with; returns how many started.
+  ## Called by `serve` before the accept loop exists.
+  acquire(connectionQueue.lock)
+  try:
+    var failure = ""
+    for _ in 0 ..< count:
+      if not startConnectionWorkerLocked(failure):
+        echo "runquotad: " & failure
+        flushFile(stdout)
+        break
+      inc result
+  finally:
+    release(connectionQueue.lock)
+
+proc enqueueConnection(accepted: AcceptedConnection; socketClass: string;
+                       failure: var string): bool =
+  ## Hands an admitted connection to a worker: an idle one when there is one,
+  ## otherwise one started for it. False, with `failure` set, when it cannot
+  ## be served: no worker could be started, or the daemon is stopping. The
+  ## caller then closes the connection and undoes its admission. It is never
+  ## left queued with nobody to read it.
   acquire(connectionQueue.lock)
   try:
     if connectionQueue.stopping:
-      return
+      failure = "the daemon is stopping"
+      return false
+    # Every idle worker is already spoken for by a queued connection, so
+    # this one needs a worker of its own. A worker started here may find that
+    # an idle one served the connection first; it then waits for the next.
+    # One spare worker is cheap, and a connection nobody reads is a hang.
+    if connectionQueue.items.len >= connectionQueue.idleWorkers:
+      if not startConnectionWorkerLocked(failure):
+        return false
     connectionQueue.items.add(QueuedConnection(accepted: accepted,
       socketClass: socketClass))
     signal(connectionQueue.ready)
+    true
   finally:
     release(connectionQueue.lock)
 
@@ -8577,8 +8672,10 @@ proc dequeueConnection(accepted: var QueuedConnection): bool {.gcsafe.} =
   {.cast(gcsafe).}:
     acquire(connectionQueue.lock)
     try:
+      inc connectionQueue.idleWorkers
       while connectionQueue.items.len == 0 and not connectionQueue.stopping:
         wait(connectionQueue.ready, connectionQueue.lock)
+      dec connectionQueue.idleWorkers
       if connectionQueue.items.len > 0:
         accepted = connectionQueue.items[0]
         connectionQueue.items.delete(0)
@@ -8593,6 +8690,22 @@ proc stopConnectionQueue() =
     broadcast(connectionQueue.ready)
   finally:
     release(connectionQueue.lock)
+
+proc joinConnectionWorkers() =
+  ## Joins every worker ever started and frees its `Thread`. After
+  ## `stopConnectionQueue`, which stops any more from starting: the list is
+  ## final once `stopping` is set, so it is copied out under the lock and
+  ## joined outside it (a worker finishing its connection takes the lock).
+  var workers: seq[ptr Thread[void]]
+  acquire(connectionQueue.lock)
+  try:
+    workers = connectionQueue.workers
+    connectionQueue.workers = @[]
+  finally:
+    release(connectionQueue.lock)
+  for worker in workers:
+    joinThread(worker[])
+    deallocShared(worker)
 
 proc noteConnectionFailure(message: string) {.gcsafe.} =
   ## THE ONE PLACE A FAILED CONNECTION IS COUNTED.
@@ -9706,6 +9819,22 @@ proc takeLifetimeLock(endpoint: Endpoint): cint =
     discard endpoint
     -1
 
+proc handToWorker(accepted: AcceptedConnection; socketClass = "") =
+  ## The accept loop's last step for an admitted connection: a worker serves
+  ## it, or it is refused at once. A refused connection is closed, its
+  ## admission given back (which restarts the idle period and, under a
+  ## requested retirement, may decide it), and counted as a failed
+  ## connection with the reason. Its client sees the close instead of a hang
+  ## (see "The connection workers" above).
+  var failure = ""
+  if enqueueConnection(accepted, socketClass, failure):
+    return
+  accepted.close()
+  connectionEnded()
+  noteConnectionFailure("runquota refused a connection" &
+    (if socketClass.len > 0: " on the socket of class " & socketClass
+     else: "") & ": " & failure)
+
 proc serve*(config: DaemonConfig): int =
   # A SOCKET-ACTIVATION HAND-OVER THAT CANNOT BE SERVED IS REFUSED FIRST.
   # The descriptors were addressed to this process, so binding a socket of
@@ -9891,12 +10020,12 @@ proc serve*(config: DaemonConfig): int =
   # caught on the watch's first tick, since the pid was recorded at start
   # (`takeExitWithParentRequest`). See `runquota_daemon/parent_watch`.
   startParentWatch(config.exitWithParentPid)
-  # Nim's thread wrapper borrows the Thread object's address through its exit
-  # cleanup. Allocate every slot before starting workers so sequence growth
-  # cannot move a live worker's storage.
-  var threads = newSeq[Thread[void]](connectionWorkerCount())
-  for i in 0 ..< threads.len:
-    createThread(threads[i], connectionWorker)
+  # The workers the daemon starts with; more start as connections need them
+  # (`enqueueConnection`). With none at all every connection would be refused,
+  # so a daemon that cannot start even one does not serve.
+  if startConnectionWorkers(connectionWorkerCount()) == 0:
+    raise newException(ResourceExhaustedError,
+      "runquotad cannot start any connection worker")
   # THE HOST LINK, both ends, once workers exist (each end takes the daemon
   # lock). Neither can stop the daemon: a listener that cannot bind leaves
   # every VM charged its full shape, a guest whose link fails keeps
@@ -10017,7 +10146,7 @@ proc serve*(config: DaemonConfig): int =
           connectionEnded()
           stopNow = true
           break
-        enqueueConnection(accepted, ready.className)
+        handToWorker(accepted, ready.className)
       if stopNow:
         break
       # THE SET IS RE-READ AFTER EVERY WAKE: a reload may have added a
@@ -10085,7 +10214,7 @@ proc serve*(config: DaemonConfig): int =
         # daemon that follows this one.
         accepted.close()
         break
-      enqueueConnection(accepted)
+      handToWorker(accepted)
   finally:
     # A RETIRING DAEMON FREES ITS ENDPOINT FIRST. It decided to go because
     # no client was connected, and the next client is the reason it is
@@ -10124,8 +10253,7 @@ proc serve*(config: DaemonConfig): int =
     # polite.
     uninstallShutdownHandler()
     stopConnectionQueue()
-    for i in 0 ..< threads.len:
-      joinThread(threads[i])
+    joinConnectionWorkers()
     # Both link threads take the daemon lock, so they go before it is taken
     # below and long before it is deinitialised.
     stopVmLinkListener()
