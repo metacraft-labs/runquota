@@ -68,6 +68,7 @@ when defined(windows):
       # (operator, 2026-12-02: keep admitting at about 110% load, hold
       # beyond): 0.1 ready thread per core reads below the reopen point,
       # 0.35 above the close point.
+      check WindowsQueuePressureScale == 70.0
       check 0.1 * WindowsQueuePressureScale < DefaultPressureLowPct
       check 0.35 * WindowsQueuePressureScale > DefaultPressureHighPct
       check 0.25 * WindowsQueuePressureScale < DefaultPressureHighPct

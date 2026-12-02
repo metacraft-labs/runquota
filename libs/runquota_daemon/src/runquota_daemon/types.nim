@@ -969,14 +969,13 @@ type
     cpuPressure*: CpuPressureGate
       ## The CPU pressure gate (reclaimed admission, widening, and since the
       ## 2026-12-01 amendment declared-width grants above the floor).
-    gateTimerWindowStartMillis*: int64
-      ## When the current interval of timer grants began: the first request
-      ## the gate let through on its timer after the previous interval ran
-      ## out (monotonic; 0: never). At most `pressure-hold-grants` such
-      ## grants per `pressure-max-hold`, so pressure that never lifts still
-      ## admits that many leases per interval.
-    gateTimerWindowGrants*: uint32
-      ## Timer grants made in that interval.
+    gateTimerGrantTimes*: seq[int64]
+      ## When the CPU pressure gate let requests through on their timer
+      ## (monotonic), the last `pressure-max-hold` of them and no older: a
+      ## SLIDING window, so at most `pressure-hold-grants` such grants fall
+      ## in any `pressure-max-hold` (a fixed interval would let nearly twice
+      ## that through across its boundary, before the signal shows them),
+      ## and pressure that never lifts still admits that many per interval.
     gateHeldInLastPass*: uint64
       ## Requests the gate held in the last admission pass.
     gateHeldIds*: HashSet[uint64]

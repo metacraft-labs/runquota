@@ -153,6 +153,10 @@ pressure-max-hold = "10s"
 pressure-hold-grants = "4"
 ```
 
+A `runquotad` older than `pressure-hold-grants` refuses a file that sets it,
+as it refuses an unknown key: it does not start, and a reload is refused.
+Upgrade the daemon before setting it.
+
 A `runquotad` older than this table refuses a file that has it: it does not
 start, and a reload is refused with the budget in force unchanged. Upgrade
 the daemon before adding the table.

@@ -9,12 +9,13 @@
 ## it closes again.
 ##
 ## * EACH REQUEST KEEPS ITS OWN TIME, and one whose time has run out passes
-##   only while fewer than `pressure-hold-grants` passed in the current
-##   `pressure-max-hold` interval. Mutations: dropping the host-wide interval
-##   (`gateTimerWindowStartMillis`) lets the second through at once with a
-##   limit of one; dropping the count (`gateTimerWindowGrants`) lets a third
-##   through with a limit of two; never starting a new interval keeps the
-##   third out after the interval ran out.
+##   only while fewer than `pressure-hold-grants` passed in the last
+##   `pressure-max-hold`, a SLIDING window. Mutations: never counting the
+##   window (`gateTimerGrantsWithin` always 0) lets the second through at
+##   once with a limit of one and a third with a limit of two; never letting
+##   a grant age out of it keeps the third out for good; a FIXED interval
+##   from its first grant lets the fourth through 10 ms after the third,
+##   within one hold of the second.
 ## * A WAIT COUNTS ONLY FROM THE CURRENT CLOSURE. Mutation: dropping
 ##   `since < closedAtMillis` from `gateTimerDue` lets a request held before
 ##   an opening through as soon as the gate closes again. (The CPU gate's
@@ -119,7 +120,7 @@ suite "the CPU pressure gate's timer":
     check not daemon.due(6'u64, 5_999'i64)
     check daemon.due(6'u64, 6_000'i64)
 
-  test "several requests per interval, then a new interval":
+  test "several requests per interval, in a sliding window":
     let root = getTempDir() / ("rq-gate-grants-" & $getCurrentProcessId())
     removeDir(root)
     createDir(root)
@@ -136,15 +137,18 @@ suite "the CPU pressure gate's timer":
     daemon.noteGateTimerGrant(1'u64, 1_200'i64)
     check daemon.due(2'u64, 1_250'i64)
     daemon.noteGateTimerGrant(2'u64, 1_250'i64)
-    check daemon.gateTimerWindowGrants == 2'u32
+    check daemon.gateTimerGrantsWithin(1_250'i64) == 2'u32
     check not daemon.due(3'u64, 1_300'i64)
     check not daemon.due(3'u64, 2_199'i64)
-    # The interval that began with the first ran out: a new one.
+    # The first grant has left the window: one slot is free again.
     check daemon.due(3'u64, 2_200'i64)
     daemon.noteGateTimerGrant(3'u64, 2_200'i64)
-    check daemon.gateTimerWindowStartMillis == 2_200'i64
-    check daemon.gateTimerWindowGrants == 1'u32
-    check daemon.due(4'u64, 2_210'i64)
+    check daemon.gateTimerGrantsWithin(2_200'i64) == 2'u32
+    check daemon.gateTimerGrantTimes == @[1_250'i64, 2_200'i64]
+    # The second (1 250) is still within a hold: no third yet, as a fixed
+    # interval begun at 2 200 would allow.
+    check not daemon.due(4'u64, 2_210'i64)
+    check daemon.due(4'u64, 2_250'i64)
     check daemon.gateTimerGrants == 3'u64
 
   test "the default grants per interval follow the CPU budget":
@@ -269,7 +273,7 @@ when defined(linux):
       check daemon.gateHeldInLastPass == 0'u64
       check daemon.memorySamples == samplesBefore + 1'u64
       check daemon.gateTimerGrants == 0'u64
-      check daemon.gateTimerWindowStartMillis == 0'i64
+      check daemon.gateTimerGrantTimes.len == 0
       check not daemon.leases[heavy].grantedOnGateTimer
 
       # Memory frees up: it is granted on its timer, and says so.
