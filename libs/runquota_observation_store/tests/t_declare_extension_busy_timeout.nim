@@ -17,24 +17,44 @@
 ## outlast the busy timeout, then commits. No mock: real SQLite, real file,
 ## real lock. The test checks the holder really held the lock beyond the
 ## timeout (the declaration took at least the busy timeout to fail), so it
-## cannot pass vacuously on a fast machine; the holder's row count is sized
-## in ``holdRows`` with a wide margin, and a machine fast enough to finish it
-## early fails the vacuity check rather than passing it.
+## cannot pass vacuously on a fast machine.
+##
+## THE HOLD IS SIZED BY TIME, MEASURED ON THIS MACHINE. The holder's row
+## count used to be a constant (30 M rows, about 14 s on the machine it was
+## sized on), and on faster CPUs -- GitHub's arm64 and macOS runners, the
+## Windows runner -- the holder finished inside the 5 s busy timeout, so the
+## declaration got the lock and the vacuity check failed. The count is now
+## calibrated before the hold: the same recursive count is timed over
+## ``CalibrationRows`` rows, and the holder counts enough rows for
+## ``HoldMultiple`` busy timeouts at that rate. Every check is unchanged; a
+## machine whose speed changes mid-test still fails the vacuity check rather
+## than passing it.
 
 import std/[atomics, os, strutils, tempfiles, times, unittest]
 
 import runquota_observation_store
 
 const
-  holdRows = 30_000_000
-    ## Rows the holder's CTE counts: about 14 s of work on the home-pc
-    ## (~2.2 M rows/s in a debug build), well past the 5 s timeout.
+  BusyTimeoutSeconds = 5.0
+    ## SQLite's busy timeout on the store's connections
+    ## (`runquota_core/sqlite_inproc`, `busyTimeoutMillis`).
+  HoldMultiple = 3.0
+    ## How many busy timeouts the holder's work lasts at the measured rate:
+    ## the margin for a rate that varies with load during the hold.
+  CalibrationRows = 2_000_000
+    ## Rows counted to measure the rate: about 1 s on the machine the old
+    ## constant was sized on (~2.2 M rows/s in a debug build).
+  MinimumHoldRows = 30_000_000
+    ## Never fewer than the old constant: calibration only ever lengthens
+    ## the hold on a machine faster than the one it was sized on.
   declaredExtension = "busytimeout_new"
   declaredOwner = "runquota-busy-timeout"
 
 var
   holderLocked: Atomic[bool]
   holderDone: Atomic[bool]
+  holdRows: int
+    ## Set by `calibratedHoldRows` before the holder starts; read by it.
 
 proc extensionDdl(extensionId: string): string =
   "create table " & extensionTableName(extensionId) & " (\n" &
@@ -45,12 +65,30 @@ proc extensionDdl(extensionId: string): string =
   "  foreign key (host_id, execution_id)\n" &
   "    references executions(host_id, execution_id)\n);"
 
+proc countSql(rows: int): string =
+  "with recursive c(x) as (select 1 union all select x + 1 from c " &
+    "where x < " & $rows & ") select count(*) from c;\n"
+
+proc calibratedHoldRows(path: string): int =
+  ## Rows the holder counts to hold the write lock for `HoldMultiple` busy
+  ## timeouts on THIS machine: the same statement is timed over
+  ## `CalibrationRows` rows first, on the same file, outside any
+  ## transaction.
+  let began = epochTime()
+  let outcome = runSqlite(path, countSql(CalibrationRows))
+  let took = max(epochTime() - began, 0.001)
+  doAssert outcome.ok, "calibration count failed: " & outcome.error
+  let perSecond = float(CalibrationRows) / took
+  result = max(MinimumHoldRows,
+    int(perSecond * BusyTimeoutSeconds * HoldMultiple))
+  echo "calibration: ", CalibrationRows, " rows in ",
+    formatFloat(took, ffDecimal, 3), " s (", int(perSecond),
+    " rows/s); the holder counts ", result, " rows"
+
 proc hold(path: string) {.thread.} =
   {.cast(gcsafe).}:
     holderLocked.store(true)
-    discard runSqlite(path, "begin immediate;\n" &
-      "with recursive c(x) as (select 1 union all select x + 1 from c " &
-      "where x < " & $holdRows & ") select count(*) from c;\n" &
+    discard runSqlite(path, "begin immediate;\n" & countSql(holdRows) &
       "commit;\n")
     holderDone.store(true)
 
@@ -63,6 +101,7 @@ suite "declare_extension_busy_timeout":
     let path = dir / "observations.sqlite3"
     let store = openObservationStore(path)
     doAssert store.captureEnabled, store.report
+    holdRows = calibratedHoldRows(path)
     holderLocked.store(false)
     holderDone.store(false)
     var holder: Thread[string]

@@ -21,6 +21,10 @@
 ##   the hook's own environment instead of the requester's puts every lease
 ##   in `nix-daemon-env`; a holder that ignores its build's end (the locks
 ##   going free) keeps the first leases, and the later builds never start.
+##   The leases are read from the builds' own records: each builder writes
+##   the daemon's lease and session listings into the ledger while it runs
+##   under its lease, and the case checks every lease in every record (its
+##   own and any other) once the builds end.
 ## * `released_when_the_client_is_killed` -- a build's lease is given back
 ##   once its client is killed (the daemon then kills the build, drops its
 ##   locks and its worker exits). A holder that never gives its lease back
@@ -94,6 +98,16 @@ step() {
     echo "$n" > "$1/count"
     echo "$3 $n $4" >> "$1/log"' step "$ledger" "$1" "$2" "$name"
 }
+# THE BUILD'S OWN RECORD OF ITS LEASE, when the case asks for one
+# (`rqcli`): while this builder runs, the hook's holder holds the build's
+# lease, so the daemon's lease and session listings taken HERE contain it.
+# They are kept per derivation in the ledger and read after the builds.
+if [ -n "$rqcli" ]; then
+  RUNQUOTA_ENDPOINT_SCOPE=private RUNQUOTA_SOCKET="$rqsocket" \
+    "$rqcli" leases --json > "$ledger/leases-$name.json" 2>&1
+  RUNQUOTA_ENDPOINT_SCOPE=private RUNQUOTA_SOCKET="$rqsocket" \
+    "$rqcli" sessions --json > "$ledger/sessions-$name.json" 2>&1
+fi
 i=0
 while [ "$i" -lt "$NIX_BUILD_CORES" ]; do
   ( step 1 start; sleep "$seconds"; step -1 end ) &
@@ -103,13 +117,13 @@ wait
 echo "$NIX_BUILD_CORES" > "$out"
 """
     WorkExpression = """
-{ tag, count, ledger, flock, script, toolPath, seconds }:
+{ tag, count, ledger, flock, script, toolPath, seconds, rqcli ? "", rqsocket ? "" }:
 builtins.genList (i: builtins.derivation {
   name = "w-${tag}-${toString i}";
   system = builtins.currentSystem;
   builder = "/bin/sh";
   args = [ script ];
-  inherit ledger flock seconds toolPath;
+  inherit ledger flock seconds toolPath rqcli rqsocket;
 }) (builtins.fromJSON count)
 """
 
@@ -125,6 +139,9 @@ builtins.genList (i: builtins.derivation {
       storeUri: string
       clientEnv: StringTableRef
       clients: seq[Process]   ## Every nix-build this case started.
+      recordLeases: bool
+        ## Each build writes the daemon's lease and session listings, taken
+        ## while it holds its lease, into the ledger (`recordedLeases`).
 
   proc tool(name: string): string =
     # Not resolved through symlinks: `nix-daemon` and `nix-build` are links
@@ -239,36 +256,65 @@ builtins.genList (i: builtins.derivation {
     label: string
     cpuMilli: int
 
-  proc sampleLeases(fixture: NixFixture; seen: var seq[SeenLease]) =
-    ## Every live lease, with the session group of the session that holds
-    ## it (`leases --json` names the session, `sessions --json` its group).
-    ## A build holds its lease for at least its 1.5 s, so a 250 ms sample
-    ## sees every one.
-    var groups: seq[(int, string)] = @[]
-    let (code, text) = cli(fixture.rqEnv, ["sessions", "--json"])
-    prerequisite code == 0, "runquota sessions failed: " & text
-    for session in parseJson(text)["sessions"]:
-      groups.add((session["id"].getInt(), session["session_group"].getStr()))
-    for lease in fixture.leasesJson()["leases"]:
-      if lease["state"].getStr() notin ["granted", "starting", "running"]:
+  proc recordedLeases(root: string):
+      tuple[leases: seq[SeenLease], withoutOwnLease: seq[string]] =
+    ## EVERY lease in every build's record, once each: each build wrote the
+    ## daemon's whole lease and session listings while it held its own lease
+    ## (`rqcli` in the worker script), and every live lease in any of them is
+    ## returned -- the build's own and any other, a stray one included, so
+    ## the case's "none anywhere else" check sees all of them. Deduplicated
+    ## by lease id across the records. A lease's group is the session group
+    ## of the session holding it; the two listings are separate queries, so
+    ## a record may miss the session of ANOTHER build's lease that ended in
+    ## between, and the group recorded by any record that knows it is kept
+    ## (each build's own lease is live through both of its queries, so its
+    ## own record always knows its group).
+    ##
+    ## `withoutOwnLease` names every build whose record does not hold that
+    ## build's own lease (or is unreadable): the case requires it empty.
+    ##
+    ## DURABLE, unlike a listing polled while the builds run: a 250 ms poll
+    ## of live leases missed six of eight on GitHub's hosted runner, where
+    ## each `runquota` call waited for a free connection worker.
+    for kind, path in walkDir(root / "ledger"):
+      let file = extractFilename(path)
+      if kind != pcFile or not file.startsWith("leases-") or
+          not file.endsWith(".json"):
         continue
-      let id = lease["id"].getInt()
-      var known = false
-      for entry in seen:
-        if entry.id == id: known = true
-      if known: continue
-      var group = "?"
-      for (sessionId, name) in groups:
-        if sessionId == lease["session_id"].getInt(): group = name
-      if group == "?":
-        # Its session registered after `sessions --json` answered (the two
-        # queries are not one snapshot; seen on darwin, where a CLI call is
-        # slower). The lease lives at least 1.5 s, so a later sample
-        # records it with its group.
+      let name = file["leases-".len ..< file.len - ".json".len]
+      var groups: seq[(int, string)] = @[]
+      var leases: JsonNode
+      try:
+        for session in parseFile(root / "ledger" / ("sessions-" & name &
+            ".json"))["sessions"]:
+          groups.add((session["id"].getInt(),
+            session["session_group"].getStr()))
+        leases = parseFile(path)["leases"]
+      except CatchableError as error:
+        checkpoint "build " & name & " left no readable lease record: " &
+          error.msg
+        result.withoutOwnLease.add(name)
         continue
-      seen.add(SeenLease(id: id, group: group,
-        label: lease["label"].getStr(),
-        cpuMilli: lease["resources"]["cpu_milli"].getInt()))
+      var ownSeen = false
+      for lease in leases:
+        if lease["state"].getStr() notin ["granted", "starting", "running"]:
+          continue
+        let id = lease["id"].getInt()
+        let label = lease["label"].getStr()
+        if label.endsWith("-" & name & ".drv"): ownSeen = true
+        var group = "?"
+        for (sessionId, groupName) in groups:
+          if sessionId == lease["session_id"].getInt(): group = groupName
+        var known = -1
+        for at, entry in result.leases:
+          if entry.id == id: known = at
+        if known < 0:
+          result.leases.add(SeenLease(id: id, group: group, label: label,
+            cpuMilli: lease["resources"]["cpu_milli"].getInt()))
+        elif result.leases[known].group == "?":
+          result.leases[known].group = group
+      if not ownSeen:
+        result.withoutOwnLease.add(name)
 
   proc startBuild(fixture: var NixFixture; tag, group: string; count: int;
                   seconds: string): Process =
@@ -282,7 +328,9 @@ builtins.genList (i: builtins.derivation {
         "--argstr", "flock", tool("flock"),
         "--argstr", "script", fixture.root / "worker.sh",
         "--argstr", "toolPath", toolDir(),
-        "--argstr", "seconds", seconds, "--no-out-link",
+        "--argstr", "seconds", seconds,
+        "--argstr", "rqcli", (if fixture.recordLeases: cliPath() else: ""),
+        "--argstr", "rqsocket", fixture.rqSocket, "--no-out-link",
         # Talkative: the hook says whose leases they are and how it knows.
         "-v"],
       options = {poStdErrToStdOut})
@@ -347,18 +395,15 @@ builtins.genList (i: builtins.derivation {
         fixture.stopNix()
         removeScratch(root)
       fixture.startNix(root, "")
+      fixture.recordLeases = true
       let a = fixture.startBuild("a", "nixs-a", Derivations, "1.5")
       let b = fixture.startBuild("b", "nixs-b", Derivations, "1.5")
-      # While they run, every lease the daemon holds is a build's: as wide as
-      # its cores, labelled with its derivation, and in its requester's group.
       # Bounds: the eight builds take about 4 rounds of 1.5 s plus up to a
       # poll interval (1 s) each to be admitted, ~10 s on a quiet host; 60 s
       # leaves room for a loaded one while a hook that never gives a lease
       # back (the later builds then wait forever) fails here, not at the
       # runner's timeout.
-      var seen: seq[SeenLease] = @[]
       for _ in 0 ..< 240:
-        fixture.sampleLeases(seen)
         if not a.running and not b.running: break
         sleep(250)
       let ra = a.finish(30)
@@ -377,7 +422,16 @@ builtins.genList (i: builtins.derivation {
       check ledger.peak == BudgetCpus
       echo "with the hook: peak ", ledger.peak, " compile processes"
       # Each derivation build was one lease in its requester's group: four
-      # distinct derivations in each, none anywhere else.
+      # distinct derivations in each, none anywhere else -- as wide as its
+      # cores and labelled with its derivation. Read from the builds' own
+      # records (`recordedLeases`): every lease any build saw while it ran,
+      # so a lease that is not a build's fails the case below.
+      let (seen, withoutOwnLease) = recordedLeases(root)
+      # Every build recorded the lease it ran under.
+      if withoutOwnLease.len > 0:
+        checkpoint "builds whose record lacks their own lease: " &
+          $withoutOwnLease
+      check withoutOwnLease.len == 0
       var drvsA, drvsB: seq[string] = @[]
       for lease in seen:
         check lease.cpuMilli == Cores * 1000
