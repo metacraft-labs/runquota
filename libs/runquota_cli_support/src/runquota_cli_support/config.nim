@@ -146,6 +146,10 @@ proc showFile(path: string): int =
     if host.pressureMaxHoldMillis.isSome:
       $host.pressureMaxHoldMillis.get & "ms"
     else: "unset -> default " & $DefaultPressureMaxHoldMillis & "ms")
+  echo "  admission.pressure-hold-grants = " & (
+    if host.pressureHoldGrantsLimit.isSome: $host.pressureHoldGrantsLimit.get
+    else: "unset -> default one per " & $PressureHoldGrantsPerSlots &
+      " CPU slots of the budget, at least " & $MinPressureHoldGrants)
   echo "  memory.floor_bytes = " & (
     if host.memoryFloorBytes.isSome:
       describeValue(host.memoryFloorBytes.get, true)

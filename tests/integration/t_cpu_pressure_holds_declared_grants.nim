@@ -18,12 +18,13 @@
 ## 3. NO STARVATION, ONE AT A TIME: each held request records when the gate
 ##    first held it; the first in order that has waited `pressure-max-hold`
 ##    (2 s here) is granted, not before, at its minimum width, and at most
-##    one per interval, so the second (which has also waited 2 s by then) is
+##    `pressure-hold-grants` per interval (1 here; the default would let
+##    two in on this budget), so the second (which has also waited 2 s by then) is
 ##    granted about one hold later, in that order; the lease row says each
 ##    was granted on the timer. A `RequestLease` arriving meanwhile cannot
 ##    wait: it is refused with the gate's reason. Mutations: never granting
 ##    on the timer (`gateTimerDue` always false) leaves both queued;
-##    dropping the once-per-interval bound (`lastGateTimerGrantMillis`)
+##    dropping the per-interval bound (`gateTimerWindowStartMillis`)
 ##    grants the second at once; not holding a request that cannot wait
 ##    grants the `RequestLease`; not marking the lease
 ##    (`noteGateTimerGrant`) fails `gate_timer_grant`.
@@ -74,7 +75,8 @@ when defined(posix):
   writeFile(root / "host.toml", "schema = \"runquota.host-config.v1\"\n" &
     "[admission]\n" &
     "pressure-floor = \"2000\"\n" &
-    "pressure-max-hold = \"" & $MaxHoldMillis & "ms\"\n")
+    "pressure-max-hold = \"" & $MaxHoldMillis & "ms\"\n" &
+    "pressure-hold-grants = \"1\"\n")
   writePressure(0.0)
   daemon = launchOwned(root, socket, privateEnv(socket),
     daemonArgs(root, socket,

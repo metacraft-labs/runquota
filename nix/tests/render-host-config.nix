@@ -69,6 +69,8 @@ let
       pressureFloorZero = refused { admission.pressureFloor = 0; };
       pressureFloorAbove32Bits = refused { admission.pressureFloor = 4294967296; };
       pressureMaxHoldZero = refused { admission.pressureMaxHold = "0ms"; };
+      pressureHoldGrantsZero = refused { admission.pressureHoldGrants = 0; };
+      pressureHoldGrantsAboveBound = refused { admission.pressureHoldGrants = 1001; };
       benchmarkUserWithQuote = refused { benchmark.allowedUsers = [ "a\"b" ]; };
       benchmarkUserWithComma = refused { benchmark.allowedUsers = [ "a,b" ]; };
       benchmarkHoldZero = refused { benchmark.maxHold = "0m"; };
@@ -104,7 +106,7 @@ let
         reservations.${lib.concatStrings (lib.genList (_: "a") 65)} = { };
       });
       pressureLowAboveDefaultHigh = hostConfig.problems { } (evaluated {
-        admission.pressureLow = "11";
+        admission.pressureLow = "23";
       });
       pressureHighBelowDefaultLow = hostConfig.problems { } (evaluated {
         admission.pressureHigh = "4";

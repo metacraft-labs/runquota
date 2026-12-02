@@ -149,6 +149,7 @@ proc defaultDaemonConfig*(endpoint = defaultEndpoint();
     admissionHorizonMillis: DefaultAdmissionHorizonMillis,
     pressureHighPct: DefaultPressureHighPct,
     pressureMaxHoldMillis: DefaultPressureMaxHoldMillis,
+    pressureHoldGrantsLimit: 0'u32,
     pressureLowPct: DefaultPressureLowPct,
     cpuPressureFile: DefaultCpuPressureFile,
     hostBusyFile: ""
@@ -241,6 +242,7 @@ proc applyPredictiveKeys(config: var DaemonConfig; host: HostConfig) =
   config.pressureFloorMilli = host.pressureFloorMilli.get(0'u32)
   config.pressureMaxHoldMillis =
     host.pressureMaxHoldMillis.get(DefaultPressureMaxHoldMillis)
+  config.pressureHoldGrantsLimit = host.pressureHoldGrantsLimit.get(0'u32)
   config.pressureLowPct = host.pressureLowPct.get(DefaultPressureLowPct)
   # `[memory]`, the memory-heavy grant rule's floor and levels: file-only
   # keys like the ones above, recomputed on every reload.
@@ -2171,8 +2173,8 @@ proc waitingDiagnostic(daemon: var RunQuotaDaemon;
       "admission.pressure-high and opens below admission.pressure-low; " &
       "last reading " & $daemon.cpuPressure.lastSample.someAvg10Pct &
       "%) and RunQuota's leases hold at least admission.pressure-floor; " &
-      "a request held for admission.pressure-max-hold is let through, one " &
-      "per interval")
+      "a request held for admission.pressure-max-hold is let through, " &
+      "admission.pressure-hold-grants of them per interval")
   if daemon.memoryPass.active and lease.id.value notin daemon.memoryPass.reached and
       lease.queueDiagnostic.message in ["waiting on host memory",
         "waiting on host memory pressure"]:
@@ -2559,6 +2561,16 @@ proc effectivePressureFloorMilli(daemon: RunQuotaDaemon): uint64 =
   else:
     max(uint64(SlotMilli), uint64(daemon.config.cpuSlots.value) div 4'u64)
 
+proc effectivePressureHoldGrants(daemon: RunQuotaDaemon): uint32 =
+  ## `admission.pressure-hold-grants`, or its default: one per
+  ## `PressureHoldGrantsPerSlots` CPU slots of the budget, at least
+  ## `MinPressureHoldGrants`.
+  if daemon.config.pressureHoldGrantsLimit > 0'u32:
+    daemon.config.pressureHoldGrantsLimit
+  else:
+    max(MinPressureHoldGrants, uint32(uint64(daemon.config.cpuSlots.value) div
+      (uint64(SlotMilli) * uint64(PressureHoldGrantsPerSlots))))
+
 proc oldestGateHeldMillis(daemon: RunQuotaDaemon; now: int64): int64 =
   ## How long the longest-held queued request has waited on the gate; -1
   ## when none is held.
@@ -2594,6 +2606,7 @@ proc admissionPredictionJson(daemon: RunQuotaDaemon): string =
     # go on, the bound on a held request's wait, and what the gate held.
     ",\"pressure_floor_milli\":" & $daemon.effectivePressureFloorMilli() &
     ",\"pressure_max_hold_millis\":" & $daemon.config.pressureMaxHoldMillis &
+    ",\"pressure_hold_grants\":" & $daemon.effectivePressureHoldGrants() &
     ",\"gate_held\":" & $daemon.gateHeldInLastPass &
     ",\"gate_held_leases\":" & (
       var ids = "["
@@ -5716,12 +5729,13 @@ proc gateTimerDue(daemon: var RunQuotaDaemon; id: uint64; now: int64;
   ## NO STARVATION: whether a request the gate holds has waited long enough
   ## to go past it. Each held request records when the gate first held it
   ## (`gateHeldSinceMillis`, per request, so reordering by fairness does
-  ## not restart a wait). One whose time has run out may pass if no other
-  ## did in the last `pressure-max-hold` host-wide; the first such request
-  ## in admission order that the rest of the pass grants takes the slot
-  ## (`noteGateTimerGrant`), so under pressure that never lifts one lease
-  ## per interval still reaches every waiter in order. This only asks:
-  ## a request then refused for host memory has used nothing.
+  ## not restart a wait). One whose time has run out may pass while fewer
+  ## than `pressure-hold-grants` did in the current `pressure-max-hold`
+  ## interval host-wide; the first such requests in admission order that
+  ## the rest of the pass grants take the slots (`noteGateTimerGrant`), so
+  ## under pressure that never lifts that many leases per interval still
+  ## reach every waiter in order. This only asks: a request then refused
+  ## for host memory has used nothing.
   ##
   ## A request that cannot wait (`RequestLease`) is stamped here and
   ## refused in the same pass, so it never runs long enough to be timed,
@@ -5745,8 +5759,9 @@ proc gateTimerDue(daemon: var RunQuotaDaemon; id: uint64; now: int64;
     daemon.leases[id].gateHeldSinceMillis = max(now, 1'i64)
     return false
   let hold = daemon.config.pressureMaxHoldMillis
-  now - since >= hold and (daemon.lastGateTimerGrantMillis == 0'i64 or
-    now - daemon.lastGateTimerGrantMillis >= hold)
+  now - since >= hold and (daemon.gateTimerWindowStartMillis == 0'i64 or
+    now - daemon.gateTimerWindowStartMillis >= hold or
+    daemon.gateTimerWindowGrants < daemon.effectivePressureHoldGrants())
 
 proc noteGateHeld(daemon: var RunQuotaDaemon; id: uint64) =
   ## The gate held this request in this pass: counted, and named in its
@@ -5755,9 +5770,15 @@ proc noteGateHeld(daemon: var RunQuotaDaemon; id: uint64) =
   daemon.gateHeldIds.incl(id)
 
 proc noteGateTimerGrant(daemon: var RunQuotaDaemon; id: uint64; now: int64) =
-  ## A request goes past the closed gate on its timer: the interval starts
-  ## again, and the lease says how it was granted.
-  daemon.lastGateTimerGrantMillis = now
+  ## A request goes past the closed gate on its timer: it takes a slot of
+  ## the current interval (the first after an interval ran out starts a new
+  ## one), and the lease says how it was granted.
+  if daemon.gateTimerWindowStartMillis == 0'i64 or
+      now - daemon.gateTimerWindowStartMillis >=
+        daemon.config.pressureMaxHoldMillis:
+    daemon.gateTimerWindowStartMillis = max(now, 1'i64)
+    daemon.gateTimerWindowGrants = 0'u32
+  inc daemon.gateTimerWindowGrants
   inc daemon.gateTimerGrants
   daemon.leases[id].grantedOnGateTimer = true
 

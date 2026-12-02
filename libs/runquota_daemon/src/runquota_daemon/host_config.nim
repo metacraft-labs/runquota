@@ -275,7 +275,13 @@ type
     pressureMaxHoldMillis*: Option[int64]
       ## `[admission] pressure-max-hold`, a positive duration: how long the
       ## first request the gate holds may wait before it is granted at its
-      ## minimum width anyway. Absent: 60 s.
+      ## minimum width anyway. Absent: `DefaultPressureMaxHoldMillis`.
+    pressureHoldGrantsLimit*: Option[uint32]
+      ## `[admission] pressure-hold-grants`, a whole number from 1: how many
+      ## requests whose hold has run out may go past the closed gate in one
+      ## `pressure-max-hold` interval, host-wide. Absent: one per
+      ## `PressureHoldGrantsPerSlots` CPU slots of the budget, at least
+      ## `MinPressureHoldGrants`.
     memoryFloorBytes*: Option[uint64]
       ## `[memory] floor_bytes`: what must stay available after a
       ## memory-heavy grant; 0 is allowed (the request alone must fit).
@@ -727,6 +733,18 @@ proc parseHostConfig*(text, path: string;
           fail(path, lineNo, "pressure-max-hold must be a positive duration " &
             "such as \"60s\" or \"1500ms\", got " & value)
         result.pressureMaxHoldMillis = some(millis)
+      of "pressure-hold-grants":
+        let raw = parseQuoted(value, path, lineNo)
+        var grants = 0'u64
+        try:
+          grants = parseBiggestUInt(raw)
+        except ValueError:
+          fail(path, lineNo, "pressure-hold-grants must be a whole number " &
+            "of requests such as \"4\", got " & value)
+        if grants == 0'u64 or grants > uint64(MaxPressureHoldGrants):
+          fail(path, lineNo, "pressure-hold-grants must be from 1 to " &
+            $MaxPressureHoldGrants & ", got " & value)
+        result.pressureHoldGrantsLimit = some(uint32(grants))
       of "oversubscription":
         var permille = 0'u32
         if not parseOversubscriptionPermille(parseQuoted(value, path, lineNo),
@@ -739,7 +757,7 @@ proc parseHostConfig*(text, path: string;
         fail(path, lineNo, "unknown key `" & key & "` in [admission]; " &
           "expected order, max-wait, share-between-users, predictive, " &
           "horizon, pressure-high, pressure-low, pressure-floor, " &
-          "pressure-max-hold or oversubscription")
+          "pressure-max-hold, pressure-hold-grants or oversubscription")
     of "memory":
       # The memory-heavy admission rules (reprobuild-pm
       # `spec/RunQuota-Host-Configuration.md`, the 2026-11-28 `[memory]`
@@ -1082,7 +1100,8 @@ proc parseHostConfigKey*(key: string): HostConfigKey =
       "admission.order, admission.max-wait, admission.share-between-users, " &
       "admission.predictive, admission.horizon, admission.pressure-high, " &
       "admission.pressure-low, admission.pressure-floor, " &
-      "admission.pressure-max-hold, admission.oversubscription, " &
+      "admission.pressure-max-hold, admission.pressure-hold-grants, " &
+      "admission.oversubscription, " &
       "reservation.CLASS.cpu-milli, reservation.CLASS.memory-bytes, " &
       "reservation.CLASS.lend, enforcement.cgroups, enforcement.job-priority, " &
       "enforcement.qos, enforcement.memoryCap, enforcement.memoryCapFactor, " &
@@ -1101,11 +1120,12 @@ proc parseHostConfigKey*(key: string): HostConfigKey =
   of "admission":
     if result.name notin ["order", "max-wait", "share-between-users",
         "predictive", "horizon", "pressure-high", "pressure-low",
-        "pressure-floor", "pressure-max-hold", "oversubscription"]:
+        "pressure-floor", "pressure-max-hold", "pressure-hold-grants",
+        "oversubscription"]:
       raise newException(HostConfigError, "unknown key `" & key &
         "`; [admission] has order, max-wait, share-between-users, " &
         "predictive, horizon, pressure-high, pressure-low, pressure-floor, " &
-        "pressure-max-hold and oversubscription")
+        "pressure-max-hold, pressure-hold-grants and oversubscription")
   of "enforcement":
     if result.name notin ["cgroups", "job-priority", "qos", "memoryCap",
         "memoryCapFactor"]:
