@@ -73,9 +73,9 @@
 ## second drainer arriving found nothing and returned. ``writerQueued`` and
 ## ``writerSettled`` close it -- see ``flushObservationWriter``.
 
-import std/[locks, os, strutils]
+import std/[locks, options, os, strutils]
 
-import ./store, ./types
+import ./aggregate_fold, ./sqlite_cli, ./store, ./types
 import runquota_core/process_owned
 
 var
@@ -118,6 +118,13 @@ var
   writerRunEndsLost = 0'i64
     ## End records committed, and given up on (the store refused them
     ## ``MaxRunEndAttempts`` times, or the writer was stopping).
+  writerExecutionFolds: OwnedStrings
+    ## One ``aggregate_fold`` record per queued execution row that the
+    ## published aggregate counts (a stats key and a hardware profile).
+    ## Not index-aligned with ``writerExecutions``: a batch commits or
+    ## rolls back whole, so only "these records belong to this batch"
+    ## matters, and the records are taken out with the statements under
+    ## the same lock.
   writerDropped = 0'i64
   writerOwnersWritten = 0'i64
   writerOwnersLost = 0'i64
@@ -274,7 +281,7 @@ proc takeTallyLocked(runId: string): int64 =
       return
 
 proc drainOnceSerialized() {.gcsafe.}
-proc writeBatch(path: string; statements, tags: seq[string];
+proc writeBatch(path: string; statements, tags, folds: seq[string];
                 ownerStatements: int) {.gcsafe.}
 proc writeRunEnds(path: string; ends: seq[string]) {.gcsafe.}
 
@@ -309,6 +316,7 @@ proc drainOnceSerialized() {.gcsafe.} =
     var statements: seq[string] = @[]
     var tags: seq[string] = @[]
     var ends: seq[string] = @[]
+    var folds: seq[string] = @[]
     var ownerStatements = 0
     var path = ""
     acquire(writerLock)
@@ -338,6 +346,7 @@ proc drainOnceSerialized() {.gcsafe.} =
       # an earlier one -- and an earlier one has settled, because passes
       # are serialized (``drainLock``).
       ends = writerRunEnds.takeAll()
+      folds = writerExecutionFolds.takeAll()
     finally:
       release(writerLock)
     if statements.len == 0 and ends.len == 0:
@@ -359,11 +368,11 @@ proc drainOnceSerialized() {.gcsafe.} =
         release(writerLock)
       return
     if statements.len > 0:
-      writeBatch(path, statements, tags, ownerStatements)
+      writeBatch(path, statements, tags, folds, ownerStatements)
     if ends.len > 0:
       writeRunEnds(path, ends)
 
-proc writeBatch(path: string; statements, tags: seq[string];
+proc writeBatch(path: string; statements, tags, folds: seq[string];
                 ownerStatements: int) {.gcsafe.} =
   ## One pass's rows, as one transaction, and their outcome recorded.
   {.cast(gcsafe).}:
@@ -377,7 +386,24 @@ proc writeBatch(path: string; statements, tags: seq[string];
     # with the reason in ``error``. If
     # that ever stops being true, ``writerSettled`` and its broadcast have
     # to move into a ``finally`` before the raise is allowed.
-    let outcome = appendStatementsAt(path, statements)
+    # COMMIT, THEN FOLD, UNDER ONE LOCK. The published aggregate's fold
+    # (``aggregate_fold``) must count each committed row once: a seed that
+    # ran between this commit and the fold updates below would read these
+    # rows and then see them counted again. ``foldedAggregate`` takes the
+    # same lock around its seed.
+    acquireFoldLock()
+    var outcome: SqliteOutcome
+    try:
+      outcome = appendStatementsAt(path, statements)
+      if outcome.ok and folds.len > 0:
+        var records = newSeqOfCap[FoldRecord](folds.len)
+        for bytes in folds:
+          var record: FoldRecord
+          if decodeFoldRecord(bytes, record):
+            records.add(record)
+        noteCommittedLocked(path, records)
+    finally:
+      releaseFoldLock()
     acquire(writerLock)
     try:
       if outcome.ok:
@@ -486,6 +512,7 @@ proc startObservationWriter*(path: string; capacity = 1024) =
     writerRunLosses.clear()
     writerRunEndsWritten = 0
     writerRunEndsLost = 0
+    writerExecutionFolds.clear()
     writerStop = false
     writerDropped = 0
     writerOwnersWritten = 0
@@ -564,6 +591,14 @@ proc enqueueRunRow*(row: RunRow): bool {.discardable.} =
 proc enqueueExecutionRow*(row: ExecutionRow): bool {.discardable.} =
   # Composed outside the lock; see `enqueueRunRow`.
   let statement = executionInsertStatement(row)
+  # THE PUBLISHED AGGREGATE'S SIDE RECORD, for a row it counts: one with a
+  # stats key and a hardware profile (the publisher reads one profile, and
+  # `estimateFor` ignores a row with none).
+  let fold =
+    if row.commandStatsId.len > 0 and row.hostProfileId.isSome:
+      encodeFoldRecord(FoldRecord(statsKey: row.commandStatsId,
+        profileId: row.hostProfileId.get, peakRssBytes: row.peakRssBytes))
+    else: ""
   acquire(writerLock)
   try:
     if not writerActive or
@@ -574,6 +609,14 @@ proc enqueueExecutionRow*(row: ExecutionRow): bool {.discardable.} =
       return false
     if not addTagged(writerExecutions, writerExecutionTags, statement,
         row.runId):
+      writerDropped += 1
+      return false
+    if fold.len > 0 and not writerExecutionFolds.add(fold):
+      # A row the fold would miss would make the published count wrong
+      # for as long as the fold lives, so the row goes too, counted as
+      # any other refused allocation is.
+      writerExecutions.removeAt(writerExecutions.len - 1)
+      writerExecutionTags.removeAt(writerExecutionTags.len - 1)
       writerDropped += 1
       return false
     writerQueued += 1

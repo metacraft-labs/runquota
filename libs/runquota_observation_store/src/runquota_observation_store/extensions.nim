@@ -39,7 +39,7 @@
 
 import std/[options, strutils, tables]
 
-import ./ids, ./schema, ./sqlite_cli, ./store, ./types
+import ./aggregate_fold, ./ids, ./schema, ./sqlite_cli, ./store, ./types
 
 const
   extensionTablePrefix* = "ext_"
@@ -718,7 +718,18 @@ proc pruneExecutions*(store: ObservationStore; hostId: string;
   sql.add("delete from executions where " & clause & ";\n")
   sql.add("commit;\n")
 
-  if not store.runStatement(sql):
+  let deleted = store.runStatement(sql)
+  # THE PUBLISHED AGGREGATE'S FOLDS MAY HAVE COUNTED THE ROWS THIS REMOVED,
+  # so they are discarded after EVERY attempt, whatever it answered and
+  # whatever ``counts`` said. ``counts`` is read before the delete's own
+  # transaction, so it cannot see rows the observation writer committed in
+  # between; a count bound at its steady state reads 0 doomed rows and
+  # then deletes the ones that commit next. A fold re-read from the store
+  # costs one query per key; a fold that kept a removed row would publish
+  # a count and a peak the socket no longer answers, for the daemon's
+  # lifetime (``aggregate_fold``).
+  discardAggregateFolds()
+  if not deleted:
     result.executionsRemoved = 0
     result.extensionRowsRemoved = 0
     result.carriedRowsRemoved = 0

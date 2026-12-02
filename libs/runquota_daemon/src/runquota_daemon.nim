@@ -3866,7 +3866,13 @@ proc aggregatePublicationJson(): string =
     # publication batch are not. Only a counter can tell those apart from
     # outside, and without one the regression is invisible in every
     # functional assertion the suite makes.
-    "\"synchronous_drains\":" & $observationWriterFlushes() &
+    "\"synchronous_drains\":" & $observationWriterFlushes() & "," &
+    # ONE STORE READ PER KEY, NOT PER PUBLICATION: how often a
+    # key's fold was seeded from the store, how often that read failed, and
+    # how often retention or a merge made every fold be read again.
+    "\"fold_seeds\":" & $aggregateFoldSeeds() & "," &
+    "\"fold_seed_failures\":" & $aggregateFoldSeedFailures() & "," &
+    "\"fold_discards\":" & $aggregateFoldDiscards() &
   "}"
 
 proc retentionJson(intervalMillis: int): string =
@@ -4764,17 +4770,26 @@ proc effectiveResources(daemon: RunQuotaDaemon; sessionId: SessionId;
 proc aggregatePayload(storePath, statsKey: string;
                       profileId: Option[string]): PublishedEstimate =
   ## THE PUBLISHED FIGURE IS THE ONE THE SOCKET ANSWERS WITH, deliberately
-  ## and to the byte: ``estimateForAt`` delegates to ``estimateFor``, the
-  ## same call ``statsAnswer`` makes for ``statsSubjectDistribution``, over
-  ## the same rows, for the same profile. That equality is what makes the
-  ## table a CACHE — a miss costs a round trip and changes no number — and
-  ## it is what ``t_stats_table_cache_control.nim`` measures with the table
-  ## emptied. Publishing some other, better figure here would be the moment
-  ## the table quietly became a second source of truth.
+  ## and to the byte: the ``sampleCount`` and ``peakRssBytesMax`` that
+  ## ``estimateFor`` (the call ``statsAnswer`` makes for
+  ## ``statsSubjectDistribution``) computes over the same rows, for the same
+  ## profile. That equality is what makes the table a CACHE — a miss costs a
+  ## round trip and changes no number — and it is what
+  ## ``t_stats_table_cache_control.nim`` measures with the table emptied.
+  ## Publishing some other, better figure here would be the moment the table
+  ## quietly became a second source of truth.
+  ##
+  ## FROM THE FOLD, NOT FROM A RE-READ OF THE HISTORY. This used
+  ## to call ``estimateFor`` itself, which reads and sorts every row of the
+  ## key, so every publication cost time proportional to the key's history
+  ## and capture's cost grew with each build. The two figures are a count
+  ## and a maximum, so ``aggregate_fold`` keeps them exactly: seeded from
+  ## the store once per key, then updated from each committed row.
+  ## ``t_publication_folds_instead_of_rereading`` pins both the equality
+  ## and the single read.
   ##
   ## PATH-ADDRESSED because the caller is a background thread and the
   ## ``ObservationStore`` ref belongs to whoever holds the daemon lock.
-  let answer = estimateForAt(storePath, statsKey, spanSingleProfile, profileId)
   result = PublishedEstimate(
     statsKey: statsKey,
     knowledge: statsTableUnknown,
@@ -4782,13 +4797,16 @@ proc aggregatePayload(storePath, statsKey: string;
     recentPeakBytes: 0'u64,
     sampleCount: 0'u64,
     updatedUnixMillis: nowUnixMillis())
-  for entry in answer.distributions:
-    if entry.knowledge == statsKnown:
-      result.knowledge = statsTableKnown
-      result.memoryBytes = uint64(max(0'i64, entry.peakRssBytesMax))
-      result.recentPeakBytes = result.memoryBytes
-      result.sampleCount = uint64(max(0'i64, entry.sampleCount))
-      break
+  # No profile: `estimateFor` reads `host_profile_id is null` and also
+  # `is not null`, so it answers nothing, and neither does this.
+  if storePath.len == 0 or profileId.isNone:
+    return
+  let fold = foldedAggregate(storePath, statsKey, profileId.get)
+  if fold.ok and fold.count > 0:
+    result.knowledge = statsTableKnown
+    result.memoryBytes = uint64(max(0'i64, fold.maxPeak))
+    result.recentPeakBytes = result.memoryBytes
+    result.sampleCount = uint64(fold.count)
 
 proc clientInt64(value: uint64): int64 =
   ## A client-sent unsigned figure as a store integer, SATURATING at

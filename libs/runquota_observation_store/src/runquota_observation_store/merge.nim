@@ -79,7 +79,7 @@
 
 import std/[algorithm, options, os, strutils, tables, times]
 
-import ./canonical, ./extensions, ./schema, ./sqlite_cli, ./store
+import ./aggregate_fold, ./canonical, ./extensions, ./schema, ./sqlite_cli, ./store
 
 type
   MergeOutcome* = enum
@@ -503,7 +503,14 @@ proc mergeObservationStore*(destination: ObservationStore;
       result.carriedExtensions.add(extensionId)
   sql.add("commit;\ndetach database src;\n")
 
-  if not destination.runStatement(sql):
+  let merged = destination.runStatement(sql)
+  # Rows that did not come through the observation writer: the published
+  # aggregate's folds may no longer cover the store (``aggregate_fold``),
+  # so they are read again. After the attempt whatever it answered (the
+  # script is `commit; detach`, so a failure can follow a commit), and
+  # before the counts below, which may also fail after the commit.
+  discardAggregateFolds()
+  if not merged:
     result.outcome = moFailed
     result.detail = destination.lastError
     return
