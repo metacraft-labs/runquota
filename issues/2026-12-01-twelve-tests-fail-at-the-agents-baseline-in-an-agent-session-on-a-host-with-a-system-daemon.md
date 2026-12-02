@@ -38,3 +38,23 @@ The first two are reprobuild-pm
 one cause (the fixtures make a private endpoint while the client still applies
 the host's configured daemon owner), and the others were not root-caused in
 this session.
+
+## Also on nixos-ci-bare-002 (2026-12-02)
+
+At runquota `agents` @ `c81d6ce` and at `19073d4` (the I/O branch on it),
+built and run back to back in one dev shell on nixos-ci-bare-002 (load1
+25-38), four tests fail identically at both:
+
+| Test | First failure |
+| --- | --- |
+| `t_cgroup_placement` | line 380: the child's nice is 10 where `LowPriorityNiceIncrement` (5) is expected; line 387 likewise for `ReclaimedNiceIncrement` |
+| `t_predictive_admission` | line 414: `run.second.nice` is 5 where 0 is expected; line 453: 15 where 10 is expected |
+| `t_class_sockets` | the outsider's claim is refused because the endpoint directory `.../run` has mode 0750 where 0700 is required |
+| `t_class_socket_client_refusals` | the refusal does not name the class socket (as above) |
+
+The two nice failures are exactly +5: the runner itself ran at nice 5 there
+(`ps -o ni= -p $$` printed 5), inherited from what started it, and the tests
+compare the child's nice with an absolute value instead of with the nice
+they were started at. `t_ambient_load_attribution` refused its CPU-headroom
+precondition in the suite run (host busy 75-88% against a 70% ceiling) and
+passed at both revisions when run alone.
