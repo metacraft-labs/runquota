@@ -354,6 +354,44 @@ make -s -f "$RQN_DIR/Outer.mk"
       check "inner-ran width=1" in outer.output
       check "inner-rc=0" in outer.output
 
+    test "a nested jobserver under a nearer jobserver runs on its " &
+        "implicit token":
+      # make -> `$(MAKE) -j2` -> runquota jobserver, inside a bridge holding
+      # the whole budget. The sub-make's jobserver is the nearer one: the
+      # nested jobserver must run its command on its implicit token, leave
+      # `MAKEFLAGS` naming that jobserver, and never wait at the full host.
+      var daemon = startNestedDaemon("rqbrq", 8000)
+      defer: daemon.stop()
+      let make = findExe("make")
+      prerequisite make.len > 0, "make is not on PATH (it is in the " &
+        "development shell; run the suite from `nix develop`)"
+      discard daemon.writeScript("show.sh", """
+case "$MAKEFLAGS" in
+  *"fifo:$RUNQUOTA_JOBSERVER_FIFO"*) echo "nested-js-ran names-bridge" ;;
+  *--jobserver-auth=*) echo "nested-js-ran names-nearer" ;;
+  *) echo "nested-js-ran names-none" ;;
+esac
+""")
+      writeFile(daemon.root / "Outer.mk",
+        "all:\n\t@$(MAKE) -s -j2 -f '" & daemon.root / "Inner.mk" & "'\n")
+      writeFile(daemon.root / "Inner.mk",
+        "all:\n\t@timeout -k 2 20 \"$$RQN_CLI\" jobserver --width 1 " &
+        "--stats-key nested-js -- sh '" & daemon.root / "show.sh" & "'" &
+        "; echo \"nested-js-rc=$$?\"\n")
+      let script = daemon.writeScript("nearer-js.sh", """
+echo "bridge-width=$RUNQUOTA_RUN_WIDTH"
+make -s -f "$RQN_DIR/Outer.mk"
+""")
+      let outer = daemon.runOuter(["jobserver", "--width", "1:8",
+        "--stats-key", "bridge", "--", "sh", script], OuterBoundSeconds)
+      checkpoint outer.output
+      prerequisite "bridge-width=8" in outer.output,
+        "the bridge was not granted the whole 8-CPU budget:\n" & outer.output
+      check not outer.timedOut
+      check outer.code == 0
+      check "nested-js-ran names-nearer" in outer.output
+      check "nested-js-rc=0" in outer.output
+
     test "variables naming a missing path or a regular file give width 1 " &
         "and never write to it":
       var daemon = startNestedDaemon("rqbrp", 8000)
