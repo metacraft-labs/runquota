@@ -9,9 +9,12 @@
 ## it closes again.
 ##
 ## * EACH REQUEST KEEPS ITS OWN TIME, and one whose time has run out passes
-##   only if no request passed within the last `pressure-max-hold`.
-##   Mutation: dropping the host-wide interval (`lastGateTimerGrantMillis`)
-##   lets the second through at once.
+##   only while fewer than `pressure-hold-grants` passed in the current
+##   `pressure-max-hold` interval. Mutations: dropping the host-wide interval
+##   (`gateTimerWindowStartMillis`) lets the second through at once with a
+##   limit of one; dropping the count (`gateTimerWindowGrants`) lets a third
+##   through with a limit of two; never starting a new interval keeps the
+##   third out after the interval ran out.
 ## * A WAIT COUNTS ONLY FROM THE CURRENT CLOSURE. Mutation: dropping
 ##   `since < closedAtMillis` from `gateTimerDue` lets a request held before
 ##   an opening through as soon as the gate closes again. (The CPU gate's
@@ -34,7 +37,7 @@
 ## `RUNQUOTA_PROC_ROOT` test hook), so the figures are exact and change on
 ## cue.
 
-import std/[os, sets, tables, unittest]
+import std/[os, tables, unittest]
 
 import runquota_core
 import runquota_daemon {.all.}
@@ -46,7 +49,7 @@ const
   GiB = 1024'u64 * 1024'u64 * 1024'u64
   MiB = 1024'u64 * 1024'u64
 
-proc testDaemon(root: string): RunQuotaDaemon =
+proc testDaemon(root: string; holdGrants = 1'u32): RunQuotaDaemon =
   initDaemon(DaemonConfig(
     daemonId: 1'u64,
     cpuSlots: milliCpu(8000),
@@ -61,7 +64,8 @@ proc testDaemon(root: string): RunQuotaDaemon =
     observationDbPath: root / "observations.db",
     pressureHighPct: DefaultPressureHighPct,
     pressureLowPct: DefaultPressureLowPct,
-    pressureMaxHoldMillis: 1_000'i64))
+    pressureMaxHoldMillis: 1_000'i64,
+    pressureHoldGrantsLimit: holdGrants))
 
 proc reading(pct: float64): CpuPressureSample =
   CpuPressureSample(available: true, someAvg10Pct: pct)
@@ -112,6 +116,34 @@ suite "the CPU pressure gate's timer":
     check daemon.leases[6'u64].gateHeldSinceMillis == 5_000'i64
     check not daemon.due(6'u64, 5_999'i64)
     check daemon.due(6'u64, 6_000'i64)
+
+  test "several requests per interval, then a new interval":
+    let root = getTempDir() / ("rq-gate-grants-" & $getCurrentProcessId())
+    removeDir(root)
+    createDir(root)
+    defer: removeDir(root)
+    var daemon = testDaemon(root, holdGrants = 2'u32)
+    for id in 1'u64 .. 4'u64:
+      daemon.leases[id] = queued(id)
+    daemon.cpuPressure.observe(reading(50.0), DefaultPressureHighPct,
+      DefaultPressureLowPct, 100'i64)
+    for id in 1'u64 .. 4'u64:
+      check not daemon.due(id, 200'i64)
+    # All four have waited the hold: two pass in this interval.
+    check daemon.due(1'u64, 1_200'i64)
+    daemon.noteGateTimerGrant(1'u64, 1_200'i64)
+    check daemon.due(2'u64, 1_250'i64)
+    daemon.noteGateTimerGrant(2'u64, 1_250'i64)
+    check daemon.gateTimerWindowGrants == 2'u32
+    check not daemon.due(3'u64, 1_300'i64)
+    check not daemon.due(3'u64, 2_199'i64)
+    # The interval that began with the first ran out: a new one.
+    check daemon.due(3'u64, 2_200'i64)
+    daemon.noteGateTimerGrant(3'u64, 2_200'i64)
+    check daemon.gateTimerWindowStartMillis == 2_200'i64
+    check daemon.gateTimerWindowGrants == 1'u32
+    check daemon.due(4'u64, 2_210'i64)
+    check daemon.gateTimerGrants == 3'u64
 
   test "the oldest held wait is over what the last pass held":
     let root = getTempDir() / ("rq-gate-oldest-" & $getCurrentProcessId())
@@ -219,7 +251,7 @@ when defined(linux):
       check daemon.gateHeldInLastPass == 0'u64
       check daemon.memorySamples == samplesBefore + 1'u64
       check daemon.gateTimerGrants == 0'u64
-      check daemon.lastGateTimerGrantMillis == 0'i64
+      check daemon.gateTimerWindowStartMillis == 0'i64
       check not daemon.leases[heavy].grantedOnGateTimer
 
       # Memory frees up: it is granted on its timer, and says so.

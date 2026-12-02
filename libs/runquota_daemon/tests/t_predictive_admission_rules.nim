@@ -199,7 +199,7 @@ suite "the host file's predictive keys":
                 "pressure-high = \"x\"\n",
                 # low above high, also against the other's default
                 "pressure-high = \"20\"\npressure-low = \"30\"\n",
-                "pressure-high = \"4\"\n", "pressure-low = \"11\"\n"]:
+                "pressure-high = \"4\"\n", "pressure-low = \"23\"\n"]:
       var refused = false
       try:
         discard parsed(bad)
@@ -210,19 +210,25 @@ suite "the host file's predictive keys":
       check refused
 
   test "the declared-grant gate's keys read, and bad values are refused":
-    # `admission.pressure-floor` (milli-CPU) and `pressure-max-hold` (a
-    # duration). Mutation: dropping either branch of the reader refuses a
-    # file that names it as an unknown key.
-    let host = parsed("pressure-floor = \"3000\"\npressure-max-hold = \"90s\"\n")
+    # `admission.pressure-floor` (milli-CPU), `pressure-max-hold` (a
+    # duration) and `pressure-hold-grants` (a count). Mutation: dropping any
+    # branch of the reader refuses a file that names it as an unknown key.
+    let host = parsed("pressure-floor = \"3000\"\npressure-max-hold = \"90s\"\n" &
+      "pressure-hold-grants = \"6\"\n")
     check host.pressureFloorMilli == some(3000'u32)
     check host.pressureMaxHoldMillis == some(90_000'i64)
+    check host.pressureHoldGrantsLimit == some(6'u32)
     check parsed("").pressureFloorMilli.isNone
     check parsed("").pressureMaxHoldMillis.isNone
+    check parsed("").pressureHoldGrantsLimit.isNone
     for bad in ["pressure-floor = \"0\"\n", "pressure-floor = \"-5\"\n",
                 "pressure-floor = \"lots\"\n",
                 "pressure-floor = \"99999999999\"\n",
                 "pressure-max-hold = \"0s\"\n",
-                "pressure-max-hold = \"soon\"\n"]:
+                "pressure-max-hold = \"soon\"\n",
+                "pressure-hold-grants = \"0\"\n",
+                "pressure-hold-grants = \"1001\"\n",
+                "pressure-hold-grants = \"many\"\n"]:
       var refused = false
       try:
         discard parsed(bad)
@@ -235,6 +241,8 @@ suite "the host file's predictive keys":
       "4000") == "pressure-floor = \"4000\""
     check hostConfigEntry(parseHostConfigKey("admission.pressure-max-hold"),
       "2m") == "pressure-max-hold = \"2m\""
+    check hostConfigEntry(parseHostConfigKey("admission.pressure-hold-grants"),
+      "3") == "pressure-hold-grants = \"3\""
 
   test "config set accepts and renders the keys":
     let key = parseHostConfigKey("admission.predictive")

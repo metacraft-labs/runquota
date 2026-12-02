@@ -47,8 +47,9 @@
 ## part -- the run queue proper -- is estimated as ``load - logicalProcessors``
 ## (floored at 0): a host running exactly as many threads as it has cores has
 ## an empty queue. That queue length is normalized exactly as Windows'
-## (``QueuePressureScale``, ten units per waiting thread per logical
-## processor), so the shared defaults mean the same physical thing on both.
+## (``QueuePressureScale``, seventy units per waiting thread per logical
+## processor), so the shared defaults mean about the same load on both as
+## PSI's do on Linux.
 ## It is an APPROXIMATION of PSI and slower than Windows' instantaneous
 ## count (a one-minute average rises over tens of seconds and decays as
 ## slowly), which makes the gate's closing late and its reopening later: it
@@ -70,26 +71,44 @@ when defined(macosx):
 
 const
   DefaultCpuPressureFile* = "/proc/pressure/cpu"
-  DefaultPressureHighPct* = 10.0
-    ## Above this, reclaimed admission and widening stop.
-  DefaultPressureLowPct* = 5.0
-    ## Below this, they resume.
-  DefaultPressureMaxHoldMillis* = 60_000'i64
-    ## How long the first request the closed gate holds waits before it is
-    ## granted at its minimum width anyway (`admission.pressure-max-hold`).
+  DefaultPressureHighPct* = 22.0
+    ## Above this the gate closes: reclaimed admission and widening stop,
+    ## and declared grants above the floor wait. CALIBRATED (operator,
+    ## 2026-12-02: keep admitting at about 110% load, hold beyond it):
+    ## measured on a 32-CPU Linux host, PSI *some* `avg10` read about 9-12
+    ## at 1.0x load (runnable threads per logical CPU), 10-16 at about 1.1x
+    ## and 21-25 at about 1.3x, so the gate closes at about 1.3x.
+  DefaultPressureLowPct* = 14.0
+    ## Below this the gate opens again: above every reading measured at
+    ## about 1.1x load, so a host running at 110% after a closure admits.
+  DefaultPressureMaxHoldMillis* = 10_000'i64
+    ## How long a request the closed gate holds waits before it may be
+    ## granted at its minimum width anyway (`admission.pressure-max-hold`):
+    ## one window of PSI's `avg10`, so the signal has had the time to show
+    ## the last grants before the next ones are let through.
+  PressureHoldGrantsPerSlots* = 8'u32
+    ## The default `admission.pressure-hold-grants`: one request per this
+    ## many CPU slots of the budget may go past the closed gate on its timer
+    ## in one `pressure-max-hold` interval, host-wide, so the timer can add
+    ## a host's worth of minimum-width leases only over this many intervals
+    ## whatever the host's size.
+  MinPressureHoldGrants* = 2'u32
+    ## The default's lower bound: several, even on a small host.
+  MaxPressureHoldGrants* = 1_000'u32
+    ## The largest `admission.pressure-hold-grants` accepted.
   CpuPressureReadIntervalMillis* = 500'i64
     ## The most often the signal is read. The kernel recomputes ``avg10``
     ## every two seconds, so reading it more often learns nothing.
-  WindowsQueuePressureScale* = 10.0
+  WindowsQueuePressureScale* = 70.0
     ## Pressure units per ready-but-waiting thread per logical processor, used
     ## to normalize Windows' ``\System\Processor Queue Length`` (a raw thread
     ## count) onto the gate's 0..100 scale:
     ## ``min(100, queueLength / logicalProcessors * WindowsQueuePressureScale)``.
-    ## At this scale one ready thread per core reads 10 -- the gate's default
-    ## close point (``DefaultPressureHighPct``), a host with as many threads
-    ## queued as it has cores -- and half that reads 5, the default reopen
-    ## point. The shared thresholds therefore keep a defensible physical
-    ## meaning on Windows without a platform-specific default.
+    ## Chosen so the shared thresholds mean about the same load as PSI's on
+    ## Linux (2026-12-02 calibration, above): a host at 1.1x load (0.1
+    ## waiting thread per core) reads 7 and the gate stays open; the default
+    ## close point (22) is reached at about 1.31x, and the reopen point (14)
+    ## at 1.2x.
 
   QueuePressureScale* = WindowsQueuePressureScale
     ## The same normalization scale, named for the platforms that read a run

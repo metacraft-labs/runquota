@@ -169,8 +169,8 @@ when defined(posix):
       check AdmissionOrderKeys == ["starvation", "priority", "cache-deadline",
         "fair-share", "arrival"]
       check ShareBetweenUsersValues == ["drf", "none"]
-      check DefaultPressureHighPct == 10.0
-      check DefaultPressureLowPct == 5.0
+      check DefaultPressureHighPct == 22.0
+      check DefaultPressureLowPct == 14.0
       # `defaultMemoryWarning` / `defaultMemoryCritical` of the module.
       check DefaultMemoryWarningPct == 90.0
       check DefaultMemoryCriticalPct == 95.0

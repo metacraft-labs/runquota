@@ -21,6 +21,7 @@ pressure-high = "12.5"
 pressure-low = "4"
 pressure-floor = "3000"
 pressure-max-hold = "45s"
+pressure-hold-grants = "3"
 oversubscription = "0.125"
 
 [benchmark]

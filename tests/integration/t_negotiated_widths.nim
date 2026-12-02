@@ -258,8 +258,8 @@ when defined(posix):
         "admission_prediction"]["cpu_pressure"]
       checkpoint $gate
       check gate["gate_closed"].getBool
-      # Between the thresholds (default 5..10): still closed.
-      writePressure(7.0)
+      # Between the thresholds (default 14..22): still closed.
+      writePressure(18.0)
       sleep(600)
       discard neighbourSession.pollNextGrant()
       check client.widthOf(lease)["target_milli"].getInt() == 2000

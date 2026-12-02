@@ -87,8 +87,8 @@ Four more keys turn on and tune **predictive admission**:
 [admission]
 predictive    = "off"   # "on": admit into the predicted tails of running leases
 horizon       = "10s"   # how far ahead that CPU must be predicted free
-pressure-high = "10"    # CPU pressure (percent) above which it, and widening, stop
-pressure-low  = "5"     # ... and below which they resume
+pressure-high = "22"    # CPU pressure (percent) above which it, and widening, stop
+pressure-low  = "14"    # ... and below which they resume
 ```
 
 With `predictive = "on"`, a queued request whose minimum width does not fit
@@ -110,37 +110,47 @@ below `pressure-low`; when the signal cannot be read, nothing is reclaimed
 and widening is unaffected. `runquota status --json` reports all of it under
 `admission_prediction`, and `runquota leases --json` marks each reclaimed
 lease. The thresholds are percentages from 0 to 100, and `pressure-low` may
-not be above `pressure-high`.
+not be above `pressure-high`. The defaults aim to keep a host about 10% over
+its processors: measured on a 32-CPU Linux host, *some* `avg10` read about
+10 to 16 with 1.1 runnable threads per logical CPU and 21 to 25 with 1.3, so
+the gate closes at about 1.3 and opens again below what 1.1 reads. On
+Windows (the `\System\Processor Queue Length` counter) and macOS (the 1-minute
+load average less the logical CPUs) the waiting threads per logical CPU are
+scaled by 70, so the same defaults close at about 1.3 and stay open at 1.1.
 
 The same gate holds back ordinary grants too, whether or not `predictive`
 is on, because a host whose processors are already queued for gains nothing
-from more leases. While the gate is closed, a request that fits the budget is
-granted only while what RunQuota's running leases hold is below
-`pressure-floor` (milli-CPU; by default a quarter of the CPU budget, at
-least one slot), so outside work cannot shut leased work out. The signal
-does not say whose threads are waiting: pressure from RunQuota's own leases
-(more threads than the widths they declared, or oversubscription) closes the
-gate as outside work does, and above the floor their new grants wait too. A
-floor of the whole CPU budget turns this off. Above the floor a request
+from more leases. A used processor is used whoever uses it: pressure from
+RunQuota's own leases (more threads than the widths they declared, or
+oversubscription) closes the gate as outside work does. While the gate is
+closed, a request that fits the budget is granted only while what RunQuota's
+running leases hold is below `pressure-floor` (milli-CPU; by default a
+quarter of the CPU budget, at least one slot), so outside work cannot shut
+leased work out; above the floor its new grants wait too. A floor of the
+whole CPU budget turns this off. Above the floor a request
 waits, `runquota leases --json` says `waiting on CPU pressure`, and an
 immediate request (`RequestLease`, the C
 `rq_lease_request`) is refused with that reason. None waits for ever: each
 held request counts from when the gate first held it in its current closure,
-and one that has waited `pressure-max-hold` (default `60s`) is granted at its
-minimum, at most one per interval for the whole host and the first in
-admission order, so under pressure that never lifts one lease per interval
-still reaches every waiter. The lease row marks such a grant
+and one that has waited `pressure-max-hold` (default `10s`, one window of
+`avg10`) is granted at its minimum, at most `pressure-hold-grants` per
+interval for the whole host (by default one per eight CPU slots of the
+budget, at least 2) and the first in admission order, so under pressure that
+never lifts that many leases per interval still reach every waiter. The
+lease row marks such a grant
 (`gate_timer_grant`). Every grant under a closed gate is at the request's
 minimum width. What a class is granted within its reservation is not held,
 what it borrows beyond it is, and with no pressure reading nothing is held.
-`admission_prediction` reports the floor, the bound, the requests the gate
+`admission_prediction` reports the floor, the bound, the grants per interval
+(`pressure_hold_grants`), the requests the gate
 held in the last pass (`gate_held`, `gate_held_leases`), how long the oldest
 of them has waited, and how many the timer granted:
 
 ```toml
 [admission]
 pressure-floor = "4000"      # milli-CPU
-pressure-max-hold = "60s"
+pressure-max-hold = "10s"
+pressure-hold-grants = "4"
 ```
 
 A `runquotad` older than this table refuses a file that has it: it does not

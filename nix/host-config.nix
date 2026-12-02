@@ -30,6 +30,9 @@ let
   positive = types.ints.positive;
   # The reader keeps CPU figures and pool sizes in 32 bits.
   positive32 = types.ints.between 1 4294967295;
+  # `[admission] pressure-hold-grants`: the reader's bound
+  # (`MaxPressureHoldGrants`).
+  holdGrants = types.ints.between 1 1000;
   unsigned32 = types.ints.between 0 4294967295;
 
   # A bare key of the subset (`isBareKey`), which is also the class-name
@@ -86,8 +89,8 @@ let
 
   # `DefaultPressureHighPct` / `DefaultPressureLowPct` of the daemon: the
   # reader fills an absent threshold with them before it compares the two.
-  defaultPressureHigh = "10";
-  defaultPressureLow = "5";
+  defaultPressureHigh = "22";
+  defaultPressureLow = "14";
 
   # `DefaultMemoryWarningPct` / `DefaultMemoryCriticalPct` of the daemon,
   # filled in the same way before `warning` and `critical` are compared.
@@ -230,11 +233,14 @@ in
         horizon = nullable positiveDuration "`[admission] horizon`: the admission horizon, a positive duration.";
         pressureHigh = nullable percent ''
           `[admission] pressure-high`: the CPU pressure, a percentage such as
-          `"10"` or `"2.5"`, above which reclaim and widening stop.
+          `"22"` or `"2.5"`, above which the gate closes: reclaim and
+          widening stop, and declared grants above the floor wait. Unset:
+          `"22"`, about 1.3x load.
         '';
         pressureLow = nullable percent ''
           `[admission] pressure-low`: the CPU pressure below which they
-          resume. Not above `pressureHigh`.
+          resume. Not above `pressureHigh`. Unset: `"14"`, above what a
+          host at about 1.1x load reads.
         '';
         pressureFloor = nullable positive32 ''
           `[admission] pressure-floor`: milli-CPU. While the CPU pressure
@@ -243,9 +249,17 @@ in
           of the CPU budget, at least one slot. Rendered quoted.
         '';
         pressureMaxHold = nullable positiveDuration ''
-          `[admission] pressure-max-hold`: how long the first request the
-          closed gate holds may wait before it is granted at its minimum
-          width anyway, at most one per such interval. Unset: `"60s"`.
+          `[admission] pressure-max-hold`: how long a request the closed
+          gate holds may wait before it is granted at its minimum width
+          anyway, at most `pressureHoldGrants` per such interval. Unset:
+          `"10s"`.
+        '';
+        pressureHoldGrants = nullable holdGrants ''
+          `[admission] pressure-hold-grants`: how many requests whose hold
+          has run out may go past the closed gate in one `pressureMaxHold`
+          interval, host-wide. From 1 to 1000. Unset: one per eight CPU slots
+          of the budget, at least 2. Rendered
+          quoted.
         '';
         oversubscription = nullable fraction ''
           `[admission] oversubscription`: the CPU oversubscription target, a
@@ -452,6 +466,7 @@ in
         ++ entry "pressure-low" cfg.admission.pressureLow quoted
         ++ entry "pressure-floor" cfg.admission.pressureFloor (value: quoted (toString value))
         ++ entry "pressure-max-hold" cfg.admission.pressureMaxHold quoted
+        ++ entry "pressure-hold-grants" cfg.admission.pressureHoldGrants (value: quoted (toString value))
         ++ entry "oversubscription" cfg.admission.oversubscription quoted
       )
       ++ table "[benchmark]" (

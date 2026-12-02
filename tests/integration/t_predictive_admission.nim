@@ -520,7 +520,7 @@ when defined(linux) or defined(macosx):
       check not timesOf(otherDir).started
       check reclaimedGranted(socket) == 0
       # Between the thresholds: still closed.
-      writePressure(root / "psi", 7.0)
+      writePressure(root / "psi", 18.0)
       sleepUntil(8.5)
       check not timesOf(otherDir).started
       check reclaimedGranted(socket) == 0

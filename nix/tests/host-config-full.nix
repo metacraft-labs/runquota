@@ -26,6 +26,7 @@
     pressureLow = "4";
     pressureFloor = 3000;
     pressureMaxHold = "45s";
+    pressureHoldGrants = 3;
     oversubscription = "0.125";
   };
   benchmark = {

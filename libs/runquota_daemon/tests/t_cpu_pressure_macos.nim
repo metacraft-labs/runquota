@@ -35,17 +35,21 @@ suite "run-queue pressure from the load average":
       check s.available
       check s.someAvg10Pct == 0.0
 
-  test "one waiting thread per core reads the default close point":
-    # 16 cores, 32 threads running or ready: 16 wait, one per core.
-    let s = queuePressureFromLoad(32.0, 16)
+  test "the shared defaults keep admitting at 1.1x load and close by 1.35x":
+    # The operator's target (2026-12-02): a host at about 110% load keeps
+    # admitting, and the gate holds only beyond that. 16 cores; the load
+    # counts running and ready threads. Mutation: the old scale (10) reads
+    # 3.5 at 1.35x and never closes there.
+    let s = queuePressureFromLoad(16.0 * 1.1, 16)
     check s.available
-    check abs(s.someAvg10Pct - DefaultPressureHighPct) < 1e-9
-    # Half that reads the default reopen point.
-    check abs(queuePressureFromLoad(24.0, 16).someAvg10Pct -
-      DefaultPressureLowPct) < 1e-9
-
-  test "the scale ties the shared defaults to the queue":
-    check QueuePressureScale == DefaultPressureHighPct
+    check s.someAvg10Pct < DefaultPressureLowPct
+    check queuePressureFromLoad(16.0 * 1.35, 16).someAvg10Pct >
+      DefaultPressureHighPct
+    check queuePressureFromLoad(16.0 * 1.25, 16).someAvg10Pct <
+      DefaultPressureHighPct
+    # One waiting thread per core reads the scale itself.
+    check abs(queuePressureFromLoad(32.0, 16).someAvg10Pct -
+      QueuePressureScale) < 1e-9
 
   test "the reading is clamped to 100":
     check queuePressureFromLoad(10_000.0, 16).someAvg10Pct == 100.0

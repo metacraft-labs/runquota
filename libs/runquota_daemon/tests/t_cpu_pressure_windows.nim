@@ -63,12 +63,14 @@ when defined(windows):
       checkpoint "native queue-length pressure now: " &
         formatFloat(sample.someAvg10Pct, ffDecimal, 2)
 
-    test "the normalization scale ties the shared defaults to the queue":
-      # Documents the chosen scale next to the thresholds it is designed for:
-      # one ready thread per core reads exactly the default close point, and
-      # half that the default reopen point.
-      check WindowsQueuePressureScale == DefaultPressureHighPct
-      check WindowsQueuePressureScale / 2.0 == DefaultPressureLowPct
+    test "the normalization scale keeps admitting at 1.1x load":
+      # Documents the chosen scale next to the thresholds it is designed for
+      # (operator, 2026-12-02: keep admitting at about 110% load, hold
+      # beyond): 0.1 ready thread per core reads below the reopen point,
+      # 0.35 above the close point.
+      check 0.1 * WindowsQueuePressureScale < DefaultPressureLowPct
+      check 0.35 * WindowsQueuePressureScale > DefaultPressureHighPct
+      check 0.25 * WindowsQueuePressureScale < DefaultPressureHighPct
 else:
   import ../../../tests/support/reasoned_skip
   platformUnavailable(

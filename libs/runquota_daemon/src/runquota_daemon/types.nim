@@ -308,8 +308,14 @@ type
       ## below it. 0: the default, a quarter of the CPU budget, at least one
       ## slot (`effectivePressureFloorMilli`).
     pressureMaxHoldMillis*: int64
-      ## `admission.pressure-max-hold`, default 60 s: how long the first
-      ## request the gate holds waits before it is granted anyway.
+      ## `admission.pressure-max-hold` (`DefaultPressureMaxHoldMillis`): how
+      ## long a request the gate holds waits before it may be granted anyway.
+    pressureHoldGrantsLimit*: uint32
+      ## `admission.pressure-hold-grants`: how many requests may go past the
+      ## closed gate on their timer in one `pressure-max-hold` interval,
+      ## host-wide. 0: the default, one per `PressureHoldGrantsPerSlots` CPU
+      ## slots of the budget, at least `MinPressureHoldGrants`
+      ## (`effectivePressureHoldGrants`).
     cpuPressureFile*: string
       ## Where the CPU pressure signal is read (`--cpu-pressure-file`,
       ## default `/proc/pressure/cpu`).
@@ -963,11 +969,14 @@ type
     cpuPressure*: CpuPressureGate
       ## The CPU pressure gate (reclaimed admission, widening, and since the
       ## 2026-12-01 amendment declared-width grants above the floor).
-    lastGateTimerGrantMillis*: int64
-      ## When the CPU pressure gate last let a request through on its timer
-      ## (monotonic; 0: never). At most one such grant per
-      ## `pressure-max-hold`, so pressure that never lifts still admits one
-      ## lease per interval.
+    gateTimerWindowStartMillis*: int64
+      ## When the current interval of timer grants began: the first request
+      ## the gate let through on its timer after the previous interval ran
+      ## out (monotonic; 0: never). At most `pressure-hold-grants` such
+      ## grants per `pressure-max-hold`, so pressure that never lifts still
+      ## admits that many leases per interval.
+    gateTimerWindowGrants*: uint32
+      ## Timer grants made in that interval.
     gateHeldInLastPass*: uint64
       ## Requests the gate held in the last admission pass.
     gateHeldIds*: HashSet[uint64]
