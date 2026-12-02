@@ -23,7 +23,7 @@
 ## No mocks: this writes an ordinary file the real daemon reads through its
 ## supported override.
 
-import std/os
+import std/[exitprocs, os]
 
 const
   ZeroCpuPressure* = "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n" &
@@ -48,9 +48,19 @@ proc pinnedCpuPressureArgs*(dir: string): seq[string] =
   ## directory, so it goes away with it).
   @["--cpu-pressure-file", writeZeroCpuPressure(dir)]
 
+var ownTempDirRegistered = false
+  ## Whether the no-argument form has arranged to remove its directory.
+
 proc pinnedCpuPressureArgs*(): seq[string] =
   ## The same pair for a caller with no scratch directory of its own: the
   ## file goes into a directory under the system temp directory named for
-  ## this process, so concurrent runs never share or rewrite one.
-  pinnedCpuPressureArgs(getTempDir() /
-    ("runquota-pinned-cpu-" & $getCurrentProcessId()))
+  ## this process, so concurrent runs never share or rewrite one. NO
+  ## RESIDUE: the directory is removed when the process exits normally
+  ## (`addExitProc`); a run killed outright leaves this one small directory.
+  let dir = getTempDir() / ("runquota-pinned-cpu-" & $getCurrentProcessId())
+  if not ownTempDirRegistered:
+    ownTempDirRegistered = true
+    addExitProc(proc () =
+      try: removeDir(dir)
+      except OSError: discard)
+  pinnedCpuPressureArgs(dir)
