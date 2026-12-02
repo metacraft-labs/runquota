@@ -11,7 +11,10 @@
 ## test that did would change the budget of every workspace on the machine.
 ##
 ## NO MOCKS. The shipped `runquota` and `runquotad` binaries, a real endpoint,
-## real files; the leases are taken with the real client library.
+## real files; the leases are taken with the real client library. The one
+## stand-in is the daemon's CPU pressure input, pinned to a zero-pressure file
+## through its supported `--cpu-pressure-file` override so the result does not
+## depend on the shared host's load.
 
 import private_broker_owner
 import std/[os, osproc, streams, strutils, unittest]
@@ -22,6 +25,7 @@ import runquota_core
 from runquota_protocol import NamedPoolCapWire
 import daemon_binary
 import daemon_endpoint
+import pinned_cpu_pressure
 from runquota_core/child_process import runCapturedProcess
 import scratch_root
 
@@ -55,6 +59,7 @@ proc startDaemon(socketPath, hostConfig, stateDir: string;
     # Admission here must depend on the ledger alone, not on how busy this
     # machine happens to be.
     "--memory-pressure-source", "unavailable"]
+  args.add(pinnedCpuPressureArgs(stateDir))
   for arg in extraArgs:
     args.add(arg)
   let process = startProcess(daemonPath(), args = args,
@@ -374,10 +379,11 @@ suite "runquota config and a running daemon":
 
     proc refusedAtStart(machine: string): string =
       ## The output of a `runquotad --machine MACHINE` that must not start.
-      let process = startProcess(daemonPath(), args = ["--socket", socket,
+      let process = startProcess(daemonPath(), args = @["--socket", socket,
         "--host-config", file, "--host-identity-file", state / "host-id",
         "--ambient-sample-interval-millis", "0", "--no-write-stats",
-        "--memory-pressure-source", "unavailable", "--machine", machine],
+        "--memory-pressure-source", "unavailable"] &
+        pinnedCpuPressureArgs(state) & @["--machine", machine],
         options = {poStdErrToStdOut})
       defer: process.close()
       # A daemon that started does not exit by itself: the wait ends it

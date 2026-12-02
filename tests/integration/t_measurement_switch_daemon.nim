@@ -29,12 +29,16 @@
 ## or a running daemon.
 ##
 ## A PRIVATE DAEMON on a scratch socket (`tests/support/private_daemon_fixture`).
-## NO MOCKS: the built `runquotad` and `runquota`.
+## NO MOCKS: the built `runquotad` and `runquota`. The one stand-in is the CPU
+## pressure input, pinned to a zero-pressure file through the daemon's
+## supported `--cpu-pressure-file` override so the result does not depend on
+## the shared host's load.
 
 when defined(posix):
   import std/[json, os, osproc, strutils, unittest]
 
   import daemon_binary
+  import pinned_cpu_pressure
   import private_daemon_fixture
 
   proc storeNamedArgs(root, socket: string; extra: openArray[string]):
@@ -47,6 +51,8 @@ when defined(posix):
       "--observation-db", root / "observations.sqlite3",
       "--estimate-db", root / "est.sqlite",
       "--memory-pressure-source", "unavailable"]
+    # Before `extra`, which a refusal case needs to end the argv with.
+    result.add(pinnedCpuPressureArgs(root))
     for arg in extra: result.add(arg)
 
   proc captureOnArgs(root, socket: string; extra: openArray[string]):

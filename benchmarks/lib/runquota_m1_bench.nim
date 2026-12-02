@@ -44,6 +44,13 @@
 ## this campaign's rule and was arrived at the hard way (M2's load-tracking
 ## sampler; M4's gate B conflating wall and CPU). Nothing below is used until
 ## the syscall counter has been checked against a known answer.
+##
+## THE CPU PRESSURE INPUT IS PINNED. The study's daemon reads a zero-pressure
+## file through its supported `--cpu-pressure-file` override
+## (`tests/support/pinned_cpu_pressure`), so no figure depends on the shared
+## host's own CPU pressure deciding what the daemon's gate admits. A
+## `--daemon-arg=--cpu-pressure-file --daemon-arg=<path>` comes later and
+## wins.
 
 import std/[algorithm, atomics, math, os, osproc, posix, strformat,
   streams, strtabs, strutils, tables, times]
@@ -54,6 +61,7 @@ import runquota_protocol
 
 import runquota_m1_syscount
 import runquota_m1_tap
+import pinned_cpu_pressure
 
 const BuildMode* = when defined(release): "release" else: "debug"
   ## HOW THIS BINARY WAS COMPILED, decided by the compiler rather than
@@ -732,6 +740,7 @@ proc startDaemon*(s: var Study; readyBudgetMillis = DaemonReadyMillis) =
     for pool in s.cfg.pools:
       daemonArgs.add("--pool")
       daemonArgs.add(pool)
+    daemonArgs.add(pinnedCpuPressureArgs(stateDir))
     # EXTRA DAEMON FLAGS, so the SAME harness can run with and without
     # capture. Capture is off by default (it costs more than the measurement
     # budget allows): `--daemon-arg=--measurement --daemon-arg=capture=on`

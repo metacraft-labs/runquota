@@ -48,7 +48,10 @@
 ## FIXTURE: the test binary re-executes itself as the burner
 ## (`--burn SECONDS OUT`) and as a clock mark (`--mark OUT`), so the
 ## workload depends on nothing outside this file. NO MOCKS: the built
-## `runquotad` and `runquota`, a real store, real processes.
+## `runquotad` and `runquota`, a real store, real processes. The daemon's CPU
+## pressure input is pinned to a zero-pressure file through its supported
+## `--cpu-pressure-file` override, so the result does not depend on the
+## shared host's load.
 
 when defined(linux) or defined(macosx):
   import std/[json, monotimes, options, os, osproc, strtabs, strutils, unittest]
@@ -60,6 +63,7 @@ when defined(linux) or defined(macosx):
   import runquota_protocol
   import daemon_binary
   import private_daemon_fixture
+  import pinned_cpu_pressure
 
   proc cpuNanos(): int64 =
     var ts: Timespec
@@ -157,6 +161,7 @@ when defined(linux) or defined(macosx):
       "--estimate-db", root / "est.sqlite",
       "--cpu-milli", "16000",
       "--memory-pressure-source", "unavailable"]
+    args.add(pinnedCpuPressureArgs(root))
     for arg in extra: args.add(arg)
     startProcess(daemonPath(), env = privateEnv(socket), args = args,
       options = {poStdErrToStdOut})

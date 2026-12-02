@@ -32,7 +32,10 @@
 ## false red on the fixed one. The red was recorded against the unfixed
 ## daemon (see the fixing commit).
 ##
-## NO MOCKS, AND NOTHING SUBSTITUTED. The real ``runquotad`` from
+## NO MOCKS, AND NOTHING SUBSTITUTED but one input: the daemon's CPU pressure
+## is pinned to a zero-pressure file through its supported
+## ``--cpu-pressure-file`` override, so the result does not depend on the
+## shared host's load. The real ``runquotad`` from
 ## ``build/bin``, a real Unix-domain socket, the real RQSP client library and
 ## a real SQLite store, seeded so that a scheduled retention pass has a
 ## delete long enough to act inside. ``scripts/run_tests.sh`` builds the apps
@@ -46,6 +49,7 @@ import runquota_client
 import runquota_core
 import runquota_observation_store
 import daemon_binary
+import pinned_cpu_pressure
 import scratch_root
 import daemon_endpoint
 
@@ -107,7 +111,8 @@ type DaemonHandle = object
 
 proc startDaemon(socketPath: string; extraArgs: openArray[string]):
     DaemonHandle =
-  var args = @["--socket", socketPath, "--measurement", "capture=on"]
+  var args = @["--socket", socketPath, "--measurement", "capture=on"] &
+    pinnedCpuPressureArgs(socketPath.parentDir)
   for arg in extraArgs:
     args.add(arg)
   let process = startProcess(daemonPath(), args = args,

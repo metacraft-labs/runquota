@@ -50,7 +50,10 @@
 ## daemon's writer uses); the daemon then reads and replays them exactly as
 ## it would its own rows. Everything else here is real: the built
 ## `runquotad` and `runquota`, real processes, a real SQLite store, and the
-## reference script run by the real `node`.
+## reference script run by the real `node`. The daemon's CPU pressure input
+## is pinned to a zero-pressure file through its supported
+## `--cpu-pressure-file` override, so the result does not depend on the
+## shared host's load.
 
 when defined(linux) or defined(macosx):
   import std/[json, options, os, osproc, posix, sequtils, streams, strtabs, strutils,
@@ -61,6 +64,7 @@ when defined(linux) or defined(macosx):
   import runquota_observation_store
   import runquota_protocol
   import daemon_binary
+  import pinned_cpu_pressure
   import private_daemon_fixture
 
   const
@@ -131,6 +135,7 @@ when defined(linux) or defined(macosx):
       "--cpu-milli", "16000",
       "--memory-bytes", $(16 * GiB),
       "--memory-pressure-source", "unavailable"]
+    args.add(pinnedCpuPressureArgs(root))
     if capture:
       args.add(["--measurement", "capture=on"])
     for arg in extra: args.add(arg)

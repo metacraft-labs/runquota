@@ -25,7 +25,12 @@
 ## operator-visible failures would be the surprising design.
 ##
 ## No mocks: the real `runquotad` binary, real directories, real modes, and
-## a really foreign-owned directory this host already has.
+## a really foreign-owned directory this host already has. The one stand-in:
+## the daemon's CPU pressure input is pinned to a zero-pressure file through
+## its supported `--cpu-pressure-file` override, so the result does not depend
+## on the shared host's load. That file lives under the system temp directory
+## (`pinnedCpuPressureArgs()`), outside every directory whose trust is under
+## test.
 
 ## ON WINDOWS THE SAME CLAUSES RUN AGAINST A DACL. Windows has no mode to
 ## read: what the kernel checks is the directory's owner and its ACL, so the
@@ -46,6 +51,7 @@ when defined(windows):
   import runquota_observation_store
   import daemon_binary
   import daemon_endpoint
+  import pinned_cpu_pressure
   import windows_acl_fixture
 
   proc scratchDir(name: string): string =
@@ -117,11 +123,12 @@ when defined(windows):
   proc startDaemon(socketPath, observationDb, identityFile: string):
       DaemonHandle =
     let process = startProcess(daemonPath(),
-      args = ["--socket", socketPath, "--observation-db", observationDb,
-              # Capture is off by default (it costs more than the measurement
-              # budget allows); the identity is resolved only where it is on.
-              "--measurement", "capture=on",
-              "--host-identity-file", identityFile],
+      args = @["--socket", socketPath, "--observation-db", observationDb,
+               # Capture is off by default (it costs more than the measurement
+               # budget allows); the identity is resolved only where it is on.
+               "--measurement", "capture=on",
+               "--host-identity-file", identityFile] &
+             pinnedCpuPressureArgs(),
       options = {poStdErrToStdOut})
     for _ in 0 ..< 400:
       if endpointIsBound(socketPath): break
@@ -333,6 +340,7 @@ else:
   import runquota_observation_store
   import daemon_binary
   import daemon_endpoint
+  import pinned_cpu_pressure
 
   proc scratchDir(name: string): string =
     # Short on purpose: Nim's `Sockaddr_un_path_length` is 92 on macOS and
@@ -398,11 +406,12 @@ else:
     fixturePolicy = bindPrivateBrokerPolicyToCaller(privateEndpointGroup(endpointDir))
     setFilePermissions(endpointDir, endpointDirectoryPermissions())
     let process = startProcess(daemonPath(),
-      args = ["--socket", socketPath, "--observation-db", observationDb,
-              # Capture is off by default (it costs more than the measurement
-              # budget allows); the identity is resolved only where it is on.
-              "--measurement", "capture=on",
-              "--host-identity-file", identityFile],
+      args = @["--socket", socketPath, "--observation-db", observationDb,
+               # Capture is off by default (it costs more than the measurement
+               # budget allows); the identity is resolved only where it is on.
+               "--measurement", "capture=on",
+               "--host-identity-file", identityFile] &
+             pinnedCpuPressureArgs(),
       options = {poStdErrToStdOut})
     for _ in 0 ..< 400:
       if socketExists(socketPath): break

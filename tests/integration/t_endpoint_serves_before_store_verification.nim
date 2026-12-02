@@ -56,6 +56,9 @@
 ## NO MOCKS. The real `runquotad` from `build/bin`, a real Unix-domain
 ## socket, the shipped client library, and the store read back through the
 ## store library.
+## The daemon's CPU pressure input is pinned to a zero-pressure file through
+## its supported `--cpu-pressure-file` override, so the result does not
+## depend on the shared host's load.
 
 import private_broker_owner
 import std/[json, os, osproc, streams, strutils, times, unittest]
@@ -67,6 +70,7 @@ import runquota_observation_store
 import runquota_protocol
 import daemon_binary
 import daemon_endpoint
+import pinned_cpu_pressure
 import scratch_root
 
 const
@@ -199,14 +203,15 @@ suite "endpoint_serves_before_store_verification":
     try:
       let spawnedAt = epochTime()
       daemon = startProcess(daemonPath(),
-        args = ["--socket", socketPath,
-                "--observation-db", dbPath,
-                # Capture is off by default (it costs more than the
-                # measurement budget allows); this test reads what it records.
-                "--measurement", "capture=on",
-                "--host-identity-file", state / "host-id",
-                "--ambient-sample-interval-millis", "0",
-                "--retention-sweep-interval-millis", "0"],
+        args = @["--socket", socketPath,
+                 "--observation-db", dbPath,
+                 # Capture is off by default (it costs more than the
+                 # measurement budget allows); this test reads what it records.
+                 "--measurement", "capture=on",
+                 "--host-identity-file", state / "host-id",
+                 "--ambient-sample-interval-millis", "0",
+                 "--retention-sweep-interval-millis", "0"] &
+               pinnedCpuPressureArgs(state),
         options = {poStdErrToStdOut})
 
       # -------------------------------------------------------------------

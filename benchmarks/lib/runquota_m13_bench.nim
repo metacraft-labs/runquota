@@ -54,6 +54,11 @@
 ## window. The session is registered once per arm and outside the window,
 ## because a `runs` row is per session and per-execution cost is what the
 ## gate asks for.
+##
+## THE CPU PRESSURE INPUT IS PINNED. Each arm's daemon reads a zero-pressure
+## file through its supported `--cpu-pressure-file` override
+## (`tests/support/pinned_cpu_pressure`), so no figure depends on the shared
+## host's own CPU pressure deciding what the daemon's gate admits.
 
 import std/[algorithm, math, monotimes, os, osproc, strutils, times]
 
@@ -62,6 +67,7 @@ import runquota_client
 import runquota_core
 import runquota_observation_store
 import runquota_protocol
+import pinned_cpu_pressure
 
 const
   DefaultRounds = 400
@@ -209,7 +215,7 @@ proc startArmDaemon*(socketPath, identityFile: string; captureOn: bool;
     "--host-identity-file", identityFile,
     "--cpu-milli", "64000",
     "--memory-bytes", $(64'u64 * 1024'u64 * 1024'u64 * 1024'u64)
-  ]
+  ] & pinnedCpuPressureArgs(identityFile.parentDir)
   # Capture is off by default (it costs more than the measurement budget
   # allows), so the capture arm turns it on; the control still says off
   # explicitly, so neither arm depends on the default.

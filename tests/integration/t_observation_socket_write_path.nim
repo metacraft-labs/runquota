@@ -23,6 +23,10 @@
 ## ACCEPTANCE path and almost no REFUSAL path. Four of the six tests here
 ## are refusals or degradations, and each is reached by doing something a
 ## client library cannot be asked to do.
+##
+## THE CPU PRESSURE INPUT IS PINNED, the one input held fixed: a
+## zero-pressure file through the daemon's supported `--cpu-pressure-file`
+## override, so the result does not depend on the shared host's load.
 
 import private_broker_owner
 import std/[json, options, os, osproc, streams, strutils, tables,
@@ -35,6 +39,7 @@ import runquota_core
 import runquota_observation_store
 import runquota_protocol
 import daemon_binary
+import pinned_cpu_pressure
 import daemon_endpoint
 import owner_uid
 import scratch_root
@@ -113,7 +118,7 @@ type DaemonHandle = object
 
 proc startDaemon(socketPath: string; extraArgs: openArray[string];
                  capture = true): DaemonHandle =
-  var args = @["--socket", socketPath]
+  var args = @["--socket", socketPath] & pinnedCpuPressureArgs()
   # CAPTURE IS TURNED ON unless the case says otherwise: it is off by
   # default (it costs more than the measurement budget allows), and these
   # cases read what the daemon records. A case that passes

@@ -30,6 +30,10 @@
 ## started without, in this file, against the real binary.
 ##
 ## No mocks: the real `runquotad`, real Unix sockets, real modes on disk.
+## The CPU pressure input is pinned to a zero-pressure file (kept outside the
+## rendezvous directory under test) through the daemon's supported
+## `--cpu-pressure-file` override, so the result does not depend on the
+## shared host's load.
 
 ## POSIX ONLY, BY DESIGN. Everything asserted here is a property of the
 ## rendezvous DIRECTORY -- its group, its mode, the socket's mode, and the
@@ -59,6 +63,7 @@ else:
 
   import runquota_ipc
   import daemon_binary
+  import pinned_cpu_pressure
   # The engine exports RUNQUOTA_ENDPOINT_SCOPE=private to every action it runs;
   # this file asserts host-scope policy, so it must not inherit that.
   useHostEndpointScope()
@@ -98,7 +103,8 @@ else:
     ## numeric gid resolves; a name no host has does not, and that is the
     ## whole experiment.
     putEnv("RUNQUOTA_ENDPOINT_GROUP", group)
-    let process = startProcess(daemonPath(), args = ["--socket", socketPath],
+    let process = startProcess(daemonPath(),
+      args = @["--socket", socketPath] & pinnedCpuPressureArgs(),
       options = {poStdErrToStdOut})
     for _ in 0 ..< 400:
       if socketExists(socketPath): break
