@@ -434,6 +434,51 @@ proc liveClassListeners*(): seq[tuple[className: string, fd: cint]] =
     finally:
       release(registryLock)
 
+proc classListenerHasQueuedConnection*(): bool =
+  ## Whether a live class listener has a completed connection queued that the
+  ## accept loop has not taken yet. For the idle exit
+  ## (`runquota_daemon.idleWatchMain`): a connection queued on a class
+  ## socket is a client that has already chosen this daemon, exactly like
+  ## one queued on the shared endpoint.
+  ##
+  ## READ-ONLY, AND SAFE FROM ANOTHER THREAD. Unlike `liveClassListeners` it
+  ## neither drains the change pipe nor closes a retired listener: the
+  ## accept loop stays the one thread that does either. The descriptors are
+  ## polled under `registryLock`, the lock every close of one is made
+  ## under (`liveClassListeners`, `stopClassSockets`), so none of them can
+  ## be closed -- and its number reused -- while it is being polled.
+  ## Retired and dead listeners are skipped: nothing will accept from them.
+  ##
+  ## A ZERO TIMEOUT: one `poll(2)` that never blocks, so the caller may hold
+  ## its own lock across it. `POLLIN` on a listening `AF_UNIX` socket means
+  ## a completed connection is queued
+  ## ([poll(2)](https://man7.org/linux/man-pages/man2/poll.2.html),
+  ## [unix(7)](https://man7.org/linux/man-pages/man7/unix.7.html)). An error
+  ## answers false: the accept loop's own wait is what reports a listener
+  ## that fails.
+  when ClassSocketsServed and defined(posix):
+    if not registryReady:
+      return false
+    acquire(registryLock)
+    try:
+      var descriptors: seq[TPollfd] = @[]
+      for entry in entries:
+        if not entry.retired and not entry.dead and entry.listener.fd >= 0:
+          descriptors.add(TPollfd(fd: entry.listener.fd, events: POLLIN))
+      if descriptors.len == 0:
+        return false
+      while poll(addr descriptors[0], Tnfds(descriptors.len), 0.cint) < 0:
+        if errno != EINTR:
+          return false
+      for descriptor in descriptors:
+        if (descriptor.revents and POLLIN) != 0:
+          return true
+      return false
+    finally:
+      release(registryLock)
+  else:
+    return false
+
 proc acceptOnClassSocket*(fd: cint): AcceptedConnection =
   ## Accept one connection on the class listener `fd`. Raises `OSError`.
   when ClassSocketsServed and defined(posix):

@@ -6451,10 +6451,14 @@ proc cleanupConnection(daemon: var RunQuotaDaemon; context: ConnectionContext) =
 
 var
   retirementLock: Lock
-    ## Guards the three fields below, and nothing else. The INNERMOST lock:
-    ## `retirementAnswer` takes it while `handleRequest` holds the daemon
-    ## lock, so nothing may take the daemon lock while holding this one, and
-    ## it is never held across any I/O.
+    ## Guards the three fields below, and nothing else. Nearly the
+    ## INNERMOST lock: `retirementAnswer` takes it while `handleRequest`
+    ## holds the daemon lock, so nothing may take the daemon lock while
+    ## holding this one, and it is never held across any blocking I/O. The
+    ## one thing taken under it is the class-socket registry's lock, for the
+    ## idle exit's zero-timeout poll of the listeners
+    ## (`idleWatchSeesQueuedConnection`); that module takes nothing of this
+    ## one, so the order cannot invert.
   retirementRequested = false
     ## A `RetireDaemon` was granted: exit once no client connection is open.
   retirementDecided = false
@@ -6622,6 +6626,35 @@ proc retirementAnswer*(daemon: RunQuotaDaemon; peer: PeerIdentity;
 # it on every path, never waits longer than one slice -- and decides then.
 # It runs only when the flag was given: without it there is nothing to watch
 # and no thread exists, which keeps the provisioned service exactly as it was.
+#
+# A CONNECTION ALREADY QUEUED ON THE LISTENER IS USE. `openClientConnections`
+# counts what the accept loop has admitted, and a client whose `connect(2)`
+# has completed sits in the listener's backlog until the loop takes it. If the
+# period ran out in that instant, the decision used to be taken anyway: the
+# loop then accepted the client only to close it unserved, and the client --
+# which had reached a live daemon -- saw "daemon closed the RQSP connection"
+# before its `HelloOk` (reprobuild-pm
+# `issues/2026-11-25-a-client-connecting-while-the-shared-runquotad-idle-exits-gets-daemon-closed-the-rqsp-connection.md`).
+# So before deciding, the watcher asks the shared listener and every live
+# class listener, with a zero-timeout `poll(2)`, whether a connection is
+# queued; if one is, it does not decide, and restarts the period as if a
+# connection had just ended. The accept loop then admits that connection and
+# counts it; should it never be admitted (its peer vanished and the loop read
+# EOF), the period simply runs again from here.
+#
+# WHAT THIS DOES NOT CLOSE. A connection that completes after the poll and
+# before `serve` closes the listener -- microseconds -- is still closed
+# unserved; only giving up the listener before deciding could close that, and
+# the listener is what the next client must still be able to reach if the
+# decision is not taken. The client is what makes that instant correct: a
+# launcher that is closed before its `HelloOk` treats it as a daemon that is
+# going away (the specification's case 3), waits for this process to exit and
+# starts the next one.
+#
+# POSIX ONLY. A named pipe has no backlog to poll (Windows parks in
+# `ConnectNamedPipe` on one instance), so the Windows daemon keeps the
+# decision as it was. A socket-activated daemon is polled like any other: its
+# listener is still a listening socket, systemd's rather than ours.
 # ---------------------------------------------------------------------------
 
 const idleWatchSliceMillis = 200
@@ -6636,6 +6669,35 @@ var
   idleExitAfterSecondsForLog = 0
     ## The configured period, for the log line. Written by `serve` before the
     ## watcher exists, read only by it.
+  idleWatchListenerFd = -1
+    ## The shared listener's descriptor (`acceptWaitHandle`), or -1 when the
+    ## endpoint offers none to poll. Written by `serve` before the watcher
+    ## exists, read only by it. It stays open for as long as the watcher may
+    ## poll it: `serve` closes the listener either after `stopIdleWatch` has
+    ## joined the watcher, or -- for a retirement -- once `retirementDecided`
+    ## is set, after which the watcher, which polls only under
+    ## `retirementLock` and only while that flag is clear, never polls again.
+
+proc idleWatchSeesQueuedConnection(): bool =
+  ## Whether a client's connection is queued on the shared listener or on a
+  ## live class listener, not yet accepted. Called with `retirementLock`
+  ## held; a zero-timeout `poll(2)`, so it never blocks. `POLLIN` on a
+  ## listening `AF_UNIX` socket means a completed connection is queued
+  ## ([poll(2)](https://man7.org/linux/man-pages/man2/poll.2.html)). A
+  ## listener that reports an error is not read as a client: the accept
+  ## loop's own wait reports it.
+  when defined(posix):
+    if idleWatchListenerFd >= 0:
+      var descriptor = TPollfd(fd: cint(idleWatchListenerFd), events: POLLIN)
+      while poll(addr descriptor, Tnfds(1), 0.cint) < 0:
+        if errno != EINTR:
+          break
+      if (descriptor.revents and POLLIN) != 0:
+        return true
+    return classListenerHasQueuedConnection()
+  else:
+    # Named pipes: nothing queued to see (see the section comment).
+    return false
 
 proc idleWatchMain() {.thread.} =
   {.cast(gcsafe).}:
@@ -6649,7 +6711,13 @@ proc idleWatchMain() {.thread.} =
           return
         if openClientConnections == 0:
           let idleFor = inMilliseconds(getMonoTime() - idleSince)
-          if idleFor >= idleExitAfterMillis:
+          if idleFor >= idleExitAfterMillis and
+              idleWatchSeesQueuedConnection():
+            # A CLIENT IS ALREADY IN THE BACKLOG: not idle. The accept loop
+            # admits it next; until then the period restarts, exactly as
+            # when a connection ends (see the section comment).
+            idleSince = getMonoTime()
+          elif idleFor >= idleExitAfterMillis:
             retirementDecided = true
             decideNow = true
           else:
@@ -9468,7 +9536,10 @@ proc serve*(config: DaemonConfig): int =
   captureOpenerRunning = true
   # `--idle-exit-after`: after the accept loop's wake is armed, because the
   # decision is delivered through it, and immediately before the `try` whose
-  # `finally` joins it, so no path out of `serve` leaves it running.
+  # `finally` joins it, so no path out of `serve` leaves it running. The
+  # watcher polls the listener for a queued client before it decides, so it
+  # is handed the descriptor the accept loop waits on.
+  idleWatchListenerFd = listener.acceptWaitHandle
   startIdleWatch(config.idleExitAfterSeconds)
   try:
     # A FAILED ACCEPT IS USUALLY THE HOST TALKING, NOT THE LISTENER DYING.
@@ -9521,17 +9592,25 @@ proc serve*(config: DaemonConfig): int =
         if line.len > 0:
           noteConnectionFailure(line)
       for ready in readiness.readyClass:
+        # ADMITTED BEFORE IT IS ACCEPTED, as on the shared listener below:
+        # see the comment there.
+        if shutdownWasRequested() or not admitConnection():
+          stopNow = true
+          break
         var accepted: AcceptedConnection
         try:
           accepted = acceptOnClassSocket(ready.fd)
         except CatchableError as error:
           # A failed accept on a class socket is the peer's or the host's
-          # problem, as on the shared one; it does not end the loop.
+          # problem, as on the shared one; it does not end the loop. The
+          # admission it took is given back.
+          connectionEnded()
           noteConnectionFailure("runquota accept failed on the socket of " &
             "class " & ready.className & ": " & error.msg)
           continue
-        if shutdownWasRequested() or not admitConnection():
+        if shutdownWasRequested():
           accepted.close()
+          connectionEnded()
           stopNow = true
           break
         enqueueConnection(accepted, ready.className)
@@ -9543,11 +9622,35 @@ proc serve*(config: DaemonConfig): int =
       classListeners = liveClassListeners()
       if not readiness.shared:
         continue
+      # ADMITTED BEFORE IT IS ACCEPTED. The idle watcher decides only when no
+      # connection is counted AND none is queued on a listener; a connection
+      # this loop had taken off the backlog but not yet counted was neither,
+      # and the watcher could decide in that instant and have it closed
+      # unserved (seen once in twenty trials of
+      # `tests/integration/t_idle_exit_queued_connection`). Counting it
+      # first means a waiting client is always one or the other: queued
+      # until this admission, counted from it. A retirement decided before
+      # it leaves the connection queued, and closing the listener closes it,
+      # exactly as accepting and closing it did. An accept that fails gives
+      # the admission back (`connectionEnded`), which restarts the idle
+      # period and, under a requested retirement, may decide it.
+      #
+      # ONLY WHERE THE WAIT ABOVE SAW A QUEUED CONNECTION. A named pipe
+      # offers no descriptor to wait on (`acceptHandle < 0`) and its accept
+      # PARKS until a client arrives; admitting first there would count the
+      # parked accept as an open connection, and no idle exit or retirement
+      # could ever be decided. That endpoint keeps the old order: accept,
+      # then admit.
+      let admittedFirst = acceptHandle >= 0
+      if admittedFirst and not admitConnection():
+        break
       var accepted: AcceptedConnection
       try:
         accepted = listener.acceptNativeConnection()
         consecutiveFailures = 0
       except CatchableError as error:
+        if admittedFirst:
+          connectionEnded()
         if shutdownWasRequested():
           # NOT A FAILURE AND NOT COUNTED AS ONE. An accept that failed
           # while this daemon was already stopping says nothing about the
@@ -9568,11 +9671,14 @@ proc serve*(config: DaemonConfig): int =
         # peer needs, and a peer that connected during a shutdown has to
         # retry against the next daemon whatever this one does.
         accepted.close()
+        if admittedFirst:
+          connectionEnded()
         break
-      if not admitConnection():
-        # RETIREMENT WAS DECIDED between the wait and here. The connection is
-        # closed unserved, exactly like one that arrives during a SIGTERM:
-        # its peer retries against the daemon that follows this one.
+      if not admittedFirst and not admitConnection():
+        # RETIREMENT WAS DECIDED between the wait and here (named pipes
+        # only, see above). The connection is closed unserved, exactly like
+        # one that arrives during a SIGTERM: its peer retries against the
+        # daemon that follows this one.
         accepted.close()
         break
       enqueueConnection(accepted)
