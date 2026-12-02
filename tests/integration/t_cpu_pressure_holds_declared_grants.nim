@@ -167,6 +167,8 @@ when defined(posix):
       check client.rowOf(firstHeld.id)["gate_timer_grant"].getBool()
       check waited >= MaxHoldMillis - 100
       check client.prediction()["gate_timer_grants"].getInt() == 1
+      # The grants per interval in force, as configured.
+      check client.prediction()["pressure_hold_grants"].getInt() == 1
       # ...and the second only about one hold later, not at once, and at the
       # minimum of its 1..4 range, since the gate is still closed.
       var early = session.nextGrant(MaxHoldMillis div 2)

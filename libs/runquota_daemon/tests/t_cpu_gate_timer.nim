@@ -20,6 +20,8 @@
 ##   an opening through as soon as the gate closes again. (The CPU gate's
 ##   own closure is what the admission pass hands it when only that gate
 ##   holds a request.)
+## * THE DEFAULT GRANTS PER INTERVAL are one per eight CPU slots, at
+##   least two; a configured value wins.
 ## * THE OLDEST HELD WAIT IS ONLY OVER WHAT THE LAST PASS HELD. Mutation:
 ##   reading every queued lease's stamp in `oldestGateHeldMillis` reports a
 ##   request that now waits on the ledger.
@@ -144,6 +146,22 @@ suite "the CPU pressure gate's timer":
     check daemon.gateTimerWindowGrants == 1'u32
     check daemon.due(4'u64, 2_210'i64)
     check daemon.gateTimerGrants == 3'u64
+
+  test "the default grants per interval follow the CPU budget":
+    # One per eight CPU slots, at least two; a configured value wins.
+    # Mutations: a fixed default, or dropping the lower bound, fail here.
+    let root = getTempDir() / ("rq-gate-default-" & $getCurrentProcessId())
+    removeDir(root)
+    createDir(root)
+    defer: removeDir(root)
+    var daemon = testDaemon(root, holdGrants = 0'u32)
+    check daemon.effectivePressureHoldGrants() == 2'u32
+    daemon.config.cpuSlots = milliCpu(64000)
+    check daemon.effectivePressureHoldGrants() == 8'u32
+    daemon.config.cpuSlots = milliCpu(1000)
+    check daemon.effectivePressureHoldGrants() == 2'u32
+    daemon.config.pressureHoldGrantsLimit = 3'u32
+    check daemon.effectivePressureHoldGrants() == 3'u32
 
   test "the oldest held wait is over what the last pass held":
     let root = getTempDir() / ("rq-gate-oldest-" & $getCurrentProcessId())
