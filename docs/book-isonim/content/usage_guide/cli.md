@@ -267,11 +267,13 @@ there would count the same work twice, and when the outer command holds the
 whole budget it would wait for ever behind its own parent. So a nested
 `run` or `acquire` takes its width from whatever it runs under.
 
-**Under a lease.** `run`, `acquire -- CMD` and `jobserver` give the command
-they start `RUNQUOTA_PARENT_LEASE` (their lease) and
-`RUNQUOTA_PARENT_CPU_MILLI` (the CPU it was granted). A `run` or `acquire`
-started with them takes a *sub-lease* of that parent instead of a host lease:
-its width comes out of the parent's grant and never from the host's budget.
+**Under a lease.** `run` and `acquire -- CMD` give the command they start
+`RUNQUOTA_PARENT_LEASE` (their lease) and `RUNQUOTA_PARENT_CPU_MILLI` (the CPU
+it was granted). A `run` or `acquire` started with them takes a *sub-lease*
+of that parent instead of a host lease: its width comes out of the parent's
+grant and never from the host's budget. (`jobserver` removes both from its
+command's environment, because its width is already out as tokens, and
+names its lease in `RUNQUOTA_BRIDGE_LEASE` instead; see below.)
 
 - It holds no memory of its own unless `--mem` is given, which is then held
   against the parent's memory.
@@ -303,7 +305,8 @@ joins the bridge instead of asking the host:
   the command first). A client killed with `SIGKILL` loses them.
 - A sub-make with a `-jN` of its own starts a jobserver nearer than the
   bridge's. A client under it runs at width 1 and does not ask the host
-  either.
+  either; a nested `runquota jobserver` there runs its command on its
+  implicit token, with `MAKEFLAGS` still naming the sub-make's jobserver.
 - Variables naming a jobserver that is gone, or a path that is not a FIFO,
   give width 1 and one line on stderr. Such a path is never written.
 - It appears in `runquota leases` as a sub-lease of the bridge's lease of

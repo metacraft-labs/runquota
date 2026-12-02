@@ -39,4 +39,5 @@ done < apps/entrypoints.txt
 # benchmark; its mere existence says nothing about how it was compiled, and a
 # benchmark that reused a debug daemon published a number for a pair of
 # binaries built two different ways.
-printf '%s\n' "${RUNQUOTA_RESOLVED_BUILD_MODE}" > "$(build_apps_mode_stamp)"
+# The mode, and whether the test knobs are in (`apps_mode_label`).
+apps_mode_label "${RUNQUOTA_RESOLVED_BUILD_MODE}" > "$(build_apps_mode_stamp)"

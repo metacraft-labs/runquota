@@ -1476,10 +1476,22 @@ proc runJobserverVerb(args: seq[string];
       " from the command line: an explicit width overrides the jobserver")
 
   when defined(posix):
-    if inheritedJobserver().fifo.len > 0:
+    let inherited = inheritedJobserver()
+    if inherited.fifo.len > 0:
       if options.verbose:
         say("runquota jobserver: joining the jobserver at " &
           getEnv(JobserverFifoEnvVar))
+      return execInPlace(command)
+    if inherited.nearer:
+      # INSIDE A BRIDGE'S TREE, UNDER A NEARER JOBSERVER (a sub-make run
+      # with its own `-jN`): this process's implicit token is that
+      # jobserver's, and the bridge's whole width is out as tokens. The
+      # command runs on the implicit token, `MAKEFLAGS` still naming the
+      # nearer jobserver, as a recursive make joins its parent's. Asking the
+      # host from here would wait behind the bridge for ever.
+      if options.verbose:
+        say("runquota jobserver: inside a jobserver bridge, under a " &
+          "nearer jobserver: running the command on the implicit token")
       return execInPlace(command)
 
     let statsKey =

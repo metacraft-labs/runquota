@@ -43,6 +43,19 @@ resolve_build_mode() {
 # recorded one. `build_apps.sh` is what writes it.
 build_apps_mode_stamp() { echo "build/bin/.build-mode"; }
 
+# The label `build_apps.sh` writes to the stamp for a build in mode $1:
+# the mode, with `+test-knobs` when RUNQUOTA_TEST_KNOBS=1 compiled the apps'
+# test knobs in (`build_apps.sh`). A test build therefore never matches a
+# plain mode: `ensure_apps_built_in_mode` rebuilds over it, and
+# `stage_package_payload.sh` refuses to package it.
+apps_mode_label() {
+  if [ "${RUNQUOTA_TEST_KNOBS:-0}" = 1 ]; then
+    echo "$1+test-knobs"
+  else
+    echo "$1"
+  fi
+}
+
 recorded_apps_mode() {
   local stamp
   stamp="$(build_apps_mode_stamp)"
