@@ -19,8 +19,8 @@
 ## 2. THE TIMER IS SHARED WITH THE CPU GATE: the first held request in order
 ##    that has waited `pressure-max-hold` is granted, and at most one per
 ##    interval host-wide, whichever gate held it. Mutation: a second,
-##    I/O-only timer (or an I/O gate that ignores the shared window,
-##    `gateTimerWindowStartMillis` / `gateTimerWindowGrants`)
+##    I/O-only timer (or an I/O gate that ignores the shared sliding
+##    window, `gateTimerGrantTimes`)
 ##    grants the second held request at once.
 ## 3. THE HYSTERESIS: between low and high the closed gate stays closed;
 ##    below low a held io-heavy request is granted at once. Mutation:
