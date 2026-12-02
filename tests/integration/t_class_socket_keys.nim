@@ -160,6 +160,7 @@ when defined(posix):
 
   import daemon_binary
   import private_daemon_fixture
+  import runquota_protocol
 
   suite "class_socket_keys_daemon":
     test "class_socket_keys_read_and_refused: start and reload":
@@ -197,7 +198,11 @@ when defined(posix):
         stopOwned(daemon)
         removeDir(root)
       let classSocket = root / "class-ci.sock"
-      check isSocket(classSocket)
+      # A daemon serves one socket per class only where `ClassSocketsServed`
+      # (Linux today). Elsewhere it accepts the class block on its one socket
+      # and creates no class socket, so the check below is that it does
+      # exactly what this build promises, not that it serves one.
+      check isSocket(classSocket) == ClassSocketsServed
       for (body, needle) in [
           ("[reservation.ci]\ncpu-milli = 2000\nsocket-mode = \"0644\"\n",
             "socket-mode"),
@@ -212,7 +217,7 @@ when defined(posix):
         check needle in output
         check "unchanged" in output
         # The class socket and the reservation in force are the old ones.
-        check isSocket(classSocket)
+        check isSocket(classSocket) == ClassSocketsServed
         check not isSocket(root / "class-gpu.sock")
         let (statusCode, status) = cli(env, ["status", "--json"])
         check statusCode == 0

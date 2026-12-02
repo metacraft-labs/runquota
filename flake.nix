@@ -938,6 +938,15 @@
               # that defines it, not by a reimplementation in the test. The
               # `cli` output holds promtool alone, without the server.
               pkgs.prometheus.cli
+              # `flock(1)`, a prerequisite the Nix-daemon budget test declares
+              # on Linux and darwin (it serialises its ledger with it). macOS
+              # ships none. Only `flock` is exposed, not the rest of
+              # util-linux: its `kill`, `script`, `getopt` and the like would
+              # shadow the BSD tools the darwin tests run against.
+              (pkgs.runCommand "util-linux-flock" { } ''
+                mkdir -p $out/bin
+                ln -s ${pkgs.util-linux}/bin/flock $out/bin/flock
+              '')
             ]
             ++ pkgs.lib.optionals pkgs.stdenv.isLinux [
               pkgs.zig
