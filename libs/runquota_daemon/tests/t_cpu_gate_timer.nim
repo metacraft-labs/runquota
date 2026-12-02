@@ -20,15 +20,31 @@
 ## * THE OLDEST HELD WAIT IS ONLY OVER WHAT THE LAST PASS HELD. Mutation:
 ##   reading every queued lease's stamp in `oldestGateHeldMillis` reports a
 ##   request that now waits on the ledger.
+## * THE GATE IS DECIDED BEFORE HOST MEMORY, AND ONLY A GRANT TAKES THE
+##   INTERVAL (Linux, through the daemon's own admission pass). Mutations:
+##   asking `hostMemoryAllows` before the gate reads a memory sample in every
+##   pass that holds the request; noting the timer grant before the memory
+##   check lets a request host memory then refuses use up the interval; and
+##   dropping the `grantedOnGateTimer` mark leaves the lease unmarked.
 ##
 ## No mocks: the daemon's own procedures on a daemon built by `initDaemon`;
-## the pressure readings are folded in with the gate's own `observe`.
+## the pressure readings are folded in with the gate's own `observe`. The
+## pass case reads the CPU pressure and host memory from scratch files laid
+## out as the kernel's (`cpuPressureFile`, and `/proc` through the daemon's
+## `RUNQUOTA_PROC_ROOT` test hook), so the figures are exact and change on
+## cue.
 
 import std/[os, sets, tables, unittest]
 
 import runquota_core
 import runquota_daemon {.all.}
 import runquota_daemon/cpu_pressure
+import runquota_daemon/host_config
+import runquota_ipc
+
+const
+  GiB = 1024'u64 * 1024'u64 * 1024'u64
+  MiB = 1024'u64 * 1024'u64
 
 proc testDaemon(root: string): RunQuotaDaemon =
   initDaemon(DaemonConfig(
@@ -113,3 +129,102 @@ suite "the CPU pressure gate's timer":
     daemon.noteGateHeld(8'u64)
     check daemon.gateHeldInLastPass == 1'u64
     check daemon.oldestGateHeldMillis(1_000'i64) == 100'i64
+
+when defined(linux):
+  proc writeMeminfo(procRoot: string; total, available: uint64) =
+    let tmp = procRoot / "meminfo.tmp"
+    writeFile(tmp, "MemTotal:       " & $(total div 1024) & " kB\n" &
+      "MemFree:        " & $(available div 2048) & " kB\n" &
+      "MemAvailable:   " & $(available div 1024) & " kB\n")
+    moveFile(tmp, procRoot / "meminfo")
+
+  proc passDaemon(root: string): RunQuotaDaemon =
+    ## An 8-slot ledger with far more memory than any request, a pressure
+    ## floor of one slot, the CPU pressure read from ``root/cpu`` and host
+    ## memory from ``root/proc``. The caller restores the environment.
+    putEnv("RUNQUOTA_ENDPOINT_SCOPE", "private")
+    putEnv("RUNQUOTA_PROC_ROOT", root / "proc")
+    writeFile(root / "runquotad.toml",
+      "schema = \"runquota.host-config.v1\"\n" &
+      "[memory]\nwarning = \"99\"\ncritical = \"99\"\n")
+    var config = defaultDaemonConfig(unixEndpoint(root / "rq.sock"))
+    config.cpuSlots = milliCpu(8000)
+    config.memoryBytes = bytes(64'u64 * GiB)
+    config.builtinCpuSlots = milliCpu(8000)
+    config.builtinMemoryBytes = bytes(64'u64 * GiB)
+    config.pressureSource = pressureSourceHost
+    config.estimateDbPath = root / "estimates.db"
+    config.observationDbPath = root / "observations.db"
+    config.hostConfigPath = root / "runquotad.toml"
+    config.writeStatsDisabled = true
+    config.resolveBudget(readHostConfig(config.hostConfigPath))
+    config.cpuPressureFile = root / "cpu"
+    config.pressureFloorMilli = 1000'u32
+    config.pressureMaxHoldMillis = 3_600_000'i64
+    config.admissionMaxWaitMillis = 3_600_000'i64
+    result = initDaemon(config)
+    result.sessions[1'u64] = SessionRow(id: sessionId(1'u64), name: "s",
+      peer: PeerIdentity(kind: peerIdentityUser, processId: 4242'u64,
+        userId: 1001'u64, groupId: 1001'u64))
+
+  proc offer(daemon: var RunQuotaDaemon; cpuMilli: int;
+             memory: uint64): uint64 =
+    let lease = daemon.createQueuedLease(sessionId(1'u64),
+      daemon.nextLeaseId, "job", "",
+      resourceVector(milliCpu(cpuMilli), bytes(memory)), priorityNormal,
+      leasePurposeWork)
+    discard daemon.tryPromoteQueued()
+    lease.id.value
+
+  suite "the CPU pressure gate in the admission pass":
+    test "held before host memory is read, and a memory refusal takes no interval":
+      let root = getTempDir() / ("rq-gate-pass-" & $getCurrentProcessId())
+      removeDir(root)
+      createDir(root / "proc")
+      var saved: seq[tuple[name: string, present: bool, value: string]]
+      for name in ["RUNQUOTA_ENDPOINT_SCOPE", "RUNQUOTA_PROC_ROOT"]:
+        saved.add((name, existsEnv(name), getEnv(name)))
+      defer:
+        for entry in saved:
+          if entry.present: putEnv(entry.name, entry.value)
+          else: delEnv(entry.name)
+        removeDir(root)
+      writeFile(root / "cpu", "some avg10=50.00 avg60=0.00 avg300=0.00 " &
+        "total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
+      # 2 GiB available: an 8 GiB request does not fit, though the host
+      # could hold it once memory frees up.
+      writeMeminfo(root / "proc", 64'u64 * GiB, 2'u64 * GiB)
+      var daemon = passDaemon(root)
+
+      # Below the floor nothing is held: the first lease charges two slots.
+      let running = daemon.offer(2000, 100'u64 * MiB)
+      check daemon.leases[running].state == leaseStateGranted
+      # Above it, with the gate closed, the heavy request is held on the
+      # gate, and no pass that holds it reads host memory.
+      let samplesBefore = daemon.memorySamples
+      let heavy = daemon.offer(1000, 8'u64 * GiB)
+      check daemon.cpuPressure.closed
+      check daemon.leases[heavy].state == leaseStateQueued
+      check daemon.gateHeldInLastPass == 1'u64
+      for _ in 1 .. 3:
+        discard daemon.tryPromoteQueued()
+        check daemon.gateHeldInLastPass == 1'u64
+      check daemon.memorySamples == samplesBefore
+
+      # Its time runs out: it goes past the gate to host memory, which
+      # refuses it. That refusal uses no interval.
+      daemon.config.pressureMaxHoldMillis = 0'i64
+      discard daemon.tryPromoteQueued()
+      check daemon.leases[heavy].state == leaseStateQueued
+      check daemon.gateHeldInLastPass == 0'u64
+      check daemon.memorySamples == samplesBefore + 1'u64
+      check daemon.gateTimerGrants == 0'u64
+      check daemon.lastGateTimerGrantMillis == 0'i64
+      check not daemon.leases[heavy].grantedOnGateTimer
+
+      # Memory frees up: it is granted on its timer, and says so.
+      writeMeminfo(root / "proc", 64'u64 * GiB, 40'u64 * GiB)
+      discard daemon.tryPromoteQueued()
+      check daemon.leases[heavy].state == leaseStateGranted
+      check daemon.gateTimerGrants == 1'u64
+      check daemon.leases[heavy].grantedOnGateTimer
