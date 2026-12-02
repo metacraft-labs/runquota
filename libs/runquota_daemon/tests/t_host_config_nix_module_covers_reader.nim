@@ -175,6 +175,8 @@ when defined(posix):
       check DefaultMemoryWarningPct == 90.0
       check DefaultMemoryCriticalPct == 95.0
       check MaxOversubscriptionPermille == 1000'u32
+      # `holdGrants` of the module: `pressure-hold-grants` from 1 to this.
+      check MaxPressureHoldGrants == 1000'u32
       check reservationClassProblem(repeat('a', 64)) == ""
       check reservationClassProblem(repeat('a', 65)) != ""
       check reservationClassProblem("a.b") != ""

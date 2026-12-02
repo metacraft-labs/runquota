@@ -9,9 +9,13 @@
 ## format instead (``runquotad --cpu-pressure-file``), which is how tests
 ## hold the signal where they need it.
 ##
-## WHAT THE GATE DOES. Admission uses the signal to stop doing two things
-## that add load the ledger did not reserve: admitting RECLAIMED work (into
-## CPU predicted free) and WIDENING resizable leases. The gate is a
+## WHAT THE GATE DOES. Admission uses the signal to stop adding load to a
+## host whose processors are already queued for: admitting RECLAIMED work
+## (into CPU predicted free), WIDENING resizable leases, and (since the
+## 2026-12-01 amendment) granting declared widths once RunQuota's leases
+## hold the pressure floor, each held request going past it on a timer. A
+## used processor is used whoever uses it, so RunQuota's own load counts
+## (operator, 2026-12-02). The gate is a
 ## hysteresis, so a reading hovering at one threshold does not flap the
 ## decision on every pass:
 ##
@@ -123,7 +127,8 @@ type
 
   CpuPressureGate* = object
     closed*: bool
-      ## Reclaimed admission and widening are stopped.
+      ## Reclaimed admission and widening are stopped, and declared grants
+      ## above the floor wait on the timer.
     lastSample*: CpuPressureSample
     lastReadMillis*: int64
     read*: bool

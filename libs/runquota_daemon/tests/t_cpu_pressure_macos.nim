@@ -47,7 +47,9 @@ suite "run-queue pressure from the load average":
       DefaultPressureHighPct
     check queuePressureFromLoad(16.0 * 1.25, 16).someAvg10Pct <
       DefaultPressureHighPct
-    # One waiting thread per core reads the scale itself.
+    # The calibrated scale (2026-12-02), and one waiting thread per core
+    # reads the scale itself.
+    check QueuePressureScale == 70.0
     check abs(queuePressureFromLoad(32.0, 16).someAvg10Pct -
       QueuePressureScale) < 1e-9
 

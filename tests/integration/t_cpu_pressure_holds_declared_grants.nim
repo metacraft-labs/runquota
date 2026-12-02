@@ -24,7 +24,7 @@
 ##    was granted on the timer. A `RequestLease` arriving meanwhile cannot
 ##    wait: it is refused with the gate's reason. Mutations: never granting
 ##    on the timer (`gateTimerDue` always false) leaves both queued;
-##    dropping the per-interval bound (`gateTimerWindowStartMillis`)
+##    dropping the per-interval bound (`gateTimerGrantsWithin`)
 ##    grants the second at once; not holding a request that cannot wait
 ##    grants the `RequestLease`; not marking the lease
 ##    (`noteGateTimerGrant`) fails `gate_timer_grant`.

@@ -5724,17 +5724,24 @@ proc cpuGateInForce(daemon: var RunQuotaDaemon; now: int64;
   daemon.refreshCpuPressure(now)
   daemon.gateClosedNow()
 
+proc gateTimerGrantsWithin(daemon: RunQuotaDaemon; now: int64): uint32 =
+  ## Timer grants made in the last `pressure-max-hold`, sliding: the
+  ## window ends now, not at a boundary fixed by its first grant.
+  for at in daemon.gateTimerGrantTimes:
+    if now - at < daemon.config.pressureMaxHoldMillis:
+      inc result
+
 proc gateTimerDue(daemon: var RunQuotaDaemon; id: uint64; now: int64;
                   closedAtMillis: int64): bool =
   ## NO STARVATION: whether a request the gate holds has waited long enough
   ## to go past it. Each held request records when the gate first held it
   ## (`gateHeldSinceMillis`, per request, so reordering by fairness does
   ## not restart a wait). One whose time has run out may pass while fewer
-  ## than `pressure-hold-grants` did in the current `pressure-max-hold`
-  ## interval host-wide; the first such requests in admission order that
-  ## the rest of the pass grants take the slots (`noteGateTimerGrant`), so
-  ## under pressure that never lifts that many leases per interval still
-  ## reach every waiter in order. This only asks: a request then refused
+  ## than `pressure-hold-grants` passed in the last `pressure-max-hold`
+  ## host-wide (a sliding window, `gateTimerGrantsWithin`); the first such
+  ## requests in admission order that the rest of the pass grants take the
+  ## slots (`noteGateTimerGrant`), so under pressure that never lifts that
+  ## many leases per interval still reach every waiter in order. This only asks: a request then refused
   ## for host memory has used nothing.
   ##
   ## A request that cannot wait (`RequestLease`) is stamped here and
@@ -5752,16 +5759,16 @@ proc gateTimerDue(daemon: var RunQuotaDaemon; id: uint64; now: int64;
   ## second gate closing while the first held it all along does not restart
   ## it (a gate that flaps each `pressure-max-hold` would otherwise starve
   ## it). With the CPU gate alone that is the CPU gate's own closure. The
-  ## host-wide interval is shared too: gates neither each let one request
+  ## host-wide window is shared too: gates neither each let
+  ## `pressure-hold-grants` requests
   ## through per interval nor starve one between them.
   let since = daemon.leases[id].gateHeldSinceMillis
   if since == 0'i64 or since < closedAtMillis:
     daemon.leases[id].gateHeldSinceMillis = max(now, 1'i64)
     return false
   let hold = daemon.config.pressureMaxHoldMillis
-  now - since >= hold and (daemon.gateTimerWindowStartMillis == 0'i64 or
-    now - daemon.gateTimerWindowStartMillis >= hold or
-    daemon.gateTimerWindowGrants < daemon.effectivePressureHoldGrants())
+  now - since >= hold and
+    daemon.gateTimerGrantsWithin(now) < daemon.effectivePressureHoldGrants()
 
 proc noteGateHeld(daemon: var RunQuotaDaemon; id: uint64) =
   ## The gate held this request in this pass: counted, and named in its
@@ -5770,15 +5777,16 @@ proc noteGateHeld(daemon: var RunQuotaDaemon; id: uint64) =
   daemon.gateHeldIds.incl(id)
 
 proc noteGateTimerGrant(daemon: var RunQuotaDaemon; id: uint64; now: int64) =
-  ## A request goes past the closed gate on its timer: it takes a slot of
-  ## the current interval (the first after an interval ran out starts a new
-  ## one), and the lease says how it was granted.
-  if daemon.gateTimerWindowStartMillis == 0'i64 or
-      now - daemon.gateTimerWindowStartMillis >=
-        daemon.config.pressureMaxHoldMillis:
-    daemon.gateTimerWindowStartMillis = max(now, 1'i64)
-    daemon.gateTimerWindowGrants = 0'u32
-  inc daemon.gateTimerWindowGrants
+  ## A request goes past the closed gate on its timer: its time joins the
+  ## sliding window (grants older than `pressure-max-hold` leave it), and
+  ## the lease says how it was granted.
+  let hold = daemon.config.pressureMaxHoldMillis
+  var kept: seq[int64]
+  for at in daemon.gateTimerGrantTimes:
+    if now - at < hold:
+      kept.add(at)
+  kept.add(now)
+  daemon.gateTimerGrantTimes = kept
   inc daemon.gateTimerGrants
   daemon.leases[id].grantedOnGateTimer = true
 
