@@ -161,7 +161,8 @@
 ## file in its own arm directory through the daemon's supported
 ## `--cpu-pressure-file` override (`tests/support/pinned_cpu_pressure`), so
 ## neither arm's admission, and so no verdict, depends on the shared host's
-## own CPU pressure. An arm's `extraArgs` come later and win.
+## own CPU pressure. The I/O pressure input (`--io-pressure-file`) reads the
+## same file. An arm's `extraArgs` come later and win.
 
 import std/[algorithm, cpuinfo, json, monotimes, options, os, strutils, tempfiles, times]
 
@@ -941,7 +942,14 @@ proc startDaemon*(cfg: GateConfig; root: string; arm: Arm; switches: string;
       "--cpu-milli", $cfg.cpuMilli,
       "--memory-bytes", $cfg.memoryBytes,
       "--measurement", switches]
-    args.add(pinnedCpuPressureArgs(dir))
+    let pinned = pinnedCpuPressureArgs(dir)
+    args.add(pinned)
+    # THE I/O PRESSURE INPUT IS PINNED TOO, to the same zero-pressure PSI
+    # file (it carries both lines). An arm that takes `io-pressure` reads it
+    # in every pass that judges an io-heavy request, at the cost of reading
+    # `/proc/pressure/io`, and a busy shared disk cannot hold that arm's
+    # actions and pass for overhead.
+    args.add(["--io-pressure-file", pinned[^1]])
     args.add(extraArgs)
     # `metrics-export` writes a file only where one is named, and refuses an
     # `=on` that names none; the arm that takes it writes into its own

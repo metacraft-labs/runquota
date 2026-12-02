@@ -2189,7 +2189,7 @@ proc waitingDiagnostic(daemon: var RunQuotaDaemon;
       $daemon.ioPressure.lastSample.someAvg10Pct & "%, and this request is " &
       $lease.effectiveIoClass & (if lease.ioClassLearned: ", learned" else: "") &
       "); a request held for admission.pressure-max-hold is let through, " &
-      "one per interval")
+      "admission.pressure-hold-grants of them per interval")
   if lease.id.value in daemon.ioGateHeldIds:
     # Held by the I/O pressure gate: the disk is saturated and this request
     # would add to its queue. Work that is not I/O-heavy goes ahead.
@@ -2200,7 +2200,7 @@ proc waitingDiagnostic(daemon: var RunQuotaDaemon;
       "%) and this request is " & $lease.effectiveIoClass &
       (if lease.ioClassLearned: " (learned for its command)" else: "") &
       "; a request held for admission.pressure-max-hold is let through, " &
-      "one per interval")
+      "admission.pressure-hold-grants of them per interval")
   if lease.id.value in daemon.gateHeldIds:
     # Fits the ledger, held by the CPU pressure gate.
     return diagnostic(diagDenied, "waiting on CPU pressure",

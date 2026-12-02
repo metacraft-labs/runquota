@@ -172,9 +172,10 @@ closes above `io-pressure-high` (default 60) and opens below
 class is `io-heavy` or `exclusive-io` waits (`waiting on I/O pressure`),
 and every other request is admitted as before, so idle processors keep
 filling with work that does not need the disk. It has no floor, and it
-shares `pressure-max-hold` with the CPU gate: one timer per request,
-whichever gate held it, and at most one request let through per interval
-host-wide. Reading the signal is the `io-pressure` measurement, off by
+shares `pressure-max-hold` and `pressure-hold-grants` with the CPU gate:
+one timer per request, whichever gate held it, and at most
+`pressure-hold-grants` requests let through per interval host-wide, by
+either gate. Reading the signal is the `io-pressure` measurement, off by
 default: start the daemon with `--measurement io-pressure=on` to use the
 gate. `runquota status --json` reports it under `io_pressure`.
 

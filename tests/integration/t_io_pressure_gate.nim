@@ -19,7 +19,8 @@
 ## 2. THE TIMER IS SHARED WITH THE CPU GATE: the first held request in order
 ##    that has waited `pressure-max-hold` is granted, and at most one per
 ##    interval host-wide, whichever gate held it. Mutation: a second,
-##    I/O-only timer (or an I/O gate that ignores `lastGateTimerGrantMillis`)
+##    I/O-only timer (or an I/O gate that ignores the shared window,
+##    `gateTimerWindowStartMillis` / `gateTimerWindowGrants`)
 ##    grants the second held request at once.
 ## 3. THE HYSTERESIS: between low and high the closed gate stays closed;
 ##    below low a held io-heavy request is granted at once. Mutation:
@@ -64,7 +65,10 @@ when defined(posix):
     writeFile(root / "host.toml", "schema = \"runquota.host-config.v1\"\n" &
       "[admission]\n" &
       "pressure-floor = \"2000\"\n" &
-      "pressure-max-hold = \"" & $MaxHoldMillis & "ms\"\n")
+      "pressure-max-hold = \"" & $MaxHoldMillis & "ms\"\n" &
+      # ONE timer grant per interval, so the cases below can tell the bound
+      # (the default lets one per 8 CPU slots, at least 2).
+      "pressure-hold-grants = \"1\"\n")
     writePsi(root / "cpu-pressure", 0.0, 0.0)
     writePsi(root / "io-pressure", 0.0, 0.0)
     launchOwned(root, socket, privateEnv(socket),
