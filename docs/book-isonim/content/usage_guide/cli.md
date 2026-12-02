@@ -25,7 +25,7 @@ usage:
   runquota stats capture [--json]
   runquota stats top [KEY] [--limit N] [--all-users] [--all-profiles] [--json]
   runquota stats export [KEY] [--limit N] [--all-users] [--all-profiles] [--json]
-  runquota run [--width N|MIN:PREF] [--stats-key KEY] [--adapter NAME|none|list] [--verbose] -- COMMAND [ARG...]
+  runquota run [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--adapter NAME|none|list] [--verbose] -- COMMAND [ARG...]
   runquota jobserver [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--verbose] -- COMMAND [ARG...]
   runquota acquire --cpu MILLI --mem SIZE [--label TEXT] [--machine ID] [--stats-key KEY] [--benchmark] [-- COMMAND [ARG...]]
 ```
@@ -203,6 +203,10 @@ runquota acquire --cpu 4000 --mem 2gib -- cargo build --release
 | `--benchmark` | off | Marks the lease as a benchmark and waits for a grant rather than giving up if queued. |
 | `-- COMMAND [ARG...]` | none | Everything after `--` is the command. |
 
+Started inside another lease or a jobserver bridge, `acquire` takes its share
+from that instead of asking the host: see [nesting under
+`run`](#inside-another-lease-or-a-jobserver-bridge).
+
 **Exit codes.** With a command, you get the child's exit code, or `128 +
 signal` if it was killed — `acquire` is transparent, so it can sit inside an
 existing pipeline without changing its meaning. Without a command it takes the
@@ -243,6 +247,7 @@ runquota run --adapter list
 | Flag | Default | Notes |
 |---|---|---|
 | `--width N` / `--width MIN:PREF` | `1:` host CPUs, at most 8 | `N` alone is a fixed width. With a range, the daemon grants the widest width in `MIN..PREF` that is free, at least `MIN`, and the command waits while not even `MIN` is free. Against a daemon too old to grant ranges, `run` asks for `PREF` slots and, if refused, retries at half, down to `MIN`. `MIN:` keeps the default `PREF`, `:PREF` keeps `MIN` at 1. A fixed width the budget cannot grant fails with exit 1 and the command does not run. |
+| `--mem SIZE` | 128 MiB | Memory the lease declares. Inside another lease, none of its own unless given (see [nesting](#inside-another-lease-or-a-jobserver-bridge)). |
 | `--stats-key KEY` | `run/<program>@<project>` | Keys the recorded row and the [estimate](/getting_started/concepts#estimate) lookup. The default is the program's base name plus the name of the nearest enclosing git checkout of the working directory (or of the directory itself). |
 | `--adapter NAME` | detected | `nim`, `go`, `nextest`, `nix`, `pnpm`, `yarn`, `playwright`, `npm`; `none` leaves the command line alone and only holds the lease; `list` prints the table and exits. |
 | `--verbose`, `-v` | off | Print the chosen width, what the adapter did and the final command line to stderr. |
@@ -253,6 +258,68 @@ The command also gets two environment variables whatever the adapter:
 `RUNQUOTA_RUN_WIDTH` (the grant in slots, for scripts and tools no adapter
 covers) and `RUNQUOTA_RUN_STATS_KEY`. A `RUNQUOTA_SESSION` group exported by a
 launcher is joined, as for every other client.
+
+### Inside another lease or a jobserver bridge
+
+A build often runs `runquota run` or `runquota acquire` for steps of its own
+while it is itself running under one. Asking the host for a second lease
+there would count the same work twice, and when the outer command holds the
+whole budget it would wait for ever behind its own parent. So a nested
+`run` or `acquire` takes its width from whatever it runs under.
+
+**Under a lease.** `run`, `acquire -- CMD` and `jobserver` give the command
+they start `RUNQUOTA_PARENT_LEASE` (their lease) and
+`RUNQUOTA_PARENT_CPU_MILLI` (the CPU it was granted). A `run` or `acquire`
+started with them takes a *sub-lease* of that parent instead of a host lease:
+its width comes out of the parent's grant and never from the host's budget.
+
+- It holds no memory of its own unless `--mem` is given, which is then held
+  against the parent's memory.
+- Its minimum width is lowered to the parent's grant, so `--width 4` under a
+  2-slot parent runs at width 2 rather than being refused.
+- A request the parent can never hold (more memory than the parent has, or a
+  minimum wider than the parent when `RUNQUOTA_PARENT_CPU_MILLI` is absent)
+  exits **1** at once without running the command.
+- A `RUNQUOTA_PARENT_LEASE` naming a lease that has ended (or another
+  user's) is said on stderr, and the client takes an ordinary lease.
+
+**Inside a jobserver bridge.** A [`runquota jobserver`](#runquota-jobserver)
+hands its whole width out as jobserver tokens, and its command finds them
+through `MAKEFLAGS`. A `run` or `acquire` started in that command's tree
+joins the bridge instead of asking the host:
+
+- It holds one implicit token, as every jobserver client does, so it can
+  always start.
+- It takes more tokens only when it passes the width to its command
+  explicitly, through an [adapter](#adapters) (`nim c --parallelBuild:N`,
+  `go test -p N`, ...): then it takes what is free, up to `PREF`, within a
+  tenth of a second, and never waits longer for more.
+- Otherwise it runs at **width 1** and leaves the bridge's tokens to its
+  command. make, cargo and ninja find the bridge through `MAKEFLAGS` and take
+  the tokens themselves, so `runquota run -- make` inside a 4-wide bridge
+  still runs four jobs.
+- The tokens it took go back when the command ends, fails or cannot start,
+  and when `run` is sent a signal that would end it (it passes the signal to
+  the command first). A client killed with `SIGKILL` loses them.
+- A sub-make with a `-jN` of its own starts a jobserver nearer than the
+  bridge's. A client under it runs at width 1 and does not ask the host
+  either.
+- Variables naming a jobserver that is gone, or a path that is not a FIFO,
+  give width 1 and one line on stderr. Such a path is never written.
+- It appears in `runquota leases` as a sub-lease of the bridge's lease of
+  one thousandth of a slot and 4 KiB, which the bridge names to its command
+  in `RUNQUOTA_BRIDGE_LEASE`. That records the run under its stats key and
+  takes nothing from the host's budget.
+
+> **Scripts that size themselves from `RUNQUOTA_RUN_WIDTH` run serially
+> inside a bridge.** A command no adapter recognises gets width 1 there,
+> because the bridge's tokens stay with its own jobserver clients. Give such
+> a command an adapter, or run it outside the bridge.
+
+`acquire` passes its command no width, so inside a bridge it always holds
+only its implicit token. `--mem` is ignored there, with a notice, because the
+bridge's lease holds the memory. `acquire --benchmark`, and `acquire` without
+a command, still ask the host, inside a lease or a bridge.
 
 ### Adapters
 
@@ -604,11 +671,14 @@ parent's grant and never from the host's budget, so a nested build cannot
 wait on the host behind its own parent. The daemon fits the sub-lease's width
 to what the parent's other sub-leases leave and queues it while not even the
 minimum fits. A parent that is unknown, has ended or belongs to another user
-makes `jobserver` fall back to an ordinary lease (and say so); a width larger
-than the parent's is refused. Inside a bridge, the jobserver is the nesting
-mechanism: the command does not get `RUNQUOTA_PARENT_LEASE`, and a
-`runquota jobserver` started inside it joins the existing jobserver and takes
-no lease of its own, as a recursive make does. A sub-lease keeps its granted width for the command's
+makes `jobserver` fall back to an ordinary lease (and say so). A minimum wider
+than the parent is lowered to the parent's grant when the parent named it in
+`RUNQUOTA_PARENT_CPU_MILLI`, and refused when it did not. Inside a bridge, the
+jobserver is the nesting mechanism: the command does not get
+`RUNQUOTA_PARENT_LEASE`, a `runquota jobserver` started inside it joins the
+existing jobserver and takes no lease of its own, as a recursive make does,
+and a `runquota run` or `acquire` joins it as [`run`
+describes](#inside-another-lease-or-a-jobserver-bridge). A sub-lease keeps its granted width for the command's
 lifetime.
 
 **The width moves while the command runs.** An ordinary (not nested) lease is

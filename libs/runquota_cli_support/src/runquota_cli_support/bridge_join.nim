@@ -31,6 +31,12 @@
 ##      is not used and never written: the client says so once and runs at
 ##      width 1 on its implicit token, as GNU make runs `-j1` when its
 ##      jobserver is unavailable. It never asks the host.
+##    - A NEARER JOBSERVER keeps it inside the bridge too. When the bridge's
+##      marker is set but the first variable naming a jobserver names
+##      another one (a sub-make run with its own `-jN`), its implicit token
+##      belongs to that jobserver: it runs at width 1, takes no bridge
+##      tokens, and never asks the host, which a full bridge has left with
+##      nothing (`InheritedJobserver.nearer`).
 ## 2. The record. It reports itself to the daemon as a REPORTING-ONLY
 ##    sub-lease of the bridge's lease (`RUNQUOTA_BRIDGE_LEASE`;
 ##    `requestReportingSubLease`): one thousandth of a slot and 4 KiB, taken
@@ -47,19 +53,26 @@
 ##    covering it.
 ## 4. The tokens go back as the command ends: on success, on failure, when
 ##    it cannot be started, and when the client is sent a signal whose
-##    default would end it (`ReturnSignals`). While the command runs, such a
-##    signal is forwarded to it, and the tokens go back when it ends; SIGINT
-##    and SIGQUIT, which a terminal already sends the command (it shares the
-##    client's process group), are not sent a second time. Before the
-##    command runs, the signal ends the collecting of tokens, the tokens
-##    read go back, and the client exits 128 + the signal. A signal the
-##    client inherited IGNORED stays ignored (`nohup`, a background job's
-##    SIGINT): its command inherits that, as it would without the client.
+##    default would end it (`forwardedSignals`, `keyboardSignals`). While
+##    the command runs, such a signal is forwarded to it, and the tokens go
+##    back when it ends; SIGINT and SIGQUIT, which a terminal already sends
+##    the command (it shares the client's process group), are not sent a
+##    second time. Before the command runs, the signal ends the collecting
+##    of tokens, the tokens read go back, and the client exits 128 + the
+##    signal. A signal the client inherited IGNORED is set ignored again
+##    explicitly (`nohup`, a background job's SIGINT): the Nim runtime
+##    replaced SIGINT with a handler of its own at startup, and leaving that
+##    in place would let SIGINT end the client with its tokens unreturned.
+##    SIGPIPE cannot end the client at all: the runtime ignores it at
+##    startup (a write to a closed pipe returns EPIPE), so it is not
+##    handled here, and the launch restores its default for the command.
 ##
 ## A client killed by SIGKILL (or stopped and never continued) loses its
 ## tokens, as any jobserver client does; nothing can run in it then. The
 ## bridge counts what came back when its command ends.
-import std/[monotimes, options, os, strutils, times]
+import std/[monotimes, options, os, times]
+when defined(runquotaTestKnobs):
+  import std/strutils
 when defined(posix):
   import std/posix
 
@@ -84,13 +97,17 @@ type
   CommandForWidth* = proc (width: int): CommandSpec {.closure.}
     ## Builds the command for the width the client took.
 
-const
-  TokenWaitTestVar = "RUNQUOTA_TEST_TOKEN_WAIT_MS"
-    ## Test-only: milliseconds a client collects tokens instead of
-    ## `TokenWaitMillis`, clamped to `MaxTokenWaitTestMillis` and said on
-    ## stderr when applied. The real wait is too short for a test to send a
-    ## signal into it reliably.
-  MaxTokenWaitTestMillis = 10_000
+when defined(runquotaTestKnobs):
+  const
+    TokenWaitTestVar = "RUNQUOTA_TEST_TOKEN_WAIT_MS"
+      ## Test-only, and compiled only into a test build
+      ## (`-d:runquotaTestKnobs`, which `scripts/run_tests.sh` asks
+      ## `scripts/build_apps.sh` for): milliseconds a client collects tokens
+      ## instead of `TokenWaitMillis`, clamped to `MaxTokenWaitTestMillis`
+      ## and said on stderr when applied. The real wait is too short for a
+      ## test to send a signal into it reliably. A shipped binary ignores
+      ## the variable.
+    MaxTokenWaitTestMillis = 10_000
 
 const TokenWaitMillis* = 100
   ## How long a client collects free tokens before it starts its command
@@ -114,10 +131,11 @@ when defined(posix):
     ## a signal handler may touch nothing else.
 
   let
-    forwardedSignals = [SIGTERM, SIGHUP, SIGALRM, SIGPIPE, SIGUSR1, SIGUSR2,
-      SIGXCPU, SIGXFSZ]
+    forwardedSignals = [SIGTERM, SIGHUP, SIGALRM, SIGUSR1, SIGUSR2, SIGXCPU,
+      SIGXFSZ]
       ## Signals whose default would end the client with its tokens unread
-      ## back, sent to the command while it runs.
+      ## back, sent to the command while it runs. Not SIGPIPE, which the
+      ## runtime ignores (module header).
     keyboardSignals = [SIGINT, SIGQUIT]
       ## The same, but sent by a terminal to the whole foreground process
       ## group, the command included: not sent to it a second time.
@@ -140,8 +158,10 @@ when defined(posix):
   proc ignoredAtStart(sig: cint): bool =
     ## Whether `sig` was ignored when this process started. SIGINT and
     ## SIGQUIT are asked of `runquota_process.inheritedIgnored`, recorded
-    ## before the Nim runtime replaced SIGINT; the runtime leaves the
-    ## others alone, so their current disposition is the inherited one.
+    ## before the Nim runtime replaced SIGINT with its own handler. The
+    ## runtime sets no other signal this module handles (it ignores
+    ## SIGPIPE, which is not handled here), so for those the current
+    ## disposition is the inherited one.
     if sig == SIGINT or sig == SIGQUIT:
       return inheritedIgnored(sig)
     var current: Sigaction
@@ -149,24 +169,38 @@ when defined(posix):
       current.sa_handler == SIG_IGN
 
   proc installBridgeSignals() =
-    # Handlers, not SIG_IGN: an ignored disposition survives exec and the
-    # command would inherit it. One inherited ignored is left as it is.
+    # Handlers, not SIG_IGN, for a signal the client was not told to
+    # ignore: an ignored disposition survives exec and the command would
+    # inherit it. One it inherited ignored is set ignored EXPLICITLY: for
+    # SIGINT the runtime's own handler is in place by now, and that handler
+    # would end the client with its tokens unreturned.
     for sig in forwardedSignals:
-      if not ignoredAtStart(sig): signal(sig, onReturnSignal)
+      if ignoredAtStart(sig): signal(sig, SIG_IGN)
+      else: signal(sig, onReturnSignal)
     for sig in keyboardSignals:
-      if not ignoredAtStart(sig): signal(sig, onKeyboardSignal)
+      if ignoredAtStart(sig): signal(sig, SIG_IGN)
+      else: signal(sig, onKeyboardSignal)
 
   proc tokenWaitMillis(who: string): int =
-    ## `TokenWaitMillis`, or the test knob's value (said when applied).
+    ## `TokenWaitMillis`, or in a test build the test knob's value (said
+    ## when applied).
     result = TokenWaitMillis
-    let text = getEnv(TokenWaitTestVar)
-    if text.len > 0:
-      try:
-        result = max(0, min(parseInt(text), MaxTokenWaitTestMillis))
-        stderr.writeLine(who & ": test knob " & TokenWaitTestVar & "=" &
-          $result & " applied")
-      except ValueError:
-        discard
+    when defined(runquotaTestKnobs):
+      let text = getEnv(TokenWaitTestVar)
+      if text.len > 0:
+        try:
+          result = max(0, min(parseInt(text), MaxTokenWaitTestMillis))
+          stderr.writeLine(who & ": test knob " & TokenWaitTestVar & "=" &
+            $result & " applied")
+        except ValueError:
+          discard
+
+  proc pathExists(path: string): bool =
+    ## Whether anything is at `path`, a FIFO included (`lstat`). Nim's
+    ## `fileExists` answers only for regular files, and so called a live
+    ## bridge's FIFO missing.
+    var info: Stat
+    lstat(path.cstring, info) == 0
 
   type BridgeTokens* = object
     ## Tokens read from a bridge's FIFO, held until they are given back.
@@ -281,14 +315,21 @@ when defined(posix):
     # MIN is not waited for here: the implicit token is the minimum.
     discard minWidth
     let wanted =
-      if explicitWidth: bridgeWidthWanted(preferredWidth, jobserver.jobs)
+      if explicitWidth and not jobserver.nearer:
+        bridgeWidthWanted(preferredWidth, jobserver.jobs)
       else: 1
     installBridgeSignals()
     var why = ""
     var tokens = BridgeTokens(fd: -1)
-    if wanted > 1:
+    if jobserver.nearer:
+      # The bridge's FIFO is not this process's jobserver: nothing to open
+      # or check.
+      if verbose:
+        stderr.writeLine(who & ": inside a jobserver bridge, under a " &
+          "nearer jobserver: running at width 1 on the implicit token")
+    elif wanted > 1:
       tokens.fd = openBridgeFifo(jobserver.fifo, why)
-    elif not fileExists(jobserver.fifo) and not symlinkExists(jobserver.fifo):
+    elif not pathExists(jobserver.fifo):
       # Nothing taken, so nothing opened; a path that is gone is still said.
       why = "it does not exist"
     defer: tokens.giveTokensBack()
@@ -301,7 +342,7 @@ when defined(posix):
       result.code = 128 + int(pendingSignal)
       return
     result.width = 1 + tokens.held.len
-    if verbose and why.len == 0:
+    if verbose and why.len == 0 and not jobserver.nearer:
       stderr.writeLine(who & ": joined the jobserver at " & jobserver.fifo &
         ": width " & $result.width & " (" & $tokens.held.len &
         " tokens and the implicit one" &

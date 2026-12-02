@@ -1134,7 +1134,7 @@ proc runDebugAcquire(args: seq[string]): int =
         stdout.write(run.completion.stdout)
         stderr.write(run.completion.stderr)
       run.code
-    if joinsBridge and jobserver.fifo.len > 0:
+    if joinsBridge and (jobserver.fifo.len > 0 or jobserver.nearer):
       return acquireInsideBridge()
   # NO DAEMON IS NOT AN ERROR (OS-4, §"Standalone mode"). The CodeTracer
   # test runner explicitly MAY run without RunQuota and Reprobuild has
@@ -1220,7 +1220,8 @@ proc runDebugAcquire(args: seq[string]): int =
         # is nothing to wait behind, and a leftover variable must not make
         # the command unrunnable.
         when defined(posix):
-          let toBridge = command.len > 0 and jobserver.fifo.len > 0
+          let toBridge = command.len > 0 and
+            (jobserver.fifo.len > 0 or jobserver.nearer)
         else:
           let toBridge = false
         stderr.writeLine("runquota acquire: " & ParentLeaseEnvVar & "=" &

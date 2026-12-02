@@ -456,7 +456,9 @@ proc runRun*(args: seq[string];
   let parent = parentLeaseFromEnvironment()
   when defined(posix):
     let jobserver = inheritedJobserver()
-    if parent.isNone and jobserver.fifo.len > 0:
+    # Inside a bridge's tree: joined to it, or under a nearer jobserver
+    # inside it. Either way the host is not asked.
+    if parent.isNone and (jobserver.fifo.len > 0 or jobserver.nearer):
       return runInsideBridge(options, statsKey, adapterIndex, clientVersion,
         jobserver)
 
@@ -522,11 +524,12 @@ proc runRun*(args: seq[string];
         stderr.writeLine("runquota run: " & ParentLeaseEnvVar & "=" &
           $parent.get().value & " cannot be used (" & refusal.msg & ")" &
           (when defined(posix):
-            (if jobserver.fifo.len > 0: "; joining the jobserver bridge"
+            (if jobserver.fifo.len > 0 or jobserver.nearer:
+               "; joining the jobserver bridge"
              else: "; taking a host lease")
            else: "; taking a host lease"))
         when defined(posix):
-          if jobserver.fifo.len > 0:
+          if jobserver.fifo.len > 0 or jobserver.nearer:
             session.closeSession()
             client.close()
             return runInsideBridge(options, statsKey, adapterIndex,

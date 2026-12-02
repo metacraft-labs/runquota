@@ -52,9 +52,16 @@ proc jobCountOfMakeflags*(makeflags: string): int =
 
 type
   InheritedJobserver* = object
-    ## The bridge's jobserver this process runs inside, or none (`fifo` "").
+    ## The bridge's jobserver this process runs inside (`fifo`), or none
+    ## (`fifo` ""), and whether it is inside a bridge's tree all the same
+    ## under a nearer jobserver (`nearer`).
     fifo*: string
     jobs*: int ## the bridge's `-jN`: its width at its command's start; 0 unknown
+    nearer*: bool
+      ## The bridge's marker is set, but the first variable naming a
+      ## jobserver names another one: a tool between the bridge and this
+      ## process (a sub-make run with its own `-jN`) started its own, and
+      ## this process's implicit token belongs to that one. `fifo` is "".
 
 proc namesAJobserver*(makeflags: string): bool =
   ## Whether a `MAKEFLAGS` names any jobserver at all: a FIFO, a pipe's
@@ -83,4 +90,4 @@ proc inheritedJobserver*(): InheritedJobserver =
       if joinsInheritedBridge(flags, marker):
         return InheritedJobserver(fifo: marker,
           jobs: jobCountOfMakeflags(flags))
-      return
+      return InheritedJobserver(nearer: marker.len > 0)
