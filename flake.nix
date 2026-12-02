@@ -769,6 +769,20 @@
               pkgs.dpkg
               pkgs.rpm
               pkgs.libarchive
+            ]
+            # `flock(1)` ON DARWIN, AND NOTHING ELSE FROM UTIL-LINUX. macOS
+            # ships no `flock`, and `t_nix_daemon_builds_within_budget`'s
+            # builder takes its ledger lock with it (a missing prerequisite
+            # fails the test). util-linux's darwin `bin` output also carries
+            # `hexdump`, `getopt`, `renice` and more, which would shadow the
+            # BSD tools the rest of the shell and the scripts expect, so only
+            # `flock` is linked onto PATH. On Linux the host's util-linux,
+            # part of every distribution's base system, provides it.
+            ++ pkgs.lib.optionals pkgs.stdenv.isDarwin [
+              (pkgs.runCommand "flock-only" { } ''
+                mkdir -p $out/bin
+                ln -s ${pkgs.util-linux.bin}/bin/flock $out/bin/flock
+              '')
             ];
             inherit (buildSourceEnv) REPROBUILD_PACKAGES_ROOT SHM_LEASE_SRC RUNQUOTA_SQLITE_LIBRARY;
             # The pinned Reprobuild's source tree. The flakeRef carries the

@@ -444,12 +444,20 @@ when defined(linux) or defined(macosx):
         check line.startsWith("# ") or line.startsWith("@nix ")
 
     test "every_try_is_answered_in_bound":
+      # THE BUDGET IS ONE BUILD'S WIDTH, ON EVERY HOST. The hook caps a
+      # lease at the host's CPUs (`leaseCpusFor`, the cores a build can use),
+      # so on a host with fewer than 4 CPUs (GitHub's 3-CPU macOS runner) a
+      # `cores = 4` build leased 3000 milli-CPU of a 4000 budget and "takes
+      # the whole budget" did not hold. Budget and cores are both this
+      # width, so one build takes exactly the whole budget wherever it runs,
+      # and every grant below is that width.
+      let width = min(4, hostCpuCount())
       var fixture: Fixture
       defer: fixture.stop()
-      fixture.startDaemon(cpus = 4)
+      fixture.startDaemon(cpus = width)
       fixture.startHook()
       let store = "local?real=" & fixture.root / "store"
-      fixture.send(preamble(store, cores = 4, maxJobs = 4))
+      fixture.send(preamble(store, cores = width, maxJobs = 4))
       # A derivation path over the bound: declined, unread.
       check fixture.ask("/nix/store/" & repeat('p', 8192) & ".drv",
         willing = true) == "decline"
@@ -473,7 +481,7 @@ when defined(linux) or defined(macosx):
         if answer != "postpone": break
         sleep(200)
       check answer == "decline"
-      check fixture.granted() == 4000
+      check fixture.granted() == width * 1000
       let (second, _) = fixture.writeDrv("b")
       check fixture.ask(second, willing = true) == "postpone"
       check childrenOf(fixture.hook.process.processID).len == 2
@@ -489,7 +497,7 @@ when defined(linux) or defined(macosx):
       # its watcher gone); the claimed one holds on while the worker
       # builds, and lets go when the worker does.
       check fixture.queuedBecomesZero()
-      check fixture.granted() == 4000
+      check fixture.granted() == width * 1000
       fixture.dropLock(firstFd)
       check fixture.grantedBecomes(0)
       # Neither holder is left: the queued one stopped with the hook (its

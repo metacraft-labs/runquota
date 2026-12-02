@@ -1,7 +1,13 @@
 ## With `RUNQUOTA_CLASS` set, no failure to reach the class ends with the
 ## command running unleased.
 ##
-## RAN ON: Linux (x86_64); every case runs on any POSIX host.
+## RAN ON: Linux (x86_64); every case runs on any POSIX host. The daemon
+## serves class sockets only where `runquota_protocol.ClassSocketsServed` is
+## true (Linux; the macOS leg is not enabled). Where it serves none, the
+## "answers for another class" case links the class's path to the shared
+## socket, whose daemon answers for no class, and a declared class is
+## refused rather than served -- with no class socket there is nothing that
+## may serve it, and a refusal is what a named class must get.
 ##
 ## A launcher that cannot reach a daemon usually warns and runs its command
 ## without a lease. Work that names a class asked for a reservation, and
@@ -32,6 +38,7 @@ when defined(posix):
   import std/[os, osproc, posix, strtabs, strutils, unittest]
 
   import runquota_client
+  import runquota_protocol
   import daemon_binary
   import host_true_command
   import private_daemon_fixture
@@ -100,7 +107,8 @@ when defined(posix):
       let socket = root / "rq.sock"
       let env = privateEnv(socket)
       # A real daemon declaring `gpu`, whose socket is linked where `ci`'s
-      # would be: the HelloOk names gpu.
+      # would be: the HelloOk names gpu (no class, where the daemon serves
+      # no class sockets and the shared socket is linked instead).
       writeFile(root / "host.toml", Head & "[reservation.gpu]\n")
       var daemon = launchOwned(root, socket, env,
         daemonArgs(root, socket, @["--cpu-milli", "4000"]),
@@ -113,15 +121,26 @@ when defined(posix):
       # A link is not a socket: refused before any connect.
       refused(runWithClass(env, "ci"), "ci", root / "class-ci.sock")
       discard posix.unlink((root / "class-ci.sock").cstring)
-      prerequisite posix.link((root / "class-gpu.sock").cstring,
+      # The socket that answers in `ci`'s place: `gpu`'s class socket where
+      # the daemon serves class sockets, its shared socket (which answers
+      # for no class) where it serves none.
+      let (answering, answeredFor) =
+        if ClassSocketsServed: (root / "class-gpu.sock", "answered for class gpu")
+        else: (socket, "answered for no class")
+      prerequisite posix.link(answering.cstring,
         (root / "class-ci.sock").cstring) == 0
       refused(runWithClass(env, "ci"), "ci", root / "class-ci.sock")
-      check "answered for class gpu" in runWithClass(env, "ci").output
+      check answeredFor in runWithClass(env, "ci").output
       discard posix.unlink((root / "class-ci.sock").cstring)
-      # And the declared class is served, the command run under a lease.
       let served = runWithClass(env, "gpu")
       checkpoint served.output
-      check served.code == 0
+      if ClassSocketsServed:
+        # And the declared class is served, the command run under a lease.
+        check served.code == 0
+      else:
+        # No class socket, so nothing may serve the class: refused, naming
+        # the class and its socket, and not run unleased.
+        refused(served, "gpu", root / "class-gpu.sock")
       # A stopped daemon (both sockets unlinked): refused, not standalone.
       stopOwned(daemon)
       stopped = true
