@@ -1,6 +1,10 @@
 ## No mocks: real child processes, a real daemon, and the actual benchmark
 ## build script. The benchmark gets its own source/output tree so it cannot
 ## replace applications being exercised by concurrent integration tests.
+## The daemon's CPU pressure input is pinned to a zero-pressure file through
+## its supported `--cpu-pressure-file` override (`pinned_cpu_pressure`; the
+## benchmark's own `startDaemon` pins its daemon the same way), so the result
+## does not depend on the shared host's load.
 import ../support/reasoned_skip
 import private_broker_owner
 import std/[json, os, osproc, sha1, strtabs, strutils, tempfiles, unittest]
@@ -16,6 +20,7 @@ import runquota_exec
 import runquota_process
 import daemon_binary
 import scratch_root
+import pinned_cpu_pressure
 
 const FixtureOutput = "--m5-fixture-output"
 const FixtureCwdEnv = "--m5-fixture-cwd-env"
@@ -367,7 +372,7 @@ suite "m5_process_exec_bench_contract":
 
     let daemon = startProcess(
       daemonPath(),
-      args = [
+      args = @[
         "--socket", socketPath,
         # The host state -- identity and observation store -- in the scratch
         # directory, never the machine's: without it this daemon read and wrote
@@ -375,7 +380,7 @@ suite "m5_process_exec_bench_contract":
         "--host-identity-file", socketPath.parentDir / "host-id",
         "--cpu-milli", "2000",
         "--memory-bytes", $((1024'u64 * 1024'u64 * 1024'u64))
-      ],
+      ] & pinnedCpuPressureArgs(socketDir),
       options = {poStdErrToStdOut}
     )
     try:

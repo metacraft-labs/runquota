@@ -1,6 +1,9 @@
 ## Real daemon and supervisor processes; no mocks. A startup handshake keeps
 ## loader scheduling outside the lease-operation/exit deadline. The helper
 ## performs every connection and lease transition after the parent releases it.
+## The daemon's CPU pressure input is pinned to a zero-pressure file through
+## its supported `--cpu-pressure-file` override (`pinned_cpu_pressure`), so the
+## result does not depend on the shared host's load.
 import private_broker_owner
 import std/[envvars, json, os, osproc, strutils, unittest]
 
@@ -13,6 +16,7 @@ import runquota_protocol
 from runquota_ipc import endpointDirectoryPermissions
 import daemon_binary
 import scratch_root
+import pinned_cpu_pressure
 
 const HelperModeEnv = "RUNQUOTA_E2E_CRASH_MODE"
 const HelperStartupEnv = "RUNQUOTA_E2E_CRASH_STARTUP"
@@ -252,9 +256,10 @@ template withDaemon(body: untyped) =
   check fileExists(daemonPath())
   let process = startProcess(
     daemonPath(),
-    args = ["--socket", socketPath,
+    args = @["--socket", socketPath,
       # The host state in the scratch directory, never the machine's.
-      "--host-identity-file", socketPath.parentDir / "host-id"],
+      "--host-identity-file", socketPath.parentDir / "host-id"] &
+      pinnedCpuPressureArgs(socketDir),
     options = {poStdErrToStdOut}
   )
   try:

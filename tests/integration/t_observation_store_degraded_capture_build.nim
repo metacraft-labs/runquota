@@ -4,7 +4,10 @@
 ## The build is real: a Nim source file compiled by the real compiler into
 ## a real binary, which is then executed and its output checked. The
 ## admission path is real: the compile runs under a real `runquotad` and a
-## real lease taken by the real `runquota acquire` CLI. Nothing is mocked.
+## real lease taken by the real `runquota acquire` CLI. Nothing is mocked;
+## the CPU pressure input is pinned to a zero-pressure file through the
+## daemon's supported `--cpu-pressure-file` override, so the result does not
+## depend on the shared host's load.
 ##
 ## The corrupt arm alone would prove very little — a store nothing ever
 ## writes to cannot fail a build no matter how broken it is. So the healthy
@@ -23,6 +26,7 @@ from runquota_core/child_process import readToEnd
 from runquota_ipc import endpointDirectoryPermissions
 import runquota_observation_store
 import daemon_binary
+import pinned_cpu_pressure
 import scratch_root
 
 proc scratchDir(name: string): string =
@@ -77,11 +81,12 @@ proc startDaemon(socketPath, observationDb, identityFile: string):
   # the developer's own daemon uses.
   let process = startProcess(
     daemonPath(),
-    args = ["--socket", socketPath, "--observation-db", observationDb,
+    args = @["--socket", socketPath, "--observation-db", observationDb,
             # Capture is off by default (it costs more than the
             # measurement budget allows); this test reads what it records.
             "--measurement", "capture=on",
-            "--host-identity-file", identityFile],
+            "--host-identity-file", identityFile] &
+      pinnedCpuPressureArgs(identityFile.parentDir),
     options = {poStdErrToStdOut}
   )
   waitForSocket(socketPath)

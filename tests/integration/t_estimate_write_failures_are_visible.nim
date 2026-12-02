@@ -19,6 +19,9 @@
 ##
 ## NO MOCKS. The real `runquotad` binary, a real socket, the shipped client,
 ## and the daemon's own inspection subject.
+## The daemon's CPU pressure input is pinned to a zero-pressure file through
+## its supported `--cpu-pressure-file` override, so the result does not
+## depend on the shared host's load.
 ##
 ## HOW THE FAILURE IS PROVOKED: `--estimate-db` is pointed at a path that is
 ## a DIRECTORY. `sqlite3` cannot open a directory as a database, so every
@@ -37,6 +40,7 @@ import runquota_persistence
 import runquota_protocol
 import daemon_binary
 import daemon_endpoint
+import pinned_cpu_pressure
 import scratch_root
 
 const
@@ -69,10 +73,11 @@ type DaemonHandle = object
 
 proc startDaemon(socketPath, stateDir, estimateDb: string): DaemonHandle =
   let process = startProcess(daemonPath(),
-    args = ["--socket", socketPath,
-            "--host-identity-file", stateDir / "host-id",
-            "--estimate-db", estimateDb,
-            "--ambient-sample-interval-millis", "0"],
+    args = @["--socket", socketPath,
+             "--host-identity-file", stateDir / "host-id",
+             "--estimate-db", estimateDb,
+             "--ambient-sample-interval-millis", "0"] &
+           pinnedCpuPressureArgs(stateDir),
     options = {poStdErrToStdOut})
   for _ in 0 ..< 400:
     if endpointIsBound(socketPath): break

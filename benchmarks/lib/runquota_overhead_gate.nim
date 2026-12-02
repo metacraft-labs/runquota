@@ -156,6 +156,12 @@
 ## `--switch=memory-cap`) has also run on Windows, end to end against real
 ## `runquota`/`runquotad` binaries. The macOS code paths compile but have
 ## not been run.
+##
+## THE CPU PRESSURE INPUT IS PINNED. Every arm's daemon reads a zero-pressure
+## file in its own arm directory through the daemon's supported
+## `--cpu-pressure-file` override (`tests/support/pinned_cpu_pressure`), so
+## neither arm's admission, and so no verdict, depends on the shared host's
+## own CPU pressure. An arm's `extraArgs` come later and win.
 
 import std/[algorithm, cpuinfo, json, monotimes, options, os, strutils, tempfiles, times]
 
@@ -178,6 +184,7 @@ import runquota_daemon/host_config
 
 import runquota_overhead_gate/process_cost
 import runquota_overhead_gate/statistics
+import pinned_cpu_pressure
 
 type
   Arm* = enum
@@ -921,6 +928,7 @@ proc startDaemon*(cfg: GateConfig; root: string; arm: Arm; switches: string;
       "--cpu-milli", $cfg.cpuMilli,
       "--memory-bytes", $cfg.memoryBytes,
       "--measurement", switches]
+    args.add(pinnedCpuPressureArgs(dir))
     args.add(extraArgs)
     # `metrics-export` writes a file only where one is named, and refuses an
     # `=on` that names none; the arm that takes it writes into its own

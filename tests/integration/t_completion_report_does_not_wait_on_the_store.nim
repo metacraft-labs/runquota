@@ -54,7 +54,10 @@
 ##
 ## NO MOCKS. The real ``runquotad`` binary from ``build/bin``, a real
 ## Unix-domain socket, the shipped client library, the daemon's own
-## inspection subject, and the segment the daemon really wrote.
+## inspection subject, and the segment the daemon really wrote. The daemon's
+## CPU pressure input is pinned to a zero-pressure file through its supported
+## ``--cpu-pressure-file`` override, so the result does not depend on the
+## shared host's load.
 
 import private_broker_owner
 import std/[json, monotimes, os, osproc, streams, strutils, times, unittest]
@@ -65,6 +68,7 @@ import runquota_core
 import runquota_protocol
 import runquota_stats_table
 import daemon_binary
+import pinned_cpu_pressure
 import scratch_root
 import daemon_endpoint
 
@@ -104,12 +108,13 @@ type DaemonHandle = object
 
 proc startDaemon(socketPath, stateDir: string): DaemonHandle =
   let process = startProcess(daemonPath(),
-    args = ["--socket", socketPath,
-            "--host-identity-file", stateDir / "host-id",
-            # Capture is off by default (it costs more than the
-            # measurement budget allows); this test reads what it records.
-            "--measurement", "capture=on",
-            "--ambient-sample-interval-millis", "0"],
+    args = @["--socket", socketPath,
+             "--host-identity-file", stateDir / "host-id",
+             # Capture is off by default (it costs more than the
+             # measurement budget allows); this test reads what it records.
+             "--measurement", "capture=on",
+             "--ambient-sample-interval-millis", "0"] &
+           pinnedCpuPressureArgs(stateDir),
     options = {poStdErrToStdOut})
   for _ in 0 ..< 400:
     if endpointIsBound(socketPath): break

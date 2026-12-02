@@ -18,6 +18,7 @@ when defined(windows):
   import std/[monotimes, os, osproc, strtabs, strutils, tempfiles]
 
   import daemon_binary
+  import pinned_cpu_pressure
   from runquota_core/child_process import readToEnd
 
   type
@@ -86,12 +87,19 @@ when defined(windows):
     ## Every mutable file the daemon would reach for on the host is redirected
     ## into `root`, and capture is off: these tests do not need the store, and
     ## no `sqlite3` is on the Windows job's PATH.
+    ##
+    ## The CPU pressure input is pinned to a zero-pressure file in `root`
+    ## through the daemon's supported `--cpu-pressure-file` override, so no
+    ## result depends on the shared host's load (the PDH queue length it
+    ## would read otherwise). A test about the gate passes its own
+    ## `--cpu-pressure-file` in `extra`, which comes later and wins.
     result = @["--socket", pipe,
       "--host-config", root / "host.toml",
       "--host-identity-file", root / "host-id",
       "--no-write-stats",
       "--ambient-sample-interval-millis", "0",
       "--memory-pressure-source", "unavailable"]
+    result.add(pinnedCpuPressureArgs(root))
     for arg in extra: result.add(arg)
 
   proc daemonReady(env: StringTableRef): bool =

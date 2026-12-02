@@ -4,7 +4,10 @@
 ## NO MOCKS, AND NOTHING SUBSTITUTED. Every arm runs the real ``runquotad``
 ## binary from ``build/bin``, a real Unix-domain socket, the real RQSP
 ## client library, and the real SQLite store the daemon wrote. The answers
-## asserted on came back over the wire.
+## asserted on came back over the wire. The one input held fixed is the CPU
+## pressure signal, pinned to a zero-pressure file through the daemon's
+## supported `--cpu-pressure-file` override so the result does not depend on
+## the shared host's load.
 ##
 ## THE CONSUMER IS SYNTHETIC, AND SAYS SO. The two consumers the
 ## specification names — ``repro stats`` (M18) and ``ct test stats`` (M21)
@@ -35,6 +38,7 @@ import runquota_observation_store
 from runquota_observation_store/extensions as extensions import nil
 import runquota_protocol
 import daemon_binary
+import pinned_cpu_pressure
 import daemon_endpoint
 import owner_uid
 import scratch_root
@@ -106,6 +110,7 @@ proc startDaemon(socketPath: string; extraArgs: openArray[string];
                  capture = true): DaemonHandle =
   var args = @["--socket", socketPath,
     "--memory-pressure-source", "unavailable"]
+  args.add(pinnedCpuPressureArgs())
   # Admission here must depend on the ledger alone, not on how much
   # memory this machine happens to have free: on Linux and macOS the host
   # source holds a memory-heavy request the host's free memory does not fit

@@ -44,7 +44,10 @@
 ##
 ## NO MOCKS. A real `runquotad` from `build/bin` on a real scratch endpoint,
 ## the ordinary client library for the session and leases, and the
-## connection that library opened for the raw frames.
+## connection that library opened for the raw frames. The daemon's CPU
+## pressure input is pinned to a zero-pressure file through its supported
+## `--cpu-pressure-file` override, so the result does not depend on the
+## shared host's load.
 ##
 ## EVERY FATAL PRECONDITION UNWINDS. `requireUnwinding`
 ## (`tests/support/unwinding_require.nim`) raises instead of `quit`ting, so
@@ -61,6 +64,7 @@ import runquota_ipc
 import runquota_protocol
 import daemon_binary
 import daemon_endpoint
+import pinned_cpu_pressure
 import scratch_root
 import unwinding_require
 
@@ -79,8 +83,9 @@ proc scratchDir(tag: string): string =
 proc startDaemon(socketPath: string): Process =
   ## The daemon is not yet owned by any `defer` of the caller, so a startup
   ## that fails here stops it before re-raising.
-  result = startProcess(daemonPath(), args = ["--socket", socketPath,
-      "--host-identity-file", socketPath.parentDir / "host-id"],
+  result = startProcess(daemonPath(), args = @["--socket", socketPath,
+      "--host-identity-file", socketPath.parentDir / "host-id"] &
+      pinnedCpuPressureArgs(socketPath.parentDir),
     options = {poStdErrToStdOut})
   try:
     for _ in 0 ..< 400:

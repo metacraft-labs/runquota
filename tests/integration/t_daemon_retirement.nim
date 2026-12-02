@@ -34,6 +34,9 @@
 ##
 ## NO MOCKS. The shipped `runquota` and `runquotad` binaries, a real
 ## endpoint, the real client library.
+## The daemon's CPU pressure input is pinned to a zero-pressure file through
+## its supported `--cpu-pressure-file` override, so the result does not
+## depend on the shared host's load.
 
 import private_broker_owner
 import std/[os, osproc, streams, strutils, unittest]
@@ -45,6 +48,7 @@ import runquota_core/image_digest
 import runquota_protocol
 import daemon_binary
 import daemon_endpoint
+import pinned_cpu_pressure
 from runquota_core/child_process import runCapturedProcess
 import scratch_root
 
@@ -75,12 +79,13 @@ proc hostStateDir(root: string): string =
 
 proc startDaemon(socketPath, stateDir: string): Process =
   result = startProcess(daemonPath(),
-    args = ["--socket", socketPath,
-            "--host-config", stateDir / "runquotad.toml",
-            "--host-identity-file", stateDir / "host-id",
-            "--ambient-sample-interval-millis", "0", "--no-write-stats",
-            "--memory-bytes", $(8'u64 * 1024'u64 * MiB),
-            "--memory-pressure-source", "unavailable"],
+    args = @["--socket", socketPath,
+             "--host-config", stateDir / "runquotad.toml",
+             "--host-identity-file", stateDir / "host-id",
+             "--ambient-sample-interval-millis", "0", "--no-write-stats",
+             "--memory-bytes", $(8'u64 * 1024'u64 * MiB),
+             "--memory-pressure-source", "unavailable"] &
+           pinnedCpuPressureArgs(stateDir),
     options = {poStdErrToStdOut})
   # Not yet owned by any `defer` of the caller: a failed startup stops the
   # daemon here, a Defect from `doAssert` included (reprobuild-pm

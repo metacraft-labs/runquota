@@ -39,7 +39,9 @@
 ## lowered with the daemon's own flag so a real wait can cross it.
 ##
 ## NO MOCKS: the built `runquotad` and `runquota`, real sessions, the real
-## `promtool`.
+## `promtool`. The CPU pressure input is pinned to a zero-pressure file
+## through the daemon's supported `--cpu-pressure-file` override, so the
+## result does not depend on the shared host's load.
 
 when defined(linux) or defined(macosx):
   import std/[json, monotimes, os, osproc, streams, strtabs, strutils, times,
@@ -50,6 +52,7 @@ when defined(linux) or defined(macosx):
   import runquota_protocol
   import daemon_binary
   import private_daemon_fixture
+  import pinned_cpu_pressure
 
   proc startDaemon(root, socket: string; extra: openArray[string];
                    capture = false): Process =
@@ -63,6 +66,7 @@ when defined(linux) or defined(macosx):
         "--measurement", "capture=on"])
     else:
       args.add(["--no-write-stats", "--ambient-sample-interval-millis", "0"])
+    args.add(pinnedCpuPressureArgs(root))
     for arg in extra: args.add(arg)
     startProcess(daemonPath(), env = privateEnv(socket), args = args,
       options = {poStdErrToStdOut})

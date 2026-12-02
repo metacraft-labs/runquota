@@ -7,7 +7,10 @@
 ## its EXIT STATUS. Nothing here calls the rendering functions in-process:
 ## the point of this surface is what an operator or an agent sees at a
 ## terminal, and a test that called the renderer directly would pass with
-## the verb unwired from `runThinApp`.
+## the verb unwired from `runThinApp`. The one input held fixed is the
+## daemon's CPU pressure, pinned to a zero-pressure file through its
+## supported `--cpu-pressure-file` override, so the result does not depend
+## on the shared host's load.
 ##
 ## WHY ROWS ARE ALSO WRITTEN DIRECTLY, the same justification
 ## `t_observation_query_interface` gives, because it is the same fixture
@@ -46,6 +49,7 @@ import runquota_observation_store
 import runquota_protocol
 import daemon_binary
 import daemon_endpoint
+import pinned_cpu_pressure
 import owner_uid
 from runquota_core/child_process import runCapturedProcess
 import scratch_root
@@ -86,6 +90,9 @@ type DaemonHandle = object
 proc startDaemon(socketPath: string; extraArgs: openArray[string];
                  capture = true): DaemonHandle =
   var args = @["--socket", socketPath]
+  # Pinned in a per-process temp directory rather than beside the socket,
+  # whose directory is the endpoint's.
+  args.add(pinnedCpuPressureArgs())
   # CAPTURE IS TURNED ON unless the case says otherwise: it is off by
   # default (it costs more than the measurement budget allows), and these
   # cases read what the daemon records. A case that passes

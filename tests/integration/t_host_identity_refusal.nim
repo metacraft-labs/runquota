@@ -20,7 +20,10 @@
 ##
 ## Nothing is mocked. The library assertions call the shipped
 ## `resolveHostIdentity`; the daemon assertions start the real `runquotad`
-## binary and take a real lease through the real `runquota` CLI.
+## binary and take a real lease through the real `runquota` CLI. The one
+## stand-in: the daemon's CPU pressure input is pinned to a zero-pressure file
+## through its supported `--cpu-pressure-file` override, so the result does
+## not depend on the shared host's load.
 ##
 ## THE REAL DEFAULT PATH IS EXERCISED HERE, with no argument passed. Every
 ## earlier experiment passed an explicit path under `/private/tmp`, so
@@ -34,6 +37,7 @@ import std/[os, osproc, streams, strutils, unittest]
 import runquota_ipc
 import runquota_observation_store
 import daemon_binary
+import pinned_cpu_pressure
 import scratch_root
 
 const EchoFixtureArg = "--echo-fixture"
@@ -103,11 +107,12 @@ proc startDaemon(socketPath, observationDb, identityFile: string):
     DaemonHandle =
   let process = startProcess(
     daemonPath(),
-    args = ["--socket", socketPath, "--observation-db", observationDb,
-            # Capture is off by default (it costs more than the measurement
-            # budget allows); the identity is resolved only where it is on.
-            "--measurement", "capture=on",
-            "--host-identity-file", identityFile],
+    args = @["--socket", socketPath, "--observation-db", observationDb,
+             # Capture is off by default (it costs more than the measurement
+             # budget allows); the identity is resolved only where it is on.
+             "--measurement", "capture=on",
+             "--host-identity-file", identityFile] &
+           pinnedCpuPressureArgs(socketPath.parentDir),
     options = {poStdErrToStdOut}
   )
   waitForSocket(socketPath)
