@@ -547,6 +547,12 @@
               nixosTest = inputs.nixos-modules.inputs.nixpkgs.legacyPackages.${system}.testers.runNixOSTest;
               runquotadModule = self.nixosModules.runquotad;
             };
+            # The host-wide daemon is reachable after a reboot, its account,
+            # group and rendezvous directory recreated (`/run` is a tmpfs).
+            nixos-reboot-reachable = import ./nix/tests/reboot-reachable.nix {
+              nixosTest = inputs.nixos-modules.inputs.nixpkgs.legacyPackages.${system}.testers.runNixOSTest;
+              runquotadModule = self.nixosModules.runquotad;
+            };
           }
           // {
 

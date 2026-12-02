@@ -1679,12 +1679,56 @@ proc provisionEndpointDirCommand*(directory: string;
   ## host-state refusal names its own: an operator left to guess creates
   ## the directory as whoever is logged in, which is the failure the rule
   ## exists to prevent.
+  ##
+  ## THE GROUP IS NAMED ONLY WHEN THE HOST HAS IT. A host without the
+  ## rendezvous group is in the owner-only single-user scope, where the
+  ## group is not checked at all (`RendezvousScope`), and it is exactly the
+  ## host that gets this message: naming the missing group there made the
+  ## operator's `chown` fail with "invalid group", so the directory was never
+  ## made.
   when defined(posix):
-    "sudo mkdir -p " & directory & " && sudo chown " & $policy.ownerUid &
-      ":" & policy.groupName & " " & directory & " && sudo chmod " &
-      modeText(policy.directoryMode) & " " & directory
+    let owner =
+      if policy.scope == rendezvousShared and policy.groupName.len > 0:
+        $policy.ownerUid & ":" & policy.groupName
+      else:
+        $policy.ownerUid
+    "sudo mkdir -p " & directory & " && sudo chown " & owner & " " &
+      directory & " && sudo chmod " & modeText(policy.directoryMode) & " " &
+      directory
   else:
     "mkdir " & directory
+
+proc missingEndpointDirRefusal*(directory: string;
+                                policy = rendezvousPolicy()): string =
+  ## The refusal for a fixed host-wide endpoint directory that does not exist.
+  ##
+  ## IT NAMES THE PROVISIONING THAT LASTS, beside the one-off commands. The
+  ## directory lives on a tmpfs (`/run`, `/var/run`) that every boot empties,
+  ## so a directory made by hand from this message is gone after the next
+  ## reboot and the daemon refuses again; the install step recreates it at
+  ## every boot, with the account and the group it needs.
+  result = "runquota endpoint directory " & directory &
+    ": does not exist. It is created by the RunQuota install " &
+    "step, never by the daemon; provision it with: " &
+    provisionEndpointDirCommand(directory, policy)
+  when defined(linux):
+    result.add " -- but " & parentDir(directory) & " is emptied at every " &
+      "reboot, so that lasts until the next one. To have it at every boot, " &
+      "with the runquota user and group, enable the install step: on NixOS " &
+      "services.runquotad.enable = true; elsewhere a systemd-tmpfiles rule " &
+      "(\"d " & directory & " " & modeText(policy.directoryMode) & " " &
+      $policy.ownerUid &
+      (if policy.scope == rendezvousShared: " " & policy.groupName else: "") &
+      " -\" in /etc/tmpfiles.d/runquota.conf)"
+  elif defined(macosx):
+    result.add " -- but " & parentDir(directory) & " is emptied at every " &
+      "reboot, so that lasts until the next one. To have it at every boot, " &
+      "with the runquota user and group, enable the install step: on " &
+      "nix-darwin services.runquotad.enable = true"
+  if policy.scope == rendezvousSingleUser:
+    result.add ". This host has no group \"" & policy.groupName &
+      "\", so the endpoint is owner-only; a host-wide one needs that group, " &
+      "which the install step creates"
 
 when defined(posix):
   proc createRendezvousDirTree(path: string; policy: RendezvousPolicy) =
@@ -1759,10 +1803,7 @@ proc ensureEndpointDir*(endpoint: Endpoint; policy = rendezvousPolicy()) =
         if policy.scope != rendezvousPrivate and
             directory == hostWideEndpointDir and not dirExists(directory):
           raise newException(EndpointTrustError,
-            "runquota endpoint directory " & directory &
-              ": does not exist. It is created by the RunQuota install " &
-              "step, never by the daemon; provision it with: " &
-              provisionEndpointDirCommand(directory, policy))
+            missingEndpointDirRefusal(directory, policy))
         let creationDirectory =
           if policy.scope == rendezvousPrivate:
             resolveDirectoryPath(socketDirectorySpelling(endpoint.path))
