@@ -410,16 +410,20 @@ proc connectForClass*(className: string; endpoint = defaultEndpoint();
   if problem.len > 0:
     raiseClassRefused("", className, "the class " & classEnvVarName &
       " names is invalid: " & problem)
-  proc fallbackToSharedEndpoint(why: string): RunQuotaClient =
+  proc fallbackToSharedEndpoint(socketPath, why: string): RunQuotaClient =
     # NO SOCKET FOR THE CLASS: the shared endpoint, where a daemon with
     # class sockets answers that the host declares no such class and one
     # that predates them serves the class as at minor 12. No daemon there
-    # either is a refusal, not standalone mode: see above.
+    # either is a refusal, not standalone mode: see above. The refusal names
+    # the class's socket (`socketPath`), the place the class was looked for,
+    # as every other class refusal does: the launcher reports the endpoint
+    # from it, and without it said "an endpoint that could not be resolved".
     try:
       return connect(endpoint, clientName, clientVersion)
     except CatchableError as error:
-      raiseClassRefused("", className, why & ", and no daemon answered " &
-        "at the shared endpoint " & endpoint.path & " either (" &
+      raiseClassRefused(socketPath, className, why &
+        ", and no daemon answered at the shared endpoint " & endpoint.path &
+        " either (" &
         error.msg.strip() & ")")
   var classSocket: Endpoint
   try:
@@ -428,7 +432,8 @@ proc connectForClass*(className: string; endpoint = defaultEndpoint();
     raiseClassRefused(classSocketPathFor(endpoint.path, className,
       endpoint.kind, endpoint.rendezvousPath), className, error.msg)
   if not classSocketExists(classSocket):
-    return fallbackToSharedEndpoint("there is no socket for the class")
+    return fallbackToSharedEndpoint(classSocket.path,
+      "there is no socket for the class")
   when defined(posix):
     if classSocket.kind == endpointUnixSocket:
       var info: Stat
@@ -464,7 +469,8 @@ proc connectForClass*(className: string; endpoint = defaultEndpoint();
       # already trusted to open the shared pipe at all can register for,
       # and so claim, any class through it.
       if code == 2'i32 or code == 3'i32:
-        return fallbackToSharedEndpoint("there is no socket for the class")
+        return fallbackToSharedEndpoint(classSocket.path,
+          "there is no socket for the class")
     let why =
       if code != 0: osErrorMsg(OSErrorCode(code)).strip()
       else: error.msg.strip()
