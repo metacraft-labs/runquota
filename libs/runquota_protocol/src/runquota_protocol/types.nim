@@ -618,6 +618,12 @@ type
       ## A service manager owns its lifetime (the Windows Service Control
       ## Manager), so no client may retire it. Not a skew a client should
       ## report: the installed service is a deliberate choice of daemon.
+    retirementDeclined = 4
+      ## A handover (a request naming another image) reached a BUSY daemon,
+      ## one with another client connection open, and it stays: a busy
+      ## daemon is joined, not retired. Sent only to a client that announced
+      ## `DeclinedRetirementMinor`; an older one is answered
+      ## `retirementRefused`.
 
   RetireDaemonMessage* = object
     expectedImageDigest*: string
