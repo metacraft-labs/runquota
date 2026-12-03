@@ -281,12 +281,12 @@ verdict_script="$(dirname "$0")/test_case_verdict.sh"
 log_offset=0
 copy_new_log_bytes() {
   local log="$1" size
-  # THE LOG MAY NOT EXIST YET. The test is started in the background with
-  # `>"${test_log}" &`, and the backgrounded shell opens that file only once
-  # it runs; the first copy can come first. `wc -c <missing` then fails, and
-  # under `set -e` that aborted the whole runner, reporting a failed run
-  # whose test never got to write a line (seen 2026-12-01 on a loaded host).
-  # Nothing has been written yet, so there is nothing to copy.
+  # THE LOG MAY NOT EXIST. The runner now empties every test's log before it
+  # launches the test, so this no longer happens in a normal run; it covers a
+  # log removed from outside while the test runs. `wc -c <missing` would
+  # fail, and under `set -e` that would abort the whole runner (seen
+  # 2026-12-01 on a loaded host, before the runner created the log itself).
+  # Nothing can be copied from a missing file, so there is nothing to do.
   [ -e "${log}" ] || return 0
   size=$(wc -c <"${log}" | tr -d '[:space:]')
   if [ "${size}" -gt "${log_offset}" ]; then
@@ -412,6 +412,23 @@ for test_file in "${test_files[@]}"; do
   # wedge, introduced by the fix for the first. Nothing in this suite reads
   # stdin; closing it here makes that a property of the runner.
   test_log="build/test-logs/${test_name}.log"
+  # THE RUNNER EMPTIES THE LOG, NOT THE TEST. The `>"${test_log}"` below is
+  # opened by the forked child, after the fork, while the bounded branch's
+  # parent goes straight on to read the log (`copy_new_log_bytes`). On a
+  # loaded host the parent can get there first. A missing log is skipped
+  # (see `copy_new_log_bytes`), but a log left by an EARLIER run is not
+  # missing: the parent would stream that run's output as this one's, move
+  # `log_offset` to its size, and then drop this run's output up to that
+  # size once the child's `>` truncated the file. Emptying it here, before
+  # the launch, means every byte the parent reads was written by this run;
+  # the child's own `>` truncates it again, which is harmless. A log that
+  # cannot be emptied (a directory in its place, say) fails this one test
+  # and the run goes on to its summary. Before, such a log ended the whole
+  # run: the runner's own read of it failed under `set -e`.
+  if ! : >"${test_log}"; then
+    failures+=("${test_name} (its log could not be emptied: ${test_log}) [${test_file}]")
+    continue
+  fi
   if [ -z "${timeout_bin}" ]; then
     # UNBOUNDED RUNS STAY IN THE FOREGROUND, and their output is printed when
     # they end. Without job control, bash starts an asynchronous command with

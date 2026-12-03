@@ -9,7 +9,7 @@ build:
     mkdir -p test-logs
     bash scripts/build_apps.sh 2>&1 | tee test-logs/build.log
 
-# Both steps always run; the recipe exits non-zero if either failed. Without
+# Every step always runs; the recipe exits non-zero if any failed. Without
 # the `|| rc=$?` the failing test suite would abort before the static helper
 # gate was ever invoked, hiding that check behind an unrelated failure.
 test:
@@ -17,6 +17,7 @@ test:
     rc=0; \
     bash scripts/run_tests.sh 2>&1 | tee test-logs/test.log || rc=$?; \
     bash scripts/static_helper_gate.sh 2>&1 | tee -a test-logs/test.log || rc=$?; \
+    bash tests/test_runner_streams_only_this_runs_test_log.sh 2>&1 | tee -a test-logs/test.log || rc=$?; \
     exit $rc
 
 t: test
