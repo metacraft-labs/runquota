@@ -6,7 +6,10 @@
 ## ``runquotad`` over a real socket; the load is real CPU burnt and real
 ## pages touched. The deterministic half of the gate — the arithmetic and
 ## the clamp, asserted to the bit — is
-## ``t_observation_store_ambient_attribution``.
+## ``t_observation_store_ambient_attribution``. The one stand-in: each
+## daemon's CPU pressure input is pinned to a zero-pressure file through its
+## supported ``--cpu-pressure-file`` override, so the result does not depend
+## on the shared host's load.
 ##
 ## HOW THE LOAD IS MADE KNOWN. The synthetic load runs as THREADS OF THIS
 ## PROCESS, and the figure it is compared against is this process's own
@@ -105,7 +108,9 @@ import runquota_client
 import runquota_core
 import runquota_observation_store
 import daemon_binary
+import pinned_cpu_pressure
 import scratch_root
+import unwinding_require
 
 # ---------------------------------------------------------------------------
 # The synthetic load
@@ -527,6 +532,15 @@ suite "ambient_load_attribution":
     stopAmbientSampler()
     clearSelfReportedExecutions()
     let (store, _) = openSampledStore(dir, cadenceMillis)
+    # Runs before the scratch removal above, so a fatal precondition below
+    # never leaves the sampler writing into a directory being deleted.
+    # `closePooledConnections` runs AFTER the sampler is stopped (not in
+    # the `finally` below, which can fire while the sampler thread still
+    # holds its connection busy): only then is the pool's one connection
+    # to `dir` truly idle and visible to this close.
+    defer:
+      stopAmbientSampler()
+      closePooledConnections()
     check ambientSamplerActive()
     # Sampling is gated on a live lease, and this block declared one. Every
     # row asserted below therefore describes an interval in which work was
@@ -605,9 +619,12 @@ suite "ambient_load_attribution":
           fullScaleCeiling.formatFloat(ffDecimal, 0), "%); re-running"
     finally:
       load.stopLoad()
+      closePooledConnections()
     # Nothing below this line may run while a spinner is alive.
     check not load.running
-    require busyBefore <= maxBusyForMeasurement
+    requireUnwinding busyBefore <= maxBusyForMeasurement,
+      "CPU headroom precondition failed: busy=" & $busyBefore &
+      " exceeds ceiling=" & $maxBusyForMeasurement
     check inRange
     check onWindows.len == cpuCycles
     check offWindows.len == cpuCycles
@@ -776,6 +793,7 @@ suite "ambient_load_attribution":
         sleep(unmapSettleMillis)
     finally:
       memory.release()
+      closePooledConnections()
 
     sleep(cadenceMillis * 3)
     stopAmbientSampler()
@@ -892,6 +910,7 @@ suite "ambient_load_attribution":
     for row in fullRows:
       check row.selfRssBytes == 0
       check row.foreignRssBytes > 0
+    closePooledConnections()
 
   test "self is what admitted executions reported, foreign is the rest":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
@@ -918,10 +937,11 @@ suite "ambient_load_attribution":
     # is deliberately not enabled, so the sampler in this process is the
     # only writer and the rows are unambiguous.
     let daemon = startProcess(daemonBinary,
-      # `--no-write-stats` is what "not enabled" takes now that capture is
-      # on by default: without it this daemon opened the HOST-WIDE store.
-      args = ["--socket", socketPath, "--cpu-milli", "64000",
-              "--memory-bytes", "68719476736", "--no-write-stats"],
+      # `--no-write-stats` says "not enabled" explicitly, whatever the
+      # default: a capturing daemon here would open the HOST-WIDE store.
+      args = @["--socket", socketPath, "--cpu-milli", "64000",
+               "--memory-bytes", "68719476736", "--no-write-stats"] &
+             pinnedCpuPressureArgs(dir),
       options = {poStdErrToStdOut})
     var load = LoadGenerator()
     try:
@@ -952,7 +972,10 @@ suite "ambient_load_attribution":
       const declaredCpu = 7.5 + 2.25 + 0.25
       const declaredRss = 4_500_000_000'i64
       let hostMemoryBytes = readHostLoad().memTotalBytes
-      require hostMemoryBytes > 0
+      # Never `unittest.require` inside this `try`: its `quit(1)` skips the
+      # `finally` below and leaves the private daemon running.
+      requireUnwinding hostMemoryBytes > 0,
+        "host memory total unreadable: " & $hostMemoryBytes
 
       var leases: seq[RunQuotaLease] = @[]
       for i, figures in declared:
@@ -975,13 +998,10 @@ suite "ambient_load_attribution":
       let cores = max(1, cpuinfo.countProcessors())
       let busyNow = waitForHeadroom(30)
       check busyNow >= 0.0
-      # unittest.require calls quit(1), which skips this fixture's finally.
-      # Reject the same invalid measurement by unwinding its owned cleanup.
-      if not (busyNow <= maxBusyForMeasurement):
-        raise newException(ValueError,
-          "CPU headroom precondition failed: busy=" & $busyNow &
-          " exceeds ceiling=" & $maxBusyForMeasurement)
-      require busyNow <= maxBusyForMeasurement
+      # Fatal, and unwinding: the `finally` below still stops the daemon.
+      requireUnwinding busyNow <= maxBusyForMeasurement,
+        "CPU headroom precondition failed: busy=" & $busyNow &
+        " exceeds ceiling=" & $maxBusyForMeasurement
       # THE LOAD IS SIZED FOR WHAT THIS CASE NEEDS, which is to be larger
       # than everything the admitted executions declared -- so that `self`
       # staying at the declared figure is a statement about attribution
@@ -1028,14 +1048,15 @@ suite "ambient_load_attribution":
         # process more than the executions declared, so nothing below can
         # tell attribution from an absence of load. That is a failure --
         # the case was not evaluated -- but not the failure of the
-        # assertion it would otherwise have been mistaken for.
-        checkpoint("PRECONDITION NOT MET: the synthetic load reached " &
+        # assertion it would otherwise have been mistaken for. Fatal: the
+        # rows below describe an invalid measurement and are not evaluated.
+        requireUnwinding false,
+          "PRECONDITION NOT MET: the synthetic load reached " &
           formatFloat(ownCpu, ffDecimal, 2) & "% of the machine with " &
           $spinners & " spinners on " & $cores & " logical CPUs (host " &
           formatFloat(busyNow, ffDecimal, 1) & "% busy before), after " &
           $attempts & " attempts; it must exceed the " & $declaredCpu &
-          "% the admitted executions declared")
-        fail()
+          "% the admitted executions declared"
 
       # Now the clamp, under real conditions rather than constructed ones:
       # one admitted execution reports more CPU and more memory than the
@@ -1107,6 +1128,7 @@ suite "ambient_load_attribution":
       load.stopLoad()
       stopAmbientSampler()
       clearSelfReportedExecutions()
+      closePooledConnections()
       if daemon.running:
         daemon.terminate()
         discard daemon.waitForExit(5000)
@@ -1135,9 +1157,13 @@ suite "ambient_load_attribution":
     # configured cadence allows in the time it has been alive.
     let daemonStartedAt = epochTime()
     let daemon = startProcess(daemonBinary,
-      args = ["--socket", socketPath, "--observation-db", dbPath,
-              "--host-identity-file", dir / "host-id",
-              "--ambient-sample-interval-millis", $cadenceMillis],
+      args = @["--socket", socketPath, "--observation-db", dbPath,
+               "--host-identity-file", dir / "host-id",
+               # Capture is off by default (it costs more than the
+               # measurement budget allows); this test reads what it records.
+               "--measurement", "capture=on",
+               "--ambient-sample-interval-millis", $cadenceMillis] &
+             pinnedCpuPressureArgs(dir),
       options = {poStdErrToStdOut})
     var startupLines: seq[string] = @[]
     var rowsWhileRunning: seq[AmbientSampleRow] = @[]
@@ -1244,6 +1270,7 @@ suite "ambient_load_attribution":
       if daemon.running:
         daemon.terminate()
         discard daemon.waitForExit(5000)
+      closePooledConnections()
       daemon.close()
 
     # EVERY BOUND HERE IS DERIVED, none is a guess about the wall clock.
@@ -1367,6 +1394,7 @@ suite "ambient_load_attribution":
     let settled = openObservationStore(dbPath).readAmbientSamples()
     sleep(cadenceMillis * 4)
     check openObservationStore(dbPath).readAmbientSamples().len == settled.len
+    closePooledConnections(dbPath)
 
   test "an idle daemon writes NO ambient rows, a leased one writes rows":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
@@ -1402,9 +1430,13 @@ suite "ambient_load_attribution":
       let dbPath = root / (tag & ".sqlite")
       putEnv("RUNQUOTA_SOCKET", socketPath)
       let process = startProcess(binary,
-        args = ["--socket", socketPath, "--observation-db", dbPath,
-                "--host-identity-file", root / "host-id",
-                "--ambient-sample-interval-millis", $cadenceMillis],
+        args = @["--socket", socketPath, "--observation-db", dbPath,
+                 "--host-identity-file", root / "host-id",
+                 # Capture is off by default (it costs more than the
+                 # measurement budget allows); this test reads what it records.
+                 "--measurement", "capture=on",
+                 "--ambient-sample-interval-millis", $cadenceMillis] &
+               pinnedCpuPressureArgs(root),
         options = {poStdErrToStdOut})
       # The three startup lines, so the daemon is past initialisation and
       # the sampler has been started before the window opens.
@@ -1432,6 +1464,7 @@ suite "ambient_load_attribution":
       if idleDaemon.running:
         idleDaemon.terminate()
         discard idleDaemon.waitForExit(5000)
+      closePooledConnections()
       idleDaemon.close()
 
     # THE ASSERTION THAT MATTERS. Not "few rows", not "fewer rows": none.
@@ -1492,6 +1525,7 @@ suite "ambient_load_attribution":
       if leasedDaemon.running:
         leasedDaemon.terminate()
         discard leasedDaemon.waitForExit(5000)
+      closePooledConnections()
       leasedDaemon.close()
 
     # THE CONTROL FOR ARM ONE. Same daemon, same cadence, same window; the

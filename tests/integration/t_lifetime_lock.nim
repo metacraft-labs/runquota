@@ -99,4 +99,7 @@ when defined(posix):
       next.terminate()
       check next.exitWithin(ExitBudgetMillis) == 0
 else:
-  echo "t_lifetime_lock: POSIX only (the per-user daemon is the POSIX row)"
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_lifetime_lock", "POSIX",
+    "the per-user daemon is the POSIX row")

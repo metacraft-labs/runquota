@@ -28,7 +28,8 @@ t: test
 # reads it too, and the tests that compile a fixture binary of their own pass
 # `-d:release` down to that inner compile when they were themselves built with
 # it. Slower than `just test` and meant to be run in addition to it, not
-# instead of it.
+# instead of it: ci.yml's `test-release` job runs it on both Linux
+# architectures. Every recipe's CI schedule is in docs/ci.md.
 test-release:
     mkdir -p test-logs
     rc=0; \
@@ -40,6 +41,9 @@ lint:
     mkdir -p test-logs
     bash scripts/check_repo_requirements.sh 2>&1 | tee test-logs/lint.log
     bash scripts/check_nim_sources.sh 2>&1 | tee -a test-logs/lint.log
+    bash scripts/check_nix_host_config.sh 2>&1 | tee -a test-logs/lint.log
+    bash scripts/check_recipe_test_discovery.sh 2>&1 | tee -a test-logs/lint.log
+    bash scripts/check_recipe_schedule.sh 2>&1 | tee -a test-logs/lint.log
 
 format:
     bash scripts/format_sources.sh
@@ -81,6 +85,17 @@ bench-quick:
 bench-runquota-process-execution *args:
     mkdir -p bench-results test-logs
     bash scripts/run-m5-benchmark.sh process {{args}} 2> >(tee test-logs/bench-runquota-process-execution.log >&2)
+
+# THE MEASUREMENT OVERHEAD GATE: wall and CPU time of a real build with every
+# RunQuota measurement off versus on, repeated until the 95% interval of the
+# difference is within +-0.5%; fails above a 1% overhead. The default case is
+# the 64-action Reprobuild build and needs a reprobuild engine built against
+# this checkout (see scripts/run-overhead-gate.sh). Takes tens of minutes on
+# a shared host; `just bench-overhead-gate synthetic` checks the instrument in
+# about a minute.
+bench-overhead-gate *args:
+    mkdir -p bench-results test-logs
+    bash scripts/run-overhead-gate.sh {{args}} 2> >(tee test-logs/bench-overhead-gate.log >&2)
 
 bench-runquota-ipc *args:
     mkdir -p bench-results test-logs
@@ -138,7 +153,8 @@ check-static-helpers:
     bash scripts/static_helper_gate.sh
 
 # Entering the dev shell from another git repository must write nothing there.
-# Runs `nix develop`, so it is not part of the in-shell test recipes.
+# Runs `nix develop`, so it is not part of the in-shell test recipes; ci.yml's
+# `test` job runs it as a step of its own.
 test-dev-shell:
     bash tests/test_dev_shell_writes_nothing_elsewhere.sh
 
@@ -155,7 +171,8 @@ serve-docs:
 open-docs *args:
     just -f docs/book-isonim/Justfile --working-directory docs/book-isonim open-docs {{args}}
 
-# Compile each workflow-selected engine's real reader against the shipping lock.
-# Needs an adjacent Reprobuild Git checkout containing the selected revisions.
+# Compile the CI engine's real reader (the fleet Reprobuild pin) against the
+# shipping lock. Needs adjacent metacraft-github-actions (pins/reprobuild.json)
+# and Reprobuild Git checkouts, the latter containing the pinned revision.
 test-ci-engine-lock:
     python3 tests/test_ci_engine_reads_committed_lock.py

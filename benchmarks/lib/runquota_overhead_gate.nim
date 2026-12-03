@@ -1,0 +1,2324 @@
+## The measurement overhead gate.
+##
+## WHAT IT ANSWERS. Every figure RunQuota records about a build (the
+## observation store's rows, the ambient sampler, the launching client's
+## samples of its child tree, its CPU profiles, the capacity metrics file,
+## and the pressure reports and sizing data still to come) has a budget:
+## with all of them on, a build may take at most 1% more wall time and 1%
+## more CPU time than with all of them off. A measurement that misses the budget is off by default.
+## This program is the judge: it runs a workload with the measurements off
+## and on, repeatedly and interleaved, until the 95% confidence interval of
+## the difference is within +-0.5%, and then passes or fails it. The
+## statistics, and why they are these, are in
+## `runquota_overhead_gate/statistics.nim`.
+##
+## HOW THE ARMS DIFFER. Only by the measurement switches
+## (`runquota_core/measurement`): the OFF arm sets every measurement off, the
+## ON arm sets on every measurement that is implemented (or only the one
+## named by `--measure`). The same switch text goes to the daemon as
+## `runquotad --measurement` and to the client as `RUNQUOTA_MEASUREMENT`. Each
+## arm has its own private `runquotad`, started once, and the gate asks each
+## daemon which measurements it is taking before the first round and refuses
+## to run if the answer is not the arm's configuration: a gate that compared
+## two identical daemons would pass every measurement, vacuously.
+##
+## THE MEMORY-CAP SWITCH (`--switch=memory-cap[:STAGE]`, `run-64`; plain
+## `memory-cap` on `reprobuild-64` too, see that case).
+## The per-task memory cap must add no measurable overhead, so it is judged
+## one stage of its Linux mechanism at a time (`MemoryCapStage`:
+## `controller`, `leaf`, `limits`, `classify`, each including the ones
+## before it; `controller-root`, the controller enabled in the root only, is
+## the measure of whether its cost grows per level, and like `controller`
+## it is compared with no cap), with cgroup placement ON IN BOTH ARMS so only the cap
+## differs. Each arm has a gate-owned cgroup root of its own, because
+## enabling the memory controller on a root is itself what the first stage
+## costs. The bottom arm is the cap mode off: `RUNQUOTA_MEMORY_CAP=none`,
+## which turns the mode off for the run whatever the host file the launching
+## client reads says (the cap is on by default on Linux and macOS, so an
+## unset variable would cap the bottom arm too). The other arms set
+## `RUNQUOTA_MEMORY_CAP` to a per-run cap far above the work's need, and
+## `RUNQUOTA_MEMORY_CAP_STAGE`, paired so that each comparison adds exactly
+## one stage (`memoryCapArms`). Not `RUNQUOTA_MEMORY_CAP=off`: that LIFTS
+## the cap but, where the host file turns the cap on, still measures the
+## tree in a leaf of its own. Before the
+## first round each arm runs one probe through `runquota run` that reports
+## what its own cgroup carries, and the gate refuses to run unless each arm
+## is at the level its configuration names (`memoryCapConfigProblem`): an
+## ON arm whose launches apply no cap would otherwise compare two identical
+## arms and pass, vacuously. The report carries each root's
+## `cgroup.stat` `nr_dying_descendants` before the first round and after
+## the latest run: a removed leaf whose pages are still charged lingers as
+## a dying memory cgroup, which is part of what the `classify` stage costs.
+##
+## `--switch=memory-cap:default` (Linux) measures the cap's DEFAULT PATH:
+## the ON arm leaves `RUNQUOTA_MEMORY_CAP` unset, so each launch resolves the
+## platform default narrowed for it, and with placement on and a given
+## command id reads the cached verdict on the systemd units above its root
+## (one extended-attribute read, a `systemctl show` when the verdict is
+## older than ten minutes) before it caps in kill mode at the grant's cap.
+## The OFF arm is `none`. Both arms' `run-64` actions name one command id
+## (`Run64DefaultStatsKey`), since the id `runquota run` derives narrows
+## the default to advisory, which never asks. The gate refuses a host whose
+## file names a mode (no launch there takes the default), and the
+## configuration check refuses an ON arm that caps in advisory mode (units
+## where a kill is unsafe).
+##
+## WHAT ITS ROUNDS CONTAIN, as production does. The ON daemon learns the
+## actions' peak in the warm-up, so its rounds run under the learned cap
+## (the factor times that peak, a few MiB for a shell loop) rather than the
+## budget, and its admission charges the learned figure; the OFF arm measures
+## nothing and learns nothing. A tree killed at that cap fails its round,
+## and the run is reported unmeasured (exit 5), never a pass. Each action is
+## a new process, so the unit check costs one extended-attribute read per
+## launch; the probe and the warm-up pay the first `systemctl show`, so no
+## round carries it, except when the cached verdict ages past ten minutes
+## during a run (then the launches of one ON round may each ask once), or on
+## a host where neither the unit's cgroup nor the user's runtime directory
+## can hold the verdict (then every launch asks).
+##
+## THE MEMORY-FIT SWITCH (`--switch=memory-fit`, `run-64`, Linux and macOS).
+## The memory-heavy grant rule (reprobuild-pm
+## `spec/Build-Engine-And-Scheduler.md` § "Memory pressure feedback", the
+## 2026-11-28 amendment) reads the host's memory once per admission pass that
+## judges a memory-heavy request, and the spec has the gate measure what that
+## costs. Both arms' daemons count EVERY request as memory-heavy
+## (`--memory-pressure-heavy-bytes 1`), so every `run-64` admission takes the
+## heavy branch; the OFF arm's source is `unavailable` (the branch without
+## the rule), the ON arm's is `host` (the rule, with its sample). The ON
+## arm's host file sets `[memory] floor_bytes = 0` and both levels to 100, so
+## the rule samples and judges every request and holds none: the arms differ
+## by the rule's cost, not by waits on this host's memory. Before the first
+## round each arm runs one probe action and the gate refuses to run unless
+## the ON daemon reports a sample taken and the OFF daemon reports no fit
+## rule (`memoryFitConfigProblem`): otherwise the arms could be identical and
+## the gate would pass, vacuously.
+##
+## WINDOWS has a different mechanism and no stages: one job-wide hard limit
+## (`JOB_OBJECT_LIMIT_JOB_MEMORY`, set at process creation alongside atomic
+## job placement, `PROC_THREAD_ATTRIBUTE_JOB_LIST`), not several cgroup
+## placement steps, so `--switch=memory-cap:STAGE` is refused there and the
+## plain switch judges the whole mechanism against none, the same shape as
+## Linux's own plain switch. The OFF arm sets `RUNQUOTA_MEMORY_CAP=none`;
+## the ON arm sets it to the same per-run cap Linux uses, far above the
+## work's need, so the limit applies and is never reached. Before the first
+## round each arm runs its own probe (`--win-memcap-probe`, this binary's
+## own cargo-style self-reinvocation) that reads its own job's
+## `JOB_OBJECT_LIMIT_JOB_MEMORY` back (`QueryInformationJobObject` with a
+## NULL job handle: "the calling process's own job"), and the gate refuses
+## to run unless each arm shows the limit its configuration names, for the
+## same reason the Linux probe exists: an ON arm whose launches apply no cap
+## would otherwise compare two identical arms and pass, vacuously. The
+## actions themselves are this binary's own `--run64-spin` worker (also
+## cargo-style), launched and joined without a POSIX shell
+## (`process_cost.runMeasuredFanOut`, `WaitForMultipleObjects`) since
+## `run64Script`'s shell `&`/`wait` fan-out has no portable Windows
+## equivalent.
+##
+## ON MACOS the cap is one mechanism, the launcher's own readings of the
+## tree (a kqueue that keeps its members, read every 100 ms), so only plain
+## `--switch=memory-cap` exists there: no cap against a 1 GiB cap in kill
+## mode, both arms unplaced. Nothing inside a tree shows the readings, so
+## the configuration check is behavioural: each arm's probe touches 1.25
+## GiB, and the ON arm's must be killed and reported for it while the OFF
+## arm's must survive (`memoryCapProbeLevelMacos`). The gate warns when its
+## own environment sets `DYLD_INSERT_LIBRARIES` (`dyldInsertWarning`).
+##
+## THE CASES.
+##
+## * `reprobuild-64`: a 64-action Reprobuild build
+##   (`benchmarks/fixtures/reprobuild-64-actions`) against a private
+##   `runquotad`, the engine run in-process (`REPRO_DAEMON=off`) so the
+##   client-side switch reaches the process that launches the actions. On
+##   macOS and Linux it also judges plain `--switch=memory-cap`: Reprobuild
+##   caps its own actions, and the engine's build header says with what,
+##   which the case checks against each arm every round
+##   (`reprobuildMemoryCapLevel`); on Linux each arm's engine has a
+##   gate-owned cgroup root of its own.
+## * `cargo-jobserver`: a wide cargo test under `runquota jobserver`. Not
+##   available until `runquota jobserver` exists; the case refuses with exit
+##   status 4 rather than passing.
+## * `synthetic`: the gate's own instrument check. Each run is a child that
+##   burns a fixed number of iterations, with an optional injected overhead
+##   in the ON arm and an optional periodic disturbance standing in for a
+##   burst of foreign load on a shared host. Its only purpose is to show that
+##   the gate detects an overhead it should detect and passes one it should
+##   pass.
+##
+## WHAT A RUN PRINTS. A JSON report (to `--out` and to stdout) with the
+## verdict, both estimates and intervals, every round's figures, the switch
+## text of each arm, the measurements not yet implemented (named, so nobody
+## reads their absence as "free"), host load at start and end, and the
+## elapsed time. Exit status: 0 pass, 1 fail, 2 usage, 3 inconclusive,
+## 4 case unavailable, 5 a run could not be measured (a build failed, a
+## daemon would not start).
+##
+## Linux is the platform this has run on most; `run-64` (plain and with
+## `--switch=memory-cap`) has also run on Windows, end to end against real
+## `runquota`/`runquotad` binaries. The macOS code paths compile but have
+## not been run.
+##
+## THE CPU PRESSURE INPUT IS PINNED. Every arm's daemon reads a zero-pressure
+## file in its own arm directory through the daemon's supported
+## `--cpu-pressure-file` override (`tests/support/pinned_cpu_pressure`), so
+## neither arm's admission, and so no verdict, depends on the shared host's
+## own CPU pressure. The I/O pressure input (`--io-pressure-file`) reads the
+## same file. An arm's `extraArgs` come later and win.
+
+import std/[algorithm, cpuinfo, json, monotimes, options, os, strutils, tempfiles, times]
+
+when defined(posix):
+  # `std/posix` on a non-POSIX target falls back to `posix_other` (its
+  # generic "every other OS" arm), which still DECLARES `Pid` and a long
+  # list of POSIX procs with `importc`/`header` pragmas naming headers
+  # Windows does not have -- harmless at `nim check` (a pragma alone needs
+  # no header), fatal at C codegen the moment anything using them is
+  # reachable. Importing it only here, instead of unconditionally as
+  # before, is what keeps `Pid` resolving to `process_cost.Pid` alone on
+  # Windows (imported below) instead of two ambiguous types.
+  import std/posix
+
+import runquota_client
+import runquota_core/measurement
+import runquota_core
+import runquota_process
+import runquota_daemon/host_config
+
+import runquota_overhead_gate/process_cost
+import runquota_overhead_gate/statistics
+import pinned_cpu_pressure
+
+type
+  Arm* = enum
+    armOff = "off"
+    armOn = "on"
+
+  CaseRun* = proc (arm: Arm; round: int): RunCost {.closure.}
+  CaseStop* = proc () {.closure.}
+
+  GateCase* = object
+    name*: string
+    run*: CaseRun
+    stop*: CaseStop
+    details*: JsonNode
+
+  GateConfig* = object
+    caseName*: string
+    policy*: GatePolicy
+    maxSeconds*: float
+    measure*: string            ## "all" or one measurement name
+    switch*: string
+      ## "" (the arms differ by measurements) or an ENFORCEMENT switch the
+      ## arms differ by instead (`cgroups`); the measurements are then the
+      ## baseline in both arms.
+    cliBin*: string
+      ## The `runquota` CLI, for the `run-64` case.
+    actionTurns*: int
+      ## `--action-turns` (`run-64`): each action's loop count, the same in
+      ## both arms. The default (`run64LoopTurns`) runs about 0.3 s per
+      ## action, under the profile's first interval (1 s), so a
+      ## measurement read at that cadence (`profiles`, `io-series`) is
+      ## never taken in it and is judged VACUOUSLY; ten times the default
+      ## runs each action past it.
+    actionIoClass*: string
+      ## `--io-class` (`run-64`): every action declares this I/O class, in
+      ## both arms, and both daemons get `--io-slots 64` so the class's slot
+      ## charge holds nothing back. With `io-heavy` the ON arm's daemon reads
+      ## the I/O pressure signal (`--measure=io-pressure`) in every pass
+      ## that judges one; with no class it never would, vacuously.
+    cliOffBin*: string
+      ## `--cli-off`: another `runquota` CLI for the OFF arm's `run-64`
+      ## actions, so the arms differ only by the launcher build (both arms
+      ## take the baseline measurements, with one daemon build). "" runs
+      ## both arms with `cliBin`.
+    baseline*: MeasurementSet
+      ## Measurements on in BOTH arms (`--baseline`), so the one under test
+      ## is judged on top of them. Needed for a measurement that only has
+      ## something to do when another is on: ambient sampling writes into
+      ## the observation store, so it samples only where capture is on.
+    outPath*: string
+    # synthetic
+    burnIterations*: int
+    disturbancePercent*: float
+    disturbanceEvery*: int
+    syntheticChild*: string
+      ## The executable that serves `--synthetic-child=N`; empty means this
+      ## program. The gate's test points it at the test binary itself.
+    injectPercent*: float
+    # reprobuild
+    daemonBin*: string
+    engineBin*: string
+    fixtureDir*: string
+    cpuMilli*: int
+    memoryBytes*: uint64
+    keepScratch*: bool
+
+  GateResult* = object
+    decision*: GateDecision
+    rounds*: seq[RoundSample]
+    elapsedSeconds*: float
+    report*: JsonNode
+
+  CaseUnavailable* = object of CatchableError
+    ## The case cannot run on this tree yet. Never a pass.
+
+const
+  exitPass* = 0
+  exitFail* = 1
+  exitUsage* = 2
+  exitInconclusive* = 3
+  exitUnavailable* = 4
+  exitError* = 5
+
+# ---------------------------------------------------------------------------
+# The memory-cap switch: the arms' configuration and its check
+# ---------------------------------------------------------------------------
+
+type
+  MemoryCapLevel* = enum
+    ## How much of the memory cap a launched tree's own cgroup shows, as
+    ## the probe run inside it sees it. `classify` adds only reads at the
+    ## end of the tree, invisible from inside, so it shows as `limits`.
+    mclNone = "none"
+      ## No memory controller on the tree's cgroup.
+    mclControllerRoot = "controller-root"
+      ## No memory controller on the tree's cgroup (the shared leaf), but
+      ## one on the group directory above it, which it is charged to.
+    mclController = "controller"
+      ## The memory controller, in the group's shared leaf.
+    mclLeaf = "leaf"
+      ## A `cap-` leaf of its own, `memory.max` = max.
+    mclLimits = "limits"
+      ## A `cap-` leaf with `memory.max` = the gate's cap and
+      ## `memory.oom.group` = 1.
+    mclTracked = "tracked"
+      ## macOS: the launcher reads the tree against the gate's cap in kill
+      ## mode. The probe that allocates past the cap is killed for it and
+      ## reported (`memoryCapProbeLevelMacos`); macOS has no cgroup to show.
+      ## `reprobuild-64` (macOS and Linux): the engine's build header says
+      ## its actions ran under the gate's cap in kill mode, enforced
+      ## (`reprobuildMemoryCapLevel`).
+    mclUnknown = "unknown"
+      ## Anything else (the probe failed, or another cap was applied).
+
+  MemoryCapArm* = object
+    ## One arm of a memory-cap comparison.
+    cap*: string
+      ## `RUNQUOTA_MEMORY_CAP` for the arm's clients (`GateNoMemoryCap` for
+      ## the bottom arm). "" is the same as `GateNoMemoryCap`: every gate
+      ## client runs with the cap off unless its arm names one (`runEnv`).
+    stage*: string
+      ## `RUNQUOTA_MEMORY_CAP_STAGE`; "" leaves it unset (the whole
+      ## mechanism).
+    level*: MemoryCapLevel
+      ## What the configuration check must observe in the arm.
+
+const
+  GateMemoryCap* = "1G"
+    ## The ON arm's per-run cap: far above what one `run-64` action (a shell
+    ## loop) needs, so the cap is applied and never reached.
+  GateMemoryCapBytes* = 1'u64 shl 30
+  GateNoMemoryCap* = "none"
+    ## The bottom arm's `RUNQUOTA_MEMORY_CAP`: the cap mode off for the run,
+    ## no cap and no measurement, whatever the host file says.
+  GateDefaultMemoryCap* = "default"
+    ## Not a value of the variable: an arm whose `cap` is this leaves
+    ## `RUNQUOTA_MEMORY_CAP` UNSET, so its launches take the platform
+    ## default narrowed for each launch, the launch-time unit check and its
+    ## cached verdict included (`memory-cap:default`).
+  MemoryCapDefaultName* = "default"
+    ## `--switch=memory-cap:default`.
+  Run64DefaultStatsKey* = "gate.run64-default"
+    ## The `run-64` actions' command id under `memory-cap:default`, in both
+    ## arms. An explicit id is what takes the default to `kill` and through
+    ## the unit check; the id `runquota run` would derive narrows it to
+    ## advisory, which never asks.
+  MemoryCapSwitch* = "memory-cap"
+  MemoryFitSwitch* = "memory-fit"
+  MemoryFitHostConfig* = "schema = \"runquota.host-config.v1\"\n" &
+    "[memory]\nfloor_bytes = 0\nwarning = \"100\"\ncritical = \"100\"\n"
+    ## Both arms' host file under `--switch=memory-fit`: the rule judges
+    ## every request and holds none, whatever this host's memory.
+
+proc memoryFitDaemonArgs*(arm: Arm): seq[string] =
+  ## The flags that make the two `memory-fit` arms differ: every request is
+  ## memory-heavy in both, and only the ON arm's source applies the rule.
+  result = @["--memory-pressure-heavy-bytes", "1"]
+  if arm == armOff:
+    result.add(["--memory-pressure-source", "unavailable"])
+  else:
+    result.add(["--memory-pressure-source", "host"])
+
+proc memoryFitConfigProblem*(pressure: array[Arm, JsonNode]): string =
+  ## "" when each arm's daemon, after the probe action, reports what its
+  ## configuration names: the ON arm the fit rule with at least one sample
+  ## taken, the OFF arm no fit rule. Otherwise why not.
+  let on = pressure[armOn]
+  let off = pressure[armOff]
+  if on.isNil or not on{"fit_rule"}.getBool(false):
+    return "the ON arm's daemon does not apply the memory-fit rule " &
+      "(its pressure report: " & $on & ")"
+  if on{"samples"}.getInt(0) < 1:
+    return "the ON arm's daemon took no host memory sample for the probe " &
+      "action (its pressure report: " & $on & ")"
+  if not on{"available"}.getBool(false):
+    return "the ON arm's host memory sample could not be taken (its " &
+      "pressure report: " & $on & ")"
+  if off.isNil or off{"fit_rule"}.getBool(false):
+    return "the OFF arm's daemon applies the memory-fit rule (its pressure " &
+      "report: " & $off & ")"
+  ""
+
+proc isMemoryCapSwitch*(switch: string): bool =
+  switch == MemoryCapSwitch or switch.startsWith(MemoryCapSwitch & ":")
+
+proc memoryCapArms*(switch: string; macos = defined(macosx)):
+    array[Arm, MemoryCapArm] =
+  ## The two arms of `--switch=memory-cap[:STAGE]`. Each comparison adds
+  ## EXACTLY ONE stage, except the plain switch, which is the whole
+  ## mechanism against none of it:
+  ##
+  ##   switch                  OFF arm                  ON arm
+  ##   memory-cap              none                     cap 1G, all stages
+  ##   memory-cap:controller-root none                  cap 1G, controller-root
+  ##   memory-cap:controller   none                     cap 1G, controller
+  ##   memory-cap:leaf         cap 1G, controller       cap 1G, leaf
+  ##   memory-cap:limits       cap 1G, leaf             cap 1G, limits
+  ##   memory-cap:classify     cap 1G, limits           cap 1G, classify
+  ##   memory-cap:default      none                     unset (the default)
+  ##
+  ## "none" is the cap mode off for the run (`RUNQUOTA_MEMORY_CAP=none`):
+  ## whatever the host file's `memoryCap`, the tree is placed exactly as
+  ## without the feature. A per-run size is a cap in the host file's mode,
+  ## kill when the file turns the cap off or is silent. The configuration
+  ## check (`memoryCapConfigProblem`) refuses a host where either arm does
+  ## not show its level. ValueError for an unknown stage.
+  ##
+  ## ON MACOS (`macos`) the cap has one mechanism, the launcher's own
+  ## readings of the tree, so there is one comparison: plain `memory-cap`,
+  ## no cap against a 1 GiB cap in kill mode, whose ON arm must show
+  ## `mclTracked`. The stages are the Linux cgroup mechanism's and are a
+  ## usage error there.
+  ##
+  ## `memory-cap:default` measures the DEFAULT PATH: the ON arm leaves the
+  ## variable unset, so each launch resolves the narrowed default and, on
+  ## Linux with placement on and a given command id, reads the cached
+  ## verdict on the systemd units above its root before it caps in kill
+  ## mode at the grant's cap. Its level is `mclLimits` at whatever cap the
+  ## daemon granted (`armCapBytes` 0). Linux only: the unit check is
+  ## Linux's, and elsewhere the default is only a choice of mode.
+  let none = MemoryCapArm(cap: GateNoMemoryCap, stage: "", level: mclNone)
+  if macos:
+    if switch == MemoryCapSwitch:
+      return [none, MemoryCapArm(cap: GateMemoryCap, stage: "",
+        level: mclTracked)]
+    raise newException(ValueError, "--switch=" & switch & ": the memory-cap " &
+      "stages, and the default path's unit check, are the Linux cgroup " &
+      "mechanism's; on macOS the cap is judged as a whole, with " &
+      "--switch=memory-cap")
+  proc capped(stage: MemoryCapStage): MemoryCapArm =
+    MemoryCapArm(cap: GateMemoryCap, stage: $stage, level:
+      case stage
+      of mcsControllerRoot: mclControllerRoot
+      of mcsController: mclController
+      of mcsLeaf: mclLeaf
+      of mcsLimits, mcsClassify: mclLimits)
+  if switch == MemoryCapSwitch:
+    return [none, MemoryCapArm(cap: GateMemoryCap, stage: "",
+      level: mclLimits)]
+  if not isMemoryCapSwitch(switch):
+    raise newException(ValueError, "not a memory-cap switch: " & switch)
+  let name = switch[MemoryCapSwitch.len + 1 .. ^1]
+  if name == MemoryCapDefaultName:
+    return [none, MemoryCapArm(cap: GateDefaultMemoryCap, stage: "",
+      level: mclLimits)]
+  var stage: MemoryCapStage
+  if name.len == 0 or not parseMemoryCapStage(name, stage):
+    raise newException(ValueError, "unknown memory-cap stage '" & name &
+      "'; expected controller-root, controller, leaf, limits, classify " &
+      "or default")
+  case stage
+  of mcsControllerRoot: [none, capped(mcsControllerRoot)]
+  of mcsController: [none, capped(mcsController)]
+  of mcsLeaf: [capped(mcsController), capped(mcsLeaf)]
+  of mcsLimits: [capped(mcsLeaf), capped(mcsLimits)]
+  of mcsClassify: [capped(mcsLimits), capped(mcsClassify)]
+
+const memoryCapProbeScript* =
+  "p=$(sed -n 's/^0:://p' /proc/self/cgroup); d=/sys/fs/cgroup$p; " &
+  "echo \"cgroup=$p\"; if [ -e \"$d/memory.max\" ]; then echo memory=1; " &
+  "echo \"max=$(cat \"$d/memory.max\")\"; " &
+  "echo \"oomgroup=$(cat \"$d/memory.oom.group\")\"; else echo memory=0; fi; " &
+  "if [ -e \"${d%/*}/memory.max\" ]; then echo parentmemory=1; " &
+  "else echo parentmemory=0; fi"
+  ## Run as the action of one `runquota run`: what the tree's own cgroup
+  ## carries, one `key=value` per line, and whether the directory above it
+  ## has the memory files (`parentmemory`, which tells `controller-root`
+  ## from no memory controller at all).
+
+const memoryCapProbeScriptMacos* =
+  "perl -e '$x = \"a\"; $x x= 1280 * 1024 * 1024; sleep 1; " &
+  "print \"survived\\n\"'"
+  ## macOS: run as the action of one `runquota run`. It touches 1.25 GiB,
+  ## past the gate's 1 GiB cap, and holds it for a second, ten readings: a
+  ## launch that applies the cap in kill mode kills it and reports the
+  ## breach; one that applies none lets it print `survived`. The string is
+  ## grown in place (`x=`): `"a" x N` builds it and then copies it, which
+  ## peaks at twice the size (measured: 2.5 GiB against 1.25 GiB).
+
+const MemoryCapProbeStatsKey* = "gate.memory-cap-probe"
+  ## The probe's own command stats key. Without it the probe shares the
+  ## rounds' key (`run/sh@<work dir>`: both run `sh` in the arm's work
+  ## directory), and the OFF arm's surviving probe teaches its daemon a
+  ## learned memory figure that admission then charges to every action of
+  ## every round, which runs that arm less parallel than the other.
+
+proc memoryCapProbeArgv*(cli, script: string): seq[string] =
+  ## The probe's `runquota run`: under its own stats key, and on macOS
+  ## `--verbose`, whose line about the memory cap is what the macOS check
+  ## reads (`memoryCapProbeLevelMacos`).
+  result = @[cli, "run", "--width", "1", "--adapter", "none",
+    "--stats-key", MemoryCapProbeStatsKey]
+  when defined(macosx):
+    result.add("--verbose")
+  result.add(["--", "/bin/sh", "-c", script])
+
+proc memoryCapProbeLevelMacos*(probeOutput: string; exitStatus: int;
+                               capBytes = GateMemoryCapBytes):
+    MemoryCapLevel =
+  ## The level `memoryCapProbeScriptMacos` shows, from the `runquota run
+  ## --verbose` output and its exit status. The CLI's own statement of the
+  ## cap it applied is required either way, so an OFF arm that is in fact
+  ## capped (a host file that turns the cap on gives it the grant's cap,
+  ## which the probe survives) is not mistaken for one with no cap:
+  ##
+  ## * `mclNone`: the CLI says "memory cap none: memory cap off", and the
+  ##   probe survived and exited 0;
+  ## * `mclTracked`: the CLI says it applied `capBytes` in kill mode, and the
+  ##   probe was killed with the CLI's breach report;
+  ## * `mclUnknown`: anything else.
+  ## The probe's own `survived` is a line by itself: the CLI's breach
+  ## report echoes the command, whose text contains the word.
+  var survived = false
+  for line in probeOutput.splitLines():
+    if line.strip() == "survived":
+      survived = true
+  let reported = "runquota: memory cap exceeded:" in probeOutput
+  let statedOff = "runquota run: memory cap none: memory cap off" in
+    probeOutput
+  let statedCap = "runquota run: memory cap " & $capBytes & " bytes (" in
+    probeOutput and "mcaKill)" in probeOutput
+  if exitStatus == 0 and survived and statedOff and not statedCap and
+      not reported:
+    return mclNone
+  if exitStatus != 0 and statedCap and not statedOff and reported and
+      "killed" in probeOutput and not survived:
+    return mclTracked
+  mclUnknown
+
+proc capReportText*(arm: MemoryCapArm): string =
+  ## The arm's `RUNQUOTA_MEMORY_CAP` as the report states it: the value, or
+  ## for the default path that the variable is unset (`GateDefaultMemoryCap`
+  ## is the gate's marker, not a value the variable takes).
+  if arm.cap == GateDefaultMemoryCap: "unset (the default path)"
+  elif arm.cap.len == 0: GateNoMemoryCap
+  else: arm.cap
+
+proc armCapBytes*(arm: MemoryCapArm): uint64 =
+  ## The cap the arm's probe must show: the gate's `GateMemoryCapBytes`, or
+  ## 0 for the default path, whose cap is the grant's (`memoryCapProbeLevel`
+  ## then takes any numeric cap).
+  if arm.cap == GateDefaultMemoryCap: 0'u64 else: GateMemoryCapBytes
+
+proc memoryCapProbeLevel*(probeOutput: string; capBytes: uint64):
+    MemoryCapLevel =
+  ## The level `memoryCapProbeScript`'s output shows (`MemoryCapLevel`).
+  ## `capBytes` 0 accepts any numeric cap at `mclLimits` (the default
+  ## path's grant), never `max`.
+  var cgroup, memory, max, oomGroup, parentMemory = ""
+  var seen = false
+  for line in probeOutput.splitLines():
+    let eq = line.find('=')
+    if eq <= 0:
+      continue
+    let value = line[eq + 1 .. ^1].strip()
+    case line[0 ..< eq]
+    of "cgroup":
+      cgroup = value
+      seen = true
+    of "memory": memory = value
+    of "max": max = value
+    of "oomgroup": oomGroup = value
+    of "parentmemory": parentMemory = value
+    else: discard
+  if not seen or cgroup.len == 0:
+    return mclUnknown
+  if memory == "0":
+    # The group directory above a shared leaf carries the memory files only
+    # when the root enabled the controller for it (`controller-root`).
+    # Without the probe's `parentmemory` line (an older probe) nothing is
+    # claimed about the parent, and the tree reads as uncapped.
+    # Only a placed tree counts: the shared leaf of a group (or reclaimed)
+    # directory. A tree left in the launcher's own cgroup (placement
+    # refused) also has a parent with memory files, a systemd slice's.
+    let parentName = cgroup.parentDir.extractFilename
+    let placedShared = cgroup.extractFilename == SharedLeafName and
+      (parentName.startsWith(GroupDirPrefix) or
+       parentName == ReclaimedDirName)
+    if parentMemory == "1" and placedShared:
+      return mclControllerRoot
+    if parentMemory in ["0", ""]:
+      return mclNone
+    return mclUnknown
+  if memory != "1":
+    return mclUnknown
+  let ownLeaf = cgroup.extractFilename.startsWith(CapLeafPrefix)
+  if not ownLeaf:
+    return (if max == "max": mclController else: mclUnknown)
+  if max == "max":
+    return mclLeaf
+  let capMatches =
+    if capBytes == 0'u64: max.len > 0 and max.allCharsInSet(Digits)
+    else: max == $capBytes
+  if capMatches and oomGroup == "1":
+    return mclLimits
+  mclUnknown
+
+proc memoryCapConfigProblem*(arms: array[Arm, MemoryCapArm];
+                             observed: array[Arm, MemoryCapLevel]): string =
+  ## "" when each arm's probe showed the level its configuration names;
+  ## otherwise why the gate refuses to run. An ON arm that applies no cap
+  ## (the CLI ignores the variable, the cap is off, there is no cgroup
+  ## root) is the case this exists for: it would make the arms identical,
+  ## and the gate would pass a cost it never measured.
+  for arm in Arm:
+    if observed[arm] != arms[arm].level:
+      return "the " & $arm & " arm (" & MemoryCapEnvVar &
+        (if arms[arm].cap == GateDefaultMemoryCap:
+          " unset, the default path"
+         elif arms[arm].cap.len > 0: "=" & arms[arm].cap
+         else: " unset") & (if arms[arm].stage.len > 0: " " &
+          MemoryCapStageEnvVar & "=" & arms[arm].stage else: "") &
+        ") was configured for the memory cap at '" & $arms[arm].level &
+        "' but its launch showed '" & $observed[arm] & "'" &
+        (if arm == armOn and observed[arm] == mclNone:
+          ": its launches apply no cap, so the comparison would be vacuous"
+         elif arms[arm].cap == GateDefaultMemoryCap and
+             observed[arm] == mclLeaf:
+          ": its launches cap in advisory mode, so the default was " &
+            "narrowed (a systemd unit above the root where a kill is " &
+            "unsafe; `runquota status` says which) and the unit check's " &
+            "kill path is not what would be measured"
+         else: "")
+  ""
+
+proc envValue(env: openArray[string]; key: string): string =
+  ## The value of `key` in a `KEY=VALUE` environment list, or "".
+  for entry in env:
+    if entry.startsWith(key & "="):
+      return entry[key.len + 1 .. ^1]
+  ""
+
+proc hostPreloadSet*(): bool =
+  ## Whether this host preloads libraries into every program
+  ## (`/etc/ld.so.preload` names one): the launchers then keep the fork path,
+  ## as under `LD_PRELOAD` (ld.so(8)). Always false off Linux.
+  when defined(linux): preloadFileSet("/etc/ld.so.preload")
+  else: false
+
+proc memoryCapSpawnPath*(arm: MemoryCapArm; launcherEnv: openArray[string]):
+    string =
+  ## How the arm's launchers create a placed tree, from the environment
+  ## they run with: `clone3` (into its leaf) for every placed tree, capped
+  ## or not and at every stage; `fork` (and the child's own join into the
+  ## leaf) when `LD_PRELOAD` is set in the launcher's environment, because
+  ## a raw clone3 skips the C library's fork handlers that preload shims
+  ## rely on. Every arm of the memory-cap switch is placed, so the arm
+  ## itself does not change it. Derived, not observed: a kernel or seccomp
+  ## filter that refuses clone3 also falls back to fork, which the tree
+  ## cannot see from inside.
+  discard arm
+  if envValue(launcherEnv, "LD_PRELOAD").len > 0 or hostPreloadSet(): "fork"
+  else: "clone3"
+
+proc dyldInsertWarning*(gateEnv: openArray[string]): string =
+  ## macOS's counterpart of `ldPreloadWarning`: the warning the gate prints
+  ## when its own environment sets `DYLD_INSERT_LIBRARIES` (an agent
+  ## harness's command-trace shim, for one). Every non-platform process of
+  ## both arms then runs with it, which adds a cost the cap did not cause
+  ## and can hide one it did. "" when it is not set.
+  let inserted = envValue(gateEnv, "DYLD_INSERT_LIBRARIES")
+  if inserted.len == 0:
+    return ""
+  "WARNING: DYLD_INSERT_LIBRARIES is set in the gate's environment (" &
+    inserted & "); every process of both arms runs with it, so measure " &
+    "outside the session that sets it"
+
+proc ldPreloadWarning*(gateEnv: openArray[string]): string =
+  ## The warning the gate prints when its own environment sets
+  ## `LD_PRELOAD` (an agent harness's command-trace shim, for one): its
+  ## clients inherit it, so their placed trees take the fork path and pay
+  ## the migration into their leaf, and a placement or memory-cap verdict
+  ## is then a verdict on the fork, not on clone3. "" when it is not set.
+  let preload = envValue(gateEnv, "LD_PRELOAD")
+  if preload.len == 0:
+    return ""
+  "WARNING: LD_PRELOAD is set in the gate's environment (" & preload &
+    "); the launchers inherit it and create placed trees with the " &
+    "ordinary fork instead of clone3, so a placement or memory-cap " &
+    "verdict from this run is a verdict on the fork path"
+
+proc nrDyingDescendants*(root: string): int =
+  ## `nr_dying_descendants` of `root`'s `cgroup.stat`, -1 when unreadable.
+  try:
+    for line in readFile(root / "cgroup.stat").splitLines():
+      let fields = line.splitWhitespace()
+      if fields.len == 2 and fields[0] == "nr_dying_descendants":
+        return parseInt(fields[1])
+  except IOError, OSError, ValueError:
+    discard
+  -1
+
+# ---------------------------------------------------------------------------
+# The arms' measurement switches
+# ---------------------------------------------------------------------------
+
+proc armMeasurements*(measure: string; arm: Arm;
+                      baseline: MeasurementSet = {}): MeasurementSet =
+  ## OFF: the baseline (nothing by default). ON: the baseline plus every
+  ## implemented measurement, or plus only `measure`.
+  if arm == armOff:
+    return baseline
+  if measure == "all":
+    return baseline + implementedMeasurements()
+  var m: Measurement
+  if not parseMeasurementName(measure, m):
+    raise newException(ValueError, "unknown measurement '" & measure &
+      "'; expected all, " & measurementNames())
+  if not measurementRegistry[m].implemented:
+    raise newException(CaseUnavailable, "measurement '" & measure &
+      "' is not implemented yet, so it has no cost to measure")
+  baseline + {m}
+
+proc armMeasurementSet*(cfg: GateConfig; arm: Arm): MeasurementSet =
+  ## The measurements `arm` takes: the measurement under test on top of the
+  ## baseline in the ON arm, or, when the gate judges an enforcement switch
+  ## (`--switch`) or a launcher build (`--cli-off`), the baseline in both
+  ## arms.
+  if cfg.switch.len > 0 or cfg.cliOffBin.len > 0: cfg.baseline
+  else: armMeasurements(cfg.measure, arm, cfg.baseline)
+
+proc armSwitchText*(cfg: GateConfig; arm: Arm): string =
+  ## `armMeasurementSet` as the switch text the arm's daemon and clients
+  ## are given.
+  formatMeasurementSwitches(armMeasurementSet(cfg, arm))
+
+proc firstArm*(round: int): Arm =
+  ## Which arm a round runs first: OFF in even rounds, ON in odd ones, so an
+  ## order effect (a cache warmed by whichever ran first) cancels over pairs
+  ## of rounds.
+  if round mod 2 == 0: armOff else: armOn
+
+proc notImplemented(): seq[string] =
+  for m in Measurement:
+    if not measurementRegistry[m].implemented:
+      result.add($m)
+
+proc capabilityRecords(): seq[JsonNode] =
+  ## RQE-AREQ4: a measurement this OS cannot take is reported as such, in the
+  ## report and on stderr, so a verdict for "all" is never read as covering
+  ## it. The CPU profile sampler reads the launcher's descendants from
+  ## `/proc` on Linux and through libproc on macOS; on any other OS its
+  ## switch is inert, so "all" there does not measure it.
+  when not (defined(linux) or defined(macosx)):
+    result.add(%*{"measurement": "profiles", "os": hostOS,
+      "status": "unavailable",
+      "reason": "CPU profiles are taken from /proc (Linux) or libproc " &
+        "(macOS); the switch is inert on this OS, so no cost was measured " &
+        "for it"})
+    stderr.writeLine "capability: profiles is unavailable on " & hostOS &
+      " (Linux and macOS only); not covered by this verdict"
+
+# ---------------------------------------------------------------------------
+# Synthetic case
+# ---------------------------------------------------------------------------
+
+proc burn*(iterations: int): uint64 =
+  ## The synthetic child's work: a xorshift loop the optimiser cannot fold.
+  var x = 0x9E3779B97F4A7C15'u64
+  for _ in 0 ..< iterations:
+    x = x xor (x shl 13)
+    x = x xor (x shr 7)
+    x = x xor (x shl 17)
+  x
+
+proc disturbed*(cfg: GateConfig; round: int; arm: Arm): bool =
+  ## Whether the synthetic run of `round`/`arm` is hit by a disturbance: the
+  ## arm that runs FIRST in every `disturbanceEvery`-th round, starting with
+  ## round 0. A burst of foreign load lands on whatever is running, and the
+  ## first run of a round is the one a burst that started between rounds
+  ## catches. `disturbanceEvery` should be odd: the first arm alternates
+  ## from round to round, so an odd period alternates the disturbed arm too
+  ## and the disturbances cancel in the mean while still widening the
+  ## interval, as real noise does.
+  if cfg.disturbancePercent == 0 or cfg.disturbanceEvery <= 0 or round < 0:
+    return false
+  round mod cfg.disturbanceEvery == 0 and arm == firstArm(round)
+
+proc syntheticIterations*(cfg: GateConfig; round: int; arm: Arm): int =
+  ## The work of one synthetic run: the base, scaled by a disturbance when
+  ## one hits it and by the injected overhead in the ON arm.
+  var scale = 1.0
+  if cfg.disturbed(round, arm):
+    scale *= 1 + cfg.disturbancePercent / 100
+  if arm == armOn:
+    scale *= 1 + cfg.injectPercent / 100
+  int(float(cfg.burnIterations) * scale)
+
+proc currentEnv(): seq[string] =
+  for key, value in envPairs():
+    result.add(key & "=" & value)
+
+proc syntheticCase(cfg: GateConfig; scratch: string): GateCase =
+  let self = if cfg.syntheticChild.len > 0: cfg.syntheticChild
+             else: getAppFilename()
+  let log = scratch / "synthetic.log"
+  let env = currentEnv()
+  result.name = "synthetic"
+  result.run = proc (arm: Arm; round: int): RunCost =
+    let iterations = syntheticIterations(cfg, round, arm)
+    runMeasured([self, "--synthetic-child=" & $iterations], env, "", log)
+  result.stop = proc () = discard
+  result.details = %*{
+    "burn_iterations": cfg.burnIterations,
+    "disturbance_percent": cfg.disturbancePercent,
+    "disturbance_every": cfg.disturbanceEvery,
+    "inject_percent": cfg.injectPercent,
+  }
+
+# ---------------------------------------------------------------------------
+# Reprobuild case
+# ---------------------------------------------------------------------------
+
+type
+  PrivateDaemon* = object
+    pid: Pid
+    socket: string
+    log: string
+
+proc socketPath*(daemon: PrivateDaemon): string =
+  ## The daemon's private endpoint, for a client environment (`runEnv`).
+  daemon.socket
+
+proc daemonEnv(): seq[string] =
+  ## The daemon's environment: this one, minus anything that would point it
+  ## at another endpoint or change its lifetime, plus the explicit private
+  ## endpoint policy and "stop when the gate exits".
+  const isolation = ["RUNQUOTA_ENDPOINT_SCOPE", "RUNQUOTA_ENDPOINT_OWNER_UID",
+    "RUNQUOTA_ENDPOINT_GROUP", "RUNQUOTA_SOCKET", "RUNQUOTA_USER_ENDPOINT_DIR",
+    "RUNQUOTA_EXIT_WITH_PARENT", "RUNQUOTA_EXIT_WITH_PARENT_PID",
+    "RUNQUOTA_MEASUREMENT", "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES",
+    "RUNQUOTA_PROC_ROOT"]
+  for key, value in envPairs():
+    if key notin isolation:
+      result.add(key & "=" & value)
+  when not defined(windows):
+    # Windows has no `private` endpoint scope; `startDaemon`'s named-pipe
+    # socket name already gives each arm's daemon the same isolation this
+    # gives on POSIX (`runquota_ipc`: "private RunQuota endpoints require
+    # POSIX").
+    result.add("RUNQUOTA_ENDPOINT_SCOPE=private")
+  result.add("RUNQUOTA_EXIT_WITH_PARENT=1")
+
+proc inspectObservations(socket: string): JsonNode =
+  ## Ask the daemon at `socket` for its observation report. Uses a real
+  ## Hello exchange: a bare connect-and-close is not a client.
+  let previousSocket = getEnv("RUNQUOTA_SOCKET", "")
+  let hadScope = existsEnv("RUNQUOTA_ENDPOINT_SCOPE")
+  let previousScope = getEnv("RUNQUOTA_ENDPOINT_SCOPE", "")
+  putEnv("RUNQUOTA_SOCKET", socket)
+  when not defined(windows):
+    # No `private` scope on Windows; `socket` is already a named pipe
+    # unique to this arm (`startDaemon`), so the default `host` scope gives
+    # the same isolation.
+    putEnv("RUNQUOTA_ENDPOINT_SCOPE", "private")
+  defer:
+    putEnv("RUNQUOTA_SOCKET", previousSocket)
+    if hadScope: putEnv("RUNQUOTA_ENDPOINT_SCOPE", previousScope)
+    else: delEnv("RUNQUOTA_ENDPOINT_SCOPE")
+  var client = connectDefault()
+  defer: client.close()
+  parseJson(client.inspectionJson("observations"))
+
+proc inspectPressure*(socket: string): JsonNode =
+  ## The daemon's `pressure` inspection subject (its `pressure` member), the
+  ## same way `inspectObservations` asks for the observation report.
+  let previousSocket = getEnv("RUNQUOTA_SOCKET", "")
+  let hadScope = existsEnv("RUNQUOTA_ENDPOINT_SCOPE")
+  let previousScope = getEnv("RUNQUOTA_ENDPOINT_SCOPE", "")
+  putEnv("RUNQUOTA_SOCKET", socket)
+  when not defined(windows):
+    putEnv("RUNQUOTA_ENDPOINT_SCOPE", "private")
+  defer:
+    putEnv("RUNQUOTA_SOCKET", previousSocket)
+    if hadScope: putEnv("RUNQUOTA_ENDPOINT_SCOPE", previousScope)
+    else: delEnv("RUNQUOTA_ENDPOINT_SCOPE")
+  var client = connectDefault()
+  defer: client.close()
+  parseJson(client.inspectionJson("pressure")){"pressure"}
+
+proc stopDaemon*(daemon: PrivateDaemon) =
+  ## Ends a daemon THIS GATE started, by its pid: a soft terminate (SIGTERM
+  ## on POSIX; Windows has no softer-than-`TerminateProcess` signal, so
+  ## `daemonTerminate`/`daemonKillNow` do the same thing there), then a
+  ## hard one if it has not exited within 20 s, and reaps it. A pid of 0
+  ## (never started, or already reaped) is nothing to stop. Raises nothing,
+  ## so it is safe in a `finally` that must not mask the exception being
+  ## propagated.
+  if daemon.pid <= 0:
+    return
+  daemonTerminate(daemon.pid)
+  let deadline = getMonoTime() + initDuration(seconds = 20)
+  while getMonoTime() < deadline:
+    if daemonTryReap(daemon.pid):
+      return
+    sleep(50)
+  daemonKillNow(daemon.pid)
+  daemonReapBlocking(daemon.pid)
+
+const DaemonReadyMillis* = 60_000
+  ## How long `startDaemon` waits for a daemon to answer by default.
+
+proc startDaemon*(cfg: GateConfig; root: string; arm: Arm; switches: string;
+                  readyBudgetMillis = DaemonReadyMillis;
+                  extraArgs: seq[string] = @[];
+                  hostConfigText = ""): PrivateDaemon =
+  ## Starts the arm's private `runquotad` in `root / $arm` and returns it
+  ## once it answers an observation inspection, waiting at most
+  ## `readyBudgetMillis` (a parameter so a test can drive the real daemon
+  ## past its deadline).
+  ##
+  ## THE HELPER OWNS THE DAEMON UNTIL IT RETURNS. The caller receives the
+  ## pid only from the return value, so a daemon this proc has spawned and
+  ## then leaves by an exception -- the wait running out while it is still
+  ## starting, a refused inspection, or a Defect -- is stopped here, and the
+  ## arm directory, which this proc created and only the daemon has used, is
+  ## removed. Before this, the wait raised with the daemon still running and
+  ## nobody holding its pid (reprobuild-pm
+  ## `issues/2026-11-21-runquota-benchmark-harnesses-leak-a-running-daemon-when-start-up-fails.md`;
+  ## the rule is `spec/Benchmark-Designs/Shared-Benchmark-Design-Guidelines.md`,
+  ## "Processes A Harness Starts"). A `finally` guarded by a flag rather than
+  ## `except CatchableError`, so a Defect is covered too, and nothing in the
+  ## cleanup raises over the exception being propagated.
+  let dir = root / $arm
+  let createdDir = not dirExists(dir)
+  var handedBack = false
+  try:
+    createDir(dir)
+    when defined(windows):
+      # Windows has no `private` endpoint scope (`runquota_ipc`: "private
+      # RunQuota endpoints require POSIX") -- the transport there is a
+      # named pipe under the default `host` scope instead of a filesystem
+      # socket, isolated the way `tests/support/windows_daemon_fixture.nim`
+      # isolates one: a name no concurrent run collides with.
+      result.socket = r"\\.\pipe\runquota-gate-" & $getCurrentProcessId() &
+        "-" & $arm & "-" & $getMonoTime().ticks
+    else:
+      # The daemon refuses an endpoint directory anyone else could enter.
+      setFilePermissions(dir, {fpUserRead, fpUserWrite, fpUserExec})
+      result.socket = dir / "rq.sock"
+      if result.socket.len > 100:
+        raise newException(ValueError, "socket path too long for a Unix " &
+          "socket (" & $result.socket.len & " bytes): " & result.socket &
+          "; set TMPDIR to a shorter directory")
+    result.log = dir / "runquotad.log"
+    if hostConfigText.len > 0:
+      writeFile(dir / "host.toml", hostConfigText)
+    var args = @[cfg.daemonBin,
+      "--socket", result.socket,
+      "--host-config", dir / "host.toml",
+      "--host-identity-file", dir / "host-id",
+      "--observation-db", dir / "observations.sqlite3",
+      "--estimate-db", dir / "estimates.sqlite3",
+      "--cpu-milli", $cfg.cpuMilli,
+      "--memory-bytes", $cfg.memoryBytes,
+      "--measurement", switches]
+    let pinned = pinnedCpuPressureArgs(dir)
+    args.add(pinned)
+    # THE I/O PRESSURE INPUT IS PINNED TOO, to the same zero-pressure PSI
+    # file (it carries both lines). An arm that takes `io-pressure` reads it
+    # in every pass that judges an io-heavy request, at the cost of reading
+    # `/proc/pressure/io`, and a busy shared disk cannot hold that arm's
+    # actions and pass for overhead.
+    args.add(["--io-pressure-file", pinned[^1]])
+    args.add(extraArgs)
+    # `metrics-export` writes a file only where one is named, and refuses an
+    # `=on` that names none; the arm that takes it writes into its own
+    # directory, at the daemon's default cadence.
+    var parsed: MeasurementSet
+    if applyMeasurementSwitches(switches, parsed) == "" and
+        measureMetricsExport in parsed:
+      args.add(["--metrics-textfile", dir / "runquota.prom"])
+    result.pid = spawnChild(args, daemonEnv(), dir, result.log)
+    let deadline = getMonoTime() +
+      initDuration(milliseconds = readyBudgetMillis)
+    var lastError = ""
+    while getMonoTime() < deadline:
+      if daemonTryReap(result.pid):
+        # Reaped here: the pid is no longer this daemon's, and the cleanup
+        # below must not signal whatever process reuses it.
+        result.pid = 0
+        raise newException(OSError, "runquotad (" & $arm & ") exited " &
+          "during start-up; log " & result.log & ":\n" & readFile(result.log))
+      try:
+        discard inspectObservations(result.socket)
+        handedBack = true
+        return
+      except CatchableError as err:
+        lastError = err.msg
+        sleep(50)
+    raise newException(OSError, "runquotad (" & $arm & ") did not answer at " &
+      result.socket & " within " & $readyBudgetMillis & " ms: " & lastError)
+  finally:
+    if not handedBack:
+      stopDaemon(result)
+      # Reaped now. Should the compiler have built `result` in the caller's
+      # own location (a return-value optimisation), the caller must not find
+      # this pid there and signal whatever process reuses it.
+      result.pid = 0
+      if createdDir:
+        try: removeDir(dir)
+        except CatchableError: discard
+
+proc verifyDaemonMeasurements(daemon: PrivateDaemon; arm: Arm;
+                              wanted: MeasurementSet): JsonNode =
+  ## The daemon's own account of the measurements it takes must be the
+  ## arm's, for every implemented daemon-side measurement.
+  let report = inspectObservations(daemon.socket)
+  let reported = report{"observations", "measurements"}
+  if reported.isNil:
+    raise newException(OSError, "runquotad (" & $arm & ") does not report " &
+      "its measurements; it predates the measurement switches")
+  for m in Measurement:
+    let info = measurementRegistry[m]
+    if not info.implemented or info.side != measuredByDaemon:
+      continue
+    let expected = if m in wanted: "on" else: "off"
+    let actual = reported{$m}.getStr("")
+    if actual != expected:
+      raise newException(OSError, "runquotad (" & $arm & ") reports " & $m &
+        "=" & actual & ", the arm configured " & expected)
+  reported
+
+proc settledDaemonCpuSeconds(pid: Pid): float =
+  ## The daemon's CPU once it has finished the work this run gave it.
+  ##
+  ## THE DAEMON'S TAIL BELONGS TO THE RUN. The build exits once its finishes
+  ## are acknowledged, but the daemon writes their rows and republishes their
+  ## aggregates on background threads after that. Read at the build's exit,
+  ## that tail would land in the window of whichever arm runs next, where
+  ## nobody counts it (each arm reads only its own daemon), and the gate
+  ## would undercount exactly the cost it exists to find. So the reading is
+  ## taken once the daemon's CPU counter has stood still for
+  ## `quietMillis`, which is many times the aggregate publisher's cadence;
+  ## an idle daemon reaches that at once, so the wait costs nothing in the
+  ## OFF arm. A daemon that never goes quiet (it should: the gate's
+  ## daemons serve nobody else) is read at `capMillis`, and the run counts
+  ## everything it did until then.
+  const
+    pollMillis = 50
+    quietMillis = 500
+    capMillis = 10_000
+  var last = processCpuSeconds(pid)
+  var quietFor = 0
+  var waited = 0
+  while quietFor < quietMillis and waited < capMillis:
+    sleep(pollMillis)
+    waited += pollMillis
+    let now = processCpuSeconds(pid)
+    if now == last:
+      quietFor += pollMillis
+    else:
+      quietFor = 0
+      last = now
+  last
+
+proc engineHonoursClientSwitch(engine: string): bool =
+  ## Whether the engine binary carries the client-side switch's variable
+  ## name. An engine built against a RunQuota older than the switches
+  ## ignores `RUNQUOTA_MEASUREMENT`, and its ON and OFF arms would take the
+  ## same client-side measurements: the gate refuses that rather than
+  ## reporting a client-side cost of zero.
+  try:
+    readFile(engine).contains(measurementEnvVar)
+  except IOError:
+    false
+
+proc copyFixture(source, dest: string) =
+  createDir(dest)
+  for kind, path in walkDir(source):
+    if kind == pcFile:
+      copyFile(path, dest / path.extractFilename)
+
+proc reprobuildEnv*(root: string; arm: Arm; socket, switches: string;
+                   memoryCap = ""; cgroupRoot = ""): seq[string] =
+  ## The engine's environment. Everything it would share with the user's
+  ## own builds -- the build daemon, the stores, the action cache, the
+  ## RunQuota endpoint -- is redirected into this arm's scratch.
+  ## `memoryCap` is the arm's `RUNQUOTA_MEMORY_CAP`; "" is
+  ## `GateNoMemoryCap`, the cap off (see `runEnv`). `cgroupRoot` is the
+  ## arm's `RUNQUOTA_CGROUP_ROOT` (Linux, `--switch=memory-cap`: where the
+  ## engine places a capped action's memory-only leaf); "" sets none.
+  ##
+  ## Never inherited: a memory cap or a parent lease from whoever started
+  ## the gate. An inherited cap would cap both arms' actions; a parent
+  ## lease names a lease of another daemon than the arm's, and an engine
+  ## that sees one applies no cap of its own to its actions (it takes them
+  ## to be inside a capped tree already).
+  const dropped = ["RUNQUOTA_SOCKET", "RUNQUOTA_MEASUREMENT",
+    "RUNQUOTA_ENDPOINT_SCOPE", "REPRO_DAEMON", "REPROBUILD_NO_RUNQUOTA",
+    "REPROBUILD_AUTO_RUNQUOTA", "REPROBUILD_WORK_ROOT",
+    "REPROBUILD_ACTION_CACHE_ROOT", "REPROBUILD_STORE_ROOT",
+    "REPRO_STORE_ROOT", "REPRO_LOCAL_STORE", "REPRO_CACHE_DISABLE",
+    "RUNQUOTA_PARENT_LEASE", MemoryCapEnvVar, MemoryCapStageEnvVar,
+    "RUNQUOTA_CGROUP_ROOT"]
+  for key, value in envPairs():
+    if key notin dropped:
+      result.add(key & "=" & value)
+  let dir = root / $arm
+  result.add("RUNQUOTA_SOCKET=" & socket)
+  if cgroupRoot.len > 0:
+    result.add("RUNQUOTA_CGROUP_ROOT=" & cgroupRoot)
+  result.add(MemoryCapEnvVar & "=" &
+    (if memoryCap.len > 0: memoryCap else: GateNoMemoryCap))
+  when not defined(windows):
+    result.add("RUNQUOTA_ENDPOINT_SCOPE=private")
+  result.add("RUNQUOTA_MEASUREMENT=" & switches)
+  # IN-PROCESS. A persistent build daemon keeps the environment it was
+  # started with, so the client-side switch would never reach the process
+  # that launches the actions; and it would never auto-spawn a daemon of
+  # its own, which would leave the arm's daemon unmeasured.
+  result.add("REPRO_DAEMON=off")
+  result.add("REPROBUILD_AUTO_RUNQUOTA=0")
+  result.add("REPRO_CACHE_DISABLE=1")
+  result.add("REPROBUILD_WORK_ROOT=" & dir / "work")
+  result.add("REPROBUILD_ACTION_CACHE_ROOT=" & dir / "action-cache")
+  for key in ["REPROBUILD_STORE_ROOT", "REPRO_STORE_ROOT",
+              "REPRO_LOCAL_STORE"]:
+    result.add(key & "=" & dir / "store")
+
+const fixtureActionCount = 64
+  ## `benchmarks/fixtures/reprobuild-64-actions/repro.nim`'s `actionCount`.
+
+const ReprobuildGateMemoryCap* = "4G"
+  ## The ON arm's per-run cap on `reprobuild-64`. Not `GateMemoryCap`: the
+  ## cap applies to every action of the build, Reprobuild's own included,
+  ## and the interface extraction of the fixture's `repro.nim` (a Nim
+  ## compile) peaks at about 1 GiB, which `GateMemoryCap` kills (measured
+  ## on m1-mini, 2026-11-29). 4 GiB is applied and never reached.
+
+const reprobuildMemoryCapMarker = "their memory cap: "
+  ## Where the engine's build header (`runQuota enforcement: ...`) states
+  ## the memory cap its actions ran under.
+
+proc reprobuildMemoryCapState*(log: string): string =
+  ## The engine's own statement of the memory cap of the build's actions,
+  ## from its build header: "off (...)", "kill at 1G (RUNQUOTA_MEMORY_CAP=1G),
+  ## enforced: ...", and so on; "" when the log has no such header (an
+  ## engine that predates the cap on Reprobuild's actions).
+  for line in log.splitLines():
+    let at = line.find(reprobuildMemoryCapMarker)
+    if at < 0:
+      continue
+    var state = line[at + reprobuildMemoryCapMarker.len .. ^1]
+    let tail = state.find("; for RunQuota's launchers")
+    if tail >= 0:
+      state = state[0 ..< tail]
+    return state.strip()
+  ""
+
+proc reprobuildMemoryCapLevel*(state: string;
+                               cap = ReprobuildGateMemoryCap): MemoryCapLevel =
+  ## `reprobuildMemoryCapState` classified against the gate's arms (macOS
+  ## and Linux):
+  ## `mclNone` for a cap that is off; `mclTracked` for kill mode at `cap`, with the engine saying an action ran with it in place
+  ## ("enforced", not "will be enforced", which it says before any has);
+  ## otherwise `mclUnknown`, which matches no arm: a cap the host file
+  ## turned on, another size, advisory mode, a cap not enforced or not
+  ## applied, or no statement at all.
+  if state == "off" or state.startsWith("off ("):
+    return mclNone
+  let gateCap = "kill at " & cap & " (" & MemoryCapEnvVar & "=" & cap &
+    "), enforced: "
+  if state.startsWith(gateCap):
+    return mclTracked
+  mclUnknown
+
+proc gateCgroupRoot(): string
+proc removeGateCgroups(root: string)
+
+proc reprobuildCase(cfg: GateConfig; scratch: string): GateCase =
+  let memoryCapOn = isMemoryCapSwitch(cfg.switch)
+  if cfg.switch.len > 0 and not memoryCapOn:
+    # Reprobuild's per-action launches do not place their trees for CPU or
+    # set their priority, so both arms would run the same build and the
+    # gate would pass a cost it never measured.
+    raise newException(CaseUnavailable, "the reprobuild-64 case cannot " &
+      "judge --switch=" & cfg.switch & ": Reprobuild's actions are not " &
+      "placed in cgroups or given a priority policy; use --case=run-64")
+  # THE MEMORY CAP IS REPROBUILD'S OWN to apply to its actions (each capped
+  # action's tree measured by RunQuota's launch library), so this case can
+  # judge it, on macOS and Linux. The WHOLE MECHANISM only: Reprobuild's
+  # per-action launches have no stages to compare (on Linux a capped action
+  # gets a memory-only leaf of its own under the root and an uncapped one
+  # stays in the build's cgroup; on macOS the launcher's own readings), so
+  # `memory-cap:STAGE` and `memory-cap:default` are refused here. Windows's
+  # engine path is untried; it judges the cap with run-64.
+  when defined(windows):
+    if memoryCapOn:
+      raise newException(CaseUnavailable, "the reprobuild-64 case judges " &
+        "--switch=memory-cap on macOS and Linux; use --case=run-64")
+  if memoryCapOn:
+    # An unknown stage, or a stage on macOS, is a usage error, as on run-64.
+    discard memoryCapArms(cfg.switch)
+  if memoryCapOn and cfg.switch != MemoryCapSwitch:
+    raise newException(CaseUnavailable, "the reprobuild-64 case judges " &
+      "the whole memory cap (--switch=memory-cap): Reprobuild's per-action " &
+      "launches have no stages to compare, and its default path is not the " &
+      "launchers' (use --case=run-64 for --switch=" & cfg.switch & ")")
+  var memoryArms: array[Arm, MemoryCapArm]
+  if memoryCapOn:
+    memoryArms = [MemoryCapArm(cap: GateNoMemoryCap, stage: "",
+      level: mclNone), MemoryCapArm(cap: ReprobuildGateMemoryCap, stage: "",
+      level: mclTracked)]
+  # LINUX: each arm's engine gets a gate-owned cgroup root of its own, as
+  # run-64's arms do, so a capped action's memory-only leaf is placed (the
+  # engine says "not enforced: no cgroup root" without one, and the check
+  # refuses the arm). The OFF arm's engine places nothing (its cap is off,
+  # so its policy never resolves a root), but every build's header reads
+  # the root for its enforcement record, probing the cgroups above it and,
+  # with the host file silent, the systemd units: the OFF arm gets a root
+  # too, so both arms pay that and differ only by the cap.
+  var engineRoots: array[Arm, string]
+  when defined(linux):
+    if memoryCapOn:
+      let gateRoot = gateCgroupRoot()
+      if gateRoot.len == 0:
+        raise newException(CaseUnavailable, "--switch=memory-cap on " &
+          "reprobuild-64 needs a delegated cgroup v2 subtree for this user, " &
+          "and there is none")
+      for arm in Arm:
+        engineRoots[arm] = (gateRoot.changeFileExt("") & "-engine-" & $arm &
+          ".slice")
+  for (label, path) in [("runquotad", cfg.daemonBin),
+                        ("reprobuild engine", cfg.engineBin)]:
+    if path.len == 0 or not fileExists(path):
+      raise newException(CaseUnavailable, "the " & label &
+        " binary is missing: '" & path & "'")
+  if not fileExists(cfg.fixtureDir / "repro.nim"):
+    raise newException(CaseUnavailable, "no fixture at " & cfg.fixtureDir)
+  let clientSide = block:
+    var any = false
+    for m in armMeasurementSet(cfg, armOn):
+      if measurementRegistry[m].side == measuredByClient:
+        any = true
+    any
+  if clientSide and not engineHonoursClientSwitch(cfg.engineBin):
+    raise newException(CaseUnavailable, cfg.engineBin & " does not read " &
+      measurementEnvVar & ": it was built against a RunQuota without the " &
+      "measurement switches. Rebuild it with RUNQUOTA_SRC pointing at this " &
+      "checkout")
+  var daemons: array[Arm, PrivateDaemon]
+  # THE CASE OWNS ITS DAEMONS UNTIL IT RETURNS. `main` stops a case only
+  # once `makeCase` has handed it back, so a failure after the first arm's
+  # daemon is up -- the second arm's start-up, a refused measurement check, a
+  # fixture copy -- stops every daemon already started before it propagates
+  # (reprobuild-pm
+  # `issues/2026-11-21-runquota-benchmark-harnesses-leak-a-running-daemon-when-start-up-fails.md`).
+  # An arm that never started holds pid 0, which `stopDaemon` skips.
+  # A `defer` (a `finally` over the rest of the proc), so a Defect is
+  # covered too.
+  var handedBack = false
+  defer:
+    if not handedBack:
+      for arm in Arm:
+        stopDaemon(daemons[arm])
+      try:
+        for arm in Arm: removeGateCgroups(engineRoots[arm])
+      except CatchableError: discard
+  var reported = newJObject()
+  var switches: array[Arm, string]
+  var projects: array[Arm, string]
+  for arm in Arm:
+    switches[arm] = armSwitchText(cfg, arm)
+    daemons[arm] = startDaemon(cfg, scratch, arm, switches[arm])
+    reported[$arm] = verifyDaemonMeasurements(daemons[arm], arm,
+      armMeasurementSet(cfg, arm))
+    projects[arm] = scratch / $arm / "project"
+    copyFixture(cfg.fixtureDir, projects[arm])
+  let engine = cfg.engineBin
+  # The engine's statement of each arm's cap, from its last round (a ref:
+  # the report written after the rounds reads what they left).
+  let engineCapStates = newJObject()
+  result.name = "reprobuild-64"
+  result.run = proc (arm: Arm; round: int): RunCost =
+    let daemon = daemons[arm]
+    let before = processCpuSeconds(daemon.pid)
+    let log = scratch / $arm / "build.log"
+    result = runMeasured(
+      [engine, "build", "--tool-provisioning=path", "--log=summary"],
+      reprobuildEnv(scratch, arm, daemon.socket, switches[arm],
+        memoryArms[arm].cap, engineRoots[arm]),
+      projects[arm], log)
+    let after = settledDaemonCpuSeconds(daemon.pid)
+    result.daemonCpuSeconds = after - before
+    result.cpuSeconds += result.daemonCpuSeconds
+    # A BUILD THAT RAN NOTHING IS NOT A MEASUREMENT. A cache hit, or a
+    # recipe that lowered to fewer actions, would compare two cheap runs and
+    # call the difference the measurements' cost; the scheduler's own count
+    # is the check.
+    var ranAll = false
+    try:
+      ranAll = ("scheduler: actions=" & $fixtureActionCount) in readFile(log)
+    except IOError:
+      discard
+    if result.exitStatus == 0 and not ranAll:
+      raise newException(OSError, "the " & $arm & " build (round " &
+        $round & ") did not schedule " & $fixtureActionCount &
+        " actions; see " & log)
+    # THE CONFIGURATION CHECK, EVERY ROUND: the engine's own statement of
+    # the cap its actions ran under must be the arm's. An ON arm whose
+    # engine ignores the variable, sees a parent lease or failed to put the
+    # cap in place, or an OFF arm a host file caps, would make the arms
+    # identical, and the gate would pass a cost it never measured.
+    if memoryCapOn and result.exitStatus == 0:
+      let state =
+        try: reprobuildMemoryCapState(readFile(log))
+        except IOError: ""
+      var observed: array[Arm, MemoryCapLevel] =
+        [memoryArms[armOff].level, memoryArms[armOn].level]
+      observed[arm] = reprobuildMemoryCapLevel(state)
+      let problem = memoryCapConfigProblem(memoryArms, observed)
+      if problem.len > 0:
+        raise newException(OSError, problem & " (round " & $round &
+          "; the engine's build header: '" & state & "'; see " & log & ")")
+      engineCapStates[$arm] = %state
+      # The header's "enforced" is evidence from the launches themselves:
+      # the engine says it only once an action's launch reported its cap in
+      # place (before that, "will be enforced", which the check refuses).
+      # The leaves cannot be checked after the round: the engine removes
+      # its `memory-capped` directory when the build ends.
+    if result.exitStatus != 0:
+      var tail = ""
+      try:
+        let lines = readFile(log).splitLines()
+        tail = lines[max(0, lines.len - 30) .. ^1].join("\n")
+      except IOError:
+        discard
+      raise newException(OSError, "the " & $arm & " build (round " & $round &
+        ") exited " & $result.exitStatus & "; " & log & ":\n" & tail)
+  result.stop = proc () =
+    for arm in Arm:
+      stopDaemon(daemons[arm])
+    try:
+      for arm in Arm: removeGateCgroups(engineRoots[arm])
+    except CatchableError: discard
+  result.details = %*{
+    "engine": cfg.engineBin,
+    "daemon": cfg.daemonBin,
+    "fixture": cfg.fixtureDir,
+    "cpu_milli": cfg.cpuMilli,
+    "memory_bytes": $cfg.memoryBytes,
+    "daemon_reported_measurements": reported,
+  }
+  if memoryCapOn:
+    result.details["memory_cap"] = %*{
+      "arms": {
+        "off": {"cap": memoryArms[armOff].cap,
+                "level": $memoryArms[armOff].level},
+        "on": {"cap": memoryArms[armOn].cap,
+               "level": $memoryArms[armOn].level}},
+      "checked": "every round, from the engine's build header",
+      "engine_state": engineCapStates,
+      "cgroup_root":
+        when defined(linux):
+          %*{"off": engineRoots[armOff], "on": engineRoots[armOn]}
+        else: newJNull()}
+  handedBack = true
+
+# ---------------------------------------------------------------------------
+# run-64: the same 64 actions, each through `runquota run`
+# ---------------------------------------------------------------------------
+#
+# WHY. Cgroup placement is done by RunQuota's own launchers (`runquota run`,
+# `acquire -- CMD`, `jobserver`), not by Reprobuild's per-action launches,
+# so the Reprobuild case never exercises it. This case runs the Reprobuild
+# fixture's work -- 64 actions of the same shell loop -- with each action
+# launched by `runquota run`, all 64 started at once and queued by the arm's
+# daemon against the case's budget, so every action pays the whole launcher
+# path, placement included when it is on.
+
+const
+  run64ActionCount = 64
+  run64LoopTurns = 150_000
+    ## `benchmarks/fixtures/reprobuild-64-actions/repro.nim`'s `iterations`.
+  migrationProbeSamples = 300
+
+proc run64Script*(cli: string; statsKey = ""; turns = run64LoopTurns;
+                  ioClass = ""): string =
+  ## The driver: start 64 `runquota run` processes, wait for each, fail if
+  ## any failed. Each action writes its loop count to `out-N.txt`, which the
+  ## case counts and removes after the run. `statsKey` gives every action
+  ## that command id (`memory-cap:default`); "" lets each derive its own.
+  let keyArgs =
+    (if statsKey.len > 0: " --stats-key " & quoteShell(statsKey) else: "") &
+    (if ioClass.len > 0: " --io-class " & quoteShell(ioClass) else: "")
+  "fail=0; pids=''; i=0; while [ $i -lt " & $run64ActionCount & " ]; do " &
+    quoteShell(cli) & " run --width 1 --adapter none" & keyArgs &
+    " -- sh -c " &
+    quoteShell("j=0; while [ $j -lt " & $turns &
+      " ]; do j=$((j+1)); done; echo $j > out-$0.txt") & " $i & " &
+    "pids=\"$pids $!\"; i=$((i+1)); done; " &
+    "for p in $pids; do wait $p || fail=1; done; exit $fail"
+
+proc gateCgroupRoot(): string =
+  ## A gate-owned cgroup root below this user's delegated subtree, beside
+  ## `runquota.slice`, or "". cgroup v2 is Linux-only; callers already treat
+  ## "" (no root) as a reason to refuse `--switch=cgroups`
+  ## (`CaseUnavailable`) or, for `--switch=memory-cap`, as "this OS enforces
+  ## the cap by a different mechanism" (Windows: a Job Object). Resolved as
+  ## a launcher would (with the agent session's marker, so a gate run from
+  ## an agent session keeps its root), read-only: the gate asks no manager
+  ## and writes nothing. A gate under another limited cgroup would have its
+  ## clients' trees held inside that cgroup, not beside `runquota.slice`, so
+  ## it gets no root.
+  when defined(linux):
+    let own = try: readFile("/proc/self/cgroup") except IOError, OSError: ""
+    let default = resolveCgroupRoot("", own, int(getuid()),
+      hostSwitchOn = true, agentScope = getEnv(AgentSessionScopeEnvVar).strip(),
+      mayAsk = false)
+    if not default.usable or default.holder.len > 0:
+      return ""
+    default.path.parentDir / ("runquota-gate-" & $getpid() & ".slice")
+  else:
+    ""
+
+proc removeGateCgroups(root: string) =
+  ## Remove the gate's root once its trees are gone, deepest first. Kills
+  ## nothing: every tree in it was this gate's and has exited.
+  if root.len == 0 or not dirExists(root):
+    return
+  var dirs: seq[string]
+  for path in walkDirRec(root, yieldFilter = {pcDir}, followFilter = {pcDir}):
+    dirs.add(path)
+  dirs.sort(proc (a, b: string): int = cmp(b.len, a.len))
+  dirs.add(root)
+  for dir in dirs:
+    for _ in 0 ..< 200:
+      if removeEmptyCgroup(dir): break
+      sleep(50)
+
+proc migrationProbe(root: string): JsonNode =
+  ## The migration alone: fork `migrationProbeSamples` children, one at a
+  ## time, each writing itself into a gate-owned leaf's `cgroup.procs` and
+  ## timing that one write (the step that takes the kernel's cgroup
+  ## threadgroup lock for writing), reported to the parent on a pipe.
+  ## cgroup v2 is Linux-only; `--switch=cgroups` (this proc's only caller)
+  ## already refuses on every other OS for want of a delegated subtree
+  ## (`CaseUnavailable`), so the non-Linux arm below should never run --
+  ## it exists so the file compiles everywhere, not to be reached.
+  when defined(linux):
+    let target = targetFor(CgroupRoot(state: crsExplicit, path: root),
+      "migration-probe", sessionPriorityNormal, reclaimed = false)
+    var problem = ""
+    if not prepareTarget(target, problem):
+      raise newException(OSError, "migration probe: " & problem)
+    var samples: seq[int64]
+    for i in 0 ..< migrationProbeSamples:
+      let fd = posix.open(cstring(target.leafPath / "cgroup.procs"),
+        O_WRONLY or O_CLOEXEC)
+      if fd < 0:
+        raise newException(OSError, "migration probe: cannot open the leaf")
+      var fds: array[0..1, cint]
+      if pipe(fds) != 0:
+        raise newException(OSError, "migration probe: pipe")
+      let pid = fork()
+      if pid == 0:
+        let t0 = getMonoTime().ticks
+        let ok = posix.write(fd, cstring("0"), 1) == 1
+        var elapsed = getMonoTime().ticks - t0
+        if not ok: elapsed = -1
+        discard posix.write(fds[1], addr elapsed, sizeof(elapsed))
+        exitnow(0)
+      discard posix.close(fds[1])
+      discard posix.close(fd)
+      var elapsed = -1'i64
+      discard posix.read(fds[0], addr elapsed, sizeof(elapsed))
+      discard posix.close(fds[0])
+      var status: cint
+      discard waitpid(pid, status, 0)
+      if elapsed < 0:
+        raise newException(OSError, "migration probe: a child could not join")
+      samples.add(elapsed)
+    discard removeEmptyCgroup(target.leafPath)
+    discard removeEmptyCgroup(target.dirPath)
+    samples.sort()
+    var total = 0'i64
+    for x in samples: total += x
+    proc at(q: float): int64 = samples[min(samples.high, int(q * float(samples.len)))]
+    %*{"samples": samples.len, "unit": "microseconds",
+       "mean": float(total) / float(samples.len) / 1000.0,
+       "median": float(at(0.5)) / 1000.0, "p90": float(at(0.9)) / 1000.0,
+       "p99": float(at(0.99)) / 1000.0, "max": float(samples[^1]) / 1000.0}
+  else:
+    raise newException(OSError,
+      "migration probe: cgroup v2 is Linux-only (reached on " & hostOS & ")")
+
+proc runEnv*(socket, switches, cgroupRoot: string; qos = "";
+            memoryCap = MemoryCapArm()): seq[string] =
+  ## A `runquota run` client's environment for one arm: the arm's daemon,
+  ## its measurement switches and its cgroup root, for `--switch=qos` the
+  ## macOS priority-policy switch (`RUNQUOTA_QOS`: `off` / `on`), and for
+  ## `--switch=memory-cap` the arm's per-run cap and stage; no session
+  ## group, parent lease, or memory-cap setting inherited from whoever
+  ## started the gate.
+  const dropped = ["RUNQUOTA_SOCKET", "RUNQUOTA_MEASUREMENT",
+    "RUNQUOTA_ENDPOINT_SCOPE", "RUNQUOTA_CGROUP_ROOT", "RUNQUOTA_QOS",
+    "RUNQUOTA_SESSION",
+    "RUNQUOTA_SESSION_PRIORITY", "RUNQUOTA_SESSION_CACHE_TTL",
+    "RUNQUOTA_PARENT_LEASE", MemoryCapEnvVar, MemoryCapStageEnvVar]
+  for key, value in envPairs():
+    if key notin dropped:
+      result.add(key & "=" & value)
+  result.add("RUNQUOTA_SOCKET=" & socket)
+  when not defined(windows):
+    result.add("RUNQUOTA_ENDPOINT_SCOPE=private")
+  result.add("RUNQUOTA_MEASUREMENT=" & switches)
+  result.add("RUNQUOTA_CGROUP_ROOT=" & cgroupRoot)
+  if qos.len > 0:
+    result.add("RUNQUOTA_QOS=" & qos)
+  # THE CAP IS OFF UNLESS THE ARM NAMES ONE. It is on by default on Linux
+  # and macOS, so leaving the variable unset would put it in both arms of
+  # every other switch (`cgroups`, `qos`, `memory-fit`, the baseline) and
+  # mix its cost into theirs, which earlier verdicts did not carry.
+  # `memory-cap:default`'s ON arm is the exception: it leaves the variable
+  # unset, which is the path it measures.
+  if memoryCap.cap != GateDefaultMemoryCap:
+    result.add(MemoryCapEnvVar & "=" &
+      (if memoryCap.cap.len > 0: memoryCap.cap else: GateNoMemoryCap))
+  if memoryCap.stage.len > 0:
+    result.add(MemoryCapStageEnvVar & "=" & memoryCap.stage)
+
+proc probeMemoryCapLevel*(cli: string; env: seq[string]; dir: string;
+                          capBytes = GateMemoryCapBytes):
+    tuple[level: MemoryCapLevel, output: string] =
+  ## One `runquota run` of `memoryCapProbeScript` in an arm's environment:
+  ## the level its tree's cgroup showed, and the probe's output.
+  let log = dir / "memory-cap-probe.log"
+  let script =
+    when defined(macosx): memoryCapProbeScriptMacos else: memoryCapProbeScript
+  let cost = runMeasured(memoryCapProbeArgv(cli, script), env, dir, log)
+  result.output = try: readFile(log) except IOError, OSError: ""
+  result.level =
+    when defined(macosx):
+      memoryCapProbeLevelMacos(result.output, cost.exitStatus, capBytes)
+    else:
+      if cost.exitStatus != 0: mclUnknown
+      else: memoryCapProbeLevel(result.output, capBytes)
+
+proc winMemoryCapProbeLevel(probeOutput: string; capBytes: uint64):
+    MemoryCapLevel =
+  ## `serveWinMemCapProbe`'s output, read the way `memoryCapProbeLevel`
+  ## reads the Linux probe's: one `key=value` per line.
+  var hasLimit = false
+  var limitBytes = 0'u64
+  var seenHasLimit = false
+  for line in probeOutput.splitLines():
+    let eq = line.find('=')
+    if eq <= 0:
+      continue
+    let value = line[eq + 1 .. ^1].strip()
+    case line[0 ..< eq]
+    of "has_limit":
+      hasLimit = value == "1"
+      seenHasLimit = true
+    of "limit_bytes":
+      limitBytes = try: parseBiggestUInt(value) except ValueError: 0'u64
+    else: discard
+  if not seenHasLimit:
+    return mclUnknown
+  if not hasLimit:
+    return mclNone
+  if limitBytes == capBytes: mclLimits else: mclUnknown
+
+proc probeMemoryCapLevelWindows(cli, self: string; env: seq[string];
+                                dir: string):
+    tuple[level: MemoryCapLevel; output: string] =
+  ## One `runquota run` of `--win-memcap-probe` in an arm's environment:
+  ## the level its own job showed, and the probe's output -- the Windows
+  ## sibling of `probeMemoryCapLevel`.
+  let log = dir / "memory-cap-probe.log"
+  let cost = runMeasured([cli, "run", "--width", "1", "--adapter", "none",
+    "--", self, "--win-memcap-probe"], env, dir, log)
+  result.output = try: readFile(log) except IOError, OSError: ""
+  result.level =
+    if cost.exitStatus != 0: mclUnknown
+    else: winMemoryCapProbeLevel(result.output, GateMemoryCapBytes)
+
+proc run64RunWindows(cfg: GateConfig; arm: Arm; daemon: PrivateDaemon;
+                     env: seq[string]; dir, self: string): RunCost =
+  ## `run64CaseWindowsMemoryCap`'s one round: `run64ActionCount` actions,
+  ## each this binary's own `--run64-spin` worker launched by `runquota
+  ## run`, started together and joined (`process_cost.runMeasuredFanOut`)
+  ## -- `run64Script`'s shell `&`/`wait` fan-out, without a POSIX shell.
+  var argvs: seq[seq[string]]
+  for i in 0 ..< run64ActionCount:
+    var argv = @[cfg.cliBin, "run", "--width", "1", "--adapter", "none"]
+    if cfg.actionIoClass.len > 0:
+      argv.add(["--io-class", cfg.actionIoClass])
+    argv.add(["--", self, "--run64-spin", $cfg.actionTurns,
+      dir / ("out-" & $i & ".txt")])
+    argvs.add(argv)
+  let before = processCpuSeconds(daemon.pid)
+  # `runMeasuredFanOut` exists on Windows only; this round is reached only
+  # from `run64Case`'s Windows branch, and the guard keeps the gate
+  # compiling everywhere else.
+  when defined(windows):
+    result = runMeasuredFanOut(argvs, env, dir, dir)
+  else:
+    raise newException(OSError, "run64RunWindows is the Windows driver; " &
+      "it is never reached on " & hostOS)
+  let after = settledDaemonCpuSeconds(daemon.pid)
+  result.daemonCpuSeconds = after - before
+  result.cpuSeconds += result.daemonCpuSeconds
+  var ran = 0
+  for kind, path in walkDir(dir):
+    if kind == pcFile and path.extractFilename.startsWith("out-"):
+      if readFile(path).strip() == $cfg.actionTurns: inc ran
+      removeFile(path)
+  if result.exitStatus != 0 or ran != run64ActionCount:
+    raise newException(OSError, "the " & $arm & " run had " &
+      $result.exitStatus & " failing action(s) and " & $ran & " of " &
+      $run64ActionCount & " actions done; logs under " & dir)
+
+proc run64CaseWindowsMemoryCap(cfg: GateConfig; scratch: string): GateCase =
+  ## `--switch=memory-cap` on Windows. No stages: the mechanism has none --
+  ## one job-wide hard limit, set or not, not several cgroup-placement
+  ## steps -- so this judges the whole mechanism in one comparison. The OFF
+  ## arm sets `RUNQUOTA_MEMORY_CAP=none`; the ON arm sets it to
+  ## `GateMemoryCap`, far above what one run-64 action needs, so the cap
+  ## applies (`JOB_OBJECT_LIMIT_JOB_MEMORY`) and is never reached -- the
+  ## same "applied, never breached" shape the Linux arms use (module
+  ## header, THE MEMORY-CAP SWITCH).
+  let memoryArms = memoryCapArms(MemoryCapSwitch)
+  var daemons: array[Arm, PrivateDaemon]
+  var handedBack = false
+  defer:
+    if not handedBack:
+      for arm in Arm: stopDaemon(daemons[arm])
+  var switches: array[Arm, string]
+  var dirs: array[Arm, string]
+  let self = getAppFilename()
+  for arm in Arm:
+    switches[arm] = armSwitchText(cfg, arm)
+    daemons[arm] = startDaemon(cfg, scratch, arm, switches[arm])
+    dirs[arm] = scratch / $arm / "work"
+    createDir(dirs[arm])
+  proc armEnv(arm: Arm): seq[string] =
+    runEnv(daemons[arm].socket, switches[arm], "", "", memoryArms[arm])
+  # THE MEMORY-CAP CONFIGURATION CHECK, before the first round: as on
+  # Linux, each arm's launch must show the level its configuration names,
+  # or the run is refused -- never a pass (an ON arm applying no cap would
+  # compare two identical arms).
+  var observed: array[Arm, MemoryCapLevel]
+  var outputs: array[Arm, string]
+  for arm in Arm:
+    (observed[arm], outputs[arm]) = probeMemoryCapLevelWindows(cfg.cliBin,
+      self, armEnv(arm), dirs[arm])
+  let problem = memoryCapConfigProblem(memoryArms, observed)
+  if problem.len > 0:
+    raise newException(CaseUnavailable, "memory-cap configuration check: " &
+      problem & "; probe output: off: " &
+      outputs[armOff].strip().replace("\n", " ") & " | on: " &
+      outputs[armOn].strip().replace("\n", " "))
+  result.name = "run-64"
+  result.run = proc (arm: Arm; round: int): RunCost =
+    try:
+      run64RunWindows(cfg, arm, daemons[arm], armEnv(arm), dirs[arm], self)
+    except OSError as err:
+      raise newException(OSError, "round " & $round & ": " & err.msg)
+  result.stop = proc () =
+    for arm in Arm: stopDaemon(daemons[arm])
+  result.details = %*{
+    "cli": cfg.cliBin,
+    "daemon": cfg.daemonBin,
+    "actions": run64ActionCount,
+    "loop_turns_per_action": cfg.actionTurns,
+    "action_io_class": cfg.actionIoClass,
+    "mechanism": "windows-job-object",
+    "memory_cap": {
+      "cap": {"off": capReportText(memoryArms[armOff]),
+        "on": capReportText(memoryArms[armOn])},
+      "observed_has_limit": {"off": $(observed[armOff] != mclNone),
+        "on": $(observed[armOn] != mclNone)},
+      "probe_output": {"off": outputs[armOff], "on": outputs[armOn]}}}
+  handedBack = true
+
+proc run64Case*(cfg: GateConfig; scratch: string): GateCase =
+  for (label, path) in [("runquotad", cfg.daemonBin), ("runquota", cfg.cliBin)]:
+    if path.len == 0 or not fileExists(path):
+      raise newException(CaseUnavailable, "the " & label &
+        " binary is missing: '" & path & "'")
+  let memoryCapOn = isMemoryCapSwitch(cfg.switch)
+  let memoryFitOn = cfg.switch == MemoryFitSwitch
+  if cfg.switch.len > 0 and cfg.switch notin ["cgroups", "qos"] and
+      not memoryCapOn and not memoryFitOn:
+    raise newException(ValueError, "unknown --switch: " & cfg.switch &
+      "; expected cgroups, qos, memory-cap, memory-cap:STAGE, " &
+      "memory-cap:default or memory-fit")
+  when not (defined(linux) or defined(macosx)):
+    if memoryFitOn:
+      raise newException(CaseUnavailable, "--switch=memory-fit judges the " &
+        "memory-heavy grant rule, which applies on Linux and macOS only, " &
+        "and this is " & hostOS)
+  when not defined(macosx):
+    if cfg.switch == "qos":
+      raise newException(CaseUnavailable, "--switch=qos judges the macOS " &
+        "priority policy and this is not macOS")
+  when not defined(linux):
+    if cfg.switch == "cgroups":
+      raise newException(CaseUnavailable, "--switch=cgroups judges Linux " &
+        "cgroup v2 placement and this is not Linux")
+  when defined(windows):
+    if memoryCapOn:
+      if cfg.switch == MemoryCapSwitch & ":" & MemoryCapDefaultName:
+        raise newException(CaseUnavailable, "--switch=" & cfg.switch &
+          " is Linux only: it measures the default path's check of the " &
+          "systemd units above a cgroup root, and the memory cap is off by " &
+          "default on Windows")
+      if cfg.switch != MemoryCapSwitch:
+        raise newException(CaseUnavailable, "--switch=" & cfg.switch &
+          " names a cgroup stage, and Windows's memory cap has none (one " &
+          "job-wide limit, not several placement steps); use " &
+          "--switch=memory-cap")
+      return run64CaseWindowsMemoryCap(cfg, scratch)
+  when not defined(linux) and not defined(windows) and
+      not defined(macosx):
+    if memoryCapOn:
+      raise newException(CaseUnavailable, "--switch=memory-cap is " &
+        "implemented for Linux, macOS and Windows only, and this is " & hostOS)
+  var memoryArms: array[Arm, MemoryCapArm]
+  if memoryCapOn:
+    memoryArms = memoryCapArms(cfg.switch)   # ValueError: a usage error
+  let defaultPath = memoryCapOn and
+    memoryArms[armOn].cap == GateDefaultMemoryCap
+  if defaultPath:
+    # The default path runs only where the host file names no mode; a
+    # launch on a host whose file names one applies that mode, and the arm
+    # would measure the explicit path instead.
+    var problem = ""
+    let setting = enforcementMemoryCapSetting(problem)
+    if problem.len > 0:
+      # Every launcher would fall back to the default and warn in its log;
+      # the gate says it once where it is seen.
+      stderr.writeLine("overhead gate: warning: cannot read " &
+        hostConfigPath & " (" & problem & "); its launchers take the " &
+        "memory cap's default, as this arm intends, and each warns so")
+    if setting.isSome:
+      raise newException(CaseUnavailable, "--switch=" & cfg.switch &
+        " measures the memory cap's default, and this host's file (" &
+        hostConfigPath & ") sets [enforcement] memoryCap = \"" &
+        $setting.get & "\", so no launch here takes the default")
+  var cgroupRoots: array[Arm, string] = ["off", "off"]
+  var probe = newJNull()
+  var placementSpawnPath = ""
+    ## `--switch=cgroups`: how the ON arm's launchers create placed trees.
+  let gateRoot =
+    if cfg.switch == "cgroups" or memoryCapOn: gateCgroupRoot() else: ""
+  # The memory-cap switch places BOTH arms, each under a root of its own:
+  # the first stage is the memory controller on the root, and a root
+  # shared by the arms would give the OFF arm the ON arm's controller.
+  var armRoots: array[Arm, string]
+  if memoryCapOn and gateRoot.len > 0:
+    for arm in Arm:
+      armRoots[arm] = gateRoot.changeFileExt("") & "-" & $arm & ".slice"
+  var daemons: array[Arm, PrivateDaemon]
+  # THE CASE OWNS WHAT IT SET UP UNTIL IT RETURNS: the daemons of the arms
+  # already started, and the gate's cgroup root, which the migration probe
+  # populates. `main` calls `stop` only on a case `makeCase` handed back, so
+  # a failure on the way -- the probe, the second arm's start-up, a work
+  # directory -- undoes both here before it propagates (reprobuild-pm
+  # `issues/2026-11-21-runquota-benchmark-harnesses-leak-a-running-daemon-when-start-up-fails.md`).
+  # A `defer` (a `finally` over the rest of the proc), so a Defect is
+  # covered too; the cleanup raises nothing over the propagating exception.
+  var handedBack = false
+  defer:
+    if not handedBack:
+      for arm in Arm:
+        stopDaemon(daemons[arm])
+      try:
+        removeGateCgroups(gateRoot)
+        for arm in Arm: removeGateCgroups(armRoots[arm])
+      except CatchableError: discard
+  if cfg.switch == "cgroups":
+    if gateRoot.len == 0:
+      raise newException(CaseUnavailable, "--switch=cgroups needs a " &
+        "delegated cgroup v2 subtree for this user, and there is none")
+    cgroupRoots[armOn] = gateRoot
+    probe = migrationProbe(gateRoot)
+    # The ON arm's launchers create their placed trees by clone3, unless
+    # they inherit LD_PRELOAD from the gate (then by fork and the
+    # migration the probe above times): said, and recorded below.
+    let placementWarning = ldPreloadWarning(@["LD_PRELOAD=" &
+      getEnv("LD_PRELOAD")])
+    if placementWarning.len > 0:
+      stderr.writeLine(placementWarning)
+    placementSpawnPath =
+      if getEnv("LD_PRELOAD").len > 0 or hostPreloadSet(): "fork"
+      else: "clone3"
+  # macOS has no cgroups: both arms run unplaced, and only the cap differs.
+  when defined(linux):
+    if memoryCapOn:
+      if gateRoot.len == 0:
+        raise newException(CaseUnavailable, "--switch=" & cfg.switch &
+          " needs a delegated cgroup v2 subtree for this user, and there " &
+          "is none")
+      cgroupRoots = armRoots
+  var switches: array[Arm, string]
+  var dirs: array[Arm, string]
+  for arm in Arm:
+    switches[arm] = armSwitchText(cfg, arm)
+    let ioArgs =
+      if cfg.actionIoClass.len > 0: @["--io-slots", "64"] else: @[]
+    if memoryFitOn:
+      daemons[arm] = startDaemon(cfg, scratch, arm, switches[arm],
+        extraArgs = memoryFitDaemonArgs(arm) & ioArgs,
+        hostConfigText = MemoryFitHostConfig)
+    else:
+      daemons[arm] = startDaemon(cfg, scratch, arm, switches[arm],
+        extraArgs = ioArgs)
+    dirs[arm] = scratch / $arm / "work"
+    createDir(dirs[arm])
+  when defined(windows):
+    let self = getAppFilename()
+  else:
+    # The OFF arm's actions use `--cli-off` when it is given (a launcher
+    # build A/B); otherwise both arms use the same CLI.
+    let scripts: array[Arm, string] = [
+      run64Script((if cfg.cliOffBin.len > 0: cfg.cliOffBin else: cfg.cliBin),
+        (if defaultPath: Run64DefaultStatsKey else: ""), cfg.actionTurns,
+        cfg.actionIoClass),
+      run64Script(cfg.cliBin, (if defaultPath: Run64DefaultStatsKey else: ""),
+        cfg.actionTurns, cfg.actionIoClass)]
+  proc armEnv(arm: Arm): seq[string] =
+    runEnv(daemons[arm].socket, switches[arm], cgroupRoots[arm],
+      (if cfg.switch == "qos": (if arm == armOn: "on" else: "off") else: ""),
+      (if memoryCapOn: memoryArms[arm] else: MemoryCapArm()))
+  # THE MEMORY-CAP CONFIGURATION CHECK, before the first round: each arm's
+  # launch must show the level its configuration names, or the run is
+  # refused (never a pass).
+  var memoryCapJson = newJNull()
+  if memoryCapOn:
+    var gateEnv: seq[string]
+    for key, value in envPairs():
+      gateEnv.add(key & "=" & value)
+    let warning =
+      when defined(macosx): dyldInsertWarning(gateEnv)
+      else: ldPreloadWarning(gateEnv)
+    if warning.len > 0:
+      stderr.writeLine(warning)
+    var observed: array[Arm, MemoryCapLevel]
+    var outputs: array[Arm, string]
+    for arm in Arm:
+      (observed[arm], outputs[arm]) = probeMemoryCapLevel(cfg.cliBin,
+        armEnv(arm), dirs[arm], armCapBytes(memoryArms[arm]))
+    let problem = memoryCapConfigProblem(memoryArms, observed)
+    if problem.len > 0:
+      raise newException(CaseUnavailable, "memory-cap configuration " &
+        "check: " & problem & "; probe output: off: " &
+        outputs[armOff].strip().replace("\n", " ") & " | on: " &
+        outputs[armOn].strip().replace("\n", " "))
+    memoryCapJson = %*{
+      "cap": {"off": capReportText(memoryArms[armOff]),
+        "on": capReportText(memoryArms[armOn])},
+      "stage": {"off": memoryArms[armOff].stage,
+        "on": memoryArms[armOn].stage},
+      "observed_level": {"off": $observed[armOff], "on": $observed[armOn]},
+      "spawn_path":
+        when defined(macosx): %*{"off": "fork", "on": "fork"}
+        else: %*{
+          "off": memoryCapSpawnPath(memoryArms[armOff], armEnv(armOff)),
+          "on": memoryCapSpawnPath(memoryArms[armOn], armEnv(armOn))},
+      "spawn_path_basis":
+        when defined(macosx): "macOS launchers create every tree with fork"
+        else: "derived from each arm's stage and its " &
+          "launchers' LD_PRELOAD; a kernel that refuses clone3 also falls " &
+          "back to fork, which this does not see",
+      "warning": warning,
+      "nr_dying_descendants":
+        when defined(macosx): newJNull()   # no cgroups on macOS
+        else: %*{
+          "before": {"off": nrDyingDescendants(cgroupRoots[armOff]),
+            "on": nrDyingDescendants(cgroupRoots[armOn])},
+          "after": {"off": -1, "on": -1}}}
+  # THE MEMORY-FIT CONFIGURATION CHECK, before the first round: one probe
+  # action per arm, then each daemon's own pressure report must show its
+  # arm's configuration, or the run is refused (never a pass).
+  var memoryFitJson = newJNull()
+  if memoryFitOn:
+    var reports: array[Arm, JsonNode]
+    for arm in Arm:
+      let log = dirs[arm] / "memory-fit-probe.log"
+      let cost = runMeasured([cfg.cliBin, "run", "--width", "1", "--adapter",
+        "none", "--", "/bin/sh", "-c", "true"], armEnv(arm), dirs[arm], log)
+      if cost.exitStatus != 0:
+        raise newException(CaseUnavailable, "memory-fit probe action " &
+          "failed in the " & $arm & " arm (exit " & $cost.exitStatus &
+          "); log " & log)
+      reports[arm] = inspectPressure(daemons[arm].socket)
+    let problem = memoryFitConfigProblem(reports)
+    if problem.len > 0:
+      raise newException(CaseUnavailable, "memory-fit configuration " &
+        "check: " & problem)
+    memoryFitJson = %*{
+      "daemon_args": {"off": memoryFitDaemonArgs(armOff),
+        "on": memoryFitDaemonArgs(armOn)},
+      "host_config": MemoryFitHostConfig,
+      "probe_pressure": {"off": reports[armOff], "on": reports[armOn]}}
+  let dying = memoryCapJson
+  result.name = "run-64"
+  result.run = proc (arm: Arm; round: int): RunCost =
+    when defined(windows):
+      # `run64Script`'s shell `&`/`wait` fan-out has no portable Windows
+      # equivalent (there is no `/bin/sh`); `run64RunWindows` is the same
+      # driver `run64CaseWindowsMemoryCap` uses, without a POSIX shell
+      # (`process_cost.runMeasuredFanOut`). It does its own "ran" counting
+      # and raises its own `OSError` on a short or failing round, so this
+      # branch only adds the round number to that message.
+      try:
+        result = run64RunWindows(cfg, arm, daemons[arm], armEnv(arm),
+          dirs[arm], self)
+      except OSError as err:
+        raise newException(OSError, "round " & $round & ": " & err.msg)
+      if dying.kind == JObject and
+          dying["nr_dying_descendants"].kind == JObject:
+        dying["nr_dying_descendants"]["after"][$arm] =
+          %nrDyingDescendants(cgroupRoots[arm])
+    else:
+      let daemon = daemons[arm]
+      let before = processCpuSeconds(daemon.pid)
+      let log = scratch / $arm / "run.log"
+      result = runMeasured(["/bin/sh", "-c", scripts[arm]], armEnv(arm),
+        dirs[arm], log)
+      if dying.kind == JObject and
+          dying["nr_dying_descendants"].kind == JObject:
+        # After the latest run of this arm: the report is built from these
+        # details once the rounds end, so it carries the last reading.
+        dying["nr_dying_descendants"]["after"][$arm] =
+          %nrDyingDescendants(cgroupRoots[arm])
+      let after = settledDaemonCpuSeconds(daemon.pid)
+      result.daemonCpuSeconds = after - before
+      result.cpuSeconds += result.daemonCpuSeconds
+      var ran = 0
+      for kind, path in walkDir(dirs[arm]):
+        if kind == pcFile and path.extractFilename.startsWith("out-"):
+          if readFile(path).strip() == $cfg.actionTurns: inc ran
+          removeFile(path)
+      if result.exitStatus != 0 or ran != run64ActionCount:
+        var tail = ""
+        try:
+          let lines = readFile(log).splitLines()
+          tail = lines[max(0, lines.len - 30) .. ^1].join("\n")
+        except IOError:
+          discard
+        raise newException(OSError, "the " & $arm & " run (round " & $round &
+          ") exited " & $result.exitStatus & " with " & $ran & " of " &
+          $run64ActionCount & " actions done; " & log & ":\n" & tail)
+  result.stop = proc () =
+    for arm in Arm:
+      stopDaemon(daemons[arm])
+    removeGateCgroups(gateRoot)
+    for arm in Arm:
+      removeGateCgroups(armRoots[arm])
+  result.details = %*{
+    "cli": cfg.cliBin,
+    "daemon": cfg.daemonBin,
+    "actions": run64ActionCount,
+    "loop_turns_per_action": cfg.actionTurns,
+    "action_io_class": cfg.actionIoClass,
+    "cpu_milli": cfg.cpuMilli,
+    "cgroup_root": {"off": cgroupRoots[armOff], "on": cgroupRoots[armOn]},
+    "cli_off": (if cfg.cliOffBin.len > 0: %cfg.cliOffBin else: newJNull()),
+    "migration_probe": probe,
+    "migration_probe_basis": "the fork path's own migration, timed alone; " &
+      "placed launches take it only without clone3 (with LD_PRELOAD)",
+    "placement_spawn_path":
+      (if placementSpawnPath.len > 0: %placementSpawnPath else: newJNull()),
+    "memory_cap": memoryCapJson,
+    "memory_fit": memoryFitJson,
+  }
+  handedBack = true
+
+# ---------------------------------------------------------------------------
+# The loop
+# ---------------------------------------------------------------------------
+
+proc estimateJson(e: MetricEstimate): JsonNode =
+  %*{"rounds": e.rounds, "overhead": e.overhead, "lower": e.lower,
+     "upper": e.upper, "half_width": e.halfWidth}
+
+proc runGate*(cfg: GateConfig; gateCase: GateCase;
+              progress = true): GateResult =
+  ## Run interleaved rounds of `gateCase` until `decide` stops, a warm-up
+  ## pair first (discarded: the first build of each arm compiles and caches
+  ## what every later one reuses).
+  let started = getMonoTime()
+  let loadStart = loadAverage()
+  let psiStart = cpuPressureSomeAvg10()
+  discard gateCase.run(armOff, -1)
+  discard gateCase.run(armOn, -1)
+  var rounds: seq[RoundSample]
+  var daemonCpu: seq[tuple[off, on: float]]
+  var decision: GateDecision
+  while true:
+    var costs: array[Arm, RunCost]
+    let first = firstArm(rounds.len)
+    let order = [first, (if first == armOff: armOn else: armOff)]
+    for arm in order:
+      costs[arm] = gateCase.run(arm, rounds.len)
+    rounds.add(RoundSample(
+      offWall: costs[armOff].wallSeconds, onWall: costs[armOn].wallSeconds,
+      offCpu: costs[armOff].cpuSeconds, onCpu: costs[armOn].cpuSeconds))
+    daemonCpu.add((off: costs[armOff].daemonCpuSeconds,
+      on: costs[armOn].daemonCpuSeconds))
+    let elapsed = float((getMonoTime() - started).inMilliseconds) / 1000
+    let exhausted = rounds.len >= cfg.policy.maxRounds or
+      (cfg.maxSeconds > 0 and elapsed >= cfg.maxSeconds)
+    decision = decide(rounds, cfg.policy, exhausted)
+    if progress and (rounds.len mod 10 == 0 or
+        decision.verdict != verdictContinue):
+      let w = decision.estimates[metricWall]
+      let c = decision.estimates[metricCpu]
+      stderr.writeLine("round " & $rounds.len & ": wall " &
+        formatFloat(w.overhead * 100, ffDecimal, 2) & "% +-" &
+        formatFloat(w.halfWidth * 100, ffDecimal, 2) & ", cpu " &
+        formatFloat(c.overhead * 100, ffDecimal, 2) & "% +-" &
+        formatFloat(c.halfWidth * 100, ffDecimal, 2))
+    if decision.verdict != verdictContinue:
+      break
+  result.decision = decision
+  result.rounds = rounds
+  result.elapsedSeconds =
+    float((getMonoTime() - started).inMilliseconds) / 1000
+  var roundsJson = newJArray()
+  for i, r in rounds:
+    roundsJson.add(%*{"off_wall": r.offWall, "on_wall": r.onWall,
+      "off_cpu": r.offCpu, "on_cpu": r.onCpu,
+      "off_daemon_cpu": daemonCpu[i].off,
+      "on_daemon_cpu": daemonCpu[i].on})
+  result.report = %*{
+    "gate": "runquota-measurement-overhead",
+    "case": gateCase.name,
+    "verdict": $decision.verdict,
+    "reason": decision.reason,
+    "wall": estimateJson(decision.estimates[metricWall]),
+    "cpu": estimateJson(decision.estimates[metricCpu]),
+    "policy": {"budget": cfg.policy.budget,
+      "precision_half_width": cfg.policy.precision,
+      "confidence": cfg.policy.confidence,
+      "min_rounds": cfg.policy.minRounds,
+      "max_rounds": cfg.policy.maxRounds,
+      "max_seconds": cfg.maxSeconds},
+    "measure": cfg.measure,
+    "baseline": formatMeasurementSwitches(cfg.baseline),
+    "switch": cfg.switch,
+    "switches": {
+      "off": armSwitchText(cfg, armOff),
+      "on": armSwitchText(cfg, armOn)},
+    "not_implemented_not_measured": notImplemented(),
+    "capabilities": capabilityRecords(),
+    "host": {"cpus": countProcessors(), "os": hostOS, "arch": hostCPU,
+      "load_start": loadStart, "load_end": loadAverage(),
+      "cpu_psi_some_avg10_start": psiStart,
+      "cpu_psi_some_avg10_end": cpuPressureSomeAvg10()},
+    "started_unix": unixNow(),
+    "elapsed_seconds": result.elapsedSeconds,
+    "case_details": gateCase.details,
+    "rounds": roundsJson,
+  }
+
+proc exitStatusFor*(verdict: GateVerdict): int =
+  case verdict
+  of verdictPass: exitPass
+  of verdictFail: exitFail
+  of verdictInconclusive, verdictContinue: exitInconclusive
+
+# ---------------------------------------------------------------------------
+# Command line
+# ---------------------------------------------------------------------------
+
+const usageText = """
+runquota_overhead_gate --case=reprobuild-64|run-64|cargo-jobserver|synthetic [options]
+
+  --measure=all|NAME          ON arm: every implemented measurement, or one
+  --baseline=NAME[,NAME...]   on in BOTH arms (e.g. capture, under which
+                              ambient-sampling has a store to write to)
+  --switch=cgroups|qos        judge an ENFORCEMENT switch instead: the arms
+                              differ only by the client's RUNQUOTA_CGROUP_ROOT
+                              (off / a gate-owned root), or, for qos (macOS),
+                              by its RUNQUOTA_QOS (off / on); run-64 only
+  --switch=memory-cap[:STAGE] judge the memory cap (Linux, macOS and
+                              Windows) on run-64; plain memory-cap also on
+                              reprobuild-64 (below). Linux: placement on in both
+                              arms, the whole mechanism against none, or
+                              STAGE (controller-root|controller|leaf|limits|classify)
+                              against the stage before it (controller-root
+                              and controller against none), or :default
+                              (Linux): RUNQUOTA_MEMORY_CAP unset in the ON
+                              arm, the default narrowed per launch through
+                              the cached systemd-unit check, against none,
+                              both arms under one --stats-key. Windows has no
+                              stages (one job-wide limit, not several
+                              placement steps): :STAGE is refused, and the
+                              plain switch judges the whole mechanism
+                              against none, the same as Linux's own plain
+                              switch. macOS: plain memory-cap only, on
+                              run-64 or reprobuild-64. reprobuild-64 takes
+                              plain memory-cap on macOS and Linux (the
+                              engine's own actions capped, checked every
+                              round from its build header; on Linux each
+                              arm's engine has a gate-owned cgroup root)
+  --budget-percent=1          allowed overhead
+  --precision-percent=0.5     required 95% interval half-width
+  --min-rounds=10 --max-rounds=200 --max-minutes=90
+  --out=PATH                  also write the JSON report here
+  --keep-scratch              keep the scratch directory
+
+  reprobuild-64:
+    --daemon=PATH --engine=PATH --fixture=DIR
+    --cpu-milli=4000 --memory-bytes=8589934592
+
+  run-64:
+    --daemon=PATH --cli=PATH --cpu-milli=4000 --memory-bytes=8589934592
+    --cli-off=PATH   the OFF arm's actions run this runquota CLI instead
+                     of --cli: a launcher build against another (no
+                     --switch; both arms take the baseline measurements)
+    --action-turns=N each action's loop count, both arms (default 150000,
+                     about 0.3 s: under the profile's first interval, so a
+                     measurement taken at that cadence needs more)
+    --io-class=CLASS every action declares this I/O class, both arms, with
+                     64 IO slots (io-heavy makes io-pressure read)
+
+  synthetic:
+    --burn-iterations=N --inject-percent=0
+    --disturbance-percent=0 --disturbance-every=25
+
+exit: 0 pass, 1 fail, 2 usage, 3 inconclusive, 4 case unavailable,
+      5 error (a run could not be measured)
+"""
+
+proc parseGateArgs*(args: openArray[string]): GateConfig =
+  result = GateConfig(policy: defaultGatePolicy(), maxSeconds: 90 * 60,
+    measure: "all", burnIterations: 200_000_000, disturbanceEvery: 25,
+    cpuMilli: 4000, memoryBytes: 8'u64 shl 30, actionTurns: run64LoopTurns)
+  for arg in args:
+    let eq = arg.find('=')
+    let key = if eq < 0: arg else: arg[0 ..< eq]
+    let value = if eq < 0: "" else: arg[eq + 1 .. ^1]
+    case key
+    of "--case": result.caseName = value
+    of "--measure": result.measure = value
+    of "--switch": result.switch = value
+    of "--cli": result.cliBin = value
+    of "--action-turns": result.actionTurns = parseInt(value)
+    of "--io-class": result.actionIoClass = value
+    of "--cli-off": result.cliOffBin = value
+    of "--baseline":
+      for name in value.split(','):
+        var m: Measurement
+        if not parseMeasurementName(name.strip(), m):
+          raise newException(ValueError, "unknown measurement '" & name &
+            "' in --baseline")
+        result.baseline.incl(m)
+    of "--budget-percent": result.policy.budget = parseFloat(value) / 100
+    of "--precision-percent":
+      result.policy.precision = parseFloat(value) / 100
+    of "--min-rounds": result.policy.minRounds = parseInt(value)
+    of "--max-rounds": result.policy.maxRounds = parseInt(value)
+    of "--max-minutes": result.maxSeconds = parseFloat(value) * 60
+    of "--out": result.outPath = value
+    of "--keep-scratch": result.keepScratch = true
+    of "--daemon": result.daemonBin = value
+    of "--engine": result.engineBin = value
+    of "--fixture": result.fixtureDir = value
+    of "--cpu-milli": result.cpuMilli = parseInt(value)
+    of "--memory-bytes": result.memoryBytes = parseBiggestUInt(value)
+    of "--burn-iterations": result.burnIterations = parseInt(value)
+    of "--disturbance-percent":
+      result.disturbancePercent = parseFloat(value)
+    of "--disturbance-every": result.disturbanceEvery = parseInt(value)
+    of "--inject-percent": result.injectPercent = parseFloat(value)
+    else:
+      raise newException(ValueError, "unknown argument: " & arg)
+  if result.caseName.len == 0:
+    raise newException(ValueError, "--case is required")
+  if result.cliOffBin.len > 0 and
+      (result.caseName != "run-64" or result.switch.len > 0):
+    raise newException(ValueError, "--cli-off compares two launcher " &
+      "builds on --case=run-64 alone: no --switch with it, so the arms " &
+      "differ only by the build")
+  if result.policy.minRounds < 2 or
+      result.policy.maxRounds < result.policy.minRounds:
+    raise newException(ValueError,
+      "need 2 <= --min-rounds <= --max-rounds")
+
+proc makeCase*(cfg: GateConfig; scratch: string): GateCase =
+  case cfg.caseName
+  of "synthetic": syntheticCase(cfg, scratch)
+  of "reprobuild-64": reprobuildCase(cfg, scratch)
+  of "run-64": run64Case(cfg, scratch)
+  of "cargo-jobserver":
+    # NOT YET, AND NEVER A PASS. The requirement names a wide cargo test
+    # under `runquota jobserver`; until that command exists there is
+    # nothing to run, and a case that reported success here would let a
+    # gate pass on half its workload.
+    raise newException(CaseUnavailable, "the cargo case runs a wide " &
+      "cargo test under `runquota jobserver`, which does not exist yet; " &
+      "this case is not available until it does")
+  else:
+    raise newException(ValueError, "unknown case: " & cfg.caseName)
+
+proc serveSyntheticChild*(args: openArray[string]): bool =
+  ## If invoked as the synthetic case's child (`--synthetic-child=N`), burn
+  ## N iterations, print the result so the loop is not dead code, and
+  ## return true; the caller then exits.
+  for arg in args:
+    if arg.startsWith("--synthetic-child="):
+      echo burn(parseInt(arg[len("--synthetic-child=") .. ^1]))
+      return true
+  false
+
+proc serveRun64Child*(args: openArray[string]): bool =
+  ## If invoked as `run64CaseWindowsMemoryCap`'s own action
+  ## (`--run64-spin TURNS OUTPATH`), burn TURNS iterations and write TURNS
+  ## to OUTPATH -- the same contract `run64Script`'s shell loop keeps on
+  ## POSIX (`run64Case`'s own check reads the file back and compares it
+  ## against `run64LoopTurns`). Cargo-style self-reinvocation, like
+  ## `serveSyntheticChild`; not gated to Windows, since nothing about it is
+  ## platform-specific, but POSIX's `run64Case` never invokes it.
+  ##
+  ## Uses `burn` (the synthetic case's own anti-optimiser loop), not a
+  ## plain counting loop: a plain `for _ in 0 ..< turns: inc counted` has
+  ## no effect the optimiser cannot prove equals `counted = turns`, so
+  ## `-d:release` folded it away entirely -- 2 BILLION claimed iterations
+  ## measured at 31 ms, the same as 150,000 (confirmed by timing both
+  ## directly). The shell loop this mirrors on Linux has no such
+  ## shortcut (every iteration is a real, interpreted arithmetic
+  ## evaluation), so the dead Windows loop understated every action's own
+  ## work relative to its POSIX counterpart -- not what the overhead
+  ## verdicts in RunQuota-Memory-Caps.md's "Verdicts" subsection assumed.
+  ## `burn`'s own fold-resistance needs its result to be OBSERVED
+  ## (`serveSyntheticChild` echoes it); a first attempt here that
+  ## `discard`ed it instead was folded away exactly the same way, for the
+  ## same reason -- the whole loop became a provably-dead computation the
+  ## moment nothing could see its result.
+  if args.len == 3 and args[0] == "--run64-spin":
+    let turns = try: parseInt(args[1]) except ValueError: -1
+    if turns < 0:
+      return false
+    echo burn(turns)
+    writeFile(args[2], $turns)
+    return true
+  false
+
+proc serveWinMemCapProbe*(args: openArray[string]): bool =
+  ## If invoked as `run64CaseWindowsMemoryCap`'s configuration-check probe
+  ## (`--win-memcap-probe`), print this process's own job's memory-cap
+  ## limit as `key=value` lines -- the platform analogue of
+  ## `memoryCapProbeScript` reading `/proc/self/cgroup` and `memory.max` on
+  ## Linux. Atomic placement (`PROC_THREAD_ATTRIBUTE_JOB_LIST`) means any
+  ## cap the launcher set is already in force by the time this runs. Only
+  ## reachable on Windows (`readOwnJobMemoryCapLimit` exists only there);
+  ## defined everywhere so the file compiles on every OS.
+  if args.len == 1 and args[0] == "--win-memcap-probe":
+    when defined(windows):
+      let (hasLimit, limitBytes) = readOwnJobMemoryCapLimit()
+      echo "has_limit=" & (if hasLimit: "1" else: "0")
+      echo "limit_bytes=" & $limitBytes
+      return true
+    else:
+      return false
+  false
+
+proc main(): int =
+  let args = commandLineParams()
+  if serveSyntheticChild(args):
+    return 0
+  if serveRun64Child(args):
+    return 0
+  if serveWinMemCapProbe(args):
+    return 0
+  var cfg: GateConfig
+  try:
+    cfg = parseGateArgs(args)
+  except ValueError as err:
+    stderr.writeLine(err.msg & "\n" & usageText)
+    return exitUsage
+  let scratch = createTempDir("rqgate", "")
+  var gateCase: GateCase
+  var started = false
+  try:
+    try:
+      gateCase = makeCase(cfg, scratch)
+      started = true
+    except ValueError as err:
+      stderr.writeLine(err.msg & "\n" & usageText)
+      return exitUsage
+    except CaseUnavailable as err:
+      let report = %*{"gate": "runquota-measurement-overhead",
+        "case": cfg.caseName, "verdict": "unavailable", "reason": err.msg}
+      echo report.pretty
+      if cfg.outPath.len > 0:
+        writeFile(cfg.outPath, report.pretty & "\n")
+      stderr.writeLine("UNAVAILABLE: " & err.msg)
+      return exitUnavailable
+    except CatchableError as err:
+      stderr.writeLine("ERROR: " & err.msg)
+      return exitError
+    var outcome: GateResult
+    try:
+      outcome = runGate(cfg, gateCase)
+    except CatchableError as err:
+      stderr.writeLine("ERROR: " & err.msg)
+      return exitError
+    echo outcome.report.pretty
+    if cfg.outPath.len > 0:
+      writeFile(cfg.outPath, outcome.report.pretty & "\n")
+    stderr.writeLine(($outcome.decision.verdict).toUpperAscii & ": " &
+      outcome.decision.reason & " (" & $outcome.rounds.len & " rounds, " &
+      formatFloat(outcome.elapsedSeconds, ffDecimal, 1) & " s)")
+    return exitStatusFor(outcome.decision.verdict)
+  finally:
+    if started:
+      gateCase.stop()
+    if cfg.keepScratch:
+      stderr.writeLine("scratch kept at " & scratch)
+    else:
+      # A stopped daemon's own log file can still be held by the kernel for
+      # a short while after `gateCase.stop()` returns (observed on
+      # Windows, after `TerminateProcess`: `GetExitCodeProcess` can stop
+      # reporting STILL_ACTIVE slightly before every one of the process's
+      # handles is released) -- `removeDir` right away can then fail with
+      # "being used by another process" on a run that otherwise completed
+      # (or failed) correctly. The same wait-and-retry
+      # `removeGateCgroups` already uses for cgroup v2's own "not empty
+      # yet" lag.
+      for attempt in 0 ..< 20:
+        try:
+          removeDir(scratch)
+          break
+        except OSError:
+          if attempt == 19: raise
+          sleep(50)
+
+when isMainModule:
+  quit main()

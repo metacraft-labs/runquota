@@ -1,3 +1,7 @@
+## The daemon's CPU pressure input is pinned to a zero-pressure file through
+## its supported `--cpu-pressure-file` override (`pinned_cpu_pressure`), so the
+## result does not depend on the shared host's load.
+
 import std/[os, osproc, unittest]
 
 import private_broker_owner
@@ -6,12 +10,8 @@ import runquota_protocol
 from runquota_ipc import endpointDirectoryPermissions
 import daemon_binary
 import scratch_root
-
-proc truePath(): string =
-  for path in ["/usr/bin/true", "/bin/true"]:
-    if fileExists(path):
-      return path
-  "true"
+import host_true_command
+import pinned_cpu_pressure
 
 proc waitForDaemon(socketPath: string) =
   putEnv("RUNQUOTA_SOCKET", socketPath)
@@ -76,7 +76,7 @@ suite "e2e_runquota_concurrent_short_lived_clients":
 
     let daemon = startProcess(
       daemonPath(),
-      args = [
+      args = @[
         "--socket", socketPath,
         # The host state -- identity and observation store -- in the scratch
         # directory, never the machine's: without it this daemon read and wrote
@@ -85,7 +85,7 @@ suite "e2e_runquota_concurrent_short_lived_clients":
         "--cpu-milli", "32000",
         "--memory-bytes", $(32'u64 * 1024'u64 * 1024'u64 * 1024'u64),
         "--pool", "link=2"
-      ],
+      ] & pinnedCpuPressureArgs(socketPath.parentDir),
       options = {poStdErrToStdOut}
     )
     try:
@@ -100,7 +100,7 @@ suite "e2e_runquota_concurrent_short_lived_clients":
             "--cpu", "1000",
             "--mem", "1048576",
             "--label", "short-lived-" & $i,
-            "--", truePath()
+            "--", trueCommand()
           ],
           options = {poStdErrToStdOut}
         ))

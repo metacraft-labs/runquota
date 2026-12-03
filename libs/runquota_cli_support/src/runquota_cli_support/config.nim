@@ -24,6 +24,7 @@ import runquota_client
 import runquota_core
 from runquota_ipc import defaultEndpoint
 import runquota_daemon/host_config
+import runquota_daemon/cpu_pressure
 import runquota_daemon/host_memory
 import runquota_daemon/reload_report
 
@@ -34,7 +35,9 @@ const configUsage* =
   "  runquota config unset KEY [--file PATH] [--no-reload]\n" &
   "  runquota config reload\n" &
   "    KEY is machine.memory_bytes (VALUE may be 96GiB, 512MiB, 64GB, ...),\n" &
-  "    machine.cpu_milli or pools.NAME. set/unset check the edit with the\n" &
+  "    machine.cpu_milli, pools.NAME, admission.order (e.g.\n" &
+  "    starvation,fair-share,arrival), admission.max-wait (e.g. 90s) or\n" &
+  "    admission.share-between-users (drf or none). set/unset check the edit with the\n" &
   "    daemon's own reader, write the file atomically, and ask the running\n" &
   "    daemon to reload it; reload asks it to re-read a file edited by hand.\n"
 
@@ -96,7 +99,7 @@ proc showFile(path: string): int =
     echo "  a daemon will refuse to start on this file; a reload keeps " &
       "the budget it has"
     return 1
-  let physical = hostPhysicalMemoryBytes()
+  let physical = hostPhysicalMemoryBytes(memoryProcRootFromEnvironment())
   let defaultMemory = defaultMemoryBudgetBytes(physical)
   if host.sourcePath.len == 0:
     echo "  (no file: every key is its built-in default)"
@@ -112,6 +115,51 @@ proc showFile(path: string): int =
       $max(1, countProcessors()) & " logical processors)")
   for name, units in host.pools:
     echo "  pools." & name & " = " & $units
+  echo "  admission.order = " & (
+    if host.admissionOrder.isSome: host.admissionOrder.get.join(",")
+    else: "unset -> default starvation,priority,cache-deadline,arrival")
+  echo "  admission.max-wait = " & (
+    if host.admissionMaxWaitMillis.isSome:
+      $host.admissionMaxWaitMillis.get & "ms"
+    else: "unset -> default 120s")
+  echo "  admission.share-between-users = " & (
+    if host.shareBetweenUsers.isSome: host.shareBetweenUsers.get
+    else: "unset -> default drf")
+  echo "  admission.predictive = " & (
+    if host.admissionPredictive.isSome:
+      (if host.admissionPredictive.get: "on" else: "off")
+    else: "unset -> default off")
+  echo "  admission.horizon = " & (
+    if host.admissionHorizonMillis.isSome:
+      $host.admissionHorizonMillis.get & "ms"
+    else: "unset -> default 10s")
+  echo "  admission.pressure-high = " & (
+    if host.pressureHighPct.isSome: $host.pressureHighPct.get
+    else: "unset -> default " & $DefaultPressureHighPct)
+  echo "  admission.pressure-low = " & (
+    if host.pressureLowPct.isSome: $host.pressureLowPct.get
+    else: "unset -> default " & $DefaultPressureLowPct)
+  echo "  admission.pressure-floor = " & (
+    if host.pressureFloorMilli.isSome: $host.pressureFloorMilli.get & " milli-CPU"
+    else: "unset -> default a quarter of the CPU budget, at least 1000")
+  echo "  admission.pressure-max-hold = " & (
+    if host.pressureMaxHoldMillis.isSome:
+      $host.pressureMaxHoldMillis.get & "ms"
+    else: "unset -> default " & $DefaultPressureMaxHoldMillis & "ms")
+  echo "  admission.pressure-hold-grants = " & (
+    if host.pressureHoldGrantsLimit.isSome: $host.pressureHoldGrantsLimit.get
+    else: "unset -> default one per " & $PressureHoldGrantsPerSlots &
+      " CPU slots of the budget, at least " & $MinPressureHoldGrants)
+  echo "  memory.floor_bytes = " & (
+    if host.memoryFloorBytes.isSome:
+      describeValue(host.memoryFloorBytes.get, true)
+    else: "unset -> default " & describeValue(DefaultMemoryFloorBytes, true))
+  echo "  memory.warning = " & (
+    if host.memoryWarningPct.isSome: $host.memoryWarningPct.get
+    else: "unset -> default " & $DefaultMemoryWarningPct)
+  echo "  memory.critical = " & (
+    if host.memoryCriticalPct.isSome: $host.memoryCriticalPct.get
+    else: "unset -> default " & $DefaultMemoryCriticalPct)
   0
 
 proc showDaemon(): int =
@@ -136,14 +184,21 @@ proc showDaemon(): int =
     if topology.hasKey("pools"):
       for pool in topology["pools"]:
         # Where the cap comes from: a flag, the file, or -- for a pool
-        # neither names -- the smallest capacity an open session declared.
+        # neither names -- the smallest capacity one owner's open sessions
+        # declared. A declared pool is that owner's alone, so it is printed
+        # once per owner, with the owner.
         let source = pool{"source"}.getStr
+        let owner =
+          if pool{"owner"}.isNil or pool{"owner"}.kind != JString:
+            "an owner without credentials"
+          else: "owner " & pool{"owner"}.getStr
         echo "  pools." & pool["name"].getStr & " = " &
           $pool["units"].getInt & (case source
             of "flag": " (pinned by a runquotad flag)"
             of "host-file": " (host file)"
-            of "declared": " (declared by open sessions; the host file " &
-              "overrides it)"
+            of "declared": " (declared by open sessions of " & owner &
+              ", for that owner's work alone; naming it in the host file " &
+              "overrides it and makes it one pool for every user)"
             else: "")
     if topology.hasKey("host_config"):
       let hostConfig = topology["host_config"]

@@ -30,6 +30,7 @@
 ## No mocks: this runs the real `launchProcess` against the real kernel and
 ## inspects the real child's descriptor table via /dev/fd (or /proc/self/fd).
 
+import ../support/reasoned_skip
 import private_broker_owner
 import std/[os, strutils, unittest]
 from std/net import getFd
@@ -78,7 +79,7 @@ suite "inherited_fd_isolation":
     when defined(posix):
       let fdDir = childFdDirectory()
       if fdDir.len == 0:
-        skip()
+        skipBecause("neither /dev/fd nor /proc/self/fd exists here to list the child's descriptors")
       else:
         let sentinel = "runquota-inherited-fd-sentinel-9f13c2"
         let sentinelPath = getTempDir() / "runquota-fd-isolation.txt"
@@ -140,13 +141,13 @@ suite "inherited_fd_isolation":
           discard close(fd)
         removeFile(sentinelPath)
     else:
-      skip()
+      skipBecause("descriptor inheritance across fork and exec is POSIX's; this file does not cover Windows handles")
 
   test "isolation holds when the launcher holds hundreds of descriptors":
     when defined(posix):
       let fdDir = childFdDirectory()
       if fdDir.len == 0:
-        skip()
+        skipBecause("neither /dev/fd nor /proc/self/fd exists here to list the child's descriptors")
       else:
         # The Darwin backstop reads /dev/fd through a fixed 8 KiB stack buffer,
         # which holds roughly 250 entries; anything past that needs a second
@@ -208,7 +209,7 @@ suite "inherited_fd_isolation":
           check fd < int(HighFdBase)
 
     else:
-      skip()
+      skipBecause("descriptor inheritance across fork and exec is POSIX's; this file does not cover Windows handles")
 
   test "lease output pipes are close-on-exec from birth":
     when defined(posix):
@@ -224,7 +225,7 @@ suite "inherited_fd_isolation":
       discard child.waitForCompletion(10_000)
       child.close()
     else:
-      skip()
+      skipBecause("descriptor inheritance across fork and exec is POSIX's; this file does not cover Windows handles")
 
   test "daemon sockets are close-on-exec from birth":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
@@ -264,4 +265,4 @@ suite "inherited_fd_isolation":
       client.close()
       listener.close()
     else:
-      skip()
+      skipBecause("descriptor inheritance across fork and exec is POSIX's; this file does not cover Windows handles")

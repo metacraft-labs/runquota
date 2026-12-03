@@ -2,14 +2,20 @@
 
 RunQuota implements the Metacraft repository requirements locally through:
 
-- `flake.nix` for dev shells, default package output, Nix checks, and
-  pre-commit hook configuration through `git-hooks.nix`.
-- `prek.toml`, the same pre-commit hook (`just lint`) for prek, which the
-  reprobuild dev shell provides on every platform. It is how the hook runs on
-  Windows, where nothing generates git-hooks.nix's `.pre-commit-config.yaml`:
-  `repro exec -- prek install` once, then commit from `repro shell`.
-  `scripts/check_repo_requirements.sh` requires both definitions to run
-  `just lint`.
+- `flake.nix` for dev shells, default package output and Nix checks. Its
+  dev shell installs the pre-commit hook (`scripts/install-git-hooks.sh`),
+  and `git-hooks.nix` runs the same `just lint` as the `pre-commit-check`
+  flake check.
+- `.pre-commit-config.yaml`, the committed pre-commit hooks, read by both
+  pre-commit (the flake shell's) and prek (the reprobuild dev shell's, on
+  every platform): the two committed-binary refusals and `just lint`, which
+  `scripts/pre_commit_lint.sh` runs inside the flake's dev shell where Nix is
+  available. Because the file is tracked, every worktree has it. The hook is
+  shared by every linked worktree (`git worktree add`), so a commit there is
+  graded on its content without that worktree's dev shell ever being entered.
+  On Windows, install the hook with `repro exec -- prek install` and commit
+  from `repro shell`. There is no `prek.toml`: prek would read it instead of
+  the YAML. `scripts/check_repo_requirements.sh` enforces this.
 - `repro.nim`'s `uses:` for the reprobuild dev shell's tools, including the
   flake shell's lint and formatting tools (`shellcheck`, `shfmt`, `typos`,
   `prek`, `repomix`; `nixfmt` on Linux and macOS only). On Windows, where
@@ -51,6 +57,15 @@ RunQuota implements the Metacraft repository requirements locally through:
   than pretending to run the suite. Its Linux-side counterpart is
   `tests/unit/t_windows_compile_gate.nim`, which cross-checks the same
   manifests with `nim check --os:windows`.
+- `docs/ci.md`, which lists every `Justfile` recipe with the workflow job
+  that runs it, or the reason CI does not. `scripts/check_recipe_schedule.sh`
+  (in `just lint`) fails when a recipe has no row or a `ci` row's workflow
+  does not call it. `ci.yml` also runs the release-mode suite
+  (`just test-release`, Linux x64 and ARM64), the dev-shell isolation test
+  (`just test-dev-shell`, in every `test` leg) and the package channels
+  (`just build-package` and `just verify-package`, job `packages`, for the
+  Linux channels; `docs/ci.md` says why the Windows channels are not run
+  yet).
 - `.github/actionlint.yaml` declaring the self-hosted runner pools, so
   actionlint's runner-label check stays enabled rather than being drowned in
   unknown-label reports.

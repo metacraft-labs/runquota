@@ -44,7 +44,17 @@ proc testDaemon(root: string; memory: uint64): RunQuotaDaemon =
     version: "test",
     estimateDbPath: root / "estimates.db",
     estimateQueueCapacity: 8,
-    observationDbPath: root / "observations.db")
+    observationDbPath: root / "observations.db",
+    # NOT THE HOST'S MEMORY. The default pressure source is the host, and
+    # with it `possible` also refuses a memory-heavy request larger than the
+    # HOST's total memory plus the floor (the fit rule, `hostFitRuleApplies`).
+    # This file is about the learned estimate capped at the configured
+    # budget, so the answer must not depend on the machine running it: on a
+    # 7 GiB runner an 8 GB budget is otherwise "impossible" and the cases
+    # fail for a reason they do not test. The host-memory refusal has tests
+    # of its own (`tests/integration/t_host_memory_fit_admission`, "a request
+    # that can never fit host memory is refused when offered").
+    pressureSource: pressureSourceUnavailable)
   initDaemon(config)
 
 proc seedLearned(daemon: var RunQuotaDaemon; session: SessionRow;
@@ -75,7 +85,7 @@ suite "learned estimates are capped at the machine memory budget":
       "repro provider compile edge", requested, ClientEstimate())
     check effective.memory.value == Budget
     var reason = ""
-    check daemon.possible(effective, reason)
+    check daemon.possible(effective, "?", reason)
     check reason == ""
 
   test "an estimate under the budget still raises the request unchanged":

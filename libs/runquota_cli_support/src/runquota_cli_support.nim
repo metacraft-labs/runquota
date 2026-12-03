@@ -1,6 +1,7 @@
-import std/[os, osproc, strutils, times]
+import std/[json, options, os, osproc, strutils, times]
 
 import runquota_client
+import runquota_client/pressure_text
 import runquota_core
 import runquota_exec
 import runquota_process
@@ -12,6 +13,16 @@ import runquota_protocol
 import runquota_stats_table
 import runquota_cli_support/stats
 import runquota_cli_support/config
+import runquota_cli_support/nix_hook
+import runquota_cli_support/run_command
+import runquota_cli_support/jobserver_command
+import runquota_cli_support/sizing_command
+import runquota_cli_support/vm_command
+import runquota_cli_support/expect_growth_command
+import runquota_process/memory_cap_unit
+import runquota_process/cgroup_placement
+import runquota_core/memory_cap
+import runquota_daemon/host_config
 
 proc wantsVersion*(args: openArray[string]): bool =
   args.len == 1 and args[0] in ["--version", "-V"]
@@ -27,6 +38,7 @@ proc renderUsage*(programName: string): string =
     "  " & programName & " sessions --json\n" &
     "  " & programName & " leases --json\n" &
     "  " & programName & " topology --json\n" &
+    "  " & programName & " estimates --json\n" &
     "  " & programName & " observations --json\n" &
     "  " & programName & " explain SESSION_ID\n" &
     "  " & programName & " daemon start [RUNQUOTAD_ARG...]\n" &
@@ -36,7 +48,40 @@ proc renderUsage*(programName: string): string =
     "    the daemon exits once no client is connected to it; it cuts off no\n" &
     "    build in flight. --wait waits for the exit (exit 3 on timeout)\n" &
     "  " & programName & " daemon status\n" &
+    "  " & programName & " session set GROUP [--priority urgent|high|normal|low]\n" &
+    "      [--cache-deadline YYYY-MM-DDTHH:MM:SSZ|none | --cache-ttl SECONDS]\n" &
+    "    change a session group's priority or prompt-cache deadline; only the\n" &
+    "    group's owner may (exit 1 when the daemon refuses, 2 on bad arguments)\n" &
     configUsage.replace("  runquota ", "  " & programName & " ") &
+    "  " & programName & " nix-build-hook VERBOSITY\n" &
+    "    a nix-daemon build hook (build-hook = <path> nix-build-hook in nix.conf):\n" &
+    "    each derivation build waits for a lease in its requester's session\n" &
+    "    group, as wide as the build's cores; with no daemon, builds unadmitted\n" &
+    "  " & programName & " vm hold --name NAME --cpu-milli N --memory-bytes N [--machine ID]\n" &
+    "      (--pid PID [--vsock-cid CID] | --started-from-stdin)\n" &
+    "      [--restart-grace SECONDS -- PROBE [ARGS...]]\n" &
+    "    holds a virtual machine's shape on the host daemon while the VM's\n" &
+    "    process runs: prints 'granted LEASE', reads '<pid> [<vsock-cid>]' on\n" &
+    "    stdin, prints 'started', releases when that process exits\n" &
+    ExpectGrowthUsage.replace("  runquota ", "  " & programName & " ") &
+    "  " & programName & " pressure [--group GROUP] [--json]\n" &
+    "    build-wait pressure per host, session group, open session and class\n" &
+    "    (exit 1 when the daemon cannot be reached or predates it, 2 on bad\n" &
+    "    arguments)\n" &
+    "  " & programName & " pressure report [--class CLASS]\n" &
+    "    a pool's reporting session: reads 'class-queue <started-unix-millis>\n" &
+    "    <length-millis>' lines and reports each as a wait of CLASS's queue\n" &
+    "  " & programName & " profile [--project P] [--entry-point E] [--quantile Q] [--since 30d] [--host-profile current|all] [--all-users] [--json]\n" &
+    "    per project, entry point and host profile: peak memory per job, CPU,\n" &
+    "    duration, width and write rate from the observation store\n" &
+    "  " & programName & " sizing --project P --cpus N[,N...] [--entry-point E] [--quantile Q] [--since 30d] [--host-profile current|all] [--all-users] [--json]\n" &
+    "    replays the project's recorded runs at N CPUs: the memory N CPUs need\n" &
+    "    (a quantile over runs of the peak concurrent memory) plus the baseline\n" &
+    "    not attributable to leases; caveats say what data was missing\n" &
+    "  " & programName & " observations export --format sizing --project P [--entry-point E] [--since 30d] [--host-profile current|all] [--all-users] [--redact default|strict|none]\n" &
+    "    the records sizing replays, as NDJSON on stdout (redacted, default\n" &
+    "    policy 'default'); scripts/sizing-replay.mjs replays them offline.\n" &
+    "    profile/sizing/export exit codes are those of stats\n" &
     "  " & programName & " stats-table [KEY]\n" &
     "  " & programName & " stats capture [--json]\n" &
     "  " & programName & " stats top [KEY] [--limit N] [--all-users] [--all-profiles] [--json]\n" &
@@ -46,7 +91,21 @@ proc renderUsage*(programName: string): string =
     "    column is on the row, so jq does the ranking, percentiles and diffing.\n" &
     "    stats exit codes: 0 rows returned, 3 no answer (no-data/unknown-key/\n" &
     "    no-rows-in-scope), 4 no instrument (capture-off/daemon-unreachable/denied)\n" &
-    "  " & programName & " acquire --cpu N --mem BYTES [--label TEXT] [--machine ID] [--stats-key KEY] [--benchmark] [-- COMMAND [ARG...]]"
+    "  " & programName & " run [--width N|MIN:PREF] [--stats-key KEY] [--io-class CLASS] [--project P] [--entry-point E] [--adapter NAME|none|list] [--cap] [--verbose] -- COMMAND [ARG...]\n" &
+    "    runs COMMAND under a CPU lease and passes the grant to it through an\n" &
+    "    adapter (nim, go, nextest, nix, pnpm, yarn, playwright; --adapter list);\n" &
+    "    --cap holds the tree to the granted width (Linux cgroup cpu.max; said\n" &
+    "    on stderr where it cannot be enforced). Exits with the command's\n" &
+    "    status, 2 on bad arguments, 1 when no lease was granted, 127 when it\n" &
+    "    cannot start\n" &
+    "  " & programName & " jobserver [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--project P] [--entry-point E] [--verbose] -- COMMAND [ARG...]\n" &
+    "    runs COMMAND under one lease and serves it a GNU make jobserver (FIFO)\n" &
+    "    of N-1 tokens for an N-slot grant, through MAKEFLAGS/CARGO_MAKEFLAGS;\n" &
+    "    with RUNQUOTA_PARENT_LEASE set the lease is a sub-lease of that parent.\n" &
+    "    Exit statuses as for run\n" &
+    "  " & programName & " acquire --cpu MILLI --mem SIZE [--label TEXT] [--machine ID] [--stats-key KEY] [--io-class CLASS] [--project P] [--entry-point E] [--benchmark] [-- COMMAND [ARG...]]\n" &
+    "    --project/--entry-point declare what the session works for (sizing);\n" &
+    "    they override RUNQUOTA_PROJECT/RUNQUOTA_ENTRY_POINT"
 
 proc parseMemory(value: string): uint64 =
   let lower = value.toLowerAscii()
@@ -64,12 +123,230 @@ proc parseMemory(value: string): uint64 =
     return parseUInt(lower[0 ..< lower.len - 2]) * 1000'u64
   parseUInt(lower)
 
+proc printAdmissionCounters(statusJson: string) =
+  ## `host_id:`, `total_rejected:` and `total_wait_micros:`, from the `status`
+  ## inspection JSON, for a daemon that reports them (an older one does not,
+  ## and prints nothing here). `host_id: none` when the daemon has no
+  ## observation host id (capture off, the identity refused, or the store
+  ## still being verified).
+  let parsed = parseJson(statusJson)
+  if parsed.kind != JObject or not parsed.hasKey("total_rejected"):
+    return
+  let hostId = parsed{"host_id"}
+  echo "host_id: " &
+    (if not hostId.isNil and hostId.kind == JString: hostId.getStr()
+     else: "none")
+  # `$` and not `getBiggestInt`: a saturated counter is past `int64`, and
+  # std/json keeps such a number as its own text, which `$` prints as is.
+  echo "total_rejected: " & $parsed["total_rejected"]
+  echo "total_wait_micros: " & $parsed["total_wait_micros"]
+
+proc printSessionGroups(statusJson: string) =
+  ## One line per session group, from the `status` inspection JSON.
+  let parsed = parseJson(statusJson)
+  if parsed.kind != JObject or not parsed.hasKey("session_groups") or
+      parsed["session_groups"].kind != JArray:
+    return
+  echo "admission_max_wait_millis: " &
+    $parsed{"admission_max_wait_millis"}.getBiggestInt()
+  let orderNode = parsed{"admission_order"}
+  if not orderNode.isNil and orderNode.kind == JArray:
+    var keys: seq[string] = @[]
+    for key in orderNode:
+      keys.add(key.getStr())
+    echo "admission_order: " & keys.join(",")
+  if parsed.hasKey("admission_share_between_users"):
+    echo "admission_share_between_users: " &
+      parsed{"admission_share_between_users"}.getStr()
+  if parsed.hasKey("admission_oversubscription"):
+    echo "admission_oversubscription: " &
+      parsed{"admission_oversubscription"}.getStr() &
+      " (CPU grants up to " &
+      $parsed{"cpu_grant_limit_milli"}.getBiggestInt() & "m)"
+  let classes = parsed{"classes"}
+  if not classes.isNil and classes.kind == JArray:
+    for class in classes:
+      let reservation = class{"reservation"}
+      echo "class: " & class{"name"}.getStr() &
+        " reserved_cpu_milli=" & $reservation{"cpu_milli"}.getBiggestInt() &
+        " reserved_memory_bytes=" &
+          $reservation{"memory_bytes"}.getBiggestInt() &
+        " lend=" & $reservation{"lend"}.getBool() &
+        " held_cpu_milli=" & $class{"held_cpu_milli"}.getBiggestInt() &
+        " held_memory_bytes=" & $class{"held_memory_bytes"}.getBiggestInt() &
+        " borrowed_cpu_milli=" &
+          $class{"borrowed_cpu_milli"}.getBiggestInt() &
+        " borrowed_memory_bytes=" &
+          $class{"borrowed_memory_bytes"}.getBiggestInt() &
+        " protected_cpu_milli=" &
+          $class{"protected_cpu_milli"}.getBiggestInt() &
+        " protected_memory_bytes=" &
+          $class{"protected_memory_bytes"}.getBiggestInt() &
+        " queued=" & $class{"queued_leases"}.getBiggestInt() &
+        " oldest_queued_wait_millis=" &
+          $class{"oldest_queued_wait_millis"}.getBiggestInt() &
+        " grants=" & $class{"grants_total"}.getBiggestInt() &
+        " wait_total_millis=" & $class{"wait_total_millis"}.getBiggestInt() &
+        " wait_max_millis=" & $class{"wait_max_millis"}.getBiggestInt()
+  for group in parsed["session_groups"]:
+    if group.isNil or group.kind != JObject:
+      continue
+    # `{}` answers nil for a missing key; `getBiggestInt` and `getStr` read
+    # nil as 0 and "", but `.kind` does not, so test those two explicitly.
+    let ownerNode = group{"owner_uid"}
+    let deadlineNode = group{"cache_deadline_unix_millis"}
+    let owner =
+      if not ownerNode.isNil and ownerNode.kind == JInt:
+        $ownerNode.getBiggestInt()
+      else: "unknown"
+    let deadline =
+      if not deadlineNode.isNil and deadlineNode.kind == JInt:
+        format(fromUnix(deadlineNode.getBiggestInt() div 1000).utc,
+          "yyyy-MM-dd'T'HH:mm:ss'Z'")
+      else: "none"
+    let classNode = group{"class"}
+    echo "session_group: " & group{"name"}.getStr() &
+      " owner_uid=" & owner &
+      " priority=" & group{"priority"}.getStr() &
+      (if not classNode.isNil and classNode.kind == JString:
+         " class=" & classNode.getStr() else: "") &
+      " cache_deadline=" & deadline &
+      " sessions=" & $group{"sessions"}.getBiggestInt() &
+      " queued=" & $group{"queued_leases"}.getBiggestInt() &
+      " active=" & $group{"active_leases"}.getBiggestInt() &
+      " held_cpu_milli=" & $group{"held_cpu_milli"}.getBiggestInt() &
+      " held_memory_bytes=" & $group{"held_memory_bytes"}.getBiggestInt() &
+      " grants=" & $group{"grants_total"}.getBiggestInt() &
+      " granted_cpu_milli_seconds=" &
+        $group{"granted_cpu_milli_seconds"}.getBiggestInt() &
+      " recent_cpu_milli_seconds=" &
+        $group{"recent_cpu_milli_seconds"}.getBiggestInt() &
+      " wait_total_millis=" & $group{"wait_total_millis"}.getBiggestInt() &
+      " wait_max_millis=" & $group{"wait_max_millis"}.getBiggestInt() &
+      " oldest_queued_wait_millis=" &
+        $group{"oldest_queued_wait_millis"}.getBiggestInt()
+
+proc printVirtualMachines(statusJson: string) =
+  ## One line per registered VM: what the host charges it and why. An
+  ## unlinked VM's line carries its capability gap.
+  let status = parseJson(statusJson)
+  let vms = status{"virtual_machines"}
+  if vms.isNil or vms.kind != JArray:
+    return
+  for vm in vms:
+    var line = "virtual_machine " & vm{"name"}.getStr() &
+      ": lease=" & $vm{"lease_id"}.getBiggestInt() &
+      " shape_cpu_milli=" & $vm{"shape_cpu_milli"}.getBiggestInt() &
+      " memory_bytes=" & $vm{"memory_bytes"}.getBiggestInt() &
+      " charged_cpu_milli=" & $vm{"charged_cpu_milli"}.getBiggestInt() &
+      " link=" & vm{"link"}.getStr() &
+      " counted_at=" & vm{"counted_at"}.getStr()
+    let capability = vm{"capability"}
+    if not capability.isNil and capability.kind == JString:
+      line.add(" capability=\"" & capability.getStr() & "\"")
+    echo line
+
+proc memoryCapUnitJson(units: seq[EnclosingUnit];
+                       policies: seq[UnitPolicy]): JsonNode =
+  result = newJArray()
+  for i, unit in units:
+    result.add(%*{"unit": unit.name, "user_manager": unit.userManager,
+      "known": policies[i].known, "delegate": policies[i].delegate,
+      "oom_policy": policies[i].oomPolicy, "problem": policies[i].problem,
+      "unsafe": memoryCapUnsafeReason(policies[i])})
+
+proc withEnforcement(daemonJson: string; record: EnforcementRecord;
+                     measurement: MeasurementRecord;
+                     memoryCapUnit: JsonNode = nil): string =
+  ## The daemon's status object with the client's enforcement record added
+  ## as `enforcement`, the measurement record as `measurement`, and, when
+  ## placement is on, the enclosing unit's policy as `memory_cap_unit`. A
+  ## daemon answer that is not a JSON object is wrapped rather than lost.
+  try:
+    let parsed = parseJson(daemonJson)
+    if parsed.kind == JObject:
+      parsed["enforcement"] = parseJson(record.toJson())
+      parsed["measurement"] = parseJson(measurement.toJson())
+      if not memoryCapUnit.isNil:
+        parsed["memory_cap_unit"] = memoryCapUnit
+      return $parsed
+    return $(%*{"daemon": parsed, "enforcement": parseJson(record.toJson()),
+      "measurement": parseJson(measurement.toJson())})
+  except JsonParsingError:
+    return $(%*{"daemon": daemonJson,
+      "enforcement": parseJson(record.toJson()),
+      "measurement": parseJson(measurement.toJson())})
+
+proc statusMemoryCapMode(root: CgroupRoot; unitUnsafe: string):
+    MemoryCapMode =
+  ## The memory-cap mode `runquota status` reports: the host's, as a launch
+  ## with a given command id and no `RUNQUOTA_MEMORY_CAP` would apply it
+  ## under `root`, with `unitUnsafe` the answer for the units above it (""
+  ## when not known yet or safe). The per-run variable is not the host's
+  ## state, so it is not consulted. Pure after the host file is read:
+  ## status asks no manager and records nothing for the launchers.
+  let setting = launcherMemoryCapSetting()
+  if setting.isSome:
+    return setting.get
+  narrowedDefaultMemoryCapMode(MemoryCapDefaultFacts(os: CurrentMemoryCapOs,
+    explicitStatsKey: true, placementOff: root.state == crsOff,
+    placementReason: root.reason,
+    unitUnsafe: unitUnsafe)).mode
+
 proc printStatus(json: bool): int =
   var client = connectDefault()
   defer: client.close()
   let status = client.daemonStatus()
+  # THE SESSION GROUPS ARE INSPECTION OUTPUT, asked for separately and only of
+  # a daemon that has them; an older daemon still answers the status above.
+  let statusJson =
+    if client.supportsSessionGroups(): client.inspectionJson("status")
+    else: ""
+  # THE ENFORCEMENT RECORD IS THIS CLIENT'S, not the daemon's: the cgroups
+  # belong to the launching client and its user (`runquota_process/
+  # enforcement`).
+  #
+  # THE MEMORY-CAP MODE the host file sets for this client's launchers goes
+  # into the record too, so the record says whether a cap is off, advisory
+  # or enforced here.
+  # The mode is the one a launch with a given command id (`--stats-key`)
+  # would apply: the file's, or the narrowed default, with the unit's
+  # answer below once it is known (`statusMemoryCapMode`).
+  # Read-only: a status query asks no manager and writes nothing.
+  # The `qos` and `job-priority` switches are resolved by
+  # `launcherEnforcementRecord`, the resolution every launcher and
+  # Reprobuild's build header share (`launcher_enforcement`).
+  let statusRoot = launcherCgroupRoot(mayAsk = false)
+  var statusCapMode = statusMemoryCapMode(statusRoot, "")
+  var enforcement = launcherEnforcementRecord(statusRoot,
+    memoryCapMode = statusCapMode)
+  # TRAP 2, the unit enclosing the task leaves: with placement on, the
+  # unit's `Delegate=` and `OOMPolicy=` decide whether one task's cap kill
+  # could stop the whole unit (`runquota_process/memory_cap_unit`).
+  # Read here, by `systemctl show`, in full; a launch whose kill is only
+  # the default reads a cached verdict instead and falls back to advisory.
+  # Every unit above the root is checked, up to the user manager.
+  var memoryUnits: seq[EnclosingUnit]
+  var memoryUnitPolicies: seq[UnitPolicy]
+  let placementOn = enforcement.placement == "on"
+  if placementOn:
+    memoryUnits = enclosingUnits(enforcement.cgroupRoot)
+    if memoryUnits.len == 0:
+      memoryUnits.add(EnclosingUnit())
+    for unit in memoryUnits:
+      memoryUnitPolicies.add(queryUnitPolicy(unit))
+    let narrowed = statusMemoryCapMode(statusRoot,
+      unitsUnsafeReason(memoryUnits, memoryUnitPolicies))
+    if narrowed != statusCapMode:
+      statusCapMode = narrowed
+      enforcement = launcherEnforcementRecord(statusRoot,
+        memoryCapMode = statusCapMode)
   if json:
-    echo inspectionStatusJson(status)
+    let daemonJson =
+      if statusJson.len > 0: statusJson else: inspectionStatusJson(status)
+    echo withEnforcement(daemonJson, enforcement, hostMeasurementRecord(),
+      (if placementOn: memoryCapUnitJson(memoryUnits, memoryUnitPolicies)
+       else: nil))
   else:
     echo "sessions: " & $status.activeSessions
     echo "leases: " & $status.activeLeases
@@ -77,6 +354,24 @@ proc printStatus(json: bool): int =
     echo "finished_leases: " & $status.finishedLeases
     echo "total_granted: " & $status.totalGranted
     echo "total_finished: " & $status.totalFinished
+    if statusJson.len > 0:
+      try:
+        printAdmissionCounters(statusJson)
+      except JsonParsingError, KeyError, ValueError:
+        stderr.writeLine("runquota status: could not read the admission " &
+          "counters: " & getCurrentExceptionMsg())
+      try:
+        printVirtualMachines(statusJson)
+      except JsonParsingError, KeyError, ValueError:
+        stderr.writeLine("runquota status: could not read the virtual " &
+          "machines: " & getCurrentExceptionMsg())
+      try:
+        printSessionGroups(statusJson)
+      except JsonParsingError, KeyError, ValueError:
+        # The counts above are already printed; a group table the daemon
+        # sent in a shape this CLI does not read is reported, not fatal.
+        stderr.writeLine("runquota status: could not read the session " &
+          "groups: " & getCurrentExceptionMsg())
     # Windows: surface memory-pressure capability + current sample so operators
     # can see whether the host backend is wired in. Identical text on every
     # platform; the value differs based on which backend signed off on it.
@@ -87,7 +382,136 @@ proc printStatus(json: bool): int =
       echo "memory_pressure: " & client.inspectionJson("pressure")
     except CatchableError:
       discard
+    for line in enforcement.renderLines():
+      echo line
+    if placementOn:
+      for i, unit in memoryUnits:
+        for line in unitPolicyLines(unit, memoryUnitPolicies[i]):
+          echo line
+    for line in hostMeasurementRecord().renderLines():
+      echo line
   0
+
+proc parseCacheDeadline(text: string; unixMillis: var uint64): bool =
+  ## `YYYY-MM-DDTHH:MM:SSZ`, in UTC. One spelling, the RFC 3339 one, so a
+  ## launcher in any time zone writes the same instant the same way.
+  try:
+    let instant = parse(text, "yyyy-MM-dd'T'HH:mm:ss'Z'", utc())
+    let seconds = instant.toTime().toUnix()
+    if seconds <= 0:
+      return false
+    unixMillis = uint64(seconds) * 1000'u64
+    true
+  except TimeParseError, ValueError:
+    false
+
+proc runSessionSet(args: seq[string]): int =
+  ## `runquota session set GROUP [--priority LEVEL] [--cache-deadline TIME |
+  ## --cache-ttl SECONDS]`: how a launcher keeps its session group's
+  ## attributes current. Exit 0 on success, 1 when the daemon refuses or
+  ## cannot be reached, 2 on bad arguments.
+  if args.len < 1 or args[0].startsWith("-"):
+    stderr.writeLine("runquota session set: name the session group first")
+    return 2
+  var update = UpdateSessionGroupMessage(group: args[0],
+    priority: sessionPriorityNormal, cacheDeadlineChange: cacheDeadlineKeep)
+  let problem = sessionGroupNameProblem(update.group)
+  if problem.len > 0:
+    stderr.writeLine("runquota session set: " & problem)
+    return 2
+  var i = 1
+  while i < args.len:
+    if i + 1 >= args.len:
+      stderr.writeLine("runquota session set: " & args[i] & " needs a value")
+      return 2
+    let value = args[i + 1]
+    case args[i]
+    of "--priority":
+      var priority: SessionPriority
+      if not parseSessionPriority(value, priority):
+        stderr.writeLine("runquota session set: --priority is one of " &
+          "urgent, high, normal, low; got: " & value)
+        return 2
+      update.priorityPresent = true
+      update.priority = priority
+    of "--cache-deadline":
+      if update.cacheDeadlineChange != cacheDeadlineKeep:
+        stderr.writeLine("runquota session set: give --cache-deadline or " &
+          "--cache-ttl once")
+        return 2
+      if value == "none":
+        update.cacheDeadlineChange = cacheDeadlineClear
+      else:
+        var millis: uint64
+        if not parseCacheDeadline(value, millis):
+          stderr.writeLine("runquota session set: --cache-deadline is a UTC " &
+            "time YYYY-MM-DDTHH:MM:SSZ, or none; got: " & value)
+          return 2
+        update.cacheDeadlineChange = cacheDeadlineSet
+        update.cacheDeadlineUnixMillis = millis
+    of "--cache-ttl":
+      if update.cacheDeadlineChange != cacheDeadlineKeep:
+        stderr.writeLine("runquota session set: give --cache-deadline or " &
+          "--cache-ttl once")
+        return 2
+      var seconds: uint64
+      try:
+        seconds = parseBiggestUInt(value)
+      except ValueError:
+        stderr.writeLine("runquota session set: --cache-ttl is a whole " &
+          "number of seconds; got: " & value)
+        return 2
+      if seconds > 1_000_000_000'u64:
+        stderr.writeLine("runquota session set: --cache-ttl is too large: " &
+          value)
+        return 2
+      update.cacheDeadlineChange = cacheDeadlineSet
+      update.cacheDeadlineUnixMillis =
+        uint64(epochTime() * 1000.0) + seconds * 1000'u64
+    else:
+      stderr.writeLine("runquota session set: unknown option " & args[i])
+      return 2
+    i += 2
+  if not update.priorityPresent and update.cacheDeadlineChange == cacheDeadlineKeep:
+    stderr.writeLine("runquota session set: nothing to change; give " &
+      "--priority, --cache-deadline or --cache-ttl")
+    return 2
+  var client: RunQuotaClient
+  try:
+    client = connectDefault()
+  except CatchableError as error:
+    stderr.writeLine("runquota session set: no daemon answered: " & error.msg)
+    return 1
+  defer: client.close()
+  try:
+    let answer = client.updateSessionGroup(update)
+    if update.priorityPresent:
+      # The group's cgroup follows its priority (Linux): the weight of this
+      # user's directory for the group, when one exists, changes now rather
+      # than at the next tree placed in it. Only now that the daemon holds
+      # the change, and under the cgroup root's exclusive lock, with the
+      # priority read again there (`rewriteGroupWeight`), so neither a
+      # launcher that read the older priority nor a concurrent set can
+      # leave the older weight behind.
+      var query = GroupPriorityQuery(client: addr client, group: answer.group)
+      let problem = rewriteGroupWeight(launcherCgroupRoot(mayAsk = false),
+        answer.group,
+        answer.priority, query.groupPrioritySource())
+      if problem.len > 0:
+        stderr.writeLine("runquota session set: the priority is set, but " &
+          "the group's cgroup weight was not changed: " & problem)
+    echo "session_group: " & answer.group & " priority=" &
+      sessionPriorityName(answer.priority) & " cache_deadline=" &
+      (if answer.cacheDeadlinePresent:
+        format(fromUnix(int64(answer.cacheDeadlineUnixMillis div 1000'u64)).utc,
+          "yyyy-MM-dd'T'HH:mm:ss'Z'")
+       else: "none") & " sessions=" & $answer.sessions
+    0
+  except RunQuotaClientError as error:
+    let detail = client.lastDiagnostic.detail
+    stderr.writeLine("runquota session set: refused: " & error.msg &
+      (if detail.len > 0: " (" & detail & ")" else: ""))
+    1
 
 proc printInspection(subject: string; sessionId = sessionId(0)): int =
   var client = connectDefault()
@@ -365,23 +789,15 @@ proc standaloneUnixMillis(): uint64 =
   uint64(max(0'i64, int64(epochTime() * 1000.0)))
 
 proc standaloneOutcome(completion: ProcessCompletion): LeaseFinish =
-  ## The same mapping ``runquota_exec.finishOutcome`` makes, and for the
-  ## same reasons -- including the signal test coming before the cancel
-  ## test, so a child killed by SIGTERM is named ``crashed`` and lands on
-  ## ``signalled`` rather than losing the signal to a ``cancelled`` that
-  ## has nowhere to carry it.
-  let signal =
-    if completion.signaled: uint32(max(completion.signal, 0)) else: 0'u32
-  if signal != 0'u32:
-    crashed(signal)
-  elif completion.cancelled or completion.timedOut:
-    cancelled()
-  elif completion.exited and completion.exitCode > 0:
-    failed(uint32(completion.exitCode))
-  elif completion.exited:
-    succeeded()
-  else:
-    cancelled()
+  ## The mapping ``runquota_exec.finishOutcome`` makes, and for the same
+  ## reasons -- including the signal test coming before the cancel test, so
+  ## a child killed by SIGTERM is named ``crashed`` and lands on
+  ## ``signalled`` rather than losing the signal to a ``cancelled`` that has
+  ## nowhere to carry it, and a kill for memory (by the tree's cap or from
+  ## outside it) named before either. Delegated rather than copied: two
+  ## copies of this mapping are two answers waiting to disagree about the
+  ## same death, once one of them learns a new conclusion.
+  finishOutcome(completion)
 
 proc runStandaloneAcquire(label, statsKey: string;
                           command: seq[string]): int =
@@ -459,6 +875,154 @@ proc clientFailureText(message: string; last: Diagnostic): string =
   else:
     message
 
+const ClassQueueMinWaitMillis = 1000'u64
+  ## The shortest wait a pool reports, as for every reported wait.
+
+proc runPressureReport(args: seq[string]): int =
+  ## `runquota pressure report [--class CLASS]`: a POOL's reporting session.
+  ##
+  ## A pool that runs jobs in a class (a CI runner pool, a VM pool) reports
+  ## how long each job waited for a slot as a `class-queue` wait. It starts
+  ## this once and keeps it for its life: the session joins the group
+  ## `RUNQUOTA_SESSION` names (else the group named after the class) in
+  ## CLASS (`--class`, else `RUNQUOTA_CLASS`) -- connecting on that class's
+  ## socket when the daemon serves one -- prints `ready <session>`,
+  ## and then reads one line per finished wait on stdin:
+  ##
+  ##     class-queue <started-unix-millis> <length-millis>
+  ##
+  ## answering each with `reported <length-millis>`, `skipped <reason>` (a
+  ## wait under a second, which no client reports) or `refused <reason>` (a
+  ## line it cannot read; the session stays open). End of input closes the
+  ## session and exits 0.
+  ##
+  ## WHY A LONG-LIVED SESSION, not one per wait: the daemon trusts no
+  ## client-sent duration beyond the reporting session's age, so a session
+  ## opened when the job got its slot could report a wait of about a second
+  ## and no more. A pool's session is as old as the pool.
+  var className = getEnv(ClassEnvVar).strip()
+  var i = 0
+  while i < args.len:
+    case args[i]
+    of "--class":
+      if i + 1 >= args.len:
+        stderr.writeLine("runquota pressure report: --class needs a class")
+        return 2
+      className = args[i + 1]
+      i += 2
+    else:
+      stderr.writeLine("runquota pressure report: unrecognised argument '" &
+        args[i] & "'")
+      return 2
+  if className.len == 0:
+    stderr.writeLine("runquota pressure report: name the class the waits " &
+      "are counted in (--class, or " & ClassEnvVar & ")")
+    return 2
+  let problem = classNameProblem(className)
+  if problem.len > 0:
+    stderr.writeLine("runquota pressure report: " & problem)
+    return 2
+  # THE CLASS'S OWN SOCKET: a pool reports into its class only from there
+  # (the socket's permissions decide who may), so `--class` picks the socket
+  # exactly as `RUNQUOTA_CLASS` does for every other client.
+  var client: RunQuotaClient
+  try:
+    client = connectForClass(className)
+  except CatchableError as error:
+    stderr.writeLine("runquota pressure report: " & error.msg)
+    return 1
+  defer: client.close()
+  if not client.supportsClasses():
+    stderr.writeLine("runquota pressure report: the daemon (" &
+      client.daemonVersion & ", protocol minor " &
+      $client.capabilities.protocolMinor & ") predates classes (needs " &
+      $ClassesMinor & ")")
+    return 1
+  var group = sessionGroupFromEnvironment()
+  group.className = className
+  var session: RunQuotaSession
+  try:
+    session = client.registerSession("runquota-pressure-report", "0", group)
+  except CatchableError as error:
+    stderr.writeLine("runquota pressure report: " & error.msg)
+    return 1
+  echo "ready " & $session.id.value
+  flushFile(stdout)
+  var line = ""
+  while stdin.readLine(line):
+    let fields = line.strip().splitWhitespace()
+    var startedAt, length: uint64
+    var readable = fields.len == 3 and fields[0] == "class-queue"
+    if readable:
+      try:
+        startedAt = parseBiggestUInt(fields[1])
+        length = parseBiggestUInt(fields[2])
+      except ValueError:
+        readable = false
+    if not readable:
+      echo "refused expected `class-queue <started-unix-millis> " &
+        "<length-millis>`, got `" & line.strip() & "`"
+    elif length < ClassQueueMinWaitMillis:
+      echo "skipped a wait under 1 s is not reported"
+    else:
+      # Only the wait: a pool is not an invocation with commands of its own,
+      # so it covers no wall time and claims no held-up share.
+      discard session.reportPressure(PressureReportMessage(
+        sessionId: session.id, queueOnly: true,
+        waits: @[PressureWait(startedAtUnixMillis: startedAt,
+          lengthMillis: length, kind: pwkClassQueue)]))
+      echo "reported " & $length
+    flushFile(stdout)
+  try:
+    session.closeSession()
+  except CatchableError:
+    discard
+  0
+
+proc runPressure(programName: string; args: seq[string]): int =
+  ## `runquota pressure [--group G] [--json]`: the daemon's `QueryPressure`
+  ## answer, as text or as the JSON it sent. `runquota pressure report` is
+  ## a pool's reporting session (`runPressureReport`).
+  if args.len >= 1 and args[0] == "report":
+    return runPressureReport(args[1 .. ^1])
+  var json = false
+  var group = ""
+  var i = 0
+  while i < args.len:
+    case args[i]
+    of "--json":
+      json = true
+      inc i
+    of "--group":
+      if i + 1 >= args.len or args[i + 1].len == 0:
+        stderr.writeLine("runquota pressure: --group needs a group name")
+        return 2
+      group = args[i + 1]
+      i += 2
+    else:
+      stderr.writeLine("runquota pressure: unrecognised argument '" &
+        args[i] & "'")
+      stderr.writeLine(renderUsage(programName))
+      return 2
+  var answer = ""
+  try:
+    var client = connectDefault()
+    defer: client.close()
+    answer = client.queryPressure(psAll, group)
+  except CatchableError as error:
+    stderr.writeLine("runquota pressure: " & error.msg)
+    return 1
+  if json:
+    echo answer
+    return 0
+  try:
+    echo renderPressureText(answer)
+  except CatchableError as error:
+    stderr.writeLine("runquota pressure: could not read the daemon's " &
+      "answer: " & error.msg)
+    return 1
+  0
+
 proc runDebugAcquire(args: seq[string]): int =
   var cpu = 1000'u32
   var memory = 128'u64 * 1024'u64 * 1024'u64
@@ -466,10 +1030,23 @@ proc runDebugAcquire(args: seq[string]): int =
   var machineId = ""
   var statsKey = ""
   var benchmark = false
+  var project = ""
+  var entryPoint = ""
   var command: seq[string] = @[]
+  var ioClass = ioNormal
+  var ioClassDeclared = false
   var i = 0
   while i < args.len:
     case args[i]
+    of "--io-class":
+      # A DECLARED class (charged IO slots when not `normal`, and never
+      # replaced by a learned one); absent, the daemon applies the class it
+      # learned for `--stats-key`.
+      if i + 1 >= args.len or not parseIoClassName(args[i + 1], ioClass):
+        echo "--io-class takes normal, io-heavy or exclusive-io"
+        return 2
+      ioClassDeclared = true
+      i += 2
     of "--cpu":
       if i + 1 >= args.len: return 2
       cpu = uint32(parseUInt(args[i + 1]))
@@ -493,6 +1070,14 @@ proc runDebugAcquire(args: seq[string]): int =
     of "--benchmark":
       benchmark = true
       i += 1
+    of "--project":
+      if i + 1 >= args.len: return 2
+      project = args[i + 1]
+      i += 2
+    of "--entry-point":
+      if i + 1 >= args.len: return 2
+      entryPoint = args[i + 1]
+      i += 2
     of "--":
       if i + 1 >= args.len:
         echo "missing command after --"
@@ -502,27 +1087,44 @@ proc runDebugAcquire(args: seq[string]): int =
     else:
       echo "unknown acquire argument: " & args[i]
       return 2
+  if command.len > 0:
+    # A `RUNQUOTA_MEMORY_CAP` that is not a value is refused before anything
+    # is asked of the daemon, so a typo costs no lease and no queue wait.
+    let capRefusal = memoryCapEnvRefusal()
+    if capRefusal.len > 0:
+      stderr.writeLine("runquota acquire: " & capRefusal)
+      return 2
   # NO DAEMON IS NOT AN ERROR (OS-4, §"Standalone mode"). The CodeTracer
   # test runner explicitly MAY run without RunQuota and Reprobuild has
   # direct-mode invocations, so refusing here would fail work that has
   # nothing wrong with it. This supersedes the M7 rule under which a
   # direct-mode `--write-stats` failed clearly.
   var client: RunQuotaClient
-  try:
-    client = connectDefault()
-  except CatchableError as error:
-    # WHY, AND BEFORE THE COMMAND RUNS: the report at exit says that the run
-    # was standalone, but not what the connection attempt hit, and a run
-    # that is killed never reaches its exit. Behind the same opt-in.
-    if getEnv(StandaloneReportEnv).len > 0:
-      stderr.writeLine("runquota acquire: no daemon reached at " &
-        defaultEndpoint().path & ": " & error.msg)
+  var failure: ConnectFailure
+  if not tryConnectDefault(client, failure):
+    # AN ENDPOINT THAT EXISTS AND REFUSES IS NOT A MISSING DAEMON: it is
+    # warned about whatever the opt-in says, and `RUNQUOTA_STRICT` refuses
+    # any failure (`unleasedFallback`).
+    let fallback = unleasedFallback("runquota acquire", failure)
+    if fallback.message.len > 0:
+      stderr.writeLine(fallback.message)
+    elif getEnv(StandaloneReportEnv).len > 0:
+      # WHY, AND BEFORE THE COMMAND RUNS: the report at exit says that the
+      # run was standalone, but not what the connection attempt hit, and a
+      # run that is killed never reaches its exit. Behind the same opt-in.
+      stderr.writeLine("runquota acquire: no daemon reached: " &
+        failureReason(failure))
+    if not fallback.run:
+      return StrictRefusalExitCode
     return runStandaloneAcquire(label, statsKey, command)
   defer: client.close()
-  var session = client.registerSession("runquota acquire", versionString())
+  var session = client.registerSession("runquota acquire", versionString(),
+    project, entryPoint)
   var request = resourceRequest(label, milliCpu(cpu), bytes(memory))
   if machineId.len > 0:
     request = request.forMachine(machineId)
+  if ioClassDeclared:
+    request = request.withIoClass(ioClass)
   var estimateSource = esNone
   if statsKey.len > 0:
     request.commandStatsId = statsKey
@@ -546,27 +1148,50 @@ proc runDebugAcquire(args: seq[string]): int =
         " " & statsTableReport(table)
   if benchmark:
     request = request.benchmarkRequest()
+  elif command.len > 0:
+    # `runWithLease` runs a reclaimed grant's tree at the lower weight, so
+    # this launcher may be given one (only a daemon with predictive
+    # admission on makes them). A benchmark is never reclaimed: it wants
+    # the host to itself. A lease held without a command is not, either:
+    # nothing here would lower the weight of what its holder runs.
+    request = request.acceptingReclaimed()
   # CAUGHT HERE, WHERE THE CLIENT IS STILL IN SCOPE, which is the whole
   # reason this handler exists rather than `runThinApp`'s: by the time the
   # error reaches the dispatcher the `defer` above has closed the client and
   # the diagnostic's detail is gone with it.
   try:
     if command.len > 0:
+      # A REQUEST THAT DOES NOT FIT RIGHT NOW WAITS. A queue is not a
+      # refusal (reprobuild-pm spec/RunQuota-Protocol-And-Client-Libraries.md
+      # § What A Budget Refusal Says), and `acquire` "starts the command
+      # after grant". This waited only for `--benchmark`, so every other
+      # request that had to queue exited 1 unrun, and a script that leased
+      # each of its jobs through `acquire` could not be bounded by RunQuota
+      # at all -- its jobs beyond the free budget failed instead of waiting.
+      # A budget refusal, a later denial and a lost connection still raise.
+      # One root for the placement and the memory cap's default, which
+      # follows it on Linux (`launcherMemoryCapMode`).
+      let cgroupRoot = launcherCgroupRoot()
+      let capMode = launcherMemoryCapMode(statsKey.len > 0, cgroupRoot)
       let execution = session.runWithLease(request, command,
-          waitForQueued = benchmark)
+          waitForQueued = true, cgroupRoot = cgroupRoot,
+          jobPriorityOn = launcherJobPriorityOn(),
+          qosOn = launcherQosOn(),
+          memoryCapMode = capMode.mode,
+          memoryCapModeReason = capMode.reason)
+      if execution.memoryCapNote.len > 0:
+        stderr.writeLine("runquota acquire: " & execution.memoryCapNote)
       stdout.write(execution.process.stdout)
       stderr.write(execution.process.stderr)
+      printMemoryCapReport(execution.memoryCapReport)
       session.closeSession()
       if execution.process.exited:
         return execution.process.exitCode
       if execution.process.signaled:
         return 128 + execution.process.signal
       return 1
-    var lease =
-      if benchmark:
-        session.requestLeaseWaiting(request)
-      else:
-        session.requestLease(request)
+    # The no-command form waits for a queued grant too, for the same reason.
+    var lease = session.requestLeaseWaiting(request)
     echo "lease " & $lease.id & " granted"
     lease.release()
     session.closeSession()
@@ -747,15 +1372,39 @@ proc runStatsCapture(asJson: bool): int =
   echo renderCapture(answer.captureEnabled, detail, asJson)
   exitCode(if answer.captureEnabled: asOk else: asCaptureOff)
 
-proc parseStatsOptions(args: seq[string]; options: var StatsOptions): bool =
-  ## Returns false on anything unrecognised. A misspelt flag must not be
-  ## absorbed into a query that then answers about something else.
-  if args.len == 0:
+proc parseLimit(text: string; limit: var uint32): bool =
+  ## A whole number that fits the wire's `uint32`. `parseUInt` alone is not
+  ## enough: it accepts values past `high(uint32)`, and the plain conversion
+  ## that followed it WRAPPED them -- `--limit 99999999999` became a limit of
+  ## 1215752191 that nobody asked for.
+  var parsed: uint
+  try:
+    parsed = parseUInt(text)
+  except ValueError:
     return false
+  if parsed > uint(high(uint32)):
+    return false
+  limit = uint32(parsed)
+  true
+
+proc parseStatsOptions(args: seq[string]; options: var StatsOptions): string =
+  ## Returns "" on success and otherwise the reason the invocation is
+  ## refused. A misspelt flag must not be absorbed into a query that then
+  ## answers about something else -- but the REASON is part of the refusal.
+  ## Every refusal used to read "unrecognised 'stats' invocation", including
+  ## `stats export --limit 700`: a valid verb with a valid flag, refused only
+  ## because the value crossed `MaxExportLimit`. The reader learnt nothing
+  ## about the ceiling and concluded the command was broken (reprobuild-pm
+  ## issue 2026-11-12). So "unrecognised" is reserved for a verb or a flag
+  ## that really does not exist, and a refused VALUE names the flag, the
+  ## value and the bound it broke.
+  if args.len == 0:
+    return "'stats' needs a verb: capture, top or export"
   try:
     options.verb = parseEnum[StatsVerb](args[0])
   except ValueError:
-    return false
+    return "unrecognised 'stats' verb '" & args[0] &
+      "'; expected capture, top or export"
   options.limit =
     if options.verb == svExport: DefaultExportLimit else: DefaultTopLimit
   var index = 1
@@ -774,31 +1423,42 @@ proc parseStatsOptions(args: seq[string]; options: var StatsOptions): bool =
       options.allProfiles = true
       index += 1
     of "--limit":
-      if index + 1 >= args.len: return false
-      options.limit = uint32(parseUInt(args[index + 1]))
+      if index + 1 >= args.len:
+        return "--limit needs a value: a whole number of rows"
+      if not parseLimit(args[index + 1], options.limit):
+        return "--limit " & args[index + 1] & " is not a whole number of " &
+          "rows no larger than " & $high(uint32)
       index += 2
     else:
-      return false
-  if options.verb == svExport:
+      return "unrecognised 'stats " & $options.verb & "' argument '" &
+        args[index] & "'"
+  if options.verb == svExport and
+      (options.limit == 0'u32 or options.limit > MaxExportLimit):
     # REFUSED, NOT CLAMPED. A caller who asked for 5000 rows and silently
     # got 1200 would draw conclusions from a window they did not choose;
-    # a caller told the bound can decide whether it matters.
-    if options.limit == 0'u32 or options.limit > MaxExportLimit:
-      return false
-  true
+    # a caller told the bound can decide whether it matters. Zero is
+    # refused with the rest: on the wire it means "no limit", which is the
+    # largest export of all. (`top` keeps zero: a ranking row is small.)
+    return "--limit " & $options.limit & " is outside the 'stats export' " &
+      "range of 1 to " & $MaxExportLimit & " rows: a response must fit " &
+      "one 1 MiB protocol frame and a full row is about 1.4 KB. The rows " &
+      "are the newest ones; export one KEY at a time to reach further " &
+      "back, or retry with --limit " & $MaxExportLimit & " or less."
+  ""
 
 proc runStats(programName: string; args: seq[string]): int =
   var options = StatsOptions()
-  if not parseStatsOptions(args, options):
-    # A REFUSAL WITH THE SHAPE IN IT. A misspelt verb or flag that exited
-    # silently would be indistinguishable, at a glance, from a query that
-    # found nothing -- which is the one confusion this whole surface
-    # exists to remove.
+  let refusal = parseStatsOptions(args, options)
+  if refusal.len > 0:
+    # A REFUSAL WITH THE REASON AND THE SHAPE IN IT. A misspelt verb or flag
+    # that exited silently would be indistinguishable, at a glance, from a
+    # query that found nothing -- which is the one confusion this whole
+    # surface exists to remove.
     #
     # ON STDERR, because `stats export` writes NDJSON to stdout and the
     # rule that nothing else ever does has to hold on the error paths too
     # -- those are exactly the paths a caller has not looked at yet.
-    stderr.writeLine("unrecognised 'stats' invocation")
+    stderr.writeLine(refusal)
     stderr.writeLine(renderUsage(programName))
     return 2
   case options.verb
@@ -825,6 +1485,11 @@ proc runThinApp*(programName: string): int =
       of "topology":
         if args.len == 2 and args[1] == "--json":
           return printInspection("topology")
+      of "estimates":
+        # The daemon's learned estimates per command stats key: memory,
+        # the CPU shape, and the learned I/O class with its figures.
+        if args.len == 2 and args[1] == "--json":
+          return printInspection("estimates")
       of "observations":
         # Whether capture is on, which store is open, and how many
         # in-flight client reports were accepted, refused or dropped.
@@ -833,6 +1498,13 @@ proc runThinApp*(programName: string): int =
         # cannot tell a deliberate decision from a broken host.
         if args.len == 2 and args[1] == "--json":
           return printInspection("observations")
+        if args.len >= 2 and args[1] == "export":
+          # `--format sizing`: the sizing records, NDJSON on stdout.
+          return runSizingVerb("export", args[2 .. ^1])
+      of "profile":
+        return runSizingVerb("profile", args[1 .. ^1])
+      of "sizing":
+        return runSizingVerb("sizing", args[1 .. ^1])
       of "explain":
         if args.len == 2:
           return printInspection("explain", sessionId(parseUInt(args[1])))
@@ -859,6 +1531,35 @@ proc runThinApp*(programName: string): int =
         return runStats(programName, args[1 .. ^1])
       of "acquire":
         return runDebugAcquire(args[1 .. ^1])
+      of "run":
+        # A lease for the duration of a command, with the
+        # grant handed to the tool through an adapter. Kept in its own
+        # module (`runquota_cli_support/run_command`) so this dispatcher
+        # carries one line of it.
+        return runRun(args[1 .. ^1], clientFailureText, versionString())
+      of "jobserver":
+        # One lease for a jobserver client, its slots served as GNU make
+        # jobserver tokens (`runquota_cli_support/jobserver_command`).
+        return runJobserver(args[1 .. ^1], clientFailureText, versionString())
+      of "pressure":
+        return runPressure(programName, args[1 .. ^1])
+      of "expect-growth":
+        # A command's expected memory growth: the persistent form of
+        # `RUNQUOTA_MEMORY_CAP=off|SIZE`
+        # (`runquota_cli_support/expect_growth_command`).
+        return runExpectGrowth(args[1 .. ^1], clientFailureText)
+      of "vm":
+        # A virtual machine's registration, held for the VM's life
+        # (`runquota_cli_support/vm_command`).
+        if args.len >= 2 and args[1] == "hold":
+          return runVmHold(args[2 .. ^1], versionString())
+      of HookVerb:
+        # Nix daemon builds under leases: the daemon's `build-hook`
+        # (`runquota_cli_support/nix_hook`).
+        return runNixBuildHook(args[1 .. ^1], versionString())
+      of "session":
+        if args.len >= 2 and args[1] == "set":
+          return runSessionSet(args[2 .. ^1])
       of "config":
         # THE HOST BUDGET FILE: who writes it, and how a running daemon
         # learns it changed (reprobuild-specs/RunQuota-Host-Configuration.md).

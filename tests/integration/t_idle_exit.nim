@@ -131,4 +131,7 @@ when defined(posix):
         check "--idle-exit-after" in log
         check not pathExists(socket)
 else:
-  echo "t_idle_exit: POSIX only (the per-user daemon is the POSIX row)"
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_idle_exit", "POSIX",
+    "the per-user daemon is the POSIX row")

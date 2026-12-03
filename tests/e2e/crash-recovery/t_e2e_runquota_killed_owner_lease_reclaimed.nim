@@ -25,6 +25,10 @@
 ## under `test-logs/t_e2e_runquota_killed_owner_lease_reclaimed/`, and only
 ## when the case fails names it and prints it: a CI job keeps the test's
 ## output, not the files it wrote.
+##
+## The daemon's CPU pressure input is pinned to a zero-pressure file through
+## its supported `--cpu-pressure-file` override (`pinned_cpu_pressure`), so the
+## result does not depend on the shared host's load.
 
 import private_broker_owner
 import std/[envvars, json, os, osproc, streams, strtabs, strutils, times,
@@ -43,6 +47,7 @@ from runquota_ipc import endpointForPath, endpointDirectoryPermissions
 # child is killed by pid only while that pid still names the child.
 import runquota_daemon/child_identity
 import daemon_binary
+import pinned_cpu_pressure
 import daemon_endpoint
 import scratch_root
 
@@ -183,15 +188,26 @@ proc startPrivateDaemon(fixturePolicy: var PrivateBrokerCallerPolicyBinding; tag
     "--no-write-stats",
     "--memory-pressure-source", "unavailable",
     "--cpu-milli", "4000",
-    "--memory-bytes", $BudgetBytes]
+    "--memory-bytes", $BudgetBytes] & pinnedCpuPressureArgs(result.root)
   log.note("daemon: " & daemonPath() & " " & args.join(" "))
   result.process = startProcess(daemonPath(), args = args,
     options = {poStdErrToStdOut})
-  for _ in 0 ..< 400:
-    if endpointIsBound(result.socketPath): break
-    sleep(25)
-  doAssert endpointIsBound(result.socketPath),
-    "private runquotad did not bind " & result.socketPath
+  # Not yet owned by any `defer` of the caller: a failed startup stops the
+  # daemon here, a Defect from `doAssert` included (reprobuild-pm
+  # `issues/2026-11-20-posix-daemon-fixtures-leak-a-running-daemon-when-the-bind-wait-times-out.md`).
+  var started = false
+  try:
+    for _ in 0 ..< 400:
+      if endpointIsBound(result.socketPath): break
+      sleep(25)
+    doAssert endpointIsBound(result.socketPath),
+      "private runquotad did not bind " & result.socketPath
+    started = true
+  finally:
+    if not started:
+      result.process.kill()
+      discard result.process.waitForExit(5000)
+      result.process.close()
 
 proc stop(daemon: var PrivateDaemon; log: CaseLog) =
   if daemon.process.running:

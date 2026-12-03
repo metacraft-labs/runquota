@@ -1,9 +1,12 @@
 ## Genuine-daemon transport controls. The proxy only forwards real frames;
 ## delaying, corrupting, or replaying one genuine response is necessary to
 ## exercise uncertainty that a healthy scheduler cannot produce on demand.
+## The daemon's CPU pressure input is pinned to a zero-pressure file through
+## its supported `--cpu-pressure-file` override, so the result does not
+## depend on the shared host's load.
 import std/[os, osproc, streams, json, tempfiles, times, monotimes]
 import runquota_client, runquota_core, runquota_ipc, runquota_protocol
-import daemon_binary, scratch_root
+import daemon_binary, pinned_cpu_pressure, scratch_root
 
 when defined(posix):
   import std/posix
@@ -191,10 +194,11 @@ when defined(posix):
       else: putEnv("RUNQUOTA_ENDPOINT_OWNER_UID", oldOwner)
       if oldGroup.len == 0: delEnv("RUNQUOTA_ENDPOINT_GROUP")
       else: putEnv("RUNQUOTA_ENDPOINT_GROUP", oldGroup)
-    let daemon = startProcess(daemonPath(), args = ["--socket", endpoint,
+    let daemon = startProcess(daemonPath(), args = @["--socket", endpoint,
       "--cpu-milli", "1000", "--memory-bytes", $(128 * 1024 * 1024),
       "--io-slots", "1", "--no-write-stats",
-      "--host-identity-file", root / "host-id", "--estimate-db", root / "estimate.db"],
+      "--host-identity-file", root / "host-id", "--estimate-db", root / "estimate.db"] &
+      pinnedCpuPressureArgs(root),
       options = {poStdErrToStdOut})
     defer:
       if reapOwned(daemon, stop = true):

@@ -23,6 +23,10 @@
 ## ACCEPTANCE path and almost no REFUSAL path. Four of the six tests here
 ## are refusals or degradations, and each is reached by doing something a
 ## client library cannot be asked to do.
+##
+## THE CPU PRESSURE INPUT IS PINNED, the one input held fixed: a
+## zero-pressure file through the daemon's supported `--cpu-pressure-file`
+## override, so the result does not depend on the shared host's load.
 
 import private_broker_owner
 import std/[json, options, os, osproc, streams, strutils, tables,
@@ -35,6 +39,7 @@ import runquota_core
 import runquota_observation_store
 import runquota_protocol
 import daemon_binary
+import pinned_cpu_pressure
 import daemon_endpoint
 import owner_uid
 import scratch_root
@@ -111,9 +116,15 @@ type DaemonHandle = object
   process: Process
   startupLines: seq[string]
 
-proc startDaemon(socketPath: string; extraArgs: openArray[string]):
-    DaemonHandle =
-  var args = @["--socket", socketPath]
+proc startDaemon(socketPath: string; extraArgs: openArray[string];
+                 capture = true): DaemonHandle =
+  var args = @["--socket", socketPath] & pinnedCpuPressureArgs()
+  # CAPTURE IS TURNED ON unless the case says otherwise: it is off by
+  # default (it costs more than the measurement budget allows), and these
+  # cases read what the daemon records. A case that passes
+  # `--no-write-stats` gets no `capture=on` beside it, which is refused.
+  if capture and "--no-write-stats" notin extraArgs:
+    args.add(["--measurement", "capture=on"])
   for arg in extraArgs:
     args.add(arg)
   let process = startProcess(daemonPath(), args = args,
@@ -243,10 +254,10 @@ proc forgeUnevidencedKill(client: var RunQuotaClient;
 suite "observation_socket_write_path":
 
   # -------------------------------------------------------------------------
-  # THE GATE: capture is on without any flag, and the rows are complete
+  # Capture on, no store named: the rows are complete, in the derived store
   # -------------------------------------------------------------------------
 
-  test "with NO capture flag a real run produces complete, correct spine rows":
+  test "with capture on and NO store flag a real run produces complete rows":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
     defer: restorePrivateBrokerOwner(privateOwner)
     let root = scratchRoot("on")
@@ -258,7 +269,7 @@ suite "observation_socket_write_path":
     let identityFile = state / "host-id"
     # THE DEFAULT STORE PATH IS DERIVED, NOT PASSED. Nothing below names a
     # database: `--host-identity-file` moves the whole host state, and the
-    # store follows it. If the daemon needed a flag to capture, this path
+    # store follows it. If the daemon needed a path to capture, this path
     # would not exist at the end of the test.
     let expectedDb = state / "observations.sqlite3"
     check fileExists(daemonPath())
@@ -283,6 +294,7 @@ suite "observation_socket_write_path":
       client.close()
     finally:
       daemon.stop()
+      closePooledConnections()
 
     # The store exists because capture was on, not because anything asked.
     check fileExists(expectedDb)
@@ -410,6 +422,7 @@ suite "observation_socket_write_path":
       client.close()
     finally:
       daemon.stop()
+      closePooledConnections()
 
     # EVERY LEASE WAS GRANTED; THREE OF THE FOUR FINISHED. The fourth's
     # frame was refused, so nothing about it was recorded — and the
@@ -485,6 +498,53 @@ suite "observation_socket_write_path":
   # THE GATE: --no-write-stats disables it
   # -------------------------------------------------------------------------
 
+  test "with NO capture switch nothing is written: capture is off by default":
+    let privateOwner = bindPrivateBrokerOwnerToCaller()
+    defer: restorePrivateBrokerOwner(privateOwner)
+    # THE DEFAULT. Capture costs more than the measurement budget allows,
+    # so a daemon given no switch records nothing, opens nothing, and says
+    # so as a default rather than as the operator's refusal. Falsifying
+    # mutation: `capture`'s `defaultOn` back to true, and the store file
+    # and the host identity appear and the startup line says "capture
+    # enabled".
+    let root = scratchRoot("dflt")
+    defer: removeScratchRoot(root)
+    var endpointPolicy: PrivateBrokerCallerPolicyBinding
+    defer: restorePrivateBrokerPolicy(endpointPolicy)
+    let socketPath = rendezvousDir(root, endpointPolicy) / "d.sock"
+    let state = hostStateDir(root)
+    let identityFile = state / "host-id"
+    let defaultDb = state / "observations.sqlite3"
+
+    putEnv("RUNQUOTA_SOCKET", socketPath)
+    var daemon = startDaemon(socketPath,
+      ["--host-identity-file", identityFile], capture = false)
+    var reported: JsonNode = nil
+    var status = DaemonStatusMessage()
+    try:
+      check daemon.startupLines[1].contains("capture off (the default")
+      check daemon.startupLines[1].contains("--measurement capture=on")
+      var client = connectDefault()
+      discard client.completeOneExecution("socket-write", true)
+      reported = client.observations()
+      status = client.daemonStatus()
+      client.close()
+      sleep(1000)
+    finally:
+      daemon.stop()
+      closePooledConnections()
+
+    check not fileExists(defaultDb)
+    check not fileExists(identityFile)
+    check reported != nil
+    check reported["capture_enabled"].getBool() == false
+    # Off by default, NOT by the operator's flag.
+    check reported["write_stats_disabled"].getBool() == false
+    check reported["measurements"]["capture"].getStr() == "off"
+    check reported["live_self_reports"].getInt() == 0
+    check status.totalGranted >= 1'u64
+    check status.totalFinished >= 1'u64
+
   test "--no-write-stats writes nothing at all, and the daemon serves anyway":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
     defer: restorePrivateBrokerOwner(privateOwner)
@@ -518,6 +578,7 @@ suite "observation_socket_write_path":
       sleep(1000)
     finally:
       daemon.stop()
+      closePooledConnections()
 
     # NOT ONE BYTE ON DISK. Not an empty store, not a store with no rows:
     # the file was never created, and neither was the host identity, which
@@ -605,6 +666,7 @@ suite "observation_socket_write_path":
       client.close()
     finally:
       daemon.stop()
+      closePooledConnections()
 
     # THE NAMED STORE WAS NEVER OPENED. Not opened and refused -- not
     # opened: no path was configured at all, so there is no store path to
@@ -687,6 +749,7 @@ suite "observation_socket_write_path":
       client.close()
     finally:
       daemon.stop()
+      closePooledConnections()
 
     # NOTHING WAS CREATED. A path any caller can create is a path any
     # caller can create differently, so the daemon reports and stops.
@@ -761,6 +824,7 @@ suite "observation_socket_write_path":
       client.close()
     finally:
       daemon.stop()
+      closePooledConnections()
 
     check reported != nil
     check reported["capture_enabled"].getBool() == false
@@ -777,6 +841,7 @@ suite "observation_socket_write_path":
     check store.captureEnabled
     check store.readExecutions().len == 0
     check store.readRuns().len == 0
+    closePooledConnections(expectedDb)
 
   # -------------------------------------------------------------------------
   # REFUSAL: a hostile client reporting against somebody else's lease
@@ -938,6 +1003,7 @@ suite "observation_socket_write_path":
       victim.close()
     finally:
       daemon.stop()
+      closePooledConnections()
 
   # -------------------------------------------------------------------------
   # REFUSAL: a malformed report is rejected whole, never applied in part
@@ -1063,6 +1129,7 @@ suite "observation_socket_write_path":
       client.close()
     finally:
       daemon.stop()
+      closePooledConnections()
 
   # -------------------------------------------------------------------------
   # THE CRASH EXIT: a client that dies mid-report leaks nothing
@@ -1159,6 +1226,7 @@ suite "observation_socket_write_path":
           discard child.waitForExit(5000)
         child.close()
       daemon.stop()
+      closePooledConnections()
 
   # -------------------------------------------------------------------------
   # DEGRADATION: the store becomes unwritable underneath a running daemon
@@ -1251,3 +1319,4 @@ suite "observation_socket_write_path":
         if fileExists(dbPath & suffix):
           setFilePermissions(dbPath & suffix, {fpUserRead, fpUserWrite})
       daemon.stop()
+      closePooledConnections()

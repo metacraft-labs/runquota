@@ -1,3 +1,9 @@
+## A lease whose command forks a long-lived descendant completes when the
+## command exits. No mocks: the built `runquotad` on a real socket and the
+## real client library. The daemon's CPU pressure input is pinned to a
+## zero-pressure file through its supported `--cpu-pressure-file` override,
+## so the result does not depend on the shared host's load.
+
 import std/[os, osproc, strutils, times, unittest]
 
 when defined(posix):
@@ -12,6 +18,7 @@ import runquota_core
 import runquota_exec
 import runquota_process
 import daemon_binary
+import pinned_cpu_pressure
 import scratch_root
 
 # Regression coverage for forking leased actions. A forking action's leader
@@ -119,7 +126,7 @@ suite "forking_lease_completion":
 
     let daemon = startProcess(
       daemonPath(),
-      args = [
+      args = @[
         "--socket", socketPath,
         # The host state -- identity and observation store -- in the scratch
         # directory, never the machine's: without it this daemon read and wrote
@@ -127,7 +134,7 @@ suite "forking_lease_completion":
         "--host-identity-file", socketPath.parentDir / "host-id",
         "--cpu-milli", "2000",
         "--memory-bytes", $((1024'u64 * 1024'u64 * 1024'u64))
-      ],
+      ] & pinnedCpuPressureArgs(socketDir),
       options = {poStdErrToStdOut}
     )
     try:

@@ -26,6 +26,7 @@
 ## No mocks. The subject is a real child process with real pipes; only the
 ## scheduling of the call is test-owned.
 
+import ../../../tests/support/reasoned_skip
 import std/[os, osproc, strutils, tempfiles, unittest]
 
 import runquota_core/child_process
@@ -122,7 +123,7 @@ if paramCount() >= 3 and paramStr(1) == ChildFlag:
 suite "runCapturedProcess":
   test "every stream is serviced and stdin is closed even with nothing to say":
     when defined(windows):
-      skip()
+      skipBecause("the case is written against the POSIX capture's pipes and is not ported to Windows")
     else:
       let work = createTempDir("runquota_captured_process_", "")
       defer: removeDir(work)

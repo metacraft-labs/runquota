@@ -1,5 +1,8 @@
 import runquota_core
+import runquota_core/cpu_profile
 import runquota_codec
+
+export cpu_profile
 
 type
   LibraryInfo* = object
@@ -63,6 +66,87 @@ type
       ## `HelloOk` reports protocol minor >= `RetirementMinor`, for the reason
       ## `rqDeclarePools` gives.
     rqDaemonRetirement = 38
+    rqUpdateSessionGroup = 39
+      ## Change a session group's priority or cache deadline while it runs.
+      ## Accepted from any connection whose peer credentials name the group's
+      ## owner, with or without a session of its own, so a launcher that holds
+      ## no lease can keep its group's attributes current; refused for a group
+      ## another owner holds. Sent only to a daemon whose `HelloOk` reports
+      ## protocol minor >= `SessionGroupsMinor`, for the reason
+      ## `rqDeclarePools` gives.
+    rqSessionGroupUpdated = 40
+    rqRequestSubLease = 41
+      ## Ask for a lease carved out of a lease the caller's process tree
+      ## already runs under (`RUNQUOTA_PARENT_LEASE`), instead of from the
+      ## host ledger. Answered with `rqLeaseDecisionBatch`, one decision; a
+      ## queued sub-lease is delivered by `rqGrantNext`. Sent only to a daemon
+      ## whose `HelloOk` reports protocol minor >= `SubLeaseMinor`, for the
+      ## reason `rqDeclarePools` gives.
+    rqLeaseGrowRequest = 42
+      ## The holder of a RESIZABLE lease asks to grow towards a width within
+      ## its range. Answered with `rqLeaseResize`; the growth itself happens
+      ## in admission passes, in the configured admission order.
+    rqLeaseResize = 43
+      ## The daemon's answer to `rqLeaseGrowRequest` and `rqLeaseResized`:
+      ## the width the lease's jobserver should follow now. RQSP is request
+      ## and response, so a target set in an admission pass reaches the
+      ## client in the answer to its next report.
+    rqLeaseResized = 44
+      ## The holder of a resizable lease reports the width its jobserver
+      ## holds now (tokens in circulation plus the implicit one). Sent
+      ## periodically while the command runs; answered with `rqLeaseResize`.
+      ## All three are sent only to a daemon whose `HelloOk` reports protocol
+      ## minor >= `NegotiatedWidthsMinor`, for the reason `rqDeclarePools`
+      ## gives.
+    rqPressureReport = 45
+      ## ONE-WAY: an invocation's build-wait pressure since its previous
+      ## report (held-up time, the wall time it covers, and its long waits).
+      ## Never answered, like `rqLeaseObservation`, so a report adds no
+      ## round trip to the build it measures; a refusal is counted by the
+      ## daemon instead. Accepted only on the connection that registered the
+      ## session it names.
+    rqQueryPressure = 46
+      ## Read the daemon's pressure figures (host, groups, open sessions).
+      ## Answered with `rqPressureAnswer`.
+    rqPressureAnswer = 47
+      ## Both are sent only to a daemon whose `HelloOk` reports protocol
+      ## minor >= `PressureMinor`, for the reason `rqDeclarePools` gives.
+    rqQuerySizing = 48
+      ## Ask for per-project resource profiles, a sizing replay at N CPUs,
+      ## or a page of the sizing export (`QuerySizingMessage.what`).
+      ## Answered with `rqSizingAnswer`. Read-only, any connection.
+    rqSizingAnswer = 49
+      ## Both are sent only to a daemon whose `HelloOk` reports protocol
+      ## minor >= `SizingMinor`, for the reason `rqDeclarePools` gives.
+    rqRegisterVirtualMachine = 50
+      ## Register a virtual machine the caller is about to start: a lease of
+      ## the VM's whole shape (its vCPUs and RAM) on a host machine, held
+      ## for the VM's life. Answered with `rqLeaseDecisionBatch`, one
+      ## decision; a queued registration is delivered by `rqGrantNext`.
+    rqVirtualMachineStarted = 51
+      ## The registered VM is running: its host process (watched as the
+      ## lease's child) and its link address. Answered with
+      ## `rqVirtualMachineStartedAck`.
+    rqVirtualMachineStartedAck = 52
+    rqMachineLink = 53
+      ## A guest daemon attaches its host link. Sent only on a link
+      ## transport (vsock), never on the rendezvous socket; answered with
+      ## `rqMachineLinked`.
+    rqMachineLinked = 54
+    rqMachineReport = 55
+      ## ONE-WAY, on an attached link: what the guest daemon's leases hold
+      ## now, and optionally its busy CPU and pressure. The four kinds above
+      ## and this one are sent only to a daemon whose `HelloOk` reports
+      ## protocol minor >= `VirtualMachinesMinor`.
+    rqExpectGrowth = 56
+      ## Declare, clear or read a command's expected memory growth
+      ## (`runquota expect-growth`): the declared cap the next grants of that
+      ## command stats id honour. Answered with `rqGrowthExpectation`. Any
+      ## connection: the request names no session, and the declaration is
+      ## recorded with the peer's uid. Sent only to a daemon whose `HelloOk`
+      ## reports protocol minor >= `MemoryCapMinor`, for the reason
+      ## `rqDeclarePools` gives.
+    rqGrowthExpectation = 57
 
   MessageKind* = RqspMessageKind
 
@@ -100,11 +184,53 @@ type
     daemonVersion*: string
     capabilities*: CapabilityRecord
     flow*: FlowControlLimits
+    connectionClass*: string
+      ## The reservation class of the socket this connection arrived on
+      ## (`ClassSocketsMinor`), or empty on the shared socket. Sent as an
+      ## optional trailing string, only when non-empty.
+
+  SessionGroupDeclaration* = object
+    ## The session group a session joins, and the attributes the group
+    ## starts with if this session is the one that creates it.
+    ##
+    ## AN EMPTY ``name`` MEANS "NO GROUP": the daemon places the session in
+    ## its owner's ``interactive`` group and ignores the attributes. It is
+    ## also what an older client says by sending nothing, so the two cannot
+    ## mean different things.
+    ##
+    ## THE ATTRIBUTES ARE INITIAL VALUES ONLY. A group outlives any one of its
+    ## sessions, and a launcher changes its attributes with
+    ## ``UpdateSessionGroup``; every process below the launcher still carries
+    ## the launcher's START-UP environment, so a session that joins an
+    ## existing group must not reset what the launcher has since set.
+    name*: string
+    priorityPresent*: bool
+    priority*: SessionPriority
+    cacheDeadlinePresent*: bool
+    cacheDeadlineUnixMillis*: uint64
+      ## Absolute UTC time, milliseconds since the Unix epoch, at which the
+      ## group's provider prompt cache expires if it keeps waiting.
+    className*: string
+      ## The group's class (`RUNQUOTA_CLASS`), or empty for none. Like the
+      ## attributes, it is applied only by the session that creates the
+      ## group. A session that names a class and no group joins its owner's
+      ## group named after the class. Travels in its own trailing block of
+      ## `RegisterSession`, only to a daemon at `ClassesMinor` or above.
 
   RegisterSessionMessage* = object
     name*: string
     version*: string
     metadata*: DynamicMetadata
+    group*: SessionGroupDeclaration
+      ## Travels as an OPTIONAL TRAILING BLOCK, written only when ``name`` is
+      ## not empty and only to a daemon at ``SessionGroupsMinor`` or above:
+      ## an older daemon refuses a RegisterSession with trailing bytes.
+    project*: string
+    entryPoint*: string
+      ## Sizing declarations (`SizingMinor`): what project this session works
+      ## for and through which entry point (`build`, `test`, a CI job name).
+      ## Empty means not declared. Travel as a trailing block after the
+      ## group block, written only to a daemon at `SizingMinor` or above.
 
   SessionRegisteredMessage* = object
     sessionId*: SessionId
@@ -131,10 +257,54 @@ type
     ## The daemon MUST NOT clamp, second-guess, or validate ``memoryBytes``
     ## against its own table. The client may have got it from its own cache
     ## or from the published aggregate table; RunQuota expresses no opinion
-    ## about that cache, and the trust is sound because a client that
-    ## under-declares spends its OWN user's budget.
+    ## about that cache. The trust rests on estimates coming from
+    ## cooperating tools, not on containment: the daemon charges the
+    ## estimate to the ONE host-wide ledger as declared, so an
+    ## under-declared one frees capacity another user may then be granted.
     supplied*: bool
     memoryBytes*: uint64
+
+  IoChoice* = enum
+    ## Who chose a request's I/O class (Build-Engine-And-Scheduler.md,
+    ## § Resource Vectors, "The learned I/O class", amended 2026-12-01).
+    icNone
+      ## Nobody: an oblivious client. The daemon applies the class it
+      ## learned for the command to a request that arrives as `normal`.
+    icDeclared
+      ## The client declared ``resources.ioClass`` (`--io-class`), `normal`
+      ## included: used as sent, and charged IO slots as before.
+    icLearned
+      ## The client sends the class it LEARNED (``learnedIoClass``), which
+      ## is judged by the I/O pressure gate only and charges no IO slot;
+      ## ``resources.ioClass`` stays as declared (normal).
+
+  WidthRange* = object
+    ## A request's CPU as a RANGE (negotiated widths). The daemon grants the
+    ## widest value in ``minMilli .. preferredMilli`` that is free, at least
+    ## ``minMilli``, and the request waits while not even that fits.
+    ##
+    ## ``present = false`` is a request for exactly its resource vector's
+    ## CPU, which is all a peer below ``NegotiatedWidthsMinor`` can say; the
+    ## encoders write the range only when it is present, so such a message
+    ## is byte-identical to one from before ranges existed.
+    ##
+    ## ``resizable`` says the client follows a moving width (a jobserver
+    ## that issues and withholds tokens): the daemon may then widen the lease
+    ## while it runs and narrow it back, with `LeaseResize`.
+    present*: bool
+    minMilli*: uint32
+    preferredMilli*: uint32
+    resizable*: bool
+    acceptsReclaimed*: bool
+      ## The client runs a RECLAIMED grant (one admitted into CPU the
+      ## daemon predicts the running leases' tails leave free) at a lower
+      ## scheduling weight, and so may be given one. Only a launcher that
+      ## lowers the tree's weight may set it; an older daemon ignores it.
+    ioChoice*: IoChoice
+    learnedIoClass*: IoClass
+      ## With ``icLearned``: `normal` or `io-heavy` (a learned class is never
+      ## exclusive-io). Both travel in the block's flags (bits 2-3), which a
+      ## daemon below `IoMinor` ignores: to it the request is as before.
 
   LeaseRequestMessage* = object
     sessionId*: SessionId
@@ -146,6 +316,31 @@ type
     purpose*: LeasePurpose
     metadata*: DynamicMetadata
     estimate*: ClientEstimate
+    width*: WidthRange
+      ## Optional trailing block (protocol minor ``NegotiatedWidthsMinor``).
+
+  RequestSubLeaseMessage* = object
+    ## A lease granted from a PARENT lease's width and memory, never from
+    ## the host ledger: the parent already holds that capacity on the host,
+    ## and the process asking for it runs inside the tree the parent's
+    ## supervisor launched. Asking the host instead is the hold-and-wait the
+    ## nested-bridge design removes: once parents fill the host budget, a
+    ## child that queues on the host waits for capacity only its own parent
+    ## can release.
+    ##
+    ## THE CPU IS A RANGE. The daemon grants the widest value in
+    ## ``cpuMinMilli .. cpuPreferredMilli`` that the parent's CPU not held by
+    ## its other sub-leases allows, and queues the request while not even the
+    ## minimum fits. ``memoryBytes`` of 0 means "inside the parent's own
+    ## reservation": nothing more is held for it.
+    sessionId*: SessionId
+    parentLeaseId*: LeaseId
+    clientCandidateId*: uint64
+    label*: string
+    commandStatsId*: string
+    cpuMinMilli*: uint32
+    cpuPreferredMilli*: uint32
+    memoryBytes*: uint64
 
   LeaseCandidate* = object
     clientCandidateId*: uint64
@@ -157,6 +352,9 @@ type
     purpose*: LeasePurpose
     metadata*: DynamicMetadata
     estimate*: ClientEstimate
+    width*: WidthRange
+      ## Travels in the offer's optional trailing width block, one entry per
+      ## candidate, written only when some candidate has a range.
 
   CandidateOfferMessage* = object
     sessionId*: SessionId
@@ -173,6 +371,13 @@ type
     kind*: LeaseDecisionKind
     resources*: ResourceVector
     diagnostic*: Diagnostic
+    reclaimed*: bool
+      ## A grant into predicted slack: the client runs its tree at the
+      ## lower weight. Travels in the batch's optional trailing flags block.
+    memoryCap*: GrantMemoryCap
+      ## The memory cap the daemon computed for a granted host lease
+      ## (`MemoryCapMinor`). Travels after the flags block, flagged per
+      ## decision; `known` is false when the decision carries none.
 
   LeaseDecisionBatchMessage* = object
     sessionId*: SessionId
@@ -185,6 +390,11 @@ type
     sessionId*: SessionId
     leaseId*: LeaseId
     resources*: ResourceVector
+    reclaimed*: bool
+      ## See ``LeaseDecision.reclaimed``; an optional trailing flags word.
+    memoryCap*: GrantMemoryCap
+      ## See ``LeaseDecision.memoryCap``; flagged in the trailing flags
+      ## word and carried after it.
 
   LeaseDeniedMessage* = object
     sessionId*: SessionId
@@ -268,6 +478,15 @@ type
     lfCancelled
     lfLaunchFailed
     lfTimedOut
+    lfCapExceeded
+      ## The tree was killed by the memory cap ITS OWN GRANT carried
+      ## (`MemoryCapMinor`). Appended, so every earlier ordinal on the wire
+      ## keeps its meaning. ``lfOomKilled`` keeps meaning "killed for memory
+      ## by something other than that cap" (a host-wide OOM, an ancestor's
+      ## limit). A cap-exceeded finish is an issue to report, never a
+      ## measurement of what the command needs, so the daemon learns nothing
+      ## from it; it carries kill evidence for the same reason an OOM kill
+      ## does, and it is malformed without the finish's memory-cap block.
 
   LeaseFinish* = object
     ## Why an execution ended, as the supervising client saw it, together
@@ -298,7 +517,7 @@ type
       exitCode*: uint32
     of lfCrashed:
       crashSignal*: uint32
-    of lfOomKilled, lfTimedOut:
+    of lfOomKilled, lfTimedOut, lfCapExceeded:
       kill*: KillEvidence
     of lfCancelled, lfLaunchFailed:
       discard
@@ -312,10 +531,39 @@ type
     majorPageFaults*: uint64
     pressureEvents*: uint32
     diagnostic*: Diagnostic
+    totals*: FinishTotals
+      ## The tree's totals from the launcher's wait for its root. Optional
+      ## on the wire (protocol minor `FinishTotalsMinor`): absent, they read
+      ## as not known and the spine stores NULL CPU, never zero.
+    cpuProfile*: CpuProfile
+      ## Optional CPU profile of the tree (`profiles` measurement).
+    sizing*: FinishSizing
+      ## Optional sizing figures (`sizing-data` measurement, protocol minor
+      ## `SizingMinor`): memory profile (bit 3 of the totals block), IO bytes
+      ## (bit 4) and the declared `after` lease ids (bit 5).
+    wantExpectedDuration*: bool
+      ## Ask for the expected uncontended duration in the acknowledgement
+      ## (presence bit 2 of the totals block, protocol minor
+      ## ``PressureMinor``). Set only towards a daemon at that minor: an
+      ## older one refuses an unknown presence bit.
+    memoryCap*: FinishMemoryCap
+      ## What a launcher that enforced or measured a memory cap saw: the cap
+      ## it applied, its basis, the tree's peak by the cap's own mechanism
+      ## and the breach flags (presence bit 6 of the totals block,
+      ## `MemoryCapMinor`). Sent only towards a daemon at that minor.
 
   LeaseFinishedAckMessage* = object
     sessionId*: SessionId
     leaseId*: LeaseId
+    expectedKnown*: bool
+      ## Whether the optional trailing field is on the wire. The daemon
+      ## writes it only when the finish asked (``wantExpectedDuration``),
+      ## so an ack to a client that did not ask is byte-identical to one
+      ## from before the field existed.
+    expectedUncontendedMillis*: uint64
+      ## The learned expected uncontended duration of the lease's command
+      ## at its granted width, as the daemon held it BEFORE this finish was
+      ## folded in; 0 when none is known.
 
   DaemonStatusMessage* = object
     activeSessions*: uint32
@@ -389,6 +637,107 @@ type
       ## exits when the requester disconnects if this is 0.
     detail*: string
 
+  CacheDeadlineChange* = enum
+    ## What an ``UpdateSessionGroup`` does to the group's cache deadline. A
+    ## separate "clear" rather than a zero sentinel: a session whose cache
+    ## has gone cold has NO deadline, which sorts after every deadline, and
+    ## that is a different statement from "the deadline is the epoch".
+    cacheDeadlineKeep = 0
+    cacheDeadlineSet = 1
+    cacheDeadlineClear = 2
+
+  UpdateSessionGroupMessage* = object
+    ## `rqUpdateSessionGroup`. ``group`` names a group of the CALLER's owner
+    ## uid; the uid is read from peer credentials and is not in the message.
+    group*: string
+    priorityPresent*: bool
+    priority*: SessionPriority
+    cacheDeadlineChange*: CacheDeadlineChange
+    cacheDeadlineUnixMillis*: uint64
+      ## Meaningful only with ``cacheDeadlineSet``.
+
+  LeaseGrowRequestMessage* = object
+    ## `rqLeaseGrowRequest`. ``cpuWantedMilli`` is clamped to the lease's
+    ## range by the daemon.
+    sessionId*: SessionId
+    leaseId*: LeaseId
+    cpuWantedMilli*: uint32
+
+  LeaseResizedMessage* = object
+    ## `rqLeaseResized`: the width the client's jobserver holds now. The
+    ## daemon charges the larger of this and the target, and clamps this to
+    ## what it charged before (a client cannot raise its own charge).
+    sessionId*: SessionId
+    leaseId*: LeaseId
+    cpuCurrentMilli*: uint32
+
+  LeaseResizeMessage* = object
+    ## `rqLeaseResize`: the width the lease should follow now. Widening is
+    ## to be reached at once (issue the tokens); narrowing only as tokens
+    ## come back -- never by taking one from a running process.
+    sessionId*: SessionId
+    leaseId*: LeaseId
+    cpuTargetMilli*: uint32
+    cpuChargedMilli*: uint32
+      ## What the ledger charges for the lease after this exchange:
+      ## max(target, current). For inspection and tests.
+
+  PressureWaitKind* = enum
+    ## What a reported wait was spent on. The ordinals are the wire values.
+    pwkQueue = "queue"
+      ## Ready, waiting in RunQuota's queue for a lease.
+    pwkSlowdown = "slowdown"
+      ## Running, for longer than its expected uncontended duration.
+    pwkClassQueue = "class-queue"
+      ## A pool's job waiting for a slot of a reserved class.
+
+  PressureWait* = object
+    startedAtUnixMillis*: uint64
+    lengthMillis*: uint64
+    kind*: PressureWaitKind
+
+  PressureReportMessage* = object
+    ## `rqPressureReport`: what one invocation accumulated since its
+    ## previous report. ``wallMicros`` is the wall time the report covers;
+    ## ``someMicros`` / ``fullMicros`` the held-up time in it. The daemon
+    ## clamps every figure (see the daemon's pressure intake).
+    sessionId*: SessionId
+    queueOnly*: bool
+      ## The client knew no expected uncontended duration for some command
+      ## the report covers, so its held-up time is the queue part only.
+    wallMicros*: uint64
+    someMicros*: uint64
+    fullMicros*: uint64
+    waits*: seq[PressureWait]
+      ## At most ``MaxPressureWaitsPerReport``.
+
+  PressureScope* = enum
+    ## The ordinals are the wire values.
+    psAll = "all"
+    psHost = "host"
+    psGroups = "groups"
+    psClass = "class"
+
+  QueryPressureMessage* = object
+    scope*: PressureScope
+    groupName*: string
+      ## With ``psAll`` or ``psGroups``: only the groups of this name (any
+      ## owner); empty for every group.
+
+  PressureAnswerMessage* = object
+    json*: string
+
+  SessionGroupUpdatedMessage* = object
+    ## The answer to `rqUpdateSessionGroup`: the attributes now in force. A
+    ## refusal is an ``rqError`` instead, and changes nothing.
+    group*: string
+    ownerUid*: uint64
+    priority*: SessionPriority
+    cacheDeadlinePresent*: bool
+    cacheDeadlineUnixMillis*: uint64
+    sessions*: uint32
+      ## Open sessions that name the group.
+
   HostConfigReloadedMessage* = object
     ## The budget in force after a `ReloadHostConfig`. A file that does not
     ## parse is answered with an `rqError` instead, and changes nothing.
@@ -400,6 +749,10 @@ type
     memoryBytes*: uint64      ## the local machine's memory budget
     cpuMilli*: uint32         ## the local machine's CPU budget
     pools*: seq[NamedPoolCapWire]
+      ## The pools in force for the owner that asked for the reload: the
+      ## HOST-WIDE ones (those the file or a flag sizes) and the ones that
+      ## owner's own open sessions declared. Another owner's declared pools
+      ## are not listed; the `topology` subject lists them, per owner.
     pinnedByFlags*: seq[string]
       ## Host-file keys a `runquotad` flag overrides for this launch, as
       ## `machine.memory_bytes` / `machine.cpu_milli` / `pools.NAME`, or
@@ -826,6 +1179,12 @@ proc crashed*(signal: uint32): LeaseFinish =
 proc oomKilled*(kill: KillEvidence): LeaseFinish =
   LeaseFinish(kind: lfOomKilled, kill: kill)
 
+proc capExceeded*(kill: KillEvidence): LeaseFinish =
+  ## The tree was killed by its own memory cap. Kill evidence as for an
+  ## OOM kill: the kernel's signal, or the non-zero status a parent that
+  ## reported its child's kill returned.
+  LeaseFinish(kind: lfCapExceeded, kill: kill)
+
 proc timedOut*(kill: KillEvidence): LeaseFinish =
   LeaseFinish(kind: lfTimedOut, kill: kill)
 
@@ -874,7 +1233,7 @@ proc wireExitCode*(finish: LeaseFinish): uint32 =
   of lfSucceeded: 0'u32
   of lfFailed: finish.exitCode
   of lfCrashed: 0'u32
-  of lfOomKilled, lfTimedOut:
+  of lfOomKilled, lfTimedOut, lfCapExceeded:
     if finish.kill.bySignal: 0'u32 else: finish.kill.exitCode
   of lfCancelled, lfLaunchFailed: 0'u32
 
@@ -883,7 +1242,7 @@ proc wireSignal*(finish: LeaseFinish): uint32 =
   ## only, like ``wireExitCode``.
   case finish.kind
   of lfCrashed: finish.crashSignal
-  of lfOomKilled, lfTimedOut:
+  of lfOomKilled, lfTimedOut, lfCapExceeded:
     if finish.kill.bySignal: finish.kill.signal else: 0'u32
   else: 0'u32
 
@@ -907,9 +1266,102 @@ proc exitStatus*(finish: LeaseFinish): uint32 =
   of lfSucceeded: 0'u32
   of lfFailed: finish.exitCode
   of lfCrashed: SignalledExitStatusBase + finish.crashSignal
-  of lfOomKilled, lfTimedOut:
+  of lfOomKilled, lfTimedOut, lfCapExceeded:
     if finish.kill.bySignal:
       SignalledExitStatusBase + finish.kill.signal
     else:
       finish.kill.exitCode
   of lfCancelled, lfLaunchFailed: 0'u32
+
+type
+  SizingWhat* = enum
+    ## What a `QuerySizing` asks for.
+    swProfile = 0
+      ## `runquota profile`: per project, entry point and host profile.
+    swSizing = 1
+      ## `runquota sizing`: the replay at each asked N.
+    swExport = 2
+      ## `runquota observations export --format sizing`: one page of the
+      ## NDJSON records.
+
+  SizingRedaction* = enum
+    ## The export's redaction policy. The first is the default, and it is
+    ## the safe member of the set: an export nobody chose a policy for is the
+    ## one that crosses a trust boundary by accident.
+    srDefault = 0
+    srStrict = 1
+    srNone = 2
+
+  QuerySizingMessage* = object
+    what*: SizingWhat
+    project*: string
+      ## Empty: every project (`profile`), required for `sizing`/`export`.
+    entryPoint*: string
+      ## Empty: every entry point.
+    cpus*: seq[uint32]
+      ## The N to replay at (`sizing`), at most `MaxSizingCpuCounts`.
+    quantilePpm*: uint32
+      ## The quantile in parts per million; 0 asks for the default 0.99.
+    sinceMillis*: uint64
+      ## How far back runs are taken from; 0 asks for the default 30 days.
+    allProfiles*: bool
+      ## Every host profile, listed, instead of the current one only.
+    allUsers*: bool
+      ## Every owner's rows instead of the caller's.
+    redaction*: SizingRedaction
+    offset*: uint32
+      ## Export only: the first record of the page.
+
+  SizingAnswerMessage* = object
+    json*: string
+
+const
+  MaxSizingCpuCounts* = 16
+    ## The most N one `QuerySizing` asks for. The replay costs the daemon
+    ## work per N on its request path, so the list is short.
+  MaxSizingDeclarationBytes* = 128
+    ## The longest project or entry point a session may declare.
+
+type
+  ExpectGrowthAction* = enum
+    ## What a `runquota expect-growth` request does to the command's
+    ## declaration.
+    egQuery = 0
+      ## Change nothing; answer with the figures.
+    egSet = 1
+      ## Set the declared cap to `sizeBytes`.
+    egReset = 2
+      ## Remove the declaration.
+
+  ExpectGrowthMessage* = object
+    ## `rqExpectGrowth` (`MemoryCapMinor`).
+    commandStatsId*: string
+    action*: ExpectGrowthAction
+    sizeBytes*: uint64
+      ## The declared cap for `egSet`; 0 otherwise.
+
+  GrowthExpectationMessage* = object
+    ## `rqGrowthExpectation`: the command's cap figures after the request
+    ## was applied. Every figure is 0 when the daemon knows nothing of the
+    ## command.
+    found*: bool
+      ## Whether the daemon holds any figure for the command (a learned row
+      ## or a declaration).
+    maxObservedPeakBytes*: uint64
+      ## The largest tree peak of a successful finish measured by the cap's
+      ## own mechanism (the figure the learned cap multiplies).
+    declaredCapBytes*: uint64
+    declaredByUid*: uint64
+    declaredUnixMillis*: uint64
+      ## The declaration in force, who made it and when; all 0 when none.
+    lastBreachCapBytes*: uint64
+    lastBreachPeakBytes*: uint64
+    lastBreachUnixMillis*: uint64
+      ## The last time a run passed its cap: the cap, the peak and the time;
+      ## all 0 when none is recorded.
+    conservativeMemoryBytes*: uint64
+      ## The admission figure (what a lease of the command reserves when its
+      ## client supplies no estimate).
+    factorMilli*: uint32
+      ## The factor in force, in thousandths.
+

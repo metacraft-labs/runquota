@@ -1,7 +1,6 @@
 # Releasing runquota
 
-The [tool release specification](https://github.com/metacraft-labs/metacraft-specs/blob/latest/infrastructure/gosti-io-mon-runquota-releases.md)
-sets the release scope. `.github/release.json` defines the exact asset matrix;
+`.github/release.json` defines the exact asset matrix;
 `.github/workflows/release.yml` calls an immutable shared workflow revision.
 Update both `uses` and `tooling-ref` together when changing shared tooling.
 

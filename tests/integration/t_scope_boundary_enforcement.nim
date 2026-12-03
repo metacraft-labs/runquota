@@ -16,7 +16,9 @@
 ##
 ## No mocks. The daemon is the built binary, the lease is taken by the
 ## built CLI, and `owner_uid` is read back out of the SQLite file the
-## daemon wrote.
+## daemon wrote. The daemon's CPU pressure input is pinned to a zero-pressure
+## file through its supported `--cpu-pressure-file` override, so the result
+## does not depend on the shared host's load.
 ##
 ## WHAT IS NOT COVERED HERE, stated rather than implied: the spoofed-owner
 ## refusal below is driven from THIS uid declaring a uid it does not own,
@@ -24,6 +26,7 @@
 ## SECOND real user connect and be attributed correctly; see the milestone
 ## report for that clause's status.
 
+import ../support/reasoned_skip
 import private_broker_owner
 import std/[options, os, osproc, streams, strutils, unittest]
 
@@ -39,6 +42,7 @@ import runquota_ipc
 import runquota_observation_store
 import runquota_protocol
 import daemon_binary
+import pinned_cpu_pressure
 import scratch_root
 import daemon_endpoint
 import owner_uid
@@ -166,7 +170,9 @@ when defined(posix):
     ## refuse.
     let process = startProcess(
       daemonPath(),
-      args = ["--socket", socketPath],
+      # The pin goes to a per-process temp directory, not beside the
+      # socket: the endpoint directory is what this daemon must refuse.
+      args = @["--socket", socketPath] & pinnedCpuPressureArgs(),
       options = {poStdErrToStdOut}
     )
     var exited = false
@@ -208,8 +214,12 @@ proc startDaemon(socketPath, observationDb, identityFile: string):
     DaemonHandle =
   let process = startProcess(
     daemonPath(),
-    args = ["--socket", socketPath, "--observation-db", observationDb,
-            "--host-identity-file", identityFile],
+    args = @["--socket", socketPath, "--observation-db", observationDb,
+            # Capture is off by default (it costs more than the
+            # measurement budget allows); this test reads what it records.
+            "--measurement", "capture=on",
+            "--host-identity-file", identityFile] &
+      pinnedCpuPressureArgs(identityFile.parentDir),
     options = {poStdErrToStdOut}
   )
   waitForSocket(socketPath)
@@ -349,7 +359,7 @@ else:
         "a real daemon REFUSES an endpoint directory owned by another uid",
         "a real daemon accepts a directory it created itself, at 0750"]:
       test name:
-        skip()
+        skipBecause("the rendezvous directory, its group and its modes do not exist on Windows, where the endpoint is a named pipe")
 
 suite "scope_boundary_enforcement_owner_uid":
   test "a client declaring somebody else's uid is REFUSED, and one declaring its own is not":
@@ -437,6 +447,9 @@ suite "scope_boundary_enforcement_owner_uid":
     finally:
       daemon.stop()
       delEnv("RUNQUOTA_SOCKET")
+      # `store` above opened `dbPath` IN THIS PROCESS, on a pooled
+      # connection `daemon.stop()` does not touch.
+      closePooledConnections(dbPath)
 
   test "owner_uid is NULL rather than 0 when it was never established":
     # 0 is root. A row that could not learn its owner must say so, because
@@ -465,3 +478,4 @@ suite "scope_boundary_enforcement_owner_uid":
       "select count(*) from executions where owner_uid is null;")
     check raw.ok
     check raw.output.strip() == "1"
+    closePooledConnections(dbPath)

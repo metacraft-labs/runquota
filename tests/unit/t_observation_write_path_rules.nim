@@ -55,15 +55,24 @@ suite "observation_write_path_rules":
     # An empty argument is the default host, not the current directory.
     check observationDbBeside("") == defaultObservationDbFile()
 
-  test "capture is enabled with no flag at all, and --no-write-stats disables it":
-    var config = defaultDaemonConfig()
-    config.hostIdentityFilePath = "/scratch/state/host-id"
+  test "capture is off by default, capture=on turns it on, --no-write-stats wins":
+    var defaults = defaultDaemonConfig()
+    defaults.hostIdentityFilePath = "/scratch/state/host-id"
 
-    # (1) NOTHING SET: the host default. This is the gate clause "asserts
-    # capture is on without any flag" at the configuration boundary; the
-    # integration file asserts it against rows a real daemon wrote.
+    # (0) NOTHING SET: no store. Capture is off by default because it costs
+    # more than the measurement budget allows; naming a path does not
+    # change that, because the measurement has one switch.
+    check not defaults.captureOn
+    check defaults.writeStatsDisabled == false
+    check effectiveObservationDbPath(defaults) == ""
+    var namedOnly = defaults
+    namedOnly.observationDbPath = "/tmp/named.sqlite3"
+    check effectiveObservationDbPath(namedOnly) == ""
+
+    # (1) CAPTURE ON, NO PATH: the host default, beside the identity file.
+    var config = defaults
+    check config.applyDaemonMeasurementSwitches(["capture=on"]) == ""
     check config.observationDbPath.len == 0
-    check config.writeStatsDisabled == false
     check effectiveObservationDbPath(config) ==
       unixToNativePath("/scratch/state/observations.sqlite3")
 
@@ -72,9 +81,8 @@ suite "observation_write_path_rules":
     explicitConfig.observationDbPath = "/tmp/named.sqlite3"
     check effectiveObservationDbPath(explicitConfig) == "/tmp/named.sqlite3"
 
-    # (3) THE OFF SWITCH, and it is not "leave the path empty": an empty
-    # path is now the default-on case, so the two states have to be
-    # distinguishable in the config itself.
+    # (3) THE OPERATOR'S OFF SWITCH, kept apart from "off by default" in the
+    # config so the startup report can tell them apart.
     var disabledConfig = config
     disabledConfig.writeStatsDisabled = true
     check effectiveObservationDbPath(disabledConfig) == ""
@@ -236,12 +244,14 @@ suite "observation_write_path_rules":
     check compiles(KillEvidence(bySignal: false, exitCode: 137'u32))
     check compiles(oomKilled(killedBySignal(9'u32)))
     check compiles(timedOut(killedWithExitCode(124'u32)))
+    check compiles(capExceeded(killedBySignal(9'u32)))
 
     # A KILL CANNOT BE NAMED WITHOUT THE THING THAT EVIDENCES IT. There is
     # no arity of these constructors that omits the evidence, and no other
     # way to reach the kinds that carry it.
     check not compiles(oomKilled())
     check not compiles(timedOut())
+    check not compiles(capExceeded())
     check not compiles(crashed())
 
     # A SUCCESS CANNOT CARRY A KILL'S EVIDENCE, because `lfSucceeded` has
@@ -391,8 +401,16 @@ suite "observation_write_path_rules":
         of lfTimedOut: timedOut(killedBySignal(9'u32))
         of lfCancelled: cancelled()
         of lfLaunchFailed: launchFailed()
+        of lfCapExceeded: capExceeded(killedBySignal(9'u32))
       reached.incl(observationTermination(finish))
-    check reached == {tExited, tSignalled, tTimeout, tOomKilled, tRefused}
+    check reached == {tExited, tSignalled, tTimeout, tOomKilled, tRefused,
+      tCapExceeded}
+    # A CAP KILL IS NOT AN OOM KILL ON THE SPINE: `oom_killed` keeps meaning
+    # killed for memory by something other than the tree's own cap.
+    check observationTermination(capExceeded(killedBySignal(9'u32))) ==
+      tCapExceeded
+    check observationTermination(oomKilled(killedBySignal(9'u32))) ==
+      tOomKilled
 
     # AND EACH WORD IS THE ONE THE KIND MEANS, not merely some word. The
     # set above is satisfied by any bijection; these are the mapping.
@@ -482,7 +500,9 @@ suite "observation_write_path_rules":
         of lfTimedOut: timedOut(killedBySignal(15'u32))
         of lfCancelled: cancelled()
         of lfLaunchFailed: launchFailed()
-      if observationTermination(finish) in {tSignalled, tOomKilled, tTimeout}:
+        of lfCapExceeded: capExceeded(killedWithExitCode(137'u32))
+      if observationTermination(finish) in {tSignalled, tOomKilled, tTimeout,
+          tCapExceeded}:
         check finish.exitStatus != 0'u32
 
   test "the spine's column and the wire's fields are not the same number":

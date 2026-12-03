@@ -26,6 +26,11 @@ type
     tTimeout = "timeout"
     tOomKilled = "oom_killed"
     tRefused = "refused"
+    tCapExceeded = "cap_exceeded"
+      ## Killed by the memory cap its own grant carried (schema version 9).
+      ## A row with it is NEVER a measurement of the command's need: the
+      ## tree was stopped on its way past a ceiling, so its peak is a floor
+      ## of what it would have used.
 
   DiskClass* = enum
     dcNvme = "nvme"
@@ -112,6 +117,10 @@ type
     gitBranch*: Option[string]
     captureCompleteness*: CaptureCompleteness
     droppedObservations*: int64
+    project*: Option[string]
+    entryPoint*: Option[string]
+      ## Sizing declarations of the session (schema 8). ``none``: not
+      ## declared.
 
   ExecutionRow* = object
     executionId*: string
@@ -143,6 +152,31 @@ type
       ## NEVER from anything the client declares. ``none`` means the
       ## transport could not report them; it does not mean root. A value
       ## must have a ``users`` row: the schema refuses the insert otherwise.
+    cpuProfileIntervalMillis*: int64
+      ## The execution's CPU profile (``execution_cpu_profiles``): the
+      ## sample interval, 0 when the execution has no profile.
+    cpuProfileSamples*: seq[uint16]
+      ## Milli-CPUs per interval, at most 256.
+    requestedAtUnixMillis*: Option[int64]
+      ## When the daemon received the lease request (schema 8).
+    cpuGrantedMilli*: Option[int64]
+      ## The lease's CPU width at its finish (schema 8).
+    afterExecutionIds*: Option[seq[string]]
+      ## Execution ids of the same run this one declared it waited on
+      ## (schema 8). ``none``: not declared; ``some(@[])``: declared empty.
+    memoryProfileIntervalMillis*: int64
+      ## The execution's memory profile (``execution_memory_profiles``): the
+      ## interval, 0 when it has none.
+    memoryProfileSamples*: seq[uint16]
+      ## MiB per interval, at most 256.
+
+  CpuProfileRow* = object
+    ## One row of ``execution_cpu_profiles``, as read back.
+    hostId*: string
+    executionId*: string
+    intervalMillis*: int64
+    samples*: seq[uint16]
+    source*: string
 
   AmbientSampleRow* = object
     hostId*: string

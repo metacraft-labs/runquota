@@ -1,3 +1,4 @@
+import ../../../tests/support/reasoned_skip
 import std/[os, osproc, strutils, tempfiles, unittest]
 
 import runquota_process
@@ -117,4 +118,4 @@ suite "Windows shell command launch":
         check not fileExists(stagedFiles[0])
   else:
     test "shell staging is Windows-only":
-      skip()
+      skipBecause("shell-script staging exists only on Windows")

@@ -4,7 +4,10 @@
 ## The build is real: a Nim source file compiled by the real compiler into
 ## a real binary, which is then executed and its output checked. The
 ## admission path is real: the compile runs under a real `runquotad` and a
-## real lease taken by the real `runquota acquire` CLI. Nothing is mocked.
+## real lease taken by the real `runquota acquire` CLI. Nothing is mocked;
+## the CPU pressure input is pinned to a zero-pressure file through the
+## daemon's supported `--cpu-pressure-file` override, so the result does not
+## depend on the shared host's load.
 ##
 ## The corrupt arm alone would prove very little — a store nothing ever
 ## writes to cannot fail a build no matter how broken it is. So the healthy
@@ -23,6 +26,7 @@ from runquota_core/child_process import readToEnd
 from runquota_ipc import endpointDirectoryPermissions
 import runquota_observation_store
 import daemon_binary
+import pinned_cpu_pressure
 import scratch_root
 
 proc scratchDir(name: string): string =
@@ -77,8 +81,12 @@ proc startDaemon(socketPath, observationDb, identityFile: string):
   # the developer's own daemon uses.
   let process = startProcess(
     daemonPath(),
-    args = ["--socket", socketPath, "--observation-db", observationDb,
-            "--host-identity-file", identityFile],
+    args = @["--socket", socketPath, "--observation-db", observationDb,
+            # Capture is off by default (it costs more than the
+            # measurement budget allows); this test reads what it records.
+            "--measurement", "capture=on",
+            "--host-identity-file", identityFile] &
+      pinnedCpuPressureArgs(identityFile.parentDir),
     options = {poStdErrToStdOut}
   )
   waitForSocket(socketPath)
@@ -187,6 +195,7 @@ suite "observation_store_degraded_capture_build":
       profileId = profiles[0].profileId
     finally:
       daemon.stop()
+      closePooledConnections(dbPath)
 
     # Re-running with unchanged hardware must not accumulate. This is the
     # gate's "re-running" clause against a real daemon rather than against
@@ -213,6 +222,7 @@ suite "observation_store_degraded_capture_build":
       check restarted.startupLines[2].contains(profileId)
     finally:
       restarted.stop()
+      closePooledConnections(dbPath)
 
   test "a build over a corrupt store still succeeds, and capture is off":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
@@ -267,3 +277,4 @@ suite "observation_store_degraded_capture_build":
       check daemon.process.running
     finally:
       daemon.stop()
+      closePooledConnections(dbPath)

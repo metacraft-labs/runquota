@@ -12,17 +12,30 @@ import runquota_daemon/types as daemonTypes
 # every leg rather than only on the one that uses it.
 import runquota_daemon/windows_service
 import runquota_daemon/host_config
+import runquota_daemon/benchmark_policy
 import runquota_daemon/host_memory
 import runquota_daemon/reload_report
 import runquota_daemon/child_identity
 import runquota_daemon/parent_watch
 import runquota_daemon/socket_activation
+import runquota_daemon/class_claims
+import runquota_daemon/class_sockets
+import runquota_daemon/prediction
+import runquota_daemon/host_link
+import runquota_daemon/memory_caps
+import runquota_daemon/memory_fit
+import runquota_admission
 import runquota_codec
 import runquota_core
 import runquota_core/process_owned
+import runquota_core/sqlite_inproc
 import runquota_core/image_digest
+import runquota_core/measurement
 import runquota_host
 import runquota_host_macos
+when defined(linux):
+  # The memory-heavy grant's sample on Linux (`sampleLinuxAvailableMemory`).
+  import runquota_host_linux
 when defined(windows):
   # Windows: pull in the Windows host backend so configuredPressureSample()
   # below can route to GlobalMemoryStatusEx instead of the macOS stub (which
@@ -33,6 +46,8 @@ when defined(windows):
   # shutdown-handler triple below.
   import std/winlean
 import runquota_ipc
+when defined(linux):
+  import runquota_ipc/vsock
 import runquota_observation_store
 import runquota_persistence
 import runquota_protocol
@@ -50,13 +65,21 @@ export reload_report
 export parent_watch
 # And systemd's `LISTEN_*` hand-over through this one.
 export socket_activation
+# The class-socket rule, for tests and for the platform legs that reuse it.
+export class_claims
 
 const libraryName* = "runquota_daemon"
 
 proc libraryInfo*(): daemonTypes.LibraryInfo =
   daemonTypes.LibraryInfo(name: libraryName)
 
-proc defaultDaemonConfig*(endpoint = defaultEndpoint()): DaemonConfig =
+const DefaultAdmissionHorizonMillis* = 10_000'i64
+  ## `admission.horizon`: how far ahead a reclaimed grant's CPU must be
+  ## predicted free.
+
+proc defaultDaemonConfig*(endpoint = defaultEndpoint();
+                          procRoot = memoryProcRootFromEnvironment()):
+    DaemonConfig =
   ## The built-in budget is proportional to the host: one core per logical
   ## processor, and `DefaultMemoryBudgetPercent` (75%) of physical memory --
   ## the flat 16 GiB it replaced (`FallbackMemoryBudgetBytes`) survives only
@@ -65,7 +88,9 @@ proc defaultDaemonConfig*(endpoint = defaultEndpoint()): DaemonConfig =
   ## small for a workstation and too large for a laptop, and a host file
   ## remains the way to say anything else.
   let cpu = milliCpu(max(1, countProcessors()) * 1000)
-  let memory = bytes(defaultMemoryBudgetBytes(hostPhysicalMemoryBytes()))
+  # THE ONE ROOT, chosen here and kept in the config: the budget below and
+  # every sample the daemon takes read it (`initDaemon`).
+  let memory = bytes(defaultMemoryBudgetBytes(hostPhysicalMemoryBytes(procRoot)))
   # THE DAEMON'S OWN EXECUTABLE, read once here so every denial can name it
   # (`refusedByText`). A DIAGNOSTIC MUST NEVER BE THE THING THAT FAILS: a
   # platform that will not answer leaves the path empty and the denial names
@@ -96,17 +121,158 @@ proc defaultDaemonConfig*(endpoint = defaultEndpoint()): DaemonConfig =
     pressureFile: "",
     pressureRequired: false,
     memoryPressureHeavyBytes: bytes(512'u64 * 1024'u64 * 1024'u64),
+    procRoot: procRoot,
+    memoryFloorBytes: DefaultMemoryFloorBytes,
+    memoryWarningPct: DefaultMemoryWarningPct,
+    memoryCriticalPct: DefaultMemoryCriticalPct,
     estimateDbPath: "",
     estimateQueueCapacity: 128,
     observationDbPath: "",
+    captureOn: measureCapture in defaultMeasurements(),
     writeStatsDisabled: false,
     observationQueueCapacity: 1024,
     hostIdentityFilePath: "",
     ambientSampleIntervalMillis: defaultAmbientCadenceMillis,
+    metricsTextfilePath: "",
+    metricsIntervalMillis: DefaultMetricsIntervalMillis,
+    pressureLongWaitMillis: DefaultLongWaitMillis,
+    profileUncontendedPct: DefaultUncontendedOtherCpuPct,
     retentionPolicy: defaultRetentionPolicy(),
     retentionSweepIntervalMillis: defaultRetentionSweepIntervalMillis,
-    retentionMaxDeferredSweeps: defaultMaxDeferredSweeps
+    retentionMaxDeferredSweeps: defaultMaxDeferredSweeps,
+    benchmarkMaxQueueWaitMillis: DefaultBenchmarkMaxQueueWaitMillis,
+    benchmarkMaxHoldMillis: DefaultBenchmarkMaxHoldMillis,
+    admissionMaxWaitMillis: DefaultMaxWaitMillis,
+    admissionOrder: @DefaultAdmissionOrder,
+    shareBetweenUsers: sbuDrf,
+    predictiveAdmission: false,
+    admissionHorizonMillis: DefaultAdmissionHorizonMillis,
+    pressureHighPct: DefaultPressureHighPct,
+    pressureMaxHoldMillis: DefaultPressureMaxHoldMillis,
+    pressureHoldGrantsLimit: 0'u32,
+    pressureLowPct: DefaultPressureLowPct,
+    cpuPressureFile: DefaultCpuPressureFile,
+    ioPressureHighPct: DefaultIoPressureHighPct,
+    ioPressureLowPct: DefaultIoPressureLowPct,
+    ioHeavyRateBytes: DefaultIoHeavyRateBytes,
+    ioPressureFile: DefaultIoPressureFile,
+    ioPressureOn: measureIoPressure in defaultMeasurements(),
+    hostBusyFile: ""
   )
+
+proc admissionOrderOf(host: HostConfig): seq[AdmissionKey] =
+  ## The file's `admission.order`, or the default. The reader has already
+  ## refused an empty, unknown or repeated key, so a refusal here would mean
+  ## the two key lists drifted apart; it is reported, never ignored.
+  if host.admissionOrder.isNone:
+    return @DefaultAdmissionOrder
+  var error = ""
+  if not parseAdmissionOrder(host.admissionOrder.get, result, error):
+    raise newException(HostConfigError, host.sourcePath & ": " & error)
+
+proc shareBetweenUsersOf(host: HostConfig): ShareBetweenUsers =
+  result = sbuDrf
+  if host.shareBetweenUsers.isSome and
+      not parseShareBetweenUsers(host.shareBetweenUsers.get, result):
+    raise newException(HostConfigError, host.sourcePath &
+      ": unknown share-between-users `" & host.shareBetweenUsers.get & "`")
+
+
+proc daemonMeasurements*(config: DaemonConfig): MeasurementSet =
+  ## The daemon-side measurements this configuration takes, derived from the
+  ## fields that actually govern them rather than kept beside them, so the
+  ## reported state cannot drift from the behaviour.
+  if config.captureOn and not config.writeStatsDisabled:
+    result.incl(measureCapture)
+  if config.ambientSampleIntervalMillis > 0:
+    result.incl(measureAmbientSampling)
+  if config.metricsTextfilePath.len > 0:
+    result.incl(measureMetricsExport)
+  if config.ioPressureOn:
+    result.incl(measureIoPressure)
+
+proc applyDaemonMeasurementSwitches*(config: var DaemonConfig;
+                                     switches: openArray[string]): string =
+  ## Apply every `runquotad --measurement` value, in order, onto `config`.
+  ## Returns "" on success or why the switches were refused; on refusal
+  ## `config` is unchanged.
+  ##
+  ## THE OLDER SPELLINGS STAY, AND OFF IS NEVER A MATTER OF ORDER.
+  ## `--no-write-stats` and `--ambient-sample-interval-millis 0` already turn
+  ## two of these off. A switch that turns one off agrees with them; a switch
+  ## that explicitly turns one ON while the older flag turned it off is a
+  ## contradiction, and is refused rather than resolved by whichever came
+  ## last on the command line.
+  ##
+  ## Client-side measurements are accepted and ignored here, so one value can
+  ## be handed to the daemon and to the client alike. Measurements that are
+  ## not implemented yet are accepted and do nothing.
+  if switches.len == 0:
+    return ""
+  var measurements = daemonMeasurements(config)
+  var namedOn, namedOff: MeasurementSet
+  for text in switches:
+    let problem = applyMeasurementSwitches(text, measurements, namedOn,
+      namedOff)
+    if problem.len > 0:
+      return problem
+  if measureCapture in namedOn and config.writeStatsDisabled:
+    return "--measurement capture=on contradicts --no-write-stats"
+  if measureAmbientSampling in namedOn and
+      config.ambientSampleIntervalMillis <= 0:
+    return "--measurement ambient-sampling=on contradicts " &
+      "--ambient-sample-interval-millis " &
+      $config.ambientSampleIntervalMillis
+  # `metrics-export` has no older OFF flag but needs a destination: with no
+  # `--metrics-textfile` there is nowhere to write, and an `=on` that did
+  # nothing would read as an export that is running.
+  if measureMetricsExport in namedOn and config.metricsTextfilePath.len == 0:
+    return "--measurement metrics-export=on needs --metrics-textfile PATH"
+  config.captureOn = measureCapture in measurements
+  config.ioPressureOn = measureIoPressure in measurements
+  if measureAmbientSampling notin measurements:
+    config.ambientSampleIntervalMillis = 0
+  if measureMetricsExport notin measurements:
+    config.metricsTextfilePath = ""
+  ""
+
+proc applyPredictiveKeys(config: var DaemonConfig; host: HostConfig) =
+  ## `admission.predictive`, `horizon`, `pressure-high` and `pressure-low`:
+  ## the file's value or the default, recomputed whole on every reload so
+  ## an unset key goes back to its default. No flag names them.
+  config.predictiveAdmission = host.admissionPredictive.get(false)
+  # Recomputed with the other file-only keys, so an unset key goes back to
+  # "none" on reload.
+  config.writeBytesPerSec = int64(host.writeBytesPerSec.get(0'u64))
+  config.admissionHorizonMillis =
+    host.admissionHorizonMillis.get(DefaultAdmissionHorizonMillis)
+  config.pressureHighPct = host.pressureHighPct.get(DefaultPressureHighPct)
+  config.pressureFloorMilli = host.pressureFloorMilli.get(0'u32)
+  config.pressureMaxHoldMillis =
+    host.pressureMaxHoldMillis.get(DefaultPressureMaxHoldMillis)
+  config.pressureHoldGrantsLimit = host.pressureHoldGrantsLimit.get(0'u32)
+  config.pressureLowPct = host.pressureLowPct.get(DefaultPressureLowPct)
+  config.ioPressureHighPct =
+    host.ioPressureHighPct.get(DefaultIoPressureHighPct)
+  config.ioPressureLowPct = host.ioPressureLowPct.get(DefaultIoPressureLowPct)
+  config.ioHeavyRateBytes = host.ioHeavyRateBytes.get(DefaultIoHeavyRateBytes)
+  # `[memory]`, the memory-heavy grant rule's floor and levels: file-only
+  # keys like the ones above, recomputed on every reload.
+  config.memoryFloorBytes = host.memoryFloorBytes.get(DefaultMemoryFloorBytes)
+  config.memoryWarningPct = host.memoryWarningPct.get(DefaultMemoryWarningPct)
+  config.memoryCriticalPct =
+    host.memoryCriticalPct.get(DefaultMemoryCriticalPct)
+
+proc applyBenchmarkPolicy(config: var DaemonConfig; host: HostConfig) =
+  ## `[benchmark]` of the host file, or the built-in bounds. Used by start
+  ## and by every reload (`resolveBudget`), so an absent key returns to its
+  ## default.
+  config.benchmarkAllowedUsers = host.benchmarkAllowedUsers
+  config.benchmarkAllowedGroups = host.benchmarkAllowedGroups
+  config.benchmarkMaxQueueWaitMillis =
+    host.benchmarkMaxQueueWaitMillis.get(DefaultBenchmarkMaxQueueWaitMillis)
+  config.benchmarkMaxHoldMillis =
+    host.benchmarkMaxHoldMillis.get(DefaultBenchmarkMaxHoldMillis)
 
 proc applyHostConfig*(config: var DaemonConfig; host: HostConfig) =
   ## Overlay the host budget file (`runquota_daemon/host_config`) onto
@@ -118,12 +284,36 @@ proc applyHostConfig*(config: var DaemonConfig; host: HostConfig) =
     config.cpuSlots = milliCpu(host.cpuMilli.get)
   for name, units in host.pools:
     config.namedPoolCaps[name] = units
+  if host.admissionMaxWaitMillis.isSome:
+    config.admissionMaxWaitMillis = host.admissionMaxWaitMillis.get
+  config.admissionOrder = admissionOrderOf(host)
+  config.shareBetweenUsers = shareBetweenUsersOf(host)
+  config.applyPredictiveKeys(host)
+  config.applyBenchmarkPolicy(host)
 
 proc recomputePoolCaps*(config: var DaemonConfig) =
   ## The pool caps from the bottom up: what open sessions declared
   ## (`declaredPools`), then the host file's `[pools]` (`hostFilePools`), then
   ## the `--pool` flags. Run by `resolveBudget` (start, reload) and whenever a
   ## declaration is added or leaves with its session.
+  ##
+  ## `namedPoolCaps` holds the two HOST-WIDE layers only. A declared pool
+  ## stays in `declaredPools`, per owner, and `poolCapFor` reads the layers
+  ## for one owner: a name the file or a flag sizes is that one host-wide
+  ## figure for everybody, any other name is the owner's own declaration.
+  ##
+  ## WHY A DECLARATION IS ITS OWNER'S. The daemon serves the whole host, and
+  ## a pool name is a recipe's word, not a host resource: two users' builds
+  ## that both say `serial` or `compile` mean their own work. Kept host-wide,
+  ## any user who declared `compile = 1` throttled everyone's compiles, and a
+  ## declaration below another user's queued demand got that lease denied
+  ## (reprobuild-pm issue
+  ## `2026-11-12-declared-pools-are-one-host-global-namespace-that-any-session-can-shrink.md`).
+  ## The owner, not the session, is the scope because one build spreads its
+  ## pooled work over several sessions -- reprobuild's out-of-process helper
+  ## opens one per action -- and `serial = 1` must still serialise those. A
+  ## genuinely host-wide device (a GPU, the host's PTYs) is named in the host
+  ## file, which makes it one pool for every user.
   ##
   ## A DECLARATION IS THE BOTTOM LAYER, NOT A FLAG. It is the client's account
   ## of the shape of its own work -- reprobuild declares the pools its build
@@ -134,21 +324,92 @@ proc recomputePoolCaps*(config: var DaemonConfig) =
   ## `runquota config set pools.compile 4` used to do nothing to a daemon
   ## reprobuild had started with `--pool compile=8`.
   var pools = initTable[string, uint32]()
-  for name, units in config.declaredPools:
-    pools[name] = units
   for name, units in config.hostFilePools:
     pools[name] = units
   for name, units in config.budgetFlags.pools:
     pools[name] = units
   config.namedPoolCaps = pools
 
-proc poolCapSource*(config: DaemonConfig; name: string): string =
-  ## Which layer the cap in force for `name` comes from, in the spelling the
-  ## `topology` subject and `PoolsDeclared` use. Empty when no layer names it.
+proc isHostWidePool*(config: DaemonConfig; name: string): bool =
+  ## Does the host file or a `--pool` flag size `name`? Then it is one pool
+  ## for every owner on the host (`recomputePoolCaps`).
+  config.namedPoolCaps.hasKey(name)
+
+proc poolCapFor*(config: DaemonConfig; owner, name: string): uint32 =
+  ## The cap in force for `name` as `owner` sees it: the host-wide figure
+  ## when the file or a flag sizes it, otherwise the smallest capacity
+  ## `owner`'s own open sessions declared. Zero when neither names it.
+  if config.namedPoolCaps.hasKey(name):
+    return config.namedPoolCaps[name]
+  if config.declaredPools.hasKey(owner):
+    return config.declaredPools[owner].getOrDefault(name, 0'u32)
+  0'u32
+
+proc poolCapSource*(config: DaemonConfig; name: string; owner = ""): string =
+  ## Which layer the cap in force for `name`, as `owner` sees it, comes from,
+  ## in the spelling the `topology` subject and `PoolsDeclared` use. Empty
+  ## when no layer names it for that owner.
   if config.budgetFlags.pools.hasKey(name): "flag"
   elif config.hostFilePools.hasKey(name): "host-file"
-  elif config.declaredPools.hasKey(name): "declared"
+  elif config.declaredPools.hasKey(owner) and
+      config.declaredPools[owner].hasKey(name): "declared"
   else: ""
+
+proc reservationProblem*(reservations: OrderedTable[string, ClassReservation];
+                         cpuSlots: MilliCpu; memoryBytes: Bytes): string =
+  ## Why the reservations cannot be put in force under this budget, or "".
+  ## A reservation is capacity the class is promised, so the reservations
+  ## together must fit the budget itself: the oversubscription target does
+  ## not count, and no memory is ever oversubscribed.
+  var cpu = 0'u64
+  var memory = 0'u64
+  var parts: seq[string] = @[]
+  for name, reservation in reservations.pairs:
+    # SATURATING: the file's figures are any non-negative 64-bit integers,
+    # and a sum that wrapped would let reservations far above the budget
+    # look as if they fit.
+    cpu =
+      if reservation.cpuMilli > high(uint64) - cpu: high(uint64)
+      else: cpu + reservation.cpuMilli
+    memory =
+      if reservation.memoryBytes > high(uint64) - memory: high(uint64)
+      else: memory + reservation.memoryBytes
+    parts.add(name & " " & $reservation.cpuMilli & "m CPU, " &
+      humanBytes(reservation.memoryBytes))
+  if cpu > uint64(cpuSlots.value):
+    return "the class reservations hold " & $cpu & "m CPU in all (" &
+      parts.join("; ") & "), above the CPU budget of " &
+      $cpuSlots.value & "m; reserved CPU must be real capacity, so the " &
+      "reservations together must fit the budget (the oversubscription " &
+      "target does not count)"
+  if memory > memoryBytes.value:
+    return "the class reservations hold " & humanBytes(memory) &
+      " of memory in all (" & parts.join("; ") &
+      "), above the memory budget of " & humanBytes(memoryBytes.value) &
+      "; memory is never oversubscribed"
+  ""
+
+proc applyClassKeys(config: var DaemonConfig; host: HostConfig) =
+  ## `admission.oversubscription` and the `[reservation.<class>]` tables:
+  ## the file's or none, recomputed whole on every reload, so a table the
+  ## file dropped is no reservation any more. No flag names them.
+  config.oversubscriptionPermille = host.oversubscriptionPermille.get(0'u32)
+  config.reservations = host.reservations
+  # `[enforcement] memoryCapFactor`, the file's or the default, recomputed
+  # on every reload like the keys above: unsetting it takes the factor back
+  # to 2. The mode (`memoryCap`) is the launchers' to read, not the daemon's.
+  config.memoryCapFactorMilli =
+    host.memoryCapFactorMilli.get(DefaultMemoryCapFactorMilli)
+
+proc localMachinePinned*(config: DaemonConfig): bool =
+  ## Whether a `--machine local=...` flag pinned the local machine. Only
+  ## then are its figures the budget in force and the file's `[machine]`
+  ## keys without effect: a `--machine` that names other machines leaves the
+  ## local budget to `--cpu-milli`, `--memory-bytes`, the file and the
+  ## defaults. (`normalizeTopology` adds a `local` machine only when no
+  ## `--machine` was given, so with the flag set a `local` entry is the
+  ## flag's.)
+  config.budgetFlags.machines and config.machines.hasKey(DefaultMachineId)
 
 proc resolveBudget*(config: var DaemonConfig; host: HostConfig) =
   ## The budget from the bottom up: the built-in defaults, then `host`, then
@@ -162,6 +423,14 @@ proc resolveBudget*(config: var DaemonConfig; host: HostConfig) =
   ## then the `--pool` flags (`recomputePoolCaps`). A pool none of the three
   ## names any more is gone (its cap is 0, so new demands for it are refused
   ## and leases already granted in it keep running).
+  ##
+  ## The admission policy follows the same rule: `admission.order` and
+  ## `admission.share-between-users` from the file or the default, and
+  ## `admission.max-wait` from the flag, the file or the default.
+  # Read before anything is assigned, so a file whose order cannot be used
+  # raises with `config` untouched.
+  let order = admissionOrderOf(host)
+  let share = shareBetweenUsersOf(host)
   if config.builtinMemoryBytes.value == 0:
     config.builtinMemoryBytes = config.memoryBytes
   if config.builtinCpuSlots.value == 0:
@@ -175,10 +444,43 @@ proc resolveBudget*(config: var DaemonConfig; host: HostConfig) =
     if flags.cpuSlots.isSome: flags.cpuSlots.get
     elif host.cpuMilli.isSome: milliCpu(host.cpuMilli.get)
     else: config.builtinCpuSlots
+  # A `--machine local=...` flag pins the local machine whole: its figures
+  # are the budget in force (`normalizeTopology` copies them over this
+  # budget at start), and the file's `[machine]` keys size nothing
+  # (`pinnedKeys` reports `machine`). Taken here, so the reservations below
+  # are judged against the budget the daemon will admit against, at start
+  # and on reload alike. A `--machine` that names other machines only
+  # leaves the local budget to the flags, the file and the defaults above.
+  if config.localMachinePinned:
+    let local = config.machines[DefaultMachineId]
+    config.cpuSlots = local.cpuSlots
+    config.memoryBytes = local.memoryBytes
+  # RESERVATIONS MUST FIT THE BUDGET IN FORCE, judged against the budget
+  # this resolution arrives at (a flag may pin it below the file's). A file
+  # whose reservations do not fit is refused like a file that does not
+  # parse: the daemon does not start, and a reload changes nothing (its
+  # caller resolves into a copy, so a raise here leaves the daemon's
+  # configuration as it was).
+  let reservationRefusal = reservationProblem(host.reservations,
+    config.cpuSlots, config.memoryBytes)
+  if reservationRefusal.len > 0:
+    raise newException(HostConfigError, host.sourcePath & ": " &
+      reservationRefusal)
   config.hostFilePools = initTable[string, uint32]()
   for name, units in host.pools:
     config.hostFilePools[name] = units
   config.recomputePoolCaps()
+  # THE ADMISSION POLICY, from the bottom like the budget: the defaults, the
+  # file's `[admission]`, then the one flag that names a key of it.
+  config.admissionMaxWaitMillis =
+    if flags.admissionMaxWaitMillis.isSome: flags.admissionMaxWaitMillis.get
+    elif host.admissionMaxWaitMillis.isSome: host.admissionMaxWaitMillis.get
+    else: DefaultMaxWaitMillis
+  config.admissionOrder = order
+  config.shareBetweenUsers = share
+  config.applyPredictiveKeys(host)
+  config.applyBenchmarkPolicy(host)
+  config.applyClassKeys(host)
 
 proc machineCapacity*(id: string; cpuSlots: MilliCpu; memoryBytes: Bytes;
                       ioSlots: uint32; cpuShareGroup = ""): MachineCapacity =
@@ -325,22 +627,22 @@ proc sessionScope(session: SessionRow): string =
 proc effectiveObservationDbPath*(config: DaemonConfig): string =
   ## Where this daemon's observation store lives, given its configuration.
   ##
-  ## CAPTURE IS ON WITHOUT ANY FLAG. The specification's §"Capture Is
-  ## Enabled By Default" gives the reason and it is not a preference:
-  ## the store's primary reader needs the history to ALREADY EXIST at the
-  ## moment a question is asked, and nobody can retroactively enable
-  ## capture for the week that would have answered it. An opt-in store is
-  ## empty exactly when it is first needed.
+  ## CAPTURE IS OFF WITHOUT A SWITCH. It is the ``capture`` measurement,
+  ## and it is off by default because it costs more than the measurement
+  ## budget allows (``runquota_core/measurement``); ``--measurement
+  ## capture=on`` turns it on. An empty path is what every downstream
+  ## component reads as "capture off".
   ##
-  ## Three states, and the order matters:
+  ## Four states, and the order matters:
   ##
-  ## 1. ``writeStatsDisabled`` — the operator said no. An empty path, which
-  ##    every downstream component already reads as "capture off". It wins
-  ##    over an explicit path, so ``--observation-db X --no-write-stats``
-  ##    is off rather than ambiguous.
-  ## 2. an explicit ``observationDbPath`` — the operator named a file.
-  ## 3. otherwise the host default, beside the host identity file.
-  if config.writeStatsDisabled:
+  ## 1. ``writeStatsDisabled`` — the operator said no. It wins over
+  ##    everything else, so ``--observation-db X --no-write-stats`` is off
+  ##    rather than ambiguous.
+  ## 2. ``captureOn`` false — capture was not turned on. Naming a store
+  ##    file alone does not turn it on: the measurement has one switch.
+  ## 3. an explicit ``observationDbPath`` — the operator named a file.
+  ## 4. otherwise the host default, beside the host identity file.
+  if config.writeStatsDisabled or not config.captureOn:
     return ""
   if config.observationDbPath.len > 0:
     return config.observationDbPath
@@ -492,8 +794,7 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
       # RETENTION IS SCHEDULED HERE, AND THIS IS THE WHOLE OF WHAT M15 WAS
       # MISSING. The bounds, the cascade and the crash-safe prune all
       # existed and NOTHING CALLED THEM, so a daemon that ran for a year
-      # kept a year of rows. Capture being on by default made that a
-      # promise nobody meant to make.
+      # kept a year of rows, which is a promise nobody meant to make.
       #
       # AFTER the writer and the sampler, and deliberately: the sweeper's
       # idle gate reads the live-lease count `setAmbientLiveLeaseCount`
@@ -534,6 +835,17 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
     result.identityReport =
       "runquota observation store: host identity and hardware profile not " &
         "recorded; capture disabled by --no-write-stats"
+  elif not config.captureOn:
+    # OFF BY DEFAULT, said as such: a reader of the log must be able to
+    # tell "nobody turned it on" from "the operator turned it off" and from
+    # "the store would not open", and must be told the switch.
+    result.store.report =
+      "runquota observation store: capture off (the default; turn it on " &
+        "with --measurement capture=on); no observations are recorded and " &
+        "no store file is opened"
+    result.identityReport =
+      "runquota observation store: host identity and hardware profile not " &
+        "recorded; capture off"
   else:
     result.identityReport =
       "runquota observation store " & config.observationDbPath &
@@ -553,6 +865,15 @@ proc installCapture*(daemon: var RunQuotaDaemon; setup: sink CaptureSetup) =
   # owners seen by THIS daemon; see `docs/database.md`, "When the endpoint
   # appears".
   daemon.owners.seed(setup.users)
+  # THE SAMPLER STARTED FROM ZERO LIVE LEASES (`startAmbientSampler`), but
+  # `serve` grants leases while the store opens, so leases may already be
+  # live. Republish the count here, under the same lock as every grant and
+  # release, or a lease granted before the hand-over is never covered: no
+  # ambient sample over its run, its finish unjudged, and its key learns no
+  # uncontended duration (reprobuild-pm issue
+  # 2026-11-16-runquota-expected-uncontended-duration-is-never-learned-on-a-loaded-host;
+  # `t_lease_live_before_capture_is_sampled`).
+  setAmbientLiveLeaseCount(int(daemon.activeLeaseCount))
 
 proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
   ## ``deferCapture`` leaves the observation store UNOPENED (``ssVerifying``,
@@ -571,16 +892,18 @@ proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
   effectiveConfig.observationDbPath = effectiveObservationDbPath(config)
   result = RunQuotaDaemon(
     config: effectiveConfig,
+    ioPressureReader: initIoPressureReader(effectiveConfig.ioPressureFile),
     state: dsStarting,
+    namespaces: currentNamespaces(),
     nextSessionId: 1'u64,
     nextLeaseId: 1'u64,
     nextQueueOrder: 1'u64,
-    lastGrantedSessionId: 0'u64,
     totalGranted: 0'u64,
     totalFinished: 0'u64,
     sessions: initTable[uint64, SessionRow](),
     leases: initTable[uint64, LeaseRow](),
     estimates: initTable[string, LearnedEstimateRow](),
+    cpuEstimates: initTable[string, CpuShapeEstimate](),
     estimateStore: startEstimateStore(effectiveConfig.estimateDbPath,
         effectiveConfig.estimateQueueCapacity),
     activeLeaseCount: 0'u32,
@@ -588,6 +911,7 @@ proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
     machineUsage: initTable[string, MachineUsage](),
     cpuShareGroupUsage: initTable[string, uint32](),
     namedPoolUsage: initTable[string, uint32](),
+    ownerPoolUsage: initTable[string, uint32](),
     pressureFileCache: PressureFileCache(
       path: "", mtimeUnix: 0, sizeBytes: 0, raw: ""
     ),
@@ -609,8 +933,29 @@ proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
     selfReportsReaped: 0'u64,
     lostLeasesReaped: 0'u64
   )
+  # THE HOST MEMORY THE FIT RULE READS: the procfs root (a test's only in
+  # a private-scope daemon), and the total, read once.
+  block:
+    # `RUNQUOTA_PROC_ROOT` only with `RUNQUOTA_ENDPOINT_SCOPE=private`
+    # (`host_memory.memoryProcRoot`): a positive signal, the same one the
+    # memory budget's `hostPhysicalMemoryBytes` takes. The total is
+    # `MemTotal` alone (no arcstats read at start); every pass's sample
+    # replaces it.
+    result.memoryProcRoot =
+      if effectiveConfig.procRoot.len > 0: effectiveConfig.procRoot
+      else: "/proc"
+    result.hostMemoryTotalBytes = hostPhysicalMemoryBytes(result.memoryProcRoot)
   for row in loadLearnedEstimates(effectiveConfig.estimateDbPath):
+    # A cleared declaration is no declaration: a reset deletes its row, and
+    # one written as zeros by an earlier build is not loaded, so it neither
+    # counts against `MaxDeclarations` nor costs a lookup.
+    if row.scope == DeclarationScope and row.declaredCapBytes == 0'u64:
+      continue
     result.estimates[estimateTableKey(row.scope, row.commandStatsId)] = row
+    if row.scope == DeclarationScope:
+      inc result.declarationCount
+    else:
+      result.estimateScopes.incl(row.scope)
   if not deferCapture:
     result.installCapture(openCapture(effectiveConfig,
       createParent = config.observationDbPath.len > 0,
@@ -650,13 +995,47 @@ proc sendError(connection: var LocalConnection; requestId: uint64;
       requestId, payload))
 
 proc receiveFrameOrDiagnostic(connection: var LocalConnection;
-    frame: var RqspFrame): bool =
-  var frameDiagnostic = okDiagnostic()
-  if connection.receiveFrame(frame, frameDiagnostic):
-    return true
-  if frameDiagnostic.code != diagOk and frame.header.requestId != 0'u64:
-    connection.sendError(frame.header.requestId, frameDiagnostic)
-  false
+    frame: var RqspFrame; afterHello = true): bool =
+  ## The next frame of a kind this daemon knows, or false when the
+  ## connection must end.
+  ##
+  ## AFTER HELLO, A FRAME OF AN UNKNOWN KIND DOES NOT END THE CONNECTION
+  ## (RQSP minor ``UnsupportedMessageMinor``). It is read whole and the next
+  ## frame is read, so the other sessions and leases on the connection are
+  ## untouched (reprobuild-specs/RunQuota-Protocol-And-Client-Libraries.md,
+  ## "Encoding"). A request -- the request flag set and a non-zero
+  ## `request_id` -- is answered under its own id with `UnsupportedMessage`;
+  ## any other frame is skipped without a reply, since nobody waits on one.
+  ## Every earlier daemon failed to decode the header and returned false
+  ## here, which closed the connection and every session on it. Tested by
+  ## `tests/integration/t_unknown_message_kind_keeps_the_connection.nim`.
+  ##
+  ## BEFORE HELLO (``afterHello = false``) it still ends the connection,
+  ## after answering the request with `UnsupportedMessage`: a peer that has
+  ## not said Hello holds no session to protect, and must not be able to
+  ## keep the daemon reading frames it will never serve.
+  ##
+  ## What always ends the connection is a frame this daemon cannot find the
+  ## end of -- a header whose layout is invalid, or a payload longer than
+  ## the flow-control limit -- and the end of input.
+  while true:
+    var frameDiagnostic = okDiagnostic()
+    var kindKnown = false
+    var kindRaw = 0'u16
+    if not connection.receiveFrameOfAnyKind(frame, frameDiagnostic,
+        kindKnown, kindRaw):
+      if frameDiagnostic.code != diagOk and frame.header.requestId != 0'u64:
+        connection.sendError(frame.header.requestId, frameDiagnostic)
+      return false
+    if kindKnown:
+      return true
+    if (frame.header.flags and FrameFlagRequest) != 0'u16 and
+        frame.header.requestId != 0'u64:
+      connection.sendError(frame.header.requestId, diagnostic(
+        diagUnsupportedMessage, "unknown RQSP message kind",
+        "msg_type=" & $kindRaw))
+    if not afterHello:
+      return false
 
 proc ioSlots(resources: ResourceVector; cap: uint32): uint32 =
   case resources.ioClass
@@ -699,8 +1078,234 @@ proc cpuShareGroupFor(daemon: RunQuotaDaemon;
   else:
     cpuShareGroup(groupId, machine.cpuSlots)
 
+proc monoMillis(): int64 =
+  ## Monotonic milliseconds: what queue waits are measured in. Never the wall
+  ## clock, which an NTP step can move backwards under a waiting request.
+  getMonoTime().ticks div 1_000_000
+
+proc elapsedSince(start: int64): uint64 =
+  let now = monoMillis()
+  if now > start: uint64(now - start) else: 0'u64
+
+proc monoMicros(): int64 =
+  ## Monotonic microseconds, on the same clock as `monoMillis`: what the
+  ## lease-wait counter and histogram are measured in.
+  getMonoTime().ticks div 1_000
+
+proc elapsedMicrosSince(start: int64): uint64 =
+  let now = monoMicros()
+  if now > start: uint64(now - start) else: 0'u64
+
+proc ownerKeyOf(peer: PeerIdentity): string =
+  ## The owner as admission keys it: the owner id from peer credentials, or
+  ## `?` for a transport that reported none. Never the uid a client declared.
+  let owner = ownerIdOf(peer)
+  if owner.isSome: $owner.get else: "?"
+
+proc sessionGroupKey(peer: PeerIdentity; name: string): string =
+  ## A group is the pair (owner, name). The owner key holds no `/`, so the
+  ## first `/` separates the two whatever the name contains.
+  ownerKeyOf(peer) & "/" & name
+
+proc ownerPoolKey(owner, name: string): string =
+  ## The (owner, pool) key of `ownerPoolUsage`. As in `sessionGroupKey`, the
+  ## owner key holds no `/`, so the first `/` separates the two.
+  owner & "/" & name
+
+proc poolUsedBy(daemon: RunQuotaDaemon; owner, name: string): uint32 =
+  ## The units held in `name` as `owner`'s cap counts them: every owner's
+  ## for a host-wide pool, `owner`'s alone for a declared one.
+  if daemon.config.isHostWidePool(name):
+    daemon.namedPoolUsage.getOrDefault(name, 0'u32)
+  else:
+    daemon.ownerPoolUsage.getOrDefault(ownerPoolKey(owner, name), 0'u32)
+
+proc groupFor(daemon: RunQuotaDaemon; key: string): SessionGroupRow =
+  ## The group `key` names, or -- for a lease whose group has gone, or a
+  ## session row built without one -- the attributes of an interactive group,
+  ## which is what such work would have been placed in.
+  if key.len > 0 and daemon.sessionGroups.hasKey(key):
+    return daemon.sessionGroups[key]
+  SessionGroupRow(key: key, name: InteractiveSessionGroup,
+    priority: sessionPriorityHigh)
+
+proc sessionClass(daemon: RunQuotaDaemon; id: SessionId): string =
+  ## The class of the session's group, which its leases are admitted under.
+  if daemon.sessions.hasKey(id.value):
+    daemon.groupFor(daemon.sessions[id.value].groupKey).className
+  else:
+    ""
+
+proc liveLeaseFigures(daemon: RunQuotaDaemon; now: int64): seq[LeaseFigure] =
+  ## What the capacity figures need of every host lease that is queued or
+  ## holds capacity. Sub-leases are left out: they hold part of their
+  ## parent, which is counted already.
+  for lease in daemon.leases.values:
+    if lease.parentLeaseId != 0'u64:
+      continue
+    if lease.state == leaseStateQueued:
+      result.add(LeaseFigure(groupKey: lease.groupKey, queued: true,
+        waitedMillis: uint64(max(0'i64, now - lease.queuedAtMillis))))
+    elif lease.state.isResourceActive:
+      result.add(LeaseFigure(groupKey: lease.groupKey, queued: false,
+        cpuMilli: uint64(lease.resources.cpu.value),
+        memoryBytes: lease.resources.memory.value))
+
+proc pruneCapacityGroups(daemon: var RunQuotaDaemon; now: int64) =
+  ## Forget the session groups that have dropped out of the capacity
+  ## figures (`pruneIdleGroups`). Run on a thread that serves requests,
+  ## never on the text file's writer: the ledger's memory is allocated here,
+  ## and the writer only reads it.
+  var working = initHashSet[string]()
+  for figure in daemon.liveLeaseFigures(now):
+    working.incl(figure.groupKey)
+  daemon.capacity.pruneIdleGroups(working, now)
+
+const CapacityPruneIntervalMillis = 60_000'i64
+  ## How often, at most, a new session prunes idle groups: the idle limit is
+  ## an hour, so a minute's lateness is immaterial, and the prune walks the
+  ## lease table.
+
+proc noteCapacityActivity(daemon: var RunQuotaDaemon; key: string) =
+  ## A session is joining group `key`. The group's entry is created now so
+  ## the group shows from its first session, and this is where idle groups
+  ## are forgotten: a new entry is the only way the ledger grows, so pruning
+  ## here bounds it -- at once when it holds more than
+  ## `MaxRetainedIdleGroups` entries, otherwise at most once a minute.
+  let now = monoMillis()
+  if not daemon.capacity.groups.hasKey(key) and
+      (daemon.capacity.groups.len >= MaxRetainedIdleGroups or
+       now - daemon.capacity.lastPruneMillis >= CapacityPruneIntervalMillis):
+    daemon.pruneCapacityGroups(now)
+  daemon.capacity.touchGroup(key, now)
+
+proc joinSessionGroup(daemon: var RunQuotaDaemon; peer: PeerIdentity;
+                      declaration: SessionGroupDeclaration): string =
+  ## Place a new session in its group and return the group's key. The first
+  ## session of a group creates it with the attributes it declared; a session
+  ## joining an existing group leaves the attributes alone, because the
+  ## launcher may have changed them since the environment it inherited was
+  ## written (see `SessionGroupDeclaration`).
+  # A SESSION THAT NAMES A CLASS AND NO GROUP joins its owner's group named
+  # after the class: the user's `interactive` group is shared by every
+  # terminal of that user, so putting one CI job's class on it would put
+  # them all in the class.
+  let name =
+    if declaration.name.len > 0: declaration.name
+    elif declaration.className.len > 0: declaration.className
+    else: InteractiveSessionGroup
+  result = sessionGroupKey(peer, name)
+  daemon.noteCapacityActivity(result)
+  if daemon.sessionGroups.hasKey(result):
+    inc daemon.sessionGroups[result].sessions
+    return
+  let owner = ownerIdOf(peer)
+  var group = SessionGroupRow(
+    key: result,
+    name: name,
+    ownerKnown: owner.isSome,
+    ownerUid: (if owner.isSome: owner.get else: 0'i64),
+    priority: sessionPriorityNormal,
+    sessions: 1)
+  if name == InteractiveSessionGroup:
+    # The group of a user at a terminal: high, and no cache to lose.
+    group.priority = sessionPriorityHigh
+  if declaration.name.len > 0:
+    if declaration.priorityPresent:
+      group.priority = declaration.priority
+    if declaration.cacheDeadlinePresent:
+      group.cacheDeadlinePresent = true
+      group.cacheDeadlineUnixMillis = declaration.cacheDeadlineUnixMillis
+  # THE CLASS, LIKE THE ATTRIBUTES, IS THE CREATING SESSION'S. A session
+  # that joins an existing group neither sets nor changes it: a group is one
+  # body of work, and its leases cannot be in two classes.
+  group.className = declaration.className
+  daemon.sessionGroups[result] = group
+
+proc leaveSessionGroup(daemon: var RunQuotaDaemon; key: string) =
+  ## A session closed, orderly or not. The group and everything it counted
+  ## go with its last session.
+  if key.len == 0 or not daemon.sessionGroups.hasKey(key):
+    return
+  daemon.capacity.touchGroup(key, monoMillis())
+  dec daemon.sessionGroups[key].sessions
+  if daemon.sessionGroups[key].sessions <= 0:
+    daemon.sessionGroups.del(key)
+
+proc groupIsBusy(daemon: RunQuotaDaemon; key: string; excluding: uint64): bool =
+  ## Whether a lease of group `key` other than `excluding` is queued or holds
+  ## capacity.
+  for id, lease in daemon.leases.pairs:
+    if id != excluding and lease.groupKey == key and
+        lease.parentLeaseId == 0'u64 and
+        (lease.state == leaseStateQueued or lease.state in
+          {leaseStateGranted, leaseStateStarting, leaseStateRunning,
+           leaseStateSupervisorLost}):
+      return true
+  false
+
+proc recentCpuNow(group: SessionGroupRow; now: int64): float64 =
+  ## The group's decayed past CPU brought forward to `now`.
+  decayedCpu(group.recentCpu, group.heldCpuMilli,
+    max(0'i64, now - group.recentCpuAtMillis))
+
+proc changeHeldCpu(group: var SessionGroupRow; delta: int64) =
+  ## Record that the group's granted leases now reserve `delta` milli-CPU
+  ## more (or less). The decayed figure is brought forward FIRST, so the
+  ## interval it integrates was held at the old figure throughout.
+  let now = monoMillis()
+  group.recentCpu = group.recentCpuNow(now)
+  group.recentCpuAtMillis = now
+  if delta >= 0:
+    group.heldCpuMilli += uint64(delta)
+  else:
+    let less = uint64(-delta)
+    group.heldCpuMilli =
+      if group.heldCpuMilli >= less: group.heldCpuMilli - less else: 0'u64
+
+var vmLinkWakeFd = cint(-1)
+  ## The write end of the host link listener's wake pipe, -1 while no
+  ## listener runs. Written when a registered VM is forgotten, so its link
+  ## is closed at once rather than at the guest's next report.
+
+proc wakeVmLinkListener() =
+  when defined(posix):
+    if vmLinkWakeFd >= 0:
+      var b = 'w'
+      discard posix.write(vmLinkWakeFd, addr b, 1)
+
+proc totalGrantedCpuMilli(daemon: RunQuotaDaemon): uint32 =
+  ## What this daemon's host leases hold now, over every machine: what a
+  ## GUEST daemon reports to its host over the link.
+  for usage in daemon.machineUsage.values:
+    result += usage.cpu
+
+proc applySubLeaseUsage(daemon: var RunQuotaDaemon; lease: LeaseRow;
+                        add: bool) =
+  ## A sub-lease holds part of its PARENT, and nothing of the host. A parent
+  ## that has left the table (released) has nothing left to charge: the
+  ## sub-lease's tree outlived its supervisor, and its release frees nothing.
+  if not daemon.leases.hasKey(lease.parentLeaseId):
+    return
+  var parent = daemon.leases[lease.parentLeaseId]
+  let cpu = lease.resources.cpu.value
+  let memory = lease.resources.memory.value
+  if add:
+    parent.subHeldCpuMilli += cpu
+    parent.subHeldMemoryBytes += memory
+  else:
+    parent.subHeldCpuMilli =
+      if parent.subHeldCpuMilli >= cpu: parent.subHeldCpuMilli - cpu else: 0'u32
+    parent.subHeldMemoryBytes =
+      if parent.subHeldMemoryBytes >= memory: parent.subHeldMemoryBytes - memory
+      else: 0'u64
+  daemon.leases[lease.parentLeaseId] = parent
+
 proc applyLeaseResourceUsage(daemon: var RunQuotaDaemon; lease: LeaseRow;
                              add: bool) =
+  if lease.parentLeaseId != 0'u64:
+    daemon.applySubLeaseUsage(lease, add)
+    return
   # Maintains live aggregates so fitsNow/countActiveLeases/hasActiveBenchmark
   # avoid a full leases-table walk per admission decision. Skips silently when
   # the lease targets an unknown machine: possible() rejects such leases before
@@ -721,12 +1326,24 @@ proc applyLeaseResourceUsage(daemon: var RunQuotaDaemon; lease: LeaseRow;
     daemon.machineUsage[machine.id] = usage
     daemon.cpuShareGroupUsage[groupId] =
       daemon.cpuShareGroupUsage.getOrDefault(groupId, 0'u32) + cpuDelta
+    let owner = ownerKeyOf(lease.peer)
     for demand in lease.resources.namedPools:
       daemon.namedPoolUsage[demand.name] =
         daemon.namedPoolUsage.getOrDefault(demand.name, 0'u32) + demand.units
+      let key = ownerPoolKey(owner, demand.name)
+      daemon.ownerPoolUsage[key] =
+        daemon.ownerPoolUsage.getOrDefault(key, 0'u32) + demand.units
+    if lease.className.len > 0 and machine.id == DefaultMachineId:
+      var held = daemon.classUsage.getOrDefault(lease.className,
+        MachineUsage())
+      held.cpu += cpuDelta
+      held.memory += memDelta
+      daemon.classUsage[lease.className] = held
     inc daemon.activeLeaseCount
     if lease.purpose == leasePurposeBenchmark:
       inc daemon.activeBenchmarkCount
+    if lease.groupKey.len > 0 and daemon.sessionGroups.hasKey(lease.groupKey):
+      daemon.sessionGroups[lease.groupKey].changeHeldCpu(int64(cpuDelta))
   else:
     usage.cpu = (if usage.cpu >= cpuDelta: usage.cpu - cpuDelta else: 0'u32)
     usage.memory = (if usage.memory >= memDelta: usage.memory -
@@ -737,13 +1354,44 @@ proc applyLeaseResourceUsage(daemon: var RunQuotaDaemon; lease: LeaseRow;
     let prevGroup = daemon.cpuShareGroupUsage.getOrDefault(groupId, 0'u32)
     daemon.cpuShareGroupUsage[groupId] =
       if prevGroup >= cpuDelta: prevGroup - cpuDelta else: 0'u32
+    let owner = ownerKeyOf(lease.peer)
     for demand in lease.resources.namedPools:
       let prevPool = daemon.namedPoolUsage.getOrDefault(demand.name, 0'u32)
       daemon.namedPoolUsage[demand.name] =
         if prevPool >= demand.units: prevPool - demand.units else: 0'u32
+      let key = ownerPoolKey(owner, demand.name)
+      let prevOwned = daemon.ownerPoolUsage.getOrDefault(key, 0'u32)
+      if prevOwned > demand.units:
+        daemon.ownerPoolUsage[key] = prevOwned - demand.units
+      else:
+        # Dropped at zero, so the table holds one key per pool an owner is
+        # USING, not one per pool any owner ever used.
+        daemon.ownerPoolUsage.del(key)
+    if lease.className.len > 0 and machine.id == DefaultMachineId and
+        daemon.classUsage.hasKey(lease.className):
+      var held = daemon.classUsage[lease.className]
+      held.cpu = (if held.cpu >= cpuDelta: held.cpu - cpuDelta else: 0'u32)
+      held.memory =
+        if held.memory >= memDelta: held.memory - memDelta else: 0'u64
+      if held.cpu == 0'u32 and held.memory == 0'u64:
+        daemon.classUsage.del(lease.className)
+      else:
+        daemon.classUsage[lease.className] = held
     if daemon.activeLeaseCount > 0'u32:
       dec daemon.activeLeaseCount
-    if lease.purpose == leasePurposeBenchmark and daemon.activeBenchmarkCount > 0'u32:
+    # The group was working until now: its idle time starts here.
+    daemon.capacity.touchGroup(lease.groupKey, monoMillis())
+    # What the group held, for how long, counted when it stops holding it.
+    if lease.groupKey.len > 0 and daemon.sessionGroups.hasKey(lease.groupKey):
+      let since =
+        if lease.chargeSinceMillis != 0'i64: lease.chargeSinceMillis
+        else: lease.grantedAtMillis
+      daemon.sessionGroups[lease.groupKey].grantedCpuMilliMillis +=
+        uint64(cpuDelta) * elapsedSince(since)
+      daemon.sessionGroups[lease.groupKey].changeHeldCpu(-int64(cpuDelta))
+    if lease.purpose == leasePurposeBenchmark and
+        not lease.benchmarkGateReleased and
+        daemon.activeBenchmarkCount > 0'u32:
       dec daemon.activeBenchmarkCount
   # AMBIENT SAMPLING IS GATED ON THIS. The sampler writes no row over an
   # interval in which no lease was live, so the count has to be published
@@ -751,6 +1399,80 @@ proc applyLeaseResourceUsage(daemon: var RunQuotaDaemon; lease: LeaseRow;
   # release passes -- rather than sampled from the lease table on a
   # cadence, which would be the same walk this aggregate exists to avoid.
   setAmbientLiveLeaseCount(int(daemon.activeLeaseCount))
+  # A guest daemon's link reports every change of what its leases hold; a
+  # no-op without a link.
+  noteHostLinkGranted(daemon.totalGrantedCpuMilli())
+
+proc setLeaseCharge(daemon: var RunQuotaDaemon; id: uint64;
+                    charge: uint32) =
+  ## Change what a granted host lease charges the ledger, in place: the
+  ## machine's and shared group's CPU usage, its session group's held CPU,
+  ## and the group's CPU-time counter for the interval at the old charge.
+  ## A resize is the one way a running lease's charge moves; every other
+  ## change goes through `applyLeaseResourceUsage` at grant and release.
+  var lease = daemon.leases[id]
+  let old = lease.resources.cpu.value
+  if charge == old or not lease.state.isResourceActive or
+      lease.parentLeaseId != 0'u64:
+    return
+  var machine: MachineCapacity
+  if not daemon.machineFor(lease.resources.resolvedMachineId(), machine):
+    return
+  let groupId =
+    if machine.cpuShareGroup.len == 0: machine.id else: machine.cpuShareGroup
+  var usage = daemon.machineUsage.getOrDefault(machine.id, MachineUsage())
+  let shared = daemon.cpuShareGroupUsage.getOrDefault(groupId, 0'u32)
+  if charge > old:
+    let more = charge - old
+    usage.cpu += more
+    daemon.cpuShareGroupUsage[groupId] = shared + more
+  else:
+    let less = old - charge
+    usage.cpu = (if usage.cpu >= less: usage.cpu - less else: 0'u32)
+    daemon.cpuShareGroupUsage[groupId] =
+      if shared >= less: shared - less else: 0'u32
+  daemon.machineUsage[machine.id] = usage
+  if lease.className.len > 0 and machine.id == DefaultMachineId:
+    # The class's charge moves with the lease's: a widened lease holds more
+    # of its class, a linked VM whose guest got busy too.
+    var held = daemon.classUsage.getOrDefault(lease.className, MachineUsage())
+    if charge > old:
+      held.cpu += charge - old
+    else:
+      held.cpu = (if held.cpu >= old - charge: held.cpu - (old - charge)
+                  else: 0'u32)
+    daemon.classUsage[lease.className] = held
+  let since =
+    if lease.chargeSinceMillis != 0'i64: lease.chargeSinceMillis
+    else: lease.grantedAtMillis
+  if lease.groupKey.len > 0 and daemon.sessionGroups.hasKey(lease.groupKey):
+    daemon.sessionGroups[lease.groupKey].grantedCpuMilliMillis +=
+      uint64(old) * elapsedSince(since)
+    daemon.sessionGroups[lease.groupKey].changeHeldCpu(
+      int64(charge) - int64(old))
+  lease.chargeSinceMillis = monoMillis()
+  lease.resources.cpu = milliCpu(charge)
+  daemon.leases[id] = lease
+  noteHostLinkGranted(daemon.totalGrantedCpuMilli())
+
+proc applyVmCharge(daemon: var RunQuotaDaemon; id: uint64) =
+  ## Bring a registered VM's lease charge to what its row says now
+  ## (`vmCpuCharge`): the full shape without a link, the guest's use with
+  ## one. Through `setLeaseCharge`, the path a resizable lease's charge
+  ## takes, so the machine, its CPU share group and the session group move
+  ## together. A rise never revokes anything: it only leaves less for the
+  ## next admission decision.
+  if daemon.virtualMachines.hasKey(id) and daemon.leases.hasKey(id):
+    daemon.setLeaseCharge(id, daemon.virtualMachines[id].chargeMilli)
+
+proc resizeCharge(lease: LeaseRow): uint32 =
+  ## What a resizable lease charges: the larger of the width its jobserver
+  ## should follow and the width it last said it holds -- and never less
+  ## than its own granted sub-leases hold. Those are carved from the
+  ## lease's charge (`subLeaseFit`), so a report below them would leave CPU
+  ## that sub-leases run on missing from the host ledger.
+  max(max(lease.cpuTargetMilli, lease.cpuCurrentMilli),
+    lease.subHeldCpuMilli)
 
 proc transitionLeaseState(daemon: var RunQuotaDaemon; lease: var LeaseRow;
                           newState: LeaseLifecycleState) =
@@ -769,6 +1491,15 @@ proc removeLeaseFromTable(daemon: var RunQuotaDaemon; id: uint64) =
   if lease.state.isResourceActive:
     daemon.applyLeaseResourceUsage(lease, false)
   daemon.leases.del(id)
+  # A REGISTERED VM GOES WITH ITS LEASE, however the lease ended (released,
+  # finished, reaped after its holder was lost and the VM process exited, or
+  # its session lost before the grant). Its link, if any, is closed by the
+  # listener once woken.
+  if daemon.virtualMachines.hasKey(id):
+    let linked = daemon.virtualMachines[id].linked
+    daemon.virtualMachines.del(id)
+    if linked:
+      wakeVmLinkListener()
 
 proc milliCpuText(cpu: MilliCpu): string =
   ## CPU in the ONE spelling the product uses for it: milli-CPU with an `m`
@@ -783,8 +1514,97 @@ proc countText(count: uint32; noun: string): string =
   ## or as milli-CPU to anybody who did not write the line.
   $count & " " & noun & (if count == 1'u32: "" else: "s")
 
+const MaxTrackedClasses = 64
+  ## The most classes the daemon keeps figures for that the host file does
+  ## not name. A class is a client-chosen word, so its figures must be
+  ## bounded; a configured class (one with a reservation) is always kept.
+
+proc oversubscribed(daemon: RunQuotaDaemon; slots: uint32): uint32 =
+  ## A CPU budget with the oversubscription target applied: what the CPU
+  ## grants on it may sum to. Memory budgets are never scaled.
+  let scaled = uint64(slots) *
+    uint64(1000'u32 + daemon.config.oversubscriptionPermille) div 1000'u64
+  uint32(min(scaled, uint64(high(uint32))))
+
+proc reserves(daemon: RunQuotaDaemon; className: string): bool =
+  ## Whether `className` holds a reservation of any CPU or memory.
+  className.len > 0 and daemon.config.reservations.hasKey(className) and
+    (daemon.config.reservations[className].cpuMilli > 0'u64 or
+     daemon.config.reservations[className].memoryBytes > 0'u64)
+
+proc protectedFrom(daemon: RunQuotaDaemon; className: string;
+                   cpu, memory: var uint64) =
+  ## What the OTHER classes' reservations keep from a request of
+  ## `className` (empty: work outside every class) on the `local` machine,
+  ## beyond what those classes already hold.
+  ##
+  ## * MEMORY IS NEVER LENT: a class's reserved memory it does not hold is
+  ##   kept from every other request, whether or not the class is waiting.
+  ## * CPU: a class that does not lend (`lend = false`) keeps its unused
+  ##   reserved CPU always; a class that lends keeps it only while it has a
+  ##   request waiting (`classesWaiting`). Otherwise the idle reservation is
+  ##   lent, and the CPU comes back as the borrowers' leases finish: while
+  ##   the class waits, every CPU freed up to its reservation stays free for
+  ##   it. Nothing is revoked.
+  cpu = 0'u64
+  memory = 0'u64
+  for name, reservation in daemon.config.reservations.pairs:
+    if name == className:
+      continue
+    let held = daemon.classUsage.getOrDefault(name, MachineUsage())
+    if reservation.memoryBytes > held.memory:
+      memory += reservation.memoryBytes - held.memory
+    if reservation.cpuMilli > uint64(held.cpu) and
+        (not reservation.lend or name in daemon.classesWaiting):
+      cpu += reservation.cpuMilli - uint64(held.cpu)
+
+proc reservedElsewhere(daemon: RunQuotaDaemon; className: string;
+                       cpuNeverLent, memory: var uint64) =
+  ## What the other classes' reservations keep from `className` for good:
+  ## all their reserved memory, and the reserved CPU of those that do not
+  ## lend. A request larger than the budget less this can never be granted.
+  cpuNeverLent = 0'u64
+  memory = 0'u64
+  for name, reservation in daemon.config.reservations.pairs:
+    if name == className:
+      continue
+    memory += reservation.memoryBytes
+    if not reservation.lend:
+      cpuNeverLent += reservation.cpuMilli
+
+proc withinReservation(daemon: RunQuotaDaemon; className: string;
+                       minimum: ResourceVector): bool =
+  ## Whether a request of `className` at `minimum` fits what its class has
+  ## left of its own reservation, in each dimension the class reserves.
+  ## Such a request is served by the reserved pass, ahead of the order.
+  if not daemon.reserves(className) or
+      minimum.resolvedMachineId() != DefaultMachineId:
+    return false
+  let reservation = daemon.config.reservations[className]
+  let held = daemon.classUsage.getOrDefault(className, MachineUsage())
+  if reservation.cpuMilli > 0'u64 and
+      uint64(held.cpu) + uint64(minimum.cpu.value) > reservation.cpuMilli:
+    return false
+  if reservation.memoryBytes > 0'u64 and
+      held.memory + minimum.memory.value > reservation.memoryBytes:
+    return false
+  true
+
+proc hostFitRuleApplies(daemon: RunQuotaDaemon): bool =
+  ## The memory-heavy grant rule (`memory_fit`) is in force: the host
+  ## pressure source on Linux or macOS (reprobuild-pm
+  ## `spec/Build-Engine-And-Scheduler.md` § "Memory pressure feedback", the
+  ## 2026-11-28 amendment). Windows keeps its `GlobalMemoryStatusEx` load
+  ## sampler without the rule; the deterministic-file and unavailable
+  ## sources apply no fit rule.
+  when defined(linux) or defined(macosx):
+    daemon.config.pressureSource == pressureSourceHost
+  else:
+    false
+
+
 proc possible(daemon: RunQuotaDaemon; resources: ResourceVector;
-    reason: var string): bool =
+    owner: string; reason: var string; className = ""): bool =
   ## Can this request EVER fit the budget in force -- as opposed to fitting
   ## right now, which is `fitsNow` and a queue rather than a refusal.
   ##
@@ -834,6 +1654,48 @@ proc possible(daemon: RunQuotaDaemon; resources: ResourceVector;
         " (requested " & humanBytes(resources.memory.value) & ", budget " &
         humanBytes(machine.memoryBytes.value) & ")"
     return false
+  if daemon.hostFitRuleApplies() and machine.id == DefaultMachineId and
+      daemon.hostMemoryTotalBytes > 0'u64 and
+      resources.memory.value >= daemon.config.memoryPressureHeavyBytes.value and
+      (resources.memory.value > daemon.hostMemoryTotalBytes or
+       daemon.config.memoryFloorBytes >
+         daemon.hostMemoryTotalBytes - resources.memory.value):
+    # THE FIT RULE CAN NEVER ADMIT IT: the request plus the floor is more
+    # than the host has, however much of it frees up. Refused like a
+    # request larger than the budget, rather than left to wait forever.
+    reason = "lease request exceeds host memory with its floor: " &
+        machine.id & " (requested " & humanBytes(resources.memory.value) &
+        " + floor " & humanBytes(daemon.config.memoryFloorBytes) &
+        ", host memory " & humanBytes(daemon.hostMemoryTotalBytes) & ")"
+    return false
+  if machine.id == DefaultMachineId and daemon.config.reservations.len > 0:
+    # OTHER CLASSES' RESERVATIONS that this request can never use: their
+    # memory (never lent) and the CPU of those that do not lend. Waiting
+    # could not end, so it is a refusal, naming both figures and the share
+    # reserved for others.
+    var cpuNeverLent, reservedMemory: uint64
+    daemon.reservedElsewhere(className, cpuNeverLent, reservedMemory)
+    let cpuRoom = uint64(daemon.oversubscribed(machine.cpuSlots.value))
+    if cpuNeverLent > 0'u64 and
+        uint64(resources.cpu.value) + cpuNeverLent > cpuRoom:
+      reason = "lease request exceeds what other classes' reservations " &
+        "leave of the machine CPU budget: " & machine.id & " (requested " &
+        milliCpuText(resources.cpu) & ", budget " &
+        milliCpuText(milliCpu(uint32(cpuRoom))) & " of which " &
+        $cpuNeverLent & "m is reserved for other classes and not lent" &
+        (if className.len > 0: "; class " & className else: "; no class") &
+        ")"
+      return false
+    if reservedMemory > 0'u64 and
+        resources.memory.value + reservedMemory > machine.memoryBytes.value:
+      reason = "lease request exceeds what other classes' reservations " &
+        "leave of the machine memory budget: " & machine.id &
+        " (requested " & humanBytes(resources.memory.value) & ", budget " &
+        humanBytes(machine.memoryBytes.value) & " of which " &
+        humanBytes(reservedMemory) & " is reserved for other classes" &
+        (if className.len > 0: "; class " & className else: "; no class") &
+        ")"
+      return false
   if resources.ioSlots(machine.ioSlots) > machine.ioSlots:
     # REACHED ONLY BY A MACHINE WITH NO IO BUDGET AT ALL: `ioSlots` maps an
     # exclusive request to the cap ITSELF and a heavy one to a single slot,
@@ -852,11 +1714,13 @@ proc possible(daemon: RunQuotaDaemon; resources: ResourceVector;
       # reader unable to tell which demand is at fault.
       reason = "named-pool demand must be non-zero: " & demand.name
       return false
-    let cap = daemon.config.namedPoolCaps.getOrDefault(demand.name, 0'u32)
+    # `owner`'s view of the pool: the host-wide figure, or what that owner's
+    # own sessions declared (`poolCapFor`).
+    let cap = daemon.config.poolCapFor(owner, demand.name)
     if cap == 0:
       # ITS OWN CLAUSE, because the remedy is a different one. A cap of zero
       # means NOTHING SIZES THE POOL -- neither the host file's `[pools]`,
-      # nor a `--pool` flag, nor an open session's declaration names it -- so
+      # nor a `--pool` flag, nor an open session of this owner declares it -- so
       # the fix is to name it in one of the three. `budget 0 units` would
       # read as a budget somebody set to zero on purpose and send the reader
       # to edit a number that does not exist.
@@ -946,7 +1810,11 @@ proc configuredPressureSample(daemon: var RunQuotaDaemon): HostMemoryPressureSam
       # Windows: route host pressure through GlobalMemoryStatusEx-backed sampler.
       sampleWindowsMemoryPressure(daemon.config.pressureRequired)
     else:
-      sampleMacosMemoryPressure(daemon.config.pressureRequired)
+      # Linux and macOS judge memory-heavy requests by the fit rule
+      # (`hostFitRuleApplies`), which never comes here; this arm answers
+      # only for a platform with no host backend at all.
+      unavailablePressureSample("host", daemon.config.pressureRequired,
+        "no host memory backend on this platform")
   of pressureSourceUnavailable:
     unavailablePressureSample("configured-unavailable",
         daemon.config.pressureRequired)
@@ -984,10 +1852,43 @@ proc configuredPressureSample(daemon: var RunQuotaDaemon): HostMemoryPressureSam
       unavailablePressureSample("deterministic-file",
           daemon.config.pressureRequired, "unknown level: " & raw)
 
+proc passMemorySample(daemon: var RunQuotaDaemon): HostAvailableMemorySample =
+  ## The sample a memory-heavy grant decision is judged by. Within an
+  ## admission pass it is taken once, by the first decision that needs it,
+  ## and reused by the rest of the pass (the grants it made are taken off it
+  ## in `judgeMemoryFit`); outside a pass every call samples. Nothing samples
+  ## between decisions.
+  if daemon.memoryPass.active and daemon.memoryPass.sampled:
+    return daemon.memoryPass.sample
+  result = sampleHostMemory(daemon.memoryProcRoot)
+  if result.ok and result.totalBytes > 0'u64:
+    # The newest total: a VM's memory can be resized under the daemon. A
+    # smaller one is re-checked against the queue at the end of the pass.
+    if daemon.hostMemoryTotalBytes > 0'u64 and
+        result.totalBytes < daemon.hostMemoryTotalBytes:
+      daemon.memoryTotalShrunk = true
+    daemon.hostMemoryTotalBytes = result.totalBytes
+  inc daemon.memorySamples
+  daemon.lastMemorySample = result
+  daemon.lastMemorySampleMillis = max(1'i64, monoMillis())
+  daemon.lastMemorySampleUnixMillis = int64(epochTime() * 1000.0)
+  if daemon.memoryPass.active:
+    daemon.memoryPass.sampled = true
+    daemon.memoryPass.sample = result
+
+proc noteGrantInPass(daemon: var RunQuotaDaemon; memoryBytes: uint64) =
+  ## A lease this pass granted: its tree has not started, so a sample taken
+  ## in this pass still counts its memory as available.
+  if daemon.memoryPass.active:
+    let total = daemon.memoryPass.grantedBytes
+    daemon.memoryPass.grantedBytes =
+      if total > high(uint64) - memoryBytes: high(uint64)
+      else: total + memoryBytes
+
 proc configuredPressureAvailable(daemon: var RunQuotaDaemon): bool =
   case daemon.config.pressureSource
   of pressureSourceHost:
-    when defined(macosx) or defined(windows):
+    when defined(macosx) or defined(windows) or defined(linux):
       true
     else:
       false
@@ -999,9 +1900,128 @@ proc configuredPressureAvailable(daemon: var RunQuotaDaemon): bool =
       return false
     raw in ["low", "normal", "ok", "warning", "warn", "critical", "crit"]
 
+proc setAsideText(daemon: RunQuotaDaemon): string =
+  ## "lease 12 (8.00 GiB), lease 15 (3.00 GiB) and one floor of 2.00 GiB":
+  ## what a light request held by the set-aside waits behind.
+  var parts: seq[string] = @[]
+  for id, bytes in daemon.memoryPass.setAsideFor.pairs:
+    parts.add("lease " & $id & " (" & gib(bytes) & ")")
+  parts.join(", ") & " and one floor of " &
+    gib(daemon.memoryPass.setAsideFloorBytes)
+
+proc hostMemoryAllows(daemon: var RunQuotaDaemon; leaseId: uint64;
+                      resources: ResourceVector;
+                      withinReservation = false): bool =
+  ## THE MEMORY-HEAVY GRANT RULE, asked only of a request the ledger would
+  ## grant now (`tryPromoteQueued` calls it after `fitsNow` or a reclaim
+  ## width, never before): that is the grant decision the spec charges one
+  ## sample to. A request that waits for the budget reads nothing, however
+  ## many passes it waits through. A request held here is recorded in the
+  ## pass (`memoryPass.held`), so its waiting diagnostic is this decision's
+  ## and costs no second read.
+  ##
+  ## STARVATION (`computeSetAside`, before the grants): memory set aside for
+  ## starved memory-heavy requests is taken off every judgement in the pass
+  ## -- a request below the threshold too, which then reads the sample
+  ## already taken -- except a request's own share. Otherwise lighter
+  ## requests could keep taking the memory it waits for.
+  ##
+  ## `withinReservation`: a grant within its class's reservation (the
+  ## reserved pass) is not held by a set-aside.
+  if not daemon.hostFitRuleApplies():
+    return true
+  if resources.memory.value < daemon.config.memoryPressureHeavyBytes.value:
+    # A light request reads nothing, unless memory is set aside in this pass
+    # (and then the sample is already read).
+    if daemon.memoryPass.setAsideBytes == 0'u64 or withinReservation:
+      return true
+    # ONE MAX-WAIT OF HOLDING IN ALL: once set-asides have held it that
+    # long, whichever leases and requests they were for, it is judged
+    # against the sample alone. New leases granted while a set-aside stands
+    # (a class's, within its reservation) start fresh cures of their own,
+    # and would otherwise chain the hold.
+    let now = monoMillis()
+    let maxWait = daemon.config.admissionMaxWaitMillis
+    var row = daemon.leases.getOrDefault(leaseId)
+    let heldTooLong = row.heldBySetAsideSinceMillis > 0'i64 and
+      maxWait > 0 and now - row.heldBySetAsideSinceMillis >= maxWait
+    let light =
+      if heldTooLong:
+        judgeLightFit(daemon.memoryPass.sample, resources.memory.value,
+          daemon.memoryPass.grantedBytes, 0'u64, "", heldTooLong = true)
+      else:
+        judgeLightFit(daemon.memoryPass.sample, resources.memory.value,
+          daemon.memoryPass.grantedBytes, daemon.memoryPass.setAsideBytes,
+          daemon.setAsideText())
+    if light.allowed:
+      return true
+    if row.heldBySetAsideSinceMillis == 0'i64 and
+        daemon.leases.hasKey(leaseId):
+      row.heldBySetAsideSinceMillis = max(1'i64, now)
+      daemon.leases[leaseId] = row
+    daemon.memoryPass.held[leaseId] = diagnostic(diagDenied,
+      "waiting on host memory", light.detail)
+    return false
+  let memory = daemon.passMemorySample()
+  if not memory.ok:
+    # The figures could not be read: an unavailable signal, judged as every
+    # unavailable pressure signal is.
+    if daemon.config.pressureRequired:
+      daemon.memoryPass.held[leaseId] = diagnostic(
+        diagDenied,
+        "waiting on host memory pressure",
+        "required memory-pressure signal unavailable from " &
+          memory.source & ": " & memory.detail
+      )
+      return false
+    return true
+  let own = daemon.memoryPass.setAsideFor.getOrDefault(leaseId, 0'u64)
+  # The OTHER requests' memory set aside that this one is judged against.
+  # The floor is not among it: this request's own judgement adds the floor
+  # once (one floor for all). A request that is itself set aside is judged
+  # against the shares of set-aside requests THIS PASS HAS ALREADY REACHED
+  # (and held), never those it has not: the table's order is the set-aside
+  # order computed before the grants, and the pass's own order can differ
+  # (fair shares re-rank owners after each grant, and the reserved pass
+  # changes the loads), so a request the pass reaches first must not wait
+  # on one it reaches later. Any other request is judged against every
+  # share.
+  var others = 0'u64
+  if not withinReservation:
+    for id, share in daemon.memoryPass.setAsideFor.pairs:
+      if id == leaseId:
+        continue
+      if own > 0'u64 and id notin daemon.memoryPass.reached:
+        continue
+      others = if others > high(uint64) - share: high(uint64)
+               else: others + share
+  let verdict = judgeMemoryFit(memory, resources.memory.value,
+    daemon.memoryPass.grantedBytes, daemon.config.memoryFloorBytes,
+    daemon.config.memoryWarningPct, daemon.config.memoryCriticalPct,
+    others)
+  if verdict.allowed:
+    # It is granted next (every caller grants on true): its share of the
+    # set-aside becomes a grant of the pass instead.
+    if own > 0'u64:
+      daemon.memoryPass.setAsideFor.del(leaseId)
+      if daemon.memoryPass.setAsideFor.len == 0:
+        daemon.memoryPass.setAsideBytes = 0'u64
+        daemon.memoryPass.setAsideFloorBytes = 0'u64
+      else:
+        daemon.memoryPass.setAsideBytes -= min(own,
+          daemon.memoryPass.setAsideBytes)
+    return true
+  daemon.memoryPass.held[leaseId] = diagnostic(diagDenied,
+    "waiting on host memory", verdict.detail)
+  false
+
 proc pressureAllows(daemon: var RunQuotaDaemon; resources: ResourceVector;
                     diagOut: var Diagnostic): bool =
   if resources.memory.value < daemon.config.memoryPressureHeavyBytes.value:
+    diagOut = okDiagnostic()
+    return true
+  if daemon.hostFitRuleApplies():
+    # Judged by `hostMemoryAllows`, once the ledger would grant the request.
     diagOut = okDiagnostic()
     return true
   let sample = daemon.configuredPressureSample()
@@ -1029,27 +2049,93 @@ proc pressureAllows(daemon: var RunQuotaDaemon; resources: ResourceVector;
     diagOut = okDiagnostic()
     true
 
-proc fitsNow(daemon: RunQuotaDaemon; resources: ResourceVector): bool =
+proc fitsNow(daemon: RunQuotaDaemon; resources: ResourceVector;
+             owner: string; judgeCpu = true; className = ""): bool =
+  ## Whether `resources` fit the ledger now, for `owner`'s pools. With
+  ## `judgeCpu = false` every dimension but CPU is judged: the question
+  ## asked for a request whose CPU is decided elsewhere (a reclaimed grant,
+  ## which is admitted against predicted CPU; a narrowing, which is what
+  ## frees CPU). Leaving CPU out matters, not only `resources.cpu = 0`: a
+  ## ledger already above its CPU budget (a reclaimed grant is charged to
+  ## it) would otherwise read as "memory, IO or a pool does not fit" when
+  ## nothing but CPU is short.
   var machine: MachineCapacity
   if not daemon.machineFor(resources.resolvedMachineId(), machine):
     return false
   let group = daemon.cpuShareGroupFor(machine)
   let usage = daemon.machineUsage.getOrDefault(machine.id, MachineUsage())
   let usedSharedCpu = daemon.cpuShareGroupUsage.getOrDefault(group.id, 0'u32)
-  if usage.cpu + resources.cpu.value > machine.cpuSlots.value:
+  # THE CPU BUDGETS WITH THE OVERSUBSCRIPTION TARGET, AND WHAT OTHER
+  # CLASSES' RESERVATIONS KEEP (`protectedFrom`), on the local machine.
+  var protectedCpu, protectedMemory: uint64
+  if machine.id == DefaultMachineId:
+    daemon.protectedFrom(className, protectedCpu, protectedMemory)
+  if judgeCpu and uint64(usage.cpu) + uint64(resources.cpu.value) +
+      protectedCpu > uint64(daemon.oversubscribed(machine.cpuSlots.value)):
     return false
-  if usedSharedCpu + resources.cpu.value > group.cpuSlots.value:
+  if judgeCpu and uint64(usedSharedCpu) + uint64(resources.cpu.value) +
+      protectedCpu > uint64(daemon.oversubscribed(group.cpuSlots.value)):
     return false
-  if usage.memory + resources.memory.value > machine.memoryBytes.value:
+  if usage.memory + resources.memory.value + protectedMemory >
+      machine.memoryBytes.value:
     return false
   if usage.ioSlots + resources.ioSlots(machine.ioSlots) > machine.ioSlots:
     return false
   for demand in resources.namedPools:
-    let cap = daemon.config.namedPoolCaps.getOrDefault(demand.name, 0'u32)
-    let used = daemon.namedPoolUsage.getOrDefault(demand.name, 0'u32)
+    let cap = daemon.config.poolCapFor(owner, demand.name)
+    let used = daemon.poolUsedBy(owner, demand.name)
     if used + demand.units > cap:
       return false
   true
+
+proc freeCpuFor(daemon: RunQuotaDaemon; resources: ResourceVector;
+                className = ""): uint32 =
+  ## The CPU a lease on `resources`' machine could still be granted now: the
+  ## smaller of what the machine's and its shared CPU group's budgets have
+  ## left. Saturating, so a ledger that is over its budget (a reload shrank
+  ## it under running leases) reads as nothing free, never as a wrap.
+  var machine: MachineCapacity
+  if not daemon.machineFor(resources.resolvedMachineId(), machine):
+    return 0'u32
+  let group = daemon.cpuShareGroupFor(machine)
+  let usage = daemon.machineUsage.getOrDefault(machine.id, MachineUsage())
+  let usedShared = daemon.cpuShareGroupUsage.getOrDefault(group.id, 0'u32)
+  var protectedCpu, protectedMemory: uint64
+  if machine.id == DefaultMachineId:
+    daemon.protectedFrom(className, protectedCpu, protectedMemory)
+  let machineCap = uint64(daemon.oversubscribed(machine.cpuSlots.value))
+  let groupCap = uint64(daemon.oversubscribed(group.cpuSlots.value))
+  let machineUsed = uint64(usage.cpu) + protectedCpu
+  let groupUsed = uint64(usedShared) + protectedCpu
+  let machineFree =
+    if machineCap > machineUsed: machineCap - machineUsed else: 0'u64
+  let groupFree = if groupCap > groupUsed: groupCap - groupUsed else: 0'u64
+  uint32(min(machineFree, groupFree))
+
+const SlotMilli = 1000'u32
+  ## Widths above a range's minimum move in whole slots: a jobserver serves
+  ## tokens, and a tool given `-j` or `--test-threads` takes a whole number,
+  ## so a fraction of a slot granted above the minimum would be held and
+  ## never used.
+
+proc rangedWidth(minimum, preferred, free: uint32): uint32 =
+  ## The widest value in `minimum .. preferred` within `free`, moving above
+  ## the minimum in whole slots; 0 when not even the minimum fits.
+  if minimum > free:
+    return 0'u32
+  let widest = min(preferred, free)
+  if widest == preferred:
+    return preferred
+  max(minimum, widest - widest mod SlotMilli)
+
+proc minimumResources(lease: LeaseRow): ResourceVector =
+  ## What a queued host lease needs in order to be granted at all: its
+  ## resources at its minimum width. Fitting, backfill and the starvation
+  ## hold are decided on this, so a ranged request is admitted exactly when
+  ## a fixed request of its minimum would be.
+  result = lease.resources
+  if lease.cpuMinMilli > 0'u32:
+    result.cpu = milliCpu(lease.cpuMinMilli)
 
 proc earliestQueuedBenchmarkId(daemon: RunQuotaDaemon): uint64 =
   var bestPriority = high(int)
@@ -1090,6 +2176,46 @@ proc waitingDiagnostic(daemon: var RunQuotaDaemon;
   var pressureDiagnostic: Diagnostic
   if not daemon.pressureAllows(lease.resources, pressureDiagnostic):
     return pressureDiagnostic
+  if daemon.memoryPass.held.hasKey(lease.id.value):
+    # Held by the memory-heavy grant rule in this pass: its figures.
+    return daemon.memoryPass.held[lease.id.value]
+  if lease.id.value in daemon.gateHeldIds and
+      lease.id.value in daemon.ioGateHeldIds:
+    # Held by both gates: the one timer lets it through past both.
+    return diagnostic(diagDenied, "waiting on CPU and I/O pressure",
+      "the CPU pressure gate is closed (last reading " &
+      $daemon.cpuPressure.lastSample.someAvg10Pct & "%) and so is the I/O " &
+      "pressure gate (last reading " &
+      $daemon.ioPressure.lastSample.someAvg10Pct & "%, and this request is " &
+      $lease.effectiveIoClass & (if lease.ioClassLearned: ", learned" else: "") &
+      "); a request held for admission.pressure-max-hold is let through, " &
+      "admission.pressure-hold-grants of them per interval")
+  if lease.id.value in daemon.ioGateHeldIds:
+    # Held by the I/O pressure gate: the disk is saturated and this request
+    # would add to its queue. Work that is not I/O-heavy goes ahead.
+    return diagnostic(diagDenied, "waiting on I/O pressure",
+      "the I/O pressure gate is closed (it closed above " &
+      "admission.io-pressure-high and opens below admission.io-pressure-low; " &
+      "last reading " & $daemon.ioPressure.lastSample.someAvg10Pct &
+      "%) and this request is " & $lease.effectiveIoClass &
+      (if lease.ioClassLearned: " (learned for its command)" else: "") &
+      "; a request held for admission.pressure-max-hold is let through, " &
+      "admission.pressure-hold-grants of them per interval")
+  if lease.id.value in daemon.gateHeldIds:
+    # Fits the ledger, held by the CPU pressure gate.
+    return diagnostic(diagDenied, "waiting on CPU pressure",
+      "the CPU pressure gate is closed (it closed above " &
+      "admission.pressure-high and opens below admission.pressure-low; " &
+      "last reading " & $daemon.cpuPressure.lastSample.someAvg10Pct &
+      "%) and RunQuota's leases hold at least admission.pressure-floor; " &
+      "a request held for admission.pressure-max-hold is let through, " &
+      "admission.pressure-hold-grants of them per interval")
+  if daemon.memoryPass.active and lease.id.value notin daemon.memoryPass.reached and
+      lease.queueDiagnostic.message in ["waiting on host memory",
+        "waiting on host memory pressure"]:
+    # Not reached by this pass (its decision limit): the last pass that
+    # judged it held it on host memory, and nothing since says otherwise.
+    return lease.queueDiagnostic
   diagnostic(diagDenied, "waiting for resource budget", "candidate does not fit current CPU, memory, IO, or pool budget")
 
 proc stateName(state: LeaseLifecycleState): string =
@@ -1113,8 +2239,30 @@ proc leaseDecision(lease: LeaseRow; kind: LeaseDecisionKind;
     leaseId: lease.id,
     kind: kind,
     resources: lease.resources,
-    diagnostic: if kind == leaseDecisionQueued: lease.queueDiagnostic else: diagnostic
+    diagnostic: if kind == leaseDecisionQueued: lease.queueDiagnostic else: diagnostic,
+    reclaimed: kind == leaseDecisionGranted and lease.reclaimed,
+    memoryCap:
+      if kind == leaseDecisionGranted: lease.memoryCap
+      else: GrantMemoryCap(known: false)
   )
+
+proc sendsMemoryCap(context: ConnectionContext): bool =
+  ## Whether this connection's client decodes a grant's memory-cap block: it
+  ## announced `MemoryCapMinor` or later in its `Hello`. An older client
+  ## refuses a grant with bytes after its flags, so it is sent none.
+  context.clientMinor >= MemoryCapMinor
+
+proc encodeDecisionsFor(context: ConnectionContext;
+                        msg: LeaseDecisionBatchMessage): string =
+  ## `encodeLeaseDecisionBatch`, with every decision's memory cap dropped for
+  ## a client that cannot decode it (`sendsMemoryCap`). The caps stay on the
+  ## lease rows either way; only what goes on this connection changes.
+  if context.sendsMemoryCap():
+    return encodeLeaseDecisionBatch(msg)
+  var stripped = msg
+  for decision in stripped.decisions.mitems:
+    decision.memoryCap = GrantMemoryCap(known: false)
+  encodeLeaseDecisionBatch(stripped)
 
 proc sessionsJson(daemon: RunQuotaDaemon): string =
   var ids: seq[uint64] = @[]
@@ -1129,9 +2277,634 @@ proc sessionsJson(daemon: RunQuotaDaemon): string =
     result.add("{" &
       "\"id\":" & $session.id.value & "," &
       "\"name\":" & jsonEscape(session.name) & "," &
-      "\"version\":" & jsonEscape(session.version) &
+      "\"version\":" & jsonEscape(session.version) & "," &
+      "\"session_group\":" &
+        jsonEscape(daemon.groupFor(session.groupKey).name) &
     "}")
   result.add("]}")
+
+proc sessionGroupsJson(daemon: RunQuotaDaemon): string =
+  ## Per-group grant, usage and wait counters, for `runquota status`.
+  ## INSPECTION OUTPUT ONLY: nothing reads it back, and it is not wire or
+  ## persistent state.
+  ##
+  ## "held" is what the group's granted leases reserve now; "granted
+  ## cpu-milli-seconds" integrates the reservations of leases that have
+  ## released theirs. Both are reservations: the daemon does not measure
+  ## process trees.
+  var keys: seq[string] = @[]
+  for key in daemon.sessionGroups.keys:
+    keys.add(key)
+  keys.sort()
+  let now = monoMillis()
+  result = "["
+  for i, key in keys:
+    let group = daemon.sessionGroups[key]
+    var queued = 0
+    var active = 0
+    var heldCpu = 0'u64
+    var heldMemory = 0'u64
+    var oldestWait = 0'i64
+    for lease in daemon.leases.values:
+      # A sub-lease holds part of its parent, which is counted already.
+      if lease.groupKey != key or lease.parentLeaseId != 0'u64:
+        continue
+      if lease.state == leaseStateQueued:
+        inc queued
+        oldestWait = max(oldestWait, now - lease.queuedAtMillis)
+      elif lease.state.isResourceActive:
+        inc active
+        heldCpu += uint64(lease.resources.cpu.value)
+        heldMemory += lease.resources.memory.value
+    if i > 0:
+      result.add(",")
+    result.add("{" &
+      "\"name\":" & jsonEscape(group.name) & "," &
+      "\"owner_uid\":" &
+        (if group.ownerKnown: $group.ownerUid else: "null") & "," &
+      "\"priority\":" & jsonEscape(sessionPriorityName(group.priority)) & "," &
+      "\"class\":" &
+        (if group.className.len > 0: jsonEscape(group.className)
+         else: "null") & "," &
+      "\"cache_deadline_unix_millis\":" &
+        (if group.cacheDeadlinePresent: $group.cacheDeadlineUnixMillis
+         else: "null") & "," &
+      "\"sessions\":" & $max(0, group.sessions) & "," &
+      "\"queued_leases\":" & $queued & "," &
+      "\"active_leases\":" & $active & "," &
+      "\"held_cpu_milli\":" & $heldCpu & "," &
+      "\"held_memory_bytes\":" & $heldMemory & "," &
+      "\"grants_total\":" & $group.grantsTotal & "," &
+      "\"granted_cpu_milli_seconds\":" &
+        $(group.grantedCpuMilliMillis div 1000'u64) & "," &
+      # The decayed figure `fair-share` orders by, without the committed
+      # term for what the group holds now (that is `held_cpu_milli`).
+      "\"recent_cpu_milli_seconds\":" &
+        $int64(group.recentCpuNow(now)) & "," &
+      "\"wait_total_millis\":" & $group.waitsTotalMillis & "," &
+      "\"wait_max_millis\":" & $group.waitMaxMillis & "," &
+      "\"oldest_queued_wait_millis\":" & $max(0'i64, oldestWait) &
+    "}")
+  result.add("]")
+
+var
+  metricsWrites: Atomic[int64]
+  metricsFailures: Atomic[int64]
+    ## The text file writer's record (`metricsWriterMain`): files written,
+    ## and attempts that failed. Atomics, so `runquota status` can read them
+    ## under the daemon lock without the writer ever taking that lock for
+    ## its own bookkeeping.
+  metricsErrorLock: Lock
+  metricsLastError: array[512, char]
+  metricsLastErrorLen = 0
+    ## Why the latest attempt failed, or empty once one succeeds. A fixed
+    ## buffer rather than a string: the writer thread fills it and request
+    ## threads read it, and a string allocated on one thread and freed on
+    ## another outlives its allocator's region when the writer stops (see
+    ## `runquota_core/process_owned`). It is reported in `runquota status`
+    ## rather than printed: the daemon's startup output is a fixed number
+    ## of lines, and the first write happens while it is still printing.
+
+initLock(metricsErrorLock)
+
+proc setMetricsError(message: string) =
+  acquire(metricsErrorLock)
+  try:
+    metricsLastErrorLen = min(message.len, metricsLastError.len)
+    for i in 0 ..< metricsLastErrorLen:
+      metricsLastError[i] = message[i]
+  finally:
+    release(metricsErrorLock)
+
+proc metricsError(): string =
+  acquire(metricsErrorLock)
+  try:
+    result = newString(metricsLastErrorLen)
+    for i in 0 ..< metricsLastErrorLen:
+      result[i] = metricsLastError[i]
+  finally:
+    release(metricsErrorLock)
+
+proc classFiguresFor(daemon: var RunQuotaDaemon;
+                     className: string): ptr ClassFigures =
+  ## The figures kept for `className`, created on first use; nil for no
+  ## class, or for a class the host file does not name once
+  ## `MaxTrackedClasses` such classes are kept (a client-chosen word must
+  ## not grow the daemon without bound).
+  if className.len == 0:
+    return nil
+  if not daemon.classFigures.hasKey(className):
+    if not daemon.config.reservations.hasKey(className):
+      var unconfigured = 0
+      for name in daemon.classFigures.keys:
+        if not daemon.config.reservations.hasKey(name):
+          inc unconfigured
+      if unconfigured >= MaxTrackedClasses:
+        inc daemon.classesUntracked
+        return nil
+    daemon.classFigures[className] = ClassFigures()
+  addr daemon.classFigures[className]
+
+proc applyPressureReport(daemon: var RunQuotaDaemon;
+                         msg: PressureReportMessage) =
+  ## Fold one report, from a connection that owns its session, into the
+  ## session's, its group's and the host's figures. EVERY FIGURE IS
+  ## CLIENT-SENT and is clamped before it is added: the wall time so that
+  ## the session's credited wall time never exceeds its age (plus a
+  ## second), *some* to the wall time, *full* to *some*, and each wait to the
+  ## session's age; every addition saturates. A client can misstate its own
+  ## pressure but cannot claim more held-up time than it has been connected,
+  ## however many reports it sends.
+  let now = monoMillis()
+  var session = addr daemon.sessions[msg.sessionId.value]
+  let sample = clampReport(msg.wallMicros, msg.someMicros, msg.fullMicros,
+    remainingWallMicros(now - session.registeredAtMillis,
+      session.pressure.wallMicros), msg.queueOnly)
+  session.pressure.noteReport(sample, now)
+  daemon.capacity.notePressureReport(session.groupKey, sample, now)
+  # AND THE CLASS'S, when the session's group has one: what a class's
+  # sessions report -- a pool's `class-queue` waits for its jobs among it --
+  # is published per class beside the per-group figures.
+  let groupKey = session.groupKey
+  let registeredAt = session.registeredAtMillis
+  let classFigures =
+    daemon.classFiguresFor(daemon.groupFor(groupKey).className)
+  if not classFigures.isNil:
+    classFigures.pressure.noteReport(sample, now)
+  for wait in msg.waits:
+    let kind = PressureWaitKindIndex(ord(wait.kind))
+    let length = clampWaitMillis(wait.lengthMillis, now - registeredAt)
+    daemon.sessions[msg.sessionId.value].pressure.noteWait(kind, length,
+      daemon.config.pressureLongWaitMillis)
+    daemon.capacity.notePressureWait(groupKey, kind, length,
+      daemon.config.pressureLongWaitMillis)
+    if not classFigures.isNil:
+      classFigures.pressure.noteWait(kind, length,
+        daemon.config.pressureLongWaitMillis)
+
+proc expectedUncontendedMillis(daemon: RunQuotaDaemon; lease: LeaseRow): uint64 =
+  ## The learned expected uncontended duration of `lease`'s command at its
+  ## granted width (`cpu_shape`), or 0 when none is known: no key, or no
+  ## uncontended run at that width that the daemon could judge.
+  if lease.commandStatsId.len == 0 or
+      not daemon.sessions.hasKey(lease.sessionId.value):
+    return 0'u64
+  let scope = daemon.sessions[lease.sessionId.value].sessionScope()
+  let key = estimateTableKey(scope, lease.commandStatsId)
+  if not daemon.cpuEstimates.hasKey(key):
+    return 0'u64
+  daemon.cpuEstimates[key].expectedDurationMillis(lease.resources.cpu.value)
+
+proc capacityCopy(daemon: RunQuotaDaemon): CapacityCopy =
+  ## What the capacity figures are computed from, copied. READ-ONLY: the
+  ## text file's writer calls this under the daemon lock from a thread that
+  ## must not change daemon-owned memory, and does the rest after releasing
+  ## the lock.
+  let now = monoMillis()
+  result = daemon.capacity.copyFor(daemon.liveLeaseFigures(now),
+    uint64(daemon.config.cpuSlots.value), now)
+  var names: seq[string] = @[]
+  for name in daemon.config.reservations.keys: names.add(name)
+  for name in daemon.classFigures.keys:
+    if name notin names: names.add(name)
+  names.sort()
+  for name in names:
+    result.classes.add((name: name, pressure:
+      daemon.classFigures.getOrDefault(name, ClassFigures()).pressure))
+  result.passesAbandoned = daemon.passesAbandoned
+  if daemon.hostFitRuleApplies() and daemon.lastMemorySampleMillis > 0 and
+      daemon.lastMemorySample.ok:
+    let sample = daemon.lastMemorySample
+    var usedPct = 0.0
+    let level = memoryLevel(sample.totalBytes, sample.availableBytes,
+      daemon.config.memoryWarningPct, daemon.config.memoryCriticalPct, usedPct)
+    result.hostMemory = HostMemoryFigures(sampled: true,
+      totalBytes: sample.totalBytes, availableBytes: sample.availableBytes,
+      level: (case level
+        of pressureWarning: 1
+        of pressureCritical: 2
+        else: 0),
+      sampleUnixMillis: daemon.lastMemorySampleUnixMillis)
+
+proc capacitySnapshot(copy: CapacityCopy): CapacitySnapshot =
+  ## The capacity figures, with the ambient sampler's latest reading (taken
+  ## under the sampler's lock, not the daemon's).
+  result = snapshot(copy)
+  var ambient = AmbientFigures()
+  ambient.available = latestAmbientCpu(ambient.busyPct, ambient.foreignPct,
+    ambient.atUnixMillis)
+  result.ambient = ambient
+
+proc pressureJson(daemon: RunQuotaDaemon; scope: PressureScope;
+                  groupName: string): string =
+  ## The `QueryPressure` answer, and the `pressure` member of `status
+  ## --json`: the host, the groups that have reported (optionally only those
+  ## named `groupName`), the open sessions that have reported, and the
+  ## classes (none exist yet). `groupName` limits both the groups and the
+  ## sessions to those of a group so named. Averages are decayed to now.
+  let snap = capacitySnapshot(daemon.capacityCopy())
+  let now = snap.nowMillis
+  result = "{\"long_wait_millis\":" & $daemon.config.pressureLongWaitMillis &
+    ",\"reports_refused\":" & $daemon.pressureReportsRefused &
+    ",\"scope\":" & jsonEscape($scope)
+  if scope in {psAll, psHost}:
+    result.add(",\"host\":{" & pressureFiguresJson(snap.hostPressure, now) &
+      "}")
+  if scope in {psAll, psGroups}:
+    result.add(",\"groups\":[")
+    var first = true
+    for group in snap.groups:
+      if not group.pressure.hasReports:
+        continue
+      if groupName.len > 0 and group.name != groupName:
+        continue
+      if not first:
+        result.add(",")
+      first = false
+      result.add("{\"owner_uid\":" &
+        (if group.ownerKnown: $group.ownerUid else: "null") &
+        ",\"name\":" & jsonEscape(group.name) & "," &
+        pressureFiguresJson(group.pressure, now) & "}")
+    result.add("]")
+  if scope == psAll:
+    var ids: seq[uint64]
+    for id, session in daemon.sessions.pairs:
+      if not session.pressure.hasReports:
+        continue
+      if groupName.len > 0:
+        # The same filter as the groups': only sessions of a group so named.
+        var ownerKnown: bool
+        var ownerUid: int64
+        var name: string
+        groupKeyParts(session.groupKey, ownerKnown, ownerUid, name)
+        if name != groupName:
+          continue
+      ids.add(id)
+    ids.sort()
+    result.add(",\"sessions\":[")
+    for i, id in ids:
+      let session = daemon.sessions[id]
+      if i > 0:
+        result.add(",")
+      var ownerKnown: bool
+      var ownerUid: int64
+      var name: string
+      groupKeyParts(session.groupKey, ownerKnown, ownerUid, name)
+      result.add("{\"session_id\":" & $id & ",\"name\":" &
+        jsonEscape(session.name) & ",\"group\":" & jsonEscape(name) &
+        ",\"owner_uid\":" & (if ownerKnown: $ownerUid else: "null") & "," &
+        pressureFiguresJson(session.pressure, now) & "}")
+    result.add("]")
+  if scope in {psAll, psClass}:
+    # PER CLASS, beside the groups: the pressure the class's sessions
+    # reported (a pool's `class-queue` waits for its jobs among it), and
+    # the class's lease queue time as the daemon measured it. Every class
+    # the host file reserves for is listed, reported or not.
+    result.add(",\"classes\":[")
+    var names: seq[string] = @[]
+    for name in daemon.config.reservations.keys: names.add(name)
+    for name in daemon.classFigures.keys:
+      if name notin names: names.add(name)
+    names.sort()
+    for i, name in names:
+      let figures = daemon.classFigures.getOrDefault(name, ClassFigures())
+      if i > 0: result.add(",")
+      result.add("{\"name\":" & jsonEscape(name) &
+        ",\"configured\":" & $daemon.config.reservations.hasKey(name) &
+        ",\"lease_waits\":{\"grants\":" & $figures.grants &
+          ",\"wait_total_millis\":" & $figures.waitTotalMillis &
+          ",\"wait_max_millis\":" & $figures.waitMaxMillis & "}," &
+        pressureFiguresJson(figures.pressure, now) & "}")
+    result.add("]")
+  result.add("}")
+
+proc metricsTextfileJson(config: DaemonConfig): string =
+  if config.metricsTextfilePath.len == 0:
+    return "null"
+  "{\"path\":" & jsonEscape(config.metricsTextfilePath) &
+    ",\"interval_millis\":" & $config.metricsIntervalMillis &
+    ",\"writes\":" & $metricsWrites.load(moRelaxed) &
+    ",\"failures\":" & $metricsFailures.load(moRelaxed) &
+    ",\"last_error\":" & (let e = metricsError();
+      if e.len == 0: "null" else: jsonEscape(e)) & "}"
+
+proc effectivePressureFloorMilli(daemon: RunQuotaDaemon): uint64 =
+  ## `admission.pressure-floor`, or its default: a quarter of the CPU
+  ## budget, at least one slot.
+  if daemon.config.pressureFloorMilli > 0'u32:
+    uint64(daemon.config.pressureFloorMilli)
+  else:
+    max(uint64(SlotMilli), uint64(daemon.config.cpuSlots.value) div 4'u64)
+
+proc effectivePressureHoldGrants(daemon: RunQuotaDaemon): uint32 =
+  ## `admission.pressure-hold-grants`, or its default: one per
+  ## `PressureHoldGrantsPerSlots` CPU slots of the budget, at least
+  ## `MinPressureHoldGrants`.
+  if daemon.config.pressureHoldGrantsLimit > 0'u32:
+    daemon.config.pressureHoldGrantsLimit
+  else:
+    max(MinPressureHoldGrants, uint32(uint64(daemon.config.cpuSlots.value) div
+      (uint64(SlotMilli) * uint64(PressureHoldGrantsPerSlots))))
+
+
+proc pressureHeldIds(daemon: RunQuotaDaemon): seq[uint64] =
+  ## Every request a pressure gate (CPU, I/O or both) held in the last
+  ## pass, once each and in id order: the set `gate_held` counts.
+  for id in daemon.gateHeldIds:
+    result.add(id)
+  for id in daemon.ioGateHeldIds:
+    if id notin daemon.gateHeldIds:
+      result.add(id)
+  result.sort()
+
+proc oldestGateHeldMillis(daemon: RunQuotaDaemon; now: int64): int64 =
+  ## How long the longest-held queued request has waited on the gate; -1
+  ## when none is held.
+  ## Only the requests the last pass held on the gate count: one that
+  ## waits on the ledger now is not waiting on pressure.
+  result = -1'i64
+  for id in daemon.pressureHeldIds():
+    if daemon.leases.hasKey(id):
+      let since = daemon.leases[id].gateHeldSinceMillis
+      if since > 0'i64:
+        result = max(result, now - since)
+
+proc admissionPredictionJson(daemon: RunQuotaDaemon): string =
+  ## Predictive admission and the CPU pressure gate, as in force.
+  let gate = daemon.cpuPressure
+  "{\"predictive\":" & $daemon.config.predictiveAdmission &
+    ",\"horizon_millis\":" & $daemon.config.admissionHorizonMillis &
+    ",\"pressure_high_pct\":" & $daemon.config.pressureHighPct &
+    ",\"pressure_low_pct\":" & $daemon.config.pressureLowPct &
+    ",\"host_busy_source\":" & jsonEscape(
+      if daemon.config.hostBusyFile.len > 0: daemon.config.hostBusyFile
+      else: "ambient sampler") &
+    ",\"cpu_pressure\":{\"source\":" &
+      jsonEscape(daemon.config.cpuPressureFile) &
+      ",\"read\":" & $gate.read &
+      ",\"available\":" & $gate.lastSample.available &
+      ",\"some_avg10_pct\":" & (if gate.lastSample.available:
+        $gate.lastSample.someAvg10Pct else: "null") &
+      ",\"detail\":" & jsonEscape(gate.lastSample.detail) &
+      ",\"gate_closed\":" & $gate.closed &
+      ",\"closures\":" & $gate.closures & "}" &
+    # DECLARED-WIDTH ADMISSION UNDER PRESSURE: the floor below which grants
+    # go on, the bound on a held request's wait, and what the gate held.
+    ",\"pressure_floor_milli\":" & $daemon.effectivePressureFloorMilli() &
+    ",\"pressure_max_hold_millis\":" & $daemon.config.pressureMaxHoldMillis &
+    ",\"pressure_hold_grants\":" & $daemon.effectivePressureHoldGrants() &
+    ",\"gate_held\":" & $daemon.gateHeldInLastPass &
+    ",\"gate_held_leases\":" & (
+      var ids = "["
+      for id in daemon.pressureHeldIds():
+        if ids.len > 1: ids.add(",")
+        ids.add($id)
+      ids & "]") &
+    ",\"gate_oldest_held_millis\":" & (
+      let oldest = daemon.oldestGateHeldMillis(monoMillis());
+      if oldest < 0: "null" else: $oldest) &
+    ",\"gate_timer_grants\":" & $daemon.gateTimerGrants &
+    ",\"reclaimed_granted\":" & $daemon.reclaimedGranted &
+    ",\"last_reclaim_decision\":" & jsonEscape(daemon.lastReclaimDecision) &
+    "}"
+
+proc ioPressureJson(daemon: RunQuotaDaemon): string =
+  ## The I/O pressure gate as in force: whether the signal is measured, its
+  ## source and last reading, the thresholds, the gate's state, and the
+  ## requests it held in the last pass. The timer it shares with the CPU
+  ## gate is reported once, under `admission_prediction`.
+  let gate = daemon.ioPressure
+  let available = gate.read and gate.lastSample.available
+  "{\"measured\":" & $daemon.config.ioPressureOn &
+    ",\"source\":" & jsonEscape(daemon.config.ioPressureFile) &
+    ",\"read\":" & $gate.read &
+    ",\"available\":" & $available &
+    # The 0..100 reading, whatever the platform; on Linux the avg10 of the
+    # PSI line named beside it.
+    ",\"reading_pct\":" &
+      (if available: $gate.lastSample.someAvg10Pct else: "null") &
+    ",\"psi_line\":" & jsonEscape(LinuxIoPressureLine) &
+    ",\"detail\":" & jsonEscape(gate.lastSample.detail) &
+    ",\"high_pct\":" & $daemon.config.ioPressureHighPct &
+    ",\"low_pct\":" & $daemon.config.ioPressureLowPct &
+    ",\"gate_closed\":" & $gate.closed &
+    ",\"closures\":" & $gate.closures &
+    ",\"held\":" & $daemon.ioGateHeldIds.len &
+    ",\"io_heavy_rate_bytes\":" & $daemon.config.ioHeavyRateBytes & "}"
+
+proc virtualMachinesJson(daemon: RunQuotaDaemon): string =
+  ## Every registered VM, with what it is charged and why
+  ## (`vm_records.virtualMachineJson`), ordered by lease id.
+  var ids: seq[uint64] = @[]
+  for id in daemon.virtualMachines.keys:
+    ids.add(id)
+  ids.sort()
+  let now = monoMillis()
+  result = "["
+  for i, id in ids:
+    if i > 0:
+      result.add(",")
+    let row = daemon.virtualMachines[id]
+    var state = "unknown"
+    var owner = "null"
+    var charged = row.chargeMilli
+    if daemon.leases.hasKey(id):
+      let lease = daemon.leases[id]
+      state = lease.state.stateName
+      if lease.peer.kind != peerIdentityUnavailable:
+        owner = $lease.peer.userId
+      if lease.state.isResourceActive:
+        charged = lease.resources.cpu.value
+    result.add(row.virtualMachineJson(now, state, owner, charged))
+  result.add("]")
+
+proc vmLinkJson(daemon: RunQuotaDaemon): string =
+  ## The host side of the link: whether this daemon accepts guest links,
+  ## and what it did with them.
+  "{\"vsock_port\":" &
+    (if daemon.config.vmLinkVsockPort == 0'u32: "null"
+     else: $daemon.config.vmLinkVsockPort) &
+    ",\"listening\":" & $daemon.vmLinkListening &
+    ",\"error\":" &
+      (if daemon.vmLinkError.len == 0: "null"
+       else: jsonEscape(daemon.vmLinkError)) &
+    ",\"links_accepted\":" & $daemon.vmLinksAccepted &
+    ",\"links_refused\":" & $daemon.vmLinksRefused &
+    ",\"reports_accepted\":" & $daemon.vmReportsAccepted &
+    ",\"reports_refused\":" & $daemon.vmReportsRefused & "}"
+
+proc classNames(daemon: RunQuotaDaemon): seq[string] =
+  ## Every class the daemon can say something about: configured, holding
+  ## capacity, waiting, or with figures. Sorted.
+  var names = initHashSet[string]()
+  for name in daemon.config.reservations.keys: names.incl(name)
+  for name in daemon.classUsage.keys: names.incl(name)
+  for name in daemon.classFigures.keys: names.incl(name)
+  for lease in daemon.leases.values:
+    if lease.className.len > 0 and lease.parentLeaseId == 0'u64 and
+        (lease.state == leaseStateQueued or lease.state.isResourceActive):
+      names.incl(lease.className)
+  for name in names: result.add(name)
+  result.sort()
+
+proc classesJson(daemon: RunQuotaDaemon): string =
+  ## Per class, for `runquota status --json`: its reservation, what its
+  ## leases hold on the local machine and how much of that is BORROWED
+  ## (above the reservation), what is PROTECTED for it now (kept from other
+  ## work: its idle reserved memory always, its idle reserved CPU when it
+  ## does not lend or has a request waiting), its queue, and its queue time
+  ## as the daemon measured it. Inspection output only.
+  let now = monoMillis()
+  result = "["
+  var first = true
+  for name in daemon.classNames():
+    let configured = daemon.config.reservations.hasKey(name)
+    let reservation =
+      if configured: daemon.config.reservations[name]
+      else: ClassReservation(lend: true)
+    let held = daemon.classUsage.getOrDefault(name, MachineUsage())
+    var queued = 0
+    var oldest = 0'i64
+    for lease in daemon.leases.values:
+      if lease.className == name and lease.parentLeaseId == 0'u64 and
+          lease.state == leaseStateQueued:
+        inc queued
+        oldest = max(oldest, now - lease.queuedAtMillis)
+    let idleCpu =
+      if reservation.cpuMilli > uint64(held.cpu):
+        reservation.cpuMilli - uint64(held.cpu)
+      else: 0'u64
+    let protectedCpu =
+      if not reservation.lend or name in daemon.classesWaiting: idleCpu
+      else: 0'u64
+    let figures = daemon.classFigures.getOrDefault(name, ClassFigures())
+    if not first: result.add(",")
+    first = false
+    result.add("{\"name\":" & jsonEscape(name) &
+      ",\"configured\":" & $configured &
+      ",\"reservation\":{\"cpu_milli\":" & $reservation.cpuMilli &
+        ",\"memory_bytes\":" & $reservation.memoryBytes &
+        ",\"lend\":" & $reservation.lend & "}" &
+      ",\"held_cpu_milli\":" & $held.cpu &
+      ",\"held_memory_bytes\":" & $held.memory &
+      ",\"borrowed_cpu_milli\":" &
+        $(uint64(held.cpu) - min(uint64(held.cpu), reservation.cpuMilli)) &
+      ",\"borrowed_memory_bytes\":" &
+        $(held.memory - min(held.memory, reservation.memoryBytes)) &
+      ",\"protected_cpu_milli\":" & $protectedCpu &
+      ",\"protected_memory_bytes\":" &
+        $(reservation.memoryBytes - min(reservation.memoryBytes,
+          held.memory)) &
+      ",\"queued_leases\":" & $queued &
+      ",\"oldest_queued_wait_millis\":" & $max(0'i64, oldest) &
+      ",\"grants_total\":" & $figures.grants &
+      ",\"wait_total_millis\":" & $figures.waitTotalMillis &
+      ",\"wait_max_millis\":" & $figures.waitMaxMillis & "}")
+  result.add("]")
+
+proc admissionClassesJson(daemon: RunQuotaDaemon): string =
+  ## The class keys in force, for `status` and `topology`.
+  "\"admission_oversubscription\":" &
+    jsonEscape(oversubscriptionText(daemon.config.oversubscriptionPermille)) &
+    ",\"cpu_grant_limit_milli\":" &
+      $daemon.oversubscribed(daemon.config.cpuSlots.value) &
+    ",\"classes_untracked\":" & $daemon.classesUntracked &
+    ",\"classes\":" & daemon.classesJson()
+
+proc budgetAndReservedJson(daemon: RunQuotaDaemon): string =
+  ## `"budget":{...},"reserved":{...}` (members): what the daemon enforces
+  ## now and what granted host leases hold of it, in one shape, so a
+  ## capacity tool reads occupancy as `reserved / budget` per member.
+  ##
+  ## THE BUDGET IN FORCE, read from `daemon.config` -- what admission reads --
+  ## so a host-configuration reload shows here at once. The local machine
+  ## (`DefaultMachineId`), which `normalizeTopology` copies into
+  ## `cpuSlots`/`memoryBytes`/`ioSlots`; the CPU is the configured budget,
+  ## not the oversubscribed grant limit (`cpu_grant_limit_milli`).
+  ##
+  ## POOLS ARE THE HOST-WIDE ONES (the host file's and `--pool`'s). A pool a
+  ## session declared is its owner's own (`recomputePoolCaps`): two owners'
+  ## `serial` are two pools with two caps, and one object of name to units
+  ## cannot hold both. `topology --json` lists those per owner. `reserved`
+  ## carries the units every owner holds of each host-wide pool.
+  ##
+  ## RESERVED is the ledger admission keeps (`applyLeaseResourceUsage`,
+  ## `setLeaseCharge`): each host lease at its current charge. Sub-leases are
+  ## carved out of their parent and never reach it, so they are not added
+  ## twice.
+  var names: seq[string] = @[]
+  for name in daemon.config.namedPoolCaps.keys:
+    names.add(name)
+  names.sort()
+  var budgetPools: seq[string] = @[]
+  var reservedPools: seq[string] = @[]
+  for name in names:
+    budgetPools.add(jsonEscape(name) & ":" &
+      $daemon.config.namedPoolCaps[name])
+    reservedPools.add(jsonEscape(name) & ":" &
+      $daemon.namedPoolUsage.getOrDefault(name, 0'u32))
+  let usage = daemon.machineUsage.getOrDefault(DefaultMachineId,
+    MachineUsage())
+  "\"budget\":{\"cpu_milli\":" & $daemon.config.cpuSlots.value &
+    ",\"memory_bytes\":" & $daemon.config.memoryBytes.value &
+    ",\"io_slots\":" & $daemon.config.ioSlots &
+    ",\"pools\":{" & budgetPools.join(",") & "}}" &
+    ",\"reserved\":{\"cpu_milli\":" & $usage.cpu &
+    ",\"memory_bytes\":" & $usage.memory &
+    ",\"io_slots\":" & $usage.ioSlots &
+    ",\"pools\":{" & reservedPools.join(",") & "}}"
+
+proc observationCaptureEnabled(daemon: RunQuotaDaemon): bool
+
+proc hostIdJson(daemon: RunQuotaDaemon): string =
+  ## The observation host id every row this daemon writes carries, or `null`
+  ## when it has none: capture off, the identity refused, or the store still
+  ## being verified (`installCapture` has not run). Never invented here.
+  if daemon.observationCaptureEnabled(): jsonEscape(daemon.observationHostId)
+  else: "null"
+
+proc statusJson(daemon: RunQuotaDaemon): string =
+  ## The `status` inspection subject: the wire status, as JSON, with the
+  ## session groups and the capacity figures beside it.
+  ##
+  ## The admission counters, the budget and the host id are members HERE and
+  ## not fields of the binary `DaemonStatus`: that message's decoder refuses
+  ## trailing bytes, so growing it would stop an older client reading a newer
+  ## daemon's status (Build-Engine-And-Scheduler.md §"Admission counters,
+  ## budget and host identity in `status --json`"). `host_id` comes first
+  ## after the wire members, so a reader scanning the text for it meets this
+  ## one before any nested object.
+  var base = inspectionStatusJson(daemon.status())
+  base.setLen(base.len - 1)
+  var order: seq[string] = @[]
+  for key in daemon.config.admissionOrder:
+    order.add(jsonEscape($key))
+  base & ",\"host_id\":" & daemon.hostIdJson() &
+    "," & daemon.admission.rejectedJson() &
+    ",\"admission_passes_abandoned\":" & $daemon.passesAbandoned &
+    "," & daemon.admission.waitJson() &
+    "," & daemon.budgetAndReservedJson() &
+    ",\"admission_max_wait_millis\":" &
+    $daemon.config.admissionMaxWaitMillis &
+    ",\"admission_order\":[" & order.join(",") & "]" &
+    ",\"admission_share_between_users\":" &
+      jsonEscape($daemon.config.shareBetweenUsers) &
+    "," & daemon.admissionClassesJson() &
+    ",\"session_groups\":" & daemon.sessionGroupsJson() &
+    ",\"capacity\":" & capacityJson(capacitySnapshot(daemon.capacityCopy()),
+      metricsTextfileJson(daemon.config)) &
+    ",\"pressure\":" & daemon.pressureJson(psAll, "") &
+    ",\"admission_prediction\":" & daemon.admissionPredictionJson() &
+    ",\"io_pressure\":" & daemon.ioPressureJson() &
+    # `[machine] write_bytes_per_sec`: reported, never admitted against.
+    ",\"write_bytes_per_sec\":" &
+      (if daemon.config.writeBytesPerSec > 0: $daemon.config.writeBytesPerSec
+       else: "null") &
+    # Registered VMs and what each is charged; the link listener (host) and
+    # this daemon's own link to its host (guest).
+    ",\"virtual_machines\":" & daemon.virtualMachinesJson() &
+    ",\"vm_link\":" & daemon.vmLinkJson() &
+    ",\"host_link\":" & hostLinkJson() & "}"
 
 proc leasesJson(daemon: RunQuotaDaemon; onlySession = sessionId(0)): string =
   var ids: seq[uint64] = @[]
@@ -1153,6 +2926,11 @@ proc leasesJson(daemon: RunQuotaDaemon; onlySession = sessionId(0)): string =
       "\"state\":" & jsonEscape(lease.state.stateName) & "," &
       "\"purpose\":" & jsonEscape(lease.purpose.purposeName) & "," &
       "\"resources\":" & inspectionResourceJson(lease.resources) & "," &
+      # THE CLASS THE I/O GATE JUDGES IT BY, beside the one it is charged
+      # by (`resources.io_class`, as the client sent it): a learned class
+      # is judged by the gate only and charges no IO slot.
+      "\"io_class\":" & jsonEscape($lease.effectiveIoClass) & "," &
+      "\"io_class_learned\":" & $lease.ioClassLearned & "," &
       "\"peak_memory_bytes\":" & $lease.peakMemoryBytes & "," &
       "\"process_count\":" & $lease.processCount & "," &
       # WHICH PROCESS A `supervisor_lost` LEASE IS WAITING FOR. Without it an
@@ -1162,22 +2940,53 @@ proc leasesJson(daemon: RunQuotaDaemon; onlySession = sessionId(0)): string =
       # daemon could not read the child's start time (pid-only judgement).
       "\"child_process_id\":" & $lease.childProcessId & "," &
       "\"child_start_stamp\":" & $lease.childStartStamp & "," &
+      # TRUE WHEN THE CLIENT RUNS IN ANOTHER PID NAMESPACE (a container's
+      # client on the host daemon): `child_process_id` is then the
+      # connection's peer process, watched in the child's place, not the pid
+      # the client reported (`watchedChildProcessId`).
+      "\"foreign_pid_namespace\":" & $lease.foreignPidNamespace & "," &
+      "\"parent_lease_id\":" & $lease.parentLeaseId & "," &
+      # NEGOTIATED WIDTH: the range asked for, the width granted, and for a
+      # resizable lease the target its jobserver follows and the width it
+      # last reported. `resources.cpu` is the charge, max(target, current).
+      "\"width\":{\"min_milli\":" & $lease.cpuMinMilli &
+        ",\"preferred_milli\":" & $lease.cpuPreferredMilli &
+        ",\"granted_milli\":" & $lease.grantCpuMilli &
+        ",\"resizable\":" & $lease.resizable &
+        ",\"target_milli\":" & $lease.cpuTargetMilli &
+        ",\"current_milli\":" & $lease.cpuCurrentMilli &
+        ",\"wanted_milli\":" & $lease.growWantedMilli & "}," &
+      # Granted into predicted slack (predictive admission): its tree runs
+      # at the lower weight.
+      "\"reclaimed\":" & $lease.reclaimed & "," &
+      "\"gate_timer_grant\":" & $lease.grantedOnGateTimer & "," &
+      # The registered VM this lease holds the shape of, or null.
+      "\"virtual_machine\":" &
+        (if daemon.virtualMachines.hasKey(id):
+           jsonEscape(daemon.virtualMachines[id].name)
+         else: "null") & "," &
       "\"diagnostic\":{\"code\":" & jsonEscape($lease.queueDiagnostic.code) &
         ",\"message\":" & jsonEscape(lease.queueDiagnostic.message) &
         ",\"detail\":" & jsonEscape(lease.queueDiagnostic.detail) & "}" &
     "}")
   result.add("]}")
 
-proc pinnedKeys*(flags: BudgetFlags): seq[string] =
+proc pinnedKeys*(config: DaemonConfig): seq[string] =
   ## The host-file keys a flag overrides for this launch, in the file's own
-  ## spelling (`HostConfigReloadedMessage.pinnedByFlags`).
-  if flags.machines:
+  ## spelling (`HostConfigReloadedMessage.pinnedByFlags`). The whole
+  ## `machine` table only under `--machine local=...` (`localMachinePinned`):
+  ## a `--machine` for other machines leaves the file's `[machine]` keys
+  ## the local budget, so only `--cpu-milli` and `--memory-bytes` pin them.
+  let flags = config.budgetFlags
+  if config.localMachinePinned:
     result.add("machine")
   else:
     if flags.memoryBytes.isSome:
       result.add("machine.memory_bytes")
     if flags.cpuSlots.isSome:
       result.add("machine.cpu_milli")
+  if flags.admissionMaxWaitMillis.isSome:
+    result.add("admission.max-wait")
   var names: seq[string] = @[]
   for name in flags.pools.keys:
     names.add(name)
@@ -1218,24 +3027,53 @@ proc topologyJson(daemon: RunQuotaDaemon): string =
   # WHERE THE BUDGET CAME FROM, beside the budget. A machine row alone does
   # not say whether 94 GiB is the operator's file, a flag, or the 75% default,
   # and that is the first question a refused lease raises.
-  var poolNames: seq[string] = @[]
+  #
+  # A HOST-WIDE pool (file or flag) is one row. A DECLARED pool is one row
+  # per owner that declares it, carrying `owner` -- the owner id from peer
+  # credentials, `null` for a transport that reported none -- because two
+  # owners' pools of one name are different pools with different caps. An
+  # owner's declaration of a name the file or a flag sizes is not listed:
+  # it is not in force while that lasts.
+  var pools: seq[tuple[name, owner: string; declared: bool]] = @[]
   for name in daemon.config.namedPoolCaps.keys:
-    poolNames.add(name)
-  poolNames.sort()
+    pools.add((name: name, owner: "", declared: false))
+  for owner, declared in daemon.config.declaredPools:
+    for name in declared.keys:
+      if not daemon.config.isHostWidePool(name):
+        pools.add((name: name, owner: owner, declared: true))
+  pools.sort(proc (a, b: tuple[name, owner: string; declared: bool]): int =
+    result = cmp(a.name, b.name)
+    if result == 0:
+      result = cmp(a.owner, b.owner))
   result.add("],\"pools\":[")
-  for i, name in poolNames:
+  for i, pool in pools:
     if i > 0:
       result.add(",")
-    result.add("{\"name\":" & jsonEscape(name) & ",\"units\":" &
-      $daemon.config.namedPoolCaps[name] & ",\"source\":" &
-      jsonEscape(daemon.config.poolCapSource(name)) & "}")
+    result.add("{\"name\":" & jsonEscape(pool.name) & ",\"units\":" &
+      $daemon.config.poolCapFor(pool.owner, pool.name) & ",\"source\":" &
+      jsonEscape(daemon.config.poolCapSource(pool.name, pool.owner)))
+    if pool.declared:
+      result.add(",\"owner\":" &
+        (if pool.owner == "?": "null" else: jsonEscape(pool.owner)))
+    result.add("}")
+  # THE CLASS KEYS IN FORCE, beside the budget they divide.
+  result.add("],\"admission_oversubscription\":" &
+    jsonEscape(oversubscriptionText(daemon.config.oversubscriptionPermille)) &
+    ",\"reservations\":[")
+  var firstReservation = true
+  for name, reservation in daemon.config.reservations.pairs:
+    if not firstReservation: result.add(",")
+    firstReservation = false
+    result.add("{\"class\":" & jsonEscape(name) & ",\"cpu_milli\":" &
+      $reservation.cpuMilli & ",\"memory_bytes\":" &
+      $reservation.memoryBytes & ",\"lend\":" & $reservation.lend & "}")
   result.add("],\"host_config\":{" &
     "\"path\":" & jsonEscape(daemon.config.hostConfigPath) & "," &
     "\"source\":" & jsonEscape(daemon.config.hostConfigSource) & "," &
     "\"reloads\":" & $daemon.hostConfigReloads & "," &
     "\"reloads_refused\":" & $daemon.hostConfigReloadsRefused & "," &
     "\"pinned_by_flags\":[")
-  for i, key in daemon.config.budgetFlags.pinnedKeys:
+  for i, key in daemon.config.pinnedKeys:
     if i > 0:
       result.add(",")
     result.add(jsonEscape(key))
@@ -1246,21 +3084,157 @@ proc estimatesJson(daemon: RunQuotaDaemon): string =
   for key in daemon.estimates.keys:
     keys.add(key)
   keys.sort()
+  # DECLARATIONS ARE LISTED APART FROM THE LEARNED ROWS, so nothing is
+  # skipped and nothing is mistaken for something else: a declaration row
+  # holds no learned figure, and listing it among the learned rows would
+  # show a command with a zero admission figure that was never measured.
+  # Every learned row carries its scope (the launching session's name).
   result = "{\"estimates\":["
-  for i, key in keys:
-    if i > 0:
-      result.add(",")
+  var first = true
+  for key in keys:
     let row = daemon.estimates[key]
+    if row.scope == DeclarationScope:
+      continue
+    if not first:
+      result.add(",")
+    first = false
     result.add("{" &
       "\"scope\":" & jsonEscape(row.scope) & "," &
       "\"command_stats_id\":" & jsonEscape(row.commandStatsId) & "," &
       "\"conservative_memory_bytes\":" & $row.conservativeMemoryBytes & "," &
       "\"recent_peak_memory_bytes\":" & $row.recentPeakMemoryBytes & "," &
-      "\"sample_count\":" & $row.sampleCount &
+      "\"sample_count\":" & $row.sampleCount & "," &
+      "\"last_outcome\":" & $row.lastOutcome & "," &
+      "\"max_observed_peak_bytes\":" & $row.maxObservedPeakBytes & "," &
+      "\"declared_cap_bytes\":" & $row.declaredCapBytes & "," &
+      "\"declared_by_uid\":" & $row.declaredByUid & "," &
+      "\"declared_unix_millis\":" & $row.declaredUnixMillis & "," &
+      "\"last_breach_cap_bytes\":" & $row.lastBreachCapBytes & "," &
+      "\"last_breach_peak_bytes\":" & $row.lastBreachPeakBytes & "," &
+      "\"last_breach_unix_millis\":" & $row.lastBreachUnixMillis &
     "}")
+  result.add("],\"declarations\":[")
+  first = true
+  for key in keys:
+    let row = daemon.estimates[key]
+    if row.scope != DeclarationScope:
+      continue
+    if not first:
+      result.add(",")
+    first = false
+    result.add("{" &
+      "\"command_stats_id\":" & jsonEscape(row.commandStatsId) & "," &
+      "\"declared_cap_bytes\":" & $row.declaredCapBytes & "," &
+      "\"declared_by_uid\":" & $row.declaredByUid & "," &
+      "\"declared_unix_millis\":" & $row.declaredUnixMillis &
+    "}")
+  result.add("],\"cpu_estimates\":[")
+  var cpuKeys: seq[string] = @[]
+  for key in daemon.cpuEstimates.keys:
+    cpuKeys.add(key)
+  cpuKeys.sort()
+  for i, key in cpuKeys:
+    if i > 0:
+      result.add(",")
+    let estimate = daemon.cpuEstimates[key]
+    var shapeText = ""
+    if estimate.hasShape:
+      let points = estimate.shape()
+      for k, value in points:
+        if k > 0:
+          shapeText.add(",")
+        shapeText.add($value)
+    var widthsText = ""
+    for j, width in estimate.widths():
+      if j > 0:
+        widthsText.add(",")
+      widthsText.add("{\"cpu_milli\":" & $width &
+        ",\"expected_duration_millis\":" &
+        $estimate.expectedDurationMillis(width) & "}")
+    var ioShapeText = ""
+    if estimate.hasIoShape:
+      for k, value in estimate.ioShape():
+        if k > 0:
+          ioShapeText.add(",")
+        ioShapeText.add($value)
+    result.add("{\"key\":" & jsonEscape(key) & "," &
+      "\"totals_seen\":" & $estimate.totalsSeen & "," &
+      # The learned I/O figures and the class they give at this host's
+      # `admission.io-heavy-rate`.
+      "\"io_learned\":" & $estimate.ioLearned & "," &
+      "\"conservative_io_rate_bytes\":" &
+        (if estimate.ioLearned: $estimate.conservativeIoRateBytes()
+         else: "null") & "," &
+      "\"conservative_io_wait_permille\":" &
+        (if estimate.ioWaitMeasured: $estimate.conservativeIoWaitPermille()
+         else: "null") & "," &
+      "\"learned_io_class\":" & jsonEscape(
+        $estimate.learnedIoClass(daemon.config.ioHeavyRateBytes)) & "," &
+      "\"io_shape_kib_per_sec\":" &
+        (if estimate.hasIoShape: "[" & ioShapeText & "]" else: "null") & "," &
+      "\"conservative_cpu_millis\":" & $estimate.conservativeCpuMillis() & "," &
+      "\"profiles_folded\":" & $estimate.profilesFolded & "," &
+      "\"contended_skipped\":" & $estimate.contendedSkipped & "," &
+      "\"unjudged_skipped\":" & $estimate.unjudgedSkipped & "," &
+      "\"shape_milli_cpu\":" & (if estimate.hasShape: "[" & shapeText & "]"
+                                 else: "null") & "," &
+      "\"expected_duration_by_width\":[" & widthsText & "]}")
   result.add("]}")
 
+proc hostMemoryPressureJson(daemon: RunQuotaDaemon): string =
+  ## The `pressure` inspection subject under the memory-heavy grant rule:
+  ## the source in use and THE LAST SAMPLE a grant decision took. Status
+  ## does not sample -- the rule's cost is one read per memory-heavy
+  ## decision and nothing between them -- so before the first such decision
+  ## the level is `notSampled` and `last_sample` is null.
+  let sample = daemon.lastMemorySample
+  let sampled = daemon.lastMemorySampleMillis > 0
+  var level = "notSampled"
+  var diagnosticText = "no memory-heavy request decided yet"
+  var available = true
+  var lastSample = "null"
+  let source =
+    if sampled: sample.source
+    else:
+      when defined(linux): "linux-proc-meminfo"
+      elif defined(macosx): "macos-host-statistics"
+      else: "host"
+  if sampled and not sample.ok:
+    level = $pressureUnavailable
+    available = false
+    diagnosticText = "host memory pressure unavailable: " & sample.detail
+  elif sampled:
+    var usedPct = 0.0
+    let sampleLevel = memoryLevel(sample.totalBytes, sample.availableBytes,
+      daemon.config.memoryWarningPct, daemon.config.memoryCriticalPct, usedPct)
+    level = $sampleLevel
+    diagnosticText =
+      if sampleLevel == pressureLow: "ok"
+      else: "host memory pressure is " & levelName(sampleLevel)
+    lastSample = "{\"age_millis\":" &
+      $max(0'i64, monoMillis() - daemon.lastMemorySampleMillis) &
+      ",\"total_bytes\":" & $sample.totalBytes &
+      ",\"available_bytes\":" & $sample.availableBytes &
+      ",\"base_available_bytes\":" & $sample.baseAvailableBytes &
+      ",\"reclaimable_cache_bytes\":" & $sample.reclaimableCacheBytes &
+      ",\"used_pct\":" & formatFloat(usedPct, ffDecimal, 2) &
+      ",\"level\":" & jsonEscape($sampleLevel) & "}"
+  "{\"pressure\":{\"level\":" & jsonEscape(level) & "," &
+    "\"available\":" & $available & "," &
+    "\"required\":" & $(daemon.config.pressureRequired) & "," &
+    "\"source\":" & jsonEscape(source) & "," &
+    "\"diagnostic\":" & jsonEscape(diagnosticText) & "," &
+    "\"fit_rule\":true," &
+    "\"heavy_bytes\":" & $daemon.config.memoryPressureHeavyBytes.value & "," &
+    "\"floor_bytes\":" & $daemon.config.memoryFloorBytes & "," &
+    "\"warning_pct\":" & $daemon.config.memoryWarningPct & "," &
+    "\"critical_pct\":" & $daemon.config.memoryCriticalPct & "," &
+    "\"samples\":" & $daemon.memorySamples & "," &
+    "\"last_sample\":" & lastSample & "}}"
+
 proc pressureJson(daemon: var RunQuotaDaemon): string =
+  if daemon.hostFitRuleApplies():
+    return daemon.hostMemoryPressureJson()
   let sample = daemon.configuredPressureSample()
   "{\"pressure\":{\"level\":" & jsonEscape($sample.level) & "," &
     "\"available\":" & $(sample.available) & "," &
@@ -1501,6 +3475,23 @@ proc ambientSamplingJson(intervalMillis: int): string =
     "\"failures\":" & $ambientSampleFailures() &
   "}"
 
+proc daemonMeasurementsJson(config: DaemonConfig): string =
+  let taken = daemonMeasurements(config)
+  result = "{"
+  var first = true
+  for m in Measurement:
+    if not first:
+      result.add(',')
+    first = false
+    let info = measurementRegistry[m]
+    let state =
+      if not info.implemented: "not-implemented"
+      elif info.side == measuredByClient: "client"
+      elif m in taken: "on"
+      else: "off"
+    result.add("\"" & $m & "\":\"" & state & "\"")
+  result.add('}')
+
 proc observationsJson(daemon: RunQuotaDaemon): string =
   ## The write path's own honesty, readable from outside the daemon.
   ##
@@ -1593,9 +3584,18 @@ proc observationsJson(daemon: RunQuotaDaemon): string =
     # dropped estimate and a reader cannot derive either from the other.
     "\"estimate_write_failures\":" & $estimateWriteFailures() & "," &
     "\"estimate_write_failed_rows\":" & $estimateWriteFailedRows() & "," &
+    # ROWS THE WRITER COMMITTED: how often the store is actually written,
+    # which the refresh interval keeps below the finish rate.
+    "\"estimate_rows_written\":" & $estimateRowsWritten() & "," &
     aggregatePublicationJson() & "," &
     retentionJson(daemon.config.retentionSweepIntervalMillis) & "," &
-    ambientSamplingJson(daemon.config.ambientSampleIntervalMillis) &
+    ambientSamplingJson(daemon.config.ambientSampleIntervalMillis) & "," &
+    # THE MEASUREMENT SWITCHES IN FORCE, every registered name, so a caller
+    # that turned one off (the overhead gate, first of all) can confirm the
+    # daemon it is measuring is the one it configured rather than assume it.
+    # Client-side measurements are switched in the client and reported
+    # here as `client`.
+    "\"measurements\":" & daemonMeasurementsJson(daemon.config) &
   "}}"
 
 # ---------------------------------------------------------------------------
@@ -1646,6 +3646,122 @@ proc statsOwnerUid(context: ConnectionContext): Option[int64] =
   ## holds for that user's rows.
   ownerIdOf(context.peer)
 
+const
+  DefaultSizingSinceMillis = 30'i64 * 24 * 3600 * 1000
+    ## `--since 30d`, the specification's default window.
+  SizingExportPageBytes = 768 * 1024
+    ## How much of the sizing export one answer carries. Below the 1 MiB
+    ## frame limit with room for the envelope; a larger export is read in
+    ## pages (`offset`).
+
+proc sizingAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
+                  msg: QuerySizingMessage; refusal: var string): string =
+  ## Answers `QuerySizing` (the replay is ``sizing_replay``'s numbered
+  ## definition). ``refusal`` is set, and nothing answered,
+  ## for a query the daemon cannot answer as asked (no project for a
+  ## replay, an N of 0).
+  if msg.what in {swSizing, swExport} and msg.project.len == 0:
+    refusal = "a sizing replay or export needs --project"
+    return ""
+  if msg.what == swSizing:
+    if msg.cpus.len == 0:
+      refusal = "a sizing replay needs --cpus N[,N...]"
+      return ""
+    for n in msg.cpus:
+      if n == 0'u32 or n > 1_000_000'u32:
+        refusal = "--cpus takes counts from 1 to 1000000, got " & $n
+        return ""
+  let q =
+    if msg.quantilePpm == 0'u32: DefaultSizingQuantile
+    else: float64(msg.quantilePpm) / 1_000_000.0
+  let now = unixMillisNow()
+  let since =
+    if msg.sinceMillis == 0'u64: DefaultSizingSinceMillis
+    else: int64(min(msg.sinceMillis, uint64(high(int64) div 2)))
+  var openRuns = initHashSet[string]()
+  for id in daemon.sessions.keys:
+    if daemon.observationRunIds.hasKey(id):
+      openRuns.incl(daemon.observationRunIds[id])
+  let query = SizingQuery(project: msg.project, entryPoint: msg.entryPoint,
+    sinceUnixMillis: max(0'i64, now - since), allUsers: msg.allUsers,
+    ownerUid: statsOwnerUid(context), allProfiles: msg.allProfiles,
+    currentProfile: daemon.observationProfileId, openRunIds: openRuns)
+  let hostWrite =
+    if daemon.config.writeBytesPerSec > 0: some(daemon.config.writeBytesPerSec)
+    else: none(int64)
+  # A query sees what has been recorded. The writer and the ambient samples
+  # the baseline is read from were drained BEFORE this request took the
+  # daemon-wide lock (`drainBeforeAnswering`), not here.
+  let capture = daemon.observationCaptureEnabled()
+  # BOUNDED WORK ON THE REQUEST PATH: the read keeps at most
+  # `MaxSizingRuns` runs and `MaxSizingExecutions` executions (the newest),
+  # the replay spends at most `DefaultReplayWorkBudget`, and each answer
+  # says when either cut something (`read_truncated`, `over_budget`).
+  let read =
+    if capture: daemon.observationStore.readSizingRuns(query)
+    else: SizingRead()
+  let runs = read.runs
+  var ambientTruncated = false
+  case msg.what
+  of swProfile:
+    let status =
+      if not capture: sasCaptureOff
+      elif runs.len == 0: sasNoRuns
+      else: sasOk
+    profileAnswerJson(runs, status, query, q, hostWrite, read.truncated)
+  of swSizing:
+    var cpus: seq[int] = @[]
+    for n in msg.cpus:
+      cpus.add(int(n))
+    let ambient = daemon.observationStore.readAmbientPoints(runs,
+      ambientTruncated)
+    let figures = computeSizing(runs, ambient, cpus, q,
+      daemon.observationProfileId, msg.allProfiles)
+    let status =
+      if not capture: sasCaptureOff
+      elif figures.exclusions[exIncluded] == 0: sasNoRuns
+      else: sasOk
+    var extra: seq[string] = @[]
+    if not capture:
+      extra.add("capture is OFF on this daemon: nothing has been recorded " &
+        "and nothing will be. 'runquotad --measurement capture=on' turns " &
+        "it on.")
+    sizingAnswerJson(figures, status, query, q, hostWrite, extra,
+      read.truncated or ambientTruncated)
+  of swExport:
+    let ambient = daemon.observationStore.readAmbientPoints(runs,
+      ambientTruncated)
+    let policy =
+      case msg.redaction
+      of srDefault: rpDefault
+      of srStrict: rpStrict
+      of srNone: rpNone
+    # Every page re-reads the same bounded set, so a page costs at most
+    # what one answer costs, however far into the export it asks.
+    let lines = sizingExportLines(runs, ambient, query, policy, now,
+      read.truncated or ambientTruncated)
+    var page: seq[string] = @[]
+    var size = 0
+    var next = int(msg.offset)
+    while next < lines.len:
+      # Measured as it will travel: escaped, inside the envelope.
+      let escaped = jsonString(lines[next])
+      if page.len > 0 and size + escaped.len > SizingExportPageBytes:
+        break
+      size += escaped.len + 1
+      page.add(escaped)
+      inc next
+    var body = "{\"status\":" & jsonString($(
+      if not capture: sasCaptureOff
+      elif runs.len == 0: sasNoRuns
+      else: sasOk)) & ",\"total\":" & $lines.len &
+      ",\"next\":" & (if next < lines.len: $next else: "null") &
+      ",\"lines\":["
+    for i, line in page:
+      if i > 0: body.add(",")
+      body.add(line)
+    body & "]}"
+
 proc exportRowJson(columns: seq[ExportColumn];
                    cells: seq[ExportCell]): string =
   ## One execution as one JSON object.
@@ -1679,10 +3795,11 @@ proc statsAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
     else:
       none(string)
   # A query must see what the daemon has already recorded. The observation
-  # queue is drained in the background, so without this a `repro stats`
+  # queue is drained in the background, so without a drain a `repro stats`
   # immediately after a build would report the build's own executions as
   # missing -- indistinguishable, to the caller, from never having run.
-  flushObservationWriter()
+  # That drain happened BEFORE this request took the daemon-wide lock
+  # (`drainBeforeAnswering`); it must not happen here.
 
   result = StatsResponseMessage(
     subject: request.subject,
@@ -1830,7 +3947,7 @@ proc inspectionJson(daemon: var RunQuotaDaemon;
   of "explain":
     daemon.leasesJson(request.sessionId)
   of "status":
-    inspectionStatusJson(daemon.status())
+    daemon.statusJson()
   of "estimates":
     daemon.estimatesJson()
   of "pressure":
@@ -1845,7 +3962,8 @@ proc observeHelloPeer*(connection: LocalConnection): HelloPeer =
   ## WITHOUT the daemon-wide lock -- see ``HelloPeer``. Called once per
   ## connection, before its Hello is handled.
   let identity = connection.peerIdentity()
-  HelloPeer(identity: identity, ownerName: observePeerOwner(identity).name)
+  HelloPeer(identity: identity, ownerName: observePeerOwner(identity).name,
+            namespaces: observePeerNamespaces(identity))
 
 proc noteOwner(daemon: var RunQuotaDaemon; principal: OwnerPrincipal;
                name: Option[string]): string =
@@ -1887,7 +4005,34 @@ proc handleHello(daemon: var RunQuotaDaemon; connection: var LocalConnection;
   # rather than corrected: a client that declares somebody else's uid is
   # either broken or lying, and neither is a connection to keep serving.
   let peer = helloPeer.identity
-  if peer.kind != peerIdentityUnavailable and hello.userId != peer.userId:
+  # A CLIENT IN ANOTHER NAMESPACE SPEAKS IN ITS OWN IDS. A container's client
+  # reaches this daemon through a forwarded socket, and the uid it declares
+  # is a container uid while the peer credentials name the host uid of
+  # whatever connected (the forwarding proxy, or the container's mapped
+  # root). The comparison below would refuse every such client, so a client
+  # in another USER namespace is excused from it -- and only from it: its
+  # owner is still the peer credential, as for everybody, and the uid it
+  # declared is not even recorded, so the excuse cannot attribute anything
+  # to anybody. Its pids are not the daemon's either; see
+  # `foreignPidNamespace` and LeaseRunning.
+  #
+  # The namespaces are the KERNEL's where it can tell, never the client's
+  # word against it: a client that is itself the peer and claims namespaces
+  # the kernel says it does not have is refused here (`peer_namespaces`).
+  let claimed = parseClientNamespaces(hello.desiredCapabilities)
+    .differenceFrom(daemon.namespaces)
+  let verdict = judgeNamespaces(claimed, helloPeer.namespaces,
+    peerIsClient = peer.kind == peerIdentityProcess and
+      peer.processId == hello.processId)
+  if verdict.refusal.len > 0:
+    connection.sendError(frame.header.requestId, diagnostic(diagDenied,
+      verdict.refusal,
+      "namespace tokens describe the client; the daemon checks them " &
+        "against the peer's /proc/<pid>/status NSpid, ns/user and uid_map"))
+    return false
+  let difference = verdict.difference
+  if peer.kind != peerIdentityUnavailable and not difference.user and
+      hello.userId != peer.userId:
     connection.sendError(frame.header.requestId, diagnostic(diagDenied,
       "client declared uid " & $hello.userId &
         " but its peer credentials say uid " & $peer.userId,
@@ -1932,13 +4077,41 @@ proc handleHello(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     daemonId: daemon.config.daemonId,
     daemonVersion: daemon.config.version,
     capabilities: effectiveCaps,
-    flow: defaultFlowControlLimits()
+    flow: defaultFlowControlLimits(),
+    # THE CONNECTION'S CLASS, on a class socket only: the shared socket's
+    # answer stays the bytes a minor-12 client decodes.
+    connectionClass: context.socketClass
   )
   connection.sendResponse(rqHelloOk, frame.header.requestId, encodeHelloOk(helloOk))
   context.supervisorProcessId = hello.processId
-  context.supervisorUserId = hello.userId
+  # The declared uid of a client excused above is its own namespace's and
+  # means nothing here: keep the peer's instead of a value the client chose.
+  context.supervisorUserId =
+    if difference.user and peer.kind != peerIdentityUnavailable: peer.userId
+    else: hello.userId
   context.peer = peer
+  context.foreignPidNamespace = difference.pid
+  # WHAT THIS CLIENT DECODES, from its own announcement: a client that
+  # announces nothing is older than the announcement and is sent the bytes
+  # such a client expects.
+  context.clientMinor = announcedClientMinor(hello.desiredCapabilities)
   true
+
+proc benchmarkPermitted(daemon: RunQuotaDaemon; sessionId: SessionId): bool =
+  ## Whether the session's peer may hold the whole host to itself
+  ## (`runquota_daemon/benchmark_policy`).
+  let ownerId =
+    when defined(posix): int64(getuid())
+    else: currentProcessOwnerId().get(-1'i64)
+  daemon.sessions[sessionId.value].peer.benchmarkAllowed(ownerId,
+    daemon.config.benchmarkAllowedUsers, daemon.config.benchmarkAllowedGroups)
+
+proc benchmarkRefusal(daemon: RunQuotaDaemon): Diagnostic =
+  diagnostic(diagDenied,
+    "this user may not take a benchmark lease on this host",
+    "a benchmark lease stops every other grant; the host file's [benchmark] " &
+    "allowed-users or allowed-groups must name the caller (the daemon's own " &
+    "user and root are always allowed); " & daemon.refusedByText())
 
 proc createQueuedLease(daemon: var RunQuotaDaemon; sessionId: SessionId;
                        clientCandidateId: uint64; label: string;
@@ -1950,6 +4123,17 @@ proc createQueuedLease(daemon: var RunQuotaDaemon; sessionId: SessionId;
   inc daemon.nextLeaseId
   let queueOrder = daemon.nextQueueOrder
   inc daemon.nextQueueOrder
+  # THE GROUP'S PLACE IN ARRIVAL ORDER is taken by the first request it makes
+  # after having nothing queued or running, and kept while it stays busy.
+  # Every caller runs an admission pass before the daemon reads its next
+  # message, and one message comes from one session, so no two groups ever
+  # become busy within one admission pass: the order between groups is
+  # exactly the order in which they became busy, with no ties to break.
+  if session.groupKey.len > 0 and
+      daemon.sessionGroups.hasKey(session.groupKey) and
+      (daemon.sessionGroups[session.groupKey].busySince == 0'u64 or
+        not daemon.groupIsBusy(session.groupKey, high(uint64))):
+    daemon.sessionGroups[session.groupKey].busySince = queueOrder + 1'u64
   result = LeaseRow(
     id: id,
     sessionId: sessionId,
@@ -1965,6 +4149,7 @@ proc createQueuedLease(daemon: var RunQuotaDaemon; sessionId: SessionId;
     supervisorProcessId: session.supervisorProcessId,
     supervisorUserId: session.supervisorUserId,
     peer: session.peer,
+    foreignPidNamespace: session.foreignPidNamespace,
     childProcessId: 0'u64,
     processGroupId: 0'u64,
     cleanupRegistered: false,
@@ -1974,9 +4159,89 @@ proc createQueuedLease(daemon: var RunQuotaDaemon; sessionId: SessionId;
     processCount: 0'u32,
     majorPageFaults: 0'u64,
     pressureEvents: 0'u32,
-    queueDiagnostic: okDiagnostic()
+    queueDiagnostic: okDiagnostic(),
+    groupKey: session.groupKey,
+    className: daemon.groupFor(session.groupKey).className,
+    queuedAtMillis: monoMillis(),
+    queuedAtMicros: monoMicros(),
+    requestedAtUnixMillis: unixMillisNow(),
+    effectiveIoClass: resources.ioClass,
+    ioClassLearned: false
   )
   daemon.leases[id.value] = result
+  daemon.capacity.touchGroup(session.groupKey, result.queuedAtMillis)
+
+proc widthRefusal(width: WidthRange): string =
+  ## Why a requested CPU range is malformed, or "". Answered as a denial the
+  ## client can show, never as a frame it cannot read.
+  if width.present and
+      (width.minMilli == 0'u32 or width.preferredMilli < width.minMilli):
+    return "lease CPU range must have 0 < minimum <= preferred (requested " &
+      $width.minMilli & "m.." & $width.preferredMilli & "m)"
+  ""
+
+proc rangedResources(effective: ResourceVector;
+                     width: WidthRange): ResourceVector =
+  ## The resources a request is judged by for `possible`: its minimum width.
+  ## A preferred width above the budget is not an error -- the grant is
+  ## capped by what is free -- but a minimum above it can never be granted.
+  result = effective
+  if width.present:
+    result.cpu = milliCpu(width.minMilli)
+
+proc resolveIoClass(daemon: RunQuotaDaemon; lease: var LeaseRow;
+                    width: WidthRange) =
+  ## The class the I/O pressure gate judges a request by
+  ## (Build-Engine-And-Scheduler.md, "The learned I/O class", amended
+  ## 2026-12-01). A class the client DECLARED is used as sent, and is what
+  ## the IO-slot ledger charges (``resources.ioClass``). A class the client
+  ## sent as LEARNED, or the one the daemon learned for the command when
+  ## the client chose none and sent `normal`, sets only the effective class:
+  ## it is never charged, and never lowers a declared class.
+  let choice = if width.present: width.ioChoice else: icNone
+  lease.effectiveIoClass = lease.resources.ioClass
+  lease.ioClassLearned = false
+  if choice == icDeclared or lease.resources.ioClass != ioNormal:
+    return
+  if choice == icLearned:
+    lease.effectiveIoClass = width.learnedIoClass
+    lease.ioClassLearned = true
+    return
+  # NOBODY CHOSE: apply what this daemon learned for the command, so an
+  # oblivious launcher is classed too.
+  if lease.commandStatsId.len == 0 or
+      not daemon.sessions.hasKey(lease.sessionId.value):
+    return
+  let key = estimateTableKey(
+    daemon.sessions[lease.sessionId.value].sessionScope(),
+    lease.commandStatsId)
+  if not daemon.cpuEstimates.hasKey(key):
+    return
+  let estimate = daemon.cpuEstimates[key]
+  if estimate.ioLearned:
+    lease.effectiveIoClass =
+      estimate.learnedIoClass(daemon.config.ioHeavyRateBytes)
+    lease.ioClassLearned = true
+
+proc recordWidth(daemon: var RunQuotaDaemon; id: uint64;
+                 width: WidthRange) =
+  ## Store a queued host lease's range. While queued its `resources.cpu`
+  ## holds the preferred width; the grant narrows it to what fits. Its
+  ## effective I/O class is resolved here too, from the same block's flags
+  ## (`resolveIoClass`).
+  var lease = daemon.leases[id]
+  daemon.resolveIoClass(lease, width)
+  if width.present:
+    lease.cpuMinMilli = width.minMilli
+    lease.cpuPreferredMilli = width.preferredMilli
+    lease.resizable = width.resizable
+    lease.acceptsReclaimed = width.acceptsReclaimed
+    lease.resources.cpu = milliCpu(width.preferredMilli)
+  else:
+    lease.cpuMinMilli = lease.resources.cpu.value
+    lease.cpuPreferredMilli = lease.resources.cpu.value
+  lease.growWantedMilli = lease.cpuPreferredMilli
+  daemon.leases[id] = lease
 
 proc effectiveResources(daemon: RunQuotaDaemon; sessionId: SessionId;
                         commandStatsId: string; requested: ResourceVector;
@@ -1991,9 +4256,11 @@ proc effectiveResources(daemon: RunQuotaDaemon; sessionId: SessionId;
   ##   validated against it. RunQuota expresses no opinion about the cache
   ##   the client got it from — not its format, its key, its lifetime, or
   ##   its freshness — and second-guessing it here would be exactly the
-  ##   validation the specification forbids. A client that under-declares
-  ##   spends its OWN user's budget, which is the whole reason the trust is
-  ##   affordable.
+  ##   validation the specification forbids. The trust rests on estimates
+  ##   coming from cooperating tools, NOT on containment: this figure is
+  ##   charged to the one host-wide ledger, so an under-declared estimate
+  ##   frees capacity that another user's request may then be granted, the
+  ##   same exposure a soft reservation already has.
   ## * **It did not.** The daemon's learned estimate is the FALLBACK, and
   ##   this is the only branch it may be used on. It is a fallback when
   ##   none is supplied, never a check on one that is.
@@ -2058,37 +4325,165 @@ proc aggregatePayload(storePath, statsKey: string;
       result.sampleCount = uint64(max(0'i64, entry.sampleCount))
       break
 
+proc clientInt64(value: uint64): int64 =
+  ## A client-sent unsigned figure as a store integer, SATURATING at
+  ## ``int64.high``. A plain ``int64(value)`` raises ``RangeDefect`` above
+  ## that, and the value comes off the wire from any local peer: one
+  ## malformed finish must not take down the host-wide daemon.
+  if value > uint64(high(int64)): high(int64) else: int64(value)
+
+proc finishPeakMemoryBytes(finish: LeaseFinishedMessage): uint64 =
+  ## The finish's peak memory: the larger of the launcher's sampled tree
+  ## peak (a sum over processes alive at once, `tree-sampling`) and the
+  ## largest single resident set from its wait (`ru_maxrss`). Each is a
+  ## lower bound on the true peak and neither contains the other: samples
+  ## can miss a short spike, and `ru_maxrss` never sums processes.
+  max(finish.peakMemoryBytes, finish.totals.maxRssBytes)
+
 proc updateEstimateFromFinish(daemon: var RunQuotaDaemon; lease: LeaseRow;
                               finish: LeaseFinishedMessage) =
-  if lease.commandStatsId.len == 0 or finish.peakMemoryBytes == 0:
+  ## Fold a finish into its command's learned row (`memory_caps.learnFromFinish`
+  ## holds the rules, including what a cap breach and an OOM kill teach).
+  ##
+  ## THE OBSERVED PEAK includes the tree peak of the finish's memory-cap
+  ## block when it has one: that figure is the cap mechanism's own
+  ## measurement of the whole tree (a cgroup's `memory.peak`, a job's peak
+  ## commit, the footprint walk's largest sum), and it is never smaller than
+  ## what sampling or `ru_maxrss` could see of the same tree.
+  if lease.commandStatsId.len == 0:
+    return
+  if not daemon.sessions.hasKey(lease.sessionId.value):
+    return
+  var observed = finishPeakMemoryBytes(finish)
+  if finish.memoryCap.present:
+    observed = max(observed, finish.memoryCap.treePeakBytes)
+  # Every figure the row keeps SATURATES at int64.high, which is what the
+  # store can hold (`clientInt64`): a client-sent peak of 2^63 or more must
+  # neither wrap into a negative stored figure nor make the row unreadable
+  # at the next start. Saturated here, so the row in memory and the row on
+  # disk agree.
+  var clamped = finish
+  observed = uint64(clientInt64(observed))
+  clamped.memoryCap.treePeakBytes =
+    uint64(clientInt64(finish.memoryCap.treePeakBytes))
+  clamped.memoryCap.capBytes = uint64(clientInt64(finish.memoryCap.capBytes))
+  let scope = daemon.sessions[lease.sessionId.value].sessionScope()
+  let key = estimateTableKey(scope, lease.commandStatsId)
+  var row = daemon.estimates.getOrDefault(key, LearnedEstimateRow(
+    scope: scope, commandStatsId: lease.commandStatsId))
+  if not row.learnFromFinish(clamped, observed,
+      uint64(clientInt64(lease.resources.memory.value)), nowUnixMillis()):
+    return
+  daemon.estimates[key] = row
+  daemon.estimateScopes.incl(scope)
+  # Queued on every finish; the store's writer decides how soon it reaches
+  # the disk (`runquota_persistence.DefaultEstimateRefreshIntervalMillis`).
+  discard enqueueEstimateWrite(daemon.estimateStore, row)
+
+proc leaseMemoryCap(daemon: RunQuotaDaemon; lease: LeaseRow;
+                    othersMemoryBytes: uint64): GrantMemoryCap =
+  ## The memory cap of `lease` at its grant (`memory_caps.grantMemoryCap`),
+  ## or none for a lease without a memory dimension of its own: a
+  ## sub-lease runs inside its parent's tree and its parent's cap, and a
+  ## lease with no memory (a pool-only lease) has nothing to cap.
+  ##
+  ## M is the command's largest successful peak in the SESSION's scope, the
+  ## same row admission reads; D is the declaration, which is the command's
+  ## whatever launcher runs it (`DeclarationScope`).
+  if lease.parentLeaseId != 0'u64 or lease.resources.memory.value == 0'u64:
+    return GrantMemoryCap(known: false)
+  var machine: MachineCapacity
+  if not daemon.machineFor(lease.resources.resolvedMachineId(), machine):
+    return GrantMemoryCap(known: false)
+  var maxPeak = 0'u64
+  var declared = 0'u64
+  if lease.commandStatsId.len > 0:
+    if daemon.sessions.hasKey(lease.sessionId.value):
+      let key = estimateTableKey(
+        daemon.sessions[lease.sessionId.value].sessionScope(),
+        lease.commandStatsId)
+      if daemon.estimates.hasKey(key):
+        maxPeak = daemon.estimates[key].maxObservedPeakBytes
+    let declaration = estimateTableKey(DeclarationScope, lease.commandStatsId)
+    if daemon.estimates.hasKey(declaration):
+      declared = daemon.estimates[declaration].declaredCapBytes
+  grantMemoryCap(maxPeak, declared, machine.memoryBytes.value,
+    othersMemoryBytes, daemon.config.memoryCapFactorMilli)
+
+proc machineMemoryHeld(daemon: RunQuotaDaemon; lease: LeaseRow): uint64 =
+  ## What the leases holding memory on `lease`'s machine charge to its
+  ## ledger now: granted, starting or running, any user. The USAGE figure,
+  ## not the class reservations: it is what admission has granted, which is
+  ## what the free budget is free of.
+  var machine: MachineCapacity
+  if not daemon.machineFor(lease.resources.resolvedMachineId(), machine):
+    return 0'u64
+  daemon.machineUsage.getOrDefault(machine.id, MachineUsage()).memory
+
+proc growthExpectation(daemon: RunQuotaDaemon;
+                       commandStatsId: string): GrowthExpectationMessage =
+  ## The cap figures of a command for `runquota expect-growth`: the
+  ## declaration, and over every launcher's learned row of that id the
+  ## largest successful peak, the highest admission figure and the most
+  ## recent breach.
+  ##
+  ## O(SCOPES), NOT O(ROWS): one lookup per launcher scope the daemon has
+  ## learned anything in (`estimateScopes`, a handful of session names),
+  ## plus one for the declaration, so a query costs the same on a host that
+  ## has learned a million commands as on one that has learned ten.
+  result.factorMilli = effectiveFactorMilli(daemon.config.memoryCapFactorMilli)
+  let declarationKey = estimateTableKey(DeclarationScope, commandStatsId)
+  if daemon.estimates.hasKey(declarationKey):
+    let row = daemon.estimates[declarationKey]
+    if row.declaredCapBytes > 0'u64:
+      result.found = true
+      result.declaredCapBytes = row.declaredCapBytes
+      result.declaredByUid = row.declaredByUid
+      result.declaredUnixMillis = row.declaredUnixMillis
+  for scope in daemon.estimateScopes:
+    let key = estimateTableKey(scope, commandStatsId)
+    if not daemon.estimates.hasKey(key):
+      continue
+    let row = daemon.estimates[key]
+    result.found = true
+    result.maxObservedPeakBytes = max(result.maxObservedPeakBytes,
+      row.maxObservedPeakBytes)
+    result.conservativeMemoryBytes = max(result.conservativeMemoryBytes,
+      row.conservativeMemoryBytes)
+    if row.lastBreachUnixMillis > result.lastBreachUnixMillis:
+      result.lastBreachCapBytes = row.lastBreachCapBytes
+      result.lastBreachPeakBytes = row.lastBreachPeakBytes
+      result.lastBreachUnixMillis = row.lastBreachUnixMillis
+
+proc foldCpuEstimateFromFinish(daemon: var RunQuotaDaemon; lease: LeaseRow;
+                               finish: LeaseFinishedMessage) =
+  ## Fold a finish's totals and CPU profile into its key's learned CPU
+  ## estimate (``cpu_shape``). Judged against the ambient samples the
+  ## sampler holds in memory for the run's window; the store is not read.
+  if lease.commandStatsId.len == 0 or not finish.totals.known:
     return
   if not daemon.sessions.hasKey(lease.sessionId.value):
     return
   let scope = daemon.sessions[lease.sessionId.value].sessionScope()
   let key = estimateTableKey(scope, lease.commandStatsId)
-  let observed = finish.peakMemoryBytes
-  var conservative =
-    if finish.finish.kind == lfOomKilled:
-      max(observed, lease.resources.memory.value) * 2'u64
-    else:
-      max(observed, (observed * 125'u64) div 100'u64)
-  var sampleCount = 1'u32
-  if daemon.estimates.hasKey(key):
-    let current = daemon.estimates[key]
-    sampleCount = current.sampleCount + 1'u32
-    if conservative < current.conservativeMemoryBytes:
-      conservative = current.conservativeMemoryBytes
-  let row = LearnedEstimateRow(
-    scope: scope,
-    commandStatsId: lease.commandStatsId,
-    conservativeMemoryBytes: conservative,
-    recentPeakMemoryBytes: observed,
-    sampleCount: sampleCount,
-    lastOutcome: uint32(ord(finish.finish.kind)),
-    updatedUnixMillis: nowUnixMillis()
-  )
-  daemon.estimates[key] = row
-  discard enqueueEstimateWrite(daemon.estimateStore, row)
+  let finishedAt = unixMillisNow()
+  var busyPct = 0.0
+  let samples = meanHostCpuBusyPct(
+    finishedAt - min(finishedAt, clientInt64(finish.totals.durationMillis)),
+    finishedAt, busyPct)
+  let verdict = contention(busyPct, samples, finish.totals.totalCpuMicros,
+    finish.totals.durationMillis, countProcessors(),
+    daemon.config.profileUncontendedPct)
+  var estimate = daemon.cpuEstimates.getOrDefault(key)
+  estimate.fold(finish.totals, finish.cpuProfile,
+    lease.resources.cpu.value, verdict)
+  # THE I/O FIGURES, from the same finish, in memory with the rest of the
+  # key's estimate: the rate from the totals every finish carries, the
+  # wait share and the shape where the launcher took the series. They are
+  # not published in the shared aggregate table. The daemon applies the
+  # learned class itself (`resolveIoClass`); planning clients send none.
+  estimate.foldIo(finish.totals, finish.sizing.io, finish.sizing.ioProfile)
+  daemon.cpuEstimates[key] = estimate
 
 proc openObservationRun(daemon: var RunQuotaDaemon; session: SessionRow) =
   ## One ``runs`` row per registered session. The row is written once, at
@@ -2114,7 +4509,14 @@ proc openObservationRun(daemon: var RunQuotaDaemon; session: SessionRow) =
     gitCommit: none(string),
     gitBranch: none(string),
     captureCompleteness: ccComplete,
-    droppedObservations: 0
+    droppedObservations: 0,
+    # SIZING DECLARATIONS (schema 8): what the session said it works for.
+    # NULL, not "", when it said nothing.
+    project:
+      if session.project.len > 0: some(session.project) else: none(string),
+    entryPoint:
+      if session.entryPoint.len > 0: some(session.entryPoint)
+      else: none(string)
   ))
 
 proc selfReportExecutionKey(id: LeaseId): string =
@@ -2219,6 +4621,7 @@ proc observationTermination*(finish: LeaseFinish): Termination =
   of lfOomKilled: tOomKilled
   of lfTimedOut: tTimeout
   of lfCancelled, lfLaunchFailed: tRefused
+  of lfCapExceeded: tCapExceeded
 
 const MaxRememberedExecutions = 4096
   ## How many finished leases keep their execution id available for an
@@ -2226,6 +4629,25 @@ const MaxRememberedExecutions = 4096
   ## the END of a build -- which is when a build system knows the output
   ## sizes and evidence counts -- still finds them, small enough that a
   ## client which never sends any costs a bounded amount.
+
+proc afterExecutionIds(daemon: RunQuotaDaemon; lease: LeaseRow;
+                       sizing: FinishSizing): Option[seq[string]] =
+  ## The client's `after` list (lease ids of its own session) as the
+  ## execution ids this daemon recorded for those leases. A lease of
+  ## another session, one that never finished, or one evicted from
+  ## ``observationExecutionIds`` is dropped: the list may only name
+  ## executions of the same run, and the daemon cannot vouch for one it no
+  ## longer remembers. Declared-but-empty stays declared (``some(@[])``).
+  if not sizing.afterKnown:
+    return none(seq[string])
+  var ids: seq[string] = @[]
+  for raw in sizing.afterLeases:
+    if daemon.observationExecutionIds.hasKey(raw):
+      let entry = daemon.observationExecutionIds[raw]
+      if entry.sessionId == lease.sessionId.value and
+          entry.executionId notin ids:
+        ids.add(entry.executionId)
+  some(ids)
 
 proc captureObservation(daemon: var RunQuotaDaemon; lease: LeaseRow;
                         finish: LeaseFinishedMessage) =
@@ -2285,18 +4707,28 @@ proc captureObservation(daemon: var RunQuotaDaemon; lease: LeaseRow;
     leaseId: some(int64(lease.id.value)),
     startedAtUnixMillis: startedAt,
     finishedAtUnixMillis: finishedAt,
-    durationMillis: max(0'i64, finishedAt - startedAt),
+    # THE LAUNCHER'S DURATION WHEN IT SENT ONE: launch to reap on its own
+    # clock, which is the run itself. The daemon's two stamps also contain
+    # the round trips on either side of it.
+    durationMillis:
+      if finish.totals.known: clientInt64(finish.totals.durationMillis)
+      else: max(0'i64, finishedAt - startedAt),
     exitStatus: int64(finish.finish.exitStatus),
     termination: observationTermination(finish.finish),
     attempt: 1,
     retryOf: none(string),
-    peakRssBytes: int64(finish.peakMemoryBytes),
-    cpuUserMillis: none(int64),
-    cpuSysMillis: none(int64),
+    peakRssBytes: clientInt64(finishPeakMemoryBytes(finish)),
+    # NULL, NOT ZERO, WHEN THE CLIENT SENT NO TOTALS: an older client, or a
+    # launcher that never reaped the root. Zero would be a measurement.
+    cpuUserMillis:
+      if finish.totals.known: some(clientInt64(finish.totals.cpuUserMicros div 1000))
+      else: none(int64),
+    cpuSysMillis:
+      if finish.totals.known: some(clientInt64(finish.totals.cpuSysMicros div 1000))
+      else: none(int64),
     maxProcesses: int64(finish.processCount),
-    majorPageFaults: int64(finish.majorPageFaults),
-    ioReadBytes: none(int64),
-    ioWriteBytes: none(int64),
+    majorPageFaults: clientInt64(max(finish.majorPageFaults,
+      finish.totals.majorPageFaults)),
     captureCompleteness: ccComplete,
     droppedObservations: 0,
     # FROM PEER CREDENTIALS, never from the client. `lease.peer` was filled
@@ -2308,12 +4740,105 @@ proc captureObservation(daemon: var RunQuotaDaemon; lease: LeaseRow;
     # exists to prevent.
     #
     # NULL, not 0, when the transport cannot report credentials: 0 is root.
-    ownerUid: ownerIdOf(lease.peer)
+    ownerUid: ownerIdOf(lease.peer),
+    cpuProfileIntervalMillis:
+      if finish.cpuProfile.present: int64(finish.cpuProfile.intervalMillis)
+      else: 0'i64,
+    cpuProfileSamples: finish.cpuProfile.samples,
+    # SIZING (schema 8). The request time and width are the daemon's own;
+    # the rest is what the launcher measured or declared, NULL when it did
+    # not (an older client, `sizing-data` off).
+    requestedAtUnixMillis:
+      if lease.requestedAtUnixMillis > 0: some(lease.requestedAtUnixMillis)
+      else: none(int64),
+    cpuGrantedMilli: some(int64(lease.resources.cpu.value)),
+    afterExecutionIds: daemon.afterExecutionIds(lease, finish.sizing),
+    memoryProfileIntervalMillis:
+      if finish.sizing.memoryProfile.present:
+        int64(finish.sizing.memoryProfile.intervalMillis)
+      else: 0'i64,
+    memoryProfileSamples: finish.sizing.memoryProfile.samplesMiB,
+    ioReadBytes:
+      if finish.sizing.io.known: some(clientInt64(finish.sizing.io.readBytes))
+      else: none(int64),
+    ioWriteBytes:
+      if finish.sizing.io.known: some(clientInt64(finish.sizing.io.writeBytes))
+      else: none(int64)
   ))
+
+proc ownsSession(context: ConnectionContext; sessionId: uint64): bool =
+  for id in context.sessionIds:
+    if id.value == sessionId:
+      return true
+  false
+
+proc toDeclaration(msg: DeclareExtensionMessage): ExtensionDeclaration =
+  ExtensionDeclaration(
+    extensionId: msg.extensionId,
+    owner: msg.owner,
+    schemaVersion: int64(msg.schemaVersion),
+    migrations: msg.migrations)
+
+var declarationLock: Lock
+  ## Serializes the store half of every `DeclareExtension`, which runs
+  ## OUTSIDE the daemon-wide lock (`prepareDeclaration`). The daemon-wide
+  ## lock used to serialize declarations as a side effect. Without this,
+  ## two first declarations of one id race to create its table; the loser's
+  ## "table already exists" is not a rejection, so it would DEGRADE the
+  ## store and turn capture off for the whole host. Only declarers ever
+  ## wait on it -- including a read-only one queued behind a create that is
+  ## waiting on a pass -- and nothing holding it takes the daemon-wide lock.
+initLock(declarationLock)
+
+proc prepareDeclaration(store: ObservationStore; captureOn: bool;
+                        context: ConnectionContext;
+                        frame: RqspFrame): PreparedDeclaration =
+  ## THE STORE HALF OF A `DeclareExtension`, RUN BEFORE THE DAEMON-WIDE LOCK
+  ## AND NEVER UNDER IT.
+  ##
+  ## WHAT WAS WRONG. `declareClientExtension` called the store's
+  ## `declareExtension` from `handleRequest`, which the connection worker
+  ## runs under `sharedDaemon.lock`. Its create and migrate branches run a
+  ## `begin immediate` script, and `begin immediate` waits on SQLite's busy
+  ## timeout for whoever holds the write lock -- a retention pass's delete
+  ## holds it for the length of the delete. One client's first declaration
+  ## during a pass therefore stopped every lease grant, release and record
+  ## on the host. RunQuota-Observation-Store.md §"Retention": nothing that
+  ## can wait on a pass may run under the daemon-wide lock.
+  ##
+  ## ``store`` is a `declarationHandle` of the daemon's store, taken under
+  ## the lock by the caller with ``captureOn``; nothing here touches daemon
+  ## state. The same checks the locked handler makes come first, so a
+  ## declaration that would be refused there writes nothing here.
+  ## ``context`` belongs to this connection's worker, which is this thread.
+  ## An empty result means "nothing prepared": the locked handler then
+  ## answers exactly as before (a refusal, or no capture).
+  if frame.header.messageKind != rqDeclareExtension or not captureOn or
+      store.isNil:
+    return
+  var msg: DeclareExtensionMessage
+  if not decodeDeclareExtension(frame.payload, msg):
+    return
+  if not context.ownsSession(msg.sessionId.value):
+    return
+  acquire(declarationLock)
+  try:
+    result.outcome = store.declareExtension(msg.toDeclaration())
+  finally:
+    release(declarationLock)
+  result.present = true
+  result.requestId = frame.header.requestId
+  result.registryReads = store.registryReads
+  for row in store.knownExtensions.values:
+    result.learned.add(row)
+  result.lastError = store.lastError
+  result.status = store.status
+  result.report = store.report
 
 proc declareClientExtension(daemon: var RunQuotaDaemon;
                             context: ConnectionContext;
-                            msg: DeclareExtensionMessage):
+                            msg: DeclareExtensionMessage;
+                            prepared: PreparedDeclaration):
     ExtensionDeclaredMessage =
   ## Register a client's extension (M17), answering with the store's own
   ## outcome.
@@ -2328,22 +4853,50 @@ proc declareClientExtension(daemon: var RunQuotaDaemon;
   ## THE SESSION MUST BE ONE THIS CONNECTION REGISTERED, exactly as for an
   ## observation. A declaration creates a table in a host-wide store; a
   ## connection naming a session it never opened has no business doing so.
+  ##
+  ## THE WRITE HAPPENED BEFORE THIS RAN. ``prepared`` is the store half,
+  ## done by `prepareDeclaration` on the connection's worker before the
+  ## request took the daemon-wide lock; what is left here is publishing it.
+  ## Both connection paths prepare every `DeclareExtension` frame, and the
+  ## preparation skips one only when capture was off, the payload did not
+  ## decode or the session was not this connection's. All three are
+  ## refused above or before this is called, except capture coming on
+  ## between the preparation and the lock: that declaration is answered
+  ## `unavailable`, as it would have been a moment earlier, because
+  ## declaring here would put the write back under the lock.
   if not daemon.observationCaptureEnabled:
     return ExtensionDeclaredMessage(accepted: false, outcome: $eoUnavailable)
-  var ownsSession = false
-  for id in context.sessionIds:
-    if id.value == msg.sessionId.value:
-      ownsSession = true
-      break
-  if not ownsSession:
+  if not context.ownsSession(msg.sessionId.value):
     return ExtensionDeclaredMessage(accepted: false,
       outcome: "unknown-session")
-  let declaration = ExtensionDeclaration(
-    extensionId: msg.extensionId,
-    owner: msg.owner,
-    schemaVersion: int64(msg.schemaVersion),
-    migrations: msg.migrations)
-  let outcome = daemon.observationStore.declareExtension(declaration)
+  var outcome: ExtensionOutcome
+  if prepared.present:
+    let store = daemon.observationStore
+    outcome = prepared.outcome
+    store.registryReads += prepared.registryReads
+    if prepared.lastError.len > 0:
+      store.lastError = prepared.lastError
+    if prepared.status != ssOpen and store.status == ssOpen:
+      store.status = prepared.status
+      store.report = prepared.report
+    # WHAT THE PREPARATION LEARNED IS WHAT THE ROW PATH ANSWERS FROM. Its
+    # registry read (or its own write) is the authoritative one, exactly as
+    # when it ran here, so every entry it holds is merged -- for EVERY
+    # outcome, not only a create or a migrate: an up-to-date declaration
+    # after a restart is what fills this map for the rows that follow.
+    #
+    # THE HIGHER VERSION WINS, because publication order is not preparation
+    # order: two declarations are serialized by `declarationLock`, but they
+    # may reach this lock in either order. A version only moves forward and
+    # an owner never changes (`declareExtension`), so the higher entry is
+    # the later fact.
+    for row in prepared.learned:
+      if not store.knownExtensions.hasKey(row.extensionId) or
+          store.knownExtensions[row.extensionId].schemaVersion <
+            row.schemaVersion:
+        store.rememberExtension(row)
+  else:
+    outcome = eoUnavailable
   ExtensionDeclaredMessage(
     accepted: outcome in {eoCreated, eoUpToDate, eoMigrated, eoAcceptedOlder},
     outcome: $outcome)
@@ -2513,25 +5066,93 @@ proc captureDeferredBatch(daemon: var RunQuotaDaemon;
 
 proc grantQueuedLease(daemon: var RunQuotaDaemon; id: uint64; delivered: bool) =
   var lease = daemon.leases[id]
+  lease.grantedAtMillis = monoMillis()
+  # THE MEMORY CAP, computed here because every grant passes here (a
+  # request, an offer, a `GrantNext` promotion, a sub-lease) and fixed from
+  # here on. Read BEFORE the transition charges this lease to the ledger, so
+  # the memory held is what every OTHER lease holds at this moment.
+  if lease.parentLeaseId == 0'u64:
+    lease.memoryCap = daemon.leaseMemoryCap(lease,
+      daemon.machineMemoryHeld(lease))
   daemon.transitionLeaseState(lease, leaseStateGranted)
   lease.delivered = delivered
+  lease.grantSeq = daemon.totalGranted + 1'u64
   daemon.leases[id] = lease
-  daemon.lastGrantedSessionId = lease.sessionId.value
   inc daemon.totalGranted
+  # EVERY GRANT `totalGranted` COUNTS, sub-leases included, so that
+  # `lease_wait_histogram.count == total_granted` and the mean admission
+  # delay between two scrapes is Δtotal_wait_micros / Δtotal_granted.
+  daemon.admission.noteGrantWait(elapsedMicrosSince(lease.queuedAtMicros))
+  # A sub-lease's wait is a wait inside its parent's tree, not a wait of the
+  # group on the host, so it stays out of the group's wait figures.
+  if lease.parentLeaseId == 0'u64:
+    daemon.capacity.noteGrant(lease.groupKey,
+      elapsedSince(lease.queuedAtMillis), monoMillis())
+    # THE CLASS'S OWN QUEUE TIME, as the daemon measured it.
+    let figures = daemon.classFiguresFor(lease.className)
+    if not figures.isNil:
+      let waited = elapsedSince(lease.queuedAtMillis)
+      inc figures.grants
+      figures.waitTotalMillis += waited
+      figures.waitMaxMillis = max(figures.waitMaxMillis, waited)
+  if lease.parentLeaseId == 0'u64 and lease.groupKey.len > 0 and
+      daemon.sessionGroups.hasKey(lease.groupKey):
+    let waited = elapsedSince(lease.queuedAtMillis)
+    inc daemon.sessionGroups[lease.groupKey].grantsTotal
+    daemon.sessionGroups[lease.groupKey].waitsTotalMillis += waited
+    if waited > daemon.sessionGroups[lease.groupKey].waitMaxMillis:
+      daemon.sessionGroups[lease.groupKey].waitMaxMillis = waited
 
-proc queuedSessionOrder(daemon: RunQuotaDaemon): seq[uint64] =
+proc pendingRequest(daemon: RunQuotaDaemon; lease: LeaseRow;
+                    now: int64): PendingRequest =
+  ## What the admission order needs to know about one queued lease.
+  let group = daemon.groupFor(lease.groupKey)
+  PendingRequest(
+    id: lease.id.value,
+    owner: ownerKeyOf(lease.peer),
+    groupPriority: group.priority,
+    cacheDeadlinePresent: group.cacheDeadlinePresent,
+    cacheDeadlineUnixMillis: group.cacheDeadlineUnixMillis,
+    # Zero for a lease whose group has gone or never existed: such leases
+    # then order among themselves by class and arrival, as one group would.
+    groupArrival: group.busySince,
+    localRank: priorityRank(lease.priority),
+    queueOrder: lease.queueOrder,
+    waitedMillis: max(0'i64, now - lease.queuedAtMillis),
+    groupKey: lease.groupKey,
+    fairShareCpu: fairShareFigure(group.recentCpuNow(now), group.heldCpuMilli))
+
+proc ownerLoads(daemon: RunQuotaDaemon): Table[string, OwnerLoad] =
+  ## What each owner's granted leases hold now, for dominant-resource
+  ## fairness between owners.
   for lease in daemon.leases.values:
-    if lease.state == leaseStateQueued and not result.contains(
-        lease.sessionId.value):
-      result.add(lease.sessionId.value)
-  result.sort()
-  if result.len <= 1 or daemon.lastGrantedSessionId == 0:
-    return
-  var cut = 0
-  while cut < result.len and result[cut] <= daemon.lastGrantedSessionId:
-    inc cut
-  if cut > 0 and cut < result.len:
-    result = result[cut .. ^1] & result[0 ..< cut]
+    if lease.state.isResourceActive and lease.parentLeaseId == 0'u64:
+      let owner = ownerKeyOf(lease.peer)
+      var held = result.getOrDefault(owner, OwnerLoad())
+      held.cpuMilli += uint64(lease.resources.cpu.value)
+      held.memoryBytes += lease.resources.memory.value
+      result[owner] = held
+
+proc watchedChildProcessId(lease: LeaseRow; reported: uint64): uint64 =
+  ## The host process whose life the lost-lease reaper watches for a
+  ## lease's child.
+  ##
+  ## Normally the child the client reported. A client in ANOTHER PID
+  ## NAMESPACE (a container's client on the host daemon) reports a pid of
+  ## its own namespace, which names an unrelated host process here -- a
+  ## container's pid 40 is likely a host kernel thread that never exits, and
+  ## would pin the reservation for the daemon's lifetime. Its child is
+  ## watched through the connection's PEER instead, the process the kernel
+  ## named: for a socket an incus proxy device forwards, the container's
+  ## proxy, which lives exactly as long as the device and so as long as the
+  ## container its child cannot outlive; for a socket mounted into the
+  ## namespace, the supervising client itself, so its loss releases the
+  ## lease as one that never reported a child does. 0 (nothing to watch)
+  ## when the reported pid is 0 or the transport named no peer process.
+  if reported == 0'u64 or not lease.foreignPidNamespace:
+    return reported
+  if lease.peer.kind == peerIdentityProcess: lease.peer.processId
+  else: 0'u64
 
 proc lostChildVerdict(lease: LeaseRow): ChildVerdict =
   ## Is anything the lost lease launched still consuming its reservation?
@@ -2580,42 +5201,1099 @@ proc reapLostLeases(daemon: var RunQuotaDaemon): int =
   daemon.lostLeasesReaped += uint64(dead.len)
   dead.len
 
-proc tryPromoteQueued(daemon: var RunQuotaDaemon; maxDecisions: uint32 = high(
-    uint32)): seq[uint64] =
+proc parentHolds(parent: LeaseRow): bool =
+  ## Whether a lease may grant sub-leases now: it holds its reservation and
+  ## its supervisor is still there. A `supervisor_lost` lease still holds
+  ## capacity, but nothing supervises the tree any more, so it grants no new
+  ## sub-lease: a parent that is not running cannot have children asking.
+  parent.state in {leaseStateGranted, leaseStateStarting, leaseStateRunning}
+
+proc subLeaseFit(parent: LeaseRow; minimum, preferred: uint32;
+                 memory: uint64): uint32 =
+  ## The widest CPU in `minimum .. preferred` that the parent's CPU not held
+  ## by its other sub-leases allows, with `memory` within the memory they do
+  ## not hold; 0 when not even the minimum fits now.
+  let freeCpu =
+    if parent.resources.cpu.value >= parent.subHeldCpuMilli:
+      parent.resources.cpu.value - parent.subHeldCpuMilli
+    else: 0'u32
+  let freeMemory =
+    if parent.resources.memory.value >= parent.subHeldMemoryBytes:
+      parent.resources.memory.value - parent.subHeldMemoryBytes
+    else: 0'u64
+  if memory > freeMemory or minimum > freeCpu:
+    return 0'u32
+  min(preferred, freeCpu)
+
+proc subLeaseRefusal(daemon: RunQuotaDaemon; peer: PeerIdentity;
+                     msg: RequestSubLeaseMessage;
+                     code: var DiagnosticCode;
+                     reason: var RejectionReason): string =
+  ## Why this sub-lease can never be granted, or "" when it can wait.
+  ##
+  ## TWO CODES, AND THE CLIENT ACTS ON THE DIFFERENCE. `invalid argument`
+  ## says the PARENT is unusable -- unknown, ended, or another owner's -- and
+  ## the client then falls back to a host lease: the variable that named it
+  ## is stale or foreign, and there is no parent to wait behind.
+  ## `denied` says the REQUEST is larger than the parent can ever hold, which
+  ## a host lease would not fix.
+  ##
+  ## `reason` is how `status` counts the refusal (`admission_counters`): a
+  ## malformed range, or a parent that is unknown or no longer holding, is an
+  ## `invalid` argument; another owner's parent is `refused` (the lease id is
+  ## a capability only for its owner); a request larger than the parent is
+  ## `budget`.
+  code = diagInvalidArgument
+  reason = rejectInvalid
+  if msg.cpuMinMilli == 0'u32 or msg.cpuPreferredMilli < msg.cpuMinMilli:
+    return "sub-lease CPU range must have 0 < minimum <= preferred " &
+      "(requested " & $msg.cpuMinMilli & "m.." & $msg.cpuPreferredMilli & "m)"
+  if not daemon.leases.hasKey(msg.parentLeaseId.value):
+    return "parent lease " & $msg.parentLeaseId.value & " is unknown"
+  let parent = daemon.leases[msg.parentLeaseId.value]
+  if ownerKeyOf(parent.peer) != ownerKeyOf(peer):
+    # The lease id is a capability only for the uid that holds the parent:
+    # another user could otherwise run inside a reservation that is not
+    # theirs simply by guessing a small integer.
+    reason = rejectRefused
+    return "parent lease " & $msg.parentLeaseId.value &
+      " belongs to another owner"
+  if not parent.parentHolds():
+    return "parent lease " & $msg.parentLeaseId.value & " is not running (" &
+      parent.state.stateName & ")"
+  code = diagDenied
+  reason = rejectBudget
+  if msg.cpuMinMilli > parent.resources.cpu.value:
+    return "sub-lease exceeds its parent's CPU: lease " &
+      $msg.parentLeaseId.value & " (requested at least " &
+      $msg.cpuMinMilli & "m, parent " & milliCpuText(parent.resources.cpu) & ")"
+  if msg.memoryBytes > parent.resources.memory.value:
+    return "sub-lease exceeds its parent's memory: lease " &
+      $msg.parentLeaseId.value & " (requested " & humanBytes(msg.memoryBytes) &
+      ", parent " & humanBytes(parent.resources.memory.value) & ")"
+  ""
+
+proc promoteQueuedSubLeases(daemon: var RunQuotaDaemon): seq[uint64] =
+  ## Grant what fits of the queued sub-leases, against their parents only.
+  ##
+  ## IN ARRIVAL ORDER PER PARENT, WITHOUT BACKFILL: once one sub-lease of a
+  ## parent does not fit, later ones of the same parent wait behind it, so a
+  ## wide request is not starved by a stream of narrow ones. Parents are
+  ## independent of each other and of the host queue.
+  ##
+  ## A queued sub-lease whose parent has stopped holding its reservation is
+  ## DENIED, delivered on its session's next `GrantNext`: what it waits for
+  ## can no longer happen.
+  var queued: seq[(uint64, uint64)] = @[]
+  for id, lease in daemon.leases.pairs:
+    if lease.state == leaseStateQueued and lease.parentLeaseId != 0'u64:
+      queued.add((lease.queueOrder, id))
+  if queued.len == 0:
+    return
+  queued.sort()
+  var blockedParents: seq[uint64] = @[]
+  for (_, id) in queued:
+    var lease = daemon.leases[id]
+    let parentId = lease.parentLeaseId
+    if not daemon.leases.hasKey(parentId) or
+        not daemon.leases[parentId].parentHolds():
+      let why =
+        if daemon.leases.hasKey(parentId):
+          "parent lease " & $parentId & " is not running (" &
+            daemon.leases[parentId].state.stateName & ")"
+        else: "parent lease " & $parentId & " was released"
+      daemon.pendingDenials.mgetOrPut(lease.sessionId.value, @[]).add(
+        lease.leaseDecision(leaseDecisionDenied, diagnostic(
+          diagInvalidArgument, why,
+          "a queued sub-lease is denied when its parent ends")))
+      # Queued, then dropped from the queue: what it waited for cannot
+      # happen any more.
+      daemon.admission.noteRejected(rejectWaitLimit)
+      daemon.removeLeaseFromTable(id)
+      continue
+    if parentId in blockedParents:
+      continue
+    let width = daemon.leases[parentId].subLeaseFit(lease.subCpuMinMilli,
+      lease.resources.cpu.value, lease.resources.memory.value)
+    if width == 0'u32:
+      blockedParents.add(parentId)
+      lease.queueDiagnostic = diagnostic(diagDenied,
+        "waiting for the parent lease's capacity",
+        "the parent's other sub-leases hold what this one needs")
+      daemon.leases[id] = lease
+      continue
+    lease.resources.cpu = milliCpu(width)
+    daemon.leases[id] = lease
+    daemon.grantQueuedLease(id, false)
+    result.add(id)
+
+proc refreshCpuPressure(daemon: var RunQuotaDaemon; now: int64) =
+  ## Read the CPU pressure signal into the gate, at most every
+  ## `CpuPressureReadIntervalMillis`. Called only where a pass would use
+  ## it: a reclaim-eligible request that does not fit, a lease to widen, a
+  ## request that fits at or above the pressure floor, and a ranged grant
+  ## (whose width the gate decides). A pass granting fixed widths below the
+  ## floor reads nothing.
+  if daemon.cpuPressure.due(now):
+    daemon.cpuPressure.observe(readCpuPressure(daemon.config.cpuPressureFile),
+      daemon.config.pressureHighPct, daemon.config.pressureLowPct, now)
+
+proc refreshIoPressure(daemon: var RunQuotaDaemon; now: int64) =
+  ## Read the I/O pressure signal into its gate, at most every
+  ## `CpuPressureReadIntervalMillis` (500 ms), and only where a pass has an
+  ## io-heavy or exclusive-io request to judge. With the `io-pressure`
+  ## measurement off nothing is read, and the gate (never read) holds
+  ## nothing.
+  if daemon.config.ioPressureOn and daemon.ioPressure.due(now):
+    daemon.ioPressure.observe(daemon.ioPressureReader.read(),
+      daemon.config.ioPressureHighPct, daemon.config.ioPressureLowPct, now)
+
+proc isHostLeaseHolding(lease: LeaseRow): bool =
+  lease.parentLeaseId == 0'u64 and
+    lease.state in {leaseStateGranted, leaseStateStarting, leaseStateRunning}
+
+proc forecastOf(daemon: RunQuotaDaemon; lease: LeaseRow;
+                now: int64): LeaseForecast =
+  ## What `prediction` needs about a running host lease. Only a lease whose
+  ## width is fixed and was granted from free capacity is read from its
+  ## key's shape: a resizable lease's width moves under the shape, and a
+  ## reclaimed one is already a bet on a prediction.
+  result = LeaseForecast(chargeMilli: lease.resources.cpu.value,
+    elapsedMillis: now - lease.grantedAtMillis)
+  if lease.reclaimed or lease.resizable or lease.commandStatsId.len == 0 or
+      not daemon.sessions.hasKey(lease.sessionId.value):
+    return
+  let key = estimateTableKey(daemon.sessions[lease.sessionId.value].sessionScope(),
+    lease.commandStatsId)
+  if not daemon.cpuEstimates.hasKey(key):
+    return
+  let estimate = daemon.cpuEstimates[key]
+  if not estimate.hasShape:
+    return
+  result.shapeKnown = true
+  result.shape = estimate.shape()
+  result.expectedDurationMillis =
+    estimate.expectedDurationMillis(lease.grantCpuMilli)
+
+type
+  ReclaimView = object
+    ## One pass's view of the CPU the running leases are predicted to leave
+    ## free, built the first time a reclaim-eligible request does not fit.
+    built: bool
+    backgroundKnown: bool
+    backgroundMilli: uint64
+    machineDemand: Table[string, uint64]
+    groupDemand: Table[string, uint64]
+
+proc buildReclaimView(daemon: RunQuotaDaemon; now: int64): ReclaimView =
+  result.built = true
+  var ownNow = 0'u64
+  for lease in daemon.leases.values:
+    if not lease.isHostLeaseHolding():
+      continue
+    let forecast = daemon.forecastOf(lease, now)
+    let demand = uint64(forecast.predictedDemandMilli(
+      daemon.config.admissionHorizonMillis))
+    ownNow += uint64(forecast.predictedDemandMilli(0'i64))
+    var machine: MachineCapacity
+    if daemon.machineFor(lease.resources.resolvedMachineId(), machine):
+      result.machineDemand.mgetOrPut(machine.id, 0'u64) += demand
+      result.groupDemand.mgetOrPut(daemon.cpuShareGroupFor(machine).id,
+        0'u64) += demand
+  # BACKGROUND DEMAND, from the ambient sampler's latest reading of the
+  # host's busy CPU (in memory; the store is not read), or from the file
+  # `--host-cpu-busy-file` names. A stale, absent or unreadable reading
+  # leaves it unknown, and then nothing is reclaimed.
+  var busyPct: float64
+  var busyKnown = false
+  if daemon.config.hostBusyFile.len > 0:
+    let text =
+      try: readFile(daemon.config.hostBusyFile)
+      except IOError, OSError: ""
+    busyKnown = parseHostBusyPct(text, busyPct)
+  else:
+    var foreignPct: float64
+    var takenAt: int64
+    if latestAmbientCpu(busyPct, foreignPct, takenAt):
+      let freshFor = max(3'i64 *
+        int64(daemon.config.ambientSampleIntervalMillis), 3_000'i64)
+      busyKnown = unixMillisNow() - takenAt <= freshFor
+  if busyKnown:
+    let processors = uint64(max(1, countProcessors()))
+    let hostBusy = uint64(max(0.0, busyPct) / 100.0 *
+      float64(processors * 1000'u64))
+    let budget = uint64(daemon.config.cpuSlots.value)
+    let outside =
+      if processors * 1000'u64 > budget: processors * 1000'u64 - budget
+      else: 0'u64
+    result.backgroundKnown = true
+    result.backgroundMilli = backgroundDemandMilli(hostBusy, ownNow, outside)
+
+proc reclaimFreeMilli(daemon: RunQuotaDaemon; view: ReclaimView;
+                      resources: ResourceVector; className = ""): uint64 =
+  ## The CPU predicted free for a lease on `resources`' machine: the
+  ## smaller of the machine's and its shared CPU group's.
+  var machine: MachineCapacity
+  if not daemon.machineFor(resources.resolvedMachineId(), machine):
+    return 0'u64
+  let group = daemon.cpuShareGroupFor(machine)
+  let free = min(predictedFreeMilli(uint64(machine.cpuSlots.value),
+        view.machineDemand.getOrDefault(machine.id, 0'u64),
+        view.backgroundMilli),
+      predictedFreeMilli(uint64(group.cpuSlots.value),
+        view.groupDemand.getOrDefault(group.id, 0'u64),
+        view.backgroundMilli))
+  # A prediction never reaches another class's protected reservation.
+  var protectedCpu, protectedMemory: uint64
+  if machine.id == DefaultMachineId:
+    daemon.protectedFrom(className, protectedCpu, protectedMemory)
+  if free > protectedCpu: free - protectedCpu else: 0'u64
+
+proc noteReclaimed(daemon: RunQuotaDaemon; view: var ReclaimView;
+                   resources: ResourceVector; width: uint32) =
+  var machine: MachineCapacity
+  if daemon.machineFor(resources.resolvedMachineId(), machine):
+    view.machineDemand.mgetOrPut(machine.id, 0'u64) += uint64(width)
+    view.groupDemand.mgetOrPut(daemon.cpuShareGroupFor(machine).id,
+      0'u64) += uint64(width)
+
+proc reclaimWidth(daemon: var RunQuotaDaemon; view: var ReclaimView;
+                  lease: LeaseRow; now: int64): uint32 =
+  ## The width a queued host lease whose minimum does NOT fit the ledger may
+  ## be granted as a RECLAIMED grant (its minimum), or 0. Every dimension
+  ## but CPU must fit the ledger exactly as for any grant: memory, IO slots
+  ## and named pools are never admitted against a prediction.
+  if not daemon.config.predictiveAdmission or not lease.acceptsReclaimed or
+      lease.parentLeaseId != 0'u64 or lease.purpose == leasePurposeBenchmark:
+    return 0'u32
+  let minimum = lease.minimumResources()
+  if not daemon.fitsNow(minimum, ownerKeyOf(lease.peer), judgeCpu = false,
+      className = lease.className):
+    daemon.lastReclaimDecision = "lease " & $lease.id.value &
+      ": memory, IO slots or a pool do not fit"
+    return 0'u32
+  daemon.refreshCpuPressure(now)
+  if not daemon.cpuPressure.allowsReclaim():
+    daemon.lastReclaimDecision = "lease " & $lease.id.value &
+      (if daemon.cpuPressure.lastSample.available:
+        ": the CPU pressure gate is closed"
+       else: ": no CPU pressure reading (" &
+         daemon.cpuPressure.lastSample.detail & ")")
+    return 0'u32
+  if not view.built:
+    view = daemon.buildReclaimView(now)
+  if not view.backgroundKnown:
+    daemon.lastReclaimDecision = "lease " & $lease.id.value &
+      ": no fresh ambient reading, so background demand is unknown"
+    return 0'u32
+  let free = daemon.reclaimFreeMilli(view, minimum, lease.className)
+  daemon.lastReclaimDecision = "lease " & $lease.id.value & ": minimum " &
+    $minimum.cpu.value & "m, predicted free " & $free & "m (background " &
+    $view.backgroundMilli & "m)"
+  if not fitsPredictedFree(minimum.cpu.value, free):
+    return 0'u32
+  minimum.cpu.value
+
+proc resizableHolds(lease: LeaseRow): bool =
+  ## A host lease the daemon may widen or narrow now: declared resizable,
+  ## and held by a supervisor that is still there to follow the target.
+  lease.resizable and lease.parentLeaseId == 0'u64 and
+    lease.state in {leaseStateGranted, leaseStateStarting, leaseStateRunning}
+
+proc narrowFor(daemon: var RunQuotaDaemon; waiterId: uint64) =
+  ## Lower the targets of widened resizable leases so the CPU the waiting
+  ## request lacks comes back to the ledger as their tokens are returned.
+  ##
+  ## ONLY WIDTH ADDED BY WIDENING IS TAKEN BACK: a lease is never narrowed
+  ## below the width it was granted, nor below what its own sub-leases hold.
+  ## The grant is what admission promised; widening lent the rest, from
+  ## slots nothing was waiting for, and a waiter is what ends the loan.
+  ##
+  ## Narrowing that is already on its way (target below current) counts
+  ## towards the deficit, so each pass asks only for what is still missing
+  ## instead of narrowing further every time the waiter is passed over.
+  let waiter = daemon.leases[waiterId]
+  let minimum = waiter.minimumResources()
+  if not daemon.fitsNow(minimum, ownerKeyOf(waiter.peer), judgeCpu = false,
+      className = waiter.className):
+    # Memory, IO or a pool is what it waits for: CPU would not help.
+    return
+  let machineId = minimum.resolvedMachineId()
+  let free = daemon.freeCpuFor(minimum, waiter.className)
+  if minimum.cpu.value <= free:
+    return
+  var deficit = minimum.cpu.value - free
+  var narrowable: seq[(uint32, uint64)] = @[]
+  for id, lease in daemon.leases.pairs:
+    if not lease.resizableHolds() or
+        lease.resources.resolvedMachineId() != machineId:
+      continue
+    if lease.cpuCurrentMilli > lease.cpuTargetMilli:
+      let coming = lease.cpuCurrentMilli - lease.cpuTargetMilli
+      deficit = (if deficit > coming: deficit - coming else: 0'u32)
+    let floor = max(lease.grantCpuMilli, lease.subHeldCpuMilli)
+    if lease.cpuTargetMilli > floor:
+      narrowable.add((lease.cpuTargetMilli - floor, id))
+  if deficit == 0'u32 or narrowable.len == 0:
+    return
+  # Furthest above its grant first: the lease that borrowed most gives back
+  # first, in whole slots so the jobserver can follow.
+  narrowable.sort(proc (a, b: (uint32, uint64)): int =
+    if a[0] != b[0]: cmp(b[0], a[0]) else: cmp(a[1], b[1]))
+  for (spare, id) in narrowable:
+    if deficit == 0'u32:
+      break
+    let wanted = ((deficit + SlotMilli - 1'u32) div SlotMilli) * SlotMilli
+    let take = min(spare, wanted)
+    var lease = daemon.leases[id]
+    lease.cpuTargetMilli -= take
+    # It now sits below the width it grows towards: its place among growth
+    # candidates is taken from now.
+    lease.growOrder = daemon.nextQueueOrder
+    inc daemon.nextQueueOrder
+    daemon.leases[id] = lease
+    daemon.setLeaseCharge(id, lease.resizeCharge())
+    deficit = (if deficit > take: deficit - take else: 0'u32)
+
+proc widenIntoFreeSlots(daemon: var RunQuotaDaemon; now: int64) =
+  ## Hand slots no queued request could use to resizable leases below the
+  ## width they grow towards, IN THE CONFIGURED ADMISSION ORDER: each such
+  ## lease is a growth candidate, ordered (with the division between owners)
+  ## exactly like a queued request, by when it last fell below its width.
+  ## Called only when nothing waits for capacity, so a widening never takes
+  ## a slot a queued request could have had.
+  if daemon.hasActiveBenchmark() or daemon.earliestQueuedBenchmarkId() != 0'u64:
+    # Benchmark isolation: no lease grows while one holds or waits for the
+    # host.
+    return
+  var growth: seq[PendingRequest] = @[]
+  for id, lease in daemon.leases.pairs:
+    if lease.resizableHolds() and lease.cpuTargetMilli < lease.growWantedMilli:
+      var entry = daemon.pendingRequest(lease, now)
+      entry.queueOrder = lease.growOrder
+      # A running lease that could be wider is not WAITING work: it never
+      # counts as starved, whatever its age.
+      entry.waitedMillis = 0
+      growth.add(entry)
+  if growth.len == 0:
+    return
+  # "PRESSURE IS LOW": no lease grows while the CPU pressure gate is closed.
+  daemon.refreshCpuPressure(now)
+  if not daemon.cpuPressure.allowsWidening():
+    return
+  var plan = planAdmission(growth, daemon.ownerLoads(), AdmissionPolicy(
+    order: daemon.config.admissionOrder,
+    shareBetweenUsers: daemon.config.shareBetweenUsers,
+    maxWaitMillis: daemon.config.admissionMaxWaitMillis,
+    capacityCpuMilli: uint64(daemon.config.cpuSlots.value),
+    capacityMemoryBytes: daemon.config.memoryBytes.value))
+  var candidate: PendingRequest
+  while plan.next(candidate):
+    var lease = daemon.leases[candidate.id]
+    let charged = lease.resources.cpu.value
+    let free = daemon.freeCpuFor(lease.resources, lease.className)
+    # The new target may reach the current charge plus whole free slots;
+    # up to the charge it costs nothing (a narrowing not yet completed).
+    let whole = free - free mod SlotMilli
+    let reach =
+      if high(uint32) - charged < whole: high(uint32) else: charged + whole
+    let target = min(lease.growWantedMilli, reach)
+    if target <= lease.cpuTargetMilli:
+      continue
+    lease.cpuTargetMilli = target
+    daemon.leases[candidate.id] = lease
+    daemon.setLeaseCharge(candidate.id, lease.resizeCharge())
+    let added = daemon.leases[candidate.id].resources.cpu.value - charged
+    plan.noteGranted(candidate.owner, uint64(added), 0'u64, candidate.groupKey)
+
+proc enforceBenchmarkBounds(daemon: var RunQuotaDaemon) =
+  ## A benchmark lease may stop everyone else's admission only for a bounded
+  ## time, because the daemon is host-wide and one user's benchmark (or a
+  ## crashed benchmark supervisor whose child still runs) must not halt the
+  ## host indefinitely.
+  ## * A QUEUED benchmark older than `benchmarkMaxQueueWaitMillis` is
+  ##   denied; its session is told on its next `GrantNext`, and the queue
+  ##   behind it is freed.
+  ## * A GRANTED benchmark older than `benchmarkMaxHoldMillis` stops gating:
+  ##   it keeps its resources (the daemon never kills a client's process), but
+  ##   new grants only need to fit beside it.
+  if daemon.activeBenchmarkCount == 0'u32 and
+      daemon.earliestQueuedBenchmarkId() == 0'u64:
+    return
+  let now = monoMillis()
+  var expiredQueued: seq[uint64] = @[]
+  var expiredHeld: seq[uint64] = @[]
+  for id, lease in daemon.leases.pairs:
+    if lease.purpose != leasePurposeBenchmark or lease.parentLeaseId != 0'u64:
+      continue
+    if lease.state == leaseStateQueued:
+      if now - lease.queuedAtMillis > daemon.config.benchmarkMaxQueueWaitMillis:
+        expiredQueued.add(id)
+    elif lease.state.isResourceActive and not lease.benchmarkGateReleased and
+        now - lease.grantedAtMillis > daemon.config.benchmarkMaxHoldMillis:
+      expiredHeld.add(id)
+  for id in expiredQueued:
+    let lease = daemon.leases[id]
+    daemon.pendingDenials.mgetOrPut(lease.sessionId.value, @[]).add(
+      lease.leaseDecision(leaseDecisionDenied, diagnostic(diagDenied,
+        "benchmark lease waited too long for the host to drain",
+        "a queued benchmark may stop other grants for at most " &
+        $(daemon.config.benchmarkMaxQueueWaitMillis div 1000) &
+        " s ([benchmark] max-queue-wait); " & daemon.refusedByText())))
+    daemon.admission.noteRejected(rejectWaitLimit)
+    daemon.removeLeaseFromTable(id)
+  for id in expiredHeld:
+    var lease = daemon.leases[id]
+    lease.benchmarkGateReleased = true
+    daemon.leases[id] = lease
+    if daemon.activeBenchmarkCount > 0'u32:
+      dec daemon.activeBenchmarkCount
+
+proc denyQueuedThatCannotFit(daemon: var RunQuotaDaemon;
+                             deniedBecause: string;
+                             onlyHostMemory = false) =
+  ## Deny every queued host lease that can NEVER fit what is in force now
+  ## (`possible`): delivered on its session's next `GrantNext`, with the
+  ## reason a fresh request of its size gets. Used after a budget change
+  ## (`rebudgetQueuedLeases`) and when a sample shows the host's total
+  ## memory shrank (`tryPromoteQueued`), which passes `onlyHostMemory`: then
+  ## only a lease that host memory is what refuses is denied there, and any
+  ## other cause is left to the path that owns it.
+  var doomed: seq[uint64] = @[]
+  for id, lease in daemon.leases.pairs:
+    # A queued sub-lease waits on its parent, which no budget change touches.
+    if lease.state == leaseStateQueued and lease.parentLeaseId == 0'u64:
+      var reason = ""
+      if not daemon.possible(lease.minimumResources(),
+          ownerKeyOf(lease.peer), reason, lease.className) and
+          (not onlyHostMemory or
+           reason.startsWith("lease request exceeds host memory")):
+        doomed.add(id)
+  for id in doomed:
+    let lease = daemon.leases[id]
+    var reason = ""
+    discard daemon.possible(lease.minimumResources(), ownerKeyOf(lease.peer),
+      reason, lease.className)
+    # THE CAUSE AND THE DAEMON, both: they answer different questions --
+    # WHY NOW (the budget changed under a lease that was already waiting)
+    # and WHO (which daemon holds that budget) -- so the identity is
+    # appended to `deniedBecause` rather than replacing it.
+    daemon.pendingDenials.mgetOrPut(lease.sessionId.value, @[]).add(
+      lease.leaseDecision(leaseDecisionDenied, diagnostic(diagDenied, reason,
+        deniedBecause & "; " & daemon.refusedByText())))
+    # Refused after queueing, but for the reason a fresh request of its size
+    # would be: it can never fit the budget now in force. Counted as
+    # `budget`, one of the four reasons that add up to `total_rejected`.
+    daemon.admission.noteRejected(rejectBudget)
+    daemon.removeLeaseFromTable(id)
+
+
+proc computeSetAside(daemon: var RunQuotaDaemon;
+                     pending: openArray[PendingRequest];
+                     policy: AdmissionPolicy; now: int64) =
+  ## THE SET-ASIDE, BEFORE THE GRANTS OF A PASS (reprobuild-pm
+  ## `spec/Build-Engine-And-Scheduler.md` § "Memory pressure feedback",
+  ## *Starvation and requests that cannot fit*). Every queued memory-heavy
+  ## request that is starved (`admission.max-wait`), that the ledger would
+  ## grant now, and whose shortfall RunQuota itself can cure has its request
+  ## plus the floor set aside from the pass's sample. Curable: request +
+  ## floor <= the sample's available memory + the memory granted RunQuota
+  ## leases hold, which they will give back. A shortfall of memory used
+  ## outside RunQuota sets nothing aside: holding RunQuota's lighter work
+  ## cannot free it, and would stall every light request on the host.
+  ##
+  ## Decided for the whole pass before any grant, so a starved request late
+  ## in the order (another owner's lighter jobs first, by fair share) is
+  ## protected from the grants ahead of it too. The sample is read only when
+  ## there is such a request, and is the one the pass then reuses.
+  ##
+  ## THE BOUNDS (the spec's revision after four reviews):
+  ##
+  ## * A RUNNING TOTAL, in admission order: a request is set aside only
+  ##   while the requests set aside so far, its own included, plus ONE
+  ##   floor for all of them, is at most the sample's available memory plus
+  ##   its curing memory. Two requests that one released lease could cure
+  ##   would otherwise both be set aside, block each other, and block all
+  ##   light work.
+  ## * CURING MEMORY is what leases reserved that were already granted when
+  ##   the request became starved (`starvedGrantSeq`), are still held, and
+  ##   have not yet cured for a full `admission.max-wait`
+  ##   (`curedSinceMillis`). A lease granted after the request starved was
+  ##   admitted because nothing was set aside, and would make an
+  ##   outside-memory shortfall look curable.
+  ## * THE BOUND IS PER CURING LEASE. A lease cures for at most one
+  ##   max-wait from the first pass that counts it, however many requests
+  ##   wait on it, so a stream of heavy arrivals cannot chain set-asides and
+  ##   hold light work behind it indefinitely (a curing lease may itself wait
+  ##   for light work: `make` under a lease, whose jobs take top-level
+  ##   leases).
+  ## * THE LEVEL: a request is set aside only when releasing its curing
+  ##   memory would bring rule 2's level below warning. A request held by the
+  ##   level alone that no release could lower would hold light work for
+  ##   nothing.
+  ##
+  ## Only a request the LEDGER GRANTS NOW is considered (`fitsNow`). One that
+  ## could enter only by predictive reclaim sets nothing aside: reclaim
+  ## admits CPU against a prediction, and its grant would be a bet on a
+  ## curve, not on memory that a lease gives back.
+  if not daemon.hostFitRuleApplies():
+    return
+  let maxWait = daemon.config.admissionMaxWaitMillis
+  var candidates: seq[PendingRequest] = @[]
+  for request in pending:
+    if not request.isStarved(policy):
+      continue
+    var lease = daemon.leases[request.id]
+    let memory = lease.resources.memory.value
+    if memory < daemon.config.memoryPressureHeavyBytes.value:
+      continue
+    if not lease.starvedRecorded:
+      # The moment it is first seen starved: every grant before this pass's
+      # grants is one that was made before it starved.
+      lease.starvedRecorded = true
+      lease.starvedGrantSeq = daemon.totalGranted
+      daemon.leases[request.id] = lease
+    if not daemon.benchmarkGateAllows(lease):
+      continue
+    if not daemon.fitsNow(lease.minimumResources(), ownerKeyOf(lease.peer),
+        className = lease.className):
+      continue
+    candidates.add(request)
+  if candidates.len == 0:
+    return
+  let sample = daemon.passMemorySample()
+  if not sample.ok:
+    return
+  # THE LEASES THAT CAN STILL CURE, in grant order, with prefix sums: a
+  # request's curing memory is the sum of those granted by its
+  # `starvedGrantSeq`, one binary search away.
+  var curing: seq[tuple[seq: uint64, id: uint64, memory: uint64]] = @[]
+  for id, other in daemon.leases.pairs:
+    if other.state.isResourceActive and other.parentLeaseId == 0'u64 and
+        other.grantSeq > 0'u64 and
+        other.resources.resolvedMachineId() == DefaultMachineId and
+        (other.curedSinceMillis == 0'i64 or
+         now - other.curedSinceMillis < maxWait):
+      curing.add((other.grantSeq, id, other.resources.memory.value))
+  curing.sort(proc (x, y: tuple[seq: uint64, id: uint64, memory: uint64]): int =
+    cmp(x.seq, y.seq))
+  var prefix = newSeq[uint64](curing.len + 1)
+  for i, entry in curing:
+    prefix[i + 1] =
+      if prefix[i] > high(uint64) - entry.memory: high(uint64)
+      else: prefix[i] + entry.memory
+  let floor = daemon.config.memoryFloorBytes
+  var plan = planAdmission(candidates, daemon.ownerLoads(), policy)
+  var candidate: PendingRequest
+  var shares = 0'u64
+  while plan.next(candidate):
+    let lease = daemon.leases[candidate.id]
+    let memory = lease.resources.memory.value
+    # How many of the curing leases were granted by the time it starved.
+    var lo = 0
+    var hi = curing.len
+    while lo < hi:
+      let mid = (lo + hi) div 2
+      if curing[mid].seq <= lease.starvedGrantSeq: lo = mid + 1
+      else: hi = mid
+    let count = lo
+    let cure = prefix[count]
+    let capacity =
+      if sample.availableBytes > high(uint64) - cure: high(uint64)
+      else: sample.availableBytes + cure
+    let withShares =
+      if shares > high(uint64) - memory: high(uint64) else: shares + memory
+    let withFloor =
+      if withShares > high(uint64) - floor: high(uint64) else: withShares + floor
+    if withFloor > capacity:
+      continue
+    var usedPct = 0.0
+    if memoryLevel(sample.totalBytes, capacity - min(capacity, shares),
+        daemon.config.memoryWarningPct, daemon.config.memoryCriticalPct,
+        usedPct) != pressureLow:
+      # Held by the level, and no release of its curing memory would bring
+      # the level below warning once the requests already set aside in this
+      # pass are counted: setting memory aside would hold light work for
+      # nothing.
+      continue
+    let earlierShares = shares
+    shares = withShares
+    daemon.memoryPass.setAsideFor[candidate.id] = memory
+    # SET ASIDE ON THE LEASES' STRENGTH when rule 1 or rule 2, counting the
+    # requests already set aside, would not allow it without their memory:
+    # it does not fit the sample after them (`withFloor`, the running total
+    # included, above the sample's available memory), or the level with
+    # their shares taken off is not low. Then the leases it waits on start
+    # (or continue) their one max-wait of cure. A request that fits both
+    # rules on its own is set aside without drawing on any lease.
+    var unaidedPct = 0.0
+    let needsCure = withFloor > sample.availableBytes or
+      memoryLevel(sample.totalBytes,
+        sample.availableBytes - min(sample.availableBytes, earlierShares),
+        daemon.config.memoryWarningPct, daemon.config.memoryCriticalPct,
+        unaidedPct) != pressureLow
+    for i in 0 ..< (if needsCure: count else: 0):
+      var curingLease = daemon.leases[curing[i].id]
+      if curingLease.curedSinceMillis == 0'i64:
+        curingLease.curedSinceMillis = max(1'i64, now)
+        daemon.leases[curing[i].id] = curingLease
+  if daemon.memoryPass.setAsideFor.len > 0:
+    daemon.memoryPass.setAsideFloorBytes = floor
+    daemon.memoryPass.setAsideBytes =
+      if shares > high(uint64) - floor: high(uint64) else: shares + floor
+
+
+proc hostChargedCpuMilli(daemon: RunQuotaDaemon): uint64 =
+  ## What the ledger charges every resource-active host lease (granted,
+  ## starting, running, or with its supervisor lost but still charged), in
+  ## milli-CPU. Sub-leases are carved from their parent's charge and are
+  ## not added again.
+  for lease in daemon.leases.values:
+    if lease.parentLeaseId == 0'u64 and lease.state.isResourceActive:
+      result += uint64(lease.resources.cpu.value)
+
+proc isIoHeavy(lease: LeaseRow): bool =
+  ## Whether the I/O pressure gate judges this request: its effective
+  ## class (declared, or learned) is io-heavy or exclusive-io.
+  lease.effectiveIoClass in {ioHeavy, ioExclusive}
+
+proc ioGateInForce(daemon: var RunQuotaDaemon; id: uint64; now: int64): bool =
+  ## Whether the I/O pressure gate holds back this request (reprobuild-pm
+  ## Build-Engine-And-Scheduler.md, § Resource Vectors, "I/O pressure as
+  ## an admission input", approved 2026-12-01), before the shared timer is
+  ## looked at. Only an io-heavy or exclusive-io request is judged, on
+  ## either path (fitting the ledger or admitted into the tail); every
+  ## other request passes, so the CPUs held I/O work would have used go to
+  ## the next request in order (backfill). No floor: a saturated disk is
+  ## the reason to hold I/O-heavy work whoever saturated it. The signal is
+  ## read only here, for such a request, and an open gate or no signal
+  ## (the `io-pressure` measurement off included) holds nothing.
+  if not daemon.leases[id].isIoHeavy:
+    return false
+  daemon.refreshIoPressure(now)
+  daemon.ioPressure.lastSample.available and daemon.ioPressure.closed
+
+proc noteIoGateHeld(daemon: var RunQuotaDaemon; id: uint64) =
+  ## The I/O gate held this request in this pass: named in its queue
+  ## diagnostic and counted under `io_pressure.held`.
+  daemon.ioGateHeldIds.incl(id)
+
+proc gateClosedNow(daemon: RunQuotaDaemon): bool =
+  ## The gate as last read: closed on a signal that was available.
+  daemon.cpuPressure.lastSample.available and daemon.cpuPressure.closed
+
+proc cpuGateInForce(daemon: var RunQuotaDaemon; now: int64;
+                    charged: uint64): bool =
+  ## Whether the CPU pressure gate holds back a request whose minimum fits
+  ## the ledger (reprobuild-pm Build-Engine-And-Scheduler.md, "CPU pressure
+  ## gates declared-width admission too", approved 2026-12-01), before its
+  ## own timer is looked at. ``charged`` is what the ledger charges host
+  ## leases at this point of the pass.
+  ##
+  ## * BELOW THE FLOOR NOTHING IS HELD: while ``charged`` is under
+  ##   `effectivePressureFloorMilli`, a grant goes ahead, so work outside
+  ##   RunQuota cannot shut leased work out. The pressure signal is read
+  ##   only past this check.
+  ## * AN OPEN GATE, OR NO SIGNAL, HOLDS NOTHING.
+  if charged < daemon.effectivePressureFloorMilli():
+    return false
+  daemon.refreshCpuPressure(now)
+  daemon.gateClosedNow()
+
+proc gateTimerGrantsWithin(daemon: RunQuotaDaemon; now: int64): uint32 =
+  ## Timer grants made in the last `pressure-max-hold`, sliding: the
+  ## window ends now, not at a boundary fixed by its first grant.
+  for at in daemon.gateTimerGrantTimes:
+    if now - at < daemon.config.pressureMaxHoldMillis:
+      inc result
+
+proc gateTimerDue(daemon: var RunQuotaDaemon; id: uint64; now: int64;
+                  closedAtMillis: int64): bool =
+  ## NO STARVATION: whether a request the gate holds has waited long enough
+  ## to go past it. Each held request records when the gate first held it
+  ## (`gateHeldSinceMillis`, per request, so reordering by fairness does
+  ## not restart a wait). One whose time has run out may pass while fewer
+  ## than `pressure-hold-grants` passed in the last `pressure-max-hold`
+  ## host-wide (a sliding window, `gateTimerGrantsWithin`); the first such
+  ## requests in admission order that the rest of the pass grants take the
+  ## slots (`noteGateTimerGrant`), so under pressure that never lifts that
+  ## many leases per interval still reach every waiter in order. This only asks: a request then refused
+  ## for host memory has used nothing.
+  ##
+  ## A request that cannot wait (`RequestLease`) is stamped here and
+  ## refused in the same pass, so it never runs long enough to be timed,
+  ## and a client retrying such requests delays no one who waits.
+  ##
+  ## A WAIT COUNTS ONLY FROM THE CURRENT CLOSURE: a request first held
+  ## before the gate last closed waited through an opening (it then waited
+  ## on the ledger, not on pressure), so its time starts again rather than
+  ## letting it past the moment the gate closes anew.
+  ##
+  ## ONE TIMER FOR EVERY GATE THAT HOLDS DECLARED GRANTS. ``closedAtMillis``
+  ## is the EARLIEST closure among the gates holding the request now: its
+  ## wait restarts only when every one of them closed after it began, so a
+  ## second gate closing while the first held it all along does not restart
+  ## it (a gate that flaps each `pressure-max-hold` would otherwise starve
+  ## it). With the CPU gate alone that is the CPU gate's own closure. The
+  ## host-wide window is shared too: gates neither each let
+  ## `pressure-hold-grants` requests
+  ## through per interval nor starve one between them.
+  let since = daemon.leases[id].gateHeldSinceMillis
+  if since == 0'i64 or since < closedAtMillis:
+    daemon.leases[id].gateHeldSinceMillis = max(now, 1'i64)
+    return false
+  let hold = daemon.config.pressureMaxHoldMillis
+  now - since >= hold and
+    daemon.gateTimerGrantsWithin(now) < daemon.effectivePressureHoldGrants()
+
+proc noteGateHeld(daemon: var RunQuotaDaemon; id: uint64) =
+  ## The gate held this request in this pass: counted, and named in its
+  ## queue diagnostic.
+  inc daemon.gateHeldInLastPass
+  daemon.gateHeldIds.incl(id)
+
+proc noteGateTimerGrant(daemon: var RunQuotaDaemon; id: uint64; now: int64) =
+  ## A request goes past the closed gate on its timer: its time joins the
+  ## sliding window (grants older than `pressure-max-hold` leave it), and
+  ## the lease says how it was granted.
+  let hold = daemon.config.pressureMaxHoldMillis
+  var kept: seq[int64]
+  for at in daemon.gateTimerGrantTimes:
+    if now - at < hold:
+      kept.add(at)
+  kept.add(now)
+  daemon.gateTimerGrantTimes = kept
+  inc daemon.gateTimerGrants
+  daemon.leases[id].grantedOnGateTimer = true
+
+proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
+                          maxDecisions: uint32): seq[uint64] =
+  # ONE HOST MEMORY SAMPLE PER PASS, AT MOST: the first memory-heavy
+  # request the ledger would grant takes it (`hostMemoryAllows`), the rest
+  # of the pass reuses it, and each grant is taken off it.
+  daemon.memoryPass = HostMemoryPass(active: true)
+  inc daemon.passesRun
+  defer: daemon.memoryPass.active = false
   # Before deciding what fits, stop counting what is no longer there.
   discard daemon.reapLostLeases()
+  daemon.enforceBenchmarkBounds()
+  # THE ORDER IS `runquota_admission`'s: fairness between owners (unless the
+  # host configured `share-between-users = none`, which drops only the
+  # division by usage: group attributes still rank only their owner's
+  # requests), then within each owner's requests the configured order (`admission.order`; by default the starvation
+  # bound, the session group's priority, its cache deadline and its
+  # arrival). Each request is tried once, in that order; one that does not
+  # fit is passed over for the next (backfill), unless it is held under the
+  # starvation bound -- then nothing behind it is granted in this pass, so
+  # the capacity that frees up is kept for it. Nothing already granted is
+  # ever revoked.
+  #
+  # CLASS RESERVATIONS COME FIRST. Before the order runs, every queued
+  # request of a class that holds a reservation and that fits what its
+  # class has left of that reservation is tried (the RESERVED PASS), in the
+  # same order among those requests. The reservation is the class's own: a
+  # starved request of other work, a higher-priority group or another
+  # owner's smaller share do not stand between the class and it, so the
+  # class gets its reserved capacity in the first pass in which it is free.
+  # What it asks beyond its reservation it borrows in the ordinary pass,
+  # like any work, from capacity no other class's reservation protects
+  # (`protectedFrom`).
+  result = daemon.promoteQueuedSubLeases()
+  let now = monoMillis()
+  var pending: seq[PendingRequest] = @[]
+  var reservedPending: seq[PendingRequest] = @[]
+  daemon.classesWaiting.clear()
+  for lease in daemon.leases.values:
+    if lease.state == leaseStateQueued and lease.parentLeaseId == 0'u64:
+      let request = daemon.pendingRequest(lease, now)
+      pending.add(request)
+      if lease.className.len > 0:
+        daemon.classesWaiting.incl(lease.className)
+        if daemon.reserves(lease.className):
+          reservedPending.add(request)
+  let policy = AdmissionPolicy(
+    order: daemon.config.admissionOrder,
+    shareBetweenUsers: daemon.config.shareBetweenUsers,
+    maxWaitMillis: daemon.config.admissionMaxWaitMillis,
+    capacityCpuMilli: uint64(daemon.config.cpuSlots.value),
+    capacityMemoryBytes: daemon.config.memoryBytes.value)
+  # The memory set aside for starved memory-heavy requests, for the whole
+  # pass, before any grant.
+  daemon.computeSetAside(pending, policy, now)
   var promoted = 0'u32
-  var madeProgress = true
-  while madeProgress and promoted < maxDecisions:
-    madeProgress = false
-    let sessions = daemon.queuedSessionOrder()
-    for sessionIdValue in sessions:
-      if promoted >= maxDecisions:
-        break
-      var bestId = 0'u64
-      var bestPriority = high(int)
-      var bestOrder = high(uint64)
-      for id, lease in daemon.leases.pairs:
-        if lease.state == leaseStateQueued and lease.sessionId.value == sessionIdValue:
-          let rank = priorityRank(lease.priority)
-          if rank < bestPriority or (rank == bestPriority and lease.queueOrder < bestOrder):
-            var pressureDiagnostic: Diagnostic
-            if daemon.benchmarkGateAllows(lease) and
-                daemon.pressureAllows(lease.resources, pressureDiagnostic) and
-                daemon.fitsNow(lease.resources):
-              bestId = id
-              bestPriority = rank
-              bestOrder = lease.queueOrder
-      if bestId != 0'u64:
-        daemon.grantQueuedLease(bestId, false)
-        result.add(bestId)
+  var candidate: PendingRequest
+  # THE FIRST REQUEST IN ADMISSION ORDER THAT WAITS FOR CAPACITY, if any. It
+  # is what narrowing serves, and while it (or any request) waits, nothing
+  # is widened: widening only ever uses slots queued work could not. A
+  # reserved request that waits goes before every other.
+  var headWaiter = 0'u64
+  var waiting = false
+  var grantedInPass = initHashSet[uint64]()
+
+  proc closedForRange(daemon: var RunQuotaDaemon; lease: LeaseRow;
+                      minimum: ResourceVector; now: int64): bool =
+    ## Whether a grant must be at its minimum because the gate is closed.
+    ## Only a ranged request asks, and it reads the signal fresh (rate
+    ## limited), so a stale reading never decides its width.
+    if lease.cpuPreferredMilli <= minimum.cpu.value:
+      return false
+    daemon.refreshCpuPressure(now)
+    daemon.gateClosedNow()
+
+  proc grantFromFree(daemon: var RunQuotaDaemon; id: uint64;
+                     minimum: ResourceVector; atMinimum = false): uint32 =
+    ## Grant a queued host lease whose minimum fits: THE WIDEST VALUE IN
+    ## THE RANGE THAT IS FREE, at least the minimum. A request with one CPU
+    ## value has both ends equal to it, and is granted exactly that. Under
+    ## a closed CPU pressure gate (``atMinimum``) a ranged request gets its
+    ## minimum: the host is already short of processors.
+    var lease = daemon.leases[id]
+    let width = if atMinimum: minimum.cpu.value
+      else: rangedWidth(minimum.cpu.value,
+        max(lease.cpuPreferredMilli, minimum.cpu.value),
+        daemon.freeCpuFor(minimum, lease.className))
+    lease.resources.cpu = milliCpu(width)
+    lease.grantCpuMilli = width
+    lease.cpuTargetMilli = width
+    lease.cpuCurrentMilli = width
+    if lease.resizable and width < lease.growWantedMilli:
+      lease.growOrder = daemon.nextQueueOrder
+      inc daemon.nextQueueOrder
+    daemon.leases[id] = lease
+    daemon.grantQueuedLease(id, false)
+    width
+
+  # THE RESERVED PASS.
+  if reservedPending.len > 0:
+    var reservedPlan = planAdmission(reservedPending, daemon.ownerLoads(),
+      policy)
+    while promoted < maxDecisions and reservedPlan.next(candidate):
+      daemon.memoryPass.reached.incl(candidate.id)
+      let lease = daemon.leases[candidate.id]
+      var pressureDiagnostic: Diagnostic
+      if not daemon.benchmarkGateAllows(lease) or
+          not daemon.pressureAllows(lease.resources, pressureDiagnostic):
+        continue
+      let minimum = lease.minimumResources()
+      if not daemon.withinReservation(lease.className, minimum):
+        # Beyond what the class has left of its reservation: it borrows,
+        # and borrowing is the ordinary pass's.
+        continue
+      if daemon.fitsNow(minimum, ownerKeyOf(lease.peer),
+          className = lease.className):
+        if not daemon.hostMemoryAllows(candidate.id, lease.resources,
+            withinReservation = true):
+          # Not held for, like any memory pressure: no grant frees host
+          # memory used outside RunQuota. Within its reservation, no
+          # set-aside holds it either.
+          continue
+        let width = daemon.grantFromFree(candidate.id, minimum,
+          atMinimum = daemon.closedForRange(lease, minimum, now))
+        daemon.noteGrantInPass(lease.resources.memory.value)
+        reservedPlan.noteGranted(candidate.owner, uint64(width),
+          lease.resources.memory.value, candidate.groupKey)
+        result.add(candidate.id)
+        grantedInPass.incl(candidate.id)
         inc promoted
-        madeProgress = true
+      else:
+        # Its reservation is lent and not back yet: the CPU comes back as
+        # the borrowers' leases finish, and is held for it meanwhile.
+        waiting = true
+        if headWaiter == 0'u64:
+          headWaiter = candidate.id
+    if grantedInPass.len > 0:
+      # A class whose every waiter was served no longer has its idle
+      # reservation held for it.
+      daemon.classesWaiting.clear()
+      for request in pending:
+        if request.id notin grantedInPass:
+          let className = daemon.leases[request.id].className
+          if className.len > 0:
+            daemon.classesWaiting.incl(className)
+
+  var ordinary: seq[PendingRequest] = @[]
+  for request in pending:
+    if request.id notin grantedInPass:
+      ordinary.add(request)
+  var plan = planAdmission(ordinary, daemon.ownerLoads(), policy)
+  # PREDICTIVE ADMISSION's view of the running leases, built only when a
+  # reclaim-eligible request does not fit, and rebuilt after a grant from
+  # free capacity changed what runs.
+  var reclaim: ReclaimView
+  # THE CPU PRESSURE GATE ON DECLARED GRANTS: what the ledger charges host
+  # leases as the pass grants, and what the gate held in this pass.
+  var charged = daemon.hostChargedCpuMilli()
+  daemon.gateHeldInLastPass = 0'u64
+  daemon.gateHeldIds.clear()
+  daemon.ioGateHeldIds.clear()
+  while promoted < maxDecisions and plan.next(candidate):
+    daemon.memoryPass.reached.incl(candidate.id)
+    var lease = daemon.leases[candidate.id]
+    var pressureDiagnostic: Diagnostic
+    if not daemon.benchmarkGateAllows(lease) or
+        not daemon.pressureAllows(lease.resources, pressureDiagnostic):
+      # Not held for. The benchmark gate stops every non-benchmark request
+      # alike, and the queued benchmark it waits for may be behind this one
+      # in the order and needs this pass to reach it. Memory pressure (or a
+      # required pressure signal that is missing) is not cured by capacity
+      # freeing up, so holding capacity for it would stall the whole queue
+      # on a condition no grant can change.
+      continue
+    let minimum = lease.minimumResources()
+    let fitsLedger = daemon.fitsNow(minimum, ownerKeyOf(lease.peer),
+      className = lease.className)
+    let reclaimable =
+      if fitsLedger: 0'u32 else: daemon.reclaimWidth(reclaim, lease, now)
+    # The gate is decided BEFORE host memory, so a request it holds costs
+    # no host memory sample however many passes it waits through; only the
+    # one its timer lets through goes on to the memory check.
+    var onGateTimer = false
+    let heldByCpu = fitsLedger and daemon.cpuGateInForce(now, charged)
+    let heldByIo = (fitsLedger or reclaimable > 0'u32) and
+      daemon.ioGateInForce(candidate.id, now)
+    if heldByCpu or heldByIo:
+      # THE EARLIEST CLOSURE of the gates holding it now: if any of them
+      # has been closed since before the request's time began, the hold
+      # has been continuous, and a closure of the OTHER gate meanwhile
+      # (a CPU gate flapping at 10/5 under a disk that stays saturated)
+      # must not restart the wait, or the request could starve.
+      let closedAt =
+        if heldByCpu and heldByIo:
+          min(daemon.cpuPressure.closedAtMillis,
+            daemon.ioPressure.closedAtMillis)
+        elif heldByCpu: daemon.cpuPressure.closedAtMillis
+        else: daemon.ioPressure.closedAtMillis
+      if not daemon.gateTimerDue(candidate.id, now, closedAt):
+        # HELD BY PRESSURE, not by capacity: the processors are busy with
+        # work the ledger does not see (the CPU gate), or the disk is
+        # saturated and this request is I/O-heavy (the I/O gate). It does
+        # not hold capacity for itself (no `headWaiter`: narrowing a lease
+        # would not help, and the CPUs it would have used go to the next
+        # request, backfill), and nothing is widened while anything waits.
+        if heldByCpu:
+          daemon.noteGateHeld(candidate.id)
+        else:
+          inc daemon.gateHeldInLastPass
+        if heldByIo:
+          daemon.noteIoGateHeld(candidate.id)
+        waiting = true
+        continue
+      onGateTimer = true
+    if (fitsLedger or reclaimable > 0'u32) and
+        not daemon.hostMemoryAllows(candidate.id, lease.resources):
+      # THE LEDGER WOULD GRANT IT, HOST MEMORY DOES NOT. Not held for, as
+      # memory pressure never is: capacity freeing up does not free host
+      # memory used outside RunQuota.
+      continue
+    if fitsLedger:
+      if onGateTimer:
+        daemon.noteGateTimerGrant(candidate.id, now)
+      let width = daemon.grantFromFree(candidate.id, minimum,
+        atMinimum = daemon.closedForRange(lease, minimum, now))
+      charged += uint64(width)
+      daemon.noteGrantInPass(lease.resources.memory.value)
+      plan.noteGranted(candidate.owner, uint64(width),
+        lease.resources.memory.value, candidate.groupKey)
+      result.add(candidate.id)
+      inc promoted
+      reclaim.built = false
+    elif (let width = reclaimable; width > 0'u32):
+      # ADMISSION INTO THE TAIL: the minimum does not fit the granted widths
+      # but fits the CPU the running leases' shapes predict free over the
+      # horizon. Granted at its minimum, marked reclaimed (its launcher runs
+      # the tree at the lower weight), and charged to the ledger like any
+      # grant, so nothing is granted from free capacity on top of it.
+      lease.resources.cpu = milliCpu(width)
+      lease.grantCpuMilli = width
+      lease.cpuTargetMilli = width
+      lease.cpuCurrentMilli = width
+      lease.reclaimed = true
+      if lease.resizable and width < lease.growWantedMilli:
+        lease.growOrder = daemon.nextQueueOrder
+        inc daemon.nextQueueOrder
+      daemon.leases[candidate.id] = lease
+      if onGateTimer:
+        # An io-heavy request admitted into the tail past the closed I/O
+        # gate on the shared timer.
+        daemon.noteGateTimerGrant(candidate.id, now)
+      daemon.grantQueuedLease(candidate.id, false)
+      daemon.noteGrantInPass(lease.resources.memory.value)
+      charged += uint64(width)
+      inc daemon.reclaimedGranted
+      daemon.noteReclaimed(reclaim, lease.resources, width)
+      plan.noteGranted(candidate.owner, uint64(width),
+        lease.resources.memory.value, candidate.groupKey)
+      result.add(candidate.id)
+      inc promoted
+    else:
+      waiting = true
+      if headWaiter == 0'u64:
+        headWaiter = candidate.id
+      if candidate.starved:
+        # HELD FOR: it waits only for capacity, so nothing behind it is
+        # granted in this pass, and the slots that free up accumulate until
+        # it fits instead of going to a request that arrived later.
+        break
+  if promoted >= maxDecisions:
+    # The pass stopped early; what it did not reach may be waiting too.
+    waiting = true
+  if headWaiter != 0'u64:
+    daemon.narrowFor(headWaiter)
+  elif not waiting:
+    daemon.widenIntoFreeSlots(now)
+  if daemon.memoryTotalShrunk:
+    # A sample showed less memory than before (a VM was shrunk): a queued
+    # request whose memory plus the floor no longer fits it can never be
+    # granted, and is refused as a fresh request of its size would be.
+    daemon.memoryTotalShrunk = false
+    daemon.denyQueuedThatCannotFit("the host's total memory is now " &
+      humanBytes(daemon.hostMemoryTotalBytes), onlyHostMemory = true)
   for id, lease in daemon.leases.pairs:
-    if lease.state == leaseStateQueued:
+    if lease.state == leaseStateQueued and lease.parentLeaseId == 0'u64:
       var updated = lease
       updated.queueDiagnostic = daemon.waitingDiagnostic(lease)
       daemon.leases[id] = updated
+
+proc runRequestedPasses(daemon: var RunQuotaDaemon;
+                        maxDecisions: uint32 = high(uint32);
+                        rounds = 8): seq[uint64] =
+  ## The passes asked for while one was running (`passRequested`), run now.
+  ## Bounded (`rounds`), so a defect that kept asking cannot spin the
+  ## daemon; giving up is counted (`passesAbandoned`) and logged.
+  var ran = 0
+  while daemon.passRequested and not daemon.memoryPass.active and
+      ran < rounds:
+    daemon.passRequested = false
+    inc ran
+    result.add(daemon.tryPromoteQueuedOnce(maxDecisions))
+  if daemon.passRequested and not daemon.memoryPass.active:
+    inc daemon.passesAbandoned
+    # Still asked for after `rounds`: a defect keeps asking. The next event
+    # (an offer, a finish, a GrantNext) runs a pass anyway.
+    try:
+      stderr.writeLine("runquotad: internal error: admission passes kept " &
+        "being requested; stopped after " & $ran & ", the next event runs " &
+        "another")
+    except IOError:
+      discard
+
+proc tryPromoteQueued(daemon: var RunQuotaDaemon; maxDecisions: uint32 = high(
+    uint32)): seq[uint64] =
+  ## One admission pass (`tryPromoteQueuedOnce`). One at a time: a nested
+  ## pass would reset the running pass's sample, set-aside and grants.
+  ## Nothing calls it re-entrantly; if something ever does, the inner call
+  ## asks for a pass, which runs as soon as the outer one ends, so no grant
+  ## is stranded.
+  if daemon.memoryPass.active:
+    daemon.passRequested = true
+    try:
+      stderr.writeLine("runquotad: internal error: an admission pass was " &
+        "started inside another; it runs when that one ends")
+    except IOError:
+      discard
+    return @[]
+  result = daemon.tryPromoteQueuedOnce(maxDecisions)
+  result.add(daemon.runRequestedPasses(maxDecisions))
 
 proc rebudgetQueuedLeases(daemon: var RunQuotaDaemon;
                           deniedBecause: string): seq[uint64] =
@@ -2626,40 +6304,32 @@ proc rebudgetQueuedLeases(daemon: var RunQuotaDaemon;
   ## with the reason a fresh request of its size gets -- because waiting for
   ## it could not end. Whatever now fits is promoted; the promoted ids are
   ## returned.
-  var doomed: seq[uint64] = @[]
-  for id, lease in daemon.leases.pairs:
-    if lease.state == leaseStateQueued:
-      var reason = ""
-      if not daemon.possible(lease.resources, reason):
-        doomed.add(id)
-  for id in doomed:
-    let lease = daemon.leases[id]
-    var reason = ""
-    discard daemon.possible(lease.resources, reason)
-    # THE CAUSE AND THE DAEMON, both: they answer different questions --
-    # WHY NOW (the budget changed under a lease that was already waiting)
-    # and WHO (which daemon holds that budget) -- so the identity is
-    # appended to `deniedBecause` rather than replacing it.
-    daemon.pendingDenials.mgetOrPut(lease.sessionId.value, @[]).add(
-      lease.leaseDecision(leaseDecisionDenied, diagnostic(diagDenied, reason,
-        deniedBecause & "; " & daemon.refusedByText())))
-    daemon.removeLeaseFromTable(id)
+  daemon.denyQueuedThatCannotFit(deniedBecause)
   daemon.tryPromoteQueued()
 
 proc refreshDeclaredPools(daemon: var RunQuotaDaemon): seq[uint64] =
-  ## Recompute the declared layer from the sessions still open -- each pool at
-  ## the SMALLEST capacity any of them declared -- and put the result in force.
+  ## Recompute the declared layer from the sessions still open -- per owner,
+  ## each pool at the SMALLEST capacity that owner's sessions declared -- and
+  ## put the result in force.
   ##
-  ## WHY THE SMALLEST. Two open sessions that declare the same pool with
-  ## different capacities share one host-wide cap, and only the smaller one
+  ## PER OWNER (`recomputePoolCaps` says why): another user's sessions are
+  ## not counted, so another user's declaration can neither shrink this
+  ## owner's pool nor strand a lease queued in it.
+  ##
+  ## WHY THE SMALLEST. Two open sessions of one owner that declare the same
+  ## pool with different capacities share one cap, and only the smaller one
   ## honours both: a recipe that declares `serial = 1` is saying "never two at
-  ## once", and the larger figure would break that for everyone. An operator
-  ## who wants another number writes it in the host file, which wins.
-  var declared = initTable[string, uint32]()
-  for _, pools in daemon.sessionPools:
-    for name, units in pools:
-      if not declared.hasKey(name) or units < declared[name]:
-        declared[name] = units
+  ## once", and the larger figure would break that for the owner's other
+  ## work. An operator who wants another number writes it in the host file,
+  ## which wins -- and makes the pool one pool for every owner.
+  var declared = initTable[string, Table[string, uint32]]()
+  for _, declaration in daemon.sessionPools:
+    var mine = declared.getOrDefault(declaration.owner,
+      initTable[string, uint32]())
+    for name, units in declaration.pools:
+      if not mine.hasKey(name) or units < mine[name]:
+        mine[name] = units
+    declared[declaration.owner] = mine
   daemon.config.declaredPools = declared
   daemon.config.recomputePoolCaps()
   daemon.rebudgetQueuedLeases(
@@ -2673,18 +6343,24 @@ proc declarePools*(daemon: var RunQuotaDaemon; sessionId: SessionId;
   ## the caps, and answer with the cap in force for each and where it comes
   ## from (reprobuild-specs/RunQuota-Host-Configuration.md, "Pools a build
   ## declares"). The caller has checked the session and the values.
+  ##
+  ## The declaration is the session's OWNER's, read from the peer
+  ## credentials of the connection that registered it, and every figure in
+  ## the answer is that owner's view: another owner's declaration of the
+  ## same name is a different pool.
+  let owner = ownerKeyOf(daemon.sessions[sessionId.value].peer)
   var mine = daemon.sessionPools.getOrDefault(sessionId.value,
-    initTable[string, uint32]())
+    SessionPoolDeclaration(owner: owner, pools: initTable[string, uint32]()))
   for pool in pools:
-    mine[pool.name] = pool.units
+    mine.pools[pool.name] = pool.units
   daemon.sessionPools[sessionId.value] = mine
   let promoted = daemon.refreshDeclaredPools()
   for pool in pools:
     result.pools.add(DeclaredPoolWire(
       name: pool.name,
-      declared: mine[pool.name],
-      inForce: daemon.config.namedPoolCaps.getOrDefault(pool.name, 0'u32),
-      source: daemon.config.poolCapSource(pool.name)))
+      declared: mine.pools[pool.name],
+      inForce: daemon.config.poolCapFor(mine.owner, pool.name),
+      source: daemon.config.poolCapSource(pool.name, mine.owner)))
   result.promotedLeases = uint32(promoted.len)
 
 proc forgetSessionPools(daemon: var RunQuotaDaemon; sessionId: SessionId) =
@@ -2694,10 +6370,17 @@ proc forgetSessionPools(daemon: var RunQuotaDaemon; sessionId: SessionId) =
     daemon.sessionPools.del(sessionId.value)
     discard daemon.refreshDeclaredPools()
 
-proc reloadHostConfig*(daemon: var RunQuotaDaemon): HostConfigReloadedMessage =
+proc reloadHostConfig*(daemon: var RunQuotaDaemon; owner = ""):
+    HostConfigReloadedMessage =
   ## Re-read the host budget file and put it in force, under a running
   ## daemon (`reprobuild-specs/RunQuota-Host-Configuration.md`, "Changing
   ## it under a running daemon").
+  ##
+  ## The answer's pools are the host-wide ones and `owner`'s own declared
+  ## ones -- the pools in force for the caller. `owner` is the reloading
+  ## connection's owner key from peer credentials (`ownerKeyOf`), so
+  ## `runquota config unset pools.NAME` shows the pool handed back to the
+  ## caller's declaration, and another owner's declarations are not listed.
   ##
   ## A FILE THAT DOES NOT PARSE CHANGES NOTHING: `readHostConfig` raises
   ## `HostConfigError` before any field is touched, and the caller answers
@@ -2728,15 +6411,11 @@ proc reloadHostConfig*(daemon: var RunQuotaDaemon): HostConfigReloadedMessage =
   ## told it had no effect.
   let host = readHostConfig(daemon.config.hostConfigPath)
   var next = daemon.config
+  # Raises when the reservations do not fit the budget in force, which
+  # `resolveBudget` takes from a `--machine local=...` flag where there is
+  # one: then `next.cpuSlots`/`memoryBytes` already describe that machine.
   next.resolveBudget(host)
-  if next.budgetFlags.machines:
-    # `--machine` pinned the topology; `config.cpuSlots`/`memoryBytes`
-    # describe its `local` machine (see `normalizeTopology`), not the file.
-    if next.machines.hasKey(DefaultMachineId):
-      let local = next.machines[DefaultMachineId]
-      next.cpuSlots = local.cpuSlots
-      next.memoryBytes = local.memoryBytes
-  elif next.machines.hasKey(DefaultMachineId):
+  if not next.localMachinePinned and next.machines.hasKey(DefaultMachineId):
     var local = next.machines[DefaultMachineId]
     local.cpuSlots = next.cpuSlots
     local.memoryBytes = next.memoryBytes
@@ -2746,6 +6425,19 @@ proc reloadHostConfig*(daemon: var RunQuotaDaemon): HostConfigReloadedMessage =
         next.cpuShareGroups.hasKey(group):
       next.cpuShareGroups[group] = cpuShareGroup(group, next.cpuSlots)
   next.hostConfigSource = host.sourcePath
+  # THE CLASS SOCKETS LAST, because they are the one part of a reload with
+  # an effect outside this process: every check above has passed, so a
+  # refusal here is the only way the reload can still fail, and it leaves
+  # the sockets, the reservations and the target in force unchanged.
+  if classSocketsServing():
+    try:
+      reconcileClassSockets(planClassSockets(next.reservations,
+        next.endpoint, rendezvousPolicy().scope,
+        activated = classSocketsAdopted()))
+    except ClassSocketProblem as error:
+      raise newException(HostConfigError, host.sourcePath & ": " & error.msg)
+    except EndpointTrustError as error:
+      raise newException(HostConfigError, host.sourcePath & ": " & error.msg)
   daemon.config = next
   inc daemon.hostConfigReloads
 
@@ -2758,20 +6450,242 @@ proc reloadHostConfig*(daemon: var RunQuotaDaemon): HostConfigReloadedMessage =
   var poolNames: seq[string] = @[]
   for name in daemon.config.namedPoolCaps.keys:
     poolNames.add(name)
+  if daemon.config.declaredPools.hasKey(owner):
+    for name in daemon.config.declaredPools[owner].keys:
+      if not daemon.config.isHostWidePool(name):
+        poolNames.add(name)
   poolNames.sort()
   for name in poolNames:
     pools.add(NamedPoolCapWire(name: name,
-      units: daemon.config.namedPoolCaps[name]))
+      units: daemon.config.poolCapFor(owner, name)))
   HostConfigReloadedMessage(
     configPath: daemon.config.hostConfigPath,
     sourcePath: host.sourcePath,
     memoryBytes: daemon.config.memoryBytes.value,
     cpuMilli: daemon.config.cpuSlots.value,
     pools: pools,
-    pinnedByFlags: daemon.config.budgetFlags.pinnedKeys,
+    pinnedByFlags: daemon.config.pinnedKeys,
     promotedLeases: uint32(promoted.len),
     memoryInUse: usage.memory,
     cpuInUse: usage.cpu)
+
+proc updateSessionGroup*(daemon: var RunQuotaDaemon; peer: PeerIdentity;
+                         msg: UpdateSessionGroupMessage;
+                         answer: var SessionGroupUpdatedMessage;
+                         refusal: var Diagnostic): bool =
+  ## `UpdateSessionGroup`: change the priority or cache deadline of a group the
+  ## CALLER owns. The caller is `peer`, from the connection's credentials; the
+  ## message names only the group, so it cannot claim somebody else's.
+  ##
+  ## A REFUSAL CHANGES NOTHING. Every check runs before any field is written.
+  ## A connection with no credentials owns nothing; a name that only another
+  ## owner's group carries is refused as that owner's, and the group keeps its
+  ## attributes.
+  if ownerIdOf(peer).isNone:
+    refusal = diagnostic(diagDenied,
+      "session group " & msg.group & " cannot be updated: this connection " &
+        "carries no peer credentials",
+      "a group's attributes are changed only by its owner, read from peer " &
+        "credentials")
+    return false
+  let key = sessionGroupKey(peer, msg.group)
+  if not daemon.sessionGroups.hasKey(key):
+    var ownedElsewhere = false
+    for group in daemon.sessionGroups.values:
+      if group.name == msg.group:
+        ownedElsewhere = true
+    if ownedElsewhere:
+      refusal = diagnostic(diagDenied,
+        "session group " & msg.group & " belongs to another user",
+        "a group's attributes are changed only by its owner (uid from peer " &
+          "credentials); this connection's owner is " & ownerKeyOf(peer))
+    else:
+      refusal = diagnostic(diagInvalidArgument,
+        "no open session names session group " & msg.group,
+        "a group exists while a session of its owner names it")
+    return false
+  if msg.cacheDeadlineChange == cacheDeadlineSet and
+      msg.cacheDeadlineUnixMillis == 0'u64:
+    refusal = diagnostic(diagInvalidArgument,
+      "a cache deadline must be a time after the Unix epoch",
+      "clear the deadline instead of setting it to 0")
+    return false
+  var group = daemon.sessionGroups[key]
+  if msg.priorityPresent:
+    group.priority = msg.priority
+  case msg.cacheDeadlineChange
+  of cacheDeadlineKeep:
+    discard
+  of cacheDeadlineSet:
+    group.cacheDeadlinePresent = true
+    group.cacheDeadlineUnixMillis = msg.cacheDeadlineUnixMillis
+  of cacheDeadlineClear:
+    group.cacheDeadlinePresent = false
+    group.cacheDeadlineUnixMillis = 0'u64
+  daemon.sessionGroups[key] = group
+  # A new order can change which queued request is tried first; nothing new
+  # fits because of it, but whatever does fit is granted in the new order.
+  discard daemon.tryPromoteQueued(defaultFlowControlLimits().maxLeaseDecisionsPerBatch)
+  answer = SessionGroupUpdatedMessage(
+    group: group.name,
+    ownerUid: uint64(group.ownerUid),
+    priority: group.priority,
+    cacheDeadlinePresent: group.cacheDeadlinePresent,
+    cacheDeadlineUnixMillis: group.cacheDeadlineUnixMillis,
+    sessions: uint32(max(0, group.sessions)))
+  true
+
+# ---------------------------------------------------------------------------
+# Virtual machines: the host side of the link (RQSP minor 11)
+# ---------------------------------------------------------------------------
+
+proc attachVmLink*(daemon: var RunQuotaDaemon; linkId: uint64;
+                   peerCid: uint32; msg: MachineLinkMessage;
+                   leaseOut: var uint64): MachineLinkedMessage =
+  ## A guest daemon opened a link from vsock CID `peerCid`. THE CID IS THE
+  ## IDENTITY: the hypervisor assigns it and the guest cannot choose it, so
+  ## the link goes to the registration whose `VirtualMachineStarted` named
+  ## that CID, and to none otherwise. Nothing the guest sent selects the VM.
+  ## A newer link from the same CID replaces an older one.
+  leaseOut = 0'u64
+  var found = 0'u64
+  for id, row in daemon.virtualMachines.pairs:
+    if row.started and row.linkKind == vmLinkVsock and
+        row.vsockCid == peerCid and daemon.leases.hasKey(id) and
+        daemon.leases[id].state in {leaseStateRunning,
+          leaseStateSupervisorLost}:
+      found = id
+      break
+  if found == 0'u64:
+    inc daemon.vmLinksRefused
+    return MachineLinkedMessage(accepted: false, diagnostic: diagnostic(
+      diagInvalidArgument, "no virtual machine with vsock CID " & $peerCid &
+      " is registered on this host daemon",
+      "the VM counts at its full shape until it is registered and started"))
+  var row = daemon.virtualMachines[found]
+  let replacing = row.linked
+  row.linkId = linkId
+  row.linkedAtMillis = monoMillis()
+  row.lastReportAtMillis = row.linkedAtMillis
+  inc row.linksAttached
+  row.guestVersion = msg.guestVersion
+  row.guestName = msg.name
+  row.guestBudgetCpuMilli = msg.budgetCpuMilli
+  row.guestBudgetMemoryBytes = msg.budgetMemoryBytes
+  row.guestGrantedCpuMilli = msg.grantedCpuMilli
+  row.guestUsedPresent = false
+  row.guestPressurePresent = false
+  row.lastSequence = 0'u64
+  daemon.virtualMachines[found] = row
+  inc daemon.vmLinksAccepted
+  if replacing:
+    # The older link's connection is closed when the listener next checks
+    # which links still own their VM.
+    wakeVmLinkListener()
+  daemon.applyVmCharge(found)
+  discard daemon.tryPromoteQueued(
+    defaultFlowControlLimits().maxLeaseDecisionsPerBatch)
+  leaseOut = found
+  MachineLinkedMessage(accepted: true, name: row.name,
+    diagnostic: okDiagnostic())
+
+proc applyVmReport*(daemon: var RunQuotaDaemon; linkId, leaseId: uint64;
+                    msg: MachineReportMessage): bool =
+  ## Apply a guest's report to the VM its link is attached to. False -- and
+  ## the caller closes the link -- when that VM is gone or the link has been
+  ## replaced. A report that lowers the charge runs an admission pass at
+  ## once; one that raises it never revokes a running lease, it only leaves
+  ## less for the next decision.
+  if not daemon.virtualMachines.hasKey(leaseId) or
+      daemon.virtualMachines[leaseId].linkId != linkId:
+    inc daemon.vmReportsRefused
+    return false
+  var row = daemon.virtualMachines[leaseId]
+  let before = row.chargeMilli
+  row.guestGrantedCpuMilli = msg.grantedCpuMilli
+  row.guestUsedPresent = msg.usedPresent
+  row.guestUsedCpuMilli = msg.usedCpuMilli
+  row.guestPressurePresent = msg.pressurePresent
+  row.guestCpuSomePermille = msg.cpuSomePermille
+  row.lastSequence = msg.sequence
+  row.lastReportAtMillis = monoMillis()
+  inc row.reports
+  daemon.virtualMachines[leaseId] = row
+  inc daemon.vmReportsAccepted
+  daemon.applyVmCharge(leaseId)
+  if row.chargeMilli < before:
+    discard daemon.tryPromoteQueued(
+      defaultFlowControlLimits().maxLeaseDecisionsPerBatch)
+  true
+
+proc detachVmLink*(daemon: var RunQuotaDaemon; linkId, leaseId: uint64) =
+  ## The link ended: the VM is charged its full shape from now on.
+  if daemon.virtualMachines.hasKey(leaseId) and
+      daemon.virtualMachines[leaseId].linkId == linkId:
+    daemon.virtualMachines[leaseId].linkId = 0'u64
+    daemon.applyVmCharge(leaseId)
+
+proc vmLinkStillAttached*(daemon: RunQuotaDaemon; linkId,
+                          leaseId: uint64): bool =
+  daemon.virtualMachines.hasKey(leaseId) and
+    daemon.virtualMachines[leaseId].linkId == linkId
+
+proc startVirtualMachine*(daemon: var RunQuotaDaemon; id: uint64;
+                          processId: uint64; linkKind: VmLinkKind;
+                          vsockCid: uint32): string =
+  ## `VirtualMachineStarted` for the registration lease `id`, whose session
+  ## the caller has checked: the VM runs as host process `processId`, and
+  ## its guest daemon links from `vsockCid`. "" when accepted, else why not.
+  ##
+  ## A granted (or starting) registration becomes running with the VM
+  ## process as its watched child. A RUNNING one is a VM RESTARTED IN PLACE
+  ## -- a guest reboot gives an Incus VM a new hypervisor process -- and the
+  ## new process replaces the old as the watched child, so the reservation
+  ## the holder kept across the restart is watched on the process that now
+  ## uses it. A link from the old process is dropped (the VM is charged its
+  ## full shape until its guest daemon links again).
+  if not daemon.virtualMachines.hasKey(id) or not daemon.leases.hasKey(id):
+    return "lease " & $id & " is not a virtual machine registration"
+  var lease = daemon.leases[id]
+  let restart = lease.state == leaseStateRunning and
+    daemon.virtualMachines[id].started
+  if not restart and lease.state != leaseStateGranted and
+      lease.state != leaseStateStarting:
+    return "the virtual machine's lease is not granted"
+  if processId == 0'u64:
+    return "VirtualMachineStarted needs the VM's process id"
+  if linkKind == vmLinkVsock:
+    # 0, 1 and 2 are the hypervisor, local and host addresses, never a
+    # guest's; 0xFFFFFFFF is "any".
+    if vsockCid <= 2'u32 or vsockCid == 0xFFFF_FFFF'u32:
+      return "vsock CID " & $vsockCid & " cannot be a guest's"
+    for other in daemon.virtualMachines.values:
+      if other.leaseId != id and other.started and
+          other.linkKind == vmLinkVsock and other.vsockCid == vsockCid:
+        return "vsock CID " & $vsockCid &
+          " is already registered to another virtual machine (lease " &
+          $other.leaseId & ")"
+  if not restart:
+    daemon.transitionLeaseState(lease, leaseStateRunning)
+    lease.startedAtUnixMillis = unixMillisNow()
+  # THE VM PROCESS IS THE WATCHED CHILD: a holder that is lost leaves the
+  # reservation held exactly as long as this process lives.
+  lease.childProcessId = watchedChildProcessId(lease, processId)
+  lease.childStartStamp = processStartStamp(lease.childProcessId)
+  daemon.leases[id] = lease
+  var row = daemon.virtualMachines[id]
+  if restart:
+    inc row.restarts
+    if row.linked:
+      row.linkId = 0'u64
+      wakeVmLinkListener()
+  row.started = true
+  row.processId = processId
+  row.linkKind = linkKind
+  row.vsockCid = if linkKind == vmLinkVsock: vsockCid else: 0'u32
+  daemon.virtualMachines[id] = row
+  daemon.applyVmCharge(id)
+  ""
 
 proc grantNextDecisions*(daemon: var RunQuotaDaemon;
                          sessionId: SessionId): seq[LeaseDecision] =
@@ -2792,18 +6706,58 @@ proc grantNextDecisions*(daemon: var RunQuotaDaemon;
       result.add(lease.leaseDecision(leaseDecisionGranted))
       break
 
-proc requireOwnedLease(daemon: RunQuotaDaemon; connection: var LocalConnection;
+proc registeredHere(context: ConnectionContext; sessionId: SessionId): bool =
+  ## Whether this connection registered `sessionId`, open or since closed.
+  ## Session ids are never reused, so a closed one still names this
+  ## connection's own session.
+  for id in context.sessionIds:
+    if id.value == sessionId.value:
+      return true
+  false
+
+proc connectionOwnsSession(daemon: RunQuotaDaemon; context: ConnectionContext;
+                           sessionId: SessionId): bool =
+  ## THE SESSION A FRAME NAMES MUST BE ONE THIS CONNECTION REGISTERED.
+  ## Session ids and lease ids are small sequential integers, and one
+  ## host-wide daemon holds every user's sessions, so a check against the
+  ## frame alone ("the lease belongs to the session the frame names") lets
+  ## any participant release, finish, start, poll, request in or close
+  ## another user's session by naming it (RunQuota-Observation-Store.md
+  ## §"Per-user records, host-wide capacity": a user MUST NOT perturb
+  ## another user's leases). A session of another connection is answered as
+  ## unknown, as `DeclarePools` and `RequestSubLease` already answer it.
+  daemon.sessions.hasKey(sessionId.value) and
+    context.registeredHere(sessionId)
+
+proc requireOwnedSession(daemon: RunQuotaDaemon; context: ConnectionContext;
+                         connection: var LocalConnection; requestId: uint64;
+                         sessionId: SessionId): bool =
+  if daemon.connectionOwnsSession(context, sessionId):
+    return true
+  connection.sendError(requestId, diagnostic(diagInvalidArgument,
+      "unknown session id"))
+  false
+
+proc requireOwnedLease(daemon: RunQuotaDaemon; context: ConnectionContext;
+                       connection: var LocalConnection;
                        requestId: uint64; sessionId: SessionId;
                        id: LeaseId; lease: var LeaseRow): bool =
-  if not daemon.leases.hasKey(id.value):
+  # Registered here, open or closed: `CloseSession` leaves finished leases
+  # behind, and the connection that closed the session must still be able
+  # to release them. The lease checks below hold either way.
+  if not context.registeredHere(sessionId):
+    connection.sendError(requestId, diagnostic(diagInvalidArgument,
+        "unknown session id"))
+    return false
+  # A lease of another session answers exactly as a missing one: lease ids
+  # are sequential, so a distinct message would let a connection enumerate
+  # which leases exist.
+  if not daemon.leases.hasKey(id.value) or
+      daemon.leases[id.value].sessionId.value != sessionId.value:
     connection.sendError(requestId, diagnostic(diagInvalidArgument,
         "unknown lease id"))
     return false
   lease = daemon.leases[id.value]
-  if lease.sessionId.value != sessionId.value:
-    connection.sendError(requestId, diagnostic(diagInvalidArgument,
-        "lease belongs to another session"))
-    return false
   true
 
 proc releaseLease(daemon: var RunQuotaDaemon; id: LeaseId) =
@@ -2851,6 +6805,7 @@ proc cleanupLostSession(daemon: var RunQuotaDaemon; sessionId: SessionId) =
   # why it is reaped here rather than bounded by a timeout somewhere.
   daemon.reapSessionSelfReports(sessionId)
   daemon.pendingDenials.del(sessionId.value)
+  daemon.leaveSessionGroup(daemon.sessions[sessionId.value].groupKey)
   daemon.sessions.del(sessionId.value)
   daemon.forgetSessionPools(sessionId)
   discard daemon.tryPromoteQueued(defaultFlowControlLimits().maxLeaseDecisionsPerBatch)
@@ -2897,10 +6852,14 @@ proc cleanupConnection(daemon: var RunQuotaDaemon; context: ConnectionContext) =
 
 var
   retirementLock: Lock
-    ## Guards the three fields below, and nothing else. The INNERMOST lock:
-    ## `retirementAnswer` takes it while `handleRequest` holds the daemon
-    ## lock, so nothing may take the daemon lock while holding this one, and
-    ## it is never held across any I/O.
+    ## Guards the three fields below, and nothing else. Nearly the
+    ## INNERMOST lock: `retirementAnswer` takes it while `handleRequest`
+    ## holds the daemon lock, so nothing may take the daemon lock while
+    ## holding this one, and it is never held across any blocking I/O. The
+    ## one thing taken under it is the class-socket registry's lock, for the
+    ## idle exit's zero-timeout poll of the listeners
+    ## (`idleWatchSeesQueuedConnection`); that module takes nothing of this
+    ## one, so the order cannot invert.
   retirementRequested = false
     ## A `RetireDaemon` was granted: exit once no client connection is open.
   retirementDecided = false
@@ -3061,13 +7020,42 @@ proc retirementAnswer*(daemon: RunQuotaDaemon; peer: PeerIdentity;
 # includes "no lease": leases live in sessions and sessions on connections.
 #
 # A SLEEPING THREAD, NOT A TIMER IN THE ACCEPT LOOP. The accept loop parks in
-# `poll` with no timeout on purpose (see `waitForAcceptOrShutdown`), and
+# `poll` with no timeout on purpose (see `waitForAnyConnection`), and
 # Windows parks in `ConnectNamedPipe`, which has none to give. So a thread of
 # its own sleeps until the earliest moment the period could end -- in slices
 # of at most `idleWatchSliceMillis`, so that `serve`'s shutdown, which joins
 # it on every path, never waits longer than one slice -- and decides then.
 # It runs only when the flag was given: without it there is nothing to watch
 # and no thread exists, which keeps the provisioned service exactly as it was.
+#
+# A CONNECTION ALREADY QUEUED ON THE LISTENER IS USE. `openClientConnections`
+# counts what the accept loop has admitted, and a client whose `connect(2)`
+# has completed sits in the listener's backlog until the loop takes it. If the
+# period ran out in that instant, the decision used to be taken anyway: the
+# loop then accepted the client only to close it unserved, and the client --
+# which had reached a live daemon -- saw "daemon closed the RQSP connection"
+# before its `HelloOk` (reprobuild-pm
+# `issues/2026-11-25-a-client-connecting-while-the-shared-runquotad-idle-exits-gets-daemon-closed-the-rqsp-connection.md`).
+# So before deciding, the watcher asks the shared listener and every live
+# class listener, with a zero-timeout `poll(2)`, whether a connection is
+# queued; if one is, it does not decide, and restarts the period as if a
+# connection had just ended. The accept loop then admits that connection and
+# counts it; should it never be admitted (its peer vanished and the loop read
+# EOF), the period simply runs again from here.
+#
+# WHAT THIS DOES NOT CLOSE. A connection that completes after the poll and
+# before `serve` closes the listener -- microseconds -- is still closed
+# unserved; only giving up the listener before deciding could close that, and
+# the listener is what the next client must still be able to reach if the
+# decision is not taken. The client is what makes that instant correct: a
+# launcher that is closed before its `HelloOk` treats it as a daemon that is
+# going away (the specification's case 3), waits for this process to exit and
+# starts the next one.
+#
+# POSIX ONLY. A named pipe has no backlog to poll (Windows parks in
+# `ConnectNamedPipe` on one instance), so the Windows daemon keeps the
+# decision as it was. A socket-activated daemon is polled like any other: its
+# listener is still a listening socket, systemd's rather than ours.
 # ---------------------------------------------------------------------------
 
 const idleWatchSliceMillis = 200
@@ -3082,6 +7070,35 @@ var
   idleExitAfterSecondsForLog = 0
     ## The configured period, for the log line. Written by `serve` before the
     ## watcher exists, read only by it.
+  idleWatchListenerFd = -1
+    ## The shared listener's descriptor (`acceptWaitHandle`), or -1 when the
+    ## endpoint offers none to poll. Written by `serve` before the watcher
+    ## exists, read only by it. It stays open for as long as the watcher may
+    ## poll it: `serve` closes the listener either after `stopIdleWatch` has
+    ## joined the watcher, or -- for a retirement -- once `retirementDecided`
+    ## is set, after which the watcher, which polls only under
+    ## `retirementLock` and only while that flag is clear, never polls again.
+
+proc idleWatchSeesQueuedConnection(): bool =
+  ## Whether a client's connection is queued on the shared listener or on a
+  ## live class listener, not yet accepted. Called with `retirementLock`
+  ## held; a zero-timeout `poll(2)`, so it never blocks. `POLLIN` on a
+  ## listening `AF_UNIX` socket means a completed connection is queued
+  ## ([poll(2)](https://man7.org/linux/man-pages/man2/poll.2.html)). A
+  ## listener that reports an error is not read as a client: the accept
+  ## loop's own wait reports it.
+  when defined(posix):
+    if idleWatchListenerFd >= 0:
+      var descriptor = TPollfd(fd: cint(idleWatchListenerFd), events: POLLIN)
+      while poll(addr descriptor, Tnfds(1), 0.cint) < 0:
+        if errno != EINTR:
+          break
+      if (descriptor.revents and POLLIN) != 0:
+        return true
+    return classListenerHasQueuedConnection()
+  else:
+    # Named pipes: nothing queued to see (see the section comment).
+    return false
 
 proc idleWatchMain() {.thread.} =
   {.cast(gcsafe).}:
@@ -3095,7 +7112,13 @@ proc idleWatchMain() {.thread.} =
           return
         if openClientConnections == 0:
           let idleFor = inMilliseconds(getMonoTime() - idleSince)
-          if idleFor >= idleExitAfterMillis:
+          if idleFor >= idleExitAfterMillis and
+              idleWatchSeesQueuedConnection():
+            # A CLIENT IS ALREADY IN THE BACKLOG: not idle. The accept loop
+            # admits it next; until then the period restarts, exactly as
+            # when a connection ends (see the section comment).
+            idleSince = getMonoTime()
+          elif idleFor >= idleExitAfterMillis:
             retirementDecided = true
             decideNow = true
           else:
@@ -3151,15 +7174,56 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
           "invalid RegisterSession payload"))
       return
+    if msg.group.name.len > 0:
+      let problem = sessionGroupNameProblem(msg.group.name)
+      if problem.len > 0:
+        connection.sendError(frame.header.requestId, diagnostic(
+          diagInvalidArgument, "invalid session group: " & problem,
+          "the group comes from RUNQUOTA_SESSION"))
+        return
+    when ClassSocketsServed:
+      # WHO MAY CLAIM A CLASS IS THE SOCKET THE CONNECTION ARRIVED ON
+      # (`runquota_daemon/class_claims`): the kernel decided at `connect(2)`,
+      # and every registration on the connection is held to that class. The
+      # group the session would join is named exactly as `joinSessionGroup`
+      # names it, with the socket's class standing in for an absent block.
+      let effectiveClass =
+        if msg.group.className.len > 0: msg.group.className
+        else: context.socketClass
+      let groupName =
+        if msg.group.name.len > 0: msg.group.name
+        elif effectiveClass.len > 0: effectiveClass
+        else: InteractiveSessionGroup
+      let existingKey = sessionGroupKey(context.peer, groupName)
+      let existingClass =
+        if daemon.sessionGroups.hasKey(existingKey):
+          some(daemon.sessionGroups[existingKey].className)
+        else: none(string)
+      let claim = classClaim(context.socketClass, msg.group.className,
+        existingClass, declaredClassNames(daemon.config.reservations),
+        daemon.config.endpoint)
+      if claim.refusal.len > 0:
+        connection.sendError(frame.header.requestId, diagnostic(
+          diagInvalidArgument, claim.refusal,
+          "who may claim a class is decided by its socket's permissions, " &
+            "which the host file's [reservation.<class>] declares"))
+        return
+      msg.group.className = claim.className
     let id = sessionId(daemon.nextSessionId)
     inc daemon.nextSessionId
+    let groupKey = daemon.joinSessionGroup(context.peer, msg.group)
     daemon.sessions[id.value] = SessionRow(
       id: id,
       name: msg.name,
       version: msg.version,
       supervisorProcessId: context.supervisorProcessId,
       supervisorUserId: context.supervisorUserId,
-      peer: context.peer
+      peer: context.peer,
+      foreignPidNamespace: context.foreignPidNamespace,
+      groupKey: groupKey,
+      registeredAtMillis: monoMillis(),
+      project: msg.project,
+      entryPoint: msg.entryPoint
     )
     context.sessionIds.add(id)
     daemon.openObservationRun(daemon.sessions[id.value])
@@ -3174,9 +7238,8 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
           "invalid CloseSession payload"))
       return
-    if not daemon.sessions.hasKey(msg.sessionId.value):
-      connection.sendError(frame.header.requestId, diagnostic(
-          diagInvalidArgument, "unknown session id"))
+    if not daemon.requireOwnedSession(context, connection,
+        frame.header.requestId, msg.sessionId):
       return
     for lease in daemon.leases.values:
       if lease.sessionId.value == msg.sessionId.value and lease.state != leaseStateFinished:
@@ -3187,6 +7250,7 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     # did not end goes with it, by the same key the crash path uses.
     daemon.reapSessionSelfReports(msg.sessionId)
     daemon.pendingDenials.del(msg.sessionId.value)
+    daemon.leaveSessionGroup(daemon.sessions[msg.sessionId.value].groupKey)
     daemon.sessions.del(msg.sessionId.value)
     daemon.forgetSessionPools(msg.sessionId)
     connection.sendResponse(
@@ -3197,17 +7261,37 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
   of rqRequestLease:
     var msg: LeaseRequestMessage
     if not decodeLeaseRequest(frame.payload, msg):
+      daemon.admission.noteRejected(rejectInvalid)
       connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
           "invalid RequestLease payload"))
       return
-    if not daemon.sessions.hasKey(msg.sessionId.value):
-      connection.sendError(frame.header.requestId, diagnostic(
-          diagInvalidArgument, "unknown session id"))
+    if not daemon.requireOwnedSession(context, connection,
+        frame.header.requestId, msg.sessionId):
+      daemon.admission.noteRejected(rejectRefused)
       return
     let effective = daemon.effectiveResources(msg.sessionId,
         msg.commandStatsId, msg.resources, msg.estimate)
+    let malformed = widthRefusal(msg.width)
+    if malformed.len > 0:
+      daemon.admission.noteRejected(rejectInvalid)
+      connection.sendResponse(rqLeaseDenied, frame.header.requestId,
+        encodeLeaseDenied(LeaseDeniedMessage(sessionId: msg.sessionId,
+          diagnostic: diagnostic(diagInvalidArgument, malformed))))
+      return
+    if msg.purpose == leasePurposeBenchmark and
+        not daemon.benchmarkPermitted(msg.sessionId):
+      daemon.admission.noteRejected(rejectRefused)
+      connection.sendResponse(rqLeaseDenied, frame.header.requestId,
+        encodeLeaseDenied(LeaseDeniedMessage(sessionId: msg.sessionId,
+          diagnostic: daemon.benchmarkRefusal())))
+      return
     var reason = ""
-    if not daemon.possible(effective, reason):
+    # The owner of the SESSION, which is what the lease will be recorded as
+    # (`createQueuedLease` copies the session's peer).
+    if not daemon.possible(effective.rangedResources(msg.width),
+        ownerKeyOf(daemon.sessions[msg.sessionId.value].peer), reason,
+        daemon.sessionClass(msg.sessionId)):
+      daemon.admission.noteRejected(rejectBudget)
       let denied = LeaseDeniedMessage(
         sessionId: msg.sessionId,
         diagnostic: diagnostic(diagDenied, reason, daemon.refusedByText())
@@ -3224,9 +7308,16 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       msg.priority,
       msg.purpose
     )
+    daemon.recordWidth(queued.id.value, msg.width)
+    # IT CANNOT WAIT: the CPU pressure gate may refuse it, as a request that
+    # does not fit is refused. It is gone after this pass, so its wait
+    # never runs out and it never takes the gate's timer (`gateTimerDue`).
     discard daemon.tryPromoteQueued(defaultFlowControlLimits().maxLeaseDecisionsPerBatch)
     if daemon.leases[queued.id.value].state != leaseStateGranted:
       let deniedDiagnostic = daemon.leases[queued.id.value].queueDiagnostic
+      # `RequestLease` does not wait: a request that fits the budget but not
+      # what is free now was queued and is dropped from the queue at once.
+      daemon.admission.noteRejected(rejectWaitLimit)
       daemon.removeLeaseFromTable(queued.id.value)
       let denied = LeaseDeniedMessage(
         sessionId: msg.sessionId,
@@ -3241,24 +7332,184 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     let granted = LeaseGrantedMessage(
       sessionId: msg.sessionId,
       leaseId: queued.id,
-      resources: grantedLease.resources
+      resources: grantedLease.resources,
+      reclaimed: grantedLease.reclaimed,
+      memoryCap:
+        if context.sendsMemoryCap(): grantedLease.memoryCap
+        else: GrantMemoryCap(known: false)
     )
     connection.sendResponse(rqLeaseGranted, frame.header.requestId,
         encodeLeaseGranted(granted))
+  of rqRequestSubLease:
+    var msg: RequestSubLeaseMessage
+    if not decodeRequestSubLease(frame.payload, msg):
+      daemon.admission.noteRejected(rejectInvalid)
+      connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
+          "invalid RequestSubLease payload"))
+      return
+    # Only on the connection that registered the session, as `DeclarePools`:
+    # the sub-lease is created in that session and under that session's
+    # owner, so a session id from another connection -- possibly another
+    # user's -- must not be able to carry a lease carved from this caller's
+    # parent, nor a parent check made against one owner stand for a lease
+    # recorded under another.
+    var owned = false
+    for id in context.sessionIds:
+      if id.value == msg.sessionId.value:
+        owned = true
+    if not owned or not daemon.sessions.hasKey(msg.sessionId.value):
+      daemon.admission.noteRejected(rejectRefused)
+      connection.sendError(frame.header.requestId, diagnostic(
+          diagInvalidArgument, "unknown session id"))
+      return
+    var code = diagOk
+    var rejection = rejectInvalid
+    let refusal = daemon.subLeaseRefusal(context.peer, msg, code, rejection)
+    var decision: LeaseDecision
+    if refusal.len > 0:
+      daemon.admission.noteRejected(rejection)
+      decision = LeaseDecision(
+        clientCandidateId: msg.clientCandidateId,
+        leaseId: leaseId(0),
+        kind: leaseDecisionDenied,
+        resources: resourceVector(milliCpu(msg.cpuPreferredMilli),
+          bytes(msg.memoryBytes)),
+        diagnostic: diagnostic(code, refusal, daemon.refusedByText()))
+    else:
+      let parent = daemon.leases[msg.parentLeaseId.value]
+      # THE PARENT'S MACHINE, so inspection shows where the capacity lives;
+      # nothing on that machine's ledger moves for it.
+      var resources = resourceVector(milliCpu(msg.cpuPreferredMilli),
+        bytes(msg.memoryBytes))
+      resources.machineId = parent.resources.machineId
+      let session = daemon.sessions[msg.sessionId.value]
+      let id = leaseId(daemon.nextLeaseId)
+      inc daemon.nextLeaseId
+      let queueOrder = daemon.nextQueueOrder
+      inc daemon.nextQueueOrder
+      daemon.leases[id.value] = LeaseRow(
+        id: id,
+        sessionId: msg.sessionId,
+        label: msg.label,
+        commandStatsId: msg.commandStatsId,
+        clientCandidateId: msg.clientCandidateId,
+        resources: resources,
+        priority: parent.priority,
+        purpose: leasePurposeWork,
+        queueOrder: queueOrder,
+        delivered: false,
+        state: leaseStateQueued,
+        supervisorProcessId: session.supervisorProcessId,
+        supervisorUserId: session.supervisorUserId,
+        peer: session.peer,
+        foreignPidNamespace: session.foreignPidNamespace,
+        finish: cancelled(),
+        finishDiagnostic: okDiagnostic(),
+        queueDiagnostic: okDiagnostic(),
+        groupKey: session.groupKey,
+        queuedAtMillis: monoMillis(),
+        queuedAtMicros: monoMicros(),
+        requestedAtUnixMillis: unixMillisNow(),
+        parentLeaseId: msg.parentLeaseId.value,
+        subCpuMinMilli: msg.cpuMinMilli)
+      discard daemon.tryPromoteQueued(
+        defaultFlowControlLimits().maxLeaseDecisionsPerBatch)
+      var row = daemon.leases[id.value]
+      if row.state == leaseStateGranted:
+        row.delivered = true
+        daemon.leases[id.value] = row
+        decision = row.leaseDecision(leaseDecisionGranted)
+      else:
+        decision = row.leaseDecision(leaseDecisionQueued)
+    connection.sendResponse(
+      rqLeaseDecisionBatch,
+      frame.header.requestId,
+      context.encodeDecisionsFor(LeaseDecisionBatchMessage(
+          sessionId: msg.sessionId, decisions: @[decision])))
+  of rqLeaseResized, rqLeaseGrowRequest:
+    # Both report on, or ask about, a RESIZABLE lease and are answered with
+    # the target in force (`LeaseResize`): RQSP is request and response, so
+    # this answer is how a target set in an admission pass reaches the
+    # client.
+    var sessionRaw = sessionId(0)
+    var leaseRaw = leaseId(0)
+    var figure = 0'u32
+    var decoded = false
+    if frame.header.messageKind == rqLeaseResized:
+      var msg: LeaseResizedMessage
+      decoded = decodeLeaseResized(frame.payload, msg)
+      sessionRaw = msg.sessionId
+      leaseRaw = msg.leaseId
+      figure = msg.cpuCurrentMilli
+    else:
+      var msg: LeaseGrowRequestMessage
+      decoded = decodeLeaseGrowRequest(frame.payload, msg)
+      sessionRaw = msg.sessionId
+      leaseRaw = msg.leaseId
+      figure = msg.cpuWantedMilli
+    if not decoded:
+      connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
+          "invalid " & (if frame.header.messageKind == rqLeaseResized:
+            "LeaseResized" else: "LeaseGrowRequest") & " payload"))
+      return
+    # Only on the connection that registered the session, as `DeclarePools`
+    # and `RequestSubLease`: a session id is a small integer, and another
+    # connection -- possibly another user's -- must not be able to move a
+    # lease's charge or its target.
+    var owned = false
+    for id in context.sessionIds:
+      if id.value == sessionRaw.value:
+        owned = true
+    if not owned or not daemon.sessions.hasKey(sessionRaw.value):
+      connection.sendError(frame.header.requestId, diagnostic(
+          diagInvalidArgument, "unknown session id"))
+      return
+    var lease: LeaseRow
+    if not daemon.requireOwnedLease(context, connection, frame.header.requestId,
+        sessionRaw, leaseRaw, lease):
+      return
+    if not lease.resizableHolds():
+      connection.sendError(frame.header.requestId, diagnostic(
+          diagInvalidArgument, "lease is not a running resizable host lease",
+          "only a granted, starting or running lease whose request declared " &
+          "resizable can be resized"))
+      return
+    if frame.header.messageKind == rqLeaseResized:
+      # CLAMPED TO WHAT WAS CHARGED: a client cannot raise its own charge by
+      # claiming to hold more than it was given. Below that it is taken as
+      # stated; the charge is max(target, current) either way.
+      lease.cpuCurrentMilli = min(figure, lease.resources.cpu.value)
+    else:
+      let wanted = min(max(figure, lease.cpuMinMilli), lease.cpuPreferredMilli)
+      if wanted != lease.growWantedMilli:
+        lease.growWantedMilli = wanted
+        if lease.cpuTargetMilli < wanted:
+          # A new pending request in the admission order: it arrives now.
+          lease.growOrder = daemon.nextQueueOrder
+          inc daemon.nextQueueOrder
+    daemon.leases[leaseRaw.value] = lease
+    daemon.setLeaseCharge(leaseRaw.value, lease.resizeCharge())
+    # Capacity a narrowing returned goes to waiting work, and a grow request
+    # is weighed, in this same pass.
+    discard daemon.tryPromoteQueued(
+      defaultFlowControlLimits().maxLeaseDecisionsPerBatch)
+    let now = daemon.leases[leaseRaw.value]
+    connection.sendResponse(rqLeaseResize, frame.header.requestId,
+      encodeLeaseResize(LeaseResizeMessage(sessionId: sessionRaw,
+        leaseId: leaseRaw, cpuTargetMilli: now.cpuTargetMilli,
+        cpuChargedMilli: now.resources.cpu.value)))
+  of rqLeaseResize:
+    connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
+        "LeaseResize is the daemon's answer, not a request"))
   of rqReleaseLease:
     var msg: ReleaseLeaseMessage
     if not decodeReleaseLease(frame.payload, msg):
       connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
           "invalid ReleaseLease payload"))
       return
-    if not daemon.leases.hasKey(msg.leaseId.value):
-      connection.sendError(frame.header.requestId, diagnostic(
-          diagInvalidArgument, "unknown lease id"))
-      return
-    let lease = daemon.leases[msg.leaseId.value]
-    if lease.sessionId.value != msg.sessionId.value:
-      connection.sendError(frame.header.requestId, diagnostic(
-          diagInvalidArgument, "lease belongs to another session"))
+    var lease: LeaseRow
+    if not daemon.requireOwnedLease(context, connection,
+        frame.header.requestId, msg.sessionId, msg.leaseId, lease):
       return
     daemon.endLeaseSelfReport(msg.leaseId)
     daemon.releaseLease(msg.leaseId)
@@ -3271,20 +7522,27 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
   of rqOfferCandidates:
     var msg: CandidateOfferMessage
     if not decodeCandidateOffer(frame.payload, msg):
+      # The entries cannot be counted when the batch cannot be read: one
+      # unreadable request.
+      daemon.admission.noteRejected(rejectInvalid)
       connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
           "invalid OfferCandidates payload"))
       return
     let flow = defaultFlowControlLimits()
     if uint32(msg.candidates.len) > flow.maxCandidatesPerBatch:
+      # Every entry of the batch is refused, each counted once.
+      daemon.admission.noteRejected(rejectInvalid,
+        uint64(msg.candidates.len))
       connection.sendError(frame.header.requestId, diagnostic(
         diagProtocol,
         "candidate batch exceeds negotiated flow-control limit",
         "max_candidates_per_batch=" & $flow.maxCandidatesPerBatch
       ))
       return
-    if not daemon.sessions.hasKey(msg.sessionId.value):
-      connection.sendError(frame.header.requestId, diagnostic(
-          diagInvalidArgument, "unknown session id"))
+    if not daemon.requireOwnedSession(context, connection,
+        frame.header.requestId, msg.sessionId):
+      daemon.admission.noteRejected(rejectRefused,
+        uint64(msg.candidates.len))
       return
     var offeredIds: seq[uint64] = @[]
     var decisions: seq[LeaseDecision] = @[]
@@ -3292,7 +7550,28 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       var reason = ""
       let effective = daemon.effectiveResources(msg.sessionId,
           candidate.commandStatsId, candidate.resources, candidate.estimate)
-      if not daemon.possible(effective, reason):
+      let malformed = widthRefusal(candidate.width)
+      if malformed.len > 0:
+        daemon.admission.noteRejected(rejectInvalid)
+        decisions.add(LeaseDecision(
+          clientCandidateId: candidate.clientCandidateId,
+          leaseId: leaseId(0),
+          kind: leaseDecisionDenied,
+          resources: effective,
+          diagnostic: diagnostic(diagInvalidArgument, malformed)))
+      elif candidate.purpose == leasePurposeBenchmark and
+          not daemon.benchmarkPermitted(msg.sessionId):
+        daemon.admission.noteRejected(rejectRefused)
+        decisions.add(LeaseDecision(
+          clientCandidateId: candidate.clientCandidateId,
+          leaseId: leaseId(0),
+          kind: leaseDecisionDenied,
+          resources: effective,
+          diagnostic: daemon.benchmarkRefusal()))
+      elif not daemon.possible(effective.rangedResources(candidate.width),
+          ownerKeyOf(daemon.sessions[msg.sessionId.value].peer), reason,
+          daemon.sessionClass(msg.sessionId)):
+        daemon.admission.noteRejected(rejectBudget)
         decisions.add(LeaseDecision(
           clientCandidateId: candidate.clientCandidateId,
           leaseId: leaseId(0),
@@ -3310,6 +7589,7 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
           candidate.priority,
           candidate.purpose
         )
+        daemon.recordWidth(lease.id.value, candidate.width)
         offeredIds.add(lease.id.value)
     discard daemon.tryPromoteQueued(flow.maxLeaseDecisionsPerBatch)
     for id in offeredIds:
@@ -3323,7 +7603,7 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     connection.sendResponse(
       rqLeaseDecisionBatch,
       frame.header.requestId,
-      encodeLeaseDecisionBatch(LeaseDecisionBatchMessage(
+      context.encodeDecisionsFor(LeaseDecisionBatchMessage(
           sessionId: msg.sessionId, decisions: decisions))
     )
   of rqGrantNext:
@@ -3332,15 +7612,14 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
           "invalid GrantNext payload"))
       return
-    if not daemon.sessions.hasKey(msg.sessionId.value):
-      connection.sendError(frame.header.requestId, diagnostic(
-          diagInvalidArgument, "unknown session id"))
+    if not daemon.requireOwnedSession(context, connection,
+        frame.header.requestId, msg.sessionId):
       return
     let decisions = daemon.grantNextDecisions(msg.sessionId)
     connection.sendResponse(
       rqLeaseDecisionBatch,
       frame.header.requestId,
-      encodeLeaseDecisionBatch(LeaseDecisionBatchMessage(
+      context.encodeDecisionsFor(LeaseDecisionBatchMessage(
           sessionId: msg.sessionId, decisions: decisions))
     )
   of rqLeaseStarting:
@@ -3350,7 +7629,7 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
           "invalid LeaseStarting payload"))
       return
     var lease: LeaseRow
-    if not daemon.requireOwnedLease(connection, frame.header.requestId,
+    if not daemon.requireOwnedLease(context, connection, frame.header.requestId,
         msg.sessionId, msg.leaseId, lease):
       return
     if lease.state != leaseStateGranted:
@@ -3373,7 +7652,7 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
           "invalid LeaseRunning payload"))
       return
     var lease: LeaseRow
-    if not daemon.requireOwnedLease(connection, frame.header.requestId,
+    if not daemon.requireOwnedLease(context, connection, frame.header.requestId,
         msg.sessionId, msg.leaseId, lease):
       return
     if lease.state != leaseStateGranted and lease.state != leaseStateStarting:
@@ -3381,12 +7660,12 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
           diagInvalidArgument, "lease cannot become running"))
       return
     daemon.transitionLeaseState(lease, leaseStateRunning)
-    lease.childProcessId = msg.childProcessId
+    lease.childProcessId = watchedChildProcessId(lease, msg.childProcessId)
     # THE CHILD'S IDENTITY, READ NOW, while the supervisor still holds the
     # child unwaited and its pid therefore cannot have been handed on (see
     # `runquota_daemon/child_identity`). Read later, from the reaper, the
     # same pid may already belong to somebody else.
-    lease.childStartStamp = processStartStamp(msg.childProcessId)
+    lease.childStartStamp = processStartStamp(lease.childProcessId)
     lease.processGroupId = msg.processGroupId
     lease.cleanupRegistered = msg.cleanupRegistered
     daemon.leases[msg.leaseId.value] = lease
@@ -3422,7 +7701,7 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
           "invalid LeaseFinished payload"))
       return
     var lease: LeaseRow
-    if not daemon.requireOwnedLease(connection, frame.header.requestId,
+    if not daemon.requireOwnedLease(context, connection, frame.header.requestId,
         msg.sessionId, msg.leaseId, lease):
       return
     if lease.state != leaseStateStarting and lease.state != leaseStateRunning:
@@ -3437,6 +7716,19 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     lease.majorPageFaults = msg.majorPageFaults
     lease.pressureEvents = msg.pressureEvents
     daemon.updateEstimateFromFinish(lease, msg)
+    # THE EXPECTED DURATION IS READ BEFORE THIS FINISH IS FOLDED IN: a
+    # client compares its run against what was expected of it, and a run
+    # compared with an estimate that already contains it would be measured
+    # partly against itself.
+    let expectedMillis =
+      if msg.wantExpectedDuration: daemon.expectedUncontendedMillis(lease)
+      else: 0'u64
+    daemon.foldCpuEstimateFromFinish(lease, msg)
+    # THE USED-CPU COUNTER, from what the launcher measured at exit -- never
+    # from what was granted. A sub-lease's tree ran inside its parent's,
+    # whose launcher's totals already include it.
+    if lease.parentLeaseId == 0'u64:
+      daemon.capacity.noteFinish(lease.groupKey, msg.totals, monoMillis())
     daemon.captureObservation(lease, msg)
     # M13b: THE KEY IS MARKED DIRTY, NOT PUBLISHED. Ordered after
     # `captureObservation` because the aggregate must include the run that
@@ -3454,7 +7746,8 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       rqLeaseFinishedAck,
       frame.header.requestId,
       encodeLeaseFinishedAck(LeaseFinishedAckMessage(sessionId: msg.sessionId,
-          leaseId: msg.leaseId))
+          leaseId: msg.leaseId, expectedKnown: msg.wantExpectedDuration,
+          expectedUncontendedMillis: expectedMillis))
     )
   of rqLeaseObservation:
     # ONE-WAY, AND THAT IS THE POINT. No acknowledgement is sent on any
@@ -3478,6 +7771,59 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       inc daemon.observationsAccepted
     else:
       inc daemon.observationsRejected
+  of rqPressureReport:
+    # ONE-WAY, like ``rqLeaseObservation``: a report must not add a round
+    # trip to the build it measures, so nothing is answered on any path and
+    # a refusal is counted (``reports_refused`` in the pressure answer).
+    var msg: PressureReportMessage
+    if not decodePressureReport(frame.payload, msg):
+      inc daemon.pressureReportsRefused
+      return
+    # Only on the connection that registered the session: the report is
+    # counted in that session's group, and a session id is a small integer
+    # another connection -- possibly another user's -- could guess.
+    var owned = false
+    for id in context.sessionIds:
+      if id.value == msg.sessionId.value:
+        owned = true
+    if not owned or not daemon.sessions.hasKey(msg.sessionId.value):
+      inc daemon.pressureReportsRefused
+      return
+    daemon.applyPressureReport(msg)
+  of rqQueryPressure:
+    # Read-only, and answered on any connection, as `status` is: the
+    # figures are per host and per group, the same ones the capacity
+    # export publishes.
+    var msg: QueryPressureMessage
+    if not decodeQueryPressure(frame.payload, msg):
+      connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
+          "invalid QueryPressure payload"))
+      return
+    connection.sendResponse(rqPressureAnswer, frame.header.requestId,
+      encodePressureAnswer(PressureAnswerMessage(
+        json: daemon.pressureJson(msg.scope, msg.groupName))))
+  of rqPressureAnswer:
+    connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
+        "PressureAnswer is the daemon's answer, not a request"))
+  of rqQuerySizing:
+    # Read-only and answered on any connection, as `stats` is; the rows are
+    # scoped to the caller's owner id unless the query asks for every user.
+    var msg: QuerySizingMessage
+    if not decodeQuerySizing(frame.payload, msg):
+      connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
+          "invalid QuerySizing payload"))
+      return
+    var refusal = ""
+    let json = daemon.sizingAnswer(context, msg, refusal)
+    if refusal.len > 0:
+      connection.sendError(frame.header.requestId, diagnostic(
+        diagInvalidArgument, refusal))
+      return
+    connection.sendResponse(rqSizingAnswer, frame.header.requestId,
+      encodeSizingAnswer(SizingAnswerMessage(json: json)))
+  of rqSizingAnswer:
+    connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
+        "SizingAnswer is the daemon's answer, not a request"))
   of rqDeferredObservations:
     # ONE-WAY, for the same reason ``rqLeaseObservation`` is: the client
     # sending this is EXITING. A reply is something it would have to stay
@@ -3500,6 +7846,10 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     # it happens once per client, and its answer decides whether any row
     # may be sent at all. A client told nothing would write rows into a
     # table that was refused and never find out.
+    var prepared = context.preparedDeclaration
+    context.preparedDeclaration = PreparedDeclaration()
+    if prepared.requestId != frame.header.requestId:
+      prepared = PreparedDeclaration()
     var msg: DeclareExtensionMessage
     if not decodeDeclareExtension(frame.payload, msg):
       connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
@@ -3508,7 +7858,8 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     connection.sendResponse(
       rqExtensionDeclared,
       frame.header.requestId,
-      encodeExtensionDeclared(daemon.declareClientExtension(context, msg))
+      encodeExtensionDeclared(
+        daemon.declareClientExtension(context, msg, prepared))
     )
   of rqExtensionRow:
     # ONE-WAY, for the reasons ``rqLeaseObservation`` is: §"Write Path"
@@ -3524,6 +7875,105 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       inc daemon.observationExtensionRows
     else:
       inc daemon.observationExtensionRowsRefused
+  of rqRegisterVirtualMachine:
+    var msg: RegisterVirtualMachineMessage
+    # A REGISTRATION IS A LEASE REQUEST: it queues a host lease whose grant
+    # `total_granted` counts, so its refusals are counted beside the others.
+    if not decodeRegisterVirtualMachine(frame.payload, msg):
+      daemon.admission.noteRejected(rejectInvalid)
+      connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
+          "invalid RegisterVirtualMachine payload"))
+      return
+    # On the connection that registered the session, as `RequestSubLease`:
+    # the registration is recorded under that session's owner.
+    if not daemon.requireOwnedSession(context, connection,
+        frame.header.requestId, msg.sessionId):
+      daemon.admission.noteRejected(rejectRefused)
+      return
+    let session = daemon.sessions[msg.sessionId.value]
+    let owner = ownerKeyOf(session.peer)
+    # THE WHOLE SHAPE, AS ASKED: no learned estimate raises or lowers a VM's
+    # memory, which is the RAM its provider gave it.
+    var resources = resourceVector(msg.resources.cpu, msg.resources.memory)
+    resources.machineId =
+      if msg.resources.machineId.len == 0: DefaultMachineId
+      else: msg.resources.machineId
+    var code = diagInvalidArgument
+    var rejection = rejectInvalid
+    var refusal = virtualMachineNameProblem(msg.name)
+    if refusal.len == 0:
+      for row in daemon.virtualMachines.values:
+        if row.ownerKey == owner and row.name == msg.name:
+          rejection = rejectRefused
+          refusal = "a virtual machine named '" & msg.name &
+            "' is already registered by this user (lease " & $row.leaseId &
+            ")"
+          break
+    if refusal.len == 0:
+      var reason = ""
+      if not daemon.possible(resources, owner, reason,
+          daemon.sessionClass(msg.sessionId)):
+        refusal = reason
+        code = diagDenied
+        rejection = rejectBudget
+    var decision: LeaseDecision
+    if refusal.len > 0:
+      daemon.admission.noteRejected(rejection)
+      decision = LeaseDecision(clientCandidateId: msg.clientCandidateId,
+        leaseId: leaseId(0), kind: leaseDecisionDenied, resources: resources,
+        diagnostic: diagnostic(code, refusal,
+          if code == diagDenied: daemon.refusedByText() else: ""))
+    else:
+      let label = if msg.label.len > 0: msg.label else: "vm " & msg.name
+      let queued = daemon.createQueuedLease(msg.sessionId,
+        msg.clientCandidateId, label, "", resources, priorityNormal,
+        leasePurposeWork)
+      daemon.virtualMachines[queued.id.value] = VirtualMachineRow(
+        leaseId: queued.id.value, name: msg.name, ownerKey: owner,
+        shapeCpuMilli: resources.cpu.value,
+        memoryBytes: resources.memory.value)
+      discard daemon.tryPromoteQueued(
+        defaultFlowControlLimits().maxLeaseDecisionsPerBatch)
+      var row = daemon.leases[queued.id.value]
+      if row.state == leaseStateGranted:
+        row.delivered = true
+        daemon.leases[queued.id.value] = row
+        decision = row.leaseDecision(leaseDecisionGranted)
+      else:
+        decision = row.leaseDecision(leaseDecisionQueued)
+    connection.sendResponse(rqLeaseDecisionBatch, frame.header.requestId,
+      context.encodeDecisionsFor(LeaseDecisionBatchMessage(
+        sessionId: msg.sessionId, decisions: @[decision])))
+  of rqVirtualMachineStarted:
+    var msg: VirtualMachineStartedMessage
+    if not decodeVirtualMachineStarted(frame.payload, msg):
+      connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
+          "invalid VirtualMachineStarted payload"))
+      return
+    var lease: LeaseRow
+    if not daemon.requireOwnedLease(context, connection,
+        frame.header.requestId, msg.sessionId, msg.leaseId, lease):
+      return
+    let problem = daemon.startVirtualMachine(msg.leaseId.value,
+      msg.processId, msg.linkKind, msg.vsockCid)
+    if problem.len > 0:
+      connection.sendError(frame.header.requestId, diagnostic(
+          diagInvalidArgument, problem))
+      return
+    connection.sendResponse(rqVirtualMachineStartedAck,
+      frame.header.requestId,
+      encodeVirtualMachineStartedAck(VirtualMachineStartedAckMessage(
+        sessionId: msg.sessionId, leaseId: msg.leaseId)))
+  of rqMachineLink, rqMachineReport:
+    # THE LINK IS NOT SPOKEN HERE. On the rendezvous socket the daemon could
+    # only identify a guest by what it says; on the link transport the
+    # hypervisor says it.
+    connection.sendError(frame.header.requestId, diagnostic(
+        diagInvalidArgument, "the host link is accepted only on the " &
+        "virtual-machine link transport (runquotad --vm-link-vsock-port)"))
+  of rqVirtualMachineStartedAck, rqMachineLinked:
+    connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
+        "that message is the daemon's answer, not a request"))
   of rqStatusRequest:
     connection.sendResponse(rqStatusResponse, frame.header.requestId,
         encodeStatus(daemon.status()))
@@ -3537,7 +7987,7 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
           "ReloadHostConfig carries no payload"))
       return
     try:
-      let answer = daemon.reloadHostConfig()
+      let answer = daemon.reloadHostConfig(ownerKeyOf(context.peer))
       try:
         echo "runquotad: host configuration reloaded: " & reloadReport(answer)
       except CatchableError:
@@ -3606,6 +8056,19 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
         return
     connection.sendResponse(rqPoolsDeclared, frame.header.requestId,
         encodePoolsDeclared(daemon.declarePools(msg.sessionId, msg.pools)))
+  of rqUpdateSessionGroup:
+    var msg: UpdateSessionGroupMessage
+    if not decodeUpdateSessionGroup(frame.payload, msg):
+      connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
+          "invalid UpdateSessionGroup payload"))
+      return
+    var answer: SessionGroupUpdatedMessage
+    var refusal: Diagnostic
+    if daemon.updateSessionGroup(context.peer, msg, answer, refusal):
+      connection.sendResponse(rqSessionGroupUpdated, frame.header.requestId,
+          encodeSessionGroupUpdated(answer))
+    else:
+      connection.sendError(frame.header.requestId, refusal)
   of rqStatsQuery:
     # THE READ PATH, OVER THE SOCKET. Request/response with a variable-size
     # result, which is why it is here and not on the observation ring: the
@@ -3622,6 +8085,113 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       frame.header.requestId,
       encodeStatsResponse(daemon.statsAnswer(context, msg))
     )
+  of rqExpectGrowth:
+    # ANY CONNECTION, AND NO SESSION. A declaration is about a command, made
+    # by a person or an agent between runs (`runquota expect-growth`), and
+    # it is recorded with the uid the KERNEL names for the peer -- never one
+    # the client declares -- so the row says who made it.
+    var msg: ExpectGrowthMessage
+    if not decodeExpectGrowth(frame.payload, msg):
+      connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
+          "invalid ExpectGrowth payload"))
+      return
+    if msg.commandStatsId.len == 0 or
+        msg.commandStatsId.len > MaxCommandStatsIdBytes:
+      connection.sendError(frame.header.requestId, diagnostic(
+          diagInvalidArgument, "a command id is 1 to " &
+          $MaxCommandStatsIdBytes & " bytes, got " & $msg.commandStatsId.len,
+          "the id a grant is learned under is at most " &
+          $MaxCommandStatsIdBytes & " bytes; a longer one names no command"))
+      return
+    if msg.action == egSet and msg.sizeBytes < MinDeclaredMemoryCapBytes:
+      connection.sendError(frame.header.requestId, diagnostic(
+          diagInvalidArgument, "a declared memory cap must be at least " &
+          humanBytes(MinDeclaredMemoryCapBytes) & ", got " & $msg.sizeBytes &
+          " bytes", "a smaller declaration is a typo, not an expectation"))
+      return
+    if msg.action == egSet and msg.sizeBytes > uint64(high(int64)):
+      # The store keeps integers as signed 64-bit; a larger size could not
+      # be persisted as written, and no machine has that much memory.
+      connection.sendError(frame.header.requestId, diagnostic(
+          diagInvalidArgument, "a declared memory cap must be at most " &
+          $high(int64) & " bytes, got " & $msg.sizeBytes))
+      return
+    if msg.action != egQuery:
+      let owner = ownerIdOf(context.peer)
+      if owner.isNone:
+        # AN UNATTRIBUTABLE DECLARATION IS REFUSED, not recorded as uid 0:
+        # 0 is root, and the declaration exists so the next reader can see
+        # who raised a command's cap.
+        connection.sendError(frame.header.requestId, diagnostic(diagDenied,
+            "the transport reported no credentials for this client, so a " &
+            "declaration could not say who made it",
+            "expect-growth records the declaring uid from peer credentials"))
+        return
+      let key = estimateTableKey(DeclarationScope, msg.commandStatsId)
+      let existing = daemon.estimates.hasKey(key)
+      var row = daemon.estimates.getOrDefault(key, LearnedEstimateRow(
+        scope: DeclarationScope, commandStatsId: msg.commandStatsId))
+      let caller = cast[uint64](owner.get)
+      # ONLY THE DECLARING USER, OR ROOT, MAY CHANGE A DECLARATION. A
+      # declaration raises the cap of a command other users run too, and the
+      # uid is recorded so its owner is known; letting anyone else replace
+      # or clear it would make that record meaningless. A new declaration
+      # (no row, or a cleared one) may be made by anyone.
+      let held = existing and row.declaredCapBytes > 0'u64
+      if held and row.declaredByUid != caller and caller != 0'u64:
+        connection.sendError(frame.header.requestId, diagnostic(diagDenied,
+            "the growth declaration of " & msg.commandStatsId &
+            " was made by uid " & $row.declaredByUid &
+            "; only that user or root may replace or reset it",
+            "runquota expect-growth " & msg.commandStatsId &
+            " shows the declaration and who made it"))
+        return
+      if msg.action == egSet and not existing and
+          daemon.declarationCount >= MaxDeclarations:
+        # BOUNDED: every declaration is held in memory and read by every
+        # grant of its command, and the request comes from any local peer.
+        connection.sendError(frame.header.requestId, diagnostic(
+            diagDenied, "this daemon holds " & $MaxDeclarations &
+            " growth declarations already, the most it keeps",
+            "reset declarations that are no longer needed " &
+            "(runquota expect-growth <command-id> --reset)"))
+        return
+      # DURABLE BEFORE THE ANSWER. A declaration is the persistent,
+      # auditable form of "this command will grow", so it is committed to
+      # the store on this request, not handed to the bounded writer queue
+      # that learned figures use (which drops its oldest row when full and
+      # loses what it holds if the daemon dies before a drain). Memory
+      # changes only after the store has: a write that fails is refused
+      # with its reason and the declaration in force stays as it was.
+      let now = nowUnixMillis()
+      if msg.action == egSet:
+        row.declaredCapBytes = msg.sizeBytes
+        row.declaredByUid = caller
+        row.declaredUnixMillis = now
+        row.updatedUnixMillis = now
+        let failure = writeEstimateNow(daemon.estimateStore, row)
+        if failure.len > 0:
+          connection.sendError(frame.header.requestId, diagnostic(diagDenied,
+              "the declaration was not recorded: " & failure,
+              "nothing changed; the declaration in force is the one before"))
+          return
+        if not existing:
+          inc daemon.declarationCount
+        daemon.estimates[key] = row
+      elif existing:
+        # A declaration row holds nothing but the declaration, so a reset
+        # deletes it rather than leaving a row of zeros behind.
+        let failure = deleteEstimateNow(daemon.estimateStore,
+          DeclarationScope, msg.commandStatsId)
+        if failure.len > 0:
+          connection.sendError(frame.header.requestId, diagnostic(diagDenied,
+              "the reset was not recorded: " & failure,
+              "nothing changed; the declaration is still in force"))
+          return
+        daemon.estimates.del(key)
+        dec daemon.declarationCount
+    connection.sendResponse(rqGrowthExpectation, frame.header.requestId,
+        encodeGrowthExpectation(daemon.growthExpectation(msg.commandStatsId)))
   of rqInspectionRequest:
     var msg: InspectionRequestMessage
     if not decodeInspectionRequest(frame.payload, msg):
@@ -3635,12 +8205,65 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
           json: daemon.inspectionJson(msg)))
     )
   else:
+    # A kind this daemon knows but does not accept from a client (a
+    # response kind, or a second Hello). Not `UnsupportedMessage`, which is
+    # for kinds the daemon does not know; the text differs so a log tells
+    # the two apart.
     connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
         "unsupported RQSP message"))
 
+proc drainBeforeAnswering(frame: RqspFrame) =
+  ## THE READ PATH'S DRAIN, TAKEN BEFORE THE DAEMON-WIDE LOCK AND NEVER
+  ## UNDER IT.
+  ##
+  ## A `stats` or sizing query must see what the daemon has already
+  ## recorded, so the observation writer (and, for sizing, the ambient
+  ## sampler) is drained first. That drain writes to SQLite and so waits for
+  ## whoever holds the store's write lock -- above all the retention
+  ## sweeper's delete, which can hold it for the length of a pass, and up to
+  ## the 5-second busy timeout per queued batch. `flushObservationWriter`'s
+  ## contract admits that wait only for "a reader who is already waiting for
+  ## an answer".
+  ##
+  ## WHAT WAS WRONG. `statsAnswer` and `sizingAnswer` drained inside
+  ## `handleRequest`, which the connection worker runs under
+  ## `sharedDaemon.lock`. The reader's wait on the prune was therefore EVERY
+  ## client's wait: no lease was granted, released or recorded until the
+  ## pass committed -- the outcome the sweeper's own thread and store handle
+  ## exist to prevent, reached indirectly. §"Retention" of
+  ## RunQuota-Observation-Store.md: a prune MUST NOT hold the write path,
+  ## directly or through a request handler.
+  ##
+  ## WHY HERE IS ENOUGH. Every row this connection's own earlier requests
+  ## queued was queued before this frame was read, so a drain at this point
+  ## still makes the answer include them. Rows another connection queues
+  ## after this drain may be missing from the answer; the old in-lock drain
+  ## would have included those queued before this request took the lock.
+  ## Nothing orders another connection's rows against this query, so no
+  ## caller can have relied on that.
+  ##
+  ## A frame of either kind is drained for before it is decoded, so a
+  ## malformed or refused query also pays for a drain. That cost falls on
+  ## its sender alone, and it is counted in `synchronous_drains`.
+  ##
+  ## Both drains are safe on any thread without the daemon lock: the writer
+  ## and the sampler guard their own queues, and the aggregate publisher
+  ## already calls `flushObservationWriter` from its own thread, unlocked.
+  case frame.header.messageKind
+  of rqStatsQuery:
+    flushObservationWriter()
+  of rqQuerySizing:
+    flushObservationWriter()
+    flushAmbientSamples()
+  else:
+    discard
+
 proc handleConnection*(daemon: var RunQuotaDaemon;
-    connection: var LocalConnection) =
+    connection: var LocalConnection; socketClass = "") =
+  ## Serve one connection in this thread. `socketClass` is the class of the
+  ## socket it arrived on, "" for the shared one.
   var context = ConnectionContext(
+    socketClass: socketClass,
     supervisorProcessId: 0'u64,
     supervisorUserId: 0'u64,
     peer: PeerIdentity(
@@ -3652,13 +8275,18 @@ proc handleConnection*(daemon: var RunQuotaDaemon;
     sessionIds: @[]
   )
   var frame: RqspFrame
-  if not connection.receiveFrameOrDiagnostic(frame):
+  if not connection.receiveFrameOrDiagnostic(frame, afterHello = false):
     return
   let helloPeer = connection.observeHelloPeer()
   if not daemon.handleHello(connection, context, frame, helloPeer):
     return
   try:
     while connection.receiveFrameOrDiagnostic(frame):
+      drainBeforeAnswering(frame)
+      if frame.header.messageKind == rqDeclareExtension:
+        context.preparedDeclaration = prepareDeclaration(
+          daemon.observationStore.declarationHandle(),
+          daemon.observationCaptureEnabled, context, frame)
       daemon.handleRequest(connection, context, frame)
   finally:
     daemon.cleanupConnection(context)
@@ -3668,11 +8296,26 @@ type
     lock: Lock
     daemon: RunQuotaDaemon
 
+  QueuedConnection = object
+    accepted: AcceptedConnection
+    socketClass: string
+      ## The class of the socket it was accepted on, "" for the shared one.
+
   ConnectionQueue = object
     lock: Lock
     ready: Cond
     stopping: bool
-    items: seq[AcceptedConnection]
+    items: seq[QueuedConnection]
+    idleWorkers: int
+      ## Workers waiting in `dequeueConnection` for a connection to serve. A
+      ## worker that has been signalled stays counted here until it wakes and
+      ## takes one, so `items.len >= idleWorkers` means every idle worker
+      ## already has a queued connection waiting for it.
+    workers: seq[ptr Thread[void]]
+      ## Every worker started, so the shutdown can join them all. Each
+      ## `Thread` is allocated on its own and never moved: Nim's thread
+      ## wrapper keeps the object's address for the thread's whole life, so
+      ## they cannot live in a seq that grows.
 
 var sharedDaemon: SharedDaemon
 var connectionQueue: ConnectionQueue
@@ -3693,8 +8336,8 @@ var connectionQueue: ConnectionQueue
 # the daemon lock on its own.
 #
 # THE EXPENSIVE PART IS OUTSIDE BOTH LOCKS. `flushObservationWriter` and
-# `estimateForAt` spawn `sqlite3`; holding the daemon-wide lock across
-# either of them is what the old code did, and it stalled every other
+# `estimateForAt` read and write the store; holding the daemon-wide lock
+# across either of them is what the old code did, and it stalled every other
 # connection worker for the duration.
 # ---------------------------------------------------------------------------
 
@@ -3716,7 +8359,7 @@ proc publishDirtyAggregates() {.gcsafe.} =
     # THIS COMMENT USED TO READ "one drain writes every queued row, so a
     # second would find nothing", and that was the defect. This thread was
     # never the only drainer: `drainOnce` swaps the queues under
-    # `writerLock` and spawns `sqlite3` outside it, so the writer's own
+    # `writerLock` and writes them to SQLite outside it, so the writer's own
     # thread leaves a window in which the queue is empty and the rows are
     # unwritten. A flush landing in it returned at once, the aggregate below
     # was computed over a row that had not committed, and the wrong figure
@@ -3800,35 +8443,239 @@ proc stopAggregatePublisher() =
   finally:
     release(publicationLock)
 
+# ---------------------------------------------------------------------------
+# The capacity text file writer (`runquotad --metrics-textfile`).
+#
+# OFF THE ADMISSION PATH. Nothing a request does waits for this thread. It
+# takes the daemon lock only to copy what the figures are computed from
+# (`capacityCopy`: one walk of the lease table and of the group ledger, no
+# I/O, no change to daemon-owned memory); computing the figures, rendering
+# the text and writing and renaming the file happen after the lock is
+# released, so a slow or full file system delays the file, never a lease.
+#
+# Its own state is behind `metricsLock`, which is never held together with
+# the daemon lock.
+# ---------------------------------------------------------------------------
+
+var
+  metricsLock: Lock
+  metricsThread: Thread[void]
+  metricsStop = false
+  metricsActive = false
+
+initLock(metricsLock)
+
+const MetricsStopPollMillis = 100
+  ## The longest the writer sleeps at once, so a shutdown never waits a
+  ## whole interval for it.
+
+proc writeCapacityTextfile() {.gcsafe.} =
+  {.cast(gcsafe).}:
+    var path = ""
+    var copy: CapacityCopy
+    acquire(sharedDaemon.lock)
+    try:
+      path = sharedDaemon.daemon.config.metricsTextfilePath
+      copy = sharedDaemon.daemon.capacityCopy()
+    finally:
+      release(sharedDaemon.lock)
+    if path.len == 0:
+      return
+    let failure = writeTextfileAtomically(path,
+      expositionText(capacitySnapshot(copy)))
+    if failure.len == 0:
+      metricsWrites.atomicInc()
+    else:
+      metricsFailures.atomicInc()
+    setMetricsError(failure)
+
+proc metricsWriterMain() {.thread, gcsafe.} =
+  ## A FAILURE HERE MUST NOT TAKE THE HOST'S LEASE AUTHORITY WITH IT, as
+  ## for the publication thread: an unhandled exception on a Nim thread ends
+  ## the process. The first file is written at once, so a scrape soon after
+  ## start finds one.
+  var interval = DefaultMetricsIntervalMillis
+  {.cast(gcsafe).}:
+    acquire(sharedDaemon.lock)
+    try:
+      interval = max(1, sharedDaemon.daemon.config.metricsIntervalMillis)
+    finally:
+      release(sharedDaemon.lock)
+  var nextAt = monoMillis()
+  while true:
+    var stopping = false
+    {.cast(gcsafe).}:
+      acquire(metricsLock)
+      try:
+        stopping = metricsStop
+      finally:
+        release(metricsLock)
+    if stopping:
+      break
+    let now = monoMillis()
+    if now >= nextAt:
+      try:
+        writeCapacityTextfile()
+      except CatchableError as err:
+        {.cast(gcsafe).}:
+          metricsFailures.atomicInc()
+          setMetricsError("metrics text file not written: " & err.msg)
+      # From the planned time, so the cadence does not drift by the time
+      # each write takes; a writer that fell behind skips ahead instead of
+      # writing back to back.
+      nextAt += int64(interval)
+      if nextAt <= monoMillis():
+        nextAt = monoMillis() + int64(interval)
+    sleep(int(max(1'i64, min(int64(MetricsStopPollMillis),
+      nextAt - monoMillis()))))
+
+proc startMetricsWriter(config: DaemonConfig) =
+  if config.metricsTextfilePath.len == 0:
+    return
+  acquire(metricsLock)
+  try:
+    if metricsActive:
+      return
+    metricsStop = false
+    metricsActive = true
+  finally:
+    release(metricsLock)
+  createThread(metricsThread, metricsWriterMain)
+
+proc stopMetricsWriter() =
+  var running = false
+  acquire(metricsLock)
+  try:
+    running = metricsActive
+    metricsStop = true
+  finally:
+    release(metricsLock)
+  if not running:
+    return
+  joinThread(metricsThread)
+  acquire(metricsLock)
+  try:
+    metricsActive = false
+  finally:
+    release(metricsLock)
+
+# ---------------------------------------------------------------------------
+# The connection workers: one per open connection, started on demand.
+#
+# WHAT WAS WRONG. A worker serves one connection for that connection's whole
+# life (`handleSharedConnection` reads frames until EOF), and the pool was a
+# fixed `max(4, min(32, countProcessors()))`. The accept loop admitted and
+# queued every connection whether or not a worker was free. Every `repro`
+# invocation holds a connection to the per-user daemon for its whole run
+# (reprobuild-pm `spec/RunQuota-Host-Configuration.md`, "A daemon from another
+# build makes way", "An adopted daemon is held"), so a host with as many
+# concurrent invocations as the pool had workers left the next client's
+# `Hello` queued and never read. It blocked at 0 s CPU until something outside
+# timed it out. Being admitted, the queued connection was also counted as
+# open, so a retiring daemon could never reach zero connections and go
+# (reprobuild-pm
+# `issues/2026-12-03-runquotad-held-connections-exhaust-its-worker-pool-and-hang-every-new-client.md`).
+#
+# WHAT IT IS NOW. `connectionWorkerCount()` workers are started with the
+# daemon, as before, so a burst of short connections pays no thread start.
+# Beyond them, a connection queued while no worker is idle starts a worker of
+# its own (`enqueueConnection`). A worker whose connection ends goes back to
+# waiting and serves the next one, so the pool settles at the largest number
+# of connections that were ever open at once. The bound on that number is the
+# one connections already had: the process's descriptor limit, at which
+# `accept` itself fails.
+#
+# A WORKER THAT CANNOT BE STARTED REFUSES ONE CONNECTION, never all of them.
+# `enqueueConnection` answers false, and the accept loop closes that
+# connection, undoes its admission and counts it as a failed connection with
+# the reason. Its client sees the daemon close the connection, an error it
+# reports, instead of waiting for an answer that will never come.
+# ---------------------------------------------------------------------------
+
 proc connectionWorkerCount(): int =
+  ## The workers started with the daemon. More start as connections need
+  ## them; see the section above.
   max(4, min(32, countProcessors()))
+
+proc connectionWorker() {.thread, gcsafe.}
+  ## Defined below, beside `handleSharedConnection`, which it runs.
 
 proc initConnectionQueue() =
   initLock(connectionQueue.lock)
   initCond(connectionQueue.ready)
   connectionQueue.stopping = false
   connectionQueue.items = @[]
+  connectionQueue.idleWorkers = 0
+  connectionQueue.workers = @[]
 
 proc deinitConnectionQueue() =
   deinitCond(connectionQueue.ready)
   deinitLock(connectionQueue.lock)
 
-proc enqueueConnection(accepted: AcceptedConnection) =
+proc startConnectionWorkerLocked(failure: var string): bool =
+  ## Starts one more connection worker. The caller holds
+  ## `connectionQueue.lock`: the new thread's first act is to take that lock
+  ## in `dequeueConnection`, so it simply waits until the caller is done. On
+  ## failure, `failure` says why and nothing is left allocated.
+  let worker = cast[ptr Thread[void]](allocShared0(sizeof(Thread[void])))
+  try:
+    createThread(worker[], connectionWorker)
+  except ResourceExhaustedError as error:
+    deallocShared(worker)
+    failure = "cannot start a connection worker: " & error.msg
+    return false
+  connectionQueue.workers.add(worker)
+  true
+
+proc startConnectionWorkers(count: int): int =
+  ## Starts the workers the daemon begins with; returns how many started.
+  ## Called by `serve` before the accept loop exists.
   acquire(connectionQueue.lock)
   try:
-    if connectionQueue.stopping:
-      return
-    connectionQueue.items.add(accepted)
-    signal(connectionQueue.ready)
+    var failure = ""
+    for _ in 0 ..< count:
+      if not startConnectionWorkerLocked(failure):
+        echo "runquotad: " & failure
+        flushFile(stdout)
+        break
+      inc result
   finally:
     release(connectionQueue.lock)
 
-proc dequeueConnection(accepted: var AcceptedConnection): bool {.gcsafe.} =
+proc enqueueConnection(accepted: AcceptedConnection; socketClass: string;
+                       failure: var string): bool =
+  ## Hands an admitted connection to a worker: an idle one when there is one,
+  ## otherwise one started for it. False, with `failure` set, when it cannot
+  ## be served: no worker could be started, or the daemon is stopping. The
+  ## caller then closes the connection and undoes its admission. It is never
+  ## left queued with nobody to read it.
+  acquire(connectionQueue.lock)
+  try:
+    if connectionQueue.stopping:
+      failure = "the daemon is stopping"
+      return false
+    # Every idle worker is already spoken for by a queued connection, so
+    # this one needs a worker of its own. A worker started here may find that
+    # an idle one served the connection first; it then waits for the next.
+    # One spare worker is cheap, and a connection nobody reads is a hang.
+    if connectionQueue.items.len >= connectionQueue.idleWorkers:
+      if not startConnectionWorkerLocked(failure):
+        return false
+    connectionQueue.items.add(QueuedConnection(accepted: accepted,
+      socketClass: socketClass))
+    signal(connectionQueue.ready)
+    true
+  finally:
+    release(connectionQueue.lock)
+
+proc dequeueConnection(accepted: var QueuedConnection): bool {.gcsafe.} =
   {.cast(gcsafe).}:
     acquire(connectionQueue.lock)
     try:
+      inc connectionQueue.idleWorkers
       while connectionQueue.items.len == 0 and not connectionQueue.stopping:
         wait(connectionQueue.ready, connectionQueue.lock)
+      dec connectionQueue.idleWorkers
       if connectionQueue.items.len > 0:
         accepted = connectionQueue.items[0]
         connectionQueue.items.delete(0)
@@ -3843,6 +8690,22 @@ proc stopConnectionQueue() =
     broadcast(connectionQueue.ready)
   finally:
     release(connectionQueue.lock)
+
+proc joinConnectionWorkers() =
+  ## Joins every worker ever started and frees its `Thread`. After
+  ## `stopConnectionQueue`, which stops any more from starting: the list is
+  ## final once `stopping` is set, so it is copied out under the lock and
+  ## joined outside it (a worker finishing its connection takes the lock).
+  var workers: seq[ptr Thread[void]]
+  acquire(connectionQueue.lock)
+  try:
+    workers = connectionQueue.workers
+    connectionQueue.workers = @[]
+  finally:
+    release(connectionQueue.lock)
+  for worker in workers:
+    joinThread(worker[])
+    deallocShared(worker)
 
 proc noteConnectionFailure(message: string) {.gcsafe.} =
   ## THE ONE PLACE A FAILED CONNECTION IS COUNTED.
@@ -3893,10 +8756,225 @@ proc noteConnectionFailure(message: string) {.gcsafe.} =
     finally:
       release(sharedDaemon.lock)
 
-proc handleSharedConnection(accepted: AcceptedConnection) {.thread, gcsafe.} =
+# ---------------------------------------------------------------------------
+# The host link listener (Linux, vsock)
+#
+# ONE THREAD, every link on one `poll`: links are few (one per running VM),
+# each sends a handful of bytes when its guest's grants change, and a thread
+# per link would let a guest that opens connections without end cost the
+# host a thread each. Links are bounded (`MaxVmLinks`) and so is every frame
+# (`MaxLinkFrameBytes`). The daemon lock is taken per frame, never across
+# I/O; the one write (`MachineLinked`) happens after it is released.
+# ---------------------------------------------------------------------------
+
+const MaxVmLinks = 256
+
+when defined(linux):
+  type VmLinkConnection = object
+    fd: cint
+    cid: uint32
+    linkId: uint64
+    leaseId: uint64
+      ## The VM the link is attached to; 0 until `MachineLink` succeeded.
+    buffer: string
+
+  var
+    vmLinkThread: Thread[void]
+    vmLinkRunning = false
+    vmLinkListenFd = cint(-1)
+    vmLinkWakeReadFd = cint(-1)
+    vmLinkStopFlag: Atomic[bool]
+
+  proc closeVmLink(conn: var VmLinkConnection) =
+    if conn.leaseId != 0'u64:
+      acquire(sharedDaemon.lock)
+      try:
+        sharedDaemon.daemon.detachVmLink(conn.linkId, conn.leaseId)
+      finally:
+        release(sharedDaemon.lock)
+    discard posix.close(conn.fd)
+    conn.fd = -1
+
+  proc serveVmLinkFrame(conn: var VmLinkConnection; frame: RqspFrame): bool =
+    ## One frame of a link; false ends the link.
+    if conn.leaseId == 0'u64:
+      if frame.header.messageKind != rqMachineLink:
+        return false
+      var msg: MachineLinkMessage
+      var answer: MachineLinkedMessage
+      if not decodeMachineLink(frame.payload, msg):
+        answer = MachineLinkedMessage(accepted: false, diagnostic: diagnostic(
+          diagProtocol, "invalid MachineLink payload"))
+        acquire(sharedDaemon.lock)
+        inc sharedDaemon.daemon.vmLinksRefused
+        release(sharedDaemon.lock)
+      else:
+        acquire(sharedDaemon.lock)
+        try:
+          answer = sharedDaemon.daemon.attachVmLink(conn.linkId, conn.cid,
+            msg, conn.leaseId)
+        finally:
+          release(sharedDaemon.lock)
+      let reply = encodeFrame(rqMachineLinked, FrameFlagResponse,
+        frame.header.requestId, encodeMachineLinked(answer))
+      if not writeAllFd(conn.fd, reply, 1000):
+        return false
+      return answer.accepted
+    if frame.header.messageKind != rqMachineReport:
+      return false
+    var msg: MachineReportMessage
+    if not decodeMachineReport(frame.payload, msg):
+      acquire(sharedDaemon.lock)
+      inc sharedDaemon.daemon.vmReportsRefused
+      release(sharedDaemon.lock)
+      return false
+    acquire(sharedDaemon.lock)
+    try:
+      result = sharedDaemon.daemon.applyVmReport(conn.linkId, conn.leaseId, msg)
+    finally:
+      release(sharedDaemon.lock)
+
+  proc readVmLink(conn: var VmLinkConnection): bool =
+    ## Read what the link has, and serve every whole frame in it. False ends
+    ## the link: closed, malformed, oversized, or refused.
+    var chunk: array[1024, char]
+    let n = posix.read(conn.fd, addr chunk[0], chunk.len)
+    if n == 0:
+      return false
+    if n < 0:
+      let errno = osLastError().int32
+      return errno == EAGAIN or errno == EWOULDBLOCK or errno == EINTR
+    for i in 0 ..< n:
+      conn.buffer.add(chunk[i])
+    while conn.buffer.len >= int(RqspHeaderLen):
+      var header: FrameHeader
+      var kindRaw: uint16
+      var kindKnown: bool
+      if not decodeFrameHeaderRaw(conn.buffer[0 ..< int(RqspHeaderLen)],
+          header, kindRaw, kindKnown) or not kindKnown:
+        return false
+      let total = int(RqspHeaderLen) + int(header.payloadLen)
+      if total > MaxLinkFrameBytes:
+        return false
+      if conn.buffer.len < total:
+        break
+      let frame = RqspFrame(header: header,
+        payload: conn.buffer[int(RqspHeaderLen) ..< total])
+      conn.buffer = conn.buffer[total .. ^1]
+      if not conn.serveVmLinkFrame(frame):
+        return false
+    true
+
+  proc vmLinkListenerMain() {.thread.} =
+    {.cast(gcsafe).}:
+      var links: seq[VmLinkConnection] = @[]
+      while not vmLinkStopFlag.load():
+        var fds = newSeq[TPollfd](2 + links.len)
+        fds[0] = TPollfd(fd: vmLinkListenFd, events: POLLIN)
+        fds[1] = TPollfd(fd: vmLinkWakeReadFd, events: POLLIN)
+        for i, link in links:
+          fds[2 + i] = TPollfd(fd: link.fd, events: POLLIN)
+        if poll(addr fds[0], Tnfds(fds.len), -1) < 0:
+          if osLastError().int32 == EINTR: continue
+          break
+        if vmLinkStopFlag.load():
+          break
+        var keep = newSeq[bool](links.len)
+        for i in 0 ..< links.len:
+          keep[i] = true
+        if (fds[1].revents and POLLIN) != 0:
+          var drain: array[64, char]
+          while posix.read(vmLinkWakeReadFd, addr drain[0], drain.len) > 0:
+            discard
+          # A VM was forgotten or its link replaced: close the links that no
+          # longer own their VM.
+          acquire(sharedDaemon.lock)
+          try:
+            for i, link in links:
+              if link.leaseId != 0'u64 and
+                  not sharedDaemon.daemon.vmLinkStillAttached(link.linkId,
+                    link.leaseId):
+                keep[i] = false
+          finally:
+            release(sharedDaemon.lock)
+        for i in 0 ..< links.len:
+          if keep[i] and (fds[2 + i].revents and
+              (POLLIN or POLLHUP or POLLERR)) != 0:
+            keep[i] = links[i].readVmLink()
+        var remaining: seq[VmLinkConnection] = @[]
+        for i in 0 ..< links.len:
+          if keep[i]:
+            remaining.add(links[i])
+          else:
+            var gone = links[i]
+            gone.closeVmLink()
+        links = remaining
+        if (fds[0].revents and POLLIN) != 0:
+          var cid = 0'u32
+          let fd = vsockAccept(vmLinkListenFd, cid)
+          if fd >= 0:
+            if links.len >= MaxVmLinks:
+              discard posix.close(fd)
+              acquire(sharedDaemon.lock)
+              inc sharedDaemon.daemon.vmLinksRefused
+              release(sharedDaemon.lock)
+            else:
+              setNonBlocking(fd)
+              acquire(sharedDaemon.lock)
+              inc sharedDaemon.daemon.nextLinkId
+              let linkId = sharedDaemon.daemon.nextLinkId
+              release(sharedDaemon.lock)
+              links.add(VmLinkConnection(fd: fd, cid: cid, linkId: linkId))
+      for link in links.mitems:
+        link.closeVmLink()
+
+  proc startVmLinkListener(port: uint32): string =
+    ## Listen for guest links. "" on success, else why not; the daemon
+    ## serves leases either way, and every VM is then charged its shape.
+    var fds: array[2, cint]
+    if pipe(fds) != 0:
+      return "cannot create the link listener's wake pipe: " &
+        osErrorMsg(osLastError())
+    for fd in fds:
+      discard fcntl(fd, F_SETFD, FD_CLOEXEC)
+      setNonBlocking(fd)
+    try:
+      vmLinkListenFd = vsockListen(port)
+    except OSError as error:
+      discard posix.close(fds[0])
+      discard posix.close(fds[1])
+      return error.msg
+    vmLinkWakeReadFd = fds[0]
+    vmLinkWakeFd = fds[1]
+    vmLinkStopFlag.store(false)
+    createThread(vmLinkThread, vmLinkListenerMain)
+    vmLinkRunning = true
+    ""
+
+  proc stopVmLinkListener() =
+    if not vmLinkRunning:
+      return
+    vmLinkStopFlag.store(true)
+    wakeVmLinkListener()
+    joinThread(vmLinkThread)
+    vmLinkRunning = false
+    discard posix.close(vmLinkListenFd)
+    discard posix.close(vmLinkWakeReadFd)
+    discard posix.close(vmLinkWakeFd)
+    vmLinkListenFd = -1
+    vmLinkWakeReadFd = -1
+    vmLinkWakeFd = -1
+else:
+  proc startVmLinkListener(port: uint32): string =
+    "the host link needs vsock, which this platform does not have"
+  proc stopVmLinkListener() = discard
+
+proc handleSharedConnection(accepted: AcceptedConnection;
+                            socketClass: string) {.thread, gcsafe.} =
   {.cast(gcsafe).}:
     var localConnection = accepted.localConnection()
     var context = ConnectionContext(
+      socketClass: socketClass,
       supervisorProcessId: 0'u64,
       supervisorUserId: 0'u64,
       peer: PeerIdentity(
@@ -3908,15 +8986,17 @@ proc handleSharedConnection(accepted: AcceptedConnection) {.thread, gcsafe.} =
       sessionIds: @[]
     )
     var frame: RqspFrame
-    if not localConnection.receiveFrameOrDiagnostic(frame):
+    if not localConnection.receiveFrameOrDiagnostic(frame, afterHello = false):
       # THE PATH THAT RAISES NOTHING, and the one the counter was missing. A
       # peer that connects and drops before it says anything reaches exactly
       # here: `receiveFrame` reports end of input, not an error, and every
       # line from the accept to this return succeeds. It is still a
-      # connection this daemon never served.
+      # connection this daemon never served. A first frame of a kind this
+      # daemon does not know ends here too, after it was answered with
+      # `UnsupportedMessage`, so the line does not claim nothing was read.
       noteConnectionFailure(
         "runquota connection ended before Hello: " &
-        "the peer sent no readable frame")
+        "the peer sent no readable frame of a known kind")
       localConnection.close()
       return
     # OUTSIDE THE LOCK: reading the peer's token and resolving its name may
@@ -3941,6 +9021,24 @@ proc handleSharedConnection(accepted: AcceptedConnection) {.thread, gcsafe.} =
       return
     try:
       while localConnection.receiveFrameOrDiagnostic(frame):
+        # OUTSIDE THE LOCK: a query's drain may wait on a retention pass,
+        # and nothing else on the host may wait behind that.
+        drainBeforeAnswering(frame)
+        if frame.header.messageKind == rqDeclareExtension:
+          # OUTSIDE THE LOCK: a declaration that creates or migrates a table
+          # may wait on a retention pass, and nothing else on the host may
+          # wait behind that. Only the snapshot of the store is taken under
+          # the lock.
+          var handle: ObservationStore = nil
+          var captureOn = false
+          acquire(sharedDaemon.lock)
+          try:
+            handle = sharedDaemon.daemon.observationStore.declarationHandle()
+            captureOn = sharedDaemon.daemon.observationCaptureEnabled
+          finally:
+            release(sharedDaemon.lock)
+          context.preparedDeclaration = prepareDeclaration(handle, captureOn,
+            context, frame)
         acquire(sharedDaemon.lock)
         try:
           sharedDaemon.daemon.handleRequest(localConnection, context, frame)
@@ -3979,11 +9077,12 @@ proc connectionWorker() {.thread, gcsafe.} =
   ## stops.
   {.cast(gcsafe).}:
    while true:
-    var accepted: AcceptedConnection
-    if not dequeueConnection(accepted):
+    var queued: QueuedConnection
+    if not dequeueConnection(queued):
       break
+    let accepted = queued.accepted
     try:
-      handleSharedConnection(accepted)
+      handleSharedConnection(accepted, queued.socketClass)
     except CatchableError as error:
       # The descriptor is ours to release: `handleSharedConnection` closes
       # its `LocalConnection` on every path it reaches, so anything arriving
@@ -4004,6 +9103,17 @@ proc connectionWorker() {.thread, gcsafe.} =
       # ended: a retiring daemon waits for this count to reach zero, and a
       # connection that raised is as finished as one that returned.
       connectionEnded()
+
+type
+  ListenerReadiness = object
+    ## What one wait of the accept loop found.
+    shared: bool
+      ## The shared listener has a connection queued (or the wait gave up,
+      ## and the caller goes to the shared `accept` as it always did).
+    readyClass: seq[tuple[className: string, fd: cint]]
+      ## Class sockets with a connection queued.
+    failedClass: seq[tuple[className: string, fd: cint]]
+      ## Class sockets whose descriptor reports an error.
 
 # ---------------------------------------------------------------------------
 # SIGTERM, and the orderly shutdown it now reaches.
@@ -4265,7 +9375,9 @@ when defined(posix):
         discard write(acceptWakePipe[1], addr token, 1)
       dialOwnEndpoint(endpointPath)
 
-  proc waitForAcceptOrShutdown(acceptHandle: int) =
+  proc waitForAnyConnection(acceptHandle: int;
+      classListeners: seq[tuple[className: string, fd: cint]];
+      changeFd: cint): ListenerReadiness =
     ## PARK UNTIL THERE IS A CONNECTION TO ACCEPT, OR UNTIL WE ARE STOPPING.
     ## Returns with no answer of its own: the caller re-reads the flag and
     ## calls `accept`, and both of those are the authority they always were.
@@ -4295,26 +9407,39 @@ when defined(posix):
     ## EINTR IS A RETRY AND NOT A RESULT. Every other error returns, which
     ## hands the caller back to `accept` and to the consecutive-failure
     ## accounting that has always decided whether a listener is really dead.
-    if acceptHandle < 0:
-      # NOTHING TO WAIT ON, so the caller blocks in `accept` as it did
-      # before this existed -- the Windows named-pipe shape, and a listener
-      # with no socket. Never a spin: `accept` is still what follows.
-      return
-    var descriptors: array[0 .. 1, TPollfd]
-    descriptors[0].fd = cint(acceptHandle)
-    descriptors[0].events = POLLIN
-    descriptors[0].revents = 0
-    var counted = 1
+    ##
+    ## SEVERAL LISTENERS, ONE WAIT. The shared listener AND every class
+    ## socket (`runquota_daemon/class_sockets`) are waited on together, with
+    ## the pipe a reload writes when the class sockets change. The answer
+    ## says which listeners have a connection queued and which report an
+    ## error; without class sockets it is one more descriptor that is never
+    ## readable.
+    if acceptHandle < 0 and classListeners.len == 0:
+      return ListenerReadiness(shared: true)
+    var descriptors = newSeq[TPollfd]()
+    descriptors.add(TPollfd(fd: cint(acceptHandle), events: POLLIN))
     if acceptWakePipe[0] >= 0:
-      descriptors[1].fd = acceptWakePipe[0]
-      descriptors[1].events = POLLIN
-      descriptors[1].revents = 0
-      counted = 2
+      descriptors.add(TPollfd(fd: acceptWakePipe[0], events: POLLIN))
+    if changeFd >= 0:
+      descriptors.add(TPollfd(fd: changeFd, events: POLLIN))
+    let firstClass = descriptors.len
+    for listener in classListeners:
+      descriptors.add(TPollfd(fd: listener.fd, events: POLLIN))
     while true:
-      if poll(addr descriptors[0], Tnfds(counted), -1.cint) >= 0:
-        return
+      if poll(addr descriptors[0], Tnfds(descriptors.len), -1.cint) >= 0:
+        break
       if errno != EINTR:
-        return
+        # As before: hand the caller back to the shared `accept`.
+        return ListenerReadiness(shared: true)
+    result.shared = (descriptors[0].revents and
+      (POLLIN or POLLERR or POLLHUP or POLLNVAL)) != 0
+    for i in firstClass ..< descriptors.len:
+      let events = descriptors[i].revents
+      let listener = classListeners[i - firstClass]
+      if (events and (POLLERR or POLLNVAL)) != 0:
+        result.failedClass.add(listener)
+      elif (events and POLLIN) != 0:
+        result.readyClass.add(listener)
 
   proc installShutdownHandler(endpointPath: string) =
     ## Arms SIGTERM. Called after the endpoint is bound, because the waker
@@ -4434,16 +9559,16 @@ else:
       shutdownRequested.store(true, moRelease)
       dialOwnEndpoint(endpointPath)
 
-  proc waitForAcceptOrShutdown(acceptHandle: int) =
-    ## NOTHING TO WAIT ON HERE, and that is a property of the transport
-    ## rather than an omission. A named-pipe listener has no descriptor
-    ## whose readability means "a client is waiting": `ConnectNamedPipe` IS
-    ## the wait, and the stop watcher wakes it by opening the pipe -- which
-    ## needs the pipe NAME and not a file on disk, so the hazard the POSIX
-    ## gate exists for (an unlinked socket) has no Windows form.
-    ## `acceptWaitHandle` answers -1 for every named-pipe listener, so this
-    ## is reached with nothing to do.
+  proc waitForAnyConnection(acceptHandle: int;
+      classListeners: seq[tuple[className: string, fd: cint]];
+      changeFd: cint): ListenerReadiness =
+    ## No class sockets are served here yet
+    ## (`runquota_protocol.ClassSocketsServed`), and `ConnectNamedPipe` is
+    ## the wait: hand the caller straight to the shared accept.
     discard acceptHandle
+    discard classListeners
+    discard changeFd
+    ListenerReadiness(shared: true)
 
   proc installShutdownHandler(endpointPath: string) =
     ## Arms the SCM stop watch. Called after the endpoint is bound, because
@@ -4673,8 +9798,12 @@ proc takeLifetimeLock(endpoint: Endpoint): cint =
   ##
   ## ONLY THE PRIVATE SCOPE. The host endpoint is provisioned and supervised
   ## -- a service manager, not a lock, decides who serves it -- and the
-  ## provisioned service's behaviour does not change. The rendezvous
-  ## directory is created and verified first, because the lock lives in it.
+  ## provisioned service's behaviour does not change. (A host-scope bind
+  ## does take the endpoint's START lock, `<socket>.start`, but only for the
+  ## moments of the bind itself, inside `runquota_ipc.bindEndpoint`: it
+  ## serialises the stale-socket probe, and says nothing about whether a
+  ## daemon is alive afterwards.) The rendezvous directory is created and
+  ## verified first, because the lock lives in it.
   ##
   ## Raises `OSError` (an `EndpointTrustError` when the lock is held or the
   ## lock file is not ours); `serve` turns either into a refusal.
@@ -4689,6 +9818,22 @@ proc takeLifetimeLock(endpoint: Endpoint): cint =
   else:
     discard endpoint
     -1
+
+proc handToWorker(accepted: AcceptedConnection; socketClass = "") =
+  ## The accept loop's last step for an admitted connection: a worker serves
+  ## it, or it is refused at once. A refused connection is closed, its
+  ## admission given back (which restarts the idle period and, under a
+  ## requested retirement, may decide it), and counted as a failed
+  ## connection with the reason. Its client sees the close instead of a hang
+  ## (see "The connection workers" above).
+  var failure = ""
+  if enqueueConnection(accepted, socketClass, failure):
+    return
+  accepted.close()
+  connectionEnded()
+  noteConnectionFailure("runquota refused a connection" &
+    (if socketClass.len > 0: " on the socket of class " & socketClass
+     else: "") & ": " & failure)
 
 proc serve*(config: DaemonConfig): int =
   # A SOCKET-ACTIVATION HAND-OVER THAT CANNOT BE SERVED IS REFUSED FIRST.
@@ -4735,20 +9880,67 @@ proc serve*(config: DaemonConfig): int =
     echo error.msg
     flushFile(stdout)
     return endpointRefusedExitCode
+  # THE CLASS SOCKETS ARE PLANNED BEFORE ANYTHING STARTS: an owner or group
+  # the daemon cannot apply refuses the start (exit 2, like reservations
+  # that do not fit) naming the class, the socket and what is missing, and
+  # a refusal should not have to stop threads. Under socket activation they
+  # are adopted here too, beside the shared socket, and checked against the
+  # plan.
+  var classPlans: seq[ClassSocketPlan] = @[]
+  try:
+    classPlans = planClassSockets(config.reservations, config.endpoint,
+      rendezvousPolicy().scope, activated = activated)
+    if activated:
+      adoptClassSockets(classPlans, config.socketActivation.classFds,
+        rendezvousPolicy())
+  except ClassSocketProblem as error:
+    echo "runquotad: " &
+      (if config.hostConfigSource.len > 0: config.hostConfigSource & ": "
+       else: "") & error.msg
+    flushFile(stdout)
+    if activated: listener.close()
+    when defined(posix):
+      releaseEndpointLock(lifetimeLock)
+    return 2
+  except EndpointTrustError as error:
+    echo error.msg
+    flushFile(stdout)
+    stopClassSockets()
+    if activated: listener.close()
+    when defined(posix):
+      releaseEndpointLock(lifetimeLock)
+    return endpointRefusedExitCode
   initLock(sharedDaemon.lock)
   initConnectionQueue()
   # THE STORE IS NOT OPENED HERE. See `captureOpenerMain`.
   sharedDaemon.daemon = initDaemon(config, deferCapture = true)
   captureCreateParent = config.observationDbPath.len > 0
+  var sharedBound = false
+  var startRefusal = endpointRefusedExitCode
   try:
     if not activated:
       listener = bindEndpoint(config.endpoint)
+      sharedBound = true
+      # AFTER THE SHARED ENDPOINT, as the design orders it: the class
+      # sockets sit in its directory, which binding it has verified.
+      try:
+        startClassSockets(classPlans, rendezvousPolicy())
+      except ClassSocketProblem as error:
+        startRefusal = 2
+        raise newException(EndpointTrustError, "runquotad: " & error.msg)
   except EndpointTrustError as error:
-    # Only reachable if the directory changed underneath the pre-check
-    # above. Still a refusal rather than a fallback, and the background
-    # threads `initDaemon` started are stopped rather than stranded.
+    # Reachable when the directory changed underneath the pre-check above,
+    # and when the endpoint PATH cannot be taken: another daemon is serving
+    # it, something that is not a stale socket of ours is there
+    # (`runquota_ipc.clearStaleSharedEndpoint`), or the host endpoint's
+    # start lock cannot be opened or taken. Still a refusal rather
+    # than a fallback, and the background threads `initDaemon` started are
+    # stopped rather than stranded.
     echo error.msg
     flushFile(stdout)
+    if sharedBound:
+      listener.close()
+    stopClassSockets()
     stopEstimateStore(sharedDaemon.daemon.estimateStore)
     stopAmbientSampler()
     stopRetentionSweeper()
@@ -4757,7 +9949,7 @@ proc serve*(config: DaemonConfig): int =
     deinitConnectionQueue()
     when defined(posix):
       releaseEndpointLock(lifetimeLock)
-    return endpointRefusedExitCode
+    return startRefusal
   sharedDaemon.daemon.state = dsServing
   # AFTER the rendezvous directory exists and has been verified, because the
   # published table lives in it and is discovered the same way the socket is.
@@ -4766,6 +9958,9 @@ proc serve*(config: DaemonConfig): int =
   # into it, and before any connection is accepted, because a key marked
   # dirty with nobody draining it would never reach the table.
   startAggregatePublisher()
+  # The capacity text file, when one is named. It reads the daemon under
+  # its lock and nothing else, so it can start once the daemon is serving.
+  startMetricsWriter(config)
   # THE DEGRADATION IS SAID OUT LOUD, and it is appended to the listening
   # line rather than printed on one of its own: the startup output is a
   # FIXED number of lines that readers consume by count, and a fourth line
@@ -4782,7 +9977,8 @@ proc serve*(config: DaemonConfig): int =
   echo "runquotad listening " & config.endpoint.path &
     rendezvousDegradationReport() &
     (if activated: " (socket activation: descriptor " &
-       $config.socketActivation.fd & ")" else: "") & "; " &
+       $config.socketActivation.fd & ")" else: "") &
+    classSocketReport() & "; " &
     statsPublisherReport(sharedDaemon.daemon.statsPublisher)
   # The report is the "clear report" half of OS-4: a store that will not
   # open says so on stdout and the daemon carries on serving leases.
@@ -4824,12 +10020,30 @@ proc serve*(config: DaemonConfig): int =
   # caught on the watch's first tick, since the pid was recorded at start
   # (`takeExitWithParentRequest`). See `runquota_daemon/parent_watch`.
   startParentWatch(config.exitWithParentPid)
-  # Nim's thread wrapper borrows the Thread object's address through its exit
-  # cleanup. Allocate every slot before starting workers so sequence growth
-  # cannot move a live worker's storage.
-  var threads = newSeq[Thread[void]](connectionWorkerCount())
-  for i in 0 ..< threads.len:
-    createThread(threads[i], connectionWorker)
+  # The workers the daemon starts with; more start as connections need them
+  # (`enqueueConnection`). With none at all every connection would be refused,
+  # so a daemon that cannot start even one does not serve.
+  if startConnectionWorkers(connectionWorkerCount()) == 0:
+    raise newException(ResourceExhaustedError,
+      "runquotad cannot start any connection worker")
+  # THE HOST LINK, both ends, once workers exist (each end takes the daemon
+  # lock). Neither can stop the daemon: a listener that cannot bind leaves
+  # every VM charged its full shape, a guest whose link fails keeps
+  # admitting against its own budget, and both are reported by `status`.
+  if config.vmLinkVsockPort > 0'u32:
+    let problem = startVmLinkListener(config.vmLinkVsockPort)
+    acquire(sharedDaemon.lock)
+    sharedDaemon.daemon.vmLinkListening = problem.len == 0
+    sharedDaemon.daemon.vmLinkError = problem
+    release(sharedDaemon.lock)
+  if config.linkHostPort > 0'u32:
+    let problem = startHostLink(config.linkHostCid, config.linkHostPort,
+      config.linkName, config.version, config.cpuSlots.value,
+      config.memoryBytes.value, config.linkSampleMillis, 0'u32)
+    if problem.len > 0:
+      acquire(sharedDaemon.lock)
+      sharedDaemon.daemon.vmLinkError = problem
+      release(sharedDaemon.lock)
   # SERVICE_RUNNING IS REPORTED HERE AND NOWHERE EARLIER. The endpoint is
   # bound, the rendezvous directory has been verified, and a worker pool
   # exists to serve what the loop below accepts -- so this is the first
@@ -4855,7 +10069,10 @@ proc serve*(config: DaemonConfig): int =
   captureOpenerRunning = true
   # `--idle-exit-after`: after the accept loop's wake is armed, because the
   # decision is delivered through it, and immediately before the `try` whose
-  # `finally` joins it, so no path out of `serve` leaves it running.
+  # `finally` joins it, so no path out of `serve` leaves it running. The
+  # watcher polls the listener for a queued client before it decides, so it
+  # is handed the descriptor the accept loop waits on.
+  idleWatchListenerFd = listener.acceptWaitHandle
   startIdleWatch(config.idleExitAfterSeconds)
   try:
     # A FAILED ACCEPT IS USUALLY THE HOST TALKING, NOT THE LISTENER DYING.
@@ -4877,6 +10094,8 @@ proc serve*(config: DaemonConfig): int =
     # descriptor does not change; re-deriving it per iteration would only
     # add a variant-field read to the hot path.
     let acceptHandle = listener.acceptWaitHandle
+    var classListeners = liveClassListeners()
+    let classChangeFd = classSocketChangeFd()
     while true:
       # THE WAIT THAT MAKES THE FLAG OBSERVABLE. `accept` cannot be woken by
       # anything that does not arrive over the endpoint, so the loop waits
@@ -4886,7 +10105,12 @@ proc serve*(config: DaemonConfig): int =
       # dialled wake cannot be delivered then, and before this gate existed
       # the daemon stayed parked in `accept` until SIGKILL. See the section
       # headed "SIGTERM, and the orderly shutdown it now reaches".
-      waitForAcceptOrShutdown(acceptHandle)
+      #
+      # THE CLASS SOCKETS ARE WAITED ON IN THE SAME CALL, so the loop stays
+      # one thread that parks once: a connection on any of them, the stop,
+      # or a reload that changed them wakes it.
+      let readiness = waitForAnyConnection(acceptHandle, classListeners,
+        classChangeFd)
       # SIGTERM LEAVES BY THE SAME DOOR AS A DEAD LISTENER: it breaks the
       # loop, and everything below `finally` then happens exactly as it does
       # for every other way of ending. The flag is checked three times
@@ -4894,11 +10118,72 @@ proc serve*(config: DaemonConfig): int =
       # wait above and the `accept` below.
       if shutdownWasRequested():
         break
+      var stopNow = false
+      for failed in readiness.failedClass:
+        let line = markClassListenerDead(failed.fd, "its descriptor " &
+          "reported an error")
+        if line.len > 0:
+          noteConnectionFailure(line)
+      for ready in readiness.readyClass:
+        # ADMITTED BEFORE IT IS ACCEPTED, as on the shared listener below:
+        # see the comment there.
+        if shutdownWasRequested() or not admitConnection():
+          stopNow = true
+          break
+        var accepted: AcceptedConnection
+        try:
+          accepted = acceptOnClassSocket(ready.fd)
+        except CatchableError as error:
+          # A failed accept on a class socket is the peer's or the host's
+          # problem, as on the shared one; it does not end the loop. The
+          # admission it took is given back.
+          connectionEnded()
+          noteConnectionFailure("runquota accept failed on the socket of " &
+            "class " & ready.className & ": " & error.msg)
+          continue
+        if shutdownWasRequested():
+          accepted.close()
+          connectionEnded()
+          stopNow = true
+          break
+        handToWorker(accepted, ready.className)
+      if stopNow:
+        break
+      # THE SET IS RE-READ AFTER EVERY WAKE: a reload may have added a
+      # socket or retired one (closed here, by this thread, which is the
+      # only one that waits on it).
+      classListeners = liveClassListeners()
+      if not readiness.shared:
+        continue
+      # ADMITTED BEFORE IT IS ACCEPTED. The idle watcher decides only when no
+      # connection is counted AND none is queued on a listener; a connection
+      # this loop had taken off the backlog but not yet counted was neither,
+      # and the watcher could decide in that instant and have it closed
+      # unserved (seen once in twenty trials of
+      # `tests/integration/t_idle_exit_queued_connection`). Counting it
+      # first means a waiting client is always one or the other: queued
+      # until this admission, counted from it. A retirement decided before
+      # it leaves the connection queued, and closing the listener closes it,
+      # exactly as accepting and closing it did. An accept that fails gives
+      # the admission back (`connectionEnded`), which restarts the idle
+      # period and, under a requested retirement, may decide it.
+      #
+      # ONLY WHERE THE WAIT ABOVE SAW A QUEUED CONNECTION. A named pipe
+      # offers no descriptor to wait on (`acceptHandle < 0`) and its accept
+      # PARKS until a client arrives; admitting first there would count the
+      # parked accept as an open connection, and no idle exit or retirement
+      # could ever be decided. That endpoint keeps the old order: accept,
+      # then admit.
+      let admittedFirst = acceptHandle >= 0
+      if admittedFirst and not admitConnection():
+        break
       var accepted: AcceptedConnection
       try:
         accepted = listener.acceptNativeConnection()
         consecutiveFailures = 0
       except CatchableError as error:
+        if admittedFirst:
+          connectionEnded()
         if shutdownWasRequested():
           # NOT A FAILURE AND NOT COUNTED AS ONE. An accept that failed
           # while this daemon was already stopping says nothing about the
@@ -4919,14 +10204,17 @@ proc serve*(config: DaemonConfig): int =
         # peer needs, and a peer that connected during a shutdown has to
         # retry against the next daemon whatever this one does.
         accepted.close()
+        if admittedFirst:
+          connectionEnded()
         break
-      if not admitConnection():
-        # RETIREMENT WAS DECIDED between the wait and here. The connection is
-        # closed unserved, exactly like one that arrives during a SIGTERM:
-        # its peer retries against the daemon that follows this one.
+      if not admittedFirst and not admitConnection():
+        # RETIREMENT WAS DECIDED between the wait and here (named pipes
+        # only, see above). The connection is closed unserved, exactly like
+        # one that arrives during a SIGTERM: its peer retries against the
+        # daemon that follows this one.
         accepted.close()
         break
-      enqueueConnection(accepted)
+      handToWorker(accepted)
   finally:
     # A RETIRING DAEMON FREES ITS ENDPOINT FIRST. It decided to go because
     # no client was connected, and the next client is the reason it is
@@ -4939,6 +10227,7 @@ proc serve*(config: DaemonConfig): int =
     var listenerClosed = false
     if retirementWasDecided():
       listener.close()
+      stopClassSockets()
       listenerClosed = true
     # THE SCM'S STOP GRACE IS RE-ARMED BEFORE THE LONG PART BEGINS. What
     # follows joins a worker pool, stops four background threads and lets a
@@ -4964,15 +10253,18 @@ proc serve*(config: DaemonConfig): int =
     # polite.
     uninstallShutdownHandler()
     stopConnectionQueue()
-    for i in 0 ..< threads.len:
-      joinThread(threads[i])
+    joinConnectionWorkers()
+    # Both link threads take the daemon lock, so they go before it is taken
+    # below and long before it is deinitialised.
+    stopVmLinkListener()
+    stopHostLink()
     # THE OPENER MUST HAVE FINISHED before the writer, sampler and sweeper
     # are stopped below, because it is what starts them: stopping them first
     # would let it start them again behind the shutdown. It also takes the
     # daemon lock, so this wait comes before that lock is taken here. A
     # shutdown that arrives during the store's check therefore waits for the
-    # check -- the one `sqlite3` child it is waiting on is not ours to kill
-    # mid-read. It is JOINED at the very end; see `captureOpenerLock`.
+    # check -- a read in progress on that thread is not ours to interrupt
+    # mid-way. It is JOINED at the very end; see `captureOpenerLock`.
     if captureOpenerRunning:
       acquire(captureOpenerLock)
       try:
@@ -4985,6 +10277,10 @@ proc serve*(config: DaemonConfig): int =
     # inside would deadlock, and its final drain needs the observation
     # writer still alive to flush.
     stopAggregatePublisher()
+    # Also before the daemon lock: the text file writer takes it. The file
+    # is left in place, like the published table: node-exporter's
+    # `node_textfile_mtime_seconds` tells a reader how old it is.
+    stopMetricsWriter()
     acquire(sharedDaemon.lock)
     try:
       sharedDaemon.daemon.state = dsStopping
@@ -4996,6 +10292,11 @@ proc serve*(config: DaemonConfig): int =
       # waiting on any more.
       stopRetentionSweeper()
       stopObservationWriter()
+      # EVERY WRITER HAS STOPPED, so the pooled SQLite connections are idle
+      # and nothing will take one again. Closing them is what checkpoints
+      # each store's write-ahead log into its database file on the way out,
+      # as the exit of each `sqlite3` run used to.
+      closePooledConnections()
       # The FILE is deliberately left behind. A table whose publisher has
       # exited is STALE, not invalid, and a stale entry is a slightly worse
       # estimate rather than an incorrect admission — the anchor in its
@@ -5021,6 +10322,7 @@ proc serve*(config: DaemonConfig): int =
       stopImageDigest()
       if not listenerClosed:
         listener.close()
+        stopClassSockets()
       deinitLock(sharedDaemon.lock)
       deinitConnectionQueue()
       # THE LIFETIME LOCK GOES LAST: until here this process still holds the

@@ -11,7 +11,10 @@
 ## test that did would change the budget of every workspace on the machine.
 ##
 ## NO MOCKS. The shipped `runquota` and `runquotad` binaries, a real endpoint,
-## real files; the leases are taken with the real client library.
+## real files; the leases are taken with the real client library. The one
+## stand-in is the daemon's CPU pressure input, pinned to a zero-pressure file
+## through its supported `--cpu-pressure-file` override so the result does not
+## depend on the shared host's load.
 
 import private_broker_owner
 import std/[os, osproc, streams, strutils, unittest]
@@ -22,6 +25,7 @@ import runquota_core
 from runquota_protocol import NamedPoolCapWire
 import daemon_binary
 import daemon_endpoint
+import pinned_cpu_pressure
 from runquota_core/child_process import runCapturedProcess
 import scratch_root
 
@@ -55,15 +59,27 @@ proc startDaemon(socketPath, hostConfig, stateDir: string;
     # Admission here must depend on the ledger alone, not on how busy this
     # machine happens to be.
     "--memory-pressure-source", "unavailable"]
+  args.add(pinnedCpuPressureArgs(stateDir))
   for arg in extraArgs:
     args.add(arg)
   let process = startProcess(daemonPath(), args = args,
     options = {poStdErrToStdOut})
-  for _ in 0 ..< 400:
-    if endpointIsBound(socketPath): break
-    sleep(25)
-  doAssert endpointIsBound(socketPath), "runquotad did not bind " & socketPath
-  discard readRequiredStartupLines(process, 3, "t_runquota_config_reload")
+  # Not yet owned by any `defer` of the caller: a failed startup stops the
+  # daemon here, a Defect from `doAssert` included (reprobuild-pm
+  # `issues/2026-11-20-posix-daemon-fixtures-leak-a-running-daemon-when-the-bind-wait-times-out.md`).
+  var started = false
+  try:
+    for _ in 0 ..< 400:
+      if endpointIsBound(socketPath): break
+      sleep(25)
+    doAssert endpointIsBound(socketPath), "runquotad did not bind " & socketPath
+    discard readRequiredStartupLines(process, 3, "t_runquota_config_reload")
+    started = true
+  finally:
+    if not started:
+      process.kill()
+      discard process.waitForExit(5000)
+      process.close()
   DaemonHandle(process: process)
 
 proc stop(handle: var DaemonHandle) =
@@ -339,6 +355,58 @@ suite "runquota config and a running daemon":
       "--file", root / "other.toml")
     check answer.code == 0
     check "not in force" in answer.output
+
+  test "reservations are judged against the machine --machine pins":
+    # `runquotad --machine local=...` pins the local machine, whose figures
+    # are then the budget in force; the file's `[machine]` sizes nothing.
+    # So reservations that fit the file and not the flag do not start the
+    # daemon, ones that fit the flag and not the file do, and a `--machine`
+    # naming another machine leaves the file's budget in force (reprobuild-pm
+    # issue
+    # 2026-11-21-runquota-nix-modules-skip-the-reservation-check-on-a-machine-flag-the-daemon-ignores-for-it,
+    # whose configuration is the last case: the Nix modules refuse it at
+    # evaluation because this daemon refuses it at start).
+    let privateOwner = bindPrivateBrokerOwnerToCaller()
+    defer: restorePrivateBrokerOwner(privateOwner)
+    let root = scratchRoot("machine-flag")
+    defer: removeScratchRoot(root)
+    var endpointPolicy5: PrivateBrokerCallerPolicyBinding
+    defer: restorePrivateBrokerPolicy(endpointPolicy5)
+    let socket = rendezvousDir(root, endpointPolicy5) / "d.sock"
+    let state = hostStateDir(root)
+    let file = root / "runquotad.toml"
+    putEnv("RUNQUOTA_SOCKET", socket)
+
+    proc refusedAtStart(machine: string): string =
+      ## The output of a `runquotad --machine MACHINE` that must not start.
+      let process = startProcess(daemonPath(), args = @["--socket", socket,
+        "--host-config", file, "--host-identity-file", state / "host-id",
+        "--ambient-sample-interval-millis", "0", "--no-write-stats",
+        "--memory-pressure-source", "unavailable"] &
+        pinnedCpuPressureArgs(state) & @["--machine", machine],
+        options = {poStdErrToStdOut})
+      defer: process.close()
+      # A daemon that started does not exit by itself: the wait ends it
+      # (SIGKILL), and the exit code then is not 2.
+      let code = process.waitForExit(30_000)
+      result = process.outputStream.readAll()
+      checkpoint "runquotad --machine " & machine & " -> " & $code & "\n" &
+        result
+      check code == 2
+
+    writeFile(file, "schema = \"runquota.host-config.v1\"\n" &
+      "[machine]\ncpu_milli = 4000\n[reservation.ci]\ncpu-milli = 3000\n")
+    check "the class reservations hold 3000m CPU" in
+      refusedAtStart("local=1000," & $(4'u64 * GiB))
+
+    writeFile(file, "schema = \"runquota.host-config.v1\"\n" &
+      "[machine]\ncpu_milli = 4000\n[reservation.ci]\ncpu-milli = 6000\n")
+    block:
+      var daemon = startDaemon(socket, file, state,
+        ["--machine", "local=8000," & $(4'u64 * GiB)])
+      defer: daemon.stop()
+    check "the class reservations hold 6000m CPU" in
+      refusedAtStart("x=1000,1024")
 
   test "the verb never creates the host directory":
     let root = scratchRoot("unprovisioned")

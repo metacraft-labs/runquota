@@ -48,6 +48,22 @@ suite "host config":
     check host.pools["fetch"] == 2'u32
     check host.sourcePath == "host.toml"
 
+  test "a write-bandwidth figure is read, reported in config, and optional":
+    # `[machine] write_bytes_per_sec`: reported beside measured write rates,
+    # never admitted against, so it only has to read back and recompute.
+    let host = parseHostConfig("schema = \"runquota.host-config.v1\"\n" &
+      "[machine]\nwrite_bytes_per_sec = 500_000_000\n", "host.toml")
+    check host.writeBytesPerSec == some(500_000_000'u64)
+    var config = defaultDaemonConfig()
+    config.resolveBudget(host)
+    check config.writeBytesPerSec == 500_000_000'i64
+    config.resolveBudget(parseHostConfig(
+      "schema = \"runquota.host-config.v1\"\n", "host.toml"))
+    check config.writeBytesPerSec == 0'i64
+    check refusal("[machine]\nwrite_bytes_per_sec = 0\n").contains("positive")
+    let key = parseHostConfigKey("machine.write_bytes_per_sec")
+    check parseHostConfigValue(key, "500MB") == 500_000_000'u64
+
   test "every key is optional":
     let host = parseHostConfig("schema = \"runquota.host-config.v1\"\n",
       "host.toml")
@@ -73,6 +89,26 @@ suite "host config":
       "out of range")
     check refusal("[pools]\ncompile = [1, 2]\n").contains("integer")
     check refusal("[pools]\ncompile = 0\n").contains("positive")
+
+  test "a [pools] key outside the bare-key rule is refused, as config set refuses it":
+    # RunQuota-Host-Configuration.md, *Pools a build declares*, *Limitation*:
+    # the file's keys are bare TOML keys (`A-Z a-z 0-9 _ -`), so a pool whose
+    # name has a `.` or `/` cannot be sized in the file. The reader used to
+    # take whatever preceded the `=` as the pool name, so a hand edit sized
+    # pools that `runquota config set` refuses to write.
+    for key in ["a.b", "my pool", "host/linker", "nim_pty.pty-serial",
+        "\"compile\"", "'compile'", "pöol"]:
+      let msg = refusal("[pools]\n" & key & " = 3\n")
+      checkpoint key & " -> " & msg
+      check msg.contains("host.toml:2:")
+      check msg.contains("letters, digits, `_` or `-`")
+      expect HostConfigError:
+        discard parseHostConfigKey("pools." & key)
+    # The rule is the same one on both sides: what the reader accepts, the
+    # CLI accepts, and the edge characters of the rule are inside it.
+    let host = parseHostConfig("[pools]\nA-z_09 = 3\n", "host.toml")
+    check host.pools["A-z_09"] == 3'u32
+    check parseHostConfigKey("pools.A-z_09").name == "A-z_09"
 
   test "a missing file is the empty configuration, and is not created":
     let dir = getTempDir() / "runquota-t-host-config-missing"
@@ -129,7 +165,7 @@ suite "host config: the built-in memory budget":
     check FallbackMemoryBudgetBytes == 17_179_869_184'u64
 
   test "is what defaultDaemonConfig uses on this host":
-    let physical = hostPhysicalMemoryBytes()
+    let physical = hostPhysicalMemoryBytes(memoryProcRootFromEnvironment())
     # Every platform RunQuota runs on reads it; a 0 here is a broken backend.
     check physical > 0'u64
     let config = defaultDaemonConfig(defaultEndpoint())
@@ -229,3 +265,87 @@ suite "host config: editing":
     for _ in walkDir(dir):
       inc entries
     check entries == 1
+
+suite "host config: the memory cap's default":
+  # The operator's 2026-11-29 decision: the per-task memory cap is on (kill)
+  # by default on Linux and macOS, and stays off on Windows until its own
+  # overhead gate is settled. A launcher reads the mode from the host file,
+  # so these pin what it reads when the file is silent, and that the file
+  # can still turn the cap off.
+  test "kill on Linux and macOS, off on Windows and on any other OS":
+    check defaultMemoryCapMode("linux") == mcmKill
+    check defaultMemoryCapMode("macos") == mcmKill
+    check defaultMemoryCapMode("windows") == mcmOff
+    check defaultMemoryCapMode("freebsd") == mcmOff
+
+  test "a missing host file gives this OS's default":
+    let dir = getTempDir() / ("runquota-t-host-config-cap-missing-" & $getCurrentProcessId())
+    removeDir(dir)
+    var problem = "stale"
+    check enforcementMemoryCapMode(problem, dir / "runquotad.toml") ==
+      defaultMemoryCapMode()
+    check problem == ""
+    when defined(linux) or defined(macosx):
+      check enforcementMemoryCapMode(problem, dir / "runquotad.toml") ==
+        mcmKill
+
+  test "a file without the key gives the default; the key overrides it":
+    let dir = getTempDir() / ("runquota-t-host-config-cap-key-" & $getCurrentProcessId())
+    removeDir(dir)
+    createDir(dir)
+    defer: removeDir(dir)
+    let path = dir / "runquotad.toml"
+    writeFile(path, "[enforcement]\nmemoryCapFactor = 2\n")
+    var problem = "stale"
+    check enforcementMemoryCapMode(problem, path) ==
+      defaultMemoryCapMode()
+    check problem == ""
+    for (value, mode) in [("off", mcmOff), ("advisory", mcmAdvisory),
+                          ("kill", mcmKill)]:
+      writeFile(path, "[enforcement]\nmemoryCap = \"" & value & "\"\n")
+      check enforcementMemoryCapMode(problem, path) == mode
+      check problem == ""
+
+  test "a file that does not parse gives the default, with the reason":
+    let dir = getTempDir() / ("runquota-t-host-config-cap-bad-" & $getCurrentProcessId())
+    removeDir(dir)
+    createDir(dir)
+    defer: removeDir(dir)
+    let path = dir / "runquotad.toml"
+    writeFile(path, "[enforcement]\nmemoryCap = \"sometimes\"\n")
+    var problem = ""
+    check enforcementMemoryCapMode(problem, path) ==
+      defaultMemoryCapMode()
+    check "memoryCap" in problem
+
+suite "host config: placement's default":
+  test "on by default on Linux, off elsewhere; the file's setting wins":
+    # Placement passed its overhead gate on 2026-11-29 once its trees were
+    # spawned with clone3, so a host file that does not set
+    # `[enforcement] cgroups` gets it on Linux. The setting tells a silent
+    # file from one that names the value, because only a default that
+    # cannot be had resolves to off. Mutation: the old default (off).
+    check DefaultCgroupsOn == defined(linux)
+    let dir = getTempDir() / ("rq-cgroups-default-" & $getCurrentProcessId())
+    createDir(dir)
+    defer: removeDir(dir)
+    var problem = ""
+    let absent = dir / "absent.toml"
+    check enforcementCgroupsSetting(problem, absent).isNone
+    check problem == ""
+    check enforcementCgroupsOn(problem, absent) == DefaultCgroupsOn
+    let silent = dir / "silent.toml"
+    writeFile(silent, "[enforcement]\nmemoryCap = \"kill\"\n")
+    check enforcementCgroupsSetting(problem, silent).isNone
+    check enforcementCgroupsOn(problem, silent) == DefaultCgroupsOn
+    for (text, value) in [("on", true), ("off", false)]:
+      let path = dir / (text & ".toml")
+      writeFile(path, "[enforcement]\ncgroups = \"" & text & "\"\n")
+      check enforcementCgroupsSetting(problem, path) == some(value)
+      check enforcementCgroupsOn(problem, path) == value
+    # An unreadable file: the default, and why.
+    let broken = dir / "broken.toml"
+    writeFile(broken, "[enforcement]\ncgroups = \"sometimes\"\n")
+    check enforcementCgroupsSetting(problem, broken).isNone
+    check problem.len > 0
+    check enforcementCgroupsOn(problem, broken) == DefaultCgroupsOn

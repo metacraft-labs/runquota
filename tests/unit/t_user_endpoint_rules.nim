@@ -29,6 +29,8 @@
 ## No mocks: real directories, real modes, real `flock(2)`. Nothing here
 ## creates or touches the real per-user endpoint directory.
 
+import ../support/reasoned_skip
+
 when defined(posix):
   import std/[os, posix, strutils, tempfiles, unittest]
 
@@ -172,7 +174,7 @@ when defined(posix):
 
     test "a directory owned by another uid is refused with both remedies":
       if euid == 0:
-        skip()
+        skipBecause("running as root, and `/`, the foreign directory this case names, is root's own")
       else:
         # `/` is owned by root on every POSIX host: a foreign directory this
         # test can name without creating one. Its mode must be left alone,
@@ -253,4 +255,6 @@ when defined(posix):
       releaseEndpointLock(held)
       check modeOf(startLockPath(socket)) == 0o600
 else:
-  echo "t_user_endpoint_rules: POSIX only (the per-user daemon is the POSIX row)"
+  platformUnavailable(
+    "t_user_endpoint_rules", "POSIX",
+    "the per-user daemon is the POSIX row")

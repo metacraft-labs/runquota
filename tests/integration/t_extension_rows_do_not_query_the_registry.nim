@@ -43,7 +43,10 @@
 ##
 ## NO MOCKS. The real ``runquotad`` binary from ``build/bin``, a real
 ## Unix-domain socket, the shipped client library, the daemon's own
-## inspection subject, and the SQLite file the daemon really wrote.
+## inspection subject, and the SQLite file the daemon really wrote. The
+## daemon's CPU pressure input is pinned to a zero-pressure file through its
+## supported ``--cpu-pressure-file`` override, so the result does not depend
+## on the shared host's load.
 
 import private_broker_owner
 import std/[json, os, osproc, streams, strutils, times, unittest]
@@ -54,6 +57,7 @@ import runquota_core
 import runquota_observation_store
 import runquota_protocol
 import daemon_binary
+import pinned_cpu_pressure
 import scratch_root
 import daemon_endpoint
 
@@ -109,11 +113,15 @@ type DaemonHandle = object
 
 proc startDaemon(socketPath, stateDir: string): DaemonHandle =
   let process = startProcess(daemonPath(),
-    args = ["--socket", socketPath,
-            "--host-identity-file", stateDir / "host-id",
-            # The ambient sampler is off so that nothing but this test's own
-            # traffic can touch the store while the counters are being read.
-            "--ambient-sample-interval-millis", "0"],
+    args = @["--socket", socketPath,
+             "--host-identity-file", stateDir / "host-id",
+             # Capture is off by default (it costs more than the
+             # measurement budget allows); this test reads what it records.
+             "--measurement", "capture=on",
+             # The ambient sampler is off so that nothing but this test's own
+             # traffic can touch the store while the counters are being read.
+             "--ambient-sample-interval-millis", "0"] &
+           pinnedCpuPressureArgs(stateDir),
     options = {poStdErrToStdOut})
   for _ in 0 ..< 400:
     if endpointIsBound(socketPath): break
@@ -253,6 +261,7 @@ suite "extension_rows_do_not_query_the_registry":
     finally:
       daemon.stop()
       delEnv("RUNQUOTA_SOCKET")
+      closePooledConnections()
 
   test "an undeclared extension still costs a read and is still refused":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
@@ -295,6 +304,7 @@ suite "extension_rows_do_not_query_the_registry":
     finally:
       daemon.stop()
       delEnv("RUNQUOTA_SOCKET")
+      closePooledConnections()
 
   test "a row claiming a version the registry does not carry is still refused":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
@@ -341,3 +351,66 @@ suite "extension_rows_do_not_query_the_registry":
     finally:
       daemon.stop()
       delEnv("RUNQUOTA_SOCKET")
+      closePooledConnections()
+
+  test "after a restart an up-to-date declaration still furnishes the rows":
+    let privateOwner = bindPrivateBrokerOwnerToCaller()
+    defer: restorePrivateBrokerOwner(privateOwner)
+    # CLAUSE 5. The declaration's read runs on the connection's worker,
+    # outside the daemon-wide lock, against a handle of its own (reprobuild-pm
+    # `issues/2026-11-18-runquota-declare-extension-writes-the-store-under-the-daemon-lock.md`).
+    # What it learned must still reach the daemon's memory for EVERY outcome.
+    # A daemon restarted over an existing store answers the declaration
+    # `up-to-date` without writing anything; if only a create or migrate
+    # handed its entry over, the first row after the restart would read the
+    # registry again, under the daemon-wide lock, and a migration published
+    # out of order could leave the memory on an older version for good.
+    let root = scratchRoot("again")
+    defer: removeScratchRoot(root)
+    var endpointPolicy3: PrivateBrokerCallerPolicyBinding
+    defer: restorePrivateBrokerPolicy(endpointPolicy3)
+    let socketPath = rendezvousDir(root, endpointPolicy3) / "d.sock"
+    let state = hostStateDir(root)
+    let dbPath = state / "observations.sqlite3"
+    require fileExists(daemonPath())
+
+    putEnv("RUNQUOTA_SOCKET", socketPath)
+    var first = startDaemon(socketPath, state)
+    try:
+      var client = connectDefault()
+      var session = client.registerSession("regreads-first", "0.1.0")
+      check session.declareExtension(ProbeExtension, "regreads-test", 1,
+        [probeDdl]) == ""
+      session.closeSession()
+      client.close()
+    finally:
+      first.stop()
+      closePooledConnections()
+
+    var daemon = startDaemon(socketPath, state)
+    try:
+      var client = connectDefault()
+      var session = client.registerSession("regreads-again", "0.1.0")
+      let beforeDeclare = rowCounters(client)
+      # UP TO DATE: the store already carries version 1.
+      check session.declareExtension(ProbeExtension, "regreads-test", 1,
+        [probeDdl]) == ""
+      let afterDeclare = rowCounters(client)
+      check afterDeclare.registryReads == beforeDeclare.registryReads + 1
+
+      let leaseId = completeOneExecution(session)
+      let before = rowCounters(client)
+      session.recordExtensionRow(leaseId, ProbeExtension, 1,
+        ["probe_label"], [wireText("after-restart")])
+      let after = rowCounters(client)
+      check after.accepted - before.accepted == 1
+      check after.refused == before.refused
+      check after.registryReads == before.registryReads
+      check waitForProbeRows(dbPath, 1) >= 1
+
+      session.closeSession()
+      client.close()
+    finally:
+      daemon.stop()
+      delEnv("RUNQUOTA_SOCKET")
+      closePooledConnections()
