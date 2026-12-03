@@ -36,18 +36,53 @@ let
   # checks it against its own reading of the host file.
   classSockets = if cfg.hostConfig == null then [ ] else hostConfigLib.classSockets cfg.hostConfig;
   classSocketUnit = class: "runquotad-class-${class.name}";
+  # The owner and group a class socket gets: the class's keys, else the
+  # daemon's account, which is what the daemon expects when it checks it.
+  classSocketUser = class: if class.owner == null then cfg.user else class.owner;
+  classSocketGroup = class: if class.group == null then cfg.group else class.group;
+  # WHAT A CHANGED CLASS SOCKET NEEDS: A RESTART, NOT A RELOAD. Under socket
+  # activation every class socket is systemd's, and the daemon refuses a
+  # reload that changes one (it cannot re-apply what systemd owns), and
+  # refuses to start with a socket that differs from the host file. Yet
+  # switch-to-configuration never restarts a changed `.socket` unit
+  # (`handle_modified_unit` in switch-to-configuration-ng), and it compares
+  # only units that are ACTIVE. Two things therefore carry the change:
+  #
+  #   * the service's restart triggers. While it runs, a change restarts it
+  #     rather than reloading it (a reload would be refused), and with it
+  #     every socket unit it lists in `Sockets=`, started again from the new
+  #     configuration. A change to anything else in the host file differs
+  #     only in `reloadTriggers` and stays a reload.
+  #   * `runquotad-class-sockets.service`, a oneshot that stays active, so
+  #     the switch restarts it on the same triggers whether or not the
+  #     daemon runs (an idle socket-activated daemon is inactive). It
+  #     compares each class socket with its declaration and, for any that
+  #     differs, stops the daemon and restarts that socket unit.
+  #
+  # A class added or dropped changes `Sockets=` and adds or removes a unit,
+  # which the switch starts or stops itself.
+  classSocketRestartTriggers = map (
+    class:
+    builtins.toJSON {
+      inherit (class) name mode;
+      owner = classSocketUser class;
+      group = classSocketGroup class;
+    }
+  ) classSockets;
   # The named groups of the class sockets (a decimal gid names no group).
-  classSocketGroups = lib.unique (
-    map (class: class.group) (
-      builtins.filter (
-        class: class.group != null && builtins.match "[0-9]+" class.group == null
-      ) classSockets
-    )
-  );
+  classSocketGroups =
+    if cfg.hostConfig == null then [ ] else hostConfigLib.classSocketGroups cfg.hostConfig;
   activationSockets = [
     "runquotad.socket"
   ]
   ++ map (class: "${classSocketUnit class}.socket") classSockets;
+  # One line per class socket for the apply script: unit, path, owner, group
+  # and mode, as systemd is told to create it. The class-name rule and the
+  # account-name type keep every field free of spaces and shell syntax.
+  classSocketDeclarations = lib.concatMapStrings (
+    class:
+    "${classSocketUnit class}.socket ${endpointDir}/${class.fileName} ${classSocketUser class} ${classSocketGroup class} ${class.mode}\n"
+  ) classSockets;
 in
 {
   options.services.runquotad = {
@@ -116,6 +151,19 @@ in
         the first connection, holding that connection queued meanwhile; the
         service is then started ONLY through the socket. `false` (the
         default) keeps the always-running unit.
+
+        Each `hostConfig.reservations` entry gets a socket unit of its own,
+        and the sockets are systemd's, so the daemon cannot re-apply a
+        changed one at reload. A change to a class socket's `socketOwner`,
+        `socketGroup` or `socketMode` therefore stops the daemon at the next
+        switch, dropping every lease on the host, and the next connection
+        starts it again. While the daemon runs, the switch restarts it with
+        ALL of its socket units, `runquotad.socket` included; while it is
+        idle, `runquotad-class-sockets.service` restarts only the class
+        sockets that changed. Any other change to `hostConfig` is still a
+        reload. Rolling back to a generation older than this mechanism does
+        not apply a class socket change: restart `runquotad.service` and its
+        socket units by hand.
       '';
     };
 
@@ -161,8 +209,10 @@ in
         these options are the only way to set a key. A value the daemon's
         reader would refuse fails the evaluation instead, except a
         reservation judged against a budget this configuration does not
-        declare (the built-in default, or a budget flag in `extraArgs`):
-        the daemon refuses that file at reload.
+        declare (the built-in default, or a dimension a flag in
+        `extraArgs` pins: `--cpu-milli` the CPU, `--memory-bytes` the
+        memory, `--machine local=...` both): the daemon refuses that file
+        at reload.
 
         `null` (the default) writes no file and leaves the directory for
         `runquota config set` to write into, as root.
@@ -179,18 +229,36 @@ in
     ]
     # What the daemon's reader would refuse across keys, refused here.
     ++ lib.optionals (cfg.hostConfig != null) (
-      map
-        (problem: {
-          assertion = false;
-          message = "services.runquotad.${problem}";
-        })
-        (
-          hostConfigLib.problems {
-            budgetFromFlags = lib.any (
-              arg: lib.any (flag: arg == flag || lib.hasPrefix "${flag}=" arg) hostConfigLib.budgetFlags
-            ) cfg.extraArgs;
-          } cfg.hostConfig
-        )
+      map (problem: {
+        assertion = false;
+        message = "services.runquotad.${problem}";
+      }) (hostConfigLib.problems { inherit (cfg) extraArgs; } cfg.hostConfig)
+    )
+    # A decimal id with a leading zero, under socket activation: systemd
+    # refuses it as `SocketUser=` / `SocketGroup=`, and the apply script would
+    # compare "0610" with the "610" the socket reports and stop the daemon at
+    # every run. Write the id without the zero.
+    ++ lib.optionals cfg.socketActivation (
+      lib.concatMap (
+        class:
+        map
+          (key: {
+            assertion = false;
+            message = "services.runquotad.hostConfig.reservations.${class.name}.${key.option}: the decimal id \"${key.value}\" has a leading zero, which systemd refuses for a socket; write it without one.";
+          })
+          (
+            builtins.filter (key: key.value != null && builtins.match "0[0-9]+" key.value != null) [
+              {
+                option = "socketOwner";
+                value = class.owner;
+              }
+              {
+                option = "socketGroup";
+                value = class.group;
+              }
+            ]
+          )
+      ) classSockets
     );
 
     users.users.${cfg.user} = lib.mkIf (cfg.user == hostState.user) {
@@ -287,8 +355,8 @@ in
             socketConfig = {
               Service = "runquotad.service";
               FileDescriptorName = "class-${class.name}";
-              SocketUser = if class.owner == null then cfg.user else class.owner;
-              SocketGroup = if class.group == null then cfg.group else class.group;
+              SocketUser = classSocketUser class;
+              SocketGroup = classSocketGroup class;
               SocketMode = class.mode;
               DirectoryMode = hostState.endpointDirectoryMode;
             };
@@ -296,6 +364,53 @@ in
         }) classSockets
       )
     );
+
+    # See "WHAT A CHANGED CLASS SOCKET NEEDS" above. At boot every socket
+    # is new and matches, so this does nothing; after a switch it brings the
+    # sockets the switch left alone in line with the configuration.
+    systemd.services.runquotad-class-sockets = lib.mkIf (cfg.socketActivation && classSockets != [ ]) {
+      description = "Apply changed RunQuota class sockets";
+      wantedBy = [ "multi-user.target" ];
+      # After the sockets, so a socket the switch did restart is compared in
+      # its new state rather than restarted twice (the script also waits).
+      after = lib.tail activationSockets;
+      restartTriggers = classSocketRestartTriggers;
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+      };
+      script = ''
+        # Wait for every class socket to be up, owner and mode applied, before
+        # looking at it. `After=` is not enough: a switch starts the units it
+        # lists independently, and in a VM this ran while systemd was still
+        # giving a just-created socket its owner. Starting an active socket
+        # unit does nothing; one whose start is under way is waited for.
+        # A socket that fails to start or restart does not stop the others
+        # from being handled; the unit fails at the end instead.
+        failed=0
+        systemctl start ${lib.escapeShellArgs (lib.tail activationSockets)} || failed=1
+        changed=()
+        while read -r unit path owner group mode; do
+          # A decimal id is compared as a number, a name as a name.
+          case $owner in *[!0-9]*) ownerFormat=%U ;; *) ownerFormat=%u ;; esac
+          case $group in *[!0-9]*) groupFormat=%G ;; *) groupFormat=%g ;; esac
+          have=$(stat -c "$ownerFormat $groupFormat %a" -- "$path" 2>/dev/null || echo missing)
+          want="$owner $group ''${mode#0}"
+          if [ "$have" != "$want" ]; then
+            echo "$path is \"$have\", declared \"$want\": restarting runquotad and $unit"
+            changed+=("$unit")
+          fi
+        done <<'EOF'
+        ${classSocketDeclarations}EOF
+        if [ ''${#changed[@]} -gt 0 ]; then
+          systemctl stop runquotad.service || failed=1
+          # One call: systemd queues every restart, so one that fails does
+          # not keep the rest from happening.
+          systemctl restart "''${changed[@]}" || failed=1
+        fi
+        exit "$failed"
+      '';
+    };
 
     systemd.services.runquotad = {
       description = "RunQuota host-wide lease authority";
@@ -346,6 +461,7 @@ in
       # socket's bound path with; it refuses one bound anywhere else.
       environment.RUNQUOTA_SOCKET = endpointPath;
       reloadTriggers = lib.optional (cfg.hostConfig != null) (hostConfigLib.render cfg.hostConfig);
+      restartTriggers = lib.optionals cfg.socketActivation classSocketRestartTriggers;
     };
   };
 }

@@ -9,9 +9,15 @@ type
   MonotonicMillis* = distinct uint64
 
   IoClass* = enum
-    ioNormal
-    ioHeavy
-    ioExclusive
+    ## A request's I/O weight (reprobuild-pm Build-Engine-And-Scheduler.md,
+    ## § Resource Vectors). The string is the one spelling of the CLI's
+    ## `--io-class` and of inspection output. The wire carries the ordinal.
+    ioNormal = "normal"
+    ioHeavy = "io-heavy"
+      ## Charged one IO slot when declared; held by a closed I/O pressure
+      ## gate whether declared or learned.
+    ioExclusive = "exclusive-io"
+      ## Charged every IO slot when declared; held like io-heavy.
 
   CaptureCompleteness* = enum
     ## Per-run and per-row honesty about whether the observation window is
@@ -147,6 +153,17 @@ type
       ## use between two readings. Meaningful only when
       ## ``cumulativeCpuKnown``.
     cumulativeCpuKnown*: bool
+    ioBytes*: uint64
+      ## Storage bytes the tree has read and written so far, summed over the
+      ## live members, each counting itself and (Linux) the descendants it
+      ## reaped. Read only when the launcher takes the I/O series
+      ## (`io-series`); meaningful only when ``ioKnown``.
+    ioKnown*: bool
+    ioWaitMicros*: uint64
+      ## Time the tree's live members have waited on block I/O (Linux
+      ## `delayacct_blkio_ticks`); meaningful only when ``ioWaitKnown``,
+      ## which needs the kernel's task delay accounting on.
+    ioWaitKnown*: bool
     footprintBytes*: uint64
       ## The physical footprint of the processes alive in the tree now,
       ## summed: what the operating system charges each process for its
@@ -196,6 +213,15 @@ type
     ioClass*: IoClass
     processCount*: uint32
     namedPools*: seq[NamedPoolDemand]
+
+proc parseIoClassName*(text: string; io: var IoClass): bool =
+  ## `normal`, `io-heavy` or `exclusive-io`, exactly (the one spelling of
+  ## `--io-class` and of inspection output). False for anything else.
+  for candidate in IoClass:
+    if text == $candidate:
+      io = candidate
+      return true
+  false
 
 proc resourceVector*(cpu: MilliCpu; memory: Bytes): ResourceVector =
   ResourceVector(

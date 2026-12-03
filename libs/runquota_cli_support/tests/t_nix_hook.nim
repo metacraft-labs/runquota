@@ -56,12 +56,38 @@
 ## `setgroups`/`setgid`/`setuid` leave behind needs root and is not tested
 ## here (the injected ops only show that the target gid reaches setgroups).
 ##
+## Remote builders (the chain to `nix __build-remote`): the worker's
+## local-build rule, unreadable platform settings left unjudged,
+## `builder-rpc-v0`, the preamble kept verbatim only when `builders` names a
+## machine (as `expandBuilderLines` reads it), the preamble's buffer zeroing
+## every block it gives back (an injected release checks each one), the
+## signal-time wipe, and the child's descriptors closed when `close_range`
+## fails in the middle or at all (an injected `close_range`, in a forked
+## child). Mutations that fail a case: the middle failure ignored; the
+## fallback loop started above the highest kept descriptor; `builder-rpc-v0`
+## dropped; growth without zeroing; an over-long `extra-platforms` left at
+## its default; `builders` judged by emptiness alone. Review round 2: a SIGTERM
+## wipe during the preamble's read (fails when the capture buffer is not
+## registered); Nix's separators and trim in `builders` and set settings
+## (fails with Nim's `Whitespace`, mutant U1's untrimmed `@` path); an
+## over-long `builders` naming machines (mutant U7); a descriptor above
+## 65536 closed by the listing and by the hard-limit loop (fails with the
+## old 65536 ceiling). Review round 3: the holder's wait for its claim
+## (`waitForClaim`, with an injected reader and clock): a claim, a timeout,
+## and `extend`s for ever that still end at the 5 min ceiling (fails when
+## the ceiling is removed); the descriptor ceiling capped at the kernel's
+## (darwin: a hard limit lowered to 10^7, above `kern.maxfilesperproc`);
+## and, on darwin, a descriptor list too long to hold reported as not read
+## rather than truncated.
+##
 ## WITHOUT POSIX (Windows) the hook is not built: what is tested there is
 ## that the verb refuses, naming the platform, with a non-zero exit; the
 ## cases above are reported skipped.
 
+import ../../../tests/support/reasoned_skip
+
 when not defined(posix):
-  import std/[strutils, unittest]
+  import std/[monotimes, times, strutils, unittest]
 
   import runquota_cli_support/nix_hook
 
@@ -74,9 +100,9 @@ when not defined(posix):
 
   suite "the hook on POSIX":
     test "wire format, widths, locks, requester, privilege drop":
-      skip()
+      skipBecause("the build hook runs only on POSIX; here the verb refuses, which the \"platform\" suite asserts")
 else:
-  import std/[os, osproc, posix, streams, strtabs, strutils, tables, tempfiles,
+  import std/[monotimes, os, osproc, posix, streams, strtabs, strutils, tables, tempfiles,
     times, unittest]
 
   import runquota_cli_support/nix_hook
@@ -880,18 +906,60 @@ else:
         require cint(accepted) >= 0
         # The listening socket carries the same name but has no peer; it must
         # not count as a second connection.
-        let started = epochTime()
-        let found = findRequester(getCurrentProcessId())
-        let tookMillis = int((epochTime() - started) * 1000)
-        echo "requester lookup: ", tookMillis, " ms (", found.how, ")"
-        # Bounded: the process walk stops at `RequesterLookupMillis`; the
-        # socket queries before it are single kernel calls.
-        check tookMillis < 4 * RequesterLookupMillis
+        #
+        # WHO, NOT HOW FAST. `accept` returning is the event that the client
+        # is connected; from there the lookup has no deadline here (a negative
+        # budget), and every step of its process walk is slowed by an injected
+        # 1 ms. With the production budget this case failed on a host at load
+        # 150 ("no client process found within 200 ms") and, with the delay,
+        # fails on any host; the budget is the next case's subject, with a
+        # clock it controls.
+        let found = findRequester(getCurrentProcessId(), budgetMillis = -1,
+          beforeStep = proc () = discard posix.usleep(1_000))
+        echo "requester lookup: ", found.how
         check found.pid == client.processID
         check found.group == "the-client-group"
         check found.priority == "low"
         check found.uid == int(getuid())
         check found.gid == int(getgid())
+        client.terminate()
+        discard client.waitForExit()
+        client.close()
+        discard posix.close(cint(accepted))
+        discard posix.close(cint(listener))
+
+      test "the lookup's budget is honoured, by its own clock":
+        # The same connection as above, and a clock that is already past the
+        # deadline at the first process the walk examines: the lookup stops
+        # there and says why, whatever the host's speed.
+        putEnv("RUNQUOTA_SESSION", "the-worker-own-group")
+        let dir = getTempDir() / "rqnixbudget" & $getCurrentProcessId()
+        createDir(dir)
+        defer: removeDir(dir)
+        let path = dir / "d.sock"
+        var address: Sockaddr_un
+        address.sun_family = TSa_Family(AF_UNIX)
+        for i, c in path: address.sun_path[i] = c
+        let listener = socket(AF_UNIX, SOCK_STREAM, 0)
+        require bindSocket(listener, cast[ptr SockAddr](addr address),
+          SockLen(sizeof(address))) == 0
+        require listen(listener, 1) == 0
+        var env = newStringTable(modeCaseSensitive)
+        for key, value in envPairs(): env[key] = value
+        env[ClientRole] = path
+        var client = startProcess(getAppFilename(), env = env)
+        let accepted = accept(listener, nil, nil)
+        require cint(accepted) >= 0
+        let start = getMonoTime()
+        var calls = 0
+        let found = findRequester(getCurrentProcessId(),
+          clock = proc (): MonoTime =
+            inc calls
+            if calls == 1: start
+            else: start + initDuration(milliseconds = RequesterLookupMillis + 1))
+        check found.pid == 0
+        check found.how == "no client process found within " &
+          $RequesterLookupMillis & " ms"
         client.terminate()
         discard client.waitForExit()
         client.close()
@@ -1238,3 +1306,755 @@ else:
         discard readRegularFile(dir / "f.drv", 1024)
       expect IOError:
         discard readRegularFile(dir / "missing.drv", 1024)
+
+  # -------------------------------------------------------------------------
+  # Remote builders: which derivations go to `nix __build-remote`
+  # -------------------------------------------------------------------------
+
+  proc setting(name, value: string): string =
+    wireU64(1) & wireString(name) & wireString(value)
+
+  proc settingsOf(entries: openArray[(string, string)]): HookSettings =
+    var wire = ""
+    for (name, value) in entries: wire.add(setting(name, value))
+    wire.add(wireU64(0))
+    readHookSettings(newStringStream(wire))
+
+  proc noBuilder(): string =
+    ## The builder must not be needed: the platform already decides.
+    raise newException(AssertionDefect, "the builder was read")
+
+  suite "remote builders: the worker's rule":
+    test "the platform: system, extra-platforms and builtin builders":
+      let s = settingsOf([("system", "x86_64-linux"),
+        ("extra-platforms", "i686-linux x86_64-v3-linux"),
+        ("system-features", "kvm big-parallel")])
+      check s.system == "x86_64-linux"
+      check canBuildLocally(s, "x86_64-linux", [], noBuilder)
+      check canBuildLocally(s, "i686-linux", [], noBuilder)
+      check canBuildLocally(s, "x86_64-v3-linux", ["kvm"], noBuilder)
+      check not canBuildLocally(s, "aarch64-linux", [],
+        proc (): string = "/bin/sh")
+      # `isBuiltin`: a `builtin:` builder runs anywhere, whatever the
+      # platform (`builtins.fetchurl` derivations say `system = "builtin"`).
+      check canBuildLocally(s, "builtin", [],
+        proc (): string = "builtin:fetchurl")
+      check canBuildLocally(s, "aarch64-linux", [],
+        proc (): string = "builtin:buildenv")
+      # A builder that cannot be read keeps the derivation local (the
+      # behaviour before remote builders were chained): never offloaded
+      # on a guess.
+      check canBuildLocally(s, "aarch64-linux", [],
+        proc (): string = raise newException(IOError, "unreadable"))
+
+    test "the features: every required one must be the local store's":
+      let s = settingsOf([("system", "x86_64-linux"),
+        ("system-features", "kvm big-parallel nixos-test")])
+      check canBuildLocally(s, "x86_64-linux", ["kvm", "nixos-test"],
+        noBuilder)
+      check not canBuildLocally(s, "x86_64-linux", ["kvm", "rq-remote"],
+        noBuilder)
+      check not canBuildLocally(s, "x86_64-linux", ["ca-derivations"],
+        noBuilder)
+
+    test "the local store's features follow getDefaultSystemFeatures":
+      # `ca-derivations` and `recursive-nix` are added when those
+      # experimental features are on (`Store::Config::
+      # getDefaultSystemFeatures`).
+      let xp = settingsOf([("system", "x86_64-linux"),
+        ("system-features", "kvm"),
+        ("experimental-features", "nix-command ca-derivations recursive-nix")])
+      check canBuildLocally(xp, "x86_64-linux", ["ca-derivations"], noBuilder)
+      check canBuildLocally(xp, "x86_64-linux", ["recursive-nix"], noBuilder)
+      # The store URI's own `system-features` wins over the setting.
+      let uri = settingsOf([("system", "x86_64-linux"),
+        ("system-features", "kvm"),
+        ("store", "local?system-features=rq-a%20rq-b")])
+      check canBuildLocally(uri, "x86_64-linux", ["rq-a", "rq-b"], noBuilder)
+      check not canBuildLocally(uri, "x86_64-linux", ["kvm"], noBuilder)
+
+    test "an external builder for the platform makes it local":
+      # `findExternalDerivationBuilderIfSupported`: checked before
+      # max-jobs and the features.
+      let s = settingsOf([("system", "aarch64-darwin"),
+        ("max-jobs", "0"),
+        ("external-builders",
+         """[{"systems":["aarch64-linux"],"program":"/x","args":[]}]""")])
+      check s.externalBuilderSystems == @["aarch64-linux"]
+      check canBuildLocally(s, "aarch64-linux", ["kvm"], noBuilder)
+      check not canBuildLocally(s, "aarch64-darwin", [], noBuilder)
+
+    test "max-jobs = 0 builds nothing locally":
+      let s = settingsOf([("system", "x86_64-linux"), ("max-jobs", "0")])
+      check not canBuildLocally(s, "x86_64-linux", [], noBuilder)
+
+    test "a setting the preamble does not carry is not judged":
+      # The worker always sends every setting; without them the derivation
+      # stays local, which is what the hook did before chaining.
+      let s = settingsOf([("cores", "2")])
+      check canBuildLocally(s, "anything-else", ["anything"], noBuilder)
+
+  var releasedDirty {.global.} = 0
+  var releasedTotal {.global.} = 0
+
+  proc checkingRelease(p: pointer; n: int) {.nimcall, raises: [], tags: [].} =
+    ## Stands in for the buffer's release: counts any byte left unzeroed.
+    let bytes = cast[ptr UncheckedArray[uint8]](p)
+    for i in 0 ..< n:
+      if bytes[i] != 0:
+        inc releasedDirty
+        break
+    inc releasedTotal
+    dealloc(p)
+
+  suite "remote builders: the preamble":
+    test "kept verbatim exactly when builders names a machine":
+      let wire = setting("access-tokens", "github.com=secret") &
+        setting("builders", "ssh-ng://b aarch64-linux") &
+        setting("cores", "2") & wireU64(0)
+      var preamble = newSecretBuffer()
+      let s = readHookSettings(newStringStream(wire & wireString("try")),
+        preamble)
+      check s.builders == "ssh-ng://b aarch64-linux"
+      check s.hasMachines
+      check preamble.contents() == wire   # every byte, the credential too
+      # ...and it is not part of the settings object, which is logged.
+      check "secret" notin $s
+      preamble.wipe()
+      check preamble.len == 0
+
+    test "not kept when builders names no machine":
+      let dir = createTempDir("rqnixmachines", "")
+      defer: removeDir(dir)
+      writeFile(dir / "empty", "# nothing\n\n  ;  \n")
+      for builders in ["", " ; ", "# only a comment",
+                       "@" & dir / "missing", "@" & dir / "empty"]:
+        var preamble = newSecretBuffer()
+        let s = readHookSettings(newStringStream(setting("access-tokens", "x") &
+          setting("builders", builders) & wireU64(0)), preamble)
+        check preamble.len == 0
+        check not s.hasMachines
+      var preamble = newSecretBuffer()
+      discard readHookSettings(newStringStream(setting("access-tokens", "x") &
+        wireU64(0)), preamble)
+      check preamble.len == 0
+
+    test "a preamble over the bound is not kept, and says so":
+      let wire = setting("builders", "x") &
+        setting("extra-big", repeat('z', PreambleLimit + 16)) & wireU64(0)
+      var preamble = newSecretBuffer()
+      let s = readHookSettings(newStringStream(wire), preamble)
+      check preamble.len == 0
+      check s.preambleTooLarge
+
+    test "growing the buffer zeroes what it gives back":
+      releasedDirty = 0
+      releasedTotal = 0
+      var buffer = newSecretBuffer(release = checkingRelease)
+      let chunk = repeat('s', 1000)
+      for _ in 0 ..< 200:        # 200 kB: several growths
+        buffer.add(chunk)
+      check buffer.len == 200_000
+      check buffer.contents() == repeat('s', 200_000)
+      buffer.wipe()
+      check releasedTotal >= 2
+      check releasedDirty == 0
+
+    test "the signal-time wipe clears the registered buffer":
+      var buffer = newSecretBuffer()
+      buffer.add("github.com=secret-token")
+      buffer.registerForSignals()
+      buffer.add(repeat('t', 50_000))     # grows: the registration follows
+      wipeRegisteredSecret()
+      check buffer.contents() == repeat('\0', buffer.len)
+      buffer.wipe()
+
+  suite "remote builders: which builders name machines":
+    test "the expansion of build-remote's machine list":
+      # `expandBuilderLines` in `src/libstore/machines.cc`: lines, `#`
+      # comments, `;`-separated entries, `@file` read and expanded, a
+      # missing file skipped.
+      let dir = createTempDir("rqnixmachines", "")
+      defer: removeDir(dir)
+      writeFile(dir / "one", "# a builder\nssh-ng://b aarch64-linux\n")
+      writeFile(dir / "nested", "@" & dir / "one" & "\n")
+      writeFile(dir / "blank", "\n#x\n ; ;\n")
+      check buildersHaveMachines("ssh-ng://b aarch64-linux")
+      check buildersHaveMachines("@" & dir / "one")
+      check buildersHaveMachines("@" & dir / "nested")
+      check buildersHaveMachines("@" & dir / "missing; ssh://c x86_64-linux")
+      check not buildersHaveMachines("")
+      check not buildersHaveMachines("@" & dir / "missing")
+      check not buildersHaveMachines("@" & dir / "blank")
+      check not buildersHaveMachines("# ssh-ng://b aarch64-linux")
+      # What cannot be read (other than a missing file) is not judged: the
+      # child would fail on it, and says so itself.
+      check buildersHaveMachines("@" & dir)
+      # A file that names itself would recurse forever in Nix; bounded here.
+      writeFile(dir / "self", "@" & dir / "self" & "\n")
+      check buildersHaveMachines("@" & dir / "self")
+
+  suite "remote builders: settings over their bound":
+    test "an extra-platforms or external-builders that cannot be read keeps the platform unjudged":
+      let longPlatforms = settingsOf([("system", "x86_64-linux"),
+        ("extra-platforms", repeat("p-linux ", 1000))])
+      check longPlatforms.platformUnknown
+      check canBuildLocally(longPlatforms, "aarch64-linux", [], noBuilder)
+      let badExternal = settingsOf([("system", "x86_64-linux"),
+        ("external-builders", "not json")])
+      check badExternal.platformUnknown
+      check canBuildLocally(badExternal, "aarch64-linux", [], noBuilder)
+      let longExternal = settingsOf([("system", "x86_64-linux"),
+        ("external-builders", "[" & repeat(" ", ExternalBuildersLimit) & "]")])
+      check longExternal.platformUnknown
+      # Features are still judged.
+      let s = settingsOf([("system", "x86_64-linux"),
+        ("extra-platforms", repeat("p-linux ", 1000)),
+        ("system-features", "kvm")])
+      check not canBuildLocally(s, "aarch64-linux", ["rq-x"], noBuilder)
+
+    test "builder-rpc-v0 with dynamic derivations (Nix 2.36.0)":
+      let s = settingsOf([("system", "x86_64-linux"),
+        ("system-features", "kvm"),
+        ("experimental-features", "nix-command dynamic-derivations")])
+      check canBuildLocally(s, "x86_64-linux", ["builder-rpc-v0"], noBuilder)
+      let without = settingsOf([("system", "x86_64-linux"),
+        ("system-features", "kvm")])
+      check not canBuildLocally(without, "x86_64-linux", ["builder-rpc-v0"],
+        noBuilder)
+
+  var closeRangeCalls {.global.} = 0
+
+  proc failingCloseRange(first, last: cuint): cint {.nimcall.} = -1
+
+  proc failingSecondCloseRange(first, last: cuint): cint {.nimcall.} =
+    ## The first call really closes (where the kernel has close_range),
+    ## the second fails.
+    inc closeRangeCalls
+    if closeRangeCalls == 2: return -1
+    when defined(linux): closeRangeForTests(first, last)
+    else: -1
+
+  proc openAfterClosing(keep: seq[cint];
+                        closeRange: CloseRangeOp): string =
+    ## In a forked child: descriptors 3..19 open (on /dev/null) and 20 a
+    ## pipe to this process; `closeAllFdsBut(keep & 20)`; then which of
+    ## 3..20 are still open, written to the pipe.
+    var fds: array[2, cint]
+    doAssert pipe(fds) == 0
+    let pid = fork()
+    if pid == 0:
+      discard dup2(fds[1], 20)
+      let null = posix.open("/dev/null", O_RDWR)
+      for fd in 3 .. 19:
+        if cint(fd) != null: discard dup2(null, cint(fd))
+      var all = keep
+      all.add(20)
+      closeAllFdsBut(all, closeRange)
+      var open = ""
+      for fd in 3 .. 20:
+        if fcntl(cint(fd), F_GETFD) >= 0:
+          open.add($fd & ",")
+      discard posix.write(20, cstring(open), open.len)
+      exitnow(0)
+    discard posix.close(fds[1])
+    var text = newString(256)
+    let got = posix.read(fds[0], addr text[0], text.len)
+    discard posix.close(fds[0])
+    var status: cint
+    discard waitpid(pid, status, 0)
+    text[0 ..< max(0, got)]
+
+  suite "remote builders: the child's descriptors":
+    test "every descriptor not kept is closed, close_range or not":
+      check openAfterClosing(@[cint(5), 9], nil) == "5,9,20,"
+      check openAfterClosing(@[cint(5), 9], failingCloseRange) == "5,9,20,"
+      closeRangeCalls = 0
+      check openAfterClosing(@[cint(5), 9], failingSecondCloseRange) ==
+        "5,9,20,"
+
+  suite "remote builders: the try relayed":
+    test "a try is read with its platform and features, and re-encoded":
+      let wire = wireString("try") & wireU64(1) & wireString("aarch64-linux") &
+        wireString("/nix/store/abc-x.drv") & wireStrings(["kvm", "big"])
+      var request: TryRequest
+      check readTry(newStringStream(wire), request)
+      check request.platform == "aarch64-linux"
+      check request.features == @["kvm", "big"]
+      check request.relayable
+      check tryWire(request) == wire
+
+    test "a try with a field over its bound is not relayable":
+      let wire = wireString("try") & wireU64(1) &
+        wireString(repeat('p', 4096)) & wireString("/nix/store/abc-x.drv") &
+        wireStrings([])
+      var request: TryRequest
+      check readTry(newStringStream(wire), request)
+      check not request.relayable
+
+  suite "remote builders: the derivation's builder":
+    test "the fifth field of the ATerm":
+      check drvBuilder("Derive([(\"out\",\"/nix/store/o-x\",\"\",\"\")]," &
+        "[(\"/nix/store/d-y.drv\",[\"out\"])],[\"/nix/store/s-z\"]," &
+        "\"x86_64-linux\",\"/bin/sh\",[\"-c\",\"x\"],[(\"a\",\"b\")])") ==
+        "/bin/sh"
+      check drvBuilder("Derive([(\"out\",\"\",\"r:sha256\",\"\")],[],[]," &
+        "\"builtin\",\"builtin:fetchurl\",[],[])") == "builtin:fetchurl"
+      # Dynamic-derivation inputs nest their output lists.
+      check drvBuilder("DrvWithVersion(\"xp-dyn-drv\",[(\"out\",\"\",\"\",\"\")]," &
+        "[(\"/nix/store/d-y.drv\",([\"out\"],[(\"o\",([\"a\"],[]))]))],[]," &
+        "\"x86_64-linux\",\"builtin:x\",[],[])") == "builtin:x"
+      expect ValueError:
+        discard drvBuilder("Derive([],[],[],\"x86_64-linux\"")
+
+  suite "remote builders: the program":
+    test "NIX_BIN_DIR, then the daemon's own executable, then PATH":
+      let dir = createTempDir("rqnixbin", "")
+      defer: removeDir(dir)
+      createDir(dir / "bin")
+      writeFile(dir / "bin" / "nix", "#!/bin/sh\n")
+      setFilePermissions(dir / "bin" / "nix", {fpUserRead, fpUserExec})
+      writeFile(dir / "daemon-nix", "#!/bin/sh\n")
+      setFilePermissions(dir / "daemon-nix", {fpUserRead, fpUserExec})
+      writeFile(dir / "path-nix", "#!/bin/sh\n")
+      setFilePermissions(dir / "path-nix", {fpUserRead, fpUserExec})
+      writeFile(dir / "not-executable", "")
+      check remoteProgramFrom(dir / "bin", dir / "daemon-nix",
+        dir / "path-nix") == dir / "bin" / "nix"
+      check remoteProgramFrom("", dir / "daemon-nix", dir / "path-nix") ==
+        dir / "daemon-nix"
+      check remoteProgramFrom("", "", dir / "path-nix") == dir / "path-nix"
+      # A deleted executable (`/proc/<pid>/exe` of an upgraded daemon) or
+      # one that is not a regular executable file is passed over.
+      check remoteProgramFrom("", dir / "daemon-nix (deleted)",
+        dir / "path-nix") == dir / "path-nix"
+      check remoteProgramFrom("", dir / "not-executable", "") == ""
+      check remoteProgramFrom("", dir, "") == ""
+      # NIX_BIN_DIR names a directory; Nix uses it unconditionally, so a
+      # NIX_BIN_DIR without a usable `nix` finds nothing (as Nix's own
+      # default hook would fail to start).
+      check remoteProgramFrom(dir / "nothing", dir / "daemon-nix", "") == ""
+
+    test "the daemon's own executable is the worker's":
+      # This process stands in for the worker: its executable is this test.
+      let exe = workerExecutable(getCurrentProcessId())
+      check exe.len > 0 and sameFile(exe, getAppFilename())
+
+  # -------------------------------------------------------------------------
+  # Review round 2
+  # -------------------------------------------------------------------------
+
+  type
+    WipingStream = ref object of Stream
+      ## Reads through `inner`, and calls `wipeRegisteredSecret` (what the
+      ## SIGTERM handler calls) once `after` bytes have been read: a signal
+      ## arriving while the preamble is still being read.
+      inner: Stream
+      read: int
+      after: int
+      fired: bool
+
+  proc wipingReadData(s: Stream; buffer: pointer; bufLen: int): int {.
+      nimcall, raises: [Defect, IOError, OSError], tags: [ReadIOEffect],
+      gcsafe.} =
+    let stream = WipingStream(s)
+    result = stream.inner.readData(buffer, bufLen)
+    stream.read += max(0, result)
+    if not stream.fired and stream.read >= stream.after:
+      stream.fired = true
+      wipeRegisteredSecret()
+
+  suite "remote builders: review round 2":
+    test "a SIGTERM while the preamble is read wipes what was captured":
+      let wire = setting("access-tokens", "github.com=secret-token") &
+        setting("builders", "ssh-ng://b aarch64-linux") & wireU64(0)
+      # The wipe fires right after the 8-byte flag that follows the first
+      # setting (8 + 8 + 16 + 8 + 24 = 64 bytes, the credential in them).
+      let stream = WipingStream(inner: newStringStream(wire), after: 72)
+      stream.readDataImpl = wipingReadData
+      var preamble = newSecretBuffer()
+      discard readHookSettings(stream, preamble)
+      check stream.fired
+      # What was read before the wipe is zeros now; what came after is not.
+      let kept = preamble.contents()
+      check kept.len == wire.len
+      check "secret-token" notin kept
+      check kept[0 ..< 64] == repeat('\0', 64)
+      preamble.wipe()
+
+    test "builders are read with Nix's own separators and trim":
+      let dir = createTempDir("rqnixmachines", "")
+      defer: removeDir(dir)
+      writeFile(dir / "one", "ssh-ng://b aarch64-linux\n")
+      # `trim` after the `@` (" \n\r\t", `src/libutil/util.cc`).
+      check buildersHaveMachines("@ " & dir / "one")
+      check buildersHaveMachines("@\t" & dir / "one" & " ")
+      # A vertical tab or form feed is not whitespace to Nix: an entry of
+      # one is an entry (a machine Nix would then fail to parse).
+      check buildersHaveMachines("\v")
+      check buildersHaveMachines("\f")
+      var preamble = newSecretBuffer()
+      let s = readHookSettings(newStringStream(setting("builders", "\v") &
+        wireU64(0)), preamble)
+      check s.hasMachines
+      preamble.wipe()
+
+    test "builders over their bound name machines":
+      var preamble = newSecretBuffer()
+      let wire = setting("builders", repeat("ssh-ng://b x86_64-linux;", 300)) &
+        wireU64(0)
+      let s = readHookSettings(newStringStream(wire), preamble)
+      check s.hasMachines
+      check preamble.contents() == wire
+      preamble.wipe()
+
+    test "set settings are split on Nix's separators only":
+      # `tokenizeString` with " \t\n\r" (`BaseSetting<StringSet>::parse`):
+      # "kvm\vfoo" is one feature, not "kvm" and "foo".
+      let s = settingsOf([("system", "x86_64-linux"),
+        ("system-features", "kvm\vfoo big-parallel"),
+        ("extra-platforms", "i686-linux\vx")])
+      check not canBuildLocally(s, "x86_64-linux", ["foo"], noBuilder)
+      check canBuildLocally(s, "x86_64-linux", ["kvm\vfoo"], noBuilder)
+      check not canBuildLocally(s, "x", [], proc (): string = "/bin/sh")
+
+  var RlimInfinityT {.importc: "RLIM_INFINITY",
+    header: "<sys/resource.h>".}: typeof(RLimit().rlim_max)
+
+  proc failingLister(fds: var seq[cint]): bool {.nimcall.} = false
+
+  proc highFdClosed(closeRange: CloseRangeOp; lister: FdListOp): string =
+    ## In a forked child: the soft descriptor limit raised so that a
+    ## descriptor above 65536 can exist, one opened there, then
+    ## `closeAllFdsBut([20])`; whether it is still open, written to fd 20.
+    var fds: array[2, cint]
+    doAssert pipe(fds) == 0
+    let pid = fork()
+    if pid == 0:
+      discard dup2(fds[1], 20)
+      var limit: RLimit
+      discard getrlimit(RLIMIT_NOFILE, limit)
+      let want = 100_000
+      if limit.rlim_max != RlimInfinityT and int(limit.rlim_max) <= 70_001:
+        discard posix.write(20, cstring("nolimit"), 7)
+        exitnow(0)
+      limit.rlim_cur = typeof(limit.rlim_cur)(
+        if limit.rlim_max == RlimInfinityT: want
+        else: min(want, int(limit.rlim_max)))
+      if setrlimit(RLIMIT_NOFILE, limit) != 0:
+        discard posix.write(20, cstring("nolimit"), 7)
+        exitnow(0)
+      let null = posix.open("/dev/null", O_RDWR)
+      discard dup2(null, 70_000)
+      closeAllFdsBut([cint(20)], closeRange, lister)
+      let answer = if fcntl(70_000, F_GETFD) >= 0: "open" else: "closed"
+      discard posix.write(20, cstring(answer), answer.len)
+      exitnow(0)
+    discard posix.close(fds[1])
+    var text = newString(64)
+    let got = posix.read(fds[0], addr text[0], text.len)
+    discard posix.close(fds[0])
+    var status: cint
+    discard waitpid(pid, status, 0)
+    text[0 ..< max(0, got)]
+
+  suite "remote builders: descriptors past 65536":
+    test "a descriptor above 65536 is closed, listed or not":
+      # The fallback when close_range fails lists the open descriptors
+      # (`/proc/self/fd`, `PROC_PIDLISTFDS`); when that fails too, it closes
+      # up to the hard descriptor limit.
+      let listed = highFdClosed(failingCloseRange, nil)
+      if listed == "nolimit":
+        skipBecause("the hard descriptor limit allows no descriptor above 65536 on this host")
+      else:
+        check listed == "closed"
+        check highFdClosed(failingCloseRange, failingLister) == "closed"
+
+  # -------------------------------------------------------------------------
+  # Review round 3
+  # -------------------------------------------------------------------------
+
+  suite "remote builders: the unclaimed time and its extension":
+    test "a claim, a timeout, and extensions that stop at the ceiling":
+      var now = 0'i64
+      let clock = proc (): int64 = now
+      # No line at all: the grant goes back at the unclaimed time.
+      let quiet = waitForClaim(
+        proc (waitMillis: int; line: var string): int =
+          now += waitMillis
+          0,
+        unclaimedMillis = 3000, extensionMillis = 300_000, clock = clock)
+      check quiet.answer == 0
+      check now == 3000
+      # A claim is returned as it comes.
+      now = 0
+      let claimed = waitForClaim(
+        proc (waitMillis: int; line: var string): int =
+          now += 100
+          line = "claim 42\t/nix/store/x.lock"
+          1,
+        unclaimedMillis = 3000, extensionMillis = 300_000, clock = clock)
+      check claimed.answer == 1
+      check claimed.line == "claim 42\t/nix/store/x.lock"
+      # `extend` every second, for ever: the grant still goes back, at the
+      # unclaimed time plus the extension and no later. (Without the
+      # ceiling the extensions would go on until the script ends: answer
+      # -1, far past it.)
+      now = 0
+      var calls = 0
+      let extended = waitForClaim(
+        proc (waitMillis: int; line: var string): int =
+          inc calls
+          if calls > 1_000_000: return -1
+          if waitMillis < 1000:
+            now += waitMillis
+            return 0
+          now += 1000
+          line = "extend"
+          1,
+        unclaimedMillis = 3000, extensionMillis = 300_000, clock = clock)
+      check extended.answer == 0
+      # Exactly the unclaimed time plus the extension (fails when the
+      # ceiling drops the unclaimed time: it would end at 300 000).
+      check now == 303_000
+      # Five `extend`s a second apart, then silence: the grant goes back
+      # one unclaimed time after the LAST `extend` (5 000 + 3 000), not
+      # after the extensions are added up on the old deadline.
+      now = 0
+      var sent = 0
+      let stopped = waitForClaim(
+        proc (waitMillis: int; line: var string): int =
+          if sent < 5:
+            inc sent
+            now += 1000
+            line = "extend"
+            return 1
+          now += waitMillis
+          0,
+        unclaimedMillis = 3000, extensionMillis = 300_000, clock = clock)
+      check stopped.answer == 0
+      check now == 8000
+
+  when defined(linux):
+    proc kernelCeiling(): int =
+      parseInt(readFile("/proc/sys/fs/nr_open").strip())
+  elif defined(macosx):
+    proc sysctlbynameT(name: cstring; oldp: pointer; oldlenp: ptr csize_t;
+                       newp: pointer; newlen: csize_t): cint {.
+      importc: "sysctlbyname", header: "<sys/sysctl.h>".}
+    proc kernelCeiling(): int =
+      var value: cint
+      var size = csize_t(sizeof(value))
+      doAssert sysctlbynameT("kern.maxfilesperproc", addr value, addr size,
+        nil, 0) == 0
+      int(value)
+
+  suite "remote builders: the descriptor ceiling":
+    test "the ceiling is the hard limit, capped at the kernel's own":
+      # In a forked child: a hard limit above the kernel's per-process
+      # ceiling (darwin allows one: lowering an unlimited hard limit to
+      # 10^7, above `kern.maxfilesperproc`) must not raise the ceiling past
+      # what the kernel lets a process have.
+      var fds: array[2, cint]
+      doAssert pipe(fds) == 0
+      let pid = fork()
+      if pid == 0:
+        var limit: RLimit
+        discard getrlimit(RLIMIT_NOFILE, limit)
+        if limit.rlim_max == RlimInfinityT:
+          limit.rlim_max = typeof(limit.rlim_max)(10_000_000)
+          if limit.rlim_cur == RlimInfinityT or
+              int(limit.rlim_cur) > 10_000_000:
+            limit.rlim_cur = limit.rlim_max
+          discard setrlimit(RLIMIT_NOFILE, limit)
+        let answer = $descriptorCeiling() & " " & $kernelCeiling()
+        discard posix.write(fds[1], cstring(answer), answer.len)
+        exitnow(0)
+      discard posix.close(fds[1])
+      var text = newString(64)
+      let got = posix.read(fds[0], addr text[0], text.len)
+      discard posix.close(fds[0])
+      var status: cint
+      discard waitpid(pid, status, 0)
+      let parts = text[0 ..< max(0, got)].splitWhitespace()
+      check parts.len == 2
+      if parts.len == 2:
+        check parseInt(parts[0]) <= parseInt(parts[1])
+        check parseInt(parts[0]) > 0
+
+  when defined(macosx):
+    import runquota_cli_support/nix_hook_darwin
+
+    suite "remote builders: darwin's descriptor list":
+      test "a list too long to hold is a failure, never a truncated success":
+        # More than 65536 descriptors open (in a forked child, with the soft
+        # limit raised): `listFds` must list them all, or say it could not.
+        var fds: array[2, cint]
+        doAssert pipe(fds) == 0
+        let pid = fork()
+        if pid == 0:
+          var limit: RLimit
+          discard getrlimit(RLIMIT_NOFILE, limit)
+          limit.rlim_cur = typeof(limit.rlim_cur)(100_000)
+          if setrlimit(RLIMIT_NOFILE, limit) != 0:
+            discard posix.write(fds[1], cstring("nolimit"), 7)
+            exitnow(0)
+          let null = posix.open("/dev/null", O_RDWR)
+          var opened = 0
+          for fd in 3 ..< 70_010:
+            if cint(fd) != fds[1] and cint(fd) != null:
+              if dup2(null, cint(fd)) >= 0: inc opened
+          var ok = false
+          let listed = listFds(getpid(), ok)
+          var open = 0
+          for fd in 0 ..< 70_100:
+            if fcntl(cint(fd), F_GETFD) >= 0: inc open
+          let answer = $ok & " " & $listed.len & " " & $open
+          discard posix.write(fds[1], cstring(answer), answer.len)
+          exitnow(0)
+        discard posix.close(fds[1])
+        var text = newString(64)
+        let got = posix.read(fds[0], addr text[0], text.len)
+        discard posix.close(fds[0])
+        var status: cint
+        discard waitpid(pid, status, 0)
+        let parts = text[0 ..< max(0, got)].splitWhitespace()
+        check parts.len == 3
+        if parts.len == 3:
+          checkpoint(text[0 ..< max(0, got)])
+          check parts[0] == "false" or parts[1] == parts[2]
+
+  # -------------------------------------------------------------------------
+  # Review round 4
+  # -------------------------------------------------------------------------
+
+  proc holderHighFdClosed(): string =
+    ## In a forked child: a descriptor at 70000 (the soft limit raised),
+    ## then the holder's own `closeInheritedFds` with close_range and the
+    ## listing both failing; whether 70000 is still open, written to fd 20.
+    var fds: array[2, cint]
+    doAssert pipe(fds) == 0
+    let pid = fork()
+    if pid == 0:
+      discard dup2(fds[1], 20)
+      var limit: RLimit
+      discard getrlimit(RLIMIT_NOFILE, limit)
+      if limit.rlim_max != RlimInfinityT and int(limit.rlim_max) <= 70_001:
+        discard posix.write(20, cstring("nolimit"), 7)
+        exitnow(0)
+      limit.rlim_cur = typeof(limit.rlim_cur)(
+        if limit.rlim_max == RlimInfinityT: 100_000
+        else: min(100_000, int(limit.rlim_max)))
+      if setrlimit(RLIMIT_NOFILE, limit) != 0:
+        discard posix.write(20, cstring("nolimit"), 7)
+        exitnow(0)
+      let null = posix.open("/dev/null", O_RDWR)
+      discard dup2(null, 70_000)
+      # Everything past 2 goes, the reporting pipe included, so the answer
+      # is the exit status: 0 closed, 1 still open.
+      closeInheritedFds(failingCloseRange, failingLister)
+      exitnow(if fcntl(70_000, F_GETFD) >= 0: 1 else: 0)
+    discard posix.close(fds[1])
+    var text = newString(16)
+    let got = posix.read(fds[0], addr text[0], text.len)
+    discard posix.close(fds[0])
+    var status: cint
+    discard waitpid(pid, status, 0)
+    if got > 0: return text[0 ..< got]
+    if WIFEXITED(status) and WEXITSTATUS(status) == 0: "closed" else: "open"
+
+  suite "remote builders: the holder's descriptors past 65536":
+    test "closeInheritedFds closes a descriptor above 65536 when listing fails":
+      let answer = holderHighFdClosed()
+      if answer == "nolimit":
+        skipBecause("the hard descriptor limit allows no descriptor above 65536 on this host")
+      else:
+        check answer == "closed"
+
+  when defined(macosx):
+    suite "remote builders: darwin's descriptor list, its refusals":
+      test "too little room on either side is reported as not read":
+        var ok = true
+        let all = listFdsForTests(getpid(), 1 shl 16, 0, ok)
+        check ok
+        check all.len >= 3
+        # Fewer entries of room than descriptors: refused, not truncated.
+        discard listFdsForTests(getpid(), 2, 0, ok)
+        check not ok
+        # A kernel answer filled to its room may have been cut short.
+        discard listFdsForTests(getpid(), 1 shl 16, 2, ok)
+        check not ok
+
+  # -------------------------------------------------------------------------
+  # The holder handoff: who may take part, and where
+  # -------------------------------------------------------------------------
+
+  suite "the holder handoff: peers and directory":
+    test "a peer must be another process of this user, a child of the same worker":
+      let start = "12345"
+      check handoffPeerProblem(peerPid = 20, peerUid = 0, peerParent = 7,
+        peerParentStart = start, myPid = 10, myUid = 0, workerPid = 7,
+        workerStart = start) == ""
+      # Another uid (a local user on a Linux abstract name).
+      check "uid 1000" in handoffPeerProblem(20, 1000, 7, start, 10, 0, 7,
+        start)
+      # Not a child of this worker: another worker's hook, or an impostor
+      # reparented to init.
+      check "not a child" in handoffPeerProblem(20, 0, 1, "1", 10, 0, 7,
+        start)
+      # The worker's pid, but another start time: the worker is gone and
+      # its pid reused.
+      check "not a child" in handoffPeerProblem(20, 0, 7, "99999", 10, 0, 7,
+        start)
+      # Itself.
+      check handoffPeerProblem(10, 0, 7, start, 10, 0, 7, start) != ""
+      # The worker's start time unknown: never trusted.
+      check handoffPeerProblem(20, 0, 7, "", 10, 0, 7, "") != ""
+
+    test "the handoff directory must be this user's alone":
+      let dir = createTempDir("rqhandoff", "")
+      defer: removeDir(dir)
+      let good = dir / "good"
+      check handoffDirProblem(good, create = true) == ""
+      var info: Stat
+      check stat(good.cstring, info) == 0
+      check (int(info.st_mode) and 0o777) == 0o700
+      let open = dir / "open"
+      createDir(open)
+      setFilePermissions(open, {fpUserRead, fpUserWrite, fpUserExec,
+        fpGroupRead, fpGroupExec})
+      check "open to others" in handoffDirProblem(open, create = false)
+      createSymlink(good, dir / "link")
+      check "not a directory" in handoffDirProblem(dir / "link",
+        create = false)
+      check handoffDirProblem(dir / "missing", create = false) != ""
+
+    test "the name is the worker's":
+      # A socket file in the handoff directory, on both platforms (Linux
+      # used an abstract name until review).
+      check handoffName(42, "777", "/d") == "/d/42-777.sock"
+
+    test "stale cleanup removes only what is proven gone":
+      # A failed read of a live process's start time proves nothing: its
+      # files stay. Removed: a pid with no process (ESRCH), and a live pid
+      # whose start time is read and differs (the pid was reused). The
+      # reader is the seam: it fails for every pid here, except where a
+      # start time is given.
+      let dir = createTempDir("rqstale", "")
+      defer: removeDir(dir)
+      let me = getCurrentProcessId()
+      writeFile(dir / ($me & "-1.sock"), "")         # live, read fails
+      writeFile(dir / ($me & "-1.sock.lock"), "")
+      writeFile(dir / "1-1.sock", "")                # pid 1: EPERM, live
+      writeFile(dir / "999999-1.sock", "")           # no such process
+      writeFile(dir / "999999-1.sock.lock", "")
+      removeStaleHandoffs(dir, proc (pid: int): string = "")
+      check fileExists(dir / ($me & "-1.sock"))
+      check fileExists(dir / ($me & "-1.sock.lock"))
+      check fileExists(dir / "1-1.sock")
+      check not fileExists(dir / "999999-1.sock")
+      check not fileExists(dir / "999999-1.sock.lock")
+      # Read, and different: removed.
+      removeStaleHandoffs(dir, proc (pid: int): string = "2")
+      check not fileExists(dir / ($me & "-1.sock"))
+      check not fileExists(dir / ($me & "-1.sock.lock"))

@@ -7,10 +7,12 @@ order: 2
 ```text
 usage:
   runquota --version
+  runquota --help
   runquota status [--json]
   runquota sessions --json
   runquota leases --json
   runquota topology --json
+  runquota estimates --json
   runquota observations --json
   runquota explain SESSION_ID
   runquota daemon start|status
@@ -24,14 +26,16 @@ usage:
   runquota stats capture [--json]
   runquota stats top [KEY] [--limit N] [--all-users] [--all-profiles] [--json]
   runquota stats export [KEY] [--limit N] [--all-users] [--all-profiles] [--json]
-  runquota run [--width N|MIN:PREF] [--stats-key KEY] [--adapter NAME|none|list] [--verbose] -- COMMAND [ARG...]
+  runquota run [--width N|MIN:PREF] [--stats-key KEY] [--io-class CLASS] [--adapter NAME|none|list] [--verbose] -- COMMAND [ARG...]
   runquota jobserver [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--verbose] -- COMMAND [ARG...]
-  runquota acquire --cpu MILLI --mem SIZE [--label TEXT] [--machine ID] [--stats-key KEY] [--benchmark] [-- COMMAND [ARG...]]
+  runquota acquire --cpu MILLI --mem SIZE [--label TEXT] [--machine ID] [--stats-key KEY] [--io-class CLASS] [--benchmark] [-- COMMAND [ARG...]]
 ```
 
-There is no `--help`. Any invocation the CLI does not recognise prints this
-usage and exits **0** — so if you get the usage back, look at what you typed.
-`--version` is accepted only as the sole argument.
+`runquota --help` prints this usage on stdout and exits **0**. Any other
+invocation the CLI does not recognise, no arguments at all included, is a usage
+error: the usage goes to stderr and the exit is **2**, as for a bad argument to
+any verb below. `--version` and `--help` are accepted only as the sole
+argument.
 
 The `stats` verbs have a page of their own:
 [Reading the history](/usage_guide/stats).
@@ -44,6 +48,7 @@ The `stats` verbs have a page of their own:
 | `runquota sessions --json` | The registered sessions. |
 | `runquota leases --json` | Every lease the daemon is tracking. |
 | `runquota topology --json` | The configured machines and CPU share groups — the budget, as the daemon sees it. |
+| `runquota estimates --json` | What the daemon has learned per command stats key: memory, the CPU shape, and the I/O rate, I/O-wait share, I/O shape and the learned I/O class (`learned_io_class`). |
 | `runquota observations --json` | The recording subsystem: whether capture is on, which store is open, and every counter about what has been accepted, refused, queued or dropped. |
 | `runquota explain SESSION_ID` | The leases belonging to one session. |
 | `runquota pressure [--group G] [--json]` | [Build-wait pressure](#build-wait-pressure) per host, session group and open session. |
@@ -53,9 +58,9 @@ The `stats` verbs have a page of their own:
 | `runquota daemon status` | Same as `status`. |
 
 > **`--json` is mandatory** on `sessions`, `leases`, `topology` and
-> `observations`. Without it you fall through to the usage text and a zero exit
-> — which is easy to mistake for "there is nothing to report". These four have
-> no text renderer; the JSON *is* the answer.
+> `observations`. Without it the invocation is a
+> [usage error](#the-runquota-cli). These four have no text renderer; the JSON
+> *is* the answer.
 
 ### Session group counters
 
@@ -305,23 +310,36 @@ competes for CPU at its group's priority:
 | `reclaimed/shared` | 1 | trees of a reclaimed grant (also at nice +10) |
 | `memory-capped/cap-<pid>-<n>` | not written (the kernel's default) | one memory-capped tree of a launcher that places its trees for memory only, such as a build tool whose own CPU policy must not change; it gets no `cpu.max` either |
 
-**Placement is off by default.** A host turns it on in its host file, which
-every user's `runquota` reads at each launch:
+**Placement is on by default on Linux** wherever the host can place trees
+under `runquota.slice`: a cgroup v2 hierarchy and a subtree systemd delegates
+to you. Where it cannot (a container without systemd, a system service, or a
+`runquota` started inside a cgroup with a limit, such as a `systemd-run
+--scope -p MemoryMax=...`), the default placement is simply off, and nothing
+is printed about it. Placing trees inside such a limited cgroup moves your
+own processes into a child of it, so only a host file that sets
+`cgroups = "on"`, or `RUNQUOTA_CGROUP_ROOT`, does that. A host file that
+cannot be read leaves placement off. A host turns it
+off, or on explicitly, in its host file, which every user's `runquota`
+reads at each launch:
 
 ```toml
 [enforcement]
-cgroups = "on"
+cgroups = "off"
 ```
 
-(`runquota config set enforcement.cgroups on`). `RUNQUOTA_CGROUP_ROOT=off`
-turns it off for one user or shell, and `RUNQUOTA_CGROUP_ROOT=<path>` turns
-it on under another root ([environment variables](/reference/environment_variables)).
+(`runquota config set enforcement.cgroups off`). A host file that sets
+`cgroups = "on"` asks for placement, and a launch that cannot place then
+says why in `runquota status` and with `--verbose`.
+`RUNQUOTA_CGROUP_ROOT=off` turns it off for one user or shell, and
+`RUNQUOTA_CGROUP_ROOT=<path>` turns it on under another root
+([environment variables](/reference/environment_variables)).
 The default root is `runquota.slice` below your own `user@<uid>.service`
 cgroup, the subtree systemd delegates to you with the `cpu` controller.
 `<name>` is the group name with every byte outside `[A-Za-z0-9_:@-]` written
-as `%XX`. The command is forked as usual and writes itself into its
-directory before it runs, so nothing it starts escapes; the last tree out of
-a directory removes it.
+as `%XX`. The command is created in its directory (`clone3` with
+`CLONE_INTO_CGROUP`), so nothing it starts escapes and it never has to move
+there; under `LD_PRELOAD` it is forked as usual and writes itself into its
+directory before it runs. The last tree out of a directory removes it.
 `runquota session set --priority` also changes the weight of the group's
 directory when it exists. A launcher that itself runs inside a leased tree
 leaves its command where the outer launcher put it.
@@ -389,8 +407,18 @@ the cgroup root and its `Delegate=` and `OOMPolicy=`, read with `systemctl
 show`. systemd applies a unit's `OOMPolicy=` to an out-of-memory kill
 anywhere below it, so a unit without `Delegate=yes`, or with `OOMPolicy=stop`
 or `kill`, could be stopped whole because one task passed its memory cap;
-`runquota status` then adds a `memory_cap_unsafe:` line saying why. Keep the
-memory cap and placement off on such a host until the unit is repaired.
+`runquota status` then adds a `memory_cap_unsafe:` line saying why. Where
+the host file does not set `memoryCap`, a launch checks this itself and
+caps in `advisory` mode instead of `kill` on such a host. It keeps the
+answer for ten minutes as a `user.runquota.memory-cap-unit` attribute on
+the unit's cgroup (or, where that cgroup cannot carry one, in a file in
+the user's runtime directory), so a launch normally reads one attribute
+and does not run `systemctl`. A root with no systemd unit above it, such
+as one in a container without systemd, gets `advisory` too: nothing says
+a kill there is safe. `runquota status` reports the host's mode, without
+`RUNQUOTA_MEMORY_CAP`. A host file that sets `memoryCap = "kill"` is applied as
+written, so on such a host set `memoryCap = "off"` or `"advisory"`, or keep
+placement off, until the unit is repaired.
 
 The record is the client's: it describes the host and user of the `runquota`
 process that prints it, because the cgroups are the launcher's, not the
@@ -459,20 +487,43 @@ that exceeds its cap is reported, never learned: the launcher prints what the
 cap was, the peak, and both ways to say the growth is expected. A run that
 exceeds a cap computed from the free budget is told it is not a regression.
 
-The cap is **off by default**. A host turns it on in its host file:
+The cap is **on by default on Linux and macOS**, and **off by default on
+Windows**. When the host file does not choose a mode, each launch narrows
+the default for safety:
+
+- On Linux the cap needs [placement](#priority-below-admission), because it
+  is a cgroup. Placement is on by default too, so the default cap is
+  enforced wherever the host can place trees. Where placement is off (the
+  host file or `RUNQUOTA_CGROUP_ROOT=off` turns it off, or the host cannot
+  place), the default cap is off, and nothing is printed about it.
+- A command id that `runquota run` or `runquota jobserver` derived from the
+  program name (`run/<program>@<project>`, used when there is no
+  `--stats-key`) is shared by every command with that program in the
+  project, such as `make help` and `make all`. A cap learned from one would
+  wrongly stop the other, so with a derived id the default cap is
+  `advisory`: measured and reported, never killed. `runquota acquire --
+  CMD` without `--stats-key` is treated the same way. Give `--stats-key`
+  for a cap that kills.
+- On Linux, where a kill below the enclosing systemd unit is unsafe (see
+  `memory_cap_unsafe` above), the default cap is `advisory`.
+- Otherwise it is `kill`.
+
+A mode the host file names is applied as written. A host chooses the mode
+in its host file:
 
 ```toml
 [enforcement]
-memoryCap = "kill"       # or "advisory": measure and report, kill nothing
+memoryCap = "kill"       # "advisory": measure and report, kill nothing; "off": no cap
 memoryCapFactor = 2      # at least 1.5
 ```
 
-(`runquota config set enforcement.memoryCap kill`,
+(`runquota config set enforcement.memoryCap off`,
 `runquota config set enforcement.memoryCapFactor 2.5`). For one run,
 `RUNQUOTA_MEMORY_CAP` overrides it ([environment variables](/reference/environment_variables)):
 `off` lifts the cap (the tree is still measured, so a successful run records
-its new peak), a size such as `8G` is that run's cap, and `advisory` or
-`kill` sets the mode.
+its new peak), `none` runs without the cap at all (nothing is measured, as
+with `memoryCap = "off"`), a size such as `8G` is that run's cap, and
+`advisory` or `kill` sets the mode.
 
 **How each platform enforces it.** On **Linux** the tree gets a cgroup of its
 own (with [placement](#priority-below-admission) on) whose `memory.max` is the
@@ -536,7 +587,12 @@ form) in a fresh private directory, removed when the command ends.
 The command gets `MAKEFLAGS` and `CARGO_MAKEFLAGS` (the inherited `MAKEFLAGS`
 words, minus any job count or jobserver, followed by
 ` -jN --jobserver-auth=fifo:PATH`), `RUNQUOTA_JOBSERVER_FIFO`,
-`RUNQUOTA_RUN_WIDTH` and `RUNQUOTA_RUN_STATS_KEY`.
+`RUNQUOTA_JOBSERVER_TREE`, `RUNQUOTA_RUN_WIDTH` and `RUNQUOTA_RUN_STATS_KEY`.
+`RUNQUOTA_JOBSERVER_TREE` lists the FIFO of every `jobserver` the command runs
+under, a nested one included; on macOS it is how `jobserver` recognises what
+the command left running once those processes have been re-parented (see
+[the variable](/reference/environment_variables)). It is exported on Linux
+too.
 
 **An explicit width overrides a jobserver** in make and ninja: `make -j8` or
 `ninja -j8` would run 8 jobs whatever the jobserver holds. For a command whose
@@ -549,12 +605,12 @@ with it takes a *sub-lease* of that parent: its slots come out of the
 parent's grant and never from the host's budget, so a nested build cannot
 wait on the host behind its own parent. The daemon fits the sub-lease's width
 to what the parent's other sub-leases leave and queues it while not even the
-minimum fits. A parent that is unknown or has ended makes `jobserver` fall back
-to an ordinary lease (and say so); a width larger than the parent's is
-refused. Inside a bridge, the jobserver is the nesting mechanism: the command
-does not get `RUNQUOTA_PARENT_LEASE`, and a `runquota jobserver` started
-inside it joins the existing jobserver and takes no lease of its own, as a
-recursive make does. A sub-lease keeps its granted width for the command's
+minimum fits. A parent that is unknown, has ended or belongs to another user
+makes `jobserver` fall back to an ordinary lease (and say so); a width larger
+than the parent's is refused. Inside a bridge, the jobserver is the nesting
+mechanism: the command does not get `RUNQUOTA_PARENT_LEASE`, and a
+`runquota jobserver` started inside it joins the existing jobserver and takes
+no lease of its own, as a recursive make does. A sub-lease keeps its granted width for the command's
 lifetime.
 
 **The width moves while the command runs.** An ordinary (not nested) lease is
@@ -571,12 +627,27 @@ job. `jobserver` reports the width it holds to the daemon every 100 ms and
 follows the answer. `MAKEFLAGS`' `-jN` and `RUNQUOTA_RUN_WIDTH` give the width
 at start.
 
-**The command runs in its own process group**, and gets the terminal when
-`jobserver` has it. SIGINT, SIGTERM and SIGHUP are forwarded to the group. When
-the command exits, anything left in its group is ended (SIGTERM, then SIGKILL
-after two seconds), since it would otherwise keep running after the lease is
-released. A process meant to outlive the build leaves the group, as daemons
-do. Then the lease is finished, with the command's CPU totals, and released,
+**Job control.** When `jobserver` is a job of its own (an interactive shell
+started it, or a supervisor gave it a process group of its own), it runs the
+command in a process group of its own and acts for it the way a shell acts for
+a job: it hands the command the terminal when it has it, passes ^Z and
+background reads on as a stopped job, and forwards SIGINT, SIGTERM, SIGHUP and
+SIGQUIT to the command's group. Otherwise (inside a script or a `make`, or when
+its session has a controlling terminal and its own group is already orphaned
+when it starts, as when it leads a session of its own on a terminal,
+`ssh -t host runquota jobserver -- ...`) the command
+stays in `jobserver`'s group, where the terminal treats the two exactly as it
+would treat the command alone.
+
+**What the command leaves is ended** (SIGTERM, then SIGKILL after two seconds)
+when it exits, since it would otherwise keep running after the lease is
+released. With job control that is whatever is left in the command's group, and
+a process meant to outlive the build leaves the group, as daemons do. Without
+it, every process the command started that is still running in the same
+session is ended; a process meant to outlive the build starts a session of its
+own (`setsid`). So under `ssh -t host runquota jobserver -- bash -i`, a
+background job of that shell that is still running when the shell exits is
+ended. Then the lease is finished, with the command's CPU totals, and released,
 which returns every slot to the host (or to the parent) whatever the tokens'
 fate.
 

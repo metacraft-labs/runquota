@@ -88,7 +88,7 @@
 ## two one-second children, so a minute or two on a loaded host.
 
 when defined(posix):
-  import std/[json, math, os, random, tempfiles, unittest]
+  import std/[json, math, os, random, strutils, tempfiles, unittest]
 
   import ../../benchmarks/lib/runquota_overhead_gate
   import ../../benchmarks/lib/runquota_overhead_gate/process_cost
@@ -175,6 +175,22 @@ when defined(posix):
       $outcome.rounds.len & " rounds"
 
   suite "measurement overhead gate":
+    test "--cli-off compares two launcher builds on run-64 alone":
+      # The arms then differ only by the OFF arm's CLI: both take the
+      # baseline measurements (not the measurement under test), and a switch
+      # or another case is refused. Mutation: armMeasurementSet ignoring
+      # --cli-off (the ON arm would add every measurement).
+      let cfg = parseGateArgs(["--case=run-64", "--cli=/new/runquota",
+        "--cli-off=/old/runquota"])
+      check cfg.cliOffBin == "/old/runquota"
+      check armMeasurementSet(cfg, armOff) == armMeasurementSet(cfg, armOn)
+      check armMeasurementSet(cfg, armOn) == cfg.baseline
+      check "/old/runquota" in run64Script(cfg.cliOffBin)
+      for bad in [@["--case=run-64", "--cli-off=/x", "--switch=cgroups"],
+                  @["--case=synthetic", "--cli-off=/x"]]:
+        expect ValueError:
+          discard parseGateArgs(bad)
+
     test "the first round alone would hide the injected overhead":
       # The premise of the falsifying mutation, checked rather than assumed:
       # in round 0 the OFF arm runs first and is disturbed, so the ON arm
@@ -287,3 +303,9 @@ when defined(posix):
         for r in outcome.rounds:
           check r.offWall > 0 and r.onWall > 0
           check r.offCpu > 0 and r.onCpu > 0
+
+when not defined(posix):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_overhead_gate_detects_overhead", "POSIX",
+    "its real-process case times children through the POSIX wait4 rusage path")

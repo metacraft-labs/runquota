@@ -264,6 +264,20 @@ type
     supplied*: bool
     memoryBytes*: uint64
 
+  IoChoice* = enum
+    ## Who chose a request's I/O class (Build-Engine-And-Scheduler.md,
+    ## § Resource Vectors, "The learned I/O class", amended 2026-12-01).
+    icNone
+      ## Nobody: an oblivious client. The daemon applies the class it
+      ## learned for the command to a request that arrives as `normal`.
+    icDeclared
+      ## The client declared ``resources.ioClass`` (`--io-class`), `normal`
+      ## included: used as sent, and charged IO slots as before.
+    icLearned
+      ## The client sends the class it LEARNED (``learnedIoClass``), which
+      ## is judged by the I/O pressure gate only and charges no IO slot;
+      ## ``resources.ioClass`` stays as declared (normal).
+
   WidthRange* = object
     ## A request's CPU as a RANGE (negotiated widths). The daemon grants the
     ## widest value in ``minMilli .. preferredMilli`` that is free, at least
@@ -286,6 +300,11 @@ type
       ## daemon predicts the running leases' tails leave free) at a lower
       ## scheduling weight, and so may be given one. Only a launcher that
       ## lowers the tree's weight may set it; an older daemon ignores it.
+    ioChoice*: IoChoice
+    learnedIoClass*: IoClass
+      ## With ``icLearned``: `normal` or `io-heavy` (a learned class is never
+      ## exclusive-io). Both travel in the block's flags (bits 2-3), which a
+      ## daemon below `IoMinor` ignores: to it the request is as before.
 
   LeaseRequestMessage* = object
     sessionId*: SessionId

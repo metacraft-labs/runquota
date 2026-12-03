@@ -240,8 +240,34 @@ suite "cgroup placement rules":
       hostSwitchOn = true, isLinux = true).state == crsUnavailable
     check resolveCgroupRoot("", "1:cpu:/x\n", 1000,
       hostSwitchOn = true, isLinux = true).state == crsUnavailable
-    # The host switch: off by default; the variable's explicit root turns
-    # placement on whatever the switch says, and its `off` wins over an on.
+    # A DEFAULT THAT CANNOT BE HAD IS OFF: with the switch on only because
+    # the host file is silent (`switchByDefault`), a host that cannot place
+    # resolves to off with the reason, so nothing is applied or said; one
+    # that can place resolves as before. A switch the file turns on stays
+    # unavailable and reported. Mutation: dropping the conversion (each
+    # unplaceable default then reads unavailable).
+    let byDefault = resolveCgroupRoot("", own, 1000, hostSwitchOn = true,
+      isLinux = true, switchByDefault = true)
+    check byDefault.state == crsDefault
+    check byDefault.path == default.path
+    for (procSelf, uid) in [(own, 1001), ("0::/system.slice/ci.service\n", 1000),
+                            ("1:cpu:/x\n", 1000)]:
+      checkpoint(procSelf & " uid " & $uid)
+      let quiet = resolveCgroupRoot("", procSelf, uid, hostSwitchOn = true,
+        isLinux = true, switchByDefault = true)
+      check quiet.state == crsOff
+      check "on by default only where this host can place trees" in
+        quiet.reason
+      check resolveCgroupRoot("", procSelf, uid, hostSwitchOn = true,
+        isLinux = true).state == crsUnavailable
+    # An explicit root, or `off`, is never a default.
+    check resolveCgroupRoot("/sys/fs/cgroup/a/b", own, 1000,
+      hostSwitchOn = true, isLinux = true,
+      switchByDefault = true).state == crsExplicit
+    check resolveCgroupRoot("/tmp/x", own, 1000, hostSwitchOn = true,
+      isLinux = true, switchByDefault = true).state == crsUnavailable
+    # The host switch: the variable's explicit root turns placement on
+    # whatever the switch says, and its `off` wins over an on.
     check resolveCgroupRoot("", own, 1000, hostSwitchOn = false,
       isLinux = true).state == crsOff
     let explicit = resolveCgroupRoot("/sys/fs/cgroup/a/b/", own, 1000,

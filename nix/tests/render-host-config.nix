@@ -66,6 +66,11 @@ let
       poolNameWithDot = refused { pools."a.b" = 1; };
       oversubscriptionPercent = refused { admission.oversubscription = "10"; };
       pressureAboveHundred = refused { admission.pressureHigh = "101"; };
+      pressureFloorZero = refused { admission.pressureFloor = 0; };
+      pressureFloorAbove32Bits = refused { admission.pressureFloor = 4294967296; };
+      pressureMaxHoldZero = refused { admission.pressureMaxHold = "0ms"; };
+      pressureHoldGrantsZero = refused { admission.pressureHoldGrants = 0; };
+      pressureHoldGrantsAboveBound = refused { admission.pressureHoldGrants = 1001; };
       benchmarkUserWithQuote = refused { benchmark.allowedUsers = [ "a\"b" ]; };
       benchmarkUserWithComma = refused { benchmark.allowedUsers = [ "a,b" ]; };
       benchmarkHoldZero = refused { benchmark.maxHold = "0m"; };
@@ -101,7 +106,7 @@ let
         reservations.${lib.concatStrings (lib.genList (_: "a") 65)} = { };
       });
       pressureLowAboveDefaultHigh = hostConfig.problems { } (evaluated {
-        admission.pressureLow = "11";
+        admission.pressureLow = "23";
       });
       pressureHighBelowDefaultLow = hostConfig.problems { } (evaluated {
         admission.pressureHigh = "4";
@@ -131,14 +136,49 @@ let
         memoryBytes = 1024;
         reservations.ci.memoryBytes = 2048;
       });
+      # A flag pins only its own dimension, so the other is still judged
+      # (reprobuild-pm issue
+      # 2026-11-21-runquota-nix-modules-skip-the-reservation-check-on-a-machine-flag-the-daemon-ignores-for-it).
+      reservedCpuAboveBudgetUnderAMemoryFlag =
+        hostConfig.problems { extraArgs = [ "--memory-bytes" "1073741824" ]; } (evaluated {
+          cpuMilli = 4000;
+          reservations.ci.cpuMilli = 6000;
+        });
+      reservedMemoryAboveBudgetUnderACpuFlag =
+        hostConfig.problems { extraArgs = [ "--cpu-milli" "8000" ]; } (evaluated {
+          memoryBytes = 1024;
+          reservations.ci.memoryBytes = 2048;
+        });
+      # A `--machine` that does not name `local` leaves the local budget to
+      # the file, and the daemon judges the reservations against it.
+      reservedCpuAboveBudgetUnderAnotherMachine =
+        hostConfig.problems { extraArgs = [ "--machine" "x=1000,1024" ]; } (evaluated {
+          cpuMilli = 4000;
+          reservations.ci.cpuMilli = 6000;
+        });
     };
 
     acceptedByTheTypes = {
-      # A flag wins over the file, so only the daemon knows the budget.
-      reservedAboveFileBudgetUnderAFlag = hostConfig.problems { budgetFromFlags = true; } (evaluated {
-        cpuMilli = 4000;
-        reservations.ci.cpuMilli = 6000;
-      });
+      # A flag wins over the file for its dimension, so only the daemon
+      # knows that budget.
+      reservedCpuAboveFileBudgetUnderACpuFlag =
+        hostConfig.problems { extraArgs = [ "--cpu-milli" "8000" ]; } (evaluated {
+          cpuMilli = 4000;
+          reservations.ci.cpuMilli = 6000;
+        });
+      reservedMemoryAboveFileBudgetUnderAMemoryFlag =
+        hostConfig.problems { extraArgs = [ "--memory-bytes" "4096" ]; } (evaluated {
+          memoryBytes = 1024;
+          reservations.ci.memoryBytes = 2048;
+        });
+      # `--machine local=...` pins the local machine whole.
+      reservedAboveFileBudgetUnderTheLocalMachine =
+        hostConfig.problems { extraArgs = [ "--machine" "local=8000,4096" ]; } (evaluated {
+          cpuMilli = 4000;
+          memoryBytes = 1024;
+          reservations.ci.cpuMilli = 6000;
+          reservations.ci.memoryBytes = 2048;
+        });
       twelveDigitMinutes = hostConfig.problems { } (evaluated {
         admission.maxWait = "999999999999m";
       });

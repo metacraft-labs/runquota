@@ -21,6 +21,10 @@
 ## THE OTHER STAND-IN: host memory is read from a scratch directory laid
 ## out as `/proc` (`RUNQUOTA_PROC_ROOT` with `RUNQUOTA_ENDPOINT_SCOPE=private`,
 ## the daemon's own test hook), so the figures are exact and change on cue.
+## The CPU pressure input is pinned to a zero-pressure file in the same
+## scratch directory through the daemon's supported `cpuPressureFile`
+## override (`--cpu-pressure-file`), so no hold here depends on the shared
+## host's load.
 ##
 ## Each case names the change that makes it fail.
 
@@ -31,6 +35,8 @@ import runquota_daemon {.all.}
 import runquota_daemon/host_config
 import runquota_daemon/capacity_metrics
 import runquota_ipc
+
+import ../../../tests/support/pinned_cpu_pressure
 
 const
   GiB = 1024'u64 * 1024'u64 * 1024'u64
@@ -89,6 +95,7 @@ proc testDaemon(root: string; extraHostConfig = ""): RunQuotaDaemon =
   config.observationDbPath = root / "observations.db"
   config.hostConfigPath = root / "runquotad.toml"
   config.writeStatsDisabled = true
+  config.cpuPressureFile = writeZeroCpuPressure(root)
   let host = readHostConfig(config.hostConfigPath)
   config.resolveBudget(host)
   config.admissionMaxWaitMillis = MaxWaitMillis
@@ -543,6 +550,7 @@ when defined(linux):
       config.observationDbPath = root / "observations.db"
       config.hostConfigPath = root / "absent.toml"
       config.writeStatsDisabled = true
+      config.cpuPressureFile = writeZeroCpuPressure(root)
       var daemon = initDaemon(config)
       daemon.sessions[1'u64] = SessionRow(id: sessionId(1'u64),
         name: "alice", peer: userPeer(alice))
@@ -873,3 +881,9 @@ when defined(linux):
       check daemon.state(a) == leaseStateGranted
       check daemon.state(b) == leaseStateQueued
       removeDir(root)
+
+when not defined(linux):
+  import ../../../tests/support/reasoned_skip
+  platformUnavailable(
+    "t_host_memory_set_aside", "Linux",
+    "host memory is read from a scratch directory laid out as /proc (RUNQUOTA_PROC_ROOT), the Linux reader's test hook")

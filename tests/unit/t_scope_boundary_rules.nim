@@ -28,6 +28,7 @@
 ## `host_id` needs root or a container, and the single-uid substitute below
 ## is labelled as a substitute rather than passed off as the clause.
 
+import ../support/reasoned_skip
 import private_broker_owner
 import std/[os, strutils, unittest]
 
@@ -341,7 +342,7 @@ else:
         "a directory that is not there yet is not a refusal",
         "connecting through a widened directory is REFUSED at attach time"]:
       test name:
-        skip()
+        skipBecause("the rendezvous directory, its group and its modes do not exist on Windows, where the endpoint is a named pipe")
 
 template segmentFileCase(body: untyped) =
   ## The on-disk half of a segment case: POSIX file modes, or the DACL's

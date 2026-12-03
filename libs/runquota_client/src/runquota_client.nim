@@ -110,8 +110,12 @@ proc withWidthRange*(request: ResourceRequest; minimum, preferred: MilliCpu;
   ## daemon's CPU budget, so it does not ask for the impossible).
   result = request
   result.resources.cpu = preferred
+  # The I/O choice travels in the same block's flags: a range set after
+  # `withIoClass` or `withLearnedIoClass` keeps it.
   result.width = WidthRange(present: true, minMilli: minimum.value,
-    preferredMilli: preferred.value, resizable: resizable)
+    preferredMilli: preferred.value, resizable: resizable,
+    ioChoice: request.width.ioChoice,
+    learnedIoClass: request.width.learnedIoClass)
 
 proc acceptingReclaimed*(request: ResourceRequest): ResourceRequest =
   ## Says this client may be given a RECLAIMED grant: one admitted at the
@@ -129,6 +133,35 @@ proc acceptingReclaimed*(request: ResourceRequest): ResourceRequest =
       minMilli: request.resources.cpu.value,
       preferredMilli: request.resources.cpu.value)
   result.width.acceptsReclaimed = true
+
+proc ensureWidthBlock(request: var ResourceRequest) =
+  ## A request for one CPU value gets a block with both ends equal, so a
+  ## flag can travel (as ``acceptingReclaimed`` does).
+  if not request.width.present:
+    request.width = WidthRange(present: true,
+      minMilli: request.resources.cpu.value,
+      preferredMilli: request.resources.cpu.value)
+
+proc withIoClass*(request: ResourceRequest; io: IoClass): ResourceRequest =
+  ## DECLARES the request's I/O class (`--io-class`): `io-heavy` and
+  ## `exclusive-io` are charged IO slots as they always were, and the
+  ## daemon applies no learned class over it, a declared `normal` included.
+  ## A daemon below `IoMinor` reads only the class, as before.
+  result = request
+  result.resources.ioClass = io
+  result.ensureWidthBlock()
+  result.width.ioChoice = icDeclared
+
+proc withLearnedIoClass*(request: ResourceRequest;
+                         learned: IoClass): ResourceRequest =
+  ## Sends the class this client LEARNED for the command (from RunQuota's
+  ## figures): judged by the I/O pressure gate only, never charged an IO
+  ## slot. ``learned`` is `normal` or `io-heavy`; exclusivity is only ever
+  ## declared, so `exclusive-io` is sent as `io-heavy`.
+  result = request
+  result.ensureWidthBlock()
+  result.width.ioChoice = icLearned
+  result.width.learnedIoClass = (if learned == ioNormal: ioNormal else: ioHeavy)
 
 proc benchmarkRequest*(request: ResourceRequest): ResourceRequest =
   result = request
@@ -377,13 +410,7 @@ proc connectForClass*(className: string; endpoint = defaultEndpoint();
   if problem.len > 0:
     raiseClassRefused("", className, "the class " & classEnvVarName &
       " names is invalid: " & problem)
-  var classSocket: Endpoint
-  try:
-    classSocket = classEndpoint(endpoint, className)
-  except ClassEndpointError as error:
-    raiseClassRefused(classSocketPathFor(endpoint.path, className,
-      endpoint.kind, endpoint.rendezvousPath), className, error.msg)
-  if not classSocketExists(classSocket):
+  proc fallbackToSharedEndpoint(why: string): RunQuotaClient =
     # NO SOCKET FOR THE CLASS: the shared endpoint, where a daemon with
     # class sockets answers that the host declares no such class and one
     # that predates them serves the class as at minor 12. No daemon there
@@ -391,10 +418,17 @@ proc connectForClass*(className: string; endpoint = defaultEndpoint();
     try:
       return connect(endpoint, clientName, clientVersion)
     except CatchableError as error:
-      raiseClassRefused(classSocket.path, className,
-        "there is no socket for the class, and no daemon answered at the " &
-        "shared endpoint " & endpoint.path & " either (" &
+      raiseClassRefused("", className, why & ", and no daemon answered " &
+        "at the shared endpoint " & endpoint.path & " either (" &
         error.msg.strip() & ")")
+  var classSocket: Endpoint
+  try:
+    classSocket = classEndpoint(endpoint, className)
+  except ClassEndpointError as error:
+    raiseClassRefused(classSocketPathFor(endpoint.path, className,
+      endpoint.kind, endpoint.rendezvousPath), className, error.msg)
+  if not classSocketExists(classSocket):
+    return fallbackToSharedEndpoint("there is no socket for the class")
   when defined(posix):
     if classSocket.kind == endpointUnixSocket:
       var info: Stat
@@ -407,6 +441,30 @@ proc connectForClass*(className: string; endpoint = defaultEndpoint();
     result = connect(classSocket, clientName, clientVersion)
   except OSError as error:
     let code = error.errorCode
+    when defined(windows):
+      # A NAMED PIPE'S "EXISTS" CHECK IS ONLY EVER THIS CONNECT ATTEMPT
+      # (`classSocketExists`'s own comment: it cannot list one cheaply, so
+      # its `endpointNamedPipe` arm always answers `true` and leaves the
+      # real check to here). `ERROR_FILE_NOT_FOUND` (2) and
+      # `ERROR_PATH_NOT_FOUND` (3) are that check failing -- no daemon ever
+      # created this class's pipe -- which is exactly the POSIX branch
+      # above treats as "no socket for the class", not a refusal: a
+      # Windows daemon never serves class sockets at all
+      # (`runquota_protocol.ClassSocketsServed`), so naming any class there
+      # used to refuse the connection outright instead of ever reaching
+      # the shared endpoint a real daemon was serving.
+      #
+      # THIS FALLBACK IS WHY, ON WINDOWS, A CLASS IS CLAIMABLE BY ANYONE ON
+      # THE SHARED PIPE, AS AT MINOR 12, UNTIL WINDOWS SERVES CLASS PIPES.
+      # `connectEndpoint`'s owner check (reprobuild-pm
+      # `issues/2026-11-12-the-windows-host-wide-pipe-is-neither-shared-nor-protected-against-squatting.md`)
+      # answers WHICH daemon this client trusts on either pipe; it does not
+      # give classes their own access control on Windows, because there is
+      # no class pipe here for a daemon to serve one on. Any account
+      # already trusted to open the shared pipe at all can register for,
+      # and so claim, any class through it.
+      if code == 2'i32 or code == 3'i32:
+        return fallbackToSharedEndpoint("there is no socket for the class")
     let why =
       if code != 0: osErrorMsg(OSErrorCode(code)).strip()
       else: error.msg.strip()
@@ -1136,9 +1194,20 @@ proc pollNextGrantBounded*(session: var RunQuotaSession;
     raise newException(RunQuotaClientError, session.client[].lastDiagnostic.message)
   GrantPollFrame(kind: grantPollFrame, decisions: session.decodeDecisionBatch(frame))
 
+type
+  QueuedWaitHook* = proc (queuedMillis: int64) {.closure.}
+    ## Called by the `...Waiting` requests after each poll while the request
+    ## stays queued, with how long it has been queued. A caller that talks
+    ## to a person (a terminal) uses it to say the command is waiting for a
+    ## lease rather than hung; it must not touch the session.
+
+proc queuedMillisSince(start: MonoTime): int64 =
+  inMilliseconds(getMonoTime() - start)
+
 proc requestLeaseWaiting*(session: var RunQuotaSession; request: ResourceRequest;
                           pollMillis = 50; maxPolls = 0;
-                          cancelled: proc (): bool {.nimcall, gcsafe.} = nil): RunQuotaLease =
+                          cancelled: proc (): bool {.nimcall, gcsafe.} = nil;
+                          whileQueued: QueuedWaitHook = nil): RunQuotaLease =
   ## Offers `request` and waits for its grant, polling every `pollMillis`.
   ## `cancelled`, when given, is asked before each poll: once it answers
   ## true the wait stops with `RunQuotaClientError` and the request is left
@@ -1146,6 +1215,8 @@ proc requestLeaseWaiting*(session: var RunQuotaSession; request: ResourceRequest
   ## closes it). A caller whose reason to wait can disappear -- the nix
   ## build hook's holder, whose hook went away -- uses it so a queued
   ## request does not outlive that reason until it is granted.
+  ## `whileQueued`, when given, is called after each poll while the request
+  ## stays queued (see `QueuedWaitHook`).
   if not session.active:
     session.client[].lastDiagnostic = diagnostic(diagInvalidArgument, "session is not active")
     raise newException(RunQuotaClientError, session.client[].lastDiagnostic.message)
@@ -1165,6 +1236,7 @@ proc requestLeaseWaiting*(session: var RunQuotaSession; request: ResourceRequest
   if not queued:
     session.client[].lastDiagnostic = diagnostic(diagProtocol, "daemon omitted lease decision")
     raise newException(RunQuotaClientError, session.client[].lastDiagnostic.message)
+  let queuedAt = getMonoTime()
   var polls = 0
   while maxPolls <= 0 or polls < maxPolls:
     if cancelled != nil and cancelled():
@@ -1172,6 +1244,8 @@ proc requestLeaseWaiting*(session: var RunQuotaSession; request: ResourceRequest
         "the wait for a lease grant was cancelled")
       raise newException(RunQuotaClientError,
         session.client[].lastDiagnostic.message)
+    if polls > 0 and not whileQueued.isNil:
+      whileQueued(queuedMillisSince(queuedAt))
     let grants = session.pollNextGrant()
     for grant in grants:
       if grant.clientCandidateId == candidateId and not grant.queued:
@@ -1275,7 +1349,8 @@ proc requestSubLeaseWaiting*(session: var RunQuotaSession; parent: LeaseId;
                              label, commandStatsId: string;
                              cpuMin, cpuPreferred: MilliCpu;
                              memory: Bytes;
-                             pollMillis = 50; maxPolls = 0): RunQuotaLease =
+                             pollMillis = 50; maxPolls = 0;
+                             whileQueued: QueuedWaitHook = nil): RunQuotaLease =
   ## Ask for a sub-lease of `parent` with a CPU range, waiting while the
   ## parent's other sub-leases hold what it needs. The grant's
   ## `resources.cpu` is the width the daemon fitted into the range.
@@ -1325,8 +1400,11 @@ proc requestSubLeaseWaiting*(session: var RunQuotaSession; parent: LeaseId;
       "daemon omitted the sub-lease decision")
     raise newException(RunQuotaClientError,
       session.client[].lastDiagnostic.message)
+  let queuedAt = getMonoTime()
   var polls = 0
   while maxPolls <= 0 or polls < maxPolls:
+    if polls > 0 and not whileQueued.isNil:
+      whileQueued(queuedMillisSince(queuedAt))
     for grant in session.pollNextGrant():
       if grant.clientCandidateId == candidateId and not grant.queued:
         # A later denial (the parent ended while this waited) arrives here
@@ -1747,6 +1825,11 @@ proc supportsFinishTotals*(client: RunQuotaClient): bool =
   ## `HelloOk` reported protocol minor `FinishTotalsMinor` or later.
   client.capabilities.protocolMinor >= FinishTotalsMinor
 
+proc supportsIo*(client: RunQuotaClient): bool =
+  ## Whether the daemon reads a finish's I/O series and wait, and answers
+  ## with learned I/O classes (`IoMinor`).
+  client.capabilities.protocolMinor >= IoMinor
+
 proc supportsMemoryCap*(client: RunQuotaClient): bool =
   ## Whether the daemon computes memory caps and reads what a launcher
   ## reports of one (the `lfCapExceeded` finish, the finish's memory-cap
@@ -1825,8 +1908,12 @@ proc finish*(lease: var RunQuotaLease; outcome = succeeded();
     diagnostic: finishDiagnostic,
     totals: (if carriesTotals: totals else: FinishTotals(known: false)),
     cpuProfile: (if carriesTotals: cpuProfile else: noCpuProfile()),
-    sizing: (if lease.session[].client[].supportsSizing(): sizing
-             else: noFinishSizing()),
+    sizing: (if not lease.session[].client[].supportsSizing():
+               noFinishSizing()
+             elif not lease.session[].client[].supportsIo():
+               # An older daemon refuses the I/O section's presence bit.
+               (var older = sizing; older.ioProfile = noIoProfile(); older)
+             else: sizing),
     wantExpectedDuration: asks,
     memoryCap: (if capSupported: memoryCap
                 else: FinishMemoryCap(present: false))

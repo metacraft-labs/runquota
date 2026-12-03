@@ -6,7 +6,10 @@
 ## ``runquotad`` over a real socket; the load is real CPU burnt and real
 ## pages touched. The deterministic half of the gate — the arithmetic and
 ## the clamp, asserted to the bit — is
-## ``t_observation_store_ambient_attribution``.
+## ``t_observation_store_ambient_attribution``. The one stand-in: each
+## daemon's CPU pressure input is pinned to a zero-pressure file through its
+## supported ``--cpu-pressure-file`` override, so the result does not depend
+## on the shared host's load.
 ##
 ## HOW THE LOAD IS MADE KNOWN. The synthetic load runs as THREADS OF THIS
 ## PROCESS, and the figure it is compared against is this process's own
@@ -105,6 +108,7 @@ import runquota_client
 import runquota_core
 import runquota_observation_store
 import daemon_binary
+import pinned_cpu_pressure
 import scratch_root
 import unwinding_require
 
@@ -935,8 +939,9 @@ suite "ambient_load_attribution":
     let daemon = startProcess(daemonBinary,
       # `--no-write-stats` says "not enabled" explicitly, whatever the
       # default: a capturing daemon here would open the HOST-WIDE store.
-      args = ["--socket", socketPath, "--cpu-milli", "64000",
-              "--memory-bytes", "68719476736", "--no-write-stats"],
+      args = @["--socket", socketPath, "--cpu-milli", "64000",
+               "--memory-bytes", "68719476736", "--no-write-stats"] &
+             pinnedCpuPressureArgs(dir),
       options = {poStdErrToStdOut})
     var load = LoadGenerator()
     try:
@@ -1152,12 +1157,13 @@ suite "ambient_load_attribution":
     # configured cadence allows in the time it has been alive.
     let daemonStartedAt = epochTime()
     let daemon = startProcess(daemonBinary,
-      args = ["--socket", socketPath, "--observation-db", dbPath,
-              "--host-identity-file", dir / "host-id",
-              # Capture is off by default (it costs more than the
-              # measurement budget allows); this test reads what it records.
-              "--measurement", "capture=on",
-              "--ambient-sample-interval-millis", $cadenceMillis],
+      args = @["--socket", socketPath, "--observation-db", dbPath,
+               "--host-identity-file", dir / "host-id",
+               # Capture is off by default (it costs more than the
+               # measurement budget allows); this test reads what it records.
+               "--measurement", "capture=on",
+               "--ambient-sample-interval-millis", $cadenceMillis] &
+             pinnedCpuPressureArgs(dir),
       options = {poStdErrToStdOut})
     var startupLines: seq[string] = @[]
     var rowsWhileRunning: seq[AmbientSampleRow] = @[]
@@ -1424,12 +1430,13 @@ suite "ambient_load_attribution":
       let dbPath = root / (tag & ".sqlite")
       putEnv("RUNQUOTA_SOCKET", socketPath)
       let process = startProcess(binary,
-        args = ["--socket", socketPath, "--observation-db", dbPath,
-                "--host-identity-file", root / "host-id",
-                # Capture is off by default (it costs more than the
-                # measurement budget allows); this test reads what it records.
-                "--measurement", "capture=on",
-                "--ambient-sample-interval-millis", $cadenceMillis],
+        args = @["--socket", socketPath, "--observation-db", dbPath,
+                 "--host-identity-file", root / "host-id",
+                 # Capture is off by default (it costs more than the
+                 # measurement budget allows); this test reads what it records.
+                 "--measurement", "capture=on",
+                 "--ambient-sample-interval-millis", $cadenceMillis] &
+               pinnedCpuPressureArgs(root),
         options = {poStdErrToStdOut})
       # The three startup lines, so the daemon is past initialisation and
       # the sampler has been started before the window opens.

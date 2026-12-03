@@ -148,8 +148,15 @@ proc defaultDaemonConfig*(endpoint = defaultEndpoint();
     predictiveAdmission: false,
     admissionHorizonMillis: DefaultAdmissionHorizonMillis,
     pressureHighPct: DefaultPressureHighPct,
+    pressureMaxHoldMillis: DefaultPressureMaxHoldMillis,
+    pressureHoldGrantsLimit: 0'u32,
     pressureLowPct: DefaultPressureLowPct,
     cpuPressureFile: DefaultCpuPressureFile,
+    ioPressureHighPct: DefaultIoPressureHighPct,
+    ioPressureLowPct: DefaultIoPressureLowPct,
+    ioHeavyRateBytes: DefaultIoHeavyRateBytes,
+    ioPressureFile: DefaultIoPressureFile,
+    ioPressureOn: measureIoPressure in defaultMeasurements(),
     hostBusyFile: ""
   )
 
@@ -181,6 +188,8 @@ proc daemonMeasurements*(config: DaemonConfig): MeasurementSet =
     result.incl(measureAmbientSampling)
   if config.metricsTextfilePath.len > 0:
     result.incl(measureMetricsExport)
+  if config.ioPressureOn:
+    result.incl(measureIoPressure)
 
 proc applyDaemonMeasurementSwitches*(config: var DaemonConfig;
                                      switches: openArray[string]): string =
@@ -220,6 +229,7 @@ proc applyDaemonMeasurementSwitches*(config: var DaemonConfig;
   if measureMetricsExport in namedOn and config.metricsTextfilePath.len == 0:
     return "--measurement metrics-export=on needs --metrics-textfile PATH"
   config.captureOn = measureCapture in measurements
+  config.ioPressureOn = measureIoPressure in measurements
   if measureAmbientSampling notin measurements:
     config.ambientSampleIntervalMillis = 0
   if measureMetricsExport notin measurements:
@@ -237,7 +247,15 @@ proc applyPredictiveKeys(config: var DaemonConfig; host: HostConfig) =
   config.admissionHorizonMillis =
     host.admissionHorizonMillis.get(DefaultAdmissionHorizonMillis)
   config.pressureHighPct = host.pressureHighPct.get(DefaultPressureHighPct)
+  config.pressureFloorMilli = host.pressureFloorMilli.get(0'u32)
+  config.pressureMaxHoldMillis =
+    host.pressureMaxHoldMillis.get(DefaultPressureMaxHoldMillis)
+  config.pressureHoldGrantsLimit = host.pressureHoldGrantsLimit.get(0'u32)
   config.pressureLowPct = host.pressureLowPct.get(DefaultPressureLowPct)
+  config.ioPressureHighPct =
+    host.ioPressureHighPct.get(DefaultIoPressureHighPct)
+  config.ioPressureLowPct = host.ioPressureLowPct.get(DefaultIoPressureLowPct)
+  config.ioHeavyRateBytes = host.ioHeavyRateBytes.get(DefaultIoHeavyRateBytes)
   # `[memory]`, the memory-heavy grant rule's floor and levels: file-only
   # keys like the ones above, recomputed on every reload.
   config.memoryFloorBytes = host.memoryFloorBytes.get(DefaultMemoryFloorBytes)
@@ -383,6 +401,16 @@ proc applyClassKeys(config: var DaemonConfig; host: HostConfig) =
   config.memoryCapFactorMilli =
     host.memoryCapFactorMilli.get(DefaultMemoryCapFactorMilli)
 
+proc localMachinePinned*(config: DaemonConfig): bool =
+  ## Whether a `--machine local=...` flag pinned the local machine. Only
+  ## then are its figures the budget in force and the file's `[machine]`
+  ## keys without effect: a `--machine` that names other machines leaves the
+  ## local budget to `--cpu-milli`, `--memory-bytes`, the file and the
+  ## defaults. (`normalizeTopology` adds a `local` machine only when no
+  ## `--machine` was given, so with the flag set a `local` entry is the
+  ## flag's.)
+  config.budgetFlags.machines and config.machines.hasKey(DefaultMachineId)
+
 proc resolveBudget*(config: var DaemonConfig; host: HostConfig) =
   ## The budget from the bottom up: the built-in defaults, then `host`, then
   ## the flags in `config.budgetFlags`. Used at start and by every reload, so
@@ -416,6 +444,17 @@ proc resolveBudget*(config: var DaemonConfig; host: HostConfig) =
     if flags.cpuSlots.isSome: flags.cpuSlots.get
     elif host.cpuMilli.isSome: milliCpu(host.cpuMilli.get)
     else: config.builtinCpuSlots
+  # A `--machine local=...` flag pins the local machine whole: its figures
+  # are the budget in force (`normalizeTopology` copies them over this
+  # budget at start), and the file's `[machine]` keys size nothing
+  # (`pinnedKeys` reports `machine`). Taken here, so the reservations below
+  # are judged against the budget the daemon will admit against, at start
+  # and on reload alike. A `--machine` that names other machines only
+  # leaves the local budget to the flags, the file and the defaults above.
+  if config.localMachinePinned:
+    let local = config.machines[DefaultMachineId]
+    config.cpuSlots = local.cpuSlots
+    config.memoryBytes = local.memoryBytes
   # RESERVATIONS MUST FIT THE BUDGET IN FORCE, judged against the budget
   # this resolution arrives at (a flag may pin it below the file's). A file
   # whose reservations do not fit is refused like a file that does not
@@ -853,6 +892,7 @@ proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
   effectiveConfig.observationDbPath = effectiveObservationDbPath(config)
   result = RunQuotaDaemon(
     config: effectiveConfig,
+    ioPressureReader: initIoPressureReader(effectiveConfig.ioPressureFile),
     state: dsStarting,
     namespaces: currentNamespaces(),
     nextSessionId: 1'u64,
@@ -2139,6 +2179,37 @@ proc waitingDiagnostic(daemon: var RunQuotaDaemon;
   if daemon.memoryPass.held.hasKey(lease.id.value):
     # Held by the memory-heavy grant rule in this pass: its figures.
     return daemon.memoryPass.held[lease.id.value]
+  if lease.id.value in daemon.gateHeldIds and
+      lease.id.value in daemon.ioGateHeldIds:
+    # Held by both gates: the one timer lets it through past both.
+    return diagnostic(diagDenied, "waiting on CPU and I/O pressure",
+      "the CPU pressure gate is closed (last reading " &
+      $daemon.cpuPressure.lastSample.someAvg10Pct & "%) and so is the I/O " &
+      "pressure gate (last reading " &
+      $daemon.ioPressure.lastSample.someAvg10Pct & "%, and this request is " &
+      $lease.effectiveIoClass & (if lease.ioClassLearned: ", learned" else: "") &
+      "); a request held for admission.pressure-max-hold is let through, " &
+      "admission.pressure-hold-grants of them per interval")
+  if lease.id.value in daemon.ioGateHeldIds:
+    # Held by the I/O pressure gate: the disk is saturated and this request
+    # would add to its queue. Work that is not I/O-heavy goes ahead.
+    return diagnostic(diagDenied, "waiting on I/O pressure",
+      "the I/O pressure gate is closed (it closed above " &
+      "admission.io-pressure-high and opens below admission.io-pressure-low; " &
+      "last reading " & $daemon.ioPressure.lastSample.someAvg10Pct &
+      "%) and this request is " & $lease.effectiveIoClass &
+      (if lease.ioClassLearned: " (learned for its command)" else: "") &
+      "; a request held for admission.pressure-max-hold is let through, " &
+      "admission.pressure-hold-grants of them per interval")
+  if lease.id.value in daemon.gateHeldIds:
+    # Fits the ledger, held by the CPU pressure gate.
+    return diagnostic(diagDenied, "waiting on CPU pressure",
+      "the CPU pressure gate is closed (it closed above " &
+      "admission.pressure-high and opens below admission.pressure-low; " &
+      "last reading " & $daemon.cpuPressure.lastSample.someAvg10Pct &
+      "%) and RunQuota's leases hold at least admission.pressure-floor; " &
+      "a request held for admission.pressure-max-hold is let through, " &
+      "admission.pressure-hold-grants of them per interval")
   if daemon.memoryPass.active and lease.id.value notin daemon.memoryPass.reached and
       lease.queueDiagnostic.message in ["waiting on host memory",
         "waiting on host memory pressure"]:
@@ -2517,6 +2588,47 @@ proc metricsTextfileJson(config: DaemonConfig): string =
     ",\"last_error\":" & (let e = metricsError();
       if e.len == 0: "null" else: jsonEscape(e)) & "}"
 
+proc effectivePressureFloorMilli(daemon: RunQuotaDaemon): uint64 =
+  ## `admission.pressure-floor`, or its default: a quarter of the CPU
+  ## budget, at least one slot.
+  if daemon.config.pressureFloorMilli > 0'u32:
+    uint64(daemon.config.pressureFloorMilli)
+  else:
+    max(uint64(SlotMilli), uint64(daemon.config.cpuSlots.value) div 4'u64)
+
+proc effectivePressureHoldGrants(daemon: RunQuotaDaemon): uint32 =
+  ## `admission.pressure-hold-grants`, or its default: one per
+  ## `PressureHoldGrantsPerSlots` CPU slots of the budget, at least
+  ## `MinPressureHoldGrants`.
+  if daemon.config.pressureHoldGrantsLimit > 0'u32:
+    daemon.config.pressureHoldGrantsLimit
+  else:
+    max(MinPressureHoldGrants, uint32(uint64(daemon.config.cpuSlots.value) div
+      (uint64(SlotMilli) * uint64(PressureHoldGrantsPerSlots))))
+
+
+proc pressureHeldIds(daemon: RunQuotaDaemon): seq[uint64] =
+  ## Every request a pressure gate (CPU, I/O or both) held in the last
+  ## pass, once each and in id order: the set `gate_held` counts.
+  for id in daemon.gateHeldIds:
+    result.add(id)
+  for id in daemon.ioGateHeldIds:
+    if id notin daemon.gateHeldIds:
+      result.add(id)
+  result.sort()
+
+proc oldestGateHeldMillis(daemon: RunQuotaDaemon; now: int64): int64 =
+  ## How long the longest-held queued request has waited on the gate; -1
+  ## when none is held.
+  ## Only the requests the last pass held on the gate count: one that
+  ## waits on the ledger now is not waiting on pressure.
+  result = -1'i64
+  for id in daemon.pressureHeldIds():
+    if daemon.leases.hasKey(id):
+      let since = daemon.leases[id].gateHeldSinceMillis
+      if since > 0'i64:
+        result = max(result, now - since)
+
 proc admissionPredictionJson(daemon: RunQuotaDaemon): string =
   ## Predictive admission and the CPU pressure gate, as in force.
   let gate = daemon.cpuPressure
@@ -2536,9 +2648,49 @@ proc admissionPredictionJson(daemon: RunQuotaDaemon): string =
       ",\"detail\":" & jsonEscape(gate.lastSample.detail) &
       ",\"gate_closed\":" & $gate.closed &
       ",\"closures\":" & $gate.closures & "}" &
+    # DECLARED-WIDTH ADMISSION UNDER PRESSURE: the floor below which grants
+    # go on, the bound on a held request's wait, and what the gate held.
+    ",\"pressure_floor_milli\":" & $daemon.effectivePressureFloorMilli() &
+    ",\"pressure_max_hold_millis\":" & $daemon.config.pressureMaxHoldMillis &
+    ",\"pressure_hold_grants\":" & $daemon.effectivePressureHoldGrants() &
+    ",\"gate_held\":" & $daemon.gateHeldInLastPass &
+    ",\"gate_held_leases\":" & (
+      var ids = "["
+      for id in daemon.pressureHeldIds():
+        if ids.len > 1: ids.add(",")
+        ids.add($id)
+      ids & "]") &
+    ",\"gate_oldest_held_millis\":" & (
+      let oldest = daemon.oldestGateHeldMillis(monoMillis());
+      if oldest < 0: "null" else: $oldest) &
+    ",\"gate_timer_grants\":" & $daemon.gateTimerGrants &
     ",\"reclaimed_granted\":" & $daemon.reclaimedGranted &
     ",\"last_reclaim_decision\":" & jsonEscape(daemon.lastReclaimDecision) &
     "}"
+
+proc ioPressureJson(daemon: RunQuotaDaemon): string =
+  ## The I/O pressure gate as in force: whether the signal is measured, its
+  ## source and last reading, the thresholds, the gate's state, and the
+  ## requests it held in the last pass. The timer it shares with the CPU
+  ## gate is reported once, under `admission_prediction`.
+  let gate = daemon.ioPressure
+  let available = gate.read and gate.lastSample.available
+  "{\"measured\":" & $daemon.config.ioPressureOn &
+    ",\"source\":" & jsonEscape(daemon.config.ioPressureFile) &
+    ",\"read\":" & $gate.read &
+    ",\"available\":" & $available &
+    # The 0..100 reading, whatever the platform; on Linux the avg10 of the
+    # PSI line named beside it.
+    ",\"reading_pct\":" &
+      (if available: $gate.lastSample.someAvg10Pct else: "null") &
+    ",\"psi_line\":" & jsonEscape(LinuxIoPressureLine) &
+    ",\"detail\":" & jsonEscape(gate.lastSample.detail) &
+    ",\"high_pct\":" & $daemon.config.ioPressureHighPct &
+    ",\"low_pct\":" & $daemon.config.ioPressureLowPct &
+    ",\"gate_closed\":" & $gate.closed &
+    ",\"closures\":" & $gate.closures &
+    ",\"held\":" & $daemon.ioGateHeldIds.len &
+    ",\"io_heavy_rate_bytes\":" & $daemon.config.ioHeavyRateBytes & "}"
 
 proc virtualMachinesJson(daemon: RunQuotaDaemon): string =
   ## Every registered VM, with what it is charged and why
@@ -2743,6 +2895,7 @@ proc statusJson(daemon: RunQuotaDaemon): string =
       metricsTextfileJson(daemon.config)) &
     ",\"pressure\":" & daemon.pressureJson(psAll, "") &
     ",\"admission_prediction\":" & daemon.admissionPredictionJson() &
+    ",\"io_pressure\":" & daemon.ioPressureJson() &
     # `[machine] write_bytes_per_sec`: reported, never admitted against.
     ",\"write_bytes_per_sec\":" &
       (if daemon.config.writeBytesPerSec > 0: $daemon.config.writeBytesPerSec
@@ -2773,6 +2926,11 @@ proc leasesJson(daemon: RunQuotaDaemon; onlySession = sessionId(0)): string =
       "\"state\":" & jsonEscape(lease.state.stateName) & "," &
       "\"purpose\":" & jsonEscape(lease.purpose.purposeName) & "," &
       "\"resources\":" & inspectionResourceJson(lease.resources) & "," &
+      # THE CLASS THE I/O GATE JUDGES IT BY, beside the one it is charged
+      # by (`resources.io_class`, as the client sent it): a learned class
+      # is judged by the gate only and charges no IO slot.
+      "\"io_class\":" & jsonEscape($lease.effectiveIoClass) & "," &
+      "\"io_class_learned\":" & $lease.ioClassLearned & "," &
       "\"peak_memory_bytes\":" & $lease.peakMemoryBytes & "," &
       "\"process_count\":" & $lease.processCount & "," &
       # WHICH PROCESS A `supervisor_lost` LEASE IS WAITING FOR. Without it an
@@ -2801,6 +2959,7 @@ proc leasesJson(daemon: RunQuotaDaemon; onlySession = sessionId(0)): string =
       # Granted into predicted slack (predictive admission): its tree runs
       # at the lower weight.
       "\"reclaimed\":" & $lease.reclaimed & "," &
+      "\"gate_timer_grant\":" & $lease.grantedOnGateTimer & "," &
       # The registered VM this lease holds the shape of, or null.
       "\"virtual_machine\":" &
         (if daemon.virtualMachines.hasKey(id):
@@ -2812,10 +2971,14 @@ proc leasesJson(daemon: RunQuotaDaemon; onlySession = sessionId(0)): string =
     "}")
   result.add("]}")
 
-proc pinnedKeys*(flags: BudgetFlags): seq[string] =
+proc pinnedKeys*(config: DaemonConfig): seq[string] =
   ## The host-file keys a flag overrides for this launch, in the file's own
-  ## spelling (`HostConfigReloadedMessage.pinnedByFlags`).
-  if flags.machines:
+  ## spelling (`HostConfigReloadedMessage.pinnedByFlags`). The whole
+  ## `machine` table only under `--machine local=...` (`localMachinePinned`):
+  ## a `--machine` for other machines leaves the file's `[machine]` keys
+  ## the local budget, so only `--cpu-milli` and `--memory-bytes` pin them.
+  let flags = config.budgetFlags
+  if config.localMachinePinned:
     result.add("machine")
   else:
     if flags.memoryBytes.isSome:
@@ -2910,7 +3073,7 @@ proc topologyJson(daemon: RunQuotaDaemon): string =
     "\"reloads\":" & $daemon.hostConfigReloads & "," &
     "\"reloads_refused\":" & $daemon.hostConfigReloadsRefused & "," &
     "\"pinned_by_flags\":[")
-  for i, key in daemon.config.budgetFlags.pinnedKeys:
+  for i, key in daemon.config.pinnedKeys:
     if i > 0:
       result.add(",")
     result.add(jsonEscape(key))
@@ -2988,8 +3151,27 @@ proc estimatesJson(daemon: RunQuotaDaemon): string =
       widthsText.add("{\"cpu_milli\":" & $width &
         ",\"expected_duration_millis\":" &
         $estimate.expectedDurationMillis(width) & "}")
+    var ioShapeText = ""
+    if estimate.hasIoShape:
+      for k, value in estimate.ioShape():
+        if k > 0:
+          ioShapeText.add(",")
+        ioShapeText.add($value)
     result.add("{\"key\":" & jsonEscape(key) & "," &
       "\"totals_seen\":" & $estimate.totalsSeen & "," &
+      # The learned I/O figures and the class they give at this host's
+      # `admission.io-heavy-rate`.
+      "\"io_learned\":" & $estimate.ioLearned & "," &
+      "\"conservative_io_rate_bytes\":" &
+        (if estimate.ioLearned: $estimate.conservativeIoRateBytes()
+         else: "null") & "," &
+      "\"conservative_io_wait_permille\":" &
+        (if estimate.ioWaitMeasured: $estimate.conservativeIoWaitPermille()
+         else: "null") & "," &
+      "\"learned_io_class\":" & jsonEscape(
+        $estimate.learnedIoClass(daemon.config.ioHeavyRateBytes)) & "," &
+      "\"io_shape_kib_per_sec\":" &
+        (if estimate.hasIoShape: "[" & ioShapeText & "]" else: "null") & "," &
       "\"conservative_cpu_millis\":" & $estimate.conservativeCpuMillis() & "," &
       "\"profiles_folded\":" & $estimate.profilesFolded & "," &
       "\"contended_skipped\":" & $estimate.contendedSkipped & "," &
@@ -3846,7 +4028,7 @@ proc handleHello(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     connection.sendError(frame.header.requestId, diagnostic(diagDenied,
       verdict.refusal,
       "namespace tokens describe the client; the daemon checks them " &
-        "against the peer's /proc/<pid>/status NSpid and uid_map"))
+        "against the peer's /proc/<pid>/status NSpid, ns/user and uid_map"))
     return false
   let difference = verdict.difference
   if peer.kind != peerIdentityUnavailable and not difference.user and
@@ -3982,7 +4164,9 @@ proc createQueuedLease(daemon: var RunQuotaDaemon; sessionId: SessionId;
     className: daemon.groupFor(session.groupKey).className,
     queuedAtMillis: monoMillis(),
     queuedAtMicros: monoMicros(),
-    requestedAtUnixMillis: unixMillisNow()
+    requestedAtUnixMillis: unixMillisNow(),
+    effectiveIoClass: resources.ioClass,
+    ioClassLearned: false
   )
   daemon.leases[id.value] = result
   daemon.capacity.touchGroup(session.groupKey, result.queuedAtMillis)
@@ -4005,11 +4189,48 @@ proc rangedResources(effective: ResourceVector;
   if width.present:
     result.cpu = milliCpu(width.minMilli)
 
+proc resolveIoClass(daemon: RunQuotaDaemon; lease: var LeaseRow;
+                    width: WidthRange) =
+  ## The class the I/O pressure gate judges a request by
+  ## (Build-Engine-And-Scheduler.md, "The learned I/O class", amended
+  ## 2026-12-01). A class the client DECLARED is used as sent, and is what
+  ## the IO-slot ledger charges (``resources.ioClass``). A class the client
+  ## sent as LEARNED, or the one the daemon learned for the command when
+  ## the client chose none and sent `normal`, sets only the effective class:
+  ## it is never charged, and never lowers a declared class.
+  let choice = if width.present: width.ioChoice else: icNone
+  lease.effectiveIoClass = lease.resources.ioClass
+  lease.ioClassLearned = false
+  if choice == icDeclared or lease.resources.ioClass != ioNormal:
+    return
+  if choice == icLearned:
+    lease.effectiveIoClass = width.learnedIoClass
+    lease.ioClassLearned = true
+    return
+  # NOBODY CHOSE: apply what this daemon learned for the command, so an
+  # oblivious launcher is classed too.
+  if lease.commandStatsId.len == 0 or
+      not daemon.sessions.hasKey(lease.sessionId.value):
+    return
+  let key = estimateTableKey(
+    daemon.sessions[lease.sessionId.value].sessionScope(),
+    lease.commandStatsId)
+  if not daemon.cpuEstimates.hasKey(key):
+    return
+  let estimate = daemon.cpuEstimates[key]
+  if estimate.ioLearned:
+    lease.effectiveIoClass =
+      estimate.learnedIoClass(daemon.config.ioHeavyRateBytes)
+    lease.ioClassLearned = true
+
 proc recordWidth(daemon: var RunQuotaDaemon; id: uint64;
                  width: WidthRange) =
   ## Store a queued host lease's range. While queued its `resources.cpu`
-  ## holds the preferred width; the grant narrows it to what fits.
+  ## holds the preferred width; the grant narrows it to what fits. Its
+  ## effective I/O class is resolved here too, from the same block's flags
+  ## (`resolveIoClass`).
   var lease = daemon.leases[id]
+  daemon.resolveIoClass(lease, width)
   if width.present:
     lease.cpuMinMilli = width.minMilli
     lease.cpuPreferredMilli = width.preferredMilli
@@ -4256,6 +4477,12 @@ proc foldCpuEstimateFromFinish(daemon: var RunQuotaDaemon; lease: LeaseRow;
   var estimate = daemon.cpuEstimates.getOrDefault(key)
   estimate.fold(finish.totals, finish.cpuProfile,
     lease.resources.cpu.value, verdict)
+  # THE I/O FIGURES, from the same finish, in memory with the rest of the
+  # key's estimate: the rate from the totals every finish carries, the
+  # wait share and the shape where the launcher took the series. They are
+  # not published in the shared aggregate table. The daemon applies the
+  # learned class itself (`resolveIoClass`); planning clients send none.
+  estimate.foldIo(finish.totals, finish.sizing.io, finish.sizing.ioProfile)
   daemon.cpuEstimates[key] = estimate
 
 proc openObservationRun(daemon: var RunQuotaDaemon; session: SessionRow) =
@@ -5103,11 +5330,23 @@ proc promoteQueuedSubLeases(daemon: var RunQuotaDaemon): seq[uint64] =
 proc refreshCpuPressure(daemon: var RunQuotaDaemon; now: int64) =
   ## Read the CPU pressure signal into the gate, at most every
   ## `CpuPressureReadIntervalMillis`. Called only where a pass would use
-  ## it (a reclaim-eligible request that does not fit, a lease to widen),
-  ## so an ordinary pass reads nothing.
+  ## it: a reclaim-eligible request that does not fit, a lease to widen, a
+  ## request that fits at or above the pressure floor, and a ranged grant
+  ## (whose width the gate decides). A pass granting fixed widths below the
+  ## floor reads nothing.
   if daemon.cpuPressure.due(now):
     daemon.cpuPressure.observe(readCpuPressure(daemon.config.cpuPressureFile),
       daemon.config.pressureHighPct, daemon.config.pressureLowPct, now)
+
+proc refreshIoPressure(daemon: var RunQuotaDaemon; now: int64) =
+  ## Read the I/O pressure signal into its gate, at most every
+  ## `CpuPressureReadIntervalMillis` (500 ms), and only where a pass has an
+  ## io-heavy or exclusive-io request to judge. With the `io-pressure`
+  ## measurement off nothing is read, and the gate (never read) holds
+  ## nothing.
+  if daemon.config.ioPressureOn and daemon.ioPressure.due(now):
+    daemon.ioPressure.observe(daemon.ioPressureReader.read(),
+      daemon.config.ioPressureHighPct, daemon.config.ioPressureLowPct, now)
 
 proc isHostLeaseHolding(lease: LeaseRow): bool =
   lease.parentLeaseId == 0'u64 and
@@ -5604,6 +5843,129 @@ proc computeSetAside(daemon: var RunQuotaDaemon;
       if shares > high(uint64) - floor: high(uint64) else: shares + floor
 
 
+proc hostChargedCpuMilli(daemon: RunQuotaDaemon): uint64 =
+  ## What the ledger charges every resource-active host lease (granted,
+  ## starting, running, or with its supervisor lost but still charged), in
+  ## milli-CPU. Sub-leases are carved from their parent's charge and are
+  ## not added again.
+  for lease in daemon.leases.values:
+    if lease.parentLeaseId == 0'u64 and lease.state.isResourceActive:
+      result += uint64(lease.resources.cpu.value)
+
+proc isIoHeavy(lease: LeaseRow): bool =
+  ## Whether the I/O pressure gate judges this request: its effective
+  ## class (declared, or learned) is io-heavy or exclusive-io.
+  lease.effectiveIoClass in {ioHeavy, ioExclusive}
+
+proc ioGateInForce(daemon: var RunQuotaDaemon; id: uint64; now: int64): bool =
+  ## Whether the I/O pressure gate holds back this request (reprobuild-pm
+  ## Build-Engine-And-Scheduler.md, § Resource Vectors, "I/O pressure as
+  ## an admission input", approved 2026-12-01), before the shared timer is
+  ## looked at. Only an io-heavy or exclusive-io request is judged, on
+  ## either path (fitting the ledger or admitted into the tail); every
+  ## other request passes, so the CPUs held I/O work would have used go to
+  ## the next request in order (backfill). No floor: a saturated disk is
+  ## the reason to hold I/O-heavy work whoever saturated it. The signal is
+  ## read only here, for such a request, and an open gate or no signal
+  ## (the `io-pressure` measurement off included) holds nothing.
+  if not daemon.leases[id].isIoHeavy:
+    return false
+  daemon.refreshIoPressure(now)
+  daemon.ioPressure.lastSample.available and daemon.ioPressure.closed
+
+proc noteIoGateHeld(daemon: var RunQuotaDaemon; id: uint64) =
+  ## The I/O gate held this request in this pass: named in its queue
+  ## diagnostic and counted under `io_pressure.held`.
+  daemon.ioGateHeldIds.incl(id)
+
+proc gateClosedNow(daemon: RunQuotaDaemon): bool =
+  ## The gate as last read: closed on a signal that was available.
+  daemon.cpuPressure.lastSample.available and daemon.cpuPressure.closed
+
+proc cpuGateInForce(daemon: var RunQuotaDaemon; now: int64;
+                    charged: uint64): bool =
+  ## Whether the CPU pressure gate holds back a request whose minimum fits
+  ## the ledger (reprobuild-pm Build-Engine-And-Scheduler.md, "CPU pressure
+  ## gates declared-width admission too", approved 2026-12-01), before its
+  ## own timer is looked at. ``charged`` is what the ledger charges host
+  ## leases at this point of the pass.
+  ##
+  ## * BELOW THE FLOOR NOTHING IS HELD: while ``charged`` is under
+  ##   `effectivePressureFloorMilli`, a grant goes ahead, so work outside
+  ##   RunQuota cannot shut leased work out. The pressure signal is read
+  ##   only past this check.
+  ## * AN OPEN GATE, OR NO SIGNAL, HOLDS NOTHING.
+  if charged < daemon.effectivePressureFloorMilli():
+    return false
+  daemon.refreshCpuPressure(now)
+  daemon.gateClosedNow()
+
+proc gateTimerGrantsWithin(daemon: RunQuotaDaemon; now: int64): uint32 =
+  ## Timer grants made in the last `pressure-max-hold`, sliding: the
+  ## window ends now, not at a boundary fixed by its first grant.
+  for at in daemon.gateTimerGrantTimes:
+    if now - at < daemon.config.pressureMaxHoldMillis:
+      inc result
+
+proc gateTimerDue(daemon: var RunQuotaDaemon; id: uint64; now: int64;
+                  closedAtMillis: int64): bool =
+  ## NO STARVATION: whether a request the gate holds has waited long enough
+  ## to go past it. Each held request records when the gate first held it
+  ## (`gateHeldSinceMillis`, per request, so reordering by fairness does
+  ## not restart a wait). One whose time has run out may pass while fewer
+  ## than `pressure-hold-grants` passed in the last `pressure-max-hold`
+  ## host-wide (a sliding window, `gateTimerGrantsWithin`); the first such
+  ## requests in admission order that the rest of the pass grants take the
+  ## slots (`noteGateTimerGrant`), so under pressure that never lifts that
+  ## many leases per interval still reach every waiter in order. This only asks: a request then refused
+  ## for host memory has used nothing.
+  ##
+  ## A request that cannot wait (`RequestLease`) is stamped here and
+  ## refused in the same pass, so it never runs long enough to be timed,
+  ## and a client retrying such requests delays no one who waits.
+  ##
+  ## A WAIT COUNTS ONLY FROM THE CURRENT CLOSURE: a request first held
+  ## before the gate last closed waited through an opening (it then waited
+  ## on the ledger, not on pressure), so its time starts again rather than
+  ## letting it past the moment the gate closes anew.
+  ##
+  ## ONE TIMER FOR EVERY GATE THAT HOLDS DECLARED GRANTS. ``closedAtMillis``
+  ## is the EARLIEST closure among the gates holding the request now: its
+  ## wait restarts only when every one of them closed after it began, so a
+  ## second gate closing while the first held it all along does not restart
+  ## it (a gate that flaps each `pressure-max-hold` would otherwise starve
+  ## it). With the CPU gate alone that is the CPU gate's own closure. The
+  ## host-wide window is shared too: gates neither each let
+  ## `pressure-hold-grants` requests
+  ## through per interval nor starve one between them.
+  let since = daemon.leases[id].gateHeldSinceMillis
+  if since == 0'i64 or since < closedAtMillis:
+    daemon.leases[id].gateHeldSinceMillis = max(now, 1'i64)
+    return false
+  let hold = daemon.config.pressureMaxHoldMillis
+  now - since >= hold and
+    daemon.gateTimerGrantsWithin(now) < daemon.effectivePressureHoldGrants()
+
+proc noteGateHeld(daemon: var RunQuotaDaemon; id: uint64) =
+  ## The gate held this request in this pass: counted, and named in its
+  ## queue diagnostic.
+  inc daemon.gateHeldInLastPass
+  daemon.gateHeldIds.incl(id)
+
+proc noteGateTimerGrant(daemon: var RunQuotaDaemon; id: uint64; now: int64) =
+  ## A request goes past the closed gate on its timer: its time joins the
+  ## sliding window (grants older than `pressure-max-hold` leave it), and
+  ## the lease says how it was granted.
+  let hold = daemon.config.pressureMaxHoldMillis
+  var kept: seq[int64]
+  for at in daemon.gateTimerGrantTimes:
+    if now - at < hold:
+      kept.add(at)
+  kept.add(now)
+  daemon.gateTimerGrantTimes = kept
+  inc daemon.gateTimerGrants
+  daemon.leases[id].grantedOnGateTimer = true
+
 proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
                           maxDecisions: uint32): seq[uint64] =
   # ONE HOST MEMORY SAMPLE PER PASS, AT MOST: the first memory-heavy
@@ -5668,15 +6030,28 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
   var waiting = false
   var grantedInPass = initHashSet[uint64]()
 
+  proc closedForRange(daemon: var RunQuotaDaemon; lease: LeaseRow;
+                      minimum: ResourceVector; now: int64): bool =
+    ## Whether a grant must be at its minimum because the gate is closed.
+    ## Only a ranged request asks, and it reads the signal fresh (rate
+    ## limited), so a stale reading never decides its width.
+    if lease.cpuPreferredMilli <= minimum.cpu.value:
+      return false
+    daemon.refreshCpuPressure(now)
+    daemon.gateClosedNow()
+
   proc grantFromFree(daemon: var RunQuotaDaemon; id: uint64;
-                     minimum: ResourceVector): uint32 =
+                     minimum: ResourceVector; atMinimum = false): uint32 =
     ## Grant a queued host lease whose minimum fits: THE WIDEST VALUE IN
     ## THE RANGE THAT IS FREE, at least the minimum. A request with one CPU
-    ## value has both ends equal to it, and is granted exactly that.
+    ## value has both ends equal to it, and is granted exactly that. Under
+    ## a closed CPU pressure gate (``atMinimum``) a ranged request gets its
+    ## minimum: the host is already short of processors.
     var lease = daemon.leases[id]
-    let width = rangedWidth(minimum.cpu.value,
-      max(lease.cpuPreferredMilli, minimum.cpu.value),
-      daemon.freeCpuFor(minimum, lease.className))
+    let width = if atMinimum: minimum.cpu.value
+      else: rangedWidth(minimum.cpu.value,
+        max(lease.cpuPreferredMilli, minimum.cpu.value),
+        daemon.freeCpuFor(minimum, lease.className))
     lease.resources.cpu = milliCpu(width)
     lease.grantCpuMilli = width
     lease.cpuTargetMilli = width
@@ -5712,7 +6087,8 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
           # memory used outside RunQuota. Within its reservation, no
           # set-aside holds it either.
           continue
-        let width = daemon.grantFromFree(candidate.id, minimum)
+        let width = daemon.grantFromFree(candidate.id, minimum,
+          atMinimum = daemon.closedForRange(lease, minimum, now))
         daemon.noteGrantInPass(lease.resources.memory.value)
         reservedPlan.noteGranted(candidate.owner, uint64(width),
           lease.resources.memory.value, candidate.groupKey)
@@ -5744,6 +6120,12 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
   # reclaim-eligible request does not fit, and rebuilt after a grant from
   # free capacity changed what runs.
   var reclaim: ReclaimView
+  # THE CPU PRESSURE GATE ON DECLARED GRANTS: what the ledger charges host
+  # leases as the pass grants, and what the gate held in this pass.
+  var charged = daemon.hostChargedCpuMilli()
+  daemon.gateHeldInLastPass = 0'u64
+  daemon.gateHeldIds.clear()
+  daemon.ioGateHeldIds.clear()
   while promoted < maxDecisions and plan.next(candidate):
     daemon.memoryPass.reached.incl(candidate.id)
     var lease = daemon.leases[candidate.id]
@@ -5762,6 +6144,41 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
       className = lease.className)
     let reclaimable =
       if fitsLedger: 0'u32 else: daemon.reclaimWidth(reclaim, lease, now)
+    # The gate is decided BEFORE host memory, so a request it holds costs
+    # no host memory sample however many passes it waits through; only the
+    # one its timer lets through goes on to the memory check.
+    var onGateTimer = false
+    let heldByCpu = fitsLedger and daemon.cpuGateInForce(now, charged)
+    let heldByIo = (fitsLedger or reclaimable > 0'u32) and
+      daemon.ioGateInForce(candidate.id, now)
+    if heldByCpu or heldByIo:
+      # THE EARLIEST CLOSURE of the gates holding it now: if any of them
+      # has been closed since before the request's time began, the hold
+      # has been continuous, and a closure of the OTHER gate meanwhile
+      # (a CPU gate flapping at 10/5 under a disk that stays saturated)
+      # must not restart the wait, or the request could starve.
+      let closedAt =
+        if heldByCpu and heldByIo:
+          min(daemon.cpuPressure.closedAtMillis,
+            daemon.ioPressure.closedAtMillis)
+        elif heldByCpu: daemon.cpuPressure.closedAtMillis
+        else: daemon.ioPressure.closedAtMillis
+      if not daemon.gateTimerDue(candidate.id, now, closedAt):
+        # HELD BY PRESSURE, not by capacity: the processors are busy with
+        # work the ledger does not see (the CPU gate), or the disk is
+        # saturated and this request is I/O-heavy (the I/O gate). It does
+        # not hold capacity for itself (no `headWaiter`: narrowing a lease
+        # would not help, and the CPUs it would have used go to the next
+        # request, backfill), and nothing is widened while anything waits.
+        if heldByCpu:
+          daemon.noteGateHeld(candidate.id)
+        else:
+          inc daemon.gateHeldInLastPass
+        if heldByIo:
+          daemon.noteIoGateHeld(candidate.id)
+        waiting = true
+        continue
+      onGateTimer = true
     if (fitsLedger or reclaimable > 0'u32) and
         not daemon.hostMemoryAllows(candidate.id, lease.resources):
       # THE LEDGER WOULD GRANT IT, HOST MEMORY DOES NOT. Not held for, as
@@ -5769,7 +6186,11 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
       # memory used outside RunQuota.
       continue
     if fitsLedger:
-      let width = daemon.grantFromFree(candidate.id, minimum)
+      if onGateTimer:
+        daemon.noteGateTimerGrant(candidate.id, now)
+      let width = daemon.grantFromFree(candidate.id, minimum,
+        atMinimum = daemon.closedForRange(lease, minimum, now))
+      charged += uint64(width)
       daemon.noteGrantInPass(lease.resources.memory.value)
       plan.noteGranted(candidate.owner, uint64(width),
         lease.resources.memory.value, candidate.groupKey)
@@ -5791,8 +6212,13 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
         lease.growOrder = daemon.nextQueueOrder
         inc daemon.nextQueueOrder
       daemon.leases[candidate.id] = lease
+      if onGateTimer:
+        # An io-heavy request admitted into the tail past the closed I/O
+        # gate on the shared timer.
+        daemon.noteGateTimerGrant(candidate.id, now)
       daemon.grantQueuedLease(candidate.id, false)
       daemon.noteGrantInPass(lease.resources.memory.value)
+      charged += uint64(width)
       inc daemon.reclaimedGranted
       daemon.noteReclaimed(reclaim, lease.resources, width)
       plan.noteGranted(candidate.owner, uint64(width),
@@ -5985,15 +6411,11 @@ proc reloadHostConfig*(daemon: var RunQuotaDaemon; owner = ""):
   ## told it had no effect.
   let host = readHostConfig(daemon.config.hostConfigPath)
   var next = daemon.config
+  # Raises when the reservations do not fit the budget in force, which
+  # `resolveBudget` takes from a `--machine local=...` flag where there is
+  # one: then `next.cpuSlots`/`memoryBytes` already describe that machine.
   next.resolveBudget(host)
-  if next.budgetFlags.machines:
-    # `--machine` pinned the topology; `config.cpuSlots`/`memoryBytes`
-    # describe its `local` machine (see `normalizeTopology`), not the file.
-    if next.machines.hasKey(DefaultMachineId):
-      let local = next.machines[DefaultMachineId]
-      next.cpuSlots = local.cpuSlots
-      next.memoryBytes = local.memoryBytes
-  elif next.machines.hasKey(DefaultMachineId):
+  if not next.localMachinePinned and next.machines.hasKey(DefaultMachineId):
     var local = next.machines[DefaultMachineId]
     local.cpuSlots = next.cpuSlots
     local.memoryBytes = next.memoryBytes
@@ -6003,13 +6425,6 @@ proc reloadHostConfig*(daemon: var RunQuotaDaemon; owner = ""):
         next.cpuShareGroups.hasKey(group):
       next.cpuShareGroups[group] = cpuShareGroup(group, next.cpuSlots)
   next.hostConfigSource = host.sourcePath
-  # The reservations govern the `local` machine, whose figures a pinned
-  # topology may set apart from the file's.
-  let reservationRefusal = reservationProblem(next.reservations,
-    next.cpuSlots, next.memoryBytes)
-  if reservationRefusal.len > 0:
-    raise newException(HostConfigError, host.sourcePath & ": " &
-      reservationRefusal)
   # THE CLASS SOCKETS LAST, because they are the one part of a reload with
   # an effect outside this process: every check above has passed, so a
   # refusal here is the only way the reload can still fail, and it leaves
@@ -6049,7 +6464,7 @@ proc reloadHostConfig*(daemon: var RunQuotaDaemon; owner = ""):
     memoryBytes: daemon.config.memoryBytes.value,
     cpuMilli: daemon.config.cpuSlots.value,
     pools: pools,
-    pinnedByFlags: daemon.config.budgetFlags.pinnedKeys,
+    pinnedByFlags: daemon.config.pinnedKeys,
     promotedLeases: uint32(promoted.len),
     memoryInUse: usage.memory,
     cpuInUse: usage.cpu)
@@ -6437,10 +6852,14 @@ proc cleanupConnection(daemon: var RunQuotaDaemon; context: ConnectionContext) =
 
 var
   retirementLock: Lock
-    ## Guards the three fields below, and nothing else. The INNERMOST lock:
-    ## `retirementAnswer` takes it while `handleRequest` holds the daemon
-    ## lock, so nothing may take the daemon lock while holding this one, and
-    ## it is never held across any I/O.
+    ## Guards the three fields below, and nothing else. Nearly the
+    ## INNERMOST lock: `retirementAnswer` takes it while `handleRequest`
+    ## holds the daemon lock, so nothing may take the daemon lock while
+    ## holding this one, and it is never held across any blocking I/O. The
+    ## one thing taken under it is the class-socket registry's lock, for the
+    ## idle exit's zero-timeout poll of the listeners
+    ## (`idleWatchSeesQueuedConnection`); that module takes nothing of this
+    ## one, so the order cannot invert.
   retirementRequested = false
     ## A `RetireDaemon` was granted: exit once no client connection is open.
   retirementDecided = false
@@ -6608,6 +7027,35 @@ proc retirementAnswer*(daemon: RunQuotaDaemon; peer: PeerIdentity;
 # it on every path, never waits longer than one slice -- and decides then.
 # It runs only when the flag was given: without it there is nothing to watch
 # and no thread exists, which keeps the provisioned service exactly as it was.
+#
+# A CONNECTION ALREADY QUEUED ON THE LISTENER IS USE. `openClientConnections`
+# counts what the accept loop has admitted, and a client whose `connect(2)`
+# has completed sits in the listener's backlog until the loop takes it. If the
+# period ran out in that instant, the decision used to be taken anyway: the
+# loop then accepted the client only to close it unserved, and the client --
+# which had reached a live daemon -- saw "daemon closed the RQSP connection"
+# before its `HelloOk` (reprobuild-pm
+# `issues/2026-11-25-a-client-connecting-while-the-shared-runquotad-idle-exits-gets-daemon-closed-the-rqsp-connection.md`).
+# So before deciding, the watcher asks the shared listener and every live
+# class listener, with a zero-timeout `poll(2)`, whether a connection is
+# queued; if one is, it does not decide, and restarts the period as if a
+# connection had just ended. The accept loop then admits that connection and
+# counts it; should it never be admitted (its peer vanished and the loop read
+# EOF), the period simply runs again from here.
+#
+# WHAT THIS DOES NOT CLOSE. A connection that completes after the poll and
+# before `serve` closes the listener -- microseconds -- is still closed
+# unserved; only giving up the listener before deciding could close that, and
+# the listener is what the next client must still be able to reach if the
+# decision is not taken. The client is what makes that instant correct: a
+# launcher that is closed before its `HelloOk` treats it as a daemon that is
+# going away (the specification's case 3), waits for this process to exit and
+# starts the next one.
+#
+# POSIX ONLY. A named pipe has no backlog to poll (Windows parks in
+# `ConnectNamedPipe` on one instance), so the Windows daemon keeps the
+# decision as it was. A socket-activated daemon is polled like any other: its
+# listener is still a listening socket, systemd's rather than ours.
 # ---------------------------------------------------------------------------
 
 const idleWatchSliceMillis = 200
@@ -6622,6 +7070,35 @@ var
   idleExitAfterSecondsForLog = 0
     ## The configured period, for the log line. Written by `serve` before the
     ## watcher exists, read only by it.
+  idleWatchListenerFd = -1
+    ## The shared listener's descriptor (`acceptWaitHandle`), or -1 when the
+    ## endpoint offers none to poll. Written by `serve` before the watcher
+    ## exists, read only by it. It stays open for as long as the watcher may
+    ## poll it: `serve` closes the listener either after `stopIdleWatch` has
+    ## joined the watcher, or -- for a retirement -- once `retirementDecided`
+    ## is set, after which the watcher, which polls only under
+    ## `retirementLock` and only while that flag is clear, never polls again.
+
+proc idleWatchSeesQueuedConnection(): bool =
+  ## Whether a client's connection is queued on the shared listener or on a
+  ## live class listener, not yet accepted. Called with `retirementLock`
+  ## held; a zero-timeout `poll(2)`, so it never blocks. `POLLIN` on a
+  ## listening `AF_UNIX` socket means a completed connection is queued
+  ## ([poll(2)](https://man7.org/linux/man-pages/man2/poll.2.html)). A
+  ## listener that reports an error is not read as a client: the accept
+  ## loop's own wait reports it.
+  when defined(posix):
+    if idleWatchListenerFd >= 0:
+      var descriptor = TPollfd(fd: cint(idleWatchListenerFd), events: POLLIN)
+      while poll(addr descriptor, Tnfds(1), 0.cint) < 0:
+        if errno != EINTR:
+          break
+      if (descriptor.revents and POLLIN) != 0:
+        return true
+    return classListenerHasQueuedConnection()
+  else:
+    # Named pipes: nothing queued to see (see the section comment).
+    return false
 
 proc idleWatchMain() {.thread.} =
   {.cast(gcsafe).}:
@@ -6635,7 +7112,13 @@ proc idleWatchMain() {.thread.} =
           return
         if openClientConnections == 0:
           let idleFor = inMilliseconds(getMonoTime() - idleSince)
-          if idleFor >= idleExitAfterMillis:
+          if idleFor >= idleExitAfterMillis and
+              idleWatchSeesQueuedConnection():
+            # A CLIENT IS ALREADY IN THE BACKLOG: not idle. The accept loop
+            # admits it next; until then the period restarts, exactly as
+            # when a connection ends (see the section comment).
+            idleSince = getMonoTime()
+          elif idleFor >= idleExitAfterMillis:
             retirementDecided = true
             decideNow = true
           else:
@@ -6826,6 +7309,9 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       msg.purpose
     )
     daemon.recordWidth(queued.id.value, msg.width)
+    # IT CANNOT WAIT: the CPU pressure gate may refuse it, as a request that
+    # does not fit is refused. It is gone after this pass, so its wait
+    # never runs out and it never takes the gate's timer (`gateTimerDue`).
     discard daemon.tryPromoteQueued(defaultFlowControlLimits().maxLeaseDecisionsPerBatch)
     if daemon.leases[queued.id.value].state != leaseStateGranted:
       let deniedDiagnostic = daemon.leases[queued.id.value].queueDiagnostic
@@ -7820,6 +8306,16 @@ type
     ready: Cond
     stopping: bool
     items: seq[QueuedConnection]
+    idleWorkers: int
+      ## Workers waiting in `dequeueConnection` for a connection to serve. A
+      ## worker that has been signalled stays counted here until it wakes and
+      ## takes one, so `items.len >= idleWorkers` means every idle worker
+      ## already has a queued connection waiting for it.
+    workers: seq[ptr Thread[void]]
+      ## Every worker started, so the shutdown can join them all. Each
+      ## `Thread` is allocated on its own and never moved: Nim's thread
+      ## wrapper keeps the object's address for the thread's whole life, so
+      ## they cannot live in a seq that grows.
 
 var sharedDaemon: SharedDaemon
 var connectionQueue: ConnectionQueue
@@ -8063,27 +8559,112 @@ proc stopMetricsWriter() =
   finally:
     release(metricsLock)
 
+# ---------------------------------------------------------------------------
+# The connection workers: one per open connection, started on demand.
+#
+# WHAT WAS WRONG. A worker serves one connection for that connection's whole
+# life (`handleSharedConnection` reads frames until EOF), and the pool was a
+# fixed `max(4, min(32, countProcessors()))`. The accept loop admitted and
+# queued every connection whether or not a worker was free. Every `repro`
+# invocation holds a connection to the per-user daemon for its whole run
+# (reprobuild-pm `spec/RunQuota-Host-Configuration.md`, "A daemon from another
+# build makes way", "An adopted daemon is held"), so a host with as many
+# concurrent invocations as the pool had workers left the next client's
+# `Hello` queued and never read. It blocked at 0 s CPU until something outside
+# timed it out. Being admitted, the queued connection was also counted as
+# open, so a retiring daemon could never reach zero connections and go
+# (reprobuild-pm
+# `issues/2026-12-03-runquotad-held-connections-exhaust-its-worker-pool-and-hang-every-new-client.md`).
+#
+# WHAT IT IS NOW. `connectionWorkerCount()` workers are started with the
+# daemon, as before, so a burst of short connections pays no thread start.
+# Beyond them, a connection queued while no worker is idle starts a worker of
+# its own (`enqueueConnection`). A worker whose connection ends goes back to
+# waiting and serves the next one, so the pool settles at the largest number
+# of connections that were ever open at once. The bound on that number is the
+# one connections already had: the process's descriptor limit, at which
+# `accept` itself fails.
+#
+# A WORKER THAT CANNOT BE STARTED REFUSES ONE CONNECTION, never all of them.
+# `enqueueConnection` answers false, and the accept loop closes that
+# connection, undoes its admission and counts it as a failed connection with
+# the reason. Its client sees the daemon close the connection, an error it
+# reports, instead of waiting for an answer that will never come.
+# ---------------------------------------------------------------------------
+
 proc connectionWorkerCount(): int =
+  ## The workers started with the daemon. More start as connections need
+  ## them; see the section above.
   max(4, min(32, countProcessors()))
+
+proc connectionWorker() {.thread, gcsafe.}
+  ## Defined below, beside `handleSharedConnection`, which it runs.
 
 proc initConnectionQueue() =
   initLock(connectionQueue.lock)
   initCond(connectionQueue.ready)
   connectionQueue.stopping = false
   connectionQueue.items = @[]
+  connectionQueue.idleWorkers = 0
+  connectionQueue.workers = @[]
 
 proc deinitConnectionQueue() =
   deinitCond(connectionQueue.ready)
   deinitLock(connectionQueue.lock)
 
-proc enqueueConnection(accepted: AcceptedConnection; socketClass = "") =
+proc startConnectionWorkerLocked(failure: var string): bool =
+  ## Starts one more connection worker. The caller holds
+  ## `connectionQueue.lock`: the new thread's first act is to take that lock
+  ## in `dequeueConnection`, so it simply waits until the caller is done. On
+  ## failure, `failure` says why and nothing is left allocated.
+  let worker = cast[ptr Thread[void]](allocShared0(sizeof(Thread[void])))
+  try:
+    createThread(worker[], connectionWorker)
+  except ResourceExhaustedError as error:
+    deallocShared(worker)
+    failure = "cannot start a connection worker: " & error.msg
+    return false
+  connectionQueue.workers.add(worker)
+  true
+
+proc startConnectionWorkers(count: int): int =
+  ## Starts the workers the daemon begins with; returns how many started.
+  ## Called by `serve` before the accept loop exists.
+  acquire(connectionQueue.lock)
+  try:
+    var failure = ""
+    for _ in 0 ..< count:
+      if not startConnectionWorkerLocked(failure):
+        echo "runquotad: " & failure
+        flushFile(stdout)
+        break
+      inc result
+  finally:
+    release(connectionQueue.lock)
+
+proc enqueueConnection(accepted: AcceptedConnection; socketClass: string;
+                       failure: var string): bool =
+  ## Hands an admitted connection to a worker: an idle one when there is one,
+  ## otherwise one started for it. False, with `failure` set, when it cannot
+  ## be served: no worker could be started, or the daemon is stopping. The
+  ## caller then closes the connection and undoes its admission. It is never
+  ## left queued with nobody to read it.
   acquire(connectionQueue.lock)
   try:
     if connectionQueue.stopping:
-      return
+      failure = "the daemon is stopping"
+      return false
+    # Every idle worker is already spoken for by a queued connection, so
+    # this one needs a worker of its own. A worker started here may find that
+    # an idle one served the connection first; it then waits for the next.
+    # One spare worker is cheap, and a connection nobody reads is a hang.
+    if connectionQueue.items.len >= connectionQueue.idleWorkers:
+      if not startConnectionWorkerLocked(failure):
+        return false
     connectionQueue.items.add(QueuedConnection(accepted: accepted,
       socketClass: socketClass))
     signal(connectionQueue.ready)
+    true
   finally:
     release(connectionQueue.lock)
 
@@ -8091,8 +8672,10 @@ proc dequeueConnection(accepted: var QueuedConnection): bool {.gcsafe.} =
   {.cast(gcsafe).}:
     acquire(connectionQueue.lock)
     try:
+      inc connectionQueue.idleWorkers
       while connectionQueue.items.len == 0 and not connectionQueue.stopping:
         wait(connectionQueue.ready, connectionQueue.lock)
+      dec connectionQueue.idleWorkers
       if connectionQueue.items.len > 0:
         accepted = connectionQueue.items[0]
         connectionQueue.items.delete(0)
@@ -8107,6 +8690,22 @@ proc stopConnectionQueue() =
     broadcast(connectionQueue.ready)
   finally:
     release(connectionQueue.lock)
+
+proc joinConnectionWorkers() =
+  ## Joins every worker ever started and frees its `Thread`. After
+  ## `stopConnectionQueue`, which stops any more from starting: the list is
+  ## final once `stopping` is set, so it is copied out under the lock and
+  ## joined outside it (a worker finishing its connection takes the lock).
+  var workers: seq[ptr Thread[void]]
+  acquire(connectionQueue.lock)
+  try:
+    workers = connectionQueue.workers
+    connectionQueue.workers = @[]
+  finally:
+    release(connectionQueue.lock)
+  for worker in workers:
+    joinThread(worker[])
+    deallocShared(worker)
 
 proc noteConnectionFailure(message: string) {.gcsafe.} =
   ## THE ONE PLACE A FAILED CONNECTION IS COUNTED.
@@ -9220,6 +9819,22 @@ proc takeLifetimeLock(endpoint: Endpoint): cint =
     discard endpoint
     -1
 
+proc handToWorker(accepted: AcceptedConnection; socketClass = "") =
+  ## The accept loop's last step for an admitted connection: a worker serves
+  ## it, or it is refused at once. A refused connection is closed, its
+  ## admission given back (which restarts the idle period and, under a
+  ## requested retirement, may decide it), and counted as a failed
+  ## connection with the reason. Its client sees the close instead of a hang
+  ## (see "The connection workers" above).
+  var failure = ""
+  if enqueueConnection(accepted, socketClass, failure):
+    return
+  accepted.close()
+  connectionEnded()
+  noteConnectionFailure("runquota refused a connection" &
+    (if socketClass.len > 0: " on the socket of class " & socketClass
+     else: "") & ": " & failure)
+
 proc serve*(config: DaemonConfig): int =
   # A SOCKET-ACTIVATION HAND-OVER THAT CANNOT BE SERVED IS REFUSED FIRST.
   # The descriptors were addressed to this process, so binding a socket of
@@ -9405,12 +10020,12 @@ proc serve*(config: DaemonConfig): int =
   # caught on the watch's first tick, since the pid was recorded at start
   # (`takeExitWithParentRequest`). See `runquota_daemon/parent_watch`.
   startParentWatch(config.exitWithParentPid)
-  # Nim's thread wrapper borrows the Thread object's address through its exit
-  # cleanup. Allocate every slot before starting workers so sequence growth
-  # cannot move a live worker's storage.
-  var threads = newSeq[Thread[void]](connectionWorkerCount())
-  for i in 0 ..< threads.len:
-    createThread(threads[i], connectionWorker)
+  # The workers the daemon starts with; more start as connections need them
+  # (`enqueueConnection`). With none at all every connection would be refused,
+  # so a daemon that cannot start even one does not serve.
+  if startConnectionWorkers(connectionWorkerCount()) == 0:
+    raise newException(ResourceExhaustedError,
+      "runquotad cannot start any connection worker")
   # THE HOST LINK, both ends, once workers exist (each end takes the daemon
   # lock). Neither can stop the daemon: a listener that cannot bind leaves
   # every VM charged its full shape, a guest whose link fails keeps
@@ -9454,7 +10069,10 @@ proc serve*(config: DaemonConfig): int =
   captureOpenerRunning = true
   # `--idle-exit-after`: after the accept loop's wake is armed, because the
   # decision is delivered through it, and immediately before the `try` whose
-  # `finally` joins it, so no path out of `serve` leaves it running.
+  # `finally` joins it, so no path out of `serve` leaves it running. The
+  # watcher polls the listener for a queued client before it decides, so it
+  # is handed the descriptor the accept loop waits on.
+  idleWatchListenerFd = listener.acceptWaitHandle
   startIdleWatch(config.idleExitAfterSeconds)
   try:
     # A FAILED ACCEPT IS USUALLY THE HOST TALKING, NOT THE LISTENER DYING.
@@ -9507,20 +10125,28 @@ proc serve*(config: DaemonConfig): int =
         if line.len > 0:
           noteConnectionFailure(line)
       for ready in readiness.readyClass:
+        # ADMITTED BEFORE IT IS ACCEPTED, as on the shared listener below:
+        # see the comment there.
+        if shutdownWasRequested() or not admitConnection():
+          stopNow = true
+          break
         var accepted: AcceptedConnection
         try:
           accepted = acceptOnClassSocket(ready.fd)
         except CatchableError as error:
           # A failed accept on a class socket is the peer's or the host's
-          # problem, as on the shared one; it does not end the loop.
+          # problem, as on the shared one; it does not end the loop. The
+          # admission it took is given back.
+          connectionEnded()
           noteConnectionFailure("runquota accept failed on the socket of " &
             "class " & ready.className & ": " & error.msg)
           continue
-        if shutdownWasRequested() or not admitConnection():
+        if shutdownWasRequested():
           accepted.close()
+          connectionEnded()
           stopNow = true
           break
-        enqueueConnection(accepted, ready.className)
+        handToWorker(accepted, ready.className)
       if stopNow:
         break
       # THE SET IS RE-READ AFTER EVERY WAKE: a reload may have added a
@@ -9529,11 +10155,35 @@ proc serve*(config: DaemonConfig): int =
       classListeners = liveClassListeners()
       if not readiness.shared:
         continue
+      # ADMITTED BEFORE IT IS ACCEPTED. The idle watcher decides only when no
+      # connection is counted AND none is queued on a listener; a connection
+      # this loop had taken off the backlog but not yet counted was neither,
+      # and the watcher could decide in that instant and have it closed
+      # unserved (seen once in twenty trials of
+      # `tests/integration/t_idle_exit_queued_connection`). Counting it
+      # first means a waiting client is always one or the other: queued
+      # until this admission, counted from it. A retirement decided before
+      # it leaves the connection queued, and closing the listener closes it,
+      # exactly as accepting and closing it did. An accept that fails gives
+      # the admission back (`connectionEnded`), which restarts the idle
+      # period and, under a requested retirement, may decide it.
+      #
+      # ONLY WHERE THE WAIT ABOVE SAW A QUEUED CONNECTION. A named pipe
+      # offers no descriptor to wait on (`acceptHandle < 0`) and its accept
+      # PARKS until a client arrives; admitting first there would count the
+      # parked accept as an open connection, and no idle exit or retirement
+      # could ever be decided. That endpoint keeps the old order: accept,
+      # then admit.
+      let admittedFirst = acceptHandle >= 0
+      if admittedFirst and not admitConnection():
+        break
       var accepted: AcceptedConnection
       try:
         accepted = listener.acceptNativeConnection()
         consecutiveFailures = 0
       except CatchableError as error:
+        if admittedFirst:
+          connectionEnded()
         if shutdownWasRequested():
           # NOT A FAILURE AND NOT COUNTED AS ONE. An accept that failed
           # while this daemon was already stopping says nothing about the
@@ -9554,14 +10204,17 @@ proc serve*(config: DaemonConfig): int =
         # peer needs, and a peer that connected during a shutdown has to
         # retry against the next daemon whatever this one does.
         accepted.close()
+        if admittedFirst:
+          connectionEnded()
         break
-      if not admitConnection():
-        # RETIREMENT WAS DECIDED between the wait and here. The connection is
-        # closed unserved, exactly like one that arrives during a SIGTERM:
-        # its peer retries against the daemon that follows this one.
+      if not admittedFirst and not admitConnection():
+        # RETIREMENT WAS DECIDED between the wait and here (named pipes
+        # only, see above). The connection is closed unserved, exactly like
+        # one that arrives during a SIGTERM: its peer retries against the
+        # daemon that follows this one.
         accepted.close()
         break
-      enqueueConnection(accepted)
+      handToWorker(accepted)
   finally:
     # A RETIRING DAEMON FREES ITS ENDPOINT FIRST. It decided to go because
     # no client was connected, and the next client is the reason it is
@@ -9600,8 +10253,7 @@ proc serve*(config: DaemonConfig): int =
     # polite.
     uninstallShutdownHandler()
     stopConnectionQueue()
-    for i in 0 ..< threads.len:
-      joinThread(threads[i])
+    joinConnectionWorkers()
     # Both link threads take the daemon lock, so they go before it is taken
     # below and long before it is deinitialised.
     stopVmLinkListener()

@@ -14,7 +14,10 @@
 ##
 ## NO MOCKS. Every arm runs the real ``runquotad`` binary over a real
 ## Unix-domain socket, through the real RQSP client library, against the
-## real SQLite store the daemon wrote.
+## real SQLite store the daemon wrote. The one stand-in is the CPU pressure
+## input, pinned to a zero-pressure file through the daemon's supported
+## `--cpu-pressure-file` override so the result does not depend on the
+## shared host's load.
 ##
 ## MOST OF WHAT IS ASSERTED HERE IS A REFUSAL, deliberately. The write path
 ## is one-way: a refused row is never reported to its sender, so the only
@@ -36,6 +39,7 @@ import runquota_core
 import runquota_observation_store
 import runquota_protocol
 import daemon_binary
+import pinned_cpu_pressure
 import scratch_root
 import daemon_endpoint
 
@@ -83,7 +87,8 @@ proc startDaemon(socketPath, identityFile: string): DaemonHandle =
              # Capture is off by default (it costs more than the
              # measurement budget allows); this test reads what it records.
              "--measurement", "capture=on",
-             "--ambient-sample-interval-millis", "0"],
+             "--ambient-sample-interval-millis", "0"] &
+      pinnedCpuPressureArgs(identityFile.parentDir),
     options = {poStdErrToStdOut})
   for _ in 0 ..< 400:
     if endpointIsBound(socketPath): break

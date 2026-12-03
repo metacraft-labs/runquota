@@ -52,7 +52,12 @@ proc refusal(text: string): string =
   except HostConfigError as err:
     err.msg
 
-proc testDaemon(root: string): RunQuotaDaemon =
+proc testDaemon(root: string;
+                machines: openArray[MachineCapacity] = [];
+                cpuFlag = none(MilliCpu)): RunQuotaDaemon =
+  ## `machines` stands for `runquotad --machine` flags and `cpuFlag` for
+  ## `--cpu-milli`: parsed before the host file is read, as `apps/runquotad`
+  ## does.
   var config = DaemonConfig(
     daemonId: 1'u64,
     cpuSlots: milliCpu(4000),
@@ -69,9 +74,18 @@ proc testDaemon(root: string): RunQuotaDaemon =
     estimateQueueCapacity: 8,
     observationDbPath: root / "observations.db",
     hostConfigPath: root / "runquotad.toml")
+  for machine in machines:
+    config.machines[machine.id] = machine
+    config.budgetFlags.machines = true
+  config.budgetFlags.cpuSlots = cpuFlag
   let host = readHostConfig(config.hostConfigPath)
   config.resolveBudget(host)
   initDaemon(config)
+
+proc machineFlag(id: string; cpuMilli: uint64; memoryBytes: uint64):
+    MachineCapacity =
+  ## What `--machine ID=CPU_MILLI,MEMORY_BYTES` makes of one machine.
+  machineCapacity(id, milliCpu(cpuMilli), bytes(memoryBytes), 8'u32)
 
 suite "reading the class keys":
   test "a reservation table and the target, read":
@@ -237,6 +251,96 @@ suite "reservations against the budget":
     check daemon.config.reservations["ci"].cpuMilli == 1000'u64
     check daemon.config.reservations["ci"].memoryBytes == 0'u64
     check daemon.config.oversubscriptionPermille == 0'u32
+
+suite "reservations against a topology pinned by --machine":
+  # THE BUDGET IN FORCE IS THE `local` MACHINE'S. A `--machine local=...`
+  # flag pins it (`normalizeTopology` copies its figures into the budget),
+  # and the file's `[machine]` keys then size nothing; so the reservations
+  # are judged against the flag's figures, at start exactly as on reload
+  # (reprobuild-pm issue
+  # 2026-11-21-runquota-nix-modules-skip-the-reservation-check-on-a-machine-flag-the-daemon-ignores-for-it).
+
+  test "reservations above the pinned local machine do not start":
+    # Mutation: judging the reservations against the file's `cpu_milli`
+    # starts a daemon whose local machine has 1000m and promised 3000m.
+    let root = scratch("pinned-small")
+    writeFile(root / "runquotad.toml", Head & "[machine]\ncpu_milli = 4000\n" &
+      "[reservation.ci]\ncpu-milli = 3000\n")
+    expect HostConfigError:
+      discard testDaemon(root, [machineFlag(DefaultMachineId, 1000, 8'u64 * GiB)])
+
+  test "reserved memory above the pinned local machine does not start":
+    let root = scratch("pinned-small-memory")
+    writeFile(root / "runquotad.toml", Head &
+      "[machine]\nmemory_bytes = 8589934592\n" &
+      "[reservation.ci]\nmemory-bytes = 4294967296\n")
+    expect HostConfigError:
+      discard testDaemon(root, [machineFlag(DefaultMachineId, 4000, 1'u64 * GiB)])
+
+  test "reservations that fit the pinned local machine start":
+    # Mutation: judging them against the file's smaller `cpu_milli`
+    # refuses a file the budget in force has room for.
+    let root = scratch("pinned-large")
+    writeFile(root / "runquotad.toml", Head & "[machine]\ncpu_milli = 4000\n" &
+      "[reservation.ci]\ncpu-milli = 6000\n")
+    let daemon = testDaemon(root,
+      [machineFlag(DefaultMachineId, 8000, 8'u64 * GiB)])
+    check daemon.config.cpuSlots.value == 8000'u32
+    check daemon.config.reservations["ci"].cpuMilli == 6000'u64
+
+  test "a reload under a pinned local machine judges against it":
+    let root = scratch("pinned-reload")
+    let path = root / "runquotad.toml"
+    writeFile(path, Head & "[machine]\ncpu_milli = 4000\n")
+    var daemon = testDaemon(root,
+      [machineFlag(DefaultMachineId, 8000, 8'u64 * GiB)])
+    writeFile(path, Head & "[machine]\ncpu_milli = 4000\n" &
+      "[reservation.ci]\ncpu-milli = 6000\n")
+    discard daemon.reloadHostConfig()
+    check daemon.config.cpuSlots.value == 8000'u32
+    check daemon.config.reservations["ci"].cpuMilli == 6000'u64
+    writeFile(path, Head & "[reservation.ci]\ncpu-milli = 9000\n")
+    expect HostConfigError:
+      discard daemon.reloadHostConfig()
+    check daemon.config.reservations["ci"].cpuMilli == 6000'u64
+
+  test "a --machine that is not local leaves the file's budget in force":
+    # The issue's own configuration: the module must refuse it at
+    # evaluation, because the daemon refuses it here.
+    let root = scratch("pinned-other")
+    writeFile(root / "runquotad.toml", Head & "[machine]\ncpu_milli = 4000\n" &
+      "[reservation.ci]\ncpu-milli = 6000\n")
+    expect HostConfigError:
+      discard testDaemon(root, [machineFlag("x", 1000, 1024)])
+
+  test "--machine local=... wins over --cpu-milli for the reservations":
+    # Mutation: judging them against `--cpu-milli` refuses a file that fits
+    # the local machine `normalizeTopology` then admits against.
+    let root = scratch("pinned-over-cpu-flag")
+    writeFile(root / "runquotad.toml", Head &
+      "[reservation.ci]\ncpu-milli = 6000\n")
+    let daemon = testDaemon(root,
+      [machineFlag(DefaultMachineId, 8000, 8'u64 * GiB)],
+      cpuFlag = some(milliCpu(1000)))
+    check daemon.config.cpuSlots.value == 8000'u32
+    check daemon.config.reservations["ci"].cpuMilli == 6000'u64
+
+  test "a reload names `machine` pinned only under a local machine":
+    # Mutation: reporting `machine` for any `--machine` tells an operator an
+    # edit of `cpu_milli` had no effect where it is the local budget, and
+    # hides the `--cpu-milli` that does pin it.
+    let local = scratch("pinned-keys-local")
+    writeFile(local / "runquotad.toml", Head & "[machine]\ncpu_milli = 4000\n")
+    var pinned = testDaemon(local,
+      [machineFlag(DefaultMachineId, 8000, 8'u64 * GiB)])
+    check pinned.reloadHostConfig().pinnedByFlags == @["machine"]
+    let other = scratch("pinned-keys-other")
+    writeFile(other / "runquotad.toml", Head & "[machine]\ncpu_milli = 4000\n")
+    var unpinned = testDaemon(other, [machineFlag("x", 1000, 1024)],
+      cpuFlag = some(milliCpu(2000)))
+    let answer = unpinned.reloadHostConfig()
+    check answer.pinnedByFlags == @["machine.cpu_milli"]
+    check answer.cpuMilli == 2000'u32
 
 for root in scratchRoots:
   removeDir(root)

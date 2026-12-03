@@ -54,3 +54,9 @@ when defined(posix):
         20_000'u64
       check completion.totals.durationMillis > 0'u64
       check completion.totals.durationMillis < 60_000'u64
+
+when not defined(posix):
+  import ../../../tests/support/reasoned_skip
+  platformUnavailable(
+    "t_completion_totals", "POSIX",
+    "the totals come from wait4, a POSIX call")

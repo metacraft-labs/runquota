@@ -45,12 +45,14 @@ const CaseNames = [
   "a daemon on a full endpoint file system serves and says why it publishes no table",
   "the same daemon on the same file system with room publishes its table"]
 
+import ../support/reasoned_skip
+
 when not defined(linux):
   import std/unittest
   suite "stats_table_on_a_full_filesystem":
     for name in CaseNames:
       test name:
-        skip()
+        skipBecause("mount namespaces and tmpfs's size limit are Linux's")
 else:
   import std/[os, osproc, posix, streams, strutils, unittest]
 

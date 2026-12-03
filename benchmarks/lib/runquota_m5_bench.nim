@@ -8,6 +8,7 @@ import runquota_process
 import runquota_protocol
 import scratch_root
 import private_broker_owner
+import pinned_cpu_pressure
 
 const FixtureNull = "--fixture-null"
 const FixtureOutput = "--fixture-output"
@@ -169,20 +170,24 @@ proc startDaemon*(socketPath: string;
   ## "Processes A Harness Starts"). The socket directory is the caller's, so
   ## the caller removes it. A `finally` guarded by a flag rather than
   ## `except CatchableError`, so a Defect is covered too.
+  ##
+  ## The CPU pressure input is pinned to a zero-pressure file beside the
+  ## socket through the daemon's supported `--cpu-pressure-file` override
+  ## (`pinned_cpu_pressure`), so no figure depends on the shared host's load.
   if not fileExists(daemonPath()):
     raise newException(OSError, "missing " & daemonPath() & "; run just build first")
   var handedBack = false
   try:
     result = startProcess(
       daemonPath(),
-      args = [
+      args = @[
         "--socket", socketPath,
         # The host state beside the benchmark's socket, never the machine's:
         # a benchmark daemon must not write rows into the host-wide store.
         "--host-identity-file", socketPath.parentDir / "host-id",
         "--cpu-milli", "8000",
         "--memory-bytes", $((8'u64 * 1024'u64 * 1024'u64 * 1024'u64))
-      ],
+      ] & pinnedCpuPressureArgs(socketPath.parentDir),
       options = {poStdErrToStdOut}
     )
     waitForDaemon(socketPath, readyBudgetMillis)

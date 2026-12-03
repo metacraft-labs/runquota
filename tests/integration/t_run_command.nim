@@ -27,6 +27,8 @@
 ## work outside this file and is written as a visible pending test so it
 ## cannot be mistaken for a pass.
 
+import ../support/reasoned_skip
+
 when defined(posix):
   import std/[algorithm, os, osproc, streams, strtabs, strutils, unittest]
 
@@ -344,8 +346,10 @@ when defined(posix):
       # is written when that lands: run a command three times that holds six
       # busy processes, then assert the next `run` (no --width) holds a
       # 6000 milli-CPU lease.
-      skip()
+      skipBecause("not implemented: the daemon records no learned width yet, so `run` has nothing to read")
   stopOwned(daemon)
   removeDir(root)
 else:
-  echo "t_run_command: POSIX only"
+  platformUnavailable(
+    "t_run_command", "POSIX",
+    "its fixtures drive a private runquotad over a Unix-domain socket and POSIX process APIs; the Windows named-pipe daemon has its own tests (t_run_command_windows)")

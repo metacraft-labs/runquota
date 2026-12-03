@@ -67,25 +67,34 @@ struct rq_xunpgen { u_int32_t xug_len; u_int xug_count; u_int64_t xug_gen;
   u_int64_t xug_sogen; };
 
 /* The fds of `pid`: their numbers and PROX_FDTYPE_* types. Returns the
-   count (at most `cap`), or -errno. */
-static int rq_darwin_list_fds(int pid, int *fds, unsigned *types, int cap) {
+   count, or -errno; -E2BIG when they do not all fit in `cap` or in the
+   kernel's answer (a list filled to the brim may have been cut short), so
+   a caller never takes part of the list for all of it. */
+static int rq_darwin_list_fds_room(int pid, int *fds, unsigned *types,
+                                   int cap, int fixed_room) {
   int bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
   if (bytes <= 0) return -(errno ? errno : ESRCH);
-  /* Room for descriptors opened between the two calls. */
-  int room = bytes / (int)sizeof(struct proc_fdinfo) + 32;
+  /* Room for descriptors opened between the two calls (a test may fix
+     it, to make the kernel's answer fill it). */
+  int room = fixed_room > 0 ? fixed_room
+           : bytes / (int)sizeof(struct proc_fdinfo) + 32;
   struct proc_fdinfo *list = calloc((size_t)room, sizeof(struct proc_fdinfo));
   if (list == NULL) return -ENOMEM;
   bytes = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, list,
                        room * (int)sizeof(struct proc_fdinfo));
   if (bytes <= 0) { int e = errno ? errno : ESRCH; free(list); return -e; }
   int n = bytes / (int)sizeof(struct proc_fdinfo);
-  if (n > cap) n = cap;
+  if (n >= room || n > cap) { free(list); return -E2BIG; }
   for (int i = 0; i < n; i++) {
     fds[i] = list[i].proc_fd;
     types[i] = list[i].proc_fdtype;
   }
   free(list);
   return n;
+}
+
+static int rq_darwin_list_fds(int pid, int *fds, unsigned *types, int cap) {
+  return rq_darwin_list_fds_room(pid, fds, types, cap, 0);
 }
 
 /* An AF_UNIX socket fd of `pid`: 1 with its own pcb handle, its peer's
@@ -266,6 +275,9 @@ static int rq_darwin_argmax(void) {
   proc rqListPids(pids: ptr cint; cap: cint): cint {.
     importc: "rq_darwin_list_pids", nodecl.}
   proc rqFdRoom(pid: cint): cint {.importc: "rq_darwin_fd_room", nodecl.}
+  proc rqListFdsRoom(pid: cint; fds: ptr cint; types: ptr cuint; cap,
+                     room: cint): cint {.
+    importc: "rq_darwin_list_fds_room", nodecl.}
   proc rqPidRoom(): cint {.importc: "rq_darwin_pid_room", nodecl.}
   proc rqSocketOwner(pcb, peer: culonglong; uid: var cuint): cint {.
     importc: "rq_darwin_socket_owner", nodecl.}
@@ -283,9 +295,9 @@ static int rq_darwin_argmax(void) {
       ## `fg_flag` bit set by a successful `flock(2)` and never cleared
       ## while the open file lives (`sys_flock`, `bsd/kern/kern_descrip.c`;
       ## `FWASLOCKED`/`FHASLOCK` in `bsd/sys/fcntl.h`).
-    FdListLimit = 1 shl 16
-      ## Descriptors read per process (a process with more is read up to
-      ## this many).
+    FdListLimit = 1 shl 21
+      ## Bound on the descriptors listed (launchd allows about 2^18 per
+      ## process); a longer list is reported as not read, never truncated.
     PidListLimit = 1 shl 17
 
   type
@@ -312,14 +324,31 @@ static int rq_darwin_argmax(void) {
       groups*: seq[int]
 
   proc listFds*(pid: int; ok: var bool): seq[DarwinFd] =
-    ## The open descriptors of `pid`; `ok` false when they could not be
-    ## read (it is gone, or not ours to read).
+    ## The open descriptors of `pid`, all of them; `ok` false when they
+    ## could not be read (it is gone, not ours to read, or has more than
+    ## `FdListLimit` or more than fit in the kernel's answer): never a
+    ## truncated list reported as complete.
     ok = false
-    let room = min(int(rqFdRoom(cint(pid))), FdListLimit)
-    if room <= 0: return
+    let room = int(rqFdRoom(cint(pid)))
+    if room <= 0 or room > FdListLimit: return
     var fds = newSeq[cint](room)
     var types = newSeq[cuint](room)
     let n = rqListFds(cint(pid), addr fds[0], addr types[0], cint(room))
+    if n < 0: return
+    ok = true
+    for i in 0 ..< int(n):
+      result.add(DarwinFd(fd: int(fds[i]), kind: uint32(types[i])))
+
+  proc listFdsForTests*(pid, cap, room: int; ok: var bool): seq[DarwinFd] =
+    ## TEST SEAM for `listFds`'s refusals: `cap` entries of room on this
+    ## side and, when `room` > 0, exactly that many entries in the
+    ## kernel's answer. A cap below the count, or an answer filled to its
+    ## room (which may have been cut short), must be reported as not read.
+    ok = false
+    var fds = newSeq[cint](max(1, cap))
+    var types = newSeq[cuint](max(1, cap))
+    let n = rqListFdsRoom(cint(pid), addr fds[0], addr types[0], cint(cap),
+      cint(room))
     if n < 0: return
     ok = true
     for i in 0 ..< int(n):

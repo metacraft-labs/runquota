@@ -17,6 +17,8 @@
 ##     burners it spawns -- the uncapped control of the same workload uses
 ##     several cores' worth over the same wall-clock window.
 
+import ../support/reasoned_skip
+
 when defined(windows):
   import std/[os, osproc, strutils, times, unittest]
 
@@ -111,8 +113,7 @@ when defined(windows):
     test "cap_bounds_tree_cpu_rate: a one-core --cap holds a multi-burner " &
         "tree near one core, where the uncapped control uses several":
       if cores() < 3:
-        checkpoint "a CPU cap is only observable on a multi-core host"
-        skip()
+        skipBecause("a CPU cap is only observable on a host with at least 3 cores")
       else:
         let burners = min(4, cores() - 1)
         let seconds = "2.0"
@@ -153,4 +154,6 @@ when defined(windows):
         check freeCpuMillis >= capCpuMillis * 2'u64
         check freeCpuMillis.float >= freeWallMillis.float * 2.0
 else:
-  echo "t_windows_job_object_cpu: Windows only"
+  platformUnavailable(
+    "t_windows_job_object_cpu", "Windows",
+    "Job Object CPU accounting is a Windows mechanism")

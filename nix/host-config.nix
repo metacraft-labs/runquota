@@ -30,6 +30,9 @@ let
   positive = types.ints.positive;
   # The reader keeps CPU figures and pool sizes in 32 bits.
   positive32 = types.ints.between 1 4294967295;
+  # `[admission] pressure-hold-grants`: the reader's bound
+  # (`MaxPressureHoldGrants`).
+  holdGrants = types.ints.between 1 1000;
   unsigned32 = types.ints.between 0 4294967295;
 
   # A bare key of the subset (`isBareKey`), which is also the class-name
@@ -47,6 +50,15 @@ let
   };
   # A decimal percentage from 0 to 100, as the file quotes it.
   percent = types.strMatching "(100(\\.0+)?|[1-9]?[0-9](\\.[0-9]+)?)";
+  # A positive byte rate as `parseByteRate` reads it: a whole number, an
+  # optional unit and an optional `/s` (`"64MiB/s"`, `"500MB"`).
+  byteRate =
+    types.addCheck
+      (types.strMatching "[0-9]{1,9} ?([KMG]i?B|[kmg]i?b)?(/s)?")
+      (text: builtins.match "0+ ?([KMG]i?B|[kmg]i?b)?(/s)?" text == null)
+    // {
+      description = "positive byte rate such as \"64MiB/s\" or \"500MB/s\"";
+    };
   # A decimal fraction from 0 to 1 with at most three decimals.
   fraction = types.strMatching "(0(\\.[0-9]{1,3})?|1(\\.0{1,3})?)";
   # The memory-cap factor as the file writes it (a bare number, at most
@@ -86,8 +98,11 @@ let
 
   # `DefaultPressureHighPct` / `DefaultPressureLowPct` of the daemon: the
   # reader fills an absent threshold with them before it compares the two.
-  defaultPressureHigh = "10";
-  defaultPressureLow = "5";
+  defaultPressureHigh = "22";
+  defaultPressureLow = "14";
+  # `DefaultIoPressureHighPct` / `DefaultIoPressureLowPct`, likewise.
+  defaultIoPressureHigh = "60";
+  defaultIoPressureLow = "30";
 
   # `DefaultMemoryWarningPct` / `DefaultMemoryCriticalPct` of the daemon,
   # filled in the same way before `warning` and `critical` are compared.
@@ -123,15 +138,32 @@ let
   # of 64 bits are a refusal to report, not an evaluation that aborts.
   maxInt = 9223372036854775807;
   sum = lib.foldl' (total: next: if total > maxInt - next then maxInt else total + next) 0;
-in
-{
-  path = "/etc/runquota/runquotad.toml";
 
-  # The class sockets a configuration declares, for a module that has
-  # systemd create them (socket activation): one entry per reservation, with
-  # the values the daemon would apply itself. The daemon checks the socket
-  # it is handed against its own reading of the file, so these must agree.
-  inherit classSocketModes;
+  # Which dimensions of the budget `extraArgs` pins, so that the reservations
+  # are judged against a budget this configuration does not hold. Read the
+  # way `runquotad` reads its arguments: a flag and its value are two
+  # arguments. A flag wins over the file for its own dimension only
+  # (`resolveBudget` in `libs/runquota_daemon`): `--cpu-milli` the CPU,
+  # `--memory-bytes` the memory. `--machine local=CPU,MEMORY,...` pins the
+  # local machine whole, both dimensions; a `--machine` that names another
+  # machine leaves the local budget to the file, so it pins nothing here.
+  pinnedBudget =
+    extraArgs:
+    let
+      count = builtins.length extraArgs;
+      # The value each occurrence of `flag` is given.
+      valuesOf =
+        flag:
+        map (i: builtins.elemAt extraArgs (i + 1)) (
+          builtins.filter (i: builtins.elemAt extraArgs i == flag) (lib.range 0 (count - 2))
+        );
+      localMachine = lib.any (lib.hasPrefix "local=") (valuesOf "--machine");
+    in
+    {
+      cpuMilli = localMachine || valuesOf "--cpu-milli" != [ ];
+      memoryBytes = localMachine || valuesOf "--memory-bytes" != [ ];
+    };
+
   classSockets =
     cfg:
     lib.mapAttrsToList (name: class: {
@@ -141,6 +173,30 @@ in
       group = class.socketGroup;
       mode = if class.socketMode == null then "0600" else class.socketMode;
     }) cfg.reservations;
+in
+{
+  path = "/etc/runquota/runquotad.toml";
+
+  # The class sockets a configuration declares, for a module that has
+  # systemd create them (socket activation): one entry per reservation, with
+  # the values the daemon would apply itself. The daemon checks the socket
+  # it is handed against its own reading of the file, so these must agree.
+  inherit classSocketModes;
+  inherit classSockets;
+
+  # The named groups of a configuration's class sockets, each once; a
+  # decimal gid names no group and is left out. A daemon that binds its
+  # class sockets itself can give a socket only a group its account is in,
+  # and refuses to start otherwise, so a module puts its account in each.
+  classSocketGroups =
+    cfg:
+    lib.unique (
+      map (class: class.group) (
+        builtins.filter (class: class.group != null && builtins.match "[0-9]+" class.group == null) (
+          classSockets cfg
+        )
+      )
+    );
 
   # Relative to /etc, for `environment.etc`.
   etcName = "runquota/runquotad.toml";
@@ -189,11 +245,46 @@ in
         horizon = nullable positiveDuration "`[admission] horizon`: the admission horizon, a positive duration.";
         pressureHigh = nullable percent ''
           `[admission] pressure-high`: the CPU pressure, a percentage such as
-          `"10"` or `"2.5"`, above which reclaim and widening stop.
+          `"22"` or `"2.5"`, above which the gate closes: reclaim and
+          widening stop, and declared grants above the floor wait. Unset:
+          `"22"`, about 1.3x load.
         '';
         pressureLow = nullable percent ''
           `[admission] pressure-low`: the CPU pressure below which they
-          resume. Not above `pressureHigh`.
+          resume. Not above `pressureHigh`. Unset: `"14"`, above what a
+          host at about 1.1x load reads.
+        '';
+        pressureFloor = nullable positive32 ''
+          `[admission] pressure-floor`: milli-CPU. While the CPU pressure
+          gate is closed, host leases are still granted while what the
+          ledger charges running host leases is below it. Unset: a quarter
+          of the CPU budget, at least one slot. Rendered quoted.
+        '';
+        pressureMaxHold = nullable positiveDuration ''
+          `[admission] pressure-max-hold`: how long a request the closed
+          gate holds may wait before it is granted at its minimum width
+          anyway, at most `pressureHoldGrants` per such interval. Unset:
+          `"10s"`.
+        '';
+        pressureHoldGrants = nullable holdGrants ''
+          `[admission] pressure-hold-grants`: how many requests whose hold
+          has run out may go past the closed gate in one `pressureMaxHold`
+          interval, host-wide. From 1 to 1000. Unset: one per eight CPU slots
+          of the budget, at least 2. Rendered
+          quoted.
+        '';
+        ioPressureHigh = nullable percent ''
+          `[admission] io-pressure-high`: the I/O pressure (Linux PSI `some`
+          avg10, the disk busy share on macOS and Windows), a percentage,
+          above which io-heavy and exclusive-io requests are held.
+        '';
+        ioPressureLow = nullable percent ''
+          `[admission] io-pressure-low`: the I/O pressure below which they
+          are admitted again. Not above `ioPressureHigh`.
+        '';
+        ioHeavyRate = nullable byteRate ''
+          `[admission] io-heavy-rate`: the learned I/O rate above which a
+          command is learned io-heavy, such as `"64MiB/s"`.
         '';
         oversubscription = nullable fraction ''
           `[admission] oversubscription`: the CPU oversubscription target, a
@@ -223,7 +314,9 @@ in
       enforcement = {
         cgroups = nullable types.bool ''
           `[enforcement] cgroups`: RunQuota's launchers place their trees in
-          cgroups (Linux). Rendered `"on"` or `"off"`.
+          cgroups (Linux). Rendered `"on"` or `"off"`. Unset leaves the
+          default: on on Linux wherever the host can place trees, quietly
+          off where it cannot.
         '';
         jobPriority = nullable types.bool ''
           `[enforcement] job-priority`: the Windows key. The reader accepts
@@ -242,9 +335,13 @@ in
             ])
             ''
               `[enforcement] memoryCap`: what RunQuota's launchers do with each
-              grant's memory cap: nothing (`off`, the daemon's default),
+              grant's memory cap: nothing (`off`, Windows's default),
               measure and report a breach (`advisory`), or kill the tree that
-              passes it (`kill`).
+              passes it (`kill`, the default on Linux and macOS). Unset
+              leaves the platform's default, which each launch narrows:
+              off on Linux without placement, advisory for a derived
+              command id or below a systemd unit where a kill is unsafe.
+              A mode set here is applied as is.
             '';
         memoryCapFactor = nullable memoryCapFactor ''
           `[enforcement] memoryCapFactor`: the factor runquotad multiplies a
@@ -310,15 +407,6 @@ in
     };
   };
 
-  # The `runquotad` flags that set the budget. A flag wins over the file, so
-  # with one in `extraArgs` the reservations are judged against a budget
-  # this configuration does not hold.
-  budgetFlags = [
-    "--cpu-milli"
-    "--memory-bytes"
-    "--machine"
-  ];
-
   # What the reader would refuse although every option is well-formed by
   # itself: the rules it judges across keys, the class names, and an
   # admission order that is empty or lists a key twice. Empty when there is
@@ -330,14 +418,14 @@ in
   # to it (the class names). And a check added to a list type sees each
   # definition by itself, before two modules' lists are joined (the order).
   #
-  # The reservations are compared with the budget only where this
-  # configuration sets one and no flag does (`budgetFromFlags`). Against a
-  # built-in default (a share of the machine's memory, its processor count)
-  # or a `runquotad` flag, only the daemon can judge, and it does: it
-  # refuses the file.
+  # The reservations are compared with the budget one dimension at a time,
+  # only where this configuration sets it and no flag in `extraArgs` pins it
+  # (`pinnedBudget`). Against a built-in default (a share of the machine's
+  # memory, its processor count) or a `runquotad` flag, only the daemon can
+  # judge, and it does: it refuses the file.
   problems =
     {
-      budgetFromFlags ? false,
+      extraArgs ? [ ],
     }:
     cfg:
     let
@@ -345,11 +433,19 @@ in
       high =
         if cfg.admission.pressureHigh == null then defaultPressureHigh else cfg.admission.pressureHigh;
       low = if cfg.admission.pressureLow == null then defaultPressureLow else cfg.admission.pressureLow;
+      ioHigh =
+        if cfg.admission.ioPressureHigh == null then
+          defaultIoPressureHigh
+        else
+          cfg.admission.ioPressureHigh;
+      ioLow =
+        if cfg.admission.ioPressureLow == null then defaultIoPressureLow else cfg.admission.ioPressureLow;
       warning = if cfg.memory.warning == null then defaultMemoryWarning else cfg.memory.warning;
       critical = if cfg.memory.critical == null then defaultMemoryCritical else cfg.memory.critical;
       # The percent type admits only what is also a JSON number.
       number = builtins.fromJSON;
       classes = builtins.attrValues cfg.reservations;
+      pinned = pinnedBudget extraArgs;
       reserved = key: sum (map (class: if class.${key} == null then 0 else class.${key}) classes);
     in
     map (
@@ -364,14 +460,17 @@ in
       lib.optional (number low > number high)
         "hostConfig.admission: pressureLow (${low}) is above pressureHigh (${high}); an unset one is the daemon's default"
     ++
+      lib.optional (number ioLow > number ioHigh)
+        "hostConfig.admission: ioPressureLow (${ioLow}) is above ioPressureHigh (${ioHigh}); an unset one is the daemon's default"
+    ++
       lib.optional (number warning > number critical)
         "hostConfig.memory: warning (${warning}) is above critical (${critical}); an unset one is the daemon's default"
     ++
-      lib.optional (!budgetFromFlags && cfg.cpuMilli != null && reserved "cpuMilli" > cfg.cpuMilli)
+      lib.optional (!pinned.cpuMilli && cfg.cpuMilli != null && reserved "cpuMilli" > cfg.cpuMilli)
         "hostConfig.reservations: the classes reserve ${toString (reserved "cpuMilli")} milli-CPUs, more than cpuMilli (${toString cfg.cpuMilli})"
     ++
       lib.optional
-        (!budgetFromFlags && cfg.memoryBytes != null && reserved "memoryBytes" > cfg.memoryBytes)
+        (!pinned.memoryBytes && cfg.memoryBytes != null && reserved "memoryBytes" > cfg.memoryBytes)
         "hostConfig.reservations: the classes reserve ${toString (reserved "memoryBytes")} bytes, more than memoryBytes (${toString cfg.memoryBytes})";
 
   render =
@@ -400,6 +499,12 @@ in
         ++ entry "horizon" cfg.admission.horizon quoted
         ++ entry "pressure-high" cfg.admission.pressureHigh quoted
         ++ entry "pressure-low" cfg.admission.pressureLow quoted
+        ++ entry "pressure-floor" cfg.admission.pressureFloor (value: quoted (toString value))
+        ++ entry "pressure-max-hold" cfg.admission.pressureMaxHold quoted
+        ++ entry "pressure-hold-grants" cfg.admission.pressureHoldGrants (value: quoted (toString value))
+        ++ entry "io-pressure-high" cfg.admission.ioPressureHigh quoted
+        ++ entry "io-pressure-low" cfg.admission.ioPressureLow quoted
+        ++ entry "io-heavy-rate" cfg.admission.ioHeavyRate quoted
         ++ entry "oversubscription" cfg.admission.oversubscription quoted
       )
       ++ table "[benchmark]" (

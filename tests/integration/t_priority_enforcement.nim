@@ -125,6 +125,7 @@ when defined(linux):
   import cgroup_test_root
   import daemon_binary
   import private_daemon_fixture
+  import runquota_daemon/host_config
 
   proc getpriority(which: cint; who: Id): cint {.importc, header: "<sys/resource.h>".}
   var PRIO_PROCESS {.importc, header: "<sys/resource.h>".}: cint
@@ -493,7 +494,17 @@ when defined(linux):
         check "enforcement: priority enforced" in text
         check "enforcement: reclaimed enforced" in text
         check "enforcement: width-cap enforced" in text
-        check "enforcement: memory-cap admission-only" in text
+        # The memory cap is kill by default on Linux, so with no host file
+        # it is enforced wherever the root has the memory controller.
+        # Mutation: reading an absent key as off -> admission-only.
+        if not fileExists(hostConfigPath):
+          if probeMemory(CgroupRoot(state: crsExplicit,
+              path: testRoot)).available:
+            check "enforcement: memory-cap enforced" in text
+          else:
+            check "enforcement: memory-cap admission-only" in text
+        else:
+          check "enforcement: memory-cap " in text
         let (jsonCode, jsonText) = cli(env, ["status", "--json"])
         check jsonCode == 0
         let parsed = parseJson(jsonText)
@@ -631,3 +642,9 @@ when defined(linux):
     removeDir(scratch)
   except OSError:
     discard
+
+when not defined(linux):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_priority_enforcement", "Linux",
+    "it enforces priority through Linux cgroup v2 weights; macOS has t_macos_priority_enforcement")

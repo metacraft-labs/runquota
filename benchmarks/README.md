@@ -57,17 +57,22 @@ placed, so `reprobuild-64` refuses the switch. Before the rounds the gate
 also times the migration alone (300 children each writing themselves into a
 leaf's `cgroup.procs`) and reports it as `case_details.migration_probe`.
 
-`reprobuild-64` takes plain `--switch=memory-cap` on macOS, where Reprobuild
-applies the cap to its own actions: the OFF arm's engine runs with
-`RUNQUOTA_MEMORY_CAP` unset, the ON arm's with `4G`. That is not `run-64`'s
+`reprobuild-64` takes plain `--switch=memory-cap` on macOS and Linux, where
+Reprobuild applies the cap to its own actions: the OFF arm's engine runs with
+`RUNQUOTA_MEMORY_CAP=none`, the ON arm's with `4G`. That is not `run-64`'s
 `1G`, because the cap applies to every action of the build, Reprobuild's own
 included, and the interface extraction of the fixture's `repro.nim` peaks at
 about 1 GiB. Every round the gate reads the cap the engine's build header says
 its actions ran under (`their memory cap: ...`) and refuses the run unless the
 OFF arm's is off and the ON arm's is `kill at 4G (RUNQUOTA_MEMORY_CAP=4G),
 enforced`. Neither arm inherits
-a memory cap or a parent lease from the gate's own environment. On Linux and
-Windows the case still refuses the switch; use `run-64` there.
+a memory cap or a parent lease from the gate's own environment. On Linux
+each arm's engine gets a cgroup root of its own below your delegated
+subtree (`RUNQUOTA_CGROUP_ROOT`), where a capped action's memory-only leaf
+is placed, removed at the end; without one the engine says the cap is not
+enforced and the gate refuses the run. Only the whole mechanism: the
+stages and `memory-cap:default` are the launchers' and are refused here.
+On Windows the case still refuses the switch; use `run-64` there.
 
 `--switch=memory-cap` judges the Linux per-task memory cap, with placement
 on in BOTH arms (each under a gate-owned root of its own) so only the cap
@@ -77,17 +82,42 @@ exactly one:
 
 | Switch | OFF arm | ON arm |
 |---|---|---|
-| `memory-cap` | `RUNQUOTA_MEMORY_CAP` unset (cap mode off) | `RUNQUOTA_MEMORY_CAP=1G`, every stage |
-| `memory-cap:controller` | `RUNQUOTA_MEMORY_CAP` unset | `1G`, `RUNQUOTA_MEMORY_CAP_STAGE=controller` (`+memory` on the root and the group) |
+| `memory-cap` | `RUNQUOTA_MEMORY_CAP=none` (cap mode off) | `RUNQUOTA_MEMORY_CAP=1G`, every stage |
+| `memory-cap:controller-root` | `RUNQUOTA_MEMORY_CAP=none` | `1G`, `RUNQUOTA_MEMORY_CAP_STAGE=controller-root` (`+memory` on the root only) |
+| `memory-cap:controller` | `RUNQUOTA_MEMORY_CAP=none` | `1G`, `RUNQUOTA_MEMORY_CAP_STAGE=controller` (`+memory` on the root and the group) |
 | `memory-cap:leaf` | `1G`, `controller` | `1G`, `leaf` (a leaf of its own per tree, no limits) |
 | `memory-cap:limits` | `1G`, `leaf` | `1G`, `limits` (`memory.max`, `memory.swap.max`, `memory.oom.group`, and `clone3`) |
 | `memory-cap:classify` | `1G`, `limits` | `1G`, `classify` (the reads at the end of each tree) |
+| `memory-cap:default` (Linux) | `RUNQUOTA_MEMORY_CAP=none` | variable unset: the default, narrowed per launch, through the cached systemd-unit check, at the grant's cap |
 
-The bottom arm leaves `RUNQUOTA_MEMORY_CAP` unset, so the host file the
-launching client reads decides, and a gate host leaves `[enforcement]
-memoryCap` off. `RUNQUOTA_MEMORY_CAP=off` would not do: it lifts the cap
-but, where the host file turns the cap on, still measures the tree in a
-leaf of its own.
+The bottom arm sets `RUNQUOTA_MEMORY_CAP=none`: the cap mode off for the
+run, whatever the host file says. The cap is on by default on Linux and
+macOS, so an unset variable would cap the bottom arm too, and every gate
+client of the other switches runs with `none` as well, so the cap's cost is
+never mixed into theirs. `RUNQUOTA_MEMORY_CAP=off` would not do: it lifts
+the cap but, where the mode is on, still measures the tree in a leaf of its
+own. A `reprobuild-64` run needs an engine built against a RunQuota that
+accepts `none`; an older one refuses the build.
+
+`memory-cap:default` measures what a host gets without choosing a mode:
+the ON arm leaves `RUNQUOTA_MEMORY_CAP` unset, so each launch takes the
+default, and on Linux with placement on and a given command id it reads
+the verdict cached on the systemd units above its root (one extended
+attribute; `systemctl show` when the verdict is older than ten minutes)
+before it caps in kill mode at the cap the daemon granted. Both arms'
+actions run with `--stats-key gate.run64-default`, because a derived
+command id narrows the default to advisory, which never checks the units.
+The gate refuses a host whose `/etc/runquota/runquotad.toml` names a
+`memoryCap` mode (exit 4), and refuses an ON arm that caps in advisory
+mode, which happens where the units above the root make a kill unsafe.
+Its ON rounds run as production does: under the cap learned from the
+warm-up (the factor times the actions' peak, a few MiB here), with
+admission charging the learned figure, while the OFF arm learns nothing. A
+tree killed at that cap fails its round and the run is reported unmeasured
+(exit 5). The probe and the warm-up pay the first `systemctl show`; rounds
+pay one extended-attribute read per launch, except when the cached
+verdict ages past ten minutes during the run, or on a host where neither
+the unit's cgroup nor the user's runtime directory can hold it.
 
 Before the rounds each arm runs one probe through `runquota run` that
 prints what its own cgroup carries, and the gate refuses the run (exit 4)

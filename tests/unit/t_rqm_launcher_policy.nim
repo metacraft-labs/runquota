@@ -27,16 +27,28 @@
 ##   regression" -- and no report without a breach.
 ## * `parseByteSize` / `formatBinaryBytes`: binary suffixes, refusals, one
 ##   decimal.
+## * `narrowedDefaultMemoryCapMode`, the default for one launch when the
+##   host file sets no mode, one assertion per rule: off where the platform
+##   default is off; off on Linux without placement; advisory for a derived
+##   command id; advisory on Linux below an unsafe unit; kill otherwise.
+##   Mutations: dropping the placement rule (a Linux launch without a root
+##   is then kill, and says "not enforced" on every launch), dropping the
+##   derived-key rule (`make help` then caps `make all` with a kill), and
+##   dropping the unit rule (a kill below `OOMPolicy=stop`). And
+##   `narrowsDefault`: unset and `off` take the narrowed default; a size,
+##   a mode or `none` is the run's own. Mutation: narrowing a size.
 ##
 ## NO MOCKS: pure functions over values.
 
-import std/[strutils, unittest]
+import std/[options, strutils, unittest]
 
 import runquota_core
 import runquota_core/byte_sizes
 import runquota_exec
 import runquota_process
 import runquota_protocol
+import runquota_cli_support/run_command
+import runquota_daemon/host_config
 
 const
   MiB = 1024'u64 * 1024'u64
@@ -115,6 +127,26 @@ suite "resolveMemoryCap":
       check kill.capBytes == 2'u64 * GiB and kill.action == mcaKill
       check kill.basis == mcbLearned
 
+  test "none turns the cap mode off for this run, whatever the file says":
+    # The cap is on by default on Linux and macOS, so a run that must have
+    # no cap mechanism at all (the overhead gate's bottom arm) says so.
+    # Unlike `off`, nothing is measured. Mutation: `none` lifts like `off`
+    # (measured where the file has the cap on) -> `measure` is true for
+    # kill and advisory.
+    for mode in [mcmOff, mcmAdvisory, mcmKill]:
+      checkpoint($mode)
+      for grant in [learnedGrant, noGrant]:
+        let r = resolveMemoryCap(grant, mode, "none", false)
+        check r.error.len == 0
+        check r.capBytes == 0'u64 and not r.measure and not r.applies
+        check r.basis == mcbNone
+        check r.reason == "memory cap off for this run (" & MemoryCapEnvVar &
+          "=none)"
+        check r.reason.startsWith("memory cap off")
+    check resolveMemoryCap(learnedGrant, mcmKill, " none ", false).reason ==
+      "memory cap off for this run (" & MemoryCapEnvVar & "=none)"
+    check "none" in resolveMemoryCap(learnedGrant, mcmKill, "NONE", false).error
+
   test "anything else is refused, naming the variable":
     for value in ["on", "OFF", "Kill", "0", "-1G", "1.5G", "2GB", "lots", "1K2"]:
       checkpoint(value)
@@ -128,7 +160,7 @@ suite "resolveMemoryCap":
 
   test "a nested launcher applies no cap, whatever the file and the variable":
     for mode in [mcmOff, mcmAdvisory, mcmKill]:
-      for value in ["", "off", "advisory", "kill", "4G"]:
+      for value in ["", "off", "none", "advisory", "kill", "4G"]:
         checkpoint($mode & " " & value)
         let r = resolveMemoryCap(learnedGrant, mode, value, nested = true)
         check r.error.len == 0
@@ -305,6 +337,83 @@ suite "memoryCapReport":
       treePeakBytes: 1'u64 * GiB), killed = false) == ""
     check memoryCapReport("x", "k", learnedGrant,
       FinishMemoryCap(present: false), killed = false) == ""
+
+suite "the default narrowed for one launch":
+  proc narrowed(os: string; explicitKey = true; placementOff = false;
+                unitUnsafe = ""; placementReason = ""): MemoryCapModeChoice =
+    narrowedDefaultMemoryCapMode(MemoryCapDefaultFacts(os: os,
+      explicitStatsKey: explicitKey, placementOff: placementOff,
+      unitUnsafe: unitUnsafe, placementReason: placementReason))
+
+  test "kill for a given command id where a kill is safe":
+    for os in ["linux", "macos"]:
+      checkpoint(os)
+      let choice = narrowed(os)
+      check choice.mode == mcmKill
+      check choice.reason == ""
+
+  test "off where the platform default is off, whatever else holds":
+    for os in ["windows", "freebsd"]:
+      checkpoint(os)
+      check narrowed(os).mode == mcmOff
+      check narrowed(os, explicitKey = false).mode == mcmOff
+
+  test "Linux without placement: off, quietly, with the reason":
+    let choice = narrowed("linux", placementOff = true,
+      placementReason = "turned off by RUNQUOTA_CGROUP_ROOT=off")
+    check choice.mode == mcmOff
+    check "follows placement, which is turned off by RUNQUOTA_CGROUP_ROOT=off" in
+      choice.reason
+    check narrowed("linux", explicitKey = false, placementOff = true).mode ==
+      mcmOff
+    # macOS has no placement to follow.
+    check narrowed("macos", placementOff = true).mode == mcmKill
+
+  test "a derived command id: advisory, on Linux and macOS":
+    for os in ["linux", "macos"]:
+      checkpoint(os)
+      let choice = narrowed(os, explicitKey = false)
+      check choice.mode == mcmAdvisory
+      check "derived command id" in choice.reason
+
+  test "Linux below an unsafe unit: advisory, naming why":
+    let choice = narrowed("linux",
+      unitUnsafe = "user@1000.service: OOMPolicy=stop")
+    check choice.mode == mcmAdvisory
+    check "OOMPolicy=stop" in choice.reason
+    # A unit is a Linux fact; macOS ignores one.
+    check narrowed("macos", unitUnsafe = "x").mode == mcmKill
+
+  test "only an unset or `off` variable takes the narrowed default":
+    for value in ["", "  ", "off", " off "]:
+      checkpoint(value)
+      check narrowsDefault(value)
+    for value in ["none", "kill", "advisory", "1G", "512M", "junk"]:
+      checkpoint(value)
+      check not narrowsDefault(value)
+
+suite "the placement switch a launcher reads":
+  test "the variable, else the file, else the default by default":
+    # Mutations: passing byDefault false for a silent file (a default the
+    # host cannot have would then be reported unavailable, not off); a
+    # broken file treated as silent (it would turn placement on).
+    var read = 0
+    proc silent(problem: var string): Option[bool] =
+      inc read
+      none(bool)
+    proc fileOn(problem: var string): Option[bool] = some(true)
+    proc fileOff(problem: var string): Option[bool] = some(false)
+    proc broken(problem: var string): Option[bool] =
+      problem = "cannot parse"
+      none(bool)
+    check placementSwitch("/sys/fs/cgroup/x", silent) == (false, false, "")
+    check placementSwitch("off", silent) == (false, false, "")
+    check read == 0                      # the variable decides alone
+    check placementSwitch("", silent) == (DefaultCgroupsOn, true, "")
+    check placementSwitch("  ", silent) == (DefaultCgroupsOn, true, "")
+    check placementSwitch("", fileOn) == (true, false, "")
+    check placementSwitch("", fileOff) == (false, false, "")
+    check placementSwitch("", broken) == (false, false, "cannot parse")
 
 suite "sizes":
   test "parseByteSize takes bytes and binary suffixes, and nothing else":

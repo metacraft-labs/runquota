@@ -287,3 +287,9 @@ when defined(linux):
       finally:
         m1.stopDaemon(s)
       checkNoChildren("runquota_m1_bench.stopDaemon")
+
+when not defined(linux):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_benchmark_daemon_helpers_own_until_ready", "Linux",
+    "the child listing reads /proc; the helpers' code paths are the same on macOS")

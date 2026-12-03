@@ -105,6 +105,7 @@ when defined(posix):
 
 import runquota_core
 import runquota_core/sha256
+import runquota_core/cpu_profile
 
 const
   CgroupRootEnvVar* = "RUNQUOTA_CGROUP_ROOT"
@@ -780,6 +781,25 @@ when defined(linux):
     result = newString(got)
     for i in 0 ..< got: result[i] = value[i]
 
+  proc readCgroupRecord*(dir, name: string): string =
+    ## A RunQuota record (a `user.runquota.*` extended attribute, up to 64
+    ## bytes) on the cgroup directory `dir`, or "" when it has none.
+    var value: array[64, char]
+    let got = getxattr(cstring(dir), cstring(name), addr value[0],
+      csize_t(value.len))
+    if got <= 0:
+      return ""
+    result = newString(got)
+    for i in 0 ..< got: result[i] = value[i]
+
+  proc writeCgroupRecord*(dir, name, value: string): string =
+    ## Write a RunQuota record on the cgroup directory `dir`; "" when it was
+    ## written, else why not.
+    if setxattr(cstring(dir), cstring(name), cstring(value),
+        csize_t(value.len), 0) != 0:
+      return $strerror(errno)
+    ""
+
 proc cgroupDelegationMarked*(dir: string): bool =
   ## Whether `dir` carries systemd's delegation mark: its `user.delegate` or
   ## `trusted.delegate` extended attribute is "1". The system manager writes
@@ -1261,7 +1281,7 @@ proc resolveCgroupRoot*(envValue, procSelfCgroup: string; uid: int;
                         read: CgroupFileRead = readCgroupInterfaceFile;
                         agentScope = "";
                         delegated: CgroupDelegationRead = cgroupDelegated;
-                        mayAsk = true):
+                        mayAsk = true; switchByDefault = false):
     CgroupRoot =
   ## The root a launcher of user `uid` places trees under, from the value of
   ## `RUNQUOTA_CGROUP_ROOT`, the host file's `[enforcement] cgroups`
@@ -1270,9 +1290,25 @@ proc resolveCgroupRoot*(envValue, procSelfCgroup: string; uid: int;
   ##
   ## PRECEDENCE: the variable's `off` wins over everything; an explicit root
   ## in it turns placement on under that root; with the variable unset the
-  ## host switch decides, and it is off unless the host file turns it on
-  ## (placement has not passed the overhead gate; the specification's
-  ## enforcement switches).
+  ## host switch decides (`[enforcement] cgroups`, on by default on Linux
+  ## since 2026-11-29: placement passed its overhead gate once its trees
+  ## were spawned with `clone3`).
+  ##
+  ## A DEFAULT TAKES ONLY THE PLAIN DEFAULT ROOT. `switchByDefault` says
+  ## the switch is on only because the host file does not set it. Such a
+  ## default places trees only under `runquota.slice` itself (`crsDefault`
+  ## with no holder). Anything else is `crsOff` with the reason, not
+  ## `crsUnavailable`: no cgroup v2, no delegated subtree, and a caller
+  ## under a limited cgroup (other than the agent session's scope), whose
+  ## delegated cgroup would become the holder. Making a caller's cgroup the
+  ## holder moves the caller's own processes into a child of it
+  ## (`prepareHolder`), which a host file or `RUNQUOTA_CGROUP_ROOT` must ask
+  ## for. Nobody chose placement there, so it applies nothing (no fallback
+  ## nice) and the memory cap that follows it says nothing. The default's
+  ## resolution never asks systemd (`mayAsk` false), so it costs no
+  ## `systemctl` on any launch, and `runquota status` sees what a launch
+  ## does. A switch the host file turns on, or a root the variable names,
+  ## that cannot be had stays `crsUnavailable` and is reported.
   ##
   ## THE CALLER'S LIMITS, for a default or explicit root alike: the deepest
   ## limited cgroup between the launcher and the root, other than the
@@ -1281,13 +1317,30 @@ proc resolveCgroupRoot*(envValue, procSelfCgroup: string; uid: int;
   ## the real ones unless a test answers them. With placement off nothing
   ## is read.
   let value = envValue.strip()
+  if value.len == 0 and hostSwitchOn and switchByDefault:
+    let resolved = resolveCgroupRoot(value, procSelfCgroup, uid, hostSwitchOn,
+      isLinux, read, agentScope, delegated, mayAsk = false,
+      switchByDefault = false)
+    if resolved.state == crsDefault and resolved.holder.len == 0:
+      return resolved
+    let why =
+      if resolved.holder.len > 0:
+        "the launcher runs under the limited cgroup " & resolved.holder &
+          ", which a default never takes as its holder; set " &
+          "[enforcement] cgroups = \"on\" or " & CgroupRootEnvVar &
+          " to place inside it"
+      else: resolved.reason
+    return CgroupRoot(state: crsOff, reason: "off: on by default only " &
+      "where this host can place trees under runquota.slice, and here it " &
+      "cannot (" & why & ")")
   if value == CgroupRootOff:
     return CgroupRoot(state: crsOff,
       reason: "turned off by " & CgroupRootEnvVar & "=off")
   if value.len == 0 and not hostSwitchOn:
     return CgroupRoot(state: crsOff,
-      reason: "off by default (the host file does not set [enforcement] " &
-        "cgroups = \"on\")")
+      reason: "off ([enforcement] cgroups is off for this launcher: the " &
+        "host file turns it off, the caller passed no host switch, or this " &
+        "OS has no cgroups)")
   if not isLinux:
     return CgroupRoot(state: crsUnavailable,
       reason: "cgroups exist only on Linux")
@@ -1379,7 +1432,8 @@ proc memoryOnlyPlacement*(root: CgroupRoot): CgroupTarget =
 # The host
 # ---------------------------------------------------------------------------
 
-proc currentCgroupRoot*(hostSwitchOn = false; mayAsk = true): CgroupRoot =
+proc currentCgroupRoot*(hostSwitchOn = false; mayAsk = true;
+                        switchByDefault = false): CgroupRoot =
   ## The root for this process, from its environment, the host switch the
   ## caller read (`[enforcement] cgroups`; a library caller that reads no
   ## host file passes nothing, so only an explicit root turns placement on)
@@ -1404,9 +1458,11 @@ proc currentCgroupRoot*(hostSwitchOn = false; mayAsk = true): CgroupRoot =
       except IOError, OSError:
         own = ""
     resolveCgroupRoot(value, own, uid, hostSwitchOn,
-      agentScope = getEnv(AgentSessionScopeEnvVar).strip(), mayAsk = mayAsk)
+      agentScope = getEnv(AgentSessionScopeEnvVar).strip(), mayAsk = mayAsk,
+      switchByDefault = switchByDefault)
   else:
-    resolveCgroupRoot(getEnv(CgroupRootEnvVar), "", 0, hostSwitchOn)
+    resolveCgroupRoot(getEnv(CgroupRootEnvVar), "", 0, hostSwitchOn,
+      switchByDefault = switchByDefault)
 
 proc readSmall(path: string): string =
   try: readFile(path) except IOError, OSError: ""
@@ -2213,6 +2269,67 @@ proc readLeafMemory*(target: CgroupTarget; events: var MemoryEvents;
   else:
     problem = "cgroups exist only on Linux"
     false
+
+proc parseCgroupIoStat*(text: string): IoTotals =
+  ## The ``rbytes`` / ``wbytes`` of a cgroup v2 ``io.stat``, summed over its
+  ## devices (one line per device the cgroup did I/O on:
+  ## ``259:0 rbytes=4096 wbytes=8192 rios=1 ...``,
+  ## https://docs.kernel.org/admin-guide/cgroup-v2.html#io-interface-files).
+  ## No line is no I/O, which is a measurement. A figure that is not a
+  ## number makes the whole reading unknown, never a partial sum.
+  result = IoTotals(known: true)
+  for line in text.splitLines():
+    for field in line.splitWhitespace():
+      let eq = field.find('=')
+      if eq <= 0:
+        continue
+      let key = field[0 ..< eq]
+      if key != "rbytes" and key != "wbytes":
+        continue
+      var value = 0'u64
+      try:
+        value = uint64(parseBiggestUInt(field[eq + 1 .. ^1]))
+      except ValueError:
+        return IoTotals(known: false)
+      if key == "rbytes":
+        result.readBytes += value
+      else:
+        result.writeBytes += value
+
+proc combineIo*(rusage, leaf: IoTotals): IoTotals =
+  ## The tree's I/O from the reaping rusage and its leaf's ``io.stat``,
+  ## each a lower bound of a different kind: the rusage counts writes when
+  ## pages are dirtied but misses descendants re-parented away; ``io.stat``
+  ## counts every process of the leaf but a write only when writeback
+  ## submits it, which can be after the reap. The larger of each figure.
+  if not leaf.known: return rusage
+  if not rusage.known: return leaf
+  IoTotals(known: true, readBytes: max(rusage.readBytes, leaf.readBytes),
+    writeBytes: max(rusage.writeBytes, leaf.writeBytes))
+
+proc readLeafIo*(target: CgroupTarget): IoTotals =
+  ## The tree's storage bytes from its OWN leaf's ``io.stat``, read with the
+  ## memory counters, after the root was reaped and before the leaf is
+  ## removed. Unlike the ``wait4`` rusage it counts every process that ran
+  ## in the leaf, a descendant re-parented away from the launcher included,
+  ## and the writeback the kernel charged to it. Unknown for a shared leaf
+  ## (other trees' bytes are in it), and where the io controller does not
+  ## reach the leaf (``io.stat`` exists only then; placement enables no
+  ## controller for it, so this is the host's delegation: systemd delegates
+  ## ``cpu memory pids`` to a user manager by default, and ``io`` only where
+  ## a unit asks for it).
+  when defined(linux):
+    if target.root.len == 0 or not target.leafName.startsWith(CapLeafPrefix):
+      return IoTotals(known: false)
+    var text = ""
+    var problem = ""
+    var vanished = false
+    if not readCgroupFile(target.leafPath / "io.stat", text, problem,
+        vanished):
+      return IoTotals(known: false)
+    parseCgroupIoStat(text)
+  else:
+    IoTotals(known: false)
 
 type
   MemoryProbe* = object

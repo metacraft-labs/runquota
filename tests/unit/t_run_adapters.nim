@@ -7,6 +7,7 @@
 ## is covered by `tests/integration/t_run_command.nim`.)
 import std/[os, strutils, unittest]
 
+import runquota_core
 import runquota_cli_support/run_adapters
 import runquota_cli_support/run_command
 
@@ -196,6 +197,22 @@ suite "run argument rules":
     check not parseRunArgs(@["--adapter", "nosuch", "--", "x"], options, error)
     check parseRunArgs(@["--adapter", "list"], options, error)
     check options.listAdapters
+
+  test "--io-class declares the class; absent, nothing is declared":
+    # Build-Engine-And-Scheduler.md, "The learned I/O class": `runquota run`
+    # gains `--io-class normal|io-heavy|exclusive-io` for an explicit choice.
+    var options: RunOptions
+    var error = ""
+    check parseRunArgs(@["--", "x"], options, error)
+    check not options.ioClassDeclared
+    for (spelled, io) in [("normal", ioNormal), ("io-heavy", ioHeavy),
+                          ("exclusive-io", ioExclusive)]:
+      check parseRunArgs(@["--io-class", spelled, "--", "x"], options, error)
+      check options.ioClassDeclared
+      check options.ioClass == io
+    check not parseRunArgs(@["--io-class", "heavy", "--", "x"], options, error)
+    check "normal, io-heavy or exclusive-io" in error
+    check not parseRunArgs(@["--io-class"], options, error)
 
   test "the width ladder asks widest first and ends at MIN":
     check widthLadder(8, 1) == @[8, 4, 2, 1]

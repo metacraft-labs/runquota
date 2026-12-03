@@ -24,6 +24,7 @@
 ## FIXTURE: scratch directories holding files this test writes. NO MOCKS:
 ## the real resolver, and for (2) the host's real command.
 
+import ../support/reasoned_skip
 import std/[os, osproc, strutils, tempfiles, unittest]
 
 import host_true_command
@@ -78,7 +79,7 @@ suite "host_true_command":
     else:
       # Windows has no execute bit to withhold: `setFilePermissions` only
       # toggles read-only, and the file runs by its extension.
-      skip()
+      skipBecause("Windows has no execute bit to withhold; a file runs by its extension")
 
   test "a relative PATH element is not searched":
     # `.` or `bin` would be resolved from wherever the test runs.

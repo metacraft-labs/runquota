@@ -72,3 +72,9 @@ when defined(windows):
       echo "  ", report
       checkpoint(report)
       check growth < HandleGrowthBound
+
+when not defined(windows):
+  import ../../../tests/support/reasoned_skip
+  platformUnavailable(
+    "t_child_process_windows_handle_leak", "Windows",
+    "it counts entries in the Windows process handle table")

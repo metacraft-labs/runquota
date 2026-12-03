@@ -19,6 +19,12 @@ predictive = "on"
 horizon = "10s"
 pressure-high = "12.5"
 pressure-low = "4"
+pressure-floor = "3000"
+pressure-max-hold = "45s"
+pressure-hold-grants = "3"
+io-pressure-high = "70"
+io-pressure-low = "20"
+io-heavy-rate = "128MiB/s"
 oversubscription = "0.125"
 
 [benchmark]

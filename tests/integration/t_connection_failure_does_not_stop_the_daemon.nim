@@ -3,7 +3,10 @@
 ## No mocks. A real `runquotad` binary from `build/bin`, a real Unix-domain
 ## socket, real peer processes connecting to it, and a real lease taken over
 ## the real client library afterwards to prove the daemon is still doing its
-## job rather than merely still having a pid.
+## job rather than merely still having a pid. The daemon's CPU pressure input
+## is pinned to a zero-pressure file through its supported
+## `--cpu-pressure-file` override, so the result does not depend on the
+## shared host's load.
 ##
 ## THE DEFECT THIS EXISTS FOR, found while measuring M1 and reproduced before
 ## it was repaired. `connectionWorker` called `handleSharedConnection` bare.
@@ -48,6 +51,7 @@ import runquota_ipc
 import runquota_protocol
 import daemon_binary
 import daemon_endpoint
+import pinned_cpu_pressure
 import scratch_root
 
 const MiB = 1024'u64 * 1024'u64
@@ -56,9 +60,10 @@ type DaemonHandle = object
   process: Process
 
 proc startDaemon(socketPath: string): DaemonHandle =
-  let process = startProcess(daemonPath(), args = ["--socket", socketPath,
+  let process = startProcess(daemonPath(), args = @["--socket", socketPath,
       # The host state in the scratch directory, never the machine's.
-      "--host-identity-file", socketPath.parentDir / "host-id"],
+      "--host-identity-file", socketPath.parentDir / "host-id"] &
+      pinnedCpuPressureArgs(socketPath.parentDir),
     options = {poStdErrToStdOut})
   for _ in 0 ..< 400:
     if endpointIsBound(socketPath): break

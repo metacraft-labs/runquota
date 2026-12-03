@@ -137,16 +137,68 @@
 ## its environment is read (`KERN_PROCARGS2`), since darwin has no
 ## descriptor that pins a process.
 ##
+## REMOTE BUILDERS. The hook takes the place of Nix's own remote-builder
+## hook (`nix __build-remote`, the default `build-hook`), so it chains to
+## it: a derivation this host CANNOT build locally goes to a child
+## `nix __build-remote`, which decides whether and where to build it
+## remotely, and the hook relays the whole conversation; every other
+## derivation is admitted by a lease as above. Remote builds take no lease.
+##
+## * "Cannot build locally" is the worker's own rule (`localBuildResult` in
+##   `DerivationBuildingGoal::tryToBuild`,
+##   https://github.com/NixOS/nix/blob/2.35.2/src/libstore/build/derivation-building-goal.cc#L397-L435):
+##   an `external-builders` entry for the platform makes it local;
+##   otherwise `max-jobs = 0`, a platform that is neither `system` nor in
+##   `extra-platforms` (unless the builder is `builtin:`), or a required
+##   feature missing from the local store's `system-features` makes it
+##   remote (`canBuildLocally`). The settings come from the preamble.
+## * The child is started at the first such derivation, as the program Nix
+##   itself would run (`getNixBin`, `src/nix/self-exe.cc`): `$NIX_BIN_DIR/nix`,
+##   else the daemon's own executable (the worker's), else `nix` on `PATH`
+##   (`remoteProgramFrom`). It gets the preamble verbatim, the hook's
+##   environment, descriptors 4 and 5, and the hook's process group: what
+##   Nix gives its hook (`src/libstore/unix/build/hook-instance.cc`).
+## * A relayed `try` is answered by the child; the lines it writes before
+##   its reply go to the worker unchanged. `# decline-permanently` is
+##   answered `# decline` (passing it on would switch off the leases of the
+##   local builds too). After `# accept` the hook passes on the machine line
+##   and then copies bytes both ways until the child's output ends, and
+##   exits with the child's status: the worker gives this hook to that build
+##   and starts another for its later `try`s
+##   (`DerivationBuildingGoal::buildWithHook`).
+## * A child that dies, cannot be written to or misbehaves is killed and
+##   reaped, that `try` is declined with a warning, and the next one starts a
+##   new child. With no `builders` there is no child: such a derivation is
+##   declined, as before.
+##
+## * At `# accept` the worker gives this hook to the remote build and starts
+##   a new hook for its later `try`s. This hook keeps its pending holders
+##   and hands them to that next hook (`offerHolders` / `adoptHolders`):
+##   over a Unix socket file named after the worker, in a 0700 directory of
+##   the daemon's user (`/run/runquota-nix-hook`, darwin
+##   `/var/run/runquota-nix-hook`), after both
+##   sides check that the peer runs as their own user and is a child of the
+##   same worker, passing each holder's two pipe ends by SCM_RIGHTS. The
+##   holders' requests stay queued in `runquotad` (the same lease rows). All
+##   or nothing; when it cannot happen the holders are ended at the end of
+##   the remote build, as before.
+##
 ## WHEN THERE IS NO RUNQUOTAD, builds still run: the hook answers
 ## `# decline`, says once per build operation that the builds are unadmitted,
 ## and tries the daemon again after `UnavailableRetryMillis`.
 ##
 ## SECURITY, in one list (each item is a rule the code below keeps):
 ##
-## * Settings other than `cores`, `max-jobs`, `build-poll-interval` and
-##   `store` are drained through a fixed scratch buffer and never become a
-##   string; nothing this program writes (to the worker, to a holder, to
-##   argv or to an environment) contains a setting.
+## * Settings other than `cores`, `max-jobs`, `build-poll-interval`,
+##   `store` and the six that decide where a derivation is built (`system`,
+##   `extra-platforms`, `system-features`, `experimental-features`,
+##   `external-builders`, `builders`) are drained through a fixed scratch
+##   buffer and never become a string; nothing this program writes (to the
+##   worker, to a holder, to argv or to an environment) contains a setting.
+##   The one exception is the remote-builder child, which gets the
+##   preamble verbatim, as Nix would give it to its own hook: the bytes are
+##   kept in memory only while `builders` is set, at most `PreambleLimit`,
+##   and cleared when the hook exits.
 ## * Every length read from the worker is bounded; a string over its bound
 ##   is skipped, not allocated, so the stream never loses its place. A
 ##   stream that cannot be followed is answered `# decline-permanently`.
@@ -171,13 +223,24 @@
 ## * A holder closes every file descriptor it inherited past standard
 ##   input, output and error before it does anything else.
 ## * The watcher, which keeps the hook's credential, takes input only from
-##   the hook (the `claim` line, bounded) and from the kernel; it writes
-##   nothing to the hook, opens nothing but the worker's `/proc` entries
-##   (Linux) and takes no lock; its only effects are lines to its own lease
-##   holder (the claim, warnings, how it decided), the end of that pipe, and
-##   killing that child.
-## * No file is written, and no path is created; the only files read are
-##   `/proc` entries and the derivation (a regular file, bounded).
+##   the hook (the `extend`, `claim` and `confirmed` lines, bounded) and
+##   from the kernel; it writes nothing to the hook, opens nothing but the
+##   worker's `/proc` entries (Linux) and takes no lock; its only effects
+##   are lines to its own lease holder (`extend` before the claim, the
+##   claim, `held`, warnings, how it decided), the end of that pipe, and
+##   killing that child. A lease holder honours `extend` only within
+##   `RelayExtensionMillis` past its unclaimed time (`waitForClaim`).
+## * No file is written, and no path is created, but the holder handoff's
+##   directory, socket and lock file (`handoffDirProblem`); the only
+##   files read are `/proc` entries, the derivation (a regular file,
+##   bounded) and a machines file `builders` names.
+## * The holder handoff takes part only with a peer that the kernel says
+##   runs as this process's user and whose parent is this hook's worker
+##   (`handoffPeerProblem`); what it sends and adopts is each holder's
+##   derivation path, event and buffered output (bounded) and its two pipe
+##   ends. Only the daemon's user can enter the directory, so no other user
+##   can take the name or connect (an abstract name, used until review, has
+##   no permissions).
 ##
 ## PLATFORMS. The hook and its holder are POSIX code (process groups, `poll`
 ## on pipes, the privilege drop). The requester lookup and the release probe
@@ -191,8 +254,8 @@
 ## verb refuses, naming the platform, with a non-zero exit
 ## (`runNixBuildHook`).
 
-import std/[json, monotimes, os, osproc, streams, strtabs, strutils, tables,
-  times, uri]
+import std/[algorithm, json, monotimes, os, osproc, streams, strtabs,
+  strutils, tables, times, uri]
 
 when defined(posix):
   import std/posix
@@ -260,6 +323,54 @@ const
     ## names no group 65534; a gid no group has grants nothing there too.)
   SettingNameLimit* = 256
   SettingValueLimit* = 4096
+  ExternalBuildersLimit* = 64 * 1024
+    ## Bound on the `external-builders` setting (JSON, a list of programs).
+  PlatformLimit* = 256
+    ## Bound on a platform name in a `try` (`x86_64-linux`).
+  FeatureNameLimit* = 1024
+    ## Bound on one required feature in a `try`.
+  PreambleLimit* = 16 * 1024 * 1024
+    ## Bound on the settings preamble kept for the remote-builder child; a
+    ## larger one turns the chain off for that build operation.
+  RemoteLineLimit* = 1024 * 1024
+    ## Bound on one line from the remote-builder child; a longer one is
+    ## misbehaviour (the child is killed and that `try` declined).
+  RemoteDrainMillis* = 2000
+    ## At the end of a build operation, how long the hook waits for an idle
+    ## remote-builder child to exit after its input closes, before it kills
+    ## it.
+  OverBoundBuilders = "(over the bound)"
+    ## What `builders` reads as when it is over its bound: still machines.
+  MachinesFileLimit* = 1024 * 1024
+    ## Bound on a machines file (`builders = @<file>`) read to see whether
+    ## it names a machine; a larger one is taken to name one.
+  MachinesDepthLimit* = 16
+    ## Bound on `@file` nesting (Nix has none: a file that names itself
+    ## recurses until Nix fails); deeper is taken to name a machine.
+  RemoteExitWaitMillis* = 500
+    ## After the child's output ends, how long the hook waits for it to
+    ## exit before it kills it: the 500 ms Nix 2.35 gives its own hook
+    ## between SIGTERM and SIGKILL (`HookInstance`, `pid.setKillTimeout`).
+  RelayExtensionMillis* = 300_000
+    ## How much longer than its unclaimed time a granted holder keeps its
+    ## grant while the hook is busy relaying a `try` to the remote builder
+    ## (it tells its holders `extend` every `ExtendTickMillis`). A bound, so
+    ## a remote builder that never answers cannot pin a lease: 5 min covers
+    ## two connection attempts that time out at the TCP level (Linux gives
+    ## up a connect after about 127 s, `tcp_syn_retries` = 6, and ssh sets
+    ## no ConnectTimeout by default), after which the grant goes back and
+    ## the derivation queues again.
+  ExtendTickMillis* = 1000
+    ## How often the hook tells its granted holders `extend` while it waits
+    ## on the remote builder. Below the shortest unclaimed time (3 s, at
+    ## `build-poll-interval = 1`).
+  RemoteHookArg* = "__build-remote"
+    ## The argument that makes `nix` run its remote-builder hook
+    ## (`src/nix/main.cc`).
+  ChainSettings* = ["system", "extra-platforms", "system-features",
+    "experimental-features", "external-builders", "builders"]
+    ## The settings that decide whether a derivation can be built here
+    ## (`canBuildLocally`) and whether there is a remote builder to ask.
   DrvPathLimit* = 4096
   FeatureCountLimit* = 1 shl 16
   DrvFileLimit* = 16 * 1024 * 1024
@@ -366,11 +477,31 @@ proc wireStrings*(values: openArray[string]): string =
 type
   HookSettings* = object
     ## The settings this hook reads from the worker's preamble; nothing else
-    ## of the preamble is kept.
+    ## of the preamble is parsed (the raw preamble, kept only for the
+    ## remote-builder child, is not part of this object).
     cores*: int            ## `cores`; 0 means every CPU.
     maxJobs*: int          ## `max-jobs`; 0 means no local builds.
     pollIntervalSecs*: int ## `build-poll-interval`, at least 1.
     store*: string         ## `store`, to find the real store directory.
+    system*: string        ## `system`; "" when the preamble has none.
+    extraPlatforms*: seq[string]       ## `extra-platforms`.
+    systemFeatures*: seq[string]       ## `system-features`.
+    systemFeaturesKnown*: bool         ## The preamble carried it.
+    experimentalFeatures*: seq[string] ## `experimental-features`.
+    externalBuilderSystems*: seq[string]
+      ## Every platform an `external-builders` entry lists.
+    builders*: string      ## `builders`, raw.
+    hasMachines*: bool
+      ## `builders` names at least one machine, as `nix __build-remote`
+      ## reads it (`buildersHaveMachines`); set by the two-argument
+      ## `readHookSettings`.
+    platformUnknown*: bool
+      ## `extra-platforms` or `external-builders` could not be read (over
+      ## its bound, or not the JSON Nix writes): the platform is then not
+      ## judged, and a derivation stays local as far as its platform goes.
+    preambleTooLarge*: bool
+      ## `builders` is set but the preamble was over `PreambleLimit`, so it
+      ## was not kept and no remote builder can be started.
 
   DrvOutput* = object
     name*: string
@@ -379,6 +510,12 @@ type
   TryRequest* = object
     amWilling*: bool
     drvPath*: string   ## Empty when the worker sent one over `DrvPathLimit`.
+    platform*: string  ## The derivation's platform (`drv->platform`).
+    features*: seq[string]
+      ## The derivation's required features (`getRequiredSystemFeatures`).
+    relayable*: bool
+      ## Every field was within its bound, so the request can be written to
+      ## the remote-builder child exactly as the worker wrote it.
 
 proc parseNixInt(value: string; fallback, low, high: int): int =
   ## A setting's integer, clamped to `low .. high`; anything that does not
@@ -388,17 +525,62 @@ proc parseNixInt(value: string; fallback, low, high: int): int =
   try: clamp(parseInt(value.strip()), low, high)
   except ValueError: fallback
 
-proc readHookSettings*(input: Stream): HookSettings =
-  ## Reads the preamble. Only four settings are kept; every other value
-  ## (credentials among them) is drained without being stored.
+const NixSeparators = {' ', '\t', '\n', '\r'}
+  ## What Nix splits a set setting on (`tokenizeString`'s default,
+  ## `src/libutil/include/nix/util/strings.hh`) and what its `trim` removes
+  ## (`src/libutil/util.cc`): not `\v` or `\f`, which Nim's `Whitespace`
+  ## includes.
+
+proc nixTokens*(value: string): seq[string] =
+  ## A set setting's members as Nix reads them (`BaseSetting<StringSet>::
+  ## parse`, `tokenizeString`).
+  for token in value.split(NixSeparators):
+    if token.len > 0: result.add(token)
+
+proc externalBuilderSystemsOf(value: string; systems: var seq[string]): bool =
+  ## The platforms the `external-builders` setting lists: its value is the
+  ## JSON the worker serialises, `[{"systems": [...], "program": ..., ...}]`
+  ## (https://nix.dev/manual/nix/latest/command-ref/conf-file.html#conf-external-builders).
+  ## False when it is not that shape (an empty value is Nix's default, no
+  ## external builder).
+  systems = @[]
+  if value.strip().len == 0: return true
+  try:
+    let node = parseJson(value)
+    if node.kind != JArray: return false
+    for entry in node:
+      if entry.kind != JObject: return false
+      if entry.hasKey("systems"):
+        if entry["systems"].kind != JArray: return false
+        for system in entry["systems"]:
+          if system.kind != JString: return false
+          systems.add(system.getStr())
+    true
+  except CatchableError:
+    false
+
+proc readSettingsFrom(input: Stream): HookSettings =
+  ## The preamble's settings. Only `cores`, `max-jobs`,
+  ## `build-poll-interval`, `store` and `ChainSettings` are parsed; every
+  ## other value (credentials among them) is drained without being stored.
   result = HookSettings(cores: 0, maxJobs: 1, pollIntervalSecs: 5)
   var name, value: string
   while input.readWireU64() != 0'u64:
     if not input.readWireString(name, SettingNameLimit) or
-        name notin ["cores", "max-jobs", "build-poll-interval", "store"]:
+        (name notin ["cores", "max-jobs", "build-poll-interval", "store"] and
+         name notin ChainSettings):
       input.skipWireString()
       continue
-    if not input.readWireString(value, SettingValueLimit):
+    let limit = if name == "external-builders": ExternalBuildersLimit
+                else: SettingValueLimit
+    if not input.readWireString(value, limit):
+      # Over its bound. A `builders` that long is still a list of
+      # machines; platforms that cannot be read are not judged
+      # (`platformUnknown`); anything else is left at its default.
+      case name
+      of "builders": result.builders = OverBoundBuilders
+      of "extra-platforms", "external-builders": result.platformUnknown = true
+      else: discard
       continue
     case name
     of "cores": result.cores = parseNixInt(value, 0, 0, 1 shl 20)
@@ -406,13 +588,233 @@ proc readHookSettings*(input: Stream): HookSettings =
     of "build-poll-interval":
       result.pollIntervalSecs = parseNixInt(value, 5, 1, 3600)
     of "store": result.store = value
+    of "system": result.system = value
+    of "extra-platforms": result.extraPlatforms = nixTokens(value)
+    of "system-features":
+      result.systemFeatures = nixTokens(value)
+      result.systemFeaturesKnown = true
+    of "experimental-features":
+      result.experimentalFeatures = nixTokens(value)
+    of "external-builders":
+      if not externalBuilderSystemsOf(value, result.externalBuilderSystems):
+        result.platformUnknown = true
+    of "builders": result.builders = value   # read as Nix reads it
     else: discard
+
+proc readHookSettings*(input: Stream): HookSettings =
+  ## Reads the preamble without keeping it (`readSettingsFrom`).
+  readSettingsFrom(input)
+
+# ---------------------------------------------------------------------------
+# The preamble's bytes: a buffer that never frees an unzeroed copy
+# ---------------------------------------------------------------------------
+
+type
+  SecretRelease* = proc (p: pointer; n: int) {.nimcall, raises: [], tags: [].}
+    ## Gives a buffer's memory back (`dealloc`); injectable so a test can
+    ## check that every byte was zeroed first.
+  SecretBuffer* = ref object
+    ## Bytes that carry credentials (the settings preamble: `access-tokens`,
+    ## `netrc-file`, ...). Its memory is allocated by hand: growing copies
+    ## into a new block and ZEROES the old one before giving it back, and
+    ## `wipe` zeroes the last one, so no unzeroed copy is ever freed (a
+    ## growing `string` would hand its old blocks back as they are).
+    data: pointer
+    cap: int
+    used: int
+    release: SecretRelease
+    registered: bool
+
+type
+  SecretView = object
+    ## What the signal-time wipe zeroes: one block, or two while the buffer
+    ## grows (the old block and the new one the bytes are being copied
+    ## into). Immutable once published (`publishSecret`).
+    data: pointer
+    cap: int
+    data2: pointer
+    cap2: int
+
+var secretView {.global.}: ptr SecretView
+  ## The registered buffer's block for the signal-time wipe, published as
+  ## ONE pointer to an immutable `SecretView` with a release store and read
+  ## with an acquire load, so a handler never sees a block paired with
+  ## another block's size, whatever the compiler or CPU reorders.
+
+proc publishSecret(data: pointer; cap: int; data2: pointer = nil;
+                   cap2 = 0) =
+  ## Replaces the published view. The old one is freed after the store: a
+  ## signal handler runs on this thread, to completion, so none can be
+  ## reading it then.
+  var view: ptr SecretView = nil
+  if data != nil or data2 != nil:
+    view = cast[ptr SecretView](alloc0(sizeof(SecretView)))
+    view.data = data
+    view.cap = cap
+    view.data2 = data2
+    view.cap2 = cap2
+  let old = atomicLoadN(addr secretView, ATOMIC_ACQUIRE)
+  atomicStoreN(addr secretView, view, ATOMIC_RELEASE)
+  if old != nil: dealloc(old)
+
+proc defaultRelease(p: pointer; n: int) {.nimcall, raises: [], tags: [].} =
+  dealloc(p)
+
+proc newSecretBuffer*(release: SecretRelease = defaultRelease): SecretBuffer =
+  SecretBuffer(release: release)
+
+proc len*(buffer: SecretBuffer): int =
+  if buffer == nil: 0 else: buffer.used
+
+proc add*(buffer: SecretBuffer; bytes: pointer; count: int) =
+  if count <= 0: return
+  if buffer.used + count > buffer.cap:
+    var cap = max(4096, buffer.cap * 2)
+    while cap < buffer.used + count: cap *= 2
+    let fresh = alloc0(cap)
+    let old = buffer.data
+    let oldCap = buffer.cap
+    # While both blocks hold the bytes, the signal-time wipe zeroes both:
+    # the view names the new block before anything is copied into it (the
+    # fence keeps the copy from being moved above the publication), and
+    # the old block is zeroed while it is still named, before the view
+    # drops it.
+    if buffer.registered:
+      publishSecret(old, oldCap, fresh, cap)
+      atomicSignalFence(ATOMIC_SEQ_CST)
+    if buffer.used > 0: copyMem(fresh, old, buffer.used)
+    buffer.data = fresh
+    buffer.cap = cap
+    if old != nil:
+      zeroMem(old, oldCap)
+    if buffer.registered:
+      atomicSignalFence(ATOMIC_SEQ_CST)
+      publishSecret(fresh, cap)
+    if old != nil:
+      buffer.release(old, oldCap)
+  copyMem(cast[pointer](cast[int](buffer.data) + buffer.used), bytes, count)
+  buffer.used += count
+
+proc add*(buffer: SecretBuffer; text: string) =
+  if text.len > 0: buffer.add(unsafeAddr text[0], text.len)
+
+proc bytes*(buffer: SecretBuffer): pointer =
+  ## The bytes, for writing them out; nil when empty.
+  if buffer == nil: nil else: buffer.data
+
+proc contents*(buffer: SecretBuffer): string =
+  ## A copy of the bytes. For tests only: the hook never copies them.
+  if buffer.len > 0:
+    result = newString(buffer.used)
+    copyMem(addr result[0], buffer.data, buffer.used)
+
+proc wipe*(buffer: SecretBuffer) =
+  ## Zeroes the bytes and gives the memory back.
+  if buffer == nil: return
+  # Zeroed while still published, so a SIGTERM in between finds nothing
+  # left unzeroed; unpublished before the memory is given back.
+  if buffer.data != nil:
+    zeroMem(buffer.data, buffer.cap)
+  if buffer.registered:
+    publishSecret(nil, 0)
+    buffer.registered = false
+  if buffer.data != nil:
+    buffer.release(buffer.data, buffer.cap)
+  buffer.data = nil
+  buffer.cap = 0
+  buffer.used = 0
+
+proc registerForSignals*(buffer: SecretBuffer) =
+  ## Makes this the buffer `wipeRegisteredSecret` zeroes (one at a time).
+  buffer.registered = true
+  publishSecret(buffer.data, buffer.cap)
+
+proc wipeRegisteredSecret*() =
+  ## Zeroes the registered buffer in place: what the hook's SIGTERM handler
+  ## does before the hook dies (`installSecretWipe`). Only a store loop, so
+  ## it is safe in a signal handler.
+  let view = atomicLoadN(addr secretView, ATOMIC_ACQUIRE)
+  if view != nil:
+    if view.data != nil:
+      let data = cast[ptr UncheckedArray[uint8]](view.data)
+      for i in 0 ..< view.cap:
+        data[i] = 0
+    if view.data2 != nil:
+      let data = cast[ptr UncheckedArray[uint8]](view.data2)
+      for i in 0 ..< view.cap2:
+        data[i] = 0
+
+type
+  CaptureStream = ref object of Stream
+    ## Reads through `inner` and keeps a copy of every byte read in
+    ## `captured`, up to `limit` (past it, the copy is wiped and `overflow`
+    ## set).
+    inner: Stream
+    captured: SecretBuffer
+    limit: int
+    overflow: bool
+
+proc clearSecret*(text: var string) =
+  ## Overwrites `text` before it is dropped. A string that still shares a
+  ## literal's storage is made its own first (`prepareMutation`), so the
+  ## literal is never written.
+  if text.len > 0:
+    prepareMutation(text)
+    zeroMem(addr text[0], text.len)
+  text = ""
+
+proc captureReadData(s: Stream; buffer: pointer; bufLen: int): int {.
+    nimcall, raises: [Defect, IOError, OSError], tags: [ReadIOEffect],
+    gcsafe.} =
+  let capture = CaptureStream(s)
+  result = capture.inner.readData(buffer, bufLen)
+  if result > 0 and not capture.overflow:
+    if capture.captured.len + result > capture.limit:
+      capture.overflow = true
+      {.cast(gcsafe).}:
+        capture.captured.wipe()
+    else:
+      {.cast(gcsafe).}:
+        capture.captured.add(buffer, result)
+
+proc buildersHaveMachines*(builders: string): bool
+
+proc readHookSettings*(input: Stream; preamble: var SecretBuffer):
+    HookSettings =
+  ## Reads the preamble and, when `builders` names at least one machine as
+  ## `nix __build-remote` reads it (`buildersHaveMachines`), keeps its bytes
+  ## verbatim in `preamble` for the remote-builder child (the stream Nix
+  ## writes to its own hook, `HookInstance::HookInstance`). `preamble` is
+  ## empty otherwise, and when the preamble is over `PreambleLimit`
+  ## (`preambleTooLarge` then says so).
+  if preamble == nil: preamble = newSecretBuffer()
+  preamble.wipe()
+  let capture = CaptureStream(inner: input, limit: PreambleLimit,
+    captured: newSecretBuffer(preamble.release))
+  capture.readDataImpl = captureReadData
+  # Covered by the signal-time wipe from its first byte (the hook installs
+  # the SIGTERM handler before it reads the preamble).
+  capture.captured.registerForSignals()
+  try:
+    result = readSettingsFrom(capture)
+  except CatchableError:
+    capture.captured.wipe()
+    raise
+  # `OverBoundBuilders` is itself an entry, so it names a machine.
+  result.hasMachines = buildersHaveMachines(result.builders)
+  if not result.hasMachines:
+    capture.captured.wipe()
+  elif capture.overflow:
+    result.preambleTooLarge = true
+  else:
+    preamble = capture.captured
 
 proc readTry*(input: Stream; request: var TryRequest): bool =
   ## The next request. False at end of input or on anything but `try`, which
   ## both mean the worker is done with the hook. Raises `ValueError` when
   ## the stream can no longer be followed (a feature list longer than
-  ## `FeatureCountLimit`).
+  ## `FeatureCountLimit`). A field over its bound is skipped and makes the
+  ## request not `relayable`.
   var word: string
   try:
     if not input.readWireString(word, 16):
@@ -421,16 +823,32 @@ proc readTry*(input: Stream; request: var TryRequest): bool =
     return false
   if word != "try":
     return false
+  request.relayable = true
   request.amWilling = input.readWireU64() != 0'u64
-  input.skipWireString()                       # the platform
+  if not input.readWireString(request.platform, PlatformLimit):
+    request.relayable = false
   if not input.readWireString(request.drvPath, DrvPathLimit):
     request.drvPath = ""
+    request.relayable = false
   let features = input.readWireU64()
   if features > uint64(FeatureCountLimit):
     raise newException(ValueError, "list of " & $features & " features")
+  request.features = @[]
+  var feature = ""
   for _ in 0'u64 ..< features:
-    input.skipWireString()
+    if input.readWireString(feature, FeatureNameLimit):
+      request.features.add(feature)
+    else:
+      request.relayable = false
   true
+
+proc tryWire*(request: TryRequest): string =
+  ## A `try` in the worker's encoding (`tryBuildHook`: the word, whether it
+  ## would build locally now, the platform, the derivation and the required
+  ## features), as the hook relays it to the remote-builder child.
+  wireString("try") & wireU64(if request.amWilling: 1 else: 0) &
+    wireString(request.platform) & wireString(request.drvPath) &
+    wireStrings(request.features)
 
 proc hostCpuCount*(): int =
   ## What Nix gives a build when `cores = 0`
@@ -536,6 +954,175 @@ proc outputLockPaths*(drvPath: string; outputs: openArray[DrvOutput];
     else:
       result.add(realStorePath(drvPath, store) & "." & output.name & ".lock")
 
+# ---------------------------------------------------------------------------
+# Remote builders: can this host build a derivation?
+# ---------------------------------------------------------------------------
+
+proc skipAterm(text: string; pos: var int; depth = 0) =
+  ## Skips one ATerm value at `pos`: a string, a list `[...]` or a tuple
+  ## `(...)` of values. Nesting is bounded, so a hostile file cannot
+  ## exhaust the stack.
+  if depth > 64:
+    raise newException(ValueError, "nested too deeply")
+  if pos >= text.len:
+    raise newException(ValueError, "unexpected end")
+  case text[pos]
+  of '"':
+    discard parseAtermString(text, pos)
+  of '[', '(':
+    let close = if text[pos] == '[': ']' else: ')'
+    inc pos
+    var first = true
+    while pos < text.len and text[pos] != close:
+      if not first: expectChar(text, pos, ',')
+      first = false
+      skipAterm(text, pos, depth + 1)
+    expectChar(text, pos, close)
+  else:
+    raise newException(ValueError, "unexpected '" & $text[pos] & "' at " &
+      $pos)
+
+proc drvBuilder*(text: string): string =
+  ## The builder of a derivation in Nix's ATerm form
+  ## (https://nix.dev/manual/nix/latest/protocols/derivation-aterm.html):
+  ## the fifth field of `Derive(outputs, inputDrvs, inputSrcs, platform,
+  ## builder, args, env)`, or of the fields after the version string of
+  ## `DrvWithVersion(...)`. Raises `ValueError` on anything else.
+  var pos = 0
+  if text.startsWith("Derive("):
+    pos = "Derive(".len
+  elif text.startsWith("DrvWithVersion("):
+    pos = "DrvWithVersion(".len
+    discard parseAtermString(text, pos)
+    expectChar(text, pos, ',')
+  else:
+    raise newException(ValueError, "not a derivation")
+  for _ in 0 ..< 4:        # outputs, input derivations, sources, platform
+    skipAterm(text, pos)
+    expectChar(text, pos, ',')
+  parseAtermString(text, pos)
+
+proc localStoreFeatures*(settings: HookSettings):
+    tuple[known: bool, features: seq[string]] =
+  ## The local store's system features, as the worker sees them
+  ## (`worker.store.config.systemFeatures`): the store URI's own
+  ## `system-features` parameter when it names one; else the
+  ## `system-features` setting plus `ca-derivations` and `recursive-nix`
+  ## when those experimental features are on
+  ## (`Store::Config::getDefaultSystemFeatures`, `src/libstore/store-api.cc`).
+  ## Not known when the preamble carried neither.
+  let fromUri = storeUriParam(settings.store, "system-features")
+  if fromUri.len > 0:
+    return (true, nixTokens(fromUri))
+  if not settings.systemFeaturesKnown:
+    return (false, @[])
+  result = (true, settings.systemFeatures)
+  for (experimental, feature) in [("ca-derivations", "ca-derivations"),
+      ("recursive-nix", "recursive-nix"),
+      # Added in Nix 2.36.0 (`drvFeatureBuilderRpcV0`, commit 55eea4554):
+      # absent from 2.34, 2.35 and Determinate 3.21.9, whose workers never
+      # have it, so judging it present here only keeps such a derivation
+      # local on those, where it then fails as without RunQuota.
+      ("dynamic-derivations", "builder-rpc-v0")]:
+    if experimental in settings.experimentalFeatures and
+        feature notin result.features:
+      result.features.add(feature)
+
+proc canBuildLocally*(settings: HookSettings; platform: string;
+                      features: openArray[string];
+                      builder: proc (): string): bool =
+  ## Whether the worker could build this derivation itself, by its own rule
+  ## (`localBuildResult` in `DerivationBuildingGoal::tryToBuild`,
+  ## https://github.com/NixOS/nix/blob/2.35.2/src/libstore/build/derivation-building-goal.cc#L397-L435;
+  ## the same in Nix 2.34 and Determinate Nix 3.21.9):
+  ##
+  ## * an external builder for the platform: yes, whatever else holds
+  ##   (`findExternalDerivationBuilderIfSupported`);
+  ## * `max-jobs = 0`: no;
+  ## * a platform that is neither `system` nor in `extra-platforms`: no,
+  ##   unless its builder begins `builtin:` (`isBuiltin`). `builder` reads
+  ##   it from the derivation, and is called only in that case; when it
+  ##   raises, the derivation is kept local (never offloaded on a guess);
+  ## * a required feature missing from `localStoreFeatures`: no.
+  ##
+  ## A setting the preamble did not carry is not judged.
+  if platform in settings.externalBuilderSystems:
+    return true
+  if settings.maxJobs <= 0:
+    return false
+  if not settings.platformUnknown and settings.system.len > 0 and
+      platform != settings.system and
+      platform notin settings.extraPlatforms:
+    var program = ""
+    try:
+      program = builder()
+    except CatchableError:
+      return true
+    if not program.startsWith("builtin:"):
+      return false
+  let local = localStoreFeatures(settings)
+  if local.known:
+    for feature in features:
+      if feature notin local.features:
+        return false
+  true
+
+
+type
+  LookupClock* = proc (): MonoTime {.closure, gcsafe.}
+    ## The requester lookup's clock (`getMonoTime` when nil). A test that
+    ## needs the budget to run out hands it a clock that has moved past the
+    ## deadline, so the verdict does not depend on how fast this host walks
+    ## its processes.
+  LookupStep* = proc () {.closure, gcsafe.}
+    ## Called before each process the lookup examines: a test's injected
+    ## delay, to prove a case does not depend on the walk's speed.
+
+proc defaultLookupClock(): MonoTime = getMonoTime()
+
+when defined(posix):
+  proc usableProgram(path: string): bool =
+    ## A regular file this process may execute. `/proc/<pid>/exe` of a
+    ## process whose executable was deleted reads `<path> (deleted)`.
+    if path.len == 0 or path.endsWith(" (deleted)"):
+      return false
+    var info: Stat
+    stat(path.cstring, info) == 0 and S_ISREG(info.st_mode) and
+      access(path.cstring, X_OK) == 0
+
+  proc remoteProgramFrom*(nixBinDir, workerExe, onPath: string): string =
+    ## The program to run as `nix __build-remote`: the one Nix runs as its
+    ## own default `build-hook` (`getNixBin`, `src/nix/self-exe.cc`, made the
+    ## default in `src/nix/main.cc`). `$NIX_BIN_DIR/nix` when `NIX_BIN_DIR`
+    ## is set (unconditionally, as Nix does: "" when it is not usable);
+    ## else the daemon's own executable (`workerExe`, see
+    ## `workerExecutable`); else `nix` on `PATH` (`onPath`). "" when none is
+    ## a regular executable file.
+    if nixBinDir.len > 0:
+      let path = nixBinDir / "nix"
+      return (if usableProgram(path): path else: "")
+    if usableProgram(workerExe): return workerExe
+    if usableProgram(onPath): return onPath
+    ""
+
+  when defined(macosx):
+    proc procPidPath(pid: cint; buffer: pointer; size: uint32): cint {.
+      importc: "proc_pidpath", header: "<libproc.h>".}
+
+  proc workerExecutable*(pid: int): string =
+    ## The executable of process `pid` (the worker: a fork of `nix-daemon`,
+    ## so the daemon's own executable). Linux: the `/proc/<pid>/exe` link;
+    ## darwin: `proc_pidpath` (`libproc.h`). "" when it cannot be read.
+    when defined(linux):
+      try: expandSymlink("/proc" / $pid / "exe")
+      except OSError: ""
+    elif defined(macosx):
+      var buffer = newString(4096)   # PROC_PIDPATHINFO_MAXSIZE
+      let n = procPidPath(cint(pid), addr buffer[0], uint32(buffer.len))
+      if n <= 0: "" else: buffer[0 ..< n]
+    else:
+      ""
+
 when defined(posix):
   proc readRegularFile*(path: string; limit: int): string =
     ## A regular file of at most `limit` bytes. Anything else (a FIFO that
@@ -557,6 +1144,49 @@ when defined(posix):
       if n <= 0: break
       got += n
     result.setLen(got)
+
+proc expandsToMachines(builders: string; depth: int): bool =
+  ## Whether `builders` names at least one machine, read as
+  ## `expandBuilderLines` reads it (`src/libstore/machines.cc`, the same in
+  ## Nix 2.34.0, 2.35.2 and Determinate 3.21.9): newline-separated lines, a
+  ## `#` and what follows it dropped, `;`-separated entries, each trimmed;
+  ## an empty entry is skipped; `@<path>` is that file's contents, read the
+  ## same way, and a file that does not exist is skipped. A file that
+  ## cannot be read for another reason (Nix would fail on it), is over
+  ## `MachinesFileLimit`, or nests past `MachinesDepthLimit` is taken to
+  ## name a machine: the child is then started and says what is wrong.
+  for rawLine in builders.split('\n'):
+    var line = rawLine
+    let hash = line.find('#')
+    if hash >= 0: line.setLen(hash)
+    for rawEntry in line.split(';'):
+      let entry = rawEntry.strip(chars = NixSeparators)
+      if entry.len == 0: continue
+      if entry[0] != '@': return true
+      if depth >= MachinesDepthLimit: return true
+      let path = entry[1 .. ^1].strip(chars = NixSeparators)
+      when defined(posix):
+        var info: Stat
+        if stat(path.cstring, info) != 0:
+          if osLastError() == OSErrorCode(ENOENT): continue
+          return true
+        try:
+          if expandsToMachines(readRegularFile(path, MachinesFileLimit),
+              depth + 1):
+            return true
+        except IOError:
+          return true
+      else:
+        return true
+  false
+
+proc buildersHaveMachines*(builders: string): bool =
+  ## Whether `nix __build-remote` would find a machine in `builders`
+  ## (`Machine::parseConfig`; with none it answers `# decline-permanently`
+  ## before it reads a `try`, `machines.empty()` in `build-remote.cc`).
+  ## Nix's default `builders` is `@<conf dir>/machines`, which names none
+  ## while that file does not exist.
+  expandsToMachines(builders, 0)
 
 # ---------------------------------------------------------------------------
 # Lock probes: does the worker still hold a build's lock?
@@ -1154,10 +1784,15 @@ when defined(linux):
       discard
 
   proc findRequester*(workerPid: int;
-                      budgetMillis = RequesterLookupMillis): Requester =
+                      budgetMillis = RequesterLookupMillis;
+                      clock: LookupClock = nil;
+                      beforeStep: LookupStep = nil): Requester =
     ## The client of the daemon worker `workerPid` (see the module header).
-    ## Returns within about `budgetMillis`.
-    let deadline = getMonoTime() + initDuration(milliseconds = budgetMillis)
+    ## Returns within about `budgetMillis`; a negative budget has no
+    ## deadline. `clock` and `beforeStep` are the tests' handles on time
+    ## (see `LookupClock`).
+    let now: LookupClock = if clock.isNil: LookupClock(defaultLookupClock) else: clock
+    let deadline = now() + initDuration(milliseconds = max(0, budgetMillis))
     result = Requester(uid: -1, gid: -1, how: "the client was not found")
     var accepted: seq[UnixSocketInfo] = @[]
     for inode in socketInodesOf(workerPid):
@@ -1196,7 +1831,8 @@ when defined(linux):
     # /proc lists pids in ascending order, so the first holder found is
     # the lowest pid: the client before any child it forked.
     for kind, dir in walkDir("/proc"):
-      if getMonoTime() > deadline:
+      if not beforeStep.isNil: beforeStep()
+      if budgetMillis >= 0 and now() > deadline:
         result.how = "no client process found within " & $budgetMillis &
           " ms"
         return
@@ -1253,13 +1889,16 @@ elif defined(macosx):
     result.sessionFromEnviron(environ)
 
   proc findRequester*(workerPid: int;
-                      budgetMillis = RequesterLookupMillis): Requester =
+                      budgetMillis = RequesterLookupMillis;
+                      clock: LookupClock = nil;
+                      beforeStep: LookupStep = nil): Requester =
     ## The client of the daemon worker `workerPid` on darwin (see the
     ## module header): the worker's accepted socket from its descriptors,
     ## the uid that created the client's end from the kernel's socket list,
     ## then a process of that uid holding the client's end. Returns within
-    ## about `budgetMillis`.
-    let deadline = getMonoTime() + initDuration(milliseconds = budgetMillis)
+    ## about `budgetMillis`; a negative budget has no deadline.
+    let now: LookupClock = if clock.isNil: LookupClock(defaultLookupClock) else: clock
+    let deadline = now() + initDuration(milliseconds = max(0, budgetMillis))
     result = Requester(uid: -1, gid: -1, how: "the client was not found")
     var accepted: seq[UnixSocketEnd] = @[]
     for socket in unixSocketsOf(workerPid):
@@ -1306,7 +1945,8 @@ elif defined(macosx):
     # Ascending, so the first holder found is the lowest pid: the client
     # before any child it forked (pids wrap, so this is a preference only).
     for pid in allPids():
-      if getMonoTime() > deadline:
+      if not beforeStep.isNil: beforeStep()
+      if budgetMillis >= 0 and now() > deadline:
         result.how = "no client process found within " & $budgetMillis &
           " ms"
         return
@@ -1320,7 +1960,9 @@ elif defined(macosx):
     result.how = "no process of uid " & $result.uid & " holds the client end"
 else:
   proc findRequester*(workerPid: int;
-                      budgetMillis = RequesterLookupMillis): Requester =
+                      budgetMillis = RequesterLookupMillis;
+                      clock: LookupClock = nil;
+                      beforeStep: LookupStep = nil): Requester =
     Requester(uid: -1, gid: -1,
       how: "requester lookup is Linux and darwin only")
 
@@ -1777,44 +2419,139 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
     proc closeRangeC(first, last, flags: cuint): cint {.
       importc: "rq_close_range", nodecl.}
 
-  proc closeInheritedFds*() =
+  type
+    CloseRangeOp* = proc (first, last: cuint): cint {.nimcall.}
+      ## `close_range(first, last, 0)`; injectable so a test can make it
+      ## fail. nil: the system call.
+    FdListOp* = proc (fds: var seq[cint]): bool {.nimcall.}
+      ## Lists this process's open descriptors; false when it cannot.
+      ## Injectable so a test can make the listing fail. nil: the system's
+      ## (`listOpenFds`).
+
+  when defined(linux):
+    proc closeRangeForTests*(first, last: cuint): cint =
+      closeRangeC(first, last, 0)
+
+  proc listOpenFds(fds: var seq[cint]): bool {.nimcall.} =
+    ## This process's open descriptors, from the kernel: `/proc/self/fd` on
+    ## Linux (https://man7.org/linux/man-pages/man5/proc_pid_fd.5.html),
+    ## `proc_pidinfo(PROC_PIDLISTFDS)` on darwin (`listFds`). The whole list
+    ## is taken before anything is closed. False when it cannot be had.
+    fds.setLen(0)
+    when defined(macosx):
+      var listed = false
+      for entry in listFds(getCurrentProcessId(), listed):
+        fds.add(cint(entry.fd))
+      listed
+    elif defined(linux):
+      proc dirfdC(dir: ptr DIR): cint {.importc: "dirfd",
+        header: "<dirent.h>".}
+      let dir = opendir("/proc/self/fd")
+      if dir == nil: return false
+      let own = dirfdC(dir)
+      while true:
+        errno = 0
+        let entry = readdir(dir)
+        if entry == nil:
+          let failed = errno != 0
+          discard closedir(dir)
+          return not failed
+        let name = $cast[cstring](addr entry.d_name[0])
+        if name.len == 0 or name[0] == '.': continue
+        try:
+          let fd = cint(parseInt(name))
+          if fd != own: fds.add(fd)
+        except ValueError:
+          discard
+    else:
+      false
+
+  when defined(macosx):
+    proc sysctlbynameC(name: cstring; oldp: pointer; oldlenp: ptr csize_t;
+                       newp: pointer; newlen: csize_t): cint {.
+      importc: "sysctlbyname", header: "<sys/sysctl.h>".}
+
+  var RlimInfinity {.importc: "RLIM_INFINITY", header: "<sys/resource.h>".}:
+    typeof(RLimit().rlim_max)
+
+  proc descriptorCeiling*(): int =
+    ## One past the highest descriptor this process can have: the smaller
+    ## of the HARD `RLIMIT_NOFILE` (descriptors opened under a higher soft
+    ## limit survive its lowering, so the soft one is not enough) and the
+    ## kernel's own per-process ceiling, `fs.nr_open` on Linux,
+    ## `kern.maxfilesperproc` on darwin (a darwin hard limit may be set
+    ## above it); whichever of the two can be read; 2^20 when neither can.
+    ## (NixOS and launchd raise the limit to about 2^20, so the old fixed
+    ## 65536 left descriptors open.) Used only when the open descriptors
+    ## cannot be listed. RESIDUAL: a descriptor opened while the kernel's
+    ## ceiling was higher, after which root lowered it (`fs.nr_open`,
+    ## `kern.maxfilesperproc`), lies above this bound and stays open; no
+    ## call tells the highest open descriptor without the listing that
+    ## already failed.
+    var kernel = -1
+    when defined(linux):
+      try: kernel = parseInt(readFile("/proc/sys/fs/nr_open").strip())
+      except CatchableError: discard
+    elif defined(macosx):
+      var value: cint
+      var size = csize_t(sizeof(value))
+      if sysctlbynameC("kern.maxfilesperproc", addr value, addr size, nil,
+          0) == 0 and value > 0:
+        kernel = int(value)
+    var limit: RLimit
+    if getrlimit(RLIMIT_NOFILE, limit) == 0 and
+        limit.rlim_max != RlimInfinity:
+      let hard = int(limit.rlim_max)
+      return (if kernel > 0: min(hard, kernel) else: hard)
+    if kernel > 0: kernel else: 1 shl 20
+
+  proc closeAllFdsBut*(keep: openArray[cint]; closeRange: CloseRangeOp = nil;
+                       listFdsOp: FdListOp = nil) =
+    ## In the forked child, before `exec`: closes EVERY descriptor past
+    ## standard error that is not in `keep` (ascending). On Linux first by
+    ## `close_range(2)` over the gaps between the kept ones. If any of those
+    ## calls fails (a kernel before 5.9, a seccomp filter), or on darwin,
+    ## the open descriptors are listed and each closed; if they cannot be
+    ## listed, every number from 3 up to `descriptorCeiling` is closed. (The
+    ## hook is single-threaded, so the allocation the listing needs is safe
+    ## after `fork`.)
+    when defined(linux):
+      var ranged = true
+      var first = cint(3)
+      for fd in keep:
+        if fd >= first:
+          if fd > first:
+            let rc = if closeRange != nil: closeRange(cuint(first), cuint(fd - 1))
+                     else: closeRangeC(cuint(first), cuint(fd - 1), 0)
+            if rc != 0:
+              ranged = false
+              break
+          first = fd + 1
+      if ranged:
+        let rc = if closeRange != nil: closeRange(cuint(first), high(cuint))
+                 else: closeRangeC(cuint(first), high(cuint), 0)
+        if rc == 0: return
+    var open: seq[cint] = @[]
+    let listed = if listFdsOp != nil: listFdsOp(open) else: listOpenFds(open)
+    if listed:
+      for fd in open:
+        if fd > 2 and fd notin keep: discard posix.close(fd)
+      return
+    let top = descriptorCeiling()
+    for fd in 3 ..< top:
+      if cint(fd) notin keep: discard posix.close(cint(fd))
+
+  proc closeInheritedFds*(closeRange: CloseRangeOp = nil;
+                          listFdsOp: FdListOp = nil) =
     ## Closes every descriptor past standard input, output and error. The
     ## hook inherits the worker's descriptors (the builder-output pipe on 4
     ## and 5 among them) and its other holders' pipes; none of them is this
-    ## holder's to keep, and a holder that runs as a user must not carry root's.
-    var fds: seq[cint] = @[]
-    when defined(macosx):
-      # No `/proc/self/fd`: the kernel lists this process's descriptors.
-      # When it cannot, every possible descriptor is closed instead: a
-      # holder must not keep what it inherited because a listing failed.
-      var listed = false
-      for entry in listFds(getCurrentProcessId(), listed):
-        if entry.fd > 2: fds.add(cint(entry.fd))
-      if not listed:
-        for fd in 3 ..< min(int(getdtablesizeCall()), 1 shl 16):
-          fds.add(cint(fd))
-    else:
-      var listed = false
-      if dirExists("/proc/self/fd"):
-        try:
-          for _, path in walkDir("/proc/self/fd"):
-            listed = true   # 0, 1 and 2 at least are always there
-            try:
-              let fd = parseInt(extractFilename(path))
-              if fd > 2: fds.add(cint(fd))
-            except ValueError:
-              discard
-        except OSError:
-          listed = false
-      if not listed:
-        # The listing failed: close everything past 2 instead, never
-        # nothing (`close_range(2)`, Linux >= 5.9; else one by one).
-        when defined(linux):
-          if closeRangeC(3, high(cuint), 0) == 0: return
-        for fd in 3 ..< min(int(getdtablesizeCall()), 1 shl 16):
-          fds.add(cint(fd))
-    for fd in fds:
-      discard posix.close(fd)   # the listing's own fd is already closed: EBADF
+    ## holder's to keep, and a holder that runs as a user must not carry
+    ## root's. The same routine as the remote-builder child's
+    ## (`closeAllFdsBut` with nothing kept): `close_range`, else the listed
+    ## descriptors, else every number up to `descriptorCeiling`, never the
+    ## old fixed 65536. `closeRange` and `listFdsOp` are test seams.
+    closeAllFdsBut([], closeRange, listFdsOp)
 
   when defined(linux):
     proc prctlCall(option: cint; arg2: culong): cint {.
@@ -1922,6 +2659,32 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
     of -1: gate.hookDone = true
     else: discard
 
+  proc writeAll(fd: cint; bytes: pointer; count: int): bool =
+    ## The `count` bytes at `bytes` to `fd`, across short writes and EINTR;
+    ## false when the reader is gone.
+    var sent = 0
+    while sent < count:
+      let n = posix.write(fd, cast[pointer](cast[int](bytes) + sent),
+        count - sent)
+      if n > 0:
+        sent += n
+      elif n < 0 and osLastError() == OSErrorCode(EINTR):
+        continue
+      else:
+        return false
+    true
+
+  proc onTermWipe(sig: cint) {.noconv.} =
+    ## SIGTERM: zero the preamble, then die by SIGTERM as before.
+    wipeRegisteredSecret()
+    signal(SIGTERM, SIG_DFL)
+    discard kill(getpid(), SIGTERM)
+
+  proc installSecretWipe*() =
+    ## Installs `onTermWipe` for SIGTERM. The forked remote-builder child
+    ## resets SIGTERM to its default before `exec`.
+    signal(SIGTERM, onTermWipe)
+
   proc writeAll(fd: cint; text: string): bool =
     ## The whole of `text` to `fd`, across short writes and EINTR; false
     ## when the reader is gone.
@@ -1935,6 +2698,21 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
       else:
         return false
     true
+
+  proc writeWithoutBlocking(fd: cint; text: string): bool =
+    ## All of `text` (at most `PIPE_BUF` bytes, so a pipe takes it whole or
+    ## not at all) to `fd` if it fits now; false, writing nothing, when the
+    ## pipe is full or the reader is gone.
+    let flags = fcntl(fd, F_GETFL)
+    if flags < 0: return false
+    discard fcntl(fd, F_SETFL, flags or O_NONBLOCK)
+    var n = -1
+    while true:
+      n = posix.write(fd, unsafeAddr text[0], text.len)
+      if n < 0 and osLastError() == OSErrorCode(EINTR): continue
+      break
+    discard fcntl(fd, F_SETFL, flags)
+    n == text.len
 
   proc monoMillis(): int64 =
     getMonoTime().ticks div 1_000_000
@@ -1980,6 +2758,32 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
           "and the build runs unadmitted")
         return "unknown " & $(now - state.unknownSince)
 
+  proc waitForClaim*(readLine: proc (waitMillis: int; line: var string): int;
+                     unclaimedMillis, extensionMillis: int;
+                     clock: proc (): int64 = monoMillis):
+      tuple[answer: int, line: string] =
+    ## A granted lease holder's wait for its claim. The grant is kept
+    ## `unclaimedMillis`; each `extend` (which the hook sends, through the
+    ## watcher, while it waits on the remote builder) starts that time
+    ## again, but never past `extensionMillis` after the first deadline, so
+    ## a hook stuck on a remote builder cannot pin the lease. Returns
+    ## `readLine`'s answer for the first other line (1 with the line, -1 at
+    ## the end of input), or 0 once the time is up. `readLine` and `clock`
+    ## are injectable so the bound can be tested without waiting.
+    let start = clock()
+    let ceiling = start + int64(unclaimedMillis + extensionMillis)
+    var deadline = start + int64(unclaimedMillis)
+    while true:
+      let left = int(deadline - clock())
+      if left <= 0:
+        return (0, "")
+      var line = ""
+      let answer = readLine(left, line)
+      if answer == 1 and line == "extend":
+        deadline = min(clock() + int64(unclaimedMillis), ceiling)
+        continue
+      return (answer, line)
+
   proc holdLease(options: HoldOptions; clientVersion: string;
                  cancelled: proc (): bool {.nimcall, gcsafe.};
                  onClaim: proc () {.closure.};
@@ -1988,8 +2792,12 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
     ## for one derivation build. Speaks to the hook in lines on standard
     ## input and output: it writes `granted <milli>`, `unavailable <why>` or
     ## `refused <why>`; the hook writes `claim <worker pid> <lock path>...`
-    ## (tab separated), which the holder confirms with `claimed`. While the
-    ## request is queued, `cancelled` (when given) is asked every poll.
+    ## (tab separated), which the holder confirms with `claimed`. Before the
+    ## claim, while granted, it also accepts `extend` (forwarded by the
+    ## watcher while the hook waits on the remote builder), which restarts
+    ## its unclaimed time within `RelayExtensionMillis` (`waitForClaim`).
+    ## While the request is queued, `cancelled` (when given) is asked every
+    ## poll.
     var client: RunQuotaClient
     try:
       client = connectDefault()
@@ -2016,10 +2824,14 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
     let input = new(LineReader)
     input[] = LineReader(fd: 0, limit: ClaimLineLimit)
     var line = ""
-    let answer =
-      if emit("granted " & $lease.resources.cpu.value):
-        input[].readLine(options.unclaimedMillis, line)
-      else: -1
+    var answer = -1
+    if emit("granted " & $lease.resources.cpu.value):
+      let waited = waitForClaim(
+        proc (waitMillis: int; got: var string): int =
+          input[].readLine(waitMillis, got),
+        options.unclaimedMillis, RelayExtensionMillis)
+      answer = waited.answer
+      line = waited.line
     if answer != 1 or not line.startsWith("claim "):
       # Never claimed: the derivation was built by someone else, the worker
       # went away, or it is still waiting for a local build slot. Give the
@@ -2104,9 +2916,10 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
     ## ptrace-read access, on Linux -- can read the descriptors of the root
     ## worker, and a requester cannot limit it (`prlimit` needs the same
     ## uid). It does nothing a user could steer: its only input is the
-    ## hook's `claim` and `confirmed` lines (the hook is root too) and the
-    ## kernel's view of the worker. Its only output is the pipe to its own
-    ## lease holder: the claim it forwards, `held` once a probe has seen the worker hold the
+    ## hook's `extend`, `claim` and `confirmed` lines (the hook is root too)
+    ## and the kernel's view of the worker. Its only output is the pipe to
+    ## its own lease holder: each `extend` it forwards before the claim (the
+    ## lease holder bounds them), the claim it forwards, `held` once a probe has seen the worker hold the
     ## build's lock and the hook has confirmed the claim (`HeldGate`; the
     ## lease holder then marks the lease as the build's),
     ## `warn` lines for the client (it cannot see the build's locks), a
@@ -2151,6 +2964,14 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
         return 0
       if got == 1 and line.startsWith("claim "):
         break
+      if got == 1 and line == "extend":
+        # The hook is relaying to the remote builder: the lease holder's
+        # unclaimed time starts again (bounded there). Written without
+        # blocking, and dropped when the pipe is full: the lease holder
+        # runs as the requester, who can stop it, and a stopped lease
+        # holder must not stop this watcher (nor, through its full input,
+        # the hook).
+        discard writeWithoutBlocking(toChild, "extend\n")
     let fields = line["claim ".len .. ^1].split('\t')
     var worker = 0
     try: worker = parseInt(fields[0])
@@ -2318,9 +3139,25 @@ proc holderEnv*(requester: Requester): StringTableRef =
 when defined(posix):
   type
     Holder = ref object
-      process: Process
+      ## One derivation's holder, as the hook sees it: the write end of its
+      ## watcher's standard input and the read end of its output. A holder
+      ## this hook started also has its `Process` (it is this hook's child);
+      ## one adopted from the previous hook at a remote build's `# accept`
+      ## (`adoptHolders`) has only the two descriptors, and is ended by
+      ## closing them, never by a signal to a pid.
+      process: Process     ## nil for an adopted holder.
+      input: cint          ## Its watcher's standard input (write end).
       output: LineReader   ## What the holder writes.
       event: string        ## The first event line, once read.
+      dead: bool           ## Its output ended.
+      adopted: bool
+      drvPath: string      ## The derivation it holds a lease for.
+
+    RemoteChild = object
+      ## The remote-builder child (`nix __build-remote`), while one runs.
+      pid: Pid             ## 0: none.
+      input: cint          ## Its standard input (the hook writes); -1.
+      output: LineReader   ## Its standard output and error, one pipe.
 
     HookState = object
       settings: HookSettings
@@ -2333,11 +3170,36 @@ when defined(posix):
       unavailableUntil: MonoTime
       warned: bool
       testKillDelayMillis: int  ## `TestKillDelayEnvVar`, 0: none.
+      preamble: SecretBuffer
+        ## Verbatim, for the remote-builder child; empty when there is no
+        ## remote builder to ask.
+      verbosity: string    ## The verbosity the worker gave the hook.
+      chainOff: bool       ## No derivation goes to a remote builder any more
+                           ## (it said `# decline-permanently`, or none can
+                           ## be started).
+      remote: RemoteChild
+      builderFds: array[2, bool]
+        ## Whether descriptors 4 and 5 (the worker's builder-output pipe)
+        ## were open when the hook started.
+      warnedRefusedPeer: bool
+        ## A refused handoff peer was reported (once per hook).
+      workerStart: string
+        ## The worker's start time, which with its pid names the handoff
+        ## socket and pins the worker in the peer checks (`handoffName`).
+      workerUnique: uint64
+        ## darwin: the worker's unique id (this hook's parent's, read at
+        ## start), which a peer's parent must be; 0 when unknown.
+      lastExtend: MonoTime
+        ## When granted holders were last told `extend` (`readRemoteLine`).
+      local: Table[string, bool]
+        ## `canBuildLocally` per derivation, which does not change within a
+        ## build operation.
 
   proc nextLine(holder: Holder; waitMillis: int; line: var string): int =
     ## The holder's next line: 1 read, 0 nothing within `waitMillis`, -1 the
     ## holder closed its output (or wrote something that is not a line).
-    holder.output.readLine(waitMillis, line)
+    result = holder.output.readLine(waitMillis, line)
+    if result < 0: holder.dead = true
 
   proc readEvent(holder: Holder; waitMillis: int): bool =
     ## Reads what the holder has written; true once its first event is in.
@@ -2347,6 +3209,18 @@ when defined(posix):
     of 1: holder.event = (if line.len > 0: line else: "exited")
     of -1: holder.event = "exited"
     else: return false
+    if holder.event.startsWith("granted "):
+      # Talkative (`-v`): the moment the hook knows of the grant, which is
+      # when a try can claim it. The daemon grants earlier, and the holder
+      # passes the grant on only at its next poll, so this line, not the
+      # daemon's view, says that the next willing try finds a lease. (A
+      # holder adopted with its event already read was said by the hook
+      # that read it.)
+      try:
+        stderr.write(nixLogLine("runquota: the holder for " &
+          holder.drvPath & ": " & holder.event, level = 4) & "\n")
+      except IOError:
+        discard
     true
 
   proc testDelayMillis(name: string): int =
@@ -2387,8 +3261,37 @@ when defined(posix):
         args.add(["--endpoint-group", $state.endpointGroup])
     let process = startProcess(getAppFilename(), args = args,
       env = holderEnv(state.requester), options = {poStdErrToStdOut})
-    Holder(process: process, output: LineReader(
-      fd: cint(process.outputHandle), limit: HolderLineLimit))
+    Holder(process: process, input: cint(process.inputHandle),
+      output: LineReader(fd: cint(process.outputHandle),
+        limit: HolderLineLimit), drvPath: drvPath)
+
+  proc closeHandles(holder: Holder) =
+    ## Lets go of the holder without ending it: closes this hook's ends
+    ## (and, for its own child, forgets the process without waiting).
+    try:
+      if holder.process != nil:
+        holder.process.close()
+      else:
+        if holder.input >= 0: discard posix.close(holder.input)
+        if holder.output.fd >= 0: discard posix.close(holder.output.fd)
+    except CatchableError:
+      discard
+    holder.input = -1
+    holder.output.fd = -1
+
+  proc alive(holder: Holder): bool =
+    ## Whether the holder still runs: for this hook's own child, whether it
+    ## has exited; for an adopted one (not this hook's child), whether its
+    ## output has not ended.
+    if holder.process != nil:
+      try: holder.process.running
+      except CatchableError: false
+    else:
+      not holder.dead
+
+  proc send(holder: Holder; line: string): bool =
+    ## One line to the holder's watcher, unbuffered.
+    holder.input >= 0 and writeAll(holder.input, line & "\n")
 
   proc endHolder(holder: Holder) =
     ## Ends a holder this hook started (its own child, by its pid, which
@@ -2404,6 +3307,13 @@ when defined(posix):
     ## had not yet called `setsid`. (A lease holder forked in the instant
     ## between the two is not killed here; it stops waiting when it sees
     ## its watcher's pipe close, unless its requester stopped it.)
+    ##
+    ## An adopted holder is not this hook's child, so it gets no signal:
+    ## its two descriptors are closed, and its watcher, which sees its
+    ## input end before a claim, SIGKILLs its lease holder (`watchHolder`).
+    if holder.process == nil:
+      holder.closeHandles()
+      return
     try:
       block:
         let pid = Pid(holder.process.processID)
@@ -2419,11 +3329,7 @@ when defined(posix):
     ## Hands a granted holder its build; true once it has confirmed. A holder
     ## that already gave its grant back (its unclaimed time ran out) never
     ## confirms, and the build is not run on its lease.
-    try:
-      holder.process.inputStream.write("claim " & $workerPid & "\t" &
-        locks.join("\t") & "\n")
-      holder.process.inputStream.flush()
-    except CatchableError:
+    if not holder.send("claim " & $workerPid & "\t" & locks.join("\t")):
       return false
     var line = ""
     if holder.nextLine(ClaimConfirmMillis, line) != 1 or line != "claimed":
@@ -2432,11 +3338,7 @@ when defined(posix):
     # build's (`HeldGate`). A hook that gives up never writes this, and
     # kills the holder instead. If it cannot be written the lease is merely
     # never marked, and the build still runs on it.
-    try:
-      holder.process.inputStream.write("confirmed\n")
-      holder.process.inputStream.flush()
-    except CatchableError:
-      discard
+    discard holder.send("confirmed")
     true
 
   proc reapClaimed(state: var HookState) =
@@ -2447,17 +3349,19 @@ when defined(posix):
       # What it has said since: a warning for the client (it cannot see
       # the build's locks), or how it gave its lease back.
       var line = ""
-      while holder.output.readLine(0, line) == 1:
+      var got = 0
+      while true:
+        got = holder.output.readLine(0, line)
+        if got != 1: break
         if line.startsWith("released "):
           stderr.write(nixLogLine("runquota: a lease was given back (" &
             line["released ".len .. ^1] & ")", level = 4) & "\n")
         elif line.startsWith("warn "):
           stderr.write(nixLogLine("runquota: " & line["warn ".len .. ^1],
             level = 1) & "\n")
-      if holder.process.running: kept.add(holder)
-      else:
-        try: holder.process.close()
-        except CatchableError: discard
+      if got < 0: holder.dead = true
+      if holder.alive: kept.add(holder)
+      else: holder.closeHandles()
     state.claimed = kept
 
   proc warn(state: var HookState; message: string) =
@@ -2517,6 +3421,13 @@ when defined(posix):
         level = 4) & "\n")
 
     var holder = state.pending.getOrDefault(request.drvPath)
+    if holder != nil and holder.adopted and holder.readEvent(0) and
+        holder.event == "exited":
+      # An adopted holder that died without a word (the hook that started
+      # it ended it after all): not a refusal, just no holder; ask again.
+      state.pending.del(request.drvPath)
+      holder.closeHandles()
+      holder = nil
     if holder == nil:
       let cap = max(1, min(state.settings.maxJobs, hostCpuCount()))
       if not request.amWilling or state.pending.len >= cap:
@@ -2556,7 +3467,7 @@ when defined(posix):
         # lease is merely granted and the daemon releases it with the
         # connection.
         try:
-          if holder.process.running:
+          if holder.alive:
             try:
               stderr.write(nixLogLine("runquota: the holder for " &
                 request.drvPath & ": confirmation late, postponed",
@@ -2593,18 +3504,1710 @@ when defined(posix):
     except IOError:
       false
 
+  # -------------------------------------------------------------------------
+  # Remote builders: the `nix __build-remote` child
+  # -------------------------------------------------------------------------
+
+  type
+    FdInputStream = ref object of Stream
+      ## The worker's requests, read straight from descriptor 0 with no
+      ## buffering: after a remote build's `# accept` the hook copies the
+      ## rest of that descriptor to the child as bytes, and nothing may be
+      ## left behind in a buffer.
+      fd: cint
+
+  proc fdReadData(s: Stream; buffer: pointer; bufLen: int): int {.
+      nimcall, raises: [Defect, IOError, OSError], tags: [ReadIOEffect],
+      gcsafe.} =
+    let stream = FdInputStream(s)
+    while result < bufLen:
+      let n = posix.read(stream.fd, cast[pointer](cast[int](buffer) + result),
+        bufLen - result)
+      if n > 0:
+        result += n
+      elif n < 0 and errno == EINTR:
+        continue
+      else:
+        break
+
+  proc newFdInputStream(fd: cint): FdInputStream =
+    result = FdInputStream(fd: fd)
+    result.readDataImpl = fdReadData
+
+  proc chainWarn(message: string) =
+    ## A warning to the client about the remote builder. Unlike `warn`, not
+    ## once per build operation: each says what happened to one derivation.
+    try:
+      stderr.write(nixLogLine("runquota: " & message) & "\n")
+      stderr.flushFile()
+    except IOError:
+      discard
+
+  proc statusText(status: cint): string =
+    if WIFEXITED(status): "exited with status " & $WEXITSTATUS(status)
+    elif WIFSIGNALED(status): "was killed by signal " & $WTERMSIG(status)
+    else: "ended (wait status " & $status & ")"
+
+  proc exitCodeOf(status: cint): int =
+    ## The hook's own exit code for a child's wait status: its exit code, or
+    ## 128 plus the signal that killed it.
+    if WIFEXITED(status): int(WEXITSTATUS(status))
+    elif WIFSIGNALED(status): 128 + int(WTERMSIG(status))
+    else: 1
+
+  proc setCloseOnExec(fd: cint) =
+    discard fcntl(fd, F_SETFD, fcntl(fd, F_GETFD) or FD_CLOEXEC)
+
+  proc closeRemoteFds(remote: var RemoteChild) =
+    if remote.input >= 0:
+      discard posix.close(remote.input)
+      remote.input = -1
+    if remote.output.fd >= 0:
+      discard posix.close(remote.output.fd)
+      remote.output.fd = -1
+    remote.output.buffer = ""
+
+  proc killRemote(state: var HookState): cint =
+    ## Kills and reaps the child (its own child, by a pid that cannot be
+    ## reused before it is reaped); its wait status.
+    if state.remote.pid <= 0: return 0
+    discard kill(state.remote.pid, SIGKILL)
+    discard waitpid(state.remote.pid, result, 0)
+    state.remote.pid = 0
+    state.remote.closeRemoteFds()
+
+  proc reapRemoteIfExited(state: var HookState) =
+    ## Forgets a child that has exited since it last answered (it is
+    ## reaped): the next relayed `try` starts a new one.
+    if state.remote.pid <= 0: return
+    var status: cint
+    if waitpid(state.remote.pid, status, WNOHANG) == state.remote.pid:
+      state.remote.pid = 0
+      state.remote.closeRemoteFds()
+
+  proc startRemote(state: var HookState): string =
+    ## Starts the remote-builder child and writes it the preamble; "" when
+    ## it runs, else why it could not be started. See the module header and
+    ## Build-Engine § Nix daemon builds under leases, "Remote builders":
+    ## the program Nix would run as its own hook, `__build-remote` and the
+    ## verbosity, the hook's environment, standard input from the hook,
+    ## standard output and error to it, descriptors 4 and 5 as the hook has
+    ## them and nothing else, default signal dispositions, an empty signal
+    ## mask, and the hook's process group (so the worker's kill of that
+    ## group reaches it, as it reaches Nix's own hook).
+    # The worker's executable, taken only while the worker is still this
+    # process's parent, checked before AND after the read: a worker that
+    # exited between the two may have had its pid reused by another
+    # process, whose executable must not be run.
+    var workerExe = ""
+    if int(getppid()) == state.workerPid:
+      workerExe = workerExecutable(state.workerPid)
+      if int(getppid()) != state.workerPid: workerExe = ""
+    let program = remoteProgramFrom(getEnv("NIX_BIN_DIR"), workerExe,
+      # As Nix's own last resort, the name looked up on PATH, not resolved
+      # through links (`nix` is often a link into the store).
+      findExe("nix", followSymlinks = false))
+    if program.len == 0:
+      return "no `nix` to run as the remote builder (NIX_BIN_DIR, the " &
+        "daemon's executable '" & workerExe & "' and PATH were tried)"
+    var toChild, fromChild, failure: array[2, cint]
+    if pipe(toChild) != 0:
+      return "cannot create a pipe: " & osErrorMsg(osLastError())
+    if pipe(fromChild) != 0:
+      let error = osErrorMsg(osLastError())
+      discard posix.close(toChild[0]); discard posix.close(toChild[1])
+      return "cannot create a pipe: " & error
+    if pipe(failure) != 0:
+      let error = osErrorMsg(osLastError())
+      for fd in [toChild[0], toChild[1], fromChild[0], fromChild[1]]:
+        discard posix.close(fd)
+      return "cannot create a pipe: " & error
+    for fd in [toChild[1], fromChild[0], failure[0], failure[1]]:
+      setCloseOnExec(fd)
+    # Everything the child needs is built before the fork: after it, the
+    # child only makes system calls.
+    var env: seq[string] = @[]
+    for key, value in envPairs(): env.add(key & "=" & value)
+    let argv = allocCStringArray([program, RemoteHookArg, state.verbosity])
+    let envp = allocCStringArray(env)
+    var keep: seq[cint] = @[]
+    if state.builderFds[0]: keep.add(4)
+    if state.builderFds[1]: keep.add(5)
+    keep.add(failure[1])
+    var sorted = keep
+    sorted.sort()
+    let pid = fork()
+    if pid == 0:
+      # The child. It allocates (the descriptor list in `closeAllFdsBut`),
+      # which is safe here only because the hook is single-threaded: no
+      # other thread can hold the allocator's lock across the fork. Beyond
+      # that, only system calls, and no Nim exception escapes.
+      discard dup2(toChild[0], 0)
+      discard dup2(fromChild[1], 1)
+      discard dup2(fromChild[1], 2)
+      closeAllFdsBut(sorted)
+      for sig in [SIGPIPE, SIGTERM, SIGINT, SIGHUP]:
+        signal(sig, SIG_DFL)
+      var none, old: Sigset
+      discard sigemptyset(none)
+      discard sigprocmask(SIG_SETMASK, none, old)
+      discard execve(argv[0], argv, envp)
+      var code = cint(errno)
+      discard posix.write(failure[1], addr code, sizeof(code))
+      exitnow(127)
+    deallocCStringArray(argv)
+    deallocCStringArray(envp)
+    discard posix.close(toChild[0])
+    discard posix.close(fromChild[1])
+    discard posix.close(failure[1])
+    if pid < 0:
+      let error = osErrorMsg(osLastError())
+      for fd in [toChild[1], fromChild[0], failure[0]]:
+        discard posix.close(fd)
+      return "cannot fork: " & error
+    # The child closes its end of `failure` by `exec` (close-on-exec), or
+    # writes `errno` there when `exec` fails.
+    var code: cint
+    var got = 0
+    while true:
+      got = posix.read(failure[0], addr code, sizeof(code))
+      if got < 0 and errno == EINTR: continue
+      break
+    discard posix.close(failure[0])
+    if got == sizeof(code):
+      var status: cint
+      discard waitpid(pid, status, 0)
+      discard posix.close(toChild[1])
+      discard posix.close(fromChild[0])
+      return "cannot run " & program & ": " & osErrorMsg(OSErrorCode(code))
+    state.remote = RemoteChild(pid: pid, input: toChild[1],
+      output: LineReader(fd: fromChild[0], limit: RemoteLineLimit))
+    # If it cannot be written the child has already gone; the relay that
+    # follows sees that and says so.
+    discard writeAll(toChild[1], state.preamble.bytes, state.preamble.len)
+    ""
+
+  type
+    RelayOutcome = enum
+      roAnswer     ## `answer` is the reply to write (`# postpone`).
+      roAccepted   ## The child accepted; the machine line is in `answer`.
+      roLocal      ## The child did not take it (it declined, or died or
+                   ## misbehaved before it answered, or none could be
+                   ## started): the derivation takes the LOCAL path,
+                   ## `decide`, so that nothing reaches the worker as a
+                   ## local build without a lease.
+
+  const RemoteName = "the remote builder (nix " & RemoteHookArg & ")"
+
+  proc extendGranted(state: var HookState) =
+    ## Tells every granted, unclaimed holder of this hook to keep its grant
+    ## a while longer: the worker cannot claim it while it waits on the
+    ## remote builder (Build-Engine § Nix daemon builds under leases,
+    ## "Remote builders", the relay's bound on grants).
+    for _, holder in state.pending:
+      if holder.readEvent(0) and holder.event.startsWith("granted "):
+        discard holder.send("extend")
+
+  proc readRemoteLine(state: var HookState; line: var string): int =
+    ## The child's next line, with no bound of its own, telling the granted
+    ## holders `extend` whenever `ExtendTickMillis` have passed since the
+    ## last time, however often the child writes: a child that logs every
+    ## half second must not starve the keep-alive.
+    while true:
+      let now = getMonoTime()
+      if (now - state.lastExtend).inMilliseconds >= ExtendTickMillis:
+        state.extendGranted()
+        state.lastExtend = now
+      let left = ExtendTickMillis -
+        int((getMonoTime() - state.lastExtend).inMilliseconds)
+      result = state.remote.output.readLine(max(1, left), line)
+      if result != 0: return
+
+  proc relayTry(state: var HookState; request: TryRequest;
+                answer: var string): RelayOutcome =
+    ## One `try` the hook judges it cannot build locally, relayed to the
+    ## child. The hook and the worker can disagree about what is local (the
+    ## worker's store features are fixed when it opens its store, and a
+    ## trusted client's `--option system-features` changes only the
+    ## preamble's), so a derivation the child does not take is never
+    ## answered `# decline` straight away: it takes the local path.
+    answer = "decline"
+    if state.chainOff:
+      return roLocal
+    state.reapRemoteIfExited()
+    if state.remote.pid <= 0:
+      let problem = state.startRemote()
+      if problem.len > 0:
+        state.chainOff = true
+        chainWarn(problem & "; derivations this host cannot build take " &
+          "the local path")
+        return roLocal
+    let drv = request.drvPath
+    if not writeAll(state.remote.input, tryWire(request)):
+      let status = state.killRemote()
+      chainWarn(RemoteName & " " & statusText(status) &
+        " before it was asked about " & drv & ", which takes the local path")
+      return roLocal
+    var line = ""
+    while true:
+      if state.readRemoteLine(line) != 1:
+        let tooLong = state.remote.output.buffer.len > RemoteLineLimit
+        let status = state.killRemote()
+        chainWarn(RemoteName & " " &
+          (if tooLong: "wrote a line longer than " & $RemoteLineLimit &
+             " bytes and " & statusText(status) & " (killed)"
+           else: statusText(status)) &
+          " before it answered about " & drv & ", which takes the local path")
+        return roLocal
+      if not line.startsWith("# "):
+        # A structured log message or a plain line: the worker's to read,
+        # unchanged and in order (`tryBuildHook` handles both).
+        try:
+          stderr.write(line & "\n")
+          stderr.flushFile()
+        except IOError:
+          discard
+        continue
+      let word = line[2 .. ^1]
+      case word
+      of "postpone":
+        answer = word
+        return roAnswer
+      of "decline":
+        return roLocal
+      of "decline-permanently":
+        # Not passed on: the worker would stop asking this hook anything,
+        # and its local builds would run without leases.
+        state.chainOff = true
+        try:
+          stderr.write(nixLogLine("runquota: " & RemoteName & " declined " &
+            "permanently; derivations this host cannot build take the " &
+            "local path for the rest of this build operation", level = 4) &
+            "\n")
+        except IOError:
+          discard
+        return roLocal
+      of "accept":
+        var machine = ""
+        if state.readRemoteLine(machine) != 1:
+          let status = state.killRemote()
+          chainWarn(RemoteName & " accepted " & drv & " but " &
+            statusText(status) & " before naming the machine; it takes " &
+            "the local path")
+          return roLocal
+        answer = machine
+        return roAccepted
+      else:
+        let status = state.killRemote()
+        chainWarn(RemoteName & " answered '" & word & "', which is not a " &
+          "build-hook reply; it was killed (" & statusText(status) & ") and " &
+          drv & " takes the local path")
+        return roLocal
+
+  proc waitRemoteBounded(state: var HookState): cint =
+    ## The child's wait status once its output has ended: it is given
+    ## `RemoteExitWaitMillis` to exit, then killed (SIGKILL) and reaped.
+    ## Nix bounds its wait for its own hook the same way: `Pid::kill` sends
+    ## the kill signal and, past the kill timeout (500 ms in Nix 2.35's
+    ## `HookInstance`), SIGKILL
+    ## (https://github.com/NixOS/nix/blob/2.35.2/src/libutil/unix/processes.cc#L75-L115).
+    let deadline = getMonoTime() +
+      initDuration(milliseconds = RemoteExitWaitMillis)
+    while getMonoTime() < deadline:
+      let reaped = waitpid(state.remote.pid, result, WNOHANG)
+      if reaped == state.remote.pid:
+        state.remote.pid = 0
+        state.remote.closeRemoteFds()
+        return
+      if reaped < 0 and errno != EINTR:
+        break
+      sleep(10)
+    result = state.killRemote()
+
+  # -------------------------------------------------------------------------
+  # The holder handoff: queued holders survive a remote build's `# accept`
+  # -------------------------------------------------------------------------
+  #
+  # At `# accept` the worker gives this hook to the remote build and starts
+  # a NEW hook for its later `try`s (`std::move(worker.hook)` in
+  # `buildWithHook`). This hook keeps its pending holders and offers them to
+  # the next hook over a Unix socket FILE in a directory only the daemon's
+  # user can enter (root's `/run/runquota-nix-hook` on Linux,
+  # `/var/run/runquota-nix-hook` on darwin; mode 0700), named after the
+  # worker (pid and start time); the next hook connects right after the
+  # preamble. Each side checks that its peer runs as this process's own
+  # user and is a child of the same worker. The holders' two pipe ends cross
+  # with SCM_RIGHTS, so their requests stay queued in `runquotad`: the same
+  # lease rows, the same queue positions, the same starvation clocks. The
+  # handoff is all or nothing. (Linux used an abstract name until review:
+  # one has no permissions, so any local user could take it first.)
+
+  {.emit: """
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/stat.h>
+#include <stddef.h>
+#include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <sys/ucred.h>
+#endif
+
+static socklen_t rq_ho_addr(struct sockaddr_un *a, const char *path,
+                            int len) {
+  memset(a, 0, sizeof *a);
+  a->sun_family = AF_UNIX;
+  if (len + 1 > (int)sizeof(a->sun_path)) return 0;
+  memcpy(a->sun_path, path, (size_t)len);
+  return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len + 1);
+}
+
+static int rq_ho_socket(void) {
+  int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (fd < 0) return -errno;
+  fcntl(fd, F_SETFD, FD_CLOEXEC);
+  return fd;
+}
+
+/* A listening socket at `path`, non-blocking; -errno. */
+static int rq_ho_listen(const char *path, int len) {
+  struct sockaddr_un a;
+  socklen_t alen = rq_ho_addr(&a, path, len);
+  if (alen == 0) return -ENAMETOOLONG;
+  int fd = rq_ho_socket();
+  if (fd < 0) return fd;
+  if (bind(fd, (struct sockaddr *)&a, alen) != 0 || listen(fd, 4) != 0) {
+    int e = errno; close(fd); return -e;
+  }
+  fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+  return fd;
+}
+
+/* A NON-BLOCKING connection to `path`: a listener whose backlog is full
+   (EAGAIN) or a connection that would wait (EINPROGRESS) is given up at
+   once, so no listener can hold the hook. The socket stays non-blocking;
+   the reads on it wait through poll(2) under the handoff's deadline, and
+   its one write (`ok`, two bytes) is to an empty send buffer. */
+static int rq_ho_connect(const char *path, int len) {
+  struct sockaddr_un a;
+  socklen_t alen = rq_ho_addr(&a, path, len);
+  if (alen == 0) return -ENAMETOOLONG;
+  int fd = rq_ho_socket();
+  if (fd < 0) return fd;
+  fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+  if (connect(fd, (struct sockaddr *)&a, alen) != 0) {
+    int e = errno; close(fd); return -e;
+  }
+  return fd;
+}
+
+/* An accepted connection, non-blocking: every send on it waits through
+   poll(2) under the handoff's deadline (`sendHolders`). */
+static int rq_ho_accept(int lfd) {
+  int fd = accept(lfd, NULL, NULL);
+  if (fd < 0) return -errno;
+  fcntl(fd, F_SETFD, FD_CLOEXEC);
+  fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+  return fd;
+}
+
+/* The peer's pid and uid, from the kernel: SO_PEERCRED on Linux,
+   LOCAL_PEERCRED and LOCAL_PEERPID on darwin. 0, or -errno. */
+/* The peer's pid and uid. *uid is set (and *pid is -1) when only the pid
+   cannot be read: darwin answers LOCAL_PEERPID with ENOTCONN once the peer
+   has closed its end, while LOCAL_PEERCRED still answers (measured on m3,
+   2026-11-29). */
+static int rq_ho_peer(int fd, int *pid, int *uid) {
+#ifdef __APPLE__
+  struct xucred cred; socklen_t clen = sizeof cred;
+  *pid = -1; *uid = -1;
+  if (getsockopt(fd, 0 /* SOL_LOCAL */, LOCAL_PEERCRED, &cred, &clen) != 0)
+    return -errno;
+  if (cred.cr_version != XUCRED_VERSION) return -EPROTO;
+  *uid = (int)cred.cr_uid;
+  pid_t p = 0; socklen_t plen = sizeof p;
+  if (getsockopt(fd, 0 /* SOL_LOCAL */, LOCAL_PEERPID, &p, &plen) != 0)
+    return -errno;
+  *pid = (int)p;
+  return 0;
+#else
+  struct ucred cred; socklen_t clen = sizeof cred;
+  *pid = -1; *uid = -1;
+  if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) != 0)
+    return -errno;
+  *pid = (int)cred.pid; *uid = (int)cred.uid;
+  return 0;
+#endif
+}
+
+/* The peer's pidfd, or -errno. SO_PEERPIDFD (Linux 6.5+, socket(7))
+   refers to the very process that connected, so it cannot be confused with
+   a later process given the same pid. The kernel installs it close-on-exec
+   (`pidfd_prepare` -> `__pidfd_prepare`, `get_unused_fd_flags(O_CLOEXEC)`,
+   kernel/fork.c). A reaped peer: before Linux 6.16, -EINVAL (it has no
+   task any more: `pidfd_prepare`'s `pid_has_task` check; measured on Linux
+   6.12, 2026-11-29); from 6.16 a stale pidfd (PIDFD_STALE) that already
+   polls readable, so `pidfdExited` decides. -ESRCH is accepted as "gone"
+   as defence only. -ENOPROTOOPT where the kernel lacks the option, and on
+   darwin, which has no pidfds; anything else (-EMFILE, -ENFILE, -EPERM from a
+   seccomp filter, -ENODATA with no peer pid recorded) says nothing about
+   the peer. See net/core/sock.c, `sk_getsockopt`, case SO_PEERPIDFD:
+   https://github.com/torvalds/linux/blob/v6.12/net/core/sock.c */
+static int rq_ho_peer_pidfd(int fd) {
+#if defined(__linux__)
+#ifndef SO_PEERPIDFD
+#define SO_PEERPIDFD 77
+#endif
+  int pidfd = -1; socklen_t len = sizeof pidfd;
+  if (getsockopt(fd, SOL_SOCKET, SO_PEERPIDFD, &pidfd, &len) != 0)
+    return -errno;
+  return pidfd;
+#else
+  (void)fd;
+  return -ENOPROTOOPT;
+#endif
+}
+
+/* One record: `len` bytes and up to two descriptors, in one sendmsg so the
+   descriptors travel with the record's first byte. */
+static int rq_ho_send(int fd, const void *buf, int len, const int *fds,
+                      int nfds) {
+  struct msghdr m; struct iovec v;
+  char control[CMSG_SPACE(2 * sizeof(int))];
+  memset(&m, 0, sizeof m); memset(control, 0, sizeof control);
+  v.iov_base = (void *)buf; v.iov_len = (size_t)len;
+  m.msg_iov = &v; m.msg_iovlen = 1;
+  if (nfds > 0) {
+    m.msg_control = control;
+    m.msg_controllen = CMSG_SPACE((size_t)nfds * sizeof(int));
+    struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+    c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN((size_t)nfds * sizeof(int));
+    memcpy(CMSG_DATA(c), fds, (size_t)nfds * sizeof(int));
+  }
+  ssize_t n;
+  do { n = sendmsg(fd, &m, 0); } while (n < 0 && errno == EINTR);
+  return n < 0 ? -errno : (int)n;
+}
+
+/* Reads up to `len` bytes and the descriptors that came with them (made
+   close-on-exec). Returns the bytes read, or -errno: -EMSGSIZE when the
+   ancillary data was cut (MSG_CTRUNC) or held more than `maxfds`, with
+   every descriptor received closed. *nfds is the count kept. The control
+   buffer has room for 64 descriptors, far more than a record may carry,
+   because darwin installs every descriptor sent even when the buffer
+   cannot show them (a message cut short leaks what it cannot show); 64
+   leaves a sender that sends more than that the only way to leak. */
+static int rq_ho_recv(int fd, void *buf, int len, int *fds, int maxfds,
+                      int *nfds) {
+  struct msghdr m; struct iovec v;
+  char control[CMSG_SPACE(64 * sizeof(int))];
+  memset(&m, 0, sizeof m);
+  v.iov_base = buf; v.iov_len = (size_t)len;
+  m.msg_iov = &v; m.msg_iovlen = 1;
+  m.msg_control = control; m.msg_controllen = sizeof control;
+  ssize_t n;
+  do { n = recvmsg(fd, &m, 0); } while (n < 0 && errno == EINTR);
+  *nfds = 0;
+  if (n < 0) return -errno;
+  int overflow = (m.msg_flags & MSG_CTRUNC) != 0;
+  for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
+    if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS) continue;
+    int count = (int)((c->cmsg_len - CMSG_LEN(0)) / sizeof(int));
+    if (count < 0) count = 0;
+    /* A cut message's header may claim more descriptors than reached the
+       buffer (darwin): read only what is in it, never past it. */
+    int *got = (int *)CMSG_DATA(c);
+    char *end = control + m.msg_controllen;
+    int room = (int)((end - (char *)got) / (int)sizeof(int));
+    if (count > room) { count = room < 0 ? 0 : room; overflow = 1; }
+    for (int i = 0; i < count; i++) {
+      fcntl(got[i], F_SETFD, FD_CLOEXEC);
+      if (*nfds < maxfds) fds[(*nfds)++] = got[i];
+      else { close(got[i]); overflow = 1; }
+    }
+  }
+  if (overflow) {
+    for (int i = 0; i < *nfds; i++) close(fds[i]);
+    *nfds = 0;
+    return -EMSGSIZE;
+  }
+  return (int)n;
+}
+
+/* Whether `fd` is a pipe (or FIFO): a holder's ends never are anything
+   else. */
+static int rq_ho_is_pipe(int fd) {
+  struct stat st;
+  return fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode);
+}
+
+#if defined(__linux__)
+#include <dirent.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/time.h>
+#include <linux/netlink.h>
+#include <linux/rtnetlink.h>
+#include <linux/sock_diag.h>
+#include <linux/unix_diag.h>
+/* RQ_HO_NO_UNIX_DIAG: this kernel has no unix_diag. */
+#define RQ_HO_NO_UNIX_DIAG (-1000000LL)
+/* One unix_diag query (NETLINK_SOCK_DIAG, UDIAG_SHOW_PEER for the inode of
+   the socket `fd`; see sock_diag(7)): the peer's inode, 0 when no process
+   holds the peer any more (the kernel reports an orphaned peer's inode as
+   0, `sock_i_ino` of a socket with no file) or there is no peer, or the
+   kernel's -errno as it came. RQ_HO_NO_UNIX_DIAG only when there is no
+   NETLINK_SOCK_DIAG at all. An empty or unrecognised reply is -EPROTO
+   (refused, never read as "nobody holds it"). Waits at most 1 s. */
+static long long rq_ho_unix_diag_query(int fd) {
+  struct stat st;
+  if (fstat(fd, &st) != 0) return -errno;
+  int nl = socket(AF_NETLINK, SOCK_DGRAM | SOCK_CLOEXEC, NETLINK_SOCK_DIAG);
+  if (nl < 0) {
+    int e = errno;
+    return (e == EPROTONOSUPPORT || e == EAFNOSUPPORT) ? RQ_HO_NO_UNIX_DIAG
+                                                       : -e;
+  }
+  struct timeval tv = { 1, 0 };
+  setsockopt(nl, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+  struct { struct nlmsghdr nlh; struct unix_diag_req r; } req;
+  memset(&req, 0, sizeof req);
+  req.nlh.nlmsg_len = sizeof req;
+  req.nlh.nlmsg_type = SOCK_DIAG_BY_FAMILY;
+  req.nlh.nlmsg_flags = NLM_F_REQUEST;
+  req.r.sdiag_family = AF_UNIX;
+  req.r.udiag_states = ~0U;
+  req.r.udiag_ino = (unsigned)st.st_ino;
+  req.r.udiag_show = UDIAG_SHOW_PEER;
+  req.r.udiag_cookie[0] = req.r.udiag_cookie[1] = ~0U;   /* no cookie */
+  struct sockaddr_nl sa; memset(&sa, 0, sizeof sa); sa.nl_family = AF_NETLINK;
+  if (sendto(nl, &req, sizeof req, 0, (struct sockaddr *)&sa, sizeof sa) < 0) {
+    int e = errno; close(nl); return -e;
+  }
+  long long result = -EPROTO;   /* nothing recognised: refused */
+  char buf[8192];
+  ssize_t n = recv(nl, buf, sizeof buf, 0);
+  if (n < 0) { int e = errno; close(nl); return -e; }
+  struct nlmsghdr *h = (struct nlmsghdr *)buf;
+  for (; NLMSG_OK(h, (size_t)n); h = NLMSG_NEXT(h, n)) {
+    if (h->nlmsg_type == NLMSG_ERROR) {
+      struct nlmsgerr *err = (struct nlmsgerr *)NLMSG_DATA(h);
+      result = err->error < 0 ? err->error : -EPROTO;
+      break;
+    }
+    if (h->nlmsg_type != SOCK_DIAG_BY_FAMILY) continue;
+    struct unix_diag_msg *m = (struct unix_diag_msg *)NLMSG_DATA(h);
+    if (m->udiag_ino != (unsigned)st.st_ino) continue;
+    result = 0;   /* found; no peer attribute: nobody holds a peer */
+    int len = (int)(h->nlmsg_len - NLMSG_LENGTH(sizeof *m));
+    struct rtattr *a = (struct rtattr *)(m + 1);
+    for (; RTA_OK(a, len); a = RTA_NEXT(a, len))
+      if (a->rta_type == UNIX_DIAG_PEER &&
+          RTA_PAYLOAD(a) >= sizeof(unsigned))
+        result = *(unsigned *)RTA_DATA(a);
+    break;
+  }
+  close(nl);
+  return result;
+}
+
+/* The inode of the socket at the other end of the Unix connection `fd`,
+   as `rq_ho_unix_diag_query` gives it, or RQ_HO_NO_UNIX_DIAG when this
+   kernel has no unix_diag. -ENOENT for the connection is ambiguous: the
+   family's handler may be missing (sock_diag answers -ENOENT then,
+   net/core/sock_diag.c), or the socket may live in another network
+   namespace (an accepted socket is made in the CONNECTOR's namespace,
+   `unix_stream_connect`, and unix_diag sees only the asking socket's
+   namespace). So the kernel is asked once more about a socket pair made
+   here and now in this process's own namespace: only if that is not
+   found either is unix_diag absent; otherwise the connection's -ENOENT
+   stands, and the peer is refused. */
+static long long rq_ho_unix_peer_ino(int fd) {
+  long long r = rq_ho_unix_diag_query(fd);
+  if (r != -ENOENT && r != -EOPNOTSUPP) return r;
+  int pair[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0)
+    return -errno;
+  long long own = rq_ho_unix_diag_query(pair[0]);
+  close(pair[0]); close(pair[1]);
+  /* Test-only (RUNQUOTA_NIX_HOOK_TEST_UNIX_DIAG_PROBE_FAILS, the daemon's
+     environment): the probe fails for a reason that says nothing. */
+  const char *fail = getenv("RUNQUOTA_NIX_HOOK_TEST_UNIX_DIAG_PROBE_FAILS");
+  if (fail && *fail) own = -ENOBUFS;
+  if (own == -ENOENT || own == -EOPNOTSUPP || own == RQ_HO_NO_UNIX_DIAG)
+    return RQ_HO_NO_UNIX_DIAG;
+  /* The probe itself failed (no descriptor, no buffer, no answer in 1 s):
+     nothing is known about unix_diag, so that error is the answer, not
+     the connection's ENOENT, which would read as another namespace. */
+  if (own < 0) return own;
+  return r;
+}
+
+/* 1 when process `pid` has a descriptor on the socket with inode `ino`
+   (a `socket:[ino]` link in /proc/<pid>/fd), 0 when it has none, -errno
+   when its descriptors cannot be listed (it is gone, or not ours). */
+static int rq_ho_holds_ino(int pid, unsigned long long ino) {
+  char dir[64], path[128], link[64], want[64];
+  snprintf(dir, sizeof dir, "/proc/%d/fd", pid);
+  snprintf(want, sizeof want, "socket:[%llu]", ino);
+  DIR *d = opendir(dir);
+  if (!d) return -errno;
+  int found = 0;
+  struct dirent *e;
+  while (!found && (e = readdir(d)) != NULL) {
+    if (e->d_name[0] == '.') continue;
+    snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
+    ssize_t n = readlink(path, link, sizeof link - 1);
+    if (n <= 0) continue;
+    link[n] = 0;
+    if (strcmp(link, want) == 0) found = 1;
+  }
+  closedir(d);
+  return found;
+}
+#endif
+
+#ifdef __APPLE__
+#include <stdint.h>
+#include <stdlib.h>
+#include <libproc.h>
+#include <sys/proc_info.h>
+/* PROC_PIDUNIQIDENTIFIERINFO (17) and its result: XNU's private
+   bsd/sys/proc_info_private.h (56 bytes, asserted there). A process's
+   unique id is never reused within a boot; p_puniqueid is its parent's at
+   fork. */
+struct rq_ho_uniq {
+  uint8_t uuid[16]; uint64_t uniqueid; uint64_t puniqueid;
+  int32_t idversion; uint32_t reserve2; uint64_t reserve3, reserve4;
+};
+_Static_assert(sizeof(struct rq_ho_uniq) == 56, "proc_uniqidentifierinfo");
+
+/* The unique id of `pid` and of its parent; -errno when it cannot be read
+   (the process is gone). */
+static int rq_ho_uniq(int pid, unsigned long long *self,
+                      unsigned long long *parent) {
+  struct rq_ho_uniq u; memset(&u, 0, sizeof u);
+  int n = proc_pidinfo(pid, 17, 0, &u, sizeof u);
+  if (n != (int)sizeof u) return errno ? -errno : -ESRCH;
+  *self = u.uniqueid; *parent = u.puniqueid;
+  return 0;
+}
+
+/* The kernel's (address-permuted) name for the socket at the other end of
+   this process's Unix connection `fd`: PROC_PIDFDSOCKETINFO's
+   unsi_conn_pcb; 0 when it cannot be read. */
+static unsigned long long rq_ho_peer_pcb(int fd) {
+  struct socket_fdinfo si;
+  int n = proc_pidfdinfo(getpid(), fd, PROC_PIDFDSOCKETINFO, &si, sizeof si);
+  if (n != (int)sizeof si || si.psi.soi_kind != SOCKINFO_UN) return 0;
+  return si.psi.soi_proto.pri_un.unsi_conn_pcb;
+}
+
+/* 1 when process `pid` has a descriptor on the Unix socket named `pcb`
+   (PROC_PIDLISTFDS, then PROC_PIDFDSOCKETINFO per socket), 0 when none,
+   -errno when its descriptors cannot be listed. */
+static int rq_ho_holds_pcb(int pid, unsigned long long pcb) {
+  int size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, NULL, 0);
+  if (size <= 0) return errno ? -errno : -ESRCH;
+  size += 64 * (int)sizeof(struct proc_fdinfo);   /* room to grow */
+  struct proc_fdinfo *fds = malloc((size_t)size);
+  if (!fds) return -ENOMEM;
+  size = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, fds, size);
+  if (size <= 0) { int e = errno ? -errno : -ESRCH; free(fds); return e; }
+  int found = 0;
+  for (int i = 0; !found && i < size / (int)sizeof *fds; i++) {
+    if (fds[i].proc_fdtype != PROX_FDTYPE_SOCKET) continue;
+    struct socket_fdinfo si;
+    int n = proc_pidfdinfo(pid, fds[i].proc_fd, PROC_PIDFDSOCKETINFO, &si,
+                           sizeof si);
+    if (n == (int)sizeof si && si.psi.soi_kind == SOCKINFO_UN &&
+        si.psi.soi_pcb == pcb)
+      found = 1;
+  }
+  free(fds);
+  return found;
+}
+#endif
+""".}
+  proc rqHoListen(path: cstring; len: cint): cint {.
+    importc: "rq_ho_listen", nodecl.}
+  proc rqHoConnect(path: cstring; len: cint): cint {.
+    importc: "rq_ho_connect", nodecl.}
+  proc rqHoAccept(fd: cint): cint {.importc: "rq_ho_accept", nodecl.}
+  proc rqHoPeer(fd: cint; pid, uid: var cint): cint {.
+    importc: "rq_ho_peer", nodecl.}
+  proc rqHoPeerPidfd(fd: cint): cint {.importc: "rq_ho_peer_pidfd", nodecl.}
+  when defined(linux):
+    proc rqHoUnixPeerIno(fd: cint): clonglong {.
+      importc: "rq_ho_unix_peer_ino", nodecl.}
+    const NoUnixDiag = -1000000'i64   # RQ_HO_NO_UNIX_DIAG
+    proc rqHoHoldsIno(pid: cint; ino: culonglong): cint {.
+      importc: "rq_ho_holds_ino", nodecl.}
+  when defined(macosx):
+    proc rqHoUniq(pid: cint; self, parent: var culonglong): cint {.
+      importc: "rq_ho_uniq", nodecl.}
+    proc rqHoPeerPcb(fd: cint): culonglong {.
+      importc: "rq_ho_peer_pcb", nodecl.}
+    proc rqHoHoldsPcb(pid: cint; pcb: culonglong): cint {.
+      importc: "rq_ho_holds_pcb", nodecl.}
+  proc rqHoSend(fd: cint; buf: pointer; len: cint; fds: ptr cint;
+                nfds: cint): cint {.importc: "rq_ho_send", nodecl.}
+  proc rqHoRecv(fd: cint; buf: pointer; len: cint; fds: ptr cint;
+                maxfds: cint; nfds: var cint): cint {.
+    importc: "rq_ho_recv", nodecl.}
+  proc rqHoIsPipe(fd: cint): cint {.importc: "rq_ho_is_pipe", nodecl.}
+  proc flockHo(fd: cint; operation: cint): cint {.
+    importc: "flock", header: "<sys/file.h>".}
+
+  const
+    HandoffConnectMillis* = 50
+      ## Added to `HandoffMillis` for the next hook's whole receipt (the
+      ## connection itself never waits: `rq_ho_connect` is non-blocking).
+    HandoffMillis* = 1000
+      ## The bound on a whole handoff, on each side: the next hook's receipt
+      ## of every holder, and the previous hook's wait for its `ok`.
+    HandoffRecordLimit = 2 * DrvPathLimit + 2 * HolderLineLimit + 64
+      ## Bound on one holder's record: its derivation, its event and what
+      ## its reader had buffered.
+    HandoffHolderLimit* = 1024
+      ## Bound on the holders of one handoff (a hook has at most
+      ## `min(max-jobs, CPUs)` pending); more is refused, not adopted.
+    RelayBufferLimit* = 1024 * 1024
+      ## After `# accept`, the most of the remote builder's output the hook
+      ## buffers while the worker does not read it (the worker may be
+      ## blocked in the next hook, which waits on this one); past it the
+      ## hook stops reading the remote builder, which then waits, and keeps
+      ## serving the handoff. Nothing is dropped.
+    TestHandoffDieAfterEnvVar* = "RUNQUOTA_NIX_HOOK_TEST_HANDOFF_DIE_AFTER"
+      ## TEST-ONLY. In the hook's environment (the daemon's), the number of
+      ## holders the previous hook sends before it exits, mid-handoff, so a
+      ## test can see the next hook refuse an incomplete one.
+    TestHandoffSndbufEnvVar* = "RUNQUOTA_NIX_HOOK_TEST_HANDOFF_SNDBUF"
+      ## TEST-ONLY. In the hook's environment: the send buffer (SO_SNDBUF,
+      ## bytes) of the accepting hook's handoff connection, so a test can
+      ## fill it with a few records and see the sends give up at their
+      ## deadline. Linux raises 1 to its floor (4608 bytes); darwin refuses
+      ## 1 (EMSGSIZE), so its tests use 512.
+    TestNoPidFallbackEnvVar* = "RUNQUOTA_NIX_HOOK_TEST_NO_PID_FALLBACK"
+      ## TEST-ONLY. In the daemon's environment, inherited by the hook (any
+      ## non-empty value): the accepting hook never falls back to its
+      ## peer's pid to learn whether the peer has exited, so a test sees
+      ## the pidfd path decide alone (a peer whose pidfd cannot be had then
+      ## counts as running).
+    TestNoUnixDiagEnvVar* = "RUNQUOTA_NIX_HOOK_TEST_NO_UNIX_DIAG"
+      ## TEST-ONLY. In the daemon's environment, inherited by the hook (any
+      ## non-empty value): the hook acts as on a Linux kernel built without
+      ## unix_diag (CONFIG_UNIX_DIAG), so a test sees what it does then.
+    TestUnixDiagProbeFailsEnvVar* =
+      "RUNQUOTA_NIX_HOOK_TEST_UNIX_DIAG_PROBE_FAILS"
+      ## TEST-ONLY. In the daemon's environment, inherited by the hook (any
+      ## non-empty value): the hook's question about a socket pair of its
+      ## own (`rq_ho_unix_peer_ino`) fails with ENOBUFS, so a test sees a
+      ## failed probe refuse as "could not be identified".
+    TestNoPidfdEnvVar* = "RUNQUOTA_NIX_HOOK_TEST_NO_PIDFD"
+      ## TEST-ONLY. In the daemon's environment, inherited by the hook (any
+      ## non-empty value): the hook acts as on a Linux kernel without
+      ## SO_PEERPIDFD (below 6.5), so a test exercises the pid-based
+      ## identification on a host whose kernel has it.
+    TestHandoffIgnoreOkEnvVar* = "RUNQUOTA_NIX_HOOK_TEST_HANDOFF_IGNORE_OK"
+      ## TEST-ONLY. In the hook's environment: the previous hook treats a
+      ## handoff as failed even after the next hook's `ok`, so a test can
+      ## see that it then only closes its ends and never kills a holder
+      ## the next hook may own.
+
+  proc workerStartOf*(pid: int): string =
+    ## The start time of process `pid`, as a string (Linux: field 22 of
+    ## `/proc/<pid>/stat`; darwin: `PROC_PIDTBSDINFO`'s seconds and
+    ## microseconds); "" when it cannot be read.
+    when defined(macosx):
+      var identity: ProcessIdentity
+      if processIdentity(pid, identity):
+        $identity.startSec & "." & $identity.startUsec
+      else: ""
+    else:
+      procStartTime(pid)
+
+  proc parentOf*(pid: int): int =
+    ## The parent of process `pid` (Linux: field 4 of `/proc/<pid>/stat`;
+    ## darwin: `PROC_PIDTBSDINFO`); -1 when it cannot be read.
+    when defined(macosx):
+      var identity: ProcessIdentity
+      if processIdentity(pid, identity): identity.ppid else: -1
+    else:
+      try:
+        let stat = readFile("/proc" / $pid / "stat")
+        let close = stat.rfind(')')
+        if close < 0: return -1
+        let fields = stat[close + 2 .. ^1].splitWhitespace()
+        if fields.len >= 2: parseInt(fields[1]) else: -1
+      except CatchableError:
+        -1
+
+  proc handoffDir*(): string =
+    ## The directory of handoff sockets: root's
+    ## `/run/runquota-nix-hook` (Linux) or `/var/run/runquota-nix-hook`
+    ## (darwin) for a root hook; for an unprivileged daemon (the tests), a
+    ## directory of that user under its temporary directory.
+    if geteuid() == 0:
+      when defined(macosx): "/var/run/runquota-nix-hook"
+      else: "/run/runquota-nix-hook"
+    else: getTempDir() / ("runquota-nix-hook-" & $geteuid())
+
+  proc handoffDirProblem*(dir: string; create: bool): string =
+    ## Why `dir` cannot hold handoff sockets, or "": it must be a directory
+    ## (not a link) owned by this process's user with no access for group
+    ## or others, so no other user can bind, replace or connect to a
+    ## socket in it. Created 0700 when `create` and it is missing.
+    if create:
+      discard mkdir(dir.cstring, 0o700)
+    var info: Stat
+    if lstat(dir.cstring, info) != 0:
+      return "cannot read " & dir & ": " & osErrorMsg(osLastError())
+    if not S_ISDIR(info.st_mode): return dir & " is not a directory"
+    if int(info.st_uid) != int(geteuid()):
+      return dir & " belongs to uid " & $info.st_uid
+    if (int(info.st_mode) and 0o077) != 0:
+      return dir & " is open to others (mode " &
+        toOct(int(info.st_mode) and 0o777, 3) & ")"
+    ""
+
+  proc handoffName*(workerPid: int; workerStart: string;
+                    dir = ""): string =
+    ## The socket's path for this worker: `<pid>-<start time>.sock` in
+    ## `dir` (`handoffDir` when empty). One name per worker.
+    (if dir.len > 0: dir else: handoffDir()) /
+      ($workerPid & "-" & workerStart & ".sock")
+
+  proc removeStaleHandoffs*(dir: string;
+      startOf: proc (pid: int): string {.nimcall.} = workerStartOf) =
+    ## Removes the sockets and lock files in `dir` whose worker is gone:
+    ## `<pid>-<start>.sock` / `.lock` where the process `pid` does not
+    ## exist or started at another time. A hook killed while listening
+    ## leaves its socket file behind; this is what removes it, and it is
+    ## also what removes lock files (a hook never removes its own: see
+    ## `closeHandoff`). `startOf` reads a process's start time ("" when it
+    ## cannot); a test seam, so a live process whose start cannot be read
+    ## can be arranged.
+    try:
+      for kind, path in walkDir(dir):
+        if kind == pcDir: continue
+        let name = extractFilename(path)
+        var stem = name
+        if stem.endsWith(".lock"): stem.setLen(stem.len - 5)
+        if stem.endsWith(".sock"): stem.setLen(stem.len - 5)
+        else: continue
+        let dash = stem.find('-')
+        if dash <= 0: continue
+        var pid = 0
+        try: pid = parseInt(stem[0 ..< dash])
+        except ValueError: continue
+        if pid <= 0: continue
+        # Only a worker PROVEN gone: no such process (ESRCH), or one whose
+        # start time is read and differs (the pid was reused). A failed
+        # read proves nothing, and removes nothing.
+        let gone =
+          if kill(Pid(pid), 0) != 0 and errno == ESRCH: true
+          else:
+            let start = startOf(pid)
+            start.len > 0 and start != stem[dash + 1 .. ^1]
+        if gone:
+          discard posix.unlink(path.cstring)
+    except OSError:
+      discard
+
+  proc handoffPeerProblem*(peerPid, peerUid, peerParent: int;
+                           peerParentStart: string; myPid, myUid,
+                           workerPid: int; workerStart: string): string =
+    ## Why a handoff peer is refused, or "": it must run as this process's
+    ## own user (root under a multi-user daemon; the daemon's user in the
+    ## unprivileged tests), be another process, and be a child of the same
+    ## worker (its parent's pid AND start time are the worker's).
+    if peerUid != myUid: return "runs as uid " & $peerUid
+    if peerPid <= 0 or peerPid == myPid: return "is not another process"
+    if workerStart.len == 0: return "the worker's start time is unknown"
+    if peerParent != workerPid or peerParentStart != workerStart:
+      return "is not a child of this hook's worker"
+    ""
+
+  var MsgDontWaitHo {.importc: "MSG_DONTWAIT", header: "<sys/socket.h>".}:
+    cint
+
+  proc pidfdExited(pidfd: cint): bool =
+    ## The process of `pidfd` has exited: a pidfd polls readable once its
+    ## process has exited, reaped or not (pidfd_open(2)).
+    var pfd = [TPollfd(fd: pidfd, events: POLLIN)]
+    poll(addr pfd[0], Tnfds(1), 0) > 0 and (pfd[0].revents and POLLIN) != 0
+
+  proc processExited(pid: int): bool =
+    ## Without a pidfd: no process `pid` (ESRCH), or, on Linux, one that has
+    ## exited and is not yet reaped (a zombie, state Z or X in
+    ## `/proc/<pid>/stat`, proc(5)), which still answers kill(pid, 0).
+    if kill(Pid(pid), 0) != 0 and errno == ESRCH: return true
+    when defined(linux):
+      try:
+        let stat = readFile("/proc" / $pid / "stat")
+        let close = stat.rfind(')')
+        if close >= 0 and close + 2 < stat.len:
+          return stat[close + 2] in {'Z', 'X'}
+      except CatchableError:
+        return false
+    false
+
+  proc peerHungUp(fd: cint): bool =
+    ## The peer has closed its end: nothing left to read and end of file.
+    var c: char
+    let n = recv(SocketHandle(fd), addr c, 1, MSG_PEEK or MsgDontWaitHo)
+    n == 0
+
+  const ExitedButHeld = "has exited, and the connection it opened is " &
+    "still held by another process"
+
+  proc peerEndProblem(state: HookState; fd: cint; pid: int;
+                      hasPidfd: bool; parent: var int;
+                      parentStart: var string): string =
+    ## Whether process `pid` is the one at the other end of THIS connection
+    ## (it holds the socket there), read so that a later process given the
+    ## same pid cannot pass for it; "" when it is, with its parent (and,
+    ## on Linux, the parent's start time) read meanwhile. The reason it is
+    ## not, otherwise.
+    ##
+    ## darwin: LOCAL_PEERPID names the last process to use the peer socket,
+    ## not its connector, and LOCAL_PEERTOKEN is looked up at the call
+    ## (XNU `uipc_usrreq.c`), so neither pins a process. The process must
+    ## hold the peer socket (its PROC_PIDFDSOCKETINFO pcb is this
+    ## connection's `unsi_conn_pcb`), keep one unique id across the check
+    ## (PROC_PIDUNIQIDENTIFIERINFO; unique ids are not reused within a
+    ## boot), and `parent` is then its parent's unique id compared by the
+    ## caller with the worker's (see `checkPeer`).
+    ##
+    ## Linux: with a pidfd the process is pinned already; it must also
+    ## hold the peer socket (its inode from unix_diag, matched against
+    ## `/proc/<pid>/fd`). Without a pidfd (below Linux 6.5, or an error
+    ## taking it) it must hold it before and after its parent is read,
+    ## with one start time throughout. Exempt: a peer socket nobody holds
+    ## any more (unix_diag reports inode 0; the caller sends nothing on a
+    ## hung-up connection), and, with a pidfd, a kernel without unix_diag.
+    ## Without a pidfd and without unix_diag the peer cannot be identified;
+    ## any other unix_diag failure, or descriptors that cannot be read,
+    ## "could not be identified". Holding pins WHICH process is judged; it
+    ## does not make the connection that process's alone (a child of the
+    ## worker that forks and keeps its copy shares it with its child).
+    parent = -1
+    parentStart = ""
+    when defined(macosx):
+      let pcb = rqHoPeerPcb(fd)
+      if pcb == 0: return "cannot be identified (its socket cannot be read)"
+      var u1, p1, u2, p2: culonglong
+      if rqHoUniq(cint(pid), u1, p1) != 0:
+        return "exited while it was being identified"
+      let holds = rqHoHoldsPcb(cint(pid), pcb)
+      if holds == -EACCES or holds == -EPERM:
+        return "could not be identified (its descriptors cannot be read)"
+      if holds < 0 or rqHoUniq(cint(pid), u2, p2) != 0 or u2 != u1:
+        return "exited while it was being identified"
+      if holds == 0:
+        return "does not hold the other end of this connection"
+      parent = 0
+      parentStart = $uint64(p1)
+      ""
+    else:
+      let ino = if getEnv(TestNoUnixDiagEnvVar).len > 0: NoUnixDiag
+                else: int64(rqHoUnixPeerIno(fd))   # test-only: no unix_diag
+      if ino == 0 or (ino == NoUnixDiag and hasPidfd):
+        # Nobody holds the peer socket any more (nothing sent on this
+        # connection can reach anyone, and the caller sends nothing on a
+        # connection that has hung up), or this kernel cannot name it and
+        # the pidfd pins the process: the parent decides.
+        parent = parentOf(pid)
+        parentStart = if parent > 0: workerStartOf(parent) else: ""
+        return ""
+      if ino == NoUnixDiag:
+        return "cannot be identified (no unix_diag to name its socket)"
+      if ino == -ENOENT:
+        # unix_diag is present (`rq_ho_unix_peer_ino`), yet it does not see
+        # this connection: the socket lives in another network namespace.
+        return "could not be identified (its socket is in another " &
+          "network namespace)"
+      if ino < 0:
+        return "could not be identified (its socket cannot be named: " &
+          osErrorMsg(OSErrorCode(-ino)) & ")"
+      let start1 = workerStartOf(pid)
+      let holds1 = rqHoHoldsIno(cint(pid), culonglong(ino))
+      parent = parentOf(pid)
+      parentStart = if parent > 0: workerStartOf(parent) else: ""
+      let holds2 = rqHoHoldsIno(cint(pid), culonglong(ino))
+      let start2 = workerStartOf(pid)
+      if holds1 == -EACCES or holds2 == -EACCES:
+        return "could not be identified (its descriptors cannot be read)"
+      if holds1 < 0 or holds2 < 0 or start1.len == 0 or start1 != start2:
+        return "exited while it was being identified"
+      if holds1 == 0 or holds2 == 0:
+        return "does not hold the other end of this connection"
+      ""
+
+  proc checkPeer(state: HookState; fd: cint; gone: var bool;
+                 requireEnd = true): string =
+    ## Why the peer on `fd` is not this worker's next hook, or "". `gone`
+    ## is set (with a reason) for a peer that has LEFT before it could be
+    ## identified: its uid is this hook's own, it has closed its end, and
+    ## either its pid is no longer reported (darwin answers LOCAL_PEERPID,
+    ## LOCAL_PEEREPID and LOCAL_PEERTOKEN with ENOTCONN once the peer has
+    ## closed, measured on m3) or its process has exited (Linux keeps the
+    ## pid: with SO_PEERPIDFD, Linux 6.5+, the peer's own process has
+    ## exited, reaped or not; elsewhere no process has that pid, or it is a
+    ## zombie).
+    ## Both platforms decide such a peer the same way: it is taken as the
+    ## worker's next hook that gave up, never refused as a stranger. A
+    ## peer known to have exited whose connection is still open (a child
+    ## it forked holds it) is refused as having "exited while it was being
+    ## identified": its pid may name another process by now. Any other
+    ## peer is checked in full: with `requireEnd`, the process must hold
+    ## the other end of this very connection, read so that no later
+    ## process given its pid passes for it (`peerEndProblem`), and it must
+    ## be a child of the worker (darwin: by unique id; Linux: by pid and
+    ## start time, the pid pinned by the pidfd or by the held socket).
+    ## Without `requireEnd` (the next hook's first look, before the
+    ## previous hook has accepted: no process holds that end yet) only the
+    ## uid, the pid and the parent are checked; the next hook checks in
+    ## full before it says `ok`. Only the daemon's user can connect at all
+    ## (the directory).
+    var pid, uid: cint
+    gone = false
+    let rc = rqHoPeer(fd, pid, uid)
+    let mine = uid >= 0 and int(uid) == int(geteuid())
+    if rc != 0:
+      if mine and pid < 0 and peerHungUp(fd):
+        gone = true
+        return "has left before it could be identified"
+      return "its credentials cannot be read: " &
+        osErrorMsg(OSErrorCode(-rc))
+    # The peer's process, where the kernel can name it exactly (Linux 6.5+:
+    # SO_PEERPIDFD); otherwise only its pid, which a later process may have
+    # been given.
+    let pidfd = if getEnv(TestNoPidfdEnvVar).len > 0: cint(-ENOPROTOOPT)
+                else: rqHoPeerPidfd(fd)   # test-only: as below Linux 6.5
+    defer:
+      if pidfd >= 0: discard posix.close(pidfd)
+    # Only these errors say the peer is gone (no task left to name); any
+    # other (no such option, no descriptor to spare, a filter) says nothing,
+    # and the pid-based check decides (`rq_ho_peer_pidfd`).
+    let reaped = pidfd == -EINVAL or pidfd == -ESRCH
+    proc exited(): bool =
+      if pidfd >= 0: pidfdExited(pidfd)
+      elif reaped: true
+      elif getEnv(TestNoPidFallbackEnvVar).len > 0: false   # test-only
+      else: processExited(int(pid))
+    if mine and int(pid) != getCurrentProcessId() and exited() and
+        peerHungUp(fd):
+      gone = true
+      return "has exited before it could be identified"
+    if exited():
+      # Exited (reaped, or its pidfd polls readable), but its connection is
+      # still open: a child it forked holds it. Its pid may already name
+      # another process, which must not be judged in its place; refused,
+      # and the listener kept.
+      return (if peerHungUp(fd): "has exited before it could be identified"
+              else: ExitedButHeld)
+    var parent = -1
+    var parentStart = ""
+    if requireEnd:
+      let problem = state.peerEndProblem(fd, int(pid), pidfd >= 0, parent,
+        parentStart)
+      if problem.len > 0: return problem
+    else:
+      parent = parentOf(int(pid))
+      parentStart = if parent > 0: workerStartOf(parent) else: ""
+    # Read through the pid: still the peer only if the peer is still
+    # running now (a running process keeps its pid).
+    if pidfd >= 0 and pidfdExited(pidfd):
+      if mine and peerHungUp(fd):
+        gone = true
+        return "has exited before it could be identified"
+      return "exited while it was being identified"
+    when defined(macosx):
+      if parent == 0:
+        # By unique id: `parentStart` holds the parent's (see
+        # `peerEndProblem`).
+        let basic = handoffPeerProblem(int(pid), int(uid), state.workerPid,
+          state.workerStart, getCurrentProcessId(), int(geteuid()),
+          state.workerPid, state.workerStart)
+        if basic.len > 0: return basic
+        if state.workerUnique == 0 or
+            parentStart != $state.workerUnique:
+          return "is not a child of this hook's worker"
+        return ""
+    handoffPeerProblem(int(pid), int(uid), parent, parentStart,
+      getCurrentProcessId(), int(geteuid()), state.workerPid,
+      state.workerStart)
+
+  proc u32(value: int): string =
+    result = newString(4)
+    for i in 0 ..< 4: result[i] = char((value shr (8 * i)) and 0xff)
+
+  proc readFull(fd: cint; buf: var string; count: int;
+                deadline: MonoTime): bool =
+    ## Exactly `count` bytes into `buf`, by `deadline`.
+    buf.setLen(count)
+    var got = 0
+    while got < count:
+      let left = int((deadline - getMonoTime()).inMilliseconds)
+      if left <= 0: return false
+      var fds = [TPollfd(fd: fd, events: POLLIN)]
+      if poll(addr fds[0], Tnfds(1), cint(left)) <= 0: continue
+      let n = posix.read(fd, addr buf[got], count - got)
+      if n <= 0:
+        if n < 0 and (errno == EINTR or errno == EAGAIN): continue
+        return false
+      got += n
+    true
+
+  type
+    HandoffListener = object
+      ## The previous hook's listening socket: its descriptor, the lock
+      ## that says a hook of this worker is listening, and the identity of
+      ## the socket file it bound (so it unlinks its own file only).
+      fd: cint
+      lockFd: cint
+      path: string
+      dev, ino: uint64
+
+  proc noListener(): HandoffListener =
+    HandoffListener(fd: -1, lockFd: -1)
+
+  proc sendBounded(conn: cint; record: string; fds: openArray[cint];
+                   deadline: MonoTime): bool =
+    ## One record on the non-blocking connection, by `deadline`: the
+    ## descriptors ride with its first byte (`rq_ho_send`), and what a
+    ## short send leaves is sent on, waiting through poll(2).
+    var sent = 0
+    var first = true
+    while sent < record.len:
+      let left = int((deadline - getMonoTime()).inMilliseconds)
+      if left <= 0: return false
+      var pfd = [TPollfd(fd: conn, events: POLLOUT)]
+      if poll(addr pfd[0], Tnfds(1), cint(left)) <= 0: continue
+      var n: cint
+      if first:
+        n = rqHoSend(conn, unsafeAddr record[0], cint(record.len),
+          (if fds.len > 0: unsafeAddr fds[0] else: nil), cint(fds.len))
+      else:
+        n = cint(posix.send(SocketHandle(conn), unsafeAddr record[sent],
+          record.len - sent, 0))
+        if n < 0: n = -cint(errno)
+      if n == -EAGAIN or n == -EINTR: continue
+      if n <= 0: return false
+      first = false
+      sent += int(n)
+    true
+
+  proc sendHolders(state: var HookState; conn: cint; sent: var int): bool =
+    ## The previous hook's side, once the peer is checked: one record per
+    ## pending holder (its derivation, event and buffered output, with its
+    ## two descriptors), an empty record, then the next hook's `ok` within
+    ## `HandoffMillis`. True when the holders are the next hook's. `sent`
+    ## counts the records sent, so a failure after the first is known.
+    var dieAfter = -1
+    try:
+      let text = getEnv(TestHandoffDieAfterEnvVar).strip()
+      if text.len > 0: dieAfter = parseInt(text)
+    except ValueError:
+      discard
+    let deadline = getMonoTime() + initDuration(milliseconds = HandoffMillis)
+    for drv, holder in state.pending:
+      if holder.input < 0 or holder.output.fd < 0: return false
+      let payload = drv & "\0" & holder.event & "\0" & holder.output.buffer
+      if payload.len > HandoffRecordLimit: return false
+      if not sendBounded(conn, u32(payload.len) & payload,
+          [holder.input, holder.output.fd], deadline):
+        return false
+      inc sent
+      if dieAfter >= 0 and sent >= dieAfter:
+        exitnow(9)   # test-only: die mid-handoff
+    if not sendBounded(conn, u32(0), [], deadline): return false
+    var ok = ""
+    let acknowledged = readFull(conn, ok, 2, deadline) and ok == "ok"
+    acknowledged and getEnv(TestHandoffIgnoreOkEnvVar).len == 0
+
+  proc letGo(state: var HookState; handedOff: var seq[Process]) =
+    ## Closes this hook's ends of every pending holder WITHOUT ending it:
+    ## the next hook may own it. A holder nobody owns any more dies when
+    ## its watcher sees its input end. Its own children are kept to reap.
+    for _, holder in state.pending:
+      if holder.process != nil:
+        handedOff.add(holder.process)
+        try:
+          discard posix.close(cint(holder.process.inputHandle))
+          discard posix.close(cint(holder.process.outputHandle))
+        except CatchableError:
+          discard
+        holder.input = -1
+        holder.output.fd = -1
+      else:
+        holder.closeHandles()
+    state.pending.clear()
+
+  proc closeHandoff(listener: var HandoffListener)
+
+  proc testHandoffSndbuf(): int =
+    ## `TestHandoffSndbufEnvVar` as a send-buffer size, or 0 when it is
+    ## unset or not a number in 1 .. high(cint) (then ignored and warned
+    ## about: a conversion past cint would raise a Defect mid-relay).
+    try:
+      let value = parseInt(getEnv(TestHandoffSndbufEnvVar).strip())
+      if value >= 1 and value <= int(high(cint)): value else: 0
+    except ValueError:
+      0
+
+  var ONoFollowHo {.importc: "O_NOFOLLOW", header: "<fcntl.h>".}: cint
+
+  proc offerHolders(state: var HookState; listener: var HandoffListener;
+                    handedOff: var seq[Process]; notes: var seq[string]) =
+    ## One connection on the handoff socket. A peer that fails the checks
+    ## is refused (warned once per hook) and the socket kept for the real
+    ## next hook. A peer that passes them gets this hook's ONE attempt: the
+    ## hook stops listening and releases the lock first (so a newer hook of
+    ## the worker can listen at once, and a dead connection cannot keep
+    ## this one listening), then sends. Afterwards the pending holders are
+    ## no longer offered to anyone: handed off; or sent part-way, then let
+    ## go without being ended (the next hook may own them); or, when not
+    ## one was sent, ended at once. A peer that has left before it could be
+    ## identified (`checkPeer`) is taken as the next hook that gave up: it
+    ## is sent nothing, the attempt is spent, and the holders are ended at
+    ## once, with a note in the build log.
+    let conn = rqHoAccept(listener.fd)
+    if conn < 0: return
+    defer: discard posix.close(conn)
+    # TEST-ONLY: a small send buffer, so a peer that does not read fills
+    # it after a few records (see `TestHandoffSndbufEnvVar`).
+    let sndbuf = testHandoffSndbuf()
+    if sndbuf > 0:
+      var size = cint(sndbuf)
+      discard setsockopt(SocketHandle(conn), SOL_SOCKET, SO_SNDBUF,
+        addr size, SockLen(sizeof(size)))
+    var gone = false
+    let problem = state.checkPeer(conn, gone)
+    if gone:
+      # Into the relay's stream, at a line boundary (`relayAccepted`).
+      notes.add(nixLogLine("runquota: the process that connected to the " &
+        "holder handoff socket " & problem & "; taken as this worker's " &
+        "next hook that gave up: this hook's queued holders are ended " &
+        "(their derivations request again)") & "\n")
+    if problem.len > 0 and not gone:
+      if not state.warnedRefusedPeer:
+        state.warnedRefusedPeer = true
+        # Into the relay's stream, at a line boundary (`relayAccepted`).
+        notes.add(nixLogLine("runquota: a process that " & problem &
+          " connected to the holder handoff socket; refused (further " &
+          "refusals by this hook are not reported)") & "\n")
+      return
+    closeHandoff(listener)
+    var sent = 0
+    # A peer already gone is sent nothing (it cannot be checked), and
+    # neither is a connection that has hung up: a peer that shut down only
+    # its writing (shutdown(2) SHUT_WR) still receives data and descriptors,
+    # and an honest next hook that gave up would fail the sends anyway. The
+    # attempt is spent all the same, and the holders are ended below.
+    let handed = not gone and not peerHungUp(conn) and
+      state.sendHolders(conn, sent)
+    if handed or sent > 0:
+      state.letGo(handedOff)
+    else:
+      for _, holder in state.pending: holder.endHolder()
+      state.pending.clear()
+
+  proc adoptHolders(state: var HookState) =
+    ## The next hook's side, right after the preamble: the previous hook's
+    ## pending holders, if a previous hook of this worker offers them. All
+    ## or nothing: a handoff that does not complete within its bound adopts
+    ## nothing (the descriptors received are closed; the previous hook then
+    ## lets them go too, and their watchers end them). Checked: the peer,
+    ## each record's two descriptors (pipes, and exactly two, with no
+    ## ancillary data cut), and the number of records.
+    if state.workerStart.len == 0: return
+    let name = handoffName(state.workerPid, state.workerStart)
+    if handoffDirProblem(parentDir(name), create = false).len > 0: return
+    let conn = rqHoConnect(name.cstring, cint(name.len))
+    if conn < 0: return
+    defer: discard posix.close(conn)
+    var departed = false   # unused: the next hook refuses any listener
+                           # it cannot identify, departed or not
+    let problem = state.checkPeer(conn, departed, requireEnd = false)
+    if problem.len > 0:
+      chainWarn("the process on the holder handoff socket " & problem &
+        "; no holders adopted")
+      return
+    let deadline = getMonoTime() +
+      initDuration(milliseconds = HandoffConnectMillis + HandoffMillis)
+    var received: seq[Holder] = @[]
+    var drvs: seq[string] = @[]
+    var complete = false
+    block receiving:
+      while true:
+        let left = int((deadline - getMonoTime()).inMilliseconds)
+        if left <= 0: break receiving
+        var pfd = [TPollfd(fd: conn, events: POLLIN)]
+        if poll(addr pfd[0], Tnfds(1), cint(left)) <= 0: continue
+        var header = newString(4)
+        var fds: array[64, cint]
+        var nfds: cint = 0
+        let n = rqHoRecv(conn, addr header[0], 4, addr fds[0], 64, nfds)
+        if n < 0 and -n == EAGAIN: continue
+        proc closeReceived() =
+          for i in 0 ..< int(nfds): discard posix.close(fds[i])
+        let got = max(0, int(n))
+        if n <= 0 or (nfds != 0 and nfds != 2):
+          closeReceived()
+          break receiving
+        if got < 4:
+          var rest = ""
+          if not readFull(conn, rest, 4 - got, deadline):
+            closeReceived()
+            break receiving
+          header = header[0 ..< got] & rest
+        var length = 0
+        for i in countdown(3, 0): length = (length shl 8) or int(uint8(header[i]))
+        if length == 0:
+          closeReceived()
+          complete = nfds == 0
+          break receiving
+        var payload = ""
+        if nfds != 2 or length > HandoffRecordLimit or
+            received.len >= HandoffHolderLimit or
+            rqHoIsPipe(fds[0]) == 0 or rqHoIsPipe(fds[1]) == 0 or
+            not readFull(conn, payload, length, deadline):
+          closeReceived()
+          break receiving
+        let parts = payload.split('\0', maxsplit = 2)
+        if parts.len != 3 or parts[0].len == 0 or parts[0] in drvs:
+          closeReceived()
+          break receiving
+        drvs.add(parts[0])
+        received.add(Holder(input: fds[0], adopted: true, event: parts[1],
+          drvPath: parts[0],
+          output: LineReader(fd: fds[1], limit: HolderLineLimit,
+            buffer: parts[2])))
+    # `ok` only while the bound holds: a late `ok` could reach a previous
+    # hook that has given up (it then lets go of the holders without ending
+    # them, so they would still be ours; but we do not count on that).
+    if complete and getMonoTime() < deadline:
+      # In full now that the previous hook has accepted: the process
+      # holding the other end of this connection must be a child of the
+      # worker (`checkPeer`).
+      let problem = if peerHungUp(conn): "has closed the connection"
+                    else: state.checkPeer(conn, departed)
+      if problem.len > 0:
+        chainWarn("the process on the holder handoff socket " & problem &
+          "; no holders adopted")
+        complete = false
+    if complete and getMonoTime() < deadline:
+      complete = writeAll(conn, "ok")
+    else:
+      complete = false
+    if not complete:
+      for holder in received: holder.closeHandles()
+      return
+    for i, holder in received:
+      state.pending[drvs[i]] = holder
+    try:
+      stderr.write(nixLogLine("runquota: adopted " & $received.len &
+        " queued holder(s) from the hook of the previous remote build",
+        level = 4) & "\n")
+    except IOError:
+      discard
+
+  proc openHandoff(state: var HookState): HandoffListener =
+    ## The previous hook's listening socket, or one whose `fd` is -1: no
+    ## holders; the directory fails `handoffDirProblem` (warned); or an
+    ## older hook of this worker is still listening (it holds the lock:
+    ## one listener per worker; its holders are offered, this hook's are
+    ## ended at once by `relayAccepted`). An older hook releases the lock
+    ## the moment a checked peer connects, before sending, so a newer hook
+    ## is refused only while the older one still waits for its next hook.
+    ## Stale files of gone workers
+    ## are removed first, and a stale socket at this worker's name (its
+    ## lock free) is replaced.
+    result = noListener()
+    if state.pending.len == 0 or state.workerStart.len == 0: return
+    let name = handoffName(state.workerPid, state.workerStart)
+    let dir = parentDir(name)
+    let problem = handoffDirProblem(dir, create = true)
+    if problem.len > 0:
+      chainWarn("holder handoff disabled: " & problem)
+      return
+    removeStaleHandoffs(dir)
+    let lock = posix.open((name & ".lock").cstring,
+      O_RDWR or O_CREAT or O_CLOEXEC or ONoFollowHo, 0o600)
+    if lock < 0:
+      chainWarn("holder handoff disabled: cannot open its lock (" &
+        osErrorMsg(osLastError()) & ")")
+      return
+    if flockHo(lock, 2 or 4) != 0:   # LOCK_EX | LOCK_NB: an older hook
+      discard posix.close(lock)
+      try:
+        stderr.write(nixLogLine("runquota: an older hook of this worker " &
+          "still offers its holders; this hook's queued holders are ended",
+          level = 4) & "\n")
+      except IOError:
+        discard
+      return
+    discard posix.unlink(name.cstring)   # stale: no hook holds the lock
+    let fd = rqHoListen(name.cstring, cint(name.len))
+    if fd < 0:
+      discard posix.close(lock)
+      chainWarn("holder handoff disabled: cannot listen on its socket (" &
+        osErrorMsg(OSErrorCode(-fd)) & ")")
+      return
+    # The socket file itself is the user's alone too (the directory is what
+    # keeps others out; this is a second wall).
+    discard chmod(name.cstring, 0o600)
+    var info: Stat
+    if stat(name.cstring, info) != 0:
+      discard posix.close(fd)
+      discard posix.close(lock)
+      return
+    result = HandoffListener(fd: fd, lockFd: lock, path: name,
+      dev: uint64(cast[uint32](info.st_dev)), ino: uint64(info.st_ino))
+
+  proc closeHandoff(listener: var HandoffListener) =
+    ## Stops listening, once (a second call does nothing): unlinks the
+    ## socket file only if it is still the one this hook bound (same device
+    ## and inode), then releases the lock. The lock FILE stays: a hook that
+    ## unlinked it would race a newer hook that has just opened it (the
+    ## newer one would lock an unlinked file while a third locks a new one);
+    ## `removeStaleHandoffs` removes it once the worker is gone.
+    if listener.fd < 0: return
+    discard posix.close(listener.fd)
+    listener.fd = -1
+    var info: Stat
+    if stat(listener.path.cstring, info) == 0 and
+        uint64(cast[uint32](info.st_dev)) == listener.dev and
+        uint64(info.st_ino) == listener.ino:
+      discard posix.unlink(listener.path.cstring)
+    if listener.lockFd >= 0:
+      discard posix.close(listener.lockFd)
+      listener.lockFd = -1
+
+  proc relayAccepted(state: var HookState; machine: string): cint =
+    ## After the child's `# accept`: the rest of the conversation, as bytes,
+    ## until the child's output ends; the child's wait status. The worker
+    ## hands this hook to the build (`buildWithHook`) and starts another for
+    ## its later `try`s, so this hook's pending holders are offered to that
+    ## hook (`offerHolders`) while the build runs, and ended at its end if
+    ## no next hook took them. Its claimed holders give their leases back
+    ## on their own; they are no longer read.
+    ##
+    ## What the child writes goes to the worker through a buffer of at most
+    ## `RelayBufferLimit`, written without blocking: the worker may be
+    ## blocked in its next hook, which waits on this one, so this hook must
+    ## keep serving the handoff. When the buffer is full the child is not
+    ## read (it waits); nothing is dropped.
+    var listener = state.openHandoff()
+    var handedOff: seq[Process] = @[]
+    if listener.fd < 0:
+      # No handoff for this hook: its queued holders will never be claimed
+      # (the worker's later `try`s go to a new hook), so they are ended now,
+      # not at the end of the remote build; their derivations request again.
+      for _, holder in state.pending: holder.endHolder()
+      state.pending.clear()
+    defer:
+      closeHandoff(listener)
+      for _, holder in state.pending:
+        holder.endHolder()   # never offered to anyone, or not taken
+      state.pending.clear()
+      for process in handedOff:
+        var status: cint
+        discard waitpid(Pid(process.processID), status, WNOHANG)
+    for holder in state.claimed:
+      holder.closeHandles()
+    state.claimed = @[]
+    if not reply("accept"):
+      return state.killRemote()
+    try:
+      stderr.write(machine & "\n")
+      stderr.flushFile()
+    except IOError:
+      return state.killRemote()
+    let flags = fcntl(2, F_GETFL)
+    discard fcntl(2, F_SETFL, flags or O_NONBLOCK)
+    defer: discard fcntl(2, F_SETFL, flags)
+    # Whatever the child wrote after the machine line is already in the
+    # reader's buffer. The hook's own lines (`notes`) join the stream only
+    # where the child's output is at the start of a line, so neither cuts
+    # into the other.
+    var pendingOut = state.remote.output.buffer
+    state.remote.output.buffer = ""
+    var atLineStart = pendingOut.len == 0 or pendingOut[^1] == '\n'
+    var notes: seq[string] = @[]
+    var workerOpen = true
+    var childOpen = true
+    var chunk = newString(65536)
+    while childOpen or pendingOut.len > 0:
+      let readChild = childOpen and pendingOut.len < RelayBufferLimit
+      var fds = [TPollfd(fd: (if readChild: state.remote.output.fd
+                              else: cint(-1)), events: POLLIN),
+                 TPollfd(fd: listener.fd, events: POLLIN),
+                 TPollfd(fd: (if workerOpen: cint(0) else: cint(-1)),
+                   events: POLLIN),
+                 TPollfd(fd: (if pendingOut.len > 0: cint(2) else: cint(-1)),
+                   events: POLLOUT)]
+      # Waking every second reaps the handed-off watchers as they exit.
+      let ready = poll(addr fds[0], Tnfds(4), 1000)
+      for process in handedOff:
+        var status: cint
+        discard waitpid(Pid(process.processID), status, WNOHANG)
+      if ready < 0:
+        if errno == EINTR: continue
+        break
+      if listener.fd >= 0 and (fds[1].revents and POLLIN) != 0:
+        state.offerHolders(listener, handedOff, notes)
+      if notes.len > 0 and atLineStart:
+        for note in notes: pendingOut.add(note)
+        notes = @[]
+      if (fds[3].revents and (POLLOUT or POLLERR or POLLHUP)) != 0:
+        let n = posix.write(2, addr pendingOut[0], pendingOut.len)
+        if n > 0:
+          pendingOut = pendingOut[n .. ^1]
+        elif n < 0 and errno notin [EAGAIN, EINTR]:
+          pendingOut = ""   # the worker is gone: nothing reads it
+      if workerOpen and (fds[2].revents and (POLLIN or POLLHUP or
+          POLLERR)) != 0:
+        let n = posix.read(0, addr chunk[0], chunk.len)
+        if n > 0:
+          if not writeAll(state.remote.input, chunk[0 ..< n]):
+            # The child no longer reads; what it says next still comes.
+            workerOpen = false
+        elif n < 0 and errno == EINTR:
+          discard
+        else:
+          workerOpen = false
+        if not workerOpen and state.remote.input >= 0:
+          discard posix.close(state.remote.input)
+          state.remote.input = -1
+      if readChild and (fds[0].revents and (POLLIN or POLLHUP or
+          POLLERR)) != 0:
+        let n = posix.read(state.remote.output.fd, addr chunk[0], chunk.len)
+        if n > 0:
+          pendingOut.add(chunk[0 ..< n])
+          atLineStart = chunk[n - 1] == '\n'
+        elif n < 0 and errno == EINTR:
+          discard
+        else:
+          childOpen = false
+    state.waitRemoteBounded()
+
+  proc exitLike(status: cint): int =
+    ## Ends this hook as the child ended: the same exit code, or death by
+    ## the same signal (so the worker reports a killed remote build as
+    ## killed). Returns only when the signal did not end the process.
+    if WIFSIGNALED(status):
+      let sig = WTERMSIG(status)
+      signal(sig, SIG_DFL)
+      var unblock, old: Sigset
+      discard sigemptyset(unblock)
+      discard sigaddset(unblock, sig)
+      discard sigprocmask(SIG_UNBLOCK, unblock, old)
+      discard kill(getpid(), sig)
+    exitCodeOf(status)
+
+  proc stopRemote(state: var HookState) =
+    ## At the end of a build operation: the idle child's input closes, so it
+    ## exits (`build-remote` returns at the end of its input); what it still
+    ## writes goes to the worker. One that has not exited within
+    ## `RemoteDrainMillis` is killed.
+    if state.remote.pid <= 0: return
+    if state.remote.input >= 0:
+      discard posix.close(state.remote.input)
+      state.remote.input = -1
+    let deadline = getMonoTime() + initDuration(milliseconds = RemoteDrainMillis)
+    var line = ""
+    while getMonoTime() < deadline:
+      let left = int((deadline - getMonoTime()).inMilliseconds)
+      let got = state.remote.output.readLine(max(0, left), line)
+      if got == 1:
+        try: stderr.write(line & "\n")
+        except IOError: discard
+      elif got < 0:
+        break
+    discard state.killRemote()
+
+  proc buildsLocally(state: var HookState; request: TryRequest): bool =
+    ## `canBuildLocally` for this request, once per derivation. The builder
+    ## is read from the derivation only when the platform does not match.
+    if request.drvPath.len == 0:
+      return true   # declined by `decide`, as before
+    if request.drvPath in state.local:
+      return state.local[request.drvPath]
+    let settings = state.settings
+    let drvPath = request.drvPath
+    result = canBuildLocally(settings, request.platform, request.features,
+      proc (): string =
+        drvBuilder(readRegularFile(realStorePath(drvPath, settings.store),
+          DrvFileLimit)))
+    state.local[request.drvPath] = result
+
+  proc answerRemote(state: var HookState; request: TryRequest;
+                    machine: var string): RelayOutcome =
+    ## The reply to a `try` for a derivation this host judges it cannot
+    ## build: the child's, or the local path (`roLocal`) when there is no
+    ## child to ask.
+    machine = "decline"
+    if state.preamble.len == 0 or not request.relayable:
+      if state.settings.preambleTooLarge and not state.chainOff:
+        state.chainOff = true
+        chainWarn("the settings preamble is larger than " &
+          $PreambleLimit & " bytes, so no remote builder is started; " &
+          "derivations this host cannot build take the local path")
+      return roLocal
+    state.relayTry(request, machine)
+
   proc runNixBuildHook*(args: seq[string]; clientVersion: string): int =
     ## The `nix-build-hook` verb: `build-hook = <runquota> nix-build-hook` in
     ## `nix.conf` (Nix appends the verbosity), or `--hold` for a holder.
     if args.len >= 1 and args[0] == HoldFlag:
       return runHolder(args[1 .. ^1], clientVersion)
-    let input = newFileStream(stdin)
-    var state = HookState(workerPid: int(getppid()), endpointGroup: -1)
+    let input = newFdInputStream(0)
+    var state = HookState(workerPid: int(getppid()), endpointGroup: -1,
+      remote: RemoteChild(input: -1, output: LineReader(fd: -1)))
+    # Nix appends its verbosity as the last argument (`HookInstance`); the
+    # remote-builder child gets the same.
+    state.verbosity = "0"
+    if args.len > 0 and args[^1].len > 0 and args[^1].allCharsInSet(Digits):
+      state.verbosity = args[^1]
+    # Whether the worker's builder-output pipe is here, before this process
+    # opens anything that could take descriptor 4 or 5.
+    state.builderFds = [fcntl(4, F_GETFD) >= 0, fcntl(5, F_GETFD) >= 0]
+    # The preamble's bytes are zeroed on every exit: at the end of the
+    # build operation, after a remote build, and on SIGTERM, which Nix 2.35
+    # and later send to the hook's group before SIGKILL; the handler is in
+    # place before the first byte is captured. SIGKILL (Nix 2.34's only
+    # signal, and 2.35's after 500 ms) cannot be caught.
+    installSecretWipe()
     try:
-      state.settings = readHookSettings(input)
+      state.settings = readHookSettings(input, state.preamble)
     except CatchableError:
       # The worker went away before its first `try`: nothing to answer.
       return 0
+    # The previous hook of this worker, if it is relaying a remote build,
+    # offers its queued holders now (`adoptHolders`). Tried whatever this
+    # operation's `builders` says: the previous hook's operation may have
+    # named machines while this one does not (a trusted client's
+    # `--builders ''`). Where no hook listens, the socket file is missing,
+    # or (a listener that was killed) left until its worker is gone, which
+    # refuses the connection (ECONNREFUSED): either way the attempt ends
+    # at once, at no cost and without a word.
+    state.workerStart = workerStartOf(state.workerPid)
+    when defined(macosx):
+      # The worker's unique id: this hook's parent's, as XNU recorded it at
+      # fork (PROC_PIDUNIQIDENTIFIERINFO); kept only while the worker is
+      # still this hook's parent.
+      var me, parentUnique: culonglong
+      if rqHoUniq(cint(getCurrentProcessId()), me, parentUnique) == 0 and
+          getppid() == Pid(state.workerPid):
+        state.workerUnique = uint64(parentUnique)
+    state.adoptHolders()
     state.testKillDelayMillis = testDelayMillis(TestKillDelayEnvVar)
     # Every build operation says so when a test-only delay applies: a claim
     # delay past `ClaimConfirmMillis` postpones every build, which must not
@@ -2623,6 +5226,39 @@ when defined(posix):
         "environment: the hook waits that long before it ends a holder " &
         "whose confirmation was late, and each such try takes that much " &
         "longer")
+    if getEnv(TestHandoffIgnoreOkEnvVar).len > 0:
+      notices.add("the test-only " & TestHandoffIgnoreOkEnvVar & " is set " &
+        "in the build hook's environment: a hook handing its holders on " &
+        "treats every handoff as failed")
+    if getEnv(TestHandoffSndbufEnvVar).len > 0:
+      notices.add(if testHandoffSndbuf() > 0:
+        "the test-only " & TestHandoffSndbufEnvVar & " is set in the " &
+        "build hook's environment: a hook handing its holders on uses " &
+        "that small a send buffer"
+      else:
+        "the test-only " & TestHandoffSndbufEnvVar & " is set in the " &
+        "build hook's environment to " & getEnv(TestHandoffSndbufEnvVar) &
+        ", not a size from 1 to " & $high(cint) & "; ignored")
+    if getEnv(TestNoPidfdEnvVar).len > 0:
+      notices.add("the test-only " & TestNoPidfdEnvVar & " is set in the " &
+        "build hook's environment: a hook handing its holders on acts as " &
+        "on a kernel without SO_PEERPIDFD")
+    if getEnv(TestUnixDiagProbeFailsEnvVar).len > 0:
+      notices.add("the test-only " & TestUnixDiagProbeFailsEnvVar & " is " &
+        "set in the build hook's environment: a hook handing its holders " &
+        "on fails its unix_diag probe")
+    if getEnv(TestNoUnixDiagEnvVar).len > 0:
+      notices.add("the test-only " & TestNoUnixDiagEnvVar & " is set in " &
+        "the build hook's environment: a hook handing its holders on acts " &
+        "as on a kernel without unix_diag")
+    if getEnv(TestNoPidFallbackEnvVar).len > 0:
+      notices.add("the test-only " & TestNoPidFallbackEnvVar & " is set " &
+        "in the build hook's environment: a hook handing its holders on " &
+        "learns whether its peer has exited only from the peer's pidfd")
+    if getEnv(TestHandoffDieAfterEnvVar).len > 0:
+      notices.add("the test-only " & TestHandoffDieAfterEnvVar & " is set " &
+        "in the build hook's environment: a hook handing its queued " &
+        "holders to the next one exits part-way through")
     for notice in notices:
       try:
         stderr.write(nixLogLine("runquota: " & notice, level = 1) & "\n")
@@ -2645,8 +5281,36 @@ when defined(posix):
         break
       if not more: break
       var answer = "decline"
+      var outcome = roAnswer
       try:
-        answer = state.decide(request)
+        if state.buildsLocally(request):
+          answer = state.decide(request)
+        else:
+          # Not a local build: Nix's own remote-builder hook decides, and
+          # a remote build takes no lease. What it does not take goes the
+          # local path, a lease first (Build-Engine § Nix daemon builds
+          # under leases, "Remote builders").
+          outcome = state.answerRemote(request, answer)
+          if outcome == roLocal:
+            answer = state.decide(request)
+            outcome = roAnswer
+          elif outcome == roAnswer and answer == "postpone" and
+              request.amWilling:
+            # The child postpones a derivation that holds a local lease
+            # (granted or queued, from a try that took the local path). With
+            # a free local slot (`amWilling`), `build-remote` postpones only
+            # when a machine for it exists but is busy and this host cannot
+            # build it (`canBuildLocally = amWilling && couldBuildLocally`,
+            # `rightType && !canBuildLocally`, `build-remote.cc`), so a
+            # local build would fail: the postpone is passed on and the
+            # lease given back now. Without a free slot it postpones every
+            # derivation it has a machine type for, whether or not this host
+            # could build it, so the lease is kept, as `decide` keeps a
+            # grant while the worker is busy.
+            let holder = state.pending.getOrDefault(request.drvPath)
+            if holder != nil:
+              state.pending.del(request.drvPath)
+              holder.endHolder()
       except CatchableError, Defect:
         # EVERY `try` IS ANSWERED. An error here must not leave the worker
         # reading a reply that never comes (the build would fail); declining
@@ -2654,11 +5318,19 @@ when defined(posix):
         state.warn("build hook error (" & getCurrentExceptionMsg() &
           "); building unadmitted")
         answer = "decline"
+        outcome = roAnswer
+      if outcome == roAccepted:
+        # The rest of this hook's life is that remote build's.
+        let status = state.relayAccepted(answer)
+        state.preamble.wipe()
+        return exitLike(status)
       if not reply(answer): break
     # The worker is done with this hook: no queued request outlives it.
     for _, holder in state.pending:
       holder.endHolder()
     state.reapClaimed()
+    state.stopRemote()
+    state.preamble.wipe()
     0
 
 else:

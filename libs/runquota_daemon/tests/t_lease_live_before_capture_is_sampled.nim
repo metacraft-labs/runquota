@@ -79,3 +79,9 @@ when defined(linux) or defined(macosx):
       let samples = meanHostCpuBusyPct(since, unixMillisNow(), busy)
       checkpoint "samples in the window: " & $samples
       check samples > 0
+
+when not (defined(linux) or defined(macosx)):
+  import ../../../tests/support/reasoned_skip
+  platformUnavailable(
+    "t_lease_live_before_capture_is_sampled", "Linux and macOS",
+    "not ported: its cases have been run on Linux and macOS only")

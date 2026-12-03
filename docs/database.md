@@ -15,15 +15,14 @@ RunQuota is the system of record for program-execution observations: one durable
 immutable row per executed process, with host and versioned hardware identity,
 resource peaks, ambient host load, and product-specific facts in extension tables.
 
-The normative specification — schema, extension mechanism, retention, cross-host
-merge, redaction, and the write path — is
-`reprobuild-specs/RunQuota-Observation-Store.md`. The shared-memory transport that
-carries observations off the hot path is
-`reprobuild-specs/RunQuota-Shared-Memory-Transport.md`.
+This document describes the schema, the extension mechanism, retention,
+cross-host merge, redaction and the write path. Observations reach the
+daemon over its socket today. A shared-memory ring that carries them off the
+client's hot path is planned, with the socket kept as its fallback (the M13
+and M22 measurements below).
 
-Both Reprobuild and the CodeTracer test runner are clients of this store. See
-`codetracer-specs/Planned-Features/Nim-Parallel-Test-Framework.md` §17 for the
-test-side reporter.
+Both Reprobuild and the CodeTracer test runner are clients of this store; the
+test runner reports each test process it runs.
 
 Note the daemon boundary in `AGENTS.md`: `runquotad` is a lease authority and does
 not monitor client process trees. Per-execution resource figures are therefore
@@ -204,7 +203,8 @@ peer credentials is refused rather than corrected, unless the Hello says the
 client runs in another user namespace (a container's client on the host
 daemon, whose uid is the container's own); its owner is then still the peer
 credential. The daemon checks that claim against what the kernel shows of the
-peer (`/proc/<pid>/status` `NSpid` and `/proc/<pid>/uid_map`) and refuses a
+peer (`/proc/<pid>/status` `NSpid`, `/proc/<pid>/ns/user` where it may follow
+it, and `/proc/<pid>/uid_map`) and refuses a
 client that is itself the peer and claims namespaces it is not in. It is `NULL`, not `0`, where
 the transport cannot report credentials: `0` is root, and a wrong owner is
 worse than an absent one.
@@ -618,8 +618,7 @@ before the daemon starts.
 
 ### The host budget file
 
-The daemon's budget is read from `runquotad.toml`
-(`reprobuild-specs/RunQuota-Host-Configuration.md`). On Windows it lives in the
+The daemon's budget is read from `runquotad.toml`. On Windows it lives in the
 state directory above; on POSIX it is configuration, not state, and lives in
 `/etc`:
 
@@ -1080,9 +1079,7 @@ the built store row for row.
 
 Any persistent RunQuota state must document schema ownership, migrations, backup,
 restore, corruption handling, and benchmarks before it becomes a stable boundary.
-For the observation store these are specified in
-`reprobuild-specs/RunQuota-Observation-Store.md` §"State-Boundary Requirements".
-As implemented:
+For the observation store, as implemented:
 
 - **Schema ownership.** RunQuota owns every spine table. Extension tables are
   owned by the declaring product, must be named `ext_<extension_id>` (the

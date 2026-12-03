@@ -527,3 +527,9 @@ when defined(posix):
       let (badCode, _) = cli(fixture.env, ["pressure", "report", "--class",
         "c i"])
       check badCode == 2
+
+when not defined(posix):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_class_reservations", "POSIX",
+    "its fixtures drive a private runquotad over a Unix-domain socket and POSIX process APIs; the Windows named-pipe daemon has its own tests")

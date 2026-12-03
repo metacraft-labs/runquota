@@ -87,8 +87,8 @@ Four more keys turn on and tune **predictive admission**:
 [admission]
 predictive    = "off"   # "on": admit into the predicted tails of running leases
 horizon       = "10s"   # how far ahead that CPU must be predicted free
-pressure-high = "10"    # CPU pressure (percent) above which it, and widening, stop
-pressure-low  = "5"     # ... and below which they resume
+pressure-high = "22"    # CPU pressure (percent) above which it, and widening, stop
+pressure-low  = "14"    # ... and below which they resume
 ```
 
 With `predictive = "on"`, a queued request whose minimum width does not fit
@@ -110,7 +110,101 @@ below `pressure-low`; when the signal cannot be read, nothing is reclaimed
 and widening is unaffected. `runquota status --json` reports all of it under
 `admission_prediction`, and `runquota leases --json` marks each reclaimed
 lease. The thresholds are percentages from 0 to 100, and `pressure-low` may
-not be above `pressure-high`.
+not be above `pressure-high`. The defaults aim to keep a host about 10% over
+its processors: measured on a 32-CPU Linux host, *some* `avg10` read about
+10 to 16 with 1.1 runnable threads per logical CPU and 21 to 25 with 1.3, so
+the gate closes at about 1.3 and opens again below what 1.1 reads. On
+Windows (the `\System\Processor Queue Length` counter) and macOS (the 1-minute
+load average less the logical CPUs) the waiting threads per logical CPU are
+scaled by 70, so the same defaults close at about 1.3 and stay open at 1.1.
+
+The same gate holds back ordinary grants too, whether or not `predictive`
+is on, because a host whose processors are already queued for gains nothing
+from more leases. A used processor is used whoever uses it: pressure from
+RunQuota's own leases (more threads than the widths they declared, or
+oversubscription) closes the gate as outside work does. While the gate is
+closed, a request that fits the budget is granted only while what RunQuota's
+running leases hold is below `pressure-floor` (milli-CPU; by default a
+quarter of the CPU budget, at least one slot), so outside work cannot shut
+leased work out; above the floor its new grants wait too. A floor of the
+whole CPU budget turns this off. Above the floor a request
+waits, `runquota leases --json` says `waiting on CPU pressure`, and an
+immediate request (`RequestLease`, the C
+`rq_lease_request`) is refused with that reason. None waits for ever: each
+held request counts from when the gate first held it in its current closure,
+and one that has waited `pressure-max-hold` (default `10s`, one window of
+`avg10`) is granted at its minimum, at most `pressure-hold-grants` per
+interval for the whole host (by default one per eight CPU slots of the
+budget, at least 2) and the first in admission order, so under pressure that
+never lifts that many leases per interval still reach every waiter. The
+lease row marks such a grant
+(`gate_timer_grant`). Every grant under a closed gate is at the request's
+minimum width. What a class is granted within its reservation is not held,
+what it borrows beyond it is, and with no pressure reading nothing is held.
+`admission_prediction` reports the floor, the bound, the grants per interval
+(`pressure_hold_grants`), the requests the gate
+held in the last pass (`gate_held`, `gate_held_leases`), how long the oldest
+of them has waited, and how many the timer granted:
+
+```toml
+[admission]
+pressure-floor = "4000"      # milli-CPU
+pressure-max-hold = "10s"
+pressure-hold-grants = "4"
+```
+
+A `runquotad` older than `pressure-hold-grants` refuses a file that sets it,
+as it refuses an unknown key: it does not start, and a reload is refused.
+Upgrade the daemon before setting it.
+
+
+A second gate watches the disk. CPU pressure says runnable threads wait for
+a processor; I/O pressure says tasks wait for storage, and only the second
+says that more CPU-bound work fits while more disk-bound work does not. The
+I/O gate reads, on Linux, the *some* `avg10` of `/proc/pressure/io` (the
+share of time at least one task waited on I/O, which work running beside it
+does not hide); on macOS the requests
+in flight on the busiest block-storage driver, 25 points per request; and
+on Windows the busiest `\PhysicalDisk(*)` instance's `% Idle Time` (busy =
+100 − idle). It
+closes above `io-pressure-high` (default 60) and opens below
+`io-pressure-low` (default 30). While it is closed, a request whose I/O
+class is `io-heavy` or `exclusive-io` waits (`waiting on I/O pressure`),
+and every other request is admitted as before, so idle processors keep
+filling with work that does not need the disk. It has no floor, and it
+shares `pressure-max-hold` and `pressure-hold-grants` with the CPU gate:
+one timer per request, whichever gate held it, and at most
+`pressure-hold-grants` requests let through per interval host-wide, by
+either gate. Reading the signal is the `io-pressure` measurement, off by
+default: start the daemon with `--measurement io-pressure=on` to use the
+gate. `runquota status --json` reports it under `io_pressure`.
+
+A request's I/O class is `normal` unless something says otherwise. A
+client can declare one (`runquota run --io-class io-heavy`,
+`runquota acquire --io-class ...`, or the C ABI with `RQ_IO_CLASS_DECLARED` OR-ed into `ioClass`), and a declared
+`io-heavy` or `exclusive-io` class is also charged I/O slots (one, or all
+of them). The daemon also learns the class from each command's finishes:
+one whose I/O rate is above `io-heavy-rate` (default `64MiB/s`) is learned
+`io-heavy`, and so is one whose tasks spend more than half their active
+time (block-I/O wait plus CPU time) waiting on the disk. The rate comes
+from the I/O totals every finish carries; the wait, and an I/O shape over
+the run, come from the launcher's I/O series, the `io-series` measurement
+(`RUNQUOTA_MEASUREMENT=io-series=on`, off by default), and the wait only
+where the kernel counts it (`sysctl kernel.task_delayacct=1` on Linux).
+Each figure is the 90th percentile of the command's last 16 runs, so a
+command is learned `io-heavy` once at least two of its last ten were. A
+learned class is applied to a request that arrives as `normal` and that
+declares no class, and it is judged by the I/O gate only, never charged
+an I/O slot. `runquota leases --json` shows each lease's effective
+`io_class` and whether it was learned (`io_class_learned`), and
+`runquota estimates --json` what each command has taught the daemon.
+
+```toml
+[admission]
+io-pressure-high = "60"
+io-pressure-low = "30"
+io-heavy-rate = "64MiB/s"
+```
 
 A `runquotad` older than this table refuses a file that has it: it does not
 start, and a reload is refused with the budget in force unchanged. Upgrade
@@ -146,7 +240,9 @@ starvation bound still holds for other work, over the capacity the
 reservations leave it. The reservations
 together must fit the budget itself (the target does not make room for
 them): a file that breaks this does not start the daemon, and a reload of
-it is refused. `oversubscription` is a fraction from `"0"` to `"1"`; memory
+it is refused. The budget is the `local` machine's after the flags: a
+`--machine local=CPU_MILLI,MEMORY_BYTES` flag sets both of its figures, and
+the file's `[machine]` keys then size nothing. `oversubscription` is a fraction from `"0"` to `"1"`; memory
 is never oversubscribed. `runquota status` shows each class's reservation,
 what it holds and borrows, and what is held for it; `runquota pressure`
 shows each class's queue time (see [Build-wait pressure](#build-wait-pressure)).
@@ -185,6 +281,14 @@ socket-mode  = "0660"       # "0600" | "0660" | "0666"; default "0600"
   created as declared fails (exit 2, naming the class, the socket and what is
   missing, for example that the daemon's account is not in group `ci`), and
   such a reload is refused with everything in force unchanged.
+  The Nix modules give their own account that membership for every class
+  whose `socketGroup` names a group (a decimal gid joins nothing): the NixOS
+  module through `extraGroups`, unless socket activation applies the group,
+  and the nix-darwin module as one of the group's `members`. nix-darwin
+  writes the members only of a group listed in `users.knownGroups`, so such
+  a group must be declared there with a gid, or the evaluation fails naming
+  it. A daemon already running gains a group it newly joined when it next
+  starts.
 - The socket is created with exactly the declared owner, group and mode; it
   never appears at its path with a wider mode or another group, even for an
   instant.
@@ -226,10 +330,12 @@ behaviour, where any client may name any class. `runquota pressure report
 gives every declared class a socket that only its user can reach and ignores
 the socket keys: its directory is the user's alone.
 
-The reader accepts exactly this shape: a `schema` string, positive integers in
-`[machine]` and `[pools]`, `_` between digits, the `[admission]` keys above
-(plain double-quoted strings without escapes, and `order` as a one-line
-array of them), and `#` comments. Anything else
+The reader accepts exactly this shape: an optional `schema` string; the
+tables `[machine]`, `[pools]`, `[admission]`, `[reservation.<class>]`,
+`[memory]`, `[enforcement]` and `[benchmark]`, each with only its own keys
+and each value in the form its key documents (an integer may put `_`
+between digits, a string is plain double-quoted without escapes, an array
+fits on one line); and `#` comments. Anything else
 is refused with the file and line, and the daemon exits **2** without starting,
 because a budget file that was half-read would look configured when it is not.
 A missing file is not an error, and the daemon never creates the file or its
@@ -823,7 +929,17 @@ true`, and `services.runquotad.idleExitAfter = SECONDS` adds the idle period
 the class's `socketOwner`, `socketGroup` and `socketMode` as its
 `SocketUser`, `SocketGroup` and `SocketMode`; a host file written with
 `runquota config set` instead cannot declare them, so a socket-activated
-daemon refuses one that declares a class. The nix-darwin service keeps running
+daemon refuses one that declares a class. Since such a daemon refuses a reload
+that changes a class socket, a switch that changes a class's `socketOwner`,
+`socketGroup` or `socketMode` stops the daemon, which ends every lease on the
+host; the next connection starts it again. While the daemon runs, the switch
+restarts it together with all of its socket units, `runquotad.socket`
+included. While it is idle, the module's `runquotad-class-sockets.service`
+restarts only the class sockets that changed, because a NixOS switch never
+restarts a changed socket unit by itself, nor a service that is not running.
+Every other `hostConfig` change is still deployed as a reload. Rolling back to
+a generation older than this mechanism does not apply a class socket change:
+restart `runquotad.service` and its socket units by hand. The nix-darwin service keeps running
 unconditionally.
 
 ## When things go wrong at runtime

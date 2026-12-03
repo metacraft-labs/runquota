@@ -200,3 +200,9 @@ when defined(posix):
       var client = connectDefault()
       defer: client.close()
       check client.learnedRow(Key).figure("sample_count") == 6'u64
+
+when not defined(posix):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_rqm_learning_write_rate", "POSIX",
+    "its fixtures drive a private runquotad over a Unix-domain socket and POSIX process APIs; the Windows named-pipe daemon has its own tests")

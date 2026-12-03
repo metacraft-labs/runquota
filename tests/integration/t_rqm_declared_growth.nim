@@ -311,3 +311,9 @@ when defined(posix):
       let unknown = daemon.rqmCli(["expect-growth", "never-seen"])
       check unknown.code == 0
       check "no memory figures are recorded" in unknown.output
+
+when not defined(posix):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_rqm_declared_growth", "POSIX",
+    "its fixtures drive a private runquotad over a Unix-domain socket and POSIX process APIs; the Windows named-pipe daemon has its own tests")

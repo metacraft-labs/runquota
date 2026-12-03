@@ -530,7 +530,7 @@ when defined(linux) or defined(macosx):
       check not timesOf(otherDir).started
       check reclaimedGranted(socket) == 0
       # Between the thresholds: still closed.
-      writePressure(root / "psi", 7.0)
+      writePressure(root / "psi", 18.0)
       sleepUntil(8.5)
       check not timesOf(otherDir).started
       check reclaimedGranted(socket) == 0
@@ -766,3 +766,9 @@ when defined(linux) or defined(macosx):
       check reclaimedGranted(socket) == 0
       let prediction = inspect(socket, "status")["admission_prediction"]
       check prediction["predictive"].getBool
+
+when not (defined(linux) or defined(macosx)):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_predictive_admission", "Linux and macOS",
+    "the launcher profiles a tree only on Linux (/proc) and macOS (libproc)")

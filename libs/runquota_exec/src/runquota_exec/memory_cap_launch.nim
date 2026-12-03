@@ -52,12 +52,17 @@ proc actionOf(mode: MemoryCapMode): MemoryCapAction =
   if mode == mcmAdvisory: mcaAdvisory else: mcaKill
 
 proc resolveMemoryCap*(grant: GrantMemoryCap; hostMode: MemoryCapMode;
-                       envValue: string; nested: bool): MemoryCapResolution =
+                       envValue: string; nested: bool;
+                       modeReason = ""): MemoryCapResolution =
   ## THE SWITCH AND THE PER-RUN OVERRIDE. `hostMode` is the host file's
-  ## `[enforcement] memoryCap` (`mcmOff` when absent or unreadable);
+  ## `[enforcement] memoryCap` (`defaultMemoryCapMode` when absent or
+  ## unreadable: `kill` on Linux and macOS, `off` on Windows);
   ## `envValue` is `RUNQUOTA_MEMORY_CAP` (empty when unset); `nested` is true
   ## for a launcher that itself runs inside a leased tree
-  ## (`RUNQUOTA_PARENT_LEASE` set).
+  ## (`RUNQUOTA_PARENT_LEASE` set). `modeReason` says why `hostMode` is
+  ## what it is when the launcher narrowed a default
+  ## (`MemoryCapModeChoice.reason`); it is the reason given when that mode
+  ## is off.
   ##
   ## * unset: the host file decides; with it on, the grant's cap in its mode.
   ## * `off`: the cap is LIFTED for this run. Where the host file has the cap
@@ -69,6 +74,13 @@ proc resolveMemoryCap*(grant: GrantMemoryCap; hostMode: MemoryCapMode;
   ##   leaves the cap off -- asking for a size is asking for a cap.
   ## * `advisory` / `kill`: that mode for this run, whatever the file says,
   ##   with the grant's cap.
+  ## * `none`: the cap mode is off for this run, whatever the file says:
+  ##   no cap and no measurement, the tree launched exactly as with the
+  ##   host file's `memoryCap = "off"`. Unlike `off`, which lifts the cap
+  ##   but still measures the tree so the next cap follows it. The cap is
+  ##   on by default on Linux and macOS, so this is how a single run (the
+  ##   overhead gate's bottom arm, a user ruling the cap out) runs without
+  ##   the mechanism at all.
   ## * anything else is refused, naming the variable (`error`).
   ##
   ## A NESTED LAUNCHER APPLIES NO CAP, as it applies no placement: its tree
@@ -79,18 +91,23 @@ proc resolveMemoryCap*(grant: GrantMemoryCap; hostMode: MemoryCapMode;
   var runSize = 0'u64
   var mode = hostMode
   var lifted = false
+  var noneForRun = false
   case value
   of "":
     discard
   of "off":
     lifted = true
+  of "none":
+    mode = mcmOff
+    noneForRun = true
   of "advisory":
     mode = mcmAdvisory
   of "kill":
     mode = mcmKill
   else:
     if not parseByteSize(value, runSize):
-      result.error = MemoryCapEnvVar & " must be off, advisory, kill or a " &
+      result.error = MemoryCapEnvVar & " must be off, none, advisory, " &
+        "kill or a " &
         "size in bytes (optionally with a K, M, G or T binary suffix), " &
         "got `" & envValue & "`"
       return
@@ -112,8 +129,12 @@ proc resolveMemoryCap*(grant: GrantMemoryCap; hostMode: MemoryCapMode;
     result.action = if hostMode == mcmOff: mcaKill else: actionOf(hostMode)
     return
   if mode == mcmOff:
-    result.reason = "memory cap off (the host file's [enforcement] " &
-      "memoryCap is off or absent)"
+    result.reason =
+      if noneForRun: "memory cap off for this run (" & MemoryCapEnvVar &
+        "=none)"
+      elif modeReason.len > 0: modeReason
+      else: "memory cap off (the host file's [enforcement] memoryCap is " &
+        "off, or absent on an OS where the cap is off by default)"
     return
   if not grant.known:
     result.reason = "the daemon granted no memory cap"

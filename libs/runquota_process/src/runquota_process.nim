@@ -1,4 +1,4 @@
-import std/[monotimes, os, strutils, times]
+import std/[math, monotimes, os, strutils, times]
 
 when defined(posix):
   import std/posix
@@ -27,10 +27,64 @@ import runquota_process/types as processTypes
 import runquota_process/enforcement
 import runquota_process/job_priority
 import runquota_process/qos_priority
+import runquota_process/exit_watch
 
 export processTypes, enforcement, job_priority, qos_priority
 
 const libraryName* = "runquota_process"
+
+proc sampling(child: LaunchedProcess): bool =
+  ## Whether the launch reads its tree at the profile cadence: for a CPU
+  ## profile, the sizing memory profile, or the I/O series.
+  child.profiles or child.sizingData or child.ioSeries
+
+proc ioReadingOf(sample: HostProcessTreeTelemetrySample): IoReading =
+  ## A tree reading's I/O figures, as the profile sampler takes them.
+  IoReading(known: sample.ioKnown, bytes: sample.ioBytes,
+    waitKnown: sample.ioWaitKnown, waitMicros: sample.ioWaitMicros)
+
+proc finalIoReading(io: IoTotals): IoReading =
+  ## The tree's I/O total at the reap, which closes the I/O series' tail as
+  ## the `wait4` CPU total closes the profile's. On Linux it is the same
+  ## task I/O accounting the series reads; on macOS the root's own bytes,
+  ## below the series' sum, so the sampler's clamp leaves the tail as read.
+  IoReading(known: io.known, bytes: io.readBytes + io.writeBytes)
+
+when defined(posix):
+  # THE DISPOSITIONS THIS PROCESS INHERITED, recorded before the Nim runtime
+  # replaces them. The runtime installs a SIGINT handler while it starts
+  # (`registerSignalHandler` in system/excpt.nim), so by the time any Nim
+  # code runs, a SIGINT the process inherited IGNORED -- as every command a
+  # shell without job control starts in the background has it (POSIX,
+  # "Shell Command Language" 2.11 / 2.9.3.1,
+  # https://pubs.opengroup.org/onlinepubs/9799919799/utilities/V3_chap02.html)
+  # -- no longer reads as ignored, and an `exec` resets the handler to the
+  # default. A C constructor runs before `main`, hence before the runtime,
+  # and records what was inherited with `sigaction`
+  # (https://pubs.opengroup.org/onlinepubs/9799919799/functions/sigaction.html).
+  {.emit: """/*TYPESECTION*/
+#include <signal.h>
+static int runquotaInheritedIgnored[65];
+__attribute__((constructor)) static void runquotaRecordInheritedSignals(void) {
+  int sigs[2] = {SIGINT, SIGQUIT};
+  for (int i = 0; i < 2; i++) {
+    struct sigaction old;
+    if (sigaction(sigs[i], NULL, &old) == 0 && old.sa_handler == SIG_IGN)
+      runquotaInheritedIgnored[sigs[i]] = 1;
+  }
+}
+static int runquotaSignalInheritedIgnored(int sig) {
+  return sig > 0 && sig < 65 ? runquotaInheritedIgnored[sig] : 0;
+}
+""".}
+  proc signalInheritedIgnoredC(sig: cint): cint {.
+    importc: "runquotaSignalInheritedIgnored", nodecl.}
+
+  proc inheritedIgnored*(sig: cint): bool =
+    ## Whether this process inherited `sig` ignored. Known for SIGINT and
+    ## SIGQUIT (recorded before the Nim runtime changes SIGINT); false for
+    ## any other signal.
+    signalInheritedIgnoredC(sig) != 0
 const DefaultOutputLimit* = 1_048_576
 
 when defined(posix):
@@ -643,7 +697,13 @@ when defined(windows):
     )
 
   proc readJobAccounting(job: Handle; userMicros, kernelMicros: var uint64;
-                         processCount: var uint32) =
+                         processCount: var uint32; io: var IoTotals) =
+    ## The Job Object's CPU, process count and I/O for the WHOLE tree.
+    ## ``io`` is ``IoInfo.ReadTransferCount`` / ``WriteTransferCount``: the
+    ## bytes every process of the job passed to read and write calls
+    ## (https://learn.microsoft.com/windows/win32/api/winnt/ns-winnt-io_counters),
+    ## which on Windows include file-cache hits and non-disk handles. It is
+    ## the figure the platform gives, unknown when the query fails.
     var info: JobBasicAndIoAccountingW
     var ret: int32 = 0
     if queryInformationJobObject(
@@ -661,6 +721,8 @@ when defined(windows):
       if info.BasicInfo.TotalKernelTime > 0:
         kernelMicros = uint64(info.BasicInfo.TotalKernelTime div 10)
       processCount = uint32(max(int32(0), info.BasicInfo.TotalProcesses))
+      io = IoTotals(known: true, readBytes: info.IoInfo.ReadTransferCount,
+        writeBytes: info.IoInfo.WriteTransferCount)
 
   proc applyMemoryCapHard*(job: Handle; capBytes: uint64) =
     ## `kill` mode's enforced half: a job-wide commit limit
@@ -1310,14 +1372,15 @@ when defined(posix):
     ## What neither can see is a descendant re-parented away before it was
     ## waited for; see `runquota_core/cpu_profile`.
     when defined(macosx):
-      # `sizing-data`: LOOK AT THE EXIT WITHOUT CONSUMING IT, read the
+      # EVERY FINISH: LOOK AT THE EXIT WITHOUT CONSUMING IT, read the
       # zombie's IO counters, then reap it below as always (Linux takes
-      # the counters from the `wait4` below instead). `waitid` with
+      # the counters from the `wait4` below instead). One `waitid` and one
+      # `proc_pid_rusage` per launch, at its end. `waitid` with
       # `WNOWAIT` leaves the child waitable, so the `wait4` that follows
       # returns at once with the same status and the rusage.
       # The cap's watch reads the root's high-water mark from the same
       # zombie: its own peak, however short, and however soon it exited.
-      let wantIo = child.sizingData and not child.ioTotals.known
+      let wantIo = not child.ioTotals.known
       let wantPeak = child.memoryCap.active and not child.memoryCap.rootPeakRead
       if wantIo or wantPeak:
         var info: SigInfo
@@ -1374,8 +1437,9 @@ when defined(posix):
       child.rusageMajorFaults = uint64(max(0'i64, int64(usage.ru_majflt)))
       child.reapMonoMillis = getMonoTime().ticks div 1_000_000
       when defined(linux):
-        # `sizing-data`: the tree's storage bytes are in the same rusage.
-        if child.sizingData and not child.ioTotals.known:
+        # The tree's storage bytes are in the same rusage: every finish
+        # carries them, whatever `sizing-data` says.
+        if not child.ioTotals.known:
           child.ioTotals = ioTotalsFromRusage(usage)
 
   proc buildCompletion(child: LaunchedProcess; status: cint; elapsedMillis: uint64;
@@ -1408,17 +1472,19 @@ when defined(posix):
         majorPageFaults: child.rusageMajorFaults,
         durationMillis: uint64(max(0'i64,
           child.reapMonoMillis - child.launchMonoMillis)))
-      if child.profiles or child.sizingData:
+      if child.sampling:
         var sampler = child.profileSampler
         sampler.finish(child.reapMonoMillis - child.launchMonoMillis,
-          result.totals.totalCpuMicros)
+          result.totals.totalCpuMicros,
+          finalIo = child.ioTotals.finalIoReading())
         if child.profiles:
           result.cpuProfile = sampler.profile()
         result.memoryProfileMiB = sampler.memoryProfileMiB()
         if child.sizingData:
           result.memoryProfile = sampler.memoryProfile()
-    if child.sizingData:
-      result.io = child.ioTotals
+        if child.ioSeries:
+          result.ioProfile = sampler.ioProfile()
+    result.io = child.ioTotals
     if child.memoryCap.active:
       result.memoryCapBytes = child.memoryCap.capBytes
       result.memoryCapProblem = child.memoryCap.problem
@@ -1533,11 +1599,30 @@ when defined(windows):
     (child.winStdoutClosed and child.winStderrClosed) or
       epochTime() - child.doneSeconds >= winLingeringPipeDrainSeconds
 
+  proc winSampleProfile(child: var LaunchedProcess) =
+    ## The I/O series' reading when it is due: one Job Object query, whose
+    ## CPU and I/O counts are the whole tree's so far.
+    if not child.ioSeries or child.winJobHandle == 0:
+      return
+    let sinceLaunch = getMonoTime().ticks div 1_000_000 -
+      child.launchMonoMillis
+    if not child.profileSampler.due(sinceLaunch):
+      return
+    var userMicros, kernelMicros = 0'u64
+    var processCount = 0'u32
+    var io: IoTotals
+    readJobAccounting(Handle(child.winJobHandle), userMicros, kernelMicros,
+      processCount, io)
+    if io.known:
+      child.profileSampler.observe(sinceLaunch, userMicros + kernelMicros,
+        io = ioReading(io.readBytes + io.writeBytes))
+
   proc winSampleTelemetry(child: var LaunchedProcess; force = false) =
     # Windows: sample the live process tree's RSS / process count via the
     # Windows host backend, throttled to ~10Hz like the POSIX path. Peak RSS
     # cannot be read after the tree exits, so callers must sample while it is
     # still alive.
+    child.winSampleProfile()
     if not child.treeSampling:
       return
     let now = epochTime()
@@ -1730,7 +1815,16 @@ when defined(windows):
   proc launchWindowsProcess(spec: CommandSpec): LaunchedProcess =
     if spec.argv.len == 0:
       raise newException(ValueError, "empty argv")
-    let treeSampling = measureTreeSampling in clientMeasurements()
+    let windowsMeasurements = clientMeasurements()
+    let treeSampling = measureTreeSampling in windowsMeasurements
+    # THE I/O SERIES FROM THE JOB OBJECT: its accounting is cumulative for
+    # the whole tree (exited members included), so one query per profile
+    # interval is the tree's reading. No CPU profile is taken here: the
+    # `profiles` measurement stays Linux and macOS.
+    let windowsIoSeries = measureIoSeries in windowsMeasurements
+    var windowsSampler = initCpuProfileSampler()
+    if windowsIoSeries:
+      windowsSampler.start(0'i64)
     let cwd = if spec.cwd.len > 0: spec.cwd else: getCurrentDir()
     let prepared = prepareWindowsArgv(spec.argv)
     let cmdLine = buildWindowsCommandLine(prepared.argv)
@@ -1871,6 +1965,7 @@ when defined(windows):
       processGroupId: int(processId),
       stdoutFd: -1,
       stderrFd: -1,
+      exitWatchFd: -1,
       stdoutLimit: spec.stdoutLimit,
       stderrLimit: spec.stderrLimit,
       startedSeconds: epochTime(),
@@ -1886,6 +1981,9 @@ when defined(windows):
       lastTelemetrySampleSeconds: 0.0,
       procRoot: procRootFromEnvironment(),
       treeSampling: treeSampling,
+      ioSeries: windowsIoSeries,
+      profileSampler: windowsSampler,
+      launchMonoMillis: getMonoTime().ticks div 1_000_000,
       info: LaunchResult(
         processId: processId,
         processGroupId: processId,
@@ -2059,6 +2157,11 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
     # elsewhere.
     let sizingData = measureSizingData in measurements and
       (defined(linux) or defined(macosx))
+    # THE I/O SERIES where the tree's I/O can be read at the profile
+    # cadence: Linux `/proc/<pid>/io`, macOS `proc_pid_rusage` (Windows
+    # reads it from the Job Object, `winLaunch`).
+    let ioSeries = measureIoSeries in measurements and
+      (defined(linux) or defined(macosx))
 
     # Everything the child needs between fork and exec is composed here, while
     # there is still a whole process to compose it in. After the fork the child
@@ -2067,6 +2170,8 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
     let program = resolveProgram(spec.argv[0], execSearchPath(childEnv))
     let shellArgv = shellFallbackArgv(program, spec.argv)
     let execFailureText = execFailurePrefix(program, spec.argv, childEnv)
+    let ignoreInterrupt = inheritedIgnored(SIGINT)
+    let ignoreQuit = inheritedIgnored(SIGQUIT)
 
     var stdoutPipe = [cint(-1), cint(-1)]
     var stderrPipe = [cint(-1), cint(-1)]
@@ -2089,11 +2194,15 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
     defer: deallocCStringArray(envp)
     let shellArgvC = allocCStringArray(shellArgv)
     defer: deallocCStringArray(shellArgvC)
-    # THE CHILD WRITES ITSELF INTO ITS CGROUP when the spec names one
-    # (Linux), right after an ordinary `fork` and before it does anything
-    # else, so no descendant can start outside the leaf. An ordinary fork
-    # keeps libc's fork handlers, which LD_PRELOAD shims that hook fork and
-    # execve rely on. The parent opens the leaf's `cgroup.procs` before the
+    # A PLACED TREE STARTS IN ITS CGROUP when the spec names one (Linux):
+    # created there by `clone3(CLONE_INTO_CGROUP)` (below), or, where that
+    # cannot be used (a launcher under LD_PRELOAD or `/etc/ld.so.preload`, a
+    # kernel that refuses it), by the FORK PATH described here: the child
+    # writes itself into its leaf right after an ordinary `fork` and before
+    # it does anything else, so no descendant can start outside the leaf.
+    # An ordinary fork keeps libc's fork handlers, which LD_PRELOAD shims
+    # that hook fork and execve rely on. The parent opens the leaf's
+    # `cgroup.procs` before the
     # fork; the child writes "0" (itself) to it and reports the result on a
     # pipe, then waits for the parent's verdict. If the leaf vanished in
     # between (another launcher's clean-up removed it: ENOENT / ENODEV), the
@@ -2119,7 +2228,8 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
     var fallbackNiceWanted = spec.placementFallbackNice
     # THE MEMORY CAP (Linux): a tree with a cap, or one only measured by the
     # cap's mechanism (`memoryCapMeasure`), gets a leaf of its own with the
-    # cap's limits (`memoryCapTarget`), is spawned into it by `clone3`, and
+    # cap's limits (`memoryCapTarget`), is spawned into it (by `clone3`, as
+    # every placed tree is), and
     # is classified from the leaf's counters after its root is reaped. None
     # of it can fail the launch: what could not be done is reported in
     # `memoryCapProblem`, and the tree runs without it.
@@ -2221,16 +2331,21 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
           if memoryPrep.problem.len > 0:
             memoryCapProblem = memoryPrep.problem
           memoryClassify = memoryStage >= mcsClassify and memoryPrep.limits
-          # CLONE3 FROM THE `limits` STAGE ON, INTO A LEAF OF ITS OWN. Not
-          # when this launcher runs with `LD_PRELOAD` set, or with a
-          # non-empty `/etc/ld.so.preload` (the same preload, host-wide):
-          # a shim that hooks
-          # `fork` (a build monitor following the tree) relies on the C
-          # library's fork handlers, which the raw `clone3` skips. The fork
-          # path below puts the child in the same leaf before it executes
-          # anything, so the cap is the same either way.
-          useClone3 = memoryStage >= mcsLimits and target.freshLeaf and
-            getEnv("LD_PRELOAD").len == 0 and not systemPreloadSet()
+        # EVERY PLACED TREE IS CREATED IN ITS LEAF BY `clone3`: the shared
+        # leaf of its group, a leaf of its own (a memory or CPU cap), at
+        # every memory-cap stage. The fork path's migration -- the child's
+        # write into `cgroup.procs` -- takes the kernel's cgroup threadgroup
+        # lock for writing, which waits for an RCU grace period: measured
+        # 2026-11-29 on Linux 6.18 at 16.7 ms for one launch, the whole of
+        # placement's per-launch cost there. `clone3` takes none of it.
+        # Not when this launcher runs with `LD_PRELOAD` set, or with a
+        # non-empty `/etc/ld.so.preload` (the same preload, host-wide): a
+        # shim that hooks `fork` (a build monitor following the tree)
+        # relies on the C library's fork handlers, which the raw `clone3`
+        # skips. The fork path below puts the child in the same leaf before
+        # it executes anything, so the placement is the same either way.
+        if procsFd >= 0:
+          useClone3 = getEnv("LD_PRELOAD").len == 0 and not systemPreloadSet()
         if procsFd >= 0 and useClone3:
           leafFd = openLeafDir(target, leafProblem, leafVanished)
         if procsFd >= 0 and leafFd < 0:
@@ -2346,6 +2461,19 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
         # still within what admission predicted, so failing the launch
         # would cost the work for nothing.
         discard posix.nice(cint(niceWanted))
+      # SIGPIPE AT ITS DEFAULT. The launcher's runtime ignores SIGPIPE for
+      # itself, and an ignored disposition survives the exec: a command
+      # whose reader went away would then get EPIPE and complain ("Broken
+      # pipe") instead of ending quietly, as it does without a launcher.
+      signal(SIGPIPE, SIG_DFL)
+      # SIGINT AND SIGQUIT AS INHERITED. An interrupt the launcher inherited
+      # ignored stays ignored for the command, as it would without a
+      # launcher: the exec alone would reset the runtime's SIGINT handler
+      # to the default (`inheritedIgnored`).
+      if ignoreInterrupt:
+        signal(SIGINT, SIG_IGN)
+      if ignoreQuit:
+        signal(SIGQUIT, SIG_IGN)
       if spec.cwd.len > 0 and chdir(cstring(spec.cwd)) != 0:
         childExit(126)
       if spec.stdio == captureStdio:
@@ -2474,7 +2602,7 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
              else: "the root could not be read")
           close(memoryCap.tracker)
     var sampler = initCpuProfileSampler()
-    if profiles or sizingData:
+    if profiles or sizingData or ioSeries:
       # The profile's clock starts at 0, the launch.
       sampler.start(0'i64)
     LaunchedProcess(
@@ -2482,6 +2610,7 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
       processGroupId: pgid,
       stdoutFd: int(stdoutPipe[0]),
       stderrFd: int(stderrPipe[0]),
+      exitWatchFd: openExitWatch(int(pid)),
       stdoutLimit: spec.stdoutLimit,
       stderrLimit: spec.stderrLimit,
       startedSeconds: epochTime(),
@@ -2499,6 +2628,7 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
       treeSampling: treeSampling,
       profiles: profiles,
       sizingData: sizingData,
+      ioSeries: ioSeries,
       profileSampler: sampler,
       launchMonoMillis: getMonoTime().ticks div 1_000_000,
       info: LaunchResult(
@@ -2621,6 +2751,13 @@ proc buildCompletion(child: LaunchedProcess; timedOut: bool): ProcessCompletion 
       child.telemetrySource)
     when defined(linux):
       classifyMemoryCap(child, result)
+      # A TREE IN A LEAF OF ITS OWN: the leaf's `io.stat` counts every
+      # process that ran there, a descendant re-parented away from the
+      # launcher included, but a write only once writeback submits it; the
+      # rusage counted it when it was dirtied. Where the io controller
+      # reaches the leaf, the larger of each (`combineIo`). Read here,
+      # before `close` removes the leaf.
+      result.io = combineIo(result.io, readLeafIo(child.cgroupTarget))
     else:
       result.memoryCapBytes = child.memoryCapBytes
   elif defined(windows):
@@ -2657,6 +2794,14 @@ proc buildCompletion(child: LaunchedProcess; timedOut: bool): ProcessCompletion 
         maxRssBytes: child.peakResidentMemoryBytes,
         majorPageFaults: 0'u64,
         durationMillis: result.elapsedMillis)
+    # The tree's I/O from the same Job Object query: every finish carries it.
+    result.io = child.ioTotals
+    if child.ioSeries and child.profileSampler.started:
+      var sampler = child.profileSampler
+      sampler.finish(int64(result.elapsedMillis),
+        child.rusageUserMicros + child.rusageSysMicros,
+        finalIo = child.ioTotals.finalIoReading())
+      result.ioProfile = sampler.ioProfile()
     if not timedOut and child.waitStatus >= 0:
       result.exited = true
       result.exitCode = child.waitStatus
@@ -2722,7 +2867,7 @@ proc pollCompletion*(child: var LaunchedProcess): bool =
       # costs one walk of the tree per interval and nothing in between.
       let sinceLaunch = getMonoTime().ticks div 1_000_000 -
         child.launchMonoMillis
-      let profileDue = (child.profiles or child.sizingData) and
+      let profileDue = child.sampling and
         child.profileSampler.due(sinceLaunch)
       # A CAPPED TREE IS READ AT THE SAME CADENCE, on the same rule (not at
       # the first poll, then once per interval), from its tracker: kernel
@@ -2751,7 +2896,8 @@ proc pollCompletion*(child: var LaunchedProcess): bool =
         inc child.treeWalks
         let sample =
           when defined(linux):
-            sampleLinuxProcessTreeTelemetry(child.procRoot, uint64(child.pid))
+            sampleLinuxProcessTreeTelemetry(child.procRoot, uint64(child.pid),
+              withIo = child.ioSeries and profileDue)
           else:
             sampleMacosProcessTreeTelemetry(uint64(child.pid))
         if treeDue:
@@ -2762,10 +2908,11 @@ proc pollCompletion*(child: var LaunchedProcess): bool =
               child.peakResidentMemoryBytes = sample.residentMemoryBytes
             if sample.processCount > child.processCount:
               child.processCount = sample.processCount
-        if (child.profiles or child.sizingData) and
+        if child.sampling and
             sample.diagnostic.code == diagOk and sample.cumulativeCpuKnown:
           child.profileSampler.observe(sinceLaunch,
-            sample.cumulativeCpuTimeMicros, sample.residentMemoryBytes)
+            sample.cumulativeCpuTimeMicros, sample.residentMemoryBytes,
+            io = (if child.ioSeries: sample.ioReadingOf() else: IoReading()))
         # A JOB'S PEAK IS ITS TREE'S SUM. With `sizing-data` on, every walk
         # the memory profile takes also raises the finish's peak, so sizing
         # sees four 1-GiB processes running together as 4 GiB even with
@@ -2780,6 +2927,8 @@ proc pollCompletion*(child: var LaunchedProcess): bool =
         child.runningFlag = false
         child.waitStatus = int(status)
         child.doneSeconds = epochTime()
+        # The root is reaped: its exit descriptor has done its work.
+        closeFd(child.exitWatchFd)
       elif waited < 0:
         if errno != EINTR:
           child.doneFlag = true
@@ -2857,7 +3006,7 @@ proc pollCompletion*(child: var LaunchedProcess): bool =
         var kernelMicros = 0'u64
         var jobProcessCount = 0'u32
         readJobAccounting(Handle(child.winJobHandle), userMicros, kernelMicros,
-          jobProcessCount)
+          jobProcessCount, child.ioTotals)
         child.rusageKnown = true
         child.rusageUserMicros = userMicros
         child.rusageSysMicros = kernelMicros
@@ -2961,6 +3110,560 @@ proc killNow*(child: var LaunchedProcess) =
     else:
       winTerminateLeader(child)
 
+when defined(posix):
+  var waitIdPid {.importc: "P_PID", header: "<sys/wait.h>".}: cint
+  var waitIdAll {.importc: "P_ALL", header: "<sys/wait.h>".}: cint
+  var cldStopped {.importc: "CLD_STOPPED", header: "<signal.h>".}: cint
+
+proc takeStopSignal*(child: var LaunchedProcess): cint =
+  ## The signal that stopped the launched process since the last call, or 0
+  ## when it has not stopped (or has already been reaped). Consumes only the
+  ## STOP notification: `waitid` with `WSTOPPED` alone and no `WEXITED`
+  ## never reaps an exit, so `pollCompletion` still sees that and the
+  ## kernel's totals that come with it. A launcher that does job control
+  ## (`runquota jobserver`, which runs its command in a process group of its
+  ## own) polls this beside `pollCompletion`: without it a stopped command
+  ## is indistinguishable from a running one.
+  ## waitid(2): https://pubs.opengroup.org/onlinepubs/9799919799/functions/waitid.html
+  when defined(posix):
+    if child.pid <= 0 or child.doneFlag:
+      return 0
+    var info: SigInfo
+    zeroMem(addr info, sizeof(info))
+    # `si_pid` stays 0 when nothing is reportable (WNOHANG); the struct is
+    # zeroed first because macOS does not clear it in that case.
+    if waitid(waitIdPid, Id(child.pid), info, WSTOPPED or WNOHANG) == 0 and
+        info.si_pid == Pid(child.pid) and info.si_code == cldStopped:
+      return info.si_status
+    0
+  else:
+    discard child
+    0
+
+when defined(posix):
+  type
+    GroupGuard* = object
+      ## A helper process that ends a process group if THIS process dies
+      ## without ending it first (`startGroupGuard`), and witnesses the
+      ## terminal's signals the whole group receives (`groupReceived`,
+      ## `takeGroupSignal`).
+      pid*: Pid
+      lifeline: cint ## the write end this process holds; -1 when none
+      witness: cint  ## the read end of the guard's reports; -1 when none
+      reported: array[64, bool]    ## a report of the signal is held
+      reportedAt: array[64, MonoTime] ## when it was read
+
+  when defined(linux):
+    proc prctlSubreaper(option: cint; arg: culong): cint {.
+      importc: "prctl", header: "<sys/prctl.h>", varargs.}
+    const PrSetChildSubreaper = cint(36)
+      ## `PR_SET_CHILD_SUBREAPER` (<linux/prctl.h>).
+
+  var guardWitnessFd: cint = -1
+    ## In the guard process only: where it reports a signal the group
+    ## received. Plain integer because a signal handler reads it.
+
+  proc guardWitness(sig: cint) {.noconv.} =
+    ## The guard's handler for the terminal's signals: the signal number as
+    ## one byte to the launcher, which `write` is async-signal-safe for.
+    var mark = char(sig and 0x3f)
+    discard posix.write(guardWitnessFd, addr mark, 1)
+
+  proc witnessedSignals(): array[5, cint] =
+    ## What the terminal sends to its whole foreground group: the keyboard's
+    ## interrupt, quit and stop, and the stop for a background read or
+    ## terminal change (SIGTTIN, SIGTTOU), which the kernel also sends to
+    ## the offender's whole group. A process that signals one pid -- a
+    ## command interrupting itself, a supervisor stopping the command --
+    ## reaches no other member of the group.
+    [SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU]
+
+  proc guardSleepMillis(millis: int) =
+    var request = Timespec(tv_sec: posix.Time(millis div 1000),
+      tv_nsec: (millis mod 1000) * 1_000_000)
+    var remaining: Timespec
+    discard nanosleep(request, remaining)
+
+  proc noGroupGuard*(): GroupGuard =
+    ## A guard that was never started: no process, no pipes.
+    GroupGuard(pid: 0, lifeline: -1, witness: -1)
+
+  proc witnessing*(guard: GroupGuard): bool =
+    ## Whether the guard runs and reports what its group receives.
+    guard.witness >= 0
+
+  proc startGroupGuard*(group: int; graceMillis: int): GroupGuard =
+    ## Starts a guard for process group `group`: a forked helper, a MEMBER
+    ## of that group, that waits on a pipe whose only write end this
+    ## process holds. The kernel closes
+    ## that end however this process ends -- SIGKILL included -- so the
+    ## guard reads end-of-file exactly when this process is gone, and then
+    ## sends the group SIGTERM (with SIGCONT, so a stopped group acts on it)
+    ## and, after `graceMillis`, SIGKILL. `standDown` retires it once this
+    ## process has ended the group itself.
+    ##
+    ## WHY A GUARD. A launcher that puts its command in a group of its own
+    ## (for the terminal and for job control) takes it out of the reach of
+    ## anyone who ends the LAUNCHER by its group, as `timeout(1)`, an IDE's
+    ## build runner and most supervisors do: they kill the launcher's group,
+    ## and the command's group runs on with nothing accounting for it. A
+    ## parent-death signal (Linux `PR_SET_PDEATHSIG`) reaches only the
+    ## direct child, fires on the death of the forking THREAD rather than
+    ## the process, and does not exist on macOS; the pipe works the same on
+    ## every POSIX system and covers every process of the group.
+    ##
+    ## THE GUARD IS IN THE COMMAND'S GROUP, never in this process's, so the
+    ## group kill that ends this process does not end it too. Being a
+    ## member also makes it a WITNESS: a signal sent to the whole group --
+    ## the terminal's ^C, ^\ or ^Z, or its SIGTTIN and SIGTTOU -- reaches
+    ## the guard as well, and it reports each (`witnessedSignals`) on a
+    ## second pipe instead of acting on it, while a signal sent to the
+    ## command alone does not reach it (`groupReceived`,
+    ## `takeGroupSignal`). Those signals are blocked from before the fork
+    ## until the guard's handlers are in place, so one sent in between is
+    ## reported rather than lost or acted on. It ignores hang-up and SIGTERM,
+    ## which are the command's business,
+    ## and leaves the group before it ends it, so it can tell when the
+    ## group is empty. The caller must retire it (`standDown`) before it
+    ## waits for the group to empty itself. When it cannot join the group
+    ## (the group is already gone) it takes a group of its own and only
+    ## guards. It keeps no descriptor but the two pipes: it would otherwise
+    ## hold this process's daemon connection and output streams open past
+    ## its death. Between fork and its exit it makes only system
+    ## calls (this process may be multi-threaded; see the descriptor
+    ## hygiene notes above). Failing to start one is not fatal: the command
+    ## runs as it did before guards existed. Returns a guard with pid 0 then.
+    result = noGroupGuard()
+    if group <= 0:
+      return
+    var fds = [cint(-1), cint(-1)]
+    if not createControlPipe(fds):
+      return
+    var reports = [cint(-1), cint(-1)]
+    if not createControlPipe(reports):
+      discard posix.close(fds[0])
+      discard posix.close(fds[1])
+      return
+    # Blocked across the fork: the witnessed signals until the guard's
+    # handlers are in place, and the ones it ignores until it ignores them.
+    var blocked, launcherMask: Sigset
+    discard sigemptyset(blocked)
+    for sig in witnessedSignals():
+      discard sigaddset(blocked, sig)
+    for sig in [SIGHUP, SIGTERM, SIGPIPE]:
+      discard sigaddset(blocked, sig)
+    discard pthread_sigmask(SIG_BLOCK, blocked, launcherMask)
+    let pid = fork()
+    if pid == 0:
+      if setpgid(0, Pid(group)) != 0:
+        discard setpgid(0, 0)
+      for sig in [SIGHUP, SIGTERM, SIGPIPE]:
+        signal(sig, SIG_IGN)
+      discard posix.close(fds[1])
+      discard posix.close(reports[0])
+      # The lifeline becomes stdin and the report pipe stdout (through
+      # descriptors above both, so neither dup2 can overwrite the other),
+      # everything from 3 up is closed, and stderr goes to /dev/null.
+      let lifelineHigh = fcntl(fds[0], F_DUPFD, cint(10))
+      let reportHigh = fcntl(reports[1], F_DUPFD, cint(10))
+      if lifelineHigh < 0 or reportHigh < 0 or
+          dup2(lifelineHigh, STDIN_FILENO) < 0 or
+          dup2(reportHigh, STDOUT_FILENO) < 0:
+        childExit(1)
+      closeInheritedChildFds()
+      let devNull = posix.open(cstring("/dev/null"), O_WRONLY)
+      if devNull >= 0:
+        discard dup2(devNull, STDERR_FILENO)
+        if devNull > STDERR_FILENO:
+          discard posix.close(devNull)
+      guardWitnessFd = STDOUT_FILENO
+      for sig in witnessedSignals():
+        signal(sig, guardWitness)
+      var unused: Sigset
+      discard pthread_sigmask(SIG_UNBLOCK, blocked, unused)
+      var token: char
+      while true:
+        let got = posix.read(STDIN_FILENO, addr token, 1)
+        if got == 0:
+          break # the launcher is gone
+        if got < 0 and errno == EINTR:
+          continue
+        childExit(0) # stood down (or an error: never act on a doubt)
+      # Out of the group first, so the waiting below sees it empty.
+      discard setpgid(0, 0)
+      if kill(Pid(-group), SIGTERM) == 0:
+        discard kill(Pid(-group), SIGCONT)
+        var waited = 0
+        while waited < graceMillis and kill(Pid(-group), 0) == 0:
+          guardSleepMillis(20)
+          waited += 20
+        # Only to a group that still exists: once it has emptied, its id
+        # may be taken by a new group that is nobody's here to kill. No test
+        # covers this check: it matters only when the group empties and a
+        # new group takes its id within the same few microseconds, which no
+        # test can bring about on demand.
+        if kill(Pid(-group), 0) == 0:
+          discard kill(Pid(-group), SIGKILL)
+      childExit(0)
+    var unused: Sigset
+    discard pthread_sigmask(SIG_SETMASK, launcherMask, unused)
+    discard posix.close(fds[0])
+    discard posix.close(reports[1])
+    if pid < 0:
+      discard posix.close(fds[1])
+      discard posix.close(reports[0])
+      return
+    # Joined from this side as well, so the guard is in the group before
+    # anything can signal it (whichever `setpgid` runs first wins; the
+    # other is harmless).
+    discard setpgid(pid, Pid(group))
+    setNonblock(int(reports[0]))
+    result.pid = pid
+    result.lifeline = fds[1]
+    result.witness = reports[0]
+
+  proc drainWitness*(guard: var GroupGuard): bool =
+    ## Reads every report the guard has sent and stamps each with the time
+    ## it was read. Answers false once the guard's end is closed (it is
+    ## gone), and then stops reading. A caller drains on every turn of its
+    ## wait, so a stamp is within one turn of when the signal came.
+    if guard.witness < 0:
+      return false
+    result = true
+    while true:
+      var marks: array[16, char]
+      let got = posix.read(guard.witness, addr marks[0], marks.len)
+      if got == 0:
+        # The guard is gone: nothing more will come, and polling a closed
+        # pipe would answer at once, forever.
+        discard posix.close(guard.witness)
+        guard.witness = -1
+        return false
+      if got < 0:
+        return
+      let now = getMonoTime()
+      for i in 0 ..< got:
+        let sig = ord(marks[i]) and 0x3f
+        guard.reported[sig] = true
+        guard.reportedAt[sig] = now
+
+  proc reportedSince*(guard: var GroupGuard; sig: cint; since: MonoTime;
+                      waitMillis = 0): bool =
+    ## Whether the guarded group as a whole received `sig` (one of the
+    ## terminal's signals) at `since` or later, by the guard's report.
+    ## A report not in yet is waited for up to `waitMillis`: a signal sent
+    ## to a group reaches its members at once, but the guard may run after
+    ## the caller saw what the signal did. An older report says nothing
+    ## about this signal: the command may have ignored that one.
+    if sig < 0 or sig >= cint(guard.reported.len):
+      return false
+    let deadline = getMonoTime() + initDuration(milliseconds = waitMillis)
+    while true:
+      let open = guard.drainWitness()
+      if guard.reported[sig] and guard.reportedAt[sig] >= since:
+        return true
+      if not open or getMonoTime() >= deadline:
+        return false
+      var pfd = TPollfd(fd: guard.witness, events: POLLIN)
+      discard poll(addr pfd, 1, 10)
+
+  proc forgetReports*(guard: var GroupGuard; signals: openArray[cint]) =
+    ## Drops what the guard has reported of `signals`, after reading what
+    ## it has sent: a report answered once (a stop followed) must not pair
+    ## with a later signal.
+    discard guard.drainWitness()
+    for sig in signals:
+      if sig >= 0 and sig < cint(guard.reported.len):
+        guard.reported[sig] = false
+
+  proc becomeSubreaper*(): bool =
+    ## Linux: makes this process the reaper of its orphaned descendants
+    ## (`PR_SET_CHILD_SUBREAPER`), so what a command it started leaves
+    ## behind stays below it and can be found (`endDescendants`). False
+    ## elsewhere, and when the kernel refuses.
+    ## https://man7.org/linux/man-pages/man2/PR_SET_CHILD_SUBREAPER.2const.html
+    when defined(linux):
+      prctlSubreaper(PrSetChildSubreaper, culong(1)) == 0
+    else:
+      false
+
+  type LeftoverMark* = object
+    ## How a launcher whose command shares its process group recognises, on
+    ## macOS, what the command left after the processes' parents exited
+    ## (`markLeftovers`). Zero-valued: no mark, only what is still found
+    ## below the launcher. Inert on Linux, where the subreaper keeps every
+    ## orphan below the launcher.
+    name*: string
+      ## The environment variable, a ':'-separated list, that the launcher
+      ## put `element` in for its command: every process descended from the
+      ## command carries it, including the tree of a nested launcher, which
+      ## appends its own element rather than replacing the list.
+    element*: string
+      ## The launcher's own item in that list, which no process outside
+      ## the command's tree can carry.
+    root*: MacosTreeMember
+      ## The command's root as launched; every descendant started after it.
+
+  proc markLeftovers*(rootPid: int; name, element: string): LeftoverMark =
+    ## The mark of a command just launched as `rootPid` (still this
+    ## process's unreaped child, so its pid names it) with `element` in the
+    ## list `name` of its environment. Zero-valued off macOS, or when the
+    ## root cannot be read.
+    when defined(macosx):
+      if rootPid > 0 and rootPid <= int(high(int32)) and
+          readMacosTreeMember(int32(rootPid), result.root):
+        result.name = name
+        result.element = element
+    else:
+      discard rootPid
+      discard name
+      discard element
+
+  proc inOwnSession(pid: int; session: Pid): bool =
+    ## Whether `pid` is still in `session` (this process's). A process that
+    ## started a session of its own (`setsid`) has declared that it outlives
+    ## whoever started it -- a daemon such as sccache, an ssh ControlPersist
+    ## master or gpg-agent -- and the clean-up spares it and everything in
+    ## its session, as the process-group clean-up spares a process that
+    ## left the group. getsid(2):
+    ## https://pubs.opengroup.org/onlinepubs/9799919799/functions/getsid.html
+    let theirs = getsid(Pid(pid))
+    theirs >= 0 and theirs == session
+
+  when defined(linux):
+    proc livingDescendants(): seq[int] =
+      ## This process's descendants that still run in its session.
+      ## Children of its own that have exited are reaped on the way (a
+      ## subreaper inherits orphans and must reap them); another process's
+      ## zombie is its parent's to reap.
+      let session = getsid(0)
+      for pid in linuxDescendantPids(uint64(getpid())):
+        var status: cint
+        if waitpid(Pid(pid), status, WNOHANG) == Pid(pid):
+          continue
+        if not inOwnSession(int(pid), session):
+          continue
+        try:
+          let stat = readFile("/proc/" & $pid & "/stat")
+          if stat[stat.rfind(')') + 2] == 'Z':
+            continue
+        except IOError, OSError:
+          continue
+        if kill(Pid(pid), 0) == 0:
+          result.add int(pid)
+
+  when defined(macosx):
+    proc signalLeftover(member: MacosTreeMember; signal: cint) =
+      ## Signals `member` only while its pid still names the process that
+      ## was found (same start time): a pid the kernel has reused for
+      ## another process is never signalled. macOS has no process handle
+      ## to signal through, so what remains is the instant between this
+      ## check and the `kill`.
+      if stillMacosTreeMember(member):
+        discard kill(Pid(member.pid), signal)
+
+    proc macosLeftovers(mark: LeftoverMark;
+                        verdicts: var seq[(MacosTreeMember, bool)]):
+        seq[MacosTreeMember] =
+      ## The live processes the command left: those still found below this
+      ## process by ancestry, and those of this user, started since the
+      ## command's root, that carry `mark.element` in the list
+      ## `mark.name` of their environment
+      ## (re-parented to launchd when their parent exited, which is at once
+      ## on macOS). Each environment is read once per process
+      ## (`verdicts`), so a re-collection during the grace period costs one
+      ## listing and one `proc_pidinfo` per process of this user.
+      let me = getpid()
+      let session = getsid(0)
+      for member in macosTreeMembers(uint64(me)):
+        if member.pid != int32(me) and liveMacosTreeMember(member) and
+            inOwnSession(int(member.pid), session):
+          result.add(member)
+      if mark.element.len == 0 or mark.root.pid <= 0:
+        return
+      for member in macosOwnProcessesSince(mark.root):
+        if member.pid == int32(me) or member in result or
+            not inOwnSession(int(member.pid), session):
+          continue
+        var known = false
+        var ours = false
+        for (seen, verdict) in verdicts:
+          if seen == member:
+            known = true
+            ours = verdict
+            break
+        if not known:
+          ours = macosEnvironmentListHas(member, mark.name, mark.element)
+          verdicts.add((member, ours))
+        if ours:
+          result.add(member)
+
+  proc endDescendants*(graceMillis: int; mark = LeftoverMark()): bool =
+    ## Ends what the command this process launched left running: SIGTERM
+    ## (with SIGCONT, so a stopped one acts on it), then SIGKILL after
+    ## `graceMillis`. Answers whether anything was left. For a launcher
+    ## whose command shares its process group, where the group cannot be
+    ## ended because it is the caller's.
+    ##
+    ## A PROCESS IN A SESSION OF ITS OWN IS SPARED on both: it started that
+    ## session (`setsid`) to outlive the build, as a daemon does
+    ## (`inOwnSession`).
+    ##
+    ## LINUX: every process still descended from this one. With
+    ## `becomeSubreaper` that is everything the command left, however it
+    ## was orphaned.
+    ##
+    ## MACOS has no subreaper: a process whose parent exits is re-parented
+    ## to launchd at once, so after a command is killed nothing it started
+    ## is below this process any more. What is ended there is what is still
+    ## found below this process, and every process of this user started
+    ## since the command's root that carries `mark.element` in the list
+    ## `mark.name` of its environment
+    ## (`macosLeftovers`). A process executed with an environment lacking
+    ## it (`env -i`) escapes once its parent has exited, which after the
+    ## command's exit is every process it left. Every process is named by
+    ## pid AND start time and checked before each signal.
+    when defined(linux):
+      discard mark
+      var pending = livingDescendants()
+      if pending.len == 0:
+        return false
+      result = true
+      for pid in pending:
+        discard kill(Pid(pid), SIGTERM)
+        discard kill(Pid(pid), SIGCONT)
+      var waited = 0
+      while waited < graceMillis:
+        sleep(20)
+        waited += 20
+        pending = livingDescendants()
+        if pending.len == 0:
+          return
+        # Orphans of the ones just ended arrive below this process; they
+        # get the same notice.
+        for pid in pending:
+          discard kill(Pid(pid), SIGTERM)
+      var settle = 0
+      while pending.len > 0 and settle < 1000:
+        for pid in pending:
+          discard kill(Pid(pid), SIGKILL)
+        sleep(20)
+        settle += 20
+        pending = livingDescendants()
+    elif defined(macosx):
+      var verdicts: seq[(MacosTreeMember, bool)]
+      var pending = macosLeftovers(mark, verdicts)
+      if pending.len == 0:
+        return false
+      result = true
+      var noticed: seq[MacosTreeMember]
+      proc notify(pending: seq[MacosTreeMember];
+                  noticed: var seq[MacosTreeMember]) =
+        # Each process is told once: a SIGTERM repeated every round would
+        # keep interrupting the clean-up it asks for.
+        for member in pending:
+          if member notin noticed:
+            signalLeftover(member, SIGTERM)
+            signalLeftover(member, SIGCONT)
+            noticed.add(member)
+      notify(pending, noticed)
+      var waited = 0
+      while waited < graceMillis:
+        sleep(50)
+        waited += 50
+        pending = macosLeftovers(mark, verdicts)
+        if pending.len == 0:
+          return
+        # What the ones just ended leave behind gets the same notice.
+        notify(pending, noticed)
+      var settle = 0
+      while pending.len > 0 and settle < 1000:
+        for member in pending:
+          signalLeftover(member, SIGKILL)
+        sleep(20)
+        settle += 20
+        pending = macosLeftovers(mark, verdicts)
+    else:
+      discard graceMillis
+      discard mark
+      result = false
+
+  proc reapAdoptedOrphans*(keep: int) =
+    ## Linux, for a subreaper (`becomeSubreaper`) while its command runs:
+    ## reaps every orphan it adopted that has exited, so they do not stay
+    ## zombies (each holding a pid) until the command ends. `keep` is the
+    ## command, whose exit its launcher reaps itself: `waitid` with
+    ## `WNOWAIT` looks at an exited child without reaping it, and the loop
+    ## stops at the command. The caller must have no other child it waits
+    ## for. A no-op elsewhere.
+    ## waitid(2): https://man7.org/linux/man-pages/man2/waitid.2.html
+    when defined(linux):
+      while true:
+        var info: SigInfo
+        zeroMem(addr info, sizeof(info))
+        if waitid(waitIdAll, Id(0), info, WEXITED or WNOHANG or WNOWAIT) != 0:
+          return
+        let pid = info.si_pid
+        if pid <= 0 or pid == Pid(keep):
+          return
+        var status: cint
+        if waitpid(pid, status, WNOHANG) != pid:
+          return
+    else:
+      discard keep
+
+  proc standDown*(guard: var GroupGuard) =
+    ## Retires the guard without it acting: it is killed and reaped BEFORE
+    ## the lifeline closes, so it never reads the end-of-file that would
+    ## make it end the group. Idempotent.
+    if guard.pid > 0:
+      discard kill(guard.pid, SIGKILL)
+      var status: cint
+      while waitpid(guard.pid, status, 0) < 0 and errno == EINTR:
+        discard
+      guard.pid = 0
+    if guard.lifeline >= 0:
+      discard posix.close(guard.lifeline)
+      guard.lifeline = -1
+    if guard.witness >= 0:
+      discard posix.close(guard.witness)
+      guard.witness = -1
+
+const FallbackWaitMillis = 10
+  ## How often a wait looks when nothing can wake it: no exit descriptor
+  ## (`exit_watch`), or a reaped root whose descendants still hold its
+  ## output pipes open.
+
+proc nextWaitMillis*(child: LaunchedProcess; timeout: int): int =
+  ## How long `waitForCompletion` may block before something it does is
+  ## due: the next tree sample (`tree-sampling`), the next profile reading
+  ## (`profiles` / `sizing-data`), the next reading of a macOS memory cap,
+  ## or the timeout (`timeout` ms after the launch, -1 for none). -1 when
+  ## nothing is due at all: only the exit or output can end the wait. Never
+  ## negative otherwise; 0 when something is already due.
+  result = -1
+  proc consider(r: var int; millis: float) =
+    let m = max(0, int(ceil(millis)))
+    if r < 0 or m < r: r = m
+  let now = epochTime()
+  if timeout >= 0:
+    result.consider(child.startedSeconds * 1000.0 + float(timeout) -
+      now * 1000.0)
+  if not child.doneFlag:
+    if child.treeSampling:
+      result.consider((max(child.lastTelemetrySampleSeconds,
+        child.startedSeconds) + treeSampleIntervalSeconds - now) * 1000.0)
+    if child.sampling:
+      let sinceLaunch = getMonoTime().ticks div 1_000_000 -
+        child.launchMonoMillis
+      if child.profileSampler.started:
+        result.consider(float(child.profileSampler.nextDueMillis() -
+          sinceLaunch))
+    when defined(macosx):
+      if child.memoryCap.active:
+        result.consider((max(child.memoryCap.lastReadingSeconds,
+          child.startedSeconds) + MemoryCapIntervalSeconds - now) * 1000.0)
+
 proc waitForCompletion*(child: var LaunchedProcess; timeout = -1): ProcessCompletion =
   when defined(posix):
     var timedOut = false
@@ -3007,18 +3710,32 @@ proc waitForCompletion*(child: var LaunchedProcess; timeout = -1): ProcessComple
         closeFd(child.stderrFd)
         break
 
-      if child.stdoutFd >= 0 or child.stderrFd >= 0:
-        var fds: array[0..1, TPollfd]
-        var count = 0
-        if child.stdoutFd >= 0:
-          fds[count] = TPollfd(fd: cint(child.stdoutFd), events: POLLIN, revents: 0)
-          inc count
-        if child.stderrFd >= 0:
-          fds[count] = TPollfd(fd: cint(child.stderrFd), events: POLLIN, revents: 0)
-          inc count
-        discard poll(addr fds[0], Tnfds(count), 10)
-      else:
-        sleep(10)
+      # BLOCK UNTIL SOMETHING HAPPENS: the root's exit (its exit
+      # descriptor, `runquota_process/exit_watch`), output on a captured
+      # pipe, the next sample that is due, or the timeout. Without an exit
+      # descriptor (an older kernel), or once the root is reaped and only
+      # its descendants' pipes are left to drain, the wait still looks at
+      # least every `FallbackWaitMillis`.
+      var fds: array[0..2, TPollfd]
+      var count = 0
+      if child.exitWatchFd >= 0:
+        fds[count] = TPollfd(fd: cint(child.exitWatchFd), events: POLLIN,
+          revents: 0)
+        inc count
+      if child.stdoutFd >= 0:
+        fds[count] = TPollfd(fd: cint(child.stdoutFd), events: POLLIN, revents: 0)
+        inc count
+      if child.stderrFd >= 0:
+        fds[count] = TPollfd(fd: cint(child.stderrFd), events: POLLIN, revents: 0)
+        inc count
+      var wait = child.nextWaitMillis(timeout)
+      if child.exitWatchFd < 0 and (wait < 0 or wait > FallbackWaitMillis):
+        wait = FallbackWaitMillis
+      inc child.waitWakeups
+      if count > 0:
+        discard poll(addr fds[0], Tnfds(count), cint(wait))
+      elif wait != 0:
+        sleep(if wait < 0: FallbackWaitMillis else: wait)
 
     if timedOut:
       child.completion = child.buildCompletion(timedOut = true)
@@ -3078,7 +3795,7 @@ proc waitForCompletion*(child: var LaunchedProcess; timeout = -1): ProcessComple
           var kernelMicros = 0'u64
           var jobProcessCount = 0'u32
           readJobAccounting(Handle(child.winJobHandle), userMicros,
-            kernelMicros, jobProcessCount)
+            kernelMicros, jobProcessCount, child.ioTotals)
           child.rusageKnown = true
           child.rusageUserMicros = userMicros
           child.rusageSysMicros = kernelMicros
@@ -3087,8 +3804,18 @@ proc waitForCompletion*(child: var LaunchedProcess; timeout = -1): ProcessComple
         finalizeMemoryCap(child)
         break
 
-      # Windows: short sleep so we don't burn a core polling the pipe / tree.
-      sleep(10)
+      # BLOCK ON THE PROCESS HANDLE until the root exits, the next sample is
+      # due or the timeout comes (`nextWaitMillis`). Anonymous pipes cannot
+      # be waited on, so while a captured pipe is open the wait still looks
+      # at least every `FallbackWaitMillis` to drain it; with inherited
+      # stdio nothing but the exit or a due sample ends the wait.
+      var wait = child.nextWaitMillis(timeout)
+      let outputOpen = not (child.winStdoutClosed and child.winStderrClosed)
+      if outputOpen and (wait < 0 or wait > FallbackWaitMillis):
+        wait = FallbackWaitMillis
+      inc child.waitWakeups
+      discard waitForSingleObject(processHandle,
+        (if wait < 0: INFINITE else: int32(wait)))
 
     if timedOut:
       child.completion = child.buildCompletion(timedOut = true)
@@ -3165,8 +3892,8 @@ proc close*(child: var LaunchedProcess) =
 
 proc finishSizing*(completion: ProcessCompletion): FinishSizing =
   ## The sizing figures a finish carries for this completion: the memory
-  ## profile and the IO bytes when the launch took them (`sizing-data`),
-  ## absent otherwise. ``after`` is the caller's to declare: only a client
+  ## profile when the launch took it (`sizing-data`), and the IO bytes,
+  ## which every launch takes. ``after`` is the caller's to declare: only a client
   ## that knows its graph can.
   FinishSizing(memoryProfile: completion.memoryProfile, io: completion.io,
-    afterKnown: false, afterLeases: @[])
+    afterKnown: false, afterLeases: @[], ioProfile: completion.ioProfile)

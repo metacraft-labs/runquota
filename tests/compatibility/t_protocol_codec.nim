@@ -63,7 +63,7 @@ suite "RQSP protocol and codec":
     check decoded.metadata.kind == metadataCborPlaceholder
     check decoded.payload == "payload"
     check inspectionResourceJson(resourceVector(milliCpu(1000), bytes(128))) ==
-      "{\"machine_id\":\"local\",\"cpu_milli\":1000,\"memory_bytes\":128,\"hard_memory_limit_bytes\":0,\"io_class\":\"ioNormal\",\"process_count\":1,\"named_pools\":[]}"
+      "{\"machine_id\":\"local\",\"cpu_milli\":1000,\"memory_bytes\":128,\"hard_memory_limit_bytes\":0,\"io_class\":\"normal\",\"process_count\":1,\"named_pools\":[]}"
 
   test "a supplied estimate of zero survives the wire as SUPPLIED":
     # PRESENCE IS A FIELD, NOT A SENTINEL, and this is the case that says
@@ -463,3 +463,58 @@ suite "RQSP protocol and codec":
     var kind: RqspMessageKind
     check messageKindFromWire(37'u16, kind) and kind == rqRetireDaemon
     check messageKindFromWire(38'u16, kind) and kind == rqDaemonRetirement
+
+suite "the I/O choice in the width flags (IoMinor)":
+  # Bits 2-3 of the width block's flags: who chose the I/O class. A
+  # declared class rides in `resources.ioClass` (charged); a learned one
+  # only in the flags (never charged). Mutations: writing a learned class
+  # into `resources.ioClass` makes the ledger charge it; dropping the bits
+  # in the decoder makes every choice `icNone`.
+  proc requestWith(width: WidthRange; io = ioNormal): LeaseRequestMessage =
+    var resources = resourceVector(milliCpu(1000), bytes(128))
+    resources.ioClass = io
+    LeaseRequestMessage(sessionId: sessionId(1), label: "x",
+      commandStatsId: "k", resources: resources, deadline: noDeadline(),
+      priority: priorityNormal, purpose: leasePurposeWork,
+      metadata: metadataNone(), width: width)
+
+  test "every choice round-trips":
+    for (choice, learned, io) in [(icNone, ioNormal, ioNormal),
+        (icDeclared, ioNormal, ioExclusive), (icLearned, ioNormal, ioNormal),
+        (icLearned, ioHeavy, ioNormal)]:
+      let width = WidthRange(present: true, minMilli: 1000,
+        preferredMilli: 1000, ioChoice: choice, learnedIoClass: learned)
+      var decoded: LeaseRequestMessage
+      check decodeLeaseRequest(encodeLeaseRequest(requestWith(width, io)),
+        decoded)
+      check decoded.width.ioChoice == choice
+      check decoded.resources.ioClass == io
+      if choice == icLearned:
+        check decoded.width.learnedIoClass == learned
+
+  test "no choice writes the flags a minor-14 client wrote":
+    let plain = WidthRange(present: true, minMilli: 1000, preferredMilli: 1000,
+      acceptsReclaimed: true)
+    var chosen = plain
+    chosen.ioChoice = icDeclared
+    let a = encodeLeaseRequest(requestWith(plain))
+    let b = encodeLeaseRequest(requestWith(chosen))
+    check a.len == b.len
+    var differing = 0
+    for i in 0 ..< a.len:
+      if a[i] != b[i]: inc differing
+    # Only the flags word's low byte changes.
+    check differing == 1
+
+  test "a range set after the class keeps the class's choice":
+    # `withWidthRange` builds a new width block; the I/O choice rides in
+    # its flags and must survive it. Mutation: building the block without
+    # it lets the daemon apply a learned class over a declared one.
+    let declared = resourceRequest("x", milliCpu(1000), bytes(128)).
+      withIoClass(ioNormal).withWidthRange(milliCpu(1000), milliCpu(4000))
+    check declared.width.ioChoice == icDeclared
+    let learned = resourceRequest("x", milliCpu(1000), bytes(128)).
+      withLearnedIoClass(ioHeavy).withWidthRange(milliCpu(1000),
+        milliCpu(2000))
+    check learned.width.ioChoice == icLearned
+    check learned.width.learnedIoClass == ioHeavy

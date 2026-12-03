@@ -182,3 +182,9 @@ when defined(posix):
       else:
         child.close()
         check code == 0
+
+when not defined(posix):
+  import ../../../tests/support/reasoned_skip
+  platformUnavailable(
+    "t_child_process_abandoned_exchange", "POSIX",
+    "it pins the POSIX capture's poll(2) loop; the Windows capture is covered by t_child_process_windows_handle_leak")

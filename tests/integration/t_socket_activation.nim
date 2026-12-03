@@ -259,4 +259,7 @@ when defined(posix):
         check "class-ci" in log
         check not pathExists(root / "ep" / "class-ci.sock")
 else:
-  echo "t_socket_activation: POSIX only (systemd socket activation)"
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_socket_activation", "POSIX",
+    "systemd socket activation hands over a POSIX descriptor")

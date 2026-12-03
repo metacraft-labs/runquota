@@ -20,7 +20,9 @@
 ## * Write bytes: a tree that writes and fsyncs 32 MiB on a disk-backed
 ##   directory reports at least 32 MiB written. On Linux the figure is the
 ##   reaping `wait4`'s `ru_oublock` times 512 (the root and the children it
-##   waited for). Mutation: not taking it leaves the column NULL; so does
+##   waited for), and it is taken with `sizing-data` OFF: every finish
+##   carries it. Mutation: not taking it, or taking it only under the
+##   switch (as before 2026-12-01), leaves the column NULL; so does
 ##   reading the exited root's `/proc/<pid>/io` instead for an unprivileged
 ##   launcher on Linux 6.18, which refuses that read
 ##   (`libs/runquota_process/tests/t_exit_io_totals.nim` pins this one).
@@ -50,7 +52,10 @@
 ## daemon's writer uses); the daemon then reads and replays them exactly as
 ## it would its own rows. Everything else here is real: the built
 ## `runquotad` and `runquota`, real processes, a real SQLite store, and the
-## reference script run by the real `node`.
+## reference script run by the real `node`. The daemon's CPU pressure input
+## is pinned to a zero-pressure file through its supported
+## `--cpu-pressure-file` override, so the result does not depend on the
+## shared host's load.
 
 when defined(linux) or defined(macosx):
   import std/[json, options, os, osproc, posix, sequtils, streams, strtabs, strutils,
@@ -61,6 +66,7 @@ when defined(linux) or defined(macosx):
   import runquota_observation_store
   import runquota_protocol
   import daemon_binary
+  import pinned_cpu_pressure
   import private_daemon_fixture
 
   const
@@ -131,6 +137,7 @@ when defined(linux) or defined(macosx):
       "--cpu-milli", "16000",
       "--memory-bytes", $(16 * GiB),
       "--memory-pressure-source", "unavailable"]
+    args.add(pinnedCpuPressureArgs(root))
     if capture:
       args.add(["--measurement", "capture=on"])
     for arg in extra: args.add(arg)
@@ -233,8 +240,11 @@ when defined(linux) or defined(macosx):
       check on.requestedAtUnixMillis.isSome
       check on.cpuGrantedMilli == some(4000'i64)
       check on.afterExecutionIds.isNone
+      # The I/O totals are in EVERY finish, the switch only adds the
+      # profiles (Build-Engine-And-Scheduler.md, "I/O in the totals and the
+      # shape").
       check on.ioWriteBytes.isSome
-      check off.ioWriteBytes.isNone
+      check off.ioWriteBytes.isSome
       var found = false
       for run in store.readRuns():
         if run.runId == on.runId:
@@ -243,7 +253,7 @@ when defined(linux) or defined(macosx):
           check run.entryPoint == some("build")
       check found
 
-    test "write bytes are measured at the root's exit":
+    test "write bytes are measured at the root's exit, sizing-data off":
       let dir = diskBackedDir()
       prerequisite dir.len > 0, "no disk-backed directory to write in"
       let target = dir / ("rqsz-io-" & $getCurrentProcessId())
@@ -258,7 +268,9 @@ when defined(linux) or defined(macosx):
         daemon.startupContext("the daemon did not bind " & socket)
       prerequisite awaitCapture(socket), "capture never came on"
       var env = privateEnv(socket)
-      env["RUNQUOTA_MEASUREMENT"] = "sizing-data=on"
+      # OFF: every finish carries the tree's I/O totals; the column must be
+      # filled without the sizing switch.
+      env["RUNQUOTA_MEASUREMENT"] = "sizing-data=off"
       # Linux: the writer is a child of the root `sh`, and the kernel folds
       # a reaped child's IO into its parent, so the root's figure includes
       # it. macOS keeps no such share (`proc_pid_rusage` has no child IO
@@ -733,3 +745,9 @@ when defined(linux) or defined(macosx):
       checkpoint profileText
       check profileCode == 4
       check profile{"status"}.getStr() == "capture-off"
+
+when not (defined(linux) or defined(macosx)):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_sizing_end_to_end", "Linux and macOS",
+    "the launcher profiles a tree only on Linux (/proc) and macOS (libproc)")

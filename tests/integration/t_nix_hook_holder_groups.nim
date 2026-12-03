@@ -451,3 +451,9 @@ when defined(linux):
         check otherLine.field("status") == ""
         check otherLine.field("reach") == "ok"
         check otherLine.field("connected") == "no"
+
+when not defined(linux):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_nix_hook_holder_groups", "Linux",
+    "it runs the holder drop as root in a Linux user namespace")

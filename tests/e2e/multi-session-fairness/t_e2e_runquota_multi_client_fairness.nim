@@ -1,3 +1,7 @@
+## The daemon's CPU pressure input is pinned to a zero-pressure file through
+## its supported `--cpu-pressure-file` override (`pinned_cpu_pressure`), so the
+## result does not depend on the shared host's load.
+
 import std/[os, osproc, strutils, unittest]
 
 import private_broker_owner
@@ -9,6 +13,7 @@ import runquota_ipc except connectDefault
 import runquota_protocol
 import daemon_binary
 import scratch_root
+import pinned_cpu_pressure
 
 const MarkerFixtureArg = "--write-benchmark-marker"
   ## The command `runquota acquire --benchmark` runs: this test binary,
@@ -175,6 +180,8 @@ suite "e2e_runquota_multi_client_fairness":
         # directory, never the machine's: without it this daemon read and wrote
         # the host-wide store other daemons on the host are using.
         "--host-identity-file", socketPath.parentDir / "host-id",
+        # Pinned CPU pressure: the gate never reads this host's load.
+        "--cpu-pressure-file", writeZeroCpuPressure(socketPath.parentDir),
         "--cpu-milli", "3000",
         "--memory-bytes", $(3072'u64 * 1024'u64 * 1024'u64),
         "--io-slots", "1",
@@ -321,6 +328,8 @@ suite "e2e_runquota_multi_client_fairness":
         # directory, never the machine's: without it this daemon read and wrote
         # the host-wide store other daemons on the host are using.
         "--host-identity-file", socketPath.parentDir / "host-id",
+        # Pinned CPU pressure: the gate never reads this host's load.
+        "--cpu-pressure-file", writeZeroCpuPressure(socketPath.parentDir),
         "--cpu-milli", "2000",
         "--memory-bytes", $(2048'u64 * 1024'u64 * 1024'u64),
         "--io-slots", "1"
@@ -361,7 +370,7 @@ suite "e2e_runquota_multi_client_fairness":
       let ioBoundSnapshot = runCli(["leases", "--json"])
       check ioBoundSnapshot.contains("io-heavy-active")
       check ioBoundSnapshot.contains("io-heavy-queued")
-      check ioBoundSnapshot.contains("\"io_class\":\"ioHeavy\"")
+      check ioBoundSnapshot.contains("\"io_class\":\"io-heavy\"")
       check ioBoundSnapshot.contains("\"state\":\"queued\"")
 
       let nonIoDecisions = sessionOther.offerAndReceive([
@@ -378,7 +387,7 @@ suite "e2e_runquota_multi_client_fairness":
       check mixedStatus.queuedLeases == 1'u32
       let mixedSnapshot = runCli(["leases", "--json"])
       check mixedSnapshot.contains("non-io-while-io-queued")
-      check mixedSnapshot.contains("\"io_class\":\"ioNormal\"")
+      check mixedSnapshot.contains("\"io_class\":\"normal\"")
 
       finishLease(nonIo, progressOther)
       let afterNonIoProgress = readStatus()
@@ -442,6 +451,8 @@ suite "e2e_runquota_multi_client_fairness":
         # directory, never the machine's: without it this daemon read and wrote
         # the host-wide store other daemons on the host are using.
         "--host-identity-file", socketPath.parentDir / "host-id",
+        # Pinned CPU pressure: the gate never reads this host's load.
+        "--cpu-pressure-file", writeZeroCpuPressure(socketPath.parentDir),
         "--cpu-milli", "3000",
         "--memory-bytes", $(3072'u64 * 1024'u64 * 1024'u64)
       ],
@@ -581,6 +592,8 @@ suite "e2e_runquota_multi_client_fairness":
         # directory, never the machine's: without it this daemon read and wrote
         # the host-wide store other daemons on the host are using.
         "--host-identity-file", socketPath.parentDir / "host-id",
+        # Pinned CPU pressure: the gate never reads this host's load.
+        "--cpu-pressure-file", writeZeroCpuPressure(socketPath.parentDir),
         "--machine", "host=4000," & $(4096'u64 * 1024'u64 * 1024'u64) &
             ",1,physical",
         "--machine", "vm=4000," & $(4096'u64 * 1024'u64 * 1024'u64) &
@@ -689,6 +702,8 @@ suite "e2e_runquota_multi_client_fairness":
         # directory, never the machine's: without it this daemon read and wrote
         # the host-wide store other daemons on the host are using.
         "--host-identity-file", socketPath.parentDir / "host-id",
+        # Pinned CPU pressure: the gate never reads this host's load.
+        "--cpu-pressure-file", writeZeroCpuPressure(socketPath.parentDir),
         "--cpu-milli", "3000",
         "--memory-bytes", $(3072'u64 * 1024'u64 * 1024'u64)
       ],

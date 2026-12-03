@@ -422,4 +422,7 @@ when defined(windows):
       check tempSiblings(path).len == 0
 
 else:
-  echo "t_capacity_export_windows: Windows only"
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_capacity_export_windows", "Windows",
+    "it is the named-pipe twin of t_capacity_export")

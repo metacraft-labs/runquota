@@ -30,8 +30,12 @@
 ##      window is bounded and the bound is asserted rather than assumed.
 ##
 ## NO MOCKS. The real `runquotad` binary, a real socket, the shipped client,
-## a real signal, and the database file the daemon left behind.
+## a real signal, and the database file the daemon left behind. The daemon's
+## CPU pressure input is pinned to a zero-pressure file through its supported
+## `--cpu-pressure-file` override, so the result does not depend on the
+## shared host's load.
 
+import ../support/reasoned_skip
 import private_broker_owner
 import std/[os, osproc, streams, strutils, times, unittest]
 
@@ -45,6 +49,7 @@ import runquota_observation_store
 import runquota_protocol
 import daemon_binary
 import daemon_endpoint
+import pinned_cpu_pressure
 
 const
   MiB = 1024'u64 * 1024'u64
@@ -78,12 +83,13 @@ proc hostStateDir(root: string): string =
 
 proc startDaemon(socketPath, stateDir: string): Process =
   result = startProcess(daemonPath(),
-    args = ["--socket", socketPath,
+    args = @["--socket", socketPath,
             "--host-identity-file", stateDir / "host-id",
             # Capture is off by default (it costs more than the
             # measurement budget allows); this test reads what it records.
             "--measurement", "capture=on",
-            "--ambient-sample-interval-millis", "0"],
+            "--ambient-sample-interval-millis", "0"] &
+      pinnedCpuPressureArgs(stateDir),
     options = {poStdErrToStdOut})
   for _ in 0 ..< 400:
     if endpointIsBound(socketPath): break
@@ -170,4 +176,4 @@ suite "sigterm_drains_before_exit":
 
       removeDir(root)
     else:
-      skip()
+      skipBecause("there is no SIGTERM on Windows; runquotad's stop request comes from the Service Control Manager there")

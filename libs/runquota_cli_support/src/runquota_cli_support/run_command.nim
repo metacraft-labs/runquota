@@ -50,7 +50,13 @@ import runquota_exec
 import runquota_process
 import runquota_protocol
 import runquota_cli_support/run_adapters
+import runquota_cli_support/launcher_enforcement
 import runquota_daemon/host_config
+import runquota_process/cgroup_placement
+import runquota_process/memory_cap_unit
+import runquota_core/memory_cap
+
+export launcher_enforcement
 
 const
   RunLeaseMemoryBytes* = 128'u64 * 1024'u64 * 1024'u64
@@ -80,6 +86,11 @@ type
       ## `RUNQUOTA_ENTRY_POINT` to the client library.
     adapter*: string ## "" = detect, "none" = no adaptation
     cap*: bool
+    ioClass*: IoClass
+    ioClassDeclared*: bool
+      ## `--io-class`: the class is DECLARED (charged IO slots when not
+      ## `normal`, and never replaced by a learned one). Absent, the daemon
+      ## applies the class it learned for the command.
     verbose*: bool
     listAdapters*: bool
     command*: seq[string]
@@ -200,6 +211,12 @@ proc parseRunArgs*(args: seq[string]; options: var RunOptions;
     of "--cap":
       options.cap = true
       inc i
+    of "--io-class":
+      if i + 1 >= args.len or not parseIoClassName(args[i + 1], options.ioClass):
+        error = "--io-class takes normal, io-heavy or exclusive-io"
+        return false
+      options.ioClassDeclared = true
+      i += 2
     of "--verbose", "-v":
       options.verbose = true
       inc i
@@ -213,7 +230,7 @@ proc parseRunArgs*(args: seq[string]; options: var RunOptions;
     return true
   if options.command.len == 0:
     error = "missing command; usage: runquota run [--width MIN[:PREF]] " &
-      "[--stats-key KEY] [--adapter NAME] -- COMMAND [ARG...]"
+      "[--stats-key KEY] [--io-class CLASS] [--adapter NAME] -- COMMAND [ARG...]"
     return false
   true
 
@@ -292,62 +309,42 @@ proc runUnleased(command: seq[string]; env: seq[string]): int =
       error.msg)
     127
 
-proc launcherCgroupRoot*(mayAsk = true): CgroupRoot =
-  ## The cgroup root RunQuota's CLI launchers place trees under: the
-  ## variable, then the host file's `[enforcement] cgroups` (off when
-  ## absent). A host file that cannot be read or parsed leaves placement off
-  ## and says why: a launcher never fails over a setting it only consults.
-  ## `mayAsk` false for a command that only reports or adjusts (`status`,
-  ## `session set`): it never asks systemd or records anything, and a
-  ## caller's cgroup whose delegation is not yet known reads as such.
-  var switchOn = false
+var hostFileProblemSaid = false
+  ## Whether this process has said that the host file could not be read
+  ## for the memory cap's mode (`launcherMemoryCapSetting`).
+
+proc launcherMemoryCapSetting*(): Option[MemoryCapMode] =
+  ## The host file's `[enforcement] memoryCap` for RunQuota's CLI launchers,
+  ## or none when the file does not set it. A file that cannot be read or
+  ## parsed is treated as not setting it (a launcher never fails over a
+  ## setting it only consults), and that is said once per process: the
+  ## default it falls back to is kill on Linux and macOS, so a file that
+  ## meant `off` must not change what a launch does without a word.
   var problem = ""
-  if getEnv(CgroupRootEnvVar).strip().len == 0:
-    switchOn = enforcementCgroupsOn(problem)
-  result = currentCgroupRoot(switchOn, mayAsk)
-  if problem.len > 0 and result.state == crsOff:
-    result.reason = "off: the host file could not be read (" & problem & ")"
+  result = enforcementMemoryCapSetting(problem)
+  if problem.len > 0 and not hostFileProblemSaid:
+    hostFileProblemSaid = true
+    stderr.writeLine("runquota: warning: cannot read " & hostConfigPath &
+      " (" & problem & "); the memory cap is at its default (" &
+      $defaultMemoryCapMode() & " on this OS, narrowed for each launch)")
 
-proc launcherJobPriorityOn*(): bool =
-  ## Windows: whether RunQuota's CLI launchers force each leased tree's Job
-  ## Object to its group's priority class below admission -- the variable
-  ## `RUNQUOTA_JOB_PRIORITY`, then the host file's `[enforcement] job-priority`
-  ## (off when absent). A host file that cannot be read or parsed leaves it
-  ## off: a launcher never fails over a setting it only consults. Always off
-  ## off Windows, where the launcher has no Job Objects to limit (and reads no
-  ## host file for this).
-  when defined(windows):
-    var switchOn = false
-    if getEnv(JobPriorityEnvVar).strip().len == 0:
-      var problem = ""
-      switchOn = enforcementJobPriorityOn(problem)
-    currentJobPriorityOn(switchOn)
-  else:
-    false
-
-proc launcherQosOn*(): bool =
-  ## macOS: whether RunQuota's CLI launchers apply their group's priority
-  ## policy to each leased tree below admission (`runquota_process/
-  ## qos_priority`) -- the variable `RUNQUOTA_QOS`, then the host file's
-  ## `[enforcement] qos` (off when absent). A host file that cannot be read
-  ## or parsed leaves it off: a launcher never fails over a setting it only
-  ## consults. Always off off macOS, where the launcher has no such policy
-  ## to apply (and reads no host file for this).
-  when defined(macosx):
-    var switchOn = false
-    if getEnv(QosEnvVar).strip().len == 0:
-      var problem = ""
-      switchOn = enforcementQosOn(problem)
-    currentQosOn(switchOn)
-  else:
-    false
-
-proc launcherMemoryCapMode*(): MemoryCapMode =
-  ## The host file's `[enforcement] memoryCap` for RunQuota's CLI launchers
-  ## (`mcmOff` when absent). A host file that cannot be read or parsed leaves
-  ## the cap off: a launcher never fails over a setting it only consults.
-  var problem = ""
-  enforcementMemoryCapMode(problem)
+proc launcherMemoryCapMode*(explicitStatsKey: bool;
+                            root: CgroupRoot): MemoryCapModeChoice =
+  ## The memory-cap mode for one launch by RunQuota's CLI launchers: the
+  ## host file's mode when it sets one; otherwise, when
+  ## `RUNQUOTA_MEMORY_CAP` names no mode or size of its own
+  ## (`narrowsDefault`), the platform default narrowed by this launch's facts
+  ## (`defaultMemoryCapModeAt`: off on Linux without placement, advisory for
+  ## a derived command id or below an unsafe unit); else the platform
+  ## default as is, for the variable to refine. `explicitStatsKey` is
+  ## whether the command id was given with `--stats-key`; `root` is where
+  ## placement puts the tree.
+  let setting = launcherMemoryCapSetting()
+  if setting.isSome:
+    return MemoryCapModeChoice(mode: setting.get)
+  if not narrowsDefault(memoryCapFromEnvironment()):
+    return MemoryCapModeChoice(mode: defaultMemoryCapMode())
+  defaultMemoryCapModeAt(explicitStatsKey, root)
 
 proc memoryCapEnvRefusal*(): string =
   ## Why this process's `RUNQUOTA_MEMORY_CAP` is not a value a launcher
@@ -442,6 +439,8 @@ proc runRun*(args: seq[string];
         # is reclaimed (`reclaimedNice`), so this launcher may receive one.
         request = request.acceptingReclaimed()
       request.commandStatsId = statsKey
+      if options.ioClassDeclared:
+        request = request.withIoClass(options.ioClass)
       try:
         lease = session.requestLeaseWaiting(request)
         granted = true
@@ -480,10 +479,13 @@ proc runRun*(args: seq[string];
   # Where the tree runs below admission; with `--cap`, a leaf of its own at
   # the granted width.
   var placement: TreePlacement
+  # One root for the placement and the memory cap's default, which follows
+  # it on Linux (`launcherMemoryCapMode`).
+  let cgroupRoot = launcherCgroupRoot()
   try:
     placement = session.treePlacement(lease,
       capMilli = (if options.cap: uint64(lease.resources.cpu.value) else: 0'u64),
-      root = launcherCgroupRoot(),
+      root = cgroupRoot,
       jobPriorityOn = launcherJobPriorityOn(),
       qosOn = launcherQosOn())
   except RunQuotaClientError as failure:
@@ -493,16 +495,19 @@ proc runRun*(args: seq[string];
 
   # THE MEMORY CAP: the grant's, as the host file and `RUNQUOTA_MEMORY_CAP`
   # say to apply it. The variable was validated before the daemon was asked.
-  let memoryCap = resolveMemoryCap(lease.memoryCap, launcherMemoryCapMode(),
+  let capMode = launcherMemoryCapMode(options.statsKey.len > 0, cgroupRoot)
+  let memoryCap = resolveMemoryCap(lease.memoryCap, capMode.mode,
     memoryCapFromEnvironment(),
-    nested = parentLeaseFromEnvironment().isSome)
+    nested = parentLeaseFromEnvironment().isSome, modeReason = capMode.reason)
   if options.verbose:
     stderr.writeLine("runquota run: memory cap " &
       (if memoryCap.capBytes > 0'u64:
         $memoryCap.capBytes & " bytes (" & $memoryCap.basis & ", " &
           $memoryCap.action & ")"
        elif memoryCap.measure: "lifted; measured"
-       else: "none: " & memoryCap.reason))
+       else: "none: " & memoryCap.reason) &
+      (if memoryCap.capBytes > 0'u64 and capMode.reason.len > 0:
+        "; " & capMode.reason else: ""))
 
   var code = 0
   var ran = false

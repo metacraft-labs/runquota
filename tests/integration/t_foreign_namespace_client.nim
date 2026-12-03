@@ -29,23 +29,36 @@
 ##   the declared-uid refusal, or to have its connection watched in its
 ##   child's place -- is refused, because the daemon checks the claim against
 ##   what the kernel shows of the peer (`runquota_daemon/peer_namespaces`).
+## * a client in a SIBLING user namespace of the daemon's -- two agent
+##   sessions, each `unshare --user --map-user=<uid>`, so both namespaces map
+##   only this uid onto itself and their `uid_map`s read alike from either
+##   side -- is served, not refused as a host client lying about its
+##   namespace (reprobuild-pm issue
+##   `2026-11-25-runquotad-refuses-a-client-in-a-sibling-user-namespace-whose-uid-map-reads-like-its-own.md`).
+##   The daemon for this case runs in a namespace of its own, started here.
 ##
 ## No mocks. Every process is one this file started (or the namespace init
 ## that `unshare` forked for it, found through `/proc/<unshare>/task/*/children`
 ## and signalled only by that recorded pid); nothing else is signalled.
 ## Linux only; elsewhere every case is reported skipped. On a host that does
-## not allow unprivileged user namespaces, the two cases that need one FAIL,
-## each naming the missing prerequisite; the third still runs.
+## not allow unprivileged user namespaces, the three cases that need one
+## FAIL, each naming the missing prerequisite; the one that needs none still
+## runs. (The probe asks for user, mount and pid namespaces, which the
+## sibling case needs only the first of.)
+
+import ../support/reasoned_skip
 
 when not defined(linux):
   import std/unittest
   suite "foreign_namespace_client":
     test "a client in its own user and pid namespace is served as its host uid":
-      skip()
+      skipBecause("user and pid namespaces are Linux's")
     test "a lost supervisor in another pid namespace does not pin its lease":
-      skip()
+      skipBecause("user and pid namespaces are Linux's")
     test "a host client cannot claim another namespace to skip a check":
-      skip()
+      skipBecause("user and pid namespaces are Linux's")
+    test "a client in a sibling user namespace with the daemon's map is served":
+      skipBecause("user and pid namespaces are Linux's")
 else:
   import std/[json, os, osproc, posix, streams, strtabs, strutils, times, unittest]
 
@@ -147,9 +160,9 @@ else:
       # THE NAMESPACE PREREQUISITE FAILS THE CASES THAT NEED IT, BY NAME. It
       # used to be a suite-level `prerequisite`, whose IOError escaped
       # `unittest` and ended the binary: the report was an unhandled
-      # exception, and the third case -- which needs no namespace -- never
-      # ran. Now each case that needs one fails, naming what is missing, and
-      # the others still run.
+      # exception, and the case that needs no namespace never ran. Now each
+      # case that needs one fails, naming what is missing, and the others
+      # still run.
       var nsProblem = ""
       if unshareExe.len == 0:
         nsProblem = "no unshare on PATH"
@@ -271,6 +284,57 @@ else:
           rqHelloOk
         # And the uid check it wanted to skip is still applied to it.
         check exchangeHello(socket, pid, 0'u64, "m1-lease").kind == rqError
+
+      test "a client in a sibling user namespace with the daemon's map is served":
+        whenNamespaces(nsProblem):
+          # The daemon in one user namespace, the client in another, both made
+          # by `unshare --user --map-user=<this uid>`: each maps only this uid
+          # onto itself, so the client's uid_map, read from the daemon's side,
+          # is exactly the daemon's own. Both stay in the host pid namespace,
+          # so the peer IS the client and its pid is the Hello's.
+          let uid = $getuid()
+          let sibRoot = scratchDir("rqsib")
+          let sibSocket = sibRoot / "d.sock"
+          let sibEnv = privateEnv(sibSocket)
+          let sibDaemon = launchOwned(sibRoot, sibSocket, sibEnv,
+            daemonArgs(sibRoot, sibSocket, ["--cpu-milli", $BudgetMilli]),
+            launcher = [unshareExe, "--user", "--map-user=" & uid],
+            what = "the daemon in its own user namespace")
+          defer:
+            sibDaemon.stopOwned()
+            removeDir(sibRoot)
+          # The namespaces really are two, and the maps really read alike: the
+          # condition of the issue, checked rather than assumed.
+          let daemonNs = expandSymlink("/proc/" & $sibDaemon.processID &
+                                       "/ns/user")
+          let probe = startProcess(unshareExe, env = sibEnv, args = ["--user",
+            "--map-user=" & uid, "/bin/sh", "-c",
+            "readlink /proc/self/ns/user; cat /proc/self/uid_map"],
+            options = {poStdErrToStdOut})
+          let probeText = probe.outputStream.readAll()
+          discard probe.waitForExit()
+          probe.close()
+          let probeLines = probeText.strip().splitLines()
+          prerequisite probeLines.len >= 2, "unshare probe failed: " & probeText
+          check probeLines[0].strip() != daemonNs
+          check readFile("/proc/" & $sibDaemon.processID & "/uid_map")
+            .splitWhitespace() == probeLines[1].splitWhitespace()
+          # The shipped client, in its own sibling namespace: it reports that
+          # namespace in its Hello, truthfully. Strict, so a refused Hello
+          # fails the run instead of running the command without a lease.
+          var strictEnv = newStringTable(modeCaseSensitive)
+          for k, v in sibEnv: strictEnv[k] = v
+          strictEnv["RUNQUOTA_STRICT"] = "1"
+          let p = startProcess(unshareExe, env = strictEnv, args = ["--user",
+            "--map-user=" & uid, cliPath(), "run", "--verbose", "--width", "1",
+            "--", trueCommand()], options = {poStdErrToStdOut})
+          defer: p.close()
+          let code = p.waitForExit(30_000)
+          let output = p.outputStream.readAll()
+          checkpoint(output)
+          check code == 0
+          check "lease " in output
+          check "claims another user namespace" notin output
 
   finally:
     daemon.stopOwned()

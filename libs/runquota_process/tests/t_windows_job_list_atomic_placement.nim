@@ -62,4 +62,7 @@ when defined(windows):
       check completion.exitCode == 0
       check completion.stdout.strip() == "1"
 else:
-  echo "t_windows_job_list_atomic_placement: Windows only"
+  import ../../../tests/support/reasoned_skip
+  platformUnavailable(
+    "t_windows_job_list_atomic_placement", "Windows",
+    "PROC_THREAD_ATTRIBUTE_JOB_LIST and Job Objects are Windows APIs")

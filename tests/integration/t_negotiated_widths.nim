@@ -82,6 +82,14 @@ when defined(posix):
   root = scratchDir("rqwidth")
   socket = root / "d.sock"
   writePressure(0.0)
+  # THE GATE ON DECLARED GRANTS STAYS OUT OF THESE CASES: a floor of the
+  # whole budget means a request that fits the ledger is never held by CPU
+  # pressure, so the high pressure the widening case writes stops widening
+  # and nothing else (the declared-grant gate is
+  # t_cpu_pressure_holds_declared_grants's).
+  writeFile(root / "host.toml", "schema = \"runquota.host-config.v1\"\n" &
+    "[admission]\n" &
+    "pressure-floor = \"" & $BudgetMilli & "\"\n")
   daemon = launchOwned(root, socket, privateEnv(socket),
     daemonArgs(root, socket,
       ["--cpu-milli", $BudgetMilli, "--memory-bytes", $(64'u64 * GiB),
@@ -250,8 +258,8 @@ when defined(posix):
         "admission_prediction"]["cpu_pressure"]
       checkpoint $gate
       check gate["gate_closed"].getBool
-      # Between the thresholds (default 5..10): still closed.
-      writePressure(7.0)
+      # Between the thresholds (default 14..22): still closed.
+      writePressure(18.0)
       sleep(600)
       discard neighbourSession.pollNextGrant()
       check client.widthOf(lease)["target_milli"].getInt() == 2000
@@ -432,3 +440,9 @@ when defined(posix):
       check daemon.running
 
   stopOwned(daemon)
+
+when not defined(posix):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_negotiated_widths", "POSIX",
+    "its fixtures drive a private runquotad over a Unix-domain socket and POSIX process APIs; the Windows named-pipe daemon has its own tests (t_negotiated_widths_windows)")

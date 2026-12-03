@@ -29,6 +29,10 @@
 ## the sampler reads is replaced. Nothing else the daemon does reads that
 ## root with these flags (ambient sampling is off).
 ##
+## A SECOND, SMALLER STAND-IN: the daemon's CPU pressure input is pinned to a
+## zero-pressure file through its supported `--cpu-pressure-file` override,
+## so the result does not depend on the shared host's load.
+##
 ## On macOS the daemon samples the real host (`host_statistics64`), whose
 ## figures no test controls, so only what holds on any host is asserted
 ## there: the source, the sample, and one sample per heavy decision.
@@ -43,6 +47,7 @@ import runquota_client
 import runquota_core
 import daemon_binary
 import daemon_endpoint
+import pinned_cpu_pressure
 from runquota_core/child_process import runCapturedProcess
 import scratch_root
 
@@ -111,7 +116,8 @@ proc startDaemon(socketPath, hostConfig, stateDir, procRoot: string;
   ## holds one: every hold below is the memory rule's.
   var args = @["--socket", socketPath, "--host-config", hostConfig,
     "--host-identity-file", stateDir / "host-id",
-    "--ambient-sample-interval-millis", "0", "--no-write-stats"]
+    "--ambient-sample-interval-millis", "0", "--no-write-stats"] &
+    pinnedCpuPressureArgs(stateDir)
   if budgetFlags:
     args.add(["--memory-bytes", $(256'u64 * GiB), "--cpu-milli", "64000"])
   if metricsFile.len > 0:
@@ -727,3 +733,9 @@ when defined(macosx):
       light.lease.release()
       heavy.lease.release()
       session.closeSession()
+
+when not (defined(linux) or defined(macosx)):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_host_memory_fit_admission", "Linux and macOS",
+    "the memory-heavy grant rule exists only on Linux and macOS")

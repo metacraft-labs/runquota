@@ -54,7 +54,7 @@ when defined(macosx):
   suite "the overhead gate's memory-cap switch on macOS":
     test "one comparison: no cap against the gate's cap, read by the launcher":
       let arms = memoryCapArms("memory-cap", macos = true)
-      check arms[armOff].cap == "" and arms[armOff].level == mclNone
+      check arms[armOff].cap == GateNoMemoryCap and arms[armOff].level == mclNone
       check arms[armOn].cap == GateMemoryCap
       check arms[armOn].level == mclTracked
       for stage in ["controller", "leaf", "limits", "classify"]:
@@ -62,8 +62,8 @@ when defined(macosx):
           discard memoryCapArms("memory-cap:" & stage, macos = true)
 
     test "the probe's classifier reads the cap the CLI says it applied":
-      let off = "runquota run: memory cap none: memory cap off (the host " &
-        "file's [enforcement] memoryCap is off or absent)\nsurvived\n"
+      let off = "runquota run: memory cap none: memory cap off for this " &
+        "run (RUNQUOTA_MEMORY_CAP=none)\nsurvived\n"
       check memoryCapProbeLevelMacos(off, 0) == mclNone
       let on = "runquota run: memory cap 1073741824 bytes (mcbRunSize, " &
         "mcaKill)\nrunquota: memory cap exceeded: /bin/sh -c perl -e " &
@@ -116,9 +116,12 @@ when defined(macosx):
         "action by a footprint walk of its tree"
       check reprobuildMemoryCapLevel(reprobuildMemoryCapState(on)) ==
         mclTracked
-      let off = head & "off (the host file's [enforcement] memoryCap is " &
-        "off or absent, and RUNQUOTA_MEMORY_CAP is unset)" & tail
+      let off = head & "off (RUNQUOTA_MEMORY_CAP=none)" & tail
       check reprobuildMemoryCapLevel(reprobuildMemoryCapState(off)) == mclNone
+      let fileOff = head & "off (the host file's [enforcement] memoryCap " &
+        "is off, and RUNQUOTA_MEMORY_CAP is unset)" & tail
+      check reprobuildMemoryCapLevel(reprobuildMemoryCapState(fileOff)) ==
+        mclNone
       # Each of these would make the ON arm no different from the OFF arm,
       # or cap it at another size: none passes for the gate's cap.
       for state in [
@@ -184,9 +187,10 @@ when defined(macosx):
         checkpoint $arm & " probe output: " & probed.output
         observed[arm] = probed.level
         if arm == armOn:
-          # The same arm with its cap left out: the vacuous configuration.
+          # The same arm with its cap left out (the mode off for the run):
+          # the vacuous configuration.
           var leftOut = arms[armOn]
-          leftOut.cap = ""
+          leftOut.cap = GateNoMemoryCap
           let vacuous = probeMemoryCapLevel(cfg.cliBin,
             runEnv(daemon.socketPath, switches, "off", memoryCap = leftOut),
             dir)
@@ -214,5 +218,7 @@ when defined(macosx):
         let cost = gateCase.run(arm, 0)
         check cost.exitStatus == 0
 else:
-  echo "t_overhead_gate_memory_cap_macos: the macOS arm of the memory-cap " &
-    "switch; nothing to test on this OS"
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_overhead_gate_memory_cap_macos", "macOS",
+    "it is the macOS arm of the memory-cap switch")

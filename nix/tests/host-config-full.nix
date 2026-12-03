@@ -24,6 +24,12 @@
     horizon = "10s";
     pressureHigh = "12.5";
     pressureLow = "4";
+    pressureFloor = 3000;
+    pressureMaxHold = "45s";
+    pressureHoldGrants = 3;
+    ioPressureHigh = "70";
+    ioPressureLow = "20";
+    ioHeavyRate = "128MiB/s";
     oversubscription = "0.125";
   };
   benchmark = {

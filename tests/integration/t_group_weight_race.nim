@@ -356,3 +356,9 @@ when defined(linux):
     removeDir(scratch)
   except OSError:
     discard
+
+when not defined(linux):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_group_weight_race", "Linux",
+    "cpu.weight is a Linux cgroup v2 file")

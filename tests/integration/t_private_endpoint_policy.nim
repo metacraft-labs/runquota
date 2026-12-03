@@ -2,6 +2,9 @@
 ## objects. No mocks or NSS edits: documented host owner/group overrides model
 ## an installed account independently of the uid running the test. Expected
 ## modes are literals, never calculated through the policy under test.
+## The CPU pressure input is pinned to a zero-pressure file through the
+## daemon's supported `--cpu-pressure-file` override, so the result does not
+## depend on the shared host's load.
 ## POSIX-only contract; Windows has no Unix rendezvous directory to verify.
 
 when defined(posix):
@@ -14,6 +17,7 @@ when defined(posix):
   import runquota_stats_table
   import daemon_binary
   import daemon_endpoint
+  import pinned_cpu_pressure
   from runquota_core/child_process import runCapturedProcess
 
   const PolicyKeys = ["RUNQUOTA_ENDPOINT_SCOPE", "RUNQUOTA_ENDPOINT_OWNER_UID",
@@ -67,11 +71,11 @@ when defined(posix):
   proc launch(root, socket: string; env: StringTableRef): Process =
     # Capture is turned on (it is off by default: it costs more than the
     # measurement budget allows), with all mutable files inside this fixture.
-    startProcess(daemonPath(), env = env, args = ["--socket", socket,
+    startProcess(daemonPath(), env = env, args = @["--socket", socket,
       "--host-config", root / "host.toml", "--estimate-db", root / "est.sqlite",
       "--observation-db", root / "obs.sqlite", "--measurement", "capture=on",
       "--host-identity-file", root / "host-id",
-      "--ambient-sample-interval-millis", "0"],
+      "--ambient-sample-interval-millis", "0"] & pinnedCpuPressureArgs(root),
       options = {poStdErrToStdOut})
 
   proc awaitSocket(daemon: Process; socket: string): bool =
@@ -606,3 +610,9 @@ when defined(posix):
       check isSocket(endpoint.path)
       replacement.close()
       check not isSocket(endpoint.path)
+
+when not defined(posix):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_private_endpoint_policy", "POSIX",
+    "private endpoints are Unix-domain sockets with POSIX owners and modes")

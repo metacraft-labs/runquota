@@ -6,11 +6,15 @@
     nixpkgs.follows = "nixos-modules/nixpkgs-unstable";
     flake-parts.follows = "nixos-modules/flake-parts";
     git-hooks.follows = "nixos-modules/git-hooks-nix";
+    # devops-modules reads Reprobuild from the same pin set
+    # (metacraft-github-actions, below). Following ours keeps one record of
+    # it in the lock, so the two cannot name different Reprobuild revisions.
+    nixos-modules.inputs.metacraft-github-actions.follows = "metacraft-github-actions";
 
     # Interface catalog consumed by the selected reprobuild SDK. Keep this
     # immutable pin independent of an older workspace catalog checkout.
     runquota-package-catalog = {
-      url = "github:metacraft-labs/reprobuild-packages/7559a1c9648c45117381d6ab38829dfa6177d701";
+      url = "github:metacraft-labs/reprobuild-packages/28243245d7c7cfe7f52d3bfc3d8e5a586f144b8e";
       flake = false;
     };
 
@@ -136,7 +140,10 @@
             ];
           };
           # A host budget the daemon's reader would refuse: the classes
-          # reserve more CPU than the declared budget.
+          # reserve more CPU than the declared budget. The `--machine` flag
+          # names a machine other than `local`, so it leaves the local
+          # budget to the file and the module must still judge it (reprobuild-pm
+          # issue 2026-11-21-runquota-nix-modules-skip-the-reservation-check-on-a-machine-flag-the-daemon-ignores-for-it).
           nixosOverReservedEval = inputs.nixos-modules.inputs.nixpkgs.lib.nixosSystem {
             modules = [
               self.nixosModules.runquotad
@@ -149,6 +156,10 @@
                 };
                 system.stateVersion = "24.05";
                 services.runquotad.enable = true;
+                services.runquotad.extraArgs = [
+                  "--machine"
+                  "x=1000,1024"
+                ];
                 services.runquotad.hostConfig = {
                   cpuMilli = 4000;
                   reservations.ci.cpuMilli = 6000;
@@ -164,6 +175,10 @@
                 system.stateVersion = 5;
                 system.primaryUser = hostState.user;
                 services.runquotad.enable = true;
+                services.runquotad.extraArgs = [
+                  "--machine"
+                  "x=1000,1024"
+                ];
                 services.runquotad.hostConfig = {
                   cpuMilli = 4000;
                   reservations.ci.cpuMilli = 6000;
@@ -224,6 +239,91 @@
               }
             ];
           };
+          # The darwin module's class socket groups. launchd hands the job no
+          # sockets, so the daemon always binds its class sockets itself and
+          # can give one only a group its account is in: the account joins
+          # each class's named group. nix-darwin has no `extraGroups`, so it
+          # joins as one of the group's `members`, and nix-darwin writes the
+          # members only of a group in `knownGroups`. `ci` is such a group,
+          # declared by the host with its gid; the decimal gid of `gpu` names
+          # no group and joins nothing.
+          darwinClassGroupEval = nix-darwin.lib.darwinSystem {
+            modules = [
+              self.darwinModules.runquotad
+              {
+                nixpkgs.hostPlatform = "aarch64-darwin";
+                system.stateVersion = 5;
+                system.primaryUser = hostState.user;
+                users.knownGroups = [ "ci" ];
+                users.groups.ci = {
+                  gid = 610;
+                  members = [ "bob" ];
+                };
+                services.runquotad.enable = true;
+                services.runquotad.hostConfig.reservations = {
+                  ci = {
+                    socketGroup = "ci";
+                    socketMode = "0660";
+                  };
+                  gpu.socketGroup = "2000";
+                };
+              }
+            ];
+          };
+          # A class socket group nix-darwin does not manage: the module could
+          # list the account as a member and nix-darwin would never write it,
+          # so the daemon would refuse to start. Refused at evaluation.
+          darwinUnknownClassGroupEval = nix-darwin.lib.darwinSystem {
+            modules = [
+              self.darwinModules.runquotad
+              {
+                nixpkgs.hostPlatform = "aarch64-darwin";
+                system.stateVersion = 5;
+                system.primaryUser = hostState.user;
+                services.runquotad.enable = true;
+                services.runquotad.hostConfig.reservations.ci.socketGroup = "github-runners";
+              }
+            ];
+          };
+          # WHAT A SWITCH DOES WITH A CHANGED CLASS SOCKET. switch-to-configuration
+          # never restarts a changed `.socket` unit; it restarts a changed
+          # service, and with it every socket unit the service lists in
+          # `Sockets=` (stopped, then started from the new configuration). A
+          # service whose unit differs only in `X-Reload-Triggers` is
+          # reloaded instead (`compare_units` in switch-to-configuration-ng).
+          # Under socket activation the daemon refuses a reload that changes
+          # a class socket, so a change of a class socket's owner, group or
+          # mode must change the service unit beyond its reload triggers,
+          # and a change to anything else in the host file must not.
+          nixosServiceUnitBeyondReload =
+            eval:
+            builtins.filter (line: !pkgs.lib.hasPrefix "X-Reload-Triggers=" line) (
+              pkgs.lib.splitString "\n" (
+                builtins.unsafeDiscardStringContext eval.config.systemd.units."runquotad.service".text
+              )
+            );
+          nixosServiceUnitText =
+            eval: builtins.unsafeDiscardStringContext eval.config.systemd.units."runquotad.service".text;
+          # "restart": the switch restarts the service and its sockets;
+          # "reload": only the reload triggers differ; "none": no change.
+          nixosSwitchAction =
+            before: after:
+            if nixosServiceUnitBeyondReload before != nixosServiceUnitBeyondReload after then
+              "restart"
+            else if nixosServiceUnitText before != nixosServiceUnitText after then
+              "reload"
+            else
+              "none";
+          nixosSocketChanged =
+            module:
+            nixosSocketEval.extendModules {
+              modules = [ module ];
+            };
+          nixosClassGroupChanged =
+            module:
+            nixosClassGroupEval.extendModules {
+              modules = [ module ];
+            };
           # The idle period without socket activation must be refused: nothing
           # would start the daemon again after it idled out.
           nixosIdleWithoutSocketEval = inputs.nixos-modules.inputs.nixpkgs.lib.nixosSystem {
@@ -439,6 +539,22 @@
             # Keep the original complete hook, with its native source inputs.
             pre-commit-check = pre-commit-check.overrideAttrs (_: buildSourceEnv);
             package-build = runquota;
+          }
+          # A switch that changes a class socket, in a NixOS VM (Linux only:
+          # it boots a VM). Built from the nixpkgs the NixOS evaluations use.
+          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            nixos-class-socket-switch = import ./nix/tests/class-socket-switch.nix {
+              nixosTest = inputs.nixos-modules.inputs.nixpkgs.legacyPackages.${system}.testers.runNixOSTest;
+              runquotadModule = self.nixosModules.runquotad;
+            };
+            # The host-wide daemon is reachable after a reboot, its account,
+            # group and rendezvous directory recreated (`/run` is a tmpfs).
+            nixos-reboot-reachable = import ./nix/tests/reboot-reachable.nix {
+              nixosTest = inputs.nixos-modules.inputs.nixpkgs.legacyPackages.${system}.testers.runNixOSTest;
+              runquotadModule = self.nixosModules.runquotad;
+            };
+          }
+          // {
 
             # Both install steps, put through their real module systems and
             # asserted on their OUTPUT. The strings compared here are the
@@ -567,6 +683,54 @@
                   nixosClassGroups =
                     builtins.toJSON
                       nixosClassGroupEval.config.users.users.${hostState.user}.extraGroups;
+                  # The members of the host's `ci` group: its own, and the
+                  # daemon's account. No group is made of the decimal gid.
+                  darwinClassGroupMembers = builtins.toJSON (
+                    pkgs.lib.sort (a: b: a < b) darwinClassGroupEval.config.users.groups.ci.members
+                  );
+                  darwinGidGroupDeclared = builtins.toJSON (darwinClassGroupEval.config.users.groups ? "2000");
+                  darwinClassGroupFailures = builtins.toJSON (
+                    map (assertion: assertion.message) (
+                      builtins.filter (assertion: !assertion.assertion) darwinClassGroupEval.config.assertions
+                    )
+                  );
+                  darwinUnknownClassGroupFailures = builtins.toJSON (
+                    map (assertion: assertion.message) (
+                      builtins.filter (assertion: !assertion.assertion) darwinUnknownClassGroupEval.config.assertions
+                    )
+                  );
+                  # The switch's action on the service for each change (see
+                  # `nixosSwitchAction`).
+                  nixosClassSocketSwitch = builtins.toJSON {
+                    mode = nixosSwitchAction nixosSocketEval (nixosSocketChanged {
+                      services.runquotad.hostConfig.reservations.ci.socketMode = pkgs.lib.mkForce "0666";
+                    });
+                    group = nixosSwitchAction nixosSocketEval (nixosSocketChanged {
+                      services.runquotad.hostConfig.reservations.ci.socketGroup = pkgs.lib.mkForce "github-runners";
+                    });
+                    owner = nixosSwitchAction nixosSocketEval (nixosSocketChanged {
+                      services.runquotad.hostConfig.reservations.ci.socketOwner = "gosti";
+                    });
+                    # A budget change under socket activation stays a reload.
+                    budget = nixosSwitchAction nixosSocketEval (nixosSocketChanged {
+                      services.runquotad.hostConfig.cpuMilli = 4000;
+                    });
+                    # A daemon that binds its class sockets itself re-applies
+                    # a changed mode at reload: no restart.
+                    boundMode = nixosSwitchAction nixosClassGroupEval (nixosClassGroupChanged {
+                      services.runquotad.hostConfig.reservations.ci.socketMode = pkgs.lib.mkForce "0666";
+                    });
+                  };
+                  # A decimal id with a leading zero is refused for a socket
+                  # systemd creates.
+                  nixosLeadingZeroFailures = builtins.toJSON (
+                    map (assertion: assertion.message) (
+                      builtins.filter (assertion: !assertion.assertion)
+                        (nixosSocketChanged {
+                          services.runquotad.hostConfig.reservations.ci.socketGroup = pkgs.lib.mkForce "0610";
+                        }).config.assertions
+                    )
+                  );
                   nixosSocketGroups =
                     builtins.toJSON
                       nixosSocketEval.config.users.users.${hostState.user}.extraGroups;
@@ -675,6 +839,25 @@
                   # binds the socket, and needs none under socket activation.
                   test "$nixosClassGroups" = '["ci"]'
                   test "$nixosSocketGroups" = '[]'
+                  # The darwin account joins the named class group as one of
+                  # its members, nothing is made of a decimal gid, and a group
+                  # nix-darwin does not manage is refused by name.
+                  test "$darwinClassGroupMembers" = '["bob","${hostState.user}"]' \
+                    || { echo "darwin ci members: $darwinClassGroupMembers" >&2; exit 1; }
+                  test "$darwinGidGroupDeclared" = 'false'
+                  test "$darwinClassGroupFailures" = '[]' \
+                    || { echo "darwin class group failures: $darwinClassGroupFailures" >&2; exit 1; }
+                  printf '%s' "$darwinUnknownClassGroupFailures" | grep -F '`github-runners`' \
+                    || { echo "darwin unknown class group failures: $darwinUnknownClassGroupFailures" >&2; exit 1; }
+                  printf '%s' "$darwinUnknownClassGroupFailures" | grep -F 'users.knownGroups'
+                  # A class socket's owner, group or mode change restarts the
+                  # socket-activated service with its sockets; anything else
+                  # in the host file, and any change to a socket the daemon
+                  # binds itself, stays a reload.
+                  test "$nixosClassSocketSwitch" = '{"boundMode":"reload","budget":"reload","group":"restart","mode":"restart","owner":"restart"}' \
+                    || { echo "nixos class socket switch: $nixosClassSocketSwitch" >&2; exit 1; }
+                  printf '%s' "$nixosLeadingZeroFailures" | grep -F 'reservations.ci.socketGroup: the decimal id \"0610\" has a leading zero' \
+                    || { echo "leading zero failures: $nixosLeadingZeroFailures" >&2; exit 1; }
                   test "$nixosSocketSockets" = '["runquotad.socket","runquotad-class-ci.socket","runquotad-class-gpu.socket"]'
                   # The service is started only through the socket, serves
                   # the same endpoint, and carries the idle period.
@@ -761,6 +944,15 @@
               # that defines it, not by a reimplementation in the test. The
               # `cli` output holds promtool alone, without the server.
               pkgs.prometheus.cli
+              # `flock(1)`, a prerequisite the Nix-daemon budget test declares
+              # on Linux and darwin (it serialises its ledger with it). macOS
+              # ships none. Only `flock` is exposed, not the rest of
+              # util-linux: its `kill`, `script`, `getopt` and the like would
+              # shadow the BSD tools the darwin tests run against.
+              (pkgs.runCommand "util-linux-flock" { } ''
+                mkdir -p $out/bin
+                ln -s ${pkgs.util-linux}/bin/flock $out/bin/flock
+              '')
             ]
             ++ pkgs.lib.optionals pkgs.stdenv.isLinux [
               pkgs.zig
@@ -769,20 +961,6 @@
               pkgs.dpkg
               pkgs.rpm
               pkgs.libarchive
-            ]
-            # `flock(1)` ON DARWIN, AND NOTHING ELSE FROM UTIL-LINUX. macOS
-            # ships no `flock`, and `t_nix_daemon_builds_within_budget`'s
-            # builder takes its ledger lock with it (a missing prerequisite
-            # fails the test). util-linux's darwin `bin` output also carries
-            # `hexdump`, `getopt`, `renice` and more, which would shadow the
-            # BSD tools the rest of the shell and the scripts expect, so only
-            # `flock` is linked onto PATH. On Linux the host's util-linux,
-            # part of every distribution's base system, provides it.
-            ++ pkgs.lib.optionals pkgs.stdenv.isDarwin [
-              (pkgs.runCommand "flock-only" { } ''
-                mkdir -p $out/bin
-                ln -s ${pkgs.util-linux.bin}/bin/flock $out/bin/flock
-              '')
             ];
             inherit (buildSourceEnv) REPROBUILD_PACKAGES_ROOT SHM_LEASE_SRC RUNQUOTA_SQLITE_LIBRARY;
             # The pinned Reprobuild's source tree. The flakeRef carries the

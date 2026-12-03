@@ -66,6 +66,7 @@ when defined(macosx):
   import runquota_exec
   import runquota_process
   import runquota_protocol
+  import runquota_daemon/host_config
   import daemon_binary
   import private_daemon_fixture
 
@@ -474,6 +475,15 @@ when defined(macosx):
       check rec[1] == "0"                      # no background policy
 
     test "the capability record names what is and is not enforced":
+      # THE MEMORY CAP'S LEVEL IS THE HOST FILE'S. With no `[enforcement]
+      # memoryCap` the macOS default is `kill`, which the launcher enforces by
+      # reading the tree's footprint (`degraded`: no kernel limit backs it);
+      # a file that sets `advisory` or `off` makes it `none`. Read the way
+      # `runquota status` reads it, so the case grades the record against
+      # this host instead of assuming a host with no file.
+      var capProblem = ""
+      let capMode = enforcementMemoryCapSetting(capProblem).get(mcmKill)
+      let capLevel = if capMode == mcmKill: "degraded" else: "none"
       for (qos, level) in [("on", "degraded"), ("off", "admission-only")]:
         let env = clientEnv(socket, "rq-test-status-" & groupTag, qos = qos)
         let (code, text) = cli(env, ["status"])
@@ -481,7 +491,9 @@ when defined(macosx):
         check "enforcement_os: macos placement=n/a" in text
         check "enforcement: priority " & level in text
         check "enforcement: width-cap none" in text
-        check "enforcement: memory-cap none" in text
+        check "enforcement: memory-cap " & capLevel in text
+        if capLevel == "degraded":
+          check "footprint read every 100 ms by the launcher" in text
         if qos == "on":
           check "enforcement: reclaimed enforced" in text
           check "high and urgent cannot be raised above normal" in text
@@ -503,3 +515,9 @@ when defined(macosx):
     removeDir(scratch)
   except OSError:
     discard
+
+when not defined(macosx):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_macos_priority_enforcement", "macOS",
+    "it enforces priority through macOS task policies; Linux has t_priority_enforcement")

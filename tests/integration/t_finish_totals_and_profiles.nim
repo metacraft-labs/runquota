@@ -48,7 +48,10 @@
 ## FIXTURE: the test binary re-executes itself as the burner
 ## (`--burn SECONDS OUT`) and as a clock mark (`--mark OUT`), so the
 ## workload depends on nothing outside this file. NO MOCKS: the built
-## `runquotad` and `runquota`, a real store, real processes.
+## `runquotad` and `runquota`, a real store, real processes. The daemon's CPU
+## pressure input is pinned to a zero-pressure file through its supported
+## `--cpu-pressure-file` override, so the result does not depend on the
+## shared host's load.
 
 when defined(linux) or defined(macosx):
   import std/[json, monotimes, options, os, osproc, strtabs, strutils, unittest]
@@ -60,6 +63,7 @@ when defined(linux) or defined(macosx):
   import runquota_protocol
   import daemon_binary
   import private_daemon_fixture
+  import pinned_cpu_pressure
 
   proc cpuNanos(): int64 =
     var ts: Timespec
@@ -157,6 +161,7 @@ when defined(linux) or defined(macosx):
       "--estimate-db", root / "est.sqlite",
       "--cpu-milli", "16000",
       "--memory-pressure-source", "unavailable"]
+    args.add(pinnedCpuPressureArgs(root))
     for arg in extra: args.add(arg)
     startProcess(daemonPath(), env = privateEnv(socket), args = args,
       options = {poStdErrToStdOut})
@@ -456,3 +461,9 @@ when defined(linux) or defined(macosx):
 
     test "a tree burning 8 CPUs for 10 s then 2 for 20 s yields that curve (with tree sampling)":
       curveCase("profiles=on,tree-sampling=on")
+
+when not (defined(linux) or defined(macosx)):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_finish_totals_and_profiles", "Linux and macOS",
+    "the launcher profiles a tree only on Linux (/proc) and macOS (libproc)")

@@ -167,4 +167,7 @@ when defined(windows):
       checkpoint "peak bytes: " & $peak
       check peak >= uint64(holdMiB - 2) * 1024 * 1024
 else:
-  echo "t_windows_memory_cap_watcher: Windows only"
+  import ../../../tests/support/reasoned_skip
+  platformUnavailable(
+    "t_windows_memory_cap_watcher", "Windows",
+    "the Job Object memory cap is a Windows mechanism")

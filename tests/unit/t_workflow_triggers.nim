@@ -28,13 +28,20 @@ proc eventBlock(workflow: string): string =
   result = result.strip()
 
 suite "workflow admission":
-  test "documentation publishes only from dev and stable pushes":
+  test "documentation runs for dev and stable pushes and pull requests into them":
     let workflow = readFile(workflowDir / "docs-pages.yml")
     check eventBlock(workflow) == """on:
   push:
     branches: [dev, stable]
     paths:
       - "docs/book-isonim/**"
+      - "tests/unit/t_docs_book_content.nim"
+      - ".github/workflows/docs-pages.yml"
+  pull_request:
+    branches: [dev, stable]
+    paths:
+      - "docs/book-isonim/**"
+      - "tests/unit/t_docs_book_content.nim"
       - ".github/workflows/docs-pages.yml"
   workflow_dispatch:"""
 
@@ -49,6 +56,42 @@ suite "workflow admission":
     ]:
       checkpoint required
       check required in workflow
+
+  test "documentation runs the book's test recipe in the book's flake shell":
+    ## The book's `just test` (content graph, retired-async-API gate, build,
+    ## dev-server suite) is run by no other workflow, so this step is its
+    ## only CI lane. It must use the committed lock, as the build does.
+    let workflow = readFile(workflowDir / "docs-pages.yml")
+    check "nix develop ./docs/book-isonim --no-update-lock-file --command " &
+      "just --justfile docs/book-isonim/Justfile " &
+      "--working-directory docs/book-isonim test" in workflow
+
+  test "a pull request publishes nothing":
+    ## The two Pages steps and the deploy job are skipped for a pull request,
+    ## and only those: counting the guards keeps a step that publishes from
+    ## being added without one, and a test step from being skipped by one.
+    let lines = readFile(workflowDir / "docs-pages.yml").splitLines()
+    const guard = "if: github.event_name != 'pull_request'"
+    var guards = 0
+    for line in lines:
+      if line.strip() == guard: inc guards
+    check guards == 3
+    # A step's guard is the line before its `uses:`.
+    for publishing in ["uses: actions/configure-pages@v5",
+                       "uses: actions/upload-pages-artifact@v3"]:
+      checkpoint publishing
+      var guarded = false
+      for i in 1 ..< lines.len:
+        if lines[i].strip() == publishing:
+          guarded = lines[i - 1].strip() == guard
+      check guarded
+    # The deploy job's guard is among its keys, before its `steps:`.
+    var inDeploy, deployGuarded = false
+    for line in lines:
+      if line == "  deploy:": inDeploy = true
+      elif inDeploy and line.strip() == "steps:": break
+      elif inDeploy and line.strip() == guard: deployGuarded = true
+    check deployGuarded
 
   test "ordinary CI push branches follow the product branch model":
     check eventBlock(readFile(workflowDir / "ci.yml")) == """on:

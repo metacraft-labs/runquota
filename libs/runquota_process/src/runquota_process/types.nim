@@ -226,6 +226,11 @@ type
       ## The tree's summed resident set per interval (`sizing-data`, Linux
       ## and macOS),
       ## sent with the finish for sizing replay. Absent otherwise.
+    ioProfile*: IoProfile
+      ## The tree's I/O series and block-I/O wait (`io-series`): Linux
+      ## `/proc/<pid>/io` and `delayacct_blkio_ticks`, macOS
+      ## `ri_diskio_*`, Windows the Job Object's transfer counts, read at
+      ## the profile cadence. Absent otherwise.
     io*: IoTotals
       ## Storage read and write bytes, measured at the root's exit
       ## (`sizing-data`): on Linux the `ru_inblock` / `ru_oublock` of the
@@ -238,6 +243,15 @@ type
     processGroupId*: int
     stdoutFd*: int
     stderrFd*: int
+    exitWatchFd*: int
+      ## POSIX: a descriptor that becomes readable when the root exits
+      ## (`runquota_process/exit_watch`: Linux its pidfd, macOS a kqueue),
+      ## which `waitForCompletion` polls so the exit ends the wait at once;
+      ## -1 when none could be had, and the wait then looks every 10 ms.
+    waitWakeups*: int
+      ## How many times `waitForCompletion` woke before the root finished:
+      ## one per sample due, per output chunk, and the exit, not one per
+      ## 10 ms.
     stdoutLimit*: int
     stderrLimit*: int
     startedSeconds*: float
@@ -274,10 +288,14 @@ type
       ## profile (the tree read at the profile cadence, with or without
       ## `profiles`), the tree's summed peak memory, and the root's IO
       ## counters at exit. Read once at launch; Linux and macOS.
+    ioSeries*: bool
+      ## Whether this launch takes the I/O series (`io-series`), read once
+      ## at launch.
     profileSampler*: CpuProfileSampler
-      ## Running when `profiles` or `sizingData` is on.
+      ## Running when `profiles`, `sizingData` or `ioSeries` is on
+      ## (`sampling`).
     ioTotals*: IoTotals
-      ## Read at the root's exit, before the reap (`sizingData`).
+      ## Read at the root's exit, before the reap: every launch.
     procRoot*: string
       ## Where the tree is walked on Linux: `procRootFromEnvironment`, read
       ## once at launch.

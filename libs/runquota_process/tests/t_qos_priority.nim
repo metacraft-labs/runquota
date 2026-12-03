@@ -176,7 +176,10 @@ suite "macOS priority tiers":
       memoryCapMode = mcmAdvisory)
     let capKill = enforcementRecordFor("macos", memoryCapMode = mcmKill)
     check capOff.entries[3].level == elNone
-    check "off by default" in capOff.entries[3].gap
+    # The cap is on by default on macOS, so an off record must not call
+    # off the default. Mutation: the old "off by default" text.
+    check "memoryCap is off" in capOff.entries[3].gap
+    check "by default" notin capOff.entries[3].gap
     check capAdvisory.entries[3].level == elNone
     check "never killed" in capAdvisory.entries[3].how
     check capKill.entries[3].level == elDegraded

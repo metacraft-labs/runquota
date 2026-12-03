@@ -305,7 +305,8 @@ proc runWithLease*(session: var RunQuotaSession; request: ResourceRequest;
                    jobPriorityOn = currentJobPriorityOn();
                    qosOn = currentQosOn();
                    memoryCapMode = mcmOff;
-                   memoryCapEnv = memoryCapFromEnvironment()):
+                   memoryCapEnv = memoryCapFromEnvironment();
+                   memoryCapModeReason = ""):
     LeaseExecutionResult =
   ## `exportParentLease` gives the child `RUNQUOTA_PARENT_LEASE` naming the
   ## lease it runs under. It is layered over `command.env`, so it also
@@ -324,6 +325,8 @@ proc runWithLease*(session: var RunQuotaSession; request: ResourceRequest;
   ## per-run override: together with the grant they decide the tree's memory
   ## cap (`resolveMemoryCap`). A value of the variable that is not one raises
   ## before anything is launched, and the lease is released.
+  ## `memoryCapModeReason` says why the mode is what it is when the caller
+  ## narrowed a default (`MemoryCapModeChoice.reason`).
   result = LeaseExecutionResult(
     state: esWaitingForLease
   )
@@ -337,7 +340,8 @@ proc runWithLease*(session: var RunQuotaSession; request: ResourceRequest;
     # Resolved before the lease is marked starting, so a refused variable
     # releases a lease that never started anything (the `finally` below).
     let cap = resolveMemoryCap(lease.memoryCap, memoryCapMode, memoryCapEnv,
-      nested = parentLeaseFromEnvironment().isSome)
+      nested = parentLeaseFromEnvironment().isSome,
+      modeReason = memoryCapModeReason)
     if cap.error.len > 0:
       raise newException(ValueError, cap.error)
     result.state = esStarting
@@ -404,7 +408,8 @@ proc runWithLease*(session: var RunQuotaSession; request: ResourceRequest;
                    jobPriorityOn = currentJobPriorityOn();
                    qosOn = currentQosOn();
                    memoryCapMode = mcmOff;
-                   memoryCapEnv = memoryCapFromEnvironment()):
+                   memoryCapEnv = memoryCapFromEnvironment();
+                   memoryCapModeReason = ""):
     LeaseExecutionResult =
   session.runWithLease(
     request,
@@ -420,5 +425,6 @@ proc runWithLease*(session: var RunQuotaSession; request: ResourceRequest;
     jobPriorityOn = jobPriorityOn,
     qosOn = qosOn,
     memoryCapMode = memoryCapMode,
-    memoryCapEnv = memoryCapEnv
+    memoryCapEnv = memoryCapEnv,
+    memoryCapModeReason = memoryCapModeReason
   )

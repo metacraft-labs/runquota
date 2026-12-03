@@ -23,6 +23,17 @@ let
   hostConfigLib = import ../host-config.nix { inherit lib; };
   stateDir = hostState.directories.darwin;
   endpointDir = hostState.endpointDirectories.darwin;
+  # THE CLASS SOCKETS' GROUPS. launchd hands this job no sockets, so the
+  # daemon always binds its class sockets itself, and a process that is not
+  # root can give a socket only a group it is in: without the membership
+  # the daemon refuses to start (exit 2). So the module's account joins
+  # every class's named `socketGroup`, as on NixOS without socket
+  # activation. Its primary group is left out: the job sets it as the
+  # daemon's gid (`--userspec`), which needs no membership.
+  joinsClassSocketGroups = cfg.user == hostState.user && cfg.hostConfig != null;
+  classSocketGroups = lib.optionals joinsClassSocketGroups (
+    lib.remove cfg.group (hostConfigLib.classSocketGroups cfg.hostConfig)
+  );
 in
 {
   options.services.runquotad = {
@@ -140,29 +151,46 @@ in
         these options are the only way to set a key. A value the daemon's
         reader would refuse fails the evaluation instead, except a
         reservation judged against a budget this configuration does not
-        declare (the built-in default, or a budget flag in `extraArgs`):
-        the daemon refuses that file at reload.
+        declare (the built-in default, or a dimension a flag in
+        `extraArgs` pins: `--cpu-milli` the CPU, `--memory-bytes` the
+        memory, `--machine local=...` both): the daemon refuses that file
+        at reload.
 
         `null` (the default) writes no file and leaves `/etc/runquota` for
         `runquota config set` to write into, as root.
+
+        A reservation's `socketGroup` that names a group puts the daemon's
+        account among that group's `members` while `user` keeps its
+        default, since the daemon must be in the group to give it the
+        class's socket. nix-darwin writes the members only of a group in
+        `users.knownGroups`, so such a group must be declared there with a
+        `gid`, or the evaluation fails naming it. A decimal gid joins
+        nothing. The daemon gains a group it newly joined when it next
+        starts, not at a reload: activation prints the refused reload and
+        how to restart it. The module's entry merges with the members the
+        host declares, so a host that lists the daemon's account there too
+        lists it twice, and one that sets that group's `members` with
+        `lib.mkForce` drops the module's entry and the daemon's membership.
       '';
     };
   };
 
   config = lib.mkIf cfg.enable {
     # What the daemon's reader would refuse across keys, refused here.
-    assertions = lib.optionals (cfg.hostConfig != null) (
-      map (problem: {
-        assertion = false;
-        message = "services.runquotad.${problem}";
-      }) (
-        hostConfigLib.problems {
-          budgetFromFlags = lib.any (
-            arg: lib.any (flag: arg == flag || lib.hasPrefix "${flag}=" arg) hostConfigLib.budgetFlags
-          ) cfg.extraArgs;
-        } cfg.hostConfig
+    assertions =
+      lib.optionals (cfg.hostConfig != null) (
+        map (problem: {
+          assertion = false;
+          message = "services.runquotad.${problem}";
+        }) (hostConfigLib.problems { inherit (cfg) extraArgs; } cfg.hostConfig)
       )
-    );
+      # A membership nix-darwin would never write: it manages only the
+      # groups in `knownGroups`, so the daemon would refuse to start at its
+      # next launch instead of this evaluation failing now.
+      ++ map (group: {
+        assertion = builtins.elem group config.users.knownGroups;
+        message = "services.runquotad.hostConfig.reservations: the class socket group `${group}` is not managed by nix-darwin, so the daemon's account `${cfg.user}` cannot be made a member of it and the daemon would refuse to start. Declare it in `users.knownGroups` with a gid (`users.groups.${group}.gid`).";
+      }) classSocketGroups;
 
     # THE ACCOUNT. A client accepts the rendezvous directory only when its
     # owner is RUNQUOTA_ENDPOINT_OWNER_UID, else the `runquota` account,
@@ -181,13 +209,21 @@ in
         description = "RunQuota host-wide lease authority";
       };
     };
-    users.groups = lib.mkIf (cfg.group == hostState.group) {
-      ${hostState.group} = {
-        gid = cfg.gid;
-        members = cfg.members;
-        description = "RunQuota admission list";
-      };
-    };
+    users.groups = lib.mkMerge [
+      (lib.mkIf (cfg.group == hostState.group) {
+        ${hostState.group} = {
+          gid = cfg.gid;
+          members = cfg.members;
+          description = "RunQuota admission list";
+        };
+      })
+      # nix-darwin has no `extraGroups`: the account joins a class socket's
+      # group as one of its `members`, a list merged with the members the
+      # host declares for that group.
+      (lib.genAttrs classSocketGroups (_: {
+        members = [ cfg.user ];
+      }))
+    ];
     users.knownUsers = lib.optional (cfg.user == hostState.user) hostState.user;
     users.knownGroups = lib.optional (cfg.group == hostState.group) hostState.group;
 
@@ -205,9 +241,15 @@ in
     ''
     + lib.optionalString (cfg.hostConfig != null) ''
       # A changed budget is a RELOAD, never a restart: the running daemon
-      # keeps every session and lease. No daemon answering is not an error.
-      RUNQUOTA_SOCKET='${endpointDir}/${hostState.endpointSocketName}' \
-        '${cfg.package}/bin/runquota' config reload || true
+      # keeps every session and lease. A reload that does not happen fails
+      # no activation (no daemon answering is not an error), but it is
+      # printed: the daemon may have refused the file, for example a class
+      # socket group its running process does not hold yet.
+      if ! reloadOutput=$(RUNQUOTA_SOCKET='${endpointDir}/${hostState.endpointSocketName}' \
+        '${cfg.package}/bin/runquota' config reload 2>&1); then
+        printf 'runquotad did not reload %s:\n%s\n' '${hostConfigLib.path}' "$reloadOutput" >&2
+        printf 'If runquotad is running, restart it to apply the file: sudo launchctl kickstart -k system/org.metacraft-labs.runquotad\n' >&2
+      fi
     '';
 
     # A LINK INTO THE STORE, on purpose: `runquota config set` refuses a

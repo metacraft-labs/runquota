@@ -74,3 +74,9 @@ when defined(linux) or defined(macosx):
       check not fit["probe_pressure"]["off"]{"fit_rule"}.getBool(false)
       check fit["probe_pressure"]["off"]["source"].getStr ==
         "configured-unavailable"
+
+when not (defined(linux) or defined(macosx)):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_overhead_gate_memory_fit", "Linux and macOS",
+    "the memory-heavy grant rule exists only on Linux and macOS")

@@ -9,6 +9,10 @@
 ## per-execution database write occurs anywhere on the hot path in this
 ## mode.
 ##
+## The one stand-in: the daemon's CPU pressure input is pinned to a
+## zero-pressure file through its supported `--cpu-pressure-file` override,
+## so the result does not depend on the shared host's load.
+##
 ## NO MOCKS. The build is a real `nim c` producing a real binary that is
 ## then executed and its output checked. The test run is a real compiled
 ## test binary, executed repeatedly by a real long-lived client process
@@ -71,6 +75,7 @@ import runquota_observation_store
 import runquota_process
 import runquota_protocol
 import daemon_binary
+import pinned_cpu_pressure
 import scratch_root
 
 const
@@ -403,11 +408,12 @@ type DaemonHandle = object
 
 proc startDaemon(socketPath, dbPath, identityFile: string): DaemonHandle =
   let process = startProcess(daemonPath(),
-    args = ["--socket", socketPath, "--observation-db", dbPath,
+    args = @["--socket", socketPath, "--observation-db", dbPath,
             # Capture is off by default (it costs more than the
             # measurement budget allows); this test reads what it records.
             "--measurement", "capture=on",
-            "--host-identity-file", identityFile],
+            "--host-identity-file", identityFile] &
+      pinnedCpuPressureArgs(identityFile.parentDir),
     options = {poStdErrToStdOut})
   for _ in 0 ..< 400:
     if fileExists(socketPath): break

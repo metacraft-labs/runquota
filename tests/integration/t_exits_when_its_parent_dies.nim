@@ -37,7 +37,10 @@
 ##
 ## NO MOCKS. A real shell, the real `runquotad` binary on a real socket, a
 ## real SIGKILL from `kill(2)`, and the kernel's own exit status. Every
-## process a case starts is killed and reaped in a `finally`.
+## process a case starts is killed and reaped in a `finally`. The daemon's
+## CPU pressure input is pinned to a zero-pressure file through its supported
+## `--cpu-pressure-file` override, so the result does not depend on the
+## shared host's load.
 ##
 ## NOT TESTED HERE: that the variable is removed from the daemon's
 ## environment. `/proc/<pid>/environ` shows the environment block the process
@@ -54,6 +57,7 @@ when defined(posix):
 from runquota_ipc import endpointDirectoryPermissions
 import daemon_binary
 import daemon_endpoint
+import pinned_cpu_pressure
 
 const
   ExitBudgetMillis = 15_000
@@ -115,11 +119,12 @@ when defined(posix):
       "\"$0\" \"$@\" >\"$RQ_PW_LOG\" 2>&1 & echo $!; wait"
     env["RQ_PW_LOG"] = result.root / "daemon.log"
     result.shell = startProcess("/bin/sh",
-      args = ["-c", script, daemonPath(),
-              "--socket", socketPath,
-              "--host-identity-file", state / "host-id",
-              "--observation-db", state / "observations.db",
-              "--ambient-sample-interval-millis", "0"],
+      args = @["-c", script, daemonPath(),
+               "--socket", socketPath,
+               "--host-identity-file", state / "host-id",
+               "--observation-db", state / "observations.db",
+               "--ambient-sample-interval-millis", "0"] &
+             pinnedCpuPressureArgs(state),
       env = env, options = {})
     let line = result.shell.outputStream.readLine().strip()
     result.daemonPid = parseInt(line)

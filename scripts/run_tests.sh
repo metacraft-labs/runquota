@@ -25,7 +25,10 @@ set -euo pipefail
 # inherited /var/folders TMPDIR enough that a fixture's directory and socket
 # name exceed that limit. Keep one private, short root for the whole harness.
 if [[ ${OSTYPE:-} == darwin* ]]; then
-  runquota_test_tmp=$(mktemp -d /tmp/rqtest.XXXXXXXX)
+  # Resolved: on macOS `/tmp` is a symlink to `/private/tmp`, and Nix refuses
+  # a store whose path goes through a symlink, which the Nix-daemon tests
+  # create under TMPDIR. `/private/tmp/...` is still short.
+  runquota_test_tmp=$(cd "$(mktemp -d /tmp/rqtest.XXXXXXXX)" && pwd -P)
   export TMPDIR="$runquota_test_tmp"
   cleanup_test_tmp() {
     local status=$?
@@ -40,7 +43,7 @@ if [[ ${OSTYPE:-} == darwin* ]]; then
   trap cleanup_test_tmp EXIT
 fi
 
-mkdir -p build/test-bin build/nimcache
+mkdir -p build/test-bin build/nimcache build/test-logs
 
 # NO TEST WRITES THE USER'S REAL CGROUP ROOT. RunQuota's launchers place every
 # tree they start in `runquota.slice` below the user's systemd-delegated
@@ -238,6 +241,75 @@ fi
 ./scripts/build_apps.sh
 
 # ---------------------------------------------------------------------------
+# What a binary ran, not only how it exited
+# ---------------------------------------------------------------------------
+#
+# AN EXIT STATUS OF 0 SAYS NOTHING FAILED; IT DOES NOT SAY ANYTHING RAN. A
+# test file guarded whole by `when defined(linux):` compiles on every other
+# OS to a program with no case, prints nothing and exits 0, and this runner
+# used to count that as a pass: four macOS "passes" were exactly that. A
+# unittest `skip()` inside a binary that exits 0 never reached the summary
+# either, which said `skipped: 0` beside 54 skipped cases on Windows.
+#
+# So every binary's stdout and stderr go to `build/test-logs/<name>.log` as
+# well as to this runner's output, and `scripts/test_case_verdict.sh` reads
+# the log: a binary that reported no case fails, a skipped case is counted
+# and listed WITH ITS REASON, a skip without a reason fails, and a case that
+# announced `SKIPPED:` and then reported `[OK]` fails. The rules are that
+# script's header.
+#
+# THE OUTPUT IS STREAMED FROM THE LOG, NOT PIPED THROUGH `tee`. A pipe would
+# keep the runner waiting for every process that inherited the binary's
+# stdout -- and a supervised tree that called `setpgid` survives the
+# timeout's group kill (see "WHAT THE GROUP DOES NOT REACH" below), so a
+# `tee` could wait forever. A file has no reader to wait for. The binary is
+# backgrounded anyway (for its process group), so the runner copies what the
+# log gained while it waits; a test's lines therefore appear within a
+# fraction of a second of being written, not at its end.
+verdict_script="$(dirname "$0")/test_case_verdict.sh"
+
+# Copies what the log `$1` gained past `log_offset` to stdout and advances
+# `log_offset`. `wc -c`, `tail -c +N` and `head -c` work the same in the
+# macOS, Linux and Git-for-Windows shells this runner is used from.
+#
+# `tail` MAY DIE OF SIGPIPE HERE, AND THAT IS NOT AN ERROR. The test is still
+# writing, so by the time `tail` reads, the log can hold more than the `size`
+# measured a moment earlier; `head` stops at `size` and closes the pipe, and
+# a `tail` still writing the surplus is killed by SIGPIPE. Under `pipefail`
+# and `set -e` that status would abort the whole runner, so `tail`'s status
+# is dropped. `head`'s is kept: it is the one that writes to our stdout.
+log_offset=0
+copy_new_log_bytes() {
+  local log="$1" size
+  # THE LOG MAY NOT EXIST YET. The test is started in the background with
+  # `>"${test_log}" &`, and the backgrounded shell opens that file only once
+  # it runs; the first copy can come first. `wc -c <missing` then fails, and
+  # under `set -e` that aborted the whole runner, reporting a failed run
+  # whose test never got to write a line (seen 2026-12-01 on a loaded host).
+  # Nothing has been written yet, so there is nothing to copy.
+  [ -e "${log}" ] || return 0
+  size=$(wc -c <"${log}" | tr -d '[:space:]')
+  if [ "${size}" -gt "${log_offset}" ]; then
+    { tail -c +"$((log_offset + 1))" "${log}" || :; } |
+      head -c "$((size - log_offset))"
+    log_offset=${size}
+  fi
+}
+
+# Streams the log `$2` while the background process `$1` runs, then copies
+# the rest. `kill -0` fails once bash has reaped the child, and the `wait`
+# after this still returns the status bash saved for it.
+stream_log_while_running() {
+  local pid="$1" log="$2"
+  log_offset=0
+  while kill -0 "${pid}" 2>/dev/null; do
+    copy_new_log_bytes "${log}"
+    sleep 0.2
+  done
+  copy_new_log_bytes "${log}"
+}
+
+# ---------------------------------------------------------------------------
 # Discovery (deterministic)
 # ---------------------------------------------------------------------------
 
@@ -281,19 +353,23 @@ filter="${RUNQUOTA_TEST_FILTER:-}"
 compiled=0
 ran=0
 passed=0
-skipped=0
+filtered=0
 timed_out=0
+cases_ok=0
+cases_failed=0
+cases_skipped=0
 seen_names=" "
 failures=()
 timeouts=()
-skips=()
+filtered_out=()
+skipped_cases=()
 
 for test_file in "${test_files[@]}"; do
   test_name="$(basename "${test_file}" .nim)"
 
   if [ -n "${filter}" ] && [[ "${test_file}" != *"${filter}"* ]]; then
-    skipped=$((skipped + 1))
-    skips+=("${test_file} (filtered out by RUNQUOTA_TEST_FILTER=${filter})")
+    filtered=$((filtered + 1))
+    filtered_out+=("${test_file} (filtered out by RUNQUOTA_TEST_FILTER=${filter})")
     continue
   fi
 
@@ -335,13 +411,24 @@ for test_file in "${test_files[@]}"; do
   # read the terminal would take SIGTTIN and stop forever -- a second way to
   # wedge, introduced by the fix for the first. Nothing in this suite reads
   # stdin; closing it here makes that a property of the runner.
+  test_log="build/test-logs/${test_name}.log"
   if [ -z "${timeout_bin}" ]; then
+    # UNBOUNDED RUNS STAY IN THE FOREGROUND, and their output is printed when
+    # they end. Without job control, bash starts an asynchronous command with
+    # SIGINT and SIGQUIT IGNORED, and a test (and every child it execs)
+    # would inherit that; the bounded branch is not affected, because
+    # `timeout` installs its own handlers and its child execs with the
+    # defaults.
     bounded_pgid=""
-    "./build/test-bin/${test_name}" </dev/null || status=$?
+    "./build/test-bin/${test_name}" </dev/null >"${test_log}" 2>&1 ||
+      status=$?
+    log_offset=0
+    copy_new_log_bytes "${test_log}"
   else
     "${timeout_bin}" --kill-after="${test_kill_grace}" "${test_timeout}" \
-      "./build/test-bin/${test_name}" </dev/null &
+      "./build/test-bin/${test_name}" </dev/null >"${test_log}" 2>&1 &
     bounded_pgid=$!
+    stream_log_while_running "${bounded_pgid}" "${test_log}"
     wait "${bounded_pgid}" || status=$?
   fi
   run_elapsed=$((SECONDS - run_started))
@@ -374,9 +461,44 @@ for test_file in "${test_files[@]}"; do
     continue
   fi
 
+  # WHAT RAN, read for every binary that finished on its own, failed or not:
+  # a failing binary's skipped cases are still skipped cases.
+  verdict_status=0
+  verdict="$("${verdict_script}" "${test_log}")" || verdict_status=$?
+  if [ "${verdict_status}" -ge 2 ]; then
+    failures+=("${test_name} (its output could not be read: ${test_log}) [${test_file}]")
+    continue
+  fi
+  violations=()
+  while IFS=$'\t' read -r kind first second third; do
+    case "${kind}" in
+      cases)
+        cases_ok=$((cases_ok + first))
+        cases_failed=$((cases_failed + second))
+        cases_skipped=$((cases_skipped + third))
+        ;;
+      skipped-case)
+        skipped_cases+=("${test_name}: ${first} -- ${second:-NO REASON GIVEN}")
+        ;;
+      violation)
+        violations+=("${first}")
+        ;;
+    esac
+  done <<<"${verdict}"
+
   if [ "${status}" -ne 0 ]; then
     echo "=== TEST FAILED (exit ${status}): ${test_file}" >&2
     failures+=("${test_name} (exit ${status}) [${test_file}]")
+    continue
+  fi
+  if [ "${#violations[@]}" -gt 0 ]; then
+    # ONE FAILURE PER FILE, however many violations it has: `failed` counts
+    # test files, beside `passed`, and the violations are listed in it.
+    for violation in "${violations[@]}"; do
+      echo "=== TEST FAILED (exit 0, but ${violation}): ${test_file}" >&2
+    done
+    joined="$(printf '%s; ' "${violations[@]}")"
+    failures+=("${test_name} (exit 0, but ${joined%; }) [${test_file}]")
     continue
   fi
   passed=$((passed + 1))
@@ -402,13 +524,24 @@ echo "  failed:     ${failed}"
 # wedge nobody reads as one, and the number that matters to whoever is
 # looking at a slow run is how many binaries had to be killed.
 echo "  timed out:  ${timed_out} (per-test bound ${bound_label})"
-echo "  skipped:    ${skipped}"
+echo "  filtered:   ${filtered} (test files RUNQUOTA_TEST_FILTER left out)"
+# CASES, NOT FILES. A file that passed may have skipped cases, and a skip is
+# not a pass: each is listed below with the reason it printed.
+echo "  cases:      ${cases_ok} ok, ${cases_failed} failed, ${cases_skipped} skipped"
 
-if [ "${skipped}" -gt 0 ]; then
+if [ "${filtered}" -gt 0 ]; then
   echo
-  echo "  skipped tests:"
-  for skip in "${skips[@]}"; do
-    echo "    - ${skip}"
+  echo "  filtered-out test files:"
+  for entry in "${filtered_out[@]}"; do
+    echo "    - ${entry}"
+  done
+fi
+
+if [ "${cases_skipped}" -gt 0 ]; then
+  echo
+  echo "  skipped cases, with their reasons:"
+  for entry in "${skipped_cases[@]}"; do
+    echo "    - ${entry}"
   done
 fi
 

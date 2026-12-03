@@ -43,6 +43,25 @@ when defined(windows):
     ERROR_PIPE_CONNECTED = 535'i32
     ERROR_NO_DATA = 232'i32
     ERROR_BROKEN_PIPE = 109'i32
+    ERROR_FILE_NOT_FOUND_W = 2'i32
+    ERROR_PATH_NOT_FOUND_W = 3'i32
+    # Windows: the Security Quality of Service bits `CreateFile`'s
+    # `dwFlagsAndAttributes` accepts (winbase.h; Microsoft Learn,
+    # "CreateFileW function", the dwFlagsAndAttributes parameter's SQOS
+    # table names these flags but its current rendering drops their
+    # hex column -- these are the standard, unchanged-since-NT values).
+    # `SECURITY_IMPERSONATION` (0x00020000) is what a client gets WITHOUT
+    # this flag: the server can fully impersonate it. With
+    # `SECURITY_IDENTIFICATION`, a server can only learn who the client
+    # is, never act as it -- so a server this client goes on to refuse
+    # (the owner check below) can impersonate nothing.
+    SECURITY_SQOS_PRESENT_W = 0x00100000'i32
+    SECURITY_IDENTIFICATION_W = 0x00010000'i32
+    LocalSystemSid = "S-1-5-18"
+      ## The well-known SID of the `LocalSystem` account: what the shipped
+      ## MSI service's pipe is owned by when it sets an explicit owner
+      ## (`Store-Daemon-And-Multi-User-Coordination.md` § "A client
+      ## authenticates the daemon": "the service account... S-1-5-18").
 
   type
     WinHandle = winlean.Handle
@@ -1660,12 +1679,56 @@ proc provisionEndpointDirCommand*(directory: string;
   ## host-state refusal names its own: an operator left to guess creates
   ## the directory as whoever is logged in, which is the failure the rule
   ## exists to prevent.
+  ##
+  ## THE GROUP IS NAMED ONLY WHEN THE HOST HAS IT. A host without the
+  ## rendezvous group is in the owner-only single-user scope, where the
+  ## group is not checked at all (`RendezvousScope`), and it is exactly the
+  ## host that gets this message: naming the missing group there made the
+  ## operator's `chown` fail with "invalid group", so the directory was never
+  ## made.
   when defined(posix):
-    "sudo mkdir -p " & directory & " && sudo chown " & $policy.ownerUid &
-      ":" & policy.groupName & " " & directory & " && sudo chmod " &
-      modeText(policy.directoryMode) & " " & directory
+    let owner =
+      if policy.scope == rendezvousShared and policy.groupName.len > 0:
+        $policy.ownerUid & ":" & policy.groupName
+      else:
+        $policy.ownerUid
+    "sudo mkdir -p " & directory & " && sudo chown " & owner & " " &
+      directory & " && sudo chmod " & modeText(policy.directoryMode) & " " &
+      directory
   else:
     "mkdir " & directory
+
+proc missingEndpointDirRefusal*(directory: string;
+                                policy = rendezvousPolicy()): string =
+  ## The refusal for a fixed host-wide endpoint directory that does not exist.
+  ##
+  ## IT NAMES THE PROVISIONING THAT LASTS, beside the one-off commands. The
+  ## directory lives on a tmpfs (`/run`, `/var/run`) that every boot empties,
+  ## so a directory made by hand from this message is gone after the next
+  ## reboot and the daemon refuses again; the install step recreates it at
+  ## every boot, with the account and the group it needs.
+  result = "runquota endpoint directory " & directory &
+    ": does not exist. It is created by the RunQuota install " &
+    "step, never by the daemon; provision it with: " &
+    provisionEndpointDirCommand(directory, policy)
+  when defined(linux):
+    result.add " -- but " & parentDir(directory) & " is emptied at every " &
+      "reboot, so that lasts until the next one. To have it at every boot, " &
+      "with the runquota user and group, enable the install step: on NixOS " &
+      "services.runquotad.enable = true; elsewhere a systemd-tmpfiles rule " &
+      "(\"d " & directory & " " & modeText(policy.directoryMode) & " " &
+      $policy.ownerUid &
+      (if policy.scope == rendezvousShared: " " & policy.groupName else: "") &
+      " -\" in /etc/tmpfiles.d/runquota.conf)"
+  elif defined(macosx):
+    result.add " -- but " & parentDir(directory) & " is emptied at every " &
+      "reboot, so that lasts until the next one. To have it at every boot, " &
+      "with the runquota user and group, enable the install step: on " &
+      "nix-darwin services.runquotad.enable = true"
+  if policy.scope == rendezvousSingleUser:
+    result.add ". This host has no group \"" & policy.groupName &
+      "\", so the endpoint is owner-only; a host-wide one needs that group, " &
+      "which the install step creates"
 
 when defined(posix):
   proc createRendezvousDirTree(path: string; policy: RendezvousPolicy) =
@@ -1740,10 +1803,7 @@ proc ensureEndpointDir*(endpoint: Endpoint; policy = rendezvousPolicy()) =
         if policy.scope != rendezvousPrivate and
             directory == hostWideEndpointDir and not dirExists(directory):
           raise newException(EndpointTrustError,
-            "runquota endpoint directory " & directory &
-              ": does not exist. It is created by the RunQuota install " &
-              "step, never by the daemon; provision it with: " &
-              provisionEndpointDirCommand(directory, policy))
+            missingEndpointDirRefusal(directory, policy))
         let creationDirectory =
           if policy.scope == rendezvousPrivate:
             resolveDirectoryPath(socketDirectorySpelling(endpoint.path))
@@ -1775,6 +1835,35 @@ when defined(windows):
     ## that failed as `additionalInfo`) and sets `errorCode` correctly.
     raiseOSError(osLastError(), prefix)
 
+  var cachedPipeSecurity: PipeSecurity
+  var pipeSecurityBuilt = false
+
+  proc pipeSecurity(): ptr PipeSecurity =
+    ## Built ONCE per daemon process and reused for every instance this
+    ## accept loop creates -- group-SID lookup is a real syscall, and the
+    ## descriptor is immutable once built, so there is nothing instance-
+    ## specific to recompute. See `segment_mode.initPipeSecurity`'s doc
+    ## comment for what this descriptor expresses and why a pipe needs an
+    ## explicit owner that a plain mode-projecting `SegmentSecurity` does
+    ## not.
+    ##
+    ## OPERATOR DECISION, 2026-12-01 (recorded in `reprobuild-pm`
+    ## `issues/2026-11-12-the-windows-host-wide-pipe-is-neither-shared-nor-protected-against-squatting.md`):
+    ## "a runquota group, matching Linux and macOS... owner = the daemon
+    ## account (LocalSystem or the configured service account); DACL =
+    ## the daemon account and SYSTEM full control, the runquota group
+    ## read/write, nobody else; the same for class pipes." The group name
+    ## is `RUNQUOTA_ENDPOINT_GROUP` (default `runquota`), the SAME
+    ## variable `rendezvousPolicy`'s POSIX branch already reads, so the
+    ## two platforms agree on the one knob that names it.
+    if not pipeSecurityBuilt:
+      let ownerSid = processTokenUserSid()
+      let groupName = getEnv("RUNQUOTA_ENDPOINT_GROUP", defaultRendezvousGroup)
+      let groupSid = lookupLocalAccountSid(groupName)
+      initPipeSecurity(cachedPipeSecurity, ownerSid, groupSid)
+      pipeSecurityBuilt = true
+    addr cachedPipeSecurity
+
   proc createServerPipe(name: string; first: bool): WinHandle =
     # Windows: per CreateNamedPipeW, FILE_FLAG_FIRST_PIPE_INSTANCE (0x80000) is
     # required on the first instance to detect path collisions. Subsequent
@@ -1784,6 +1873,20 @@ when defined(windows):
       openMode = openMode or 0x00080000'i32  # FILE_FLAG_FIRST_PIPE_INSTANCE
     let mode = PIPE_TYPE_BYTE_W or PIPE_READMODE_BYTE_W or PIPE_WAIT_W or
       PIPE_REJECT_REMOTE_CLIENTS_W
+    let security = pipeSecurity()
+    # A SECURITY DESCRIPTOR BUILT HERE, NOT APPLIED AFTERWARDS: the same
+    # "created with its mode, not given it afterwards" rule
+    # `segment_mode`'s own header explains for files, and the only way to
+    # set an OWNER at all without hitting the `WRITE_OWNER`-access wall a
+    # post-creation `SetSecurityInfo` runs into (confirmed empirically
+    # while investigating this; see the issue's *Update 2026-11-30*).
+    # `security.ok` false (the group did not resolve and `buildAcl`-style
+    # construction failed for some other reason, or this process's own
+    # `TokenUser` could not be read) falls through to `nil`: the pipe
+    # still gets Windows's own default DACL rather than refusing to
+    # serve at all -- the same "host without the group degrades, it does
+    # not refuse" rule `rendezvousPolicy` already applies on POSIX.
+    let attrs = if security.ok: addr security.attributes else: nil
     result = createNamedPipeW(
       newWideCString(name),
       openMode,
@@ -1792,7 +1895,7 @@ when defined(windows):
       DefaultPipeBufferSize,
       DefaultPipeBufferSize,
       0'i32,
-      nil
+      attrs
     )
     if result == INVALID_HANDLE_VALUE:
       raiseLastWinError("CreateNamedPipeW failed for " & name)
@@ -1820,6 +1923,56 @@ when defined(windows):
     if err == ERROR_PIPE_CONNECTED or err == ERROR_NO_DATA:
       return true
     false
+
+when defined(windows):
+  const
+    TrustedDaemonSidEnvVar* = "RUNQUOTA_TRUSTED_DAEMON_SID"
+      ## Names an additional account (its string SID) a client accepts as
+      ## the pipe's owner, beside `LocalSystem` and this process's own
+      ## account -- for a service account other than `LocalSystem`. Unset:
+      ## only the two built-in anchors are accepted.
+
+  proc trustedDaemonOwnerSids(): seq[string] =
+    ## FIXED anchors, resolved from THIS process's own token and from
+    ## configuration -- never from anything read off any pipe at connect
+    ## time. A client that instead trusted whatever account the SHARED
+    ## endpoint happened to be owned by would let a squatter of THAT pipe
+    ## define what every class pipe trusts too, which is exactly the hole
+    ## this check exists to close (ct-review, condition 1).
+    result = @[LocalSystemSid]
+    let own = windowsSecurity.processUserSid()
+    if own.len > 0:
+      result.add(own)
+    let configured = getEnv(TrustedDaemonSidEnvVar).strip()
+    if configured.len > 0:
+      result.add(configured.toUpperAscii)
+
+  proc requireTrustedPipeOwner(handle: WinHandle; path: string) =
+    ## Refuses a pipe this process did not create, and whose owner is
+    ## none of `trustedDaemonOwnerSids()` -- read from the CONNECTED
+    ## HANDLE with `GetSecurityInfo`, never from
+    ## `GetNamedPipeServerProcessId` (a spoofable connection attribute,
+    ## `kernelObjectOwnerSid`'s own doc comment has the citation). Raises
+    ## `EndpointTrustError` (an `OSError` whose `errorCode` stays 0, so a
+    ## caller that maps `ERROR_FILE_NOT_FOUND`/`ERROR_PATH_NOT_FOUND` to a
+    ## "no daemon there" fallback -- `runquota_client.connectForClass`'s
+    ## class-pipe path -- never mistakes a mismatch for an absent pipe and
+    ## never falls back past it (ct-review, condition 2): an owner
+    ## mismatch is refused outright, the same as a host that denies the
+    ## class, not retried anywhere else and never run unleased.
+    let (ownerSid, errorCode) = windowsSecurity.kernelObjectOwnerSid(handle)
+    if errorCode != 0:
+      discard closeHandle(handle)
+      raise newException(EndpointTrustError,
+        "runquota pipe " & path & ": could not read its owner (Windows " &
+        "error " & $errorCode & "); a peer whose identity cannot be " &
+        "obtained is refused like a mismatched one")
+    if ownerSid.toUpperAscii notin trustedDaemonOwnerSids():
+      discard closeHandle(handle)
+      raise newException(EndpointTrustError,
+        "runquota pipe " & path & " is owned by " & ownerSid &
+        ", not by LocalSystem (" & LocalSystemSid & ") or this account's " &
+        "own SID; refusing it rather than trusting whoever created it")
 
 proc connectEndpoint*(endpoint: Endpoint;
                       policy: RendezvousPolicy): LocalConnection =
@@ -1863,6 +2016,13 @@ proc connectEndpoint*(endpoint: Endpoint;
       # was serving, and `runquota acquire` then ran its command standalone,
       # with no lease and no word said: reproduced on Windows CI, where the
       # killed-owner e2e saw the CLI's child running and no session.
+      #
+      # SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION: without it a named
+      # pipe server gets SECURITY_IMPERSONATION by default and can act as
+      # this client; with it, a server this client goes on to refuse (the
+      # owner check below) can only ever learn who connected, never
+      # impersonate it (ct-review, ahead of ``reprobuild-pm``
+      # `issues/2026-11-12-the-windows-host-wide-pipe-is-neither-shared-nor-protected-against-squatting.md`).
       let wide = newWideCString(endpoint.path)
       var handle: WinHandle = INVALID_HANDLE_VALUE
       let deadline = getMonoTime() +
@@ -1874,7 +2034,7 @@ proc connectEndpoint*(endpoint: Endpoint;
           0'i32,
           nil,
           OPEN_EXISTING_W,
-          0'i32,
+          SECURITY_SQOS_PRESENT_W or SECURITY_IDENTIFICATION_W,
           0
         )
         if handle != INVALID_HANDLE_VALUE:
@@ -1890,6 +2050,7 @@ proc connectEndpoint*(endpoint: Endpoint;
         # Returns as soon as an instance is free (or at once if the pipe
         # has gone, which the next CreateFileW then reports).
         discard waitNamedPipeW(wide, int32(min(remaining, 250'i64)))
+      requireTrustedPipeOwner(handle, endpoint.path)
       LocalConnection(kind: endpointNamedPipe, pipeHandle: int(handle), endpoint: endpoint)
     else:
       raise newException(OSError, "named-pipe endpoints are only supported on Windows")

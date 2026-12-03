@@ -23,7 +23,8 @@ nim-cfg:
 
 # The content-graph suite first -- it needs no framework and no build, so a
 # dangling link is reported in seconds rather than after an SSG run -- then the
-# framework-dependent one.
+# framework-dependent ones. The retired-async-API gate goes before the build for
+# the same reason: it reads source files and needs no SSG run.
 #
 # `t_docs_book_content` lives in the REPOSITORY's test tree, not here, because
 # it is `std`-only and therefore runs in every RunQuota workspace, including the
@@ -32,6 +33,7 @@ nim-cfg:
 # directories.
 test:
     nim c -r --hints:off -o:build/t_docs_book_content ../../tests/unit/t_docs_book_content.nim
+    nim c -r --hints:off -o:build/test_no_legacy_apis tests/test_no_legacy_apis.nim
     just build
     nim c -r --hints:off -o:build/test_dev tests/test_dev.nim
 

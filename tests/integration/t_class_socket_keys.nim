@@ -162,9 +162,9 @@ suite "class_socket_keys":
 when defined(posix):
   import std/osproc
 
-  import runquota_protocol
   import daemon_binary
   import private_daemon_fixture
+  import runquota_protocol
 
   suite "class_socket_keys_daemon":
     test "class_socket_keys_read_and_refused: start and reload":
@@ -202,7 +202,10 @@ when defined(posix):
         stopOwned(daemon)
         removeDir(root)
       let classSocket = root / "class-ci.sock"
-      # A class socket where this build's daemon serves them, none elsewhere.
+      # A daemon serves one socket per class only where `ClassSocketsServed`
+      # (Linux today). Elsewhere it accepts the class block on its one socket
+      # and creates no class socket, so the check below is that it does
+      # exactly what this build promises, not that it serves one.
       check isSocket(classSocket) == ClassSocketsServed
       check pathExists(classSocket) == ClassSocketsServed
       for (body, needle) in [

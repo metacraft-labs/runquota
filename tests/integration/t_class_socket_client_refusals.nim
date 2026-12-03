@@ -5,9 +5,9 @@
 ## serves class sockets only where `runquota_protocol.ClassSocketsServed` is
 ## true (Linux; the macOS leg is not enabled). Where it serves none, the
 ## "answers for another class" case links the class's path to the shared
-## socket, whose daemon answers for no class, and a declared class is
-## refused rather than served -- with no class socket there is nothing that
-## may serve it, and a refusal is what a named class must get.
+## socket, whose daemon answers for no class there, and the declared class
+## is served over the shared socket, which the client falls back to when a
+## class has no socket.
 ##
 ## A launcher that cannot reach a daemon usually warns and runs its command
 ## without a lease. Work that names a class asked for a reservation, and
@@ -132,17 +132,21 @@ when defined(posix):
       refused(runWithClass(env, "ci"), "ci", root / "class-ci.sock")
       check answeredFor in runWithClass(env, "ci").output
       discard posix.unlink((root / "class-ci.sock").cstring)
+      # And the declared class is served, the command run under a lease:
+      # on its class socket where the daemon serves them, on the shared
+      # socket where it serves none (the client falls back there when the
+      # class has no socket, and such a daemon accepts the class block).
       let served = runWithClass(env, "gpu")
       checkpoint served.output
-      if ClassSocketsServed:
-        # And the declared class is served, the command run under a lease.
-        check served.code == 0
-      else:
-        # No class socket, so nothing may serve the class: refused, naming
-        # the class and its socket, and not run unleased.
-        refused(served, "gpu", root / "class-gpu.sock")
+      check served.code == 0
       # A stopped daemon (both sockets unlinked): refused, not standalone.
       stopOwned(daemon)
       stopped = true
       check not isSocket(root / "class-gpu.sock")
       refused(runWithClass(env, "gpu"), "gpu", root / "class-gpu.sock")
+
+when not defined(posix):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_class_socket_client_refusals", "POSIX",
+    "class sockets are Unix-domain sockets")
