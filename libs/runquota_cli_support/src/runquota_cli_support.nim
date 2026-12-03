@@ -9,6 +9,7 @@ import runquota_process
 # `connectDefault` ambiguous against `runquota_client`'s, which is the
 # transport-level one no CLI path should reach for.
 from runquota_ipc import defaultEndpoint, defaultStatsTablePath
+import runquota_ipc/daemon_pin
 import runquota_protocol
 import runquota_stats_table
 import runquota_cli_support/stats
@@ -48,6 +49,10 @@ proc renderUsage*(programName: string): string =
     "    the daemon exits once no client is connected to it; it cuts off no\n" &
     "    build in flight. --wait waits for the exit (exit 3 on timeout)\n" &
     "  " & programName & " daemon status\n" &
+    "  " & programName & " daemon pin [RUNQUOTAD | --clear]\n" &
+    "    pins the runquotad every session of this user starts (POSIX): repro\n" &
+    "    reads it after RUNQUOTAD_BIN and before PATH. With no argument,\n" &
+    "    prints the pin; --clear removes it\n" &
     "  " & programName & " session set GROUP [--priority urgent|high|normal|low]\n" &
     "      [--cache-deadline YYYY-MM-DDTHH:MM:SSZ|none | --cache-ttl SECONDS]\n" &
     "    change a session group's priority or prompt-cache deadline; only the\n" &
@@ -576,6 +581,42 @@ when defined(windows):
     discard closeHandle(info.hThread)
     discard closeHandle(info.hProcess)
 
+proc runDaemonPin*(args: seq[string]): int =
+  ## `runquota daemon pin [RUNQUOTAD | --clear]`: the per-user image pin
+  ## (`runquota_ipc/daemon_pin`; reprobuild-pm
+  ## `spec/RunQuota-Host-Configuration.md`, "one user, two images, no war",
+  ## rule 3). With no argument, prints the pinned path (exit 0), says there is
+  ## none (exit 0), or reports a pin that no longer applies (exit 1). With a
+  ## path, pins it (exit 1 when it is refused). `--clear` removes the pin.
+  when defined(posix):
+    try:
+      if args.len == 0:
+        let pinned = readDaemonPin()
+        if pinned.isSome:
+          echo pinned.get
+        else:
+          echo "no runquotad is pinned (" & daemonPinPath() & " is absent)"
+        return 0
+      if args.len == 1 and args[0] == "--clear":
+        if clearDaemonPin():
+          echo "removed the runquotad pin " & daemonPinPath()
+        else:
+          echo "no runquotad was pinned"
+        return 0
+      if args.len == 1 and not args[0].startsWith("-"):
+        let written = writeDaemonPin(args[0])
+        echo "pinned " & written & " in " & daemonPinPath()
+        return 0
+      echo "daemon pin: expected a runquotad path, --clear, or nothing"
+      return 2
+    except DaemonPinError as error:
+      echo error.msg
+      return 1
+  else:
+    discard args
+    echo "daemon pin: the per-user daemon pin exists on POSIX only"
+    return 2
+
 const daemonStopNotReachedExitCode* = 3
   ## `daemon stop --wait`: the daemon accepted the stop but still answered
   ## when the timeout ran out, because clients were still connected to it.
@@ -646,9 +687,10 @@ proc runDaemonStop*(args: seq[string]): int =
     echo "runquotad (pid " & $answer.daemonProcessId & ") was not stopped: " &
       answer.detail
     return 1
-  of retirementCurrent:
-    # Not reachable for an unconditional request; reported rather than
-    # assumed away, so a daemon that answered it is visible.
+  of retirementCurrent, retirementDeclined:
+    # Not reachable for an unconditional request (both answer a request that
+    # names a digest); reported rather than assumed away, so a daemon that
+    # answered one is visible.
     echo "runquotad (pid " & $answer.daemonProcessId & ") did not stop: " &
       answer.detail
     return 1
@@ -1513,6 +1555,8 @@ proc runThinApp*(programName: string): int =
           return runDaemonStart(args[2 .. ^1])
         if args.len >= 2 and args[1] == "stop":
           return runDaemonStop(args[2 .. ^1])
+        if args.len >= 2 and args[1] == "pin":
+          return runDaemonPin(args[2 .. ^1])
         if args.len == 2 and args[1] == "status":
           return printStatus(false)
       of "stats-table":

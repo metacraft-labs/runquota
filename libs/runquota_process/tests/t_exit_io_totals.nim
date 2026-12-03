@@ -207,7 +207,11 @@ when defined(windows):
     for _ in 0 ..< parseInt(paramStr(3)):
       f.write(chunk)
     f.flushFile()
-    discard flushFileBuffers(Handle(get_osfhandle(getFileHandle(f))))
+    # The OS HANDLE, from the standard library: `getFileHandle` is the C
+    # runtime's descriptor, and since Nim 2.2.8 it is typed `FileHandle`
+    # (`int` on Windows), which no longer matches `winlean.get_osfhandle`'s
+    # `cint`. `getOsFileHandle` returns the HANDLE itself on every 2.2.x.
+    discard flushFileBuffers(Handle(getOsFileHandle(f)))
     f.close()
     if paramStr(1) == WriteSlowArgument:
       sleep(1600)

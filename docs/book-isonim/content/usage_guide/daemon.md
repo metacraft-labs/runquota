@@ -900,6 +900,38 @@ One daemon per *user* is still not one per *host*: two users of an
 unprovisioned host each get their own. Installing the service is what gives a
 host a single authority.
 
+#### Two builds of `runquotad` for one user
+
+`repro` compares the running per-user daemon's image (a content digest of its
+executable) with the `runquotad` it would start itself. When they differ, it
+asks the running daemon to make way:
+
+- **An idle daemon makes way.** It exits, and `repro` starts its own. An
+  upgrade reaches the per-user daemon the first time it is idle.
+- **A busy daemon is joined.** A daemon with another client connected answers
+  that it is busy (`declined`). `repro` uses it for this build and prints a
+  note. Nothing marks it for exit, so it keeps serving until it is idle.
+- **A daemon that refuses the client is left alone.** If the running daemon
+  refuses `repro`'s handshake (for example, it speaks another protocol
+  version), `repro` starts its own daemon beside it on
+  `runquotad-<first 12 hex digits of its digest>.sock` in the same directory,
+  logging to the matching `.log` file, and says so. Until one of them idles
+  out, the two daemons each admit work against the whole budget.
+
+Sessions of one user that use different `runquotad` builds (two development
+shells, for example) would otherwise keep replacing each other's daemon. Pin
+one build for every session of the user:
+
+```text
+runquota daemon pin /path/to/runquotad   # every session of this user starts it
+runquota daemon pin                      # prints the pinned path
+runquota daemon pin --clear              # removes the pin
+```
+
+The pin is `runquotad.pin` in the per-user directory, owner-only. `repro`
+reads it after `RUNQUOTAD_BIN` and before `PATH`. A pin whose file has gone is
+an error that names the pin and both remedies, never a silent fallback.
+
 ### Socket activation (systemd)
 
 A `runquotad` started by a systemd `.socket` unit serves the listening socket

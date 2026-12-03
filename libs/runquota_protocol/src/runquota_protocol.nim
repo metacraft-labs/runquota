@@ -20,7 +20,10 @@ const ClassSocketsServed* = defined(linux)
   ## each platform has to be shown to do before its daemon relies on it.
   ## Until then a daemon elsewhere announces `ClassesMinor` and keeps that
   ## minor's behaviour (the class block accepted on its one socket).
-const RqspProtocolMinor* = (when ClassSocketsServed: 15'u16 else: 15'u16)
+const RqspProtocolMinor* = (when ClassSocketsServed: 16'u16 else: 16'u16)
+  ## MINOR 16 (`DeclinedRetirementMinor`) ON BOTH ARMS: a busy daemon
+  ## declines a handover on every platform.
+  ##
   ## MINOR 15 (`IoMinor`) ON BOTH ARMS, for the reason minor 14 was: the
   ## I/O figures are every platform's.
   ##
@@ -210,6 +213,18 @@ const IoMinor* = 15'u16
   ## client sends the section only to a daemon at this minor or above, and
   ## drops it otherwise. The I/O TOTALS are not behind it: they travel in
   ## the sizing block's I/O section (`SizingMinor`).
+const DeclinedRetirementMinor* = 16'u16
+  ## The first daemon minor that DECLINES A HANDOVER TO A BUSY DAEMON: a
+  ## `RetireDaemon` naming an image digest other than its own, while another
+  ## client connection is open, is answered `retirementDeclined` and the
+  ## daemon is not marked retiring (reprobuild-pm
+  ## `spec/RunQuota-Protocol-And-Client-Libraries.md`, "Daemon Retirement").
+  ## Both directions are gated. The daemon sends `retirementDeclined` only on
+  ## a connection whose client announced this minor (`ClientMinorToken`),
+  ## because an older client refuses a decision value it does not know; it
+  ## answers that client `retirementRefused` instead, which such clients
+  ## already join. A daemon below this minor answers `retiring` where this
+  ## one declines.
 const ClientMinorToken* = "rqsp-minor="
   ## The `Hello.desiredCapabilities` token by which a client announces the
   ## protocol minor it decodes (`rqsp-minor=14`): what lets a daemon add
@@ -2571,6 +2586,7 @@ proc retirementWord*(decision: RetirementDecision): string =
   of retirementCurrent: "current"
   of retirementRefused: "refused"
   of retirementManaged: "managed"
+  of retirementDeclined: "declined"
 
 proc encodeLeaseGrowRequest*(msg: LeaseGrowRequestMessage): string =
   var w = writer()

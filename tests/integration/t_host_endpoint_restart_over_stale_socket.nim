@@ -128,6 +128,21 @@ when defined(posix):
       check isSocket(socket)
       let stale = inodeOf(socket)
       checkpoint "first daemon output:\n" & first.output
+      # THE STALE INODE IS PINNED, so its number cannot be handed to the next
+      # daemon's socket. Unlinking the stale socket frees its inode, and a
+      # file system may give the very next file it creates the same number:
+      # on GitHub's hosted ubuntu-24.04 (ext4 on dm-0) the next daemon
+      # unlinked the stale socket, bound a new one, printed its listening
+      # line -- and the new socket had the stale one's inode number, so
+      # "a socket inode other than the stale one" never held. A second link
+      # to the stale socket, outside the endpoint directory, keeps that
+      # inode allocated for the rest of the case; the daemon still sees, and
+      # unlinks, the stale socket at the endpoint path. The witness itself
+      # must stay the stale inode, or the pin proves nothing.
+      let staleWitness = root / "stale-socket-witness"
+      prerequisite posix.link(socket.cstring, staleWitness.cstring) == 0,
+        "cannot link " & staleWitness & " to the stale socket"
+      check inodeOf(staleWitness) == stale
 
       let next = launch(root, socket, env)
       defer: stopOwned(next)
@@ -137,6 +152,7 @@ when defined(posix):
       check next.running
       check isSocket(socket)
       check inodeOf(socket) != stale
+      check inodeOf(staleWitness) == stale
       if served:
         next.terminate()
         check next.exitWithin(ExitBudgetMillis) == 0

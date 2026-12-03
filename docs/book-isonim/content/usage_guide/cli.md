@@ -16,6 +16,8 @@ usage:
   runquota observations --json
   runquota explain SESSION_ID
   runquota daemon start|status
+  runquota daemon stop [--wait] [--timeout SECONDS]
+  runquota daemon pin [RUNQUOTAD | --clear]
   runquota session set GROUP [--priority LEVEL] [--cache-deadline TIME|none | --cache-ttl SECONDS]
   runquota config path
   runquota config show [--file PATH]

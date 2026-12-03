@@ -6948,10 +6948,13 @@ proc resetRetirementState() =
     release(retirementLock)
 
 proc retirementAnswer*(daemon: RunQuotaDaemon; peer: PeerIdentity;
-                       request: RetireDaemonMessage): DaemonRetirementMessage =
+                       request: RetireDaemonMessage;
+                       clientMinor = 0'u16): DaemonRetirementMessage =
   ## Decide a `RetireDaemon` request, and record a granted one. Exported for
   ## the unit tests of the decision table; the daemon reaches it only from
-  ## `handleRequest`.
+  ## `handleRequest`. `clientMinor` is the minor the requester announced in
+  ## its `Hello` (`ConnectionContext.clientMinor`): it decides whether a
+  ## declined handover may be answered `retirementDeclined`.
   result = DaemonRetirementMessage(
     daemonProcessId: uint64(getCurrentProcessId()),
     daemonImageDigest: daemon.imageDigest)
@@ -6981,16 +6984,49 @@ proc retirementAnswer*(daemon: RunQuotaDaemon; peer: PeerIdentity;
   # the build the client would start, and being wrong costs one restart while
   # the endpoint is idle; staying costs serving a client from a build it does
   # not ship for as long as the session lasts.
-  result.decision = retirementRetiring
+  #
+  # BUT A BUSY DAEMON IS JOINED, NOT RETIRED, WHEN THE REQUEST IS A HANDOVER.
+  # Two current `repro` builds of one user can carry different images, and
+  # each asked the other's daemon to make way: a daemon marked retiring
+  # exits when its last client leaves, whoever that was, so the user's
+  # daemon changed image at almost every alternation (reprobuild-pm
+  # `issues/2026-12-03-two-current-runquota-images-retire-each-others-per-user-daemon.md`;
+  # `spec/RunQuota-Host-Configuration.md`, "one user, two images, no war").
+  # A request that names a digest is a handover; with another connection
+  # open it is declined and nothing is marked, and the image changes once
+  # the daemon is idle. A request naming no digest is an operator's stop and
+  # keeps the drain. The count and the mark are read and written in one step
+  # under `retirementLock`, the lock admission takes, so no connection can
+  # arrive between "busy" being decided and the answer.
+  let handover = request.expectedImageDigest.len > 0
+  var declined = false
   acquire(retirementLock)
   try:
-    retirementRequested = true
     # The requester's own connection is one of the open ones whenever the
     # request arrived over the endpoint; it is not "another" client.
     result.otherConnections =
       uint32(max(0, openClientConnections - 1))
+    if handover and result.otherConnections > 0:
+      declined = true
+    else:
+      retirementRequested = true
   finally:
     release(retirementLock)
+  if declined:
+    # A client below `DeclinedRetirementMinor` refuses a decision value it
+    # does not know; `refused` is the decision it already adopts and holds
+    # on, so it joins the busy daemon too.
+    if clientMinor >= DeclinedRetirementMinor:
+      result.decision = retirementDeclined
+      result.detail = "busy: " & $result.otherConnections &
+        " other client connection(s) open; it serves this one too and " &
+        "makes way only once idle"
+    else:
+      result.decision = retirementRefused
+      result.detail = "busy, not retiring: " & $result.otherConnections &
+        " other client connection(s) open"
+    return
+  result.decision = retirementRetiring
   result.detail =
     if result.otherConnections == 0:
       "exits when this connection closes"
@@ -8019,7 +8055,7 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     # runs the very image the request names.
     if daemon.imageDigest.len == 0:
       daemon.imageDigest = awaitImageDigest()
-    let answer = daemon.retirementAnswer(context.peer, msg)
+    let answer = daemon.retirementAnswer(context.peer, msg, context.clientMinor)
     try:
       echo "runquotad: RetireDaemon from pid " & $context.peer.processId &
         (if msg.reason.len > 0: " (" & msg.reason & ")" else: "") & ": " &
