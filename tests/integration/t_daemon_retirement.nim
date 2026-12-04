@@ -155,8 +155,12 @@ proc retireOnceIdle(endpoint: Endpoint; imageDigest, reason: string;
   ## handover is how it says that it has not: it marks nothing and reports
   ## the count. So a decline is answered by asking again on a fresh
   ## connection, until the daemon answers `retiring` or the budget runs out.
-  ## Any other answer fails at once. A daemon that never retires once idle
-  ## still fails the case: the budget runs out.
+  ## Any other answer is returned at once. A daemon that never retires once
+  ## idle still fails the case: when the budget runs out, the last declined
+  ## answer is returned, with `asker` connected, and the caller's checks on
+  ## it fail. Returning rather than raising keeps the case going to its
+  ## `reap()`, which kills the daemon, so a failing case leaves no
+  ## `runquotad` behind.
   ##
   ## THE GAP BACKS OFF, from 25 ms doubling up to 500 ms. The daemon logs
   ## a line for every `RetireDaemon`, into a pipe this suite reads only after
@@ -173,10 +177,12 @@ proc retireOnceIdle(endpoint: Endpoint; imageDigest, reason: string;
       reason = reason)
     if result.decision != retirementDeclined:
       return
+    if getMonoTime() >= deadline:
+      checkpoint "runquotad never became idle enough to retire: " &
+        result.detail
+      return
     checkpoint "retire declined, asking again: " & result.detail
     asker.close()
-    doAssert getMonoTime() < deadline,
-      "runquotad never became idle enough to retire: " & result.detail
     sleep(gapMillis)
     gapMillis = min(gapMillis * 2, 500)
 
