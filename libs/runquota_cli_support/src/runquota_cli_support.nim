@@ -1,4 +1,4 @@
-import std/[json, options, os, osproc, strutils, times]
+import std/[json, monotimes, options, os, osproc, strutils, times]
 
 import runquota_client
 import runquota_client/pressure_text
@@ -13,6 +13,7 @@ import runquota_ipc/daemon_pin
 import runquota_protocol
 import runquota_stats_table
 import runquota_cli_support/stats
+import runquota_cli_support/stop_wait
 import runquota_cli_support/config
 import runquota_cli_support/nix_hook
 import runquota_cli_support/run_command
@@ -702,16 +703,19 @@ proc runDaemonStop*(args: seq[string]): int =
         " other client connection(s) close; it admits no new one after that"
   if not wait:
     return 0
-  let deadline = epochTime() + float(timeoutSeconds)
-  while true:
-    if not daemonReachable(endpoint):
-      echo "runquotad (pid " & $answer.daemonProcessId & ") has stopped"
-      return 0
-    if epochTime() >= deadline:
-      echo "runquotad (pid " & $answer.daemonProcessId & ") still answers " &
-        "after " & $timeoutSeconds & "s: clients are still connected to it"
-      return daemonStopNotReachedExitCode
-    sleep(100)
+  # The probes back off so that they cannot keep the daemon busy themselves:
+  # see `runquota_cli_support/stop_wait`.
+  let stopped = waitUntilUnreachable(
+    stillAnswers = proc(): bool = daemonReachable(endpoint),
+    timeoutMillis = int64(timeoutSeconds) * 1000,
+    nowMillis = proc(): int64 = getMonoTime().ticks div 1_000_000,
+    pause = proc(millis: int64) = sleep(int(millis)))
+  if stopped:
+    echo "runquotad (pid " & $answer.daemonProcessId & ") has stopped"
+    return 0
+  echo "runquotad (pid " & $answer.daemonProcessId & ") still answers " &
+    "after " & $timeoutSeconds & "s: clients are still connected to it"
+  return daemonStopNotReachedExitCode
 
 proc runDaemonStart(daemonArgs: seq[string]): int =
   ## Start a detached `runquotad`, unless one already answers.
