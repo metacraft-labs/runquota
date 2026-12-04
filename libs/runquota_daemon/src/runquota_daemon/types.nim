@@ -793,6 +793,18 @@ type
     observationBootId*: string
     observationRunIds*: Table[uint64, string]
       ## Session id to the ``runs`` row it opened.
+    observationRunLosses*: Table[uint64, int64]
+      ## Session id to the observations of its run this daemon lost where
+      ## it can see them: refused by the writer queue, or refused as a
+      ## frame. Written into the run's end record when the session ends,
+      ## with the rows a rolled-back batch took, which the writer counts.
+      ## Only sessions that lost something have an entry.
+    observationLostLeases*: HashSet[uint64]
+      ## Leases already charged to their run as a lost execution, so that
+      ## one execution is charged once: a ``LeaseFinished`` refused as
+      ## contradictory leaves its lease running, and the release or reclaim
+      ## that follows must not charge it again. An entry goes with its
+      ## lease (``removeLeaseFromTable``).
     observationExecutionIds*: Table[uint64, tuple[executionId: string,
         sessionId: uint64]]
       ## Lease id to the ``executions`` row it produced, and to the session

@@ -85,6 +85,17 @@ threads, and both exist so that nothing on the lease path waits for IO:
   session, one immutable `executions` row per finished lease — and a drain
   thread batches them to SQLite. A full queue drops the row and counts it;
   losing an observation always beats perturbing the work being observed.
+  Each loss is also charged to its run: the queue refusing a row, a batch
+  rolled back, a `LeaseFinished` refused as contradictory, and a lease
+  released or reclaimed while its execution was still running. One
+  execution is charged once, however many of those happen to it. A `runs` row is written when its
+  session registers and never changes, so when the session ends the daemon
+  writes the run's **end record** (`run_ends`, schema version 10): the
+  count, and `degraded` when it is not 0. A run's verdict is the two rows
+  read together (the drops summed, the worse completeness), and the export's
+  `run_capture_completeness` / `run_dropped_observations` and sizing replay
+  read it that way. `runquota observations --json` reports
+  `run_ends_written` and `run_ends_lost`.
 - The **ambient sampler** takes `ambient_samples`, on a fixed cadence rather
   than on an event. `--ambient-sample-interval-millis N` sets the cadence and
   `0` turns it off. **It writes only while at least one lease is live.** Fixed

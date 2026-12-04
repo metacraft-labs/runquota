@@ -50,6 +50,21 @@
 ## finish, so an execution's owner is always in the same batch or an
 ## earlier one.
 ##
+## EVERY ROW KNOWS ITS RUN, AND A RUN'S LOSSES REACH THE RUN. A ``runs`` row
+## is written when its run begins and is immutable after write, so a loss
+## the writer suffers later -- a batch SQLite rolled back -- could reach
+## only the daemon-wide counters, and the run read ``complete`` with 0 drops
+## whatever it had lost. Each queued run, execution and extension row
+## therefore carries the run it belongs to (a TAG, in a parallel list), a
+## failed batch adds its rows to a per-run TALLY, and when the daemon says
+## the run has ended (``enqueueRunEnd``) the run's END RECORD is written with
+## the daemon's own count for the run plus the tally. The end is taken under
+## the same lock as the rows, so every row of the run queued before it is in
+## the same pass or an earlier one, and has settled when the end is
+## composed: the count cannot miss a batch that fails after the run ended.
+## Rows refused at the door are the caller's to count -- the enqueue returns
+## false -- and are not tallied here, so nothing is counted twice.
+##
 ## A FLUSH MEANS "EVERY ROW QUEUED BEFORE THIS CALL IS COMMITTED", and
 ## for a while it meant "the queue was empty when I looked". The two differ
 ## for exactly as long as a drain pass takes, because ``drainOnce`` swaps
@@ -58,7 +73,7 @@
 ## second drainer arriving found nothing and returned. ``writerQueued`` and
 ## ``writerSettled`` close it -- see ``flushObservationWriter``.
 
-import std/[locks, os]
+import std/[locks, os, strutils]
 
 import ./store, ./types
 import runquota_core/process_owned
@@ -83,6 +98,26 @@ var
   writerRuns: OwnedStrings
   writerExecutions: OwnedStrings
   writerExtensionInserts: OwnedStrings
+  writerRunTags: OwnedStrings
+  writerExecutionTags: OwnedStrings
+  writerExtensionTags: OwnedStrings
+    ## THE RUN EACH QUEUED ROW BELONGS TO, index for index with the queue
+    ## beside it. Empty for a row that belongs to no run the daemon will
+    ## end. Read only when a batch fails, to charge its rows to their runs.
+  writerRunEnds: OwnedStrings
+    ## End records waiting to be written, one per run, each an encoded
+    ## ``RunEndEntry``. Not bounded by ``writerCapacity``: there is one per
+    ## session, and refusing one would leave a run that lost observations
+    ## reading ``complete`` -- the very thing it exists to prevent.
+  writerRunLosses: OwnedStrings
+    ## THE TALLY: rows of a run that are gone with a rolled-back batch, for
+    ## runs whose end has not been written yet, as ``<run id>\t<count>``.
+    ## Taken into the run's end record and removed when it is written. Only
+    ## runs that lost something have an entry.
+  writerRunEndsWritten = 0'i64
+  writerRunEndsLost = 0'i64
+    ## End records committed, and given up on (the store refused them
+    ## ``MaxRunEndAttempts`` times, or the writer was stopping).
   writerDropped = 0'i64
   writerOwnersWritten = 0'i64
   writerOwnersLost = 0'i64
@@ -163,7 +198,85 @@ initLock(writerLock)
 initLock(drainLock)
 initCond(writerSettledCond)
 
+const MaxRunEndAttempts = 5
+  ## How many passes may try one end record before it is given up and
+  ## counted lost. A failure here is the store refusing a write (a lock held
+  ## past the busy timeout, a full disk), which a later pass may not meet;
+  ## five passes span at least five busy timeouts.
+
+type RunEndEntry = object
+  hostId: string
+  runId: string
+  endedAtUnixMillis: int64
+  droppedObservations: int64
+  attempts: int
+
+proc encodeRunEnd(entry: RunEndEntry): string =
+  ## Ids are opaque ``run-``/host tokens with no tab in them; the daemon
+  ## makes both.
+  entry.hostId & "\t" & entry.runId & "\t" & $entry.endedAtUnixMillis &
+    "\t" & $entry.droppedObservations & "\t" & $entry.attempts
+
+proc decodeRunEnd(text: string; entry: var RunEndEntry): bool =
+  let parts = text.split('\t')
+  if parts.len != 5:
+    return false
+  try:
+    entry = RunEndEntry(hostId: parts[0], runId: parts[1],
+      endedAtUnixMillis: parseBiggestInt(parts[2]),
+      droppedObservations: parseBiggestInt(parts[3]),
+      attempts: parseInt(parts[4]))
+    true
+  except ValueError:
+    false
+
+proc addTagged(queue, tags: var OwnedStrings;
+               statement, tag: string): bool =
+  ## Queue a statement and its run tag together, or neither: the two lists
+  ## must stay index for index.
+  if not queue.add(statement):
+    return false
+  if not tags.add(tag):
+    queue.removeAt(queue.len - 1)
+    return false
+  true
+
+proc tallyCount(entry: string; prefixLen: int): int64 =
+  ## The count of one tally entry. Never raises: a caller settles rows
+  ## after it, and an entry this module wrote is always a number.
+  try: parseBiggestInt(entry[prefixLen .. ^1]) except ValueError: 0
+
+proc tallyLostLocked(tags: openArray[string]) =
+  ## Charge the rows of a failed batch to their runs. Called with
+  ## ``writerLock`` held. An allocator refusal loses the attribution of that
+  ## row, never the daemon-wide count, which the caller has already made.
+  for tag in tags:
+    if tag.len == 0:
+      continue
+    let prefix = tag & "\t"
+    var found = false
+    for i in 0 ..< writerRunLosses.len:
+      if writerRunLosses.startsWithAt(i, prefix):
+        let count = tallyCount(writerRunLosses.at(i), prefix.len)
+        discard writerRunLosses.setAt(i, prefix & $(count + 1))
+        found = true
+        break
+    if not found:
+      discard writerRunLosses.add(prefix & "1")
+
+proc takeTallyLocked(runId: string): int64 =
+  ## The run's rolled-back rows, and the entry removed. With ``writerLock``.
+  let prefix = runId & "\t"
+  for i in 0 ..< writerRunLosses.len:
+    if writerRunLosses.startsWithAt(i, prefix):
+      result = tallyCount(writerRunLosses.at(i), prefix.len)
+      writerRunLosses.removeAt(i)
+      return
+
 proc drainOnceSerialized() {.gcsafe.}
+proc writeBatch(path: string; statements, tags: seq[string];
+                ownerStatements: int) {.gcsafe.}
+proc writeRunEnds(path: string; ends: seq[string]) {.gcsafe.}
 
 proc drainOnce() {.gcsafe.} =
   ## ONE DRAIN AT A TIME, and the ordering rule above depends on it.
@@ -194,6 +307,8 @@ proc drainOnceSerialized() {.gcsafe.} =
     # copies them out of process-owned storage, so what this proc frees on
     # its way out is what this proc allocated; see the head of this module.
     var statements: seq[string] = @[]
+    var tags: seq[string] = @[]
+    var ends: seq[string] = @[]
     var ownerStatements = 0
     var path = ""
     acquire(writerLock)
@@ -212,9 +327,20 @@ proc drainOnceSerialized() {.gcsafe.} =
         statements.add(statement)
       for statement in writerExtensionInserts.takeAll():
         statements.add(statement)
+      # The run each of those rows belongs to, in the same order.
+      tags = writerRunTags.takeAll()
+      for tag in writerExecutionTags.takeAll():
+        tags.add(tag)
+      for tag in writerExtensionTags.takeAll():
+        tags.add(tag)
+      # TAKEN UNDER THE SAME LOCK AS THE ROWS. An end is enqueued after the
+      # last row of its run, so every one of those rows is in this pass or
+      # an earlier one -- and an earlier one has settled, because passes
+      # are serialized (``drainLock``).
+      ends = writerRunEnds.takeAll()
     finally:
       release(writerLock)
-    if statements.len == 0:
+    if statements.len == 0 and ends.len == 0:
       return
     if path.len == 0:
       # TAKEN OUT OF THE QUEUE WITH NOWHERE TO PUT THEM. Unreachable while
@@ -226,11 +352,21 @@ proc drainOnceSerialized() {.gcsafe.} =
       try:
         writerDropped += int64(statements.len - ownerStatements)
         writerOwnersLost += int64(ownerStatements)
-        writerSettled += int64(statements.len)
+        writerRunEndsLost += int64(ends.len)
+        writerSettled += int64(statements.len + ends.len)
         broadcast(writerSettledCond)
       finally:
         release(writerLock)
       return
+    if statements.len > 0:
+      writeBatch(path, statements, tags, ownerStatements)
+    if ends.len > 0:
+      writeRunEnds(path, ends)
+
+proc writeBatch(path: string; statements, tags: seq[string];
+                ownerStatements: int) {.gcsafe.} =
+  ## One pass's rows, as one transaction, and their outcome recorded.
+  {.cast(gcsafe).}:
     # THE SETTLE BELOW IS NOT IN A ``try``/``finally``, AND THAT IS A
     # COUPLING RATHER THAN AN OVERSIGHT. These rows have already left the
     # queue; if this call could raise, they would never settle and every
@@ -251,10 +387,65 @@ proc drainOnceSerialized() {.gcsafe.} =
         writerFailures += 1
         writerDropped += int64(statements.len - ownerStatements)
         writerOwnersLost += int64(ownerStatements)
+        # AND EACH LOST ROW IS CHARGED TO ITS RUN, so the run's end record
+        # carries it. The owner upserts at the front have no run.
+        tallyLostLocked(tags)
       # EVERY ROW TAKEN ABOVE NOW HAS AN OUTCOME. Counted and announced
       # under the same lock that holds the counters, so a waiter cannot see
       # the wake without the count that justifies it.
       writerSettled += int64(statements.len)
+      broadcast(writerSettledCond)
+    finally:
+      release(writerLock)
+
+proc writeRunEnds(path: string; ends: seq[string]) {.gcsafe.} =
+  ## The end records taken in this pass, after the pass's rows have
+  ## settled, as one transaction of their own: a batch of rows that failed
+  ## must not take the record of that failure down with it.
+  {.cast(gcsafe).}:
+    var entries: seq[RunEndEntry] = @[]
+    var malformed = 0
+    acquire(writerLock)
+    try:
+      for text in ends:
+        var entry: RunEndEntry
+        if not decodeRunEnd(text, entry):
+          inc malformed
+          continue
+        # FOLDED IN NOW AND REMOVED, so a retry below carries the sum and
+        # the tally cannot be added a second time.
+        entry.droppedObservations += takeTallyLocked(entry.runId)
+        entries.add(entry)
+      if malformed > 0:
+        writerRunEndsLost += int64(malformed)
+        writerSettled += int64(malformed)
+        broadcast(writerSettledCond)
+    finally:
+      release(writerLock)
+    if entries.len == 0:
+      return
+    var statements: seq[string] = @[]
+    for entry in entries:
+      statements.add(runEndInsertStatement(entry.hostId, entry.runId,
+        entry.endedAtUnixMillis, entry.droppedObservations))
+    # Never raises; see the settle note in ``writeBatch``.
+    let outcome = appendStatementsAt(path, statements)
+    acquire(writerLock)
+    try:
+      for entry in entries:
+        if outcome.ok:
+          writerRunEndsWritten += 1
+        else:
+          # TRIED AGAIN BY A LATER PASS, NOT SETTLED: a flush waiting for
+          # this record waits for the retry, which is what it asked for.
+          # A writer that is stopping has no later pass, so it gives up.
+          var retry = entry
+          retry.attempts += 1
+          if retry.attempts < MaxRunEndAttempts and not writerStop and
+              writerRunEnds.add(encodeRunEnd(retry)):
+            continue
+          writerRunEndsLost += 1
+        writerSettled += 1
       broadcast(writerSettledCond)
     finally:
       release(writerLock)
@@ -288,6 +479,13 @@ proc startObservationWriter*(path: string; capacity = 1024) =
     writerRuns.clear()
     writerExecutions.clear()
     writerExtensionInserts.clear()
+    writerRunTags.clear()
+    writerExecutionTags.clear()
+    writerExtensionTags.clear()
+    writerRunEnds.clear()
+    writerRunLosses.clear()
+    writerRunEndsWritten = 0
+    writerRunEndsLost = 0
     writerStop = false
     writerDropped = 0
     writerOwnersWritten = 0
@@ -353,7 +551,7 @@ proc enqueueRunRow*(row: RunRow): bool {.discardable.} =
       # as lost as one offered to a full queue, and every drop is counted.
       writerDropped += 1
       return false
-    if not writerRuns.add(statement):
+    if not addTagged(writerRuns, writerRunTags, statement, row.runId):
       # The allocator refused. A row nobody can store is as lost as one
       # offered to a full queue, and is counted the same way.
       writerDropped += 1
@@ -374,7 +572,8 @@ proc enqueueExecutionRow*(row: ExecutionRow): bool {.discardable.} =
       # as lost as one offered to a full queue, and every drop is counted.
       writerDropped += 1
       return false
-    if not writerExecutions.add(statement):
+    if not addTagged(writerExecutions, writerExecutionTags, statement,
+        row.runId):
       writerDropped += 1
       return false
     writerQueued += 1
@@ -382,7 +581,8 @@ proc enqueueExecutionRow*(row: ExecutionRow): bool {.discardable.} =
   finally:
     release(writerLock)
 
-proc enqueueExtensionInsert*(statement: string): bool {.discardable.} =
+proc enqueueExtensionInsert*(statement: string;
+                             runId = ""): bool {.discardable.} =
   ## Queue one already-admitted extension insert.
   ##
   ## THE STATEMENT ARRIVES COMPOSED, and that is the boundary working
@@ -396,6 +596,9 @@ proc enqueueExtensionInsert*(statement: string): bool {.discardable.} =
   ## The queue is shared with runs and executions and bounded by the same
   ## capacity, so an extension row can be dropped like any other
   ## observation, and is counted like one.
+  ##
+  ## ``runId`` is the run of the execution the row joins, so a batch that
+  ## loses the row charges the loss to that run.
   acquire(writerLock)
   try:
     if not writerActive or statement.len == 0 or
@@ -403,11 +606,59 @@ proc enqueueExtensionInsert*(statement: string): bool {.discardable.} =
           writerCapacity:
       writerDropped += 1
       return false
-    if not writerExtensionInserts.add(statement):
+    if not addTagged(writerExtensionInserts, writerExtensionTags, statement,
+        runId):
       writerDropped += 1
       return false
     writerQueued += 1
     true
+  finally:
+    release(writerLock)
+
+proc enqueueRunEnd*(hostId, runId: string; endedAtUnixMillis: int64;
+                    droppedObservations: int64): bool {.discardable.} =
+  ## The daemon saw run ``runId`` end, having counted
+  ## ``droppedObservations`` of its observations lost at the door (refused
+  ## by a full or inactive queue) or refused as frames. Queues the run's
+  ## END RECORD, which the writer composes once every row the run queued
+  ## before this call has settled, adding the rows a rolled-back batch took
+  ## (see the head of this module). Call it once per run, after the run's
+  ## last row.
+  ##
+  ## Not subject to the queue's capacity, for the reason at
+  ## ``writerRunEnds``. False when the writer is inactive or the allocator
+  ## refused; the end is then counted in ``observationRunEndsLost``, and the
+  ## run reads from its ``runs`` row alone.
+  let entry = encodeRunEnd(RunEndEntry(hostId: hostId, runId: runId,
+    endedAtUnixMillis: endedAtUnixMillis,
+    droppedObservations: max(0'i64, droppedObservations), attempts: 0))
+  acquire(writerLock)
+  try:
+    if not writerActive or runId.len == 0:
+      writerRunEndsLost += 1
+      return false
+    if not writerRunEnds.add(entry):
+      writerRunEndsLost += 1
+      return false
+    writerQueued += 1
+    true
+  finally:
+    release(writerLock)
+
+proc observationRunEndsWritten*(): int64 =
+  ## Run end records committed by this writer.
+  acquire(writerLock)
+  try:
+    writerRunEndsWritten
+  finally:
+    release(writerLock)
+
+proc observationRunEndsLost*(): int64 =
+  ## Run end records never written: refused at the door, or refused by the
+  ## store on every attempt.
+  acquire(writerLock)
+  try:
+    writerRunEndsLost
   finally:
     release(writerLock)
 

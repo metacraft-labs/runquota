@@ -19,6 +19,7 @@
 import std/[os, strutils, times, unittest]
 
 import runquota_observation_store
+import sqlite_lock_holder
 
 proc scratchDir(name: string): string =
   result = getTempDir() / ("runquota-obs-w-" & name & "-" &
@@ -110,3 +111,43 @@ suite "observation_store_writer":
       captureCompleteness: ccComplete))
     check observationsDropped() == 2
     stopObservationWriter()
+
+  test "a run's end record outlasts a locked store and carries its lost rows":
+    # THE END RECORD IS RETRIED, AND IT IS COMPOSED AFTER THE RUN'S ROWS
+    # SETTLE. Three executions of run r1 are queued while another connection
+    # holds the write lock, so their batch rolls back after the busy timeout
+    # and the writer charges them to r1. The end record taken in the same
+    # pass fails the same way and must be tried again rather than given up,
+    # and when it lands it must carry the daemon's own count (2) plus the
+    # three rolled-back rows. Mutations: settling a failed end record as
+    # lost (no row); not folding in the rolled-back rows (2, not 5).
+    let dir = scratchDir("runend")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let store = seededStore(dir)
+    startObservationWriter(store.path, 1024)
+    let ready = dir / "lock-ready"
+    let lock = startSqliteLockHolder(store.path, ready)
+    require awaitSqliteLock(ready)
+    for i in 0 ..< 3:
+      check enqueueExecutionRow(execution(i))
+    check enqueueRunEnd("h1", "r1", 50, 2)
+    # The batch has failed once its three rows are counted lost; the end
+    # record's first attempt runs right after it and waits out the same
+    # five-second busy timeout, so holding on past that makes it fail too.
+    var waited = 0
+    while observationsDropped() < 3 and waited < 60_000:
+      sleep(100)
+      waited += 100
+    check observationsDropped() == 3
+    sleep(7_000)
+    check observationRunEndsWritten() == 0
+    releaseSqliteLock(lock)
+    flushObservationWriter()
+    stopObservationWriter()
+    check observationRunEndsWritten() == 1
+    check observationRunEndsLost() == 0
+    check store.runQuery("select capture_completeness, dropped_observations" &
+      " from " & runEndsTable & " where run_id = 'r1';") ==
+      @[@["degraded", "5"]]

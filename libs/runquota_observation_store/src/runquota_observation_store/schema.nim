@@ -11,7 +11,7 @@
 ## registered in ``extension_registry``.
 
 const
-  spineSchemaVersion* = 9'i64
+  spineSchemaVersion* = 10'i64
     ## The schema version this build understands. A database whose
     ## ``user_version`` exceeds it is REFUSED, never degraded (see
     ## ``openObservationStore``).
@@ -23,6 +23,12 @@ const
   memoryProfileTable* = "execution_memory_profiles"
     ## One optional memory profile per execution (schema version 8), with
     ## the CPU profile's shape and rules. A spine table: sizing reads it.
+
+  runEndsTable* = "run_ends"
+    ## One row per run whose end the daemon saw (schema version 10): the
+    ## losses of the run's observations it counted, written once when the
+    ## run ends. A spine table: a run's verdict is its ``runs`` row read
+    ## with this one (``runVerdictCompleteness``).
 
   carriedExtensionTable* = "carried_extension_rows"
     ## Quarantine for extension rows a merge could not place, named here
@@ -39,7 +45,8 @@ const
     carriedExtensionTable,
     "users",
     cpuProfileTable,
-    memoryProfileTable
+    memoryProfileTable,
+    runEndsTable
   ]
 
   migrationV1 = """
@@ -531,9 +538,40 @@ begin
 end;
 """
 
+  # Version 10 adds the END OF A RUN. A `runs` row is written when the run
+  # begins -- its executions reference it, so it has to exist before the
+  # first of them -- and is immutable after write, so a loss the daemon
+  # suffers later in the run (an execution its writer queue had no room for,
+  # a batch SQLite rolled back) had nowhere to go: the run read `complete`
+  # with 0 drops whatever was lost. The daemon now counts those losses per
+  # run and writes them here, once, when the run ends. A run's verdict is
+  # the two rows read together: the drops summed, the completeness the worse
+  # of the two. Immutable by trigger like `executions`; a run whose end the
+  # daemon never saw has no row, and reads from `runs` alone.
+  migrationV10 = """
+create table run_ends (
+  host_id text not null,
+  run_id text not null,
+  ended_at_unix_millis integer not null,
+  capture_completeness text not null
+    check (capture_completeness in ('complete', 'sampled', 'degraded')),
+  dropped_observations integer not null
+    check (dropped_observations >= 0),
+  primary key (host_id, run_id),
+  foreign key (host_id, run_id) references runs(host_id, run_id)
+);
+
+create trigger run_ends_immutable
+before update on run_ends
+begin
+  select raise(abort,
+    'runquota: run_ends rows are immutable after write');
+end;
+"""
+
   migrations* = [migrationV1, migrationV2, migrationV3, migrationV4,
                  migrationV5, migrationV6, migrationV7, migrationV8,
-                 migrationV9]
+                 migrationV9, migrationV10]
     ## Index ``i`` migrates ``user_version`` ``i`` to ``i + 1``.
 
 static:

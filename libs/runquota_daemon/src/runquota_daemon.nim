@@ -923,6 +923,8 @@ proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
     observationIdentityReport: "",
     observationBootId: opaqueId("boot-"),
     observationRunIds: initTable[uint64, string](),
+    observationRunLosses: initTable[uint64, int64](),
+    observationLostLeases: initHashSet[uint64](),
     observationsAccepted: 0'u64,
     observationsRejected: 0'u64,
     deferredBatchesAccepted: 0'u64,
@@ -1488,6 +1490,7 @@ proc removeLeaseFromTable(daemon: var RunQuotaDaemon; id: uint64) =
   if lease.state.isResourceActive:
     daemon.applyLeaseResourceUsage(lease, false)
   daemon.leases.del(id)
+  daemon.observationLostLeases.excl(id)
   # A REGISTERED VM GOES WITH ITS LEASE, however the lease ended (released,
   # finished, reaped after its holder was lost and the VM process exited, or
   # its session lost before the grant). Its link, if any, is closed by the
@@ -3558,6 +3561,11 @@ proc observationsJson(daemon: RunQuotaDaemon): string =
     "\"queued\":" & $observationsWritten() & "," &
     "\"dropped\":" & $observationsDropped() & "," &
     "\"write_failures\":" & $observationWriteFailures() & "," &
+    # RUN END RECORDS: written, and never written (the store refused every
+    # attempt, or the writer was inactive). A lost one leaves its run
+    # reading from its registration row alone.
+    "\"run_ends_written\":" & $observationRunEndsWritten() & "," &
+    "\"run_ends_lost\":" & $observationRunEndsLost() & "," &
     # THE LEARNED-ESTIMATE STORE'S OWN LOSSES, for exactly the reason
     # `connections_failed` above is here. `noteEstimateWriteFailure` counts
     # every dropped batch and prints the FIRST one -- said once, because a
@@ -4482,6 +4490,11 @@ proc openObservationRun(daemon: var RunQuotaDaemon; session: SessionRow) =
   ## stay NULL until the protocol carries client-declared run boundaries
   ## over the socket. NULL says "not declared"; a zero would have claimed a
   ## measurement nobody made.
+  ##
+  ## ``complete`` and 0 drops say what is known NOW, which is that nothing
+  ## has been lost yet. What the run loses later is written in its end
+  ## record when the session ends (``endObservationRun``), and a run's
+  ## verdict is the two rows read together.
   if not daemon.observationCaptureEnabled:
     return
   let runId = opaqueId("run-")
@@ -4509,6 +4522,50 @@ proc openObservationRun(daemon: var RunQuotaDaemon; session: SessionRow) =
       if session.entryPoint.len > 0: some(session.entryPoint)
       else: none(string)
   ))
+
+proc noteRunLoss(daemon: var RunQuotaDaemon; sessionId: uint64;
+                 count = 1'i64) =
+  ## Charge ``count`` lost observations to the run of ``sessionId``. A
+  ## session with no run (capture off, or registered before it came on)
+  ## has nothing to charge.
+  if count <= 0 or not daemon.observationRunIds.hasKey(sessionId):
+    return
+  daemon.observationRunLosses[sessionId] =
+    daemon.observationRunLosses.getOrDefault(sessionId, 0'i64) + count
+
+proc noteLostExecution(daemon: var RunQuotaDaemon; lease: LeaseRow) =
+  ## ``lease`` started an execution that will produce no row: its
+  ## ``LeaseFinished`` was refused, or it is leaving the live set without
+  ## one (released, or reclaimed with its client). Charged to the lease's
+  ## run ONCE, however many of those happen to the same lease -- the refused
+  ## frame leaves the lease running, and the release or reclaim that
+  ## follows is the same lost execution. A lease that never started ran
+  ## nothing, and a finished one has its row.
+  if lease.state notin {leaseStateStarting, leaseStateRunning}:
+    return
+  if daemon.observationLostLeases.containsOrIncl(lease.id.value):
+    return
+  daemon.noteRunLoss(lease.sessionId.value)
+
+proc endObservationRun(daemon: var RunQuotaDaemon; sessionId: uint64) =
+  ## THE RUN OF ``sessionId`` HAS ENDED: queue its END RECORD.
+  ##
+  ## The ``runs`` row was written at registration and is immutable, so this
+  ## is where what the run lost goes (``run_ends``): the losses this daemon
+  ## charged to the session, to which the writer adds the rows it lost with
+  ## a rolled-back batch. Called when
+  ## the session closes and when it is reclaimed because its client went
+  ## away -- every end the daemon sees. Nothing of the session can be
+  ## recorded after it, so the session's run is forgotten here, and a second
+  ## call does nothing.
+  if not daemon.observationRunIds.hasKey(sessionId):
+    return
+  let runId = daemon.observationRunIds[sessionId]
+  let losses = daemon.observationRunLosses.getOrDefault(sessionId, 0'i64)
+  daemon.observationRunIds.del(sessionId)
+  daemon.observationRunLosses.del(sessionId)
+  discard enqueueRunEnd(daemon.observationHostId, runId, unixMillisNow(),
+    losses)
 
 proc selfReportExecutionKey(id: LeaseId): string =
   ## The live-set key for one lease's in-flight figures.
@@ -4682,7 +4739,7 @@ proc captureObservation(daemon: var RunQuotaDaemon; lease: LeaseRow;
     let evicted = daemon.observationExecutionOrder[0]
     daemon.observationExecutionOrder.delete(0)
     daemon.observationExecutionIds.del(evicted)
-  discard enqueueExecutionRow(ExecutionRow(
+  let queued = enqueueExecutionRow(ExecutionRow(
     executionId: executionId,
     hostId: daemon.observationHostId,
     # The profile current when this ran. NULL only when detection
@@ -4757,6 +4814,11 @@ proc captureObservation(daemon: var RunQuotaDaemon; lease: LeaseRow;
       if finish.sizing.io.known: some(clientInt64(finish.sizing.io.writeBytes))
       else: none(int64)
   ))
+  # REFUSED BY THE QUEUE: full, or capture inactive. The writer counts it
+  # daemon-wide; the run is charged here, because only this call knows
+  # whose execution it was.
+  if not queued:
+    daemon.noteRunLoss(lease.sessionId.value)
 
 proc ownsSession(context: ConnectionContext; sessionId: uint64): bool =
   for id in context.sessionIds:
@@ -4955,7 +5017,12 @@ proc recordClientExtensionRow(daemon: var RunQuotaDaemon;
       values: cells))
   if admitted.outcome != ewWritten:
     return false
-  enqueueExtensionInsert(admitted.statement)
+  # The run of the execution the row joins, so a lost row is charged to it,
+  # whether the queue refuses it here or a batch loses it later.
+  let runId = daemon.observationRunIds.getOrDefault(recorded.sessionId, "")
+  result = enqueueExtensionInsert(admitted.statement, runId)
+  if not result:
+    daemon.noteRunLoss(recorded.sessionId)
 
 proc captureDeferredBatch(daemon: var RunQuotaDaemon;
                           context: ConnectionContext;
@@ -5008,10 +5075,11 @@ proc captureDeferredBatch(daemon: var RunQuotaDaemon;
     captureCompleteness: msg.completeness,
     droppedObservations: int64(msg.droppedObservations) + int64(contradictory)
   ))
+  var refused = 0'i64
   for record in msg.records:
     let startedAt = int64(record.startedAtUnixMillis)
     let finishedAt = int64(record.finishedAtUnixMillis)
-    discard enqueueExecutionRow(ExecutionRow(
+    if not enqueueExecutionRow(ExecutionRow(
       executionId: opaqueId("exec-"),
       hostId: daemon.observationHostId,
       hostProfileId:
@@ -5046,7 +5114,13 @@ proc captureDeferredBatch(daemon: var RunQuotaDaemon;
       # standalone client is no more entitled to name its own owner than
       # a leased one.
       ownerUid: ownerIdOf(context.peer)
-    ))
+    )):
+      inc refused
+  # THE FLUSH IS THE WHOLE RUN, SO IT ENDS HERE. Its ``runs`` row already
+  # carries the client's verdict; what this daemon lost of it on the way to
+  # the store -- rows the queue refused just now, rows a batch rolls back
+  # later -- goes in the run's end record like any other run's.
+  discard enqueueRunEnd(daemon.observationHostId, runId, now, refused)
   # ROWS WRITTEN, not records offered. A count that included the ones the
   # decoder refused would say the flush landed whole when part of it did
   # not -- and ``msg.records`` IS the rows written, because
@@ -6765,6 +6839,10 @@ proc cleanupLostSession(daemon: var RunQuotaDaemon; sessionId: SessionId) =
       of leaseStateSupervisorLost:
         discard
   for id in lostLeaseIds:
+    # Charged before the state changes below, which is what makes it a
+    # lease that started and never finished.
+    daemon.noteLostExecution(daemon.leases[id])
+  for id in lostLeaseIds:
     var lost = daemon.leases[id]
     daemon.transitionLeaseState(lost, leaseStateSupervisorLost)
     lost.finishDiagnostic = diagnostic(
@@ -6787,6 +6865,9 @@ proc cleanupLostSession(daemon: var RunQuotaDaemon; sessionId: SessionId) =
   # visible in the data — the arithmetic stays self-consistent — which is
   # why it is reaped here rather than bounded by a timeout somewhere.
   daemon.reapSessionSelfReports(sessionId)
+  # THE RUN ENDS HERE TOO. Every execution its client never finished was
+  # charged to it above: the process ran, and no row for it will come.
+  daemon.endObservationRun(sessionId.value)
   daemon.pendingDenials.del(sessionId.value)
   daemon.leaveSessionGroup(daemon.sessions[sessionId.value].groupKey)
   daemon.sessions.del(sessionId.value)
@@ -7259,6 +7340,8 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     # An orderly close is still a close: whatever the session reported and
     # did not end goes with it, by the same key the crash path uses.
     daemon.reapSessionSelfReports(msg.sessionId)
+    # THE RUN ENDS WITH ITS SESSION, and its end record is written now.
+    daemon.endObservationRun(msg.sessionId.value)
     daemon.pendingDenials.del(msg.sessionId.value)
     daemon.leaveSessionGroup(daemon.sessions[msg.sessionId.value].groupKey)
     daemon.sessions.del(msg.sessionId.value)
@@ -7522,6 +7605,10 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
         frame.header.requestId, msg.sessionId, msg.leaseId, lease):
       return
     daemon.endLeaseSelfReport(msg.leaseId)
+    # A LEASE RELEASED WHILE ITS EXECUTION IS STILL STARTING OR RUNNING was
+    # never finished, and no row for that execution will come: a lost
+    # observation of its run, like one whose client went away.
+    daemon.noteLostExecution(lease)
     daemon.releaseLease(msg.leaseId)
     connection.sendResponse(
       rqLeaseReleased,
@@ -7703,6 +7790,16 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     let decoded = decodeLeaseFinished(frame.payload, msg)
     if decoded == lfdContradictoryFinish:
       inc daemon.observationsContradictory
+      # AND CHARGED TO THE RUN of the lease the frame names -- only when
+      # this connection owns that session and the lease is its, so a peer
+      # cannot mark somebody else's run degraded, and only once per lease
+      # (``noteLostExecution``): the lease stays running, and the release
+      # or reclaim that follows is the same lost execution.
+      if context.ownsSession(msg.sessionId.value) and
+          daemon.leases.hasKey(msg.leaseId.value) and
+          daemon.leases[msg.leaseId.value].sessionId.value ==
+            msg.sessionId.value:
+        daemon.noteLostExecution(daemon.leases[msg.leaseId.value])
       connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
           "LeaseFinished names an outcome its own evidence cannot support"))
       return

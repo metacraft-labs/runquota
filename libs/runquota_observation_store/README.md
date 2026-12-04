@@ -115,6 +115,10 @@ would abort at load time.
 | 4 | `owner_uid` on `executions`, nullable. One host-wide daemon means one store holding every user's executions, so a row has to say whose it is; the value comes from the connection's peer credentials and never from anything a client declares. |
 | 5 | `carried_extension_rows`, the merge quarantine for extension rows the receiver does not know: an opaque payload, `queryable` pinned to 0 by a check constraint, and no timestamp, because a clock would make merge order-dependent. |
 | 6 | `users`: each owner recorded once — the principal its id was derived from (the uid, or on Windows the SID whose hash the id is) and a display name the daemon refreshes on rename and never erases. Triggers refuse an execution naming an owner with no row, a second principal under an existing id (a hash collision), and deleting a referenced owner. The migration backfills a row for every existing owner and sets to NULL the `owner_uid = 0` every pre-fix Windows daemon recorded. |
+| 7 | `execution_cpu_profiles`: one optional CPU profile per execution. |
+| 8 | Sizing data: `runs.project` / `entry_point`, `executions.requested_at_unix_millis` / `cpu_granted_milli` / `after_execution_ids`, and `execution_memory_profiles`. |
+| 9 | The `cap_exceeded` termination (`executions` rebuilt to widen its check). |
+| 10 | `run_ends`: one immutable row per run whose end the daemon saw, carrying the losses of the run's observations it counted (queue refusals, rolled-back batches, refused frames, leases never finished). A `runs` row is written at registration and never changes, so this is where a later loss goes; a run's verdict is the two rows read together. |
 
 Migrations are forward-only and a shipped step is never edited afterwards:
 `tests/unit/t_observation_store_migration.nim` builds a version-1 database

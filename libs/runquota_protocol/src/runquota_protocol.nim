@@ -1603,7 +1603,9 @@ type LeaseFinishedDecode* = enum
     ## because nothing readable arrived.
   lfdContradictoryFinish
     ## Every field read, and the three that describe the finish spell no
-    ## value of ``LeaseFinish``.
+    ## value of ``LeaseFinish``. ``msg`` then carries only the session and
+    ## lease the frame named, so the receiver can charge the lost execution
+    ## to that session's run; no finish is built.
 
 proc encodeLeaseFinished*(msg: LeaseFinishedMessage): string =
   var w = writer()
@@ -1658,6 +1660,8 @@ proc decodeLeaseFinished*(payload: string;
   if r.remaining != 0: return lfdMalformedPayload
   var finish: LeaseFinish
   if leaseFinishFromWire(kindRaw, exitCode, signal, finish).len > 0:
+    msg = LeaseFinishedMessage(sessionId: sessionId(sessionRaw),
+      leaseId: leaseId(leaseRaw))
     return lfdContradictoryFinish
   # A CAP KILL NAMES A CAP. `lfCapExceeded` says the tree was killed by the
   # cap its grant carried, and the block is where that cap and the peak
@@ -1665,6 +1669,8 @@ proc decodeLeaseFinished*(payload: string;
   # which is the same kind of unsupported conclusion the kill evidence rule
   # refuses.
   if finish.kind == lfCapExceeded and not memoryCap.present:
+    msg = LeaseFinishedMessage(sessionId: sessionId(sessionRaw),
+      leaseId: leaseId(leaseRaw))
     return lfdContradictoryFinish
   msg = LeaseFinishedMessage(
     sessionId: sessionId(sessionRaw),

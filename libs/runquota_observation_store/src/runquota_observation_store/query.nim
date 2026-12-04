@@ -524,8 +524,11 @@ proc exportColumns*(): seq[ExportColumn] =
     textColumn("run_profile", "r.profile"),
     textColumn("run_git_commit", "r.git_commit"),
     textColumn("run_git_branch", "r.git_branch"),
-    textColumn("run_capture_completeness", "r.capture_completeness"),
-    intColumn("run_dropped_observations", "r.dropped_observations"),
+    # THE RUN'S VERDICT, NOT ITS REGISTRATION ROW'S. The `runs` row was
+    # written when the run began; what the daemon lost afterwards is in the
+    # run's end record (`run_ends`), and the two together are the verdict.
+    textColumn("run_capture_completeness", runVerdictCompleteness("r", "x")),
+    intColumn("run_dropped_observations", runVerdictDropped("r", "x")),
     # --- what hardware it ran on -----------------------------------------
     textColumn("profile_hash", "p.profile_hash"),
     textColumn("cpu_model", "p.cpu_model"),
@@ -570,6 +573,7 @@ proc queryExport*(store: ObservationStore;
   let sql = "select " & selected.join(" || '|' || ") &
     " from executions e" &
     " left join runs r on r.host_id = e.host_id and r.run_id = e.run_id" &
+    runVerdictJoin("r", "x") &
     " left join host_profiles p on p.host_id = e.host_id" &
     " and p.profile_id = e.host_profile_id" &
     " left join users u on u.owner_uid = e.owner_uid" &
