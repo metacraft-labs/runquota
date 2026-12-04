@@ -2264,27 +2264,37 @@ type
     probeAnswered
       ## A daemon accepted the connection and answered the Hello.
     probeSilent
-      ## Something accepted the connection but the Hello was not answered
-      ## within the bound: a daemon that is wedged, still busy, or closing
-      ## connections because it is about to exit. Still there.
+      ## Something is there but did not answer within the bound: it did not
+      ## take the connection (a full listen backlog, every pipe instance
+      ## busy), or took it and did not answer the Hello -- a daemon that is
+      ## wedged, still busy, or closing connections because it is about to
+      ## exit. Still there.
 
 proc probeEndpoint*(endpoint: Endpoint; withinMs: int): EndpointProbe =
-  ## Connect, say Hello and close, waiting for the answer at most
-  ## `withinMs` (at least 1 ms) and never longer than the handshake bound
-  ## every client uses. Unlike `daemonReachable`, it tells a daemon that
+  ## Connect, say Hello and close, the connect and the answer together
+  ## taking at most `withinMs` (at least 1 ms) and never longer than the
+  ## handshake bound every client uses. Unlike `daemonReachable`, it tells a daemon that
   ## is gone from one that is there and does not answer in time: a caller
   ## waiting for a daemon to go must not take the second for the first.
-  var connection: LocalConnection
-  try:
-    connection = connectEndpoint(endpoint)
-  except CatchableError:
-    return probeNobodyListens
   let usual = handshakeTimeoutMs()
   let bound =
     if usual == 0: max(withinMs, 1)   # `0` is "unbounded"; the caller is not
     else: clamp(withinMs, 1, usual)
+  let started = getMonoTime()
+  var connection: LocalConnection
   try:
-    var client = helloOver(connection, "runquota-nim", "0.1.0", bound)
+    # The connect shares the budget: a daemon whose backlog or pipe
+    # instances stay busy is THERE, not gone.
+    connection = connectEndpoint(endpoint, rendezvousPolicy(),
+      busyBudgetMillis = int64(bound))
+  except EndpointBusyError:
+    return probeSilent
+  except CatchableError:
+    return probeNobodyListens
+  let helloBound =
+    max(1, bound - int(inMilliseconds(getMonoTime() - started)))
+  try:
+    var client = helloOver(connection, "runquota-nim", "0.1.0", helloBound)
     client.close()
     probeAnswered
   except CatchableError:

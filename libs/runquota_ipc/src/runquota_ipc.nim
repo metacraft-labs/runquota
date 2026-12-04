@@ -326,6 +326,12 @@ type
     ## Raised instead of falling back. A rendezvous directory that fails
     ## these checks is not a degraded mode to carry on in.
 
+  EndpointBusyError* = object of OSError
+    ## Something is bound at the endpoint but did not take the connection
+    ## within the budget: a Unix socket whose listen backlog stayed full, or
+    ## a named pipe every instance of which stayed busy. A daemon is THERE;
+    ## a caller must not read this as "no daemon".
+
   SegmentScope* = enum
     ## THE PER-USER RULE IS NOT UNIFORM, and code that assumes it is will
     ## break the design rather than enforce it.
@@ -2004,8 +2010,69 @@ when defined(windows):
         ", not by LocalSystem (" & LocalSystemSid & ") or this account's " &
         "own SID; refusing it rather than trusting whoever created it")
 
+when defined(posix):
+  proc connectUnixWithin(socket: Socket; path: string; budgetMillis: int64) =
+    ## `connectUnix`, but giving up after `budgetMillis` with
+    ## `EndpointBusyError` when the listener does not take the connection.
+    ## A blocking `connect(2)` to a Unix socket whose listen backlog is full
+    ## waits, on Linux, until the listener accepts, with no limit. So the
+    ## socket is put in non-blocking mode for the connect: Linux then answers
+    ## a full backlog with `EAGAIN` at once and the connect is retried until
+    ## the budget runs out; a platform that answers `EINPROGRESS` is polled
+    ## for completion. Every other failure (`ENOENT`, `ECONNREFUSED`, ...)
+    ## raises as `connectUnix` would. The socket is blocking again on return.
+    ## (macOS answers a full backlog with `ECONNREFUSED`, the same answer a
+    ## dead daemon's socket gives, so there it raises as "refused".)
+    var address: Sockaddr_un
+    if path.len >= sizeof(address.sun_path):
+      raise newException(OSError, "socket path too long: " & path)
+    address.sun_family = TSa_Family(AF_UNIX)
+    for i, c in path:
+      address.sun_path[i] = c
+    let fd = socket.getFd()
+    socket.getFd().setBlocking(false)
+    defer: socket.getFd().setBlocking(true)
+    let deadline = getMonoTime() +
+      initDuration(milliseconds = max(budgetMillis, 0'i64))
+    while true:
+      if posix.connect(SocketHandle(fd), cast[ptr SockAddr](addr address),
+          SockLen(sizeof(address))) == 0:
+        return
+      let err = osLastError()
+      let remaining = inMilliseconds(deadline - getMonoTime())
+      if err.int32 == EAGAIN or err.int32 == EWOULDBLOCK:
+        # Linux: the backlog is full. Nothing to wait on; ask again shortly.
+        if remaining <= 0:
+          raise newException(EndpointBusyError, "runquota socket " & path &
+            " did not take the connection within " & $budgetMillis &
+            " ms: its listen backlog stayed full")
+        sleep(int(min(remaining, 10'i64)))
+        continue
+      if err.int32 == EINPROGRESS:
+        var ready = [TPollfd(fd: cint(fd), events: POLLOUT)]
+        let polled = poll(addr ready[0], Tnfds(1), cint(max(remaining, 0'i64)))
+        if polled < 0:
+          raiseOSError(osLastError(), "poll on " & path)
+        if polled == 0:
+          raise newException(EndpointBusyError, "runquota socket " & path &
+            " did not take the connection within " & $budgetMillis & " ms")
+        var soError: cint = 0
+        var soLen = SockLen(sizeof(soError))
+        if getsockopt(SocketHandle(fd), SOL_SOCKET, SO_ERROR,
+            addr soError, addr soLen) != 0:
+          raiseOSError(osLastError(), "getsockopt on " & path)
+        if soError != 0:
+          raiseOSError(OSErrorCode(soError), "connect to " & path)
+        return
+      raiseOSError(err, "connect to " & path)
+
 proc connectEndpoint*(endpoint: Endpoint;
-                      policy: RendezvousPolicy): LocalConnection =
+                      policy: RendezvousPolicy;
+                      busyBudgetMillis: int64): LocalConnection =
+  ## Connect, waiting at most `busyBudgetMillis` for a daemon that is there
+  ## but busy to take the connection, when it is not negative; then raise
+  ## `EndpointBusyError`. Negative keeps each transport's own wait: an
+  ## unbounded blocking connect on POSIX, `pipeBusyBudgetMillis` on Windows.
   case endpoint.kind
   of endpointUnixSocket:
     when defined(windows):
@@ -2030,7 +2097,17 @@ proc connectEndpoint*(endpoint: Endpoint;
       # it as opaque external input. `std/net` offers no way to pass
       # SOCK_CLOEXEC to `socket(2)`, so this is the earliest point available.
       setCloseOnExec(cint(socket.getFd()))
-      socket.connectUnix(endpoint.path)
+      when defined(posix):
+        if busyBudgetMillis >= 0:
+          try:
+            socket.connectUnixWithin(endpoint.path, busyBudgetMillis)
+          except CatchableError:
+            socket.close()
+            raise
+        else:
+          socket.connectUnix(endpoint.path)
+      else:
+        socket.connectUnix(endpoint.path)
       LocalConnection(kind: endpointUnixSocket, socket: socket, endpoint: endpoint)
   of endpointNamedPipe:
     when defined(windows):
@@ -2054,8 +2131,10 @@ proc connectEndpoint*(endpoint: Endpoint;
       # impersonate it.
       let wide = newWideCString(endpoint.path)
       var handle: WinHandle = INVALID_HANDLE_VALUE
-      let deadline = getMonoTime() +
-        initDuration(milliseconds = pipeBusyBudgetMillis)
+      let budget =
+        if busyBudgetMillis >= 0: busyBudgetMillis
+        else: pipeBusyBudgetMillis
+      let deadline = getMonoTime() + initDuration(milliseconds = budget)
       while true:
         handle = createFileW(
           wide,
@@ -2073,9 +2152,10 @@ proc connectEndpoint*(endpoint: Endpoint;
           raiseLastWinError("CreateFileW failed for " & endpoint.path)
         let remaining = inMilliseconds(deadline - getMonoTime())
         if remaining <= 0:
-          raise newException(OSError, "could not open named pipe " &
+          # The pipe exists, so a daemon is serving it: busy, not absent.
+          raise newException(EndpointBusyError, "could not open named pipe " &
             endpoint.path & ": every instance stayed busy for " &
-            $pipeBusyBudgetMillis & " ms")
+            $budget & " ms")
         # Returns as soon as an instance is free (or at once if the pipe
         # has gone, which the next CreateFileW then reports).
         discard waitNamedPipeW(wide, int32(min(remaining, 250'i64)))
@@ -2085,6 +2165,10 @@ proc connectEndpoint*(endpoint: Endpoint;
       raise newException(OSError, "named-pipe endpoints are only supported on Windows")
   else:
     raise newException(OSError, "unsupported RunQuota endpoint")
+
+proc connectEndpoint*(endpoint: Endpoint;
+                      policy: RendezvousPolicy): LocalConnection =
+  connectEndpoint(endpoint, policy, busyBudgetMillis = -1)
 
 proc connectEndpoint*(endpoint: Endpoint): LocalConnection =
   ## Preserve the one-argument procedure type for callback consumers.
