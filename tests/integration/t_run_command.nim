@@ -9,6 +9,12 @@
 ## over before a sampler could see two of them overlap), and it does not
 ## change what the compiler does.
 ##
+## The nextest tests run the real cargo, rustc and cargo-nextest (all in the
+## development shell; a missing one fails the test rather than skipping it).
+## They measure the same way: a `RUSTC_WRAPPER` logs each real compile and
+## sleeps one second inside it, and each fixture test logs around a sleep of
+## its own. The wrapper runs the real rustc with the real arguments.
+##
 ## The nix test uses a STUB `nix` executable earlier on PATH that records its
 ## argv. A real `nix build` under a test would depend on the store, the
 ## daemon and the network, and the contract under test is the command line
@@ -168,6 +174,138 @@ when defined(posix):
       checkpoint capped.run.output
       check capped.run.code == 0
       check capped.peak <= 3
+
+    # -----------------------------------------------------------------
+    # nextest_compile_and_tests_bounded
+    # -----------------------------------------------------------------
+
+    proc nextestWorkspace(name: string; crates: int): tuple[
+        dir, compileLog, testLog: string, env: StringTableRef] =
+      ## A workspace of `crates` independent library crates, each with one
+      ## test that logs `+`/`-` around a 0.8 s sleep, and a `RUSTC_WRAPPER`
+      ## that logs each real compile (not cargo's `-vV` and target-info
+      ## probes) and sleeps one second inside it. A fresh directory per
+      ## call, so every run compiles from nothing.
+      let dir = root / name
+      createDir(dir)
+      result.dir = dir
+      result.compileLog = dir / "compile.log"
+      result.testLog = dir / "test.log"
+      var members: seq[string] = @[]
+      for k in 0 ..< crates:
+        let crate = "c" & $k
+        members.add "\"" & crate & "\""
+        createDir(dir / crate / "src")
+        writeFile(dir / crate / "Cargo.toml",
+          "[package]\nname = \"" & crate & "\"\nversion = \"0.1.0\"\n" &
+          "edition = \"2021\"\n\n[lib]\npath = \"src/lib.rs\"\n")
+        writeFile(dir / crate / "src" / "lib.rs",
+          "pub fn f() -> u32 { " & $(k + 1) & " }\n\n" &
+          "#[test]\nfn marks() {\n" &
+          "    use std::io::Write;\n" &
+          "    let log = std::env::var(\"RQ_TEST_LOG\").unwrap();\n" &
+          "    let mark = |c: &str| {\n" &
+          "        let n = std::time::SystemTime::now()\n" &
+          "            .duration_since(std::time::UNIX_EPOCH).unwrap()\n" &
+          "            .as_nanos();\n" &
+          "        let mut f = std::fs::OpenOptions::new().create(true)\n" &
+          "            .append(true).open(&log).unwrap();\n" &
+          "        // One write per line: `writeln!` on a File issues a\n" &
+          "        // write per piece, and six tests append at once.\n" &
+          "        f.write_all(format!(\"{} {}\\n\", c, n).as_bytes())\n" &
+          "            .unwrap();\n" &
+          "    };\n" &
+          "    mark(\"+\");\n" &
+          "    std::thread::sleep(std::time::Duration::from_millis(800));\n" &
+          "    mark(\"-\");\n" &
+          "    assert_eq!(f(), " & $(k + 1) & ");\n" &
+          "}\n")
+      writeFile(dir / "Cargo.toml", "[workspace]\nresolver = \"2\"\n" &
+        "members = [" & members.join(", ") & "]\n")
+      let wrapper = dir / "rustc-wrapper.sh"
+      writeScript(wrapper,
+        "case \" $* \" in\n" &
+        "  *\" --crate-name ___ \"*) exec \"$@\" ;;\n" &
+        "  *\" --crate-name \"*)\n" &
+        "    echo \"+ $(date +%s%N)\" >> '" & result.compileLog & "'\n" &
+        "    sleep 1\n" &
+        "    \"$@\"; rc=$?\n" &
+        "    echo \"- $(date +%s%N)\" >> '" & result.compileLog & "'\n" &
+        "    exit $rc ;;\n" &
+        "  *) exec \"$@\" ;;\n" &
+        "esac\n")
+      # `CARGO_BUILD_JOBS` is dropped so the host's setting cannot stand in
+      # for the bound under test, and cargo's own default (the CPU count)
+      # is what the adapter has to override.
+      var env = newStringTable(modeCaseSensitive)
+      for key, value in baseEnv.pairs:
+        if key notin ["CARGO_BUILD_JOBS", "NEXTEST_TEST_THREADS",
+            "NEXTEST_BUILD_JOBS"]:
+          env[key] = value
+      result.env = env.withVars({"RUSTC_WRAPPER": wrapper,
+        "CARGO_HOME": dir / "cargo-home",
+        "CARGO_TARGET_DIR": dir / "target",
+        "CARGO_TERM_COLOR": "never",
+        "CARGO_INCREMENTAL": "0",
+        "RQ_TEST_LOG": result.testLog})
+
+    proc nextestRun(name: string; runArgs: seq[string];
+                    nextestExtra: seq[string] = @[]): tuple[
+        run: RunResult, compilePeak, compiles, testPeak, tests: int] =
+      ## Six crates under `runquota <runArgs> cargo nextest run
+      ## <nextestExtra> --offline --workspace`, and the peak of each phase.
+      prerequisite findExe("cargo").len > 0, "cargo is not on PATH (it " &
+        "is in the development shell; run the suite from `nix develop`)"
+      prerequisite findExe("cargo-nextest").len > 0, "cargo-nextest is " &
+        "not on PATH (it is in the development shell; run the suite from " &
+        "`nix develop`)"
+      let ws = nextestWorkspace(name, 6)
+      var args = runArgs
+      args.add ["cargo", "nextest", "run"]
+      args.add nextestExtra
+      args.add ["--offline", "--workspace"]
+      let run = runq(ws.env, args, workDir = ws.dir)
+      let compiled = peakConcurrency(ws.compileLog)
+      let tested = peakConcurrency(ws.testLog)
+      (run, compiled.peak, compiled.compiles, tested.peak, tested.compiles)
+
+    test "nextest_compile_and_tests_bounded: cargo nextest run under a " &
+        "2-slot grant never runs more than 2 compiles, nor 2 tests, at once":
+      # The T2 bound covers the whole command: nextest first builds the
+      # test binaries with cargo's own job count, then runs the tests.
+      let bounded = nextestRun("nextest-bounded",
+        @["run", "--width", "2", "--"])
+      checkpoint bounded.run.output
+      check bounded.run.code == 0
+      check bounded.compiles >= 6
+      check bounded.tests == 6
+      check bounded.compilePeak <= 2
+      check bounded.testPeak <= 2
+      # Not vacuous: both phases really reached the bound.
+      check bounded.compilePeak >= 2
+      check bounded.testPeak >= 2
+
+    test "nextest_compile_and_tests_bounded (control): a tests-only " &
+        "bound (-j 2) leaves the compile wider than 2":
+      # What the adapter inserted before it bounded the compile: `-j` is
+      # nextest's test count and nothing else. The fixture can exceed the
+      # grant, so the bounded case above measures the adapter.
+      let control = nextestRun("nextest-control",
+        @["run", "--width", "2", "--adapter", "none", "--"], @["-j", "2"])
+      checkpoint control.run.output
+      check control.run.code == 0
+      check control.tests == 6
+      check control.testPeak <= 2
+      check control.compilePeak > 2
+
+    test "a --build-jobs the user set too wide is capped to the grant":
+      let capped = nextestRun("nextest-capped",
+        @["run", "--width", "2", "--"], @["--build-jobs", "16"])
+      checkpoint capped.run.output
+      check capped.run.code == 0
+      check capped.compiles >= 6
+      check capped.compilePeak <= 2
+      check capped.testPeak <= 2
 
     # -----------------------------------------------------------------
     # nix_build_gets_granted_cores

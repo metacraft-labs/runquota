@@ -2,8 +2,8 @@
 ##
 ## An adapter turns a CPU grant into the command line (and environment) a
 ## particular tool understands: `nim c --parallelBuild:N`, `go build -p N`,
-## `cargo nextest run -j N`, and so on. Each one is a PURE FUNCTION
-## `(argv, grant) -> argv + env`: it opens no connection, reads no
+## `cargo nextest run --build-jobs N -j N`, and so on. Each one is a PURE
+## FUNCTION `(argv, grant) -> argv + env`: it opens no connection, reads no
 ## environment and starts no process, which is what lets the table in
 ## `tests/unit/t_run_adapters.nim` pin every rule without a daemon.
 ##
@@ -241,17 +241,40 @@ proc locateNextest(argv: seq[string]): int =
   if argv[i + 1] == "run": i + 1 else: -1
 
 proc editNextest(argv: seq[string]; at, grant: int): AdapterOutcome =
-  ## `-j N` / `--test-threads N` is the number of tests run at once.
+  ## `cargo nextest run` does two parallel things, one after the other, and
+  ## each has its own knob, so the grant goes to both:
+  ##
+  ## - `--build-jobs N` is the job count of the cargo build that compiles
+  ##   the test binaries first (nextest passes it to cargo as `-j`); without
+  ##   it that build runs one job per CPU whatever the lease;
+  ## - `-j N` / `--test-threads N` (also spelled `--jobs N`) is the number
+  ##   of tests run at once.
+  ##
+  ## The two phases do not overlap, so the command never runs more than the
+  ## grant at once. Each knob is respected and capped on its own (rule 2);
+  ## the ones the user did not write are inserted together after `run`.
+  ## `cargo nextest run --help` lists them under "Compilation options" and
+  ## "Runner options" (<https://nexte.st/docs/running/>).
   var args = argv
   var notes: seq[string] = @[]
+  var extra: seq[string] = @[]
   let stop = untilTerminator(args, at + 1)
-  let hits = findFlags(args, at + 1, stop, ["-j", "--test-threads"],
-    attached = "-j")
-  if hits.len > 0:
-    capHits(args, hits, grant, "-j", notes)
+  let buildHits = findFlags(args, at + 1, stop, ["--build-jobs"],
+    equalsSeparators = "=")
+  if buildHits.len > 0:
+    capHits(args, buildHits, grant, "--build-jobs", notes)
   else:
-    args = insertAfter(args, at, ["-j", $grant])
+    extra.add ["--build-jobs", $grant]
+    notes.add "added --build-jobs " & $grant
+  let testHits = findFlags(args, at + 1, stop,
+    ["-j", "--test-threads", "--jobs"], attached = "-j")
+  if testHits.len > 0:
+    capHits(args, testHits, grant, "-j", notes)
+  else:
+    extra.add ["-j", $grant]
     notes.add "added -j " & $grant
+  if extra.len > 0:
+    args = insertAfter(args, at, extra)
   AdapterOutcome(argv: args, notes: notes, applied: true)
 
 # ---------------------------------------------------------------------------
@@ -467,9 +490,9 @@ proc registry*(): seq[Adapter] =
         "--workers/-j",
       locate: locatePlaywright, edit: editPlaywright),
     Adapter(name: "nextest",
-      summary: "cargo nextest: -j N",
-      rules: "`cargo [+toolchain] nextest run`; flag inserted after `run`; " &
-        "respects -j/--test-threads",
+      summary: "cargo nextest: --build-jobs N -j N",
+      rules: "`cargo [+toolchain] nextest run`; flags inserted after " &
+        "`run`; respects --build-jobs and -j/--test-threads/--jobs",
       locate: locateNextest, edit: editNextest),
     Adapter(name: "go",
       summary: "go build/install/test/vet: -p N",

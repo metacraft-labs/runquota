@@ -270,7 +270,7 @@ before any `--` that passes the rest of the line on.
 |---|---|---|
 | `nim` | `nim c`, `cc`, `cpp`, `objc`, `js`, `r`, `compile*` | `--parallelBuild:N` |
 | `go` | `go build`, `install`, `test`, `vet` | `-p N` |
-| `nextest` | `cargo [+toolchain] nextest run` | `-j N` |
+| `nextest` | `cargo [+toolchain] nextest run` | `--build-jobs N -j N`: the build of the test binaries runs at most N jobs, then at most N tests run at once |
 | `playwright` | `playwright test`, also behind `npx`, `pnpm`, `yarn`, `npm`, `bunx`, `bun` | `--workers=N` |
 | `nix` | `nix [flags] build`, `nix-build` | `--max-jobs 1 --cores N` |
 | `pnpm` | `pnpm` with `-r`, `--recursive`, `--filter`, or a script-running or install command | `--workspace-concurrency=N` |
@@ -280,8 +280,10 @@ before any `--` that passes the rest of the line on.
 **A width flag you already wrote is kept, and capped.** A value from 1 up to the
 grant stays exactly as written. A larger value, `0`, a negative number, or
 anything that is not a plain integer (`50%`, `auto`, `num-cpus`) becomes the
-grant, because none of those can be shown to fit. For `nix`, `--max-jobs` and
-`--cores` share the grant so that jobs times cores never exceeds it: with
+grant, because none of those can be shown to fit. For `cargo nextest run`,
+`--build-jobs` and `-j` (or `--test-threads`, `--jobs`) are kept or capped
+each on its own. For `nix`, `--max-jobs` and `--cores` share the grant so
+that jobs times cores never exceeds it: with
 `--max-jobs M` the cores per build are the grant divided by M. A command that
 no adapter recognises is run unchanged; the lease is still held for its
 duration.
