@@ -147,6 +147,11 @@ type
       ## reports protocol minor >= `MemoryCapMinor`, for the reason
       ## `rqDeclarePools` gives.
     rqGrowthExpectation = 57
+    rqDeclareIdentity = 60
+      ## ONE-WAY, never answered: a repository's or a task's whole content,
+      ## sent once per connection before the first finish that names the
+      ## task (`IdentityMinor`). 58 and 59 are held for `ClientNarrowMinor`'s
+      ## two messages and are not kinds of this build.
 
   MessageKind* = RqspMessageKind
 
@@ -576,6 +581,11 @@ type
       ## (presence bit 2 of the totals block, protocol minor
       ## ``PressureMinor``). Set only towards a daemon at that minor: an
       ## older one refuses an unknown presence bit.
+    taskId*: string
+      ## The task this execution ran, by its id (`IdentityMinor`, presence
+      ## bit 8 of the totals block). Empty: no task. The task must have been
+      ## declared (`DeclareIdentity`) on the finishing connection; the
+      ## daemon refuses the execution's row otherwise, never the finish.
     memoryCap*: FinishMemoryCap
       ## What a launcher that enforced or measured a memory cap saw: the cap
       ## it applied, its basis, the tree's peak by the cap's own mechanism
@@ -1368,6 +1378,28 @@ type
       ## Set the declared cap to `sizeBytes`.
     egReset = 2
       ## Remove the declaration.
+
+  IdentityKind* = enum
+    ## What a `DeclareIdentity` declares. The wire value is the ordinal.
+    ikRepository = 0
+    ikTask = 1
+
+  DeclareIdentityMessage* = object
+    ## `rqDeclareIdentity` (`IdentityMinor`): an identity's content and the
+    ## id the client computed from it (a content address,
+    ## `runquota_core/identity_ids`). The daemon recomputes the id and keeps
+    ## the content for the connection's lifetime, so a finish can name the
+    ## task by id and the store still writes the task's and its
+    ## repository's rows from content declared on that connection.
+    sessionId*: SessionId
+    id*: string
+    case kind*: IdentityKind
+    of ikRepository:
+      canonicalRemote*: string
+    of ikTask:
+      repositoryId*: string
+      taskKind*: string
+      name*: string
 
   ExpectGrowthMessage* = object
     ## `rqExpectGrowth` (`MemoryCapMinor`).

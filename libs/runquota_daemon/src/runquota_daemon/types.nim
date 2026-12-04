@@ -663,6 +663,16 @@ type
       ## announced none. Decides which optional blocks the daemon may add to
       ## what it SENDS on this connection: a grant's memory cap only at
       ## `MemoryCapMinor` or above, since an older client refuses the bytes.
+    declaredRepositories*: Table[string, string]
+      ## Repository id -> canonical remote, as declared on this connection
+      ## (`DeclareIdentity`, `IdentityMinor`). Kept for the connection's
+      ## lifetime: a finish naming a task is written with its task's and
+      ## repository's rows, from this content, and only on this connection.
+    declaredTasks*: Table[string, TaskIdentity]
+      ## Task id -> its whole content (with its repository's remote), as
+      ## declared on this connection. Together with
+      ## ``declaredRepositories`` at most
+      ## ``MaxDeclaredIdentitiesPerConnection`` entries.
     preparedDeclaration*: PreparedDeclaration
       ## The store half of the `DeclareExtension` frame being handled, done
       ## on this connection's worker BEFORE the request took the daemon-wide
@@ -882,6 +892,16 @@ type
     observationsAccepted*: uint64
       ## In-flight ``LeaseObservation`` reports folded into ``self_*``.
     pressureReportsRefused*: uint64
+    identityDeclarationsRefused*: uint64
+      ## `DeclareIdentity` frames refused: unreadable, on a connection that
+      ## does not own the session, an id that is not its content's, content
+      ## that is not canonical or out of bounds, a task whose repository was
+      ## not declared first, a redeclaration with other content, or past the
+      ## per-connection bound. One-way, so this count is the only report.
+    identityReferencesRefused*: uint64
+      ## Finishes naming a task not declared on their connection. The
+      ## execution's row is not written (and is charged to its run as a
+      ## lost observation); the finish itself is acknowledged.
       ## ``PressureReport`` messages refused (unreadable, or naming a session
       ## this connection did not register). Counted rather than answered:
       ## the message is one-way.

@@ -38,6 +38,10 @@ const
   TaskTag* = "runquota-task/1"
   ProjectTag* = "runquota-project/1"
 
+  MaxIdentityIdBytes* = 128
+    ## The longest id the wire carries: room for a content address (71
+    ## bytes) and for a later, longer version tag, but not for an
+    ## unbounded string a peer could make a daemon hold.
   MaxCanonicalRemoteBytes* = 512
   MaxTaskKindBytes* = 32
   MaxTaskNameBytes* = 512

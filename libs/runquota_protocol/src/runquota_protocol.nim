@@ -5,8 +5,10 @@ import runquota_protocol/client_namespaces
 import runquota_protocol/virtual_machines
 import runquota_codec
 import runquota_core
+import runquota_core/identity_ids
 
 export protocolTypes
+export identity_ids
 export client_namespaces
 export virtual_machines
 
@@ -20,7 +22,10 @@ const ClassSocketsServed* = defined(linux)
   ## each platform has to be shown to do before its daemon relies on it.
   ## Until then a daemon elsewhere announces `ClassesMinor` and keeps that
   ## minor's behaviour (the class block accepted on its one socket).
-const RqspProtocolMinor* = (when ClassSocketsServed: 19'u16 else: 19'u16)
+const RqspProtocolMinor* = (when ClassSocketsServed: 20'u16 else: 20'u16)
+  ## MINOR 20 (`IdentityMinor`) ON BOTH ARMS: a client may declare its
+  ## repositories and tasks and name a task in a finish, on every platform.
+  ##
   ## MINOR 19 (`MemoryPerSlotMinor`) ON BOTH ARMS: a ranged request may
   ## state its memory per slot, on every platform.
   ##
@@ -273,6 +278,18 @@ const MemoryPerSlotMinor* = 19'u16
   ## this minor and otherwise sends the reservation of the preferred width
   ## (`widthForPeer`). `ClientNarrowMinor`, reserved earlier, still takes the
   ## next free minor when it lands.
+const IdentityMinor* = 20'u16
+  ## The first daemon minor that understands identity declarations: the
+  ## one-way `DeclareIdentity` (kind 60) and a finish naming its task (bit
+  ## 8 of the `LeaseFinished` totals block). A client sends neither to an
+  ## older daemon, which closes the connection on an unknown kind and
+  ## refuses an unknown presence bit; there its executions carry no task,
+  ## as before. `ClientNarrowMinor`, reserved earlier, still takes the next
+  ## free minor when it lands.
+const MaxDeclaredIdentitiesPerConnection* = 4096
+  ## The most identities one connection may declare. The daemon keeps each
+  ## declaration's content for the connection's lifetime, so the number is
+  ## bounded per connection and further declarations are refused (counted).
 const RequesterRecordBit* = 1'u32
   ## Bit 0 of a request's requester flags word (`DaemonRunMinor`): from the
   ## grant on, the daemon's lease file names the REQUESTING CLIENT ITSELF as
@@ -366,6 +383,10 @@ proc announcedClientMinor*(desiredCapabilities: string): uint16 =
 proc messageKindFromWire*(value: uint16; kind: var RqspMessageKind): bool =
   if value < uint16(ord(low(RqspMessageKind))) or value > uint16(ord(high(
       RqspMessageKind))):
+    return false
+  # THE KIND ENUM HAS A HOLE: 58 and 59 are reserved for messages this build
+  # does not have, and converting one of them would name no kind at all.
+  if value in [58'u16, 59'u16]:
     return false
   kind = RqspMessageKind(int(value))
   true
@@ -1532,9 +1553,12 @@ const
     ## The launcher's memory-cap block (`MemoryCapMinor`).
   finishBlockIoProfile = 128'u32
     ## The tree's I/O series and block-I/O wait (`IoMinor`).
+  finishBlockTask = 256'u32
+    ## The task the execution ran, by id (`IdentityMinor`).
   finishBlockKnownBits = finishBlockTotals or finishBlockProfile or
     finishBlockWantExpected or finishBlockMemoryProfile or finishBlockIo or
-    finishBlockAfter or finishBlockMemoryCap or finishBlockIoProfile
+    finishBlockAfter or finishBlockMemoryCap or finishBlockIoProfile or
+    finishBlockTask
   finishIoWaitKnownBit = 1'u8
     ## The I/O section's flags byte: the wait was measured.
   finishCapReachedBit = 1'u8
@@ -1579,7 +1603,8 @@ proc readFinishMemoryCap(r: var BinaryReader; cap: var FinishMemoryCap): bool =
 
 proc writeFinishTotalsBlock(w: var BinaryWriter; totals: FinishTotals;
                             profile: CpuProfile; wantExpected: bool;
-                            sizing: FinishSizing; memoryCap: FinishMemoryCap) =
+                            sizing: FinishSizing; memoryCap: FinishMemoryCap;
+                            taskId: string) =
   ## The optional trailing block of `LeaseFinished` (`FinishTotalsMinor`):
   ## a u32 of presence bits, then the totals (bit 0) and the profile
   ## (bit 1). Written only when there is something in it, so a finish with
@@ -1599,6 +1624,9 @@ proc writeFinishTotalsBlock(w: var BinaryWriter; totals: FinishTotals;
   if memoryCap.present: bits = bits or finishBlockMemoryCap
   let sendsIo = sizing.ioProfile.present or sizing.ioProfile.waitKnown
   if sendsIo: bits = bits or finishBlockIoProfile
+  # An id longer than any content address is not one, and is not sent.
+  let sendsTask = taskId.len > 0 and taskId.len <= MaxIdentityIdBytes
+  if sendsTask: bits = bits or finishBlockTask
   if bits == 0'u32:
     return
   w.writeU32(bits)
@@ -1646,12 +1674,15 @@ proc writeFinishTotalsBlock(w: var BinaryWriter; totals: FinishTotals;
     w.writeU8(if sizing.ioProfile.waitKnown: finishIoWaitKnownBit else: 0'u8)
     w.writeU64(if sizing.ioProfile.waitKnown: sizing.ioProfile.waitMicros
                else: 0'u64)
+  if sendsTask:
+    w.writeString(taskId)
 
 proc readFinishTotalsBlock(r: var BinaryReader; totals: var FinishTotals;
                            profile: var CpuProfile;
                            wantExpected: var bool;
                            sizing: var FinishSizing;
-                           memoryCap: var FinishMemoryCap): bool =
+                           memoryCap: var FinishMemoryCap;
+                           taskId: var string): bool =
   ## Reads the block `writeFinishTotalsBlock` wrote. Refuses unknown
   ## presence bits, a profile with a zero interval, and a profile longer
   ## than `MaxCpuProfileSamples`: a bound the sender is required to keep is
@@ -1735,6 +1766,10 @@ proc readFinishTotalsBlock(r: var BinaryReader; totals: var FinishTotals;
     sizing.ioProfile.waitKnown = (flags and finishIoWaitKnownBit) != 0'u8
     sizing.ioProfile.waitMicros =
       if sizing.ioProfile.waitKnown: wait else: 0'u64
+  if (bits and finishBlockTask) != 0'u32:
+    # Bounded and non-empty: a present bit with no id names nothing.
+    if not r.readString(taskId): return false
+    if taskId.len == 0 or taskId.len > MaxIdentityIdBytes: return false
   true
 
 type LeaseFinishedDecode* = enum
@@ -1768,7 +1803,7 @@ proc encodeLeaseFinished*(msg: LeaseFinishedMessage): string =
   w.writeU32(msg.pressureEvents)
   w.writeDiagnostic(msg.diagnostic)
   w.writeFinishTotalsBlock(msg.totals, msg.cpuProfile,
-    msg.wantExpectedDuration, msg.sizing, msg.memoryCap)
+    msg.wantExpectedDuration, msg.sizing, msg.memoryCap, msg.taskId)
   w.data
 
 proc decodeLeaseFinished*(payload: string;
@@ -1801,9 +1836,10 @@ proc decodeLeaseFinished*(payload: string;
   var wantExpected = false
   var sizing = noFinishSizing()
   var memoryCap = FinishMemoryCap(present: false)
+  var taskId = ""
   if r.remaining != 0:
     if not r.readFinishTotalsBlock(totals, profile, wantExpected, sizing,
-        memoryCap):
+        memoryCap, taskId):
       return lfdMalformedPayload
   if r.remaining != 0: return lfdMalformedPayload
   var finish: LeaseFinish
@@ -1833,7 +1869,8 @@ proc decodeLeaseFinished*(payload: string;
     cpuProfile: profile,
     sizing: sizing,
     wantExpectedDuration: wantExpected,
-    memoryCap: memoryCap
+    memoryCap: memoryCap,
+    taskId: taskId
   )
   lfdOk
 
@@ -2855,6 +2892,60 @@ proc decodePressureReport*(payload: string;
   msg = PressureReportMessage(sessionId: sessionId(sessionRaw),
     queueOnly: (flags and pressureQueueOnlyBit) != 0'u32,
     wallMicros: wall, someMicros: some, fullMicros: full, waits: waits)
+  true
+
+proc encodeDeclareIdentity*(msg: DeclareIdentityMessage): string =
+  ## `session_id` (u64), `kind` (u8), `id`, then the kind's content: a
+  ## repository's `canonical_remote`, or a task's `repository_id`,
+  ## `task_kind` and `name`.
+  var w = writer()
+  w.writeU64(msg.sessionId.value)
+  w.writeU8(uint8(ord(msg.kind)))
+  w.writeString(msg.id)
+  case msg.kind
+  of ikRepository:
+    w.writeString(msg.canonicalRemote)
+  of ikTask:
+    w.writeString(msg.repositoryId)
+    w.writeString(msg.taskKind)
+    w.writeString(msg.name)
+  w.data
+
+proc decodeDeclareIdentity*(payload: string;
+                            msg: var DeclareIdentityMessage): bool =
+  ## Structural only: refuses an unknown kind, a string over its bound and
+  ## trailing bytes. Whether the id matches the content, and whether the
+  ## content is canonical, is the daemon's check (it is the one that keeps
+  ## the content), not the decoder's.
+  var r = reader(payload)
+  var sessionRaw: uint64
+  var kindRaw: uint8
+  var id: string
+  if not r.readU64(sessionRaw): return false
+  if not r.readU8(kindRaw): return false
+  if not r.readString(id): return false
+  if id.len > MaxIdentityIdBytes: return false
+  case kindRaw
+  of uint8(ord(ikRepository)):
+    var remote: string
+    if not r.readString(remote): return false
+    if remote.len > MaxCanonicalRemoteBytes: return false
+    if r.remaining != 0: return false
+    msg = DeclareIdentityMessage(sessionId: sessionId(sessionRaw), id: id,
+      kind: ikRepository, canonicalRemote: remote)
+  of uint8(ord(ikTask)):
+    var repository, taskKind, name: string
+    if not r.readString(repository): return false
+    if repository.len > MaxIdentityIdBytes: return false
+    if not r.readString(taskKind): return false
+    if taskKind.len > MaxTaskKindBytes: return false
+    if not r.readString(name): return false
+    if name.len > MaxTaskNameBytes: return false
+    if r.remaining != 0: return false
+    msg = DeclareIdentityMessage(sessionId: sessionId(sessionRaw), id: id,
+      kind: ikTask, repositoryId: repository, taskKind: taskKind, name: name)
+  else:
+    return false
   true
 
 proc encodeQueryPressure*(msg: QueryPressureMessage): string =

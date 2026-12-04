@@ -1,4 +1,4 @@
-import std/[options, os, tables, strutils, monotimes, times]
+import std/[options, os, sets, tables, strutils, monotimes, times]
 when defined(posix):
   from std/posix import EACCES, EPERM, ECONNREFUSED, ENOENT, ENOTDIR,
     ENAMETOOLONG, ETIMEDOUT, ECONNRESET, EPIPE, EAGAIN, Stat, lstat, errno,
@@ -1902,6 +1902,68 @@ proc reportPressure*(session: var RunQuotaSession;
   except CatchableError:
     false
 
+proc supportsIdentity*(client: RunQuotaClient): bool =
+  ## Whether the daemon understands identity declarations and a finish
+  ## naming its task: its `HelloOk` reported `IdentityMinor` or later.
+  client.capabilities.protocolMinor >= IdentityMinor
+
+proc sendDeclaration(session: var RunQuotaSession;
+                     msg: DeclareIdentityMessage): bool =
+  ## One one-way `DeclareIdentity`. A failed write is a lost declaration:
+  ## the id is then not cached, so the next `declareTask` sends it again.
+  inc session.client[].nextRequestId
+  let requestId = session.client[].nextRequestId
+  try:
+    session.client[].connection.sendFrame(
+      encodeFrame(rqDeclareIdentity, FrameFlagRequest, requestId,
+        encodeDeclareIdentity(msg)))
+    true
+  except CatchableError:
+    false
+
+proc declareTask*(session: var RunQuotaSession; canonicalRemote, kind,
+                  name: string): string =
+  ## The id of the task ``kind``/``name`` in the repository whose canonical
+  ## remote is ``canonicalRemote`` (``canonicalRemote``/``localRemote`` in
+  ## `runquota_core/identity_ids`, or "" for the empty repository), for a
+  ## ``finish(taskId = ...)``. The repository's and then the task's content
+  ## are declared to the daemon the first time this connection names them,
+  ## and only the ids are sent after that.
+  ##
+  ## ONE-WAY, as ``reportPressure`` is: nothing is read back, so declaring
+  ## adds no round trip. Returns "" -- name no task -- when the daemon is
+  ## below ``IdentityMinor``, when the content is not canonical or is out of
+  ## bounds (the daemon would refuse it, and then refuse the execution that
+  ## named it), when this connection has declared as many identities as a
+  ## daemon keeps, or when a declaration could not be written.
+  if not session.active or session.client.isNil or
+      not session.client[].supportsIdentity():
+    return ""
+  if not isCanonicalRemote(canonicalRemote) or
+      not validTaskContent(kind, name):
+    return ""
+  let repository = repositoryId(canonicalRemote)
+  let task = taskId(repository, kind, name)
+  let client = session.client
+  if task in client[].declaredIdentities:
+    return task
+  let needed = (if repository in client[].declaredIdentities: 1 else: 2)
+  if client[].declaredIdentities.len + needed >
+      MaxDeclaredIdentitiesPerConnection:
+    return ""
+  if repository notin client[].declaredIdentities:
+    if not session.sendDeclaration(DeclareIdentityMessage(
+        sessionId: session.id, id: repository, kind: ikRepository,
+        canonicalRemote: canonicalRemote)):
+      return ""
+    client[].declaredIdentities.incl(repository)
+  if not session.sendDeclaration(DeclareIdentityMessage(
+      sessionId: session.id, id: task, kind: ikTask,
+      repositoryId: repository, taskKind: kind, name: name)):
+    return ""
+  client[].declaredIdentities.incl(task)
+  task
+
 proc queryPressure*(client: var RunQuotaClient; scope = psAll;
                     groupName = ""; timeoutMs = 0): string =
   ## The daemon's build-wait pressure figures as JSON (`QueryPressure`).
@@ -1983,7 +2045,8 @@ proc finish*(lease: var RunQuotaLease; outcome = succeeded();
              cpuProfile = noCpuProfile();
              askExpectedDuration = false;
              sizing = noFinishSizing();
-             memoryCap = FinishMemoryCap(present: false)) =
+             memoryCap = FinishMemoryCap(present: false);
+             taskId = "") =
   ## Report how this execution ended, and free what it held.
   ##
   ## ONE PARAMETER SAYS WHY IT ENDED, and it is a ``LeaseFinish``. It used
@@ -2016,6 +2079,11 @@ proc finish*(lease: var RunQuotaLease; outcome = succeeded();
   ## only to a daemon at ``MemoryCapMinor``, which is also the first that
   ## reads ``lfCapExceeded`` (``finishForDaemon`` says what an older one is
   ## told instead).
+  ##
+  ## ``taskId`` names the task this execution ran, as ``declareTask``
+  ## returned it on this connection; sent only to a daemon at
+  ## ``IdentityMinor``. A task not declared on this connection costs the
+  ## execution's row (counted by the daemon), never the finish.
   if not lease.active:
     return
   let capSupported = lease.session[].client[].supportsMemoryCap()
@@ -2041,7 +2109,8 @@ proc finish*(lease: var RunQuotaLease; outcome = succeeded();
              else: sizing),
     wantExpectedDuration: asks,
     memoryCap: (if capSupported: memoryCap
-                else: FinishMemoryCap(present: false))
+                else: FinishMemoryCap(present: false)),
+    taskId: (if lease.session[].client[].supportsIdentity(): taskId else: "")
   )
   let requestId = lease.session[].client[].requestFrame(rqLeaseFinished,
       encodeLeaseFinished(msg))

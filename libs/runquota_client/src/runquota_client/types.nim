@@ -1,4 +1,4 @@
-import std/tables
+import std/[sets, tables]
 
 import runquota_core
 import runquota_codec
@@ -38,6 +38,10 @@ type
       ## `DaemonRunMinor`); 0 for a daemon that names no run. Carried by
       ## every lease reference this client hands across a connection
       ## (`parentLeaseReference`).
+    declaredIdentities*: HashSet[string]
+      ## The repository and task ids this connection has declared
+      ## (`declareTask`). A declaration lasts as long as its connection, so
+      ## the cache belongs to the connection and a reconnect starts empty.
     socketClass*: string
       ## The reservation class whose socket this client connected to
       ## (`connectForClass`), or "" for the shared socket. The daemon's

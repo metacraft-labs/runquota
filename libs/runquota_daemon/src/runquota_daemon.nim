@@ -3326,6 +3326,12 @@ proc statusJson(daemon: RunQuotaDaemon): string =
   base & ",\"host_id\":" & daemon.hostIdJson() &
     "," & daemon.admission.rejectedJson() &
     ",\"admission_passes_abandoned\":" & $daemon.passesAbandoned &
+    # Identity declarations (one-way) and finishes naming an undeclared
+    # task: the only place either refusal is reported.
+    ",\"identity_declarations_refused\":" &
+      $daemon.identityDeclarationsRefused &
+    ",\"identity_references_refused\":" &
+      $daemon.identityReferencesRefused &
     "," & daemon.admission.waitJson() &
     "," & daemon.budgetAndReservedJson() &
     ",\"admission_max_wait_millis\":" &
@@ -5198,7 +5204,8 @@ proc afterExecutionIds(daemon: RunQuotaDaemon; lease: LeaseRow;
   some(ids)
 
 proc captureObservation(daemon: var RunQuotaDaemon; lease: LeaseRow;
-                        finish: LeaseFinishedMessage) =
+                        finish: LeaseFinishedMessage;
+                        task = none(TaskIdentity)) =
   ## Appends one immutable execution row. In-memory only: the enqueue takes
   ## an uncontended lock and returns, and a background thread does the IO
   ## so recording never blocks the work. A dropped row is counted, never
@@ -5312,7 +5319,12 @@ proc captureObservation(daemon: var RunQuotaDaemon; lease: LeaseRow;
       else: none(int64),
     ioWriteBytes:
       if finish.sizing.io.known: some(clientInt64(finish.sizing.io.writeBytes))
-      else: none(int64)
+      else: none(int64),
+    # THE TASK, AS DECLARED ON THE FINISHING CONNECTION. The store computes
+    # its id and queues the task's and its repository's insert-or-ignore in
+    # this row's own queue entry, so the row never depends on what the
+    # store already holds.
+    task: task
   ))
   # REFUSED BY THE QUEUE: full, or capture inactive. The writer counts it
   # daemon-wide; the run is charged here, because only this call knows
@@ -5325,6 +5337,54 @@ proc ownsSession(context: ConnectionContext; sessionId: uint64): bool =
     if id.value == sessionId:
       return true
   false
+
+proc applyIdentityDeclaration(daemon: RunQuotaDaemon;
+                              context: var ConnectionContext;
+                              msg: DeclareIdentityMessage): bool =
+  ## Keeps one declared identity for this connection, or refuses it.
+  ##
+  ## THE DAEMON CHECKS WHAT IT CAN. The id must be the content address of
+  ## the content (``runquota_core/identity_ids``), a remote must be one
+  ## that canonicalizing again leaves unchanged (or ``local:`` and a commit
+  ## hash, or empty), and a task's kind and name must be within their
+  ## bounds. It cannot check which remote the client chose, or that a
+  ## ``local:`` hash is really the root; a client that chooses differently
+  ## splits one repository across two ids, in the visible direction.
+  ##
+  ## A TASK NEEDS ITS REPOSITORY DECLARED HERE FIRST: the store writes the
+  ## repository's row with the task's, and only content declared on this
+  ## connection is written. The same id with the same content changes
+  ## nothing; with other content it is refused (it cannot happen without a
+  ## hash collision or a client that lies about one of them).
+  if not context.ownsSession(msg.sessionId.value) or
+      not daemon.sessions.hasKey(msg.sessionId.value):
+    return false
+  let held = context.declaredRepositories.len + context.declaredTasks.len
+  case msg.kind
+  of ikRepository:
+    if not isCanonicalRemote(msg.canonicalRemote) or
+        repositoryId(msg.canonicalRemote) != msg.id:
+      return false
+    if context.declaredRepositories.hasKey(msg.id):
+      return context.declaredRepositories[msg.id] == msg.canonicalRemote
+    if held >= MaxDeclaredIdentitiesPerConnection:
+      return false
+    context.declaredRepositories[msg.id] = msg.canonicalRemote
+    true
+  of ikTask:
+    if not validTaskContent(msg.taskKind, msg.name) or
+        not context.declaredRepositories.hasKey(msg.repositoryId) or
+        taskId(msg.repositoryId, msg.taskKind, msg.name) != msg.id:
+      return false
+    let task = TaskIdentity(
+      canonicalRemote: context.declaredRepositories[msg.repositoryId],
+      kind: msg.taskKind, name: msg.name)
+    if context.declaredTasks.hasKey(msg.id):
+      return context.declaredTasks[msg.id] == task
+    if held >= MaxDeclaredIdentitiesPerConnection:
+      return false
+    context.declaredTasks[msg.id] = task
+    true
 
 proc toDeclaration(msg: DeclareExtensionMessage): ExtensionDeclaration =
   ExtensionDeclaration(
@@ -8411,7 +8471,22 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     # whose launcher's totals already include it.
     if lease.parentLeaseId == 0'u64:
       daemon.capacity.noteFinish(lease.groupKey, msg.totals, monoMillis())
-    daemon.captureObservation(lease, msg)
+    # A FINISH NAMING A TASK NOT DECLARED ON THIS CONNECTION costs the
+    # execution's ROW, not the finish: the store may only write a task's
+    # row from content declared on the connection that names it, and a row
+    # pointing at a task nobody described would be a reference to nothing.
+    # The loss is counted twice over -- daemon-wide, and against the run,
+    # whose end record then says it is incomplete.
+    if msg.taskId.len == 0:
+      daemon.captureObservation(lease, msg)
+    elif context.declaredTasks.hasKey(msg.taskId):
+      daemon.captureObservation(lease, msg,
+        some(context.declaredTasks[msg.taskId]))
+    else:
+      inc daemon.identityReferencesRefused
+      if daemon.observationCaptureEnabled and
+          daemon.observationRunIds.hasKey(lease.sessionId.value):
+        daemon.noteRunLoss(lease.sessionId.value)
     # THE KEY IS MARKED DIRTY, NOT PUBLISHED. Ordered after
     # `captureObservation` because the aggregate must include the run that
     # triggered it, and the publisher's flush is what makes that true; but
@@ -8472,6 +8547,14 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       inc daemon.pressureReportsRefused
       return
     daemon.applyPressureReport(msg)
+  of rqDeclareIdentity:
+    # ONE-WAY, like ``rqPressureReport``: a declaration must not add a
+    # round trip, so nothing is answered on any path and a refusal is
+    # counted (``identity_declarations_refused`` in the status).
+    var msg: DeclareIdentityMessage
+    if not decodeDeclareIdentity(frame.payload, msg) or
+        not daemon.applyIdentityDeclaration(context, msg):
+      inc daemon.identityDeclarationsRefused
   of rqQueryPressure:
     # Read-only, and answered on any connection, as `status` is: the
     # figures are per host and per group, the same ones the capacity
