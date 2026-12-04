@@ -132,7 +132,7 @@ pragma user_version = 11;
 
     let store = openObservationStore(path)
     check store.status == ssOpen
-    check userVersion(path) == 12
+    check userVersion(path) == spineSchemaVersion
 
     # Hardware: one row per distinct hash, one pair per (host, hash), the
     # pair's first_seen the earliest valid_from.
@@ -246,7 +246,7 @@ pragma user_version = 11;
       "name = 'host_profiles';") == "1"
     # With the store's own prelude the same store migrates.
     check openObservationStore(path).status == ssOpen
-    check userVersion(path) == 12
+    check userVersion(path) == spineSchemaVersion
 
 suite "identity rows are written with the events":
   test "a run writes its project, an execution its task and repository":
@@ -629,7 +629,7 @@ insert into runs (run_id, host_id, tool, tool_version, invocation_kind,
 pragma user_version = 11;
 """).ok
     check openObservationStore(path).status == ssOpen
-    check userVersion(path) == 12
+    check userVersion(path) == spineSchemaVersion
     check scalar(path, "select name from projects;") == "ok"
     check scalar(path, "select count(*) from runs where project_id is null;") ==
       "2"
@@ -756,7 +756,7 @@ insert into runs (run_id, host_id, tool, tool_version, invocation_kind,
 pragma user_version = 11;
 """).ok
     check openObservationStore(path).status == ssOpen
-    check userVersion(path) == 12
+    check userVersion(path) == spineSchemaVersion
     check scalar(path, "select owner_uid from runs where run_id = 'owned';") ==
       "1000"
     check scalar(path, "select count(*) from sqlite_master where type = " &

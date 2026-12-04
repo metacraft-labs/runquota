@@ -251,6 +251,14 @@ type
     owner*: string
     tableName*: string
     registeredAtUnixMillis*: int64
+    ladder*: string
+      ## The registered ladder's steps up to ``schemaVersion``, in the one
+      ## byte form of ``runquota_ladder.encodeLadder`` (schema version 13).
+      ## Empty when none is recorded: an extension registered while ladders
+      ## were SQL text, until a data-form declaration of it records one.
+    ladderDigest*: string
+      ## ``sha256:`` and the 64 lowercase hex digits of the SHA-256 of
+      ## ``ladder``; empty exactly when ``ladder`` is.
 
   PrincipalKind* = enum
     ## What a ``users`` row's owner id was derived from.

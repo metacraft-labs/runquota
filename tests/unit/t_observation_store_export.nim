@@ -131,39 +131,20 @@ const
   vendorExtension = "m16x_vendor"
   fixtureOwner = "runquota-m16"
 
-  knownDdl = """
-create table ext_m16x_action (
-  host_id text not null,
-  execution_id text not null,
-  action_label text,
-  branch_label text,
-  log_path text,
-  wall_millis integer,
-  weight real,
-  primary key (host_id, execution_id),
-  foreign key (host_id, execution_id)
-    references executions(host_id, execution_id)
-);
-"""
-
-  vendorDdl = """
-create table ext_m16x_vendor (
-  host_id text not null,
-  execution_id text not null,
-  vendor_path text not null,
-  primary key (host_id, execution_id),
-  foreign key (host_id, execution_id)
-    references executions(host_id, execution_id)
-);
-"""
 
 proc knownDeclaration(): ExtensionDeclaration =
   ExtensionDeclaration(extensionId: knownExtension, owner: fixtureOwner,
-    schemaVersion: 1, migrations: @[knownDdl])
+    schemaVersion: 1, steps: @[@[createTable([
+      ladderColumn("action_label", lctText),
+      ladderColumn("branch_label", lctText),
+      ladderColumn("log_path", lctText),
+      ladderColumn("wall_millis", lctInteger),
+      ladderColumn("weight", lctReal)])]])
 
 proc vendorDeclaration(): ExtensionDeclaration =
   ExtensionDeclaration(extensionId: vendorExtension, owner: fixtureOwner,
-    schemaVersion: 1, migrations: @[vendorDdl])
+    schemaVersion: 1, steps: @[@[createTable([
+      ladderColumn("vendor_path", lctText, required = true)])]])
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -1125,13 +1106,20 @@ create table ext_m16x_rowidless (
     references executions(host_id, execution_id)
 ) without rowid;
 """
+    # A WITHOUT ROWID extension table can no longer be DECLARED -- ladders
+    # are data and the composer writes ordinary tables -- but a store an
+    # older RunQuota wrote, when a ladder was SQL text, can still hold one,
+    # and export must still refuse to half-redact it. The table and its
+    # registry row are written here as that older daemon wrote them.
     let store = openObservationStore(local)
     check store.captureEnabled
+    check runSqlite(local, rowidlessDdl &
+      "insert into extension_registry (extension_id, schema_version, " &
+      "owner, table_name, registered_at_unix_millis) values (" &
+      encodeText(rowidlessId) & ", 1, " & encodeText(fixtureOwner) & ", " &
+      encodeText(extensionTableName(rowidlessId)) & ", 1000);").ok
     let declaration = ExtensionDeclaration(extensionId: rowidlessId,
-      owner: fixtureOwner, schemaVersion: 1, migrations: @[rowidlessDdl])
-    # The declaration is ACCEPTED — this is a legal extension, not a
-    # malformed one, which is what makes the refusal below load-bearing.
-    check store.declareExtension(declaration) == eoCreated
+      owner: fixtureOwner, schemaVersion: 1)
     check store.insertExtensionRow(declaration, ExtensionRow(
       hostId: localHost, executionId: "exec-1", columns: @["label"],
       values: @[extText(secretAbsolutePath)])) == ewWritten

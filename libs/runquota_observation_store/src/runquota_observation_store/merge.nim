@@ -127,6 +127,10 @@ type
       ## An owner the two stores disagree about: the same ``owner_uid``
       ## derived from two different principals (a hash collision), or a
       ## source execution naming an owner with no ``users`` row.
+    moRefusedLadderConflict = "refused-ladder-conflict"
+      ## An extension both registries recorded a ladder for, whose ladders
+      ## differ over the versions both cover: one id and version name one
+      ## schema, so the two tables hold different products' facts.
     moFailed = "failed"
 
   MergeReport* = object
@@ -307,6 +311,63 @@ proc ownerDetail*(destinationPath, sourcePath: string): string =
     return "source owners could not be read"
   if unowned > 0:
     return $unowned & " source execution(s) name an owner with no users row"
+  ""
+
+proc ladderConflictDetail*(destinationPath, sourcePath: string): string =
+  ## Empty means no extension's recorded ladder differs between the two
+  ## stores. Anything else is the text of the refusal, naming each such
+  ## extension with both stores' versions and digests.
+  ##
+  ## Each registry keeps the ladder up to its own version, so the two are
+  ## compared on the steps both cover: a store at version 2 and one at 3 of
+  ## the same ladder agree, and an extension only one store recorded a
+  ## ladder for (registered while ladders were SQL text) conflicts with
+  ## nothing. A recorded ladder that does not decode is reported, never
+  ## read as agreeing.
+  ##
+  ## THE LADDERS ARE COMPARED, NEVER THE STORED DIGESTS. A source is a file
+  ## from elsewhere: its digest column could be copied from the
+  ## destination's beside another ladder, or be NULL beside a ladder (a
+  ## CHECK is not re-verified by ``quick_check``). The digests named in a
+  ## refusal are recomputed here from the bytes compared.
+  let attach = "attach database " & encodeText(sourcePath) & " as src;\n"
+  let outcome = runSqlite(destinationPath, attach &
+    "select m.extension_id || '|' || m.schema_version || '|' || " &
+    "hex(m.ladder) || '|' || s.schema_version || '|' || hex(s.ladder) " &
+    "from main.extension_registry m join src.extension_registry s on " &
+    "s.extension_id = m.extension_id where m.ladder is not null and " &
+    "s.ladder is not null and cast(m.ladder as blob) <> " &
+    "cast(s.ladder as blob) order by m.extension_id;")
+  if not outcome.ok:
+    return "extension registries could not be read: " &
+      outcome.error.strip()
+  var conflicts: seq[string] = @[]
+  for line in outcome.output.splitLines():
+    if line.len == 0:
+      continue
+    let fields = line.split('|')
+    if fields.len != 5:
+      return "extension registries could not be read"
+    var hereBytes, thereBytes: string
+    try:
+      hereBytes = parseHexStr(fields[2])
+      thereBytes = parseHexStr(fields[4])
+    except ValueError:
+      return "extension registries could not be read"
+    var here, there: seq[LadderStep]
+    var agree = false
+    if decodeLadder(hereBytes, here) and decodeLadder(thereBytes, there):
+      let shared = min(here.len, there.len)
+      agree = encodeLadder(here[0 ..< shared]) ==
+        encodeLadder(there[0 ..< shared])
+    if not agree:
+      conflicts.add(fields[0] & ": version " & fields[1] & " " &
+        ladderDigest(hereBytes) & " here, version " & fields[3] & " " &
+        ladderDigest(thereBytes) & " in the source")
+  if conflicts.len > 0:
+    return $conflicts.len & " extension(s) declared with another ladder in " &
+      "each store (" & conflicts.join("; ") & "); one id and version name " &
+      "one schema"
   ""
 
 proc nameRank(table: string): string =
@@ -649,6 +710,13 @@ proc mergeObservationStore*(destination: ObservationStore;
     # REFUSED BEFORE ANYTHING IS WRITTEN, like the host dimension above.
     result.outcome = moRefusedOwners
     result.detail = owners
+    return
+
+  let ladders = ladderConflictDetail(destination.path, sourcePath)
+  if ladders.len > 0:
+    # REFUSED BEFORE ANYTHING IS WRITTEN, like the host dimension above.
+    result.outcome = moRefusedLadderConflict
+    result.detail = ladders
     return
 
   let before = mergeCounts(destination.path)

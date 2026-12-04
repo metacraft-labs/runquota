@@ -200,14 +200,8 @@ proc mintIdentity(identityFile: string): string =
   result = opaqueId("host-")
   writeFile(identityFile, result & "\n")
 
-proc extensionDdl(): string =
-  "create table " & extensionTableName(probeExtension) & " (\n" &
-  "  host_id text not null,\n" &
-  "  execution_id text not null,\n" &
-  "  probe_payload text not null,\n" &
-  "  primary key (host_id, execution_id),\n" &
-  "  foreign key (host_id, execution_id)\n" &
-  "    references executions(host_id, execution_id)\n);"
+proc extensionSteps(): seq[LadderStep] =
+  @[@[createTable([ladderColumn("probe_payload", lctText, required = true)])]]
 
 proc seedStore(path, hostId: string; executions: int; firstStartedAt: int64;
                withExtension = true) =
@@ -231,7 +225,7 @@ proc seedStore(path, hostId: string; executions: int; firstStartedAt: int64;
   if withExtension:
     doAssert store.declareExtension(ExtensionDeclaration(
       extensionId: probeExtension, owner: "runquota-m15r", schemaVersion: 1,
-      migrations: @[extensionDdl()])) == eoCreated
+      steps: extensionSteps())) == eoCreated
 
   var sql = "begin immediate;\n"
   for i in 0 ..< executions:

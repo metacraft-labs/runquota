@@ -1,0 +1,6 @@
+version = "0.1.0"
+author = "Metacraft Labs"
+description = "RunQuota extension ladders as data, and the composer that writes their DDL"
+license = "MIT"
+srcDir = "src"
+requires "nim >= 2.2.0"

@@ -11,7 +11,7 @@
 ## registered in ``extension_registry``.
 
 const
-  spineSchemaVersion* = 12'i64
+  spineSchemaVersion* = 13'i64
     ## The schema version this build understands. A database whose
     ## ``user_version`` exceeds it is REFUSED, never degraded (see
     ## ``openObservationStore``).
@@ -954,9 +954,28 @@ drop table temp.v12_guard;
 drop table temp.v12_project_ids;
 """
 
+  # VERSION 13: THE REGISTRY KEEPS EACH EXTENSION'S LADDER. A declaration
+  # is data (``runquota_ladder``), so the store can keep what was declared:
+  # the steps up to the registered version in their one byte form, and the
+  # SHA-256 of that form. The ladder is what an export policy reads a
+  # column's RELEASABLE mark from; the digest is what lets a second
+  # declaration of one id and version, or a merge, be told it names another
+  # schema (``refused-ladder-conflict``). Both stay NULL for an extension
+  # registered while ladders were SQL text, which recorded no ladder; the
+  # next data-form declaration of it records one. The CHECK keeps the pair
+  # together and the digest in the identity style.
+  migrationV13 = """
+alter table extension_registry add column ladder blob;
+alter table extension_registry add column ladder_digest text
+  check ((ladder_digest is null) = (ladder is null)
+    and (ladder_digest is null or (length(ladder_digest) = 71
+      and substr(ladder_digest, 1, 7) = 'sha256:')));
+"""
+
   migrations* = [migrationV1, migrationV2, migrationV3, migrationV4,
                  migrationV5, migrationV6, migrationV7, migrationV8,
-                 migrationV9, migrationV10, migrationV11, migrationV12]
+                 migrationV9, migrationV10, migrationV11, migrationV12,
+                 migrationV13]
     ## Index ``i`` migrates ``user_version`` ``i`` to ``i + 1``.
 
 static:

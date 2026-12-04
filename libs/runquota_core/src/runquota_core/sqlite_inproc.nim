@@ -171,6 +171,11 @@ type
   ExtendedCodes = proc (db: Db; onoff: cint): cint {.cdecl, gcsafe.}
   LibVersion = proc (): cstring {.cdecl, gcsafe.}
   LibInt = proc (): cint {.cdecl, gcsafe.}
+  AuthorizerCallback = proc (userData: pointer; action: cint;
+                             a1, a2, a3, a4: cstring): cint {.cdecl, gcsafe.}
+  SetAuthorizer = proc (db: Db; callback: AuthorizerCallback;
+                        userData: pointer): cint {.cdecl, gcsafe.}
+  LimitFn = proc (db: Db; id: cint; newValue: cint): cint {.cdecl, gcsafe.}
 
 var
   sqlOpen: OpenV2
@@ -200,6 +205,8 @@ var
   sqlLibVersion: LibVersion
   sqlLibVersionNumber: LibInt
   sqlThreadsafe: LibInt
+  sqlSetAuthorizer: SetAuthorizer
+  sqlLimit: LimitFn
   libraryLoaded = false
   libraryReportBuffer: array[1024, char]
     ## Which library was loaded, or why none was. A fixed buffer and not a
@@ -260,6 +267,8 @@ proc loadFrom(path: string; problem: var string): bool =
   bindSym(sqlLibVersion, "sqlite3_libversion")
   bindSym(sqlLibVersionNumber, "sqlite3_libversion_number")
   bindSym(sqlThreadsafe, "sqlite3_threadsafe")
+  bindSym(sqlSetAuthorizer, "sqlite3_set_authorizer")
+  bindSym(sqlLimit, "sqlite3_limit")
   let version = int(sqlLibVersionNumber())
   if version < minimumSqliteVersion:
     problem = path & ": SQLite " & $sqlLibVersion() & " is older than " &
@@ -803,6 +812,42 @@ proc rollbackIfOpen(db: Db) =
   if not db.isNil and sqlGetAutocommit(db) == 0:
     discard execSimple(db, "rollback")
 
+proc execScript(db: Db; sql: string; output: var string): SqlOutcome =
+  ## Runs a script of SQL text on an open connection, statement by
+  ## statement, stopping at the first that fails, every row of every
+  ## statement appended to ``output``.
+  var remaining = 0
+  let text = cstring(sql)
+  var cursor = text
+  let total = sql.len
+  while true:
+    remaining = total - (cast[int](cursor) - cast[int](text))
+    if remaining <= 0:
+      break
+    var stmt: Stmt = nil
+    var tail: cstring = nil
+    # THE LENGTH INCLUDES THE TERMINATOR (a Nim string is NUL-terminated).
+    # Without it SQLite cannot tell the text is terminated and copies the
+    # whole remainder before compiling one statement, which made a script
+    # of N statements cost O(N^2): a seeded store of a hundred thousand
+    # rows took minutes to write.
+    if sqlPrepare(db, cursor, cint(remaining + 1), addr stmt, addr tail) !=
+        SQLITE_OK:
+      return failure(db, "")
+    if tail.isNil or tail == cursor:
+      if not stmt.isNil:
+        discard sqlFinalize(stmt)
+      break
+    cursor = tail
+    if stmt.isNil:
+      # Whitespace or a comment: nothing to run.
+      continue
+    let stepped = stepAll(db, stmt, output)
+    discard sqlFinalize(stmt)
+    if not stepped.ok:
+      return stepped
+  SqlOutcome(ok: true)
+
 proc runSqlScript*(path, sql: string): SqlOutcome {.gcsafe.} =
   ## Runs a script of SQL text against ``path`` on a fresh connection, the
   ## way the ``sqlite3`` tool ran it with ``-batch -bail``: statement by
@@ -820,43 +865,202 @@ proc runSqlScript*(path, sql: string): SqlOutcome {.gcsafe.} =
       return
     defer: closeConnection(db)
     var output = ""
-    var remaining = 0
-    let text = cstring(sql)
-    var cursor = text
-    let total = sql.len
-    while true:
-      remaining = total - (cast[int](cursor) - cast[int](text))
-      if remaining <= 0:
-        break
-      var stmt: Stmt = nil
-      var tail: cstring = nil
-      # THE LENGTH INCLUDES THE TERMINATOR (a Nim string is NUL-terminated).
-      # Without it SQLite cannot tell the text is terminated and copies the
-      # whole remainder before compiling one statement, which made a script
-      # of N statements cost O(N^2): a seeded store of a hundred thousand
-      # rows took minutes to write.
-      if sqlPrepare(db, cursor, cint(remaining + 1), addr stmt, addr tail) !=
-          SQLITE_OK:
-        result = failure(db, "")
-        result.output = output
-        return
-      if tail.isNil or tail == cursor:
-        if not stmt.isNil:
-          discard sqlFinalize(stmt)
-        break
-      cursor = tail
-      if stmt.isNil:
-        # Whitespace or a comment: nothing to run.
-        continue
-      let stepped = stepAll(db, stmt, output)
-      discard sqlFinalize(stmt)
-      if not stepped.ok:
-        # The close in the ``defer`` rolls back whatever was open, exactly as
-        # the tool's exit did.
-        result = stepped
-        result.output = output
-        return
-    result = SqlOutcome(ok: true, output: output)
+    result = execScript(db, sql, output)
+    # On a failure the close in the ``defer`` rolls back whatever was open,
+    # exactly as the tool's exit did.
+    result.output = output
+
+# ---------------------------------------------------------------------------
+# The guard on an extension declaration
+# ---------------------------------------------------------------------------
+#
+# An extension's DDL is composed by RunQuota from a declaration's data, so it
+# can only ever create, alter and index the extension's own table. The guard
+# below is the SECOND line: should the composer ever produce a statement that
+# reaches past that table, SQLite refuses to compile it. It is an authorizer
+# (https://www.sqlite.org/c3ref/set_authorizer.html) installed only around the
+# composed steps, on a connection that may attach no database
+# (SQLITE_LIMIT_ATTACHED = 0, https://www.sqlite.org/c3ref/c_limit_attached.html).
+
+const
+  SQLITE_DENY = 1.cint
+  SQLITE_LIMIT_ATTACHED = 7.cint
+  authCreateIndex = 1.cint
+  authCreateTable = 2.cint
+  authDelete = 9.cint
+  authInsert = 18.cint
+  authRead = 20.cint
+  authSelect = 21.cint
+  authUpdate = 23.cint
+  authAlterTable = 26.cint
+  authReindex = 27.cint
+  authFunction = 31.cint
+  authPragma = 19.cint
+
+type
+  DeclarationGuard = object
+    table: string
+      ## The one table the guarded statements may create, alter or index.
+    denied: string
+      ## The first action refused, for the error report.
+
+proc isSchemaTable(name: string): bool =
+  name in ["sqlite_master", "sqlite_schema"]
+
+proc guardDecision(guard: var DeclarationGuard; action: cint;
+                   a1, a2: string): bool =
+  ## Whether one action may run. Everything not listed is refused: attach
+  ## and detach, pragmas, transaction and savepoint control, triggers,
+  ## views, functions, and every write to a table other than the
+  ## extension's own and the schema rows its own DDL writes.
+  case action
+  of authCreateTable:
+    a1 == guard.table
+  of authCreateIndex:
+    # a1 is the index, a2 the table it indexes: one of the extension's own
+    # named indexes, or the automatic index SQLite creates for the table's
+    # composite primary key.
+    a2 == guard.table and (a1.startsWith(guard.table & "__") or
+      a1.startsWith("sqlite_autoindex_" & guard.table & "_"))
+  of authReindex:
+    # a1 is the index SQLite fills after creating it.
+    a1.startsWith(guard.table & "__") or
+      a1.startsWith("sqlite_autoindex_" & guard.table & "_")
+  of authFunction:
+    # a2 is the function. Only the side-effect-free built-ins SQLite's own
+    # ALTER TABLE ADD COLUMN statement was measured to call while it
+    # rewrites the table's schema text and checks a constrained column
+    # (`printf`, `substr`, `length`, `glob`); never load_extension or any
+    # function an application registered.
+    a2.toLowerAscii in ["printf", "substr", "length", "glob"]
+  of authPragma:
+    # Only `quick_check` of the extension's own table (a1 is the pragma,
+    # a2 its argument), which ALTER TABLE ADD COLUMN runs itself; a
+    # `pragma` statement of any other kind or argument is refused.
+    a1.toLowerAscii == "quick_check" and a2 == guard.table
+  of authAlterTable:
+    # a1 is the database, a2 the table.
+    a1 == "main" and a2 == guard.table
+  of authInsert, authUpdate, authDelete:
+    # The schema rows SQLite itself writes for the DDL above.
+    isSchemaTable(a1)
+  of authRead:
+    # The extension's own table, the schema rows, and the read-only
+    # `pragma quick_check` that ALTER TABLE ADD COLUMN runs (as the
+    # table-valued `pragma_quick_check`) when the column carries a
+    # constraint.
+    a1 == guard.table or isSchemaTable(a1) or a1 == "pragma_quick_check"
+  of authSelect:
+    # A SELECT action authorizes nothing by itself; every table it would
+    # touch is checked by its own READ.
+    true
+  else:
+    false
+
+proc declarationAuthorizer(userData: pointer; action: cint;
+                           a1, a2, a3, a4: cstring): cint {.cdecl, gcsafe.} =
+  {.cast(gcsafe).}:
+    let guard = cast[ptr DeclarationGuard](userData)
+    let first = if a1.isNil: "" else: $a1
+    let second = if a2.isNil: "" else: $a2
+    if guardDecision(guard[], action, first, second):
+      return SQLITE_OK
+    if guard[].denied.len == 0:
+      guard[].denied = "action " & $action & " (" & first & ", " & second & ")"
+    SQLITE_DENY
+
+proc expressionRefusal*(sql, table: string): string =
+  ## Why composed extension DDL carries an expression the guard cannot see,
+  ## or "" when it carries none.
+  ##
+  ## THE AUTHORIZER IS NOT ASKED ABOUT EVERYTHING. SQLite stores the DEFAULT
+  ## and CHECK of an `alter table ... add column` as schema text and runs
+  ## them later, on whichever connection inserts a row, without asking
+  ## this connection's authorizer about the functions in them; measured
+  ## with `default (randomblob(5))` and `default (load_extension(...))`,
+  ## both accepted. RunQuota's composer writes only literals there, so the
+  ## rule is: outside string literals, every `(` opens one of the
+  ## composer's own constructs -- the column list of `create table <table>`
+  ## or of `on <table>`, `check (`, `in (`, `primary key (`,
+  ## `foreign key (` or `references executions(` -- and nothing else, and
+  ## no `select` appears outside a literal. A function call or a subquery
+  ## is something else.
+  var i = 0
+  var previous = ""
+  while i < sql.len:
+    let c = sql[i]
+    if c == '\'':
+      # A string literal: skip it, its doubled quotes included.
+      inc i
+      while i < sql.len:
+        if sql[i] == '\'':
+          if i + 1 < sql.len and sql[i + 1] == '\'':
+            i += 2
+            continue
+          break
+        inc i
+      inc i
+      previous = "'"
+    elif c in {'a' .. 'z', 'A' .. 'Z', '_', '0' .. '9'}:
+      var j = i
+      while j < sql.len and sql[j] in {'a' .. 'z', 'A' .. 'Z', '_', '0' .. '9', '.'}:
+        inc j
+      previous = sql[i ..< j].toLowerAscii
+      if previous == "select":
+        # The composer writes no query anywhere; a subquery in a CHECK or a
+        # DEFAULT is not its construct whatever parenthesis it follows.
+        return "a subquery is not one the composer writes"
+      i = j
+    elif c == '(':
+      if previous notin ["check", "in", "key", "executions", table]:
+        return "an expression after " & previous.escape &
+          " is not one the composer writes"
+      previous = "("
+      inc i
+    elif c in {' ', '\n', '\t', '\r'}:
+      inc i
+    else:
+      previous = $c
+      inc i
+  ""
+
+proc runGuardedDeclaration*(path, before, guarded, after,
+                            table: string): SqlOutcome {.gcsafe.} =
+  ## Runs one extension declaration as one transaction on a connection of its
+  ## own: ``before`` (which opens the transaction), then ``guarded`` -- the
+  ## composed DDL -- under the authorizer that admits only ``table``'s own
+  ## DDL, then ``after`` (RunQuota's shape gate and registry write, and the
+  ## commit). Any failure rolls the whole declaration back. A statement the
+  ## guard refused is reported as ``guard refused <action>``.
+  {.cast(gcsafe).}:
+    let expression = expressionRefusal(guarded, table)
+    if expression.len > 0:
+      return SqlOutcome(ok: false, error: "guard refused " & expression)
+    var db: Db = nil
+    result = openConnection(path, db)
+    if not result.ok:
+      return
+    defer: closeConnection(db)
+    discard sqlLimit(db, SQLITE_LIMIT_ATTACHED, 0)
+    var output = ""
+    result = execScript(db, before, output)
+    if not result.ok:
+      rollbackIfOpen(db)
+      return
+    var guard = DeclarationGuard(table: table)
+    discard sqlSetAuthorizer(db, declarationAuthorizer, addr guard)
+    result = execScript(db, guarded, output)
+    discard sqlSetAuthorizer(db, nil, nil)
+    if not result.ok:
+      if guard.denied.len > 0:
+        result.error = "guard refused " & guard.denied & ": " & result.error
+      rollbackIfOpen(db)
+      return
+    result = execScript(db, after, output)
+    if not result.ok:
+      rollbackIfOpen(db)
+      return
+    result.output = output
 
 proc runOnLease(db: Db; statements: openArray[BoundStatement];
                 transaction: bool; output: var string): SqlOutcome =

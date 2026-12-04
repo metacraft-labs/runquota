@@ -182,7 +182,7 @@ suite "observation_store_extension_boundary":
     # that named every extension in the specification.
     let fixtureHits = concreteExtensionTables(readFile(fixtureSource))
     check "ext_m12_probe" in fixtureHits
-    check "ext_m12_guard" in fixtureHits
+    check "ext_m12_ghost" in fixtureHits
     check fixtureHits.len >= 3
 
     # ... and the guard against false positives is asserted, not assumed:

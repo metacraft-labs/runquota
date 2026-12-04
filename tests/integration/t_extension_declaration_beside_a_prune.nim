@@ -139,14 +139,8 @@ proc mintIdentity(identityFile: string): string =
   result = opaqueId("host-")
   writeFile(identityFile, result & "\n")
 
-proc extensionDdl(extensionId, column: string): string =
-  "create table " & extensionTableName(extensionId) & " (\n" &
-  "  host_id text not null,\n" &
-  "  execution_id text not null,\n" &
-  "  " & column & " text not null,\n" &
-  "  primary key (host_id, execution_id),\n" &
-  "  foreign key (host_id, execution_id)\n" &
-  "    references executions(host_id, execution_id)\n);"
+proc extensionSteps(column: string): seq[LadderStep] =
+  @[@[createTable([ladderColumn(column, lctText, required = true)])]]
 
 proc seedStore(path, hostId: string; executions: int; firstStartedAt: int64) =
   let store = openObservationStore(path)
@@ -168,7 +162,7 @@ proc seedStore(path, hostId: string; executions: int; firstStartedAt: int64) =
     startedAtUnixMillis: 1_000, captureCompleteness: ccComplete))
   doAssert store.declareExtension(ExtensionDeclaration(
     extensionId: seededExtension, owner: declaredOwner, schemaVersion: 1,
-    migrations: @[extensionDdl(seededExtension, "payload")])) == eoCreated
+    steps: extensionSteps("payload"))) == eoCreated
   var sql = "begin immediate;\n"
   for i in 0 ..< executions:
     let id = "seed-" & align($i, 7, '0')
@@ -247,7 +241,7 @@ proc declareOnItsOwnClient() {.thread.} =
       var session = client.registerSession("m15d-declarer", "0.2.0")
       declarationAboutToSend.store(true)
       declarationOutcome = session.declareExtension(declaredExtension,
-        declaredOwner, 1, [extensionDdl(declaredExtension, "note")])
+        declaredOwner, 1, extensionSteps("note"))
       declarationAnsweredAtMillis = unixMillisNow()
       declarationAnswered.store(true)
       session.closeSession()
@@ -274,7 +268,7 @@ proc declareAsRacer(index: int) {.thread.} =
       while not racerGo.load():
         sleep(0)
       racerOutcome[index] = session.declareExtension(declaredExtension,
-        declaredOwner, 1, [extensionDdl(declaredExtension, "note")])
+        declaredOwner, 1, extensionSteps("note"))
       session.closeSession()
       client.close()
     except CatchableError as error:
@@ -484,7 +478,7 @@ suite "extension_declaration_beside_a_prune":
       # as `unavailable`.
       var session = probe.registerSession("m15d-after-race", "0.2.0")
       captureAfter = session.declareExtension(declaredExtension,
-        declaredOwner, 1, [extensionDdl(declaredExtension, "note")])
+        declaredOwner, 1, extensionSteps("note"))
       session.closeSession()
       probe.close()
     finally:

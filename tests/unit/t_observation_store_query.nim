@@ -48,19 +48,6 @@ const
   UidBob = 4002'i64
   ProbeExtensionId = "m13a_probe"
 
-  # The smallest table that can carry a product's fact: the spine key the
-  # extension is joined by, and two columns RunQuota knows nothing about.
-  probeDdl = """
-create table ext_m13a_probe (
-  host_id text not null,
-  execution_id text not null,
-  probe_label text,
-  probe_count integer,
-  primary key (host_id, execution_id),
-  foreign key (host_id, execution_id)
-    references executions(host_id, execution_id)
-);
-"""
 
 type FixtureRow = object
   statsKey: string
@@ -111,6 +98,14 @@ let fixtureRows = [
     ownerUid: some(UidBob), durationMillis: 0, peakRssBytes: 0),
   FixtureRow(statsKey: KeyZeroHistory, profileId: NewProfileId,
     ownerUid: none(int64), durationMillis: 0, peakRssBytes: 0)]
+
+
+proc probeSteps(): seq[LadderStep] =
+  ## The smallest table that can carry a product's fact: the spine key the
+  ## extension is joined by (RunQuota's), and two columns RunQuota knows
+  ## nothing about.
+  @[@[createTable([ladderColumn("probe_label", lctText),
+                   ladderColumn("probe_count", lctInteger)])]]
 
 
 proc buildFixture(path: string): ObservationStore =
@@ -514,7 +509,7 @@ suite "observation_store_query":
     let store = buildFixture(root / "observations.sqlite3")
     check store.declareExtension(ExtensionDeclaration(
       extensionId: ProbeExtensionId, owner: "runquota-m13a",
-      schemaVersion: 1, migrations: @[probeDdl])) == eoCreated
+      schemaVersion: 1, steps: probeSteps())) == eoCreated
 
     # A fact attached to ONE ROW PER UID, so the scoping assertion below
     # has something to hide.
@@ -525,7 +520,7 @@ suite "observation_store_query":
         continue
       check store.insertExtensionRow(
         ExtensionDeclaration(extensionId: ProbeExtensionId,
-          owner: "runquota-m13a", schemaVersion: 1, migrations: @[probeDdl]),
+          owner: "runquota-m13a", schemaVersion: 1, steps: probeSteps()),
         extensions.ExtensionRow(
           hostId: row.hostId, executionId: row.executionId,
           columns: @["probe_label", "probe_count"],

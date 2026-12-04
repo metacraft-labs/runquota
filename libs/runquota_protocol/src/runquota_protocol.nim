@@ -4,6 +4,7 @@ import runquota_protocol/types as protocolTypes
 import runquota_protocol/client_namespaces
 import runquota_protocol/virtual_machines
 import runquota_codec
+import runquota_ladder
 import runquota_core
 import runquota_core/identity_ids
 
@@ -11,6 +12,7 @@ export protocolTypes
 export identity_ids
 export client_namespaces
 export virtual_machines
+export runquota_ladder
 
 const libraryName* = "runquota_protocol"
 const RqspMagic* = "RQSP"
@@ -22,7 +24,11 @@ const ClassSocketsServed* = defined(linux)
   ## each platform has to be shown to do before its daemon relies on it.
   ## Until then a daemon elsewhere announces `ClassesMinor` and keeps that
   ## minor's behaviour (the class block accepted on its one socket).
-const RqspProtocolMinor* = (when ClassSocketsServed: 24'u16 else: 24'u16)
+const RqspProtocolMinor* = (when ClassSocketsServed: 25'u16 else: 25'u16)
+  ## MINOR 25 (`ExtensionSchemaMinor`) ON BOTH ARMS: every platform's
+  ## daemon composes an extension's DDL from a declaration's data and runs
+  ## no SQL text a client sent.
+  ##
   ## MINOR 24 (`StateDependentPeakMinor`) ON BOTH ARMS: a request may say its
   ## command's peak depends on state outside the command, on every platform.
   ##
@@ -374,6 +380,17 @@ const KnownRequesterFlags =
   RequesterRecordBit or ExpectedMemoryBit or StateDependentPeakBit
   ## Every requester flag this build reads. Any other bit is refused, so a
   ## newer client's flag is never silently dropped by an older decoder.
+const ExtensionSchemaMinor* = 25'u16
+  ## The first minor whose `DeclareExtension` carries the extension's ladder
+  ## as DATA (operations a daemon composes into DDL itself) instead of SQL
+  ## text. Both directions are gated on the client's announced minor
+  ## (`ClientMinorToken`): a daemon at this minor reads the data form from a
+  ## client that announced this minor or above, and answers any other
+  ## client's declaration `refused-format` without running a statement of
+  ## it. A client sends the data form to a daemon at this minor or above,
+  ## and to an older daemon the DDL its own copy of the composer renders
+  ## from the same steps (`runquota_ladder.composeSteps`), so what an older
+  ## daemon runs is still RunQuota's composition.
 const ClientMinorToken* = "rqsp-minor="
   ## The `Hello.desiredCapabilities` token by which a client announces the
   ## protocol minor it decodes (`rqsp-minor=14`): what lets a daemon add
@@ -2328,19 +2345,50 @@ proc wireReal*(value: float64): ExtensionCellWire =
 proc wireRealValue*(cell: ExtensionCellWire): float64 =
   cast[float64](cell.realBits)
 
+proc writeCell(w: var BinaryWriter; cell: ExtensionCellWire) =
+  w.writeU8(uint8(ord(cell.kind)))
+  w.writeString(cell.text)
+  w.writeU64(cast[uint64](cell.number))
+  w.writeU64(cell.realBits)
+
+proc readCell(r: var BinaryReader; cell: var ExtensionCellWire): bool =
+  var kindRaw: uint8
+  var text: string
+  var number, realBits: uint64
+  if not r.readU8(kindRaw): return false
+  if kindRaw > uint8(ord(high(ExtensionCellKind))): return false
+  if not r.readString(text): return false
+  if not r.readU64(number): return false
+  if not r.readU64(realBits): return false
+  cell = ExtensionCellWire(kind: ExtensionCellKind(kindRaw), text: text,
+    number: cast[int64](number), realBits: realBits)
+  true
+
 proc encodeDeclareExtension*(msg: DeclareExtensionMessage): string =
+  ## The SQL-text form when ``msg.declarative`` is false (a client below
+  ## `ExtensionSchemaMinor`), else the data form: after the session,
+  ## the extension id, the owner and the version, a u32 count of steps;
+  ## per step a u32 count of operations; per operation a u8 kind (1 create
+  ## the table, 2 add a column, 3 create an index) and its payload.
   var w = writer()
   w.writeU64(msg.sessionId.value)
   w.writeString(msg.extensionId)
   w.writeString(msg.owner)
   w.writeU32(msg.schemaVersion)
-  w.writeU32(uint32(msg.migrations.len))
-  for step in msg.migrations:
-    w.writeString(step)
+  if not msg.declarative:
+    w.writeU32(uint32(msg.migrations.len))
+    for step in msg.migrations:
+      w.writeString(step)
+    return w.data
+  # The ladder's one byte form, shared with the store's registry.
+  w.data.add(encodeLadder(msg.steps))
   w.data
 
 proc decodeDeclareExtension*(payload: string;
-                             msg: var DeclareExtensionMessage): bool =
+                             msg: var DeclareExtensionMessage;
+                             declarative = false): bool =
+  ## ``declarative`` is whether the sender announced
+  ## `ExtensionSchemaMinor` or above, which is what decides the form.
   var r = reader(payload)
   var sessionRaw: uint64
   var extensionId, owner: string
@@ -2349,19 +2397,31 @@ proc decodeDeclareExtension*(payload: string;
   if not r.readString(extensionId): return false
   if not r.readString(owner): return false
   if not r.readU32(schemaVersion): return false
-  if not r.readU32(stepCount): return false
-  if stepCount > uint32(MaxExtensionMigrations): return false
   var migrations: seq[string] = @[]
-  for _ in 0 ..< stepCount:
-    var step: string
-    if not r.readString(step): return false
-    migrations.add(step)
+  var steps: seq[LadderStep] = @[]
+  if not declarative:
+    if not r.readU32(stepCount): return false
+    if stepCount > uint32(MaxExtensionMigrations): return false
+    for _ in 0 ..< stepCount:
+      var step: string
+      if not r.readString(step): return false
+      migrations.add(step)
+  else:
+    # The ladder's one byte form (``runquota_ladder.decodeLadder``), which
+    # bounds every count and refuses an operation kind or a flag bit this
+    # minor does not define.
+    var pos = r.pos
+    if not decodeLadder(payload, pos, steps): return false
+    r.pos = pos
+  if declarative and r.remaining != 0: return false
   msg = DeclareExtensionMessage(
     sessionId: sessionId(sessionRaw),
     extensionId: extensionId,
     owner: owner,
     schemaVersion: schemaVersion,
-    migrations: migrations)
+    migrations: migrations,
+    declarative: declarative,
+    steps: steps)
   true
 
 proc encodeExtensionDeclared*(msg: ExtensionDeclaredMessage): string =

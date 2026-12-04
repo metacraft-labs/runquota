@@ -382,7 +382,7 @@ const
 
   extensionColumns = [
     "extension_id", "schema_version", "owner", "table_name",
-    "registered_at_unix_millis"]
+    "registered_at_unix_millis", "ladder", "ladder_digest"]
 
 proc placeholders(count: int): string =
   for i in 0 ..< count:
@@ -519,7 +519,9 @@ proc ambientValues(row: AmbientSampleRow): seq[SqlValue] =
 proc extensionValues(row: ExtensionRegistryRow): seq[SqlValue] =
   @[sqlText(row.extensionId), sqlInt(row.schemaVersion),
     sqlText(row.owner), sqlText(row.tableName),
-    sqlInt(row.registeredAtUnixMillis)]
+    sqlInt(row.registeredAtUnixMillis),
+    (if row.ladder.len == 0: sqlNull() else: sqlBlob(row.ladder)),
+    (if row.ladderDigest.len == 0: sqlNull() else: sqlText(row.ladderDigest))]
 
 proc isRejection(error: string): bool =
   ## A row the schema refused, as opposed to a store that has stopped
@@ -562,6 +564,27 @@ proc executeWithOutput(store: ObservationStore; sql: string;
 proc execute(store: ObservationStore; sql: string): bool =
   var output = ""
   store.executeWithOutput(sql, output)
+
+proc executeDeclaration*(store: ObservationStore;
+                         guarded, after, table: string): bool =
+  ## Runs one extension declaration as one transaction: ``guarded`` -- the
+  ## DDL RunQuota composed from the declaration's steps -- under the guard
+  ## that admits only ``table``'s own DDL, then ``after`` (the shape gate,
+  ## the registry write and the commit). Never raises.
+  ##
+  ## A FAILED DECLARATION NEVER DEGRADES THE STORE. It rolls back whole and
+  ## is the declaring client's refusal; every other table stays readable
+  ## and writable: one client's mistaken declaration must never stop the
+  ## store answering for everyone else. ``lastError`` says why, for the
+  ## outcome.
+  if not store.captureEnabled:
+    return false
+  let outcome = runGuardedDeclaration(store.path, "begin immediate;\n",
+    guarded, after, table)
+  if not outcome.ok:
+    store.lastError = outcome.error.strip()
+    return false
+  true
 
 proc insertHost*(store: ObservationStore; row: HostRow): bool =
   store.execute(insertStatement("hosts", hostColumns, hostValues(row)))
@@ -1116,7 +1139,8 @@ proc readExtensionRegistry*(store: ObservationStore):
   let sql = "select " & [
     selectText("extension_id"), selectInt("schema_version"),
     selectText("owner"), selectText("table_name"),
-    selectInt("registered_at_unix_millis")
+    selectInt("registered_at_unix_millis"), selectText("ladder"),
+    selectText("ladder_digest")
   ].join(" || '|' || ") & " from extension_registry order by extension_id;"
   for row in store.query(sql):
     result.add(ExtensionRegistryRow(
@@ -1124,7 +1148,9 @@ proc readExtensionRegistry*(store: ObservationStore):
       schemaVersion: parseBiggestInt(row[1]),
       owner: decodeText(row[2]),
       tableName: decodeText(row[3]),
-      registeredAtUnixMillis: parseBiggestInt(row[4])))
+      registeredAtUnixMillis: parseBiggestInt(row[4]),
+      ladder: decodeText(row[5]),
+      ladderDigest: decodeText(row[6])))
 
 # ---------------------------------------------------------------------------
 # Host identity and versioned hardware profiles

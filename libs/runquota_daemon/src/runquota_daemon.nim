@@ -6144,7 +6144,12 @@ proc toDeclaration(msg: DeclareExtensionMessage): ExtensionDeclaration =
     extensionId: msg.extensionId,
     owner: msg.owner,
     schemaVersion: int64(msg.schemaVersion),
-    migrations: msg.migrations)
+    steps: msg.steps)
+
+proc declaresData(context: ConnectionContext): bool =
+  ## Whether this connection's declarations carry their ladder as data,
+  ## which is what its client announced (`ExtensionSchemaMinor`).
+  context.clientMinor >= ExtensionSchemaMinor
 
 var declarationLock: Lock
   ## Serializes the store half of every `DeclareExtension`, which runs
@@ -6184,15 +6189,22 @@ proc prepareDeclaration(store: ObservationStore; captureOn: bool;
       store.isNil:
     return
   var msg: DeclareExtensionMessage
-  if not decodeDeclareExtension(frame.payload, msg):
+  if not decodeDeclareExtension(frame.payload, msg, context.declaresData()):
     return
   if not context.ownsSession(msg.sessionId.value):
     return
-  acquire(declarationLock)
-  try:
-    result.outcome = store.declareExtension(msg.toDeclaration())
-  finally:
-    release(declarationLock)
+  if not msg.declarative:
+    # A LADDER OF SQL TEXT IS NEVER RUN. A client below the data form's
+    # minor sent statements it wrote itself, which would run with the
+    # daemon's rights on every table of the store; it is answered
+    # `refused-format` and the store is not touched.
+    result.outcome = eoRefusedFormat
+  else:
+    acquire(declarationLock)
+    try:
+      result.outcome = store.declareExtension(msg.toDeclaration())
+    finally:
+      release(declarationLock)
   result.present = true
   result.requestId = frame.header.requestId
   result.registryReads = store.registryReads
@@ -6210,9 +6222,10 @@ proc declareClientExtension(daemon: var RunQuotaDaemon;
   ## Register a client's extension, answering with the store's own
   ## outcome.
   ##
-  ## RUNQUOTA DOES NOT READ THE LADDER. The migration statements are the
-  ## product's, run verbatim; nothing here parses them, and nothing here
-  ## knows what a column of this extension means. Every refusal the
+  ## RUNQUOTA WRITES THE LADDER'S SQL ITSELF. The declaration's steps are
+  ## data the store composes into DDL (`runquota_ladder`), so a client's
+  ## text never runs; nothing here knows what a column of this extension
+  ## means. Every refusal the
   ## store can make is passed through by NAME, because "refused" and
   ## "accepted an older client" must never be told apart by their side
   ## effects alone.
@@ -6322,7 +6335,7 @@ proc recordClientExtensionRow(daemon: var RunQuotaDaemon;
       extensionId: msg.extensionId,
       owner: "",
       schemaVersion: int64(msg.schemaVersion),
-      migrations: @[]),
+      steps: @[]),
     ExtensionRow(
       hostId: daemon.observationHostId,
       executionId: recorded.executionId,
@@ -9561,9 +9574,18 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     if prepared.requestId != frame.header.requestId:
       prepared = PreparedDeclaration()
     var msg: DeclareExtensionMessage
-    if not decodeDeclareExtension(frame.payload, msg):
-      connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
-          "invalid DeclareExtension payload"))
+    if not decodeDeclareExtension(frame.payload, msg, context.declaresData()):
+      if context.declaresData():
+        # A LADDER THAT BREAKS A WIRE RULE IS A REFUSED FORMAT, not a broken
+        # peer: an unknown operation kind, a flag bit this minor does not
+        # define or a count past its bound is answered `refused-format`,
+        # as a rule the composer checks would be.
+        connection.sendResponse(rqExtensionDeclared, frame.header.requestId,
+          encodeExtensionDeclared(ExtensionDeclaredMessage(accepted: false,
+            outcome: $eoRefusedFormat)))
+      else:
+        connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
+            "invalid DeclareExtension payload"))
       return
     connection.sendResponse(
       rqExtensionDeclared,

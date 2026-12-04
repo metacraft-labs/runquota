@@ -1,6 +1,7 @@
 import runquota_core
 import runquota_core/cpu_profile
 import runquota_codec
+import runquota_ladder
 
 export cpu_profile
 
@@ -1102,9 +1103,16 @@ type
     owner*: string
     schemaVersion*: uint32
     migrations*: seq[string]
-      ## ``migrations[i]`` takes the table from version ``i`` to ``i + 1``.
-      ## Passed through to the store verbatim; RunQuota runs these
-      ## statements and does not read them.
+      ## The SQL-text form, from a client that announced a minor below
+      ## ``ExtensionSchemaMinor``. The daemon never runs it: such a
+      ## declaration is answered ``refused-format``. A client at that minor
+      ## or above sends ``steps`` instead (``declarative``).
+    declarative*: bool
+      ## Whether the payload is the data form (``steps``), which it is
+      ## exactly when the client announced ``ExtensionSchemaMinor`` or above.
+    steps*: seq[LadderStep]
+      ## ``steps[i]`` takes the table from version ``i`` to ``i + 1``;
+      ## RunQuota composes the DDL from them.
 
   ExtensionDeclaredMessage* = object
     ## What happened, in the store's own vocabulary.

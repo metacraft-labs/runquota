@@ -58,6 +58,45 @@ history reporter and to Reprobuild's action table;
 the mechanism was deliberately built and gated against a synthetic
 extension so that no one product's shape decided what it can express.
 
+**A declaration is data, never SQL.** A ladder is a list of steps, and each
+step is a list of three kinds of operation: create the table, add a column,
+create an index. A column has a name, one of four types (`text`, `integer`,
+`real`, `blob`), whether it is required, an optional default, an optional
+list of allowed values, and whether it is *releasable*. RunQuota writes every
+statement itself: the two key columns, the primary key on them and the
+foreign key to `executions` are always its own, names that would need quoting
+are refused rather than quoted, and defaults and allowed values are written
+as literals RunQuota encodes. The composed statements run on a connection
+that can attach no database, under a SQLite authorizer
+([`sqlite3_set_authorizer`](https://www.sqlite.org/c3ref/set_authorizer.html))
+that admits only the extension table's own DDL and the handful of built-in
+functions SQLite's own `alter table` calls. SQLite does not show the authorizer
+the functions in an added column's DEFAULT or CHECK, so the composed text is
+also checked for any parenthesis outside RunQuota's own constructs, and for
+`select`. A client that predates the data form and sends SQL text is answered
+`refused-format`, and none of its text runs. A client talking to a daemon
+that predates the data form sends that daemon the DDL its own copy of the
+composer renders, so even an older daemon runs only RunQuota's composition.
+
+**The registry keeps the ladder it was declared with.** `extension_registry`
+records each extension's steps up to its registered version in the ladder's
+canonical byte form (`ladder`, the same bytes the protocol carries) and the
+SHA-256 of those bytes (`ladder_digest`, `sha256:` and 64 lowercase hex
+digits). One extension id and version name one schema: a declaration whose
+steps differ from the recorded ladder for the versions both cover is refused
+`refused-ladder-conflict`, and nothing runs. That covers a second ladder for
+the registered version, an older client's first steps, and a newer client
+that rewrites a step instead of adding one. A releasable column is the owning
+product's statement that the column carries no path, branch name or command
+shape, so an export policy that redacts extension text may keep it.
+RunQuota records the mark with the ladder and does not interpret the column.
+An extension registered while ladders were SQL text has no recorded ladder,
+and conflicts with nothing, until a data-form declaration records one: the
+first declaration of its registered version, or the first that migrates it.
+Either is accepted only when its steps up to the registered version compose
+exactly the columns the table has, and is otherwise refused
+`refused-ladder-conflict`.
+
 **Attaching a row asks the database nothing.** Admitting a row needs two
 facts from `extension_registry` — that the extension is registered, and
 what schema version this database carries — and both were read out of the
@@ -1104,6 +1143,12 @@ the two-path entry point takes only file names.
   a *different* principal is refused before anything is written, naming both
   principals (`refused-owners`), as is a source execution naming an owner with
   no `users` row on either side.
+- **Two stores that recorded different ladders for one extension are
+  refused** before anything is written (`refused-ladder-conflict`), naming
+  each such extension with both stores' versions and digests. The ladders
+  themselves are compared, never the digests a source stores, and they are
+  compared on the versions both cover, so a store at version 2 of a ladder
+  and one at version 1 of the same ladder merge.
 - **A source older than this build is migrated on a private copy**, taken with
   `vacuum into` beside the destination and deleted afterwards. The source file
   is only read.
