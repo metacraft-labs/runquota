@@ -587,7 +587,7 @@ form) in a fresh private directory, removed when the command ends.
 | Flag | Default | Notes |
 |---|---|---|
 | `--width N` / `--width MIN:PREF` | `1:` host CPUs, at most 8 | As for `run`. |
-| `--mem SIZE` | 512 MiB per slot; inside a parent, the parent's reservation | The memory reserved on the lease (bytes, or with `KiB`, `MiB`, `GiB`). Tokens carry only CPU, so memory is reserved here. A learned estimate under the stats key raises the default. |
+| `--mem SIZE` | 512 MiB per slot; inside a parent, the parent's reservation | The memory reserved on the lease (bytes, or with `KiB`, `MiB`, `GiB`). Tokens carry only CPU, so memory is reserved here. A learned estimate under the stats key raises the default. The default is fitted to the width: a `MIN:PREF` range is admitted when the minimum's memory fits, and is granted no wider than the memory budget has room for at 512 MiB a slot, so `--width 1:32` on a host with 2 GiB to give runs at 4 slots rather than being refused. An explicit `--mem` is one total for the whole lease. |
 | `--stats-key KEY` | `run/<program>@<project>` | As for `run`. |
 | `--verbose`, `-v` | off | Print the lease, the tokens served and returned, and any width flag removed. |
 

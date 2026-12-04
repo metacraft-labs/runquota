@@ -82,6 +82,19 @@ suite "width range codec":
     check not decodeLeaseRequest(encodeLeaseRequest(sent) & "x", got)
     check not decodeLeaseRequest(encodeLeaseRequest(sent)[0 .. ^2], got)
 
+  test "memory per slot is bit 4 of the flags, and round trips":
+    let sent = request(WidthRange(present: true, minMilli: 1000,
+      preferredMilli: 32000, resizable: true, memoryPerSlot: true))
+    let bytes = encodeLeaseRequest(sent)
+    # Bits 0 (resizable) and 4 (memory per slot) of the last u32.
+    check bytes[bytes.len - 4] == char(0x11)
+    var got: LeaseRequestMessage
+    check decodeLeaseRequest(bytes, got)
+    check got.width == sent.width
+    check got.width.memoryPerSlot
+    check MemoryPerSlotMinor > DaemonRunMinor
+    check RqspProtocolMinor >= MemoryPerSlotMinor
+
   test "reserved flag bits are ignored, not refused":
     var bytes = encodeLeaseRequest(request(WidthRange(present: true,
       minMilli: 1000, preferredMilli: 2000, resizable: false)))

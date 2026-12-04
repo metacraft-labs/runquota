@@ -174,6 +174,8 @@ const
     ## given. A nominal figure: the bridge cannot know the tool's footprint,
     ## and the daemon's learned estimate under the stats key raises it once
     ## the key has history.
+    ## Sent per slot (`withMemoryPerSlot`) to a daemon that reads it so, which
+    ## then fits the range against memory as it does against CPU.
   TokenByte = '+'
     ## GNU make writes `+`; clients hand back whatever byte they read, so
     ## the value only matters for being one byte.
@@ -1342,24 +1344,48 @@ proc acquireBridgeLease(session: var RunQuotaSession;
     # ONE REQUEST FOR THE RANGE, RESIZABLE: the daemon grants the widest
     # width that is free and moves it while the command runs; the ladder
     # below is for a daemon that can only grant one value whole.
+    #
+    # THE DEFAULT MEMORY IS PER SLOT. Sent as one total for the preferred
+    # width, a range is judged against that total, so a budget that holds
+    # the minimum's memory but not the preferred width's refuses the whole
+    # range. A daemon at `MemoryPerSlotMinor` reads it per slot and fits the
+    # range against memory as it does against CPU. An older one gets the
+    # preferred width's total, and the ladder after a refusal.
+    let perSlot = not options.memoryGiven and client.supportsMemoryPerSlot()
     var request = resourceRequest(label,
       milliCpu(uint32(preferred) * 1000'u32),
       bytes(options.hostMemoryFor(preferred))).withWidthRange(
         milliCpu(uint32(options.minWidth) * 1000'u32),
         milliCpu(uint32(preferred) * 1000'u32), resizable = true)
+    if perSlot:
+      request = request.withMemoryPerSlot(bytes(DefaultMemoryPerSlot))
     request.commandStatsId = statsKey
+    let memoryText =
+      if perSlot: formatBinaryBytes(DefaultMemoryPerSlot) & " per slot"
+      else: formatBinaryBytes(options.hostMemoryFor(preferred))
     try:
       lease = session.requestLeaseWaiting(request,
         whileQueued = notice.hookFor("a lease (width " &
           widthText(options.minWidth, preferred) & ", memory " &
-          formatBinaryBytes(options.hostMemoryFor(preferred)) & ")"))
+          memoryText & ")"))
       resizable = true
       return true
     except RunQuotaClientError as refusal:
-      error = "no lease at width " & $options.minWidth & " or above: " &
-        describeFailure(refusal.msg, client.lastDiagnostic)
-      return false
+      lastError = describeFailure(refusal.msg, client.lastDiagnostic)
+      if perSlot or options.memoryGiven or preferred == options.minWidth:
+        # Nothing narrower would be judged differently.
+        error = "no lease at width " & $options.minWidth & " or above: " &
+          lastError
+        return false
+      # An older daemon judged the whole range at the preferred width's
+      # memory: each narrower width, with its own memory, may still fit.
+      if options.verbose:
+        say("runquota jobserver: the range was refused (" & lastError &
+          "); trying each width down to " & $options.minWidth)
   for width in widthLadder(preferred, options.minWidth):
+    if lastError.len > 0 and width == preferred:
+      # The preferred width, with its memory, is what was just refused.
+      continue
     var request = resourceRequest(label,
       milliCpu(uint32(width) * 1000'u32),
       bytes(options.hostMemoryFor(width)))

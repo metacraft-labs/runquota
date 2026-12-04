@@ -2449,6 +2449,102 @@ proc minimumResources(lease: LeaseRow): ResourceVector =
   if lease.cpuMinMilli > 0'u32:
     result.cpu = milliCpu(lease.cpuMinMilli)
 
+proc slotsOf(milli: uint32): uint64 =
+  ## Whole slots a width occupies: a part of a slot counts as one.
+  (uint64(milli) + 999'u64) div 1000'u64
+
+proc perSlotTotal(perSlot, slots: uint64): uint64 =
+  ## `perSlot` for `slots` slots, saturating: the figure comes off the wire.
+  if slots > 0'u64 and perSlot > high(uint64) div slots: high(uint64)
+  else: perSlot * slots
+
+proc perSlotRequested(requested: ResourceVector;
+                      width: WidthRange): ResourceVector =
+  ## A request whose memory is stated PER SLOT (`MemoryPerSlotMinor`) as the
+  ## reservation of its MINIMUM width: what it is judged by (`possible`,
+  ## fitting, the learned raise), exactly as a fixed request of that width
+  ## and that memory would be. The grant reserves more when memory leaves
+  ## room for a wider width (`fitMemoryWidth`).
+  result = requested
+  if width.present and width.memoryPerSlot:
+    result.memory = bytes(perSlotTotal(requested.memory.value,
+      slotsOf(width.minMilli)))
+
+proc memoryPerSlotOf(msgResources: ResourceVector; width: WidthRange;
+                     estimate: ClientEstimate): uint64 =
+  ## The per-slot figure a queued lease scales by, or 0. A supplied estimate
+  ## is the effective memory exactly as sent (§ Client Estimate And Learned
+  ## Estimate, case 1), so it is never scaled.
+  if width.present and width.memoryPerSlot and not estimate.supplied:
+    msgResources.memory.value
+  else: 0'u64
+
+proc memoryForSlots(lease: LeaseRow; slots: uint64): uint64 =
+  ## A per-slot lease's memory at `slots` whole slots: the per-slot figure
+  ## times the slots, never below the minimum width's effective memory
+  ## (which a learned estimate may have raised).
+  max(perSlotTotal(lease.memoryPerSlotBytes, slots), lease.memoryMinimumBytes)
+
+proc fitMemoryWidth(daemon: var RunQuotaDaemon; id: uint64;
+                    reserved = false): bool =
+  ## THE HOST-MEMORY JUDGEMENT OF A GRANT, and for a per-slot request
+  ## (`memoryPerSlotBytes`) the memory it is granted: called once the
+  ## ledger would grant the request's minimum, in place of
+  ## `hostMemoryAllows` on its resources. True means grant it now.
+  ##
+  ## A request with one memory total is judged on it, as ever. A per-slot
+  ## one is fitted against memory AS ITS RANGE IS FITTED AGAINST CPU: the
+  ## widest whole-slot width up to its preferred one whose memory the ledger
+  ## has room for (with its class's reservation, in the reserved pass), and
+  ## then the widest of those the host-memory rule allows, down to the
+  ## minimum. The lease reserves that width's memory, and its range is
+  ## capped at that width (`cpuPreferredMilli`, `growWantedMilli`): a lease
+  ## never runs wider than the memory it holds, and its memory never moves
+  ## after the grant.
+  var lease = daemon.leases[id]
+  if lease.memoryPerSlotBytes == 0'u64:
+    return daemon.hostMemoryAllows(id, lease.resources,
+      withinReservation = reserved)
+  let minimum = lease.minimumResources()
+  let owner = ownerKeyOf(lease.peer)
+  let lowest = slotsOf(lease.cpuMinMilli)
+  let highest = max(lowest, slotsOf(lease.cpuPreferredMilli))
+  proc at(slots: uint64): ResourceVector =
+    result = minimum
+    result.memory = bytes(lease.memoryForSlots(slots))
+  proc ledgerFits(daemon: RunQuotaDaemon; slots: uint64): bool =
+    let resources = at(slots)
+    daemon.fitsNow(resources, owner, judgeCpu = false,
+      className = lease.className) and
+      (not reserved or daemon.withinReservation(lease.className, resources))
+  # The ledger: memory fits monotonically in the width, so the widest that
+  # fits is found by bisection. The minimum fits (the caller asked).
+  var fits = lowest
+  var above = highest + 1'u64
+  while above - fits > 1'u64:
+    let middle = fits + (above - fits) div 2'u64
+    if daemon.ledgerFits(middle): fits = middle
+    else: above = middle
+  # Host memory: one sample per pass, so stepping down costs arithmetic.
+  var slots = fits
+  while not daemon.hostMemoryAllows(id, at(slots),
+      withinReservation = reserved):
+    if slots == lowest:
+      return false
+    dec slots
+  # A wider width it was held at does not make the grant a wait.
+  daemon.memoryPass.held.del(id)
+  # Re-read: a refusal above may have recorded on the row
+  # (`heldBySetAsideSinceMillis`), and the copy taken before is stale.
+  lease = daemon.leases[id]
+  lease.resources.memory = bytes(lease.memoryForSlots(slots))
+  let capped = max(lease.cpuMinMilli,
+    uint32(min(uint64(lease.cpuPreferredMilli), slots * 1000'u64)))
+  lease.cpuPreferredMilli = capped
+  lease.growWantedMilli = min(lease.growWantedMilli, capped)
+  daemon.leases[id] = lease
+  true
+
 proc earliestQueuedBenchmarkId(daemon: RunQuotaDaemon): uint64 =
   var bestPriority = high(int)
   var bestOrder = high(uint64)
@@ -4589,13 +4685,17 @@ proc resolveIoClass(daemon: RunQuotaDaemon; lease: var LeaseRow;
     lease.ioClassLearned = true
 
 proc recordWidth(daemon: var RunQuotaDaemon; id: uint64;
-                 width: WidthRange) =
+                 width: WidthRange; memoryPerSlot = 0'u64) =
   ## Store a queued host lease's range. While queued its `resources.cpu`
   ## holds the preferred width; the grant narrows it to what fits. Its
   ## effective I/O class is resolved here too, from the same block's flags
-  ## (`resolveIoClass`).
+  ## (`resolveIoClass`). `memoryPerSlot` is `memoryPerSlotOf`'s figure; the
+  ## queued `resources.memory` is then the minimum width's.
   var lease = daemon.leases[id]
   daemon.resolveIoClass(lease, width)
+  if memoryPerSlot > 0'u64:
+    lease.memoryPerSlotBytes = memoryPerSlot
+    lease.memoryMinimumBytes = lease.resources.memory.value
   if width.present:
     lease.cpuMinMilli = width.minMilli
     lease.cpuPreferredMilli = width.preferredMilli
@@ -6566,17 +6666,18 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
         continue
       if daemon.fitsNow(minimum, ownerKeyOf(lease.peer),
           className = lease.className):
-        if not daemon.hostMemoryAllows(candidate.id, lease.resources,
-            withinReservation = true):
+        if not daemon.fitMemoryWidth(candidate.id, reserved = true):
           # Not held for, like any memory pressure: no grant frees host
           # memory used outside RunQuota. Within its reservation, no
           # set-aside holds it either.
           continue
         let width = daemon.grantFromFree(candidate.id, minimum,
-          atMinimum = daemon.closedForRange(lease, minimum, now))
-        daemon.noteGrantInPass(lease.resources.memory.value)
+          atMinimum = daemon.closedForRange(daemon.leases[candidate.id],
+            minimum, now))
+        let grantedMemory = daemon.leases[candidate.id].resources.memory.value
+        daemon.noteGrantInPass(grantedMemory)
         reservedPlan.noteGranted(candidate.owner, uint64(width),
-          lease.resources.memory.value, candidate.groupKey)
+          grantedMemory, candidate.groupKey)
         result.add(candidate.id)
         grantedInPass.incl(candidate.id)
         inc promoted
@@ -6668,11 +6769,14 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
         continue
       onGateTimer = true
     if (fitsLedger or reclaimable > 0'u32) and
-        not daemon.hostMemoryAllows(candidate.id, lease.resources):
+        not daemon.fitMemoryWidth(candidate.id):
       # THE LEDGER WOULD GRANT IT, HOST MEMORY DOES NOT. Not held for, as
       # memory pressure never is: capacity freeing up does not free host
       # memory used outside RunQuota.
       continue
+    # A per-slot request now holds the memory, and the capped range, of the
+    # width it is granted (`fitMemoryWidth`).
+    lease = daemon.leases[candidate.id]
     if fitsLedger:
       if onGateTimer:
         daemon.noteGateTimerGrant(candidate.id, now)
@@ -7796,7 +7900,8 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       daemon.admission.noteRejected(rejectRefused)
       return
     let effective = daemon.effectiveResources(msg.sessionId,
-        msg.commandStatsId, msg.resources, msg.estimate)
+        msg.commandStatsId, perSlotRequested(msg.resources, msg.width),
+        msg.estimate)
     let malformed = widthRefusal(msg.width)
     if malformed.len > 0:
       daemon.admission.noteRejected(rejectInvalid)
@@ -7834,7 +7939,8 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       msg.priority,
       msg.purpose
     )
-    daemon.recordWidth(queued.id.value, msg.width)
+    daemon.recordWidth(queued.id.value, msg.width,
+      memoryPerSlotOf(msg.resources, msg.width, msg.estimate))
     daemon.leases[queued.id.value].recordRequester = msg.recordRequester
     # IT CANNOT WAIT: the CPU pressure gate may refuse it, as a request that
     # does not fit is refused. It is gone after this pass, so its wait
@@ -8078,7 +8184,9 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     for candidate in msg.candidates:
       var reason = ""
       let effective = daemon.effectiveResources(msg.sessionId,
-          candidate.commandStatsId, candidate.resources, candidate.estimate)
+          candidate.commandStatsId,
+          perSlotRequested(candidate.resources, candidate.width),
+          candidate.estimate)
       let malformed = widthRefusal(candidate.width)
       if malformed.len > 0:
         daemon.admission.noteRejected(rejectInvalid)
@@ -8118,7 +8226,9 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
           candidate.priority,
           candidate.purpose
         )
-        daemon.recordWidth(lease.id.value, candidate.width)
+        daemon.recordWidth(lease.id.value, candidate.width,
+          memoryPerSlotOf(candidate.resources, candidate.width,
+            candidate.estimate))
         daemon.leases[lease.id.value].recordRequester =
           candidate.recordRequester
         offeredIds.add(lease.id.value)

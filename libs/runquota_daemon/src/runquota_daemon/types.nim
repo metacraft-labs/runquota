@@ -574,6 +574,16 @@ type
       ## A host lease's CPU range (negotiated widths). A request with one CPU
       ## value has both equal to it. While QUEUED, `resources.cpu` holds the
       ## preferred width; the grant narrows it to the widest value that fits.
+    memoryPerSlotBytes*: uint64
+      ## A ranged request's memory PER WHOLE SLOT (`WidthRange.memoryPerSlot`,
+      ## `MemoryPerSlotMinor`); 0 when the request stated one total, or
+      ## supplied an estimate (taken as sent, so never scaled). While QUEUED
+      ## `resources.memory` holds the minimum width's memory; the grant
+      ## raises it to the memory of the widest width that memory leaves room
+      ## for (`memoryForSlots`), and caps `cpuPreferredMilli` there.
+    memoryMinimumBytes*: uint64
+      ## With `memoryPerSlotBytes`: the effective memory at the minimum width
+      ## (the learned estimate may have raised it). No width is reserved less.
     resizable*: bool
       ## The client follows a moving width (a jobserver): the daemon may
       ## widen the lease above its grant while nothing waits, and narrow it

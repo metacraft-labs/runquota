@@ -20,7 +20,10 @@ const ClassSocketsServed* = defined(linux)
   ## each platform has to be shown to do before its daemon relies on it.
   ## Until then a daemon elsewhere announces `ClassesMinor` and keeps that
   ## minor's behaviour (the class block accepted on its one socket).
-const RqspProtocolMinor* = (when ClassSocketsServed: 18'u16 else: 18'u16)
+const RqspProtocolMinor* = (when ClassSocketsServed: 19'u16 else: 19'u16)
+  ## MINOR 19 (`MemoryPerSlotMinor`) ON BOTH ARMS: a ranged request may
+  ## state its memory per slot, on every platform.
+  ##
   ## MINOR 18 (`DaemonRunMinor`) ON BOTH ARMS: every daemon names its run,
   ## and a lease reference from another run is refused on every platform.
   ##
@@ -257,6 +260,19 @@ const DaemonRunMinor* = 18'u16
   ##
   ## `ClientNarrowMinor`, reserved as 16 "renumbered if another lands
   ## first", takes the next free minor when it lands.
+const MemoryPerSlotMinor* = 19'u16
+  ## The first daemon minor that reads a request's memory PER SLOT: with bit
+  ## 4 of the width block's flags (`WidthRange.memoryPerSlot`) the memory
+  ## field is the reservation for each whole slot of CPU, and the daemon
+  ## fits the range against memory as it does against CPU (the request is
+  ## judged at its minimum width's memory; the grant reserves the memory of
+  ## the widest width in the range that memory leaves room for). Client to
+  ## daemon only, and gated: a daemon below this minor ignores the bit, as
+  ## it ignores every unknown width flag, and would read the per-slot figure
+  ## as the whole reservation, so a client sets it only for a daemon at
+  ## this minor and otherwise sends the reservation of the preferred width
+  ## (`widthForPeer`). `ClientNarrowMinor`, reserved earlier, still takes the
+  ## next free minor when it lands.
 const RequesterRecordBit* = 1'u32
   ## Bit 0 of a request's requester flags word (`DaemonRunMinor`): from the
   ## grant on, the daemon's lease file names the REQUESTING CLIENT ITSELF as
@@ -782,6 +798,8 @@ const WidthIoChoiceMask = 3'u32 shl WidthIoChoiceShift
   ## Bits 2-3 of a width block's flags (`IoMinor`): who chose the I/O class.
   ## 0 nobody, 1 declared, 2 learned `normal`, 3 learned `io-heavy`. An
   ## older daemon ignores them, as it does every reserved flag.
+const WidthMemoryPerSlotBit = 16'u32
+  ## Bit 4 (`MemoryPerSlotMinor`): ``WidthRange.memoryPerSlot``.
 const DecisionReclaimedBit = 1'u32
   ## Bit 0 of a decision's flags (the trailing block of a decision batch,
   ## and the trailing word of ``LeaseGranted``): a reclaimed grant. Other
@@ -843,6 +861,7 @@ proc writeWidthFields(w: var BinaryWriter; width: WidthRange) =
   var flags = 0'u32
   if width.resizable: flags = flags or WidthResizableBit
   if width.acceptsReclaimed: flags = flags or WidthAcceptsReclaimedBit
+  if width.memoryPerSlot: flags = flags or WidthMemoryPerSlotBit
   let choice =
     case width.ioChoice
     of icNone: 0'u32
@@ -861,6 +880,7 @@ proc readWidthFields(r: var BinaryReader; width: var WidthRange): bool =
   width.present = true
   width.resizable = (flags and WidthResizableBit) != 0'u32
   width.acceptsReclaimed = (flags and WidthAcceptsReclaimedBit) != 0'u32
+  width.memoryPerSlot = (flags and WidthMemoryPerSlotBit) != 0'u32
   case (flags and WidthIoChoiceMask) shr WidthIoChoiceShift
   of 1'u32: width.ioChoice = icDeclared
   of 2'u32:

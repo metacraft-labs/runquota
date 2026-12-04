@@ -216,6 +216,30 @@ suite "a range asked of an older daemon":
     check widthForPeer(range, NegotiatedWidthsMinor, 8000, resources) == range
     check resources.cpu.value == 16000'u32
 
+  test "memory per slot reaches an older daemon as the preferred width's":
+    # An older daemon ignores the flag and would read 512 MiB as the whole
+    # lease's: it is sent the preferred width's total instead, never less
+    # than was meant, and no flag.
+    const MiB = 1024'u64 * 1024'u64
+    let range = WidthRange(present: true, minMilli: 1000,
+      preferredMilli: 32000, resizable: true, memoryPerSlot: true)
+    var resources = resourceVector(milliCpu(32000), bytes(512'u64 * MiB))
+    let older = widthForPeer(range, MemoryPerSlotMinor - 1, 8000, resources)
+    check older.present
+    check not older.memoryPerSlot
+    check older.minMilli == 1000'u32 and older.preferredMilli == 32000'u32
+    check resources.memory.value == 32'u64 * 512'u64 * MiB
+    # Below negotiated widths: one value, capped to the budget, and the
+    # memory of that value.
+    resources = resourceVector(milliCpu(32000), bytes(512'u64 * MiB))
+    check not widthForPeer(range, 5, 8000, resources).present
+    check resources.cpu.value == 8000'u32
+    check resources.memory.value == 8'u64 * 512'u64 * MiB
+    # At the minor the flag and the per-slot figure travel unchanged.
+    resources = resourceVector(milliCpu(32000), bytes(512'u64 * MiB))
+    check widthForPeer(range, MemoryPerSlotMinor, 8000, resources) == range
+    check resources.memory.value == 512'u64 * MiB
+
 suite "RUNQUOTA_JOBSERVER_TREE":
   test "a bridge appends its own FIFO path to the inherited list":
     check treeWith("", "/tmp/a/fifo") == "/tmp/a/fifo"

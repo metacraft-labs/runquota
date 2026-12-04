@@ -127,6 +127,7 @@ proc withWidthRange*(request: ResourceRequest; minimum, preferred: MilliCpu;
   # `withIoClass` or `withLearnedIoClass` keeps it.
   result.width = WidthRange(present: true, minMilli: minimum.value,
     preferredMilli: preferred.value, resizable: resizable,
+    memoryPerSlot: request.width.memoryPerSlot,
     ioChoice: request.width.ioChoice,
     learnedIoClass: request.width.learnedIoClass)
 
@@ -154,6 +155,24 @@ proc ensureWidthBlock(request: var ResourceRequest) =
     request.width = WidthRange(present: true,
       minMilli: request.resources.cpu.value,
       preferredMilli: request.resources.cpu.value)
+
+proc withMemoryPerSlot*(request: ResourceRequest;
+                        perSlot: Bytes): ResourceRequest =
+  ## States the request's memory PER WHOLE SLOT of its width
+  ## (``MemoryPerSlotMinor``) instead of for the whole lease: the daemon
+  ## judges a range at its minimum width's memory and reserves, at the
+  ## grant, the memory of the widest width in the range that memory leaves
+  ## room for, which then caps the range. Without it a range is judged
+  ## against one total, so a total sized for the preferred width can refuse
+  ## a range whose minimum would fit.
+  ##
+  ## To a daemon below ``MemoryPerSlotMinor`` the request is sent as the
+  ## reservation of its preferred width (``widthForPeer``), which never
+  ## reserves less than was meant.
+  result = request
+  result.resources.memory = perSlot
+  result.ensureWidthBlock()
+  result.width.memoryPerSlot = true
 
 proc withIoClass*(request: ResourceRequest; io: IoClass): ResourceRequest =
   ## DECLARES the request's I/O class (`--io-class`): `io-heavy` and
@@ -732,6 +751,16 @@ proc supportsNegotiatedWidths*(client: RunQuotaClient): bool =
   ## messages. Below ``NegotiatedWidthsMinor`` a request asks for one value.
   client.capabilities.protocolMinor >= NegotiatedWidthsMinor
 
+proc supportsMemoryPerSlot*(client: RunQuotaClient): bool =
+  ## Whether the daemon reads a request's memory per slot
+  ## (``withMemoryPerSlot``): its `HelloOk` reported ``MemoryPerSlotMinor``
+  ## or later.
+  client.capabilities.protocolMinor >= MemoryPerSlotMinor
+
+proc slotsOf(milli: uint32): uint64 =
+  ## Whole slots a width occupies: a part of a slot counts as one.
+  (uint64(milli) + 999'u64) div 1000'u64
+
 proc widthForPeer*(width: WidthRange; peerMinor: uint16; peerCpuSlots: uint32;
                    resources: var ResourceVector): WidthRange =
   ## The width as a daemon at protocol minor `peerMinor` can be asked for
@@ -739,11 +768,29 @@ proc widthForPeer*(width: WidthRange; peerMinor: uint16; peerCpuSlots: uint32;
   ## ``resources.cpu`` (the preferred width), capped to its CPU budget but
   ## never below the minimum, so a range it cannot express does not turn
   ## into a request it must refuse.
-  if not width.present or peerMinor >= NegotiatedWidthsMinor:
-    return width
-  if peerCpuSlots > 0'u32 and resources.cpu.value > peerCpuSlots:
-    resources.cpu = milliCpu(max(peerCpuSlots, width.minMilli))
-  WidthRange(present: false)
+  ##
+  ## A per-slot memory figure (``withMemoryPerSlot``) sent to a daemon below
+  ## ``MemoryPerSlotMinor`` becomes the reservation of the width that daemon
+  ## is asked for at most -- the preferred one, capped as above -- because
+  ## such a daemon ignores the flag and would read the per-slot figure as the
+  ## whole lease's.
+  result = width
+  if width.present and width.memoryPerSlot and
+      peerMinor < MemoryPerSlotMinor:
+    result.memoryPerSlot = false
+  if width.present and peerMinor < NegotiatedWidthsMinor:
+    if peerCpuSlots > 0'u32 and resources.cpu.value > peerCpuSlots:
+      resources.cpu = milliCpu(max(peerCpuSlots, width.minMilli))
+    result = WidthRange(present: false)
+  if width.present and width.memoryPerSlot and
+      peerMinor < MemoryPerSlotMinor:
+    let slots = slotsOf(
+      if peerMinor < NegotiatedWidthsMinor: resources.cpu.value
+      else: width.preferredMilli)
+    let perSlot = resources.memory.value
+    resources.memory = bytes(
+      if slots > 0'u64 and perSlot > high(uint64) div slots: high(uint64)
+      else: perSlot * slots)
 
 proc forDaemon(client: RunQuotaClient; width: WidthRange;
                resources: var ResourceVector): WidthRange =

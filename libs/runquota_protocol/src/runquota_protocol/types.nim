@@ -308,6 +308,14 @@ type
       ## daemon predicts the running leases' tails leave free) at a lower
       ## scheduling weight, and so may be given one. Only a launcher that
       ## lowers the tree's weight may set it; an older daemon ignores it.
+    memoryPerSlot*: bool
+      ## The request's memory figure is the reservation for EACH WHOLE SLOT
+      ## (1000 milli-CPU) of the width, not for the whole lease
+      ## (`MemoryPerSlotMinor`). The daemon judges the request at its
+      ## minimum width's memory and, at the grant, reserves the memory of
+      ## the widest width in the range that memory leaves room for; that
+      ## width then caps the range. A daemon below the minor ignores the
+      ## bit, so a client sends it only to a daemon at that minor or above.
     ioChoice*: IoChoice
     learnedIoClass*: IoClass
       ## With ``icLearned``: `normal` or `io-heavy` (a learned class is never
