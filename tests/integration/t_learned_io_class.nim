@@ -188,9 +188,8 @@ when defined(posix):
     discard daemon.waitForExit(5000)
     daemon.close()
 else:
-  import std/unittest
+  import ../support/reasoned_skip
   suite "the learned I/O class":
     test "two learned io-heavy leases run together on one IO slot":
-      # POSIX ONLY HERE: the fixture launches a private daemon on a Unix
-      # socket; the class logic is the daemon's, shared by every OS.
-      skip()
+      skipBecause("the fixture launches a private daemon on a Unix " &
+        "socket; the class logic is the daemon's, shared by every OS")

@@ -226,12 +226,12 @@ when defined(posix):
   discard daemon.waitForExit(5000)
   daemon.close()
 else:
-  import std/unittest
+  import ../support/reasoned_skip
+  const PosixOnlyReason = "the fixture launches a private daemon on a " &
+    "Unix socket; the gate's code is shared by every OS, and the Windows " &
+    "signal is covered by `t_cpu_pressure_windows`"
   suite "the CPU pressure gate holds declared grants":
     test "below the floor nothing is held; above it a fitting request is held, then timed":
-      # POSIX ONLY HERE: the fixture launches a private daemon on a Unix
-      # socket. The gate's code is shared by every OS; the Windows leg is
-      # written on Windows.
-      skip()
+      skipBecause(PosixOnlyReason)
     test "with no pressure signal nothing is held":
-      skip()
+      skipBecause(PosixOnlyReason)

@@ -320,16 +320,16 @@ when defined(posix):
       heavy.release()
       session.closeSession()
 else:
-  import std/unittest
+  import ../support/reasoned_skip
+  const PosixOnlyReason = "the fixture launches a private daemon on a " &
+    "Unix socket; the gate's code is shared by every OS, and the Windows " &
+    "signal is covered by `t_io_pressure` on Windows"
   suite "the I/O pressure gate":
     test "holds io-heavy and exclusive-io work, backfills normal work, times the hold, reopens below low":
-      # POSIX ONLY HERE: the fixture launches a private daemon on a Unix
-      # socket. The gate's code is shared by every OS; the Windows signal is
-      # covered by `t_io_pressure` on Windows.
-      skip()
+      skipBecause(PosixOnlyReason)
     test "one request held by both gates is timed once":
-      skip()
+      skipBecause(PosixOnlyReason)
     test "the other gate closing does not restart a held request's wait":
-      skip()
+      skipBecause(PosixOnlyReason)
     test "with the io-pressure measurement off nothing is read or held":
-      skip()
+      skipBecause(PosixOnlyReason)
