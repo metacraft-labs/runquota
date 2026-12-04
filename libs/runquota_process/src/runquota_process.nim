@@ -2608,6 +2608,7 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
     LaunchedProcess(
       pid: int(pid),
       processGroupId: pgid,
+      ownsProcessGroup: spec.createProcessGroup,
       stdoutFd: int(stdoutPipe[0]),
       stderrFd: int(stderrPipe[0]),
       exitWatchFd: openExitWatch(int(pid)),
@@ -3075,12 +3076,28 @@ proc endJobLeftovers*(child: LaunchedProcess;
     discard exitCode
     false
 
+when defined(posix):
+  proc signalsOwnGroup(child: LaunchedProcess): bool =
+    ## Whether a cancel of `child` signals its process group: only when the
+    ## launch created that group. A launch that made none shares the
+    ## launcher's group, and signalling it would end the launcher, its
+    ## other children and, for an interactive launch, the user's shell job:
+    ## a supervisor ends the tree it launched, never itself. A group equal
+    ## to the caller's own is refused in any case: whatever recorded it,
+    ## signalling it signals the caller.
+    child.ownsProcessGroup and child.processGroupId > 0 and
+      Pid(child.processGroupId) != getpgrp()
+
 proc terminate*(child: var LaunchedProcess) =
+  ## Ask the launched tree to end (SIGTERM on POSIX). The tree's process
+  ## group when the launch made one; otherwise the child alone, since
+  ## POSIX has no gentle signal for a cgroup (a cap leaf is killed by
+  ## `killNow`). Windows terminates the tree's Job Object.
   when defined(posix):
     child.cancelSent = true
-    if child.processGroupId > 0:
+    if child.signalsOwnGroup:
       discard kill(Pid(-child.processGroupId), SIGTERM)
-    elif child.pid > 0:
+    elif child.pid > 0 and not child.doneFlag:
       discard kill(Pid(child.pid), SIGTERM)
   elif defined(windows):
     # Windows: terminate the whole tree by terminating its Job Object. If the
@@ -3094,12 +3111,20 @@ proc terminate*(child: var LaunchedProcess) =
       winTerminateLeader(child)
 
 proc killNow*(child: var LaunchedProcess) =
+  ## End the launched tree at once (SIGKILL on POSIX). The tree's process
+  ## group when the launch made one. Otherwise the child, and on Linux the
+  ## cap leaf the tree was placed in, which holds that tree alone, through
+  ## its `cgroup.kill`, so descendants that left the child are ended too.
+  ## Windows terminates the tree's Job Object.
   when defined(posix):
     child.cancelSent = true
-    if child.processGroupId > 0:
+    if child.signalsOwnGroup:
       discard kill(Pid(-child.processGroupId), SIGKILL)
-    elif child.pid > 0:
-      discard kill(Pid(child.pid), SIGKILL)
+    else:
+      when defined(linux):
+        discard killCapLeaf(child.cgroupTarget)
+      if child.pid > 0 and not child.doneFlag:
+        discard kill(Pid(child.pid), SIGKILL)
   elif defined(windows):
     # Windows: hard-kill via Job Object termination (same effect as terminate
     # since TerminateJobObject is unconditional).

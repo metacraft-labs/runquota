@@ -241,6 +241,16 @@ type
   LaunchedProcess* = object
     pid*: int
     processGroupId*: int
+      ## POSIX: the child's process group. That is the LAUNCHER's group
+      ## when the launch made none (`ownsProcessGroup` false), so it is
+      ## reported, never signalled, then.
+    ownsProcessGroup*: bool
+      ## POSIX: whether the launch created `processGroupId` for the child
+      ## (`CommandSpec.createProcessGroup`). `terminate` and `killNow`
+      ## signal the group only then; otherwise they signal what the launch
+      ## does own -- the child, and a cap leaf that holds its tree alone --
+      ## so a cancel never reaches the launcher, its other children or the
+      ## shell job it runs in.
     stdoutFd*: int
     stderrFd*: int
     exitWatchFd*: int
