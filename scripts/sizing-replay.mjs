@@ -99,6 +99,14 @@ function compareOrder(a, b) {
   return a.execution_id < b.execution_id ? -1 : 1;
 }
 
+// A run's profile is its host AND the hardware identity its execution
+// names: identical machines share a hardware id, so the host is half of
+// the key. "" for an execution that names no hardware. The same rule as
+// the daemon's `sizingProfile`.
+function profileOf(e) {
+  return e.hardware_id ? `${e.host_id}/${e.hardware_id}` : "";
+}
+
 // Step 1: why a run is not replayed, or "included".
 function classify(run, currentProfile, allProfiles) {
   const es = run.executions;
@@ -106,8 +114,8 @@ function classify(run, currentProfile, allProfiles) {
   if (run.open) return "open";
   if (!run.complete || es.some((e) => !e.complete)) return "incomplete";
   const first = [...es].sort(compareOrder)[0];
-  const profile = first.host_profile_id;
-  const mixed = es.some((e) => e.host_profile_id !== profile);
+  const profile = profileOf(first);
+  const mixed = es.some((e) => profileOf(e) !== profile);
   if (!allProfiles) {
     if (mixed) return "mixed_profiles";
     if (profile !== currentProfile) return "other_profile";
