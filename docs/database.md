@@ -37,9 +37,10 @@ missing.
 
 ### What exists today
 
-The execution spine (`runs`, `executions`), `hosts`, `host_profiles`,
-`ambient_samples` and `extension_registry` are created, migrated, written and
-read. The daemon opens the store at startup — after binding its endpoint,
+The execution spine (`runs`, `executions`), `hosts`, the identity tables
+(`hardware_identities`, `host_hardware`, `repositories`, `tasks`,
+`projects`; see "The identity chain" below), `ambient_samples` and
+`extension_registry` are created, migrated, written and read. The daemon opens the store at startup — after binding its endpoint,
 see "When the endpoint appears" — and reports on stdout whether capture is on.
 
 **Domain extensions are live as a mechanism, with no extension yet using
@@ -183,12 +184,81 @@ failure mode hardest to notice, because the aggregates still carry *a* hardware
 dimension and simply never pool. `host_id` is not derived from the hostname, the
 address, or anything else two machines can share, because a derived identity
 silently merges the histories of unrelated machines. At startup the daemon
-detects its hardware, hashes the descriptive columns, and reuses the current
-`host_profiles` row when the hash is unchanged. A change closes the old row at
-that instant and opens the new one at the same instant, so the intervals are
-contiguous and non-overlapping; already-written `executions` keep pointing at
-the profile that was current when they ran. Schema version 3 enforces at most
-one open profile per host.
+detects its hardware and hashes the descriptive columns; the hash is the
+hardware's identity (see "The identity chain" below). Unchanged hardware
+writes nothing. A change adds a hardware row and a (host, hardware) pair and
+closes nothing, so already-written `executions` keep pointing at the hardware
+that was current when they ran, and hardware that comes back returns to its
+earlier id.
+
+### The identity chain (schema version 11)
+
+Hardware, a repository, a task and a project are each a row of their own,
+written once and referenced by id from every event, so no event repeats an
+identity's content:
+
+```text
+execution ──► task ──► repository
+    ├──► host ──► host_hardware ──► hardware identity
+    ├──► hardware identity  (the one current when it ran)
+    ├──► run ──► host, project
+    └──► owner (users)
+```
+
+| Table | Key | Content |
+|-------|-----|---------|
+| `hardware_identities` | `hardware_id` | the descriptive hardware columns; no host, no interval |
+| `host_hardware` | (`host_id`, `hardware_id`) | `first_seen_at_unix_millis` |
+| `repositories` | `repository_id` | `canonical_remote` (at most 512 bytes) |
+| `tasks` | `task_id` | `repository_id`, `kind` (at most 32 bytes), `name` (at most 512 bytes) |
+| `projects` | `project_id` | `name` (at most 256 bytes) |
+
+**The ids are content addresses**, so any reporter computes them with no
+round trip and sends only the id: `sha256:` and the SHA-256, in lowercase
+hex, of a version tag on the first line followed by one field per line written
+`name=<byte length>:<value>`, which no value can forge a boundary in.
+`hardware_id` is the profile hash the store always kept (tag
+`runquota-host-profile/1`), so two machines with identical hardware share it.
+The others are `runquota-repository/1` over `canonical_remote`,
+`runquota-task/1` over `repository_id`, `kind` and `name`, and
+`runquota-project/1` over `name`. The encodings never change: a changed rule
+is a new tag, which gives new ids rather than colliding with the old ones.
+`libs/runquota_core/src/runquota_core/identity_ids.nim` holds them, and
+`tests/unit/t_identity_ids.nim` pins them.
+
+A repository's `canonical_remote` is the URL of the remote the client builds
+from with the scheme, credentials, port, a trailing `/` and a trailing
+`.git` removed, an SCP-style `git@host:owner/name` rewritten as
+`host/owner/name`, and the host lowercased; the path is lowercased only on
+`github.com`. A `file://` remote, a path or no remote gives `local:` and the
+repository's root commit (the smallest by hash when there are several); a
+shallow clone has no root and names the empty repository, whose
+`canonical_remote` is `''`. A task outside any repository names the empty
+repository too.
+
+`executions` carries `hardware_id` (in place of the old per-host profile id)
+and a nullable `task_id`; a non-NULL (`host_id`, `hardware_id`) must be a
+`host_hardware` row. `runs` carries `project_id` in place of the project's
+name. `ambient_samples` carries the daemon's `hardware_id`, and a daemon that
+could not establish its hardware writes no samples. The daemon stamps the
+host and hardware itself; a client supplies only the task and the project.
+A row that names an identity is queued together with an insert-or-ignore of
+that identity's row, so a row is never written without its identity and
+retention can never leave its reference dangling.
+
+**Reads are per host and hardware.** Because identical machines share a
+`hardware_id`, every estimate, ranking, sizing profile and published
+aggregate groups by (`host_id`, `hardware_id`); nothing pools two hosts'
+rows. `runquota profile` and `runquota sizing` write a profile as
+`<host_id>/<hardware_id>`.
+
+**Migrating to version 11** fills the hardware rows from the old profiles,
+gives each execution its profile's hash (NULL when it had no profile, or when
+its profile row was missing; that count is kept in `store_metadata` under
+`v11_unresolved_hardware`), turns each run's project name into a `projects`
+row, keeps old ambient samples with a NULL `hardware_id`, and drops the old
+profile table. `runs` and `executions` are rebuilt in place, as version 9
+rebuilt `executions`. It is one transaction: a failure leaves version 10.
 
 Two detection notes. `swap_bytes` is recorded at whole-GiB granularity because
 macOS has no configured swap size — the dynamic pager grows swap files on
@@ -743,7 +813,7 @@ Flags: `--limit N`, `--all-users` (widen to host scope), `--all-profiles`,
 
 **`export` is the general answer and `top` is a shortcut.** An exported
 row carries every column of `executions` plus the `runs` and
-`host_profiles` context that makes it readable on its own, so percentiles,
+`hardware_identities` context that makes it readable on its own, so percentiles,
 before-and-after comparisons, grade filtering and every question nobody
 has anticipated are `jq` expressions over it. RunQuota deliberately ships
 no query language, no filter grammar and no verb per question: those are
@@ -804,13 +874,21 @@ any list in RunQuota. The doomed set is a value (`DoomedExecutions`) rather
 than a timestamp, because a row-count bound cannot be expressed as one: which
 rows are outside the newest N depends on how many others there are.
 
-**Retention never deletes `hosts` or `host_profiles`, and that is the
-requirement rather than an omission.** A machine whose hardware last changed
-two years ago has a *current* profile row whose `valid_from` is two years old
-and which every surviving execution points at, so an age bound applied to
-hardware deletes exactly the row every survivor needs — and
-hardware-qualified statistics go with it, because an execution whose profile cannot be resolved is a duration
-pooled across unknown hardware. `orphanReport` checks the whole store by
+**Retention never deletes `hosts`, `users`, `hardware_identities`,
+`host_hardware` or `projects`, and that is the requirement rather than an
+omission.** A machine whose hardware last changed two years ago has a hardware
+row first seen two years ago that every surviving execution points at, so an
+age bound applied to hardware deletes exactly the row every survivor needs —
+and hardware-qualified statistics go with it, because an execution whose
+hardware cannot be resolved is a duration pooled across unknown hardware.
+Runs are kept, so a project always stays referenced. **Tasks and
+repositories grow with work** and are pruned once nothing references them:
+after the executions, every task no execution names and then every
+repository no task names, store-wide, in chunks of 512, each chunk one short
+transaction that decides and deletes together, so a writer batch naming one
+of them either commits first and is seen, or commits after and writes the
+identity again. Only spine columns count as references; an identity named
+only by an extension row is pruned. `orphanReport` checks the whole store by
 outer join rather than by trusting foreign keys, so it can see a state the
 library itself cannot create.
 
@@ -930,8 +1008,8 @@ whole life.
 `mergeObservationStore` / `mergeObservationStores` union a source database
 into a destination. Every row is an immutable fact about a completed event,
 so the merge is an append-only union with no conflict resolution: executions
-dedup on (`host_id`, `execution_id`), runs on (`host_id`, `run_id`),
-`host_profiles` on (`host_id`, `profile_id`). Neither side needs a daemon —
+dedup on (`host_id`, `execution_id`), runs on (`host_id`, `run_id`), and the
+identity tables on their ids. Neither side needs a daemon —
 the two-path entry point takes only file names.
 
 - **A merge writes nothing that depends on when it ran.** There is no clock
@@ -951,9 +1029,19 @@ the two-path entry point takes only file names.
   an extension the receiver does not know would make the receiver claim to
   know it, which is the claim the quarantine exists to avoid.
 - **A source without the host and hardware dimension is refused**, before
-  anything is written: no `hosts`/`host_profiles` table, a row naming a host
-  that is not there, an execution with a NULL `host_profile_id`, or one naming
-  a profile that is not there. A source at a schema newer than this build
+  anything is written: a missing spine table, a row naming a host that is not
+  there, an execution with a NULL `hardware_id`, or one whose host and
+  hardware are not a `host_hardware` pair.
+- **Every identity row's id is recomputed from its content**, and a row whose
+  id does not match refuses the merge (`refused-identities`) before anything
+  is written, as does one id holding different content in each store. A row
+  holding a redaction token anywhere in its content is weaker than one holding
+  none: it is never checked or compared, and a token-free row arriving for its
+  id replaces it — the only change an identity row ever undergoes. A `strict`
+  export is refused outright, since its ids join nowhere outside it.
+  `host_hardware.first_seen_at` and `hosts.created_at` take the earlier of the
+  two; `hosts.last_boot_id` is never taken from a source, and a host new to the
+  receiver gets `''`. A source at a schema newer than this build
   understands is refused too, exactly as `openObservationStore` refuses one.
 - **Owners merge as a lattice, and a collision is refused.** `users` rows are
   keyed by an id derived from the principal, so one account seen on two hosts
@@ -1032,9 +1120,21 @@ The policies are `CLI/stats.md`'s `--redact=none|default|strict`:
 | `runs.git_branch`, `runs.workspace_id` | | ✓ | ✓ |
 | `executions.command_stats_id` | | ✓ | ✓ |
 | `users.name` | | ✓ | ✓ |
+| `projects.name`, `runs.entry_point` | | ✓ | ✓ |
+| `repositories.canonical_remote`, `tasks.name` | | ✓ | ✓ |
+| repository, task and project ids, rekeyed as `hmac:` | | | ✓ |
 | `carried_extension_rows.payload` | | ✓ | ✓ |
 | `runs.git_commit`, `runs.profile` | | | ✓ |
 | non-key text in `ext_*` tables | | ✓ | ✓ |
+
+A repository, task or project id is the content address of a guessable
+value, so it is not anonymous: anyone can hash candidate remotes and names and
+compare. `default` keeps the ids, so a later merge can join a redacted export to
+the rows it describes, and a `default` export must not be described as hiding
+which repositories it covers. `strict` replaces every one of them, in its table
+and in every column that references it, by `hmac:` and an HMAC-SHA-256 under a
+key drawn for that export and then discarded, so they join within the export
+and nowhere else; merge refuses such an export.
 
 Two rules explain the shape of that table. Path redaction is **value-shaped**:
 a path can appear in any text cell, including columns the specification says
