@@ -8,9 +8,8 @@
 ## its open socket, dropped: a one-shot launcher kept the descriptor until it
 ## exited, a caller that retries or a long-lived process that probes the
 ## endpoint accumulated them, and the daemon kept each accepted connection
-## until it noticed the peer was gone. `spec/RunQuota-Protocol-And-Client-
-## Libraries.md` (reprobuild-pm) describes a connection's life as `Hello`,
-## then requests, then close; a client that fails to establish a session
+## until it noticed the peer was gone. RunQuota's protocol describes a
+## connection's life as `Hello`, then requests, then close; a client that fails to establish a session
 ## releases what it opened.
 ##
 ## WHAT IS CHECKED, FROM BOTH ENDS.
@@ -211,9 +210,7 @@ when defined(linux):
 
 else:
   # Not exercised here, and said so: a file that compiled to an empty
-  # program would exit 0 having run nothing (reprobuild-pm issue
-  # 2026-11-17-runquota-test-files-guarded-whole-by-a-platform-condition-
-  # pass-with-zero-cases).
+  # program would exit 0 having run nothing, and be counted as a pass.
   suite "a failed Hello closes the connection it opened":
     test "Linux only (/proc/self/fd)":
       skipBecause("its descriptor inventory is Linux's /proc/self/fd")

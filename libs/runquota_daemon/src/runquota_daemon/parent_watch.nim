@@ -10,9 +10,7 @@
 ## when the top-level build ends\" means however it ends", was withdrawn
 ## then). `repro` now starts ONE daemon per user that outlives every
 ## invocation and ends itself with `--idle-exit-after`, and it removes this
-## variable from that daemon's environment (reprobuild-pm
-## `spec/RunQuota-Host-Configuration.md`, "The shared per-user daemon
-## (POSIX)"). The feature stays for other callers; no handler in a client can
+## variable from that daemon's environment. The feature stays for other callers; no handler in a client can
 ## see SIGKILL or the OOM killer, so watching the parent from this side is the
 ## only half that covers those.
 ##

@@ -5,9 +5,11 @@
 M1 is a MEASUREMENT milestone. It proves nothing on its own; it establishes the
 number later milestones are weighed against. Nothing here is a verdict on
 whether to build the shared-memory transport (M23) or the observation ring
-(M22) — see [the findings
-document](https://github.com/metacraft-labs/reprobuild-specs/blob/latest/RunQuota-Socket-Baseline-M1.md)
-for what these numbers do and do not license anybody to conclude.
+(M22). One workload on one host at ~1.0× oversubscription cannot settle
+either; see [What this says about the
+transport](#what-this-says-about-the-transport-which-is-what-m1-exists-to-inform)
+and [What is missing](#what-is-missing) for what these numbers do and do not
+license anybody to conclude.
 
 Measured 2026-08-26.
 

@@ -5,15 +5,14 @@
 ## that wait ran out while the daemon was still starting, the helper raised
 ## and its caller -- which had not yet received the pid or the `Process` --
 ## could not stop it: the daemon was left running for the rest of the
-## harness's life, or past it (reprobuild-pm
-## `issues/2026-11-21-runquota-benchmark-harnesses-leak-a-running-daemon-when-start-up-fails.md`).
+## harness's life, or past it.
 ## The same held one level up: an overhead-gate case starts one daemon per
 ## arm, and a failure in the second arm's set-up left the first arm's daemon
 ## running, because `main` stops a case only once `makeCase` has returned it.
-## The rule these cases hold is reprobuild-pm
-## `spec/Benchmark-Designs/Shared-Benchmark-Design-Guidelines.md`,
-## "Processes A Harness Starts"; `t_daemon_fixture_owns_until_bound` holds
-## the same rule for the integration-test fixtures.
+## The rule these cases hold: the helper that starts a process owns it until
+## it returns, and stops it on every early exit, a Defect included;
+## `t_daemon_fixture_owns_until_bound` holds the same rule for the
+## integration-test fixtures.
 ##
 ## HOW A LEAK IS SEEN. The pid of a daemon whose helper raised is exactly
 ## what the caller never learns, so the test does not ask the helper for it:

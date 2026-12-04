@@ -314,8 +314,7 @@ in
     # SOCKET ACTIVATION. systemd binds the host endpoint and hands it to the
     # daemon on descriptor 3 (`sd_listen_fds(3)`); the daemon serves it,
     # never unlinks it, and with `--idle-exit-after` exits when idle and is
-    # started again on the next connection (reprobuild-pm
-    # `spec/RunQuota-Host-Configuration.md`, "Socket activation (systemd)").
+    # started again on the next connection.
     # The rendezvous directory is still the tmpfiles rule's, so its owner
     # and group stay the ones written down above rather than the socket
     # unit's default `DirectoryMode`.

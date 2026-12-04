@@ -83,8 +83,7 @@ proc defaultDaemonConfig*(endpoint = defaultEndpoint();
   ## The built-in budget is proportional to the host: one core per logical
   ## processor, and `DefaultMemoryBudgetPercent` (75%) of physical memory --
   ## the flat 16 GiB it replaced (`FallbackMemoryBudgetBytes`) survives only
-  ## for a host whose memory cannot be read. Decided 2026-09-30 in
-  ## `reprobuild-specs/RunQuota-Host-Configuration.md`: a constant is too
+  ## for a host whose memory cannot be read. A constant is too
   ## small for a workstation and too large for a laptop, and a host file
   ## remains the way to say anything else.
   let cpu = milliCpu(max(1, countProcessors()) * 1000)
@@ -306,9 +305,7 @@ proc recomputePoolCaps*(config: var DaemonConfig) =
   ## a pool name is a recipe's word, not a host resource: two users' builds
   ## that both say `serial` or `compile` mean their own work. Kept host-wide,
   ## any user who declared `compile = 1` throttled everyone's compiles, and a
-  ## declaration below another user's queued demand got that lease denied
-  ## (reprobuild-pm issue
-  ## `2026-11-12-declared-pools-are-one-host-global-namespace-that-any-session-can-shrink.md`).
+  ## declaration below another user's queued demand got that lease denied.
   ## The owner, not the session, is the scope because one build spreads its
   ## pooled work over several sessions -- reprobuild's out-of-process helper
   ## opens one per action -- and `serial = 1` must still serialise those. A
@@ -870,9 +867,7 @@ proc installCapture*(daemon: var RunQuotaDaemon; setup: sink CaptureSetup) =
   # live. Republish the count here, under the same lock as every grant and
   # release, or a lease granted before the hand-over is never covered: no
   # ambient sample over its run, its finish unjudged, and its key learns no
-  # uncontended duration (reprobuild-pm issue
-  # 2026-11-16-runquota-expected-uncontended-duration-is-never-learned-on-a-loaded-host;
-  # `t_lease_live_before_capture_is_sampled`).
+  # uncontended duration (`t_lease_live_before_capture_is_sampled`).
   setAmbientLiveLeaseCount(int(daemon.activeLeaseCount))
 
 proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
@@ -1002,8 +997,7 @@ proc receiveFrameOrDiagnostic(connection: var LocalConnection;
   ## AFTER HELLO, A FRAME OF AN UNKNOWN KIND DOES NOT END THE CONNECTION
   ## (RQSP minor ``UnsupportedMessageMinor``). It is read whole and the next
   ## frame is read, so the other sessions and leases on the connection are
-  ## untouched (reprobuild-specs/RunQuota-Protocol-And-Client-Libraries.md,
-  ## "Encoding"). A request -- the request flag set and a non-zero
+  ## untouched. A request -- the request flag set and a non-zero
   ## `request_id` -- is answered under its own id with `UnsupportedMessage`;
   ## any other frame is skipped without a reply, since nobody waits on one.
   ## Every earlier daemon failed to decode the header and returned false
@@ -1592,9 +1586,7 @@ proc withinReservation(daemon: RunQuotaDaemon; className: string;
 
 proc hostFitRuleApplies(daemon: RunQuotaDaemon): bool =
   ## The memory-heavy grant rule (`memory_fit`) is in force: the host
-  ## pressure source on Linux or macOS (reprobuild-pm
-  ## `spec/Build-Engine-And-Scheduler.md` § "Memory pressure feedback", the
-  ## 2026-11-28 amendment). Windows keeps its `GlobalMemoryStatusEx` load
+  ## pressure source on Linux or macOS. Windows keeps its `GlobalMemoryStatusEx` load
   ## sampler without the rule; the deterministic-file and unavailable
   ## sources apply no fit rule.
   when defined(linux) or defined(macosx):
@@ -1609,9 +1601,7 @@ proc possible(daemon: RunQuotaDaemon; resources: ResourceVector;
   ## right now, which is `fitsNow` and a queue rather than a refusal.
   ##
   ## EVERY REFUSAL NAMES THE SCOPE, THE AMOUNT ASKED FOR AND THE BUDGET IN
-  ## FORCE, in that budget's own unit
-  ## (`RunQuota-Protocol-And-Client-Libraries.md`, §"What A Budget Refusal
-  ## Says"). Which of the two numbers is wrong is the whole of the remedy --
+  ## FORCE, in that budget's own unit. Which of the two numbers is wrong is the whole of the remedy --
   ## lower the request, or raise a budget -- and the request is the EFFECTIVE
   ## vector, which a client cannot read back off its own call because a
   ## learned estimate may have raised it. Printing the scope alone, which is
@@ -1746,8 +1736,8 @@ proc refusedByText(daemon: RunQuotaDaemon): string =
   ## is routinely another checkout's, started by somebody else with a budget
   ## this workspace never set -- and the remedy differs by whose it is.
   ## Establishing it otherwise means finding the process and reading its
-  ## command line, which is exactly what
-  ## `issues/2026-09-24-runquota-denial-omits-the-amounts.md` recorded.
+  ## command line, which is what a refused user had to do before denials
+  ## carried their amounts.
   ##
   ## UNCONDITIONAL, and not only when the client did not start this daemon. A
   ## daemon cannot know who started it: nothing on the wire says so, and
@@ -2870,8 +2860,7 @@ proc statusJson(daemon: RunQuotaDaemon): string =
   ## The admission counters, the budget and the host id are members HERE and
   ## not fields of the binary `DaemonStatus`: that message's decoder refuses
   ## trailing bytes, so growing it would stop an older client reading a newer
-  ## daemon's status (Build-Engine-And-Scheduler.md §"Admission counters,
-  ## budget and host identity in `status --json`"). `host_id` comes first
+  ## daemon's status. `host_id` comes first
   ## after the wire members, so a reader scanning the text for it meets this
   ## one before any nested object.
   var base = inspectionStatusJson(daemon.status())
@@ -4191,9 +4180,7 @@ proc rangedResources(effective: ResourceVector;
 
 proc resolveIoClass(daemon: RunQuotaDaemon; lease: var LeaseRow;
                     width: WidthRange) =
-  ## The class the I/O pressure gate judges a request by
-  ## (Build-Engine-And-Scheduler.md, "The learned I/O class", amended
-  ## 2026-12-01). A class the client DECLARED is used as sent, and is what
+  ## The class the I/O pressure gate judges a request by. A class the client DECLARED is used as sent, and is what
   ## the IO-slot ledger charges (``resources.ioClass``). A class the client
   ## sent as LEARNED, or the one the daemon learned for the command when
   ## the client chose none and sent `normal`, sets only the effective class:
@@ -4803,8 +4790,8 @@ proc prepareDeclaration(store: ObservationStore; captureOn: bool;
   ## timeout for whoever holds the write lock -- a retention pass's delete
   ## holds it for the length of the delete. One client's first declaration
   ## during a pass therefore stopped every lease grant, release and record
-  ## on the host. RunQuota-Observation-Store.md §"Retention": nothing that
-  ## can wait on a pass may run under the daemon-wide lock.
+  ## on the host. So nothing that can wait on a pass may run under the
+  ## daemon-wide lock.
   ##
   ## ``store`` is a `declarationHandle` of the daemon's store, taken under
   ## the lock by the caller with ``captureOn``; nothing here touches daemon
@@ -5691,9 +5678,7 @@ proc denyQueuedThatCannotFit(daemon: var RunQuotaDaemon;
 proc computeSetAside(daemon: var RunQuotaDaemon;
                      pending: openArray[PendingRequest];
                      policy: AdmissionPolicy; now: int64) =
-  ## THE SET-ASIDE, BEFORE THE GRANTS OF A PASS (reprobuild-pm
-  ## `spec/Build-Engine-And-Scheduler.md` § "Memory pressure feedback",
-  ## *Starvation and requests that cannot fit*). Every queued memory-heavy
+  ## THE SET-ASIDE, BEFORE THE GRANTS OF A PASS. Every queued memory-heavy
   ## request that is starved (`admission.max-wait`), that the ledger would
   ## grant now, and whose shortfall RunQuota itself can cure has its request
   ## plus the floor set aside from the pass's sample. Curable: request +
@@ -5858,10 +5843,8 @@ proc isIoHeavy(lease: LeaseRow): bool =
   lease.effectiveIoClass in {ioHeavy, ioExclusive}
 
 proc ioGateInForce(daemon: var RunQuotaDaemon; id: uint64; now: int64): bool =
-  ## Whether the I/O pressure gate holds back this request (reprobuild-pm
-  ## Build-Engine-And-Scheduler.md, § Resource Vectors, "I/O pressure as
-  ## an admission input", approved 2026-12-01), before the shared timer is
-  ## looked at. Only an io-heavy or exclusive-io request is judged, on
+  ## Whether the I/O pressure gate holds back this request, before the
+  ## shared timer is looked at. Only an io-heavy or exclusive-io request is judged, on
   ## either path (fitting the ledger or admitted into the tail); every
   ## other request passes, so the CPUs held I/O work would have used go to
   ## the next request in order (backfill). No floor: a saturated disk is
@@ -5885,9 +5868,7 @@ proc gateClosedNow(daemon: RunQuotaDaemon): bool =
 proc cpuGateInForce(daemon: var RunQuotaDaemon; now: int64;
                     charged: uint64): bool =
   ## Whether the CPU pressure gate holds back a request whose minimum fits
-  ## the ledger (reprobuild-pm Build-Engine-And-Scheduler.md, "CPU pressure
-  ## gates declared-width admission too", approved 2026-12-01), before its
-  ## own timer is looked at. ``charged`` is what the ledger charges host
+  ## the ledger, before its own timer is looked at. ``charged`` is what the ledger charges host
   ## leases at this point of the pass.
   ##
   ## * BELOW THE FLOOR NOTHING IS HELD: while ``charged`` is under
@@ -6341,8 +6322,7 @@ proc declarePools*(daemon: var RunQuotaDaemon; sessionId: SessionId;
                    pools: openArray[NamedPoolCapWire]): PoolsDeclaredMessage =
   ## `DeclarePools`: merge `pools` into what `sessionId` declared, recompute
   ## the caps, and answer with the cap in force for each and where it comes
-  ## from (reprobuild-specs/RunQuota-Host-Configuration.md, "Pools a build
-  ## declares"). The caller has checked the session and the values.
+  ## from. The caller has checked the session and the values.
   ##
   ## The declaration is the session's OWNER's, read from the peer
   ## credentials of the connection that registered it, and every figure in
@@ -6373,8 +6353,7 @@ proc forgetSessionPools(daemon: var RunQuotaDaemon; sessionId: SessionId) =
 proc reloadHostConfig*(daemon: var RunQuotaDaemon; owner = ""):
     HostConfigReloadedMessage =
   ## Re-read the host budget file and put it in force, under a running
-  ## daemon (`reprobuild-specs/RunQuota-Host-Configuration.md`, "Changing
-  ## it under a running daemon").
+  ## daemon.
   ##
   ## The answer's pools are the host-wide ones and `owner`'s own declared
   ## ones -- the pools in force for the caller. `owner` is the reloading
@@ -6722,9 +6701,8 @@ proc connectionOwnsSession(daemon: RunQuotaDaemon; context: ConnectionContext;
   ## host-wide daemon holds every user's sessions, so a check against the
   ## frame alone ("the lease belongs to the session the frame names") lets
   ## any participant release, finish, start, poll, request in or close
-  ## another user's session by naming it (RunQuota-Observation-Store.md
-  ## §"Per-user records, host-wide capacity": a user MUST NOT perturb
-  ## another user's leases). A session of another connection is answered as
+  ## another user's session by naming it, and a user must not perturb
+  ## another user's leases. A session of another connection is answered as
   ## unknown, as `DeclarePools` and `RequestSubLease` already answer it.
   daemon.sessions.hasKey(sessionId.value) and
     context.registeredHere(sessionId)
@@ -6821,9 +6799,7 @@ proc cleanupConnection(daemon: var RunQuotaDaemon; context: ConnectionContext) =
 # running for every invocation that adopts it, so when an installer replaced
 # the bundle it came from, it kept serving the NEW `repro` from the OLD image
 # for as long as its user stayed logged on. Nothing could stop it short of
-# killing it, and killing a lease coordinator ends whatever leases it holds
-# (reprobuild-specs/RunQuota-Host-Configuration.md, "A daemon from another
-# build makes way").
+# killing it, and killing a lease coordinator ends whatever leases it holds.
 #
 # WHAT RETIREMENT IS. A client asks (`RetireDaemon`), naming the image digest
 # of the runquotad it would start. A daemon running exactly that image answers
@@ -6989,9 +6965,7 @@ proc retirementAnswer*(daemon: RunQuotaDaemon; peer: PeerIdentity;
   # Two current `repro` builds of one user can carry different images, and
   # each asked the other's daemon to make way: a daemon marked retiring
   # exits when its last client leaves, whoever that was, so the user's
-  # daemon changed image at almost every alternation (reprobuild-pm
-  # `issues/2026-12-03-two-current-runquota-images-retire-each-others-per-user-daemon.md`;
-  # `spec/RunQuota-Host-Configuration.md`, "one user, two images, no war").
+  # daemon changed image at almost every alternation.
   # A request that names a digest is a handover; with another connection
   # open it is declined and nothing is marked, and the image changes once
   # the daemon is idle. A request naming no digest is an operator's stop and
@@ -7037,10 +7011,6 @@ proc retirementAnswer*(daemon: RunQuotaDaemon; peer: PeerIdentity;
 # ---------------------------------------------------------------------------
 # Idle exit: `--idle-exit-after N`.
 #
-# Normative specification: reprobuild-pm
-# ``spec/RunQuota-Host-Configuration.md`` §"The shared per-user daemon
-# (POSIX)", "The idle period", and "Socket activation (systemd)".
-#
 # WHO ASKS FOR THIS. On a host with no provisioned service, `repro` starts one
 # daemon per user that every later invocation adopts and nobody ever stops;
 # and a socket-activated service may exit when idle, because systemd starts it
@@ -7070,8 +7040,7 @@ proc retirementAnswer*(daemon: RunQuotaDaemon; peer: PeerIdentity;
 # period ran out in that instant, the decision used to be taken anyway: the
 # loop then accepted the client only to close it unserved, and the client --
 # which had reached a live daemon -- saw "daemon closed the RQSP connection"
-# before its `HelloOk` (reprobuild-pm
-# `issues/2026-11-25-a-client-connecting-while-the-shared-runquotad-idle-exits-gets-daemon-closed-the-rqsp-connection.md`).
+# before its `HelloOk`.
 # So before deciding, the watcher asks the shared listener and every live
 # class listener, with a zero-timeout `poll(2)`, whether a connection is
 # queued; if one is, it does not decide, and restarts the period as if a
@@ -8266,9 +8235,8 @@ proc drainBeforeAnswering(frame: RqspFrame) =
   ## `sharedDaemon.lock`. The reader's wait on the prune was therefore EVERY
   ## client's wait: no lease was granted, released or recorded until the
   ## pass committed -- the outcome the sweeper's own thread and store handle
-  ## exist to prevent, reached indirectly. §"Retention" of
-  ## RunQuota-Observation-Store.md: a prune MUST NOT hold the write path,
-  ## directly or through a request handler.
+  ## exist to prevent, reached indirectly. A prune must not hold the write
+  ## path, directly or through a request handler.
   ##
   ## WHY HERE IS ENOUGH. Every row this connection's own earlier requests
   ## queued was queued before this frame was read, so a drain at this point
@@ -8602,15 +8570,12 @@ proc stopMetricsWriter() =
 # life (`handleSharedConnection` reads frames until EOF), and the pool was a
 # fixed `max(4, min(32, countProcessors()))`. The accept loop admitted and
 # queued every connection whether or not a worker was free. Every `repro`
-# invocation holds a connection to the per-user daemon for its whole run
-# (reprobuild-pm `spec/RunQuota-Host-Configuration.md`, "A daemon from another
-# build makes way", "An adopted daemon is held"), so a host with as many
+# invocation holds a connection to the per-user daemon for its whole run (an
+# adopted daemon is held, so it cannot retire under a running build), so a host with as many
 # concurrent invocations as the pool had workers left the next client's
 # `Hello` queued and never read. It blocked at 0 s CPU until something outside
 # timed it out. Being admitted, the queued connection was also counted as
-# open, so a retiring daemon could never reach zero connections and go
-# (reprobuild-pm
-# `issues/2026-12-03-runquotad-held-connections-exhaust-its-worker-pool-and-hang-every-new-client.md`).
+# open, so a retiring daemon could never reach zero connections and go.
 #
 # WHAT IT IS NOW. `connectionWorkerCount()` workers are started with the
 # daemon, as before, so a burst of short connections pays no thread start.
@@ -9822,9 +9787,7 @@ const endpointRefusedExitCode* = 3
 proc takeLifetimeLock(endpoint: Endpoint): cint =
   ## THE LIFETIME LOCK, for a daemon that binds a PRIVATE-scope endpoint
   ## itself: `flock(LOCK_EX | LOCK_NB)` on `<socket>.lock`, taken BEFORE the
-  ## bind and held until the process exits (reprobuild-pm
-  ## `spec/RunQuota-Host-Configuration.md`, "The shared per-user daemon
-  ## (POSIX)"). Returns the descriptor, or -1 where no lock applies.
+  ## bind and held until the process exits. Returns the descriptor, or -1 where no lock applies.
   ##
   ## WHY THE LOCK AND NOT THE SOCKET. A daemon killed by `SIGKILL` leaves its
   ## socket behind, and the kernel releases its lock; so the lock, not the

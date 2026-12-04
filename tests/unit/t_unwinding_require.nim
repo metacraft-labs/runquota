@@ -1,7 +1,5 @@
 ## `requireUnwinding` fails a test fatally AND runs the fixture's cleanup;
-## `unittest.require` fails it fatally and does NOT. reprobuild-pm
-## `issues/2026-10-07-runquota-headroom-require-exits-before-test-daemon-cleanup.md`:
-## a `require` inside the `try` that owned a private `runquotad` quit the
+## `unittest.require` fails it fatally and does NOT. Once, a `require` inside the `try` that owned a private `runquotad` quit the
 ## test process with the daemon still running.
 ##
 ## The behaviour is observed in a real child process -- this same binary,

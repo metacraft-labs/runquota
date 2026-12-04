@@ -150,8 +150,7 @@ when statsPublisherSupported and not defined(windows):
     ## back -- it is full, or the user is over quota -- has no errno to
     ## return. The kernel delivers SIGBUS instead, and the daemon died on its
     ## first store into the header, before its listening line, with an empty
-    ## log (reprobuild-pm
-    ## ``issues/2026-11-19-per-user-runquotad-dies-with-sigbus-and-an-empty-log-when-its-endpoint-filesystem-is-over-quota.md``).
+    ## log, when its endpoint file system was over quota.
     ## A table sized once and never grown needs the check exactly once, here.
     ##
     ## WHAT THIS DOES NOT COVER. On a file system that writes a new block for

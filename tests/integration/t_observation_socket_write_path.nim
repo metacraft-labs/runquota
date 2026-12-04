@@ -775,8 +775,9 @@ suite "observation_socket_write_path":
     # is now DERIVED from the identity file. The store and the host
     # identity live in the same directory, so a directory that opens fine
     # for SQLite can still be one whose `host-id` any local user could
-    # replace. M13c-fix refuses the identity in that case; M13 is what
-    # makes the pair reachable without any flag naming a database.
+    # replace. The daemon refuses the identity in that case; deriving the
+    # store path is what makes the pair reachable without any flag naming a
+    # database.
     let root = scratchRoot("untrusted")
     defer: removeScratchRoot(root)
     var endpointPolicy6: PrivateBrokerCallerPolicyBinding

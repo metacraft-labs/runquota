@@ -1,9 +1,8 @@
-## The I/O pressure gate (reprobuild-pm Build-Engine-And-Scheduler.md,
-## § Resource Vectors, "I/O pressure as an admission input", approved
-## 2026-12-01), against a real private `runquotad`.
+## The I/O pressure gate (I/O pressure as an admission input), against a
+## real private `runquotad`.
 ##
 ## Before this change nothing gated I/O: a host whose disk was saturated
-## (nixos-ci-bare-003, 2026-12-01: load 880, 132 processes in I/O wait) kept
+## (a CI host, 2026-12-01: load 880, 132 processes in I/O wait) kept
 ## admitting disk-bound work, and every new lease lengthened every queue on
 ## the disk.
 ##

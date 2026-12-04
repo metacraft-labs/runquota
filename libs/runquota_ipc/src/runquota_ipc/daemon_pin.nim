@@ -1,10 +1,6 @@
 ## The per-user `runquotad` image pin: which `runquotad` every session of this
 ## user starts and compares the running per-user daemon against.
 ##
-## Normative specification: reprobuild-pm
-## ``spec/RunQuota-Host-Configuration.md``, §"A daemon from another build makes
-## way", amendment "one user, two images, no war", rule 3.
-##
 ## WHY. Two current ``repro`` builds of one user can carry different
 ## ``runquotad`` images (two dev shells, two installs), and each asked the
 ## other's per-user daemon to make way, in turn. ``RUNQUOTAD_BIN`` names the

@@ -17,12 +17,10 @@
 ## pure order.
 ##
 ## The suite "more session groups take nothing from another user" is the
-## regression test for reprobuild-pm issue
-## `issues/2026-11-12-cross-user-fairness-is-claimed-but-unspecified-and-keyed-on-client-declared-identity.md`:
+## regression test for cross-user fairness keyed on client-declared identity:
 ## the host is divided between owners (uids from peer credentials) before any
 ## session-group attribute, so a user cannot take more of it by opening more
-## groups (RunQuota-Protocol-And-Client-Libraries.md § Session Groups,
-## "Admission between owners").
+## groups.
 ##
 ## Each case names the change that makes it fail.
 
@@ -498,9 +496,7 @@ proc ownerShares(held: Table[string, float64];
     echo "    owner " & owner & ": " & formatFloat(fraction, ffDecimal, 3)
 
 suite "more session groups take nothing from another user":
-  # The attack of reprobuild-pm issue
-  # `issues/2026-11-12-cross-user-fairness-is-claimed-but-unspecified-and-keyed-on-client-declared-identity.md`:
-  # a group is named by whatever `RUNQUOTA_SESSION` its launcher exports, so
+  # The attack: a group is named by whatever `RUNQUOTA_SESSION` its launcher exports, so
   # one user can open as many groups as it likes. Owner 1000 runs seven busy
   # groups and owner 2000 one; every group always wants the whole host. The
   # host is divided between OWNERS (uids from peer credentials) by dominant-

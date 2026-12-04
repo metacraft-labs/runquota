@@ -1,6 +1,5 @@
 ## A REAL `runquotad` ON A PRIVATE SCRATCH ENDPOINT, for the tests of the
-## shared per-user daemon (reprobuild-pm `spec/RunQuota-Host-Configuration.md`,
-## "The shared per-user daemon (POSIX)"): `t_idle_exit`, `t_lifetime_lock` and
+## shared per-user daemon on POSIX: `t_idle_exit`, `t_lifetime_lock` and
 ## `t_socket_activation`, and by the other POSIX integration tests that need a
 ## private daemon of their own.
 ##
@@ -229,8 +228,7 @@ when defined(posix):
     ## binary refused by `daemon_binary`, or a Defect -- stops it here and
     ## removes `root` while the exception propagates. Before this, the
     ## per-suite POSIX helpers raised from the wait and left the daemon
-    ## running with its scratch root in place (reprobuild-pm
-    ## `issues/2026-11-20-posix-daemon-fixtures-leak-a-running-daemon-when-the-bind-wait-times-out.md`);
+    ## running with its scratch root in place;
     ## `windows_daemon_fixture.launchOwned` is the Windows counterpart.
     ##
     ## A `finally` guarded by a flag rather than `except CatchableError`, so

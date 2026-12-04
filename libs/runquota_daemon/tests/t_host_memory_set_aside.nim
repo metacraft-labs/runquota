@@ -1,7 +1,5 @@
 ## The memory-heavy grant rule's set-aside, decided by the daemon's own
-## admission pass (reprobuild-pm `spec/Build-Engine-And-Scheduler.md`
-## § "Memory pressure feedback", *Starvation and requests that cannot fit*):
-## before the grants of a pass, every queued memory-heavy request that is
+## admission pass: before the grants of a pass, every queued memory-heavy request that is
 ## starved, that the ledger would grant, and whose shortfall RunQuota can
 ## cure (request + floor <= available + memory held by granted leases) has
 ## its request plus the floor set aside, and every grant in the pass, light

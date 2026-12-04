@@ -1,8 +1,7 @@
 ## The storage bytes a launcher reports for a tree: what the tree wrote is
 ## in the completion's `io`, in bytes, for a root whose waited-for child did
-## the writing. EVERY completion carries them, whatever `sizing-data` says
-## (reprobuild-pm Build-Engine-And-Scheduler.md, § Resource Vectors, "I/O in
-## the totals and the shape"): they come from the wait the launcher performs
+## the writing. EVERY completion carries them, whatever `sizing-data` says:
+## they come from the wait the launcher performs
 ## anyway, so they cost nothing to take.
 ##
 ## THE PROPERTY, AND THE LAUNCHER IT IS ABOUT. A launcher that is NOT ROOT
@@ -10,9 +9,7 @@
 ## `/proc/<pid>` files as owned by root, and `io` is mode 0400, so the
 ## task's own parent is refused the read (EACCES; measured on Linux 6.18).
 ## That file is where the launcher used to read the figure, so every
-## execution's `io_write_bytes` was NULL (reprobuild-pm
-## `issues/2026-11-18-runquota-cannot-read-an-exited-roots-proc-io-so-linux-write-bytes-are-never-measured.md`).
-## The launcher now takes the figure from the `wait4` that reaps the root
+## execution's `io_write_bytes` was NULL. The launcher now takes the figure from the `wait4` that reaps the root
 ## (`ru_inblock` / `ru_oublock`, 512-byte units), which has no access check.
 ##
 ## Falsifying mutations:
@@ -143,8 +140,7 @@ when defined(linux) or defined(macosx):
       check completion.io.writeBytes >= uint64(WriteMiB) * MiB
 
   suite "the I/O series (io-series)":
-    # Build-Engine-And-Scheduler.md, "I/O in the totals and the shape": the
-    # profile's parallel I/O series, read at the profile cadence from the
+    # The profile's parallel I/O series, read at the profile cadence from the
     # live tree (Linux `/proc/<pid>/io`, macOS `proc_pid_rusage`).
     # Mutations: not reading the members' I/O in the tree walk leaves the
     # series empty; reading it without the switch fails the control.

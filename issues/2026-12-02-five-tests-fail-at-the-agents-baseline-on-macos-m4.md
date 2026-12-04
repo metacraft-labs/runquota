@@ -19,9 +19,9 @@ run in parentheses, head/base):
 | --- | --- | --- |
 | `t_class_socket_keys` | line 200: `isSocket(classSocket)` (224/250) | here |
 | `t_macos_priority_enforcement` | line 484: `"enforcement: memory-cap none" in text` (254/258). m4's host file enables the memory cap, and the test reads the host's file rather than one of its own | here |
-| `t_nix_daemon_builds_within_budget` | 0 of 6: `flock is not on PATH (a prerequisite)` (23/20). macOS has no `flock`, and the dev shell does not provide one | here (the Linux under-load case is reprobuild-pm `issues/2026-11-27-runquota-nix-daemon-builds-within-budget-misattributes-groups-under-load.md`) |
-| `t_declare_extension_busy_timeout` | line 84: `waited >= 4.5` (59/48) | reprobuild-pm `issues/2026-11-28-runquota-busy-timeout-declaration-test-lock-holder-finishes-before-the-timeout-on-a-fast-runner.md` |
-| `t_shared_endpoint_second_uid` | line 485: `nixProblem.len == 0` (18/90) | reprobuild-pm `issues/2026-10-04-runquota-second-uid-builder-omits-native-coreutils.md` (related) |
+| `t_nix_daemon_builds_within_budget` | 0 of 6: `flock is not on PATH (a prerequisite)` (23/20). macOS has no `flock`, and the dev shell does not provide one | here (a separate Linux under-load failure, leases recorded in the wrong session group, is recorded elsewhere) |
+| `t_declare_extension_busy_timeout` | line 84: `waited >= 4.5` (59/48) | elsewhere: the test sizes its lock by row count, so on a fast runner the holder finishes before the timeout |
+| `t_shared_endpoint_second_uid` | line 485: `nixProblem.len == 0` (18/90) | elsewhere (related): the second-UID builder's tool closure omits native coreutils |
 
 `t_observation_retention_scheduled` failed once at the head (line 661
 `sawPassInFlight`, load1 202), passed at the baseline (load1 79), and passed

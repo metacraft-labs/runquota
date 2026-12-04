@@ -155,8 +155,7 @@ suite "CPU profile sampler":
     check sampler.memoryProfileMiB() == @[300'u16, 200'u16]
 
 suite "I/O series":
-  # Build-Engine-And-Scheduler.md, "I/O in the totals and the shape": the
-  # profile gains a parallel I/O series at the same cadence, from the same
+  # The profile gains a parallel I/O series at the same cadence, from the same
   # per-process reads. Mutations: not closing the I/O with the sample
   # (`closeSample`) leaves the series empty; summing instead of merging on
   # `coarsen` doubles a steady rate; an unclamped reading wraps.
@@ -388,9 +387,8 @@ suite "learned CPU shape":
     check estimate.expectedDurationMillis(2000) == 0'u64
 
 suite "learned I/O class":
-  # Build-Engine-And-Scheduler.md, "The learned I/O class": per command
-  # stats key, the conservative I/O rate over the run and the I/O-wait
-  # share; above `io-heavy-rate`, or a wait share above one half, the
+  # The learned I/O class, per command stats key: the conservative I/O
+  # rate over the run and the I/O-wait share; above `io-heavy-rate`, or a wait share above one half, the
   # command is learned io-heavy. Mutations: folding the rate from the
   # series only (not every finish's totals) leaves a command with no series
   # unclassed; comparing the mean instead of the conservative quantile

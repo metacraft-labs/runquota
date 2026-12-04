@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   release:
-    uses: metacraft-labs/metacraft-github-actions/.github/workflows/release-tools.yml@1ce2a517f4911ca7066354de1bc60cf7185809ff
+    uses: metacraft-labs/metacraft-github-actions/.github/workflows/release-tools.yml@2af8feb5fbdc1decdcab58d4bd4721cfa2e40c69
     with:
-      tooling-ref: 1ce2a517f4911ca7066354de1bc60cf7185809ff
+      tooling-ref: 2af8feb5fbdc1decdcab58d4bd4721cfa2e40c69
     secrets: inherit

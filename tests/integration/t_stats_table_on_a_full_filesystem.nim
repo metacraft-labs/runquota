@@ -3,9 +3,7 @@
 ## line.
 ##
 ## THE PROPERTY. The published table is a cache: the socket answers everything
-## it can, so a daemon that cannot publish serves exactly as before
-## (reprobuild-pm `spec/RunQuota-Shared-Memory-Structures.md`, "The published
-## aggregate table"). A file system that is full, or on which the daemon's
+## it can, so a daemon that cannot publish serves exactly as before. A file system that is full, or on which the daemon's
 ## user is over quota, is one way of not being able to publish, and it must
 ## end the same way as any other: the daemon listens, answers a client, and
 ## its listening line names the file and the errno.
@@ -14,8 +12,7 @@
 ## only moves the end of file, mapped it, and stored the header through the
 ## mapping. On a full file system that first store is a page fault nothing
 ## can back, and the kernel delivers SIGBUS: the daemon died after binding
-## its socket and before its listening line, with an empty log (reprobuild-pm
-## `issues/2026-11-19-per-user-runquotad-dies-with-sigbus-and-an-empty-log-when-its-endpoint-filesystem-is-over-quota.md`).
+## its socket and before its listening line, with an empty log.
 ## The blocks are now allocated before the file is mapped, where a refusal is
 ## an errno.
 ##

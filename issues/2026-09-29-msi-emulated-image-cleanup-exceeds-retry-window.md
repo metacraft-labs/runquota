@@ -16,7 +16,6 @@ failure. Keep every check and make cleanup failure fatal after a bounded
 to distinguish delayed image release from an active owner. Do not kill other
 processes or weaken payload verification.
 
-The [release specification](../../metacraft-specs/infrastructure/gosti-io-mon-runquota-releases.md)
-requires full MSI evidence before assembly. Refreshed dev `e9f9011`, searched
+Release validation requires full MSI evidence before assembly. Refreshed dev `e9f9011`, searched
 open and deleted issues, and read the resolved
 `2026-09-28-msi-validation-cleanup-hides-original-error.md` at `a889665^`.

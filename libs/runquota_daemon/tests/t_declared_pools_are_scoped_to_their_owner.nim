@@ -1,13 +1,11 @@
 ## A pool a session declares (`DeclarePools`) belongs to the principal that
 ## declared it -- the owner the daemon reads from peer credentials -- unless
 ## the host file's `[pools]` or a `runquotad --pool` flag names it, in which
-## case it is one host-wide pool (reprobuild-specs/RunQuota-Host-Configuration.md,
-## "Pools a build declares").
+## case it is one host-wide pool.
 ##
 ## WHY THIS EXISTS. Until this test, a declared pool was one host-global name,
 ## capped at the smallest capacity any open session on the host declared. On
-## the host-wide daemon that meant (reprobuild-pm issue
-## `2026-11-12-declared-pools-are-one-host-global-namespace-that-any-session-can-shrink.md`):
+## the host-wide daemon that meant:
 ##
 ## * any user who declared `compile = 1` throttled every other user's
 ##   `compile` leases;

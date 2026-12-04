@@ -1,9 +1,7 @@
 ## Export: handing a store across a trust boundary with a redaction policy
 ## applied, and saying in the artifact which policy that was.
 ##
-## Normative specification:
-## ``reprobuild-specs/RunQuota-Observation-Store.md`` §"Merge And The
-## Company-Wide Knowledge Base" → "Redaction":
+## The redaction rules export follows:
 ##
 ## * "Command-line fragments, workspace ids, branch names, and paths
 ##   disclose project structure."

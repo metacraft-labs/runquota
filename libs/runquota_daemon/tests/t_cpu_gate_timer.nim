@@ -1,6 +1,5 @@
-## The CPU pressure gate's timer on held requests (reprobuild-pm
-## Build-Engine-And-Scheduler.md, "CPU pressure gates declared-width
-## admission too": "No starvation").
+## The CPU pressure gate's timer on held requests: the gate must not starve
+## a held request.
 ##
 ## The integration test (`t_cpu_pressure_holds_declared_grants`) drives the
 ## timer through a real daemon. This pins what it cannot set up without a

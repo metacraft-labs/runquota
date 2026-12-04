@@ -5,10 +5,7 @@
 ## left running for every invocation that adopts it, so when an installer
 ## replaced the bundle it came from, it kept serving the new `repro` from the
 ## old image and nothing could stop it short of killing it -- which ends the
-## leases it holds (reprobuild-pm issue
-## 2026-10-26-windows-runquotad-from-a-replaced-bundle-keeps-serving-the-new-repro).
-## The decision (reprobuild-specs/RunQuota-Host-Configuration.md, "A daemon
-## from another build makes way"):
+## leases it holds. The decision, "a daemon from another build makes way":
 ##
 ## * a retiring daemon keeps serving every client it has, and admits new
 ##   ones, until no client connection is open; then it exits 0 through the
@@ -88,8 +85,8 @@ proc startDaemon(socketPath, stateDir: string): Process =
            pinnedCpuPressureArgs(stateDir),
     options = {poStdErrToStdOut})
   # Not yet owned by any `defer` of the caller: a failed startup stops the
-  # daemon here, a Defect from `doAssert` included (reprobuild-pm
-  # `issues/2026-11-20-posix-daemon-fixtures-leak-a-running-daemon-when-the-bind-wait-times-out.md`).
+  # daemon here, a Defect from `doAssert` included, so a bind wait that times
+  # out does not leave a running daemon behind.
   var started = false
   try:
     for _ in 0 ..< 400:
@@ -285,9 +282,8 @@ suite "daemon retirement":
     check not endpointIsBound(socket)
 
   test "a handover to a busy daemon is declined, and the daemon stays":
-    # THE WAR, FROM THE DAEMON'S SIDE (reprobuild-pm
-    # `issues/2026-12-03-two-current-runquota-images-retire-each-others-per-user-daemon.md`).
-    # Another image's client asks while this daemon serves a build. Before
+    # THE WAR, FROM THE DAEMON'S SIDE: two current images retiring each
+    # other's per-user daemon. Another image's client asks while this daemon serves a build. Before
     # the fix it was marked retiring and exited when that build left, so the
     # user's daemon changed image at every alternation. Now it declines, is
     # NOT marked, and outlives the build; only once idle does a handover

@@ -1,16 +1,13 @@
 ## `runquota acquire` waits for a grant that is queued, then runs the command.
 ##
-## reprobuild-pm spec/RunQuota-Protocol-And-Client-Libraries.md: `runquota
-## acquire` "requests a lease, starts the command after grant", and § What A
-## Budget Refusal Says: a request that does not fit *right now* "is a queue and
-## not a refusal". The CLI used to wait only for `--benchmark`: every other
+## `runquota acquire` requests a lease and starts the command after the grant,
+## and a request that does not fit *right now* is a queue, not a refusal. The
+## CLI used to wait only for `--benchmark`: every other
 ## request that had to queue printed "waiting for resource budget" and exited
 ## 1 without running its command, so a shell script could not use `acquire` to
 ## bound its own parallelism -- the second of two checks on a one-slot budget
 ## simply failed. reprobuild's `just lint` leases each of its `nim check` runs
-## through `acquire` (reprobuild-pm issue
-## 2026-11-26-the-pre-commit-just-lint-runs-nproc-parallel-nim-checks-outside-
-## runquota-and-takes-a-shared-host-to-5-gb-free), which is how this was found.
+## through `acquire`, which is how this was found.
 ##
 ## NO MOCKS. The shipped CLI, a real private `runquotad` on a scratch socket
 ## with a one-CPU-slot budget, and real child processes (`/bin/sh`). The

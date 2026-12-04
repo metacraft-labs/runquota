@@ -7,9 +7,7 @@
 ## to render `[machine] memory_bytes`, `cpu_milli` and `[pools]` and nothing
 ## else, while the reader had grown `[admission]`, `[benchmark]`,
 ## `[enforcement]`, `[reservation.<class>]` and `write_bytes_per_sec` (and
-## since, `[memory]`)
-## (reprobuild-pm
-## `issues/2026-11-18-runquota-nix-module-host-config-renders-only-machine-and-pools.md`).
+## since, `[memory]`).
 ##
 ## The property is held in two halves that meet in one file,
 ## `nix/tests/host-config-full.toml`:

@@ -241,8 +241,7 @@ when defined(linux) or defined(macosx):
       check on.cpuGrantedMilli == some(4000'i64)
       check on.afterExecutionIds.isNone
       # The I/O totals are in EVERY finish, the switch only adds the
-      # profiles (Build-Engine-And-Scheduler.md, "I/O in the totals and the
-      # shape").
+      # profiles.
       check on.ioWriteBytes.isSome
       check off.ioWriteBytes.isSome
       var found = false
@@ -506,8 +505,7 @@ when defined(linux) or defined(macosx):
     # The suite's setup owns the daemon until it is ready: this is not a
     # test body, so no `defer` of a test stops it, and the `stopOwned` at
     # the end of the suite is never reached when a prerequisite below
-    # raises (reprobuild-pm
-    # `issues/2026-11-20-posix-daemon-fixtures-leak-a-running-daemon-when-the-bind-wait-times-out.md`).
+    # raises, and the daemon would be left running.
     var ready = false
     try:
       daemon = startDaemon(root, socket, extra =

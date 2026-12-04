@@ -6,9 +6,7 @@
 ## environments and computed two paths would start two daemons, which is the
 ## defect `defaultEndpoint` removed in `093f520`. And the directory, often
 ## under a world-writable `/tmp`, must be refused rather than used when
-## another user got there first (reprobuild-pm
-## `spec/RunQuota-Host-Configuration.md`, "The shared per-user daemon
-## (POSIX)"). Covered here:
+## another user got there first. Covered here:
 ##
 ## * the three-step rule: `RUNQUOTA_USER_ENDPOINT_DIR` (absolute, no NUL; a
 ##   malformed value is an error), then on Linux `/run/user/<euid>/runquota`

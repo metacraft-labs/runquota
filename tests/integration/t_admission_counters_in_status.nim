@@ -1,8 +1,6 @@
 ## The admission counters, the budget and the host identity that
-## `runquota status --json` carries for capacity tools (reprobuild-pm issue
-## `2026-11-23-runquotad-publishes-no-rejection-or-lease-wait-counters-and-ci-jobs-cannot-name-its-host-identity.md`;
-## Build-Engine-And-Scheduler.md §"Admission counters, budget and host
-## identity in `status --json`").
+## `runquota status --json` carries for capacity tools, so a CI job can see
+## why its leases were refused or waited, and name the host that served it.
 ##
 ## WHAT IS GUARDED, each with the mutation that breaks it:
 ##

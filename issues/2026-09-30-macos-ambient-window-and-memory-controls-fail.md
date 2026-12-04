@@ -24,8 +24,7 @@ Do not relax the liveness band or the exact attribution assertions.
 
 ## Expected
 
-[Observation Store / ambient_samples](../../reprobuild-specs/RunQuota-Observation-Store.md#ambient_samples)
-requires self figures from live reports and foreign figures from the
+The observation store's `ambient_samples` table requires self figures from live reports and foreign figures from the
 nonnegative residual. The real-load test must measure an allocation that
 actually remains resident and select samples from the state interval it
 claims to observe. The deterministic unit suite retains exact arithmetic and

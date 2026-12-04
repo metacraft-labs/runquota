@@ -34,8 +34,8 @@
 ##   daemon's namespace only when the daemon is in the INITIAL namespace
 ##   (its own map is the full identity range `0 0 4294967295`): a child
 ##   that reads alike then maps the full range onto itself, which needs
-##   privilege, and root needs no excuse. Anywhere else it is no evidence
-##   (reprobuild-pm issue 2026-11-25, a sibling client refused as a liar).
+##   privilege, and root needs no excuse. Anywhere else it is no evidence:
+##   treating it as such refused an honest sibling client as a liar.
 ##
 ## HOW THE TWO ARE RECONCILED (`judgeNamespaces`):
 ##

@@ -1,7 +1,6 @@
 ## Row and status types for the RunQuota observation store.
 ##
-## The schema these mirror is normatively specified in
-## ``reprobuild-specs/RunQuota-Observation-Store.md`` §"The Execution Spine".
+## These mirror the execution-spine schema (``runs``, ``executions``).
 ## Columns the RunQuota protocol cannot yet supply are modelled as
 ## ``Option`` and stored as SQL ``NULL`` rather than as a zero, because a
 ## zero would be indistinguishable from a measured zero.

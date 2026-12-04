@@ -256,9 +256,7 @@ suite "reservations against a topology pinned by --machine":
   # THE BUDGET IN FORCE IS THE `local` MACHINE'S. A `--machine local=...`
   # flag pins it (`normalizeTopology` copies its figures into the budget),
   # and the file's `[machine]` keys then size nothing; so the reservations
-  # are judged against the flag's figures, at start exactly as on reload
-  # (reprobuild-pm issue
-  # 2026-11-21-runquota-nix-modules-skip-the-reservation-check-on-a-machine-flag-the-daemon-ignores-for-it).
+  # are judged against the flag's figures, at start exactly as on reload.
 
   test "reservations above the pinned local machine do not start":
     # Mutation: judging the reservations against the file's `cpu_milli`

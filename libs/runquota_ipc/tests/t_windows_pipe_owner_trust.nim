@@ -1,7 +1,6 @@
 ## A client refuses a Windows named pipe owned by an account it does not
-## trust -- the fix for the squatting half of
-## `reprobuild-pm/issues/2026-11-12-the-windows-host-wide-pipe-is-neither-shared-nor-protected-against-squatting.md`
-## and of ct-review's finding on the per-class pipe.
+## trust -- the fix for squatting on the host-wide pipe and on the per-class
+## pipes.
 ##
 ## THE ATTACK THIS GUARDS AGAINST. Any local account can create a named pipe
 ## at an unclaimed name first (NPFS names are first-come). Before this fix,

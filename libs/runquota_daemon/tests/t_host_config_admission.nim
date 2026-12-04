@@ -2,8 +2,7 @@
 ## and refuses, how the file and the `--admission-max-wait-millis` flag
 ## combine, and what `runquota config set` writes for these keys.
 ##
-## The decisions pinned here (reprobuild-specs Build-Engine-And-Scheduler.md,
-## "Configuring the order", and RunQuota-Host-Configuration.md, "Shape"):
+## The decisions pinned here:
 ##
 ## * `order` must name only the five keys, none twice, at least one; anything
 ##   else makes the file not parse (the daemon does not start, a reload is
@@ -86,7 +85,6 @@ suite "the [admission] table":
     check host.shareBetweenUsers == some("none")
 
   test "the I/O gate's keys: thresholds and the io-heavy rate":
-    # Build-Engine-And-Scheduler.md, "I/O pressure as an admission input".
     let host = parsed("[admission]\n" &
       "io-pressure-high = \"70\"\n" &
       "io-pressure-low = \"25.5\"\n" &

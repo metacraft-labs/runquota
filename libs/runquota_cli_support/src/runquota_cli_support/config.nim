@@ -1,9 +1,10 @@
 ## `runquota config`: read, change and reload the host budget file.
 ##
 ## The file is `hostConfigPath` (`C:\ProgramData\runquota\runquotad.toml`,
-## `/etc/runquota/runquotad.toml`); its shape and precedence are
-## `reprobuild-specs/RunQuota-Host-Configuration.md`. This is the verb that
-## spec's "Writing it" names, beside the installers and the operator's editor.
+## `/etc/runquota/runquotad.toml`); its shape and precedence are documented
+## in `docs/book-isonim/content/usage_guide/daemon.md`, "Configuring the
+## budget". This verb is one of the file's writers, beside the installers and
+## the operator's editor.
 ##
 ## THREE RULES, and each is somebody else's code doing the checking:
 ##

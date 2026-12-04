@@ -298,8 +298,7 @@ proc connect*(endpoint: Endpoint; clientName = "runquota-nim";
   # client on those paths, so nobody else could close it: the descriptor
   # would stay open until the process exits, and the daemon would hold the
   # accepted connection until it noticed the peer was gone. A connection's
-  # life is Hello, then requests, then close (reprobuild-pm
-  # `spec/RunQuota-Protocol-And-Client-Libraries.md`), so a session that is
+  # life is Hello, then requests, then close, so a session that is
   # never established is closed at once. `finally` rather than `except`, so
   # the close also covers anything that is not a `CatchableError`, and the
   # original exception propagates unchanged.
@@ -456,9 +455,8 @@ proc connectForClass*(className: string; endpoint = defaultEndpoint();
       #
       # THIS FALLBACK IS WHY, ON WINDOWS, A CLASS IS CLAIMABLE BY ANYONE ON
       # THE SHARED PIPE, AS AT MINOR 12, UNTIL WINDOWS SERVES CLASS PIPES.
-      # `connectEndpoint`'s owner check (reprobuild-pm
-      # `issues/2026-11-12-the-windows-host-wide-pipe-is-neither-shared-nor-protected-against-squatting.md`)
-      # answers WHICH daemon this client trusts on either pipe; it does not
+      # `connectEndpoint`'s owner check, which guards the shared pipe
+      # against squatting by another account's server, answers WHICH daemon this client trusts on either pipe; it does not
       # give classes their own access control on Windows, because there is
       # no class pipe here for a daemon to serve one on. Any account
       # already trusted to open the shared pipe at all can register for,

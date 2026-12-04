@@ -1,6 +1,5 @@
-## The CPU pressure gate holds declared-width grants too (reprobuild-pm
-## Build-Engine-And-Scheduler.md, "CPU pressure gates declared-width
-## admission too", approved 2026-12-01), against a real private `runquotad`.
+## The CPU pressure gate holds declared-width grants too, against a real
+## private `runquotad`.
 ##
 ## Before this change the gate stopped only reclaimed grants and widening: a
 ## request that fit the ledger was granted whatever the pressure, so a host

@@ -2,10 +2,10 @@
 
 | Field | Value |
 | --- | --- |
-| Status | Root-caused and ruled on, 2026-11-28. NOT the Windows mechanism (the watcher thread profiles clean, 46.4us/launch; action-only CPU differential 0.36%). The ~1% is a cross-platform defect: the estimate-store's background writer durably rewrites an unchanged row every ~50ms flush interval while any capped action is active (filed as `issues/2026-11-28-estimate-writer-durably-rewrites-an-unchanged-row-every-flush-interval.md`, now closed: the writer commits a key's row at most once per 30 s unless a decision figure changed -- see `git log -- libs/runquota_persistence`). Windows `kill` mode stays off by default until a rerun of the gate shows zero after that fix |
+| Status | Root-caused and ruled on, 2026-11-28. NOT the Windows mechanism (the watcher thread profiles clean, 46.4us/launch; action-only CPU differential 0.36%). The ~1% is a cross-platform defect: the estimate-store's background writer durably rewrites an unchanged row every ~50ms flush interval while any capped action is active (filed as its own defect, now closed: the writer commits a key's row at most once per 30 s unless a decision figure changed -- see `git log -- libs/runquota_persistence`). Windows `kill` mode stays off by default until a rerun of the gate shows zero after that fix |
 | Observed in | `runquota` @ `bb8ef2a8d1513f7b984c66621252c3b9ca445a99` (`agents`); eli-pc (Windows 11 x86_64, 32 CPUs) |
 | Area | `libs/runquota_process/src/runquota_process.nim` (`applyMemoryCapHard` / `applyMemoryCapNotification` / `startMemoryCapWatcher`), or `benchmarks/lib/runquota_overhead_gate.nim`'s `run64CaseWindowsMemoryCap` / `run64RunWindows` methodology -- which one is not yet established |
-| Expectation | `RunQuota-Memory-Caps.md` § "The overhead rule": the 95% CI of the wall and CPU time difference must include zero at the gate's ±0.5% resolution; a mechanism whose interval excludes zero is rejected or made opt-in |
+| Expectation | RunQuota's memory-cap overhead rule: the 95% CI of the wall and CPU time difference must include zero at the gate's ±0.5% resolution; a mechanism whose interval excludes zero is rejected or made opt-in |
 
 ## Observed
 
@@ -26,8 +26,8 @@ same commit, different round budgets:
 Both runs' CPU intervals sit entirely above the 1% budget. Two different
 round counts, two different point estimates (2.39% vs. 5.94%) -- not one
 noisy reading, the same direction twice. Full detail (per-round figures,
-JSON reports, host and commit) is recorded in
-`reprobuild-pm` `spec/RunQuota-Memory-Caps.md` § "Verdicts".
+JSON reports, host and commit) is recorded with the memory-cap overhead
+verdicts.
 
 ## Why this matters
 
@@ -85,8 +85,7 @@ not a formal verdict -- showed **CPU overhead at 0.48%**, interval
 action length. One host-disturbance outlier in round 1 inflated the
 wall-time reading (24% point estimate; the other seven rounds do not
 support that). Suggestive, consistent with candidate 2 (methodology),
-not yet conclusive. Recorded in `reprobuild-pm`'s
-`spec/RunQuota-Memory-Caps.md` § "Verdicts".
+not yet conclusive. Recorded with the memory-cap overhead verdicts.
 
 ## Suggested direction
 
@@ -132,8 +131,7 @@ action's own work takes, unlike the two one-time
 comes next -- a longer action still, profiling the watcher thread's own
 cost specifically, or accepting/rejecting a residual cost under 1% -- is
 a design decision, not one more data point. Flagged to rq-reform-mgr.
-Full detail in `reprobuild-pm`'s `spec/RunQuota-Memory-Caps.md` §
-"Verdicts".
+Full detail is recorded with the memory-cap overhead verdicts.
 
 ## Resolution, 2026-11-28: root-caused, ruled on, not this driver's fix
 
@@ -165,9 +163,9 @@ one estimate key pending across many consecutive flushes for the whole
 run, and since the synthetic action's own peak never changes, the same
 figure is committed over and over for no new information. The OFF arm
 never enqueues anything at all, so it pays none of this. Filed as its
-own defect, retitled for the corrected mechanism:
-`issues/2026-11-28-estimate-writer-durably-rewrites-an-unchanged-row-every-flush-interval.md`
-(since closed by the writer's refresh interval)
+own defect, retitled for the corrected mechanism ("the estimate writer
+durably rewrites an unchanged row every flush interval"; since closed by
+the writer's refresh interval)
 -- common `runquota_persistence` code, not Windows-specific.
 
 **rq-reform-mgr's ruling**: not a tradeoff against learning.
@@ -177,5 +175,5 @@ than only when a decision-relevant figure changes (or at most once per
 key per interval, with a flush on a clean stop). rq-memcap (owns
 learning) is building that fix. Windows `kill` mode stays off by
 default until a rerun of this gate shows zero after it lands; this
-driver reruns it once it does. Recorded in `reprobuild-pm`'s
-`spec/RunQuota-Memory-Caps.md` § "Verdicts".
+driver reruns it once it does. Recorded with the memory-cap overhead
+verdicts.

@@ -9,8 +9,8 @@ The CI command forces `--tool-provisioning=path` even though `repro.nim`
 declares Windows tarball provisioning and `sqlite3 >=3`. The bootstrap's
 SQLite DLL is not the CLI used by the observation store.
 
-[Dependency provisioning](../../reprobuild-specs/Dependency-Provisioning-In-Build-Graph.md)
-requires the declared tools to be realized. Honor the product's Windows
+Reprobuild's dependency provisioning requires the tools a recipe declares to
+be realized by the provisioning it declares. Honor the product's Windows
 archive provisioning in both build and test commands, while retaining Nix
 on POSIX. The catalog's SQLite archive is pinned by hash. Keep all tests;
 an intentionally degraded store is not a successful persistence test.
@@ -76,9 +76,10 @@ exit statuses or disk classification.
 At `c99e76d`, ordinary Windows x64 job `109388919586` now gets through
 SQLite provisioning. The NetworkService runner cannot express `0640` or
 `0660` over files whose primary group is also their owner, so six segment
-publication/scope programs fail. This refusal is intentional under
-[Segment files and their mode on Windows](../../reprobuild-specs/RunQuota-Shared-Memory-Structures.md):
-the optional stats table remains unpublished in that account context.
+publication/scope programs fail. This refusal is intentional: on Windows
+RunQuota does not publish a segment file whose required mode it cannot
+express, so the optional stats table remains unpublished in that account
+context.
 Use the same shared runner selector as the other public CI lanes for Windows
 x64 (`windows-2025`, with the existing self-hosted fallback). Preserve all
 publication and access assertions on the distinct-owner/group native account.

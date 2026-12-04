@@ -5,9 +5,8 @@
 ## forging its own pid: variables addressed to ANOTHER process are ignored
 ## (they were inherited, not handed over), and a hand-over the daemon cannot
 ## read -- no descriptor, several without names, two shared ones -- is a
-## refusal rather than a silent bind of a second socket
-## (reprobuild-pm `spec/RunQuota-Host-Configuration.md`, "Socket activation
-## (systemd)"). Pure function, no fakes.
+## refusal rather than a silent bind of a second socket. Pure function, no
+## fakes.
 
 import std/[strutils, unittest]
 

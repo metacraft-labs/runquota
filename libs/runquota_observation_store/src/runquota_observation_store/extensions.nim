@@ -1,9 +1,7 @@
 ## Domain extensions: product-owned tables joined to the execution spine.
 ##
-## Normative specification:
-## ``reprobuild-specs/RunQuota-Observation-Store.md`` §"Domain Extensions",
-## and OS-5: *RunQuota manages extension registration, migration, retention
-## cascade and merge, and MUST NOT interpret extension columns.*
+## The rule (OS-5): *RunQuota manages extension registration, migration,
+## retention cascade and merge, and MUST NOT interpret extension columns.*
 ##
 ## Everything in this module is MECHANISM. Not one line of it knows what
 ## any extension column means, and that is not a matter of taste: an

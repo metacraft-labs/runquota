@@ -463,7 +463,7 @@ when defined(linux) or defined(macosx):
         else:
           echo "SKIPPED (the reclaimed cgroup check only): " & cgroupReason
       else:
-        # CAPABILITY RECORD (RQE-AREQ4): no cgroups here. The record the
+        # CAPABILITY RECORD: no cgroups here. The record the
         # host publishes must say the lower weight is nice, at a degraded
         # level, and the nice reading above already proved it applied.
         let record = hostEnforcementRecord()

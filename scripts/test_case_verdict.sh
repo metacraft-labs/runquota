@@ -11,10 +11,11 @@
 # pass, and four macOS "passes" were found that way only because somebody
 # counted `[OK]` lines by hand. And a case that called `skip()` inside a binary
 # that exits 0 never reached the summary at all, which therefore printed
-# `skipped: 0` beside 54 skipped cases on Windows. Both are recorded in
-# reprobuild-pm `issues/2026-11-17-runquota-test-files-guarded-whole-by-a-
-# platform-condition-pass-with-zero-cases.md`; the rule this script enforces is
-# reprobuild-pm `spec/RunQuota-Repository-Layout.md` § "Test Outcomes".
+# `skipped: 0` beside 54 skipped cases on Windows. The rule this script
+# enforces: a binary that exits 0 having reported no case fails; skipped
+# CASES are counted and listed with their reasons; a skipped case that
+# printed no reason line (`SKIPPED: `, `CAPABILITY: ` or `skip: `) fails, and
+# so does a case that printed `SKIPPED: ` and then reported `[OK]`.
 #
 # WHAT IT READS. The console formatter of `std/unittest`, which prints one
 # result line per case after everything the case itself printed:

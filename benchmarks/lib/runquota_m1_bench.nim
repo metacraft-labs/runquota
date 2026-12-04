@@ -716,10 +716,8 @@ proc startDaemon*(s: var Study; readyBudgetMillis = DaemonReadyMillis) =
   ## exists -- the wait running out while it is still starting, or a Defect
   ## -- stops it here, joins the drain thread, and removes the daemon and
   ## state directories and the log this proc created, leaving `s.daemon`
-  ## nil (reprobuild-pm
-  ## `issues/2026-11-21-runquota-benchmark-harnesses-leak-a-running-daemon-when-start-up-fails.md`;
-  ## the rule is `spec/Benchmark-Designs/Shared-Benchmark-Design-Guidelines.md`,
-  ## "Processes A Harness Starts"). `s.root` is the caller's. A `finally`
+  ## nil: a harness stops every process it starts, on every exit path.
+  ## `s.root` is the caller's. A `finally`
   ## guarded by a flag rather than `except CatchableError`, so a Defect is
   ## covered too.
   let daemonDir = s.root / "daemon"
@@ -932,9 +930,7 @@ proc runStudy(cfg: Config) =
   prepareDir(s.root)
   # EVERY EXIT STOPS THE DAEMON, not only the one that reaches the report:
   # the study's `finally` below stops the load probe and the tap and used to
-  # leave a daemon running whenever an invocation or the report raised
-  # (reprobuild-pm
-  # `issues/2026-11-21-runquota-benchmark-harnesses-leak-a-running-daemon-when-start-up-fails.md`).
+  # leave a daemon running whenever an invocation or the report raised.
   # A `defer`, so it still runs after the report, where it ran before.
   defer:
     stopDaemon(s)

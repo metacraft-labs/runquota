@@ -6,7 +6,7 @@
 # Change it with `runquota config set KEY VALUE` (or `unset KEY`), which checks
 # the result with the daemon's own reader, writes it atomically and asks the
 # running daemon to reload it. After editing by hand, run `runquota config
-# reload`. See reprobuild-specs/RunQuota-Host-Configuration.md.
+# reload`.
 schema = "runquota.host-config.v1"
 
 [machine]

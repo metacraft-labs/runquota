@@ -2,9 +2,7 @@
 ## process, with the host and hardware dimension, ambient load, and a
 ## registry for product-owned extension tables.
 ##
-## Normative specification:
-## ``reprobuild-specs/RunQuota-Observation-Store.md``. Repository posture:
-## ``docs/database.md``.
+## Repository posture: ``docs/database.md``.
 ##
 ## Two rules shape every entry point below.
 ##

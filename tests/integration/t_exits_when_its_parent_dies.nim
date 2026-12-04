@@ -3,10 +3,8 @@
 ##
 ## WHY THIS EXISTS. `repro` starts a private `runquotad` for one invocation on
 ## an unprovisioned POSIX host, and that daemon must not outlive the
-## invocation however it ends (reprobuild-pm
-## `spec/RunQuota-Host-Configuration.md`, "\"Terminated when the top-level
-## build ends\" means however it ends"; issue
-## `2026-09-28-auto-started-runquotad-outlives-a-terminated-repro-and-holds-its-callers-pipe`).
+## invocation however it ends: "terminated when the top-level build ends"
+## means however it ends, or the daemon holds its caller's pipe open.
 ## `repro` forwards SIGTERM/SIGINT/SIGHUP/SIGQUIT itself, but nothing in
 ## `repro` runs on SIGKILL or the OOM killer: those leave a `runquotad` with
 ## `ppid 1` serving nobody for hours. The daemon's own parent watch is the

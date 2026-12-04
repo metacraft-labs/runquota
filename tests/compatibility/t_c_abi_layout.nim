@@ -7,8 +7,7 @@ import runquota_client
 import runquota_protocol
 
 suite "RunQuota C ABI: the I/O class":
-  # Build-Engine-And-Scheduler.md, "The learned I/O class": the C ABI gains
-  # an explicit choice. `ioClass` keeps its v1 values (0 normal, 1
+  # The learned I/O class: the C ABI gains an explicit choice. `ioClass` keeps its v1 values (0 normal, 1
   # io-heavy, 2 exclusive-io); OR-ing `RqIoClassDeclared` (0x100) declares
   # it, `normal` included. Without the flag a v1 caller reads as it always
   # did: its class is sent, and a non-normal one is declared (charged).

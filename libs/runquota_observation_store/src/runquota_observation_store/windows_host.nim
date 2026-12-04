@@ -2,16 +2,13 @@
 ## for the ambient sampler, and the machine's descriptive facts for its
 ## hardware profile.
 ##
-## Normative specification: ``reprobuild-specs/RunQuota-Observation-Store.md``
-## §"`hosts` and `host_profiles`" and §"`ambient_samples`"; the milestone that
-## asks for exactly this is MP2 in ``RunQuota-Observation-Store.milestones.org``
-## ("The store's Windows backends land here: hardware detection and host-wide
-## sampling via the platform's own APIs").
+## These are the store's Windows backends: hardware detection for
+## ``host_profiles`` and host-wide sampling for ``ambient_samples``, via the
+## platform's own APIs.
 ##
 ## EVERY INTERFACE HERE IS DOCUMENTED AND NEEDS NO PRIVILEGE, and every one is
 ## host-wide. Nothing inspects a process tree: the daemon is a lease authority
-## and the ambient split is derived by difference (the specification's
-## "Therefore:" list), so the only per-process figure anywhere near this file
+## and the ambient split is derived by difference (``ambient.nim``), so the only per-process figure anywhere near this file
 ## is the process count PDH already aggregates.
 ##
 ## NOTHING HERE RAISES, for OS-4's reason: a question the machine will not

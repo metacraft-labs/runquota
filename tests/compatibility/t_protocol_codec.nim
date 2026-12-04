@@ -418,9 +418,8 @@ suite "RQSP protocol and codec":
     check decoded.candidates[0].commandStatsId == longId[0 ..< MaxCommandStatsIdBytes]
 
   test "RetireDaemon and its answer round trip, and an unknown decision is refused":
-    # The request a client sends to make a daemon from another build make way
-    # (reprobuild-specs/RunQuota-Host-Configuration.md, "A daemon from another
-    # build makes way"), and the answer it acts on.
+    # The request a client sends to make a daemon from another build make way,
+    # and the answer it acts on.
     let request = RetireDaemonMessage(
       expectedImageDigest: "sha256:" & repeat('a', 64),
       reason: "repro 0.2.17 adopting the per-user daemon")

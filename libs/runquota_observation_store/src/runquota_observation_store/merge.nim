@@ -1,8 +1,6 @@
 ## Merge: the append-only union of two observation stores.
 ##
-## Normative specification:
-## ``reprobuild-specs/RunQuota-Observation-Store.md`` §"Merge And The
-## Company-Wide Knowledge Base", and OS-7. It is also the fourth and last
+## Merging local stores into a company-wide knowledge base is OS-7. It is also the fourth and last
 ## limb of OS-5 — RunQuota manages extension registration, migration,
 ## retention cascade and MERGE — the three others having landed in M12.
 ##

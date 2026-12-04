@@ -1899,7 +1899,7 @@ when defined(windows):
         # exists before any process does.
         applyJobPriorityClass(job, BELOW_NORMAL_PRIORITY_CLASS)
 
-    # Windows design of RunQuota-Memory-Caps.md: `kill` mode sets both the
+    # The Windows memory-cap design: `kill` mode sets both the
     # hard limit (so an over-cap commit fails immediately) and a
     # notification at the same threshold -- the watcher's actual,
     # guaranteed trigger. `advisory` mode and a lifted run

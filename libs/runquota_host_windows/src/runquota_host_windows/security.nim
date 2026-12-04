@@ -11,9 +11,8 @@
 ## "this fixture is owned by another account and writable by nobody
 ## else" -- without asking the code under test whether it agrees.
 ##
-## HERE, IN `runquota_host_windows`, because that is where
-## `RunQuota-Repository-Layout.md`'s module map puts Windows security
-## (`security.nim`), and because `runquota_core` is to stay free of native
+## HERE, IN `runquota_host_windows`, because that is where the repository's
+## module layout puts Windows security (`security.nim`), and because `runquota_core` is to stay free of native
 ## OS handles. Two libraries import this one module -- not the backend's
 ## umbrella -- and only on Windows: `runquota_ipc` (the trust check) and
 ## `runquota_observation_store` (the provisioning command a refusal prints,

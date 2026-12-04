@@ -583,9 +583,9 @@ when defined(windows):
 
 proc runDaemonPin*(args: seq[string]): int =
   ## `runquota daemon pin [RUNQUOTAD | --clear]`: the per-user image pin
-  ## (`runquota_ipc/daemon_pin`; reprobuild-pm
-  ## `spec/RunQuota-Host-Configuration.md`, "one user, two images, no war",
-  ## rule 3). With no argument, prints the pinned path (exit 0), says there is
+  ## (`runquota_ipc/daemon_pin`): every session of the user then starts the
+  ## same `runquotad`, so two builds carrying different images stop asking
+  ## each other's daemon to make way. With no argument, prints the pinned path (exit 0), says there is
   ## none (exit 0), or reports a pin that no longer applies (exit 1). With a
   ## path, pins it (exit 1 when it is refused). `--clear` removes the pin.
   when defined(posix):
@@ -624,9 +624,8 @@ const daemonStopNotReachedExitCode* = 3
 proc runDaemonStop*(args: seq[string]): int =
   ## Ask the daemon at the default endpoint (`RUNQUOTA_SOCKET`, else the
   ## platform default) to stop: it RETIRES -- finishes serving every client
-  ## connection it has, admits no new one once none is left, and exits
-  ## (reprobuild-specs/RunQuota-Host-Configuration.md, "A daemon from another
-  ## build makes way"). It does not cut off a build in flight; that is what
+  ## connection it has, admits no new one once none is left, and exits. It
+  ## does not cut off a build in flight; that is what
   ## makes the verb safe for an installer to call.
   ##
   ## `--wait` waits until the endpoint stops answering, at most `--timeout`
@@ -898,13 +897,11 @@ proc clientFailureText(message: string; last: Diagnostic): string =
   ## and its `detail` under it when the daemon sent one.
   ##
   ## A CLIENT RENDERS THE TWO TOGETHER, which the protocol requires of every
-  ## client (`RunQuota-Protocol-And-Client-Libraries.md`, §"What A Budget
-  ## Refusal Says"), because on a budget refusal the `detail` is the half
+  ## client, because on a budget refusal the `detail` is the half
   ## that says WHICH DAEMON refused -- and one runquotad serves the whole
   ## host, so that is routinely another workspace's with another workspace's
   ## budget. Printing the message alone left the reader to find the process
-  ## and read its command line
-  ## (`issues/2026-09-24-runquota-denial-omits-the-amounts.md`).
+  ## and read its command line.
   ##
   ## WHY THE GUARD, rather than always appending. `RunQuotaClientError`
   ## carries the message only, so the detail has to come from the client's
@@ -1204,9 +1201,8 @@ proc runDebugAcquire(args: seq[string]): int =
   try:
     if command.len > 0:
       # A REQUEST THAT DOES NOT FIT RIGHT NOW WAITS. A queue is not a
-      # refusal (reprobuild-pm spec/RunQuota-Protocol-And-Client-Libraries.md
-      # § What A Budget Refusal Says), and `acquire` "starts the command
-      # after grant". This waited only for `--benchmark`, so every other
+      # refusal: the daemon grants it once budget frees, and `acquire`
+      # "starts the command after grant". This waited only for `--benchmark`, so every other
       # request that had to queue exited 1 unrun, and a script that leased
       # each of its jobs through `acquire` could not be bounded by RunQuota
       # at all -- its jobs beyond the free budget failed instead of waiting.
@@ -1436,8 +1432,7 @@ proc parseStatsOptions(args: seq[string]; options: var StatsOptions): string =
   ## Every refusal used to read "unrecognised 'stats' invocation", including
   ## `stats export --limit 700`: a valid verb with a valid flag, refused only
   ## because the value crossed `MaxExportLimit`. The reader learnt nothing
-  ## about the ceiling and concluded the command was broken (reprobuild-pm
-  ## issue 2026-11-12). So "unrecognised" is reserved for a verb or a flag
+  ## about the ceiling and concluded the command was broken. So "unrecognised" is reserved for a verb or a flag
   ## that really does not exist, and a refused VALUE names the flag, the
   ## value and the bound it broke.
   if args.len == 0:
@@ -1606,7 +1601,7 @@ proc runThinApp*(programName: string): int =
           return runSessionSet(args[2 .. ^1])
       of "config":
         # THE HOST BUDGET FILE: who writes it, and how a running daemon
-        # learns it changed (reprobuild-specs/RunQuota-Host-Configuration.md).
+        # learns it changed.
         return runConfig(args[1 .. ^1])
       else:
         discard

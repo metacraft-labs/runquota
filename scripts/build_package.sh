@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
 # Build one distribution channel's artifact for this host.
 #
-# `just build-package <channel>`. The channel vocabulary and what each
-# one means is recorded in
-# `codetracer-specs/runbooks/packaging/runquota.md` §3; this script is
-# the executable half of that table and refuses anything not in it.
+# `just build-package <channel>`. The channel vocabulary is msi / scoop /
+# deb / rpm / arch / tarball / nix; this script is its one definition and
+# refuses anything not in it.
 #
 # WHY A CHANNEL A HOST CANNOT PRODUCE IS A REFUSAL AND NOT A SKIP. The
 # MSI producer's tools are WiX v3, which is Windows-native PE

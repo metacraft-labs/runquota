@@ -1,7 +1,7 @@
 ## A declaration that waits out SQLite's busy timeout leaves the store open.
 ##
-## REGRESSION TEST FOR reprobuild-pm
-## ``issues/2026-11-20-runquota-declaration-busy-timeout-behind-a-prune-degrades-the-store.md``.
+## REGRESSION TEST: a declaration that timed out behind a prune used to
+## degrade the whole store.
 ##
 ## THE PROPERTY. OS-4 degrades a store that cannot be WRITTEN. A
 ## ``begin immediate`` that is refused because another connection held the

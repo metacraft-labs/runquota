@@ -56,9 +56,8 @@ useHostEndpointScope()
 #
 # The SEGMENT cases that put a file on disk and read its mode are NOT
 # restricted. On Windows a segment's mode is the projection of its DACL onto
-# owner / group / everybody else (`runquota_ipc/segment_mode`, and
-# `RunQuota-Shared-Memory-Structures.md` §"Segment files and their mode on
-# Windows"), so the same modes are set there and the same refusals are
+# owner / group / everybody else (`runquota_ipc/segment_mode`), so the same
+# modes are set there and the same refusals are
 # required of the same `segmentTrust`; ownership is compared as a SID. The
 # segment-scope constants and the host identity cases run everywhere.
 

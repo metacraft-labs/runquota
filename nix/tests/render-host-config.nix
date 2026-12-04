@@ -136,9 +136,7 @@ let
         memoryBytes = 1024;
         reservations.ci.memoryBytes = 2048;
       });
-      # A flag pins only its own dimension, so the other is still judged
-      # (reprobuild-pm issue
-      # 2026-11-21-runquota-nix-modules-skip-the-reservation-check-on-a-machine-flag-the-daemon-ignores-for-it).
+      # A flag pins only its own dimension, so the other is still judged.
       reservedCpuAboveBudgetUnderAMemoryFlag =
         hostConfig.problems { extraArgs = [ "--memory-bytes" "1073741824" ]; } (evaluated {
           cpuMilli = 4000;

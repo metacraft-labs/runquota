@@ -1,7 +1,5 @@
 ## What a budget refusal says: the scope, the AMOUNT ASKED FOR, the BUDGET IN
-## FORCE, and WHICH DAEMON refused
-## (`reprobuild-pm/spec/RunQuota-Protocol-And-Client-Libraries.md`,
-## §"What A Budget Refusal Says").
+## FORCE, and WHICH DAEMON refused.
 ##
 ## `possible` has every one of those numbers in scope at the moment it builds
 ## the reason, and it used to print none of them:
@@ -14,8 +12,7 @@
 ## lower the request, or raise the budget. Nor does anything name the daemon,
 ## and since ONE runquotad SERVES THE WHOLE HOST the one that refused is
 ## routinely another workspace's, holding a budget this workspace never set;
-## establishing that took finding the process and reading its command line
-## (`reprobuild-pm/issues/2026-09-24-runquota-denial-omits-the-amounts.md`).
+## establishing that took finding the process and reading its command line.
 ##
 ## THE ASSERTIONS HERE COMPARE THE WHOLE REASON WITH `==`, on purpose. The
 ## amounts are a contract, not decoration: a `contains("budget")` would pass

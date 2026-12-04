@@ -38,8 +38,7 @@ proc macosAvailableBytes*(counts: VmPageCounts; totalBytes: uint64): uint64 =
   ## memory: `free_count` minus `speculative_count`, plus
   ## `external_page_count` and `purgeable_count`, times the kernel's page
   ## size -- vm_stat's `Pages free` + `File-backed pages` + `Pages
-  ## purgeable` (reprobuild-pm `spec/Build-Engine-And-Scheduler.md`
-  ## § "Memory pressure feedback"). Never above `totalBytes`.
+  ## purgeable`. Never above `totalBytes`.
   ##
   ## SPECULATIVE PAGES ARE COUNTED TWICE BY THE KERNEL'S COUNTERS: XNU's
   ## `vm_stats` puts them in `free_count`, and `vm_page_speculate` also
@@ -101,9 +100,8 @@ when defined(macosx):
     value
 
   proc sampleMacosAvailableMemory*(): HostAvailableMemorySample =
-    ## The memory-heavy grant's one sample on macOS (reprobuild-pm
-    ## `spec/Build-Engine-And-Scheduler.md` § "Memory pressure feedback",
-    ## the 2026-11-28 amendment): `macosAvailableBytes` of one
+    ## The memory-heavy grant's one sample on macOS: `macosAvailableBytes`
+    ## of one
     ## `host_statistics64(HOST_VM_INFO64)` call and the kernel's page size.
     ## It replaces the `/usr/bin/memory_pressure -Q` process the daemon
     ## started for every sample: a call into the kernel, no process, no

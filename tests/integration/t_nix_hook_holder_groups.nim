@@ -28,7 +28,7 @@
 ##   refused. Mutation that fails it: keeping the group for a non-member.
 ##
 ## HOW IT IS ROOT. The test re-executes itself under `unshare --map-auto
-## --map-root-user` (RQE-M14's review ran the drop the same way): root of
+## --map-root-user`: root of
 ## a user namespace whose ids 1..65535 map to the invoking user's
 ## subordinate ranges, with `setgroups` allowed. Account names and group
 ## memberships come from the host's `/etc/passwd` and `/etc/group`, read
@@ -46,7 +46,7 @@
 ## account below 65536 that is not its primary group.
 ##
 ## Linux only: darwin has no user namespaces; the same drop was run there
-## as real root with `sudo` (see the RQE-M14 notes).
+## as real root with `sudo`.
 
 when defined(linux):
   import std/[os, osproc, posix, streams, strtabs, strutils, tempfiles,

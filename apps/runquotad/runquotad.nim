@@ -561,8 +561,7 @@ when isMainModule:
     quit 2
 
   # The host's budget, between the built-in defaults and the flags, so that
-  # a flag still overrides it for one launch
-  # (reprobuild-specs/RunQuota-Host-Configuration.md). Read after the flags
+  # a flag still overrides it for one launch. Read after the flags
   # because one of them (`--host-config`) says where it is. A malformed file
   # stops the daemon: a budget that is silently half-read looks configured and
   # is not. A missing file is the ordinary case and changes nothing.

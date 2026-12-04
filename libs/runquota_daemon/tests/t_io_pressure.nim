@@ -1,5 +1,4 @@
-## The I/O pressure signal (reprobuild-pm Build-Engine-And-Scheduler.md,
-## § Resource Vectors, "I/O pressure as an admission input"): Linux's PSI
+## The I/O pressure signal behind the I/O admission gate: Linux's PSI
 ## `LinuxIoPressureLine` avg10 of `/proc/pressure/io` (the *some* line, the
 ## operator's choice), the macOS busiest driver's requests in flight,
 ## Windows' `\PhysicalDisk(_Total)\% Idle Time`, each normalized to 0..100

@@ -6,7 +6,7 @@
 ## file existed the budget came from `runquotad` flags, which reprobuild's
 ## auto-spawn filled from a 16 GiB constant or a per-invocation environment
 ## variable. That is a property of whichever shell spawned the daemon first, not
-## of the host. The design is `reprobuild-specs/RunQuota-Host-Configuration.md`.
+## of the host.
 ##
 ## Precedence, applied by `runquotad`: explicit flags, then this file, then
 ## `defaultDaemonConfig`. The file is read at daemon start and again whenever a
@@ -62,8 +62,7 @@ const
 
   DefaultMemoryBudgetPercent* = 75'u64
     ## The memory budget of a host whose file sets no `memory_bytes`: this
-    ## share of physical memory (decided 2026-09-30; see "Built-in default"
-    ## in `reprobuild-specs/RunQuota-Host-Configuration.md`).
+    ## share of physical memory.
     ##
     ## A fraction and not a constant, because a constant is wrong in both
     ## directions at once: the 16 GiB it replaced refused a provider compile
@@ -128,9 +127,7 @@ const
     ## mistake to refuse, not a setting.
   DefaultMemoryFloorBytes* = 2'u64 * 1024'u64 * 1024'u64 * 1024'u64
     ## `[memory] floor_bytes` when the file sets none: the memory that must
-    ## stay available after a memory-heavy grant (reprobuild-pm
-    ## `spec/Build-Engine-And-Scheduler.md` § "Memory pressure feedback",
-    ## the 2026-11-28 amendment).
+    ## stay available after a memory-heavy grant.
   DefaultMemoryWarningPct* = 90.0
     ## `[memory] warning`: the share of memory in use, in percent, from which
     ## the host's level is warning and memory-heavy grants stop. 90, not
@@ -156,7 +153,7 @@ const
 # Change it with `runquota config set KEY VALUE` (or `unset KEY`), which checks
 # the result with the daemon's own reader, writes it atomically and asks the
 # running daemon to reload it. After editing by hand, run `runquota config
-# reload`. See reprobuild-specs/RunQuota-Host-Configuration.md.
+# reload`.
 schema = "runquota.host-config.v1"
 
 [machine]
@@ -328,8 +325,7 @@ type
 
 proc fail(path: string; lineNo: int; msg: string) {.noreturn.} =
   raise newException(HostConfigError,
-    path & ":" & $lineNo & ": " & msg & " (runquota host configuration; see " &
-    "reprobuild-specs/RunQuota-Host-Configuration.md)")
+    path & ":" & $lineNo & ": " & msg & " (runquota host configuration)")
 
 proc isBareKey(name: string): bool =
   ## A bare TOML key: letters, digits, `_` and `-`
@@ -337,8 +333,8 @@ proc isBareKey(name: string): bool =
   ## subset has. A pool name outside it (`a.b`, `host/linker`) would need a
   ## quoted or dotted key, which the subset does not model, so the reader and
   ## `runquota config set` both refuse it, and such a pool is sized only by a
-  ## `--pool` flag or by its declared capacity (*Limitation* under *Pools a
-  ## build declares* in RunQuota-Host-Configuration.md).
+  ## `--pool` flag or by its declared capacity (`issues/2026-10-14-host-config-
+  ## cannot-express-a-pool-name-containing-a-slash.md`).
   if name.len == 0:
     return false
   for ch in name:
@@ -514,8 +510,7 @@ proc parseDurationMillis*(raw: string; millis: var int64): bool =
     false
 
 proc validateAdmissionOrder(keys: seq[string]; path: string; lineNo: int) =
-  ## Refuse an empty order, an unknown key and a key listed twice (reprobuild-
-  ## specs Build-Engine-And-Scheduler.md, "Configuring the order").
+  ## Refuse an empty order, an unknown key and a key listed twice.
   if keys.len == 0:
     fail(path, lineNo, "admission order is empty; list at least one key " &
       "(arrival order alone is [\"arrival\"])")
@@ -820,9 +815,7 @@ proc parseHostConfig*(text, path: string;
           "pressure-max-hold, pressure-hold-grants, io-pressure-high, " &
           "io-pressure-low, io-heavy-rate or oversubscription")
     of "memory":
-      # The memory-heavy admission rules (reprobuild-pm
-      # `spec/RunQuota-Host-Configuration.md`, the 2026-11-28 `[memory]`
-      # amendment).
+      # The memory-heavy admission rules (`memory_fit`).
       case key
       of "floor_bytes":
         # 0 is allowed: the request alone must then fit what is available.
