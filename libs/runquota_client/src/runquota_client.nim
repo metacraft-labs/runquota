@@ -377,10 +377,14 @@ const classEnvVarName = "RUNQUOTA_CLASS"
 
 type
   ClassSocketRefusedError* = object of RunQuotaClientError
-    ## The class's socket exists and this process may not use it (or it
-    ## failed its trust check). Carries the socket and the class in its
-    ## message; a launcher must not run the work unleased or on the shared
-    ## socket instead.
+    ## The class this process names cannot be reached: its socket refused
+    ## this process or failed its trust check, or there is no socket for
+    ## the class and no daemon at the shared endpoint either
+    ## (`connectForClass` lists every case). Carries the socket and the
+    ## class in its message and fields (`socketPath` is empty only when
+    ## the path could not be derived, as for an invalid class name); a
+    ## launcher must not run the work unleased or on the shared socket
+    ## instead.
     socketPath*: string
     className*: string
 
@@ -442,15 +446,19 @@ proc connectForClass*(className: string; endpoint = defaultEndpoint();
   if problem.len > 0:
     raiseClassRefused("", className, "the class " & classEnvVarName &
       " names is invalid: " & problem)
-  proc fallbackToSharedEndpoint(why: string): RunQuotaClient =
+  proc fallbackToSharedEndpoint(classSocketPath: string): RunQuotaClient =
     # NO SOCKET FOR THE CLASS: the shared endpoint, where a daemon with
     # class sockets answers that the host declares no such class and one
     # that predates them serves the class as at minor 12. No daemon there
-    # either is a refusal, not standalone mode: see above.
+    # either is a refusal, not standalone mode: see above. Like every other
+    # class refusal it names the class socket it looked for, which is the
+    # path the operator needs (a cleanly stopped daemon unlinked it), and
+    # the shared endpoint that did not answer either.
     try:
       return connect(endpoint, clientName, clientVersion)
     except CatchableError as error:
-      raiseClassRefused("", className, why & ", and no daemon answered " &
+      raiseClassRefused(classSocketPath, className,
+        "there is no socket there, and no daemon answered " &
         "at the shared endpoint " & endpoint.path & " either (" &
         error.msg.strip() & ")")
   var classSocket: Endpoint
@@ -460,7 +468,7 @@ proc connectForClass*(className: string; endpoint = defaultEndpoint();
     raiseClassRefused(classSocketPathFor(endpoint.path, className,
       endpoint.kind, endpoint.rendezvousPath), className, error.msg)
   if not classSocketExists(classSocket):
-    return fallbackToSharedEndpoint("there is no socket for the class")
+    return fallbackToSharedEndpoint(classSocket.path)
   when defined(posix):
     if classSocket.kind == endpointUnixSocket:
       var info: Stat
@@ -495,7 +503,7 @@ proc connectForClass*(className: string; endpoint = defaultEndpoint();
       # already trusted to open the shared pipe at all can register for,
       # and so claim, any class through it.
       if code == 2'i32 or code == 3'i32:
-        return fallbackToSharedEndpoint("there is no socket for the class")
+        return fallbackToSharedEndpoint(classSocket.path)
     let why =
       if code != 0: osErrorMsg(OSErrorCode(code)).strip()
       else: error.msg.strip()
