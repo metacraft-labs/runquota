@@ -2050,7 +2050,16 @@ when defined(posix):
         continue
       if err.int32 == EINPROGRESS:
         var ready = [TPollfd(fd: cint(fd), events: POLLOUT)]
-        let polled = poll(addr ready[0], Tnfds(1), cint(max(remaining, 0'i64)))
+        var polled: cint
+        while true:
+          # A signal ends `poll` early with EINTR; that is no answer about
+          # the listener, so wait again for what is left. The timeout is
+          # clamped to what `poll` takes.
+          let left = clamp(inMilliseconds(deadline - getMonoTime()), 0'i64,
+            int64(high(cint)))
+          polled = poll(addr ready[0], Tnfds(1), cint(left))
+          if polled >= 0 or osLastError().int32 != EINTR:
+            break
         if polled < 0:
           raiseOSError(osLastError(), "poll on " & path)
         if polled == 0:
