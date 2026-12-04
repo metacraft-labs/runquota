@@ -730,7 +730,7 @@ proc runDaemonStop*(args: seq[string]): int =
   if not everAnswered:
     echo "runquotad (pid " & $answer.daemonProcessId & ") still accepts " &
       "connections after " & $timeoutSeconds & "s but answered none of " &
-      "them in time"
+      "them"
   else:
     echo "runquotad (pid " & $answer.daemonProcessId & ") still answers " &
       "after " & $timeoutSeconds & "s: clients are still connected to it"
