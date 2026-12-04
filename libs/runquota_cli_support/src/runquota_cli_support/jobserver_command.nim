@@ -1316,13 +1316,13 @@ proc acquireBridgeLease(session: var RunQuotaSession;
         # Inside the parent's reservation unless the caller says otherwise.
         bytes(if options.memoryGiven: options.memoryBytes else: 0'u64),
         whileQueued = notice.hookFor("a sub-lease of lease " &
-          $parent.get().value & " (width " & widthText(options.minWidth,
+          $parent.get() & " (width " & widthText(options.minWidth,
           preferred) & ", memory " &
           (if options.memoryGiven: formatBinaryBytes(options.memoryBytes)
            else: "within the parent's") & ")"))
       if options.verbose:
         say("runquota jobserver: sub-lease " & $lease.id.value &
-          " of parent lease " & $parent.get().value)
+          " of parent lease " & $parent.get())
       return true
     except RunQuotaClientError as refusal:
       if client.lastDiagnostic.code != diagInvalidArgument:
@@ -1332,7 +1332,7 @@ proc acquireBridgeLease(session: var RunQuotaSession;
       # nothing to wait behind, so the host is the right place to ask; a
       # leftover variable must not make the command unrunnable.
       say("runquota jobserver: " & ParentLeaseEnvVar & "=" &
-        $parent.get().value & " cannot be used (" & refusal.msg &
+        $parent.get() & " cannot be used (" & refusal.msg &
         "); taking a host lease")
   elif parent.isSome:
     say("runquota jobserver: the daemon predates sub-leases; " &
@@ -1876,8 +1876,18 @@ proc runJobserverVerb(args: seq[string];
       let capNote = memoryCap.memoryCapNotEnforced(child.info)
       if capNote.len > 0:
         say("runquota jobserver: " & capNote)
-      lease.markRunning(childProcessId = child.info.processId,
-        processGroupId = child.info.processGroupId)
+      try:
+        lease.markRunning(childProcessId = child.info.processId,
+          processGroupId = child.info.processGroupId)
+      except CatchableError:
+        # Lost before the command was reported running: nothing would hold
+        # its lease or end it, so it is ended here, as on POSIX (the whole
+        # Job Object), and the semaphore goes with it.
+        child.endChildOfUnansweredLease()
+        discard endJobLeftovers(child)
+        child.close()
+        sem.closeJobserverSemaphore()
+        raise
       if resizable:
         followLeaseWidth(child, lease, sem, slots, options.verbose)
       let completion = child.waitForCompletion()

@@ -20,7 +20,13 @@ const ClassSocketsServed* = defined(linux)
   ## each platform has to be shown to do before its daemon relies on it.
   ## Until then a daemon elsewhere announces `ClassesMinor` and keeps that
   ## minor's behaviour (the class block accepted on its one socket).
-const RqspProtocolMinor* = (when ClassSocketsServed: 17'u16 else: 17'u16)
+const RqspProtocolMinor* = (when ClassSocketsServed: 18'u16 else: 18'u16)
+  ## MINOR 18 (`DaemonRunMinor`) ON BOTH ARMS: every daemon names its run,
+  ## and a lease reference from another run is refused on every platform.
+  ##
+  ## MINOR 17 (`CapProvenanceMinor`) ON BOTH ARMS: a learned cap names the
+  ## run its peak came from on every platform.
+  ##
   ## MINOR 16 (`DeclinedRetirementMinor`) ON BOTH ARMS: a busy daemon
   ## declines a handover on every platform.
   ##
@@ -230,6 +236,36 @@ const DeclinedRetirementMinor* = 16'u16
   ## answers that client `retirementRefused` instead, which such clients
   ## already join. A daemon below this minor answers `retiring` where this
   ## one declines.
+const DaemonRunMinor* = 18'u16
+  ## The first daemon minor that NAMES ITS RUN: a random 64-bit identifier
+  ## the daemon takes at start, reported in `HelloOk`, and carried by every
+  ## lease reference that crosses a connection (`RUNQUOTA_PARENT_LEASE` and
+  ## the parent of `RequestSubLease`). Lease ids restart with every daemon
+  ## run, so a reference that outlived a restart would otherwise name
+  ## whatever lease of the next run has the same id (the user book's "Running
+  ## leases across a restart"). Both directions are gated, as for
+  ## `MemoryCapMinor`:
+  ##
+  ## * DAEMON TO CLIENT. An older client decodes `HelloOk` strictly, so the
+  ##   run identifier is written only on a connection whose client announced
+  ##   this minor (`ClientMinorToken`), after the connection's class string,
+  ##   which is then always written (empty on the shared socket).
+  ## * CLIENT TO DAEMON. An older daemon refuses trailing bytes, so the
+  ##   parent's run identifier trails `RequestSubLease` only to a daemon at
+  ##   this minor. A daemon at it refuses a sub-lease whose parent names no
+  ##   run (an older client) or another run, with `invalid argument`.
+  ##
+  ## `ClientNarrowMinor`, reserved as 16 "renumbered if another lands
+  ## first", takes the next free minor when it lands.
+const RequesterRecordBit* = 1'u32
+  ## Bit 0 of a request's requester flags word (`DaemonRunMinor`): from the
+  ## grant on, the daemon's lease file names the REQUESTING CLIENT ITSELF as
+  ## the lease's running child, for the next daemon only. In the daemon that
+  ## grants it the lease stays granted and is released with its connection;
+  ## `LeaseRunning` later moves the record to the real child. For a client
+  ## whose work starts before it can report a child (`runquota
+  ## nix-build-hook`'s holder: the worker builds once the claim is
+  ## confirmed). Other bits are reserved and refused.
 const ClientMinorToken* = "rqsp-minor="
   ## The `Hello.desiredCapabilities` token by which a client announces the
   ## protocol minor it decodes (`rqsp-minor=14`): what lets a daemon add
@@ -472,7 +508,14 @@ proc encodeHelloOk*(msg: HelloOkMessage): string =
   # client decodes strictly (no trailing bytes). Only a class socket names
   # a class, and a client that predates class sockets never connects to
   # one.
-  if msg.connectionClass.len > 0:
+  #
+  # THE DAEMON RUN, only to a client that announced `DaemonRunMinor`: such a
+  # client always finds the class string first (empty on the shared
+  # socket), then the identifier. An older client is sent the bytes above.
+  if msg.sendDaemonRunId:
+    w.writeString(msg.connectionClass)
+    w.writeU64(msg.daemonRunId)
+  elif msg.connectionClass.len > 0:
     w.writeString(msg.connectionClass)
   w.data
 
@@ -497,13 +540,23 @@ proc decodeHelloOk*(payload: string; msg: var HelloOkMessage): bool =
   if not r.readU32(maxCandidatesPerBatch): return false
   if not r.readU32(maxLeaseDecisionsPerBatch): return false
   var connectionClass = ""
+  var daemonRunId = 0'u64
   if r.remaining != 0:
     if not r.readString(connectionClass): return false
-    # Written only when there is a class, and only a valid one.
-    if classNameProblem(connectionClass).len > 0: return false
+    if r.remaining != 0:
+      # `DaemonRunMinor`: the class string is written, empty or not, and the
+      # run identifier follows it.
+      if connectionClass.len > 0 and
+          classNameProblem(connectionClass).len > 0: return false
+      if not r.readU64(daemonRunId): return false
+    else:
+      # Before it: written only when there is a class, and only a valid one.
+      if classNameProblem(connectionClass).len > 0: return false
   if r.remaining != 0: return false
   msg = HelloOkMessage(
     connectionClass: connectionClass,
+    daemonRunId: daemonRunId,
+    sendDaemonRunId: daemonRunId != 0'u64,
     selectedProtocolMajor: selectedProtocolMajor,
     selectedProtocolMinor: selectedProtocolMinor,
     daemonId: daemonId,
@@ -830,8 +883,17 @@ proc encodeLeaseRequest*(msg: LeaseRequestMessage): string =
   w.writeU32(uint32(ord(msg.purpose)))
   w.writeMetadata(msg.metadata)
   w.writeClientEstimate(msg.estimate)
-  if msg.width.present:
-    w.writeWidthFields(msg.width)
+  # THE REQUESTER FLAGS WORD (`DaemonRunMinor`) follows the width block, so
+  # the width block is written whenever it is: a request with one CPU value
+  # writes that value at both ends, which every daemon reads as that value.
+  if msg.width.present or msg.recordRequester:
+    let width =
+      if msg.width.present: msg.width
+      else: WidthRange(present: true, minMilli: msg.resources.cpu.value,
+        preferredMilli: msg.resources.cpu.value)
+    w.writeWidthFields(width)
+  if msg.recordRequester:
+    w.writeU32(RequesterRecordBit)
   w.data
 
 proc decodeLeaseRequest*(payload: string; msg: var LeaseRequestMessage): bool =
@@ -888,8 +950,15 @@ proc decodeLeaseRequest*(payload: string; msg: var LeaseRequestMessage): bool =
   var width: WidthRange
   if r.remaining != 0:
     if not r.readWidthFields(width): return false
+  var recordRequester = false
+  if r.remaining != 0:
+    var flags: uint32
+    if not r.readU32(flags): return false
+    if (flags and not RequesterRecordBit) != 0'u32: return false
+    recordRequester = (flags and RequesterRecordBit) != 0'u32
   if r.remaining != 0: return false
   msg = LeaseRequestMessage(
+    recordRequester: recordRequester,
     sessionId: sessionId(id),
     label: label,
     commandStatsId: commandStatsId,
@@ -968,6 +1037,10 @@ proc encodeRequestSubLease*(msg: RequestSubLeaseMessage): string =
   w.writeU32(msg.cpuMinMilli)
   w.writeU32(msg.cpuPreferredMilli)
   w.writeU64(msg.memoryBytes)
+  # The parent's daemon run (`DaemonRunMinor`), only to a daemon that reads
+  # it: an older one refuses trailing bytes.
+  if msg.sendParentRunId:
+    w.writeU64(msg.parentRunId)
   w.data
 
 proc decodeRequestSubLease*(payload: string;
@@ -989,6 +1062,9 @@ proc decodeRequestSubLease*(payload: string;
   if not r.readU32(decoded.cpuMinMilli): return false
   if not r.readU32(decoded.cpuPreferredMilli): return false
   if not r.readU64(decoded.memoryBytes): return false
+  if r.remaining != 0:
+    if not r.readU64(decoded.parentRunId): return false
+    decoded.sendParentRunId = true
   if r.remaining != 0: return false
   decoded.sessionId = sessionId(sessionRaw)
   decoded.parentLeaseId = leaseId(parentRaw)
@@ -1006,10 +1082,15 @@ proc encodeCandidateOffer*(msg: CandidateOfferMessage): string =
   # written only when some candidate has one. Without it the offer is
   # byte-identical to one from before ranges existed.
   var anyRange = false
+  var anyRecord = false
   for candidate in msg.candidates:
     if candidate.width.present:
       anyRange = true
-  if anyRange:
+    if candidate.recordRequester:
+      anyRecord = true
+  # The requester flags block (`DaemonRunMinor`) follows the width block,
+  # which is then written too.
+  if anyRange or anyRecord:
     w.writeU32(uint32(msg.candidates.len))
     for candidate in msg.candidates:
       if candidate.width.present:
@@ -1019,6 +1100,10 @@ proc encodeCandidateOffer*(msg: CandidateOfferMessage): string =
         w.writeWidthFields(WidthRange(present: true,
           minMilli: candidate.resources.cpu.value,
           preferredMilli: candidate.resources.cpu.value))
+  if anyRecord:
+    w.writeU32(uint32(msg.candidates.len))
+    for candidate in msg.candidates:
+      w.writeU32(if candidate.recordRequester: RequesterRecordBit else: 0'u32)
   w.data
 
 proc decodeCandidateOffer*(payload: string;
@@ -1041,6 +1126,15 @@ proc decodeCandidateOffer*(payload: string;
     if widths != count: return false
     for i in 0 ..< candidates.len:
       if not r.readWidthFields(candidates[i].width): return false
+  if r.remaining != 0:
+    var flagged: uint32
+    if not r.readU32(flagged): return false
+    if flagged != count: return false
+    for i in 0 ..< candidates.len:
+      var flags: uint32
+      if not r.readU32(flags): return false
+      if (flags and not RequesterRecordBit) != 0'u32: return false
+      candidates[i].recordRequester = (flags and RequesterRecordBit) != 0'u32
   if r.remaining != 0: return false
   msg = CandidateOfferMessage(sessionId: sessionId(sessionRaw),
       candidates: candidates)

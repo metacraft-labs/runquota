@@ -789,8 +789,9 @@ That is a daemon with `--measurement capture=on`. With capture off (the
 default) the second line says so and names the switch, and the third says
 that no host identity or hardware profile was recorded.
 
-1. where it is listening, plus any rendezvous degradation and the state of the
-   published aggregate table;
+1. where it is listening, plus any rendezvous degradation, the state of the
+   published aggregate table and that of the lease file (`lease file: <path>
+   slots=N recharged=K run=<id>`, or `LEASE FILE REFUSED: ...`);
 2. the observation store — open, or the reason it is not;
 3. the host identity and hardware profile.
 
@@ -817,7 +818,9 @@ writer, so a sweep in flight cannot outlive the writer it depends on.
 
 The stats-table file is deliberately **left behind**. A table whose publisher
 has exited is stale, not invalid, and a reader that finds it says so:
-`(publisher not running; entries are stale)`.
+`(publisher not running; entries are stale)`. So is the lease file, for a
+stronger reason: it is how the next daemon charges the leases still running
+([Running leases across a restart](#running-leases-across-a-restart)).
 
 ### Stopping with the process that started it
 
@@ -848,9 +851,13 @@ started with it: both are meant to outlive whoever started them.
 
 `runquotad --idle-exit-after SECONDS` makes a daemon end itself once no client
 connection has been open for `SECONDS`, counted from start-up or from the
-moment the last connection closed. Leases live in sessions and sessions on
-connections, so "no connection" includes "no lease"; a client that merely
-holds a connection open, saying nothing, keeps the daemon alive. When the
+moment the last connection closed. The rule counts connections, not leases:
+a client that merely holds a connection open, saying nothing, keeps the
+daemon alive, and a lease whose client is gone while its child still runs
+(`supervisor_lost`) has no connection, so the daemon can idle out under it.
+That lease is not forgotten: it is in the daemon's lease file, and the next
+daemon on the endpoint charges it until the child is gone ([Running leases
+across a restart](#running-leases-across-a-restart)). When the
 period passes the daemon prints
 
 ```text
@@ -864,6 +871,50 @@ a client whose connection lands in that instant is closed unserved, exactly as
 during a `SIGTERM` shutdown, and should start or find the next daemon.
 
 Without the flag a daemon never idles out.
+
+### Running leases across a restart
+
+A process started under a lease keeps running when the daemon that leased it
+crashes, is upgraded, idles out or retires. So the daemon records every
+running lease in a **lease file** beside its endpoint, `<socket>.leases`
+(`/run/runquota/runquotad.sock.leases`; on Windows beside the path the pipe
+was derived from, or in the state directory for a pipe named outright). The
+file is shared memory: writing a record costs a few stores, and it survives
+the process that wrote it, but not a reboot -- which ends every lease anyway.
+
+- A lease takes a slot when it is granted. When its client reports the child
+  running, the daemon writes the child's pid and start time, and only then
+  answers. A client whose report goes unanswered ends the child itself.
+- A daemon that starts reads the file its predecessor left, and charges every
+  recorded running lease against the budget as `supervisor_lost`. Each is
+  released, as any lost lease is, once its process is gone. `runquota leases
+  --json` shows them with `"recharged": true` and the lease and run they came
+  from. No client can release them: they belong to no session of the new
+  daemon.
+- A file recorded on another boot is discarded.
+- **A file the daemon cannot read stops every grant.** That is a format
+  version newer than this `runquotad` knows, or a record that fails its
+  checks. Requests queue, saying why. The startup line and `runquota status
+  --json` (`lease_file`: `path`, `state: "refused"`, `found_version`,
+  `reason`) name the file and the version found. Either start a `runquotad`
+  that reads that version, or remove the file once no process leased under
+  it is still running: the next admission decision grants again, without a
+  restart.
+- **A file the daemon cannot create stops every grant too.** A lease it could
+  not record before answering would not be charged by the next daemon. This
+  happens, for example, when the file system is full. `lease_file.state` is
+  `unavailable`, with the system's error as `reason`. Every admission
+  decision tries again, so the daemon grants as soon as the file can be
+  created.
+- A grant never takes the file's last free slot: it is kept so that a VM
+  restarted in place can be recorded under its new process before its old
+  record is freed.
+
+The file is owner-only and nothing but the daemon reads it. Each daemon run
+also takes a random **run identifier** (`run_id` in `runquota status --json`),
+and `RUNQUOTA_PARENT_LEASE` names it beside the lease id, so a nested client
+that outlives a restart is refused rather than given a lease of the new run
+that happens to have the same number.
 
 ### One daemon per user on an unprovisioned host
 

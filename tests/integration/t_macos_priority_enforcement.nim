@@ -322,7 +322,7 @@ when defined(macosx):
           stdio = inheritStdio)
         spec.niceIncrement = lease.reclaimedNice()
         spec.applyPlacement(burnerSession.treePlacement(lease,
-          parent = none(LeaseId), qosOn = true))
+          parent = none(ParentLeaseRef), qosOn = true))
         lease.markStarting()
         var burner = launchProcess(spec)
         check burner.info.qosTier == QosTierBackground
@@ -365,7 +365,7 @@ when defined(macosx):
         "--burn-until", $t0, $t1], stdio = inheritStdio)
       spec.niceIncrement = lease.reclaimedNice()
       spec.applyPlacement(session.treePlacement(lease,
-        parent = none(LeaseId), qosOn = true))
+        parent = none(ParentLeaseRef), qosOn = true))
       lease.markStarting()
       var burner = launchProcess(spec)
       let normal = startRun(clientEnv(socket, "rq-test-share-n-" & groupTag),
@@ -462,7 +462,7 @@ when defined(macosx):
         stdio = inheritStdio)
       spec.niceIncrement = lease.reclaimedNice()
       spec.applyPlacement(session.treePlacement(lease,
-        parent = none(LeaseId), qosOn = false))
+        parent = none(ParentLeaseRef), qosOn = false))
       lease.markStarting()
       var child = launchProcess(spec)
       check child.info.qosTier == QosTierNone

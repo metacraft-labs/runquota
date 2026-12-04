@@ -33,6 +33,11 @@ type
     lastDiagnostic*: Diagnostic
     responseBuffer*: Table[uint64, RqspFrame]
     inflightRequestIds*: seq[uint64]
+    daemonRunId*: uint64
+      ## The run of the daemon this client is connected to (`HelloOk`,
+      ## `DaemonRunMinor`); 0 for a daemon that names no run. Carried by
+      ## every lease reference this client hands across a connection
+      ## (`parentLeaseReference`).
     socketClass*: string
       ## The reservation class whose socket this client connected to
       ## (`connectForClass`), or "" for the shared socket. The daemon's
@@ -107,3 +112,7 @@ type
       ## A CPU range instead of one value (``withWidthRange``). Sent only to
       ## a daemon at ``NegotiatedWidthsMinor`` or above; to an older one the
       ## request asks for exactly ``resources.cpu``.
+    recordRequester*: bool
+      ## ``withRequesterRecord``: sent only to a daemon at ``DaemonRunMinor``
+      ## or above (an older one refuses the trailing word, and keeps no
+      ## lease file anyway).

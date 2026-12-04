@@ -125,6 +125,27 @@ The CLI did not recognise the invocation, a
 missing `--json` — `sessions`, `leases`, `topology` and `observations` all
 require it and have no text renderer.
 
+## Nothing is granted, and the startup line says LEASE FILE REFUSED
+
+The daemon found a lease file it cannot read: a format version newer than it
+knows, or a record that fails its checks. Requests queue with a reason naming
+the file, and `runquota status --json` shows `lease_file` with `state:
+"refused"`, `found_version` and `reason`. Such a file may describe processes
+that still hold capacity, so the daemon grants nothing rather than guess.
+Start a `runquotad` that reads that version, or, once no process leased under
+it is still running, remove the file: the next admission decision then
+grants, without a restart. See [Running leases across a
+restart](/usage_guide/daemon#running-leases-across-a-restart).
+
+## Nothing is granted, and the startup line says LEASE FILE UNAVAILABLE
+
+The daemon could not create its lease file (`<socket>.leases`), usually
+because the file system holding the endpoint is full or read-only.
+`runquota status --json` shows `lease_file` with `state: "unavailable"` and
+the system's error as `reason`, and queued requests name it. Free the space
+or fix the directory: the next admission decision creates the file and
+grants, without a restart.
+
 ## Lease counts look wrong after a client crashed
 
 `runquota status` reports `supervisor_lost_leases`. A client that vanishes has

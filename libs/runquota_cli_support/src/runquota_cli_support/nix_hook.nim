@@ -2825,8 +2825,16 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
     var lease: RunQuotaLease
     try:
       session = client.registerSession("nix-daemon build", clientVersion)
+      # THIS HOLDER STANDS IN FOR THE BUILD IN THE LEASE FILE from the grant
+      # on (`withRequesterRecord`): the worker builds as soon as the claim is
+      # confirmed, which is before the lease is marked as the build's, and a
+      # daemon lost in between must leave the next one charging the lease
+      # while this holder -- which lives as long as the build -- lives. The
+      # daemon serving this request is unaffected: the lease stays granted
+      # and goes with this connection, so a holder the hook kills still
+      # leaves nothing tied to the worker.
       let request = resourceRequest(options.label, milliCpu(options.cpuMilli),
-        bytes(options.memoryBytes))
+        bytes(options.memoryBytes)).withRequesterRecord()
       lease = session.requestLeaseWaiting(request,
         pollMillis = HolderGrantPollMillis, cancelled = cancelled)
     except CatchableError as failure:

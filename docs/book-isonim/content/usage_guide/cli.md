@@ -125,6 +125,8 @@ wraps.
 | `lease_wait_histogram` | The same waits as a cumulative Prometheus-style histogram: `le_micros` (1 ms to 10 min), `buckets[i]` (waits at most `le_micros[i]`), `count` (= `total_granted`) and `sum_micros` (= `total_wait_micros`). |
 | `budget` | What the daemon enforces now, after any reload: `cpu_milli`, `memory_bytes`, `io_slots` and `pools` (the host-wide pools, name to units; pools a session declared are per owner and listed by `topology --json`). |
 | `reserved` | What granted host leases hold of it now, in the same shape (CPU at each lease's current charge). Sub-leases are part of their parent and are not added again. |
+| `run_id` | This daemon run's random identifier (16 hex digits). `RUNQUOTA_PARENT_LEASE` carries it, and a reference from another run is refused. |
+| `lease_file` | The file that carries running leases to the next daemon: `path`, `state` (`open`, `refused`, `unavailable` or `off`), `format_version` and `record_version` this build writes, `found_version` (the version of the file found at start), `reason`, `slots`, `slots_used`, `recharged` (leases charged from the previous run), `released_at_load`, `discarded` and `unrecorded`. See [Running leases across a restart](/usage_guide/daemon#running-leases-across-a-restart). |
 
 ## `runquota session set`
 
@@ -602,13 +604,16 @@ program is `make`, `gmake` or `ninja`, `jobserver` removes `-j`, `-jN`,
 `-j N`, `--jobs` and `--jobs=N` from the command line.
 
 **Nesting.** `runquota acquire` and `runquota run` give the command they start
-`RUNQUOTA_PARENT_LEASE`, naming their lease. A `runquota jobserver` started
+`RUNQUOTA_PARENT_LEASE`, naming their lease and the daemon run that granted
+it (`<lease id>@<run id>`). A `runquota jobserver` started
 with it takes a *sub-lease* of that parent: its slots come out of the
 parent's grant and never from the host's budget, so a nested build cannot
 wait on the host behind its own parent. The daemon fits the sub-lease's width
 to what the parent's other sub-leases leave and queues it while not even the
-minimum fits. A parent that is unknown, has ended or belongs to another user
-makes `jobserver` fall back to an ordinary lease (and say so); a width larger
+minimum fits. A parent that is unknown, has ended, belongs to another user or
+was granted by another run of the daemon (it was restarted since, or the value
+names no run) makes `jobserver` fall back to an ordinary lease (and say so); a
+width larger
 than the parent's is refused. Inside a bridge, the jobserver is the nesting
 mechanism: the command does not get `RUNQUOTA_PARENT_LEASE`, and a
 `runquota jobserver` started inside it joins the existing jobserver and takes
@@ -723,7 +728,8 @@ again within the grace.
 
 A SIGTERM or SIGINT ends the command *without* releasing: the daemon then
 keeps the reservation exactly as long as the VM process lives, because that
-process is the lease's watched child. Neither RunQuota nor this command ever
+process is the lease's watched child -- across a restart of the daemon too,
+through its lease file. Neither RunQuota nor this command ever
 stops the VM.
 
 ## Resource profiles and sizing

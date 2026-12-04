@@ -187,7 +187,15 @@ type
     connectionClass*: string
       ## The reservation class of the socket this connection arrived on
       ## (`ClassSocketsMinor`), or empty on the shared socket. Sent as an
-      ## optional trailing string, only when non-empty.
+      ## optional trailing string, only when non-empty -- or always, empty
+      ## or not, when ``sendDaemonRunId`` is set.
+    daemonRunId*: uint64
+      ## The random identifier the daemon took for this run at start
+      ## (`DaemonRunMinor`); 0 from a daemon below that minor, which names
+      ## no run. A lease reference that crosses a connection carries it.
+    sendDaemonRunId*: bool
+      ## Encoder: write ``daemonRunId`` (the client announced
+      ## `DaemonRunMinor`). Decoder: set when the identifier was present.
 
   SessionGroupDeclaration* = object
     ## The session group a session joins, and the attributes the group
@@ -318,6 +326,11 @@ type
     estimate*: ClientEstimate
     width*: WidthRange
       ## Optional trailing block (protocol minor ``NegotiatedWidthsMinor``).
+    recordRequester*: bool
+      ## Record the requesting client's OWN identity as this lease's child in
+      ## the lease file from the grant on (`DaemonRunMinor`; see
+      ## `RequesterRecordBit`). A trailing flags word after the width block,
+      ## which is then always written.
 
   RequestSubLeaseMessage* = object
     ## A lease granted from a PARENT lease's width and memory, never from
@@ -341,6 +354,13 @@ type
     cpuMinMilli*: uint32
     cpuPreferredMilli*: uint32
     memoryBytes*: uint64
+    parentRunId*: uint64
+      ## The daemon run the parent lease was granted under
+      ## (`DaemonRunMinor`); a reference from another run is refused.
+    sendParentRunId*: bool
+      ## Encoder: write ``parentRunId`` (the daemon is at `DaemonRunMinor`
+      ## or above). Decoder: set when it was present; a daemon at that
+      ## minor refuses a request without it, since its parent names no run.
 
   LeaseCandidate* = object
     clientCandidateId*: uint64
@@ -355,6 +375,9 @@ type
     width*: WidthRange
       ## Travels in the offer's optional trailing width block, one entry per
       ## candidate, written only when some candidate has a range.
+    recordRequester*: bool
+      ## As `LeaseRequestMessage.recordRequester`, in the offer's optional
+      ## trailing flags block (one word per candidate, after the width block).
 
   CandidateOfferMessage* = object
     sessionId*: SessionId

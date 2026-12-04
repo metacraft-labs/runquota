@@ -5,6 +5,7 @@ import runquota_core
 import runquota_ipc
 import runquota_observation_store
 import runquota_persistence
+import runquota_persistence/crash_recovery
 import runquota_protocol
 import runquota_stats_table/publisher
 import ./owners
@@ -26,6 +27,7 @@ export admission_counters
 export peer_namespaces
 
 export owners
+export crash_recovery
 
 type
   LibraryInfo* = object
@@ -529,6 +531,29 @@ type
       ## When the client reported the lease as starting. Observation only:
       ## the daemon does not watch the process tree, so this is the lease
       ## window it was told about, not a measurement it took.
+    fileSlot*: int
+      ## This lease's slot in the lease file, plus one; 0 when it has none
+      ## (a queued lease, a sub-lease, or a daemon whose file records
+      ## nothing). Taken when a host lease is granted, committed before
+      ## `LeaseRunningAck`, freed when the lease stops holding capacity
+      ## (`runquota_persistence/crash_recovery`).
+    recordRequester*: bool
+      ## The client asked (`RequesterRecordBit`) that from the grant on the
+      ## lease file name the client itself as this lease's child, for the
+      ## next daemon only: this run keeps the lease granted and releases it
+      ## with the connection, as any granted lease.
+    fileSlotCommitted*: bool
+      ## Whether `fileSlot` holds a committed record (the child's identity).
+      ## A committed record whose child changes is moved to a fresh slot, never
+      ## rewritten in place (`commitFileSlot`).
+    recharged*: bool
+      ## Reloaded from the lease file at start: a lease an earlier daemon
+      ## run granted whose child was still recorded as running. It belongs
+      ## to no session of this run, so no client can release, resize or
+      ## sub-lease it; it ends only by the orphan policy's verdict.
+    rechargedFrom*: string
+      ## Which lease of which run it was ("lease 7 of run 0123..."), for
+      ## inspection.
     parentLeaseId*: uint64
       ## 0 for a host lease. Otherwise this is a SUB-LEASE, granted from the
       ## named parent's width and memory and never from the host ledger
@@ -908,6 +933,24 @@ type
       ## ``startStatsPublisher``, because the table lives beside the socket.
       ## A daemon that cannot publish keeps serving: the socket is the
       ## answer of record and this only removes a round trip from it.
+    runId*: uint64
+      ## A random identifier of this daemon run (`newRunId`), reported in
+      ## `HelloOk` and carried by every lease reference that crosses a
+      ## connection: a reference from another run is refused.
+    leaseFile*: LeaseFile
+      ## The running leases, recorded for the next daemon on this endpoint
+      ## (§ Running Leases Across A Daemon Restart). Off for an in-process
+      ## daemon; mapped by `serve` once the endpoint is bound.
+    leaseFileRecharged*: int
+      ## Leases reloaded from the previous run's file at start.
+    leaseFileReleasedAtLoad*: int
+      ## Slots the previous run had taken and never committed: released.
+    leaseFileDiscarded*: string
+      ## Why the file found at start was not read ("another boot"), or "".
+    leaseFileUnrecorded*: uint64
+      ## Grants that could not be recorded although the file is open (a
+      ## record whose machine id and class do not fit a slot). Each is a
+      ## lease the next daemon would not charge, so it is counted.
     selfReportsReaped*: uint64
       ## Live self-reports dropped on behalf of a client that did not end
       ## them itself — a supervisor whose connection died mid-execution.

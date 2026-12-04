@@ -641,6 +641,48 @@ proc defaultStatsTablePath*(endpoint: Endpoint): string =
     else: parentDir(endpoint.rendezvousPath) / statsTableSegmentName
   of endpointUnsupported: ""
 
+const leaseFileSuffix* = ".leases"
+  ## The daemon's lease file: every running lease, kept in shared memory so
+  ## that the next daemon on this endpoint charges the children that outlive
+  ## this one (the user book's "Running leases across a restart"). Beside the
+  ## socket, in the verified rendezvous directory, which the boot clears on
+  ## Linux and macOS -- when every lease ends anyway.
+  ##
+  ## NAMED AFTER THE ENDPOINT, as the lifetime lock is (`<socket>.lock`), and
+  ## not one fixed name per directory: two daemons can share a rendezvous
+  ## directory (the per-user directory holds `runquotad-<digest>.sock` beside
+  ## `runquotad.sock` when a running daemon refuses a client), and one file
+  ## for both would give one endpoint's leases two writers, each replacing
+  ## the other's file at start.
+
+proc defaultLeaseFilePath*(endpoint: Endpoint; stateDirectory: string): string =
+  ## Where the daemon serving `endpoint` keeps its lease file.
+  ##
+  ## POSIX: `<socket path>.leases`, beside the socket. WINDOWS: beside the
+  ## path the pipe was derived from (`<that path>.leases`); a pipe named
+  ## outright has no directory of its own, so its daemon keeps the file in
+  ## its own state directory (`stateDirectory`, the directory of the host
+  ## identity file, verified on start), named after the pipe. Unlike the
+  ## published table, a lease file cannot be skipped -- without it a restart
+  ## over-admits -- so the pipe named outright gets a place rather than none.
+  ## "" only for an endpoint kind with no file system at all.
+  case endpoint.kind
+  of endpointUnixSocket:
+    endpoint.path & leaseFileSuffix
+  of endpointNamedPipe:
+    if endpoint.rendezvousPath.len > 0:
+      endpoint.rendezvousPath & leaseFileSuffix
+    elif stateDirectory.len > 0:
+      var name = ""
+      let at = endpoint.path.rfind('\\')
+      for ch in (if at >= 0: endpoint.path[at + 1 .. ^1] else: endpoint.path):
+        name.add(if ch in {'a'..'z', 'A'..'Z', '0'..'9', '-', '_', '.'}: ch
+                 else: '_')
+      if name.len == 0: name = "runquotad"
+      stateDirectory / (name & leaseFileSuffix)
+    else: ""
+  of endpointUnsupported: ""
+
 proc requiredSegmentMode*(scope: SegmentScope): int =
   ## The mode a segment of ``scope`` must be created with and verified at.
   ## Segment files themselves arrive with the shared-memory transport; this

@@ -143,7 +143,7 @@ when defined(linux) or defined(macosx):
       request.resources.ioClass = ioHeavy
       var held = session.requestLease(request)
       prerequisite held.active, "the held lease was not granted"
-      var sub = session.requestSubLeaseWaiting(held.id, "sub", "",
+      var sub = session.requestSubLeaseWaiting(held.parentLeaseReference(), "sub", "",
         milliCpu(500), milliCpu(500), bytes(GiB), pollMillis = 20,
         maxPolls = 100)
       prerequisite sub.active, "the sub-lease was not granted"
@@ -195,7 +195,7 @@ when defined(linux) or defined(macosx):
       prerequisite parent.active, "the parent lease was not granted"
       var subRefused = false
       try:
-        discard session.requestSubLeaseWaiting(parent.id, "sub", "",
+        discard session.requestSubLeaseWaiting(parent.parentLeaseReference(), "sub", "",
           milliCpu(2000), milliCpu(2000), bytes(0), maxPolls = 1)
       except RunQuotaClientError:
         subRefused = true

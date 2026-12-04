@@ -526,13 +526,30 @@ when defined(posix):
     test "a stale RUNQUOTA_PARENT_LEASE falls back to a host lease":
       var daemon = startDaemon("rqjss", 4000)
       defer: daemon.stop()
+      # A bare id names no daemon run (a launcher older than run ids wrote
+      # it): refused before the id is even looked up, since it may be a
+      # lease of another run.
       let run = runq(daemon.env.withVars({"RUNQUOTA_PARENT_LEASE": "999"}),
         ["jobserver", "--width", "2", "--verbose", "--", "true"])
       checkpoint run.output
       check run.code == 0
       check "cannot be used" in run.output
-      check "parent lease 999 is unknown" in run.output
+      check "parent lease 999 names no daemon run" in run.output
       check "width 2, 1 tokens" in run.output
+      # An id of THIS run that names no lease is unknown. The run comes from
+      # `runquota status`, which every client may read.
+      let status = runq(daemon.env, ["status", "--json"])
+      let marker = "\"run_id\":\""
+      let at = status.output.find(marker)
+      check at >= 0
+      let runId = status.output[at + marker.len ..< at + marker.len + 16]
+      let unknown = runq(daemon.env.withVars({
+          "RUNQUOTA_PARENT_LEASE": "999@" & runId}),
+        ["jobserver", "--width", "2", "--verbose", "--", "true"])
+      checkpoint unknown.output
+      check unknown.code == 0
+      check "cannot be used" in unknown.output
+      check "parent lease 999 is unknown" in unknown.output
 
     test "a sub-lease wider than its parent is refused, not fallen back":
       var daemon = startDaemon("rqjsw", 4000)

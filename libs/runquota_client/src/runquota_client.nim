@@ -93,6 +93,19 @@ proc withEstimate*(request: ResourceRequest;
   result = request
   result.estimate = ClientEstimate(supplied: true, memoryBytes: memoryBytes)
 
+proc withRequesterRecord*(request: ResourceRequest): ResourceRequest =
+  ## Ask that, from the grant on, the daemon's lease file name THIS PROCESS
+  ## as the lease's running child (`RequesterRecordBit`), so that a daemon
+  ## lost before this client reports the real child leaves the next daemon
+  ## charging the lease for as long as this process lives. The lease is
+  ## otherwise an ordinary granted lease: released with the connection, and
+  ## moved to the real child by `markRunning`. For a client whose work can
+  ## start before it reports a child, and which outlives that work
+  ## (`runquota nix-build-hook`'s holder); a client that reports its child
+  ## before starting work needs nothing of the sort.
+  result = request
+  result.recordRequester = true
+
 proc withWidthRange*(request: ResourceRequest; minimum, preferred: MilliCpu;
                      resizable = false): ResourceRequest =
   ## Asks for a CPU RANGE: the daemon grants the widest value in
@@ -318,6 +331,7 @@ proc connect*(endpoint: Endpoint; clientName = "runquota-nim";
     result.capabilities = helloOk.capabilities
     result.flow = helloOk.flow
     result.socketClass = helloOk.connectionClass
+    result.daemonRunId = helloOk.daemonRunId
     established = true
   finally:
     if not established:
@@ -993,7 +1007,9 @@ proc requestLease*(session: var RunQuotaSession;
     purpose: request.purpose,
     metadata: request.metadata,
     estimate: request.estimate,
-    width: width
+    width: width,
+    recordRequester: request.recordRequester and
+      session.client[].capabilities.protocolMinor >= DaemonRunMinor
   )
   var validDenial = false
   try:
@@ -1044,7 +1060,8 @@ proc toCandidate*(clientCandidateId: uint64;
     purpose: request.purpose,
     metadata: request.metadata,
     estimate: request.estimate,
-    width: request.width
+    width: request.width,
+    recordRequester: request.recordRequester
   )
 
 proc sendCandidateOffer*(session: var RunQuotaSession;
@@ -1059,6 +1076,8 @@ proc sendCandidateOffer*(session: var RunQuotaSession;
   for candidate in candidates:
     var entry = candidate
     entry.width = session.client[].forDaemon(entry.width, entry.resources)
+    entry.recordRequester = entry.recordRequester and
+      session.client[].capabilities.protocolMinor >= DaemonRunMinor
     copied.add(entry)
   let msg = CandidateOfferMessage(sessionId: session.id, candidates: copied)
   session.client[].requestFrame(rqOfferCandidates, encodeCandidateOffer(msg))
@@ -1316,34 +1335,90 @@ proc requestGrow*(lease: var RunQuotaLease;
 # ---------------------------------------------------------------------------
 
 const ParentLeaseEnvVar* = "RUNQUOTA_PARENT_LEASE"
-  ## Set by a supervising client for the process tree it launched, to the id
-  ## of the lease that tree runs under. A client that finds it asks for a
-  ## sub-lease of that lease instead of a host lease, rather than queueing
-  ## on the host behind its own parent.
+  ## Set by a supervising client for the process tree it launched, to the
+  ## lease that tree runs under (`parentLeaseValue`). A client that finds it
+  ## asks for a sub-lease of that lease instead of a host lease, rather than
+  ## queueing on the host behind its own parent.
 
-proc parentLeaseFromEnvironment*(): Option[LeaseId] =
-  ## The parent lease named by `RUNQUOTA_PARENT_LEASE`, or none. A value that
-  ## is not a positive decimal lease id is treated as absent: the variable is
-  ## a scheduling hint inherited through arbitrary process trees, and a
-  ## malformed one must not make every client below it fail.
-  let text = getEnv(ParentLeaseEnvVar).strip()
-  if text.len == 0 or text.len > 20:
-    return none(LeaseId)
-  for ch in text:
+type ParentLeaseRef* = object
+  ## A lease named across a connection: its id and the daemon run it was
+  ## granted under. Lease ids restart with every daemon run, so the id alone
+  ## would name whatever lease of the NEXT run has the same number
+  ## (the user book's "Running leases across a restart"). ``runId`` is 0
+  ## when the reference names no run: it was written by a launcher older than
+  ## `DaemonRunMinor`, or under a daemon below it. A daemon at that minor
+  ## refuses such a reference with `invalid argument`.
+  id*: LeaseId
+  runId*: uint64
+
+proc `$`*(parent: ParentLeaseRef): string =
+  ## `<lease id>@<run id in 16 hex digits>`, or the bare decimal id for a
+  ## reference that names no run: the spelling of the variable, and the
+  ## spelling diagnostics use.
+  if parent.runId == 0'u64: $parent.id.value
+  else: $parent.id.value & "@" & toHex(parent.runId, 16).toLowerAscii()
+
+proc parseParentLease*(text: string): Option[ParentLeaseRef] =
+  ## A `RUNQUOTA_PARENT_LEASE` value: `<lease id>@<run id>` (16 hex digits),
+  ## or a bare decimal lease id from a launcher that predates run
+  ## identifiers. Anything else is none: the variable is a scheduling hint
+  ## inherited through arbitrary process trees, and a malformed one must not
+  ## make every client below it fail.
+  ##
+  ## THE NEW SPELLING IS NOT A DECIMAL NUMBER ON PURPOSE. A client older
+  ## than run identifiers reads it as malformed, so as absent, and takes a
+  ## host lease: it never names a lease of another run by its bare id.
+  let value = text.strip()
+  let at = value.find('@')
+  let idText = if at < 0: value else: value[0 ..< at]
+  if idText.len == 0 or idText.len > 20:
+    return none(ParentLeaseRef)
+  for ch in idText:
     if ch notin {'0' .. '9'}:
-      return none(LeaseId)
+      return none(ParentLeaseRef)
+  var parsed: ParentLeaseRef
   try:
-    let value = parseBiggestUInt(text)
-    if value == 0'u64: none(LeaseId) else: some(leaseId(uint64(value)))
+    let id = parseBiggestUInt(idText)
+    if id == 0'u64: return none(ParentLeaseRef)
+    parsed.id = leaseId(uint64(id))
   except ValueError:
-    none(LeaseId)
+    return none(ParentLeaseRef)
+  if at >= 0:
+    let runText = value[at + 1 .. ^1]
+    if runText.len != 16:
+      return none(ParentLeaseRef)
+    for ch in runText:
+      if ch notin HexDigits:
+        return none(ParentLeaseRef)
+    try:
+      parsed.runId = uint64(fromHex[BiggestUInt](runText))
+    except ValueError:
+      return none(ParentLeaseRef)
+    if parsed.runId == 0'u64:
+      return none(ParentLeaseRef)
+  some(parsed)
+
+proc parentLeaseFromEnvironment*(): Option[ParentLeaseRef] =
+  ## The parent lease named by `RUNQUOTA_PARENT_LEASE`, or none
+  ## (`parseParentLease`).
+  parseParentLease(getEnv(ParentLeaseEnvVar))
+
+proc parentLeaseReference*(lease: RunQuotaLease): ParentLeaseRef =
+  ## The reference to `lease` that a tree launched under it inherits: its id
+  ## and the run of the daemon that granted it.
+  ParentLeaseRef(id: lease.id, runId: lease.session[].client[].daemonRunId)
+
+proc parentLeaseValue*(lease: RunQuotaLease): string =
+  ## `RUNQUOTA_PARENT_LEASE`'s value for a tree launched under `lease`.
+  $lease.parentLeaseReference()
 
 proc supportsSubLeases*(client: RunQuotaClient): bool =
   ## Whether the daemon understands `RequestSubLease`. Below
   ## `SubLeaseMinor` a client takes a host lease instead.
   client.capabilities.protocolMinor >= SubLeaseMinor
 
-proc requestSubLeaseWaiting*(session: var RunQuotaSession; parent: LeaseId;
+proc requestSubLeaseWaiting*(session: var RunQuotaSession;
+                             parent: ParentLeaseRef;
                              label, commandStatsId: string;
                              cpuMin, cpuPreferred: MilliCpu;
                              memory: Bytes;
@@ -1372,7 +1447,12 @@ proc requestSubLeaseWaiting*(session: var RunQuotaSession; parent: LeaseId;
   let candidateId = session.client[].nextRequestId + 1'u64
   let msg = RequestSubLeaseMessage(
     sessionId: session.id,
-    parentLeaseId: parent,
+    parentLeaseId: parent.id,
+    # The run the parent was granted under, to a daemon that reads it. One
+    # below `DaemonRunMinor` knows no runs and refuses trailing bytes.
+    parentRunId: parent.runId,
+    sendParentRunId:
+      session.client[].capabilities.protocolMinor >= DaemonRunMinor,
     clientCandidateId: candidateId,
     label: label,
     commandStatsId: commandStatsId,

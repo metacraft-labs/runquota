@@ -931,7 +931,12 @@ proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
     deferredBatchesRefused: 0'u64,
     deferredExecutionsRecorded: 0'u64,
     selfReportsReaped: 0'u64,
-    lostLeasesReaped: 0'u64
+    lostLeasesReaped: 0'u64,
+    # THIS RUN'S IDENTIFIER, taken once (§ Running Leases Across A Daemon
+    # Restart). The lease file stays off until `serve` has bound the
+    # endpoint: an in-process daemon records nothing.
+    runId: newRunId(),
+    leaseFile: LeaseFile(state: lfsOff)
   )
   # THE HOST MEMORY THE FIT RULE READS: the procfs root (a test's only in
   # a private-scope daemon), and the total, read once.
@@ -1451,6 +1456,10 @@ proc setLeaseCharge(daemon: var RunQuotaDaemon; id: uint64;
       int64(charge) - int64(old))
   lease.chargeSinceMillis = monoMillis()
   lease.resources.cpu = milliCpu(charge)
+  # The record charges what the lease charges: one atomic store, so a
+  # crash between two resizes leaves a valid record.
+  if lease.fileSlot != 0:
+    daemon.leaseFile.setSlotCharge(lease.fileSlot - 1, charge)
   daemon.leases[id] = lease
   noteHostLinkGranted(daemon.totalGrantedCpuMilli())
 
@@ -1473,6 +1482,91 @@ proc resizeCharge(lease: LeaseRow): uint32 =
   max(max(lease.cpuTargetMilli, lease.cpuCurrentMilli),
     lease.subHeldCpuMilli)
 
+# ---------------------------------------------------------------------------
+# The lease file (§ Running Leases Across A Daemon Restart).
+#
+# A host lease takes a slot when it is granted and frees it when it stops
+# holding capacity -- the same two moments `applyLeaseResourceUsage` charges
+# and uncharges it, so the file and the ledger cannot disagree about which
+# leases hold capacity. The slot is COMMITTED, with the child's identity,
+# before `LeaseRunningAck` (and before a VM's `VirtualMachineStarted` is
+# accepted). A sub-lease takes no slot: it holds nothing of the host ledger,
+# so there is nothing for the next daemon to charge.
+# ---------------------------------------------------------------------------
+
+proc leaseRecordOf(lease: LeaseRow): LeaseRecord =
+  ## What the next daemon needs to charge `lease`, and to know when its
+  ## child is gone.
+  result = LeaseRecord(
+    leaseId: lease.id.value,
+    sessionId: lease.sessionId.value,
+    childPid: lease.childProcessId,
+    childStartStamp: lease.childStartStamp,
+    cpuMilli: lease.resources.cpu.value,
+    memoryBytes: lease.resources.memory.value,
+    hardMemoryLimit: lease.resources.hardMemoryLimit.value,
+    ownerId: lease.peer.userId,
+    ownerKind: uint8(ord(lease.peer.kind)),
+    ioClass: lease.resources.ioClass,
+    purpose: lease.purpose,
+    priority: lease.priority,
+    processCount: lease.resources.processCount,
+    machineId: lease.resources.machineId,
+    className: lease.className,
+    label: lease.label)
+  for demand in lease.resources.namedPools:
+    result.pools.add(PoolCharge(name: demand.name, units: demand.units))
+
+proc takeFileSlot(daemon: var RunQuotaDaemon; lease: var LeaseRow) =
+  if lease.parentLeaseId != 0'u64 or lease.fileSlot != 0 or
+      not daemon.leaseFile.recording:
+    return
+  if not leaseRecordOf(lease).fitsRecord:
+    inc daemon.leaseFileUnrecorded
+    return
+  let slot = daemon.leaseFile.takeSlot(lease.id.value)
+  if slot >= 0:
+    lease.fileSlot = slot + 1
+  else:
+    # Admission checks for a free slot before it grants
+    # (`tryPromoteQueuedOnce`), so this is a grant no path should make.
+    inc daemon.leaseFileUnrecorded
+
+proc freeFileSlot(daemon: var RunQuotaDaemon; lease: var LeaseRow) =
+  if lease.fileSlot != 0:
+    daemon.leaseFile.freeSlot(lease.fileSlot - 1)
+    lease.fileSlot = 0
+    lease.fileSlotCommitted = false
+
+proc commitFileSlot(daemon: var RunQuotaDaemon; lease: var LeaseRow) =
+  ## Record `lease`'s child: called after its identity is known and BEFORE
+  ## the answer that tells the client it is running. The caller stores the
+  ## row afterwards.
+  ##
+  ## A RECORD ALREADY COMMITTED IS NEVER REWRITTEN IN PLACE. A VM restarted
+  ## in place names a new process while its old one may still be ending;
+  ## rewriting the slot would leave an instant in which neither identity is
+  ## committed, and a crash then would let the next daemon grant on top of
+  ## the running VM. So the new identity is committed in a FRESH slot (the
+  ## spare `SpareSlots` guarantees one), and only then is the old slot
+  ## freed: at every instant a committed record names the process.
+  if lease.fileSlot == 0:
+    return
+  if not lease.fileSlotCommitted:
+    daemon.leaseFile.commitSlot(lease.fileSlot - 1, leaseRecordOf(lease))
+    lease.fileSlotCommitted = true
+    return
+  let fresh = daemon.leaseFile.takeSlot(lease.id.value, spare = true)
+  if fresh < 0:
+    # Unreachable while the file is open (the spare is kept for this); the
+    # in-place write is the fallback, and it is counted.
+    inc daemon.leaseFileUnrecorded
+    daemon.leaseFile.commitSlot(lease.fileSlot - 1, leaseRecordOf(lease))
+    return
+  daemon.leaseFile.commitSlot(fresh, leaseRecordOf(lease))
+  daemon.leaseFile.freeSlot(lease.fileSlot - 1)
+  lease.fileSlot = fresh + 1
+
 proc transitionLeaseState(daemon: var RunQuotaDaemon; lease: var LeaseRow;
                           newState: LeaseLifecycleState) =
   let oldActive = lease.state.isResourceActive
@@ -1480,15 +1574,18 @@ proc transitionLeaseState(daemon: var RunQuotaDaemon; lease: var LeaseRow;
   lease.state = newState
   if not oldActive and newActive:
     daemon.applyLeaseResourceUsage(lease, true)
+    daemon.takeFileSlot(lease)
   elif oldActive and not newActive:
     daemon.applyLeaseResourceUsage(lease, false)
+    daemon.freeFileSlot(lease)
 
 proc removeLeaseFromTable(daemon: var RunQuotaDaemon; id: uint64) =
   if not daemon.leases.hasKey(id):
     return
-  let lease = daemon.leases[id]
+  var lease = daemon.leases[id]
   if lease.state.isResourceActive:
     daemon.applyLeaseResourceUsage(lease, false)
+  daemon.freeFileSlot(lease)
   daemon.leases.del(id)
   daemon.observationLostLeases.excl(id)
   # A REGISTERED VM GOES WITH ITS LEASE, however the lease ended (released,
@@ -1500,6 +1597,225 @@ proc removeLeaseFromTable(daemon: var RunQuotaDaemon; id: uint64) =
     daemon.virtualMachines.del(id)
     if linked:
       wakeVmLinkListener()
+
+proc leaseFilePath*(config: DaemonConfig): string =
+  ## Where this daemon keeps its lease file: beside the endpoint, or for a
+  ## Windows pipe named outright in the state directory (the directory of
+  ## the host identity file). "" for an endpoint with no file system.
+  let identityPath =
+    if config.hostIdentityFilePath.len > 0: config.hostIdentityFilePath
+    else: defaultHostIdentityFile()
+  defaultLeaseFilePath(config.endpoint, identityPath.parentDir)
+
+proc rechargeRecord(daemon: var RunQuotaDaemon; record: LeaseRecord;
+                    previousRun: uint64): LeaseRow =
+  ## A lease the previous run recorded as running, as a lease of this run:
+  ## `supervisor_lost` (no supervisor of this run holds it), in no session,
+  ## charged against the budget until the orphan policy finds its child gone.
+  let id = daemon.nextLeaseId
+  inc daemon.nextLeaseId
+  var resources = ResourceVector(
+    machineId: record.machineId,
+    cpu: milliCpu(record.cpuMilli),
+    memory: bytes(record.memoryBytes),
+    hardMemoryLimit: bytes(record.hardMemoryLimit),
+    ioClass: record.ioClass,
+    processCount: record.processCount)
+  for pool in record.pools:
+    resources.namedPools.add(namedPoolDemand(pool.name, pool.units))
+  # A MACHINE THIS RUN DOES NOT KNOW (the topology changed between the two
+  # runs) is charged to the local machine rather than to nothing: the child
+  # still runs on this host, and an uncharged lease is the over-admission
+  # this whole file exists to prevent.
+  var machine: MachineCapacity
+  if not daemon.machineFor(resources.resolvedMachineId(), machine):
+    resources.machineId = DefaultMachineId
+  let kind =
+    if int(record.ownerKind) <= ord(high(PeerIdentityKind)):
+      PeerIdentityKind(record.ownerKind)
+    else: peerIdentityUnavailable
+  let origin = "lease " & $record.leaseId & " of run " &
+    runIdText(previousRun)
+  LeaseRow(
+    id: leaseId(id),
+    sessionId: sessionId(0),
+    label: record.label,
+    resources: resources,
+    priority: record.priority,
+    purpose: record.purpose,
+    delivered: true,
+    state: leaseStateSupervisorLost,
+    peer: PeerIdentity(kind: kind, userId: record.ownerId),
+    childProcessId: record.childPid,
+    childStartStamp: record.childStartStamp,
+    finish: cancelled(),
+    finishDiagnostic: diagnostic(diagCancelled,
+      "recharged from the lease file: " & origin,
+      "a lease of an earlier daemon run whose child was recorded as running"),
+    queueDiagnostic: okDiagnostic(),
+    className: record.className,
+    grantedAtMillis: monoMillis(),
+    chargeSinceMillis: monoMillis(),
+    cpuMinMilli: record.cpuMilli,
+    cpuPreferredMilli: record.cpuMilli,
+    grantCpuMilli: record.cpuMilli,
+    cpuTargetMilli: record.cpuMilli,
+    cpuCurrentMilli: record.cpuMilli,
+    recharged: true,
+    rechargedFrom: origin)
+
+proc startLeaseFile*(daemon: var RunQuotaDaemon) =
+  ## Read what the previous daemon on this endpoint recorded, charge it, and
+  ## start recording. Called by `serve` AFTER the endpoint is bound and
+  ## before any connection is served, so one endpoint has one writer and no
+  ## grant precedes the charge (§ Running Leases Across A Daemon Restart).
+  ##
+  ## * no file, or one of another boot: start empty (no lease survives a
+  ##   reboot);
+  ## * a file it reads: each committed record becomes a `supervisor_lost`
+  ##   lease of this run, charged now; the orphan policy releases the ones
+  ##   whose child is gone at the first admission decision. Records the
+  ##   previous run took and never committed hold no child: released;
+  ## * a file it cannot read: left exactly as found, and nothing is granted
+  ##   until it is removed (`retryRefusedLeaseFile`) or a release that reads
+  ##   it replaces this daemon.
+  ##
+  ## The file is then REPLACED by this run's own (`createLeaseFile`), with
+  ## the recharged records renumbered into this run, so the next daemon reads
+  ## one run's file and never a mix.
+  let path = daemon.config.leaseFilePath()
+  if path.len == 0:
+    daemon.leaseFile = LeaseFile(state: lfsOff, runId: daemon.runId,
+      reason: "the endpoint has no directory to keep a lease file in")
+    return
+  let load = loadLeaseFile(path)
+  if load.verdict == lfvRefused:
+    daemon.leaseFile = refusedLeaseFile(path, daemon.runId, load)
+    return
+  var records: seq[LeaseRecord] = @[]
+  var rows: seq[LeaseRow] = @[]
+  case load.verdict
+  of lfvOtherBoot:
+    daemon.leaseFileDiscarded = "it was recorded on another boot"
+  of lfvRead:
+    daemon.leaseFileReleasedAtLoad = load.uncommitted
+    for record in load.records:
+      var row = daemon.rechargeRecord(record, load.previousRunId)
+      var renumbered = leaseRecordOf(row)
+      renumbered.flags = record.flags
+      records.add(renumbered)
+      row.fileSlot = records.len
+      row.fileSlotCommitted = true
+      rows.add(row)
+  else:
+    discard
+  daemon.leaseFile = createLeaseFile(path, daemon.runId, records)
+  daemon.leaseFile.foundVersion = load.foundVersion
+  for row in rows.mitems:
+    if not daemon.leaseFile.recording:
+      row.fileSlot = 0
+      row.fileSlotCommitted = false
+    daemon.leases[row.id.value] = row
+    daemon.applyLeaseResourceUsage(row, true)
+  daemon.leaseFileRecharged = rows.len
+
+proc leaseFileReport*(daemon: RunQuotaDaemon): string
+
+proc recreateLeaseFile(daemon: var RunQuotaDaemon) =
+  ## Create this run's file afresh, holding every lease that holds host
+  ## capacity with a child recorded (while grants are refused those are the
+  ## leases recharged at start), and give each its slot.
+  var ids: seq[uint64] = @[]
+  var records: seq[LeaseRecord] = @[]
+  for id, lease in daemon.leases.pairs:
+    if lease.parentLeaseId == 0'u64 and
+        lease.state in {leaseStateRunning, leaseStateSupervisorLost}:
+      ids.add(id)
+      records.add(leaseRecordOf(lease))
+  let found = daemon.leaseFile.foundVersion
+  daemon.leaseFile = createLeaseFile(daemon.leaseFile.path, daemon.runId,
+    records)
+  daemon.leaseFile.foundVersion = found
+  for i, id in ids:
+    var row = daemon.leases[id]
+    if daemon.leaseFile.recording:
+      row.fileSlot = i + 1
+      row.fileSlotCommitted = true
+    else:
+      row.fileSlot = 0
+      row.fileSlotCommitted = false
+    daemon.leases[id] = row
+
+proc retryRefusedLeaseFile(daemon: var RunQuotaDaemon) =
+  ## While grants are refused: over a file that cannot be read, once it is
+  ## gone (an administrator removed it); over a file this daemon could not
+  ## create or map, at every decision, so space or permission coming back is
+  ## enough. Either way the daemon grants again without a restart.
+  let file = daemon.leaseFile
+  case file.state
+  of lfsRefused:
+    if not file.fileIsGone: return
+  of lfsUnavailable:
+    discard
+  else:
+    return
+  let previous = file.state
+  daemon.recreateLeaseFile()
+  if daemon.leaseFile.recording:
+    echo "runquotad: lease file " & file.path &
+      (if previous == lfsRefused: " was removed" else: " is created") &
+      "; granting again"
+    flushFile(stdout)
+  elif previous == lfsRefused:
+    # Said once, on the change; a failed retry at every decision is not.
+    echo "runquotad: " & daemon.leaseFileReport()
+    flushFile(stdout)
+
+proc leaseFileReport*(daemon: RunQuotaDaemon): string =
+  ## One clause for the listening line (whose line count readers rely on):
+  ## where the lease file is and what this daemon made of it.
+  let file = daemon.leaseFile
+  case file.state
+  of lfsOff:
+    "no lease file" & (if file.reason.len > 0: " (" & file.reason & ")"
+                       else: "")
+  of lfsOpen:
+    "lease file: " & file.path & " slots=" & $file.slotCount &
+      " recharged=" & $daemon.leaseFileRecharged &
+      (if daemon.leaseFileDiscarded.len > 0:
+         " (the previous file was discarded: " & daemon.leaseFileDiscarded &
+           ")"
+       else: "") & " run=" & runIdText(daemon.runId)
+  of lfsRefused:
+    "LEASE FILE REFUSED: " & file.path & " format version " &
+      $file.foundVersion & ": " & file.reason & "; no lease is granted " &
+      "until a runquotad that reads it starts, or it is removed once no " &
+      "process leased under it is still running"
+  of lfsUnavailable:
+    "LEASE FILE UNAVAILABLE: " & file.path & ": " & file.reason &
+      "; no lease is granted until it can be created, which each " &
+      "admission decision retries"
+
+proc leaseFileJson(daemon: RunQuotaDaemon): string =
+  let file = daemon.leaseFile
+  let state =
+    case file.state
+    of lfsOff: "off"
+    of lfsOpen: "open"
+    of lfsRefused: "refused"
+    of lfsUnavailable: "unavailable"
+  "{\"path\":" & jsonEscape(file.path) &
+    ",\"state\":" & jsonEscape(state) &
+    ",\"format_version\":" & $LeaseFileFormatVersion &
+    ",\"record_version\":" & $LeaseRecordVersion &
+    ",\"found_version\":" & $file.foundVersion &
+    ",\"reason\":" & jsonEscape(file.reason) &
+    ",\"slots\":" & $file.slotCount &
+    ",\"slots_used\":" & $file.slotsUsed &
+    ",\"recharged\":" & $daemon.leaseFileRecharged &
+    ",\"released_at_load\":" & $daemon.leaseFileReleasedAtLoad &
+    ",\"discarded\":" & jsonEscape(daemon.leaseFileDiscarded) &
+    ",\"unrecorded\":" & $daemon.leaseFileUnrecorded & "}"
 
 proc milliCpuText(cpu: MilliCpu): string =
   ## CPU in the ONE spelling the product uses for it: milli-CPU with an `m`
@@ -2155,8 +2471,34 @@ proc benchmarkGateAllows(daemon: RunQuotaDaemon; lease: LeaseRow): bool =
     return false
   benchmarkId == 0'u64
 
+proc leaseFileRefusalDiagnostic(file: LeaseFile): Diagnostic =
+  ## Why nothing is granted while the lease file cannot be read, or cannot
+  ## be created: the file, the version found or the system's error, and the
+  ## ways out.
+  if file.state == lfsUnavailable:
+    return diagnostic(diagDenied, "waiting: the lease file " & file.path &
+      " cannot be created (" & file.reason & ")",
+      "runquotad grants nothing it cannot record before it answers: an " &
+      "unrecorded lease would not be charged by the next daemon. Free space " &
+      "or permission on that directory; the next admission decision " &
+      "creates the file and grants")
+  diagnostic(diagDenied, "waiting: the lease file " & file.path &
+    " cannot be read (format version " & $file.foundVersion & ": " &
+    file.reason & ")",
+    "runquotad grants nothing while the leases an earlier daemon recorded " &
+    "cannot be read: they may hold capacity still in use. Start a runquotad " &
+    "that reads this version, or remove the file once no process leased " &
+    "under it is still running; the next admission decision then grants")
+
 proc waitingDiagnostic(daemon: var RunQuotaDaemon;
     lease: LeaseRow): Diagnostic =
+  if daemon.leaseFile.refusesGrants:
+    return leaseFileRefusalDiagnostic(daemon.leaseFile)
+  if not daemon.leaseFile.hasFreeSlot:
+    return diagnostic(diagDenied, "waiting for a lease file slot",
+      "every slot of " & daemon.leaseFile.path & " holds a granted lease (" &
+      $daemon.leaseFile.slotCount & "); a grant waits for one to be " &
+      "released, as a grant that does not fit the budget waits")
   if not daemon.benchmarkGateAllows(lease):
     if lease.purpose == leasePurposeBenchmark:
       return diagnostic(
@@ -2908,7 +3250,11 @@ proc statusJson(daemon: RunQuotaDaemon): string =
     # this daemon's own link to its host (guest).
     ",\"virtual_machines\":" & daemon.virtualMachinesJson() &
     ",\"vm_link\":" & daemon.vmLinkJson() &
-    ",\"host_link\":" & hostLinkJson() & "}"
+    ",\"host_link\":" & hostLinkJson() &
+    # THIS RUN, and the lease file that carries its running leases to the
+    # next one: a file it refused is named here with the version found.
+    ",\"run_id\":" & jsonEscape(runIdText(daemon.runId)) &
+    ",\"lease_file\":" & daemon.leaseFileJson() & "}"
 
 proc leasesJson(daemon: RunQuotaDaemon; onlySession = sessionId(0)): string =
   var ids: seq[uint64] = @[]
@@ -2950,6 +3296,10 @@ proc leasesJson(daemon: RunQuotaDaemon; onlySession = sessionId(0)): string =
       # the client reported (`watchedChildProcessId`).
       "\"foreign_pid_namespace\":" & $lease.foreignPidNamespace & "," &
       "\"parent_lease_id\":" & $lease.parentLeaseId & "," &
+      # RECHARGED FROM THE LEASE FILE: a lease of an earlier daemon run whose
+      # child was still recorded as running; no session of this run holds it.
+      "\"recharged\":" & $lease.recharged & "," &
+      "\"recharged_from\":" & jsonEscape(lease.rechargedFrom) & "," &
       # NEGOTIATED WIDTH: the range asked for, the width granted, and for a
       # resizable lease the target its jobserver follows and the width it
       # last reported. `resources.cpu` is the charge, max(target, current).
@@ -4083,6 +4433,7 @@ proc handleHello(daemon: var RunQuotaDaemon; connection: var LocalConnection;
   effectiveCaps.hardMemoryLimitMode = memoryLimitAdvisory
   effectiveCaps.memoryPressureAvailable = daemon.configuredPressureAvailable()
   effectiveCaps.memoryPressureRequired = daemon.config.pressureRequired
+  let announcedMinor = announcedClientMinor(hello.desiredCapabilities)
   let helloOk = HelloOkMessage(
     selectedProtocolMajor: compatibility.selectedMajor,
     selectedProtocolMinor: compatibility.selectedMinor,
@@ -4092,7 +4443,11 @@ proc handleHello(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     flow: defaultFlowControlLimits(),
     # THE CONNECTION'S CLASS, on a class socket only: the shared socket's
     # answer stays the bytes a minor-12 client decodes.
-    connectionClass: context.socketClass
+    connectionClass: context.socketClass,
+    # THIS RUN, to a client that decodes it (`DaemonRunMinor`); an older
+    # client is sent the bytes above.
+    daemonRunId: daemon.runId,
+    sendDaemonRunId: announcedMinor >= DaemonRunMinor
   )
   connection.sendResponse(rqHelloOk, frame.header.requestId, encodeHelloOk(helloOk))
   context.supervisorProcessId = hello.processId
@@ -4106,7 +4461,7 @@ proc handleHello(daemon: var RunQuotaDaemon; connection: var LocalConnection;
   # WHAT THIS CLIENT DECODES, from its own announcement: a client that
   # announces nothing is older than the announcement and is sent the bytes
   # such a client expects.
-  context.clientMinor = announcedClientMinor(hello.desiredCapabilities)
+  context.clientMinor = announcedMinor
   true
 
 proc benchmarkPermitted(daemon: RunQuotaDaemon; sessionId: SessionId): bool =
@@ -5160,6 +5515,26 @@ proc grantQueuedLease(daemon: var RunQuotaDaemon; id: uint64; delivered: bool) =
     lease.memoryCap = daemon.leaseMemoryCap(lease,
       daemon.machineMemoryHeld(lease))
   daemon.transitionLeaseState(lease, leaseStateGranted)
+  # THE REQUESTER AS THE CHILD, FOR THE NEXT DAEMON ONLY
+  # (`RequesterRecordBit`): committed before the grant is answered, naming
+  # the requesting client's own process (the connection's peer, or the pid
+  # its `Hello` reported where the kernel names none and the client shares
+  # this pid namespace) and its start stamp, read now while the client is
+  # connected. In THIS run nothing changes: the lease stays granted, its
+  # child unreported, and a closed connection releases it and frees the slot.
+  # A daemon lost before `LeaseRunning` leaves the next one charging it while
+  # the client lives; `LeaseRunning` moves the record to the real child.
+  if lease.recordRequester and lease.fileSlot != 0:
+    let requester =
+      if lease.peer.kind == peerIdentityProcess: lease.peer.processId
+      elif not lease.foreignPidNamespace: lease.supervisorProcessId
+      else: 0'u64
+    if requester != 0'u64:
+      var record = leaseRecordOf(lease)
+      record.childPid = requester
+      record.childStartStamp = processStartStamp(requester)
+      daemon.leaseFile.commitSlot(lease.fileSlot - 1, record)
+      lease.fileSlotCommitted = true
   lease.delivered = delivered
   lease.grantSeq = daemon.totalGranted + 1'u64
   daemon.leases[id] = lease
@@ -5333,6 +5708,19 @@ proc subLeaseRefusal(daemon: RunQuotaDaemon; peer: PeerIdentity;
   if msg.cpuMinMilli == 0'u32 or msg.cpuPreferredMilli < msg.cpuMinMilli:
     return "sub-lease CPU range must have 0 < minimum <= preferred " &
       "(requested " & $msg.cpuMinMilli & "m.." & $msg.cpuPreferredMilli & "m)"
+  # THE PARENT MUST BE A LEASE OF THIS RUN. Lease ids restart with every
+  # daemon run, so a reference that outlived a restart names, by its id
+  # alone, whatever lease of this run has the same number -- possibly the
+  # same owner's, which the owner check below would let through
+  # (§ Running Leases Across A Daemon Restart).
+  if not msg.sendParentRunId or msg.parentRunId == 0'u64:
+    return "parent lease " & $msg.parentLeaseId.value & " names no daemon " &
+      "run (its launcher predates run identifiers), so it may be a lease " &
+      "of another daemon run; this daemon's run is " & runIdText(daemon.runId)
+  if msg.parentRunId != daemon.runId:
+    return "parent lease " & $msg.parentLeaseId.value & " was granted by " &
+      "another daemon run (" & runIdText(msg.parentRunId) & "; this " &
+      "daemon's run is " & runIdText(daemon.runId) & ")"
   if not daemon.leases.hasKey(msg.parentLeaseId.value):
     return "parent lease " & $msg.parentLeaseId.value & " is unknown"
   let parent = daemon.leases[msg.parentLeaseId.value]
@@ -6056,6 +6444,19 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
   # Before deciding what fits, stop counting what is no longer there.
   discard daemon.reapLostLeases()
   daemon.enforceBenchmarkBounds()
+  # A LEASE FILE THIS DAEMON CANNOT READ STOPS EVERY GRANT: what it records
+  # may be capacity still in use. Each decision asks whether the file has
+  # been removed (the administrator's way out), and grants again once it is.
+  if daemon.leaseFile.refusesGrants:
+    daemon.retryRefusedLeaseFile()
+  if daemon.leaseFile.refusesGrants:
+    let why = leaseFileRefusalDiagnostic(daemon.leaseFile)
+    for id, lease in daemon.leases.pairs:
+      if lease.state == leaseStateQueued:
+        var updated = lease
+        updated.queueDiagnostic = why
+        daemon.leases[id] = updated
+    return
   # THE ORDER IS `runquota_admission`'s: fairness between owners (unless the
   # host configured `share-between-users = none`, which drops only the
   # division by usage: group attributes still rank only their owner's
@@ -6147,6 +6548,11 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
     var reservedPlan = planAdmission(reservedPending, daemon.ownerLoads(),
       policy)
     while promoted < maxDecisions and reservedPlan.next(candidate):
+      if not daemon.leaseFile.hasFreeSlot:
+        # No slot to record a grant in: everything waits, as for a budget
+        # that does not fit (the reason is `waitingDiagnostic`'s).
+        waiting = true
+        break
       daemon.memoryPass.reached.incl(candidate.id)
       let lease = daemon.leases[candidate.id]
       var pressureDiagnostic: Diagnostic
@@ -6206,6 +6612,9 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
   daemon.gateHeldIds.clear()
   daemon.ioGateHeldIds.clear()
   while promoted < maxDecisions and plan.next(candidate):
+    if not daemon.leaseFile.hasFreeSlot:
+      waiting = true
+      break
     daemon.memoryPass.reached.incl(candidate.id)
     var lease = daemon.leases[candidate.id]
     var pressureDiagnostic: Diagnostic
@@ -6762,6 +7171,11 @@ proc startVirtualMachine*(daemon: var RunQuotaDaemon; id: uint64;
   row.vsockCid = if linkKind == vmLinkVsock: vsockCid else: 0'u32
   daemon.virtualMachines[id] = row
   daemon.applyVmCharge(id)
+  # The VM process is the lease's child from now on, in the lease file too,
+  # before the registration is answered.
+  var recorded = daemon.leases[id]
+  daemon.commitFileSlot(recorded)
+  daemon.leases[id] = recorded
   ""
 
 proc grantNextDecisions*(daemon: var RunQuotaDaemon;
@@ -7421,6 +7835,7 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       msg.purpose
     )
     daemon.recordWidth(queued.id.value, msg.width)
+    daemon.leases[queued.id.value].recordRequester = msg.recordRequester
     # IT CANNOT WAIT: the CPU pressure gate may refuse it, as a request that
     # does not fit is refused. It is gone after this pass, so its wait
     # never runs out and it never takes the gate's timer (`gateTimerDue`).
@@ -7704,6 +8119,8 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
           candidate.purpose
         )
         daemon.recordWidth(lease.id.value, candidate.width)
+        daemon.leases[lease.id.value].recordRequester =
+          candidate.recordRequester
         offeredIds.add(lease.id.value)
     discard daemon.tryPromoteQueued(flow.maxLeaseDecisionsPerBatch)
     for id in offeredIds:
@@ -7782,6 +8199,11 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     lease.childStartStamp = processStartStamp(lease.childProcessId)
     lease.processGroupId = msg.processGroupId
     lease.cleanupRegistered = msg.cleanupRegistered
+    # IN THE LEASE FILE BEFORE THE ANSWER: a client that reads the answer
+    # may lose this daemon at any moment after it, and the next daemon must
+    # then find the child (§ Running Leases Across A Daemon Restart). One
+    # whose answer never arrives ends its child itself.
+    daemon.commitFileSlot(lease)
     daemon.leases[msg.leaseId.value] = lease
     connection.sendResponse(
       rqLeaseRunningAck,
@@ -10069,6 +10491,10 @@ proc serve*(config: DaemonConfig): int =
       releaseEndpointLock(lifetimeLock)
     return startRefusal
   sharedDaemon.daemon.state = dsServing
+  # THE LEASE FILE, AFTER THE ENDPOINT IS BOUND -- one endpoint, one writer --
+  # and BEFORE any connection is served, so no grant precedes the charge of
+  # the leases the previous daemon recorded as running.
+  sharedDaemon.daemon.startLeaseFile()
   # AFTER the rendezvous directory exists and has been verified, because the
   # published table lives in it and is discovered the same way the socket is.
   sharedDaemon.daemon.startStatsPublisher()
@@ -10097,7 +10523,8 @@ proc serve*(config: DaemonConfig): int =
     (if activated: " (socket activation: descriptor " &
        $config.socketActivation.fd & ")" else: "") &
     classSocketReport() & "; " &
-    statsPublisherReport(sharedDaemon.daemon.statsPublisher)
+    statsPublisherReport(sharedDaemon.daemon.statsPublisher) & "; " &
+    sharedDaemon.daemon.leaseFileReport()
   # The report is the "clear report" half of degrade-never-fail: a store that will not
   # open says so on stdout and the daemon carries on serving leases.
   #
@@ -10347,6 +10774,13 @@ proc serve*(config: DaemonConfig): int =
       listener.close()
       stopClassSockets()
       listenerClosed = true
+      # AND ITS LEASE FILE, at once. No client is connected (that is the
+      # decision), so nothing is left to record, and the daemon that follows
+      # may already be starting: on Windows a file still mapped here could
+      # not be replaced by it.
+      acquire(sharedDaemon.lock)
+      sharedDaemon.daemon.leaseFile.close()
+      release(sharedDaemon.lock)
     # THE SCM'S STOP GRACE IS RE-ARMED BEFORE THE LONG PART BEGINS. What
     # follows joins a worker pool, stops four background threads and lets a
     # retention pass and an observation-store drain finish; under load that
@@ -10422,6 +10856,9 @@ proc serve*(config: DaemonConfig): int =
       # would turn "tolerate staleness", which is specified behaviour, into
       # a path nothing ever takes.
       sharedDaemon.daemon.statsPublisher.close()
+      # The FILE stays too, and it matters more: it is what the next daemon
+      # reads to charge the leases still running.
+      sharedDaemon.daemon.leaseFile.close()
     finally:
       release(sharedDaemon.lock)
       # LAST, after the writer's state has been reset and every thread that

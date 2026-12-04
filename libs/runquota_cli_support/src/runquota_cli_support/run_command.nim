@@ -551,7 +551,17 @@ proc runRun*(args: seq[string];
     let capNote = memoryCap.memoryCapNotEnforced(child.info)
     if capNote.len > 0:
       stderr.writeLine("runquota run: " & capNote)
-    lease.markRunning(childProcessId = child.info.processId)
+    try:
+      lease.markRunning(childProcessId = child.info.processId)
+    except CatchableError:
+      # The daemon did not answer the report: the command may be charged by
+      # no lease file, so it is ended rather than left running unleased
+      # (`endChildOfUnansweredLease`). The error then reports as before.
+      when defined(posix):
+        forwardTarget = 0
+      child.endChildOfUnansweredLease()
+      child.close()
+      raise
     let completion = child.waitForCompletion()
     when defined(posix):
       forwardTarget = 0

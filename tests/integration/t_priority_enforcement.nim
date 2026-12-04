@@ -451,7 +451,7 @@ when defined(linux):
           spec.niceIncrement = lease.reclaimedNice()
           spec.applyPlacement(burnerSession.treePlacement(lease,
             root = CgroupRoot(state: crsExplicit, path: testRoot),
-            parent = none(LeaseId)))
+            parent = none(ParentLeaseRef)))
           lease.markStarting()
           var burner = launchProcess(spec)
           check burner.info.cgroupPath == testRoot / ReclaimedDirName /

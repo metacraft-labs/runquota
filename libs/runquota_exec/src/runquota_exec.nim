@@ -147,7 +147,7 @@ proc treePlacement*(session: var RunQuotaSession; lease: RunQuotaLease;
   ## and out of a parent's cap with it; forcing its priority class would do
   ## the same below admission.
   if parent.isSome:
-    result.rootProblem = "inside the tree of lease " & $parent.get.value &
+    result.rootProblem = "inside the tree of lease " & $parent.get.id.value &
       ", which its own launcher placed"
     return
   let cgroupOff = root.state == crsOff
@@ -287,10 +287,39 @@ proc finishOutcome*(completion: ProcessCompletion): LeaseFinish =
     cancelled()
 
 proc parentLeaseEnvEntry*(lease: RunQuotaLease): string =
-  ## `RUNQUOTA_PARENT_LEASE=<id>` for the tree launched under `lease`: a
-  ## client in that tree asks for a sub-lease of it instead of queueing on
-  ## the host behind its own parent.
-  ParentLeaseEnvVar & "=" & $lease.id.value
+  ## `RUNQUOTA_PARENT_LEASE=<id>@<run>` for the tree launched under `lease`
+  ## (`parentLeaseValue`): a client in that tree asks for a sub-lease of it
+  ## instead of queueing on the host behind its own parent, and a daemon of
+  ## another run refuses the reference rather than reading it as one of its
+  ## own leases.
+  ParentLeaseEnvVar & "=" & lease.parentLeaseValue()
+
+const LostDaemonGraceMillis* = 2000
+  ## How long a child whose `LeaseRunning` went unanswered is given to end
+  ## on SIGTERM before it is killed. The bridges' leftover grace, so every
+  ## launcher ends such a child on the same schedule.
+
+proc endChildOfUnansweredLease*(child: var LaunchedProcess) =
+  ## End a child whose `LeaseRunning` a lost daemon did not answer, and wait
+  ## for it.
+  ##
+  ## WHY THE LAUNCHER, AND NOT THE DAEMON. The daemon records a running lease
+  ## in its lease file before it acknowledges `LeaseRunning`, so a lease the
+  ## next daemon charges is exactly one that was acknowledged (the user book's
+  ## "Running leases across a restart"). A child whose report went unanswered
+  ## may not be in the file, and nothing would charge it: the launcher has not
+  ## reaped it (§ Supervisor-Lost Orphan Policy), so it still owns it and
+  ## ends it. `runquotad` never signals a client's tree.
+  ##
+  ## SIGTERM first, then SIGKILL after `LostDaemonGraceMillis`; on Windows
+  ## both are the Job Object's termination. Never raises.
+  try:
+    discard child.cancelAndWait(LostDaemonGraceMillis)
+    if child.running:
+      child.killNow()
+      discard child.waitForCompletion(LostDaemonGraceMillis)
+  except CatchableError:
+    discard
 
 proc memoryCapFromEnvironment*(): string =
   ## `RUNQUOTA_MEMORY_CAP` as this process inherited it, "" when unset.
@@ -361,11 +390,18 @@ proc runWithLease*(session: var RunQuotaSession; request: ResourceRequest;
     result.cgroupPath = child.info.cgroupPath
     result.cgroupProblem = child.info.cgroupProblem
     result.state = esRunning
-    lease.markRunning(
-      childProcessId = child.info.processId,
-      processGroupId = child.info.processGroupId,
-      cleanupRegistered = true
-    )
+    try:
+      lease.markRunning(
+        childProcessId = child.info.processId,
+        processGroupId = child.info.processGroupId,
+        cleanupRegistered = true
+      )
+    except CatchableError:
+      # THE DAEMON DID NOT ANSWER THE REPORT: the child may be in no lease
+      # file, so nothing would charge it. It is ended, and the error goes on.
+      child.endChildOfUnansweredLease()
+      child.close()
+      raise
     let completion = child.waitForCompletion()
     child.close()
     let outcome = finishOutcome(completion)
