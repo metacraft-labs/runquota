@@ -234,9 +234,9 @@ when defined(posix):
         "    exit $rc ;;\n" &
         "  *) exec \"$@\" ;;\n" &
         "esac\n")
-      # `CARGO_BUILD_JOBS` is dropped so the host's setting cannot stand in
-      # for the bound under test, and cargo's own default (the CPU count)
-      # is what the adapter has to override.
+      # `CARGO_BUILD_JOBS` and nextest's own variables are dropped so the
+      # host's settings cannot stand in for the bound under test; each test
+      # sets cargo's job count itself (`nextestRun`'s `envExtra`).
       var env = newStringTable(modeCaseSensitive)
       for key, value in baseEnv.pairs:
         if key notin ["CARGO_BUILD_JOBS", "NEXTEST_TEST_THREADS",
@@ -310,11 +310,17 @@ when defined(posix):
       let capped = nextestRun("nextest-capped",
         @["run", "--width", "2", "--"], @["--build-jobs", "16"],
         @[("CARGO_BUILD_JOBS", "16")])
+      # `CARGO_BUILD_JOBS=16` as well: an adapter that deleted the user's
+      # flag instead of capping it would leave cargo at 16 and fail here.
       checkpoint capped.run.output
       check capped.run.code == 0
       check capped.compiles >= 6
+      check capped.tests == 6
       check capped.compilePeak <= 2
       check capped.testPeak <= 2
+      # Not vacuous: the capped flag still let the compile reach the grant.
+      check capped.compilePeak >= 2
+      check capped.testPeak >= 2
 
     # -----------------------------------------------------------------
     # nix_build_gets_granted_cores
