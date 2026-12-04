@@ -598,7 +598,7 @@ suite "observation_extension_write_path_codec":
     # -- only asserting on the statement the batch actually emits does.
     let execution = ExecutionRow(
       executionId: "exec-order-probe", hostId: "host-order-probe",
-      hostProfileId: none(string), runId: "run-order-probe",
+      hardwareId: none(string), runId: "run-order-probe",
       commandStatsId: ProbeKey, leaseId: none(int64),
       startedAtUnixMillis: 1, finishedAtUnixMillis: 2, durationMillis: 1,
       exitStatus: 0, termination: tExited, attempt: 1, retryOf: none(string),

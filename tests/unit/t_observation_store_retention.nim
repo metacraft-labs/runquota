@@ -1,6 +1,6 @@
 ## Retention: age and row-count bounds are enforced,
-## pruning cascades to extension rows, and ``hosts`` / ``host_profiles``
-## are never orphaned.
+## pruning cascades to extension rows, and ``hosts`` and the hardware rows
+## (``hardware_identities``, ``host_hardware``) are never orphaned.
 ##
 ## The fourth retention clause — pruning is crash-safe under a KILLED
 ## process — is ``tests/integration/t_observation_store_retention_crash.nim``,
@@ -89,28 +89,26 @@ proc betaV1(): ExtensionDeclaration =
 
 const
   theHost = "host-m15r"
-  # THE HARDWARE IS OLD, AND THAT IS THE FIXTURE. `valid_from` is two years
-  # before the newest execution and `valid_to` is NULL, which is what a
-  # machine whose RAM has not changed since 2024 actually looks like. Any
-  # age bound wide enough to keep a recent execution is narrow enough to
-  # call this profile stale.
+  # THE HARDWARE IS OLD, AND THAT IS THE FIXTURE. It was first seen long
+  # before the newest execution, which is what a machine whose RAM has not
+  # changed since 2024 actually looks like. Any age bound wide enough to
+  # keep a recent execution is narrow enough to call this hardware stale.
   hardwareValidFrom = 1_000'i64
-  currentProfile = "profile-current"
-  supersededProfile = "profile-superseded"
 
-proc profileRow(profileId: string; validFrom: int64;
-                validTo: Option[int64]): HostProfileRow =
-  HostProfileRow(hostId: theHost, profileId: profileId,
-    profileHash: "sha256:" & profileId, validFromUnixMillis: validFrom,
-    validToUnixMillis: validTo, cpuModel: "synthetic", physicalCores: 4,
+proc syntheticHardware(cpuModel: string): HardwareProfile =
+  HardwareProfile(cpuModel: cpuModel, physicalCores: 4,
     logicalCores: 8, ramBytes: 1 shl 34, swapBytes: 0, diskClass: dcSsd,
     fsType: "apfs", arch: "arm64", os: "macos", osVersion: "15",
     kernelVersion: "24", virtualization: "none", cpuShareGroup: "default")
 
+let
+  currentProfile = profileHash(syntheticHardware("synthetic-current"))
+  supersededProfile = profileHash(syntheticHardware("synthetic-superseded"))
+
 proc execution(id: string; startedAt: int64;
                profileId = currentProfile): ExecutionRow =
   ExecutionRow(executionId: id, hostId: theHost,
-    hostProfileId: some(profileId), runId: "run-1", commandStatsId: "c",
+    hardwareId: some(profileId), runId: "run-1", commandStatsId: "c",
     startedAtUnixMillis: startedAt, finishedAtUnixMillis: startedAt + 1,
     durationMillis: 1, exitStatus: 0, termination: tExited, attempt: 1,
     peakRssBytes: 0, maxProcesses: 1, majorPageFaults: 0,
@@ -131,10 +129,12 @@ proc seedStore(path: string; executionTimes: openArray[int64];
   doAssert result.captureEnabled, result.report
   doAssert result.insertHost(HostRow(hostId: theHost,
     createdAtUnixMillis: hardwareValidFrom, lastBootId: "boot"))
-  doAssert result.insertHostProfile(profileRow(supersededProfile,
-    hardwareValidFrom, some(hardwareValidFrom + 1)))
-  doAssert result.insertHostProfile(profileRow(currentProfile,
-    hardwareValidFrom + 1, none(int64)))
+  doAssert result.ensureHostHardware(theHost,
+    syntheticHardware("synthetic-superseded"), hardwareValidFrom) ==
+    supersededProfile
+  doAssert result.ensureHostHardware(theHost,
+    syntheticHardware("synthetic-current"), hardwareValidFrom + 1) ==
+    currentProfile
   doAssert result.insertRun(RunRow(runId: "run-1", hostId: theHost,
     tool: "t", toolVersion: "v", invocationKind: "build",
     startedAtUnixMillis: hardwareValidFrom,
@@ -321,14 +321,15 @@ suite "observation_store_retention":
     let store = seedStore(dir / "o.sqlite", times, times)
 
     let hostsBefore = store.readHosts().len
-    let profilesBefore = store.readHostProfiles().len
+    let profilesBefore = store.readHostHardware().len
     check hostsBefore == 1
     check profilesBefore == 2
-    # The profile every survivor will point at is older than the bound by
+    check store.readHardwareIdentities().len == 2
+    # The hardware every survivor will point at is older than the bound by
     # more than the whole history. Stated rather than assumed, because it
     # is the entire fixture.
-    for profile in store.readHostProfiles():
-      check profile.validFromUnixMillis < 80_000 - 25_000
+    for pair in store.readHostHardware():
+      check pair.firstSeenAtUnixMillis < 80_000 - 25_000
 
     var policy = noRetention()
     policy.maxExecutionAgeMillis = some(25_000'i64)
@@ -339,9 +340,10 @@ suite "observation_store_retention":
     check report.applied
     check report.executionsRemoved == 6
     check report.hostsRetained == int64(hostsBefore)
-    check report.hostProfilesRetained == int64(profilesBefore)
+    check report.hardwareIdentitiesRetained == 2
     check store.readHosts().len == hostsBefore
-    check store.readHostProfiles().len == profilesBefore
+    check store.readHostHardware().len == profilesBefore
+    check store.readHardwareIdentities().len == 2
 
     # NOTHING IS ORPHANED, and it is asserted as a JOIN rather than as a
     # count of rows that happen to still be there.
@@ -353,33 +355,32 @@ suite "observation_store_retention":
     # and what a row count alone would not establish.
     check store.executionIds().len == 2
     check store.scalar("select count(*) from executions e join " &
-      "host_profiles p on p.host_id = e.host_id and " &
-      "p.profile_id = e.host_profile_id;") == 2
+      "host_hardware p on p.host_id = e.host_id and " &
+      "p.hardware_id = e.hardware_id join hardware_identities i on " &
+      "i.hardware_id = e.hardware_id;") == 2
     for row in store.readExecutions():
-      check row.hostProfileId == some(currentProfile)
+      check row.hardwareId == some(currentProfile)
     check store.captureEnabled
 
     # WHY THE CLAUSE HOLDS, ASSERTED RATHER THAN LEFT TO THE CODE'S GOOD
     # BEHAVIOUR — and this leg is here because the obvious mutation does
-    # NOT redden the arms above. Adding "delete the profiles that are older
+    # NOT redden the arms above. Adding "delete the hardware that is older
     # than the bound" to retention leaves this test green, because the
     # database itself refuses that delete: the foreign key from
-    # `executions` to `host_profiles` is what stands between an age bound
+    # `executions` to `host_hardware` is what stands between an age bound
     # and the hardware dimension, and it is a property of the SCHEMA rather
     # than of the retention code. So the schema is what gets asserted.
-    check not store.runStatement("delete from host_profiles where " &
-      "profile_id = " & encodeText(currentProfile) & ";")
+    check not store.runStatement("delete from host_hardware where " &
+      "hardware_id = " & encodeText(currentProfile) & ";")
     check "constraint" in store.lastError.toLowerAscii
-    check store.readHostProfiles().len == profilesBefore
+    check store.readHostHardware().len == profilesBefore
     check store.captureEnabled
     # AND THE CONTROL, without which "the delete is refused" would be
     # satisfied by a table nothing can ever be removed from: the SUPERSEDED
-    # profile, which no surviving execution points at, deletes cleanly.
-    # "Retained as long as any row references them" is a statement about
-    # references, and this is the other side of it.
-    check store.runStatement("delete from host_profiles where " &
-      "profile_id = " & encodeText(supersededProfile) & ";")
-    check store.readHostProfiles().len == profilesBefore - 1
+    # pair, which no surviving execution points at, deletes cleanly.
+    check store.runStatement("delete from host_hardware where " &
+      "hardware_id = " & encodeText(supersededProfile) & ";")
+    check store.readHostHardware().len == profilesBefore - 1
     check store.orphanReport().orphans == 0
 
   test "the orphan detector goes off, once per shape":
@@ -399,16 +400,15 @@ suite "observation_store_retention":
     proc withoutForeignKeys(sql: string) =
       check store.runStatement("pragma foreign_keys = off;\n" & sql)
 
-    # 1. An execution whose hardware profile is gone.
-    withoutForeignKeys("delete from host_profiles where profile_id = " &
+    # 1. An execution whose (host, hardware) pair is gone.
+    withoutForeignKeys("delete from host_hardware where hardware_id = " &
       encodeText(currentProfile) & ";")
     var seen = store.orphanReport()
     check seen.executionsWithoutProfile == 2
     check seen.orphans == 2
-    withoutForeignKeys("insert into host_profiles select * from " &
-      "host_profiles limit 0;")  # no-op, keeps the arm honest about order
-    check store.insertHostProfile(profileRow(currentProfile,
-      hardwareValidFrom + 1, none(int64)))
+    check store.insertHostHardware(HostHardwareRow(hostId: theHost,
+      hardwareId: currentProfile,
+      firstSeenAtUnixMillis: hardwareValidFrom + 1))
     check store.orphanReport().orphans == 0
 
     # 2. An extension row whose execution is gone.
@@ -418,12 +418,12 @@ suite "observation_store_retention":
     check seen.extensionRowsWithoutExecution == 2
     check seen.orphans == 2
 
-    # 3. A run, an ambient sample and a profile whose host is gone.
+    # 3. A run, an ambient sample and a hardware pair whose host is gone.
     withoutForeignKeys("delete from hosts;")
     seen = store.orphanReport()
     check seen.runsWithoutHost == 1
     check seen.ambientSamplesWithoutHost == 1
-    check seen.hostProfilesWithoutHost == 2
+    check seen.hostHardwareWithoutHost == 2
     check seen.executionsWithoutHost == 1
     check seen.orphans == 7
 

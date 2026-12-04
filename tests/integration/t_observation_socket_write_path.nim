@@ -320,7 +320,7 @@ suite "observation_socket_write_path":
     check row.hostId == runs[0].hostId
     check row.hostId == readFile(identityFile).strip()
     check isOpaqueId(row.hostId, "host-")
-    check row.hostProfileId.isSome
+    check row.hardwareId.isSome
     check row.leaseId == some(int64(leaseIdValue))
     check row.exitStatus == 0
     check row.termination == tExited

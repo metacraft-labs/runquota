@@ -215,13 +215,16 @@ proc seedStore(path, hostId: string; executions: int; firstStartedAt: int64;
   doAssert store.captureEnabled, store.report
   doAssert store.insertHost(HostRow(hostId: hostId,
     createdAtUnixMillis: 1_000, lastBootId: "boot"))
-  doAssert store.insertHostProfile(HostProfileRow(hostId: hostId,
-    profileId: "seeded", profileHash: "sha256:seeded",
-    validFromUnixMillis: 1_000,
-    cpuModel: "synthetic", physicalCores: 4, logicalCores: 8,
-    ramBytes: 1 shl 34, swapBytes: 0, diskClass: dcSsd, fsType: "apfs",
-    arch: "arm64", os: "macos", osVersion: "15", kernelVersion: "24",
-    virtualization: "none", cpuShareGroup: "default"))
+  doAssert store.insertHardwareIdentity(HardwareIdentityRow(
+    hardwareId: "seeded",
+    hardware: HardwareProfile(
+      cpuModel: "synthetic", physicalCores: 4, logicalCores: 8,
+      ramBytes: 1 shl 34, swapBytes: 0, diskClass: dcSsd, fsType: "apfs",
+      arch: "arm64", os: "macos", osVersion: "15", kernelVersion: "24",
+      virtualization: "none", cpuShareGroup: "default")))
+  doAssert store.insertHostHardware(HostHardwareRow(
+    hostId: hostId, hardwareId: "seeded",
+    firstSeenAtUnixMillis: 1_000))
   doAssert store.insertRun(RunRow(runId: "seed-run", hostId: hostId,
     tool: "t", toolVersion: "v", invocationKind: "build",
     startedAtUnixMillis: 1_000, captureCompleteness: ccComplete))
@@ -233,7 +236,7 @@ proc seedStore(path, hostId: string; executions: int; firstStartedAt: int64;
   var sql = "begin immediate;\n"
   for i in 0 ..< executions:
     let id = "seed-" & align($i, 7, '0')
-    sql.add("insert into executions (execution_id, host_id, host_profile_id," &
+    sql.add("insert into executions (execution_id, host_id, hardware_id," &
       " run_id, command_stats_id, started_at_unix_millis, " &
       "finished_at_unix_millis, duration_millis, exit_status, termination, " &
       "attempt, peak_rss_bytes, max_processes, major_page_faults, " &
@@ -400,8 +403,8 @@ suite "observation_retention_scheduled":
     check kept[1].executionId == ordered[5].executionId
     # AND THE HARDWARE DIMENSION SURVIVED THE PRUNE.
     check after.readHosts().len == 1
-    check after.readHostProfiles().len >= 1
-    check kept[0].hostProfileId.isSome
+    check after.readHostHardware().len >= 1
+    check kept[0].hardwareId.isSome
     let orphanage = after.orphanReport()
     check orphanage.checked
     check orphanage.orphans == 0
@@ -872,7 +875,7 @@ suite "observation_retention_scheduled":
     check after.captureEnabled
     check after.readExecutions().len == 0
     check after.readHosts().len == 1
-    check after.readHostProfiles().len >= 1
+    check after.readHostHardware().len >= 1
     let orphanage = after.orphanReport()
     check orphanage.checked
     check orphanage.orphans == 0

@@ -45,6 +45,10 @@ suite "ambient writer contention":
       require store.captureEnabled
       let hostId = resolveHostIdentity(dir / "host-id").hostId
       require store.ensureHostRow(hostId, "boot-contention")
+      # Every sample names the hardware it was taken on (schema 11).
+      let hardwareId = store.ensureHostHardware(hostId,
+        detectHardwareProfile(dir))
+      require hardwareId.len > 0
       let ready = dir / "locked"
       let locker = startSqliteLockHolder(path, ready)
       var released = false
@@ -56,7 +60,7 @@ suite "ambient writer contention":
       # .once opens the file before SQLite writes the following SELECT result.
       # Readiness is the complete acknowledgment, within the same setup bound.
       require awaitSqliteLock(ready, millis = 3500)
-      startAmbientSampler(path, hostId, cadenceMillis = 50,
+      startAmbientSampler(path, hostId, hardwareId, cadenceMillis = 50,
         flushSamples = 1, capacity = capacity)
       setAmbientLiveLeaseCount(1)
       require waitFor(proc(): bool = ambientSamplerTiming().flushesStarted > 0)
@@ -105,7 +109,8 @@ suite "ambient writer contention":
     let store = openObservationStore(path)
     require store.captureEnabled
     # No host row: the real foreign-key constraint must reject publication.
-    startAmbientSampler(path, "unregistered-host", cadenceMillis = 50,
+    startAmbientSampler(path, "unregistered-host", "sha256:unregistered",
+      cadenceMillis = 50,
       flushSamples = 1)
     defer: stopAmbientSampler()
     setAmbientLiveLeaseCount(1)

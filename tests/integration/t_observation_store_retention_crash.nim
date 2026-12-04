@@ -219,12 +219,16 @@ proc seedStore(path: string) =
   doAssert store.captureEnabled, store.report
   doAssert store.insertHost(HostRow(hostId: crashHost,
     createdAtUnixMillis: 1_000, lastBootId: "boot"))
-  doAssert store.insertHostProfile(HostProfileRow(hostId: crashHost,
-    profileId: "p", profileHash: "sha256:p", validFromUnixMillis: 1_000,
-    cpuModel: "synthetic", physicalCores: 4, logicalCores: 8,
-    ramBytes: 1 shl 34, swapBytes: 0, diskClass: dcSsd, fsType: "apfs",
-    arch: "arm64", os: "macos", osVersion: "15", kernelVersion: "24",
-    virtualization: "none", cpuShareGroup: "default"))
+  doAssert store.insertHardwareIdentity(HardwareIdentityRow(
+    hardwareId: "p",
+    hardware: HardwareProfile(
+      cpuModel: "synthetic", physicalCores: 4, logicalCores: 8,
+      ramBytes: 1 shl 34, swapBytes: 0, diskClass: dcSsd, fsType: "apfs",
+      arch: "arm64", os: "macos", osVersion: "15", kernelVersion: "24",
+      virtualization: "none", cpuShareGroup: "default")))
+  doAssert store.insertHostHardware(HostHardwareRow(
+    hostId: crashHost, hardwareId: "p",
+    firstSeenAtUnixMillis: 1_000))
   doAssert store.insertRun(RunRow(runId: "run-1", hostId: crashHost,
     tool: "t", toolVersion: "v", invocationKind: "build",
     startedAtUnixMillis: 1_000, captureCompleteness: ccComplete))
@@ -234,7 +238,7 @@ proc seedStore(path: string) =
   var sql = "begin immediate;\n"
   for i in 1 .. seededExecutions:
     let id = "exec-" & align($i, 6, '0')
-    sql.add("insert into executions (execution_id, host_id, host_profile_id," &
+    sql.add("insert into executions (execution_id, host_id, hardware_id," &
       " run_id, command_stats_id, started_at_unix_millis, " &
       "finished_at_unix_millis, duration_millis, exit_status, termination, " &
       "attempt, peak_rss_bytes, max_processes, major_page_faults, " &

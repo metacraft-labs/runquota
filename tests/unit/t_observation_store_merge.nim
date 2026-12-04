@@ -116,10 +116,11 @@ proc alienV1(): ExtensionDeclaration =
 # Spine fixtures
 # ---------------------------------------------------------------------------
 
-proc profileRow(hostId, profileId: string): HostProfileRow =
-  HostProfileRow(hostId: hostId, profileId: profileId,
-    profileHash: "sha256:" & profileId, validFromUnixMillis: 1_000,
-    validToUnixMillis: none(int64), cpuModel: "synthetic-" & hostId,
+proc hostHardware(hostId: string): HardwareProfile =
+  ## Each fixture host has hardware of its own, so its hardware identity (a
+  ## content address, schema 11) is its own too. The ``profileId`` the
+  ## helpers below take is kept as a label only.
+  HardwareProfile(cpuModel: "synthetic-" & hostId,
     physicalCores: 4, logicalCores: 8, ramBytes: 1 shl 34, swapBytes: 0,
     diskClass: dcSsd, fsType: "apfs", arch: "arm64", os: "macos",
     osVersion: "15", kernelVersion: "24", virtualization: "none",
@@ -127,8 +128,9 @@ proc profileRow(hostId, profileId: string): HostProfileRow =
 
 proc execution(hostId, profileId, id: string;
                startedAt: int64): ExecutionRow =
+  discard profileId
   ExecutionRow(executionId: id, hostId: hostId,
-    hostProfileId: some(profileId), runId: "run-" & hostId,
+    hardwareId: some(profileHash(hostHardware(hostId))), runId: "run-" & hostId,
     commandStatsId: "c", startedAtUnixMillis: startedAt,
     finishedAtUnixMillis: startedAt + 1, durationMillis: 1, exitStatus: 0,
     termination: tExited, attempt: 1, peakRssBytes: 0, maxProcesses: 1,
@@ -139,7 +141,9 @@ proc seedSpine(store: ObservationStore; hostId, profileId: string;
   doAssert store.insertHost(HostRow(hostId: hostId,
     createdAtUnixMillis: 1_000, lastBootId: "boot-" & hostId))
   if qualified:
-    doAssert store.insertHostProfile(profileRow(hostId, profileId))
+    discard profileId
+    doAssert store.ensureHostHardware(hostId, hostHardware(hostId), 1_000) ==
+      profileHash(hostHardware(hostId))
   doAssert store.insertRun(RunRow(runId: "run-" & hostId, hostId: hostId,
     tool: "t", toolVersion: "v", invocationKind: "build",
     startedAtUnixMillis: 1_000, captureCompleteness: ccComplete))
@@ -336,7 +340,8 @@ suite "observation_store_merge":
     let first = onceStore.mergeObservationStore(source)
     check first.outcome == moMerged
     check first.hostsAdded == 1
-    check first.hostProfilesAdded == 1
+    check first.hardwareIdentitiesAdded == 1
+    check first.hostHardwareAdded == 1
     check first.runsAdded == 1
     check first.executionsAdded == 3
     check first.extensionRowsAdded == 3
@@ -517,7 +522,7 @@ suite "observation_store_merge":
       check source.captureEnabled
       seedSpine(source, "host-u", "pu", qualified = false)
       check source.insertExecution(ExecutionRow(executionId: "u-exec-1",
-        hostId: "host-u", hostProfileId: none(string), runId: "run-host-u",
+        hostId: "host-u", hardwareId: none(string), runId: "run-host-u",
         commandStatsId: "c", startedAtUnixMillis: 1_000,
         finishedAtUnixMillis: 1_001, durationMillis: 1, exitStatus: 0,
         termination: tExited, attempt: 1, peakRssBytes: 0, maxProcesses: 1,
@@ -559,7 +564,7 @@ suite "observation_store_merge":
       seedSpine(source, "host-d", "pd")
       check source.insertExecution(execution("host-d", "pd", "d-exec-1", 1000))
       check source.runStatement(
-        "pragma foreign_keys = off;\ndelete from host_profiles;")
+        "pragma foreign_keys = off;\ndelete from host_hardware;")
     let danglingRefusal = store.mergeObservationStore(danglingProfile)
     check danglingRefusal.outcome == moRefusedNoHostDimension
     check "not there" in danglingRefusal.detail

@@ -186,7 +186,7 @@ proc insertSynthetic(store: ObservationStore; hostId, runId: string;
     doAssert store.insertExecution(ExecutionRow(
       executionId: "exec-cli-" & row.suffix & "-" & $index,
       hostId: hostId,
-      hostProfileId: some(row.profileId),
+      hardwareId: some(row.profileId),
       runId: runId,
       commandStatsId: row.statsKey,
       leaseId: none(int64),
@@ -208,24 +208,15 @@ proc insertSynthetic(store: ObservationStore; hostId, runId: string;
       droppedObservations: 0,
       ownerUid: row.ownerUid)), store.lastError
 
-proc syntheticProfile(hostId, profileId: string): HostProfileRow =
-  let hardware = HardwareProfile(
+proc retiredHardware(): HardwareProfile =
+  ## A second hardware identity on the daemon's host, as a host whose
+  ## hardware changed holds one.
+  HardwareProfile(
     cpuModel: "CLI Retired Builder 64", physicalCores: 64,
     logicalCores: 64, ramBytes: 256_000_000_000'i64, swapBytes: 0,
     diskClass: dcNvme, fsType: "ext4", arch: "x86_64", os: "linux",
     osVersion: "6.0", kernelVersion: "6.0", virtualization: "none",
     cpuShareGroup: "")
-  HostProfileRow(
-    hostId: hostId, profileId: profileId,
-    profileHash: profileHash(hardware),
-    validFromUnixMillis: 1, validToUnixMillis: some(2'i64),
-    cpuModel: hardware.cpuModel, physicalCores: hardware.physicalCores,
-    logicalCores: hardware.logicalCores, ramBytes: hardware.ramBytes,
-    swapBytes: hardware.swapBytes, diskClass: hardware.diskClass,
-    fsType: hardware.fsType, arch: hardware.arch, os: hardware.os,
-    osVersion: hardware.osVersion, kernelVersion: hardware.kernelVersion,
-    virtualization: hardware.virtualization,
-    cpuShareGroup: hardware.cpuShareGroup)
 
 proc ndjson(answer: CliResult): seq[JsonNode] =
   for line in answer.outText.splitLines():
@@ -486,15 +477,15 @@ suite "stats_cli_verbs":
       let realRows = waitForExecutions(dbPath, 1)
       check realRows.len >= 1
       let hostId = realRows[0].hostId
-      let liveProfileId = realRows[0].hostProfileId.get
+      let liveProfileId = realRows[0].hardwareId.get
       let runId = realRows[0].runId
       client.close()
 
       let store = openObservationStore(dbPath)
       check store.captureEnabled
-      let retiredProfileId = "profile-cli-retired"
-      check store.insertHostProfile(syntheticProfile(hostId,
-        retiredProfileId))
+      let retiredProfileId = store.ensureHostHardware(hostId,
+        retiredHardware(), 1)
+      check retiredProfileId == profileHash(retiredHardware())
       # The other owner is a fixture and needs its `users` row before an
       # execution may name it (schema version 6); the caller's was recorded
       # by the daemon from the connection above.
@@ -516,7 +507,7 @@ suite "stats_cli_verbs":
 
       # SELF-DESCRIBING: the row carries the opaque stats key AND the
       # context that explains it. A caller cannot join to `runs` or
-      # `host_profiles` themselves -- the daemon is the only reader -- so
+      # `hardware_identities` themselves -- the daemon is the only reader -- so
       # a row that carried only ids would be unusable.
       let oom = runCli("stats", "export", OomKey).ndjson
       check oom.len == 1
@@ -526,7 +517,7 @@ suite "stats_cli_verbs":
       check row["cpu_model"].getStr.len > 0
       check row["logical_cores"].getInt > 0
       check row["os"].getStr.len > 0
-      check row["host_profile_id"].getStr == liveProfileId
+      check row["hardware_id"].getStr == liveProfileId
 
       # THE TERMINATION IS THE ANSWER TO "WAS THAT AN OOM", and it is not
       # inferable from the exit status, which is 0 on this row.
@@ -578,20 +569,20 @@ suite "stats_cli_verbs":
       let narrow = runCli("stats", "export", SeedKey)
       var narrowProfiles: seq[string] = @[]
       for entry in narrow.ndjson:
-        if entry["host_profile_id"].getStr notin narrowProfiles:
-          narrowProfiles.add(entry["host_profile_id"].getStr)
+        if entry["hardware_id"].getStr notin narrowProfiles:
+          narrowProfiles.add(entry["hardware_id"].getStr)
       check narrowProfiles == @[liveProfileId]
       let wide = runCli("stats", "export", SeedKey, "--all-profiles")
       var wideProfiles: seq[string] = @[]
       for entry in wide.ndjson:
-        if entry["host_profile_id"].getStr notin wideProfiles:
-          wideProfiles.add(entry["host_profile_id"].getStr)
+        if entry["hardware_id"].getStr notin wideProfiles:
+          wideProfiles.add(entry["hardware_id"].getStr)
       check retiredProfileId in wideProfiles
       check liveProfileId in wideProfiles
       # And the hardware travels with the row, so the two are visibly not
       # the same measurement.
       for entry in wide.ndjson:
-        if entry["host_profile_id"].getStr == retiredProfileId:
+        if entry["hardware_id"].getStr == retiredProfileId:
           check entry["cpu_model"].getStr == "CLI Retired Builder 64"
     finally:
       daemon.stop()
@@ -621,14 +612,14 @@ suite "stats_cli_verbs":
       let realRows = waitForExecutions(dbPath, 1)
       check realRows.len >= 1
       let hostId = realRows[0].hostId
-      let liveProfileId = realRows[0].hostProfileId.get
+      let liveProfileId = realRows[0].hardwareId.get
       let runId = realRows[0].runId
       client.close()
 
       let store = openObservationStore(dbPath)
-      let retiredProfileId = "profile-cli-retired"
-      check store.insertHostProfile(syntheticProfile(hostId,
-        retiredProfileId))
+      let retiredProfileId = store.ensureHostHardware(hostId,
+        retiredHardware(), 1)
+      check retiredProfileId == profileHash(retiredHardware())
       store.insertSynthetic(hostId, runId, [
         SyntheticRow(suffix: "r1", statsKey: SeedKey,
           profileId: retiredProfileId, ownerUid: some(callerOwnerUid()),

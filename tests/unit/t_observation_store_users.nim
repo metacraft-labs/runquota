@@ -34,28 +34,20 @@ proc scratchDir(name: string): string =
   removeDir(result)
   createDir(result)
 
-proc hardwareRow(hostId, profileId, osName: string): HostProfileRow =
-  let hardware = HardwareProfile(
+proc fixtureHardware(osName: string): HardwareProfile =
+  HardwareProfile(
     cpuModel: "Users Fixture 4", physicalCores: 4, logicalCores: 4,
     ramBytes: 8_000_000_000'i64, swapBytes: 0, diskClass: dcSsd,
     fsType: "ntfs", arch: "amd64", os: osName, osVersion: "1",
     kernelVersion: "1", virtualization: "none", cpuShareGroup: "")
-  HostProfileRow(
-    hostId: hostId, profileId: profileId,
-    profileHash: profileHash(hardware),
-    validFromUnixMillis: 1, validToUnixMillis: none(int64),
-    cpuModel: hardware.cpuModel, physicalCores: hardware.physicalCores,
-    logicalCores: hardware.logicalCores, ramBytes: hardware.ramBytes,
-    swapBytes: hardware.swapBytes, diskClass: hardware.diskClass,
-    fsType: hardware.fsType, arch: hardware.arch, os: hardware.os,
-    osVersion: hardware.osVersion, kernelVersion: hardware.kernelVersion,
-    virtualization: hardware.virtualization,
-    cpuShareGroup: hardware.cpuShareGroup)
+
+proc hardwareIdOf(osName: string): string =
+  profileHash(fixtureHardware(osName))
 
 proc execution(hostId, profileId, id: string;
                owner: Option[int64]): ExecutionRow =
   ExecutionRow(
-    executionId: id, hostId: hostId, hostProfileId: some(profileId),
+    executionId: id, hostId: hostId, hardwareId: some(profileId),
     runId: "run-" & hostId, commandStatsId: "key-" & id,
     leaseId: none(int64), startedAtUnixMillis: 5_000,
     finishedAtUnixMillis: 5_100, durationMillis: 100, exitStatus: 0,
@@ -69,8 +61,8 @@ proc execution(hostId, profileId, id: string;
 proc hostFixture(store: ObservationStore; hostId, osName: string) =
   doAssert store.insertHost(HostRow(hostId: hostId, createdAtUnixMillis: 1,
     lastBootId: "boot")), store.lastError
-  doAssert store.insertHostProfile(hardwareRow(hostId, "profile-" & hostId,
-    osName)), store.lastError
+  doAssert store.ensureHostHardware(hostId, fixtureHardware(osName), 1) ==
+    hardwareIdOf(osName), store.lastError
   doAssert store.insertRun(RunRow(runId: "run-" & hostId, hostId: hostId,
     tool: "users-fixture", toolVersion: "1", invocationKind: "test",
     startedAtUnixMillis: 1, captureCompleteness: ccComplete,
@@ -130,16 +122,16 @@ suite "observation_store_users":
     let alice = ownerIdFromSid(AliceSid)
 
     # AN EXECUTION MAY NOT NAME AN OWNER NOBODY RECORDED...
-    check not store.insertExecution(execution("host-a", "profile-host-a",
+    check not store.insertExecution(execution("host-a", hardwareIdOf("windows"),
       "e1", some(alice)))
     check "names no users row" in store.lastError
     check store.captureEnabled   # a refused row is not a broken store
     # ...and may once the owner is recorded. The control: same row, accepted.
     check store.recordUser(alice, pkSid, AliceSid, some("HOST\\alice"), 10)
-    check store.insertExecution(execution("host-a", "profile-host-a", "e1",
+    check store.insertExecution(execution("host-a", hardwareIdOf("windows"), "e1",
       some(alice)))
     # An absent owner needs no row: NULL is "unknown", not a reference.
-    check store.insertExecution(execution("host-a", "profile-host-a", "e2",
+    check store.insertExecution(execution("host-a", hardwareIdOf("windows"), "e2",
       none(int64)))
 
     # A SECOND PRINCIPAL UNDER AN EXISTING ID is a collision, and it fails
@@ -344,7 +336,7 @@ suite "observation_store_users":
     let a = openObservationStore(dir / "a.sqlite3")
     a.hostFixture("host-a", "windows")
     check a.recordUser(alice, pkSid, AliceSid, some("CORP\\alice"), 1_000)
-    check a.insertExecution(execution("host-a", "profile-host-a", "ea",
+    check a.insertExecution(execution("host-a", hardwareIdOf("windows"), "ea",
       some(alice)))
     let b = openObservationStore(dir / "b.sqlite3")
     b.hostFixture("host-b", "windows")
@@ -353,7 +345,7 @@ suite "observation_store_users":
     check b.recordUser(alice, pkSid, AliceSid, some("CORP\\alice.smith2"),
       3_000)
     check b.recordUser(4242, pkUid, "4242", none(string), 700)
-    check b.insertExecution(execution("host-b", "profile-host-b", "eb",
+    check b.insertExecution(execution("host-b", hardwareIdOf("windows"), "eb",
       some(alice)))
 
     let ab = openObservationStore(dir / "ab.sqlite3")
@@ -406,7 +398,7 @@ suite "observation_store_users":
     let b = openObservationStore(dir / "b.sqlite3")
     b.hostFixture("host-b", "windows")
     check b.recordUser(alice, pkSid, BobSid, some("CORP\\bob"), 2_000)
-    check b.insertExecution(execution("host-b", "profile-host-b", "eb",
+    check b.insertExecution(execution("host-b", hardwareIdOf("windows"), "eb",
       some(alice)))
     let before = canonicalDigest(dir / "a.sqlite3")
     let report = a.mergeObservationStore(dir / "b.sqlite3")
@@ -423,6 +415,10 @@ suite "observation_store_users":
       closePooledConnections()
       removeDir(dir)
     let source = dir / "v5.sqlite3"
+    let oldHash = profileHash(HardwareProfile(cpuModel: "c", physicalCores: 1,
+      logicalCores: 1, ramBytes: 1, swapBytes: 0, diskClass: dcSsd,
+      fsType: "fs", arch: "amd64", os: "linux", osVersion: "1",
+      kernelVersion: "1", virtualization: "none", cpuShareGroup: ""))
     var ddl = ""
     for step in 0 ..< 5:
       ddl.add(migrations[step] & "\n")
@@ -432,7 +428,10 @@ suite "observation_store_users":
       "valid_from_unix_millis, cpu_model, physical_cores, logical_cores, " &
       "ram_bytes, swap_bytes, disk_class, fs_type, arch, os, os_version, " &
       "kernel_version, virtualization, cpu_share_group) values " &
-      "('host-old', 'p', 'h', 1, 'c', 1, 1, 1, 0, 'ssd', 'fs', 'amd64', " &
+      # The profile hash a daemon of that version wrote: the content
+      # address merge recomputes and checks once the copy is at schema 11.
+      "('host-old', 'p', '" & oldHash & "', 1, 'c', 1, 1, 1, 0, 'ssd', " &
+      "'fs', 'amd64', " &
       "'linux', '1', '1', 'none', '');\n" &
       "insert into runs (run_id, host_id, tool, tool_version, " &
       "invocation_kind, started_at_unix_millis, capture_completeness) " &

@@ -378,15 +378,15 @@ when defined(linux) or defined(macosx):
     hostId, profileId: string
 
   proc identityOf(store: ObservationStore): Synthetic =
-    for profile in store.readHostProfiles():
-      if profile.validToUnixMillis.isNone:
-        return Synthetic(hostId: profile.hostId, profileId: profile.profileId)
+    # The daemon's own host and hardware: the only pair it has written.
+    for pair in store.readHostHardware():
+      return Synthetic(hostId: pair.hostId, profileId: pair.hardwareId)
 
   proc execRow(s: Synthetic; runId, id: string; lease: int64; requested,
                duration, peak: int64; width = 1000'i64;
                complete = true): ExecutionRow =
     ExecutionRow(executionId: id, hostId: s.hostId,
-      hostProfileId: some(s.profileId), runId: runId,
+      hardwareId: some(s.profileId), runId: runId,
       commandStatsId: "key-" & id, leaseId: some(lease),
       startedAtUnixMillis: requested, finishedAtUnixMillis: requested + duration,
       durationMillis: duration, exitStatus: 0, termination: tExited,

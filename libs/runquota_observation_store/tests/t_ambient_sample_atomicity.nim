@@ -214,12 +214,17 @@ suite "ambient sample atomicity":
     check store.captureEnabled
     let hostId = resolveHostIdentity(dir / "host-id").hostId
     check store.ensureHostRow(hostId, "boot-0")
+    # Every sample names the hardware it was taken on (schema 11).
+    let hardwareId = store.ensureHostHardware(hostId,
+      detectHardwareProfile(dir))
+    check hardwareId.len > 0
 
     # ORDER MATTERS: `startAmbientSampler` resets the live-lease count and
     # empties the report set, so both have to be established after it, not
     # before, or the sampler spends the whole run gated off and writes
     # nothing.
-    startAmbientSampler(path, hostId, cadenceMillis = CadenceMillis,
+    startAmbientSampler(path, hostId, hardwareId,
+                        cadenceMillis = CadenceMillis,
                         flushSamples = 2)
     # Opens the live-lease gate; without it the sampler writes no rows.
     setAmbientLiveLeaseCount(1)

@@ -49,7 +49,7 @@ proc executionRow(statsKey, profileId: string; peak: int64;
   ExecutionRow(
     executionId: "exec-" & $nextExecution,
     hostId: HostId,
-    hostProfileId: some(profileId),
+    hardwareId: some(profileId),
     runId: runId,
     commandStatsId: statsKey,
     startedAtUnixMillis: int64(1_000 + nextExecution),
@@ -66,14 +66,15 @@ proc executionRow(statsKey, profileId: string; peak: int64;
 proc socketFigures(store: ObservationStore; statsKey, profileId: string):
     tuple[count, peak: int64] =
   ## What the socket would answer: ``estimateFor`` for one profile.
-  let answer = store.estimateFor(statsKey, spanSingleProfile, some(profileId))
+  let answer = store.estimateFor(statsKey, spanSingleProfile, HostId,
+    some(profileId))
   for entry in answer.distributions:
     if entry.knowledge == statsKnown:
       return (count: entry.sampleCount, peak: entry.peakRssBytesMax)
   (count: 0'i64, peak: 0'i64)
 
 proc checkAgrees(store: ObservationStore; statsKey, profileId: string) =
-  let fold = foldedAggregate(store.path, statsKey, profileId)
+  let fold = foldedAggregate(store.path, statsKey, HostId, profileId)
   let truth = socketFigures(store, statsKey, profileId)
   checkpoint statsKey & ": fold (" & $fold.count & ", " & $fold.maxPeak &
     ") socket (" & $truth.count & ", " & $truth.peak & ")"
@@ -90,8 +91,8 @@ suite "aggregate fold matches estimateFor":
   let store = openObservationStore(path)
   doAssert store.captureEnabled
   doAssert store.ensureHostRow(HostId, "boot-0")
-  let profile = store.ensureHostProfile(HostId, hardware("cpu-a"))
-  let otherProfile = store.ensureHostProfile(HostId, hardware("cpu-b"),
+  let profile = store.ensureHostHardware(HostId, hardware("cpu-a"))
+  let otherProfile = store.ensureHostHardware(HostId, hardware("cpu-b"),
     atUnixMillis = 1)
   doAssert profile.len > 0 and otherProfile.len > 0 and profile != otherProfile
   startObservationWriter(path, capacity = 4096)
@@ -116,10 +117,10 @@ suite "aggregate fold matches estimateFor":
     checkAgrees(store, Key, profile)
     # FROM THE FOLD: no further read of the store for this key.
     check aggregateFoldSeeds() == seedsBefore + 1
-    check foldedAggregate(path, Key, profile).count == 50
+    check foldedAggregate(path, Key, HostId, profile).count == 50
 
   test "a batch that rolls back is not counted":
-    let before = foldedAggregate(path, Key, profile)
+    let before = foldedAggregate(path, Key, HostId, profile)
     let failuresBefore = observationWriteFailures()
     flushObservationWriter()
     # A row whose run does not exist violates the foreign key
@@ -129,7 +130,7 @@ suite "aggregate fold matches estimateFor":
       runId = "run-that-was-never-written"))
     flushObservationWriter()
     check observationWriteFailures() == failuresBefore + 1
-    let after = foldedAggregate(path, Key, profile)
+    let after = foldedAggregate(path, Key, HostId, profile)
     check after.count == before.count
     check after.maxPeak == before.maxPeak
     checkAgrees(store, Key, profile)
@@ -137,7 +138,7 @@ suite "aggregate fold matches estimateFor":
   test "a retention pass that removes rows makes the fold be read again":
     let seedsBefore = aggregateFoldSeeds()
     let discardsBefore = aggregateFoldDiscards()
-    check foldedAggregate(path, Key, profile).count == 50
+    check foldedAggregate(path, Key, HostId, profile).count == 50
     # Keep the newest 30 executions of the host: the largest peak (row 23
     # of `Key`, started early) goes with the oldest rows.
     let report = store.applyRetention(HostId, 10_000_000,
@@ -147,7 +148,7 @@ suite "aggregate fold matches estimateFor":
     check aggregateFoldDiscards() > discardsBefore
     checkAgrees(store, Key, profile)
     check aggregateFoldSeeds() == seedsBefore + 1
-    check foldedAggregate(path, Key, profile).count ==
+    check foldedAggregate(path, Key, HostId, profile).count ==
       socketFigures(store, Key, profile).count
 
   test "a retention pass that removes nothing still discards the folds":
@@ -155,7 +156,7 @@ suite "aggregate fold matches estimateFor":
     # count of 0 does not mean the delete removed nothing: rows the writer
     # commits in between are deleted too. The folds are therefore
     # discarded after every attempt.
-    discard foldedAggregate(path, Key, profile)
+    discard foldedAggregate(path, Key, HostId, profile)
     let discardsBefore = aggregateFoldDiscards()
     let report = store.applyRetention(HostId, 10_000_000,
       RetentionPolicy(maxExecutions: some(1_000_000'i64)))
@@ -177,13 +178,13 @@ suite "aggregate fold matches estimateFor":
     discardAggregateFolds()
     # "fill-0" first, so it is at index 0 and every other fold shifts when
     # it is evicted; `Key` second.
-    discard foldedAggregate(path, "fill-0", profile)
+    discard foldedAggregate(path, "fill-0", HostId, profile)
     checkAgrees(store, Key, profile)
     for i in 1 ..< MaxFolds:
-      discard foldedAggregate(path, "fill-" & $i, profile)
+      discard foldedAggregate(path, "fill-" & $i, HostId, profile)
       if i == MaxFolds div 2:
         # Keep `Key` recently used, so a fill key is the one evicted.
-        discard foldedAggregate(path, Key, profile)
+        discard foldedAggregate(path, Key, HostId, profile)
     check aggregateFoldCount() == MaxFolds
     let seedsBefore = aggregateFoldSeeds()
     # Every fold that survived the eviction still answers what the store
@@ -191,8 +192,8 @@ suite "aggregate fold matches estimateFor":
     checkAgrees(store, Key, profile)
     checkAgrees(store, "fill-100", profile)
     checkAgrees(store, "fill-2000", profile)
-    check foldedAggregate(path, "fill-100", profile).count == 3
-    check foldedAggregate(path, "fill-2000", profile).maxPeak == 2_500
+    check foldedAggregate(path, "fill-100", HostId, profile).count == 3
+    check foldedAggregate(path, "fill-2000", HostId, profile).maxPeak == 2_500
     check aggregateFoldSeeds() == seedsBefore
     # Folding a new row into a shifted fold still counts.
     check enqueueExecutionRow(executionRow(Key, profile, 1))
@@ -201,7 +202,7 @@ suite "aggregate fold matches estimateFor":
     check aggregateFoldSeeds() == seedsBefore
     # "fill-0" was the least recently used: evicted, so asking for it reads
     # the store again.
-    discard foldedAggregate(path, "fill-0", profile)
+    discard foldedAggregate(path, "fill-0", HostId, profile)
     check aggregateFoldSeeds() == seedsBefore + 1
     check aggregateFoldCount() == MaxFolds
 
@@ -210,27 +211,19 @@ suite "aggregate fold matches estimateFor":
     # over its path) is a different file at the same path, and the daemon's
     # pooled connections reopen it, so the writer then commits to the NEW
     # file. The folds of the old one must not be carried over, even with
-    # the same path and the same profile id: the profile row is written
-    # into the new store with the old id on purpose, so that only the file
-    # identity can tell the two stores apart. The new store is built while
+    # the same path and the same hardware id: the hardware rows are written
+    # into the new store with the same content (so the same id) on
+    # purpose, so that only the file identity can tell the two stores
+    # apart. The new store is built while
     # the old one still exists, so the two cannot share an inode number.
     discardAggregateFolds()
-    let oldCount = foldedAggregate(path, Key, profile).count
+    let oldCount = foldedAggregate(path, Key, HostId, profile).count
     check oldCount > 3
     let staged = dir / "restored.sqlite3"
     let fresh = openObservationStore(staged)
     require fresh.captureEnabled
     require fresh.ensureHostRow(HostId, "boot-1")
-    let hw = hardware("cpu-a")
-    require fresh.insertHostProfile(HostProfileRow(
-      hostId: HostId, profileId: profile, profileHash: profileHash(hw),
-      validFromUnixMillis: 0, validToUnixMillis: none(int64),
-      cpuModel: hw.cpuModel, physicalCores: hw.physicalCores,
-      logicalCores: hw.logicalCores, ramBytes: hw.ramBytes,
-      swapBytes: hw.swapBytes, diskClass: hw.diskClass, fsType: hw.fsType,
-      arch: hw.arch, os: hw.os, osVersion: hw.osVersion,
-      kernelVersion: hw.kernelVersion, virtualization: hw.virtualization,
-      cpuShareGroup: hw.cpuShareGroup))
+    require fresh.ensureHostHardware(HostId, hardware("cpu-a"), 0) == profile
     stopObservationWriter()
     closePooledConnections()
     for suffix in ["-wal", "-shm"]:
@@ -245,7 +238,7 @@ suite "aggregate fold matches estimateFor":
     for i in 0 ..< 3:
       check enqueueExecutionRow(executionRow(Key, profile, int64(10 + i)))
     flushObservationWriter()
-    check foldedAggregate(path, Key, profile).count == 3
+    check foldedAggregate(path, Key, HostId, profile).count == 3
     checkAgrees(restored, Key, profile)
 
   stopObservationWriter()

@@ -406,7 +406,11 @@ proc openSampledStore(dir: string; cadenceMillis: int):
   doAssert store.captureEnabled, store.report
   let hostId = resolveHostIdentity(dir / "host-id").hostId
   doAssert store.ensureHostRow(hostId, "boot-m11")
-  startAmbientSampler(path, hostId, cadenceMillis, flushSamples = 4)
+  # Every sample names the hardware it was taken on (schema 11).
+  let hardwareId = store.ensureHostHardware(hostId, detectHardwareProfile(dir))
+  doAssert hardwareId.len > 0
+  startAmbientSampler(path, hostId, hardwareId, cadenceMillis,
+    flushSamples = 4)
   # SAMPLING IS GATED ON A LIVE LEASE, so the blocks below have to declare
   # one before they can measure anything -- exactly as the daemon does from
   # its own lease table. It is declared once and held for the whole block:

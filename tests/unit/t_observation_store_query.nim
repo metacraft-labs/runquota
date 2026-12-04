@@ -44,8 +44,6 @@ const
   KeyNeverSeen = "m13a-key-never-seen"
   HostId = "host-m13a-fixture"
   RunId = "run-m13a-fixture"
-  OldProfileId = "profile-m13a-old"
-  NewProfileId = "profile-m13a-new"
   UidAlice = 4001'i64
   UidBob = 4002'i64
   ProbeExtensionId = "m13a_probe"
@@ -71,7 +69,21 @@ type FixtureRow = object
   durationMillis: int64
   peakRssBytes: int64
 
-const fixtureRows = [
+proc hardware(cpuModel: string; cores: int64; ram: int64): HardwareProfile =
+  HardwareProfile(
+    cpuModel: cpuModel, physicalCores: cores, logicalCores: cores,
+    ramBytes: ram, swapBytes: 0, diskClass: dcNvme, fsType: "apfs",
+    arch: "arm64", os: "macos", osVersion: "15.0", kernelVersion: "24.0",
+    virtualization: "none", cpuShareGroup: "")
+
+let
+  oldHardware = hardware("Fixture Builder 32", 32, 128_000_000_000'i64)
+  newHardware = hardware("Fixture Laptop 8", 8, 16_000_000_000'i64)
+  OldProfileId = profileHash(oldHardware)
+    ## Hardware identities are content addresses (schema 11).
+  NewProfileId = profileHash(newHardware)
+
+let fixtureRows = [
   # THE SAME KEY ON BOTH PROFILES, and on each profile from BOTH uids plus
     # one row the transport could not attribute. That shape is what makes the
     # two independent rules independently testable: blending is visible
@@ -100,41 +112,18 @@ const fixtureRows = [
   FixtureRow(statsKey: KeyZeroHistory, profileId: NewProfileId,
     ownerUid: none(int64), durationMillis: 0, peakRssBytes: 0)]
 
-proc hardware(cpuModel: string; cores: int64; ram: int64): HardwareProfile =
-  HardwareProfile(
-    cpuModel: cpuModel, physicalCores: cores, logicalCores: cores,
-    ramBytes: ram, swapBytes: 0, diskClass: dcNvme, fsType: "apfs",
-    arch: "arm64", os: "macos", osVersion: "15.0", kernelVersion: "24.0",
-    virtualization: "none", cpuShareGroup: "")
-
-proc profileRow(profileId: string; hw: HardwareProfile; validFrom: int64;
-                validTo: Option[int64]): HostProfileRow =
-  HostProfileRow(
-    hostId: HostId, profileId: profileId, profileHash: profileHash(hw),
-    validFromUnixMillis: validFrom, validToUnixMillis: validTo,
-    cpuModel: hw.cpuModel, physicalCores: hw.physicalCores,
-    logicalCores: hw.logicalCores, ramBytes: hw.ramBytes,
-    swapBytes: hw.swapBytes, diskClass: hw.diskClass, fsType: hw.fsType,
-    arch: hw.arch, os: hw.os, osVersion: hw.osVersion,
-    kernelVersion: hw.kernelVersion, virtualization: hw.virtualization,
-    cpuShareGroup: hw.cpuShareGroup)
 
 proc buildFixture(path: string): ObservationStore =
   result = openObservationStore(path)
   doAssert result.captureEnabled, result.report
   doAssert result.insertHost(HostRow(hostId: HostId,
     createdAtUnixMillis: 1_000, lastBootId: "boot-m13a"))
-  # TWO PROFILES ON ONE HOST: the old one closed, the new one current. That
-  # is the only legal way to hold two, because `host_profiles_current`
-  # refuses a second open profile — and it is the real situation the rule
-  # exists for, a machine whose hardware changed under a history that
-  # outlives it.
-  let oldHardware = hardware("Fixture Builder 32", 32, 128_000_000_000'i64)
-  let newHardware = hardware("Fixture Laptop 8", 8, 16_000_000_000'i64)
-  doAssert result.insertHostProfile(
-    profileRow(OldProfileId, oldHardware, 1_000, some(2_000'i64)))
-  doAssert result.insertHostProfile(
-    profileRow(NewProfileId, newHardware, 2_000, none(int64)))
+  # TWO HARDWARE IDENTITIES ON ONE HOST: the real situation the rule exists
+  # for, a machine whose hardware changed under a history that outlives it.
+  doAssert result.ensureHostHardware(HostId, oldHardware, 1_000) ==
+    OldProfileId
+  doAssert result.ensureHostHardware(HostId, newHardware, 2_000) ==
+    NewProfileId
   doAssert result.insertRun(RunRow(
     runId: RunId, hostId: HostId, tool: "m13a", toolVersion: "0.1.0",
     invocationKind: "fixture", startedAtUnixMillis: 1_000,
@@ -152,7 +141,7 @@ proc buildFixture(path: string): ObservationStore =
     doAssert result.insertExecution(ExecutionRow(
       executionId: "exec-m13a-" & $index,
       hostId: HostId,
-      hostProfileId: some(row.profileId),
+      hardwareId: some(row.profileId),
       runId: RunId,
       commandStatsId: row.statsKey,
       leaseId: none(int64),
@@ -181,7 +170,7 @@ proc scratch(name: string): string =
 
 proc groupFor(answer: StatsAnswer; profileId: string): ResourceDistribution =
   for entry in answer.distributions:
-    if entry.profile.profileId == some(profileId):
+    if entry.profile.hardwareId == some(profileId):
       return entry
   raise newException(ValueError, "no distribution for " & profileId)
 
@@ -199,20 +188,15 @@ suite "observation_store_query":
       removeDir(root)
     let store = buildFixture(root / "observations.sqlite3")
 
-    let profiles = store.readHostProfiles()
+    let profiles = store.readHardwareIdentities()
     check profiles.len == 2
-    check profiles[0].profileId != profiles[1].profileId
+    check profiles[0].hardwareId != profiles[1].hardwareId
     # DIFFERENT HARDWARE, not merely different ids: a blended answer over
     # two identical profiles would be indistinguishable from an unblended
     # one, and the durations below are only meaningful because the machines
     # they were measured on really differ.
-    check profiles[0].profileHash != profiles[1].profileHash
-    check profiles[0].logicalCores != profiles[1].logicalCores
-    var openProfiles = 0
-    for profile in profiles:
-      if profile.validToUnixMillis.isNone:
-        openProfiles += 1
-    check openProfiles == 1
+    check profiles[0].hardware.logicalCores != profiles[1].hardware.logicalCores
+    check store.readHostHardware().len == 2
 
     let rows = store.readExecutions()
     var uids: seq[int64] = @[]
@@ -251,7 +235,7 @@ suite "observation_store_query":
     var bobOnOld = 0
     for row in rows:
       if row.commandStatsId == KeyWithHistory and
-          row.hostProfileId == some(OldProfileId):
+          row.hardwareId == some(OldProfileId):
         if row.ownerUid == some(UidAlice): aliceOnOld += 1
         if row.ownerUid == some(UidBob): bobOnOld += 1
     check aliceOnOld == 1
@@ -274,8 +258,8 @@ suite "observation_store_query":
     # ONE ENTRY PER PROFILE. A blended answer is one entry; this is two,
     # and each of them names the hardware it describes.
     check answer.distributions.len == 2
-    check answer.distributions[0].profile.profileId !=
-      answer.distributions[1].profile.profileId
+    check answer.distributions[0].profile.hardwareId !=
+      answer.distributions[1].profile.hardwareId
 
     let old = answer.groupFor(OldProfileId)
     let recent = answer.groupFor(NewProfileId)
@@ -288,8 +272,8 @@ suite "observation_store_query":
     check old.profile.logicalCores == 32
     check recent.profile.cpuModel == "Fixture Laptop 8"
     check recent.profile.logicalCores == 8
-    check old.profile.profileHash != recent.profile.profileHash
-    check old.profile.profileHash.len > 0
+    check old.profile.hardwareId != recent.profile.hardwareId
+    check old.profile.hardwareId.get("").len > 0
 
     # Each group's figures are its OWN profile's rows, exactly.
     check old.sampleCount == 3
@@ -329,16 +313,16 @@ suite "observation_store_query":
     # NARROW BY DEFAULT: a caller that does not ask for cross-host data
     # does not receive it. Widening is the explicit act.
     let narrow = store.estimateFor(KeyWithHistory, spanSingleProfile,
-      some(OldProfileId))
+      HostId, some(OldProfileId))
     check narrow.distributions.len == 1
-    check narrow.distributions[0].profile.profileId == some(OldProfileId)
+    check narrow.distributions[0].profile.hardwareId == some(OldProfileId)
     check narrow.distributions[0].sampleCount == 3
     check narrow.distributions[0].durationMillisMax == 120
 
     let other = store.estimateFor(KeyWithHistory, spanSingleProfile,
-      some(NewProfileId))
+      HostId, some(NewProfileId))
     check other.distributions.len == 1
-    check other.distributions[0].profile.profileId == some(NewProfileId)
+    check other.distributions[0].profile.hardwareId == some(NewProfileId)
     check other.distributions[0].durationMillisMax == 920
 
   # -------------------------------------------------------------------------
@@ -353,9 +337,9 @@ suite "observation_store_query":
     let store = buildFixture(root / "observations.sqlite3")
 
     let unknown = store.estimateFor(KeyNeverSeen, spanSingleProfile,
-      some(NewProfileId))
+      HostId, some(NewProfileId))
     let zero = store.estimateFor(KeyZeroHistory, spanSingleProfile,
-      some(NewProfileId))
+      HostId, some(NewProfileId))
 
     check unknown.knowledge == statsUnknown
     check zero.knowledge == statsKnown
@@ -387,7 +371,7 @@ suite "observation_store_query":
     # AN UNKNOWN ANSWER IS STILL QUALIFIED. It names the hardware it knows
     # nothing about, because "no history on this machine" and "no history
     # anywhere" are different facts.
-    check unknownEntry.profile.profileId == some(NewProfileId)
+    check unknownEntry.profile.hardwareId == some(NewProfileId)
     check unknownEntry.profile.cpuModel == "Fixture Laptop 8"
 
   # -------------------------------------------------------------------------
@@ -434,8 +418,8 @@ suite "observation_store_query":
     # hardware identity the distribution does; a ranking that mixed
     # machines would be the blending rule broken by another route.
     for row in widened:
-      check row.profile.profileId.isSome
-      check row.profile.profileHash.len > 0
+      check row.profile.hardwareId.isSome
+      check row.profile.hostId == HostId
 
   test "widening is available, which is the half a refusal must not eat":
     let root = scratch("widen")
@@ -465,8 +449,8 @@ suite "observation_store_query":
       if entry.statsKey == KeyWithHistory:
         historyEntries.add(entry)
     check historyEntries.len == 2
-    check historyEntries[0].profile.profileId !=
-      historyEntries[1].profile.profileId
+    check historyEntries[0].profile.hardwareId !=
+      historyEntries[1].profile.hardwareId
     for entry in historyEntries:
       check entry.sampleCount == 3
       check entry.totalDurationMillis in [330'i64, 2_730'i64]
@@ -501,7 +485,7 @@ suite "observation_store_query":
     # the most. So the distribution over one profile counts BOTH uids' rows
     # and the unattributed one -- three samples, not the one Alice owns.
     let answer = store.estimateFor(KeyWithHistory, spanSingleProfile,
-      some(OldProfileId))
+      HostId, some(OldProfileId))
     check answer.distributions.len == 1
     check answer.distributions[0].sampleCount == 3
     check answer.distributions[0].durationMillisMin == 100
@@ -513,7 +497,7 @@ suite "observation_store_query":
     let aliceRows = store.queryExecutions(RowQuery(
       statsKey: KeyWithHistory, scope: statsScopeOwner,
       ownerUid: some(UidAlice), span: spanSingleProfile,
-      profileId: some(OldProfileId), limit: 0))
+      hostId: HostId, hardwareId: some(OldProfileId), limit: 0))
     check aliceRows.len == 1
     check aliceRows[0].durationMillis == 100
 
@@ -537,7 +521,7 @@ suite "observation_store_query":
     var attached = 0
     for row in store.readExecutions():
       if row.commandStatsId != KeyWithHistory or
-          row.hostProfileId != some(OldProfileId):
+          row.hardwareId != some(OldProfileId):
         continue
       check store.insertExtensionRow(
         ExtensionDeclaration(extensionId: ProbeExtensionId,
@@ -560,14 +544,14 @@ suite "observation_store_query":
     let mine = store.queryExtensionRows(RowQuery(
       statsKey: KeyWithHistory, scope: statsScopeOwner,
       ownerUid: some(UidAlice), span: spanSingleProfile,
-      profileId: some(OldProfileId), limit: 0),
+      hostId: HostId, hardwareId: some(OldProfileId), limit: 0),
       ProbeExtensionId, ["probe_label", "probe_count"])
     check mine.len == 1
     check mine[0].ownerUid == some(UidAlice)
     check mine[0].statsKey == KeyWithHistory
     # THE SPINE CONTEXT TRAVELS WITH THE PRODUCT'S FACT, so a reader can
     # tell which machine it was measured on without asking again.
-    check mine[0].profile.profileId == some(OldProfileId)
+    check mine[0].profile.hardwareId == some(OldProfileId)
     check mine[0].profile.cpuModel == "Fixture Builder 32"
     # AND THE PAYLOAD IS OPAQUE: echoed column names, unparsed text values,
     # in the order asked for.
@@ -578,7 +562,7 @@ suite "observation_store_query":
     let hostWide = store.queryExtensionRows(RowQuery(
       statsKey: KeyWithHistory, scope: statsScopeHost,
       ownerUid: some(UidAlice), span: spanSingleProfile,
-      profileId: some(OldProfileId), limit: 0),
+      hostId: HostId, hardwareId: some(OldProfileId), limit: 0),
       ProbeExtensionId, ["probe_label", "probe_count"])
     check hostWide.len == 3
     var labels: seq[string] = @[]
@@ -693,7 +677,7 @@ suite "observation_store_query":
     # the query then falls through to the cold-start branch and manufactures
     # a distribution for hardware it never read.
     let narrow = closed.estimateFor(KeyWithHistory, spanSingleProfile,
-      some(NewProfileId))
+      HostId, some(NewProfileId))
     check narrow.knowledge == statsUnknown
     check narrow.distributions.len == 0
 

@@ -603,7 +603,7 @@ suite "observation_store_ambient_attribution":
     # sampler that has taken no colliding sample reads zero rather than
     # not being readable at all.
     stopAmbientSampler()
-    startAmbientSampler("", "host-x")
+    startAmbientSampler("", "host-x", "hw-x")
     check ambientSamplesCollided() == 0
     stopAmbientSampler()
 
@@ -676,7 +676,7 @@ suite "observation_store_ambient_attribution":
     # here is that the default is "no work is live" rather than "assume
     # some is".
     stopAmbientSampler()
-    startAmbientSampler("", "host-x")
+    startAmbientSampler("", "host-x", "hw-x")
     check ambientLiveLeaseCount() == 0
     check ambientTicksWithoutLease() == 0
 
@@ -695,9 +695,13 @@ suite "observation_store_ambient_attribution":
     # Degrade, never fail, on this path too: ambient sampling is capture, and capture that
     # cannot run must not fail anything.
     stopAmbientSampler()
-    startAmbientSampler("", "host-x")
+    startAmbientSampler("", "host-x", "hw-x")
     check not ambientSamplerActive()
-    startAmbientSampler(getTempDir() / "nowhere.sqlite", "")
+    startAmbientSampler(getTempDir() / "nowhere.sqlite", "", "hw-x")
+    check not ambientSamplerActive()
+    # From schema 11 every sample names its hardware, so a sampler with no
+    # hardware identity writes none rather than samples no join qualifies.
+    startAmbientSampler(getTempDir() / "nowhere.sqlite", "host-x", "")
     check not ambientSamplerActive()
     stopAmbientSampler()
 

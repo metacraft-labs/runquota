@@ -181,7 +181,7 @@ proc insertSynthetic(store: ObservationStore; hostId, runId: string;
     doAssert store.insertExecution(ExecutionRow(
       executionId: "exec-m13a-wire-" & $index,
       hostId: hostId,
-      hostProfileId: some(row.profileId),
+      hardwareId: some(row.profileId),
       runId: runId,
       commandStatsId: row.statsKey,
       leaseId: none(int64),
@@ -203,28 +203,16 @@ proc insertSynthetic(store: ObservationStore; hostId, runId: string;
       droppedObservations: 0,
       ownerUid: row.ownerUid)), store.lastError
 
-proc syntheticProfile(hostId, profileId: string): HostProfileRow =
-  ## A SUPERSEDED profile beside the daemon's live one. Superseded because
-  ## `host_profiles_current` allows exactly one open profile per host —
-  ## which is the constraint that makes "two profiles" mean "hardware that
-  ## changed", the situation the no-blending rule exists for.
-  let hardware = HardwareProfile(
+proc retiredHardware(): HardwareProfile =
+  ## A RETIRED hardware identity beside the daemon's live one: the
+  ## situation the no-blending rule exists for, a host whose hardware
+  ## changed under a history that outlives it.
+  HardwareProfile(
     cpuModel: "Query Interface Retired Builder 64", physicalCores: 64,
     logicalCores: 64, ramBytes: 256_000_000_000'i64, swapBytes: 0,
     diskClass: dcNvme, fsType: "apfs", arch: "arm64", os: "macos",
     osVersion: "14.0", kernelVersion: "23.0", virtualization: "none",
     cpuShareGroup: "")
-  HostProfileRow(
-    hostId: hostId, profileId: profileId,
-    profileHash: profileHash(hardware),
-    validFromUnixMillis: 1, validToUnixMillis: some(2'i64),
-    cpuModel: hardware.cpuModel, physicalCores: hardware.physicalCores,
-    logicalCores: hardware.logicalCores, ramBytes: hardware.ramBytes,
-    swapBytes: hardware.swapBytes, diskClass: hardware.diskClass,
-    fsType: hardware.fsType, arch: hardware.arch, os: hardware.os,
-    osVersion: hardware.osVersion, kernelVersion: hardware.kernelVersion,
-    virtualization: hardware.virtualization,
-    cpuShareGroup: hardware.cpuShareGroup)
 
 proc distributionFor(response: StatsResponseMessage;
                      profileId: string): ResourceDistributionWire =
@@ -263,18 +251,18 @@ suite "observation_query_interface":
       let realRows = waitForExecutions(dbPath, 1)
       check realRows.len == 1
       let hostId = realRows[0].hostId
-      let liveProfileId = realRows[0].hostProfileId
+      let liveProfileId = realRows[0].hardwareId
       check liveProfileId.isSome
       let runId = realRows[0].runId
 
       # ------------------------------------------------------------------
       # THE FIXTURE, ASSERTED BEFORE ANY ANSWER IS ASSERTED.
       # ------------------------------------------------------------------
-      let retiredProfileId = "profile-m13a-retired"
       let store = openObservationStore(dbPath)
       check store.captureEnabled
-      check store.insertHostProfile(
-        syntheticProfile(hostId, retiredProfileId))
+      let retiredProfileId =
+        store.ensureHostHardware(hostId, retiredHardware(), 1)
+      check retiredProfileId == profileHash(retiredHardware())
       let myUid = callerOwnerUid()
       # THE CALLER'S OWNER WAS RECORDED BY THE DAEMON, from the peer
       # credentials of the connection above -- the uid, or on Windows the
@@ -309,14 +297,9 @@ suite "observation_query_interface":
         SyntheticRow(statsKey: ZeroKey, profileId: liveProfileId.get,
           ownerUid: none(int64), durationMillis: 0, peakRssBytes: 0)])
 
-      let profiles = store.readHostProfiles()
-      check profiles.len == 2
+      check store.readHardwareIdentities().len == 2
+      check store.readHostHardware().len == 2
       check retiredProfileId != liveProfileId.get
-      var openProfiles = 0
-      for profile in profiles:
-        if profile.validToUnixMillis.isNone:
-          openProfiles += 1
-      check openProfiles == 1
       var uids: seq[int64] = @[]
       var never = 0
       for row in store.readExecutions():
@@ -472,7 +455,7 @@ suite "observation_query_interface":
       var attached = 0
       for row in store.readExecutions():
         if row.commandStatsId != HistoryKey or
-            row.hostProfileId != some(liveProfileId.get):
+            row.hardwareId != some(liveProfileId.get):
           continue
         check store.insertExtensionRow(declaration, extensions.ExtensionRow(
           hostId: row.hostId, executionId: row.executionId,

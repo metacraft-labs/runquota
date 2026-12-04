@@ -40,47 +40,52 @@ suite "observation_store_round_trip":
       lastBootId: "boot-" & hostileText)
     check store.insertHost(host)
 
-    let profile = HostProfileRow(
-      hostId: host.hostId,
-      profileId: "profile-1",
-      profileHash: "sha256:deadbeef",
-      validFromUnixMillis: 1_700_000_000_000'i64,
-      validToUnixMillis: none(int64),
-      cpuModel: "Apple M-series " & hostileText,
-      physicalCores: 12,
-      logicalCores: 16,
-      ramBytes: 68_719_476_736'i64,
-      swapBytes: 0,
-      diskClass: dcNvme,
-      fsType: "apfs",
-      arch: "arm64",
-      os: "darwin",
-      osVersion: "25.5",
-      kernelVersion: "Darwin Kernel 25.5.0",
-      virtualization: "bare-metal",
-      cpuShareGroup: "host")
-    check store.insertHostProfile(profile)
+    # Two hardware identities on the host (schema 11): the current one and
+    # one it had before. The ids are written as given -- the round trip
+    # is about the bytes, not about the content address.
+    let profile = HardwareIdentityRow(
+      hardwareId: "sha256:deadbeef",
+      hardware: HardwareProfile(
+        cpuModel: "Apple M-series " & hostileText,
+        physicalCores: 12,
+        logicalCores: 16,
+        ramBytes: 68_719_476_736'i64,
+        swapBytes: 0,
+        diskClass: dcNvme,
+        fsType: "apfs",
+        arch: "arm64",
+        os: "darwin",
+        osVersion: "25.5",
+        kernelVersion: "Darwin Kernel 25.5.0",
+        virtualization: "bare-metal",
+        cpuShareGroup: "host"))
+    check store.insertHardwareIdentity(profile)
 
-    let retiredProfile = HostProfileRow(
-      hostId: host.hostId,
-      profileId: "profile-0",
-      profileHash: "sha256:0",
-      validFromUnixMillis: 1_600_000_000_000'i64,
-      validToUnixMillis: some(1_700_000_000_000'i64),
-      cpuModel: "older",
-      physicalCores: 8,
-      logicalCores: 8,
-      ramBytes: 34_359_738_368'i64,
-      swapBytes: 1024,
-      diskClass: dcSsd,
-      fsType: "apfs",
-      arch: "arm64",
-      os: "darwin",
-      osVersion: "24.0",
-      kernelVersion: "Darwin Kernel 24.0.0",
-      virtualization: "bare-metal",
-      cpuShareGroup: "host")
-    check store.insertHostProfile(retiredProfile)
+    let retiredProfile = HardwareIdentityRow(
+      hardwareId: "sha256:0",
+      hardware: HardwareProfile(
+        cpuModel: "older",
+        physicalCores: 8,
+        logicalCores: 8,
+        ramBytes: 34_359_738_368'i64,
+        swapBytes: 1024,
+        diskClass: dcSsd,
+        fsType: "apfs",
+        arch: "arm64",
+        os: "darwin",
+        osVersion: "24.0",
+        kernelVersion: "Darwin Kernel 24.0.0",
+        virtualization: "bare-metal",
+        cpuShareGroup: "host"))
+    check store.insertHardwareIdentity(retiredProfile)
+    let currentPair = HostHardwareRow(hostId: host.hostId,
+      hardwareId: profile.hardwareId,
+      firstSeenAtUnixMillis: 1_700_000_000_000'i64)
+    let retiredPair = HostHardwareRow(hostId: host.hostId,
+      hardwareId: retiredProfile.hardwareId,
+      firstSeenAtUnixMillis: 1_600_000_000_000'i64)
+    check store.insertHostHardware(currentPair)
+    check store.insertHostHardware(retiredPair)
 
     let fullRun = RunRow(
       runId: "run-full",
@@ -119,7 +124,7 @@ suite "observation_store_round_trip":
     let fullExecution = ExecutionRow(
       executionId: "exec-full",
       hostId: host.hostId,
-      hostProfileId: some(profile.profileId),
+      hardwareId: some(profile.hardwareId),
       runId: fullRun.runId,
       commandStatsId: "stats-" & repeat("x", 32),
       leaseId: some(42'i64),
@@ -144,7 +149,7 @@ suite "observation_store_round_trip":
     let retryExecution = ExecutionRow(
       executionId: "exec-retry",
       hostId: host.hostId,
-      hostProfileId: none(string),
+      hardwareId: none(string),
       runId: bareRun.runId,
       commandStatsId: "",
       leaseId: none(int64),
@@ -177,7 +182,8 @@ suite "observation_store_round_trip":
       selfCpuPct: 61.5,
       selfRssBytes: 3_221_225_472'i64,
       foreignCpuPct: 25.75,
-      foreignRssBytes: 1_073_741_824'i64)
+      foreignRssBytes: 1_073_741_824'i64,
+      hardwareId: some(profile.hardwareId))
     check store.insertAmbientSample(sample)
 
     let extension = ExtensionRegistryRow(
@@ -193,12 +199,11 @@ suite "observation_store_round_trip":
     check hosts.len == 1
     check hosts[0] == host
 
-    let profiles = store.readHostProfiles()
+    let profiles = store.readHardwareIdentities()
     check profiles.len == 2
     check profiles[0] == retiredProfile
     check profiles[1] == profile
-    check profiles[0].validToUnixMillis.isSome
-    check profiles[1].validToUnixMillis.isNone
+    check store.readHostHardware() == @[retiredPair, currentPair]
 
     let runs = store.readRuns()
     check runs.len == 2

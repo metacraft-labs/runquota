@@ -231,7 +231,7 @@ suite "observation_store_backup_standalone":
     check rows.len == beforeCopy
     var labels = 0
     for row in rows:
-      check row.hostProfileId.isSome
+      check row.hardwareId.isSome
       if row.ownerUid.isSome:
         labels += 1
     check labels == beforeCopy
@@ -240,7 +240,7 @@ suite "observation_store_backup_standalone":
     # restored copy worth merging: every execution still resolves to the
     # profile it ran under.
     check restored.readHosts().len == 1
-    check restored.readHostProfiles().len >= 1
+    check restored.readHostHardware().len >= 1
     check restored.orphanReport().checked
     check restored.orphanReport().orphans == 0
 
@@ -276,19 +276,23 @@ suite "observation_store_backup_standalone":
     check store.captureEnabled
     check store.insertHost(HostRow(hostId: "host-w",
       createdAtUnixMillis: 1_000, lastBootId: "boot"))
-    check store.insertHostProfile(HostProfileRow(hostId: "host-w",
-      profileId: "p", profileHash: "sha256:p", validFromUnixMillis: 1_000,
-      cpuModel: "synthetic", physicalCores: 4, logicalCores: 8,
-      ramBytes: 1 shl 34, swapBytes: 0, diskClass: dcSsd, fsType: "apfs",
-      arch: "arm64", os: "macos", osVersion: "15", kernelVersion: "24",
-      virtualization: "none", cpuShareGroup: "default"))
+    check store.insertHardwareIdentity(HardwareIdentityRow(
+      hardwareId: "p",
+      hardware: HardwareProfile(
+        cpuModel: "synthetic", physicalCores: 4, logicalCores: 8,
+        ramBytes: 1 shl 34, swapBytes: 0, diskClass: dcSsd, fsType: "apfs",
+        arch: "arm64", os: "macos", osVersion: "15", kernelVersion: "24",
+        virtualization: "none", cpuShareGroup: "default")))
+    check store.insertHostHardware(HostHardwareRow(
+      hostId: "host-w", hardwareId: "p",
+      firstSeenAtUnixMillis: 1_000))
     check store.insertRun(RunRow(runId: "run-1", hostId: "host-w", tool: "t",
       toolVersion: "v", invocationKind: "build", startedAtUnixMillis: 1_000,
       captureCompleteness: ccComplete))
 
     proc addExecution(id: string; startedAt: int64) =
       check store.insertExecution(ExecutionRow(executionId: id,
-        hostId: "host-w", hostProfileId: some("p"), runId: "run-1",
+        hostId: "host-w", hardwareId: some("p"), runId: "run-1",
         commandStatsId: "c", startedAtUnixMillis: startedAt,
         finishedAtUnixMillis: startedAt + 1, durationMillis: 1,
         exitStatus: 0, termination: tExited, attempt: 1, peakRssBytes: 0,

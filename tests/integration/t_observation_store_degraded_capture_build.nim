@@ -174,27 +174,31 @@ suite "observation_store_degraded_capture_build":
       # The execution carries the hardware dimension that
       # hardware-qualified statistics need, and
       # it is the profile that was current when it ran.
-      let profiles = store.readHostProfiles()
+      let profiles = store.readHardwareIdentities()
       check profiles.len == 1
-      check profiles[0].hostId == runs[0].hostId
-      check executions[0].hostProfileId == some(profiles[0].profileId)
-      check profiles[0].validToUnixMillis.isNone
-      check profiles[0].validFromUnixMillis <= executions[0].startedAtUnixMillis
-      check profiles[0].profileHash.startsWith("sha256:")
+      let pairs = store.readHostHardware()
+      check pairs.len == 1
+      check pairs[0].hostId == runs[0].hostId
+      check pairs[0].hardwareId == profiles[0].hardwareId
+      check executions[0].hardwareId == some(profiles[0].hardwareId)
+      check pairs[0].firstSeenAtUnixMillis <=
+        executions[0].startedAtUnixMillis
+      check profiles[0].hardwareId.startsWith("sha256:")
       # A real machine was described, not a row of placeholders.
-      check profiles[0].cpuModel != unknownField
-      check profiles[0].ramBytes > 0
-      check profiles[0].logicalCores >= 1
+      check profiles[0].hardware.cpuModel != unknownField
+      check profiles[0].hardware.ramBytes > 0
+      check profiles[0].hardware.logicalCores >= 1
       # Persist the detector's actual answer, including unavailable storage
       # information on filesystems without a visible block device.
-      check profiles[0].diskClass == detectHardwareProfile(dir).diskClass
-      check profiles[0].profileHash ==
-        profileHash(hardwareProfile(profiles[0]))
-      check daemon.startupLines[2].contains(profiles[0].profileId)
+      check profiles[0].hardware.diskClass ==
+        detectHardwareProfile(dir).diskClass
+      # The id is the content address of the row it names.
+      check profiles[0].hardwareId == profileHash(profiles[0].hardware)
+      check daemon.startupLines[2].contains(profiles[0].hardwareId)
       check daemon.startupLines[2].contains(runs[0].hostId)
 
       hostId = runs[0].hostId
-      profileId = profiles[0].profileId
+      profileId = profiles[0].hardwareId
     finally:
       daemon.stop()
       closePooledConnections(dbPath)
@@ -214,10 +218,10 @@ suite "observation_store_degraded_capture_build":
       let hosts = store.readHosts()
       check hosts.len == 1
       check hosts[0].hostId == hostId
-      let profiles = store.readHostProfiles()
+      let profiles = store.readHardwareIdentities()
       check profiles.len == 1
-      check profiles[0].profileId == profileId
-      check profiles[0].validToUnixMillis.isNone
+      check profiles[0].hardwareId == profileId
+      check store.readHostHardware().len == 1
       # And the restarted daemon agrees it is the same machine on the same
       # hardware, rather than merely having failed to write.
       check restarted.startupLines[2].contains(hostId)

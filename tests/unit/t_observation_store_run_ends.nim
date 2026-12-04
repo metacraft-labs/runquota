@@ -29,21 +29,26 @@ proc scratchDir(name: string): string =
 
 const hostId = "host-e"
 
-proc seed(store: ObservationStore; runs: openArray[string]) =
-  doAssert store.insertHost(HostRow(hostId: hostId,
-    createdAtUnixMillis: 1_000, lastBootId: "boot"))
-  doAssert store.insertHostProfile(HostProfileRow(hostId: hostId,
-    profileId: "prof", profileHash: "hash", validFromUnixMillis: 1_000,
+let
+  fixtureHardware = HardwareProfile(
     cpuModel: "cpu", physicalCores: 4, logicalCores: 8, ramBytes: 1 shl 34,
     swapBytes: 0, diskClass: dcSsd, fsType: "ext4", arch: "x86_64",
     os: "linux", osVersion: "6", kernelVersion: "6.1",
-    virtualization: "none", cpuShareGroup: "default"))
+    virtualization: "none", cpuShareGroup: "default")
+  prof = profileHash(fixtureHardware)
+
+proc seed(store: ObservationStore; runs: openArray[string]) =
+  doAssert store.insertHost(HostRow(hostId: hostId,
+    createdAtUnixMillis: 1_000, lastBootId: "boot"))
+  # The hardware is written under its content address (schema 11): merge
+  # recomputes every identity id and refuses one that does not match.
+  doAssert store.ensureHostHardware(hostId, fixtureHardware, 1_000) == prof
   for i, runId in runs:
     doAssert store.insertRun(RunRow(runId: runId, hostId: hostId, tool: "t",
       toolVersion: "v", invocationKind: "lease-session",
       startedAtUnixMillis: 1_000, captureCompleteness: ccComplete))
     doAssert store.insertExecution(ExecutionRow(executionId: "exec-" & runId,
-      hostId: hostId, hostProfileId: some("prof"), runId: runId,
+      hostId: hostId, hardwareId: some(prof), runId: runId,
       commandStatsId: "key-" & runId, startedAtUnixMillis: 2_000 + i,
       finishedAtUnixMillis: 3_000 + i, durationMillis: 1_000,
       exitStatus: 0, termination: tExited, attempt: 1, peakRssBytes: 1,

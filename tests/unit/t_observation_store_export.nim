@@ -125,9 +125,7 @@ const
                  secretCarriedPath]
 
   localHost = "host-m16"
-  localProfile = "profile-m16"
   vendorHost = "host-m16-vendor"
-  vendorProfile = "profile-m16-vendor"
 
   knownExtension = "m16x_action"
   vendorExtension = "m16x_vendor"
@@ -171,19 +169,29 @@ proc vendorDeclaration(): ExtensionDeclaration =
 # Fixtures
 # ---------------------------------------------------------------------------
 
-proc profileRow(hostId, profileId: string): HostProfileRow =
-  HostProfileRow(hostId: hostId, profileId: profileId,
-    profileHash: "sha256:" & profileId, validFromUnixMillis: 1_000,
-    validToUnixMillis: none(int64), cpuModel: "Apple M2 Max",
+proc fixtureHardware(kernelVersion: string): HardwareProfile =
+  ## The two machines differ in their kernel only, so they hold two
+  ## hardware identities (content addresses) that describe the same CPU.
+  HardwareProfile(cpuModel: "Apple M2 Max",
     physicalCores: 12, logicalCores: 12, ramBytes: 1 shl 36, swapBytes: 0,
     diskClass: dcNvme, fsType: "apfs", arch: "arm64", os: "macos",
-    osVersion: "15.3", kernelVersion: "24.3.0", virtualization: "none",
+    osVersion: "15.3", kernelVersion: kernelVersion, virtualization: "none",
     cpuShareGroup: "default")
+
+let
+  localHardware = fixtureHardware("24.3.0")
+  vendorHardware = fixtureHardware("24.2.0")
+  localProfile = profileHash(localHardware)
+  vendorProfile = profileHash(vendorHardware)
+
+proc addHardware(store: ObservationStore; hostId: string): bool =
+  let hardware = if hostId == vendorHost: vendorHardware else: localHardware
+  store.ensureHostHardware(hostId, hardware, 1_000) == profileHash(hardware)
 
 proc execution(hostId, profileId, runId, id, commandStatsId: string;
                startedAt, duration: int64): ExecutionRow =
   ExecutionRow(executionId: id, hostId: hostId,
-    hostProfileId: some(profileId), runId: runId,
+    hardwareId: some(profileId), runId: runId,
     commandStatsId: commandStatsId, startedAtUnixMillis: startedAt,
     finishedAtUnixMillis: startedAt + duration, durationMillis: duration,
     exitStatus: 0, termination: tExited, attempt: 1, peakRssBytes: 4096,
@@ -197,7 +205,7 @@ proc vendorSource(path: string): ObservationStore =
   doAssert result.captureEnabled, result.report
   doAssert result.insertHost(HostRow(hostId: vendorHost,
     createdAtUnixMillis: 500, lastBootId: "boot-vendor"))
-  doAssert result.insertHostProfile(profileRow(vendorHost, vendorProfile))
+  doAssert result.addHardware(vendorHost)
   doAssert result.insertRun(RunRow(runId: "run-vendor", hostId: vendorHost,
     tool: "vendor-build", toolVersion: "1.0", invocationKind: "build",
     startedAtUnixMillis: 500, captureCompleteness: ccComplete))
@@ -217,7 +225,7 @@ proc buildLocalStoreOnce(dir, path: string): ObservationStore =
   doAssert result.captureEnabled, result.report
   doAssert result.insertHost(HostRow(hostId: localHost,
     createdAtUnixMillis: 1_000, lastBootId: "boot-local"))
-  doAssert result.insertHostProfile(profileRow(localHost, localProfile))
+  doAssert result.addHardware(localHost)
   doAssert result.declareExtension(knownDeclaration()) == eoCreated
 
   # RUN ONE carries every column-classified secret at once.
@@ -341,7 +349,7 @@ proc plainStore(path: string): ObservationStore =
   doAssert result.captureEnabled, result.report
   doAssert result.insertHost(HostRow(hostId: localHost,
     createdAtUnixMillis: 1_000, lastBootId: "boot-plain"))
-  doAssert result.insertHostProfile(profileRow(localHost, localProfile))
+  doAssert result.addHardware(localHost)
   doAssert result.insertRun(RunRow(runId: "run-1", hostId: localHost,
     tool: "repro", toolVersion: "2.14.0", invocationKind: "build",
     startedAtUnixMillis: 1_000, captureCompleteness: ccComplete))
@@ -563,7 +571,8 @@ suite "observation_store_export":
     # full copy before anything is asserted to be missing.
     check rowCounts(artifact) == rowCounts(local)
     check rowCounts(local).len >= 8
-    for table in ["hosts", "host_profiles", "runs", "executions",
+    for table in ["hosts", "hardware_identities", "host_hardware", "runs",
+                  "executions",
                   "ambient_samples", "extension_registry",
                   carriedExtensionTable, extensionTableName(knownExtension)]:
       check (table & "=0") notin rowCounts(artifact)
@@ -694,19 +703,20 @@ suite "observation_store_export":
       check row.captureCompleteness == ccComplete
       # The hardware dimension survives the export: every execution still names
       # the hardware profile it ran on, and it is the right one.
-      check row.hostProfileId.isSome
+      check row.hardwareId.isSome
       if row.hostId == localHost:
-        check row.hostProfileId.get == localProfile
+        check row.hardwareId.get == localProfile
       else:
-        check row.hostProfileId.get == vendorProfile
-    let profiles = exported.readHostProfiles()
+        check row.hardwareId.get == vendorProfile
+    let profiles = exported.readHardwareIdentities()
     check profiles.len == 2
     for row in profiles:
-      check row.cpuModel == "Apple M2 Max"
-      check row.logicalCores == 12
-      check row.ramBytes == 1 shl 36
-      check row.diskClass == dcNvme
-      check row.fsType == "apfs"
+      check row.hardware.cpuModel == "Apple M2 Max"
+      check row.hardware.logicalCores == 12
+      check row.hardware.ramBytes == 1 shl 36
+      check row.hardware.diskClass == dcNvme
+      check row.hardware.fsType == "apfs"
+    check exported.readHostHardware().len == 2
     check exported.readAmbientSamples() == store.readAmbientSamples()
     # THE KEYS SURVIVE, which is what keeps the artifact joinable — and is
     # also the documented limit: a path in a key column would not be
@@ -724,7 +734,8 @@ suite "observation_store_export":
     check merged.outcome == moMerged
     check merged.executionsAdded == 5
     check merged.hostsAdded == 2
-    check merged.hostProfilesAdded == 2
+    check merged.hardwareIdentitiesAdded == 2
+    check merged.hostHardwareAdded == 2
 
     check report.counts[rcBranch] == 1
     check report.counts[rcWorkspace] == 1
@@ -905,26 +916,30 @@ suite "observation_store_export":
       extensionTableName(knownExtension) & ";") ==
       scalar(local, "select sum(wall_millis) from " &
       extensionTableName(knownExtension) & ";")
-    check strictStore.readHostProfiles().len == 2
-    for row in strictStore.readHostProfiles():
-      check row.cpuModel == "Apple M2 Max"
-      check row.ramBytes == 1 shl 36
-      check row.logicalCores == 12
+    check strictStore.readHardwareIdentities().len == 2
+    for row in strictStore.readHardwareIdentities():
+      check row.hardware.cpuModel == "Apple M2 Max"
+      check row.hardware.ramBytes == 1 shl 36
+      check row.hardware.logicalCores == 12
     check strictStore.readAmbientSamples().len == 1
     check strictStore.readAmbientSamples()[0].cpuBusyPct == 41.5
     check strictStore.readExecutions().len == 5
     for row in strictStore.readExecutions():
       check row.termination == tExited
       check row.captureCompleteness == ccComplete
-      check row.hostProfileId.isSome
+      check row.hardwareId.isSome
       if row.hostId == localHost:
-        check row.hostProfileId.get == localProfile
+        check row.hardwareId.get == localProfile
       else:
-        check row.hostProfileId.get == vendorProfile
+        check row.hardwareId.get == vendorProfile
     check first.toolVersion == "2.14.0"
     check first.invocationKind == "build"
-    check mergeObservationStores(dir / "receiver.sqlite", strict).outcome ==
-      moMerged
+    # A STRICT EXPORT IS FOR HANDING DATA OUT, NOT FOR MERGING (schema 11):
+    # its identity ids are keyed hashes that join within the artifact and
+    # nowhere else, so a merge refuses it before writing anything.
+    let strictMerge = mergeObservationStores(dir / "receiver.sqlite", strict)
+    check strictMerge.outcome == moRefusedIdentities
+    check "strict" in strictMerge.detail
 
   # -------------------------------------------------------------------
   test "redaction is applied at export and never at capture":
