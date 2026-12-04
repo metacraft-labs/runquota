@@ -29,10 +29,20 @@
 ## 4. A ranged request with one memory TOTAL is judged as before: 16 GiB on
 ##    the 2 GiB budget is still refused (the control for 2: only the flag
 ##    changes the judgement).
+## 5. Against a daemon below `MemoryPerSlotMinor` the jobserver sends the
+##    range as one total and, when it is refused, walks the width ladder:
+##    granted 4 slots holding 2 GiB. Mutation: returning on the range's
+##    refusal exits 1.
 ##
 ## NO MOCKS: the built `runquotad` and `runquota`, a real socket, the real
 ## client library. The CPU pressure signal is the fixture's absent file (no
 ## host pressure), as in every private-daemon test.
+##
+## ONE TEST HOOK, JUSTIFIED. Case 5 sets `RUNQUOTA_TEST_NO_MEMORY_PER_SLOT=1`,
+## which makes the bridge send what it sends a daemon below
+## `MemoryPerSlotMinor`. No test can start a daemon of an older minor, and a
+## daemon at the minor reads a request without the flag exactly as an older
+## one reads any request: as one total.
 
 when defined(posix):
   import std/[json, os, osproc, streams, strutils, unittest]
@@ -113,6 +123,39 @@ when defined(posix):
           # fixed lease of 4 (minimum 4000, not resizable).
           check rows[0]["width"]["min_milli"].getInt() == 1000
           check rows[0]["width"]["resizable"].getBool()
+
+    test "to an older daemon the range is one total, then the ladder":
+      # RUNQUOTA_TEST_NO_MEMORY_PER_SLOT=1: the bridge acts as it does with
+      # a daemon below MemoryPerSlotMinor (no test can start one). The range
+      # with the preferred width's 16 GiB is refused, and the ladder, each
+      # width with its own memory, is granted 4 slots holding 2 GiB, not
+      # resizable. Mutation: returning on the range's refusal (as before the
+      # fix) exits 1.
+      let cli = cliPath()
+      putEnv("RUNQUOTA_TEST_NO_MEMORY_PER_SLOT", "1")
+      var process = startProcess(cli, args = ["jobserver", "--verbose",
+        "--width", "1:32", "--", "sh", "-c",
+        "echo W=[$RUNQUOTA_RUN_WIDTH]; " & quoteShell(cli) & " leases --json"],
+        options = {poStdErrToStdOut})
+      let output = process.outputStream.readAll()
+      let code = process.waitForExit()
+      process.close()
+      delEnv("RUNQUOTA_TEST_NO_MEMORY_PER_SLOT")
+      checkpoint output
+      check code == 0
+      check "RUNQUOTA_TEST_NO_MEMORY_PER_SLOT=1 applied" in output
+      check "the range was refused" in output
+      check "exceeds machine memory budget" in output
+      check "W=[4]" in output
+      let at = output.find("{\"leases\"")
+      check at >= 0
+      if at >= 0:
+        let rows = parseJson(output[at .. ^1].splitLines()[0])["leases"]
+        check rows.len == 1
+        if rows.len == 1:
+          check rows[0]["resources"]["memory_bytes"].getBiggestInt() ==
+            BiggestInt(BudgetMemory)
+          check rows[0]["width"]["resizable"].getBool() == false
 
     test "a per-slot range gets the widest width its memory fits":
       var client = connectDefault()

@@ -163,6 +163,13 @@ const
     ## Test-only: "1" makes the bridge skip its guard process, the state a
     ## failed fork of it leaves (no test can fail that one fork alone). Said
     ## on stderr when applied.
+  NoMemoryPerSlotTestVar = "RUNQUOTA_TEST_NO_MEMORY_PER_SLOT"
+    ## Test-only: "1" makes the bridge treat the daemon as one between
+    ## `NegotiatedWidthsMinor` and `MemoryPerSlotMinor`: the range goes out
+    ## with the preferred width's total, as such a daemon is sent it, so the
+    ## ladder that follows its refusal can be tested against the current
+    ## daemon (no test can start a daemon of an older minor). Said on stderr
+    ## when applied.
   MarkRunningDelayTestVar = "RUNQUOTA_TEST_MARK_RUNNING_DELAY_MS"
     ## Test-only: milliseconds the bridge waits, once the command runs and
     ## holds the terminal, before telling the daemon it runs -- the window in
@@ -1351,7 +1358,12 @@ proc acquireBridgeLease(session: var RunQuotaSession;
     # range. A daemon at `MemoryPerSlotMinor` reads it per slot and fits the
     # range against memory as it does against CPU. An older one gets the
     # preferred width's total, and the ladder after a refusal.
-    let perSlot = not options.memoryGiven and client.supportsMemoryPerSlot()
+    let olderTest = getEnv(NoMemoryPerSlotTestVar) == "1"
+    if olderTest:
+      say("runquota jobserver: " & NoMemoryPerSlotTestVar &
+        "=1 applied: the range is sent as one total")
+    let perSlot = not options.memoryGiven and not olderTest and
+      client.supportsMemoryPerSlot()
     var request = resourceRequest(label,
       milliCpu(uint32(preferred) * 1000'u32),
       bytes(options.hostMemoryFor(preferred))).withWidthRange(
