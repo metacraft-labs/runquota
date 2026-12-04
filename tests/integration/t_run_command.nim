@@ -250,7 +250,8 @@ when defined(posix):
         "RQ_TEST_LOG": result.testLog})
 
     proc nextestRun(name: string; runArgs: seq[string];
-                    nextestExtra: seq[string] = @[]): tuple[
+                    nextestExtra: seq[string] = @[];
+                    envExtra: seq[(string, string)] = @[]): tuple[
         run: RunResult, compilePeak, compiles, testPeak, tests: int] =
       ## Six crates under `runquota <runArgs> cargo nextest run
       ## <nextestExtra> --offline --workspace`, and the peak of each phase.
@@ -264,7 +265,7 @@ when defined(posix):
       args.add ["cargo", "nextest", "run"]
       args.add nextestExtra
       args.add ["--offline", "--workspace"]
-      let run = runq(ws.env, args, workDir = ws.dir)
+      let run = runq(ws.env.withVars(envExtra), args, workDir = ws.dir)
       let compiled = peakConcurrency(ws.compileLog)
       let tested = peakConcurrency(ws.testLog)
       (run, compiled.peak, compiled.compiles, tested.peak, tested.compiles)
@@ -290,8 +291,13 @@ when defined(posix):
       # What the adapter inserted before it bounded the compile: `-j` is
       # nextest's test count and nothing else. The fixture can exceed the
       # grant, so the bounded case above measures the adapter.
+      # `CARGO_BUILD_JOBS=6` stands in for cargo's default of one job per
+      # CPU, so the control holds on a host with 2 CPUs too; the bounded
+      # case gets no such variable, and the adapter's `--build-jobs`
+      # outranks it in any case (cargo reads the flag before the variable).
       let control = nextestRun("nextest-control",
-        @["run", "--width", "2", "--adapter", "none", "--"], @["-j", "2"])
+        @["run", "--width", "2", "--adapter", "none", "--"], @["-j", "2"],
+        @[("CARGO_BUILD_JOBS", "6")])
       checkpoint control.run.output
       check control.run.code == 0
       check control.tests == 6
@@ -300,7 +306,8 @@ when defined(posix):
 
     test "a --build-jobs the user set too wide is capped to the grant":
       let capped = nextestRun("nextest-capped",
-        @["run", "--width", "2", "--"], @["--build-jobs", "16"])
+        @["run", "--width", "2", "--"], @["--build-jobs", "16"],
+        @[("CARGO_BUILD_JOBS", "16")])
       checkpoint capped.run.output
       check capped.run.code == 0
       check capped.compiles >= 6
