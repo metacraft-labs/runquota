@@ -1,6 +1,4 @@
-## Host I/O pressure: the signal behind the I/O admission gate
-## (reprobuild-pm Build-Engine-And-Scheduler.md, § Resource Vectors, "I/O
-## pressure as an admission input").
+## Host I/O pressure: the signal behind the I/O admission gate.
 ##
 ## WHY A SECOND SIGNAL. CPU pressure says runnable threads wait for a
 ## processor; I/O pressure says tasks wait for the disk. A host can show

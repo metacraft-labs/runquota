@@ -164,10 +164,8 @@ proc startDaemon*(socketPath: string;
   ## `Process` only from the return value, so a daemon this proc has started
   ## and then leaves by an exception -- the wait running out while it is
   ## still starting, or a Defect -- is stopped here. Before this, the wait
-  ## raised with the daemon still running and nobody holding it (reprobuild-pm
-  ## `issues/2026-11-21-runquota-benchmark-harnesses-leak-a-running-daemon-when-start-up-fails.md`;
-  ## the rule is `spec/Benchmark-Designs/Shared-Benchmark-Design-Guidelines.md`,
-  ## "Processes A Harness Starts"). The socket directory is the caller's, so
+  ## raised with the daemon still running and nobody holding it; a harness
+  ## stops every process it starts, on every exit path. The socket directory is the caller's, so
   ## the caller removes it. A `finally` guarded by a flag rather than
   ## `except CatchableError`, so a Defect is covered too.
   ##

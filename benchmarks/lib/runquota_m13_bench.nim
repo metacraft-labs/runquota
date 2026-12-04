@@ -201,10 +201,8 @@ proc startArmDaemon*(socketPath, identityFile: string; captureOn: bool;
   ## THE HELPER OWNS THE DAEMON UNTIL IT RETURNS: a daemon this proc has
   ## started and then leaves by an exception -- the wait running out while
   ## it is still starting, or a Defect -- is stopped here, because the caller
-  ## has not received the `Process` yet (reprobuild-pm
-  ## `issues/2026-11-21-runquota-benchmark-harnesses-leak-a-running-daemon-when-start-up-fails.md`;
-  ## the rule is `spec/Benchmark-Designs/Shared-Benchmark-Design-Guidelines.md`,
-  ## "Processes A Harness Starts"). The socket and state directories are the
+  ## has not received the `Process` yet: a harness stops every process it
+  ## starts, on every exit path. The socket and state directories are the
   ## caller's. A `finally` guarded by a flag rather than `except
   ## CatchableError`, so a Defect is covered too.
   if not fileExists(daemonPath()):

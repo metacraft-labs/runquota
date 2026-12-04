@@ -3,8 +3,7 @@
 ## WHY THIS EXISTS. Two current `repro` builds of one user can carry
 ## different `runquotad` images, and each asked the other's per-user daemon to
 ## make way, in turn. The pin lets every session of the user name the same
-## candidate (reprobuild-pm `spec/RunQuota-Host-Configuration.md`, "one user,
-## two images, no war", rule 3). What matters is that a pin never stops
+## candidate, so one user with two images has no war. What matters is that a pin never stops
 ## applying quietly, because that would restart the war. So:
 ##
 ## * a target that is not an existing executable file is refused at pin time;

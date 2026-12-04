@@ -9,8 +9,8 @@ type
   MonotonicMillis* = distinct uint64
 
   IoClass* = enum
-    ## A request's I/O weight (reprobuild-pm Build-Engine-And-Scheduler.md,
-    ## § Resource Vectors). The string is the one spelling of the CLI's
+    ## A request's I/O weight, one dimension of its resource vector. The
+    ## string is the one spelling of the CLI's
     ## `--io-class` and of inspection output. The wire carries the ordinal.
     ioNormal = "normal"
     ioHeavy = "io-heavy"
@@ -113,9 +113,7 @@ type
 
   HostAvailableMemorySample* = object
     ## ONE READING OF HOW MUCH MEMORY THIS HOST HAS FREE, taken for a
-    ## memory-heavy grant decision (reprobuild-pm
-    ## `spec/Build-Engine-And-Scheduler.md` § "Memory pressure feedback", the
-    ## 2026-11-28 amendment). Filled by the platform backends
+    ## memory-heavy grant decision. Filled by the platform backends
     ## (`sampleLinuxAvailableMemory`, `sampleMacosAvailableMemory`) and
     ## judged by the daemon; a backend never decides anything itself.
     ok*: bool

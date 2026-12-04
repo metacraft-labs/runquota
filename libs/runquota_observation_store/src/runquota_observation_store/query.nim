@@ -1,7 +1,6 @@
 ## The read path over the observation store.
 ##
-## Normative specification: ``reprobuild-specs/RunQuota-Observation-Store.md``
-## §"Query Interface". A store only its writer can read is a log, not a
+## A store only its writer can read is a log, not a
 ## system of record; this module is the half that makes it the latter.
 ##
 ## ONE INTERFACE, TWO AGGREGATIONS. The admission consumer wants a resource

@@ -128,8 +128,7 @@ when defined(windows):
     ## refused by `daemon_binary` part-way through a session, or a Defect --
     ## stops it (and removes `root`) here while the exception propagates.
     ## Without this, leftover `runquotad.exe` processes accumulated on a
-    ## Windows host (reprobuild-pm
-    ## `issues/2026-11-16-daemon-binary-staleness-guard-quits-after-a-caller-already-spawned-a-daemon.md`).
+    ## Windows host.
     ##
     ## A `finally` guarded by a flag rather than `except CatchableError`, so
     ## the cleanup also runs for a Defect, which unittest reports and then

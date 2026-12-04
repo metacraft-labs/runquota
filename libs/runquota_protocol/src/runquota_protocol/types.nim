@@ -265,8 +265,8 @@ type
     memoryBytes*: uint64
 
   IoChoice* = enum
-    ## Who chose a request's I/O class (Build-Engine-And-Scheduler.md,
-    ## § Resource Vectors, "The learned I/O class", amended 2026-12-01).
+    ## Who chose a request's I/O class: the client, the daemon's learned
+    ## class, or nobody.
     icNone
       ## Nobody: an oblivious client. The daemon applies the class it
       ## learned for the command to a request that arrives as `normal`.
@@ -431,8 +431,7 @@ type
     ## What a supervisor SAW when it says a process was killed.
     ##
     ## A KILL CLAIM WITHOUT EVIDENCE IS THE STATE THIS TYPE ABOLISHES.
-    ## ``reprobuild-specs/RunQuota-Observation-Store.md`` §"The Execution
-    ## Spine" says a row MUST NOT carry a termination its other columns
+    ## The observation store's execution spine requires that a row MUST NOT carry a termination its other columns
     ## contradict, and the pair that cannot both be true is a kill beside
     ## exit status 0 with no signal: the kill says the supervisor ENDED
     ## this process, the clean exit says it ended of its own accord and
@@ -1223,8 +1222,8 @@ const SignalledExitStatusBase* = 128'u32
   ## wire and the store has no column for it, so writing 0 discarded it
   ## irrecoverably; ``exit_status - 128`` gives it back.
   ##
-  ## THIS IS WHY IT IS NOT 0. ``RunQuota-Observation-Store.md`` §"The
-  ## Execution Spine" says a row MUST NOT carry a termination its other
+  ## THIS IS WHY IT IS NOT 0. The observation store's execution spine
+  ## requires that a row MUST NOT carry a termination its other
   ## columns contradict. A row reading ``termination = signalled`` beside
   ## ``exit_status = 0`` asserts both that a signal ended this process and
   ## that it exited of its own accord, successfully -- the same

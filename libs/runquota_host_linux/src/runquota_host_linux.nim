@@ -338,9 +338,7 @@ when defined(linux):
         result.add pid
       readChildProcessIds(root, row, queue)
 
-  # THE MEMORY-HEAVY GRANT'S ONE SAMPLE (reprobuild-pm
-  # `spec/Build-Engine-And-Scheduler.md` § "Memory pressure feedback", the
-  # 2026-11-28 amendment). It is taken once per admission decision that
+  # THE MEMORY-HEAVY GRANT'S ONE SAMPLE. It is taken once per admission decision that
   # concerns a memory-heavy request, on the daemon's admission path, so it
   # is one read of `meminfo` and, on a ZFS host, one of `arcstats`: no
   # process is started and nothing is kept between samples.

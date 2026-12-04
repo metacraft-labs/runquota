@@ -63,9 +63,8 @@ type
     samples*: seq[uint16]
 
   IoReading* = object
-    ## One cumulative I/O reading of a running tree, beside its CPU reading
-    ## (reprobuild-pm Build-Engine-And-Scheduler.md, "I/O in the totals and
-    ## the shape"): the bytes it has read from and written to storage so
+    ## One cumulative I/O reading of a running tree, beside its CPU reading:
+    ## the bytes it has read from and written to storage so
     ## far (Linux ``read_bytes`` + ``write_bytes`` of ``/proc/<pid>/io``,
     ## macOS ``ri_diskio_bytesread`` + ``ri_diskio_byteswritten``, summed
     ## over the live members), and, where the OS gives it cheaply, the time

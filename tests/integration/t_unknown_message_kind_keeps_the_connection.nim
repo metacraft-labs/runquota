@@ -1,12 +1,9 @@
 ## A MESSAGE KIND THE DAEMON DOES NOT KNOW IS ANSWERED, NOT HUNG UP ON.
 ##
-## reprobuild-specs/RunQuota-Protocol-And-Client-Libraries.md, "Encoding":
-## unknown `msg_type` values MUST be rejected with `UnsupportedMessage`; the
-## rejection answers that one request, and the daemon MUST NOT close the
-## connection for it, so the other sessions and leases on the connection are
-## unaffected. Recorded as reprobuild-pm issue
-## `issues/2026-11-16-runquotad-closes-the-connection-on-an-unknown-message-kind.md`
-## (deleted in the commit that lands this test).
+## RunQuota's protocol requires that unknown `msg_type` values be rejected
+## with `UnsupportedMessage`; the rejection answers that one request, and the
+## daemon MUST NOT close the connection for it, so the other sessions and
+## leases on the connection are unaffected.
 ##
 ## THE DEFECT. Every daemon up to RQSP minor 9 decoded the frame header with
 ## a `msg_type` bound by its own enum, failed on any kind it did not know,

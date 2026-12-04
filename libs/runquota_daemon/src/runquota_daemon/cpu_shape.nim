@@ -224,8 +224,7 @@ proc conservativeIoWaitPermille*(estimate: CpuShapeEstimate): uint32 =
 
 proc learnedIoClass*(estimate: CpuShapeEstimate;
                      heavyRateBytes: uint64): IoClass =
-  ## The learned class (Build-Engine-And-Scheduler.md, "The learned I/O
-  ## class"): io-heavy when the conservative rate is above
+  ## The learned I/O class: io-heavy when the conservative rate is above
   ## ``heavyRateBytes`` (`admission.io-heavy-rate`) or the conservative
   ## wait share above one half; normal otherwise, and normal when nothing
   ## was learned. Never exclusive-io: exclusivity is a declaration.

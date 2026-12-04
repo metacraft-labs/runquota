@@ -1,7 +1,8 @@
 ## Runquota repo project file.
 ##
-## A Mode 1 / Mode 3 hybrid (per
-## ``reprobuild-specs/Three-Mode-Convention-System.md``) modelled on
+## A hybrid of reprobuild's layout-as-manifest convention (the directory
+## tree declares the packages) and a minimal hand-written ``repro.nim``
+## (it declares only what the layout cannot say), modelled on
 ## reprobuild's own ``repro.nim``:
 ##
 ## * Declares the upstream tool dependencies via ``uses:`` so a
@@ -338,8 +339,8 @@ package runquota:
         # injects its own loader/session variables and changes that premise.
         # Preserve every assertion and monitored compilation. The depfile
         # supplies ordering, not complete runtime reads, so never cache this
-        # execution. See issues/2026-09-30-isolated-environment-fixture-
-        # inherits-monitor-injection.md and Monitor-Hook-Shim / Failure Semantics.
+        # execution: an action whose reads the monitor cannot see completely
+        # must not be served from the cache.
         let depfile = "build/test-deps/" & name & ".d"
         executeAfter.add(dslfs.unmonitorableActionDepfile(
           output = depfile, inputs = @[output],

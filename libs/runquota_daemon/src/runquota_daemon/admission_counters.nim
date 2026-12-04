@@ -3,9 +3,7 @@
 ## cumulative histogram. Inspection output only (`status --json`): the
 ## daemon decides nothing from them.
 ##
-## Specified in reprobuild-pm `spec/Build-Engine-And-Scheduler.md`
-## §"Admission counters, budget and host identity in `status --json`". The
-## histogram follows the Prometheus histogram convention
+## The histogram follows the Prometheus histogram convention
 ## (<https://prometheus.io/docs/concepts/metric_types/#histogram>): bucket
 ## `i` counts the observations at most `le_micros[i]`, so the buckets are
 ## cumulative, and `count` is the `+Inf` bucket.

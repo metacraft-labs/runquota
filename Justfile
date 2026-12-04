@@ -44,6 +44,7 @@ lint:
     bash scripts/check_nix_host_config.sh 2>&1 | tee -a test-logs/lint.log
     bash scripts/check_recipe_test_discovery.sh 2>&1 | tee -a test-logs/lint.log
     bash scripts/check_recipe_schedule.sh 2>&1 | tee -a test-logs/lint.log
+    bash scripts/check_private_references.sh 2>&1 | tee -a test-logs/lint.log
 
 format:
     bash scripts/format_sources.sh
@@ -54,8 +55,8 @@ bump-version version:
     bash scripts/bump_version.sh {{version}}
 
 # ONE DISTRIBUTION CHANNEL'S ARTIFACT, for this host. The channel
-# vocabulary is msi / scoop / deb / rpm / arch / tarball / nix and is
-# recorded in `codetracer-specs/runbooks/packaging/runquota.md` §3.
+# vocabulary is msi / scoop / deb / rpm / arch / tarball / nix, and
+# `scripts/build_package.sh` says what each one produces.
 #
 # A channel this host cannot produce is a REFUSAL and never a skip: the
 # MSI producer's tools are Windows-native PE executables and the Linux

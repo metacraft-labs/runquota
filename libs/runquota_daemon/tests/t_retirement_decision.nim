@@ -1,9 +1,7 @@
 ## Who may retire a daemon, and when a request leaves it running.
 ##
 ## WHY THIS EXISTS. A daemon from a replaced install kept serving the new one
-## because nothing could ask it to make way
-## (reprobuild-specs/RunQuota-Host-Configuration.md, "A daemon from another
-## build makes way"). `RetireDaemon` is that request, and ending the process
+## because nothing could ask it to make way. `RetireDaemon` is that request, and ending the process
 ## is what it does, so the decision table matters as much as the mechanism:
 ##
 ## * a peer that is not the daemon's own principal is REFUSED, and so is one
@@ -18,8 +16,7 @@
 ##   `DeclinedRetirementMinor`, and REFUSED for an older one, which cannot
 ##   decode `declined` and already joins a daemon that refuses. Either way the
 ##   daemon is NOT marked retiring. Two current images of one user used to
-##   retire each other's daemon in turn (reprobuild-pm
-##   `issues/2026-12-03-two-current-runquota-images-retire-each-others-per-user-daemon.md`).
+##   retire each other's daemon in turn.
 ##   An operator's stop (no digest) of a busy daemon still retires it.
 ##
 ## Remove the owner comparison from `retirementAnswer` and the refusal cases

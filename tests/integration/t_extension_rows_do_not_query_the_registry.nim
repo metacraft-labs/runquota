@@ -357,8 +357,7 @@ suite "extension_rows_do_not_query_the_registry":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
     defer: restorePrivateBrokerOwner(privateOwner)
     # CLAUSE 5. The declaration's read runs on the connection's worker,
-    # outside the daemon-wide lock, against a handle of its own (reprobuild-pm
-    # `issues/2026-11-18-runquota-declare-extension-writes-the-store-under-the-daemon-lock.md`).
+    # outside the daemon-wide lock, against a handle of its own.
     # What it learned must still reach the daemon's memory for EVERY outcome.
     # A daemon restarted over an existing store answers the declaration
     # `up-to-date` without writing anything; if only a create or migrate

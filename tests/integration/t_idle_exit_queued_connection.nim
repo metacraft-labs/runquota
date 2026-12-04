@@ -6,11 +6,8 @@
 ## has accepted it. A client whose `connect(2)` had completed -- so it sits in
 ## the listener's backlog -- in the instant the period ran out was accepted
 ## by the loop only to be closed unserved, and saw "daemon closed the RQSP
-## connection" before its `HelloOk`, though it had reached a live daemon
-## (reprobuild-pm
-## `issues/2026-11-25-a-client-connecting-while-the-shared-runquotad-idle-exits-gets-daemon-closed-the-rqsp-connection.md`;
-## `spec/RunQuota-Host-Configuration.md`, "The shared per-user daemon
-## (POSIX)", "The idle period"). The clause: a connection queued on the
+## connection" before its `HelloOk`, though it had reached a live daemon.
+## The clause: a connection queued on the
 ## listener when the period expires is use. It is served, the daemon stays
 ## alive while it is open, and the period starts again once it closes.
 ##

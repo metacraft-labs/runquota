@@ -16,16 +16,16 @@
 ##   are written for other platforms. A file guarded whole by
 ##   `when defined(linux):` used to compile elsewhere to a program with no
 ##   case at all, which printed nothing, exited 0 and was counted as a pass
-##   (reprobuild-pm `issues/2026-11-17-runquota-test-files-guarded-whole-by-
-##   a-platform-condition-pass-with-zero-cases.md`). In the complementary
-##   branch it runs ONE case, which skips with the capability record
-##   `CAPABILITY: <capability> = unavailable on <os> (<reason>)`, the shape
-##   reprobuild-pm `spec/Build-Engine-And-Scheduler.md` § "RQE-AREQ4" asks a
-##   platform gap to take. The file then appears in the unittest summary and
-##   in the runner's skipped count on every platform, under `nim c -r` too.
+##   In the complementary branch it runs ONE case, which skips with the
+##   capability record `CAPABILITY: <capability> = unavailable on <os>
+##   (<reason>)`, the shape every platform gap takes. The file then appears
+##   in the unittest summary and in the runner's skipped count on every
+##   platform, under `nim c -r` too.
 ##
-## The rules these satisfy are reprobuild-pm `spec/RunQuota-Repository-Layout.md`
-## § "Test Outcomes".
+## The rules these satisfy: a binary that exits 0 having reported no case
+## fails; every skipped case is counted and listed with its reason; a skip
+## without a reason line fails; a case that prints `SKIPPED:` and then
+## reports `[OK]` fails.
 
 import std/unittest
 # Re-exported because `test` and `suite` are dirty templates: their bodies

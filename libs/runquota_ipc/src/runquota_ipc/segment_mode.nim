@@ -2,9 +2,8 @@
 ## with it.
 ##
 ## The segment rules are written as POSIX modes -- per-user segments `0600`,
-## the host-wide stats table `0640`, never group- or world-writable
-## (`reprobuild-specs/RunQuota-Shared-Memory-Transport.md` §"Mechanism") --
-## and on POSIX a mode is what the kernel stores. This module exists for the
+## the host-wide stats table `0640`, never group- or world-writable -- and on
+## POSIX a mode is what the kernel stores. This module exists for the
 ## platform where it is not.
 ##
 ## ------------------------------------------------------------------------
@@ -17,8 +16,6 @@
 ## the same three, and READ back as the mode that DACL grants. The rule and
 ## its refusal messages are therefore one rule on every platform, and a
 ## blanket "every segment is 0600" is exactly as visible here as there.
-## `RunQuota-Shared-Memory-Structures.md` §"Segment files and their mode on
-## Windows" is the normative statement; this is its implementation.
 ##
 ## Reading, per ALLOW entry that applies to the file itself:
 ##
@@ -408,9 +405,8 @@ when defined(windows):
   # ---------------------------------------------------------------------
   # PIPE SECURITY: an explicit owner, not just a DACL.
   #
-  # Operator decision, 2026-12-01 (recorded in full in `reprobuild-pm`
-  # `issues/2026-11-12-the-windows-host-wide-pipe-is-neither-shared-nor-protected-against-squatting.md`):
-  # "a runquota group, matching Linux and macOS... owner = the daemon
+  # Operator decision, so that the host-wide pipe is both shared and
+  # protected against squatting: "a runquota group, matching Linux and macOS... owner = the daemon
   # account (LocalSystem or the configured service account); DACL = the
   # daemon account and SYSTEM full control, the runquota group
   # read/write, nobody else; the same for class pipes."

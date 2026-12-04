@@ -33,8 +33,7 @@
 ##   sessions, each `unshare --user --map-user=<uid>`, so both namespaces map
 ##   only this uid onto itself and their `uid_map`s read alike from either
 ##   side -- is served, not refused as a host client lying about its
-##   namespace (reprobuild-pm issue
-##   `2026-11-25-runquotad-refuses-a-client-in-a-sibling-user-namespace-whose-uid-map-reads-like-its-own.md`).
+##   namespace.
 ##   The daemon for this case runs in a namespace of its own, started here.
 ##
 ## No mocks. Every process is one this file started (or the namespace init

@@ -584,10 +584,9 @@ suite "observation_retention_scheduled":
   # -------------------------------------------------------------------------
 
   test "a stats query waiting on a prune does not hold up another client's lease":
-    ## REGRESSION TEST FOR reprobuild-pm
-    ## `issues/2026-11-18-runquota-stats-query-mid-prune-holds-the-daemon-lock.md`.
+    ## REGRESSION TEST: a stats query mid-prune used to hold the daemon lock.
     ##
-    ## THE PROPERTY. §"Retention" says a prune MUST NOT hold the write path,
+    ## THE PROPERTY. A prune MUST NOT hold the write path,
     ## and the arm above shows the sweeper itself does not. This arm closes
     ## the INDIRECT route: a `stats` (or sizing) query drains the
     ## observation writer before it answers, and a drain that lands in a

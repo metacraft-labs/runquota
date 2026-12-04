@@ -2,9 +2,8 @@
 ## PREDECESSOR LEFT BEHIND, and must refuse -- not displace -- one that is
 ## still being served.
 ##
-## THE DEFECT THIS EXISTS FOR (reprobuild-pm
-## `issues/2026-11-24-runquotad-cannot-restart-over-its-own-stale-socket.md`).
-## The host service was stopped, overran systemd's stop timeout and was
+## THE DEFECT THIS EXISTS FOR: `runquotad` could not restart over its own
+## stale socket. The host service was stopped, overran systemd's stop timeout and was
 ## SIGKILLed, so it never unlinked `/run/runquota/runquotad.sock`. Every
 ## restart then died in `bindUnix` with "Address already in use": the bind
 ## cleared a leftover endpoint with `if fileExists(path): removeFile(path)`,
@@ -32,9 +31,8 @@
 ##      symbolic link). Refused with a message naming the path, and left in
 ##      place: the rendezvous directory is the daemon's, but a file there
 ##      that the daemon did not create is evidence, not debris (the same rule
-##      reprobuild-pm `spec/RunQuota-Host-Configuration.md` gives the
-##      per-user launcher: "Anything else at the path is refused with an
-##      error naming it, and is never removed").
+##      the per-user launcher follows: anything else at the path is refused
+##      with an error naming it, and is never removed).
 ##   4. **The bind is serialised by the start lock** (`<socket>.start`).
 ##      Between `bind(2)` and `listen(2)` a daemon's socket answers a connect
 ##      with `ECONNREFUSED`, exactly as a stale one does, so a second daemon

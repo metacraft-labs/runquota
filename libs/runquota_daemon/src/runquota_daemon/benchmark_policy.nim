@@ -1,8 +1,7 @@
 ## Who may take a `purpose = benchmark` lease on a host-wide daemon.
 ##
-## A benchmark lease stops every other grant while it is queued or held (see
-## `RunQuota-Protocol-And-Client-Libraries.md`, "Benchmark Isolation And
-## Topology"). With one daemon serving every user of the host, that power is
+## A benchmark lease stops every other grant while it is queued or held, so
+## the measurement runs on an otherwise idle host. With one daemon serving every user of the host, that power is
 ## not free: any user could halt everyone else's builds. So the daemon
 ## authorises it from the peer credentials of the requesting connection,
 ## never from anything the client states:

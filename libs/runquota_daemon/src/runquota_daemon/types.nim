@@ -85,8 +85,8 @@ type
   BudgetFlags* = object
     ## The budget the COMMAND LINE pinned. A reload re-reads the host file and
     ## changes everything else, but never these: a flag is the operator's
-    ## statement for this launch (precedence 1 in
-    ## `reprobuild-specs/RunQuota-Host-Configuration.md`), and a reload that
+    ## statement for this launch (flags take precedence over the host file,
+    ## and the file over built-in defaults), and a reload that
     ## let a file edit override it would make the flag mean "until someone
     ## edits the file".
     memoryBytes*: Option[Bytes]      ## `--memory-bytes`
@@ -247,9 +247,7 @@ type
       ## client connection has been open for N seconds, counted from start-up
       ## or from the moment the last connection closed. 0, the default, never
       ## idles out -- the provisioned service's behaviour, unchanged. The
-      ## decision is the retirement decision, made by the daemon itself
-      ## (reprobuild-pm `spec/RunQuota-Host-Configuration.md`, "The shared
-      ## per-user daemon (POSIX)", "The idle period").
+      ## decision is the retirement decision, made by the daemon itself.
     socketActivation*: SocketActivation
       ## Set by `runquotad` from `takeSocketActivation` at start. See
       ## `runquota_daemon/socket_activation`.
@@ -641,9 +639,9 @@ type
     ##
     ## A declaration that creates or migrates a table runs a
     ## `begin immediate` script, which waits on SQLite's busy timeout for a
-    ## retention pass's delete, and RunQuota-Observation-Store.md
-    ## §"Retention" forbids anything that can wait on a pass from running
-    ## under the daemon-wide lock. So the script runs first, on the
+    ## retention pass's delete, and nothing that can wait on a pass may run
+    ## under the daemon-wide lock (it would stall every other client's
+    ## lease for the length of the prune). So the script runs first, on the
     ## connection's worker, and the locked handler only publishes what it
     ## did.
     present*: bool

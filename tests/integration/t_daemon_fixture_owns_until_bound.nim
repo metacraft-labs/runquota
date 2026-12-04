@@ -5,8 +5,7 @@
 ## bind wait ran out -- a slow or wedged start on a loaded host -- the
 ## prerequisite raised while the daemon was still running, and the caller's
 ## `defer` that would have stopped it did not exist yet: the daemon and its
-## scratch root were left behind (reprobuild-pm
-## `issues/2026-11-20-posix-daemon-fixtures-leak-a-running-daemon-when-the-bind-wait-times-out.md`).
+## scratch root were left behind.
 ## `private_daemon_fixture.launchOwned` is the one helper every such site now
 ## goes through; this file holds its contract.
 ##

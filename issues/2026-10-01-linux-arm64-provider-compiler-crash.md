@@ -28,8 +28,8 @@ Linux x64's Reprobuild test step passes at the same RunQuota commit.
 
 ## Expected
 
-[Shared development environment CI, section 4](../../metacraft-dev-guidelines/policies/ci-shared-dev-env.md)
-requires the additive Reprobuild lane to exercise the same product gates.
+The Reprobuild CI lane is added alongside the existing dev-environment lanes
+and tested in parallel with them, so it must exercise the same product gates.
 The current Linux ARM64 lane must reach those gates. The initial release's
 Linux ARM64 payload deferral does not disable this development test lane.
 

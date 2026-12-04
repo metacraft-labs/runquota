@@ -56,10 +56,8 @@ retained rows, so absence of pruning is not established by its timeout alone.
 
 ## Expected and investigation
 
-[RunQuota Observation Store](../../reprobuild-specs/RunQuota-Observation-Store.md)
-requires background retention without blocking admission. The
-[release validation spec](../../metacraft-specs/infrastructure/gosti-io-mon-runquota-releases.md)
-requires real daemon tests in both ordinary paths. Preserve those assertions
+The observation store requires background retention without blocking
+admission. Release validation requires real daemon tests in both ordinary paths. Preserve those assertions
 and deadlines while comparing the same binaries without monitoring. Capture
 retention state and child startup evidence before choosing a runtime or fixture
 repair. Current evidence does not separate monitor overhead, competing fixture
@@ -615,9 +613,8 @@ Evidence: `/tmp/runquota-9f-x64-repro.log` and the failure report under
 The fixture currently begins its three-second lease-operation/exit wait as
 soon as `startProcess` returns, before establishing that the helper has
 entered its own code. Earlier controls above directly observe expiration
-before helper entry even without monitoring. The protocol spec's
-[Supervisor-Lost Orphan Policy](../../reprobuild-specs/RunQuota-Protocol-And-Client-Libraries.md#supervisor-lost-orphan-policy)
-requires recovery from an actual granted/starting/running lease; it does not
+before helper entry even without monitoring. RunQuota's supervisor-lost
+orphan policy requires recovery from an actual granted/starting/running lease; it does not
 define a three-second OS-loader deadline.
 
 Repair the fixture boundary explicitly. A real child reports application
@@ -1021,9 +1018,8 @@ boundary, not the product's publication behavior; the separate automatic
 publication case stays unchanged. Validate with original/fixed real delayed
 SQLite inserts, normal full cache-control coverage and Windows source checks.
 
-Expectation: `reprobuild-specs@e9ba917`,
-`RunQuota-Observation-Store.milestones.org` M13b requires the emptied-table
-negative control to preserve every store and client answer. Its setup needs a
+Expectation: the cache's emptied-table negative control must preserve every
+store and client answer. Its setup needs a
 real known resident value; a slot hit with unknown knowledge is insufficient,
 as this fixture's existing comment also records. No scheduling or timeout
 change is selected from the still-pending SQLite progress comparison.
@@ -1061,9 +1057,7 @@ limit above that fixture repair: two simultaneous Reprobuild test programs on
 the Windows ARM emulator, with the existing default on other hosts. The build
 step, every test's internal concurrency, all assertions and all watchdogs stay
 unchanged. This is a resource-allocation experiment, not an attributed fix;
-older pre-batching serial results also failed. The plan is published in
-`metacraft-specs@81f067a`, `infrastructure/gosti-io-mon-runquota-releases.md`.
-Workflow checks and lint pass. Source lock blob
+older pre-batching serial results also failed. Workflow checks and lint pass. Source lock blob
 `049a0992f8de4e92683d07b95b037a437bd143a8` matches the remote record.
 Complete CI `36823480335` and Reprobuild CI `36823482913` are active.
 Verify the observed test-program concurrency as well as the final outcomes.
@@ -1090,12 +1084,12 @@ without a connection diagnostic, that run cannot distinguish the fallback.
 
 Microsoft's [WaitNamedPipeW contract](https://learn.microsoft.com/en-us/windows/win32/api/namedpipeapi/nf-namedpipeapi-waitnamedpipew)
 states that a successful wait does not reserve the instance: another client can
-open it before the subsequent `CreateFile` call. The spec's relevant behavior
-is `RunQuota-Observation-Store.md`, "Standalone mode": missing-daemon execution
+open it before the subsequent `CreateFile` call. The relevant behavior is
+the observation store's standalone mode: missing-daemon execution
 may succeed while dropping a short-lived client's observations. It does not
 establish that the observed daemon was actually missing or unresponsive.
 
-The diagnostic plan at `metacraft-specs@cc947d4` preserves the complete fixture,
+The diagnostic plan preserves the complete fixture,
 adds captured client output and prints the real initial connection exception
 before taking the same fallback path. It compares an unchanged original with
 two instrumented samples per native/monitored mode on both Windows hosts. A

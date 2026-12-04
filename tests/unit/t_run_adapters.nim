@@ -199,8 +199,8 @@ suite "run argument rules":
     check options.listAdapters
 
   test "--io-class declares the class; absent, nothing is declared":
-    # Build-Engine-And-Scheduler.md, "The learned I/O class": `runquota run`
-    # gains `--io-class normal|io-heavy|exclusive-io` for an explicit choice.
+    # Beside the learned I/O class, `runquota run` gains
+    # `--io-class normal|io-heavy|exclusive-io` for an explicit choice.
     var options: RunOptions
     var error = ""
     check parseRunArgs(@["--", "x"], options, error)

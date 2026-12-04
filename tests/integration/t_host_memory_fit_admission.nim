@@ -1,7 +1,5 @@
 ## The memory-heavy grant rule through a real `runquotad` and the real
-## `runquota` client (reprobuild-pm `spec/Build-Engine-And-Scheduler.md`
-## § "Memory pressure feedback" and `spec/RunQuota-Host-Configuration.md`
-## § Shape, the 2026-11-28 RQE-M25 amendments):
+## `runquota` client:
 ##
 ## * a memory-heavy request that does not fit the host's available memory
 ##   plus the floor waits, with the reason "waiting on host memory" and the

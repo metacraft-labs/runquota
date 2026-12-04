@@ -1,8 +1,6 @@
 ## The memory-heavy grant rule: a request whose memory is at least the
 ## memory-heavy threshold is granted only when it FITS in the memory the host
-## actually has free, and the host is NOT UNDER PRESSURE (reprobuild-pm
-## `spec/Build-Engine-And-Scheduler.md` § "Memory pressure feedback", the
-## 2026-11-28 amendment, RQE-M25).
+## actually has free, and the host is NOT UNDER PRESSURE.
 ##
 ## RunQuota's memory budget counts leases only. Memory used outside them --
 ## long-lived services, agent sessions, unleased compiles -- is invisible to

@@ -103,8 +103,7 @@ proc scratchDir(name: string): string =
 # skipped on Windows. The fixed-endpoint cases have a Windows arm, and so do
 # the per-user SEGMENT cases that put a mode on a file: a Windows segment's
 # mode is the projection of its DACL onto owner / group / everybody else
-# (`runquota_ipc/segment_mode`, and `RunQuota-Shared-Memory-Structures.md`
-# §"Segment files and their mode on Windows"), so the same modes are set and
+# (`runquota_ipc/segment_mode`), so the same modes are set and
 # the same refusals are required of the same `segmentTrust`.
 
 template segmentFileCase(body: untyped) =

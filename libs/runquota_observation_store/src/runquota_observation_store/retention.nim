@@ -2,8 +2,7 @@
 ## and the check that says pruning never cost the store its hardware
 ## context.
 ##
-## Normative specification:
-## ``reprobuild-specs/RunQuota-Observation-Store.md`` §"Retention":
+## Retention is:
 ##
 ## * bounded by BOTH age and row count, with configurable limits;
 ## * pruning cascades to extension rows;

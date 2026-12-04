@@ -3,8 +3,7 @@
 ## One daemon serves the whole host, so restarting it to change a budget
 ## drops every workspace's session at once; that is why the budget can be
 ## reloaded. The decision this file pins is what a new budget does to the
-## leases that already exist (reprobuild-specs/RunQuota-Host-Configuration.md,
-## "Changing it under a running daemon"):
+## leases that already exist:
 ##
 ## * a GROW promotes queued leases that now fit, in the reload itself;
 ## * a SHRINK never revokes a granted lease. The granted total may exceed the

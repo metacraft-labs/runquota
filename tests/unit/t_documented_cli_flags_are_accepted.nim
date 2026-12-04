@@ -3,9 +3,7 @@
 ## usage line must state the unit of `--cpu`.
 ##
 ## Property protected: the documented flag vocabulary and the CLI agree.
-## Recorded as reprobuild-pm issue
-## `2026-11-12-acquire-resource-flags-are-never-defined-and-each-document-
-## spells-them-differently`: the README showed `runquota run --cores 4
+## They once did not: the README showed `runquota run --cores 4
 ## --mem 8G` and `runquotad --config`, which fail outright, and the usage
 ## text gave `acquire --cpu N`, which hid that `N` is milli-CPU (`--cpu 2`
 ## reserves 0.002 of a CPU).

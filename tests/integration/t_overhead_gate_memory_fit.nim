@@ -1,8 +1,7 @@
 ## The overhead gate's `--switch=memory-fit`: its arms differ by exactly the
 ## memory-heavy grant rule, and it refuses to run when its ON arm's daemon
-## takes no host memory sample (reprobuild-pm
-## `spec/Build-Engine-And-Scheduler.md` § "Memory pressure feedback": "The
-## overhead gate measures it before the default changes").
+## takes no host memory sample (the overhead gate measures the rule before
+## its default changes).
 ##
 ## WHAT IS GUARDED, each with the change that makes it fail:
 ##

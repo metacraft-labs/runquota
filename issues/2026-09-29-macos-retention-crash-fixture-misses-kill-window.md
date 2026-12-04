@@ -16,8 +16,7 @@ crash and is correctly rejected by the fixture.
 
 ## Expected and repair
 
-[RunQuota Observation Store / Retention](../../reprobuild-specs/RunQuota-Observation-Store.md)
-requires crash-safe pruning. Keep the real process-group kill, measured WAL
+The observation store's retention requires crash-safe pruning. Keep the real process-group kill, measured WAL
 threshold, completion-marker rejection, no-survivors assertion and whole-state
 checks. Do not count an uninterrupted successful prune as a crash control.
 

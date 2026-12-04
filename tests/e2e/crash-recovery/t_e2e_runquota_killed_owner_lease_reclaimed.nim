@@ -193,8 +193,8 @@ proc startPrivateDaemon(fixturePolicy: var PrivateBrokerCallerPolicyBinding; tag
   result.process = startProcess(daemonPath(), args = args,
     options = {poStdErrToStdOut})
   # Not yet owned by any `defer` of the caller: a failed startup stops the
-  # daemon here, a Defect from `doAssert` included (reprobuild-pm
-  # `issues/2026-11-20-posix-daemon-fixtures-leak-a-running-daemon-when-the-bind-wait-times-out.md`).
+  # daemon here, a Defect from `doAssert` included, so a bind wait that times
+  # out does not leave a running daemon behind.
   var started = false
   try:
     for _ in 0 ..< 400:

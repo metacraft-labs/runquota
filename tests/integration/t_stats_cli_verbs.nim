@@ -388,7 +388,7 @@ suite "stats_cli_verbs":
   # -------------------------------------------------------------------------
 
   test "a refused --limit names the bound and never calls the verb unrecognised":
-    # REGRESSION (reprobuild-pm issue 2026-11-12, `stats export --limit 700`).
+    # REGRESSION (`stats export --limit 700`).
     # Every refusal used to print "unrecognised 'stats' invocation" -- for a
     # verb that exists, with a flag that exists, refused only because its
     # VALUE crossed the export ceiling. The reader learnt nothing about the

@@ -1,6 +1,5 @@
-## OPERATOR DECISION, 2026-12-01 (recorded in full in `reprobuild-pm`
-## `issues/2026-11-12-the-windows-host-wide-pipe-is-neither-shared-nor-protected-against-squatting.md`):
-## "a runquota group, matching Linux and macOS... owner = the daemon
+## OPERATOR DECISION, 2026-12-01, so that the Windows host-wide pipe is both
+## shared and protected against squatting: "a runquota group, matching Linux and macOS... owner = the daemon
 ## account (LocalSystem or the configured service account); DACL = the
 ## daemon account and SYSTEM full control, the runquota group read/write,
 ## nobody else; the same for class pipes."

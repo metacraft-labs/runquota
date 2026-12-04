@@ -1,6 +1,6 @@
 ## A benchmark lease cannot halt a host-wide daemon's admission for longer
-## than the host file allows (reprobuild-pm issue
-## 2026-11-12-any-user-can-halt-admission-for-the-whole-host-with-an-unbounded-benchmark-lease).
+## than the host file allows: an unbounded benchmark lease would let any user
+## halt admission for the whole host.
 ##
 ## WHAT IS GUARDED, each with the mutation that breaks it:
 ##

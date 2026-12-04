@@ -1,5 +1,5 @@
 # Cross-repo siblings cloned by setup-dev-env at workspace-lock-pinned
-# revisions (see codetracer-specs/Testing/Cross-Repo-CI-Integration.md).
+# revisions, so CI builds against the same sibling commits the lock names.
 
 # The package catalog `repro.nim`'s `uses: "sqlite3"` resolves from. sqlite3
 # is no longer bundled with reprobuild's stdlib; reprobuild looks it up in a

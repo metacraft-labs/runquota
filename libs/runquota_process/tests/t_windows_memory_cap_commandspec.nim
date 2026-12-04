@@ -96,7 +96,7 @@ when defined(windows):
   suite "windows memory cap via CommandSpec":
     test "kill_mode_terminates_or_refuses_the_commit_but_never_both_" &
         "silently_passes_the_cap":
-      # The design's own words (RunQuota-Memory-Caps.md, Windows): the hard
+      # The Windows memory-cap design's own words: the hard
       # limit's synchronous commit refusal and the watcher's
       # notification-triggered TerminateJobObject "are not ordered against
       # each other". A well-behaved worker that checks its own allocation

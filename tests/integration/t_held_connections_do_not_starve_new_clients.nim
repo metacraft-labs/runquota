@@ -6,14 +6,13 @@
 ## `max(4, min(32, countProcessors()))` workers, and its accept loop queued
 ## every connection it admitted whether or not a worker was free. Every
 ## `repro` invocation holds a connection to the per-user daemon for its whole
-## run (reprobuild-pm `spec/RunQuota-Host-Configuration.md`, "A daemon from
-## another build makes way", "An adopted daemon is held"), so a host with as
+## run (an adopted daemon is held, so that a daemon from another build can
+## tell when it may make way), so a host with as
 ## many concurrent invocations as the pool had workers left the next client's
 ## `Hello` queued and unread: it blocked in `unix_stream_read` at 0 s CPU
 ## until whatever bounded it from outside, a 90-minute timeout in the field.
 ## The queued connection was also counted as open, so a retiring daemon could
-## never reach zero connections and go (reprobuild-pm
-## `issues/2026-12-03-runquotad-held-connections-exhaust-its-worker-pool-and-hang-every-new-client.md`).
+## never reach zero connections and go.
 ##
 ## THE CLAUSE. Every connection the daemon admits is served. `HeldConnections`
 ## connections -- twice the largest fixed pool there was -- each complete a

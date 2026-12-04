@@ -1,7 +1,6 @@
 ## Tests find the trivial command they run; they do not assume `/bin/true`.
 ##
-## WHAT IS GUARDED (reprobuild-pm
-## `issues/2026-11-18-runquota-tests-exec-bin-true-which-nixos-does-not-have.md`).
+## WHAT IS GUARDED.
 ##
 ## 1. THE RESOLUTION. `resolveTrueCommand` (`tests/support/host_true_command`)
 ##    finds `true` on the given `PATH` when neither conventional path

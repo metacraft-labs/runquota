@@ -59,9 +59,8 @@ when defined(windows):
     SECURITY_IDENTIFICATION_W = 0x00010000'i32
     LocalSystemSid = "S-1-5-18"
       ## The well-known SID of the `LocalSystem` account: what the shipped
-      ## MSI service's pipe is owned by when it sets an explicit owner
-      ## (`Store-Daemon-And-Multi-User-Coordination.md` § "A client
-      ## authenticates the daemon": "the service account... S-1-5-18").
+      ## MSI service's pipe is owned by when it sets an explicit owner: a
+      ## client authenticates the daemon as that service account.
 
   type
     WinHandle = winlean.Handle
@@ -220,10 +219,6 @@ proc endpointForPath*(path: string): Endpoint =
 # ---------------------------------------------------------------------------
 # The rendezvous path, and the trust that has to be verified rather than
 # assumed.
-#
-# Normative specification:
-# ``reprobuild-specs/RunQuota-Shared-Memory-Transport.md`` §"Trust and the
-# privilege boundary", §"Mechanism".
 #
 # ``runquotad`` is ONE DAEMON PER HOST, not one per user: bounding load on a
 # machine requires a single authority over that machine's resources, and
@@ -637,8 +632,6 @@ proc defaultStatsTablePath*(endpoint: Endpoint): string =
   ## everything the table can. Inventing a directory for it would put a
   ## daemon-owned segment on a path nobody provisioned and nobody verifies,
   ## which is the squatting hazard the rendezvous rules exist to exclude.
-  ## `RunQuota-Shared-Memory-Structures.md` §"Where the table lives on
-  ## Windows" records the decision and what would change it.
   case endpoint.kind
   of endpointUnixSocket:
     when defined(posix): besideSocket(endpoint.path, statsTableSegmentName)
@@ -1365,10 +1358,6 @@ proc defaultEndpoint*(): Endpoint =
 # ---------------------------------------------------------------------------
 # The per-user endpoint, and the two lock files beside it.
 #
-# Normative specification: reprobuild-pm
-# ``spec/RunQuota-Host-Configuration.md`` §"The shared per-user daemon
-# (POSIX)".
-#
 # WHY A PER-USER ENDPOINT EXISTS AT ALL, given everything the section above
 # says against one. The section above is about the HOST endpoint, and it still
 # holds: a provisioned host has one daemon, at a fixed path, for everybody.
@@ -1847,9 +1836,8 @@ when defined(windows):
     ## explicit owner that a plain mode-projecting `SegmentSecurity` does
     ## not.
     ##
-    ## OPERATOR DECISION, 2026-12-01 (recorded in `reprobuild-pm`
-    ## `issues/2026-11-12-the-windows-host-wide-pipe-is-neither-shared-nor-protected-against-squatting.md`):
-    ## "a runquota group, matching Linux and macOS... owner = the daemon
+    ## OPERATOR DECISION, so that the host-wide pipe is both shared and
+    ## protected against squatting: "a runquota group, matching Linux and macOS... owner = the daemon
     ## account (LocalSystem or the configured service account); DACL =
     ## the daemon account and SYSTEM full control, the runquota group
     ## read/write, nobody else; the same for class pipes." The group name
@@ -2021,8 +2009,7 @@ proc connectEndpoint*(endpoint: Endpoint;
       # pipe server gets SECURITY_IMPERSONATION by default and can act as
       # this client; with it, a server this client goes on to refuse (the
       # owner check below) can only ever learn who connected, never
-      # impersonate it (ct-review, ahead of ``reprobuild-pm``
-      # `issues/2026-11-12-the-windows-host-wide-pipe-is-neither-shared-nor-protected-against-squatting.md`).
+      # impersonate it.
       let wide = newWideCString(endpoint.path)
       var handle: WinHandle = INVALID_HANDLE_VALUE
       let deadline = getMonoTime() +
@@ -2072,9 +2059,8 @@ when defined(posix):
       ## How many refused connects make a socket STALE. One on Linux, where
       ## a non-blocking `connect(2)` to a live listener whose backlog is full
       ## answers `EAGAIN`, so `ECONNREFUSED` means nobody is listening. More
-      ## elsewhere: on macOS a full backlog answers `ECONNREFUSED` too
-      ## (reprobuild-pm `spec/RunQuota-Host-Configuration.md`, the lifetime
-      ## lock), so a single refusal could be a busy live daemon. Repeated
+      ## elsewhere: on macOS a full backlog answers `ECONNREFUSED` too, so a
+      ## single refusal could be a busy live daemon. Repeated
       ## refusals across `staleProbeIntervalMillis` narrow that to a daemon
       ## whose backlog stayed full the whole time; they cannot close it.
     staleProbeIntervalMillis = 100
@@ -2117,8 +2103,7 @@ when defined(posix):
     ## overruns its stop timeout -- never unlinks its socket, and until this
     ## existed every restart then died in `bind(2)` with `EADDRINUSE`: the
     ## old code cleared the path with `fileExists`, which is false for a
-    ## socket, so the one leftover that really occurs was never removed
-    ## (reprobuild-pm `issues/2026-11-24-runquotad-cannot-restart-over-its-own-stale-socket.md`).
+    ## socket, so the one leftover that really occurs was never removed.
     ##
     ## WHY A CONNECT AND NOT A LOCK. The private scope takes a lifetime lock
     ## (`runquota_daemon.takeLifetimeLock`); the host endpoint deliberately
@@ -2130,9 +2115,9 @@ when defined(posix):
     ## ANYTHING ELSE AT THE PATH IS REFUSED AND NEVER REMOVED -- a regular
     ## file, a symbolic link, a directory, a socket another uid owns, or one
     ## the probe could not reach for any other reason (its errno is named).
-    ## The same rule the per-user launcher follows for its stale socket
-    ## (reprobuild-pm `spec/RunQuota-Host-Configuration.md`, "Adopt or
-    ## start"): what the daemon did not create is evidence, not debris.
+    ## The same rule the per-user launcher follows for its stale socket when
+    ## it decides whether to adopt a daemon or start one: what the daemon did
+    ## not create is evidence, not debris.
     ##
     ## THE CALLER HOLDS THE START LOCK (`bindEndpoint`), and the probe is
     ## only sound under it. A daemon that has bound but not yet listened
@@ -2220,9 +2205,7 @@ proc bindEndpoint*(endpoint: Endpoint;
       # what makes the probe sound: see `clearStaleSharedEndpoint`. Blocking,
       # because the holder is another daemon that releases it within one
       # bind. Never for the private scope: there the LAUNCHER holds this
-      # same lock while it starts the daemon (reprobuild-pm
-      # `spec/RunQuota-Host-Configuration.md`, "The shared per-user daemon
-      # (POSIX)"), so a private daemon that took it would wait for its own
+      # same lock while it starts the daemon, so a private daemon that took it would wait for its own
       # launcher forever; its lifetime lock and its refusal of any existing
       # endpoint already serialise it.
       var startLock = cint(-1)

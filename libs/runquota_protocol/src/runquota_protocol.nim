@@ -76,9 +76,8 @@ const RetirementMinor* = 2'u16
   ## IT, additively and for the same reason minor 1 announced `DeclarePools`:
   ## an older daemon closes the connection on a message kind it does not know,
   ## so a client reads the minor from `HelloOk` before it asks. A daemon below
-  ## this minor cannot be asked to make way at all; see
-  ## reprobuild-specs/RunQuota-Host-Configuration.md, "A daemon from another
-  ## build makes way".
+  ## this minor cannot be asked to make way for a daemon from another build
+  ## at all.
 const SessionGroupsMinor* = 3'u16
   ## The first daemon minor that understands session groups: the optional
   ## trailing group block of `RegisterSession` and the `UpdateSessionGroup`
@@ -139,8 +138,7 @@ const UnsupportedMessageMinor* = 10'u16
   ## frame's `request_id`, and keeps the connection and every session on it.
   ## Every daemon below this minor fails to decode the frame header and
   ## closes the connection instead -- the defect the comments on the minors
-  ## above route around (reprobuild-specs/RunQuota-Protocol-And-Client-
-  ## Libraries.md, "Encoding"). MINOR 10 ANNOUNCES THE REPAIR: no message
+  ## above route around. MINOR 10 ANNOUNCES THE REPAIR: no message
   ## changed, and the only addition to the wire is the diagnostic code
   ## `diagUnsupportedMessage` (u32 8), which only a client that sent an
   ## unknown kind is ever sent.
@@ -206,9 +204,8 @@ const MemoryCapMinor* = 14'u16
 const IoMinor* = 15'u16
   ## The first daemon minor that reads the tree's I/O SERIES and BLOCK-I/O
   ## WAIT in a finish (presence bit 7 of its totals block, after the
-  ## memory-cap block) and folds them into the learned I/O class
-  ## (reprobuild-pm Build-Engine-And-Scheduler.md, § Resource Vectors, "I/O
-  ## pressure as an admission input"). Client to daemon, gated as every
+  ## memory-cap block) and folds them into the learned I/O class, so I/O
+  ## pressure becomes an admission input. Client to daemon, gated as every
   ## earlier minor: an older daemon refuses an unknown presence bit, so a
   ## client sends the section only to a daemon at this minor or above, and
   ## drops it otherwise. The I/O TOTALS are not behind it: they travel in
@@ -217,8 +214,7 @@ const DeclinedRetirementMinor* = 16'u16
   ## The first daemon minor that DECLINES A HANDOVER TO A BUSY DAEMON: a
   ## `RetireDaemon` naming an image digest other than its own, while another
   ## client connection is open, is answered `retirementDeclined` and the
-  ## daemon is not marked retiring (reprobuild-pm
-  ## `spec/RunQuota-Protocol-And-Client-Libraries.md`, "Daemon Retirement").
+  ## daemon is not marked retiring.
   ## Both directions are gated. The daemon sends `retirementDeclined` only on
   ## a connection whose client announced this minor (`ClientMinorToken`),
   ## because an older client refuses a decision value it does not know; it

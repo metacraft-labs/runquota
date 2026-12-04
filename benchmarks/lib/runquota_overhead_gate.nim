@@ -77,11 +77,10 @@
 ## can hold the verdict (then every launch asks).
 ##
 ## THE MEMORY-FIT SWITCH (`--switch=memory-fit`, `run-64`, Linux and macOS).
-## The memory-heavy grant rule (reprobuild-pm
-## `spec/Build-Engine-And-Scheduler.md` § "Memory pressure feedback", the
-## 2026-11-28 amendment) reads the host's memory once per admission pass that
-## judges a memory-heavy request, and the spec has the gate measure what that
-## costs. Both arms' daemons count EVERY request as memory-heavy
+## The memory-heavy grant rule (the scheduler's memory pressure feedback)
+## reads the host's memory once per admission pass that judges a memory-heavy
+## request, and, like every enforcement mechanism, its cost is measured by
+## this gate. Both arms' daemons count EVERY request as memory-heavy
 ## (`--memory-pressure-heavy-bytes 1`), so every `run-64` admission takes the
 ## heavy branch; the OFF arm's source is `unavailable` (the branch without
 ## the rule), the ON arm's is `host` (the rule, with its sample). The ON
@@ -724,7 +723,7 @@ proc notImplemented(): seq[string] =
       result.add($m)
 
 proc capabilityRecords(): seq[JsonNode] =
-  ## RQE-AREQ4: a measurement this OS cannot take is reported as such, in the
+  ## A measurement this OS cannot take is reported as such, in the
   ## report and on stderr, so a verdict for "all" is never read as covering
   ## it. The CPU profile sampler reads the launcher's descendants from
   ## `/proc` on Linux and through libproc on macOS; on any other OS its
@@ -903,10 +902,8 @@ proc startDaemon*(cfg: GateConfig; root: string; arm: Arm; switches: string;
   ## starting, a refused inspection, or a Defect -- is stopped here, and the
   ## arm directory, which this proc created and only the daemon has used, is
   ## removed. Before this, the wait raised with the daemon still running and
-  ## nobody holding its pid (reprobuild-pm
-  ## `issues/2026-11-21-runquota-benchmark-harnesses-leak-a-running-daemon-when-start-up-fails.md`;
-  ## the rule is `spec/Benchmark-Designs/Shared-Benchmark-Design-Guidelines.md`,
-  ## "Processes A Harness Starts"). A `finally` guarded by a flag rather than
+  ## nobody holding its pid; a harness stops every process it starts, on
+  ## every exit path. A `finally` guarded by a flag rather than
   ## `except CatchableError`, so a Defect is covered too, and nothing in the
   ## cleanup raises over the exception being propagated.
   let dir = root / $arm
@@ -1231,9 +1228,7 @@ proc reprobuildCase(cfg: GateConfig; scratch: string): GateCase =
   # THE CASE OWNS ITS DAEMONS UNTIL IT RETURNS. `main` stops a case only
   # once `makeCase` has handed it back, so a failure after the first arm's
   # daemon is up -- the second arm's start-up, a refused measurement check, a
-  # fixture copy -- stops every daemon already started before it propagates
-  # (reprobuild-pm
-  # `issues/2026-11-21-runquota-benchmark-harnesses-leak-a-running-daemon-when-start-up-fails.md`).
+  # fixture copy -- stops every daemon already started before it propagates.
   # An arm that never started holds pid 0, which `stopDaemon` skips.
   # A `defer` (a `finally` over the rest of the proc), so a Defect is
   # covered too.
@@ -1746,8 +1741,7 @@ proc run64Case*(cfg: GateConfig; scratch: string): GateCase =
   # already started, and the gate's cgroup root, which the migration probe
   # populates. `main` calls `stop` only on a case `makeCase` handed back, so
   # a failure on the way -- the probe, the second arm's start-up, a work
-  # directory -- undoes both here before it propagates (reprobuild-pm
-  # `issues/2026-11-21-runquota-benchmark-harnesses-leak-a-running-daemon-when-start-up-fails.md`).
+  # directory -- undoes both here before it propagates.
   # A `defer` (a `finally` over the rest of the proc), so a Defect is
   # covered too; the cleanup raises nothing over the propagating exception.
   var handedBack = false
@@ -2214,8 +2208,8 @@ proc serveRun64Child*(args: openArray[string]): bool =
   ## directly). The shell loop this mirrors on Linux has no such
   ## shortcut (every iteration is a real, interpreted arithmetic
   ## evaluation), so the dead Windows loop understated every action's own
-  ## work relative to its POSIX counterpart -- not what the overhead
-  ## verdicts in RunQuota-Memory-Caps.md's "Verdicts" subsection assumed.
+  ## work relative to its POSIX counterpart -- not what the recorded
+  ## memory-cap overhead verdicts assumed.
   ## `burn`'s own fold-resistance needs its result to be OBSERVED
   ## (`serveSyntheticChild` echoes it); a first attempt here that
   ## `discard`ed it instead was folded away exactly the same way, for the

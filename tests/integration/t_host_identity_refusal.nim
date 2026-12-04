@@ -1,11 +1,10 @@
-## M13c-fix: a `host_id` that cannot be persisted is a REFUSAL, and the
+## A `host_id` that cannot be persisted is a REFUSAL, and the
 ## host-wide state directory it lives in is created by INSTALLATION.
 ##
-## Normative: `reprobuild-specs/RunQuota-Observation-Store.md` §"The
-## Execution Spine" — "**A `host_id` that cannot be persisted MUST be a
-## refusal, never an ephemeral one.**" and "Because the file is host-wide
-## and daemon-owned, its directory MUST be provisioned by the install step
-## rather than created on demand by whichever process starts first."
+## The rule: a `host_id` that cannot be persisted MUST be a refusal, never an
+## ephemeral one; and because the file is host-wide and daemon-owned, its
+## directory MUST be provisioned by the install step rather than created on
+## demand by whichever process starts first.
 ##
 ## THE DECIDING CONTROL IN THIS FILE IS REPETITION, and it is the only
 ## check that can tell a real identity from a fresh one that looks fine.

@@ -1,6 +1,4 @@
-## The learned I/O class (reprobuild-pm Build-Engine-And-Scheduler.md,
-## § Resource Vectors, "The learned I/O class", with the 2026-12-01
-## amendments), against a real private `runquotad`.
+## The learned I/O class, against a real private `runquotad`.
 ##
 ## A command whose finishes show an I/O rate above `admission.io-heavy-rate`
 ## is learned io-heavy, and the daemon applies that class to its requests

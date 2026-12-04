@@ -1,14 +1,14 @@
 ## RunQuota's `Distribution` — the one definition every package format
 ## is produced from.
 ##
-## Reprobuild's `Distribution-And-Packaging.md` §6: "one source of truth
-## for package metadata, components, service wiring, and the runtime
-## contract; per-format producers only translate." This module is that
-## source of truth for RunQuota, and it lives in RUNQUOTA's repository
-## rather than in reprobuild's standard library, which is the shape §6
-## intends — "the layer is general and extensible (any project can
-## package with it)". Reprobuild packaging reprobuild is one consumer of
-## the producers, not a privileged path, and this file is the evidence:
+## Reprobuild's packaging layer keeps one source of truth for package
+## metadata, components, service wiring and the runtime contract, and its
+## per-format producers only translate it. This module is that source of
+## truth for RunQuota, and it lives in RUNQUOTA's repository rather than
+## in reprobuild's standard library, because the layer is general: any
+## project can package with it. Reprobuild packaging reprobuild is one
+## consumer of the producers, not a privileged path, and this file is the
+## evidence:
 ## it imports nothing from reprobuild except the packaging layer's
 ## public surface.
 ##

@@ -1,10 +1,9 @@
 ## A ``DeclareExtension`` that has to write the store waits alone.
 ##
-## REGRESSION TEST FOR reprobuild-pm
-## ``issues/2026-11-18-runquota-declare-extension-writes-the-store-under-the-daemon-lock.md``.
+## REGRESSION TEST: ``DeclareExtension`` used to write the store under the
+## daemon-wide lock.
 ##
-## THE PROPERTY. RunQuota-Observation-Store.md §"Retention": the retention
-## pass "MUST NOT run under the daemon-wide request lock, and neither may
+## THE PROPERTY. The observation store's retention pass "MUST NOT run under the daemon-wide request lock, and neither may
 ## anything that can wait on a pass". A declaration that CREATES an
 ## extension's table, or MIGRATES it to a newer version, runs a
 ## ``begin immediate`` script, and ``begin immediate`` waits on SQLite's busy

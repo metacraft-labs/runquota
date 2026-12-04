@@ -1,9 +1,8 @@
 ## Standalone (daemonless) capture: what a client does with its
 ## observations when there is no ``runquotad`` to send them to.
 ##
-## Normative specification:
-## ``reprobuild-specs/RunQuota-Observation-Store.md`` §"Standalone mode",
-## and invariant OS-4 ("degrade, never fail").
+## The governing invariant is "degrade, never fail": a missing daemon costs
+## observations, never the client's own work.
 ##
 ## THE OBVIOUS IMPLEMENTATION OF THIS FILE WOULD BE THE WRONG ONE, and it
 ## is worth saying why in the file that would have contained it. With no

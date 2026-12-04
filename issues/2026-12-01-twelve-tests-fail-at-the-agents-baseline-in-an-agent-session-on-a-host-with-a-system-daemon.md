@@ -32,9 +32,9 @@ user (uid 953):
 
 ## Already recorded
 
-The first two are reprobuild-pm
-`issues/2026-11-13-agent-command-trace-shim-defeats-runquota-child-isolation-tests.md`
-(in progress). The rest are recorded here; the three endpoint refusals share
+The first two are already recorded and being fixed outside this repository:
+an agent session's command-trace shim re-enters RunQuota's isolated
+children, which then see the shim's environment and descriptors. The rest are recorded here; the three endpoint refusals share
 one cause (the fixtures make a private endpoint while the client still applies
 the host's configured daemon owner), and the others were not root-caused in
 this session.

@@ -488,13 +488,11 @@ suite "observation_store_host_profile":
           check candidate notin id
 
   test "an identity that cannot be persisted is reported, not invented":
-    ## THE TWO `hostId.len == 0` ASSERTIONS BELOW WERE INVERTED IN M13c-fix.
+    ## THE TWO `hostId.len == 0` ASSERTIONS BELOW WERE ONCE INVERTED.
     ## They previously read `check isOpaqueId(<x>.hostId, "host-")` -- that
     ## is, they asserted the defect: an id minted for this process and
     ## nothing else. The test's own name says what it should have asserted.
-    ## The rule is now normative in
-    ## `reprobuild-specs/RunQuota-Observation-Store.md` §"The Execution
-    ## Spine": an identity that cannot be persisted is a REFUSAL.
+    ## The rule: an identity that cannot be persisted is a REFUSAL.
     let dir = scratchDir("nopersist")
     defer:
       closePooledConnections()

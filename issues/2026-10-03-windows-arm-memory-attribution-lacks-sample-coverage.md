@@ -20,8 +20,7 @@ this test program pass. No root cause is established from this log alone.
 
 ## Expected and investigation
 
-[Observation Store / ambient_samples](../../reprobuild-specs/spec/RunQuota-Observation-Store.md#ambient_samples)
-requires sampled host usage and its attribution. This real-load fixture must
+The observation store's `ambient_samples` table requires sampled host usage and its attribution. This real-load fixture must
 first collect enough observations of both allocation states for its estimator.
 The existing count and majority requirements remain enforced.
 

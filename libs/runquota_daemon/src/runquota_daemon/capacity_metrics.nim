@@ -127,10 +127,9 @@ type
     pressure*: PressureFigures
 
   HostMemoryFigures* = object
-    ## The memory-heavy grant rule's last host sample, for the textfile
-    ## (reprobuild-pm `spec/Build-Engine-And-Scheduler.md` § "Memory
-    ## pressure feedback": the warning and critical levels "differ only in
-    ## what status and metrics report"). Absent (`sampled` false) until a
+    ## The memory-heavy grant rule's last host sample, for the textfile (the
+    ## warning and critical levels both hold memory-heavy grants and differ
+    ## only in what status and metrics report). Absent (`sampled` false) until a
     ## memory-heavy decision has taken a sample, or where the rule does not
     ## apply.
     sampled*: bool

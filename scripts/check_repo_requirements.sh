@@ -50,8 +50,8 @@ for path in .github .github/workflows nix docs libs apps tests benchmarks script
   require_dir "${path}"
 done
 
-# metacraft-dev-guidelines policies/repo-requirements.md §7: Claude Code reads
-# AGENTS.md itself, and a CLAUDE.md shadows it — on Windows with
+# Agent instructions live in AGENTS.md. Claude Code reads AGENTS.md itself,
+# and a CLAUDE.md shadows it — on Windows with
 # core.symlinks=false the old CLAUDE.md -> AGENTS.md symlink is checked out as
 # a file holding the single word "AGENTS.md", which is all a session then sees.
 forbid_path CLAUDE.md "Claude Code reads AGENTS.md directly and a CLAUDE.md shadows it"
