@@ -693,8 +693,14 @@ proc failureHint*(failure: ConnectFailure): string =
   of cfkAbsent:
     "No daemon is provisioned at that path."
   of cfkClassRefused:
-    "The host file decides who may claim the class; ask its operator, or " &
-      "unset RUNQUOTA_CLASS to run the work without the class."
+    # One hint for every class refusal, so it names both remedies: the
+    # refusal may be the host file's (who may claim the class) or no
+    # daemon at all (a class socket nobody listens on, or neither a class
+    # socket nor a daemon at the shared endpoint).
+    "If no daemon is running, start it (`runquota daemon start` or the " &
+      "host service); otherwise the host file decides who may claim the " &
+      "class, so ask its operator. Or unset RUNQUOTA_CLASS to run the work " &
+      "without the class."
   of cfkUntrusted, cfkDenied, cfkOther, cfkNone:
     ""
 
