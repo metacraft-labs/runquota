@@ -54,6 +54,7 @@ else:
 
   import daemon_binary
   import private_daemon_fixture
+  import user_namespaces
 
   const Harness = """
 set -u
@@ -143,16 +144,9 @@ exit 0
   suite "stats_table_on_a_full_filesystem":
     prerequisite unshareExe.len > 0, "no unshare on PATH"
     block probe:
-      let p = startProcess(unshareExe,
-        args = ["--user", "--map-root-user", "--mount", "--pid", "--fork",
-          "--kill-child", "--mount-proc", "true"],
-        options = {poStdErrToStdOut})
-      let output = p.outputStream.readAll()
-      let code = p.waitForExit()
-      p.close()
-      prerequisite code == 0,
-        "unprivileged user, mount and pid namespaces are not available: " &
-          output
+      let refused = userNamespaceUnavailable(["--mount", "--pid", "--fork",
+        "--kill-child", "--mount-proc"])
+      prerequisite refused.len == 0, refused
 
     # The control runs first: what an orderly stop of a healthy daemon looks
     # like here is what the full case is compared against.

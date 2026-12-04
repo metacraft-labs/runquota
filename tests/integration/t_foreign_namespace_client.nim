@@ -65,6 +65,7 @@ else:
   import daemon_binary
   import private_daemon_fixture
   import host_true_command
+  import user_namespaces
 
   const BudgetMilli = 2000
 
@@ -141,13 +142,9 @@ else:
         daemon.startupContext("the daemon did not bind " & socket)
       prerequisite unshareExe.len > 0, "no unshare on PATH"
       block probe:
-        let p = startProcess(unshareExe, args = nsArgs(@["true"]),
-                             options = {poStdErrToStdOut})
-        let output = p.outputStream.readAll()
-        let code = p.waitForExit()
-        p.close()
-        prerequisite code == 0,
-          "unprivileged user and pid namespaces are not available: " & output
+        let refused = userNamespaceUnavailable(["--mount", "--pid", "--fork",
+          "--kill-child", "--mount-proc"])
+        prerequisite refused.len == 0, refused
 
       test "a client in its own user and pid namespace is served as its host uid":
         let pidFile = root / "inner.pid"

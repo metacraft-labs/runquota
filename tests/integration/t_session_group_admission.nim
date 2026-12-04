@@ -107,6 +107,7 @@ when defined(posix):
   import runquota_protocol
   import daemon_binary
   import private_daemon_fixture
+  import user_namespaces
 
   const
     IntruderSocketEnv = "RUNQUOTA_TEST_INTRUDER_SOCKET"
@@ -345,6 +346,52 @@ when defined(posix):
   # -------------------------------------------------------------------------
   # The second uid
   # -------------------------------------------------------------------------
+
+  proc twoRangeMapArgs(uid, subUid, gid, subGid: int64): seq[string] =
+    ## The namespace of the second-uid case: this user's uid and gid mapped
+    ## to themselves, and namespace id 0 to a subordinate id.
+    @["--user",
+      "--map-users=" & $uid & ":" & $uid & ":1",
+      "--map-users=0:" & $subUid & ":1",
+      "--map-groups=" & $gid & ":" & $gid & ":1",
+      "--map-groups=0:" & $subGid & ":1"]
+
+  proc twoRangesUnmapped(unshareExe: string;
+                         uid, subUid, gid, subGid: int64): string =
+    ## "" when `unshareExe` maps BOTH ranges of `twoRangeMapArgs`, otherwise
+    ## the map it did write. util-linux before 2.40 keeps only the last
+    ## `--map-users` and the last `--map-groups`: this user's own uid is then
+    ## unmapped, the daemon reads it back as the overflow uid 65534 and the
+    ## namespace's root cannot reach this binary, which says nothing about
+    ## the daemon (GitHub's hosted ubuntu-24.04, util-linux 2.39.3). The dev
+    ## shell supplies an `unshare` that maps both.
+    var output = ""
+    var code = -1
+    try:
+      let p = startProcess(unshareExe, args = twoRangeMapArgs(uid, subUid,
+        gid, subGid) & @["--", "cat", "/proc/self/uid_map",
+        "/proc/self/gid_map"], options = {poStdErrToStdOut, poUsePath})
+      output = p.outputStream.readAll()
+      code = p.waitForExit()
+      p.close()
+    except OSError as e:
+      output = e.msg
+    var rows: seq[seq[string]] = @[]
+    for line in output.splitLines():
+      let fields = line.splitWhitespace()
+      if fields.len == 3: rows.add(fields)
+    let wanted = @[@[$uid, $uid, "1"], @["0", $subUid, "1"],
+      @[$gid, $gid, "1"], @["0", $subGid, "1"]]
+    var missing = false
+    for row in wanted:
+      if row notin rows: missing = true
+    if code == 0 and not missing:
+      return ""
+    unshareExe & " " & twoRangeMapArgs(uid, subUid, gid, subGid).join(" ") &
+      " exited " & $code & " and wrote " &
+      output.strip().splitLines().join(" | ") &
+      " (util-linux before 2.40 keeps only the last --map-users and " &
+      "--map-groups; run the suite in the dev shell, whose unshare maps both)"
 
   proc subordinateUidStart(): int64 =
     ## The first subordinate uid `/etc/subuid` grants this user, or -1.
@@ -681,14 +728,22 @@ when defined(posix):
           unshareExe & " nsenter=" & nsenterExe & " subuid=" & $subUid &
           " subgid=" & $subGid & ")"
         check false
+      elif (let refused = userNamespaceUnavailable(); refused.len > 0):
+        # Everything is installed, but the kernel will not give this user a
+        # usable namespace: on such a host the daemon reads the intruder as
+        # the overflow uid and `nsenter` cannot execute this binary, which
+        # says nothing about the daemon. Name the prerequisite instead.
+        echo "  PREREQUISITE MISSING (a second uid needs a user namespace): " &
+          refused
+        check false
+      elif (let unmapped = twoRangesUnmapped(unshareExe, uid, subUid, gid,
+                                             subGid); unmapped.len > 0):
+        echo "  PREREQUISITE MISSING (a second uid needs both id ranges " &
+          "mapped): " & unmapped
+        check false
       else:
-        var fixture = startFixture("sgauid", launcher = @[unshareExe,
-          "--user",
-          "--map-users=" & $uid & ":" & $uid & ":1",
-          "--map-users=0:" & $subUid & ":1",
-          "--map-groups=" & $gid & ":" & $gid & ":1",
-          "--map-groups=0:" & $subGid & ":1",
-          "--"])
+        var fixture = startFixture("sgauid", launcher = @[unshareExe] &
+          twoRangeMapArgs(uid, subUid, gid, subGid) & @["--"])
         defer: stopFixture(fixture)
         let deadline = unixMillisNow() + 600_000'u64
         let owner = fixture.party("owner", group("sga-owned",

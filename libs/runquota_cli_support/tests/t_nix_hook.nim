@@ -928,6 +928,50 @@ else:
         discard posix.close(cint(accepted))
         discard posix.close(cint(listener))
 
+      test "a worker that holds its connection on two descriptors":
+        # A Nix 2.36.0 worker is the daemon re-executed in `--stdio` mode
+        # with the accepted connection on both stdin and stdout
+        # (https://github.com/NixOS/nix/pull/16659). This process plays such
+        # a worker: one accepted connection, named by two descriptors (the
+        # second a `dup`). It is ONE connection, and its client is found;
+        # counted per descriptor it was "2 named client connections" and the
+        # lease went to an unknown requester's `interactive` group.
+        putEnv("RUNQUOTA_SESSION", "the-worker-own-group")
+        let dir = getTempDir() / "rqnixdup" & $getCurrentProcessId()
+        createDir(dir)
+        defer: removeDir(dir)
+        let path = dir / "d.sock"
+        var address: Sockaddr_un
+        address.sun_family = TSa_Family(AF_UNIX)
+        for i, c in path: address.sun_path[i] = c
+        let listener = socket(AF_UNIX, SOCK_STREAM, 0)
+        require bindSocket(listener, cast[ptr SockAddr](addr address),
+          SockLen(sizeof(address))) == 0
+        require listen(listener, 1) == 0
+        var env = newStringTable(modeCaseSensitive)
+        for key, value in envPairs(): env[key] = value
+        env[ClientRole] = path
+        env["RUNQUOTA_SESSION"] = "the-client-group"
+        var client = startProcess(getAppFilename(), env = env)
+        let accepted = accept(listener, nil, nil)
+        require cint(accepted) >= 0
+        let second = posix.dup(cint(accepted))
+        require second >= 0
+        # As in the case above: no deadline, so the verdict is who was
+        # found, never how fast.
+        let found = findRequester(getCurrentProcessId(), budgetMillis = -1)
+        echo "requester lookup: ", found.how
+        check "named client connections" notin found.how
+        check found.pid == client.processID
+        check found.group == "the-client-group"
+        check found.uid == int(getuid())
+        client.terminate()
+        discard client.waitForExit()
+        client.close()
+        discard posix.close(second)
+        discard posix.close(cint(accepted))
+        discard posix.close(cint(listener))
+
       test "the lookup's budget is honoured, by its own clock":
         # The same connection as above, and a clock that is already past the
         # deadline at the first process the walk examines: the lookup stops
