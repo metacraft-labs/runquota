@@ -65,16 +65,6 @@ const
   ProbeExtension = "regreads_probe"
   UndeclaredExtension = "regreads_absent"
   ProbeKey = "regreads-write-path"
-  probeDdl = """
-create table ext_regreads_probe (
-  host_id text not null,
-  execution_id text not null,
-  probe_label text,
-  primary key (host_id, execution_id),
-  foreign key (host_id, execution_id)
-    references executions(host_id, execution_id)
-);
-"""
   MiB = 1024'u64 * 1024'u64
   BurstRows = 40
     ## Enough that "one read per row" and "no reads at all" cannot be
@@ -89,6 +79,10 @@ create table ext_regreads_probe (
     ## above the fixed figure and ten times below the defect, so no amount
     ## of load on a healthy host can reach it and no spawning
     ## implementation can duck under it.
+
+
+proc probeSteps(): seq[LadderStep] =
+  @[@[createTable([ladderColumn("probe_label", lctText)])]]
 
 proc scratchRoot(name: string): string =
   # Short on purpose: `Sockaddr_un_path_length` is 92 on macOS.
@@ -201,7 +195,7 @@ suite "extension_rows_do_not_query_the_registry":
       # ---------------------------------------------------------------
       let beforeDeclare = rowCounters(client)
       check session.declareExtension(ProbeExtension, "regreads-test", 1,
-        [probeDdl]) == ""
+        probeSteps()) == ""
       let afterDeclare = rowCounters(client)
       check afterDeclare.registryReads > beforeDeclare.registryReads
 
@@ -285,7 +279,7 @@ suite "extension_rows_do_not_query_the_registry":
       var client = connectDefault()
       var session = client.registerSession("regreads-miss", "0.1.0")
       check session.declareExtension(ProbeExtension, "regreads-test", 1,
-        [probeDdl]) == ""
+        probeSteps()) == ""
 
       let leaseId = completeOneExecution(session)
       let before = rowCounters(client)
@@ -327,7 +321,7 @@ suite "extension_rows_do_not_query_the_registry":
       var client = connectDefault()
       var session = client.registerSession("regreads-ver", "0.1.0")
       check session.declareExtension(ProbeExtension, "regreads-test", 1,
-        [probeDdl]) == ""
+        probeSteps()) == ""
 
       let leaseId = completeOneExecution(session)
       let before = rowCounters(client)
@@ -379,7 +373,7 @@ suite "extension_rows_do_not_query_the_registry":
       var client = connectDefault()
       var session = client.registerSession("regreads-first", "0.1.0")
       check session.declareExtension(ProbeExtension, "regreads-test", 1,
-        [probeDdl]) == ""
+        probeSteps()) == ""
       session.closeSession()
       client.close()
     finally:
@@ -393,7 +387,7 @@ suite "extension_rows_do_not_query_the_registry":
       let beforeDeclare = rowCounters(client)
       # UP TO DATE: the store already carries version 1.
       check session.declareExtension(ProbeExtension, "regreads-test", 1,
-        [probeDdl]) == ""
+        probeSteps()) == ""
       let afterDeclare = rowCounters(client)
       check afterDeclare.registryReads == beforeDeclare.registryReads + 1
 

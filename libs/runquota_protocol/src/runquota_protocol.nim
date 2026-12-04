@@ -4,11 +4,13 @@ import runquota_protocol/types as protocolTypes
 import runquota_protocol/client_namespaces
 import runquota_protocol/virtual_machines
 import runquota_codec
+import runquota_ladder
 import runquota_core
 
 export protocolTypes
 export client_namespaces
 export virtual_machines
+export runquota_ladder
 
 const libraryName* = "runquota_protocol"
 const RqspMagic* = "RQSP"
@@ -20,7 +22,12 @@ const ClassSocketsServed* = defined(linux)
   ## each platform has to be shown to do before its daemon relies on it.
   ## Until then a daemon elsewhere announces `ClassesMinor` and keeps that
   ## minor's behaviour (the class block accepted on its one socket).
-const RqspProtocolMinor* = (when ClassSocketsServed: 16'u16 else: 16'u16)
+const RqspProtocolMinor* = (when ClassSocketsServed: 18'u16 else: 18'u16)
+  ## MINOR 18 (`ExtensionSchemaMinor`) ON BOTH ARMS: every platform's
+  ## daemon composes an extension's DDL from a declaration's data and runs
+  ## no SQL text a client sent. It lands after minor 17 (`DeclareIdentity`),
+  ## which is announced by the same number.
+  ##
   ## MINOR 16 (`DeclinedRetirementMinor`) ON BOTH ARMS: a busy daemon
   ## declines a handover on every platform.
   ##
@@ -221,6 +228,17 @@ const DeclinedRetirementMinor* = 16'u16
   ## answers that client `retirementRefused` instead, which such clients
   ## already join. A daemon below this minor answers `retiring` where this
   ## one declines.
+const ExtensionSchemaMinor* = 18'u16
+  ## The first minor whose `DeclareExtension` carries the extension's ladder
+  ## as DATA (operations a daemon composes into DDL itself) instead of SQL
+  ## text. Both directions are gated on the client's announced minor
+  ## (`ClientMinorToken`): a daemon at this minor reads the data form from a
+  ## client that announced this minor or above, and answers any other
+  ## client's declaration `refused-format` without running a statement of
+  ## it. A client sends the data form to a daemon at this minor or above,
+  ## and to an older daemon the DDL its own copy of the composer renders
+  ## from the same steps (`runquota_ladder.composeSteps`), so what an older
+  ## daemon runs is still RunQuota's composition.
 const ClientMinorToken* = "rqsp-minor="
   ## The `Hello.desiredCapabilities` token by which a client announces the
   ## protocol minor it decodes (`rqsp-minor=14`): what lets a daemon add
@@ -2007,19 +2025,122 @@ proc wireReal*(value: float64): ExtensionCellWire =
 proc wireRealValue*(cell: ExtensionCellWire): float64 =
   cast[float64](cell.realBits)
 
+proc writeCell(w: var BinaryWriter; cell: ExtensionCellWire) =
+  w.writeU8(uint8(ord(cell.kind)))
+  w.writeString(cell.text)
+  w.writeU64(cast[uint64](cell.number))
+  w.writeU64(cell.realBits)
+
+proc readCell(r: var BinaryReader; cell: var ExtensionCellWire): bool =
+  var kindRaw: uint8
+  var text: string
+  var number, realBits: uint64
+  if not r.readU8(kindRaw): return false
+  if kindRaw > uint8(ord(high(ExtensionCellKind))): return false
+  if not r.readString(text): return false
+  if not r.readU64(number): return false
+  if not r.readU64(realBits): return false
+  cell = ExtensionCellWire(kind: ExtensionCellKind(kindRaw), text: text,
+    number: cast[int64](number), realBits: realBits)
+  true
+
+proc toCell*(value: LadderValue): ExtensionCellWire =
+  ## A ladder value as the extension-row cell it travels as.
+  case value.kind
+  of lvNull: wireNull()
+  of lvText: wireText(value.text)
+  of lvInt: wireInt(value.number)
+  of lvReal: wireReal(value.real)
+
+proc toLadderValue*(cell: ExtensionCellWire): LadderValue =
+  case cell.kind
+  of extCellNull: ladderNull()
+  of extCellText: ladderText(cell.text)
+  of extCellInt: ladderInt(cell.number)
+  of extCellReal: ladderReal(wireRealValue(cell))
+
+proc writeLadderColumn(w: var BinaryWriter; column: LadderColumn) =
+  var flags = 0'u8
+  if column.required: flags = flags or 1'u8
+  if column.hasDefault: flags = flags or 2'u8
+  if column.releasable: flags = flags or 4'u8
+  w.writeString(column.name)
+  w.writeU8(uint8(ord(column.columnType)))
+  w.writeU8(flags)
+  if column.hasDefault:
+    w.writeCell(column.default.toCell)
+  w.writeU32(uint32(column.allowed.len))
+  for value in column.allowed:
+    w.writeCell(value.toCell)
+
+proc readLadderColumn(r: var BinaryReader; column: var LadderColumn): bool =
+  # BOUNDED BEFORE ALLOCATING, and every flag bit this minor does not know
+  # is refused: a bit a daemon ignored would be a rule it silently dropped.
+  var name: string
+  var typeRaw, flags: uint8
+  if not r.readString(name): return false
+  if name.len > 64: return false
+  if not r.readU8(typeRaw): return false
+  if typeRaw < 1 or typeRaw > 4: return false
+  if not r.readU8(flags): return false
+  if (flags and not 7'u8) != 0: return false
+  column = LadderColumn(name: name, columnType: LadderColumnType(typeRaw),
+    required: (flags and 1'u8) != 0, hasDefault: (flags and 2'u8) != 0,
+    releasable: (flags and 4'u8) != 0)
+  if column.hasDefault:
+    var cell: ExtensionCellWire
+    if not r.readCell(cell): return false
+    column.default = cell.toLadderValue
+  var allowedCount: uint32
+  if not r.readU32(allowedCount): return false
+  if allowedCount > 64'u32: return false
+  for _ in 0 ..< allowedCount:
+    var cell: ExtensionCellWire
+    if not r.readCell(cell): return false
+    column.allowed.add(cell.toLadderValue)
+  true
+
 proc encodeDeclareExtension*(msg: DeclareExtensionMessage): string =
+  ## The SQL-text form when ``msg.declarative`` is false (a client below
+  ## `ExtensionSchemaMinor`), else the data form: after the session,
+  ## the extension id, the owner and the version, a u32 count of steps;
+  ## per step a u32 count of operations; per operation a u8 kind (1 create
+  ## the table, 2 add a column, 3 create an index) and its payload.
   var w = writer()
   w.writeU64(msg.sessionId.value)
   w.writeString(msg.extensionId)
   w.writeString(msg.owner)
   w.writeU32(msg.schemaVersion)
-  w.writeU32(uint32(msg.migrations.len))
-  for step in msg.migrations:
-    w.writeString(step)
+  if not msg.declarative:
+    w.writeU32(uint32(msg.migrations.len))
+    for step in msg.migrations:
+      w.writeString(step)
+    return w.data
+  w.writeU32(uint32(msg.steps.len))
+  for step in msg.steps:
+    w.writeU32(uint32(step.len))
+    for op in step:
+      w.writeU8(uint8(ord(op.kind) + 1))
+      case op.kind
+      of lokCreateTable:
+        w.writeU32(uint32(op.columns.len))
+        for column in op.columns:
+          w.writeLadderColumn(column)
+      of lokAddColumn:
+        w.writeLadderColumn(op.column)
+      of lokCreateIndex:
+        w.writeString(op.indexName)
+        w.writeU8(if op.unique: 1'u8 else: 0'u8)
+        w.writeU32(uint32(op.indexColumns.len))
+        for name in op.indexColumns:
+          w.writeString(name)
   w.data
 
 proc decodeDeclareExtension*(payload: string;
-                             msg: var DeclareExtensionMessage): bool =
+                             msg: var DeclareExtensionMessage;
+                             declarative = false): bool =
+  ## ``declarative`` is whether the sender announced
+  ## `ExtensionSchemaMinor` or above, which is what decides the form.
   var r = reader(payload)
   var sessionRaw: uint64
   var extensionId, owner: string
@@ -2031,16 +2152,66 @@ proc decodeDeclareExtension*(payload: string;
   if not r.readU32(stepCount): return false
   if stepCount > uint32(MaxExtensionMigrations): return false
   var migrations: seq[string] = @[]
-  for _ in 0 ..< stepCount:
-    var step: string
-    if not r.readString(step): return false
-    migrations.add(step)
+  var steps: seq[LadderStep] = @[]
+  if not declarative:
+    for _ in 0 ..< stepCount:
+      var step: string
+      if not r.readString(step): return false
+      migrations.add(step)
+  else:
+    for _ in 0 ..< stepCount:
+      var opCount: uint32
+      if not r.readU32(opCount): return false
+      if opCount > 64'u32: return false
+      var step: LadderStep = @[]
+      for _ in 0 ..< opCount:
+        var kindRaw: uint8
+        if not r.readU8(kindRaw): return false
+        case kindRaw
+        of 1:
+          var columnCount: uint32
+          if not r.readU32(columnCount): return false
+          if columnCount > 256'u32: return false
+          var columns: seq[LadderColumn] = @[]
+          for _ in 0 ..< columnCount:
+            var column: LadderColumn
+            if not r.readLadderColumn(column): return false
+            columns.add(column)
+          step.add(LadderOp(kind: lokCreateTable, columns: columns))
+        of 2:
+          var column: LadderColumn
+          if not r.readLadderColumn(column): return false
+          step.add(LadderOp(kind: lokAddColumn, column: column))
+        of 3:
+          var name: string
+          var uniqueRaw: uint8
+          var count: uint32
+          if not r.readString(name): return false
+          if name.len > 64: return false
+          if not r.readU8(uniqueRaw): return false
+          if uniqueRaw > 1: return false
+          if not r.readU32(count): return false
+          if count > 16'u32: return false
+          var columns: seq[string] = @[]
+          for _ in 0 ..< count:
+            var column: string
+            if not r.readString(column): return false
+            if column.len > 64: return false
+            columns.add(column)
+          step.add(LadderOp(kind: lokCreateIndex, indexName: name,
+            unique: uniqueRaw == 1, indexColumns: columns))
+        else:
+          return false
+      steps.add(step)
+  if declarative and r.remaining != 0: return false
   msg = DeclareExtensionMessage(
     sessionId: sessionId(sessionRaw),
     extensionId: extensionId,
     owner: owner,
     schemaVersion: schemaVersion,
-    migrations: migrations)
+    migrations: migrations,
+    declarative: declarative,
+    steps: steps)
   true
 
 proc encodeExtensionDeclared*(msg: ExtensionDeclaredMessage): string =

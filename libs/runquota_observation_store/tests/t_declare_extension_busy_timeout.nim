@@ -59,18 +59,12 @@ type
 
 var declarationAnswered: Atomic[bool]
 
-proc extensionDdl(extensionId: string): string =
-  "create table " & extensionTableName(extensionId) & " (\n" &
-  "  host_id text not null,\n" &
-  "  execution_id text not null,\n" &
-  "  note text not null,\n" &
-  "  primary key (host_id, execution_id),\n" &
-  "  foreign key (host_id, execution_id)\n" &
-  "    references executions(host_id, execution_id)\n);"
+proc extensionSteps(): seq[LadderStep] =
+  @[@[createTable([ladderColumn("note", lctText, required = true)])]]
 
 proc declaration(): ExtensionDeclaration =
   ExtensionDeclaration(extensionId: declaredExtension, owner: declaredOwner,
-    schemaVersion: 1, migrations: @[extensionDdl(declaredExtension)])
+    schemaVersion: 1, steps: extensionSteps())
 
 proc declare(run: ptr DeclarationRun) {.thread.} =
   {.cast(gcsafe).}:

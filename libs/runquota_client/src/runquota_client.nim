@@ -11,6 +11,7 @@ import runquota_core
 import runquota_core/measurement
 import runquota_ipc
 import runquota_protocol
+import runquota_ladder
 
 export clientTypes
 export clientStandalone
@@ -1509,9 +1510,19 @@ proc markVirtualMachineStarted*(lease: var RunQuotaLease; processId: uint64;
 
 proc declareExtension*(session: var RunQuotaSession;
                        extensionId, owner: string; schemaVersion: int64;
-                       migrations: openArray[string]): string =
+                       steps: openArray[LadderStep]): string =
   ## Register an extension, returning "" on acceptance and the daemon's
   ## outcome name on refusal.
+  ##
+  ## THE LADDER IS DATA. A product declares its table's steps as
+  ## operations (create the table, add a column, create an index;
+  ## `runquota_ladder`) and never writes SQL. A daemon at
+  ## `ExtensionSchemaMinor` or above receives the steps and composes
+  ## the DDL itself. An older daemon still runs SQL text, so it is sent the
+  ## DDL this library's copy of RunQuota's composer renders from the same
+  ## steps, which is RunQuota's composition and not text the product wrote.
+  ## A ladder that breaks a rule of the data form is refused here, as
+  ## ``refused-format``, before anything is sent.
   ##
   ## OVER THE SOCKET, for the same reason ``queryStats`` is: this library
   ## does not link the observation store and must not. A product owns its
@@ -1519,19 +1530,32 @@ proc declareExtension*(session: var RunQuotaSession;
   ## only place those two meet is here.
   ##
   ## REQUEST/RESPONSE, unlike a row. This is not an observation: it
-  ## happens once per client, its payload is a DDL ladder rather than a
-  ## measurement, and its answer decides whether any row may be sent at
-  ## all. Making it one-way would leave a client writing rows into a
-  ## table that was refused, and finding out never.
-  var steps: seq[string] = @[]
-  for step in migrations:
-    steps.add(step)
-  let msg = DeclareExtensionMessage(
+  ## happens once per client, and its answer decides whether any row may be
+  ## sent at all. Making it one-way would leave a client writing rows into
+  ## a table that was refused, and finding out never.
+  let version = int(max(0'i64, schemaVersion))
+  # REFUSED HERE IN THE STORE'S OWN ORDER, with its own outcomes, so a
+  # client cannot tell a local refusal from the daemon's: an id that breaks
+  # the name rule, then a version the ladder cannot reach, then a ladder
+  # that breaks a rule of the data form.
+  if not isExtensionIdentifier(extensionId):
+    return "refused-identifier"
+  if version < 1 or version > steps.len:
+    return "refused-unstorable-version"
+  if ladderRefusal(extensionId, steps, version).len > 0:
+    return "refused-format"
+  var msg = DeclareExtensionMessage(
     sessionId: session.id,
     extensionId: extensionId,
     owner: owner,
-    schemaVersion: uint32(max(0'i64, schemaVersion)),
-    migrations: steps)
+    schemaVersion: uint32(version))
+  if session.client[].capabilities.protocolMinor >= ExtensionSchemaMinor:
+    # Only the steps the version reaches: a later step is not part of this
+    # declaration, and one past a wire bound would make it undecodable.
+    msg.declarative = true
+    msg.steps = steps[0 ..< version]
+  else:
+    msg.migrations = composeSteps(extensionId, steps, 0, version)
   let requestId = session.client[].requestFrame(rqDeclareExtension,
     encodeDeclareExtension(msg))
   let frame = session.client[].readResponse(requestId)

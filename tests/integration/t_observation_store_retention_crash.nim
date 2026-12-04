@@ -69,19 +69,13 @@ const
 
 proc extensionId(index: int): string = "m15c_probe" & $index
 
-proc extensionDdl(index: int): string =
-  "create table " & extensionTableName(extensionId(index)) & " (\n" &
-  "  host_id text not null,\n" &
-  "  execution_id text not null,\n" &
-  "  probe_payload text not null,\n" &
-  "  primary key (host_id, execution_id),\n" &
-  "  foreign key (host_id, execution_id)\n" &
-  "    references executions(host_id, execution_id)\n);"
+proc extensionSteps(): seq[LadderStep] =
+  @[@[createTable([ladderColumn("probe_payload", lctText, required = true)])]]
 
 proc declaration(index: int): ExtensionDeclaration =
   ExtensionDeclaration(extensionId: extensionId(index),
     owner: "runquota-m15", schemaVersion: 1,
-    migrations: @[extensionDdl(index)])
+    steps: extensionSteps())
 
 # ---------------------------------------------------------------------------
 # The group the prune runs in

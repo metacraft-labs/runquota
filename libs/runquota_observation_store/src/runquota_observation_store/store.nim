@@ -435,6 +435,27 @@ proc execute(store: ObservationStore; sql: string): bool =
     return false
   true
 
+proc executeDeclaration*(store: ObservationStore;
+                         guarded, after, table: string): bool =
+  ## Runs one extension declaration as one transaction: ``guarded`` -- the
+  ## DDL RunQuota composed from the declaration's steps -- under the guard
+  ## that admits only ``table``'s own DDL, then ``after`` (the shape gate,
+  ## the registry write and the commit). Never raises.
+  ##
+  ## A FAILED DECLARATION NEVER DEGRADES THE STORE. It rolls back whole and
+  ## is the declaring client's refusal; every other table stays readable
+  ## and writable: one client's mistaken declaration must never stop the
+  ## store answering for everyone else. ``lastError`` says why, for the
+  ## outcome.
+  if not store.captureEnabled:
+    return false
+  let outcome = runGuardedDeclaration(store.path, "begin immediate;\n",
+    guarded, after, table)
+  if not outcome.ok:
+    store.lastError = outcome.error.strip()
+    return false
+  true
+
 proc insertHost*(store: ObservationStore; row: HostRow): bool =
   store.execute(insertStatement("hosts", hostColumns, hostValues(row)))
 

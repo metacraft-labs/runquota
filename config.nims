@@ -129,6 +129,7 @@ block shmLeasePath:
 
 switch("path", "libs/runquota_core/src")
 switch("path", "libs/runquota_codec/src")
+switch("path", "libs/runquota_ladder/src")
 switch("path", "libs/runquota_protocol/src")
 switch("path", "libs/runquota_ipc/src")
 switch("path", "libs/runquota_client/src")

@@ -132,20 +132,10 @@ proc waitForExecutions(path: string; atLeast: int): int =
 # a restored store is actually for rather than only readable.
 # ---------------------------------------------------------------------------
 
-const restoredDdl = """
-create table ext_m15b_restored (
-  host_id text not null,
-  execution_id text not null,
-  restored_label text not null,
-  primary key (host_id, execution_id),
-  foreign key (host_id, execution_id)
-    references executions(host_id, execution_id)
-);
-"""
-
 proc restoredExtension(): ExtensionDeclaration =
   ExtensionDeclaration(extensionId: "m15b_restored", owner: "runquota-m15",
-    schemaVersion: 1, migrations: @[restoredDdl])
+    schemaVersion: 1, steps: @[@[createTable([
+      ladderColumn("restored_label", lctText, required = true)])]])
 
 suite "observation_store_backup_standalone":
 

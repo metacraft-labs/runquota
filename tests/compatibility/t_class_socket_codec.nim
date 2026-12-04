@@ -67,7 +67,8 @@ suite "class_socket_codec":
     # minor (16), which passes this one; whether class sockets exist is
     # `ClassSocketsServed`, and no client gates on the minor for them.
     check RqspProtocolMinor >= ClassSocketsMinor
-    check RqspProtocolMinor == DeclinedRetirementMinor
+    check RqspProtocolMinor == ExtensionSchemaMinor
+    check ExtensionSchemaMinor == DeclinedRetirementMinor + 2'u16
     check DeclinedRetirementMinor == IoMinor + 1'u16
 
   test "the shared socket's HelloOk is the minor-12 bytes":

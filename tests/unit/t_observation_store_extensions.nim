@@ -44,78 +44,40 @@ const
   probeId = "m12_probe"
   probeOwner = "runquota-m12"
 
-  probeV1Ddl = """
-create table ext_m12_probe (
-  host_id text not null,
-  execution_id text not null,
-  probe_label text not null,
-  probe_count integer not null,
-  primary key (host_id, execution_id),
-  foreign key (host_id, execution_id)
-    references executions(host_id, execution_id)
-);
-"""
+# A ladder is DATA (`runquota_ladder`): RunQuota composes the DDL.
 
-  probeV2Step = """
-alter table ext_m12_probe add column probe_weight real;
-"""
+proc probeSteps(): seq[LadderStep] =
+  @[@[createTable([ladderColumn("probe_label", lctText, required = true),
+                   ladderColumn("probe_count", lctInteger, required = true)])],
+    @[addColumn(ladderColumn("probe_weight", lctReal))]]
 
-  # An extension table with no spine key and no foreign key. The
-  # specification requires both, and a table without them cannot be joined
-  # to an execution or cascaded from one.
-  unkeyedDdl = """
-create table ext_m12_unkeyed (
-  host_id text not null,
-  execution_id text not null,
-  probe_label text not null
-);
-"""
-
-  # The DDL of an extension whose REGISTRY ROW exists and whose TABLE does
-  # not. It is never run -- an absent table is the whole point of the
-  # fixture -- and it is spelled out anyway so the declaration refused
-  # against it is a real one a client could have made.
-  ghostDdl = """
-create table ext_m12_ghost (
-  host_id text not null,
-  execution_id text not null,
-  probe_label text not null,
-  primary key (host_id, execution_id),
-  foreign key (host_id, execution_id)
-    references executions(host_id, execution_id)
-);
-"""
-
-  # A second extension, used only to prove the prune is ONE transaction.
-  guardDdl = """
-create table ext_m12_guard (
-  host_id text not null,
-  execution_id text not null,
-  probe_label text not null,
-  primary key (host_id, execution_id),
-  foreign key (host_id, execution_id)
-    references executions(host_id, execution_id)
-);
-"""
+proc labelOnly(): seq[LadderStep] =
+  @[@[createTable([ladderColumn("probe_label", lctText, required = true)])]]
 
 proc probeV1(): ExtensionDeclaration =
   ExtensionDeclaration(extensionId: probeId, owner: probeOwner,
-    schemaVersion: 1, migrations: @[probeV1Ddl])
+    schemaVersion: 1, steps: probeSteps()[0 .. 0])
 
 proc probeV2(): ExtensionDeclaration =
   ExtensionDeclaration(extensionId: probeId, owner: probeOwner,
-    schemaVersion: 2, migrations: @[probeV1Ddl, probeV2Step])
+    schemaVersion: 2, steps: probeSteps())
 
 proc probeV3WithoutItsStep(): ExtensionDeclaration =
-  ## A client that DECLARES version 3 and carries the DDL for two. This is
+  ## A client that DECLARES version 3 and carries the steps for two. This is
   ## what "an unknown-newer schema version" is at the extension layer: a
   ## version this database has no route to, because nobody gave it one.
   ExtensionDeclaration(extensionId: probeId, owner: probeOwner,
-    schemaVersion: 3, migrations: @[probeV1Ddl, probeV2Step])
+    schemaVersion: 3, steps: probeSteps())
 
 proc guardV1(): ExtensionDeclaration =
+  ## A second extension, used only to prove the prune is ONE transaction.
   ExtensionDeclaration(extensionId: "m12_guard", owner: probeOwner,
-    schemaVersion: 1, migrations: @[guardDdl])
+    schemaVersion: 1, steps: labelOnly())
+
+proc probeDdlUpTo(version: int): string =
+  ## The DDL RunQuota composes for the probe, for fixtures that build an
+  ## older store by hand.
+  composeSteps(probeId, probeSteps(), 0, version).join("\n") & "\n"
 
 # ---------------------------------------------------------------------------
 # Spine fixtures
@@ -390,11 +352,16 @@ suite "observation_store_extensions":
     check userVersion(path) == versionBefore
     check store.captureEnabled
 
-    # A table without the spine key and the foreign key is refused, and
-    # nothing of it survives: no table, no registry row.
+    # A LADDER THAT BREAKS A RULE OF THE DATA FORM IS REFUSED, and nothing
+    # of it survives: no table, no registry row. A table without the spine
+    # key and the foreign key can no longer be declared at all -- the
+    # composer writes both -- so the shape gate is now the second test of
+    # a shape that holds by construction; here the ladder names a key
+    # column as payload.
     check store.declareExtension(ExtensionDeclaration(
       extensionId: "m12_unkeyed", owner: probeOwner, schemaVersion: 1,
-      migrations: @[unkeyedDdl])) == eoRefusedShape
+      steps: @[@[createTable([ladderColumn("host_id", lctText)])]])) ==
+        eoRefusedFormat
     check not store.extensionTableExists("ext_m12_unkeyed")
     check store.readExtensionRegistry().len == 1
     check store.captureEnabled
@@ -573,7 +540,7 @@ suite "observation_store_extensions":
 
     # A version-1 spine carrying an extension already at ITS version 2.
     let created = runSqlite(path,
-      frozenSpineV1 & frozenSpineV1Rows & probeV1Ddl & probeV2Step &
+      frozenSpineV1 & frozenSpineV1Rows & probeDdlUpTo(2) &
       "insert into ext_m12_probe values ('host-v1', 'exec-old', 'alpha', " &
       "3, 0.25);\n" &
       "insert into extension_registry values ('m12_probe', 2, 'runquota-m12'," &
@@ -803,7 +770,7 @@ suite "observation_store_extensions":
     # declares EQUALS the one the registry records, so every comparison
     # downstream of the missing-table check would have said yes.
     let ghost = ExtensionDeclaration(extensionId: "m12_ghost",
-      owner: probeOwner, schemaVersion: 1, migrations: @[ghostDdl])
+      owner: probeOwner, schemaVersion: 1, steps: labelOnly())
     check store.declareExtension(ghost) == eoRefusedShape
     check store.captureEnabled
 
@@ -931,3 +898,58 @@ insert into m12_probe_dependent values ('host-a', 'exec-old');
     let outcome = store.pruneExecutionsBefore("host-a", 5000)
     check not outcome.pruned
     check outcome.detail == "store is not open"
+
+suite "observation_store_extensions: ladders are data":
+  # Folded in from a parallel implementation of the same fix, so both of its
+  # end-to-end cases hold here too.
+  const hostile = "'); drop trigger executions_immutable; --"
+
+  proc triggerPresent(store: ObservationStore; name: string): bool =
+    store.runQuery("select count(*) from sqlite_master where type = " &
+      "'trigger' and name = ?;", [sqlText(name)]) == @[@["1"]]
+
+  test "a value that spells SQL is stored as text, and runs nothing":
+    let dir = scratchDir("literal")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let store = openObservationStore(dir / "o.sqlite3")
+    check store.captureEnabled
+    check store.triggerPresent("executions_immutable")
+    let declaration = ExtensionDeclaration(extensionId: "guard_probe",
+      owner: probeOwner, schemaVersion: 1, steps: @[@[createTable([
+        ladderColumn("label", lctText, required = true).withDefault(
+          ladderText(hostile)),
+        ladderColumn("kind", lctText).withAllowed([ladderText(hostile),
+          ladderText("plain")])])]])
+    check store.declareExtension(declaration) == eoCreated
+    check store.triggerPresent("executions_immutable")
+    # The default is the text as declared, quotes and all.
+    let ddl = store.runQuery("select sql from sqlite_master where name = " &
+      "'ext_guard_probe';")
+    check ddl.len == 1
+    check "default '''); drop trigger" in ddl[0][0]
+
+  test "a table not joined to the spine is refused when a declaration migrates it":
+    # What an old SQL ladder could leave: keyed, but no foreign key to
+    # `executions`, and registered at version 1. The composer always writes
+    # the foreign key, so only such a table can fail the shape gate now.
+    let dir = scratchDir("shape")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let store = openObservationStore(dir / "o.sqlite3")
+    check store.captureEnabled
+    check store.runStatement("create table ext_legacy (host_id text not " &
+      "null, execution_id text not null, label text, primary key " &
+      "(host_id, execution_id));\ninsert into extension_registry values " &
+      "('legacy', 1, " & encodeText(probeOwner) & ", 'ext_legacy', 1);")
+    let v2 = ExtensionDeclaration(extensionId: "legacy", owner: probeOwner,
+      schemaVersion: 2, steps: @[
+        @[createTable([ladderColumn("label", lctText)])],
+        @[addColumn(ladderColumn("extra", lctText))]])
+    check store.declareExtension(v2) == eoRefusedShape
+    # Rolled back: the column was not added.
+    check store.runQuery("select count(*) from pragma_table_info(" &
+      "'ext_legacy') where name = 'extra';") == @[@["0"]]
+    check store.captureEnabled
