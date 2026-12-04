@@ -686,6 +686,9 @@ type
     store*: ObservationStore
     hostId*: string
     profileId*: string
+    hardwareId*: string
+      ## The `profile_hash` of the profile ``profileId`` names; empty when
+      ## it is.
     identityReport*: string
     users*: seq[UserRow]
 
@@ -776,6 +779,8 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
         localCpuShareGroup(config))
       result.profileId =
         result.store.ensureHostProfile(identity.hostId, hardware)
+      if result.profileId.len > 0:
+        result.hardwareId = profileHash(hardware)
       startObservationWriter(result.store.path,
         config.observationQueueCapacity)
       result.users = result.store.readUsers()
@@ -861,6 +866,7 @@ proc installCapture*(daemon: var RunQuotaDaemon; setup: sink CaptureSetup) =
   daemon.observationStore = setup.store
   daemon.observationHostId = setup.hostId
   daemon.observationProfileId = setup.profileId
+  daemon.observationHardwareId = setup.hardwareId
   daemon.observationIdentityReport = setup.identityReport
   # The owner ledger learns what earlier daemons recorded. A Hello answered
   # while the store was still being verified was judged against only the
@@ -928,6 +934,7 @@ proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
     owners: initOwnerLedger(),
     observationHostId: "",
     observationProfileId: "",
+    observationHardwareId: "",
     observationIdentityReport: "",
     observationBootId: opaqueId("boot-"),
     observationRunIds: initTable[uint64, string](),
@@ -3315,6 +3322,16 @@ proc hostIdJson(daemon: RunQuotaDaemon): string =
   if daemon.observationCaptureEnabled(): jsonEscape(daemon.observationHostId)
   else: "null"
 
+proc hardwareIdJson(daemon: RunQuotaDaemon): string =
+  ## The hardware identity every row this daemon writes is stamped with,
+  ## or `null` exactly when the host id is: capture off, the identity
+  ## refused, or the store still being verified. Also `null` when the
+  ## profile could not be established, which leaves rows without one.
+  if daemon.observationCaptureEnabled() and
+      daemon.observationHardwareId.len > 0:
+    jsonEscape(daemon.observationHardwareId)
+  else: "null"
+
 proc statusJson(daemon: RunQuotaDaemon): string =
   ## The `status` inspection subject: the wire status, as JSON, with the
   ## session groups and the capacity figures beside it.
@@ -3331,6 +3348,7 @@ proc statusJson(daemon: RunQuotaDaemon): string =
   for key in daemon.config.admissionOrder:
     order.add(jsonEscape($key))
   base & ",\"host_id\":" & daemon.hostIdJson() &
+    ",\"hardware_id\":" & daemon.hardwareIdJson() &
     "," & daemon.admission.rejectedJson() &
     ",\"admission_passes_abandoned\":" & $daemon.passesAbandoned &
     "," & daemon.admission.waitJson() &

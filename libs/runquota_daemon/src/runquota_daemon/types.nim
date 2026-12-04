@@ -834,6 +834,10 @@ type
       ## ``executions`` row it writes references this and nothing else, so
       ## a profile transition mid-life would need a restart to be picked
       ## up — a deliberate deferral of the host-identity work.
+    observationHardwareId*: string
+      ## The hardware identity this daemon detected at start: the content
+      ## hash `host_profiles.profile_hash` stores for its current profile
+      ## (a `sha256:` id). Empty exactly when ``observationProfileId`` is.
     observationIdentityReport*: string
     observationBootId*: string
     observationRunIds*: Table[uint64, string]
