@@ -18,6 +18,7 @@ test:
     bash scripts/run_tests.sh 2>&1 | tee test-logs/test.log || rc=$?; \
     bash scripts/static_helper_gate.sh 2>&1 | tee -a test-logs/test.log || rc=$?; \
     bash tests/test_runner_streams_only_this_runs_test_log.sh 2>&1 | tee -a test-logs/test.log || rc=$?; \
+    bash tests/test_downstream_lane_substitutes_runquota.sh 2>&1 | tee -a test-logs/test.log || rc=$?; \
     exit $rc
 
 t: test
@@ -172,6 +173,21 @@ serve-docs:
 
 open-docs *args:
     just -f docs/book-isonim/Justfile --working-directory docs/book-isonim open-docs {{args}}
+
+# runquota's downstream lane: build and test one consumer (reprobuild,
+# codetracer; `.github/downstream-consumers`) at its `dev` head against THIS
+# committed runquota revision, with the consumer's runquota flake input
+# relocked to it. Needs nix and a consumer checkout beside this one
+# (../<consumer>). The Windows leg is `test-downstream-windows`. Both run in
+# .github/workflows/downstream.yml; the rule is docs/ci.md, "The downstream
+# lane".
+test-downstream consumer:
+    bash scripts/downstream_lane.sh {{consumer}}
+
+# The same lane's Windows leg: no Nix; the consumer's own env.ps1 and a
+# native compile with RUNQUOTA_SRC naming this checkout.
+test-downstream-windows consumer:
+    pwsh -NoProfile -File scripts/downstream_lane_windows.ps1 -Consumer {{consumer}}
 
 # Compile the CI engine's real reader (the fleet Reprobuild pin) against the
 # shipping lock. Needs adjacent metacraft-github-actions (pins/reprobuild.json)

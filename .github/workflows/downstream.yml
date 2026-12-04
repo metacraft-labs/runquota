@@ -1,0 +1,263 @@
+name: Downstream (consumers)
+
+# runquota's downstream lane: build and test runquota's consumers against THIS
+# runquota commit, before the change reaches them through a pin bump.
+#
+# WHY. reprobuild's build engine (its RunQuota client, `repro_runquota`) and
+# CodeTracer's `ct` / `ct-test` (`runquota_process`) compile runquota's
+# libraries, and each pins runquota through a flake input (reprobuild
+# `runquota-src`, CodeTracer `runquota`). Their own CI therefore sees a
+# runquota change only when somebody moves that pin, after the change is
+# already on runquota's `dev`: `LeaseFinishOutcome` was removed under
+# CodeTracer that way, and two Windows-only compile errors (16184d1, fee60f4)
+# were found by a consumer's Windows build rather than here. This workflow
+# makes such a break show up on the runquota change instead. The rule is
+# docs/ci.md, "The downstream lane".
+#
+# WHAT IT RUNS. Two jobs per row of `.github/downstream-consumers`, each
+# cloning the consumer at its `dev` head beside this checkout:
+#   * Linux x64, `just test-downstream <consumer>`: scripts/downstream_lane.sh
+#     relocks the consumer's runquota flake input to this commit (runquota's
+#     own nim-shm-lease pin comes with it through the nested lock, and the
+#     lane checks that it did), verifies the lock took, and runs the
+#     consumer's Linux leg (scripts/downstream/<consumer>.sh):
+#       - reprobuild: in its dev shell (whose runquotad is now built from this
+#         commit), the engine build and, in one `repro build`, every
+#         reprobuild test that imports a runquota module;
+#       - codetracer: `just test-nix-package-ct-test-run` -- ct and ct-test
+#         built from the relocked input, and `ct test run`;
+#   * Windows x64, scripts/downstream_lane_windows.ps1 <consumer>: no Nix; the
+#     leg (scripts/downstream/<consumer>-windows.ps1) enters the consumer's
+#     own env.ps1 and compiles natively, with RUNQUOTA_SRC naming this
+#     checkout:
+#       - reprobuild: its RunQuota client, compiled and linked, and every test
+#         of libs/repro_runquota/tests, compiled and run;
+#       - codetracer: every CodeTracer module that imports a runquota module,
+#         compiled and linked.
+# Each step prints `TEST-COUNTS:` and fails on any failed check. Nothing is
+# ever skipped: a consumer that cannot be built here is a red lane.
+#
+# WHAT IT DOES NOT RUN. The consumers' full suites, their macOS legs, and
+# CodeTracer's sibling-based lanes (see scripts/downstream/codetracer.sh).
+#
+# WHY NO SIBLING CLONES FROM THE SHARED ACTIONS. The consumers' flakes pin
+# every other source the Linux legs need, and on Windows the leg places the
+# few the covered code needs at the consumer's own flake.lock pins. The shared
+# actions could not provision a consumer's siblings anyway: `setup-dev-env`'s
+# nested `consumer-directory` must be the triggering repository, and
+# `clone-siblings` resolves revisions from the TRIGGERING commit's lock, i.e.
+# runquota's.
+#
+# A RED LANE means this runquota commit breaks that consumer's `dev` as it is:
+# either the consumer moves with runquota (a change there, landed with or
+# before the runquota change's pin bump), or the runquota change is reworked.
+# Which consumer ref is tested can be changed for a manual run
+# (`consumer-ref`); pull requests and pushes always test `dev`. The lane is not
+# a required check.
+
+on:
+  merge_group:
+    types: [checks_requested]
+  workflow_dispatch:
+    inputs:
+      consumer-ref:
+        description: Consumer branch, tag or commit to test (default dev)
+        type: string
+        default: dev
+  push:
+    branches: [main, dev, stable]
+  pull_request:
+    branches: [main, dev, stable]
+
+# Cancel superseded PR runs only, as the other workflows here do.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  reprobuild:
+    name: reprobuild (Linux; engine + runquota-importing tests)
+    runs-on: [self-hosted, linux, x64] # nix job
+    # Not measured in CI yet. Basis: io-mon's lane of the same shape (engine
+    # build plus its io-mon tests) carries 180; this leg runs more tests.
+    # Replace with the measured duration once a run is green.
+    timeout-minutes: 240
+    steps:
+      - name: Mint installation token
+        id: ci_token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+          permission-contents: read
+      - uses: actions/checkout@v4
+      - name: Clone reprobuild beside this checkout
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        with:
+          repo: metacraft-labs/reprobuild
+          ref: ${{ inputs.consumer-ref || 'dev' }}
+          path: ${{ github.workspace }}/../reprobuild
+          gh-token: ${{ steps.ci_token.outputs.token }}
+          submodules: "false"
+      - name: Install Nix
+        uses: metacraft-labs/metacraft-github-actions/setup-nix@dev
+        with:
+          gh-token: ${{ steps.ci_token.outputs.token }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
+      # An installation token lasts an hour; refresh it right before the lane.
+      - name: Refresh authentication before the lane
+        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+      - name: Downstream lane (reprobuild, Linux)
+        shell: bash
+        env:
+          RUNQUOTA_DOWNSTREAM_LOG_DIR: ${{ github.workspace }}/build/downstream/reprobuild
+        run: nix shell nixpkgs#just --command just test-downstream reprobuild
+      - name: Upload lane logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: downstream-reprobuild
+          path: build/downstream/reprobuild/
+          retention-days: 7
+          if-no-files-found: warn
+
+  codetracer:
+    name: codetracer (Linux; ct package + ct test run)
+    runs-on: [self-hosted, linux, x64] # nix job
+    # Not measured in CI yet. Basis: io-mon's lane runs the same CodeTracer
+    # recipe with 150. Replace with the measured duration once a run is green.
+    timeout-minutes: 150
+    steps:
+      - name: Mint installation token
+        id: ci_token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+          permission-contents: read
+      - uses: actions/checkout@v4
+      - name: Clone codetracer beside this checkout
+        # With submodules: CodeTracer's package recipe evaluates its flake as
+        # `git+file://...?submodules=1`.
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        with:
+          repo: metacraft-labs/codetracer
+          ref: ${{ inputs.consumer-ref || 'dev' }}
+          path: ${{ github.workspace }}/../codetracer
+          gh-token: ${{ steps.ci_token.outputs.token }}
+          submodules: "recursive"
+      - name: Install Nix
+        uses: metacraft-labs/metacraft-github-actions/setup-nix@dev
+        with:
+          gh-token: ${{ steps.ci_token.outputs.token }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          attic-token: ${{ secrets.ATTIC_TOKEN }}
+      - name: Refresh authentication before the lane
+        uses: metacraft-labs/metacraft-github-actions/refresh-build-auth@dev
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID || vars.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+      - name: Downstream lane (codetracer, Linux)
+        shell: bash
+        env:
+          RUNQUOTA_DOWNSTREAM_LOG_DIR: ${{ github.workspace }}/build/downstream/codetracer
+        run: nix shell nixpkgs#just --command just test-downstream codetracer
+      - name: Upload lane logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: downstream-codetracer
+          path: build/downstream/codetracer/
+          retention-days: 7
+          if-no-files-found: warn
+
+  reprobuild-windows:
+    name: reprobuild (Windows; RunQuota client + its tests)
+    # The self-hosted Windows pool provides no Nix, so the leg takes the
+    # consumer's own env.ps1 toolchain path.
+    runs-on: [self-hosted, windows, x64]
+    # Not measured in CI yet. Basis: reprobuild's env.ps1 provisions Nim, gcc,
+    # clingo, nim-bearssl and OpenSSL on a cold runner, then a handful of
+    # compiles. Replace with the measured duration once a run is green.
+    timeout-minutes: 90
+    steps:
+      - name: Mint installation token
+        id: ci_token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+          permission-contents: read
+      - uses: actions/checkout@v4
+      - name: Clone reprobuild beside this checkout
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        with:
+          repo: metacraft-labs/reprobuild
+          ref: ${{ inputs.consumer-ref || 'dev' }}
+          path: ${{ github.workspace }}/../reprobuild
+          gh-token: ${{ steps.ci_token.outputs.token }}
+          submodules: "false"
+      - name: Downstream lane (reprobuild, Windows)
+        shell: pwsh
+        run: ./scripts/downstream_lane_windows.ps1 -Consumer reprobuild -LogDir build/downstream/reprobuild-windows
+      - name: Upload lane logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: downstream-reprobuild-windows
+          path: build/downstream/reprobuild-windows/
+          retention-days: 7
+          if-no-files-found: warn
+
+  codetracer-windows:
+    name: codetracer (Windows; runquota-importing modules)
+    runs-on: [self-hosted, windows, x64]
+    # Not measured in CI yet. Basis: CodeTracer's env.ps1 limited to Nim and
+    # gcc, then three compiles. Replace with the measured duration once green.
+    timeout-minutes: 60
+    steps:
+      - name: Mint installation token
+        id: ci_token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+          permission-contents: read
+      - uses: actions/checkout@v4
+      - name: Clone codetracer beside this checkout
+        # No submodules: the modules the leg compiles reach none of
+        # CodeTracer's `libs/` submodules (checked with `nim check
+        # --os:windows` against CodeTracer dev a7cddd8bc).
+        uses: metacraft-labs/metacraft-github-actions/clone-repo@dev
+        with:
+          repo: metacraft-labs/codetracer
+          ref: ${{ inputs.consumer-ref || 'dev' }}
+          path: ${{ github.workspace }}/../codetracer
+          gh-token: ${{ steps.ci_token.outputs.token }}
+          submodules: "false"
+      - name: Downstream lane (codetracer, Windows)
+        shell: pwsh
+        run: ./scripts/downstream_lane_windows.ps1 -Consumer codetracer -LogDir build/downstream/codetracer-windows
+      - name: Upload lane logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: downstream-codetracer-windows
+          path: build/downstream/codetracer-windows/
+          retention-days: 7
+          if-no-files-found: warn
