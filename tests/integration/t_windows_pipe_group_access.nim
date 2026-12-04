@@ -31,6 +31,7 @@ when defined(windows):
   import runquota_host_windows/security as windowsSecurity
   import windows_daemon_fixture
   import daemon_binary
+  import pinned_cpu_pressure
   from runquota_core/child_process import readToEnd
 
   const TestGroupPrefix = "rqm-pipe-group-test-"
@@ -378,11 +379,12 @@ when defined(windows):
           createDir(root)
           let daemonOut = root / "daemon-out.txt"
           let stopFlag = root / "daemon-stop.flag"
-          let daemonArgs = @["--socket", pipe,
+          var daemonArgs = @["--socket", pipe,
             "--host-config", root / "host.toml",
             "--host-identity-file", root / "host-id",
             "--no-write-stats", "--ambient-sample-interval-millis", "0",
             "--memory-pressure-source", "unavailable"]
+          daemonArgs.add(pinnedCpuPressureArgs(root))
           startDaemonService("RqPipeSecLocalSystem", "LocalSystem",
             daemonOut, stopFlag, absolutePath(daemonPath()), daemonArgs,
             [("RUNQUOTA_ENDPOINT_GROUP", groupName)])
