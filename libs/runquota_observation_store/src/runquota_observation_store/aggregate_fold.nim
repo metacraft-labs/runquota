@@ -87,8 +87,14 @@ type
   FoldRecord* = object
     ## One committed execution row, as far as the fold is concerned.
     statsKey*: string
-    profileId*: string
+    profile*: string
+      ## ``foldProfileKey(host_id, hardware_id)``: a profile is a host AND a
+      ## hardware identity, since identical machines share the latter.
     peakRssBytes*: int64
+
+proc foldProfileKey*(hostId, hardwareId: string): string =
+  ## The profile key the fold is for. A host id never holds a NUL.
+  hostId & "\0" & hardwareId
 
 proc cMalloc(size: csize_t): pointer {.importc: "malloc",
   header: "<stdlib.h>".}
@@ -194,17 +200,22 @@ proc evictOldestLocked() =
   for i in oldest ..< foldKeys.len:
     foldFigures[i] = foldFigures[i + 1]
 
-proc seedQuery(path, statsKey, profileId: string;
+proc seedQuery(path, statsKey, profile: string;
                count, maxPeak: var int64): bool =
   ## THE SAME ROWS ``estimateFor`` READS for one profile: this key, this
-  ## profile (``host_profile_id = ?`` excludes NULL, as ``estimateFor``'s
-  ## ``is not null`` does). Its maximum starts at 0 there, so a store whose
-  ## largest peak were negative would answer 0; ``max`` below does the same.
+  ## host and this hardware (``hardware_id = ?`` excludes NULL, as
+  ## ``estimateFor``'s ``is not null`` does). Its maximum starts at 0 there,
+  ## so a store whose largest peak were negative would answer 0; ``max``
+  ## below does the same.
+  let split = profile.find('\0')
+  if split < 0:
+    return false
   let outcome = querySqlite(path,
     "select count(*) || '|' || coalesce(max(peak_rss_bytes), 0)" &
       " from executions where command_stats_id = ?" &
-      " and host_profile_id = ?;",
-    [sqlText(statsKey), sqlText(profileId)])
+      " and host_id = ? and hardware_id = ?;",
+    [sqlText(statsKey), sqlText(profile[0 ..< split]),
+     sqlText(profile[split + 1 .. ^1])])
   if not outcome.ok:
     return false
   let fields = outcome.output.strip().split('|')
@@ -217,12 +228,14 @@ proc seedQuery(path, statsKey, profileId: string;
     return false
   true
 
-proc foldedAggregate*(path, statsKey, profileId: string): FoldAnswer =
-  ## The figures to publish for ``statsKey`` under ``profileId``: from the
-  ## fold when there is one, else seeded from the store at ``path`` now.
+proc foldedAggregate*(path, statsKey, hostId, hardwareId: string): FoldAnswer =
+  ## The figures to publish for ``statsKey`` on this host and hardware:
+  ## from the fold when there is one, else seeded from the store at
+  ## ``path`` now.
   ##
   ## The caller must have flushed the observation writer first if it wants
   ## the rows queued before this call included (the publisher does).
+  let profileId = foldProfileKey(hostId, hardwareId)
   {.cast(gcsafe).}:
     acquire(foldLock)
     try:
@@ -277,7 +290,7 @@ proc noteCommittedLocked*(path: string; records: openArray[FoldRecord]) =
       foldStorePath.len != 1 or not foldStorePath.equalsAt(0, path):
     return
   for record in records:
-    if not foldProfile.equalsAt(0, record.profileId):
+    if not foldProfile.equalsAt(0, record.profile):
       continue
     let found = findLocked(record.statsKey, hash(record.statsKey))
     if found < 0:
@@ -325,13 +338,13 @@ proc aggregateFoldCount*(): int =
 # ---------------------------------------------------------------------------
 
 proc encodeFoldRecord*(record: FoldRecord): string =
-  result = newStringOfCap(24 + record.profileId.len + record.statsKey.len)
+  result = newStringOfCap(24 + record.profile.len + record.statsKey.len)
   var peak = record.peakRssBytes
-  var profileLen = int64(record.profileId.len)
+  var profileLen = int64(record.profile.len)
   result.setLen(16)
   copyMem(addr result[0], addr peak, 8)
   copyMem(addr result[8], addr profileLen, 8)
-  result.add(record.profileId)
+  result.add(record.profile)
   result.add(record.statsKey)
 
 proc decodeFoldRecord*(bytes: string; record: var FoldRecord): bool =
@@ -343,6 +356,6 @@ proc decodeFoldRecord*(bytes: string; record: var FoldRecord): bool =
   if profileLen < 0 or 16 + profileLen > int64(bytes.len):
     return false
   record.peakRssBytes = peak
-  record.profileId = bytes[16 ..< 16 + int(profileLen)]
+  record.profile = bytes[16 ..< 16 + int(profileLen)]
   record.statsKey = bytes[16 + int(profileLen) .. ^1]
   true

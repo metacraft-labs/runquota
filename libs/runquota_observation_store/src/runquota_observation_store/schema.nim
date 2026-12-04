@@ -11,7 +11,7 @@
 ## registered in ``extension_registry``.
 
 const
-  spineSchemaVersion* = 10'i64
+  spineSchemaVersion* = 11'i64
     ## The schema version this build understands. A database whose
     ## ``user_version`` exceeds it is REFUSED, never degraded (see
     ## ``openObservationStore``).
@@ -30,6 +30,17 @@ const
     ## run ends. A spine table: a run's verdict is its ``runs`` row read
     ## with this one (``runVerdictCompleteness``).
 
+  storeMetadataTable* = "store_metadata"
+    ## Facts about the store file itself (schema version 11), as key and
+    ## value: what a migration could not carry over, counted where a
+    ## later reader finds it rather than only printed once.
+
+  v11ProjectIdsTable* = "v11_project_ids"
+    ## A TEMPORARY table the migration to version 11 reads, filled by the
+    ## store before the step runs (``migrationPrelude``): SQLite has no
+    ## SHA-256, so the project ids, which are content addresses, are
+    ## computed in Nim and handed to the SQL step.
+
   carriedExtensionTable* = "carried_extension_rows"
     ## Quarantine for extension rows a merge could not place, named here
     ## because it is a SPINE table RunQuota owns outright — it is not an
@@ -37,7 +48,11 @@ const
 
   spineTableNames* = [
     "hosts",
-    "host_profiles",
+    "hardware_identities",
+    "host_hardware",
+    "repositories",
+    "tasks",
+    "projects",
     "runs",
     "executions",
     "ambient_samples",
@@ -46,7 +61,8 @@ const
     "users",
     cpuProfileTable,
     memoryProfileTable,
-    runEndsTable
+    runEndsTable,
+    storeMetadataTable
   ]
 
   migrationV1 = """
@@ -569,9 +585,273 @@ begin
 end;
 """
 
+
+  # VERSION 11: THE IDENTITY CHAIN. A hardware identity, a repository, a
+  # task and a project each become a row of their own, written once and
+  # referenced by id from every event (docs/database.md, "The identity
+  # chain"). The ids are content addresses (``runquota_core/identity_ids``):
+  # ``hardware_id`` is the ``profile_hash`` the store already kept, so the
+  # hardware rows come straight from ``host_profiles``; a project id is
+  # computed in Nim and handed in through the temporary ``v11_project_ids``
+  # table, because SQLite has no SHA-256.
+  #
+  # `runs` and `executions` are REBUILT by version 9's procedure (rows
+  # copied aside, the table dropped and created again under its own name,
+  # foreign keys deferred, so the tables that reference them never see a
+  # rename): the minimum SQLite this store supports (3.27) has no
+  # `drop column`, and both lose a column -- `runs.project` becomes
+  # `runs.project_id`, `executions.host_profile_id` becomes
+  # `executions.hardware_id` -- and `executions` gains `task_id` with its
+  # foreign key, which `alter table` cannot add.
+  #
+  # TWO GUARDS turn a migration that would lose a fact into one that fails
+  # and leaves the store at version 10. A run whose project has no id in
+  # the handed-in table (one written after the store read the names)
+  # fails the CHECK of the temporary `v11_guard` table; and every row
+  # copied back must re-parent the profiles and extension rows that point
+  # at it, or the deferred foreign keys fail the commit, as in version 9.
+  #
+  # AN EXECUTION WHOSE PROFILE ROW IS MISSING (a store that went through
+  # the order-dependent merge of the closed-in-place profile can have
+  # lost it) gets a NULL `hardware_id`, like one that never had a profile,
+  # and the count is kept in `store_metadata` under
+  # `v11_unresolved_hardware`. NULL is excluded from estimates and refused
+  # by merge, so the migration does not launder it into a mergeable row.
+  # Existing ambient samples keep a NULL `hardware_id`: inferring one from
+  # validity intervals would trust exactly the intervals that record shows
+  # can be wrong.
+  #
+  # The columns are listed in the order earlier steps gave them, with the
+  # replaced column in its old place and `task_id` last, so a migrated
+  # store and a fresh one have the same tables.
+  migrationV11 = """
+pragma defer_foreign_keys = on;
+
+create table hardware_identities (
+  hardware_id text primary key,
+  cpu_model text not null,
+  physical_cores integer not null,
+  logical_cores integer not null,
+  ram_bytes integer not null,
+  swap_bytes integer not null,
+  disk_class text not null
+    check (disk_class in ('nvme', 'ssd', 'hdd', 'network', 'unknown')),
+  fs_type text not null,
+  arch text not null,
+  os text not null,
+  os_version text not null,
+  kernel_version text not null,
+  virtualization text not null,
+  cpu_share_group text not null
+);
+
+insert into hardware_identities (hardware_id, cpu_model, physical_cores,
+  logical_cores, ram_bytes, swap_bytes, disk_class, fs_type, arch, os,
+  os_version, kernel_version, virtualization, cpu_share_group)
+select profile_hash, cpu_model, physical_cores, logical_cores, ram_bytes,
+  swap_bytes, disk_class, fs_type, arch, os, os_version, kernel_version,
+  virtualization, cpu_share_group
+from host_profiles
+where rowid in (select min(rowid) from host_profiles group by profile_hash);
+
+create table host_hardware (
+  host_id text not null references hosts(host_id),
+  hardware_id text not null references hardware_identities(hardware_id),
+  first_seen_at_unix_millis integer not null,
+  primary key (host_id, hardware_id)
+);
+
+insert into host_hardware (host_id, hardware_id, first_seen_at_unix_millis)
+select host_id, profile_hash, min(valid_from_unix_millis)
+from host_profiles
+group by host_id, profile_hash;
+
+create table repositories (
+  repository_id text primary key,
+  canonical_remote text not null
+    check (length(cast(canonical_remote as blob)) <= 512)
+);
+
+create table tasks (
+  task_id text primary key,
+  repository_id text not null references repositories(repository_id),
+  kind text not null check (length(cast(kind as blob)) <= 32),
+  name text not null check (length(cast(name as blob)) <= 512)
+);
+
+create index tasks_by_repository on tasks(repository_id);
+
+create table projects (
+  project_id text primary key,
+  name text not null check (length(cast(name as blob)) <= 256)
+);
+
+insert into projects (project_id, name)
+select project_id, name from temp.v11_project_ids;
+
+create table store_metadata (
+  key text primary key,
+  value integer not null
+);
+
+insert into store_metadata (key, value)
+select 'v11_unresolved_hardware', count(*)
+from executions e
+where e.host_profile_id is not null
+  and not exists (select 1 from host_profiles p
+                  where p.host_id = e.host_id
+                    and p.profile_id = e.host_profile_id);
+
+create temp table v11_guard (
+  unresolved_projects integer not null check (unresolved_projects = 0)
+);
+
+insert into temp.v11_guard
+select count(*) from runs r
+where r.project is not null
+  and not exists (select 1 from temp.v11_project_ids m
+                  where m.name = r.project);
+
+create table runs_v10 as select * from runs;
+
+drop table runs;
+
+create table runs (
+  run_id text not null,
+  host_id text not null references hosts(host_id),
+  tool text not null,
+  tool_version text not null,
+  invocation_kind text not null,
+  started_at_unix_millis integer not null,
+  finished_at_unix_millis integer,
+  exit_status integer,
+  workspace_id text,
+  profile text,
+  git_commit text,
+  git_branch text,
+  capture_completeness text not null
+    check (capture_completeness in ('complete', 'sampled', 'degraded')),
+  dropped_observations integer not null default 0,
+  project_id text references projects(project_id),
+  entry_point text,
+  primary key (host_id, run_id)
+);
+
+insert into runs (run_id, host_id, tool, tool_version, invocation_kind,
+  started_at_unix_millis, finished_at_unix_millis, exit_status,
+  workspace_id, profile, git_commit, git_branch, capture_completeness,
+  dropped_observations, project_id, entry_point)
+select r.run_id, r.host_id, r.tool, r.tool_version, r.invocation_kind,
+  r.started_at_unix_millis, r.finished_at_unix_millis, r.exit_status,
+  r.workspace_id, r.profile, r.git_commit, r.git_branch,
+  r.capture_completeness, r.dropped_observations,
+  (select m.project_id from temp.v11_project_ids m where m.name = r.project),
+  r.entry_point
+from runs_v10 r;
+
+drop table runs_v10;
+
+create index runs_by_project on runs(project_id);
+
+create table executions_v10 as select * from executions;
+
+drop table executions;
+
+create table executions (
+  execution_id text not null,
+  host_id text not null references hosts(host_id),
+  hardware_id text,
+  run_id text not null,
+  command_stats_id text not null
+    check (length(cast(command_stats_id as blob)) <= 64),
+  lease_id integer,
+  started_at_unix_millis integer not null,
+  finished_at_unix_millis integer not null,
+  duration_millis integer not null,
+  exit_status integer not null,
+  termination text not null
+    check (termination in
+      ('exited', 'signalled', 'timeout', 'oom_killed', 'refused',
+       'cap_exceeded')),
+  attempt integer not null,
+  retry_of text,
+  peak_rss_bytes integer not null,
+  cpu_user_millis integer,
+  cpu_sys_millis integer,
+  max_processes integer not null,
+  major_page_faults integer not null,
+  io_read_bytes integer,
+  io_write_bytes integer,
+  capture_completeness text not null
+    check (capture_completeness in ('complete', 'sampled', 'degraded')),
+  dropped_observations integer not null default 0,
+  owner_uid integer,
+  requested_at_unix_millis integer,
+  cpu_granted_milli integer
+    check (cpu_granted_milli is null or cpu_granted_milli >= 0),
+  after_execution_ids text,
+  task_id text references tasks(task_id),
+  primary key (host_id, execution_id),
+  foreign key (host_id, run_id) references runs(host_id, run_id),
+  foreign key (host_id, hardware_id)
+    references host_hardware(host_id, hardware_id)
+);
+
+insert into executions (execution_id, host_id, hardware_id, run_id,
+  command_stats_id, lease_id, started_at_unix_millis,
+  finished_at_unix_millis, duration_millis, exit_status, termination,
+  attempt, retry_of, peak_rss_bytes, cpu_user_millis, cpu_sys_millis,
+  max_processes, major_page_faults, io_read_bytes, io_write_bytes,
+  capture_completeness, dropped_observations, owner_uid,
+  requested_at_unix_millis, cpu_granted_milli, after_execution_ids,
+  task_id)
+select e.execution_id, e.host_id,
+  (select p.profile_hash from host_profiles p
+   where p.host_id = e.host_id and p.profile_id = e.host_profile_id),
+  e.run_id, e.command_stats_id, e.lease_id, e.started_at_unix_millis,
+  e.finished_at_unix_millis, e.duration_millis, e.exit_status,
+  e.termination, e.attempt, e.retry_of, e.peak_rss_bytes,
+  e.cpu_user_millis, e.cpu_sys_millis, e.max_processes,
+  e.major_page_faults, e.io_read_bytes, e.io_write_bytes,
+  e.capture_completeness, e.dropped_observations, e.owner_uid,
+  e.requested_at_unix_millis, e.cpu_granted_milli, e.after_execution_ids,
+  null
+from executions_v10 e;
+
+drop table executions_v10;
+
+create index executions_by_run on executions(host_id, run_id);
+create index executions_by_command_stats_id on executions(command_stats_id);
+create index executions_by_task on executions(task_id);
+
+create trigger executions_immutable
+before update on executions
+begin
+  select raise(abort,
+    'runquota: executions rows are immutable after write (OS-3)');
+end;
+
+create trigger executions_owner_is_a_user
+before insert on executions
+when new.owner_uid is not null
+  and not exists (select 1 from users where owner_uid = new.owner_uid)
+begin
+  select raise(abort,
+    'runquota: executions.owner_uid names no users row (constraint)');
+end;
+
+alter table ambient_samples
+  add column hardware_id text references hardware_identities(hardware_id);
+
+drop table host_profiles;
+
+drop table temp.v11_guard;
+drop table temp.v11_project_ids;
+"""
+
   migrations* = [migrationV1, migrationV2, migrationV3, migrationV4,
                  migrationV5, migrationV6, migrationV7, migrationV8,
-                 migrationV9, migrationV10]
+                 migrationV9, migrationV10, migrationV11]
     ## Index ``i`` migrates ``user_version`` ``i`` to ``i + 1``.
 
 static:

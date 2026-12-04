@@ -40,7 +40,7 @@
 ## from a measured idle machine. Database publication runs on a separate
 ## worker so a slow SQLite operation cannot suspend those readings.
 
-import std/[locks, math, monotimes, os, strutils, times]
+import std/[locks, math, monotimes, options, os, strutils, times]
 
 import ./ambient_cadence, ./ids, ./store, ./types
 import runquota_core/process_owned
@@ -557,6 +557,8 @@ var
   samplerWriterStop = false
   samplerPath = ""
   samplerHostId = ""
+  samplerHardwareId = ""
+    ## The daemon's hardware identity, stamped on every sample (schema 11).
   samplerCadenceMillis = defaultAmbientCadenceMillis
   samplerFlushSamples = defaultAmbientFlushSamples
   samplerCapacity = 0
@@ -1034,7 +1036,8 @@ proc takeAmbientSample(previous: var HostLoadReading) {.gcsafe.} =
     # exactly when a capacity rule most needs to tell an idle host from one
     # busy with work RunQuota does not see. It is the row the gate below
     # writes when it writes one, computed once.
-    let row = attributeAmbientSample(samplerHostId, previous, current, reports)
+    var row = attributeAmbientSample(samplerHostId, previous, current, reports)
+    row.hardwareId = some(samplerHardwareId)
     var covered = false
     acquire(samplerLock)
     try:
@@ -1147,19 +1150,22 @@ proc samplerMain() {.thread.} =
         finally:
           release(samplerLock)
 
-proc startAmbientSampler*(path, hostId: string;
+proc startAmbientSampler*(path, hostId, hardwareId: string;
                           cadenceMillis = defaultAmbientCadenceMillis;
                           flushSamples = defaultAmbientFlushSamples;
                           capacity = 4096) =
   ## Starts the fixed-cadence sampler for ``path``. An empty path or host
   ## id leaves it inactive, which is how a degraded or disabled store is
-  ## represented.
+  ## represented. So does an empty ``hardwareId``: from schema 11 every
+  ## sample names the hardware it was taken on, and a sampler that could
+  ## not name it writes none rather than samples no join can qualify.
   acquire(samplerLock)
   try:
     if samplerActive:
       return
     samplerPath = path
     samplerHostId = hostId
+    samplerHardwareId = hardwareId
     samplerCadenceMillis = max(1, cadenceMillis)
     samplerFlushSamples = max(1, flushSamples)
     samplerCapacity = max(1, capacity)
@@ -1189,7 +1195,7 @@ proc startAmbientSampler*(path, hostId: string;
     samplerLiveLeases = 0
     samplerLeaseCovered = false
     samplerStop = false
-    if path.len == 0 or hostId.len == 0:
+    if path.len == 0 or hostId.len == 0 or hardwareId.len == 0:
       return
     samplerActive = true
   finally:
@@ -1210,6 +1216,7 @@ proc startAmbientSampler*(path, hostId: string;
     samplerActive = false
     samplerPath = ""
     samplerHostId = ""
+    samplerHardwareId = ""
     release(samplerLock)
     raise
 
@@ -1377,6 +1384,7 @@ proc stopAmbientSampler*() =
     samplerActive = false
     samplerPath = ""
     samplerHostId = ""
+    samplerHardwareId = ""
     clearSelfReportSlots()
     samplerLiveLeases = 0
     samplerLeaseCovered = false

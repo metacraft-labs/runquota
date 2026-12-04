@@ -819,9 +819,10 @@ type
       ## known user connect without rewriting its ``users`` row unless the
       ## name changed.
     observationHostId*: string
-    observationProfileId*: string
-      ## The hardware profile current for this daemon's host. Every
-      ## ``executions`` row it writes references this and nothing else, so
+    observationHardwareId*: string
+      ## The hardware identity current for this daemon's host (schema 11:
+      ## its content address). Every ``executions`` and ambient row it
+      ## writes references this and nothing else, so
       ## a profile transition mid-life would need a restart to be picked
       ## up — a deliberate deferral of the host-identity work.
     observationIdentityReport*: string

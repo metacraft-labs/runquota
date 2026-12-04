@@ -592,12 +592,13 @@ proc enqueueExecutionRow*(row: ExecutionRow): bool {.discardable.} =
   # Composed outside the lock; see `enqueueRunRow`.
   let statement = executionInsertStatement(row)
   # THE PUBLISHED AGGREGATE'S SIDE RECORD, for a row it counts: one with a
-  # stats key and a hardware profile (the publisher reads one profile, and
-  # `estimateFor` ignores a row with none).
+  # stats key and a hardware identity (the publisher reads one host and
+  # hardware, and `estimateFor` ignores a row with none).
   let fold =
-    if row.commandStatsId.len > 0 and row.hostProfileId.isSome:
+    if row.commandStatsId.len > 0 and row.hardwareId.isSome:
       encodeFoldRecord(FoldRecord(statsKey: row.commandStatsId,
-        profileId: row.hostProfileId.get, peakRssBytes: row.peakRssBytes))
+        profile: foldProfileKey(row.hostId, row.hardwareId.get),
+        peakRssBytes: row.peakRssBytes))
     else: ""
   acquire(writerLock)
   try:

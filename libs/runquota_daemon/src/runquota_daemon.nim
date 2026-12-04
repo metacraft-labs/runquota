@@ -685,7 +685,9 @@ type
     ## and handed over in one step by ``installCapture``.
     store*: ObservationStore
     hostId*: string
-    profileId*: string
+    hardwareId*: string
+      ## The daemon's hardware identity (its content address), stamped on
+      ## every row it writes; empty when detection established none.
     identityReport*: string
     users*: seq[UserRow]
 
@@ -700,7 +702,7 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
   ##
   ## NOTHING IS WRITTEN INTO THE STORE BEFORE ITS CHECK HAS PASSED: every
   ## writer is started below, and only on the ``captureEnabled`` arm.
-  result = CaptureSetup(store: nil, hostId: "", profileId: "",
+  result = CaptureSetup(store: nil, hostId: "", hardwareId: "",
     identityReport: "", users: @[])
   # Degrade, never fail: a store that will not open is reported and then ignored. The
   # daemon keeps serving leases; only capture is lost.
@@ -774,8 +776,8 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
       let hardware = detectHardwareProfile(
         result.store.path.parentDir,
         localCpuShareGroup(config))
-      result.profileId =
-        result.store.ensureHostProfile(identity.hostId, hardware)
+      result.hardwareId =
+        result.store.ensureHostHardware(identity.hostId, hardware)
       startObservationWriter(result.store.path,
         config.observationQueueCapacity)
       result.users = result.store.readUsers()
@@ -786,7 +788,7 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
       var ambientReport = "ambient sampling off"
       if config.ambientSampleIntervalMillis > 0:
         startAmbientSampler(result.store.path, identity.hostId,
-          config.ambientSampleIntervalMillis)
+          result.hardwareId, config.ambientSampleIntervalMillis)
         if ambientSamplerActive():
           ambientReport = "ambient sampling every " &
             $config.ambientSampleIntervalMillis &
@@ -814,7 +816,7 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
       result.identityReport =
         "runquota observation store " & result.store.path &
           ": host " & identity.hostId & "; hardware profile " &
-          (if result.profileId.len > 0: result.profileId
+          (if result.hardwareId.len > 0: result.hardwareId
             else: "unavailable") & "; " & ambientReport & "; " &
           retentionReport & "; " & identity.report
     else:
@@ -858,7 +860,7 @@ proc installCapture*(daemon: var RunQuotaDaemon; setup: sink CaptureSetup) =
   ## before it, the store is ``ssVerifying`` and nothing is captured.
   daemon.observationStore = setup.store
   daemon.observationHostId = setup.hostId
-  daemon.observationProfileId = setup.profileId
+  daemon.observationHardwareId = setup.hardwareId
   daemon.observationIdentityReport = setup.identityReport
   # The owner ledger learns what earlier daemons recorded. A Hello answered
   # while the store was still being verified was judged against only the
@@ -919,7 +921,7 @@ proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
       effectiveConfig.observationDbPath),
     owners: initOwnerLedger(),
     observationHostId: "",
-    observationProfileId: "",
+    observationHardwareId: "",
     observationIdentityReport: "",
     observationBootId: opaqueId("boot-"),
     observationRunIds: initTable[uint64, string](),
@@ -4091,9 +4093,12 @@ proc toWire(knowledge: StatsKnowledge): StatsKnowledgeWire =
 proc toWire(profile: ProfileIdentity): ProfileIdentityWire =
   ProfileIdentityWire(
     hostId: profile.hostId,
-    profileIdPresent: profile.profileId.isSome,
-    profileId: if profile.profileId.isSome: profile.profileId.get else: "",
-    profileHash: profile.profileHash,
+    # THE WIRE KEEPS ITS FIELD NAMES (schema 11): `profile_id` and
+    # `profile_hash` both carry the hardware identity, which is its own
+    # content address, and the host travels beside it as before.
+    profileIdPresent: profile.hardwareId.isSome,
+    profileId: profile.hardwareId.get(""),
+    profileHash: profile.hardwareId.get(""),
     cpuModel: profile.cpuModel,
     logicalCores: uint64(max(0'i64, profile.logicalCores)))
 
@@ -4149,7 +4154,8 @@ proc sizingAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
   let query = SizingQuery(project: msg.project, entryPoint: msg.entryPoint,
     sinceUnixMillis: max(0'i64, now - since), allUsers: msg.allUsers,
     ownerUid: statsOwnerUid(context), allProfiles: msg.allProfiles,
-    currentProfile: daemon.observationProfileId, openRunIds: openRuns)
+    currentProfile: sizingProfile(daemon.observationHostId,
+      daemon.observationHardwareId), openRunIds: openRuns)
   let hostWrite =
     if daemon.config.writeBytesPerSec > 0: some(daemon.config.writeBytesPerSec)
     else: none(int64)
@@ -4180,7 +4186,8 @@ proc sizingAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
     let ambient = daemon.observationStore.readAmbientPoints(runs,
       ambientTruncated)
     let figures = computeSizing(runs, ambient, cpus, q,
-      daemon.observationProfileId, msg.allProfiles)
+      sizingProfile(daemon.observationHostId, daemon.observationHardwareId),
+      msg.allProfiles)
     let status =
       if not capture: sasCaptureOff
       elif figures.exclusions[exIncluded] == 0: sasNoRuns
@@ -4253,9 +4260,9 @@ proc statsAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
   ## one is honoured but never merged: the store layer returns one
   ## distribution per profile and nothing here folds them together.
   let span = request.span.toStore
-  let profileId =
-    if daemon.observationProfileId.len > 0:
-      some(daemon.observationProfileId)
+  let hardwareId =
+    if daemon.observationHardwareId.len > 0:
+      some(daemon.observationHardwareId)
     else:
       none(string)
   # A query must see what the daemon has already recorded. The observation
@@ -4291,7 +4298,7 @@ proc statsAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
     # accounts build the same tree. `estimateFor` takes no uid at all, so
     # this cannot be got wrong by passing one.
     let answer = daemon.observationStore.estimateFor(
-      request.statsKey, span, profileId)
+      request.statsKey, span, daemon.observationHostId, hardwareId)
     result.scopeApplied = statsScopeWireHost
     result.ownerUidPresent = false
     result.knowledge = answer.knowledge.toWire
@@ -4313,7 +4320,8 @@ proc statsAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
       scope: request.scope.toStore,
       ownerUid: owner,
       span: span,
-      profileId: profileId,
+      hostId: daemon.observationHostId,
+      hardwareId: hardwareId,
       limit: int(request.limit))
     if request.scope == statsScopeWireOwner and owner.isSome:
       result.ownerUidPresent = true
@@ -4767,8 +4775,8 @@ proc effectiveResources(daemon: RunQuotaDaemon; sessionId: SessionId;
     if learned > result.memory.value:
       result.memory = bytes(learned)
 
-proc aggregatePayload(storePath, statsKey: string;
-                      profileId: Option[string]): PublishedEstimate =
+proc aggregatePayload(storePath, statsKey, hostId: string;
+                      hardwareId: Option[string]): PublishedEstimate =
   ## THE PUBLISHED FIGURE IS THE ONE THE SOCKET ANSWERS WITH, deliberately
   ## and to the byte: the ``sampleCount`` and ``peakRssBytesMax`` that
   ## ``estimateFor`` (the call ``statsAnswer`` makes for
@@ -4797,11 +4805,11 @@ proc aggregatePayload(storePath, statsKey: string;
     recentPeakBytes: 0'u64,
     sampleCount: 0'u64,
     updatedUnixMillis: nowUnixMillis())
-  # No profile: `estimateFor` reads `host_profile_id is null` and also
+  # No hardware: `estimateFor` reads `hardware_id is null` and also
   # `is not null`, so it answers nothing, and neither does this.
-  if storePath.len == 0 or profileId.isNone:
+  if storePath.len == 0 or hostId.len == 0 or hardwareId.isNone:
     return
-  let fold = foldedAggregate(storePath, statsKey, profileId.get)
+  let fold = foldedAggregate(storePath, statsKey, hostId, hardwareId.get)
   if fold.ok and fold.count > 0:
     result.knowledge = statsTableKnown
     result.memoryBytes = uint64(max(0'i64, fold.maxPeak))
@@ -5238,9 +5246,9 @@ proc captureObservation(daemon: var RunQuotaDaemon; lease: LeaseRow;
     # could not establish one: a wrong profile id would be worse than an
     # absent one, because an aggregate would then be reported against
     # hardware that was never measured.
-    hostProfileId:
-      if daemon.observationProfileId.len > 0:
-        some(daemon.observationProfileId)
+    hardwareId:
+      if daemon.observationHardwareId.len > 0:
+        some(daemon.observationHardwareId)
       else:
         none(string),
     runId: daemon.observationRunIds[lease.sessionId.value],
@@ -5574,9 +5582,9 @@ proc captureDeferredBatch(daemon: var RunQuotaDaemon;
     if not enqueueExecutionRow(ExecutionRow(
       executionId: opaqueId("exec-"),
       hostId: daemon.observationHostId,
-      hostProfileId:
-        if daemon.observationProfileId.len > 0:
-          some(daemon.observationProfileId)
+      hardwareId:
+        if daemon.observationHardwareId.len > 0:
+          some(daemon.observationHardwareId)
         else:
           none(string),
       runId: runId,
@@ -9041,16 +9049,18 @@ proc publishDirtyAggregates() {.gcsafe.} =
     # `flushObservationWriter`; see the contract there.
     flushObservationWriter()
     var storePath = ""
-    var profileId = none(string)
+    var hostId = ""
+    var hardwareId = none(string)
     acquire(sharedDaemon.lock)
     try:
       storePath = sharedDaemon.daemon.observationStore.path
-      if sharedDaemon.daemon.observationProfileId.len > 0:
-        profileId = some(sharedDaemon.daemon.observationProfileId)
+      hostId = sharedDaemon.daemon.observationHostId
+      if sharedDaemon.daemon.observationHardwareId.len > 0:
+        hardwareId = some(sharedDaemon.daemon.observationHardwareId)
     finally:
       release(sharedDaemon.lock)
     for key in keys:
-      let payload = aggregatePayload(storePath, key, profileId)
+      let payload = aggregatePayload(storePath, key, hostId, hardwareId)
       acquire(sharedDaemon.lock)
       try:
         discard sharedDaemon.daemon.statsPublisher.publishEstimate(key, payload)
@@ -10415,7 +10425,7 @@ proc captureOpenerMain() {.thread, gcsafe.} =
             ": could not be opened (" & error.msg.replace("\n", " ") &
             "); capture disabled",
           schemaVersion: -1),
-        hostId: "", profileId: "",
+        hostId: "", hardwareId: "",
         identityReport: "runquota observation store " &
           config.observationDbPath &
           ": host identity and hardware profile not recorded; capture " &

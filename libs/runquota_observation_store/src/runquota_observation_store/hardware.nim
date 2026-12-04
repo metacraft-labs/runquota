@@ -56,24 +56,6 @@ proc quantizeSwapBytes*(raw: int64): int64 =
     return 0
   ((raw + gibiByte div 2) div gibiByte) * gibiByte
 
-proc hardwareProfile*(row: HostProfileRow): HardwareProfile =
-  ## The descriptive half of a stored row, so a detected profile and a
-  ## stored one can be compared as values.
-  HardwareProfile(
-    cpuModel: row.cpuModel,
-    physicalCores: row.physicalCores,
-    logicalCores: row.logicalCores,
-    ramBytes: row.ramBytes,
-    swapBytes: row.swapBytes,
-    diskClass: row.diskClass,
-    fsType: row.fsType,
-    arch: row.arch,
-    os: row.os,
-    osVersion: row.osVersion,
-    kernelVersion: row.kernelVersion,
-    virtualization: row.virtualization,
-    cpuShareGroup: row.cpuShareGroup)
-
 proc canonicalEncoding*(profile: HardwareProfile): string =
   ## The exact bytes ``profileHash`` digests.
   ##
@@ -497,7 +479,7 @@ elif defined(windows):
 
 else:
   # Any other platform: not written speculatively. Reporting `unknown` is a
-  # worse profile and an honest one: `ensureHostProfile` still reuses rather
+  # worse profile and an honest one: `ensureHostHardware` still reuses rather
   # than accumulates, because `unknown` is stable.
   import std/cpuinfo
 

@@ -156,7 +156,7 @@
 ## to carry; a policy that redacted them would produce an artifact with
 ## nothing in it, and the test's controls fail for exactly that reason.
 
-import std/[options, os, strutils, tables]
+import std/[options, os, strutils, sysrand, tables]
 
 import ./canonical, ./extensions, ./schema, ./sha256, ./sqlite_cli
 
@@ -185,7 +185,8 @@ type
       ## ``users.name``: an account's display name (``DOMAIN\user``, or a
       ## login name). It names a person, which no other spine column does.
     rcProject = "project"
-      ## ``runs.project`` / ``runs.entry_point`` (schema 8): the names of a
+      ## ``projects.name`` (schema 11; ``runs.project`` before it) and
+      ## ``runs.entry_point`` (schema 8): the names of a
       ## project and of the entry point a session ran under, replaced whole
       ## by ``default`` and ``strict``. A project name is usually a
       ## directory or repository name and an entry point can be a CI job
@@ -195,6 +196,14 @@ type
     rcExtension = "extension"
       ## A text value in a product-owned or carried row, replaced whole
       ## because RunQuota may not read it.
+    rcRepository = "repository"
+      ## ``repositories.canonical_remote`` (schema 11): a repository's
+      ## remote. Its id is kept under ``default``, and is a content address
+      ## of a guessable value, so a ``default`` export MUST NOT be
+      ## described as hiding which repositories it covers.
+    rcTask = "task"
+      ## ``tasks.name`` (schema 11): a suite and test name, an action's
+      ## identity. Same reasoning as ``rcRepository``.
 
   ExportOutcome* = enum
     xoExported = "exported"
@@ -266,15 +275,17 @@ const
     ## and an extension row that cannot be joined is a row the receiver
     ## cannot use for anything at all.
 
-  spineColumnCategories*: array[8, (string, string, RedactionCategory)] = [
+  spineColumnCategories*: array[10, (string, string, RedactionCategory)] = [
     ("runs", "workspace_id", rcWorkspace),
     ("runs", "git_branch", rcBranch),
     ("runs", "git_commit", rcRevision),
     ("runs", "profile", rcProfile),
     ("executions", "command_stats_id", rcCommand),
     ("users", "name", rcOwnerName),
-    ("runs", "project", rcProject),
-    ("runs", "entry_point", rcProject)
+    ("projects", "name", rcProject),
+    ("runs", "entry_point", rcProject),
+    ("repositories", "canonical_remote", rcRepository),
+    ("tasks", "name", rcTask)
   ]
     ## ``users.principal`` IS DELIBERATELY ABSENT, and that is a limit, not
     ## an oversight. It is the preimage of ``owner_uid`` -- the uid, or the
@@ -297,10 +308,10 @@ proc activeCategories*(policy: RedactionPolicy): set[RedactionCategory] =
     # text RunQuota may not read is redacted, not passed through. See the
     # module header.
     {rcPath, rcBranch, rcWorkspace, rcCommand, rcOwnerName, rcProject,
-     rcExtension}
+     rcExtension, rcRepository, rcTask}
   of rpStrict:
     {rcPath, rcRelativePath, rcBranch, rcWorkspace, rcCommand, rcRevision,
-     rcProfile, rcOwnerName, rcProject, rcExtension}
+     rcProfile, rcOwnerName, rcProject, rcExtension, rcRepository, rcTask}
 
 proc parseRedactionPolicy*(text: string): Option[RedactionPolicy] =
   for policy in RedactionPolicy:
@@ -482,6 +493,69 @@ proc protectedColumns*(path: string; detail: var string): seq[string] =
     if detail.len > 0:
       return @[]
 
+proc hexBytes(hex: string): string =
+  result = newStringOfCap(hex.len div 2)
+  var i = 0
+  while i + 1 < hex.len:
+    result.add(char(parseHexInt(hex[i .. i + 1])))
+    i += 2
+
+proc hmacSha256Hex*(key, message: string): string =
+  ## HMAC-SHA-256 (RFC 2104, https://www.rfc-editor.org/rfc/rfc2104), in
+  ## lowercase hex. The key is at most one 64-byte block here (a strict
+  ## export draws 32 random bytes), so it is never hashed first.
+  const blockSize = 64
+  var k = key
+  if k.len > blockSize:
+    k = hexBytes(sha256Hex(k))
+  k.setLen(blockSize)
+  var inner = newString(blockSize)
+  var outer = newString(blockSize)
+  for i in 0 ..< blockSize:
+    inner[i] = char(ord(k[i]) xor 0x36)
+    outer[i] = char(ord(k[i]) xor 0x5c)
+  sha256Hex(outer & hexBytes(sha256Hex(inner & message)))
+
+const strictRekeyedColumns = [
+  ("repositories", "repository_id"), ("tasks", "task_id"),
+  ("tasks", "repository_id"), ("executions", "task_id"),
+  ("projects", "project_id"), ("runs", "project_id")]
+  ## Every column holding a repository, task or project id: a ``strict``
+  ## export rewrites them all together, so the ids still join inside the
+  ## export and nowhere else.
+
+proc strictRekeyStatements(path: string; detail: var string): string =
+  ## The updates that replace every repository, task and project id in the
+  ## copy by ``hmac:`` and an HMAC-SHA-256 under a key drawn for this
+  ## export and then discarded (schema 11, "The identity chain"). A content
+  ## address of a guessable value is not anonymous -- anyone can hash
+  ## candidate remotes and names -- and ``strict`` is for handing data out.
+  ## The foreign keys are deferred by the caller's transaction, so the
+  ## referencing columns may be rewritten in any order.
+  var key = ""
+  try:
+    key = cast[string](urandom(32))
+  except CatchableError as error:
+    detail = "cannot draw a strict export key: " & error.msg
+    return ""
+  if key.len != 32:
+    detail = "cannot draw a strict export key"
+    return ""
+  var ids: seq[string] = @[]
+  for (table, column) in [("repositories", "repository_id"),
+                          ("tasks", "task_id"), ("projects", "project_id")]:
+    for line in linesOf(path, "select hex(" & column & ") from " & table &
+        " where " & column & " is not null;", detail):
+      ids.add(parseHexStr(line))
+    if detail.len > 0:
+      return ""
+  for id in ids:
+    let keyed = "hmac:" & hmacSha256Hex(key, id)
+    for (table, column) in strictRekeyedColumns:
+      result.add("update " & table & " set " & column & " = " &
+        encodeText(keyed) & " where " & column & " = " & encodeText(id) &
+        ";\n")
+
 proc redactCopy(path: string; active: set[RedactionCategory];
                 report: var ExportReport): bool =
   ## The rewriting pass over the destination. Returns false with the reason
@@ -566,7 +640,18 @@ proc redactCopy(path: string; active: set[RedactionCategory];
         updates.add("update " & quoteIdentifier(table) & " set " &
           assignments.join(", ") & " where rowid = " & fields[0] & ";\n")
 
-  var sql = "begin immediate;\n"
+  # A STRICT EXPORT REKEYS THE IDENTITY IDS, after the cell rewrites (which
+  # never touch a key column) and inside the same transaction, with the
+  # foreign keys deferred so a referencing column may change before or
+  # after the row it names.
+  var rekey = ""
+  if report.policy == rpStrict:
+    rekey = strictRekeyStatements(path, detail)
+    if detail.len > 0:
+      report.detail = detail
+      return false
+
+  var sql = "begin immediate;\npragma defer_foreign_keys = on;\n"
   for line in triggers:
     let parts = line.split(canonicalFieldSeparator)
     if parts.len != 2:
@@ -574,6 +659,7 @@ proc redactCopy(path: string; active: set[RedactionCategory];
       return false
     sql.add("drop trigger " & quoteIdentifier(parseHexStr(parts[0])) & ";\n")
   sql.add(updates)
+  sql.add(rekey)
   for line in triggers:
     let parts = line.split(canonicalFieldSeparator)
     sql.add(parseHexStr(parts[1]) & ";\n")

@@ -72,6 +72,34 @@
 ## and deleted. The source file is not written; a merge that migrated it in
 ## place would have changed a file the caller only asked to read.
 ##
+## IDENTITY ROWS ARE IMMUTABLE FACTS UNDER CONTENT ADDRESSES (schema 11,
+## "The identity chain" in ``docs/database.md``), so they too join by
+## insert-or-ignore, with three rules that keep a source from planting a
+## row that later causes refusals:
+##
+## * Every incoming identity row's id is RECOMPUTED from its content, and a
+##   row whose id does not match refuses the merge before anything is
+##   written. SQLite has no SHA-256, so the rows are read into this
+##   process and hashed once each: a cost linear in the source's distinct
+##   identities, not in its executions.
+## * A row holding a redaction token anywhere in its content (a ``default``
+##   export keeps ids and redacts content) is WHOLLY WEAKER than one holding
+##   none: it is never hashed, never compared, and never the reason a merge
+##   is refused. A token-free row arriving for an id held only as a token
+##   row replaces it -- the only change an identity row ever undergoes,
+##   and only ever toward real content, so it does not depend on order.
+##   Equal ids with different token-free content are a hash collision and
+##   refuse the merge, naming both, as owners do.
+## * A ``strict`` export is never merged: its ids are keyed hashes
+##   (``hmac:``) that join within the export and nowhere else, so its
+##   executions would keep whichever task arrived first. A source whose
+##   manifest names ``strict``, or that holds any ``hmac:`` id, is refused.
+##
+## ``host_hardware.first_seen_at`` and ``hosts.created_at`` combine as the
+## earlier of the two. ``hosts.last_boot_id`` is the receiving daemon's
+## runtime state: never overwritten, and a host new to the receiver gets
+## ``''`` (unknown).
+##
 ## The registry itself is NOT merged. Copying a source's registry row for
 ## an extension the receiver does not know would make the receiver claim to
 ## know it, which is exactly the claim the carried-row quarantine exists to
@@ -79,7 +107,10 @@
 
 import std/[algorithm, options, os, strutils, tables, times]
 
-import ./aggregate_fold, ./canonical, ./extensions, ./schema, ./sqlite_cli, ./store
+import runquota_core/identity_ids
+
+import ./aggregate_fold, ./canonical, ./extensions, ./hardware, ./redaction,
+  ./schema, ./sqlite_cli, ./store, ./types
 
 type
   MergeOutcome* = enum
@@ -88,6 +119,10 @@ type
     moSourceUnreadable = "source-unreadable"
     moRefusedNewerSchema = "refused-newer-schema"
     moRefusedNoHostDimension = "refused-no-host-dimension"
+    moRefusedIdentities = "refused-identities"
+      ## An identity row whose id does not match its content, two stores
+      ## holding different content under one id, or a ``strict`` export
+      ## (``hmac:`` ids), which joins nowhere outside itself.
     moRefusedOwners = "refused-owners"
       ## An owner the two stores disagree about: the same ``owner_uid``
       ## derived from two different principals (a hash collision), or a
@@ -99,7 +134,11 @@ type
     detail*: string
     usersAdded*: int64
     hostsAdded*: int64
-    hostProfilesAdded*: int64
+    hardwareIdentitiesAdded*: int64
+    hostHardwareAdded*: int64
+    repositoriesAdded*: int64
+    tasksAdded*: int64
+    projectsAdded*: int64
     runsAdded*: int64
     runEndsAdded*: int64
       ## ``run_ends`` rows (schema 10). A run's end record travels with the
@@ -120,7 +159,8 @@ type
 
 const
   mergedSpineTables* = [
-    "hosts", "host_profiles", "runs", runEndsTable, "executions",
+    "hosts", "hardware_identities", "host_hardware", "repositories", "tasks",
+    "projects", "runs", runEndsTable, "executions",
     "execution_cpu_profiles", "execution_memory_profiles", "ambient_samples"]
     ## In foreign-key order, parents first. ``extension_registry`` is
     ## absent by decision, not by omission — see the module comment.
@@ -207,7 +247,7 @@ proc hostDimensionDetail*(sourcePath: string): string =
     "select (select count(*) from executions where host_id not in " &
     "(select host_id from hosts)) + (select count(*) from runs where " &
     "host_id not in (select host_id from hosts)) + (select count(*) from " &
-    "host_profiles where host_id not in (select host_id from hosts)) + " &
+    "host_hardware where host_id not in (select host_id from hosts)) + " &
     "(select count(*) from ambient_samples where host_id not in " &
     "(select host_id from hosts));")
   if danglingHosts < 0:
@@ -216,7 +256,7 @@ proc hostDimensionDetail*(sourcePath: string): string =
     return $danglingHosts & " source row(s) name a host with no hosts row"
 
   let unqualified = scalarOf(sourcePath,
-    "select count(*) from executions where host_profile_id is null;")
+    "select count(*) from executions where hardware_id is null;")
   if unqualified < 0:
     return "source could not be read"
   if unqualified > 0:
@@ -224,8 +264,8 @@ proc hostDimensionDetail*(sourcePath: string): string =
 
   let danglingProfiles = scalarOf(sourcePath,
     "select count(*) from executions e where not exists (select 1 from " &
-    "host_profiles p where p.host_id = e.host_id and p.profile_id = " &
-    "e.host_profile_id);")
+    "host_hardware p where p.host_id = e.host_id and p.hardware_id = " &
+    "e.hardware_id);")
   if danglingProfiles < 0:
     return "source could not be read"
   if danglingProfiles > 0:
@@ -299,6 +339,166 @@ proc usersMergeStatement(): string =
     " then excluded.name_updated_at_unix_millis else " &
     "users.name_updated_at_unix_millis end;\n"
 
+type IdentityTable = object
+  ## One identity table: its key, its content columns, and which of them
+  ## are text (the only cells a redaction token can be in).
+  name: string
+  key: string
+  content: seq[string]
+  text: seq[string]
+
+const hardwareTextColumns = ["cpu_model", "disk_class", "fs_type", "arch",
+  "os", "os_version", "kernel_version", "virtualization", "cpu_share_group"]
+
+proc identityTables(): seq[IdentityTable] =
+  @[IdentityTable(name: "hardware_identities", key: "hardware_id",
+      content: @["cpu_model", "physical_cores", "logical_cores", "ram_bytes",
+        "swap_bytes", "disk_class", "fs_type", "arch", "os", "os_version",
+        "kernel_version", "virtualization", "cpu_share_group"],
+      text: @hardwareTextColumns),
+    IdentityTable(name: "repositories", key: "repository_id",
+      content: @["canonical_remote"], text: @["canonical_remote"]),
+    IdentityTable(name: "tasks", key: "task_id",
+      content: @["repository_id", "kind", "name"], text: @["kind", "name"]),
+    IdentityTable(name: "projects", key: "project_id",
+      content: @["name"], text: @["name"])]
+
+proc tokenExpression(alias: string; columns: openArray[string]): string =
+  ## True when any of ``columns`` holds a redaction token, anywhere in it.
+  var parts: seq[string] = @[]
+  for column in columns:
+    parts.add("instr(coalesce(" & alias & "." & column & ", ''), " &
+      encodeText(redactionTokenPrefix) & ") > 0")
+  "(" & parts.join(" or ") & ")"
+
+proc hasToken(value: string): bool =
+  redactionTokenPrefix in value
+
+proc recomputedId(table: string; fields: seq[string]): string =
+  ## The content address of one identity row from its content columns, in
+  ## ``identityTables`` order. Empty when the content cannot be read as
+  ## that table's (which refuses the merge like a mismatch).
+  try:
+    case table
+    of "hardware_identities":
+      profileHash(HardwareProfile(cpuModel: fields[0],
+        physicalCores: parseBiggestInt(fields[1]),
+        logicalCores: parseBiggestInt(fields[2]),
+        ramBytes: parseBiggestInt(fields[3]),
+        swapBytes: parseBiggestInt(fields[4]),
+        diskClass: parseEnum[DiskClass](fields[5]), fsType: fields[6],
+        arch: fields[7], os: fields[8], osVersion: fields[9],
+        kernelVersion: fields[10], virtualization: fields[11],
+        cpuShareGroup: fields[12]))
+    of "repositories":
+      if isCanonicalRemote(fields[0]): repositoryId(fields[0]) else: ""
+    of "tasks":
+      taskId(fields[0], fields[1], fields[2])
+    of "projects":
+      projectId(fields[0])
+    else: ""
+  except ValueError:
+    ""
+
+proc identityDetail*(destinationPath, sourcePath: string): string =
+  ## Empty means the source's identity rows can be merged. Anything else is
+  ## the text of the refusal; see the module header for the three rules.
+  let manifest = readExportManifest(sourcePath)
+  if manifest.ok and manifest.policy == rpStrict:
+    return "the source is a strict export: its ids are keyed hashes that " &
+      "join within the export and nowhere else"
+  let hmacIds = scalarOf(sourcePath,
+    "select (select count(*) from repositories where " &
+    "substr(repository_id, 1, 5) = 'hmac:') + (select count(*) from tasks " &
+    "where substr(task_id, 1, 5) = 'hmac:' or substr(repository_id, 1, 5) " &
+    "= 'hmac:') + (select count(*) from projects where substr(project_id, " &
+    "1, 5) = 'hmac:') + (select count(*) from executions where " &
+    "substr(task_id, 1, 5) = 'hmac:') + (select count(*) from runs where " &
+    "substr(project_id, 1, 5) = 'hmac:');")
+  if hmacIds < 0:
+    return "source identities could not be read"
+  if hmacIds > 0:
+    return $hmacIds & " source row(s) hold keyed (hmac:) ids, which only a " &
+      "strict export writes"
+  var mismatched: seq[string] = @[]
+  for table in identityTables():
+    var columns = @["hex(" & table.key & ")"]
+    for column in table.content:
+      columns.add("'x' || hex(cast(" & column & " as blob))")
+    let outcome = runSqlite(sourcePath, "select " & columns.join(" || '|' || ") &
+      " from " & table.name & ";")
+    if not outcome.ok:
+      return "source identities could not be read"
+    for line in outcome.output.splitLines():
+      if line.len == 0:
+        continue
+      let parts = line.split('|')
+      if parts.len != table.content.len + 1:
+        return "source identities could not be read"
+      var fields: seq[string] = @[]
+      var token = false
+      try:
+        for part in parts[1 .. ^1]:
+          fields.add(parseHexStr(part[1 .. ^1]))
+          if hasToken(fields[^1]):
+            token = true
+        let id = parseHexStr(parts[0])
+        if token:
+          continue
+        if recomputedId(table.name, fields) != id:
+          mismatched.add(table.name & " " & id)
+      except ValueError:
+        return "source identities could not be read"
+  if mismatched.len > 0:
+    return $mismatched.len & " source identity row(s) do not match their " &
+      "content: " & mismatched[0 ..< min(5, mismatched.len)].join("; ")
+  let attach = "attach database " & encodeText(sourcePath) & " as src;\n"
+  for table in identityTables():
+    var differs: seq[string] = @[]
+    for column in table.content:
+      differs.add("m." & column & " is not s." & column)
+    let collisions = linesOf(destinationPath, attach &
+      "select m." & table.key & " from main." & table.name & " m join src." &
+      table.name & " s on s." & table.key & " = m." & table.key & " where (" &
+      differs.join(" or ") & ") and not " & tokenExpression("m", table.text) &
+      " and not " & tokenExpression("s", table.text) & " order by 1;")
+    if collisions.len > 0:
+      return "identity collision: " & $collisions.len & " " & table.name &
+        " id(s) name different content in each store (" &
+        collisions[0 ..< min(5, collisions.len)].join("; ") & ")"
+  ""
+
+proc identityMergeStatement(table: IdentityTable): string =
+  ## Source identity rows into the destination: insert-or-ignore, except
+  ## that a token-free row replaces one held only with redaction tokens.
+  var assignments: seq[string] = @[]
+  for column in table.content:
+    assignments.add(column & " = excluded." & column)
+  let columns = @[table.key] & table.content
+  "insert into main." & table.name & " (" & columns.join(", ") & ") select " &
+    columns.join(", ") & " from src." & table.name & " where true " &
+    "on conflict (" & table.key & ") do update set " &
+    assignments.join(", ") & " where " &
+    tokenExpression(table.name, table.text) & " and not " &
+    tokenExpression("excluded", table.text) & ";\n"
+
+proc hostsMergeStatement(): string =
+  ## ``created_at`` the earlier of the two; ``last_boot_id`` never taken
+  ## from a source, and empty (unknown) on a host new to the receiver.
+  "insert into main.hosts (host_id, created_at_unix_millis, last_boot_id) " &
+    "select host_id, created_at_unix_millis, '' from src.hosts where true " &
+    "on conflict (host_id) do update set created_at_unix_millis = " &
+    "min(hosts.created_at_unix_millis, excluded.created_at_unix_millis);\n"
+
+proc hostHardwareMergeStatement(): string =
+  ## A pair seen by both stores keeps the earlier ``first_seen_at``.
+  "insert into main.host_hardware (host_id, hardware_id, " &
+    "first_seen_at_unix_millis) select host_id, hardware_id, " &
+    "first_seen_at_unix_millis from src.host_hardware where true " &
+    "on conflict (host_id, hardware_id) do update set " &
+    "first_seen_at_unix_millis = min(host_hardware.first_seen_at_unix_millis, " &
+    "excluded.first_seen_at_unix_millis);\n"
+
 proc sourceExtensionTables*(sourcePath: string): seq[string] =
   ## Every extension table the SOURCE holds, discovered from its schema
   ## rather than from its registry.
@@ -368,7 +568,7 @@ proc mergeObservationStore*(destination: ObservationStore;
                             sourcePath: string): MergeReport =
   ## Unions ``sourcePath`` into ``destination``. Never raises.
   result = MergeReport(outcome: moFailed, detail: "", hostsAdded: 0,
-    hostProfilesAdded: 0, runsAdded: 0, executionsAdded: 0,
+    runsAdded: 0, executionsAdded: 0,
     ambientSamplesAdded: 0, extensionRowsAdded: 0, carriedRowsAdded: 0,
     knownExtensions: @[], carriedExtensions: @[])
 
@@ -429,6 +629,13 @@ proc mergeObservationStore*(destination: ObservationStore;
     result.detail = dimension
     return
 
+  let identities = identityDetail(destination.path, sourcePath)
+  if identities.len > 0:
+    # REFUSED BEFORE ANYTHING IS WRITTEN, like the host dimension above.
+    result.outcome = moRefusedIdentities
+    result.detail = identities
+    return
+
   let owners = ownerDetail(destination.path, sourcePath)
   if owners.len > 0:
     # REFUSED BEFORE ANYTHING IS WRITTEN, like the host dimension above.
@@ -458,7 +665,21 @@ proc mergeObservationStore*(destination: ObservationStore;
   # OWNERS FIRST: an execution naming an owner with no `users` row is
   # refused by the destination's schema.
   sql.add(usersMergeStatement())
+  var identityByName = initTable[string, IdentityTable]()
+  for table in identityTables():
+    identityByName[table.name] = table
   for table in mergedSpineTables:
+    case table
+    of "hosts":
+      sql.add(hostsMergeStatement())
+      continue
+    of "host_hardware":
+      sql.add(hostHardwareMergeStatement())
+      continue
+    else:
+      if identityByName.hasKey(table):
+        sql.add(identityMergeStatement(identityByName[table]))
+        continue
     let columns = sharedColumns(destinationColumnsByTable.getOrDefault(table),
                                 sourceColumnsByTable.getOrDefault(table))
     if columns.len == 0:
@@ -524,7 +745,11 @@ proc mergeObservationStore*(destination: ObservationStore;
     let added = after[i + 1] - before[i + 1]
     case table
     of "hosts": result.hostsAdded = added
-    of "host_profiles": result.hostProfilesAdded = added
+    of "hardware_identities": result.hardwareIdentitiesAdded = added
+    of "host_hardware": result.hostHardwareAdded = added
+    of "repositories": result.repositoriesAdded = added
+    of "tasks": result.tasksAdded = added
+    of "projects": result.projectsAdded = added
     of "runs": result.runsAdded = added
     of runEndsTable: result.runEndsAdded = added
     of "executions": result.executionsAdded = added
