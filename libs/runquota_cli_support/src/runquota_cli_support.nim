@@ -1606,7 +1606,12 @@ proc runThinApp*(programName: string): int =
       else:
         discard
     except CatchableError as error:
-      echo error.msg
+      # An error is never on stdout as text: a `--json` caller parses
+      # stdout, and "Permission denied" there was no parseable output. It
+      # gets the error as JSON; everyone gets the message on stderr.
+      if "--json" in args:
+        echo $(%*{"error": error.msg})
+      stderr.writeLine(error.msg)
       return 1
   echo renderUsage(programName)
   0

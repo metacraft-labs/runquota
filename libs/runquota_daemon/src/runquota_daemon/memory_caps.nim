@@ -58,14 +58,19 @@ proc effectiveFactorMilli*(configured: uint32): uint32 =
   if configured == 0'u32: DefaultMemoryCapFactorMilli else: configured
 
 proc grantMemoryCap*(maxPeakBytes, declaredBytes, budgetBytes,
-                     othersBytes: uint64; factorMilli: uint32): GrantMemoryCap =
+                     othersBytes: uint64; factorMilli: uint32;
+                     recordedFinishes = MinLearnedCapFinishes): GrantMemoryCap =
   ## The cap of a host lease with a memory dimension, from the command's
   ## largest successful peak (M), its declared cap (D), the target machine's
   ## memory budget (B) and the memory every OTHER lease on that machine holds
   ## at the grant (H):
   ##
-  ## * M > 0: min(B, max(⌈f × M⌉, D)), basis `learned`, or `declared` when D
-  ##   is the larger;
+  ## * M > 0 and at least `MinLearnedCapFinishes` finishes recorded:
+  ##   min(B, max(⌈f × M⌉, 1 GiB, D)), basis `learned`, or `declared` when D
+  ##   is the larger. The 1 GiB floor (`MinLearnedMemoryCapBytes`) and the
+  ##   finish count keep a peak from a run that did no work (an incremental
+  ##   compiler finding everything fresh) from capping the next real one;
+  ## * M > 0 with fewer finishes recorded: as if M were 0, below;
   ## * M = 0, D > 0: min(B, max(D, B − H)), basis `declared` when D is the
   ##   larger and `budget` otherwise -- a declaration only ever raises a cap;
   ## * otherwise B − H, basis `budget`: the memory admission had not promised
@@ -76,8 +81,8 @@ proc grantMemoryCap*(maxPeakBytes, declaredBytes, budgetBytes,
   let factor = effectiveFactorMilli(factorMilli)
   result = GrantMemoryCap(known: true, previousMaxBytes: maxPeakBytes,
     factorMilli: factor, budgetBytes: budgetBytes)
-  if maxPeakBytes > 0'u64:
-    let learned = learnedCapBytes(maxPeakBytes, factor)
+  if maxPeakBytes > 0'u64 and recordedFinishes >= MinLearnedCapFinishes:
+    let learned = max(learnedCapBytes(maxPeakBytes, factor), MinLearnedMemoryCapBytes)
     if declaredBytes > learned:
       result.capBytes = min(budgetBytes, declaredBytes)
       result.basis = mcbDeclared

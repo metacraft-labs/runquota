@@ -4395,6 +4395,7 @@ proc leaseMemoryCap(daemon: RunQuotaDaemon; lease: LeaseRow;
   if not daemon.machineFor(lease.resources.resolvedMachineId(), machine):
     return GrantMemoryCap(known: false)
   var maxPeak = 0'u64
+  var finishes = 0'u32
   var declared = 0'u64
   if lease.commandStatsId.len > 0:
     if daemon.sessions.hasKey(lease.sessionId.value):
@@ -4403,11 +4404,12 @@ proc leaseMemoryCap(daemon: RunQuotaDaemon; lease: LeaseRow;
         lease.commandStatsId)
       if daemon.estimates.hasKey(key):
         maxPeak = daemon.estimates[key].maxObservedPeakBytes
+        finishes = daemon.estimates[key].sampleCount
     let declaration = estimateTableKey(DeclarationScope, lease.commandStatsId)
     if daemon.estimates.hasKey(declaration):
       declared = daemon.estimates[declaration].declaredCapBytes
   grantMemoryCap(maxPeak, declared, machine.memoryBytes.value,
-    othersMemoryBytes, daemon.config.memoryCapFactorMilli)
+    othersMemoryBytes, daemon.config.memoryCapFactorMilli, finishes)
 
 proc machineMemoryHeld(daemon: RunQuotaDaemon; lease: LeaseRow): uint64 =
   ## What the leases holding memory on `lease`'s machine charge to its

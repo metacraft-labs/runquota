@@ -64,10 +64,13 @@ when defined(posix):
       var client = connectDefault()
       defer: client.close()
       var session = client.registerSession(SessionName, "0")
-      var first = session.grantOf("grow")
-      first.finishWith(succeeded(), peakBytes = 1'u64 * GiB,
-        capBlock = measured(first.memoryCap.capBytes, 1'u64 * GiB,
-          first.memoryCap.basis))
+      # A learned cap arms only after `MinLearnedCapFinishes` recorded
+      # finishes (one no-op success is no bound on the next run).
+      for i in 1 .. int(MinLearnedCapFinishes):
+        var first = session.grantOf("grow")
+        first.finishWith(succeeded(), peakBytes = 1'u64 * GiB,
+          capBlock = measured(first.memoryCap.capBytes, 1'u64 * GiB,
+            first.memoryCap.basis))
       check session.capOf("grow").capBytes == 2'u64 * GiB
 
       let declared = daemon.rqmCli(["expect-growth", "grow", "--to", "8G"])
