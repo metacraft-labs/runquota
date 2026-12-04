@@ -25,6 +25,9 @@
 ## private mount namespace, so names (`ci`, `member`) resolve as on a real
 ## host; nothing outside the namespace sees them. No root and no persistent
 ## change on the host: the namespace ends with the test.
+## `newuidmap(1)` refuses a process whose real gid is not its account's
+## primary group, so when it differs (`sg`, `newgrp`, a session started with
+## another gid) `unshare` is started under `sg <primary group>`.
 ##
 ## NSCD IS HIDDEN TOO. glibc asks the name service cache daemon before it
 ## reads `/etc/group`, and a host's nscd (the NixOS default,
@@ -142,12 +145,40 @@ proc enterAccountsHost*(scenario: string; extraEnv: openArray[(string,
     for (key, value) in extraEnv:
       env[key] = value
     let count = min(min(uids.count, gids.count), 65536) - 1
-    let process = startProcess(tool("unshare"), args = [
-        "--user", "--map-root-user",
-        "--map-users=1:" & $uids.start & ":" & $count,
-        "--map-groups=1:" & $gids.start & ":" & $count,
-        "--setgroups=allow", "--mount", "--fork", "--",
-        getAppFilename()],
+    var exe = tool("unshare")
+    var args = @["--user", "--map-root-user",
+      "--map-users=1:" & $uids.start & ":" & $count,
+      "--map-groups=1:" & $gids.start & ":" & $count,
+      "--setgroups=allow", "--mount", "--fork", "--",
+      getAppFilename()]
+    # BACK TO THE ACCOUNT'S PRIMARY GROUP FIRST. `newuidmap(1)` refuses a
+    # target process whose real gid is not its account's primary group
+    # ("Target process is owned by a different user"), which is every
+    # process started under `sg <group>` or `newgrp`, and every process of a
+    # session whose login gives it another primary gid (an agent session
+    # here runs with gid `runquota`). Nothing about the scenario depends on
+    # the gid outside the namespace, so the harness asks `sg(1)` for the
+    # account's own primary group -- which needs no password -- and runs
+    # `unshare` under it, rather than failing for a reason unrelated to
+    # class sockets. `sg` keeps the environment, except that the dynamic
+    # loader drops `LD_*` across its set-user-id exec; the scenario needs
+    # none of them.
+    let entry = getpwuid(getuid())
+    if entry != nil and getgid() != entry.pw_gid:
+      let primary = getgrgid(entry.pw_gid)
+      let sg = tool("sg")
+      if primary == nil or sg.len == 0:
+        return (code: 1, output: "PREREQUISITE MISSING: this process's " &
+          "real gid " & $getgid() & " is not its account's primary group " &
+          $entry.pw_gid & ", which newuidmap(1) refuses, and " &
+          (if sg.len == 0: "sg(1) is not installed to switch back"
+           else: "that group has no name for sg(1)") &
+          "; run the test from a process whose real gid is the primary group")
+      var command = @[exe]
+      command.add(args)
+      args = @[$primary.gr_name, "-c", quoteShellCommand(command)]
+      exe = sg
+    let process = startProcess(exe, args = args,
       env = env, options = {poStdErrToStdOut})
     let output = process.outputStream.readAll()
     let code = process.waitForExit()
