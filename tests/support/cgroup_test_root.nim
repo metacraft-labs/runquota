@@ -32,6 +32,18 @@ when defined(linux):
     ## `delegatedTestRoot` then checks against this process's limits itself.
     ""
 
+  proc forTest(launcherReason: string): string =
+    ## A launcher's refusal, reworded for a skipped test: the launcher's
+    ## refusals end by saying what happens to its tree ("the tree runs in
+    ## the launcher's cgroup, under the limit"), which is not what happens
+    ## to a test that has no root -- it is skipped. That clause is replaced.
+    const consequence = "the tree runs in the launcher's cgroup"
+    var text = launcherReason
+    let at = text.find(consequence)
+    if at >= 0:
+      text = text[0 ..< at].strip(leading = false, chars = {' ', ';', ','})
+    text & "; so this test has no cgroup root and is skipped"
+
   proc delegatedTestRoot*(reason: var string; checkLimits = true): string =
     ## A fresh, test-owned root, or "" with `reason` when this host gives
     ## the user no delegated cgroup v2 subtree with the cpu controller (a CI
@@ -75,8 +87,7 @@ when defined(linux):
       let held = resolveCgroupRoot("", own, uid, hostSwitchOn = true,
         agentScope = getEnv(AgentSessionScopeEnvVar).strip())
       if not held.usable:
-        reason = "this test runs under a limited cgroup it cannot place " &
-          "a test root in: " & held.reason
+        reason = forTest(held.reason)
         return ""
       if held.holder.len > 0:
         var problem = ""
@@ -84,7 +95,7 @@ when defined(linux):
           holderLimit: held.holderLimit, cpuWeight: cpuWeightFor(
             sessionPriorityNormal))
         if not prepareHolder(holderTarget, problem):
-          reason = problem
+          reason = forTest(problem)
           return ""
         parent = held.holder
         # Inside a delegated unit the payload's cgroups carry no unit
