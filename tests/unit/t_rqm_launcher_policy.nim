@@ -13,8 +13,10 @@
 ## * `memoryCapNotEnforced`: a cap that applies and that the platform layer
 ##   did not put in place is said ("memory cap not enforced: <why>", the
 ##   launch's reason or the platform's missing mechanism); nothing is said
-##   when it was applied or nothing applied. Mutation: answer "" always (the
-##   state every launcher was in before this note existed).
+##   when it was applied or nothing applied, nor for an advisory cap, which
+##   asks for no enforcement. Mutations: answer "" always (the state every
+##   launcher was in before this note existed); ignore the action (an
+##   advisory launch then says "not enforced" on every lease).
 ## * `finishOutcome`: a cap kill with kill evidence is `lfCapExceeded`, an
 ##   outside OOM kill is `lfOomKilled`, either without evidence is not
 ##   stated, and a cap kill the launch did not measure is not named a cap
@@ -195,6 +197,25 @@ suite "memoryCapNotEnforced":
     let lifted = resolveMemoryCap(learnedGrant, mcmKill, "off", false)
     check memoryCapNotEnforced(lifted, LaunchResult()).startsWith(
       "memory cap not measured: ")
+
+  test "an advisory cap is never said to be not enforced":
+    # Advisory asks for no enforcement, so a launch that could not put the
+    # cap in place has failed at nothing: neither the caller's choice
+    # (`RUNQUOTA_MEMORY_CAP=advisory`) nor the host file's mode says so.
+    let noRoot = LaunchResult(memoryCapApplied: false,
+      memoryCapProblem: "no cgroup root")
+    for r in [resolveMemoryCap(learnedGrant, mcmKill, "advisory", false),
+              resolveMemoryCap(learnedGrant, mcmAdvisory, "", false),
+              resolveMemoryCap(learnedGrant, mcmAdvisory, "1G", false),
+              resolveMemoryCap(learnedGrant, mcmAdvisory, "off", false)]:
+      check r.action == mcaAdvisory
+      check r.applies
+      check memoryCapNotEnforced(r, noRoot) == ""
+      check memoryCapNotEnforced(r, LaunchResult()) == ""
+    # The same grant in kill mode, chosen the same way, is still said.
+    check memoryCapNotEnforced(
+      resolveMemoryCap(learnedGrant, mcmAdvisory, "kill", false), noRoot) ==
+      "memory cap not enforced: no cgroup root"
 
   test "nothing to say when it was applied, or when nothing applied":
     let capped = resolveMemoryCap(learnedGrant, mcmKill, "", false)

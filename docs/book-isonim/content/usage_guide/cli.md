@@ -537,9 +537,12 @@ cap; the kernel kills the whole tree, and only it, when it passes the cap. On
 can pass unseen. On **Windows** the tree's Job Object carries a commit limit
 at the cap and the launcher terminates the job when it reaches it; commit is
 not resident memory, so the same cap is stricter there. Where a cap applies
-and the launcher could not put it in place (Linux without a cgroup root, a
-tree outside its Job Object), it says so on stderr as the command starts — `memory cap not
-enforced: <why>` — and the command runs uncapped.
+in `kill` mode and the launcher could not put it in place (Linux without a
+cgroup root, a tree outside its Job Object), it says so on stderr as the
+command starts — `memory cap not enforced: <why>` — and the command runs
+uncapped. An `advisory` cap asks for no enforcement, so the launcher prints
+nothing about it, whether the host file, `RUNQUOTA_MEMORY_CAP=advisory` or
+the narrowed default chose it.
 
 
 ## `runquota expect-growth`

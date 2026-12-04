@@ -174,8 +174,9 @@ proc platformMemoryCapGap(): string =
 proc memoryCapNotEnforced*(resolution: MemoryCapResolution;
                            launch: LaunchResult): string =
   ## "memory cap not enforced: <why>" when the launch was asked to apply a
-  ## cap (or to measure a lifted run, "memory cap not measured: <why>") and
-  ## the platform layer did not; "" when it did, or when nothing was asked.
+  ## kill-mode cap (or to measure a lifted run of a kill-mode host, "memory
+  ## cap not measured: <why>") and the platform layer did not; "" when it
+  ## did, when nothing was asked, or when the cap is advisory.
   ##
   ## SAID, NEVER SILENT. A cap the host file turned on and the grant
   ## carried, but that nothing enforces, is the state a user must be able
@@ -184,8 +185,16 @@ proc memoryCapNotEnforced*(resolution: MemoryCapResolution;
   ## (the tree runs regardless), exactly as an unenforceable `--cap` does.
   ## The reason is the launch's own (`LaunchResult.memoryCapProblem`), or,
   ## where the platform has no mechanism yet, that it has none.
+  ##
+  ## ONLY FOR KILL MODE. An advisory cap asks for no enforcement, whether
+  ## the caller chose it (`RUNQUOTA_MEMORY_CAP=advisory`), the host file
+  ## did, or the launcher narrowed a default to it, so a launch that could
+  ## not put it in place has failed at nothing the caller asked for and
+  ## says nothing; otherwise every leased step on a host without a cgroup
+  ## root would print a failure for a requested mode. The capability record
+  ## (`runquota status`) still says what the host cannot do.
   if resolution.error.len > 0 or not resolution.applies or
-      launch.memoryCapApplied:
+      resolution.action == mcaAdvisory or launch.memoryCapApplied:
     return ""
   var why =
     if launch.memoryCapProblem.len > 0: launch.memoryCapProblem
