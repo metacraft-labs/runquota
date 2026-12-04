@@ -276,10 +276,13 @@ proc close*(client: var RunQuotaClient) =
     client.connection.close()
   client.state = csClosed
 
-proc connect*(endpoint: Endpoint; clientName = "runquota-nim";
-              clientVersion = "0.1.0"): RunQuotaClient =
+proc helloOver(connection: LocalConnection; clientName, clientVersion: string;
+               helloTimeoutMs: int): RunQuotaClient =
+  ## The Hello on a connection already made, bounded by `helloTimeoutMs`
+  ## (`0`: unbounded). `connect` and `probeEndpoint` share it, so a probe
+  ## says exactly what every client says.
   result = RunQuotaClient(
-    connection: connectEndpoint(endpoint),
+    connection: connection,
     nextRequestId: 0'u64,
     state: csConnected,
     daemonId: 0'u64,
@@ -336,8 +339,8 @@ proc connect*(endpoint: Endpoint; clientName = "runquota-nim";
   # original exception propagates unchanged.
   var established = false
   try:
-    let requestId = result.requestFrame(rqHello, encodeHello(hello), handshakeTimeoutMs())
-    let frame = result.readResponse(requestId, handshakeTimeoutMs())
+    let requestId = result.requestFrame(rqHello, encodeHello(hello), helloTimeoutMs)
+    let frame = result.readResponse(requestId, helloTimeoutMs)
     if frame.header.messageKind != rqHelloOk:
       result.lastDiagnostic = diagnostic(diagProtocol, "daemon did not answer Hello with HelloOk")
       raise newException(RunQuotaClientError, result.lastDiagnostic.message)
@@ -355,6 +358,11 @@ proc connect*(endpoint: Endpoint; clientName = "runquota-nim";
   finally:
     if not established:
       result.close()
+
+proc connect*(endpoint: Endpoint; clientName = "runquota-nim";
+              clientVersion = "0.1.0"): RunQuotaClient =
+  helloOver(connectEndpoint(endpoint), clientName, clientVersion,
+    handshakeTimeoutMs())
 
 # ---------------------------------------------------------------------------
 # Which socket: the shared one, or the socket of the class `RUNQUOTA_CLASS`
@@ -2244,6 +2252,44 @@ proc daemonReachable*(endpoint: Endpoint): bool =
     true
   except CatchableError:
     false
+
+type
+  EndpointProbe* = enum
+    ## What one connection attempt learned about the daemon at an endpoint.
+    probeNobodyListens
+      ## The connection could not be made: no daemon is bound there (a
+      ## socket file a dead daemon left behind refuses the connection too),
+      ## or the endpoint is one this client refuses to connect through, the
+      ## same failures that make `daemonReachable` answer false.
+    probeAnswered
+      ## A daemon accepted the connection and answered the Hello.
+    probeSilent
+      ## Something accepted the connection but the Hello was not answered
+      ## within the bound: a daemon that is wedged, still busy, or closing
+      ## connections because it is about to exit. Still there.
+
+proc probeEndpoint*(endpoint: Endpoint; withinMs: int): EndpointProbe =
+  ## Connect, say Hello and close, waiting for the answer at most
+  ## `withinMs` (at least 1 ms) and never longer than the handshake bound
+  ## every client uses. Unlike `daemonReachable`, it tells a daemon that
+  ## is gone from one that is there and does not answer in time: a caller
+  ## waiting for a daemon to go must not take the second for the first.
+  var connection: LocalConnection
+  try:
+    connection = connectEndpoint(endpoint)
+  except CatchableError:
+    return probeNobodyListens
+  let usual = handshakeTimeoutMs()
+  let bound =
+    if usual == 0: max(withinMs, 1)   # `0` is "unbounded"; the caller is not
+    else: clamp(withinMs, 1, usual)
+  try:
+    var client = helloOver(connection, "runquota-nim", "0.1.0", bound)
+    client.close()
+    probeAnswered
+  except CatchableError:
+    # `helloOver` closed the connection on its way out.
+    probeSilent
 
 proc flushStandaloneAtExit*(capture: var StandaloneCapture;
                             endpoint: Endpoint): StandaloneFlushReason =

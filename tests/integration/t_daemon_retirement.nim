@@ -299,6 +299,9 @@ suite "daemon retirement":
     defer: delEnv("RUNQUOTA_SOCKET")
 
     var daemon = startDaemon(socket, state)
+    # A running daemon answers a probe: the one `daemon stop --wait` uses to
+    # tell it from a daemon that is gone.
+    check probeEndpoint(endpointForPath(socket), 5_000) == probeAnswered
     # The digest the daemon took of ITSELF at start is the digest of the file
     # this suite started: the identity a client compares is real.
     let image = imageDigestOf(daemonPath())

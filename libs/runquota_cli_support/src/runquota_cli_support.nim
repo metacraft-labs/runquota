@@ -704,9 +704,22 @@ proc runDaemonStop*(args: seq[string]): int =
   if not wait:
     return 0
   # The probes back off so that they cannot keep the daemon busy themselves:
-  # see `runquota_cli_support/stop_wait`.
+  # see `runquota_cli_support/stop_wait`. Each is bounded by the time left,
+  # and a daemon that accepts the connection but does not answer in that
+  # time is still there: only nobody accepting it means it has stopped.
+  #
+  # Whether the daemon ANSWERED at any point, not only at the last probe,
+  # decides the message: the last probe falls on the deadline with no time
+  # left, so a daemon that is merely held open by its clients times out there
+  # too.
+  var everAnswered = false
   let stopped = waitUntilUnreachable(
-    stillAnswers = proc(): bool = daemonReachable(endpoint),
+    stillAnswers = proc(remainingMillis: int64): bool =
+      let probe = probeEndpoint(endpoint,
+        int(min(remainingMillis, int64(high(int32)))))
+      if probe == probeAnswered:
+        everAnswered = true
+      probe != probeNobodyListens,
     timeoutMillis = secondsToMillis(int64(timeoutSeconds)),
     nowMillis = proc(): int64 = getMonoTime().ticks div 1_000_000,
     pause = proc(millis: int64) =
@@ -714,8 +727,13 @@ proc runDaemonStop*(args: seq[string]): int =
   if stopped:
     echo "runquotad (pid " & $answer.daemonProcessId & ") has stopped"
     return 0
-  echo "runquotad (pid " & $answer.daemonProcessId & ") still answers " &
-    "after " & $timeoutSeconds & "s: clients are still connected to it"
+  if not everAnswered:
+    echo "runquotad (pid " & $answer.daemonProcessId & ") still accepts " &
+      "connections after " & $timeoutSeconds & "s but answered none of " &
+      "them in time"
+  else:
+    echo "runquotad (pid " & $answer.daemonProcessId & ") still answers " &
+      "after " & $timeoutSeconds & "s: clients are still connected to it"
   return daemonStopNotReachedExitCode
 
 proc runDaemonStart(daemonArgs: seq[string]): int =

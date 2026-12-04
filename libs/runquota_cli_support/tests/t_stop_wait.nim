@@ -37,12 +37,15 @@ type
     exited: bool
     probes: int
     probeTimes: seq[int64]
+    remainings: seq[int64]
+      ## The budget each probe was told was left.
 
 proc run(daemon: ModelDaemon; timeoutMillis: int64;
          elapsed: var int64): bool =
   var clock = 0'i64
-  let stillAnswers = proc(): bool =
+  let stillAnswers = proc(remainingMillis: int64): bool =
     let now = clock
+    daemon.remainings.add(remainingMillis)
     if not daemon.exited and not daemon.heldByClient and
         now - daemon.lastCloseAt >= daemon.countOutMillis:
       # Nothing has been counted since the last close was counted out: the
@@ -99,6 +102,11 @@ suite "daemon stop --wait probing":
     check not daemon.run(60_000, elapsed)
     check elapsed == 60_000
     check daemon.probeTimes[^1] == 60_000
+    # Every probe is told what is left of the budget, so it can bound its
+    # own wait by it, and the last one is told nothing is.
+    for i, at in daemon.probeTimes:
+      check daemon.remainings[i] == 60_000 - at
+    check daemon.remainings[^1] == 0
     # Logarithmic, not one probe per 100 ms.
     check daemon.probes <= 12
 
@@ -119,7 +127,7 @@ suite "daemon stop --wait probing":
     # from zero: the daemon goes 700 ms in, and the wait reports it at the
     # probe that falls there.
     var clock = 1_000_000_000'i64
-    let stillAnswers = proc(): bool =
+    let stillAnswers = proc(remainingMillis: int64): bool =
       if clock - 1_000_000_000 >= 700: return false
       true
     check waitUntilUnreachable(stillAnswers, high(int64),

@@ -46,12 +46,14 @@ proc secondsToMillis*(seconds: int64): int64 =
   elif seconds > high(int64) div 1000: high(int64)
   else: seconds * 1000
 
-proc waitUntilUnreachable*(stillAnswers: proc(): bool;
+proc waitUntilUnreachable*(stillAnswers: proc(remainingMillis: int64): bool;
                            timeoutMillis: int64;
                            nowMillis: proc(): int64;
                            pause: proc(millis: int64)): bool =
   ## Probe with `stillAnswers` until it reports false (returns true: the
-  ## daemon has stopped) or `timeoutMillis` has passed (returns false). The
+  ## daemon has stopped) or `timeoutMillis` has passed (returns false).
+  ## Each probe is told how much of the budget is left, so that it can bound
+  ## its own wait by it and the whole call stays within `timeoutMillis`. The
   ## first probe is immediate, the last one falls on the deadline, and the
   ## gap in between doubles from `firstStopWaitGapMillis`. `nowMillis` is a
   ## monotonic clock and `pause` sleeps; both are parameters so the schedule
@@ -64,7 +66,7 @@ proc waitUntilUnreachable*(stillAnswers: proc(): bool;
     if budget > high(int64) - start: high(int64) else: start + budget
   var gap = int64(firstStopWaitGapMillis)
   while true:
-    if not stillAnswers():
+    if not stillAnswers(max(deadline - nowMillis(), 0)):
       return true
     let remaining = deadline - nowMillis()
     if remaining <= 0:
