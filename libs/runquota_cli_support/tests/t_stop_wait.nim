@@ -126,3 +126,15 @@ suite "daemon stop --wait probing":
       nowMillis = proc(): int64 = clock,
       pause = proc(millis: int64) = clock += millis)
     check clock - 1_000_000_000 == 700
+
+  test "a pause longer than one sleep can take is slept in pieces":
+    var pieces: seq[int] = @[]
+    sleepInPieces(3 * longestSingleSleepMillis + 5,
+      proc(piece: int) = pieces.add(piece))
+    check pieces == @[int(high(int32)), int(high(int32)), int(high(int32)), 5]
+    pieces.setLen(0)
+    sleepInPieces(250, proc(piece: int) = pieces.add(piece))
+    check pieces == @[250]
+    pieces.setLen(0)
+    sleepInPieces(0, proc(piece: int) = pieces.add(piece))
+    check pieces.len == 0

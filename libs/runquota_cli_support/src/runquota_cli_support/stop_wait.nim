@@ -24,6 +24,21 @@ const
   firstStopWaitGapMillis* = 100
     ## The gap before the second probe; each later gap doubles.
 
+const
+  longestSingleSleepMillis* = int64(high(int32))
+    ## `os.sleep` on Windows narrows its argument to an `int32` and raises a
+    ## RangeDefect above it, and an uncapped gap gets there about 39 days
+    ## into a wait. Longer pauses are slept in pieces of at most this.
+
+proc sleepInPieces*(millis: int64; sleepOnce: proc(millis: int)) =
+  ## Sleep `millis` through `sleepOnce`, never asking it for more than
+  ## `longestSingleSleepMillis` at a time.
+  var left = millis
+  while left > 0:
+    let piece = min(left, longestSingleSleepMillis)
+    sleepOnce(int(piece))
+    left -= piece
+
 proc secondsToMillis*(seconds: int64): int64 =
   ## `--timeout` in milliseconds, saturating instead of overflowing for a
   ## number of seconds no wait could outlast.

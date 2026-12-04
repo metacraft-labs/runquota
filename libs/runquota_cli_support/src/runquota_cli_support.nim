@@ -709,7 +709,8 @@ proc runDaemonStop*(args: seq[string]): int =
     stillAnswers = proc(): bool = daemonReachable(endpoint),
     timeoutMillis = secondsToMillis(int64(timeoutSeconds)),
     nowMillis = proc(): int64 = getMonoTime().ticks div 1_000_000,
-    pause = proc(millis: int64) = sleep(int(millis)))
+    pause = proc(millis: int64) =
+      sleepInPieces(millis, proc(piece: int) = sleep(piece)))
   if stopped:
     echo "runquotad (pid " & $answer.daemonProcessId & ") has stopped"
     return 0
