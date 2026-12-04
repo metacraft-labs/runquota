@@ -1023,21 +1023,27 @@ The policies are `CLI/stats.md`'s `--redact=none|default|strict`:
 | `users.name` | | ✓ | ✓ |
 | `carried_extension_rows.payload` | | ✓ | ✓ |
 | `runs.git_commit`, `runs.profile` | | | ✓ |
-| non-key text in `ext_*` tables | | | ✓ |
+| non-key text in `ext_*` tables | | ✓ | ✓ |
 
 Two rules explain the shape of that table. Path redaction is **value-shaped**:
 a path can appear in any text cell, including columns the specification says
 are not paths, so it is applied to every table discovered from `sqlite_master`
 rather than to a list of columns somebody expected paths in. Everything else is
-**column-shaped**, and only for spine columns RunQuota owns and can classify —
-extensions are opaque to RunQuota, which forbids it from deciding that a product's own column is a branch name, so
-`strict` resolves that by redacting all of them and `default` by redacting none
-of them, which is a visible hole rather than a silent one.
+**column-shaped**, and only for spine columns RunQuota owns and can classify.
 
-`carried_extension_rows.payload` is redacted from `default` upward because it
-is a hex rendering of another machine's row: the scanner is structurally blind
-inside it, and blindness at a trust boundary resolves to redaction rather than
-to "no paths were found".
+Extensions are opaque to RunQuota, which forbids it from deciding that a
+product's own column holds a branch name or a command line. That blindness
+resolves to redaction: replacing a value wholesale without reading it is not
+interpreting it, so both `default` and `strict` replace every non-key text
+value of an `ext_*` table with an `extension` token. A path scan alone would
+not do, because a branch name or a command line need not contain a separator.
+The join keys (`host_id`, `execution_id`) are kept, and integers and reals are
+untouched, as everywhere else.
+
+`carried_extension_rows.payload` is redacted from `default` upward by the same
+rule: it is a hex rendering of another machine's row, so even the path scanner
+is structurally blind inside it, and blindness at a trust boundary resolves to
+redaction rather than to "no paths were found".
 
 Values become `[redacted:<category>:<16 hex of sha256>]`, which is stable, so a
 receiver can still group by a path it cannot read and two exports of one store

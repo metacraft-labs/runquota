@@ -578,7 +578,7 @@ suite "observation_store_export":
     # columns a reader would think to check.
     for secret in [secretAbsolutePath, secretWindowsPath, secretHomePath,
                    secretWorkspace, secretBranch, secretCommand,
-                   secretExtPath, secretCarriedPath]:
+                   secretExtPath, secretExtBranch, secretCarriedPath]:
       check not fileHolds(artifact, secret)
     # AND THE CONTROL FOR THAT SCAN: it finds them all in the local store,
     # so "not found" is a fact about the artifact rather than about the
@@ -645,10 +645,13 @@ suite "observation_store_export":
       inc redactedCommands
     check redactedCommands == 5
 
-    # THE PRODUCT'S OWN COLUMNS: the path inside one is redacted, because
-    # a text value is scannable; the BRANCH NAME beside it is not, because
-    # RunQuota may not interpret an extension column (extensions are opaque). That hole is
-    # asserted rather than left to be discovered, and `strict` closes it.
+    # THE PRODUCT'S OWN COLUMNS are replaced WHOLE, every non-key text
+    # value of them, without being read: RunQuota may not interpret an
+    # extension column, so it cannot tell the branch name from the path
+    # beside it, and blindness at a trust boundary resolves to redaction
+    # (§"Redaction"). The path cells are therefore `extension` tokens, not
+    # `path` ones -- the wholesale rule runs before the path scan -- and the
+    # branch name, which no path scan would catch as one, is gone too.
     let labels = exported.readExtensionColumns(knownExtension,
       ["action_label", "branch_label", "log_path"])
     check labels.len == 3
@@ -656,13 +659,14 @@ suite "observation_store_export":
     var sawExtBranch = false
     var sawWindows = false
     for row in labels:
-      if row[0].startsWith(redactionTokenPrefix & "path:"):
+      if row[0] == redactionToken(rcExtension, secretExtPath):
         sawExtPath = true
-      if row[1] == secretExtBranch:
+      if row[1] == redactionToken(rcExtension, secretExtBranch):
         sawExtBranch = true
-      if row[2].startsWith(redactionTokenPrefix & "path:"):
+      if row[2] == redactionToken(rcExtension, secretWindowsPath):
         sawWindows = true
       check secretExtPath notin row[0]
+      check secretExtBranch notin row[1]
       check secretWindowsPath notin row[2]
     check sawExtPath
     check sawExtBranch
@@ -725,7 +729,14 @@ suite "observation_store_export":
     check report.counts[rcBranch] == 1
     check report.counts[rcWorkspace] == 1
     check report.counts[rcCommand] == 5
-    check report.counts[rcPath] >= 4
+    # The two absolute `tool` values (run one and run three). The paths in
+    # the extension rows are counted as `extension`, not `path`, because
+    # they are replaced wholesale before any scan.
+    check report.counts[rcPath] == 2
+    # Seven extension text cells (three on each of two rows, one on the
+    # third) and the one carried payload.
+    check report.counts[rcExtension] == 8
+    check rcExtension in report.categories
     check report.counts[rcRelativePath] == 0
     check report.counts[rcRevision] == 0
 
@@ -739,6 +750,79 @@ suite "observation_store_export":
     check not exported.captureEnabled
     # The row did not move, which is what the refusal was for.
     check scalar(artifact, "select sum(exit_status) from executions;") == "0"
+
+  # -------------------------------------------------------------------
+  test "the default policy redacts extension text it cannot path-scan":
+    # §"Redaction": "Blindness at a trust boundary resolves to redaction."
+    # RunQuota may not interpret an extension column, so it cannot tell a
+    # branch name or a command line in one from an innocuous label; the
+    # SAFE policy -- the one an unqualified export selects -- therefore
+    # replaces every non-key text value of an `ext_` table wholesale, as it
+    # already does the carried payload. The two values below carry NO path
+    # separator on purpose: the path scanner cannot see them, so the only
+    # thing that can remove them is the wholesale rule this case pins.
+    const
+      slashlessBranch = "acme-release-train-q4"
+      slashlessCommand = "cc -O2 -c settlement_engine.c -o settlement_engine.o"
+    for value in [slashlessBranch, slashlessCommand]:
+      doAssert '/' notin value and '\\' notin value, value
+      for secret in everySecret:
+        doAssert value notin secret and secret notin value, value
+
+    let dir = scratchDir("default-ext")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let local = dir / "local.sqlite"
+    let store = buildLocalStore(dir, local)
+    # exec-4 has no extension row in the fixture, so this row is the only
+    # one carrying the two slashless values.
+    doAssert store.insertExtensionRow(knownDeclaration(), ExtensionRow(
+      hostId: localHost, executionId: "exec-4",
+      columns: @["action_label", "branch_label", "wall_millis", "weight"],
+      values: @[extText(slashlessCommand), extText(slashlessBranch),
+                extInt(4_242), extReal(0.75)])) == ewWritten, store.lastError
+    # The control that makes the absences below mean something: the local
+    # store holds both. Read through the library rather than scanned in the
+    # file, because the row was just written and may still be only in the
+    # write-ahead log; the `none` export below is the file-level control.
+    let localRows = store.readExtensionColumns(knownExtension,
+      ["execution_id", "action_label", "branch_label"])
+    check @["exec-4", slashlessCommand, slashlessBranch] in localRows
+
+    # ---- CONTROL: `none` carries both values verbatim.
+    let untouched = dir / "none.sqlite"
+    discard exportOf(local, untouched, rpNone)
+    check fileHolds(untouched, slashlessBranch)
+    check fileHolds(untouched, slashlessCommand)
+
+    # ---- `default` carries neither, anywhere in the file.
+    let artifact = dir / "default.sqlite"
+    let report = exportOf(local, artifact, rpDefault)
+    check rcExtension in report.categories
+    check rcExtension in activeCategories(rpDefault)
+    check not fileHolds(artifact, slashlessBranch)
+    check not fileHolds(artifact, slashlessCommand)
+
+    # Each cell is the wholesale extension token, the join keys are
+    # untouched, and the numbers beside them are intact.
+    let rows = readExtensionColumns(openObservationStore(artifact),
+      knownExtension, ["host_id", "execution_id", "action_label",
+                       "branch_label", "wall_millis", "weight"])
+    var found = 0
+    for row in rows:
+      if row[1] != "exec-4":
+        continue
+      inc found
+      check row[0] == localHost
+      check row[2] == redactionToken(rcExtension, slashlessCommand)
+      check row[3] == redactionToken(rcExtension, slashlessBranch)
+      check row[4] == "4242"
+      check row[5] == "0.75"
+    check found == 1
+    check scalar(artifact, "select wall_millis from " &
+      extensionTableName(knownExtension) &
+      " where execution_id = 'exec-4';") == "4242"
 
   # -------------------------------------------------------------------
   test "none really is none, and strict is strictly more than default":
@@ -761,7 +845,8 @@ suite "observation_store_export":
     check dumpWithout(untouched, exportManifestTable) ==
       dumpWithout(local, exportManifestTable)
 
-    # ---- `strict` ⊋ `default`, asserted on the four things that differ.
+    # ---- `strict` ⊋ `default`, asserted on the three things that differ:
+    # relative paths, the revision and the profile.
     let strict = dir / "strict.sqlite"
     let strictReport = exportOf(local, strict, rpStrict)
     for secret in everySecret:
@@ -788,11 +873,11 @@ suite "observation_store_export":
     check first.gitCommit.get == redactionToken(rcRevision, secretCommit)
     check first.profile.get == redactionToken(rcProfile, secretProfile)
     check second.tool == redactionToken(rcRelativePath, secretRelativePath)
-    # THE HOLE `default` LEAVES IS CLOSED HERE: the branch name in a
-    # product-owned column, which `default` cannot classify without
-    # interpreting an extension column, is gone. A NULL stays NULL —
-    # redacting an absence would invent a value the store deliberately
-    # records as never having been supplied.
+    # EXTENSION TEXT IS REDACTED WHOLE HERE AS UNDER `default`: it is not
+    # one of the differences, and is checked again so that `strict` cannot
+    # drift below `default` on it. A NULL stays NULL — redacting an absence
+    # would invent a value the store deliberately records as never having
+    # been supplied.
     let labels = strictStore.readExtensionColumns(knownExtension,
       ["branch_label"])
     check labels.len == 3
