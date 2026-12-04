@@ -96,17 +96,53 @@ type
     command*: seq[string]
 
 when defined(posix):
-  var forwardTarget: cint = 0
+  var forwardTarget {.volatile.}: cint = 0
     ## The pid of the child THIS process started, or 0. Plain integer
     ## because a signal handler may touch nothing else.
+  var pendingTermination {.volatile.}: cint = 0
+    ## A SIGTERM or SIGHUP that arrived while there was no child to forward
+    ## it to, or 0.
 
   proc forwardTerminationSignal(signal: cint) {.noconv.} =
     ## SIGTERM and SIGHUP sent to the wrapper alone would otherwise end it
     ## with the child still running and its lease already released, so the
     ## child would keep consuming CPU the daemon no longer accounts for.
-    ## Forwarded to the one pid we started.
+    ## Forwarded to the one pid we started. ONE THAT ARRIVES BEFORE THERE
+    ## IS A CHILD is kept (the handler is installed before the launch, which
+    ## places the tree and so can take a while): the launcher then starts no
+    ## command at all, or forwards it the moment the child exists
+    ## (`childStarted`). Dropping it, as this once did, left a launcher that
+    ## had been told to stop running its command to the end.
     if forwardTarget > 0:
       discard kill(Pid(forwardTarget), signal)
+    else:
+      pendingTermination = signal
+
+  proc pendingTerminationSignal*(): cint =
+    ## The SIGTERM or SIGHUP received before any child was started, or 0.
+    pendingTermination
+
+  proc childStarted*(pid: int) =
+    ## Make `pid` the target of forwarded signals, and send it one that
+    ## arrived before it existed. A signal handled between the two steps is
+    ## forwarded by the handler itself; one handled before them is seen
+    ## here.
+    forwardTarget = cint(pid)
+    let pending = pendingTermination
+    if pending != 0:
+      discard kill(Pid(pid), pending)
+
+  proc childEnded*() =
+    forwardTarget = 0
+
+  proc terminationHandlerForTests*(signal: cint) =
+    ## The handler itself, for tests that cannot time a real signal into
+    ## the window before the launch.
+    forwardTerminationSignal(signal)
+
+  proc resetTerminationForTests*() =
+    forwardTarget = 0
+    pendingTermination = 0
 
   proc ignoreInterruptHere(signal: cint) {.noconv.} =
     ## SIGINT from a terminal already reaches the child, which shares this
@@ -514,6 +550,18 @@ proc runRun*(args: seq[string];
   when defined(posix):
     installSignalForwarding()
   try:
+    when defined(posix):
+      # Told to stop while the lease was being granted or the handler armed:
+      # start nothing.
+      let early = pendingTerminationSignal()
+      if early != 0:
+        # Nothing ran, so there is no execution to finish: the lease is
+        # given back as it was granted.
+        lease.release()
+        session.closeSession()
+        stderr.writeLine("runquota run: stopped by signal " & $early &
+          " before the command started")
+        return 128 + int(early)
     lease.markStarting()
     var child: LaunchedProcess
     try:
@@ -536,7 +584,7 @@ proc runRun*(args: seq[string];
         failure.msg)
       return 127
     when defined(posix):
-      forwardTarget = cint(child.info.processId)
+      childStarted(int(child.info.processId))
     when not defined(windows):
       # (Windows enforces `--cap` through the Job Object's CPU rate above.)
       if options.cap and child.info.cgroupPath.len == 0:
@@ -564,7 +612,7 @@ proc runRun*(args: seq[string];
       raise
     let completion = child.waitForCompletion()
     when defined(posix):
-      forwardTarget = 0
+      childEnded()
     child.close()
     # The tree's totals and (with `profiles` on) its CPU profile, as
     # `runquota acquire -- CMD` sends them: they are what the daemon learns
