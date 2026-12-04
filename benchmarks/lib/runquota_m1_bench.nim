@@ -57,6 +57,7 @@ import std/[algorithm, atomics, math, os, osproc, posix, strformat,
 
 import runquota_client
 import runquota_core
+from runquota_ipc import endpointDirectoryPermissions
 import runquota_protocol
 
 import runquota_m1_syscount
@@ -437,8 +438,11 @@ proc endpointDirPermissions(): set[FilePermission] =
   # The rendezvous directory mode the shipped policy requires. Derived from
   # the library rather than hardcoded -- 0750 where a `runquota` group exists,
   # 0700 where it does not, so a fixture writing either literal is green on
-  # one kind of host and red on the other.
-  {fpUserRead, fpUserWrite, fpUserExec}
+  # one kind of host and red on the other. (It was the 0700 literal, which
+  # the daemon refused -- "refusing mode 0700, required 0750" -- on every
+  # host with a `runquota` group, or with a group the caller's policy
+  # names.)
+  endpointDirectoryPermissions()
 
 proc prepareDir(path: string) =
   if dirExists(path): removeDir(path)

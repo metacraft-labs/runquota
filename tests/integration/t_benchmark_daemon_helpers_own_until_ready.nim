@@ -231,6 +231,14 @@ when defined(linux):
       discard daemonPath()
       let root = createTempDir("rqbm13", "")
       defer: removeDir(root)
+      # The endpoint policy is this caller's, as in the m5 cases: owner this
+      # uid, group the scratch directory's. Left to the host default, it
+      # takes the owner from the host's `runquota` account where one exists,
+      # and the daemon refuses this directory before it starts; this case
+      # then saw "did not become ready" for that refusal, not for the
+      # deadline it is about.
+      let policy = bindPrivateBrokerPolicyToCaller(privateEndpointGroup(root))
+      defer: restorePrivateBrokerPolicy(policy)
       setFilePermissions(root, endpointDirectoryPermissions())
       var raised = ""
       try:
@@ -249,6 +257,8 @@ when defined(linux):
       discard daemonPath()
       let root = createTempDir("rqbm13ok", "")
       defer: removeDir(root)
+      let policy = bindPrivateBrokerPolicyToCaller(privateEndpointGroup(root))
+      defer: restorePrivateBrokerPolicy(policy)
       setFilePermissions(root, endpointDirectoryPermissions())
       var daemon = m13.startArmDaemon(root / "d.sock", root / "host-id",
         captureOn = false)
@@ -259,6 +269,8 @@ when defined(linux):
     test "m1: a daemon still starting at the deadline is stopped":
       let root = createTempDir("rqbm1", "")
       defer: removeDir(root)
+      let policy = bindPrivateBrokerPolicyToCaller(privateEndpointGroup(root))
+      defer: restorePrivateBrokerPolicy(policy)
       var s = Study(cfg: Config(daemonBin: daemonPath(), cpuMilli: 4000,
         memoryBytes: 8'u64 shl 30), root: root)
       var raised = ""
@@ -278,6 +290,8 @@ when defined(linux):
     test "m1: a daemon that answers is handed back running":
       let root = createTempDir("rqbm1ok", "")
       defer: removeDir(root)
+      let policy = bindPrivateBrokerPolicyToCaller(privateEndpointGroup(root))
+      defer: restorePrivateBrokerPolicy(policy)
       var s = Study(cfg: Config(daemonBin: daemonPath(), cpuMilli: 4000,
         memoryBytes: 8'u64 shl 30), root: root)
       try:

@@ -57,6 +57,19 @@ proc runStub(socketPath, mode: string) =
   connection.close()
   listener.close()
 
+# A PRIVATE RENDEZVOUS, EXPLICITLY. The stub's endpoint is this process's own
+# scratch directory (`privateSocketPath`), and the client and the stub must
+# judge it by the private policy (owner = this uid, mode 0700), as every
+# daemon fixture's clients do (`private_daemon_fixture.privateEnv`). Left to
+# the default host scope, the policy takes its owner from the host's
+# `runquota` account when one exists, and on a host that runs the system
+# `runquotad` both refuse this directory ("configured daemon owner uid
+# 977"): the case then tests the host, not the client. Set before the stub
+# branch, so the stub (this binary, re-executed) inherits it. POSIX only:
+# Windows has no private scope, and its endpoint is a named pipe.
+when defined(posix):
+  putEnv("RUNQUOTA_ENDPOINT_SCOPE", "private")
+
 when isMainModule:
   let stubSocket = getEnv(stubEnvVar)
   if stubSocket.len > 0:
