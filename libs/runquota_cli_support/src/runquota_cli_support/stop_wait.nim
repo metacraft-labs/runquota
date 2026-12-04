@@ -24,6 +24,13 @@ const
   firstStopWaitGapMillis* = 100
     ## The gap before the second probe; each later gap doubles.
 
+proc secondsToMillis*(seconds: int64): int64 =
+  ## `--timeout` in milliseconds, saturating instead of overflowing for a
+  ## number of seconds no wait could outlast.
+  if seconds <= 0: 0'i64
+  elif seconds > high(int64) div 1000: high(int64)
+  else: seconds * 1000
+
 proc waitUntilUnreachable*(stillAnswers: proc(): bool;
                            timeoutMillis: int64;
                            nowMillis: proc(): int64;
@@ -34,7 +41,12 @@ proc waitUntilUnreachable*(stillAnswers: proc(): bool;
   ## gap in between doubles from `firstStopWaitGapMillis`. `nowMillis` is a
   ## monotonic clock and `pause` sleeps; both are parameters so the schedule
   ## can be tested on a virtual clock.
-  let deadline = nowMillis() + max(timeoutMillis, 0)
+  # Saturating: a timeout too long to add to the clock means "no deadline
+  # this process will live to see", not an overflow.
+  let start = nowMillis()
+  let budget = max(timeoutMillis, 0)
+  let deadline =
+    if budget > high(int64) - start: high(int64) else: start + budget
   var gap = int64(firstStopWaitGapMillis)
   while true:
     if not stillAnswers():

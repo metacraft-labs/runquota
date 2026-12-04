@@ -707,7 +707,7 @@ proc runDaemonStop*(args: seq[string]): int =
   # see `runquota_cli_support/stop_wait`.
   let stopped = waitUntilUnreachable(
     stillAnswers = proc(): bool = daemonReachable(endpoint),
-    timeoutMillis = int64(timeoutSeconds) * 1000,
+    timeoutMillis = secondsToMillis(int64(timeoutSeconds)),
     nowMillis = proc(): int64 = getMonoTime().ticks div 1_000_000,
     pause = proc(millis: int64) = sleep(int(millis)))
   if stopped:

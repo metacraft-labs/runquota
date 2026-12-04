@@ -108,3 +108,21 @@ suite "daemon stop --wait probing":
     check not daemon.run(0, elapsed)
     check elapsed == 0
     check daemon.probes == 1
+
+  test "a timeout too long for the clock saturates instead of overflowing":
+    check secondsToMillis(0) == 0
+    check secondsToMillis(-5) == 0
+    check secondsToMillis(60) == 60_000
+    check secondsToMillis(high(int64)) == high(int64)
+    check secondsToMillis(high(int64) div 1000 + 1) == high(int64)
+    # And the deadline it makes does not overflow on a clock already far
+    # from zero: the daemon goes 700 ms in, and the wait reports it at the
+    # probe that falls there.
+    var clock = 1_000_000_000'i64
+    let stillAnswers = proc(): bool =
+      if clock - 1_000_000_000 >= 700: return false
+      true
+    check waitUntilUnreachable(stillAnswers, high(int64),
+      nowMillis = proc(): int64 = clock,
+      pause = proc(millis: int64) = clock += millis)
+    check clock - 1_000_000_000 == 700
