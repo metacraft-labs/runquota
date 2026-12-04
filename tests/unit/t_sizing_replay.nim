@@ -102,6 +102,21 @@ suite "sizing replay rules":
     check run.replayAt(2).makespanMillis == 3_000
     check run.replayAt(4).makespanMillis == 2_000
 
+  test "a lease narrowed before it finished is replayed at its widest":
+    # The row records the width at finish (1000), but the CPU profile shows
+    # a 1-s phase at 4000 milli-CPUs before the narrowing. The replay's width
+    # is the widest the execution ran, so at 2 CPUs the wide second takes
+    # 2 s and the narrow one 1 s, exactly as for the lease above that
+    # finished at 4000. Reading the scalar width alone replays it for its
+    # recorded 2 s at every N.
+    var run = SizingRun(runId: "r", hostId: "h", startedAt: 0, complete: true)
+    var e = job("e", 1, 0, 2_000, GiB, width = 1000)
+    e.cpuProfileIntervalMillis = 1000
+    e.cpuProfile = @[4000'u16, 1000'u16]
+    run.executions.add(e)
+    check run.replayAt(2).makespanMillis == 3_000
+    check run.replayAt(4).makespanMillis == 2_000
+
   test "neither profile nor totals: stretched as if the whole width was used":
     var run = SizingRun(runId: "r", hostId: "h", startedAt: 0, complete: true)
     run.executions.add(job("e", 1, 0, 3_000, GiB, width = 3000))
