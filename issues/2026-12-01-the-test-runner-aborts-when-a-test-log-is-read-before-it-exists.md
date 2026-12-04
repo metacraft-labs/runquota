@@ -2,7 +2,7 @@
 
 | Field | Value |
 | --- | --- |
-| Status | Fixed (branch `rq-iogate`, `scripts/run_tests.sh` `copy_new_log_bytes`) |
+| Status | Fixed (`d436958`, `scripts/run_tests.sh` `copy_new_log_bytes`) |
 | Observed in | `runquota` `agents` @ `6b4b21e`, Linux x86_64 (a loaded Linux workstation), 2026-12-01 |
 | Area | `scripts/run_tests.sh`: `copy_new_log_bytes`, `stream_log_while_running` |
 | Expectation | `scripts/run_tests.sh` header: every discovered test is compiled and run, and a failure is the test's, reported in the summary |

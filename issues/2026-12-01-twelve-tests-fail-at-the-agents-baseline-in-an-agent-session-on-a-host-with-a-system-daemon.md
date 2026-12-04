@@ -8,7 +8,7 @@
 | Expectation | `scripts/run_tests.sh` header: the suite runs green on a developer host; `AGENTS.md`: tests run against private daemons |
 | Kind | defect (test environment sensitivity) |
 | Severity | medium: on such a host the suite cannot tell a regression from these |
-| Source | attributing the failures of a full suite run of the I/O branch (`rq-iogate`) |
+| Source | attributing the failures of a full suite run of the I/O pressure gate work |
 
 ## Observed
 
