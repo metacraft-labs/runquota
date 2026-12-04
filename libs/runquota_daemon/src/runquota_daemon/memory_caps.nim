@@ -59,7 +59,9 @@ proc effectiveFactorMilli*(configured: uint32): uint32 =
 
 proc grantMemoryCap*(maxPeakBytes, declaredBytes, budgetBytes,
                      othersBytes: uint64; factorMilli: uint32;
-                     recordedFinishes = MinLearnedCapFinishes): GrantMemoryCap =
+                     recordedFinishes = MinLearnedCapFinishes;
+                     maxPeakUnixMillis = 0'u64;
+                     maxPeakSession = ""): GrantMemoryCap =
   ## The cap of a host lease with a memory dimension, from the command's
   ## largest successful peak (M), its declared cap (D), the target machine's
   ## memory budget (B) and the memory every OTHER lease on that machine holds
@@ -80,7 +82,10 @@ proc grantMemoryCap*(maxPeakBytes, declaredBytes, budgetBytes,
   ##   command has no recorded maximum and the host was short.
   let factor = effectiveFactorMilli(factorMilli)
   result = GrantMemoryCap(known: true, previousMaxBytes: maxPeakBytes,
-    factorMilli: factor, budgetBytes: budgetBytes)
+    factorMilli: factor, budgetBytes: budgetBytes,
+    provenanceKnown: maxPeakUnixMillis > 0'u64,
+    previousMaxUnixMillis: maxPeakUnixMillis,
+    previousMaxSession: maxPeakSession)
   if maxPeakBytes > 0'u64 and recordedFinishes >= MinLearnedCapFinishes:
     let learned = max(learnedCapBytes(maxPeakBytes, factor), MinLearnedMemoryCapBytes)
     if declaredBytes > learned:
@@ -114,7 +119,7 @@ proc doubledFor(peakBytes, leaseMemoryBytes: uint64): uint64 =
 
 proc learnFromFinish*(row: var LearnedEstimateRow; finish: LeaseFinishedMessage;
                       observedPeakBytes, leaseMemoryBytes,
-                      nowMillis: uint64): bool =
+                      nowMillis: uint64; sessionName = ""): bool =
   ## Fold one finish into the command's learned row. Returns false when the
   ## finish teaches nothing and the row must not be written (no peak was
   ## observed and nothing was breached): a row is never created out of a
@@ -179,6 +184,10 @@ proc learnFromFinish*(row: var LearnedEstimateRow; finish: LeaseFinishedMessage;
     row.conservativeMemoryBytes = max(row.conservativeMemoryBytes,
       max(observedPeakBytes, scaled))
   if measuredSuccess:
+    if capBlock.treePeakBytes > row.maxObservedPeakBytes:
+      # where the new maximum came from (CapProvenanceMinor)
+      row.maxPeakUnixMillis = nowMillis
+      row.maxPeakSession = sessionName
     row.maxObservedPeakBytes = max(row.maxObservedPeakBytes,
       capBlock.treePeakBytes)
   true

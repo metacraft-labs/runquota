@@ -64,3 +64,23 @@ suite "a learned cap from a run that did no work":
     let cap = capAfter(row)
     check cap.basis == mcbLearned
     check cap.capBytes == 6'u64 * GiB
+
+suite "where the largest successful peak came from":
+  test "a finish that raises M records its time and session; one that does not, nothing":
+    var row: LearnedEstimateRow
+    check learnFromFinish(row, measuredSuccess(2'u64 * GiB), 2'u64 * GiB, 0'u64,
+                          1_000'u64, "first")
+    check row.maxPeakUnixMillis == 1_000'u64
+    check row.maxPeakSession == "first"
+    check learnFromFinish(row, measuredSuccess(1'u64 * GiB), 1'u64 * GiB, 0'u64,
+                          2_000'u64, "smaller")
+    check row.maxPeakUnixMillis == 1_000'u64
+    check row.maxPeakSession == "first"
+    check learnFromFinish(row, measuredSuccess(3'u64 * GiB), 3'u64 * GiB, 0'u64,
+                          3_000'u64, "larger")
+    check row.maxPeakUnixMillis == 3_000'u64
+    check row.maxPeakSession == "larger"
+    let cap = grantMemoryCap(row.maxObservedPeakBytes, 0'u64, Budget, 0'u64,
+      0'u32, row.sampleCount, row.maxPeakUnixMillis, row.maxPeakSession)
+    check cap.provenanceKnown
+    check cap.previousMaxSession == "larger"

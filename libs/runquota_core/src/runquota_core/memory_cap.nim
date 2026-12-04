@@ -110,6 +110,15 @@ type
       ## basis the cap is this minus what other leases held, so a report can
       ## say how the free memory came about without a second question to
       ## the daemon.
+    provenanceKnown*: bool
+      ## The grant says where `previousMaxBytes` came from (protocol minor
+      ## `CapProvenanceMinor`): false from an older daemon, toward an older
+      ## client, and for a row written before the provenance columns.
+    previousMaxUnixMillis*: uint64
+      ## When the finish that set the largest successful peak was recorded
+      ## (Unix milliseconds); 0 when not recorded.
+    previousMaxSession*: string
+      ## The name of the session that ran it; "" when not recorded.
 
   FinishMemoryCap* = object
     ## What a launcher that enforced or measured a cap reports with the

@@ -73,6 +73,9 @@ suite "the memory-cap columns of the learned-estimate store":
     check row.maxObservedPeakBytes == 0'u64
     check row.declaredCapBytes == 0'u64
     check row.lastBreachUnixMillis == 0'u64
+    # a row from before the provenance columns: "not recorded"
+    check row.maxPeakUnixMillis == 0'u64
+    check row.maxPeakSession == ""
 
     # Opening again adds no column twice.
     check loadLearnedEstimates(path).len == 1
@@ -84,6 +87,7 @@ suite "the memory-cap columns of the learned-estimate store":
       if fields.len >= 2: names.add(fields[1])
     for column in MemoryCapColumns:
       check names.count(column) == 1
+    check names.count("max_peak_session") == 1
 
     var updated = row
     updated.maxObservedPeakBytes = 4_000'u64
@@ -93,6 +97,8 @@ suite "the memory-cap columns of the learned-estimate store":
     updated.lastBreachCapBytes = 2_000'u64
     updated.lastBreachPeakBytes = 2_100'u64
     updated.lastBreachUnixMillis = 1_800_000_000_001'u64
+    updated.maxPeakUnixMillis = 1_800_000_000_002'u64
+    updated.maxPeakSession = "build-once, cc"
     let store = startEstimateStore(path)
     check enqueueEstimateWrite(store, updated)
     check waitForRow(path, "cc foo.c",

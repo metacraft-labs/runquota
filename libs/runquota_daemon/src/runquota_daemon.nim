@@ -2248,16 +2248,25 @@ proc sendsMemoryCap(context: ConnectionContext): bool =
   ## refuses a grant with bytes after its flags, so it is sent none.
   context.clientMinor >= MemoryCapMinor
 
+proc capFor(context: ConnectionContext; cap: GrantMemoryCap): GrantMemoryCap =
+  ## The cap block this connection's client decodes: none below
+  ## `MemoryCapMinor`, and without the provenance below `CapProvenanceMinor`
+  ## (an older client refuses bytes after the cap block).
+  if not context.sendsMemoryCap(): return GrantMemoryCap(known: false)
+  result = cap
+  if context.clientMinor < CapProvenanceMinor:
+    result.provenanceKnown = false
+    result.previousMaxUnixMillis = 0'u64
+    result.previousMaxSession = ""
+
 proc encodeDecisionsFor(context: ConnectionContext;
                         msg: LeaseDecisionBatchMessage): string =
   ## `encodeLeaseDecisionBatch`, with every decision's memory cap dropped for
   ## a client that cannot decode it (`sendsMemoryCap`). The caps stay on the
   ## lease rows either way; only what goes on this connection changes.
-  if context.sendsMemoryCap():
-    return encodeLeaseDecisionBatch(msg)
   var stripped = msg
   for decision in stripped.decisions.mitems:
-    decision.memoryCap = GrantMemoryCap(known: false)
+    decision.memoryCap = context.capFor(decision.memoryCap)
   encodeLeaseDecisionBatch(stripped)
 
 proc sessionsJson(daemon: RunQuotaDaemon): string =
@@ -3106,7 +3115,9 @@ proc estimatesJson(daemon: RunQuotaDaemon): string =
       "\"declared_unix_millis\":" & $row.declaredUnixMillis & "," &
       "\"last_breach_cap_bytes\":" & $row.lastBreachCapBytes & "," &
       "\"last_breach_peak_bytes\":" & $row.lastBreachPeakBytes & "," &
-      "\"last_breach_unix_millis\":" & $row.lastBreachUnixMillis &
+      "\"last_breach_unix_millis\":" & $row.lastBreachUnixMillis & "," &
+      "\"max_peak_unix_millis\":" & $row.maxPeakUnixMillis & "," &
+      "\"max_peak_session\":" & jsonEscape(row.maxPeakSession) &
     "}")
   result.add("],\"declarations\":[")
   first = true
@@ -4371,7 +4382,8 @@ proc updateEstimateFromFinish(daemon: var RunQuotaDaemon; lease: LeaseRow;
   var row = daemon.estimates.getOrDefault(key, LearnedEstimateRow(
     scope: scope, commandStatsId: lease.commandStatsId))
   if not row.learnFromFinish(clamped, observed,
-      uint64(clientInt64(lease.resources.memory.value)), nowUnixMillis()):
+      uint64(clientInt64(lease.resources.memory.value)), nowUnixMillis(),
+      daemon.sessions[lease.sessionId.value].name):
     return
   daemon.estimates[key] = row
   daemon.estimateScopes.incl(scope)
@@ -4395,6 +4407,8 @@ proc leaseMemoryCap(daemon: RunQuotaDaemon; lease: LeaseRow;
   if not daemon.machineFor(lease.resources.resolvedMachineId(), machine):
     return GrantMemoryCap(known: false)
   var maxPeak = 0'u64
+  var maxPeakAt = 0'u64
+  var maxPeakSession = ""
   var finishes = 0'u32
   var declared = 0'u64
   if lease.commandStatsId.len > 0:
@@ -4404,12 +4418,15 @@ proc leaseMemoryCap(daemon: RunQuotaDaemon; lease: LeaseRow;
         lease.commandStatsId)
       if daemon.estimates.hasKey(key):
         maxPeak = daemon.estimates[key].maxObservedPeakBytes
+        maxPeakAt = daemon.estimates[key].maxPeakUnixMillis
+        maxPeakSession = daemon.estimates[key].maxPeakSession
         finishes = daemon.estimates[key].sampleCount
     let declaration = estimateTableKey(DeclarationScope, lease.commandStatsId)
     if daemon.estimates.hasKey(declaration):
       declared = daemon.estimates[declaration].declaredCapBytes
   grantMemoryCap(maxPeak, declared, machine.memoryBytes.value,
-    othersMemoryBytes, daemon.config.memoryCapFactorMilli, finishes)
+    othersMemoryBytes, daemon.config.memoryCapFactorMilli, finishes,
+    maxPeakAt, maxPeakSession)
 
 proc machineMemoryHeld(daemon: RunQuotaDaemon; lease: LeaseRow): uint64 =
   ## What the leases holding memory on `lease`'s machine charge to its
@@ -7429,9 +7446,7 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       leaseId: queued.id,
       resources: grantedLease.resources,
       reclaimed: grantedLease.reclaimed,
-      memoryCap:
-        if context.sendsMemoryCap(): grantedLease.memoryCap
-        else: GrantMemoryCap(known: false)
+      memoryCap: context.capFor(grantedLease.memoryCap)
     )
     connection.sendResponse(rqLeaseGranted, frame.header.requestId,
         encodeLeaseGranted(granted))

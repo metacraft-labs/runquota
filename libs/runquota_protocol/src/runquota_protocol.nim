@@ -20,7 +20,7 @@ const ClassSocketsServed* = defined(linux)
   ## each platform has to be shown to do before its daemon relies on it.
   ## Until then a daemon elsewhere announces `ClassesMinor` and keeps that
   ## minor's behaviour (the class block accepted on its one socket).
-const RqspProtocolMinor* = (when ClassSocketsServed: 16'u16 else: 16'u16)
+const RqspProtocolMinor* = (when ClassSocketsServed: 17'u16 else: 17'u16)
   ## MINOR 16 (`DeclinedRetirementMinor`) ON BOTH ARMS: a busy daemon
   ## declines a handover on every platform.
   ##
@@ -210,6 +210,15 @@ const IoMinor* = 15'u16
   ## client sends the section only to a daemon at this minor or above, and
   ## drops it otherwise. The I/O TOTALS are not behind it: they travel in
   ## the sizing block's I/O section (`SizingMinor`).
+const CapProvenanceMinor* = 17'u16
+  ## The first daemon minor that says WHERE A LEARNED CAP CAME FROM: a cap
+  ## block flagged `DecisionCapProvenanceBit` is followed by the time the
+  ## command's largest successful peak was recorded (u64, Unix ms) and the
+  ## name of the session that ran it (string). Daemon to client, gated as
+  ## `MemoryCapMinor` is: the daemon sets the bit only on a connection whose
+  ## client announced this minor (`ClientMinorToken`); an older client is
+  ## sent exactly the minor-14 cap block, and a client at this minor reading
+  ## a block without the bit (an older daemon) has no provenance.
 const DeclinedRetirementMinor* = 16'u16
   ## The first daemon minor that DECLINES A HANDOVER TO A BUSY DAEMON: a
   ## `RetireDaemon` naming an image digest other than its own, while another
@@ -724,6 +733,9 @@ const DecisionReclaimedBit = 1'u32
   ## Bit 0 of a decision's flags (the trailing block of a decision batch,
   ## and the trailing word of ``LeaseGranted``): a reclaimed grant. Other
   ## bits are reserved and ignored by the decoder.
+const DecisionCapProvenanceBit = 4'u32
+  ## Bit 2 of a decision's flags (`CapProvenanceMinor`): its cap block is
+  ## followed by the provenance of the largest successful peak.
 const DecisionMemoryCapBit = 2'u32
   ## Bit 1 of a decision's flags (`MemoryCapMinor`): the decision carries a
   ## memory-cap block, which follows the flags (after the flags word of
@@ -741,6 +753,17 @@ proc writeGrantMemoryCap(w: var BinaryWriter; cap: GrantMemoryCap) =
   w.writeU64(cap.previousMaxBytes)
   w.writeU32(cap.factorMilli)
   w.writeU64(cap.budgetBytes)
+
+proc writeCapProvenance(w: var BinaryWriter; cap: GrantMemoryCap) =
+  ## After the cap block, when flagged `DecisionCapProvenanceBit`.
+  w.writeU64(cap.previousMaxUnixMillis)
+  w.writeString(cap.previousMaxSession)
+
+proc readCapProvenance(r: var BinaryReader; cap: var GrantMemoryCap): bool =
+  if not r.readU64(cap.previousMaxUnixMillis): return false
+  if not r.readString(cap.previousMaxSession): return false
+  cap.provenanceKnown = true
+  true
 
 proc readGrantMemoryCap(r: var BinaryReader; cap: var GrantMemoryCap): bool =
   ## Structural, plus the one fact about the bytes a client must be able to
@@ -1050,10 +1073,14 @@ proc encodeLeaseDecisionBatch*(msg: LeaseDecisionBatchMessage): string =
       var flags = 0'u32
       if decision.reclaimed: flags = flags or DecisionReclaimedBit
       if decision.memoryCap.known: flags = flags or DecisionMemoryCapBit
+      if decision.memoryCap.known and decision.memoryCap.provenanceKnown:
+        flags = flags or DecisionCapProvenanceBit
       w.writeU32(flags)
     for decision in msg.decisions:
       if decision.memoryCap.known:
         w.writeGrantMemoryCap(decision.memoryCap)
+        if decision.memoryCap.provenanceKnown:
+          w.writeCapProvenance(decision.memoryCap)
   w.data
 
 proc decodeLeaseDecisionBatch*(payload: string;
@@ -1089,15 +1116,16 @@ proc decodeLeaseDecisionBatch*(payload: string;
     # One entry per decision or the block is malformed: which decision a
     # flag belongs to must not be guesswork.
     if flagsCount != count: return false
-    var capped: seq[int] = @[]
+    var capped: seq[(int, bool)] = @[]
     for i in 0 ..< decisions.len:
       var flags: uint32
       if not r.readU32(flags): return false
       decisions[i].reclaimed = (flags and DecisionReclaimedBit) != 0'u32
       if (flags and DecisionMemoryCapBit) != 0'u32:
-        capped.add(i)
-    for i in capped:
+        capped.add((i, (flags and DecisionCapProvenanceBit) != 0'u32))
+    for (i, provenance) in capped:
       if not r.readGrantMemoryCap(decisions[i].memoryCap): return false
+      if provenance and not r.readCapProvenance(decisions[i].memoryCap): return false
   if r.remaining != 0: return false
   msg = LeaseDecisionBatchMessage(sessionId: sessionId(sessionRaw),
       decisions: decisions)
@@ -1127,10 +1155,14 @@ proc encodeLeaseGranted*(msg: LeaseGrantedMessage): string =
   var flags = 0'u32
   if msg.reclaimed: flags = flags or DecisionReclaimedBit
   if msg.memoryCap.known: flags = flags or DecisionMemoryCapBit
+  if msg.memoryCap.known and msg.memoryCap.provenanceKnown:
+    flags = flags or DecisionCapProvenanceBit
   if flags != 0'u32:
     w.writeU32(flags)
   if msg.memoryCap.known:
     w.writeGrantMemoryCap(msg.memoryCap)
+    if msg.memoryCap.provenanceKnown:
+      w.writeCapProvenance(msg.memoryCap)
   w.data
 
 proc decodeLeaseGranted*(payload: string; msg: var LeaseGrantedMessage): bool =
@@ -1147,6 +1179,8 @@ proc decodeLeaseGranted*(payload: string; msg: var LeaseGrantedMessage): bool =
     if not r.readU32(flags): return false
     if (flags and DecisionMemoryCapBit) != 0'u32:
       if not r.readGrantMemoryCap(memoryCap): return false
+      if (flags and DecisionCapProvenanceBit) != 0'u32 and
+          not r.readCapProvenance(memoryCap): return false
   if r.remaining != 0: return false
   msg = LeaseGrantedMessage(
     sessionId: sessionId(sessionRaw),

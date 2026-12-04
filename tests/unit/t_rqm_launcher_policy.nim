@@ -280,12 +280,24 @@ suite "memoryCapReport":
       killedBlock, killed = true)
     check report ==
       "runquota: memory cap exceeded: cc big.c (command id cc-big)\n" &
-      "  cap 2.0 GiB = 2 × the largest successful peak, 1.0 GiB; peak 2.0 GiB; killed\n" &
+      "  cap 2.0 GiB = 2 × the largest successful peak, 1.0 GiB (not recorded); peak 2.0 GiB; killed\n" &
       "  If this growth is expected:\n" &
       "    for one run:     RUNQUOTA_MEMORY_CAP=off   (or RUNQUOTA_MEMORY_CAP=<size>)\n" &
       "    from now on:     runquota expect-growth cc-big --to <size>\n" &
       "  Otherwise it is a memory regression: report it to the project that owns\n" &
       "  this command.\n"
+
+  test "a learned cap names the run its peak came from":
+    var grant = learnedGrant
+    grant.provenanceKnown = true
+    grant.previousMaxUnixMillis = 1_796_332_440_000'u64   # 2026-12-03 21:14 UTC
+    grant.previousMaxSession = "build-once"
+    let killedBlock = FinishMemoryCap(present: true, capBytes: 2'u64 * GiB,
+      basis: mcbLearned, treePeakBytes: 2'u64 * GiB, peakSource: mpsCgroup)
+    let report = memoryCapReport("cc big.c", "cc-big", grant, killedBlock,
+      killed = true)
+    checkpoint report
+    check "the largest successful peak, 1.0 GiB (recorded 2026-12-03 21:14 UTC by session `build-once`); peak 2.0 GiB" in report
 
   test "advisory and capReached replace only the outcome":
     let advisory = memoryCapReport("x", "k", learnedGrant, FinishMemoryCap(

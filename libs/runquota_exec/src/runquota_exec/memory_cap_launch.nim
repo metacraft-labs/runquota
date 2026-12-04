@@ -14,7 +14,7 @@
 ## Static-helper rules apply (no `ref` types): `runquota_exec` is linked into
 ## the static helpers.
 
-import std/strutils
+import std/[strutils, times]
 
 import runquota_core/byte_sizes
 import runquota_core/memory_cap
@@ -239,6 +239,19 @@ proc factorText(factorMilli: uint32): string =
       digits.setLen(digits.len - 1)
     result.add("." & digits)
 
+
+proc provenanceText*(grant: GrantMemoryCap): string =
+  ## Where the largest successful peak came from (`CapProvenanceMinor`):
+  ## " (recorded 2026-12-03 21:14 UTC by session `name`)", or
+  ## " (not recorded)" from an older daemon or a row from before the
+  ## provenance columns, so the report can always be checked.
+  if not grant.provenanceKnown or grant.previousMaxUnixMillis == 0'u64:
+    return " (not recorded)"
+  let at = fromUnix(int64(grant.previousMaxUnixMillis div 1000'u64)).utc
+  " (recorded " & at.format("yyyy-MM-dd HH:mm") & " UTC" &
+    (if grant.previousMaxSession.len > 0:
+       " by session `" & grant.previousMaxSession & "`" else: "") & ")"
+
 proc memoryCapReport*(command, commandStatsId: string; grant: GrantMemoryCap;
                       finishBlock: FinishMemoryCap; killed: bool): string =
   ## The report a launcher prints (the `runquota` CLI on stderr; Reprobuild
@@ -291,7 +304,7 @@ proc memoryCapReport*(command, commandStatsId: string; grant: GrantMemoryCap;
     of mcbLearned:
       " = " & factorText(grant.factorMilli) &
         " × the largest successful peak, " &
-        formatBinaryBytes(grant.previousMaxBytes)
+        formatBinaryBytes(grant.previousMaxBytes) & provenanceText(grant)
     of mcbDeclared:
       " = the declared growth (runquota expect-growth)" &
         (if grant.previousMaxBytes > 0'u64:
