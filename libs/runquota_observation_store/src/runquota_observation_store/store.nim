@@ -6,13 +6,13 @@
 ##
 ## Two rules shape every entry point below.
 ##
-## * **Degrade, never fail (OS-4).** Nothing here raises. A missing
+## * **Degrade, never fail.** Nothing here raises. A missing
 ##   SQLite library, a corrupt file, an unwritable directory, or a database
 ##   written by a newer RunQuota all produce a store whose ``status`` is not
 ##   ``ssOpen`` and whose ``report`` says why. Callers check
 ##   ``captureEnabled`` and carry on; a build or a test run MUST NOT fail
 ##   because observation is unavailable.
-## * **Immutable rows (OS-3).** ``executions`` carries a ``before update``
+## * **Immutable rows.** ``executions`` carries a ``before update``
 ##   trigger that aborts. There is deliberately no update entry point, and
 ##   the trigger holds even for a client using ``sqlite3`` directly.
 
@@ -414,7 +414,7 @@ proc isContention*(error: string): bool =
   ## write lock for longer than the caller could wait. That is a transient
   ## condition of THIS statement, not a verdict on the file: the caller
   ## gets ``false`` and ``lastError`` and may retry, and capture stays on
-  ## for everyone else (OS-4 degrades a store that cannot be written, not
+  ## for everyone else (degrade-never-fail degrades a store that cannot be written, not
   ## one that was busy).
   "is locked" in error.toLowerAscii
 
@@ -800,7 +800,7 @@ proc runStatement*(store: ObservationStore; sql: string): bool =
   ## write uses. It exists for the extension mechanism (``extensions.nim``),
   ## whose statements are built from a schema the DECLARING PRODUCT owns
   ## and which therefore cannot be spelled out here: RunQuota manages
-  ## extension tables and MUST NOT interpret their columns (OS-5).
+  ## extension tables and MUST NOT interpret their columns.
   store.execute(sql)
 
 proc runQuery*(store: ObservationStore; sql: string;
@@ -829,7 +829,7 @@ proc readExtensionRegistry*(store: ObservationStore):
       registeredAtUnixMillis: parseBiggestInt(row[4])))
 
 # ---------------------------------------------------------------------------
-# Host identity and versioned hardware profiles (M10)
+# Host identity and versioned hardware profiles
 # ---------------------------------------------------------------------------
 
 proc ensureHostRow*(store: ObservationStore; hostId, lastBootId: string): bool =
@@ -839,12 +839,12 @@ proc ensureHostRow*(store: ObservationStore; hostId, lastBootId: string): bool =
   ## from the store: a database is a file that gets copied, merged and
   ## thrown away, and a machine that took its identity from whichever
   ## database it happened to open would answer to a different name in each
-  ## one. This is the M9 placeholder's replacement, and the reason the
+  ## one. This is the original schema's placeholder's replacement, and the reason the
   ## placeholder was wrong for a merged database.
   ##
   ## ``last_boot_id`` is updated in place rather than appended, because
   ## ``hosts`` records the machine and not its restarts; ``executions`` is
-  ## the immutable table (OS-3), and this is not it.
+  ## the immutable table, and this is not it.
   if not store.captureEnabled or hostId.len == 0:
     return false
   store.execute(encodeBound(bound(

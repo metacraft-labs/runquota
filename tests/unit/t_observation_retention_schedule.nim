@@ -164,8 +164,8 @@ suite "observation_retention_schedule":
       policy.maxExecutionAgeMillis.get
 
   test "a daemon is configured to sweep without any flag":
-    # THE WHOLE GAP THIS CLOSES, at the configuration boundary. M15 built
-    # the bounds and nothing scheduled them; a default of zero here would
+    # THE WHOLE GAP THIS CLOSES, at the configuration boundary. Retention
+    # built the bounds and nothing scheduled them; a default of zero here would
     # leave that true with more code in the tree.
     let config = defaultDaemonConfig()
     check config.retentionSweepIntervalMillis > 0
@@ -439,7 +439,7 @@ suite "observation_retention_schedule":
       intervalMillis = 30, maxDeferredSweeps = 4)
     check waitFor(scFailures, 1) >= 1
 
-    # COUNTED, WITH A REASON, AND NOTHING RAISED. OS-4: a store that
+    # COUNTED, WITH A REASON, AND NOTHING RAISED. Degrade, never fail: a store that
     # cannot be pruned degrades to no pruning; it may not fail anything.
     check retentionLastDetail().len > 0
     check retentionExecutionsRemoved() == 0

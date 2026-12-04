@@ -3,7 +3,7 @@
 | Field | Value |
 | --- | --- |
 | Status | Open |
-| Observed in | runquota `agents` @ `6b4b21e` merged with `d005-pressure-gate` @ `2cad996` (merge `d1bab03`, no I/O work), built and run in its dev shell on zahary-linux (Linux 7.2.8, x86_64), 2026-12-01; the same 12 failed identically at `74592b1` (the I/O branch) |
+| Observed in | runquota `agents` @ `6b4b21e` merged with `d005-pressure-gate` @ `2cad996` (merge `d1bab03`, no I/O work), built and run in its dev shell on a Linux workstation (Linux 7.2.8, x86_64), 2026-12-01; the same 12 failed identically at `74592b1` (the I/O branch) |
 | Area | the private-daemon test fixtures and the launcher tests' assumptions about their environment |
 | Expectation | `scripts/run_tests.sh` header: the suite runs green on a developer host; `AGENTS.md`: tests run against private daemons |
 | Kind | defect (test environment sensitivity) |
@@ -39,10 +39,10 @@ one cause (the fixtures make a private endpoint while the client still applies
 the host's configured daemon owner), and the others were not root-caused in
 this session.
 
-## Also on nixos-ci-bare-002 (2026-12-02)
+## Also on a Linux CI host (2026-12-02)
 
 At runquota `agents` @ `c81d6ce` and at `19073d4` (the I/O branch on it),
-built and run back to back in one dev shell on nixos-ci-bare-002 (load1
+built and run back to back in one dev shell on a Linux CI host (load1
 25-38), four tests fail identically at both:
 
 | Test | First failure |

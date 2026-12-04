@@ -28,6 +28,14 @@
 #               lower-case names.
 #   plan        a private milestone plan (`*.milestones.org`).
 #   id          a private requirement or milestone id (`RQE-...`, `AREQ<n>`).
+#   milestone   a private plan's milestone or invariant id (`M13a`, `OS-4`,
+#               `MV3`). Say what the milestone delivered or what the
+#               invariant requires instead.
+#   host        an internal host or a person's account name. Name the role
+#               instead: "a 32-core Linux CI host", "a macOS workstation".
+#   agent       the name of an agent session that worked on the code.
+#   path        a tracked FILE NAME carrying a milestone id (`_m13_`,
+#               `-m5-`) or a host name. Name the file for what it holds.
 #   issue       a dated issue path (`issues/YYYY-MM-DD-...`) that names none of
 #               this repository's own `issues/` files. Issues recorded in a
 #               private repository use the same layout, so a bare path is
@@ -63,7 +71,11 @@ TRACKED_FILE_FLOOR=400
 
 self="scripts/check_private_references.sh"
 
-# name|flags|pattern. Flags are extra `git grep` options.
+# Word-split `flags` below must not glob.
+set -f
+
+# name|flags|pattern. Flags are extra `git grep` options, word-split; a
+# `--not -e X --and` prefix drops a line that also matches X.
 patterns=(
   'repository|-i|(^|[^[:alnum:]_])[[:alpha:]][[:alnum:]]*(-[[:alnum:]]+)*-(pm|specs)([^[:alnum:]_-]|$)'
   'repository|-i|metacraft-dev-guidelines|(^|[^[:alnum:]_/.-])infra/(docs|machines)/'
@@ -71,7 +83,34 @@ patterns=(
   'document||(^|[^[:alnum:]_/.-])spec/[A-Z]'
   'plan|-i|\.milestones\.org'
   'id||(^|[^[:alnum:]_])(RQE-[A-Z0-9]|AREQ[0-9])'
+  # Milestone and requirement ids of private plans: `M13`, `M13a`, `OS-4`,
+  # `MV3`. An Apple chip (`Apple M3 Max`) is a product name, not a plan id.
+  # One id is frozen in stored data: the observation store's immutability
+  # triggers end their message with `(OS-3)`, and that DDL text is part of
+  # every existing store's schema and of its canonical digest, so changing
+  # it would make identical stores of two builds digest differently.
+  'milestone|--not -e Apple.M[[:digit:]] --and --not -e immutable.after.write.\(OS-3\) --and|(^|[^[:alnum:]_])(M[0-9]+[a-z]?|OS-[0-9]+|SM-[0-9]+|MV[0-9]+|MP[0-9]+)([^[:alnum:]_]|$)'
+  # Internal hosts, the people behind them, and the agents that work on
+  # them. Name a host by its role instead: "a 32-core Linux CI host".
+  'host|-i|high-mem-server|[a-z]+-ci-bare(-[0-9]+)?|wincibare|win-hms|eli-pc|zahary'
+  'host||(^|[^[:alnum:]_/-])m4([^[:alnum:]_-]|$)'
+  'agent|-i|(^|[^[:alnum:]_])(rq-[a-z0-9]+-mgr|rq-memcap(-win|-mac)?|rq-daemon|agent-upgrades|cg5-edges)([^[:alnum:]_-]|$)'
 )
+
+# Files whose bytes are not prose: vector path data (`M200-520q...`) and
+# fonts. Every pattern skips them.
+not_prose=(':(exclude,glob)**/*.svg' ':(exclude,glob)**/*.woff2')
+
+# Lower-case ids are checked in tracked file NAMES only (`bad_paths` below):
+# in content they are fixture labels and one wire token, `m1-lease`, which
+# every client has sent in its handshake capabilities since the first
+# release and which therefore stays as it is.
+path_pattern='(^|[/_.-])m[0-9]+[a-z]?([/_.-]|$)|high-mem-server|-ci-bare|eli-pc|zahary|(^|[/_.-])m4([/_.-]|$)'
+
+# bad_paths <file listing>: the listed paths that name a plan id or a host.
+bad_paths() {
+  grep -i -E -e "$path_pattern" <<<"$1" | sed 's/^/path\t/' || true
+}
 
 # scan <extra git-grep options...> -- <pathspec...>: every match of every
 # pattern as `path:line:text`, prefixed with the pattern's name. Exits 2 if
@@ -137,14 +176,29 @@ printf 'see (Some%sHost%sConfiguration.md)\n' "$dash" "$dash" >"$scratch/documen
 printf 'see spec/%s for it\n' "Build" >"$scratch/document-2.txt"
 printf 'per Campaign.milestones%sorg M3\n' "." >"$scratch/plan-1.txt"
 printf 'covers RQE%sM25 and AREQ%s4\n' "$dash" "" >"$scratch/id-1.txt"
+printf 'as %s13a measured\n' "M" >"$scratch/milestone-1.txt"
+printf 'invariant (OS%s4) holds\n' "$dash" >"$scratch/milestone-2.txt"
+printf 'the %s3 table\n' "MV" >"$scratch/milestone-3.txt"
+printf 'asks (SM%s7) for it\n' "$dash" >"$scratch/milestone-4.txt"
+printf 'load 24 on nixos-ci%sbare-002\n' "$dash" >"$scratch/host-1.txt"
+printf 'on Darwin 25.5.0, %s4).\n' "m" >"$scratch/host-2.txt"
+printf 'under /Users/%s/work\n' "zahary" >"$scratch/host-3.txt"
+printf 'flagged to rq-reform%smgr.\n' "$dash" >"$scratch/agent-1.txt"
+printf 'found by rq-memcap%swin, 2026\n' "$dash" >"$scratch/agent-2.txt"
 printf '%s\n' \
   'issues/2026-09-29-windows-daemon.md and docs/usage_guide/daemon.md' \
-  'nim-cli-spec, the 9-pm run, README.md, M1-socket-baseline.md' \
+  'nim-cli-spec, the 9-pm run, README.md, socket-baseline.md' \
   'libs/runquota_spec/x and a spec/ dir and RQE without a dash' \
-  'nix/infra/docs is a path inside this repository' >"$scratch/clean.txt"
+  'nix/infra/docs is a path inside this repository' \
+  'an Apple M3 Max, MiB, MAX_M, OSX, the m1-lease token' \
+  'rq-memcap-sleeper-1 and rq-daemon-start-x in a temp dir, a m4a file' \
+  'a 32-core Linux CI host and a macOS workstation' >"$scratch/clean.txt"
+printf '<path d="M200-520q-33,0-56.5" />\n' >"$scratch/icon.svg"
 
-control=$(cd "$scratch" && scan --no-index -- .) || exit 1
-for planted in repository-1 repository-2 repository-3 repository-4 document-1 document-2 plan-1 id-1; do
+control=$(cd "$scratch" && scan --no-index -- . "${not_prose[@]}") || exit 1
+for planted in repository-1 repository-2 repository-3 repository-4 document-1 \
+  document-2 plan-1 id-1 milestone-1 milestone-2 milestone-3 milestone-4 host-1 host-2 \
+  host-3 agent-1 agent-2; do
   want=${planted%-*}
   if ! grep -q -F "$(printf '%s\t%s.txt:' "$want" "$planted")" <<<"$control"; then
     echo "check_private_references: NEGATIVE CONTROL FAILED: the $want pattern does not find $planted.txt" >&2
@@ -154,6 +208,24 @@ done
 if grep -q -F "$(printf '\tclean.txt:')" <<<"$control"; then
   echo "check_private_references: NEGATIVE CONTROL FAILED: a pattern matches the clean sample:" >&2
   grep -F "$(printf '\tclean.txt:')" <<<"$control" >&2
+  exit 1
+fi
+if grep -q -F 'icon.svg:' <<<"$control"; then
+  echo "check_private_references: NEGATIVE CONTROL FAILED: vector path data was scanned as prose" >&2
+  exit 1
+fi
+control=$(bad_paths "$(printf '%s\n' \
+  'benchmarks/lib/runquota_m13_bench.nim' \
+  'scripts/run-m5-benchmark.sh' \
+  'issues/2026-12-02-five-tests-fail-on-macos-m4.md' \
+  'benchmarks/lib/runquota_lease_bench.nim' \
+  'libs/runquota_mmap/src/x.nim')")
+if [[ $control != "$(printf 'path\t%s\n' \
+  'benchmarks/lib/runquota_m13_bench.nim' \
+  'scripts/run-m5-benchmark.sh' \
+  'issues/2026-12-02-five-tests-fail-on-macos-m4.md')" ]]; then
+  echo "check_private_references: NEGATIVE CONTROL FAILED: the file-name rule reported:" >&2
+  printf '%s\n' "${control:-<nothing>}" >&2
   exit 1
 fi
 control=$(dangling_issue_refs 'issues/2026-01-01-real-thing.md' "$(printf '%s\n' \
@@ -173,7 +245,11 @@ if ((tracked < TRACKED_FILE_FLOOR)); then
   exit 1
 fi
 
-found=$(scan -- . ":(exclude,literal)$self") || exit 1
+found=$(scan -- . ":(exclude,literal)$self" "${not_prose[@]}") || exit 1
+named=$(bad_paths "$(git ls-files)")
+if [[ -n $named ]]; then
+  found=$(printf '%s\n%s' "$found" "$named" | grep -v '^$' || true)
+fi
 status=0
 issue_refs=$(git grep --no-color -a -n -o -E -e "$issue_pattern" -- . \
   ":(exclude,literal)$self") || status=$?

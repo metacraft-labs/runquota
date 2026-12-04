@@ -1,4 +1,4 @@
-## M10 gate: host identity and versioned hardware profiles.
+## Host identity and versioned hardware profiles.
 ##
 ## No mocks. Every assertion below runs against a real SQLite database in
 ## a temporary directory, through the same entry points the daemon calls,
@@ -203,7 +203,7 @@ suite "observation_store_host_profile":
 
     # And the residual is real rather than hidden: crossing a GiB boundary
     # DOES fork the profile, so the quantization bounds the churn without
-    # removing it (M10 `:deferred:` (2)).
+    # removing it (a known, deliberately deferred limit).
     var crossed = base
     crossed.swapBytes = quantizeSwapBytes(4_400_000_000'i64)
     check crossed.swapBytes != grown.swapBytes
@@ -500,7 +500,7 @@ suite "observation_store_host_profile":
 
     # A file where a directory would have to be. The state directory is
     # provisioned by installation and never created here, so this is a
-    # refusal; OS-4 says the daemon carries on serving leases regardless.
+    # refusal; degrade-never-fail says the daemon carries on serving leases regardless.
     let blocker = dir / "blocked"
     writeFile(blocker, "not a directory\n")
     let identity = resolveHostIdentity(blocker / "runquota" / "host-id")
@@ -520,7 +520,7 @@ suite "observation_store_host_profile":
     check "left alone" in second.report
 
   test "a store that will not open reports no host and no profile":
-    # OS-4 on this path too: identity and profile writes are attempted
+    # Degrade, never fail, on this path too: identity and profile writes are attempted
     # only behind `captureEnabled`, and refuse rather than raise.
     let dir = scratchDir("degraded")
     defer:

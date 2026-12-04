@@ -41,7 +41,7 @@ type
   StoreStatus* = enum
     ## Why capture is or is not running. Only ``ssOpen`` enables capture;
     ## every other value degrades to no capture and MUST NOT fail a build
-    ## or a test run (OS-4).
+    ## or a test run.
     ssOpen = "open"
     ssDisabled = "disabled"
     ssNoSqliteTool = "degraded-no-sqlite-tool"

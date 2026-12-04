@@ -1,5 +1,5 @@
-## OS-1 ON THE EXTENSION ROW PATH: attaching a row to an execution must not
-## ask the database anything.
+## OBSERVATION NEVER PERTURBS, ON THE EXTENSION ROW PATH: attaching a row to
+## an execution must not ask the database anything.
 ##
 ## THE DEFECT THIS EXISTS FOR. ``admitExtensionRow`` read
 ## ``extension_registry`` out of the store for EVERY row, to learn two
@@ -13,7 +13,7 @@
 ## IT WAS INVISIBLE FROM THE ONE PLACE ANYBODY WAS LOOKING, and that is the
 ## harder half. ``rqExtensionRow`` is ONE-WAY: the sender is never
 ## acknowledged, so the spawn appears in no round-trip latency and in no
-## per-message percentile. The M1 socket baseline priced 268 per-execution
+## per-message percentile. The socket baseline priced 268 per-execution
 ## round trips per build at 4.3 ms and reported the remaining cost as
 ## belonging to ``CloseSession`` — 51 ms, twice a build, in a handler that
 ## touches no store at all. It was the backlog: a build sends its rows at

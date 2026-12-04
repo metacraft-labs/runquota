@@ -57,8 +57,8 @@ export RUNQUOTA_CGROUP_ROOT="${RUNQUOTA_CGROUP_ROOT:-off}"
 # Build mode
 # ---------------------------------------------------------------------------
 #
-# THE SUITE MUST BE ABLE TO COMPILE OPTIMISED, and until M13b it could not.
-# A memory-ordering defect is INVISIBLE IN A DEBUG BUILD: removing the
+# THE SUITE MUST BE ABLE TO COMPILE OPTIMISED, and until the published
+# aggregate table in shared memory landed it could not. A memory-ordering defect is INVISIBLE IN A DEBUG BUILD: removing the
 # publisher's release fences or the reader's acquire fence leaves the suite
 # green at -O0 and turns it red under `-d:release`, because the optimiser is
 # what exposes the reordering the fences forbid. A runner with no build-mode
@@ -103,7 +103,7 @@ nim_flags=(--threads:on ${nim_mode_flags[@]+"${nim_mode_flags[@]}"})
 #     t_observation_extension_write_path           48.5 s
 #     t_host_load_reading_invariants               31.4 s
 #     t_observation_store_degraded_capture_build   24.8 s
-#     t_m5_process_exec_bench_contract             16.8 s
+#     t_process_exec_bench_contract                16.8 s
 #
 # The slowest is wall-clock BY CONSTRUCTION -- it measures the ambient
 # sampler over fixed windows -- and so are most of the others, which is why
@@ -190,7 +190,7 @@ fi
 #
 # THE SAME FALSE-SIGNAL CLASS AS AN UNBOUNDED RUN, POINTING THE OTHER WAY.
 # `openObservationStore` degrades to no capture when no SQLite library can be
-# loaded, which is correct PRODUCT behaviour (OS-4) and is itself driven by
+# loaded, which is correct PRODUCT behaviour (degrade, never fail) and is itself driven by
 # `tests/unit/t_observation_store_degradation`'s "no SQLite library" case,
 # which arranges the absence from INSIDE the test. It is not correct
 # TEST-HOST behaviour: a suite run without the library reddens

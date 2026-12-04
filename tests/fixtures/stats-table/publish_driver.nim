@@ -1,4 +1,5 @@
-## A REAL SECOND PROCESS for M13b's concurrency and cross-mapping gates.
+## A REAL SECOND PROCESS for the published stats table's concurrency and
+## cross-mapping gates.
 ##
 ## The properties this fixture exists to make testable are properties of two
 ## address spaces, and neither is expressible inside one process:
@@ -7,7 +8,7 @@
 ##     genuinely updating the entry the reader is reading — a run in which it
 ##     is zero is a run that tested nothing, so the writer has to be real and
 ##     continuous rather than interleaved by the test;
-##   * SM-7 asks that the publisher and the reader map the table at
+##   * position independence asks that the publisher and the reader map the table at
 ##     DIFFERENT VIRTUAL BASES, which two mappings in one process cannot
 ##     demonstrate.
 ##

@@ -1,4 +1,4 @@
-## M13b: THE CONCURRENCY MUST BE SHOWN TO HAVE HAPPENED.
+## The published stats table: THE CONCURRENCY MUST BE SHOWN TO HAVE HAPPENED.
 ##
 ## Every other clause in this milestone passes when the writer is idle. A
 ## reader whose retry loop does nothing returns the right answer, never
@@ -16,11 +16,11 @@
 ##      checkable equality. A reader that returns five words that are not all
 ##      equal has torn.
 ##   2. **A slot rebound under a reader never yields the other key's
-##      numbers.** MV3's finding 8: this failure is NOT a tear. The snapshot
+##      numbers.** The seqlock model's finding 8: this failure is NOT a tear. The snapshot
 ##      is perfectly coherent and no sequence number detects anything; what
 ##      it belongs to is another key's work. The two keys' payloads live in
 ##      disjoint numeric bands so the wrong answer is recognisable.
-##   3. **SM-7 by execution: different virtual bases.** MV3 explicitly did
+##   3. **Position independence by execution: different virtual bases.** The seqlock model explicitly did
 ##      not model cross-mapping. The writer reports the address it mapped at
 ##      and this test attaches at a deliberately different one with
 ##      `MAP_FIXED`; the assertion fails if they coincide, so a run that
@@ -77,7 +77,7 @@ suite "stats_table_concurrency":
         # pairs with, and neither is observable at -O0: removing them leaves
         # a debug build green. The driver is the WRITER, so a hardcoded
         # argument list here would leave the writer at -O0 no matter how the
-        # suite was built -- which is exactly the hole M13b's writer-fence
+        # suite was built -- which is exactly the hole the stats table's writer-fence
         # mutation fell into. It was reported red under `-d:release`, and it
         # was red the way it was run by hand; the shipped test could not
         # reach that configuration at all.
@@ -217,7 +217,7 @@ suite "stats_table_concurrency":
     check wrongKeyPayloads == 0
     check incoherent == 0
 
-  test "SM-7: publisher and reader at DIFFERENT virtual bases, coherent either way":
+  test "position independence: publisher and reader at DIFFERENT virtual bases, coherent either way":
     require driverBinary.len > 0
     let root = scratchDir("bases")
     defer: removeDir(root)

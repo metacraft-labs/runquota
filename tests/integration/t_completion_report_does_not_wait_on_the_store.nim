@@ -1,20 +1,21 @@
-## OS-1 AT THE COMPLETION REPORT: finishing a lease must not wait on the
-## observation store.
+## OBSERVATION NEVER PERTURBS, AT THE COMPLETION REPORT: finishing a lease
+## must not wait on the observation store.
 ##
-## THE DEFECT THIS EXISTS FOR. M13b published a stats key's aggregate from
+## THE DEFECT THIS EXISTS FOR. The published stats table's first version
+## published a stats key's aggregate from
 ## inside ``LeaseFinished``. Publishing means a SYNCHRONOUS DRAIN of the
 ## observation writer's queue followed by ``estimateFor`` — three ``sqlite3``
 ## subprocess spawns — and all of it ran under the daemon-wide lock every
 ## other connection worker is waiting on. ``flushObservationWriter``'s own
 ## contract says "for the read path, never for the write path", and a
 ## completion report is the write path. It cost 21.9 ms per finished action
-## in the M1 wide-build measurement, 2.4 s of a 92 s build, and 95.2% of
+## in the socket-baseline wide-build measurement, 2.4 s of a 92 s build, and 95.2% of
 ## everything RunQuota's socket cost that build.
 ##
 ## IT WAS INVISIBLE, AND THAT IS THE HARDER HALF. Every functional assertion
 ## in this suite passed throughout: the right rows were written, the right
 ## aggregate was published, the published figure equalled the socket's. The
-## defect showed up only as latency, the M13 benchmark that was supposed to
+## defect showed up only as latency, the observation-write benchmark that was supposed to
 ## catch it never set a stats key so the expensive branch never ran for it,
 ## and a bare latency bound on a workstation is a flake generator. So the
 ## clauses below are built to be decisive without being timing-sensitive.
@@ -35,7 +36,7 @@
 ##      and release are separate operations. Their combined latency is still
 ##      printed so a slow lifecycle remains visible. The keyless completion
 ##      must satisfy the same 2 ms control ceiling as before.
-##      *(The keyless arm is also what the M13 benchmark measured for the
+##      *(The keyless arm is also what the observation-write benchmark measured for the
 ##      whole of its life, believing it was measuring the other one.)*
 ##   3. **Deferring publication did not make it stale.** The aggregate
 ##      published after the last completion still includes that completion —

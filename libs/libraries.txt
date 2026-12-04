@@ -1,4 +1,4 @@
-# M0 library skeletons.
+# The repository's libraries.
 runquota_core
 runquota_codec
 runquota_protocol

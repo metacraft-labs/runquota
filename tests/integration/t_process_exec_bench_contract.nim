@@ -124,8 +124,8 @@ suite "m5_process_exec_bench_contract":
     let justfile = readFile("Justfile")
     check justfile.contains("bench-runquota-process-execution")
     check justfile.contains("bench-runquota-ipc")
-    check fileExists("scripts/run-m5-benchmark.sh")
-    check fileExists("benchmarks/lib/runquota_m5_bench.nim")
+    check fileExists("scripts/run-process-ipc-benchmark.sh")
+    check fileExists("benchmarks/lib/runquota_process_ipc_bench.nim")
 
   test "process helper captures output and cancels process group":
     let profile = backendProfile()
@@ -500,7 +500,7 @@ suite "m5_process_exec_bench_contract":
     checkpoint("benchmark Bash: " & benchmarkBash)
     let captured = runCapturedProcess(
       benchmarkBash,
-      args = ["scripts/run-m5-benchmark.sh", "process", "--quick"],
+      args = ["scripts/run-process-ipc-benchmark.sh", "process", "--quick"],
       workingDir = benchmarkRoot,
       env = benchmarkEnv,
       options = {poUsePath}
@@ -508,8 +508,8 @@ suite "m5_process_exec_bench_contract":
     # The script's diagnostics are now readable, so a failed build says why
     # instead of failing three opaque metric assertions below.
     if not captured.ok:
-      checkpoint("run-m5-benchmark.sh stdout: " & captured.output)
-      checkpoint("run-m5-benchmark.sh stderr: " & captured.error)
+      checkpoint("run-process-ipc-benchmark.sh stdout: " & captured.output)
+      checkpoint("run-process-ipc-benchmark.sh stderr: " & captured.error)
     check captured.failure.len == 0
     check captured.exitCode == 0
     check secureHashFile(sharedDaemon) == sharedDaemonHash

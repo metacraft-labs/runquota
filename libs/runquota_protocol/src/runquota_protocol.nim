@@ -842,10 +842,10 @@ proc decodeLeaseRequest*(payload: string; msg: var LeaseRequestMessage): bool =
   if not r.readMetadata(metadata): return false
   # THE FIELD IS OPTIONAL ON THE WIRE, WHICH IS WHAT A MINOR BUMP PROMISED.
   #
-  # M13a added `ClientEstimate` to this message and shipped it as protocol
+  # The query interface added `ClientEstimate` to this message and shipped it as protocol
   # MINOR 4 with a comment calling the change purely additive — while the
   # decoder read the field unconditionally and then rejected the frame for
-  # having no trailing bytes. A genuinely pre-M13a client's payload therefore
+  # having no trailing bytes. A genuinely older client's payload therefore
   # FAILED to decode, and the version number said otherwise. In-tree the
   # defect was invisible, because client and daemon build from one source
   # tree; what was wrong was the CLAIM, and a version number that overstates
@@ -853,7 +853,7 @@ proc decodeLeaseRequest*(payload: string; msg: var LeaseRequestMessage): bool =
   # misleads is the one that cannot see this code.
   #
   # An absent field takes the NOT-SUPPLIED branch, which is byte-identical in
-  # effect to the pre-M13a `effectiveResources` body: the daemon's learned
+  # effect to the earlier `effectiveResources` body: the daemon's learned
   # estimate is the fallback, exactly as it was before the field existed. So
   # this is a decoder change and not a semantic one.
   var estimate = ClientEstimate(supplied: false, memoryBytes: 0'u64)
@@ -1593,7 +1593,7 @@ type LeaseFinishedDecode* = enum
   ## What came of reading a ``LeaseFinished`` payload.
   ##
   ## THREE OUTCOMES RATHER THAN A BOOLEAN, because the daemon owes the
-  ## middle one a COUNT. OS-2 requires a loss to be counted rather than
+  ## middle one a COUNT. Honest completeness requires a loss to be counted rather than
   ## hidden, and "the peer sent bytes that spell no finish" is a loss of
   ## exactly one execution row -- indistinguishable, in a boolean, from a
   ## truncated frame that lost nothing anyone measured.
@@ -1777,7 +1777,7 @@ const
     ##
     ## THIS BOUND IS THE ONE THAT PROTECTS THE ARITHMETIC. ``foreign =
     ## host_total - sum(self)`` subtracts two measurements and means
-    ## nothing unless both describe about the same instant; M11 found this
+    ## nothing unless both describe about the same instant; the ambient load sampler found this
     ## the expensive way, where self figures read a moment after the host
     ## counters produced rows describing no moment that ever existed. A
     ## half-minute-old figure summed into a sample taken now is the same
@@ -1851,7 +1851,7 @@ proc observedCpuPct*(cpuMilliPct: uint32): float64 =
   float64(cpuMilliPct) / 1000.0
 
 # ---------------------------------------------------------------------------
-# The standalone flush (M14): observations buffered with no daemon present,
+# The standalone flush: observations buffered with no daemon present,
 # delivered once at exit if a daemon happens to be there by then.
 # ---------------------------------------------------------------------------
 
@@ -1892,7 +1892,7 @@ proc decodeDeferredObservations*(payload: string;
   ## EXCEPT FOR A RECORD WHOSE THREE FINISH INTEGERS SPELL NO
   ## ``LeaseFinish``, WHICH IS DROPPED AND COUNTED IN ``contradictory``
   ## RATHER THAN FAILING THE BATCH. Per record, not per batch, and that is
-  ## the difference between OS-4's smallest honest degradation and its
+  ## the difference between the smallest honest degradation and the
   ## largest: a batch is one client's entire exit flush, and throwing a
   ## hundred readable rows away because the hundred-and-first is malformed
   ## is a bigger loss than the one the refusal exists to prevent. The
@@ -1955,7 +1955,7 @@ proc deferredObservationsRefusal*(msg: DeferredObservationsMessage;
   ## never drained by anything, so it is incomplete by construction; a batch
   ## claiming ``ccComplete`` would put a window that lost an unknown number
   ## of observations into the store as an authoritative one, which is the
-  ## single thing OS-2 forbids by name. Refused here — in a pure predicate
+  ## single thing honest completeness forbids by name. Refused here — in a pure predicate
   ## on the message — rather than inside the daemon's handler, so it can be
   ## asserted at the exact value that straddles the boundary.
   if msg.completeness == ccComplete:
@@ -1967,7 +1967,7 @@ proc deferredObservationsRefusal*(msg: DeferredObservationsMessage;
   # about the BYTES and the message is what the client said. Without it a
   # flush whose every record was malformed would be refused below as
   # "nothing in it", and the one number saying a loss happened would go
-  # with it -- OS-2 wants that number at the run's granularity, which
+  # with it -- honest completeness wants that number at the run's granularity, which
   # means the ``runs`` row still has to be written for it to sit in.
   if msg.records.len == 0 and msg.droppedObservations == 0 and
       contradictoryRecords == 0:
@@ -1975,7 +1975,7 @@ proc deferredObservationsRefusal*(msg: DeferredObservationsMessage;
   ""
 
 # ---------------------------------------------------------------------------
-# The extension WRITE path (M17): declaration, then rows.
+# The extension WRITE path: declaration, then rows.
 # ---------------------------------------------------------------------------
 
 const
@@ -2136,7 +2136,7 @@ proc extensionRowRefusal*(msg: ExtensionRowMessage): string =
   ""
 
 # ---------------------------------------------------------------------------
-# The read path (M13a): stats queries over the socket.
+# The read path: stats queries over the socket.
 # ---------------------------------------------------------------------------
 
 proc writeProfileIdentity(w: var BinaryWriter; profile: ProfileIdentityWire) =

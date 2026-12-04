@@ -460,8 +460,9 @@ one table-list query, one requested-column query per database and one count
 query per snapshot. Keep metadata scoped to the requested tables; an unrelated
 virtual table must not become a new prerequisite. Preserve column order,
 extension discovery and opacity, every host/owner refusal, the existing single
-write transaction, report counts and canonical merge identity (OS-5/6/7 of
-the observation-store spec). Do not cache metadata across merges or modify
+write transaction, report counts and canonical merge identity (the observation-store
+spec's opaque-extension, hardware-qualified-statistics and idempotent-merge
+rules). Do not cache metadata across merges or modify
 source databases, test fixtures, assertions or deadlines.
 
 Validate against the existing real SQLite merge, owner, migration and export
@@ -516,7 +517,7 @@ host-qualified deletion predicates and the existing single write transaction.
 An unreadable count must fail explicitly before deletion. Preserve all
 sweeper cadence, deferral, locking, degradation and reporting behavior, and
 every test assertion and deadline. This implements the observation-store
-spec's Retention and OS-5/6 requirements with fewer child processes.
+spec's Retention, opaque-extension and hardware-qualified-statistics requirements with fewer child processes.
 
 Measure the unmodified retention-schedule suite first, then run the existing
 real SQLite extension, retention, retention-schedule and crash/atomicity gates
@@ -576,7 +577,7 @@ x64-emulation job `110129883904` compiles all 103 programs, then reports
 
 - Inherited-descriptor isolation never starts: MSYS cannot launch
   `/usr/bin/timeout` and reports `Device or resource busy` (status 126).
-- The process benchmark contract cannot remove `runquota_m5_process_bench.exe`
+- The process benchmark contract cannot remove `runquota_process_bench.exe`
   after its existing cleanup retries; the outer action times out. This is
   distinct from the observation-database cleanup failure at `f93855c`.
 - The socket-write fixture misses its dropped-row count. It already polls
@@ -857,8 +858,9 @@ the crash-helper handshake because the measurement lane remains blocked.
 
 ### Proposed fixture synchronization
 
-OS-1 makes recording asynchronous; OS-2 requires accurate loss accounting
-and OS-4 requires clients to keep completing when storage fails. The real
+The observation-never-perturbs rule makes recording asynchronous; honest
+completeness requires accurate loss accounting and degrade-never-fail requires
+clients to keep completing when storage fails. The real
 stats query calls `flushObservationWriter`, which waits until every earlier
 queued row has settled. The unwritable-store fixture already uses that
 barrier for its third failed write, but its first two writes rely only on a
@@ -952,7 +954,7 @@ both Linux jobs and Windows x64 completely; macOS and ARM remain active.
 RunQuota `15e4deb`, full Reprobuild run `36805849869`, completes its ARM
 job at 04:57 UTC on 2026-10-01 with 191 successful actions, four failures and
 eight blocked measurement actions out of 203. All compilation passes.
-The M5 process benchmark, observation export and observation merge programs
+The process/IPC benchmark, observation export and observation merge programs
 reach exit 124 after partial passing assertions. Retention scheduling exits
 1: the idle sweep, bounded busy-host deferral and failed-pass recovery cases
 miss their existing waits. The other programs that failed in earlier ARM
@@ -996,7 +998,7 @@ no evidence of Windows progress or its failure phase.
 RunQuota `b4a9c53`, full Reprobuild run `36809232981`, completes ARM at
 05:43 UTC on 2026-10-01 with 188 successful actions, seven failures and eight
 blocked measurement actions out of 203. All compilation passes. Five
-programs exit 124: M5 process benchmark, socket write path, daemonless
+programs exit 124: process/IPC benchmark, socket write path, daemonless
 degradation, observation export and observation merge. The socket case also
 records zero write-failure/drop counters before its final case fails.
 Retention scheduling misses the age-bound, busy-host ceiling and failed-pass
@@ -1028,7 +1030,7 @@ change is selected from the still-pending SQLite progress comparison.
 
 RunQuota `2d3897c`, run `36810843817`, passes four complete platform jobs.
 ARM passes compilation and finishes at 06:01 UTC with 189 successful actions,
-six failures and eight blocked measurement actions out of 203. M5, export and
+six failures and eight blocked measurement actions out of 203. The process benchmark, export and
 merge time out. Retention scheduling misses five cases' waits. The unchanged
 automatic-publication case fails, while the synchronized zero-syscall setup
 passes. The concurrent-client fixture reports 31 finished clients instead of

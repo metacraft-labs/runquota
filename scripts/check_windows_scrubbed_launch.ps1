@@ -5,7 +5,7 @@
 
 .DESCRIPTION
   A PORT of reprobuild's `scripts/check_windows_scrubbed_launch.ps1`
-  (Distribution-And-Packaging M1, N26/N31/N32), kept deliberately
+  (its distribution-and-packaging checks), kept deliberately
   line-for-line where it is general. RunQuota does not depend on a
   reprobuild checkout -- the dependency runs the other way -- so a check
   that a RunQuota release must pass cannot live in reprobuild's tree.
@@ -112,7 +112,7 @@ $LoaderStatuses = @{
 
 function Get-PeImportedModules {
   <#
-    THE GENERAL PE-IMPORT WALK -- M1's N31, and the PE half of what
+    THE GENERAL PE-IMPORT WALK -- the PE half of what
     `runtimeClosureScript` does for ELF. It reads the IMPORT DIRECTORY
     (data directory 1) and the DELAY-LOAD IMPORT DIRECTORY (data
     directory 13) out of the file's OWN BYTES and returns every module

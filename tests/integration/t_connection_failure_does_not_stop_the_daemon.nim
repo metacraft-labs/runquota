@@ -8,7 +8,8 @@
 ## `--cpu-pressure-file` override, so the result does not depend on the
 ## shared host's load.
 ##
-## THE DEFECT THIS EXISTS FOR, found while measuring M1 and reproduced before
+## THE DEFECT THIS EXISTS FOR, found while measuring the socket baseline and
+## reproduced before
 ## it was repaired. `connectionWorker` called `handleSharedConnection` bare.
 ## An unhandled exception on a Nim thread terminates the PROCESS, and
 ## `runquotad` is host-wide -- ONE PER MACHINE, serving every user -- so any
@@ -31,8 +32,9 @@
 ## releasing the accepted handle would convert "one client kills the daemon"
 ## into "a thousand clients kill the daemon", which is the same outcome
 ## reached more slowly. Descriptors are exactly the resource an accept loop
-## cannot run out of, and a wide build ran this host out of them while M1 was
-## being measured -- so the leak is checked against the daemon's real open-fd
+## cannot run out of, and a wide build ran this host out of them while the
+## socket baseline was being measured -- so the leak is checked against
+## the daemon's real open-fd
 ## count rather than argued from the source.
 
 import private_broker_owner

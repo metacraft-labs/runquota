@@ -36,8 +36,8 @@
       flake = false;
     };
 
-    # THE SHARED-MEMORY LIBRARY, and M13b is the first thing in this repo
-    # that needs it. `runquota_stats_table` -- the published aggregate
+    # THE SHARED-MEMORY LIBRARY, and the published aggregate table is the
+    # first thing in this repo that needs it. `runquota_stats_table` -- the published aggregate
     # table -- reuses `shm_lease/anchor` (boot id, process start time, the
     # pid-reuse-proof liveness verdict), `shm_lease/waitword` (the host
     # page size, which is 16 KiB on Apple Silicon and never 4096) and, in

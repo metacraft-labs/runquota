@@ -1,4 +1,4 @@
-## M12 gate, the behavioural half: a synthetic extension registers, writes
+## The extension mechanism, the behavioural half: a synthetic extension registers, writes
 ## rows, migrates its schema INDEPENDENTLY OF THE SPINE, and has its rows
 ## pruned when the parent execution is pruned. The refusal clause — a
 ## client declaring a version this database cannot store is refused rather
@@ -9,7 +9,7 @@
 ## No mocks: real SQLite files, written by `sqlite3` and read back by the
 ## same code the daemon uses. The extension is SYNTHETIC on purpose. The
 ## two extensions that will really exist — the generic test-execution layer
-## and Reprobuild's action layer — are M17 and M19, and building the
+## and Reprobuild's action layer — are built separately, and building the
 ## mechanism against one of them would let that one product's shape decide
 ## what the mechanism can express. ``m12_probe`` exists only here.
 ##
@@ -404,7 +404,8 @@ suite "observation_store_extensions":
     # first registration and compared against nothing afterwards, so a
     # runner that had forked the shared extension constant instead of
     # importing it declared the same id under its own name, was accepted,
-    # and wrote into the first product's table. M20 caught that class of
+    # and wrote into the first product's table. A second test runner's
+    # integration caught that class of
     # mistake with a SOURCE SCAN, which is evidence about one repository at
     # one moment rather than a property of the store.
     let dir = scratchDir("extowner")
@@ -433,7 +434,7 @@ suite "observation_store_extensions":
     check store.declareExtension(forkedNewer) == eoRefusedOwner
     # THE LENGTH BEFORE THE SUBSCRIPT, and that ordering is the clause
     # rather than a style note. The failure this whole test exists to
-    # exclude -- M20's, where a declaration that fails inside `begin
+    # exclude -- the second runner's, where a declaration that fails inside `begin
     # immediate` leaves EVERY table reading as empty -- makes this registry
     # read return nothing, and an unguarded `[0]` turns that into an
     # `IndexDefect` several clauses before the one written to report it.
@@ -807,7 +808,7 @@ suite "observation_store_extensions":
     check store.captureEnabled
 
     # And it is a refusal of THAT extension only -- the store is not now
-    # broken for everyone, which is the OS-4 half of the clause.
+    # broken for everyone, which is the degrade-never-fail half of the clause.
     check store.declareExtension(probeV1()) == eoUpToDate
     check store.insertExtensionRow(probeV1(),
       probeRow("host-a", "exec-new", "recent", 2)) == ewWritten
@@ -909,7 +910,7 @@ insert into m12_probe_dependent values ('host-a', 'exec-old');
     check store.extensionRowCount("m12_guard") == 0
 
   test "a store that is not open refuses every extension operation":
-    # OS-4 on this path too: the extension mechanism is capture, and
+    # Degrade, never fail, on this path too: the extension mechanism is capture, and
     # capture that cannot run must not fail anything.
     let dir = scratchDir("closed")
     defer:

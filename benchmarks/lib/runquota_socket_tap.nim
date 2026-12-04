@@ -1,6 +1,7 @@
-## The M1 instrument: an RQSP-aware measuring TAP on a real build's socket.
+## The socket-baseline instrument: an RQSP-aware measuring TAP on a real
+## build's socket.
 ##
-## WHY A TAP AND NOT A DRIVER. The M1 gate asks for admission and completion
+## WHY A TAP AND NOT A DRIVER. The socket baseline's gate asks for admission and completion
 ## cost "for a real wide build and a real parallel test run". Every RunQuota
 ## benchmark before this one drove the daemon from a synthetic loop -- real
 ## daemon, real socket, but an arrival pattern no build has: no think time
@@ -15,7 +16,7 @@
 ## 24-byte header is parsed and timestamped. Requests and responses carry the
 ## same ``requestId``, so a round trip is a pairing rather than an inference,
 ## and ``RqspMessageKind`` says which round trip it was -- which is the whole
-## point of M1, whose instruction is to measure the BREAKDOWN of admission
+## point of the socket baseline, whose instruction is to measure the BREAKDOWN of admission
 ## against completion reporting.
 ##
 ## WHAT THE TAP MEASURES IS NOT EXACTLY THE CLIENT ROUND TRIP, and this is
@@ -114,25 +115,25 @@ const ClockMonotonicRaw* = ClockId(4)
   ## Darwin's ``CLOCK_MONOTONIC_RAW``.
   ##
   ## NOT ``CLOCK_MONOTONIC``, AND THE DIFFERENCE IS NOT COSMETIC -- this is a
-  ## correction the in-run calibration forced, and it refines what the M8
-  ## study recorded. M8 states that "``CLOCK_MONOTONIC`` costs 14.0-14.6 ns and
+  ## correction the in-run calibration forced, and it refines what the preemption
+  ## study recorded. That study states that "``CLOCK_MONOTONIC`` costs 14.0-14.6 ns and
   ## ZERO SYSCALLS over 10^6 calls" with "CLOCK RESOLUTION IS 41 ns -- a 24 MHz
   ## timebase". On this host (Darwin 26.5.1 / arm64), measured with the same
-  ## kernel counter M8 used, ``clock_gettime(CLOCK_MONOTONIC)`` is NEITHER of
+  ## kernel counter the study used, ``clock_gettime(CLOCK_MONOTONIC)`` is NEITHER of
   ## those things: its resolution is 1000 ns and it makes 1-3 syscalls per 10^6
   ## calls. ``CLOCK_MONOTONIC_RAW`` and ``CLOCK_UPTIME_RAW`` are the clocks
-  ## that reproduce M8's description exactly -- 41 ns resolution, ZERO syscalls
-  ## over 10^6 calls, ~22 ns per call -- so M8's figure describes the raw
+  ## that reproduce the study's description exactly -- 41 ns resolution, ZERO
+  ## syscalls over 10^6 calls, ~22 ns per call -- so the study's figure describes the raw
   ## timebase rather than the POSIX-adjusted clock its name says.
   ##
-  ## THAT MATTERS FOR M1 SPECIFICALLY, twice over. A 1000 ns floor would
+  ## THAT MATTERS FOR THE SOCKET BASELINE SPECIFICALLY, twice over. A 1000 ns floor would
   ## quantise a 30 us round trip into 3% steps; and a clock that enters the
   ## kernel cannot be used inside a window whose syscalls are being counted,
-  ## which is the whole reason M8 separated its CPU-clock build arm.
+  ## which is the whole reason the study separated its CPU-clock build arm.
 
 proc monoNs*(): int64 =
   ## THE ONLY CLOCK ALLOWED INSIDE A COUNTED WINDOW: 41 ns resolution, ~22 ns
-  ## per call, ZERO syscalls. ``runquota_m1_bench --mode=calibrate``
+  ## per call, ZERO syscalls. ``runquota_socket_baseline_bench --mode=calibrate``
   ## re-establishes all three in-run, every run, and REFUSES TO REPORT if any
   ## of them fails to hold.
   var ts: Timespec
@@ -356,7 +357,7 @@ type
     ccOther
 
 proc costClass*(kind: RqspMessageKind): CostClass =
-  ## THE BREAKDOWN M1 EXISTS TO PRODUCE, assigned per message kind rather
+  ## THE BREAKDOWN THE SOCKET BASELINE EXISTS TO PRODUCE, assigned per message kind rather
   ## than per round trip, because a round trip's class is a property of what
   ## was asked.
   ##
@@ -368,8 +369,8 @@ proc costClass*(kind: RqspMessageKind): CostClass =
   ## has already been admitted to run -- the lifecycle marks
   ## (``LeaseStarting``, ``LeaseRunning``), the observation report, the
   ## finish, and the release. RELEASE IS COUNTED AS COMPLETION, DELIBERATELY:
-  ## the M4 observation ring would carry the reports and M23 would carry
-  ## admission, and a release is a report that the execution is over. Putting
+  ## the observation ring would carry the reports and admission over shared
+  ## memory would carry admission, and a release is a report that the execution is over. Putting
   ## it in admission would flatter the ring's share.
   case kind
   of rqRequestLease, rqLeaseGranted, rqLeaseDenied, rqOfferCandidates,

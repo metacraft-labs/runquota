@@ -538,11 +538,11 @@ proc localCpuShareGroup(config: DaemonConfig): string =
   DefaultMachineId
 
 proc hostStateDirectoryRefusal(config: DaemonConfig): string =
-  ## M13d: the host-wide state directory's OWNER AND MODE, verified on
+  ## The host-wide state directory's OWNER AND MODE, verified on
   ## every daemon start.
   ##
   ## Its EXISTENCE was already checked, in `resolveHostIdentity`, and
-  ## existence alone is the same half-check M13c closed for the rendezvous
+  ## existence alone is the same half-check the scope enforcement closed for the rendezvous
   ## and left open here: a `/var/db/runquota` owned by the wrong uid is
   ## accepted for as long as the daemon can still write in it. Exploiting
   ## that needs root, since `/var/db` is root-owned `0755` -- but the
@@ -702,7 +702,7 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
   ## writer is started below, and only on the ``captureEnabled`` arm.
   result = CaptureSetup(store: nil, hostId: "", profileId: "",
     identityReport: "", users: @[])
-  # OS-4: a store that will not open is reported and then ignored. The
+  # Degrade, never fail: a store that will not open is reported and then ignored. The
   # daemon keeps serving leases; only capture is lost.
   #
   # An explicitly named store may have its directory made for it; the
@@ -713,7 +713,8 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
   if result.store.captureEnabled:
     # Identity first, and from the machine rather than from the database:
     # `host_id` is not derived from the hostname, the address, or anything
-    # else that two machines can share (M10, OS-6).
+    # else that two machines can share, because statistics are only
+    # meaningful qualified by the host they were measured on.
     #
     # The directory is verified BEFORE the identity is read out of it. An
     # id minted into, or read from, a directory somebody else can write is
@@ -731,7 +732,7 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
         resolveHostIdentity(config.hostIdentityFilePath)
     result.hostId = identity.hostId
     if not identity.persisted:
-      # OS-6. AN IDENTITY THAT CANNOT BE PERSISTED IS A REFUSAL. The daemon
+      # AN IDENTITY THAT CANNOT BE PERSISTED IS A REFUSAL. The daemon
       # says which path and why, and records nothing; `resolveHostIdentity`
       # has already declined to invent an id, so `observationHostId` is
       # empty and `observationCaptureEnabled` is false for the process's
@@ -742,7 +743,8 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
       # record history can still keep a machine from thrashing itself to
       # death, and refusing to admit anything because a statistics
       # directory is missing would let an advisory subsystem take out the
-      # host's whole build capacity. It is also the response OS-4 already
+      # host's whole build capacity. It is also the response the
+      # degrade-never-fail rule already
       # gives to the neighbouring failure -- a store that will not open
       # degrades to no capture and the daemon carries on -- and two
       # different answers to two indistinguishable operator-visible
@@ -755,14 +757,15 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
       # The disk that matters to a build's duration is the one the work
       # happens on, and the store lives beside it.
       #
-      # DETECTION HAPPENS HERE AND NOWHERE ELSE. M10 left "the profile is
-      # detected once at startup and never again" for M11's sampler to
-      # revisit, and M11's answer is that it stays that way ON PURPOSE.
+      # DETECTION HAPPENS HERE AND NOWHERE ELSE. The host-identity work
+      # left "the profile is detected once at startup and never again" for
+      # the ambient load sampler to revisit, and the sampler's answer is
+      # that it stays that way ON PURPOSE.
       # Re-detecting on the sampler's cadence would buy almost nothing --
       # adding RAM, swapping a disk, or upgrading the kernel all restart
       # the machine and therefore this daemon -- and it would cost a
       # `diskutil` process spawn per tick plus a standing invitation to
-      # the one residual M10 recorded: `swap_bytes` is quantized, not
+      # the one residual the host-identity work recorded: `swap_bytes` is quantized, not
       # stable, so a macOS host whose dynamic pager crosses a GiB boundary
       # forks its hardware profile, and periodic re-detection is precisely
       # what would make that happen repeatedly. What this leaves uncovered
@@ -776,7 +779,7 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
       startObservationWriter(result.store.path,
         config.observationQueueCapacity)
       result.users = result.store.readUsers()
-      # Ambient load sampling (M11, OS-6). Host-wide totals only: the
+      # Ambient load sampling. Host-wide totals only: the
       # daemon is a lease authority and does not inspect client process
       # trees, so `self_*` comes from what clients report about themselves
       # and `foreign_*` is the residual.
@@ -788,8 +791,8 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
           ambientReport = "ambient sampling every " &
             $config.ambientSampleIntervalMillis &
             "ms while a lease is live"
-      # RETENTION IS SCHEDULED HERE, AND THIS IS THE WHOLE OF WHAT M15 WAS
-      # MISSING. The bounds, the cascade and the crash-safe prune all
+      # RETENTION IS SCHEDULED HERE, AND THIS IS THE WHOLE OF WHAT RETENTION
+      # WAS MISSING. The bounds, the cascade and the crash-safe prune all
       # existed and NOTHING CALLED THEM, so a daemon that ran for a year
       # kept a year of rows, which is a promise nobody meant to make.
       #
@@ -3234,21 +3237,22 @@ proc pressureJson(daemon: var RunQuotaDaemon): string =
 proc observationCaptureEnabled(daemon: RunQuotaDaemon): bool =
   ## Capture is running IF AND ONLY IF both halves hold: a store that
   ## opened, and a host identity that persisted. An identity that could not
-  ## be persisted is a refusal (M13c-fix), so rows would have no honest
-  ## `host_id` to carry and OS-6 forbids writing them anyway.
+  ## be persisted is a refusal, so rows would have no honest `host_id` to
+  ## carry, and statistics without a host dimension must not be written.
   daemon.observationStore.captureEnabled and daemon.observationHostId.len > 0
 
 # ---------------------------------------------------------------------------
 # Aggregate publication, deferred.
 #
-# WHAT WAS WRONG. M13b published the aggregate for a stats key from inside
+# WHAT WAS WRONG. The first version of the published aggregate table
+# published the aggregate for a stats key from inside
 # `LeaseFinished`, and publishing means a synchronous drain of the
 # observation writer's queue followed by `estimateFor` -- three `sqlite3`
 # subprocess spawns, measured at 25 ms and 40 ms respectively on the
 # completion path, all of it under the daemon-wide lock that every other
 # connection worker is waiting on. `flushObservationWriter`'s own contract
 # says "for the read path, never for the write path", and a completion
-# report IS the write path. M1 measured the consequence from outside: a
+# report IS the write path. The socket baseline measured the consequence from outside: a
 # `LeaseFinished` round trip cost 21.9 ms with capture on and 47.8 us with
 # it off, 2.4 s of a 92 s build.
 #
@@ -3356,7 +3360,7 @@ proc notePendingKey(statsKey: string) =
         inc publicationsCoalesced
         return
     if publicationPending.len >= MaxPendingPublications:
-      # DROPPED AND COUNTED, never blocked: OS-1 says recording must not
+      # DROPPED AND COUNTED, never blocked: recording must not
       # perturb the work being observed, and waiting here would perturb it
       # exactly as the synchronous publication used to.
       inc publicationsDropped
@@ -3485,7 +3489,7 @@ proc observationsJson(daemon: RunQuotaDaemon): string =
   ## The write path's own honesty, readable from outside the daemon.
   ##
   ## ``rqLeaseObservation`` is one-way, so a client is never told that its
-  ## report was refused — which leaves nowhere else for OS-2's "every
+  ## report was refused — which leaves nowhere else for the rule "every
   ## dropped observation MUST be counted" to be satisfied on this path.
   ## ``rejected`` is that count. ``self_reports_reaped`` is the crash
   ## exit's, and it is here rather than inferred because "the leak is
@@ -3537,7 +3541,7 @@ proc observationsJson(daemon: RunQuotaDaemon): string =
     "\"owner_records_written\":" & $ownerRecordsWritten() & "," &
     "\"owner_records_lost\":" & $ownerRecordsLost() & "," &
     "\"owner_collisions_refused\":" & $daemon.owners.collisionsRefused & "," &
-    # M17: same reasoning as ``rejected`` above. ``rqExtensionRow`` is
+    # Extension rows: same reasoning as ``rejected`` above. ``rqExtensionRow`` is
     # one-way, so a client is never told its row was refused, and this is
     # the only place the loss can be counted.
     "\"extension_rows\":" & $daemon.observationExtensionRows & "," &
@@ -3564,7 +3568,7 @@ proc observationsJson(daemon: RunQuotaDaemon): string =
     # every batch since.
     #
     # THE POLICY IS UNCHANGED and deliberately so: not raising is correct
-    # (OS-4), because a learned estimate is a cache and a daemon that
+    # (degrade, never fail), because a learned estimate is a cache and a daemon that
     # stopped granting leases because it forgot how much memory a command
     # used last time has failed at its actual job. What changes here is only
     # that the number can be RETRIEVED.
@@ -3588,7 +3592,7 @@ proc observationsJson(daemon: RunQuotaDaemon): string =
   "}}"
 
 # ---------------------------------------------------------------------------
-# The read path (M13a). `runquotad` is the ONLY sanctioned reader of the
+# The read path. `runquotad` is the ONLY sanctioned reader of the
 # observation store, so everything below is the whole of what a client can
 # learn from it.
 # ---------------------------------------------------------------------------
@@ -3870,7 +3874,7 @@ proc statsAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
       if result.extensionRows.len > 0:
         result.knowledge = statsKnowledgeWireKnown
     elif request.subject == statsSubjectExtensionRows:
-      # THE PAYLOAD PASSES THROUGH UNINTERPRETED (OS-5). The extension and
+      # THE PAYLOAD PASSES THROUGH UNINTERPRETED. The extension and
       # its columns are named by the CALLER; the daemon checks nothing
       # about what they mean, and the scope rules that decided which
       # executions are visible are the same ones applied above -- an
@@ -4476,7 +4480,7 @@ proc openObservationRun(daemon: var RunQuotaDaemon; session: SessionRow) =
   ## One ``runs`` row per registered session. The row is written once, at
   ## registration, and never updated: ``finished_at`` and ``exit_status``
   ## stay NULL until the protocol carries client-declared run boundaries
-  ## (M13). NULL says "not declared"; a zero would have claimed a
+  ## over the socket. NULL says "not declared"; a zero would have claimed a
   ## measurement nobody made.
   if not daemon.observationCaptureEnabled:
     return
@@ -4525,7 +4529,7 @@ proc applyLeaseObservation(daemon: var RunQuotaDaemon;
   ## NOTHING IS APPLIED UNTIL EVERY CHECK HAS PASSED. The order below is
   ## checks first, single mutation last, and it is not stylistic: a
   ## half-applied report is a row that describes no moment — the exact
-  ## defect M11 spent a rewrite removing from the sampler — and "reject
+  ## defect the ambient-sampler work spent a rewrite removing from the sampler — and "reject
   ## the rest of the message" is no help once the CPU figure is already in
   ## the live set.
   ##
@@ -4612,7 +4616,7 @@ proc observationTermination*(finish: LeaseFinish): Termination =
 
 const MaxRememberedExecutions = 4096
   ## How many finished leases keep their execution id available for an
-  ## extension row (M17). Large enough that a client sending its rows at
+  ## extension row. Large enough that a client sending its rows at
   ## the END of a build -- which is when a build system knows the output
   ## sizes and evidence counts -- still finds them, small enough that a
   ## client which never sends any costs a bounded amount.
@@ -4640,7 +4644,8 @@ proc captureObservation(daemon: var RunQuotaDaemon; lease: LeaseRow;
                         finish: LeaseFinishedMessage) =
   ## Appends one immutable execution row. In-memory only: the enqueue takes
   ## an uncontended lock and returns, and a background thread does the IO
-  ## (OS-1). A dropped row is counted, never an error to the client.
+  ## so recording never blocks the work. A dropped row is counted, never
+  ## an error to the client.
   ##
   ## NOTHING HERE CHECKS THE FINISH AGAINST ITSELF ANY MORE, and that is
   ## the point of ``LeaseFinish`` rather than an omission. This proc used
@@ -4655,7 +4660,7 @@ proc captureObservation(daemon: var RunQuotaDaemon; lease: LeaseRow;
   ## THE REFUSAL DID NOT DISAPPEAR, IT MOVED TO THE FRAME. Bytes from a
   ## socket are outside the type system, so the check now lives where the
   ## bytes are read and what it catches is a MALFORMED FRAME -- see
-  ## ``leaseFinishFromWire``. The loss is still COUNTED (OS-2) in
+  ## ``leaseFinishFromWire``. The loss is still COUNTED in
   ## ``observationsContradictory`` and still readable through the
   ## ``observations`` inspection subject.
   if not daemon.observationCaptureEnabled:
@@ -4680,7 +4685,7 @@ proc captureObservation(daemon: var RunQuotaDaemon; lease: LeaseRow;
   discard enqueueExecutionRow(ExecutionRow(
     executionId: executionId,
     hostId: daemon.observationHostId,
-    # The profile current when this ran (OS-6). NULL only when detection
+    # The profile current when this ran. NULL only when detection
     # could not establish one: a wrong profile id would be worse than an
     # absent one, because an aggregate would then be reported against
     # hardware that was never measured.
@@ -4827,12 +4832,12 @@ proc declareClientExtension(daemon: var RunQuotaDaemon;
                             msg: DeclareExtensionMessage;
                             prepared: PreparedDeclaration):
     ExtensionDeclaredMessage =
-  ## Register a client's extension (M17), answering with the store's own
+  ## Register a client's extension, answering with the store's own
   ## outcome.
   ##
   ## RUNQUOTA DOES NOT READ THE LADDER. The migration statements are the
   ## product's, run verbatim; nothing here parses them, and nothing here
-  ## knows what a column of this extension means (OS-5). Every refusal the
+  ## knows what a column of this extension means. Every refusal the
   ## store can make is passed through by NAME, because "refused" and
   ## "accepted an older client" must never be told apart by their side
   ## effects alone.
@@ -4964,7 +4969,7 @@ proc captureDeferredBatch(daemon: var RunQuotaDaemon;
   ## dropped, so it cannot form the verdict itself — but it can and does
   ## refuse the one verdict that cannot be true. ``ccComplete`` on a batch
   ## like this claims a window that nothing drained was nevertheless whole,
-  ## and OS-2 exists to keep exactly that out of the store.
+  ## and honest completeness exists to keep exactly that out of the store.
   ##
   ## THE ROWS CARRY NO ``lease_id``. Nothing admitted these executions;
   ## synthesising an id would put a lease in the store that no decision
@@ -4976,9 +4981,9 @@ proc captureDeferredBatch(daemon: var RunQuotaDaemon;
   ## ``decodeDeferredObservations`` discards it and reports how many in
   ## ``contradictory``, so every record below carries a finish that
   ## reconciles by construction. The count is applied BEFORE the ``runs``
-  ## row is enqueued because that row is immutable once written (OS-3) and
+  ## row is enqueued because that row is immutable once written and
   ## carries the window's `dropped_observations`: a loss discovered
-  ## afterwards would have nowhere to go, and OS-2 wants the verdict at
+  ## afterwards would have nowhere to go, and the verdict belongs at
   ## the run's granularity as well as in the daemon's counters.
   if not daemon.observationCaptureEnabled:
     return false
@@ -5031,7 +5036,7 @@ proc captureDeferredBatch(daemon: var RunQuotaDaemon;
       majorPageFaults: int64(record.majorPageFaults),
       ioReadBytes: none(int64),
       ioWriteBytes: none(int64),
-      # PER-ROW, not merely per-run. OS-2 wants the verdict at both
+      # PER-ROW, not merely per-run. The verdict belongs at both
       # granularities, and a reader that filtered executions without
       # joining `runs` would otherwise see rows with nothing on them
       # saying the window they came from lost records.
@@ -6776,7 +6781,7 @@ proc cleanupLostSession(daemon: var RunQuotaDaemon; sessionId: SessionId) =
   # This is the path a client takes when it does not get to say anything:
   # killed mid-execution, or its socket dropped. Its leases are reclaimed
   # above and always were; its reported CPU and RSS figures were not, and
-  # before M13 they stayed in the live set for the daemon's whole lifetime,
+  # before the socket write path they stayed in the live set for the daemon's whole lifetime,
   # subtracting a dead process's load from every subsequent `foreign_*`
   # until the clamp pinned the column to zero. Nothing about that is
   # visible in the data — the arithmetic stays self-consistent — which is
@@ -7688,13 +7693,13 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     # IT USED TO BE ACKNOWLEDGED, and that was right while a correct
     # client could produce one: `finish` took the conclusion and its
     # evidence as four independent parameters, so a self-contradicting
-    # finish was one argument list away on the public API, and OS-4
-    # forbids failing a client's work over capture. No client library can
+    # finish was one argument list away on the public API, and capture
+    # must never fail a client's work. No client library can
     # produce these bytes any more -- ``LeaseFinish`` has nowhere to put
     # them -- so a peer that sends them is speaking a protocol this daemon
     # does not, and pretending to have understood it is the less honest of
     # the two answers. The peer is told, and the ``observations`` subject
-    # still carries the count OS-2 asks for.
+    # still carries the count every dropped observation is owed.
     let decoded = decodeLeaseFinished(frame.payload, msg)
     if decoded == lfdContradictoryFinish:
       inc daemon.observationsContradictory
@@ -7735,7 +7740,7 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     if lease.parentLeaseId == 0'u64:
       daemon.capacity.noteFinish(lease.groupKey, msg.totals, monoMillis())
     daemon.captureObservation(lease, msg)
-    # M13b: THE KEY IS MARKED DIRTY, NOT PUBLISHED. Ordered after
+    # THE KEY IS MARKED DIRTY, NOT PUBLISHED. Ordered after
     # `captureObservation` because the aggregate must include the run that
     # triggered it, and the publisher's flush is what makes that true; but
     # the flush and the query themselves happen on a background thread,
@@ -7759,14 +7764,14 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     # path here — not on success, not on a refusal, not on a payload that
     # will not decode. §"Write Path" says an observation may not introduce
     # an additional round trip, and a reply the client would have to read
-    # is exactly that; OS-1 says recording an observation must not block
+    # is exactly that; recording an observation must not block
     # the work being observed, and a reply is what a client would block on.
     #
     # A REFUSAL IS THEREFORE COUNTED RATHER THAN REPORTED. The client is
     # not told, because telling it would cost the round trip this message
     # exists to avoid, and because a client cannot do anything useful with
     # the news. The count is readable through the `observations` inspection
-    # subject, which is where OS-2's "every dropped observation MUST be
+    # subject, which is where the rule "every dropped observation MUST be
     # counted" is satisfied for this path.
     var msg: LeaseObservationMessage
     if not decodeLeaseObservation(frame.payload, msg):
@@ -9603,7 +9608,7 @@ else:
 # that starts a daemon and waits a bounded time for it (reprobuild waits
 # 15 s) reported it unreachable.
 #
-# WHY DEFERRING IS ALLOWED. OS-4 (`docs/database.md`, "Corruption
+# WHY DEFERRING IS ALLOWED. Degrade, never fail (`docs/database.md`, "Corruption
 # handling"): a store that fails its check "degrades to no capture and the
 # daemon keeps serving leases". Lease service never depended on the verdict;
 # only capture does. So the endpoint binds and serves at once, and capture
@@ -9725,7 +9730,7 @@ proc captureOpenerMain() {.thread, gcsafe.} =
   ##
   ## A FAILURE HERE MUST NOT TAKE THE HOST'S LEASE AUTHORITY WITH IT (see
   ## `connectionWorker`): it is reported as a store that could not be
-  ## opened, which is what OS-4 says a store failure is.
+  ## opened, which degrades to no capture and nothing worse.
   {.cast(gcsafe).}:
     var config: DaemonConfig
     var bootId = ""
@@ -9967,11 +9972,11 @@ proc serve*(config: DaemonConfig): int =
   # operator sees, on the line they already read, whether this host's
   # endpoint is group-gated or owner-only.
   #
-  # M13b's table is reported on THIS line for the same reason the
+  # The published aggregate table is reported on THIS line for the same reason the
   # degradation is: the startup output is a FIXED THREE LINES that readers
   # consume by count, and a fourth would leave every reader of the third one
   # misreading or blocked. That rule has already cost this campaign one
-  # defect (M13's unfolded `OSError.msg`), so a new subsystem appends rather
+  # defect (an unfolded `OSError.msg`), so a new subsystem appends rather
   # than announces.
   echo "runquotad listening " & config.endpoint.path &
     rendezvousDegradationReport() &
@@ -9979,10 +9984,10 @@ proc serve*(config: DaemonConfig): int =
        $config.socketActivation.fd & ")" else: "") &
     classSocketReport() & "; " &
     statsPublisherReport(sharedDaemon.daemon.statsPublisher)
-  # The report is the "clear report" half of OS-4: a store that will not
+  # The report is the "clear report" half of degrade-never-fail: a store that will not
   # open says so on stdout and the daemon carries on serving leases.
   #
-  # EXACTLY THREE STARTUP LINES, ALWAYS, and the "always" is new with M13.
+  # EXACTLY THREE STARTUP LINES, ALWAYS, and the "always" is new with the socket write path.
   # It used to be three lines when a store path was given and one when it
   # was not — a distinction that stopped existing the moment capture became
   # ON WITHOUT ANY FLAG, because there is now always a store to report on,
@@ -10048,8 +10053,8 @@ proc serve*(config: DaemonConfig): int =
   # exists to serve what the loop below accepts -- so this is the first
   # moment at which "running" is true. The observation store is NOT part of
   # that: it may still be under its open-time check, and leases do not wait
-  # for it (OS-4), so neither does the SCM -- whose start timeout a cold
-  # check of a large store would otherwise exceed. Reporting it from the dispatcher thread instead would
+  # for it (a store failure degrades, never fails), so neither does the
+  # SCM -- whose start timeout a cold check of a large store would otherwise exceed. Reporting it from the dispatcher thread instead would
   # make `sc start runquotad` succeed for a daemon that then refused its
   # endpoint and exited 3, which is precisely the class of failure the SCM
   # protocol exists to stop hiding.

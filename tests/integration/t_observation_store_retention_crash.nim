@@ -1,7 +1,9 @@
-## M15 gate, the clause M12 could not make: **pruning is crash-safe —
-## killed mid-prune leaves a consistent store.**
+## Retention gate, the clause the extension mechanism's tests could not
+## make: **pruning is crash-safe — killed mid-prune leaves a consistent
+## store.**
 ##
-## M12 asserted "a prune that cannot finish removes nothing" with an
+## The extension-mechanism tests asserted "a prune that cannot finish
+## removes nothing" with an
 ## INDUCED CONSTRAINT FAILURE, and its own record says plainly that this is
 ## atomicity rather than crash recovery. It also records the sharper
 ## lesson: the first version of that check placed the obstruction where
@@ -458,7 +460,7 @@ suite "observation_store_retention_crash":
     # ------------------------------------------------------------------
     #
     # THE POINT OF THIS PHASE IS THE NUMBER IT PRODUCES, and that number is
-    # what keeps this test from repeating M12's mistake. Killing as soon as
+    # what keeps this test from repeating that earlier check's mistake. Killing as soon as
     # the transaction has written *anything* lands inside the FIRST
     # statement of the batch — and a prune built out of separate statements
     # rolls that one statement back too, so "nothing moved" would hold for
@@ -586,8 +588,8 @@ suite "observation_store_retention_crash":
     check locked
     # THE SECOND HALF OF THE TRIGGER, AND THE ONE THAT DECIDES THIS TEST.
     # A transaction that has only just opened has written nothing, and
-    # killing there tests the same "nothing had happened yet" edge M12's
-    # obstruction sat on — a pass built out of separate statements would
+    # killing there tests the same "nothing had happened yet" edge the
+    # earlier induced obstruction sat on — a pass built out of separate statements would
     # have its one in-flight statement rolled back too, and would pass.
     # So the kill waits until the log holds three quarters of what the
     # whole pass produces, measured above. Past that point a

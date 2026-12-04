@@ -31,8 +31,8 @@
 ## by ``vacuum into``, which takes a READ transaction, and by
 ## ``canonicalDigest``. ``tests/unit/t_observation_store_export.nim``
 ## asserts it from the outside, by digesting the local store before and
-## after and requiring the two to be equal — the same canonical form M15
-## introduced, used here as an instrument for "nothing moved".
+## after and requiring the two to be equal — the same canonical form
+## backup/restore introduced, used here as an instrument for "nothing moved".
 ##
 ## Exporting onto the source itself is REFUSED rather than allowed to be
 ## the one redact-in-place path, because a caller who names one path twice
@@ -47,7 +47,7 @@
 ## transaction, so a store being written by a live ``runquotad`` can be
 ## exported without stopping it.
 ##
-## But ``executions`` carries the ``executions_immutable`` trigger (OS-3),
+## But ``executions`` carries the ``executions_immutable`` trigger,
 ## which aborts every ``update``, including the ones a redaction pass has
 ## to make to ``command_stats_id``. So the pass drops the copy's triggers,
 ## rewrites, and RE-CREATES THEM FROM THE SQL THE COPY ITSELF CARRIES in
@@ -98,7 +98,7 @@
 ## otherwise.
 ##
 ## ---------------------------------------------------------------------
-## EXTENSION TABLES, WHERE OS-5 CONSTRAINS THE ANSWER
+## EXTENSION TABLES, WHERE OPACITY CONSTRAINS THE ANSWER
 ## ---------------------------------------------------------------------
 ##
 ## RunQuota MUST NOT interpret extension columns, so it cannot classify
@@ -133,7 +133,7 @@
 ## **Key columns.** Every column that is part of a table's primary key, or
 ## either end of a foreign key anywhere in the database, is left alone. A
 ## rewritten key is a broken join, and an exported store whose executions
-## no longer reach their run or their hardware profile is one OS-6 forbids
+## no longer reach their run or their hardware profile is one hardware qualification forbids
 ## the receiver from aggregating at all. The spine's ids are specified as
 ## opaque and machine-generated precisely so that this costs nothing —
 ## ``host_id`` "MUST NOT be a hostname" — and the four categories the
@@ -189,7 +189,7 @@ type
       ## safe default costs the export nothing.
     rcExtension = "extension"
       ## A text value in a product-owned or carried row, replaced whole
-      ## because RunQuota may not read it (OS-5).
+      ## because RunQuota may not read it.
 
   ExportOutcome* = enum
     xoExported = "exported"

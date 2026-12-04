@@ -3,7 +3,7 @@
 | Field | Value |
 | --- | --- |
 | Status | Open |
-| Observed in | `runquota` @ `7c98da54` (`agents` tip); Nim 2.2.8, eli-pc (Windows 11 x86_64) |
+| Observed in | `runquota` @ `7c98da54` (`agents` tip); Nim 2.2.8, a Windows 11 x86_64 workstation |
 | Area | `libs/runquota_process/tests/t_cgroup_placement.nim`: "a group name cannot leave its directory" and "cap leaves and targets" |
 | Expectation | Not platform-specific: these tests model Linux cgroup v2 paths as strings, with no filesystem access, so they should pass on any host that can run Nim. |
 

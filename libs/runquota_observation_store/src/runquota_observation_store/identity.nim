@@ -82,7 +82,7 @@ const
   # `runquotad` is one daemon per host, so `host_id` identifies the MACHINE
   # and its state file has to be as host-wide as the daemon that owns it.
   # Minting it per user -- under `XDG_STATE_HOME`, as this did before --
-  # makes one machine present as several, and that defeats OS-6 in the
+  # makes one machine present as several, and that defeats hardware-qualified statistics in the
   # direction hardest to notice: the aggregates still carry *a* hardware
   # dimension, so nothing looks wrong, but the durations from one host are
   # split across several identities and never pool. A CI box where a dozen

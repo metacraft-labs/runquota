@@ -76,7 +76,7 @@ proc addMetric(metrics: var seq[BenchMetric]; name, unit: string; value: float;
   metrics.add(BenchMetric(name: name, unit: unit, value: value, extra: extra))
 
 # HOW THIS BINARY WAS COMPILED, decided by the compiler rather than reported
-# by the caller. See the identical constant in `runquota_m13_bench`: a
+# by the caller. See the identical constant in `runquota_observation_write_bench`: a
 # published number is only comparable to another built the same way, and until
 # now nothing on either said which.
 const BuildMode* = when defined(release): "release" else: "debug"

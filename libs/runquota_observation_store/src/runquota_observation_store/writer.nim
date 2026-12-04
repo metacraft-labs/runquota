@@ -1,6 +1,6 @@
 ## Background observation writer.
 ##
-## OS-1 ("observation never perturbs") forbids the recording path from
+## The rule that observation never perturbs forbids the recording path from
 ## blocking or fsyncing. Recording here is an in-memory append under an
 ## uncontended lock; a background thread drains the queue and writes
 ## batches, exactly the pattern ``runquota_persistence`` already uses for
@@ -8,8 +8,8 @@
 ##
 ## The queue is bounded. When it is full the new row is DROPPED and
 ## counted: losing an observation is always preferable to perturbing the
-## work being observed. The count is the raw material for OS-2's
-## ``capture_completeness`` verdict, which is wired up in M13.
+## work being observed. The count is the raw material for the
+## ``capture_completeness`` verdict, which the socket write path wires up.
 ##
 ## Single-writer-per-process, like the learned-estimate writer next to it:
 ## the state below is module-level so no ``ref`` crosses a thread boundary.
@@ -179,7 +179,7 @@ proc drainOnce() {.gcsafe.} =
   ## no users row``), and the whole execution was dropped and counted as a
   ## write failure -- intermittently, and more often the more loaded the
   ## host. ``drainLock`` makes take-to-settle one step. Enqueues never take
-  ## it, so OS-1's recording path is unaffected; a flusher that arrives
+  ## it, so the recording path is unaffected; a flusher that arrives
   ## mid-pass waits for that pass, which its settle-wait already did.
   {.cast(gcsafe).}:
     acquire(drainLock)
@@ -341,7 +341,7 @@ proc enqueueRunRow*(row: RunRow): bool {.discardable.} =
   ## Returns false when the row was dropped (writer inactive or queue
   ## full). Never blocks on IO.
   # COMPOSED OUTSIDE THE LOCK, on the thread that will free the intermediate
-  # string. OS-1 forbids the recording path from perturbing the work being
+  # string. The recording path must never perturb the work being
   # observed, and a lock held across a formatting call is a lock every other
   # connection worker waits behind.
   let statement = runInsertStatement(row)
@@ -350,7 +350,7 @@ proc enqueueRunRow*(row: RunRow): bool {.discardable.} =
     if not writerActive or
         writerRuns.len + writerExecutions.len >= writerCapacity:
       # Counted either way: an observation offered while capture is off is
-      # as lost as one offered to a full queue, and OS-2 wants the number.
+      # as lost as one offered to a full queue, and every drop is counted.
       writerDropped += 1
       return false
     if not writerRuns.add(statement):
@@ -371,7 +371,7 @@ proc enqueueExecutionRow*(row: ExecutionRow): bool {.discardable.} =
     if not writerActive or
         writerRuns.len + writerExecutions.len >= writerCapacity:
       # Counted either way: an observation offered while capture is off is
-      # as lost as one offered to a full queue, and OS-2 wants the number.
+      # as lost as one offered to a full queue, and every drop is counted.
       writerDropped += 1
       return false
     if not writerExecutions.add(statement):
@@ -383,7 +383,7 @@ proc enqueueExecutionRow*(row: ExecutionRow): bool {.discardable.} =
     release(writerLock)
 
 proc enqueueExtensionInsert*(statement: string): bool {.discardable.} =
-  ## Queue one already-admitted extension insert (M17).
+  ## Queue one already-admitted extension insert.
   ##
   ## THE STATEMENT ARRIVES COMPOSED, and that is the boundary working
   ## rather than a shortcut around it. Composing it needs the registry,
@@ -417,8 +417,8 @@ proc flushObservationWriter*() =
   ## FOR THE READ PATH, NEVER FOR THE WRITE PATH. A query that could not
   ## see an execution the daemon has already recorded would make the store
   ## a system of record only after an unspecified delay, and a caller
-  ## cannot tell "not yet flushed" from "never happened". OS-1 is
-  ## untouched: this is not on the observation-recording path, it is on the
+  ## cannot tell "not yet flushed" from "never happened". Observation still
+  ## does not perturb: this is not on the observation-recording path, it is on the
   ## path of somebody who has just asked a question and is waiting for the
   ## answer anyway.
   ##
@@ -427,8 +427,8 @@ proc flushObservationWriter*() =
   ## thread flushes so the aggregate it is about to compute includes the
   ## run that dirtied the key, and no client's reply is behind it. What the
   ## rule excludes is a caller who is holding up work that has already
-  ## finished — a completion report did exactly that for the whole of
-  ## M13b, at a cost of tens of milliseconds per finished action, and the
+  ## finished — a completion report did exactly that until the
+  ## shared-memory stats table removed it, at a cost of tens of milliseconds per finished action, and the
   ## count below exists so a test can say so.
   ##
   ## THE CONTRACT IS "EVERY ROW QUEUED BEFORE THIS CALL IS COMMITTED", and
@@ -455,7 +455,8 @@ proc flushObservationWriter*() =
   ## WHY NOT HOLD ``writerLock`` ACROSS THE WRITE. That is the other way to
   ## make the queue and the database agree, and it puts every connection
   ## worker's ``enqueueRunRow`` behind a 25-40 ms batch -- the hot-path
-  ## perturbation OS-1 forbids, and the one M13b was spent removing.
+  ## perturbation observation must never cause, and the one the
+  ## shared-memory stats table work was spent removing.
   ##
   ## WHAT THE WAIT COSTS. In the ordinary case one batch write, which is what
   ## this caller would have paid had it been the thread that took those rows:

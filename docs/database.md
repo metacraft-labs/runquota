@@ -18,8 +18,8 @@ resource peaks, ambient host load, and product-specific facts in extension table
 This document describes the schema, the extension mechanism, retention,
 cross-host merge, redaction and the write path. Observations reach the
 daemon over its socket today. A shared-memory ring that carries them off the
-client's hot path is planned, with the socket kept as its fallback (the M13
-and M22 measurements below).
+client's hot path is planned, with the socket kept as its fallback (see the socket write-path
+and ring measurements below).
 
 Both Reprobuild and the CodeTracer test runner are clients of this store; the
 test runner reports each test process it runs.
@@ -31,7 +31,7 @@ only host-wide totals and derives foreign load by difference.
 
 The implementation lives in `libs/runquota_observation_store`. Capture is off
 unless `runquotad --measurement capture=on` turns it on (see "Capture is off
-by default" below); M13 measures the socket path's overhead as the fallback's
+by default" below); the socket write path's benchmark measures its overhead as the fallback's
 cost and supplies the client-declared run boundaries the `runs` row is still
 missing.
 
@@ -52,7 +52,8 @@ Retention cascades from the spine into every registered extension in one
 transaction, driven by `extension_registry` rather than by any list in
 RunQuota. **An extension's version and the spine's move independently**:
 neither migration touches the other's schema. The two extensions that will
-really exist, `ext_test_execution` and `ext_repro_action`, are M19 and M17;
+really exist, `ext_test_execution` and `ext_repro_action`, belong to the test runner's
+history reporter and to Reprobuild's action table;
 the mechanism was deliberately built and gated against a synthetic
 extension so that no one product's shape decided what it can express.
 
@@ -93,7 +94,7 @@ threads, and both exist so that nothing on the lease path waits for IO:
   gate a one-second cadence would write about 86k such rows per host per day
   through an idle night. Gating costs no information and bounds ambient growth
   by build activity, the same bound the spine already obeys. Bounded retention
-  (M15) is scheduled by the daemon as well — see "Retention" below — so both
+  is scheduled by the daemon as well — see "Retention" below — so both
   tables are bounded in row count and in age, not only by how much work the
   host does.
 
@@ -141,7 +142,8 @@ and does not inspect client process trees, so `self_*` is the arithmetic sum of
 what clients report about their own live executions and `foreign_*` is the
 residual, clamped at zero. Nothing feeds `self_*` in production yet — RQSP
 carries no in-flight figures from a running client — so a live daemon currently
-records everything it admitted as foreign, and M13 is where that is wired up.
+records everything it admitted as foreign, and the socket write path is where
+that is wired up.
 
 A tick that cannot support a measurement writes **no row** and is counted
 instead: an unavailable reading, a pair of kernel counters that did not move, a
@@ -220,7 +222,7 @@ bound its endpoint, so for all of it the daemon had no socket and had printed
 nothing, and a client that starts a daemon and waits a bounded time for it
 reported it unreachable.
 
-OS-4 already said the store is secondary to lease service — a store that fails
+The degrade-never-fail rule already said the store is secondary to lease service — a store that fails
 its check degrades to no capture and the daemon keeps serving leases — so
 nothing about admission waits for the verdict. The order is now:
 
@@ -668,7 +670,7 @@ samples are taken either.
 
 On a host where the state directory has not been provisioned, capture
 degrades to off with a report naming the directory and the command that
-creates it — the same OS-4 degradation a corrupt store gets, and for the same
+creates it — the same degrade-never-fail degradation a corrupt store gets, and for the same
 reason: an advisory subsystem may not take out a machine's build capacity.
 
 `runquota observations --json` (RQSP inspection subject `observations`)
@@ -795,8 +797,8 @@ rows are outside the newest N depends on how many others there are.
 requirement rather than an omission.** A machine whose hardware last changed
 two years ago has a *current* profile row whose `valid_from` is two years old
 and which every surviving execution points at, so an age bound applied to
-hardware deletes exactly the row every survivor needs — and OS-6 goes with
-it, because an execution whose profile cannot be resolved is a duration
+hardware deletes exactly the row every survivor needs — and
+hardware-qualified statistics go with it, because an execution whose profile cannot be resolved is a duration
 pooled across unknown hardware. `orphanReport` checks the whole store by
 outer join rather than by trusting foreign keys, so it can see a state the
 library itself cannot create.
@@ -864,8 +866,8 @@ integration test takes a lease and records an in-flight report inside a real
 pass and pins both against the instants the daemon stamped the pass with.
 The *drain* is a different matter: the writer's batch waits on SQLite's
 five-second busy timeout while a pass holds the write lock. **`LeaseFinished`
-no longer waits for that**, and until recently it did: M13b published the
-aggregate on the completion path, which flushed the writer synchronously, so
+no longer waits for that**, and until recently it did: the published aggregate
+table was refreshed on the completion path, which flushed the writer synchronously, so
 a lease that finished mid-prune waited for the prune. Publication is now
 deferred to a background thread, and the only threads that can wait on a
 pass are that one, the writer's own drain thread, and a client that has asked
@@ -898,12 +900,13 @@ dropped — but that holds because the writer's 25 ms background drain wins the
 race, not because of the timeout: rebuilding with `.timeout 0` leaves the arm
 green. The timeout only does work for a pass longer than five seconds, which
 is above the fixture's ceiling. When it *is* exhausted the writer drops the
-whole batch and counts it, which is OS-2-honest and is the trade OS-1 asks
-for — losing an observation over perturbing the work — and nothing bounds how
+whole batch and counts it, which is honest about completeness (every drop
+counted) and is the trade the never-perturb rule asks for — losing an observation over perturbing the work — and nothing bounds how
 long a `LeaseFinished` waits below that. The realistic way to reach it is the
 first sweep over a store that accumulated before retention was scheduled.
 
-**Failures degrade and are counted (OS-1, OS-4).** A pass that cannot run —
+**Failures degrade and are counted: observation never perturbs the work,
+and the store degrades rather than fails.** A pass that cannot run —
 a full disk, a store made read-only underneath the daemon, a file somebody
 removed — increments `failures`, keeps its reason in `last_detail`, and
 changes nothing else: the sweeper keeps its cadence, and the daemon keeps
@@ -1027,7 +1030,7 @@ a path can appear in any text cell, including columns the specification says
 are not paths, so it is applied to every table discovered from `sqlite_master`
 rather than to a list of columns somebody expected paths in. Everything else is
 **column-shaped**, and only for spine columns RunQuota owns and can classify —
-OS-5 forbids it from deciding that a product's own column is a branch name, so
+extensions are opaque to RunQuota, which forbids it from deciding that a product's own column is a branch name, so
 `strict` resolves that by redacting all of them and `default` by redacting none
 of them, which is a visible hole rather than a silent one.
 
@@ -1114,7 +1117,7 @@ For the observation store, as implemented:
   built its requests with `resourceRequest(label, …)` — whose first
   parameter is the label — and never assigned `commandStatsId`, so it took
   an early return through the daemon's aggregate publication for the whole
-  of M13's life. With a stats key set, on the same host and the same
+  life of its first version. With a stats key set, on the same host and the same
   release build, the added latency was **53.6 ms**: publication ran
   synchronously on the completion path and cost three `sqlite3` subprocess
   spawns per finished action. Publication is now deferred to a background
@@ -1142,7 +1145,7 @@ For the observation store, as implemented:
   Two limits on these numbers, stated because a benchmark figure whose
   provenance is not recorded is no better than an unattributed test result.
   The **harness binary itself was unoptimised in every run above**:
-  `scripts/run-m13-benchmark.sh` compiles it with no build-mode plumbing,
+  `scripts/run-observation-write-benchmark.sh` compiles it with no build-mode plumbing,
   so `RUNQUOTA_BUILD_MODE` reaches the daemons under test and not the
   measuring code. And that script rebuilds the daemons only when the binary
   is absent, so on a warm tree the variable silently does nothing — the
@@ -1157,15 +1160,15 @@ For the observation store, as implemented:
   JSON, which moves the figures and so belongs with its own re-derived
   thresholds rather than in a documentation correction.
 
-  Pairing rather than a before/after pair is not fussiness: M11 measured
+  Pairing rather than a before/after pair is not fussiness: the ambient-load sampler measured
   this machine's host-wide busy figure wandering between 56 % and 88 % over
   twenty consecutive one-second readings, which is larger than the effect
   being measured. The harness also refuses to report at all unless the
   capture arm recorded one row per execution and the control arm wrote no
   store, so a silently degraded store cannot produce a flattering figure.
 
-  **This number does not decide the default.** M13 is the fallback path;
-  M22 measures the ring and carries the default-on decision.
+  **This number does not decide the default.** The socket write path is the
+  fallback path; the ring's own measurement carries the default-on decision.
 
 Two rules apply to every persistent store here:
 

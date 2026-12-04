@@ -86,7 +86,7 @@ const
     ## (`ServiceDef.execArgs`) is passed through verbatim by every service
     ## renderer, and a habit of writing environment references in
     ## service-visible paths is how `--root=%ProgramData%...` becomes a
-    ## directory literally called `%ProgramData%` (reprobuild's M1 N22).
+    ## directory literally called `%ProgramData%` (as it once did in reprobuild).
 
 when isMainModule:
   # `RUNQUOTA_EXIT_WITH_PARENT=1` -- FIRST, before anything else runs. The

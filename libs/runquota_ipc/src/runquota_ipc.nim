@@ -2332,7 +2332,7 @@ when defined(posix):
       # Darwin has the SO_ACCEPTCONN flag but does not implement it as a
       # readable option: getsockopt answers ENOPROTOOPT ("Protocol not
       # available") for every AF_UNIX socket, listening or not (measured
-      # on Darwin 25.5.0, m4). Without a way to ask that leaves the state
+      # on Darwin 25.5.0, a macOS workstation). Without a way to ask that leaves the state
       # unchanged, listen(2) is the test, and it is deliberately more
       # lenient than the Linux path:
       #   * already listening: listen(2) succeeds and only resets the

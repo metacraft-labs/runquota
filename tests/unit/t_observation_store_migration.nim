@@ -1,4 +1,4 @@
-## M9 gate, clause 2: a database one version old migrates forward, and a
+## Schema migration: a database one version old migrates forward, and a
 ## database one version NEWER is refused to open rather than degraded.
 ##
 ## The version-1 database is built from the frozen copy of the version-1

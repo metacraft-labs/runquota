@@ -1504,7 +1504,7 @@ proc markVirtualMachineStarted*(lease: var RunQuotaLease; processId: uint64;
   lease.state = leaseClientRunning
 
 # ---------------------------------------------------------------------------
-# Domain extensions: the write path (M17)
+# Domain extensions: the write path
 # ---------------------------------------------------------------------------
 
 proc declareExtension*(session: var RunQuotaSession;
@@ -1557,7 +1557,7 @@ proc recordExtensionRow*(session: var RunQuotaSession; leaseId: uint64;
   ## ONE BUFFERED WRITE AND NO ROUND TRIP, exactly like ``lease.observe``.
   ## Nothing is read back and no in-flight slot is consumed: §"Write Path"
   ## forbids an observation from introducing an additional round trip and
-  ## OS-1 forbids recording one from blocking the work being observed.
+  ## recording one must never block the work being observed.
   ##
   ## SILENT ON A DEAD CONNECTION, deliberately. A failed send is a lost
   ## observation, and losing one is always preferable to perturbing the
@@ -1709,7 +1709,7 @@ proc reportObservation*(lease: var RunQuotaLease; cpuMilliPct: uint32;
   ## ONE BUFFERED WRITE AND NO ROUND TRIP. Nothing is read back, no request
   ## id is registered, and no in-flight slot is consumed: §"Write Path"
   ## forbids an observation from introducing an additional round trip, and
-  ## OS-1 forbids recording one from blocking the work being observed. A
+  ## recording one must never block the work being observed. A
   ## caller sends this from the loop it already runs while waiting for its
   ## child, next to the telemetry sample it already takes.
   ##
@@ -2087,7 +2087,7 @@ proc daemonStatus*(client: var RunQuotaClient;
     raise newException(RunQuotaClientError, client.lastDiagnostic.message)
 
 # ---------------------------------------------------------------------------
-# Standalone mode: no daemon at all (M14)
+# Standalone mode: no daemon at all
 # ---------------------------------------------------------------------------
 
 proc daemonReachable*(endpoint: Endpoint): bool =
@@ -2096,7 +2096,7 @@ proc daemonReachable*(endpoint: Endpoint): bool =
   ## A full Hello handshake rather than a socket-file test: a stale socket
   ## inode outlives the daemon that bound it, and a client that treated the
   ## file's existence as an answer would take the daemon path and fail the
-  ## work — which is the outcome OS-4 forbids.
+  ## work — the one outcome a missing daemon must never cause.
   try:
     var client = connect(endpoint)
     client.close()

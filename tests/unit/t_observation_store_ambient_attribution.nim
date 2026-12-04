@@ -1,4 +1,4 @@
-## M11 gate, the deterministic half: the attribution arithmetic, the clamp,
+## Ambient load attribution, the deterministic half: the attribution arithmetic, the clamp,
 ## and the boundary that says the daemon may not look at process trees.
 ##
 ## No mocks, and nothing here is a stand-in for a measurement: the two
@@ -590,8 +590,8 @@ suite "observation_store_ambient_attribution":
     # inside one millisecond collide, and the only two things an
     # implementation can do with the loser are to drop it or to move its
     # timestamp. Moving it writes an instant at which no reading was taken
-    # -- a fabricated value presented as an observation, which OS-2
-    # forbids -- so it is dropped and counted, exactly as this module
+    # -- a fabricated value presented as an observation, which honest
+    # completeness forbids -- so it is dropped and counted, exactly as this module
     # already treats a stale pair and a discontinuous one.
     check ambientSampleFollows(1_700_000_000_000'i64, 1_700_000_000_001'i64)
     check not ambientSampleFollows(1_700_000_000_000'i64,
@@ -692,7 +692,7 @@ suite "observation_store_ambient_attribution":
     stopAmbientSampler()
 
   test "an unusable store or host leaves the sampler inactive":
-    # OS-4 on this path too: ambient sampling is capture, and capture that
+    # Degrade, never fail, on this path too: ambient sampling is capture, and capture that
     # cannot run must not fail anything.
     stopAmbientSampler()
     startAmbientSampler("", "host-x")

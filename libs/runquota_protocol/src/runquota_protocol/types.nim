@@ -435,7 +435,7 @@ type
     ## contradict, and the pair that cannot both be true is a kill beside
     ## exit status 0 with no signal: the kill says the supervisor ENDED
     ## this process, the clean exit says it ended of its own accord and
-    ## succeeded. That row is immutable (OS-3) and unfalsifiable, and no
+    ## succeeded. That row is immutable once written and unfalsifiable, and no
     ## later reader can tell it from a measurement.
     ##
     ## A VARIANT RATHER THAN TWO INTEGERS, so the state is not refused but
@@ -789,7 +789,7 @@ type
     ## keep out of it.
     ##
     ## ONE-WAY: the daemon sends no acknowledgement, so a client pays one
-    ## buffered write and no round trip (OS-1, and §"Write Path": "No
+    ## buffered write and no round trip (observation never perturbs, and §"Write Path": "No
     ## observation may introduce an additional round trip").
     sessionId*: SessionId
     leaseId*: LeaseId
@@ -835,7 +835,7 @@ type
     ##
     ## ``completeness`` MAY NOT BE ``ccComplete``, and the daemon refuses
     ## the batch when it is. A window nothing drained while it was open is
-    ## incomplete by construction, and OS-2 says a thin sample must never
+    ## incomplete by construction, and a thin sample must never
     ## be presentable as a whole one. The verdict is on the message rather
     ## than assumed by the daemon so that the client states it — it is the
     ## only party that knows how much it dropped.
@@ -848,17 +848,17 @@ type
     completeness*: CaptureCompleteness
     droppedObservations*: uint32
       ## How many observations the buffer had to throw away. Counted
-      ## rather than estimated, because OS-2 requires dropped observations
+      ## rather than estimated, because honest completeness requires dropped observations
       ## to be counted and a run whose losses are unknown is not a run
       ## whose losses are zero.
     records*: seq[DeferredExecutionRecord]
 
   # -------------------------------------------------------------------------
-  # The read path (M13a). ARBITRARY READS GO OVER THE SOCKET, never on the
+  # The read path. ARBITRARY READS GO OVER THE SOCKET, never on the
   # observation ring: the ring is a one-way MPSC write path and a read is
   # request/response with a variable-size result. The one read with a
   # latency budget is the admission estimate, and it is served from the
-  # published aggregate table instead (M13b).
+  # published aggregate table instead.
   #
   # These are WIRE types, deliberately distinct from the store's own query
   # types even though they mirror them. `runquota_client` must be able to
@@ -879,7 +879,7 @@ type
     statsSubjectExtensionRows = 3
       ## Product-owned extension rows, for the executions the same scope
       ## and span rules select. RunQuota carries the payload and does not
-      ## interpret it (OS-5): the caller names the extension and the
+      ## interpret it: the caller names the extension and the
       ## columns, and gets text back.
     statsSubjectExport = 4
       ## Every recorded column of the executions the same scope and span
@@ -943,9 +943,9 @@ type
       ## any of them mean.
 
   # -------------------------------------------------------------------------
-  # The extension WRITE path (M17). M12 built the extension mechanism as a
+  # The extension WRITE path. The extension mechanism was first built as a
   # STORE API and gated it against a synthetic extension declared in the
-  # daemon's own process; M13a then gave extension rows a way OUT over the
+  # daemon's own process; the query interface then gave extension rows a way OUT over the
   # socket but none in. A real client cannot use an in-process API: no
   # client may open the database file, so without these three messages the
   # only way for a product to populate its own extension would be the one
@@ -956,7 +956,7 @@ type
   # transport can express everything the mechanism can. A wire that
   # carried only text and integers would have quietly narrowed the
   # mechanism to what its first client happened to need, which is the
-  # failure M12's synthetic-extension gate exists to prevent.
+  # failure the mechanism's synthetic-extension gate exists to prevent.
   # -------------------------------------------------------------------------
 
   ExtensionCellKind* = enum

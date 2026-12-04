@@ -8,7 +8,7 @@
 ##
 ## Schema ownership: RunQuota owns every table below. No client may alter a
 ## spine table; product-specific facts go in ``ext_<extension_id>`` tables
-## registered in ``extension_registry`` (M12).
+## registered in ``extension_registry``.
 
 const
   spineSchemaVersion* = 9'i64
@@ -194,7 +194,7 @@ alter table executions add column owner_uid integer;
 """
 
   # Version 5 is where a merge puts an extension row it must CARRY and
-  # must not let anybody query (M15, OS-7). Three of its columns are
+  # must not let anybody query. Three of its columns are
   # decisions rather than storage.
   #
   # `queryable` is pinned to zero by a CHECK CONSTRAINT rather than by a
@@ -204,14 +204,14 @@ alter table executions add column owner_uid integer;
   #
   # `payload` is OPAQUE and stays opaque: it holds the source's own column
   # names and their values, rendered as bytes. RunQuota carries it and
-  # never reads a column out of it, which is OS-5's non-interpretation
+  # never reads a column out of it, which is the opaque-extensions rule's non-interpretation
   # clause applied to a row whose schema RunQuota does not have.
   #
   # THERE IS NO TIMESTAMP, AND THE OMISSION IS THE REQUIREMENT. A
   # `carried_at` column would make merging two sources in one order
   # produce a different database from the other order, because whichever
-  # source arrived first would be stamped earlier. OS-7 is
-  # order-independence; a clock in this table would be the one thing that
+  # source arrived first would be stamped earlier. Merge must be
+  # order-independent; a clock in this table would be the one thing that
   # destroys it.
   #
   # The foreign key to `executions` is what puts these rows inside the

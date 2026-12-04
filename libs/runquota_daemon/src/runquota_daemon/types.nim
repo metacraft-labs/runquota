@@ -173,7 +173,7 @@ type
       ## be folded into its command's learned duration and CPU shape
       ## (``cpu_shape``). `runquotad --profile-uncontended-pct`.
     ambientSampleIntervalMillis*: int
-      ## The FIXED cadence of ambient load sampling (M11), independent of
+      ## The FIXED cadence of ambient load sampling, independent of
       ## execution boundaries. Zero or negative turns ambient sampling off
       ## while leaving execution capture on.
     metricsTextfilePath*: string
@@ -188,7 +188,7 @@ type
       ## as long. `runquotad --pressure-long-wait-millis`;
       ## `DefaultLongWaitMillis`.
     retentionPolicy*: RetentionPolicy
-      ## The bounds the scheduled retention pass enforces. M15 built them
+      ## The bounds the scheduled retention pass enforces. The retention work built them
       ## and nothing called them; this is what a daemon carries so that a
       ## store which captures is also BOUNDED by default, whether capture
       ## was turned on by a switch or, once it passes the overhead gate,
@@ -788,7 +788,7 @@ type
       ## The hardware profile current for this daemon's host. Every
       ## ``executions`` row it writes references this and nothing else, so
       ## a profile transition mid-life would need a restart to be picked
-      ## up — see M10's deferrals.
+      ## up — a deliberate deferral of the host-identity work.
     observationIdentityReport*: string
     observationBootId*: string
     observationRunIds*: Table[uint64, string]
@@ -796,7 +796,7 @@ type
     observationExecutionIds*: Table[uint64, tuple[executionId: string,
         sessionId: uint64]]
       ## Lease id to the ``executions`` row it produced, and to the session
-      ## that owned the lease (M17).
+      ## that owned the lease (for extension rows).
       ##
       ## THE ONLY WAY AN EXTENSION ROW CAN BE JOINED TO THE SPINE. The
       ## execution id is minted here when the lease finishes and is never
@@ -838,14 +838,14 @@ type
       ## this connection did not register). Counted rather than answered:
       ## the message is one-way.
     observationsRejected*: uint64
-      ## Reports refused, for any reason. OS-2 wants every lost
-      ## observation COUNTED, and a refusal is a loss: the client believes
+      ## Reports refused, for any reason. Every lost
+      ## observation must be COUNTED, and a refusal is a loss: the client believes
       ## it reported and the store disagrees, so the number has to be
       ## readable somewhere. It is one counter rather than one per reason
       ## because the reason is already in the daemon's own view and the
       ## count is what a reader needs to distrust a window.
     deferredBatchesAccepted*: uint64
-      ## Exit flushes from standalone clients that were recorded (M14). A
+      ## Exit flushes from standalone clients that were recorded. A
       ## batch, not a row: one long-lived client that ran without a daemon
       ## produces exactly one of these however many executions it buffered.
     deferredBatchesRefused*: uint64
@@ -885,7 +885,7 @@ type
       ## gives: the alternative is failing a ``LeaseFinished``, which
       ## strands the lease.
     statsPublisher*: StatsPublisher
-      ## M13b's published aggregate table. WRITE-ONLY FROM HERE: nothing in
+      ## The published aggregate table. WRITE-ONLY FROM HERE: nothing in
       ## the daemon ever reads it back, and no daemon decision depends on
       ## it. It is published output living in a host-wide segment, and a
       ## decision that consulted it would be a decision that depends on
@@ -900,7 +900,7 @@ type
       ## Live self-reports dropped on behalf of a client that did not end
       ## them itself — a supervisor whose connection died mid-execution.
       ## Non-zero means the crash exit fired, which is the only evidence
-      ## that the leak M11 recorded is actually closed rather than merely
+      ## that the leak the ambient-sampler work recorded is actually closed rather than merely
       ## unreachable in the happy path.
     lostLeasesReaped*: uint64
     sessionPools*: Table[uint64, SessionPoolDeclaration]

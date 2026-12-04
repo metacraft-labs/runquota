@@ -18,7 +18,7 @@ unsuitable for benchmarking. The paired store-drain counters pass.
 
 ## Expected
 
-The fixture's OS-1 contract requires completion latency to remain independent
+The fixture's observation-never-perturbs contract requires completion latency to remain independent
 of store publication. Measure elapsed time with `getMonoTime()` and retain
 the existing 2 ms control ceiling, paired comparison, drain and final-publication
 assertions. A native rerun must still establish whether the actual lifecycle

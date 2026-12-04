@@ -116,7 +116,7 @@ case "${channel}" in
       fail "the .deb does not contain usr/bin/runquotad"
     # THE DEGRADING DEPENDENCY IS A RECOMMENDS AND MUST STAY ONE. A
     # `Depends: libsqlite3-0` would refuse to install RunQuota on a host
-    # that deliberately has no SQLite, converting OS-4's designed
+    # that deliberately has no SQLite, converting the store's designed
     # degradation into an installation failure. The daemon loads the
     # LIBRARY at start-up; the `sqlite3` tool is not run.
     grep -Eq '^Recommends: .*libsqlite3' build/package-control-${channel}.txt || \

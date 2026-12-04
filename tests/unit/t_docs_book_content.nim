@@ -113,6 +113,27 @@ proc configuredSectionOrder(): seq[string] =
     if item.len > 0:
       result.add item
 
+proc contributorNoteLines(): seq[string] =
+  ## The long prose lines of `AGENTS.md` and the top-level `docs/*.md`: the
+  ## notes written for people working ON RunQuota. Table rows and fenced code
+  ## are skipped, because a command or a table cell may legitimately appear
+  ## in both audiences' pages.
+  var paths = @[RepoRoot / "AGENTS.md"]
+  for path in walkFiles(RepoRoot / "docs" / "*.md"):
+    paths.add path
+  for path in paths:
+    if not fileExists(path):
+      continue
+    var inFence = false
+    for raw in readFile(path).splitLines():
+      let line = raw.strip()
+      if line.startsWith("```"):
+        inFence = not inFence
+        continue
+      if inFence or line.startsWith("|") or line.len < 60:
+        continue
+      result.add line
+
 proc internalLinks(body: string): seq[string] =
   ## Every `](/...)` target in the page, link text discarded.
   var i = 0
@@ -202,8 +223,16 @@ suite "RunQuota book content":
     # they describe boundaries, invariants and milestones, and they change with
     # the implementation. Pasting one in here would give it a second, silently
     # diverging copy with a different audience and a different lifetime. The
-    # cheap, stable signal that it happened is a milestone marker.
+    # signal that it happened is a long prose line of a contributor note
+    # turning up verbatim in a page: short lines (headings, list stubs) can
+    # coincide honestly, a wrapped 70-column sentence does not.
+    let notes = contributorNoteLines()
+    # Guards the clause against passing vacuously if the notes move.
+    check notes.len > 0
     for page in pages:
       checkpoint page.path
-      check "M13" notin page.body
       check "AGENTS.md" notin page.body
+      for line in notes:
+        if line in page.body:
+          checkpoint "copied from a contributor note: " & line
+          check false

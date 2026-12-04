@@ -11,7 +11,7 @@
 ##   Every row was counted as dropped and nothing else noticed.
 ## * A store that is not open makes the writer inactive, and an enqueue
 ##   against an inactive writer is a counted no-op rather than an error
-##   (OS-4).
+##   (degrade, never fail).
 ##
 ## The writer is a process-wide singleton, like the learned-estimate writer
 ## beside it, so these tests start and stop it in sequence within one file.

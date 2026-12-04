@@ -3,7 +3,7 @@
 ## REGRESSION TEST: a declaration that timed out behind a prune used to
 ## degrade the whole store.
 ##
-## THE PROPERTY. OS-4 degrades a store that cannot be WRITTEN. A
+## THE PROPERTY. Degrade-never-fail degrades a store that cannot be WRITTEN. A
 ## ``begin immediate`` that is refused because another connection held the
 ## write lock for longer than the 5 s busy timeout -- a retention delete over
 ## a large store -- is a statement that could not run NOW, not a store that

@@ -1,4 +1,5 @@
-## M9 gate, clause 4 (the other half): a corrupt observation store degrades
+## Schema and state-boundary gate, clause 4 (the other half): a corrupt
+## observation store degrades
 ## to no capture with a clear report, AND A BUILD OVER IT STILL SUCCEEDS.
 ##
 ## The build is real: a Nim source file compiled by the real compiler into
@@ -170,7 +171,8 @@ suite "observation_store_degraded_capture_build":
       check executions[0].exitStatus == 0
       check executions[0].durationMillis >= 0
 
-      # M10: the execution carries the hardware dimension OS-6 needs, and
+      # The execution carries the hardware dimension that
+      # hardware-qualified statistics need, and
       # it is the profile that was current when it ran.
       let profiles = store.readHostProfiles()
       check profiles.len == 1

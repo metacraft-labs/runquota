@@ -245,7 +245,7 @@ proc loadLearnedEstimates*(path: string): seq[LearnedEstimateRow] =
   # interrupted read, and presenting them would be a truncated answer
   # wearing a complete one's clothes. No learned estimates is the state
   # every machine starts in and every caller here already handles, which is
-  # what OS-4's "degrade" means at this seam.
+  # what "degrade, never fail" means at this seam.
   if not run.ok:
     return @[]
   for line in run.output.splitLines():
@@ -339,7 +339,7 @@ proc noteEstimateWriteFailure(rows: int) =
   ##
   ## The two obvious alternatives are both wrong here. Raising would put a
   ## cache's problem on the writer thread `stopEstimateStore` joins, and a
-  ## learned estimate IS a cache: OS-4 is "degrade, never fail", and a daemon
+  ## learned estimate IS a cache: the rule is "degrade, never fail", and a daemon
   ## that stopped granting leases because it could not remember how much
   ## memory a command used last time has failed at its actual job.
   ## Discarding is what was here before, and it is how a whole batch could
@@ -683,7 +683,7 @@ proc enqueueEstimateWrite*(store: EstimateStore; row: LearnedEstimateRow): bool 
   if store.isNil or store.mode != pmSqlite:
     return true
   # ENCODED OUTSIDE THE LOCK, on the thread that will free the intermediate
-  # string. This is the observation path, and OS-1 says it must not perturb
+  # string. This is the observation path, and it must not perturb
   # the work being observed; a lock held across a formatting call is a lock
   # every other connection worker waits behind.
   let key = pendingKey(row.scope, row.commandStatsId)

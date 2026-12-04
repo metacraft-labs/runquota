@@ -16,6 +16,6 @@ A result in this directory must carry, alongside its numbers:
 
 ## Results
 
-| File | Milestone | What it establishes |
-|---|---|---|
-| [`M1-socket-baseline.md`](./M1-socket-baseline.md) | M1 | What RunQuota's unix-socket transport costs a real `repro` build, broken down into admission versus reporting. The baseline M8, M22 and M23 are measured against. |
+| File | What it establishes |
+|---|---|
+| [`socket-baseline.md`](./socket-baseline.md) | What RunQuota's unix-socket transport costs a real `repro` build, broken down into admission versus reporting. The baseline that the shared-memory transport decision, the observation ring and admission over shared memory are measured against. |

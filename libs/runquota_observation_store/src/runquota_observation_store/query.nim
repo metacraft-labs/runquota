@@ -120,7 +120,7 @@ type
     ## One product-owned extension row, with the spine context of the
     ## execution it is attached to.
     ##
-    ## THE VALUES ARE OPAQUE (OS-5). RunQuota carries them as the text
+    ## THE VALUES ARE OPAQUE. RunQuota carries them as the text
     ## SQLite renders them and does not parse them; it does not know which
     ## of these columns is a duration and which is a name. ``columns`` is
     ## echoed back so a reader can pair them up without RunQuota having an
@@ -393,7 +393,7 @@ proc queryExtensionRows*(store: ObservationStore; query: RowQuery;
   ## profile rules cannot drift out of step with the ones above, because
   ## there is only one copy of them.
   ##
-  ## RUNQUOTA DOES NOT INTERPRET THE PAYLOAD (OS-5). The only column names
+  ## RUNQUOTA DOES NOT INTERPRET THE PAYLOAD. The only column names
   ## it writes into the statement against the extension table are the SPINE
   ## KEY it is joined by; every other name arrived from the caller and is
   ## checked only for being a storable identifier. Values come back as

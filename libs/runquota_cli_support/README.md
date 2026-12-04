@@ -1,3 +1,3 @@
 # runquota_cli_support
 
-Shared CLI helpers for the M0 application entry points.
+Shared CLI helpers for the RunQuota application entry points.

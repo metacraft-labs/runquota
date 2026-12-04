@@ -1,9 +1,10 @@
-## M13 overhead benchmark: the per-execution latency the SOCKET write path
-## adds, measured against a capture-disabled control.
+## Observation write-path overhead benchmark: the per-execution latency the
+## SOCKET write path adds, measured against a capture-disabled control.
 ##
-## WHAT THE NUMBER IS FOR, AND WHAT IT IS NOT FOR. M13 is the FALLBACK
-## path; the ring (M22) is the fast one, and the default-on decision moved
-## to M22 with it. So this figure does not get a vote on whether capture is
+## WHAT THE NUMBER IS FOR, AND WHAT IT IS NOT FOR. The socket write path is
+## the FALLBACK path; the shared-memory observation ring is the fast one, and
+## the default-on decision moved to the ring's measurement with it. So this
+## figure does not get a vote on whether capture is
 ## on by default — it exists because the fallback's cost has to be known.
 ## An unfavourable number here is a finding, not an argument.
 ##
@@ -34,10 +35,10 @@
 ## them cannot tell which of the two numbers applies to their client. The
 ## keyless pair is exactly what this suite used to report.
 ##
-## THE ARMS ARE INTERLEAVED, NOT RUN IN SEQUENCE, and this is the M11
-## lesson applied to a different quantity. A single before/after pair on a
-## workstation somebody is using measures the machine's mood as much as the
-## code: M11 watched the host-wide busy figure wander between 56% and 88%
+## THE ARMS ARE INTERLEAVED, NOT RUN IN SEQUENCE, and this is the
+## ambient-load sampler's lesson applied to a different quantity. A single
+## before/after pair on a workstation somebody is using measures the
+## machine's mood as much as the code: the ambient-load work watched the host-wide busy figure wander between 56% and 88%
 ## over twenty consecutive one-second readings, and single repetitions of a
 ## known load ranged from -1.52 to 1.69 of it. Two daemons are therefore
 ## alive at the same time and each round times all four executions —
@@ -45,7 +46,7 @@
 ## paired difference cancels drift on any timescale longer than a round and
 ## no arm is systematically first. The paired median is the headline; the
 ## pooled difference is reported beside it as a cross-check, exactly as
-## M11 reports both.
+## the ambient-load sampler reports both.
 ##
 ## WHAT IS TIMED. One whole execution as a supervising client drives it:
 ## RequestLease, LeaseStarting, LeaseRunning, LeaseObservation,
@@ -241,7 +242,8 @@ proc timeOneExecution(session: var RunQuotaSession; label: string;
   var request = resourceRequest(label, milliCpu(100), bytes(1024 * 1024))
   # ASSIGNED, NOT PASSED. `resourceRequest`'s first parameter is the label;
   # the stats key is a separate field, and leaving it empty is what made
-  # this benchmark measure the wrong path for the whole of M13's life.
+  # this benchmark measure the wrong path for the whole life of the socket
+  # write path's first implementation.
   request.commandStatsId = statsKey
   var lease = session.requestLease(request)
   if not lease.active:

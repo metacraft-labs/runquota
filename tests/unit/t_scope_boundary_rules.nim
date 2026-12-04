@@ -1,4 +1,4 @@
-## M13c: the scope rules themselves — the rendezvous directory's mode and
+## Host-wide and per-user scopes: the scope rules themselves — the rendezvous directory's mode and
 ## ownership, the two DIFFERENT segment modes, and the host-wide identity
 ## path.
 ##
@@ -148,7 +148,7 @@ when defined(posix):
       # umask 0 an unfixed creation path produces a 0777 rendezvous
       # directory, which is the whole defect, in one line.
       #
-      # M13d: 0750 and not 0700. The rendezvous is SHARED -- a private mode
+      # The shared endpoint: 0750 and not 0700. The rendezvous is SHARED -- a private mode
       # on it locks out every user but one, which is the same defect as
       # running a daemon per user. What must never happen is group- or
       # other-WRITABLE, and that is asserted separately below so a future

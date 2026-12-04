@@ -6,12 +6,13 @@
 # compiled with a bare `--threads:on`, so every benchmark this repository has
 # ever published came out of a Nim DEBUG build (`opt: none`).
 #
-# THAT IS NOT A SLOW NUMBER, IT IS A WRONG COMPARISON. The shm arm of the M8
+# THAT IS NOT A SLOW NUMBER, IT IS A WRONG COMPARISON. The shm arm of the
 # preemption study is built `-d:release` on all three of its arms
 # (`nim-shm-lease`'s `just preemption-study`). Measuring RunQuota's socket arm
 # debug and comparing the two would bias the result toward shared memory by
-# whatever debug costs on this code -- and M8's verdict decides whether M23
-# and M24 get built at all. A benchmark that answers a design question has to
+# whatever debug costs on this code -- and that study's verdict decides
+# whether admission over shared memory, and non-blocking admission in the
+# engine's readiness loop, get built at all. A benchmark that answers a design question has to
 # be built the way the thing it is deciding about was built.
 #
 # SO BENCHMARKS DEFAULT TO RELEASE and everything else defaults to debug.

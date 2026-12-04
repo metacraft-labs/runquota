@@ -10,7 +10,7 @@
 ## * **Nothing here raises.** Detection runs on the daemon's startup path
 ##   and a machine that will not answer a question yields the documented
 ##   ``unknown`` for that field, never an exception and never a plausible
-##   guess. OS-4 applies to observation, and hardware detection is
+##   guess. Degrade-never-fail applies to observation, and hardware detection is
 ##   observation.
 ## * **Only stable facts.** Every field feeds ``profileHash``, so a value
 ##   that moves on its own forks the machine's history into two profiles

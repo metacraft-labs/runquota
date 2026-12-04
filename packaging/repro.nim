@@ -65,7 +65,7 @@ proc runQuotaComponents(targetOs: TargetOs): seq[DistComponent] =
   ## documented interface. Hiding it in `libexec` would put the one
   ## binary the runbook tells you to invoke somewhere no `PATH` reaches.
   ##
-  ## `runquota_m5_process_bench` — which `scripts/build_apps.sh` also
+  ## `runquota_process_bench` — which `scripts/build_apps.sh` also
   ## produces — is deliberately NOT here. It is a benchmark driver, in
   ## the same class as the `repro-harvest-*` and `repro-peer-cache-*`
   ## tools reprobuild's §3 keeps out of its packages. A recipe that

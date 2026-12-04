@@ -34,7 +34,7 @@ share_out="packaging/prebuilt/share"
 # REMOVED AND RECREATED, not overwritten. A binary that stopped being
 # shipped -- or one renamed -- would otherwise stay in the staging tree
 # and keep appearing in every package built afterwards. Reprobuild's own
-# M1 shipped a deleted binary for exactly this reason.
+# packaging once shipped a deleted binary for exactly this reason.
 rm -rf packaging/prebuilt
 mkdir -p "${bin_out}" "${share_out}"
 

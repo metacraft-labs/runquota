@@ -10,7 +10,7 @@
 ## since — while `connections_failed`, a smaller loss on a neighbouring path,
 ## was in the status JSON all along.
 ##
-## THE POLICY IS UNCHANGED, deliberately. Not raising is correct (OS-4): a
+## THE POLICY IS UNCHANGED, deliberately. Not raising is correct (degrade, never fail): a
 ## daemon must not stop granting leases because it forgot how much memory a
 ## command used last time, and a learned estimate is a cache. "Said once" is
 ## unchanged too — an unbounded log for a store that fails on every batch is
@@ -176,7 +176,7 @@ suite "estimate_write_failures_are_visible":
       let after = waitForFailures(client, 20_000)
       echo "  estimate write failures: batches=", after.failures,
         " rows=", after.rows
-      # THE DAEMON IS STILL SERVING, which is the half of OS-4 the policy
+      # THE DAEMON IS STILL SERVING, which is the half of degrade-never-fail the policy
       # is built around: a store that cannot be written must not stop a
       # lease being granted.
       completeOne(session, 99'u64 * MiB)

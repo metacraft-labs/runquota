@@ -7,15 +7,15 @@
 
 The Windows compile gate fails in actions/checkout before building anything:
 EPERM unlinking reprobuild/build/lib/librepro_monitor_shim.dll in the reused
-workspace on win-ci-bare-001. A file from an earlier job remains loaded.
+workspace on a self-hosted Windows CI host. A file from an earlier job remains loaded.
 
 ## Expected and repair
 
 The repository's native compile gate must start from a clean checkout.
-For 0.1.0 validation, use a fresh GitHub-hosted windows-2025 VM. Owner: zah.
-Both self-hosted Windows x64 VM pools are declaratively paused: win-hms for
-metacraft-labs in win-hms-pause.nix, and win-wincibare pending its lifecycle
-canary. An eph-win-x64 alias would therefore queue indefinitely. Return this
+For 0.1.0 validation, use a fresh GitHub-hosted windows-2025 VM. Owner: the maintainers.
+Both self-hosted Windows x64 VM pools are declaratively paused: one for
+metacraft-labs in the infrastructure configuration, and the other pending its
+lifecycle canary. An eph-win-x64 alias would therefore queue indefinitely. Return this
 gate to the self-hosted pool when its lifecycle canary passes and the pool is
 enabled. Keep checkout cleanup enabled. This removes dependence on the
 persistent runner's previous jobs; the underlying orphan process needs a

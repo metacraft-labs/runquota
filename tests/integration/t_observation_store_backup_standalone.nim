@@ -1,8 +1,8 @@
-## M15 gate, the backup half: **the store is copied while the daemon runs
+## Retention/backup gate, the backup half: **the store is copied while the daemon runs
 ## and the copy is usable standalone.**
 ##
 ## Also the `docs/database.md` state-boundary requirement the observation
-## store has been carrying as a promissory note since M9 — "the store MUST
+## store has been carrying as a promissory note since its schema landed — "the store MUST
 ## be copyable while the daemon runs, and a restored copy MUST be usable
 ## without the originating daemon".
 ##

@@ -766,7 +766,7 @@ proc openPublishedTable*(): StatsTable =
 
 proc socketEstimateFallback*(client: ptr RunQuotaClient): SocketEstimateFallback =
   ## THE ANSWER OF RECORD, and the reason the fast path above it is safe to
-  ## have. M13a's ``statsSubjectDistribution`` read, over the socket, is what
+  ## have. The ``statsSubjectDistribution`` read, over the socket, is what
   ## the daemon publishes into the table in the first place — the same rows,
   ## the same profile, the same number. So a table miss costs a round trip
   ## and changes no admission decision, which is what "a cache, not a second
@@ -845,7 +845,7 @@ proc runStandaloneAcquire(label, statsKey: string;
   ## `runquota acquire` WITH NO DAEMON: run the work, buffer the
   ## observation, report no error.
   ##
-  ## THE WHOLE OF M14 IS VISIBLE IN WHAT THIS PROC DOES NOT DO. It takes no
+  ## THE WHOLE OF STANDALONE MODE IS VISIBLE IN WHAT THIS PROC DOES NOT DO. It takes no
   ## lease, because there is no authority to grant one. It opens no
   ## database, because a client that wrote the store to compensate for a
   ## missing daemon would have put a database write on the per-execution
@@ -1133,10 +1133,10 @@ proc runDebugAcquire(args: seq[string]): int =
     if capRefusal.len > 0:
       stderr.writeLine("runquota acquire: " & capRefusal)
       return 2
-  # NO DAEMON IS NOT AN ERROR (OS-4, §"Standalone mode"). The CodeTracer
+  # NO DAEMON IS NOT AN ERROR (degrade, never fail; §"Standalone mode"). The CodeTracer
   # test runner explicitly MAY run without RunQuota and Reprobuild has
   # direct-mode invocations, so refusing here would fail work that has
-  # nothing wrong with it. This supersedes the M7 rule under which a
+  # nothing wrong with it. This supersedes the earlier crash-safety rule under which a
   # direct-mode `--write-stats` failed clearly.
   var client: RunQuotaClient
   var failure: ConnectFailure

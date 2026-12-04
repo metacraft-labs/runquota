@@ -1,5 +1,5 @@
-## M12 gate, the inspection clause: NO RUNQUOTA CODE PATH READS AN
-## EXTENSION COLUMN (OS-5).
+## The extension mechanism, the inspection clause: NO RUNQUOTA CODE PATH
+## READS AN EXTENSION COLUMN (extensions are opaque).
 ##
 ## The behavioural half of the milestone — registration, independent
 ## migration, and the retention cascade — is
@@ -10,7 +10,7 @@
 ## WHY AN INSPECTION TEST AT ALL. "RunQuota does not interpret extension
 ## columns" is trivially true today, because no extension exists yet. It
 ## stops being trivially true the moment ``ext_repro_action`` and the
-## generic test layer land (M17, M19) and somebody notices that a cache
+## generic test layer land and somebody notices that a cache
 ## outcome would make a lovely admission signal. What stands between that
 ## and the invariant is this file.
 ##

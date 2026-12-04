@@ -86,7 +86,7 @@ bench-quick:
 
 bench-runquota-process-execution *args:
     mkdir -p bench-results test-logs
-    bash scripts/run-m5-benchmark.sh process {{args}} 2> >(tee test-logs/bench-runquota-process-execution.log >&2)
+    bash scripts/run-process-ipc-benchmark.sh process {{args}} 2> >(tee test-logs/bench-runquota-process-execution.log >&2)
 
 # THE MEASUREMENT OVERHEAD GATE: wall and CPU time of a real build with every
 # RunQuota measurement off versus on, repeated until the 95% interval of the
@@ -101,19 +101,19 @@ bench-overhead-gate *args:
 
 bench-runquota-ipc *args:
     mkdir -p bench-results test-logs
-    bash scripts/run-m5-benchmark.sh ipc {{args}} 2> >(tee test-logs/bench-runquota-ipc.log >&2)
+    bash scripts/run-process-ipc-benchmark.sh ipc {{args}} 2> >(tee test-logs/bench-runquota-ipc.log >&2)
 
-# M13: per-execution latency the SOCKET observation write path adds, against
-# a `--no-write-stats` control. The fallback path's cost; the ring (M22)
-# carries the default-on decision.
+# Per-execution latency the SOCKET observation write path adds, against a
+# `--no-write-stats` control. The fallback path's cost; the shared-memory
+# observation ring carries the default-on decision.
 bench-observation-write-path *args:
     mkdir -p bench-results test-logs
-    bash scripts/run-m13-benchmark.sh {{args}} 2> >(tee test-logs/bench-observation-write-path.log >&2)
+    bash scripts/run-observation-write-benchmark.sh {{args}} 2> >(tee test-logs/bench-observation-write-path.log >&2)
 
-# M1: the socket baseline -- what RunQuota's socket costs a REAL `repro`
+# The socket baseline -- what RunQuota's socket costs a REAL `repro`
 # build and a REAL parallel test run, broken down into admission versus
-# reporting. THE ONLY BENCHMARK HERE WHOSE CLIENT IS NOT SYNTHETIC: the M5
-# `ipc` and M13 write-path suites drive a real daemon from a tight loop, which
+# reporting. THE ONLY BENCHMARK HERE WHOSE CLIENT IS NOT SYNTHETIC: the
+# `ipc` and observation write-path suites drive a real daemon from a tight loop, which
 # is the right shape for what they measure and the wrong shape for this. It
 # needs a built sibling `reprobuild` checkout and runs its subjects under that
 # checkout's dev shell.
@@ -127,7 +127,7 @@ bench-observation-write-path *args:
 #   just bench-socket-baseline all            everything above
 bench-socket-baseline *args:
     mkdir -p bench-results test-logs
-    bash scripts/run-m1-benchmark.sh {{args}} 2> >(tee test-logs/bench-socket-baseline.log >&2)
+    bash scripts/run-socket-baseline-benchmark.sh {{args}} 2> >(tee test-logs/bench-socket-baseline.log >&2)
 
 # repomix comes from the dev shell on every platform (reprobuild-packages:
 # packages/interfaces/repomix), so a missing one says where to get it instead

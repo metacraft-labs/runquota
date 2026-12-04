@@ -17,7 +17,7 @@
 ##    interval that has passed. A run longer than its nominal `sleep` is
 ##    walked more often, and that is the specified cadence, not a defect:
 ##    a fixed bound of 14 walks for `sleep 1` failed with 15, 16 and 24
-##    walks on loaded hosts (load 24-25 on nixos-ci-bare-002), where the run
+##    walks on loaded hosts (load 24-25 on a Linux CI host), where the run
 ##    took up to 2.3 s. To recreate those conditions on demand, run the test
 ##    binary under a CPU quota:
 ##    `systemd-run --user --scope -p CPUQuota=2% -- ./t_tree_sampler_cost_and_peak`.
@@ -169,7 +169,7 @@ when defined(linux):
         # NOT WALKED BEFORE AN INTERVAL HAS PASSED. `true` usually exits well
         # inside one 0.1 s interval, and then this is "no walk at all". On a
         # loaded host it can take longer -- 1 walk and 3 walks were seen at
-        # load 20-30 on nixos-ci-bare-002 -- and then one walk per interval
+        # load 20-30 on a Linux CI host -- and then one walk per interval
         # that has passed is the specified behaviour, not a defect. The bound
         # is the elapsed time this test measured, which covers the child's
         # whole life, so a sampler that walked at launch or at every 1 ms

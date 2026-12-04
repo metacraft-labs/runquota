@@ -1,20 +1,21 @@
-## M1 SOCKET BASELINE: what RunQuota's socket costs a REAL build.
+## SOCKET BASELINE: what RunQuota's socket costs a REAL build.
 ##
-## THIS IS A MEASUREMENT MILESTONE AND IT PROVES NOTHING ON ITS OWN. It
-## establishes the number M8 is weighed against, and the number the M22/M23
-## ring-and-shm work would have to beat. An unfavourable figure here is a
-## finding; a favourable one is also a finding; "neither is material" is a
-## valid verdict and the milestone says so explicitly.
+## THIS IS A MEASUREMENT AND IT PROVES NOTHING ON ITS OWN. It establishes
+## the number the preemption study's shared-memory verdict is weighed
+## against, and the number moving observations onto the shared-memory ring
+## and admission over shared memory would have to beat. An unfavourable
+## figure here is a finding; a favourable one is also a finding; "neither is
+## material" is a valid verdict and the plan says so explicitly.
 ##
-## WHY THE EXISTING BENCHMARKS DO NOT SATISFY THE GATE. ``runquota_m5_bench``
-## (ipc suite) and ``runquota_m13_bench`` both drive a REAL daemon over a REAL
+## WHY THE EXISTING BENCHMARKS DO NOT SATISFY THE GATE. ``runquota_process_ipc_bench``
+## (ipc suite) and ``runquota_observation_write_bench`` both drive a REAL daemon over a REAL
 ## socket, and both are useful. Neither is a build: a tight synthetic loop has
 ## no think time between leases, no dependency structure, no fan-out and no
 ## wave shape, and it runs at 78k-156k grants/s where a build produces a few
 ## hundred per second. The gate says "a real wide build and a real parallel
 ## test run", so the workload here IS ``repro``, and the instrument is
 ## therefore on the WIRE rather than in the client -- see
-## ``runquota_m1_tap.nim`` for why that is the only place it can be.
+## ``runquota_socket_tap.nim`` for why that is the only place it can be.
 ##
 ## THE FOUR GATE FIGURES, AND WHERE EACH COMES FROM.
 ##   1. admission round-trip latency p50/p90/p99 -- the tap, paired by
@@ -35,14 +36,15 @@
 ## execution -- ``LeaseStarting`` and ``LeaseRunning`` at launch, ``Finished``
 ## and ``Release`` at reap -- plus a share of one batched ``OfferCandidates``
 ## per wave. Only the last two are "completion"; the first two are a start
-## report, and folding them into either bucket would bias the M8 read in a
+## report, and folding them into either bucket would bias the preemption study's read in a
 ## chosen direction. They are therefore reported as their own class,
 ## ``lifecycle-start``, and the reader is told to add them where their own
 ## argument puts them.
 ##
 ## CALIBRATION IS IN-RUN, EVERY RUN, BEFORE ANYTHING IS MEASURED, which is
-## this campaign's rule and was arrived at the hard way (M2's load-tracking
-## sampler; M4's gate B conflating wall and CPU). Nothing below is used until
+## this campaign's rule and was arrived at the hard way (the packed-budget
+## reservation work's load-tracking sampler; the observation ring's gate
+## conflating wall and CPU). Nothing below is used until
 ## the syscall counter has been checked against a known answer.
 ##
 ## THE CPU PRESSURE INPUT IS PINNED. The study's daemon reads a zero-pressure
@@ -60,14 +62,14 @@ import runquota_core
 from runquota_ipc import endpointDirectoryPermissions
 import runquota_protocol
 
-import runquota_m1_syscount
-import runquota_m1_tap
+import runquota_syscount
+import runquota_socket_tap
 import pinned_cpu_pressure
 
 const BuildMode* = when defined(release): "release" else: "debug"
   ## HOW THIS BINARY WAS COMPILED, decided by the compiler rather than
   ## reported by the caller -- the same constant, for the same reason, as
-  ## ``runquota_m5_bench`` and ``runquota_m13_bench``. See
+  ## ``runquota_process_ipc_bench`` and ``runquota_observation_write_bench``. See
   ## ``scripts/lib/build_mode.sh``.
 
 type
@@ -207,7 +209,7 @@ proc calibrate(): Calibration =
 
   # Clock granularity: the smallest non-zero step the measuring clock reports.
   # Rounds shorter than this cannot be resolved at all, so it is published
-  # rather than assumed -- M8's rule that sub-tick rounds are counted, not
+  # rather than assumed -- the preemption study's rule that sub-tick rounds are counted, not
   # averaged in.
   var minStep = high(int64)
   for _ in 0 ..< 20_000:
@@ -219,7 +221,7 @@ proc calibrate(): Calibration =
   result.clockResolutionNs = minStep
 
   # THE CLOCK NOT USED, MEASURED ANYWAY, because the reason it is not used is
-  # itself a finding: M8 attributes 41 ns resolution and zero syscalls to
+  # itself a finding: the preemption study attributes 41 ns resolution and zero syscalls to
   # ``CLOCK_MONOTONIC``, and on this host that description belongs to
   # ``CLOCK_MONOTONIC_RAW`` instead. Recording both makes the correction a
   # datum in the published result rather than a claim in a comment.
@@ -263,7 +265,7 @@ type
 
 proc fixedWorkUnit(): uint64 =
   ## A DEPENDENT-CHAIN work unit of roughly 2.6 ms, the same shape and scale
-  ## the M8 study used, so its wall/CPU ratio is the OVERSUBSCRIPTION THIS RUN
+  ## the preemption study used, so its wall/CPU ratio is the OVERSUBSCRIPTION THIS RUN
   ## ACTUALLY EXPERIENCED rather than the one the host was asked for. This
   ## host runs GitHub runners and is never quiet; load average is reported for
   ## colour only and is never used as a load figure.
@@ -465,11 +467,12 @@ proc waitForSocket(path: string; timeoutMs: int): bool =
   ##
   ## THAT IS NOT FIXED HERE. It is a daemon behaviour change, it wants its own
   ## test, and inventing one inside a benchmark is how an unrelated regression
-  ## gets shipped under a measurement's name. It is recorded in the M1 findings
-  ## document and in the milestone's ``:deferred:`` instead. What IS done here
+  ## gets shipped under a measurement's name. It is recorded in the socket-baseline
+  ## findings report (``benchmarks/reports/socket-baseline.md``) as deferred
+  ## work instead. What IS done here
   ## is to stop provoking it: readiness uses ``connectDefault()``, which
   ## performs the Hello/HelloOk exchange and closes cleanly, exactly as
-  ## ``runquota_m13_bench`` already did.
+  ## ``runquota_observation_write_bench`` already did.
   let previous = getEnv("RUNQUOTA_SOCKET", "")
   putEnv("RUNQUOTA_SOCKET", path)
   defer: putEnv("RUNQUOTA_SOCKET", previous)
@@ -509,7 +512,7 @@ type
 
 proc usage(): string =
   """
-runquota_m1_bench --mode=calibrate|study|tap-overhead [options]
+runquota_socket_baseline_bench --mode=calibrate|study|tap-overhead [options]
 
   --daemon=PATH          runquotad binary (default build/bin/runquotad)
   --repro=PATH           repro binary under measurement
@@ -748,7 +751,7 @@ proc startDaemon*(s: var Study; readyBudgetMillis = DaemonReadyMillis) =
     # budget allows): `--daemon-arg=--measurement --daemon-arg=capture=on`
     # turns it on. `--daemon-arg=--no-write-stats` turns off the observation
     # store, its writer thread, the ambient sampler and the self-report intake
-    # -- the exact one-flag control `runquota_m13_bench` established -- and
+    # -- the exact one-flag control `runquota_observation_write_bench` established -- and
     # running the identical build against both daemons is what turns
     # "completion reporting dominates" into a statement about WHICH PART of
     # completion reporting.
@@ -960,7 +963,7 @@ proc runStudy(cfg: Config) =
     # it. The first build of a project pays for things that are not
     # per-execution cost and happen once: the provider compile, a cold action
     # cache, a page cache that has not seen the tree. Discarding it is the
-    # M13 warmup rule; running it OUTSIDE the tap rather than filtering it
+    # observation write-path benchmark's warmup rule; running it OUTSIDE the tap rather than filtering it
     # afterwards means there is no chance of it reaching a percentile.
     let warmup = s.runOnce("warmup", -1, socket = s.daemonSocket)
     s.warmupWallMs = warmup.wallMs
@@ -969,7 +972,7 @@ proc runStudy(cfg: Config) =
 
     s.startTap()
 
-    # INTERLEAVED, NOT SEQUENTIAL -- the M13 lesson applied to a whole build
+    # INTERLEAVED, NOT SEQUENTIAL -- the write-path benchmark's lesson applied to a whole build
     # instead of a single execution. A block of RunQuota runs followed by a
     # block of control runs measures the machine's mood as much as the code
     # on a host whose load average moved 28 -> 110 during this campaign.
@@ -1017,7 +1020,7 @@ proc runStudy(cfg: Config) =
   var b = JsonBuf()
   b.data.add("{")
   b.kv("mode", "study")
-  b.kv("milestone", "M1")
+  b.kv("milestone", "socket-baseline")
   b.kv("subject", cfg.subjectName)
   b.kv("subject_dir", cfg.subjectDir)
   b.kv("subject_args", cfg.subjectArgs.join(" "))
