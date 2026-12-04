@@ -274,8 +274,11 @@ when defined(posix):
         "2-slot grant never runs more than 2 compiles, nor 2 tests, at once":
       # The T2 bound covers the whole command: nextest first builds the
       # test binaries with cargo's own job count, then runs the tests.
+      # `CARGO_BUILD_JOBS=6` makes cargo's own job count wider than the
+      # grant on any host, so only the adapter's `--build-jobs` can keep
+      # the compile at 2 (the CLI flag outranks the variable).
       let bounded = nextestRun("nextest-bounded",
-        @["run", "--width", "2", "--"])
+        @["run", "--width", "2", "--"], @[], @[("CARGO_BUILD_JOBS", "6")])
       checkpoint bounded.run.output
       check bounded.run.code == 0
       check bounded.compiles >= 6
@@ -292,9 +295,8 @@ when defined(posix):
       # nextest's test count and nothing else. The fixture can exceed the
       # grant, so the bounded case above measures the adapter.
       # `CARGO_BUILD_JOBS=6` stands in for cargo's default of one job per
-      # CPU, so the control holds on a host with 2 CPUs too; the bounded
-      # case gets no such variable, and the adapter's `--build-jobs`
-      # outranks it in any case (cargo reads the flag before the variable).
+      # CPU, so the control holds on a host with 2 CPUs too, exactly as in
+      # the bounded case above.
       let control = nextestRun("nextest-control",
         @["run", "--width", "2", "--adapter", "none", "--"], @["-j", "2"],
         @[("CARGO_BUILD_JOBS", "6")])
