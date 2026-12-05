@@ -933,6 +933,16 @@ the process that wrote it, but not a reboot -- which ends every lease anyway.
   `unavailable`, with the system's error as `reason`. Every admission
   decision tries again, so the daemon grants as soon as the file can be
   created.
+- **Where the file's directory does not exist at all, the daemon runs without
+  a lease file** and grants as usual. On Windows this is the state directory
+  `C:\ProgramData\runquota` on a host that was never provisioned, such as a
+  CI runner that starts its own daemon on the host-wide pipe. The daemon
+  does not create that directory: only the install step does, with the owner
+  and ACL in [Provisioning a host](/getting_started/provisioning#provisioning-by-hand). Without
+  the file, a restart does not charge leases still running, as before lease
+  files existed. `lease_file.state` is `off`, and `reason` names the missing
+  directory. Anything else standing in the way, such as a file where the
+  directory should be, is the `unavailable` case above.
 - A grant never takes the file's last free slot: it is kept so that a VM
   restarted in place can be recorded under its new process before its old
   record is freed.

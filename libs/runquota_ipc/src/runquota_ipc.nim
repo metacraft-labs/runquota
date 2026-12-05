@@ -671,6 +671,9 @@ proc defaultLeaseFilePath*(endpoint: Endpoint; stateDirectory: string): string =
   ## identity file, verified on start), named after the pipe. Unlike the
   ## published table, a lease file cannot be skipped -- without it a restart
   ## over-admits -- so the pipe named outright gets a place rather than none.
+  ## The one exception is a host whose state directory was never created
+  ## (unprovisioned): the daemon does not create it, and runs without a file
+  ## (`startLeaseFile`).
   ## "" only for an endpoint kind with no file system at all.
   case endpoint.kind
   of endpointUnixSocket:

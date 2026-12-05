@@ -1834,7 +1834,9 @@ proc startLeaseFile*(daemon: var RunQuotaDaemon) =
   ##   previous run took and never committed hold no child: released;
   ## * a file it cannot read: left exactly as found, and nothing is granted
   ##   until it is removed (`retryRefusedLeaseFile`) or a release that reads
-  ##   it replaces this daemon.
+  ##   it replaces this daemon;
+  ## * nothing at the file's directory (an unprovisioned host): no file, and
+  ##   grants go on (`lfsOff`, the reason naming the directory).
   ##
   ## The file is then REPLACED by this run's own (`createLeaseFile`), with
   ## the recharged records renumbered into this run, so the next daemon reads
@@ -1843,6 +1845,27 @@ proc startLeaseFile*(daemon: var RunQuotaDaemon) =
   if path.len == 0:
     daemon.leaseFile = LeaseFile(state: lfsOff, runId: daemon.runId,
       reason: "the endpoint has no directory to keep a lease file in")
+    return
+  # NOTHING AT THE DIRECTORY'S PATH: an unprovisioned host, so run without a
+  # lease file, as every daemon did before the file existed. This happens on
+  # Windows, where a daemon on a pipe named outright keeps the file in the
+  # host state directory (`C:\ProgramData\runquota`). Only the install step
+  # creates that directory, with the owner and DACL decided there; a daemon
+  # that created it would leave it with the owner and ACL of whichever
+  # account started a daemon first (`docs/database.md`). A CI runner that
+  # starts its own daemon on a host never provisioned has no such directory,
+  # and refusing every grant over a file it was never meant to be able to
+  # create stops that host's builds outright. No earlier file can be there
+  # either, so nothing goes uncharged that the file would have charged.
+  # Anything else that stops the create (a file in the directory's place,
+  # permission, space) is NOT this case: it stays `lfsUnavailable`.
+  let directory = path.parentDir
+  if directory.len > 0 and not dirExists(directory) and
+      not fileExists(directory) and not symlinkExists(directory):
+    daemon.leaseFile = LeaseFile(state: lfsOff, runId: daemon.runId,
+      reason: "its directory " & directory & " does not exist: this host " &
+        "is not provisioned, and a daemon does not create that directory, " &
+        "so a restart will not charge leases still running")
     return
   let load = loadLeaseFile(path)
   if load.verdict == lfvRefused:
