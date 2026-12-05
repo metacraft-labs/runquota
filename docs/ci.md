@@ -51,3 +51,44 @@ Classes:
 | `open-docs` | tool | | | Opens the documentation site. |
 | `test-ci-engine-lock` | ci | `ci-reprobuild.yml` | `python3 tests/test_ci_engine_reads_committed_lock.py` | Linux legs, against the engine the workflow installed. |
 <!-- recipe-schedule:end -->
+
+## What the Linux Runners Must Provide
+
+The Linux legs run on GitHub's hosted `ubuntu-24.04` and `ubuntu-24.04-arm`
+images, which `reusable-choose-runner.yml` selects for this public repository,
+or on the self-hosted fleet when it does not.
+
+**Unprivileged user namespaces.** `t_class_sockets`,
+`t_session_group_admission`, `t_foreign_namespace_client`,
+`t_stats_table_on_a_full_filesystem` and `t_nix_hook_holder_groups` use
+`unshare --user` to get a second
+kernel uid, real accounts or a private mount without root. Ubuntu 23.10 and
+later restrict that through AppArmor
+(`kernel.apparmor_restrict_unprivileged_userns=1`): the namespace is created,
+but the process has no capabilities in it, so the tests cannot map their ids.
+Every job that runs the suite on Linux (`ci.yml` `test` and `test-release`,
+`ci-reprobuild.yml`) therefore runs `scripts/ci_allow_user_namespaces.sh`
+first. It lifts the switch with the hosted image's passwordless `sudo`, does
+nothing on a host without the switch, and fails the step, naming the switch,
+where it is on and cannot be lifted. `tests/unit/t_ci_user_namespaces.nim`
+holds each of those jobs to the step.
+
+**`unshare` and `nsenter` from the dev shell.** The second-uid case of
+`t_session_group_admission` maps two id ranges with two `--map-users` options,
+and util-linux before 2.40 keeps only the last one; the hosted Ubuntu 24.04
+image ships 2.39.3. The Linux dev shell therefore puts util-linux's `unshare`
+and `nsenter` on `PATH` (only those two: `newuidmap` and `newgidmap` stay the
+host's set-user-id ones), and the case fails naming the version where the
+`unshare` it finds maps only one range.
+
+On a host that still refuses, these tests fail and name the prerequisite
+(`tests/support/user_namespaces.nim`, or the test's own probe); they do not
+skip. To run them on such a
+host by hand, run `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`.
+
+**A Nix the tests support.** `t_nix_daemon_builds_within_budget` runs the
+`nix-daemon` and `nix-build` it finds on `PATH`: the host's Nix. The hosted
+images get upstream Nix from the Determinate Systems installer that
+`setup-nix` runs (2.36.0 on 2026-12-04); the self-hosted fleet runs its own.
+The test and the build hook work with both the fork-per-connection daemon
+(Nix 2.34, 2.35) and the re-executing one of Nix 2.36.

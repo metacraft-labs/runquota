@@ -300,10 +300,25 @@ builtins.genList (i: builtins.derivation {
     # The daemon's OWN environment names a group. The leases must not land
     # in it: they belong to the requesters.
     env["RUNQUOTA_SESSION"] = "nix-daemon-env"
+    # THE DAEMON'S STORE IS NAMED TWICE: ON ITS COMMAND LINE AND IN
+    # `NIX_REMOTE`. From Nix 2.36.0 the daemon serves each connection with
+    # a worker that is the daemon re-executed in `--stdio` mode
+    # (https://github.com/NixOS/nix/pull/16659), and that worker does not
+    # inherit the parent's `--store`: it opens the default store, so every
+    # client of this private store failed with "path '<root>/store/...drv'
+    # is not in the Nix store" before a single build ran (GitHub's hosted
+    # ubuntu-24.04, whose installer brings 2.36.0; reproduced here with the
+    # 2.36.0 release against 2.34.8). The environment is inherited by the
+    # re-executed worker, and `NIX_REMOTE` is the default of the `store`
+    # setting in every Nix this test supports, so it keeps the worker -- and
+    # the build hook, which the worker hands its settings -- on this store
+    # and off the host's.
+    let daemonStore = "local?store=" & store & "&state=" & root / "state" &
+      "&log=" & root / "log"
+    env["NIX_REMOTE"] = daemonStore
     for (key, value) in daemonEnv: env[key] = value
     fixture.nixDaemon = startProcess(tool("nix-daemon"), env = env,
-      args = ["--store", "local?store=" & store & "&state=" & root / "state" &
-        "&log=" & root / "log"], options = {poStdErrToStdOut})
+      args = ["--store", daemonStore], options = {poStdErrToStdOut})
     fixture.nixStarted = true
     prerequisite awaitSocket(fixture.nixDaemon, fixture.nixSocket),
       startupContext(fixture.nixDaemon, "the private nix-daemon did not bind")

@@ -55,6 +55,7 @@ else:
 
   import daemon_binary
   import private_daemon_fixture
+  import user_namespaces
 
   const Harness = """
 set -u
@@ -160,20 +161,11 @@ exit 0
     # suite-level `prerequisite`, whose IOError escaped `unittest` and ended
     # the binary with an unhandled exception instead of a report of the
     # cases.
-    var nsProblem = ""
-    if unshareExe.len == 0:
-      nsProblem = "no unshare on PATH"
-    else:
-      let p = startProcess(unshareExe,
-        args = ["--user", "--map-root-user", "--mount", "--pid", "--fork",
-          "--kill-child", "--mount-proc", "true"],
-        options = {poStdErrToStdOut})
-      let output = p.outputStream.readAll()
-      let code = p.waitForExit()
-      p.close()
-      if code != 0:
-        nsProblem = "unprivileged user, mount and pid namespaces are not " &
-          "available: " & output.strip()
+    # The probe is `userNamespaceUnavailable` (tests/support/user_namespaces):
+    # it asks for the namespaces these cases create, and where the
+    # host refuses it names the AppArmor switch and the remedy.
+    let nsProblem = userNamespaceUnavailable(["--mount", "--pid", "--fork",
+      "--kill-child", "--mount-proc"])
 
     # The control runs first: what an orderly stop of a healthy daemon looks
     # like here is what the full case is compared against.

@@ -70,6 +70,7 @@ when defined(linux):
   import runquota_protocol
   import class_socket_accounts
   import daemon_binary
+  import user_namespaces
 
   const
     Head = "schema = \"runquota.host-config.v1\"\n"
@@ -739,6 +740,14 @@ when defined(linux):
     if unavailable.len > 0:
       echo "SKIPPED: two accounts cannot be arranged here: " & unavailable
       skip()
+    elif (let refused = userNamespaceUnavailable(["--mount"]);
+          refused.len > 0):
+      # The tools and the subordinate ids are there, but the kernel will not
+      # let this user use the namespace they are for. FAIL, naming it: a
+      # skip here would let a runner that restricts user namespaces (Ubuntu
+      # 23.10+ AppArmor) report the class sockets as untested-but-green.
+      echo "  PREREQUISITE MISSING: " & refused
+      check false
     else:
       # The tools and id ranges exist; whether the host lets this user ENTER
       # the namespace is asked separately, so on a host that forbids it the

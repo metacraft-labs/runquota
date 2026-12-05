@@ -1795,7 +1795,16 @@ when defined(linux):
     let deadline = now() + initDuration(milliseconds = max(0, budgetMillis))
     result = Requester(uid: -1, gid: -1, how: "the client was not found")
     var accepted: seq[UnixSocketInfo] = @[]
+    # ONE SOCKET, HOWEVER MANY DESCRIPTORS NAME IT. From Nix 2.36.0 the
+    # worker is the daemon re-executed in `--stdio` mode with the accepted
+    # connection on both its stdin and its stdout
+    # (https://github.com/NixOS/nix/pull/16659), so its descriptors name the
+    # one connection twice. Counted per descriptor, that was "2 named client
+    # connections", and every lease went to an unknown requester.
+    var seen: seq[uint64] = @[]
     for inode in socketInodesOf(workerPid):
+      if inode in seen: continue
+      seen.add(inode)
       let info = unixSocketInfo(inode)
       # The accepted connection carries the listening socket's name, a
       # filesystem path; the worker's other sockets (to a helper, or one an
@@ -1901,7 +1910,13 @@ elif defined(macosx):
     let deadline = now() + initDuration(milliseconds = max(0, budgetMillis))
     result = Requester(uid: -1, gid: -1, how: "the client was not found")
     var accepted: seq[UnixSocketEnd] = @[]
+    # One socket however many of the worker's descriptors name it: a Nix
+    # 2.36.0 worker holds its connection on stdin and stdout (see the Linux
+    # lookup above).
+    var seenPcbs: seq[uint64] = @[]
     for socket in unixSocketsOf(workerPid):
+      if socket.pcb in seenPcbs: continue
+      seenPcbs.add(socket.pcb)
       # The accepted connection carries the listening socket's path (XNU
       # copies it, `unp_connect`); a listening socket the worker inherited
       # carries it too but has no peer.

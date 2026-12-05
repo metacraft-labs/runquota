@@ -92,6 +92,12 @@ jobs:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
           nix-github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Allow unprivileged user namespaces
+        # The suite's namespace tests need them, and the hosted Ubuntu images
+        # restrict them through AppArmor. A no-op where the switch is absent
+        # or off (the self-hosted fleet). See the script's header.
+        if: runner.os == 'Linux'
+        run: bash scripts/ci_allow_user_namespaces.sh
       - name: Run tests
         # Keep the complete environment rooted for the job. On the shared
         # macOS hosts an unrooted helper disappeared from /nix/store while
@@ -139,6 +145,12 @@ jobs:
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
           nix-github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Allow unprivileged user namespaces
+        # The suite's namespace tests need them, and the hosted Ubuntu images
+        # restrict them through AppArmor. A no-op where the switch is absent
+        # or off (the self-hosted fleet). See the script's header.
+        if: runner.os == 'Linux'
+        run: bash scripts/ci_allow_user_namespaces.sh
       - name: Run tests (release build)
         run: nix develop --profile "$RUNNER_TEMP/runquota-test-shell" --command just test-release
       - name: Upload logs

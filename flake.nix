@@ -956,6 +956,21 @@
               '')
             ]
             ++ pkgs.lib.optionals pkgs.stdenv.isLinux [
+              # `unshare(1)` and `nsenter(1)` for the tests that need a second
+              # kernel uid (`t_session_group_admission`, `t_class_sockets`,
+              # `t_foreign_namespace_client` and the others that use user
+              # namespaces). Taken from here, not from the host: the second-uid
+              # case maps two ranges with two `--map-users` options, and
+              # util-linux before 2.40 keeps only the last one. Ubuntu 24.04,
+              # GitHub's hosted image, ships 2.39.3, where this user's own uid
+              # was left unmapped and the case failed. Only these two are
+              # exposed; `newuidmap`/`newgidmap` must stay the host's set-user-id
+              # ones.
+              (pkgs.runCommand "util-linux-namespaces" { } ''
+                mkdir -p $out/bin
+                ln -s ${pkgs.util-linux}/bin/unshare $out/bin/unshare
+                ln -s ${pkgs.util-linux}/bin/nsenter $out/bin/nsenter
+              '')
               pkgs.zig
               pkgs.patchelf
               pkgs.binutils

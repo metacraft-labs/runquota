@@ -183,6 +183,12 @@ jobs:
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
 
+      - name: Allow unprivileged user namespaces
+        # The suite's namespace tests need them, and the hosted Ubuntu images
+        # restrict them through AppArmor. A no-op where the switch is absent
+        # or off (the self-hosted fleet). See the script's header.
+        if: runner.os == 'Linux'
+        run: bash scripts/ci_allow_user_namespaces.sh
       - name: repro build
         # Builds the conventional `build` collection declared in
         # `repro.nim`. Verifies the primary shipping artefact (the

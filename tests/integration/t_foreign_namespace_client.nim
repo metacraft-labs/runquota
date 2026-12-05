@@ -68,6 +68,7 @@ else:
   import daemon_binary
   import private_daemon_fixture
   import host_true_command
+  import user_namespaces
 
   const BudgetMilli = 2000
 
@@ -162,18 +163,11 @@ else:
       # exception, and the case that needs no namespace never ran. Now each
       # case that needs one fails, naming what is missing, and the others
       # still run.
-      var nsProblem = ""
-      if unshareExe.len == 0:
-        nsProblem = "no unshare on PATH"
-      else:
-        let p = startProcess(unshareExe, args = nsArgs(@["true"]),
-                             options = {poStdErrToStdOut})
-        let output = p.outputStream.readAll()
-        let code = p.waitForExit()
-        p.close()
-        if code != 0:
-          nsProblem = "unprivileged user and pid namespaces are not " &
-            "available: " & output.strip()
+      # The probe is `userNamespaceUnavailable` (tests/support/user_namespaces):
+      # it asks for the namespaces these cases create, and where the
+      # host refuses it names the AppArmor switch and the remedy.
+      let nsProblem = userNamespaceUnavailable(["--mount", "--pid", "--fork",
+        "--kill-child", "--mount-proc"])
 
       test "a client in its own user and pid namespace is served as its host uid":
         whenNamespaces(nsProblem):
