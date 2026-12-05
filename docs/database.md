@@ -337,7 +337,11 @@ installed it queues the row for every such owner, and it checks again ahead of
 every execution it queues, so a connection opened before capture and used
 after it does not have its executions refused by `executions_owner_is_a_user`.
 A row the writer refused at the door is owed in the same way and queued again
-ahead of that owner's next execution.
+ahead of that owner's next execution. A row that was queued and then rolled
+back with its batch (a lock held past the busy timeout, a full disk) is not
+lost with it: the writer puts it back at the front of its next pass, for up
+to five passes, and only then counts it in `owner_records_lost` and hands the
+owner back to the daemon, which owes it a row again.
 
 **Renames.** The key is stable across a rename — a uid or a SID does not change
 when an account's name does — but the stored name can go stale. When the name

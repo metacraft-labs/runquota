@@ -4450,8 +4450,14 @@ proc recordOwedOwner(daemon: var RunQuotaDaemon; ownerId: int64) =
   ## tried again ahead of its next row.
   if not daemon.observationCaptureEnabled:
     return
+  # AN UPSERT THE WRITER GAVE UP ON was counted recorded when it was queued.
+  # A batch that rolls back requeues its upserts itself (`writer.nim`,
+  # `requeueOwnersLocked`); only one that failed every attempt, or met a
+  # stopping writer, comes back here, and its owner is owed a row again.
+  for abandoned in takeAbandonedOwners():
+    daemon.owners.unconfirm(abandoned)
   let owed = daemon.owners.pending(ownerId, unixMillisNow())
-  if owed.statement.len > 0 and enqueueUserRecord(owed.statement):
+  if owed.statement.len > 0 and enqueueUserRecord(owed.statement, ownerId):
     daemon.owners.confirm(owed.principal, owed.name)
 
 proc recordOwedOwner(daemon: var RunQuotaDaemon; ownerId: Option[int64]) =
@@ -4467,7 +4473,8 @@ proc noteOwner(daemon: var RunQuotaDaemon; principal: OwnerPrincipal;
     daemon.observationCaptureEnabled())
   if decision.refusal.len > 0:
     return decision.refusal
-  if decision.statement.len > 0 and enqueueUserRecord(decision.statement):
+  if decision.statement.len > 0 and
+      enqueueUserRecord(decision.statement, principal.ownerId):
     # QUEUED AHEAD OF every row this connection's leases can produce: the
     # writer drains `users` first (`writer.nim`), so an execution never
     # reaches the store before the owner it names.

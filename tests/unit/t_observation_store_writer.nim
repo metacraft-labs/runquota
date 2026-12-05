@@ -16,7 +16,7 @@
 ## The writer is a process-wide singleton, like the learned-estimate writer
 ## beside it, so these tests start and stop it in sequence within one file.
 
-import std/[options, os, strutils, times, unittest]
+import std/[atomics, options, os, strutils, times, unittest]
 
 import runquota_observation_store
 import sqlite_lock_holder
@@ -42,6 +42,14 @@ proc execution(i: int): ExecutionRow =
     finishedAtUnixMillis: 20, durationMillis: 10, exitStatus: 0,
     termination: tExited, attempt: 1, peakRssBytes: 1, maxProcesses: 1,
     majorPageFaults: 0, captureCompleteness: ccComplete)
+
+var flushReturned: Atomic[bool]
+
+proc flushOnAnotherThread() {.thread.} =
+  ## A reader's flush, started while the store is locked: what it must wait
+  ## for is the test's question.
+  flushObservationWriter()
+  flushReturned.store(true)
 
 suite "observation_store_writer":
   test "a batch far larger than the argument limit is written whole":
@@ -179,3 +187,148 @@ suite "observation_store_writer":
     check observationWriteFailures() == 0
     check observationLastWriteError() == ""
     stopObservationWriter()
+
+  test "an owner row rolled back with its batch is written ahead of the owner's next execution":
+    # A `users` row rolled back with its batch must be queued again ahead of
+    # the next row that references it (`docs/database.md`, "users"). The
+    # daemon counts an owner recorded once its upsert is
+    # QUEUED, so a writer that lost the upsert with a failed batch left every
+    # later execution of that owner refused by `executions_owner_is_a_user`.
+    # Here the first batch (owner row + execution) rolls back under a held
+    # write lock; the next execution of the same owner must land, with the
+    # owner row ahead of it. Mutation: counting the owner upserts lost in
+    # `writeBatch` instead of requeueing them (the second execution is then
+    # refused: 0 executions, owner_records_lost 1).
+    let dir = scratchDir("ownerretry")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let store = seededStore(dir)
+    startObservationWriter(store.path, 1024)
+    let ready = dir / "lock-ready"
+    let lock = startSqliteLockHolder(store.path, ready)
+    require awaitSqliteLock(ready)
+    check enqueueUserRecord(userUpsertStatement(77, pkUid, "77",
+      some("retry-user"), 1_000), 77)
+    var first = execution(1)
+    first.ownerUid = some(77'i64)
+    check enqueueExecutionRow(first)
+    var waited = 0
+    while observationWriteFailures() < 1 and waited < 60_000:
+      sleep(100)
+      waited += 100
+    check observationWriteFailures() >= 1
+    check observationsDropped() == 1
+    releaseSqliteLock(lock)
+    var second = execution(2)
+    second.ownerUid = some(77'i64)
+    check enqueueExecutionRow(second)
+    flushObservationWriter()
+    stopObservationWriter()
+    check ownerRecordsLost() == 0
+    check takeAbandonedOwners().len == 0
+    check store.userRow(77).isSome
+    let written = store.readExecutions()
+    check written.len == 1
+    if written.len == 1:
+      check written[0].executionId == "e2"
+
+  test "an owner row the writer gives up on is handed back to the daemon":
+    # A writer that stops while the store still refuses the batch cannot try
+    # the upsert again; it counts it lost and hands the owner id back
+    # (`takeAbandonedOwners`), so the daemon owes that owner a row again.
+    # Mutation: not recording the abandoned owner (empty list).
+    let dir = scratchDir("ownergiveup")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let store = seededStore(dir)
+    startObservationWriter(store.path, 1024)
+    let ready = dir / "lock-ready"
+    let lock = startSqliteLockHolder(store.path, ready)
+    require awaitSqliteLock(ready)
+    check enqueueUserRecord(userUpsertStatement(88, pkUid, "88",
+      none(string), 1_000), 88)
+    # The writer stops with the lock still held: every remaining pass fails.
+    stopObservationWriter()
+    releaseSqliteLock(lock)
+    check ownerRecordsLost() == 1
+    check takeAbandonedOwners() == @[88'i64]
+    check takeAbandonedOwners().len == 0
+    check store.userRow(88).isNone
+
+  test "a flush waits for an owner row its batch rolled back":
+    # A FLUSH MEANS EVERY ROW QUEUED BEFORE IT IS COMMITTED OR DEFINITIVELY
+    # LOST, and an upsert put back for the next pass is neither. Here a
+    # flush starts while the store is locked, with an owner row queued; the
+    # batch rolls back, and the flush must still be waiting while the lock
+    # is held, because the owner row cannot have committed. Mutation:
+    # settling the requeued upsert with its batch (and counting it queued
+    # again) -- the flush then returns while the row is unwritten.
+    let dir = scratchDir("ownerflush")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let store = seededStore(dir)
+    startObservationWriter(store.path, 1024)
+    let ready = dir / "lock-ready"
+    let lock = startSqliteLockHolder(store.path, ready)
+    require awaitSqliteLock(ready)
+    check enqueueUserRecord(userUpsertStatement(66, pkUid, "66",
+      some("flush-user"), 1_000), 66)
+    flushReturned.store(false)
+    var flusher: Thread[void]
+    createThread(flusher, flushOnAnotherThread)
+    var waited = 0
+    while observationWriteFailures() < 1 and waited < 60_000:
+      sleep(100)
+      waited += 100
+    check observationWriteFailures() >= 1
+    # The lock is still held: nothing can have committed since.
+    sleep(500)
+    check not flushReturned.load()
+    check store.userRow(66).isNone
+    releaseSqliteLock(lock)
+    joinThread(flusher)
+    check flushReturned.load()
+    check store.userRow(66).isSome
+    stopObservationWriter()
+    check ownerRecordsLost() == 0
+    check ownerRecordsWritten() == 1
+
+  test "a rolled-back owner row does not overwrite a rename queued after it":
+    # The upsert a failed batch carried is OLDER than one queued while that
+    # batch was in flight, so it goes back in front of it. Here an owner's
+    # first row is rolled back while a rename of the same owner is queued
+    # behind it; the stored name must be the rename. Mutation: appending
+    # the requeued upsert after the rename (the stored name is then the old
+    # one, while the daemon believes the rename is recorded).
+    let dir = scratchDir("ownerorder")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let store = seededStore(dir)
+    startObservationWriter(store.path, 1024)
+    let ready = dir / "lock-ready"
+    let lock = startSqliteLockHolder(store.path, ready)
+    require awaitSqliteLock(ready)
+    check enqueueUserRecord(userUpsertStatement(55, pkUid, "55",
+      some("old-name"), 1_000), 55)
+    # The writer has taken the first row (it drains every 25 ms) and is
+    # waiting out the busy timeout (5 s) on the held lock.
+    sleep(1_000)
+    check observationWriteFailures() == 0
+    check enqueueUserRecord(userUpsertStatement(55, pkUid, "55",
+      some("new-name"), 2_000), 55)
+    var waited = 0
+    while observationWriteFailures() < 1 and waited < 60_000:
+      sleep(100)
+      waited += 100
+    check observationWriteFailures() >= 1
+    releaseSqliteLock(lock)
+    flushObservationWriter()
+    stopObservationWriter()
+    check ownerRecordsLost() == 0
+    check store.userRow(55).isSome
+    if store.userRow(55).isSome:
+      check store.userRow(55).get.name == some("new-name")

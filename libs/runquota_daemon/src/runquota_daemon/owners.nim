@@ -162,6 +162,13 @@ proc confirm*(ledger: var OwnerLedger; principal: OwnerPrincipal;
   ledger.known[principal.ownerId] = entry
   inc ledger.records
 
+proc unconfirm*(ledger: var OwnerLedger; ownerId: int64) =
+  ## The upsert ``confirm`` counted was never committed: the writer gave it
+  ## up (``takeAbandonedOwners``). The owner is owed its row again, which
+  ## ``pending`` then hands out ahead of its next row.
+  if ledger.known.hasKey(ownerId):
+    ledger.known[ownerId].recorded = false
+
 proc pending*(ledger: OwnerLedger; ownerId: int64; atUnixMillis: int64):
     tuple[principal: OwnerPrincipal, name: Option[string], statement: string] =
   ## The ``users`` upsert still owed for ``ownerId``: a known owner whose row

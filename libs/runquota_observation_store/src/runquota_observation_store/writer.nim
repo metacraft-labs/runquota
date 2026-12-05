@@ -95,6 +95,19 @@ var
     ## distinct principal the daemon has seen plus one per rename, and a
     ## dropped one would make every later execution of that owner a
     ## rejected row rather than one lost observation.
+  writerUserTags: OwnedStrings
+    ## THE OWNER AND ATTEMPT COUNT of each queued ``users`` upsert, index for
+    ## index with ``writerUsers``, as ``<owner id>\t<attempts>``. A batch
+    ## that rolls back puts its upserts BACK at the front of the next pass
+    ## (``requeueOwnersLocked``) instead of losing them: the daemon counted
+    ## each owner recorded when its row was queued, so an upsert lost here
+    ## would leave every later execution of that owner refused by
+    ## ``executions_owner_is_a_user`` (``docs/database.md``, "users").
+  writerOwnersAbandoned: OwnedStrings
+    ## Owner ids whose upsert was given up (``MaxRunEndAttempts`` failed
+    ## passes, or the writer stopping), for the daemon to mark unrecorded
+    ## again (``takeAbandonedOwners``) so it queues a fresh row ahead of
+    ## that owner's next row.
   writerRuns: OwnedStrings
   writerExecutions: OwnedStrings
   writerExtensionInserts: OwnedStrings
@@ -121,7 +134,8 @@ var
   writerDropped = 0'i64
   writerOwnersWritten = 0'i64
   writerOwnersLost = 0'i64
-    ## ``users`` upserts committed, and lost with a failed batch or refused
+    ## ``users`` upserts committed, and given up on (their batch failed
+    ## ``MaxRunEndAttempts`` times, or the writer was stopping) or refused
     ## at the door. Kept apart from ``writerWritten``/``writerDropped``,
     ## which count OBSERVATIONS: an owner row is bookkeeping about who, and a
     ## count that mixed the two would report one more observation per user
@@ -251,6 +265,54 @@ proc addTagged(queue, tags: var OwnedStrings;
     return false
   true
 
+proc ownerTag(ownerId: int64; attempts: int): string =
+  $ownerId & "\t" & $attempts
+
+proc parseOwnerTag(tag: string; ownerId: var int64; attempts: var int): bool =
+  ## Never raises: called while a failed batch is being settled.
+  let parts = tag.split('\t')
+  if parts.len != 2:
+    return false
+  try:
+    ownerId = parseBiggestInt(parts[0])
+    attempts = parseInt(parts[1])
+    true
+  except ValueError:
+    false
+
+proc requeueOwnersLocked(statements, tags: openArray[string]): int =
+  ## The ``users`` upserts of a batch that rolled back, put BACK AT THE
+  ## FRONT of the queue for the next pass, in their original order. Called
+  ## with ``writerLock`` held. Returns how many were put back.
+  ##
+  ## THE FRONT, NOT THE BACK. An upsert queued while the failed batch was in
+  ## flight is newer than the ones it carried; a rename of the same owner is
+  ## the case that matters, and replaying the older upsert after it would
+  ## leave the stored name stale while the daemon believes the new one is
+  ## recorded.
+  ##
+  ## NOT SETTLED, and NOT counted into ``writerQueued`` a second time: the
+  ## row is still on its way, and a flush that was waiting for it waits for
+  ## the retry, as it does for a run's end record (``writeRunEnds``). An
+  ## upsert past its attempts, or one offered while the writer is stopping,
+  ## is counted lost, settles, and its owner is handed back to the daemon
+  ## (``takeAbandonedOwners``).
+  for i in 0 ..< statements.len:
+    var ownerId = 0'i64
+    var attempts = 0
+    let tagged = i < tags.len and parseOwnerTag(tags[i], ownerId, attempts)
+    inc attempts
+    if tagged and attempts < MaxRunEndAttempts and not writerStop:
+      # Index for index with the tags, or neither; see ``addTagged``.
+      if writerUsers.insertAt(result, statements[i]):
+        if writerUserTags.insertAt(result, ownerTag(ownerId, attempts)):
+          inc result
+          continue
+        writerUsers.removeAt(result)
+    writerOwnersLost += 1
+    if tagged:
+      discard writerOwnersAbandoned.add($ownerId)
+
 proc tallyCount(entry: string; prefixLen: int): int64 =
   ## The count of one tally entry. Never raises: a caller settles rows
   ## after it, and an entry this module wrote is always a number.
@@ -284,7 +346,7 @@ proc takeTallyLocked(runId: string): int64 =
       return
 
 proc drainOnceSerialized() {.gcsafe.}
-proc writeBatch(path: string; statements, tags: seq[string];
+proc writeBatch(path: string; statements, tags, ownerTags: seq[string];
                 ownerStatements: int) {.gcsafe.}
 proc writeRunEnds(path: string; ends: seq[string]) {.gcsafe.}
 
@@ -318,6 +380,7 @@ proc drainOnceSerialized() {.gcsafe.} =
     # its way out is what this proc allocated; see the head of this module.
     var statements: seq[string] = @[]
     var tags: seq[string] = @[]
+    var ownerTags: seq[string] = @[]
     var ends: seq[string] = @[]
     var ownerStatements = 0
     var path = ""
@@ -330,6 +393,7 @@ proc drainOnceSerialized() {.gcsafe.} =
       # is on, so a row placed before its parent aborts the transaction and
       # takes the parent with it.
       statements = writerUsers.takeAll()
+      ownerTags = writerUserTags.takeAll()
       ownerStatements = statements.len
       for statement in writerRuns.takeAll():
         statements.add(statement)
@@ -362,6 +426,11 @@ proc drainOnceSerialized() {.gcsafe.} =
       try:
         writerDropped += int64(statements.len - ownerStatements)
         writerOwnersLost += int64(ownerStatements)
+        for tag in ownerTags:
+          var ownerId = 0'i64
+          var attempts = 0
+          if parseOwnerTag(tag, ownerId, attempts):
+            discard writerOwnersAbandoned.add($ownerId)
         writerRunEndsLost += int64(ends.len)
         writerSettled += int64(statements.len + ends.len)
         broadcast(writerSettledCond)
@@ -369,7 +438,7 @@ proc drainOnceSerialized() {.gcsafe.} =
         release(writerLock)
       return
     if statements.len > 0:
-      writeBatch(path, statements, tags, ownerStatements)
+      writeBatch(path, statements, tags, ownerTags, ownerStatements)
     if ends.len > 0:
       writeRunEnds(path, ends)
 
@@ -392,7 +461,7 @@ proc reportFirstWriteFailure(what: string; error: string) =
     "`runquota inspect observations`, and not printed again)"
   flushFile(stdout)
 
-proc writeBatch(path: string; statements, tags: seq[string];
+proc writeBatch(path: string; statements, tags, ownerTags: seq[string];
                 ownerStatements: int) {.gcsafe.} =
   ## One pass's rows, as one transaction, and their outcome recorded.
   {.cast(gcsafe).}:
@@ -408,6 +477,7 @@ proc writeBatch(path: string; statements, tags: seq[string];
     # to move into a ``finally`` before the raise is allowed.
     let outcome = appendStatementsAt(path, statements)
     var first = false
+    var requeued = 0
     acquire(writerLock)
     try:
       if outcome.ok:
@@ -417,14 +487,20 @@ proc writeBatch(path: string; statements, tags: seq[string];
         writerFailures += 1
         first = noteWriteFailureLocked(outcome.error)
         writerDropped += int64(statements.len - ownerStatements)
-        writerOwnersLost += int64(ownerStatements)
+        # THE OWNER UPSERTS ARE NOT LOST WITH THE BATCH: they go back to the
+        # front of the queue (``writerUserTags``). Only one past its
+        # attempts is counted in ``writerOwnersLost``.
+        requeued = requeueOwnersLocked(statements[0 ..< ownerStatements],
+          ownerTags)
         # AND EACH LOST ROW IS CHARGED TO ITS RUN, so the run's end record
         # carries it. The owner upserts at the front have no run.
         tallyLostLocked(tags)
-      # EVERY ROW TAKEN ABOVE NOW HAS AN OUTCOME. Counted and announced
-      # under the same lock that holds the counters, so a waiter cannot see
-      # the wake without the count that justifies it.
-      writerSettled += int64(statements.len)
+      # EVERY ROW TAKEN ABOVE NOW HAS AN OUTCOME, except the owner upserts
+      # put back for the next pass, which settle when that pass (or the last
+      # one allowed) records theirs. Counted and announced under the same
+      # lock that holds the counters, so a waiter cannot see the wake
+      # without the count that justifies it.
+      writerSettled += int64(statements.len - requeued)
       broadcast(writerSettledCond)
     finally:
       release(writerLock)
@@ -509,6 +585,8 @@ proc startObservationWriter*(path: string; capacity = 1024) =
     writerPath = path
     writerCapacity = max(1, capacity)
     writerUsers.clear()
+    writerUserTags.clear()
+    writerOwnersAbandoned.clear()
     writerRuns.clear()
     writerExecutions.clear()
     writerExtensionInserts.clear()
@@ -546,7 +624,8 @@ proc observationWriterActive*(): bool =
   finally:
     release(writerLock)
 
-proc enqueueUserRecord*(statement: string): bool {.discardable.} =
+proc enqueueUserRecord*(statement: string;
+                        ownerId = 0'i64): bool {.discardable.} =
   ## Queue one ``users`` upsert (``userUpsertStatement``), composed by the
   ## caller from the connection's PEER CREDENTIALS.
   ##
@@ -554,14 +633,18 @@ proc enqueueUserRecord*(statement: string): bool {.discardable.} =
   ## not subject to the shared capacity, for the reason given at
   ## ``writerUsers``. Returns false when the writer is inactive or the
   ## allocator refused; the caller then leaves the owner unrecorded and
-  ## tries again at its next connection. Counted in ``ownerRecordsLost``,
-  ## never in ``observationsDropped``: it is not an observation.
+  ## tries again ahead of that owner's next row. ``ownerId`` is the owner
+  ## the upsert records: a batch that rolls back requeues the upsert, and
+  ## one given up on hands ``ownerId`` back (``takeAbandonedOwners``).
+  ## Counted in ``ownerRecordsLost``, never in ``observationsDropped``: it
+  ## is not an observation.
   acquire(writerLock)
   try:
     if not writerActive or statement.len == 0:
       writerOwnersLost += 1
       return false
-    if not writerUsers.add(statement):
+    if not addTagged(writerUsers, writerUserTags, statement,
+        ownerTag(ownerId, 0)):
       writerOwnersLost += 1
       return false
     writerQueued += 1
@@ -822,8 +905,23 @@ proc ownerRecordsWritten*(): int64 =
   finally:
     release(writerLock)
 
+proc takeAbandonedOwners*(): seq[int64] =
+  ## The owners whose ``users`` upsert this writer gave up on since the last
+  ## call, each once. The daemon marks them unrecorded so a fresh upsert is
+  ## queued ahead of their next row.
+  acquire(writerLock)
+  try:
+    for text in writerOwnersAbandoned.takeAll():
+      try:
+        result.add(parseBiggestInt(text))
+      except ValueError:
+        discard
+  finally:
+    release(writerLock)
+
 proc ownerRecordsLost*(): int64 =
-  ## ``users`` upserts refused at the door or lost with a failed batch.
+  ## ``users`` upserts refused at the door, or given up on after their
+  ## batches failed ``MaxRunEndAttempts`` times or the writer stopped.
   acquire(writerLock)
   try:
     writerOwnersLost

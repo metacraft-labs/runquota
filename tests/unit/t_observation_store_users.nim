@@ -278,7 +278,7 @@ suite "observation_store_users":
       fixtureResolver).principal.get
 
     var ledger = initOwnerLedger()
-    resolverAnswer = some("CORP\alice")
+    resolverAnswer = some("CORP\\alice")
     let before = ledger.decide(alicePrincipal, resolverAnswer, 1_000,
       captureEnabled = false)
     check before.refusal == ""
@@ -287,33 +287,44 @@ suite "observation_store_users":
     check ledger.pending(bob, 2_000).statement == ""   # never seen
     let owed = ledger.pending(alice, 2_000)
     check owed.statement.len > 0
-    check owed.name == some("CORP\alice")
+    check owed.name == some("CORP\\alice")
     check store.runStatement(owed.statement)
     ledger.confirm(owed.principal, owed.name)
     check ledger.unrecorded().len == 0
     check ledger.pending(alice, 3_000).statement == ""
-    check store.userRow(alice).get.name == some("CORP\alice")
+    check store.userRow(alice).get.name == some("CORP\\alice")
     check store.userRow(alice).get.firstSeenAtUnixMillis == 2_000
     # Recorded now: a later Hello with the same name writes nothing.
     check ledger.decide(alicePrincipal, resolverAnswer, 4_000,
       captureEnabled = true).statement == ""
+    # AN UPSERT THE WRITER GAVE UP ON (`takeAbandonedOwners`): the owner is
+    # owed again, with the name it was last confirmed under.
+    ledger.unconfirm(alice)
+    check ledger.unrecorded() == @[alice]
+    let reowed = ledger.pending(alice, 4_500)
+    check reowed.name == some("CORP\\alice")
+    ledger.unconfirm(bob)   # never seen: nothing to do
+    check ledger.unrecorded() == @[alice]
+    let again = ledger.pending(alice, 4_500)
+    ledger.confirm(again.principal, again.name)
+    check ledger.unrecorded().len == 0
 
     # SEEDED AFTER A SIGHTING -- the store installed once verification
     # passes. Same name as stored: nothing owed. Different name: the rename
     # is owed and written.
     var sameName = initOwnerLedger()
-    discard sameName.decide(alicePrincipal, some("CORP\alice"), 5_000,
+    discard sameName.decide(alicePrincipal, some("CORP\\alice"), 5_000,
       captureEnabled = false)
     sameName.seed(store.readUsers())
     check sameName.unrecorded().len == 0
     var renamed = initOwnerLedger()
-    discard renamed.decide(alicePrincipal, some("CORP\alice.smith"), 6_000,
+    discard renamed.decide(alicePrincipal, some("CORP\\alice.smith"), 6_000,
       captureEnabled = false)
     renamed.seed(store.readUsers())
     check renamed.unrecorded() == @[alice]
     let rename = renamed.pending(alice, 7_000)
     check store.runStatement(rename.statement)
-    check store.userRow(alice).get.name == some("CORP\alice.smith")
+    check store.userRow(alice).get.name == some("CORP\\alice.smith")
     check store.userRow(alice).get.nameUpdatedAtUnixMillis == some(7_000'i64)
     check store.userRow(alice).get.firstSeenAtUnixMillis == 2_000
 
