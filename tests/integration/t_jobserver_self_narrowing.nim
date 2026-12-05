@@ -7,7 +7,8 @@
 ## step) keeps a whole idle host from other work: four concurrent
 ## `runquota jobserver --width 1:8 -- sleep 3` on 8 CPUs ran one after
 ## another, at +0, +3, +6 and +9 s. Against a daemon that lets a lease's
-## holder lower its own target (protocol minor 16, `LeaseNarrow`), the bridge
+## holder lower its own target (protocol minor `ClientNarrowMinor`,
+## `LeaseNarrow`), the bridge
 ## narrows itself while at least half of its tokens have sat unused in the
 ## FIFO for one resize poll -- to its minimum plus the tokens in use -- and
 ## asks to grow again when every token is out and a reader has been waiting
@@ -30,10 +31,35 @@
 ##    its minimum plus that token (2), never to 1, both jobs run their whole
 ##    time side by side, and neither is signalled.
 ## 4. AN OLDER DAEMON CHANGES NOTHING: with the bridge told the daemon is at
-##    minor 15 (`RUNQUOTA_TEST_ASSUME_DAEMON_MINOR`, the gate it consults is
-##    the same comparison as `supportsClientNarrowing`), an idle bridge keeps
-##    its whole width, and two concurrent idle bridges run one after the
+##    the minor below `ClientNarrowMinor` (`RUNQUOTA_TEST_ASSUME_DAEMON_MINOR`;
+##    the gate it consults is the same comparison as
+##    `supportsClientNarrowing`), an idle bridge keeps its whole width, and two concurrent idle bridges run one after the
 ##    other, as before.
+## 5. GROWTH BACKS OFF WHEN ITS TOKENS GO UNUSED, on Linux too: ninja keeps
+##    the FIFO open and sleeps in `ppoll` while it wants no token, so it
+##    reads as a waiting reader. Over three `sleep 8` edges the bridge asks
+##    to grow at most about log2(8 s / poll) times, not every two polls (33
+##    times at the first implementation). The same for a make holding its
+##    tokens with demand guessed as on macOS
+##    (`RUNQUOTA_TEST_GUESS_DEMAND=1`): holding tokens is not taking one
+##    from a grow, so it does not reset the backoff.
+## 6. THE READER CHECK IS CHEAP: at full width no grow can be asked, so the
+##    bridge does not walk `/proc`. A make running eight jobs of 64 threads
+##    each costs the bridge near zero CPU (4.41 s over 15 s when it walked
+##    every 20 ms).
+## 7. THE FIFO IS FOUND BY DEVICE AND INODE: with TMPDIR a symlink, a
+##    narrowed make still grows back (it never did when the bridge compared
+##    the paths the command's descriptors name).
+## 8. A LOST DAEMON GIVES THE WIDTH BACK TO THE COMMAND: a bridge narrowed
+##    to 1 that loses its daemon writes its withheld tokens back up to its
+##    grant, so the make that starts afterwards runs eight jobs at once.
+## 9. A CLAMPED NARROWING IS NOT RESENT: with a sub-lease of 3 CPUs held
+##    from the bridge's lease, the daemon clamps its narrowing to 3, and
+##    over 2.5 s of idle tokens the bridge asks for it once (about 25 times
+##    when it resent it every poll).
+## 10. NARROWING FREES CPU ONLY: narrowed to 1, the lease still charges the
+##    memory it was granted (8 slots of 512 MiB). The daemon does this; the
+##    case guards it from a bridge that would ask for memory back.
 ##
 ## Linux and macOS: Linux observes "a reader waiting for a token" through
 ## `/proc`; macOS cannot, and takes every token being out for a poll as one.
@@ -49,6 +75,12 @@
 ## this test holds low, so the shared host's real pressure cannot stop the
 ## widening case 2 relies on.
 ##
+## One test knob, not a mock: `RUNQUOTA_TEST_GUESS_DEMAND=1` makes a Linux
+## bridge guess demand as a macOS bridge does (every token out for a poll),
+## so the macOS rule runs against a real daemon and make on a host where
+## runquota's development shell can be entered. The bridge says on stderr
+## that it applied the knob, and the case checks that it did.
+##
 ## ISOLATION. One private daemon per case, on its own socket inside a fresh
 ## 0700 directory with `RUNQUOTA_ENDPOINT_SCOPE=private`; the bridges run
 ## with that endpoint in their environment. Only processes this file started
@@ -57,9 +89,12 @@
 when defined(linux) or defined(macosx):
   import std/[algorithm, json, monotimes, os, osproc, streams, strtabs,
     strutils, times, unittest]
+  when defined(linux):
+    from std/posix import sysconf, SC_CLK_TCK
 
   import runquota_client
   import runquota_core
+  import runquota_protocol
   import daemon_binary
   import private_daemon_fixture
 
@@ -294,14 +329,15 @@ when defined(linux) or defined(macosx):
       check ended == 2
       check peak(evs) == 2
 
-    test "against a daemon below minor 16 an idle bridge keeps its width":
+    test "against a daemon below client narrowing an idle bridge keeps " &
+        "its width":
       var daemon = startDaemon("rqjsn4")
       defer: daemon.stop()
       var client = connectDefault()
       defer: client.close()
       let env = newStringTable(modeCaseSensitive)
       for key, value in daemon.env: env[key] = value
-      env["RUNQUOTA_TEST_ASSUME_DAEMON_MINOR"] = "15"
+      env["RUNQUOTA_TEST_ASSUME_DAEMON_MINOR"] = $(ClientNarrowMinor - 1)
       let log = daemon.root / "steps.log"
       var first = startBridge(env, daemon.root, stampedSleep(log, "1", "2"))
       check waitFor(proc (): bool = client.targetOfOnlyBridge() == 8000, 5)
@@ -327,3 +363,215 @@ when defined(linux) or defined(macosx):
       if starts.len == 2 and ends.len == 2:
         # One after the other, as before self-narrowing.
         check starts[1] >= ends[0]
+
+  proc linesSaying(output, what: string): int =
+    for line in output.splitLines():
+      if what in line: inc result
+
+  suite "runquota jobserver: growth backs off, and the reader check is cheap":
+    prerequisite findExe("make").len > 0,
+      "make is not on PATH (it is in the development shell)"
+
+    test "under ninja, whose wait on the FIFO is not demand, the bridge " &
+        "asks to grow about log2(8 s / poll) times in 8 s":
+      prerequisite findExe("ninja").len > 0,
+        "ninja is not on PATH (it is in the development shell)"
+      var daemon = startDaemon("rqjsn5")
+      defer: daemon.stop()
+      let dir = daemon.root / "ninja"
+      createDir(dir)
+      writeFile(dir / "build.ninja", "rule s\n  command = sleep 8\n" &
+        "build a: s\nbuild b: s\nbuild c: s\n")
+      var bridge = startBridge(daemon.env, dir, ["ninja"])
+      defer: bridge.close()
+      var output = ""
+      check bridge.finish("bridge", output) == 0
+      let grows = output.linesSaying("asked to grow")
+      echo "    measured: ", grows, " grow requests, ",
+        output.linesSaying("narrowed itself"), " narrowings"
+      # log2(8000 / 100) is about 6.3, plus the first ask, which waits for
+      # nothing. Without the backoff: 33.
+      check grows <= 8
+
+    test "with demand guessed (as on macOS), a make holding its tokens " &
+        "does not reset the backoff":
+      var daemon = startDaemon("rqjsn6")
+      defer: daemon.stop()
+      let env = newStringTable(modeCaseSensitive)
+      for key, value in daemon.env: env[key] = value
+      env["RUNQUOTA_TEST_GUESS_DEMAND"] = "1"
+      let dir = daemon.root / "make"
+      makeProject(dir, daemon.root / "jobs.log", ["8", "8"])
+      var bridge = startBridge(env, dir, ["make"])
+      defer: bridge.close()
+      var output = ""
+      check bridge.finish("bridge", output) == 0
+      check output.linesSaying("RUNQUOTA_TEST_GUESS_DEMAND=1 applied") == 1
+      let grows = output.linesSaying("asked to grow")
+      echo "    measured: ", grows, " grow requests, ",
+        output.linesSaying("narrowed itself"), " narrowings"
+      check grows <= 8
+
+    test "with a narrowed bridge's TMPDIR a symlink, make still grows back":
+      var daemon = startDaemon("rqjsn7")
+      defer: daemon.stop()
+      let real = daemon.root / "realtmp"
+      createDir(real)
+      createSymlink(real, daemon.root / "linktmp")
+      let env = newStringTable(modeCaseSensitive)
+      for key, value in daemon.env: env[key] = value
+      env["TMPDIR"] = daemon.root / "linktmp"
+      let dir = daemon.root / "make"
+      let log = daemon.root / "jobs.log"
+      var sleeps: seq[string] = @[]
+      for _ in 1 .. 8: sleeps.add "2"
+      makeProject(dir, log, sleeps)
+      let started = nowNanos()
+      var bridge = startBridge(env, dir, ["sh", "-c", "sleep 1.5; exec make"])
+      defer: bridge.close()
+      check bridge.finish("bridge") == 0
+      let wallMillis = (nowNanos() - started) div 1_000_000
+      echo "    measured: ", wallMillis, " ms, peak ", peak(events(log))
+      check peak(events(log)) == 8
+      # 1.5 s idle, a poll or two to grow, one round of 2 s jobs.
+      check wallMillis <= 6000
+
+    test "a bridge that loses its daemon writes its withheld tokens back":
+      var daemon = startDaemon("rqjsn8")
+      defer: daemon.stop()
+      var client = connectDefault()
+      let dir = daemon.root / "make"
+      let log = daemon.root / "jobs.log"
+      var sleeps: seq[string] = @[]
+      for _ in 1 .. 8: sleeps.add "2"
+      makeProject(dir, log, sleeps)
+      # Make starts only once this case says so: after the daemon is gone,
+      # however long it takes to go.
+      let go = daemon.root / "go"
+      var bridge = startBridge(daemon.env, dir,
+        ["sh", "-c", "while [ ! -e " & go & " ]; do sleep 0.1; done; " &
+         "exec make"])
+      defer: bridge.close()
+      check waitFor(proc (): bool = client.targetOfOnlyBridge() == 1000, 5)
+      client.close()
+      # The daemon goes away while the bridge holds 1 of its grant of 8. It
+      # is the daemon this case started; `stop` (deferred) closes it.
+      daemon.process.terminate()
+      discard daemon.process.waitForExit(10_000)
+      check not daemon.process.running
+      # A few resize polls, so the bridge finds the daemon gone.
+      sleep(500)
+      check startedCount(log) == 0
+      writeFile(go, "")
+      var output = ""
+      check bridge.finish("bridge", output) == 0
+      check output.contains("cannot report the width")
+      # Back at its grant: make runs all eight at once, not one at a time.
+      check peak(events(log)) == 8
+
+    test "a narrowing the daemon clamped is not asked for again":
+      var daemon = startDaemon("rqjsn10")
+      defer: daemon.stop()
+      var client = connectDefault()
+      defer: client.close()
+      let dir = daemon.root / "make"
+      let log = daemon.root / "jobs.log"
+      var sleeps: seq[string] = @[]
+      for _ in 1 .. 8: sleeps.add "1"
+      makeProject(dir, log, sleeps)
+      # Make holds every token for a second, then the command idles 4 s.
+      var bridge = startBridge(daemon.env, dir,
+        ["sh", "-c", "make; sleep 4"])
+      defer: bridge.close()
+      check waitFor(proc (): bool = startedCount(log) == 8, 5)
+      let rows = client.bridgeLeases()
+      check rows.len == 1
+      check rows.len == 1 and rows[0]["width"]["target_milli"].getInt() == 8000
+      # A sub-lease of the bridge's lease, held by this test: the daemon
+      # clamps any narrowing of the bridge to the 3 CPUs it holds.
+      var session = client.registerSession("clamp-test", "1")
+      var sub = session.requestSubLeaseWaiting(
+        ParentLeaseRef(id: leaseId(uint64(rows[0]["id"].getBiggestInt())),
+          runId: client.daemonRunId), "sub", "",
+        milliCpu(3000), milliCpu(3000), bytes(0), pollMillis = 20,
+        maxPolls = 100)
+      check sub.active
+      # Make's jobs end; every token is idle: narrowed, and clamped to 3.
+      check waitFor(proc (): bool = client.targetOfOnlyBridge() == 3000, 5)
+      # Twenty-five resize polls with the tokens still idle above the clamp.
+      sleep(2500)
+      # Released while the bridge still holds its lease. A narrowing after
+      # this is to 1, which the count below does not include.
+      sub.release()
+      var output = ""
+      check bridge.finish("bridge", output) == 0
+      let narrowings = output.linesSaying("narrowed itself to 3 ")
+      echo "    measured: ", narrowings, " narrowings to the clamp"
+      # Asked once. Resending it every poll asked about 25 times.
+      check narrowings == 1
+
+    test "narrowing gives back CPU only: the memory granted stays charged":
+      var daemon = startDaemon("rqjsn11")
+      defer: daemon.stop()
+      var client = connectDefault()
+      defer: client.close()
+      var bridge = startBridge(daemon.env, daemon.root, ["sleep", "2"])
+      defer: bridge.close()
+      # 1:8 with no --memory: 512 MiB a slot at the preferred width.
+      let granted = 8 * 512 * 1024 * 1024
+      check waitFor(proc (): bool = client.targetOfOnlyBridge() == 1000, 5)
+      # Wait for the charge to follow the target, then look at the memory.
+      var cpu, memory = -1
+      check waitFor(proc (): bool =
+        let rows = client.bridgeLeases()
+        if rows.len == 1:
+          cpu = rows[0]["resources"]["cpu_milli"].getInt()
+          memory = rows[0]["resources"]["memory_bytes"].getInt()
+        cpu == 1000, 5)
+      echo "    measured: narrowed to ", cpu, " mCPU, memory ", memory
+      check memory == granted
+      check bridge.finish("bridge") == 0
+
+  when defined(linux):
+    proc cpuSecondsOf(pid: int): float =
+      ## User plus system CPU of `pid` so far (`/proc/<pid>/stat` fields 14
+      ## and 15, after the parenthesised command name), or -1 once it is gone.
+      let stat = try: readFile("/proc/" & $pid & "/stat") except IOError: ""
+      let close = stat.rfind(')')
+      if close < 0: return -1.0
+      let fields = stat[close + 2 .. ^1].splitWhitespace()
+      # fields[0] is the state, field 3 of the file; utime is field 14.
+      let ticks = parseInt(fields[11]) + parseInt(fields[12])
+      float(ticks) / float(sysconf(SC_CLK_TCK))
+
+    suite "runquota jobserver: the reader check costs nothing at full width":
+      prerequisite findExe("make").len > 0 and findExe("python3").len > 0,
+        "make or python3 is not on PATH (both are in the development shell)"
+
+      test "a full-width make of 8 jobs of 64 threads keeps the bridge's " &
+          "CPU near zero":
+        var daemon = startDaemon("rqjsn9")
+        defer: daemon.stop()
+        let dir = daemon.root / "make"
+        createDir(dir)
+        var rules = ""
+        var targets: seq[string] = @[]
+        for k in 1 .. 8:
+          targets.add "t" & $k
+          rules.add "t" & $k & ":\n\t@python3 -c \"import threading,time; " &
+            "[threading.Thread(target=time.sleep,args=(10,)).start() " &
+            "for _ in range(64)]\"\n"
+        writeFile(dir / "Makefile", "all: " & targets.join(" ") & "\n" &
+          rules & ".PHONY: all " & targets.join(" ") & "\n")
+        var bridge = startBridge(daemon.env, dir, ["make"])
+        defer: bridge.close()
+        var cpu = 0.0
+        while bridge.running:
+          let sample = cpuSecondsOf(bridge.processID)
+          if sample >= 0.0: cpu = sample
+          sleep(200)
+        check bridge.finish("bridge") == 0
+        echo "    measured: bridge CPU ", formatFloat(cpu, ffDecimal, 2),
+          " s over a 10 s full-width build"
+        # Walking /proc every 20 ms cost about 3 s here.
+        check cpu < 0.5

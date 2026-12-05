@@ -67,7 +67,8 @@
 ## step under a `1:8` bridge -- would otherwise hold a whole idle host from
 ## other work: four such bridges on 8 CPUs ran one after another. Against a
 ## daemon that lets a lease's holder lower its own target (protocol minor
-## 16, `supportsClientNarrowing`), a host lease's bridge therefore:
+## `ClientNarrowMinor`, `supportsClientNarrowing`), a host lease's bridge
+## therefore:
 ##   - narrows itself, while at least half of its tokens have sat unused in
 ##     the FIFO for one `ResizePollMillis`, to its minimum plus the tokens in
 ##     use (`narrowTo`). Only the target moves at once; the charge follows
@@ -84,13 +85,18 @@
 ## daemon narrows it. "A reader waiting" (`demandSeen`) is observed on
 ## Linux (`tokenReaderWaiting`, through `/proc`). macOS offers no way to see
 ## it, so there every token being out for the poll counts as a waiting
-## reader: a wrong guess costs one grow request, whose width is narrowed
-## back after one poll unused. So that a command that never reads a token
-## does not repeat that every two polls, growth backs off there
+## reader. Neither guess is certain (ninja holds the FIFO open and sleeps in
+## `ppoll` while it wants no token), so growth backs off everywhere
 ## (`GrowBackoff`): after a grow whose tokens were narrowed back unused, the
 ## next waits twice as long as the last, from one poll up to
-## `MaxGrowBackoffMillis`, and the wait resets once a token from a grow is
-## taken. Elsewhere the bridge does not narrow, because
+## `MaxGrowBackoffMillis`, and the wait resets only once the command takes a
+## token from a grow -- holds more than it held when the grow was asked. The
+## `/proc` walk runs only while a grow could be asked, at most once per poll.
+## Narrowing gives back CPU only: the memory reserved at the grant stays
+## charged. A narrowing the daemon clamped (to what the lease's sub-leases
+## hold) is not asked for again while the target stays where it was clamped.
+## A daemon lost while narrowed gets the withheld tokens written
+## back, up to the grant. Elsewhere the bridge does not narrow, because
 ## a narrowed make it could not see waiting would stay at its minimum for
 ## the rest of its run.
 ##
@@ -212,6 +218,10 @@ const
     ## which a test can lose the daemon at exactly that point. Clamped to
     ## `MaxMarkRunningDelayMillis`; said on stderr when applied.
   MaxMarkRunningDelayMillis = 10_000
+  GuessDemandTestVar = "RUNQUOTA_TEST_GUESS_DEMAND"
+    ## Test-only: "1" makes a Linux bridge guess demand as a macOS bridge
+    ## does (every token out for a poll), so the macOS rule can be driven
+    ## where it can be tested. Said on stderr when applied.
   AssumeDaemonMinorTestVar = "RUNQUOTA_TEST_ASSUME_DAEMON_MINOR"
     ## Test-only: a protocol minor the bridge takes the daemon to be at when
     ## it decides whether it may narrow itself, applied only when lower than
@@ -1541,12 +1551,15 @@ when defined(linux):
       if channel.len > 0 and channel.split('.')[0] in TokenWaitChannels:
         return true
 
-  proc holdsPath(pid, path: string): bool =
+  proc holdsFile(pid: string; device: Dev; inode: Ino): bool =
+    ## Whether `pid` has the file `device`/`inode` open. Compared by identity,
+    ## not by the path a descriptor names: that path is resolved, so a FIFO
+    ## made under a symlinked temporary directory would never match its own.
     for kind, fd in walkDir("/proc" / pid / "fd"):
-      try:
-        if expandSymlink(fd) == path: return true
-      except OSError:
-        discard
+      var info: Stat
+      if stat(fd.cstring, info) == 0 and info.st_dev == device and
+          info.st_ino == inode:
+        return true
 
   proc tokenReaderWaiting*(commandPid: int; fifoPath: string): bool =
     ## Whether a process of the command's tree waits to read a token: it has
@@ -1555,14 +1568,17 @@ when defined(linux):
     ## command down through `/proc/<pid>/task/<tid>/children`, never from the
     ## bridge, whose group guard is a forked helper that waits on a pipe of
     ## its own. A process that holds the FIFO and waits on something else in
-    ## the same `select` reads as waiting too; the cost of that is one grow
-    ## request, whose width goes back after one poll unused.
+    ## the same `select` or `poll` reads as waiting too -- ninja does, while
+    ## it wants no token -- which is why growth backs off (`GrowBackoff`).
+    var fifo: Stat
+    if stat(fifoPath.cstring, fifo) != 0:
+      return false
     var pending = @[$commandPid]
     var seen = 0
     while pending.len > 0 and seen < MaxTreeProcesses:
       let pid = pending.pop()
       inc seen
-      if sleepsOnPipeWait(pid) and holdsPath(pid, fifoPath):
+      if sleepsOnPipeWait(pid) and holdsFile(pid, fifo.st_dev, fifo.st_ino):
         return true
       for kind, task in walkDir("/proc" / pid / "task"):
         for child in readSmall(task / "children").splitWhitespace():
@@ -1592,37 +1608,43 @@ proc demandSeen*(evidence: ReaderEvidence; idle: int;
   of evidenceAllTokensOut: idle == 0
 
 const MaxGrowBackoffMillis* = 30_000
-  ## The longest a bridge that guesses demand (`evidenceAllTokensOut`) waits
-  ## between grow requests whose tokens went unused.
+  ## The longest a bridge waits between grow requests whose tokens went
+  ## unused.
 
 type
   GrowBackoff* = object
-    ## Spacing of grow requests where demand is guessed rather than seen
-    ## (macOS). Times are milliseconds on any monotonic clock.
+    ## Spacing of grow requests. Demand is never certain -- macOS guesses
+    ## it, and on Linux a reader seen waiting may want something else -- so
+    ## a grow whose tokens go unused makes the next one wait. Times are
+    ## milliseconds on any monotonic clock.
     waitMillis*: int ## the wait after the last unused grow; 0: none
     notBefore*: int64 ## the next grow may be asked from here on
     standing*: bool ## a grow was asked and none of its tokens taken yet
+    inUseAtGrow*: int ## the tokens in use when it was asked
 
 proc mayGrow*(backoff: GrowBackoff; nowMillis: int64): bool =
   ## Whether a grow may be asked now.
   nowMillis >= backoff.notBefore
 
-proc noteGrow*(backoff: var GrowBackoff) =
-  ## A grow was asked.
+proc noteGrow*(backoff: var GrowBackoff; inUse: int) =
+  ## A grow was asked while the command held `inUse` tokens.
   backoff.standing = true
+  backoff.inUseAtGrow = inUse
 
-proc noteGrowTokenTaken*(backoff: var GrowBackoff) =
-  ## The command took a token while a grow stood: the guess was right, so
-  ## the next one waits for nothing.
-  if backoff.standing:
+proc noteInUse*(backoff: var GrowBackoff; inUse: int) =
+  ## The command holds `inUse` tokens now. More than it held when the grow
+  ## standing was asked means it took one of the grow's: the demand was
+  ## real, so the next grow waits for nothing. Merely holding tokens it
+  ## already had does not count.
+  if backoff.standing and inUse > backoff.inUseAtGrow:
     backoff.standing = false
     backoff.waitMillis = 0
     backoff.notBefore = 0
 
 proc noteNarrowed*(backoff: var GrowBackoff; nowMillis: int64) =
   ## The bridge narrowed itself. With a grow standing, none of whose tokens
-  ## was taken, the guess was wrong: the next grow waits twice as long as
-  ## the last (one poll the first time), at most `MaxGrowBackoffMillis`.
+  ## was taken, the demand was not real: the next grow waits twice as long
+  ## as the last (one poll the first time), at most `MaxGrowBackoffMillis`.
   if backoff.standing:
     backoff.standing = false
     backoff.waitMillis =
@@ -1631,15 +1653,111 @@ proc noteNarrowed*(backoff: var GrowBackoff; nowMillis: int64) =
     backoff.notBefore = nowMillis + backoff.waitMillis
 
 type
-  SelfNarrowing = object
+  SelfNarrowing* = object
     ## The state of a bridge giving back width its command does not use
-    ## (the module header's GIVING UNUSED WIDTH BACK).
-    enabled: bool
-    minSlots, preferredSlots: int
-    idleSince: Option[MonoTime] ## since when half the tokens sat unused
-    waitingSince: Option[MonoTime] ## since when a reader waits, all out
+    ## (the module header's GIVING UNUSED WIDTH BACK). Times are
+    ## milliseconds on a monotonic clock; -1 is "not since anything".
+    enabled*: bool
+    evidence*: ReaderEvidence
+    minSlots*, preferredSlots*: int
+    idleSince: int64 ## since when half the tokens sat unused
+    waitingSince: int64 ## since when demand has been seen
+    lastLook: int64 ## when the reader check last ran
     growAsked: bool ## a grow request stands since the last narrowing
-    backoff: GrowBackoff ## used only where demand is guessed
+    clampedTo: int ## the target a narrowing was last clamped to; 0: none
+    backoff*: GrowBackoff
+  DemandAction* = enum
+    demandNone
+    demandNarrow ## ask `narrowTo(slots)`
+    demandGrow ## ask `requestGrow(slots)`
+  DemandStep* = object
+    action*: DemandAction
+    slots*: int
+
+proc initSelfNarrowing*(minSlots, preferredSlots: int;
+                        evidence: ReaderEvidence): SelfNarrowing =
+  ## Narrowing state for a bridge of range `minSlots`..`preferredSlots`,
+  ## enabled unless `evidence` is `evidenceNone`.
+  SelfNarrowing(enabled: evidence != evidenceNone, evidence: evidence,
+    minSlots: max(1, minSlots), preferredSlots: max(preferredSlots, minSlots),
+    idleSince: -1, waitingSince: -1, lastLook: -1)
+
+proc decideDemand*(narrowing: var SelfNarrowing; tokens, idle, target: int;
+                   nowMillis: int64;
+                   readerWaiting: proc (): bool): DemandStep =
+  ## One look at how the command uses its tokens, while the width held is
+  ## the target (`tokens` served besides the implicit one, `idle` of them in
+  ## the FIFO): narrow when at least half have sat unused for one
+  ## `ResizePollMillis`; ask to grow when demand (`demandSeen`) has held
+  ## that long, no grow stands, the target is below the preferred width and
+  ## the backoff allows it. `readerWaiting` (the `/proc` walk) runs only then,
+  ## and at most once per poll. A grow returned is taken as asked; a
+  ## narrowing returned is settled by `noteNarrowAnswer`. Nothing while
+  ## `enabled` is off.
+  if not narrowing.enabled:
+    return
+  let poll = ResizePollMillis
+  let inUse = max(0, tokens - idle)
+  narrowing.backoff.noteInUse(inUse)
+  if idleEnoughToNarrow(tokens, idle):
+    if narrowing.idleSince < 0:
+      narrowing.idleSince = nowMillis
+    elif nowMillis - narrowing.idleSince >= poll:
+      narrowing.idleSince = -1
+      let wanted = narrowedSlots(narrowing.minSlots, tokens, idle)
+      # Only ever lower: a narrowing at or above the target in force is not
+      # a no-op to rely on (it may withdraw a standing grow request). And not
+      # again while the target is the one the daemon clamped the last
+      # narrowing to: it would answer the same. A target moved since (a
+      # grow, or the daemon narrowing it) may be narrowed again.
+      if wanted < target and target != narrowing.clampedTo:
+        return DemandStep(action: demandNarrow, slots: wanted)
+  else:
+    narrowing.idleSince = -1
+  if narrowing.growAsked or idle != 0 or
+      target >= narrowing.preferredSlots or
+      not narrowing.backoff.mayGrow(nowMillis):
+    narrowing.waitingSince = -1
+    return
+  var waiting = false
+  case narrowing.evidence
+  of evidenceNone:
+    return
+  of evidenceAllTokensOut:
+    waiting = demandSeen(evidenceAllTokensOut, idle, false)
+  of evidenceObservedReader:
+    if narrowing.lastLook >= 0 and nowMillis - narrowing.lastLook < poll:
+      return # between looks, demand stands as last seen
+    narrowing.lastLook = nowMillis
+    waiting = demandSeen(evidenceObservedReader, idle, readerWaiting())
+  if not waiting:
+    narrowing.waitingSince = -1
+  elif narrowing.waitingSince < 0:
+    narrowing.waitingSince = nowMillis
+  elif nowMillis - narrowing.waitingSince >= poll:
+    narrowing.waitingSince = -1
+    narrowing.growAsked = true
+    narrowing.backoff.noteGrow(inUse)
+    result = DemandStep(action: demandGrow, slots: narrowing.preferredSlots)
+
+proc noteNarrowAnswer*(narrowing: var SelfNarrowing; asked, inForce: int;
+                       nowMillis: int64) =
+  ## The daemon answered a narrowing to `asked` with the target `inForce`.
+  ## A standing grow ends (and backs off, if its tokens went unused); a
+  ## target clamped above what was asked is not asked for again.
+  narrowing.growAsked = false
+  narrowing.backoff.noteNarrowed(nowMillis)
+  if inForce > asked:
+    narrowing.clampedTo = inForce
+
+proc readerEvidenceFor(): ReaderEvidence =
+  ## The platform's evidence, or `evidenceAllTokensOut` on Linux when
+  ## `GuessDemandTestVar` is "1", so a test can drive the macOS rule there.
+  result = PlatformReaderEvidence
+  if getEnv(GuessDemandTestVar) == "1" and
+      result == evidenceObservedReader:
+    say("runquota jobserver: test knob " & GuessDemandTestVar & "=1 applied")
+    result = evidenceAllTokensOut
 
 proc daemonMinorForNarrowing(client: RunQuotaClient): uint16 =
   ## The daemon's protocol minor, or `AssumeDaemonMinorTestVar` when that is
@@ -1661,92 +1779,59 @@ proc selfNarrowingFor(client: RunQuotaClient; options: JobserverOptions;
   ## Whether and how a resizable HOST lease's bridge narrows itself. Off
   ## against a daemon older than client-initiated narrowing, and where a
   ## waiting reader cannot be observed; said once, under `--verbose`.
-  result = SelfNarrowing(minSlots: max(1, options.minWidth),
-    preferredSlots: max(preferredSlots, options.minWidth))
   let minor = client.daemonMinorForNarrowing()
   if minor < ClientNarrowMinor:
     if options.verbose:
       say("runquota jobserver: the daemon (protocol minor " & $minor &
         ") predates client-initiated narrowing; the lease keeps its " &
         "target until the daemon narrows it")
-  elif PlatformReaderEvidence == evidenceNone:
-    if options.verbose:
-      say("runquota jobserver: a reader waiting for a token cannot be " &
-        "observed on this platform; the lease keeps its target until the " &
-        "daemon narrows it")
-  else:
-    result.enabled = true
+    return initSelfNarrowing(options.minWidth, preferredSlots, evidenceNone)
+  let evidence = readerEvidenceFor()
+  if evidence == evidenceNone and options.verbose:
+    say("runquota jobserver: a reader waiting for a token cannot be " &
+      "observed on this platform; the lease keeps its target until the " &
+      "daemon narrows it")
+  initSelfNarrowing(options.minWidth, preferredSlots, evidence)
 
 proc monoMillis(at: MonoTime): int64 =
-  ## `at` in milliseconds, for `GrowBackoff`.
+  ## `at` in milliseconds, for `SelfNarrowing`.
   at.ticks div 1_000_000
 
 when defined(posix):
   proc followDemand(narrowing: var SelfNarrowing; lease: var RunQuotaLease;
                     fifo: JobserverFifo; commandPid: int; target: var int;
                     verbose: bool; now: MonoTime) =
-    ## One look at how the command uses its tokens, while the width held is
-    ## the target (no resize is owed): narrow when at least half of them have
-    ## sat unused for one `ResizePollMillis`, ask to grow when every one is
-    ## out and a reader has waited that long. Raises the client's transport
-    ## errors, as `reportResized` does.
-    let poll = initDuration(milliseconds = ResizePollMillis)
+    ## `decideDemand` over the FIFO, and the request it asks for. Raises the
+    ## client's transport errors, as `reportResized` does. A narrowing gives
+    ## back CPU only: the memory reserved at the grant stays charged.
     let tokens = fifo.served
     let idle = fifo.idleTokens()
-    if idleEnoughToNarrow(tokens, idle):
-      if narrowing.idleSince.isNone:
-        narrowing.idleSince = some(now)
-      elif now - narrowing.idleSince.get() >= poll:
-        narrowing.idleSince = none(MonoTime)
-        let wanted = narrowedSlots(narrowing.minSlots, tokens, idle)
-        # Only ever lower: a narrowing at or above the target in force is
-        # not a no-op to rely on (it may withdraw a standing grow request).
-        if wanted < target:
-          let answer = lease.narrowTo(milliCpu(uint32(wanted) * 1000'u32))
-          let inForce = slotsForTarget(answer.cpuTargetMilli)
-          if verbose:
-            say("runquota jobserver: lease " & $lease.id.value & " narrowed " &
-              "itself to " & $inForce & " (" & $idle & " of " & $tokens &
-              " tokens unused)")
-          target = inForce
-          narrowing.growAsked = false
-          narrowing.backoff.noteNarrowed(monoMillis(now))
-    else:
-      narrowing.idleSince = none(MonoTime)
-    # Where demand is guessed, a token of a grow taken shows the guess was
-    # right (`GrowBackoff`).
-    when PlatformReaderEvidence == evidenceAllTokensOut:
-      if tokens > 0 and idle < tokens:
-        narrowing.backoff.noteGrowTokenTaken()
-    # The /proc walk only where it is the evidence, and only once every
-    # token is out.
-    let readerWaiting =
-      when PlatformReaderEvidence == evidenceObservedReader:
-        idle == 0 and tokenReaderWaiting(commandPid, fifo.path)
-      else: false
-    let backedOff =
-      when PlatformReaderEvidence == evidenceAllTokensOut:
-        not narrowing.backoff.mayGrow(monoMillis(now))
-      else: false
-    if not narrowing.growAsked and not backedOff and
-        target < narrowing.preferredSlots and
-        demandSeen(PlatformReaderEvidence, idle, readerWaiting):
-      if narrowing.waitingSince.isNone:
-        narrowing.waitingSince = some(now)
-      elif now - narrowing.waitingSince.get() >= poll:
-        narrowing.waitingSince = none(MonoTime)
-        let answer = lease.requestGrow(
-          milliCpu(uint32(narrowing.preferredSlots) * 1000'u32))
-        narrowing.growAsked = true
-        narrowing.backoff.noteGrow()
-        let inForce = slotsForTarget(answer.cpuTargetMilli)
-        if verbose:
-          say("runquota jobserver: lease " & $lease.id.value & " asked to " &
-            "grow to " & $narrowing.preferredSlots & " (every token out, a " &
-            "reader waiting); target " & $inForce)
-        target = inForce
-    else:
-      narrowing.waitingSince = none(MonoTime)
+    let nowMillis = monoMillis(now)
+    let path = fifo.path
+    let step = narrowing.decideDemand(tokens, idle, target, nowMillis,
+      proc (): bool =
+        when defined(linux): tokenReaderWaiting(commandPid, path)
+        else: false)
+    case step.action
+    of demandNone:
+      discard
+    of demandNarrow:
+      let answer = lease.narrowTo(milliCpu(uint32(step.slots) * 1000'u32))
+      let inForce = slotsForTarget(answer.cpuTargetMilli)
+      narrowing.noteNarrowAnswer(step.slots, inForce, nowMillis)
+      if verbose:
+        say("runquota jobserver: lease " & $lease.id.value & " narrowed " &
+          "itself to " & $inForce & " (" & $idle & " of " & $tokens &
+          " tokens unused)")
+      target = inForce
+    of demandGrow:
+      let answer = lease.requestGrow(milliCpu(uint32(step.slots) * 1000'u32))
+      let inForce = slotsForTarget(answer.cpuTargetMilli)
+      if verbose:
+        say("runquota jobserver: lease " & $lease.id.value & " asked to " &
+          "grow to " & $step.slots & " (every token out, a reader " &
+          "waiting); target " & $inForce)
+      target = inForce
 
   proc followLeaseWidth(child: var LaunchedProcess; lease: var RunQuotaLease;
                         fifo: var JobserverFifo; grantedSlots: int;
@@ -1767,6 +1852,11 @@ when defined(posix):
       # A stopped command returns no tokens and the width it holds stays
       # reported: the job, and its lease, still exist.
       jobTurn(child, job, guard)
+      # A lost daemon can neither narrow the lease nor grow it back, so the
+      # tokens withheld by a narrowing go back to the command, up to the
+      # width it was granted.
+      if daemonLost and target < grantedSlots:
+        target = grantedSlots
       let held = fifo.served + 1
       if held < target:
         discard fifo.issueTokens(target - held)
@@ -1787,7 +1877,7 @@ when defined(posix):
               failure.msg & "); no longer narrowing it")
         except OSError, IOError:
           # As for a report below, and said the same way: the daemon went
-          # away, so the width held stays and the command finishes.
+          # away, so the command keeps (or gets back) its width and finishes.
           let failure = getCurrentException()
           daemonLost = true
           if verbose:

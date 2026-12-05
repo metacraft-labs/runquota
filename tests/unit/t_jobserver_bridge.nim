@@ -3,9 +3,17 @@
 ## removed from make and ninja, joining an inherited bridge, `--mem` sizes,
 ## `RUNQUOTA_PARENT_LEASE` parsing and the `RequestSubLease` codec.
 ##
-## NO MOCKS: every case is a value in and a value out. The behaviour against
-## real tools and a real daemon is in `tests/integration/t_jobserver_command.nim`
-## and `tests/integration/t_sub_lease_admission.nim`.
+## NO MOCKS, EXCEPT ONE MODEL, JUSTIFIED: every case is a value in and a
+## value out. The self-narrowing decisions (`decideDemand`) are driven tick
+## by tick against a small model of a free host (a grow granted at once, a
+## narrowing clamped to the minimum) and of a command holding a fixed number
+## of tokens. Only that model can run minutes of polls in microseconds and
+## count exactly how often the reader check ran; the function under test is
+## the one the bridge calls, and the same behaviour against a real daemon,
+## make and ninja is in `tests/integration/t_jobserver_self_narrowing.nim`.
+## The rest against real tools and a real daemon is in
+## `tests/integration/t_jobserver_command.nim` and
+## `tests/integration/t_sub_lease_admission.nim`.
 import std/[options, os, osproc, posix, strutils, unittest]
 
 import runquota_client
@@ -236,7 +244,7 @@ suite "giving unused width back":
   test "growth backs off: each unused grow doubles the wait, up to 30 s":
     var backoff: GrowBackoff
     check backoff.mayGrow(0)
-    backoff.noteGrow()
+    backoff.noteGrow(0)
     # Narrowed back with none of its tokens taken: wait one poll.
     backoff.noteNarrowed(1_000)
     check backoff.waitMillis == ResizePollMillis
@@ -244,7 +252,7 @@ suite "giving unused width back":
     check backoff.mayGrow(1_000 + ResizePollMillis)
     var expected = ResizePollMillis
     for _ in 1 .. 20:
-      backoff.noteGrow()
+      backoff.noteGrow(0)
       backoff.noteNarrowed(5_000)
       expected = min(expected * 2, MaxGrowBackoffMillis)
       check backoff.waitMillis == expected
@@ -258,67 +266,158 @@ suite "giving unused width back":
     check backoff.waitMillis == 0
     check backoff.mayGrow(1_000)
 
-  test "the wait resets as soon as a token from a grow is taken":
+  test "only a token taken from the grow resets the wait, not tokens held":
     var backoff: GrowBackoff
     for _ in 1 .. 6:
-      backoff.noteGrow()
+      backoff.noteGrow(2)
       backoff.noteNarrowed(0)
     check backoff.waitMillis == ResizePollMillis * 32
-    backoff.noteGrow()
-    backoff.noteGrowTokenTaken()
+    # The command held 2 when the grow was asked and still holds 2: it took
+    # none of the grow's tokens.
+    backoff.noteGrow(2)
+    backoff.noteInUse(2)
+    backoff.noteInUse(1)
+    check backoff.standing
+    backoff.noteNarrowed(1_000)
+    check backoff.waitMillis == ResizePollMillis * 64
+    # It holds 3 after this grow: one of the grow's was taken.
+    backoff.noteGrow(2)
+    backoff.noteInUse(3)
+    check not backoff.standing
     check backoff.waitMillis == 0
     check backoff.mayGrow(0)
-    # The grow was used, so narrowing afterwards (the work ended) starts
-    # no wait, and the next unused grow waits one poll again.
+    # The grow was used, so narrowing afterwards (the work ended) starts no
+    # wait, and the next unused grow waits one poll again.
     backoff.noteNarrowed(10_000)
     check backoff.mayGrow(10_000)
-    backoff.noteGrow()
+    backoff.noteGrow(0)
     backoff.noteNarrowed(20_000)
     check backoff.waitMillis == ResizePollMillis
-    # A token taken with no grow standing changes nothing.
-    backoff.noteGrowTokenTaken()
+    # More in use with no grow standing changes nothing.
+    backoff.noteInUse(5)
     check backoff.waitMillis == ResizePollMillis
 
-  test "a command that never reads a token asks to grow about " &
-      "log2(30 s / poll) times per 30 s, on a host that is always free":
-    # The macOS bridge on a free host with `sleep` under it, tick by tick
-    # (`OwedPollMillis * 4`): every token out counts as demand, so after a
-    # poll of it the bridge asks to grow and is widened at once; the new
-    # tokens then sit unused, and after a poll of that it narrows back.
+  # THE DECISION PATH ITSELF (`decideDemand`), driven tick by tick as the
+  # bridge's loop drives it (`OwedPollMillis * 4`), against a model of a free
+  # host and of a command that holds `holds` tokens and never takes another:
+  # the daemon grants a grow at once, in the grow request's own pass, and
+  # clamps a narrowing to the minimum. The model, not a mock of any
+  # component: `decideDemand` is the function the bridge calls.
+  type Run = object
+    grows: seq[int] ## when each grow was asked, in ms
+    narrowings: int
+    looks: int ## how often the reader check ran
+
+  proc drive(evidence: ReaderEvidence; holds, millis: int;
+             readerWaits = true; startTarget = 8): Run =
     const Tick = 20
-    var backoff: GrowBackoff
-    var widened = false
-    var since = 0 # when the current condition began
-    var grows: seq[int] = @[]
+    var narrowing = initSelfNarrowing(1, 8, evidence)
+    var target = startTarget
+    var looks = 0
     var now = 0
-    while now < 120_000:
-      if widened:
-        # Every token idle: narrow after one poll of it.
-        if now - since >= ResizePollMillis:
-          backoff.noteNarrowed(now)
-          widened = false
-          since = now
-      else:
-        # Every token out: demand for one poll, then grow when allowed.
-        if now - since >= ResizePollMillis and backoff.mayGrow(now):
-          backoff.noteGrow()
-          grows.add now
-          widened = true
-          since = now
+    while now < millis:
+      let tokens = target - 1
+      let idle = max(0, tokens - holds)
+      let step = narrowing.decideDemand(tokens, idle, target, int64(now),
+        proc (): bool =
+          inc looks
+          readerWaits)
+      case step.action
+      of demandNone: discard
+      of demandNarrow:
+        let inForce = max(1, step.slots)
+        narrowing.noteNarrowAnswer(step.slots, inForce, int64(now))
+        target = inForce
+        inc result.narrowings
+      of demandGrow:
+        result.grows.add now
+        target = step.slots
       now += Tick
-    proc inWindow(fromMs: int): int =
-      for at in grows:
-        if at >= fromMs and at < fromMs + 30_000: inc result
+    result.looks = looks
+
+  proc inWindow(run: Run; fromMs: int): int =
+    for at in run.grows:
+      if at >= fromMs and at < fromMs + 30_000: inc result
+
+  test "a command that never reads a token asks to grow about " &
+      "log2(30 s / poll) times per 30 s, demand guessed as on macOS":
+    let run = drive(evidenceAllTokensOut, holds = 0, millis = 120_000)
+    checkpoint "grows at " & $run.grows
     # log2(30 s / 100 ms) is about 8.2; the first window also holds the
     # first ask, which waits for nothing.
-    checkpoint "grows at " & $grows
-    check inWindow(0) <= 10
-    check inWindow(0) >= 7
-    # Once at the cap, one ask per 30 s plus its two polls.
-    check inWindow(60_000) <= 1
-    check inWindow(90_000) <= 1
-    # Without the backoff the same loop asks about every 200 ms.
-    check grows.len < 20
+    check run.inWindow(0) <= 10
+    check run.inWindow(0) >= 7
+    # Once at the cap, one ask per 30 s plus its polls.
+    check run.inWindow(60_000) <= 1
+    check run.inWindow(90_000) <= 1
+    # Every grow went unused, and each was narrowed back.
+    check run.narrowings >= run.grows.len
+
+  test "a make holding 2 tokens, demand guessed as on macOS, backs off":
+    let run = drive(evidenceAllTokensOut, holds = 2, millis = 30_000)
+    checkpoint "grows at " & $run.grows
+    # Resetting on any token in use asked every two polls: about 75.
+    check run.grows.len <= 10
+
+  test "on Linux a reader that waits but wants no token (ninja) backs off":
+    let run = drive(evidenceObservedReader, holds = 2, millis = 30_000)
+    checkpoint "grows at " & $run.grows & ", " & $run.looks & " looks"
+    check run.grows.len <= 10
+    # The reader check ran at most once per poll, and only while a grow
+    # could be asked.
+    check run.looks <= 30_000 div ResizePollMillis
+    check run.looks > 0
+
+  test "at full width the reader check never runs":
+    # Every token held: nothing to narrow, and no grow can be asked.
+    let run = drive(evidenceObservedReader, holds = 7, millis = 10_000)
+    check run.looks == 0
+    check run.grows.len == 0
+    check run.narrowings == 0
+
+  test "a reader seen waiting grows the lease back after one poll":
+    # Narrowed to 1 first (nothing held), then the reader waits.
+    let run = drive(evidenceObservedReader, holds = 0, millis = 1_000)
+    check run.narrowings >= 1
+    check run.grows.len >= 1
+    # No reader waiting: narrowed, and never grown.
+    let quiet = drive(evidenceObservedReader, holds = 0, millis = 1_000,
+      readerWaits = false)
+    check quiet.narrowings == 1
+    check quiet.grows.len == 0
+
+  test "a narrowing the daemon clamped is not asked for again":
+    var narrowing = initSelfNarrowing(1, 8, evidenceObservedReader)
+    var asked = 0
+    var now = 0'i64
+    var target = 8
+    while now < 2_000:
+      # Seven tokens, all unused: narrowing to 1 is wanted every poll.
+      let step = narrowing.decideDemand(target - 1, target - 1, target, now,
+        proc (): bool = false)
+      if step.action == demandNarrow:
+        inc asked
+        # The daemon clamps it to 3 (what the lease's sub-leases hold).
+        narrowing.noteNarrowAnswer(step.slots, 3, now)
+        target = 3
+      now += 20
+    check asked == 1
+    # The daemon then narrows the lease below the clamp, for a waiter: a
+    # target it moved may be narrowed again, once.
+    target = 2
+    while now < 4_000:
+      let step = narrowing.decideDemand(target - 1, target - 1, target, now,
+        proc (): bool = false)
+      if step.action == demandNarrow:
+        inc asked
+        narrowing.noteNarrowAnswer(step.slots, 2, now)
+      now += 20
+    check asked == 2
+
+  test "no evidence, no narrowing and no growth":
+    let run = drive(evidenceNone, holds = 0, millis = 2_000)
+    check run.narrowings == 0
+    check run.grows.len == 0
 
   test "which evidence each platform has":
     when defined(linux):
