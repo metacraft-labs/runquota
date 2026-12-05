@@ -383,6 +383,72 @@ suite "giving unused width back":
       now += 20
     check asked == 2
 
+  test "a grow that RunQuota narrowed back may be asked for again":
+    # Narrowed to 1, a reader waits: the bridge asks to grow, and the free
+    # host widens it to 8 at once. The command takes every token.
+    var narrowing = initSelfNarrowing(1, 8, evidenceObservedReader)
+    var target = 1
+    var now = 0'i64
+    var grows: seq[int64] = @[]
+    proc tick(narrowing: var SelfNarrowing; target: var int; now: int64;
+              grows: var seq[int64]) =
+      # Every token out, a reader waiting.
+      let step = narrowing.decideDemand(target - 1, 0, target, now,
+        proc (): bool = true)
+      if step.action == demandGrow:
+        grows.add now
+        target = step.slots
+    while now < 1_000:
+      narrowing.tick(target, now, grows)
+      now += 20
+    check grows.len == 1
+    check target == 8
+    # RunQuota narrows the lent width back to 4 for a waiter. The work it
+    # waited for ends, and the command still wants every token it can get:
+    # the bridge asks again, rather than waiting on a grow it already had.
+    target = 4
+    let narrowedAt = now
+    while now < narrowedAt + 1_000:
+      narrowing.tick(target, now, grows)
+      now += 20
+    checkpoint "grows at " & $grows
+    check grows.len == 2
+    check target == 8
+    # The tokens of the first grow were taken, so no backoff applies: the
+    # second ask comes after one poll of demand, not later.
+    if grows.len == 2:
+      check grows[1] - narrowedAt <= 3 * ResizePollMillis
+
+  test "a re-armed grow whose tokens went unused still backs off":
+    # The command holds 1 token and never takes another, but a reader is
+    # seen waiting (ninja). Each grow is granted (8), looked at once with
+    # none of its tokens taken, and narrowed back to 2 by RunQuota for a
+    # waiter. The ask is re-armed each time, but waits out the backoff.
+    var narrowing = initSelfNarrowing(1, 8, evidenceObservedReader)
+    var target = 2
+    var now = 0'i64
+    var grows: seq[int64] = @[]
+    var grown = false
+    while now < 3_000:
+      let tokens = target - 1
+      let idle = tokens - 1
+      let step = narrowing.decideDemand(tokens, idle, target, now,
+        proc (): bool = true)
+      if grown:
+        # RunQuota takes the lent width back before the bridge narrows.
+        target = 2
+        grown = false
+      elif step.action == demandGrow:
+        grows.add now
+        target = step.slots
+        grown = true
+      now += 20
+    checkpoint "grows at " & $grows
+    # Re-armed: more than the one ask a bridge that never re-arms makes.
+    check grows.len >= 2
+    # Backed off: waits of 1, 2, 4, 8, 16 polls. Without it, about 20.
+    check grows.len <= 7
+
   test "no evidence, no narrowing and no growth":
     let run = drive(evidenceNone, holds = 0, millis = 2_000)
     check run.narrowings == 0

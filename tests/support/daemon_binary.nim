@@ -108,3 +108,40 @@ proc daemonPath*(): string =
   ## so the caller's `finally` stops it.
   discard cliPath()
   checkedBinary("runquotad")
+
+# THE LAUNCHER'S VARIABLES ARE NOT THE TEST'S. A suite run from inside
+# `runquota run`, `runquota jobserver`, an agent session or CI inherits what
+# those export to their children: `RUNQUOTA_STRICT` (refuse rather than run
+# unleased), a session group and its priority, a class, a parent lease, a
+# joined jobserver (`MAKEFLAGS` and the bridge's FIFO), a width and stats
+# key. The shipped binaries read every one of them, so a test that did not
+# set one would test the launcher's choice instead of its own: "no daemon:
+# the command runs unchanged" failed under `runquota run` because the
+# inherited `RUNQUOTA_STRICT=1` made the CLI refuse. Every test that runs
+# the binaries imports this module, so the variables are removed from the
+# test process here, once, at import -- before any test body runs and
+# before any fixture copies the environment. A test that wants one sets it
+# itself.
+#
+# Deliberately NOT removed: `RUNQUOTA_AGENT_SESSION_SCOPE`, which describes
+# the host's real cgroup layout and which the placement tests read to find
+# where they may write, and `RUNQUOTA_CGROUP_ROOT`, which the test runner
+# sets for the whole suite.
+const LauncherEnvironmentKeys* = ["RUNQUOTA_STRICT", "RUNQUOTA_SESSION",
+  "RUNQUOTA_SESSION_PRIORITY", "RUNQUOTA_SESSION_CACHE_TTL", "RUNQUOTA_CLASS",
+  "RUNQUOTA_PROJECT", "RUNQUOTA_ENTRY_POINT", "RUNQUOTA_QOS",
+  "RUNQUOTA_JOB_PRIORITY", "RUNQUOTA_PARENT_LEASE", "RUNQUOTA_BRIDGE_LEASE",
+  "RUNQUOTA_RUN_WIDTH", "RUNQUOTA_RUN_STATS_KEY", "RUNQUOTA_JOBSERVER_FIFO",
+  "RUNQUOTA_JOBSERVER_SEMAPHORE", "RUNQUOTA_JOBSERVER_TREE",
+  "RUNQUOTA_REPORT_STANDALONE", "RUNQUOTA_REPORT_ESTIMATE_SOURCE",
+  "MAKEFLAGS", "MFLAGS", "CARGO_MAKEFLAGS"]
+  ## Exported by a launcher, a session or a jobserver to the commands it
+  ## runs; removed from the test process at import.
+
+proc scrubLauncherEnvironment*() =
+  ## Removes `LauncherEnvironmentKeys` from this process's environment.
+  for key in LauncherEnvironmentKeys:
+    if existsEnv(key):
+      delEnv(key)
+
+scrubLauncherEnvironment()
