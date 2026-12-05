@@ -16,7 +16,7 @@
 ## The writer is a process-wide singleton, like the learned-estimate writer
 ## beside it, so these tests start and stop it in sequence within one file.
 
-import std/[os, strutils, times, unittest]
+import std/[options, os, strutils, times, unittest]
 
 import runquota_observation_store
 import sqlite_lock_holder
@@ -151,3 +151,31 @@ suite "observation_store_writer":
     check store.runQuery("select capture_completeness, dropped_observations" &
       " from " & runEndsTable & " where run_id = 'r1';") ==
       @[@["degraded", "5"]]
+
+  test "a failed batch is counted with the reason SQLite gave for it":
+    # THE REASON IS KEPT, NOT ONLY THE COUNT. An execution naming an owner
+    # with no `users` row is refused by `executions_owner_is_a_user`, which
+    # rolls the whole batch back. Until the writer kept `outcome.error`, the
+    # only trace was `write_failures: 1` and the reason surfaced only in a
+    # writer patched to print it. Mutation: dropping `outcome.error` again
+    # (`last write error` empty) fails the second check.
+    let dir = scratchDir("reason")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let store = seededStore(dir)
+    startObservationWriter(store.path, 1024)
+    check observationLastWriteError() == ""
+    var orphan = execution(1)
+    orphan.ownerUid = some(4242'i64)
+    check enqueueExecutionRow(orphan)
+    flushObservationWriter()
+    check observationWriteFailures() == 1
+    check "names no users row" in observationLastWriteError()
+    stopObservationWriter()
+    check store.readExecutions().len == 0
+    # A new writer starts with no failure and no reason.
+    startObservationWriter(store.path, 1024)
+    check observationWriteFailures() == 0
+    check observationLastWriteError() == ""
+    stopObservationWriter()

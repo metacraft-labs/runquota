@@ -851,6 +851,8 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
       "runquota observation store " & config.observationDbPath &
         ": host identity and hardware profile not recorded; capture disabled"
 
+proc recordOwedOwner(daemon: var RunQuotaDaemon; ownerId: int64)
+
 proc installCapture*(daemon: var RunQuotaDaemon; setup: sink CaptureSetup) =
   ## Hands the result of ``openCapture`` to the daemon. The caller holds
   ## whatever lock guards ``daemon``. From here on
@@ -865,6 +867,12 @@ proc installCapture*(daemon: var RunQuotaDaemon; setup: sink CaptureSetup) =
   # owners seen by THIS daemon; see `docs/database.md`, "When the endpoint
   # appears".
   daemon.owners.seed(setup.users)
+  # AND EVERY OWNER IT SAW BEFORE THEN IS STILL OWED ITS ROW. A Hello
+  # answered while the store was being verified remembered its principal
+  # but could write nothing; that connection may now register sessions and
+  # finish leases without ever saying Hello again.
+  for ownerId in daemon.owners.unrecorded():
+    daemon.recordOwedOwner(ownerId)
   # THE SAMPLER STARTED FROM ZERO LIVE LEASES (`startAmbientSampler`), but
   # `serve` grants leases while the store opens, so leases may already be
   # live. Republish the count here, under the same lock as every grant and
@@ -4018,6 +4026,10 @@ proc observationsJson(daemon: RunQuotaDaemon): string =
     "\"queued\":" & $observationsWritten() & "," &
     "\"dropped\":" & $observationsDropped() & "," &
     "\"write_failures\":" & $observationWriteFailures() & "," &
+    # WHY the latest failed batch failed, as SQLite said it: "" while
+    # `write_failures` is 0. A count alone said rows were lost and nothing
+    # about which constraint or which disk lost them.
+    "\"last_write_error\":" & jsonEscape(observationLastWriteError()) & "," &
     # RUN END RECORDS: written, and never written (the store refused every
     # attempt, or the writer was inactive). A lost one leaves its run
     # reading from its registration row alone.
@@ -4422,6 +4434,29 @@ proc observeHelloPeer*(connection: LocalConnection): HelloPeer =
   let identity = connection.peerIdentity()
   HelloPeer(identity: identity, ownerName: observePeerOwner(identity).name,
             namespaces: observePeerNamespaces(identity))
+
+proc recordOwedOwner(daemon: var RunQuotaDaemon; ownerId: int64) =
+  ## Queues the ``users`` row still owed for ``ownerId`` (``owners.pending``),
+  ## if any. Called when capture comes on, for every owner seen before it,
+  ## and AHEAD OF every row that names an owner: a connection whose Hello
+  ## was answered while capture was off -- the store still being verified --
+  ## has no other moment at which its owner's row would be written, and
+  ## without it every execution that connection finishes is refused by
+  ## ``executions_owner_is_a_user`` and lost with its whole batch.
+  ##
+  ## The row is enqueued before the caller's row and the writer drains
+  ## ``users`` first (``writer.nim``), so it is in the same batch or an
+  ## earlier one. A refusal at the door leaves the owner unrecorded, to be
+  ## tried again ahead of its next row.
+  if not daemon.observationCaptureEnabled:
+    return
+  let owed = daemon.owners.pending(ownerId, unixMillisNow())
+  if owed.statement.len > 0 and enqueueUserRecord(owed.statement):
+    daemon.owners.confirm(owed.principal, owed.name)
+
+proc recordOwedOwner(daemon: var RunQuotaDaemon; ownerId: Option[int64]) =
+  if ownerId.isSome:
+    daemon.recordOwedOwner(ownerId.get)
 
 proc noteOwner(daemon: var RunQuotaDaemon; principal: OwnerPrincipal;
                name: Option[string]): string =
@@ -5227,6 +5262,8 @@ proc captureObservation(daemon: var RunQuotaDaemon; lease: LeaseRow;
     let evicted = daemon.observationExecutionOrder[0]
     daemon.observationExecutionOrder.delete(0)
     daemon.observationExecutionIds.del(evicted)
+  # THE OWNER'S ROW FIRST, if it is still owed; see `recordOwedOwner`.
+  daemon.recordOwedOwner(ownerIdOf(lease.peer))
   let queued = enqueueExecutionRow(ExecutionRow(
     executionId: executionId,
     hostId: daemon.observationHostId,
@@ -5545,6 +5582,8 @@ proc captureDeferredBatch(daemon: var RunQuotaDaemon;
   if deferredObservationsRefusal(msg, contradictory).len > 0:
     return false
   daemon.observationsContradictory += uint64(contradictory)
+  # THE OWNER'S ROW FIRST, if it is still owed; see `recordOwedOwner`.
+  daemon.recordOwedOwner(ownerIdOf(context.peer))
   let runId = opaqueId("run-")
   let now = unixMillisNow()
   discard enqueueRunRow(RunRow(

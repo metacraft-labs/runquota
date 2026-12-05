@@ -127,6 +127,16 @@ var
     ## count that mixed the two would report one more observation per user
     ## than any lease produced.
   writerFailures = 0'i64
+  writerLastFailure: array[512, char]
+  writerLastFailureLen = 0
+    ## THE REASON THE LATEST FAILED BATCH GAVE, truncated to fit. A count
+    ## says rows were lost; only this says why -- a constraint, a full disk,
+    ## a store that would not open -- and before it existed the reason was
+    ## discarded and surfaced only in a writer patched to print it. A fixed
+    ## array, not a ``string``: it is written by the drain thread and read
+    ## by whichever thread asks, and a module-level ``string`` would be
+    ## freed by a thread that did not allocate it (see the head of this
+    ## module).
   writerQueued = 0'i64
   writerWritten = 0'i64
   writerStop = false
@@ -363,6 +373,25 @@ proc drainOnceSerialized() {.gcsafe.} =
     if ends.len > 0:
       writeRunEnds(path, ends)
 
+proc noteWriteFailureLocked(error: string): bool =
+  ## Records ``error`` as the latest failure's reason. Caller holds
+  ## ``writerLock``. Returns true for the FIRST failure since the writer
+  ## started, which the caller prints -- once, because a store that is
+  ## failing fails on every batch and an unbounded log is an outage of its
+  ## own (the learned-estimate writer's rule, ``noteEstimateWriteFailure``).
+  let reason = if error.len > 0: error else: "no reason given"
+  writerLastFailureLen = min(reason.len, writerLastFailure.len)
+  for i in 0 ..< writerLastFailureLen:
+    writerLastFailure[i] = reason[i]
+  writerFailures == 1
+
+proc reportFirstWriteFailure(what: string; error: string) =
+  echo "runquota observation store: a batch of " & what & " was not " &
+    "written: " & (if error.len > 0: error else: "no reason given") &
+    " (counted as write_failures, its reason kept as last_write_error in " &
+    "`runquota inspect observations`, and not printed again)"
+  flushFile(stdout)
+
 proc writeBatch(path: string; statements, tags: seq[string];
                 ownerStatements: int) {.gcsafe.} =
   ## One pass's rows, as one transaction, and their outcome recorded.
@@ -378,6 +407,7 @@ proc writeBatch(path: string; statements, tags: seq[string];
     # that ever stops being true, ``writerSettled`` and its broadcast have
     # to move into a ``finally`` before the raise is allowed.
     let outcome = appendStatementsAt(path, statements)
+    var first = false
     acquire(writerLock)
     try:
       if outcome.ok:
@@ -385,6 +415,7 @@ proc writeBatch(path: string; statements, tags: seq[string];
         writerOwnersWritten += int64(ownerStatements)
       else:
         writerFailures += 1
+        first = noteWriteFailureLocked(outcome.error)
         writerDropped += int64(statements.len - ownerStatements)
         writerOwnersLost += int64(ownerStatements)
         # AND EACH LOST ROW IS CHARGED TO ITS RUN, so the run's end record
@@ -397,6 +428,8 @@ proc writeBatch(path: string; statements, tags: seq[string];
       broadcast(writerSettledCond)
     finally:
       release(writerLock)
+    if first:
+      reportFirstWriteFailure($statements.len & " rows", outcome.error)
 
 proc writeRunEnds(path: string; ends: seq[string]) {.gcsafe.} =
   ## The end records taken in this pass, after the pass's rows have
@@ -491,6 +524,7 @@ proc startObservationWriter*(path: string; capacity = 1024) =
     writerOwnersWritten = 0
     writerOwnersLost = 0
     writerFailures = 0
+    writerLastFailureLen = 0
     writerQueued = 0
     writerWritten = 0
     writerSettled = 0
@@ -800,6 +834,17 @@ proc observationWriteFailures*(): int64 =
   acquire(writerLock)
   try:
     writerFailures
+  finally:
+    release(writerLock)
+
+proc observationLastWriteError*(): string =
+  ## Why the latest failed batch failed, as SQLite said it (truncated to 512
+  ## bytes); empty while ``observationWriteFailures`` is zero.
+  acquire(writerLock)
+  try:
+    result = newString(writerLastFailureLen)
+    for i in 0 ..< writerLastFailureLen:
+      result[i] = writerLastFailure[i]
   finally:
     release(writerLock)
 

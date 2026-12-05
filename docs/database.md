@@ -267,6 +267,9 @@ Two consequences, stated rather than discovered:
   during verification is judged against the owners seen by this daemon only;
   an owner-id collision with an owner recorded by an EARLIER daemon is refused
   from the moment the store is installed, not before.
+- **An owner first seen during verification is recorded when the store is
+  installed.** Its `users` row is queued then, ahead of any execution its
+  still-open connection can finish (see "users" above).
 - **A shutdown during verification waits for the check.** The check running
   on its thread is not interrupted; the daemon joins the thread before it
   stops the writer threads that thread starts.
@@ -325,6 +328,16 @@ principal first connects, queued on the observation writer ahead of every row
 that principal's leases can produce. The name is resolved on the connection's
 own worker **before** the daemon-wide lock, because resolution can block on
 NSS/LDAP or a domain controller.
+
+**An owner first seen while capture is off still gets its row.** A Hello
+answered before capture is on — most often while the store is still being
+verified (see "When the endpoint appears") — cannot write anything, but the
+daemon remembers the principal and the name it resolved to. When the store is
+installed it queues the row for every such owner, and it checks again ahead of
+every execution it queues, so a connection opened before capture and used
+after it does not have its executions refused by `executions_owner_is_a_user`.
+A row the writer refused at the door is owed in the same way and queued again
+ahead of that owner's next execution.
 
 **Renames.** The key is stable across a rename — a uid or a SID does not change
 when an account's name does — but the stored name can go stale. When the name
@@ -688,6 +701,10 @@ reason: an advisory subsystem may not take out a machine's build capacity.
 reports whether
 capture is on, which store is open, how many in-flight client reports were
 accepted and refused, and how many rows were dropped or failed to write.
+A batch the store refused is counted in `write_failures`, and the reason
+SQLite gave for the latest one is `last_write_error` (empty while
+`write_failures` is 0); the first such failure is also printed on the
+daemon's stdout, once.
 
 ## Reading it back
 
