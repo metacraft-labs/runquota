@@ -191,6 +191,13 @@ knows things about this particular run that no aggregate does. (Zero is a
 legitimate estimate, which is why "supplied" is tracked separately from the
 value.)
 
+An **expected peak** is weaker than an estimate: a hint for work the daemon
+has never measured (`runquota run --expect-mem SIZE`). Without an estimate,
+the daemon admits the request at the larger of its reservation and the
+expected peak only while the stats key has no learned memory figure. Once it
+has learned one, its own measurement governs and the hint is ignored. The
+hint is never a memory cap and never changes the learned table.
+
 ## Published aggregate table
 
 A host-wide shared-memory segment the daemon publishes at

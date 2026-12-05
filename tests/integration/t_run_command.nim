@@ -36,7 +36,8 @@
 import ../support/reasoned_skip
 
 when defined(posix):
-  import std/[algorithm, os, osproc, streams, strtabs, strutils, unittest]
+  import std/[algorithm, json, os, osproc, streams, strtabs, strutils,
+    unittest]
 
   import daemon_binary
   import private_daemon_fixture
@@ -385,6 +386,105 @@ when defined(posix):
       check "width=3" in during.output
       let after = runq(baseEnv, ["leases", "--json"])
       check after.output.strip() == "{\"leases\":[]}"
+
+    # -----------------------------------------------------------------
+    # --expect-mem: an expected peak for a key with no learned figure
+    # -----------------------------------------------------------------
+
+    proc leaseOf(output, statsKey: string): JsonNode =
+      ## The entry of `runquota leases --json` (printed by the command
+      ## inside the run) whose stats key is `statsKey`, or nil.
+      for line in output.splitLines():
+        if not line.startsWith("{\"leases\""): continue
+        for lease in parseJson(line)["leases"]:
+          if lease["command_stats_id"].getStr() == statsKey:
+            return lease
+      nil
+
+    proc learnedMemoryOf(statsKey: string): BiggestInt =
+      ## The daemon's learned admission figure for `statsKey`, or -1 when it
+      ## has no row for it.
+      result = -1
+      let text = runq(baseEnv, ["estimates", "--json"]).output
+      for row in parseJson(text.strip())["estimates"]:
+        if row["command_stats_id"].getStr() == statsKey:
+          return row["conservative_memory_bytes"].getBiggestInt()
+
+    test "--expect-mem sizes a key with no history, and the learned " &
+        "figure governs once there is one":
+      const Key = "test/expect-mem-fresh"
+      const Hint = 3'u64 * 1024'u64 * 1024'u64 * 1024'u64
+      const Reservation = 128 * 1024 * 1024
+      let rq = quoteShell(cliPath())
+      check learnedMemoryOf(Key) == -1
+      # THE FIRST RUN: no learned row, so the hint is the effective memory.
+      # The command also holds ~300 MB in one process (`tail` keeps the
+      # whole newline-free stream as its last line), so the row the run
+      # teaches is above the 128 MiB reservation and the second run below
+      # shows a LEARNED figure, not the reservation, winning over the hint.
+      let first = runq(baseEnv,
+        ["run", "--expect-mem", "3G", "--stats-key", Key, "--",
+         "sh", "-c", rq & " leases --json; " &
+           "head -c 300000000 /dev/zero | tail -n 1 > /dev/null"])
+      checkpoint first.output
+      check first.code == 0
+      let fresh = leaseOf(first.output, Key)
+      check not fresh.isNil
+      if not fresh.isNil:
+        check fresh["resources"]["memory_bytes"].getBiggestInt() ==
+          BiggestInt(Hint)
+        check fresh["expected_memory_bytes"].getBiggestInt() ==
+          BiggestInt(Hint)
+        check fresh["expected_memory_applied"].getBool()
+      # THE SECOND RUN: the key now has a learned row, and a hint larger than
+      # it is ignored: the reservation raised by the learned figure governs.
+      let learned = learnedMemoryOf(Key)
+      checkpoint "learned conservative_memory_bytes: " & $learned
+      check learned > 0
+      let second = runq(baseEnv,
+        ["run", "--expect-mem", "5GiB", "--stats-key", Key, "--",
+         "sh", "-c", rq & " leases --json"])
+      checkpoint second.output
+      check second.code == 0
+      let known = leaseOf(second.output, Key)
+      check not known.isNil
+      if not known.isNil:
+        check known["resources"]["memory_bytes"].getBiggestInt() ==
+          max(BiggestInt(Reservation), learned)
+        check known["expected_memory_bytes"].getBiggestInt() ==
+          BiggestInt(5'u64 * Hint div 3'u64)
+        check not known["expected_memory_applied"].getBool()
+
+    test "without --expect-mem a lease records no expected peak":
+      let rq = quoteShell(cliPath())
+      let result = runq(baseEnv,
+        ["run", "--stats-key", "test/expect-mem-none", "--",
+         "sh", "-c", rq & " leases --json"])
+      checkpoint result.output
+      check result.code == 0
+      let lease = leaseOf(result.output, "test/expect-mem-none")
+      check not lease.isNil
+      if not lease.isNil:
+        check lease["expected_memory_bytes"].getBiggestInt() == 0
+        check not lease["expected_memory_applied"].getBool()
+        check lease["resources"]["memory_bytes"].getBiggestInt() ==
+          128 * 1024 * 1024
+
+    test "--verbose names the expected peak sent":
+      let result = runq(baseEnv,
+        ["run", "-v", "--expect-mem", "512M", "--stats-key",
+         "test/expect-mem-verbose", "--", "true"])
+      checkpoint result.output
+      check result.code == 0
+      check "expected peak 536870912 bytes (512.0 MiB) sent" in result.output
+
+    test "--expect-mem refuses zero, decimal units and junk with exit 2":
+      for bad in ["0", "1GB", "1.5G", "-1G", "lots", ""]:
+        let result = runq(baseEnv, ["run", "--expect-mem", bad, "--", "true"])
+        checkpoint bad & ": " & result.output
+        check result.code == 2
+        check "--expect-mem takes a size" in result.output
+      check runq(baseEnv, ["run", "--expect-mem"]).code == 2
 
     test "the lease is released when the command fails too":
       check runq(baseEnv, ["run", "--", "sh", "-c", "exit 5"]).code == 5

@@ -542,6 +542,16 @@ type
       ## lease file name the client itself as this lease's child, for the
       ## next daemon only: this run keeps the lease granted and releases it
       ## with the connection, as any granted lease.
+    expectedMemoryBytes*: uint64
+      ## The expected peak the request sent (`ExpectedMemoryBit`), 0 when it
+      ## sent none. Kept for inspection only (`runquota leases --json` and
+      ## `runquota explain`):
+      ## admission already folded it into `resources.memory`, and it is
+      ## never written into the learned table.
+    expectedMemoryApplied*: bool
+      ## Whether that expected peak DECIDED the effective memory: no
+      ## estimate was supplied, the command had no learned memory figure,
+      ## and the hint exceeded the reservation (`effectiveResources`).
     fileSlotCommitted*: bool
       ## Whether `fileSlot` holds a committed record (the child's identity).
       ## A committed record whose child changes is moved to a fresh slot, never

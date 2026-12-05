@@ -1,8 +1,8 @@
 ## `runquota run`: take a CPU lease, hand the grant to the command through an
 ## adapter, run it, release the lease.
 ##
-##   runquota run [--width MIN[:PREF]] [--stats-key KEY] [--adapter NAME]
-##                [--cap] [--verbose] -- COMMAND [ARG...]
+##   runquota run [--width MIN[:PREF]] [--stats-key KEY] [--expect-mem SIZE]
+##                [--adapter NAME] [--cap] [--verbose] -- COMMAND [ARG...]
 ##
 ## This is the bridge for build tools that have no RunQuota client of
 ## their own: the tool keeps its own parallelism, and this wrapper makes
@@ -11,6 +11,16 @@
 ## `runquota acquire` uses; the differences are that the child inherits the
 ## terminal (its output streams instead of being captured and replayed) and
 ## that the width is negotiated rather than fixed.
+##
+## EXPECTED PEAK. The wrapper cannot know the tool's footprint, so its lease
+## declares a nominal `RunLeaseMemoryBytes` and the daemon raises it to the
+## figure it learned under the stats key. A caller that knows the command's
+## peak before the daemon has measured it says so with `--expect-mem SIZE`:
+## the request then carries SIZE as its expected peak (`withExpectedMemory`),
+## which the daemon uses only while the key has no learned memory figure. It
+## is a hint, never a cap, and the lease's reservation is unchanged. A
+## daemon too old to read it is not sent it, and that is said on stderr
+## before the command starts; with no daemon there is nothing to size.
 ##
 ## EXIT STATUS
 ##   the child's exit status when it ran;
@@ -55,6 +65,7 @@ import runquota_daemon/host_config
 import runquota_process/cgroup_placement
 import runquota_process/memory_cap_unit
 import runquota_core/memory_cap
+import runquota_core/byte_sizes
 
 export launcher_enforcement
 
@@ -63,7 +74,8 @@ const
     ## What the lease declares for memory. The wrapper cannot know the
     ## tool's footprint; this is the same nominal figure `acquire` uses, and
     ## a learned estimate (when the daemon has one under the stats key)
-    ## takes precedence on the daemon side.
+    ## takes precedence on the daemon side, and until it has one an
+    ## `--expect-mem` hint does (EXPECTED PEAK above).
   DefaultPreferredWidthCap* = 8
     ## `PREF` defaults to the host's logical CPU count capped here: a
     ## single build or test run seldom scales past it, and the remainder
@@ -91,6 +103,9 @@ type
       ## `--io-class`: the class is DECLARED (charged IO slots when not
       ## `normal`, and never replaced by a learned one). Absent, the daemon
       ## applies the class it learned for the command.
+    expectedMemoryBytes*: uint64
+      ## `--expect-mem SIZE`: the expected peak to send, or 0 for none (the
+      ## parser refuses a SIZE of zero, so 0 is never a size given).
     verbose*: bool
     listAdapters*: bool
     command*: seq[string]
@@ -253,6 +268,17 @@ proc parseRunArgs*(args: seq[string]; options: var RunOptions;
         return false
       options.ioClassDeclared = true
       i += 2
+    of "--expect-mem":
+      # The one size parser every RunQuota command line shares, so
+      # `--expect-mem 4G` and `--mem 4G` cannot mean two different sizes.
+      var size = 0'u64
+      if i + 1 >= args.len or not parseByteSize(args[i + 1], size):
+        error = "--expect-mem takes a size of at least one byte: bytes, " &
+          "or a whole number with K, M, G, T or KiB, MiB, GiB, TiB " &
+          "(binary multiples)"
+        return false
+      options.expectedMemoryBytes = size
+      i += 2
     of "--verbose", "-v":
       options.verbose = true
       inc i
@@ -266,7 +292,8 @@ proc parseRunArgs*(args: seq[string]; options: var RunOptions;
     return true
   if options.command.len == 0:
     error = "missing command; usage: runquota run [--width MIN[:PREF]] " &
-      "[--stats-key KEY] [--io-class CLASS] [--adapter NAME] -- COMMAND [ARG...]"
+      "[--stats-key KEY] [--expect-mem SIZE] [--io-class CLASS] " &
+      "[--adapter NAME] -- COMMAND [ARG...]"
     return false
   true
 
@@ -448,6 +475,20 @@ proc runRun*(args: seq[string];
 
   var session = client.registerSession("runquota run", clientVersion,
     options.project, options.entryPoint)
+  # THE EXPECTED PEAK goes only to a daemon that reads it: an older one
+  # refuses the requester flag that announces it, and would refuse the whole
+  # request. Said before the command starts, never silently, since the
+  # caller asked for a sizing the daemon will not apply.
+  let sendExpected = options.expectedMemoryBytes > 0'u64 and
+    client.supportsExpectedMemory()
+  if options.expectedMemoryBytes > 0'u64:
+    if not sendExpected:
+      stderr.writeLine("runquota run: --expect-mem not sent: the daemon " &
+        "predates expected-peak hints")
+    elif options.verbose:
+      stderr.writeLine("runquota run: expected peak " &
+        $options.expectedMemoryBytes & " bytes (" &
+        formatBinaryBytes(options.expectedMemoryBytes) & ") sent")
   # Build-wait pressure: the queue wait, reported at the grant
   # (`pressure-reports`, off by default).
   var pressure = startSingleCommandPressure()
@@ -475,6 +516,8 @@ proc runRun*(args: seq[string];
         # is reclaimed (`reclaimedNice`), so this launcher may receive one.
         request = request.acceptingReclaimed()
       request.commandStatsId = statsKey
+      if sendExpected:
+        request = request.withExpectedMemory(options.expectedMemoryBytes)
       if options.ioClassDeclared:
         request = request.withIoClass(options.ioClass)
       try:

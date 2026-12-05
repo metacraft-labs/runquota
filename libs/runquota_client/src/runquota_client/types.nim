@@ -120,3 +120,9 @@ type
       ## ``withRequesterRecord``: sent only to a daemon at ``DaemonRunMinor``
       ## or above (an older one refuses the trailing word, and keeps no
       ## lease file anyway).
+    expectedMemory*: ExpectedMemory
+      ## ``withExpectedMemory``: the peak the client expects, used by the
+      ## daemon only while the command has no learned memory figure. Sent
+      ## only to a daemon at ``ExpectedMemoryMinor`` or above (an older one
+      ## refuses the requester flag that announces it); check
+      ## ``supportsExpectedMemory`` to tell a caller it was dropped.

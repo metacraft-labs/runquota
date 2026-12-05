@@ -272,6 +272,21 @@ type
     supplied*: bool
     memoryBytes*: uint64
 
+  ExpectedMemory* = object
+    ## The memory the client EXPECTS the work to peak at, for a command
+    ## RunQuota has not yet measured (`ExpectedMemoryMinor`). Unlike a
+    ## `ClientEstimate`, it is a hint the daemon's own measurements outrank:
+    ## when no estimate is supplied it sizes admission (the larger of it and
+    ## the reservation) only while the request's command stats id has no
+    ## learned memory figure, and is ignored once it has one. It is never a
+    ## memory cap and never written into the learned table.
+    ##
+    ## ``present`` is a separate field rather than "zero means absent" for
+    ## the reason `ClientEstimate.supplied` is: "no hint was sent" must be
+    ## statable apart from any figure, so the lease can record which it was.
+    present*: bool
+    bytes*: uint64
+
   IoChoice* = enum
     ## Who chose a request's I/O class: the client, the daemon's learned
     ## class, or nobody.
@@ -339,6 +354,10 @@ type
       ## the lease file from the grant on (`DaemonRunMinor`; see
       ## `RequesterRecordBit`). A trailing flags word after the width block,
       ## which is then always written.
+    expectedMemory*: ExpectedMemory
+      ## The expected peak (`ExpectedMemoryMinor`; see `ExpectedMemoryBit`):
+      ## announced by a bit of the requester flags word, which is then
+      ## always written, and carried as one u64 after it.
 
   RequestSubLeaseMessage* = object
     ## A lease granted from a PARENT lease's width and memory, never from
@@ -386,6 +405,10 @@ type
     recordRequester*: bool
       ## As `LeaseRequestMessage.recordRequester`, in the offer's optional
       ## trailing flags block (one word per candidate, after the width block).
+    expectedMemory*: ExpectedMemory
+      ## As `LeaseRequestMessage.expectedMemory`: its bit in the candidate's
+      ## requester flags word, its bytes in the offer's parallel expected-peak
+      ## block after the flags block (one u64 per candidate, 0 where absent).
 
   CandidateOfferMessage* = object
     sessionId*: SessionId

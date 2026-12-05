@@ -93,6 +93,21 @@ proc withEstimate*(request: ResourceRequest;
   result = request
   result.estimate = ClientEstimate(supplied: true, memoryBytes: memoryBytes)
 
+proc withExpectedMemory*(request: ResourceRequest;
+                         memoryBytes: uint64): ResourceRequest =
+  ## Attaches the peak memory the client EXPECTS the work to reach, for a
+  ## command the daemon has not yet measured (`ExpectedMemoryBit`).
+  ##
+  ## A hint, not an estimate: when no estimate is attached (``withEstimate``)
+  ## the daemon admits the request at the larger of its reservation and this
+  ## figure while the command stats id has no learned memory figure, and
+  ## ignores it once it has one, so it can neither lower nor raise what the
+  ## daemon learned. It is not a memory cap and does not change
+  ## ``resources.memory``. Dropped for a daemon below ``ExpectedMemoryMinor``
+  ## (``supportsExpectedMemory``).
+  result = request
+  result.expectedMemory = ExpectedMemory(present: true, bytes: memoryBytes)
+
 proc withRequesterRecord*(request: ResourceRequest): ResourceRequest =
   ## Ask that, from the grant on, the daemon's lease file name THIS PROCESS
   ## as the lease's running child (`RequesterRecordBit`), so that a daemon
@@ -816,6 +831,20 @@ proc supportsMemoryPerSlot*(client: RunQuotaClient): bool =
   ## or later.
   client.capabilities.protocolMinor >= MemoryPerSlotMinor
 
+proc supportsExpectedMemory*(client: RunQuotaClient): bool =
+  ## Whether the daemon reads an expected peak on a request
+  ## (``withExpectedMemory``): its `HelloOk` reported ``ExpectedMemoryMinor``
+  ## or later. Below it the hint is not sent.
+  client.capabilities.protocolMinor >= ExpectedMemoryMinor
+
+proc expectedForDaemon(client: RunQuotaClient;
+                       expected: ExpectedMemory): ExpectedMemory =
+  ## The expected peak as this daemon may be sent it: unchanged at
+  ## ``ExpectedMemoryMinor`` or above, absent below it, where the requester
+  ## flag announcing it would make the daemon refuse the whole frame.
+  if client.supportsExpectedMemory(): expected
+  else: ExpectedMemory(present: false, bytes: 0'u64)
+
 proc slotsOf(milli: uint32): uint64 =
   ## Whole slots a width occupies: a part of a slot counts as one.
   (uint64(milli) + 999'u64) div 1000'u64
@@ -1115,7 +1144,8 @@ proc requestLease*(session: var RunQuotaSession;
     estimate: request.estimate,
     width: width,
     recordRequester: request.recordRequester and
-      session.client[].capabilities.protocolMinor >= DaemonRunMinor
+      session.client[].capabilities.protocolMinor >= DaemonRunMinor,
+    expectedMemory: session.client[].expectedForDaemon(request.expectedMemory)
   )
   var validDenial = false
   try:
@@ -1167,7 +1197,8 @@ proc toCandidate*(clientCandidateId: uint64;
     metadata: request.metadata,
     estimate: request.estimate,
     width: request.width,
-    recordRequester: request.recordRequester
+    recordRequester: request.recordRequester,
+    expectedMemory: request.expectedMemory
   )
 
 proc sendCandidateOffer*(session: var RunQuotaSession;
@@ -1184,6 +1215,8 @@ proc sendCandidateOffer*(session: var RunQuotaSession;
     entry.width = session.client[].forDaemon(entry.width, entry.resources)
     entry.recordRequester = entry.recordRequester and
       session.client[].capabilities.protocolMinor >= DaemonRunMinor
+    entry.expectedMemory = session.client[].expectedForDaemon(
+      entry.expectedMemory)
     copied.add(entry)
   let msg = CandidateOfferMessage(sessionId: session.id, candidates: copied)
   session.client[].requestFrame(rqOfferCandidates, encodeCandidateOffer(msg))

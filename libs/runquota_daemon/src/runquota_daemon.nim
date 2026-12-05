@@ -3385,6 +3385,12 @@ proc leasesJson(daemon: RunQuotaDaemon; onlySession = sessionId(0)): string =
       # is judged by the gate only and charges no IO slot.
       "\"io_class\":" & jsonEscape($lease.effectiveIoClass) & "," &
       "\"io_class_learned\":" & $lease.ioClassLearned & "," &
+      # THE EXPECTED PEAK the request sent (0 when none), and whether it
+      # decided `resources.memory`: false when an estimate was supplied,
+      # when the command already had a learned figure, or when the
+      # reservation was larger.
+      "\"expected_memory_bytes\":" & $lease.expectedMemoryBytes & "," &
+      "\"expected_memory_applied\":" & $lease.expectedMemoryApplied & "," &
       "\"peak_memory_bytes\":" & $lease.peakMemoryBytes & "," &
       "\"process_count\":" & $lease.processCount & "," &
       # WHICH PROCESS A `supervisor_lost` LEASE IS WAITING FOR. Without it an
@@ -4752,7 +4758,8 @@ proc recordWidth(daemon: var RunQuotaDaemon; id: uint64;
 
 proc effectiveResources(daemon: RunQuotaDaemon; sessionId: SessionId;
                         commandStatsId: string; requested: ResourceVector;
-                        estimate: ClientEstimate): ResourceVector =
+                        estimate: ClientEstimate; expected: ExpectedMemory;
+                        expectedApplied: var bool): ResourceVector =
   ## What admission actually reserves for a request.
   ##
   ## TWO BRANCHES, AND WHICH ONE FIRES IS DECIDED BY ONE FACT: whether the
@@ -4776,16 +4783,38 @@ proc effectiveResources(daemon: RunQuotaDaemon; sessionId: SessionId;
   ## by a zero sentinel, because zero is a legitimate estimate and because
   ## "none was supplied" has to be a statable fact for the rule above to
   ## be a rule at all.
+  ##
+  ## THE EXPECTED PEAK (`ExpectedMemoryMinor`) is a hint for the second
+  ## branch only, and only while the command has NO LEARNED MEMORY FIGURE
+  ## (no row, or a row whose figure is still zero, in the session's scope;
+  ## a request with no command stats id has no key and so never has one).
+  ## Then the effective memory is the larger of the reservation and the
+  ## hint, and ``expectedApplied`` says whether the hint was the larger.
+  ## Once a learned figure exists the hint plays no part, whether it is
+  ## larger or smaller than that figure: RunQuota trusts its own
+  ## measurements over a client's expectation, and this is what keeps a
+  ## hint from lowering or inflating a learned figure. Unlike the learned
+  ## figure it is not capped at the machine budget: like an estimate it is
+  ## the client's own statement, and one no machine can hold is refused by
+  ## `possible`, which names the amounts.
   result = requested
+  expectedApplied = false
   if estimate.supplied:
     result.memory = bytes(estimate.memoryBytes)
     return
-  if commandStatsId.len == 0 or not daemon.sessions.hasKey(sessionId.value):
+  var learned = 0'u64
+  if commandStatsId.len > 0 and daemon.sessions.hasKey(sessionId.value):
+    let scope = daemon.sessions[sessionId.value].sessionScope()
+    let key = estimateTableKey(scope, commandStatsId)
+    if daemon.estimates.hasKey(key):
+      learned = daemon.estimates[key].conservativeMemoryBytes
+  if learned == 0'u64:
+    # No history: the hint, when it is larger than the reservation.
+    if expected.present and expected.bytes > result.memory.value:
+      result.memory = bytes(expected.bytes)
+      expectedApplied = true
     return
-  let scope = daemon.sessions[sessionId.value].sessionScope()
-  let key = estimateTableKey(scope, commandStatsId)
-  if daemon.estimates.hasKey(key):
-    var learned = daemon.estimates[key].conservativeMemoryBytes
+  block:
     # A learned figure is capped at the target machine's memory budget. The
     # estimate only ratchets upward (see `updateEstimateFromFinish`), so one
     # inflated sample — an OOM doubling, or a peak that absorbed another
@@ -4802,6 +4831,23 @@ proc effectiveResources(daemon: RunQuotaDaemon; sessionId: SessionId;
       learned = machine.memoryBytes.value
     if learned > result.memory.value:
       result.memory = bytes(learned)
+
+proc effectiveResources(daemon: RunQuotaDaemon; sessionId: SessionId;
+                        commandStatsId: string; requested: ResourceVector;
+                        estimate: ClientEstimate): ResourceVector =
+  ## `effectiveResources` for a request that sent no expected peak.
+  var applied = false
+  daemon.effectiveResources(sessionId, commandStatsId, requested, estimate,
+    ExpectedMemory(), applied)
+
+proc recordExpectedMemory(daemon: var RunQuotaDaemon; id: uint64;
+                          expected: ExpectedMemory; applied: bool) =
+  ## Keep a queued lease's expected peak, and whether it decided the
+  ## effective memory, for the lease's inspection entry (`runquota leases
+  ## --json`, `runquota explain`).
+  if expected.present:
+    daemon.leases[id].expectedMemoryBytes = expected.bytes
+  daemon.leases[id].expectedMemoryApplied = applied
 
 proc aggregatePayload(storePath, statsKey: string;
                       profileId: Option[string]): PublishedEstimate =
@@ -7960,9 +8006,10 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
         frame.header.requestId, msg.sessionId):
       daemon.admission.noteRejected(rejectRefused)
       return
+    var expectedApplied = false
     let effective = daemon.effectiveResources(msg.sessionId,
         msg.commandStatsId, perSlotRequested(msg.resources, msg.width),
-        msg.estimate)
+        msg.estimate, msg.expectedMemory, expectedApplied)
     let malformed = widthRefusal(msg.width)
     if malformed.len > 0:
       daemon.admission.noteRejected(rejectInvalid)
@@ -8003,6 +8050,8 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     daemon.recordWidth(queued.id.value, msg.width,
       memoryPerSlotOf(msg.resources, msg.width, msg.estimate))
     daemon.leases[queued.id.value].recordRequester = msg.recordRequester
+    daemon.recordExpectedMemory(queued.id.value, msg.expectedMemory,
+      expectedApplied)
     # IT CANNOT WAIT: the CPU pressure gate may refuse it, as a request that
     # does not fit is refused. It is gone after this pass, so its wait
     # never runs out and it never takes the gate's timer (`gateTimerDue`).
@@ -8244,10 +8293,11 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     var decisions: seq[LeaseDecision] = @[]
     for candidate in msg.candidates:
       var reason = ""
+      var expectedApplied = false
       let effective = daemon.effectiveResources(msg.sessionId,
           candidate.commandStatsId,
           perSlotRequested(candidate.resources, candidate.width),
-          candidate.estimate)
+          candidate.estimate, candidate.expectedMemory, expectedApplied)
       let malformed = widthRefusal(candidate.width)
       if malformed.len > 0:
         daemon.admission.noteRejected(rejectInvalid)
@@ -8292,6 +8342,8 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
             candidate.estimate))
         daemon.leases[lease.id.value].recordRequester =
           candidate.recordRequester
+        daemon.recordExpectedMemory(lease.id.value, candidate.expectedMemory,
+          expectedApplied)
         offeredIds.add(lease.id.value)
     discard daemon.tryPromoteQueued(flow.maxLeaseDecisionsPerBatch)
     for id in offeredIds:
