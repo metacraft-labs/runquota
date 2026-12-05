@@ -60,6 +60,12 @@
 ## 10. NARROWING FREES CPU ONLY: narrowed to 1, the lease still charges the
 ##    memory it was granted (8 slots of 512 MiB). The daemon does this; the
 ##    case guards it from a bridge that would ask for memory back.
+## 11. A GROW RUNQUOTA TOOK BACK COMES BACK: a make grown to 8 is narrowed to
+##    4 for a waiting `runquota acquire --cpu 4000`; once the waiter is
+##    done, the bridge is 8 again while make still wants tokens. The daemon
+##    re-widens a lease to the width it last asked to grow to by itself, so
+##    this case passes with or without the bridge re-arming its own ask; the
+##    re-arming is guarded by the unit tests of `decideDemand`.
 ##
 ## Linux and macOS: Linux observes "a reader waiting for a token" through
 ## `/proc`; macOS cannot, and takes every token being out for a poll as one.
@@ -509,6 +515,39 @@ when defined(linux) or defined(macosx):
       echo "    measured: ", narrowings, " narrowings to the clamp"
       # Asked once. Resending it every poll asked about 25 times.
       check narrowings == 1
+
+    test "a grow RunQuota narrowed for a waiter comes back once it leaves":
+      var daemon = startDaemon("rqjsn12")
+      defer: daemon.stop()
+      var client = connectDefault()
+      defer: client.close()
+      let dir = daemon.root / "make"
+      let log = daemon.root / "jobs.log"
+      var sleeps: seq[string] = @[]
+      for _ in 1 .. 48: sleeps.add "1"
+      makeProject(dir, log, sleeps)
+      let go = daemon.root / "go"
+      var bridge = startBridge(daemon.env, dir,
+        ["sh", "-c", "while [ ! -e " & go & " ]; do sleep 0.1; done; " &
+         "exec make"])
+      defer: bridge.close()
+      # Narrowed while idle, then grown back by make's demand: lent width.
+      check waitFor(proc (): bool = client.targetOfOnlyBridge() == 1000, 5)
+      writeFile(go, "")
+      check waitFor(proc (): bool = client.targetOfOnlyBridge() == 8000, 5)
+      # A waiter for 4 CPUs: RunQuota takes lent width back for it.
+      var waiter = startProcess(cliPath(), workingDir = daemon.root,
+        env = daemon.env, args = ["acquire", "--cpu", "4000", "--mem",
+          "1GiB", "--", "sleep", "1"], options = {poStdErrToStdOut})
+      defer: waiter.close()
+      check waitFor(proc (): bool =
+        let target = client.targetOfOnlyBridge()
+        target > 0 and target <= 4000, 5)
+      check waiter.waitForExit(30_000) == 0
+      # Make still wants every token: the bridge is widened back.
+      check waitFor(proc (): bool = client.targetOfOnlyBridge() == 8000, 5)
+      check startedCount(log) < 48
+      check bridge.finish("bridge") == 0
 
     test "narrowing gives back CPU only: the memory granted stays charged":
       var daemon = startDaemon("rqjsn11")

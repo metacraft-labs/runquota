@@ -79,7 +79,8 @@
 ##   - asks to grow back to its preferred width (`requestGrow`) when every
 ##     token is out and a reader has been waiting for one for one
 ##     `ResizePollMillis`. What it regains that way is lent: the daemon may
-##     narrow it back to the floor when other work waits.
+##     narrow it back to the floor when other work waits. Once it has, the
+##     bridge may ask again (still under the backoff below).
 ## A sub-lease cannot narrow itself (its width is its parent's), and against
 ## an older daemon nothing changes: the lease keeps its target until the
 ## daemon narrows it. "A reader waiting" (`demandSeen`) is observed on
@@ -1664,6 +1665,8 @@ type
     waitingSince: int64 ## since when demand has been seen
     lastLook: int64 ## when the reader check last ran
     growAsked: bool ## a grow request stands since the last narrowing
+    askedAt: int ## the target when that grow was asked
+    grownTo: int ## the widest target seen since, above `askedAt`; 0: none
     clampedTo: int ## the target a narrowing was last clamped to; 0: none
     backoff*: GrowBackoff
   DemandAction* = enum
@@ -1692,13 +1695,29 @@ proc decideDemand*(narrowing: var SelfNarrowing; tokens, idle, target: int;
   ## that long, no grow stands, the target is below the preferred width and
   ## the backoff allows it. `readerWaiting` (the `/proc` walk) runs only then,
   ## and at most once per poll. A grow returned is taken as asked; a
-  ## narrowing returned is settled by `noteNarrowAnswer`. Nothing while
-  ## `enabled` is off.
+  ## narrowing returned is settled by `noteNarrowAnswer`. A grow stands until
+  ## the bridge narrows itself, or until it was granted and the target then
+  ## fell back below what it reached (RunQuota narrowing lent width for a
+  ## waiter). Nothing while `enabled` is off.
   if not narrowing.enabled:
     return
   let poll = ResizePollMillis
   let inUse = max(0, tokens - idle)
   narrowing.backoff.noteInUse(inUse)
+  if narrowing.growAsked:
+    if narrowing.grownTo == 0 or target >= narrowing.grownTo:
+      # Not granted yet, or granted (possibly in steps): note how far.
+      if target > narrowing.askedAt:
+        narrowing.grownTo = max(narrowing.grownTo, target)
+    else:
+      # THE GROW WAS GRANTED AND RUNQUOTA HAS TAKEN IT BACK (for a waiter):
+      # it no longer stands, so the bridge may ask again when demand is
+      # seen. A grow whose tokens went unused backs off as if the bridge
+      # had narrowed itself, so a command that never takes them is not
+      # widened and narrowed back every two polls.
+      narrowing.growAsked = false
+      narrowing.grownTo = 0
+      narrowing.backoff.noteNarrowed(nowMillis)
   if idleEnoughToNarrow(tokens, idle):
     if narrowing.idleSince < 0:
       narrowing.idleSince = nowMillis
@@ -1737,6 +1756,8 @@ proc decideDemand*(narrowing: var SelfNarrowing; tokens, idle, target: int;
   elif nowMillis - narrowing.waitingSince >= poll:
     narrowing.waitingSince = -1
     narrowing.growAsked = true
+    narrowing.askedAt = target
+    narrowing.grownTo = 0
     narrowing.backoff.noteGrow(inUse)
     result = DemandStep(action: demandGrow, slots: narrowing.preferredSlots)
 
@@ -1746,6 +1767,7 @@ proc noteNarrowAnswer*(narrowing: var SelfNarrowing; asked, inForce: int;
   ## A standing grow ends (and backs off, if its tokens went unused); a
   ## target clamped above what was asked is not asked for again.
   narrowing.growAsked = false
+  narrowing.grownTo = 0
   narrowing.backoff.noteNarrowed(nowMillis)
   if inForce > asked:
     narrowing.clampedTo = inForce
