@@ -864,6 +864,13 @@ type
       ## the run names it, and ``executions``' foreign key to ``runs`` would
       ## refuse each one and its whole batch. Only owed runs have an entry,
       ## and an entry goes when its run ends.
+    observationRunOwners*: Table[string, Option[int64]]
+      ## The owner each OPEN run's ``runs`` row names (schema 11), by run id.
+      ## The writer hands an abandoned run statement back opaque, and a run
+      ## row naming an owner the store has no ``users`` row for is refused
+      ## by ``runs_owner_is_a_user`` with its whole batch, so every re-offer
+      ## of an owed row queues that owner's owed row first
+      ## (``recordOwedOwner``). Forgotten with the run.
     observationRunLosses*: Table[uint64, int64]
       ## Session id to the observations of its run this daemon lost where
       ## it can see them: refused by the writer queue, or refused as a

@@ -1034,6 +1034,7 @@ proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
     observationBootId: opaqueId("boot-"),
     observationRunIds: initTable[uint64, string](),
     observationRunsOwed: initTable[string, string](),
+    observationRunOwners: initTable[string, Option[int64]](),
     observationRunLosses: initTable[uint64, int64](),
     observationLostLeases: initHashSet[uint64](),
     observationsAccepted: 0'u64,
@@ -5472,6 +5473,9 @@ proc runRowQueued(daemon: var RunQuotaDaemon; runId: string): bool =
       noteObservationsDropped()
   if not daemon.observationRunsOwed.hasKey(runId):
     return true
+  # ITS OWNER'S `users` ROW FIRST: a run row is owed because a batch was
+  # refused or rolled back, and the owner's row may have been lost with it.
+  daemon.recordOwedOwner(daemon.observationRunOwners.getOrDefault(runId))
   if enqueueRunStatement(daemon.observationRunsOwed[runId], runId,
       countRefusal = false):
     daemon.observationRunsOwed.del(runId)
@@ -5491,20 +5495,23 @@ proc openObservationRun(daemon: var RunQuotaDaemon; session: SessionRow) =
   ## verdict is the two rows read together.
   if not daemon.observationCaptureEnabled:
     return
-  # THE OWNER'S `users` ROW GOES FIRST. It is queued at the Hello, but not
-  # when capture was off then (the store still being verified), and
-  # `runs_owner_is_a_user` aborts a run naming an owner with no row --
-  # taking the whole writer batch, every user's rows in it, with it. So
-  # the owner is noted again here, which queues the row only if it was
-  # never confirmed. A principal the ledger refuses (an id collision) is
-  # recorded as no owner rather than the colliding one.
+  # THE OWNER'S `users` ROW GOES FIRST: `runs_owner_is_a_user` aborts a run
+  # naming an owner with no row -- taking the whole writer batch, every
+  # user's rows in it, with it. The row may be owed for two reasons: the
+  # Hello was answered while capture was off (the store still being
+  # verified), or the writer gave up on the upsert it queued then. A
+  # principal the ledger refuses (an id collision) is recorded as no owner
+  # rather than the colliding one; otherwise `recordOwedOwner` queues
+  # whatever is owed, abandoned rows included, ahead of the run row.
   var owner = ownerIdOf(session.peer)
   let principal = ownerPrincipalOf(session.peer)
   if principal.isSome and
       daemon.noteOwner(principal.get, none(string)).len > 0:
     owner = none(int64)
+  daemon.recordOwedOwner(owner)
   let runId = opaqueId("run-")
   daemon.observationRunIds[session.id.value] = runId
+  daemon.observationRunOwners[runId] = owner
   # NOT DISCARDED WHEN THE QUEUE REFUSES IT: owed, and offered again ahead
   # of the run's next row (`runRowQueued`).
   daemon.queueRunRow(RunRow(
@@ -5579,6 +5586,7 @@ proc endObservationRun(daemon: var RunQuotaDaemon; sessionId: uint64) =
   # its end record is then a no-op (`runEndInsertStatement`).
   discard daemon.runRowQueued(runId)
   daemon.forgetOwedRun(runId)
+  daemon.observationRunOwners.del(runId)
   let losses = daemon.observationRunLosses.getOrDefault(sessionId, 0'i64)
   daemon.observationRunIds.del(sessionId)
   daemon.observationRunLosses.del(sessionId)
