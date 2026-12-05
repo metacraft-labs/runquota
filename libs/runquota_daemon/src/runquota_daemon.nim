@@ -3885,14 +3885,11 @@ proc estimatesJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
       "\"last_breach_peak_bytes\":" & $row.lastBreachPeakBytes & "," &
       "\"last_breach_unix_millis\":" & $row.lastBreachUnixMillis & "," &
       "\"max_peak_unix_millis\":" & $row.maxPeakUnixMillis & "," &
-      # THE SESSION THAT SET THE PEAK names a session as the scope does, so
-      # it is withheld wherever the scope is. It is also withheld from a
-      # non-administrator when more than one owner taught the row: the
-      # peak may have been set by another owner's session.
+      # THE SESSION THAT SET THE PEAK is the session the scope names (the
+      # row is learned under `session:<name>` of the finishing session), so
+      # it is withheld exactly where the scope is.
       "\"max_peak_session\":" &
-        (if viewer.administrator or (shown and row.taughtBy.len == 1):
-          jsonEscape(row.maxPeakSession)
-         else: "null") &
+        (if shown: jsonEscape(row.maxPeakSession) else: "null") &
     "}"
     if shown: named.add(text) else: withheld.add(text)
   withheld.sort()

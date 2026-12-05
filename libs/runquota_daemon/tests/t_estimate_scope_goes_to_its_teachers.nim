@@ -41,6 +41,10 @@
 ## * IT SURVIVES A RESTART. After the store is closed and a new daemon loads
 ##   it, A still sees its scope and B still does not. Mutation: not writing
 ##   or not loading `taught_by` withholds A's own scope after the restart.
+## * THE SESSION THAT SET A ROW'S PEAK FOLLOWS ITS SCOPE. `max_peak_session`
+##   is the session the scope names, so it is null wherever the scope is
+##   withheld and shown wherever the scope is. Mutation: rendering it
+##   unconditionally shows `alice-private` to bob.
 ## * A ROW FROM BEFORE OWNERS WERE RECORDED IS NOBODY'S. Its `taught_by` is
 ##   empty: only an administrator sees its scope. Mutation: treating an
 ##   empty list as everybody's names it to A.
@@ -205,3 +209,46 @@ suite "a learned estimate's scope goes to the owners who taught it":
     admins = daemon.scopes(administrator)
     check admins["cmd-legacy"] == "session:legacy"
     stopEstimateStore(daemon.estimateStore)
+
+  proc teachPeak(daemon: var RunQuotaDaemon; session: uint64; command: string;
+                 peer: PeerIdentity) =
+    ## A SUCCESSFUL finish whose launcher measured the tree's peak (a memory
+    ## cap block): the only finish that records which session set a row's
+    ## peak (`learnFromFinish`, CapProvenanceMinor).
+    let lease = LeaseRow(sessionId: sessionId(session),
+      commandStatsId: command, peer: peer,
+      resources: resourceVector(milliCpu(1000), bytes(64'u64 * 1024 * 1024)))
+    daemon.updateEstimateFromFinish(lease, LeaseFinishedMessage(
+      sessionId: sessionId(session), finish: succeeded(),
+      peakMemoryBytes: 50'u64 * 1024 * 1024,
+      memoryCap: FinishMemoryCap(present: true,
+        treePeakBytes: 50'u64 * 1024 * 1024)))
+
+  test "the session that set a row's peak follows its scope":
+    let root = getTempDir() / ("rq-estimate-peak-session-" &
+      $getCurrentProcessId())
+    removeDir(root)
+    createDir(root)
+    defer:
+      closePooledConnections()
+      removeDir(root)
+    var daemon = testDaemon(root)
+    daemon.openSession(1, "alice-private", alice)
+    daemon.teachPeak(1, "cmd-a", alice)
+    # A row both taught: bob first, then alice's finish under the same name.
+    daemon.openSession(2, "shared", bob)
+    daemon.teachPeak(2, "cmd-shared", bob)
+    daemon.openSession(3, "shared", alice)
+    daemon.teachPeak(3, "cmd-shared", alice)
+    proc peakSessions(viewer: Viewer): Table[string, JsonNode] =
+      for row in parseJson(daemon.estimatesJson(viewer))["estimates"]:
+        result[row["command_stats_id"].getStr] = row["max_peak_session"]
+    let admins = peakSessions(administrator)
+    # The rows recorded a session: the checks below are not vacuous.
+    check admins["cmd-a"].getStr == "alice-private"
+    check admins["cmd-shared"].getStr == "shared"
+    let bobs = peakSessions(viewerFor(bob))
+    check bobs["cmd-a"].kind == JNull
+    # A row bob taught too: its scope is his to see, and so is its peak's.
+    check bobs["cmd-shared"].getStr == "shared"
+    check peakSessions(viewerFor(alice))["cmd-a"].getStr == "alice-private"
