@@ -88,7 +88,18 @@ threads, and both exist so that nothing on the lease path waits for IO:
   Each loss is also charged to its run: the queue refusing a row, a batch
   rolled back, a `LeaseFinished` refused as contradictory, and a lease
   released or reclaimed while its execution was still running. One
-  execution is charged once, however many of those happen to it. A `runs` row is written when its
+  execution is charged once, however many of those happen to it. A `runs`
+  row is not lost that way: every later execution of the run names it, and
+  `executions`' foreign key to `runs` would refuse each one and its whole
+  batch with it. A `runs` row the queue refuses is owed by the daemon and
+  offered again ahead of the run's next row, and an execution whose run is
+  still owed its row is not queued at all (it is counted dropped and charged
+  to the run). A `runs` row rolled back with its batch goes back to the
+  front of the writer's next pass, for up to five passes, and is then
+  handed back to the daemon, which owes it again. It is counted dropped
+  only when its run ends without it; `run_rows_owed` in
+  `runquota observations --json` says how many runs are owed theirs now. A
+  `runs` row is written when its
   session registers and never changes, so when the session ends the daemon
   writes the run's **end record** (`run_ends`, schema version 10): the
   count, and `degraded` when it is not 0. A run's verdict is the two rows

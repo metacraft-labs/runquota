@@ -65,6 +65,15 @@
 ## Rows refused at the door are the caller's to count -- the enqueue returns
 ## false -- and are not tallied here, so nothing is counted twice.
 ##
+## PREREQUISITES ARE NOT LOST WITH A BATCH. A ``users`` upsert or a ``runs``
+## row is named by every later row of its owner or run, so one rolled back
+## with its batch goes back to the FRONT of the next pass
+## (``requeueOwnersLocked``, ``requeueRunsLocked``) for up to
+## ``MaxRunEndAttempts`` passes, and is then handed back to the daemon
+## (``takeAbandonedOwners``, ``takeAbandonedRuns``), which owes it and
+## queues it again ahead of the next row that names it (``docs/database.md``,
+## "users" and "Two writers").
+##
 ## A FLUSH MEANS "EVERY ROW QUEUED BEFORE THIS CALL IS COMMITTED", and
 ## for a while it meant "the queue was empty when I looked". The two differ
 ## for exactly as long as a drain pass takes, because ``drainOnce`` swaps
@@ -109,6 +118,18 @@ var
     ## again (``takeAbandonedOwners``) so it queues a fresh row ahead of
     ## that owner's next row.
   writerRuns: OwnedStrings
+  writerRunAttempts: OwnedStrings
+    ## HOW MANY PASSES HAVE TRIED each queued ``runs`` row, index for index
+    ## with ``writerRuns``. A batch that rolls back puts its ``runs`` rows
+    ## BACK at the front of the next pass (``requeueRunsLocked``) instead of
+    ## losing them: every later execution of the run names it, and
+    ## ``executions``' foreign key to ``runs`` would refuse each one and
+    ## take its whole batch down with it (``docs/database.md``, "Two
+    ## writers").
+  writerRunsAbandoned: OwnedStrings
+    ## ``runs`` rows given up (``MaxRunEndAttempts`` failed passes, or the
+    ## writer stopping), as ``<run id>\t<statement>``, for the daemon to
+    ## queue again ahead of the run's next row (``takeAbandonedRuns``).
   writerExecutions: OwnedStrings
   writerExtensionInserts: OwnedStrings
   writerRunTags: OwnedStrings
@@ -313,6 +334,73 @@ proc requeueOwnersLocked(statements, tags: openArray[string]): int =
     if tagged:
       discard writerOwnersAbandoned.add($ownerId)
 
+proc addRun(statement, runId: string; attempts: int; at = -1): bool =
+  ## Queue a ``runs`` row with its run tag and attempt count, all three or
+  ## none: the lists stay index for index. ``at`` inserts before that index
+  ## (the front, for a requeue); -1 appends. With ``writerLock`` held.
+  let index = if at < 0: writerRuns.len else: at
+  if not writerRuns.insertAt(index, statement):
+    return false
+  if not writerRunTags.insertAt(index, runId):
+    writerRuns.removeAt(index)
+    return false
+  if not writerRunAttempts.insertAt(index, $attempts):
+    writerRunTags.removeAt(index)
+    writerRuns.removeAt(index)
+    return false
+  true
+
+proc runQueuedLocked(runId: string): bool =
+  ## Whether ``runId``'s ``runs`` row is waiting in the queue -- put back
+  ## by a batch that rolled back. With ``writerLock`` held.
+  for i in 0 ..< writerRunTags.len:
+    if writerRunTags.equalsAt(i, runId):
+      return true
+  false
+
+type RunRowFate = enum
+  rfRequeued    ## back at the front of the queue; neither settled nor lost
+  rfHandedBack  ## given up, and owed by the daemon now; settled, not lost
+  rfLost        ## gone: settled, counted dropped and charged to its run
+
+proc requeueRunsLocked(statements, runIds, attempts: openArray[string]):
+    seq[RunRowFate] =
+  ## The ``runs`` rows of a batch that rolled back, put BACK AT THE FRONT of
+  ## the queue for the next pass, in their original order, exactly as
+  ## ``requeueOwnersLocked`` does for ``users`` upserts and for the same
+  ## reasons: the front, so the row is drained ahead of every execution of
+  ## its run queued while the batch was in flight; not settled and not
+  ## counted queued again, so a flush waiting for it waits for the retry.
+  ## Called with ``writerLock`` held. Answers, row for row, whether it was
+  ## put back.
+  ##
+  ## A row past its attempts is given up and handed to the daemon
+  ## (``takeAbandonedRuns``), which owes it and queues it again ahead of the
+  ## run's next row; it is counted dropped only if the daemon forgets it
+  ## unwritten, so a row that reaches the store in the end is never counted
+  ## lost. One offered while the writer is stopping has no later pass and
+  ## no daemon to take it: it is lost here.
+  result = newSeq[RunRowFate](statements.len)
+  var front = 0
+  for i in 0 ..< statements.len:
+    let runId = if i < runIds.len: runIds[i] else: ""
+    var tries = 0
+    try:
+      tries = if i < attempts.len: parseInt(attempts[i]) else: 0
+    except ValueError:
+      tries = MaxRunEndAttempts
+    inc tries
+    if runId.len == 0 or writerStop:
+      result[i] = rfLost
+    elif tries < MaxRunEndAttempts and
+        addRun(statements[i], runId, tries, front):
+      result[i] = rfRequeued
+      inc front
+    elif writerRunsAbandoned.add(runId & "\t" & statements[i]):
+      result[i] = rfHandedBack
+    else:
+      result[i] = rfLost
+
 proc tallyCount(entry: string; prefixLen: int): int64 =
   ## The count of one tally entry. Never raises: a caller settles rows
   ## after it, and an entry this module wrote is always a number.
@@ -346,8 +434,8 @@ proc takeTallyLocked(runId: string): int64 =
       return
 
 proc drainOnceSerialized() {.gcsafe.}
-proc writeBatch(path: string; statements, tags, ownerTags: seq[string];
-                ownerStatements: int) {.gcsafe.}
+proc writeBatch(path: string; statements, tags, ownerTags,
+                runAttempts: seq[string]; ownerStatements: int) {.gcsafe.}
 proc writeRunEnds(path: string; ends: seq[string]) {.gcsafe.}
 
 proc drainOnce() {.gcsafe.} =
@@ -381,6 +469,7 @@ proc drainOnceSerialized() {.gcsafe.} =
     var statements: seq[string] = @[]
     var tags: seq[string] = @[]
     var ownerTags: seq[string] = @[]
+    var runAttempts: seq[string] = @[]
     var ends: seq[string] = @[]
     var ownerStatements = 0
     var path = ""
@@ -395,6 +484,7 @@ proc drainOnceSerialized() {.gcsafe.} =
       statements = writerUsers.takeAll()
       ownerTags = writerUserTags.takeAll()
       ownerStatements = statements.len
+      runAttempts = writerRunAttempts.takeAll()
       for statement in writerRuns.takeAll():
         statements.add(statement)
       for statement in writerExecutions.takeAll():
@@ -438,7 +528,8 @@ proc drainOnceSerialized() {.gcsafe.} =
         release(writerLock)
       return
     if statements.len > 0:
-      writeBatch(path, statements, tags, ownerTags, ownerStatements)
+      writeBatch(path, statements, tags, ownerTags, runAttempts,
+        ownerStatements)
     if ends.len > 0:
       writeRunEnds(path, ends)
 
@@ -461,9 +552,12 @@ proc reportFirstWriteFailure(what: string; error: string) =
     "`runquota inspect observations`, and not printed again)"
   flushFile(stdout)
 
-proc writeBatch(path: string; statements, tags, ownerTags: seq[string];
-                ownerStatements: int) {.gcsafe.} =
+proc writeBatch(path: string; statements, tags, ownerTags,
+                runAttempts: seq[string]; ownerStatements: int) {.gcsafe.} =
   ## One pass's rows, as one transaction, and their outcome recorded.
+  ## ``statements`` is the owner upserts, then the ``runs`` rows (one per
+  ## entry of ``runAttempts``), then everything else; ``tags`` covers all
+  ## but the owner upserts.
   {.cast(gcsafe).}:
     # THE SETTLE BELOW IS NOT IN A ``try``/``finally``, AND THAT IS A
     # COUPLING RATHER THAN AN OVERSIGHT. These rows have already left the
@@ -486,17 +580,34 @@ proc writeBatch(path: string; statements, tags, ownerTags: seq[string];
       else:
         writerFailures += 1
         first = noteWriteFailureLocked(outcome.error)
-        writerDropped += int64(statements.len - ownerStatements)
         # THE OWNER UPSERTS ARE NOT LOST WITH THE BATCH: they go back to the
         # front of the queue (``writerUserTags``). Only one past its
         # attempts is counted in ``writerOwnersLost``.
         requeued = requeueOwnersLocked(statements[0 ..< ownerStatements],
           ownerTags)
+        # NOR ARE THE ``runs`` ROWS: every later row of the run names one,
+        # so they go back to the front of the queue too. Only one past its
+        # attempts is dropped, and handed back to the daemon.
+        let runCount = min(runAttempts.len, tags.len)
+        let runsBack = requeueRunsLocked(
+          statements[ownerStatements ..< ownerStatements + runCount],
+          tags[0 ..< runCount], runAttempts)
         # AND EACH LOST ROW IS CHARGED TO ITS RUN, so the run's end record
-        # carries it. The owner upserts at the front have no run.
-        tallyLostLocked(tags)
+        # carries it. The owner upserts at the front have no run, and a
+        # ``runs`` row put back is not lost.
+        var lost: seq[string] = @[]
+        var runsKept = 0
+        for i in 0 ..< tags.len:
+          if i >= runCount or runsBack[i] == rfLost:
+            lost.add(tags[i])
+          else:
+            inc runsKept
+            if runsBack[i] == rfRequeued:
+              inc requeued
+        writerDropped += int64(statements.len - ownerStatements - runsKept)
+        tallyLostLocked(lost)
       # EVERY ROW TAKEN ABOVE NOW HAS AN OUTCOME, except the owner upserts
-      # put back for the next pass, which settle when that pass (or the last
+      # and ``runs`` rows put back for the next pass, which settle when that pass (or the last
       # one allowed) records theirs. Counted and announced under the same
       # lock that holds the counters, so a waiter cannot see the wake
       # without the count that justifies it.
@@ -520,6 +631,15 @@ proc writeRunEnds(path: string; ends: seq[string]) {.gcsafe.} =
         var entry: RunEndEntry
         if not decodeRunEnd(text, entry):
           inc malformed
+          continue
+        # NOT YET, WHILE THE RUN'S OWN ROW IS WAITING TO BE WRITTEN AGAIN.
+        # A ``runs`` row a batch rolled back is back in the queue
+        # (``requeueRunsLocked``), and the end record is a no-op beside a
+        # run with no row (``runEndInsertStatement``): written now, it would
+        # count as written and be gone. It waits for the pass that writes
+        # the row, without spending an attempt and without settling.
+        if runQueuedLocked(entry.runId) and not writerStop and
+            writerRunEnds.add(text):
           continue
         # FOLDED IN NOW AND REMOVED, so a retry below carries the sum and
         # the tally cannot be added a second time.
@@ -588,6 +708,8 @@ proc startObservationWriter*(path: string; capacity = 1024) =
     writerUserTags.clear()
     writerOwnersAbandoned.clear()
     writerRuns.clear()
+    writerRunAttempts.clear()
+    writerRunsAbandoned.clear()
     writerExecutions.clear()
     writerExtensionInserts.clear()
     writerRunTags.clear()
@@ -652,29 +774,61 @@ proc enqueueUserRecord*(statement: string;
   finally:
     release(writerLock)
 
+proc enqueueRunStatement*(statement, runId: string;
+                          countRefusal = true): bool {.discardable.} =
+  ## Queue one ``runs`` row already composed (``runInsertStatement``) for
+  ## run ``runId``. Returns false when the row was refused (writer
+  ## inactive, queue full, or the allocator refused). Never blocks on IO.
+  ## A refusal is counted in ``observationsDropped`` unless
+  ## ``countRefusal`` is false: a caller that OWES the row and offers it
+  ## again counts it once itself, when it gives it up
+  ## (``noteObservationsDropped``).
+  ##
+  ## A REFUSED ROW IS THE CALLER'S TO OWE. Every later row of the run names
+  ## it, and ``executions``' foreign key to ``runs`` refuses each one and
+  ## its whole batch with it, so the daemon keeps the statement and offers
+  ## it again ahead of the run's next row. A row that was queued and then
+  ## rolled back with its batch is this writer's to retry
+  ## (``requeueRunsLocked``) until it gives up and hands it back
+  ## (``takeAbandonedRuns``).
+  acquire(writerLock)
+  try:
+    if not writerActive or statement.len == 0 or
+        writerRuns.len + writerExecutions.len >= writerCapacity:
+      # Counted either way: an observation offered while capture is off is
+      # as lost as one offered to a full queue, and every drop is counted.
+      if countRefusal:
+        writerDropped += 1
+      return false
+    if not addRun(statement, runId, 0):
+      # The allocator refused. A row nobody can store is as lost as one
+      # offered to a full queue, and is counted the same way.
+      if countRefusal:
+        writerDropped += 1
+      return false
+    writerQueued += 1
+    true
+  finally:
+    release(writerLock)
+
 proc enqueueRunRow*(row: RunRow): bool {.discardable.} =
-  ## Returns false when the row was dropped (writer inactive or queue
-  ## full). Never blocks on IO.
+  ## ``enqueueRunStatement`` for ``row``.
   # COMPOSED OUTSIDE THE LOCK, on the thread that will free the intermediate
   # string. The recording path must never perturb the work being
   # observed, and a lock held across a formatting call is a lock every other
   # connection worker waits behind.
-  let statement = runInsertStatement(row)
+  enqueueRunStatement(runInsertStatement(row), row.runId)
+
+proc noteObservationsDropped*(count = 1'i64) =
+  ## Rows the CALLER declined to queue, counted daemon-wide exactly as a
+  ## refusal at the door is: an execution whose run's own row is still
+  ## owed would be refused by the store's foreign key and take its batch
+  ## down with it, so it is not offered at all.
+  if count <= 0:
+    return
   acquire(writerLock)
   try:
-    if not writerActive or
-        writerRuns.len + writerExecutions.len >= writerCapacity:
-      # Counted either way: an observation offered while capture is off is
-      # as lost as one offered to a full queue, and every drop is counted.
-      writerDropped += 1
-      return false
-    if not addTagged(writerRuns, writerRunTags, statement, row.runId):
-      # The allocator refused. A row nobody can store is as lost as one
-      # offered to a full queue, and is counted the same way.
-      writerDropped += 1
-      return false
-    writerQueued += 1
-    true
+    writerDropped += count
   finally:
     release(writerLock)
 
@@ -916,6 +1070,20 @@ proc takeAbandonedOwners*(): seq[int64] =
         result.add(parseBiggestInt(text))
       except ValueError:
         discard
+  finally:
+    release(writerLock)
+
+proc takeAbandonedRuns*(): seq[tuple[runId, statement: string]] =
+  ## The ``runs`` rows this writer gave up on since the last call, each
+  ## once, with the statement that writes them. The daemon owes each one
+  ## that belongs to a run still open and queues it again ahead of that
+  ## run's next row.
+  acquire(writerLock)
+  try:
+    for text in writerRunsAbandoned.takeAll():
+      let tab = text.find('\t')
+      if tab > 0:
+        result.add((runId: text[0 ..< tab], statement: text[tab + 1 .. ^1]))
   finally:
     release(writerLock)
 

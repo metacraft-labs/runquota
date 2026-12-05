@@ -931,6 +931,7 @@ proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
     observationIdentityReport: "",
     observationBootId: opaqueId("boot-"),
     observationRunIds: initTable[uint64, string](),
+    observationRunsOwed: initTable[string, string](),
     observationRunLosses: initTable[uint64, int64](),
     observationLostLeases: initHashSet[uint64](),
     observationsAccepted: 0'u64,
@@ -4041,6 +4042,12 @@ proc observationsJson(daemon: RunQuotaDaemon): string =
     # reading from its registration row alone.
     "\"run_ends_written\":" & $observationRunEndsWritten() & "," &
     "\"run_ends_lost\":" & $observationRunEndsLost() & "," &
+    # RUNS STILL OWED THEIR `runs` ROW: refused by the queue, or handed
+    # back by the writer after their batches rolled back, and offered again
+    # ahead of each run's next row (`runRowQueued`). Not 0 while the queue
+    # is full or the store refuses writes; back to 0 once each row is
+    # queued or its run has ended.
+    "\"run_rows_owed\":" & $daemon.observationRunsOwed.len & "," &
     # THE LEARNED-ESTIMATE STORE'S OWN LOSSES, for exactly the reason
     # `connections_failed` above is here. `noteEstimateWriteFailure` counts
     # every dropped batch and prints the FIRST one -- said once, because a
@@ -5060,6 +5067,63 @@ proc foldCpuEstimateFromFinish(daemon: var RunQuotaDaemon; lease: LeaseRow;
   estimate.foldIo(finish.totals, finish.sizing.io, finish.sizing.ioProfile)
   daemon.cpuEstimates[key] = estimate
 
+proc queueRunRow(daemon: var RunQuotaDaemon; row: RunRow) =
+  ## Queues a run's ``runs`` row, or keeps it OWED when the writer refuses
+  ## it at the door (a full queue, the allocator), to be offered again
+  ## ahead of the run's next row (``runRowQueued``). An owed row is counted
+  ## dropped once, when it is forgotten unwritten (``forgetOwedRun``), not at
+  ## every refusal: one that reaches the store in the end was never lost.
+  let statement = runInsertStatement(row)
+  if not enqueueRunStatement(statement, row.runId, countRefusal = false):
+    daemon.observationRunsOwed[row.runId] = statement
+
+proc forgetOwedRun(daemon: var RunQuotaDaemon; runId: string) =
+  ## The run is over, and a row still owed for it never will be written:
+  ## counted dropped, daemon-wide, once.
+  if daemon.observationRunsOwed.hasKey(runId):
+    daemon.observationRunsOwed.del(runId)
+    noteObservationsDropped()
+
+proc runIsOpen(daemon: RunQuotaDaemon; runId: string): bool =
+  for open in daemon.observationRunIds.values:
+    if open == runId:
+      return true
+  false
+
+proc runRowQueued(daemon: var RunQuotaDaemon; runId: string): bool =
+  ## Whether ``runId``'s ``runs`` row is queued or written, so a row that
+  ## names the run may be queued after it. Called AHEAD OF every such row.
+  ##
+  ## A PREREQUISITE COUNTS AS RECORDED ONLY ONCE ITS BATCH HAS COMMITTED
+  ## (`docs/database.md`, "users" and "Two writers"). A row the writer
+  ## refused at the door is owed here; one it gave up after its batches
+  ## rolled back comes back through ``takeAbandonedRuns`` and is owed again
+  ## if its run is still open. An owed row is offered again now, ahead of
+  ## the caller's row; the writer drains ``runs`` ahead of ``executions``,
+  ## so the run is in the same batch as that row or an earlier one. False
+  ## means the row is still owed, and the caller must not queue a row that
+  ## names it: the store would refuse it and take its batch down with it.
+  for abandoned in takeAbandonedRuns():
+    # THE CALLER'S OWN RUN IS OPEN BY DEFINITION: it is about to queue a row
+    # that names it. That is not the same test as ``runIsOpen`` for a
+    # standalone client's flush (``captureDeferredBatch``), whose run has no
+    # session and so no entry in ``observationRunIds``. Without this, a
+    # flush whose row the writer gave up on mid-loop would count the row
+    # dropped, find it not owed, and queue the flush's remaining records
+    # under a run the store has no row for.
+    if abandoned.runId == runId or daemon.runIsOpen(abandoned.runId):
+      daemon.observationRunsOwed[abandoned.runId] = abandoned.statement
+    else:
+      # Its run has ended: nothing will name it again.
+      noteObservationsDropped()
+  if not daemon.observationRunsOwed.hasKey(runId):
+    return true
+  if enqueueRunStatement(daemon.observationRunsOwed[runId], runId,
+      countRefusal = false):
+    daemon.observationRunsOwed.del(runId)
+    return true
+  false
+
 proc openObservationRun(daemon: var RunQuotaDaemon; session: SessionRow) =
   ## One ``runs`` row per registered session. The row is written once, at
   ## registration, and never updated: ``finished_at`` and ``exit_status``
@@ -5075,7 +5139,9 @@ proc openObservationRun(daemon: var RunQuotaDaemon; session: SessionRow) =
     return
   let runId = opaqueId("run-")
   daemon.observationRunIds[session.id.value] = runId
-  discard enqueueRunRow(RunRow(
+  # NOT DISCARDED WHEN THE QUEUE REFUSES IT: owed, and offered again ahead
+  # of the run's next row (`runRowQueued`).
+  daemon.queueRunRow(RunRow(
     runId: runId,
     hostId: daemon.observationHostId,
     tool: session.name,
@@ -5137,6 +5203,12 @@ proc endObservationRun(daemon: var RunQuotaDaemon; sessionId: uint64) =
   if not daemon.observationRunIds.hasKey(sessionId):
     return
   let runId = daemon.observationRunIds[sessionId]
+  # A RUN THAT IS STILL OWED ITS ROW gets one last offer, so a run whose
+  # row was refused and that recorded nothing since is still in the store
+  # ahead of its end record. Owed after that, it is forgotten with the run:
+  # its end record is then a no-op (`runEndInsertStatement`).
+  discard daemon.runRowQueued(runId)
+  daemon.forgetOwedRun(runId)
   let losses = daemon.observationRunLosses.getOrDefault(sessionId, 0'i64)
   daemon.observationRunIds.del(sessionId)
   daemon.observationRunLosses.del(sessionId)
@@ -5299,6 +5371,16 @@ proc captureObservation(daemon: var RunQuotaDaemon; lease: LeaseRow;
   if not daemon.observationCaptureEnabled:
     return
   if not daemon.observationRunIds.hasKey(lease.sessionId.value):
+    return
+  # THE RUN'S ROW FIRST, if it is still owed (`runRowQueued`). One that
+  # cannot be queued now leaves this execution unrecorded rather than
+  # refused by the store with every other row of its batch, and the loss is
+  # counted daemon-wide and charged to the run like any refusal at the
+  # door. Checked before the execution is remembered, so no extension row
+  # can name an execution that will not exist.
+  if not daemon.runRowQueued(daemon.observationRunIds[lease.sessionId.value]):
+    noteObservationsDropped()
+    daemon.noteRunLoss(lease.sessionId.value)
     return
   let finishedAt = unixMillisNow()
   let startedAt =
@@ -5639,7 +5721,9 @@ proc captureDeferredBatch(daemon: var RunQuotaDaemon;
   daemon.recordOwedOwner(ownerIdOf(context.peer))
   let runId = opaqueId("run-")
   let now = unixMillisNow()
-  discard enqueueRunRow(RunRow(
+  # Owed if the queue refuses it, and offered again ahead of each record
+  # below (`runRowQueued`).
+  daemon.queueRunRow(RunRow(
     runId: runId,
     hostId: daemon.observationHostId,
     tool: msg.tool,
@@ -5657,6 +5741,13 @@ proc captureDeferredBatch(daemon: var RunQuotaDaemon;
   ))
   var refused = 0'i64
   for record in msg.records:
+    # THE RUN'S ROW AHEAD OF EVERY RECORD THAT NAMES IT. A record whose run
+    # is still owed its row is not queued: the store would refuse it and
+    # take its batch down with it.
+    if not daemon.runRowQueued(runId):
+      noteObservationsDropped()
+      inc refused
+      continue
     let startedAt = int64(record.startedAtUnixMillis)
     let finishedAt = int64(record.finishedAtUnixMillis)
     if not enqueueExecutionRow(ExecutionRow(
@@ -5699,7 +5790,10 @@ proc captureDeferredBatch(daemon: var RunQuotaDaemon;
   # THE FLUSH IS THE WHOLE RUN, SO IT ENDS HERE. Its ``runs`` row already
   # carries the client's verdict; what this daemon lost of it on the way to
   # the store -- rows the queue refused just now, rows a batch rolls back
-  # later -- goes in the run's end record like any other run's.
+  # later -- goes in the run's end record like any other run's. A run
+  # whose row is still owed is over: it is forgotten, and its end record is
+  # a no-op (`runEndInsertStatement`).
+  daemon.forgetOwedRun(runId)
   discard enqueueRunEnd(daemon.observationHostId, runId, now, refused)
   # ROWS WRITTEN, not records offered. A count that included the ones the
   # decoder refused would say the flush landed whole when part of it did

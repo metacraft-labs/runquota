@@ -332,3 +332,148 @@ suite "observation_store_writer":
     check store.userRow(55).isSome
     if store.userRow(55).isSome:
       check store.userRow(55).get.name == some("new-name")
+
+  test "a runs row rolled back with its batch is written ahead of the run's next execution":
+    # A `runs` row rolled back with its batch must be queued again ahead of
+    # the next row that references it (`docs/database.md`, "Two writers").
+    # The daemon writes a session's `runs` row once, at registration, so a
+    # writer that lost it with a failed batch left every later execution of
+    # the run refused by `executions`' foreign key to `runs`, each taking
+    # its whole batch down. Here the run's row and its first execution roll
+    # back under a held write lock; the run's next execution must land with
+    # the run row ahead of it, and only the first execution counts as
+    # dropped. Mutation: counting the `runs` rows lost in `writeBatch`
+    # instead of requeueing them (no `r2` row, 0 executions, 2 dropped).
+    let dir = scratchDir("runretry")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let store = seededStore(dir)
+    startObservationWriter(store.path, 1024)
+    let ready = dir / "lock-ready"
+    let lock = startSqliteLockHolder(store.path, ready)
+    require awaitSqliteLock(ready)
+    check enqueueRunRow(RunRow(runId: "r2", hostId: "h1", tool: "tool",
+      toolVersion: "1", invocationKind: "build", startedAtUnixMillis: 2,
+      captureCompleteness: ccComplete))
+    var first = execution(1)
+    first.runId = "r2"
+    check enqueueExecutionRow(first)
+    var waited = 0
+    while observationWriteFailures() < 1 and waited < 60_000:
+      sleep(100)
+      waited += 100
+    check observationWriteFailures() >= 1
+    check observationsDropped() == 1
+    releaseSqliteLock(lock)
+    var second = execution(2)
+    second.runId = "r2"
+    check enqueueExecutionRow(second)
+    flushObservationWriter()
+    stopObservationWriter()
+    check observationsDropped() == 1
+    check takeAbandonedRuns().len == 0
+    check store.runQuery("select run_id from runs where run_id = 'r2';") ==
+      @[@["r2"]]
+    let written = store.readExecutions()
+    check written.len == 1
+    if written.len == 1:
+      check written[0].executionId == "e2"
+      check written[0].runId == "r2"
+
+  test "a run's end record waits for its runs row put back by a failed batch":
+    # The end record is a no-op beside a run with no `runs` row
+    # (`runEndInsertStatement`), so one written in the pass whose batch
+    # rolled the run's row back would count as written and be gone. Here
+    # the batch fails on a constraint (an execution naming an owner with no
+    # `users` row), not on a lock, so the end record's own transaction would
+    # succeed. The end must wait for the pass that writes the run's row
+    # again, and carry the rolled-back execution. Mutation: dropping the
+    # `runQueuedLocked` wait in `writeRunEnds` (no end record for `r3`).
+    let dir = scratchDir("runendwait")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let store = seededStore(dir)
+    startObservationWriter(store.path, 1024)
+    # All three in one pass: the writer drains every 25 ms, and these are
+    # queued within microseconds of each other.
+    check enqueueRunRow(RunRow(runId: "r3", hostId: "h1", tool: "tool",
+      toolVersion: "1", invocationKind: "build", startedAtUnixMillis: 3,
+      captureCompleteness: ccComplete))
+    var orphan = execution(3)
+    orphan.runId = "r3"
+    orphan.ownerUid = some(424242'i64)
+    check enqueueExecutionRow(orphan)
+    check enqueueRunEnd("h1", "r3", 60, 0)
+    flushObservationWriter()
+    stopObservationWriter()
+    check observationWriteFailures() == 1
+    check observationsDropped() == 1
+    check observationRunEndsWritten() == 1
+    check store.runQuery("select run_id from runs where run_id = 'r3';") ==
+      @[@["r3"]]
+    check store.runQuery("select capture_completeness, dropped_observations" &
+      " from " & runEndsTable & " where run_id = 'r3';") ==
+      @[@["degraded", "1"]]
+
+  test "a runs row the writer gives up on is handed back to the daemon":
+    # After `MaxRunEndAttempts` (5) failed passes the writer stops retrying
+    # a `runs` row and hands it back (`takeAbandonedRuns`) with the
+    # statement that writes it, so the daemon owes it and can queue it again
+    # ahead of the run's next row. It is not counted dropped: whoever gives
+    # it up for good counts it. Mutation: not recording the abandoned row
+    # (empty list, and the run never written).
+    let dir = scratchDir("rungiveup")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let store = seededStore(dir)
+    startObservationWriter(store.path, 1024)
+    let ready = dir / "lock-ready"
+    let lock = startSqliteLockHolder(store.path, ready)
+    require awaitSqliteLock(ready)
+    check enqueueRunRow(RunRow(runId: "r4", hostId: "h1", tool: "tool",
+      toolVersion: "1", invocationKind: "build", startedAtUnixMillis: 4,
+      captureCompleteness: ccComplete))
+    # Five passes, each waiting out the five-second busy timeout.
+    var abandoned: seq[tuple[runId, statement: string]] = @[]
+    var waited = 0
+    while abandoned.len == 0 and waited < 120_000:
+      sleep(200)
+      waited += 200
+      abandoned = takeAbandonedRuns()
+    releaseSqliteLock(lock)
+    check observationWriteFailures() >= 5
+    check observationsDropped() == 0
+    check abandoned.len == 1
+    if abandoned.len == 1:
+      check abandoned[0].runId == "r4"
+      check enqueueRunStatement(abandoned[0].statement, abandoned[0].runId)
+    flushObservationWriter()
+    stopObservationWriter()
+    check takeAbandonedRuns().len == 0
+    check store.runQuery("select run_id from runs where run_id = 'r4';") ==
+      @[@["r4"]]
+
+  test "a runs row offered while the writer stops is lost and counted":
+    # A stopping writer has no later pass and the daemon is going away, so
+    # a `runs` row whose batch fails then is dropped and counted here, not
+    # handed back. Mutation: handing it back while stopping (dropped 0).
+    let dir = scratchDir("runstop")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let store = seededStore(dir)
+    startObservationWriter(store.path, 1024)
+    let ready = dir / "lock-ready"
+    let lock = startSqliteLockHolder(store.path, ready)
+    require awaitSqliteLock(ready)
+    check enqueueRunRow(RunRow(runId: "r5", hostId: "h1", tool: "tool",
+      toolVersion: "1", invocationKind: "build", startedAtUnixMillis: 5,
+      captureCompleteness: ccComplete))
+    stopObservationWriter()
+    releaseSqliteLock(lock)
+    check observationsDropped() == 1
+    check takeAbandonedRuns().len == 0
+    check store.runQuery("select run_id from runs where run_id = 'r5';").len == 0

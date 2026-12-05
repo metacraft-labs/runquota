@@ -838,6 +838,14 @@ type
     observationBootId*: string
     observationRunIds*: Table[uint64, string]
       ## Session id to the ``runs`` row it opened.
+    observationRunsOwed*: Table[string, string]
+      ## Run id to the ``runs`` statement still OWED to the store: refused
+      ## by the writer queue when it was offered, or given up by the writer
+      ## after its batches rolled back (``takeAbandonedRuns``). Queued again
+      ## ahead of the run's next row (``runRowQueued``); every later row of
+      ## the run names it, and ``executions``' foreign key to ``runs`` would
+      ## refuse each one and its whole batch. Only owed runs have an entry,
+      ## and an entry goes when its run ends.
     observationRunLosses*: Table[uint64, int64]
       ## Session id to the observations of its run this daemon lost where
       ## it can see them: refused by the writer queue, or refused as a
