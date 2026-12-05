@@ -107,6 +107,10 @@
 when defined(linux) or defined(macosx):
   import std/[json, monotimes, os, osproc, streams, strtabs, strutils, unittest]
   import std/posix
+  when defined(linux):
+    import std/inotify
+  else:
+    import ../support/reasoned_skip
 
   import runquota_client
   import runquota_core
@@ -121,23 +125,32 @@ when defined(linux) or defined(macosx):
 
   proc monoNs(): int64 = getMonoTime().ticks
 
+  proc writeWhole(path, text: string) =
+    ## Write `text` to a temporary name beside `path` and rename it into
+    ## place, so a reader polling `path` sees no file or the whole file,
+    ## never the empty one `writeFile` leaves between creating and writing
+    ## it. rename(2) replaces the name atomically within one directory.
+    let tmp = path & ".tmp"
+    writeFile(tmp, text)
+    moveFile(tmp, path)
+
   proc spin(seconds: float64; output: string) =
     ## Spin one CPU until `seconds` of WALL time have passed. Writes
     ## `OUT.start` (start ns, the nice value it runs at and its cgroup) at
-    ## once and
-    ## `OUT` (start and end ns) at the end.
+    ## once and `OUT` (start and end ns) at the end, each whole (see
+    ## `writeWhole`): `timesOf()` polls them while the job runs.
     let started = monoNs()
     let nice = getpriority(PRIO_PROCESS, Id(0))
     let cgroup =
       when defined(linux): cgroupOfPid(getCurrentProcessId())
       else: "-"
-    writeFile(output & ".start", $started & " " & $nice & " " & cgroup & "\n")
+    writeWhole(output & ".start", $started & " " & $nice & " " & cgroup & "\n")
     let deadline = started + int64(seconds * 1e9)
     var x = 0'u64
     while monoNs() < deadline:
       for i in 0 ..< 50_000:
         x = x * 6364136223846793005'u64 + 1442695040888963407'u64
-    writeFile(output, $started & " " & $monoNs() & " " & $(x and 1) & "\n")
+    writeWhole(output, $started & " " & $monoNs() & " " & $(x and 1) & "\n")
 
   if paramCount() >= 3 and paramStr(1) == "--spin":
     spin(parseFloat(paramStr(2)), paramStr(3))
@@ -246,11 +259,9 @@ when defined(linux) or defined(macosx):
   proc writePressure(path: string; pct: float64) =
     ## The daemon's CPU pressure, in `/proc/pressure/cpu`'s format; written
     ## whole and renamed into place so a reader never sees half a file.
-    let tmp = path & ".tmp"
-    writeFile(tmp, "some avg10=" & formatFloat(pct, ffDecimal, 2) &
+    writeWhole(path, "some avg10=" & formatFloat(pct, ffDecimal, 2) &
       " avg60=0.00 avg300=0.00 total=0\n" &
       "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
-    moveFile(tmp, path)
 
   proc startDaemon(root, socket: string; predictive: bool; capture = true;
                    cpuMilli = Budget; memoryBytes = 0'u64): Process =
@@ -756,6 +767,63 @@ when defined(linux) or defined(macosx):
       check reclaimedGranted(socket) == 0
       let prediction = inspect(socket, "status")["admission_prediction"]
       check prediction["predictive"].getBool
+
+  suite "the burners' own files":
+    test "a burner's start and end files appear whole, by rename, never created in place":
+      # `timesOf()` is polled every 10 ms while jobs launch, and it indexes
+      # the fields of whatever start file it finds. A burner that created
+      # its file under the final name and then wrote the contents let such a
+      # read see an empty file, and on a loaded host a case crashed with an
+      # IndexDefect instead of checking anything. Racing a reader against
+      # that window is no test: it is microseconds wide, and ~1300 polled
+      # reads never landed in it.
+      # The kernel's own record is exact instead: inotify reports IN_CREATE
+      # for a name created in place and IN_MOVED_TO for a name renamed into
+      # place, so every final name must arrive by IN_MOVED_TO and none by
+      # IN_CREATE (inotify(7)).
+      when defined(linux):
+        let root = scratchDir("rqwhole")
+        defer: removeDir(root)
+        let fd = inotify_init1(O_NONBLOCK)
+        prerequisite fd >= 0, "inotify_init1 failed: " & osErrorMsg(osLastError())
+        defer: discard posix.close(fd)
+        prerequisite inotify_add_watch(fd, root.cstring,
+          IN_CREATE or IN_MOVED_TO) >= 0,
+          "inotify_add_watch failed: " & osErrorMsg(osLastError())
+        const Names = ["t", "w1", "w2"]
+        var children: seq[Process]
+        for name in Names:
+          children.add startProcess(self,
+            args = ["--spin", "0", root / name], options = {})
+        for child in children:
+          check child.waitForExit() == 0
+          child.close()
+        var created, renamedTo: seq[string]
+        var overflowed = false
+        var buffer = newSeq[byte](64 * 1024)
+        while true:
+          let n = posix.read(fd, addr buffer[0], buffer.len)
+          if n <= 0:
+            break
+          for event in inotify_events(addr buffer[0], n):
+            if (event.mask and IN_Q_OVERFLOW) != 0:
+              overflowed = true
+              continue
+            let name = $cast[cstring](addr event.name)
+            if (event.mask and IN_CREATE) != 0: created.add name
+            if (event.mask and IN_MOVED_TO) != 0: renamedTo.add name
+        checkpoint "created in place: " & $created
+        checkpoint "renamed into place: " & $renamedTo
+        prerequisite not overflowed, "the inotify queue overflowed"
+        for name in Names:
+          for final in [name & ".start", name]:
+            check fileExists(root / final)
+            check final notin created
+            check final in renamedTo
+            check readFile(root / final).splitWhitespace().len >= 3
+      else:
+        skipBecause("inotify is Linux-only, and macOS has no event that " &
+          "tells a name created in place from one renamed into place")
 
 when not (defined(linux) or defined(macosx)):
   import ../support/reasoned_skip
