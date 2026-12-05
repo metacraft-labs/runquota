@@ -25,6 +25,7 @@ when defined(posix):
   import std/[os, osproc, posix, streams, strtabs, strutils, tempfiles]
 
   import daemon_binary
+  import user_namespaces
 
   type
     LockState* = enum
@@ -227,11 +228,16 @@ when defined(posix):
 
   proc launchOwned*(root, socket: string; env: StringTableRef;
                     args: openArray[string]; launcher: openArray[string] = [];
-                    what = "the daemon"; budgetMillis = 30_000): Process =
+                    what = "the daemon"; budgetMillis = 30_000;
+                    primaryGroup = false): Process =
     ## Starts `runquotad` with `args` (the full argument list, normally from
     ## `daemonArgs`) and waits until it has bound `socket`. `launcher`, when
     ## given, is a command the daemon is started under (`unshare ...`): the
-    ## daemon's path and `args` are appended to it.
+    ## daemon's path and `args` are appended to it. `primaryGroup` starts
+    ## that whole command through `user_namespaces.underPrimaryGroup`, as a
+    ## launcher that maps subordinate ids must be (`newuidmap(1)` refuses a
+    ## real gid other than the account's primary group); the returned
+    ## process is still the launcher's, which `exec`s the daemon.
     ##
     ## THE HELPER OWNS THE DAEMON UNTIL IT RETURNS. No `defer` of the caller
     ## can stop a daemon before the helper has handed it back, so anything
@@ -249,14 +255,13 @@ when defined(posix):
     var bound = false
     try:
       let daemon = daemonPath()
-      result =
-        if launcher.len == 0:
-          startProcess(daemon, env = env, args = args,
-            options = {poStdErrToStdOut})
-        else:
-          startProcess(launcher[0], env = env,
-            args = launcher[1 .. ^1] & @[daemon] & @args,
-            options = {poStdErrToStdOut})
+      var command = @launcher & @[daemon] & @args
+      if primaryGroup:
+        let switched = underPrimaryGroup(command)
+        prerequisite switched.refused.len == 0, switched.refused
+        command = switched.command
+      result = startProcess(command[0], env = env, args = command[1 .. ^1],
+        options = {poStdErrToStdOut})
       prerequisite awaitSocket(result, socket, budgetMillis),
         result.startupContext(what & " did not bind " & socket)
       bound = true

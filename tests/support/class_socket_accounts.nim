@@ -27,7 +27,8 @@
 ## change on the host: the namespace ends with the test.
 ## `newuidmap(1)` refuses a process whose real gid is not its account's
 ## primary group, so when it differs (`sg`, `newgrp`, a session started with
-## another gid) `unshare` is started under `sg <primary group>`.
+## another gid) `unshare` is started under `sg <primary group>`, through
+## `user_namespaces.underPrimaryGroup` as every subordinate-id mapping is.
 ##
 ## NSCD IS HIDDEN TOO. glibc asks the name service cache daemon before it
 ## reads `/etc/group`, and a host's nscd (the NixOS default,
@@ -54,6 +55,8 @@
 ## account is NOT in.
 
 import std/[os, osproc, streams, strtabs, strutils]
+
+import user_namespaces
 
 when defined(linux):
   import std/posix
@@ -105,12 +108,7 @@ when defined(linux):
     let entry = getpwuid(getuid())
     if entry == nil: "" else: $entry.pw_name
 
-  proc tool(name: string): string =
-    ## A host tool, from PATH or its usual place. `newuidmap` must be the
-    ## set-user-id one the distribution installs.
-    result = findExe(name)
-    if result.len == 0 and fileExists("/usr/bin/" & name):
-      result = "/usr/bin/" & name
+  proc tool(name: string): string = hostTool(name)
 
 proc accountsUnavailable*(): string =
   ## Why the accounts cannot be arranged here (the test is then SKIPPED,
@@ -145,39 +143,21 @@ proc enterAccountsHost*(scenario: string; extraEnv: openArray[(string,
     for (key, value) in extraEnv:
       env[key] = value
     let count = min(min(uids.count, gids.count), 65536) - 1
-    var exe = tool("unshare")
-    var args = @["--user", "--map-root-user",
+    var command = @[tool("unshare"), "--user", "--map-root-user",
       "--map-users=1:" & $uids.start & ":" & $count,
       "--map-groups=1:" & $gids.start & ":" & $count,
       "--setgroups=allow", "--mount", "--fork", "--",
       getAppFilename()]
-    # BACK TO THE ACCOUNT'S PRIMARY GROUP FIRST. `newuidmap(1)` refuses a
-    # target process whose real gid is not its account's primary group
-    # ("Target process is owned by a different user"), which is every
-    # process started under `sg <group>` or `newgrp`, and every process of a
-    # session whose login gives it another primary gid (an agent session
-    # here runs with gid `runquota`). Nothing about the scenario depends on
-    # the gid outside the namespace, so the harness asks `sg(1)` for the
-    # account's own primary group -- which needs no password -- and runs
-    # `unshare` under it, rather than failing for a reason unrelated to
-    # class sockets. `sg` keeps the environment, except that the dynamic
-    # loader drops `LD_*` across its set-user-id exec; the scenario needs
-    # none of them.
-    let entry = getpwuid(getuid())
-    if entry != nil and getgid() != entry.pw_gid:
-      let primary = getgrgid(entry.pw_gid)
-      let sg = tool("sg")
-      if primary == nil or sg.len == 0:
-        return (code: 1, output: "PREREQUISITE MISSING: this process's " &
-          "real gid " & $getgid() & " is not its account's primary group " &
-          $entry.pw_gid & ", which newuidmap(1) refuses, and " &
-          (if sg.len == 0: "sg(1) is not installed to switch back"
-           else: "that group has no name for sg(1)") &
-          "; run the test from a process whose real gid is the primary group")
-      var command = @[exe]
-      command.add(args)
-      args = @[$primary.gr_name, "-c", quoteShellCommand(command)]
-      exe = sg
+    # BACK TO THE ACCOUNT'S PRIMARY GROUP FIRST (`user_namespaces`): nothing
+    # about the scenario depends on the gid outside the namespace, so a
+    # session with another real gid runs `unshare` under `sg <primary
+    # group>` rather than failing for a reason unrelated to class sockets.
+    let switched = underPrimaryGroup(command)
+    if switched.refused.len > 0:
+      return (code: 1, output: switched.refused)
+    command = switched.command
+    let exe = command[0]
+    let args = command[1 .. ^1]
     let process = startProcess(exe, args = args,
       env = env, options = {poStdErrToStdOut})
     let output = process.outputStream.readAll()
