@@ -1,4 +1,4 @@
-import std/tables
+import std/[sets, tables]
 
 import runquota_core
 import runquota_codec
@@ -33,6 +33,10 @@ type
     lastDiagnostic*: Diagnostic
     responseBuffer*: Table[uint64, RqspFrame]
     inflightRequestIds*: seq[uint64]
+    abandonedRequestIds*: HashSet[uint64]
+      ## Requests whose bounded read gave up waiting for the answer. They no
+      ## longer count as in flight; an answer that still arrives for one is
+      ## dropped instead of buffered.
     daemonRunId*: uint64
       ## The run of the daemon this client is connected to (`HelloOk`,
       ## `DaemonRunMinor`); 0 for a daemon that names no run. Carried by

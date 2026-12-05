@@ -3192,12 +3192,53 @@ when defined(posix):
     ## reads end of input instead of waiting forever for the missing tail.
     discard posix.shutdown(socket.getFd(), SHUT_RDWR)
 
-proc sendFrame*(connection: var LocalConnection; frame: string;
-                frameDiagnostic: var Diagnostic; timeoutMs = 0): bool =
-  ## Positive timeouts bound the entire POSIX socket write. Zero retains
-  ## blocking writes. Windows named-pipe writes remain synchronous/unbounded.
-  ## After failure, discard the connection. A POSIX timeout after a partial
-  ## frame shuts the socket down so neither end can reuse the broken stream.
+type
+  FrameWriteOutcome* = enum
+    ## How a ``writeFrame`` ended. The cases differ in what is left of the
+    ## connection, which is what a caller needs to decide whether it may go
+    ## on using it.
+    frameWritten
+      ## The whole frame was handed to the kernel.
+    frameWriteTimedOutUnsent
+      ## The bound ran out before ANY byte of the frame was sent: the peer
+      ## was not draining the socket. The stream is still at a frame
+      ## boundary and the connection is intact; the frame was simply not
+      ## sent, and the caller may send it (or another) later. Only a
+      ## caller that has nothing to lose by asking again should treat this
+      ## as anything but a failure: a peer that stays this slow is silent,
+      ## and silence needs a bound of its own.
+    frameWriteTimedOutPartial
+      ## The bound ran out after part of the frame was sent. The stream can
+      ## no longer be framed, so the socket has been shut down in both
+      ## directions; discard the connection.
+    frameWritePeerClosed
+      ## The peer closed the connection during the write.
+
+proc frameWriteTimeoutDiagnostic(outcome: FrameWriteOutcome;
+                                 timeoutMs: int): Diagnostic =
+  ## Both timeouts keep the historical "RQSP frame write timed out" prefix
+  ## (callers and logs match it), name the bound that ran out, and say in
+  ## the detail what was left of the connection.
+  let message = "RQSP frame write timed out after " & $timeoutMs & " ms"
+  case outcome
+  of frameWriteTimedOutUnsent:
+    diagnostic(diagProtocol, message,
+      "nothing was sent; the connection is intact")
+  else:
+    diagnostic(diagProtocol, message,
+      "part of the frame was sent; the connection was shut down")
+
+proc writeFrame*(connection: var LocalConnection; frame: string;
+                 frameDiagnostic: var Diagnostic;
+                 timeoutMs = 0): FrameWriteOutcome =
+  ## Writes one whole frame. Positive timeouts bound the entire POSIX socket
+  ## write. Zero retains blocking writes. Windows named-pipe writes remain
+  ## synchronous/unbounded. OS failures raise.
+  ##
+  ## The outcome says what is left of the connection (``FrameWriteOutcome``):
+  ## after ``frameWriteTimedOutUnsent`` it may be reused, after any other
+  ## failure it must be discarded. A POSIX timeout after a partial frame shuts
+  ## the socket down so neither end can reuse the broken stream.
   frameDiagnostic = okDiagnostic()
   case connection.kind
   of endpointUnixSocket:
@@ -3221,17 +3262,23 @@ proc sendFrame*(connection: var LocalConnection; frame: string;
         while offset < frame.len:
           let remainingMs = deadline.remainingMs
           if remainingMs <= 0:
+            result =
+              if offset > 0: frameWriteTimedOutPartial
+              else: frameWriteTimedOutUnsent
             if offset > 0:
               connection.socket.poisonAfterPartialWrite()
-            frameDiagnostic = diagnostic(diagProtocol, "RQSP frame write timed out")
-            return false
+            frameDiagnostic = frameWriteTimeoutDiagnostic(result, timeoutMs)
+            return
           var fds = TPollfd(fd: cint(connection.socket.getFd()), events: POLLOUT)
           let ready = poll(addr fds, Tnfds(1), cint(remainingMs))
           if ready == 0:
+            result =
+              if offset > 0: frameWriteTimedOutPartial
+              else: frameWriteTimedOutUnsent
             if offset > 0:
               connection.socket.poisonAfterPartialWrite()
-            frameDiagnostic = diagnostic(diagProtocol, "RQSP frame write timed out")
-            return false
+            frameDiagnostic = frameWriteTimeoutDiagnostic(result, timeoutMs)
+            return
           if ready < 0:
             let error = osLastError()
             if error == OSErrorCode(EINTR):
@@ -3259,9 +3306,9 @@ proc sendFrame*(connection: var LocalConnection; frame: string;
             raiseOSError(error)
           if sent == 0:
             frameDiagnostic = diagnostic(diagProtocol, "RQSP connection closed during write")
-            return false
+            return frameWritePeerClosed
           offset += sent
-        return true
+        return frameWritten
     connection.socket.send(frame, flags = {})
   of endpointNamedPipe:
     when defined(windows):
@@ -3271,7 +3318,15 @@ proc sendFrame*(connection: var LocalConnection; frame: string;
       raise newException(OSError, "named-pipe send is only supported on Windows")
   else:
     raise newException(OSError, "unsupported RunQuota connection")
-  true
+  frameWritten
+
+proc sendFrame*(connection: var LocalConnection; frame: string;
+                frameDiagnostic: var Diagnostic; timeoutMs = 0): bool =
+  ## ``writeFrame`` for callers that only need to know whether the frame was
+  ## written: false on any failure, after which the connection should be
+  ## discarded. A caller that can go on after a write that timed out with
+  ## nothing sent uses ``writeFrame`` instead.
+  connection.writeFrame(frame, frameDiagnostic, timeoutMs) == frameWritten
 
 proc sendFrame*(connection: var LocalConnection; frame: string; timeoutMs = 0) =
   ## Convenience form for callers that use exceptions for transport failures.

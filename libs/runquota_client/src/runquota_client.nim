@@ -1,4 +1,4 @@
-import std/[options, os, tables, strutils, monotimes, times]
+import std/[options, os, sets, tables, strutils, monotimes, times]
 when defined(posix):
   from std/posix import EACCES, EPERM, ECONNREFUSED, ENOENT, ENOTDIR,
     ENAMETOOLONG, ETIMEDOUT, ECONNRESET, EPIPE, EAGAIN, Stat, lstat, errno,
@@ -203,27 +203,62 @@ proc forMachine*(request: ResourceRequest; machineId: string): ResourceRequest =
   result = request
   result.resources = result.resources.forMachine(machineId)
 
-proc requestFrame(client: var RunQuotaClient; kind: RqspMessageKind;
-    payload: string; timeoutMs = 0): uint64 =
+proc writeRequestFrame(client: var RunQuotaClient; kind: RqspMessageKind;
+    payload: string; requestId: var uint64;
+    timeoutMs = 0): FrameWriteOutcome =
+  ## Sends one request and says how the write ended. The request counts as
+  ## in flight -- and its id is returned in ``requestId`` -- only once the
+  ## whole frame was written, so a write that failed takes no slot of
+  ## ``flow.maxInflightRequests``. On any failure ``lastDiagnostic`` says
+  ## why; a refusal for the in-flight limit raises, since nothing was tried.
   if uint32(client.inflightRequestIds.len) >= client.flow.maxInflightRequests:
     client.lastDiagnostic = diagnostic(diagProtocol, "in-flight request limit exceeded")
     raise newException(RunQuotaClientError, client.lastDiagnostic.message)
+  # A request id is never reused, even for a frame that was never sent: ids
+  # only have to be unique on the connection.
   inc client.nextRequestId
-  let requestId = client.nextRequestId
+  requestId = client.nextRequestId
   var frameDiagnostic: Diagnostic
-  if not client.connection.sendFrame(
-      encodeFrame(kind, FrameFlagRequest, requestId, payload),
-      frameDiagnostic, timeoutMs):
+  result = client.connection.writeFrame(
+    encodeFrame(kind, FrameFlagRequest, requestId, payload),
+    frameDiagnostic, timeoutMs)
+  if result == frameWritten:
+    client.inflightRequestIds.add(requestId)
+  else:
     client.lastDiagnostic = frameDiagnostic
+
+proc requestFrame(client: var RunQuotaClient; kind: RqspMessageKind;
+    payload: string; timeoutMs = 0): uint64 =
+  if client.writeRequestFrame(kind, payload, result, timeoutMs) != frameWritten:
     raise newException(RunQuotaClientError, client.lastDiagnostic.message)
-  client.inflightRequestIds.add(requestId)
-  requestId
 
 proc forgetInflight(client: var RunQuotaClient; requestId: uint64) =
   for i, id in client.inflightRequestIds:
     if id == requestId:
       client.inflightRequestIds.delete(i)
       return
+
+proc abandonRequest(client: var RunQuotaClient; requestId: uint64) =
+  ## Stops waiting for ``requestId``'s answer: a bounded read gave up on it.
+  ##
+  ## The request no longer counts as in flight. It used to, for good: a
+  ## bounded liveness probe (``daemonStatus(timeoutMs)``) against a daemon
+  ## too slow to answer in time kept its slot, so a silence of
+  ## ``maxInflightRequests`` probes used the limit up and every request
+  ## after it -- the ``GrantNext`` a waiting build sends once the daemon
+  ## recovers included -- was refused with "in-flight request limit
+  ## exceeded". The answer may still arrive; it is then dropped, not kept
+  ## (``keepUnmatchedFrame``).
+  client.forgetInflight(requestId)
+  client.abandonedRequestIds.incl(requestId)
+
+proc keepUnmatchedFrame(client: var RunQuotaClient; frame: RqspFrame) =
+  ## Keeps a frame that answers another request than the one being read for
+  ## its own reader, unless that request was abandoned: nobody will read
+  ## that answer, so it is dropped rather than buffered forever.
+  let requestId = frame.header.requestId
+  if client.abandonedRequestIds.missingOrExcl(requestId):
+    client.responseBuffer[requestId] = frame
 
 proc readResponse(client: var RunQuotaClient; requestId: uint64;
                   timeoutMs = 0): RqspFrame =
@@ -249,19 +284,21 @@ proc readResponse(client: var RunQuotaClient; requestId: uint64;
       if responseDeadline != 0:
         let remainingNs = responseDeadline - getMonoTime().ticks
         if remainingNs <= 0:
+          client.abandonRequest(requestId)
           client.lastDiagnostic = diagnostic(diagProtocol,
             "daemon response deadline exceeded")
           raise newException(RunQuotaClientError, client.lastDiagnostic.message)
         remainingMs = int((remainingNs + 999_999) div 1_000_000)
       var frame: RqspFrame
       if not client.connection.receiveFrame(frame, remainingMs):
+        client.abandonRequest(requestId)
         client.lastDiagnostic = diagnostic(diagProtocol, "daemon closed the RQSP connection")
         raise newException(RunQuotaClientError, client.lastDiagnostic.message)
       if frame.header.requestId == requestId:
         result = frame
         client.forgetInflight(requestId)
         break
-      client.responseBuffer[frame.header.requestId] = frame
+      client.keepUnmatchedFrame(frame)
   if (result.header.flags and FrameFlagError) != 0 or
       result.header.messageKind == rqError:
     var errorMessage: ProtocolErrorMessage
@@ -1208,13 +1245,26 @@ type
     ##   on the same request rather than emitting a fresh GrantNext.  A
     ##   timeout is *ambiguous* on its own (a merely-slow daemon vs a
     ##   wedged one); callers disambiguate with a ``daemonStatus`` liveness
-    ##   probe before concluding the daemon is unresponsive.
+    ##   probe before concluding the daemon is unresponsive.  With
+    ##   ``writeDeferred`` the GrantNext could not even be SENT within the
+    ##   bound (see ``GrantPollFrame.writeDeferred``): the same silence, met
+    ##   one step earlier.
     grantPollFrame
     grantPollTimeout
 
   GrantPollFrame* = object
     kind*: GrantPollKind
     decisions*: seq[OfferedLease]   ## valid when ``kind == grantPollFrame``.
+    writeDeferred*: bool
+      ## ``kind == grantPollTimeout`` only: this attempt had to send a new
+      ## GrantNext and could not write ANY of it within the bound -- the
+      ## daemon was not draining its socket. Nothing was sent, the stream is
+      ## intact, and no request is parked, so the next attempt sends one.
+      ## It is reported as a timeout and not raised because to the caller it
+      ## is the same thing: a daemon that did not answer within the bound,
+      ## which the caller's liveness probe and silence deadline already
+      ## judge. Raising failed the work that was waiting for the grant on
+      ## the first slow moment of a loaded host, though nothing was lost.
 
 proc pollNextGrantBounded*(session: var RunQuotaSession;
                            timeoutMs: int): GrantPollFrame =
@@ -1233,6 +1283,13 @@ proc pollNextGrantBounded*(session: var RunQuotaSession;
   ## ``timeoutMs <= 0`` falls back to a single blocking round-trip
   ## (equivalent to ``pollNextGrant``) so callers that want the legacy
   ## behaviour still work.
+  ##
+  ## The bound covers the write of a new GrantNext too. A write that runs
+  ## out of it before sending anything is a timeout with ``writeDeferred``,
+  ## not an error: the connection is intact and the next call sends the
+  ## request. A write that runs out after part of the frame has broken the
+  ## stream (the socket is shut down) and raises, like any other transport
+  ## failure; so does a closed peer.
   if not session.active:
     session.client[].lastDiagnostic =
       diagnostic(diagInvalidArgument, "session is not active")
@@ -1241,8 +1298,22 @@ proc pollNextGrantBounded*(session: var RunQuotaSession;
     return GrantPollFrame(kind: grantPollFrame, decisions: session.pollNextGrant())
   if session.pendingGrantRequestId == 0'u64:
     let msg = GrantNextMessage(sessionId: session.id)
-    session.pendingGrantRequestId =
-      session.client[].requestFrame(rqGrantNext, encodeGrantNext(msg), timeoutMs)
+    var sentId: uint64
+    case session.client[].writeRequestFrame(rqGrantNext, encodeGrantNext(msg),
+        sentId, timeoutMs)
+    of frameWritten:
+      session.pendingGrantRequestId = sentId
+    of frameWriteTimedOutUnsent:
+      # Nothing parked, nothing in flight: ``writeRequestFrame`` counts a
+      # request only once it is written, so the next call simply sends it.
+      return GrantPollFrame(kind: grantPollTimeout, writeDeferred: true)
+    of frameWriteTimedOutPartial, frameWritePeerClosed:
+      # The connection is lost. Say how: the detail is what tells a frame
+      # cut off part-way from a write that sent nothing.
+      let lost = session.client[].lastDiagnostic
+      raise newException(RunQuotaClientError,
+        if lost.detail.len > 0: lost.message & ": " & lost.detail
+        else: lost.message)
   let requestId = session.pendingGrantRequestId
   # If the response was already buffered by an earlier read, take it now.
   if session.client[].responseBuffer.hasKey(requestId):
@@ -1262,7 +1333,7 @@ proc pollNextGrantBounded*(session: var RunQuotaSession;
     # request id stays parked so we keep waiting on the same GrantNext.
     return GrantPollFrame(kind: grantPollTimeout)
   if frame.header.requestId != requestId:
-    session.client[].responseBuffer[frame.header.requestId] = frame
+    session.client[].keepUnmatchedFrame(frame)
     # We received *a* frame (liveness) but not the one we wanted; report it
     # as a timeout for this request so the caller resets its clock on the
     # next bounded read picking up the right id — but the parked id stays.

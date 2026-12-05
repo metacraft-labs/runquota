@@ -132,7 +132,12 @@ when defined(posix):
         msgDontWait) > 0
     elif mode == "partial":
       var diag: Diagnostic
-      doAssert not connection.sendFrame(payload, diag, BudgetMs)
+      # `writeFrame` says what is left of the connection: part of the frame
+      # went out, so it is not reusable, and the message names the bound.
+      doAssert connection.writeFrame(payload, diag, BudgetMs) ==
+        frameWriteTimedOutPartial
+      doAssert ("after " & $BudgetMs & " ms") in diag.message
+      doAssert "part of the frame was sent" in diag.detail
       # A truncated frame leaves the stream unframeable. The peer must see end
       # of input rather than wait forever for the frame's missing tail, and a
       # later frame must not be spliced into the middle of the truncated one.
@@ -186,6 +191,10 @@ when defined(posix):
       doAssert failed
       doAssert client.lastDiagnostic.code == diagProtocol
       doAssert "write timed out" in client.lastDiagnostic.message
+      if mode == "status":
+        # The status request met a full buffer and sent nothing, so the
+        # stream is still at a frame boundary.
+        doAssert "nothing was sent" in client.lastDiagnostic.detail
       doAssert client.inflightRequestIds.len == 0
       doAssert elapsed >= 100 and elapsed < 1000
     doAssert fcntl(connection.socket.getFd(), F_GETFL, 0) == originalFlags
