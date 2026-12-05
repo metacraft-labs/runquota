@@ -4883,15 +4883,29 @@ proc leaseMemoryCap(daemon: RunQuotaDaemon; lease: LeaseRow;
     othersMemoryBytes, daemon.config.memoryCapFactorMilli, finishes,
     maxPeakAt, maxPeakSession)
 
-proc machineMemoryHeld(daemon: RunQuotaDaemon; lease: LeaseRow): uint64 =
-  ## What the leases holding memory on `lease`'s machine charge to its
-  ## ledger now: granted, starting or running, any user. The USAGE figure,
-  ## not the class reservations: it is what admission has granted, which is
-  ## what the free budget is free of.
+proc memoryKeptFromLease(daemon: RunQuotaDaemon; lease: LeaseRow): uint64 =
+  ## *H* of the memory cap (`memory_caps.grantMemoryCap`): what admission
+  ## keeps from `lease` on its machine now, the figure `fitsNow` judged it
+  ## against.
+  ##
+  ## * The memory the OTHER leases on that machine charge to its ledger:
+  ##   granted, starting or running, any user. Read before `lease` itself is
+  ##   charged, so it is every other lease's.
+  ## * Plus the reserved memory of every class other than `lease`'s own that
+  ##   the class does not hold (`protectedFrom`). Reserved memory is never
+  ##   lent, so admission could never grant it to `lease`, and a `budget`
+  ##   cap that left it in would let a first-run lease outside the class
+  ##   grow into what the class was promised. What a class holds is already
+  ##   in the ledger figure, so only the unheld part is added. Reservations
+  ##   apply to the `local` machine only, as in `fits`.
   var machine: MachineCapacity
   if not daemon.machineFor(lease.resources.resolvedMachineId(), machine):
     return 0'u64
-  daemon.machineUsage.getOrDefault(machine.id, MachineUsage()).memory
+  result = daemon.machineUsage.getOrDefault(machine.id, MachineUsage()).memory
+  if machine.id == DefaultMachineId:
+    var protectedCpu, protectedMemory: uint64
+    daemon.protectedFrom(lease.className, protectedCpu, protectedMemory)
+    result += protectedMemory
 
 proc growthExpectation(daemon: RunQuotaDaemon;
                        commandStatsId: string): GrowthExpectationMessage =
@@ -5610,10 +5624,11 @@ proc grantQueuedLease(daemon: var RunQuotaDaemon; id: uint64; delivered: bool) =
   # THE MEMORY CAP, computed here because every grant passes here (a
   # request, an offer, a `GrantNext` promotion, a sub-lease) and fixed from
   # here on. Read BEFORE the transition charges this lease to the ledger, so
-  # the memory held is what every OTHER lease holds at this moment.
+  # the memory held is what every OTHER lease holds at this moment, and
+  # with it what other classes' reservations keep from this lease.
   if lease.parentLeaseId == 0'u64:
     lease.memoryCap = daemon.leaseMemoryCap(lease,
-      daemon.machineMemoryHeld(lease))
+      daemon.memoryKeptFromLease(lease))
   daemon.transitionLeaseState(lease, leaseStateGranted)
   # THE REQUESTER AS THE CHILD, FOR THE NEXT DAEMON ONLY
   # (`RequesterRecordBit`): committed before the grant is answered, naming

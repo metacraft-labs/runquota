@@ -64,8 +64,10 @@ proc grantMemoryCap*(maxPeakBytes, declaredBytes, budgetBytes,
                      maxPeakSession = ""): GrantMemoryCap =
   ## The cap of a host lease with a memory dimension, from the command's
   ## largest successful peak (M), its declared cap (D), the target machine's
-  ## memory budget (B) and the memory every OTHER lease on that machine holds
-  ## at the grant (H):
+  ## memory budget (B) and what admission keeps from this lease on that
+  ## machine at the grant (H): the memory every OTHER lease there holds, plus
+  ## the reserved memory of every other class that the class does not hold
+  ## (the same figure admission charges it, `protectedFrom` in the daemon):
   ##
   ## * M > 0 and at least `MinLearnedCapFinishes` finishes recorded:
   ##   min(B, max(⌈f × M⌉, 1 GiB, D)), basis `learned`, or `declared` when D
@@ -76,7 +78,8 @@ proc grantMemoryCap*(maxPeakBytes, declaredBytes, budgetBytes,
   ## * M = 0, D > 0: min(B, max(D, B − H)), basis `declared` when D is the
   ##   larger and `budget` otherwise -- a declaration only ever raises a cap;
   ## * otherwise B − H, basis `budget`: the memory admission had not promised
-  ##   to anyone else when this lease was granted. The lease was admitted, so
+  ##   to anyone else, another lease or another class's reservation, when
+  ##   this lease was granted. The lease was admitted, so
   ##   this is at least its own effective memory, and the cap never undercuts
   ##   what admission charged. A breach of it is not a regression: the
   ##   command has no recorded maximum and the host was short.
