@@ -171,6 +171,32 @@ suite "what a registered VM is charged":
     check not daemon.report(id, 0)
     check daemon.leases[id].resources.cpu.value == VmCpu
 
+  test "a report out of sequence ends the link":
+    # A link's reports are numbered from 1, one more each time, on a stream
+    # that cannot reorder them: a report out of sequence comes from a
+    # broken or replayed guest, so it must not move the charge. Refused
+    # here, the listener closes the link and the VM is charged its full
+    # shape.
+    var daemon = testDaemon("sequence")
+    let id = daemon.registerVm()
+    discard daemon.link()
+    check daemon.applyVmReport(7'u64, id, MachineReportMessage(sequence: 1,
+      grantedCpuMilli: 500))
+    check daemon.leases[id].resources.cpu.value == 500'u32
+    # A replayed report: the same sequence number again, claiming less.
+    check not daemon.applyVmReport(7'u64, id, MachineReportMessage(
+      sequence: 1, grantedCpuMilli: 0))
+    check daemon.leases[id].resources.cpu.value == 500'u32
+    # A gap: 3 after 1.
+    var gap = testDaemon("sequence-gap")
+    let gid = gap.registerVm()
+    discard gap.link()
+    check gap.applyVmReport(7'u64, gid, MachineReportMessage(sequence: 1,
+      grantedCpuMilli: 500))
+    check not gap.applyVmReport(7'u64, gid, MachineReportMessage(
+      sequence: 3, grantedCpuMilli: 0))
+    check gap.leases[gid].resources.cpu.value == 500'u32
+
   test "a newer link replaces the older one":
     var daemon = testDaemon("replace")
     let id = daemon.registerVm()
