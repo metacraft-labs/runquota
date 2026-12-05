@@ -210,6 +210,16 @@ A `runquotad` older than this table refuses a file that has it: it does not
 start, and a reload is refused with the budget in force unchanged. Upgrade
 the daemon before adding the table.
 
+A client that knows its own plan better than the curve does can say so. A
+resizable lease's holder may declare the width it plans to use, phase by
+phase, and that plan replaces the learned curve for the rest of its run (a
+reclaimed lease stays at its charge). It may also give width back itself by
+lowering its target: its charge falls as its workers finish, and the daemon
+never narrows the lease below the lowered target or its grant, whichever is
+lower (growing again is a request, and what it gains is lent). A holder that names a width at or above
+its current target caps the width the daemon widens it to. `runquota leases
+--json` shows each lease's `floor_milli` and declared `plan`.
+
 **Classes, reservations and the oversubscription target.** A launcher
 puts its sessions in a *class* by exporting `RUNQUOTA_CLASS` (for example
 `ci`), and the host file can reserve capacity for a class and let CPU

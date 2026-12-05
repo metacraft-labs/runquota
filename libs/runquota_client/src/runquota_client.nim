@@ -849,6 +849,11 @@ const
     ## class the group joins if this session creates it. A class may hold a
     ## reservation in the host file. Unset or empty: no class.
 
+proc supportsClientNarrowing*(client: RunQuotaClient): bool =
+  ## Whether the daemon lets a resizable lease's holder lower its own target
+  ## and declare its plan (``ClientNarrowMinor``).
+  client.capabilities.protocolMinor >= ClientNarrowMinor
+
 proc supportsNegotiatedWidths*(client: RunQuotaClient): bool =
   ## Whether the daemon understands CPU ranges on host leases and the resize
   ## messages. Below ``NegotiatedWidthsMinor`` a request asks for one value.
@@ -1500,6 +1505,12 @@ proc resizeExchange(lease: var RunQuotaLease; kind: RqspMessageKind;
 
 proc checkResizable(lease: RunQuotaLease) =
   if lease.session.isNil or not lease.active:
+    # THE DIAGNOSTIC IS SET HERE TOO, not only the exception: a caller that
+    # maps a failure by `lastDiagnostic` (the C ABI) would otherwise read
+    # whatever an earlier call left there.
+    if not lease.session.isNil:
+      lease.session.client[].lastDiagnostic = diagnostic(diagInvalidArgument,
+        "lease is not active")
     raise newException(RunQuotaClientError, "lease is not active")
   if not lease.session.client[].supportsNegotiatedWidths():
     lease.session.client[].lastDiagnostic = diagnostic(diagUnsupportedVersion,
@@ -1531,6 +1542,53 @@ proc requestGrow*(lease: var RunQuotaLease;
     encodeLeaseGrowRequest(LeaseGrowRequestMessage(
       sessionId: lease.session.id, leaseId: lease.id,
       cpuWantedMilli: wanted.value)))
+
+proc checkClientNarrowing(lease: RunQuotaLease) =
+  lease.checkResizable()
+  if not lease.session.client[].supportsClientNarrowing():
+    lease.session.client[].lastDiagnostic = diagnostic(diagUnsupportedVersion,
+      "daemon (protocol minor " &
+      $lease.session.client[].capabilities.protocolMinor &
+      ") predates client-initiated narrowing; the lease keeps its target " &
+      "until the daemon narrows it")
+    raise newException(RunQuotaClientError,
+      lease.session.client[].lastDiagnostic.message)
+
+proc narrowTo*(lease: var RunQuotaLease;
+               target: MilliCpu): LeaseResizeMessage =
+  ## Give width back: lower this resizable lease's target to ``target``
+  ## (the daemon clamps it up to the lease's minimum and to what its
+  ## sub-leases hold). The charge follows as the jobserver's tokens come
+  ## back -- keep calling ``reportResized`` -- and the floor (the width the
+  ## daemon never narrows the lease below) comes down to the new target if
+  ## it was higher; it never rises: growing again is ``requestGrow``, and
+  ## what that gains is lent. A target at or above the one in force leaves
+  ## the target and the floor as they are, and caps the width the daemon
+  ## widens the lease to. Answers with the target in force.
+  lease.checkClientNarrowing()
+  lease.resizeExchange(rqLeaseNarrow, encodeLeaseNarrow(LeaseNarrowMessage(
+    sessionId: lease.session.id, leaseId: lease.id,
+    cpuTargetMilli: target.value)))
+
+proc declarePlan*(lease: var RunQuotaLease;
+                  phases: openArray[LeasePlanPhase]): LeaseResizeMessage =
+  ## State the width this resizable lease plans to use from now on, phase by
+  ## phase (an ``expectedMillis`` of 0 runs to the end). Advice to the
+  ## daemon's predictive admission only: it moves nothing, and the holder
+  ## moves its target at each phase boundary with ``narrowTo`` or
+  ## ``requestGrow``. Replaces any earlier plan. At most
+  ## ``MaxLeasePlanPhases`` phases; more is refused here, before anything is
+  ## sent.
+  lease.checkClientNarrowing()
+  if phases.len > MaxLeasePlanPhases:
+    lease.session.client[].lastDiagnostic = diagnostic(diagInvalidArgument,
+      "a plan holds at most " & $MaxLeasePlanPhases & " phases, got " &
+      $phases.len)
+    raise newException(RunQuotaClientError,
+      lease.session.client[].lastDiagnostic.message)
+  lease.resizeExchange(rqDeclareLeasePlan,
+    encodeDeclareLeasePlan(DeclareLeasePlanMessage(
+      sessionId: lease.session.id, leaseId: lease.id, phases: @phases)))
 
 # ---------------------------------------------------------------------------
 # Nested bridges: sub-leases of a parent lease

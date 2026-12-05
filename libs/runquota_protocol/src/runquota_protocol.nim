@@ -20,7 +20,10 @@ const ClassSocketsServed* = defined(linux)
   ## each platform has to be shown to do before its daemon relies on it.
   ## Until then a daemon elsewhere announces `ClassesMinor` and keeps that
   ## minor's behaviour (the class block accepted on its one socket).
-const RqspProtocolMinor* = (when ClassSocketsServed: 20'u16 else: 20'u16)
+const RqspProtocolMinor* = (when ClassSocketsServed: 21'u16 else: 21'u16)
+  ## MINOR 21 (`ClientNarrowMinor`) ON BOTH ARMS: a client may narrow its own
+  ## resizable lease and declare its plan on every platform.
+  ##
   ## MINOR 20 (`ExpectedMemoryMinor`) ON BOTH ARMS: a request may state an
   ## expected peak for a command with no learned memory figure, on every
   ## platform.
@@ -287,6 +290,18 @@ const ExpectedMemoryMinor* = 20'u16
   ## below this minor refuses the bit, as it refuses every unknown requester
   ## flag, so a client sends it only to a daemon at this minor or above and
   ## otherwise sends the request without it.
+const ClientNarrowMinor* = 21'u16
+  ## The first minor at which a resizable lease's holder may lower its own
+  ## target (`rqLeaseNarrow`) and declare the width it plans to use
+  ## (`rqDeclareLeasePlan`). A client sends neither to an older daemon; there
+  ## it keeps its target and waits to be narrowed. Reserved as 16 when it was
+  ## specified, and numbered when it landed, as the next free minor.
+
+const MaxLeasePlanPhases* = 32
+  ## The most phases one `DeclareLeasePlan` may carry: a plan is a handful of
+  ## phases (a parallel bulk, a tail), and the bound keeps a declaration's
+  ## size and the prediction's walk over it small whatever a client sends.
+
 const RequesterRecordBit* = 1'u32
   ## Bit 0 of a request's requester flags word (`DaemonRunMinor`): from the
   ## grant on, the daemon's lease file names the REQUESTING CLIENT ITSELF as
@@ -2847,6 +2862,59 @@ proc decodeLeaseResized*(payload: string;
   if r.remaining != 0: return false
   msg = LeaseResizedMessage(sessionId: sessionId(sessionRaw),
     leaseId: leaseId(leaseRaw), cpuCurrentMilli: current)
+  true
+
+proc encodeLeaseNarrow*(msg: LeaseNarrowMessage): string =
+  var w = writer()
+  w.writeU64(msg.sessionId.value)
+  w.writeU64(msg.leaseId.value)
+  w.writeU32(msg.cpuTargetMilli)
+  w.data
+
+proc decodeLeaseNarrow*(payload: string; msg: var LeaseNarrowMessage): bool =
+  var r = reader(payload)
+  var sessionRaw, leaseRaw: uint64
+  var target: uint32
+  if not r.readU64(sessionRaw): return false
+  if not r.readU64(leaseRaw): return false
+  if not r.readU32(target): return false
+  if r.remaining != 0: return false
+  msg = LeaseNarrowMessage(sessionId: sessionId(sessionRaw),
+    leaseId: leaseId(leaseRaw), cpuTargetMilli: target)
+  true
+
+proc encodeDeclareLeasePlan*(msg: DeclareLeasePlanMessage): string =
+  ## A u32 count, then (cpu_milli u32, expected_millis u32) per phase.
+  var w = writer()
+  w.writeU64(msg.sessionId.value)
+  w.writeU64(msg.leaseId.value)
+  w.writeU32(uint32(msg.phases.len))
+  for phase in msg.phases:
+    w.writeU32(phase.cpuMilli)
+    w.writeU32(phase.expectedMillis)
+  w.data
+
+proc decodeDeclareLeasePlan*(payload: string;
+                             msg: var DeclareLeasePlanMessage): bool =
+  ## Refuses more than `MaxLeasePlanPhases` phases before reading them, so a
+  ## count from the wire never sizes an allocation, and refuses a payload
+  ## whose length disagrees with its count.
+  var r = reader(payload)
+  var sessionRaw, leaseRaw: uint64
+  var count: uint32
+  if not r.readU64(sessionRaw): return false
+  if not r.readU64(leaseRaw): return false
+  if not r.readU32(count): return false
+  if count > uint32(MaxLeasePlanPhases): return false
+  var phases = newSeqOfCap[LeasePlanPhase](int(count))
+  for _ in 0'u32 ..< count:
+    var phase: LeasePlanPhase
+    if not r.readU32(phase.cpuMilli): return false
+    if not r.readU32(phase.expectedMillis): return false
+    phases.add(phase)
+  if r.remaining != 0: return false
+  msg = DeclareLeasePlanMessage(sessionId: sessionId(sessionRaw),
+    leaseId: leaseId(leaseRaw), phases: phases)
   true
 
 proc encodeLeaseResize*(msg: LeaseResizeMessage): string =

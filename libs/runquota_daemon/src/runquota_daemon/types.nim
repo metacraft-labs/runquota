@@ -608,9 +608,19 @@ type
       ## widen the lease above its grant while nothing waits, and narrow it
       ## back towards the grant when something does.
     grantCpuMilli*: uint32
-      ## The width the lease was granted. Narrowing never goes below it: the
-      ## grant is what admission promised, and only width added by widening
-      ## is lent.
+      ## The width the lease was granted, as recorded and inspected. It never
+      ## changes after the grant; the floor below is what narrowing respects.
+    floorCpuMilli*: uint32
+      ## The width RunQuota never narrows the lease below: its grant, until
+      ## the holder gives width back itself (`LeaseNarrow`), which lowers the
+      ## floor to the target it asked for when that is below it
+      ## (min(floor, target)); it never rises. Only width above the floor is
+      ## lent, and only that is taken back for a waiter.
+    plan*: seq[LeasePlanPhase]
+    planDeclaredAtMillis*: int64
+      ## The phases the holder declared (`DeclareLeasePlan`), clamped to the
+      ## lease's range, and when (monotonic milliseconds). Advice to
+      ## predictive admission only; empty when none was declared.
     cpuTargetMilli*: uint32
     cpuCurrentMilli*: uint32
       ## The width the jobserver should follow, and the width it last said it
