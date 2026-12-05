@@ -50,7 +50,8 @@ when defined(posix):
   const IsolationKeys* = ["RUNQUOTA_ENDPOINT_SCOPE", "RUNQUOTA_ENDPOINT_OWNER_UID",
     "RUNQUOTA_ENDPOINT_GROUP", "RUNQUOTA_SOCKET", "RUNQUOTA_USER_ENDPOINT_DIR",
     "RUNQUOTA_EXIT_WITH_PARENT", "RUNQUOTA_EXIT_WITH_PARENT_PID",
-    "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES", "RUNQUOTA_PARENT_LEASE"]
+    "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES", "RUNQUOTA_PARENT_LEASE",
+    "RUNQUOTA_STRICT"]
     ## Removed from every child's environment before the fixture sets its
     ## own: an inherited value of any of them would point the daemon at
     ## something other than the scratch endpoint, or change its lifetime.
@@ -60,6 +61,11 @@ when defined(posix):
     ## lease and places nothing, so a placement test would judge the
     ## outer step instead of its own launch. A test about nesting sets it
     ## itself, after this.
+    ## `RUNQUOTA_STRICT` is exported into agent sessions (the `ai` harness
+    ## sets it): a client that inherits it refuses where the specified
+    ## default warns and runs the command unleased, so a case about that
+    ## default would judge the caller's session instead. A case about
+    ## strict behaviour sets it itself, after this.
 
   proc prerequisite*(condition: bool; message = "fixture prerequisite failed") =
     ## Always active, in every build mode; raises so the test's own `defer`s

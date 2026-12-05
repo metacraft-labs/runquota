@@ -449,6 +449,15 @@ proc observationsJson(socketPath: string): JsonNode =
 
 const Runs = 4
 
+# THESE CASES TEST THE DEFAULT, NON-STRICT DEGRADATION: with no daemon, a
+# client warns and runs the command unleased. Every client below inherits
+# this process's environment, and agent sessions export `RUNQUOTA_STRICT=1`
+# (the `ai` harness does), which turns that default into a refusal -- the
+# cases would then judge the caller's session, not the shipped behaviour.
+# Cleared once for the whole file, before any client starts; a case about
+# strict behaviour would set it itself.
+delEnv("RUNQUOTA_STRICT")
+
 suite "standalone_daemonless_degradation":
 
   # -------------------------------------------------------------------------
