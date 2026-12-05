@@ -50,10 +50,16 @@ when defined(posix):
   const IsolationKeys* = ["RUNQUOTA_ENDPOINT_SCOPE", "RUNQUOTA_ENDPOINT_OWNER_UID",
     "RUNQUOTA_ENDPOINT_GROUP", "RUNQUOTA_SOCKET", "RUNQUOTA_USER_ENDPOINT_DIR",
     "RUNQUOTA_EXIT_WITH_PARENT", "RUNQUOTA_EXIT_WITH_PARENT_PID",
-    "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"]
+    "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES", "RUNQUOTA_PARENT_LEASE"]
     ## Removed from every child's environment before the fixture sets its
     ## own: an inherited value of any of them would point the daemon at
     ## something other than the scratch endpoint, or change its lifetime.
+    ## `RUNQUOTA_PARENT_LEASE` is set for everything inside a leased step
+    ## (`runquota run`, as a host's step admission starts the suite): a
+    ## launcher that inherits it believes it runs inside another daemon's
+    ## lease and places nothing, so a placement test would judge the
+    ## outer step instead of its own launch. A test about nesting sets it
+    ## itself, after this.
 
   proc prerequisite*(condition: bool; message = "fixture prerequisite failed") =
     ## Always active, in every build mode; raises so the test's own `defer`s
