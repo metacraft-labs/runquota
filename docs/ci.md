@@ -71,7 +71,10 @@ Every job that runs the suite on Linux (`ci.yml` `test` and `test-release`,
 first. It lifts the switch with the hosted image's passwordless `sudo`, does
 nothing on a host without the switch, and fails the step, naming the switch,
 where it is on and cannot be lifted. `tests/unit/t_ci_user_namespaces.nim`
-holds each of those jobs to the step.
+holds each of those jobs to the step. Lifting the switch in CI is the
+operator's ruling of 2026-12-05: the step stays on the hosted runners rather
+than moving these legs to runners without the restriction. The hosted images
+are discarded after each job, so the change does not outlive the job.
 
 **`unshare` and `nsenter` from the dev shell.** The second-uid case of
 `t_session_group_admission` maps two id ranges with two `--map-users` options,
