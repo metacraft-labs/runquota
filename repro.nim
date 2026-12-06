@@ -383,6 +383,7 @@ package runquota:
         extraInputs = @[output, testAppsDir & "/runquota" & exeSuffix,
                          testAppsDir & "/runquotad" & exeSuffix,
                          "scripts/run_test_binary.sh",
+                         "scripts/test_bash.sh",
                          "scripts/test_case_verdict.sh"],
         cacheable = not isolatesEnvironment,
         dependencyPolicy = executePolicy,
