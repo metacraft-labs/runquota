@@ -13,6 +13,14 @@
 ## to that step, ahead of the suite, so a new suite job, or a reordered one,
 ## cannot drop it silently.
 ##
+## THE SAME FILE HOLDS THE SECOND RUNNER SETUP, THE DELEGATED CGROUP. The
+## cgroup tests take their root from the user's systemd-delegated subtree
+## (`tests/support/cgroup_test_root.nim`), and a hosted runner starts each
+## step outside it, so they skipped on every hosted Linux leg.
+## `scripts/ci_run_in_user_scope.sh` runs the suite in a delegated scope of
+## the runner user's own systemd manager; the second suite below holds the
+## `ci.yml` jobs' suite steps to it.
+##
 ## A source contract over the real workflow files, the same shape as
 ## `t_workflow_triggers`: GitHub runs steps in the order written, so the
 ## order in the file is the order on the runner. No mocks and no CI run.
@@ -106,3 +114,28 @@ suite "CI provides unprivileged user namespaces to the suite":
       "ci_allow_user_namespaces.sh")
     check "sysctl -w kernel.apparmor_restrict_unprivileged_userns=0" in script
     check "unshare --user --map-root-user -- true" in script
+
+suite "CI runs the suite in a delegated cgroup on Linux":
+  const runInScope = "run: bash scripts/ci_run_in_user_scope.sh "
+
+  test "ci.yml test runs just test through the delegated-scope wrapper":
+    let text = jobBlock(readFile(workflowDir / "ci.yml"), "test")
+    let step = stepText(text, "--command just test")
+    checkpoint step
+    check runInScope in step
+
+  test "ci.yml test-release runs just test-release through the wrapper":
+    let text = jobBlock(readFile(workflowDir / "ci.yml"), "test-release")
+    let step = stepText(text, "--command just test-release")
+    checkpoint step
+    check runInScope in step
+
+  test "the wrapper starts the user manager and runs in a delegated scope":
+    # Vacuity guard: the wrapper the cases above look for must do what its
+    # header says, and stay a no-op off Linux.
+    let script = readFile(workflowDir.parentDir().parentDir() / "scripts" /
+      "ci_run_in_user_scope.sh")
+    check "loginctl enable-linger" in script
+    check "systemd-run --user --scope" in script
+    check "-p Delegate=yes" in script
+    check "!= Linux" in script
