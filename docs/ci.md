@@ -76,6 +76,25 @@ operator's ruling of 2026-12-05: the step stays on the hosted runners rather
 than moving these legs to runners without the restriction. The hosted images
 are discarded after each job, so the change does not outlive the job.
 
+**A delegated cgroup.** The cgroup tests (`t_cgroup_placement`,
+`t_memory_cap_linux`, `t_priority_enforcement`, `t_group_weight_race` and the
+others that take a root from `tests/support/cgroup_test_root.nim`) place
+process trees below the user's own systemd-delegated subtree,
+`user@<uid>.service`, the way RunQuota does. They find it from the cgroup the
+test runs in. A hosted runner starts each step in
+`/system.slice/hosted-compute-agent.service`, outside any user subtree, so
+those tests skipped on every hosted Linux leg. The `ci.yml` `test` and
+`test-release` jobs therefore run the suite through
+`scripts/ci_run_in_user_scope.sh`. On Linux it starts the runner user's
+systemd manager (`loginctl enable-linger`, with the hosted image's
+passwordless `sudo`) and runs the suite in a delegated scope of it
+(`systemd-run --user --scope -p Delegate=yes`). It is a no-op off Linux and
+where the process is already inside its user's subtree. It fails the step,
+naming what is missing, where the manager, its bus or the cpu and memory
+controllers do not appear. This is the promotions manager's decision of
+2026-12-06, consistent with the operator's ruling on the user-namespace step.
+`tests/unit/t_ci_user_namespaces.nim` holds both jobs to it.
+
 **`unshare` and `nsenter` from the dev shell.** The second-uid case of
 `t_session_group_admission` maps two id ranges with two `--map-users` options,
 and util-linux before 2.40 keeps only the last one; the hosted Ubuntu 24.04

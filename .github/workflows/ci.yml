@@ -102,7 +102,10 @@ jobs:
         # Keep the complete environment rooted for the job. On the shared
         # macOS hosts an unrooted helper disappeared from /nix/store while
         # the suite was running. RUNNER_TEMP is removed after the job.
-        run: nix develop --profile "$RUNNER_TEMP/runquota-test-shell" --command just test
+        # On Linux the suite runs in a delegated scope of the runner user's
+        # systemd manager, so the cgroup tests run instead of skipping; a
+        # no-op on macOS. See the script's header.
+        run: bash scripts/ci_run_in_user_scope.sh nix develop --profile "$RUNNER_TEMP/runquota-test-shell" --command just test
       - name: Dev shell writes nothing into another repository
         # The script enters `nix develop` itself, from a scratch repository
         # and from a copy of this one; the outer shell only supplies `just`.
@@ -152,7 +155,9 @@ jobs:
         if: runner.os == 'Linux'
         run: bash scripts/ci_allow_user_namespaces.sh
       - name: Run tests (release build)
-        run: nix develop --profile "$RUNNER_TEMP/runquota-test-shell" --command just test-release
+        # In a delegated scope of the runner user's systemd manager, as in
+        # the `test` job, so the cgroup tests run. See the script's header.
+        run: bash scripts/ci_run_in_user_scope.sh nix develop --profile "$RUNNER_TEMP/runquota-test-shell" --command just test-release
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
