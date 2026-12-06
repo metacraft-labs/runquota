@@ -497,7 +497,8 @@ when defined(posix):
       var env = @[WidthEnvVar & "=" & $width, StatsKeyEnvVar & "=" & statsKey]
       if use in {bwuExplicit, bwuJobserverClient}:
         let outcome = applyAdapterInsideBridge(adapters[adapterIndex],
-          options.command, width)
+          options.command,
+          adapterWidthInsideBridge(use, width, jobserver.jobs))
         command = outcome.argv
         env.add outcome.env
         if options.verbose:
@@ -614,11 +615,23 @@ proc runRun*(args: seq[string];
         # MIN clamped to the parent's grant when its supervisor said what
         # that was; otherwise as asked, and a minimum wider than the parent
         # is denied.
-        let minMilli = clampMinToParent(uint32(options.minWidth) * 1000'u32)
+        #
+        # UNDER A HIDDEN BRIDGE, THE IMPLICIT TOKEN ONLY: one slot, no
+        # memory, whatever `--width` and `--mem` say -- what a client that
+        # sees the FIFO runs on. The bridge's width is out as tokens, so more
+        # would count it twice, and a request sized by these flags could be
+        # denied where that client runs.
+        let hidden = parentVar == BridgeLeaseEnvVar
+        let minMilli =
+          if hidden: 1000'u32
+          else: clampMinToParent(uint32(options.minWidth) * 1000'u32)
+        let preferredMilli =
+          if hidden: 1000'u32
+          else: max(minMilli, uint32(preferred) * 1000'u32)
         lease = session.requestSubLeaseWaiting(parent.get(), label, statsKey,
-          milliCpu(minMilli),
-          milliCpu(max(minMilli, uint32(preferred) * 1000'u32)),
-          bytes(if options.memoryGiven: options.memoryBytes else: 0'u64))
+          milliCpu(minMilli), milliCpu(preferredMilli),
+          bytes(if options.memoryGiven and not hidden: options.memoryBytes
+                else: 0'u64))
         granted = true
         if options.verbose:
           stderr.writeLine("runquota run: sub-lease " & $lease.id.value &
@@ -633,8 +646,9 @@ proc runRun*(args: seq[string];
         if client.lastDiagnostic.code != diagInvalidArgument:
           # `denied`: the parent can never hold it. Final, at once: a host
           # lease would not make it fit, and waiting would not either.
-          stderr.writeLine("runquota run: no sub-lease of parent lease " &
-            $parent.get() & ": " &
+          stderr.writeLine("runquota run: no sub-lease of " &
+            (if parentVar == BridgeLeaseEnvVar: "bridge lease "
+             else: "parent lease ") & $parent.get() & ": " &
             describeFailure(refusal.msg, client.lastDiagnostic))
           return 1
         # THE PARENT IS UNUSABLE -- stale, ended, or another user's. There

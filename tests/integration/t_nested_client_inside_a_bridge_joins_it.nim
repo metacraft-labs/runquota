@@ -503,24 +503,53 @@ echo "bridge-rc=$?"
 "$RQN_CLI" leases --json > "$RQN_DIR/leases.json"
 """)
       # The bridge holds the whole budget; its FIFO is unlinked under it,
-      # as a private /tmp would hide it, while it keeps serving.
+      # as a private /tmp would hide it, while it keeps serving. Each client
+      # asks for more than the bridge holds (`--width 4`, `--mem 4GiB`): a
+      # client that sees the FIFO runs on its implicit token whatever it
+      # asked, and one that cannot see it must do the same, not be denied.
       let script = daemon.writeScript("hidden.sh", """
 rm -f "$RUNQUOTA_JOBSERVER_FIFO"
-timeout -k 2 10 "$RQN_CLI" run --width 1 --stats-key hidden -- sh "$RQN_DIR/record.sh"
+timeout -k 2 10 "$RQN_CLI" run --width 4 --stats-key hidden -- sh -c 'echo "hidden-width=$RUNQUOTA_RUN_WIDTH"; sh "$RQN_DIR/record.sh"'
 echo "hidden-rc=$?"
+timeout -k 2 10 "$RQN_CLI" acquire --mem 4GiB --stats-key hidden-acquire -- echo hidden-acquire-ran
+echo "hidden-acquire-rc=$?"
+timeout -k 2 10 "$RQN_CLI" jobserver --width 4 --stats-key hidden-jobserver -- sh -c 'echo "hidden-jobserver-width=$RUNQUOTA_RUN_WIDTH"'
+echo "hidden-jobserver-rc=$?"
 """)
       let outer = daemon.runOuter(["jobserver", "--width", "2",
         "--stats-key", "bridge", "--", "sh", script], OuterBoundSeconds)
       checkpoint outer.output
       check not outer.timedOut
       check "hidden-rc=0" in outer.output
+      check "hidden-width=1" in outer.output
+      check "hidden-acquire-ran" in outer.output
+      check "hidden-acquire-rc=0" in outer.output
+      check "hidden-jobserver-width=1" in outer.output
+      check "hidden-jobserver-rc=0" in outer.output
       let leases = readJsonFile(daemon.root / "leases.json")
       checkpoint (if leases.isNil: "missing" else: $leases)
       let bridge = leases.leaseByStatsKey("bridge")
       let hidden = leases.leaseByStatsKey("hidden")
       check hidden.idOf > 0
       check hidden.parentOf == bridge.idOf
+      # The implicit token: one slot and no memory, whatever was asked.
+      check hidden.cpuOf == 1000
+      check hidden.memoryOf == 0
       check leases.hostLeaseCount == 1
+
+    test "a hidden bridge whose lease has ended sends the client to the " &
+        "host, naming RUNQUOTA_BRIDGE_LEASE":
+      var daemon = startNestedDaemon("rqbre", 2000)
+      defer: daemon.stop()
+      var env = daemon.env.withBridgeVariables(daemon.root / "gone")
+      for who in ["run", "jobserver"]:
+        let run = daemon.runWith(env, [who, "--width", "1", "--stats-key",
+          "ended-" & who, "--", "echo", who & "-ran"], OuterBoundSeconds)
+        checkpoint run.output
+        check run.code == 0
+        check (who & "-ran") in run.output
+        check "RUNQUOTA_BRIDGE_LEASE=987654 cannot be used" in run.output
+        check "RUNQUOTA_PARENT_LEASE" notin run.output
 
     test "an expected peak is not sent from inside a bridge, and run " &
         "says why":

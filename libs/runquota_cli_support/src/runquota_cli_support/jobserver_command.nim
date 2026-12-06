@@ -1306,6 +1306,7 @@ proc acquireBridgeLease(session: var RunQuotaSession;
   let preferred = preferredWidthFor(RunOptions(minWidth: options.minWidth,
     preferredWidth: options.preferredWidth), statsKey)
   var parent = parentLeaseFromEnvironment()
+  var hidden = false
   when defined(posix):
     # A BRIDGE WHOSE FIFO THIS PROCESS CANNOT SEE (its marker names a path
     # that is gone): a sub-lease of the bridge's lease first, as a nested
@@ -1313,16 +1314,26 @@ proc acquireBridgeLease(session: var RunQuotaSession;
     # when the daemon says that lease is not live.
     if parent.isNone and inheritedJobserver().markerGone:
       parent = bridgeLeaseFromEnvironment()
+      hidden = parent.isSome
+  let parentVar = if hidden: BridgeLeaseEnvVar else: ParentLeaseEnvVar
   if parent.isSome and client.supportsSubLeases():
     try:
       # MIN clamped to the parent's grant when its supervisor said what
-      # that was; the daemon fits the grant into the range.
-      let minMilli = clampMinToParent(uint32(options.minWidth) * 1000'u32)
+      # that was; the daemon fits the grant into the range. Under a hidden
+      # bridge, the implicit token only (one slot, no memory), whatever
+      # `--width` and `--mem` say, as a nested `run` asks there: the
+      # bridge's width is already out as tokens.
+      let minMilli =
+        if hidden: 1000'u32
+        else: clampMinToParent(uint32(options.minWidth) * 1000'u32)
+      let preferredMilli =
+        if hidden: 1000'u32
+        else: max(minMilli, uint32(preferred) * 1000'u32)
       lease = session.requestSubLeaseWaiting(parent.get(), label, statsKey,
-        milliCpu(minMilli),
-        milliCpu(max(minMilli, uint32(preferred) * 1000'u32)),
+        milliCpu(minMilli), milliCpu(preferredMilli),
         # Inside the parent's reservation unless the caller says otherwise.
-        bytes(if options.memoryGiven: options.memoryBytes else: 0'u64),
+        bytes(if options.memoryGiven and not hidden: options.memoryBytes
+              else: 0'u64),
         whileQueued = notice.hookFor("a sub-lease of lease " &
           $parent.get() & " (width " & widthText(options.minWidth,
           preferred) & ", memory " &
@@ -1339,7 +1350,7 @@ proc acquireBridgeLease(session: var RunQuotaSession;
       # THE PARENT IS UNUSABLE -- stale, ended, or another user's. There is
       # nothing to wait behind, so the host is the right place to ask; a
       # leftover variable must not make the command unrunnable.
-      say("runquota jobserver: " & ParentLeaseEnvVar & "=" &
+      say("runquota jobserver: " & parentVar & "=" &
         $parent.get() & " cannot be used (" & refusal.msg &
         "); taking a host lease")
   elif parent.isSome:

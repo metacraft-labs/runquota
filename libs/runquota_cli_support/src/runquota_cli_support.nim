@@ -1294,10 +1294,14 @@ proc runDebugAcquire(args: seq[string]): int =
       var granted = false
       try:
         # MIN clamped to the parent's grant when its supervisor said what
-        # that was; the daemon fits the grant into MIN..`--cpu`.
+        # that was; the daemon fits the grant into MIN..`--cpu`. Under a
+        # hidden bridge, the implicit token only (one slot, no memory),
+        # whatever `--cpu` and `--mem` say, as `runquota run` asks there.
+        let hidden = parentVar == BridgeLeaseEnvVar
         lease = session.requestSubLeaseWaiting(parent.get(), label, statsKey,
-          milliCpu(clampMinToParent(cpu)), milliCpu(cpu),
-          bytes(if memoryGiven: memory else: 0'u64))
+          milliCpu(if hidden: 1000'u32 else: clampMinToParent(cpu)),
+          milliCpu(if hidden: 1000'u32 else: cpu),
+          bytes(if memoryGiven and not hidden: memory else: 0'u64))
         granted = true
       except RunQuotaClientError as refusal:
         if client.lastDiagnostic.code != diagInvalidArgument:

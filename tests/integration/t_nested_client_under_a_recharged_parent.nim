@@ -149,6 +149,44 @@ when defined(posix):
 
     test "two restarts: the reference still names the recharged lease":
       nestedAfterRestarts("rqrcr", depth = 2, restarts = 2)
+
+    test "a reporting-only sub-lease is not recorded, so not recharged":
+      # A client joined to a bridge reports itself as a sub-lease of one
+      # thousandth of a slot and no memory. It holds nothing, and its client
+      # files a new one, so it takes no lease-file slot: after a restart only
+      # the bridge is recharged.
+      var scene = newScene("rqrcp")
+      defer: scene.cleanup()
+      scene.startDaemon()
+      let root = scene.root
+      let cli = cliPath()
+      let waiter = root / "joined.sh"
+      writeFile(waiter, "#!/bin/sh\n" &
+        "echo started > '" & root / "started" & "'\n" &
+        "n=0; while [ ! -e '" & root / "go" & "' ] && [ $n -lt 600 ]; " &
+        "do sleep 0.1; n=$((n + 1)); done\n")
+      let bridge = scene.startRunquota(["jobserver", "--width", "2",
+        "--stats-key", "bridge", "--", cli, "run",
+        "--stats-key", "joined", "--", "sh", waiter])
+      defer: killAndClose(bridge)
+      prerequisite awaitFile(root / "started"), "the joined run did not start"
+      prerequisite scene.awaitRunningLeases(2, GrantBudgetMillis),
+        "the bridge and the joined run never both reported their children: " &
+          $scene.leasesJson()
+      scene.crashDaemon()
+      scene.startDaemon()
+      let leases = scene.leasesJson()
+      checkpoint "leases after the restart: " & $leases
+      var recharged = 0
+      var reporting = 0
+      for lease in leases{"leases"}.getElems():
+        if lease{"recharged"}.getBool():
+          inc recharged
+          if lease{"resources"}{"cpu_milli"}.getBiggestInt() == 1:
+            inc reporting
+      check recharged == 1
+      check reporting == 0
+      writeFile(root / "go", "")
 else:
   import ../support/reasoned_skip
   platformUnavailable(

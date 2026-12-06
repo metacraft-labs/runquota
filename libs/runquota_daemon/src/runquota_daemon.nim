@@ -1548,17 +1548,35 @@ proc leaseRecordOf(daemon: RunQuotaDaemon; lease: LeaseRow): LeaseRecord =
   for demand in lease.resources.namedPools:
     result.pools.add(PoolCharge(name: demand.name, units: demand.units))
 
+const ReportingOnlyCpuMilli = 1'u32
+  ## The CPU of a reporting-only sub-lease: what `runquota_client`'s
+  ## `ReportingSubLeaseCpuMilli` asks for, with no memory. Such a sub-lease
+  ## exists only to be recorded in the observation store.
+
 proc takeFileSlot(daemon: var RunQuotaDaemon; lease: var LeaseRow) =
   if lease.fileSlot != 0 or not daemon.leaseFile.recording:
     return
   if not daemon.leaseRecordOf(lease).fitsRecord:
     inc daemon.leaseFileUnrecorded
     return
+  if lease.parentLeaseId != 0'u64:
+    # A REPORTING-ONLY SUB-LEASE (one thousandth of a slot, no memory) is
+    # not recorded: it holds nothing, and its client files a new one after
+    # a restart. Any other sub-lease is granted whether or not a slot is
+    # free (it charges nothing of the host, so admission does not wait for
+    # a slot for it); without one it is counted as unrecorded.
+    if lease.subCpuMinMilli <= ReportingOnlyCpuMilli and
+        lease.resources.cpu.value <= ReportingOnlyCpuMilli and
+        lease.resources.memory.value == 0'u64:
+      return
+    if not daemon.leaseFile.hasFreeSlot:
+      inc daemon.leaseFileUnrecorded
+      return
   let slot = daemon.leaseFile.takeSlot(lease.id.value)
   if slot >= 0:
     lease.fileSlot = slot + 1
   else:
-    # Admission checks for a free slot before it grants
+    # A host lease: admission checks for a free slot before it grants
     # (`tryPromoteQueuedOnce`), so this is a grant no path should make.
     inc daemon.leaseFileUnrecorded
 
@@ -1748,26 +1766,34 @@ proc startLeaseFile*(daemon: var RunQuotaDaemon) =
       let row = daemon.rechargeRecord(record, load.previousRunId)
       newIdOf[record.leaseId] = row.id.value
       loaded.add((row, record))
-    # A SUB-LEASE WHOSE PARENT IS NOT IN THE FILE held nothing before the
-    # restart (its parent had ended), so it holds nothing after it: it is
-    # not reloaded, and neither is anything below it.
-    var dropped = initHashSet[uint64]()
-    var changed = true
-    while changed:
-      changed = false
-      for (row, record) in loaded:
-        if record.parentLeaseId != 0'u64 and
-            record.leaseId notin dropped and
-            (not newIdOf.hasKey(record.parentLeaseId) or
-             record.parentLeaseId in dropped):
-          dropped.incl(record.leaseId)
-          changed = true
+    # A RECORD IS A SUB-LEASE ONLY WHEN ITS PARENT CHAIN REACHES A HOST
+    # RECORD OF THIS FILE. A missing parent, a record that is its own
+    # parent, or a cycle cannot say what it belonged to, and loaded as a
+    # sub-lease it would charge nothing while its process still runs. Such a
+    # record, and everything below it, is reloaded as a HOST lease at its
+    # recorded charge: too much errs the way a duplicate lease id already
+    # does, where nothing would over-admit.
+    var parentOf = initTable[uint64, uint64]()
+    for (_, record) in loaded:
+      parentOf[record.leaseId] = record.parentLeaseId
+    proc reachesHostRecord(id: uint64): bool =
+      var seen = initHashSet[uint64]()
+      var at = id
+      while true:
+        if at in seen or not parentOf.hasKey(at):
+          return false
+        seen.incl(at)
+        let parent = parentOf[at]
+        if parent == 0'u64:
+          return true
+        at = parent
     for (loadedRow, record) in loaded:
-      if record.leaseId in dropped:
-        continue
       var row = loadedRow
       if record.parentLeaseId != 0'u64:
-        row.parentLeaseId = newIdOf[record.parentLeaseId]
+        if reachesHostRecord(record.leaseId):
+          row.parentLeaseId = newIdOf[record.parentLeaseId]
+        else:
+          inc daemon.leaseFileBrokenTree
       var renumbered = daemon.leaseRecordOf(row)
       renumbered.flags = record.flags
       records.add(renumbered)
@@ -1851,6 +1877,10 @@ proc leaseFileReport*(daemon: RunQuotaDaemon): string =
   of lfsOpen:
     "lease file: " & file.path & " slots=" & $file.slotCount &
       " recharged=" & $daemon.leaseFileRecharged &
+      (if daemon.leaseFileBrokenTree > 0:
+         " (" & $daemon.leaseFileBrokenTree & " sub-lease record(s) with " &
+           "no host lease above them charged as host leases)"
+       else: "") &
       (if daemon.leaseFileDiscarded.len > 0:
          " (the previous file was discarded: " & daemon.leaseFileDiscarded &
            ")"
@@ -1883,6 +1913,7 @@ proc leaseFileJson(daemon: RunQuotaDaemon): string =
     ",\"slots_used\":" & $file.slotsUsed &
     ",\"recharged\":" & $daemon.leaseFileRecharged &
     ",\"released_at_load\":" & $daemon.leaseFileReleasedAtLoad &
+    ",\"charged_as_host\":" & $daemon.leaseFileBrokenTree &
     ",\"discarded\":" & jsonEscape(daemon.leaseFileDiscarded) &
     ",\"unrecorded\":" & $daemon.leaseFileUnrecorded & "}"
 

@@ -292,3 +292,14 @@ suite "cargo nextest inside a jobserver bridge":
     check insideBridge("cargo nextest run -j3", 4) == "cargo nextest run -j3"
     check insideBridge("cargo nextest run --build-jobs 8 -- --exact a", 1) ==
       "cargo nextest run -j 1 --build-jobs 8 -- --exact a"
+
+suite "the width a client inside a bridge gives an adapter":
+  # nextest's test phase runs once its build has given the bridge's tokens
+  # back, so it is capped at the bridge's width (its `-jN`), not at the one
+  # implicit token the client holds; an explicit-width adapter gets the
+  # width the client took.
+  test "a jobserver client gets the bridge's width; others what was taken":
+    check adapterWidthInsideBridge(bwuJobserverClient, 1, 8) == 8
+    check adapterWidthInsideBridge(bwuJobserverClient, 1, 0) == 1
+    check adapterWidthInsideBridge(bwuExplicit, 3, 8) == 3
+    check adapterWidthInsideBridge(bwuNoAdapter, 1, 8) == 1

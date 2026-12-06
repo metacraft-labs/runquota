@@ -986,6 +986,10 @@ type
       ## Leases reloaded from the previous run's file at start.
     leaseFileReleasedAtLoad*: int
       ## Slots the previous run had taken and never committed: released.
+    leaseFileBrokenTree*: int
+      ## Sub-lease records reloaded as host leases at their recorded charge
+      ## because their parent chain did not reach a host record of the file
+      ## (a missing parent, a self-parent, a cycle).
     leaseFileDiscarded*: string
       ## Why the file found at start was not read ("another boot"), or "".
     leaseFileUnrecorded*: uint64

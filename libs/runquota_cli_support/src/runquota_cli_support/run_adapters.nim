@@ -612,6 +612,16 @@ proc widthUseInsideBridge*(adapterIndex: int; argv: seq[string]):
     return bwuNoAdapter
   if adapter.jobserverClient: bwuJobserverClient else: bwuExplicit
 
+proc adapterWidthInsideBridge*(use: BridgeWidthUse; held, bridgeJobs: int):
+    int =
+  ## The width a client inside a bridge gives its adapter. A jobserver-client
+  ## tool (nextest) gets the bridge's width (`bridgeJobs`, its `-jN`): the
+  ## client holds no tokens for it, and the part the client bounds (the test
+  ## phase) runs once the build has given the bridge's tokens back. Without
+  ## a known bridge width, and for any other adapter, the width the client
+  ## holds.
+  if use == bwuJobserverClient and bridgeJobs > 0: bridgeJobs else: held
+
 proc applyAdapterInsideBridge*(adapter: Adapter; argv: seq[string];
                                grant: int): AdapterOutcome =
   ## What a client inside a bridge runs for a jobserver-client adapter's
