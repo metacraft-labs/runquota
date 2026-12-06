@@ -549,6 +549,10 @@ echo "hidden-jobserver-rc=$?"
 rm -f "$RUNQUOTA_JOBSERVER_FIFO"
 timeout -k 2 10 "$RQN_CLI" run --width 1 --stats-key small -- sh -c 'echo "small-width=$RUNQUOTA_RUN_WIDTH"'
 echo "small-rc=$?"
+timeout -k 2 10 "$RQN_CLI" acquire --stats-key small-acquire -- echo small-acquire-ran
+echo "small-acquire-rc=$?"
+timeout -k 2 10 "$RQN_CLI" jobserver --width 1 --stats-key small-jobserver -- echo small-jobserver-ran
+echo "small-jobserver-rc=$?"
 """)
       let outer = daemon.runOuter(["acquire", "--cpu", "500", "--stats-key",
         "outer", "--", daemon.env["RQN_CLI"], "jobserver", "--width", "1",
@@ -557,6 +561,19 @@ echo "small-rc=$?"
       check not outer.timedOut
       check "small-rc=0" in outer.output
       check "small-width=1" in outer.output
+      check "small-acquire-ran" in outer.output
+      check "small-acquire-rc=0" in outer.output
+      check "small-jobserver-ran" in outer.output
+      check "small-jobserver-rc=0" in outer.output
+      # One notice line per client, naming the bridge's lease.
+      for who in ["run", "acquire", "jobserver"]:
+        var notices = 0
+        for line in outer.output.splitLines():
+          if "cannot hold one slot" in line and
+              line.startsWith("runquota " & who & ": RUNQUOTA_BRIDGE_LEASE="):
+            inc notices
+        checkpoint who & " notices: " & $notices
+        check notices == 1
 
     test "a hidden bridge whose lease has ended sends the client to the " &
         "host, naming RUNQUOTA_BRIDGE_LEASE":

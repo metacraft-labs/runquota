@@ -1356,8 +1356,12 @@ proc acquireBridgeLease(session: var RunQuotaSession;
         if hidden:
           # A HIDDEN BRIDGE WHOSE LEASE CANNOT HOLD ONE SLOT: a client that
           # saw its FIFO would run on its implicit token, so this one does
-          # too, never asking the host.
+          # too, never asking the host. One line, as `run` and `acquire`
+          # say it.
           implicitOnly = true
+          error = parentVar & "=" & $parent.get() & " cannot hold one " &
+            "slot (" & refusal.msg & "); running the command on the " &
+            "implicit token"
         return false
       # THE PARENT IS UNUSABLE -- stale, ended, or another user's. There is
       # nothing to wait behind, so the host is the right place to ask; a
@@ -1601,9 +1605,7 @@ proc runJobserverVerb(args: seq[string];
       if not acquireBridgeLease(session, client, options, statsKey,
           describeFailure, lease, resizable, error, implicitOnly, notice):
         if implicitOnly:
-          say("runquota jobserver: " & BridgeLeaseEnvVar & " cannot hold " &
-            "one slot (" & error & "); running the command on the implicit " &
-            "token")
+          say("runquota jobserver: " & error)
           session.closeSession()
           client.close()
           return execInPlace(command)

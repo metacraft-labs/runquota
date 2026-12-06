@@ -1757,7 +1757,9 @@ proc startLeaseFile*(daemon: var RunQuotaDaemon) =
     var loaded: seq[(LeaseRow, LeaseRecord)] = @[]
     for record in load.records:
       let row = daemon.rechargeRecord(record, load.previousRunId)
-      newIdOf[record.leaseId] = row.id.value
+      # A duplicated id names its FIRST copy (`subLeaseTreeTops`).
+      if not newIdOf.hasKey(record.leaseId):
+        newIdOf[record.leaseId] = row.id.value
       loaded.add((row, record))
     # A BROKEN TREE IS CUT AT ITS TOP. A record whose chain never reaches a
     # host record (a missing parent, a self-parent, a cycle) cannot say what
@@ -1769,10 +1771,12 @@ proc startLeaseFile*(daemon: var RunQuotaDaemon) =
     # what is below it stays its sub-lease, so the capacity is charged once
     # (`subLeaseTreeTops`, one linear pass).
     let tops = subLeaseTreeTops(load.records)
-    for (loadedRow, record) in loaded:
+    for index, (loadedRow, record) in loaded:
       var row = loadedRow
       if record.parentLeaseId != 0'u64:
-        if record.leaseId in tops:
+        # A top, or (never expected: a top covers it) a parent with no
+        # reloaded row: a host lease at its recorded charge.
+        if index in tops or not newIdOf.hasKey(record.parentLeaseId):
           inc daemon.leaseFileBrokenTree
         else:
           row.parentLeaseId = newIdOf[record.parentLeaseId]

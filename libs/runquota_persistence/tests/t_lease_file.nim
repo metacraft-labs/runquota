@@ -262,18 +262,26 @@ when leaseFileSupported:
       check got == want
 
     test "a broken lease tree is cut at its top, in one linear pass":
-      # `subLeaseTreeTops`: the records whose parent link the next daemon
-      # cuts, making them host leases -- the one whose parent is missing,
-      # and the lowest id of each cycle (a self-parent is a cycle of one).
-      # Everything else keeps its parent.
+      # `subLeaseTreeTops`: the indices of the records whose parent link the
+      # next daemon cuts, making them host leases -- the one whose parent is
+      # missing, the lowest id of each cycle (a self-parent is a cycle of
+      # one), and every copy of a duplicated id after the first. Everything
+      # else keeps its parent.
       proc rec(id, parent: uint64): LeaseRecord =
         LeaseRecord(leaseId: id, parentLeaseId: parent)
       check subLeaseTreeTops([rec(1, 0), rec(2, 1), rec(3, 2)]).len == 0
-      check subLeaseTreeTops([rec(7, 7)]) == toHashSet([7'u64])
+      check subLeaseTreeTops([rec(7, 7)]) == toHashSet([0])
       check subLeaseTreeTops([rec(11, 99), rec(12, 11), rec(13, 12)]) ==
-        toHashSet([11'u64])
+        toHashSet([0])
       check subLeaseTreeTops([rec(5, 6), rec(6, 4), rec(4, 5), rec(8, 4)]) ==
-        toHashSet([4'u64])
+        toHashSet([2])
+      # DUPLICATE IDS: every copy after the first is a top, so each is
+      # charged as a host lease of its own (a reload may charge too much,
+      # never too little) and no lookup by id can miss.
+      check subLeaseTreeTops([rec(5, 99), rec(5, 0)]) == toHashSet([0, 1])
+      check subLeaseTreeTops([rec(5, 5), rec(5, 0)]) == toHashSet([0, 1])
+      check subLeaseTreeTops([rec(1, 0), rec(2, 1), rec(2, 1)]) ==
+        toHashSet([2])
       # A file the size of the default one, all of it a single cycle: the
       # walk is memoized, so this takes milliseconds. (Walking each
       # record's chain afresh took seconds: n^2 steps.)
@@ -284,7 +292,7 @@ when leaseFileSupported:
       let tops = subLeaseTreeTops(cycle)
       let elapsed = getMonoTime() - started
       echo "4095-record cycle: ", elapsed.inMicroseconds, " us"
-      check tops == toHashSet([1'u64])
+      check tops == toHashSet([0])
       check elapsed < initDuration(milliseconds = 250)
 
     test "a run identifier is never 0, and two runs differ":

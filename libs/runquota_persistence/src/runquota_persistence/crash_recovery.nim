@@ -623,15 +623,20 @@ when leaseFileSupported:
     storeU64Relaxed(base, s + SlotOffChecksum,
       fnv1a64(base, s + ChecksumFrom, s + SlotSize))
 
-proc subLeaseTreeTops*(records: openArray[LeaseRecord]): HashSet[uint64] =
-  ## The lease ids of the records whose parent link a reload CUTS, making
-  ## them host leases: the TOP of each broken subtree. A record's parent is
-  ## named by id in the same file; a chain that never reaches a host record
+proc subLeaseTreeTops*(records: openArray[LeaseRecord]): HashSet[int] =
+  ## The INDICES of the records whose parent link a reload CUTS, making them
+  ## host leases: the TOP of each broken subtree. A record's parent is named
+  ## by id in the same file; a chain that never reaches a host record
   ## (parent 0) is broken either by a parent that is not in the file -- the
   ## record naming it is the top -- or by a cycle, whose lowest id is the top
   ## (a record that is its own parent is a cycle of one). Every other record
   ## keeps its parent, so what is below a top stays its sub-lease and the
   ## same capacity is charged once.
+  ##
+  ## A DUPLICATED ID names its first copy: a parent link to it, and the
+  ## walk, follow that copy, and every later copy is a top, charged as a
+  ## host lease of its own. A reload may then charge too much, never too
+  ## little, and no lookup by id can miss.
   ##
   ## ONE PASS, LINEAR in the number of records: each record is visited once,
   ## in a three-state walk (unvisited, on the current path, done). A path
@@ -640,40 +645,44 @@ proc subLeaseTreeTops*(records: openArray[LeaseRecord]): HashSet[uint64] =
   ## chain afresh was quadratic: a 4095-record cycle took seconds to load.
   const OnPath = 1'u8
   const Done = 2'u8
-  var parentOf = initTable[uint64, uint64](max(4, records.len * 2))
-  for record in records:
-    parentOf[record.leaseId] = record.parentLeaseId
-  var state = initTable[uint64, uint8](max(4, records.len * 2))
-  var path: seq[uint64] = @[]
-  for record in records:
-    if state.getOrDefault(record.leaseId) != 0'u8:
+  var indexOf = initTable[uint64, int](max(4, records.len * 2))
+  for i, record in records:
+    if indexOf.hasKey(record.leaseId):
+      result.incl(i)
+    else:
+      indexOf[record.leaseId] = i
+  var state = newSeq[uint8](records.len)
+  var path: seq[int] = @[]
+  for first in 0 ..< records.len:
+    if state[first] != 0'u8 or first in result:
       continue
     path.setLen(0)
-    var at = record.leaseId
+    var at = first
     while true:
-      let seen = state.getOrDefault(at)
-      if seen == Done:
+      if state[at] == Done:
         break
-      if seen == OnPath:
-        # A cycle: the members are the path from `at` to its end.
-        var lowest = at
+      if state[at] == OnPath:
+        # A cycle: the members are the path from `at` to its end; the top is
+        # the lowest lease id among them.
+        var top = at
         var i = path.high
         while path[i] != at:
-          lowest = min(lowest, path[i])
+          if records[path[i]].leaseId < records[top].leaseId:
+            top = path[i]
           dec i
-        result.incl(lowest)
+        result.incl(top)
         break
       state[at] = OnPath
       path.add(at)
-      let parent = parentOf[at]
+      let parent = records[at].parentLeaseId
       if parent == 0'u64:
         break
-      if not parentOf.hasKey(parent):
+      if not indexOf.hasKey(parent):
         result.incl(at)
         break
-      at = parent
-    for id in path:
-      state[id] = Done
+      at = indexOf[parent]
+    for index in path:
+      state[index] = Done
 
 proc fitsRecord*(record: LeaseRecord): bool =
   ## Whether the record's machine id and class fit a slot, which is what
