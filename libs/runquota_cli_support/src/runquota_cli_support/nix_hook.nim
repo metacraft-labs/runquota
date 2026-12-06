@@ -287,6 +287,12 @@ const
     ## it kills a holder whose confirmation was late (clamped to 5 s), so
     ## that a test can let that holder confirm, and its watcher see the
     ## lock held, before the kill. Warned about like the claim delay.
+  TestHostCpusEnvVar* = "RUNQUOTA_NIX_HOOK_TEST_HOST_CPUS"
+    ## TEST-ONLY. In the hook's environment (the daemon's), a positive
+    ## integer taken as this host's CPU count (`hostCpuCount`), so that a
+    ## test needing more queued holders than the host has CPUs (the hook
+    ## keeps at most `min(max-jobs, CPUs)` of them) runs the same on a
+    ## 3- or 4-CPU CI runner as on a large host. Anything else is ignored.
   UnknownReleaseEnvVar* = "RUNQUOTA_NIX_HOOK_UNKNOWN_RELEASE_MILLIS"
     ## TEST-ONLY. In the hook's environment (the daemon's), a shorter bound
     ## for its holders, so that a test can see the release without waiting
@@ -853,6 +859,15 @@ proc tryWire*(request: TryRequest): string =
 proc hostCpuCount*(): int =
   ## What Nix gives a build when `cores = 0`
   ## (`Settings::getDefaultCores`: the CPUs this process may run on).
+  ## `TestHostCpusEnvVar`, when set to a positive integer, stands in for
+  ## the count (test-only).
+  let forced = getEnv(TestHostCpusEnvVar)
+  if forced.len > 0:
+    try:
+      let n = parseInt(forced)
+      if n > 0: return n
+    except ValueError:
+      discard
   max(1, countProcessors())
 
 proc leaseCpusFor*(cores, hostCpus: int): int =
