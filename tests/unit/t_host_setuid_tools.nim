@@ -77,4 +77,7 @@ when defined(posix):
       addToolDirsToPath(unchanged, ["", ""])
       check unchanged["PATH"] == "/a"
 else:
-  echo "t_host_setuid_tools: POSIX only (user namespaces are POSIX)"
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_host_setuid_tools", "Linux and macOS",
+    "it finds the host's set-user-id newuidmap and newgidmap, which user namespaces need; Windows has neither")

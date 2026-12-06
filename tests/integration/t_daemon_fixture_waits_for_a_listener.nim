@@ -111,4 +111,7 @@ when defined(posix):
       # The early return, not the 30 s default budget.
       check epochTime() - started < 5.0
 else:
-  echo "t_daemon_fixture_waits_for_a_listener: POSIX only (the fixture is POSIX)"
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_daemon_fixture_waits_for_a_listener", "Linux and macOS",
+    "it tests the private-daemon fixture, which waits for a Unix-domain socket")
