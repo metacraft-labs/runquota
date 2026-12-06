@@ -127,7 +127,7 @@ wraps.
 | `budget` | What the daemon enforces now, after any reload: `cpu_milli`, `memory_bytes`, `io_slots` and `pools` (the host-wide pools, name to units; pools a session declared are per owner and listed by `topology --json`). |
 | `reserved` | What granted host leases hold of it now, in the same shape (CPU at each lease's current charge). Sub-leases are part of their parent and are not added again. |
 | `run_id` | This daemon run's random identifier (16 hex digits). `RUNQUOTA_PARENT_LEASE` carries it, and a reference from another run is refused. |
-| `lease_file` | The file that carries running leases to the next daemon: `path`, `state` (`open`, `refused`, `unavailable` or `off`), `format_version` and `record_version` this build writes, `found_version` (the version of the file found at start), `reason`, `slots`, `slots_used`, `recharged` (leases charged from the previous run), `released_at_load`, `charged_as_host` (sub-lease records whose parent chain did not reach a host lease, a missing parent or a cycle, charged as host leases), `discarded` and `unrecorded` (grants, sub-leases among them, that found no slot). See [Running leases across a restart](/usage_guide/daemon#running-leases-across-a-restart). |
+| `lease_file` | The file that carries running leases to the next daemon: `path`, `state` (`open`, `refused`, `unavailable` or `off`), `format_version` and `record_version` this build writes, `found_version` (the version of the file found at start), `reason`, `slots`, `slots_used`, `recharged` (leases charged from the previous run), `released_at_load`, `charged_as_host` (the tops of broken sub-lease trees in the file found at start -- a record naming a missing parent, or a cycle's lowest id -- charged as host leases), `discarded` and `unrecorded` (grants, sub-leases among them, that found no slot). See [Running leases across a restart](/usage_guide/daemon#running-leases-across-a-restart). |
 
 ## `runquota session set`
 
@@ -339,7 +339,9 @@ joins the bridge instead of asking the host:
   of exactly the implicit token a visible bridge would give them -- one
   slot, no memory, whatever `--width`, `--cpu` or `--mem` say -- and run at
   width 1. They ask the host only if the daemon says that lease has ended,
-  and say so naming `RUNQUOTA_BRIDGE_LEASE`. A path that exists but
+  and say so naming `RUNQUOTA_BRIDGE_LEASE`. A bridge's lease too small to
+  hold one slot (under `acquire --cpu 500`, say) gives them width 1 on their
+  implicit token, with one line on stderr, and the host is not asked. A path that exists but
   is not a FIFO gives width 1 and one line on stderr, and is never written.
 - It appears in `runquota leases` as a sub-lease of the bridge's lease of
   one thousandth of a slot and no memory, which the bridge names to its command

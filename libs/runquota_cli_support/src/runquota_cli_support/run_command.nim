@@ -644,6 +644,19 @@ proc runRun*(args: seq[string];
               ", whose memory the host already charged")
       except RunQuotaClientError as refusal:
         if client.lastDiagnostic.code != diagInvalidArgument:
+          when defined(posix):
+            if parentVar == BridgeLeaseEnvVar:
+              # A HIDDEN BRIDGE WHOSE LEASE CANNOT HOLD ONE SLOT: a client
+              # that saw its FIFO would run on its implicit token, so this
+              # one does too, at width 1, never asking the host
+              # (`bridge_join`, as under a nearer jobserver).
+              stderr.writeLine("runquota run: " & BridgeLeaseEnvVar & "=" &
+                $parent.get() & " cannot hold one slot (" & refusal.msg &
+                "); running at width 1 on the implicit token")
+              session.closeSession()
+              client.close()
+              return runInsideBridge(options, statsKey, adapterIndex,
+                clientVersion, InheritedJobserver(nearer: true))
           # `denied`: the parent can never hold it. Final, at once: a host
           # lease would not make it fit, and waiting would not either.
           stderr.writeLine("runquota run: no sub-lease of " &

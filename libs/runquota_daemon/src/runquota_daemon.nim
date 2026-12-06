@@ -1548,11 +1548,6 @@ proc leaseRecordOf(daemon: RunQuotaDaemon; lease: LeaseRow): LeaseRecord =
   for demand in lease.resources.namedPools:
     result.pools.add(PoolCharge(name: demand.name, units: demand.units))
 
-const ReportingOnlyCpuMilli = 1'u32
-  ## The CPU of a reporting-only sub-lease: what `runquota_client`'s
-  ## `ReportingSubLeaseCpuMilli` asks for, with no memory. Such a sub-lease
-  ## exists only to be recorded in the observation store.
-
 proc takeFileSlot(daemon: var RunQuotaDaemon; lease: var LeaseRow) =
   if lease.fileSlot != 0 or not daemon.leaseFile.recording:
     return
@@ -1560,15 +1555,13 @@ proc takeFileSlot(daemon: var RunQuotaDaemon; lease: var LeaseRow) =
     inc daemon.leaseFileUnrecorded
     return
   if lease.parentLeaseId != 0'u64:
-    # A REPORTING-ONLY SUB-LEASE (one thousandth of a slot, no memory) is
-    # not recorded: it holds nothing, and its client files a new one after
-    # a restart. Any other sub-lease is granted whether or not a slot is
-    # free (it charges nothing of the host, so admission does not wait for
-    # a slot for it); without one it is counted as unrecorded.
-    if lease.subCpuMinMilli <= ReportingOnlyCpuMilli and
-        lease.resources.cpu.value <= ReportingOnlyCpuMilli and
-        lease.resources.memory.value == 0'u64:
-      return
+    # EVERY SUB-LEASE IS RECORDED, a reporting-only one included: its
+    # shape (one thousandth of a slot, no memory) is also what real work
+    # asks for (`acquire --cpu 1` under a parent, a client clamped by
+    # `RUNQUOTA_PARENT_CPU_MILLI`), and one left out deadlocks its
+    # grandchild after a restart. A sub-lease is granted whether or not a
+    # slot is free (it charges nothing of the host, so admission does not
+    # wait for one); without one it is counted as unrecorded.
     if not daemon.leaseFile.hasFreeSlot:
       inc daemon.leaseFileUnrecorded
       return
@@ -1766,34 +1759,23 @@ proc startLeaseFile*(daemon: var RunQuotaDaemon) =
       let row = daemon.rechargeRecord(record, load.previousRunId)
       newIdOf[record.leaseId] = row.id.value
       loaded.add((row, record))
-    # A RECORD IS A SUB-LEASE ONLY WHEN ITS PARENT CHAIN REACHES A HOST
-    # RECORD OF THIS FILE. A missing parent, a record that is its own
-    # parent, or a cycle cannot say what it belonged to, and loaded as a
-    # sub-lease it would charge nothing while its process still runs. Such a
-    # record, and everything below it, is reloaded as a HOST lease at its
-    # recorded charge: too much errs the way a duplicate lease id already
-    # does, where nothing would over-admit.
-    var parentOf = initTable[uint64, uint64]()
-    for (_, record) in loaded:
-      parentOf[record.leaseId] = record.parentLeaseId
-    proc reachesHostRecord(id: uint64): bool =
-      var seen = initHashSet[uint64]()
-      var at = id
-      while true:
-        if at in seen or not parentOf.hasKey(at):
-          return false
-        seen.incl(at)
-        let parent = parentOf[at]
-        if parent == 0'u64:
-          return true
-        at = parent
+    # A BROKEN TREE IS CUT AT ITS TOP. A record whose chain never reaches a
+    # host record (a missing parent, a self-parent, a cycle) cannot say what
+    # it belonged to, and loaded as a sub-lease it would charge nothing
+    # while its process still runs. The top of each broken subtree -- the
+    # record naming a missing parent, or a cycle's lowest id -- is reloaded
+    # as a HOST lease at its recorded charge (too much errs the way a
+    # duplicate lease id already does, where nothing would over-admit), and
+    # what is below it stays its sub-lease, so the capacity is charged once
+    # (`subLeaseTreeTops`, one linear pass).
+    let tops = subLeaseTreeTops(load.records)
     for (loadedRow, record) in loaded:
       var row = loadedRow
       if record.parentLeaseId != 0'u64:
-        if reachesHostRecord(record.leaseId):
-          row.parentLeaseId = newIdOf[record.parentLeaseId]
-        else:
+        if record.leaseId in tops:
           inc daemon.leaseFileBrokenTree
+        else:
+          row.parentLeaseId = newIdOf[record.parentLeaseId]
       var renumbered = daemon.leaseRecordOf(row)
       renumbered.flags = record.flags
       records.add(renumbered)

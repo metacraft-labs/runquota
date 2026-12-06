@@ -56,9 +56,11 @@ when defined(posix):
       waited += 50
     false
 
-  template nestedAfterRestarts(prefix: string; depth, restarts: int) =
+  template nestedAfterRestarts(prefix: string; depth, restarts: int;
+                              client = "run --width 1") =
     ## The scene: an outer `run --width 8` holding the whole 8-CPU budget,
-    ## `depth - 1` nested `run --width 1` between it and a shell that waits
+    ## `depth - 1` nested `client`s (`run --width 1` unless said
+    ## otherwise) between it and a shell that waits
     ## for a go file, `restarts` SIGKILLs of the daemon each followed by a
     ## new one, and then the shell's own `run --width 1` (bounded by
     ## `timeout 20`). It must be granted as a sub-lease of the recharged
@@ -82,7 +84,7 @@ when defined(posix):
       "echo $? > '" & root / "nested.rc" & "'\n")
     for level in countdown(depth - 1, 1):
       writeFile(root / "level" & $level & ".sh", "#!/bin/sh\nexec '" & cli &
-        "' run --width 1 --stats-key level" & $level & " -- sh '" &
+        "' " & client & " --stats-key level" & $level & " -- sh '" &
         root / "level" & $(level + 1) & ".sh'\n")
     let first = if depth == 1: waiter else: root / "level1.sh"
     let outer = scene.startRunquota(["run", "--width",
@@ -150,11 +152,19 @@ when defined(posix):
     test "two restarts: the reference still names the recharged lease":
       nestedAfterRestarts("rqrcr", depth = 2, restarts = 2)
 
-    test "a reporting-only sub-lease is not recorded, so not recharged":
+    test "acquire --cpu 1 under a parent is recorded, and its grandchild " &
+        "runs after a restart":
+      # One thousandth of a slot and no memory is also what a reporting-only
+      # sub-lease asks for, so a daemon that skipped recording by that shape
+      # left this real work out of the file, and the grandchild deadlocked.
+      nestedAfterRestarts("rqrca", depth = 2, restarts = 1,
+        client = "acquire --cpu 1")
+
+    test "a reporting-only sub-lease is recorded too":
       # A client joined to a bridge reports itself as a sub-lease of one
-      # thousandth of a slot and no memory. It holds nothing, and its client
-      # files a new one, so it takes no lease-file slot: after a restart only
-      # the bridge is recharged.
+      # thousandth of a slot and no memory. Its shape cannot be told from
+      # real work, so it is recorded like any other: after a restart the
+      # bridge and the joined run's sub-lease are both recharged.
       var scene = newScene("rqrcp")
       defer: scene.cleanup()
       scene.startDaemon()
@@ -184,8 +194,8 @@ when defined(posix):
           inc recharged
           if lease{"resources"}{"cpu_milli"}.getBiggestInt() == 1:
             inc reporting
-      check recharged == 1
-      check reporting == 0
+      check recharged == 2
+      check reporting == 1
       writeFile(root / "go", "")
 else:
   import ../support/reasoned_skip

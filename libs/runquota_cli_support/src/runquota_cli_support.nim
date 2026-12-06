@@ -1195,7 +1195,7 @@ proc runDebugAcquire(args: seq[string]): int =
   let joinsBridge = command.len > 0 and not benchmark and parent.isNone
   when defined(posix):
     let jobserver = inheritedJobserver()
-    proc acquireInsideBridge(): int =
+    proc acquireInsideBridge(jobserver: InheritedJobserver): int =
       if memoryGiven:
         stderr.writeLine("runquota acquire: --mem ignored inside a " &
           "jobserver bridge: the bridge's lease holds the memory")
@@ -1213,7 +1213,7 @@ proc runDebugAcquire(args: seq[string]): int =
         stderr.write(run.completion.stderr)
       run.code
     if joinsBridge and (jobserver.fifo.len > 0 or jobserver.nearer):
-      return acquireInsideBridge()
+      return acquireInsideBridge(jobserver)
     # A BRIDGE WHOSE FIFO THIS PROCESS CANNOT SEE: a sub-lease of the
     # bridge's lease first, the host only when that lease is not live
     # (`hiddenBridgeParent`, as in `runquota run`).
@@ -1305,6 +1305,17 @@ proc runDebugAcquire(args: seq[string]): int =
         granted = true
       except RunQuotaClientError as refusal:
         if client.lastDiagnostic.code != diagInvalidArgument:
+          when defined(posix):
+            if parentVar == BridgeLeaseEnvVar:
+              # A HIDDEN BRIDGE WHOSE LEASE CANNOT HOLD ONE SLOT: on the
+              # implicit token, as a client that saw its FIFO, never asking
+              # the host.
+              stderr.writeLine("runquota acquire: " & BridgeLeaseEnvVar &
+                "=" & $parent.get() & " cannot hold one slot (" &
+                refusal.msg & "); running on the implicit token")
+              session.closeSession()
+              client.close()
+              return acquireInsideBridge(InheritedJobserver(nearer: true))
           # `denied`: the parent can never hold it. Final, at once.
           raise
         # THE PARENT IS UNUSABLE -- stale, ended, or another user's: there
@@ -1323,7 +1334,7 @@ proc runDebugAcquire(args: seq[string]): int =
           if toBridge:
             session.closeSession()
             client.close()
-            return acquireInsideBridge()
+            return acquireInsideBridge(jobserver)
       if granted:
         if command.len > 0:
           let cgroupRoot = launcherCgroupRoot()

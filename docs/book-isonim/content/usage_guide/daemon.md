@@ -893,12 +893,13 @@ the process that wrote it, but not a reboot -- which ends every lease anyway.
   daemon.
 - Sub-leases are recorded too, each naming its parent, so a restarted daemon
   rebuilds the tree: a recharged sub-lease is again a sub-lease of its
-  recharged parent and charges nothing of its own to the host. A record whose
-  parent chain does not reach a host lease (a missing parent, a cycle) is
-  charged to the host as a lease of its own, at its recorded charge
-  (`charged_as_host` in `runquota status --json`). A reporting-only
-  sub-lease is not recorded: it holds nothing, so there is nothing to
-  charge, and a run that outlives the daemon goes unreported.
+  recharged parent and charges nothing of its own to the host. Every
+  sub-lease is recorded, reporting-only ones included. When a file's tree
+  is broken -- a record names a parent that is not there, or records form a
+  cycle -- its top (the record naming the missing parent, or the cycle's
+  lowest id) is charged to the host as a lease of its own, at its recorded
+  charge, and what is below it stays its sub-lease (`charged_as_host` in
+  `runquota status --json`).
 - A file recorded on another boot is discarded. A file an older `runquotad`
   wrote (record version 1) is read as before: its leases are recharged, and
   it holds no sub-leases.

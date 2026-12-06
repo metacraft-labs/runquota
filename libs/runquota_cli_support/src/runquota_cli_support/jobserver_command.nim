@@ -1295,13 +1295,16 @@ proc acquireBridgeLease(session: var RunQuotaSession;
                         describeFailure: proc(message: string;
                           last: Diagnostic): string;
                         lease: var RunQuotaLease; resizable: var bool;
-                        error: var string;
+                        error: var string; implicitOnly: var bool;
                         notice: QueueNotice = nil): bool =
   ## A sub-lease of the inherited parent when there is a usable one, else a
   ## host lease: one resizable request for the range when the daemon
   ## negotiates widths, otherwise negotiated down the same ladder as
   ## `runquota run`'s. Under a parent and a daemon that predates
-  ## sub-leases, neither: false, with `error` naming the upgrade.
+  ## sub-leases, neither: false, with `error` naming the upgrade. Under a
+  ## hidden bridge whose lease cannot hold one slot (`denied`): false with
+  ## `implicitOnly` set, and the caller runs the command on its implicit
+  ## token, as under a nearer jobserver.
   let label = "jobserver " & extractFilename(options.command[0])
   let preferred = preferredWidthFor(RunOptions(minWidth: options.minWidth,
     preferredWidth: options.preferredWidth), statsKey)
@@ -1335,10 +1338,14 @@ proc acquireBridgeLease(session: var RunQuotaSession;
         bytes(if options.memoryGiven and not hidden: options.memoryBytes
               else: 0'u64),
         whileQueued = notice.hookFor("a sub-lease of lease " &
-          $parent.get() & " (width " & widthText(options.minWidth,
-          preferred) & ", memory " &
-          (if options.memoryGiven: formatBinaryBytes(options.memoryBytes)
-           else: "within the parent's") & ")"))
+          $parent.get() & (if hidden:
+            " (1000m, no memory: the implicit token of a bridge whose " &
+              "FIFO this process cannot see)"
+          else:
+            " (width " & widthText(options.minWidth, preferred) &
+              ", memory " &
+              (if options.memoryGiven: formatBinaryBytes(options.memoryBytes)
+               else: "within the parent's") & ")")))
       if options.verbose:
         say("runquota jobserver: sub-lease " & $lease.id.value &
           " of parent lease " & $parent.get())
@@ -1346,6 +1353,11 @@ proc acquireBridgeLease(session: var RunQuotaSession;
     except RunQuotaClientError as refusal:
       if client.lastDiagnostic.code != diagInvalidArgument:
         error = describeFailure(refusal.msg, client.lastDiagnostic)
+        if hidden:
+          # A HIDDEN BRIDGE WHOSE LEASE CANNOT HOLD ONE SLOT: a client that
+          # saw its FIFO would run on its implicit token, so this one does
+          # too, never asking the host.
+          implicitOnly = true
         return false
       # THE PARENT IS UNUSABLE -- stale, ended, or another user's. There is
       # nothing to wait behind, so the host is the right place to ask; a
@@ -1585,8 +1597,16 @@ proc runJobserverVerb(args: seq[string];
       # (`pressure-reports`, off by default).
       pressure = startSingleCommandPressure()
       pressure.noteRequested()
+      var implicitOnly = false
       if not acquireBridgeLease(session, client, options, statsKey,
-          describeFailure, lease, resizable, error, notice):
+          describeFailure, lease, resizable, error, implicitOnly, notice):
+        if implicitOnly:
+          say("runquota jobserver: " & BridgeLeaseEnvVar & " cannot hold " &
+            "one slot (" & error & "); running the command on the implicit " &
+            "token")
+          session.closeSession()
+          client.close()
+          return execInPlace(command)
         say("runquota jobserver: " & error)
         return 1
       pressure.reportGranted(session)
@@ -1868,8 +1888,9 @@ proc runJobserverVerb(args: seq[string];
         options.project, options.entryPoint)
       pressure = startSingleCommandPressure()
       pressure.noteRequested()
+      var implicitOnly = false
       if not acquireBridgeLease(session, client, options, statsKey,
-          describeFailure, lease, resizable, error, notice):
+          describeFailure, lease, resizable, error, implicitOnly, notice):
         say("runquota jobserver: " & error)
         return 1
       pressure.reportGranted(session)

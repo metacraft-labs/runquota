@@ -537,6 +537,27 @@ echo "hidden-jobserver-rc=$?"
       check hidden.memoryOf == 0
       check leases.hostLeaseCount == 1
 
+    test "a hidden bridge whose lease holds less than a slot: width 1, " &
+        "never the host":
+      # `acquire --cpu 500` gives the jobserver under it a 500m sub-lease,
+      # so the bridge's lease cannot hold the one slot a hidden client asks
+      # for, and the daemon answers `denied`. A client that saw the FIFO
+      # would run on its implicit token; this one must too, not exit 1.
+      var daemon = startNestedDaemon("rqbrd", 2000)
+      defer: daemon.stop()
+      let script = daemon.writeScript("small.sh", """
+rm -f "$RUNQUOTA_JOBSERVER_FIFO"
+timeout -k 2 10 "$RQN_CLI" run --width 1 --stats-key small -- sh -c 'echo "small-width=$RUNQUOTA_RUN_WIDTH"'
+echo "small-rc=$?"
+""")
+      let outer = daemon.runOuter(["acquire", "--cpu", "500", "--stats-key",
+        "outer", "--", daemon.env["RQN_CLI"], "jobserver", "--width", "1",
+        "--stats-key", "bridge", "--", "sh", script], OuterBoundSeconds)
+      checkpoint outer.output
+      check not outer.timedOut
+      check "small-rc=0" in outer.output
+      check "small-width=1" in outer.output
+
     test "a hidden bridge whose lease has ended sends the client to the " &
         "host, naming RUNQUOTA_BRIDGE_LEASE":
       var daemon = startNestedDaemon("rqbre", 2000)

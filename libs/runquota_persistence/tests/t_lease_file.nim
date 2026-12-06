@@ -8,7 +8,7 @@
 ## siblings; this file pins the module's own contract, case by case, on a
 ## real file in a scratch directory. NO MOCKS.
 
-import std/[os, strutils, tempfiles, unittest]
+import std/[monotimes, os, sets, strutils, tempfiles, times, unittest]
 
 import runquota_core/types
 import runquota_persistence/crash_recovery
@@ -260,6 +260,32 @@ when leaseFileSupported:
       var want = sampleRecord(9)
       want.recordVersion = 1
       check got == want
+
+    test "a broken lease tree is cut at its top, in one linear pass":
+      # `subLeaseTreeTops`: the records whose parent link the next daemon
+      # cuts, making them host leases -- the one whose parent is missing,
+      # and the lowest id of each cycle (a self-parent is a cycle of one).
+      # Everything else keeps its parent.
+      proc rec(id, parent: uint64): LeaseRecord =
+        LeaseRecord(leaseId: id, parentLeaseId: parent)
+      check subLeaseTreeTops([rec(1, 0), rec(2, 1), rec(3, 2)]).len == 0
+      check subLeaseTreeTops([rec(7, 7)]) == toHashSet([7'u64])
+      check subLeaseTreeTops([rec(11, 99), rec(12, 11), rec(13, 12)]) ==
+        toHashSet([11'u64])
+      check subLeaseTreeTops([rec(5, 6), rec(6, 4), rec(4, 5), rec(8, 4)]) ==
+        toHashSet([4'u64])
+      # A file the size of the default one, all of it a single cycle: the
+      # walk is memoized, so this takes milliseconds. (Walking each
+      # record's chain afresh took seconds: n^2 steps.)
+      var cycle: seq[LeaseRecord] = @[]
+      for id in 1'u64 .. 4095'u64:
+        cycle.add rec(id, (id mod 4095'u64) + 1'u64)
+      let started = getMonoTime()
+      let tops = subLeaseTreeTops(cycle)
+      let elapsed = getMonoTime() - started
+      echo "4095-record cycle: ", elapsed.inMicroseconds, " us"
+      check tops == toHashSet([1'u64])
+      check elapsed < initDuration(milliseconds = 250)
 
     test "a run identifier is never 0, and two runs differ":
       let a = newRunId()
