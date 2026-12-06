@@ -19,8 +19,7 @@ Both groups contain 36 samples. Its separately reported paired ratio is
 
 ## Expected and investigation
 
-[RunQuota Observation Store / ambient_samples](../../reprobuild-specs/RunQuota-Observation-Store.md#ambient_samples)
-requires real host-wide totals and separation of self and foreign work.
+The observation store's `ambient_samples` table requires real host-wide totals and separation of self and foreign work.
 The fixture's documented liveness gate requires a real kernel counter to
 respond to its synthetic load. This observation does not establish a product
 accounting defect or identify the source of the pooled/paired disagreement.

@@ -1,9 +1,7 @@
 ## Hardware-profile detection: what this machine *is*, in exactly the
 ## descriptive columns of ``host_profiles``.
 ##
-## Normative specification:
-## ``reprobuild-specs/RunQuota-Observation-Store.md`` §"`hosts` and
-## `host_profiles`". The daemon detects its profile at startup, hashes the
+## The daemon detects its profile at startup, hashes the
 ## descriptive columns, and reuses the existing row when the hash is
 ## unchanged (``ensureHostProfile`` in ``store.nim``).
 ##

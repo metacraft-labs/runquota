@@ -1,0 +1,56 @@
+# Written by the runquotad Nix module (services.runquotad.hostConfig).
+# Change it there: `runquota config set` refuses a file linked into the store.
+schema = "runquota.host-config.v1"
+
+[machine]
+memory_bytes = 103079215104
+cpu_milli = 16000
+write_bytes_per_sec = 524288000
+
+[pools]
+compile = 8
+fetch = 2
+
+[admission]
+order = ["starvation", "fair-share", "arrival"]
+max-wait = "90s"
+share-between-users = "none"
+predictive = "on"
+horizon = "10s"
+pressure-high = "12.5"
+pressure-low = "4"
+pressure-floor = "3000"
+pressure-max-hold = "45s"
+pressure-hold-grants = "3"
+io-pressure-high = "70"
+io-pressure-low = "20"
+io-heavy-rate = "128MiB/s"
+oversubscription = "0.125"
+
+[benchmark]
+allowed-users = ["alice", "1001"]
+allowed-groups = ["bench"]
+max-queue-wait = "5m"
+max-hold = "30m"
+
+[enforcement]
+cgroups = "on"
+job-priority = "off"
+qos = "on"
+memoryCap = "advisory"
+memoryCapFactor = 2.5
+
+[memory]
+floor_bytes = 4294967296
+warning = "65"
+critical = "90.5"
+
+[reservation.ci]
+cpu-milli = 8000
+memory-bytes = 34359738368
+lend = false
+socket-owner = "1001"
+socket-group = "2000"
+socket-mode = "0660"
+
+[reservation.interactive]

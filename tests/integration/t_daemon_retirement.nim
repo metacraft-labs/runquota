@@ -5,10 +5,7 @@
 ## left running for every invocation that adopts it, so when an installer
 ## replaced the bundle it came from, it kept serving the new `repro` from the
 ## old image and nothing could stop it short of killing it -- which ends the
-## leases it holds (reprobuild-pm issue
-## 2026-10-26-windows-runquotad-from-a-replaced-bundle-keeps-serving-the-new-repro).
-## The decision (reprobuild-specs/RunQuota-Host-Configuration.md, "A daemon
-## from another build makes way"):
+## leases it holds. The decision, "a daemon from another build makes way":
 ##
 ## * a retiring daemon keeps serving every client it has, and admits new
 ##   ones, until no client connection is open; then it exits 0 through the
@@ -34,6 +31,9 @@
 ##
 ## NO MOCKS. The shipped `runquota` and `runquotad` binaries, a real
 ## endpoint, the real client library.
+## The daemon's CPU pressure input is pinned to a zero-pressure file through
+## its supported `--cpu-pressure-file` override, so the result does not
+## depend on the shared host's load.
 
 import private_broker_owner
 import std/[os, osproc, streams, strutils, unittest]
@@ -45,6 +45,7 @@ import runquota_core/image_digest
 import runquota_protocol
 import daemon_binary
 import daemon_endpoint
+import pinned_cpu_pressure
 from runquota_core/child_process import runCapturedProcess
 import scratch_root
 
@@ -75,18 +76,30 @@ proc hostStateDir(root: string): string =
 
 proc startDaemon(socketPath, stateDir: string): Process =
   result = startProcess(daemonPath(),
-    args = ["--socket", socketPath,
-            "--host-config", stateDir / "runquotad.toml",
-            "--host-identity-file", stateDir / "host-id",
-            "--ambient-sample-interval-millis", "0", "--no-write-stats",
-            "--memory-bytes", $(8'u64 * 1024'u64 * MiB),
-            "--memory-pressure-source", "unavailable"],
+    args = @["--socket", socketPath,
+             "--host-config", stateDir / "runquotad.toml",
+             "--host-identity-file", stateDir / "host-id",
+             "--ambient-sample-interval-millis", "0", "--no-write-stats",
+             "--memory-bytes", $(8'u64 * 1024'u64 * MiB),
+             "--memory-pressure-source", "unavailable"] &
+           pinnedCpuPressureArgs(stateDir),
     options = {poStdErrToStdOut})
-  for _ in 0 ..< 400:
-    if endpointIsBound(socketPath): break
-    sleep(25)
-  doAssert endpointIsBound(socketPath), "runquotad did not bind " & socketPath
-  discard readRequiredStartupLines(result, 3, "t_daemon_retirement")
+  # Not yet owned by any `defer` of the caller: a failed startup stops the
+  # daemon here, a Defect from `doAssert` included, so a bind wait that times
+  # out does not leave a running daemon behind.
+  var started = false
+  try:
+    for _ in 0 ..< 400:
+      if endpointIsBound(socketPath): break
+      sleep(25)
+    doAssert endpointIsBound(socketPath), "runquotad did not bind " & socketPath
+    discard readRequiredStartupLines(result, 3, "t_daemon_retirement")
+    started = true
+  finally:
+    if not started:
+      result.kill()
+      discard result.waitForExit(5000)
+      result.close()
 
 proc reap(daemon: var Process): int =
   ## The daemon's exit status, waiting at most `ExitBudgetMillis`; -1 when it
@@ -267,6 +280,83 @@ suite "daemon retirement":
     check daemon.reap() == 0
     daemon.close()
     check not endpointIsBound(socket)
+
+  test "a handover to a busy daemon is declined, and the daemon stays":
+    # THE WAR, FROM THE DAEMON'S SIDE: two current images retiring each
+    # other's per-user daemon. Another image's client asks while this daemon serves a build. Before
+    # the fix it was marked retiring and exited when that build left, so the
+    # user's daemon changed image at every alternation. Now it declines, is
+    # NOT marked, and outlives the build; only once idle does a handover
+    # retire it.
+    let privateOwner = bindPrivateBrokerOwnerToCaller()
+    defer: restorePrivateBrokerOwner(privateOwner)
+    let root = scratchRoot("busy")
+    defer: removeScratchRoot(root)
+    var policy: PrivateBrokerCallerPolicyBinding
+    defer: restorePrivateBrokerPolicy(policy)
+    let socket = rendezvousDir(root, policy) / "d.sock"
+    let state = hostStateDir(root)
+    putEnv("RUNQUOTA_SOCKET", socket)
+    defer: delEnv("RUNQUOTA_SOCKET")
+    let otherImage = ImageDigestPrefix & repeat('0', 64)
+
+    var daemon = startDaemon(socket, state)
+    var build = connect(endpointForPath(socket))
+    var session = build.registerSession("build", "1")
+    var lease = session.takeLease("in-flight")
+
+    var asker = connect(endpointForPath(socket))
+    let busy = asker.retireDaemon(expectedImageDigest = otherImage,
+      reason = "another build")
+    check busy.decision == retirementDeclined
+    check busy.otherConnections == 1'u32
+    check "busy" in busy.detail
+    asker.close()
+
+    # The build ends and every client is gone: the daemon STAYS, because
+    # nothing marked it retiring.
+    lease.release()
+    session.closeSession()
+    build.close()
+    sleep(500)
+    check daemon.running
+    check daemonReachable(endpointForPath(socket))
+
+    # Idle now: the same handover retires it, and it goes once the asker
+    # hangs up.
+    var idleAsker = connect(endpointForPath(socket))
+    let idle = idleAsker.retireDaemon(expectedImageDigest = otherImage,
+      reason = "another build, idle")
+    check idle.decision == retirementRetiring
+    check idle.otherConnections == 0'u32
+    idleAsker.close()
+    check daemon.reap() == 0
+    let log = daemon.restOfLog()
+    checkpoint "daemon's log:\n" & log
+    check "declined, busy" in log
+    daemon.close()
+    check not endpointIsBound(socket)
+
+  test "daemon pin records, prints and clears the per-user image pin":
+    when defined(posix):
+      let root = scratchRoot("pin")
+      defer: removeScratchRoot(root)
+      # The documented isolation knob for the per-user endpoint directory.
+      putEnv("RUNQUOTA_USER_ENDPOINT_DIR", root / "ep")
+      defer: delEnv("RUNQUOTA_USER_ENDPOINT_DIR")
+      let none = runCli("daemon", "pin")
+      check none.code == 0
+      check "no runquotad is pinned" in none.output
+      let pinned = runCli("daemon", "pin", daemonPath())
+      check pinned.code == 0
+      check runCli("daemon", "pin").output.strip() == daemonPath()
+      check readFile(root / "ep" / "runquotad.pin").strip() == daemonPath()
+      check runCli("daemon", "pin", root / "no-such-runquotad").code == 1
+      check runCli("daemon", "pin", "--bogus").code == 2
+      let cleared = runCli("daemon", "pin", "--clear")
+      check cleared.code == 0
+      check "removed the runquotad pin" in cleared.output
+      check not fileExists(root / "ep" / "runquotad.pin")
 
   test "stop with no daemon is success, and bad arguments are refused":
     let root = scratchRoot("none")

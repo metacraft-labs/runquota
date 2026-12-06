@@ -22,7 +22,8 @@ persistent runner's previous jobs; the underlying orphan process needs a
 separate runner investigation and is not claimed fixed by this routing change.
 
 Evidence: [job at 939c38a](https://github.com/metacraft-labs/runquota/actions/runs/36425395712/job/108937990253).
-Fleet contract: infra/docs/runbooks/Ephemeral-Runner-Fleet.runbook.md and
-infra/machines/server/high-mem-server/central-garm.nix Windows pool tags.
+Fleet contract: the ephemeral runner fleet's label model, under which a
+Windows job routed to a paused pool's labels waits for a runner rather than
+falling back to another pool.
 Refreshed origin/dev and agents; searched open and archived issues for retained
 monitor DLLs before recording.

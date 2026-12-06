@@ -9,6 +9,10 @@
 ## per-execution database write occurs anywhere on the hot path in this
 ## mode.
 ##
+## The one stand-in: the daemon's CPU pressure input is pinned to a
+## zero-pressure file through its supported `--cpu-pressure-file` override,
+## so the result does not depend on the shared host's load.
+##
 ## NO MOCKS. The build is a real `nim c` producing a real binary that is
 ## then executed and its output checked. The test run is a real compiled
 ## test binary, executed repeatedly by a real long-lived client process
@@ -71,6 +75,7 @@ import runquota_observation_store
 import runquota_process
 import runquota_protocol
 import daemon_binary
+import pinned_cpu_pressure
 import scratch_root
 
 const
@@ -403,8 +408,12 @@ type DaemonHandle = object
 
 proc startDaemon(socketPath, dbPath, identityFile: string): DaemonHandle =
   let process = startProcess(daemonPath(),
-    args = ["--socket", socketPath, "--observation-db", dbPath,
-            "--host-identity-file", identityFile],
+    args = @["--socket", socketPath, "--observation-db", dbPath,
+            # Capture is off by default (it costs more than the
+            # measurement budget allows); this test reads what it records.
+            "--measurement", "capture=on",
+            "--host-identity-file", identityFile] &
+      pinnedCpuPressureArgs(identityFile.parentDir),
     options = {poStdErrToStdOut})
   for _ in 0 ..< 400:
     if fileExists(socketPath): break
@@ -478,11 +487,14 @@ suite "standalone_daemonless_degradation":
     # this file exists to keep out of the arms below.
     let seen = probe.calls()
     let leftBehind = databaseFilesUnder(root, probe)
-    # AND THE DETECTOR SEES IT. At least one database operation per
-    # execution, on the path that had just finished a piece of work: the
-    # role zeroed this counter after its one-time setup, so what is counted
-    # here is the per-execution traffic and nothing else.
-    check seen >= Runs
+    # AND THE DETECTOR SEES IT -- through the DATABASE FILE. SQLite runs in
+    # process now (`runquota_core/sqlite_inproc`), so a per-execution write
+    # starts no `sqlite3` and the probe's count is 0 for the violator too;
+    # what catches it is the database it leaves behind, which is the half
+    # of the detector the arms below also assert. The probe stays armed in
+    # them as a guard against a write path that goes back to spawning the
+    # tool.
+    check seen == 0
     check leftBehind.len > 0
     echo "  [probe] violating implementation: " & $seen &
       " sqlite3 invocations for " & $Runs & " executions"
@@ -494,6 +506,7 @@ suite "standalone_daemonless_degradation":
     let store = openObservationStore(storePath)
     check store.captureEnabled
     check store.readExecutions().len == Runs
+    closePooledConnections(storePath)
 
   # -------------------------------------------------------------------------
   # 2. A build, with no daemon
@@ -685,6 +698,7 @@ suite "standalone_daemonless_degradation":
           check row.durationMillis >= 0
     finally:
       daemon.stop()
+      closePooledConnections(dbPath)
 
   # -------------------------------------------------------------------------
   # 5. The verdict the daemon will not take on trust
@@ -753,6 +767,7 @@ suite "standalone_daemonless_degradation":
       check "m14-liar" notin tools
     finally:
       daemon.stop()
+      closePooledConnections(dbPath)
 
   test "one self-contradicting record is dropped, and the rest of its batch is not":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
@@ -859,6 +874,7 @@ suite "standalone_daemonless_degradation":
             check row.termination == tOomKilled
     finally:
       daemon.stop()
+      closePooledConnections(dbPath)
 
   # -------------------------------------------------------------------------
   # 6. Unavailable rather than faked

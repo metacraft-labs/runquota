@@ -1,5 +1,6 @@
 import std/[options, sets, tables]
 
+import runquota_admission
 import runquota_core
 import runquota_ipc
 import runquota_observation_store
@@ -7,6 +8,22 @@ import runquota_persistence
 import runquota_protocol
 import runquota_stats_table/publisher
 import ./owners
+import ./cpu_shape
+import ./capacity_metrics
+import ./admission_counters
+import ./cpu_pressure
+import ./io_pressure
+import ./peer_namespaces
+import ./vm_records
+import ./host_config
+
+export cpu_shape
+export vm_records
+export cpu_pressure
+export io_pressure
+export capacity_metrics
+export admission_counters
+export peer_namespaces
 
 export owners
 
@@ -52,26 +69,37 @@ type
       ## `LISTEN_PID` named this process: the descriptors are addressed to
       ## it, so it must serve them or refuse, never bind a second socket.
     fd*: int
-      ## The descriptor to serve (`SD_LISTEN_FDS_START`, 3) when `refusal`
-      ## is empty.
+      ## The shared socket's descriptor when `refusal` is empty: 3
+      ## (`SD_LISTEN_FDS_START`) for a single descriptor, else the one not
+      ## named `class-<class>`.
+    classFds*: seq[tuple[className: string, fd: int]]
+      ## The class sockets systemd created, one per `class-<class>`
+      ## descriptor name (`LISTEN_FDNAMES`, the socket unit's
+      ## `FileDescriptorName=`), in hand-over order. `serve` checks them
+      ## against the classes the host file declares.
     refusal*: string
-      ## Non-empty when the hand-over is unusable (`LISTEN_FDS` other than
-      ## 1); `serve` prints it and exits `endpointRefusedExitCode`.
+      ## Non-empty when the hand-over is unusable (no descriptor, several
+      ## without names, two shared ones); `serve` prints it and exits
+      ## `endpointRefusedExitCode`.
 
   BudgetFlags* = object
     ## The budget the COMMAND LINE pinned. A reload re-reads the host file and
     ## changes everything else, but never these: a flag is the operator's
-    ## statement for this launch (precedence 1 in
-    ## `reprobuild-specs/RunQuota-Host-Configuration.md`), and a reload that
+    ## statement for this launch (flags take precedence over the host file,
+    ## and the file over built-in defaults), and a reload that
     ## let a file edit override it would make the flag mean "until someone
     ## edits the file".
     memoryBytes*: Option[Bytes]      ## `--memory-bytes`
     cpuSlots*: Option[MilliCpu]      ## `--cpu-milli`
     pools*: Table[string, uint32]    ## `--pool NAME=UNITS`
     machines*: bool
-      ## `--machine` was given: the topology is the command line's, so the
-      ## file's `[machine]` keys have nothing to size.
+      ## `--machine` was given: the topology is the command line's. The
+      ## file's `[machine]` keys have nothing to size only when one of them
+      ## names the `local` machine (`localMachinePinned`); otherwise they
+      ## are still the local budget, under `--cpu-milli`/`--memory-bytes`.
     cpuShareGroups*: HashSet[string] ## `--cpu-share-group ID=...`
+    admissionMaxWaitMillis*: Option[int64]
+      ## `--admission-max-wait-millis`, over the file's `admission.max-wait`.
 
   DaemonConfig* = object
     endpoint*: Endpoint
@@ -91,41 +119,81 @@ type
     machines*: Table[string, MachineCapacity]
     cpuShareGroups*: Table[string, CpuShareGroup]
     namedPoolCaps*: Table[string, uint32]
+      ## The HOST-WIDE pools: those the host file's `[pools]` or a `--pool`
+      ## flag sizes (`recomputePoolCaps`). One pool per name for every owner
+      ## on the host. A pool only sessions declare is not here; it is in
+      ## `declaredPools`, once per owner.
     version*: string
     pressureSource*: PressureSourceKind
     pressureFile*: string
     pressureRequired*: bool
     memoryPressureHeavyBytes*: Bytes
+    procRoot*: string
+      ## The procfs root host memory is read from, chosen once by
+      ## `defaultDaemonConfig` (`runquota_host.procRootFromEnvironment`) and
+      ## used by the memory budget and by every sample alike. Empty means
+      ## `/proc`.
+    memoryFloorBytes*: uint64
+      ## `[memory] floor_bytes` (default 2 GiB): with the host pressure
+      ## source on Linux and macOS, a memory-heavy request is granted only
+      ## while the host's available memory is at least its memory plus this.
+    memoryWarningPct*: float64
+    memoryCriticalPct*: float64
+      ## `[memory] warning` / `critical` (default 70 / 85): the share of
+      ## memory in use from which the host's level is warning, and above
+      ## which it is critical. Either level stops memory-heavy grants; they
+      ## differ only in what status and metrics report.
     estimateDbPath*: string
     estimateQueueCapacity*: int
     observationDbPath*: string
       ## An EXPLICIT store path, or empty for the host's default one.
-      ## Empty no longer means "capture off": capture is on by default
-      ## (the specification's §"Capture Is Enabled By Default"), and the
-      ## way to turn it off is ``writeStatsDisabled`` below.
+      ## Naming a path does not turn capture on: whether rows are written
+      ## is ``captureOn`` (and ``writeStatsDisabled``) below.
+    captureOn*: bool
+      ## Whether the ``capture`` measurement is on: execution rows,
+      ## extension rows and self-report intake. Off by default (the
+      ## ``capture`` row of ``runquota_core/measurement``'s registry): it
+      ## costs more than the measurement budget allows. Turned on by
+      ## ``runquotad --measurement capture=on``.
     writeStatsDisabled*: bool
-      ## The operator's off switch (``runquotad --no-write-stats``). It is
-      ## a FLAG rather than "leave the path empty" so that the two states
-      ## the operator cares about — "on, at the default location" and
-      ## "off, deliberately" — are distinguishable in the config, in the
-      ## startup report, and in a test. An empty path meaning "off" would
-      ## have made the default-on requirement unstatable.
+      ## The operator's explicit off switch (``runquotad --no-write-stats``,
+      ## the older spelling of ``capture=off``). It wins over ``captureOn``,
+      ## and it is kept apart from it so that "off, deliberately" stays
+      ## distinguishable from "off by default" in the startup report and so
+      ## that an explicit ``capture=on`` against it can be refused as a
+      ## contradiction rather than settled by argument order.
     observationQueueCapacity*: int
     hostIdentityFilePath*: string
       ## Where this machine's ``host_id`` is kept. Empty means the
       ## per-user default; tests point it at a scratch directory so they
       ## neither read nor write the operator's real machine identity.
+    profileUncontendedPct*: float64
+      ## The most of the host's CPU that everything other than an execution
+      ## may have used over its run for the run to count as uncontended and
+      ## be folded into its command's learned duration and CPU shape
+      ## (``cpu_shape``). `runquotad --profile-uncontended-pct`.
     ambientSampleIntervalMillis*: int
       ## The FIXED cadence of ambient load sampling (M11), independent of
       ## execution boundaries. Zero or negative turns ambient sampling off
       ## while leaving execution capture on.
+    metricsTextfilePath*: string
+      ## Where the capacity figures are written in Prometheus text format
+      ## (`runquotad --metrics-textfile`), for node-exporter's textfile
+      ## collector. Empty, the default, writes nothing: it is the
+      ## `metrics-export` measurement, and the only thing that turns it on.
+    metricsIntervalMillis*: int
+      ## How often that file is rewritten; `DefaultMetricsIntervalMillis`.
+    pressureLongWaitMillis*: uint64
+      ## `pressure.long-wait`: a reported wait at least this long is counted
+      ## as long. `runquotad --pressure-long-wait-millis`;
+      ## `DefaultLongWaitMillis`.
     retentionPolicy*: RetentionPolicy
       ## The bounds the scheduled retention pass enforces. M15 built them
       ## and nothing called them; this is what a daemon carries so that a
-      ## store which is ON BY DEFAULT is also BOUNDED by default. The two
-      ## have to travel together: the argument for default-on capture is
-      ## that an opt-in store is empty exactly when it is first needed,
-      ## and that argument does not survive an unbounded one.
+      ## store which captures is also BOUNDED by default, whether capture
+      ## was turned on by a switch or, once it passes the overhead gate,
+      ## by default: a store that grows forever is a promise nobody meant
+      ## to make.
     retentionSweepIntervalMillis*: int
       ## Cadence of that pass. Zero or negative turns retention off while
       ## leaving capture on — the same shape as
@@ -150,10 +218,14 @@ type
       ## The `[pools]` of the host file in force (the last one that parsed).
       ## Kept apart from `namedPoolCaps` so a pool declaration can recompute
       ## the caps without re-reading the file.
-    declaredPools*: Table[string, uint32]
-      ## The pools open sessions declared (`DeclarePools`), each at the
-      ## smallest capacity any of them declared. The bottom layer of the pool
-      ## caps: the file and the flags override it (`recomputePoolCaps`).
+    declaredPools*: Table[string, Table[string, uint32]]
+      ## Owner key (`ownerKeyOf`, from peer credentials) to the pools that
+      ## owner's open sessions declared (`DeclarePools`), each at the
+      ## smallest capacity any of those sessions declared. The bottom layer
+      ## of the pool caps, and SCOPED TO ITS OWNER: two owners that declare
+      ## one name have two pools. A name the file or a flag sizes is one
+      ## host-wide pool instead, and its entry here is ignored while that
+      ## lasts (`poolCapFor`).
     hostConfigSource*: string
       ## The file the budget in force was read from; empty when none existed.
       ## Set at start by `runquotad` and by every reload.
@@ -175,12 +247,114 @@ type
       ## client connection has been open for N seconds, counted from start-up
       ## or from the moment the last connection closed. 0, the default, never
       ## idles out -- the provisioned service's behaviour, unchanged. The
-      ## decision is the retirement decision, made by the daemon itself
-      ## (reprobuild-pm `spec/RunQuota-Host-Configuration.md`, "The shared
-      ## per-user daemon (POSIX)", "The idle period").
+      ## decision is the retirement decision, made by the daemon itself.
     socketActivation*: SocketActivation
       ## Set by `runquotad` from `takeSocketActivation` at start. See
       ## `runquota_daemon/socket_activation`.
+    benchmarkAllowedUsers*: seq[string]
+    benchmarkAllowedGroups*: seq[string]
+      ## Who may take a `purpose = benchmark` lease besides the daemon's own
+      ## user and root (host file `[benchmark]`).
+    benchmarkMaxQueueWaitMillis*: int64
+    benchmarkMaxHoldMillis*: int64
+      ## The two bounds on how long a benchmark may stop everyone else's
+      ## admission: queued (denied after) and granted (stops gating after).
+    admissionMaxWaitMillis*: int64
+      ## The starvation bound in force (`runquotad
+      ## --admission-max-wait-millis`, else the host file's
+      ## `admission.max-wait`, else `DefaultMaxWaitMillis`, 120 s;
+      ## `resolveBudget` decides): a queued request that has waited this long
+      ## without being granted goes before the requests the keys after
+      ## `starvation` would rank, and capacity is held for it. Zero or
+      ## negative turns the bound off, and so does an order without
+      ## `starvation`.
+    admissionOrder*: seq[AdmissionKey]
+      ## The admission order in force: the host file's `admission.order`, or
+      ## `DefaultAdmissionOrder`. Never empty once `resolveBudget` ran.
+    shareBetweenUsers*: ShareBetweenUsers
+      ## The host file's `admission.share-between-users`, default `drf`.
+    writeBytesPerSec*: int64
+      ## `[machine] write_bytes_per_sec` of the host file, 0 when it sets
+      ## none. Reported (`status`, `profile`, `sizing`), never admitted
+      ## against.
+    memoryCapFactorMilli*: uint32
+      ## `[enforcement] memoryCapFactor` in thousandths (default
+      ## `DefaultMemoryCapFactorMilli`, never below
+      ## `MinMemoryCapFactorMilli`): a learned memory cap is this factor
+      ## times the command's largest successful tree peak. Recomputed on
+      ## every reload.
+    oversubscriptionPermille*: uint32
+      ## `admission.oversubscription` in thousandths: CPU grants may reach
+      ## each machine's and CPU share group's budget x (1 + this / 1000).
+      ## Memory is never oversubscribed. 0 by default.
+    reservations*: OrderedTable[string, ClassReservation]
+      ## `[reservation.<class>]` of the host file, recomputed on every
+      ## reload. They govern the `local` machine's budget.
+    predictiveAdmission*: bool
+      ## The host file's `admission.predictive`, off by default: admit a
+      ## queued request's minimum width into CPU the running leases' learned
+      ## shapes predict free (a RECLAIMED grant), for clients that accept one.
+    admissionHorizonMillis*: int64
+      ## `admission.horizon`, default 10 s: how far ahead a reclaimed
+      ## grant's CPU must be predicted free.
+    pressureHighPct*: float64
+    pressureLowPct*: float64
+      ## `admission.pressure-high` / `pressure-low` (percent of CPU *some*
+      ## pressure): the CPU pressure gate closes above the first and opens
+      ## below the second (`cpu_pressure`).
+    pressureFloorMilli*: uint32
+      ## `admission.pressure-floor`: while the gate is closed, host leases
+      ## are still granted while the CPU charged to running host leases is
+      ## below it. 0: the default, a quarter of the CPU budget, at least one
+      ## slot (`effectivePressureFloorMilli`).
+    pressureMaxHoldMillis*: int64
+      ## `admission.pressure-max-hold` (`DefaultPressureMaxHoldMillis`): how
+      ## long a request the gate holds waits before it may be granted anyway.
+    pressureHoldGrantsLimit*: uint32
+      ## `admission.pressure-hold-grants`: how many requests may go past the
+      ## closed gate on their timer in one `pressure-max-hold` interval,
+      ## host-wide. 0: the default, one per `PressureHoldGrantsPerSlots` CPU
+      ## slots of the budget, at least `MinPressureHoldGrants`
+      ## (`effectivePressureHoldGrants`).
+    cpuPressureFile*: string
+      ## Where the CPU pressure signal is read (`--cpu-pressure-file`,
+      ## default `/proc/pressure/cpu`).
+    ioPressureHighPct*: float64
+    ioPressureLowPct*: float64
+      ## `admission.io-pressure-high` / `io-pressure-low` (defaults 60 and
+      ## 30): the I/O pressure gate closes above the first and opens below
+      ## the second (`io_pressure`), separately from the CPU gate.
+    ioPressureFile*: string
+      ## Where the I/O pressure signal is read (`--io-pressure-file`, read
+      ## as PSI text; the default `/proc/pressure/io` means the platform's
+      ## native signal, `io_pressure.IoPressureReader`).
+    ioHeavyRateBytes*: uint64
+      ## `admission.io-heavy-rate` (default 64 MiB/s): a command whose
+      ## learned I/O rate is above it is learned `io-heavy`.
+    ioPressureOn*: bool
+      ## Whether the `io-pressure` measurement is on. Off, the I/O signal
+      ## is never read and the I/O gate holds nothing.
+    hostBusyFile*: string
+      ## `--host-cpu-busy-file`: where predictive admission reads the host's
+      ## busy CPU share (a percentage) instead of the ambient sampler's
+      ## latest reading. Empty (the default): the sampler. For tests, which
+      ## cannot control what other tenants of a shared host keep busy.
+    vmLinkVsockPort*: uint32
+      ## `--vm-link-vsock-port`: the vsock port on which this (host) daemon
+      ## accepts links from guest daemons of registered virtual machines.
+      ## 0, the default, accepts none: every registered VM is then charged
+      ## its full shape.
+    linkHostCid*: uint32
+    linkHostPort*: uint32
+      ## `--link-host vsock[:CID]:PORT`: this (guest) daemon links to the
+      ## host daemon at that vsock address. Port 0, the default: no link.
+    linkSampleMillis*: int
+      ## `--link-sample-millis`: also send the guest's busy CPU and CPU
+      ## pressure every N ms. 0, the default, sends only on changes of the
+      ## granted CPU, so nothing periodic runs.
+    linkName*: string
+      ## `--link-name`: a name the guest gives itself on the link, shown by
+      ## the host. Informational only.
 
   SessionRow* = object
     id*: SessionId
@@ -189,6 +363,81 @@ type
     supervisorProcessId*: uint64
     supervisorUserId*: uint64
     peer*: PeerIdentity
+    foreignPidNamespace*: bool
+      ## The client runs in a pid namespace other than the daemon's -- a
+      ## container's client reaching the host daemon through a forwarded
+      ## socket -- by the kernel's evidence, or by the client's claim where
+      ## the kernel cannot contradict it (`peer_namespaces`). The pids it reports then name processes the daemon cannot
+      ## see, and a child it reports is watched through the connection's
+      ## peer process instead (LeaseRunning).
+    groupKey*: string
+      ## The key of the session group this session joined
+      ## (`sessionGroupKey`). Empty for a row built without one, which
+      ## admission treats as an interactive group of its own.
+    registeredAtMillis*: int64
+      ## Monotonic milliseconds of registration: bounds the total wall time
+      ## and each wait length this session's pressure reports may claim.
+    pressure*: PressureFigures
+      ## What this session (one invocation) reported, so its own figures are
+      ## readable while it runs. Goes with the row.
+    project*: string
+    entryPoint*: string
+      ## Sizing declarations from `RegisterSession` (`SizingMinor`); empty
+      ## when none was made. Written into the session's `runs` row.
+
+  SessionGroupRow* = object
+    ## A session group: every session that named it (or, for the per-user
+    ## `interactive` group, every session of one owner that named none).
+    ##
+    ## A GROUP BELONGS TO ITS OWNER. The key is the owner, read from peer
+    ## credentials, together with the name, so two users who use the same
+    ## name have two groups, and only the owner's connections may change a
+    ## group's attributes.
+    ##
+    ## IT LIVES AS LONG AS A SESSION NAMES IT. The attributes and the counters
+    ## are forgotten when the last such session closes.
+    key*: string
+    name*: string
+    ownerKnown*: bool
+    ownerUid*: int64
+      ## Meaningful when `ownerKnown`; a transport that reports no credentials
+      ## leaves the owner unknown, and nobody may then update the group.
+    priority*: SessionPriority
+    cacheDeadlinePresent*: bool
+    cacheDeadlineUnixMillis*: uint64
+    className*: string
+      ## The class the group belongs to (`RUNQUOTA_CLASS`), set by the
+      ## session that created the group and never changed afterwards; empty
+      ## for none. A class may hold a reservation in the host file.
+    sessions*: int
+      ## Open sessions that name the group.
+    busySince*: uint64
+      ## One past the queue position of the request with which the group last
+      ## became busy (had a lease queued or holding capacity after having
+      ## none); its place in arrival order. Zero until its first request. It
+      ## is not cleared when the group goes idle: the group's next request
+      ## finds it idle and takes a new place then.
+    grantsTotal*: uint64
+      ## Leases granted to the group since it was created.
+    grantedCpuMilliMillis*: uint64
+      ## The CPU the group's leases held, integrated over the time they held
+      ## it (milli-CPU x milliseconds), for leases that have released it.
+      ## Reservations, not measurement: the daemon does not watch process
+      ## trees.
+    waitsTotalMillis*: uint64
+    waitMaxMillis*: uint64
+      ## How long the group's granted leases had been queued: the total and
+      ## the longest single wait.
+    heldCpuMilli*: uint64
+      ## What the group's granted leases reserve now, kept current by every
+      ## grant and release (`applyLeaseResourceUsage`).
+    recentCpu*: float64
+    recentCpuAtMillis*: int64
+      ## The group's decayed past CPU (`runquota_admission.decayedCpu`,
+      ## milli-CPU x seconds) as of the monotonic time `recentCpuAtMillis`.
+      ## Brought forward whenever `heldCpuMilli` changes, and on reading, so
+      ## the held CPU is constant over every interval it integrates. What
+      ## `fair-share` orders by, with what the group holds now.
 
   LeaseRow* = object
     id*: LeaseId
@@ -205,6 +454,13 @@ type
     supervisorProcessId*: uint64
     supervisorUserId*: uint64
     peer*: PeerIdentity
+    foreignPidNamespace*: bool
+      ## The client runs in a pid namespace other than the daemon's -- a
+      ## container's client reaching the host daemon through a forwarded
+      ## socket -- by the kernel's evidence, or by the client's claim where
+      ## the kernel cannot contradict it (`peer_namespaces`). The pids it reports then name processes the daemon cannot
+      ## see, and a child it reports is watched through the connection's
+      ## peer process instead (LeaseRunning).
     childProcessId*: uint64
     childStartStamp*: uint64
       ## The child's start stamp, read by the daemon itself when
@@ -222,16 +478,191 @@ type
     majorPageFaults*: uint64
     pressureEvents*: uint32
     queueDiagnostic*: Diagnostic
+    grantSeq*: uint64
+      ## The daemon's grant count when this lease was granted (1 for the
+      ## first grant); 0 while queued. Orders grants for the set-aside.
+    starvedRecorded*: bool
+    starvedGrantSeq*: uint64
+      ## A queued memory-heavy request: whether it has been seen starved,
+      ## and the grant count at that moment. Only leases granted by then
+      ## (`grantSeq <= starvedGrantSeq`) count as memory it can wait for:
+      ## a lease granted after it starved was admitted because nothing was
+      ## set aside, and would make an outside-memory shortfall look curable.
+    heldBySetAsideSinceMillis*: int64
+      ## A queued request below the memory-heavy threshold: the first pass a
+      ## set-aside held it (monotonic ms; 0: never). It is held by
+      ## set-asides for at most one `admission.max-wait` in all, whichever
+      ## leases and requests they were for; after that it is judged against
+      ## the sample alone, so new leases granted while a set-aside stands
+      ## cannot chain the hold.
+    curedSinceMillis*: int64
+      ## A granted lease: the first pass that counted its memory as curing
+      ## memory for a set-aside (monotonic ms; 0: never). It cures for at
+      ## most one `admission.max-wait` from then, however many requests wait
+      ## on it, so light work is held behind it for at most that long.
+    groupKey*: string
+      ## The session group of the session that made the request, copied at
+      ## request time: a lease whose supervisor was lost outlives its session
+      ## and still holds capacity on that group's behalf.
+    className*: string
+      ## The class of that group, copied at request time for the same
+      ## reason: what the lease holds is counted against this class until
+      ## it is released, whatever happens to the group.
+    benchmarkGateReleased*: bool
+      ## A benchmark lease held past `benchmarkMaxHoldMillis`: it still holds
+      ## its resources but no longer gates other grants.
+    queuedAtMillis*: int64
+    grantedAtMillis*: int64
+      ## Monotonic milliseconds (`monoMillis`) at which the request was queued
+      ## and granted; what the starvation bound and the group counters are
+      ## measured from.
+    queuedAtMicros*: int64
+      ## Monotonic microseconds (`monoMicros`) at which the request was
+      ## queued: what `total_wait_micros` and the lease-wait histogram
+      ## (`admission_counters`) are measured from. Separate from
+      ## `queuedAtMillis` because a millisecond clock reads 0 for every
+      ## lease granted within the millisecond it asked, and most are.
+    requestedAtUnixMillis*: int64
+      ## When the daemon received the request (Unix ms): the execution's
+      ## ready time for sizing replay. 0 when unknown.
     startedAtUnixMillis*: int64
       ## When the client reported the lease as starting. Observation only:
       ## the daemon does not watch the process tree, so this is the lease
       ## window it was told about, not a measurement it took.
+    parentLeaseId*: uint64
+      ## 0 for a host lease. Otherwise this is a SUB-LEASE, granted from the
+      ## named parent's width and memory and never from the host ledger
+      ## (`RequestSubLease`): it is invisible to host admission -- no machine
+      ## or share-group usage, no active-lease count, no group held CPU, no
+      ## fairness load, no benchmark or pressure gate -- because the parent
+      ## already passed all of them for the whole tree it supervises.
+    subCpuMinMilli*: uint32
+      ## A queued sub-lease's minimum width. Its `resources.cpu` holds the
+      ## preferred width until the grant, which narrows it to what fits.
+    subHeldCpuMilli*: uint32
+    subHeldMemoryBytes*: uint64
+      ## What this lease's granted sub-leases hold of it. Maintained on the
+      ## parent by `applyLeaseResourceUsage`, the one place every grant and
+      ## every release passes, for the reason the host aggregates are.
+    cpuMinMilli*: uint32
+    cpuPreferredMilli*: uint32
+      ## A host lease's CPU range (negotiated widths). A request with one CPU
+      ## value has both equal to it. While QUEUED, `resources.cpu` holds the
+      ## preferred width; the grant narrows it to the widest value that fits.
+    resizable*: bool
+      ## The client follows a moving width (a jobserver): the daemon may
+      ## widen the lease above its grant while nothing waits, and narrow it
+      ## back towards the grant when something does.
+    grantCpuMilli*: uint32
+      ## The width the lease was granted. Narrowing never goes below it: the
+      ## grant is what admission promised, and only width added by widening
+      ## is lent.
+    cpuTargetMilli*: uint32
+    cpuCurrentMilli*: uint32
+      ## The width the jobserver should follow, and the width it last said it
+      ## holds. A granted resizable lease charges max(target, current) --
+      ## that is its `resources.cpu` -- so a narrowing frees slots only as
+      ## tokens come back, and a widening is charged at once.
+    growWantedMilli*: uint32
+      ## The width the lease grows towards: its preferred width, or less
+      ## when its client asked for less (`LeaseGrowRequest`).
+    growOrder*: uint64
+      ## Arrival order among growth candidates: taken from the queue-order
+      ## counter when the lease last fell below the width it grows towards.
+    gateHeldSinceMillis*: int64
+      ## When a pressure gate (CPU or I/O, ONE time per request whichever
+      ## held it) first held this queued request (monotonic; 0: not held).
+      ## Kept per request, so fairness reordering the queue does not
+      ## restart anyone's wait; restarted when it predates the latest
+      ## closure of the gates that hold it (`gateTimerDue`).
+    grantedOnGateTimer*: bool
+      ## Granted past a closed pressure gate (CPU or I/O) because it had
+      ## waited `pressure-max-hold` (inspection says so).
+    effectiveIoClass*: IoClass
+      ## The I/O class the I/O pressure gate judges this request by: the
+      ## class the client sent, or, for one sent as `normal` by a client
+      ## that chose none, the class learned for its command stats key.
+    ioClassLearned*: bool
+      ## Whether ``effectiveIoClass`` was learned. A learned class is judged
+      ## only by the I/O gate and charges no IO slot (``resources.ioClass``
+      ## stays as the client sent it); a class the client sent keeps the IO
+      ## slot charge.
+    chargeSinceMillis*: int64
+      ## Monotonic milliseconds since which `resources.cpu` has been the
+      ## charge; the group's CPU-time counter integrates each charge over
+      ## its own interval.
+    acceptsReclaimed*: bool
+      ## The client runs a reclaimed grant at a lower weight, so admission
+      ## may grant this request into predicted slack.
+    reclaimed*: bool
+      ## Granted into predicted slack rather than free capacity. Charged to
+      ## the ledger like any grant; predicted at its charge thereafter.
+    memoryCap*: GrantMemoryCap
+      ## The memory cap computed when the lease was granted
+      ## (`computeMemoryCap`), fixed from then on: leases that end later do
+      ## not raise it and leases granted later do not lower it. Kept on the
+      ## row so every path that reports the grant (`leaseDecision`, a
+      ## `GrantNext`, the `LeaseGranted` answer) carries the same figure.
+      ## Not known for a queued lease, a sub-lease (it runs inside its
+      ## parent's tree and cap) or a lease with no memory dimension.
 
   ConnectionContext* = object
+    socketClass*: string
+      ## The reservation class of the socket the connection arrived on, ""
+      ## for the shared socket. Fixed at accept: a connection claims the
+      ## class of its socket and no other (`runquota_daemon/class_claims`).
     supervisorProcessId*: uint64
     supervisorUserId*: uint64
     peer*: PeerIdentity
+    foreignPidNamespace*: bool
+      ## The client runs in a pid namespace other than the daemon's -- a
+      ## container's client reaching the host daemon through a forwarded
+      ## socket -- by the kernel's evidence, or by the client's claim where
+      ## the kernel cannot contradict it (`peer_namespaces`). The pids it reports then name processes the daemon cannot
+      ## see, and a child it reports is watched through the connection's
+      ## peer process instead (LeaseRunning).
     sessionIds*: seq[SessionId]
+    clientMinor*: uint16
+      ## The protocol minor the client announced in its `Hello`
+      ## (`runquota_protocol.ClientMinorToken`), 0 for a client that
+      ## announced none. Decides which optional blocks the daemon may add to
+      ## what it SENDS on this connection: a grant's memory cap only at
+      ## `MemoryCapMinor` or above, since an older client refuses the bytes.
+    preparedDeclaration*: PreparedDeclaration
+      ## The store half of the `DeclareExtension` frame being handled, done
+      ## on this connection's worker BEFORE the request took the daemon-wide
+      ## lock. Set and consumed by the same frame; empty between frames.
+
+  PreparedDeclaration* = object
+    ## What a `DeclareExtension`'s store work produced when it ran OUTSIDE
+    ## the daemon-wide lock (`prepareDeclaration` in runquota_daemon.nim).
+    ##
+    ## A declaration that creates or migrates a table runs a
+    ## `begin immediate` script, which waits on SQLite's busy timeout for a
+    ## retention pass's delete, and nothing that can wait on a pass may run
+    ## under the daemon-wide lock (it would stall every other client's
+    ## lease for the length of the prune). So the script runs first, on the
+    ## connection's worker, and the locked handler only publishes what it
+    ## did.
+    present*: bool
+    requestId*: uint64
+      ## The frame this was prepared for; any other frame ignores it.
+    outcome*: ExtensionOutcome
+    registryReads*: int64
+      ## Registry reads the preparation made, added to the daemon's store
+      ## counter so `extension_registry_reads` still counts every one.
+    learned*: seq[ExtensionRegistryRow]
+      ## Every registry entry the preparation read or wrote. The locked
+      ## handler merges them into the daemon's `knownExtensions`, keeping
+      ## the higher version, so the declaration's authoritative read still
+      ## furnishes the row path as it did when it ran under the lock.
+    lastError*: string
+    status*: StoreStatus
+    report*: string
+      ## The preparation's handle after its write. A write that failed
+      ## without being a rejection degrades a store; the daemon's own store
+      ## is degraded the same way under the lock, as it was when the write
+      ## ran there.
 
   HelloPeer* = object
     ## What the daemon learned about a connection's peer BEFORE taking the
@@ -242,11 +673,68 @@ type
     ## the lock every lease decision waits behind.
     identity*: PeerIdentity
     ownerName*: Option[string]
+    namespaces*: PeerNamespaces
+      ## The kernel's evidence for the peer's pid and user namespaces
+      ## (`peer_namespaces`), read from procfs on the same worker.
+
+  SessionPoolDeclaration* = object
+    ## What one session declared (`DeclarePools`): the owner it declared as,
+    ## read from the peer credentials of the connection that registered it,
+    ## and its pools. The owner is recorded with the pools rather than looked
+    ## up later, because the session row may already be gone when the
+    ## declaration is dropped.
+    owner*: string
+    pools*: Table[string, uint32]
 
   MachineUsage* = object
     cpu*: uint32
     memory*: uint64
     ioSlots*: uint32
+
+  ClassFigures* = object
+    ## One class's queue time and reported pressure. Inspection output: the
+    ## daemon decides nothing from it.
+    grants*: uint64
+    waitTotalMillis*: uint64
+    waitMaxMillis*: uint64
+      ## The class's host leases granted, and how long they had been queued
+      ## (total and longest), measured by the daemon.
+    pressure*: PressureFigures
+      ## Build-wait pressure its sessions reported, including the
+      ## `class-queue` waits a pool reports for its jobs.
+
+  HostMemoryPass* = object
+    ## The host memory sample of ONE ADMISSION PASS (`tryPromoteQueued`):
+    ## taken the first time the pass judges a memory-heavy request, and not
+    ## again within it. Every lease the pass grants is added to
+    ## `grantedBytes` and judged as gone from the sample, because none of
+    ## those trees has started yet: without that, one sample could admit
+    ## two heavy requests into the same free memory.
+    active*: bool
+      ## Inside `tryPromoteQueued`. Outside a pass every judgement samples.
+    sampled*: bool
+    sample*: HostAvailableMemorySample
+    grantedBytes*: uint64
+    held*: Table[uint64, Diagnostic]
+      ## Leases the rule held in this pass, with why: their waiting
+      ## diagnostic, without a second read.
+    setAsideBytes*: uint64
+      ## Memory set aside, before the pass's grants, for every queued
+      ## memory-heavy request that is starved, that the ledger would grant,
+      ## and whose shortfall RunQuota can cure: their request plus the
+      ## floor. Every grant in the pass, a light one included, is judged
+      ## against the sample less this (less its own share, for a request
+      ## that holds one), and a request granted gives its share back.
+    setAsideFor*: OrderedTable[uint64, uint64]
+      ## Lease id -> its request's memory set aside in this pass. One floor
+      ## for all of them is part of `setAsideBytes` (`setAsideFloorBytes`).
+    setAsideFloorBytes*: uint64
+      ## The one floor included in `setAsideBytes` while anything is set
+      ## aside; 0 otherwise.
+    reached*: HashSet[uint64]
+      ## Leases this pass's plans yielded. A queued lease the pass did not
+      ## reach (the decision limit) keeps the reason of the pass that last
+      ## judged it.
 
   PressureFileCache* = object
     path*: string
@@ -257,6 +745,9 @@ type
   RunQuotaDaemon* = object
     config*: DaemonConfig
     state*: DaemonState
+    namespaces*: ClientNamespaces
+      ## The daemon's own pid and user namespaces, read once at start and
+      ## compared with each client's (`runquota_protocol/client_namespaces`).
     imageDigest*: string
       ## `imageDigestOf` this daemon's own executable, taken on a thread
       ## `serve` starts before an installer can rename the file aside, and
@@ -266,12 +757,24 @@ type
     nextSessionId*: uint64
     nextLeaseId*: uint64
     nextQueueOrder*: uint64
-    lastGrantedSessionId*: uint64
     totalGranted*: uint64
     totalFinished*: uint64
     sessions*: Table[uint64, SessionRow]
+    sessionGroups*: Table[string, SessionGroupRow]
+      ## Open session groups by `sessionGroupKey`.
     leases*: Table[uint64, LeaseRow]
     estimates*: Table[string, LearnedEstimateRow]
+    estimateScopes*: HashSet[string]
+      ## Every scope (launching session name) `estimates` holds a learned
+      ## row in, so a per-command question is one lookup per scope rather
+      ## than a walk of every row (`growthExpectation`).
+    declarationCount*: int
+      ## Growth declarations held in `estimates` (`DeclarationScope`),
+      ## bounded by `MaxDeclarations`.
+    cpuEstimates*: Table[string, CpuShapeEstimate]
+      ## The learned CPU estimate per estimate key: totals, uncontended
+      ## durations per width and the CPU shape (``cpu_shape``). In memory
+      ## only, like the hot-path half of ``estimates``.
     estimateStore*: EstimateStore
     observationStore*: ObservationStore
     owners*: OwnerLedger
@@ -330,6 +833,10 @@ type
       ## a reply is the round trip it exists to avoid.
     observationsAccepted*: uint64
       ## In-flight ``LeaseObservation`` reports folded into ``self_*``.
+    pressureReportsRefused*: uint64
+      ## ``PressureReport`` messages refused (unreadable, or naming a session
+      ## this connection did not register). Counted rather than answered:
+      ## the message is one-way.
     observationsRejected*: uint64
       ## Reports refused, for any reason. OS-2 wants every lost
       ## observation COUNTED, and a refusal is a loss: the client believes
@@ -396,10 +903,10 @@ type
       ## that the leak M11 recorded is actually closed rather than merely
       ## unreachable in the happy path.
     lostLeasesReaped*: uint64
-    sessionPools*: Table[uint64, Table[string, uint32]]
-      ## Session id to the pools that session declared (`DeclarePools`).
-      ## Removed with the session, orderly or not; `declaredPools` in the
-      ## config is recomputed from what remains.
+    sessionPools*: Table[uint64, SessionPoolDeclaration]
+      ## Session id to the pools that session declared (`DeclarePools`) and
+      ## the owner it declared them as. Removed with the session, orderly or
+      ## not; `declaredPools` in the config is recomputed from what remains.
     pendingDenials*: Table[uint64, seq[LeaseDecision]]
       ## Session id to the denials a reload decided for its queued leases,
       ## delivered on that session's next `GrantNext`. The leases themselves
@@ -429,5 +936,114 @@ type
     activeBenchmarkCount*: uint32
     machineUsage*: Table[string, MachineUsage]
     cpuShareGroupUsage*: Table[string, uint32]
+    classUsage*: Table[string, MachineUsage]
+      ## What each class's granted host leases on the `local` machine charge
+      ## now (CPU charge, memory), kept by the same paths as `machineUsage`.
+      ## The reservations are judged against it.
+    classesWaiting*: HashSet[string]
+      ## Classes with a queued host lease, as of the current admission
+      ## pass: a lending class's idle reservation is held for it only while
+      ## it waits.
+    classFigures*: Table[string, ClassFigures]
+      ## Per class: the daemon's own queue-time counters of its leases and
+      ## the build-wait pressure its sessions reported (class-queue waits
+      ## among them). Bounded by `MaxTrackedClasses`.
+    classesUntracked*: uint64
+      ## Times a class's figures were not kept because `MaxTrackedClasses`
+      ## classes the host file does not name were kept already.
     namedPoolUsage*: Table[string, uint32]
+      ## Units held per pool name, over every owner: what a HOST-WIDE pool
+      ## (`namedPoolCaps`) is measured against.
+    ownerPoolUsage*: Table[string, uint32]
+      ## Units held per (owner, pool name), keyed `ownerPoolKey`: what a
+      ## DECLARED pool, which is its owner's alone, is measured against. Both
+      ## tables are kept for every lease, so a reload that moves a name
+      ## between the two scopes finds the right figure already counted.
     pressureFileCache*: PressureFileCache
+    memoryPass*: HostMemoryPass
+      ## The current admission pass's host memory sample (see the type).
+    lastMemorySample*: HostAvailableMemorySample
+    lastMemorySampleMillis*: int64
+      ## The last host memory sample a memory-heavy grant decision took, and
+      ## when (monotonic milliseconds); reported by status. 0: none yet.
+    lastMemorySampleUnixMillis*: int64
+      ## The same moment in Unix time, for the metrics' timestamp.
+    memoryProcRoot*: string
+      ## Where the Linux sampler reads `meminfo` and `arcstats`:
+      ## `host_memory.memoryProcRoot` of the daemon's environment, fixed at start.
+    hostMemoryTotalBytes*: uint64
+      ## The host's total memory: `MemTotal` at start, then each pass's
+      ## sample's (0: unreadable). A memory-heavy request whose memory plus
+      ## the floor exceeds it can never fit, and is refused when offered.
+    memoryTotalShrunk*: bool
+      ## A sample showed a smaller total than the one before: queued
+      ## requests that can no longer fit with their floor are refused at the
+      ## end of the pass.
+    passesRun*: uint64
+      ## Admission passes run since start (`tryPromoteQueuedOnce`).
+    passesAbandoned*: uint64
+      ## Times `runRequestedPasses` stopped with a pass still requested;
+      ## reported in `status --json` and the metrics file.
+    passRequested*: bool
+      ## An admission pass was asked for while one was running; it runs as
+      ## soon as that one ends (`runRequestedPasses`).
+    memorySamples*: uint64
+      ## Host memory samples taken since start: one per admission pass in
+      ## which the ledger would grant a memory-heavy request, none for
+      ## lighter requests or for requests still waiting for the budget.
+    cpuPressure*: CpuPressureGate
+      ## The CPU pressure gate (reclaimed admission, widening, and since the
+      ## 2026-12-01 amendment declared-width grants above the floor).
+    ioPressure*: CpuPressureGate
+      ## The I/O pressure gate: the same hysteresis on the I/O signal, with
+      ## its own thresholds. It holds only io-heavy and exclusive-io work.
+    ioPressureReader*: IoPressureReader
+      ## What reads the I/O signal (it keeps state between reads on macOS
+      ## and Windows, whose figures are rates).
+    gateTimerGrantTimes*: seq[int64]
+      ## When a pressure gate (CPU or I/O: the timer is SHARED) let requests
+      ## through on their timer
+      ## (monotonic), the last `pressure-max-hold` of them and no older: a
+      ## SLIDING window, so at most `pressure-hold-grants` such grants fall
+      ## in any `pressure-max-hold` (a fixed interval would let nearly twice
+      ## that through across its boundary, before the signal shows them),
+      ## and pressure that never lifts still admits that many per interval.
+    gateHeldInLastPass*: uint64
+      ## Requests the gate held in the last admission pass.
+    gateHeldIds*: HashSet[uint64]
+      ## Which they were, so their queue diagnostic says why they wait.
+      ## Held by the CPU gate.
+    ioGateHeldIds*: HashSet[uint64]
+      ## Held by the I/O gate in the last pass (a request can be in both).
+    gateTimerGrants*: uint64
+      ## Requests granted since start because they had waited
+      ## `pressure-max-hold` under a closed gate.
+    reclaimedGranted*: uint64
+      ## Reclaimed grants made since start.
+    lastReclaimDecision*: string
+      ## Why the last reclaim-eligible request was or was not admitted into
+      ## predicted slack, with the figures it was judged by (inspection).
+    virtualMachines*: Table[uint64, VirtualMachineRow]
+      ## Lease id to the registered VM it holds (`RegisterVirtualMachine`).
+      ## Removed with the lease, however the lease ends.
+    nextLinkId*: uint64
+    vmLinksAccepted*: uint64
+    vmLinksRefused*: uint64
+    vmReportsAccepted*: uint64
+    vmReportsRefused*: uint64
+      ## Host-link counters: links attached and refused, reports applied and
+      ## dropped (a report on a link whose VM is gone, or that did not
+      ## decode).
+    vmLinkListening*: bool
+    vmLinkError*: string
+      ## Whether the vsock listener is up, or why it could not start.
+    admission*: AdmissionCounters
+      ## Lease requests refused, by reason, and how long granted leases
+      ## waited (`admission_counters`): `total_rejected`, `rejected`,
+      ## `total_wait_micros` and `lease_wait_histogram` in
+      ## `runquota status --json`.
+    capacity*: CapacityLedger
+      ## The per-host and per-session-group counters capacity tools read
+      ## (`capacity_metrics`): CPU used by finished leases, grants and
+      ## waits. Kept whether or not the text file is written, because
+      ## `runquota status --json` carries them too.

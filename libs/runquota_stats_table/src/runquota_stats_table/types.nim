@@ -1,19 +1,16 @@
 ## Format and geometry of the PUBLISHED AGGREGATE TABLE.
 ##
-## Design authority, in order of precedence:
+## What binds it:
 ##
-##   * ``reprobuild-specs/RunQuota-Shared-Memory-Structures.md``
-##     §"Structures Not Yet Built", the published-aggregate-table entry —
-##     the format and algorithm contract;
-##   * ``reprobuild-specs/RunQuota-Shared-Memory-Transport.md`` §1b (why it
-##     exists) and §"Trust and the privilege boundary" (who may map it how);
-##   * ``reprobuild-specs/RunQuota-Observation-Store.md`` §"Query Interface"
-##     → Transport (that it is a CACHE and not a second source of truth);
-##   * campaign milestone ``RunQuota-Observation-Store.milestones.org`` ** M13b,
-##     whose gate is spread over ``tests/unit/t_stats_table_rules.nim``,
-##     ``tests/integration/t_stats_table_publication.nim``,
-##     ``tests/integration/t_stats_table_concurrency.nim`` and
-##     ``tests/integration/t_stats_table_cache_control.nim``.
+##   * it exists so a client reads its admission estimate with no syscall;
+##   * only ``runquotad`` writes it, and clients map it read-only;
+##   * it is a CACHE and not a second source of truth: the socket query
+##     interface answers everything it does.
+##
+## The gate is spread over ``tests/unit/t_stats_table_rules.nim``,
+## ``tests/integration/t_stats_table_publication.nim``,
+## ``tests/integration/t_stats_table_concurrency.nim`` and
+## ``tests/integration/t_stats_table_cache_control.nim``.
 ##
 ## THE COUNTER IS A FULL WORD AND THAT IS LOAD-BEARING, NOT INCIDENTAL.
 ## ``s2 == s1`` is evidence that the payload was stable ONLY because the

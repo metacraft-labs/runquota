@@ -54,7 +54,9 @@
 ## for a shutdown to wedge, and a wedge introduced by the test's own plumbing
 ## would be indistinguishable from the defect. The cost is that the daemon's
 ## startup lines appear in this file's output, which is evidence rather than
-## noise.
+## noise. The daemon's CPU pressure input is pinned to a zero-pressure file
+## through its supported `--cpu-pressure-file` override, so the result does
+## not depend on the shared host's load.
 ##
 ## READINESS IS A COMPLETED ROUND TRIP AND NOT A BOUND SOCKET, and the
 ## distinction is load-bearing rather than fastidious. The endpoint is bound
@@ -68,6 +70,7 @@
 ## unless the accept loop accepted the connection and a worker answered it,
 ## and both of those are downstream of the arming.
 
+import ../support/reasoned_skip
 import private_broker_owner
 import std/[monotimes, os, osproc, strutils, times, unittest]
 
@@ -78,6 +81,7 @@ from runquota_ipc import endpointDirectoryPermissions
 import runquota_client
 import daemon_binary
 import daemon_endpoint
+import pinned_cpu_pressure
 
 const
   ShutdownBudgetMillis = 15_000
@@ -112,9 +116,10 @@ proc startDaemon(socketPath, stateDir: string): Process =
   ## A REAL DAEMON, waited for by the endpoint it binds rather than by its
   ## own account of having bound it.
   result = startProcess(daemonPath(),
-    args = ["--socket", socketPath,
+    args = @["--socket", socketPath,
             "--host-identity-file", stateDir / "host-id",
-            "--ambient-sample-interval-millis", "0"],
+            "--ambient-sample-interval-millis", "0"] &
+      pinnedCpuPressureArgs(stateDir),
     options = {poParentStreams})
   var waited = 0
   while waited < BindBudgetMillis and not endpointIsBound(socketPath):
@@ -305,7 +310,7 @@ suite "sigterm_exits_with_the_socket_gone":
 
       removeDir(root)
     else:
-      skip()
+      skipBecause("there is no SIGTERM on Windows; runquotad's stop request comes from the Service Control Manager there")
 
   test "a TERMed daemon exits after its whole scratch tree has been removed":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
@@ -346,4 +351,4 @@ suite "sigterm_exits_with_the_socket_gone":
 
       removeDir(root)
     else:
-      skip()
+      skipBecause("there is no SIGTERM on Windows; runquotad's stop request comes from the Service Control Manager there")

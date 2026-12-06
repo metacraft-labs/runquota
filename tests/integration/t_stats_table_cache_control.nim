@@ -30,7 +30,10 @@
 ## NO MOCKS: the real daemon binary, a real socket, the shipped client-side
 ## resolution (``runquota_cli_support.openPublishedTable`` and
 ## ``socketEstimateFallback``, the same two procs the CLI calls), and the
-## shipped ``runquota acquire`` for the end-to-end arm.
+## shipped ``runquota acquire`` for the end-to-end arm. The daemon's CPU
+## pressure input is pinned to a zero-pressure file through its supported
+## ``--cpu-pressure-file`` override, so the result does not depend on the
+## shared host's load.
 
 import private_broker_owner
 import std/[os, osproc, streams, strutils, unittest]
@@ -42,6 +45,7 @@ import runquota_core
 import runquota_protocol
 import runquota_stats_table
 import daemon_binary
+import pinned_cpu_pressure
 import scratch_root
 import daemon_endpoint
 
@@ -70,9 +74,23 @@ proc hostStateDir(root: string): string =
 type DaemonHandle = object
   process: Process
 
-proc startDaemon(socketPath: string; extraArgs: openArray[string]):
-    DaemonHandle =
-  var args = @["--socket", socketPath]
+proc startDaemon(socketPath: string; extraArgs: openArray[string];
+                 capture = true): DaemonHandle =
+  var args = @["--socket", socketPath,
+    "--memory-pressure-source", "unavailable"]
+  # Pinned in a per-process temp directory rather than beside the socket,
+  # whose directory is the endpoint's.
+  args.add(pinnedCpuPressureArgs())
+  # Admission here must depend on the ledger alone, not on how much
+  # memory this machine happens to have free: on Linux and macOS the host
+  # source holds a memory-heavy request the host's free memory does not fit
+  # (the memory-heavy grant rule, tests/integration/t_host_memory_fit_admission).
+  # CAPTURE IS TURNED ON unless the case says otherwise: it is off by
+  # default (it costs more than the measurement budget allows), and these
+  # cases read what the daemon records. A case that passes
+  # `--no-write-stats` gets no `capture=on` beside it, which is refused.
+  if capture and "--no-write-stats" notin extraArgs:
+    args.add(["--measurement", "capture=on"])
   for arg in extraArgs: args.add(arg)
   let process = startProcess(daemonPath(), args = args,
     options = {poStdErrToStdOut})

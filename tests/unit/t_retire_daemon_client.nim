@@ -5,9 +5,7 @@
 ## header and closes the connection, taking every session on it along -- so
 ## a client that sent `RetireDaemon` to a minor-1 daemon over a connection
 ## carrying a build's session would end that build. The client therefore
-## reads the minor from `HelloOk` first and raises instead
-## (reprobuild-specs/RunQuota-Host-Configuration.md, "A daemon from another
-## build makes way"). And the identity compared is `imageDigestOf`: a
+## reads the minor from `HelloOk` first and raises instead. And the identity compared is `imageDigestOf`: a
 ## version string cannot tell two builds apart.
 ##
 ## NO MOCKS. The client value is the one `connect` builds, with the minor an

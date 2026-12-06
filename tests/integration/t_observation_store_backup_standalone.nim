@@ -31,6 +31,10 @@
 ## the copy and NOT the ones written after it, resolves every execution's
 ## hardware profile, orphans nothing, and accepts new writes and a new
 ## extension of its own.
+##
+## THE CPU PRESSURE INPUT IS PINNED, the one input held fixed: a
+## zero-pressure file through the daemon's supported `--cpu-pressure-file`
+## override, so the result does not depend on the shared host's load.
 
 import private_broker_owner
 import std/[options, os, osproc, streams, unittest]
@@ -41,6 +45,7 @@ import runquota_core
 import runquota_observation_store
 import runquota_protocol
 import daemon_binary
+import pinned_cpu_pressure
 import scratch_root
 import daemon_endpoint
 
@@ -71,9 +76,15 @@ type DaemonHandle = object
   process: Process
   startupLines: seq[string]
 
-proc startDaemon(socketPath: string;
-                 extraArgs: openArray[string]): DaemonHandle =
-  var args = @["--socket", socketPath]
+proc startDaemon(socketPath: string; extraArgs: openArray[string];
+                 capture = true): DaemonHandle =
+  var args = @["--socket", socketPath] & pinnedCpuPressureArgs()
+  # CAPTURE IS TURNED ON unless the case says otherwise: it is off by
+  # default (it costs more than the measurement budget allows), and these
+  # cases read what the daemon records. A case that passes
+  # `--no-write-stats` gets no `capture=on` beside it, which is refused.
+  if capture and "--no-write-stats" notin extraArgs:
+    args.add(["--measurement", "capture=on"])
   for arg in extraArgs:
     args.add(arg)
   let process = startProcess(daemonPath(), args = args,
@@ -194,6 +205,10 @@ suite "observation_store_backup_standalone":
       client.close()
     finally:
       daemon.stop()
+      # `live`, opened above, is a second handle on `dbPath` besides the
+      # daemon's own: `removeScratchRoot(root)` below cannot see it (it is
+      # not writing), so it would retry its whole budget and still fail.
+      closePooledConnections(dbPath)
 
     check copiedWhileRunning
     check fileExists(backupPath)
@@ -245,6 +260,7 @@ suite "observation_store_backup_standalone":
     check pruned.executionsRemoved == beforeCopy - 6
     check restored.readExecutions().len == 6
     check restored.orphanReport().orphans == 0
+    closePooledConnections(backupPath)
 
   test "a plain file copy of a live store loses rows the backup keeps":
     # THE CONTROL THAT DECIDES THE TEST ABOVE. Without a reader holding a
@@ -337,3 +353,7 @@ suite "observation_store_backup_standalone":
     check backupStore.status == ssOpen
     check backupStore.readExecutions().len == 25
     check backupStore.orphanReport().orphans == 0
+    # `store`/`path`, `baseline`, `plain` and `backup` above each opened a
+    # pooled connection under `dir`, which `removeScratchRoot(dir)` cannot
+    # see settle (none of them is writing); close every one of them.
+    closePooledConnections()

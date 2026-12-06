@@ -23,7 +23,8 @@ nim-cfg:
 
 # The content-graph suite first -- it needs no framework and no build, so a
 # dangling link is reported in seconds rather than after an SSG run -- then the
-# framework-dependent one.
+# framework-dependent ones. The retired-async-API gate goes before the build for
+# the same reason: it reads source files and needs no SSG run.
 #
 # `t_docs_book_content` lives in the REPOSITORY's test tree, not here, because
 # it is `std`-only and therefore runs in every RunQuota workspace, including the
@@ -32,6 +33,7 @@ nim-cfg:
 # directories.
 test:
     nim c -r --hints:off -o:build/t_docs_book_content ../../tests/unit/t_docs_book_content.nim
+    nim c -r --hints:off -o:build/test_no_legacy_apis tests/test_no_legacy_apis.nim
     just build
     nim c -r --hints:off -o:build/test_dev tests/test_dev.nim
 
@@ -39,9 +41,9 @@ build:
     nim c -r --hints:off -o:build/build src/build.nim
 
 # Live-reloading docs server: serves content/ + themed assets and hot-reloads
-# every open tab on any content edit. (`dev` is reserved for an app dev server;
-# docs commands are namespaced `-docs` -- see metacraft-dev-guidelines
-# repo-requirements.) Run this, then `just open-docs` in another shell.
+# every open tab on any content edit. (`dev` is reserved for an app dev server,
+# so docs commands are namespaced `-docs`.) Run this, then `just open-docs` in
+# another shell.
 dev-docs port='8000' host='127.0.0.1':
     nim c -r --hints:off src/dev.nim {{port}} {{host}}
 

@@ -26,6 +26,10 @@
 ## before the requests were issued, and it had not finished when they were
 ## answered. Both endpoints are MEASURED, not sampled, which is the defect
 ## class M15's own crash test had to repair.
+##
+## THE CPU PRESSURE INPUT IS PINNED, the one input held fixed: a
+## zero-pressure file through the daemon's supported `--cpu-pressure-file`
+## override, so the result does not depend on the shared host's load.
 
 import private_broker_owner
 import std/[algorithm, json, options, os, osproc, streams, strutils,
@@ -37,6 +41,7 @@ import runquota_core
 import runquota_observation_store
 import runquota_protocol
 import daemon_binary
+import pinned_cpu_pressure
 import scratch_root
 import daemon_endpoint
 
@@ -85,9 +90,15 @@ type DaemonHandle = object
   process: Process
   startupLines: seq[string]
 
-proc startDaemon(socketPath: string; extraArgs: openArray[string]):
-    DaemonHandle =
-  var args = @["--socket", socketPath]
+proc startDaemon(socketPath: string; extraArgs: openArray[string];
+                 capture = true): DaemonHandle =
+  var args = @["--socket", socketPath] & pinnedCpuPressureArgs()
+  # CAPTURE IS TURNED ON unless the case says otherwise: it is off by
+  # default (it costs more than the measurement budget allows), and these
+  # cases read what the daemon records. A case that passes
+  # `--no-write-stats` gets no `capture=on` beside it, which is refused.
+  if capture and "--no-write-stats" notin extraArgs:
+    args.add(["--measurement", "capture=on"])
   for arg in extraArgs:
     args.add(arg)
   let process = startProcess(daemonPath(), args = args,
@@ -235,6 +246,77 @@ proc seedStore(path, hostId: string; executions: int; firstStartedAt: int64;
   sql.add("commit;\n")
   doAssert store.runStatement(sql), store.lastError
 
+when defined(windows):
+  import std/winlean
+  const
+    LockfileFailImmediately = 0x00000001'i32
+    LockfileExclusiveLock = 0x00000002'i32
+  proc shmLockFileEx(file: Handle; flags, reserved, lengthLow, lengthHigh: int32;
+                     overlapped: ptr OVERLAPPED): WINBOOL
+    {.stdcall, dynlib: "kernel32.dll", importc: "LockFileEx".}
+  proc shmUnlockFileEx(file: Handle; reserved, lengthLow, lengthHigh: int32;
+                       overlapped: ptr OVERLAPPED): WINBOOL
+    {.stdcall, dynlib: "kernel32.dll", importc: "UnlockFileEx".}
+else:
+  import std/posix
+
+const walWriteLockByte = 120
+  ## The WAL-index byte SQLite holds exclusively for the whole of a write
+  ## transaction; see `t_observation_store_retention_crash.nim`, whose
+  ## `writeLocked` this mirrors.
+
+proc writeLocked(path: string): bool =
+  ## Whether somebody holds a write transaction on ``path`` right now, read
+  ## in process from the WAL index's write-lock byte. The sweeper's pass
+  ## COUNTS in a read transaction before it deletes, and only the delete
+  ## holds the write lock, so "a pass is in flight" is not the same as "a
+  ## drain landing now must wait"; this is.
+  let shm = path & "-shm"
+  when defined(windows):
+    let file = createFileW(newWideCString(shm),
+      GENERIC_READ or GENERIC_WRITE,
+      FILE_SHARE_READ or FILE_SHARE_WRITE or FILE_SHARE_DELETE,
+      nil, OPEN_EXISTING, 0, 0)
+    if file == INVALID_HANDLE_VALUE:
+      return false
+    defer: discard closeHandle(file)
+    var at: OVERLAPPED
+    at.offset = int32(walWriteLockByte)
+    if shmLockFileEx(file, LockfileFailImmediately or LockfileExclusiveLock,
+        0, 1, 0, addr at) == 0:
+      return true
+    discard shmUnlockFileEx(file, 0, 1, 0, addr at)
+    false
+  else:
+    let fd = posix.open(shm.cstring, O_RDWR)
+    if fd < 0:
+      return false
+    defer: discard posix.close(fd)
+    var lock: Tflock
+    lock.l_type = cshort(F_WRLCK)
+    lock.l_whence = cshort(SEEK_SET)
+    lock.l_start = Off(walWriteLockByte)
+    lock.l_len = Off(1)
+    fcntl(fd, F_GETLK, addr lock) == 0 and lock.l_type != cshort(F_UNLCK)
+
+var
+  statsIssuedAtMillis = 0'i64
+  statsAnsweredAtMillis = 0'i64
+  statsError = ""
+
+proc askStatsOnItsOwnClient() {.thread.} =
+  ## Client A's `stats` question, on a thread and a connection of its own so
+  ## the test's main thread can act as client B while A waits. The globals
+  ## are read only after `joinThread`, which orders them.
+  {.cast(gcsafe).}:
+    try:
+      var client = connectDefault()
+      discard client.queryStats(statsSubjectExecutions)
+      statsAnsweredAtMillis = unixMillisNow()
+      client.close()
+    except CatchableError as error:
+      statsError = error.msg
+
 suite "observation_retention_scheduled":
 
   # -------------------------------------------------------------------------
@@ -299,6 +381,7 @@ suite "observation_retention_scheduled":
       client.close()
     finally:
       daemon.stop()
+      closePooledConnections()
 
     check removed == 4
     check reported != nil
@@ -320,6 +403,7 @@ suite "observation_retention_scheduled":
     let orphanage = after.orphanReport()
     check orphanage.checked
     check orphanage.orphans == 0
+    closePooledConnections(expectedDb)
 
   # -------------------------------------------------------------------------
   # THE CLAUSE M15 COULD NOT STATE: retention must not hold the write path
@@ -455,6 +539,7 @@ suite "observation_retention_scheduled":
       client.close()
     finally:
       daemon.stop()
+      closePooledConnections()
 
     echo "  prune window: " & $(passFinishedAt - passStartedAt) &
       " ms; admission " & $(admissionIssuedAt - passStartedAt) & ".." &
@@ -492,6 +577,177 @@ suite "observation_retention_scheduled":
     check kept.len <= 101
     check not kept[^1].executionId.startsWith("seed-")
     check after.orphanReport().orphans == 0
+    closePooledConnections(dbPath)
+
+  # -------------------------------------------------------------------------
+  # A QUERY THAT WAITS ON THE PRUNE WAITS ALONE
+  # -------------------------------------------------------------------------
+
+  test "a stats query waiting on a prune does not hold up another client's lease":
+    ## REGRESSION TEST: a stats query mid-prune used to hold the daemon lock.
+    ##
+    ## THE PROPERTY. A prune MUST NOT hold the write path,
+    ## and the arm above shows the sweeper itself does not. This arm closes
+    ## the INDIRECT route: a `stats` (or sizing) query drains the
+    ## observation writer before it answers, and a drain that lands in a
+    ## pass waits for the pass to commit. When that drain ran inside the
+    ## connection worker's `acquire(sharedDaemon.lock)`, its wait on the
+    ## prune became every other client's wait: no lease was granted,
+    ## released or recorded until the pass ended. The drain now runs before
+    ## the lock is taken, so the reader that asked is the only party waiting.
+    ##
+    ## HOW THE ORDER IS PINNED, WITH NO SLEEP. Client A records one execution
+    ## inside the pass (its row cannot commit until the pass does), then asks
+    ## `stats` on its own thread. Client B waits until the daemon's
+    ## `synchronous_drains` counter moves -- A's drain has STARTED -- and only
+    ## then asks for a lease. With the drain under the daemon-wide lock, the
+    ## counter read itself stalls behind A and the lease is answered after
+    ## A's `stats` reply and after the pass; with the drain outside it, the
+    ## lease is answered while A is still waiting.
+    ##
+    ## NOT VACUOUS, AND SAID SO BY ASSERTIONS: A's row is queued while the
+    ## delete is observed holding the write lock, the daemon's committed-row
+    ## count has NOT moved when B's lease is answered (so A's drain is still
+    ## waiting), and it HAS moved by the end (so A's rows were written). The drain finishes when the DELETE commits, not when the pass
+    ## does (the pass goes on to ambient samples and counts), so the pass's
+    ## finish instant is not what A is compared against.
+    let privateOwner = bindPrivateBrokerOwnerToCaller()
+    defer: restorePrivateBrokerOwner(privateOwner)
+    let root = scratchRoot("statslk")
+    defer: removeScratchRoot(root)
+    var endpointPolicy: PrivateBrokerCallerPolicyBinding
+    defer: restorePrivateBrokerPolicy(endpointPolicy)
+    let socketPath = rendezvousDir(root, endpointPolicy) / "d.sock"
+    let state = hostStateDir(root)
+    let identityFile = state / "host-id"
+    let dbPath = state / "observations.sqlite3"
+    let hostId = mintIdentity(identityFile)
+    seedStore(dbPath, hostId, seededExecutions, unixMillisNow() - 400_000)
+    check executionCount(dbPath) == seededExecutions
+
+    putEnv("RUNQUOTA_SOCKET", socketPath)
+    var daemon = startDaemon(socketPath,
+      ["--host-identity-file", identityFile,
+       "--retention-max-executions", "100",
+       "--retention-max-execution-age-millis", "-1",
+       "--retention-sweep-interval-millis", "1000"])
+    var sawPassInFlight = false
+    var statsThread: Thread[void]
+    var statsStarted = false
+    var drainSeenAt = 0'i64
+    var leaseAnsweredAt = 0'i64
+    var writtenBeforeA = -1
+    var writtenWhenLeaseAnswered = -1
+    var writtenAfter = -1
+    var passStartedAt = 0'i64
+    var passFinishedAt = 0'i64
+    try:
+      var clientA = connectDefault()
+      var clientB = connectDefault()
+      # FIRST THE PASS: the daemon writes at start-up too, and a write lock
+      # seen then is not the prune's.
+      var passBegan = false
+      for _ in 0 ..< 4_000:
+        let snapshot = clientB.retention()
+        if snapshot["sweeps_started"].getInt() >= 1:
+          passBegan = snapshot["sweeps_finished"].getInt() == 0
+          break
+        sleep(5)
+      check passBegan
+      # THEN A WRITE LOCK DURING THE PASS -- in practice its delete, the
+      # longest writer by far; the check after A's execution re-asserts it. Polled in process, with
+      # no request to the daemon, so the poll cannot itself be what is slow.
+      for _ in 0 ..< 400_000:
+        if writeLocked(dbPath):
+          sawPassInFlight = true
+          break
+        sleep(0)
+      check sawPassInFlight
+
+      let before = clientB.observations()
+      let drainsBefore = before["aggregate_publication"][
+        "synchronous_drains"].getInt()
+      # ROWS COMMITTED SO FAR (the JSON names `observationsWritten` "queued").
+      writtenBeforeA = before["queued"].getInt()
+      # A ROW THAT CANNOT COMMIT UNTIL THE PASS DOES. No stats key, so the
+      # aggregate publisher has nothing to drain for and the counter below
+      # moves only for A's query.
+      clientA.completeOneExecution("stats-during-prune")
+      clientA.close()
+      # STILL INSIDE THE DELETE when A's row is queued; otherwise the drain
+      # below has nothing to wait for and the arm would assert nothing.
+      check writeLocked(dbPath)
+
+      statsIssuedAtMillis = unixMillisNow()
+      createThread(statsThread, askStatsOnItsOwnClient)
+      statsStarted = true
+
+      var drains = drainsBefore
+      for _ in 0 ..< 4_000:
+        drains = clientB.observations()["aggregate_publication"][
+          "synchronous_drains"].getInt()
+        if drains > drainsBefore: break
+        sleep(1)
+      drainSeenAt = unixMillisNow()
+      check drains > drainsBefore
+
+      var session = clientB.registerSession("m15r-beside-stats", "0.2.0")
+      var lease = session.requestLease(resourceRequest(
+        "beside-stats", milliCpu(1000),
+        bytes(256'u64 * 1024'u64 * 1024'u64)))
+      leaseAnsweredAt = unixMillisNow()
+      # THE DISCRIMINATOR, READ FROM THE DAEMON AND NOT FROM A CLOCK. A's
+      # rows are queued behind the prune's delete, so while they are still
+      # uncommitted A's drain has not returned. With the drain under the
+      # daemon-wide lock this read is answered only after A's `stats`, by
+      # which time A's rows are committed; with it outside, B is answered
+      # while they are still waiting.
+      writtenWhenLeaseAnswered = clientB.observations()["queued"].getInt()
+      check lease.active
+      lease.release()
+      session.closeSession()
+
+      joinThread(statsThread)
+      statsStarted = false
+
+      var settled: JsonNode = nil
+      for _ in 0 ..< 1_200:
+        settled = clientB.retention()
+        if settled["sweeps_finished"].getInt() >= 1: break
+        sleep(50)
+      check settled["sweeps_finished"].getInt() >= 1
+      passStartedAt = settled["last_pass_started_at_unix_millis"].getBiggestInt()
+      passFinishedAt =
+        settled["last_pass_finished_at_unix_millis"].getBiggestInt()
+      writtenAfter = clientB.observations()["queued"].getInt()
+      clientB.close()
+    finally:
+      if statsStarted:
+        joinThread(statsThread)
+      daemon.stop()
+      closePooledConnections()
+
+    echo "  prune window: " & $(passFinishedAt - passStartedAt) &
+      " ms; stats issued at " & $(statsIssuedAtMillis - passStartedAt) &
+      " ms, its drain seen at " & $(drainSeenAt - passStartedAt) &
+      " ms, B's lease answered at " & $(leaseAnsweredAt - passStartedAt) &
+      " ms, stats answered at " & $(statsAnsweredAtMillis - passStartedAt) &
+      " ms"
+
+    check statsError.len == 0
+    check passStartedAt > 0
+    check passStartedAt <= statsIssuedAtMillis
+    # THE PROPERTY: B was served while the prune's delete still held the
+    # store, and before A -- whose drain was waiting on that delete -- was
+    # answered. With the drain under the daemon-wide lock, B is answered
+    # only after A, once the delete has committed, and both checks fail.
+    check writtenBeforeA >= 0
+    check writtenWhenLeaseAnswered == writtenBeforeA
+    check leaseAnsweredAt <= passFinishedAt
+    check leaseAnsweredAt <= statsAnsweredAtMillis
+    # NOT VACUOUS: A's rows were committed in the end, and nothing dropped.
+    check writtenAfter > writtenBeforeA
+    check passFinishedAt - passStartedAt >= 300
 
   # -------------------------------------------------------------------------
   # REFUSAL: the operator turned retention off
@@ -534,6 +790,7 @@ suite "observation_retention_scheduled":
       client.close()
     finally:
       daemon.stop()
+      closePooledConnections()
 
     check reported != nil
     check reported["active"].getBool() == false
@@ -603,6 +860,7 @@ suite "observation_retention_scheduled":
       client.close()
     finally:
       daemon.stop()
+      closePooledConnections()
 
     check removed >= 41
     # KEEPS NOTHING, and the store is still a store: an emptied spine must
@@ -618,6 +876,7 @@ suite "observation_retention_scheduled":
     check orphanage.orphans == 0
     check status.totalGranted >= 1'u64
     check status.totalFinished >= 1'u64
+    closePooledConnections(dbPath)
 
   test "--no-write-stats leaves no store to sweep and no sweeper to do it":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
@@ -642,6 +901,7 @@ suite "observation_retention_scheduled":
       client.close()
     finally:
       daemon.stop()
+      closePooledConnections()
 
     check reported != nil
     check reported["active"].getBool() == false
@@ -693,6 +953,7 @@ suite "observation_retention_scheduled":
       client.close()
     finally:
       daemon.stop()
+      closePooledConnections()
 
     check reported != nil
     # NO SWEEPER AT ALL — not one that runs and fails. Six cadences have
@@ -813,6 +1074,7 @@ suite "observation_retention_scheduled":
         if fileExists(dbPath & suffix):
           setFilePermissions(dbPath & suffix, {fpUserRead, fpUserWrite})
       daemon.stop()
+      closePooledConnections()
 
     check daemonStillUp
     check status.totalGranted >= 2'u64
@@ -823,3 +1085,4 @@ suite "observation_retention_scheduled":
     check after.captureEnabled
     check after.readExecutions().len >= 50
     check after.orphanReport().orphans == 0
+    closePooledConnections(dbPath)

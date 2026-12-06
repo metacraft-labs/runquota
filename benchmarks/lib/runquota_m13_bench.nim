@@ -10,7 +10,9 @@
 ## THE CONTROL IS ONE FLAG. Both arms run the same daemon binary, the same
 ## client library, the same lease lifecycle and the same message sequence,
 ## including the in-flight `LeaseObservation` report. The only difference
-## is `--no-write-stats` on the control daemon, which turns off the store,
+## is the capture switch: `--measurement capture=on` on the capture daemon
+## (capture is off by default) and `--no-write-stats` on the control
+## daemon, which turns off the store,
 ## the writer thread, the ambient sampler and the self-report intake. What
 ## is measured is therefore the daemon-side cost of capture and nothing
 ## else — not the cost of a different client, and not the cost of a
@@ -52,14 +54,20 @@
 ## window. The session is registered once per arm and outside the window,
 ## because a `runs` row is per session and per-execution cost is what the
 ## gate asks for.
+##
+## THE CPU PRESSURE INPUT IS PINNED. Each arm's daemon reads a zero-pressure
+## file through its supported `--cpu-pressure-file` override
+## (`tests/support/pinned_cpu_pressure`), so no figure depends on the shared
+## host's own CPU pressure deciding what the daemon's gate admits.
 
-import std/[algorithm, math, os, osproc, strutils, times]
+import std/[algorithm, math, monotimes, os, osproc, strutils, times]
 
 from runquota_ipc import endpointDirectoryPermissions
 import runquota_client
 import runquota_core
 import runquota_observation_store
 import runquota_protocol
+import pinned_cpu_pressure
 
 const
   DefaultRounds = 400
@@ -152,10 +160,14 @@ proc prepareStateDir(path: string) =
   setFilePermissions(path, {fpUserRead, fpUserWrite, fpUserExec,
     fpGroupRead, fpGroupExec, fpOthersRead, fpOthersExec})
 
-proc waitForDaemon(socketPath: string) =
+const DaemonReadyMillis* = 5_000
+  ## How long `startArmDaemon` waits for its daemon to accept a client.
+
+proc waitForDaemon(socketPath: string; budgetMillis: int) =
   putEnv("RUNQUOTA_SOCKET", socketPath)
-  var lastError = ""
-  for _ in 0 ..< 200:
+  var lastError = "no attempt within the budget"
+  let deadline = getMonoTime() + initDuration(milliseconds = budgetMillis)
+  while getMonoTime() < deadline:
     try:
       var probe = connectDefault()
       probe.close()
@@ -165,8 +177,34 @@ proc waitForDaemon(socketPath: string) =
       sleep(25)
   raise newException(OSError, "runquotad did not become ready: " & lastError)
 
-proc startArmDaemon(socketPath, identityFile: string;
-                    captureOn: bool): Process =
+proc stopDaemon*(daemon: var Process) =
+  ## Ends a daemon this benchmark started: SIGTERM, then SIGKILL if it has
+  ## not exited within 5 s, and reaps and closes it. Raises nothing, so it
+  ## is safe in a `finally` that must not mask the exception propagating.
+  try:
+    if daemon.running:
+      daemon.terminate()
+      discard daemon.waitForExit(5000)
+    if daemon.running:
+      daemon.kill()
+      discard daemon.waitForExit(5000)
+    daemon.close()
+  except CatchableError:
+    discard
+
+proc startArmDaemon*(socketPath, identityFile: string; captureOn: bool;
+                     readyBudgetMillis = DaemonReadyMillis): Process =
+  ## Starts one arm's `runquotad` and returns it once a client can connect,
+  ## waiting at most `readyBudgetMillis` (a parameter so a test can drive the
+  ## real daemon past its deadline).
+  ##
+  ## THE HELPER OWNS THE DAEMON UNTIL IT RETURNS: a daemon this proc has
+  ## started and then leaves by an exception -- the wait running out while
+  ## it is still starting, or a Defect -- is stopped here, because the caller
+  ## has not received the `Process` yet: a harness stops every process it
+  ## starts, on every exit path. The socket and state directories are the
+  ## caller's. A `finally` guarded by a flag rather than `except
+  ## CatchableError`, so a Defect is covered too.
   if not fileExists(daemonPath()):
     raise newException(OSError,
       "missing " & daemonPath() & "; run `just build` first")
@@ -175,21 +213,23 @@ proc startArmDaemon(socketPath, identityFile: string;
     "--host-identity-file", identityFile,
     "--cpu-milli", "64000",
     "--memory-bytes", $(64'u64 * 1024'u64 * 1024'u64 * 1024'u64)
-  ]
-  if not captureOn:
+  ] & pinnedCpuPressureArgs(identityFile.parentDir)
+  # Capture is off by default (it costs more than the measurement budget
+  # allows), so the capture arm turns it on; the control still says off
+  # explicitly, so neither arm depends on the default.
+  if captureOn:
+    args.add(["--measurement", "capture=on"])
+  else:
     args.add("--no-write-stats")
-  result = startProcess(daemonPath(), args = args,
-    options = {poStdErrToStdOut})
-  waitForDaemon(socketPath)
-
-proc stopDaemon(daemon: var Process) =
-  if daemon.running:
-    daemon.terminate()
-    discard daemon.waitForExit(5000)
-  if daemon.running:
-    daemon.kill()
-    discard daemon.waitForExit(5000)
-  daemon.close()
+  var handedBack = false
+  try:
+    result = startProcess(daemonPath(), args = args,
+      options = {poStdErrToStdOut})
+    waitForDaemon(socketPath, readyBudgetMillis)
+    handedBack = true
+  finally:
+    if not handedBack and result != nil:
+      stopDaemon(result)
 
 proc timeOneExecution(session: var RunQuotaSession; label: string;
                       statsKey: string): float =
@@ -222,17 +262,15 @@ proc runOverheadSuite(quick: bool): seq[BenchMetric] =
   let controlSocketDir = root / "off"
   let captureState = root / "on-state"
   let controlState = root / "off-state"
-  prepareDir(root)
-  setFilePermissions(root, {fpUserRead, fpUserWrite, fpUserExec})
-  prepareDir(captureSocketDir)
-  prepareDir(controlSocketDir)
-  prepareStateDir(captureState)
-  prepareStateDir(controlState)
   let captureSocket = captureSocketDir / "d.sock"
   let controlSocket = controlSocketDir / "d.sock"
+  prepareDir(root)
 
-  var captureDaemon = startArmDaemon(captureSocket,
-    captureState / "host-id", captureOn = true)
+  # The try opens as soon as `root` exists, so a failure in the rest of the
+  # set-up -- the arm directories, either daemon's start-up -- still stops the
+  # daemon already started and removes `root`. `startArmDaemon` stops its own
+  # daemon when it raises, so a nil handle below means there is none.
+  var captureDaemon: Process = nil
   var controlDaemon: Process = nil
   var keyedCapture: seq[float] = @[]
   var keyedControl: seq[float] = @[]
@@ -242,6 +280,13 @@ proc runOverheadSuite(quick: bool): seq[BenchMetric] =
   var keylessPaired: seq[float] = @[]
   var storeRows = 0
   try:
+    setFilePermissions(root, {fpUserRead, fpUserWrite, fpUserExec})
+    prepareDir(captureSocketDir)
+    prepareDir(controlSocketDir)
+    prepareStateDir(captureState)
+    prepareStateDir(controlState)
+    captureDaemon = startArmDaemon(captureSocket,
+      captureState / "host-id", captureOn = true)
     controlDaemon = startArmDaemon(controlSocket,
       controlState / "host-id", captureOn = false)
 
@@ -321,7 +366,8 @@ proc runOverheadSuite(quick: bool): seq[BenchMetric] =
       raise newException(ValueError,
         "the control arm wrote a store; it is not a control")
   finally:
-    stopDaemon(captureDaemon)
+    if captureDaemon != nil:
+      stopDaemon(captureDaemon)
     if controlDaemon != nil:
       stopDaemon(controlDaemon)
     if dirExists(root):
@@ -396,4 +442,5 @@ proc main() =
       raise newException(ValueError, "unknown argument: " & arg)
   emitJson(runOverheadSuite(quick))
 
-main()
+when isMainModule:
+  main()

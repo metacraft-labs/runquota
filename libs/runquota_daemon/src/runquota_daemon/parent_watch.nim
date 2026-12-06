@@ -10,9 +10,7 @@
 ## when the top-level build ends\" means however it ends", was withdrawn
 ## then). `repro` now starts ONE daemon per user that outlives every
 ## invocation and ends itself with `--idle-exit-after`, and it removes this
-## variable from that daemon's environment (reprobuild-pm
-## `spec/RunQuota-Host-Configuration.md`, "The shared per-user daemon
-## (POSIX)"). The feature stays for other callers; no handler in a client can
+## variable from that daemon's environment. The feature stays for other callers; no handler in a client can
 ## see SIGKILL or the OOM killer, so watching the parent from this side is the
 ## only half that covers those.
 ##
@@ -46,9 +44,8 @@
 ## negative sentinel, keeping those two meanings of PID 1 distinct.
 ##
 ## THE VARIABLE IS REMOVED FROM THE DAEMON'S OWN ENVIRONMENT as soon as it is
-## read, so nothing this process starts -- the `sqlite3` children of the
-## observation store, for one -- inherits a request that was addressed to this
-## process alone.
+## read, so nothing this process starts inherits a request that was
+## addressed to this process alone.
 ##
 ## WINDOWS IGNORES THE VARIABLE. Its daemon serves the shared per-user pipe and
 ## is deliberately left running for invocations that adopted it, and it has no

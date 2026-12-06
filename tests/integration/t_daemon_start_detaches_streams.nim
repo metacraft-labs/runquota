@@ -15,6 +15,11 @@
 ##
 ## Revert `runDaemonStart` to `poParentStreams` and the first case fails: the
 ## verb's output never reaches end of file within the deadline.
+##
+## The verb passes its flags through, so each daemon it starts also gets
+## `--cpu-pressure-file` naming a zero-pressure file: its CPU pressure input
+## is pinned through the daemon's supported override, so the result does not
+## depend on the shared host's load.
 
 import private_broker_owner
 import std/[os, osproc, streams, strutils, tempfiles, times, unittest]
@@ -23,6 +28,7 @@ import runquota_ipc
 
 import ../support/daemon_binary
 import ../support/daemon_endpoint
+import ../support/pinned_cpu_pressure
 
 when defined(windows):
   import std/winlean
@@ -121,7 +127,8 @@ suite "runquota daemon start":
     defer: delEnv("RUNQUOTA_SOCKET")
 
     let verb = startProcess(cliPath(),
-      args = ["daemon", "start", "--no-write-stats", "--log-file", logFile],
+      args = @["daemon", "start", "--no-write-stats", "--log-file", logFile] &
+        pinnedCpuPressureArgs(root),
       options = {poStdErrToStdOut})
     let outputCopy = root / "verb-output.txt"
     var reader: Thread[tuple[handle: FileHandle; outPath: string]]
@@ -177,7 +184,8 @@ suite "runquota daemon start":
     putEnv("RUNQUOTA_SOCKET", socketPath)
     defer: delEnv("RUNQUOTA_SOCKET")
     let first = startProcess(cliPath(),
-      args = ["daemon", "start", "--no-write-stats", "--log-file", logFile],
+      args = @["daemon", "start", "--no-write-stats", "--log-file", logFile] &
+        pinnedCpuPressureArgs(root),
       options = {poStdErrToStdOut})
     discard first.waitForExit(60_000)
     first.close()
@@ -185,7 +193,8 @@ suite "runquota daemon start":
     check pid > 0
 
     let (output, code) = execCmdEx(quoteShell(cliPath()) &
-      " daemon start --no-write-stats --log-file " & quoteShell(logFile))
+      " daemon start --no-write-stats --log-file " & quoteShell(logFile) &
+      " " & quoteShellCommand(pinnedCpuPressureArgs(root)))
     check code == 0
     check "runquotad log:" notin output
     check daemonPid(socketPath) == pid

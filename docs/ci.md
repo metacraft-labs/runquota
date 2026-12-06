@@ -1,0 +1,116 @@
+# What CI Runs
+
+Every `Justfile` recipe is listed below once, with where CI runs it or why CI
+does not. `scripts/check_recipe_schedule.sh` (part of `just lint`) holds this
+table to the `Justfile` and to `.github/workflows/`: a recipe without a row, a
+`ci` row whose workflow does not call the recipe, or a recipe CI does not run
+with no reason given fails the lint. So a new test recipe has to be scheduled,
+or documented here as manual with its reason, in the same change that adds it.
+
+Classes:
+
+- **ci**: a workflow in "Runs in" calls `just <recipe>`, or the command in
+  "Signature" when the workflow calls the recipe's script directly.
+- **within**: the recipe's command is part of the recipe in "Runs in", and CI
+  runs that recipe.
+- **alias**: another name for the recipe in "Runs in".
+- **tool**: a developer command that asserts nothing, such as a build or a
+  formatter.
+- **bench**: a measurement that writes a report and has no pass or fail.
+- **manual**: a gate that CI does not run. A recipe may stay manual only when
+  it needs something CI does not have, and the reason must be recorded here.
+
+<!-- recipe-schedule:begin -->
+| Recipe | Class | Runs in | Signature | Notes |
+|---|---|---|---|---|
+| `default` | alias | `lint` | | |
+| `build` | ci | `ci-reprobuild.yml` | | Cross-check of `repro build`, on every platform of that workflow. |
+| `test` | ci | `ci.yml` | | Linux x64, Linux ARM64 and macOS ARM64; `ci-reprobuild.yml` runs it too. |
+| `t` | alias | `test` | | |
+| `test-release` | ci | `ci.yml` | | The suite compiled with `-d:release`, job `test-release`, on Linux x64 and Linux ARM64. A memory-ordering defect does not show at `-O0`, and ARM64 is the weakly ordered host. Runs in addition to `just test`. |
+| `lint` | ci | `ci.yml` | | |
+| `format` | tool | | | Rewrites sources. `just lint` checks the formatting. |
+| `fmt` | alias | `format` | | |
+| `bump-version` | tool | | | Edits the version for a release. |
+| `build-package` | ci | `ci.yml` | | Job `packages`: `tarball`, `deb`, `rpm`, `arch` and `nix` on Linux x64, with the Reprobuild CLI that `pins/reprobuild.json` in metacraft-github-actions names. The Windows channels, `msi` and `scoop`, are not run by CI yet. Both come from one Windows build of the packaging recipe, and that build fails at the pinned Reprobuild: its Windows monitor cannot start a 32-bit root process, and WiX v3's `candle.exe` is one (`child is a 32-bit (WOW64) process but the 32-bit shim is missing`). A Windows job is to be added here once the pinned Reprobuild runs 32-bit tools. Until then the release workflow builds and checks the MSI and Scoop artifacts that are shipped, with the same `scripts/verify_windows_package.ps1` (`docs/releasing.md`). |
+| `verify-package` | ci | `ci.yml` | | Job `packages`, over each Linux artifact `build-package` produced. |
+| `bench` | bench | | | Writes `bench-results/benchmark_results.json`. |
+| `bench-quick` | bench | | | `just bench --quick`. |
+| `bench-runquota-process-execution` | bench | | | Writes a JSON report. |
+| `bench-overhead-gate` | manual | | | A pass/fail gate (exit 0 pass, 1 fail, 3 inconclusive), but it needs a quiet host: it resolves a ±0.5 % confidence interval on wall and CPU time, and a shared CI runner's noise makes that inconclusive rather than a result. Its default case also needs a Reprobuild engine built against this checkout, which no CI job builds. Its instrument is tested in the suite (`tests/integration/t_overhead_gate_detects_overhead.nim`). Run it by hand before changing what a measurement costs. |
+| `bench-runquota-ipc` | bench | | | Writes a JSON report. |
+| `bench-observation-write-path` | bench | | | Writes a JSON report. |
+| `bench-socket-baseline` | bench | | | Writes a JSON report; needs a built sibling `reprobuild` checkout. |
+| `repomix` | tool | | | Writes a source snapshot. |
+| `check-repo-requirements` | within | `lint` | `bash scripts/check_repo_requirements.sh` | |
+| `check-static-helpers` | within | `test` | `bash scripts/static_helper_gate.sh` | |
+| `test-dev-shell` | ci | `ci.yml` | | Job `test`, on every leg. The test enters `nix develop` itself, from a scratch repository and from a copy of this one. |
+| `dev-docs` | tool | | | Serves the documentation site locally. |
+| `build-docs` | tool | | | Builds the documentation site; `docs-pages.yml` builds and deploys it, after running the book's own `test` recipe (`docs/book-isonim/Justfile`) in the book's flake shell. |
+| `serve-docs` | tool | | | Serves the documentation site locally. |
+| `open-docs` | tool | | | Opens the documentation site. |
+| `test-ci-engine-lock` | ci | `ci-reprobuild.yml` | `python3 tests/test_ci_engine_reads_committed_lock.py` | Linux legs, against the engine the workflow installed. |
+<!-- recipe-schedule:end -->
+
+## What the Linux Runners Must Provide
+
+The Linux legs run on GitHub's hosted `ubuntu-24.04` and `ubuntu-24.04-arm`
+images, which `reusable-choose-runner.yml` selects for this public repository,
+or on the self-hosted fleet when it does not.
+
+**Unprivileged user namespaces.** `t_class_sockets`,
+`t_session_group_admission`, `t_foreign_namespace_client`,
+`t_stats_table_on_a_full_filesystem` and `t_nix_hook_holder_groups` use
+`unshare --user` to get a second
+kernel uid, real accounts or a private mount without root. Ubuntu 23.10 and
+later restrict that through AppArmor
+(`kernel.apparmor_restrict_unprivileged_userns=1`): the namespace is created,
+but the process has no capabilities in it, so the tests cannot map their ids.
+Every job that runs the suite on Linux (`ci.yml` `test` and `test-release`,
+`ci-reprobuild.yml`) therefore runs `scripts/ci_allow_user_namespaces.sh`
+first. It lifts the switch with the hosted image's passwordless `sudo`, does
+nothing on a host without the switch, and fails the step, naming the switch,
+where it is on and cannot be lifted. `tests/unit/t_ci_user_namespaces.nim`
+holds each of those jobs to the step. Lifting the switch in CI is the
+operator's ruling of 2026-12-05: the step stays on the hosted runners rather
+than moving these legs to runners without the restriction. The hosted images
+are discarded after each job, so the change does not outlive the job.
+
+**A delegated cgroup.** The cgroup tests (`t_cgroup_placement`,
+`t_memory_cap_linux`, `t_priority_enforcement`, `t_group_weight_race` and the
+others that take a root from `tests/support/cgroup_test_root.nim`) place
+process trees below the user's own systemd-delegated subtree,
+`user@<uid>.service`, the way RunQuota does. They find it from the cgroup the
+test runs in. A hosted runner starts each step in
+`/system.slice/hosted-compute-agent.service`, outside any user subtree, so
+those tests skipped on every hosted Linux leg. The `ci.yml` `test` and
+`test-release` jobs therefore run the suite through
+`scripts/ci_run_in_user_scope.sh`. On Linux it starts the runner user's
+systemd manager (`loginctl enable-linger`, with the hosted image's
+passwordless `sudo`) and runs the suite in a delegated scope of it
+(`systemd-run --user --scope -p Delegate=yes`). It is a no-op off Linux and
+where the process is already inside its user's subtree. It fails the step,
+naming what is missing, where the manager, its bus or the cpu and memory
+controllers do not appear. This is the promotions manager's decision of
+2026-12-06, consistent with the operator's ruling on the user-namespace step.
+`tests/unit/t_ci_user_namespaces.nim` holds both jobs to it.
+
+**`unshare` and `nsenter` from the dev shell.** The second-uid case of
+`t_session_group_admission` maps two id ranges with two `--map-users` options,
+and util-linux before 2.40 keeps only the last one; the hosted Ubuntu 24.04
+image ships 2.39.3. The Linux dev shell therefore puts util-linux's `unshare`
+and `nsenter` on `PATH` (only those two: `newuidmap` and `newgidmap` stay the
+host's set-user-id ones), and the case fails naming the version where the
+`unshare` it finds maps only one range.
+
+On a host that still refuses, these tests fail and name the prerequisite
+(`tests/support/user_namespaces.nim`, or the test's own probe); they do not
+skip. To run them on such a
+host by hand, run `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`.
+
+**A Nix the tests support.** `t_nix_daemon_builds_within_budget` runs the
+`nix-daemon` and `nix-build` it finds on `PATH`: the host's Nix. The hosted
+images get upstream Nix from the Determinate Systems installer that
+`setup-nix` runs (2.36.0 on 2026-12-04); the self-hosted fleet runs its own.
+The test and the build hook work with both the fork-per-connection daemon
+(Nix 2.34, 2.35) and the re-executing one of Nix 2.36.

@@ -15,15 +15,14 @@ RunQuota is the system of record for program-execution observations: one durable
 immutable row per executed process, with host and versioned hardware identity,
 resource peaks, ambient host load, and product-specific facts in extension tables.
 
-The normative specification — schema, extension mechanism, retention, cross-host
-merge, redaction, and the write path — is
-`reprobuild-specs/RunQuota-Observation-Store.md`. The shared-memory transport that
-carries observations off the hot path is
-`reprobuild-specs/RunQuota-Shared-Memory-Transport.md`.
+This document describes the schema, the extension mechanism, retention,
+cross-host merge, redaction and the write path. Observations reach the
+daemon over its socket today. A shared-memory ring that carries them off the
+client's hot path is planned, with the socket kept as its fallback (the M13
+and M22 measurements below).
 
-Both Reprobuild and the CodeTracer test runner are clients of this store. See
-`codetracer-specs/Planned-Features/Nim-Parallel-Test-Framework.md` §17 for the
-test-side reporter.
+Both Reprobuild and the CodeTracer test runner are clients of this store; the
+test runner reports each test process it runs.
 
 Note the daemon boundary in `AGENTS.md`: `runquotad` is a lease authority and does
 not monitor client process trees. Per-execution resource figures are therefore
@@ -31,10 +30,10 @@ not monitor client process trees. Per-execution resource figures are therefore
 only host-wide totals and derives foreign load by difference.
 
 The implementation lives in `libs/runquota_observation_store`. Capture is off
-unless `runquotad --observation-db PATH` names a store. Turning it on by default
-is M22, whose committed per-execution overhead figure over the ring is what
-justifies it; M13 measures the socket path's overhead as the fallback's cost and
-supplies the client-declared run boundaries the `runs` row is still missing.
+unless `runquotad --measurement capture=on` turns it on (see "Capture is off
+by default" below); M13 measures the socket path's overhead as the fallback's
+cost and supplies the client-declared run boundaries the `runs` row is still
+missing.
 
 ### What exists today
 
@@ -69,7 +68,9 @@ latency, and a build that sends its rows at the end — which is when a build
 system knows its output sizes — showed it only as the next request on that
 connection waiting behind the backlog. A declaration must precede any row
 and reads the registry authoritatively, so that read now furnishes the
-answer for every row that follows it; a row naming an extension this daemon
+answer for every row that follows it (it runs on the declaring connection's
+worker before the request takes the daemon-wide lock, and what it learned is
+merged into the daemon's memory under the lock, the higher version winning); a row naming an extension this daemon
 has not seen declared still falls through to the database and is still
 refused. `extension_registry_reads` in the `observations` inspection
 subject counts the reads that reach the database, which is what makes "one
@@ -96,10 +97,44 @@ threads, and both exist so that nothing on the lease path waits for IO:
   tables are bounded in row count and in age, not only by how much work the
   host does.
 
-Because there are two of them, `sqlite3` is given a busy timeout — through the
-`.timeout` dot-command rather than `pragma busy_timeout`, since the pragma
-returns a row and would prepend its value to the output of every statement
-after it, starting with `pragma user_version`.
+Because there are two of them, every connection has a 5-second busy timeout:
+under WAL a second writer is refused at once rather than queued, and that
+refusal must read as "wait", not as a store that has stopped working.
+
+**SQLite runs in the daemon's process.** The daemon used to run the `sqlite3`
+command-line tool once per batch, per learned-estimate write and per
+aggregate publication — about 170 processes for a 64-action build, and most
+of what recording cost. It now calls the library itself
+(`libs/runquota_core/src/runquota_core/sqlite_inproc.nim`), and no path of
+the daemon starts a `sqlite3` process:
+
+- The library is **loaded at start-up, not linked**: from the path recorded
+  when the binary was built (the Nix package and dev shell record nixpkgs'
+  `libsqlite3`), else the platform's usual name. `RUNQUOTA_SQLITE_LIBRARY`
+  in the daemon's environment overrides both and is then the only candidate;
+  it carries the trust of `LD_PRELOAD` and, like it, is ignored when the
+  process runs set-user-ID, set-group-ID or with file capabilities. A
+  candidate is accepted only if every function RunQuota calls resolves, its
+  version is at least 3.27.0 (`VACUUM INTO`) and it was built thread-safe;
+  otherwise the next one is tried.
+  A library that cannot be loaded turns capture off with the reason on the
+  startup line, and the daemon goes on granting leases — the same
+  degradation a missing `sqlite3` tool used to cause.
+- **Every value a client supplied is bound** to a prepared statement: rows,
+  extension rows, learned estimates, and the stats key, owner and profile
+  of a query. SQL text is only what RunQuota composes itself (schema,
+  migrations, extension declarations, retention, merge, export).
+- Bound statements run on **pooled connections**, each used by one thread
+  at a time, put back only with no transaction open, and reopened when the
+  file was removed, replaced or made unwritable; idle ones are evicted least
+  recently used first. A batch is one `begin immediate`
+  transaction, rolled back whole on any failure. SQL text runs on a
+  connection of its own, closed after it, as the tool's run was.
+- While the daemon runs, committed rows may still be in the `-wal` sidecar,
+  because a pooled connection keeps the store open; the daemon closes its
+  connections when it stops, which checkpoints them into the main file. Read
+  a live store through the daemon, or copy it with `VACUUM INTO` (the backup
+  path does), never by copying the main file alone.
 
 The sampler reads **host-wide totals only**: `runquotad` is a lease authority
 and does not inspect client process trees, so `self_*` is the arithmetic sum of
@@ -149,10 +184,14 @@ it did. Only macOS/arm64 has ever run the detector; the Linux branch is written
 from `/proc` and `/sys` and has never executed, and there is no Windows branch
 beyond what the Nim runtime already knows.
 
-Columns the RQSP protocol does not yet carry — CPU user and system time, IO
-byte counts, and a run's finish status — are stored as SQL `NULL`, which reads
-as "not declared". They are deliberately not stored as zero: a zero is a
-measurement, and nobody made it. M13 supplies the client-reported figures.
+Columns the RQSP protocol does not carry — IO byte counts, and a run's
+finish status — are stored as SQL `NULL`, which reads as "not declared". They
+are deliberately not stored as zero: a zero is a measurement, and nobody made
+it. CPU user and system time come from the launcher's wait for the tree's root
+(the `LeaseFinished` totals block, protocol minor 4) and are `NULL` only for a
+finish without it, such as one from an older client. Schema version 7 adds
+`execution_cpu_profiles`: an optional CPU profile per execution (see the
+book's observation store chapter, "CPU totals and profiles").
 
 `executions.owner_uid` (schema version 4) says whose lease a row records. One
 host-wide daemon means one store holding every user's executions, so a query
@@ -160,7 +199,13 @@ has to be able to say whose rows it is about. The value is taken by the daemon
 from the connection's **peer credentials** and never from anything the client
 declares — a client-declared owner would let any participant write rows
 attributed to another user — and a Hello whose declared uid disagrees with the
-peer credentials is refused rather than corrected. It is `NULL`, not `0`, where
+peer credentials is refused rather than corrected, unless the Hello says the
+client runs in another user namespace (a container's client on the host
+daemon, whose uid is the container's own); its owner is then still the peer
+credential. The daemon checks that claim against what the kernel shows of the
+peer (`/proc/<pid>/status` `NSpid`, `/proc/<pid>/ns/user` where it may follow
+it, and `/proc/<pid>/uid_map`) and refuses a
+client that is itself the peer and claims namespaces it is not in. It is `NULL`, not `0`, where
 the transport cannot report credentials: `0` is root, and a wrong owner is
 worse than an absent one.
 
@@ -209,9 +254,9 @@ Two consequences, stated rather than discovered:
   during verification is judged against the owners seen by this daemon only;
   an owner-id collision with an owner recorded by an EARLIER daemon is refused
   from the moment the store is installed, not before.
-- **A shutdown during verification waits for the check.** The `sqlite3` child
-  running it is not interrupted; the daemon joins the thread before it stops
-  the writer threads that thread starts.
+- **A shutdown during verification waits for the check.** The check running
+  on its thread is not interrupted; the daemon joins the thread before it
+  stops the writer threads that thread starts.
 
 `tests/integration/t_endpoint_serves_before_store_verification.nim` pins all of
 this against a store whose check is held up by a real exclusive lock.
@@ -468,14 +513,19 @@ The flake ships the install step:
   `/etc/runquota` (`root`, `0755`); `services.runquotad.hostConfig` renders
   the host budget file into it as a store link, and a changed budget reloads
   the unit (`ExecReload`, `runquota config reload`) instead of restarting it.
-- `darwinModules.runquotad` — a launchd daemon plus an activation script that
-  `install -d`s `/var/db/runquota`, `/var/run/runquota` and `/etc/runquota`,
-  renders `hostConfig` the same way, and asks a running daemon to reload.
+- `darwinModules.runquotad` — a `runquota` user and group (uid
+  `services.runquotad.uid`, default `390`; gid `services.runquotad.gid`,
+  default `502`; members from `services.runquotad.members`), and a launchd
+  job that runs as root, `install -d`s `/var/db/runquota` and
+  `/var/run/runquota` for that account at every start, then runs the daemon
+  as the account through coreutils `chroot --userspec`. nix-darwin's
+  `postActivation` step creates `/etc/runquota`, and asks a running daemon to
+  reload when `hostConfig` (rendered the same way) changes.
 
 Both modules are **evaluated** by `checks.module-eval` in `flake.nix`, which
 puts each through its real module system — nix-darwin is reached transitively
 via `inputs.nixos-modules.inputs.nix-darwin` — and asserts on the resulting
-activation script, launchd `serviceConfig`, tmpfiles rules and unit
+assembled activation script, launchd job and `serviceConfig`, accounts, tmpfiles rules and unit
 `serviceConfig`. Run it with `nix build .#checks.<system>.module-eval`. Neither
 module has been *activated* on a real host by this repository's tests;
 evaluation is what is claimed, and it is claimed equally for both.
@@ -555,7 +605,8 @@ of any `host-id` or `observations.sqlite3` it holds before trusting them.
 
 `/run` (and `/var/run` on macOS) is cleared on boot, so the rendezvous
 directory has to be re-created at every boot — which is what
-`RuntimeDirectory=` and the activation script do on a Nix-managed host, and
+`RuntimeDirectory=` does on NixOS and the launchd job's start step does on
+nix-darwin, and
 what an init script or a `tmpfiles.d` drop-in has to do elsewhere.
 
 The daemon's own refusal message prints this command with the uid already
@@ -567,8 +618,7 @@ before the daemon starts.
 
 ### The host budget file
 
-The daemon's budget is read from `runquotad.toml`
-(`reprobuild-specs/RunQuota-Host-Configuration.md`). On Windows it lives in the
+The daemon's budget is read from `runquotad.toml`. On Windows it lives in the
 state directory above; on POSIX it is configuration, not state, and lives in
 `/etc`:
 
@@ -586,30 +636,35 @@ creating the directory -- and needs the rights its directory grants: an
 elevated prompt on Windows, root elsewhere. The daemon's account only reads it,
 and a budget is not a secret, so the file is world-readable.
 
-## Capture is on without any flag
+## Capture is off by default
 
-The observation store is **enabled by default**. Its primary readers need the
-history to already exist at the moment a question is asked, and nobody can
-retroactively enable capture for the week that would have answered "did this
-test ever pass on this host" — an opt-in store is empty exactly when it is
-first needed. The reasoning is normative in
-`reprobuild-specs/RunQuota-Observation-Store.md` §"Capture Is Enabled By
-Default".
+Capture is the `capture` measurement. Every measurement is held to a budget
+(with all of them on, a build may take at most 1% more wall and CPU time than
+with all of them off), and the overhead gate (`just bench-overhead-gate`)
+measured capture above it, so it is **off by default** until a gate run passes
+with it on. `runquotad --measurement capture=on` turns it on. Its readers need
+the history to already exist at the moment a question is asked, and nobody
+can retroactively capture the week that would have answered "did this test
+ever pass on this host", so turn it on on any host whose history matters.
 
-So `runquotad` with no store flag at all records into
+With capture on, `runquotad` with no store flag records into
 `<host state directory>/observations.sqlite3` — beside the host identity
 file, in the same directory the install step above provisions. The two are
 derived from one another rather than being two constants, so an operator who
 relocates the host state with `--host-identity-file` relocates the store with
 it and the two can never disagree.
 
-Three ways to say where, in precedence order:
+Where, in precedence order:
 
 | Setting | Effect |
 |---|---|
-| `--no-write-stats` | Capture off. Nothing is opened, no store file and no host identity file is created, and admission carries on untouched. Wins over `--observation-db`. |
-| `--observation-db PATH` | Capture into `PATH`. |
+| `--no-write-stats` | Capture off; `--measurement capture=on` beside it is refused (exit 2) rather than settled by argument order. Nothing is opened, no store file and no host identity file is created, and admission carries on untouched. Wins over `--observation-db`. |
+| capture not turned on | Capture off (the default); the startup report says so and names the switch. |
+| `--observation-db PATH` | Capture into `PATH`. Naming a file does not turn capture on by itself. |
 | neither | Capture into the host default beside the host identity file. |
+
+The ambient sampler writes into the store, so with capture off no ambient
+samples are taken either.
 
 On a host where the state directory has not been provisioned, capture
 degrades to off with a report naming the directory and the command that
@@ -814,7 +869,25 @@ aggregate on the completion path, which flushed the writer synchronously, so
 a lease that finished mid-prune waited for the prune. Publication is now
 deferred to a background thread, and the only threads that can wait on a
 pass are that one, the writer's own drain thread, and a client that has asked
-a `stats` question and is waiting for the answer anyway. The idle preference
+a `stats` or sizing question and is waiting for the answer anyway. **That
+client waits alone**: its drain runs on its connection worker *before* the
+request takes the daemon-wide lock, so other clients' leases are granted,
+released and recorded while it waits. Until 2026-11-18 the drain ran inside
+the locked request handler, which turned one reader's wait on a prune into a
+stall of the whole lease authority; `t_observation_retention_scheduled` now pins that a
+second client's lease is answered while a `stats` drain is still waiting on a
+real pass's delete. A client declaring
+an extension that needs its table created or migrated also waits on a pass,
+and **no lease waits with it**: the declaration's `begin immediate` script runs
+on its connection worker *before* the request takes the daemon-wide lock. The
+declarations themselves are serialized by a lock of their own, so other
+clients' declarations (even read-only ones) can queue behind it; under the
+daemon-wide lock the handler only publishes the outcome and what the
+declaration learned about the registry. Until 2026-11-19 it ran inside the locked handler, so one first
+declaration during a pass stalled every lease grant, release and record on the
+host; `tests/integration/t_extension_declaration_beside_a_prune.nim` pins that a
+second client's lease is answered while such a declaration is still waiting on
+a real pass's delete. The idle preference
 is what keeps the overlap rare, and the busy timeout is what keeps it from
 becoming a dropped observation.
 
@@ -1006,9 +1079,7 @@ the built store row for row.
 
 Any persistent RunQuota state must document schema ownership, migrations, backup,
 restore, corruption handling, and benchmarks before it becomes a stable boundary.
-For the observation store these are specified in
-`reprobuild-specs/RunQuota-Observation-Store.md` §"State-Boundary Requirements".
-As implemented:
+For the observation store, as implemented:
 
 - **Schema ownership.** RunQuota owns every spine table. Extension tables are
   owned by the declaring product, must be named `ext_<extension_id>` (the

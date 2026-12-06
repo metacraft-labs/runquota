@@ -4,6 +4,7 @@ import std/[options, sets, strutils, tables]
 import runquota_core
 import runquota_daemon
 import runquota_daemon/host_config
+import runquota_daemon/host_link
 import runquota_ipc
 
 proc optionalRetentionBound(text: string): Option[int64] =
@@ -153,7 +154,8 @@ when isMainModule:
   var config = defaultDaemonConfig(defaultEndpoint())
   config.exitWithParentPid = exitWithParentPid
   config.socketActivation = socketActivation
-  let usage = "usage: runquotad [--socket PATH] [--host-config PATH] [--cpu-milli N] [--memory-bytes N] [--io-slots N] [--machine ID=CPU_MILLI,MEMORY_BYTES[,IO_SLOTS[,CPU_SHARE_GROUP]]] [--cpu-share-group ID=CPU_MILLI] [--pool NAME=UNITS] [--memory-pressure-source host|deterministic-file|unavailable] [--memory-pressure-file PATH] [--memory-pressure-required] [--memory-pressure-heavy-bytes N] [--estimate-db PATH] [--observation-db PATH] [--no-write-stats] [--ambient-sample-interval-millis N] [--host-identity-file PATH] [--retention-sweep-interval-millis N] [--retention-max-deferred-sweeps N] [--retention-max-execution-age-millis N] [--retention-max-executions N] [--retention-max-ambient-sample-age-millis N] [--retention-max-ambient-samples N] [--idle-exit-after SECONDS] [--log-file PATH]"
+  let usage = "usage: runquotad [--socket PATH] [--host-config PATH] [--cpu-milli N] [--memory-bytes N] [--io-slots N] [--machine ID=CPU_MILLI,MEMORY_BYTES[,IO_SLOTS[,CPU_SHARE_GROUP]]] [--cpu-share-group ID=CPU_MILLI] [--pool NAME=UNITS] [--memory-pressure-source host|deterministic-file|unavailable] [--memory-pressure-file PATH] [--memory-pressure-required] [--memory-pressure-heavy-bytes N] [--cpu-pressure-file PATH] [--io-pressure-file PATH] [--host-cpu-busy-file PATH] [--estimate-db PATH] [--observation-db PATH] [--no-write-stats] [--measurement NAME=on|off[,...]] [--ambient-sample-interval-millis N] [--profile-uncontended-pct N] [--metrics-textfile PATH] [--metrics-interval-millis N] [--pressure-long-wait-millis N] [--host-identity-file PATH] [--retention-sweep-interval-millis N] [--retention-max-deferred-sweeps N] [--retention-max-execution-age-millis N] [--retention-max-executions N] [--retention-max-ambient-sample-age-millis N] [--retention-max-ambient-samples N] [--idle-exit-after SECONDS] [--admission-max-wait-millis N] [--vm-link-vsock-port PORT] [--link-host vsock[:CID]:PORT] [--link-sample-millis N] [--link-name NAME] [--log-file PATH]"
+  var measurementSwitches: seq[string]
   var i = 0
   while i < args.len:
     case args[i]
@@ -231,6 +233,36 @@ when isMainModule:
         quit 2
       config.pressureFile = args[i + 1]
       i += 2
+    of "--cpu-pressure-file":
+      # The CPU pressure signal predictive admission and widening are
+      # corrected by: a file in `/proc/pressure/cpu`'s format (the default
+      # path). Another path is for tests, which hold the signal where they
+      # need it.
+      if i + 1 >= args.len or args[i + 1].len == 0:
+        echo "runquotad: --cpu-pressure-file needs a path\n" & usage
+        quit 2
+      config.cpuPressureFile = args[i + 1]
+      i += 2
+    of "--io-pressure-file":
+      # The I/O pressure signal behind the I/O admission gate, read as a
+      # file in `/proc/pressure/io`'s format (its `full` line). The default
+      # path means the platform's own signal (Linux PSI, the macOS IOKit
+      # busy share, Windows `% Idle Time`); another path is for tests.
+      if i + 1 >= args.len or args[i + 1].len == 0:
+        echo "runquotad: --io-pressure-file needs a path\n" & usage
+        quit 2
+      config.ioPressureFile = args[i + 1]
+      i += 2
+    of "--host-cpu-busy-file":
+      # The host's busy CPU share predictive admission takes background
+      # demand from, as a percentage in a file, instead of the ambient
+      # sampler: for tests, which cannot control what other tenants of a
+      # shared host keep busy.
+      if i + 1 >= args.len or args[i + 1].len == 0:
+        echo "runquotad: --host-cpu-busy-file needs a path\n" & usage
+        quit 2
+      config.hostBusyFile = args[i + 1]
+      i += 2
     of "--memory-pressure-required":
       config.pressureRequired = true
       i += 1
@@ -256,13 +288,25 @@ when isMainModule:
         quit 2
       i += 2
     of "--no-write-stats":
-      # THE OFF SWITCH, and the only one. Capture is on without any flag
-      # because the store's readers need history to already exist when a
-      # question is asked; this is how an operator who does not want that
-      # says so. It takes no argument and it wins over `--observation-db`,
-      # so "disabled" is never a matter of argument order.
+      # THE OLDER SPELLING OF `--measurement capture=off`. Capture is off
+      # by default (it costs more than the measurement budget allows), so
+      # this matters where something else turns it on; it takes no
+      # argument and it wins over `--observation-db`, and an explicit
+      # `capture=on` beside it is refused, so "disabled" is never a matter
+      # of argument order.
       config.writeStatsDisabled = true
       i += 1
+    of "--measurement":
+      # A MEASUREMENT SWITCH, `NAME=on|off[,NAME=on|off...]`, repeatable and
+      # applied in order after every other flag (see
+      # `applyDaemonMeasurementSwitches`). The names are
+      # `runquota_core/measurement`'s, shared with the client-side
+      # `RUNQUOTA_MEASUREMENT`, so one value can be handed to both.
+      if i + 1 >= args.len:
+        echo "runquotad: --measurement needs NAME=on|off\n" & usage
+        quit 2
+      measurementSwitches.add(args[i + 1])
+      i += 2
     of "--ambient-sample-interval-millis":
       # The FIXED cadence of ambient load sampling, independent of
       # execution boundaries. Overridable so a test can watch a load it
@@ -271,6 +315,65 @@ when isMainModule:
       if i + 1 >= args.len:
         quit 2
       config.ambientSampleIntervalMillis = parseInt(args[i + 1])
+      i += 2
+    of "--metrics-textfile":
+      # THE CAPACITY FIGURES IN PROMETHEUS TEXT FORMAT, for node-exporter's
+      # textfile collector: rewritten every `--metrics-interval-millis`
+      # (15 s) through a temporary file and a rename. Naming a file is what
+      # turns the `metrics-export` measurement on; `metrics-export=off`
+      # turns it off again.
+      if i + 1 >= args.len or args[i + 1].len == 0:
+        echo "runquotad: --metrics-textfile needs a path\n" & usage
+        quit 2
+      config.metricsTextfilePath = absolutePath(args[i + 1])
+      i += 2
+    of "--metrics-interval-millis":
+      # How often that file is rewritten. Positive; a test shortens it.
+      var millis = 0
+      if i + 1 < args.len:
+        try:
+          millis = parseInt(args[i + 1])
+        except ValueError:
+          discard
+      if millis <= 0:
+        echo "runquotad: --metrics-interval-millis needs a positive " &
+          "number of milliseconds\n" & usage
+        quit 2
+      config.metricsIntervalMillis = millis
+      i += 2
+    of "--pressure-long-wait-millis":
+      # `pressure.long-wait`: a reported wait at least this long is counted
+      # as long (default five minutes). Positive.
+      var millis = 0'i64
+      if i + 1 < args.len:
+        try:
+          millis = parseBiggestInt(args[i + 1])
+        except ValueError:
+          discard
+      if millis <= 0:
+        echo "runquotad: --pressure-long-wait-millis needs a positive " &
+          "number of milliseconds\n" & usage
+        quit 2
+      config.pressureLongWaitMillis = uint64(millis)
+      i += 2
+    of "--profile-uncontended-pct":
+      # The most of the host's CPU that everything other than a finished
+      # execution may have used for its run to be folded into its command's
+      # learned duration and CPU shape. 0..100; refused otherwise, because a
+      # silently clamped value would change what the estimate learns from.
+      if i + 1 >= args.len:
+        echo "runquotad: --profile-uncontended-pct needs a percentage\n" & usage
+        quit 2
+      var pct = -1.0
+      try:
+        pct = parseFloat(args[i + 1])
+      except ValueError:
+        discard
+      if pct < 0.0 or pct > 100.0:
+        echo "runquotad: --profile-uncontended-pct " & args[i + 1] &
+          " is not a percentage between 0 and 100"
+        quit 2
+      config.profileUncontendedPct = pct
       i += 2
     of "--retention-sweep-interval-millis":
       # THE CADENCE OF THE SCHEDULED PRUNE, and the off switch with it.
@@ -335,6 +438,78 @@ when isMainModule:
         quit 2
       config.idleExitAfterSeconds = seconds
       i += 2
+    of "--admission-max-wait-millis":
+      # THE STARVATION BOUND: a queued request that has waited this long goes
+      # before its owner's other requests, and capacity is held for it. A
+      # whole number of milliseconds, so a test can bound a wait in seconds
+      # rather than minutes; zero turns the bound off, which an operator says
+      # on purpose and a typo cannot (a value that does not parse is
+      # refused).
+      if i + 1 >= args.len:
+        echo "runquotad: --admission-max-wait-millis needs a value\n" & usage
+        quit 2
+      var millis = -1'i64
+      try:
+        millis = parseBiggestInt(args[i + 1])
+      except ValueError:
+        millis = -1'i64
+      if millis < 0:
+        echo "runquotad: --admission-max-wait-millis needs a non-negative " &
+          "whole number of milliseconds, got: " & args[i + 1] & "\n" & usage
+        quit 2
+      # A FLAG, over the host file's `admission.max-wait`, for this launch and
+      # across reloads (`BudgetFlags`).
+      config.budgetFlags.admissionMaxWaitMillis = some(millis)
+      i += 2
+    of "--vm-link-vsock-port":
+      # HOST side of the VM link: accept guest daemons' links on this vsock
+      # port. Off (0) by default, and then every registered VM is charged
+      # its full shape.
+      if i + 1 >= args.len:
+        echo "runquotad: --vm-link-vsock-port needs a value\n" & usage
+        quit 2
+      try:
+        config.vmLinkVsockPort = uint32(parseUInt(args[i + 1]))
+      except ValueError, RangeDefect:
+        echo "runquotad: --vm-link-vsock-port needs a port number, got: " &
+          args[i + 1] & "\n" & usage
+        quit 2
+      i += 2
+    of "--link-host":
+      # GUEST side: report this daemon's grants to the host daemon's link.
+      if i + 1 >= args.len:
+        echo "runquotad: --link-host needs a value\n" & usage
+        quit 2
+      let problem = parseLinkHost(args[i + 1], config.linkHostCid,
+        config.linkHostPort)
+      if problem.len > 0:
+        echo "runquotad: " & problem & "\n" & usage
+        quit 2
+      i += 2
+    of "--link-sample-millis":
+      # Also send the guest's busy CPU and pressure every N ms. Off by
+      # default: a periodic measurement stays off until it is shown to cost
+      # less than the measurement budget.
+      if i + 1 >= args.len:
+        echo "runquotad: --link-sample-millis needs a value\n" & usage
+        quit 2
+      var millis = -1
+      try:
+        millis = parseInt(args[i + 1])
+      except ValueError:
+        millis = -1
+      if millis < 0:
+        echo "runquotad: --link-sample-millis needs a non-negative whole " &
+          "number of milliseconds, got: " & args[i + 1] & "\n" & usage
+        quit 2
+      config.linkSampleMillis = millis
+      i += 2
+    of "--link-name":
+      if i + 1 >= args.len:
+        echo "runquotad: --link-name needs a value\n" & usage
+        quit 2
+      config.linkName = args[i + 1]
+      i += 2
     of "--host-identity-file":
       # Where this machine's opaque `host_id` is kept. Overridable so a
       # test can run against a scratch identity instead of reading, or
@@ -352,7 +527,19 @@ when isMainModule:
         "  --idle-exit-after SECONDS  begin the orderly shutdown (exit 0) once " &
         "no client connection has been open for SECONDS, counted from start-up " &
         "or from the moment the last connection closed; without it the daemon " &
-        "never idles out\n\n" &
+        "never idles out\n" &
+        "  --admission-max-wait-millis N  the starvation bound: a request " &
+        "queued this long is served before its user's others (default " &
+        "120000; 0 turns the bound off); overrides the host file's " &
+        "admission.max-wait\n" &
+        "  --vm-link-vsock-port PORT  accept links from the RunQuota daemons " &
+        "of registered virtual machines on this vsock port (default: none; " &
+        "an unlinked VM is charged its full shape)\n" &
+        "  --link-host vsock[:CID]:PORT  in a virtual machine: report this " &
+        "daemon's grants to the host daemon at that vsock address (CID " &
+        "default 2, the host)\n" &
+        "  --link-sample-millis N  with --link-host, also report busy CPU and " &
+        "CPU pressure every N ms (default 0: only when grants change)\n\n" &
         "environment:\n" &
         "  " & exitWithParentEnvVar & "=1  stop (as on SIGTERM) when the " &
         "process that started runquotad exits; POSIX only, ignored on Windows\n" &
@@ -367,9 +554,14 @@ when isMainModule:
       echo "unknown runquotad argument: " & args[i]
       quit 2
 
+  let measurementProblem =
+    config.applyDaemonMeasurementSwitches(measurementSwitches)
+  if measurementProblem.len > 0:
+    echo "runquotad: " & measurementProblem & "\n" & usage
+    quit 2
+
   # The host's budget, between the built-in defaults and the flags, so that
-  # a flag still overrides it for one launch
-  # (reprobuild-specs/RunQuota-Host-Configuration.md). Read after the flags
+  # a flag still overrides it for one launch. Read after the flags
   # because one of them (`--host-config`) says where it is. A malformed file
   # stops the daemon: a budget that is silently half-read looks configured and
   # is not. A missing file is the ordinary case and changes nothing.

@@ -5,7 +5,6 @@ The durable record of program executions: the execution spine (`runs`,
 `host_profiles`), ambient host load (`ambient_samples`), and the registry
 for product-owned extension tables (`extension_registry`).
 
-Normative schema: `reprobuild-specs/RunQuota-Observation-Store.md`.
 Repository posture and state-boundary requirements: `../../docs/database.md`.
 
 ## Shape of the API

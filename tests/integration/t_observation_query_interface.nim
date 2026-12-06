@@ -4,7 +4,10 @@
 ## NO MOCKS, AND NOTHING SUBSTITUTED. Every arm runs the real ``runquotad``
 ## binary from ``build/bin``, a real Unix-domain socket, the real RQSP
 ## client library, and the real SQLite store the daemon wrote. The answers
-## asserted on came back over the wire.
+## asserted on came back over the wire. The one input held fixed is the CPU
+## pressure signal, pinned to a zero-pressure file through the daemon's
+## supported `--cpu-pressure-file` override so the result does not depend on
+## the shared host's load.
 ##
 ## THE CONSUMER IS SYNTHETIC, AND SAYS SO. The two consumers the
 ## specification names — ``repro stats`` (M18) and ``ct test stats`` (M21)
@@ -35,6 +38,7 @@ import runquota_observation_store
 from runquota_observation_store/extensions as extensions import nil
 import runquota_protocol
 import daemon_binary
+import pinned_cpu_pressure
 import daemon_endpoint
 import owner_uid
 import scratch_root
@@ -102,9 +106,21 @@ proc hostStateDir(root: string): string =
 type DaemonHandle = object
   process: Process
 
-proc startDaemon(socketPath: string; extraArgs: openArray[string]):
-    DaemonHandle =
-  var args = @["--socket", socketPath]
+proc startDaemon(socketPath: string; extraArgs: openArray[string];
+                 capture = true): DaemonHandle =
+  var args = @["--socket", socketPath,
+    "--memory-pressure-source", "unavailable"]
+  args.add(pinnedCpuPressureArgs())
+  # Admission here must depend on the ledger alone, not on how much
+  # memory this machine happens to have free: on Linux and macOS the host
+  # source holds a memory-heavy request the host's free memory does not fit
+  # (the memory-heavy grant rule, tests/integration/t_host_memory_fit_admission).
+  # CAPTURE IS TURNED ON unless the case says otherwise: it is off by
+  # default (it costs more than the measurement budget allows), and these
+  # cases read what the daemon records. A case that passes
+  # `--no-write-stats` gets no `capture=on` beside it, which is refused.
+  if capture and "--no-write-stats" notin extraArgs:
+    args.add(["--measurement", "capture=on"])
   for arg in extraArgs:
     args.add(arg)
   let process = startProcess(daemonPath(), args = args,
@@ -500,6 +516,7 @@ suite "observation_query_interface":
       client.close()
     finally:
       daemon.stop()
+      closePooledConnections()
 
   # -------------------------------------------------------------------------
   # THE ESTIMATE RULE: a supplied estimate is used unmodified; the daemon's
@@ -645,6 +662,7 @@ suite "observation_query_interface":
       client.close()
     finally:
       daemon.stop()
+      closePooledConnections()
 
   # -------------------------------------------------------------------------
   # THE READ PATH SEES WHAT THE DAEMON HAS ALREADY RECORDED. Not a
@@ -720,3 +738,4 @@ suite "observation_query_interface":
       client.close()
     finally:
       daemon.stop()
+      closePooledConnections()

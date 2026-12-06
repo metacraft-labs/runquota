@@ -23,8 +23,7 @@ SQLite or changing the daemon.
 
 ## Expected
 
-[RunQuota Protocol and Client Libraries, Learned Estimate Store](../../reprobuild-specs/RunQuota-Protocol-And-Client-Libraries.md)
-requires asynchronous persistence while keeping admission independent of durable
+RunQuota's learned estimate store requires asynchronous persistence while keeping admission independent of durable
 storage. Retain the real daemon, memory-pressure checks and the persisted value
 assertion. Establish whether a write is dropped, delayed or merely not observed
 before changing a timeout or the writer.

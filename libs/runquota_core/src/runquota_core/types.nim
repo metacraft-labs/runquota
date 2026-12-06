@@ -9,9 +9,15 @@ type
   MonotonicMillis* = distinct uint64
 
   IoClass* = enum
-    ioNormal
-    ioHeavy
-    ioExclusive
+    ## A request's I/O weight, one dimension of its resource vector. The
+    ## string is the one spelling of the CLI's
+    ## `--io-class` and of inspection output. The wire carries the ordinal.
+    ioNormal = "normal"
+    ioHeavy = "io-heavy"
+      ## Charged one IO slot when declared; held by a closed I/O pressure
+      ## gate whether declared or learned.
+    ioExclusive = "exclusive-io"
+      ## Charged every IO slot when declared; held like io-heavy.
 
   CaptureCompleteness* = enum
     ## Per-run and per-row honesty about whether the observation window is
@@ -43,6 +49,24 @@ type
     leasePurposeWork
     leasePurposeBenchmark
 
+  SessionPriority* = enum
+    ## The priority of a SESSION GROUP: every RunQuota session started under
+    ## one agent session (or one user's terminal) belongs to one group, and
+    ## the group's launcher sets this level while it runs.
+    ##
+    ## NOT ``PriorityClass``. That one ranks the requests of ONE invocation
+    ## against each other (a build's critical-path link before its tests);
+    ## this one ranks whole groups against each other on a shared host. The
+    ## two never compare: admission orders groups by this level first, and
+    ## only within a group does a request's own class matter.
+    ##
+    ## THE ORDINALS ARE THE WIRE VALUES AND THE ORDER, lowest first, so
+    ## ``a > b`` reads "a goes first". Never reorder or renumber them.
+    sessionPriorityLow = 0
+    sessionPriorityNormal = 1
+    sessionPriorityHigh = 2
+    sessionPriorityUrgent = 3
+
   DeadlineKind* = enum
     deadlineNone
     deadlineTimeout
@@ -61,6 +85,14 @@ type
     diagProtocol
     diagInvalidArgument
     diagInternal
+    diagUnsupportedMessage
+      ## RQSP's `UnsupportedMessage`: the daemon read a whole frame whose
+      ## `msg_type` it does not know, answered that one request with this
+      ## code, and kept the connection. APPENDED, NOT INSERTED: the code
+      ## travels as its ordinal, so every earlier code keeps its number. A
+      ## peer built before it cannot decode it, and never needs to -- only a
+      ## client that sent a kind the daemon does not know is sent it, and a
+      ## client gates every newer kind on `protocolMinor`.
 
   MemoryLimitMode* = enum
     memoryLimitAdvisory
@@ -79,12 +111,71 @@ type
     source*: string
     diagnostic*: Diagnostic
 
+  HostAvailableMemorySample* = object
+    ## ONE READING OF HOW MUCH MEMORY THIS HOST HAS FREE, taken for a
+    ## memory-heavy grant decision. Filled by the platform backends
+    ## (`sampleLinuxAvailableMemory`, `sampleMacosAvailableMemory`) and
+    ## judged by the daemon; a backend never decides anything itself.
+    ok*: bool
+      ## False when the figures could not be read; `detail` says why and
+      ## every figure is 0.
+    source*: string
+      ## `linux-proc-meminfo` or `macos-host-statistics`.
+    totalBytes*: uint64
+      ## Physical memory (`MemTotal`; `hw.memsize`).
+    availableBytes*: uint64
+      ## What the fit rule calls available: `baseAvailableBytes` plus
+      ## `reclaimableCacheBytes`.
+    baseAvailableBytes*: uint64
+      ## The kernel's own figure: `MemAvailable` on Linux; free, inactive
+      ## and purgeable pages times the page size on macOS.
+    reclaimableCacheBytes*: uint64
+      ## Linux with ZFS: the ARC's shrinkable part, `size` minus `c_min`
+      ## of `/proc/spl/kstat/zfs/arcstats`, which `MemAvailable` does not
+      ## count although the ARC gives it back under pressure. 0 elsewhere.
+    detail*: string
+
   HostProcessTreeTelemetrySample* = object
     rootProcessId*: uint64
     rootAlive*: bool
     processCount*: uint32
     residentMemoryBytes*: uint64
     cpuTimeMicros*: uint64
+      ## CPU time of the processes alive in the tree now, each counting
+      ## only itself.
+    cumulativeCpuTimeMicros*: uint64
+      ## CPU time the tree has used so far: every live process's own time
+      ## PLUS what it has collected from the descendants it reaped. Unlike
+      ## ``cpuTimeMicros`` this does not fall when a process exits and is
+      ## reaped inside the tree, so differences of it are the tree's CPU
+      ## use between two readings. Meaningful only when
+      ## ``cumulativeCpuKnown``.
+    cumulativeCpuKnown*: bool
+    ioBytes*: uint64
+      ## Storage bytes the tree has read and written so far, summed over the
+      ## live members, each counting itself and (Linux) the descendants it
+      ## reaped. Read only when the launcher takes the I/O series
+      ## (`io-series`); meaningful only when ``ioKnown``.
+    ioKnown*: bool
+    ioWaitMicros*: uint64
+      ## Time the tree's live members have waited on block I/O (Linux
+      ## `delayacct_blkio_ticks`); meaningful only when ``ioWaitKnown``,
+      ## which needs the kernel's task delay accounting on.
+    ioWaitKnown*: bool
+    footprintBytes*: uint64
+      ## The physical footprint of the processes alive in the tree now,
+      ## summed: what the operating system charges each process for its
+      ## memory, compressed pages included (macOS `ri_phys_footprint`). It is
+      ## the figure a memory cap compares. Meaningful only when
+      ## ``footprintKnown``.
+    maxProcessFootprintBytes*: uint64
+      ## The largest lifetime high-water mark of any ONE process alive in the
+      ## tree now (macOS `ri_lifetime_max_phys_footprint`), kept by the
+      ## kernel, so a peak of a single process between two readings is not
+      ## missed. It is not a peak of the tree: two processes' marks may come
+      ## from different moments, so they are never summed. Meaningful only
+      ## when ``footprintKnown``.
+    footprintKnown*: bool
     source*: string
     diagnostic*: Diagnostic
 
@@ -120,6 +211,15 @@ type
     ioClass*: IoClass
     processCount*: uint32
     namedPools*: seq[NamedPoolDemand]
+
+proc parseIoClassName*(text: string; io: var IoClass): bool =
+  ## `normal`, `io-heavy` or `exclusive-io`, exactly (the one spelling of
+  ## `--io-class` and of inspection output). False for anything else.
+  for candidate in IoClass:
+    if text == $candidate:
+      io = candidate
+      return true
+  false
 
 proc resourceVector*(cpu: MilliCpu; memory: Bytes): ResourceVector =
   ResourceVector(

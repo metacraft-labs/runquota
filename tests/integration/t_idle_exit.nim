@@ -5,9 +5,7 @@
 ## used to start a PRIVATE daemon per invocation, so two concurrent builds each
 ## admitted against the whole budget. It now starts ONE daemon per user, on a
 ## well-known endpoint, which every later invocation adopts -- and which must
-## therefore end by itself when nobody uses it (reprobuild-pm
-## `spec/RunQuota-Host-Configuration.md`, "The shared per-user daemon (POSIX)",
-## "The idle period"). The clauses, each observed from outside:
+## therefore end by itself when nobody uses it for an idle period. The clauses, each observed from outside:
 ##
 ## * a daemon with the flag and no client exits 0 once the period has passed,
 ##   not before it; its socket is gone afterwards (the orderly shutdown freed
@@ -131,4 +129,7 @@ when defined(posix):
         check "--idle-exit-after" in log
         check not pathExists(socket)
 else:
-  echo "t_idle_exit: POSIX only (the per-user daemon is the POSIX row)"
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_idle_exit", "POSIX",
+    "the per-user daemon is the POSIX row")

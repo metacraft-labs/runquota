@@ -73,7 +73,7 @@ just dev-docs-lan             # same, reachable on your private LAN
 just open-docs                # open the running server in a browser
 just build                    # static build into public/
 just serve-docs               # one-shot SSR preview (no live reload)
-just test                     # content graph, then build, then the dev-server suite
+just test                     # content graph, retired-API gate, build, dev-server suite
 ```
 
 The **first launch compiles** the dev server and pre-compiles the client JS
@@ -82,17 +82,25 @@ it serves; after that, edits are instant. Default host is loopback; pass
 `0.0.0.0` (or set `AH_DEV_HOST`) only on a trusted network, because it exposes
 the unauthenticated docs to the LAN.
 
-### The two test suites, and which one you can actually run
+### The test suites, and which ones you can actually run
 
 | Suite | Needs the siblings? | Where |
 |---|---|---|
 | Content graph — front matter, section registration, dangling links and anchors | **No.** `std` only. | `../../tests/unit/t_docs_book_content.nim` — runs on every `just test` in the repository root |
+| Retired async API — no source or test uses IsoNim's old resource, suspense or transition API, and `src/` keeps no hand-written async wiring (generation counters, loading flags, loading phase enums) | **Yes** (`isonim`, for its shared scanner). | `tests/test_no_legacy_apis.nim` |
 | Dev-server wiring — themed stylesheet, reload-injected pages, watch-fires-reload | **Yes.** | `tests/test_dev.nim` |
 
 The content suite lives in the repository's own test tree deliberately: the
 checks that catch a writer's mistakes must not be the ones that only run in a
-workspace nobody has. `just test` here runs both, so a writer working in this
+workspace nobody has. `just test` here runs all of them, so a writer working in this
 directory gets the same answer without changing directories.
+
+CI runs the same `just test`: the docs workflow
+(`.github/workflows/docs-pages.yml`) runs it in this book's flake shell, from
+the committed `flake.lock`, before it builds the site, on pushes to `dev` and
+`stable` and on pull requests into them. The retired-API gate imports its
+scanner from the `isonim` input that lock pins, so the lock must name an
+`isonim` revision that has `isonim/testing/legacy_api_gate`.
 
 ## Adding a page
 

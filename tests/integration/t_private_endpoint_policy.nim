@@ -2,6 +2,9 @@
 ## objects. No mocks or NSS edits: documented host owner/group overrides model
 ## an installed account independently of the uid running the test. Expected
 ## modes are literals, never calculated through the policy under test.
+## The CPU pressure input is pinned to a zero-pressure file through the
+## daemon's supported `--cpu-pressure-file` override, so the result does not
+## depend on the shared host's load.
 ## POSIX-only contract; Windows has no Unix rendezvous directory to verify.
 
 when defined(posix):
@@ -13,6 +16,8 @@ when defined(posix):
   import runquota_protocol
   import runquota_stats_table
   import daemon_binary
+  import daemon_endpoint
+  import pinned_cpu_pressure
   from runquota_core/child_process import runCapturedProcess
 
   const PolicyKeys = ["RUNQUOTA_ENDPOINT_SCOPE", "RUNQUOTA_ENDPOINT_OWNER_UID",
@@ -64,17 +69,21 @@ when defined(posix):
       daemon.close()
 
   proc launch(root, socket: string; env: StringTableRef): Process =
-    # Capture is enabled normally, with all mutable files inside this fixture.
-    startProcess(daemonPath(), env = env, args = ["--socket", socket,
+    # Capture is turned on (it is off by default: it costs more than the
+    # measurement budget allows), with all mutable files inside this fixture.
+    startProcess(daemonPath(), env = env, args = @["--socket", socket,
       "--host-config", root / "host.toml", "--estimate-db", root / "est.sqlite",
-      "--observation-db", root / "obs.sqlite",
+      "--observation-db", root / "obs.sqlite", "--measurement", "capture=on",
       "--host-identity-file", root / "host-id",
-      "--ambient-sample-interval-millis", "0"],
+      "--ambient-sample-interval-millis", "0"] & pinnedCpuPressureArgs(root),
       options = {poStdErrToStdOut})
 
   proc awaitSocket(daemon: Process; socket: string): bool =
+    ## Until the socket ACCEPTS a connection, not merely exists: the daemon
+    ## binds before it listens, and every caller here connects next. See
+    ## `daemon_endpoint.endpointAcceptsConnections`.
     for _ in 0 ..< 400:
-      if isSocket(socket): return true
+      if endpointAcceptsConnections(socket): return true
       if not daemon.running: return false
       sleep(25)
 
@@ -306,6 +315,28 @@ when defined(posix):
         check endpointDirectoryTrust(unixEndpoint(alternate & "/" & hostName &
           "/" & absent & "/child/d.sock"), policy).reason == trustWrongType
       check not dirExists(hostWideEndpointDir & "/" & absent)
+
+    test "containment inside an unreadable boundary is decided without inspecting below it":
+      # Models a host whose rendezvous directory is provisioned for a group
+      # the caller is not in (e.g. /run/runquota 0750 runquota:runquota),
+      # using a real directory whose mode removes the caller's search right.
+      let root = scratchDir("rqu")
+      defer:
+        setFilePermissions(root / "boundary", {fpUserRead, fpUserWrite, fpUserExec})
+        removeDir(root)
+      createDir(root / "boundary")
+      createDir(root / "elsewhere")
+      createSymlink(root / "boundary", root / "alias")
+      setFilePermissions(root / "boundary", {})
+      prerequisite modeOf(root / "boundary") == 0, "boundary was not made unreadable"
+      for spelling in [root / "boundary" / "absent" / "child",
+                       root / "alias" / "absent" / "child" / ".." / ".."]:
+        check directoryResolvesWithin(spelling, root / "boundary")
+      # An unreadable ancestor that is NOT inside the boundary stays unknown.
+      expect OSError:
+        discard directoryResolvesWithin(root / "boundary" / "absent",
+                                        root / "elsewhere")
+      check not directoryResolvesWithin(root / "elsewhere" / "x", root / "boundary")
 
     test "an ordinary ancestor alias and symlink dotdot serve a real private client":
       let root = scratchDir("rqo")
@@ -579,3 +610,9 @@ when defined(posix):
       check isSocket(endpoint.path)
       replacement.close()
       check not isSocket(endpoint.path)
+
+when not defined(posix):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_private_endpoint_policy", "POSIX",
+    "private endpoints are Unix-domain sockets with POSIX owners and modes")

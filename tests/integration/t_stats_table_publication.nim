@@ -7,7 +7,9 @@
 ## socket, a real lease taken and finished through the shipped client
 ## library, the segment the daemon really wrote, and — for the syscall
 ## clause — the KERNEL's own counter rather than a number this code
-## maintains.
+## maintains. The daemon's CPU pressure input is pinned to a zero-pressure
+## file through its supported ``--cpu-pressure-file`` override, so the result
+## does not depend on the shared host's load.
 ##
 ## THREE OF THE FOUR CLAUSES HERE ARE REFUSAL- OR DEGRADATION-SHAPED, and
 ## each is asserted where the code does the dangerous thing rather than
@@ -34,6 +36,7 @@
 
 import private_broker_owner
 import std/[options, os, osproc, streams, strutils, times, unittest]
+import ../support/reasoned_skip
 
 when defined(posix):
   import std/posix
@@ -48,6 +51,7 @@ import runquota_stats_table
 
 from shm_lease/syscount import syscallCountAvailable, unixSyscallCount
 import daemon_binary
+import pinned_cpu_pressure
 import scratch_root
 import daemon_endpoint
 
@@ -149,9 +153,18 @@ type DaemonHandle = object
   process: Process
   listeningLine: string
 
-proc startDaemon(socketPath: string; extraArgs: openArray[string]):
-    DaemonHandle =
+proc startDaemon(socketPath: string; extraArgs: openArray[string];
+                 capture = true): DaemonHandle =
   var args = @["--socket", socketPath]
+  # Pinned in a per-process temp directory rather than beside the socket,
+  # whose directory is the endpoint's.
+  args.add(pinnedCpuPressureArgs())
+  # CAPTURE IS TURNED ON unless the case says otherwise: it is off by
+  # default (it costs more than the measurement budget allows), and these
+  # cases read what the daemon records. A case that passes
+  # `--no-write-stats` gets no `capture=on` beside it, which is refused.
+  if capture and "--no-write-stats" notin extraArgs:
+    args.add(["--measurement", "capture=on"])
   for arg in extraArgs: args.add(arg)
   let process = startProcess(daemonPath(), args = args,
     options = {poStdErrToStdOut})
@@ -311,12 +324,14 @@ suite "stats_table_publication":
       check waitForPublished(tablePath, PublishedKey, 10_000, published)
 
       if not syscallCountAvailable():
-        # SKIPPED LOUDLY. Linux exposes no cheap per-task syscall counter,
-        # and a silent skip here would leave the milestone's headline clause
-        # looking asserted when nothing measured it.
-        echo "  SKIPPED: no kernel syscall counter on this platform; " &
-          "the zero-syscall clause was NOT executed"
+        # SKIPPED, NOT PASSED. Linux and Windows expose no cheap per-task
+        # syscall counter (nim-shm-lease `syscount.nim`), so the headline
+        # clause is not measured there, and the case reports `[SKIPPED]` with
+        # that reason rather than `[OK]` for a clause that never ran. macOS
+        # has the counter, so its absence there is a failure, not a skip.
         check defined(linux) or defined(windows)
+        skipBecause("no kernel syscall counter on this platform; " &
+          "the zero-syscall clause was NOT executed")
       else:
         var table = openStatsTable(tablePath)
         check table.available
