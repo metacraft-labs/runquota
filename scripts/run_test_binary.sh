@@ -28,6 +28,9 @@ fi
 binary="$1"
 here="${0%/*}"
 [ "${here}" = "$0" ] && here="."
+# The bash this runs in, for a test that needs one (`scripts/test_bash.sh`).
+# shellcheck source=scripts/test_bash.sh
+. "${here}/test_bash.sh"
 
 log="${TMPDIR:-/tmp}/runquota-test-output.$$.${RANDOM}.log"
 trap 'rm -f -- "${log}"' EXIT

@@ -40,6 +40,7 @@ const
   RepoRoot = currentSourcePath().parentDir.parentDir.parentDir
   VerdictScript = RepoRoot / "scripts" / "test_case_verdict.sh"
   SupportModule = RepoRoot / "tests" / "support" / "reasoned_skip"
+  TestBashEnvVar = "RUNQUOTA_TEST_BASH"
 
   # A platform this binary is NOT built for, so a file guarded by it compiles
   # here to nothing, exactly as a `when defined(linux):` file does on macOS.
@@ -125,21 +126,45 @@ proc compileFixture(dir, name, source: string): string =
     sourcePath]))
   doAssert code == 0, "fixture " & name & " did not compile:\n" & output
 
+proc readToEnd(stream: Stream): string =
+  ## Everything the child writes, until its end of the pipe closes.
+  ##
+  ## NOT `readAll`. `std/streams.readAll` stops at the first read shorter
+  ## than its buffer, which is the end of a file but not of a pipe, and
+  ## `osproc`'s Windows process stream returns each of the child's writes as
+  ## a read of its own (`ReadFile`), reporting the end only by a read of 0
+  ## bytes. On Windows `readAll` therefore returned the fixture's first
+  ## write, its blank line and `[Suite]` header, and lost every case line
+  ## after it. Every verdict then counted no case, on every Windows run.
+  var buffer = newString(4096)
+  while true:
+    let got = stream.readData(addr buffer[0], buffer.len)
+    if got <= 0:
+      break
+    result.add buffer[0 ..< got]
+
 proc run(binary: string; mode = ""): Ran =
   # Run the way the runner does: stdout and stderr into one log, stdin closed.
   putEnv("RQ_VERDICT_FIXTURE_MODE", mode)
   defer: delEnv("RQ_VERDICT_FIXTURE_MODE")
   let process = startProcess(binary, options = {poStdErrToStdOut})
   process.inputStream.close()
-  result.output = process.outputStream.readAll()
+  result.output = readToEnd(process.outputStream)
   result.exitCode = process.waitForExit()
   process.close()
 
 proc verdictOf(dir: string; ran: Ran): Verdict =
   let log = dir / "output.log"
   writeFile(log, ran.output)
-  let bash = findExe("bash")
-  doAssert bash.len > 0, "bash is not on PATH; the runner needs it too"
+  # THE BASH THE RUNNER RUNS IN, never the first `bash` on PATH: on Windows
+  # that can be the WSL launcher (`WindowsApps\bash.exe`), which cannot run
+  # this script, and every verdict would then be empty. `scripts/run_tests.sh`
+  # and `scripts/run_test_binary.sh`, which start every test binary, name
+  # their own -- the declared one -- in `RUNQUOTA_TEST_BASH`.
+  let bash = getEnv(TestBashEnvVar)
+  doAssert bash.len > 0, TestBashEnvVar & " is not set: run this test " &
+    "through scripts/run_tests.sh or scripts/run_test_binary.sh, which name " &
+    "the bash they run in there"
   let (output, code) = execCmdEx(quoteShellCommand([bash, VerdictScript, log]))
   result.exitCode = code
   for line in output.splitLines():

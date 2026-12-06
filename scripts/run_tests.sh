@@ -53,6 +53,10 @@ mkdir -p build/test-bin build/nimcache build/test-logs
 # own (`tests/support/cgroup_test_root.nim`).
 export RUNQUOTA_CGROUP_ROOT="${RUNQUOTA_CGROUP_ROOT:-off}"
 
+# The bash this runs in, for a test that needs one (`scripts/test_bash.sh`).
+# shellcheck source=scripts/test_bash.sh
+. "$(dirname "$0")/test_bash.sh"
+
 # ---------------------------------------------------------------------------
 # Build mode
 # ---------------------------------------------------------------------------
