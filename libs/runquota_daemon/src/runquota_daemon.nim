@@ -1506,14 +1506,29 @@ proc resizeCharge(lease: LeaseRow): uint32 =
 # and uncharges it, so the file and the ledger cannot disagree about which
 # leases hold capacity. The slot is COMMITTED, with the child's identity,
 # before `LeaseRunningAck` (and before a VM's `VirtualMachineStarted` is
-# accepted). A sub-lease takes no slot: it holds nothing of the host ledger,
-# so there is nothing for the next daemon to charge.
+# accepted). A SUB-LEASE TAKES A SLOT TOO, naming its parent: it charges
+# nothing of the host (its parent's record carries the charge), but the next
+# daemon must rebuild the tree, or a client naming the sub-lease would match
+# nothing after a restart and queue behind its own recharged root.
 # ---------------------------------------------------------------------------
 
-proc leaseRecordOf(lease: LeaseRow): LeaseRecord =
-  ## What the next daemon needs to charge `lease`, and to know when its
-  ## child is gone.
+proc originOf(daemon: RunQuotaDaemon; lease: LeaseRow): (uint64, uint64) =
+  ## The run and lease id `lease` was GRANTED under: what a
+  ## `RUNQUOTA_PARENT_LEASE` naming it carries.
+  if lease.recharged and lease.originRunId != 0'u64:
+    (lease.originRunId, lease.originLeaseId)
+  else:
+    (daemon.runId, lease.id.value)
+
+proc leaseRecordOf(daemon: RunQuotaDaemon; lease: LeaseRow): LeaseRecord =
+  ## What the next daemon needs to charge `lease`, to know when its child is
+  ## gone, to find it by the reference its tree carries (its origin), and
+  ## for a sub-lease, to hang it under its parent again.
+  let (originRun, originLease) = daemon.originOf(lease)
   result = LeaseRecord(
+    originRunId: originRun,
+    originLeaseId: originLease,
+    parentLeaseId: lease.parentLeaseId,
     leaseId: lease.id.value,
     sessionId: lease.sessionId.value,
     childPid: lease.childProcessId,
@@ -1534,10 +1549,9 @@ proc leaseRecordOf(lease: LeaseRow): LeaseRecord =
     result.pools.add(PoolCharge(name: demand.name, units: demand.units))
 
 proc takeFileSlot(daemon: var RunQuotaDaemon; lease: var LeaseRow) =
-  if lease.parentLeaseId != 0'u64 or lease.fileSlot != 0 or
-      not daemon.leaseFile.recording:
+  if lease.fileSlot != 0 or not daemon.leaseFile.recording:
     return
-  if not leaseRecordOf(lease).fitsRecord:
+  if not daemon.leaseRecordOf(lease).fitsRecord:
     inc daemon.leaseFileUnrecorded
     return
   let slot = daemon.leaseFile.takeSlot(lease.id.value)
@@ -1569,7 +1583,8 @@ proc commitFileSlot(daemon: var RunQuotaDaemon; lease: var LeaseRow) =
   if lease.fileSlot == 0:
     return
   if not lease.fileSlotCommitted:
-    daemon.leaseFile.commitSlot(lease.fileSlot - 1, leaseRecordOf(lease))
+    daemon.leaseFile.commitSlot(lease.fileSlot - 1,
+      daemon.leaseRecordOf(lease))
     lease.fileSlotCommitted = true
     return
   let fresh = daemon.leaseFile.takeSlot(lease.id.value, spare = true)
@@ -1577,9 +1592,10 @@ proc commitFileSlot(daemon: var RunQuotaDaemon; lease: var LeaseRow) =
     # Unreachable while the file is open (the spare is kept for this); the
     # in-place write is the fallback, and it is counted.
     inc daemon.leaseFileUnrecorded
-    daemon.leaseFile.commitSlot(lease.fileSlot - 1, leaseRecordOf(lease))
+    daemon.leaseFile.commitSlot(lease.fileSlot - 1,
+      daemon.leaseRecordOf(lease))
     return
-  daemon.leaseFile.commitSlot(fresh, leaseRecordOf(lease))
+  daemon.leaseFile.commitSlot(fresh, daemon.leaseRecordOf(lease))
   daemon.leaseFile.freeSlot(lease.fileSlot - 1)
   lease.fileSlot = fresh + 1
 
@@ -1650,8 +1666,15 @@ proc rechargeRecord(daemon: var RunQuotaDaemon; record: LeaseRecord;
     if int(record.ownerKind) <= ord(high(PeerIdentityKind)):
       PeerIdentityKind(record.ownerKind)
     else: peerIdentityUnavailable
-  let origin = "lease " & $record.leaseId & " of run " &
-    runIdText(previousRun)
+  # THE ORIGIN: as recorded (record version 2), or for a version-1 record,
+  # which carries none, the previous run and the record's own id -- what
+  # such a record named before origins were kept.
+  let (originRun, originLease) =
+    if record.originRunId != 0'u64:
+      (record.originRunId, record.originLeaseId)
+    else:
+      (previousRun, record.leaseId)
+  let origin = "lease " & $originLease & " of run " & runIdText(originRun)
   LeaseRow(
     id: leaseId(id),
     sessionId: sessionId(0),
@@ -1679,8 +1702,8 @@ proc rechargeRecord(daemon: var RunQuotaDaemon; record: LeaseRecord;
     cpuCurrentMilli: record.cpuMilli,
     recharged: true,
     rechargedFrom: origin,
-    rechargedFromRunId: previousRun,
-    rechargedFromLeaseId: record.leaseId)
+    originRunId: originRun,
+    originLeaseId: originLease)
 
 proc startLeaseFile*(daemon: var RunQuotaDaemon) =
   ## Read what the previous daemon on this endpoint recorded, charge it, and
@@ -1717,9 +1740,35 @@ proc startLeaseFile*(daemon: var RunQuotaDaemon) =
     daemon.leaseFileDiscarded = "it was recorded on another boot"
   of lfvRead:
     daemon.leaseFileReleasedAtLoad = load.uncommitted
+    # Every record is renumbered into this run first, so a sub-lease's
+    # record can name its parent by the parent's new id.
+    var newIdOf = initTable[uint64, uint64]()
+    var loaded: seq[(LeaseRow, LeaseRecord)] = @[]
     for record in load.records:
-      var row = daemon.rechargeRecord(record, load.previousRunId)
-      var renumbered = leaseRecordOf(row)
+      let row = daemon.rechargeRecord(record, load.previousRunId)
+      newIdOf[record.leaseId] = row.id.value
+      loaded.add((row, record))
+    # A SUB-LEASE WHOSE PARENT IS NOT IN THE FILE held nothing before the
+    # restart (its parent had ended), so it holds nothing after it: it is
+    # not reloaded, and neither is anything below it.
+    var dropped = initHashSet[uint64]()
+    var changed = true
+    while changed:
+      changed = false
+      for (row, record) in loaded:
+        if record.parentLeaseId != 0'u64 and
+            record.leaseId notin dropped and
+            (not newIdOf.hasKey(record.parentLeaseId) or
+             record.parentLeaseId in dropped):
+          dropped.incl(record.leaseId)
+          changed = true
+    for (loadedRow, record) in loaded:
+      if record.leaseId in dropped:
+        continue
+      var row = loadedRow
+      if record.parentLeaseId != 0'u64:
+        row.parentLeaseId = newIdOf[record.parentLeaseId]
+      var renumbered = daemon.leaseRecordOf(row)
       renumbered.flags = record.flags
       records.add(renumbered)
       row.fileSlot = records.len
@@ -1729,11 +1778,14 @@ proc startLeaseFile*(daemon: var RunQuotaDaemon) =
     discard
   daemon.leaseFile = createLeaseFile(path, daemon.runId, records)
   daemon.leaseFile.foundVersion = load.foundVersion
+  # Every row in the table before any is charged: a sub-lease is charged
+  # against its parent (`applySubLeaseUsage`), which must be there.
   for row in rows.mitems:
     if not daemon.leaseFile.recording:
       row.fileSlot = 0
       row.fileSlotCommitted = false
     daemon.leases[row.id.value] = row
+  for row in rows:
     daemon.applyLeaseResourceUsage(row, true)
   daemon.leaseFileRecharged = rows.len
 
@@ -1746,10 +1798,9 @@ proc recreateLeaseFile(daemon: var RunQuotaDaemon) =
   var ids: seq[uint64] = @[]
   var records: seq[LeaseRecord] = @[]
   for id, lease in daemon.leases.pairs:
-    if lease.parentLeaseId == 0'u64 and
-        lease.state in {leaseStateRunning, leaseStateSupervisorLost}:
+    if lease.state in {leaseStateRunning, leaseStateSupervisorLost}:
       ids.add(id)
-      records.add(leaseRecordOf(lease))
+      records.add(daemon.leaseRecordOf(lease))
   let found = daemon.leaseFile.foundVersion
   daemon.leaseFile = createLeaseFile(daemon.leaseFile.path, daemon.runId,
     records)
@@ -5851,7 +5902,7 @@ proc grantQueuedLease(daemon: var RunQuotaDaemon; id: uint64; delivered: bool) =
       elif not lease.foreignPidNamespace: lease.supervisorProcessId
       else: 0'u64
     if requester != 0'u64:
-      var record = leaseRecordOf(lease)
+      var record = daemon.leaseRecordOf(lease)
       record.childPid = requester
       record.childStartStamp = processStartStamp(requester)
       daemon.leaseFile.commitSlot(lease.fileSlot - 1, record)
@@ -6000,18 +6051,17 @@ proc parentHolds(parent: LeaseRow): bool =
 proc resolveSubLeaseParent(daemon: RunQuotaDaemon;
                            msg: RequestSubLeaseMessage): uint64 =
   ## The id, in THIS run, of the lease a `RequestSubLease` names, or 0 when
-  ## it names none here. A reference of this run names its own id; one of
-  ## the run before names the lease this run recharged from it, if any
-  ## (`rechargedFromRunId` / `rechargedFromLeaseId`). Only that run: the
-  ## lease file keeps no earlier origin, so after a second restart the
-  ## reference names nothing.
+  ## it names none here. A reference of this run names its own id; one of an
+  ## earlier run names the lease this run recharged with that ORIGIN
+  ## (`originRunId` / `originLeaseId`), which its record kept across every
+  ## restart since, at any depth of the tree.
   if not msg.sendParentRunId or msg.parentRunId == 0'u64:
     return 0'u64
   if msg.parentRunId == daemon.runId:
     return msg.parentLeaseId.value
   for id, lease in daemon.leases.pairs:
-    if lease.recharged and lease.rechargedFromRunId == msg.parentRunId and
-        lease.rechargedFromLeaseId == msg.parentLeaseId.value:
+    if lease.recharged and lease.originRunId == msg.parentRunId and
+        lease.originLeaseId == msg.parentLeaseId.value:
       return id
   0'u64
 

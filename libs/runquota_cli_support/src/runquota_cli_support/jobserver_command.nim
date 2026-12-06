@@ -1305,7 +1305,14 @@ proc acquireBridgeLease(session: var RunQuotaSession;
   let label = "jobserver " & extractFilename(options.command[0])
   let preferred = preferredWidthFor(RunOptions(minWidth: options.minWidth,
     preferredWidth: options.preferredWidth), statsKey)
-  let parent = parentLeaseFromEnvironment()
+  var parent = parentLeaseFromEnvironment()
+  when defined(posix):
+    # A BRIDGE WHOSE FIFO THIS PROCESS CANNOT SEE (its marker names a path
+    # that is gone): a sub-lease of the bridge's lease first, as a nested
+    # `run` takes one (`bridge_join.hiddenBridgeParent`); the host only
+    # when the daemon says that lease is not live.
+    if parent.isNone and inheritedJobserver().markerGone:
+      parent = bridgeLeaseFromEnvironment()
   if parent.isSome and client.supportsSubLeases():
     try:
       # MIN clamped to the parent's grant when its supervisor said what

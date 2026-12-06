@@ -486,20 +486,18 @@ when defined(posix):
     # an adapter recognises and bounds (`widthUseInsideBridge`). Anything
     # else (make, a script) is left to take the bridge's tokens itself
     # through `MAKEFLAGS`, and so is a tool that is itself a jobserver
-    # client (cargo under `cargo nextest`, through `CARGO_MAKEFLAGS`): its
-    # command is passed through unchanged, since a client holding tokens
-    # for it would leave its own cargo waiting for them.
+    # client (cargo under `cargo nextest`, through `CARGO_MAKEFLAGS`): the
+    # client takes no tokens for it, since its own cargo would then wait for
+    # them. What the jobserver does not bound (nextest's test threads) is
+    # still bounded, at the width the client holds
+    # (`applyAdapterInsideBridge`).
     let use = widthUseInsideBridge(adapterIndex, options.command)
-    if use == bwuJobserverClient and options.verbose:
-      stderr.writeLine("runquota run: " & adapters[adapterIndex].name &
-        ": passed through unchanged: the tool takes the bridge's tokens " &
-        "itself as a jobserver client")
     let commandFor = proc (width: int): CommandSpec =
       var command = options.command
       var env = @[WidthEnvVar & "=" & $width, StatsKeyEnvVar & "=" & statsKey]
-      if use == bwuExplicit:
-        let outcome = applyAdapter(adapters[adapterIndex], options.command,
-          width)
+      if use in {bwuExplicit, bwuJobserverClient}:
+        let outcome = applyAdapterInsideBridge(adapters[adapterIndex],
+          options.command, width)
         command = outcome.argv
         env.add outcome.env
         if options.verbose:
@@ -543,7 +541,8 @@ proc runRun*(args: seq[string];
   # removes `RUNQUOTA_PARENT_LEASE` from its command's environment, so a
   # parent lease seen here was exported below any bridge this process runs
   # in, and is the nearer of the two.
-  let parent = parentLeaseFromEnvironment()
+  var parent = parentLeaseFromEnvironment()
+  var parentVar = ParentLeaseEnvVar
   when defined(posix):
     let jobserver = inheritedJobserver()
     # Inside a bridge's tree: joined to it, or under a nearer jobserver
@@ -551,6 +550,13 @@ proc runRun*(args: seq[string];
     if parent.isNone and (jobserver.fifo.len > 0 or jobserver.nearer):
       return runInsideBridge(options, statsKey, adapterIndex, clientVersion,
         jobserver)
+    # A BRIDGE WHOSE FIFO THIS PROCESS CANNOT SEE: a sub-lease of the
+    # bridge's lease first, as under a parent lease; the host only when the
+    # daemon says that lease is not live (`hiddenBridgeParent`).
+    if parent.isNone:
+      parent = hiddenBridgeParent(jobserver)
+      if parent.isSome:
+        parentVar = BridgeLeaseEnvVar
 
   var client: RunQuotaClient
   var failure: ConnectFailure
@@ -634,7 +640,7 @@ proc runRun*(args: seq[string];
         # THE PARENT IS UNUSABLE -- stale, ended, or another user's. There
         # is nothing to wait behind; a leftover variable must not make the
         # command unrunnable.
-        stderr.writeLine("runquota run: " & ParentLeaseEnvVar & "=" &
+        stderr.writeLine("runquota run: " & parentVar & "=" &
           $parent.get() & " cannot be used (" & refusal.msg & ")" &
           (when defined(posix):
             (if jobserver.fifo.len > 0 or jobserver.nearer:

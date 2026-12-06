@@ -54,6 +54,10 @@ type
       ## The tool it bounds is itself a GNU make jobserver client (cargo
       ## reads `CARGO_MAKEFLAGS`): inside a `runquota jobserver` bridge it
       ## takes the bridge's tokens on its own (`widthUseInsideBridge`).
+    editInsideBridge*: EditProc
+      ## For a jobserver-client adapter: what it bounds inside a bridge, where
+      ## the jobserver bounds the rest (`applyAdapterInsideBridge`). Nil:
+      ## the command is passed through unchanged there.
 
   FlagForm = enum
     ffSeparate ## `--workers 4`: the value is the next token
@@ -281,6 +285,27 @@ proc editNextest(argv: seq[string]; at, grant: int): AdapterOutcome =
     args = insertAfter(args, at, extra)
   AdapterOutcome(argv: args, notes: notes, applied: true)
 
+proc editNextestInsideBridge(argv: seq[string]; at, grant: int):
+    AdapterOutcome =
+  ## `cargo nextest run` inside a jobserver bridge. Its build phase is
+  ## cargo, a jobserver client that takes the bridge's tokens itself through
+  ## `CARGO_MAKEFLAGS`, so `--build-jobs` is left as written. Its test phase
+  ## is nextest's own runner, which is NOT a jobserver client and would run
+  ## one test per host CPU, so `-j` is inserted, or an explicit
+  ## `-j`/`--test-threads`/`--jobs` capped, at the width the client holds.
+  var args = argv
+  var notes: seq[string] = @[]
+  let stop = untilTerminator(args, at + 1)
+  let testHits = findFlags(args, at + 1, stop,
+    ["-j", "--test-threads", "--jobs"], attached = "-j")
+  if testHits.len > 0:
+    capHits(args, testHits, grant, "-j", notes)
+  else:
+    args = insertAfter(args, at, ["-j", $grant])
+    notes.add "added -j " & $grant & " (the build takes the bridge's " &
+      "tokens itself)"
+  AdapterOutcome(argv: args, notes: notes, applied: true)
+
 # ---------------------------------------------------------------------------
 # Playwright
 # ---------------------------------------------------------------------------
@@ -497,7 +522,8 @@ proc registry*(): seq[Adapter] =
       summary: "cargo nextest: --build-jobs N -j N",
       rules: "`cargo [+toolchain] nextest run`; flags inserted after " &
         "`run`; respects --build-jobs and -j/--test-threads/--jobs",
-      locate: locateNextest, edit: editNextest, jobserverClient: true),
+      locate: locateNextest, edit: editNextest, jobserverClient: true,
+      editInsideBridge: editNextestInsideBridge),
     Adapter(name: "go",
       summary: "go build/install/test/vet: -p N",
       rules: "`go build|install|test|vet`; flag inserted after the " &
@@ -585,6 +611,21 @@ proc widthUseInsideBridge*(adapterIndex: int; argv: seq[string]):
   if not applyAdapter(adapter, argv, 1).applied:
     return bwuNoAdapter
   if adapter.jobserverClient: bwuJobserverClient else: bwuExplicit
+
+proc applyAdapterInsideBridge*(adapter: Adapter; argv: seq[string];
+                               grant: int): AdapterOutcome =
+  ## What a client inside a bridge runs for a jobserver-client adapter's
+  ## command (`bwuJobserverClient`): what the jobserver does not bound,
+  ## bounded at `grant` (`editInsideBridge`), and the rest passed through.
+  ## Any other adapter is applied as outside a bridge.
+  doAssert grant >= 1, "a grant is at least one slot"
+  if not adapter.jobserverClient:
+    return applyAdapter(adapter, argv, grant)
+  let at = adapter.locate(argv)
+  if at < 0 or adapter.editInsideBridge == nil:
+    return unchanged(argv, "adapter " & adapter.name &
+      ": passed through unchanged inside a jobserver bridge")
+  adapter.editInsideBridge(argv, at, grant)
 
 proc renderAdapterList*(): string =
   ## The text of `runquota run --adapter list`.

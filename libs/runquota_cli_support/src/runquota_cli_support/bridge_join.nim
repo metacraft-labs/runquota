@@ -87,6 +87,18 @@ import runquota_cli_support/jobserver_env
 
 export jobserver_env
 
+proc hiddenBridgeParent*(jobserver: InheritedJobserver):
+    Option[ParentLeaseRef] =
+  ## The lease a client should ask a sub-lease of when the bridge's marker
+  ## names a FIFO that is gone but `RUNQUOTA_BRIDGE_LEASE` is set: the
+  ## bridge's own lease. The bridge may be live and its FIFO only hidden from
+  ## this process (a private `/tmp`, a sandbox); asking the host would then
+  ## queue behind the bridge's own lease. A daemon that refuses it with
+  ## `invalid argument` (the bridge has ended) sends the client to the host,
+  ## as for any parent that is not live. None otherwise.
+  if jobserver.markerGone: bridgeLeaseFromEnvironment()
+  else: none(ParentLeaseRef)
+
 type
   BridgeRun* = object
     ## What `runInsideBridge` did, for the caller's report.

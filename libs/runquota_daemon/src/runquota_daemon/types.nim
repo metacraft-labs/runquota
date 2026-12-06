@@ -564,12 +564,15 @@ type
     rechargedFrom*: string
       ## Which lease of which run it was ("lease 7 of run 0123..."), for
       ## inspection.
-    rechargedFromRunId*: uint64
-    rechargedFromLeaseId*: uint64
-      ## The same, as the pair a `RUNQUOTA_PARENT_LEASE` taken under that run
-      ## names: a nested client of the recharged tree still carries it, and
-      ## its `RequestSubLease` is granted from this lease
-      ## (`resolveSubLeaseParent`). 0 when not recharged.
+    originRunId*: uint64
+    originLeaseId*: uint64
+      ## For a recharged lease, its ORIGIN: the daemon run and lease id it
+      ## was GRANTED under, which is the pair every `RUNQUOTA_PARENT_LEASE`
+      ## naming it carries. Kept in its lease-file record across every
+      ## restart, so a nested client of the recharged tree is granted from
+      ## this lease however many restarts it outlived
+      ## (`resolveSubLeaseParent`). 0 for a lease of this run, whose origin
+      ## is this run and its own id (`originOf`).
     parentLeaseId*: uint64
       ## 0 for a host lease. Otherwise this is a SUB-LEASE, granted from the
       ## named parent's width and memory and never from the host ledger

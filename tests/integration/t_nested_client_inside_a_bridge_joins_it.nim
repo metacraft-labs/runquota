@@ -71,6 +71,12 @@
 ## `runquota run` queues at the host (`timeout` ends it) rather than running
 ## at once. A path that exists but is not a FIFO still gives width 1.
 ##
+## A BRIDGE THE CLIENT CANNOT SEE. A live bridge's FIFO may be invisible to
+## a client in its tree (a private `/tmp`, a sandbox); the test unlinks it
+## while the bridge runs. With `RUNQUOTA_BRIDGE_LEASE` set, the client asks
+## for a real sub-lease of the bridge's lease first, and runs under it,
+## rather than going to the host, where it would queue behind the bridge.
+##
 ## NO EXPECTED PEAK INSIDE A BRIDGE. The bridge's lease already holds the
 ## memory its tree uses, so a joined `run --verbose --expect-mem 2GiB` says
 ## the peak is not sent because it joins the bridge, never that it was sent.
@@ -488,6 +494,33 @@ echo "bridge-rc=$?"
       check inner.idOf > 0
       check inner.parentOf == bridge.idOf
       check inner.memoryOf == 0
+
+    test "a bridge whose FIFO the client cannot see: a sub-lease of the " &
+        "bridge's lease, not the host":
+      var daemon = startNestedDaemon("rqbrh", 2000)
+      defer: daemon.stop()
+      discard daemon.writeScript("record.sh", """
+"$RQN_CLI" leases --json > "$RQN_DIR/leases.json"
+""")
+      # The bridge holds the whole budget; its FIFO is unlinked under it,
+      # as a private /tmp would hide it, while it keeps serving.
+      let script = daemon.writeScript("hidden.sh", """
+rm -f "$RUNQUOTA_JOBSERVER_FIFO"
+timeout -k 2 10 "$RQN_CLI" run --width 1 --stats-key hidden -- sh "$RQN_DIR/record.sh"
+echo "hidden-rc=$?"
+""")
+      let outer = daemon.runOuter(["jobserver", "--width", "2",
+        "--stats-key", "bridge", "--", "sh", script], OuterBoundSeconds)
+      checkpoint outer.output
+      check not outer.timedOut
+      check "hidden-rc=0" in outer.output
+      let leases = readJsonFile(daemon.root / "leases.json")
+      checkpoint (if leases.isNil: "missing" else: $leases)
+      let bridge = leases.leaseByStatsKey("bridge")
+      let hidden = leases.leaseByStatsKey("hidden")
+      check hidden.idOf > 0
+      check hidden.parentOf == bridge.idOf
+      check leases.hostLeaseCount == 1
 
     test "an expected peak is not sent from inside a bridge, and run " &
         "says why":

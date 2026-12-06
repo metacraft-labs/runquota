@@ -891,7 +891,12 @@ the process that wrote it, but not a reboot -- which ends every lease anyway.
   --json` shows them with `"recharged": true` and the lease and run they came
   from. No client can release them: they belong to no session of the new
   daemon.
-- A file recorded on another boot is discarded.
+- Sub-leases are recorded too, each naming its parent, so a restarted daemon
+  rebuilds the tree: a recharged sub-lease is again a sub-lease of its
+  recharged parent and charges nothing of its own to the host.
+- A file recorded on another boot is discarded. A file an older `runquotad`
+  wrote (record version 1) is read as before: its leases are recharged, and
+  it holds no sub-leases.
 - **A file the daemon cannot read stops every grant.** That is a format
   version newer than this `runquotad` knows, or a record that fails its
   checks. Requests queue, saying why. The startup line and `runquota status
@@ -913,8 +918,11 @@ the process that wrote it, but not a reboot -- which ends every lease anyway.
 The file is owner-only and nothing but the daemon reads it. Each daemon run
 also takes a random **run identifier** (`run_id` in `runquota status --json`),
 and `RUNQUOTA_PARENT_LEASE` names it beside the lease id, so a nested client
-that outlives a restart is refused rather than given a lease of the new run
-that happens to have the same number.
+that outlives a restart is never given a lease of the new run that happens
+to have the same number. What it names instead is the lease's origin, which
+every record keeps across any number of restarts: a client whose parent was
+recharged gets a sub-lease of the recharged lease, at any depth of nesting,
+and only a parent that is gone sends it to the host.
 
 ### One daemon per user on an unprovisioned host
 

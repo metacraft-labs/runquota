@@ -315,8 +315,10 @@ joins the bridge instead of asking the host:
   `go test -p N`, ...): then it takes what is free, up to `PREF`, within a
   tenth of a second, and never waits longer for more. `cargo nextest` is the
   exception: cargo is itself a jobserver client and finds the bridge through
-  `CARGO_MAKEFLAGS`, so `run` passes that command through unchanged and
-  takes no tokens for it.
+  `CARGO_MAKEFLAGS`, so `run` takes no tokens for it and leaves
+  `--build-jobs` as written. nextest's test runner is not a jobserver client,
+  so `run` still bounds it: `-j` is added, or an explicit
+  `-j`/`--test-threads` capped, at the width `run` holds.
 - Otherwise it runs at **width 1** and leaves the bridge's tokens to its
   command. make, cargo and ninja find the bridge through `MAKEFLAGS` and take
   the tokens themselves, so `runquota run -- make` inside a 4-wide bridge
@@ -329,10 +331,12 @@ joins the bridge instead of asking the host:
   either; a nested `runquota jobserver` there runs its command on its
   implicit token, with `MAKEFLAGS` still naming the sub-make's jobserver.
 - Variables whose `RUNQUOTA_JOBSERVER_FIFO` names a path that no longer
-  exists are not a bridge: `run` and `acquire` ask the host as if they were
-  not set, so leftover variables never skip admission. A path that exists
-  but is not a FIFO gives width 1 and one line on stderr, and is never
-  written.
+  exists are not a bridge to join, so leftover variables never skip
+  admission. With `RUNQUOTA_BRIDGE_LEASE` also set the bridge may still be
+  running, its FIFO only hidden from this process (a private `/tmp`): `run`
+  and `acquire` then ask for a sub-lease of the bridge's lease, and ask the
+  host only if the daemon says that lease has ended. A path that exists but
+  is not a FIFO gives width 1 and one line on stderr, and is never written.
 - It appears in `runquota leases` as a sub-lease of the bridge's lease of
   one thousandth of a slot and no memory, which the bridge names to its command
   in `RUNQUOTA_BRIDGE_LEASE`. That records the run under its stats key and

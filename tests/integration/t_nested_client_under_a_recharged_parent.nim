@@ -13,9 +13,13 @@
 ## THE SCENE:
 ##
 ## 1. Daemon run 1, an 8-CPU budget. `runquota run --width 8 -- CMD` holds
-##    all of it; CMD waits for a go file.
+##    all of it; CMD waits for a go file, directly (depth 1) or under one or
+##    two nested `runquota run --width 1` (depth 2 and 3, whose sub-leases
+##    must be recharged as sub-leases with their own origin).
 ## 2. Run 1 is killed with SIGKILL and run 2 starts on the same endpoint. It
-##    recharges the outer lease (a precondition the test checks).
+##    recharges every lease of the tree (a precondition the test checks).
+##    In one case this is done twice: the origin a reference names must
+##    survive the second restart too.
 ## 3. CMD, released, runs `runquota run --width 1` under `timeout 20`. It must
 ##    be granted as a sub-lease of the recharged lease and run.
 ##
@@ -33,74 +37,118 @@ when defined(posix):
   import daemon_binary
   import daemon_restart_fixture
 
-  proc awaitRunningLease(scene: RestartScene; budgetMillis: int): int64 =
-    ## The id of the one running lease once it has reported its child
-    ## (`LeaseRunning` answered), or -1. Crashing earlier would make the
-    ## launcher end its child, as the lost-report rule says, and the scene
-    ## would test nothing.
+  proc runningLeases(scene: RestartScene): int =
+    for lease in scene.leasesJson(){"leases"}.getElems():
+      if lease{"state"}.getStr() == "running":
+        inc result
+
+  proc awaitRunningLeases(scene: RestartScene; count, budgetMillis: int):
+      bool =
+    ## Whether `count` leases have reported their children (`LeaseRunning`
+    ## answered) within the budget. Crashing earlier would make a launcher
+    ## end its child, as the lost-report rule says, and the scene would test
+    ## nothing.
     var waited = 0
     while waited < budgetMillis:
-      for lease in scene.leasesJson(){"leases"}.getElems():
-        if lease{"state"}.getStr() == "running":
-          return lease{"id"}.getBiggestInt()
+      if scene.runningLeases() >= count:
+        return true
       sleep(50)
       waited += 50
-    -1
+    false
 
-  suite "a nested client under a parent recharged after a crash":
-    test "is granted a sub-lease of the recharged parent and runs":
-      var scene = newScene("rqrch")
-      defer: scene.cleanup()
-      scene.startDaemon()
-      let root = scene.root
-      let script = root / "outer.sh"
-      writeFile(script, "#!/bin/sh\n" &
-        "printf '%s' \"$RUNQUOTA_PARENT_LEASE\" > '" & root / "parent" & "'\n" &
-        "echo started > '" & root / "started" & "'\n" &
-        # Bounded, so a failed test leaves no shell waiting behind it.
-        "n=0; while [ ! -e '" & root / "go" & "' ] && [ $n -lt 1200 ]; " &
-        "do sleep 0.1; n=$((n + 1)); done\n" &
-        "timeout -k 2 20 '" & cliPath() & "' run --width 1 --stats-key " &
-        "nested -- sh -c \"'" & cliPath() & "' leases --json > '" &
-        root / "leases.json" & "'\" > '" & root / "nested.out" & "' 2>&1\n" &
-        "echo $? > '" & root / "nested.rc" & "'\n")
-      let outer = scene.startRunquota(["run", "--width",
-        $(BudgetCpuMilli div 1000), "--stats-key", "outer", "--", "sh",
-        script])
-      defer: killAndClose(outer)
-      prerequisite awaitFile(root / "started"), "the outer command did not start"
-      prerequisite scene.awaitRunningLease(GrantBudgetMillis) > 0,
-        "the outer lease never reported its child: " & $scene.leasesJson()
+  template nestedAfterRestarts(prefix: string; depth, restarts: int) =
+    ## The scene: an outer `run --width 8` holding the whole 8-CPU budget,
+    ## `depth - 1` nested `run --width 1` between it and a shell that waits
+    ## for a go file, `restarts` SIGKILLs of the daemon each followed by a
+    ## new one, and then the shell's own `run --width 1` (bounded by
+    ## `timeout 20`). It must be granted as a sub-lease of the recharged
+    ## lease its `RUNQUOTA_PARENT_LEASE` names, and run.
+    var scene = newScene(prefix)
+    defer: scene.cleanup()
+    scene.startDaemon()
+    let root = scene.root
+    let cli = cliPath()
+    let waiter = root / "level" & $depth & ".sh"
+    writeFile(waiter, "#!/bin/sh\n" &
+      "printf '%s' \"$RUNQUOTA_PARENT_LEASE\" > '" & root / "parent" &
+      "'\n" &
+      "echo started > '" & root / "started" & "'\n" &
+      # Bounded, so a failed test leaves no shell waiting behind it.
+      "n=0; while [ ! -e '" & root / "go" & "' ] && [ $n -lt 1200 ]; " &
+      "do sleep 0.1; n=$((n + 1)); done\n" &
+      "timeout -k 2 20 '" & cli & "' run --width 1 --stats-key " &
+      "nested -- sh -c \"'" & cli & "' leases --json > '" &
+      root / "leases.json" & "'\" > '" & root / "nested.out" & "' 2>&1\n" &
+      "echo $? > '" & root / "nested.rc" & "'\n")
+    for level in countdown(depth - 1, 1):
+      writeFile(root / "level" & $level & ".sh", "#!/bin/sh\nexec '" & cli &
+        "' run --width 1 --stats-key level" & $level & " -- sh '" &
+        root / "level" & $(level + 1) & ".sh'\n")
+    let first = if depth == 1: waiter else: root / "level1.sh"
+    let outer = scene.startRunquota(["run", "--width",
+      $(BudgetCpuMilli div 1000), "--stats-key", "outer", "--", "sh",
+      first])
+    defer: killAndClose(outer)
+    prerequisite awaitFile(root / "started"),
+      "the innermost command did not start"
+    prerequisite scene.awaitRunningLeases(depth, GrantBudgetMillis),
+      "the " & $depth & " leases never all reported their children: " &
+        $scene.leasesJson()
 
+    for restart in 1 .. restarts:
       scene.crashDaemon()
       scene.startDaemon()
-      var rechargedId = -1'i64
+      var recharged = 0
       for lease in scene.leasesJson(){"leases"}.getElems():
-        if lease{"recharged"}.getBool():
-          rechargedId = lease{"id"}.getBiggestInt()
-      checkpoint "leases under run 2: " & $scene.leasesJson()
-      prerequisite rechargedId > 0, "run 2 did not recharge the outer lease"
+        if lease{"recharged"}.getBool(): inc recharged
+      checkpoint "leases after restart " & $restart & ": " &
+        $scene.leasesJson()
+      # Every lease of the tree is recharged, the sub-leases among them.
+      check recharged == depth
 
-      writeFile(root / "go", "")
-      prerequisite awaitFile(root / "nested.rc", 45_000),
-        "the outer command never finished its nested run"
-      let nestedOut =
-        if fileExists(root / "nested.out"): readFile(root / "nested.out")
-        else: ""
-      checkpoint "parent value: " & readFile(root / "parent")
-      checkpoint "nested output: " & nestedOut
-      check readFile(root / "nested.rc").strip() == "0"
-      check "taking a host lease" notin nestedOut
-      let leases =
-        try: parseJson(readFile(root / "leases.json"))
-        except CatchableError: newJObject()
-      checkpoint "leases while the nested run held its lease: " & $leases
-      var nestedParent = -1'i64
-      for lease in leases{"leases"}.getElems():
-        if lease{"command_stats_id"}.getStr() == "nested":
-          nestedParent = lease{"parent_lease_id"}.getBiggestInt()
-      # A sub-lease of the recharged lease, drawn from its charge.
-      check nestedParent == rechargedId
+    writeFile(root / "go", "")
+    prerequisite awaitFile(root / "nested.rc", 45_000),
+      "the innermost command never finished its nested run"
+    let nestedOut =
+      if fileExists(root / "nested.out"): readFile(root / "nested.out")
+      else: ""
+    checkpoint "parent value: " & readFile(root / "parent")
+    checkpoint "nested output: " & nestedOut
+    check readFile(root / "nested.rc").strip() == "0"
+    check "taking a host lease" notin nestedOut
+    let leases =
+      try: parseJson(readFile(root / "leases.json"))
+      except CatchableError: newJObject()
+    checkpoint "leases while the nested run held its lease: " & $leases
+    var nestedParent = -1'i64
+    var hostLeases = 0
+    for lease in leases{"leases"}.getElems():
+      if lease{"command_stats_id"}.getStr() == "nested":
+        nestedParent = lease{"parent_lease_id"}.getBiggestInt()
+      if lease{"parent_lease_id"}.getBiggestInt() == 0:
+        inc hostLeases
+    # A sub-lease of a recharged lease of the tree (its innermost level),
+    # and the host ledger still holds the one root.
+    var parentRecharged = false
+    for lease in leases{"leases"}.getElems():
+      if lease{"id"}.getBiggestInt() == nestedParent:
+        parentRecharged = lease{"recharged"}.getBool()
+    check nestedParent > 0
+    check parentRecharged
+    check hostLeases == 1
+
+  suite "a nested client under a parent recharged after a crash":
+    test "depth 1: is granted a sub-lease of the recharged parent and runs":
+      nestedAfterRestarts("rqrc1", depth = 1, restarts = 1)
+
+    test "depth 2: a grandchild of a nested run runs after a restart":
+      nestedAfterRestarts("rqrc2", depth = 2, restarts = 1)
+
+    test "depth 3: a great-grandchild runs after a restart":
+      nestedAfterRestarts("rqrc3", depth = 3, restarts = 1)
+
+    test "two restarts: the reference still names the recharged lease":
+      nestedAfterRestarts("rqrcr", depth = 2, restarts = 2)
 else:
   import ../support/reasoned_skip
   platformUnavailable(

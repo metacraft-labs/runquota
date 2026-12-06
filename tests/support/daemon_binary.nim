@@ -80,11 +80,19 @@ proc checkedBinary(name: string): string =
     else: getCurrentDir() / override
   result = dir / addFileExt(name, ExeExt)
 
+  # How to build what is missing or stale depends on where it is looked
+  # for: the test-apps build is a `repro.nim` target, `build/bin` is the
+  # scripts'.
+  let buildIt =
+    if override.len > 0:
+      "  build it: repro build .#test-apps (the knob-enabled apps " &
+        "`repro test` runs, in " & override & ")\n"
+    else:
+      "  build it: scripts/run_tests.sh (builds the apps first), or\n" &
+        "            scripts/build_apps.sh\n"
   if not fileExists(result):
     raise newException(AppBinaryUnusable, name & " is not built.\n" &
-      "  expected: " & result & "\n" &
-      "  build it: scripts/run_tests.sh (builds the apps first), or\n" &
-      "            scripts/build_apps.sh\n" &
+      "  expected: " & result & "\n" & buildIt &
       "This file is an INPUT to the integration tests, not an output of " &
       "compiling them.")
 
@@ -103,7 +111,8 @@ proc checkedBinary(name: string): string =
       "belongs to the build rather than to the code.\n" &
       "  binary: " & result & " (" & $binaryTime.utc & ")\n" &
       "  newer source: " & culprit & " (" & $stalest.utc & ")\n" &
-      "  rebuild: scripts/run_tests.sh, or scripts/build_apps.sh\n" &
+      (if override.len > 0: "  rebuild: repro build .#test-apps\n"
+       else: "  rebuild: scripts/run_tests.sh, or scripts/build_apps.sh\n") &
       "An `nim c -r` of a test file recompiles the test and the client " &
       "library but NOT the apps.")
 

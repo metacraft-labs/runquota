@@ -152,7 +152,7 @@ when leaseFileSupported:
       let good = readFile(path)
       # A byte of the label changed after the checksum.
       var bytes = good
-      let at = HeaderSize + RecordFixedSizeV1 + 2 + "local".len + 2 + "ci".len +
+      let at = HeaderSize + RecordFixedSizeV2 + 2 + "local".len + 2 + "ci".len +
         2
       bytes[at] = char(ord(bytes[at]) xor 1)
       writeFile(path, bytes)
@@ -211,6 +211,55 @@ when leaseFileSupported:
         check load.verdict == lfvRead
         check load.records[0].cpuMilli == charge
       file.close()
+
+    test "a record carries its origin and its parent's id":
+      # Record version 2: the run and lease id the lease was GRANTED under
+      # (what a `RUNQUOTA_PARENT_LEASE` naming it carries, kept across every
+      # restart), and for a sub-lease its parent's id in the same file.
+      let path = dir / "leases"
+      var file = createLeaseFile(path, 7, [], slotCount = 4)
+      var record = sampleRecord(4)
+      record.originRunId = 0xABCDEF'u64
+      record.originLeaseId = 41
+      record.parentLeaseId = 3
+      let slot = file.takeSlot(4)
+      file.commitSlot(slot, record)
+      file.close()
+      let load = loadLeaseFile(path)
+      check load.verdict == lfvRead
+      check load.records.len == 1
+      let got = load.records[0]
+      check got.recordVersion == LeaseRecordVersion
+      check LeaseRecordVersion >= 2'u32
+      check got.originRunId == 0xABCDEF'u64
+      check got.originLeaseId == 41'u64
+      check got.parentLeaseId == 3'u64
+      check got.label == record.label and got.pools == record.pools
+
+    test "a version-1 record, written before origins, still reads":
+      # A file an older daemon left: the record has no origin and no parent,
+      # which the daemon reloads as before (a host lease whose origin is the
+      # previous run and the record's id).
+      let path = dir / "leases"
+      var file = createLeaseFile(path, 7, [], slotCount = 4)
+      var old = sampleRecord(9)
+      old.originRunId = 0xFFFF'u64   # not written in version 1
+      old.parentLeaseId = 2          # not written in version 1
+      old.recordVersion = 1
+      let slot = file.takeSlot(9)
+      file.commitSlot(slot, old)
+      file.close()
+      let load = loadLeaseFile(path)
+      check load.verdict == lfvRead
+      check load.records.len == 1
+      let got = load.records[0]
+      check got.recordVersion == 1'u32
+      check got.originRunId == 0'u64
+      check got.originLeaseId == 0'u64
+      check got.parentLeaseId == 0'u64
+      var want = sampleRecord(9)
+      want.recordVersion = 1
+      check got == want
 
     test "a run identifier is never 0, and two runs differ":
       let a = newRunId()

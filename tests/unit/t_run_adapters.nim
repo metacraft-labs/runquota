@@ -272,3 +272,23 @@ suite "what a client inside a jobserver bridge does with an adapter":
     check use("make -C sub all") == bwuNoAdapter
     # An adapter that recognises nothing here bounds nothing either.
     check use("npm run build") == bwuNoAdapter
+
+suite "cargo nextest inside a jobserver bridge":
+  # Its build phase is cargo, a jobserver client that takes the bridge's
+  # tokens itself, so `--build-jobs` is left as written. Its test phase is
+  # nextest's own runner, which is not one, so the client still bounds it:
+  # `-j` is inserted, or an explicit test-thread count capped, at the width
+  # the client holds.
+  proc insideBridge(line: string; width: int): string =
+    let argv = line.splitWhitespace()
+    applyAdapterInsideBridge(registry()[detectAdapter(argv)], argv,
+      width).argv.join(" ")
+
+  test "the test phase is bounded, the build phase left to the jobserver":
+    check insideBridge("cargo nextest run --workspace", 1) ==
+      "cargo nextest run -j 1 --workspace"
+    check insideBridge("cargo nextest run --test-threads 16 --workspace", 2) ==
+      "cargo nextest run --test-threads 2 --workspace"
+    check insideBridge("cargo nextest run -j3", 4) == "cargo nextest run -j3"
+    check insideBridge("cargo nextest run --build-jobs 8 -- --exact a", 1) ==
+      "cargo nextest run -j 1 --build-jobs 8 -- --exact a"

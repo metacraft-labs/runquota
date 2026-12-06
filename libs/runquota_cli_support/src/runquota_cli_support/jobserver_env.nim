@@ -64,6 +64,12 @@ type
       ## jobserver names another one: a tool between the bridge and this
       ## process (a sub-make run with its own `-jN`) started its own, and
       ## this process's implicit token belongs to that one. `fifo` is "".
+    markerGone*: bool
+      ## The bridge's marker names a path that does not exist (`lstat`):
+      ## no bridge to join (`fifo` "" and not `nearer`). The bridge may have
+      ## ended, or be live and only hidden from this process (a private
+      ## `/tmp`); a client then tries a sub-lease of `RUNQUOTA_BRIDGE_LEASE`
+      ## before it asks the host (`bridge_join.hiddenBridgeParent`).
 
 proc namesAJobserver*(makeflags: string): bool =
   ## Whether a `MAKEFLAGS` names any jobserver at all: a FIFO, a pipe's
@@ -98,7 +104,7 @@ proc inheritedJobserver*(): InheritedJobserver =
     if marker.len > 0:
       var info: Stat
       if lstat(marker.cstring, info) != 0 and errno == ENOENT:
-        return InheritedJobserver()
+        return InheritedJobserver(markerGone: true)
   for name in JobserverFlagsVars:
     let flags = getEnv(name)
     if namesAJobserver(flags):

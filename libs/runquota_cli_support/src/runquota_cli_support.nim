@@ -1190,7 +1190,8 @@ proc runDebugAcquire(args: seq[string]): int =
   # THE NEAREST SUPERVISOR DECIDES WHERE THE WIDTH COMES FROM: a bridge
   # removes `RUNQUOTA_PARENT_LEASE` from its command's environment, so a
   # parent lease seen here is nearer than any bridge (as in `runquota run`).
-  let parent = parentLeaseFromEnvironment()
+  var parent = parentLeaseFromEnvironment()
+  var parentVar = ParentLeaseEnvVar
   let joinsBridge = command.len > 0 and not benchmark and parent.isNone
   when defined(posix):
     let jobserver = inheritedJobserver()
@@ -1213,7 +1214,14 @@ proc runDebugAcquire(args: seq[string]): int =
       run.code
     if joinsBridge and (jobserver.fifo.len > 0 or jobserver.nearer):
       return acquireInsideBridge()
-    # NO DAEMON IS NOT AN ERROR (degrade, never fail; §"Standalone mode"). The CodeTracer
+    # A BRIDGE WHOSE FIFO THIS PROCESS CANNOT SEE: a sub-lease of the
+    # bridge's lease first, the host only when that lease is not live
+    # (`hiddenBridgeParent`, as in `runquota run`).
+    if joinsBridge:
+      parent = hiddenBridgeParent(jobserver)
+      if parent.isSome:
+        parentVar = BridgeLeaseEnvVar
+  # NO DAEMON IS NOT AN ERROR (degrade, never fail; §"Standalone mode"). The CodeTracer
   # test runner explicitly MAY run without RunQuota and Reprobuild has
   # direct-mode invocations, so refusing here would fail work that has
   # nothing wrong with it. This supersedes the earlier crash-safety rule under which a
@@ -1303,7 +1311,7 @@ proc runDebugAcquire(args: seq[string]): int =
             (jobserver.fifo.len > 0 or jobserver.nearer)
         else:
           let toBridge = false
-        stderr.writeLine("runquota acquire: " & ParentLeaseEnvVar & "=" &
+        stderr.writeLine("runquota acquire: " & parentVar & "=" &
           $parent.get() & " cannot be used (" & refusal.msg & ")" &
           (if toBridge: "; joining the jobserver bridge"
            else: "; taking a host lease"))
