@@ -3133,12 +3133,18 @@ int main(int argc, char **argv) {
       # after the accept, and the previous hook still relays it and exits
       # (its sends give up at the handoff's deadline), the peer still
       # holding its socket.
+      # SECOND TEST-ONLY KNOB, JUSTIFIED: `RUNQUOTA_NIX_HOOK_TEST_HOST_CPUS`
+      # = 8. The eight records are eight queued holders, and the hook keeps
+      # at most `min(max-jobs, CPUs)` of them: on a 4-CPU runner only four
+      # queued (3 on a 3-CPU one), and the case failed there before it
+      # reached the handoff. The knob gives the hook an 8-CPU host, so the
+      # case fills the buffer on every runner.
       var fixture: Fixture
       defer: fixture.stop()
       fixture.startDaemon(cpus = 2)
       fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold",
         holdMillis = 3000) & @[(TestHandoffSndbufEnvVar,
-        (when defined(macosx): "512" else: "1"))],
+        (when defined(macosx): "512" else: "1")), (TestHostCpusEnvVar, "8")],
         builderLog = fixture.root / "builder.log")
       fixture.send(remotePreamble("local?real=" & fixture.root / "store",
         cores = 2, maxJobs = 8))
