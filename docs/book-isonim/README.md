@@ -73,7 +73,7 @@ just dev-docs-lan             # same, reachable on your private LAN
 just open-docs                # open the running server in a browser
 just build                    # static build into public/
 just serve-docs               # one-shot SSR preview (no live reload)
-just test                     # content graph, retired-API gate, build, dev-server suite
+just test                     # content graph, retired-API gate, SSR entry compile, build, dev-server suite
 ```
 
 The **first launch compiles** the dev server and pre-compiles the client JS
@@ -135,7 +135,7 @@ a dead link behind.
 | `content/index.md` | The home page |
 | `content/{getting_started,usage_guide,reference}/` | The three sections |
 | `src/docs_config.nim` | Site title, origin, section order, chrome |
-| `src/{build,dev,ssr,main,theme_tokens}.nim` | Build / serve / client entry points |
+| `src/{build,dev,ssr_smoke,main,theme_tokens}.nim` | Build / serve / client entry points (`ssr_smoke.nim` is the one-shot server-side render; it is not named `ssr.nim` because the framework's module is) |
 | `sibling-paths.txt` | The nine sibling trees — the single copy of that list |
 | `sibling_paths.nim` | Its parser and resolver, shared with `repro.nim` |
 | `write_nim_cfg.nim` | `just nim-cfg` |
