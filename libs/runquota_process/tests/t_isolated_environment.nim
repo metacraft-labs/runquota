@@ -2,7 +2,7 @@
 ## declared environment and nothing the launcher inherited.
 ##
 ## A caller that composes an action's whole environment (reprobuild's
-## provider compile, Dev-Env-Warm-Entry.md §2) needs the launcher to stop
+## provider compile) needs the launcher to stop
 ## layering its own environment underneath: otherwise a variable nobody
 ## declared still reaches the child, and anything the child reads from it is
 ## an input nobody recorded.

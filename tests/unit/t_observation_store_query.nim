@@ -1,4 +1,4 @@
-## M13a gate, the store half: the READ PATH over spine AND extension
+## The query interface, the store half: the READ PATH over spine AND extension
 ## rows.
 ##
 ## A store only its writer can read is a log, not a system of record. This
@@ -129,8 +129,8 @@ proc buildFixture(path: string): ObservationStore =
   # refuses a second open profile — and it is the real situation the rule
   # exists for, a machine whose hardware changed under a history that
   # outlives it.
-  let oldHardware = hardware("M13a Builder 32", 32, 128_000_000_000'i64)
-  let newHardware = hardware("M13a Laptop 8", 8, 16_000_000_000'i64)
+  let oldHardware = hardware("Fixture Builder 32", 32, 128_000_000_000'i64)
+  let newHardware = hardware("Fixture Laptop 8", 8, 16_000_000_000'i64)
   doAssert result.insertHostProfile(
     profileRow(OldProfileId, oldHardware, 1_000, some(2_000'i64)))
   doAssert result.insertHostProfile(
@@ -284,9 +284,9 @@ suite "observation_store_query":
     # hardware rather than a label: a record written on a 32-core builder
     # and read on an 8-core laptop has to be recognisable as such.
     check old.profile.hostId == HostId
-    check old.profile.cpuModel == "M13a Builder 32"
+    check old.profile.cpuModel == "Fixture Builder 32"
     check old.profile.logicalCores == 32
-    check recent.profile.cpuModel == "M13a Laptop 8"
+    check recent.profile.cpuModel == "Fixture Laptop 8"
     check recent.profile.logicalCores == 8
     check old.profile.profileHash != recent.profile.profileHash
     check old.profile.profileHash.len > 0
@@ -388,7 +388,7 @@ suite "observation_store_query":
     # nothing about, because "no history on this machine" and "no history
     # anywhere" are different facts.
     check unknownEntry.profile.profileId == some(NewProfileId)
-    check unknownEntry.profile.cpuModel == "M13a Laptop 8"
+    check unknownEntry.profile.cpuModel == "Fixture Laptop 8"
 
   # -------------------------------------------------------------------------
   # SCOPING: rows are the calling uid's unless widening is asked for, and
@@ -568,7 +568,7 @@ suite "observation_store_query":
     # THE SPINE CONTEXT TRAVELS WITH THE PRODUCT'S FACT, so a reader can
     # tell which machine it was measured on without asking again.
     check mine[0].profile.profileId == some(OldProfileId)
-    check mine[0].profile.cpuModel == "M13a Builder 32"
+    check mine[0].profile.cpuModel == "Fixture Builder 32"
     # AND THE PAYLOAD IS OPAQUE: echoed column names, unparsed text values,
     # in the order asked for.
     check mine[0].columns == @["probe_label", "probe_count"]
@@ -595,8 +595,8 @@ suite "observation_store_query":
     # -----------------------------------------------------------------------
     # THE REFUSALS, ASSERTED AS REFUSALS RATHER THAN AS EMPTINESS.
     #
-    # `.len == 0` ON ITS OWN PROVES NOTHING HERE, and this is the M12 defect
-    # in its exact shape. An implementation that ignored
+    # `.len == 0` ON ITS OWN PROVES NOTHING HERE, and this is the extension
+    # mechanism's earlier defect in its exact shape. An implementation that ignored
     # `isStorableIdentifier` and composed SQL out of caller text would ALSO
     # answer empty for a payload that is not valid SQL -- because the
     # statement fails and `store.query` returns nothing, not because a guard
@@ -663,7 +663,7 @@ suite "observation_store_query":
     defer:
       closePooledConnections()
       removeDir(root)
-    # OS-4 REACHES THE READ PATH TOO. A store that could not open must not
+    # DEGRADE-NEVER-FAIL REACHES THE READ PATH TOO. A store that could not open must not
     # turn a `repro stats` into a crash; it answers UNKNOWN and empty.
     #
     # THE DEGRADED STORE HERE IS A FULL ONE. Asserting emptiness against a
@@ -701,7 +701,7 @@ suite "observation_store_query":
     check closed.queryExecutions(RowQuery(scope: statsScopeHost)).len == 0
     check closed.queryRanking(RowQuery(scope: statsScopeHost)).len == 0
     # A store that cannot be opened AT ALL takes the same path rather than
-    # raising: the read side of OS-4 is "degrade", not "fail loudly". The
+    # raising: the read side of degrade-never-fail is "degrade", not "fail loudly". The
     # parent is a regular file, so no amount of `createDir` rescues it --
     # `openObservationStore` happily creates missing directories, which is
     # why "a path that does not exist yet" is NOT a degraded store and

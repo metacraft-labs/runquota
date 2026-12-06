@@ -34,8 +34,7 @@ suite "peer namespace evidence":
   test "a uid_map like a non-initial daemon's own is no evidence":
     # Two sibling namespaces made by `unshare --user --map-user=$(id -u)`
     # both read `1004 1004 1`, from either side: equal text says nothing
-    # about which namespace the peer is in (reprobuild-pm issue
-    # 2026-11-25-runquotad-refuses-a-client-in-a-sibling-user-namespace-...).
+    # about which namespace the peer is in.
     check userEvidenceOfMaps(SiblingMap, SiblingMap) == neUnknown
     # A different map is still a different namespace, whatever the daemon's.
     check userEvidenceOfMaps(ContainerMap, SiblingMap) == neForeign

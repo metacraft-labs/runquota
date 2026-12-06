@@ -1,9 +1,7 @@
 ## Export: handing a store across a trust boundary with a redaction policy
 ## applied, and saying in the artifact which policy that was.
 ##
-## Normative specification:
-## ``reprobuild-specs/RunQuota-Observation-Store.md`` §"Merge And The
-## Company-Wide Knowledge Base" → "Redaction":
+## The redaction rules export follows:
 ##
 ## * "Command-line fragments, workspace ids, branch names, and paths
 ##   disclose project structure."
@@ -33,8 +31,8 @@
 ## by ``vacuum into``, which takes a READ transaction, and by
 ## ``canonicalDigest``. ``tests/unit/t_observation_store_export.nim``
 ## asserts it from the outside, by digesting the local store before and
-## after and requiring the two to be equal — the same canonical form M15
-## introduced, used here as an instrument for "nothing moved".
+## after and requiring the two to be equal — the same canonical form
+## backup/restore introduced, used here as an instrument for "nothing moved".
 ##
 ## Exporting onto the source itself is REFUSED rather than allowed to be
 ## the one redact-in-place path, because a caller who names one path twice
@@ -49,7 +47,7 @@
 ## transaction, so a store being written by a live ``runquotad`` can be
 ## exported without stopping it.
 ##
-## But ``executions`` carries the ``executions_immutable`` trigger (OS-3),
+## But ``executions`` carries the ``executions_immutable`` trigger,
 ## which aborts every ``update``, including the ones a redaction pass has
 ## to make to ``command_stats_id``. So the pass drops the copy's triggers,
 ## rewrites, and RE-CREATES THEM FROM THE SQL THE COPY ITSELF CARRIES in
@@ -100,32 +98,37 @@
 ## otherwise.
 ##
 ## ---------------------------------------------------------------------
-## EXTENSION TABLES, WHERE OS-5 CONSTRAINS THE ANSWER
+## EXTENSION TABLES, WHERE OPACITY CONSTRAINS THE ANSWER
 ## ---------------------------------------------------------------------
 ##
 ## RunQuota MUST NOT interpret extension columns, so it cannot classify
-## one as "a branch name" and redact it as such. Two consequences, and both
-## are asserted in the test rather than left as prose:
+## one as "a branch name" or "a command line" and redact it as such. The
+## store specification's §"Redaction" settles what that blindness means at
+## an export: "Blindness at a trust boundary resolves to redaction", and
+## "redacting a column wholesale without reading it is not interpreting
+## it". So:
 ##
-## * Under ``default``, an ``ext_`` table's text columns are PATH-SCANNED
-##   like any other text and nothing else. A branch name sitting in a
-##   product's own column survives. That is a real hole and it is visible:
-##   the way to close it is ``strict``, or a future registration that lets
-##   the declaring product mark its own columns, which is a schema change
-##   this milestone does not make.
-## * Under ``strict``, every non-key text value in an ``ext_`` table is
-##   replaced wholesale. That is not interpretation; it is the refusal to
-##   interpret, resolved conservatively at a trust boundary. Integers and
-##   reals — the durations and byte counts an export exists to carry —
-##   are untouched under every policy.
+## * Under ``default`` AND ``strict``, every non-key text value in an
+##   ``ext_`` table is replaced wholesale by an ``extension`` token, without
+##   being read. ``default`` is the policy an unqualified export selects, and
+##   the specification requires that one to be the safe one; a path scan
+##   alone would let a branch name or a command line with no separator in
+##   it straight through, which is the identity the two real extensions
+##   will hold. The join keys (``host_id``, ``execution_id``) are never
+##   touched. Integers and reals — the durations and byte counts an export
+##   exists to carry — are untouched under every policy.
+## * Under ``none``, nothing is rewritten, as everywhere else.
 ##
-## ``carried_extension_rows.payload`` is redacted wholesale under
-## ``default`` TOO, and the asymmetry is the point: a carried payload is a
-## HEX rendering of somebody else's row, so the path scanner is blind
-## inside it. Blindness at a trust boundary resolves to redaction, not to
-## "no paths were found". Decoding the payload to scan it would be
-## possible — RunQuota wrote that rendering — but it would hand the
-## receiver bytes the exporter never inspected, which is the thing an
+## The test asserts both: a slashless branch name and command line in a
+## product's own column survive ``none`` and are tokens under ``default``.
+##
+## ``carried_extension_rows.payload`` is redacted wholesale from
+## ``default`` upward by the same rule, and for a second reason besides: a
+## carried payload is a HEX rendering of somebody else's row, so even the
+## path scanner is blind inside it. Blindness at a trust boundary resolves
+## to redaction, not to "no paths were found". Decoding the payload to scan
+## it would be possible — RunQuota wrote that rendering — but it would hand
+## the receiver bytes the exporter never inspected, which is the thing an
 ## export is supposed to stop.
 ##
 ## ---------------------------------------------------------------------
@@ -135,7 +138,7 @@
 ## **Key columns.** Every column that is part of a table's primary key, or
 ## either end of a foreign key anywhere in the database, is left alone. A
 ## rewritten key is a broken join, and an exported store whose executions
-## no longer reach their run or their hardware profile is one OS-6 forbids
+## no longer reach their run or their hardware profile is one hardware qualification forbids
 ## the receiver from aggregating at all. The spine's ids are specified as
 ## opaque and machine-generated precisely so that this costs nothing —
 ## ``host_id`` "MUST NOT be a hostname" — and the four categories the
@@ -191,7 +194,7 @@ type
       ## safe default costs the export nothing.
     rcExtension = "extension"
       ## A text value in a product-owned or carried row, replaced whole
-      ## because RunQuota may not read it (OS-5).
+      ## because RunQuota may not read it.
 
   ExportOutcome* = enum
     xoExported = "exported"
@@ -289,7 +292,12 @@ proc activeCategories*(policy: RedactionPolicy): set[RedactionCategory] =
   of rpNone:
     {}
   of rpDefault:
-    {rcPath, rcBranch, rcWorkspace, rcCommand, rcOwnerName, rcProject}
+    # `rcExtension` is here because `default` is the policy an unqualified
+    # export selects, and §"Redaction" makes that the safe one: extension
+    # text RunQuota may not read is redacted, not passed through. See the
+    # module header.
+    {rcPath, rcBranch, rcWorkspace, rcCommand, rcOwnerName, rcProject,
+     rcExtension}
   of rpStrict:
     {rcPath, rcRelativePath, rcBranch, rcWorkspace, rcCommand, rcRevision,
      rcProfile, rcOwnerName, rcProject, rcExtension}

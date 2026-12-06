@@ -31,7 +31,9 @@
 ## the test fails.
 ##
 ## NO MOCKS beyond the wrapper above: the built `runquotad` and `runquota`,
-## a real store, real processes.
+## a real store, real processes. The daemon's CPU pressure input is pinned to
+## a zero-pressure file through its supported `--cpu-pressure-file` override,
+## so the result does not depend on the shared host's load.
 
 when defined(linux):
   import std/[json, os, osproc, strtabs, strutils, unittest]
@@ -39,6 +41,7 @@ when defined(linux):
   import runquota_observation_store
   import daemon_binary
   import private_daemon_fixture
+  import pinned_cpu_pressure
 
   const keys = ["inproc-a", "inproc-b", "inproc-c", "inproc-d"]
 
@@ -71,7 +74,7 @@ when defined(linux):
 
       let store = root / "observations.sqlite3"
       let estimates = root / "est.sqlite"
-      let daemon = startProcess(daemonPath(), env = env, args = [
+      let daemon = startProcess(daemonPath(), env = env, args = @[
         "--socket", socket,
         "--host-config", root / "host.toml",
         "--host-identity-file", root / "host-id",
@@ -80,7 +83,8 @@ when defined(linux):
         "--estimate-db", estimates,
         "--ambient-sample-interval-millis", "100",
         "--cpu-milli", "8000",
-        "--memory-pressure-source", "unavailable"],
+        "--memory-pressure-source", "unavailable"] &
+        pinnedCpuPressureArgs(root),
         options = {poStdErrToStdOut})
       defer: stopOwned(daemon)
       prerequisite awaitSocket(daemon, socket),

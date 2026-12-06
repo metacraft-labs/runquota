@@ -36,6 +36,7 @@
 import std/[algorithm, tables]
 
 import runquota_core/cpu_profile
+import runquota_core/types
 
 const
   ShapePoints* = 20
@@ -55,6 +56,10 @@ type
   CpuShape* = array[ShapePoints, uint32]
     ## Milli-CPUs at the midpoint of each twentieth of the run.
 
+  IoShape* = array[ShapePoints, uint32]
+    ## KiB per second of storage I/O (read + written) over each twentieth
+    ## of the run: when in a run the I/O happens, not only how much.
+
   CpuShapeEstimate* = object
     totalsSeen*: uint32
     profilesFolded*: uint32
@@ -66,6 +71,19 @@ type
       ## Ring of the last ``ShapeHistory`` uncontended shapes.
     durations: Table[uint32, seq[uint64]]
       ## Granted width (milli-CPUs) -> ring of uncontended durations.
+    ioRates: seq[uint64]
+      ## Ring of I/O rates, bytes per second over the run, from every
+      ## finish whose totals and I/O totals are known.
+    ioWaitPermille: seq[uint64]
+      ## Ring of I/O-wait shares, in thousandths: the tree's block-I/O wait
+      ## over its ACTIVE time (wait + CPU time), from every finish that
+      ## measured the wait. Active time rather than the run's duration, so a
+      ## wide tree that is busy on many CPUs is not read as waiting, and
+      ## one that mostly waits is, whatever its width.
+    ioShapes: seq[IoShape]
+      ## Ring of I/O shapes, from every finish with an I/O series. Not
+      ## filtered by contention: what a command reads and writes does not
+      ## change with how loaded the host's CPUs were.
 
 proc pushRing[T](ring: var seq[T]; value: T) =
   if ring.len >= ShapeHistory:
@@ -144,6 +162,91 @@ proc fold*(estimate: var CpuShapeEstimate; totals: FinishTotals;
   if profile.present:
     estimate.shapes.pushRing(resample(profile, totals.durationMillis))
     inc estimate.profilesFolded
+
+proc resampleIo*(series: IoProfile; durationMillis: uint64): IoShape =
+  ## The series as ``ShapePoints`` rates (KiB/s) over equal fractions of
+  ## the run: the CPU profile's resampling, on the per-interval byte counts
+  ## turned into rates over the nominal interval.
+  if not series.present:
+    return
+  var asRate = CpuProfile(intervalMillis: series.intervalMillis, samples: @[])
+  var rates: seq[uint64] = @[]
+  for kib in series.samplesKiB:
+    rates.add(uint64(kib) * 1000'u64 div uint64(series.intervalMillis))
+  # `resample` works on u16; scale into range and back, so a series of any
+  # magnitude keeps its shape (the largest rate maps to 65535 at most).
+  var peak = 1'u64
+  for r in rates: peak = max(peak, r)
+  let scale = (peak + 65534'u64) div 65535'u64
+  for r in rates:
+    asRate.samples.add(uint16(r div scale))
+  let shape = resample(asRate, durationMillis)
+  for k in 0 ..< ShapePoints:
+    result[k] = uint32(min(uint64(high(uint32)), uint64(shape[k]) * scale))
+
+proc foldIo*(estimate: var CpuShapeEstimate; totals: FinishTotals;
+             io: IoTotals; series: IoProfile) =
+  ## Fold one finish's I/O in: its rate from the totals (every finish that
+  ## has them), its wait share where measured, and its shape where a series
+  ## came. Incremental and bounded, like the CPU figures: rings of the last
+  ## ``ShapeHistory``, the conservative quantile read on demand.
+  if not totals.known or totals.durationMillis == 0'u64:
+    return
+  if io.known:
+    let bytes = io.readBytes + io.writeBytes
+    estimate.ioRates.pushRing(
+      (if bytes > high(uint64) div 1000'u64: high(uint64)
+       else: bytes * 1000'u64 div totals.durationMillis))
+  if series.waitKnown:
+    let active = series.waitMicros + totals.totalCpuMicros
+    if active > 0'u64:
+      estimate.ioWaitPermille.pushRing(series.waitMicros * 1000'u64 div active)
+  if series.present:
+    estimate.ioShapes.pushRing(resampleIo(series, totals.durationMillis))
+
+proc ioLearned*(estimate: CpuShapeEstimate): bool =
+  ## Whether any finish taught this key anything about its I/O.
+  estimate.ioRates.len > 0 or estimate.ioWaitPermille.len > 0
+
+proc conservativeIoRateBytes*(estimate: CpuShapeEstimate): uint64 =
+  ## Conservative I/O rate, bytes per second; 0 when none was seen.
+  if estimate.ioRates.len == 0: 0'u64 else: conservative(estimate.ioRates)
+
+proc ioWaitMeasured*(estimate: CpuShapeEstimate): bool =
+  ## Whether any folded finish measured the block-I/O wait.
+  estimate.ioWaitPermille.len > 0
+
+proc conservativeIoWaitPermille*(estimate: CpuShapeEstimate): uint32 =
+  ## Conservative I/O-wait share of the active time, in thousandths; 0 when
+  ## never measured.
+  if estimate.ioWaitPermille.len == 0: 0'u32
+  else: uint32(conservative(estimate.ioWaitPermille))
+
+proc learnedIoClass*(estimate: CpuShapeEstimate;
+                     heavyRateBytes: uint64): IoClass =
+  ## The learned I/O class: io-heavy when the conservative rate is above
+  ## ``heavyRateBytes`` (`admission.io-heavy-rate`) or the conservative
+  ## wait share above one half; normal otherwise, and normal when nothing
+  ## was learned. Never exclusive-io: exclusivity is a declaration.
+  if estimate.ioRates.len > 0 and
+      estimate.conservativeIoRateBytes() > heavyRateBytes:
+    return ioHeavy
+  if estimate.ioWaitPermille.len > 0 and
+      estimate.conservativeIoWaitPermille() > 500'u32:
+    return ioHeavy
+  ioNormal
+
+proc hasIoShape*(estimate: CpuShapeEstimate): bool =
+  estimate.ioShapes.len > 0
+
+proc ioShape*(estimate: CpuShapeEstimate): IoShape =
+  ## Per point, the conservative quantile over the folded I/O shapes.
+  for k in 0 ..< ShapePoints:
+    var column: seq[uint64] = @[]
+    for s in estimate.ioShapes:
+      column.add(uint64(s[k]))
+    if column.len > 0:
+      result[k] = uint32(conservative(column))
 
 proc hasShape*(estimate: CpuShapeEstimate): bool =
   estimate.shapes.len > 0

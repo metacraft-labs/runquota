@@ -1,4 +1,4 @@
-## M13b gate, the end-to-end half: the REAL ``runquotad`` publishes the
+## Published stats table gate, the end-to-end half: the REAL ``runquotad`` publishes the
 ## current aggregate for a stats key as it folds in a run's results, and a
 ## real client reads its admission estimate from the segment with ZERO
 ## SYSCALLS.
@@ -7,7 +7,9 @@
 ## socket, a real lease taken and finished through the shipped client
 ## library, the segment the daemon really wrote, and — for the syscall
 ## clause — the KERNEL's own counter rather than a number this code
-## maintains.
+## maintains. The daemon's CPU pressure input is pinned to a zero-pressure
+## file through its supported ``--cpu-pressure-file`` override, so the result
+## does not depend on the shared host's load.
 ##
 ## THREE OF THE FOUR CLAUSES HERE ARE REFUSAL- OR DEGRADATION-SHAPED, and
 ## each is asserted where the code does the dangerous thing rather than
@@ -49,6 +51,7 @@ import runquota_stats_table
 
 from shm_lease/syscount import syscallCountAvailable, unixSyscallCount
 import daemon_binary
+import pinned_cpu_pressure
 import scratch_root
 import daemon_endpoint
 
@@ -153,6 +156,9 @@ type DaemonHandle = object
 proc startDaemon(socketPath: string; extraArgs: openArray[string];
                  capture = true): DaemonHandle =
   var args = @["--socket", socketPath]
+  # Pinned in a per-process temp directory rather than beside the socket,
+  # whose directory is the endpoint's.
+  args.add(pinnedCpuPressureArgs())
   # CAPTURE IS TURNED ON unless the case says otherwise: it is off by
   # default (it costs more than the measurement budget allows), and these
   # cases read what the daemon records. A case that passes
@@ -165,7 +171,7 @@ proc startDaemon(socketPath: string; extraArgs: openArray[string];
   for _ in 0 ..< 400:
     if endpointIsBound(socketPath): break
     sleep(25)
-  # EXACTLY THREE STARTUP LINES, still. M13b appends its report to the
+  # EXACTLY THREE STARTUP LINES, still. The stats table appends its report to the
   # listening line rather than printing a fourth, because the startup output
   # is consumed by count and a reader that guessed wrong would block.
   let startupLines = readRequiredStartupLines(process, 3, "t_stats_table_publication")
@@ -222,7 +228,7 @@ proc waitForPublished(path, statsKey: string; timeoutMs: int;
   false
 
 proc socketPeakFor(client: var RunQuotaClient; statsKey: string): uint64 =
-  ## THE ANSWER OF RECORD. What M13a's socket read says about the same key,
+  ## THE ANSWER OF RECORD. What the query interface's socket read says about the same key,
   ## which is what the published entry has to equal.
   let answer = client.queryStats(statsSubjectDistribution, statsKey = statsKey)
   for entry in answer.distributions:

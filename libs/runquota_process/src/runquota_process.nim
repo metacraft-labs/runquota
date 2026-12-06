@@ -33,6 +33,23 @@ export processTypes, enforcement, job_priority, qos_priority
 
 const libraryName* = "runquota_process"
 
+proc sampling(child: LaunchedProcess): bool =
+  ## Whether the launch reads its tree at the profile cadence: for a CPU
+  ## profile, the sizing memory profile, or the I/O series.
+  child.profiles or child.sizingData or child.ioSeries
+
+proc ioReadingOf(sample: HostProcessTreeTelemetrySample): IoReading =
+  ## A tree reading's I/O figures, as the profile sampler takes them.
+  IoReading(known: sample.ioKnown, bytes: sample.ioBytes,
+    waitKnown: sample.ioWaitKnown, waitMicros: sample.ioWaitMicros)
+
+proc finalIoReading(io: IoTotals): IoReading =
+  ## The tree's I/O total at the reap, which closes the I/O series' tail as
+  ## the `wait4` CPU total closes the profile's. On Linux it is the same
+  ## task I/O accounting the series reads; on macOS the root's own bytes,
+  ## below the series' sum, so the sampler's clamp leaves the tail as read.
+  IoReading(known: io.known, bytes: io.readBytes + io.writeBytes)
+
 when defined(posix):
   # THE DISPOSITIONS THIS PROCESS INHERITED, recorded before the Nim runtime
   # replaces them. The runtime installs a SIGINT handler while it starts
@@ -680,7 +697,13 @@ when defined(windows):
     )
 
   proc readJobAccounting(job: Handle; userMicros, kernelMicros: var uint64;
-                         processCount: var uint32) =
+                         processCount: var uint32; io: var IoTotals) =
+    ## The Job Object's CPU, process count and I/O for the WHOLE tree.
+    ## ``io`` is ``IoInfo.ReadTransferCount`` / ``WriteTransferCount``: the
+    ## bytes every process of the job passed to read and write calls
+    ## (https://learn.microsoft.com/windows/win32/api/winnt/ns-winnt-io_counters),
+    ## which on Windows include file-cache hits and non-disk handles. It is
+    ## the figure the platform gives, unknown when the query fails.
     var info: JobBasicAndIoAccountingW
     var ret: int32 = 0
     if queryInformationJobObject(
@@ -698,6 +721,8 @@ when defined(windows):
       if info.BasicInfo.TotalKernelTime > 0:
         kernelMicros = uint64(info.BasicInfo.TotalKernelTime div 10)
       processCount = uint32(max(int32(0), info.BasicInfo.TotalProcesses))
+      io = IoTotals(known: true, readBytes: info.IoInfo.ReadTransferCount,
+        writeBytes: info.IoInfo.WriteTransferCount)
 
   proc applyMemoryCapHard*(job: Handle; capBytes: uint64) =
     ## `kill` mode's enforced half: a job-wide commit limit
@@ -1347,14 +1372,15 @@ when defined(posix):
     ## What neither can see is a descendant re-parented away before it was
     ## waited for; see `runquota_core/cpu_profile`.
     when defined(macosx):
-      # `sizing-data`: LOOK AT THE EXIT WITHOUT CONSUMING IT, read the
+      # EVERY FINISH: LOOK AT THE EXIT WITHOUT CONSUMING IT, read the
       # zombie's IO counters, then reap it below as always (Linux takes
-      # the counters from the `wait4` below instead). `waitid` with
+      # the counters from the `wait4` below instead). One `waitid` and one
+      # `proc_pid_rusage` per launch, at its end. `waitid` with
       # `WNOWAIT` leaves the child waitable, so the `wait4` that follows
       # returns at once with the same status and the rusage.
       # The cap's watch reads the root's high-water mark from the same
       # zombie: its own peak, however short, and however soon it exited.
-      let wantIo = child.sizingData and not child.ioTotals.known
+      let wantIo = not child.ioTotals.known
       let wantPeak = child.memoryCap.active and not child.memoryCap.rootPeakRead
       if wantIo or wantPeak:
         var info: SigInfo
@@ -1411,8 +1437,9 @@ when defined(posix):
       child.rusageMajorFaults = uint64(max(0'i64, int64(usage.ru_majflt)))
       child.reapMonoMillis = getMonoTime().ticks div 1_000_000
       when defined(linux):
-        # `sizing-data`: the tree's storage bytes are in the same rusage.
-        if child.sizingData and not child.ioTotals.known:
+        # The tree's storage bytes are in the same rusage: every finish
+        # carries them, whatever `sizing-data` says.
+        if not child.ioTotals.known:
           child.ioTotals = ioTotalsFromRusage(usage)
 
   proc buildCompletion(child: LaunchedProcess; status: cint; elapsedMillis: uint64;
@@ -1445,17 +1472,19 @@ when defined(posix):
         majorPageFaults: child.rusageMajorFaults,
         durationMillis: uint64(max(0'i64,
           child.reapMonoMillis - child.launchMonoMillis)))
-      if child.profiles or child.sizingData:
+      if child.sampling:
         var sampler = child.profileSampler
         sampler.finish(child.reapMonoMillis - child.launchMonoMillis,
-          result.totals.totalCpuMicros)
+          result.totals.totalCpuMicros,
+          finalIo = child.ioTotals.finalIoReading())
         if child.profiles:
           result.cpuProfile = sampler.profile()
         result.memoryProfileMiB = sampler.memoryProfileMiB()
         if child.sizingData:
           result.memoryProfile = sampler.memoryProfile()
-    if child.sizingData:
-      result.io = child.ioTotals
+        if child.ioSeries:
+          result.ioProfile = sampler.ioProfile()
+    result.io = child.ioTotals
     if child.memoryCap.active:
       result.memoryCapBytes = child.memoryCap.capBytes
       result.memoryCapProblem = child.memoryCap.problem
@@ -1570,11 +1599,30 @@ when defined(windows):
     (child.winStdoutClosed and child.winStderrClosed) or
       epochTime() - child.doneSeconds >= winLingeringPipeDrainSeconds
 
+  proc winSampleProfile(child: var LaunchedProcess) =
+    ## The I/O series' reading when it is due: one Job Object query, whose
+    ## CPU and I/O counts are the whole tree's so far.
+    if not child.ioSeries or child.winJobHandle == 0:
+      return
+    let sinceLaunch = getMonoTime().ticks div 1_000_000 -
+      child.launchMonoMillis
+    if not child.profileSampler.due(sinceLaunch):
+      return
+    var userMicros, kernelMicros = 0'u64
+    var processCount = 0'u32
+    var io: IoTotals
+    readJobAccounting(Handle(child.winJobHandle), userMicros, kernelMicros,
+      processCount, io)
+    if io.known:
+      child.profileSampler.observe(sinceLaunch, userMicros + kernelMicros,
+        io = ioReading(io.readBytes + io.writeBytes))
+
   proc winSampleTelemetry(child: var LaunchedProcess; force = false) =
     # Windows: sample the live process tree's RSS / process count via the
     # Windows host backend, throttled to ~10Hz like the POSIX path. Peak RSS
     # cannot be read after the tree exits, so callers must sample while it is
     # still alive.
+    child.winSampleProfile()
     if not child.treeSampling:
       return
     let now = epochTime()
@@ -1767,7 +1815,16 @@ when defined(windows):
   proc launchWindowsProcess(spec: CommandSpec): LaunchedProcess =
     if spec.argv.len == 0:
       raise newException(ValueError, "empty argv")
-    let treeSampling = measureTreeSampling in clientMeasurements()
+    let windowsMeasurements = clientMeasurements()
+    let treeSampling = measureTreeSampling in windowsMeasurements
+    # THE I/O SERIES FROM THE JOB OBJECT: its accounting is cumulative for
+    # the whole tree (exited members included), so one query per profile
+    # interval is the tree's reading. No CPU profile is taken here: the
+    # `profiles` measurement stays Linux and macOS.
+    let windowsIoSeries = measureIoSeries in windowsMeasurements
+    var windowsSampler = initCpuProfileSampler()
+    if windowsIoSeries:
+      windowsSampler.start(0'i64)
     let cwd = if spec.cwd.len > 0: spec.cwd else: getCurrentDir()
     let prepared = prepareWindowsArgv(spec.argv)
     let cmdLine = buildWindowsCommandLine(prepared.argv)
@@ -1842,7 +1899,7 @@ when defined(windows):
         # exists before any process does.
         applyJobPriorityClass(job, BELOW_NORMAL_PRIORITY_CLASS)
 
-    # Windows design of RunQuota-Memory-Caps.md: `kill` mode sets both the
+    # The Windows memory-cap design: `kill` mode sets both the
     # hard limit (so an over-cap commit fails immediately) and a
     # notification at the same threshold -- the watcher's actual,
     # guaranteed trigger. `advisory` mode and a lifted run
@@ -1924,6 +1981,9 @@ when defined(windows):
       lastTelemetrySampleSeconds: 0.0,
       procRoot: procRootFromEnvironment(),
       treeSampling: treeSampling,
+      ioSeries: windowsIoSeries,
+      profileSampler: windowsSampler,
+      launchMonoMillis: getMonoTime().ticks div 1_000_000,
       info: LaunchResult(
         processId: processId,
         processGroupId: processId,
@@ -2096,6 +2156,11 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
     # there). Inert
     # elsewhere.
     let sizingData = measureSizingData in measurements and
+      (defined(linux) or defined(macosx))
+    # THE I/O SERIES where the tree's I/O can be read at the profile
+    # cadence: Linux `/proc/<pid>/io`, macOS `proc_pid_rusage` (Windows
+    # reads it from the Job Object, `winLaunch`).
+    let ioSeries = measureIoSeries in measurements and
       (defined(linux) or defined(macosx))
 
     # Everything the child needs between fork and exec is composed here, while
@@ -2537,12 +2602,13 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
              else: "the root could not be read")
           close(memoryCap.tracker)
     var sampler = initCpuProfileSampler()
-    if profiles or sizingData:
+    if profiles or sizingData or ioSeries:
       # The profile's clock starts at 0, the launch.
       sampler.start(0'i64)
     LaunchedProcess(
       pid: int(pid),
       processGroupId: pgid,
+      ownsProcessGroup: spec.createProcessGroup,
       stdoutFd: int(stdoutPipe[0]),
       stderrFd: int(stderrPipe[0]),
       exitWatchFd: openExitWatch(int(pid)),
@@ -2563,6 +2629,7 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
       treeSampling: treeSampling,
       profiles: profiles,
       sizingData: sizingData,
+      ioSeries: ioSeries,
       profileSampler: sampler,
       launchMonoMillis: getMonoTime().ticks div 1_000_000,
       info: LaunchResult(
@@ -2685,6 +2752,13 @@ proc buildCompletion(child: LaunchedProcess; timedOut: bool): ProcessCompletion 
       child.telemetrySource)
     when defined(linux):
       classifyMemoryCap(child, result)
+      # A TREE IN A LEAF OF ITS OWN: the leaf's `io.stat` counts every
+      # process that ran there, a descendant re-parented away from the
+      # launcher included, but a write only once writeback submits it; the
+      # rusage counted it when it was dirtied. Where the io controller
+      # reaches the leaf, the larger of each (`combineIo`). Read here,
+      # before `close` removes the leaf.
+      result.io = combineIo(result.io, readLeafIo(child.cgroupTarget))
     else:
       result.memoryCapBytes = child.memoryCapBytes
   elif defined(windows):
@@ -2721,6 +2795,14 @@ proc buildCompletion(child: LaunchedProcess; timedOut: bool): ProcessCompletion 
         maxRssBytes: child.peakResidentMemoryBytes,
         majorPageFaults: 0'u64,
         durationMillis: result.elapsedMillis)
+    # The tree's I/O from the same Job Object query: every finish carries it.
+    result.io = child.ioTotals
+    if child.ioSeries and child.profileSampler.started:
+      var sampler = child.profileSampler
+      sampler.finish(int64(result.elapsedMillis),
+        child.rusageUserMicros + child.rusageSysMicros,
+        finalIo = child.ioTotals.finalIoReading())
+      result.ioProfile = sampler.ioProfile()
     if not timedOut and child.waitStatus >= 0:
       result.exited = true
       result.exitCode = child.waitStatus
@@ -2786,7 +2868,7 @@ proc pollCompletion*(child: var LaunchedProcess): bool =
       # costs one walk of the tree per interval and nothing in between.
       let sinceLaunch = getMonoTime().ticks div 1_000_000 -
         child.launchMonoMillis
-      let profileDue = (child.profiles or child.sizingData) and
+      let profileDue = child.sampling and
         child.profileSampler.due(sinceLaunch)
       # A CAPPED TREE IS READ AT THE SAME CADENCE, on the same rule (not at
       # the first poll, then once per interval), from its tracker: kernel
@@ -2815,7 +2897,8 @@ proc pollCompletion*(child: var LaunchedProcess): bool =
         inc child.treeWalks
         let sample =
           when defined(linux):
-            sampleLinuxProcessTreeTelemetry(child.procRoot, uint64(child.pid))
+            sampleLinuxProcessTreeTelemetry(child.procRoot, uint64(child.pid),
+              withIo = child.ioSeries and profileDue)
           else:
             sampleMacosProcessTreeTelemetry(uint64(child.pid))
         if treeDue:
@@ -2826,10 +2909,11 @@ proc pollCompletion*(child: var LaunchedProcess): bool =
               child.peakResidentMemoryBytes = sample.residentMemoryBytes
             if sample.processCount > child.processCount:
               child.processCount = sample.processCount
-        if (child.profiles or child.sizingData) and
+        if child.sampling and
             sample.diagnostic.code == diagOk and sample.cumulativeCpuKnown:
           child.profileSampler.observe(sinceLaunch,
-            sample.cumulativeCpuTimeMicros, sample.residentMemoryBytes)
+            sample.cumulativeCpuTimeMicros, sample.residentMemoryBytes,
+            io = (if child.ioSeries: sample.ioReadingOf() else: IoReading()))
         # A JOB'S PEAK IS ITS TREE'S SUM. With `sizing-data` on, every walk
         # the memory profile takes also raises the finish's peak, so sizing
         # sees four 1-GiB processes running together as 4 GiB even with
@@ -2923,7 +3007,7 @@ proc pollCompletion*(child: var LaunchedProcess): bool =
         var kernelMicros = 0'u64
         var jobProcessCount = 0'u32
         readJobAccounting(Handle(child.winJobHandle), userMicros, kernelMicros,
-          jobProcessCount)
+          jobProcessCount, child.ioTotals)
         child.rusageKnown = true
         child.rusageUserMicros = userMicros
         child.rusageSysMicros = kernelMicros
@@ -2992,12 +3076,28 @@ proc endJobLeftovers*(child: LaunchedProcess;
     discard exitCode
     false
 
+when defined(posix):
+  proc signalsOwnGroup(child: LaunchedProcess): bool =
+    ## Whether a cancel of `child` signals its process group: only when the
+    ## launch created that group. A launch that made none shares the
+    ## launcher's group, and signalling it would end the launcher, its
+    ## other children and, for an interactive launch, the user's shell job:
+    ## a supervisor ends the tree it launched, never itself. A group equal
+    ## to the caller's own is refused in any case: whatever recorded it,
+    ## signalling it signals the caller.
+    child.ownsProcessGroup and child.processGroupId > 0 and
+      Pid(child.processGroupId) != getpgrp()
+
 proc terminate*(child: var LaunchedProcess) =
+  ## Ask the launched tree to end (SIGTERM on POSIX). The tree's process
+  ## group when the launch made one; otherwise the child alone, since
+  ## POSIX has no gentle signal for a cgroup (a cap leaf is killed by
+  ## `killNow`). Windows terminates the tree's Job Object.
   when defined(posix):
     child.cancelSent = true
-    if child.processGroupId > 0:
+    if child.signalsOwnGroup:
       discard kill(Pid(-child.processGroupId), SIGTERM)
-    elif child.pid > 0:
+    elif child.pid > 0 and not child.doneFlag:
       discard kill(Pid(child.pid), SIGTERM)
   elif defined(windows):
     # Windows: terminate the whole tree by terminating its Job Object. If the
@@ -3011,12 +3111,20 @@ proc terminate*(child: var LaunchedProcess) =
       winTerminateLeader(child)
 
 proc killNow*(child: var LaunchedProcess) =
+  ## End the launched tree at once (SIGKILL on POSIX). The tree's process
+  ## group when the launch made one. Otherwise the child, and on Linux the
+  ## cap leaf the tree was placed in, which holds that tree alone, through
+  ## its `cgroup.kill`, so descendants that left the child are ended too.
+  ## Windows terminates the tree's Job Object.
   when defined(posix):
     child.cancelSent = true
-    if child.processGroupId > 0:
+    if child.signalsOwnGroup:
       discard kill(Pid(-child.processGroupId), SIGKILL)
-    elif child.pid > 0:
-      discard kill(Pid(child.pid), SIGKILL)
+    else:
+      when defined(linux):
+        discard killCapLeaf(child.cgroupTarget)
+      if child.pid > 0 and not child.doneFlag:
+        discard kill(Pid(child.pid), SIGKILL)
   elif defined(windows):
     # Windows: hard-kill via Job Object termination (same effect as terminate
     # since TerminateJobObject is unconditional).
@@ -3570,7 +3678,7 @@ proc nextWaitMillis*(child: LaunchedProcess; timeout: int): int =
     if child.treeSampling:
       result.consider((max(child.lastTelemetrySampleSeconds,
         child.startedSeconds) + treeSampleIntervalSeconds - now) * 1000.0)
-    if child.profiles or child.sizingData:
+    if child.sampling:
       let sinceLaunch = getMonoTime().ticks div 1_000_000 -
         child.launchMonoMillis
       if child.profileSampler.started:
@@ -3712,7 +3820,7 @@ proc waitForCompletion*(child: var LaunchedProcess; timeout = -1): ProcessComple
           var kernelMicros = 0'u64
           var jobProcessCount = 0'u32
           readJobAccounting(Handle(child.winJobHandle), userMicros,
-            kernelMicros, jobProcessCount)
+            kernelMicros, jobProcessCount, child.ioTotals)
           child.rusageKnown = true
           child.rusageUserMicros = userMicros
           child.rusageSysMicros = kernelMicros
@@ -3809,8 +3917,8 @@ proc close*(child: var LaunchedProcess) =
 
 proc finishSizing*(completion: ProcessCompletion): FinishSizing =
   ## The sizing figures a finish carries for this completion: the memory
-  ## profile and the IO bytes when the launch took them (`sizing-data`),
-  ## absent otherwise. ``after`` is the caller's to declare: only a client
+  ## profile when the launch took it (`sizing-data`), and the IO bytes,
+  ## which every launch takes. ``after`` is the caller's to declare: only a client
   ## that knows its graph can.
   FinishSizing(memoryProfile: completion.memoryProfile, io: completion.io,
-    afterKnown: false, afterLeases: @[])
+    afterKnown: false, afterLeases: @[], ioProfile: completion.ioProfile)

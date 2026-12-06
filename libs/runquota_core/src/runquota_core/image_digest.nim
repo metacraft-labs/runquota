@@ -6,9 +6,8 @@
 ## started compares CONTENT, not names. The daemon digests its own image when
 ## it starts, before an installer can rename the file aside, and a client
 ## digests the ``runquotad`` it would launch; ``RetireDaemon`` carries the
-## client's digest and the daemon compares it with its own
-## (reprobuild-specs/RunQuota-Host-Configuration.md, "A daemon from another
-## build makes way").
+## client's digest and the daemon compares it with its own, so a daemon
+## from another build can make way for the one the client would start.
 ##
 ## Both sides call this one proc, so they cannot compute the identity two
 ## different ways.

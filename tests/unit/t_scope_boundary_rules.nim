@@ -1,4 +1,4 @@
-## M13c: the scope rules themselves — the rendezvous directory's mode and
+## Host-wide and per-user scopes: the scope rules themselves — the rendezvous directory's mode and
 ## ownership, the two DIFFERENT segment modes, and the host-wide identity
 ## path.
 ##
@@ -56,9 +56,8 @@ useHostEndpointScope()
 #
 # The SEGMENT cases that put a file on disk and read its mode are NOT
 # restricted. On Windows a segment's mode is the projection of its DACL onto
-# owner / group / everybody else (`runquota_ipc/segment_mode`, and
-# `RunQuota-Shared-Memory-Structures.md` §"Segment files and their mode on
-# Windows"), so the same modes are set there and the same refusals are
+# owner / group / everybody else (`runquota_ipc/segment_mode`), so the same
+# modes are set there and the same refusals are
 # required of the same `segmentTrust`; ownership is compared as a SID. The
 # segment-scope constants and the host identity cases run everywhere.
 
@@ -149,7 +148,7 @@ when defined(posix):
       # umask 0 an unfixed creation path produces a 0777 rendezvous
       # directory, which is the whole defect, in one line.
       #
-      # M13d: 0750 and not 0700. The rendezvous is SHARED -- a private mode
+      # The shared endpoint: 0750 and not 0700. The rendezvous is SHARED -- a private mode
       # on it locks out every user but one, which is the same defect as
       # running a daemon per user. What must never happen is group- or
       # other-WRITABLE, and that is asserted separately below so a future

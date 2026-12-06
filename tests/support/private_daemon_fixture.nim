@@ -1,6 +1,5 @@
 ## A REAL `runquotad` ON A PRIVATE SCRATCH ENDPOINT, for the tests of the
-## shared per-user daemon (reprobuild-pm `spec/RunQuota-Host-Configuration.md`,
-## "The shared per-user daemon (POSIX)"): `t_idle_exit`, `t_lifetime_lock` and
+## shared per-user daemon on POSIX: `t_idle_exit`, `t_lifetime_lock` and
 ## `t_socket_activation`, and by the other POSIX integration tests that need a
 ## private daemon of their own.
 ##
@@ -26,6 +25,7 @@ when defined(posix):
   import std/[os, osproc, posix, streams, strtabs, strutils, tempfiles]
 
   import daemon_binary
+  import user_namespaces
 
   type
     LockState* = enum
@@ -51,10 +51,22 @@ when defined(posix):
   const IsolationKeys* = ["RUNQUOTA_ENDPOINT_SCOPE", "RUNQUOTA_ENDPOINT_OWNER_UID",
     "RUNQUOTA_ENDPOINT_GROUP", "RUNQUOTA_SOCKET", "RUNQUOTA_USER_ENDPOINT_DIR",
     "RUNQUOTA_EXIT_WITH_PARENT", "RUNQUOTA_EXIT_WITH_PARENT_PID",
-    "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"]
+    "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES", "RUNQUOTA_PARENT_LEASE",
+    "RUNQUOTA_STRICT"]
     ## Removed from every child's environment before the fixture sets its
     ## own: an inherited value of any of them would point the daemon at
     ## something other than the scratch endpoint, or change its lifetime.
+    ## `RUNQUOTA_PARENT_LEASE` is set for everything inside a leased step
+    ## (`runquota run`, as a host's step admission starts the suite): a
+    ## launcher that inherits it believes it runs inside another daemon's
+    ## lease and places nothing, so a placement test would judge the
+    ## outer step instead of its own launch. A test about nesting sets it
+    ## itself, after this.
+    ## `RUNQUOTA_STRICT` is exported into agent sessions (the `ai` harness
+    ## sets it): a client that inherits it refuses where the specified
+    ## default warns and runs the command unleased, so a case about that
+    ## default would judge the caller's session instead. A case about
+    ## strict behaviour sets it itself, after this.
 
   proc prerequisite*(condition: bool; message = "fixture prerequisite failed") =
     ## Always active, in every build mode; raises so the test's own `defer`s
@@ -136,7 +148,9 @@ when defined(posix):
     ## as it was before the pressure gate (and makes no reclaimed grant), so
     ## a widening test does not pass or fail with the shared host's own CPU
     ## pressure. A test about the gate writes the file (or passes its own
-    ## `--cpu-pressure-file`, which comes later and wins).
+    ## `--cpu-pressure-file`, which comes later and wins). The I/O pressure
+    ## signal likewise (`--io-pressure-file`, `root/io-pressure`): an I/O
+    ## gate test writes it; every other test reads no host disk pressure.
     result = @["--socket", socket,
       "--host-config", root / "host.toml",
       "--host-identity-file", root / "host-id",
@@ -144,7 +158,8 @@ when defined(posix):
       "--no-write-stats",
       "--ambient-sample-interval-millis", "0",
       "--memory-pressure-source", "unavailable",
-      "--cpu-pressure-file", root / "cpu-pressure"]
+      "--cpu-pressure-file", root / "cpu-pressure",
+      "--io-pressure-file", root / "io-pressure"]
     for arg in extra: result.add(arg)
 
   proc launch*(root, socket: string; env: StringTableRef;
@@ -213,11 +228,16 @@ when defined(posix):
 
   proc launchOwned*(root, socket: string; env: StringTableRef;
                     args: openArray[string]; launcher: openArray[string] = [];
-                    what = "the daemon"; budgetMillis = 30_000): Process =
+                    what = "the daemon"; budgetMillis = 30_000;
+                    primaryGroup = false): Process =
     ## Starts `runquotad` with `args` (the full argument list, normally from
     ## `daemonArgs`) and waits until it has bound `socket`. `launcher`, when
     ## given, is a command the daemon is started under (`unshare ...`): the
-    ## daemon's path and `args` are appended to it.
+    ## daemon's path and `args` are appended to it. `primaryGroup` starts
+    ## that whole command through `user_namespaces.underPrimaryGroup`, as a
+    ## launcher that maps subordinate ids must be (`newuidmap(1)` refuses a
+    ## real gid other than the account's primary group); the returned
+    ## process is still the launcher's, which `exec`s the daemon.
     ##
     ## THE HELPER OWNS THE DAEMON UNTIL IT RETURNS. No `defer` of the caller
     ## can stop a daemon before the helper has handed it back, so anything
@@ -226,8 +246,7 @@ when defined(posix):
     ## binary refused by `daemon_binary`, or a Defect -- stops it here and
     ## removes `root` while the exception propagates. Before this, the
     ## per-suite POSIX helpers raised from the wait and left the daemon
-    ## running with its scratch root in place (reprobuild-pm
-    ## `issues/2026-11-20-posix-daemon-fixtures-leak-a-running-daemon-when-the-bind-wait-times-out.md`);
+    ## running with its scratch root in place;
     ## `windows_daemon_fixture.launchOwned` is the Windows counterpart.
     ##
     ## A `finally` guarded by a flag rather than `except CatchableError`, so
@@ -236,14 +255,13 @@ when defined(posix):
     var bound = false
     try:
       let daemon = daemonPath()
-      result =
-        if launcher.len == 0:
-          startProcess(daemon, env = env, args = args,
-            options = {poStdErrToStdOut})
-        else:
-          startProcess(launcher[0], env = env,
-            args = launcher[1 .. ^1] & @[daemon] & @args,
-            options = {poStdErrToStdOut})
+      var command = @launcher & @[daemon] & @args
+      if primaryGroup:
+        let switched = underPrimaryGroup(command)
+        prerequisite switched.refused.len == 0, switched.refused
+        command = switched.command
+      result = startProcess(command[0], env = env, args = command[1 .. ^1],
+        options = {poStdErrToStdOut})
       prerequisite awaitSocket(result, socket, budgetMillis),
         result.startupContext(what & " did not bind " & socket)
       bound = true

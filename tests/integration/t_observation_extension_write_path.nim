@@ -1,10 +1,11 @@
-## M17's enabling half: a CLIENT declares its own extension and attaches
-## rows to its own executions, over the socket.
+## The enabling half of a product-owned action extension table: a CLIENT
+## declares its own extension and attaches rows to its own executions, over
+## the socket.
 ##
-## WHY THIS EXISTS AT ALL, AND IT IS A FINDING ABOUT M12. M12 built the
-## extension mechanism as a STORE API and gated it against a synthetic
-## extension declared in the daemon's own process. M13a then gave extension
-## rows a way OUT over the socket and none in. A real product cannot use an
+## WHY THIS EXISTS AT ALL, AND IT IS A FINDING ABOUT THE EXTENSION
+## MECHANISM. It was built as a STORE API and gated against a synthetic
+## extension declared in the daemon's own process. The query interface then
+## gave extension rows a way OUT over the socket and none in. A real product cannot use an
 ## in-process API: `runquotad` is the only sanctioned reader and the only
 ## writer, and no client may open the database file -- so before this file's
 ## subject existed, the only route for a product to populate its own
@@ -14,7 +15,10 @@
 ##
 ## NO MOCKS. Every arm runs the real ``runquotad`` binary over a real
 ## Unix-domain socket, through the real RQSP client library, against the
-## real SQLite store the daemon wrote.
+## real SQLite store the daemon wrote. The one stand-in is the CPU pressure
+## input, pinned to a zero-pressure file through the daemon's supported
+## `--cpu-pressure-file` override so the result does not depend on the
+## shared host's load.
 ##
 ## MOST OF WHAT IS ASSERTED HERE IS A REFUSAL, deliberately. The write path
 ## is one-way: a refused row is never reported to its sender, so the only
@@ -36,6 +40,7 @@ import runquota_core
 import runquota_observation_store
 import runquota_protocol
 import daemon_binary
+import pinned_cpu_pressure
 import scratch_root
 import daemon_endpoint
 
@@ -83,7 +88,8 @@ proc startDaemon(socketPath, identityFile: string): DaemonHandle =
              # Capture is off by default (it costs more than the
              # measurement budget allows); this test reads what it records.
              "--measurement", "capture=on",
-             "--ambient-sample-interval-millis", "0"],
+             "--ambient-sample-interval-millis", "0"] &
+      pinnedCpuPressureArgs(identityFile.parentDir),
     options = {poStdErrToStdOut})
   for _ in 0 ..< 400:
     if endpointIsBound(socketPath): break

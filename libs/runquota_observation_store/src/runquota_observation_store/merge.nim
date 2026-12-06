@@ -1,12 +1,12 @@
 ## Merge: the append-only union of two observation stores.
 ##
-## Normative specification:
-## ``reprobuild-specs/RunQuota-Observation-Store.md`` §"Merge And The
-## Company-Wide Knowledge Base", and OS-7. It is also the fourth and last
-## limb of OS-5 — RunQuota manages extension registration, migration,
-## retention cascade and MERGE — the three others having landed in M12.
+## Merging local stores into a company-wide knowledge base must be
+## idempotent and order-independent. It is also the fourth and last limb
+## of the opaque-extensions rule — RunQuota manages extension
+## registration, migration, retention cascade and MERGE — the three others
+## having landed with the extension mechanism.
 ##
-## Every row is an immutable fact about a completed event (OS-3), so the
+## Every row is an immutable fact about a completed event, so the
 ## merge is a join-semilattice over sets of rows and has NO conflict
 ## resolution: two facts with the same key are the same fact. That is what
 ## makes ``insert or ignore`` the whole algorithm rather than a shortcut,
@@ -42,7 +42,7 @@
 ##   read path from ``readExtensionColumns`` or from ``query.nim`` into
 ##   that table.
 ## * **A merge without the host and hardware dimension is REFUSED**, before
-##   anything is written. OS-6: durations pooled across unknown hardware
+##   anything is written. Statistics must be hardware-qualified: durations pooled across unknown hardware
 ##   are not a weaker statistic, they are a misleading one. The check is on
 ##   the SOURCE, because the destination's dimension is its own business
 ##   and the rows arriving are the ones that would be unqualifiable.
@@ -101,6 +101,10 @@ type
     hostsAdded*: int64
     hostProfilesAdded*: int64
     runsAdded*: int64
+    runEndsAdded*: int64
+      ## ``run_ends`` rows (schema 10). A run's end record travels with the
+      ## run, or the merged run would read as whatever its registration row
+      ## said, which is ``complete`` for every daemon-backed run.
     executionsAdded*: int64
     cpuProfilesAdded*: int64
     memoryProfilesAdded*: int64
@@ -116,8 +120,8 @@ type
 
 const
   mergedSpineTables* = [
-    "hosts", "host_profiles", "runs", "executions", "execution_cpu_profiles",
-    "execution_memory_profiles", "ambient_samples"]
+    "hosts", "host_profiles", "runs", runEndsTable, "executions",
+    "execution_cpu_profiles", "execution_memory_profiles", "ambient_samples"]
     ## In foreign-key order, parents first. ``extension_registry`` is
     ## absent by decision, not by omission — see the module comment.
 
@@ -192,7 +196,7 @@ proc hostDimensionDetail*(sourcePath: string): string =
   ## refusal.
   ##
   ## Three distinct failures, because they are three distinct ways to lose
-  ## OS-6 and a reader of the refusal needs to know which one happened.
+  ## the hardware qualification and a reader of the refusal needs to know which one happened.
   let sourceTables = linesOf(sourcePath,
     "select name from sqlite_master where type = 'table';")
   for table in mergedSpineTables:
@@ -420,7 +424,7 @@ proc mergeObservationStore*(destination: ObservationStore;
   if dimension.len > 0:
     # REFUSED BEFORE ANYTHING IS WRITTEN. A partial merge that stopped on
     # the first unqualifiable row would have already pooled the rows before
-    # it, and OS-6 is about the aggregate rather than about the row.
+    # it, and hardware qualification is about the aggregate rather than about the row.
     result.outcome = moRefusedNoHostDimension
     result.detail = dimension
     return
@@ -515,6 +519,7 @@ proc mergeObservationStore*(destination: ObservationStore;
     of "hosts": result.hostsAdded = added
     of "host_profiles": result.hostProfilesAdded = added
     of "runs": result.runsAdded = added
+    of runEndsTable: result.runEndsAdded = added
     of "executions": result.executionsAdded = added
     of "execution_cpu_profiles": result.cpuProfilesAdded = added
     of "execution_memory_profiles": result.memoryProfilesAdded = added

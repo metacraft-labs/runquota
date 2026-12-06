@@ -87,7 +87,7 @@
 import ../../../tests/support/reasoned_skip
 
 when not defined(posix):
-  import std/[strutils, unittest]
+  import std/[monotimes, times, strutils, unittest]
 
   import runquota_cli_support/nix_hook
 
@@ -102,7 +102,7 @@ when not defined(posix):
     test "wire format, widths, locks, requester, privilege drop":
       skipBecause("the build hook runs only on POSIX; here the verb refuses, which the \"platform\" suite asserts")
 else:
-  import std/[os, osproc, posix, streams, strtabs, strutils, tables, tempfiles,
+  import std/[monotimes, os, osproc, posix, streams, strtabs, strutils, tables, tempfiles,
     times, unittest]
 
   import runquota_cli_support/nix_hook
@@ -906,18 +906,104 @@ else:
         require cint(accepted) >= 0
         # The listening socket carries the same name but has no peer; it must
         # not count as a second connection.
-        let started = epochTime()
-        let found = findRequester(getCurrentProcessId())
-        let tookMillis = int((epochTime() - started) * 1000)
-        echo "requester lookup: ", tookMillis, " ms (", found.how, ")"
-        # Bounded: the process walk stops at `RequesterLookupMillis`; the
-        # socket queries before it are single kernel calls.
-        check tookMillis < 4 * RequesterLookupMillis
+        #
+        # WHO, NOT HOW FAST. `accept` returning is the event that the client
+        # is connected; from there the lookup has no deadline here (a negative
+        # budget), and every step of its process walk is slowed by an injected
+        # 1 ms. With the production budget this case failed on a host at load
+        # 150 ("no client process found within 200 ms") and, with the delay,
+        # fails on any host; the budget is the next case's subject, with a
+        # clock it controls.
+        let found = findRequester(getCurrentProcessId(), budgetMillis = -1,
+          beforeStep = proc () = discard posix.usleep(1_000))
+        echo "requester lookup: ", found.how
         check found.pid == client.processID
         check found.group == "the-client-group"
         check found.priority == "low"
         check found.uid == int(getuid())
         check found.gid == int(getgid())
+        client.terminate()
+        discard client.waitForExit()
+        client.close()
+        discard posix.close(cint(accepted))
+        discard posix.close(cint(listener))
+
+      test "a worker that holds its connection on two descriptors":
+        # A Nix 2.36.0 worker is the daemon re-executed in `--stdio` mode
+        # with the accepted connection on both stdin and stdout
+        # (https://github.com/NixOS/nix/pull/16659). This process plays such
+        # a worker: one accepted connection, named by two descriptors (the
+        # second a `dup`). It is ONE connection, and its client is found;
+        # counted per descriptor it was "2 named client connections" and the
+        # lease went to an unknown requester's `interactive` group.
+        putEnv("RUNQUOTA_SESSION", "the-worker-own-group")
+        let dir = getTempDir() / "rqnixdup" & $getCurrentProcessId()
+        createDir(dir)
+        defer: removeDir(dir)
+        let path = dir / "d.sock"
+        var address: Sockaddr_un
+        address.sun_family = TSa_Family(AF_UNIX)
+        for i, c in path: address.sun_path[i] = c
+        let listener = socket(AF_UNIX, SOCK_STREAM, 0)
+        require bindSocket(listener, cast[ptr SockAddr](addr address),
+          SockLen(sizeof(address))) == 0
+        require listen(listener, 1) == 0
+        var env = newStringTable(modeCaseSensitive)
+        for key, value in envPairs(): env[key] = value
+        env[ClientRole] = path
+        env["RUNQUOTA_SESSION"] = "the-client-group"
+        var client = startProcess(getAppFilename(), env = env)
+        let accepted = accept(listener, nil, nil)
+        require cint(accepted) >= 0
+        let second = posix.dup(cint(accepted))
+        require second >= 0
+        # As in the case above: no deadline, so the verdict is who was
+        # found, never how fast.
+        let found = findRequester(getCurrentProcessId(), budgetMillis = -1)
+        echo "requester lookup: ", found.how
+        check "named client connections" notin found.how
+        check found.pid == client.processID
+        check found.group == "the-client-group"
+        check found.uid == int(getuid())
+        client.terminate()
+        discard client.waitForExit()
+        client.close()
+        discard posix.close(second)
+        discard posix.close(cint(accepted))
+        discard posix.close(cint(listener))
+
+      test "the lookup's budget is honoured, by its own clock":
+        # The same connection as above, and a clock that is already past the
+        # deadline at the first process the walk examines: the lookup stops
+        # there and says why, whatever the host's speed.
+        putEnv("RUNQUOTA_SESSION", "the-worker-own-group")
+        let dir = getTempDir() / "rqnixbudget" & $getCurrentProcessId()
+        createDir(dir)
+        defer: removeDir(dir)
+        let path = dir / "d.sock"
+        var address: Sockaddr_un
+        address.sun_family = TSa_Family(AF_UNIX)
+        for i, c in path: address.sun_path[i] = c
+        let listener = socket(AF_UNIX, SOCK_STREAM, 0)
+        require bindSocket(listener, cast[ptr SockAddr](addr address),
+          SockLen(sizeof(address))) == 0
+        require listen(listener, 1) == 0
+        var env = newStringTable(modeCaseSensitive)
+        for key, value in envPairs(): env[key] = value
+        env[ClientRole] = path
+        var client = startProcess(getAppFilename(), env = env)
+        let accepted = accept(listener, nil, nil)
+        require cint(accepted) >= 0
+        let start = getMonoTime()
+        var calls = 0
+        let found = findRequester(getCurrentProcessId(),
+          clock = proc (): MonoTime =
+            inc calls
+            if calls == 1: start
+            else: start + initDuration(milliseconds = RequesterLookupMillis + 1))
+        check found.pid == 0
+        check found.how == "no client process found within " &
+          $RequesterLookupMillis & " ms"
         client.terminate()
         discard client.waitForExit()
         client.close()

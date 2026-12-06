@@ -187,7 +187,15 @@ type
     connectionClass*: string
       ## The reservation class of the socket this connection arrived on
       ## (`ClassSocketsMinor`), or empty on the shared socket. Sent as an
-      ## optional trailing string, only when non-empty.
+      ## optional trailing string, only when non-empty -- or always, empty
+      ## or not, when ``sendDaemonRunId`` is set.
+    daemonRunId*: uint64
+      ## The random identifier the daemon took for this run at start
+      ## (`DaemonRunMinor`); 0 from a daemon below that minor, which names
+      ## no run. A lease reference that crosses a connection carries it.
+    sendDaemonRunId*: bool
+      ## Encoder: write ``daemonRunId`` (the client announced
+      ## `DaemonRunMinor`). Decoder: set when the identifier was present.
 
   SessionGroupDeclaration* = object
     ## The session group a session joins, and the attributes the group
@@ -264,6 +272,35 @@ type
     supplied*: bool
     memoryBytes*: uint64
 
+  ExpectedMemory* = object
+    ## The memory the client EXPECTS the work to peak at, for a command
+    ## RunQuota has not yet measured (`ExpectedMemoryMinor`). Unlike a
+    ## `ClientEstimate`, it is a hint the daemon's own measurements outrank:
+    ## when no estimate is supplied it sizes admission (the larger of it and
+    ## the reservation) only while the request's command stats id has no
+    ## learned memory figure, and is ignored once it has one. It is never a
+    ## memory cap and never written into the learned table.
+    ##
+    ## ``present`` is a separate field rather than "zero means absent" for
+    ## the reason `ClientEstimate.supplied` is: "no hint was sent" must be
+    ## statable apart from any figure, so the lease can record which it was.
+    present*: bool
+    bytes*: uint64
+
+  IoChoice* = enum
+    ## Who chose a request's I/O class: the client, the daemon's learned
+    ## class, or nobody.
+    icNone
+      ## Nobody: an oblivious client. The daemon applies the class it
+      ## learned for the command to a request that arrives as `normal`.
+    icDeclared
+      ## The client declared ``resources.ioClass`` (`--io-class`), `normal`
+      ## included: used as sent, and charged IO slots as before.
+    icLearned
+      ## The client sends the class it LEARNED (``learnedIoClass``), which
+      ## is judged by the I/O pressure gate only and charges no IO slot;
+      ## ``resources.ioClass`` stays as declared (normal).
+
   WidthRange* = object
     ## A request's CPU as a RANGE (negotiated widths). The daemon grants the
     ## widest value in ``minMilli .. preferredMilli`` that is free, at least
@@ -286,6 +323,19 @@ type
       ## daemon predicts the running leases' tails leave free) at a lower
       ## scheduling weight, and so may be given one. Only a launcher that
       ## lowers the tree's weight may set it; an older daemon ignores it.
+    memoryPerSlot*: bool
+      ## The request's memory figure is the reservation for EACH WHOLE SLOT
+      ## (1000 milli-CPU) of the width, not for the whole lease
+      ## (`MemoryPerSlotMinor`). The daemon judges the request at its
+      ## minimum width's memory and, at the grant, reserves the memory of
+      ## the widest width in the range that memory leaves room for; that
+      ## width then caps the range. A daemon below the minor ignores the
+      ## bit, so a client sends it only to a daemon at that minor or above.
+    ioChoice*: IoChoice
+    learnedIoClass*: IoClass
+      ## With ``icLearned``: `normal` or `io-heavy` (a learned class is never
+      ## exclusive-io). Both travel in the block's flags (bits 2-3), which a
+      ## daemon below `IoMinor` ignores: to it the request is as before.
 
   LeaseRequestMessage* = object
     sessionId*: SessionId
@@ -299,6 +349,15 @@ type
     estimate*: ClientEstimate
     width*: WidthRange
       ## Optional trailing block (protocol minor ``NegotiatedWidthsMinor``).
+    recordRequester*: bool
+      ## Record the requesting client's OWN identity as this lease's child in
+      ## the lease file from the grant on (`DaemonRunMinor`; see
+      ## `RequesterRecordBit`). A trailing flags word after the width block,
+      ## which is then always written.
+    expectedMemory*: ExpectedMemory
+      ## The expected peak (`ExpectedMemoryMinor`; see `ExpectedMemoryBit`):
+      ## announced by a bit of the requester flags word, which is then
+      ## always written, and carried as one u64 after it.
 
   RequestSubLeaseMessage* = object
     ## A lease granted from a PARENT lease's width and memory, never from
@@ -322,6 +381,13 @@ type
     cpuMinMilli*: uint32
     cpuPreferredMilli*: uint32
     memoryBytes*: uint64
+    parentRunId*: uint64
+      ## The daemon run the parent lease was granted under
+      ## (`DaemonRunMinor`); a reference from another run is refused.
+    sendParentRunId*: bool
+      ## Encoder: write ``parentRunId`` (the daemon is at `DaemonRunMinor`
+      ## or above). Decoder: set when it was present; a daemon at that
+      ## minor refuses a request without it, since its parent names no run.
 
   LeaseCandidate* = object
     clientCandidateId*: uint64
@@ -336,6 +402,13 @@ type
     width*: WidthRange
       ## Travels in the offer's optional trailing width block, one entry per
       ## candidate, written only when some candidate has a range.
+    recordRequester*: bool
+      ## As `LeaseRequestMessage.recordRequester`, in the offer's optional
+      ## trailing flags block (one word per candidate, after the width block).
+    expectedMemory*: ExpectedMemory
+      ## As `LeaseRequestMessage.expectedMemory`: its bit in the candidate's
+      ## requester flags word, its bytes in the offer's parallel expected-peak
+      ## block after the flags block (one u64 per candidate, 0 where absent).
 
   CandidateOfferMessage* = object
     sessionId*: SessionId
@@ -412,12 +485,11 @@ type
     ## What a supervisor SAW when it says a process was killed.
     ##
     ## A KILL CLAIM WITHOUT EVIDENCE IS THE STATE THIS TYPE ABOLISHES.
-    ## ``reprobuild-specs/RunQuota-Observation-Store.md`` §"The Execution
-    ## Spine" says a row MUST NOT carry a termination its other columns
+    ## The observation store's execution spine requires that a row MUST NOT carry a termination its other columns
     ## contradict, and the pair that cannot both be true is a kill beside
     ## exit status 0 with no signal: the kill says the supervisor ENDED
     ## this process, the clean exit says it ended of its own accord and
-    ## succeeded. That row is immutable (OS-3) and unfalsifiable, and no
+    ## succeeded. That row is immutable once written and unfalsifiable, and no
     ## later reader can tell it from a measurement.
     ##
     ## A VARIANT RATHER THAN TWO INTEGERS, so the state is not refused but
@@ -599,6 +671,12 @@ type
       ## A service manager owns its lifetime (the Windows Service Control
       ## Manager), so no client may retire it. Not a skew a client should
       ## report: the installed service is a deliberate choice of daemon.
+    retirementDeclined = 4
+      ## A handover (a request naming another image) reached a BUSY daemon,
+      ## one with another client connection open, and it stays: a busy
+      ## daemon is joined, not retired. Sent only to a client that announced
+      ## `DeclinedRetirementMinor`; an older one is answered
+      ## `retirementRefused`.
 
   RetireDaemonMessage* = object
     expectedImageDigest*: string
@@ -765,7 +843,7 @@ type
     ## keep out of it.
     ##
     ## ONE-WAY: the daemon sends no acknowledgement, so a client pays one
-    ## buffered write and no round trip (OS-1, and §"Write Path": "No
+    ## buffered write and no round trip (observation never perturbs, and §"Write Path": "No
     ## observation may introduce an additional round trip").
     sessionId*: SessionId
     leaseId*: LeaseId
@@ -811,7 +889,7 @@ type
     ##
     ## ``completeness`` MAY NOT BE ``ccComplete``, and the daemon refuses
     ## the batch when it is. A window nothing drained while it was open is
-    ## incomplete by construction, and OS-2 says a thin sample must never
+    ## incomplete by construction, and a thin sample must never
     ## be presentable as a whole one. The verdict is on the message rather
     ## than assumed by the daemon so that the client states it — it is the
     ## only party that knows how much it dropped.
@@ -824,17 +902,17 @@ type
     completeness*: CaptureCompleteness
     droppedObservations*: uint32
       ## How many observations the buffer had to throw away. Counted
-      ## rather than estimated, because OS-2 requires dropped observations
+      ## rather than estimated, because honest completeness requires dropped observations
       ## to be counted and a run whose losses are unknown is not a run
       ## whose losses are zero.
     records*: seq[DeferredExecutionRecord]
 
   # -------------------------------------------------------------------------
-  # The read path (M13a). ARBITRARY READS GO OVER THE SOCKET, never on the
+  # The read path. ARBITRARY READS GO OVER THE SOCKET, never on the
   # observation ring: the ring is a one-way MPSC write path and a read is
   # request/response with a variable-size result. The one read with a
   # latency budget is the admission estimate, and it is served from the
-  # published aggregate table instead (M13b).
+  # published aggregate table instead.
   #
   # These are WIRE types, deliberately distinct from the store's own query
   # types even though they mirror them. `runquota_client` must be able to
@@ -855,7 +933,7 @@ type
     statsSubjectExtensionRows = 3
       ## Product-owned extension rows, for the executions the same scope
       ## and span rules select. RunQuota carries the payload and does not
-      ## interpret it (OS-5): the caller names the extension and the
+      ## interpret it: the caller names the extension and the
       ## columns, and gets text back.
     statsSubjectExport = 4
       ## Every recorded column of the executions the same scope and span
@@ -919,9 +997,9 @@ type
       ## any of them mean.
 
   # -------------------------------------------------------------------------
-  # The extension WRITE path (M17). M12 built the extension mechanism as a
+  # The extension WRITE path. The extension mechanism was first built as a
   # STORE API and gated it against a synthetic extension declared in the
-  # daemon's own process; M13a then gave extension rows a way OUT over the
+  # daemon's own process; the query interface then gave extension rows a way OUT over the
   # socket but none in. A real client cannot use an in-process API: no
   # client may open the database file, so without these three messages the
   # only way for a product to populate its own extension would be the one
@@ -932,7 +1010,7 @@ type
   # transport can express everything the mechanism can. A wire that
   # carried only text and integers would have quietly narrowed the
   # mechanism to what its first client happened to need, which is the
-  # failure M12's synthetic-extension gate exists to prevent.
+  # failure the mechanism's synthetic-extension gate exists to prevent.
   # -------------------------------------------------------------------------
 
   ExtensionCellKind* = enum
@@ -1198,8 +1276,8 @@ const SignalledExitStatusBase* = 128'u32
   ## wire and the store has no column for it, so writing 0 discarded it
   ## irrecoverably; ``exit_status - 128`` gives it back.
   ##
-  ## THIS IS WHY IT IS NOT 0. ``RunQuota-Observation-Store.md`` §"The
-  ## Execution Spine" says a row MUST NOT carry a termination its other
+  ## THIS IS WHY IT IS NOT 0. The observation store's execution spine
+  ## requires that a row MUST NOT carry a termination its other
   ## columns contradict. A row reading ``termination = signalled`` beside
   ## ``exit_status = 0`` asserts both that a signal ended this process and
   ## that it exited of its own accord, successfully -- the same

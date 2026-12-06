@@ -37,7 +37,9 @@ leases, and every lease is scoped to it. If a client vanishes, its session goes
 with it and the daemon reclaims the leases it was holding. A lease whose child
 was already running is held as `supervisor_lost` until that child is gone
 (`runquota status` counts these as `supervisor_lost_leases`), because an
-orphaned child may still be using its reservation. Sessions are what make a
+orphaned child may still be using its reservation. That holds across a
+daemon restart too: the daemon records every running lease in a lease file,
+and the next daemon charges it the same way. Sessions are what make a
 crashed build tool a recoverable event rather than a permanently leaked budget.
 
 ## Session group
@@ -188,6 +190,13 @@ clamp it, second-guess it, or check it against the learned table — the client
 knows things about this particular run that no aggregate does. (Zero is a
 legitimate estimate, which is why "supplied" is tracked separately from the
 value.)
+
+An **expected peak** is weaker than an estimate: a hint for work the daemon
+has never measured (`runquota run --expect-mem SIZE`). Without an estimate,
+the daemon admits the request at the larger of its reservation and the
+expected peak only while the stats key has no learned memory figure. Once it
+has learned one, its own measurement governs and the hint is ignored. The
+hint is never a memory cap and never changes the learned table.
 
 ## Published aggregate table
 

@@ -1,15 +1,15 @@
-## M13d: the rendezvous is SHARED, lives at a FIXED path, and is reached
+## The shared endpoint: the rendezvous is SHARED, lives at a FIXED path, and is reached
 ## through GROUP MEMBERSHIP.
 ##
-## WHY THIS FILE EXISTS. M13c enforced the scope boundaries faithfully and
-## then found several of its own gate clauses NOT EXPRESSIBLE, because the
+## WHY THIS FILE EXISTS. The scope work enforced the scope boundaries
+## faithfully and then found several of its own gate clauses NOT EXPRESSIBLE, because the
 ## endpoint was `<runtime>/runquota-$UID/runquotad.sock` inside a `0700`
 ## directory. The failure that produces is worse than a second uid being
 ## locked out: the path was DERIVED FROM THE CALLER, so user B did not get
 ## `EACCES` -- B computed a DIFFERENT path, found nothing there, and
 ## started a daemon of their own. A host-wide daemon degraded silently into
 ## one daemon per user, which is exactly what the host-wide decision exists
-## to prevent, and every check M13c added then guarded a boundary nothing
+## to prevent, and every check the scope work added then guarded a boundary nothing
 ## could cross.
 ##
 ## NEGATIVE CONTROLS ARE THE GATE. A fixed path that resolves, a directory
@@ -103,8 +103,7 @@ proc scratchDir(name: string): string =
 # skipped on Windows. The fixed-endpoint cases have a Windows arm, and so do
 # the per-user SEGMENT cases that put a mode on a file: a Windows segment's
 # mode is the projection of its DACL onto owner / group / everybody else
-# (`runquota_ipc/segment_mode`, and `RunQuota-Shared-Memory-Structures.md`
-# §"Segment files and their mode on Windows"), so the same modes are set and
+# (`runquota_ipc/segment_mode`), so the same modes are set and
 # the same refusals are required of the same `segmentTrust`.
 
 template segmentFileCase(body: untyped) =
@@ -234,7 +233,7 @@ suite "shared_endpoint_fixed_path":
 
     # THE DEFECT, STATED AS A PROPERTY. `runquota-$UID` is a uid rendered
     # into a path, so the path contained a digit. Nothing caller-derived
-    # can survive this assertion, and it goes red against the pre-M13d
+    # can survive this assertion, and it goes red against the old per-uid
     # default on any host whose uid is not the empty string -- which is
     # every host.
     for ch in path:
@@ -332,6 +331,79 @@ suite "shared_endpoint_fixed_path":
         check "0750" in message
         check not dirExists(hostWideEndpointDir)
 
+    else:
+      skipBecause("the fixed endpoint directory is POSIX's; on Windows the endpoint is a named pipe")
+
+  test "the missing-directory remedy RUNS on a host without the runquota group":
+    when defined(posix):
+      ## A HOST WITHOUT THE GROUP IS THE HOST THAT GETS THIS MESSAGE. It is in
+      ## the owner-only single-user scope (`RendezvousScope`), and the remedy
+      ## used to tell it `chown <uid>:runquota`: a group the host does not
+      ## have, so the operator's first command failed with "invalid group"
+      ## and the directory was never made. Asserted by RUNNING the commands
+      ## (less `sudo`) on a scratch directory this user owns, because a
+      ## substring check would pass a command `chown` refuses. The owner is
+      ## bound to this caller, so `chown` is permitted without root.
+      let privateOwner = bindPrivateBrokerOwnerToCaller()
+      defer: restorePrivateBrokerOwner(privateOwner)
+      let saved = getEnv("RUNQUOTA_ENDPOINT_GROUP")
+      defer:
+        if saved.len > 0: putEnv("RUNQUOTA_ENDPOINT_GROUP", saved)
+        else: delEnv("RUNQUOTA_ENDPOINT_GROUP")
+      let root = scratchDir("remedy")
+      defer: removeDir(root)
+      proc runsAsWritten(policy: RendezvousPolicy; dir: string): (string, int) =
+        let command = provisionEndpointDirCommand(dir, policy)
+        result = execCmdEx("sh -c " & quoteShell(command.replace("sudo ", "")))
+      # The degraded scope: no such group on this host.
+      putEnv("RUNQUOTA_ENDPOINT_GROUP", "runquota-no-such-group-m13d")
+      let degraded = rendezvousPolicy()
+      check degraded.scope == rendezvousSingleUser
+      let lone = root / "single-user"
+      let (loneOut, loneCode) = runsAsWritten(degraded, lone)
+      checkpoint provisionEndpointDirCommand(lone, degraded) & " -> " & loneOut
+      check loneCode == 0
+      check "runquota-no-such-group-m13d" notin provisionEndpointDirCommand(lone, degraded)
+      check dirExists(lone)
+      check modeOf(lone) == degraded.directoryMode
+      # The control: the shared scope's remedy still names its group, and runs.
+      putEnv("RUNQUOTA_ENDPOINT_GROUP", $int64(getgid()))
+      let shared = rendezvousPolicy()
+      check shared.scope == rendezvousShared
+      let both = root / "shared"
+      let (bothOut, bothCode) = runsAsWritten(shared, both)
+      checkpoint provisionEndpointDirCommand(both, shared) & " -> " & bothOut
+      check bothCode == 0
+      check groupOf(both) == int64(getgid())
+      check modeOf(both) == shared.directoryMode
+    else:
+      skipBecause("the fixed endpoint directory is POSIX's; on Windows the endpoint is a named pipe")
+
+  test "the missing-directory refusal says /run does not survive a reboot":
+    when defined(posix):
+      ## `/run` is a tmpfs: a directory made by hand from the remedy is gone at
+      ## the next boot, and the daemon then refuses again. So the refusal names
+      ## the provisioning that recreates it at every boot, not only the
+      ## one-off commands.
+      for group in ["runquota-no-such-group-m13d", $int64(getgid())]:
+        let saved = getEnv("RUNQUOTA_ENDPOINT_GROUP")
+        putEnv("RUNQUOTA_ENDPOINT_GROUP", group)
+        let message = missingEndpointDirRefusal(hostWideEndpointDir,
+          rendezvousPolicy())
+        if saved.len > 0: putEnv("RUNQUOTA_ENDPOINT_GROUP", saved)
+        else: delEnv("RUNQUOTA_ENDPOINT_GROUP")
+        checkpoint message
+        check hostWideEndpointDir & ": does not exist" in message
+        check provisionEndpointDirCommand(hostWideEndpointDir,
+          rendezvousPolicy()).len > 0
+        check "reboot" in message
+        check "services.runquotad.enable" in message
+        when defined(linux):
+          check "tmpfiles" in message
+        # A group the host lacks is named only to say it is missing.
+        if group == "runquota-no-such-group-m13d":
+          check "no group \"runquota-no-such-group-m13d\"" in message
+          check ":runquota-no-such-group-m13d" notin message
     else:
       skipBecause("the fixed endpoint directory is POSIX's; on Windows the endpoint is a named pipe")
 

@@ -5,6 +5,7 @@ import runquota_core
 import runquota_ipc
 import runquota_observation_store
 import runquota_persistence
+import runquota_persistence/crash_recovery
 import runquota_protocol
 import runquota_stats_table/publisher
 import ./owners
@@ -12,6 +13,7 @@ import ./cpu_shape
 import ./capacity_metrics
 import ./admission_counters
 import ./cpu_pressure
+import ./io_pressure
 import ./peer_namespaces
 import ./vm_records
 import ./host_config
@@ -19,11 +21,13 @@ import ./host_config
 export cpu_shape
 export vm_records
 export cpu_pressure
+export io_pressure
 export capacity_metrics
 export admission_counters
 export peer_namespaces
 
 export owners
+export crash_recovery
 
 type
   LibraryInfo* = object
@@ -83,8 +87,8 @@ type
   BudgetFlags* = object
     ## The budget the COMMAND LINE pinned. A reload re-reads the host file and
     ## changes everything else, but never these: a flag is the operator's
-    ## statement for this launch (precedence 1 in
-    ## `reprobuild-specs/RunQuota-Host-Configuration.md`), and a reload that
+    ## statement for this launch (flags take precedence over the host file,
+    ## and the file over built-in defaults), and a reload that
     ## let a file edit override it would make the flag mean "until someone
     ## edits the file".
     memoryBytes*: Option[Bytes]      ## `--memory-bytes`
@@ -171,7 +175,7 @@ type
       ## be folded into its command's learned duration and CPU shape
       ## (``cpu_shape``). `runquotad --profile-uncontended-pct`.
     ambientSampleIntervalMillis*: int
-      ## The FIXED cadence of ambient load sampling (M11), independent of
+      ## The FIXED cadence of ambient load sampling, independent of
       ## execution boundaries. Zero or negative turns ambient sampling off
       ## while leaving execution capture on.
     metricsTextfilePath*: string
@@ -186,7 +190,7 @@ type
       ## as long. `runquotad --pressure-long-wait-millis`;
       ## `DefaultLongWaitMillis`.
     retentionPolicy*: RetentionPolicy
-      ## The bounds the scheduled retention pass enforces. M15 built them
+      ## The bounds the scheduled retention pass enforces. The retention work built them
       ## and nothing called them; this is what a daemon carries so that a
       ## store which captures is also BOUNDED by default, whether capture
       ## was turned on by a switch or, once it passes the overhead gate,
@@ -245,9 +249,7 @@ type
       ## client connection has been open for N seconds, counted from start-up
       ## or from the moment the last connection closed. 0, the default, never
       ## idles out -- the provisioned service's behaviour, unchanged. The
-      ## decision is the retirement decision, made by the daemon itself
-      ## (reprobuild-pm `spec/RunQuota-Host-Configuration.md`, "The shared
-      ## per-user daemon (POSIX)", "The idle period").
+      ## decision is the retirement decision, made by the daemon itself.
     socketActivation*: SocketActivation
       ## Set by `runquotad` from `takeSocketActivation` at start. See
       ## `runquota_daemon/socket_activation`.
@@ -302,9 +304,38 @@ type
       ## `admission.pressure-high` / `pressure-low` (percent of CPU *some*
       ## pressure): the CPU pressure gate closes above the first and opens
       ## below the second (`cpu_pressure`).
+    pressureFloorMilli*: uint32
+      ## `admission.pressure-floor`: while the gate is closed, host leases
+      ## are still granted while the CPU charged to running host leases is
+      ## below it. 0: the default, a quarter of the CPU budget, at least one
+      ## slot (`effectivePressureFloorMilli`).
+    pressureMaxHoldMillis*: int64
+      ## `admission.pressure-max-hold` (`DefaultPressureMaxHoldMillis`): how
+      ## long a request the gate holds waits before it may be granted anyway.
+    pressureHoldGrantsLimit*: uint32
+      ## `admission.pressure-hold-grants`: how many requests may go past the
+      ## closed gate on their timer in one `pressure-max-hold` interval,
+      ## host-wide. 0: the default, one per `PressureHoldGrantsPerSlots` CPU
+      ## slots of the budget, at least `MinPressureHoldGrants`
+      ## (`effectivePressureHoldGrants`).
     cpuPressureFile*: string
       ## Where the CPU pressure signal is read (`--cpu-pressure-file`,
       ## default `/proc/pressure/cpu`).
+    ioPressureHighPct*: float64
+    ioPressureLowPct*: float64
+      ## `admission.io-pressure-high` / `io-pressure-low` (defaults 60 and
+      ## 30): the I/O pressure gate closes above the first and opens below
+      ## the second (`io_pressure`), separately from the CPU gate.
+    ioPressureFile*: string
+      ## Where the I/O pressure signal is read (`--io-pressure-file`, read
+      ## as PSI text; the default `/proc/pressure/io` means the platform's
+      ## native signal, `io_pressure.IoPressureReader`).
+    ioHeavyRateBytes*: uint64
+      ## `admission.io-heavy-rate` (default 64 MiB/s): a command whose
+      ## learned I/O rate is above it is learned `io-heavy`.
+    ioPressureOn*: bool
+      ## Whether the `io-pressure` measurement is on. Off, the I/O signal
+      ## is never read and the I/O gate holds nothing.
     hostBusyFile*: string
       ## `--host-cpu-busy-file`: where predictive admission reads the host's
       ## busy CPU share (a percentage) instead of the ambient sampler's
@@ -500,6 +531,39 @@ type
       ## When the client reported the lease as starting. Observation only:
       ## the daemon does not watch the process tree, so this is the lease
       ## window it was told about, not a measurement it took.
+    fileSlot*: int
+      ## This lease's slot in the lease file, plus one; 0 when it has none
+      ## (a queued lease, a sub-lease, or a daemon whose file records
+      ## nothing). Taken when a host lease is granted, committed before
+      ## `LeaseRunningAck`, freed when the lease stops holding capacity
+      ## (`runquota_persistence/crash_recovery`).
+    recordRequester*: bool
+      ## The client asked (`RequesterRecordBit`) that from the grant on the
+      ## lease file name the client itself as this lease's child, for the
+      ## next daemon only: this run keeps the lease granted and releases it
+      ## with the connection, as any granted lease.
+    expectedMemoryBytes*: uint64
+      ## The expected peak the request sent (`ExpectedMemoryBit`), 0 when it
+      ## sent none. Kept for inspection only (`runquota leases --json` and
+      ## `runquota explain`):
+      ## admission already folded it into `resources.memory`, and it is
+      ## never written into the learned table.
+    expectedMemoryApplied*: bool
+      ## Whether that expected peak DECIDED the effective memory: no
+      ## estimate was supplied, the command had no learned memory figure,
+      ## and the hint exceeded the reservation (`effectiveResources`).
+    fileSlotCommitted*: bool
+      ## Whether `fileSlot` holds a committed record (the child's identity).
+      ## A committed record whose child changes is moved to a fresh slot, never
+      ## rewritten in place (`commitFileSlot`).
+    recharged*: bool
+      ## Reloaded from the lease file at start: a lease an earlier daemon
+      ## run granted whose child was still recorded as running. It belongs
+      ## to no session of this run, so no client can release, resize or
+      ## sub-lease it; it ends only by the orphan policy's verdict.
+    rechargedFrom*: string
+      ## Which lease of which run it was ("lease 7 of run 0123..."), for
+      ## inspection.
     parentLeaseId*: uint64
       ## 0 for a host lease. Otherwise this is a SUB-LEASE, granted from the
       ## named parent's width and memory and never from the host ledger
@@ -520,6 +584,16 @@ type
       ## A host lease's CPU range (negotiated widths). A request with one CPU
       ## value has both equal to it. While QUEUED, `resources.cpu` holds the
       ## preferred width; the grant narrows it to the widest value that fits.
+    memoryPerSlotBytes*: uint64
+      ## A ranged request's memory PER WHOLE SLOT (`WidthRange.memoryPerSlot`,
+      ## `MemoryPerSlotMinor`); 0 when the request stated one total, or
+      ## supplied an estimate (taken as sent, so never scaled). While QUEUED
+      ## `resources.memory` holds the minimum width's memory; the grant
+      ## raises it to the memory of the widest width that memory leaves room
+      ## for (`memoryForSlots`), and caps `cpuPreferredMilli` there.
+    memoryMinimumBytes*: uint64
+      ## With `memoryPerSlotBytes`: the effective memory at the minimum width
+      ## (the learned estimate may have raised it). No width is reserved less.
     resizable*: bool
       ## The client follows a moving width (a jobserver): the daemon may
       ## widen the lease above its grant while nothing waits, and narrow it
@@ -540,6 +614,24 @@ type
     growOrder*: uint64
       ## Arrival order among growth candidates: taken from the queue-order
       ## counter when the lease last fell below the width it grows towards.
+    gateHeldSinceMillis*: int64
+      ## When a pressure gate (CPU or I/O, ONE time per request whichever
+      ## held it) first held this queued request (monotonic; 0: not held).
+      ## Kept per request, so fairness reordering the queue does not
+      ## restart anyone's wait; restarted when it predates the latest
+      ## closure of the gates that hold it (`gateTimerDue`).
+    grantedOnGateTimer*: bool
+      ## Granted past a closed pressure gate (CPU or I/O) because it had
+      ## waited `pressure-max-hold` (inspection says so).
+    effectiveIoClass*: IoClass
+      ## The I/O class the I/O pressure gate judges this request by: the
+      ## class the client sent, or, for one sent as `normal` by a client
+      ## that chose none, the class learned for its command stats key.
+    ioClassLearned*: bool
+      ## Whether ``effectiveIoClass`` was learned. A learned class is judged
+      ## only by the I/O gate and charges no IO slot (``resources.ioClass``
+      ## stays as the client sent it); a class the client sent keeps the IO
+      ## slot charge.
     chargeSinceMillis*: int64
       ## Monotonic milliseconds since which `resources.cpu` has been the
       ## charge; the group's CPU-time counter integrates each charge over
@@ -592,9 +684,9 @@ type
     ##
     ## A declaration that creates or migrates a table runs a
     ## `begin immediate` script, which waits on SQLite's busy timeout for a
-    ## retention pass's delete, and RunQuota-Observation-Store.md
-    ## §"Retention" forbids anything that can wait on a pass from running
-    ## under the daemon-wide lock. So the script runs first, on the
+    ## retention pass's delete, and nothing that can wait on a pass may run
+    ## under the daemon-wide lock (it would stall every other client's
+    ## lease for the length of the prune). So the script runs first, on the
     ## connection's worker, and the locked handler only publishes what it
     ## did.
     present*: bool
@@ -741,15 +833,39 @@ type
       ## The hardware profile current for this daemon's host. Every
       ## ``executions`` row it writes references this and nothing else, so
       ## a profile transition mid-life would need a restart to be picked
-      ## up — see M10's deferrals.
+      ## up — a deliberate deferral of the host-identity work.
+    observationHardwareId*: string
+      ## The hardware identity this daemon detected at start: the content
+      ## hash `host_profiles.profile_hash` stores for its current profile
+      ## (a `sha256:` id). Empty exactly when ``observationProfileId`` is.
     observationIdentityReport*: string
     observationBootId*: string
     observationRunIds*: Table[uint64, string]
       ## Session id to the ``runs`` row it opened.
+    observationRunsOwed*: Table[string, string]
+      ## Run id to the ``runs`` statement still OWED to the store: refused
+      ## by the writer queue when it was offered, or given up by the writer
+      ## after its batches rolled back (``takeAbandonedRuns``). Queued again
+      ## ahead of the run's next row (``runRowQueued``); every later row of
+      ## the run names it, and ``executions``' foreign key to ``runs`` would
+      ## refuse each one and its whole batch. Only owed runs have an entry,
+      ## and an entry goes when its run ends.
+    observationRunLosses*: Table[uint64, int64]
+      ## Session id to the observations of its run this daemon lost where
+      ## it can see them: refused by the writer queue, or refused as a
+      ## frame. Written into the run's end record when the session ends,
+      ## with the rows a rolled-back batch took, which the writer counts.
+      ## Only sessions that lost something have an entry.
+    observationLostLeases*: HashSet[uint64]
+      ## Leases already charged to their run as a lost execution, so that
+      ## one execution is charged once: a ``LeaseFinished`` refused as
+      ## contradictory leaves its lease running, and the release or reclaim
+      ## that follows must not charge it again. An entry goes with its
+      ## lease (``removeLeaseFromTable``).
     observationExecutionIds*: Table[uint64, tuple[executionId: string,
         sessionId: uint64]]
       ## Lease id to the ``executions`` row it produced, and to the session
-      ## that owned the lease (M17).
+      ## that owned the lease (for extension rows).
       ##
       ## THE ONLY WAY AN EXTENSION ROW CAN BE JOINED TO THE SPINE. The
       ## execution id is minted here when the lease finishes and is never
@@ -791,14 +907,14 @@ type
       ## this connection did not register). Counted rather than answered:
       ## the message is one-way.
     observationsRejected*: uint64
-      ## Reports refused, for any reason. OS-2 wants every lost
-      ## observation COUNTED, and a refusal is a loss: the client believes
+      ## Reports refused, for any reason. Every lost
+      ## observation must be COUNTED, and a refusal is a loss: the client believes
       ## it reported and the store disagrees, so the number has to be
       ## readable somewhere. It is one counter rather than one per reason
       ## because the reason is already in the daemon's own view and the
       ## count is what a reader needs to distrust a window.
     deferredBatchesAccepted*: uint64
-      ## Exit flushes from standalone clients that were recorded (M14). A
+      ## Exit flushes from standalone clients that were recorded. A
       ## batch, not a row: one long-lived client that ran without a daemon
       ## produces exactly one of these however many executions it buffered.
     deferredBatchesRefused*: uint64
@@ -838,7 +954,7 @@ type
       ## gives: the alternative is failing a ``LeaseFinished``, which
       ## strands the lease.
     statsPublisher*: StatsPublisher
-      ## M13b's published aggregate table. WRITE-ONLY FROM HERE: nothing in
+      ## The published aggregate table. WRITE-ONLY FROM HERE: nothing in
       ## the daemon ever reads it back, and no daemon decision depends on
       ## it. It is published output living in a host-wide segment, and a
       ## decision that consulted it would be a decision that depends on
@@ -849,11 +965,29 @@ type
       ## ``startStatsPublisher``, because the table lives beside the socket.
       ## A daemon that cannot publish keeps serving: the socket is the
       ## answer of record and this only removes a round trip from it.
+    runId*: uint64
+      ## A random identifier of this daemon run (`newRunId`), reported in
+      ## `HelloOk` and carried by every lease reference that crosses a
+      ## connection: a reference from another run is refused.
+    leaseFile*: LeaseFile
+      ## The running leases, recorded for the next daemon on this endpoint
+      ## (§ Running Leases Across A Daemon Restart). Off for an in-process
+      ## daemon; mapped by `serve` once the endpoint is bound.
+    leaseFileRecharged*: int
+      ## Leases reloaded from the previous run's file at start.
+    leaseFileReleasedAtLoad*: int
+      ## Slots the previous run had taken and never committed: released.
+    leaseFileDiscarded*: string
+      ## Why the file found at start was not read ("another boot"), or "".
+    leaseFileUnrecorded*: uint64
+      ## Grants that could not be recorded although the file is open (a
+      ## record whose machine id and class do not fit a slot). Each is a
+      ## lease the next daemon would not charge, so it is counted.
     selfReportsReaped*: uint64
       ## Live self-reports dropped on behalf of a client that did not end
       ## them itself — a supervisor whose connection died mid-execution.
       ## Non-zero means the crash exit fired, which is the only evidence
-      ## that the leak M11 recorded is actually closed rather than merely
+      ## that the leak the ambient-sampler work recorded is actually closed rather than merely
       ## unreachable in the happy path.
     lostLeasesReaped*: uint64
     sessionPools*: Table[uint64, SessionPoolDeclaration]
@@ -945,7 +1079,32 @@ type
       ## which the ledger would grant a memory-heavy request, none for
       ## lighter requests or for requests still waiting for the budget.
     cpuPressure*: CpuPressureGate
-      ## The CPU pressure gate (reclaimed admission and widening).
+      ## The CPU pressure gate (reclaimed admission, widening, and since the
+      ## 2026-12-01 amendment declared-width grants above the floor).
+    ioPressure*: CpuPressureGate
+      ## The I/O pressure gate: the same hysteresis on the I/O signal, with
+      ## its own thresholds. It holds only io-heavy and exclusive-io work.
+    ioPressureReader*: IoPressureReader
+      ## What reads the I/O signal (it keeps state between reads on macOS
+      ## and Windows, whose figures are rates).
+    gateTimerGrantTimes*: seq[int64]
+      ## When a pressure gate (CPU or I/O: the timer is SHARED) let requests
+      ## through on their timer
+      ## (monotonic), the last `pressure-max-hold` of them and no older: a
+      ## SLIDING window, so at most `pressure-hold-grants` such grants fall
+      ## in any `pressure-max-hold` (a fixed interval would let nearly twice
+      ## that through across its boundary, before the signal shows them),
+      ## and pressure that never lifts still admits that many per interval.
+    gateHeldInLastPass*: uint64
+      ## Requests the gate held in the last admission pass.
+    gateHeldIds*: HashSet[uint64]
+      ## Which they were, so their queue diagnostic says why they wait.
+      ## Held by the CPU gate.
+    ioGateHeldIds*: HashSet[uint64]
+      ## Held by the I/O gate in the last pass (a request can be in both).
+    gateTimerGrants*: uint64
+      ## Requests granted since start because they had waited
+      ## `pressure-max-hold` under a closed gate.
     reclaimedGranted*: uint64
       ## Reclaimed grants made since start.
     lastReclaimDecision*: string

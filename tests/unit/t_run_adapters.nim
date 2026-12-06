@@ -7,6 +7,7 @@
 ## is covered by `tests/integration/t_run_command.nim`.)
 import std/[os, strutils, unittest]
 
+import runquota_core
 import runquota_cli_support/run_adapters
 import runquota_cli_support/run_command
 
@@ -49,19 +50,34 @@ suite "adapter command-line rewriting":
       ("go", "go build -p=12 ./...", 3, "go build -p=3 ./..."),
       ("go", "go test ./... -args -p 99", 3,
         "go test -p 3 ./... -args -p 99"),
-      # cargo nextest
-      ("nextest", "cargo nextest run", 4, "cargo nextest run -j 4"),
+      # cargo nextest: `-j` is the test count, `--build-jobs` the
+      # compile's job count; each is added or capped on its own.
+      ("nextest", "cargo nextest run", 4,
+        "cargo nextest run --build-jobs 4 -j 4"),
       ("nextest", "cargo +nightly nextest run -p foo", 4,
-        "cargo +nightly nextest run -j 4 -p foo"),
-      ("nextest", "cargo nextest run -j 2", 4, "cargo nextest run -j 2"),
-      ("nextest", "cargo nextest run -j 64", 4, "cargo nextest run -j 4"),
-      ("nextest", "cargo nextest run -j64", 4, "cargo nextest run -j4"),
+        "cargo +nightly nextest run --build-jobs 4 -j 4 -p foo"),
+      ("nextest", "cargo nextest run -j 2", 4,
+        "cargo nextest run --build-jobs 4 -j 2"),
+      ("nextest", "cargo nextest run -j 64", 4,
+        "cargo nextest run --build-jobs 4 -j 4"),
+      ("nextest", "cargo nextest run -j64", 4,
+        "cargo nextest run --build-jobs 4 -j4"),
       ("nextest", "cargo nextest run --test-threads=99", 4,
-        "cargo nextest run --test-threads=4"),
+        "cargo nextest run --build-jobs 4 --test-threads=4"),
+      ("nextest", "cargo nextest run --jobs 64", 4,
+        "cargo nextest run --build-jobs 4 --jobs 4"),
       ("nextest", "cargo nextest run -j num-cpus", 4,
-        "cargo nextest run -j 4"),
+        "cargo nextest run --build-jobs 4 -j 4"),
       ("nextest", "cargo nextest run -- -j 99", 4,
-        "cargo nextest run -j 4 -- -j 99"),
+        "cargo nextest run --build-jobs 4 -j 4 -- -j 99"),
+      ("nextest", "cargo nextest run --build-jobs 2", 4,
+        "cargo nextest run -j 4 --build-jobs 2"),
+      ("nextest", "cargo nextest run --build-jobs 16 -j 3", 4,
+        "cargo nextest run --build-jobs 4 -j 3"),
+      ("nextest", "cargo nextest run --build-jobs=0", 4,
+        "cargo nextest run -j 4 --build-jobs=4"),
+      ("nextest", "cargo nextest run -- --build-jobs 99", 4,
+        "cargo nextest run --build-jobs 4 -j 4 -- --build-jobs 99"),
       # Playwright
       ("playwright", "playwright test", 2, "playwright test --workers=2"),
       ("playwright", "npx playwright test a.spec.ts", 3,
@@ -196,6 +212,22 @@ suite "run argument rules":
     check not parseRunArgs(@["--adapter", "nosuch", "--", "x"], options, error)
     check parseRunArgs(@["--adapter", "list"], options, error)
     check options.listAdapters
+
+  test "--io-class declares the class; absent, nothing is declared":
+    # Beside the learned I/O class, `runquota run` gains
+    # `--io-class normal|io-heavy|exclusive-io` for an explicit choice.
+    var options: RunOptions
+    var error = ""
+    check parseRunArgs(@["--", "x"], options, error)
+    check not options.ioClassDeclared
+    for (spelled, io) in [("normal", ioNormal), ("io-heavy", ioHeavy),
+                          ("exclusive-io", ioExclusive)]:
+      check parseRunArgs(@["--io-class", spelled, "--", "x"], options, error)
+      check options.ioClassDeclared
+      check options.ioClass == io
+    check not parseRunArgs(@["--io-class", "heavy", "--", "x"], options, error)
+    check "normal, io-heavy or exclusive-io" in error
+    check not parseRunArgs(@["--io-class"], options, error)
 
   test "the width ladder asks widest first and ends at MIN":
     check widthLadder(8, 1) == @[8, 4, 2, 1]

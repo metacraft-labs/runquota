@@ -1,11 +1,10 @@
-## M13c-fix: a `host_id` that cannot be persisted is a REFUSAL, and the
+## A `host_id` that cannot be persisted is a REFUSAL, and the
 ## host-wide state directory it lives in is created by INSTALLATION.
 ##
-## Normative: `reprobuild-specs/RunQuota-Observation-Store.md` §"The
-## Execution Spine" — "**A `host_id` that cannot be persisted MUST be a
-## refusal, never an ephemeral one.**" and "Because the file is host-wide
-## and daemon-owned, its directory MUST be provisioned by the install step
-## rather than created on demand by whichever process starts first."
+## The rule: a `host_id` that cannot be persisted MUST be a refusal, never an
+## ephemeral one; and because the file is host-wide and daemon-owned, its
+## directory MUST be provisioned by the install step rather than created on
+## demand by whichever process starts first.
 ##
 ## THE DECIDING CONTROL IN THIS FILE IS REPETITION, and it is the only
 ## check that can tell a real identity from a fresh one that looks fine.
@@ -20,7 +19,10 @@
 ##
 ## Nothing is mocked. The library assertions call the shipped
 ## `resolveHostIdentity`; the daemon assertions start the real `runquotad`
-## binary and take a real lease through the real `runquota` CLI.
+## binary and take a real lease through the real `runquota` CLI. The one
+## stand-in: the daemon's CPU pressure input is pinned to a zero-pressure file
+## through its supported `--cpu-pressure-file` override, so the result does
+## not depend on the shared host's load.
 ##
 ## THE REAL DEFAULT PATH IS EXERCISED HERE, with no argument passed. Every
 ## earlier experiment passed an explicit path under `/private/tmp`, so
@@ -34,6 +36,7 @@ import std/[os, osproc, streams, strutils, unittest]
 import runquota_ipc
 import runquota_observation_store
 import daemon_binary
+import pinned_cpu_pressure
 import scratch_root
 
 const EchoFixtureArg = "--echo-fixture"
@@ -103,11 +106,12 @@ proc startDaemon(socketPath, observationDb, identityFile: string):
     DaemonHandle =
   let process = startProcess(
     daemonPath(),
-    args = ["--socket", socketPath, "--observation-db", observationDb,
-            # Capture is off by default (it costs more than the measurement
-            # budget allows); the identity is resolved only where it is on.
-            "--measurement", "capture=on",
-            "--host-identity-file", identityFile],
+    args = @["--socket", socketPath, "--observation-db", observationDb,
+             # Capture is off by default (it costs more than the measurement
+             # budget allows); the identity is resolved only where it is on.
+             "--measurement", "capture=on",
+             "--host-identity-file", identityFile] &
+           pinnedCpuPressureArgs(socketPath.parentDir),
     options = {poStdErrToStdOut}
   )
   waitForSocket(socketPath)
@@ -228,7 +232,7 @@ suite "host_identity_refusal":
     checkStableIdentity(first, second)
 
   test "the REAL default path resolves to one outcome, not one per call":
-    ## M13c's same-`host_id` clause, re-run against what actually ships.
+    ## The scope work's same-`host_id` clause, re-run against what actually ships.
     ## Both earlier experiments passed an explicit path in `/private/tmp`,
     ## so `defaultHostIdentityFile()` had never been resolved by a test.
     ##
@@ -409,7 +413,7 @@ suite "host_identity_provisioning":
     check defaultHostIdentityFile() == hostWideStateDir / "host-id"
     check "identityFileName = \"host-id\"" in hostState
 
-    # M13d: THE RENDEZVOUS DIRECTORY IS THE SECOND HOST-WIDE PATH, and it
+    # THE RENDEZVOUS DIRECTORY IS THE SECOND HOST-WIDE PATH, and it
     # is duplicated the same way, so it can drift the same way. Its group
     # is checked too: the group is the admission list, and a rendezvous
     # provisioned without one is either unreachable or open to everybody.

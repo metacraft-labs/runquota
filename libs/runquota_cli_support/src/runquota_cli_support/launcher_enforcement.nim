@@ -5,8 +5,7 @@
 ##
 ## WHY ONE MODULE. The client variable and the host file's `[enforcement]`
 ## table decide three switches: `cgroups` (Linux), `qos` (macOS) and
-## `job-priority` (Windows) (RunQuota-Host-Configuration.md § "Enforcement
-## below admission"). Each consumer used to resolve them itself, and they
+## `job-priority` (Windows). Each consumer used to resolve them itself, and they
 ## drifted: Reprobuild's record read the cgroup switch from the host file but
 ## the other two from the environment only, so a host file that turned `qos`
 ## on had the launchers apply the background policy while the build header
@@ -131,8 +130,7 @@ proc launcherEnforcementRecord*(root: CgroupRoot;
                                 hostConfig = hostConfigPath;
                                 os = hostOsName()): EnforcementRecord =
   ## The capability record of what a launcher on this host applies below
-  ## admission (Build-Engine-And-Scheduler.md § "Enforcement below
-  ## admission", "Capability records"): `root` the launcher's cgroup root
+  ## admission: `root` the launcher's cgroup root
   ## (`launcherCgroupRoot`, probed here without creating anything), the
   ## `qos` switch on macOS and the `job-priority` switch on Windows resolved
   ## from the variable and `hostConfig` as the launchers resolve them, and

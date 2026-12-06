@@ -1,4 +1,5 @@
-## M13b's DECISIVE NEGATIVE CONTROL: with the table forcibly EMPTIED, every
+## THE PUBLISHED STATS TABLE'S DECISIVE NEGATIVE CONTROL: with the table
+## forcibly EMPTIED, every
 ## store gate and every client gate still passes.
 ##
 ## THIS IS THE CLAUSE THAT MAKES THE TABLE A CACHE. A published aggregate
@@ -30,7 +31,10 @@
 ## NO MOCKS: the real daemon binary, a real socket, the shipped client-side
 ## resolution (``runquota_cli_support.openPublishedTable`` and
 ## ``socketEstimateFallback``, the same two procs the CLI calls), and the
-## shipped ``runquota acquire`` for the end-to-end arm.
+## shipped ``runquota acquire`` for the end-to-end arm. The daemon's CPU
+## pressure input is pinned to a zero-pressure file through its supported
+## ``--cpu-pressure-file`` override, so the result does not depend on the
+## shared host's load.
 
 import private_broker_owner
 import std/[os, osproc, streams, strutils, unittest]
@@ -42,6 +46,7 @@ import runquota_core
 import runquota_protocol
 import runquota_stats_table
 import daemon_binary
+import pinned_cpu_pressure
 import scratch_root
 import daemon_endpoint
 
@@ -74,6 +79,9 @@ proc startDaemon(socketPath: string; extraArgs: openArray[string];
                  capture = true): DaemonHandle =
   var args = @["--socket", socketPath,
     "--memory-pressure-source", "unavailable"]
+  # Pinned in a per-process temp directory rather than beside the socket,
+  # whose directory is the endpoint's.
+  args.add(pinnedCpuPressureArgs())
   # Admission here must depend on the ledger alone, not on how much
   # memory this machine happens to have free: on Linux and macOS the host
   # source holds a memory-heavy request the host's free memory does not fit
@@ -118,7 +126,7 @@ proc completeOneExecution(client: var RunQuotaClient; statsKey: string;
   session.closeSession()
 
 type StoreGateAnswers = object
-  ## THE STORE GATES, as M13a stated them: a resource distribution over a
+  ## THE STORE GATES, as the query interface stated them: a resource distribution over a
   ## stats key, rows for the human surfaces, and the unknown-versus-zero
   ## distinction. Captured as a value so the two runs can be compared field
   ## by field rather than re-asserted by hand in each state.

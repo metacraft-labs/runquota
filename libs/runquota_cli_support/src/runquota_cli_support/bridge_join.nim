@@ -292,7 +292,7 @@ when defined(posix):
           statsKey)
         return true
       except RunQuotaClientError as failure:
-        why = "no reporting sub-lease of lease " & $bridgeLease.get().value &
+        why = "no reporting sub-lease of lease " & $bridgeLease.get() &
           ": " & failure.msg
     if verbose:
       stderr.writeLine(who & ": running unreported: " & why)

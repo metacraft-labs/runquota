@@ -2,19 +2,17 @@
 ## process, with the host and hardware dimension, ambient load, and a
 ## registry for product-owned extension tables.
 ##
-## Normative specification:
-## ``reprobuild-specs/RunQuota-Observation-Store.md``. Repository posture:
-## ``docs/database.md``.
+## Repository posture: ``docs/database.md``.
 ##
 ## Two rules shape every entry point below.
 ##
-## * **Degrade, never fail (OS-4).** Nothing here raises. A missing
+## * **Degrade, never fail.** Nothing here raises. A missing
 ##   SQLite library, a corrupt file, an unwritable directory, or a database
 ##   written by a newer RunQuota all produce a store whose ``status`` is not
 ##   ``ssOpen`` and whose ``report`` says why. Callers check
 ##   ``captureEnabled`` and carry on; a build or a test run MUST NOT fail
 ##   because observation is unavailable.
-## * **Immutable rows (OS-3).** ``executions`` carries a ``before update``
+## * **Immutable rows.** ``executions`` carries a ``before update``
 ##   trigger that aborts. There is deliberately no update entry point, and
 ##   the trigger holds even for a client using ``sqlite3`` directly.
 
@@ -26,7 +24,7 @@ export types
 export ids
 export hardware
 export schema.spineSchemaVersion, schema.spineTableNames,
-  schema.cpuProfileTable, schema.memoryProfileTable
+  schema.cpuProfileTable, schema.memoryProfileTable, schema.runEndsTable
 
 const libraryName* = "runquota_observation_store"
 
@@ -416,7 +414,7 @@ proc isContention*(error: string): bool =
   ## write lock for longer than the caller could wait. That is a transient
   ## condition of THIS statement, not a verdict on the file: the caller
   ## gets ``false`` and ``lastError`` and may retry, and capture stays on
-  ## for everyone else (OS-4 degrades a store that cannot be written, not
+  ## for everyone else (degrade-never-fail degrades a store that cannot be written, not
   ## one that was busy).
   "is locked" in error.toLowerAscii
 
@@ -471,6 +469,58 @@ proc runInsertStatement*(row: RunRow): string =
   ## statement is composed on the thread that recorded the observation.
   encodeBound(insertBound("runs", runColumns, runValues(row),
     verb = "insert or ignore"))
+
+proc runEndInsertStatement*(hostId, runId: string; endedAtUnixMillis: int64;
+                            droppedObservations: int64): string =
+  ## The run's END RECORD (``run_ends``, schema 10) in the byte form: the
+  ## losses of the run's observations the daemon counted, written once,
+  ## when the run ends. ``degraded`` when anything was lost, ``complete``
+  ## otherwise -- the daemon has no other verdict to give.
+  ##
+  ## WRITTEN ONLY BESIDE AN EXISTING ``runs`` ROW. A run whose own row was
+  ## refused at a full queue, or rolled back with its batch, has nothing to
+  ## end and nothing a reader could find it by; the foreign key would abort
+  ## the transaction and take every other run's end record with it. The
+  ## ``where exists`` makes that run's end a no-op instead. ``or ignore``
+  ## because the record is written once and a second one changes nothing.
+  let dropped = max(0'i64, droppedObservations)
+  let completeness = if dropped > 0: ccDegraded else: ccComplete
+  encodeBound(bound("insert or ignore into " & runEndsTable &
+    " (host_id, run_id, ended_at_unix_millis, capture_completeness," &
+    " dropped_observations) select ?, ?, ?, ?, ? where exists (select 1" &
+    " from runs where host_id = ? and run_id = ?)",
+    sqlText(hostId), sqlText(runId), sqlInt(endedAtUnixMillis),
+    sqlText($completeness), sqlInt(dropped), sqlText(hostId), sqlText(runId)))
+
+proc runVerdictJoin*(runAlias, endAlias: string): string =
+  ## The join that brings a run's end record beside its ``runs`` row. LEFT,
+  ## because a run whose end the daemon never saw has none and is still a
+  ## run.
+  " left join " & runEndsTable & " " & endAlias & " on " & endAlias &
+    ".host_id = " & runAlias & ".host_id and " & endAlias & ".run_id = " &
+    runAlias & ".run_id"
+
+proc runVerdictCompleteness*(runAlias, endAlias: string): string =
+  ## A RUN'S VERDICT IS ITS ``runs`` ROW AND ITS ``run_ends`` ROW READ
+  ## TOGETHER, and every reader that reports or filters on it reads it
+  ## through here. The ``runs`` row was
+  ## written when the run began and is immutable, so on its own it says
+  ## only what was known then. The worse of the two wins: ``degraded`` over
+  ## ``sampled`` over ``complete``. A missing end record compares as NULL
+  ## and never wins.
+  "(case when " & endAlias & ".capture_completeness = 'degraded' or " &
+    runAlias & ".capture_completeness = 'degraded' then 'degraded' when " &
+    endAlias & ".capture_completeness = 'sampled' or " & runAlias &
+    ".capture_completeness = 'sampled' then 'sampled' else " & runAlias &
+    ".capture_completeness end)"
+
+proc runVerdictDropped*(runAlias, endAlias: string): string =
+  ## The drops behind ``runVerdictCompleteness``: the two rows' counts
+  ## summed. They never count the same loss twice -- the ``runs`` row's is
+  ## what was known when it was written, the end record's what the daemon
+  ## lost afterwards.
+  "(" & runAlias & ".dropped_observations + coalesce(" & endAlias &
+    ".dropped_observations, 0))"
 
 proc cpuProfileBytes*(samples: openArray[uint16]): string =
   ## The ``samples`` column: little-endian u16, as the blob's bytes.
@@ -802,7 +852,7 @@ proc runStatement*(store: ObservationStore; sql: string): bool =
   ## write uses. It exists for the extension mechanism (``extensions.nim``),
   ## whose statements are built from a schema the DECLARING PRODUCT owns
   ## and which therefore cannot be spelled out here: RunQuota manages
-  ## extension tables and MUST NOT interpret their columns (OS-5).
+  ## extension tables and MUST NOT interpret their columns.
   store.execute(sql)
 
 proc runQuery*(store: ObservationStore; sql: string;
@@ -831,7 +881,7 @@ proc readExtensionRegistry*(store: ObservationStore):
       registeredAtUnixMillis: parseBiggestInt(row[4])))
 
 # ---------------------------------------------------------------------------
-# Host identity and versioned hardware profiles (M10)
+# Host identity and versioned hardware profiles
 # ---------------------------------------------------------------------------
 
 proc ensureHostRow*(store: ObservationStore; hostId, lastBootId: string): bool =
@@ -841,12 +891,12 @@ proc ensureHostRow*(store: ObservationStore; hostId, lastBootId: string): bool =
   ## from the store: a database is a file that gets copied, merged and
   ## thrown away, and a machine that took its identity from whichever
   ## database it happened to open would answer to a different name in each
-  ## one. This is the M9 placeholder's replacement, and the reason the
+  ## one. This is the original schema's placeholder's replacement, and the reason the
   ## placeholder was wrong for a merged database.
   ##
   ## ``last_boot_id`` is updated in place rather than appended, because
   ## ``hosts`` records the machine and not its restarts; ``executions`` is
-  ## the immutable table (OS-3), and this is not it.
+  ## the immutable table, and this is not it.
   if not store.captureEnabled or hostId.len == 0:
     return false
   store.execute(encodeBound(bound(

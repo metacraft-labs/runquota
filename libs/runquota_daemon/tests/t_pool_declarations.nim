@@ -8,8 +8,7 @@
 ## daemon somebody else had started -- the installed service, or the one a
 ## previous build left running on Windows -- knew none of the pools the next
 ## build used, so its leases were refused (`lease request exceeds named-pool
-## budget`). The decision (reprobuild-specs/RunQuota-Host-Configuration.md,
-## "Pools a build declares"):
+## budget`). The decision:
 ##
 ## * a declared pool is the BOTTOM layer: the host file overrides it, and a
 ##   flag overrides both;

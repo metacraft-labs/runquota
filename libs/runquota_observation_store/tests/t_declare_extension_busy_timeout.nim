@@ -1,9 +1,9 @@
 ## A declaration that waits out SQLite's busy timeout leaves the store open.
 ##
-## REGRESSION TEST FOR reprobuild-pm
-## ``issues/2026-11-20-runquota-declaration-busy-timeout-behind-a-prune-degrades-the-store.md``.
+## REGRESSION TEST: a declaration that timed out behind a prune used to
+## degrade the whole store.
 ##
-## THE PROPERTY. OS-4 degrades a store that cannot be WRITTEN. A
+## THE PROPERTY. Degrade-never-fail degrades a store that cannot be WRITTEN. A
 ## ``begin immediate`` that is refused because another connection held the
 ## write lock for longer than the 5 s busy timeout -- a retention delete over
 ## a large store -- is a statement that could not run NOW, not a store that
@@ -12,29 +12,52 @@
 ## ``unavailable`` (retryable) and leave the store ``ssOpen``, and the same
 ## declaration must succeed once the lock is free.
 ##
-## HOW THE LOCK IS HELD. A real second connection, on a thread of its own,
-## runs ``begin immediate`` followed by a recursive-CTE count long enough to
-## outlast the busy timeout, then commits. No mock: real SQLite, real file,
-## real lock. The test checks the holder really held the lock beyond the
-## timeout (the declaration took at least the busy timeout to fail), so it
-## cannot pass vacuously on a fast machine; the holder's row count is sized
-## in ``holdRows`` with a wide margin, and a machine fast enough to finish it
-## early fails the vacuity check rather than passing it.
+## HOW THE LOCK IS HELD. A real second connection -- the ``sqlite3`` tool in a
+## child process, ``tests/support/sqlite_lock_holder`` -- takes
+## ``begin immediate`` and keeps it until this test releases it. No mock: real
+## SQLite, real file, real lock. The test releases it only once the
+## declaration has answered, so the hold outlasts the busy timeout on every
+## machine. It used to be held by a recursive CTE counting a fixed number of
+## rows, and a fast enough machine (a Linux ARM64 CI runner in release mode,
+## an Apple M4 in debug mode) finished the count inside the timeout: the
+## declaration then took the lock and succeeded, and the test failed.
+##
+## THE DEADLINE. The declaration runs on a thread of its own so that a
+## declaration that does not give up -- one whose busy wait is far longer
+## than 5 s, or never ends -- ends in a failure rather than a hang: at
+## ``releaseDeadline`` the test releases the lock anyway, the declaration
+## then answers, and the checks below report how long it waited and that the
+## lock was gone when it did. The deadline is far past the busy timeout, so
+## it is never what ends a passing run. (A declaration that does not wait at
+## all fails ``waited >= 4.5`` instead.)
+##
+## The checks stay anti-vacuous: the declaration must have waited at least
+## the busy timeout (the lock really was contended) and the lock must still
+## have been held when it answered.
 
-import std/[atomics, os, strutils, tempfiles, times, unittest]
+import std/[atomics, monotimes, os, osproc, strutils, tempfiles, times, unittest]
 
 import runquota_observation_store
+import ../../../tests/support/sqlite_lock_holder
 
 const
-  holdRows = 30_000_000
-    ## Rows the holder's CTE counts: about 14 s of work on the home-pc
-    ## (~2.2 M rows/s in a debug build), well past the 5 s timeout.
+  releaseDeadline = initDuration(seconds = 60)
+    ## How long the holder keeps the lock if the declaration never answers:
+    ## twelve times the 5 s busy timeout.
   declaredExtension = "busytimeout_new"
   declaredOwner = "runquota-busy-timeout"
 
-var
-  holderLocked: Atomic[bool]
-  holderDone: Atomic[bool]
+type
+  DeclarationRun = object
+    ## What the declaring thread was given and what it observed. The main
+    ## thread does not touch it -- nor the store it names -- between
+    ## ``createThread`` and ``joinThread``, so the store's reference is used
+    ## by one thread at a time.
+    store: ObservationStore
+    outcome: ExtensionOutcome
+    waited: Duration
+
+var declarationAnswered: Atomic[bool]
 
 proc extensionDdl(extensionId: string): string =
   "create table " & extensionTableName(extensionId) & " (\n" &
@@ -45,14 +68,16 @@ proc extensionDdl(extensionId: string): string =
   "  foreign key (host_id, execution_id)\n" &
   "    references executions(host_id, execution_id)\n);"
 
-proc hold(path: string) {.thread.} =
+proc declaration(): ExtensionDeclaration =
+  ExtensionDeclaration(extensionId: declaredExtension, owner: declaredOwner,
+    schemaVersion: 1, migrations: @[extensionDdl(declaredExtension)])
+
+proc declare(run: ptr DeclarationRun) {.thread.} =
   {.cast(gcsafe).}:
-    holderLocked.store(true)
-    discard runSqlite(path, "begin immediate;\n" &
-      "with recursive c(x) as (select 1 union all select x + 1 from c " &
-      "where x < " & $holdRows & ") select count(*) from c;\n" &
-      "commit;\n")
-    holderDone.store(true)
+    let began = getMonoTime()
+    run.outcome = run.store.declareExtension(declaration())
+    run.waited = getMonoTime() - began
+    declarationAnswered.store(true)
 
 suite "declare_extension_busy_timeout":
   test "a declaration that outwaits the write lock is unavailable, not a degrade":
@@ -63,32 +88,48 @@ suite "declare_extension_busy_timeout":
     let path = dir / "observations.sqlite3"
     let store = openObservationStore(path)
     doAssert store.captureEnabled, store.report
-    holderLocked.store(false)
-    holderDone.store(false)
-    var holder: Thread[string]
-    createThread(holder, hold, path)
-    while not holderLocked.load(): sleep(1)
-    sleep(300)   # let `begin immediate` take the lock
 
-    let began = epochTime()
-    let outcome = store.declareExtension(ExtensionDeclaration(
-      extensionId: declaredExtension, owner: declaredOwner,
-      schemaVersion: 1, migrations: @[extensionDdl(declaredExtension)]))
-    let waited = epochTime() - began
-    let doneWhenAnswered = holderDone.load()
+    let ready = dir / "locked"
+    let holder = startSqliteLockHolder(path, ready)
+    var released = false
+    defer:
+      if not released:
+        holder.abandonSqliteLock()
+      holder.close()
+    require awaitSqliteLock(ready)
+
+    declarationAnswered.store(false)
+    var run = DeclarationRun(store: store)
+    var declarer: Thread[ptr DeclarationRun]
+    createThread(declarer, declare, addr run)
+    var doneWhenAnswered = true
+    try:
+      let deadline = getMonoTime() + releaseDeadline
+      while not declarationAnswered.load() and getMonoTime() < deadline:
+        sleep(10)
+      # Whether the lock was given up before the declaration answered: only
+      # the deadline does that.
+      doneWhenAnswered = not declarationAnswered.load()
+      releaseSqliteLock(holder)
+      released = true
+    finally:
+      # The declaring thread writes into `run`, which lives in this frame,
+      # and uses the store and the connection pool the defers above close:
+      # it must have ended before any of them goes, on a failure path too.
+      # Ending the hold is what lets a waiting declaration end.
+      if not released:
+        holder.abandonSqliteLock()
+        released = true
+      joinThread(declarer)
+    let waited = run.waited.inMilliseconds.float / 1000.0
     let statusAfter = store.status
     let errorAfter = store.lastError
-    # The holder is joined: its CTE is sized to end in bounded time.
-    joinThread(holder)
 
     check waited >= 4.5
     check not doneWhenAnswered   # the lock really outlasted the declaration
     check "locked" in errorAfter
-    check outcome == eoUnavailable
+    check run.outcome == eoUnavailable
     check statusAfter == ssOpen
     check store.captureEnabled
     # The store is still usable, and the declaration succeeds when retried.
-    check store.declareExtension(ExtensionDeclaration(
-      extensionId: declaredExtension, owner: declaredOwner,
-      schemaVersion: 1, migrations: @[extensionDdl(declaredExtension)])) ==
-      eoCreated
+    check store.declareExtension(declaration()) == eoCreated

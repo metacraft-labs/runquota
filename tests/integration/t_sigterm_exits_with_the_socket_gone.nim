@@ -54,7 +54,9 @@
 ## for a shutdown to wedge, and a wedge introduced by the test's own plumbing
 ## would be indistinguishable from the defect. The cost is that the daemon's
 ## startup lines appear in this file's output, which is evidence rather than
-## noise.
+## noise. The daemon's CPU pressure input is pinned to a zero-pressure file
+## through its supported `--cpu-pressure-file` override, so the result does
+## not depend on the shared host's load.
 ##
 ## READINESS IS A COMPLETED ROUND TRIP AND NOT A BOUND SOCKET, and the
 ## distinction is load-bearing rather than fastidious. The endpoint is bound
@@ -67,6 +69,28 @@
 ## the only readiness signal that rules both out: the reply cannot exist
 ## unless the accept loop accepted the connection and a worker answered it,
 ## and both of those are downstream of the arming.
+##
+## AND THE READINESS ATTEMPT IS BOUNDED AS A WHOLE, by the test and not by
+## the client. The public client bounds each control-frame read
+## (`RUNQUOTA_HANDSHAKE_TIMEOUT_MS`), but a POSIX `connect(2)` blocks without
+## limit -- a listener whose backlog is full parks it in the kernel -- and
+## the writes are not bounded either. So each attempt runs in a forked child
+## that reports every exchange it starts over a pipe, and this process is its
+## watchdog: armed with the remaining original deadline, it SIGKILLs and
+## reaps the child when that runs out, and readiness fails naming the
+## exchange that was blocked. A daemon that accepts and then stalls is thus a
+## red test at the deadline, not a job that hangs until CI kills it.
+##
+## THE ONE STAND-IN, AND WHY IT IS ALLOWED. The watchdog's control case
+## cannot use the real daemon, which never stalls on demand. It uses a real
+## AF_UNIX listener this test binds itself in a real rendezvous directory,
+## with a backlog of zero and one connection already queued, so the next
+## `connect(2)` parks in the kernel exactly as it would against a wedged
+## daemon. It answers nothing because it is never reached: the claim it
+## carries is only "a stalled attempt ends at the deadline", and the stall is
+## the real kernel's. Linux only: XNU refuses a connect to a full backlog
+## (`ECONNREFUSED`) instead of parking it, so the stall has no such form on
+## macOS.
 
 import ../support/reasoned_skip
 import private_broker_owner
@@ -79,6 +103,7 @@ from runquota_ipc import endpointDirectoryPermissions
 import runquota_client
 import daemon_binary
 import daemon_endpoint
+import pinned_cpu_pressure
 
 const
   ShutdownBudgetMillis = 15_000
@@ -113,85 +138,227 @@ proc startDaemon(socketPath, stateDir: string): Process =
   ## A REAL DAEMON, waited for by the endpoint it binds rather than by its
   ## own account of having bound it.
   result = startProcess(daemonPath(),
-    args = ["--socket", socketPath,
+    args = @["--socket", socketPath,
             "--host-identity-file", stateDir / "host-id",
-            "--ambient-sample-interval-millis", "0"],
+            "--ambient-sample-interval-millis", "0"] &
+      pinnedCpuPressureArgs(stateDir),
     options = {poParentStreams})
   var waited = 0
   while waited < BindBudgetMillis and not endpointIsBound(socketPath):
     sleep(25)
     waited += 25
 
-proc requestServing(socketPath: string) =
+proc requestServing(socketPath: string; step: proc (name: string)) =
   ## ONE REAL REQUEST, ANSWERED. `connect` already waits for `HelloOk` and
   ## `registerSession` for `SessionRegistered`, so returning from here means
   ## the accept loop accepted a connection and a worker replied to two
   ## frames on it -- which is only reachable after `installShutdownHandler`
   ## has run and the loop has gone back round to wait for the next
   ## connection. Raises rather than reports: a daemon that will not serve is
-  ## not a daemon this file has anything to say about.
+  ## not a daemon this file has anything to say about. `step` is told the
+  ## name of each exchange before it starts, so a watchdog that has to end
+  ## the attempt can say which one was blocked.
   putEnv("RUNQUOTA_SOCKET", socketPath)
   try:
+    step("connect and Hello")
     var client = connectDefault()
     try:
+      step("RegisterSession")
       var session = client.registerSession("sigterm-socket-gone", "0.1.0")
+      step("CloseSession")
       session.closeSession()
     finally:
       client.close()
   finally:
     delEnv("RUNQUOTA_SOCKET")
 
+when defined(posix):
+  type ReadinessAttempt = object
+    ## What one forked readiness attempt reported before it ended or was
+    ## ended. `outcome` is the child's last line: `ok`, `oserror <code>
+    ## <msg>` or `error <msg>`; empty when the child said nothing final.
+    lastStep: string
+    outcome: string
+    watchdogFired: bool
+
+  proc writeAll(fd: cint; line: string) =
+    ## The child's report channel. Short writes on a pipe are retried; a
+    ## failed write leaves the parent with a missing line, which it reads
+    ## as an attempt that said nothing final -- a failure, never a pass.
+    var sent = 0
+    while sent < line.len:
+      let n = posix.write(fd, unsafeAddr line[sent], line.len - sent)
+      if n <= 0:
+        if n < 0 and errno == EINTR:
+          continue
+        return
+      sent += n
+
+  proc runAttemptInChild(socketPath: string; readBudget: int;
+                         reportFd: cint) {.noreturn.} =
+    ## The forked side: the three real exchanges, each announced on the
+    ## pipe, then one final line. `exitnow` so the child never runs the
+    ## parent's exit handlers or unittest's bookkeeping. The handshake read
+    ## bound is set here, in the child only, so the parent's own value or
+    ## absence of `RUNQUOTA_HANDSHAKE_TIMEOUT_MS` is never touched.
+    try:
+      putEnv("RUNQUOTA_HANDSHAKE_TIMEOUT_MS", $readBudget)
+      requestServing(socketPath, proc (name: string) =
+        writeAll(reportFd, "step " & name & "\n"))
+      writeAll(reportFd, "ok\n")
+    except OSError as exc:
+      writeAll(reportFd, "oserror " & $exc.errorCode & " " &
+        exc.msg.replace('\n', ' ') & "\n")
+    except CatchableError as exc:
+      writeAll(reportFd, "error " & $exc.name & ": " &
+        exc.msg.replace('\n', ' ') & "\n")
+    except Defect as exc:
+      writeAll(reportFd, "error " & $exc.name & ": " &
+        exc.msg.replace('\n', ' ') & "\n")
+    exitnow(0)
+
+  proc boundedAttempt(socketPath: string; readBudget: int;
+                      deadline: MonoTime): ReadinessAttempt =
+    ## ONE READINESS ATTEMPT UNDER A TEST-OWNED WATCHDOG.
+    ##
+    ## The public client bounds each control-frame READ
+    ## (`RUNQUOTA_HANDSHAKE_TIMEOUT_MS`), but not the POSIX `connect(2)`
+    ## (blocking, unbounded: a listener whose backlog is full parks it in
+    ## the kernel), nor the writes. So the attempt runs in a forked child
+    ## and this process is its watchdog: it waits on the child's report
+    ## pipe with `poll` for no longer than the remaining ORIGINAL deadline,
+    ## and when that runs out it SIGKILLs the child and reaps it. The kill
+    ## is the only way to end a thread parked in `connect`; a signal to a
+    ## thread of this process would leave the descriptor and the client's
+    ## state half-built. Disarmed and joined on every path: the `finally`
+    ## kills a child that is still running for any reason (an exception in
+    ## here included) and always `waitpid`s it, so no attempt outlives the
+    ## call and no zombie is left behind.
+    var fds: array[2, cint]
+    doAssert pipe(fds) == 0, "could not create the readiness report pipe"
+    let child = fork()
+    if child < 0:
+      discard posix.close(fds[0])
+      discard posix.close(fds[1])
+      raise newException(OSError, "could not fork the readiness attempt")
+    if child == 0:
+      discard posix.close(fds[0])
+      runAttemptInChild(socketPath, readBudget, fds[1])
+    discard posix.close(fds[1])
+    try:
+      var buffered = ""
+      var eof = false
+      # The loop ends at the child's final line, not at its EOF: the outcome
+      # was reported before the deadline, so a deadline that passes while
+      # the exiting child closes the pipe must not be read as a stall. The
+      # caller checks the clock against the deadline after a success.
+      while not eof and result.outcome.len == 0:
+        let remaining = int((deadline - getMonoTime()).inMilliseconds)
+        if remaining <= 0:
+          result.watchdogFired = true
+          break
+        var pfd = TPollfd(fd: fds[0], events: POLLIN)
+        let ready = poll(addr pfd, Tnfds(1), cint(remaining))
+        if ready < 0:
+          if errno == EINTR:
+            continue
+          raiseOSError(osLastError(), "polling the readiness report pipe")
+        if ready == 0:
+          continue
+        var chunk: array[512, char]
+        let n = posix.read(fds[0], addr chunk[0], chunk.len)
+        if n < 0:
+          if errno == EINTR:
+            continue
+          raiseOSError(osLastError(), "reading the readiness report pipe")
+        if n == 0:
+          eof = true
+        else:
+          for i in 0 ..< n:
+            buffered.add chunk[i]
+        while (let nl = buffered.find('\n'); nl >= 0):
+          let line = buffered[0 ..< nl]
+          buffered = buffered[nl + 1 .. ^1]
+          if line.startsWith("step "):
+            result.lastStep = line[5 .. ^1]
+          else:
+            result.outcome = line
+    finally:
+      discard posix.close(fds[0])
+      # A child that reported its outcome exits at once; one that did not
+      # is ended here. SIGKILL to an already-exited (zombie) child is
+      # harmless, and the `waitpid` reaps it either way.
+      var status: cint
+      if result.outcome.len == 0 or result.watchdogFired:
+        discard kill(child, SIGKILL)
+      while waitpid(child, status, 0) < 0 and errno == EINTR:
+        discard
 
 proc proveServing(socketPath: string; deadline: MonoTime) =
   ## Binding publishes the inode before listen/worker readiness. Retry ONLY
   ## transport-not-ready errors; protocol refusals and all other errors remain
   ## failures. All three original real control exchanges must finish inside
-  ## the ORIGINAL bind budget, counted from before the daemon was started.
-  var lastFailure: ref OSError
-  while getMonoTime() < deadline:
-    let remaining = int((deadline - getMonoTime()).inMilliseconds)
-    if remaining <= 0:
-      break
-    if not endpointIsBound(socketPath):
-      sleep(min(25, remaining))
-      continue
-    let hadTimeout = existsEnv("RUNQUOTA_HANDSHAKE_TIMEOUT_MS")
-    let oldTimeout = getEnv("RUNQUOTA_HANDSHAKE_TIMEOUT_MS")
-    # Each of Hello/Register/Close has header and payload reads. Give those
-    # six reads only the remaining original budget; no unbounded fallback.
-    var readBudget = max(1, remaining div 6)
-    if hadTimeout:
-      try:
-        let requested = parseInt(oldTimeout)
-        if requested > 0:
-          readBudget = min(readBudget, requested)
-      except ValueError:
-        discard
-    putEnv("RUNQUOTA_HANDSHAKE_TIMEOUT_MS", $readBudget)
-    try:
-      requestServing(socketPath)
-      doAssert getMonoTime() <= deadline,
-        "daemon served the real request only after its original bind budget"
-      return
-    except OSError as exc:
-      when defined(posix):
-        if exc.errorCode != ECONNREFUSED and exc.errorCode != ENOENT:
-          raise
+  ## the ORIGINAL bind budget, counted from before the daemon was started,
+  ## and the WHOLE attempt -- connect and writes included, which the
+  ## client's read bound does not cover -- is ended by a test-owned watchdog
+  ## when that budget runs out (`boundedAttempt`).
+  when defined(posix):
+    var lastFailure: ref OSError
+    while getMonoTime() < deadline:
+      let remaining = int((deadline - getMonoTime()).inMilliseconds)
+      if remaining <= 0:
+        break
+      if not endpointIsBound(socketPath):
+        sleep(min(25, remaining))
+        continue
+      # Each of Hello/Register/Close has header and payload reads. Give those
+      # six reads only the remaining original budget; no unbounded fallback.
+      var readBudget = max(1, remaining div 6)
+      if existsEnv("RUNQUOTA_HANDSHAKE_TIMEOUT_MS"):
+        try:
+          let requested = parseInt(getEnv("RUNQUOTA_HANDSHAKE_TIMEOUT_MS"))
+          if requested > 0:
+            readBudget = min(readBudget, requested)
+        except ValueError:
+          discard
+      let attempt = boundedAttempt(socketPath, readBudget, deadline)
+      if attempt.watchdogFired:
+        raise newException(OSError,
+          "readiness watchdog fired at the original bind budget: the " &
+          "attempt was blocked in " &
+          (if attempt.lastStep.len > 0: attempt.lastStep
+           else: "its start, before connecting"))
+      if attempt.outcome == "ok":
+        doAssert getMonoTime() <= deadline,
+          "daemon served the real request only after its original bind budget"
+        return
+      if attempt.outcome.startsWith("oserror "):
+        let rest = attempt.outcome[8 .. ^1]
+        let space = rest.find(' ')
+        let code =
+          try: parseInt(if space < 0: rest else: rest[0 ..< space])
+          except ValueError: 0
+        var failure = newException(OSError, "readiness attempt failed in " &
+          attempt.lastStep & ": " & (if space < 0: "" else: rest[space + 1 .. ^1]))
+        failure.errorCode = int32(code)
+        if code != ECONNREFUSED and code != ENOENT:
+          raise failure
+        lastFailure = failure
+      elif attempt.outcome.startsWith("error "):
+        raise newException(CatchableError, "readiness attempt failed in " &
+          attempt.lastStep & ": " & attempt.outcome[6 .. ^1])
       else:
-        raise
-      lastFailure = exc
-    finally:
-      if hadTimeout:
-        putEnv("RUNQUOTA_HANDSHAKE_TIMEOUT_MS", oldTimeout)
-      else:
-        delEnv("RUNQUOTA_HANDSHAKE_TIMEOUT_MS")
-    let left = int((deadline - getMonoTime()).inMilliseconds)
-    if left > 0:
-      sleep(min(25, left))
-  if lastFailure != nil:
-    raise lastFailure
-  raise newException(OSError,
-    "daemon did not serve the real request within the original bind budget")
+        raise newException(OSError, "readiness attempt in " &
+          attempt.lastStep & " ended without reporting an outcome")
+      let left = int((deadline - getMonoTime()).inMilliseconds)
+      if left > 0:
+        sleep(min(25, left))
+    if lastFailure != nil:
+      raise lastFailure
+    raise newException(OSError,
+      "daemon did not serve the real request within the original bind budget")
+  else:
+    doAssert false, "proveServing is POSIX-only; its callers skip elsewhere"
 
 when defined(linux):
   proc parkedAt(pid: int): string =
@@ -348,3 +515,59 @@ suite "sigterm_exits_with_the_socket_gone":
       removeDir(root)
     else:
       skipBecause("there is no SIGTERM on Windows; runquotad's stop request comes from the Service Control Manager there")
+
+  test "the readiness watchdog ends an attempt stalled in connect at its deadline":
+    when defined(linux):
+      let privateOwner = bindPrivateBrokerOwnerToCaller()
+      defer: restorePrivateBrokerOwner(privateOwner)
+      let root = scratchRoot("wdog")
+      var endpointPolicy3: PrivateBrokerCallerPolicyBinding
+      defer: restorePrivateBrokerPolicy(endpointPolicy3)
+      let endpointDir = rendezvousDir(root, endpointPolicy3)
+      let socketPath = endpointDir / "d.sock"
+      # A REAL LISTENER WITH A FULL BACKLOG (see the header): backlog 0
+      # admits one queued connection, the filler; every connect after it
+      # blocks in the kernel until the listener accepts, which it never does.
+      let listener = socket(AF_UNIX, SOCK_STREAM, 0)
+      require int(listener) >= 0
+      let filler = socket(AF_UNIX, SOCK_STREAM, 0)
+      require int(filler) >= 0
+      try:
+        var address: Sockaddr_un
+        address.sun_family = TSa_Family(AF_UNIX)
+        require socketPath.len < address.sun_path.len
+        for i, c in socketPath:
+          address.sun_path[i] = c
+        require bindSocket(listener, cast[ptr SockAddr](addr address),
+          SockLen(sizeof(address))) == 0
+        require listen(listener, 0) == 0
+        require connect(filler, cast[ptr SockAddr](addr address),
+          SockLen(sizeof(address))) == 0
+        require endpointIsBound(socketPath)
+
+        const WatchdogBudgetMillis = 2_000
+        let started = getMonoTime()
+        let deadline = started + initDuration(milliseconds = WatchdogBudgetMillis)
+        var failure = ""
+        try:
+          proveServing(socketPath, deadline)
+        except CatchableError as exc:
+          failure = exc.msg
+        let elapsed = (getMonoTime() - started).inMilliseconds
+        echo "  stalled connect: readiness failed after ", elapsed,
+          " ms: ", failure
+        # FAILED, AT THE DEADLINE, NAMING THE STEP. Not earlier: an early
+        # failure would be some other bound (the read bound never applies,
+        # since no frame is ever read), and the claim is about this one.
+        # Not much later: the slack covers only the kill and the reap.
+        check failure.len > 0
+        check "watchdog fired" in failure
+        check "connect and Hello" in failure
+        check elapsed >= WatchdogBudgetMillis
+        check elapsed < WatchdogBudgetMillis + 3_000
+      finally:
+        discard posix.close(filler)
+        discard posix.close(listener)
+        removeDir(root)
+    else:
+      skipBecause("XNU refuses a connect to a full listener backlog instead of parking it, so there is no stalled connect to bound; Windows has no AF_UNIX endpoint here")

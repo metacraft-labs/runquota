@@ -1,6 +1,9 @@
 ## Real daemon and SQLite integration; no mocks. The persistence probe opens
 ## the database read-only so polling cannot create the asynchronous writer's
-## database before its schema and journal are initialized.
+## database before its schema and journal are initialized. The CPU pressure
+## input is pinned to a zero-pressure file through the daemon's supported
+## `--cpu-pressure-file` override, so the result does not depend on the
+## shared host's load.
 import private_broker_owner
 import std/[os, osproc, streams, strutils, unittest]
 
@@ -16,6 +19,7 @@ import runquota_process
 import runquota_protocol
 from runquota_ipc import endpointDirectoryPermissions
 import daemon_binary
+import pinned_cpu_pressure
 import scratch_root
 
 const FixtureArg = "--pressure-fixture"
@@ -207,7 +211,7 @@ suite "integration_runquota_memory_pressure_gate":
 
     let daemon = startProcess(
       daemonPath(),
-      args = [
+      args = @[
         "--socket", socketPath,
         # The host state -- identity and observation store -- in the scratch
         # directory, never the machine's: without it this daemon read and wrote
@@ -220,7 +224,7 @@ suite "integration_runquota_memory_pressure_gate":
         "--memory-pressure-required",
         "--memory-pressure-heavy-bytes", $mib(256),
         "--estimate-db", estimateDb
-      ],
+      ] & pinnedCpuPressureArgs(socketDir),
       options = {poStdErrToStdOut}
     )
     var persistenceFailed = false

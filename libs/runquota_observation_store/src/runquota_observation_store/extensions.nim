@@ -1,9 +1,7 @@
 ## Domain extensions: product-owned tables joined to the execution spine.
 ##
-## Normative specification:
-## ``reprobuild-specs/RunQuota-Observation-Store.md`` §"Domain Extensions",
-## and OS-5: *RunQuota manages extension registration, migration, retention
-## cascade and merge, and MUST NOT interpret extension columns.*
+## The rule: *RunQuota manages extension registration, migration,
+## retention cascade and merge, and MUST NOT interpret extension columns.*
 ##
 ## Everything in this module is MECHANISM. Not one line of it knows what
 ## any extension column means, and that is not a matter of taste: an
@@ -30,7 +28,7 @@
 ##
 ## Two other rules shape the entry points below.
 ##
-## * **Degrade, never fail (OS-4).** Nothing here raises. Every refusal is
+## * **Degrade, never fail.** Nothing here raises. Every refusal is
 ##   a returned value; a store that is not open answers "unavailable".
 ## * **A version that cannot be stored is REFUSED, never approximated.** A
 ##   client declaring a schema version this database has no route to would
@@ -129,8 +127,8 @@ type
   DoomedExecutions* = object
     ## WHICH executions a pass is about, as a value.
     ##
-    ## M12 had one shape and spelled it as an ``int64`` cutoff. M15's
-    ## row-count bound cannot be spelled that way at all: with N rows to
+    ## The extension mechanism had one shape and spelled it as an
+    ## ``int64`` cutoff. Retention's row-count bound cannot be spelled that way at all: with N rows to
     ## keep, whether a given row is doomed depends on how many others there
     ## are, so there is no timestamp that expresses it. Making the doomed
     ## set a value keeps ONE cascade — the registry-driven one below — for
@@ -288,7 +286,8 @@ proc extensionCascadeWhere*(tableName, hostId: string;
 
 proc extensionCascadeStatement*(tableName, hostId: string;
                                 startedBeforeUnixMillis: int64): string =
-  ## The age-bounded cascade, which is the shape M12 shipped.
+  ## The age-bounded cascade, which is the shape the extension mechanism
+  ## shipped with.
   extensionCascadeWhere(tableName, hostId,
     startedBefore(startedBeforeUnixMillis))
 
@@ -460,7 +459,8 @@ proc declareExtension*(store: ObservationStore;
   # second client declaring the same id under a different owner was
   # silently accepted and wrote into the first one's table -- which is what
   # a forked copy of a shared extension constant looks like from here, and
-  # exactly what OS-8 asks two runners NOT to do accidentally. Two runners
+  # exactly what framework neutrality asks two runners NOT to do
+  # accidentally. Two runners
   # that legitimately share one generic extension share one owner constant
   # precisely so that this comparison holds for them; a runner that spelled
   # its own would be the case this refuses.
@@ -510,7 +510,8 @@ proc admitExtensionRow*(store: ObservationStore;
   ## Every check ``insertExtensionRow`` makes, WITHOUT executing anything,
   ## returning the statement that would be run.
   ##
-  ## Split out for the write path M17 needs and for no other reason. The
+  ## Split out for the write path reprobuild's action extension table
+  ## needs and for no other reason. The
   ## background observation writer is PATH-ADDRESSED — it must not touch
   ## the ``ObservationStore`` ref owned by the daemon thread — so the
   ## checks, every one of which needs the registry, have to happen on the
@@ -564,7 +565,7 @@ proc insertExtensionRow*(store: ObservationStore;
                          row: ExtensionRow): ExtensionWrite =
   ## Writes one extension row on behalf of a client declaring
   ## ``declaration.schemaVersion``. Admission and execution, in the
-  ## synchronous shape M12 shipped.
+  ## synchronous shape the extension mechanism shipped with.
   let admitted = store.admitExtensionRow(declaration, row)
   if admitted.outcome != ewWritten:
     return admitted.outcome
@@ -727,5 +728,6 @@ proc pruneExecutions*(store: ObservationStore; hostId: string;
 
 proc pruneExecutionsBefore*(store: ObservationStore; hostId: string;
                             startedBeforeUnixMillis: int64): PruneOutcome =
-  ## The age-bounded pass, which is the shape M12 shipped.
+  ## The age-bounded pass, which is the shape the extension mechanism
+  ## shipped with.
   store.pruneExecutions(hostId, startedBefore(startedBeforeUnixMillis))

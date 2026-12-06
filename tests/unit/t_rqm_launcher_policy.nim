@@ -13,8 +13,10 @@
 ## * `memoryCapNotEnforced`: a cap that applies and that the platform layer
 ##   did not put in place is said ("memory cap not enforced: <why>", the
 ##   launch's reason or the platform's missing mechanism); nothing is said
-##   when it was applied or nothing applied. Mutation: answer "" always (the
-##   state every launcher was in before this note existed).
+##   when it was applied or nothing applied, nor for an advisory cap, which
+##   asks for no enforcement. Mutations: answer "" always (the state every
+##   launcher was in before this note existed); ignore the action (an
+##   advisory launch then says "not enforced" on every lease).
 ## * `finishOutcome`: a cap kill with kill evidence is `lfCapExceeded`, an
 ##   outside OOM kill is `lfOomKilled`, either without evidence is not
 ##   stated, and a cap kill the launch did not measure is not named a cap
@@ -196,6 +198,25 @@ suite "memoryCapNotEnforced":
     check memoryCapNotEnforced(lifted, LaunchResult()).startsWith(
       "memory cap not measured: ")
 
+  test "an advisory cap is never said to be not enforced":
+    # Advisory asks for no enforcement, so a launch that could not put the
+    # cap in place has failed at nothing: neither the caller's choice
+    # (`RUNQUOTA_MEMORY_CAP=advisory`) nor the host file's mode says so.
+    let noRoot = LaunchResult(memoryCapApplied: false,
+      memoryCapProblem: "no cgroup root")
+    for r in [resolveMemoryCap(learnedGrant, mcmKill, "advisory", false),
+              resolveMemoryCap(learnedGrant, mcmAdvisory, "", false),
+              resolveMemoryCap(learnedGrant, mcmAdvisory, "1G", false),
+              resolveMemoryCap(learnedGrant, mcmAdvisory, "off", false)]:
+      check r.action == mcaAdvisory
+      check r.applies
+      check memoryCapNotEnforced(r, noRoot) == ""
+      check memoryCapNotEnforced(r, LaunchResult()) == ""
+    # The same grant in kill mode, chosen the same way, is still said.
+    check memoryCapNotEnforced(
+      resolveMemoryCap(learnedGrant, mcmAdvisory, "kill", false), noRoot) ==
+      "memory cap not enforced: no cgroup root"
+
   test "nothing to say when it was applied, or when nothing applied":
     let capped = resolveMemoryCap(learnedGrant, mcmKill, "", false)
     check memoryCapNotEnforced(capped,
@@ -280,12 +301,24 @@ suite "memoryCapReport":
       killedBlock, killed = true)
     check report ==
       "runquota: memory cap exceeded: cc big.c (command id cc-big)\n" &
-      "  cap 2.0 GiB = 2 × the largest successful peak, 1.0 GiB; peak 2.0 GiB; killed\n" &
+      "  cap 2.0 GiB = 2 × the largest successful peak, 1.0 GiB (not recorded); peak 2.0 GiB; killed\n" &
       "  If this growth is expected:\n" &
       "    for one run:     RUNQUOTA_MEMORY_CAP=off   (or RUNQUOTA_MEMORY_CAP=<size>)\n" &
       "    from now on:     runquota expect-growth cc-big --to <size>\n" &
       "  Otherwise it is a memory regression: report it to the project that owns\n" &
       "  this command.\n"
+
+  test "a learned cap names the run its peak came from":
+    var grant = learnedGrant
+    grant.provenanceKnown = true
+    grant.previousMaxUnixMillis = 1_796_332_440_000'u64   # 2026-12-03 21:14 UTC
+    grant.previousMaxSession = "build-once"
+    let killedBlock = FinishMemoryCap(present: true, capBytes: 2'u64 * GiB,
+      basis: mcbLearned, treePeakBytes: 2'u64 * GiB, peakSource: mpsCgroup)
+    let report = memoryCapReport("cc big.c", "cc-big", grant, killedBlock,
+      killed = true)
+    checkpoint report
+    check "the largest successful peak, 1.0 GiB (recorded 2026-12-03 21:14 UTC by session `build-once`); peak 2.0 GiB" in report
 
   test "advisory and capReached replace only the outcome":
     let advisory = memoryCapReport("x", "k", learnedGrant, FinishMemoryCap(

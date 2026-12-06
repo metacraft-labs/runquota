@@ -1,4 +1,4 @@
-## The gap M15 named and left open: **nothing scheduled retention.** The
+## The gap the retention work named and left open: **nothing scheduled retention.** The
 ## bounds, the cascade and the crash-safe prune were all built and the only
 ## occurrence of ``applyRetention`` outside the tests was its own
 ## definition, so a long-lived ``runquotad`` grew its store forever. This
@@ -9,14 +9,16 @@
 ## client library, and a real SQLite store on the real filesystem. The rows
 ## asserted on are read back out of the database file the daemon pruned.
 ##
-## WHY THE DAEMON BINARY RATHER THAN ``initDaemon`` IN PROCESS. M10's
-## record and M11's mutation both say the same thing, and M13 repeats it:
+## WHY THE DAEMON BINARY RATHER THAN ``initDaemon`` IN PROCESS. The
+## host-identity record and the attribution mutation both say the same
+## thing, and the socket write path repeats it:
 ## ``build/bin/runquotad`` is an INPUT to these tests and not an output of
 ## compiling them, so a mutation that recompiles only the test reports
 ## green while the code under test never executes. ``scripts/run_tests.sh``
 ## builds the apps first; an ad-hoc ``nim c -r`` of this file does not.
 ##
-## THE CLAUSE THIS FILE EXISTS FOR, and the one M15 could not state:
+## THE CLAUSE THIS FILE EXISTS FOR, and the one the retention work could
+## not state:
 ## §"Retention" says pruning "MUST NOT hold the write path", and until
 ## something scheduled a pass there was nothing to assert that against. In
 ## ``runquotad`` it is not a figure of speech — every request is handled
@@ -25,7 +27,11 @@
 ## ordering with timestamps the daemon itself records: the pass had started
 ## before the requests were issued, and it had not finished when they were
 ## answered. Both endpoints are MEASURED, not sampled, which is the defect
-## class M15's own crash test had to repair.
+## class the retention crash test had to repair.
+##
+## THE CPU PRESSURE INPUT IS PINNED, the one input held fixed: a
+## zero-pressure file through the daemon's supported `--cpu-pressure-file`
+## override, so the result does not depend on the shared host's load.
 
 import private_broker_owner
 import std/[algorithm, json, options, os, osproc, streams, strutils,
@@ -37,6 +43,7 @@ import runquota_core
 import runquota_observation_store
 import runquota_protocol
 import daemon_binary
+import pinned_cpu_pressure
 import scratch_root
 import daemon_endpoint
 
@@ -87,7 +94,7 @@ type DaemonHandle = object
 
 proc startDaemon(socketPath: string; extraArgs: openArray[string];
                  capture = true): DaemonHandle =
-  var args = @["--socket", socketPath]
+  var args = @["--socket", socketPath] & pinnedCpuPressureArgs()
   # CAPTURE IS TURNED ON unless the case says otherwise: it is off by
   # default (it costs more than the measurement budget allows), and these
   # cases read what the daemon records. A case that passes
@@ -401,7 +408,7 @@ suite "observation_retention_scheduled":
     closePooledConnections(expectedDb)
 
   # -------------------------------------------------------------------------
-  # THE CLAUSE M15 COULD NOT STATE: retention must not hold the write path
+  # THE CLAUSE NOTHING COULD STATE BEFORE: retention must not hold the write path
   # -------------------------------------------------------------------------
 
   test "a lease is granted and an observation recorded while a prune runs":
@@ -421,7 +428,7 @@ suite "observation_retention_scheduled":
     # the daemon-wide lock -- would stop both dead.
     #
     # `LeaseFinished` IS DELIBERATELY NOT IN THE WINDOW ASSERTION, and
-    # saying so is the honest part. M13b publishes the aggregate on that
+    # saying so is the honest part. The daemon publishes the aggregate on that
     # path and flushes the writer synchronously first, so a finish landing
     # mid-prune waits on SQLite's busy timeout for the pass to commit. That
     # is a real cost and it is bounded twice over: the sweeper defers while
@@ -437,8 +444,8 @@ suite "observation_retention_scheduled":
     # timeout's contribution is only reachable by a pass longer than five
     # seconds, which is above this fixture's ceiling for the reason given
     # at `seededExecutions`; when it IS exhausted the whole batch is
-    # dropped and counted, which is OS-2-honest and the trade OS-1 asks
-    # for, and no assertion here covers it.
+    # dropped and counted, which is honest completeness and the trade
+    # "observation never perturbs" asks for, and no assertion here covers it.
     let root = scratchRoot("hold")
     defer: removeScratchRoot(root)
     var endpointPolicy2: PrivateBrokerCallerPolicyBinding
@@ -507,7 +514,7 @@ suite "observation_retention_scheduled":
       check accepted == 1
 
       # AND ONLY NOW THE FINISH, which is allowed to wait: see the note
-      # above on M13b's synchronous flush.
+      # above on the publication's synchronous flush.
       lease.finish(outcome = succeeded(),
         peakMemoryBytes = 1_234_567'u64, processCount = 3'u32,
         majorPageFaults = 11'u64)
@@ -579,10 +586,9 @@ suite "observation_retention_scheduled":
   # -------------------------------------------------------------------------
 
   test "a stats query waiting on a prune does not hold up another client's lease":
-    ## REGRESSION TEST FOR reprobuild-pm
-    ## `issues/2026-11-18-runquota-stats-query-mid-prune-holds-the-daemon-lock.md`.
+    ## REGRESSION TEST: a stats query mid-prune used to hold the daemon lock.
     ##
-    ## THE PROPERTY. §"Retention" says a prune MUST NOT hold the write path,
+    ## THE PROPERTY. A prune MUST NOT hold the write path,
     ## and the arm above shows the sweeper itself does not. This arm closes
     ## the INDIRECT route: a `stats` (or sizing) query drains the
     ## observation writer before it answers, and a drain that lands in a
@@ -804,7 +810,7 @@ suite "observation_retention_scheduled":
     # as a NEGATIVE value, so zero has to survive the flag as a REAL bound
     # of zero rows. `none` and `some(0)` are different instructions and the
     # parser is the only place they can be confused: the library's own
-    # `some(0)` behaviour is gated by M15's unit test, which constructs the
+    # `some(0)` behaviour is gated by the retention unit test, which constructs the
     # policy directly and therefore cannot see a flag that turned zero into
     # `none`. Verified by mutation — spelling the parser `value <= 0` left
     # every other arm in this file green.
@@ -907,7 +913,7 @@ suite "observation_retention_scheduled":
   test "a corrupt store leaves no sweeper and a daemon that still grants leases":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
     defer: restorePrivateBrokerOwner(privateOwner)
-    # OS-4's third named failure, beside a missing daemon and a full disk.
+    # Degrade-never-fail's third named failure, beside a missing daemon and a full disk.
     # A store that will not open has nothing to prune and no schema to
     # prune it with, so a sweeper started against one would spend the
     # daemon's whole life failing on a cadence — and the daemon itself
@@ -972,7 +978,8 @@ suite "observation_retention_scheduled":
   test "a store that turns unwritable mid-flight costs pruning and nothing else":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
     defer: restorePrivateBrokerOwner(privateOwner)
-    # OS-4 AND OS-1 TOGETHER. Retention failing must degrade, never fail a
+    # DEGRADE-NEVER-FAIL AND NEVER-PERTURB TOGETHER. Retention failing
+    # must degrade, never fail a
     # build: the daemon has to keep granting leases with nobody telling
     # the client anything went wrong.
     let root = scratchRoot("ro")

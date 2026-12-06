@@ -28,7 +28,7 @@
 ##   refused. Mutation that fails it: keeping the group for a non-member.
 ##
 ## HOW IT IS ROOT. The test re-executes itself under `unshare --map-auto
-## --map-root-user` (RQE-M14's review ran the drop the same way): root of
+## --map-root-user`: root of
 ## a user namespace whose ids 1..65535 map to the invoking user's
 ## subordinate ranges, with `setgroups` allowed. Account names and group
 ## memberships come from the host's `/etc/passwd` and `/etc/group`, read
@@ -42,11 +42,14 @@
 ##
 ## PREREQUISITES, which fail the test rather than skip it: `unshare` with
 ## `--map-auto` (util-linux >= 2.38, and subordinate id ranges for this
-## user); an account `nobody`; a supplementary group of the invoking
-## account below 65536 that is not its primary group.
+## user); `sg(1)` and a named primary group, when this process's real gid is
+## not its account's primary group (`newuidmap(1)` refuses it, so `unshare`
+## is started under `sg <primary group>`); an account `nobody`; a
+## supplementary group of the invoking account below 65536 that is not its
+## primary group.
 ##
 ## Linux only: darwin has no user namespaces; the same drop was run there
-## as real root with `sudo` (see the RQE-M14 notes).
+## as real root with `sudo`.
 
 when defined(linux):
   import std/[os, osproc, posix, streams, strtabs, strutils, tempfiles,
@@ -57,6 +60,7 @@ when defined(linux):
   import daemon_binary
   import private_daemon_fixture
   import runquota_client
+  import user_namespaces
   import runquota_cli_support/nix_hook
 
   proc flockCall(fd: cint; operation: cint): cint {.
@@ -304,15 +308,20 @@ when defined(linux):
     let unshare = findExe("unshare")
     prerequisite unshare.len > 0, "unshare is not on PATH (a prerequisite)"
     discard cliPath()      # refuse a stale build before anything starts
-    # The namespace itself is a prerequisite, said as such: `newuidmap`
-    # refuses a process whose real gid is not its account's primary group
-    # (a shell under `sg <group>` or `newgrp`), and a host without
-    # subordinate ids refuses everyone.
-    let probe = execCmdEx(quoteShell(unshare) &
-      " --map-auto --map-root-user true")
-    prerequisite probe.exitCode == 0,
-      "cannot create a user namespace with mapped ids (a prerequisite; " &
-      "run outside sg/newgrp): " & probe.output.strip()
+    # The namespace itself is a prerequisite, said as such: a host without
+    # subordinate ids refuses everyone. `newuidmap` also refuses a process
+    # whose real gid is not its account's primary group (a shell under
+    # `sg <group>` or `newgrp`, an agent session started with gid
+    # `runquota`), so the probe and the test both start `unshare` under
+    # `sg <primary group>` when the gid differs (`user_namespaces`); only a
+    # session that cannot switch fails here, naming why.
+    let probe = underPrimaryGroup([unshare, "--map-auto", "--map-root-user",
+      "true"])
+    prerequisite probe.refused.len == 0, probe.refused
+    let probed = execCmdEx(quoteShellCommand(probe.command))
+    prerequisite probed.exitCode == 0,
+      "cannot create a user namespace with mapped ids (a prerequisite): " &
+      probed.output.strip()
     # THE SCRATCH DIRECTORY MUST BE REACHABLE BY THE DROPPED IDS: they are
     # other uids, and a private TMPDIR (`nix develop` sets a 0700
     # `/tmp/nix-shell.*`) would refuse them on its way to the endpoint,
@@ -335,9 +344,10 @@ when defined(linux):
     env[RoleVar] = "inside"
     env[AccountVar] = $getpwuid(getuid()).pw_name
     env["RUNQUOTA_TEST_HOLDER_GROUPS_DIR"] = root
-    let inner = startProcess(unshare, workingDir = getCurrentDir(), env = env,
-      args = ["--map-auto", "--map-root-user", getAppFilename()],
-      options = {poStdErrToStdOut})
+    let launch = underPrimaryGroup([unshare, "--map-auto",
+      "--map-root-user", getAppFilename()]).command
+    let inner = startProcess(launch[0], workingDir = getCurrentDir(),
+      env = env, args = launch[1 .. ^1], options = {poStdErrToStdOut})
     let output = inner.outputStream.readAll()
     let code = inner.waitForExit()
     inner.close()

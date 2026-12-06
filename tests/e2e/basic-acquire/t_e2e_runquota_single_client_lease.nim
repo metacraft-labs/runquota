@@ -1,3 +1,7 @@
+## The daemon's CPU pressure input is pinned to a zero-pressure file through
+## its supported `--cpu-pressure-file` override (`pinned_cpu_pressure`), so the
+## result does not depend on the shared host's load.
+
 import std/[os, osproc, unittest]
 
 import runquota_client
@@ -6,6 +10,7 @@ from runquota_ipc import endpointDirectoryPermissions
 import daemon_binary
 import scratch_root
 import private_broker_owner
+import pinned_cpu_pressure
 
 proc waitForDaemon(socketPath: string) =
   putEnv("RUNQUOTA_SOCKET", socketPath)
@@ -37,9 +42,10 @@ suite "e2e_runquota_single_client_lease":
 
     let process = startProcess(
       daemonPath(),
-      args = ["--socket", socketPath,
+      args = @["--socket", socketPath,
       # The host state in the scratch directory, never the machine's.
-      "--host-identity-file", socketPath.parentDir / "host-id"],
+      "--host-identity-file", socketPath.parentDir / "host-id"] &
+        pinnedCpuPressureArgs(socketDir),
       options = {poStdErrToStdOut}
     )
     try:

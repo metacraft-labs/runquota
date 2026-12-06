@@ -87,8 +87,8 @@ Four more keys turn on and tune **predictive admission**:
 [admission]
 predictive    = "off"   # "on": admit into the predicted tails of running leases
 horizon       = "10s"   # how far ahead that CPU must be predicted free
-pressure-high = "10"    # CPU pressure (percent) above which it, and widening, stop
-pressure-low  = "5"     # ... and below which they resume
+pressure-high = "22"    # CPU pressure (percent) above which it, and widening, stop
+pressure-low  = "14"    # ... and below which they resume
 ```
 
 With `predictive = "on"`, a queued request whose minimum width does not fit
@@ -110,7 +110,101 @@ below `pressure-low`; when the signal cannot be read, nothing is reclaimed
 and widening is unaffected. `runquota status --json` reports all of it under
 `admission_prediction`, and `runquota leases --json` marks each reclaimed
 lease. The thresholds are percentages from 0 to 100, and `pressure-low` may
-not be above `pressure-high`.
+not be above `pressure-high`. The defaults aim to keep a host about 10% over
+its processors: measured on a 32-CPU Linux host, *some* `avg10` read about
+10 to 16 with 1.1 runnable threads per logical CPU and 21 to 25 with 1.3, so
+the gate closes at about 1.3 and opens again below what 1.1 reads. On
+Windows (the `\System\Processor Queue Length` counter) and macOS (the 1-minute
+load average less the logical CPUs) the waiting threads per logical CPU are
+scaled by 70, so the same defaults close at about 1.3 and stay open at 1.1.
+
+The same gate holds back ordinary grants too, whether or not `predictive`
+is on, because a host whose processors are already queued for gains nothing
+from more leases. A used processor is used whoever uses it: pressure from
+RunQuota's own leases (more threads than the widths they declared, or
+oversubscription) closes the gate as outside work does. While the gate is
+closed, a request that fits the budget is granted only while what RunQuota's
+running leases hold is below `pressure-floor` (milli-CPU; by default a
+quarter of the CPU budget, at least one slot), so outside work cannot shut
+leased work out; above the floor its new grants wait too. A floor of the
+whole CPU budget turns this off. Above the floor a request
+waits, `runquota leases --json` says `waiting on CPU pressure`, and an
+immediate request (`RequestLease`, the C
+`rq_lease_request`) is refused with that reason. None waits for ever: each
+held request counts from when the gate first held it in its current closure,
+and one that has waited `pressure-max-hold` (default `10s`, one window of
+`avg10`) is granted at its minimum, at most `pressure-hold-grants` per
+interval for the whole host (by default one per eight CPU slots of the
+budget, at least 2) and the first in admission order, so under pressure that
+never lifts that many leases per interval still reach every waiter. The
+lease row marks such a grant
+(`gate_timer_grant`). Every grant under a closed gate is at the request's
+minimum width. What a class is granted within its reservation is not held,
+what it borrows beyond it is, and with no pressure reading nothing is held.
+`admission_prediction` reports the floor, the bound, the grants per interval
+(`pressure_hold_grants`), the requests the gate
+held in the last pass (`gate_held`, `gate_held_leases`), how long the oldest
+of them has waited, and how many the timer granted:
+
+```toml
+[admission]
+pressure-floor = "4000"      # milli-CPU
+pressure-max-hold = "10s"
+pressure-hold-grants = "4"
+```
+
+A `runquotad` older than `pressure-hold-grants` refuses a file that sets it,
+as it refuses an unknown key: it does not start, and a reload is refused.
+Upgrade the daemon before setting it.
+
+
+A second gate watches the disk. CPU pressure says runnable threads wait for
+a processor; I/O pressure says tasks wait for storage, and only the second
+says that more CPU-bound work fits while more disk-bound work does not. The
+I/O gate reads, on Linux, the *some* `avg10` of `/proc/pressure/io` (the
+share of time at least one task waited on I/O, which work running beside it
+does not hide); on macOS the requests
+in flight on the busiest block-storage driver, 25 points per request; and
+on Windows the busiest `\PhysicalDisk(*)` instance's `% Idle Time` (busy =
+100 − idle). It
+closes above `io-pressure-high` (default 60) and opens below
+`io-pressure-low` (default 30). While it is closed, a request whose I/O
+class is `io-heavy` or `exclusive-io` waits (`waiting on I/O pressure`),
+and every other request is admitted as before, so idle processors keep
+filling with work that does not need the disk. It has no floor, and it
+shares `pressure-max-hold` and `pressure-hold-grants` with the CPU gate:
+one timer per request, whichever gate held it, and at most
+`pressure-hold-grants` requests let through per interval host-wide, by
+either gate. Reading the signal is the `io-pressure` measurement, off by
+default: start the daemon with `--measurement io-pressure=on` to use the
+gate. `runquota status --json` reports it under `io_pressure`.
+
+A request's I/O class is `normal` unless something says otherwise. A
+client can declare one (`runquota run --io-class io-heavy`,
+`runquota acquire --io-class ...`, or the C ABI with `RQ_IO_CLASS_DECLARED` OR-ed into `ioClass`), and a declared
+`io-heavy` or `exclusive-io` class is also charged I/O slots (one, or all
+of them). The daemon also learns the class from each command's finishes:
+one whose I/O rate is above `io-heavy-rate` (default `64MiB/s`) is learned
+`io-heavy`, and so is one whose tasks spend more than half their active
+time (block-I/O wait plus CPU time) waiting on the disk. The rate comes
+from the I/O totals every finish carries; the wait, and an I/O shape over
+the run, come from the launcher's I/O series, the `io-series` measurement
+(`RUNQUOTA_MEASUREMENT=io-series=on`, off by default), and the wait only
+where the kernel counts it (`sysctl kernel.task_delayacct=1` on Linux).
+Each figure is the 90th percentile of the command's last 16 runs, so a
+command is learned `io-heavy` once at least two of its last ten were. A
+learned class is applied to a request that arrives as `normal` and that
+declares no class, and it is judged by the I/O gate only, never charged
+an I/O slot. `runquota leases --json` shows each lease's effective
+`io_class` and whether it was learned (`io_class_learned`), and
+`runquota estimates --json` what each command has taught the daemon.
+
+```toml
+[admission]
+io-pressure-high = "60"
+io-pressure-low = "30"
+io-heavy-rate = "64MiB/s"
+```
 
 A `runquotad` older than this table refuses a file that has it: it does not
 start, and a reload is refused with the budget in force unchanged. Upgrade
@@ -695,8 +789,9 @@ That is a daemon with `--measurement capture=on`. With capture off (the
 default) the second line says so and names the switch, and the third says
 that no host identity or hardware profile was recorded.
 
-1. where it is listening, plus any rendezvous degradation and the state of the
-   published aggregate table;
+1. where it is listening, plus any rendezvous degradation, the state of the
+   published aggregate table and that of the lease file (`lease file: <path>
+   slots=N recharged=K run=<id>`, or `LEASE FILE REFUSED: ...`);
 2. the observation store — open, or the reason it is not;
 3. the host identity and hardware profile.
 
@@ -723,7 +818,9 @@ writer, so a sweep in flight cannot outlive the writer it depends on.
 
 The stats-table file is deliberately **left behind**. A table whose publisher
 has exited is stale, not invalid, and a reader that finds it says so:
-`(publisher not running; entries are stale)`.
+`(publisher not running; entries are stale)`. So is the lease file, for a
+stronger reason: it is how the next daemon charges the leases still running
+([Running leases across a restart](#running-leases-across-a-restart)).
 
 ### Stopping with the process that started it
 
@@ -754,9 +851,13 @@ started with it: both are meant to outlive whoever started them.
 
 `runquotad --idle-exit-after SECONDS` makes a daemon end itself once no client
 connection has been open for `SECONDS`, counted from start-up or from the
-moment the last connection closed. Leases live in sessions and sessions on
-connections, so "no connection" includes "no lease"; a client that merely
-holds a connection open, saying nothing, keeps the daemon alive. When the
+moment the last connection closed. The rule counts connections, not leases:
+a client that merely holds a connection open, saying nothing, keeps the
+daemon alive, and a lease whose client is gone while its child still runs
+(`supervisor_lost`) has no connection, so the daemon can idle out under it.
+That lease is not forgotten: it is in the daemon's lease file, and the next
+daemon on the endpoint charges it until the child is gone ([Running leases
+across a restart](#running-leases-across-a-restart)). When the
 period passes the daemon prints
 
 ```text
@@ -770,6 +871,50 @@ a client whose connection lands in that instant is closed unserved, exactly as
 during a `SIGTERM` shutdown, and should start or find the next daemon.
 
 Without the flag a daemon never idles out.
+
+### Running leases across a restart
+
+A process started under a lease keeps running when the daemon that leased it
+crashes, is upgraded, idles out or retires. So the daemon records every
+running lease in a **lease file** beside its endpoint, `<socket>.leases`
+(`/run/runquota/runquotad.sock.leases`; on Windows beside the path the pipe
+was derived from, or in the state directory for a pipe named outright). The
+file is shared memory: writing a record costs a few stores, and it survives
+the process that wrote it, but not a reboot -- which ends every lease anyway.
+
+- A lease takes a slot when it is granted. When its client reports the child
+  running, the daemon writes the child's pid and start time, and only then
+  answers. A client whose report goes unanswered ends the child itself.
+- A daemon that starts reads the file its predecessor left, and charges every
+  recorded running lease against the budget as `supervisor_lost`. Each is
+  released, as any lost lease is, once its process is gone. `runquota leases
+  --json` shows them with `"recharged": true` and the lease and run they came
+  from. No client can release them: they belong to no session of the new
+  daemon.
+- A file recorded on another boot is discarded.
+- **A file the daemon cannot read stops every grant.** That is a format
+  version newer than this `runquotad` knows, or a record that fails its
+  checks. Requests queue, saying why. The startup line and `runquota status
+  --json` (`lease_file`: `path`, `state: "refused"`, `found_version`,
+  `reason`) name the file and the version found. Either start a `runquotad`
+  that reads that version, or remove the file once no process leased under
+  it is still running: the next admission decision grants again, without a
+  restart.
+- **A file the daemon cannot create stops every grant too.** A lease it could
+  not record before answering would not be charged by the next daemon. This
+  happens, for example, when the file system is full. `lease_file.state` is
+  `unavailable`, with the system's error as `reason`. Every admission
+  decision tries again, so the daemon grants as soon as the file can be
+  created.
+- A grant never takes the file's last free slot: it is kept so that a VM
+  restarted in place can be recorded under its new process before its old
+  record is freed.
+
+The file is owner-only and nothing but the daemon reads it. Each daemon run
+also takes a random **run identifier** (`run_id` in `runquota status --json`),
+and `RUNQUOTA_PARENT_LEASE` names it beside the lease id, so a nested client
+that outlives a restart is refused rather than given a lease of the new run
+that happens to have the same number.
 
 ### One daemon per user on an unprovisioned host
 
@@ -805,6 +950,38 @@ Two lock files sit beside the socket:
 One daemon per *user* is still not one per *host*: two users of an
 unprovisioned host each get their own. Installing the service is what gives a
 host a single authority.
+
+#### Two builds of `runquotad` for one user
+
+`repro` compares the running per-user daemon's image (a content digest of its
+executable) with the `runquotad` it would start itself. When they differ, it
+asks the running daemon to make way:
+
+- **An idle daemon makes way.** It exits, and `repro` starts its own. An
+  upgrade reaches the per-user daemon the first time it is idle.
+- **A busy daemon is joined.** A daemon with another client connected answers
+  that it is busy (`declined`). `repro` uses it for this build and prints a
+  note. Nothing marks it for exit, so it keeps serving until it is idle.
+- **A daemon that refuses the client is left alone.** If the running daemon
+  refuses `repro`'s handshake (for example, it speaks another protocol
+  version), `repro` starts its own daemon beside it on
+  `runquotad-<first 12 hex digits of its digest>.sock` in the same directory,
+  logging to the matching `.log` file, and says so. Until one of them idles
+  out, the two daemons each admit work against the whole budget.
+
+Sessions of one user that use different `runquotad` builds (two development
+shells, for example) would otherwise keep replacing each other's daemon. Pin
+one build for every session of the user:
+
+```text
+runquota daemon pin /path/to/runquotad   # every session of this user starts it
+runquota daemon pin                      # prints the pinned path
+runquota daemon pin --clear              # removes the pin
+```
+
+The pin is `runquotad.pin` in the per-user directory, owner-only. `repro`
+reads it after `RUNQUOTAD_BIN` and before `PATH`. A pin whose file has gone is
+an error that names the pin and both remedies, never a silent fallback.
 
 ### Socket activation (systemd)
 

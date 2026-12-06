@@ -240,8 +240,7 @@ proc crossOwnerOrder*(order: openArray[AdmissionKey]): seq[AdmissionKey] =
   ## The keys of `order` that may decide between two OWNERS' requests: every
   ## key but `priority` and `cache-deadline`. Those two are group attributes
   ## an owner sets for its own groups, and they rank only that owner's
-  ## requests, whatever the division between owners is (reprobuild-specs
-  ## Build-Engine-And-Scheduler.md, "Session groups"): otherwise a user who
+  ## requests, whatever the division between owners is: otherwise a user who
   ## marks every group `urgent` would go before every other user. What is
   ## left -- `starvation`, `fair-share`, `arrival` -- the daemon measures; no
   ## client sets it.

@@ -127,8 +127,11 @@ proc readSizingRuns*(store: ObservationStore; query: SizingQuery): SizingRead =
   let runSql = "select " & [
     selectText("r.run_id"), selectText("r.host_id"), selectText("r.project"),
     selectText("r.entry_point"), selectInt("r.started_at_unix_millis"),
-    selectText("r.capture_completeness")
-  ].join(" || '|' || ") & " from runs r" & runPredicate(query, runParams) &
+    # The run's verdict with its end record, never the registration row
+    # alone: a run the daemon lost observations of is `incomplete` (step 1).
+    selectText(runVerdictCompleteness("r", "x"))
+  ].join(" || '|' || ") & " from runs r" & runVerdictJoin("r", "x") &
+    runPredicate(query, runParams) &
     runOrderKey("r.") & " limit " & $(maxRuns + 1) & ";"
   var runs: seq[SizingRun] = @[]
   var byKey = initTable[string, int]()

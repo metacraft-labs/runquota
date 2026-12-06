@@ -1,4 +1,4 @@
-## M9 gate, clause 1: write and read every spine table.
+## Schema round trip: write and read every spine table.
 ##
 ## No mocks. The store under test is a real SQLite database in a temporary
 ## directory, written and read through the same code the daemon uses, so
@@ -275,7 +275,7 @@ suite "observation_store_round_trip":
     duplicate.exitStatus = 1
     check not store.insertExecution(duplicate)
 
-    # M11 must clamp the foreign residual at zero. The schema makes a
+    # Ambient attribution must clamp the foreign residual at zero. The schema makes a
     # negative residual unstorable, so a clamp regression cannot be
     # persisted even if it reaches the writer.
     check not store.insertAmbientSample(AmbientSampleRow(hostId: "h1",

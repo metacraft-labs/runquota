@@ -1,14 +1,17 @@
-## M13a gate, the daemon half: ``runquotad`` answers queries over the
+## Query interface gate, the daemon half: ``runquotad`` answers queries over the
 ## SOCKET, and admission takes a client's estimate at face value.
 ##
 ## NO MOCKS, AND NOTHING SUBSTITUTED. Every arm runs the real ``runquotad``
 ## binary from ``build/bin``, a real Unix-domain socket, the real RQSP
 ## client library, and the real SQLite store the daemon wrote. The answers
-## asserted on came back over the wire.
+## asserted on came back over the wire. The one input held fixed is the CPU
+## pressure signal, pinned to a zero-pressure file through the daemon's
+## supported `--cpu-pressure-file` override so the result does not depend on
+## the shared host's load.
 ##
 ## THE CONSUMER IS SYNTHETIC, AND SAYS SO. The two consumers the
-## specification names — ``repro stats`` (M18) and ``ct test stats`` (M21)
-## — DO NOT EXIST YET. This file is the consumer: it drives the same
+## specification names — ``repro stats`` and ``ct test stats`` — DO NOT
+## EXIST YET. This file is the consumer: it drives the same
 ## interface they will, through ``runquota_client.queryStats``, and asserts
 ## what comes back. Nothing here pretends to exercise a downstream tool.
 ##
@@ -21,7 +24,8 @@
 ## socket. The direct writes are the fixture; they are never the answer.
 ##
 ## WHY THE DAEMON BINARY RATHER THAN ``initDaemon`` IN PROCESS. The same
-## reason M10, M11 and M13 give: a mutation that only recompiles the test
+## reason the host-identity, attribution and write-path gates give: a
+## mutation that only recompiles the test
 ## reports green while the code under test never executes.
 
 import private_broker_owner
@@ -35,6 +39,7 @@ import runquota_observation_store
 from runquota_observation_store/extensions as extensions import nil
 import runquota_protocol
 import daemon_binary
+import pinned_cpu_pressure
 import daemon_endpoint
 import owner_uid
 import scratch_root
@@ -106,6 +111,7 @@ proc startDaemon(socketPath: string; extraArgs: openArray[string];
                  capture = true): DaemonHandle =
   var args = @["--socket", socketPath,
     "--memory-pressure-source", "unavailable"]
+  args.add(pinnedCpuPressureArgs())
   # Admission here must depend on the ledger alone, not on how much
   # memory this machine happens to have free: on Linux and macOS the host
   # source holds a memory-heavy request the host's free memory does not fit
@@ -203,7 +209,7 @@ proc syntheticProfile(hostId, profileId: string): HostProfileRow =
   ## which is the constraint that makes "two profiles" mean "hardware that
   ## changed", the situation the no-blending rule exists for.
   let hardware = HardwareProfile(
-    cpuModel: "M13a Retired Builder 64", physicalCores: 64,
+    cpuModel: "Query Interface Retired Builder 64", physicalCores: 64,
     logicalCores: 64, ramBytes: 256_000_000_000'i64, swapBytes: 0,
     diskClass: dcNvme, fsType: "apfs", arch: "arm64", os: "macos",
     osVersion: "14.0", kernelVersion: "23.0", virtualization: "none",
@@ -336,7 +342,7 @@ suite "observation_query_interface":
       let live = spanned.distributionFor(liveProfileId.get)
       # THE HARDWARE IDENTITY CAME BACK WITH THE FIGURES.
       check retired.profile.hostId == hostId
-      check retired.profile.cpuModel == "M13a Retired Builder 64"
+      check retired.profile.cpuModel == "Query Interface Retired Builder 64"
       check retired.profile.logicalCores == 64'u64
       check retired.profile.profileHash.len > 0
       check live.profile.profileHash != retired.profile.profileHash

@@ -10,7 +10,7 @@
 ## since — while `connections_failed`, a smaller loss on a neighbouring path,
 ## was in the status JSON all along.
 ##
-## THE POLICY IS UNCHANGED, deliberately. Not raising is correct (OS-4): a
+## THE POLICY IS UNCHANGED, deliberately. Not raising is correct (degrade, never fail): a
 ## daemon must not stop granting leases because it forgot how much memory a
 ## command used last time, and a learned estimate is a cache. "Said once" is
 ## unchanged too — an unbounded log for a store that fails on every batch is
@@ -19,6 +19,9 @@
 ##
 ## NO MOCKS. The real `runquotad` binary, a real socket, the shipped client,
 ## and the daemon's own inspection subject.
+## The daemon's CPU pressure input is pinned to a zero-pressure file through
+## its supported `--cpu-pressure-file` override, so the result does not
+## depend on the shared host's load.
 ##
 ## HOW THE FAILURE IS PROVOKED: `--estimate-db` is pointed at a path that is
 ## a DIRECTORY. `sqlite3` cannot open a directory as a database, so every
@@ -37,6 +40,7 @@ import runquota_persistence
 import runquota_protocol
 import daemon_binary
 import daemon_endpoint
+import pinned_cpu_pressure
 import scratch_root
 
 const
@@ -69,10 +73,11 @@ type DaemonHandle = object
 
 proc startDaemon(socketPath, stateDir, estimateDb: string): DaemonHandle =
   let process = startProcess(daemonPath(),
-    args = ["--socket", socketPath,
-            "--host-identity-file", stateDir / "host-id",
-            "--estimate-db", estimateDb,
-            "--ambient-sample-interval-millis", "0"],
+    args = @["--socket", socketPath,
+             "--host-identity-file", stateDir / "host-id",
+             "--estimate-db", estimateDb,
+             "--ambient-sample-interval-millis", "0"] &
+           pinnedCpuPressureArgs(stateDir),
     options = {poStdErrToStdOut})
   for _ in 0 ..< 400:
     if endpointIsBound(socketPath): break
@@ -171,7 +176,7 @@ suite "estimate_write_failures_are_visible":
       let after = waitForFailures(client, 20_000)
       echo "  estimate write failures: batches=", after.failures,
         " rows=", after.rows
-      # THE DAEMON IS STILL SERVING, which is the half of OS-4 the policy
+      # THE DAEMON IS STILL SERVING, which is the half of degrade-never-fail the policy
       # is built around: a store that cannot be written must not stop a
       # lease being granted.
       completeOne(session, 99'u64 * MiB)

@@ -5,10 +5,7 @@
 ## left running for every invocation that adopts it, so when an installer
 ## replaced the bundle it came from, it kept serving the new `repro` from the
 ## old image and nothing could stop it short of killing it -- which ends the
-## leases it holds (reprobuild-pm issue
-## 2026-10-26-windows-runquotad-from-a-replaced-bundle-keeps-serving-the-new-repro).
-## The decision (reprobuild-specs/RunQuota-Host-Configuration.md, "A daemon
-## from another build makes way"):
+## leases it holds. The decision, "a daemon from another build makes way":
 ##
 ## * a retiring daemon keeps serving every client it has, and admits new
 ##   ones, until no client connection is open; then it exits 0 through the
@@ -34,17 +31,22 @@
 ##
 ## NO MOCKS. The shipped `runquota` and `runquotad` binaries, a real
 ## endpoint, the real client library.
+## The daemon's CPU pressure input is pinned to a zero-pressure file through
+## its supported `--cpu-pressure-file` override, so the result does not
+## depend on the shared host's load.
 
 import private_broker_owner
-import std/[os, osproc, streams, strutils, unittest]
+import std/[monotimes, os, osproc, streams, strutils, times, unittest]
 
-from runquota_ipc import endpointDirectoryPermissions, endpointForPath
+from runquota_ipc import Endpoint, endpointDirectoryPermissions,
+  endpointForPath
 import runquota_client
 import runquota_core
 import runquota_core/image_digest
 import runquota_protocol
 import daemon_binary
 import daemon_endpoint
+import pinned_cpu_pressure
 from runquota_core/child_process import runCapturedProcess
 import scratch_root
 
@@ -75,16 +77,17 @@ proc hostStateDir(root: string): string =
 
 proc startDaemon(socketPath, stateDir: string): Process =
   result = startProcess(daemonPath(),
-    args = ["--socket", socketPath,
-            "--host-config", stateDir / "runquotad.toml",
-            "--host-identity-file", stateDir / "host-id",
-            "--ambient-sample-interval-millis", "0", "--no-write-stats",
-            "--memory-bytes", $(8'u64 * 1024'u64 * MiB),
-            "--memory-pressure-source", "unavailable"],
+    args = @["--socket", socketPath,
+             "--host-config", stateDir / "runquotad.toml",
+             "--host-identity-file", stateDir / "host-id",
+             "--ambient-sample-interval-millis", "0", "--no-write-stats",
+             "--memory-bytes", $(8'u64 * 1024'u64 * MiB),
+             "--memory-pressure-source", "unavailable"] &
+           pinnedCpuPressureArgs(stateDir),
     options = {poStdErrToStdOut})
   # Not yet owned by any `defer` of the caller: a failed startup stops the
-  # daemon here, a Defect from `doAssert` included (reprobuild-pm
-  # `issues/2026-11-20-posix-daemon-fixtures-leak-a-running-daemon-when-the-bind-wait-times-out.md`).
+  # daemon here, a Defect from `doAssert` included, so a bind wait that times
+  # out does not leave a running daemon behind.
   var started = false
   try:
     for _ in 0 ..< 400:
@@ -134,6 +137,54 @@ proc takeLease(session: var RunQuotaSession; label: string): RunQuotaLease =
   result = session.requestLease(resourceRequest(label, milliCpu(100),
     bytes(1'u64 * MiB)))
   doAssert result.active, "lease " & label & " was not granted"
+
+proc retireOnceIdle(endpoint: Endpoint; imageDigest, reason: string;
+                    asker: var RunQuotaClient): DaemonRetirementMessage =
+  ## Ask the daemon, as the image `imageDigest` names, to make way once no
+  ## other client connection is open, and return its `retirementRetiring`
+  ## answer with `asker` still connected: the daemon exits when it closes.
+  ##
+  ## WHY IT ASKS MORE THAN ONCE. The daemon counts a connection from
+  ## admission until a worker has read its EOF, and a client's `close`
+  ## returns before that. A connection the test has already closed can
+  ## therefore still be counted when the next one asks, and so can the one
+  ## an attempt below has just closed. Under load this happened:
+  ## the count included a probe closed a moment earlier, and the case
+  ## failed with `otherConnections was 1`. No sleep is long enough on every
+  ## host, and only the daemon knows when its count reaches zero. A declined
+  ## handover is how it says that it has not: it marks nothing and reports
+  ## the count. So a decline is answered by asking again on a fresh
+  ## connection, until the daemon answers `retiring` or the budget runs out.
+  ## Any other answer is returned at once. A daemon that never retires once
+  ## idle still fails the case: when the budget runs out, the last declined
+  ## answer is returned, with `asker` connected, and the caller's checks on
+  ## it fail. Returning rather than raising keeps the case going to its
+  ## `reap()`, which kills the daemon, so a failing case leaves no
+  ## `runquotad` behind.
+  ##
+  ## THE GAP BACKS OFF, from 25 ms doubling up to 500 ms. The daemon logs
+  ## a line for every `RetireDaemon`, into a pipe this suite reads only after
+  ## the daemon exits (`restOfLog`). Asking every 25 ms for the whole budget
+  ## filled that 64 KiB pipe: the daemon blocked writing its log line, the
+  ## client waited for an answer that never came, and a daemon that never
+  ## went idle hung the case until the runner's per-test bound, not the
+  ## budget here. With the backoff, the budget comes to a few dozen lines.
+  let deadline = getMonoTime() + initDuration(milliseconds = ExitBudgetMillis)
+  var gapMillis = 25
+  while true:
+    asker = connect(endpoint)
+    result = asker.retireDaemon(expectedImageDigest = imageDigest,
+      reason = reason)
+    if result.decision != retirementDeclined:
+      return
+    if getMonoTime() >= deadline:
+      checkpoint "runquotad never became idle enough to retire: " &
+        result.detail
+      return
+    checkpoint "retire declined, asking again: " & result.detail
+    asker.close()
+    sleep(gapMillis)
+    gapMillis = min(gapMillis * 2, 500)
 
 suite "daemon retirement":
 
@@ -248,6 +299,9 @@ suite "daemon retirement":
     defer: delEnv("RUNQUOTA_SOCKET")
 
     var daemon = startDaemon(socket, state)
+    # A running daemon answers a probe: the one `daemon stop --wait` uses to
+    # tell it from a daemon that is gone.
+    check probeEndpoint(endpointForPath(socket), 5_000) == probeAnswered
     # The digest the daemon took of ITSELF at start is the digest of the file
     # this suite started: the identity a client compares is real.
     let image = imageDigestOf(daemonPath())
@@ -263,21 +317,101 @@ suite "daemon retirement":
     asker.close()
     sleep(300)
     check daemon.running
-    check daemonReachable(endpointForPath(socket))
 
     # Another image retires it, and with nobody else connected it goes as
-    # soon as the asker hangs up.
-    var other = connect(endpointForPath(socket))
-    let differs = other.retireDaemon(
-      expectedImageDigest = ImageDigestPrefix & repeat('0', 64),
-      reason = "another build")
+    # soon as the asker hangs up. The same daemon answers, so the request
+    # that named its own image left it running. The count is not read
+    # straight after the asker's close: see `retireOnceIdle`.
+    var other: RunQuotaClient
+    let differs = retireOnceIdle(endpointForPath(socket),
+      ImageDigestPrefix & repeat('0', 64), "another build", other)
     check differs.decision == retirementRetiring
     check differs.otherConnections == 0'u32
     check differs.daemonImageDigest == image
+    check differs.daemonProcessId == uint64(daemon.processID)
     other.close()
     check daemon.reap() == 0
     daemon.close()
     check not endpointIsBound(socket)
+
+  test "a handover to a busy daemon is declined, and the daemon stays":
+    # THE WAR, FROM THE DAEMON'S SIDE: two current images retiring each
+    # other's per-user daemon. Another image's client asks while this daemon serves a build. Before
+    # the fix it was marked retiring and exited when that build left, so the
+    # user's daemon changed image at every alternation. Now it declines, is
+    # NOT marked, and outlives the build; only once idle does a handover
+    # retire it.
+    let privateOwner = bindPrivateBrokerOwnerToCaller()
+    defer: restorePrivateBrokerOwner(privateOwner)
+    let root = scratchRoot("busy")
+    defer: removeScratchRoot(root)
+    var policy: PrivateBrokerCallerPolicyBinding
+    defer: restorePrivateBrokerPolicy(policy)
+    let socket = rendezvousDir(root, policy) / "d.sock"
+    let state = hostStateDir(root)
+    putEnv("RUNQUOTA_SOCKET", socket)
+    defer: delEnv("RUNQUOTA_SOCKET")
+    let otherImage = ImageDigestPrefix & repeat('0', 64)
+
+    var daemon = startDaemon(socket, state)
+    var build = connect(endpointForPath(socket))
+    var session = build.registerSession("build", "1")
+    var lease = session.takeLease("in-flight")
+
+    var asker = connect(endpointForPath(socket))
+    let busy = asker.retireDaemon(expectedImageDigest = otherImage,
+      reason = "another build")
+    check busy.decision == retirementDeclined
+    check busy.otherConnections == 1'u32
+    check "busy" in busy.detail
+    asker.close()
+
+    # The build ends and every client is gone: the daemon STAYS, because
+    # nothing marked it retiring.
+    lease.release()
+    session.closeSession()
+    build.close()
+    sleep(500)
+    check daemon.running
+
+    # Idle now: the same handover retires it, and it goes once the asker
+    # hangs up. The daemon that answers is the one that declined, so it
+    # stayed. The connections just closed may still be counted for a moment:
+    # see `retireOnceIdle`.
+    var idleAsker: RunQuotaClient
+    let idle = retireOnceIdle(endpointForPath(socket), otherImage,
+      "another build, idle", idleAsker)
+    check idle.decision == retirementRetiring
+    check idle.otherConnections == 0'u32
+    check idle.daemonProcessId == uint64(daemon.processID)
+    idleAsker.close()
+    check daemon.reap() == 0
+    let log = daemon.restOfLog()
+    checkpoint "daemon's log:\n" & log
+    check "declined, busy" in log
+    daemon.close()
+    check not endpointIsBound(socket)
+
+  test "daemon pin records, prints and clears the per-user image pin":
+    when defined(posix):
+      let root = scratchRoot("pin")
+      defer: removeScratchRoot(root)
+      # The documented isolation knob for the per-user endpoint directory.
+      putEnv("RUNQUOTA_USER_ENDPOINT_DIR", root / "ep")
+      defer: delEnv("RUNQUOTA_USER_ENDPOINT_DIR")
+      let none = runCli("daemon", "pin")
+      check none.code == 0
+      check "no runquotad is pinned" in none.output
+      let pinned = runCli("daemon", "pin", daemonPath())
+      check pinned.code == 0
+      check runCli("daemon", "pin").output.strip() == daemonPath()
+      check readFile(root / "ep" / "runquotad.pin").strip() == daemonPath()
+      check runCli("daemon", "pin", root / "no-such-runquotad").code == 1
+      check runCli("daemon", "pin", "--bogus").code == 2
+      let cleared = runCli("daemon", "pin", "--clear")
+      check cleared.code == 0
+      check "removed the runquotad pin" in cleared.output
+      check not fileExists(root / "ep" / "runquotad.pin")
 
   test "stop with no daemon is success, and bad arguments are refused":
     let root = scratchRoot("none")

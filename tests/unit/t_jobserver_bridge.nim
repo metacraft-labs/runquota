@@ -99,13 +99,31 @@ suite "RUNQUOTA_PARENT_LEASE":
         ("18446744073709551615", high(uint64))]:
       putEnv(ParentLeaseEnvVar, text)
       let parsed = parentLeaseFromEnvironment()
-      check parsed.isSome and parsed.get().value == want
+      # A bare id is a reference from a launcher that predates run ids: it
+      # names no run.
+      check parsed.isSome and parsed.get().id.value == want and
+        parsed.get().runId == 0'u64
     for text in ["", "0", "-3", "abc", "12a", "18446744073709551616",
         "123456789012345678901"]:
       putEnv(ParentLeaseEnvVar, text)
       check parentLeaseFromEnvironment().isNone
     delEnv(ParentLeaseEnvVar)
     check parentLeaseFromEnvironment().isNone
+
+  test "a lease id with the daemon run it was granted under":
+    let parsed = parseParentLease("42@00000000deadbeef")
+    check parsed.isSome
+    check parsed.get().id.value == 42'u64
+    check parsed.get().runId == 0xdeadbeef'u64
+    # The spelling round-trips, and a reference with no run is the bare id.
+    check $parsed.get() == "42@00000000deadbeef"
+    check $ParentLeaseRef(id: leaseId(9), runId: 0'u64) == "9"
+    check parseParentLease("7@FFFFFFFFFFFFFFFF").get().runId == high(uint64)
+    # A run that is not 16 hex digits, or is 0, is malformed: absent.
+    for text in ["42@", "42@deadbeef", "42@00000000deadbeefx",
+        "42@0000000000000000", "@00000000deadbeef", "42@00000000deadbeeg",
+        "0@00000000deadbeef"]:
+      check parseParentLease(text).isNone
 
 suite "RequestSubLease wire form":
   test "round trip, and the minor that announces it":
@@ -123,9 +141,22 @@ suite "RequestSubLease wire form":
     check decoded.cpuMinMilli == 1000'u32
     check decoded.cpuPreferredMilli == 4000'u32
     check decoded.memoryBytes == 0'u64
+    check not decoded.sendParentRunId
     check not decodeRequestSubLease(encodeRequestSubLease(msg) & "x", decoded)
     check not decodeRequestSubLease(
       encodeRequestSubLease(msg)[0 .. ^2], decoded)
+    # `DaemonRunMinor`: the parent's run trails the request, exactly 8 bytes.
+    var withRun = msg
+    withRun.parentRunId = 0x1122334455667788'u64
+    withRun.sendParentRunId = true
+    let wire = encodeRequestSubLease(withRun)
+    check wire.len == encodeRequestSubLease(msg).len + 8
+    check decodeRequestSubLease(wire, decoded)
+    check decoded.sendParentRunId
+    check decoded.parentRunId == 0x1122334455667788'u64
+    check decoded.parentLeaseId.value == 41'u64
+    check not decodeRequestSubLease(wire & "x", decoded)
+    check RqspProtocolMinor >= DaemonRunMinor
     var kind: RqspMessageKind
     check messageKindFromWire(41'u16, kind) and kind == rqRequestSubLease
     check RqspProtocolMinor >= SubLeaseMinor
@@ -184,6 +215,30 @@ suite "a range asked of an older daemon":
     resources.cpu = milliCpu(16000)
     check widthForPeer(range, NegotiatedWidthsMinor, 8000, resources) == range
     check resources.cpu.value == 16000'u32
+
+  test "memory per slot reaches an older daemon as the preferred width's":
+    # An older daemon ignores the flag and would read 512 MiB as the whole
+    # lease's: it is sent the preferred width's total instead, never less
+    # than was meant, and no flag.
+    const MiB = 1024'u64 * 1024'u64
+    let range = WidthRange(present: true, minMilli: 1000,
+      preferredMilli: 32000, resizable: true, memoryPerSlot: true)
+    var resources = resourceVector(milliCpu(32000), bytes(512'u64 * MiB))
+    let older = widthForPeer(range, MemoryPerSlotMinor - 1, 8000, resources)
+    check older.present
+    check not older.memoryPerSlot
+    check older.minMilli == 1000'u32 and older.preferredMilli == 32000'u32
+    check resources.memory.value == 32'u64 * 512'u64 * MiB
+    # Below negotiated widths: one value, capped to the budget, and the
+    # memory of that value.
+    resources = resourceVector(milliCpu(32000), bytes(512'u64 * MiB))
+    check not widthForPeer(range, 5, 8000, resources).present
+    check resources.cpu.value == 8000'u32
+    check resources.memory.value == 8'u64 * 512'u64 * MiB
+    # At the minor the flag and the per-slot figure travel unchanged.
+    resources = resourceVector(milliCpu(32000), bytes(512'u64 * MiB))
+    check widthForPeer(range, MemoryPerSlotMinor, 8000, resources) == range
+    check resources.memory.value == 512'u64 * MiB
 
 suite "RUNQUOTA_JOBSERVER_TREE":
   test "a bridge appends its own FIFO path to the inherited list":

@@ -1,4 +1,4 @@
-## M11 gate, the measured half: ``foreign_*`` tracked against a KNOWN
+## Ambient-load attribution gate, the measured half: ``foreign_*`` tracked against a KNOWN
 ## synthetic load, running alongside real RunQuota-admitted executions.
 ##
 ## No mocks. The sampler is the real one the daemon starts, writing real
@@ -6,7 +6,10 @@
 ## ``runquotad`` over a real socket; the load is real CPU burnt and real
 ## pages touched. The deterministic half of the gate — the arithmetic and
 ## the clamp, asserted to the bit — is
-## ``t_observation_store_ambient_attribution``.
+## ``t_observation_store_ambient_attribution``. The one stand-in: each
+## daemon's CPU pressure input is pinned to a zero-pressure file through its
+## supported ``--cpu-pressure-file`` override, so the result does not depend
+## on the shared host's load.
 ##
 ## HOW THE LOAD IS MADE KNOWN. The synthetic load runs as THREADS OF THIS
 ## PROCESS, and the figure it is compared against is this process's own
@@ -36,7 +39,7 @@
 ## once. Drift on that timescale is uncorrelated with a load toggled every
 ## few hundred milliseconds, so pooling all the ON samples against all the
 ## OFF samples cancels it; a sampler reporting a CONSTANT does not cancel,
-## and reads as no effect at all. This is M4's finding — many short
+## and reads as no effect at all. This is the observation ring's finding — many short
 ## measurement loops beat few long ones — applied to a different quantity.
 ##
 ## WHAT THIS FILE ASSERTS, AND WHAT IT DELIBERATELY DOES NOT. It asserts
@@ -105,6 +108,7 @@ import runquota_client
 import runquota_core
 import runquota_observation_store
 import daemon_binary
+import pinned_cpu_pressure
 import scratch_root
 import unwinding_require
 
@@ -935,8 +939,9 @@ suite "ambient_load_attribution":
     let daemon = startProcess(daemonBinary,
       # `--no-write-stats` says "not enabled" explicitly, whatever the
       # default: a capturing daemon here would open the HOST-WIDE store.
-      args = ["--socket", socketPath, "--cpu-milli", "64000",
-              "--memory-bytes", "68719476736", "--no-write-stats"],
+      args = @["--socket", socketPath, "--cpu-milli", "64000",
+               "--memory-bytes", "68719476736", "--no-write-stats"] &
+             pinnedCpuPressureArgs(dir),
       options = {poStdErrToStdOut})
     var load = LoadGenerator()
     try:
@@ -979,7 +984,7 @@ suite "ambient_load_attribution":
           bytes(256'u64 * 1024'u64 * 1024'u64)))
         check lease.active
         # Admitted by RunQuota, and now reporting its own figures -- the
-        # same intake the socket will feed in M13.
+        # same intake the socket write path feeds.
         reportSelfExecution("lease-" & $lease.id.value, figures.cpu,
           figures.rss)
         leases.add(lease)
@@ -1152,19 +1157,21 @@ suite "ambient_load_attribution":
     # configured cadence allows in the time it has been alive.
     let daemonStartedAt = epochTime()
     let daemon = startProcess(daemonBinary,
-      args = ["--socket", socketPath, "--observation-db", dbPath,
-              "--host-identity-file", dir / "host-id",
-              # Capture is off by default (it costs more than the
-              # measurement budget allows); this test reads what it records.
-              "--measurement", "capture=on",
-              "--ambient-sample-interval-millis", $cadenceMillis],
+      args = @["--socket", socketPath, "--observation-db", dbPath,
+               "--host-identity-file", dir / "host-id",
+               # Capture is off by default (it costs more than the
+               # measurement budget allows); this test reads what it records.
+               "--measurement", "capture=on",
+               "--ambient-sample-interval-millis", $cadenceMillis] &
+             pinnedCpuPressureArgs(dir),
       options = {poStdErrToStdOut})
     var startupLines: seq[string] = @[]
     var rowsWhileRunning: seq[AmbientSampleRow] = @[]
     var ticksPossible = 0
     var eligibleTicks = 0
     # The in-flight figures this test's client declares about its own lease
-    # (M13). Held as constants so the daemon's `self_*` can be asserted to
+    # (over the socket write path). Held as constants so the daemon's
+    # `self_*` can be asserted to
     # the bit rather than inside a band.
     const
       reportedCpuMilliPct = 7_250'u32 # 7.25% of the whole host
@@ -1198,9 +1205,10 @@ suite "ambient_load_attribution":
       # than this: a budget measured from here can only be an undercount.
       let leaseGrantedAt = epochTime()
 
-      # M13 CLOSES M11'S DEFERRAL (1), AND THIS IS WHERE IT SHOWS.
+      # THE SOCKET WRITE PATH CLOSES THE ATTRIBUTION DEFERRAL, AND THIS IS
+      # WHERE IT SHOWS.
       #
-      # M11 recorded that nothing fed `self_*` in production, because RQSP
+      # The attribution work recorded that nothing fed `self_*` in production, because RQSP
       # carried no in-flight client figures: a live daemon therefore wrote
       # `self_* = 0` and attributed every execution it had itself admitted
       # to `foreign`. This test asserted that zero, on purpose, so the gap
@@ -1311,7 +1319,7 @@ suite "ambient_load_attribution":
     # THE SPLIT IS NOT A HEDGE, it is the only honest way to state this: a
     # sampler tick can fall between the lease being granted and the report
     # arriving, and such a row has genuinely never been told anything. The
-    # ORIGINAL M11 assertion is what governs it, unchanged. Everything from
+    # ORIGINAL attribution assertion is what governs it, unchanged. Everything from
     # a full cadence after the report onwards has been told, and must show
     # it. `reportedAt + cadenceMillis` skips the one tick that may have
     # been in flight across the send.
@@ -1321,7 +1329,7 @@ suite "ambient_load_attribution":
     # EMPTY -- every observed run reports `before=0`. It is kept because
     # a slower host could land a tick there and that row would be
     # legitimately untold, not because it proves anything. Nothing here
-    # relies on it, and the M11 property it used to carry -- that a lease
+    # relies on it, and the attribution property it used to carry -- that a lease
     # RESERVATION never becomes a measurement -- is carried instead by the
     # exact equality in the "after" half below: `self` must be the sum of
     # what was DECLARED to the bit, so a daemon that added the lease's
@@ -1345,7 +1353,7 @@ suite "ambient_load_attribution":
         check row.selfRssBytes == 0
         check row.foreignCpuPct == row.cpuBusyPct
       elif row.sampledAtUnixMillis > reportedAt + cadenceMillis:
-        # M13: the protocol carries in-flight client figures, so `self_*`
+        # The protocol carries in-flight client figures, so `self_*`
         # is the sum of what clients declared -- exactly, and nothing else.
         inc rowsAfterReport
         check row.selfCpuPct == reportedCpuPct
@@ -1424,12 +1432,13 @@ suite "ambient_load_attribution":
       let dbPath = root / (tag & ".sqlite")
       putEnv("RUNQUOTA_SOCKET", socketPath)
       let process = startProcess(binary,
-        args = ["--socket", socketPath, "--observation-db", dbPath,
-                "--host-identity-file", root / "host-id",
-                # Capture is off by default (it costs more than the
-                # measurement budget allows); this test reads what it records.
-                "--measurement", "capture=on",
-                "--ambient-sample-interval-millis", $cadenceMillis],
+        args = @["--socket", socketPath, "--observation-db", dbPath,
+                 "--host-identity-file", root / "host-id",
+                 # Capture is off by default (it costs more than the
+                 # measurement budget allows); this test reads what it records.
+                 "--measurement", "capture=on",
+                 "--ambient-sample-interval-millis", $cadenceMillis] &
+               pinnedCpuPressureArgs(root),
         options = {poStdErrToStdOut})
       # The three startup lines, so the daemon is past initialisation and
       # the sampler has been started before the window opens.

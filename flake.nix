@@ -14,7 +14,7 @@
     # Interface catalog consumed by the selected reprobuild SDK. Keep this
     # immutable pin independent of an older workspace catalog checkout.
     runquota-package-catalog = {
-      url = "github:metacraft-labs/reprobuild-packages/7559a1c9648c45117381d6ab38829dfa6177d701";
+      url = "github:metacraft-labs/reprobuild-packages/28243245d7c7cfe7f52d3bfc3d8e5a586f144b8e";
       flake = false;
     };
 
@@ -36,8 +36,8 @@
       flake = false;
     };
 
-    # THE SHARED-MEMORY LIBRARY, and M13b is the first thing in this repo
-    # that needs it. `runquota_stats_table` -- the published aggregate
+    # THE SHARED-MEMORY LIBRARY, and the published aggregate table is the
+    # first thing in this repo that needs it. `runquota_stats_table` -- the published aggregate
     # table -- reuses `shm_lease/anchor` (boot id, process start time, the
     # pid-reuse-proof liveness verdict), `shm_lease/waitword` (the host
     # page size, which is 16 KiB on Apple Silicon and never 4096) and, in
@@ -142,8 +142,9 @@
           # A host budget the daemon's reader would refuse: the classes
           # reserve more CPU than the declared budget. The `--machine` flag
           # names a machine other than `local`, so it leaves the local
-          # budget to the file and the module must still judge it (reprobuild-pm
-          # issue 2026-11-21-runquota-nix-modules-skip-the-reservation-check-on-a-machine-flag-the-daemon-ignores-for-it).
+          # budget to the file and the module must still judge it: the daemon
+          # ignores that flag for the local budget, so skipping the check on
+          # it would let a host start with a budget its daemon refuses.
           nixosOverReservedEval = inputs.nixos-modules.inputs.nixpkgs.lib.nixosSystem {
             modules = [
               self.nixosModules.runquotad
@@ -547,6 +548,12 @@
               nixosTest = inputs.nixos-modules.inputs.nixpkgs.legacyPackages.${system}.testers.runNixOSTest;
               runquotadModule = self.nixosModules.runquotad;
             };
+            # The host-wide daemon is reachable after a reboot, its account,
+            # group and rendezvous directory recreated (`/run` is a tmpfs).
+            nixos-reboot-reachable = import ./nix/tests/reboot-reachable.nix {
+              nixosTest = inputs.nixos-modules.inputs.nixpkgs.legacyPackages.${system}.testers.runNixOSTest;
+              runquotadModule = self.nixosModules.runquotad;
+            };
           }
           // {
 
@@ -930,6 +937,10 @@
               # cannot find one of them fails rather than skips.
               pkgs.cargo
               pkgs.rustc
+              # `runquota run`'s nextest adapter is tested against the real
+              # cargo-nextest: the compile it starts and the tests it runs
+              # are both measured under the grant.
+              pkgs.cargo-nextest
               pkgs.gnumake
               pkgs.ninja
               # PROMETHEUS'S `promtool`, which the capacity-metrics tests run
@@ -938,8 +949,32 @@
               # that defines it, not by a reimplementation in the test. The
               # `cli` output holds promtool alone, without the server.
               pkgs.prometheus.cli
+              # `flock(1)`, a prerequisite the Nix-daemon budget test declares
+              # on Linux and darwin (it serialises its ledger with it). macOS
+              # ships none. Only `flock` is exposed, not the rest of
+              # util-linux: its `kill`, `script`, `getopt` and the like would
+              # shadow the BSD tools the darwin tests run against.
+              (pkgs.runCommand "util-linux-flock" { } ''
+                mkdir -p $out/bin
+                ln -s ${pkgs.util-linux}/bin/flock $out/bin/flock
+              '')
             ]
             ++ pkgs.lib.optionals pkgs.stdenv.isLinux [
+              # `unshare(1)` and `nsenter(1)` for the tests that need a second
+              # kernel uid (`t_session_group_admission`, `t_class_sockets`,
+              # `t_foreign_namespace_client` and the others that use user
+              # namespaces). Taken from here, not from the host: the second-uid
+              # case maps two ranges with two `--map-users` options, and
+              # util-linux before 2.40 keeps only the last one. Ubuntu 24.04,
+              # GitHub's hosted image, ships 2.39.3, where this user's own uid
+              # was left unmapped and the case failed. Only these two are
+              # exposed; `newuidmap`/`newgidmap` must stay the host's set-user-id
+              # ones.
+              (pkgs.runCommand "util-linux-namespaces" { } ''
+                mkdir -p $out/bin
+                ln -s ${pkgs.util-linux}/bin/unshare $out/bin/unshare
+                ln -s ${pkgs.util-linux}/bin/nsenter $out/bin/nsenter
+              '')
               pkgs.zig
               pkgs.patchelf
               pkgs.binutils

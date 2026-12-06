@@ -5,7 +5,7 @@
 | Status | in-progress; fix/release-validation-failures |
 | Recorded | 2026-09-29 |
 | Observed in | RunQuota `718598e`, diagnostic `36568279172` |
-| Area | `t_m5_process_exec_bench_contract.nim` |
+| Area | `t_process_exec_bench_contract.nim` |
 
 ## Observed
 

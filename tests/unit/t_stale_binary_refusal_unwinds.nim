@@ -10,9 +10,8 @@
 ## just spawned) could start a real `runquotad` with a fresh daemon binary
 ## and THEN be refused the CLI -- exiting with the daemon still running,
 ## reparented and holding its endpoint. Leftover `runquotad.exe` processes
-## accumulated on a Windows host this way (reprobuild-pm
-## `issues/2026-11-16-daemon-binary-staleness-guard-quits-after-a-caller-already-spawned-a-daemon.md`;
-## the sibling hazard in `unittest.require` is `unwinding_require.nim`).
+## accumulated on a Windows host this way (the sibling hazard in
+## `unittest.require` is `unwinding_require.nim`).
 ##
 ## The properties protected here:
 ##   1. A refusal RAISES `AppBinaryUnusable`, a `CatchableError`, so the

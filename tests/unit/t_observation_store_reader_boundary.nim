@@ -1,4 +1,4 @@
-## M13a gate, the negative control: ``runquotad`` IS THE ONLY SANCTIONED
+## The query interface, the negative control: ``runquotad`` IS THE ONLY SANCTIONED
 ## READER of the observation store, and client code that opens the database
 ## file directly fails this inspection gate.
 ##

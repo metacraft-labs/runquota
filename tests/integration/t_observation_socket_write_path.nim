@@ -1,4 +1,4 @@
-## M13 gate: the write path over the socket — the FALLBACK path.
+## Socket write-path gate: the write path over the socket — the FALLBACK path.
 ##
 ## NO MOCKS, AND NOTHING SUBSTITUTED. Every arm below runs the real
 ## ``runquotad`` binary from ``build/bin``, a real Unix-domain socket, the
@@ -11,8 +11,9 @@
 ## daemon — and each of those is a real hostile or broken client, not a
 ## stand-in for one.
 ##
-## WHY THE DAEMON BINARY RATHER THAN ``initDaemon`` IN PROCESS. M10's
-## record and M11's mutation (15) both say the same thing: the daemon-side
+## WHY THE DAEMON BINARY RATHER THAN ``initDaemon`` IN PROCESS. The
+## host-identity record and the attribution work's mutation (15) both say
+## the same thing: the daemon-side
 ## behaviour has to be exercised through ``scripts/build_apps.sh`` and the
 ## binary on disk, because a mutation that only recompiles the test reports
 ## green while the code under test never executes.
@@ -23,6 +24,10 @@
 ## ACCEPTANCE path and almost no REFUSAL path. Four of the six tests here
 ## are refusals or degradations, and each is reached by doing something a
 ## client library cannot be asked to do.
+##
+## THE CPU PRESSURE INPUT IS PINNED, the one input held fixed: a
+## zero-pressure file through the daemon's supported `--cpu-pressure-file`
+## override, so the result does not depend on the shared host's load.
 
 import private_broker_owner
 import std/[json, options, os, osproc, streams, strutils, tables,
@@ -35,6 +40,7 @@ import runquota_core
 import runquota_observation_store
 import runquota_protocol
 import daemon_binary
+import pinned_cpu_pressure
 import daemon_endpoint
 import owner_uid
 import scratch_root
@@ -113,7 +119,7 @@ type DaemonHandle = object
 
 proc startDaemon(socketPath: string; extraArgs: openArray[string];
                  capture = true): DaemonHandle =
-  var args = @["--socket", socketPath]
+  var args = @["--socket", socketPath] & pinnedCpuPressureArgs()
   # CAPTURE IS TURNED ON unless the case says otherwise: it is off by
   # default (it costs more than the measurement budget allows), and these
   # cases read what the daemon records. A case that passes
@@ -127,7 +133,7 @@ proc startDaemon(socketPath: string; extraArgs: openArray[string];
   for _ in 0 ..< 400:
     if endpointIsBound(socketPath): break
     sleep(25)
-  # EXACTLY THREE STARTUP LINES, ALWAYS. Before M13 it was three when a
+  # EXACTLY THREE STARTUP LINES, ALWAYS. Before the socket write path it was three when a
   # store path was given and one when it was not; capture is on without any
   # flag now, so there is always a store to report on — including the one
   # `--no-write-stats` turned off. Reading precisely three is itself an
@@ -344,7 +350,8 @@ suite "observation_socket_write_path":
   # AGAINST THE DAEMON BINARY, and it has to be. The refusal lives in
   # `decodeLeaseFinished`, which runs in `runquotad`; a mutation that only
   # recompiled this file would leave `build/bin/runquotad` in place and
-  # read green, which is the trap M10 and M11 both recorded.
+  # read green, which is the trap the host-identity and attribution work
+  # both recorded.
   #
   # THE FOURTH PROBE IS THE POINT, and the first three are what make its
   # absence mean something: three honest finishes of three different shapes
@@ -468,7 +475,7 @@ suite "observation_socket_write_path":
     # not a row with a NULL termination: no row.
     check not byKey.hasKey(ContradictoryKey)
 
-    # COUNTED, NOT HIDDEN (OS-2). A peer sent an execution the store does
+    # COUNTED, NOT HIDDEN (every drop is counted). A peer sent an execution the store does
     # not hold, and this counter is where that loss is visible.
     check reported != nil
     check reported["executions_contradictory"].getInt() == 1
@@ -617,7 +624,7 @@ suite "observation_socket_write_path":
     let state = hostStateDir(root)
     let identityFile = state / "host-id"
     # A REAL STORE FROM A NEWER BUILD. It opens far enough to read its
-    # `user_version` and is then refused -- M9's refusal, which reports
+    # `user_version` and is then refused -- the schema-migration refusal, which reports
     # the schema and leaves the file alone.
     let namedDb = state / "from-the-future.sqlite3"
     check openObservationStore(namedDb).captureEnabled
@@ -688,11 +695,12 @@ suite "observation_socket_write_path":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
     defer: restorePrivateBrokerOwner(privateOwner)
     # THIS IS THE SHIPPED DEFAULT, NOT AN EDGE CASE, and that is new with
-    # M13. The host-wide state directory is created by the install step and
+    # the socket write path. The host-wide state directory is created by
+    # the install step and
     # by nothing else, so on every host where that step has not run --
     # including the one this suite is running on -- a daemon started with
     # no store flag resolves its default store to a path whose parent it
-    # cannot create. Before M13 that path was reachable only by an operator
+    # cannot create. Before then that path was reachable only by an operator
     # who passed `--observation-db` at a bad location, which is a choice;
     # now it is what happens by doing nothing.
     #
@@ -770,8 +778,9 @@ suite "observation_socket_write_path":
     # is now DERIVED from the identity file. The store and the host
     # identity live in the same directory, so a directory that opens fine
     # for SQLite can still be one whose `host-id` any local user could
-    # replace. M13c-fix refuses the identity in that case; M13 is what
-    # makes the pair reachable without any flag naming a database.
+    # replace. The daemon refuses the identity in that case; deriving the
+    # store path is what makes the pair reachable without any flag naming a
+    # database.
     let root = scratchRoot("untrusted")
     defer: removeScratchRoot(root)
     var endpointPolicy6: PrivateBrokerCallerPolicyBinding
@@ -1097,8 +1106,8 @@ suite "observation_socket_write_path":
 
       # AND THE DAEMON SAID NOTHING BACK, asserted on the RAW connection.
       # `rqLeaseObservation` is one-way: §"Write Path" forbids an
-      # observation from introducing an additional round trip and OS-1
-      # forbids it from blocking the work being observed, so a refusal is
+      # observation from introducing an additional round trip and the
+      # never-perturb rule forbids it from blocking the work being observed, so a refusal is
       # COUNTED (above) and never reported. Every one of the frames sent
       # here has been counted by now -- four that would not decode and one
       # the sample-time rule refused, so both refusal branches have run --
@@ -1133,7 +1142,7 @@ suite "observation_socket_write_path":
   test "a client SIGKILLed mid-execution leaves no self figures and no half-row":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
     defer: restorePrivateBrokerOwner(privateOwner)
-    # THE FIXTURE IS A REAL KILLED PROCESS. This is M11's deferral (1) in
+    # THE FIXTURE IS A REAL KILLED PROCESS. This is the attribution deferral in
     # its dangerous form: `SelfReport` had no timestamp, no TTL and no
     # liveness handle, and its only exits were an explicit end or a
     # wholesale clear — so a client that reported and never came back
@@ -1230,11 +1239,12 @@ suite "observation_socket_write_path":
   test "a store that turns unwritable mid-flight degrades and never fails a client":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
     defer: restorePrivateBrokerOwner(privateOwner)
-    # A FIXTURE THE HAPPY PATH CANNOT CONSTRUCT. M9 covers a store that is
+    # A FIXTURE THE HAPPY PATH CANNOT CONSTRUCT. The schema gate covers a store that is
     # already corrupt when the daemon opens it; this is the other half —
     # a store that was healthy at startup, was written to successfully, and
-    # then stopped accepting writes while the daemon was serving. OS-4 says
-    # that must degrade to no capture, and OS-1 says it must not perturb
+    # then stopped accepting writes while the daemon was serving. Degrade,
+    # never fail, says that must degrade to no capture, and observation
+    # never perturbs says it must not perturb
     # the work being observed, so the client's execution has to complete
     # normally with nobody telling it anything went wrong.
     let root = scratchRoot("ro")
@@ -1259,7 +1269,7 @@ suite "observation_socket_write_path":
 
       # THE STORE STOPS ACCEPTING WRITES. Read-only on the database and on
       # its write-ahead log, so `sqlite3` fails the transaction rather than
-      # the daemon failing to find the file — a missing file is the M9 case
+      # the daemon failing to find the file — a missing file is the schema gate's case
       # and this one is not.
       for suffix in ["", "-wal", "-shm"]:
         if fileExists(dbPath & suffix):
@@ -1278,7 +1288,7 @@ suite "observation_socket_write_path":
       # store read-only until all three writes have settled.
       discard client.queryStats(statsSubjectExecutions)
       let degraded = client.observations()
-      # THE LOSS IS COUNTED, which is OS-2: a window that lost rows must be
+      # THE LOSS IS COUNTED, which is honest completeness: a window that lost rows must be
       # distinguishable from one that had none.
       check degraded["write_failures"].getInt() >= 1
       check degraded["dropped"].getInt() >= 2
@@ -1303,7 +1313,7 @@ suite "observation_socket_write_path":
           setFilePermissions(dbPath & suffix, {fpUserRead, fpUserWrite})
       # THE ROWS THAT WERE ALREADY THERE ARE STILL THERE AND STILL RIGHT.
       # Degradation loses what it could not write; it must not damage what
-      # it had (OS-3).
+      # it had (rows are immutable once written).
       let after = openObservationStore(dbPath).readExecutions()
       check after.len == 1
       check after[0].executionId == before[0].executionId

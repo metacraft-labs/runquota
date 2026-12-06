@@ -188,7 +188,12 @@ when defined(posix):
           if launcher == "jobserver":
             check "--jobserver-auth=" in recorded
           else:
-            check recorded.len > 0 and recorded.allCharsInSet(Digits)
+            # `<lease id>@<run id>`: the lease, and the daemon run that
+            # granted it.
+            let parts = recorded.split('@')
+            check parts.len == 2 and parts[0].len > 0 and
+              parts[0].allCharsInSet(Digits) and parts[1].len == 16 and
+              parts[1].allCharsInSet(HexDigits)
         check warningCount(result.output) == 0
         check "RUNQUOTA_STRICT" notin result.output
 

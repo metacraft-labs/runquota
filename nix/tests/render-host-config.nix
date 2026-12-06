@@ -66,6 +66,11 @@ let
       poolNameWithDot = refused { pools."a.b" = 1; };
       oversubscriptionPercent = refused { admission.oversubscription = "10"; };
       pressureAboveHundred = refused { admission.pressureHigh = "101"; };
+      pressureFloorZero = refused { admission.pressureFloor = 0; };
+      pressureFloorAbove32Bits = refused { admission.pressureFloor = 4294967296; };
+      pressureMaxHoldZero = refused { admission.pressureMaxHold = "0ms"; };
+      pressureHoldGrantsZero = refused { admission.pressureHoldGrants = 0; };
+      pressureHoldGrantsAboveBound = refused { admission.pressureHoldGrants = 1001; };
       benchmarkUserWithQuote = refused { benchmark.allowedUsers = [ "a\"b" ]; };
       benchmarkUserWithComma = refused { benchmark.allowedUsers = [ "a,b" ]; };
       benchmarkHoldZero = refused { benchmark.maxHold = "0m"; };
@@ -101,7 +106,7 @@ let
         reservations.${lib.concatStrings (lib.genList (_: "a") 65)} = { };
       });
       pressureLowAboveDefaultHigh = hostConfig.problems { } (evaluated {
-        admission.pressureLow = "11";
+        admission.pressureLow = "23";
       });
       pressureHighBelowDefaultLow = hostConfig.problems { } (evaluated {
         admission.pressureHigh = "4";
@@ -131,9 +136,7 @@ let
         memoryBytes = 1024;
         reservations.ci.memoryBytes = 2048;
       });
-      # A flag pins only its own dimension, so the other is still judged
-      # (reprobuild-pm issue
-      # 2026-11-21-runquota-nix-modules-skip-the-reservation-check-on-a-machine-flag-the-daemon-ignores-for-it).
+      # A flag pins only its own dimension, so the other is still judged.
       reservedCpuAboveBudgetUnderAMemoryFlag =
         hostConfig.problems { extraArgs = [ "--memory-bytes" "1073741824" ]; } (evaluated {
           cpuMilli = 4000;

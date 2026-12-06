@@ -257,6 +257,77 @@ suite "observation_store_users":
     check ledger.hello(store, sidPeer(BobSid), 3_000) == ""
     check ledger.collisionsRefused == 1
 
+  test "an owner first seen while capture is off is owed its row until it is written":
+    # THE LEDGER HALF OF the defect in which an owner first seen before
+    # capture came on got no `users` row. A Hello answered while capture is
+    # off writes nothing; the owner must stay OWED -- with the name it
+    # resolved to -- so the daemon can write the row when capture comes on
+    # (`installCapture`) or ahead of the owner's next execution. Mutations:
+    # `decide` forgetting the name (row written with NULL), `pending`
+    # answering nothing for an unrecorded owner, `seed` marking a renamed
+    # sighting recorded (rename never written).
+    let dir = scratchDir("owed")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let store = openObservationStore(dir / "observations.sqlite3")
+    check store.captureEnabled
+    let alice = ownerIdFromSid(AliceSid)
+    let bob = ownerIdFromSid(BobSid)
+    let alicePrincipal = observePeerOwner(sidPeer(AliceSid),
+      fixtureResolver).principal.get
+
+    var ledger = initOwnerLedger()
+    resolverAnswer = some("CORP\\alice")
+    let before = ledger.decide(alicePrincipal, resolverAnswer, 1_000,
+      captureEnabled = false)
+    check before.refusal == ""
+    check before.statement == ""
+    check ledger.unrecorded() == @[alice]
+    check ledger.pending(bob, 2_000).statement == ""   # never seen
+    let owed = ledger.pending(alice, 2_000)
+    check owed.statement.len > 0
+    check owed.name == some("CORP\\alice")
+    check store.runStatement(owed.statement)
+    ledger.confirm(owed.principal, owed.name)
+    check ledger.unrecorded().len == 0
+    check ledger.pending(alice, 3_000).statement == ""
+    check store.userRow(alice).get.name == some("CORP\\alice")
+    check store.userRow(alice).get.firstSeenAtUnixMillis == 2_000
+    # Recorded now: a later Hello with the same name writes nothing.
+    check ledger.decide(alicePrincipal, resolverAnswer, 4_000,
+      captureEnabled = true).statement == ""
+    # AN UPSERT THE WRITER GAVE UP ON (`takeAbandonedOwners`): the owner is
+    # owed again, with the name it was last confirmed under.
+    ledger.unconfirm(alice)
+    check ledger.unrecorded() == @[alice]
+    let reowed = ledger.pending(alice, 4_500)
+    check reowed.name == some("CORP\\alice")
+    ledger.unconfirm(bob)   # never seen: nothing to do
+    check ledger.unrecorded() == @[alice]
+    let again = ledger.pending(alice, 4_500)
+    ledger.confirm(again.principal, again.name)
+    check ledger.unrecorded().len == 0
+
+    # SEEDED AFTER A SIGHTING -- the store installed once verification
+    # passes. Same name as stored: nothing owed. Different name: the rename
+    # is owed and written.
+    var sameName = initOwnerLedger()
+    discard sameName.decide(alicePrincipal, some("CORP\\alice"), 5_000,
+      captureEnabled = false)
+    sameName.seed(store.readUsers())
+    check sameName.unrecorded().len == 0
+    var renamed = initOwnerLedger()
+    discard renamed.decide(alicePrincipal, some("CORP\\alice.smith"), 6_000,
+      captureEnabled = false)
+    renamed.seed(store.readUsers())
+    check renamed.unrecorded() == @[alice]
+    let rename = renamed.pending(alice, 7_000)
+    check store.runStatement(rename.statement)
+    check store.userRow(alice).get.name == some("CORP\\alice.smith")
+    check store.userRow(alice).get.nameUpdatedAtUnixMillis == some(7_000'i64)
+    check store.userRow(alice).get.firstSeenAtUnixMillis == 2_000
+
   test "version 6 backfills every owner and un-attributes the root a Windows daemon recorded":
     let dir = scratchDir("migrate")
     defer:

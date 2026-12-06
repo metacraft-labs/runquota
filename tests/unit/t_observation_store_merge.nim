@@ -1,12 +1,13 @@
-## M15 gate, the merge half: merging the same source twice and two sources
+## Merge: merging the same source twice and two sources
 ## in both orders yields the same database; extension rows with an unknown
 ## schema are CARRIED and marked unqueryable, never dropped; a merge
 ## attempted without the host/profile dimension is REFUSED.
 ##
-## This is also where OS-5's fourth limb lands. M12 narrowed its own
-## ``:proves:`` because OS-5 names registration, migration, retention
-## cascade and MERGE, and only the first three existed; the merge code is
-## here, so the invariant is established in full from this milestone on.
+## This is also where the opaque-extensions rule's fourth limb lands. The
+## extension mechanism could prove only part of it, because the rule names
+## registration, migration, retention cascade and MERGE, and only the first
+## three existed then; the merge code is here, so the rule is established
+## in full from here on.
 ##
 ## ---------------------------------------------------------------------
 ## THE GATE SAYS "BYTE-IDENTICAL DATABASES" AND THAT IS NOT ACHIEVABLE
@@ -608,7 +609,7 @@ suite "observation_store_merge":
     check $(spineSchemaVersion + 3) in refused.detail
 
     # And a destination that is not open answers "unavailable" rather than
-    # failing: OS-4 reaches this path too.
+    # failing: degrade-never-fail reaches this path too.
     check mergeObservationStores(dir / "nothing" / "x.sqlite", a).outcome ==
       moMerged  # a destination is CREATED, which is not the same as broken
     check runSqlite(dest,

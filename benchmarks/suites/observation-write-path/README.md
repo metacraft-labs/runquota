@@ -24,13 +24,14 @@ else.
 The headline is the **paired median difference**. Pairing is what makes the
 figure survive a machine somebody is using: an unpaired before/after
 measurement on a workstation is dominated by whatever else the host was
-doing, which M11 measured directly.
+doing, which the ambient-load sampling work measured directly.
 
 The harness refuses to report a number unless the capture arm really did
 record one row per execution and the control arm really did write nothing.
 
 ## What the number does not decide
 
-M13 is the **fallback** path. The ring (M22) is the fast path and carries
+The socket write path is the **fallback** path. The shared-memory
+observation ring is the fast path and carries
 the default-on decision, so an unfavourable figure here is a finding about
 the fallback rather than an argument about the default.

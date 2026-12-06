@@ -1,4 +1,4 @@
-## M13, the deterministic half: the rules the socket write path is made of.
+## The socket write path, the deterministic half: the rules the socket write path is made of.
 ##
 ## NO MOCKS. Everything here is a pure function or the real module-level
 ## self-report live set from ``runquota_observation_store/ambient``; there
@@ -122,7 +122,7 @@ suite "observation_write_path_rules":
 
     # THE ACCEPTING CASE FIRST. A predicate that refuses everything
     # satisfies every refusal clause below and destroys the feature, which
-    # is the failure mode M11's record calls out by name ("clamped at zero"
+    # is the failure mode ambient attribution's record calls out by name ("clamped at zero"
     # implemented as "always zero").
     check leaseObservationRefusal(observationAt(now), now) == ""
 
@@ -143,8 +143,8 @@ suite "observation_write_path_rules":
       observationAt(now + ObservationFutureSkewMillis + 1), now)
 
     # TOO STALE TO SUBTRACT. `foreign = host_total - sum(self)` means
-    # nothing unless both terms describe about the same instant; M11 found
-    # this the expensive way at a gap of milliseconds.
+    # nothing unless both terms describe about the same instant; ambient
+    # attribution found this the expensive way at a gap of milliseconds.
     check leaseObservationRefusal(
       observationAt(now - ObservationMaxAgeMillis), now) == ""
     check leaseObservationRefusal(
@@ -541,7 +541,7 @@ suite "observation_write_path_rules":
     # A CONTRADICTORY RECORD IS DROPPED AND COUNTED, NOT ALLOWED TO FAIL
     # THE BATCH. A batch is one client's entire exit flush; discarding a
     # hundred readable rows over the hundred-and-first is a larger loss
-    # than the one the refusal exists to prevent (OS-4).
+    # than the one the refusal exists to prevent (degrade, never fail).
     proc recordOf(finish: LeaseFinish): DeferredExecutionRecord =
       DeferredExecutionRecord(
         label: "probe",
@@ -622,7 +622,7 @@ suite "observation_write_path_rules":
     check liveSelfReports().len == 3
     check sumSelfCpuPct(liveSelfReports()) == 60.0
 
-    # THE CRASH EXIT. Before M13 a report keyed by a bare execution id had
+    # THE CRASH EXIT. Before the socket write path a report keyed by a bare execution id had
     # nothing the daemon's reclamation path could reap it BY, so a client
     # that died mid-execution leaked its figures for the daemon's whole
     # life. This is the reap, and its return value is what makes "the leak
@@ -644,7 +644,7 @@ suite "observation_write_path_rules":
     clearSelfReportedExecutions()
     defer: clearSelfReportedExecutions()
 
-    # The default `ownerKey` is empty, which is what every pre-M13 caller
+    # The default `ownerKey` is empty, which is what every older caller
     # passes. Such a report belongs to no session, and sweeping "everything
     # with no owner" on one session's teardown would make the reaped set
     # depend on which session happened to end first.
@@ -681,8 +681,9 @@ suite "observation_write_path_rules":
     check liveSelfReports().len == 0
 
   test "self figures reach the row, and foreign is what is left of the host":
-    # The arithmetic M13 now feeds, asserted end to end from reports the
-    # protocol could have delivered. `attributeAmbientSample` is M11's and
+    # The arithmetic the write path now feeds, asserted end to end from
+    # reports the protocol could have delivered. `attributeAmbientSample`
+    # belongs to ambient attribution and
     # is tested to the bit there; what is new here is that the reports
     # carry owners and still sum the same.
     clearSelfReportedExecutions()

@@ -103,7 +103,7 @@ contract.
   it with `installCapture`, and prints the second and third startup lines.
   `initDaemon(config)` with the default still opens synchronously.
 - **What the spec required, and what was kept.** `docs/database.md`,
-  "Corruption handling" (OS-4): a failing store "degrades to no capture and
+  "Corruption handling" (degrade, never fail): a failing store "degrades to no capture and
   the daemon keeps serving leases" -- so leases never depended on the check,
   and are now served during it. The check itself still runs in full on every
   start, and nothing is written to or read from the store before it passes:

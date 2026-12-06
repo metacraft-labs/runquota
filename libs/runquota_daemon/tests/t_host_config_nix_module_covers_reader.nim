@@ -7,9 +7,7 @@
 ## to render `[machine] memory_bytes`, `cpu_milli` and `[pools]` and nothing
 ## else, while the reader had grown `[admission]`, `[benchmark]`,
 ## `[enforcement]`, `[reservation.<class>]` and `write_bytes_per_sec` (and
-## since, `[memory]`)
-## (reprobuild-pm
-## `issues/2026-11-18-runquota-nix-module-host-config-renders-only-machine-and-pools.md`).
+## since, `[memory]`).
 ##
 ## The property is held in two halves that meet in one file,
 ## `nix/tests/host-config-full.toml`:
@@ -37,6 +35,7 @@
 import std/[options, os, strutils, tables, unittest]
 
 import runquota_daemon/cpu_pressure
+import runquota_daemon/io_pressure
 import runquota_daemon/host_config
 
 const
@@ -128,6 +127,9 @@ when defined(posix):
       check cfg.admissionHorizonMillis == some(10_000'i64)
       check cfg.pressureHighPct == some(12.5)
       check cfg.pressureLowPct == some(4.0)
+      check cfg.ioPressureHighPct == some(70.0)
+      check cfg.ioPressureLowPct == some(20.0)
+      check cfg.ioHeavyRateBytes == some(128'u64 * 1024'u64 * 1024'u64)
       check cfg.oversubscriptionPermille == some(125'u32)
       check cfg.benchmarkAllowedUsers == @["alice", "1001"]
       check cfg.benchmarkAllowedGroups == @["bench"]
@@ -169,12 +171,17 @@ when defined(posix):
       check AdmissionOrderKeys == ["starvation", "priority", "cache-deadline",
         "fair-share", "arrival"]
       check ShareBetweenUsersValues == ["drf", "none"]
-      check DefaultPressureHighPct == 10.0
-      check DefaultPressureLowPct == 5.0
+      check DefaultPressureHighPct == 22.0
+      check DefaultPressureLowPct == 14.0
+      # `defaultIoPressureHigh` / `defaultIoPressureLow` of the module.
+      check DefaultIoPressureHighPct == 60.0
+      check DefaultIoPressureLowPct == 30.0
       # `defaultMemoryWarning` / `defaultMemoryCritical` of the module.
       check DefaultMemoryWarningPct == 90.0
       check DefaultMemoryCriticalPct == 95.0
       check MaxOversubscriptionPermille == 1000'u32
+      # `holdGrants` of the module: `pressure-hold-grants` from 1 to this.
+      check MaxPressureHoldGrants == 1000'u32
       check reservationClassProblem(repeat('a', 64)) == ""
       check reservationClassProblem(repeat('a', 65)) != ""
       check reservationClassProblem("a.b") != ""

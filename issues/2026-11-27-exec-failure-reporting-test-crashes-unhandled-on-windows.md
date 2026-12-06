@@ -3,7 +3,7 @@
 | Field | Value |
 | --- | --- |
 | Status | Open |
-| Observed in | `runquota` @ `7c98da54` (`agents` tip); repro 0.2.19, Nim 2.2.8, eli-pc (Windows 11 x86_64) |
+| Observed in | `runquota` @ `7c98da54` (`agents` tip); repro 0.2.19, Nim 2.2.8, a Windows 11 x86_64 workstation |
 | Area | `libs/runquota_process/tests/t_exec_failure_is_reported.nim`; `launchProcess`'s Windows arm in `libs/runquota_process/src/runquota_process.nim` |
 | Expectation | The test file's own docstring: "The child's stderr must name the program, the errno... MOCKS: none." |
 
@@ -35,8 +35,7 @@ Additional info: Requested command not found: '/nonexistent/rq-test-program'. OS
   [FAILED] a program that does not exist names ENOENT
 ```
 
-Confirmed present on **both** sides of the rq-memcap-win Windows memory-cap
-work: it fails identically against the pre-change launcher (`startProcess`
+Confirmed present on **both** sides of the Windows memory-cap work: it fails identically against the pre-change launcher (`startProcess`
 raising inside `launchWindowsProcess`'s `try`/`except`/`raise`) and against
 the rewritten one (`raiseOSError` at the end of `launchWindowsProcess` on a
 failed `CreateProcessW`). Neither launcher has ever caught a failed launch

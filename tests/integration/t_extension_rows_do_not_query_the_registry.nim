@@ -1,5 +1,5 @@
-## OS-1 ON THE EXTENSION ROW PATH: attaching a row to an execution must not
-## ask the database anything.
+## OBSERVATION NEVER PERTURBS, ON THE EXTENSION ROW PATH: attaching a row to
+## an execution must not ask the database anything.
 ##
 ## THE DEFECT THIS EXISTS FOR. ``admitExtensionRow`` read
 ## ``extension_registry`` out of the store for EVERY row, to learn two
@@ -13,7 +13,7 @@
 ## IT WAS INVISIBLE FROM THE ONE PLACE ANYBODY WAS LOOKING, and that is the
 ## harder half. ``rqExtensionRow`` is ONE-WAY: the sender is never
 ## acknowledged, so the spawn appears in no round-trip latency and in no
-## per-message percentile. The M1 socket baseline priced 268 per-execution
+## per-message percentile. The socket baseline priced 268 per-execution
 ## round trips per build at 4.3 ms and reported the remaining cost as
 ## belonging to ``CloseSession`` — 51 ms, twice a build, in a handler that
 ## touches no store at all. It was the backlog: a build sends its rows at
@@ -43,7 +43,10 @@
 ##
 ## NO MOCKS. The real ``runquotad`` binary from ``build/bin``, a real
 ## Unix-domain socket, the shipped client library, the daemon's own
-## inspection subject, and the SQLite file the daemon really wrote.
+## inspection subject, and the SQLite file the daemon really wrote. The
+## daemon's CPU pressure input is pinned to a zero-pressure file through its
+## supported ``--cpu-pressure-file`` override, so the result does not depend
+## on the shared host's load.
 
 import private_broker_owner
 import std/[json, os, osproc, streams, strutils, times, unittest]
@@ -54,6 +57,7 @@ import runquota_core
 import runquota_observation_store
 import runquota_protocol
 import daemon_binary
+import pinned_cpu_pressure
 import scratch_root
 import daemon_endpoint
 
@@ -109,14 +113,15 @@ type DaemonHandle = object
 
 proc startDaemon(socketPath, stateDir: string): DaemonHandle =
   let process = startProcess(daemonPath(),
-    args = ["--socket", socketPath,
-            "--host-identity-file", stateDir / "host-id",
-            # Capture is off by default (it costs more than the
-            # measurement budget allows); this test reads what it records.
-            "--measurement", "capture=on",
-            # The ambient sampler is off so that nothing but this test's own
-            # traffic can touch the store while the counters are being read.
-            "--ambient-sample-interval-millis", "0"],
+    args = @["--socket", socketPath,
+             "--host-identity-file", stateDir / "host-id",
+             # Capture is off by default (it costs more than the
+             # measurement budget allows); this test reads what it records.
+             "--measurement", "capture=on",
+             # The ambient sampler is off so that nothing but this test's own
+             # traffic can touch the store while the counters are being read.
+             "--ambient-sample-interval-millis", "0"] &
+           pinnedCpuPressureArgs(stateDir),
     options = {poStdErrToStdOut})
   for _ in 0 ..< 400:
     if endpointIsBound(socketPath): break
@@ -352,8 +357,7 @@ suite "extension_rows_do_not_query_the_registry":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
     defer: restorePrivateBrokerOwner(privateOwner)
     # CLAUSE 5. The declaration's read runs on the connection's worker,
-    # outside the daemon-wide lock, against a handle of its own (reprobuild-pm
-    # `issues/2026-11-18-runquota-declare-extension-writes-the-store-under-the-daemon-lock.md`).
+    # outside the daemon-wide lock, against a handle of its own.
     # What it learned must still reach the daemon's memory for EVERY outcome.
     # A daemon restarted over an existing store answers the declaration
     # `up-to-date` without writing anything; if only a create or migrate

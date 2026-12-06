@@ -131,8 +131,8 @@ when defined(windows):
       check answer.cpuTargetMilli == 2000'u32
       check fixture.daemon.gateClosed()
 
-      # Between the thresholds (default 5..10): still closed.
-      writePressure(fixture.root, 7.0)
+      # Between the thresholds (default 14..22): still closed.
+      writePressure(fixture.root, 18.0)
       sleep(600)
       discard neighbourSession.pollNextGrant()
       check fixture.daemon.targetOf(lease) == 2000

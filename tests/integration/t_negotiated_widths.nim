@@ -82,6 +82,14 @@ when defined(posix):
   root = scratchDir("rqwidth")
   socket = root / "d.sock"
   writePressure(0.0)
+  # THE GATE ON DECLARED GRANTS STAYS OUT OF THESE CASES: a floor of the
+  # whole budget means a request that fits the ledger is never held by CPU
+  # pressure, so the high pressure the widening case writes stops widening
+  # and nothing else (the declared-grant gate is
+  # t_cpu_pressure_holds_declared_grants's).
+  writeFile(root / "host.toml", "schema = \"runquota.host-config.v1\"\n" &
+    "[admission]\n" &
+    "pressure-floor = \"" & $BudgetMilli & "\"\n")
   daemon = launchOwned(root, socket, privateEnv(socket),
     daemonArgs(root, socket,
       ["--cpu-milli", $BudgetMilli, "--memory-bytes", $(64'u64 * GiB),
@@ -250,8 +258,8 @@ when defined(posix):
         "admission_prediction"]["cpu_pressure"]
       checkpoint $gate
       check gate["gate_closed"].getBool
-      # Between the thresholds (default 5..10): still closed.
-      writePressure(7.0)
+      # Between the thresholds (default 14..22): still closed.
+      writePressure(18.0)
       sleep(600)
       discard neighbourSession.pollNextGrant()
       check client.widthOf(lease)["target_milli"].getInt() == 2000
@@ -325,7 +333,7 @@ when defined(posix):
       check client.widthOf(lease)["target_milli"].getInt() == 2000
       # Before any token comes back, a sub-lease of 6 is carved from the 8
       # the lease is still charged.
-      var sub = session.requestSubLeaseWaiting(lease.id, "sub", "",
+      var sub = session.requestSubLeaseWaiting(lease.parentLeaseReference(), "sub", "",
         milliCpu(6000), milliCpu(6000), bytes(GiB div 4), maxPolls = 1)
       check sub.resources.cpu.value == 6000'u32
       # The holder then reports 2. The 6 its sub-lease runs on are still

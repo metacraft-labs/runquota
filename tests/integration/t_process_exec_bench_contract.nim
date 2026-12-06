@@ -1,6 +1,10 @@
 ## No mocks: real child processes, a real daemon, and the actual benchmark
 ## build script. The benchmark gets its own source/output tree so it cannot
 ## replace applications being exercised by concurrent integration tests.
+## The daemon's CPU pressure input is pinned to a zero-pressure file through
+## its supported `--cpu-pressure-file` override (`pinned_cpu_pressure`; the
+## benchmark's own `startDaemon` pins its daemon the same way), so the result
+## does not depend on the shared host's load.
 import ../support/reasoned_skip
 import private_broker_owner
 import std/[json, os, osproc, sha1, strtabs, strutils, tempfiles, unittest]
@@ -16,6 +20,7 @@ import runquota_exec
 import runquota_process
 import daemon_binary
 import scratch_root
+import pinned_cpu_pressure
 
 const FixtureOutput = "--m5-fixture-output"
 const FixtureCwdEnv = "--m5-fixture-cwd-env"
@@ -119,8 +124,8 @@ suite "m5_process_exec_bench_contract":
     let justfile = readFile("Justfile")
     check justfile.contains("bench-runquota-process-execution")
     check justfile.contains("bench-runquota-ipc")
-    check fileExists("scripts/run-m5-benchmark.sh")
-    check fileExists("benchmarks/lib/runquota_m5_bench.nim")
+    check fileExists("scripts/run-process-ipc-benchmark.sh")
+    check fileExists("benchmarks/lib/runquota_process_ipc_bench.nim")
 
   test "process helper captures output and cancels process group":
     let profile = backendProfile()
@@ -367,7 +372,7 @@ suite "m5_process_exec_bench_contract":
 
     let daemon = startProcess(
       daemonPath(),
-      args = [
+      args = @[
         "--socket", socketPath,
         # The host state -- identity and observation store -- in the scratch
         # directory, never the machine's: without it this daemon read and wrote
@@ -375,7 +380,7 @@ suite "m5_process_exec_bench_contract":
         "--host-identity-file", socketPath.parentDir / "host-id",
         "--cpu-milli", "2000",
         "--memory-bytes", $((1024'u64 * 1024'u64 * 1024'u64))
-      ],
+      ] & pinnedCpuPressureArgs(socketDir),
       options = {poStdErrToStdOut}
     )
     try:
@@ -495,7 +500,7 @@ suite "m5_process_exec_bench_contract":
     checkpoint("benchmark Bash: " & benchmarkBash)
     let captured = runCapturedProcess(
       benchmarkBash,
-      args = ["scripts/run-m5-benchmark.sh", "process", "--quick"],
+      args = ["scripts/run-process-ipc-benchmark.sh", "process", "--quick"],
       workingDir = benchmarkRoot,
       env = benchmarkEnv,
       options = {poUsePath}
@@ -503,8 +508,8 @@ suite "m5_process_exec_bench_contract":
     # The script's diagnostics are now readable, so a failed build says why
     # instead of failing three opaque metric assertions below.
     if not captured.ok:
-      checkpoint("run-m5-benchmark.sh stdout: " & captured.output)
-      checkpoint("run-m5-benchmark.sh stderr: " & captured.error)
+      checkpoint("run-process-ipc-benchmark.sh stdout: " & captured.output)
+      checkpoint("run-process-ipc-benchmark.sh stderr: " & captured.error)
     check captured.failure.len == 0
     check captured.exitCode == 0
     check secureHashFile(sharedDaemon) == sharedDaemonHash

@@ -4,10 +4,10 @@ name: CI (reprobuild)
 # deterministic dev env through reprobuild instead of `nix develop` or
 # `env.ps1`. Runs alongside the existing `ci.yml` (`nix`) and any
 # `windows-build.yml` (`windows-diy`) entries so regressions in either
-# of the older paths still gate merges — see
-# `codetracer-specs/Repo-Requirements.md` §2.9 and
-# `metacraft-dev-guidelines/policies/ci-shared-dev-env.md` §4 for the
-# rollout shape.
+# of the older paths still gate merges. That is the rollout shape: the
+# reprobuild dev env is tested in parallel with the older paths, and an
+# older path leaves the matrix only once reprobuild is the documented dev
+# path on that OS.
 #
 # The `setup-dev-env` composite action accepts `env-flavor: reprobuild`
 # (target state per the policy). When the action's reprobuild branch
@@ -43,8 +43,8 @@ jobs:
 
   choose-windows-arm:
     # Existing x64-emulation suite on a native ARM64 host; no backend port.
-    # Temporary migration owner: zah. Follow-up: metacraft-specs/issues/
-    # 2026-09-29-windows-arm64-release-runner-migration.md
+    # Temporary migration owner: zah. Internal follow-up:
+    # 2026-09-29-windows-arm64-release-runner-migration
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
     with:
       preferred: windows-11-arm
@@ -52,8 +52,8 @@ jobs:
 
   choose-macos:
     # Native macOS jobs retain their full gates while the fleet repair lands.
-    # Owner: zah. Follow-up: metacraft-specs/issues/
-    # 2026-09-28-shared-macos-host-has-no-headroom-for-runquota-measurements.md
+    # Owner: zah. Internal follow-up:
+    # 2026-09-28-shared-macos-host-has-no-headroom-for-runquota-measurements
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
     with:
       preferred: macos-26
@@ -90,10 +90,10 @@ jobs:
             arch: arm64
             runner: [self-hosted, windows, arm64]
     # Source bootstrap exceeds the current Tart guest's writable storage.
-    # The native nix-darwin class retains every test; owner zah, follow-up:
-    # metacraft-specs/issues/2026-09-29-macos-tart-source-bootstrap-exhausts-guest-disk.md
+    # The native nix-darwin class retains every test; owner zah, internal
+    # follow-up: 2026-09-29-macos-tart-source-bootstrap-exhausts-guest-disk
     # Temporary native Linux ARM64 migration for this build/test job; owner: zah.
-    # Follow-up: metacraft-specs/issues/2026-09-28-release-linux-arm64-runner-migration.md
+    # Internal follow-up: 2026-09-28-release-linux-arm64-runner-migration
     runs-on: ${{ contains(matrix.runner, 'windows') && contains(matrix.runner, 'x64') && fromJSON(needs.choose-windows.outputs.runs_on) || contains(matrix.runner, 'windows') && contains(matrix.runner, 'arm64') && fromJSON(needs.choose-windows-arm.outputs.runs_on) || contains(matrix.runner, 'macos') && fromJSON(needs.choose-macos.outputs.runs_on) || contains(matrix.runner, 'linux') && contains(matrix.runner, 'x64') && fromJSON(needs.choose-linux.outputs.runs_on) || (contains(matrix.runner, 'linux') && contains(matrix.runner, 'arm64') && 'ubuntu-24.04-arm' || matrix.runner) }}
     env:
       # Reprobuild and its monitor currently target x64 on Windows, including
@@ -183,6 +183,12 @@ jobs:
           private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
           owner: metacraft-labs
 
+      - name: Allow unprivileged user namespaces
+        # The suite's namespace tests need them, and the hosted Ubuntu images
+        # restrict them through AppArmor. A no-op where the switch is absent
+        # or off (the self-hosted fleet). See the script's header.
+        if: runner.os == 'Linux'
+        run: bash scripts/ci_allow_user_namespaces.sh
       - name: repro build
         # Builds the conventional `build` collection declared in
         # `repro.nim`. Verifies the primary shipping artefact (the

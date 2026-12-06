@@ -8,6 +8,7 @@ import runquota_process
 import runquota_protocol
 import scratch_root
 import private_broker_owner
+import pinned_cpu_pressure
 
 const FixtureNull = "--fixture-null"
 const FixtureOutput = "--fixture-output"
@@ -75,7 +76,7 @@ proc addMetric(metrics: var seq[BenchMetric]; name, unit: string; value: float;
   metrics.add(BenchMetric(name: name, unit: unit, value: value, extra: extra))
 
 # HOW THIS BINARY WAS COMPILED, decided by the compiler rather than reported
-# by the caller. See the identical constant in `runquota_m13_bench`: a
+# by the caller. See the identical constant in `runquota_observation_write_bench`: a
 # published number is only comparable to another built the same way, and until
 # now nothing on either said which.
 const BuildMode* = when defined(release): "release" else: "debug"
@@ -163,26 +164,28 @@ proc startDaemon*(socketPath: string;
   ## `Process` only from the return value, so a daemon this proc has started
   ## and then leaves by an exception -- the wait running out while it is
   ## still starting, or a Defect -- is stopped here. Before this, the wait
-  ## raised with the daemon still running and nobody holding it (reprobuild-pm
-  ## `issues/2026-11-21-runquota-benchmark-harnesses-leak-a-running-daemon-when-start-up-fails.md`;
-  ## the rule is `spec/Benchmark-Designs/Shared-Benchmark-Design-Guidelines.md`,
-  ## "Processes A Harness Starts"). The socket directory is the caller's, so
+  ## raised with the daemon still running and nobody holding it; a harness
+  ## stops every process it starts, on every exit path. The socket directory is the caller's, so
   ## the caller removes it. A `finally` guarded by a flag rather than
   ## `except CatchableError`, so a Defect is covered too.
+  ##
+  ## The CPU pressure input is pinned to a zero-pressure file beside the
+  ## socket through the daemon's supported `--cpu-pressure-file` override
+  ## (`pinned_cpu_pressure`), so no figure depends on the shared host's load.
   if not fileExists(daemonPath()):
     raise newException(OSError, "missing " & daemonPath() & "; run just build first")
   var handedBack = false
   try:
     result = startProcess(
       daemonPath(),
-      args = [
+      args = @[
         "--socket", socketPath,
         # The host state beside the benchmark's socket, never the machine's:
         # a benchmark daemon must not write rows into the host-wide store.
         "--host-identity-file", socketPath.parentDir / "host-id",
         "--cpu-milli", "8000",
         "--memory-bytes", $((8'u64 * 1024'u64 * 1024'u64 * 1024'u64))
-      ],
+      ] & pinnedCpuPressureArgs(socketPath.parentDir),
       options = {poStdErrToStdOut}
     )
     waitForDaemon(socketPath, readyBudgetMillis)

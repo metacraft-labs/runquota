@@ -7,10 +7,8 @@
 ##
 ## * `launcherQosSwitch` and `launcherJobPrioritySwitch` read the host file
 ##   when the client variable is unset: a file that turns the switch on turns
-##   it on. Mutation: resolving from the environment only (the defect of
-##   reprobuild-pm issue 2026-11-17, "enforcement record reads the qos and
-##   job-priority switches from the environment only"): every "file on" row
-##   goes red.
+##   it on. Mutation: resolving from the environment only (the defect this
+##   module was written to end): every "file on" row goes red.
 ## * The variable decides when set, `off` winning over a file that turns the
 ##   switch on, `on` over a file that turns it off. Mutations: reading the
 ##   file first; letting the file's `on` beat the variable's `off`.

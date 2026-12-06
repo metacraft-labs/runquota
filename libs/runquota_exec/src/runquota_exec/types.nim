@@ -25,9 +25,10 @@ type
       ## placement was asked for).
     cgroupProblem*: string
     memoryCapNote*: string
-      ## "memory cap not enforced: <why>" when a cap applied and the
-      ## platform layer did not enforce it (`memoryCapNotEnforced`), "" when
-      ## it did or when no cap applied. The launcher shows it.
+      ## "memory cap not enforced: <why>" when a kill-mode cap applied and
+      ## the platform layer did not enforce it (`memoryCapNotEnforced`), ""
+      ## when it did, when no cap applied, or when the cap is advisory. The
+      ## launcher shows it.
     memoryCapReport*: string
       ## The report of a tree that passed its memory cap
       ## (`memoryCapReport`), "" when it did not. The launcher shows it.

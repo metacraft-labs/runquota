@@ -8,9 +8,8 @@
 ## its open socket, dropped: a one-shot launcher kept the descriptor until it
 ## exited, a caller that retries or a long-lived process that probes the
 ## endpoint accumulated them, and the daemon kept each accepted connection
-## until it noticed the peer was gone. `spec/RunQuota-Protocol-And-Client-
-## Libraries.md` (reprobuild-pm) describes a connection's life as `Hello`,
-## then requests, then close; a client that fails to establish a session
+## until it noticed the peer was gone. RunQuota's protocol describes a
+## connection's life as `Hello`, then requests, then close; a client that fails to establish a session
 ## releases what it opened.
 ##
 ## WHAT IS CHECKED, FROM BOTH ENDS.
@@ -61,6 +60,17 @@ when defined(linux):
     stubExitClosed = 0
     stubExitStillOpen = 3
     stubExitNoHello = 4
+
+  # A PRIVATE RENDEZVOUS, EXPLICITLY: the stub's endpoint is this process's
+  # own scratch directory, judged by the private policy (owner = this uid,
+  # mode 0700) by both the stub and the client, as every daemon fixture's
+  # clients are (`private_daemon_fixture.privateEnv`). Left to the default
+  # host scope, the policy takes its owner from the host's `runquota`
+  # account when one exists, and on a host that runs the system `runquotad`
+  # the stub refuses to bind ("configured daemon owner uid 977"), so no case
+  # reaches the `Hello` under test. Set at start, so the stub (this binary,
+  # re-executed) inherits it.
+  putEnv("RUNQUOTA_ENDPOINT_SCOPE", "private")
 
   proc peerClosed(connection: LocalConnection; waitMs: int): bool =
     ## True once the peer's end of stream is read within `waitMs`. Any byte
@@ -211,9 +221,7 @@ when defined(linux):
 
 else:
   # Not exercised here, and said so: a file that compiled to an empty
-  # program would exit 0 having run nothing (reprobuild-pm issue
-  # 2026-11-17-runquota-test-files-guarded-whole-by-a-platform-condition-
-  # pass-with-zero-cases).
+  # program would exit 0 having run nothing, and be counted as a pass.
   suite "a failed Hello closes the connection it opened":
     test "Linux only (/proc/self/fd)":
       skipBecause("its descriptor inventory is Linux's /proc/self/fd")

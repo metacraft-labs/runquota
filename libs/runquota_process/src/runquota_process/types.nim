@@ -226,6 +226,11 @@ type
       ## The tree's summed resident set per interval (`sizing-data`, Linux
       ## and macOS),
       ## sent with the finish for sizing replay. Absent otherwise.
+    ioProfile*: IoProfile
+      ## The tree's I/O series and block-I/O wait (`io-series`): Linux
+      ## `/proc/<pid>/io` and `delayacct_blkio_ticks`, macOS
+      ## `ri_diskio_*`, Windows the Job Object's transfer counts, read at
+      ## the profile cadence. Absent otherwise.
     io*: IoTotals
       ## Storage read and write bytes, measured at the root's exit
       ## (`sizing-data`): on Linux the `ru_inblock` / `ru_oublock` of the
@@ -236,6 +241,16 @@ type
   LaunchedProcess* = object
     pid*: int
     processGroupId*: int
+      ## POSIX: the child's process group. That is the LAUNCHER's group
+      ## when the launch made none (`ownsProcessGroup` false), so it is
+      ## reported, never signalled, then.
+    ownsProcessGroup*: bool
+      ## POSIX: whether the launch created `processGroupId` for the child
+      ## (`CommandSpec.createProcessGroup`). `terminate` and `killNow`
+      ## signal the group only then; otherwise they signal what the launch
+      ## does own -- the child, and a cap leaf that holds its tree alone --
+      ## so a cancel never reaches the launcher, its other children or the
+      ## shell job it runs in.
     stdoutFd*: int
     stderrFd*: int
     exitWatchFd*: int
@@ -283,10 +298,14 @@ type
       ## profile (the tree read at the profile cadence, with or without
       ## `profiles`), the tree's summed peak memory, and the root's IO
       ## counters at exit. Read once at launch; Linux and macOS.
+    ioSeries*: bool
+      ## Whether this launch takes the I/O series (`io-series`), read once
+      ## at launch.
     profileSampler*: CpuProfileSampler
-      ## Running when `profiles` or `sizingData` is on.
+      ## Running when `profiles`, `sizingData` or `ioSeries` is on
+      ## (`sampling`).
     ioTotals*: IoTotals
-      ## Read at the root's exit, before the reap (`sizingData`).
+      ## Read at the root's exit, before the reap: every launch.
     procRoot*: string
       ## Where the tree is walked on Linux: `procRootFromEnvironment`, read
       ## once at launch.

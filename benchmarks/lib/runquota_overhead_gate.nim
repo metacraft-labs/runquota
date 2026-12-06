@@ -77,11 +77,10 @@
 ## can hold the verdict (then every launch asks).
 ##
 ## THE MEMORY-FIT SWITCH (`--switch=memory-fit`, `run-64`, Linux and macOS).
-## The memory-heavy grant rule (reprobuild-pm
-## `spec/Build-Engine-And-Scheduler.md` § "Memory pressure feedback", the
-## 2026-11-28 amendment) reads the host's memory once per admission pass that
-## judges a memory-heavy request, and the spec has the gate measure what that
-## costs. Both arms' daemons count EVERY request as memory-heavy
+## The memory-heavy grant rule (the scheduler's memory pressure feedback)
+## reads the host's memory once per admission pass that judges a memory-heavy
+## request, and, like every enforcement mechanism, its cost is measured by
+## this gate. Both arms' daemons count EVERY request as memory-heavy
 ## (`--memory-pressure-heavy-bytes 1`), so every `run-64` admission takes the
 ## heavy branch; the OFF arm's source is `unavailable` (the branch without
 ## the rule), the ON arm's is `host` (the rule, with its sample). The ON
@@ -156,6 +155,13 @@
 ## `--switch=memory-cap`) has also run on Windows, end to end against real
 ## `runquota`/`runquotad` binaries. The macOS code paths compile but have
 ## not been run.
+##
+## THE CPU PRESSURE INPUT IS PINNED. Every arm's daemon reads a zero-pressure
+## file in its own arm directory through the daemon's supported
+## `--cpu-pressure-file` override (`tests/support/pinned_cpu_pressure`), so
+## neither arm's admission, and so no verdict, depends on the shared host's
+## own CPU pressure. The I/O pressure input (`--io-pressure-file`) reads the
+## same file. An arm's `extraArgs` come later and win.
 
 import std/[algorithm, cpuinfo, json, monotimes, options, os, strutils, tempfiles, times]
 
@@ -178,6 +184,7 @@ import runquota_daemon/host_config
 
 import runquota_overhead_gate/process_cost
 import runquota_overhead_gate/statistics
+import pinned_cpu_pressure
 
 type
   Arm* = enum
@@ -204,6 +211,19 @@ type
       ## baseline in both arms.
     cliBin*: string
       ## The `runquota` CLI, for the `run-64` case.
+    actionTurns*: int
+      ## `--action-turns` (`run-64`): each action's loop count, the same in
+      ## both arms. The default (`run64LoopTurns`) runs about 0.3 s per
+      ## action, under the profile's first interval (1 s), so a
+      ## measurement read at that cadence (`profiles`, `io-series`) is
+      ## never taken in it and is judged VACUOUSLY; ten times the default
+      ## runs each action past it.
+    actionIoClass*: string
+      ## `--io-class` (`run-64`): every action declares this I/O class, in
+      ## both arms, and both daemons get `--io-slots 64` so the class's slot
+      ## charge holds nothing back. With `io-heavy` the ON arm's daemon reads
+      ## the I/O pressure signal (`--measure=io-pressure`) in every pass
+      ## that judges one; with no class it never would, vacuously.
     cliOffBin*: string
       ## `--cli-off`: another `runquota` CLI for the OFF arm's `run-64`
       ## actions, so the arms differ only by the launcher build (both arms
@@ -703,7 +723,7 @@ proc notImplemented(): seq[string] =
       result.add($m)
 
 proc capabilityRecords(): seq[JsonNode] =
-  ## RQE-AREQ4: a measurement this OS cannot take is reported as such, in the
+  ## A measurement this OS cannot take is reported as such, in the
   ## report and on stderr, so a verdict for "all" is never read as covering
   ## it. The CPU profile sampler reads the launcher's descendants from
   ## `/proc` on Linux and through libproc on macOS; on any other OS its
@@ -882,10 +902,8 @@ proc startDaemon*(cfg: GateConfig; root: string; arm: Arm; switches: string;
   ## starting, a refused inspection, or a Defect -- is stopped here, and the
   ## arm directory, which this proc created and only the daemon has used, is
   ## removed. Before this, the wait raised with the daemon still running and
-  ## nobody holding its pid (reprobuild-pm
-  ## `issues/2026-11-21-runquota-benchmark-harnesses-leak-a-running-daemon-when-start-up-fails.md`;
-  ## the rule is `spec/Benchmark-Designs/Shared-Benchmark-Design-Guidelines.md`,
-  ## "Processes A Harness Starts"). A `finally` guarded by a flag rather than
+  ## nobody holding its pid; a harness stops every process it starts, on
+  ## every exit path. A `finally` guarded by a flag rather than
   ## `except CatchableError`, so a Defect is covered too, and nothing in the
   ## cleanup raises over the exception being propagated.
   let dir = root / $arm
@@ -921,6 +939,14 @@ proc startDaemon*(cfg: GateConfig; root: string; arm: Arm; switches: string;
       "--cpu-milli", $cfg.cpuMilli,
       "--memory-bytes", $cfg.memoryBytes,
       "--measurement", switches]
+    let pinned = pinnedCpuPressureArgs(dir)
+    args.add(pinned)
+    # THE I/O PRESSURE INPUT IS PINNED TOO, to the same zero-pressure PSI
+    # file (it carries both lines). An arm that takes `io-pressure` reads it
+    # in every pass that judges an io-heavy request, at the cost of reading
+    # `/proc/pressure/io`, and a busy shared disk cannot hold that arm's
+    # actions and pass for overhead.
+    args.add(["--io-pressure-file", pinned[^1]])
     args.add(extraArgs)
     # `metrics-export` writes a file only where one is named, and refuses an
     # `=on` that names none; the arm that takes it writes into its own
@@ -1202,9 +1228,7 @@ proc reprobuildCase(cfg: GateConfig; scratch: string): GateCase =
   # THE CASE OWNS ITS DAEMONS UNTIL IT RETURNS. `main` stops a case only
   # once `makeCase` has handed it back, so a failure after the first arm's
   # daemon is up -- the second arm's start-up, a refused measurement check, a
-  # fixture copy -- stops every daemon already started before it propagates
-  # (reprobuild-pm
-  # `issues/2026-11-21-runquota-benchmark-harnesses-leak-a-running-daemon-when-start-up-fails.md`).
+  # fixture copy -- stops every daemon already started before it propagates.
   # An arm that never started holds pid 0, which `stopDaemon` skips.
   # A `defer` (a `finally` over the rest of the proc), so a Defect is
   # covered too.
@@ -1334,59 +1358,135 @@ const
     ## `benchmarks/fixtures/reprobuild-64-actions/repro.nim`'s `iterations`.
   migrationProbeSamples = 300
 
-proc run64Script*(cli: string; statsKey = ""): string =
+proc run64Script*(cli: string; statsKey = ""; turns = run64LoopTurns;
+                  ioClass = ""): string =
   ## The driver: start 64 `runquota run` processes, wait for each, fail if
   ## any failed. Each action writes its loop count to `out-N.txt`, which the
   ## case counts and removes after the run. `statsKey` gives every action
   ## that command id (`memory-cap:default`); "" lets each derive its own.
   let keyArgs =
-    if statsKey.len > 0: " --stats-key " & quoteShell(statsKey) else: ""
+    (if statsKey.len > 0: " --stats-key " & quoteShell(statsKey) else: "") &
+    (if ioClass.len > 0: " --io-class " & quoteShell(ioClass) else: "")
   "fail=0; pids=''; i=0; while [ $i -lt " & $run64ActionCount & " ]; do " &
     quoteShell(cli) & " run --width 1 --adapter none" & keyArgs &
     " -- sh -c " &
-    quoteShell("j=0; while [ $j -lt " & $run64LoopTurns &
+    quoteShell("j=0; while [ $j -lt " & $turns &
       " ]; do j=$((j+1)); done; echo $j > out-$0.txt") & " $i & " &
     "pids=\"$pids $!\"; i=$((i+1)); done; " &
     "for p in $pids; do wait $p || fail=1; done; exit $fail"
+
+const MigrationProbeGroup* = "migration-probe"
+  ## The session group `migrationProbe` places its children in.
+
+const GateCgroupPrefix* = "runquota-gate-"
+  ## Every cgroup root a gate makes is named `runquota-gate-<pid>.slice` or
+  ## `runquota-gate-<pid>-<what>.slice`, `<pid>` being the gate's own, so a
+  ## later gate can tell whose it is (`sweepDeadGateCgroups`).
+
+when defined(linux):
+  proc defaultCgroupRoot(): CgroupRoot =
+    ## The root a launcher here would place under by default, resolved as a
+    ## launcher would (with the agent session's marker, so a gate run from
+    ## an agent session keeps its root), read-only: no manager is asked.
+    let own = try: readFile("/proc/self/cgroup") except IOError, OSError: ""
+    resolveCgroupRoot("", own, int(getuid()),
+      hostSwitchOn = true, agentScope = getEnv(AgentSessionScopeEnvVar).strip(),
+      mayAsk = false)
 
 proc gateCgroupRoot(): string =
   ## A gate-owned cgroup root below this user's delegated subtree, beside
   ## `runquota.slice`, or "". cgroup v2 is Linux-only; callers already treat
   ## "" (no root) as a reason to refuse `--switch=cgroups`
   ## (`CaseUnavailable`) or, for `--switch=memory-cap`, as "this OS enforces
-  ## the cap by a different mechanism" (Windows: a Job Object). Resolved as
-  ## a launcher would (with the agent session's marker, so a gate run from
-  ## an agent session keeps its root), read-only: the gate asks no manager
-  ## and writes nothing. A gate under another limited cgroup would have its
+  ## the cap by a different mechanism" (Windows: a Job Object). Nothing is
+  ## created here. A gate under another limited cgroup would have its
   ## clients' trees held inside that cgroup, not beside `runquota.slice`, so
   ## it gets no root.
   when defined(linux):
-    let own = try: readFile("/proc/self/cgroup") except IOError, OSError: ""
-    let default = resolveCgroupRoot("", own, int(getuid()),
-      hostSwitchOn = true, agentScope = getEnv(AgentSessionScopeEnvVar).strip(),
-      mayAsk = false)
+    let default = defaultCgroupRoot()
     if not default.usable or default.holder.len > 0:
       return ""
-    default.path.parentDir / ("runquota-gate-" & $getpid() & ".slice")
+    default.path.parentDir / (GateCgroupPrefix & $getpid() & ".slice")
   else:
     ""
 
+proc gateCgroupOwner*(name: string): int =
+  ## The pid in a gate root's name (`GateCgroupPrefix`), or 0 when `name`
+  ## is not one.
+  if not (name.startsWith(GateCgroupPrefix) and name.endsWith(".slice")):
+    return 0
+  var digits = 0
+  let start = GateCgroupPrefix.len
+  while start + digits < name.len and name[start + digits] in Digits:
+    inc digits
+  if digits == 0 or digits > 9:
+    return 0
+  let next = name[start + digits]
+  if next != '-' and next != '.':
+    return 0
+  parseInt(name[start ..< start + digits])
+
+proc sweepDeadGateCgroups*(parent: string): seq[string] =
+  ## Remove, from `parent`, the gate roots of gate processes that no longer
+  ## exist, as a launcher sweeps a dead launcher's cap leaves
+  ## (`sweepStaleCapLeaves`): a gate that was killed outright (SIGKILL, a
+  ## lost host) never ran its clean-up. Only empty cgroups go, deepest first
+  ## -- the kernel refuses a populated one, so a tree still running in a
+  ## dead gate's root keeps it -- and only those of a pid that is gone, so a
+  ## running gate's root is never taken from under it. Returns the roots
+  ## removed. Linux only; elsewhere there is nothing to sweep.
+  when defined(linux):
+    if parent.len == 0 or not dirExists(parent):
+      return
+    var stale: seq[string]
+    try:
+      for kind, name in walkDir(parent, relative = true):
+        if kind != pcDir:
+          continue
+        let pid = gateCgroupOwner(name)
+        if pid <= 0 or pid == int(getpid()):
+          continue
+        if posix.kill(Pid(pid), 0) == 0 or errno != ESRCH:
+          continue
+        stale.add(parent / name)
+    except OSError:
+      return
+    for root in stale:
+      removeEmptyDescendants(root)
+      if removeEmptyCgroup(root):
+        result.add(root)
+
 proc removeGateCgroups(root: string) =
-  ## Remove the gate's root once its trees are gone, deepest first. Kills
-  ## nothing: every tree in it was this gate's and has exited.
+  ## Remove the gate's root, deepest first. Everything in it is this gate's
+  ## (its arms' trees, its probe's children), so whatever is still running
+  ## there -- a tree a stopped run's launcher left, which no signal to the
+  ## run reached -- is ended first (`cgroup.kill`, Linux 5.14:
+  ## https://docs.kernel.org/admin-guide/cgroup-v2.html#core-interface-files).
+  ## A cgroup that still cannot be removed is said on stderr, never left
+  ## in silence.
   if root.len == 0 or not dirExists(root):
     return
+  try:
+    writeFile(root / "cgroup.kill", "1")
+  except IOError:
+    discard
   var dirs: seq[string]
   for path in walkDirRec(root, yieldFilter = {pcDir}, followFilter = {pcDir}):
     dirs.add(path)
   dirs.sort(proc (a, b: string): int = cmp(b.len, a.len))
   dirs.add(root)
   for dir in dirs:
+    var removed = false
     for _ in 0 ..< 200:
-      if removeEmptyCgroup(dir): break
+      if removeEmptyCgroup(dir):
+        removed = true
+        break
       sleep(50)
+    if not removed:
+      stderr.writeLine("overhead gate: cannot remove " & dir &
+        "; remove it by hand once it is empty")
 
-proc migrationProbe(root: string): JsonNode =
+proc migrationProbe*(root: string): JsonNode =
   ## The migration alone: fork `migrationProbeSamples` children, one at a
   ## time, each writing itself into a gate-owned leaf's `cgroup.procs` and
   ## timing that one write (the step that takes the kernel's cgroup
@@ -1397,7 +1497,7 @@ proc migrationProbe(root: string): JsonNode =
   ## it exists so the file compiles everywhere, not to be reached.
   when defined(linux):
     let target = targetFor(CgroupRoot(state: crsExplicit, path: root),
-      "migration-probe", sessionPriorityNormal, reclaimed = false)
+      MigrationProbeGroup, sessionPriorityNormal, reclaimed = false)
     var problem = ""
     if not prepareTarget(target, problem):
       raise newException(OSError, "migration probe: " & problem)
@@ -1420,11 +1520,18 @@ proc migrationProbe(root: string): JsonNode =
         exitnow(0)
       discard posix.close(fds[1])
       discard posix.close(fd)
+      # A stop signal interrupts these waits (`armStopSignals` installs
+      # its handler without `SA_RESTART`); the child is quick, so each is
+      # retried, and the stop is taken after the child is reaped.
       var elapsed = -1'i64
-      discard posix.read(fds[0], addr elapsed, sizeof(elapsed))
+      while posix.read(fds[0], addr elapsed, sizeof(elapsed)) < 0 and
+          errno == EINTR:
+        discard
       discard posix.close(fds[0])
       var status: cint
-      discard waitpid(pid, status, 0)
+      while waitpid(pid, status, 0) < 0 and errno == EINTR:
+        discard
+      raiseIfStopped()
       if elapsed < 0:
         raise newException(OSError, "migration probe: a child could not join")
       samples.add(elapsed)
@@ -1541,9 +1648,12 @@ proc run64RunWindows(cfg: GateConfig; arm: Arm; daemon: PrivateDaemon;
   ## -- `run64Script`'s shell `&`/`wait` fan-out, without a POSIX shell.
   var argvs: seq[seq[string]]
   for i in 0 ..< run64ActionCount:
-    argvs.add(@[cfg.cliBin, "run", "--width", "1", "--adapter", "none",
-      "--", self, "--run64-spin", $run64LoopTurns,
+    var argv = @[cfg.cliBin, "run", "--width", "1", "--adapter", "none"]
+    if cfg.actionIoClass.len > 0:
+      argv.add(["--io-class", cfg.actionIoClass])
+    argv.add(["--", self, "--run64-spin", $cfg.actionTurns,
       dir / ("out-" & $i & ".txt")])
+    argvs.add(argv)
   let before = processCpuSeconds(daemon.pid)
   # `runMeasuredFanOut` exists on Windows only; this round is reached only
   # from `run64Case`'s Windows branch, and the guard keeps the gate
@@ -1559,7 +1669,7 @@ proc run64RunWindows(cfg: GateConfig; arm: Arm; daemon: PrivateDaemon;
   var ran = 0
   for kind, path in walkDir(dir):
     if kind == pcFile and path.extractFilename.startsWith("out-"):
-      if readFile(path).strip() == $run64LoopTurns: inc ran
+      if readFile(path).strip() == $cfg.actionTurns: inc ran
       removeFile(path)
   if result.exitStatus != 0 or ran != run64ActionCount:
     raise newException(OSError, "the " & $arm & " run had " &
@@ -1618,7 +1728,8 @@ proc run64CaseWindowsMemoryCap(cfg: GateConfig; scratch: string): GateCase =
     "cli": cfg.cliBin,
     "daemon": cfg.daemonBin,
     "actions": run64ActionCount,
-    "loop_turns_per_action": run64LoopTurns,
+    "loop_turns_per_action": cfg.actionTurns,
+    "action_io_class": cfg.actionIoClass,
     "mechanism": "windows-job-object",
     "memory_cap": {
       "cap": {"off": capReportText(memoryArms[armOff]),
@@ -1711,8 +1822,7 @@ proc run64Case*(cfg: GateConfig; scratch: string): GateCase =
   # already started, and the gate's cgroup root, which the migration probe
   # populates. `main` calls `stop` only on a case `makeCase` handed back, so
   # a failure on the way -- the probe, the second arm's start-up, a work
-  # directory -- undoes both here before it propagates (reprobuild-pm
-  # `issues/2026-11-21-runquota-benchmark-harnesses-leak-a-running-daemon-when-start-up-fails.md`).
+  # directory -- undoes both here before it propagates.
   # A `defer` (a `finally` over the rest of the proc), so a Defect is
   # covered too; the cleanup raises nothing over the propagating exception.
   var handedBack = false
@@ -1752,12 +1862,15 @@ proc run64Case*(cfg: GateConfig; scratch: string): GateCase =
   var dirs: array[Arm, string]
   for arm in Arm:
     switches[arm] = armSwitchText(cfg, arm)
+    let ioArgs =
+      if cfg.actionIoClass.len > 0: @["--io-slots", "64"] else: @[]
     if memoryFitOn:
       daemons[arm] = startDaemon(cfg, scratch, arm, switches[arm],
-        extraArgs = memoryFitDaemonArgs(arm),
+        extraArgs = memoryFitDaemonArgs(arm) & ioArgs,
         hostConfigText = MemoryFitHostConfig)
     else:
-      daemons[arm] = startDaemon(cfg, scratch, arm, switches[arm])
+      daemons[arm] = startDaemon(cfg, scratch, arm, switches[arm],
+        extraArgs = ioArgs)
     dirs[arm] = scratch / $arm / "work"
     createDir(dirs[arm])
   when defined(windows):
@@ -1767,8 +1880,10 @@ proc run64Case*(cfg: GateConfig; scratch: string): GateCase =
     # build A/B); otherwise both arms use the same CLI.
     let scripts: array[Arm, string] = [
       run64Script((if cfg.cliOffBin.len > 0: cfg.cliOffBin else: cfg.cliBin),
-        (if defaultPath: Run64DefaultStatsKey else: "")),
-      run64Script(cfg.cliBin, (if defaultPath: Run64DefaultStatsKey else: ""))]
+        (if defaultPath: Run64DefaultStatsKey else: ""), cfg.actionTurns,
+        cfg.actionIoClass),
+      run64Script(cfg.cliBin, (if defaultPath: Run64DefaultStatsKey else: ""),
+        cfg.actionTurns, cfg.actionIoClass)]
   proc armEnv(arm: Arm): seq[string] =
     runEnv(daemons[arm].socket, switches[arm], cgroupRoots[arm],
       (if cfg.switch == "qos": (if arm == armOn: "on" else: "off") else: ""),
@@ -1881,7 +1996,7 @@ proc run64Case*(cfg: GateConfig; scratch: string): GateCase =
       var ran = 0
       for kind, path in walkDir(dirs[arm]):
         if kind == pcFile and path.extractFilename.startsWith("out-"):
-          if readFile(path).strip() == $run64LoopTurns: inc ran
+          if readFile(path).strip() == $cfg.actionTurns: inc ran
           removeFile(path)
       if result.exitStatus != 0 or ran != run64ActionCount:
         var tail = ""
@@ -1903,7 +2018,8 @@ proc run64Case*(cfg: GateConfig; scratch: string): GateCase =
     "cli": cfg.cliBin,
     "daemon": cfg.daemonBin,
     "actions": run64ActionCount,
-    "loop_turns_per_action": run64LoopTurns,
+    "loop_turns_per_action": cfg.actionTurns,
+    "action_io_class": cfg.actionIoClass,
     "cpu_milli": cfg.cpuMilli,
     "cgroup_root": {"off": cgroupRoots[armOff], "on": cgroupRoots[armOn]},
     "cli_off": (if cfg.cliOffBin.len > 0: %cfg.cliOffBin else: newJNull()),
@@ -1939,6 +2055,7 @@ proc runGate*(cfg: GateConfig; gateCase: GateCase;
   var daemonCpu: seq[tuple[off, on: float]]
   var decision: GateDecision
   while true:
+    raiseIfStopped()
     var costs: array[Arm, RunCost]
     let first = firstArm(rounds.len)
     let order = [first, (if first == armOff: armOn else: armOff)]
@@ -2061,6 +2178,11 @@ runquota_overhead_gate --case=reprobuild-64|run-64|cargo-jobserver|synthetic [op
     --cli-off=PATH   the OFF arm's actions run this runquota CLI instead
                      of --cli: a launcher build against another (no
                      --switch; both arms take the baseline measurements)
+    --action-turns=N each action's loop count, both arms (default 150000,
+                     about 0.3 s: under the profile's first interval, so a
+                     measurement taken at that cadence needs more)
+    --io-class=CLASS every action declares this I/O class, both arms, with
+                     64 IO slots (io-heavy makes io-pressure read)
 
   synthetic:
     --burn-iterations=N --inject-percent=0
@@ -2073,7 +2195,7 @@ exit: 0 pass, 1 fail, 2 usage, 3 inconclusive, 4 case unavailable,
 proc parseGateArgs*(args: openArray[string]): GateConfig =
   result = GateConfig(policy: defaultGatePolicy(), maxSeconds: 90 * 60,
     measure: "all", burnIterations: 200_000_000, disturbanceEvery: 25,
-    cpuMilli: 4000, memoryBytes: 8'u64 shl 30)
+    cpuMilli: 4000, memoryBytes: 8'u64 shl 30, actionTurns: run64LoopTurns)
   for arg in args:
     let eq = arg.find('=')
     let key = if eq < 0: arg else: arg[0 ..< eq]
@@ -2083,6 +2205,8 @@ proc parseGateArgs*(args: openArray[string]): GateConfig =
     of "--measure": result.measure = value
     of "--switch": result.switch = value
     of "--cli": result.cliBin = value
+    of "--action-turns": result.actionTurns = parseInt(value)
+    of "--io-class": result.actionIoClass = value
     of "--cli-off": result.cliOffBin = value
     of "--baseline":
       for name in value.split(','):
@@ -2166,8 +2290,8 @@ proc serveRun64Child*(args: openArray[string]): bool =
   ## directly). The shell loop this mirrors on Linux has no such
   ## shortcut (every iteration is a real, interpreted arithmetic
   ## evaluation), so the dead Windows loop understated every action's own
-  ## work relative to its POSIX counterpart -- not what the overhead
-  ## verdicts in RunQuota-Memory-Caps.md's "Verdicts" subsection assumed.
+  ## work relative to its POSIX counterpart -- not what the recorded
+  ## memory-cap overhead verdicts assumed.
   ## `burn`'s own fold-resistance needs its result to be OBSERVED
   ## (`serveSyntheticChild` echoes it); a first attempt here that
   ## `discard`ed it instead was folded away exactly the same way, for the
@@ -2201,6 +2325,17 @@ proc serveWinMemCapProbe*(args: openArray[string]): bool =
       return false
   false
 
+proc stopOrError(err: ref CatchableError): string =
+  ## The line `main` prints for an exception that ended the gate early. One
+  ## raised while a stop signal is being honoured -- a wait it interrupted,
+  ## a run it ended -- is the stop's doing, and reported as the stop.
+  let sig = stopRequested()
+  if sig != 0:
+    "STOPPED: stopped by signal " & $sig & "; cleaning up" &
+      (if err of GateStopped: "" else: " (" & err.msg & ")")
+  else:
+    "ERROR: " & err.msg
+
 proc main(): int =
   let args = commandLineParams()
   if serveSyntheticChild(args):
@@ -2215,6 +2350,19 @@ proc main(): int =
   except ValueError as err:
     stderr.writeLine(err.msg & "\n" & usageText)
     return exitUsage
+  # A STOP SIGNAL IS A REQUEST, from here on (`process_cost`'s header):
+  # the run in flight is ended and the gate unwinds through the `finally`
+  # below, which stops the case (its daemons and cgroup roots) and removes
+  # the scratch directory. Armed before anything that needs undoing exists.
+  armStopSignals()
+  # Roots that a gate killed outright left behind; this run's own are
+  # named by its pid, which no other live gate has.
+  when defined(linux):
+    let defaultRoot = defaultCgroupRoot()
+    if defaultRoot.usable:
+      for root in sweepDeadGateCgroups(defaultRoot.path.parentDir):
+        stderr.writeLine("overhead gate: removed " & root &
+          ", left by a gate that no longer runs")
   let scratch = createTempDir("rqgate", "")
   var gateCase: GateCase
   var started = false
@@ -2222,10 +2370,16 @@ proc main(): int =
     try:
       gateCase = makeCase(cfg, scratch)
       started = true
-    except ValueError as err:
-      stderr.writeLine(err.msg & "\n" & usageText)
-      return exitUsage
-    except CaseUnavailable as err:
+    except CatchableError as err:
+      # A stop first: whatever a stop interrupted is reported as the stop,
+      # never as a usage error or an unavailable case.
+      if stopRequested() != 0 or not (err of ValueError or
+          err of CaseUnavailable):
+        stderr.writeLine(stopOrError(err))
+        return exitError
+      if err of ValueError:
+        stderr.writeLine(err.msg & "\n" & usageText)
+        return exitUsage
       let report = %*{"gate": "runquota-measurement-overhead",
         "case": cfg.caseName, "verdict": "unavailable", "reason": err.msg}
       echo report.pretty
@@ -2233,14 +2387,11 @@ proc main(): int =
         writeFile(cfg.outPath, report.pretty & "\n")
       stderr.writeLine("UNAVAILABLE: " & err.msg)
       return exitUnavailable
-    except CatchableError as err:
-      stderr.writeLine("ERROR: " & err.msg)
-      return exitError
     var outcome: GateResult
     try:
       outcome = runGate(cfg, gateCase)
     except CatchableError as err:
-      stderr.writeLine("ERROR: " & err.msg)
+      stderr.writeLine(stopOrError(err))
       return exitError
     echo outcome.report.pretty
     if cfg.outPath.len > 0:
@@ -2273,4 +2424,7 @@ proc main(): int =
           sleep(50)
 
 when isMainModule:
-  quit main()
+  let status = main()
+  # Stopped by a signal: end by it, now that the clean-up has run.
+  exitByStopSignal()
+  quit status

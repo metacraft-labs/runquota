@@ -5,16 +5,13 @@ for hot stats keys into a host-wide shared-memory segment as it folds in each
 run's results, and a client reads its admission estimate from there with
 **zero syscalls** — no socket round trip.
 
-Normative format and algorithm:
-`reprobuild-specs/RunQuota-Shared-Memory-Structures.md` §"Structures Not Yet
-Built", the published-aggregate-table entry. Rationale:
-`RunQuota-Shared-Memory-Transport.md` §1b and §"Trust and the privilege
-boundary". Transport choice: `RunQuota-Observation-Store.md` §"Query
-Interface" → Transport.
+It exists to take the socket round trip off the admission path. Only the
+daemon writes it; clients map it read-only, so it crosses the privilege
+boundary in one direction only.
 
 ## The one thing to keep true
 
-**It is a cache, not a second source of truth.** The socket interface of M13a
+**It is a cache, not a second source of truth.** The socket query interface
 can answer anything this table can, and no behaviour anywhere may exist only
 while an entry is resident. That is what lets the table be dropped, resized,
 zeroed or skipped entirely without any correctness argument at all.
@@ -43,8 +40,7 @@ outside `runquota_daemon` / `apps/runquotad` imports the publisher.
 
 The same file, the same layout and the same seqlock, mapped through
 `CreateFileMappingW` + `MapViewOfFileEx` instead of `mmap`; nothing above the
-mapping has a second implementation. What differs, and where it is decided
-(`reprobuild-specs/RunQuota-Shared-Memory-Structures.md` §Windows):
+mapping has a second implementation. What differs:
 
 - **Where it lives.** Beside the filesystem path a named-pipe endpoint was
   derived from (`Endpoint.rendezvousPath`); a pipe named outright, the
@@ -67,7 +63,7 @@ another. Even-odd counter; the writer bumps to odd, writes **key and
 payload**, bumps to even; the reader loads the counter, reads, re-loads and
 retries on an odd or changed value.
 
-Three things MV3's models established before this was written, all now
+Three things the seqlock models established before this was written, all now
 normative in the structures spec:
 
 1. **The counter is a full word.** `s2 == s1` proves the payload was stable

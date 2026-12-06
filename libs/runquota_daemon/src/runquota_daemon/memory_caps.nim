@@ -58,26 +58,39 @@ proc effectiveFactorMilli*(configured: uint32): uint32 =
   if configured == 0'u32: DefaultMemoryCapFactorMilli else: configured
 
 proc grantMemoryCap*(maxPeakBytes, declaredBytes, budgetBytes,
-                     othersBytes: uint64; factorMilli: uint32): GrantMemoryCap =
+                     othersBytes: uint64; factorMilli: uint32;
+                     recordedFinishes = MinLearnedCapFinishes;
+                     maxPeakUnixMillis = 0'u64;
+                     maxPeakSession = ""): GrantMemoryCap =
   ## The cap of a host lease with a memory dimension, from the command's
   ## largest successful peak (M), its declared cap (D), the target machine's
-  ## memory budget (B) and the memory every OTHER lease on that machine holds
-  ## at the grant (H):
+  ## memory budget (B) and what admission keeps from this lease on that
+  ## machine at the grant (H): the memory every OTHER lease there holds, plus
+  ## the reserved memory of every other class that the class does not hold
+  ## (the same figure admission charges it, `protectedFrom` in the daemon):
   ##
-  ## * M > 0: min(B, max(⌈f × M⌉, D)), basis `learned`, or `declared` when D
-  ##   is the larger;
+  ## * M > 0 and at least `MinLearnedCapFinishes` finishes recorded:
+  ##   min(B, max(⌈f × M⌉, 1 GiB, D)), basis `learned`, or `declared` when D
+  ##   is the larger. The 1 GiB floor (`MinLearnedMemoryCapBytes`) and the
+  ##   finish count keep a peak from a run that did no work (an incremental
+  ##   compiler finding everything fresh) from capping the next real one;
+  ## * M > 0 with fewer finishes recorded: as if M were 0, below;
   ## * M = 0, D > 0: min(B, max(D, B − H)), basis `declared` when D is the
   ##   larger and `budget` otherwise -- a declaration only ever raises a cap;
   ## * otherwise B − H, basis `budget`: the memory admission had not promised
-  ##   to anyone else when this lease was granted. The lease was admitted, so
+  ##   to anyone else, another lease or another class's reservation, when
+  ##   this lease was granted. The lease was admitted, so
   ##   this is at least its own effective memory, and the cap never undercuts
   ##   what admission charged. A breach of it is not a regression: the
   ##   command has no recorded maximum and the host was short.
   let factor = effectiveFactorMilli(factorMilli)
   result = GrantMemoryCap(known: true, previousMaxBytes: maxPeakBytes,
-    factorMilli: factor, budgetBytes: budgetBytes)
-  if maxPeakBytes > 0'u64:
-    let learned = learnedCapBytes(maxPeakBytes, factor)
+    factorMilli: factor, budgetBytes: budgetBytes,
+    provenanceKnown: maxPeakUnixMillis > 0'u64,
+    previousMaxUnixMillis: maxPeakUnixMillis,
+    previousMaxSession: maxPeakSession)
+  if maxPeakBytes > 0'u64 and recordedFinishes >= MinLearnedCapFinishes:
+    let learned = max(learnedCapBytes(maxPeakBytes, factor), MinLearnedMemoryCapBytes)
     if declaredBytes > learned:
       result.capBytes = min(budgetBytes, declaredBytes)
       result.basis = mcbDeclared
@@ -109,7 +122,7 @@ proc doubledFor(peakBytes, leaseMemoryBytes: uint64): uint64 =
 
 proc learnFromFinish*(row: var LearnedEstimateRow; finish: LeaseFinishedMessage;
                       observedPeakBytes, leaseMemoryBytes,
-                      nowMillis: uint64): bool =
+                      nowMillis: uint64; sessionName = ""): bool =
   ## Fold one finish into the command's learned row. Returns false when the
   ## finish teaches nothing and the row must not be written (no peak was
   ## observed and nothing was breached): a row is never created out of a
@@ -174,6 +187,10 @@ proc learnFromFinish*(row: var LearnedEstimateRow; finish: LeaseFinishedMessage;
     row.conservativeMemoryBytes = max(row.conservativeMemoryBytes,
       max(observedPeakBytes, scaled))
   if measuredSuccess:
+    if capBlock.treePeakBytes > row.maxObservedPeakBytes:
+      # where the new maximum came from (CapProvenanceMinor)
+      row.maxPeakUnixMillis = nowMillis
+      row.maxPeakSession = sessionName
     row.maxObservedPeakBytes = max(row.maxObservedPeakBytes,
       capBlock.treePeakBytes)
   true

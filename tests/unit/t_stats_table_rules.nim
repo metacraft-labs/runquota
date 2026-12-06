@@ -1,4 +1,4 @@
-## M13b, the rules that can be stated without a second process: the entry
+## The shared-memory stats table, the rules that can be stated without a second process: the entry
 ## format, the reader's tolerance, bounded eviction, and the SINGLE-WRITER
 ## inspection gate.
 ##
@@ -143,8 +143,8 @@ const
     "ATOMIC_ACQUIRE",
     "ATOMIC_CONSUME"]
 
-  # The publisher's READ-WRITE mapping address, exported so the SM-7
-  # assertion can show the writer and the reader really are at different
+  # The publisher's READ-WRITE mapping address, exported so the
+  # position-independence assertion can show the writer and the reader really are at different
   # virtual bases. Nothing in the library calls it, and `runquota_daemon`
   # already imports the publisher -- so a daemon decision that depended on
   # the published page is ONE LINE away and would look entirely ordinary.
@@ -191,7 +191,7 @@ suite "stats_table_rules":
     check StatsTableMaxKeyBytes == MaxCommandStatsIdBytes
 
   test "the sequence counter owns a FULL WORD, and packing it would show here":
-    ## MV3's finding 7. `s2 == s1` proves the payload was stable only because
+    ## A finding of the seqlock model check. `s2 == s1` proves the payload was stable only because
     ## the counter cannot return to a value it has left; on a narrow counter
     ## the shipped protocol violates NoTornRead at depth 19. A *bounded,
     ## fixed-size-entry* table is exactly where someone packs the counter in

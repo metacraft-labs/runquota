@@ -59,9 +59,8 @@ when defined(windows):
     SECURITY_IDENTIFICATION_W = 0x00010000'i32
     LocalSystemSid = "S-1-5-18"
       ## The well-known SID of the `LocalSystem` account: what the shipped
-      ## MSI service's pipe is owned by when it sets an explicit owner
-      ## (`Store-Daemon-And-Multi-User-Coordination.md` § "A client
-      ## authenticates the daemon": "the service account... S-1-5-18").
+      ## MSI service's pipe is owned by when it sets an explicit owner: a
+      ## client authenticates the daemon as that service account.
 
   type
     WinHandle = winlean.Handle
@@ -221,10 +220,6 @@ proc endpointForPath*(path: string): Endpoint =
 # The rendezvous path, and the trust that has to be verified rather than
 # assumed.
 #
-# Normative specification:
-# ``reprobuild-specs/RunQuota-Shared-Memory-Transport.md`` §"Trust and the
-# privilege boundary", §"Mechanism".
-#
 # ``runquotad`` is ONE DAEMON PER HOST, not one per user: bounding load on a
 # machine requires a single authority over that machine's resources, and
 # per-user daemons would each admit against their own view of a budget they
@@ -330,6 +325,12 @@ type
   EndpointTrustError* = object of OSError
     ## Raised instead of falling back. A rendezvous directory that fails
     ## these checks is not a degraded mode to carry on in.
+
+  EndpointBusyError* = object of OSError
+    ## Something is bound at the endpoint but did not take the connection
+    ## within the budget: a Unix socket whose listen backlog stayed full, or
+    ## a named pipe every instance of which stayed busy. A daemon is THERE;
+    ## a caller must not read this as "no daemon".
 
   SegmentScope* = enum
     ## THE PER-USER RULE IS NOT UNIFORM, and code that assumes it is will
@@ -637,8 +638,6 @@ proc defaultStatsTablePath*(endpoint: Endpoint): string =
   ## everything the table can. Inventing a directory for it would put a
   ## daemon-owned segment on a path nobody provisioned and nobody verifies,
   ## which is the squatting hazard the rendezvous rules exist to exclude.
-  ## `RunQuota-Shared-Memory-Structures.md` §"Where the table lives on
-  ## Windows" records the decision and what would change it.
   case endpoint.kind
   of endpointUnixSocket:
     when defined(posix): besideSocket(endpoint.path, statsTableSegmentName)
@@ -646,6 +645,48 @@ proc defaultStatsTablePath*(endpoint: Endpoint): string =
   of endpointNamedPipe:
     if endpoint.rendezvousPath.len == 0: ""
     else: parentDir(endpoint.rendezvousPath) / statsTableSegmentName
+  of endpointUnsupported: ""
+
+const leaseFileSuffix* = ".leases"
+  ## The daemon's lease file: every running lease, kept in shared memory so
+  ## that the next daemon on this endpoint charges the children that outlive
+  ## this one (the user book's "Running leases across a restart"). Beside the
+  ## socket, in the verified rendezvous directory, which the boot clears on
+  ## Linux and macOS -- when every lease ends anyway.
+  ##
+  ## NAMED AFTER THE ENDPOINT, as the lifetime lock is (`<socket>.lock`), and
+  ## not one fixed name per directory: two daemons can share a rendezvous
+  ## directory (the per-user directory holds `runquotad-<digest>.sock` beside
+  ## `runquotad.sock` when a running daemon refuses a client), and one file
+  ## for both would give one endpoint's leases two writers, each replacing
+  ## the other's file at start.
+
+proc defaultLeaseFilePath*(endpoint: Endpoint; stateDirectory: string): string =
+  ## Where the daemon serving `endpoint` keeps its lease file.
+  ##
+  ## POSIX: `<socket path>.leases`, beside the socket. WINDOWS: beside the
+  ## path the pipe was derived from (`<that path>.leases`); a pipe named
+  ## outright has no directory of its own, so its daemon keeps the file in
+  ## its own state directory (`stateDirectory`, the directory of the host
+  ## identity file, verified on start), named after the pipe. Unlike the
+  ## published table, a lease file cannot be skipped -- without it a restart
+  ## over-admits -- so the pipe named outright gets a place rather than none.
+  ## "" only for an endpoint kind with no file system at all.
+  case endpoint.kind
+  of endpointUnixSocket:
+    endpoint.path & leaseFileSuffix
+  of endpointNamedPipe:
+    if endpoint.rendezvousPath.len > 0:
+      endpoint.rendezvousPath & leaseFileSuffix
+    elif stateDirectory.len > 0:
+      var name = ""
+      let at = endpoint.path.rfind('\\')
+      for ch in (if at >= 0: endpoint.path[at + 1 .. ^1] else: endpoint.path):
+        name.add(if ch in {'a'..'z', 'A'..'Z', '0'..'9', '-', '_', '.'}: ch
+                 else: '_')
+      if name.len == 0: name = "runquotad"
+      stateDirectory / (name & leaseFileSuffix)
+    else: ""
   of endpointUnsupported: ""
 
 proc requiredSegmentMode*(scope: SegmentScope): int =
@@ -1365,10 +1406,6 @@ proc defaultEndpoint*(): Endpoint =
 # ---------------------------------------------------------------------------
 # The per-user endpoint, and the two lock files beside it.
 #
-# Normative specification: reprobuild-pm
-# ``spec/RunQuota-Host-Configuration.md`` §"The shared per-user daemon
-# (POSIX)".
-#
 # WHY A PER-USER ENDPOINT EXISTS AT ALL, given everything the section above
 # says against one. The section above is about the HOST endpoint, and it still
 # holds: a provisioned host has one daemon, at a fixed path, for everybody.
@@ -1679,12 +1716,56 @@ proc provisionEndpointDirCommand*(directory: string;
   ## host-state refusal names its own: an operator left to guess creates
   ## the directory as whoever is logged in, which is the failure the rule
   ## exists to prevent.
+  ##
+  ## THE GROUP IS NAMED ONLY WHEN THE HOST HAS IT. A host without the
+  ## rendezvous group is in the owner-only single-user scope, where the
+  ## group is not checked at all (`RendezvousScope`), and it is exactly the
+  ## host that gets this message: naming the missing group there made the
+  ## operator's `chown` fail with "invalid group", so the directory was never
+  ## made.
   when defined(posix):
-    "sudo mkdir -p " & directory & " && sudo chown " & $policy.ownerUid &
-      ":" & policy.groupName & " " & directory & " && sudo chmod " &
-      modeText(policy.directoryMode) & " " & directory
+    let owner =
+      if policy.scope == rendezvousShared and policy.groupName.len > 0:
+        $policy.ownerUid & ":" & policy.groupName
+      else:
+        $policy.ownerUid
+    "sudo mkdir -p " & directory & " && sudo chown " & owner & " " &
+      directory & " && sudo chmod " & modeText(policy.directoryMode) & " " &
+      directory
   else:
     "mkdir " & directory
+
+proc missingEndpointDirRefusal*(directory: string;
+                                policy = rendezvousPolicy()): string =
+  ## The refusal for a fixed host-wide endpoint directory that does not exist.
+  ##
+  ## IT NAMES THE PROVISIONING THAT LASTS, beside the one-off commands. The
+  ## directory lives on a tmpfs (`/run`, `/var/run`) that every boot empties,
+  ## so a directory made by hand from this message is gone after the next
+  ## reboot and the daemon refuses again; the install step recreates it at
+  ## every boot, with the account and the group it needs.
+  result = "runquota endpoint directory " & directory &
+    ": does not exist. It is created by the RunQuota install " &
+    "step, never by the daemon; provision it with: " &
+    provisionEndpointDirCommand(directory, policy)
+  when defined(linux):
+    result.add " -- but " & parentDir(directory) & " is emptied at every " &
+      "reboot, so that lasts until the next one. To have it at every boot, " &
+      "with the runquota user and group, enable the install step: on NixOS " &
+      "services.runquotad.enable = true; elsewhere a systemd-tmpfiles rule " &
+      "(\"d " & directory & " " & modeText(policy.directoryMode) & " " &
+      $policy.ownerUid &
+      (if policy.scope == rendezvousShared: " " & policy.groupName else: "") &
+      " -\" in /etc/tmpfiles.d/runquota.conf)"
+  elif defined(macosx):
+    result.add " -- but " & parentDir(directory) & " is emptied at every " &
+      "reboot, so that lasts until the next one. To have it at every boot, " &
+      "with the runquota user and group, enable the install step: on " &
+      "nix-darwin services.runquotad.enable = true"
+  if policy.scope == rendezvousSingleUser:
+    result.add ". This host has no group \"" & policy.groupName &
+      "\", so the endpoint is owner-only; a host-wide one needs that group, " &
+      "which the install step creates"
 
 when defined(posix):
   proc createRendezvousDirTree(path: string; policy: RendezvousPolicy) =
@@ -1759,10 +1840,7 @@ proc ensureEndpointDir*(endpoint: Endpoint; policy = rendezvousPolicy()) =
         if policy.scope != rendezvousPrivate and
             directory == hostWideEndpointDir and not dirExists(directory):
           raise newException(EndpointTrustError,
-            "runquota endpoint directory " & directory &
-              ": does not exist. It is created by the RunQuota install " &
-              "step, never by the daemon; provision it with: " &
-              provisionEndpointDirCommand(directory, policy))
+            missingEndpointDirRefusal(directory, policy))
         let creationDirectory =
           if policy.scope == rendezvousPrivate:
             resolveDirectoryPath(socketDirectorySpelling(endpoint.path))
@@ -1794,6 +1872,34 @@ when defined(windows):
     ## that failed as `additionalInfo`) and sets `errorCode` correctly.
     raiseOSError(osLastError(), prefix)
 
+  var cachedPipeSecurity: PipeSecurity
+  var pipeSecurityBuilt = false
+
+  proc pipeSecurity(): ptr PipeSecurity =
+    ## Built ONCE per daemon process and reused for every instance this
+    ## accept loop creates -- group-SID lookup is a real syscall, and the
+    ## descriptor is immutable once built, so there is nothing instance-
+    ## specific to recompute. See `segment_mode.initPipeSecurity`'s doc
+    ## comment for what this descriptor expresses and why a pipe needs an
+    ## explicit owner that a plain mode-projecting `SegmentSecurity` does
+    ## not.
+    ##
+    ## OPERATOR DECISION, so that the host-wide pipe is both shared and
+    ## protected against squatting: "a runquota group, matching Linux and macOS... owner = the daemon
+    ## account (LocalSystem or the configured service account); DACL =
+    ## the daemon account and SYSTEM full control, the runquota group
+    ## read/write, nobody else; the same for class pipes." The group name
+    ## is `RUNQUOTA_ENDPOINT_GROUP` (default `runquota`), the SAME
+    ## variable `rendezvousPolicy`'s POSIX branch already reads, so the
+    ## two platforms agree on the one knob that names it.
+    if not pipeSecurityBuilt:
+      let ownerSid = processTokenUserSid()
+      let groupName = getEnv("RUNQUOTA_ENDPOINT_GROUP", defaultRendezvousGroup)
+      let groupSid = lookupLocalAccountSid(groupName)
+      initPipeSecurity(cachedPipeSecurity, ownerSid, groupSid)
+      pipeSecurityBuilt = true
+    addr cachedPipeSecurity
+
   proc createServerPipe(name: string; first: bool): WinHandle =
     # Windows: per CreateNamedPipeW, FILE_FLAG_FIRST_PIPE_INSTANCE (0x80000) is
     # required on the first instance to detect path collisions. Subsequent
@@ -1803,6 +1909,20 @@ when defined(windows):
       openMode = openMode or 0x00080000'i32  # FILE_FLAG_FIRST_PIPE_INSTANCE
     let mode = PIPE_TYPE_BYTE_W or PIPE_READMODE_BYTE_W or PIPE_WAIT_W or
       PIPE_REJECT_REMOTE_CLIENTS_W
+    let security = pipeSecurity()
+    # A SECURITY DESCRIPTOR BUILT HERE, NOT APPLIED AFTERWARDS: the same
+    # "created with its mode, not given it afterwards" rule
+    # `segment_mode`'s own header explains for files, and the only way to
+    # set an OWNER at all without hitting the `WRITE_OWNER`-access wall a
+    # post-creation `SetSecurityInfo` runs into (confirmed empirically
+    # while investigating this; see the issue's *Update 2026-11-30*).
+    # `security.ok` false (the group did not resolve and `buildAcl`-style
+    # construction failed for some other reason, or this process's own
+    # `TokenUser` could not be read) falls through to `nil`: the pipe
+    # still gets Windows's own default DACL rather than refusing to
+    # serve at all -- the same "host without the group degrades, it does
+    # not refuse" rule `rendezvousPolicy` already applies on POSIX.
+    let attrs = if security.ok: addr security.attributes else: nil
     result = createNamedPipeW(
       newWideCString(name),
       openMode,
@@ -1811,34 +1931,10 @@ when defined(windows):
       DefaultPipeBufferSize,
       DefaultPipeBufferSize,
       0'i32,
-      nil
+      attrs
     )
     if result == INVALID_HANDLE_VALUE:
       raiseLastWinError("CreateNamedPipeW failed for " & name)
-    # NOT GIVEN AN EXPLICIT OWNER HERE, DELIBERATELY NOT YET. A LocalSystem
-    # (or any elevated) token's default OWNER is `BUILTIN\Administrators`
-    # (`TokenOwner`), not the account actually running this daemon
-    # (`TokenUser`) -- measured on the shipped MSI service's pipe (`O:BA`)
-    # by `reprobuild-pm`
-    # `issues/2026-11-12-the-windows-host-wide-pipe-is-neither-shared-nor-protected-against-squatting.md`.
-    # `connectEndpoint`'s client-side owner check is `TokenUser`-based, so
-    # it refuses this daemon's own pipe when it runs elevated or as
-    # LocalSystem, not only a squatter's -- a real, open gap (see that
-    # issue's *Update*). FIXING IT HERE, BY RE-OWNING THE HANDLE
-    # `CreateNamedPipeW` JUST RETURNED, DOES NOT WORK: Windows denies
-    # `WRITE_OWNER` on a fresh access check (confirmed empirically:
-    # `DuplicateHandle` requesting it fails `ERROR_ACCESS_DENIED`) unless
-    # the DACL already grants it or the caller holds
-    # `SeTakeOwnershipPrivilege`, and the nil security descriptor passed
-    # above does not grant it. The only safe fix is to build the FULL
-    # security descriptor -- an explicit owner AND an explicit DACL
-    # together, at this `CreateNamedPipeW` call, the way
-    # `segment_mode.initSegmentSecurity` already does for files -- because
-    # passing a descriptor with an owner but no DACL does not inherit the
-    # default DACL, it makes the pipe open to everyone instead. Building
-    # that DACL is decision 1 (who may open the pipe at all), which stays
-    # with the operator; this is deliberately NOT done until that answer
-    # comes back.
 
   proc connectClient(handle: WinHandle): bool =
     # Windows: ConnectNamedPipe returns 0 with last-error ERROR_PIPE_CONNECTED
@@ -1914,8 +2010,78 @@ when defined(windows):
         ", not by LocalSystem (" & LocalSystemSid & ") or this account's " &
         "own SID; refusing it rather than trusting whoever created it")
 
+when defined(posix):
+  proc connectUnixWithin(socket: Socket; path: string; budgetMillis: int64) =
+    ## `connectUnix`, but giving up after `budgetMillis` with
+    ## `EndpointBusyError` when the listener does not take the connection.
+    ## A blocking `connect(2)` to a Unix socket whose listen backlog is full
+    ## waits, on Linux, until the listener accepts, with no limit. So the
+    ## socket is put in non-blocking mode for the connect: Linux then answers
+    ## a full backlog with `EAGAIN` at once and the connect is retried until
+    ## the budget runs out; a platform that answers `EINPROGRESS` is polled
+    ## for completion. Every other failure (`ENOENT`, `ECONNREFUSED`, ...)
+    ## raises as `connectUnix` would. The socket is blocking again on return.
+    ## (macOS answers a full backlog with `ECONNREFUSED`, the same answer a
+    ## dead daemon's socket gives, so there it raises as "refused".)
+    var address: Sockaddr_un
+    if path.len >= sizeof(address.sun_path):
+      raise newException(OSError, "socket path too long: " & path)
+    address.sun_family = TSa_Family(AF_UNIX)
+    for i, c in path:
+      address.sun_path[i] = c
+    let fd = socket.getFd()
+    socket.getFd().setBlocking(false)
+    defer: socket.getFd().setBlocking(true)
+    let deadline = getMonoTime() +
+      initDuration(milliseconds = max(budgetMillis, 0'i64))
+    while true:
+      if posix.connect(SocketHandle(fd), cast[ptr SockAddr](addr address),
+          SockLen(sizeof(address))) == 0:
+        return
+      let err = osLastError()
+      let remaining = inMilliseconds(deadline - getMonoTime())
+      if err.int32 == EAGAIN or err.int32 == EWOULDBLOCK:
+        # Linux: the backlog is full. Nothing to wait on; ask again shortly.
+        if remaining <= 0:
+          raise newException(EndpointBusyError, "runquota socket " & path &
+            " did not take the connection within " & $budgetMillis &
+            " ms: its listen backlog stayed full")
+        sleep(int(min(remaining, 10'i64)))
+        continue
+      if err.int32 == EINPROGRESS:
+        var ready = [TPollfd(fd: cint(fd), events: POLLOUT)]
+        var polled: cint
+        while true:
+          # A signal ends `poll` early with EINTR; that is no answer about
+          # the listener, so wait again for what is left. The timeout is
+          # clamped to what `poll` takes.
+          let left = clamp(inMilliseconds(deadline - getMonoTime()), 0'i64,
+            int64(high(cint)))
+          polled = poll(addr ready[0], Tnfds(1), cint(left))
+          if polled >= 0 or osLastError().int32 != EINTR:
+            break
+        if polled < 0:
+          raiseOSError(osLastError(), "poll on " & path)
+        if polled == 0:
+          raise newException(EndpointBusyError, "runquota socket " & path &
+            " did not take the connection within " & $budgetMillis & " ms")
+        var soError: cint = 0
+        var soLen = SockLen(sizeof(soError))
+        if getsockopt(SocketHandle(fd), SOL_SOCKET, SO_ERROR,
+            addr soError, addr soLen) != 0:
+          raiseOSError(osLastError(), "getsockopt on " & path)
+        if soError != 0:
+          raiseOSError(OSErrorCode(soError), "connect to " & path)
+        return
+      raiseOSError(err, "connect to " & path)
+
 proc connectEndpoint*(endpoint: Endpoint;
-                      policy: RendezvousPolicy): LocalConnection =
+                      policy: RendezvousPolicy;
+                      busyBudgetMillis: int64): LocalConnection =
+  ## Connect, waiting at most `busyBudgetMillis` for a daemon that is there
+  ## but busy to take the connection, when it is not negative; then raise
+  ## `EndpointBusyError`. Negative keeps each transport's own wait: an
+  ## unbounded blocking connect on POSIX, `pipeBusyBudgetMillis` on Windows.
   case endpoint.kind
   of endpointUnixSocket:
     when defined(windows):
@@ -1940,7 +2106,17 @@ proc connectEndpoint*(endpoint: Endpoint;
       # it as opaque external input. `std/net` offers no way to pass
       # SOCK_CLOEXEC to `socket(2)`, so this is the earliest point available.
       setCloseOnExec(cint(socket.getFd()))
-      socket.connectUnix(endpoint.path)
+      when defined(posix):
+        if busyBudgetMillis >= 0:
+          try:
+            socket.connectUnixWithin(endpoint.path, busyBudgetMillis)
+          except CatchableError:
+            socket.close()
+            raise
+        else:
+          socket.connectUnix(endpoint.path)
+      else:
+        socket.connectUnix(endpoint.path)
       LocalConnection(kind: endpointUnixSocket, socket: socket, endpoint: endpoint)
   of endpointNamedPipe:
     when defined(windows):
@@ -1961,12 +2137,13 @@ proc connectEndpoint*(endpoint: Endpoint;
       # pipe server gets SECURITY_IMPERSONATION by default and can act as
       # this client; with it, a server this client goes on to refuse (the
       # owner check below) can only ever learn who connected, never
-      # impersonate it (ct-review, ahead of ``reprobuild-pm``
-      # `issues/2026-11-12-the-windows-host-wide-pipe-is-neither-shared-nor-protected-against-squatting.md`).
+      # impersonate it.
       let wide = newWideCString(endpoint.path)
       var handle: WinHandle = INVALID_HANDLE_VALUE
-      let deadline = getMonoTime() +
-        initDuration(milliseconds = pipeBusyBudgetMillis)
+      let budget =
+        if busyBudgetMillis >= 0: busyBudgetMillis
+        else: pipeBusyBudgetMillis
+      let deadline = getMonoTime() + initDuration(milliseconds = budget)
       while true:
         handle = createFileW(
           wide,
@@ -1984,9 +2161,10 @@ proc connectEndpoint*(endpoint: Endpoint;
           raiseLastWinError("CreateFileW failed for " & endpoint.path)
         let remaining = inMilliseconds(deadline - getMonoTime())
         if remaining <= 0:
-          raise newException(OSError, "could not open named pipe " &
+          # The pipe exists, so a daemon is serving it: busy, not absent.
+          raise newException(EndpointBusyError, "could not open named pipe " &
             endpoint.path & ": every instance stayed busy for " &
-            $pipeBusyBudgetMillis & " ms")
+            $budget & " ms")
         # Returns as soon as an instance is free (or at once if the pipe
         # has gone, which the next CreateFileW then reports).
         discard waitNamedPipeW(wide, int32(min(remaining, 250'i64)))
@@ -1996,6 +2174,10 @@ proc connectEndpoint*(endpoint: Endpoint;
       raise newException(OSError, "named-pipe endpoints are only supported on Windows")
   else:
     raise newException(OSError, "unsupported RunQuota endpoint")
+
+proc connectEndpoint*(endpoint: Endpoint;
+                      policy: RendezvousPolicy): LocalConnection =
+  connectEndpoint(endpoint, policy, busyBudgetMillis = -1)
 
 proc connectEndpoint*(endpoint: Endpoint): LocalConnection =
   ## Preserve the one-argument procedure type for callback consumers.
@@ -2012,9 +2194,8 @@ when defined(posix):
       ## How many refused connects make a socket STALE. One on Linux, where
       ## a non-blocking `connect(2)` to a live listener whose backlog is full
       ## answers `EAGAIN`, so `ECONNREFUSED` means nobody is listening. More
-      ## elsewhere: on macOS a full backlog answers `ECONNREFUSED` too
-      ## (reprobuild-pm `spec/RunQuota-Host-Configuration.md`, the lifetime
-      ## lock), so a single refusal could be a busy live daemon. Repeated
+      ## elsewhere: on macOS a full backlog answers `ECONNREFUSED` too, so a
+      ## single refusal could be a busy live daemon. Repeated
       ## refusals across `staleProbeIntervalMillis` narrow that to a daemon
       ## whose backlog stayed full the whole time; they cannot close it.
     staleProbeIntervalMillis = 100
@@ -2057,8 +2238,7 @@ when defined(posix):
     ## overruns its stop timeout -- never unlinks its socket, and until this
     ## existed every restart then died in `bind(2)` with `EADDRINUSE`: the
     ## old code cleared the path with `fileExists`, which is false for a
-    ## socket, so the one leftover that really occurs was never removed
-    ## (reprobuild-pm `issues/2026-11-24-runquotad-cannot-restart-over-its-own-stale-socket.md`).
+    ## socket, so the one leftover that really occurs was never removed.
     ##
     ## WHY A CONNECT AND NOT A LOCK. The private scope takes a lifetime lock
     ## (`runquota_daemon.takeLifetimeLock`); the host endpoint deliberately
@@ -2070,9 +2250,9 @@ when defined(posix):
     ## ANYTHING ELSE AT THE PATH IS REFUSED AND NEVER REMOVED -- a regular
     ## file, a symbolic link, a directory, a socket another uid owns, or one
     ## the probe could not reach for any other reason (its errno is named).
-    ## The same rule the per-user launcher follows for its stale socket
-    ## (reprobuild-pm `spec/RunQuota-Host-Configuration.md`, "Adopt or
-    ## start"): what the daemon did not create is evidence, not debris.
+    ## The same rule the per-user launcher follows for its stale socket when
+    ## it decides whether to adopt a daemon or start one: what the daemon did
+    ## not create is evidence, not debris.
     ##
     ## THE CALLER HOLDS THE START LOCK (`bindEndpoint`), and the probe is
     ## only sound under it. A daemon that has bound but not yet listened
@@ -2160,9 +2340,7 @@ proc bindEndpoint*(endpoint: Endpoint;
       # what makes the probe sound: see `clearStaleSharedEndpoint`. Blocking,
       # because the holder is another daemon that releases it within one
       # bind. Never for the private scope: there the LAUNCHER holds this
-      # same lock while it starts the daemon (reprobuild-pm
-      # `spec/RunQuota-Host-Configuration.md`, "The shared per-user daemon
-      # (POSIX)"), so a private daemon that took it would wait for its own
+      # same lock while it starts the daemon, so a private daemon that took it would wait for its own
       # launcher forever; its lifetime lock and its refusal of any existing
       # endpoint already serialise it.
       var startLock = cint(-1)
@@ -2289,7 +2467,7 @@ when defined(posix):
       # Darwin has the SO_ACCEPTCONN flag but does not implement it as a
       # readable option: getsockopt answers ENOPROTOOPT ("Protocol not
       # available") for every AF_UNIX socket, listening or not (measured
-      # on Darwin 25.5.0, m4). Without a way to ask that leaves the state
+      # on Darwin 25.5.0, a macOS workstation). Without a way to ask that leaves the state
       # unchanged, listen(2) is the test, and it is deliberately more
       # lenient than the Linux path:
       #   * already listening: listen(2) succeeds and only resets the
@@ -3014,12 +3192,53 @@ when defined(posix):
     ## reads end of input instead of waiting forever for the missing tail.
     discard posix.shutdown(socket.getFd(), SHUT_RDWR)
 
-proc sendFrame*(connection: var LocalConnection; frame: string;
-                frameDiagnostic: var Diagnostic; timeoutMs = 0): bool =
-  ## Positive timeouts bound the entire POSIX socket write. Zero retains
-  ## blocking writes. Windows named-pipe writes remain synchronous/unbounded.
-  ## After failure, discard the connection. A POSIX timeout after a partial
-  ## frame shuts the socket down so neither end can reuse the broken stream.
+type
+  FrameWriteOutcome* = enum
+    ## How a ``writeFrame`` ended. The cases differ in what is left of the
+    ## connection, which is what a caller needs to decide whether it may go
+    ## on using it.
+    frameWritten
+      ## The whole frame was handed to the kernel.
+    frameWriteTimedOutUnsent
+      ## The bound ran out before ANY byte of the frame was sent: the peer
+      ## was not draining the socket. The stream is still at a frame
+      ## boundary and the connection is intact; the frame was simply not
+      ## sent, and the caller may send it (or another) later. Only a
+      ## caller that has nothing to lose by asking again should treat this
+      ## as anything but a failure: a peer that stays this slow is silent,
+      ## and silence needs a bound of its own.
+    frameWriteTimedOutPartial
+      ## The bound ran out after part of the frame was sent. The stream can
+      ## no longer be framed, so the socket has been shut down in both
+      ## directions; discard the connection.
+    frameWritePeerClosed
+      ## The peer closed the connection during the write.
+
+proc frameWriteTimeoutDiagnostic(outcome: FrameWriteOutcome;
+                                 timeoutMs: int): Diagnostic =
+  ## Both timeouts keep the historical "RQSP frame write timed out" prefix
+  ## (callers and logs match it), name the bound that ran out, and say in
+  ## the detail what was left of the connection.
+  let message = "RQSP frame write timed out after " & $timeoutMs & " ms"
+  case outcome
+  of frameWriteTimedOutUnsent:
+    diagnostic(diagProtocol, message,
+      "nothing was sent; the connection is intact")
+  else:
+    diagnostic(diagProtocol, message,
+      "part of the frame was sent; the connection was shut down")
+
+proc writeFrame*(connection: var LocalConnection; frame: string;
+                 frameDiagnostic: var Diagnostic;
+                 timeoutMs = 0): FrameWriteOutcome =
+  ## Writes one whole frame. Positive timeouts bound the entire POSIX socket
+  ## write. Zero retains blocking writes. Windows named-pipe writes remain
+  ## synchronous/unbounded. OS failures raise.
+  ##
+  ## The outcome says what is left of the connection (``FrameWriteOutcome``):
+  ## after ``frameWriteTimedOutUnsent`` it may be reused, after any other
+  ## failure it must be discarded. A POSIX timeout after a partial frame shuts
+  ## the socket down so neither end can reuse the broken stream.
   frameDiagnostic = okDiagnostic()
   case connection.kind
   of endpointUnixSocket:
@@ -3043,17 +3262,23 @@ proc sendFrame*(connection: var LocalConnection; frame: string;
         while offset < frame.len:
           let remainingMs = deadline.remainingMs
           if remainingMs <= 0:
+            result =
+              if offset > 0: frameWriteTimedOutPartial
+              else: frameWriteTimedOutUnsent
             if offset > 0:
               connection.socket.poisonAfterPartialWrite()
-            frameDiagnostic = diagnostic(diagProtocol, "RQSP frame write timed out")
-            return false
+            frameDiagnostic = frameWriteTimeoutDiagnostic(result, timeoutMs)
+            return
           var fds = TPollfd(fd: cint(connection.socket.getFd()), events: POLLOUT)
           let ready = poll(addr fds, Tnfds(1), cint(remainingMs))
           if ready == 0:
+            result =
+              if offset > 0: frameWriteTimedOutPartial
+              else: frameWriteTimedOutUnsent
             if offset > 0:
               connection.socket.poisonAfterPartialWrite()
-            frameDiagnostic = diagnostic(diagProtocol, "RQSP frame write timed out")
-            return false
+            frameDiagnostic = frameWriteTimeoutDiagnostic(result, timeoutMs)
+            return
           if ready < 0:
             let error = osLastError()
             if error == OSErrorCode(EINTR):
@@ -3081,9 +3306,9 @@ proc sendFrame*(connection: var LocalConnection; frame: string;
             raiseOSError(error)
           if sent == 0:
             frameDiagnostic = diagnostic(diagProtocol, "RQSP connection closed during write")
-            return false
+            return frameWritePeerClosed
           offset += sent
-        return true
+        return frameWritten
     connection.socket.send(frame, flags = {})
   of endpointNamedPipe:
     when defined(windows):
@@ -3093,7 +3318,15 @@ proc sendFrame*(connection: var LocalConnection; frame: string;
       raise newException(OSError, "named-pipe send is only supported on Windows")
   else:
     raise newException(OSError, "unsupported RunQuota connection")
-  true
+  frameWritten
+
+proc sendFrame*(connection: var LocalConnection; frame: string;
+                frameDiagnostic: var Diagnostic; timeoutMs = 0): bool =
+  ## ``writeFrame`` for callers that only need to know whether the frame was
+  ## written: false on any failure, after which the connection should be
+  ## discarded. A caller that can go on after a write that timed out with
+  ## nothing sent uses ``writeFrame`` instead.
+  connection.writeFrame(frame, frameDiagnostic, timeoutMs) == frameWritten
 
 proc sendFrame*(connection: var LocalConnection; frame: string; timeoutMs = 0) =
   ## Convenience form for callers that use exceptions for transport failures.

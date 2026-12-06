@@ -49,11 +49,13 @@ when defined(posix):
 
   proc establishMax(session: var RunQuotaSession; key: string;
                     peakBytes: uint64) =
-    ## A first, successful, measured run of `key` with tree peak `peakBytes`.
-    var lease = session.grantOf(key)
-    lease.finishWith(succeeded(), peakBytes = peakBytes,
-      capBlock = measured(lease.memoryCap.capBytes, peakBytes,
-        lease.memoryCap.basis))
+    ## Successful, measured runs of `key` with tree peak `peakBytes`: as
+    ## many as arm a learned cap (`MinLearnedCapFinishes`).
+    for i in 1 .. int(MinLearnedCapFinishes):
+      var lease = session.grantOf(key)
+      lease.finishWith(succeeded(), peakBytes = peakBytes,
+        capBlock = measured(lease.memoryCap.capBytes, peakBytes,
+          lease.memoryCap.basis))
 
   suite "the memory cap a grant carries":
     test "test_rqm_learned_cap_is_factor_times_max":
@@ -172,7 +174,7 @@ when defined(posix):
       check parent.memoryCap.known
       parent.markStarting()
       parent.markRunning(childProcessId = uint64(getCurrentProcessId()))
-      var child = session.requestSubLeaseWaiting(parent.id, "child", "child",
+      var child = session.requestSubLeaseWaiting(parent.parentLeaseReference(), "child", "child",
         milliCpu(500), milliCpu(500), bytes(1'u64 * GiB))
       check child.active
       check not child.memoryCap.known

@@ -31,8 +31,32 @@
 ## every process the job ever held. Deliberately NOT a dependency on
 ## `runquota_process` itself: duplicated here, minimal, exactly as the
 ## POSIX arm above duplicates `fork`+`execve` rather than reusing it.
+##
+## A STOP SIGNAL ENDS THE RUN IN FLIGHT AND THEN THE GATE, THROUGH ITS
+## CLEAN-UP (POSIX). The gate is run on shared hosts and stopped when the
+## host turns noisy: `systemctl --user stop` (SIGTERM), `kill`, or Ctrl-C
+## (SIGINT). Without a handler either signal ended the process on the spot,
+## so nothing after it ran: the cgroup roots the gate made stayed below the
+## user's delegated subtree, and its scratch directory stayed in `TMPDIR`.
+## `armStopSignals` turns both into a request: the handler records the
+## signal and sends SIGTERM to the process group of the measured run in
+## flight (`runMeasured` starts each run as the leader of a group of its
+## own, so the group is the run's driver and every process it started that
+## did not leave it). The wait for that run then returns; what is left of
+## the group after `StopGraceMillis` is killed (`endStoppedGroup`), and
+## `runMeasured` raises `GateStopped`, and the gate unwinds through the same clean-up as
+## any failed run: its case's `stop` (daemons, then the cgroup roots once
+## their trees are gone) and the scratch directory. The program then ends
+## by the signal it got (`exitByStopSignal`), so whoever stopped it sees it
+## stopped, not failed. Windows has neither signal; its consoles' Ctrl-C is
+## not handled here.
 
-import std/[monotimes, os, strutils, times]
+import std/[atomics, monotimes, os, strutils, times]
+
+type
+  GateStopped* = object of CatchableError
+    ## A stop signal arrived (`armStopSignals`); raised in place of the
+    ## result of the run it ended, or before a run that would start after it.
 
 when defined(posix):
   import std/posix
@@ -209,16 +233,103 @@ type
       ## the run, reported separately so a cost can be located; 0 where the
       ## case has no daemon.
 
+var
+  stopSignal: Atomic[int]
+    ## The stop signal received, 0 before any. Written by the handler, so
+    ## an atomic: a lock-free atomic is async-signal-safe.
+  runGroup: Atomic[int]
+    ## The process group of the measured run in flight (its leader's pid),
+    ## 0 while none is. The handler signals it.
+
+proc stopRequested*(): int =
+  ## The stop signal the gate has received, or 0.
+  stopSignal.load
+
+proc raiseIfStopped*() =
+  ## Raises `GateStopped` once a stop signal has arrived.
+  let sig = stopSignal.load
+  if sig != 0:
+    raise newException(GateStopped, "stopped by signal " & $sig)
+
 when defined(posix):
+  proc signalRunGroup() =
+    ## SIGTERM to the run in flight's group, if any. Async-signal-safe:
+    ## an atomic load and `kill(2)`.
+    let group = runGroup.load
+    if group > 0:
+      discard posix.kill(Pid(-group), SIGTERM)
+
+  proc onStopSignal(sig: cint) {.noconv.} =
+    var none = 0
+    discard stopSignal.compareExchange(none, int(sig))
+    signalRunGroup()
+
+  proc armStopSignals*() =
+    ## Make SIGTERM and SIGINT a request to stop (module header). Without
+    ## `SA_RESTART`, so a blocking wait the signal lands in returns `EINTR`
+    ## and its caller looks at the request.
+    var action: Sigaction
+    action.sa_handler = onStopSignal
+    discard sigemptyset(action.sa_mask)
+    action.sa_flags = 0
+    for sig in [SIGTERM, SIGINT]:
+      var previous: Sigaction
+      if sigaction(sig, action, previous) != 0:
+        raiseOSError(osLastError(), "sigaction")
+
+  proc exitByStopSignal*() =
+    ## After the clean-up: if a stop signal arrived, end the process by
+    ## that signal (its default disposition), as it would have ended
+    ## without a handler, so the caller -- a shell, systemd -- sees the
+    ## stop. Returns when none arrived.
+    let sig = cint(stopSignal.load)
+    if sig == 0:
+      return
+    var action: Sigaction
+    action.sa_handler = SIG_DFL
+    discard sigemptyset(action.sa_mask)
+    var previousAction: Sigaction
+    discard sigaction(sig, action, previousAction)
+    var unblock, previousMask: Sigset
+    discard sigemptyset(unblock)
+    discard sigaddset(unblock, sig)
+    discard sigprocmask(SIG_UNBLOCK, unblock, previousMask)
+    discard posix.kill(getpid(), sig)
+else:
+  proc armStopSignals*() = discard
+  proc exitByStopSignal*() = discard
+
+when defined(posix):
+  const StopGraceMillis* = 5_000
+    ## How long a stopped run's process group has, after SIGTERM, before
+    ## what is left of it is killed.
+
+  proc endStoppedGroup(group: int) =
+    ## After a stop, once the run's leader is reaped: its other members --
+    ## the launchers it started and, where they did not leave the group,
+    ## their commands -- had SIGTERM with it. Wait `StopGraceMillis` for
+    ## them to go, then SIGKILL the rest, so a member that did not act on
+    ## SIGTERM cannot keep the gate's trees (and its cgroup roots) alive.
+    ## The group id cannot be taken by another process while any member is
+    ## left, and is not signalled once none is.
+    let deadline = getMonoTime() + initDuration(milliseconds = StopGraceMillis)
+    while getMonoTime() < deadline:
+      if posix.kill(Pid(-group), 0) != 0:
+        return
+      sleep(20)
+    discard posix.kill(Pid(-group), SIGKILL)
+
   proc timevalSeconds(tv: Timeval): float =
     float(tv.tv_sec) + float(tv.tv_usec) / 1_000_000.0
 
   proc spawnChild*(argv: openArray[string]; env: openArray[string];
-                   cwd, logPath: string): Pid =
+                   cwd, logPath: string; ownGroup = false): Pid =
     ## fork + execve with stdout and stderr written to `logPath` (truncated:
     ## it holds the latest run, which is the one a failure report quotes) and
     ## stdin from /dev/null. Everything the child touches is composed before the
-    ## fork, so the child only calls async-signal-safe functions.
+    ## fork, so the child only calls async-signal-safe functions. With
+    ## `ownGroup` the child leads a process group of its own (set in both
+    ## the child and the parent, so it holds whichever runs first).
     if argv.len == 0:
       raise newException(ValueError, "spawnChild: empty argv")
     let cargv = allocCStringArray(argv)
@@ -233,6 +344,8 @@ when defined(posix):
       deallocCStringArray(cenv)
       raiseOSError(osLastError(), "fork")
     if pid == 0:
+      if ownGroup and setpgid(0, 0) != 0:
+        exitnow(126)
       if ccwd.len > 0 and chdir(ccwd) != 0:
         exitnow(126)
       let logFd = posix.open(clog, O_WRONLY or O_CREAT or O_TRUNC, 0o644)
@@ -244,6 +357,10 @@ when defined(posix):
       discard dup2(logFd, 2)
       discard execve(cpath, cargv, cenv)
       exitnow(127)
+    if ownGroup:
+      # EACCES once the child has exec'd (it set the group itself first)
+      # and ESRCH once it has exited; neither is a failure.
+      discard setpgid(pid, pid)
     deallocCStringArray(cargv)
     deallocCStringArray(cenv)
     pid
@@ -251,17 +368,30 @@ when defined(posix):
   proc runMeasured*(argv: openArray[string]; env: openArray[string];
                     cwd, logPath: string): RunCost =
     ## Run `argv` to completion and return its exit status, wall time and CPU
-    ## time (module header).
+    ## time (module header). The run leads a process group of its own, which
+    ## a stop signal ends; the run is then waited for and `GateStopped`
+    ## raised in place of its cost (module header).
+    raiseIfStopped()
     let started = getMonoTime()
-    let pid = spawnChild(argv, env, cwd, logPath)
+    let pid = spawnChild(argv, env, cwd, logPath, ownGroup = true)
+    runGroup.store(int(pid))
+    # A signal between the fork and the store found no group to end.
+    if stopRequested() != 0:
+      signalRunGroup()
     var status: cint = 0
     var usage: Rusage
-    while true:
-      let waited = wait4(pid, status, 0, addr usage)
-      if waited == pid:
-        break
-      if waited < 0 and errno != EINTR:
-        raiseOSError(osLastError(), "wait4")
+    try:
+      while true:
+        let waited = wait4(pid, status, 0, addr usage)
+        if waited == pid:
+          break
+        if waited < 0 and errno != EINTR:
+          raiseOSError(osLastError(), "wait4")
+    finally:
+      runGroup.store(0)
+    if stopRequested() != 0:
+      endStoppedGroup(int(pid))
+    raiseIfStopped()
     let finished = getMonoTime()
     result.wallSeconds = float((finished - started).inNanoseconds) / 1e9
     result.cpuSeconds = timevalSeconds(usage.ru_utime) +

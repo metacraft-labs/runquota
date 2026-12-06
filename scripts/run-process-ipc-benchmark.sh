@@ -19,13 +19,13 @@ done
 case "${suite}" in
   process)
     output="bench-results/runquota-process-execution.json"
-    bench_bin="build/bin/runquota_m5_process_bench"
-    nimcache="build/nimcache/runquota_m5_process_bench"
+    bench_bin="build/bin/runquota_process_bench"
+    nimcache="build/nimcache/runquota_process_bench"
     ;;
   ipc)
     output="bench-results/runquota-ipc.json"
-    bench_bin="build/bin/runquota_m5_ipc_bench"
-    nimcache="build/nimcache/runquota_m5_ipc_bench"
+    bench_bin="build/bin/runquota_ipc_bench"
+    nimcache="build/nimcache/runquota_ipc_bench"
     ;;
   *) echo "unknown benchmark suite: ${suite}" >&2; exit 2 ;;
 esac
@@ -44,12 +44,12 @@ nim c \
   ${nim_mode_flags[@]+"${nim_mode_flags[@]}"} \
   --nimcache:"${nimcache}" \
   --out:"${bench_bin}" \
-  benchmarks/lib/runquota_m5_bench.nim >/dev/null
+  benchmarks/lib/runquota_process_ipc_bench.nim >/dev/null
 
 args=("--suite=${suite}")
 if [ "${quick}" = true ]; then
   args+=("--quick")
 fi
 
-echo "running RunQuota M5 ${suite} benchmark (quick=${quick})" >&2
+echo "running RunQuota process/ipc ${suite} benchmark (quick=${quick})" >&2
 "${bench_bin}" "${args[@]}" | tee "${output}"

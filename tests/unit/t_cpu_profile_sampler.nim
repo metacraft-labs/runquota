@@ -154,6 +154,83 @@ suite "CPU profile sampler":
     sampler.observe(2000, 0, 200'u64 shl 20)
     check sampler.memoryProfileMiB() == @[300'u16, 200'u16]
 
+suite "I/O series":
+  # The profile gains a parallel I/O series at the same cadence, from the same
+  # per-process reads. Mutations: not closing the I/O with the sample
+  # (`closeSample`) leaves the series empty; summing instead of merging on
+  # `coarsen` doubles a steady rate; an unclamped reading wraps.
+  const KiB = 1024'u64
+
+  test "bytes per interval, on the CPU profile's intervals":
+    var sampler = initCpuProfileSampler()
+    sampler.start(0)
+    sampler.observe(1000, 0, io = ioReading(512 * KiB))
+    sampler.observe(2000, 0, io = ioReading(512 * KiB))
+    sampler.observe(3000, 0, io = ioReading(2560 * KiB))
+    sampler.finish(4000, 0, finalIo = ioReading(3072 * KiB))
+    let io = sampler.ioProfile()
+    check io.intervalMillis == sampler.profile().intervalMillis
+    check io.samplesKiB == @[512'u32, 0'u32, 2048'u32, 512'u32]
+
+  test "a steady rate stays a rate per interval across a merge":
+    var sampler = initCpuProfileSampler()
+    sampler.start(0)
+    var now = 0'i64
+    while now < 300_000:
+      now += 10
+      if sampler.due(now):
+        # 1 MiB per second, cumulative.
+        sampler.observe(now, 0, io = ioReading(uint64(now) * KiB))
+    sampler.finish(300_000, 0, finalIo = ioReading(300_000'u64 * KiB))
+    let io = sampler.ioProfile()
+    check io.intervalMillis == 2000'u32
+    # Two seconds per sample at 1 MiB/s: 2 MiB per interval, within the
+    # launcher's polling slack.
+    for value in io.samplesKiB:
+      check value >= 2000'u32 and value <= 2060'u32
+
+  test "a reading that falls never makes an interval negative":
+    var sampler = initCpuProfileSampler()
+    sampler.start(0)
+    sampler.observe(1000, 0, io = ioReading(4096 * KiB))
+    sampler.observe(2000, 0, io = ioReading(1024 * KiB))
+    sampler.observe(3000, 0, io = ioReading(5120 * KiB))
+    check sampler.ioProfile().samplesKiB == @[4096'u32, 0'u32, 1024'u32]
+
+  test "no I/O reading, no series; the wait is known only where measured":
+    var sampler = initCpuProfileSampler()
+    sampler.start(0)
+    sampler.observe(1000, 1_000_000)
+    sampler.finish(2000, 2_000_000)
+    check not sampler.ioProfile().present
+    check not sampler.ioProfile().waitKnown
+    var waited = initCpuProfileSampler()
+    waited.start(0)
+    waited.observe(1000, 0, io = ioReading(0, waitMicros = 250_000))
+    waited.observe(2000, 0, io = ioReading(0, waitMicros = 900_000))
+    waited.finish(2500, 0)
+    let io = waited.ioProfile()
+    check io.waitKnown
+    check io.waitMicros == 900_000'u64
+
+  test "a short tail's I/O folds into the last sample":
+    # A tail under half an interval joins the sample before it, its bytes
+    # included. Mutation: folding only the CPU loses the tail's bytes.
+    var sampler = initCpuProfileSampler()
+    sampler.start(0)
+    sampler.observe(1000, 1_000_000, io = ioReading(1024 * KiB))
+    sampler.finish(1200, 1_200_000, finalIo = ioReading(1536 * KiB))
+    check sampler.ioProfile().samplesKiB == @[1536'u32]
+
+  test "the final I/O total closes the tail":
+    var sampler = initCpuProfileSampler()
+    sampler.start(0)
+    sampler.observe(1000, 0, io = ioReading(1024 * KiB))
+    # No reading after the first second: the rusage total at the reap says
+    # what the last 0.9 s wrote.
+    sampler.finish(1900, 0, finalIo = ioReading(3072 * KiB))
+    check sampler.ioProfile().samplesKiB == @[1024'u32, 2048'u32]
+
 suite "finish totals on the wire":
   proc sampleFinish(): LeaseFinishedMessage =
     LeaseFinishedMessage(sessionId: sessionId(3), leaseId: leaseId(9),
@@ -170,6 +247,43 @@ suite "finish totals on the wire":
       lfdOk
     check decoded.totals == sampleFinish().totals
     check decoded.cpuProfile == sampleFinish().cpuProfile
+
+  test "the I/O series and wait round-trip (IoMinor)":
+    var msg = sampleFinish()
+    msg.sizing.ioProfile = IoProfile(intervalMillis: 1000,
+      samplesKiB: @[4096'u32, 0, high(uint32)], waitKnown: true,
+      waitMicros: 750_000)
+    var decoded: LeaseFinishedMessage
+    check decodeLeaseFinished(encodeLeaseFinished(msg), decoded) == lfdOk
+    check decoded.sizing.ioProfile == msg.sizing.ioProfile
+    # A wait with no series (a tree whose bytes nobody sampled).
+    var waitOnly = sampleFinish()
+    waitOnly.sizing.ioProfile = IoProfile(waitKnown: true, waitMicros: 5)
+    check decodeLeaseFinished(encodeLeaseFinished(waitOnly), decoded) == lfdOk
+    check not decoded.sizing.ioProfile.present
+    check decoded.sizing.ioProfile.waitKnown
+    check decoded.sizing.ioProfile.waitMicros == 5'u64
+    # Nothing to say writes nothing: the finish is the bytes minor 14 sent.
+    var none = sampleFinish()
+    none.sizing.ioProfile = noIoProfile()
+    check encodeLeaseFinished(none) == encodeLeaseFinished(sampleFinish())
+
+  test "an I/O series over the bound, or a count without an interval, is refused":
+    var msg = sampleFinish()
+    msg.cpuProfile = noCpuProfile()
+    msg.sizing.ioProfile = IoProfile(intervalMillis: 1000, samplesKiB: @[7'u32])
+    var payload = encodeLeaseFinished(msg)
+    # The section is: interval u32, count u16, one u32 sample, flags u8,
+    # wait u64. Rewrite the count to 257.
+    let countAt = payload.len - 8 - 1 - 4 - 2
+    payload[countAt] = char(1)
+    payload[countAt + 1] = char(1)
+    var decoded: LeaseFinishedMessage
+    check decodeLeaseFinished(payload, decoded) == lfdMalformedPayload
+    var noInterval = encodeLeaseFinished(msg)
+    for i in 0 ..< 4:
+      noInterval[countAt - 4 + i] = char(0)
+    check decodeLeaseFinished(noInterval, decoded) == lfdMalformedPayload
 
   test "an older client's finish decodes with the totals not known":
     var old = sampleFinish()
@@ -271,3 +385,76 @@ suite "learned CPU shape":
     check estimate.expectedDurationMillis(8000) == 40_000'u64
     check estimate.shape()[19] == 9000'u32
     check estimate.expectedDurationMillis(2000) == 0'u64
+
+suite "learned I/O class":
+  # The learned I/O class, per command stats key: the conservative I/O
+  # rate over the run and the I/O-wait share; above `io-heavy-rate`, or a wait share above one half, the
+  # command is learned io-heavy. Mutations: folding the rate from the
+  # series only (not every finish's totals) leaves a command with no series
+  # unclassed; comparing the mean instead of the conservative quantile
+  # misses a command that is heavy two runs in ten; taking the wait share
+  # over the run's duration instead of its active time classes a wide
+  # CPU-bound tree as waiting.
+  const MiB = 1024'u64 * 1024'u64
+  const Rate = 64'u64 * MiB
+
+  proc totals(cpuMillis, durationMillis: uint64): FinishTotals =
+    FinishTotals(known: true, cpuUserMicros: cpuMillis * 1000'u64,
+      durationMillis: durationMillis)
+
+  proc io(bytes: uint64): IoTotals =
+    IoTotals(known: true, readBytes: bytes div 2, writeBytes: bytes - bytes div 2)
+
+  test "no I/O seen: no class learned":
+    var e: CpuShapeEstimate
+    check e.learnedIoClass(Rate) == ioNormal
+    check not e.ioLearned
+    e.foldIo(totals(1000, 1000), IoTotals(known: false), noIoProfile())
+    check not e.ioLearned
+
+  test "a rate above io-heavy-rate is learned io-heavy, below it normal":
+    var heavy, light: CpuShapeEstimate
+    # 1 GiB in 10 s: ~102 MiB/s.
+    heavy.foldIo(totals(2000, 10_000), io(1024 * MiB), noIoProfile())
+    check heavy.ioLearned
+    check heavy.conservativeIoRateBytes() >= 100'u64 * MiB
+    check heavy.learnedIoClass(Rate) == ioHeavy
+    # 100 MiB in 10 s: 10 MiB/s.
+    light.foldIo(totals(2000, 10_000), io(100 * MiB), noIoProfile())
+    check light.learnedIoClass(Rate) == ioNormal
+    # The threshold is the host's: a slower disk's 8 MiB/s makes it heavy.
+    check light.learnedIoClass(8'u64 * MiB) == ioHeavy
+
+  test "the rate is a conservative quantile, not a mean":
+    var e: CpuShapeEstimate
+    # Eight light runs (1 MiB/s) and two heavy ones (~205 MiB/s): the mean,
+    # ~42 MiB/s, is under the threshold; the nearest-rank 90th percentile
+    # (the 9th of 10) is a heavy run.
+    for i in 0 ..< 8:
+      e.foldIo(totals(1000, 10_000), io(10 * MiB), noIoProfile())
+    for i in 0 ..< 2:
+      e.foldIo(totals(1000, 10_000), io(2048 * MiB), noIoProfile())
+    check e.learnedIoClass(Rate) == ioHeavy
+
+  test "a wait share above one half of the active time is io-heavy":
+    var waiting, wide: CpuShapeEstimate
+    # 1 s of CPU, 3 s waiting on the disk, little data: io-heavy by wait.
+    waiting.foldIo(totals(1000, 5000), io(1 * MiB),
+      IoProfile(waitKnown: true, waitMicros: 3_000_000))
+    check waiting.conservativeIoWaitPermille() == 750'u32
+    check waiting.learnedIoClass(Rate) == ioHeavy
+    # A wide CPU-bound tree: 40 s of CPU in 5 s, 2 s of wait in total.
+    wide.foldIo(totals(40_000, 5000), io(1 * MiB),
+      IoProfile(waitKnown: true, waitMicros: 2_000_000))
+    check wide.learnedIoClass(Rate) == ioNormal
+
+  test "the series folds into an I/O shape over the run":
+    var e: CpuShapeEstimate
+    # 4 s at 1 MiB per second, then nothing for 4 s.
+    let series = IoProfile(intervalMillis: 1000,
+      samplesKiB: @[1024'u32, 1024, 1024, 1024, 0, 0, 0, 0])
+    e.foldIo(totals(1000, 8000), io(4 * MiB), series)
+    check e.hasIoShape
+    let shape = e.ioShape()
+    check shape[0] == 1024'u32     # KiB/s in the first twentieth
+    check shape[ShapePoints - 1] == 0'u32

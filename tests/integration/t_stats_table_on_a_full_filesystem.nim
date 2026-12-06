@@ -3,9 +3,7 @@
 ## line.
 ##
 ## THE PROPERTY. The published table is a cache: the socket answers everything
-## it can, so a daemon that cannot publish serves exactly as before
-## (reprobuild-pm `spec/RunQuota-Shared-Memory-Structures.md`, "The published
-## aggregate table"). A file system that is full, or on which the daemon's
+## it can, so a daemon that cannot publish serves exactly as before. A file system that is full, or on which the daemon's
 ## user is over quota, is one way of not being able to publish, and it must
 ## end the same way as any other: the daemon listens, answers a client, and
 ## its listening line names the file and the errno.
@@ -14,8 +12,7 @@
 ## only moves the end of file, mapped it, and stored the header through the
 ## mapping. On a full file system that first store is a page fault nothing
 ## can back, and the kernel delivers SIGBUS: the daemon died after binding
-## its socket and before its listening line, with an empty log (reprobuild-pm
-## `issues/2026-11-19-per-user-runquotad-dies-with-sigbus-and-an-empty-log-when-its-endpoint-filesystem-is-over-quota.md`).
+## its socket and before its listening line, with an empty log.
 ## The blocks are now allocated before the file is mapped, where a refusal is
 ## an errno.
 ##
@@ -57,6 +54,7 @@ else:
 
   import daemon_binary
   import private_daemon_fixture
+  import user_namespaces
 
   const Harness = """
 set -u
@@ -146,16 +144,9 @@ exit 0
   suite "stats_table_on_a_full_filesystem":
     prerequisite unshareExe.len > 0, "no unshare on PATH"
     block probe:
-      let p = startProcess(unshareExe,
-        args = ["--user", "--map-root-user", "--mount", "--pid", "--fork",
-          "--kill-child", "--mount-proc", "true"],
-        options = {poStdErrToStdOut})
-      let output = p.outputStream.readAll()
-      let code = p.waitForExit()
-      p.close()
-      prerequisite code == 0,
-        "unprivileged user, mount and pid namespaces are not available: " &
-          output
+      let refused = userNamespaceUnavailable(["--mount", "--pid", "--fork",
+        "--kill-child", "--mount-proc"])
+      prerequisite refused.len == 0, refused
 
     # The control runs first: what an orderly stop of a healthy daemon looks
     # like here is what the full case is compared against.

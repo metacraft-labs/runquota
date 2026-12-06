@@ -1,7 +1,5 @@
 ## The memory-heavy grant rule's parts, each against the real code it is
-## made of (reprobuild-pm `spec/Build-Engine-And-Scheduler.md` § "Memory
-## pressure feedback" and `spec/RunQuota-Host-Configuration.md` § Shape, the
-## 2026-11-28 RQE-M25 amendments):
+## made of:
 ##
 ## * the `[memory]` table of the host file: read by the daemon's reader,
 ##   refused where the spec refuses it, written by `runquota config set`'s

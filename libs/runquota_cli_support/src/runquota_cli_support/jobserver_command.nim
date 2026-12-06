@@ -165,6 +165,13 @@ const
     ## Test-only: "1" makes the bridge skip its guard process, the state a
     ## failed fork of it leaves (no test can fail that one fork alone). Said
     ## on stderr when applied.
+  NoMemoryPerSlotTestVar = "RUNQUOTA_TEST_NO_MEMORY_PER_SLOT"
+    ## Test-only: "1" makes the bridge treat the daemon as one between
+    ## `NegotiatedWidthsMinor` and `MemoryPerSlotMinor`: the range goes out
+    ## with the preferred width's total, as such a daemon is sent it, so the
+    ## ladder that follows its refusal can be tested against the current
+    ## daemon (no test can start a daemon of an older minor). Said on stderr
+    ## when applied.
   MarkRunningDelayTestVar = "RUNQUOTA_TEST_MARK_RUNNING_DELAY_MS"
     ## Test-only: milliseconds the bridge waits, once the command runs and
     ## holds the terminal, before telling the daemon it runs -- the window in
@@ -176,6 +183,8 @@ const
     ## given. A nominal figure: the bridge cannot know the tool's footprint,
     ## and the daemon's learned estimate under the stats key raises it once
     ## the key has history.
+    ## Sent per slot (`withMemoryPerSlot`) to a daemon that reads it so, which
+    ## then fits the range against memory as it does against CPU.
   TokenByte = '+'
     ## GNU make writes `+`; clients hand back whatever byte they read, so
     ## the value only matters for being one byte.
@@ -1305,13 +1314,13 @@ proc acquireBridgeLease(session: var RunQuotaSession;
         # Inside the parent's reservation unless the caller says otherwise.
         bytes(if options.memoryGiven: options.memoryBytes else: 0'u64),
         whileQueued = notice.hookFor("a sub-lease of lease " &
-          $parent.get().value & " (width " & widthText(options.minWidth,
+          $parent.get() & " (width " & widthText(options.minWidth,
           preferred) & ", memory " &
           (if options.memoryGiven: formatBinaryBytes(options.memoryBytes)
            else: "within the parent's") & ")"))
       if options.verbose:
         say("runquota jobserver: sub-lease " & $lease.id.value &
-          " of parent lease " & $parent.get().value)
+          " of parent lease " & $parent.get())
       return true
     except RunQuotaClientError as refusal:
       if client.lastDiagnostic.code != diagInvalidArgument:
@@ -1321,7 +1330,7 @@ proc acquireBridgeLease(session: var RunQuotaSession;
       # nothing to wait behind, so the host is the right place to ask; a
       # leftover variable must not make the command unrunnable.
       say("runquota jobserver: " & ParentLeaseEnvVar & "=" &
-        $parent.get().value & " cannot be used (" & refusal.msg &
+        $parent.get() & " cannot be used (" & refusal.msg &
         "); taking a host lease")
   elif parent.isSome:
     say("runquota jobserver: the daemon predates sub-leases; " &
@@ -1331,24 +1340,53 @@ proc acquireBridgeLease(session: var RunQuotaSession;
     # ONE REQUEST FOR THE RANGE, RESIZABLE: the daemon grants the widest
     # width that is free and moves it while the command runs; the ladder
     # below is for a daemon that can only grant one value whole.
+    #
+    # THE DEFAULT MEMORY IS PER SLOT. Sent as one total for the preferred
+    # width, a range is judged against that total, so a budget that holds
+    # the minimum's memory but not the preferred width's refuses the whole
+    # range. A daemon at `MemoryPerSlotMinor` reads it per slot and fits the
+    # range against memory as it does against CPU. An older one gets the
+    # preferred width's total, and the ladder after a refusal.
+    let olderTest = getEnv(NoMemoryPerSlotTestVar) == "1"
+    if olderTest:
+      say("runquota jobserver: " & NoMemoryPerSlotTestVar &
+        "=1 applied: the range is sent as one total")
+    let perSlot = not options.memoryGiven and not olderTest and
+      client.supportsMemoryPerSlot()
     var request = resourceRequest(label,
       milliCpu(uint32(preferred) * 1000'u32),
       bytes(options.hostMemoryFor(preferred))).withWidthRange(
         milliCpu(uint32(options.minWidth) * 1000'u32),
         milliCpu(uint32(preferred) * 1000'u32), resizable = true)
+    if perSlot:
+      request = request.withMemoryPerSlot(bytes(DefaultMemoryPerSlot))
     request.commandStatsId = statsKey
+    let memoryText =
+      if perSlot: formatBinaryBytes(DefaultMemoryPerSlot) & " per slot"
+      else: formatBinaryBytes(options.hostMemoryFor(preferred))
     try:
       lease = session.requestLeaseWaiting(request,
         whileQueued = notice.hookFor("a lease (width " &
           widthText(options.minWidth, preferred) & ", memory " &
-          formatBinaryBytes(options.hostMemoryFor(preferred)) & ")"))
+          memoryText & ")"))
       resizable = true
       return true
     except RunQuotaClientError as refusal:
-      error = "no lease at width " & $options.minWidth & " or above: " &
-        describeFailure(refusal.msg, client.lastDiagnostic)
-      return false
+      lastError = describeFailure(refusal.msg, client.lastDiagnostic)
+      if perSlot or options.memoryGiven or preferred == options.minWidth:
+        # Nothing narrower would be judged differently.
+        error = "no lease at width " & $options.minWidth & " or above: " &
+          lastError
+        return false
+      # An older daemon judged the whole range at the preferred width's
+      # memory: each narrower width, with its own memory, may still fit.
+      if options.verbose:
+        say("runquota jobserver: the range was refused (" & lastError &
+          "); trying each width down to " & $options.minWidth)
   for width in widthLadder(preferred, options.minWidth):
+    if lastError.len > 0 and width == preferred:
+      # The preferred width, with its memory, is what was just refused.
+      continue
     var request = resourceRequest(label,
       milliCpu(uint32(width) * 1000'u32),
       bytes(options.hostMemoryFor(width)))
@@ -1560,7 +1598,7 @@ proc runJobserverVerb(args: seq[string];
       # The bridge's own lease, for a nested `runquota run` or `acquire`
       # that joins it to report under; never `RUNQUOTA_PARENT_LEASE`
       # (removed below), since the bridge's width is out as tokens.
-      BridgeLeaseEnvVar & "=" & $lease.id.value]
+      BridgeLeaseEnvVar & "=" & lease.parentLeaseValue()]
     if options.verbose:
       say("runquota jobserver: lease " & $lease.id.value &
         " width " & $slots & ", " & $fifo.served & " tokens at " & fifo.path &
@@ -1841,7 +1879,7 @@ proc runJobserverVerb(args: seq[string];
       # The bridge's own lease, for a nested `runquota run` or `acquire`
       # that joins it to report under; never `RUNQUOTA_PARENT_LEASE`
       # (removed below), since the bridge's width is out as tokens.
-      BridgeLeaseEnvVar & "=" & $lease.id.value]
+      BridgeLeaseEnvVar & "=" & lease.parentLeaseValue()]
     if options.verbose:
       say("runquota jobserver: lease " & $lease.id.value &
         " width " & $slots & ", " & $sem.served & " tokens via semaphore " &
@@ -1884,8 +1922,18 @@ proc runJobserverVerb(args: seq[string];
       let capNote = memoryCap.memoryCapNotEnforced(child.info)
       if capNote.len > 0:
         say("runquota jobserver: " & capNote)
-      lease.markRunning(childProcessId = child.info.processId,
-        processGroupId = child.info.processGroupId)
+      try:
+        lease.markRunning(childProcessId = child.info.processId,
+          processGroupId = child.info.processGroupId)
+      except CatchableError:
+        # Lost before the command was reported running: nothing would hold
+        # its lease or end it, so it is ended here, as on POSIX (the whole
+        # Job Object), and the semaphore goes with it.
+        child.endChildOfUnansweredLease()
+        discard endJobLeftovers(child)
+        child.close()
+        sem.closeJobserverSemaphore()
+        raise
       if resizable:
         followLeaseWidth(child, lease, sem, slots, options.verbose)
       let completion = child.waitForCompletion()

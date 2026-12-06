@@ -5,11 +5,11 @@
 ## ``task_info(mach_task_self(), TASK_EVENTS_INFO)`` call, same
 ## ``0xFFFFFFFFFFFFFFFF``-means-unavailable convention, same reasoning. It is
 ## copied rather than imported because ``nim-shm-lease`` is not a dependency
-## of this repository and M1 must be runnable from a ``runquota`` checkout
-## alone. The M8 preemption study's calibration numbers therefore apply to it
-## unchanged, and ``runquota_m1_bench`` re-establishes them in-run anyway.
+## of this repository and the socket baseline must be runnable from a
+## ``runquota`` checkout alone. The preemption study's calibration numbers therefore apply to it
+## unchanged, and ``runquota_socket_baseline_bench`` re-establishes them in-run anyway.
 ##
-## WHAT IS NEW HERE IS THE CROSS-PROCESS HALF, and M1 needs it for a reason
+## WHAT IS NEW HERE IS THE CROSS-PROCESS HALF, and the socket baseline needs it for a reason
 ## the shm study did not have: the subject under measurement is a DIFFERENT
 ## PROCESS -- ``repro`` -- which this repository does not compile and cannot
 ## instrument. ``proc_pidinfo(pid, PROC_PIDTASKINFO, ...)`` exposes the same

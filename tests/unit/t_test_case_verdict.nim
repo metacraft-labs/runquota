@@ -7,9 +7,8 @@
 ## nothing and exits 0, so the runner counted it as passed: four macOS legs
 ## were "green" that way. And a case that called `skip()` inside a binary that
 ## exited 0 never reached the summary, which said `skipped: 0` beside 54
-## skipped cases on Windows (reprobuild-pm `issues/2026-11-17-runquota-test-
-## files-guarded-whole-by-a-platform-condition-pass-with-zero-cases.md`; the
-## rules are `spec/RunQuota-Repository-Layout.md` § "Test Outcomes").
+## skipped cases on Windows. The rules are stated in
+## `tests/support/reasoned_skip.nim`.
 ##
 ## WHAT THIS CHECKS, against binaries compiled here from real sources:
 ##

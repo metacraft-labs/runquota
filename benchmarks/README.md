@@ -1,7 +1,7 @@
 # RunQuota Benchmarks
 
-Run `just bench-quick` for the abbreviated M0 benchmark suite or `just bench`
-for the full M0 suite. The M0 suite measures real repository operations:
+Run `just bench-quick` for the abbreviated repository benchmark suite or
+`just bench` for the full suite. The repository suite measures real repository operations:
 source enumeration, focused Nim checks, and static helper compiles.
 
 Outputs:
@@ -56,6 +56,15 @@ removes at the end). Only `run-64` can judge it: Reprobuild's actions are not
 placed, so `reprobuild-64` refuses the switch. Before the rounds the gate
 also times the migration alone (300 children each writing themselves into a
 leaf's `cgroup.procs`) and reports it as `case_details.migration_probe`.
+
+**Stopping a run.** The gate may be stopped at any point: `systemctl --user
+stop` on its unit (SIGTERM), `kill`, or Ctrl-C (SIGINT). It ends the run in
+flight (SIGTERM to its process group, SIGKILL to what is left five seconds
+later), stops its daemons, removes its cgroup roots (`runquota-gate-<pid>*`
+below your delegated subtree, ending anything still running in them) and its
+scratch directory, prints `STOPPED: ...`, and ends by that signal. A gate killed
+outright (SIGKILL) cannot clean up; the next gate run on the host removes the
+empty roots of gates that no longer run, and says so on stderr.
 
 `reprobuild-64` takes plain `--switch=memory-cap` on macOS and Linux, where
 Reprobuild applies the cap to its own actions: the OFF arm's engine runs with

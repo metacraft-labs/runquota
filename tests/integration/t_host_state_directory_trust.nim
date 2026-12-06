@@ -1,7 +1,7 @@
-## M13d: the host-wide state directory's OWNERSHIP AND MODE are verified on
+## The host-wide state directory's OWNERSHIP AND MODE are verified on
 ## every daemon start, not merely its existence.
 ##
-## WHAT WAS LEFT OPEN. M13c closed "existence is not trust" for the
+## WHAT WAS LEFT OPEN. Scope enforcement closed "existence is not trust" for the
 ## rendezvous directory and left the same half-check standing for the state
 ## directory: `resolveHostIdentity` asked `dirExists` and nothing else, so a
 ## `/var/db/runquota` owned by the wrong uid was accepted for as long as the
@@ -20,12 +20,17 @@
 ##
 ## THE DAEMON STILL SERVES. Admission is the mission: a machine's build
 ## capacity must not be taken out because a statistics directory has the
-## wrong mode. That is the same answer OS-4 already gives to the
+## wrong mode. That is the same answer degrade-never-fail already gives to the
 ## neighbouring failure, and two different answers to two indistinguishable
 ## operator-visible failures would be the surprising design.
 ##
 ## No mocks: the real `runquotad` binary, real directories, real modes, and
-## a really foreign-owned directory this host already has.
+## a really foreign-owned directory this host already has. The one stand-in:
+## the daemon's CPU pressure input is pinned to a zero-pressure file through
+## its supported `--cpu-pressure-file` override, so the result does not depend
+## on the shared host's load. That file lives under the system temp directory
+## (`pinnedCpuPressureArgs()`), outside every directory whose trust is under
+## test.
 
 ## ON WINDOWS THE SAME CLAUSES RUN AGAINST A DACL. Windows has no mode to
 ## read: what the kernel checks is the directory's owner and its ACL, so the
@@ -46,6 +51,7 @@ when defined(windows):
   import runquota_observation_store
   import daemon_binary
   import daemon_endpoint
+  import pinned_cpu_pressure
   import windows_acl_fixture
 
   proc scratchDir(name: string): string =
@@ -117,11 +123,12 @@ when defined(windows):
   proc startDaemon(socketPath, observationDb, identityFile: string):
       DaemonHandle =
     let process = startProcess(daemonPath(),
-      args = ["--socket", socketPath, "--observation-db", observationDb,
-              # Capture is off by default (it costs more than the measurement
-              # budget allows); the identity is resolved only where it is on.
-              "--measurement", "capture=on",
-              "--host-identity-file", identityFile],
+      args = @["--socket", socketPath, "--observation-db", observationDb,
+               # Capture is off by default (it costs more than the measurement
+               # budget allows); the identity is resolved only where it is on.
+               "--measurement", "capture=on",
+               "--host-identity-file", identityFile] &
+             pinnedCpuPressureArgs(),
       options = {poStdErrToStdOut})
     for _ in 0 ..< 400:
       if endpointIsBound(socketPath): break
@@ -333,6 +340,7 @@ else:
   import runquota_observation_store
   import daemon_binary
   import daemon_endpoint
+  import pinned_cpu_pressure
 
   proc scratchDir(name: string): string =
     # Short on purpose: Nim's `Sockaddr_un_path_length` is 92 on macOS and
@@ -398,11 +406,12 @@ else:
     fixturePolicy = bindPrivateBrokerPolicyToCaller(privateEndpointGroup(endpointDir))
     setFilePermissions(endpointDir, endpointDirectoryPermissions())
     let process = startProcess(daemonPath(),
-      args = ["--socket", socketPath, "--observation-db", observationDb,
-              # Capture is off by default (it costs more than the measurement
-              # budget allows); the identity is resolved only where it is on.
-              "--measurement", "capture=on",
-              "--host-identity-file", identityFile],
+      args = @["--socket", socketPath, "--observation-db", observationDb,
+               # Capture is off by default (it costs more than the measurement
+               # budget allows); the identity is resolved only where it is on.
+               "--measurement", "capture=on",
+               "--host-identity-file", identityFile] &
+             pinnedCpuPressureArgs(),
       options = {poStdErrToStdOut})
     for _ in 0 ..< 400:
       if socketExists(socketPath): break
@@ -490,7 +499,7 @@ else:
       defer: restorePrivateBrokerOwner(privateOwner)
       ## REPETITION, against a real process. The defect class this whole
       ## check belongs to is invisible within one invocation and only shows
-      ## up across two: the pre-M13c code answered an unusable directory by
+      ## up across two: the code before scope enforcement answered an unusable directory by
       ## minting a fresh id every start, and every line read as healthy.
       let root = scratchDir("hstwice")
       defer: removeDir(root)

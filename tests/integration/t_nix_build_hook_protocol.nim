@@ -339,11 +339,48 @@ when defined(linux) or defined(macosx):
   #   (socket pairs instead of pipes), `sixfds` (six descriptors in one
   #   record) or `many` (more records than `HandoffHolderLimit`); it writes
   #   the inodes of the pipes it sent to `<path>.sent`.
-  proc impostorAddress(path: string; address: var Sockaddr_un): SockLen =
-    zeroMem(addr address, sizeof(address))
-    address.sun_family = TSa_Family(AF_UNIX)
-    for i, c in path: address.sun_path[i] = c
-    SockLen(sizeof(address))
+  # THE IMPOSTORS ADDRESS THE HANDOFF SOCKET AS THE HOOK DOES: with the
+  # platform's own `struct sockaddr_un`, refusing a path that does not fit
+  # it -- the same check as the hook's `rq_ho_addr`
+  # (`runquota_cli_support/nix_hook`). Nim's `posix.Sockaddr_un` is not that
+  # struct everywhere: on macOS its `sun_path` holds 92 bytes where the
+  # system's holds 104, so a handoff name the hook bound without trouble
+  # (on GitHub's macOS runner, 93 bytes or more under the scratch root)
+  # overflowed it with an IndexDefect in every impostor, and nine handoff
+  # cases failed for a reason that was the test's own.
+  {.emit: """
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <stddef.h>
+#include <string.h>
+
+static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
+                                   const char *path, int len) {
+  struct sockaddr_un *a = (struct sockaddr_un *)out;
+  memset(out, 0, sizeof *out);
+  a->sun_family = AF_UNIX;
+  if (len + 1 > (int)sizeof(a->sun_path)) return 0;
+  memcpy(a->sun_path, path, (size_t)len);
+  return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len + 1);
+}
+""".}
+  proc rqTestUnixAddr(output: var Sockaddr_storage; path: cstring;
+                      len: cint): SockLen {.
+    importc: "rq_test_unix_addr", nodecl.}
+
+  proc fitsUnixAddress(path: string): bool =
+    ## Whether `path` fits this platform's `sockaddr_un`.
+    var address: Sockaddr_storage
+    rqTestUnixAddr(address, path.cstring, cint(path.len)) != 0
+
+  proc impostorAddress(path: string; address: var Sockaddr_storage): SockLen =
+    ## `path` as a Unix socket address. A path that does not fit is refused,
+    ## by name, as the hook refuses it (it would not be the hook's socket).
+    result = rqTestUnixAddr(address, path.cstring, cint(path.len))
+    if result == 0:
+      echo "impostor: the socket path does not fit sockaddr_un (" & $path.len &
+        " bytes): " & path
+      quit(2)
 
   proc sendRecord(fd: cint; payload: string; fds: openArray[cint]) =
     ## A handoff record as the hook sends one, with `fds` attached.
@@ -392,7 +429,7 @@ when defined(linux) or defined(macosx):
     # Nothing of the test's: its pipes (the shell's output, a hook's
     # input) must not stay open in a process the test does not wait for.
     closeInheritedFds()
-    var address: Sockaddr_un
+    var address: Sockaddr_storage
     let length = impostorAddress(paramStr(2), address)
     case paramStr(1)
     of "handoff-connect":
@@ -493,7 +530,7 @@ when defined(linux) or defined(macosx):
       let fd = socket(AF_UNIX, SOCK_STREAM, 0)
       let connected = connect(fd, cast[ptr SockAddr](addr address), length)
       let connectErr = if connected == 0: 0 else: int(errno)
-      var other: Sockaddr_un
+      var other: Sockaddr_storage
       let otherLength = impostorAddress(paramStr(3) / "squat.sock", other)
       let fd2 = socket(AF_UNIX, SOCK_STREAM, 0)
       let bound = bindSocket(fd2, cast[ptr SockAddr](addr other), otherLength)
@@ -1342,6 +1379,116 @@ when defined(linux) or defined(macosx):
         check marked.len == 1 and marked[0].endsWith(" running")
         fixture.dropLock(fd)
         check fixture.grantedBecomes(0)
+
+    when defined(linux):
+      proc crashAndRestartDaemon(fixture: var Fixture) =
+        ## SIGKILL the private daemon -- a crash, no orderly shutdown -- and
+        ## start another on the same endpoint. The dead daemon's socket file
+        ## is moved aside (a new daemon refuses a name that is taken); its
+        ## lease file is left exactly as the dead one left it.
+        discard kill(Pid(fixture.rqDaemon.processID), SIGKILL)
+        discard fixture.rqDaemon.waitForExit(10_000)
+        fixture.rqDaemon.close()
+        fixture.rqStarted = false
+        if fileExists(fixture.rqSocket) or symlinkExists(fixture.rqSocket) or
+            isSocket(fixture.rqSocket):
+          moveFile(fixture.rqSocket, fixture.root / "stale.sock")
+        fixture.rqDaemon = startProcess(daemonPath(),
+          env = privateEnv(fixture.rqSocket),
+          args = daemonArgs(fixture.root, fixture.rqSocket,
+            ["--cpu-milli", "2000",
+             "--memory-bytes", $(64'u64 * 1024 * 1024 * 1024)]),
+          options = {poStdErrToStdOut})
+        fixture.rqStarted = true
+        prerequisite awaitSocket(fixture.rqDaemon, fixture.rqSocket),
+          startupContext(fixture.rqDaemon, "the restarted runquotad did not bind")
+
+      proc rechargedHolder(fixture: Fixture): int =
+        ## The pid the restarted daemon charges a recharged lease for, or 0.
+        let (code, text) = cli(privateEnv(fixture.rqSocket),
+          ["leases", "--json"])
+        prerequisite code == 0, "runquota leases failed: " & text
+        for lease in parseJson(text)["leases"]:
+          if lease["recharged"].getBool():
+            return lease["child_process_id"].getInt()
+
+      proc wholeBudgetRequest(fixture: Fixture): Process =
+        var env = privateEnv(fixture.rqSocket)
+        env.del("RUNQUOTA_PARENT_LEASE")
+        startProcess(cliPath(), env = env, args = ["acquire", "--cpu",
+          "2000", "--mem", "1GiB", "--label", "after-restart", "--", "true"],
+          options = {poStdErrToStdOut})
+
+      proc claimedButNotMarked(fixture: var Fixture) =
+        ## A build claimed and confirmed whose lease is not yet the build's:
+        ## the worker (this test) cannot be looked at, so no probe sees it
+        ## hold the lock (as in the case above).
+        fixture.startDaemon(cpus = 2)
+        fixture.startHook()
+        fixture.send(preamble("local?real=" & fixture.root / "store",
+          cores = 2, maxJobs = 4))
+        let (drv, _) = fixture.writeDrv("r")
+        setDumpable(false)
+        var answer = ""
+        for _ in 0 ..< 10:
+          answer = fixture.ask(drv, willing = true)
+          if answer != "postpone": break
+          sleep(200)
+        prerequisite answer == "decline", "the build was not claimed: " &
+          answer
+        sleep(500)
+        prerequisite fixture.granted() == 2000 and
+          fixture.claimedLeases().len == 0,
+          "the lease was not granted-and-unmarked"
+
+      test "a_daemon_lost_between_the_claim_and_the_mark_leaves_the_holder_charged":
+        # The holder asked for its own identity to be recorded from the grant
+        # on (`withRequesterRecord`). The daemon is killed after the claim
+        # and before the lease is marked as the build's; the next daemon on
+        # the endpoint charges the lease for as long as the holder lives,
+        # and grants once it is gone.
+        var fixture: Fixture
+        var holder = 0
+        defer:
+          setDumpable(true)
+          if holder > 0: discard kill(Pid(holder), SIGKILL)
+          fixture.stop()
+        fixture.claimedButNotMarked()
+        fixture.crashAndRestartDaemon()
+        holder = fixture.rechargedHolder()
+        check holder > 0 and kill(Pid(holder), 0) == 0
+        let request = fixture.wholeBudgetRequest()
+        defer:
+          if request.running: request.kill()
+          request.close()
+        sleep(3000)
+        check request.running
+        discard kill(Pid(holder), SIGKILL)
+        discard request.waitForExit(30_000)
+        check not request.running
+        check request.peekExitCode() == 0
+
+      test "control: a holder gone before the restart leaves nothing charged":
+        var fixture: Fixture
+        defer:
+          setDumpable(true)
+          fixture.stop()
+        fixture.claimedButNotMarked()
+        # The hook (and with it its watcher and holder) goes first.
+        if fixture.hook.process.running:
+          fixture.hook.process.kill()
+          discard fixture.hook.process.waitForExit(10_000)
+        for _ in 0 ..< 100:
+          if fixture.granted() == 0 or fixture.claimedLeases().len > 0: break
+          sleep(100)
+        fixture.crashAndRestartDaemon()
+        let request = fixture.wholeBudgetRequest()
+        defer:
+          if request.running: request.kill()
+          request.close()
+        discard request.waitForExit(30_000)
+        check not request.running
+        check request.peekExitCode() == 0
 
     test "a_stopped_runquotad_does_not_hold_up_a_claim":
       # A holder confirms its claim before it says anything to runquotad, so
@@ -2345,9 +2492,17 @@ int main(int argc, char **argv) {
     fixture.fakeEnv(actions) & @[("RQTEST_FAKE_HOLD_MILLIS", $holdMillis)]
 
   proc testHandoffName(fixture: Fixture): string =
-    ## The name both hooks use: this test is their worker.
-    handoffName(getCurrentProcessId(), workerStartOf(getCurrentProcessId()),
+    ## The name both hooks use: this test is their worker. It must fit this
+    ## platform's `sockaddr_un`, or the hooks cannot listen on it and the
+    ## handoff cases would test nothing: a scratch root too long for it is
+    ## a prerequisite failure, named, not a handoff that silently did not
+    ## happen.
+    result = handoffName(getCurrentProcessId(),
+      workerStartOf(getCurrentProcessId()),
       fixture.root / ("runquota-nix-hook-" & $geteuid()))
+    prerequisite fitsUnixAddress(result),
+      "the handoff socket path does not fit sockaddr_un (" & $result.len &
+        " bytes; the scratch root is too long): " & result
 
   proc kernelHasPeerPidfd(): bool =
     ## Whether this kernel offers SO_PEERPIDFD (Linux 6.5+).
@@ -3335,7 +3490,7 @@ int main(int argc, char **argv) {
       let name = fixture.testHandoffName()
       createDir(parentDir(name))
       setFilePermissions(parentDir(name), {fpUserRead, fpUserWrite, fpUserExec})
-      var address: Sockaddr_un
+      var address: Sockaddr_storage
       let length = impostorAddress(name, address)
       let fd = socket(AF_UNIX, SOCK_STREAM, 0)
       check bindSocket(fd, cast[ptr SockAddr](addr address), length) == 0

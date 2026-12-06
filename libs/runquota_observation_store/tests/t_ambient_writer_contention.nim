@@ -10,6 +10,7 @@
 
 import std/[monotimes, os, osproc, streams, strtabs, strutils, tempfiles, times, unittest]
 import runquota_observation_store
+import ../../../tests/support/sqlite_lock_holder
 
 when defined(macosx):
   import std/posix
@@ -32,22 +33,6 @@ proc waitFor(predicate: proc(): bool {.closure.}; millis = 3500): bool =
     sleep(10)
   predicate()
 
-proc startLocker(path, ready: string): Process =
-  result = startProcess(findExe("sqlite3"),
-    args = ["-batch", "-bail", path], options = {poStdErrToStdOut})
-  result.inputStream.write(".timeout 5000\nbegin immediate;\n.once '" &
-    ready.replace('\\', '/') & "'\nselect 'locked';\n")
-  result.inputStream.flush()
-
-proc unlock(locker: Process) =
-  locker.inputStream.write("rollback;\n.quit\n")
-  locker.inputStream.flush()
-  let code = locker.waitForExit(5000)
-  if code == -1:
-    locker.kill()
-    discard locker.waitForExit()
-  doAssert code == 0, "SQLite lock holder did not exit cleanly"
-
 suite "ambient writer contention":
   for capacity in [128, 1]:
     test "sampling continues during SQLite contention, capacity " & $capacity:
@@ -61,19 +46,16 @@ suite "ambient writer contention":
       let hostId = resolveHostIdentity(dir / "host-id").hostId
       require store.ensureHostRow(hostId, "boot-contention")
       let ready = dir / "locked"
-      let locker = startLocker(path, ready)
+      let locker = startSqliteLockHolder(path, ready)
       var released = false
       defer:
         if not released:
-          locker.kill()
-          discard locker.waitForExit()
+          locker.abandonSqliteLock()
         locker.close()
         stopAmbientSampler()
       # .once opens the file before SQLite writes the following SELECT result.
       # Readiness is the complete acknowledgment, within the same setup bound.
-      require waitFor(proc(): bool =
-        fileExists(ready) and readFile(ready).strip() == "locked")
-      require readFile(ready).strip() == "locked"
+      require awaitSqliteLock(ready, millis = 3500)
       startAmbientSampler(path, hostId, cadenceMillis = 50,
         flushSamples = 1, capacity = capacity)
       setAmbientLiveLeaseCount(1)
@@ -101,7 +83,7 @@ suite "ambient writer contention":
         require waitFor(proc(): bool = ambientSamplesDropped() > 0, 2300)
       else:
         check ambientSamplesDropped() == 0
-      unlock(locker)
+      releaseSqliteLock(locker)
       released = true
       stopAmbientSampler()
       let rows = store.readAmbientSamples()

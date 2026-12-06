@@ -1,4 +1,4 @@
-## M14 gate: standalone / daemonless degradation.
+## Gate: standalone / daemonless degradation.
 ##
 ## With no daemon running, a build and a test run both SUCCEED and report
 ## no error. Observations are BUFFERED and then either flushed once at exit
@@ -9,12 +9,16 @@
 ## per-execution database write occurs anywhere on the hot path in this
 ## mode.
 ##
+## The one stand-in: the daemon's CPU pressure input is pinned to a
+## zero-pressure file through its supported `--cpu-pressure-file` override,
+## so the result does not depend on the shared host's load.
+##
 ## NO MOCKS. The build is a real `nim c` producing a real binary that is
 ## then executed and its output checked. The test run is a real compiled
 ## test binary, executed repeatedly by a real long-lived client process
 ## built from the shipped library. The daemon, where one appears, is the
-## real `runquotad` binary from `build/bin` -- M10's record and M11's
-## mutation both say the same thing, that daemon-side behaviour has to be
+## real `runquotad` binary from `build/bin` -- the host-identity record and
+## the attribution mutation both say the same thing, that daemon-side behaviour has to be
 ## exercised through the binary on disk, because a mutation that only
 ## recompiles the test reports green while the code under test never runs.
 ##
@@ -46,7 +50,7 @@
 ##    write the row yourself, per execution. It is driven through the
 ##    identical harness, and the first test in the suite requires the
 ##    detector to CATCH it. Without that arm, "the counter was zero" would
-##    be a statement about the counter. This is M12's repair applied
+##    be a statement about the counter. This is the extension mechanism's repair applied
 ##    again: prove the forbidden statement actually executed, rather than
 ##    that a guard exists.
 ##
@@ -71,6 +75,7 @@ import runquota_observation_store
 import runquota_process
 import runquota_protocol
 import daemon_binary
+import pinned_cpu_pressure
 import scratch_root
 
 const
@@ -146,7 +151,8 @@ proc runViolatorRole() =
   ## THE FORBIDDEN IMPLEMENTATION, and the reason the arm above can be
   ## believed.
   ##
-  ## This is what M14 says the obvious answer looks like: there is no
+  ## This is what the daemonless-degradation design says the obvious answer
+  ## looks like: there is no
   ## daemon, so the client opens the store and writes the execution row
   ## itself, once per execution. Notice how reasonable it is. The rows are
   ## correct and complete, nothing is buffered and nothing is lost, and it
@@ -349,7 +355,8 @@ proc compileFixture(root, name, source: string): string =
   writeFile(sourcePath, source)
   var args = @["c", "--hints:off", "--verbosity:0",
     "--nimcache:" & (root / ("nimcache-" & name)), "--out:" & result]
-  # THE INNER COMPILE INHERITS THIS FILE'S BUILD MODE. M13b's record: a
+  # THE INNER COMPILE INHERITS THIS FILE'S BUILD MODE. The stats table's
+  # record: a
   # test that builds something with a hardcoded argument list cannot reach
   # the configuration a mutation was reported red in, so the clause is
   # vacuous however honestly the mutation was run.
@@ -403,11 +410,12 @@ type DaemonHandle = object
 
 proc startDaemon(socketPath, dbPath, identityFile: string): DaemonHandle =
   let process = startProcess(daemonPath(),
-    args = ["--socket", socketPath, "--observation-db", dbPath,
+    args = @["--socket", socketPath, "--observation-db", dbPath,
             # Capture is off by default (it costs more than the
             # measurement budget allows); this test reads what it records.
             "--measurement", "capture=on",
-            "--host-identity-file", identityFile],
+            "--host-identity-file", identityFile] &
+      pinnedCpuPressureArgs(identityFile.parentDir),
     options = {poStdErrToStdOut})
   for _ in 0 ..< 400:
     if fileExists(socketPath): break
@@ -440,6 +448,15 @@ proc observationsJson(socketPath: string): JsonNode =
 # ---------------------------------------------------------------------------
 
 const Runs = 4
+
+# THESE CASES TEST THE DEFAULT, NON-STRICT DEGRADATION: with no daemon, a
+# client warns and runs the command unleased. Every client below inherits
+# this process's environment, and agent sessions export `RUNQUOTA_STRICT=1`
+# (the `ai` harness does), which turns that default into a refusal -- the
+# cases would then judge the caller's session, not the shipped behaviour.
+# Cleared once for the whole file, before any client starts; a case about
+# strict behaviour would set it itself.
+delEnv("RUNQUOTA_STRICT")
 
 suite "standalone_daemonless_degradation":
 
@@ -849,7 +866,7 @@ suite "standalone_daemonless_degradation":
       check found
       if found:
         # THE LOSS REACHED THE RUN'S OWN COLUMN. `runs` is immutable once
-        # written (OS-3), so the drop had to be counted before the row was
+        # written, so the drop had to be counted before the row was
         # composed: two the client declared, plus the one this pass refused.
         check mixedRun.droppedObservations == 3
 

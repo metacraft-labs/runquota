@@ -1,4 +1,4 @@
-## M13c: the scope boundaries enforced by the REAL daemon, over a real
+## The host-wide and per-user scope boundaries enforced by the REAL daemon, over a real
 ## Unix socket, against real directories on the real filesystem.
 ##
 ## `t_scope_boundary_rules` asserts the rules. This file asserts that the
@@ -16,7 +16,9 @@
 ##
 ## No mocks. The daemon is the built binary, the lease is taken by the
 ## built CLI, and `owner_uid` is read back out of the SQLite file the
-## daemon wrote.
+## daemon wrote. The daemon's CPU pressure input is pinned to a zero-pressure
+## file through its supported `--cpu-pressure-file` override, so the result
+## does not depend on the shared host's load.
 ##
 ## WHAT IS NOT COVERED HERE, stated rather than implied: the spoofed-owner
 ## refusal below is driven from THIS uid declaring a uid it does not own,
@@ -40,6 +42,7 @@ import runquota_ipc
 import runquota_observation_store
 import runquota_protocol
 import daemon_binary
+import pinned_cpu_pressure
 import scratch_root
 import daemon_endpoint
 import owner_uid
@@ -167,7 +170,9 @@ when defined(posix):
     ## refuse.
     let process = startProcess(
       daemonPath(),
-      args = ["--socket", socketPath],
+      # The pin goes to a per-process temp directory, not beside the
+      # socket: the endpoint directory is what this daemon must refuse.
+      args = @["--socket", socketPath] & pinnedCpuPressureArgs(),
       options = {poStdErrToStdOut}
     )
     var exited = false
@@ -209,11 +214,12 @@ proc startDaemon(socketPath, observationDb, identityFile: string):
     DaemonHandle =
   let process = startProcess(
     daemonPath(),
-    args = ["--socket", socketPath, "--observation-db", observationDb,
+    args = @["--socket", socketPath, "--observation-db", observationDb,
             # Capture is off by default (it costs more than the
             # measurement budget allows); this test reads what it records.
             "--measurement", "capture=on",
-            "--host-identity-file", identityFile],
+            "--host-identity-file", identityFile] &
+      pinnedCpuPressureArgs(identityFile.parentDir),
     options = {poStdErrToStdOut}
   )
   waitForSocket(socketPath)
@@ -340,7 +346,7 @@ when defined(posix):
         check (modeOf(dir) and 0o022) == 0
         check ownerOf(dir) == int64(getuid())
         check socketExists(socketPath)
-        # M13d: the socket the daemon bound is 0660, so a group member may
+        # The shared endpoint: the socket the daemon bound is 0660, so a group member may
         # connect through it and a non-member is refused by the filesystem.
         check modeOf(socketPath) == 0o660
       finally:

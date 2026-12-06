@@ -6,7 +6,7 @@
 ## file existed the budget came from `runquotad` flags, which reprobuild's
 ## auto-spawn filled from a 16 GiB constant or a per-invocation environment
 ## variable. That is a property of whichever shell spawned the daemon first, not
-## of the host. The design is `reprobuild-specs/RunQuota-Host-Configuration.md`.
+## of the host.
 ##
 ## Precedence, applied by `runquotad`: explicit flags, then this file, then
 ## `defaultDaemonConfig`. The file is read at daemon start and again whenever a
@@ -33,6 +33,7 @@ import std/[options, os, strutils, tables]
 
 import runquota_core/memory_cap
 import ./cpu_pressure
+import ./io_pressure
 
 when defined(posix):
   import std/posix
@@ -61,8 +62,7 @@ const
 
   DefaultMemoryBudgetPercent* = 75'u64
     ## The memory budget of a host whose file sets no `memory_bytes`: this
-    ## share of physical memory (decided 2026-09-30; see "Built-in default"
-    ## in `reprobuild-specs/RunQuota-Host-Configuration.md`).
+    ## share of physical memory.
     ##
     ## A fraction and not a constant, because a constant is wrong in both
     ## directions at once: the 16 GiB it replaced refused a provider compile
@@ -127,9 +127,7 @@ const
     ## mistake to refuse, not a setting.
   DefaultMemoryFloorBytes* = 2'u64 * 1024'u64 * 1024'u64 * 1024'u64
     ## `[memory] floor_bytes` when the file sets none: the memory that must
-    ## stay available after a memory-heavy grant (reprobuild-pm
-    ## `spec/Build-Engine-And-Scheduler.md` § "Memory pressure feedback",
-    ## the 2026-11-28 amendment).
+    ## stay available after a memory-heavy grant.
   DefaultMemoryWarningPct* = 90.0
     ## `[memory] warning`: the share of memory in use, in percent, from which
     ## the host's level is warning and memory-heavy grants stop. 90, not
@@ -155,7 +153,7 @@ const
 # Change it with `runquota config set KEY VALUE` (or `unset KEY`), which checks
 # the result with the daemon's own reader, writes it atomically and asks the
 # running daemon to reload it. After editing by hand, run `runquota config
-# reload`. See reprobuild-specs/RunQuota-Host-Configuration.md.
+# reload`.
 schema = "runquota.host-config.v1"
 
 [machine]
@@ -267,6 +265,31 @@ type
     pressureLowPct*: Option[float64]
       ## `[admission] pressure-high` / `pressure-low`, percentages 0..100,
       ## low not above high once the defaults fill an absent one.
+    pressureFloorMilli*: Option[uint32]
+      ## `[admission] pressure-floor`, milli-CPU: while the CPU pressure gate
+      ## is closed, host leases are still granted as long as what the ledger
+      ## charges running host leases is below it. Absent: a quarter of the
+      ## CPU budget, at least one slot.
+    ioPressureHighPct*: Option[float64]
+    ioPressureLowPct*: Option[float64]
+      ## `[admission] io-pressure-high` / `io-pressure-low`, percentages
+      ## 0..100 of the I/O pressure signal (`io_pressure`), low not above
+      ## high once the defaults (60, 30) fill an absent one.
+    ioHeavyRateBytes*: Option[uint64]
+      ## `[admission] io-heavy-rate`, bytes per second: a command whose
+      ## learned I/O rate is above it is learned `io-heavy`. Absent:
+      ## `DefaultIoHeavyRateBytes`. The daemon runs no disk benchmark of its
+      ## own; a host whose storage sustains much more (or less) sets it.
+    pressureMaxHoldMillis*: Option[int64]
+      ## `[admission] pressure-max-hold`, a positive duration: how long the
+      ## first request the gate holds may wait before it is granted at its
+      ## minimum width anyway. Absent: `DefaultPressureMaxHoldMillis`.
+    pressureHoldGrantsLimit*: Option[uint32]
+      ## `[admission] pressure-hold-grants`, a whole number from 1: how many
+      ## requests whose hold has run out may go past the closed gate in one
+      ## `pressure-max-hold` interval, host-wide. Absent: one per
+      ## `PressureHoldGrantsPerSlots` CPU slots of the budget, at least
+      ## `MinPressureHoldGrants`.
     memoryFloorBytes*: Option[uint64]
       ## `[memory] floor_bytes`: what must stay available after a
       ## memory-heavy grant; 0 is allowed (the request alone must fit).
@@ -302,8 +325,7 @@ type
 
 proc fail(path: string; lineNo: int; msg: string) {.noreturn.} =
   raise newException(HostConfigError,
-    path & ":" & $lineNo & ": " & msg & " (runquota host configuration; see " &
-    "reprobuild-specs/RunQuota-Host-Configuration.md)")
+    path & ":" & $lineNo & ": " & msg & " (runquota host configuration)")
 
 proc isBareKey(name: string): bool =
   ## A bare TOML key: letters, digits, `_` and `-`
@@ -311,8 +333,8 @@ proc isBareKey(name: string): bool =
   ## subset has. A pool name outside it (`a.b`, `host/linker`) would need a
   ## quoted or dotted key, which the subset does not model, so the reader and
   ## `runquota config set` both refuse it, and such a pool is sized only by a
-  ## `--pool` flag or by its declared capacity (*Limitation* under *Pools a
-  ## build declares* in RunQuota-Host-Configuration.md).
+  ## `--pool` flag or by its declared capacity (`issues/2026-10-14-host-config-
+  ## cannot-express-a-pool-name-containing-a-slash.md`).
   if name.len == 0:
     return false
   for ch in name:
@@ -387,6 +409,45 @@ proc parseQuoted(raw, path: string; lineNo: int): string =
     fail(path, lineNo, "unsupported string `" & text & "`: quotes and " &
       "escapes inside a string are outside the supported subset")
 
+const
+  DefaultIoHeavyRateBytes* = 64'u64 * 1024'u64 * 1024'u64
+    ## `admission.io-heavy-rate` when the file does not set it: 64 MiB/s.
+
+proc parseByteRate*(raw: string; bytes: var uint64): bool =
+  ## A positive byte rate: a whole number with an optional unit
+  ## (`KiB`, `MiB`, `GiB`, `KB`, `MB`, `GB`, any case) and an optional
+  ## `/s`: `67108864`, `64MiB`, `64MiB/s`, `500 MB/s`. False for zero,
+  ## anything else, or a value that overflows.
+  var text = raw.strip().replace("_", "")
+  if text.toLowerAscii().endsWith("/s"):
+    text = text[0 ..< text.len - 2].strip()
+  var multiplier = 1'u64
+  let lower = text.toLowerAscii()
+  for (suffix, factor) in [("gib", 1024'u64 * 1024'u64 * 1024'u64),
+                           ("mib", 1024'u64 * 1024'u64),
+                           ("kib", 1024'u64),
+                           ("gb", 1_000_000_000'u64),
+                           ("mb", 1_000_000'u64),
+                           ("kb", 1_000'u64)]:
+    if lower.endsWith(suffix):
+      text = text[0 ..< text.len - suffix.len].strip()
+      multiplier = factor
+      break
+  if text.len == 0:
+    return false
+  for ch in text:
+    if ch notin {'0' .. '9'}:
+      return false
+  var base = 0'u64
+  try:
+    base = uint64(parseBiggestUInt(text))
+  except ValueError:
+    return false
+  if base == 0'u64 or base > high(uint64) div multiplier:
+    return false
+  bytes = base * multiplier
+  true
+
 proc parsePercent(key, value, path: string; lineNo: int): float64 =
   ## A quoted decimal percentage from 0 to 100 (`"10"`, `"2.5"`), as the
   ## `[admission]` and `[memory]` thresholds are written.
@@ -449,8 +510,7 @@ proc parseDurationMillis*(raw: string; millis: var int64): bool =
     false
 
 proc validateAdmissionOrder(keys: seq[string]; path: string; lineNo: int) =
-  ## Refuse an empty order, an unknown key and a key listed twice (reprobuild-
-  ## specs Build-Engine-And-Scheduler.md, "Configuring the order").
+  ## Refuse an empty order, an unknown key and a key listed twice.
   if keys.len == 0:
     fail(path, lineNo, "admission order is empty; list at least one key " &
       "(arrival order alone is [\"arrival\"])")
@@ -699,6 +759,47 @@ proc parseHostConfig*(text, path: string;
         let pct = parsePercent(key, value, path, lineNo)
         if key == "pressure-high": result.pressureHighPct = some(pct)
         else: result.pressureLowPct = some(pct)
+      of "io-pressure-high", "io-pressure-low":
+        let pct = parsePercent(key, value, path, lineNo)
+        if key == "io-pressure-high": result.ioPressureHighPct = some(pct)
+        else: result.ioPressureLowPct = some(pct)
+      of "io-heavy-rate":
+        var rate = 0'u64
+        if not parseByteRate(parseQuoted(value, path, lineNo), rate):
+          fail(path, lineNo, "io-heavy-rate must be a positive byte rate " &
+            "such as \"64MiB/s\" or \"500MB/s\", got " & value)
+        result.ioHeavyRateBytes = some(rate)
+      of "pressure-floor":
+        let raw = parseQuoted(value, path, lineNo)
+        var milli = 0'u64
+        try:
+          milli = parseBiggestUInt(raw)
+        except ValueError:
+          fail(path, lineNo, "pressure-floor must be a whole number of " &
+            "milli-CPU such as \"4000\", got " & value)
+        if milli == 0'u64 or milli > uint64(high(uint32)):
+          fail(path, lineNo, "pressure-floor must be from 1 to " &
+            $high(uint32) & " milli-CPU, got " & value)
+        result.pressureFloorMilli = some(uint32(milli))
+      of "pressure-max-hold":
+        var millis = 0'i64
+        if not parseDurationMillis(parseQuoted(value, path, lineNo), millis) or
+            millis <= 0:
+          fail(path, lineNo, "pressure-max-hold must be a positive duration " &
+            "such as \"60s\" or \"1500ms\", got " & value)
+        result.pressureMaxHoldMillis = some(millis)
+      of "pressure-hold-grants":
+        let raw = parseQuoted(value, path, lineNo)
+        var grants = 0'u64
+        try:
+          grants = parseBiggestUInt(raw)
+        except ValueError:
+          fail(path, lineNo, "pressure-hold-grants must be a whole number " &
+            "of requests such as \"4\", got " & value)
+        if grants == 0'u64 or grants > uint64(MaxPressureHoldGrants):
+          fail(path, lineNo, "pressure-hold-grants must be from 1 to " &
+            $MaxPressureHoldGrants & ", got " & value)
+        result.pressureHoldGrantsLimit = some(uint32(grants))
       of "oversubscription":
         var permille = 0'u32
         if not parseOversubscriptionPermille(parseQuoted(value, path, lineNo),
@@ -710,11 +811,11 @@ proc parseHostConfig*(text, path: string;
       else:
         fail(path, lineNo, "unknown key `" & key & "` in [admission]; " &
           "expected order, max-wait, share-between-users, predictive, " &
-          "horizon, pressure-high, pressure-low or oversubscription")
+          "horizon, pressure-high, pressure-low, pressure-floor, " &
+          "pressure-max-hold, pressure-hold-grants, io-pressure-high, " &
+          "io-pressure-low, io-heavy-rate or oversubscription")
     of "memory":
-      # The memory-heavy admission rules (reprobuild-pm
-      # `spec/RunQuota-Host-Configuration.md`, the 2026-11-28 `[memory]`
-      # amendment).
+      # The memory-heavy admission rules (`memory_fit`).
       case key
       of "floor_bytes":
         # 0 is allowed: the request alone must then fit what is available.
@@ -876,6 +977,12 @@ proc parseHostConfig*(text, path: string;
     fail(path, lineNo, "admission pressure-low (" & $low &
       ") is above pressure-high (" & $high & "); the gate opens below " &
       "pressure-low and closes above pressure-high")
+  let ioHigh = result.ioPressureHighPct.get(DefaultIoPressureHighPct)
+  let ioLow = result.ioPressureLowPct.get(DefaultIoPressureLowPct)
+  if ioLow > ioHigh:
+    fail(path, lineNo, "admission io-pressure-low (" & $ioLow &
+      ") is above io-pressure-high (" & $ioHigh & "); the I/O gate opens " &
+      "below io-pressure-low and closes above io-pressure-high")
   # The same for the memory levels: a critical level below the warning one
   # would name a level the host could never be at.
   let warning = result.memoryWarningPct.get(DefaultMemoryWarningPct)
@@ -1052,7 +1159,10 @@ proc parseHostConfigKey*(key: string): HostConfigKey =
       "`; expected machine.memory_bytes, machine.cpu_milli, pools.NAME or " &
       "admission.order, admission.max-wait, admission.share-between-users, " &
       "admission.predictive, admission.horizon, admission.pressure-high, " &
-      "admission.pressure-low, admission.oversubscription, " &
+      "admission.pressure-low, admission.pressure-floor, " &
+      "admission.pressure-max-hold, admission.pressure-hold-grants, " &
+      "admission.io-pressure-high, admission.io-pressure-low, " &
+      "admission.io-heavy-rate, admission.oversubscription, " &
       "reservation.CLASS.cpu-milli, reservation.CLASS.memory-bytes, " &
       "reservation.CLASS.lend, enforcement.cgroups, enforcement.job-priority, " &
       "enforcement.qos, enforcement.memoryCap, enforcement.memoryCapFactor, " &
@@ -1071,11 +1181,14 @@ proc parseHostConfigKey*(key: string): HostConfigKey =
   of "admission":
     if result.name notin ["order", "max-wait", "share-between-users",
         "predictive", "horizon", "pressure-high", "pressure-low",
+        "pressure-floor", "pressure-max-hold", "pressure-hold-grants",
+        "io-pressure-high", "io-pressure-low", "io-heavy-rate",
         "oversubscription"]:
       raise newException(HostConfigError, "unknown key `" & key &
         "`; [admission] has order, max-wait, share-between-users, " &
-        "predictive, horizon, pressure-high, pressure-low and " &
-        "oversubscription")
+        "predictive, horizon, pressure-high, pressure-low, pressure-floor, " &
+        "pressure-max-hold, pressure-hold-grants, io-pressure-high, " &
+        "io-pressure-low, io-heavy-rate and oversubscription")
   of "enforcement":
     if result.name notin ["cgroups", "job-priority", "qos", "memoryCap",
         "memoryCapFactor"]:

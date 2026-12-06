@@ -63,7 +63,7 @@ suite "RQSP protocol and codec":
     check decoded.metadata.kind == metadataCborPlaceholder
     check decoded.payload == "payload"
     check inspectionResourceJson(resourceVector(milliCpu(1000), bytes(128))) ==
-      "{\"machine_id\":\"local\",\"cpu_milli\":1000,\"memory_bytes\":128,\"hard_memory_limit_bytes\":0,\"io_class\":\"ioNormal\",\"process_count\":1,\"named_pools\":[]}"
+      "{\"machine_id\":\"local\",\"cpu_milli\":1000,\"memory_bytes\":128,\"hard_memory_limit_bytes\":0,\"io_class\":\"normal\",\"process_count\":1,\"named_pools\":[]}"
 
   test "a supplied estimate of zero survives the wire as SUPPLIED":
     # PRESENCE IS A FIELD, NOT A SENTINEL, and this is the case that says
@@ -112,16 +112,17 @@ suite "RQSP protocol and codec":
     check offer.candidates[0].estimate.supplied
     check offer.candidates[0].estimate.memoryBytes == 0'u64
 
-  test "a PRE-M13a lease request still decodes, which is what MINOR 4 promised":
-    # M13a added `ClientEstimate` to `LeaseRequestMessage` and shipped it as
-    # protocol MINOR 4, with a comment calling the change purely additive --
-    # while the decoder read the field unconditionally and rejected a frame
-    # that ended before it. A genuinely pre-M13a client's payload therefore
-    # FAILED to decode against a version number promising it would not.
+  test "a lease request with no client estimate still decodes, as MINOR 4 promised":
+    # The query-interface work added `ClientEstimate` to `LeaseRequestMessage`
+    # and shipped it as protocol MINOR 4, with a comment calling the change
+    # purely additive -- while the decoder read the field unconditionally and
+    # rejected a frame that ended before it. A genuinely older client's
+    # payload therefore FAILED to decode against a version number promising
+    # it would not.
     #
     # THE FIXTURE IS THE OLD ENCODER, WRITTEN OUT. Re-encoding with the
     # current one and truncating would be a test of `encodeLeaseRequest`'s
-    # field order; what has to decode is the byte sequence a pre-M13a peer
+    # field order; what has to decode is the byte sequence a pre-MINOR-4 peer
     # really produces, which is every field up to and including the metadata
     # and then nothing.
     var writer = writer()
@@ -230,7 +231,7 @@ suite "RQSP protocol and codec":
     # from the two sequences it was given, so encode-then-decode can never
     # produce a mispaired row -- and a check nothing constructs the fixture
     # for is a check that has never run. The refusal matters because
-    # RunQuota does not know what these columns MEAN (OS-5): it cannot
+    # RunQuota does not know what these columns MEAN (extensions are opaque): it cannot
     # repair a mispairing, and zipping as far as it goes would turn a
     # product's fact into a different fact.
     proc mispaired(columns, values: seq[string]): string =
@@ -418,9 +419,8 @@ suite "RQSP protocol and codec":
     check decoded.candidates[0].commandStatsId == longId[0 ..< MaxCommandStatsIdBytes]
 
   test "RetireDaemon and its answer round trip, and an unknown decision is refused":
-    # The request a client sends to make a daemon from another build make way
-    # (reprobuild-specs/RunQuota-Host-Configuration.md, "A daemon from another
-    # build makes way"), and the answer it acts on.
+    # The request a client sends to make a daemon from another build make way,
+    # and the answer it acts on.
     let request = RetireDaemonMessage(
       expectedImageDigest: "sha256:" & repeat('a', 64),
       reason: "repro 0.2.17 adopting the per-user daemon")
@@ -463,3 +463,58 @@ suite "RQSP protocol and codec":
     var kind: RqspMessageKind
     check messageKindFromWire(37'u16, kind) and kind == rqRetireDaemon
     check messageKindFromWire(38'u16, kind) and kind == rqDaemonRetirement
+
+suite "the I/O choice in the width flags (IoMinor)":
+  # Bits 2-3 of the width block's flags: who chose the I/O class. A
+  # declared class rides in `resources.ioClass` (charged); a learned one
+  # only in the flags (never charged). Mutations: writing a learned class
+  # into `resources.ioClass` makes the ledger charge it; dropping the bits
+  # in the decoder makes every choice `icNone`.
+  proc requestWith(width: WidthRange; io = ioNormal): LeaseRequestMessage =
+    var resources = resourceVector(milliCpu(1000), bytes(128))
+    resources.ioClass = io
+    LeaseRequestMessage(sessionId: sessionId(1), label: "x",
+      commandStatsId: "k", resources: resources, deadline: noDeadline(),
+      priority: priorityNormal, purpose: leasePurposeWork,
+      metadata: metadataNone(), width: width)
+
+  test "every choice round-trips":
+    for (choice, learned, io) in [(icNone, ioNormal, ioNormal),
+        (icDeclared, ioNormal, ioExclusive), (icLearned, ioNormal, ioNormal),
+        (icLearned, ioHeavy, ioNormal)]:
+      let width = WidthRange(present: true, minMilli: 1000,
+        preferredMilli: 1000, ioChoice: choice, learnedIoClass: learned)
+      var decoded: LeaseRequestMessage
+      check decodeLeaseRequest(encodeLeaseRequest(requestWith(width, io)),
+        decoded)
+      check decoded.width.ioChoice == choice
+      check decoded.resources.ioClass == io
+      if choice == icLearned:
+        check decoded.width.learnedIoClass == learned
+
+  test "no choice writes the flags a minor-14 client wrote":
+    let plain = WidthRange(present: true, minMilli: 1000, preferredMilli: 1000,
+      acceptsReclaimed: true)
+    var chosen = plain
+    chosen.ioChoice = icDeclared
+    let a = encodeLeaseRequest(requestWith(plain))
+    let b = encodeLeaseRequest(requestWith(chosen))
+    check a.len == b.len
+    var differing = 0
+    for i in 0 ..< a.len:
+      if a[i] != b[i]: inc differing
+    # Only the flags word's low byte changes.
+    check differing == 1
+
+  test "a range set after the class keeps the class's choice":
+    # `withWidthRange` builds a new width block; the I/O choice rides in
+    # its flags and must survive it. Mutation: building the block without
+    # it lets the daemon apply a learned class over a declared one.
+    let declared = resourceRequest("x", milliCpu(1000), bytes(128)).
+      withIoClass(ioNormal).withWidthRange(milliCpu(1000), milliCpu(4000))
+    check declared.width.ioChoice == icDeclared
+    let learned = resourceRequest("x", milliCpu(1000), bytes(128)).
+      withLearnedIoClass(ioHeavy).withWidthRange(milliCpu(1000),
+        milliCpu(2000))
+    check learned.width.ioChoice == icLearned
+    check learned.width.learnedIoClass == ioHeavy

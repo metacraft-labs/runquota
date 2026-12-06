@@ -11,9 +11,8 @@
 ## "this fixture is owned by another account and writable by nobody
 ## else" -- without asking the code under test whether it agrees.
 ##
-## HERE, IN `runquota_host_windows`, because that is where
-## `RunQuota-Repository-Layout.md`'s module map puts Windows security
-## (`security.nim`), and because `runquota_core` is to stay free of native
+## HERE, IN `runquota_host_windows`, because that is where the repository's
+## module layout puts Windows security (`security.nim`), and because `runquota_core` is to stay free of native
 ## OS handles. Two libraries import this one module -- not the backend's
 ## umbrella -- and only on Windows: `runquota_ipc` (the trust check) and
 ## `runquota_observation_store` (the provisioning command a refusal prints,
@@ -217,6 +216,36 @@ when defined(windows):
     else:
       result.sid = ""
     result.sidKnown = result.sid.len > 0
+
+  proc kernelObjectSecurity*(handle: Handle): DirectorySecurity =
+    ## The owner and DACL of an already-open kernel object handle (a named
+    ## pipe instance, here) -- the handle-based sibling of
+    ## `kernelObjectOwnerSid`, reading the DACL too, for a test to confirm
+    ## what `runquota_ipc.initPipeSecurity` actually wrote: see that
+    ## proc's own doc comment for why the owner is read from the handle,
+    ## never from `GetNamedPipeServerProcessId`.
+    result = DirectorySecurity(errorCode: 0)
+    var owner: pointer = nil
+    var dacl: pointer = nil
+    var descriptor: pointer = nil
+    let status = getSecurityInfo(handle, KernelObjectType,
+      OwnerSecurityInformation or DaclSecurityInformation, addr owner, nil,
+      addr dacl, nil, addr descriptor)
+    if status != 0:
+      result.errorCode = int(status)
+      return
+    defer: discard localFreeW(descriptor)
+    result.ownerSid = sidText(owner)
+    result.daclPresent = dacl != nil
+    if dacl != nil:
+      let aceCount = int(cast[ptr uint16](cast[uint](dacl) + 4'u)[])
+      for index in 0 ..< aceCount:
+        var ace: pointer = nil
+        if getAce(dacl, int32(index), addr ace) == 0 or ace == nil:
+          result.aces.add(AceFacts(aceType: -1, flags: 0, mask: 0,
+            sid: "", sidKnown: false))
+          continue
+        result.aces.add(readAce(ace))
 
   proc readDirectorySecurity*(path: string): DirectorySecurity =
     ## The owner and DACL of ``path`` itself.

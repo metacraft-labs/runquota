@@ -2,9 +2,8 @@
 ## PREDECESSOR LEFT BEHIND, and must refuse -- not displace -- one that is
 ## still being served.
 ##
-## THE DEFECT THIS EXISTS FOR (reprobuild-pm
-## `issues/2026-11-24-runquotad-cannot-restart-over-its-own-stale-socket.md`).
-## The host service was stopped, overran systemd's stop timeout and was
+## THE DEFECT THIS EXISTS FOR: `runquotad` could not restart over its own
+## stale socket. The host service was stopped, overran systemd's stop timeout and was
 ## SIGKILLed, so it never unlinked `/run/runquota/runquotad.sock`. Every
 ## restart then died in `bindUnix` with "Address already in use": the bind
 ## cleared a leftover endpoint with `if fileExists(path): removeFile(path)`,
@@ -32,9 +31,8 @@
 ##      symbolic link). Refused with a message naming the path, and left in
 ##      place: the rendezvous directory is the daemon's, but a file there
 ##      that the daemon did not create is evidence, not debris (the same rule
-##      reprobuild-pm `spec/RunQuota-Host-Configuration.md` gives the
-##      per-user launcher: "Anything else at the path is refused with an
-##      error naming it, and is never removed").
+##      the per-user launcher follows: anything else at the path is refused
+##      with an error naming it, and is never removed).
 ##   4. **The bind is serialised by the start lock** (`<socket>.start`).
 ##      Between `bind(2)` and `listen(2)` a daemon's socket answers a connect
 ##      with `ECONNREFUSED`, exactly as a stale one does, so a second daemon
@@ -128,6 +126,21 @@ when defined(posix):
       check isSocket(socket)
       let stale = inodeOf(socket)
       checkpoint "first daemon output:\n" & first.output
+      # THE STALE INODE IS PINNED, so its number cannot be handed to the next
+      # daemon's socket. Unlinking the stale socket frees its inode, and a
+      # file system may give the very next file it creates the same number:
+      # on GitHub's hosted ubuntu-24.04 (ext4 on dm-0) the next daemon
+      # unlinked the stale socket, bound a new one, printed its listening
+      # line -- and the new socket had the stale one's inode number, so
+      # "a socket inode other than the stale one" never held. A second link
+      # to the stale socket, outside the endpoint directory, keeps that
+      # inode allocated for the rest of the case; the daemon still sees, and
+      # unlinks, the stale socket at the endpoint path. The witness itself
+      # must stay the stale inode, or the pin proves nothing.
+      let staleWitness = root / "stale-socket-witness"
+      prerequisite posix.link(socket.cstring, staleWitness.cstring) == 0,
+        "cannot link " & staleWitness & " to the stale socket"
+      check inodeOf(staleWitness) == stale
 
       let next = launch(root, socket, env)
       defer: stopOwned(next)
@@ -137,6 +150,7 @@ when defined(posix):
       check next.running
       check isSocket(socket)
       check inodeOf(socket) != stale
+      check inodeOf(staleWitness) == stale
       if served:
         next.terminate()
         check next.exitWithin(ExitBudgetMillis) == 0

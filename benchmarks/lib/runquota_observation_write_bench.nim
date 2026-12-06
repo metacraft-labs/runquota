@@ -1,9 +1,10 @@
-## M13 overhead benchmark: the per-execution latency the SOCKET write path
-## adds, measured against a capture-disabled control.
+## Observation write-path overhead benchmark: the per-execution latency the
+## SOCKET write path adds, measured against a capture-disabled control.
 ##
-## WHAT THE NUMBER IS FOR, AND WHAT IT IS NOT FOR. M13 is the FALLBACK
-## path; the ring (M22) is the fast one, and the default-on decision moved
-## to M22 with it. So this figure does not get a vote on whether capture is
+## WHAT THE NUMBER IS FOR, AND WHAT IT IS NOT FOR. The socket write path is
+## the FALLBACK path; the shared-memory observation ring is the fast one, and
+## the default-on decision moved to the ring's measurement with it. So this
+## figure does not get a vote on whether capture is
 ## on by default — it exists because the fallback's cost has to be known.
 ## An unfavourable number here is a finding, not an argument.
 ##
@@ -34,10 +35,10 @@
 ## them cannot tell which of the two numbers applies to their client. The
 ## keyless pair is exactly what this suite used to report.
 ##
-## THE ARMS ARE INTERLEAVED, NOT RUN IN SEQUENCE, and this is the M11
-## lesson applied to a different quantity. A single before/after pair on a
-## workstation somebody is using measures the machine's mood as much as the
-## code: M11 watched the host-wide busy figure wander between 56% and 88%
+## THE ARMS ARE INTERLEAVED, NOT RUN IN SEQUENCE, and this is the
+## ambient-load sampler's lesson applied to a different quantity. A single
+## before/after pair on a workstation somebody is using measures the
+## machine's mood as much as the code: the ambient-load work watched the host-wide busy figure wander between 56% and 88%
 ## over twenty consecutive one-second readings, and single repetitions of a
 ## known load ranged from -1.52 to 1.69 of it. Two daemons are therefore
 ## alive at the same time and each round times all four executions —
@@ -45,7 +46,7 @@
 ## paired difference cancels drift on any timescale longer than a round and
 ## no arm is systematically first. The paired median is the headline; the
 ## pooled difference is reported beside it as a cross-check, exactly as
-## M11 reports both.
+## the ambient-load sampler reports both.
 ##
 ## WHAT IS TIMED. One whole execution as a supervising client drives it:
 ## RequestLease, LeaseStarting, LeaseRunning, LeaseObservation,
@@ -54,6 +55,11 @@
 ## window. The session is registered once per arm and outside the window,
 ## because a `runs` row is per session and per-execution cost is what the
 ## gate asks for.
+##
+## THE CPU PRESSURE INPUT IS PINNED. Each arm's daemon reads a zero-pressure
+## file through its supported `--cpu-pressure-file` override
+## (`tests/support/pinned_cpu_pressure`), so no figure depends on the shared
+## host's own CPU pressure deciding what the daemon's gate admits.
 
 import std/[algorithm, math, monotimes, os, osproc, strutils, times]
 
@@ -62,6 +68,7 @@ import runquota_client
 import runquota_core
 import runquota_observation_store
 import runquota_protocol
+import pinned_cpu_pressure
 
 const
   DefaultRounds = 400
@@ -195,10 +202,8 @@ proc startArmDaemon*(socketPath, identityFile: string; captureOn: bool;
   ## THE HELPER OWNS THE DAEMON UNTIL IT RETURNS: a daemon this proc has
   ## started and then leaves by an exception -- the wait running out while
   ## it is still starting, or a Defect -- is stopped here, because the caller
-  ## has not received the `Process` yet (reprobuild-pm
-  ## `issues/2026-11-21-runquota-benchmark-harnesses-leak-a-running-daemon-when-start-up-fails.md`;
-  ## the rule is `spec/Benchmark-Designs/Shared-Benchmark-Design-Guidelines.md`,
-  ## "Processes A Harness Starts"). The socket and state directories are the
+  ## has not received the `Process` yet: a harness stops every process it
+  ## starts, on every exit path. The socket and state directories are the
   ## caller's. A `finally` guarded by a flag rather than `except
   ## CatchableError`, so a Defect is covered too.
   if not fileExists(daemonPath()):
@@ -209,7 +214,7 @@ proc startArmDaemon*(socketPath, identityFile: string; captureOn: bool;
     "--host-identity-file", identityFile,
     "--cpu-milli", "64000",
     "--memory-bytes", $(64'u64 * 1024'u64 * 1024'u64 * 1024'u64)
-  ]
+  ] & pinnedCpuPressureArgs(identityFile.parentDir)
   # Capture is off by default (it costs more than the measurement budget
   # allows), so the capture arm turns it on; the control still says off
   # explicitly, so neither arm depends on the default.
@@ -237,7 +242,8 @@ proc timeOneExecution(session: var RunQuotaSession; label: string;
   var request = resourceRequest(label, milliCpu(100), bytes(1024 * 1024))
   # ASSIGNED, NOT PASSED. `resourceRequest`'s first parameter is the label;
   # the stats key is a separate field, and leaving it empty is what made
-  # this benchmark measure the wrong path for the whole of M13's life.
+  # this benchmark measure the wrong path for the whole life of the socket
+  # write path's first implementation.
   request.commandStatsId = statsKey
   var lease = session.requestLease(request)
   if not lease.active:

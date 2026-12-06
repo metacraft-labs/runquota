@@ -6,8 +6,7 @@
 ## holds `env` and nothing else: `true` is on `PATH` there, at a store path.
 ## The exec then fails with ENOENT and the test reports a failure that has
 ## nothing to do with what it checks -- or, worse, passes while measuring a
-## launch that never ran its command (reprobuild-pm
-## `issues/2026-11-18-runquota-tests-exec-bin-true-which-nixos-does-not-have.md`).
+## launch that never ran its command.
 ##
 ## `trueCommand` resolves `true` the way a client would, on `PATH`, then
 ## tries the two conventional places, and RAISES when none is found: a host

@@ -29,6 +29,12 @@ type
     lastBreachUnixMillis*: uint64
       ## The last run that passed its cap: the cap, its peak and the time,
       ## so a report can say "exceeded its cap of N at T". All 0 when none.
+    maxPeakUnixMillis*: uint64
+    maxPeakSession*: string
+      ## Where `maxObservedPeakBytes` came from: when the finish that set it
+      ## was recorded and the name of the session that ran it, so a cap kill
+      ## can name the run its cap was learned from. 0 and "" when not
+      ## recorded (a row from before these columns).
 
   EstimateStore* = ref object
     mode*: PersistenceMode

@@ -156,7 +156,8 @@ proc runSqlite*(path, sqlText: string): SqliteRun =
 
 const MemoryCapColumns* = ["max_observed_peak_bytes", "declared_cap_bytes",
   "declared_by_uid", "declared_unix_millis", "last_breach_cap_bytes",
-  "last_breach_peak_bytes", "last_breach_unix_millis"]
+  "last_breach_peak_bytes", "last_breach_unix_millis",
+  "max_peak_unix_millis"]
   ## The memory-cap figures of a row (see `LearnedEstimateRow`), in the
   ## order the reads and the upsert list them.
 
@@ -195,6 +196,11 @@ proc addMissingColumns(path: string): bool =
     if column notin present:
       script.add("alter table learned_estimates add column " & column &
         " integer not null default 0;\n")
+  # The session that set the largest successful peak: text, "" for a row
+  # from before the column (CapProvenanceMinor).
+  if "max_peak_session" notin present:
+    script.add("alter table learned_estimates add column max_peak_session " &
+      "text not null default '';\n")
   if script.len == 0:
     return true
   runSqlite(path, script).ok
@@ -221,6 +227,8 @@ proc initEstimateSchema(path: string): bool =
       last_breach_cap_bytes integer not null default 0,
       last_breach_peak_bytes integer not null default 0,
       last_breach_unix_millis integer not null default 0,
+      max_peak_unix_millis integer not null default 0,
+      max_peak_session text not null default '',
       primary key (scope, command_stats_id, schema_version)
     );
     pragma journal_mode = WAL;
@@ -237,7 +245,7 @@ proc loadLearnedEstimates*(path: string): seq[LearnedEstimateRow] =
            updated_unix_millis, max_observed_peak_bytes,
            declared_cap_bytes, declared_by_uid, declared_unix_millis,
            last_breach_cap_bytes, last_breach_peak_bytes,
-           last_breach_unix_millis
+           last_breach_unix_millis, max_peak_unix_millis, max_peak_session
       from learned_estimates
      where schema_version = ?""", [sqlInt(int64(EstimateSchemaVersion))])
   # A STORE THAT WOULD NOT ANSWER YIELDS NO ESTIMATES, not a partial set.
@@ -245,13 +253,13 @@ proc loadLearnedEstimates*(path: string): seq[LearnedEstimateRow] =
   # interrupted read, and presenting them would be a truncated answer
   # wearing a complete one's clothes. No learned estimates is the state
   # every machine starts in and every caller here already handles, which is
-  # what OS-4's "degrade" means at this seam.
+  # what "degrade, never fail" means at this seam.
   if not run.ok:
     return @[]
   for line in run.output.splitLines():
     if line.len > 0:
       let row = line.split('|')
-      if row.len == 14:
+      if row.len == 16:
         try:
           result.add(LearnedEstimateRow(
             scope: row[0],
@@ -267,7 +275,9 @@ proc loadLearnedEstimates*(path: string): seq[LearnedEstimateRow] =
             declaredUnixMillis: parseUInt(row[10]),
             lastBreachCapBytes: parseUInt(row[11]),
             lastBreachPeakBytes: parseUInt(row[12]),
-            lastBreachUnixMillis: parseUInt(row[13])
+            lastBreachUnixMillis: parseUInt(row[13]),
+            maxPeakUnixMillis: parseUInt(row[14]),
+            maxPeakSession: row[15]
           ))
         except ValueError:
           # A key holding the separator splits into the wrong fields; such
@@ -281,8 +291,8 @@ const estimateUpsert = """
       sample_count, last_outcome, updated_unix_millis,
       max_observed_peak_bytes, declared_cap_bytes, declared_by_uid,
       declared_unix_millis, last_breach_cap_bytes, last_breach_peak_bytes,
-      last_breach_unix_millis
-    ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      last_breach_unix_millis, max_peak_unix_millis, max_peak_session
+    ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     on conflict(scope, command_stats_id, schema_version) do update set
       conservative_memory_bytes = excluded.conservative_memory_bytes,
       recent_peak_memory_bytes = excluded.recent_peak_memory_bytes,
@@ -295,7 +305,9 @@ const estimateUpsert = """
       declared_unix_millis = excluded.declared_unix_millis,
       last_breach_cap_bytes = excluded.last_breach_cap_bytes,
       last_breach_peak_bytes = excluded.last_breach_peak_bytes,
-      last_breach_unix_millis = excluded.last_breach_unix_millis"""
+      last_breach_unix_millis = excluded.last_breach_unix_millis,
+      max_peak_unix_millis = excluded.max_peak_unix_millis,
+      max_peak_session = excluded.max_peak_session"""
 
 proc storedInt(value: uint64): SqlValue =
   ## An unsigned figure as the store's signed 64-bit integer, SATURATING at
@@ -322,7 +334,10 @@ proc upsertStatement(row: LearnedEstimateRow): BoundStatement =
     storedInt(row.declaredUnixMillis),
     storedInt(row.lastBreachCapBytes),
     storedInt(row.lastBreachPeakBytes),
-    storedInt(row.lastBreachUnixMillis))
+    storedInt(row.lastBreachUnixMillis),
+    storedInt(row.maxPeakUnixMillis),
+    # the separator the reader splits on never reaches the store
+    sqlText(row.maxPeakSession.replace('|', '_')))
 
 proc writeBatch(path: string; rows: seq[LearnedEstimateRow]): bool =
   ## Commits ``rows`` in one transaction on a pooled connection, every value
@@ -339,7 +354,7 @@ proc noteEstimateWriteFailure(rows: int) =
   ##
   ## The two obvious alternatives are both wrong here. Raising would put a
   ## cache's problem on the writer thread `stopEstimateStore` joins, and a
-  ## learned estimate IS a cache: OS-4 is "degrade, never fail", and a daemon
+  ## learned estimate IS a cache: the rule is "degrade, never fail", and a daemon
   ## that stopped granting leases because it could not remember how much
   ## memory a command used last time has failed at its actual job.
   ## Discarding is what was here before, and it is how a whole batch could
@@ -406,14 +421,15 @@ proc pendingKey(scope, commandStatsId: string): string =
     commandStatsId & ":"
 
 proc encodePending(row: LearnedEstimateRow): string =
-  ## The key, then the twelve numbers. Written and read in this module only.
+  ## The key, the thirteen numbers, then the length-prefixed session. Written and read in this module only.
   pendingKey(row.scope, row.commandStatsId) &
     $row.conservativeMemoryBytes & "," & $row.recentPeakMemoryBytes & "," &
     $row.sampleCount & "," & $row.lastOutcome & "," & $row.updatedUnixMillis &
     "," & $row.maxObservedPeakBytes & "," & $row.declaredCapBytes & "," &
     $row.declaredByUid & "," & $row.declaredUnixMillis & "," &
     $row.lastBreachCapBytes & "," & $row.lastBreachPeakBytes & "," &
-    $row.lastBreachUnixMillis
+    $row.lastBreachUnixMillis & "," & $row.maxPeakUnixMillis & "," &
+    $row.maxPeakSession.len & ":" & row.maxPeakSession
 
 proc decodePending(encoded: string): LearnedEstimateRow =
   ## Inverse of ``encodePending``. Total on anything ``encodePending``
@@ -425,7 +441,11 @@ proc decodePending(encoded: string): LearnedEstimateRow =
     let width = parseInt(encoded[at ..< colon])
     fields[f] = encoded[colon + 1 ..< colon + 1 + width]
     at = colon + 1 + width + 1
-  let numbers = encoded[at .. ^1].split(',')
+  let numbers = encoded[at .. ^1].split(',', maxsplit = 13)
+  # the session last, length-prefixed: a name may hold the separator
+  let tail = numbers[13]
+  let colon = tail.find(':')
+  let session = tail[colon + 1 .. ^1]
   LearnedEstimateRow(
     scope: fields[0],
     commandStatsId: fields[1],
@@ -440,7 +460,9 @@ proc decodePending(encoded: string): LearnedEstimateRow =
     declaredUnixMillis: parseUInt(numbers[8]),
     lastBreachCapBytes: parseUInt(numbers[9]),
     lastBreachPeakBytes: parseUInt(numbers[10]),
-    lastBreachUnixMillis: parseUInt(numbers[11]))
+    lastBreachUnixMillis: parseUInt(numbers[11]),
+    maxPeakUnixMillis: parseUInt(numbers[12]),
+    maxPeakSession: session)
 
 proc takePendingRows(): seq[LearnedEstimateRow] =
   ## Empties the queue. REQUIRES ``writerLock``. The rows come back as
@@ -683,7 +705,7 @@ proc enqueueEstimateWrite*(store: EstimateStore; row: LearnedEstimateRow): bool 
   if store.isNil or store.mode != pmSqlite:
     return true
   # ENCODED OUTSIDE THE LOCK, on the thread that will free the intermediate
-  # string. This is the observation path, and OS-1 says it must not perturb
+  # string. This is the observation path, and it must not perturb
   # the work being observed; a lock held across a formatting call is a lock
   # every other connection worker waits behind.
   let key = pendingKey(row.scope, row.commandStatsId)

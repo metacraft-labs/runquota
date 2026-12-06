@@ -33,8 +33,7 @@
 ##   sessions, each `unshare --user --map-user=<uid>`, so both namespaces map
 ##   only this uid onto itself and their `uid_map`s read alike from either
 ##   side -- is served, not refused as a host client lying about its
-##   namespace (reprobuild-pm issue
-##   `2026-11-25-runquotad-refuses-a-client-in-a-sibling-user-namespace-whose-uid-map-reads-like-its-own.md`).
+##   namespace.
 ##   The daemon for this case runs in a namespace of its own, started here.
 ##
 ## No mocks. Every process is one this file started (or the namespace init
@@ -66,6 +65,7 @@ else:
   import daemon_binary
   import private_daemon_fixture
   import host_true_command
+  import user_namespaces
 
   const BudgetMilli = 2000
 
@@ -142,13 +142,9 @@ else:
         daemon.startupContext("the daemon did not bind " & socket)
       prerequisite unshareExe.len > 0, "no unshare on PATH"
       block probe:
-        let p = startProcess(unshareExe, args = nsArgs(@["true"]),
-                             options = {poStdErrToStdOut})
-        let output = p.outputStream.readAll()
-        let code = p.waitForExit()
-        p.close()
-        prerequisite code == 0,
-          "unprivileged user and pid namespaces are not available: " & output
+        let refused = userNamespaceUnavailable(["--mount", "--pid", "--fork",
+          "--kill-child", "--mount-proc"])
+        prerequisite refused.len == 0, refused
 
       test "a client in its own user and pid namespace is served as its host uid":
         let pidFile = root / "inner.pid"

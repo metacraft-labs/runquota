@@ -24,7 +24,8 @@ nim-cfg:
 # The content-graph suite first -- it needs no framework and no build, so a
 # dangling link is reported in seconds rather than after an SSG run -- then the
 # framework-dependent ones. The retired-async-API gate goes before the build for
-# the same reason: it reads source files and needs no SSG run.
+# the same reason: it reads source files and needs no SSG run, and so does the
+# compile check of the server-side render entry.
 #
 # `t_docs_book_content` lives in the REPOSITORY's test tree, not here, because
 # it is `std`-only and therefore runs in every RunQuota workspace, including the
@@ -34,6 +35,7 @@ nim-cfg:
 test:
     nim c -r --hints:off -o:build/t_docs_book_content ../../tests/unit/t_docs_book_content.nim
     nim c -r --hints:off -o:build/test_no_legacy_apis tests/test_no_legacy_apis.nim
+    just check-ssr
     just build
     nim c -r --hints:off -o:build/test_dev tests/test_dev.nim
 
@@ -41,9 +43,9 @@ build:
     nim c -r --hints:off -o:build/build src/build.nim
 
 # Live-reloading docs server: serves content/ + themed assets and hot-reloads
-# every open tab on any content edit. (`dev` is reserved for an app dev server;
-# docs commands are namespaced `-docs` -- see metacraft-dev-guidelines
-# repo-requirements.) Run this, then `just open-docs` in another shell.
+# every open tab on any content edit. (`dev` is reserved for an app dev server,
+# so docs commands are namespaced `-docs`.) Run this, then `just open-docs` in
+# another shell.
 dev-docs port='8000' host='127.0.0.1':
     nim c -r --hints:off src/dev.nim {{port}} {{host}}
 
@@ -57,7 +59,13 @@ open-docs port='8000':
 
 # One-shot SSR docs preview (no live reload).
 serve-docs:
-    nim c -r --hints:off src/ssr.nim
+    nim c -r --hints:off -o:build/ssr_smoke src/ssr_smoke.nim
+
+# Compiles the server-side render entry without running it. Neither the build
+# nor a suite imports it, so this is what notices when it stops compiling
+# against the framework trees config.nims puts on the path.
+check-ssr:
+    nim check --hints:off src/ssr_smoke.nim
 
 # Launch the shared theme editor (isonim-docs/site) that themes this book -- Save persists a token; run `just dev-docs` in another shell to see it hot-reload.
 design port='8080' host='127.0.0.1':

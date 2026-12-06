@@ -2,7 +2,8 @@
 ## adapter, run it, release the lease.
 ##
 ##   runquota run [--width MIN[:PREF]] [--mem SIZE] [--stats-key KEY]
-##                [--adapter NAME] [--cap] [--verbose] -- COMMAND [ARG...]
+##                [--expect-mem SIZE] [--adapter NAME] [--cap] [--verbose]
+##                -- COMMAND [ARG...]
 ##
 ## This is the bridge for build tools that have no RunQuota client of
 ## their own: the tool keeps its own parallelism, and this wrapper makes
@@ -11,6 +12,16 @@
 ## `runquota acquire` uses; the differences are that the child inherits the
 ## terminal (its output streams instead of being captured and replayed) and
 ## that the width is negotiated rather than fixed.
+##
+## EXPECTED PEAK. The wrapper cannot know the tool's footprint, so its lease
+## declares a nominal `RunLeaseMemoryBytes` and the daemon raises it to the
+## figure it learned under the stats key. A caller that knows the command's
+## peak before the daemon has measured it says so with `--expect-mem SIZE`:
+## the request then carries SIZE as its expected peak (`withExpectedMemory`),
+## which the daemon uses only while the key has no learned memory figure. It
+## is a hint, never a cap, and the lease's reservation is unchanged. A
+## daemon too old to read it is not sent it, and that is said on stderr
+## before the command starts; with no daemon there is nothing to size.
 ##
 ## EXIT STATUS
 ##   the child's exit status when it ran;
@@ -69,6 +80,7 @@ import runquota_daemon/host_config
 import runquota_process/cgroup_placement
 import runquota_process/memory_cap_unit
 import runquota_core/memory_cap
+import runquota_core/byte_sizes
 
 export launcher_enforcement
 
@@ -77,7 +89,8 @@ const
     ## What the lease declares for memory. The wrapper cannot know the
     ## tool's footprint; this is the same nominal figure `acquire` uses, and
     ## a learned estimate (when the daemon has one under the stats key)
-    ## takes precedence on the daemon side.
+    ## takes precedence on the daemon side, and until it has one an
+    ## `--expect-mem` hint does (EXPECTED PEAK above).
   DefaultPreferredWidthCap* = 8
     ## `PREF` defaults to the host's logical CPU count capped here: a
     ## single build or test run seldom scales past it, and the remainder
@@ -104,22 +117,66 @@ type
       ## `RUNQUOTA_ENTRY_POINT` to the client library.
     adapter*: string ## "" = detect, "none" = no adaptation
     cap*: bool
+    ioClass*: IoClass
+    ioClassDeclared*: bool
+      ## `--io-class`: the class is DECLARED (charged IO slots when not
+      ## `normal`, and never replaced by a learned one). Absent, the daemon
+      ## applies the class it learned for the command.
+    expectedMemoryBytes*: uint64
+      ## `--expect-mem SIZE`: the expected peak to send, or 0 for none (the
+      ## parser refuses a SIZE of zero, so 0 is never a size given).
     verbose*: bool
     listAdapters*: bool
     command*: seq[string]
 
 when defined(posix):
-  var forwardTarget: cint = 0
+  var forwardTarget {.volatile.}: cint = 0
     ## The pid of the child THIS process started, or 0. Plain integer
     ## because a signal handler may touch nothing else.
+  var pendingTermination {.volatile.}: cint = 0
+    ## A SIGTERM or SIGHUP that arrived while there was no child to forward
+    ## it to, or 0.
 
   proc forwardTerminationSignal(signal: cint) {.noconv.} =
     ## SIGTERM and SIGHUP sent to the wrapper alone would otherwise end it
     ## with the child still running and its lease already released, so the
     ## child would keep consuming CPU the daemon no longer accounts for.
-    ## Forwarded to the one pid we started.
+    ## Forwarded to the one pid we started. ONE THAT ARRIVES BEFORE THERE
+    ## IS A CHILD is kept (the handler is installed before the launch, which
+    ## places the tree and so can take a while): the launcher then starts no
+    ## command at all, or forwards it the moment the child exists
+    ## (`childStarted`). Dropping it, as this once did, left a launcher that
+    ## had been told to stop running its command to the end.
     if forwardTarget > 0:
       discard kill(Pid(forwardTarget), signal)
+    else:
+      pendingTermination = signal
+
+  proc pendingTerminationSignal*(): cint =
+    ## The SIGTERM or SIGHUP received before any child was started, or 0.
+    pendingTermination
+
+  proc childStarted*(pid: int) =
+    ## Make `pid` the target of forwarded signals, and send it one that
+    ## arrived before it existed. A signal handled between the two steps is
+    ## forwarded by the handler itself; one handled before them is seen
+    ## here.
+    forwardTarget = cint(pid)
+    let pending = pendingTermination
+    if pending != 0:
+      discard kill(Pid(pid), pending)
+
+  proc childEnded*() =
+    forwardTarget = 0
+
+  proc terminationHandlerForTests*(signal: cint) =
+    ## The handler itself, for tests that cannot time a real signal into
+    ## the window before the launch.
+    forwardTerminationSignal(signal)
+
+  proc resetTerminationForTests*() =
+    forwardTarget = 0
+    pendingTermination = 0
 
   proc ignoreInterruptHere(signal: cint) {.noconv.} =
     ## SIGINT from a terminal already reaches the child, which shares this
@@ -232,6 +289,23 @@ proc parseRunArgs*(args: seq[string]; options: var RunOptions;
     of "--cap":
       options.cap = true
       inc i
+    of "--io-class":
+      if i + 1 >= args.len or not parseIoClassName(args[i + 1], options.ioClass):
+        error = "--io-class takes normal, io-heavy or exclusive-io"
+        return false
+      options.ioClassDeclared = true
+      i += 2
+    of "--expect-mem":
+      # The one size parser every RunQuota command line shares, so
+      # `--expect-mem 4G` and `--mem 4G` cannot mean two different sizes.
+      var size = 0'u64
+      if i + 1 >= args.len or not parseByteSize(args[i + 1], size):
+        error = "--expect-mem takes a size of at least one byte: bytes, " &
+          "or a whole number with K, M, G, T or KiB, MiB, GiB, TiB " &
+          "(binary multiples)"
+        return false
+      options.expectedMemoryBytes = size
+      i += 2
     of "--verbose", "-v":
       options.verbose = true
       inc i
@@ -245,7 +319,8 @@ proc parseRunArgs*(args: seq[string]; options: var RunOptions;
     return true
   if options.command.len == 0:
     error = "missing command; usage: runquota run [--width MIN[:PREF]] " &
-      "[--mem SIZE] [--stats-key KEY] [--adapter NAME] -- COMMAND [ARG...]"
+      "[--mem SIZE] [--stats-key KEY] [--expect-mem SIZE] " &
+      "[--io-class CLASS] [--adapter NAME] -- COMMAND [ARG...]"
     return false
   true
 
@@ -484,6 +559,20 @@ proc runRun*(args: seq[string];
 
   var session = client.registerSession("runquota run", clientVersion,
     options.project, options.entryPoint)
+  # THE EXPECTED PEAK goes only to a daemon that reads it: an older one
+  # refuses the requester flag that announces it, and would refuse the whole
+  # request. Said before the command starts, never silently, since the
+  # caller asked for a sizing the daemon will not apply.
+  let sendExpected = options.expectedMemoryBytes > 0'u64 and
+    client.supportsExpectedMemory()
+  if options.expectedMemoryBytes > 0'u64:
+    if not sendExpected:
+      stderr.writeLine("runquota run: --expect-mem not sent: the daemon " &
+        "predates expected-peak hints")
+    elif options.verbose:
+      stderr.writeLine("runquota run: expected peak " &
+        $options.expectedMemoryBytes & " bytes (" &
+        formatBinaryBytes(options.expectedMemoryBytes) & ") sent")
   # Build-wait pressure: the queue wait, reported at the grant
   # (`pressure-reports`, off by default).
   var pressure = startSingleCommandPressure()
@@ -509,20 +598,20 @@ proc runRun*(args: seq[string];
         granted = true
         if options.verbose:
           stderr.writeLine("runquota run: sub-lease " & $lease.id.value &
-            " of parent lease " & $parent.get().value)
+            " of parent lease " & $parent.get())
       except RunQuotaClientError as refusal:
         if client.lastDiagnostic.code != diagInvalidArgument:
           # `denied`: the parent can never hold it. Final, at once: a host
           # lease would not make it fit, and waiting would not either.
           stderr.writeLine("runquota run: no sub-lease of parent lease " &
-            $parent.get().value & ": " &
+            $parent.get() & ": " &
             describeFailure(refusal.msg, client.lastDiagnostic))
           return 1
         # THE PARENT IS UNUSABLE -- stale, ended, or another user's. There
         # is nothing to wait behind; a leftover variable must not make the
         # command unrunnable.
         stderr.writeLine("runquota run: " & ParentLeaseEnvVar & "=" &
-          $parent.get().value & " cannot be used (" & refusal.msg & ")" &
+          $parent.get() & " cannot be used (" & refusal.msg & ")" &
           (when defined(posix):
             (if jobserver.fifo.len > 0 or jobserver.nearer:
                "; joining the jobserver bridge"
@@ -559,6 +648,10 @@ proc runRun*(args: seq[string];
         # is reclaimed (`reclaimedNice`), so this launcher may receive one.
         request = request.acceptingReclaimed()
       request.commandStatsId = statsKey
+      if sendExpected:
+        request = request.withExpectedMemory(options.expectedMemoryBytes)
+      if options.ioClassDeclared:
+        request = request.withIoClass(options.ioClass)
       try:
         lease = session.requestLeaseWaiting(request)
         granted = true
@@ -632,6 +725,18 @@ proc runRun*(args: seq[string];
   when defined(posix):
     installSignalForwarding()
   try:
+    when defined(posix):
+      # Told to stop while the lease was being granted or the handler armed:
+      # start nothing.
+      let early = pendingTerminationSignal()
+      if early != 0:
+        # Nothing ran, so there is no execution to finish: the lease is
+        # given back as it was granted.
+        lease.release()
+        session.closeSession()
+        stderr.writeLine("runquota run: stopped by signal " & $early &
+          " before the command started")
+        return 128 + int(early)
     lease.markStarting()
     var child: LaunchedProcess
     try:
@@ -654,7 +759,7 @@ proc runRun*(args: seq[string];
         failure.msg)
       return 127
     when defined(posix):
-      forwardTarget = cint(child.info.processId)
+      childStarted(int(child.info.processId))
     when not defined(windows):
       # (Windows enforces `--cap` through the Job Object's CPU rate above.)
       if options.cap and child.info.cgroupPath.len == 0:
@@ -669,10 +774,20 @@ proc runRun*(args: seq[string];
     let capNote = memoryCap.memoryCapNotEnforced(child.info)
     if capNote.len > 0:
       stderr.writeLine("runquota run: " & capNote)
-    lease.markRunning(childProcessId = child.info.processId)
+    try:
+      lease.markRunning(childProcessId = child.info.processId)
+    except CatchableError:
+      # The daemon did not answer the report: the command may be charged by
+      # no lease file, so it is ended rather than left running unleased
+      # (`endChildOfUnansweredLease`). The error then reports as before.
+      when defined(posix):
+        forwardTarget = 0
+      child.endChildOfUnansweredLease()
+      child.close()
+      raise
     let completion = child.waitForCompletion()
     when defined(posix):
-      forwardTarget = 0
+      childEnded()
     child.close()
     # The tree's totals and (with `profiles` on) its CPU profile, as
     # `runquota acquire -- CMD` sends them: they are what the daemon learns

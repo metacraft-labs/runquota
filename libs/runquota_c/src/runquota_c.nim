@@ -8,7 +8,7 @@ export cTypes
 
 const libraryName* = "runquota_c"
 const RqAbiMajor* = 1'u16
-const RqAbiMinor* = 0'u16
+const RqAbiMinor* = 1'u16
 
 proc libraryInfo*(): cTypes.LibraryInfo =
   cTypes.LibraryInfo(name: libraryName)
@@ -53,7 +53,13 @@ proc toStatusMessage(message: string): RqStatus =
   else:
     rqErrProtocol
 
-proc toResourceRequest(request: ptr RqResourceRequestV1): ResourceRequest =
+const RqIoClassDeclared* {.exportc: "RQ_IO_CLASS_DECLARED".} = 0x100'u32
+  ## OR-ed into ``rq_resource_request_v1.ioClass`` (ABI minor 1): the class
+  ## in the low byte is DECLARED, `normal` included (charged IO slots when
+  ## not normal, never replaced by a learned class). Without it a v1 value
+  ## is read as before.
+
+proc toResourceRequest*(request: ptr RqResourceRequestV1): ResourceRequest =
   if request == nil:
     raise newException(ValueError, "request is nil")
   if request.size < rq_resource_request_v1_size():
@@ -65,8 +71,12 @@ proc toResourceRequest(request: ptr RqResourceRequestV1): ResourceRequest =
   )
   result.commandStatsId = makeBytes(request.commandStatsIdPtr, request.commandStatsIdLen)
   result.resources.hardMemoryLimit = bytes(request.hardMemoryLimitBytes)
-  if request.ioClass <= uint32(ord(high(IoClass))):
-    result.resources.ioClass = IoClass(int(request.ioClass))
+  let ioValue = request.ioClass and 0xff'u32
+  if ioValue <= uint32(ord(high(IoClass))):
+    if (request.ioClass and RqIoClassDeclared) != 0'u32:
+      result = result.withIoClass(IoClass(int(ioValue)))
+    else:
+      result.resources.ioClass = IoClass(int(ioValue))
   if request.priorityClass <= uint32(ord(high(PriorityClass))):
     result.priority = PriorityClass(int(request.priorityClass))
   if request.timeoutMillis > 0:

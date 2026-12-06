@@ -18,7 +18,7 @@
 ## carries no other SHA-256 (``nimcrypto`` reaches only
 ## ``nim check repro.nim`` through the opt-in REPROBUILD_SRC path, never a
 ## runquota build); and adding a package dependency to the libraries that
-## have to keep working when everything else is broken (OS-4) is a worse
+## have to keep working when everything else is broken is a worse
 ## trade than 60 lines of well-specified arithmetic.
 ##
 ## Correctness here is not asserted, it is tested:

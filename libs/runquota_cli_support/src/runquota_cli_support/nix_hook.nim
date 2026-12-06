@@ -1067,6 +1067,19 @@ proc canBuildLocally*(settings: HookSettings; platform: string;
         return false
   true
 
+
+type
+  LookupClock* = proc (): MonoTime {.closure, gcsafe.}
+    ## The requester lookup's clock (`getMonoTime` when nil). A test that
+    ## needs the budget to run out hands it a clock that has moved past the
+    ## deadline, so the verdict does not depend on how fast this host walks
+    ## its processes.
+  LookupStep* = proc () {.closure, gcsafe.}
+    ## Called before each process the lookup examines: a test's injected
+    ## delay, to prove a case does not depend on the walk's speed.
+
+proc defaultLookupClock(): MonoTime = getMonoTime()
+
 when defined(posix):
   proc usableProgram(path: string): bool =
     ## A regular file this process may execute. `/proc/<pid>/exe` of a
@@ -1771,13 +1784,27 @@ when defined(linux):
       discard
 
   proc findRequester*(workerPid: int;
-                      budgetMillis = RequesterLookupMillis): Requester =
+                      budgetMillis = RequesterLookupMillis;
+                      clock: LookupClock = nil;
+                      beforeStep: LookupStep = nil): Requester =
     ## The client of the daemon worker `workerPid` (see the module header).
-    ## Returns within about `budgetMillis`.
-    let deadline = getMonoTime() + initDuration(milliseconds = budgetMillis)
+    ## Returns within about `budgetMillis`; a negative budget has no
+    ## deadline. `clock` and `beforeStep` are the tests' handles on time
+    ## (see `LookupClock`).
+    let now: LookupClock = if clock.isNil: LookupClock(defaultLookupClock) else: clock
+    let deadline = now() + initDuration(milliseconds = max(0, budgetMillis))
     result = Requester(uid: -1, gid: -1, how: "the client was not found")
     var accepted: seq[UnixSocketInfo] = @[]
+    # ONE SOCKET, HOWEVER MANY DESCRIPTORS NAME IT. From Nix 2.36.0 the
+    # worker is the daemon re-executed in `--stdio` mode with the accepted
+    # connection on both its stdin and its stdout
+    # (https://github.com/NixOS/nix/pull/16659), so its descriptors name the
+    # one connection twice. Counted per descriptor, that was "2 named client
+    # connections", and every lease went to an unknown requester.
+    var seen: seq[uint64] = @[]
     for inode in socketInodesOf(workerPid):
+      if inode in seen: continue
+      seen.add(inode)
       let info = unixSocketInfo(inode)
       # The accepted connection carries the listening socket's name, a
       # filesystem path; the worker's other sockets (to a helper, or one an
@@ -1813,7 +1840,8 @@ when defined(linux):
     # /proc lists pids in ascending order, so the first holder found is
     # the lowest pid: the client before any child it forked.
     for kind, dir in walkDir("/proc"):
-      if getMonoTime() > deadline:
+      if not beforeStep.isNil: beforeStep()
+      if budgetMillis >= 0 and now() > deadline:
         result.how = "no client process found within " & $budgetMillis &
           " ms"
         return
@@ -1870,16 +1898,25 @@ elif defined(macosx):
     result.sessionFromEnviron(environ)
 
   proc findRequester*(workerPid: int;
-                      budgetMillis = RequesterLookupMillis): Requester =
+                      budgetMillis = RequesterLookupMillis;
+                      clock: LookupClock = nil;
+                      beforeStep: LookupStep = nil): Requester =
     ## The client of the daemon worker `workerPid` on darwin (see the
     ## module header): the worker's accepted socket from its descriptors,
     ## the uid that created the client's end from the kernel's socket list,
     ## then a process of that uid holding the client's end. Returns within
-    ## about `budgetMillis`.
-    let deadline = getMonoTime() + initDuration(milliseconds = budgetMillis)
+    ## about `budgetMillis`; a negative budget has no deadline.
+    let now: LookupClock = if clock.isNil: LookupClock(defaultLookupClock) else: clock
+    let deadline = now() + initDuration(milliseconds = max(0, budgetMillis))
     result = Requester(uid: -1, gid: -1, how: "the client was not found")
     var accepted: seq[UnixSocketEnd] = @[]
+    # One socket however many of the worker's descriptors name it: a Nix
+    # 2.36.0 worker holds its connection on stdin and stdout (see the Linux
+    # lookup above).
+    var seenPcbs: seq[uint64] = @[]
     for socket in unixSocketsOf(workerPid):
+      if socket.pcb in seenPcbs: continue
+      seenPcbs.add(socket.pcb)
       # The accepted connection carries the listening socket's path (XNU
       # copies it, `unp_connect`); a listening socket the worker inherited
       # carries it too but has no peer.
@@ -1923,7 +1960,8 @@ elif defined(macosx):
     # Ascending, so the first holder found is the lowest pid: the client
     # before any child it forked (pids wrap, so this is a preference only).
     for pid in allPids():
-      if getMonoTime() > deadline:
+      if not beforeStep.isNil: beforeStep()
+      if budgetMillis >= 0 and now() > deadline:
         result.how = "no client process found within " & $budgetMillis &
           " ms"
         return
@@ -1937,7 +1975,9 @@ elif defined(macosx):
     result.how = "no process of uid " & $result.uid & " holds the client end"
 else:
   proc findRequester*(workerPid: int;
-                      budgetMillis = RequesterLookupMillis): Requester =
+                      budgetMillis = RequesterLookupMillis;
+                      clock: LookupClock = nil;
+                      beforeStep: LookupStep = nil): Requester =
     Requester(uid: -1, gid: -1,
       how: "requester lookup is Linux and darwin only")
 
@@ -2785,8 +2825,16 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
     var lease: RunQuotaLease
     try:
       session = client.registerSession("nix-daemon build", clientVersion)
+      # THIS HOLDER STANDS IN FOR THE BUILD IN THE LEASE FILE from the grant
+      # on (`withRequesterRecord`): the worker builds as soon as the claim is
+      # confirmed, which is before the lease is marked as the build's, and a
+      # daemon lost in between must leave the next one charging the lease
+      # while this holder -- which lives as long as the build -- lives. The
+      # daemon serving this request is unaffected: the lease stays granted
+      # and goes with this connection, so a holder the hook kills still
+      # leaves nothing tied to the worker.
       let request = resourceRequest(options.label, milliCpu(options.cpuMilli),
-        bytes(options.memoryBytes))
+        bytes(options.memoryBytes)).withRequesterRecord()
       lease = session.requestLeaseWaiting(request,
         pollMillis = HolderGrantPollMillis, cancelled = cancelled)
     except CatchableError as failure:

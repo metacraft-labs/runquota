@@ -59,7 +59,10 @@
 ## needs a connection whose peer credentials name another user. This file
 ## starts that daemon inside a USER NAMESPACE (`unshare --user`) that maps this
 ## user's uid to itself and maps namespace uid 0 to a subordinate uid from
-## `/etc/subuid` (through the setuid-capable `newuidmap`). The "intruder" is
+## `/etc/subuid` (through the setuid-capable `newuidmap`, which refuses a
+## real gid other than the account's primary group, so `unshare` is started
+## under `sg <primary group>` when this session's gid differs, through
+## `tests/support/user_namespaces.underPrimaryGroup`). The "intruder" is
 ## this same test binary, re-executed with `nsenter --user` into that
 ## namespace, where it runs as namespace uid 0 -- a different kernel uid. The
 ## daemon reads both connections' credentials with `SO_PEERCRED` and sees two
@@ -98,7 +101,7 @@
 
 when defined(posix):
   import std/[json, monotimes, net, os, osproc, posix, streams, strtabs, strutils,
-    times, unittest]
+    tempfiles, times, unittest]
 
   import runquota_client
   import runquota_codec
@@ -107,6 +110,7 @@ when defined(posix):
   import runquota_protocol
   import daemon_binary
   import private_daemon_fixture
+  import user_namespaces
 
   const
     IntruderSocketEnv = "RUNQUOTA_TEST_INTRUDER_SOCKET"
@@ -208,6 +212,9 @@ when defined(posix):
       daemon: Process
       env: StringTableRef
       saved: seq[tuple[key: string, had: bool, value: string]]
+      ownsRoot: bool
+        ## `root` was made in `/tmp` (`namespaceScratchDir`) and is removed
+        ## with the fixture.
 
   proc saveAndSet(fixture: var Fixture; key, value: string) =
     fixture.saved.add((key, existsEnv(key), getEnv(key)))
@@ -233,14 +240,39 @@ when defined(posix):
     writeFile(root / "host.toml", HostConfigHead &
       (if admission.len > 0: "[admission]\n" & admission else: ""))
 
+  proc namespaceScratchDir(tag: string): string =
+    ## The scratch root of a daemon in the second-uid namespace, which the
+    ## intruder (namespace root, a subordinate uid) reaches through its
+    ## owner-only mode by `CAP_DAC_OVERRIDE` in that namespace. The kernel
+    ## grants that over an inode only when BOTH its owner and its group are
+    ## mapped there (`capable_wrt_inode_uidgid`), and the namespace maps only
+    ## this account's uid and primary gid. A session with another real gid
+    ## creates files in that gid -- the `scratchDir` root and, under
+    ## `nix develop`, the 0700 TMPDIR above it -- so the root is made in
+    ## `/tmp` (sticky, searchable by all) and given the primary group.
+    result = createTempDir(tag, "", "/tmp")
+    setFilePermissions(result, {fpUserRead, fpUserWrite, fpUserExec})
+    if chown(result.cstring, Uid(high(uint32)), Gid(primaryGroupId())) != 0:
+      let why = $strerror(errno)
+      removeDir(result)
+      prerequisite false, "cannot give " & result & " this account's " &
+        "primary group " & $primaryGroupId() & " (" & why & "); the " &
+        "second-uid namespace maps no other gid"
+
   proc startFixture(tag: string; extra: openArray[string] = [];
                     launcher: seq[string] = @[]; slots = HostSlots;
-                    admission = ""): Fixture =
+                    admission = ""; primaryGroup = false): Fixture =
     ## A private daemon with a `slots`-slot CPU budget (4 by default).
     ## `launcher`, when given, is the command the daemon is started under
     ## (`unshare ...`); `admission`, when given, is the body of the host
-    ## file's `[admission]` table, read at start.
-    result.root = scratchDir(tag)
+    ## file's `[admission]` table, read at start. `primaryGroup` starts the
+    ## launcher under the account's primary group (`launchOwned`) and makes
+    ## the root where that namespace can reach it (`namespaceScratchDir`).
+    if primaryGroup:
+      result.root = namespaceScratchDir(tag)
+      result.ownsRoot = true
+    else:
+      result.root = scratchDir(tag)
     result.socket = result.root / "rq.sock"
     result.env = privateEnv(result.socket)
     cleanGroupEnv(result.env)
@@ -250,7 +282,7 @@ when defined(posix):
       @["--cpu-milli", $(slots * SlotMilli),
         "--memory-bytes", $(4096'u64 * MiB)] & @extra)
     result.daemon = launchOwned(result.root, result.socket, result.env, args,
-      launcher, what = "the private daemon")
+      launcher, what = "the private daemon", primaryGroup = primaryGroup)
     # The in-process clients read their endpoint from the environment, as
     # every RunQuota client does.
     result.saveAndSet("RUNQUOTA_ENDPOINT_SCOPE", "private")
@@ -261,6 +293,9 @@ when defined(posix):
   proc stopFixture(fixture: var Fixture) =
     fixture.restoreEnv()
     stopOwned(fixture.daemon)
+    if fixture.ownsRoot:
+      try: removeDir(fixture.root)
+      except CatchableError: discard
 
   proc party(fixture: Fixture; name: string;
              group: SessionGroupDeclaration): Party =
@@ -345,6 +380,61 @@ when defined(posix):
   # -------------------------------------------------------------------------
   # The second uid
   # -------------------------------------------------------------------------
+
+  proc twoRangeMapArgs(uid, subUid, gid, subGid: int64): seq[string] =
+    ## The namespace of the second-uid case: this user's uid and gid mapped
+    ## to themselves, and namespace id 0 to a subordinate id.
+    @["--user",
+      "--map-users=" & $uid & ":" & $uid & ":1",
+      "--map-users=0:" & $subUid & ":1",
+      "--map-groups=" & $gid & ":" & $gid & ":1",
+      "--map-groups=0:" & $subGid & ":1"]
+
+  proc twoRangesUnmapped(unshareExe: string;
+                         uid, subUid, gid, subGid: int64): string =
+    ## "" when `unshareExe` maps BOTH ranges of `twoRangeMapArgs`, otherwise
+    ## the map it did write. util-linux before 2.40 keeps only the last
+    ## `--map-users` and the last `--map-groups`: this user's own uid is then
+    ## unmapped, the daemon reads it back as the overflow uid 65534 and the
+    ## namespace's root cannot reach this binary, which says nothing about
+    ## the daemon (GitHub's hosted ubuntu-24.04, util-linux 2.39.3). The dev
+    ## shell supplies an `unshare` that maps both.
+    ##
+    ## The probe starts `unshare` exactly as the case does, under the
+    ## account's primary group (`underPrimaryGroup`), so a session with
+    ## another real gid is judged on the maps and not on `newuidmap(1)`'s
+    ## refusal of that gid; a session that cannot switch is named as such.
+    let probe = underPrimaryGroup(@[unshareExe] & twoRangeMapArgs(uid,
+      subUid, gid, subGid) & @["--", "cat", "/proc/self/uid_map",
+      "/proc/self/gid_map"])
+    if probe.refused.len > 0:
+      return probe.refused
+    var output = ""
+    var code = -1
+    try:
+      let p = startProcess(probe.command[0], args = probe.command[1 .. ^1],
+        options = {poStdErrToStdOut, poUsePath})
+      output = p.outputStream.readAll()
+      code = p.waitForExit()
+      p.close()
+    except OSError as e:
+      output = e.msg
+    var rows: seq[seq[string]] = @[]
+    for line in output.splitLines():
+      let fields = line.splitWhitespace()
+      if fields.len == 3: rows.add(fields)
+    let wanted = @[@[$uid, $uid, "1"], @["0", $subUid, "1"],
+      @[$gid, $gid, "1"], @["0", $subGid, "1"]]
+    var missing = false
+    for row in wanted:
+      if row notin rows: missing = true
+    if code == 0 and not missing:
+      return ""
+    unshareExe & " " & twoRangeMapArgs(uid, subUid, gid, subGid).join(" ") &
+      " exited " & $code & " and wrote " &
+      output.strip().splitLines().join(" | ") &
+      " (util-linux before 2.40 keeps only the last --map-users and " &
+      "--map-groups; run the suite in the dev shell, whose unshare maps both)"
 
   proc subordinateUidStart(): int64 =
     ## The first subordinate uid `/etc/subuid` grants this user, or -1.
@@ -642,7 +732,11 @@ when defined(posix):
       let subUid = subordinateUidStart()
       let subGid = subordinateGidStart()
       let uid = int64(getuid())
-      let gid = int64(getgid())
+      # The gid the namespace maps to itself is the one its `unshare` runs
+      # with: the account's primary group, which `underPrimaryGroup`
+      # switches to when this session's real gid differs (`newuidmap(1)`
+      # refuses any other).
+      let gid = int64(primaryGroupId())
       if defined(macosx):
         # CAPABILITY RECORD, not a pass for the second uid. macOS has no user
         # namespaces: a connection from another kernel uid needs root, which
@@ -681,15 +775,30 @@ when defined(posix):
           unshareExe & " nsenter=" & nsenterExe & " subuid=" & $subUid &
           " subgid=" & $subGid & ")"
         check false
+      elif (let refused = userNamespaceUnavailable(); refused.len > 0):
+        # Everything is installed, but the kernel will not give this user a
+        # usable namespace: on such a host the daemon reads the intruder as
+        # the overflow uid and `nsenter` cannot execute this binary, which
+        # says nothing about the daemon. Name the prerequisite instead.
+        echo "  PREREQUISITE MISSING (a second uid needs a user namespace): " &
+          refused
+        check false
+      elif (let unmapped = twoRangesUnmapped(unshareExe, uid, subUid, gid,
+                                             subGid); unmapped.len > 0):
+        echo "  PREREQUISITE MISSING (a second uid needs both id ranges " &
+          "mapped): " & unmapped
+        check false
       else:
-        var fixture = startFixture("sgauid", launcher = @[unshareExe,
-          "--user",
-          "--map-users=" & $uid & ":" & $uid & ":1",
-          "--map-users=0:" & $subUid & ":1",
-          "--map-groups=" & $gid & ":" & $gid & ":1",
-          "--map-groups=0:" & $subGid & ":1",
-          "--"])
+        var fixture = startFixture("sgauid", launcher = @[unshareExe] &
+          twoRangeMapArgs(uid, subUid, gid, subGid) & @["--"],
+          primaryGroup = true)
         defer: stopFixture(fixture)
+        # The intruder enters the namespace by the daemon's pid. Under
+        # `sg` that pid must still be the `unshare` that became the daemon
+        # (`exec`, no fork): a pid in this namespace would let `nsenter`
+        # join our own, and the case would measure nothing.
+        check expandSymlink("/proc/" & $fixture.daemon.processID &
+          "/ns/user") != expandSymlink("/proc/self/ns/user")
         let deadline = unixMillisNow() + 600_000'u64
         let owner = fixture.party("owner", group("sga-owned",
           sessionPriorityNormal, deadline))

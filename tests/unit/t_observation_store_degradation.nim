@@ -1,4 +1,4 @@
-## M9 gate, clause 4 (store half), and OS-4: a deliberately truncated or
+## Degrade, never fail (store half): a deliberately truncated or
 ## corrupted store degrades to no capture with a clear report.
 ##
 ## The "and a build over it still SUCCEEDS" half of the clause cannot be
@@ -312,7 +312,7 @@ suite "observation_store_degradation":
 
   test "a live store can be copied and the copy stands alone":
     # docs/database.md requires backup and restore to be stated before this
-    # becomes a stable boundary. M15 gates them properly; this is the
+    # becomes a stable boundary. The retention and backup tests gate them properly; this is the
     # primitive and the evidence that it produces a usable database.
     let dir = scratchDir("backup")
     defer:

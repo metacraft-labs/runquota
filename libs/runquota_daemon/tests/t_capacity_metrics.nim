@@ -134,9 +134,8 @@ suite "labels":
     check "\xff" notin json
 
 suite "host memory level":
-  # The memory-heavy grant rule's last sample (reprobuild-pm
-  # `spec/Build-Engine-And-Scheduler.md` § "Memory pressure feedback": the
-  # warning and critical levels differ in what status and metrics report).
+  # The memory-heavy grant rule's last sample (the warning and critical
+  # levels differ in what status and metrics report).
   test "a sample is exported with its level, and nothing before one":
     # Fails when the gauges are not rendered, or rendered before a sample.
     var ledger: CapacityLedger

@@ -10,8 +10,7 @@ The full-word random population introduced at `dda957b` is a possible cost:
 the memory arm makes nine 4-GiB allocations, calling `next(random)` once per
 64-bit word. The log does not yet locate the delay inside that arm.
 
-[Observation Store M11](../../reprobuild-specs/RunQuota-Observation-Store.md)
-requires measured foreign-load attribution. Keep the full allocation, all
+The observation store requires measured foreign-load attribution. Keep the full allocation, all
 cycles, assertions and the 600-second limit. Compare the actual fixture with
 timed allocation boundaries and a bulk system-random fill, through the same
 monitored recipe and compiler. A bulk fill must still touch every byte with

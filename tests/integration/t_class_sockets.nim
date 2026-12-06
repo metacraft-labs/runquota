@@ -45,6 +45,17 @@
 ##   wider mode and the default group; skipping the group change leaves the
 ##   default group and fails the `lstat` assertion.
 ##
+## * `the accounts resolve by name in a fresh process` -- inside the
+##   accounts host, a process started after the accounts were arranged (as
+##   the daemon is), resolves every account
+##   and group of the table by name to its number through the C library.
+##   Mutation: not hiding the host's nscd (`prepareAccounts`) leaves the
+##   accounts unresolved on a host that runs nscd; `prepareAccounts`' own
+##   check then fails every scenario naming them, and without that check
+##   every other scenario reports a daemon refusing `socket-group = "ci"`.
+##   The case prints whether this host has an nscd socket directory; on a
+##   host without one the mutation is not visible here.
+##
 ## HOW IT RUNS. The suite (this process, the invoking user) re-executes this
 ## binary as the root of a user namespace (`enterAccountsHost`), which
 ## creates the accounts and runs one scenario: a real `runquotad` as `rqd`,
@@ -61,7 +72,7 @@
 import ../support/reasoned_skip
 
 when defined(linux):
-  import std/[json, os, osproc, posix, sets, streams, strtabs,
+  import std/[json, os, osproc, posix, sequtils, sets, streams, strtabs,
     strutils, tables, tempfiles, times, unittest]
 
   import runquota_client
@@ -70,11 +81,13 @@ when defined(linux):
   import runquota_protocol
   import class_socket_accounts
   import daemon_binary
+  import user_namespaces
 
   const
     Head = "schema = \"runquota.host-config.v1\"\n"
     ClientRoleEnvVar = "RUNQUOTA_TEST_CLASS_SOCKET_CLIENT"
     PollRoleEnvVar = "RUNQUOTA_TEST_CLASS_SOCKET_POLL"
+    ResolveRoleEnvVar = "RUNQUOTA_TEST_CLASS_SOCKET_RESOLVE"
     BinariesEnvVar = "RUNQUOTA_TEST_CLASS_SOCKET_BIN"
     MiB = 1024'u64 * 1024'u64
 
@@ -291,12 +304,33 @@ when defined(linux):
     ## Start `runquotad` as the daemon's account; true once its endpoint and
     ## every path in `waitFor` exist, false when it exited first (its output
     ## is then in `daemonOutput`).
-    host.daemon = startAs(host.daemonAccount, host.bin / "runquotad",
-      host.daemonArguments(cpuMilli), host.baseEnv())
+    ##
+    ## ITS OUTPUT GOES TO A FILE, NOT A PIPE. Nothing reads the daemon's
+    ## output while it runs, and it logs every connection and reload: a
+    ## pipe fills at 64 KiB, the daemon then blocks in `write(2)` with the
+    ## reload it is answering still open, and the scenario waits on that
+    ## reload forever (`class_sockets_created_as_declared` reloads 80
+    ## times). A file has no reader to wait for. `sh` opens it as the
+    ## daemon's account and `exec`s the daemon, so `host.daemon` is the
+    ## daemon's own pid for `running` and `terminate`. The log's path is
+    ## an argument (`$1`), not part of the script, so no character in it
+    ## needs quoting. The log is read on a timeout too, so a daemon that
+    ## never becomes ready is reported with what it said.
+    let log = host.root / "daemon.log"
+    writeFile(log, "")
+    chownTo(log, host.daemonAccount)
+    let sh = findExe("sh")
+    if sh.len == 0:
+      raise newException(OSError, "no `sh` on PATH to start runquotad with " &
+        "its output in a file")
+    var args = @["-c", "log=$1; shift; exec \"$@\" >>\"$log\" 2>&1", "sh",
+      log, host.bin / "runquotad"]
+    args.add(host.daemonArguments(cpuMilli))
+    host.daemon = startAs(host.daemonAccount, sh, args, host.baseEnv())
     let deadline = epochTime() + 30.0
     while epochTime() < deadline:
       if not host.daemon.running:
-        host.daemonOutput = host.daemon.outputStream.readAll()
+        host.daemonOutput = readFile(log)
         return false
       var info: Stat
       var ready = lstat(host.socket.cstring, info) == 0
@@ -306,6 +340,7 @@ when defined(linux):
       if ready:
         return true
       sleep(20)
+    host.daemonOutput = readFile(log)
     false
 
   proc stopDaemon(host: var Host) =
@@ -700,6 +735,39 @@ when defined(linux):
     expect gpuAfter.mode == gpuBefore.mode and
       gpuAfter.groupGid == gpuBefore.groupGid, "class-gpu.sock is unchanged"
 
+  proc resolveRole(): int =
+    ## The resolve role: look every account and group up by name, as a
+    ## process started after the accounts host was arranged, and print what
+    ## did not resolve.
+    let problems = resolutionProblems()
+    for problem in problems:
+      echo "unresolved " & problem
+    echo "resolved problems=" & $problems.len
+    0
+
+  proc scenarioAccountsResolve() =
+    ## A fresh process resolves the accounts by name, as the daemon must.
+    # The directory stays (hidden under an empty one), so it tells whether
+    # the host runs nscd; its socket must not be visible in it.
+    # `lstat`, not `fileExists`: a socket is not a regular file.
+    var info: Stat
+    let hostNscd = NscdSocketDirs.anyIt(dirExists(it))
+    let nscd = NscdSocketDirs.anyIt(lstat(cstring(it / "socket"), info) == 0)
+    echo "  this host has an nscd socket directory: " & $hostNscd &
+      "; its socket is visible inside: " & $nscd
+    var env = newStringTable(modeCaseSensitive)
+    env["PATH"] = getEnv("PATH")
+    env[ResolveRoleEnvVar] = "1"
+    let exe = getAppFilename()
+    let process = startAs(RootAccount, exe, [], env)
+    let output = process.outputStream.readAll()
+    let code = process.waitForExit()
+    process.close()
+    echo "  fresh process: " & oneLine(output)
+    expect code == 0 and "resolved problems=0" in output,
+      "every account and group resolves by name in a fresh process"
+    expect not nscd, "no nscd socket is visible inside the accounts host"
+
   proc insideMain(scenario: string): int =
     ## The accounts host's root: arrange the accounts, run one scenario.
     echo "RAN ON: " & accountsPlatform()
@@ -713,6 +781,7 @@ when defined(linux):
       of "created_as_declared": scenarioCreatedAsDeclared()
       of "root_daemon_restarts": scenarioRootDaemonRestarts()
       of "refused_reload_changes_nothing": scenarioRefusedReloadChangesNothing()
+      of "accounts_resolve": scenarioAccountsResolve()
       else: failures.add("unknown scenario " & scenario)
     except CatchableError as error:
       failures.add("the scenario raised: " & error.msg)
@@ -729,6 +798,8 @@ when defined(linux):
     quit(clientRole())
   if existsEnv(PollRoleEnvVar):
     quit(pollRole())
+  if existsEnv(ResolveRoleEnvVar):
+    quit(resolveRole())
   if existsEnv(InsideEnvVar):
     quit(insideMain(getEnv(InsideEnvVar)))
 
@@ -739,6 +810,14 @@ when defined(linux):
     if unavailable.len > 0:
       echo "SKIPPED: two accounts cannot be arranged here: " & unavailable
       skip()
+    elif (let refused = userNamespaceUnavailable(["--mount"]);
+          refused.len > 0):
+      # The tools and the subordinate ids are there, but the kernel will not
+      # let this user use the namespace they are for. FAIL, naming it: a
+      # skip here would let a runner that restricts user namespaces (Ubuntu
+      # 23.10+ AppArmor) report the class sockets as untested-but-green.
+      echo "  PREREQUISITE MISSING: " & refused
+      check false
     else:
       let binaries = [daemonPath(), cliPath(), getAppFilename()].join(",")
       let (code, output) = enterAccountsHost(name,
@@ -759,6 +838,8 @@ when defined(linux):
       runScenario("root_daemon_restarts")
     test "a refused reload changes no class socket":
       runScenario("refused_reload_changes_nothing")
+    test "the accounts resolve by name in a fresh process":
+      runScenario("accounts_resolve")
 else:
   import std/unittest
 
@@ -768,7 +849,8 @@ else:
                  "shared_socket_refuses_class_claim",
                  "class_sockets_created_as_declared",
                  "a root daemon restarts over a class socket it gave away",
-                 "a refused reload changes no class socket"]:
+                 "a refused reload changes no class socket",
+                 "the accounts resolve by name in a fresh process"]:
       test name:
         # No two-account helper for this platform yet
         # (`tests/support/class_socket_accounts`).

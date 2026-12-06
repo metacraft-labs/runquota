@@ -1,14 +1,14 @@
 ## RunQuota's `Distribution` — the one definition every package format
 ## is produced from.
 ##
-## Reprobuild's `Distribution-And-Packaging.md` §6: "one source of truth
-## for package metadata, components, service wiring, and the runtime
-## contract; per-format producers only translate." This module is that
-## source of truth for RunQuota, and it lives in RUNQUOTA's repository
-## rather than in reprobuild's standard library, which is the shape §6
-## intends — "the layer is general and extensible (any project can
-## package with it)". Reprobuild packaging reprobuild is one consumer of
-## the producers, not a privileged path, and this file is the evidence:
+## Reprobuild's packaging layer keeps one source of truth for package
+## metadata, components, service wiring and the runtime contract, and its
+## per-format producers only translate it. This module is that source of
+## truth for RunQuota, and it lives in RUNQUOTA's repository rather than
+## in reprobuild's standard library, because the layer is general: any
+## project can package with it. Reprobuild packaging reprobuild is one
+## consumer of the producers, not a privileged path, and this file is the
+## evidence:
 ## it imports nothing from reprobuild except the packaging layer's
 ## public surface.
 ##
@@ -65,7 +65,7 @@ const
   WindowsStateDir* = r"C:\ProgramData\runquota"
     ## The same fact on Windows.
     ##
-    ## Reprobuild's M1 learned this one the hard way (its N22): the MSI
+    ## Reprobuild's own packaging learned this one the hard way: the MSI
     ## registered its cache service with the POSIX spelling, so `sc qc`
     ## answered `--root=/var/lib/repro-binary-cache` on a system with no
     ## such path. `ServiceDef.execArgs` is passed through VERBATIM by
@@ -188,8 +188,8 @@ proc runQuotaDaemonService*(targetOs: TargetOs): ServiceDef =
   ##
   ## ## `execArgs` IS EMPTY, deliberately
   ##
-  ## Reprobuild's cache service names its state root in `execArgs`, and
-  ## its M1 N22 is what happens when that string is right for POSIX and
+  ## Reprobuild's cache service names its state root in `execArgs`, and its
+  ## Windows service once broke because that string was right for POSIX and
   ## wrong for Windows. RunQuota does not need the argument at all: the
   ## daemon's compiled-in default IS already per-target
   ## (`runquota_observation_store/identity.nim`'s `hostWideStateDir`,
@@ -279,8 +279,8 @@ proc newRunQuotaDistribution*(version: string; targetOs: TargetOs;
   ## * SQLITE IS LOADED, NOT LINKED. RunQuota runs SQLite in process but
   ##   opens the library with `dlopen` at start-up rather than naming it on
   ##   the link line, deliberately: a library that cannot be loaded turns
-  ##   capture off and the daemon keeps granting leases (OS-4, "degrade,
-  ##   never fail"), where a linked one would stop the daemon from starting.
+  ##   capture off and the daemon keeps granting leases ("degrade, never
+  ##   fail"), where a linked one would stop the daemon from starting.
   ##   So it contributes nothing to any import table. See the dependency
   ##   note below for what the package says about it.
   ##
@@ -334,8 +334,8 @@ proc newRunQuotaDistribution*(version: string; targetOs: TargetOs;
     #
     # RunQuota's SQLite is the opposite case, and it is opposite by
     # design rather than by accident. `sqliteAvailable()` is a real
-    # branch with real behaviour behind it (OS-4: "degrade, never
-    # fail"): with no loadable SQLite library the daemon still binds its
+    # branch with real behaviour behind it ("degrade, never fail"):
+    # with no loadable SQLite library the daemon still binds its
     # endpoint, still admits and releases leases, still publishes its
     # aggregate table, and says on its own startup line that capture is
     # off. RunQuota's test runner carries

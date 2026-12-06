@@ -2,19 +2,16 @@
 ## for the ambient sampler, and the machine's descriptive facts for its
 ## hardware profile.
 ##
-## Normative specification: ``reprobuild-specs/RunQuota-Observation-Store.md``
-## §"`hosts` and `host_profiles`" and §"`ambient_samples`"; the milestone that
-## asks for exactly this is MP2 in ``RunQuota-Observation-Store.milestones.org``
-## ("The store's Windows backends land here: hardware detection and host-wide
-## sampling via the platform's own APIs").
+## These are the store's Windows backends: hardware detection for
+## ``host_profiles`` and host-wide sampling for ``ambient_samples``, via the
+## platform's own APIs.
 ##
 ## EVERY INTERFACE HERE IS DOCUMENTED AND NEEDS NO PRIVILEGE, and every one is
 ## host-wide. Nothing inspects a process tree: the daemon is a lease authority
-## and the ambient split is derived by difference (the specification's
-## "Therefore:" list), so the only per-process figure anywhere near this file
+## and the ambient split is derived by difference (``ambient.nim``), so the only per-process figure anywhere near this file
 ## is the process count PDH already aggregates.
 ##
-## NOTHING HERE RAISES, for OS-4's reason: a question the machine will not
+## NOTHING HERE RAISES, because observation degrades and never fails: a question the machine will not
 ## answer yields an empty string, a zero or an ``ok = false``, and the callers
 ## turn that into the documented ``unknown`` or an unavailable reading.
 
@@ -166,7 +163,7 @@ proc systemCpuMillis*(busy, total: var int64): bool =
 # dynamic range in every non-realtime priority class, and the previous
 # priority is restored immediately. The raised window is the bracket alone --
 # two clock reads around one system call, well under a millisecond -- so what
-# the reader takes from the host it is measuring is negligible, which is OS-1.
+# the reader takes from the host it is measuring is negligible: observation must not perturb.
 # No privilege is needed for it. With it, a whole `readHostLoad` on the same
 # saturated host took 12-21 ms, most of that the PDH collection, where it
 # had taken 0.7-14 s.

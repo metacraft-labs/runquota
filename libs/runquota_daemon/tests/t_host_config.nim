@@ -91,8 +91,7 @@ suite "host config":
     check refusal("[pools]\ncompile = 0\n").contains("positive")
 
   test "a [pools] key outside the bare-key rule is refused, as config set refuses it":
-    # RunQuota-Host-Configuration.md, *Pools a build declares*, *Limitation*:
-    # the file's keys are bare TOML keys (`A-Z a-z 0-9 _ -`), so a pool whose
+    # The file's keys are bare TOML keys (`A-Z a-z 0-9 _ -`), so a pool whose
     # name has a `.` or `/` cannot be sized in the file. The reader used to
     # take whatever preceded the `=` as the pool name, so a hand edit sized
     # pools that `runquota config set` refuses to write.

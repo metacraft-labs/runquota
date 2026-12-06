@@ -1,12 +1,12 @@
-## M15 gate, the retention half: age and row-count bounds are enforced,
+## Retention: age and row-count bounds are enforced,
 ## pruning cascades to extension rows, and ``hosts`` / ``host_profiles``
 ## are never orphaned.
 ##
 ## The fourth retention clause — pruning is crash-safe under a KILLED
 ## process — is ``tests/integration/t_observation_store_retention_crash.nim``,
 ## because it needs a real signal delivered to a real process group and
-## nothing in-process can stand in for that. M12's atomicity check used an
-## induced constraint failure and its own record says plainly that this is
+## nothing in-process can stand in for that. The extension mechanism's
+## atomicity check used an induced constraint failure and its record says plainly that this is
 ## atomicity rather than crash recovery; the gate here asks for the other
 ## thing.
 ##
@@ -349,7 +349,7 @@ suite "observation_store_retention":
     check orphanage.checked
     check orphanage.orphans == 0
     check orphanage.extensionTablesChecked == @[alphaId, betaId]
-    # Every survivor's hardware still resolves, which is what OS-6 needs
+    # Every survivor's hardware still resolves, which is what hardware-qualified statistics need
     # and what a row count alone would not establish.
     check store.executionIds().len == 2
     check store.scalar("select count(*) from executions e join " &
@@ -428,7 +428,7 @@ suite "observation_store_retention":
     check seen.orphans == 7
 
   test "a store that is not open refuses retention rather than failing":
-    # OS-4 on this path too. Retention is housekeeping for capture, and
+    # Degrade, never fail, on this path too. Retention is housekeeping for capture, and
     # housekeeping that cannot run must not fail anything.
     let dir = scratchDir("closed")
     defer:

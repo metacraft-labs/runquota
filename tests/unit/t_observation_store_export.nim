@@ -1,4 +1,4 @@
-## M16 gate: an export records the policy that was applied to it,
+## Redaction on export: an export records the policy that was applied to it,
 ## command-line fragments / paths / branch names are redacted PER POLICY,
 ## and redaction happens at EXPORT and not at capture — a local store
 ## retains full detail.
@@ -8,7 +8,7 @@
 ## TO SATISFY BY ACCIDENT
 ## ---------------------------------------------------------------------
 ##
-## "The export does not contain ``/Users/zahary``" is satisfied by an
+## "The export does not contain ``/Users/alice``" is satisfied by an
 ## export that is EMPTY, TRUNCATED, or that never ran. Every absence
 ## asserted below is therefore paired with a POSITIVE CONTROL proving the
 ## artifact carries what it is for: per-table row counts equal to the
@@ -21,7 +21,7 @@
 ##
 ## "Redaction is at export, not at capture" is an absence about the OTHER
 ## database, and it passes trivially in any run that simply did not look at
-## the local store. It is asserted by digesting the local store with M15's
+## the local store. It is asserted by digesting the local store with the merge's
 ## canonical form BEFORE and AFTER an export and requiring equality, and
 ## then — because two unreadable stores also compare equal — by reading the
 ## originals back out of it through the library's own read path.
@@ -101,23 +101,23 @@ proc scratchDir(name: string): string =
 # ---------------------------------------------------------------------------
 
 const
-  secretAbsolutePath = "/Users/zahary/work/acme-payments/build/bin/repro"
+  secretAbsolutePath = "/Users/alice/work/acme-payments/build/bin/repro"
   secretRelativePath = "vendor/acme-invoicing/bin/linker"
-  secretWindowsPath = "C:\\Users\\zahary\\acme-billing\\build.log"
+  secretWindowsPath = "C:\\Users\\alice\\acme-billing\\build.log"
   secretHomePath = "~/src/acme-ledger/main.nim"
   secretWorkspace = "ws-acme-payments-prod"
   secretBranch = "feature/acme-launch"
   secretCommit = "9f1c2d3e4b5a69780f1e2d3c4b5a6978c0ffee11"
   secretProfile = "release-acme-payments"
   secretCommand = "nim-c:acme_settlement_engine"
-  secretExtPath = "/Users/zahary/work/acme-payments/src/settlement.nim"
+  secretExtPath = "/Users/alice/work/acme-payments/src/settlement.nim"
   secretExtBranch = "feature/acme-invoicing-v2"
-  secretCarriedPath = "/Users/zahary/work/acme-vendor/third_party/x.c"
+  secretCarriedPath = "/Users/alice/work/acme-vendor/third_party/x.c"
 
   # NOT in `everySecret`, because it is the one path an export does NOT
   # remove. It is placed in a KEY column and, verbatim, in an ordinary one,
   # so the limit is a measured pair rather than a sentence in a comment.
-  secretIdPath = "/Users/zahary/work/acme-keys/run-3"
+  secretIdPath = "/Users/alice/work/acme-keys/run-3"
 
   everySecret = [secretAbsolutePath, secretRelativePath, secretWindowsPath,
                  secretHomePath, secretWorkspace, secretBranch, secretCommit,
@@ -211,7 +211,8 @@ proc vendorSource(path: string): ObservationStore =
 
 proc buildLocalStoreOnce(dir, path: string): ObservationStore =
   ## The store a developer's machine accumulates: full detail, nothing
-  ## redacted, exactly as OS-3 and the "redact at export" rule require.
+  ## redacted, exactly as the immutable-rows rule and the "redact at export" rule
+  ## require.
   result = openObservationStore(path)
   doAssert result.captureEnabled, result.report
   doAssert result.insertHost(HostRow(hostId: localHost,
@@ -416,7 +417,7 @@ suite "observation_store_export":
     counts = default(RedactionCounts)
     let windows = redactPathsIn(secretWindowsPath, false, counts)
     check "C:" notin windows
-    check "zahary" notin windows
+    check "alice" notin windows
     check counts[rcPath] == 1
 
     counts = default(RedactionCounts)
@@ -577,7 +578,7 @@ suite "observation_store_export":
     # columns a reader would think to check.
     for secret in [secretAbsolutePath, secretWindowsPath, secretHomePath,
                    secretWorkspace, secretBranch, secretCommand,
-                   secretExtPath, secretCarriedPath]:
+                   secretExtPath, secretExtBranch, secretCarriedPath]:
       check not fileHolds(artifact, secret)
     # AND THE CONTROL FOR THAT SCAN: it finds them all in the local store,
     # so "not found" is a fact about the artifact rather than about the
@@ -644,10 +645,13 @@ suite "observation_store_export":
       inc redactedCommands
     check redactedCommands == 5
 
-    # THE PRODUCT'S OWN COLUMNS: the path inside one is redacted, because
-    # a text value is scannable; the BRANCH NAME beside it is not, because
-    # RunQuota may not interpret an extension column (OS-5). That hole is
-    # asserted rather than left to be discovered, and `strict` closes it.
+    # THE PRODUCT'S OWN COLUMNS are replaced WHOLE, every non-key text
+    # value of them, without being read: RunQuota may not interpret an
+    # extension column, so it cannot tell the branch name from the path
+    # beside it, and blindness at a trust boundary resolves to redaction
+    # (§"Redaction"). The path cells are therefore `extension` tokens, not
+    # `path` ones -- the wholesale rule runs before the path scan -- and the
+    # branch name, which no path scan would catch as one, is gone too.
     let labels = exported.readExtensionColumns(knownExtension,
       ["action_label", "branch_label", "log_path"])
     check labels.len == 3
@@ -655,13 +659,14 @@ suite "observation_store_export":
     var sawExtBranch = false
     var sawWindows = false
     for row in labels:
-      if row[0].startsWith(redactionTokenPrefix & "path:"):
+      if row[0] == redactionToken(rcExtension, secretExtPath):
         sawExtPath = true
-      if row[1] == secretExtBranch:
+      if row[1] == redactionToken(rcExtension, secretExtBranch):
         sawExtBranch = true
-      if row[2].startsWith(redactionTokenPrefix & "path:"):
+      if row[2] == redactionToken(rcExtension, secretWindowsPath):
         sawWindows = true
       check secretExtPath notin row[0]
+      check secretExtBranch notin row[1]
       check secretWindowsPath notin row[2]
     check sawExtPath
     check sawExtBranch
@@ -687,7 +692,7 @@ suite "observation_store_export":
     for row in executions:
       check row.termination == tExited
       check row.captureCompleteness == ccComplete
-      # OS-6's dimension survives the export: every execution still names
+      # The hardware dimension survives the export: every execution still names
       # the hardware profile it ran on, and it is the right one.
       check row.hostProfileId.isSome
       if row.hostId == localHost:
@@ -724,20 +729,100 @@ suite "observation_store_export":
     check report.counts[rcBranch] == 1
     check report.counts[rcWorkspace] == 1
     check report.counts[rcCommand] == 5
-    check report.counts[rcPath] >= 4
+    # The two absolute `tool` values (run one and run three). The paths in
+    # the extension rows are counted as `extension`, not `path`, because
+    # they are replaced wholesale before any scan.
+    check report.counts[rcPath] == 2
+    # Seven extension text cells (three on each of two rows, one on the
+    # third) and the one carried payload.
+    check report.counts[rcExtension] == 8
+    check rcExtension in report.categories
     check report.counts[rcRelativePath] == 0
     check report.counts[rcRevision] == 0
 
-    # ---- AND IT IS STILL IMMUTABLE: OS-3's trigger survived the export's
+    # ---- AND IT IS STILL IMMUTABLE: the immutability trigger survived the export's
     # trigger surgery. Asserted LAST because the refusal degrades this
     # handle — `execute` reads a `raise(abort)` that is not a constraint
     # violation as a store that has stopped working, which is the existing
-    # OS-4 behaviour and not this milestone's to change.
+    # degrade-never-fail behaviour and not this test's to change.
     check not exported.runStatement("update executions set exit_status = 9;")
     check "immutable" in exported.lastError.toLowerAscii
     check not exported.captureEnabled
     # The row did not move, which is what the refusal was for.
     check scalar(artifact, "select sum(exit_status) from executions;") == "0"
+
+  # -------------------------------------------------------------------
+  test "the default policy redacts extension text it cannot path-scan":
+    # §"Redaction": "Blindness at a trust boundary resolves to redaction."
+    # RunQuota may not interpret an extension column, so it cannot tell a
+    # branch name or a command line in one from an innocuous label; the
+    # SAFE policy -- the one an unqualified export selects -- therefore
+    # replaces every non-key text value of an `ext_` table wholesale, as it
+    # already does the carried payload. The two values below carry NO path
+    # separator on purpose: the path scanner cannot see them, so the only
+    # thing that can remove them is the wholesale rule this case pins.
+    const
+      slashlessBranch = "acme-release-train-q4"
+      slashlessCommand = "cc -O2 -c settlement_engine.c -o settlement_engine.o"
+    for value in [slashlessBranch, slashlessCommand]:
+      doAssert '/' notin value and '\\' notin value, value
+      for secret in everySecret:
+        doAssert value notin secret and secret notin value, value
+
+    let dir = scratchDir("default-ext")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let local = dir / "local.sqlite"
+    let store = buildLocalStore(dir, local)
+    # exec-4 has no extension row in the fixture, so this row is the only
+    # one carrying the two slashless values.
+    doAssert store.insertExtensionRow(knownDeclaration(), ExtensionRow(
+      hostId: localHost, executionId: "exec-4",
+      columns: @["action_label", "branch_label", "wall_millis", "weight"],
+      values: @[extText(slashlessCommand), extText(slashlessBranch),
+                extInt(4_242), extReal(0.75)])) == ewWritten, store.lastError
+    # The control that makes the absences below mean something: the local
+    # store holds both. Read through the library rather than scanned in the
+    # file, because the row was just written and may still be only in the
+    # write-ahead log; the `none` export below is the file-level control.
+    let localRows = store.readExtensionColumns(knownExtension,
+      ["execution_id", "action_label", "branch_label"])
+    check @["exec-4", slashlessCommand, slashlessBranch] in localRows
+
+    # ---- CONTROL: `none` carries both values verbatim.
+    let untouched = dir / "none.sqlite"
+    discard exportOf(local, untouched, rpNone)
+    check fileHolds(untouched, slashlessBranch)
+    check fileHolds(untouched, slashlessCommand)
+
+    # ---- `default` carries neither, anywhere in the file.
+    let artifact = dir / "default.sqlite"
+    let report = exportOf(local, artifact, rpDefault)
+    check rcExtension in report.categories
+    check rcExtension in activeCategories(rpDefault)
+    check not fileHolds(artifact, slashlessBranch)
+    check not fileHolds(artifact, slashlessCommand)
+
+    # Each cell is the wholesale extension token, the join keys are
+    # untouched, and the numbers beside them are intact.
+    let rows = readExtensionColumns(openObservationStore(artifact),
+      knownExtension, ["host_id", "execution_id", "action_label",
+                       "branch_label", "wall_millis", "weight"])
+    var found = 0
+    for row in rows:
+      if row[1] != "exec-4":
+        continue
+      inc found
+      check row[0] == localHost
+      check row[2] == redactionToken(rcExtension, slashlessCommand)
+      check row[3] == redactionToken(rcExtension, slashlessBranch)
+      check row[4] == "4242"
+      check row[5] == "0.75"
+    check found == 1
+    check scalar(artifact, "select wall_millis from " &
+      extensionTableName(knownExtension) &
+      " where execution_id = 'exec-4';") == "4242"
 
   # -------------------------------------------------------------------
   test "none really is none, and strict is strictly more than default":
@@ -760,7 +845,8 @@ suite "observation_store_export":
     check dumpWithout(untouched, exportManifestTable) ==
       dumpWithout(local, exportManifestTable)
 
-    # ---- `strict` ⊋ `default`, asserted on the four things that differ.
+    # ---- `strict` ⊋ `default`, asserted on the three things that differ:
+    # relative paths, the revision and the profile.
     let strict = dir / "strict.sqlite"
     let strictReport = exportOf(local, strict, rpStrict)
     for secret in everySecret:
@@ -787,11 +873,11 @@ suite "observation_store_export":
     check first.gitCommit.get == redactionToken(rcRevision, secretCommit)
     check first.profile.get == redactionToken(rcProfile, secretProfile)
     check second.tool == redactionToken(rcRelativePath, secretRelativePath)
-    # THE HOLE `default` LEAVES IS CLOSED HERE: the branch name in a
-    # product-owned column, which `default` cannot classify without
-    # interpreting an extension column, is gone. A NULL stays NULL —
-    # redacting an absence would invent a value the store deliberately
-    # records as never having been supplied.
+    # EXTENSION TEXT IS REDACTED WHOLE HERE AS UNDER `default`: it is not
+    # one of the differences, and is checked again so that `strict` cannot
+    # drift below `default` on it. A NULL stays NULL — redacting an absence
+    # would invent a value the store deliberately records as never having
+    # been supplied.
     let labels = strictStore.readExtensionColumns(knownExtension,
       ["branch_label"])
     check labels.len == 3
@@ -849,7 +935,7 @@ suite "observation_store_export":
     let local = dir / "local.sqlite"
     let store = buildLocalStore(dir, local)
 
-    # THE INSTRUMENT IS M15'S CANONICAL FORM: total over everything
+    # THE INSTRUMENT IS THE MERGE'S CANONICAL FORM: total over everything
     # observable, insensitive only to physical layout. If an export
     # rewrote so much as one cell of the local store, this moves.
     let before = canonicalDigest(local)
@@ -901,7 +987,7 @@ suite "observation_store_export":
 
     # TWO EXPORTS OF ONE STORE ARE THE SAME DATABASE. Without it a receiver
     # merging two shipments of the same history would count every row
-    # twice, which is OS-7 lost at the trust boundary rather than in the
+    # twice, which is idempotent merge lost at the trust boundary rather than in the
     # merge.
     let firstPath = dir / "first.sqlite"
     let secondPath = dir / "second.sqlite"
@@ -964,7 +1050,7 @@ suite "observation_store_export":
     check not fileExists(unwritable)
     check canonicalDigest(local) == digest
 
-    # NO SQLITE LIBRARY AT ALL — OS-4's condition, and the reason the
+    # NO SQLITE LIBRARY AT ALL — the degrade-never-fail condition, and the reason the
     # library is loaded at start-up rather than linked. Both entry points
     # have this arm and both must take it. The library is loaded once per
     # process, so the absence is arranged for a CHILD: this binary,

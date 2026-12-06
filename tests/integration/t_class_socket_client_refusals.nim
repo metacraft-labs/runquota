@@ -29,10 +29,9 @@
 ## scratch directory (`tests/support/private_daemon_fixture`).
 
 when defined(posix):
-  import std/[os, osproc, posix, strtabs, strutils, unittest]
+  import std/[os, posix, strtabs, strutils, unittest]
 
   import runquota_client
-  import daemon_binary
   import host_true_command
   import private_daemon_fixture
 
@@ -59,8 +58,12 @@ when defined(posix):
     local["RUNQUOTA_HANDSHAKE_TIMEOUT_MS"] = "1500"
     cli(local, ["run", "--", trueCommand()])
 
-  proc refused(result: tuple[code: int, output: string]; className: string;
-               socket: string) =
+  template refused(run: tuple[code: int, output: string]; className: string;
+                   socket: string) =
+    ## A template, not a proc: `check` must expand in the test's own body,
+    ## or a failed check prints beside an `[OK]` and fails only through the
+    ## exit code.
+    let result = run
     checkpoint result.output
     check result.code == StrictRefusalExitCode
     check "not running the command" in result.output
@@ -74,8 +77,11 @@ when defined(posix):
       defer: removeDir(root)
       let socket = root / "rq.sock"
       let env = privateEnv(socket)
-      # Nothing at all: no daemon, no class socket.
-      refused(runWithClass(env, "ci"), "ci", root / "class-ci.sock")
+      # Nothing at all: no daemon, no class socket. The hint names starting
+      # the daemon, not only the host file's say over who may claim.
+      let nothing = runWithClass(env, "ci")
+      refused(nothing, "ci", root / "class-ci.sock")
+      check "runquota daemon start" in nothing.output
       # An invalid class.
       refused(runWithClass(env, "c i"), "c i", "")
       # A class socket path too long for the platform.

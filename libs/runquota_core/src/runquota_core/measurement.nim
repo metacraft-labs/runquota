@@ -57,11 +57,22 @@ type
     measurePressureReports = "pressure-reports"
       ## Client: build-wait pressure counters, sent to the daemon.
     measureSizingData = "sizing-data"
-      ## Client: the memory profile, the tree's IO bytes and the `after`
-      ## declarations sizing replay needs. Project and entry point are
+      ## Client: the memory profile and the `after` declarations sizing
+      ## replay needs. The tree's IO bytes are not behind it: every finish
+      ## carries them, from the wait the launcher performs anyway. Project and entry point are
       ## declarations made once per session and are not behind it.
     measureMetricsExport = "metrics-export"
       ## Daemon: the periodic metrics text file for capacity tools.
+    measureIoPressure = "io-pressure"
+      ## Daemon: the host I/O pressure signal behind the I/O admission gate
+      ## (Linux PSI `some` avg10 of `/proc/pressure/io`, the macOS IOKit
+      ## block-storage busy share, Windows `% Idle Time`). Off, the signal
+      ## is never read and the I/O gate holds nothing.
+    measureIoSeries = "io-series"
+      ## Client: the tree's I/O series (bytes per profile interval) and its
+      ## block-I/O wait, read beside the CPU reading at the profile cadence
+      ## (one `/proc/<pid>/io` read per member on Linux), sent with the
+      ## finish and folded into the learned I/O class.
 
   MeasurementSide* = enum
     ## Where a measurement is taken, and therefore where its switch is read.
@@ -110,13 +121,22 @@ const
       implemented: true, defaultOn: false),
     # IMPLEMENTED (Linux, macOS), AND OFF BY DEFAULT until the overhead gate passes
     # with it on: the launcher reads its tree at the profile cadence for a
-    # memory profile, reads the root's IO counters once at its exit, and
-    # Reprobuild sends each action's `after` list.
+    # memory profile, and Reprobuild sends each action's `after` list. (The
+    # root's IO counters, read once at its exit, are no longer behind it.)
     measureSizingData: MeasurementInfo(side: measuredByClient,
       implemented: true, defaultOn: false),
     # IMPLEMENTED, AND OFF BY DEFAULT: the daemon writes the file only
     # where `runquotad --metrics-textfile PATH` names one.
     measureMetricsExport: MeasurementInfo(side: measuredByDaemon,
+      implemented: true, defaultOn: false),
+    # IMPLEMENTED, AND OFF BY DEFAULT until the overhead gate passes with
+    # it on: one file or counter read per admission pass that has an
+    # I/O-heavy request to judge, at most every 500 ms.
+    measureIoPressure: MeasurementInfo(side: measuredByDaemon,
+      implemented: true, defaultOn: false),
+    # IMPLEMENTED, AND OFF BY DEFAULT until the overhead gate passes with
+    # it on: one more read per member per profile interval.
+    measureIoSeries: MeasurementInfo(side: measuredByClient,
       implemented: true, defaultOn: false),
   ]
 

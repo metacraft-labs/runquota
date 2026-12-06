@@ -1,10 +1,10 @@
 ## A canonical, layout-independent rendering of a whole observation store.
 ##
 ## WHY THIS MODULE EXISTS, AND WHY IT IS NOT AN ORNAMENT.
-## ``reprobuild-specs/RunQuota-Observation-Store.md`` §"Merge And The
-## Company-Wide Knowledge Base" requires that merging the same source
+## The store's merge contract requires that merging the same source
 ## twice, or two sources in either order, "MUST produce the same
-## database". The M15 gate spells that as *byte-identical* databases.
+## database", and its acceptance gate spells that as *byte-identical*
+## databases.
 ##
 ## **A SQLite file cannot carry that claim, and pretending otherwise would
 ## be the weaker answer rather than the stronger one.** Every spine table
@@ -48,8 +48,8 @@
 ## RunQuota reads extension columns HERE the way it reads them nowhere
 ## else, and it is still not interpreting them: the column names arrive
 ## from ``pragma_table_info`` on the database in front of it, never from
-## this source file, and the values are hashed as opaque bytes. OS-5
-## forbids RunQuota from having an opinion about what an extension column
+## this source file, and the values are hashed as opaque bytes. The
+## opaque-extensions rule forbids RunQuota from having an opinion about what an extension column
 ## MEANS; carrying and comparing it without one is the whole job.
 
 import std/[algorithm, os, strutils, tables]

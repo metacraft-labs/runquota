@@ -8,8 +8,11 @@
 ## `acquire -- CMD` and `jobserver` print `memory cap not enforced: <why>` on
 ## stderr as the command starts, as an unenforceable `--cap` does, and the
 ## command still runs. `RUNQUOTA_MEMORY_CAP=1G` makes a cap apply with no
-## host file; with `RUNQUOTA_MEMORY_CAP=none` nothing applies and nothing is
-## said. With the variable unset and no host file, the platform default
+## host file, and `RUNQUOTA_MEMORY_CAP=kill` applies the grant's own cap;
+## with `RUNQUOTA_MEMORY_CAP=none` nothing applies and nothing is
+## said. With `RUNQUOTA_MEMORY_CAP=advisory` the grant's cap applies in
+## advisory mode, which asks for no enforcement, so an unplaced tree is not
+## reported as "not enforced" either. With the variable unset and no host file, the platform default
 ## applies, narrowed for the launch: on macOS a cap applies (advisory for
 ## the derived command id these launches have), and on Linux, where
 ## placement is off, the default is off and nothing is said -- a default the
@@ -22,7 +25,8 @@
 ## enclosing unit being safe on a host where this arm runs.
 ##
 ## Falsifying mutations: `memoryCapNotEnforced` answering "" -- every
-## launcher then runs the uncapped tree with nothing said; the Linux default
+## launcher then runs the uncapped tree with nothing said; the note not
+## checking the mode -- the advisory row then says "not enforced"; the Linux default
 ## not following placement -- the silent arm then says "not enforced"; the
 ## derived-key rule dropped -- the derived arm is then kill.
 ##
@@ -66,6 +70,28 @@ when defined(posix):
         else:
           check "runquota " & verb & ": memory cap not enforced: " in
             capped.output
+        # The grant's own cap in kill mode, the caller's choice: not
+        # enforced, so said. The control for the advisory row below: the
+        # same grant carries a cap, so the advisory silence is not a grant
+        # with nothing in it.
+        let killed = cli(daemon.withCap("kill"), args)
+        checkpoint(killed.output)
+        check killed.code == 0
+        check "ran" in killed.output
+        when defined(macosx):
+          check "memory cap not" notin killed.output
+        else:
+          check "runquota " & verb & ": memory cap not enforced: " in
+            killed.output
+        # The same cap in advisory mode, the caller's choice: advisory asks
+        # for no enforcement, so a launcher that cannot place the tree has
+        # nothing to report. Before, every leased step of a caller that
+        # chose advisory on a host without a cgroup root printed the note.
+        let advisory = cli(daemon.withCap("advisory"), args)
+        checkpoint(advisory.output)
+        check advisory.code == 0
+        check "ran" in advisory.output
+        check "memory cap not" notin advisory.output
         # The cap ruled out for the run: nothing to enforce, nothing said.
         let uncapped = cli(daemon.withCap("none"), args)
         checkpoint(uncapped.output)

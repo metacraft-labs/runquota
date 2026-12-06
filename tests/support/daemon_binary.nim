@@ -32,10 +32,8 @@
 ## unwind: no `finally`, no `defer` runs. A test that had already started a
 ## `runquotad` and was then refused the CLI exited with the daemon still
 ## running, reparented and holding its endpoint; leftover `runquotad.exe`
-## processes accumulated on a Windows host that way (reprobuild-pm
-## `issues/2026-11-16-daemon-binary-staleness-guard-quits-after-a-caller-already-spawned-a-daemon.md`,
-## the same shape as the `unittest.require` hazard `unwinding_require`
-## answers). A refusal now raises `AppBinaryUnusable`, a `CatchableError`:
+## processes accumulated on a Windows host that way (the same shape as the
+## `unittest.require` hazard `unwinding_require` answers). A refusal now raises `AppBinaryUnusable`, a `CatchableError`:
 ## every enclosing `finally` stops what the test started, and unittest's
 ## per-test handler reports the test failed with the message, so nothing is
 ## lost in reporting. And `daemonPath()` checks the CLI as well, so the usual

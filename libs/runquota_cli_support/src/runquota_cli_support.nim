@@ -1,4 +1,4 @@
-import std/[json, options, os, osproc, strutils, times]
+import std/[json, monotimes, options, os, osproc, strutils, times]
 
 import runquota_client
 import runquota_client/pressure_text
@@ -9,9 +9,11 @@ import runquota_process
 # `connectDefault` ambiguous against `runquota_client`'s, which is the
 # transport-level one no CLI path should reach for.
 from runquota_ipc import defaultEndpoint, defaultStatsTablePath
+import runquota_ipc/daemon_pin
 import runquota_protocol
 import runquota_stats_table
 import runquota_cli_support/stats
+import runquota_cli_support/stop_wait
 import runquota_cli_support/config
 import runquota_cli_support/nix_hook
 import runquota_cli_support/run_command
@@ -39,6 +41,7 @@ proc renderUsage*(programName: string): string =
     "  " & programName & " sessions --json\n" &
     "  " & programName & " leases --json\n" &
     "  " & programName & " topology --json\n" &
+    "  " & programName & " estimates --json\n" &
     "  " & programName & " observations --json\n" &
     "  " & programName & " explain SESSION_ID\n" &
     "  " & programName & " daemon start [RUNQUOTAD_ARG...]\n" &
@@ -48,6 +51,10 @@ proc renderUsage*(programName: string): string =
     "    the daemon exits once no client is connected to it; it cuts off no\n" &
     "    build in flight. --wait waits for the exit (exit 3 on timeout)\n" &
     "  " & programName & " daemon status\n" &
+    "  " & programName & " daemon pin [RUNQUOTAD | --clear]\n" &
+    "    pins the runquotad every session of this user starts (POSIX): repro\n" &
+    "    reads it after RUNQUOTAD_BIN and before PATH. With no argument,\n" &
+    "    prints the pin; --clear removes it\n" &
     "  " & programName & " session set GROUP [--priority urgent|high|normal|low]\n" &
     "      [--cache-deadline YYYY-MM-DDTHH:MM:SSZ|none | --cache-ttl SECONDS]\n" &
     "    change a session group's priority or prompt-cache deadline; only the\n" &
@@ -91,11 +98,13 @@ proc renderUsage*(programName: string): string =
     "    column is on the row, so jq does the ranking, percentiles and diffing.\n" &
     "    stats exit codes: 0 rows returned, 3 no answer (no-data/unknown-key/\n" &
     "    no-rows-in-scope), 4 no instrument (capture-off/daemon-unreachable/denied)\n" &
-    "  " & programName & " run [--width N|MIN:PREF] [--stats-key KEY] [--project P] [--entry-point E] [--adapter NAME|none|list] [--cap] [--verbose] -- COMMAND [ARG...]\n" &
+    "  " & programName & " run [--width N|MIN:PREF] [--stats-key KEY] [--expect-mem SIZE] [--io-class CLASS] [--project P] [--entry-point E] [--adapter NAME|none|list] [--cap] [--verbose] -- COMMAND [ARG...]\n" &
     "    runs COMMAND under a CPU lease and passes the grant to it through an\n" &
     "    adapter (nim, go, nextest, nix, pnpm, yarn, playwright; --adapter list);\n" &
     "    --cap holds the tree to the granted width (Linux cgroup cpu.max; said\n" &
-    "    on stderr where it cannot be enforced). Exits with the command's\n" &
+    "    on stderr where it cannot be enforced); --expect-mem SIZE admits a\n" &
+    "    key with no learned memory figure at SIZE (a hint, never a cap; the\n" &
+    "    learned figure governs once there is one). Exits with the command's\n" &
     "    status, 2 on bad arguments, 1 when no lease was granted, 127 when it\n" &
     "    cannot start\n" &
     "  " & programName & " jobserver [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--project P] [--entry-point E] [--verbose] -- COMMAND [ARG...]\n" &
@@ -103,7 +112,7 @@ proc renderUsage*(programName: string): string =
     "    of N-1 tokens for an N-slot grant, through MAKEFLAGS/CARGO_MAKEFLAGS;\n" &
     "    with RUNQUOTA_PARENT_LEASE set the lease is a sub-lease of that parent.\n" &
     "    Exit statuses as for run\n" &
-    "  " & programName & " acquire --cpu MILLI --mem SIZE [--label TEXT] [--machine ID] [--stats-key KEY] [--project P] [--entry-point E] [--benchmark] [-- COMMAND [ARG...]]\n" &
+    "  " & programName & " acquire --cpu MILLI --mem SIZE [--label TEXT] [--machine ID] [--stats-key KEY] [--io-class CLASS] [--project P] [--entry-point E] [--benchmark] [-- COMMAND [ARG...]]\n" &
     "    --project/--entry-point declare what the session works for (sizing);\n" &
     "    they override RUNQUOTA_PROJECT/RUNQUOTA_ENTRY_POINT"
 
@@ -576,6 +585,42 @@ when defined(windows):
     discard closeHandle(info.hThread)
     discard closeHandle(info.hProcess)
 
+proc runDaemonPin*(args: seq[string]): int =
+  ## `runquota daemon pin [RUNQUOTAD | --clear]`: the per-user image pin
+  ## (`runquota_ipc/daemon_pin`): every session of the user then starts the
+  ## same `runquotad`, so two builds carrying different images stop asking
+  ## each other's daemon to make way. With no argument, prints the pinned path (exit 0), says there is
+  ## none (exit 0), or reports a pin that no longer applies (exit 1). With a
+  ## path, pins it (exit 1 when it is refused). `--clear` removes the pin.
+  when defined(posix):
+    try:
+      if args.len == 0:
+        let pinned = readDaemonPin()
+        if pinned.isSome:
+          echo pinned.get
+        else:
+          echo "no runquotad is pinned (" & daemonPinPath() & " is absent)"
+        return 0
+      if args.len == 1 and args[0] == "--clear":
+        if clearDaemonPin():
+          echo "removed the runquotad pin " & daemonPinPath()
+        else:
+          echo "no runquotad was pinned"
+        return 0
+      if args.len == 1 and not args[0].startsWith("-"):
+        let written = writeDaemonPin(args[0])
+        echo "pinned " & written & " in " & daemonPinPath()
+        return 0
+      echo "daemon pin: expected a runquotad path, --clear, or nothing"
+      return 2
+    except DaemonPinError as error:
+      echo error.msg
+      return 1
+  else:
+    discard args
+    echo "daemon pin: the per-user daemon pin exists on POSIX only"
+    return 2
+
 const daemonStopNotReachedExitCode* = 3
   ## `daemon stop --wait`: the daemon accepted the stop but still answered
   ## when the timeout ran out, because clients were still connected to it.
@@ -583,9 +628,8 @@ const daemonStopNotReachedExitCode* = 3
 proc runDaemonStop*(args: seq[string]): int =
   ## Ask the daemon at the default endpoint (`RUNQUOTA_SOCKET`, else the
   ## platform default) to stop: it RETIRES -- finishes serving every client
-  ## connection it has, admits no new one once none is left, and exits
-  ## (reprobuild-specs/RunQuota-Host-Configuration.md, "A daemon from another
-  ## build makes way"). It does not cut off a build in flight; that is what
+  ## connection it has, admits no new one once none is left, and exits. It
+  ## does not cut off a build in flight; that is what
   ## makes the verb safe for an installer to call.
   ##
   ## `--wait` waits until the endpoint stops answering, at most `--timeout`
@@ -646,9 +690,10 @@ proc runDaemonStop*(args: seq[string]): int =
     echo "runquotad (pid " & $answer.daemonProcessId & ") was not stopped: " &
       answer.detail
     return 1
-  of retirementCurrent:
-    # Not reachable for an unconditional request; reported rather than
-    # assumed away, so a daemon that answered it is visible.
+  of retirementCurrent, retirementDeclined:
+    # Not reachable for an unconditional request (both answer a request that
+    # names a digest); reported rather than assumed away, so a daemon that
+    # answered one is visible.
     echo "runquotad (pid " & $answer.daemonProcessId & ") did not stop: " &
       answer.detail
     return 1
@@ -661,16 +706,38 @@ proc runDaemonStop*(args: seq[string]): int =
         " other client connection(s) close; it admits no new one after that"
   if not wait:
     return 0
-  let deadline = epochTime() + float(timeoutSeconds)
-  while true:
-    if not daemonReachable(endpoint):
-      echo "runquotad (pid " & $answer.daemonProcessId & ") has stopped"
-      return 0
-    if epochTime() >= deadline:
-      echo "runquotad (pid " & $answer.daemonProcessId & ") still answers " &
-        "after " & $timeoutSeconds & "s: clients are still connected to it"
-      return daemonStopNotReachedExitCode
-    sleep(100)
+  # The probes back off so that they cannot keep the daemon busy themselves:
+  # see `runquota_cli_support/stop_wait`. Each is bounded by the time left,
+  # and a daemon that accepts the connection but does not answer in that
+  # time is still there: only nobody accepting it means it has stopped.
+  #
+  # Whether the daemon ANSWERED at any point, not only at the last probe,
+  # decides the message: the last probe falls on the deadline with no time
+  # left, so a daemon that is merely held open by its clients times out there
+  # too.
+  var everAnswered = false
+  let stopped = waitUntilUnreachable(
+    stillAnswers = proc(remainingMillis: int64): bool =
+      let probe = probeEndpoint(endpoint,
+        int(min(remainingMillis, int64(high(int32)))))
+      if probe == probeAnswered:
+        everAnswered = true
+      probe != probeNobodyListens,
+    timeoutMillis = secondsToMillis(int64(timeoutSeconds)),
+    nowMillis = proc(): int64 = getMonoTime().ticks div 1_000_000,
+    pause = proc(millis: int64) =
+      sleepInPieces(millis, proc(piece: int) = sleep(piece)))
+  if stopped:
+    echo "runquotad (pid " & $answer.daemonProcessId & ") has stopped"
+    return 0
+  if not everAnswered:
+    echo "runquotad (pid " & $answer.daemonProcessId & ") still accepts " &
+      "connections after " & $timeoutSeconds & "s but answered none of " &
+      "them"
+  else:
+    echo "runquotad (pid " & $answer.daemonProcessId & ") still answers " &
+      "after " & $timeoutSeconds & "s: clients are still connected to it"
+  return daemonStopNotReachedExitCode
 
 proc runDaemonStart(daemonArgs: seq[string]): int =
   ## Start a detached `runquotad`, unless one already answers.
@@ -725,7 +792,7 @@ proc openPublishedTable*(): StatsTable =
 
 proc socketEstimateFallback*(client: ptr RunQuotaClient): SocketEstimateFallback =
   ## THE ANSWER OF RECORD, and the reason the fast path above it is safe to
-  ## have. M13a's ``statsSubjectDistribution`` read, over the socket, is what
+  ## have. The ``statsSubjectDistribution`` read, over the socket, is what
   ## the daemon publishes into the table in the first place — the same rows,
   ## the same profile, the same number. So a table miss costs a round trip
   ## and changes no admission decision, which is what "a cache, not a second
@@ -804,7 +871,7 @@ proc runStandaloneAcquire(label, statsKey: string;
   ## `runquota acquire` WITH NO DAEMON: run the work, buffer the
   ## observation, report no error.
   ##
-  ## THE WHOLE OF M14 IS VISIBLE IN WHAT THIS PROC DOES NOT DO. It takes no
+  ## THE WHOLE OF STANDALONE MODE IS VISIBLE IN WHAT THIS PROC DOES NOT DO. It takes no
   ## lease, because there is no authority to grant one. It opens no
   ## database, because a client that wrote the store to compensate for a
   ## missing daemon would have put a database write on the per-execution
@@ -856,13 +923,11 @@ proc clientFailureText(message: string; last: Diagnostic): string =
   ## and its `detail` under it when the daemon sent one.
   ##
   ## A CLIENT RENDERS THE TWO TOGETHER, which the protocol requires of every
-  ## client (`RunQuota-Protocol-And-Client-Libraries.md`, §"What A Budget
-  ## Refusal Says"), because on a budget refusal the `detail` is the half
+  ## client, because on a budget refusal the `detail` is the half
   ## that says WHICH DAEMON refused -- and one runquotad serves the whole
   ## host, so that is routinely another workspace's with another workspace's
   ## budget. Printing the message alone left the reader to find the process
-  ## and read its command line
-  ## (`issues/2026-09-24-runquota-denial-omits-the-amounts.md`).
+  ## and read its command line.
   ##
   ## WHY THE GUARD, rather than always appending. `RunQuotaClientError`
   ## carries the message only, so the detail has to come from the client's
@@ -1059,9 +1124,20 @@ proc runDebugAcquire(args: seq[string]): int =
   var project = ""
   var entryPoint = ""
   var command: seq[string] = @[]
+  var ioClass = ioNormal
+  var ioClassDeclared = false
   var i = 0
   while i < args.len:
     case args[i]
+    of "--io-class":
+      # A DECLARED class (charged IO slots when not `normal`, and never
+      # replaced by a learned one); absent, the daemon applies the class it
+      # learned for `--stats-key`.
+      if i + 1 >= args.len or not parseIoClassName(args[i + 1], ioClass):
+        echo "--io-class takes normal, io-heavy or exclusive-io"
+        return 2
+      ioClassDeclared = true
+      i += 2
     of "--cpu":
       if i + 1 >= args.len: return 2
       cpu = uint32(parseUInt(args[i + 1]))
@@ -1136,10 +1212,10 @@ proc runDebugAcquire(args: seq[string]): int =
       run.code
     if joinsBridge and (jobserver.fifo.len > 0 or jobserver.nearer):
       return acquireInsideBridge()
-  # NO DAEMON IS NOT AN ERROR (OS-4, §"Standalone mode"). The CodeTracer
+    # NO DAEMON IS NOT AN ERROR (degrade, never fail; §"Standalone mode"). The CodeTracer
   # test runner explicitly MAY run without RunQuota and Reprobuild has
   # direct-mode invocations, so refusing here would fail work that has
-  # nothing wrong with it. This supersedes the M7 rule under which a
+  # nothing wrong with it. This supersedes the earlier crash-safety rule under which a
   # direct-mode `--write-stats` failed clearly.
   var client: RunQuotaClient
   var failure: ConnectFailure
@@ -1165,6 +1241,8 @@ proc runDebugAcquire(args: seq[string]): int =
   var request = resourceRequest(label, milliCpu(cpu), bytes(memory))
   if machineId.len > 0:
     request = request.forMachine(machineId)
+  if ioClassDeclared:
+    request = request.withIoClass(ioClass)
   var estimateSource = esNone
   if statsKey.len > 0:
     request.commandStatsId = statsKey
@@ -1225,7 +1303,7 @@ proc runDebugAcquire(args: seq[string]): int =
         else:
           let toBridge = false
         stderr.writeLine("runquota acquire: " & ParentLeaseEnvVar & "=" &
-          $parent.get().value & " cannot be used (" & refusal.msg & ")" &
+          $parent.get() & " cannot be used (" & refusal.msg & ")" &
           (if toBridge: "; joining the jobserver bridge"
            else: "; taking a host lease"))
         when defined(posix):
@@ -1256,9 +1334,8 @@ proc runDebugAcquire(args: seq[string]): int =
         "taking a host lease although " & ParentLeaseEnvVar & " is set")
     if command.len > 0:
       # A REQUEST THAT DOES NOT FIT RIGHT NOW WAITS. A queue is not a
-      # refusal (reprobuild-pm spec/RunQuota-Protocol-And-Client-Libraries.md
-      # § What A Budget Refusal Says), and `acquire` "starts the command
-      # after grant". This waited only for `--benchmark`, so every other
+      # refusal: the daemon grants it once budget frees, and `acquire`
+      # "starts the command after grant". This waited only for `--benchmark`, so every other
       # request that had to queue exited 1 unrun, and a script that leased
       # each of its jobs through `acquire` could not be bounded by RunQuota
       # at all -- its jobs beyond the free budget failed instead of waiting.
@@ -1480,8 +1557,7 @@ proc parseStatsOptions(args: seq[string]; options: var StatsOptions): string =
   ## Every refusal used to read "unrecognised 'stats' invocation", including
   ## `stats export --limit 700`: a valid verb with a valid flag, refused only
   ## because the value crossed `MaxExportLimit`. The reader learnt nothing
-  ## about the ceiling and concluded the command was broken (reprobuild-pm
-  ## issue 2026-11-12). So "unrecognised" is reserved for a verb or a flag
+  ## about the ceiling and concluded the command was broken. So "unrecognised" is reserved for a verb or a flag
   ## that really does not exist, and a refused VALUE names the flag, the
   ## value and the bound it broke.
   if args.len == 0:
@@ -1571,6 +1647,11 @@ proc runThinApp*(programName: string): int =
       of "topology":
         if args.len == 2 and args[1] == "--json":
           return printInspection("topology")
+      of "estimates":
+        # The daemon's learned estimates per command stats key: memory,
+        # the CPU shape, and the learned I/O class with its figures.
+        if args.len == 2 and args[1] == "--json":
+          return printInspection("estimates")
       of "observations":
         # Whether capture is on, which store is open, and how many
         # in-flight client reports were accepted, refused or dropped.
@@ -1594,6 +1675,8 @@ proc runThinApp*(programName: string): int =
           return runDaemonStart(args[2 .. ^1])
         if args.len >= 2 and args[1] == "stop":
           return runDaemonStop(args[2 .. ^1])
+        if args.len >= 2 and args[1] == "pin":
+          return runDaemonPin(args[2 .. ^1])
         if args.len == 2 and args[1] == "status":
           return printStatus(false)
       of "stats-table":
@@ -1643,12 +1726,17 @@ proc runThinApp*(programName: string): int =
           return runSessionSet(args[2 .. ^1])
       of "config":
         # THE HOST BUDGET FILE: who writes it, and how a running daemon
-        # learns it changed (reprobuild-specs/RunQuota-Host-Configuration.md).
+        # learns it changed.
         return runConfig(args[1 .. ^1])
       else:
         discard
     except CatchableError as error:
-      echo error.msg
+      # An error is never on stdout as text: a `--json` caller parses
+      # stdout, and "Permission denied" there was no parseable output. It
+      # gets the error as JSON; everyone gets the message on stderr.
+      if "--json" in args:
+        echo $(%*{"error": error.msg})
+      stderr.writeLine(error.msg)
       return 1
   echo renderUsage(programName)
   0

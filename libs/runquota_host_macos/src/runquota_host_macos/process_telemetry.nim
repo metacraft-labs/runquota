@@ -170,7 +170,7 @@ when defined(macosx):
 
   proc readMetrics(identity: MacosProcessIdentity; residentBytes,
                    cpuTimeMicros, cumulativeMicros, footprintBytes,
-                   lifetimeMaxFootprintBytes: var uint64;
+                   lifetimeMaxFootprintBytes, diskBytes: var uint64;
                    timebase: MachTimebaseInfoData): bool =
     if identity.pid > uint64(high(DarwinPid)):
       return false
@@ -219,6 +219,11 @@ when defined(macosx):
     # kernel's own high-water mark of it: both from the same rusage read.
     footprintBytes = usage.ri_phys_footprint
     lifetimeMaxFootprintBytes = usage.ri_lifetime_max_phys_footprint
+    # The process's OWN storage bytes (no reaped-children share on macOS,
+    # see `readMacosProcessDiskIo`), from the same read: the I/O series
+    # costs nothing more here.
+    diskBytes = usage.ri_diskio_bytesread
+    diskBytes.checkedAdd(usage.ri_diskio_byteswritten)
     true
 
 proc readMacosProcessDiskIo*(processId: uint64; bytesRead,
@@ -282,12 +287,14 @@ proc sampleMacosProcessTreeTelemetryNative*(
       )
     var footprintBytes = 0'u64
     var maxProcessFootprintBytes = 0'u64
+    var diskBytes = 0'u64
     for row in tree:
       var rowResidentBytes, rowCpuTimeMicros, rowCumulativeMicros,
-        rowFootprintBytes, rowLifetimeMaxBytes: uint64
+        rowFootprintBytes, rowLifetimeMaxBytes, rowDiskBytes: uint64
       if readMetrics(row, rowResidentBytes, rowCpuTimeMicros,
                      rowCumulativeMicros, rowFootprintBytes,
-                     rowLifetimeMaxBytes, timebase):
+                     rowLifetimeMaxBytes, rowDiskBytes, timebase):
+        diskBytes.checkedAdd(rowDiskBytes)
         residentMemoryBytes.checkedAdd(rowResidentBytes)
         cpuTimeMicros.checkedAdd(rowCpuTimeMicros)
         cumulativeMicros.checkedAdd(rowCumulativeMicros)
@@ -306,6 +313,11 @@ proc sampleMacosProcessTreeTelemetryNative*(
       footprintBytes: footprintBytes,
       maxProcessFootprintBytes: maxProcessFootprintBytes,
       footprintKnown: true,
+      # The live members' own bytes: a member that exits takes its bytes
+      # with it (macOS keeps no reaped share), so the sampler's clamp keeps
+      # the series from falling and the figure is a lower bound.
+      ioBytes: diskBytes,
+      ioKnown: true,
       source: TelemetrySource,
       diagnostic: okDiagnostic()
     )

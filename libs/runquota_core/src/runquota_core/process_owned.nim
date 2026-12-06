@@ -132,6 +132,26 @@ proc addBytes*(store: var OwnedStrings; bytes: pointer; length: int): bool
   store.count += 1
   true
 
+proc insertAt*(store: var OwnedStrings; index: int; value: string): bool
+    {.discardable.} =
+  ## Inserts a copy of ``value`` before the entry at ``index`` (``len``
+  ## appends), keeping the rest in order. False means the allocator refused
+  ## and nothing was inserted.
+  if index < 0 or index > store.count:
+    return false
+  if not store.reserve(store.count + 1):
+    return false
+  var slice = OwnedSlice(bytes: nil, length: 0)
+  if not adopt(slice, value):
+    return false
+  var i = store.count
+  while i > index:
+    store.items[i] = store.items[i - 1]
+    dec i
+  store.items[index] = slice
+  store.count += 1
+  true
+
 proc setAt*(store: var OwnedStrings; index: int; value: string): bool
     {.discardable.} =
   ## Replaces the entry at ``index``. False means the allocator refused and

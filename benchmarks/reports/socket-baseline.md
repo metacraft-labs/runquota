@@ -1,13 +1,15 @@
-# M1 — the socket baseline
+# The socket baseline
 
 **What RunQuota's unix-socket transport costs a real `repro` build.**
 
-M1 is a MEASUREMENT milestone. It proves nothing on its own; it establishes the
-number later milestones are weighed against. Nothing here is a verdict on
-whether to build the shared-memory transport (M23) or the observation ring
-(M22) — see [the findings
-document](https://github.com/metacraft-labs/reprobuild-specs/blob/latest/RunQuota-Socket-Baseline-M1.md)
-for what these numbers do and do not license anybody to conclude.
+This is a MEASUREMENT. It proves nothing on its own; it establishes the
+number later work is weighed against. Nothing here is a verdict on
+whether to build admission over shared memory or to move observations onto
+the shared-memory ring. One workload on one host at ~1.0× oversubscription
+cannot settle either; see [What this says about the
+transport](#what-this-says-about-the-transport-which-is-what-this-baseline-exists-to-inform)
+and [What is missing](#what-is-missing) for what these numbers do and do not
+license anybody to conclude.
 
 Measured 2026-08-26.
 
@@ -43,9 +45,9 @@ report** if any of these fails.
 | `CLOCK_THREAD_CPUTIME_ID` over 2×10⁵ calls | 1 syscall each | **exactly 200000** |
 | `CLOCK_THREAD_CPUTIME_ID` cost | — | **104.7–132.6 ns/call** |
 
-### A correction to what M8 recorded
+### A correction to what the preemption study recorded
 
-The M8 preemption study states that `CLOCK_MONOTONIC` costs 14.0–14.6 ns and
+The preemption study (the go/no-go study on a shared-memory transport) states that `CLOCK_MONOTONIC` costs 14.0–14.6 ns and
 **zero syscalls**, at **41 ns resolution**. On this host that description does
 not belong to `CLOCK_MONOTONIC`:
 
@@ -55,7 +57,7 @@ not belong to `CLOCK_MONOTONIC`:
 | `clock_gettime(CLOCK_MONOTONIC_RAW)` | 21.6–34.1 | **0** | **41 ns** |
 | `clock_gettime(CLOCK_UPTIME_RAW)` | 22.2–22.4 | 0 | 41 ns |
 
-M8's figure describes the **raw** timebase. The distinction is load-bearing
+The study's figure describes the **raw** timebase. The distinction is load-bearing
 here twice over: a 1000 ns floor would quantise a 40 µs admission round trip
 into 2.5% steps, and a clock that enters the kernel cannot be used inside a
 window whose syscalls are being counted. This study uses
@@ -63,7 +65,7 @@ window whose syscalls are being counted. This study uses
 
 ### The instrument's own cost, measured
 
-The measurement is taken on the wire by a relay (`benchmarks/lib/runquota_m1_tap.nim`)
+The measurement is taken on the wire by a relay (`benchmarks/lib/runquota_socket_tap.nim`)
 because the client is `repro`, a binary this repository does not compile.
 Identical lease traffic was driven straight at the daemon and through the
 relay, 100 paired rounds:
@@ -145,7 +147,7 @@ round trips (`createThread` has zero occurrences in its build engine).
 
 ---
 
-## The breakdown, which is what M1 exists to produce
+## The breakdown, which is what this baseline exists to produce
 
 Per build, median of 5 invocations. The gate names two buckets; the engine's
 message set has three, and `LeaseStarting`/`LeaseRunning` are put in their own
@@ -187,7 +189,7 @@ Two further controls:
   store on against 750 with it off — **≈ 432 extra kernel syscalls per
   completion report**.
 
-**This did not reproduce from a synthetic driver.** The existing M13
+**This did not reproduce from a synthetic driver.** The existing observation
 write-path benchmark, same repository, same release build, same one-flag
 control, measured the store's added per-execution latency at **0.0012 ms**
 (3.5% relative). Against a real build it is **≈ 21.8 ms** — four orders of
@@ -204,7 +206,7 @@ rather than quietly swapped in.
 
 ### The cause, determined after this baseline was published
 
-**Neither candidate. The M13 benchmark did not drive the expensive code at
+**Neither candidate. The write-path benchmark did not drive the expensive code at
 all**, and the one condition that mattered was already named in this study's
 own list of unisolated variables: *"the real `commandStatsId` … a synthetic
 execution does not carry"*.
@@ -218,14 +220,14 @@ is driven through the **`sqlite3` command-line tool**, so that is **three
 subprocess spawns per finished action**: one for the flush, and two for the
 query (the host-profile read and the aggregate itself).
 
-`publishAggregate` returned immediately when the stats key was empty. The M13
+`publishAggregate` returned immediately when the stats key was empty. The write-path
 benchmark built its requests with `resourceRequest(label, …)` — whose first
 parameter is the **label**, not the stats key — and never assigned
-`commandStatsId`, so for the whole of M13's life that early return was the only
+`commandStatsId`, so for the whole of its life that early return was the only
 branch it ever took. `reprobuild` sets `commandStatsId` on every request, so a
 real build took the other one every time.
 
-Measured inside the daemon, per keyed completion, release build, M13's loop:
+Measured inside the daemon, per keyed completion, release build, the write-path benchmark's loop:
 
 | Step in `handleLeaseFinished` | p50 | p95 |
 |---|---|---|
@@ -257,7 +259,7 @@ to what the socket answers.
 
 ### After the fix
 
-**The M13 benchmark, corrected and re-run.** It now sets `commandStatsId` and
+**The write-path benchmark, corrected and re-run.** It now sets `commandStatsId` and
 carries both arms, because the difference between them turned out to be the
 dominant term. 400 rounds, interleaved, `-d:release`, same host:
 
@@ -281,7 +283,7 @@ The regression is held by
 asserts on a drain counter rather than on time, and by the benchmark's second
 arm.
 
-**And M1's own subject, re-run.** Same wide build, same harness, same host,
+**And this baseline's own subject, re-run.** Same wide build, same harness, same host,
 `runquotad` `-d:release`. **Read the two columns as a comparison of the
 daemon, not of the machine or the engine** — see the caveats below.
 
@@ -390,8 +392,8 @@ shipped client, same host, one session, rows sent the way a build sends them:
 | `DeclareExtension`, registry up to date | 37.8 ms | 34.3 ms |
 | `StatusRequest` — the transport's own floor | 0.007 ms | 0.015 ms |
 
-**21 ms per row**, which is what a `sqlite3` spawn costs on this host; the M5
-process benchmark independently puts a null spawn at 20.8 ms here.
+**21 ms per row**, which is what a `sqlite3` spawn costs on this host; the
+process/IPC benchmark independently puts a null spawn at 20.8 ms here.
 
 The declaration's read stays, and that is the point rather than an omission:
 it is what makes answering the row path from memory sound. `DeclareExtension`
@@ -410,7 +412,7 @@ enough for that to wash out.
 Held by `tests/integration/t_extension_rows_do_not_query_the_registry.nim`,
 which asserts on a read counter rather than on a stopwatch.
 
-### What this says about the transport, which is what M1 exists to inform
+### What this says about the transport, which is what this baseline exists to inform
 
 A `StatusRequest` round trip on this socket costs **7–15 µs**. The four
 per-execution round trips cost 16–42 µs each. Every large number this study
@@ -420,8 +422,9 @@ none of them was the socket. After both fixes, RunQuota's whole cost to this
 66-action build is roughly **4.3 ms of per-execution round trips plus ~70 ms of
 process spawns in two declarations**, on a build of 79–92 seconds.
 
-**M22 and M23 are both premised on the socket being expensive. On this
-evidence it is not.** That is not an argument against either milestone — a ring
+**Moving observations onto the shared-memory ring and admission over shared
+memory are both premised on the socket being expensive. On this evidence it is
+not.** That is not an argument against either — a ring
 and a shared-memory admission path may earn their keep at a width this subject
 does not reach, and neither claim is tested here — but the case for them cannot
 rest on this baseline, and the number to beat is tens of microseconds rather
@@ -443,7 +446,7 @@ build would settle the addition and is the obvious next measurement.
   lifecycles, not 335, and no fraction-of-wall-time figure. It corroborates the
   shape; it does not carry a gate figure of its own.
 - **Oversubscription.** Measured load was ~1.0×. These figures do NOT describe
-  the ≥2× oversubscribed condition M8's gate names.
+  the ≥2× oversubscribed condition the preemption study's gate names.
 - **A third pass over the wide build**, after the extension-row fix. The
   "after" column above still contains the row path's cost, spread between a
   `CloseSession` percentile and 134 frames priced at zero.
@@ -536,8 +539,8 @@ within a second. `runquotad` is host-wide and serves every user, so any process
 that touches its rendezvous socket takes the machine's lease authority down.
 
 Not fixed here — it is a daemon behaviour change and wants its own test. The
-harness stopped provoking it (readiness now uses a real handshake). Recorded in
-the M1 milestone's `:deferred:`.
+harness stopped provoking it (readiness now uses a real handshake). Recorded as
+deferred work.
 
 ---
 

@@ -1,9 +1,7 @@
 ## Hardware-profile detection: what this machine *is*, in exactly the
 ## descriptive columns of ``host_profiles``.
 ##
-## Normative specification:
-## ``reprobuild-specs/RunQuota-Observation-Store.md`` §"`hosts` and
-## `host_profiles`". The daemon detects its profile at startup, hashes the
+## The daemon detects its profile at startup, hashes the
 ## descriptive columns, and reuses the existing row when the hash is
 ## unchanged (``ensureHostProfile`` in ``store.nim``).
 ##
@@ -12,7 +10,7 @@
 ## * **Nothing here raises.** Detection runs on the daemon's startup path
 ##   and a machine that will not answer a question yields the documented
 ##   ``unknown`` for that field, never an exception and never a plausible
-##   guess. OS-4 applies to observation, and hardware detection is
+##   guess. Degrade-never-fail applies to observation, and hardware detection is
 ##   observation.
 ## * **Only stable facts.** Every field feeds ``profileHash``, so a value
 ##   that moves on its own forks the machine's history into two profiles

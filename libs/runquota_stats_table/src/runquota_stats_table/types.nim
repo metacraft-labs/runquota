@@ -1,23 +1,20 @@
 ## Format and geometry of the PUBLISHED AGGREGATE TABLE.
 ##
-## Design authority, in order of precedence:
+## What binds it:
 ##
-##   * ``reprobuild-specs/RunQuota-Shared-Memory-Structures.md``
-##     §"Structures Not Yet Built", the published-aggregate-table entry —
-##     the format and algorithm contract;
-##   * ``reprobuild-specs/RunQuota-Shared-Memory-Transport.md`` §1b (why it
-##     exists) and §"Trust and the privilege boundary" (who may map it how);
-##   * ``reprobuild-specs/RunQuota-Observation-Store.md`` §"Query Interface"
-##     → Transport (that it is a CACHE and not a second source of truth);
-##   * campaign milestone ``RunQuota-Observation-Store.milestones.org`` ** M13b,
-##     whose gate is spread over ``tests/unit/t_stats_table_rules.nim``,
-##     ``tests/integration/t_stats_table_publication.nim``,
-##     ``tests/integration/t_stats_table_concurrency.nim`` and
-##     ``tests/integration/t_stats_table_cache_control.nim``.
+##   * it exists so a client reads its admission estimate with no syscall;
+##   * only ``runquotad`` writes it, and clients map it read-only;
+##   * it is a CACHE and not a second source of truth: the socket query
+##     interface answers everything it does.
+##
+## The gate is spread over ``tests/unit/t_stats_table_rules.nim``,
+## ``tests/integration/t_stats_table_publication.nim``,
+## ``tests/integration/t_stats_table_concurrency.nim`` and
+## ``tests/integration/t_stats_table_cache_control.nim``.
 ##
 ## THE COUNTER IS A FULL WORD AND THAT IS LOAD-BEARING, NOT INCIDENTAL.
 ## ``s2 == s1`` is evidence that the payload was stable ONLY because the
-## counter cannot return to a value it has left. MV3 model-checked the
+## counter cannot return to a value it has left. The seqlock model checked the
 ## shipped protocol, unmodified, on a NARROW counter and it violates
 ## ``NoTornRead`` at depth 19 — the seqlock's ABA, a reader accepting a
 ## snapshot belonging to no round at all. The trap is specific and this
@@ -164,7 +161,7 @@ const
 static:
   doAssert StatsEntryOffKeyLen - StatsEntryOffSeq == 8,
     "the sequence counter must own a full word; packing it beside a key " &
-    "hash admits the seqlock's ABA (MV3 finding 7)"
+    "hash admits the seqlock's ABA (found by model-checking the seqlock)"
   doAssert StatsEntryOffKey + StatsTableMaxKeyBytes <= StatsEntryOffKnowledge
   doAssert StatsEntryOffReserved + 8 <= StatsEntryStride
   doAssert StatsTableMaxKeyBytes mod 8 == 0

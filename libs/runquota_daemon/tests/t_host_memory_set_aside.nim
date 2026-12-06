@@ -1,7 +1,5 @@
 ## The memory-heavy grant rule's set-aside, decided by the daemon's own
-## admission pass (reprobuild-pm `spec/Build-Engine-And-Scheduler.md`
-## § "Memory pressure feedback", *Starvation and requests that cannot fit*):
-## before the grants of a pass, every queued memory-heavy request that is
+## admission pass: before the grants of a pass, every queued memory-heavy request that is
 ## starved, that the ledger would grant, and whose shortfall RunQuota can
 ## cure (request + floor <= available + memory held by granted leases) has
 ## its request plus the floor set aside, and every grant in the pass, light
@@ -21,6 +19,10 @@
 ## THE OTHER STAND-IN: host memory is read from a scratch directory laid
 ## out as `/proc` (`RUNQUOTA_PROC_ROOT` with `RUNQUOTA_ENDPOINT_SCOPE=private`,
 ## the daemon's own test hook), so the figures are exact and change on cue.
+## The CPU pressure input is pinned to a zero-pressure file in the same
+## scratch directory through the daemon's supported `cpuPressureFile`
+## override (`--cpu-pressure-file`), so no hold here depends on the shared
+## host's load.
 ##
 ## Each case names the change that makes it fail.
 
@@ -31,6 +33,8 @@ import runquota_daemon {.all.}
 import runquota_daemon/host_config
 import runquota_daemon/capacity_metrics
 import runquota_ipc
+
+import ../../../tests/support/pinned_cpu_pressure
 
 const
   GiB = 1024'u64 * 1024'u64 * 1024'u64
@@ -89,6 +93,7 @@ proc testDaemon(root: string; extraHostConfig = ""): RunQuotaDaemon =
   config.observationDbPath = root / "observations.db"
   config.hostConfigPath = root / "runquotad.toml"
   config.writeStatsDisabled = true
+  config.cpuPressureFile = writeZeroCpuPressure(root)
   let host = readHostConfig(config.hostConfigPath)
   config.resolveBudget(host)
   config.admissionMaxWaitMillis = MaxWaitMillis
@@ -543,6 +548,7 @@ when defined(linux):
       config.observationDbPath = root / "observations.db"
       config.hostConfigPath = root / "absent.toml"
       config.writeStatsDisabled = true
+      config.cpuPressureFile = writeZeroCpuPressure(root)
       var daemon = initDaemon(config)
       daemon.sessions[1'u64] = SessionRow(id: sessionId(1'u64),
         name: "alice", peer: userPeer(alice))

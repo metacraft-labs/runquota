@@ -2,8 +2,7 @@
 ## and the check that says pruning never cost the store its hardware
 ## context.
 ##
-## Normative specification:
-## ``reprobuild-specs/RunQuota-Observation-Store.md`` §"Retention":
+## Retention is:
 ##
 ## * bounded by BOTH age and row count, with configurable limits;
 ## * pruning cascades to extension rows;
@@ -12,7 +11,7 @@
 ##   references them — a pruned execution history MUST NOT orphan hardware
 ##   context.
 ##
-## THE CASCADE IS M12'S AND IS NOT REBUILT HERE. ``extensions.nim`` already
+## THE CASCADE BELONGS TO THE EXTENSION MECHANISM AND IS NOT REBUILT HERE. ``extensions.nim`` already
 ## owns "which extension tables exist" (the registry) and "one transaction
 ## per pass"; this module supplies the two BOUNDS and the ambient table,
 ## and reaches the extension rows through the same code. What is new below
@@ -28,7 +27,8 @@
 ##   two years ago has a CURRENT profile row whose ``valid_from`` is two
 ##   years old, and every execution ever recorded on it points at that row.
 ##   An age bound applied to hardware would delete exactly the row every
-##   surviving execution needs, and OS-6 would be gone with it: an
+##   surviving execution needs, and hardware-qualified statistics would be
+##   gone with it: an
 ##   execution whose profile cannot be resolved is a duration pooled across
 ##   unknown hardware. The hardware dimension is not aged out; it is
 ##   retained as long as anything references it, which for a live machine
@@ -37,7 +37,7 @@
 ##   the spine's foreign keys point from execution to run rather than the
 ##   other way, so a run left behind orphans nothing. Pruning empty runs
 ##   would be a defensible extra; it is not what the specification asks
-##   for, and M12's cascade test pins that a prune leaves them alone.
+##   for, and the extension cascade test pins that a prune leaves them alone.
 ##
 ## CRASH SAFETY, STATED PRECISELY. Each pass below is one SQLite
 ## transaction, so a process killed while one is open leaves the store as
@@ -284,7 +284,7 @@ proc applyRetention*(store: ObservationStore; hostId: string;
 # The scheduled pass
 # ---------------------------------------------------------------------------
 #
-# WHY THIS EXISTS AT ALL. Everything above was built by M15 and CALLED BY
+# WHY THIS EXISTS AT ALL. Everything above was built with retention and CALLED BY
 # NOBODY: the only occurrence of ``applyRetention`` outside the tests was
 # its own definition, so a long-lived ``runquotad`` grew its store without
 # limit. Any store that captures for long -- capture turned on by a
@@ -308,7 +308,7 @@ proc applyRetention*(store: ObservationStore; hostId: string;
 #
 # WHY IT PREFERS AN IDLE MACHINE, AND WHY IT WILL NOT WAIT FOREVER. A bulk
 # delete competes for the same disk as the work being observed, which is
-# what OS-1 exists to prevent, and the natural moment to pay for it is one
+# what "observation never perturbs" exists to prevent, and the natural moment to pay for it is one
 # where no lease is live. The lease authority already publishes that number
 # for the ambient sampler, so the gate costs nothing new. But "prune only
 # when idle" alone is not a bound: a machine that is never idle would never
@@ -426,8 +426,8 @@ proc sweepOnce(store: var ObservationStore; path, hostId: string;
   ## One pass, with NO LOCK HELD while it runs.
   ##
   ## The handle is reopened whenever it is no longer usable. A pass that
-  ## fails a write degrades its own store object permanently (OS-4's
-  ## "degrade, never fail" applies to the object, not to the file), so
+  ## fails a write degrades its own store object permanently ("degrade,
+  ## never fail" applies to the object, not to the file), so
   ## without this a single full disk would silence retention for the
   ## daemon's whole life even after the disk was emptied. The reopen is
   ## once per tick at worst, which at the default cadence is once an hour.
@@ -457,7 +457,7 @@ proc sweepOnce(store: var ObservationStore; path, hostId: string;
         sweeperAmbientSamplesRemoved += report.ambientSamplesRemoved
         sweeperLastDetail = ""
       else:
-        # OS-4. A pass that could not run is COUNTED and the reason kept;
+        # Degrade, never fail. A pass that could not run is COUNTED and the reason kept;
         # it is never raised, never retried in a tight loop, and never
         # allowed to reach the lease authority. A full disk, a store made
         # read-only underneath the daemon, or a file somebody deleted all

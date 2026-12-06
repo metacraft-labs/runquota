@@ -1,7 +1,6 @@
 ## The read path over the observation store.
 ##
-## Normative specification: ``reprobuild-specs/RunQuota-Observation-Store.md``
-## §"Query Interface". A store only its writer can read is a log, not a
+## A store only its writer can read is a log, not a
 ## system of record; this module is the half that makes it the latter.
 ##
 ## ONE INTERFACE, TWO AGGREGATIONS. The admission consumer wants a resource
@@ -121,7 +120,7 @@ type
     ## One product-owned extension row, with the spine context of the
     ## execution it is attached to.
     ##
-    ## THE VALUES ARE OPAQUE (OS-5). RunQuota carries them as the text
+    ## THE VALUES ARE OPAQUE. RunQuota carries them as the text
     ## SQLite renders them and does not parse them; it does not know which
     ## of these columns is a duration and which is a name. ``columns`` is
     ## echoed back so a reader can pair them up without RunQuota having an
@@ -394,7 +393,7 @@ proc queryExtensionRows*(store: ObservationStore; query: RowQuery;
   ## profile rules cannot drift out of step with the ones above, because
   ## there is only one copy of them.
   ##
-  ## RUNQUOTA DOES NOT INTERPRET THE PAYLOAD (OS-5). The only column names
+  ## RUNQUOTA DOES NOT INTERPRET THE PAYLOAD. The only column names
   ## it writes into the statement against the extension table are the SPINE
   ## KEY it is joined by; every other name arrived from the caller and is
   ## checked only for being a storable identifier. Values come back as
@@ -525,8 +524,11 @@ proc exportColumns*(): seq[ExportColumn] =
     textColumn("run_profile", "r.profile"),
     textColumn("run_git_commit", "r.git_commit"),
     textColumn("run_git_branch", "r.git_branch"),
-    textColumn("run_capture_completeness", "r.capture_completeness"),
-    intColumn("run_dropped_observations", "r.dropped_observations"),
+    # THE RUN'S VERDICT, NOT ITS REGISTRATION ROW'S. The `runs` row was
+    # written when the run began; what the daemon lost afterwards is in the
+    # run's end record (`run_ends`), and the two together are the verdict.
+    textColumn("run_capture_completeness", runVerdictCompleteness("r", "x")),
+    intColumn("run_dropped_observations", runVerdictDropped("r", "x")),
     # --- what hardware it ran on -----------------------------------------
     textColumn("profile_hash", "p.profile_hash"),
     textColumn("cpu_model", "p.cpu_model"),
@@ -571,6 +573,7 @@ proc queryExport*(store: ObservationStore;
   let sql = "select " & selected.join(" || '|' || ") &
     " from executions e" &
     " left join runs r on r.host_id = e.host_id and r.run_id = e.run_id" &
+    runVerdictJoin("r", "x") &
     " left join host_profiles p on p.host_id = e.host_id" &
     " and p.profile_id = e.host_profile_id" &
     " left join users u on u.owner_uid = e.owner_uid" &

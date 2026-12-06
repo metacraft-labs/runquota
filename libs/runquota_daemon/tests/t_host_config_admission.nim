@@ -2,8 +2,7 @@
 ## and refuses, how the file and the `--admission-max-wait-millis` flag
 ## combine, and what `runquota config set` writes for these keys.
 ##
-## The decisions pinned here (reprobuild-specs Build-Engine-And-Scheduler.md,
-## "Configuring the order", and RunQuota-Host-Configuration.md, "Shape"):
+## The decisions pinned here:
 ##
 ## * `order` must name only the five keys, none twice, at least one; anything
 ##   else makes the file not parse (the daemon does not start, a reload is
@@ -84,6 +83,42 @@ suite "the [admission] table":
     check host.admissionOrder == some(@["starvation", "fair-share", "arrival"])
     check host.admissionMaxWaitMillis == some(90_000'i64)
     check host.shareBetweenUsers == some("none")
+
+  test "the I/O gate's keys: thresholds and the io-heavy rate":
+    let host = parsed("[admission]\n" &
+      "io-pressure-high = \"70\"\n" &
+      "io-pressure-low = \"25.5\"\n" &
+      "io-heavy-rate = \"128MiB\"\n")
+    check host.ioPressureHighPct == some(70.0)
+    check host.ioPressureLowPct == some(25.5)
+    check host.ioHeavyRateBytes == some(128'u64 * 1024'u64 * 1024'u64)
+    for (spelled, bytes) in [("67108864", 67108864'u64),
+        ("64MiB/s", 67108864'u64), ("500MB/s", 500_000_000'u64),
+        ("1GiB", 1073741824'u64), ("512 KiB", 524288'u64)]:
+      check parsed("[admission]\nio-heavy-rate = \"" & spelled & "\"\n").
+        ioHeavyRateBytes == some(bytes)
+    let absent = parsed("[admission]\n")
+    check absent.ioPressureHighPct.isNone
+    check absent.ioPressureLowPct.isNone
+    check absent.ioHeavyRateBytes.isNone
+    check DefaultIoHeavyRateBytes == 64'u64 * 1024'u64 * 1024'u64
+    for (text, needle) in [
+        ("[admission]\nio-pressure-high = \"101\"\n", "io-pressure-high"),
+        ("[admission]\nio-heavy-rate = \"0\"\n", "io-heavy-rate must be"),
+        ("[admission]\nio-heavy-rate = \"fast\"\n", "io-heavy-rate must be"),
+        ("[admission]\nio-heavy-rate = \"64MiB/h\"\n", "io-heavy-rate must be"),
+        # Low above high, once the defaults fill the absent one (60): the
+        # gate would reopen at once.
+        ("[admission]\nio-pressure-low = \"70\"\n",
+          "io-pressure-low (70.0) is above io-pressure-high (60.0)")]:
+      let message = refusal(text)
+      check needle in message
+      if needle notin message:
+        echo "  for ", text.escape, ": ", message
+    # `runquota config set` knows them.
+    for key in ["admission.io-pressure-high", "admission.io-pressure-low",
+                "admission.io-heavy-rate"]:
+      check $parseHostConfigKey(key) == key
 
   test "absent keys stay absent":
     let host = parsed("[admission]\n")

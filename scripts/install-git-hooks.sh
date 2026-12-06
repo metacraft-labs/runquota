@@ -2,8 +2,8 @@
 # Installs this repository's committed .pre-commit-config.yaml as its
 # pre-commit hook, run by the given pre-commit executable.
 #
-# The flake provides the tool, the committed config provides the rules
-# (metacraft-dev-guidelines repo-requirements.md §4.1). git-hooks.nix's own
+# The flake provides the tool, the committed config provides the rules, so
+# Nix and Windows checkouts run the same hooks. git-hooks.nix's own
 # installer cannot do this: it refuses to replace a committed
 # .pre-commit-config.yaml and then installs nothing at all.
 #

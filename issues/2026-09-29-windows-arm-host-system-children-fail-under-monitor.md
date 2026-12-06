@@ -20,8 +20,7 @@ attribute RunQuota's failures or prove its native ARM64 behavior.
 
 ## Expected and investigation
 
-[Release validation](../../metacraft-specs/infrastructure/gosti-io-mon-runquota-releases.md)
-requires real native payload checks on every shipped target. Windows ARM64
+Release validation requires real native payload checks on every shipped target. Windows ARM64
 RunQuota remains in scope; io-mon's native Windows ARM64 backend is explicitly
 deferred. Keep the ACL fixtures independent of RunQuota: compare the same
 real system tools and test binaries with and without the enclosing monitor.

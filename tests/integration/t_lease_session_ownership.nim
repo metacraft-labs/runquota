@@ -8,11 +8,9 @@
 ## are left as they were. Session and lease ids are small sequential
 ## integers, and one host-wide daemon holds every user's sessions, so a
 ## frame-only check ("the lease belongs to the session the frame names")
-## would let any participant end, finish or drain another user's work
-## (RunQuota-Observation-Store.md §"Per-user records, host-wide capacity";
-## RunQuota-Protocol-And-Client-Libraries.md §"Lease Messages",
-## "Ownership"). Recorded as reprobuild-pm
-## `issues/2026-11-16-a-connection-can-release-or-finish-a-lease-of-a-session-it-does-not-own.md`.
+## would let any participant end, finish or drain another user's work.
+## Records are per user while capacity is host-wide, so a lease message is
+## honoured only on a connection that owns the lease's session.
 ##
 ## MUTATION: make `registeredHere` in `runquota_daemon.nim` return true for
 ## any session, and the first forged frame (`LeaseStarting`) is accepted: the

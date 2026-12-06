@@ -12,9 +12,7 @@
 ## - its finish was unjudged (`cvUnknown`) and taught the key nothing;
 ## - the second identical run then read an expected uncontended duration of 0.
 ##
-## That is reprobuild-pm
-## `issues/2026-11-16-runquota-expected-uncontended-duration-is-never-learned-on-a-loaded-host.md`,
-## where `t_build_wait_pressure` read `learned == @[0, 0]`.
+## That is how `t_build_wait_pressure` came to read `learned == @[0, 0]`.
 ##
 ## WHAT IS GUARDED. The sampler counts a lease that was live when the store
 ## was installed, and takes samples over it. Mutation: drop the republish in

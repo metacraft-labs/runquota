@@ -110,10 +110,19 @@ suite "measurement switch parser":
     check measurementRegistry[measureProfiles].side == measuredByClient
     check not measurementRegistry[measureProfiles].defaultOn
     check measureProfiles notin defaultMeasurements()
+    # The I/O pressure signal exists, is read by the daemon, and stays off
+    # by default until the overhead gate passes with it on.
+    check measurementRegistry[measureIoPressure].implemented
+    check measurementRegistry[measureIoPressure].side == measuredByDaemon
+    check not measurementRegistry[measureIoPressure].defaultOn
     check implementedMeasurements() ==
       {measureCapture, measureAmbientSampling, measureTreeSampling,
        measureProfiles, measurePressureReports, measureSizingData,
-       measureMetricsExport}
+       measureMetricsExport, measureIoPressure, measureIoSeries}
+    # The I/O series is the launching client's, off by default.
+    check measurementRegistry[measureIoSeries].implemented
+    check measurementRegistry[measureIoSeries].side == measuredByClient
+    check not measurementRegistry[measureIoSeries].defaultOn
     check not measurementRegistry[measureMetricsExport].defaultOn
 
   test "capture and tree-sampling are off by default, ambient sampling on":
@@ -166,6 +175,16 @@ suite "daemon measurement switches":
     check not config.captureOn
     check not config.writeStatsDisabled
     check config.ambientSampleIntervalMillis == before
+
+  test "io-pressure is off by default and follows its switch":
+    var config = defaultDaemonConfig(defaultEndpoint())
+    check measureIoPressure notin daemonMeasurements(config)
+    check not config.ioPressureOn
+    check config.applyDaemonMeasurementSwitches(["io-pressure=on"]) == ""
+    check config.ioPressureOn
+    check measureIoPressure in daemonMeasurements(config)
+    check config.applyDaemonMeasurementSwitches(["all=off"]) == ""
+    check not config.ioPressureOn
 
   test "metrics-export follows the text file it writes to":
     var config = defaultDaemonConfig(defaultEndpoint())

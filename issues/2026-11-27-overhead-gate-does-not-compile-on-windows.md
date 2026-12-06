@@ -3,9 +3,9 @@
 | Field | Value |
 | --- | --- |
 | Status | Resolved. The gate builds and runs real, full-precision verdicts on Windows: `synthetic`, `run-64` plain, `run-64 --switch=memory-cap`. (The Status line above previously said "run-64, plain and --switch=memory-cap, both" before part 5 below -- the plain case was not actually ported yet at that point; corrected.) `--switch=cgroups` now refuses cleanly on Windows instead of silently measuring nothing. `reprobuild-64` is separately blocked on needing `nix`/a built `reprobuild` engine, unrelated to any Windows gap in this file, and stays open. Several Windows defects found along the way are fixed (parts 3, 4, 5 below). What the Windows memory-cap verdict itself found -- a confirmed overhead-budget fail, not a gate defect -- is tracked separately: `issues/2026-11-27-windows-memory-cap-exceeds-the-cpu-overhead-budget-on-run-64.md` |
-| Observed in | `runquota` @ `7c98da54` (`agents` tip); Nim 2.2.8 + WinLibs gcc 16.1.0, eli-pc (Windows 11 x86_64) |
+| Observed in | `runquota` @ `7c98da54` (`agents` tip); Nim 2.2.8 + WinLibs gcc 16.1.0, a Windows 11 x86_64 workstation |
 | Area | `benchmarks/lib/runquota_overhead_gate.nim`; `benchmarks/lib/runquota_overhead_gate/process_cost.nim` |
-| Expectation | RunQuota-Memory-Caps.md's § "The overhead rule" directs each new enforcement mechanism to be judged with this gate, naming a Windows arm (`--switch memory-cap`) explicitly, "each on its own platform, by its driver." |
+| Expectation | RunQuota's memory-cap overhead rule directs each new enforcement mechanism to be judged with this gate, naming a Windows arm (`--switch memory-cap`) explicitly, "each on its own platform, by its driver." |
 
 ## Observed
 
@@ -35,7 +35,7 @@ does not exist there yet.
 
 ## Why this matters now
 
-RunQuota-Memory-Caps.md's overhead rule names this gate, with a Windows arm
+RunQuota's memory-cap overhead rule names this gate, with a Windows arm
 of `--switch memory-cap`, as the way to judge whether the Windows memory-cap
 mechanism (`PROC_THREAD_ATTRIBUTE_JOB_LIST` job creation, the hard and
 notification limits, the watcher thread) costs anything measurable. That
@@ -57,7 +57,7 @@ non-statistical timing comparison outside the gate -- not the same
 guarantee the gate's confidence-interval methodology gives the Linux and
 (once run) macOS verdicts.
 
-## Progress, 2026-11-27 (rq-memcap-win)
+## Progress, 2026-11-27 (the Windows memory-cap work)
 
 `process_cost.nim` itself now builds and runs on Windows (`runquota`
 agents `2f00d634`): `spawnChild`/`runMeasured` place the measured child in
@@ -86,7 +86,7 @@ isolated-environment test happened to declare at least one variable), and
 is now fixed and covered by a regression test with its own falsifying
 mutation.
 
-## Progress, 2026-11-27 (rq-memcap-win), part 2 -- the main gate file now builds and runs
+## Progress, 2026-11-27 (the Windows memory-cap work), part 2 -- the main gate file now builds and runs
 
 `runquota_overhead_gate.nim`'s own unconditional `import std/posix` was
 the next blocker: on Windows it falls back to `posix_other`, which still
@@ -120,7 +120,7 @@ Windows-shell equivalent for that case specifically, independent of the
 memory-cap switch, and remains unattempted. `--switch=memory-cap` on
 `run-64` is no longer Linux-only -- see below.
 
-## Progress, 2026-11-27 (rq-memcap-win), part 3 -- the Windows
+## Progress, 2026-11-27 (the Windows memory-cap work), part 3 -- the Windows
 `--switch=memory-cap` arm on `run-64`, running end to end
 
 `run64CaseWindowsMemoryCap` (`runquota_overhead_gate.nim`) is the Windows
@@ -236,7 +236,7 @@ widening, mirroring `winlean`'s own pattern; this helper is only used by
 this benchmark tool (`runquota_process.nim`'s own job-based CPU accounting
 never goes through `FILETIME`, so production launches were never affected).
 A second full-precision run with the fix is in progress; its verdict will
-be recorded in RunQuota-Memory-Caps.md § "Verdicts".
+be recorded with the memory-cap overhead verdicts.
 
 ## Progress, 2026-11-28 (rq-win-tests), part 5 -- the plain and cgroups/qos cases of `run-64` now have a Windows form
 
@@ -271,7 +271,7 @@ runs -- not a formal verdict, `--measure=all` against the default
 baseline on a 5-10 round smoke run, consistent with real measurement
 switches costing something, not a crash). `--switch=cgroups` now refuses
 cleanly (`exit 4`, `CaseUnavailable`) instead of silently measuring
-nothing. `--switch=memory-cap` (rq-memcap-win's own path, untouched by
+nothing. `--switch=memory-cap` (the memory-cap work's own path, untouched by
 this change) still runs correctly -- a regression check, not a new port.
 `nim check --os:linux` and `--os:macosx` both pass, with no new warnings
 beyond the file's pre-existing ones (confirmed by a before/after diff of

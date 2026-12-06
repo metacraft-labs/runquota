@@ -1,4 +1,4 @@
-import std/[options, os, tables, strutils, monotimes, times]
+import std/[options, os, sets, tables, strutils, monotimes, times]
 when defined(posix):
   from std/posix import EACCES, EPERM, ECONNREFUSED, ENOENT, ENOTDIR,
     ENAMETOOLONG, ETIMEDOUT, ECONNRESET, EPIPE, EAGAIN, Stat, lstat, errno,
@@ -93,6 +93,34 @@ proc withEstimate*(request: ResourceRequest;
   result = request
   result.estimate = ClientEstimate(supplied: true, memoryBytes: memoryBytes)
 
+proc withExpectedMemory*(request: ResourceRequest;
+                         memoryBytes: uint64): ResourceRequest =
+  ## Attaches the peak memory the client EXPECTS the work to reach, for a
+  ## command the daemon has not yet measured (`ExpectedMemoryBit`).
+  ##
+  ## A hint, not an estimate: when no estimate is attached (``withEstimate``)
+  ## the daemon admits the request at the larger of its reservation and this
+  ## figure while the command stats id has no learned memory figure, and
+  ## ignores it once it has one, so it can neither lower nor raise what the
+  ## daemon learned. It is not a memory cap and does not change
+  ## ``resources.memory``. Dropped for a daemon below ``ExpectedMemoryMinor``
+  ## (``supportsExpectedMemory``).
+  result = request
+  result.expectedMemory = ExpectedMemory(present: true, bytes: memoryBytes)
+
+proc withRequesterRecord*(request: ResourceRequest): ResourceRequest =
+  ## Ask that, from the grant on, the daemon's lease file name THIS PROCESS
+  ## as the lease's running child (`RequesterRecordBit`), so that a daemon
+  ## lost before this client reports the real child leaves the next daemon
+  ## charging the lease for as long as this process lives. The lease is
+  ## otherwise an ordinary granted lease: released with the connection, and
+  ## moved to the real child by `markRunning`. For a client whose work can
+  ## start before it reports a child, and which outlives that work
+  ## (`runquota nix-build-hook`'s holder); a client that reports its child
+  ## before starting work needs nothing of the sort.
+  result = request
+  result.recordRequester = true
+
 proc withWidthRange*(request: ResourceRequest; minimum, preferred: MilliCpu;
                      resizable = false): ResourceRequest =
   ## Asks for a CPU RANGE: the daemon grants the widest value in
@@ -110,8 +138,13 @@ proc withWidthRange*(request: ResourceRequest; minimum, preferred: MilliCpu;
   ## daemon's CPU budget, so it does not ask for the impossible).
   result = request
   result.resources.cpu = preferred
+  # The I/O choice travels in the same block's flags: a range set after
+  # `withIoClass` or `withLearnedIoClass` keeps it.
   result.width = WidthRange(present: true, minMilli: minimum.value,
-    preferredMilli: preferred.value, resizable: resizable)
+    preferredMilli: preferred.value, resizable: resizable,
+    memoryPerSlot: request.width.memoryPerSlot,
+    ioChoice: request.width.ioChoice,
+    learnedIoClass: request.width.learnedIoClass)
 
 proc acceptingReclaimed*(request: ResourceRequest): ResourceRequest =
   ## Says this client may be given a RECLAIMED grant: one admitted at the
@@ -130,6 +163,53 @@ proc acceptingReclaimed*(request: ResourceRequest): ResourceRequest =
       preferredMilli: request.resources.cpu.value)
   result.width.acceptsReclaimed = true
 
+proc ensureWidthBlock(request: var ResourceRequest) =
+  ## A request for one CPU value gets a block with both ends equal, so a
+  ## flag can travel (as ``acceptingReclaimed`` does).
+  if not request.width.present:
+    request.width = WidthRange(present: true,
+      minMilli: request.resources.cpu.value,
+      preferredMilli: request.resources.cpu.value)
+
+proc withMemoryPerSlot*(request: ResourceRequest;
+                        perSlot: Bytes): ResourceRequest =
+  ## States the request's memory PER WHOLE SLOT of its width
+  ## (``MemoryPerSlotMinor``) instead of for the whole lease: the daemon
+  ## judges a range at its minimum width's memory and reserves, at the
+  ## grant, the memory of the widest width in the range that memory leaves
+  ## room for, which then caps the range. Without it a range is judged
+  ## against one total, so a total sized for the preferred width can refuse
+  ## a range whose minimum would fit.
+  ##
+  ## To a daemon below ``MemoryPerSlotMinor`` the request is sent as the
+  ## reservation of its preferred width (``widthForPeer``), which never
+  ## reserves less than was meant.
+  result = request
+  result.resources.memory = perSlot
+  result.ensureWidthBlock()
+  result.width.memoryPerSlot = true
+
+proc withIoClass*(request: ResourceRequest; io: IoClass): ResourceRequest =
+  ## DECLARES the request's I/O class (`--io-class`): `io-heavy` and
+  ## `exclusive-io` are charged IO slots as they always were, and the
+  ## daemon applies no learned class over it, a declared `normal` included.
+  ## A daemon below `IoMinor` reads only the class, as before.
+  result = request
+  result.resources.ioClass = io
+  result.ensureWidthBlock()
+  result.width.ioChoice = icDeclared
+
+proc withLearnedIoClass*(request: ResourceRequest;
+                         learned: IoClass): ResourceRequest =
+  ## Sends the class this client LEARNED for the command (from RunQuota's
+  ## figures): judged by the I/O pressure gate only, never charged an IO
+  ## slot. ``learned`` is `normal` or `io-heavy`; exclusivity is only ever
+  ## declared, so `exclusive-io` is sent as `io-heavy`.
+  result = request
+  result.ensureWidthBlock()
+  result.width.ioChoice = icLearned
+  result.width.learnedIoClass = (if learned == ioNormal: ioNormal else: ioHeavy)
+
 proc benchmarkRequest*(request: ResourceRequest): ResourceRequest =
   result = request
   result.purpose = leasePurposeBenchmark
@@ -138,27 +218,62 @@ proc forMachine*(request: ResourceRequest; machineId: string): ResourceRequest =
   result = request
   result.resources = result.resources.forMachine(machineId)
 
-proc requestFrame(client: var RunQuotaClient; kind: RqspMessageKind;
-    payload: string; timeoutMs = 0): uint64 =
+proc writeRequestFrame(client: var RunQuotaClient; kind: RqspMessageKind;
+    payload: string; requestId: var uint64;
+    timeoutMs = 0): FrameWriteOutcome =
+  ## Sends one request and says how the write ended. The request counts as
+  ## in flight -- and its id is returned in ``requestId`` -- only once the
+  ## whole frame was written, so a write that failed takes no slot of
+  ## ``flow.maxInflightRequests``. On any failure ``lastDiagnostic`` says
+  ## why; a refusal for the in-flight limit raises, since nothing was tried.
   if uint32(client.inflightRequestIds.len) >= client.flow.maxInflightRequests:
     client.lastDiagnostic = diagnostic(diagProtocol, "in-flight request limit exceeded")
     raise newException(RunQuotaClientError, client.lastDiagnostic.message)
+  # A request id is never reused, even for a frame that was never sent: ids
+  # only have to be unique on the connection.
   inc client.nextRequestId
-  let requestId = client.nextRequestId
+  requestId = client.nextRequestId
   var frameDiagnostic: Diagnostic
-  if not client.connection.sendFrame(
-      encodeFrame(kind, FrameFlagRequest, requestId, payload),
-      frameDiagnostic, timeoutMs):
+  result = client.connection.writeFrame(
+    encodeFrame(kind, FrameFlagRequest, requestId, payload),
+    frameDiagnostic, timeoutMs)
+  if result == frameWritten:
+    client.inflightRequestIds.add(requestId)
+  else:
     client.lastDiagnostic = frameDiagnostic
+
+proc requestFrame(client: var RunQuotaClient; kind: RqspMessageKind;
+    payload: string; timeoutMs = 0): uint64 =
+  if client.writeRequestFrame(kind, payload, result, timeoutMs) != frameWritten:
     raise newException(RunQuotaClientError, client.lastDiagnostic.message)
-  client.inflightRequestIds.add(requestId)
-  requestId
 
 proc forgetInflight(client: var RunQuotaClient; requestId: uint64) =
   for i, id in client.inflightRequestIds:
     if id == requestId:
       client.inflightRequestIds.delete(i)
       return
+
+proc abandonRequest(client: var RunQuotaClient; requestId: uint64) =
+  ## Stops waiting for ``requestId``'s answer: a bounded read gave up on it.
+  ##
+  ## The request no longer counts as in flight. It used to, for good: a
+  ## bounded liveness probe (``daemonStatus(timeoutMs)``) against a daemon
+  ## too slow to answer in time kept its slot, so a silence of
+  ## ``maxInflightRequests`` probes used the limit up and every request
+  ## after it -- the ``GrantNext`` a waiting build sends once the daemon
+  ## recovers included -- was refused with "in-flight request limit
+  ## exceeded". The answer may still arrive; it is then dropped, not kept
+  ## (``keepUnmatchedFrame``).
+  client.forgetInflight(requestId)
+  client.abandonedRequestIds.incl(requestId)
+
+proc keepUnmatchedFrame(client: var RunQuotaClient; frame: RqspFrame) =
+  ## Keeps a frame that answers another request than the one being read for
+  ## its own reader, unless that request was abandoned: nobody will read
+  ## that answer, so it is dropped rather than buffered forever.
+  let requestId = frame.header.requestId
+  if client.abandonedRequestIds.missingOrExcl(requestId):
+    client.responseBuffer[requestId] = frame
 
 proc readResponse(client: var RunQuotaClient; requestId: uint64;
                   timeoutMs = 0): RqspFrame =
@@ -184,19 +299,21 @@ proc readResponse(client: var RunQuotaClient; requestId: uint64;
       if responseDeadline != 0:
         let remainingNs = responseDeadline - getMonoTime().ticks
         if remainingNs <= 0:
+          client.abandonRequest(requestId)
           client.lastDiagnostic = diagnostic(diagProtocol,
             "daemon response deadline exceeded")
           raise newException(RunQuotaClientError, client.lastDiagnostic.message)
         remainingMs = int((remainingNs + 999_999) div 1_000_000)
       var frame: RqspFrame
       if not client.connection.receiveFrame(frame, remainingMs):
+        client.abandonRequest(requestId)
         client.lastDiagnostic = diagnostic(diagProtocol, "daemon closed the RQSP connection")
         raise newException(RunQuotaClientError, client.lastDiagnostic.message)
       if frame.header.requestId == requestId:
         result = frame
         client.forgetInflight(requestId)
         break
-      client.responseBuffer[frame.header.requestId] = frame
+      client.keepUnmatchedFrame(frame)
   if (result.header.flags and FrameFlagError) != 0 or
       result.header.messageKind == rqError:
     var errorMessage: ProtocolErrorMessage
@@ -211,10 +328,13 @@ proc close*(client: var RunQuotaClient) =
     client.connection.close()
   client.state = csClosed
 
-proc connect*(endpoint: Endpoint; clientName = "runquota-nim";
-              clientVersion = "0.1.0"): RunQuotaClient =
+proc helloOver(connection: LocalConnection; clientName, clientVersion: string;
+               helloTimeoutMs: int): RunQuotaClient =
+  ## The Hello on a connection already made, bounded by `helloTimeoutMs`
+  ## (`0`: unbounded). `connect` and `probeEndpoint` share it, so a probe
+  ## says exactly what every client says.
   result = RunQuotaClient(
-    connection: connectEndpoint(endpoint),
+    connection: connection,
     nextRequestId: 0'u64,
     state: csConnected,
     daemonId: 0'u64,
@@ -265,15 +385,14 @@ proc connect*(endpoint: Endpoint; clientName = "runquota-nim";
   # client on those paths, so nobody else could close it: the descriptor
   # would stay open until the process exits, and the daemon would hold the
   # accepted connection until it noticed the peer was gone. A connection's
-  # life is Hello, then requests, then close (reprobuild-pm
-  # `spec/RunQuota-Protocol-And-Client-Libraries.md`), so a session that is
+  # life is Hello, then requests, then close, so a session that is
   # never established is closed at once. `finally` rather than `except`, so
   # the close also covers anything that is not a `CatchableError`, and the
   # original exception propagates unchanged.
   var established = false
   try:
-    let requestId = result.requestFrame(rqHello, encodeHello(hello), handshakeTimeoutMs())
-    let frame = result.readResponse(requestId, handshakeTimeoutMs())
+    let requestId = result.requestFrame(rqHello, encodeHello(hello), helloTimeoutMs)
+    let frame = result.readResponse(requestId, helloTimeoutMs)
     if frame.header.messageKind != rqHelloOk:
       result.lastDiagnostic = diagnostic(diagProtocol, "daemon did not answer Hello with HelloOk")
       raise newException(RunQuotaClientError, result.lastDiagnostic.message)
@@ -286,10 +405,16 @@ proc connect*(endpoint: Endpoint; clientName = "runquota-nim";
     result.capabilities = helloOk.capabilities
     result.flow = helloOk.flow
     result.socketClass = helloOk.connectionClass
+    result.daemonRunId = helloOk.daemonRunId
     established = true
   finally:
     if not established:
       result.close()
+
+proc connect*(endpoint: Endpoint; clientName = "runquota-nim";
+              clientVersion = "0.1.0"): RunQuotaClient =
+  helloOver(connectEndpoint(endpoint), clientName, clientVersion,
+    handshakeTimeoutMs())
 
 # ---------------------------------------------------------------------------
 # Which socket: the shared one, or the socket of the class `RUNQUOTA_CLASS`
@@ -312,10 +437,14 @@ const classEnvVarName = "RUNQUOTA_CLASS"
 
 type
   ClassSocketRefusedError* = object of RunQuotaClientError
-    ## The class's socket exists and this process may not use it (or it
-    ## failed its trust check). Carries the socket and the class in its
-    ## message; a launcher must not run the work unleased or on the shared
-    ## socket instead.
+    ## The class this process names cannot be reached: its socket refused
+    ## this process or failed its trust check, or there is no socket for
+    ## the class and no daemon at the shared endpoint either
+    ## (`connectForClass` lists every case). Carries the socket and the
+    ## class in its message and fields (`socketPath` is empty only when
+    ## the path could not be derived, as for an invalid class name); a
+    ## launcher must not run the work unleased or on the shared socket
+    ## instead.
     socketPath*: string
     className*: string
 
@@ -377,15 +506,19 @@ proc connectForClass*(className: string; endpoint = defaultEndpoint();
   if problem.len > 0:
     raiseClassRefused("", className, "the class " & classEnvVarName &
       " names is invalid: " & problem)
-  proc fallbackToSharedEndpoint(why: string): RunQuotaClient =
+  proc fallbackToSharedEndpoint(classSocketPath: string): RunQuotaClient =
     # NO SOCKET FOR THE CLASS: the shared endpoint, where a daemon with
     # class sockets answers that the host declares no such class and one
     # that predates them serves the class as at minor 12. No daemon there
-    # either is a refusal, not standalone mode: see above.
+    # either is a refusal, not standalone mode: see above. Like every other
+    # class refusal it names the class socket it looked for, which is the
+    # path the operator needs (a cleanly stopped daemon unlinked it), and
+    # the shared endpoint that did not answer either.
     try:
       return connect(endpoint, clientName, clientVersion)
     except CatchableError as error:
-      raiseClassRefused("", className, why & ", and no daemon answered " &
+      raiseClassRefused(classSocketPath, className,
+        "there is no socket there, and no daemon answered " &
         "at the shared endpoint " & endpoint.path & " either (" &
         error.msg.strip() & ")")
   var classSocket: Endpoint
@@ -395,7 +528,7 @@ proc connectForClass*(className: string; endpoint = defaultEndpoint();
     raiseClassRefused(classSocketPathFor(endpoint.path, className,
       endpoint.kind, endpoint.rendezvousPath), className, error.msg)
   if not classSocketExists(classSocket):
-    return fallbackToSharedEndpoint("there is no socket for the class")
+    return fallbackToSharedEndpoint(classSocket.path)
   when defined(posix):
     if classSocket.kind == endpointUnixSocket:
       var info: Stat
@@ -423,15 +556,14 @@ proc connectForClass*(className: string; endpoint = defaultEndpoint();
       #
       # THIS FALLBACK IS WHY, ON WINDOWS, A CLASS IS CLAIMABLE BY ANYONE ON
       # THE SHARED PIPE, AS AT MINOR 12, UNTIL WINDOWS SERVES CLASS PIPES.
-      # `connectEndpoint`'s owner check (reprobuild-pm
-      # `issues/2026-11-12-the-windows-host-wide-pipe-is-neither-shared-nor-protected-against-squatting.md`)
-      # answers WHICH daemon this client trusts on either pipe; it does not
+      # `connectEndpoint`'s owner check, which guards the shared pipe
+      # against squatting by another account's server, answers WHICH daemon this client trusts on either pipe; it does not
       # give classes their own access control on Windows, because there is
       # no class pipe here for a daemon to serve one on. Any account
       # already trusted to open the shared pipe at all can register for,
       # and so claim, any class through it.
       if code == 2'i32 or code == 3'i32:
-        return fallbackToSharedEndpoint("there is no socket for the class")
+        return fallbackToSharedEndpoint(classSocket.path)
     let why =
       if code != 0: osErrorMsg(OSErrorCode(code)).strip()
       else: error.msg.strip()
@@ -621,8 +753,14 @@ proc failureHint*(failure: ConnectFailure): string =
   of cfkAbsent:
     "No daemon is provisioned at that path."
   of cfkClassRefused:
-    "The host file decides who may claim the class; ask its operator, or " &
-      "unset RUNQUOTA_CLASS to run the work without the class."
+    # One hint for every class refusal, so it names both remedies: the
+    # refusal may be the host file's (who may claim the class) or no
+    # daemon at all (a class socket nobody listens on, or neither a class
+    # socket nor a daemon at the shared endpoint).
+    "If no daemon is running, start it (`runquota daemon start` or the " &
+      "host service); otherwise the host file decides who may claim the " &
+      "class, so ask its operator. Or unset RUNQUOTA_CLASS to run the work " &
+      "without the class."
   of cfkUntrusted, cfkDenied, cfkOther, cfkNone:
     ""
 
@@ -687,6 +825,30 @@ proc supportsNegotiatedWidths*(client: RunQuotaClient): bool =
   ## messages. Below ``NegotiatedWidthsMinor`` a request asks for one value.
   client.capabilities.protocolMinor >= NegotiatedWidthsMinor
 
+proc supportsMemoryPerSlot*(client: RunQuotaClient): bool =
+  ## Whether the daemon reads a request's memory per slot
+  ## (``withMemoryPerSlot``): its `HelloOk` reported ``MemoryPerSlotMinor``
+  ## or later.
+  client.capabilities.protocolMinor >= MemoryPerSlotMinor
+
+proc supportsExpectedMemory*(client: RunQuotaClient): bool =
+  ## Whether the daemon reads an expected peak on a request
+  ## (``withExpectedMemory``): its `HelloOk` reported ``ExpectedMemoryMinor``
+  ## or later. Below it the hint is not sent.
+  client.capabilities.protocolMinor >= ExpectedMemoryMinor
+
+proc expectedForDaemon(client: RunQuotaClient;
+                       expected: ExpectedMemory): ExpectedMemory =
+  ## The expected peak as this daemon may be sent it: unchanged at
+  ## ``ExpectedMemoryMinor`` or above, absent below it, where the requester
+  ## flag announcing it would make the daemon refuse the whole frame.
+  if client.supportsExpectedMemory(): expected
+  else: ExpectedMemory(present: false, bytes: 0'u64)
+
+proc slotsOf(milli: uint32): uint64 =
+  ## Whole slots a width occupies: a part of a slot counts as one.
+  (uint64(milli) + 999'u64) div 1000'u64
+
 proc widthForPeer*(width: WidthRange; peerMinor: uint16; peerCpuSlots: uint32;
                    resources: var ResourceVector): WidthRange =
   ## The width as a daemon at protocol minor `peerMinor` can be asked for
@@ -694,11 +856,29 @@ proc widthForPeer*(width: WidthRange; peerMinor: uint16; peerCpuSlots: uint32;
   ## ``resources.cpu`` (the preferred width), capped to its CPU budget but
   ## never below the minimum, so a range it cannot express does not turn
   ## into a request it must refuse.
-  if not width.present or peerMinor >= NegotiatedWidthsMinor:
-    return width
-  if peerCpuSlots > 0'u32 and resources.cpu.value > peerCpuSlots:
-    resources.cpu = milliCpu(max(peerCpuSlots, width.minMilli))
-  WidthRange(present: false)
+  ##
+  ## A per-slot memory figure (``withMemoryPerSlot``) sent to a daemon below
+  ## ``MemoryPerSlotMinor`` becomes the reservation of the width that daemon
+  ## is asked for at most -- the preferred one, capped as above -- because
+  ## such a daemon ignores the flag and would read the per-slot figure as the
+  ## whole lease's.
+  result = width
+  if width.present and width.memoryPerSlot and
+      peerMinor < MemoryPerSlotMinor:
+    result.memoryPerSlot = false
+  if width.present and peerMinor < NegotiatedWidthsMinor:
+    if peerCpuSlots > 0'u32 and resources.cpu.value > peerCpuSlots:
+      resources.cpu = milliCpu(max(peerCpuSlots, width.minMilli))
+    result = WidthRange(present: false)
+  if width.present and width.memoryPerSlot and
+      peerMinor < MemoryPerSlotMinor:
+    let slots = slotsOf(
+      if peerMinor < NegotiatedWidthsMinor: resources.cpu.value
+      else: width.preferredMilli)
+    let perSlot = resources.memory.value
+    resources.memory = bytes(
+      if slots > 0'u64 and perSlot > high(uint64) div slots: high(uint64)
+      else: perSlot * slots)
 
 proc forDaemon(client: RunQuotaClient; width: WidthRange;
                resources: var ResourceVector): WidthRange =
@@ -962,7 +1142,10 @@ proc requestLease*(session: var RunQuotaSession;
     purpose: request.purpose,
     metadata: request.metadata,
     estimate: request.estimate,
-    width: width
+    width: width,
+    recordRequester: request.recordRequester and
+      session.client[].capabilities.protocolMinor >= DaemonRunMinor,
+    expectedMemory: session.client[].expectedForDaemon(request.expectedMemory)
   )
   var validDenial = false
   try:
@@ -1013,7 +1196,9 @@ proc toCandidate*(clientCandidateId: uint64;
     purpose: request.purpose,
     metadata: request.metadata,
     estimate: request.estimate,
-    width: request.width
+    width: request.width,
+    recordRequester: request.recordRequester,
+    expectedMemory: request.expectedMemory
   )
 
 proc sendCandidateOffer*(session: var RunQuotaSession;
@@ -1028,6 +1213,10 @@ proc sendCandidateOffer*(session: var RunQuotaSession;
   for candidate in candidates:
     var entry = candidate
     entry.width = session.client[].forDaemon(entry.width, entry.resources)
+    entry.recordRequester = entry.recordRequester and
+      session.client[].capabilities.protocolMinor >= DaemonRunMinor
+    entry.expectedMemory = session.client[].expectedForDaemon(
+      entry.expectedMemory)
     copied.add(entry)
   let msg = CandidateOfferMessage(sessionId: session.id, candidates: copied)
   session.client[].requestFrame(rqOfferCandidates, encodeCandidateOffer(msg))
@@ -1089,13 +1278,26 @@ type
     ##   on the same request rather than emitting a fresh GrantNext.  A
     ##   timeout is *ambiguous* on its own (a merely-slow daemon vs a
     ##   wedged one); callers disambiguate with a ``daemonStatus`` liveness
-    ##   probe before concluding the daemon is unresponsive.
+    ##   probe before concluding the daemon is unresponsive.  With
+    ##   ``writeDeferred`` the GrantNext could not even be SENT within the
+    ##   bound (see ``GrantPollFrame.writeDeferred``): the same silence, met
+    ##   one step earlier.
     grantPollFrame
     grantPollTimeout
 
   GrantPollFrame* = object
     kind*: GrantPollKind
     decisions*: seq[OfferedLease]   ## valid when ``kind == grantPollFrame``.
+    writeDeferred*: bool
+      ## ``kind == grantPollTimeout`` only: this attempt had to send a new
+      ## GrantNext and could not write ANY of it within the bound -- the
+      ## daemon was not draining its socket. Nothing was sent, the stream is
+      ## intact, and no request is parked, so the next attempt sends one.
+      ## It is reported as a timeout and not raised because to the caller it
+      ## is the same thing: a daemon that did not answer within the bound,
+      ## which the caller's liveness probe and silence deadline already
+      ## judge. Raising failed the work that was waiting for the grant on
+      ## the first slow moment of a loaded host, though nothing was lost.
 
 proc pollNextGrantBounded*(session: var RunQuotaSession;
                            timeoutMs: int): GrantPollFrame =
@@ -1114,6 +1316,13 @@ proc pollNextGrantBounded*(session: var RunQuotaSession;
   ## ``timeoutMs <= 0`` falls back to a single blocking round-trip
   ## (equivalent to ``pollNextGrant``) so callers that want the legacy
   ## behaviour still work.
+  ##
+  ## The bound covers the write of a new GrantNext too. A write that runs
+  ## out of it before sending anything is a timeout with ``writeDeferred``,
+  ## not an error: the connection is intact and the next call sends the
+  ## request. A write that runs out after part of the frame has broken the
+  ## stream (the socket is shut down) and raises, like any other transport
+  ## failure; so does a closed peer.
   if not session.active:
     session.client[].lastDiagnostic =
       diagnostic(diagInvalidArgument, "session is not active")
@@ -1122,8 +1331,22 @@ proc pollNextGrantBounded*(session: var RunQuotaSession;
     return GrantPollFrame(kind: grantPollFrame, decisions: session.pollNextGrant())
   if session.pendingGrantRequestId == 0'u64:
     let msg = GrantNextMessage(sessionId: session.id)
-    session.pendingGrantRequestId =
-      session.client[].requestFrame(rqGrantNext, encodeGrantNext(msg), timeoutMs)
+    var sentId: uint64
+    case session.client[].writeRequestFrame(rqGrantNext, encodeGrantNext(msg),
+        sentId, timeoutMs)
+    of frameWritten:
+      session.pendingGrantRequestId = sentId
+    of frameWriteTimedOutUnsent:
+      # Nothing parked, nothing in flight: ``writeRequestFrame`` counts a
+      # request only once it is written, so the next call simply sends it.
+      return GrantPollFrame(kind: grantPollTimeout, writeDeferred: true)
+    of frameWriteTimedOutPartial, frameWritePeerClosed:
+      # The connection is lost. Say how: the detail is what tells a frame
+      # cut off part-way from a write that sent nothing.
+      let lost = session.client[].lastDiagnostic
+      raise newException(RunQuotaClientError,
+        if lost.detail.len > 0: lost.message & ": " & lost.detail
+        else: lost.message)
   let requestId = session.pendingGrantRequestId
   # If the response was already buffered by an earlier read, take it now.
   if session.client[].responseBuffer.hasKey(requestId):
@@ -1143,7 +1366,7 @@ proc pollNextGrantBounded*(session: var RunQuotaSession;
     # request id stays parked so we keep waiting on the same GrantNext.
     return GrantPollFrame(kind: grantPollTimeout)
   if frame.header.requestId != requestId:
-    session.client[].responseBuffer[frame.header.requestId] = frame
+    session.client[].keepUnmatchedFrame(frame)
     # We received *a* frame (liveness) but not the one we wanted; report it
     # as a timeout for this request so the caller resets its clock on the
     # next bounded read picking up the right id — but the parked id stays.
@@ -1285,10 +1508,10 @@ proc requestGrow*(lease: var RunQuotaLease;
 # ---------------------------------------------------------------------------
 
 const ParentLeaseEnvVar* = "RUNQUOTA_PARENT_LEASE"
-  ## Set by a supervising client for the process tree it launched, to the id
-  ## of the lease that tree runs under. A client that finds it asks for a
-  ## sub-lease of that lease instead of a host lease, rather than queueing
-  ## on the host behind its own parent.
+  ## Set by a supervising client for the process tree it launched, to the
+  ## lease that tree runs under (`parentLeaseValue`). A client that finds it
+  ## asks for a sub-lease of that lease instead of a host lease, rather than
+  ## queueing on the host behind its own parent.
 
 const ParentCpuMilliEnvVar* = "RUNQUOTA_PARENT_CPU_MILLI"
   ## Set beside `RUNQUOTA_PARENT_LEASE`, by the same supervising client, to
@@ -1307,27 +1530,77 @@ const BridgeLeaseEnvVar* = "RUNQUOTA_BRIDGE_LEASE"
   ## width out as tokens, so a sub-lease that took width from the bridge's
   ## lease would count the same slots twice.
 
-proc leaseIdFromEnvironment(name: string): Option[LeaseId] =
-  ## The lease id a variable holds, or none. A value that is not a positive
-  ## decimal lease id is treated as absent: these variables are scheduling
-  ## hints inherited through arbitrary process trees, and a malformed one
-  ## must not make every client below it fail.
-  let text = getEnv(name).strip()
-  if text.len == 0 or text.len > 20:
-    return none(LeaseId)
-  for ch in text:
-    if ch notin {'0' .. '9'}:
-      return none(LeaseId)
-  try:
-    let value = parseBiggestUInt(text)
-    if value == 0'u64: none(LeaseId) else: some(leaseId(uint64(value)))
-  except ValueError:
-    none(LeaseId)
+type ParentLeaseRef* = object
+  ## A lease named across a connection: its id and the daemon run it was
+  ## granted under. Lease ids restart with every daemon run, so the id alone
+  ## would name whatever lease of the NEXT run has the same number
+  ## (the user book's "Running leases across a restart"). ``runId`` is 0
+  ## when the reference names no run: it was written by a launcher older than
+  ## `DaemonRunMinor`, or under a daemon below it. A daemon at that minor
+  ## refuses such a reference with `invalid argument`.
+  id*: LeaseId
+  runId*: uint64
 
-proc parentLeaseFromEnvironment*(): Option[LeaseId] =
-  ## The parent lease named by `RUNQUOTA_PARENT_LEASE`, or none (absent or
-  ## malformed).
-  leaseIdFromEnvironment(ParentLeaseEnvVar)
+proc `$`*(parent: ParentLeaseRef): string =
+  ## `<lease id>@<run id in 16 hex digits>`, or the bare decimal id for a
+  ## reference that names no run: the spelling of the variable, and the
+  ## spelling diagnostics use.
+  if parent.runId == 0'u64: $parent.id.value
+  else: $parent.id.value & "@" & toHex(parent.runId, 16).toLowerAscii()
+
+proc parseParentLease*(text: string): Option[ParentLeaseRef] =
+  ## A `RUNQUOTA_PARENT_LEASE` value: `<lease id>@<run id>` (16 hex digits),
+  ## or a bare decimal lease id from a launcher that predates run
+  ## identifiers. Anything else is none: the variable is a scheduling hint
+  ## inherited through arbitrary process trees, and a malformed one must not
+  ## make every client below it fail.
+  ##
+  ## THE NEW SPELLING IS NOT A DECIMAL NUMBER ON PURPOSE. A client older
+  ## than run identifiers reads it as malformed, so as absent, and takes a
+  ## host lease: it never names a lease of another run by its bare id.
+  let value = text.strip()
+  let at = value.find('@')
+  let idText = if at < 0: value else: value[0 ..< at]
+  if idText.len == 0 or idText.len > 20:
+    return none(ParentLeaseRef)
+  for ch in idText:
+    if ch notin {'0' .. '9'}:
+      return none(ParentLeaseRef)
+  var parsed: ParentLeaseRef
+  try:
+    let id = parseBiggestUInt(idText)
+    if id == 0'u64: return none(ParentLeaseRef)
+    parsed.id = leaseId(uint64(id))
+  except ValueError:
+    return none(ParentLeaseRef)
+  if at >= 0:
+    let runText = value[at + 1 .. ^1]
+    if runText.len != 16:
+      return none(ParentLeaseRef)
+    for ch in runText:
+      if ch notin HexDigits:
+        return none(ParentLeaseRef)
+    try:
+      parsed.runId = uint64(fromHex[BiggestUInt](runText))
+    except ValueError:
+      return none(ParentLeaseRef)
+    if parsed.runId == 0'u64:
+      return none(ParentLeaseRef)
+  some(parsed)
+
+proc parentLeaseFromEnvironment*(): Option[ParentLeaseRef] =
+  ## The parent lease named by `RUNQUOTA_PARENT_LEASE`, or none
+  ## (`parseParentLease`).
+  parseParentLease(getEnv(ParentLeaseEnvVar))
+
+proc parentLeaseReference*(lease: RunQuotaLease): ParentLeaseRef =
+  ## The reference to `lease` that a tree launched under it inherits: its id
+  ## and the run of the daemon that granted it.
+  ParentLeaseRef(id: lease.id, runId: lease.session[].client[].daemonRunId)
+
+proc parentLeaseValue*(lease: RunQuotaLease): string =
+  ## `RUNQUOTA_PARENT_LEASE`'s value for a tree launched under `lease`.
+  $lease.parentLeaseReference()
 
 proc parentCpuMilliFromEnvironment*(): Option[uint32] =
   ## The parent's granted CPU named by `RUNQUOTA_PARENT_CPU_MILLI`, or none
@@ -1350,17 +1623,18 @@ proc clampMinToParent*(minMilli: uint32): uint32 =
   let parentCpu = parentCpuMilliFromEnvironment()
   if parentCpu.isSome: min(minMilli, parentCpu.get()) else: minMilli
 
-proc bridgeLeaseFromEnvironment*(): Option[LeaseId] =
+proc bridgeLeaseFromEnvironment*(): Option[ParentLeaseRef] =
   ## The bridge lease named by `RUNQUOTA_BRIDGE_LEASE`, or none (absent or
-  ## malformed).
-  leaseIdFromEnvironment(BridgeLeaseEnvVar)
+  ## malformed). Spelled as `RUNQUOTA_PARENT_LEASE` is (`parseParentLease`):
+  ## the bridge's lease id and the daemon run that granted it.
+  parseParentLease(getEnv(BridgeLeaseEnvVar))
 
 proc supportsSubLeases*(client: RunQuotaClient): bool =
   ## Whether the daemon understands `RequestSubLease`. Below
   ## `SubLeaseMinor` a client takes a host lease instead.
   client.capabilities.protocolMinor >= SubLeaseMinor
 
-proc offerSubLease*(session: var RunQuotaSession; parent: LeaseId;
+proc offerSubLease*(session: var RunQuotaSession; parent: ParentLeaseRef;
                     clientCandidateId: uint64;
                     label, commandStatsId: string;
                     cpuMin, cpuPreferred: MilliCpu;
@@ -1393,7 +1667,12 @@ proc offerSubLease*(session: var RunQuotaSession; parent: LeaseId;
       session.client[].lastDiagnostic.message)
   let msg = RequestSubLeaseMessage(
     sessionId: session.id,
-    parentLeaseId: parent,
+    parentLeaseId: parent.id,
+    # The run the parent was granted under, to a daemon that reads it. One
+    # below `DaemonRunMinor` knows no runs and refuses trailing bytes.
+    parentRunId: parent.runId,
+    sendParentRunId:
+      session.client[].capabilities.protocolMinor >= DaemonRunMinor,
     clientCandidateId: clientCandidateId,
     label: label,
     commandStatsId: commandStatsId,
@@ -1404,7 +1683,8 @@ proc offerSubLease*(session: var RunQuotaSession; parent: LeaseId;
     encodeRequestSubLease(msg))
   session.decodeDecisionBatch(session.client[].readResponse(requestId))
 
-proc requestSubLeaseWaiting*(session: var RunQuotaSession; parent: LeaseId;
+proc requestSubLeaseWaiting*(session: var RunQuotaSession;
+                             parent: ParentLeaseRef;
                              label, commandStatsId: string;
                              cpuMin, cpuPreferred: MilliCpu;
                              memory: Bytes;
@@ -1470,7 +1750,8 @@ const
     ## and the work runs unreported. The work must never wait on its own
     ## record.
 
-proc requestReportingSubLease*(session: var RunQuotaSession; parent: LeaseId;
+proc requestReportingSubLease*(session: var RunQuotaSession;
+                               parent: ParentLeaseRef;
                                label, commandStatsId: string): RunQuotaLease =
   ## A REPORTING-ONLY sub-lease of `parent`: one that reserves nothing
   ## (`ReportingSubLeaseCpuMilli`, `ReportingSubLeaseMemoryBytes`) and exists
@@ -1576,7 +1857,7 @@ proc markVirtualMachineStarted*(lease: var RunQuotaLease; processId: uint64;
   lease.state = leaseClientRunning
 
 # ---------------------------------------------------------------------------
-# Domain extensions: the write path (M17)
+# Domain extensions: the write path
 # ---------------------------------------------------------------------------
 
 proc declareExtension*(session: var RunQuotaSession;
@@ -1629,7 +1910,7 @@ proc recordExtensionRow*(session: var RunQuotaSession; leaseId: uint64;
   ## ONE BUFFERED WRITE AND NO ROUND TRIP, exactly like ``lease.observe``.
   ## Nothing is read back and no in-flight slot is consumed: §"Write Path"
   ## forbids an observation from introducing an additional round trip and
-  ## OS-1 forbids recording one from blocking the work being observed.
+  ## recording one must never block the work being observed.
   ##
   ## SILENT ON A DEAD CONNECTION, deliberately. A failed send is a lost
   ## observation, and losing one is always preferable to perturbing the
@@ -1781,7 +2062,7 @@ proc reportObservation*(lease: var RunQuotaLease; cpuMilliPct: uint32;
   ## ONE BUFFERED WRITE AND NO ROUND TRIP. Nothing is read back, no request
   ## id is registered, and no in-flight slot is consumed: §"Write Path"
   ## forbids an observation from introducing an additional round trip, and
-  ## OS-1 forbids recording one from blocking the work being observed. A
+  ## recording one must never block the work being observed. A
   ## caller sends this from the loop it already runs while waiting for its
   ## child, next to the telemetry sample it already takes.
   ##
@@ -1895,6 +2176,11 @@ proc supportsFinishTotals*(client: RunQuotaClient): bool =
   ## `HelloOk` reported protocol minor `FinishTotalsMinor` or later.
   client.capabilities.protocolMinor >= FinishTotalsMinor
 
+proc supportsIo*(client: RunQuotaClient): bool =
+  ## Whether the daemon reads a finish's I/O series and wait, and answers
+  ## with learned I/O classes (`IoMinor`).
+  client.capabilities.protocolMinor >= IoMinor
+
 proc supportsMemoryCap*(client: RunQuotaClient): bool =
   ## Whether the daemon computes memory caps and reads what a launcher
   ## reports of one (the `lfCapExceeded` finish, the finish's memory-cap
@@ -1973,8 +2259,12 @@ proc finish*(lease: var RunQuotaLease; outcome = succeeded();
     diagnostic: finishDiagnostic,
     totals: (if carriesTotals: totals else: FinishTotals(known: false)),
     cpuProfile: (if carriesTotals: cpuProfile else: noCpuProfile()),
-    sizing: (if lease.session[].client[].supportsSizing(): sizing
-             else: noFinishSizing()),
+    sizing: (if not lease.session[].client[].supportsSizing():
+               noFinishSizing()
+             elif not lease.session[].client[].supportsIo():
+               # An older daemon refuses the I/O section's presence bit.
+               (var older = sizing; older.ioProfile = noIoProfile(); older)
+             else: sizing),
     wantExpectedDuration: asks,
     memoryCap: (if capSupported: memoryCap
                 else: FinishMemoryCap(present: false))
@@ -2150,7 +2440,7 @@ proc daemonStatus*(client: var RunQuotaClient;
     raise newException(RunQuotaClientError, client.lastDiagnostic.message)
 
 # ---------------------------------------------------------------------------
-# Standalone mode: no daemon at all (M14)
+# Standalone mode: no daemon at all
 # ---------------------------------------------------------------------------
 
 proc daemonReachable*(endpoint: Endpoint): bool =
@@ -2159,13 +2449,61 @@ proc daemonReachable*(endpoint: Endpoint): bool =
   ## A full Hello handshake rather than a socket-file test: a stale socket
   ## inode outlives the daemon that bound it, and a client that treated the
   ## file's existence as an answer would take the daemon path and fail the
-  ## work — which is the outcome OS-4 forbids.
+  ## work — the one outcome a missing daemon must never cause.
   try:
     var client = connect(endpoint)
     client.close()
     true
   except CatchableError:
     false
+
+type
+  EndpointProbe* = enum
+    ## What one connection attempt learned about the daemon at an endpoint.
+    probeNobodyListens
+      ## The connection could not be made: no daemon is bound there (a
+      ## socket file a dead daemon left behind refuses the connection too),
+      ## or the endpoint is one this client refuses to connect through, the
+      ## same failures that make `daemonReachable` answer false.
+    probeAnswered
+      ## A daemon accepted the connection and answered the Hello.
+    probeSilent
+      ## Something is there but did not answer within the bound: it did not
+      ## take the connection (a full listen backlog, every pipe instance
+      ## busy), or took it and did not answer the Hello -- a daemon that is
+      ## wedged, still busy, or closing connections because it is about to
+      ## exit. Still there.
+
+proc probeEndpoint*(endpoint: Endpoint; withinMs: int): EndpointProbe =
+  ## Connect, say Hello and close, the connect and the answer together
+  ## taking at most `withinMs` (at least 1 ms) and never longer than the
+  ## handshake bound every client uses. Unlike `daemonReachable`, it tells a daemon that
+  ## is gone from one that is there and does not answer in time: a caller
+  ## waiting for a daemon to go must not take the second for the first.
+  let usual = handshakeTimeoutMs()
+  let bound =
+    if usual == 0: max(withinMs, 1)   # `0` is "unbounded"; the caller is not
+    else: clamp(withinMs, 1, usual)
+  let started = getMonoTime()
+  var connection: LocalConnection
+  try:
+    # The connect shares the budget: a daemon whose backlog or pipe
+    # instances stay busy is THERE, not gone.
+    connection = connectEndpoint(endpoint, rendezvousPolicy(),
+      busyBudgetMillis = int64(bound))
+  except EndpointBusyError:
+    return probeSilent
+  except CatchableError:
+    return probeNobodyListens
+  let helloBound =
+    max(1, bound - int(inMilliseconds(getMonoTime() - started)))
+  try:
+    var client = helloOver(connection, "runquota-nim", "0.1.0", helloBound)
+    client.close()
+    probeAnswered
+  except CatchableError:
+    # `helloOver` closed the connection on its way out.
+    probeSilent
 
 proc flushStandaloneAtExit*(capture: var StandaloneCapture;
                             endpoint: Endpoint): StandaloneFlushReason =

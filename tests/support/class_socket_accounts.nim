@@ -25,6 +25,22 @@
 ## private mount namespace, so names (`ci`, `member`) resolve as on a real
 ## host; nothing outside the namespace sees them. No root and no persistent
 ## change on the host: the namespace ends with the test.
+## `newuidmap(1)` refuses a process whose real gid is not its account's
+## primary group, so when it differs (`sg`, `newgrp`, a session started with
+## another gid) `unshare` is started under `sg <primary group>`, through
+## `user_namespaces.underPrimaryGroup` as every subordinate-id mapping is.
+##
+## NSCD IS HIDDEN TOO. glibc asks the name service cache daemon before it
+## reads `/etc/group`, and a host's nscd (the NixOS default,
+## `services.nscd`) answers from the HOST's files, which the bind mount
+## does not reach: `getent group ci` then finds nothing although
+## `/etc/group` lists it, and the daemon refuses `socket-group = "ci"`. So
+## an empty directory is bind-mounted over each nscd socket directory that
+## exists (`/run/nscd`, `/var/run/nscd`); glibc finds no socket and reads
+## the files, as on a host without nscd. `prepareAccounts` then checks, in
+## this process, that every account and group resolves by name and number,
+## so a lookup source the mount does not reach fails the scenario naming
+## it rather than as a daemon that "names no group".
 ##
 ## Accounts, as the scenario expects them on every platform:
 ##
@@ -39,6 +55,8 @@
 ## account is NOT in.
 
 import std/[os, osproc, streams, strtabs, strutils]
+
+import user_namespaces
 
 when defined(linux):
   import std/posix
@@ -90,12 +108,7 @@ when defined(linux):
     let entry = getpwuid(getuid())
     if entry == nil: "" else: $entry.pw_name
 
-  proc tool(name: string): string =
-    ## A host tool, from PATH or its usual place. `newuidmap` must be the
-    ## set-user-id one the distribution installs.
-    result = findExe(name)
-    if result.len == 0 and fileExists("/usr/bin/" & name):
-      result = "/usr/bin/" & name
+  proc tool(name: string): string = hostTool(name)
 
 proc accountsUnavailable*(): string =
   ## Why the accounts cannot be arranged here (the test is then SKIPPED,
@@ -130,12 +143,22 @@ proc enterAccountsHost*(scenario: string; extraEnv: openArray[(string,
     for (key, value) in extraEnv:
       env[key] = value
     let count = min(min(uids.count, gids.count), 65536) - 1
-    let process = startProcess(tool("unshare"), args = [
-        "--user", "--map-root-user",
-        "--map-users=1:" & $uids.start & ":" & $count,
-        "--map-groups=1:" & $gids.start & ":" & $count,
-        "--setgroups=allow", "--mount", "--fork", "--",
-        getAppFilename()],
+    var command = @[tool("unshare"), "--user", "--map-root-user",
+      "--map-users=1:" & $uids.start & ":" & $count,
+      "--map-groups=1:" & $gids.start & ":" & $count,
+      "--setgroups=allow", "--mount", "--fork", "--",
+      getAppFilename()]
+    # BACK TO THE ACCOUNT'S PRIMARY GROUP FIRST (`user_namespaces`): nothing
+    # about the scenario depends on the gid outside the namespace, so a
+    # session with another real gid runs `unshare` under `sg <primary
+    # group>` rather than failing for a reason unrelated to class sockets.
+    let switched = underPrimaryGroup(command)
+    if switched.refused.len > 0:
+      return (code: 1, output: switched.refused)
+    command = switched.command
+    let exe = command[0]
+    let args = command[1 .. ^1]
+    let process = startProcess(exe, args = args,
       env = env, options = {poStdErrToStdOut})
     let output = process.outputStream.readAll()
     let code = process.waitForExit()
@@ -149,6 +172,49 @@ when defined(linux):
                  data: pointer): cint {.importc: "mount",
     header: "<sys/mount.h>".}
   const msBind = culong(4096)
+
+  const NscdSocketDirs* = ["/run/nscd", "/var/run/nscd"]
+    ## Where glibc's nscd client looks for the daemon's socket
+    ## (`_PATH_NSCDSOCKET`, `/var/run/nscd/socket`; `/var/run` is a link to
+    ## `/run` on most hosts, a directory of its own on some).
+
+  proc bindOver(source, target: string) =
+    if mountCall(source.cstring, target.cstring, nil, msBind, nil) != 0:
+      raise newException(OSError, "bind-mounting " & source & " over " &
+        target & ": " & $strerror(errno))
+
+  proc hideNscd(empty: string) =
+    ## Bind the empty directory `empty` over every nscd socket directory
+    ## that exists here, once per real directory.
+    var hidden: seq[string] = @[]
+    for dir in NscdSocketDirs:
+      if not dirExists(dir):
+        continue
+      let real = expandFilename(dir)
+      if real in hidden:
+        continue
+      bindOver(empty, real)
+      hidden.add(real)
+
+  proc resolutionProblems*(): seq[string] =
+    ## Every account and group of the table above that does not resolve, by
+    ## name, to its number through the C library (NSS, as the daemon and
+    ## `setpriv` look them up). Empty when all do.
+    for account in [RqdAccount, MemberAccount, OutsiderAccount]:
+      let entry = getpwnam(account.name.cstring)
+      if entry == nil:
+        result.add("user " & account.name & " does not resolve")
+      elif int(entry.pw_uid) != account.uid:
+        result.add("user " & account.name & " resolves to uid " &
+          $entry.pw_uid & ", not " & $account.uid)
+    for (name, gid) in [RendezvousGroup, ClassGroup, ForeignGroup,
+                        (name: "member", gid: 1002)]:
+      let entry = getgrnam(name.cstring)
+      if entry == nil:
+        result.add("group " & name & " does not resolve")
+      elif int(entry.gr_gid) != gid:
+        result.add("group " & name & " resolves to gid " & $entry.gr_gid &
+          ", not " & $gid)
 
 proc prepareAccounts*(root: string) =
   ## Inside the accounts host: make the accounts and groups of the table
@@ -173,9 +239,15 @@ proc prepareAccounts*(root: string) =
       setFilePermissions(path, {fpUserRead, fpUserWrite, fpGroupRead,
         fpOthersRead})
     for (source, target) in [(passwd, "/etc/passwd"), (group, "/etc/group")]:
-      if mountCall(source.cstring, target.cstring, nil, msBind, nil) != 0:
-        raise newException(OSError, "bind-mounting " & source & " over " &
-          target & ": " & $strerror(errno))
+      bindOver(source, target)
+    let empty = root / "no-nscd"
+    createDir(empty)
+    hideNscd(empty)
+    let problems = resolutionProblems()
+    if problems.len > 0:
+      raise newException(OSError, "the accounts do not resolve by name " &
+        "after the account database was replaced: " & problems.join("; ") &
+        " (a lookup source the bind mounts do not reach answers first)")
   else:
     discard root
 

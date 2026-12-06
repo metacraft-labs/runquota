@@ -69,7 +69,7 @@ when defined(posix):
     ## Bounded by default (500 polls of 20 ms and a round trip each): a
     ## defect that queues a grant forever fails the case instead of hanging
     ## the file until the runner's bound.
-    session.requestSubLeaseWaiting(parent.id, "sub", "",
+    session.requestSubLeaseWaiting(parent.parentLeaseReference(), "sub", "",
       milliCpu(minMilli), milliCpu(prefMilli), bytes(memory),
       pollMillis = 20, maxPolls = maxPolls)
 
@@ -77,7 +77,10 @@ when defined(posix):
                parent: LeaseId; minMilli, prefMilli: uint32;
                memory = 0'u64): Diagnostic =
     try:
-      discard session.requestSubLeaseWaiting(parent, "sub", "",
+      # A lease id named under the run of the daemon asked: the refusals
+      # below are about the parent itself, not about a stale run.
+      discard session.requestSubLeaseWaiting(
+        ParentLeaseRef(id: parent, runId: client.daemonRunId), "sub", "",
         milliCpu(minMilli), milliCpu(prefMilli), bytes(memory), maxPolls = 1)
       result = diagnostic(diagOk, "granted")
     except RunQuotaClientError:

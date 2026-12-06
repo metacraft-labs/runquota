@@ -22,8 +22,8 @@
 #           classified too.
 #   tool, bench, manual
 #           not run by CI. "Notes" must say why. `manual` is a gate a person
-#           runs; the metacraft-pm CI-Test-Coverage ground rules allow one only
-#           with the reason recorded here.
+#           runs, allowed only with the reason recorded here, because a
+#           gate nobody is told to run is a gate nobody runs.
 #
 # Asserted, besides the table itself:
 #   1. Every recipe has exactly one row, and every row names a recipe.

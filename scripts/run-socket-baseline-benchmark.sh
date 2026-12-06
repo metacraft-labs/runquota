@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 #
-# M1 SOCKET BASELINE: what RunQuota's socket costs a real `repro` build.
+# SOCKET BASELINE: what RunQuota's socket costs a real `repro` build.
 #
 # THIS IS THE ONLY BENCHMARK IN THIS REPOSITORY WHOSE WORKLOAD IS NOT
-# SYNTHETIC. The M5 `ipc` suite and the M13 write-path suite both drive a real
-# daemon over a real socket from a tight loop; M1's gate says "a real wide
+# SYNTHETIC. The process/ipc benchmark's `ipc` suite and the observation
+# write-path suite both drive a real daemon over a real socket from a tight
+# loop; the socket baseline's gate says "a real wide
 # build and a real parallel test run", so the client here is `repro` itself and
 # the instrument is a measuring relay on the wire. See
-# benchmarks/lib/runquota_m1_tap.nim for why that is the only place a
+# benchmarks/lib/runquota_socket_tap.nim for why that is the only place a
 # measurement can stand when the client is a binary this repository does not
 # compile.
 #
@@ -46,18 +47,18 @@ mkdir -p bench-results build/bin build/nimcache test-logs
 resolve_build_mode release
 ensure_apps_built_in_mode "${RUNQUOTA_RESOLVED_BUILD_MODE}"
 
-bench_bin="build/bin/runquota_m1_bench"
+bench_bin="build/bin/runquota_socket_baseline_bench"
 nim c \
   --threads:on \
   --hints:off \
   ${nim_mode_flags[@]+"${nim_mode_flags[@]}"} \
-  --nimcache:"build/nimcache/runquota_m1_bench" \
+  --nimcache:"build/nimcache/runquota_socket_baseline_bench" \
   --out:"${bench_bin}" \
-  benchmarks/lib/runquota_m1_bench.nim >/dev/null
+  benchmarks/lib/runquota_socket_baseline_bench.nim >/dev/null
 
 repro_bin="${REPRO_BIN:-$(cd .. && pwd)/reprobuild/build/bin/repro}"
 if [ ! -x "${repro_bin}" ]; then
-  echo "M1 needs a built \`repro\`: set REPRO_BIN, or run \`just build\` in the" \
+  echo "The socket baseline needs a built \`repro\`: set REPRO_BIN, or run \`just build\` in the" \
        "sibling reprobuild checkout. Looked at: ${repro_bin}" >&2
   exit 2
 fi
@@ -99,7 +100,7 @@ wide_dir="${examples_root}/c-cpp-make/wide-binary"
 # Execute under reprobuild's environment, then restore this checkout's cwd:
 # the harness binary and result paths below are relative to runquota.
 if ! command -v repro >/dev/null 2>&1; then
-  echo "M1 needs repro on PATH to enter ${reprobuild_root}'s environment." >&2
+  echo "The socket baseline needs repro on PATH to enter ${reprobuild_root}'s environment." >&2
   exit 2
 fi
 # Positional arguments expand after activation, in the child shell.
@@ -119,7 +120,7 @@ run_subject() {
   if [ "${M1_CAPTURE:-on}" = "off" ]; then
     daemon_extra=(--daemon-arg=--no-write-stats)
   fi
-  echo "M1: ${name} (${invocations} invocations, runquota=${RUNQUOTA_RESOLVED_BUILD_MODE}," \
+  echo "socket baseline: ${name} (${invocations} invocations, runquota=${RUNQUOTA_RESOLVED_BUILD_MODE}," \
        "repro=${repro_mode})" >&2
   local args=()
   for a in "$@"; do args+=("--subject-arg=${a}"); done

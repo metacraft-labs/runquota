@@ -1,4 +1,4 @@
-## M9 gate, clause 2: a database one version old migrates forward, and a
+## Schema migration: a database one version old migrates forward, and a
 ## database one version NEWER is refused to open rather than degraded.
 ##
 ## The version-1 database is built from the frozen copy of the version-1
@@ -405,7 +405,7 @@ pragma user_version = 7;
     check again.status == ssOpen
     check schemaFingerprint(path) == fingerprint
 
-  test "a version-8 store with rows migrates to 9 and keeps every row":
+  test "a version-8 store with rows migrates forward and keeps every row":
     # Schema 9 adds the `cap_exceeded` termination, which a CHECK constraint
     # cannot be altered to allow, so `executions` is rebuilt. Every row must
     # come back -- the executions, and the rows that point at them: a CPU
@@ -466,7 +466,7 @@ pragma user_version = 8;
 
     let store = openObservationStore(path)
     check store.status == ssOpen
-    check userVersion(path) == 9
+    check userVersion(path) == spineSchemaVersion
 
     let executions = store.readExecutions()
     check executions.len == 2

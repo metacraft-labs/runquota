@@ -4,8 +4,7 @@
 ## WHY THIS EXISTS. A provisioned host can run the service on demand -- systemd
 ## holds the socket, starts the daemon on the first connection, and, with
 ## `--idle-exit-after`, lets it exit when idle and starts it again on the next
-## connection (reprobuild-pm `spec/RunQuota-Host-Configuration.md`, "Socket
-## activation (systemd)"; the protocol is
+## connection (socket activation; the protocol is
 ## [`sd_listen_fds(3)`](https://www.freedesktop.org/software/systemd/man/latest/sd_listen_fds.html)).
 ## The clauses, each observed from outside:
 ##

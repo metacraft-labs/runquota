@@ -5,7 +5,8 @@
 ## `writerLock` and then spawns `sqlite3` OUTSIDE it. That is deliberate and
 ## must stay that way: holding the lock across the spawn would put every
 ## connection worker's `enqueueRunRow` behind a 25-40 ms batch, which is the
-## hot-path perturbation OS-1 forbids and the one M13b was spent removing.
+## hot-path perturbation observation must never cause, and the one the
+## shared-memory stats table work was spent removing.
 ## The consequence is a window, as long as the spawn, in which the queue is
 ## EMPTY and the rows are UNWRITTEN, and a second drainer arriving in it
 ## found nothing and returned.

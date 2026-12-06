@@ -18,6 +18,7 @@ when defined(windows):
   import std/[monotimes, os, osproc, strtabs, strutils, tempfiles]
 
   import daemon_binary
+  import pinned_cpu_pressure
   from runquota_core/child_process import readToEnd
 
   type
@@ -31,11 +32,14 @@ when defined(windows):
 
   const IsolationKeys* = ["RUNQUOTA_ENDPOINT_SCOPE", "RUNQUOTA_SOCKET",
     "RUNQUOTA_PARENT_LEASE", "RUNQUOTA_JOBSERVER_FIFO",
-    "RUNQUOTA_JOBSERVER_SEMAPHORE", "MAKEFLAGS", "MFLAGS", "CARGO_MAKEFLAGS"]
+    "RUNQUOTA_JOBSERVER_SEMAPHORE", "MAKEFLAGS", "MFLAGS", "CARGO_MAKEFLAGS",
+    "RUNQUOTA_STRICT"]
     ## Removed from every child's environment before the fixture sets its own:
     ## an inherited value of any of them would redirect the daemon, hand a
-    ## bridge a parent it should not have, or point a tool at an outer
-    ## jobserver.
+    ## bridge a parent it should not have, point a tool at an outer
+    ## jobserver, or (`RUNQUOTA_STRICT`, which agent sessions export) turn
+    ## the specified warn-and-run default into a refusal. A case about strict
+    ## behaviour sets it itself.
 
   proc prerequisite*(condition: bool; message = "fixture prerequisite failed") =
     ## Raises so the test's own `defer`s still stop what it started.
@@ -86,12 +90,19 @@ when defined(windows):
     ## Every mutable file the daemon would reach for on the host is redirected
     ## into `root`, and capture is off: these tests do not need the store, and
     ## no `sqlite3` is on the Windows job's PATH.
+    ##
+    ## The CPU pressure input is pinned to a zero-pressure file in `root`
+    ## through the daemon's supported `--cpu-pressure-file` override, so no
+    ## result depends on the shared host's load (the PDH queue length it
+    ## would read otherwise). A test about the gate passes its own
+    ## `--cpu-pressure-file` in `extra`, which comes later and wins.
     result = @["--socket", pipe,
       "--host-config", root / "host.toml",
       "--host-identity-file", root / "host-id",
       "--no-write-stats",
       "--ambient-sample-interval-millis", "0",
       "--memory-pressure-source", "unavailable"]
+    result.add(pinnedCpuPressureArgs(root))
     for arg in extra: result.add(arg)
 
   proc daemonReady(env: StringTableRef): bool =
@@ -120,8 +131,7 @@ when defined(windows):
     ## refused by `daemon_binary` part-way through a session, or a Defect --
     ## stops it (and removes `root`) here while the exception propagates.
     ## Without this, leftover `runquotad.exe` processes accumulated on a
-    ## Windows host (reprobuild-pm
-    ## `issues/2026-11-16-daemon-binary-staleness-guard-quits-after-a-caller-already-spawned-a-daemon.md`).
+    ## Windows host.
     ##
     ## A `finally` guarded by a flag rather than `except CatchableError`, so
     ## the cleanup also runs for a Defect, which unittest reports and then
