@@ -39,6 +39,8 @@
 ## A STALE VARIABLE. A value that names no live lease is refused as an
 ## invalid argument; the client then takes a host lease and says so, since
 ## there is no parent to wait behind.
+## Both spellings are covered: a bare id from an older launcher, and a
+## well-formed `<id>@<run>` of this very daemon run whose lease has ended.
 ##
 ## No mocks: the shipped `runquota` and `runquotad`, a private daemon, and
 ## `/bin/sh` scripts standing in for a build step.
@@ -178,6 +180,34 @@ echo "expect-run-rc=$?"
       check inner.parentOf == leases.leaseByStatsKey("outer").idOf
       check not inner.isNil and
         inner{"expected_memory_bytes"}.getBiggestInt() == 0
+
+    test "a well-formed reference to an ended lease of this run falls " &
+        "back to a host lease and says so":
+      var daemon = startNestedDaemon("rqnesx", 1000)
+      defer: daemon.stop()
+      # A real `<id>@<run>` of this daemon run, whose lease has ended.
+      let record = daemon.runOuter(["run", "--width", "1", "--stats-key",
+        "ended", "--", "sh", "-c",
+        "printf '%s' \"$RUNQUOTA_PARENT_LEASE\" > \"$RQN_DIR/ended\""],
+        OuterBoundSeconds)
+      checkpoint record.output
+      prerequisite record.code == 0 and fileExists(daemon.root / "ended"),
+        "the lease to end did not record its reference"
+      let value = readFile(daemon.root / "ended").strip()
+      prerequisite "@" in value, "not a run-qualified reference: " & value
+      daemon.env["RUNQUOTA_PARENT_LEASE"] = value
+      for who in ["run", "acquire"]:
+        let args =
+          if who == "acquire": @[who, "--stats-key", "x-" & who, "--",
+            "echo", who & "-ran"]
+          else: @[who, "--width", "1", "--stats-key", "x-" & who, "--",
+            "echo", who & "-ran"]
+        let run = daemon.runOuter(args, OuterBoundSeconds)
+        checkpoint run.output
+        check run.code == 0
+        check (who & "-ran") in run.output
+        check ("RUNQUOTA_PARENT_LEASE=" & value & " cannot be used") in
+          run.output
 
     test "a variable naming no live lease falls back to a host lease and " &
         "says so":

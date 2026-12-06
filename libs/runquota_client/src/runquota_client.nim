@@ -1786,8 +1786,12 @@ const
     ## daemon accepts (`0 < minimum`). Its work runs on width that is
     ## already accounted for elsewhere (a jobserver token, a parent's
     ## implicit slot); the sub-lease exists only so the run is recorded.
-  ReportingSubLeaseMemoryBytes* = 4096'u64
-    ## The memory a reporting-only sub-lease asks for: one page, nominal.
+  ReportingSubLeaseMemoryBytes* = 0'u64
+    ## The memory a reporting-only sub-lease asks for: none, so it runs
+    ## inside the parent's reservation. It was 4 KiB, which a parent holding
+    ## no memory of its own can never hold: a bridge that is itself a
+    ## sub-lease (a CI step's lease, a bridge under it) had every report
+    ## denied.
   ReportingSubLeaseWaitMillis* = 2000
     ## How long a reporting-only sub-lease may queue before it is abandoned
     ## and the work runs unreported. The work must never wait on its own

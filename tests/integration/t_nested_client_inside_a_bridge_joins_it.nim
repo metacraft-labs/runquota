@@ -27,7 +27,7 @@
 ##   to, finishes with its command's status 0 and returns its tokens.
 ##
 ## Each nested client must appear to the daemon as a reporting-only
-## sub-lease of the bridge's lease (one thousandth of a slot, 4 KiB), and
+## sub-lease of the bridge's lease (one thousandth of a slot and no memory), and
 ## the host ledger must hold one lease, the bridge's.
 ##
 ## TOKENS ONLY FOR A COMMAND THAT USES THEM. A client whose command takes
@@ -58,6 +58,19 @@
 ## session group's held figures) are the same before the nested run starts
 ## and while it runs.
 ##
+## A BRIDGE THAT IS ITSELF A SUB-LEASE. The CI per-step shape: an outer
+## `runquota run` leases the step, its command runs `runquota jobserver`
+## (a sub-lease of the step, holding no memory of its own), and that runs
+## `runquota run`. The joined run must still be reported, as a sub-lease of
+## the bridge's lease: a reporting-only sub-lease asks for no memory, so a
+## memoryless parent can hold it.
+##
+## A MARKER WHOSE FIFO IS GONE IS NO BRIDGE. Variables naming a removed
+## path, whether `MAKEFLAGS` names that path too or a nearer jobserver, are
+## not a bridge to run inside: on a host whose budget is held, such a
+## `runquota run` queues at the host (`timeout` ends it) rather than running
+## at once. A path that exists but is not a FIFO still gives width 1.
+##
 ## NO EXPECTED PEAK INSIDE A BRIDGE. The bridge's lease already holds the
 ## memory its tree uses, so a joined `run --verbose --expect-mem 2GiB` says
 ## the peak is not sent because it joins the bridge, never that it was sent.
@@ -84,7 +97,7 @@ when defined(posix):
       ## A nested client that waits behind the bridge never finishes, and
       ## this bound turns that into a failure.
     ReportingCpuMilli = 1
-    ReportingMemoryBytes = 4096
+    ReportingMemoryBytes = 0
 
   template checkReportingSubLease(answer: JsonNode; key: string) =
     ## A TEMPLATE, not a proc: `std/unittest`'s `check` marks the case
@@ -396,15 +409,14 @@ make -s -f "$RQN_DIR/Outer.mk"
       check "nested-js-ran names-nearer" in outer.output
       check "nested-js-rc=0" in outer.output
 
-    test "variables naming a missing path or a regular file give width 1 " &
-        "and never write to it":
+    test "variables naming a regular file give width 1 and never write " &
+        "to it":
       var daemon = startNestedDaemon("rqbrp", 8000)
       defer: daemon.stop()
       discard daemon.writeFakeNim()
       let regular = daemon.root / "regular"
       writeFile(regular, "ABCDEFGH")
-      for (name, path) in [("missing", daemon.root / "gone"),
-                           ("regular", regular)]:
+      for (name, path) in [("regular", regular)]:
         var env = daemon.env.withBridgeVariables(path)
         let run = daemon.runWith(env, ["run", "--width", "1:4", "--stats-key",
           name, "--", daemon.env["RQN_NIM"], "c", name], OuterBoundSeconds)
@@ -415,6 +427,67 @@ make -s -f "$RQN_DIR/Outer.mk"
         # Said once, not contradicted by a line claiming it joined.
         check "joined the jobserver" notin run.output
       check readFile(regular) == "ABCDEFGH"
+
+    test "variables naming a FIFO that is gone are no bridge: on a full " &
+        "host the run queues at the host":
+      var daemon = startNestedDaemon("rqbrg", 1000)
+      defer: daemon.stop()
+      # The outer run holds the whole 1-slot budget. Each nested run drops
+      # the parent lease, so only the stale bridge variables could let it
+      # skip admission.
+      let script = daemon.writeScript("stale.sh", """
+gone="$RQN_DIR/gone"
+env -u RUNQUOTA_PARENT_LEASE -u RUNQUOTA_PARENT_CPU_MILLI RUNQUOTA_JOBSERVER_FIFO="$gone" MAKEFLAGS=" -j4 --jobserver-auth=fifo:$gone" CARGO_MAKEFLAGS=" -j4 --jobserver-auth=fifo:$gone" RUNQUOTA_BRIDGE_LEASE=987654 timeout -k 2 5 "$RQN_CLI" run --width 1 --stats-key stale-bridge -- touch "$RQN_DIR/stale-bridge-ran"
+echo "stale-bridge-rc=$?"
+env -u RUNQUOTA_PARENT_LEASE -u RUNQUOTA_PARENT_CPU_MILLI RUNQUOTA_JOBSERVER_FIFO="$gone" MAKEFLAGS=" -j2 --jobserver-auth=fifo:$RQN_DIR/nearer" CARGO_MAKEFLAGS=" -j4 --jobserver-auth=fifo:$gone" RUNQUOTA_BRIDGE_LEASE=987654 timeout -k 2 5 "$RQN_CLI" run --width 1 --stats-key stale-nearer -- touch "$RQN_DIR/stale-nearer-ran"
+echo "stale-nearer-rc=$?"
+""")
+      let outer = daemon.runOuter(["run", "--width", "1", "--stats-key",
+        "outer", "--", "sh", script], OuterBoundSeconds)
+      checkpoint outer.output
+      check not outer.timedOut
+      check outer.code == 0
+      # Queued at the host behind the outer run until `timeout` (124).
+      check "stale-bridge-rc=124" in outer.output
+      check "stale-nearer-rc=124" in outer.output
+      check not fileExists(daemon.root / "stale-bridge-ran")
+      check not fileExists(daemon.root / "stale-nearer-ran")
+
+    test "a run inside a bridge that is itself a sub-lease is reported " &
+        "under the bridge's lease":
+      var daemon = startNestedDaemon("rqbrs", 2000)
+      defer: daemon.stop()
+      discard daemon.writeScript("record.sh", """
+"$RQN_CLI" leases --json > "$RQN_DIR/leases.json"
+""")
+      discard daemon.writeScript("bridge.sh", """
+"$RQN_CLI" run --stats-key inner -- sh "$RQN_DIR/record.sh"
+echo "inner-rc=$?"
+""")
+      let script = daemon.writeScript("step.sh", """
+"$RQN_CLI" jobserver --width 1:2 --stats-key bridge -- sh "$RQN_DIR/bridge.sh"
+echo "bridge-rc=$?"
+""")
+      let outer = daemon.runOuter(["run", "--width", "2", "--stats-key",
+        "step", "--", "sh", script], OuterBoundSeconds)
+      checkpoint outer.output
+      check not outer.timedOut
+      check outer.code == 0
+      check "inner-rc=0" in outer.output
+      check "bridge-rc=0" in outer.output
+      let leases = readJsonFile(daemon.root / "leases.json")
+      checkpoint (if leases.isNil: "missing" else: $leases)
+      let step = leases.leaseByStatsKey("step")
+      let bridge = leases.leaseByStatsKey("bridge")
+      let inner = leases.leaseByStatsKey("inner")
+      check step.parentOf == 0
+      # The bridge is a sub-lease of the step, holding no memory of its own.
+      check bridge.parentOf == step.idOf
+      check bridge.memoryOf == 0
+      # The joined run is reported, as a sub-lease of the bridge's lease.
+      check inner.idOf > 0
+      check inner.parentOf == bridge.idOf
+      check inner.memoryOf == 0
 
     test "an expected peak is not sent from inside a bridge, and run " &
         "says why":

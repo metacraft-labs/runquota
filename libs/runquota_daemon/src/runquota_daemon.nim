@@ -1678,7 +1678,9 @@ proc rechargeRecord(daemon: var RunQuotaDaemon; record: LeaseRecord;
     cpuTargetMilli: record.cpuMilli,
     cpuCurrentMilli: record.cpuMilli,
     recharged: true,
-    rechargedFrom: origin)
+    rechargedFrom: origin,
+    rechargedFromRunId: previousRun,
+    rechargedFromLeaseId: record.leaseId)
 
 proc startLeaseFile*(daemon: var RunQuotaDaemon) =
   ## Read what the previous daemon on this endpoint recorded, charge it, and
@@ -5985,7 +5987,33 @@ proc parentHolds(parent: LeaseRow): bool =
   ## its supervisor is still there. A `supervisor_lost` lease still holds
   ## capacity, but nothing supervises the tree any more, so it grants no new
   ## sub-lease: a parent that is not running cannot have children asking.
-  parent.state in {leaseStateGranted, leaseStateStarting, leaseStateRunning}
+  ##
+  ## EXCEPT A RECHARGED ONE. A lease reloaded from the previous run's lease
+  ## file is `supervisor_lost` only because its supervisor's DAEMON died: the
+  ## supervisor and its tree still run, and the charge is that tree's
+  ## reservation. A nested client of it that was refused would take a host
+  ## lease and queue behind its own parent's charge for ever, so it is
+  ## granted from the recharged lease instead, within what it charges.
+  parent.state in {leaseStateGranted, leaseStateStarting, leaseStateRunning} or
+    (parent.recharged and parent.state == leaseStateSupervisorLost)
+
+proc resolveSubLeaseParent(daemon: RunQuotaDaemon;
+                           msg: RequestSubLeaseMessage): uint64 =
+  ## The id, in THIS run, of the lease a `RequestSubLease` names, or 0 when
+  ## it names none here. A reference of this run names its own id; one of
+  ## the run before names the lease this run recharged from it, if any
+  ## (`rechargedFromRunId` / `rechargedFromLeaseId`). Only that run: the
+  ## lease file keeps no earlier origin, so after a second restart the
+  ## reference names nothing.
+  if not msg.sendParentRunId or msg.parentRunId == 0'u64:
+    return 0'u64
+  if msg.parentRunId == daemon.runId:
+    return msg.parentLeaseId.value
+  for id, lease in daemon.leases.pairs:
+    if lease.recharged and lease.rechargedFromRunId == msg.parentRunId and
+        lease.rechargedFromLeaseId == msg.parentLeaseId.value:
+      return id
+  0'u64
 
 proc subLeaseFit(parent: LeaseRow; minimum, preferred: uint32;
                  memory: uint64): uint32 =
@@ -6036,13 +6064,15 @@ proc subLeaseRefusal(daemon: RunQuotaDaemon; peer: PeerIdentity;
     return "parent lease " & $msg.parentLeaseId.value & " names no daemon " &
       "run (its launcher predates run identifiers), so it may be a lease " &
       "of another daemon run; this daemon's run is " & runIdText(daemon.runId)
-  if msg.parentRunId != daemon.runId:
+  let parentId = daemon.resolveSubLeaseParent(msg)
+  if msg.parentRunId != daemon.runId and parentId == 0'u64:
     return "parent lease " & $msg.parentLeaseId.value & " was granted by " &
       "another daemon run (" & runIdText(msg.parentRunId) & "; this " &
-      "daemon's run is " & runIdText(daemon.runId) & ")"
-  if not daemon.leases.hasKey(msg.parentLeaseId.value):
+      "daemon's run is " & runIdText(daemon.runId) & ") and is not " &
+      "recharged here"
+  if not daemon.leases.hasKey(parentId):
     return "parent lease " & $msg.parentLeaseId.value & " is unknown"
-  let parent = daemon.leases[msg.parentLeaseId.value]
+  let parent = daemon.leases[parentId]
   if ownerKeyOf(parent.peer) != ownerKeyOf(peer):
     # The lease id is a capability only for the uid that holds the parent:
     # another user could otherwise run inside a reservation that is not
@@ -8229,7 +8259,10 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
           bytes(msg.memoryBytes)),
         diagnostic: diagnostic(code, refusal, daemon.refusedByText()))
     else:
-      let parent = daemon.leases[msg.parentLeaseId.value]
+      # The parent as THIS run numbers it: a recharged lease of the run
+      # before is renumbered, and the sub-lease hangs off the new id.
+      let parentId = daemon.resolveSubLeaseParent(msg)
+      let parent = daemon.leases[parentId]
       # THE PARENT'S MACHINE, so inspection shows where the capacity lives;
       # nothing on that machine's ledger moves for it.
       var resources = resourceVector(milliCpu(msg.cpuPreferredMilli),
@@ -8263,7 +8296,7 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
         queuedAtMillis: monoMillis(),
         queuedAtMicros: monoMicros(),
         requestedAtUnixMillis: unixMillisNow(),
-        parentLeaseId: msg.parentLeaseId.value,
+        parentLeaseId: parentId,
         subCpuMinMilli: msg.cpuMinMilli)
       discard daemon.tryPromoteQueued(
         defaultFlowControlLimits().maxLeaseDecisionsPerBatch)

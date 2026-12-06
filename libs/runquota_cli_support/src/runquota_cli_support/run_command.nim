@@ -482,10 +482,22 @@ when defined(posix):
         "its tree uses")
     let adapters = registry()
     let preferred = preferredWidthFor(options, statsKey)
+    # Tokens are taken only for a command given its width explicitly: one
+    # an adapter recognises and bounds (`widthUseInsideBridge`). Anything
+    # else (make, a script) is left to take the bridge's tokens itself
+    # through `MAKEFLAGS`, and so is a tool that is itself a jobserver
+    # client (cargo under `cargo nextest`, through `CARGO_MAKEFLAGS`): its
+    # command is passed through unchanged, since a client holding tokens
+    # for it would leave its own cargo waiting for them.
+    let use = widthUseInsideBridge(adapterIndex, options.command)
+    if use == bwuJobserverClient and options.verbose:
+      stderr.writeLine("runquota run: " & adapters[adapterIndex].name &
+        ": passed through unchanged: the tool takes the bridge's tokens " &
+        "itself as a jobserver client")
     let commandFor = proc (width: int): CommandSpec =
       var command = options.command
       var env = @[WidthEnvVar & "=" & $width, StatsKeyEnvVar & "=" & statsKey]
-      if adapterIndex >= 0:
+      if use == bwuExplicit:
         let outcome = applyAdapter(adapters[adapterIndex], options.command,
           width)
         command = outcome.argv
@@ -499,13 +511,7 @@ when defined(posix):
           command.join(" "))
       commandSpec(command, env = env, stdio = inheritStdio,
         createProcessGroup = false)
-    # Tokens are taken only for a command given its width explicitly: one
-    # an adapter recognises and bounds. Anything else (make, cargo, a
-    # script) is left to take the bridge's tokens itself through
-    # `MAKEFLAGS`. The adapters are pure functions of argv, so asking one
-    # at width 1 says whether it applies without running anything.
-    let explicitWidth = adapterIndex >= 0 and
-      applyAdapter(adapters[adapterIndex], options.command, 1).applied
+    let explicitWidth = use == bwuExplicit
     runInsideBridge(jobserver, "runquota run", clientVersion,
       "run " & baseName(options.command[0]), statsKey, options.minWidth,
       preferred, explicitWidth, options.verbose, commandFor).code

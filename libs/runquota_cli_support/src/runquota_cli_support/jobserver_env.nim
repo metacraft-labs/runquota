@@ -12,6 +12,8 @@
 ## Kept apart from `jobserver_command` so that `run_command`, which that
 ## module imports, can use it too.
 import std/[os, strutils]
+when defined(posix):
+  import std/posix
 
 const
   JobserverFifoEnvVar* = "RUNQUOTA_JOBSERVER_FIFO"
@@ -83,7 +85,20 @@ proc inheritedJobserver*(): InheritedJobserver =
   ## rewrites `MAKEFLAGS` and leaves `CARGO_MAKEFLAGS` naming the bridge;
   ## this process's implicit token then belongs to that make's jobserver,
   ## and reading `CARGO_MAKEFLAGS` instead would put it in the wrong one.
+  ##
+  ## A MARKER WHOSE PATH IS GONE NAMES NO BRIDGE. Variables a bridge left
+  ## behind when it ended, or set by hand, would otherwise let a client run
+  ## at once at width 1 without any admission (on a full host too). So a
+  ## marker whose path `lstat` does not find is treated as no bridge at all,
+  ## and the client asks the host. A path that exists but is not a FIFO is
+  ## still a bridge's leftover the client must not write into: it is kept,
+  ## and `bridge_join` runs at width 1 on it as before.
   let marker = getEnv(JobserverFifoEnvVar)
+  when defined(posix):
+    if marker.len > 0:
+      var info: Stat
+      if lstat(marker.cstring, info) != 0 and errno == ENOENT:
+        return InheritedJobserver()
   for name in JobserverFlagsVars:
     let flags = getEnv(name)
     if namesAJobserver(flags):

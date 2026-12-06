@@ -26,11 +26,13 @@
 ##      `TokenWaitMillis` with whatever it got. It never blocks for more: a
 ##      client already holding tokens would otherwise starve a nested one,
 ##      whose tokens come back only when its own ancestor ends.
-##    - A path that cannot be opened, or is not a FIFO (the bridge is gone
-##      and left its variables behind, or something else is at its path),
-##      is not used and never written: the client says so once and runs at
-##      width 1 on its implicit token, as GNU make runs `-j1` when its
-##      jobserver is unavailable. It never asks the host.
+##    - A marker whose path is GONE is no bridge at all: `inheritedJobserver`
+##      reports none, and the client asks the host, so leftover variables
+##      never skip admission. A path that exists but cannot be opened, or is
+##      not a FIFO (something else is at the bridge's path), is not used and
+##      never written: the client says so once and runs at width 1 on its
+##      implicit token, as GNU make runs `-j1` when its jobserver is
+##      unavailable.
 ##    - A NEARER JOBSERVER keeps it inside the bridge too. When the bridge's
 ##      marker is set but the first variable naming a jobserver names
 ##      another one (a sub-make run with its own `-jN`), its implicit token
@@ -39,7 +41,7 @@
 ##      nothing (`InheritedJobserver.nearer`).
 ## 2. The record. It reports itself to the daemon as a REPORTING-ONLY
 ##    sub-lease of the bridge's lease (`RUNQUOTA_BRIDGE_LEASE`;
-##    `requestReportingSubLease`): one thousandth of a slot and 4 KiB, taken
+##    `requestReportingSubLease`): one thousandth of a slot and no memory, taken
 ##    out of the bridge's lease and so nothing from the host ledger. It is
 ##    started, finished with the command's totals and released like any
 ##    lease, so the run is recorded under its statistics key. Without the

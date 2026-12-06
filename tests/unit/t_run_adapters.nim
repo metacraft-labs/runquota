@@ -252,3 +252,23 @@ suite "run argument rules":
         "deep") ==
       "run/nim@proj"
     check deriveStatsKey(@["go"], root / "proj") == "run/go@proj"
+
+suite "what a client inside a jobserver bridge does with an adapter":
+  # Inside a bridge a client takes tokens only for a command it gives its
+  # width explicitly. A tool that is itself a jobserver client (cargo, under
+  # `cargo nextest`) takes the bridge's tokens through `CARGO_MAKEFLAGS`;
+  # a client that also took them for it would leave cargo waiting for tokens
+  # the client holds, so such a command is passed through unchanged.
+  proc use(line: string): BridgeWidthUse =
+    let argv = line.splitWhitespace()
+    widthUseInsideBridge(detectAdapter(argv), argv)
+
+  test "an explicit width flag takes tokens; a jobserver client does not":
+    check use("nim c --hints:off main.nim") == bwuExplicit
+    check use("go test ./...") == bwuExplicit
+    check use("cargo nextest run --workspace") == bwuJobserverClient
+    check use("cargo +nightly nextest run") == bwuJobserverClient
+    # No adapter at all: the command reaches the bridge itself.
+    check use("make -C sub all") == bwuNoAdapter
+    # An adapter that recognises nothing here bounds nothing either.
+    check use("npm run build") == bwuNoAdapter

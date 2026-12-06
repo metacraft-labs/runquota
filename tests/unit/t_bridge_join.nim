@@ -9,6 +9,10 @@
 ## process that started its own jobserver rewrites `MAKEFLAGS` and leaves
 ## `CARGO_MAKEFLAGS` naming the bridge: falling through to it would put the
 ## process in a jobserver its implicit token does not belong to.
+##
+## A MARKER WHOSE PATH IS GONE IS NO BRIDGE, not even a nearer one: such
+## variables are a bridge's leftovers (or set by hand), and the client asks
+## the host. So the bridge's FIFO below is a real one.
 
 when defined(posix):
   import std/[os, posix, tempfiles, unittest]
@@ -23,7 +27,9 @@ when defined(posix):
       if value.len == 0: delEnv(name) else: putEnv(name, value)
 
   suite "finding the bridge's jobserver":
-    let bridge = "/tmp/rq-bridge/fifo"
+    let markerDir = createTempDir("rqbm", "")
+    let bridge = markerDir / "fifo"
+    doAssert mkfifo(bridge.cstring, Mode(0o600)) == 0
     let bridgeFlags = " -j4 --jobserver-auth=fifo:" & bridge
 
     test "both variables naming the bridge's FIFO join it, at its width":
@@ -54,8 +60,24 @@ when defined(posix):
       check inheritedJobserver().fifo == ""
 
     test "flags naming the bridge without the marker's FIFO do not join":
-      setVars(bridgeFlags, bridgeFlags, "/tmp/rq-other/fifo")
+      let other = markerDir / "other"
+      doAssert mkfifo(other.cstring, Mode(0o600)) == 0
+      setVars(bridgeFlags, bridgeFlags, other)
       check inheritedJobserver().fifo == ""
+      check inheritedJobserver().nearer
+
+    test "a marker whose path is gone names no bridge, near or not":
+      let gone = markerDir / "gone"
+      let goneFlags = " -j4 --jobserver-auth=fifo:" & gone
+      setVars(goneFlags, goneFlags, gone)
+      check inheritedJobserver().fifo == ""
+      check not inheritedJobserver().nearer
+      # Under a nearer jobserver too: the marker alone made it "inside".
+      setVars(" -j2 --jobserver-auth=fifo:/tmp/GMfifo123", goneFlags, gone)
+      check not inheritedJobserver().nearer
+
+    setVars("", "", "")
+    removeDir(markerDir)
 
   suite "opening the bridge's FIFO":
     let dir = createTempDir("rqbj", "")

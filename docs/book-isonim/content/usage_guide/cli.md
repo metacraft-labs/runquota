@@ -313,7 +313,10 @@ joins the bridge instead of asking the host:
 - It takes more tokens only when it passes the width to its command
   explicitly, through an [adapter](#adapters) (`nim c --parallelBuild:N`,
   `go test -p N`, ...): then it takes what is free, up to `PREF`, within a
-  tenth of a second, and never waits longer for more.
+  tenth of a second, and never waits longer for more. `cargo nextest` is the
+  exception: cargo is itself a jobserver client and finds the bridge through
+  `CARGO_MAKEFLAGS`, so `run` passes that command through unchanged and
+  takes no tokens for it.
 - Otherwise it runs at **width 1** and leaves the bridge's tokens to its
   command. make, cargo and ninja find the bridge through `MAKEFLAGS` and take
   the tokens themselves, so `runquota run -- make` inside a 4-wide bridge
@@ -325,10 +328,13 @@ joins the bridge instead of asking the host:
   bridge's. A client under it runs at width 1 and does not ask the host
   either; a nested `runquota jobserver` there runs its command on its
   implicit token, with `MAKEFLAGS` still naming the sub-make's jobserver.
-- Variables naming a jobserver that is gone, or a path that is not a FIFO,
-  give width 1 and one line on stderr. Such a path is never written.
+- Variables whose `RUNQUOTA_JOBSERVER_FIFO` names a path that no longer
+  exists are not a bridge: `run` and `acquire` ask the host as if they were
+  not set, so leftover variables never skip admission. A path that exists
+  but is not a FIFO gives width 1 and one line on stderr, and is never
+  written.
 - It appears in `runquota leases` as a sub-lease of the bridge's lease of
-  one thousandth of a slot and 4 KiB, which the bridge names to its command
+  one thousandth of a slot and no memory, which the bridge names to its command
   in `RUNQUOTA_BRIDGE_LEASE`. That records the run under its stats key and
   takes nothing from the host's budget.
 - `--expect-mem` is not sent: the bridge's lease already holds the memory

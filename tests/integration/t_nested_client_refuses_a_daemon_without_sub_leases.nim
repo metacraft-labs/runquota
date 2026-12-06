@@ -106,7 +106,7 @@ echo "old-jobserver-rc=$?"
       var daemon = startNestedDaemon("rqoldb", 1000)
       defer: daemon.stop()
       let script = daemon.writeScript("bridge.sh", """
-RUNQUOTA_TEST_DAEMON_MINOR=4 timeout -k 2 10 "$RQN_CLI" run --width 1 --stats-key old-joined -- echo joined-ran
+RUNQUOTA_TEST_DAEMON_MINOR=4 timeout -k 2 10 "$RQN_CLI" run --width 1 --stats-key old-joined -- echo joined-ran 2> "$RQN_DIR/joined.err"
 echo "joined-rc=$?"
 """)
       let outer = daemon.runOuter(["jobserver", "--width", "1",
@@ -116,6 +116,12 @@ echo "joined-rc=$?"
       check outer.code == 0
       check "joined-ran" in outer.output
       check "joined-rc=0" in outer.output
+      # The knob reached the joined client (it connects to report itself),
+      # so the old daemon really is what it met.
+      let errPath = daemon.root / "joined.err"
+      let err = if fileExists(errPath): readFile(errPath) else: ""
+      checkpoint "joined stderr: " & err
+      check "test knob RUNQUOTA_TEST_DAEMON_MINOR=4 applied" in err
 else:
   import ../support/reasoned_skip
   platformUnavailable(

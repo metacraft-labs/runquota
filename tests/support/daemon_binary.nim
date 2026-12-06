@@ -67,7 +67,18 @@ proc checkedBinary(name: string): string =
   # `runquotad.exe` on Windows. Without the extension this looked for a file
   # the build never writes -- and found a stray extensionless one when a
   # host had one lying about, which it then reported as stale.
-  result = getCurrentDir() / "build" / "bin" / addFileExt(name, ExeExt)
+  #
+  # `RUNQUOTA_TEST_APPS_DIR` names another directory for the apps under
+  # test. `repro test` sets it to the test-knob build of the apps
+  # (`build/test-apps`, compiled with `-d:runquotaTestKnobs`), so the
+  # shipping `build/bin` never holds a test build; `scripts/run_tests.sh`
+  # leaves it unset and builds the apps it tests into `build/bin`.
+  let override = getEnv("RUNQUOTA_TEST_APPS_DIR")
+  let dir =
+    if override.len == 0: getCurrentDir() / "build" / "bin"
+    elif override.isAbsolute: override
+    else: getCurrentDir() / override
+  result = dir / addFileExt(name, ExeExt)
 
   if not fileExists(result):
     raise newException(AppBinaryUnusable, name & " is not built.\n" &

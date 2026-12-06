@@ -40,7 +40,7 @@
 ## typed-tool resolver instead of the out-of-band ``build_sibling
 ## ../runquota`` shell step in ``scripts/run_tests.sh``.
 
-import std/[algorithm, os, sets, strutils]
+import std/[algorithm, options, os, sets, strutils]
 import ct_test_nim_unittest
 import repro_resources/run_edge
 import ./repro_support/timeout
@@ -246,8 +246,50 @@ package runquota:
 
     discard collect("apps", runquotaAppsActions)
 
+    # THE APPS THE TESTS RUN, built apart. Some client behaviour is too
+    # brief, or too rare, for a test to reach without a knob (a client's
+    # tenth-of-a-second wait for jobserver tokens; an older daemon's
+    # protocol minor), and the apps read those knobs only when compiled with
+    # `-d:runquotaTestKnobs`. A shipped binary must never read them, so the
+    # knob build goes to `build/test-apps`, and every test execution below
+    # names that directory (`RUNQUOTA_TEST_APPS_DIR`,
+    # `tests/support/daemon_binary.nim`). `build/bin` keeps only the
+    # shipping build these two edges never touch.
+    #
+    # Compiled by a typed `nim.c`, which also carries the `uses:` source
+    # libraries (nim-shm-lease) into the compile, under a name of its own:
+    # a `nim.c` names an implicit target after its binary's basename, and
+    # `runquota` / `runquotad` are taken by the two edges above. A plain copy
+    # then gives each the name the tests and the CLI expect (the CLI finds
+    # its daemon beside itself).
+    const testAppsDir = "build/test-apps"
+    const exeName = (when defined(windows): ".exe" else: "")
+    var testAppsActions: seq[BuildActionDef] = @[]
+    for (name, source) in [("runquota", "apps/runquota/runquota.nim"),
+                           ("runquotad", "apps/runquotad/runquotad.nim")]:
+      let compiled = nim.c(
+        source = source,
+        binary = testAppsDir & "/" & name & "-test-knobs",
+        defines = @["runquotaTestKnobs"],
+        nimcache = "build/nimcache/test-apps-" & name,
+        publish = some(false),
+        actionId = "runquota.test_apps.build." & name)
+      let named = shell(
+        command = "cp " & testAppsDir & "/" & name & "-test-knobs" & exeName &
+          " " & testAppsDir & "/" & name & exeName,
+        after = @[compiled],
+        extraInputs = @[testAppsDir & "/" & name & "-test-knobs" & exeName],
+        extraOutputs = @[testAppsDir & "/" & name & exeName],
+        actionId = "runquota.test_apps." & name)
+      appendRegisteredActionToolIdentityRefs(named.id, ["sh"])
+      when not defined(windows):
+        appendRegisteredActionToolIdentityRefs(named.id, ["cp"])
+      testAppsActions.add(compiled)
+      testAppsActions.add(named)
+    discard collect("test-apps", testAppsActions)
+
     # Match scripts/run_tests.sh: sorted, complete discovery with unique output
-    # names. Compile each program separately; both shipping apps precede every
+    # names. Compile each program separately; both test apps precede every
     # execution edge because integration tests start real daemons and clients.
     const backendCompiler = (when defined(macosx): "clang" else: "gcc")
     const exeSuffix = (when defined(windows): ".exe" else: "")
@@ -313,7 +355,7 @@ package runquota:
     for program in testPrograms:
       let (name, output, compiled) = program
       let isolatesEnvironment = name == "t_isolated_environment"
-      var executeAfter = runquotaAppsActions & @[compiled] &
+      var executeAfter = testAppsActions & @[compiled] &
         (if name in measurementTests: testBuilds & testRuns else: @[])
       var executePolicy = automaticMonitorPolicy(captureBreadth = mcbFullCapture)
       if isolatesEnvironment:
@@ -338,12 +380,13 @@ package runquota:
       let executed = shell(
         command = "bash scripts/run_test_binary.sh " & quoteShell(output),
         after = executeAfter,
-        extraInputs = @[output, "build/bin/runquota" & exeSuffix,
-                         "build/bin/runquotad" & exeSuffix,
+        extraInputs = @[output, testAppsDir & "/runquota" & exeSuffix,
+                         testAppsDir & "/runquotad" & exeSuffix,
                          "scripts/run_test_binary.sh",
                          "scripts/test_case_verdict.sh"],
         cacheable = not isolatesEnvironment,
         dependencyPolicy = executePolicy,
+        extraEnv = [("RUNQUOTA_TEST_APPS_DIR", testAppsDir)],
         actionId = "runquota.test_execute." & name)
       appendRegisteredActionToolIdentityRefs(executed.id,
         ["timeout", "sleep", "nim", backendCompiler, "sqlite3", "sh", "bash", "git", "mkdir"])

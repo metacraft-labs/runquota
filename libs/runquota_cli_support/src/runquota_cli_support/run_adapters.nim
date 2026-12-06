@@ -50,6 +50,10 @@ type
     rules*: string
     locate*: LocateProc
     edit*: EditProc
+    jobserverClient*: bool
+      ## The tool it bounds is itself a GNU make jobserver client (cargo
+      ## reads `CARGO_MAKEFLAGS`): inside a `runquota jobserver` bridge it
+      ## takes the bridge's tokens on its own (`widthUseInsideBridge`).
 
   FlagForm = enum
     ffSeparate ## `--workers 4`: the value is the next token
@@ -493,7 +497,7 @@ proc registry*(): seq[Adapter] =
       summary: "cargo nextest: --build-jobs N -j N",
       rules: "`cargo [+toolchain] nextest run`; flags inserted after " &
         "`run`; respects --build-jobs and -j/--test-threads/--jobs",
-      locate: locateNextest, edit: editNextest),
+      locate: locateNextest, edit: editNextest, jobserverClient: true),
     Adapter(name: "go",
       summary: "go build/install/test/vet: -p N",
       rules: "`go build|install|test|vet`; flag inserted after the " &
@@ -552,6 +556,35 @@ proc applyAdapter*(adapter: Adapter; argv: seq[string]; grant: int):
     return unchanged(argv, "adapter " & adapter.name &
       " does not recognise this command; passed through unchanged")
   result = adapter.edit(argv, at, grant)
+
+type
+  BridgeWidthUse* = enum
+    ## What a client inside a jobserver bridge does with its command
+    ## (`widthUseInsideBridge`).
+    bwuNoAdapter
+      ## Nothing bounds the command: the client holds only its implicit
+      ## token, and the command reaches the bridge itself (make, ninja) or
+      ## runs at width 1.
+    bwuExplicit
+      ## An adapter passes the width as a flag: the client takes free tokens
+      ## for it and rewrites the command for the width it got.
+    bwuJobserverClient
+      ## An adapter recognises it, but the tool is a jobserver client: the
+      ## client takes no tokens and passes the command through unchanged,
+      ## so the tool takes the bridge's tokens itself.
+
+proc widthUseInsideBridge*(adapterIndex: int; argv: seq[string]):
+    BridgeWidthUse =
+  ## Whether a client inside a bridge takes tokens for `argv` (the adapter
+  ## at `adapterIndex` in `registry()`, -1 for none). The adapters are pure
+  ## functions of argv, so asking one at width 1 says whether it applies
+  ## without running anything.
+  if adapterIndex < 0:
+    return bwuNoAdapter
+  let adapter = registry()[adapterIndex]
+  if not applyAdapter(adapter, argv, 1).applied:
+    return bwuNoAdapter
+  if adapter.jobserverClient: bwuJobserverClient else: bwuExplicit
 
 proc renderAdapterList*(): string =
   ## The text of `runquota run --adapter list`.
