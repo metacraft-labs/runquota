@@ -180,5 +180,7 @@ when defined(posix):
         checkpoint failure
       check failures.len == 0
 else:
-  echo "t_idle_exit_queued_connection: POSIX only (the per-user daemon is " &
-    "the POSIX row)"
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_idle_exit_queued_connection", "Linux and macOS",
+    "the per-user daemon that exits when idle is the POSIX row")
