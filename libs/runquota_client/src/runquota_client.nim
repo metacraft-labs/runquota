@@ -328,6 +328,33 @@ proc close*(client: var RunQuotaClient) =
     client.connection.close()
   client.state = csClosed
 
+when defined(runquotaTestKnobs):
+  const DaemonMinorTestVar = "RUNQUOTA_TEST_DAEMON_MINOR"
+    ## Test-only, and compiled only into a test build (`-d:runquotaTestKnobs`,
+    ## which `scripts/run_tests.sh` asks `scripts/build_apps.sh` for): a
+    ## protocol minor the client records for its daemon instead of the one
+    ## `HelloOk` announced, when it is lower. A client decides what to send
+    ## from that record alone (`supportsSubLeases` and the like), so this
+    ## is how a test makes a client meet an older daemon without building
+    ## one. Said on stderr when applied; a shipped binary ignores it.
+
+  proc applyDaemonMinorTestKnob(client: var RunQuotaClient) =
+    let text = getEnv(DaemonMinorTestVar).strip()
+    if text.len == 0:
+      return
+    try:
+      let minor = parseInt(text)
+      if minor < 0 or minor > int(high(uint16)):
+        raise newException(ValueError, "out of range")
+      let announced = client.capabilities.protocolMinor
+      if uint16(minor) < announced:
+        client.capabilities.protocolMinor = uint16(minor)
+      stderr.writeLine("runquota: test knob " & DaemonMinorTestVar & "=" &
+        $minor & " applied (the daemon announced minor " & $announced & ")")
+    except ValueError:
+      stderr.writeLine("runquota: test knob " & DaemonMinorTestVar & "=" &
+        text & " ignored: not a protocol minor")
+
 proc helloOver(connection: LocalConnection; clientName, clientVersion: string;
                helloTimeoutMs: int): RunQuotaClient =
   ## The Hello on a connection already made, bounded by `helloTimeoutMs`
@@ -406,6 +433,8 @@ proc helloOver(connection: LocalConnection; clientName, clientVersion: string;
     result.flow = helloOk.flow
     result.socketClass = helloOk.connectionClass
     result.daemonRunId = helloOk.daemonRunId
+    when defined(runquotaTestKnobs):
+      result.applyDaemonMinorTestKnob()
     established = true
   finally:
     if not established:
@@ -1633,6 +1662,20 @@ proc supportsSubLeases*(client: RunQuotaClient): bool =
   ## Whether the daemon understands `RequestSubLease`. Below
   ## `SubLeaseMinor` a client takes a host lease instead.
   client.capabilities.protocolMinor >= SubLeaseMinor
+
+proc subLeaseUpgradeRefusal*(client: RunQuotaClient;
+                             parent: ParentLeaseRef): string =
+  ## What a supervising client says when it was started under `parent` and
+  ## its daemon predates sub-leases (`supportsSubLeases` is false). It exits
+  ## 1 then rather than take a host lease: that lease would queue behind the
+  ## reservation its own ancestor holds, for ever when the ancestor holds
+  ## the whole budget. Names the daemon's minor and the remedy; the caller
+  ## prefixes its own name.
+  "the daemon speaks protocol minor " & $client.capabilities.protocolMinor &
+    ", which predates sub-leases, so " & ParentLeaseEnvVar & "=" & $parent &
+    " cannot be used, and a host lease would wait behind the reservation " &
+    "that parent already holds; upgrade runquotad to protocol minor " &
+    $SubLeaseMinor & " or later"
 
 proc offerSubLease*(session: var RunQuotaSession; parent: ParentLeaseRef;
                     clientCandidateId: uint64;

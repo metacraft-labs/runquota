@@ -1107,7 +1107,8 @@ proc runDebugAcquire(args: seq[string]): int =
   ## (`RUNQUOTA_PARENT_LEASE`) it takes a SUB-LEASE of that parent rather
   ## than a host lease: `--cpu`, its minimum clamped to the parent's grant
   ## (`RUNQUOTA_PARENT_CPU_MILLI`), no memory of its own unless
-  ## `--mem` is given, and a denial exits 1 at once. Started inside a
+  ## `--mem` is given, and a denial exits 1 at once; against a daemon that
+  ## predates sub-leases it exits 1 unrun, naming the upgrade. Started inside a
   ## `runquota jobserver` bridge's tree it joins the bridge instead and
   ## never asks the host (`bridge_join`): it passes its command no width,
   ## so it holds only its implicit token and leaves the bridge's tokens to
@@ -1330,8 +1331,12 @@ proc runDebugAcquire(args: seq[string]): int =
         echo "lease " & $lease.id & " released"
         return 0
     elif parent.isSome and not benchmark:
-      stderr.writeLine("runquota acquire: the daemon predates sub-leases; " &
-        "taking a host lease although " & ParentLeaseEnvVar & " is set")
+      # NEVER A HOST LEASE UNDER A PARENT: it would wait behind the
+      # parent's own reservation. Final, before the command runs.
+      stderr.writeLine("runquota acquire: " &
+        client.subLeaseUpgradeRefusal(parent.get()))
+      session.closeSession()
+      return 1
     if command.len > 0:
       # A REQUEST THAT DOES NOT FIT RIGHT NOW WAITS. A queue is not a
       # refusal: the daemon grants it once budget frees, and `acquire`

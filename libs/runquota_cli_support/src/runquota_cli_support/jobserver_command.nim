@@ -40,7 +40,9 @@
 ## `runquota run` or another supervising client), the lease is a SUB-LEASE of
 ## that parent: its slots come out of the parent's grant and never from the
 ## host ledger, so a nested tool cannot queue on the host behind its own
-## parent. Inside a bridge the jobserver itself is the nesting mechanism: the
+## parent. Against a daemon that predates sub-leases it exits 1 unrun and
+## names the upgrade, rather than queue on the host behind that parent.
+## Inside a bridge the jobserver itself is the nesting mechanism: the
 ## bridge removes `RUNQUOTA_PARENT_LEASE` from its command's environment (its
 ## whole width is already out as tokens), and a `runquota jobserver` started
 ## inside another bridge's tree joins that bridge's jobserver, as a recursive
@@ -1298,7 +1300,8 @@ proc acquireBridgeLease(session: var RunQuotaSession;
   ## A sub-lease of the inherited parent when there is a usable one, else a
   ## host lease: one resizable request for the range when the daemon
   ## negotiates widths, otherwise negotiated down the same ladder as
-  ## `runquota run`'s.
+  ## `runquota run`'s. Under a parent and a daemon that predates
+  ## sub-leases, neither: false, with `error` naming the upgrade.
   let label = "jobserver " & extractFilename(options.command[0])
   let preferred = preferredWidthFor(RunOptions(minWidth: options.minWidth,
     preferredWidth: options.preferredWidth), statsKey)
@@ -1333,8 +1336,10 @@ proc acquireBridgeLease(session: var RunQuotaSession;
         $parent.get() & " cannot be used (" & refusal.msg &
         "); taking a host lease")
   elif parent.isSome:
-    say("runquota jobserver: the daemon predates sub-leases; " &
-      "taking a host lease although " & ParentLeaseEnvVar & " is set")
+    # NEVER A HOST LEASE UNDER A PARENT: it would wait behind the parent's
+    # own reservation. The caller says this and exits 1 unrun.
+    error = client.subLeaseUpgradeRefusal(parent.get())
+    return false
   var lastError = ""
   if client.supportsNegotiatedWidths():
     # ONE REQUEST FOR THE RANGE, RESIZABLE: the daemon grants the widest

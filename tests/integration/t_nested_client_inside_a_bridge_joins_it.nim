@@ -58,6 +58,10 @@
 ## session group's held figures) are the same before the nested run starts
 ## and while it runs.
 ##
+## NO EXPECTED PEAK INSIDE A BRIDGE. The bridge's lease already holds the
+## memory its tree uses, so a joined `run --verbose --expect-mem 2GiB` says
+## the peak is not sent because it joins the bridge, never that it was sent.
+##
 ## THE CONTROL. The same nested run with the bridge's jobserver removed from
 ## its environment asks the host, and the host has nothing left: it queues
 ## behind the bridge until `timeout(1)` ends it. That is what shows the
@@ -411,6 +415,25 @@ make -s -f "$RQN_DIR/Outer.mk"
         # Said once, not contradicted by a line claiming it joined.
         check "joined the jobserver" notin run.output
       check readFile(regular) == "ABCDEFGH"
+
+    test "an expected peak is not sent from inside a bridge, and run " &
+        "says why":
+      var daemon = startNestedDaemon("rqbrx", 2000)
+      defer: daemon.stop()
+      let script = daemon.writeScript("expect.sh", """
+"$RQN_CLI" run --verbose --expect-mem 2GiB --stats-key expect-joined -- echo expect-joined-ran
+echo "expect-joined-rc=$?"
+""")
+      let outer = daemon.runOuter(["jobserver", "--width", "2",
+        "--stats-key", "bridge", "--", "sh", script], OuterBoundSeconds)
+      checkpoint outer.output
+      check not outer.timedOut
+      check outer.code == 0
+      check "expect-joined-ran" in outer.output
+      check "expect-joined-rc=0" in outer.output
+      check "runquota run: --expect-mem not sent: the command joins a " &
+        "jobserver bridge" in outer.output
+      check "expected peak" notin outer.output
 
     test "control: without the bridge's jobserver the nested run queues " &
         "at the host behind the bridge":

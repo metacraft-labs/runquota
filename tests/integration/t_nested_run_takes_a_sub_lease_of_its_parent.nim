@@ -30,6 +30,12 @@
 ## same request without the variable is denied (exit 1, command not run):
 ## the daemon refuses a minimum wider than the parent.
 ##
+## NO EXPECTED PEAK FOR A SUB-LEASE. A sub-lease draws on memory its
+## parent was already charged, so `--expect-mem` has nothing to size: a
+## nested `run --verbose --expect-mem 2GiB` says the peak is not sent
+## because the lease is a sub-lease of its parent, never that it was sent,
+## and the daemon records no expected peak on the sub-lease.
+##
 ## A STALE VARIABLE. A value that names no live lease is refused as an
 ## invalid argument; the client then takes a host lease and says so, since
 ## there is no parent to wait behind.
@@ -147,6 +153,31 @@ echo "unclamped-run-rc=$?"
       # The control: unclamped, the daemon's denial stands, at once.
       check "unclamped-run-rc=1" in outer.output
       check not fileExists(daemon.root / "unclamped-ran")
+
+    test "an expected peak is not sent for a sub-lease, and run says why":
+      var daemon = startNestedDaemon("rqnese", 1000)
+      defer: daemon.stop()
+      let script = daemon.writeScript("expect.sh", """
+"$RQN_CLI" run --verbose --width 1 --expect-mem 2GiB --stats-key expect-run -- sh -c '"$RQN_CLI" leases --json > "$RQN_DIR/expect-leases.json"; echo expect-run-ran'
+echo "expect-run-rc=$?"
+""")
+      let outer = daemon.runOuter(["run", "--width", "1", "--stats-key",
+        "outer", "--", "sh", script], OuterBoundSeconds)
+      checkpoint outer.output
+      check not outer.timedOut
+      check outer.code == 0
+      check "expect-run-ran" in outer.output
+      check "expect-run-rc=0" in outer.output
+      check "runquota run: --expect-mem not sent: the lease is a sub-lease " &
+        "of parent lease" in outer.output
+      # Never the line a host lease's verbose run prints when it sends one.
+      check "expected peak" notin outer.output
+      let leases = readJsonFile(daemon.root / "expect-leases.json")
+      checkpoint (if leases.isNil: "missing" else: $leases)
+      let inner = leases.leaseByStatsKey("expect-run")
+      check inner.parentOf == leases.leaseByStatsKey("outer").idOf
+      check not inner.isNil and
+        inner{"expected_memory_bytes"}.getBiggestInt() == 0
 
     test "a variable naming no live lease falls back to a host lease and " &
         "says so":

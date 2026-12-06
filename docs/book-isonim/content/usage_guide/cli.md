@@ -256,7 +256,7 @@ runquota run --adapter list
 | `--width N` / `--width MIN:PREF` | `1:` host CPUs, at most 8 | `N` alone is a fixed width. With a range, the daemon grants the widest width in `MIN..PREF` that is free, at least `MIN`, and the command waits while not even `MIN` is free. Against a daemon too old to grant ranges, `run` asks for `PREF` slots and, if refused, retries at half, down to `MIN`. `MIN:` keeps the default `PREF`, `:PREF` keeps `MIN` at 1. A fixed width the budget cannot grant fails with exit 1 and the command does not run. |
 | `--mem SIZE` | 128 MiB | Memory the lease declares. Inside another lease, none of its own unless given (see [nesting](#inside-another-lease-or-a-jobserver-bridge)). |
 | `--stats-key KEY` | `run/<program>@<project>` | Keys the recorded row and the [estimate](/getting_started/concepts#estimate) lookup. The default is the program's base name plus the name of the nearest enclosing git checkout of the working directory (or of the directory itself). |
-| `--expect-mem SIZE` | none | The memory you expect the command to peak at (bytes, or with a `K`, `M`, `G`, `T` or `KiB`, `MiB`, `GiB`, `TiB` suffix, binary multiples; at least one byte), for a command the daemon has not measured yet. While the stats key has no learned memory figure, the command is admitted at the larger of SIZE and the memory the lease declares (`--mem`, 128 MiB by default); once the daemon has learned a figure for the key, that figure governs and SIZE is ignored, whether it is larger or smaller. SIZE is never a memory cap, never changes what the daemon learns, and is not capped at the machine's budget: a SIZE no machine can hold is refused (exit 1) with the amounts. `runquota leases --json` shows it on the lease (`expected_memory_bytes`) and whether it decided the lease's memory (`expected_memory_applied`). A daemon too old to read it is not sent it, and `run` says `runquota run: --expect-mem not sent: the daemon predates expected-peak hints` on stderr before the command starts. With no daemon it has nothing to size. |
+| `--expect-mem SIZE` | none | The memory you expect the command to peak at (bytes, or with a `K`, `M`, `G`, `T` or `KiB`, `MiB`, `GiB`, `TiB` suffix, binary multiples; at least one byte), for a command the daemon has not measured yet. While the stats key has no learned memory figure, the command is admitted at the larger of SIZE and the memory the lease declares (`--mem`, 128 MiB by default); once the daemon has learned a figure for the key, that figure governs and SIZE is ignored, whether it is larger or smaller. SIZE is never a memory cap, never changes what the daemon learns, and is not capped at the machine's budget: a SIZE no machine can hold is refused (exit 1) with the amounts. `runquota leases --json` shows it on the lease (`expected_memory_bytes`) and whether it decided the lease's memory (`expected_memory_applied`). A daemon too old to read it is not sent it, and `run` says `runquota run: --expect-mem not sent: the daemon predates expected-peak hints` on stderr before the command starts. With no daemon it has nothing to size. Under a parent lease or inside a jobserver bridge it is not sent either: the lease is then a sub-lease drawing on memory its parent (or the bridge) was already charged, so the peak has nothing to size, and with `--verbose` `run` says so on stderr instead of saying it was sent (see [nesting](#inside-another-lease-or-a-jobserver-bridge)). |
 | `--adapter NAME` | detected | `nim`, `go`, `nextest`, `nix`, `pnpm`, `yarn`, `playwright`, `npm`; `none` leaves the command line alone and only holds the lease; `list` prints the table and exits. |
 | `--verbose`, `-v` | off | Print the chosen width, the expected peak sent (with `--expect-mem`), what the adapter did and the final command line to stderr. |
 | `--cap` | off | Hold the command's whole process tree to the granted width. **Linux:** a cgroup of its own whose `cpu.max` is the grant, when [placement](#priority-below-admission) is on. **Windows:** a Job Object whose CPU-rate control is capped at the granted width, so however many threads or processes the command spawns it cannot use more CPU than the lease bought. Where neither can be done (macOS, Linux with placement off or unavailable, or inside another lease's tree) the command still runs, uncapped, and `run` says `--cap not enforced: <why>` on stderr. |
@@ -294,6 +294,14 @@ names its lease in `RUNQUOTA_BRIDGE_LEASE` instead; see below.)
   or one granted by another run of the daemon (it was restarted since, or
   the value names no run) is said on stderr, and the client takes an
   ordinary lease.
+- Against a daemon too old to grant sub-leases (protocol minor below 5),
+  `run`, `acquire` and `jobserver` exit **1** without running the command
+  and say `the daemon speaks protocol minor N, which predates sub-leases`
+  and `upgrade runquotad to protocol minor 5 or later`. An ordinary lease
+  there would wait behind the reservation the parent already holds.
+- `--expect-mem` is not sent for a sub-lease: its memory is the parent's,
+  which the host already charged. With `--verbose`, `run` says
+  `--expect-mem not sent: the lease is a sub-lease of parent lease ...`.
 
 **Inside a jobserver bridge.** A [`runquota jobserver`](#runquota-jobserver)
 hands its whole width out as jobserver tokens, and its command finds them
@@ -323,6 +331,11 @@ joins the bridge instead of asking the host:
   one thousandth of a slot and 4 KiB, which the bridge names to its command
   in `RUNQUOTA_BRIDGE_LEASE`. That records the run under its stats key and
   takes nothing from the host's budget.
+- `--expect-mem` is not sent: the bridge's lease already holds the memory
+  its tree uses. With `--verbose`, `run` says `--expect-mem not sent: the
+  command joins a jobserver bridge ...`. The bridge's tokens are not a lease
+  of the host, so a daemon too old to grant sub-leases does not stop a
+  client here; its run is just not reported.
 
 > **Scripts that size themselves from `RUNQUOTA_RUN_WIDTH` run serially
 > inside a bridge.** A command no adapter recognises gets width 1 there,
@@ -691,7 +704,10 @@ wait on the host behind its own parent. The daemon fits the sub-lease's width
 to what the parent's other sub-leases leave and queues it while not even the
 minimum fits. A parent that is unknown, has ended, belongs to another user or
 was granted by another run of the daemon (it was restarted since, or the value
-names no run) makes `jobserver` fall back to an ordinary lease (and say so). A minimum wider
+names no run) makes `jobserver` fall back to an ordinary lease (and say so). A
+daemon too old to grant sub-leases (protocol minor below 5) makes it exit 1
+without running the command and name the upgrade, since an ordinary lease
+would wait behind the parent's own reservation. A minimum wider
 than the parent is lowered to the parent's grant when the parent named it in
 `RUNQUOTA_PARENT_CPU_MILLI`, and refused when it did not. Inside a bridge, the
 jobserver is the nesting mechanism: the command does not get

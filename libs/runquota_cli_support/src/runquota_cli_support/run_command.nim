@@ -60,7 +60,10 @@
 ## unless `--mem` is given, and a sub-lease the parent can never hold
 ## (`denied`) exits 1 at once. A variable that names no live lease (refused
 ## as an invalid argument) is said and falls through to what follows; a
-## daemon that predates sub-leases gets a host lease, as before. Started
+## daemon that predates sub-leases is refused: `run` exits 1 unrun and names
+## the upgrade, since a host lease would wait behind the parent. No
+## `--expect-mem` peak is sent for a sub-lease, whose memory the parent was
+## already charged (with `--verbose` it says so). Started
 ## inside a `runquota jobserver` bridge's tree, it takes its width as the
 ## bridge's tokens instead and never asks the host (`bridge_join`).
 import std/[cpuinfo, options, os, strutils]
@@ -471,6 +474,12 @@ when defined(posix):
       stderr.writeLine("runquota run: --cap not enforced: the command " &
         "runs inside a jobserver bridge's tree, at the width of the " &
         "bridge's tokens it took")
+    if options.verbose and options.expectedMemoryBytes > 0'u64:
+      # NOTHING TO SIZE: the bridge's lease already holds the memory its
+      # tree uses, and the report is a fixed reporting-only sub-lease.
+      stderr.writeLine("runquota run: --expect-mem not sent: the command " &
+        "joins a jobserver bridge, whose lease already holds the memory " &
+        "its tree uses")
     let adapters = registry()
     let preferred = preferredWidthFor(options, statsKey)
     let commandFor = proc (width: int): CommandSpec =
@@ -559,20 +568,23 @@ proc runRun*(args: seq[string];
 
   var session = client.registerSession("runquota run", clientVersion,
     options.project, options.entryPoint)
-  # THE EXPECTED PEAK goes only to a daemon that reads it: an older one
-  # refuses the requester flag that announces it, and would refuse the whole
-  # request. Said before the command starts, never silently, since the
-  # caller asked for a sizing the daemon will not apply.
+  # THE EXPECTED PEAK goes only on a HOST lease, and only to a daemon that
+  # reads it: an older one refuses the requester flag that announces it, and
+  # would refuse the whole request. Said before the command starts, never
+  # silently, since the caller asked for a sizing the daemon will not apply.
+  # A sub-lease carries none (below), so this is said only once the request
+  # is known to be a host lease.
   let sendExpected = options.expectedMemoryBytes > 0'u64 and
     client.supportsExpectedMemory()
-  if options.expectedMemoryBytes > 0'u64:
-    if not sendExpected:
-      stderr.writeLine("runquota run: --expect-mem not sent: the daemon " &
-        "predates expected-peak hints")
-    elif options.verbose:
-      stderr.writeLine("runquota run: expected peak " &
-        $options.expectedMemoryBytes & " bytes (" &
-        formatBinaryBytes(options.expectedMemoryBytes) & ") sent")
+  proc noteExpectedForHostLease() =
+    if options.expectedMemoryBytes > 0'u64:
+      if not sendExpected:
+        stderr.writeLine("runquota run: --expect-mem not sent: the daemon " &
+          "predates expected-peak hints")
+      elif options.verbose:
+        stderr.writeLine("runquota run: expected peak " &
+          $options.expectedMemoryBytes & " bytes (" &
+          formatBinaryBytes(options.expectedMemoryBytes) & ") sent")
   # Build-wait pressure: the queue wait, reported at the grant
   # (`pressure-reports`, off by default).
   var pressure = startSingleCommandPressure()
@@ -599,6 +611,12 @@ proc runRun*(args: seq[string];
         if options.verbose:
           stderr.writeLine("runquota run: sub-lease " & $lease.id.value &
             " of parent lease " & $parent.get())
+          if options.expectedMemoryBytes > 0'u64:
+            # NOTHING TO SIZE: a sub-lease draws on memory the parent was
+            # already charged, so the request carried no expected peak.
+            stderr.writeLine("runquota run: --expect-mem not sent: the " &
+              "lease is a sub-lease of parent lease " & $parent.get() &
+              ", whose memory the host already charged")
       except RunQuotaClientError as refusal:
         if client.lastDiagnostic.code != diagInvalidArgument:
           # `denied`: the parent can never hold it. Final, at once: a host
@@ -624,11 +642,16 @@ proc runRun*(args: seq[string];
             return runInsideBridge(options, statsKey, adapterIndex,
               clientVersion, jobserver)
     elif parent.isSome:
-      stderr.writeLine("runquota run: the daemon predates sub-leases; " &
-        "taking a host lease although " & ParentLeaseEnvVar & " is set")
+      # NEVER A HOST LEASE UNDER A PARENT: it would wait behind the
+      # parent's own reservation. Final, before the command runs.
+      stderr.writeLine("runquota run: " &
+        client.subLeaseUpgradeRefusal(parent.get()))
+      return 1
     # A daemon that negotiates widths is asked once, for the range: it
     # grants the widest width that is free. An older one grants a single
     # value whole or refuses it, so the range is walked down a ladder.
+    if not granted:
+      noteExpectedForHostLease()
     let ladder =
       if granted: @[]
       elif client.supportsNegotiatedWidths(): @[preferred]
