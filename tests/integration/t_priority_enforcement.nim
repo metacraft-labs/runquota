@@ -124,11 +124,10 @@ when defined(linux):
   import runquota_protocol
   import cgroup_test_root
   import daemon_binary
+  import relative_nice
   import private_daemon_fixture
   import runquota_daemon/host_config
 
-  proc getpriority(which: cint; who: Id): cint {.importc, header: "<sys/resource.h>".}
-  var PRIO_PROCESS {.importc, header: "<sys/resource.h>".}: cint
   proc schedSetaffinity(pid: Pid; size: csize_t; mask: pointer): cint {.
     importc: "sched_setaffinity", header: "<sched.h>".}
 
@@ -162,7 +161,7 @@ when defined(linux):
       spinChunk(x)
     let used = cpuNs() - before
     writeFile(output, $used & " " & ownCgroup() & " " &
-      $getpriority(PRIO_PROCESS, Id(0)) & " " & $(x and 1) & "\n")
+      $ownNice() & " " & $(x and 1) & "\n")
 
   proc burnWork(chunks: int; startNs: int64; output: string) =
     ## A fixed amount of work from `startNs`; record when it ended.
@@ -467,7 +466,7 @@ when defined(linux):
           for record in burners:
             check record.cgroup == relativeCgroup(testRoot / ReclaimedDirName /
               SharedLeafName)
-            check record.nice == ReclaimedNiceIncrement
+            check record.nice == nicedBy(ReclaimedNiceIncrement)
         let best = min(alone)
         let bestBeside = min(beside)
         let slowdown = bestBeside / best - 1.0
