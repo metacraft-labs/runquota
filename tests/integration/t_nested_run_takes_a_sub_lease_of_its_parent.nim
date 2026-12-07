@@ -20,8 +20,10 @@
 ## is held, so that the first case cannot pass by the host having room.
 ##
 ## DENIED IS FINAL. A nested client whose request can never fit the parent
-## (`--mem` above the parent's memory) exits 1 at once without running its
-## command, rather than falling back to the host.
+## (`--mem` above the parent's memory, with `RUNQUOTA_PARENT_MEMORY_BYTES`
+## removed so that it is not clamped to the parent's) exits 1 at once
+## without running its command, rather than falling back to the host. The
+## clamp itself is `t_nested_client_memory_is_clamped_to_its_parent`.
 ##
 ## THE MINIMUM IS CLAMPED TO THE PARENT. The outer supervisor exports the
 ## CPU it was granted beside its lease (`RUNQUOTA_PARENT_CPU_MILLI`), and a
@@ -114,9 +116,9 @@ echo "control-rc=$?"
       # client that turned the denial into a host request would wait on the
       # full host until the outer bound.
       let script = daemon.writeScript("denied.sh", """
-"$RQN_CLI" run --width 1 --mem 1GiB --stats-key denied-run -- touch "$RQN_DIR/run-ran"
+env -u RUNQUOTA_PARENT_MEMORY_BYTES "$RQN_CLI" run --width 1 --mem 1GiB --stats-key denied-run -- touch "$RQN_DIR/run-ran"
 echo "denied-run-rc=$?"
-"$RQN_CLI" acquire --mem 1GiB --stats-key denied-acquire -- touch "$RQN_DIR/acquire-ran"
+env -u RUNQUOTA_PARENT_MEMORY_BYTES "$RQN_CLI" acquire --mem 1GiB --stats-key denied-acquire -- touch "$RQN_DIR/acquire-ran"
 echo "denied-acquire-rc=$?"
 """)
       let outer = daemon.runOuter(["run", "--width", "1", "--stats-key",

@@ -405,6 +405,7 @@ when defined(posix):
     # the same bridge.
     spec.unsetEnv.add ParentLeaseEnvVar
     spec.unsetEnv.add ParentCpuMilliEnvVar
+    spec.unsetEnv.add ParentMemoryBytesEnvVar
     if reported:
       try:
         lease.markStarting()

@@ -1332,11 +1332,18 @@ proc acquireBridgeLease(session: var RunQuotaSession;
       let preferredMilli =
         if hidden: 1000'u32
         else: max(minMilli, uint32(preferred) * 1000'u32)
+      # Inside the parent's reservation unless the caller says otherwise,
+      # and an explicit `--mem` clamped to the parent's memory as MIN is to
+      # its CPU, with a one-line notice: a lease's memory is a reservation,
+      # not a limit, and the host already admitted the parent.
+      let memory = clampMemoryToParent(
+        if options.memoryGiven and not hidden: options.memoryBytes
+        else: 0'u64)
+      let memoryNotice = memory.memoryClampNotice($parent.get())
+      if memoryNotice.len > 0:
+        say("runquota jobserver: " & memoryNotice)
       lease = session.requestSubLeaseWaiting(parent.get(), label, statsKey,
-        milliCpu(minMilli), milliCpu(preferredMilli),
-        # Inside the parent's reservation unless the caller says otherwise.
-        bytes(if options.memoryGiven and not hidden: options.memoryBytes
-              else: 0'u64),
+        milliCpu(minMilli), milliCpu(preferredMilli), bytes(memory.bytes),
         whileQueued = notice.hookFor("a sub-lease of lease " &
           $parent.get() & (if hidden:
             " (1000m, no memory: the implicit token of a bridge whose " &
@@ -1344,7 +1351,7 @@ proc acquireBridgeLease(session: var RunQuotaSession;
           else:
             " (width " & widthText(options.minWidth, preferred) &
               ", memory " &
-              (if options.memoryGiven: formatBinaryBytes(options.memoryBytes)
+              (if options.memoryGiven: formatBinaryBytes(memory.bytes)
                else: "within the parent's") & ")")))
       if options.verbose:
         say("runquota jobserver: sub-lease " & $lease.id.value &
@@ -1694,7 +1701,8 @@ proc runJobserverVerb(args: seq[string];
         createProcessGroup = leader)
       # The bridge's whole width is out as tokens: a sub-lease of its lease
       # would count the same slots twice (see the module header).
-      spec.unsetEnv = @[ParentLeaseEnvVar, ParentCpuMilliEnvVar]
+      spec.unsetEnv = @[ParentLeaseEnvVar, ParentCpuMilliEnvVar,
+        ParentMemoryBytesEnvVar]
       # Below admission: the tree runs in its session group's cgroup where
       # this host allows it; a bridge inside a parent lease's tree stays
       # where its parent put it (`runquota_exec.treePlacement`).
@@ -1946,7 +1954,8 @@ proc runJobserverVerb(args: seq[string];
         createProcessGroup = false)
       # The bridge's whole width is out as tokens: a sub-lease of its lease
       # would count the same slots twice (see the module header).
-      spec.unsetEnv = @[ParentLeaseEnvVar, ParentCpuMilliEnvVar]
+      spec.unsetEnv = @[ParentLeaseEnvVar, ParentCpuMilliEnvVar,
+        ParentMemoryBytesEnvVar]
       # No cgroups on Windows: the root only says placement is off.
       let capMode = launcherMemoryCapMode(options.statsKey.len > 0,
         launcherCgroupRoot())

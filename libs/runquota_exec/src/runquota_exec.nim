@@ -326,6 +326,11 @@ proc parentCpuEnvEntry*(lease: RunQuotaLease): string =
   ## `parentLeaseEnvEntry` is: a nested client clamps its minimum to it.
   ParentCpuMilliEnvVar & "=" & $lease.resources.cpu.value
 
+proc parentMemoryEnvEntry*(lease: RunQuotaLease): string =
+  ## `RUNQUOTA_PARENT_MEMORY_BYTES=<granted memory>`, set wherever
+  ## `parentCpuEnvEntry` is: a nested client clamps its memory to it.
+  ParentMemoryBytesEnvVar & "=" & $lease.resources.memory.value
+
 proc memoryCapFromEnvironment*(): string =
   ## `RUNQUOTA_MEMORY_CAP` as this process inherited it, "" when unset.
   getEnv(MemoryCapEnvVar)
@@ -383,6 +388,7 @@ proc runWithGrantedLease*(session: var RunQuotaSession;
     if exportParentLease:
       spec.env.add(lease.parentLeaseEnvEntry())
       spec.env.add(lease.parentCpuEnvEntry())
+      spec.env.add(lease.parentMemoryEnvEntry())
     var child = launchProcess(spec)
     result.memoryCapNote = cap.memoryCapNotEnforced(child.info)
     result.backend = child.info.backend
