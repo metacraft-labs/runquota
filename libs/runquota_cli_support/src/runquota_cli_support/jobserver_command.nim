@@ -1560,9 +1560,6 @@ proc acquireBridgeLease(session: var RunQuotaSession;
       let memory = clampMemoryToParent(
         if options.memoryGiven and not hidden: options.memoryBytes
         else: 0'u64)
-      let memoryNotice = memory.memoryClampNotice($parent.get())
-      if memoryNotice.len > 0:
-        say("runquota jobserver: " & memoryNotice)
       lease = session.requestSubLeaseWaiting(parent.get(), label, statsKey,
         milliCpu(minMilli), milliCpu(preferredMilli), bytes(memory.bytes),
         whileQueued = notice.hookFor("a sub-lease of lease " &
@@ -1574,6 +1571,12 @@ proc acquireBridgeLease(session: var RunQuotaSession;
               ", memory " &
               (if options.memoryGiven: formatBinaryBytes(memory.bytes)
                else: "within the parent's") & ")")))
+      # Only once the clamped sub-lease is held: an unusable parent sends
+      # the bridge to a host lease with the memory asked for, and the notice
+      # would then be false.
+      let memoryNotice = memory.memoryClampNotice($parent.get())
+      if memoryNotice.len > 0:
+        say("runquota jobserver: " & memoryNotice)
       if options.verbose:
         say("runquota jobserver: sub-lease " & $lease.id.value &
           " of parent lease " & $parent.get())

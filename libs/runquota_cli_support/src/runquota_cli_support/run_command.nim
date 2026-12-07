@@ -681,12 +681,16 @@ proc runRun*(args: seq[string];
         let memory = clampMemoryToParent(
           if options.memoryGiven and not hidden: options.memoryBytes
           else: 0'u64)
-        let memoryNotice = memory.memoryClampNotice($parent.get())
-        if memoryNotice.len > 0:
-          stderr.writeLine("runquota run: " & memoryNotice)
         lease = session.requestSubLeaseWaiting(parent.get(), label, statsKey,
           milliCpu(minMilli), milliCpu(preferredMilli), bytes(memory.bytes))
         granted = true
+        # THE NOTICE ONLY ONCE THE CLAMPED SUB-LEASE IS HELD: a parent the
+        # daemon refuses as unusable sends this client to a host lease with
+        # the memory asked for, and a notice printed before the request
+        # would then be false.
+        let memoryNotice = memory.memoryClampNotice($parent.get())
+        if memoryNotice.len > 0:
+          stderr.writeLine("runquota run: " & memoryNotice)
         if options.verbose:
           stderr.writeLine("runquota run: sub-lease " & $lease.id.value &
             " of parent lease " & $parent.get())

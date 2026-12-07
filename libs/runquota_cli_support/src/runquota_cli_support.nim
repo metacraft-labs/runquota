@@ -1309,14 +1309,17 @@ proc runDebugAcquire(args: seq[string]): int =
         let hidden = parentVar == BridgeLeaseEnvVar
         let subMemory = clampMemoryToParent(
           if memoryGiven and not hidden: memory else: 0'u64)
-        let memoryNotice = subMemory.memoryClampNotice($parent.get())
-        if memoryNotice.len > 0:
-          stderr.writeLine("runquota acquire: " & memoryNotice)
         lease = session.requestSubLeaseWaiting(parent.get(), label, statsKey,
           milliCpu(if hidden: 1000'u32 else: clampMinToParent(cpu)),
           milliCpu(if hidden: 1000'u32 else: cpu),
           bytes(subMemory.bytes))
         granted = true
+        # Only once the clamped sub-lease is held: an unusable parent sends
+        # this client to a host lease with the memory asked for, and the
+        # notice would then be false.
+        let memoryNotice = subMemory.memoryClampNotice($parent.get())
+        if memoryNotice.len > 0:
+          stderr.writeLine("runquota acquire: " & memoryNotice)
       except RunQuotaClientError as refusal:
         if client.lastDiagnostic.code != diagInvalidArgument:
           when defined(posix):

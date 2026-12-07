@@ -357,7 +357,17 @@ names its lease in `RUNQUOTA_BRIDGE_LEASE` instead; see below.)
   (128.0 MiB); asking for 128.0 MiB`. A lease's memory is what admission
   reserved for it, not a limit the child is held to, and the host already
   admitted the parent. A request within the parent's memory is sent as asked,
-  with no notice.
+  with no notice. The notice is printed only once the sub-lease is granted:
+  when the parent turns out to be unusable (see below), the client
+  takes an ordinary lease with the `--mem` it was given, and says nothing
+  about a clamp.
+- A parent that holds no memory of its own (a nested `run` or `acquire`
+  started without `--mem`, which exports `RUNQUOTA_PARENT_MEMORY_BYTES=0`)
+  clamps every `--mem` below it to 0. Its children then reserve no memory at
+  all, so memory gating is off among them: any number of them can hold their
+  sub-leases at once, whatever they declared, and only the parent's width
+  limits them. The memory they use comes out of whatever reservation lies
+  above the parent.
 - A request the parent can never hold (more memory than the parent has when
   `RUNQUOTA_PARENT_MEMORY_BYTES` is absent, or a minimum wider than the
   parent when `RUNQUOTA_PARENT_CPU_MILLI` is absent) exits **1** at once
