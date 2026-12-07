@@ -1297,11 +1297,18 @@ proc runDebugAcquire(args: seq[string]): int =
         # that was; the daemon fits the grant into MIN..`--cpu`. Under a
         # hidden bridge, the implicit token only (one slot, no memory),
         # whatever `--cpu` and `--mem` say, as `runquota run` asks there.
+        # `--mem` is clamped to the parent's memory the same way, with a
+        # one-line notice: a lease's memory is a reservation, not a limit.
         let hidden = parentVar == BridgeLeaseEnvVar
+        let subMemory = clampMemoryToParent(
+          if memoryGiven and not hidden: memory else: 0'u64)
+        let memoryNotice = subMemory.memoryClampNotice($parent.get())
+        if memoryNotice.len > 0:
+          stderr.writeLine("runquota acquire: " & memoryNotice)
         lease = session.requestSubLeaseWaiting(parent.get(), label, statsKey,
           milliCpu(if hidden: 1000'u32 else: clampMinToParent(cpu)),
           milliCpu(if hidden: 1000'u32 else: cpu),
-          bytes(if memoryGiven and not hidden: memory else: 0'u64))
+          bytes(subMemory.bytes))
         granted = true
       except RunQuotaClientError as refusal:
         if client.lastDiagnostic.code != diagInvalidArgument:

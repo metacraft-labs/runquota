@@ -620,10 +620,17 @@ proc runRun*(args: seq[string];
         let preferredMilli =
           if hidden: 1000'u32
           else: max(minMilli, uint32(preferred) * 1000'u32)
+        # MEMORY clamped to the parent's the same way, with a one-line
+        # notice: a lease's memory is a reservation, not a limit, and the
+        # host already admitted the parent.
+        let memory = clampMemoryToParent(
+          if options.memoryGiven and not hidden: options.memoryBytes
+          else: 0'u64)
+        let memoryNotice = memory.memoryClampNotice($parent.get())
+        if memoryNotice.len > 0:
+          stderr.writeLine("runquota run: " & memoryNotice)
         lease = session.requestSubLeaseWaiting(parent.get(), label, statsKey,
-          milliCpu(minMilli), milliCpu(preferredMilli),
-          bytes(if options.memoryGiven and not hidden: options.memoryBytes
-                else: 0'u64))
+          milliCpu(minMilli), milliCpu(preferredMilli), bytes(memory.bytes))
         granted = true
         if options.verbose:
           stderr.writeLine("runquota run: sub-lease " & $lease.id.value &
@@ -730,7 +737,8 @@ proc runRun*(args: seq[string];
   let slots = grantedSlots(lease)
   var command = options.command
   var env = @[WidthEnvVar & "=" & $slots, StatsKeyEnvVar & "=" & statsKey,
-    lease.parentLeaseEnvEntry(), lease.parentCpuEnvEntry()]
+    lease.parentLeaseEnvEntry(), lease.parentCpuEnvEntry(),
+    lease.parentMemoryEnvEntry()]
   if adapterIndex >= 0:
     let outcome = applyAdapter(adapters[adapterIndex], options.command, slots)
     command = outcome.argv

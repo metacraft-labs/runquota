@@ -9,6 +9,7 @@ import runquota_client/standalone as clientStandalone
 import runquota_codec
 import runquota_core
 import runquota_core/measurement
+import runquota_core/byte_sizes
 import runquota_ipc
 import runquota_protocol
 
@@ -1627,6 +1628,23 @@ const ParentCpuMilliEnvVar* = "RUNQUOTA_PARENT_CPU_MILLI"
   ## client clamps its minimum to this value instead
   ## (`clampMinToParent`). Without it the minimum is sent as asked.
 
+const ParentMemoryBytesEnvVar* = "RUNQUOTA_PARENT_MEMORY_BYTES"
+  ## Set beside `RUNQUOTA_PARENT_CPU_MILLI`, by the same supervising client,
+  ## to the memory (bytes) that lease was granted; 0 for a lease that holds
+  ## none of its own (a sub-lease asked for without `--mem`). The daemon
+  ## refuses a sub-lease asking for more memory than its parent holds as one
+  ## that can never be granted; a nested client asks for at most this value
+  ## instead (`clampMemoryToParent`), and says so. Without it the memory is
+  ## sent as asked.
+  ##
+  ## WHY CLAMP RATHER THAN REFUSE. A lease's memory is what admission
+  ## reserved for it, not a limit its tree is held to: memory caps are
+  ## advisory. A plain `runquota run` declares a default nobody chose, so a
+  ## build step inside it that declared more of its own was refused against
+  ## a figure that limits nothing, while the host had already admitted the
+  ## parent whose reservation the step runs in. This is the CPU minimum's
+  ## clamp, applied to memory.
+
 const BridgeLeaseEnvVar* = "RUNQUOTA_BRIDGE_LEASE"
   ## Set by a `runquota jobserver` bridge for its command, to the id of the
   ## bridge's own lease. Only a supervising client that joins the bridge
@@ -1728,6 +1746,60 @@ proc clampMinToParent*(minMilli: uint32): uint32 =
   ## (`RUNQUOTA_PARENT_CPU_MILLI`); unchanged otherwise.
   let parentCpu = parentCpuMilliFromEnvironment()
   if parentCpu.isSome: min(minMilli, parentCpu.get()) else: minMilli
+
+proc parseParentMemoryBytes*(text: string): Option[uint64] =
+  ## A `RUNQUOTA_PARENT_MEMORY_BYTES` value: a decimal byte count, 0
+  ## included (a parent that holds no memory of its own), or none when it
+  ## is absent or malformed. A hint, so a bad value is ignored, never fatal,
+  ## and the request is then sent as asked.
+  let value = text.strip()
+  if value.len == 0 or value.len > 20 or not value.allCharsInSet({'0' .. '9'}):
+    return none(uint64)
+  try:
+    some(uint64(parseBiggestUInt(value)))
+  except ValueError:
+    none(uint64)
+
+proc parentMemoryBytesFromEnvironment*(): Option[uint64] =
+  ## The parent's granted memory named by `RUNQUOTA_PARENT_MEMORY_BYTES`
+  ## (`parseParentMemoryBytes`).
+  parseParentMemoryBytes(getEnv(ParentMemoryBytesEnvVar))
+
+type MemoryClamp* = object
+  ## What a nested client asks for as its sub-lease's memory
+  ## (`clampMemoryToParent`).
+  requested*: uint64
+    ## What its caller asked for.
+  bytes*: uint64
+    ## What it asks the daemon for.
+  clamped*: bool
+    ## Whether `bytes` is below `requested` because the parent holds less.
+
+proc clampMemoryTo*(requested: uint64; parentBytes: Option[uint64]):
+    MemoryClamp =
+  ## `requested`, lowered to `parentBytes` when that is known and smaller.
+  ## A request of 0 (no memory of its own, as every reporting-only
+  ## sub-lease asks) is never changed.
+  result = MemoryClamp(requested: requested, bytes: requested)
+  if parentBytes.isSome and requested > parentBytes.get():
+    result.bytes = parentBytes.get()
+    result.clamped = true
+
+proc clampMemoryToParent*(requested: uint64): MemoryClamp =
+  ## A sub-lease's memory, clamped to the parent's granted memory when the
+  ## supervisor that set `RUNQUOTA_PARENT_LEASE` also said what that was
+  ## (`RUNQUOTA_PARENT_MEMORY_BYTES`); unchanged otherwise.
+  clampMemoryTo(requested, parentMemoryBytesFromEnvironment())
+
+proc memoryClampNotice*(clamp: MemoryClamp; parentText: string): string =
+  ## The one line a clamping client prints (after its own name and ": "),
+  ## or "" when nothing was clamped. `parentText` names the parent lease
+  ## (`$ParentLeaseRef`).
+  if not clamp.clamped:
+    return ""
+  "--mem " & formatBinaryBytes(clamp.requested) & " is more than parent " &
+    "lease " & parentText & " holds (" & formatBinaryBytes(clamp.bytes) &
+    "); asking for " & formatBinaryBytes(clamp.bytes)
 
 proc bridgeLeaseFromEnvironment*(): Option[ParentLeaseRef] =
   ## The bridge lease named by `RUNQUOTA_BRIDGE_LEASE`, or none (absent or

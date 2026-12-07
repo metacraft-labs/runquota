@@ -326,8 +326,9 @@ whole budget it would wait for ever behind its own parent. So a nested
 `run` or `acquire` takes its width from whatever it runs under.
 
 **Under a lease.** `run` and `acquire -- CMD` give the command they start
-`RUNQUOTA_PARENT_LEASE` (their lease) and `RUNQUOTA_PARENT_CPU_MILLI` (the CPU
-it was granted). A `run` or `acquire` started with them takes a *sub-lease*
+`RUNQUOTA_PARENT_LEASE` (their lease), `RUNQUOTA_PARENT_CPU_MILLI` (the CPU
+it was granted) and `RUNQUOTA_PARENT_MEMORY_BYTES` (the memory it was
+granted). A `run` or `acquire` started with them takes a *sub-lease*
 of that parent instead of a host lease: its width comes out of the parent's
 grant and never from the host's budget. (`jobserver` removes both from its
 command's environment, because its width is already out as tokens, and
@@ -337,9 +338,18 @@ names its lease in `RUNQUOTA_BRIDGE_LEASE` instead; see below.)
   against the parent's memory.
 - Its minimum width is lowered to the parent's grant, so `--width 4` under a
   2-slot parent runs at width 2 rather than being refused.
-- A request the parent can never hold (more memory than the parent has, or a
-  minimum wider than the parent when `RUNQUOTA_PARENT_CPU_MILLI` is absent)
-  exits **1** at once without running the command.
+- Its memory is lowered to the parent's, so `acquire --mem 2gib` inside a
+  plain `runquota run` (which declares 128 MiB) runs with 128 MiB rather than
+  being refused, and says so on stderr in one line, for example
+  `runquota acquire: --mem 2.0 GiB is more than parent lease 7@... holds
+  (128.0 MiB); asking for 128.0 MiB`. A lease's memory is what admission
+  reserved for it, not a limit the child is held to, and the host already
+  admitted the parent. A request within the parent's memory is sent as asked,
+  with no notice.
+- A request the parent can never hold (more memory than the parent has when
+  `RUNQUOTA_PARENT_MEMORY_BYTES` is absent, or a minimum wider than the
+  parent when `RUNQUOTA_PARENT_CPU_MILLI` is absent) exits **1** at once
+  without running the command.
 - A `RUNQUOTA_PARENT_LEASE` naming a lease that has ended, another user's,
   or one granted by another run of the daemon (it was restarted since, or
   the value names no run) is said on stderr, and the client takes an
@@ -775,7 +785,10 @@ daemon too old to grant sub-leases (protocol minor below 5) makes it exit 1
 without running the command and name the upgrade, since an ordinary lease
 would wait behind the parent's own reservation. A minimum wider
 than the parent is lowered to the parent's grant when the parent named it in
-`RUNQUOTA_PARENT_CPU_MILLI`, and refused when it did not. Inside a bridge, the
+`RUNQUOTA_PARENT_CPU_MILLI`, and refused when it did not. An explicit `--mem`
+above the parent's memory is lowered to it, with a one-line notice, when the
+parent named it in `RUNQUOTA_PARENT_MEMORY_BYTES`, and refused when it did
+not. Inside a bridge, the
 jobserver is the nesting mechanism: the command does not get
 `RUNQUOTA_PARENT_LEASE`, a `runquota jobserver` started inside it joins the
 existing jobserver and takes no lease of its own, as a recursive make does,
