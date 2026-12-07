@@ -614,8 +614,12 @@ echo "small-jobserver-rc=$?"
         "says why":
       var daemon = startNestedDaemon("rqbrx", 2000)
       defer: daemon.stop()
+      # `run --verbose` echoes its command line, so the command builds its
+      # marker with printf: "expect-joined-ran" reaches the output only when
+      # the command really ran (an `echo expect-joined-ran` passed the check
+      # with the command replaced by `true`).
       let script = daemon.writeScript("expect.sh", """
-"$RQN_CLI" run --verbose --expect-mem 2GiB --stats-key expect-joined -- echo expect-joined-ran
+"$RQN_CLI" run --verbose --expect-mem 2GiB --stats-key expect-joined -- printf '%s-ran\n' expect-joined
 echo "expect-joined-rc=$?"
 """)
       let outer = daemon.runOuter(["jobserver", "--width", "2",

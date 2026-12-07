@@ -111,6 +111,13 @@
 ## runquota's development shell can be entered. The bridge says on stderr
 ## that it applied the knob, and the case checks that it did.
 ##
+## WHAT A READER PRINTS IS BUILT AT RUN TIME. A bridge run with `--verbose`
+## echoes its command line, and a reader passed as `python3 -c SCRIPT` puts
+## its whole source there. So a reader prints `'took ' + 'a token'`: the
+## text "took a token" then reaches the output only when the reader really
+## took one. Printed as one literal, the check passed with the reader's read
+## removed.
+##
 ## ISOLATION. One private daemon per case, on its own socket inside a fresh
 ## 0700 directory with `RUNQUOTA_ENDPOINT_SCOPE=private`; the bridges run
 ## with that endpoint in their environment. Only processes this file started
@@ -712,7 +719,7 @@ when defined(linux) or defined(macosx):
           "fd = os.open(path, os.O_RDWR)\n" &
           "token = os.read(fd, 1)\n" &
           "os.write(fd, token)\n" &
-          "print('took a token', flush=True)\n"
+          "print('took ' + 'a token', flush=True)\n"
         var bridge = startBridge(daemon.env, daemon.root,
           ["python3", "-c", script])
         defer: bridge.close()
@@ -751,7 +758,7 @@ when defined(linux) or defined(macosx):
           "fd = os.open(path, os.O_RDWR)\n" &
           "token = os.read(fd, 1)\n" &
           "os.write(fd, token)\n" &
-          "print('took a token', flush=True)\n" &
+          "print('took ' + 'a token', flush=True)\n" &
           "time.sleep(1.5)\n"
         var bridge = startBridge(daemon.env, daemon.root,
           ["python3", "-c", script])
@@ -808,8 +815,6 @@ when defined(linux) or defined(macosx):
         checkpoint output
         check not stillWaiting
         check code == 0
-        # Printed as two strings joined, so the command line the bridge
-        # echoes (`--verbose`) does not already hold the text.
         check "took a token" in output
         # Not vacuous: the reader came after the narrowing, and it was seen,
         # not merely let through by a bridge gone blind.
@@ -835,7 +840,7 @@ when defined(linux) or defined(macosx):
           "fd = os.open(path, os.O_RDWR)\n" &
           "token = os.read(fd, 1)\n" &
           "os.write(fd, token)\n" &
-          "print('took a token', flush=True)\n")
+          "print('took ' + 'a token', flush=True)\n")
         var bridge = startBridge(daemon.env, daemon.root,
           ["sh", "-c", "sleep 1.2; (python3 " & quoteShell(reader) &
            " &); sleep 9"])
