@@ -342,8 +342,8 @@ whole budget it would wait for ever behind its own parent. So a nested
 it was granted) and `RUNQUOTA_PARENT_MEMORY_BYTES` (the memory it was
 granted). A `run` or `acquire` started with them takes a *sub-lease*
 of that parent instead of a host lease: its width comes out of the parent's
-grant and never from the host's budget. (`jobserver` removes both from its
-command's environment, because its width is already out as tokens, and
+grant and never from the host's budget. (`jobserver` removes all three from
+its command's environment, because its width is already out as tokens, and
 names its lease in `RUNQUOTA_BRIDGE_LEASE` instead; see below.)
 
 - It holds no memory of its own unless `--mem` is given, which is then held
