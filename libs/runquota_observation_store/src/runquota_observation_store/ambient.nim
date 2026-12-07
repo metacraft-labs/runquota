@@ -1341,6 +1341,27 @@ proc meanHostCpuBusyPct*(fromUnixMillis, toUnixMillis: int64;
   if result > 0:
     meanPct = total / float64(result)
 
+proc peakHostCpuBusyPct*(fromUnixMillis, toUnixMillis: int64;
+                         peakPct: var float64): int =
+  ## The largest host CPU busy share (percent of the whole host) among the
+  ## samples taken in ``(fromUnixMillis, toUnixMillis]``, and how many there
+  ## were, over the same window and the same in-memory samples as
+  ## ``meanHostCpuBusyPct``. 0 samples means the window cannot be judged and
+  ## ``peakPct`` is untouched. In memory and under the sampler's lock only.
+  var peak = 0.0
+  {.cast(gcsafe).}:
+    acquire(samplerLock)
+    try:
+      for i in 0 ..< recentBusyCount:
+        let at = recentBusyAt[i]
+        if at > fromUnixMillis and at <= toUnixMillis:
+          peak = max(peak, recentBusyPct[i])
+          inc result
+    finally:
+      release(samplerLock)
+  if result > 0:
+    peakPct = peak
+
 proc latestAmbientCpu*(busyPct, foreignPct: var float64;
                        takenAt: var int64): bool =
   ## The latest reading's CPU busy and foreign shares (percent of the whole

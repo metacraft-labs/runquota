@@ -25,9 +25,18 @@
 ##   it was used gives a command whose one wide run filled 8 slots the 2 its
 ##   narrow runs were held to; comparing the raw peak finds no room in a run
 ##   that peaked at 2017 of 4 slots.
-## * Only a run judged uncontended shows room: a contended or unjudged run
-##   may have peaked low for want of CPU. Mutation: counting every run's
-##   room narrows a command whose runs were never judged.
+## * Only a run that had CPU free above its grant shows room: a run that
+##   shared a busy host, or was not judged, may have peaked low for want of
+##   CPU. Mutation: counting every run's room narrows a command whose runs
+##   were never judged.
+## * THE FREE-CPU RULE (`hadFreeAboveGrant`): at the busiest ambient sample,
+##   the host's CPUs minus the load that was not the run's own must be at
+##   least the grant plus one slot. A 4-CPU host with one foreign CPU busy
+##   and a grant of 4 shows no room, and neither does an idle one.
+##   Mutations: the whole-host share rule (`cpu_shape.contention` at its
+##   25% default) calls that run uncontended; dropping the slot of margin
+##   finds room with exactly the grant free; not subtracting the run's own
+##   CPU counts it as load; judging an unsampled run finds room.
 ## * Never below the request's minimum.
 ## * One owner's runs never set another owner's width. Mutation: learning
 ##   from every owner's runs gives owner 2 a width from owner 1's.
@@ -52,10 +61,10 @@
 ## * `recordWidth` keeps the sent width, and the leases inspection shows
 ##   both; the estimates inspection shows an owner their own runs only.
 ## * WITH CAPTURE OFF (the default, and every host's until it is turned on)
-##   the daemon takes no ambient samples, so `finishVerdict` judges no run:
-##   the runs are recorded, none shows room, and a `preferred-default`
-##   request keeps the default. Mutations: an unsampled run judged
-##   uncontended, or recorded as uncontended unless judged contended.
+##   the daemon takes no ambient samples, so `finishFreeAboveGrant` judges
+##   no run: the runs are recorded, none shows room, and a
+##   `preferred-default` request keeps the default. Mutation: an unsampled
+##   run judged to have free CPU.
 ## * A second daemon on the same estimate store gives the same width: the
 ##   runs are persisted with the learned row. Mutation: not loading
 ##   `width_history` leaves the second daemon with nothing learned.
@@ -76,10 +85,10 @@ import runquota_persistence
 import runquota_protocol
 
 proc runs(pairs: openArray[(uint32, uint32)]; owner = 1'i64;
-          uncontended = true): seq[WidthObservation] =
+          free = true): seq[WidthObservation] =
   for (peak, grant) in pairs:
     result.add(WidthObservation(peakMilli: peak, grantMilli: grant,
-      ownerId: owner, uncontended: uncontended))
+      ownerId: owner, freeAboveGrant: free))
 
 proc testDaemon(root: string): RunQuotaDaemon =
   initDaemon(DaemonConfig(
@@ -148,11 +157,11 @@ suite "the learned width's rules":
     var history: seq[WidthObservation]
     for i in 1 .. 14:
       history.add(WidthObservation(peakMilli: 2000'u32, grantMilli: 8000'u32,
-        ownerId: 1'i64, uncontended: true))
+        ownerId: 1'i64, freeAboveGrant: true))
     history.add(WidthObservation(peakMilli: 5000'u32, grantMilli: 8000'u32,
-      ownerId: 1'i64, uncontended: true))
+      ownerId: 1'i64, freeAboveGrant: true))
     history.add(WidthObservation(peakMilli: 30000'u32, grantMilli: 8000'u32,
-      ownerId: 1'i64, uncontended: true))
+      ownerId: 1'i64, freeAboveGrant: true))
     let learned = learnedWidth(history, 1'i64)
     # Rank 15 of 16: the second highest, not the outlier.
     check learned.peakMilli == 5000'u32
@@ -222,24 +231,69 @@ suite "the learned width's rules":
     check not learned.roomShown
     check learned.preferredFor(1000'u32, 8000'u32) == 8000'u32
 
-  test "only a run judged uncontended shows room left unused":
+  test "only a run that had CPU free above its grant shows room":
     # A run that shared a busy host may have peaked at one slot of eight
-    # because the other seven were taken. Contended or not judged at all
-    # (capture off), it shows no room, and the default stands; one
-    # uncontended run that left the room is enough. Mutation: counting
+    # because the other seven were taken. Without free CPU, or not judged
+    # at all (capture off), it shows no room, and the default stands; one
+    # run with free CPU that left the room is enough. Mutation: counting
     # every run's room, judged or not, narrows the unjudged command to one.
     let unjudged = learnedWidth(runs([(1003'u32, 8000'u32), (998'u32, 8000'u32),
-      (1001'u32, 8000'u32)], uncontended = false), 1'i64)
+      (1001'u32, 8000'u32)], free = false), 1'i64)
     check unjudged.known
     check unjudged.widthMilli == 1000'u32
     check not unjudged.roomShown
     check unjudged.preferredFor(1000'u32, 8000'u32) == 8000'u32
     var mixed = runs([(1003'u32, 8000'u32), (998'u32, 8000'u32)],
-      uncontended = false)
+      free = false)
     mixed.add(runs([(1001'u32, 8000'u32)]))
     check learnedWidth(mixed, 1'i64).roomShown
     check learnedWidth(mixed, 1'i64).preferredFor(1000'u32, 8000'u32) ==
       1000'u32
+
+  test "the CPU free to a run is judged against its grant, not the host":
+    # Each case: the busiest sample's host busy share, the samples, the
+    # run's own CPU time and duration (its mean CPU), the host's CPUs and
+    # the grant.
+    proc pct(busyMilli, hostCpus: int): float64 =
+      100.0 * float64(busyMilli) / float64(hostCpus * 1000)
+    # THE SMALL HOST. 4 CPUs, a grant of 4, the run keeping 2 busy on
+    # average and one foreign CPU busy: 3 free, not the 5 room needs. The
+    # whole-host rule calls it uncontended (the other load is 25% of the
+    # host), and would have narrowed the command.
+    check contention(pct(3000, 4), 4, 8_000_000'u64, 4_000'u64, 4,
+      25.0) == cvUncontended
+    check not hadFreeAboveGrant(pct(3000, 4), 4, 8_000_000'u64, 4_000'u64,
+      4, 4000'u32)
+    # Nor does an idle 4-CPU host show that a run granted 4 would not have
+    # used a fifth.
+    check not hadFreeAboveGrant(pct(2000, 4), 4, 8_000_000'u64, 4_000'u64,
+      4, 4000'u32)
+    # A grant of 2 there, with that foreign CPU: 3 free, room.
+    check hadFreeAboveGrant(pct(3000, 4), 4, 8_000_000'u64, 4_000'u64, 4,
+      2000'u32)
+    # THE MARGIN. 16 CPUs, a grant of 8, the run keeping 2 busy: 7 foreign
+    # leaves exactly 9 free (room); 7.5 leaves 8.5 (none). Mutation: no
+    # margin finds room with 8.5 free.
+    check hadFreeAboveGrant(pct(9000, 16), 4, 8_000_000'u64, 4_000'u64, 16,
+      8000'u32)
+    check not hadFreeAboveGrant(pct(9500, 16), 4, 8_000_000'u64, 4_000'u64,
+      16, 8000'u32)
+    # THE RUN'S OWN CPU is not load. 16 CPUs, a grant of 8, the run keeping
+    # 6 busy beside 2 foreign: 14 free. Mutation: counting the whole busy
+    # share as load leaves 8.
+    check hadFreeAboveGrant(pct(8000, 16), 4, 24_000_000'u64, 4_000'u64, 16,
+      8000'u32)
+    # A run of a big host's grant reads the same as a small host's: 32 CPUs,
+    # a grant of 28, 6 foreign (under a quarter of the host) leaves 26.
+    check not hadFreeAboveGrant(pct(8000, 32), 4, 8_000_000'u64, 4_000'u64,
+      32, 28000'u32)
+    # NOT JUDGED: no sample, no duration, no grant, no host.
+    check not hadFreeAboveGrant(0.0, 0, 8_000_000'u64, 4_000'u64, 16,
+      2000'u32)
+    check not hadFreeAboveGrant(0.0, 4, 8_000_000'u64, 0'u64, 16, 2000'u32)
+    check not hadFreeAboveGrant(0.0, 4, 8_000_000'u64, 4_000'u64, 16, 0'u32)
+    check not hadFreeAboveGrant(0.0, 4, 8_000_000'u64, 4_000'u64, 0,
+      2000'u32)
 
   test "one owner's runs never set another's width":
     let history = runs([(1000'u32, 8000'u32), (1000'u32, 8000'u32),
@@ -274,16 +328,15 @@ suite "the learned width in the daemon":
     failing.commandStatsId = "run/failing@p"
     for peak in [2040'u16, 1980, 2010]:
       daemon.updateEstimateFromFinish(host,
-        finishWith(profileOf([500'u16, peak])), cvUncontended)
+        finishWith(profileOf([500'u16, peak])), true)
       daemon.updateEstimateFromFinish(sub,
-        finishWith(profileOf([500'u16, peak])), cvUncontended)
+        finishWith(profileOf([500'u16, peak])), true)
       daemon.updateEstimateFromFinish(resizable,
-        finishWith(profileOf([500'u16, peak])), cvUncontended)
+        finishWith(profileOf([500'u16, peak])), true)
       daemon.updateEstimateFromFinish(failing,
-        finishWith(profileOf([500'u16, peak]), failed(1'u32)), cvUncontended)
+        finishWith(profileOf([500'u16, peak]), failed(1'u32)), true)
     # A finish with no profile teaches nothing about width.
-    daemon.updateEstimateFromFinish(host, finishWith(noCpuProfile()),
-      cvUncontended)
+    daemon.updateEstimateFromFinish(host, finishWith(noCpuProfile()), true)
     let scope = daemon.sessions[7'u64].sessionScope()
     let key = estimateTableKey(scope, "run/tool@p")
     check daemon.estimates[key].widthHistory == runs([(2040'u32, 8000'u32),
@@ -358,13 +411,13 @@ suite "the learned width in the daemon":
     stopEstimateStore(again.estimateStore)
 
   test "with capture off, a run is not judged and the default stands":
-    # The daemon judges contention from its ambient CPU samples, which it
-    # takes only while capture is on; this daemon's capture is off, as it
-    # is by default. Its runs are recorded and their width is known, but
-    # none shows room left unused, so a `preferred-default` request keeps
-    # the default and is not labelled learned. Mutations: judging an
-    # unsampled run uncontended, or recording a run as uncontended unless it
-    # was judged contended, narrows the request to 2 slots.
+    # The daemon judges the CPU free to a run from its ambient CPU samples,
+    # which it takes only while capture is on; this daemon's capture is
+    # off, as it is by default. Its runs are recorded and their width is
+    # known, but none shows room left unused, so a `preferred-default`
+    # request keeps the default and is not labelled learned. Mutation:
+    # judging an unsampled run to have free CPU narrows the request to 2
+    # slots.
     let root = getTempDir() /
       ("rq-learned-width-off-" & $getCurrentProcessId())
     removeDir(root)
@@ -382,9 +435,9 @@ suite "the learned width in the daemon":
       var finish = finishWith(profileOf([500'u16, peak, peak, peak]))
       finish.totals = FinishTotals(known: true,
         cpuUserMicros: 8_000_000'u64, durationMillis: 4_000'u64)
-      let verdict = daemon.finishVerdict(finish)
-      check verdict == cvUnknown
-      daemon.updateEstimateFromFinish(host, finish, verdict)
+      let free = finishFreeAboveGrant(finish, host.grantCpuMilli)
+      check not free
+      daemon.updateEstimateFromFinish(host, finish, free)
     let key = estimateTableKey(daemon.sessions[7'u64].sessionScope(),
       "run/off@p")
     check daemon.estimates[key].widthHistory.len == 3

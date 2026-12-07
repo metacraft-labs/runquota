@@ -17,12 +17,14 @@ type
     peakMilli*: uint32
     grantMilli*: uint32
     ownerId*: int64
-    uncontended*: bool
-      ## The daemon judged the run uncontended from the host's ambient CPU
-      ## samples over it. False when it was contended, and when it could not
-      ## be judged (capture off, so no samples): a run that shared a busy
-      ## host may have peaked below its grant for want of CPU, so only a
-      ## run judged uncontended shows that its command left room unused.
+    freeAboveGrant*: bool
+      ## The daemon judged from the host's ambient CPU samples over the run
+      ## that the CPU free to it (the host's CPUs minus the load that was
+      ## not its own) stayed at least its grant plus one slot. False when it
+      ## did not, and when it could not be judged (capture off, so no
+      ## samples): a run that shared a busy host may have peaked below its
+      ## grant for want of CPU, so only a run that had CPU free above its
+      ## grant shows that its command left room unused.
 
   LearnedEstimateRow* = object
     scope*: string

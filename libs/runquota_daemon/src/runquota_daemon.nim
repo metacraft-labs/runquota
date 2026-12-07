@@ -3880,8 +3880,9 @@ proc learnedWidthJson(history: openArray[WidthObservation];
                       viewer: Viewer): string =
   ## A learned row's width (`learned_width`), per owner whose runs it holds:
   ## whether a width is known, the width and the quantile peak it was
-  ## rounded from, whether a run judged uncontended left room above it
-  ## unused, and the runs behind it, oldest first, each with its verdict.
+  ## rounded from, whether a run with CPU free above its grant left room
+  ## above it unused, and the runs behind it, oldest first, each with
+  ## whether it had that free CPU.
   ## Each owner's runs are their own: a caller sees its own, and an
   ## administrator every owner's.
   var owners: seq[int64]
@@ -3907,7 +3908,7 @@ proc learnedWidthJson(history: openArray[WidthObservation];
       first = false
       result.add("{\"peak_milli\":" & $entry.peakMilli &
         ",\"grant_milli\":" & $entry.grantMilli &
-        ",\"uncontended\":" & $entry.uncontended & "}")
+        ",\"free_above_grant\":" & $entry.freeAboveGrant & "}")
     result.add("]}")
   result.add("]}")
 
@@ -5396,12 +5397,12 @@ proc finishPeakMemoryBytes(finish: LeaseFinishedMessage): uint64 =
 
 proc updateEstimateFromFinish(daemon: var RunQuotaDaemon; lease: LeaseRow;
                               finish: LeaseFinishedMessage;
-                              verdict: ContentionVerdict) =
+                              freeAboveGrant: bool) =
   ## Fold a finish into its command's learned row (`memory_caps.learnFromFinish`
   ## holds the rules, including what a cap breach and an OOM kill teach).
-  ## `verdict` is whether the run was contended (`finishVerdict`): the
-  ## learned width takes a run as having left room unused only when it was
-  ## judged uncontended.
+  ## `freeAboveGrant` is whether the CPU free to the run stayed above its
+  ## grant (`finishFreeAboveGrant`): the learned width takes a run as having
+  ## left room unused only then.
   ##
   ## THE OBSERVED PEAK includes the tree peak of the finish's memory-cap
   ## block when it has one: that figure is the cap mechanism's own
@@ -5439,13 +5440,13 @@ proc updateEstimateFromFinish(daemon: var RunQuotaDaemon; lease: LeaseRow;
   # never replaced by a learned one; a resizable lease's width moves while
   # it runs, so its grant is not the room the run had; and a run that
   # failed, was interrupted or was killed peaked at whatever it reached
-  # before it ended. A contended or unjudged run is recorded, and shows no
-  # room left unused (`learned_width`).
+  # before it ended. A run without CPU free above its grant, or unjudged, is
+  # recorded, and shows no room left unused (`learned_width`).
   let widthOwner = ownerIdOf(lease.peer)
   let taughtWidth = lease.parentLeaseId == 0'u64 and not lease.resizable and
     finish.finish.kind == lfSucceeded and widthOwner.isSome and
     row.widthHistory.noteWidth(profilePeakMilli(finish.cpuProfile),
-      lease.grantCpuMilli, widthOwner.get, verdict == cvUncontended)
+      lease.grantCpuMilli, widthOwner.get, freeAboveGrant)
   if not (taughtMemory or taughtWidth):
     return
   row.taughtBy.addOwner(ownerIdOf(lease.peer))
@@ -5592,6 +5593,25 @@ proc finishVerdict(daemon: RunQuotaDaemon;
   contention(busyPct, samples, finish.totals.totalCpuMicros,
     finish.totals.durationMillis, countProcessors(),
     daemon.config.profileUncontendedPct)
+
+proc finishFreeAboveGrant(finish: LeaseFinishedMessage; grantMilli: uint32;
+                          finishedAt = unixMillisNow()): bool =
+  ## Whether the CPU free to a run that finished at `finishedAt` (Unix
+  ## milliseconds; now, for a finish being handled) stayed at least its
+  ## grant plus one slot (`learned_width.hadFreeAboveGrant`), judged against
+  ## the busiest of the ambient samples the sampler holds in memory for the
+  ## run's window, computed as `finishVerdict` computes it (each from its
+  ## own reading of the clock); the store is not read. False with no
+  ## totals, and with no sample in the window: capture off (the sampler runs
+  ## only with it), or a run shorter than one cadence.
+  if not finish.totals.known:
+    return false
+  var peakPct = 0.0
+  let samples = peakHostCpuBusyPct(
+    finishedAt - min(finishedAt, clientInt64(finish.totals.durationMillis)),
+    finishedAt, peakPct)
+  hadFreeAboveGrant(peakPct, samples, finish.totals.totalCpuMicros,
+    finish.totals.durationMillis, countProcessors(), grantMilli)
 
 proc foldCpuEstimateFromFinish(daemon: var RunQuotaDaemon; lease: LeaseRow;
                                finish: LeaseFinishedMessage;
@@ -9362,11 +9382,14 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     lease.processCount = msg.processCount
     lease.majorPageFaults = msg.majorPageFaults
     lease.pressureEvents = msg.pressureEvents
-    # JUDGED ONCE, for both learned figures: the CPU shape folds only an
-    # uncontended run, and the learned width takes only one as having left
-    # room unused.
+    # JUDGED TWICE, BY DIFFERENT RULES, over the same samples: the CPU
+    # shape folds only a run whose other load was a small share of the
+    # whole host, and the learned width takes a run as having left room
+    # unused only when the CPU free to it stayed above its grant
+    # (`learned_width`), which a small host's share rule does not show.
     let verdict = daemon.finishVerdict(msg)
-    daemon.updateEstimateFromFinish(lease, msg, verdict)
+    daemon.updateEstimateFromFinish(lease, msg,
+      finishFreeAboveGrant(msg, lease.grantCpuMilli))
     # THE EXPECTED DURATION IS READ BEFORE THIS FINISH IS FOLDED IN: a
     # client compares its run against what was expected of it, and a run
     # compared with an estimate that already contains it would be measured

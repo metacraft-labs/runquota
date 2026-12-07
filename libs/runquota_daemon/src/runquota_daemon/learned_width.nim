@@ -6,7 +6,7 @@
 ## a host lease that is not resizable, records one `WidthObservation` in the
 ## command's learned row: the profile's largest sample (milli-CPUs over one
 ## profile interval), the width the lease was granted, the owner whose run
-## it was, and whether the daemon judged the run uncontended. The row
+## it was, and whether the CPU free to the run stayed above its grant. The row
 ## keeps each owner's last `WidthHistory` runs, oldest first. Totals alone
 ## do not teach a width: the mean CPU of a run (its CPU time over its
 ## duration) reads a bursty command low, and a command whose width reaches
@@ -39,21 +39,43 @@
 ## got. The learned width replaces the default only when a recorded run had
 ## room above the learned width and LEFT IT UNUSED: it was granted more than
 ## the learned width, its peak, in slots rounded as the width is, was at
-## most the learned width, and the daemon judged it UNCONTENDED
+## most the learned width, and the CPU FREE TO IT stayed above its grant
 ## (`roomShown`). A run that was granted more and used it shows the
 ## opposite. Otherwise the preferred width is the larger of the default and
 ## the learned width. Once no recorded run shows unused room, the next
 ## request goes back to the default and the row is checked against a wider
 ## grant again.
 ##
-## ONLY AN UNCONTENDED RUN SHOWS ROOM. A run that shared a busy host may have
-## peaked below its grant because the CPU was not there, not because the
-## command could not use it. The daemon judges contention from its ambient
-## CPU samples over the run (`cpu_shape.contention`), and with capture off
-## it takes none: every run is then unjudged, none shows room, and the
-## preferred width is never narrower than the default. Contended and
-## unjudged runs still count toward the quantile, which can only widen the
-## request without shown room.
+## ONLY A RUN WITH CPU FREE ABOVE ITS GRANT SHOWS ROOM. A run that shared a
+## busy host may have peaked below its grant because the CPU was not there,
+## not because the command could not use it: that is starvation, not room,
+## whatever the host's size. So a run shows room only if, at every ambient
+## CPU sample taken during it, the CPU free to it -- the host's CPUs minus
+## the load that was not its own -- was at least its grant plus
+## `RoomMarginMilli` (`hadFreeAboveGrant`). The busiest sample decides; the
+## sampler keeps its last 4096 samples in memory (about an hour at its
+## default cadence), so a longer run is judged on its last hour only. A
+## 4-CPU host can therefore never show that a run granted 4 would not have
+## used a fifth.
+##
+## This is the learned width's own rule, relative to the grant. The
+## contention verdict that decides whether a run folds into its command's
+## CPU shape (`cpu_shape.contention`) is a share of the whole host, and on a
+## small host it calls a run uncontended while a whole CPU of its grant was
+## taken by others.
+##
+## The run's own CPU is its mean over the run (CPU time over duration), as
+## `cpu_shape.contention` attributes it, not its profile sample at the
+## busiest ambient sample: the launcher's profile and the daemon's samples
+## are taken by different processes at different cadences, and are not
+## aligned. A run that was idle at that sample has the other load read low
+## by the difference.
+##
+## With capture off the daemon takes no samples: every run is then
+## unjudged, none shows room, and the preferred width is never narrower
+## than the default. Runs without free CPU and unjudged runs still count
+## toward the quantile, which can only widen the request without shown
+## room.
 ##
 ## Pure: no clock, no I/O, no daemon state.
 
@@ -71,6 +93,9 @@ const
     ## next.
   LearnedWidthQuantile* = 0.9
   WidthNoiseMilli* = 100'u32
+  RoomMarginMilli* = 1000'u32
+    ## The CPU a run must have had free beyond its grant, at every sample,
+    ## to show that it would not have used more: one slot.
 
 type
   LearnedWidth* = object
@@ -80,8 +105,8 @@ type
     peakMilli*: uint32
       ## The quantile peak the width was rounded from.
     roomShown*: bool
-      ## A recorded run judged uncontended was granted more than
-      ## `widthMilli` and peaked at most at it.
+      ## A recorded run that had CPU free above its grant was granted more
+      ## than `widthMilli` and peaked at most at it.
     runs*: int
       ## The owner's recorded runs the width was learned from.
 
@@ -105,18 +130,38 @@ proc boundHistory*(history: var seq[WidthObservation]) =
   kept.reverse()
   history = kept
 
+proc hadFreeAboveGrant*(peakBusyPct: float64; samples: int;
+                        ownCpuMicros, durationMillis: uint64; hostCpus: int;
+                        grantMilli: uint32): bool =
+  ## Whether the CPU free to a run stayed at least its grant plus
+  ## `RoomMarginMilli` (see the module header). `peakBusyPct` is the
+  ## largest host CPU busy share (percent of the whole host) of the
+  ## `samples` ambient samples taken during the run; `ownCpuMicros` over
+  ## `durationMillis` is the run's own mean CPU. False when the run cannot
+  ## be judged: no sample, no duration, no host CPUs or no grant.
+  if samples <= 0 or durationMillis == 0'u64 or hostCpus <= 0 or
+      grantMilli == 0'u32:
+    return false
+  let hostMilli = float64(hostCpus) * 1000.0
+  # CPU microseconds per millisecond of the run are milli-CPUs.
+  let ownMilli = float64(ownCpuMicros) / float64(durationMillis)
+  let busyMilli = peakBusyPct * hostMilli / 100.0
+  let otherMilli = max(0.0, busyMilli - ownMilli)
+  hostMilli - otherMilli >= float64(grantMilli) + float64(RoomMarginMilli)
+
 proc noteWidth*(history: var seq[WidthObservation];
                 peakMilli, grantMilli: uint32; ownerId: int64;
-                uncontended: bool): bool =
+                freeAboveGrant: bool): bool =
   ## Records one run of `ownerId`, dropping that owner's oldest past
-  ## `WidthHistory`. `uncontended` is true only for a run the daemon judged
-  ## uncontended (not for a contended or an unjudged one). False, and
-  ## nothing recorded, for a run with no peak (no profile, or a profile of
-  ## an idle tree) or no grant.
+  ## `WidthHistory`. `freeAboveGrant` is true only for a run the daemon
+  ## judged to have had CPU free above its grant (`hadFreeAboveGrant`), not
+  ## for one without it or an unjudged one. False, and nothing recorded,
+  ## for a run with no peak (no profile, or a profile of an idle tree) or
+  ## no grant.
   if peakMilli == 0'u32 or grantMilli == 0'u32:
     return false
   history.add(WidthObservation(peakMilli: peakMilli, grantMilli: grantMilli,
-    ownerId: ownerId, uncontended: uncontended))
+    ownerId: ownerId, freeAboveGrant: freeAboveGrant))
   history.boundHistory()
   true
 
@@ -144,8 +189,9 @@ proc learnedWidth*(history: openArray[WidthObservation];
   for entry in history:
     # The run's peak in slots, rounded as the width is: a peak of 2017
     # under a 4-slot grant used two slots and left two -- if the host had
-    # the CPU to give it, which only an uncontended run shows.
-    if entry.ownerId == ownerId and entry.uncontended and
+    # the CPU to give it, which only a run with CPU free above its grant
+    # shows.
+    if entry.ownerId == ownerId and entry.freeAboveGrant and
         entry.grantMilli > result.widthMilli and
         slotsOf(entry.peakMilli) * 1000'u32 <= result.widthMilli:
       result.roomShown = true
