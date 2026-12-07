@@ -14,7 +14,10 @@
 ##
 ## NO MOCKS. Every arm runs the real ``runquotad`` binary over a real
 ## Unix-domain socket, through the real RQSP client library, against the
-## real SQLite store the daemon wrote.
+## real SQLite store the daemon wrote. The one stand-in is the CPU pressure
+## input, pinned to a zero-pressure file through the daemon's supported
+## `--cpu-pressure-file` override so the result does not depend on the
+## shared host's load.
 ##
 ## MOST OF WHAT IS ASSERTED HERE IS A REFUSAL, deliberately. The write path
 ## is one-way: a refused row is never reported to its sender, so the only
@@ -36,6 +39,7 @@ import runquota_core
 import runquota_observation_store
 import runquota_protocol
 import daemon_binary
+import pinned_cpu_pressure
 import scratch_root
 import daemon_endpoint
 
@@ -80,7 +84,11 @@ proc startDaemon(socketPath, identityFile: string): DaemonHandle =
   let process = startProcess(daemonPath(),
     args = @["--socket", socketPath,
              "--host-identity-file", identityFile,
-             "--ambient-sample-interval-millis", "0"],
+             # Capture is off by default (it costs more than the
+             # measurement budget allows); this test reads what it records.
+             "--measurement", "capture=on",
+             "--ambient-sample-interval-millis", "0"] &
+      pinnedCpuPressureArgs(identityFile.parentDir),
     options = {poStdErrToStdOut})
   for _ in 0 ..< 400:
     if endpointIsBound(socketPath): break
@@ -231,6 +239,7 @@ suite "observation_extension_write_path":
       client.close()
     finally:
       daemon.stop()
+      closePooledConnections()
 
   test "a row naming another session's lease is refused":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
@@ -282,6 +291,7 @@ suite "observation_extension_write_path":
       client.close()
     finally:
       daemon.stop()
+      closePooledConnections()
 
   test "a row from a connection that never registered the session is refused":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
@@ -333,6 +343,7 @@ suite "observation_extension_write_path":
       owner.close()
     finally:
       daemon.stop()
+      closePooledConnections()
 
   test "a row for a lease with no recorded execution is refused, not fatal":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
@@ -392,6 +403,7 @@ suite "observation_extension_write_path":
       client.close()
     finally:
       daemon.stop()
+      closePooledConnections()
 
   test "a row for an extension nobody declared is refused":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
@@ -434,6 +446,7 @@ suite "observation_extension_write_path":
       client.close()
     finally:
       daemon.stop()
+      closePooledConnections()
 
   test "a declaration from a connection that never registered the session is refused":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
@@ -483,6 +496,7 @@ suite "observation_extension_write_path":
       owner.close()
     finally:
       daemon.stop()
+      closePooledConnections()
 
   test "a declaration naming a version its ladder cannot reach is refused":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
@@ -510,6 +524,7 @@ suite "observation_extension_write_path":
       client.close()
     finally:
       daemon.stop()
+      closePooledConnections()
 
 suite "observation_extension_write_path_codec":
 
@@ -590,21 +605,29 @@ suite "observation_extension_write_path_codec":
       maxProcesses: 1, majorPageFaults: 0, ioReadBytes: none(int64),
       ioWriteBytes: none(int64), captureCompleteness: ccComplete,
       droppedObservations: 0, ownerUid: none(int64))
-    let childInsert =
-      "insert into ext_m17_probe (host_id, execution_id, probe_label) " &
-      "values ('host-order-probe', 'exec-order-probe', 'ordered');"
-    let sql = batchStatement([], [execution], [childInsert])
-    let parentAt = sql.find("insert into executions")
-    let childAt = sql.find(childInsert)
+    let childInsert = extensionInsertStatement("ext_m17_probe", ExtensionRow(
+      hostId: "host-order-probe", executionId: "exec-order-probe",
+      columns: @["probe_label"], values: @[extText("ordered")]))
+    let batch = batchStatement([], [execution], [childInsert])
+    # The batch is the byte form of bound statements, which `runSqlite` runs
+    # as ONE `begin immediate` transaction, so "both in the same
+    # transaction" is a property of the form; what this asserts is the
+    # ORDER inside it.
+    check batch.isBound
+    var statements: seq[BoundStatement] = @[]
+    check decodeBound(batch, statements)
+    var parentAt = -1
+    var childAt = -1
+    for i, statement in statements:
+      if statement.sql.startsWith("insert into executions"):
+        parentAt = i
+      if statement.sql.startsWith("insert into ext_m17_probe"):
+        childAt = i
     # NON-VACUITY: both really are in this batch, so the comparison below
     # is an ordering statement and not a statement about one being absent.
     check parentAt >= 0
     check childAt >= 0
     check parentAt < childAt
-    # And both are inside the one transaction, so "the parent is there"
-    # cannot be satisfied by a batch that committed it separately.
-    check sql.find("begin immediate;") < parentAt
-    check childAt < sql.rfind("commit;")
 
   test "every storage class survives the round trip unchanged":
     let msg = ExtensionRowMessage(

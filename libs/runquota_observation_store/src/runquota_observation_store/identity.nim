@@ -1,9 +1,7 @@
 ## The machine's own ``host_id``: stable, opaque, and owned by the machine
 ## rather than by any one database.
 ##
-## Normative specification:
-## ``reprobuild-specs/RunQuota-Observation-Store.md`` §"`hosts` and
-## `host_profiles`" — "`host_id` MUST NOT be a hostname. Hostnames are
+## The rule: "`host_id` MUST NOT be a hostname. Hostnames are
 ## renamed and reused, which silently merges the histories of unrelated
 ## machines."
 ##
@@ -34,8 +32,7 @@
 ## EMPTY ``hostId`` with a report naming the path and the reason, and the
 ## daemon turns capture off rather than recording against a fiction.
 ##
-## Specified in ``reprobuild-specs/RunQuota-Observation-Store.md``
-## §"The Execution Spine": "**A `host_id` that cannot be persisted MUST be
+## The rule: "**A `host_id` that cannot be persisted MUST be
 ## a refusal, never an ephemeral one.**"
 
 import std/[os, strutils]

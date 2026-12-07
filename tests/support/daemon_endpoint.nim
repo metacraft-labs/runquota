@@ -37,13 +37,66 @@ when defined(windows):
       return true
     osLastError().int32 != ErrorFileNotFound
 else:
-  import std/posix
+  import std/[oserrors, posix]
 
   proc endpointIsBound*(socketPath: string): bool =
     ## True once a socket inode exists at ``socketPath``. ``lstat``, so a
     ## symlink planted there is not mistaken for the daemon's socket.
     var info: Stat
     lstat(socketPath.cstring, info) == 0 and S_ISSOCK(info.st_mode)
+
+  proc endpointAcceptsConnections*(socketPath: string): bool =
+    ## True once the socket at ``socketPath`` ACCEPTS A CONNECTION, which is
+    ## what a test that is about to connect needs -- and what
+    ## ``endpointIsBound`` does not say. ``runquota_ipc.bindEndpoint`` calls
+    ## ``bind(2)`` (the inode appears), then sets the socket's mode, then
+    ## ``listen(2)``: between the first and the last a ``connect`` is
+    ## refused with ``ECONNREFUSED``, and on a loaded host that window is
+    ## wide enough for a test to land in it. ``endpointIsBound`` stays as it
+    ## is for the checks that a socket inode exists or is GONE, where an
+    ## inode that no longer listens must still count.
+    ##
+    ## ASKED THE WAY ``runquota_ipc.probeUnixListener`` ASKS (private there,
+    ## so restated here): one NON-BLOCKING ``connect(2)``, closed at once.
+    ## Non-blocking because a blocking connect to a listener with a full
+    ## backlog waits on Linux; that full backlog (``EAGAIN``) is a listener,
+    ## so it counts as accepting. Refused or absent is "not yet". Anything
+    ## else (``EACCES``, a path too long for ``sun_path``) cannot change by
+    ## waiting, so it raises rather than letting a caller sit out its whole
+    ## budget and report a timeout.
+    ##
+    ## WHAT THE PROBE LEAVES IN THE DAEMON: one connection that ended before
+    ## ``Hello``. ``runquotad`` counts it in ``connections_failed`` and, the
+    ## first time, prints one "connection ended before Hello" line after its
+    ## listening line. A caller that asserts either must account for it.
+    var info: Stat
+    if lstat(socketPath.cstring, info) != 0 or not S_ISSOCK(info.st_mode):
+      return false
+    var address: Sockaddr_un
+    if socketPath.len >= sizeof(address.sun_path):
+      raise newException(OSError, "cannot probe " & socketPath &
+        ": the path does not fit in sun_path (" & $sizeof(address.sun_path) &
+        " bytes)")
+    address.sun_family = TSa_Family(AF_UNIX)
+    for i, ch in socketPath: address.sun_path[i] = ch
+    let fd = posix.socket(AF_UNIX, SOCK_STREAM, 0)
+    if fd == SocketHandle(-1):
+      raiseOSError(osLastError(), "socket(AF_UNIX) for probing " & socketPath)
+    defer: discard posix.close(fd)
+    # Close-on-exec, so a child the test forks meanwhile cannot inherit it.
+    discard fcntl(cint(fd), F_SETFD, FD_CLOEXEC)
+    let flags = fcntl(cint(fd), F_GETFL)
+    if flags < 0 or fcntl(cint(fd), F_SETFL, flags or O_NONBLOCK) < 0:
+      raiseOSError(osLastError(), "O_NONBLOCK for probing " & socketPath)
+    if connect(fd, cast[ptr SockAddr](addr address),
+        SockLen(sizeof(address))) == 0:
+      return true
+    let code = errno
+    if code == EAGAIN or code == EWOULDBLOCK or code == EINPROGRESS:
+      return true
+    if code == ECONNREFUSED or code == ENOENT:
+      return false
+    raiseOSError(OSErrorCode(code), "probing " & socketPath)
 
 proc readStartupLines[P](output: Stream; process: var P; count: Positive;
                          context: string): seq[string] =

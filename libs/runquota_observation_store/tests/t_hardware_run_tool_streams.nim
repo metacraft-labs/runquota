@@ -33,6 +33,7 @@
 ## spawns the real ``sqlite3`` alongside it. Only the *scheduling* of the calls
 ## is test-owned.
 
+import ../../../tests/support/reasoned_skip
 import std/[atomics, os, osproc, strutils, tempfiles, unittest]
 
 import runquota_observation_store/hardware
@@ -153,7 +154,7 @@ if paramCount() >= 3 and paramStr(1) == RaceFlag:
 suite "hardware runTool stream hygiene":
   test "a tool flooding stderr past the pipe buffer does not wedge detection":
     when defined(windows):
-      skip()
+      skipBecause("the case pins POSIX pipe behaviour of osproc spawns and is not ported to Windows")
     else:
       let work = createTempDir("runquota_run_tool_flood_", "")
       defer: removeDir(work)
@@ -197,7 +198,7 @@ suite "hardware runTool stream hygiene":
 
   test "runTool racing another RunQuota spawner does not steal its pipes":
     when defined(windows):
-      skip()
+      skipBecause("the case pins POSIX pipe behaviour of osproc spawns and is not ported to Windows")
     else:
       let work = createTempDir("runquota_run_tool_race_", "")
       defer: removeDir(work)

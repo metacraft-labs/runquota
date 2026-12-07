@@ -1,6 +1,11 @@
 ## No mocks: real child processes, a real daemon, and the actual benchmark
 ## build script. The benchmark gets its own source/output tree so it cannot
 ## replace applications being exercised by concurrent integration tests.
+## The daemon's CPU pressure input is pinned to a zero-pressure file through
+## its supported `--cpu-pressure-file` override (`pinned_cpu_pressure`; the
+## benchmark's own `startDaemon` pins its daemon the same way), so the result
+## does not depend on the shared host's load.
+import ../support/reasoned_skip
 import private_broker_owner
 import std/[json, os, osproc, sha1, strtabs, strutils, tempfiles, unittest]
 
@@ -15,6 +20,7 @@ import runquota_exec
 import runquota_process
 import daemon_binary
 import scratch_root
+import pinned_cpu_pressure
 
 const FixtureOutput = "--m5-fixture-output"
 const FixtureCwdEnv = "--m5-fixture-cwd-env"
@@ -261,7 +267,7 @@ suite "m5_process_exec_bench_contract":
         if dirExists(binDir):
           removeDir(binDir)
     else:
-      skip()
+      skipBecause("the case is written for POSIX exec's PATH search and is not ported to Windows")
 
   test "argv[0] reaches the child as the caller wrote it, not as it resolved":
     when defined(posix):
@@ -289,7 +295,7 @@ suite "m5_process_exec_bench_contract":
         if dirExists(binDir):
           removeDir(binDir)
     else:
-      skip()
+      skipBecause("an argv[0] apart from the program path is a POSIX exec property")
 
   test "a program the kernel cannot exec directly still runs through the shell":
     when defined(posix):
@@ -314,7 +320,7 @@ suite "m5_process_exec_bench_contract":
         if dirExists(scriptDir):
           removeDir(scriptDir)
     else:
-      skip()
+      skipBecause("a program the kernel cannot exec directly (ENOEXEC) is a POSIX exec case")
 
   test "process running predicate does not consume completion status":
     var child = launchProcess(commandSpec([getAppFilename(), FixtureExit7]))
@@ -346,7 +352,7 @@ suite "m5_process_exec_bench_contract":
       check completion.exited
       check completion.exitCode == 1
     else:
-      skip()
+      skipBecause("a child reaped behind the launcher's back is a POSIX waitpid case")
 
   test "lease-bound helper and CLI use real daemon protocol":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
@@ -366,7 +372,7 @@ suite "m5_process_exec_bench_contract":
 
     let daemon = startProcess(
       daemonPath(),
-      args = [
+      args = @[
         "--socket", socketPath,
         # The host state -- identity and observation store -- in the scratch
         # directory, never the machine's: without it this daemon read and wrote
@@ -374,7 +380,7 @@ suite "m5_process_exec_bench_contract":
         "--host-identity-file", socketPath.parentDir / "host-id",
         "--cpu-milli", "2000",
         "--memory-bytes", $((1024'u64 * 1024'u64 * 1024'u64))
-      ],
+      ] & pinnedCpuPressureArgs(socketDir),
       options = {poStdErrToStdOut}
     )
     try:

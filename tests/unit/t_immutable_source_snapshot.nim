@@ -1,3 +1,4 @@
+import ../support/reasoned_skip
 import std/[os, osproc, tempfiles, unittest]
 
 when defined(posix):
@@ -53,4 +54,4 @@ when defined(posix):
 else:
   suite "immutable source snapshot":
     test "source permission regression requires POSIX":
-      skip()
+      skipBecause("source permissions are POSIX modes")

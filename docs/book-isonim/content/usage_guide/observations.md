@@ -9,19 +9,29 @@ one row per executed process, plus the host-wide ambient load around it. It is
 what turns "how much memory will this need?" from a guess into a measurement,
 and it is what [`runquota stats`](/usage_guide/stats) reads.
 
-## Capture is on without any flag
+## Turning capture on
 
-The store is **enabled by default**. Nothing can retroactively enable capture
-for the week that would have answered "did this test ever pass on this host" —
-an opt-in store is empty exactly when it is first needed.
+Capture is **off by default**. It is the `capture` measurement (see
+[Measurement switches](#measurement-switches) below), and the overhead gate
+measured it above the measurement budget, so it stays off by default until a
+gate run passes with it on. Turn it on with `runquotad --measurement
+capture=on`. Nothing can retroactively capture the week that would have
+answered "did this test ever pass on this host", so turn it on on any host
+whose history you will want to ask about.
 
-Three ways to say where, in precedence order:
+With capture on, where the store lives, in precedence order:
 
 | Setting | Effect |
 |---|---|
-| `--no-write-stats` | Capture off. Nothing is opened, no store file and no host identity file is created, and admission carries on untouched. **Wins over `--observation-db`.** |
-| `--observation-db PATH` | Capture into `PATH`. |
+| `--no-write-stats` | Capture off; `--measurement capture=on` beside it is refused (exit 2) rather than settled by argument order. Nothing is opened, no store file and no host identity file is created, and admission carries on untouched. **Wins over `--observation-db`.** |
+| `--observation-db PATH` | Capture into `PATH`. Naming a file does not turn capture on by itself. |
 | neither | Capture into the host default. |
+
+With capture off the daemon opens no store, so `runquota stats` answers
+`capture-off`, the published table of per-command aggregates stays empty (a
+client's estimate read answers unknown, as on a fresh host), and no ambient
+samples are written either: the ambient sampler writes into the store and
+runs only while capture is on.
 
 The host default is `<host state directory>/observations.sqlite3` — beside the
 host identity file, in the directory the
@@ -34,6 +44,71 @@ On a host where the state directory was never provisioned, capture degrades to
 **off**, with a report naming the directory and the command that creates it.
 The daemon keeps admitting leases: an advisory subsystem may not take out a
 machine's build capacity.
+
+## Measurement switches
+
+Everything RunQuota records about a build costs the build something, and the
+total is budgeted: with every measurement on, a build may take at most 1% more
+wall time and 1% more CPU time than with every measurement off. To check that
+(`just bench-overhead-gate`, see the repository's `benchmarks/README.md`) each
+measurement has a name and a switch:
+
+| Name | Taken by | Status |
+|---|---|---|
+| `capture` | the daemon: execution rows, extension rows and self-reports into this store | off by default: it costs more than the measurement budget allows |
+| `ambient-sampling` | the daemon: the host-wide load sampler | on by default; it writes into this store, so it samples only while `capture` is on |
+| `tree-sampling` | the launching client: samples of the child tree's resident memory and process count while it waits, which become the finish's summed peak memory | off by default: it costs more than the measurement budget allows |
+| `profiles` | the launching client: a CPU profile of the child tree (Linux and macOS), see "CPU totals and profiles" below | off by default |
+| `metrics-export` | the daemon: the [capacity figures text file](/usage_guide/daemon#exporting-capacity-figures-for-prometheus) | off unless `runquotad --metrics-textfile PATH` names a file; `metrics-export=on` without one is refused |
+| `pressure-reports` | the launching client: [build-wait pressure](/usage_guide/daemon#build-wait-pressure) reports (Reprobuild, `runquota run`, `runquota jobserver`) | off by default |
+| `sizing-data` | the launching client: the tree's summed resident memory over time, the root's storage bytes at its exit, and (Reprobuild) each action's `after` list, see "Profiles and sizing" in the CLI guide (Linux and macOS) | off by default |
+
+A switch is `NAME=on|off`, comma-separated and applied left to right;
+`all=on|off` covers every name. The daemon takes it as `runquotad
+--measurement VALUE`; the launching client (`runquota acquire`, Reprobuild)
+takes it from `RUNQUOTA_MEASUREMENT`. Both accept every name, so one value can
+be given to both; a name taken by the other side is ignored. A measurement
+that misses the budget is off by default and is turned back on by default
+only when a gate run passes with it on; the switches are how you turn one on
+anyway. So `runquotad --measurement capture=on` together with
+`RUNQUOTA_MEASUREMENT=tree-sampling=on` in the launching client's environment
+records everything the store can hold. With `tree-sampling` off (the default)
+a finish carries no sampled peak; its peak memory is then the largest single
+process from the launcher's wait (`ru_maxrss`, converted to bytes on both Linux, where the kernel reports KiB,
+and macOS, where it reports bytes), which needs no sampling.
+
+## CPU totals and profiles
+
+Every finish from a launching client (`runquota acquire -- CMD`, Reprobuild)
+carries the tree's CPU time (user and system), its largest single resident
+set and its duration, read from the rusage of the launcher's `wait4` for the
+tree's root. They cover every process of the tree that was waited for. A
+process that leaves the tree before it is waited for, such as a daemonising
+grandchild or a background job its shell never waited for, is re-parented to
+init and reaped there, and its CPU is missing from the totals. A daemon older
+than protocol minor 4 is sent the finish without them, and the row's CPU
+columns stay NULL.
+
+With `RUNQUOTA_MEASUREMENT=profiles=on` the launcher also records when the
+CPU was used. It reads its own descendants once per interval (from `/proc` on
+Linux, through libproc on macOS) and sends CPU used per interval in milli-CPUs. The interval starts at one
+second. When a run outgrows 256 samples, adjacent pairs merge and the
+interval doubles, so a profile never holds more than 256 samples and the
+reads get rarer as the run lengthens. The profile is stored in
+`execution_cpu_profiles` (schema version 7), one row per execution, removed
+with it by retention. The daemon folds the profiles of uncontended runs, and
+the totals of every run, into the command's learned CPU estimate: a 20-point
+curve of CPUs against the fraction of the run elapsed, and an expected
+duration per granted width. These are reported under `cpu_estimates` in the
+`estimates` inspection subject. A run counts as uncontended when everything
+else on the host used at most `--profile-uncontended-pct` of its CPU over the
+run, judged from the ambient samples.
+
+
+`runquota observations --json` reports the switches in force under
+`measurements`: `on` or `off` for the daemon's own measurements, `client` for
+one the launching client takes, `not-implemented` for one that does not exist
+yet.
 
 ## Only the daemon reads it
 

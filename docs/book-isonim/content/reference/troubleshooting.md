@@ -49,7 +49,9 @@ conclude from a broken instrument that the system is fast.*
 
 ## The daemon starts but capture is off
 
-Its third startup line says why. The common one:
+Capture is off by default: start `runquotad` with `--measurement capture=on`
+to record. With that given, its startup lines say why capture is still off.
+The common reason:
 
 ```text
 runquota host identity /var/lib/runquota/host-id: cannot persist -- the
@@ -61,18 +63,24 @@ recording is off. [Provision the state directory](/getting_started/provisioning)
 and restart.
 
 Other reasons, all reported the same way and all leaving admission untouched:
-the `sqlite3` tool is not on `PATH`; the store's parent directory cannot be
+no SQLite library could be loaded (see `RUNQUOTA_SQLITE_LIBRARY`); the store's parent directory cannot be
 created; the database is corrupt (it is **left untouched**, not repaired); the
 schema version is unreadable; the schema is newer than this build understands
 (again, the file is not modified); a table is missing; or WAL cannot be
 enabled.
 
-And one that is not a problem at all:
+And two that are not a problem at all:
 
 ```text
+runquota observation store: capture off (the default; turn it on with
+--measurement capture=on); no observations are recorded and no store file is
+opened
 runquota observation store: capture disabled by --no-write-stats; no
 observations are recorded and no store file is opened
 ```
+
+Capture is off by default because it costs more than the measurement budget
+allows; see [the observation store](/usage_guide/observations#turning-capture-on).
 
 ## The socket is owner-only and colleagues cannot connect
 
@@ -94,11 +102,28 @@ There is no daemon, and RunQuota let the work through anyway. That is
 [standalone mode](/getting_started/concepts#standalone-mode) and it is
 deliberate. Set `RUNQUOTA_REPORT_STANDALONE=1` to be told each time it happens.
 
-## `runquota <something>` printed the usage text and exited 0
+## A launcher warns "cannot use the RunQuota daemon at ..."
 
-The CLI has no `--help`; usage is what you get for anything it does not
-recognise. The most common cause is a missing `--json` — `sessions`, `leases`,
-`topology` and `observations` all require it and have no text renderer.
+The endpoint exists, the launcher could not get a session from it, and the
+command ran without a lease. The line names the socket and the error:
+
+| Error | What it means |
+|---|---|
+| `EACCES (Permission denied)` / `EPERM` | This process does not carry the group that may connect to the socket. The usual cause is a process started before its user was added to the `runquota` group: group membership is fixed when a login session starts. Start a new login session (or `newgrp runquota`) and run it again. |
+| `ECONNREFUSED (Connection refused)` | A socket file is there and nothing listens on it: the daemon is stopped, or exited and left its socket behind. Start it (`runquota daemon start`, or the host service). |
+| `trust check (...)` | The socket or its directory failed the ownership, group or mode checks; the text says which ([above](#the-daemon-exits-immediately-with-status-3)). |
+| `Hello refused (...)` | A daemon answered and refused this client; the text is the daemon's. |
+
+Set `RUNQUOTA_STRICT=1` to make the launcher refuse instead (exit 1, the
+command is not started), for example in CI, where work outside the budget is
+worse than work that does not start.
+
+## `runquota <something>` printed the usage text and exited 2
+
+The CLI did not recognise the invocation, a
+[usage error](/usage_guide/cli#the-runquota-cli). The most common cause is a
+missing `--json` — `sessions`, `leases`, `topology` and `observations` all
+require it and have no text renderer.
 
 ## Lease counts look wrong after a client crashed
 
@@ -120,6 +145,15 @@ start stamp), so a recycled pid does not keep it alive.
 lost lease that stays while nothing is running under its `child_process_id`
 is a bug.
 
+A lease whose `foreign_pid_namespace` is `true` came from a client in another
+pid namespace, such as a build in a container reaching the host daemon
+through a forwarded socket. The child pid such a client reports is its own
+namespace's and means nothing on the host, so `child_process_id` is then the
+process at the daemon's end of the connection: the forwarder for a socket an
+Incus proxy device forwards (one process per device, living as long as the
+container), or the client itself for a socket mounted into the container. A
+lost lease of that kind is released when that process exits.
+
 ## The published stats table says entries are stale
 
 ```text
@@ -130,3 +164,24 @@ The daemon exited and deliberately left the file behind — a table whose
 publisher has gone is stale, not invalid. Start the daemon again. Nothing
 depends on the table being present: it is
 [a cache and never a second source of truth](/getting_started/concepts#published-aggregate-table).
+
+## The daemon says it is not publishing the stats table
+
+```text
+runquotad listening /tmp/rq/u/runquotad.sock; published stats table: not publishing (cannot allocate 69632 bytes for /tmp/rq/u/stats-table.tmp.4711.123456: No space left on device (errno 28); socket remains authoritative)
+```
+
+The table is a file beside the socket, and the daemon could not create it.
+The text in parentheses names the step, the file and the system's error. `No
+space left on device` and `Disk quota exceeded` mean the file system that
+holds the endpoint directory is full, or the daemon's user is over quota on
+it; a `/tmp` with per-user quotas is the usual place to meet the second.
+
+A daemon whose log file is on that same file system cannot write this line
+to it either, and the log is empty: run `df` and `quota` on the endpoint
+directory when a daemon is serving with an empty log.
+
+The daemon serves leases all the same, and clients ask over the socket for
+the estimates they would have read from the table. To get the table back,
+free room on that file system, or move the endpoint to one that has it, and
+start the daemon again.

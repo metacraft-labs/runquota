@@ -20,8 +20,7 @@ cannot distinguish slow startup, an exited child, or a blocked child.
 
 ## Expected and investigation
 
-[The release validation spec](../../metacraft-specs/infrastructure/gosti-io-mon-runquota-releases.md)
-requires both ordinary build/test paths and their original assertions. Preserve
+Release validation requires both ordinary build/test paths and their original assertions. Preserve
 the process-tree, CPU-time, memory and untouched-sentinel checks. Before changing
 a deadline, compare native and monitored real-child startup and retain child
 output, process identity/exit status and readiness evidence on failure. No

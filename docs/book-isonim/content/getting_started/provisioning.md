@@ -60,8 +60,17 @@ Missing rendezvous directory — the daemon prints this and exits 3:
 runquota endpoint directory /run/runquota: does not exist. It is created by
 the RunQuota install step, never by the daemon; provision it with: sudo mkdir
 -p /run/runquota && sudo chown <uid>:runquota /run/runquota && sudo chmod 0750
-/run/runquota
+/run/runquota -- but /run is emptied at every reboot, so that lasts until the
+next one. To have it at every boot, with the runquota user and group, enable
+the install step: on NixOS services.runquotad.enable = true; elsewhere a
+systemd-tmpfiles rule ("d /run/runquota 0750 <uid> runquota -" in
+/etc/tmpfiles.d/runquota.conf)
 ```
+
+On a host that has no `runquota` group, the endpoint is owner-only (directory
+`0700`), and the command names only the owner (`chown <uid>`): a group the host
+does not have would make `chown` fail. The message then ends by saying that the
+host has no such group, and that a host-wide endpoint needs it.
 
 Missing host state directory — the daemon keeps running and says this on its
 third startup line:
@@ -79,6 +88,15 @@ substituted**, so an operator who hits one does not have to come back here to
 work out what to type.
 
 ## Provisioning by hand
+
+**These last until the next reboot.** `/run` and `/var/run` are emptied at
+every boot, so the rendezvous directory made here is gone after one, and the
+daemon refuses again. On NixOS and nix-darwin, enable `services.runquotad`
+instead: the module creates the `runquota` user and group and recreates the
+directory at every boot. On another systemd host, make the directory a
+`systemd-tmpfiles` rule (`/etc/tmpfiles.d/runquota.conf`) rather than a
+`mkdir`. The `chown` below also names the `runquota` group, which has to exist
+first (`sudo groupadd --system runquota`).
 
 Run these as (or on behalf of) the account `runquotad` will run as:
 
@@ -177,8 +195,26 @@ services.runquotad.hostConfig = {
   memoryBytes = 103079215104;   # 96 GiB
   cpuMilli = 16000;
   pools = { compile = 8; };
+  admission = { maxWait = "90s"; oversubscription = "0.1"; };
+  reservations.ci = { cpuMilli = 8000; lend = false; };
 };
 ```
+
+Every table of the host file has options: `memoryBytes`, `cpuMilli`,
+`writeBytesPerSec` and `pools`; `admission` (`order`, `maxWait`,
+`shareBetweenUsers`, `predictive`, `horizon`, `pressureHigh`, `pressureLow`,
+`oversubscription`); `benchmark` (`allowedUsers`, `allowedGroups`,
+`maxQueueWait`, `maxHold`); `enforcement` (`cgroups`, `jobPriority`, `qos`,
+`memoryCap`, `memoryCapFactor`); `memory` (`floorBytes`, `warning`,
+`critical`); and `reservations.<class>` (`cpuMilli`, `memoryBytes`, `lend`). The names are
+the file's keys in camelCase, and the on/off keys are booleans. A value the
+daemon would refuse fails the evaluation. One case is left to the daemon:
+reservations that do not fit a budget the configuration does not declare: the
+built-in default, or a flag in `extraArgs` that pins it. `--cpu-milli` pins
+the CPU budget, `--memory-bytes` the memory budget, and `--machine local=...`
+both; each dimension a flag does not pin is still checked, and a `--machine`
+for any other machine pins neither. The daemon refuses that file when it
+reloads, and keeps the budget it had. A pool name holds only letters, digits, `_` and `-`.
 
 It is rendered to `/etc/runquota/runquotad.toml` as a link into the store, and
 a change is applied by **reloading** the daemon (`ExecReload` runs `runquota
@@ -187,12 +223,20 @@ config reload`), never by restarting it. Because the file is a store link,
 Left `null`, no file is written and `/etc/runquota` is still created (root,
 `0755`) for `runquota config set`.
 
-The nix-darwin module installs a `launchd` daemon labelled
-`org.metacraft-labs.runquotad` with `RunAtLoad` and `KeepAlive`, and an
-activation script that creates both directories and `/etc/runquota`, and asks
-a running daemon to reload when `hostConfig` is set. Note that it defaults to
-running as **`root`:`wheel`** rather than a dedicated account — nix-darwin has
-no system-user abstraction to hang one on.
+The nix-darwin module creates a hidden `runquota` user and a `runquota`
+group, as the NixOS module does, so clients accept the daemon with no
+environment set. nix-darwin needs explicit ids: `services.runquotad.uid`
+(default `390`) and `services.runquotad.gid` (default `502`); set them on a
+Mac where either is taken. List the accounts that may use RunQuota in
+`services.runquotad.members`; the rendezvous directory admits only that
+group.
+
+It installs a `launchd` daemon labelled `org.metacraft-labs.runquotad` with
+`RunAtLoad` and `KeepAlive`. The job runs as root: at every start it creates
+both directories for the `runquota` account (macOS empties `/var/run` at
+boot), then runs `runquotad` as that account through coreutils `chroot
+--userspec`. Activation creates `/etc/runquota` and asks a running daemon to
+reload when `hostConfig` is set.
 
 The machine-readable copy of every path, mode, user and group on this page is
 `nix/host-state.nix` in the RunQuota repository, and a test asserts that the

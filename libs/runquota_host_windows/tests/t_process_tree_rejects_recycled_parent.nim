@@ -54,3 +54,9 @@ when defined(windows):
       # Zero is what makes the guard fall back to the old behaviour instead
       # of rejecting a link it could not evaluate.
       check processCreationMicros(0'u64) == 0'u64
+
+when not defined(windows):
+  import ../../../tests/support/reasoned_skip
+  platformUnavailable(
+    "t_process_tree_rejects_recycled_parent", "Windows",
+    "it tests the Toolhelp32 process-tree walk, a Windows API")

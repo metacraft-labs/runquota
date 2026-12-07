@@ -30,6 +30,10 @@
 ## started without, in this file, against the real binary.
 ##
 ## No mocks: the real `runquotad`, real Unix sockets, real modes on disk.
+## The CPU pressure input is pinned to a zero-pressure file (kept outside the
+## rendezvous directory under test) through the daemon's supported
+## `--cpu-pressure-file` override, so the result does not depend on the
+## shared host's load.
 
 ## POSIX ONLY, BY DESIGN. Everything asserted here is a property of the
 ## rendezvous DIRECTORY -- its group, its mode, the socket's mode, and the
@@ -41,6 +45,7 @@
 ## `trustOk` for a named pipe because "there is no directory to own and no
 ## mode to widen". So on Windows every case is reported skipped.
 
+import ../support/reasoned_skip
 import private_broker_owner
 
 when not defined(posix):
@@ -52,12 +57,13 @@ when not defined(posix):
         "an UNRESOLVABLE group degrades to owner-only, and SAYS so",
         "the two daemons differ in every observable the ruling is about"]:
       test name:
-        skip()
+        skipBecause("the rendezvous directory, its group and its modes do not exist on Windows, where the endpoint is a named pipe")
 else:
   import std/[os, osproc, posix, streams, strutils, unittest]
 
   import runquota_ipc
   import daemon_binary
+  import pinned_cpu_pressure
   # The engine exports RUNQUOTA_ENDPOINT_SCOPE=private to every action it runs;
   # this file asserts host-scope policy, so it must not inherit that.
   useHostEndpointScope()
@@ -97,7 +103,8 @@ else:
     ## numeric gid resolves; a name no host has does not, and that is the
     ## whole experiment.
     putEnv("RUNQUOTA_ENDPOINT_GROUP", group)
-    let process = startProcess(daemonPath(), args = ["--socket", socketPath],
+    let process = startProcess(daemonPath(),
+      args = @["--socket", socketPath] & pinnedCpuPressureArgs(),
       options = {poStdErrToStdOut})
     for _ in 0 ..< 400:
       if socketExists(socketPath): break

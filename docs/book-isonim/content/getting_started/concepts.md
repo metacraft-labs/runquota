@@ -40,6 +40,33 @@ was already running is held as `supervisor_lost` until that child is gone
 orphaned child may still be using its reservation. Sessions are what make a
 crashed build tool a recoverable event rather than a permanently leaked budget.
 
+## Session group
+
+Every session belongs to a **session group**: everything started under one
+agent session, or one user's terminal. A launcher names the group by exporting
+`RUNQUOTA_SESSION` (an agent session's handle, `<host>:<window>`), and every
+RunQuota client below it sends that name when it registers its session. A
+client that names no group — including every client from before groups existed
+— joins its user's `interactive` group.
+
+A group carries two attributes that its launcher sets and may change while it
+runs:
+
+| Attribute | Values | Default |
+|---|---|---|
+| `priority` | `urgent`, `high`, `normal`, `low` | `normal`; the `interactive` group is `high` |
+| `cache_deadline` | a UTC time, or none | none |
+
+The cache deadline is when the session's provider prompt cache expires if it
+keeps waiting. The launcher passes the starting values as
+`RUNQUOTA_SESSION_PRIORITY` and `RUNQUOTA_SESSION_CACHE_TTL` (seconds); the
+first session of a group creates it with them, and later sessions join it
+without resetting what the launcher has changed since. `runquota session set`
+changes them. A group belongs to the user whose connection created it (the uid
+the kernel reports, never one a client declares): only that user can change
+its attributes, and two users who use the same name have two groups. A group
+is forgotten when its last session closes.
+
 ## Resource vector
 
 What a lease asks for:
@@ -81,6 +108,69 @@ host`), from a fixed file for reproducible tests (`deterministic-file`), or not
 at all (`unavailable`). Pressure is reported as *low*, *warning*, *critical* or
 *unavailable*. `--memory-pressure-required` makes an unavailable reading a
 refusal rather than something to shrug at.
+
+The budget counts leases only, so memory used outside them (services, editor
+and agent sessions, unleased compiles) is invisible to it. On Linux and macOS
+the host source therefore also checks a **memory-heavy** request (at least
+`--memory-pressure-heavy-bytes`, 512 MiB by default) against the memory the
+host actually has free: it is granted only when that is at least the request
+plus a floor (2 GiB by default), and less than 90% of memory is in use. See
+[Memory-heavy requests](/usage_guide/daemon#memory-heavy-requests).
+
+When several sessions want more than is free, the daemon tries the queued
+requests in this order:
+
+1. **Between users,** the user whose granted leases hold the smallest share of
+   the host (the larger of its CPU and memory share) goes first. A user can
+   borrow what nobody else wants; nothing granted is taken back. Between users
+   with equal shares, the one whose group became busy first goes first: a
+   user's group attributes rank only that user's own requests.
+2. **Within one user, the starvation bound.** A request that has waited longer
+   than the bound (`admission.max-wait` in the host file, or
+   `--admission-max-wait-millis`; default two minutes, below the shortest
+   prompt-cache lifetime) goes before that user's other requests, oldest
+   first, and the capacity that frees up is held for it rather than handed to
+   a request behind it.
+3. **Then** the group with the higher priority goes first, then the one whose
+   cache deadline is earliest (a group with none goes after every group with
+   one), then the group that became busy first. Inside one group, a request's
+   own priority class and then its arrival decide.
+
+This is first come first served, not an equal split: a build that arrived
+first may take the whole machine, and the next one waits for the slots it
+frees. A request that does not fit is passed over for one behind it that does
+(backfill), unless it is held under the starvation bound. No lease is ever
+revoked.
+
+Steps 2 and 3 are the default **order**, `[starvation, priority,
+cache-deadline, arrival]`, and the host file can change it
+(`admission.order`, see [the host file](/usage_guide/daemon#the-host-file)).
+The keys are applied in turn, each only where the ones before it tie:
+
+| Key | Goes first |
+|---|---|
+| `starvation` | a request that has waited past the bound; freed capacity is held for it |
+| `priority` | the group with the higher priority |
+| `cache-deadline` | the group with the earliest cache deadline; none goes last |
+| `fair-share` | the group that has used the least CPU recently |
+| `arrival` | the group that became busy first |
+
+Every order ends with `arrival`, listed or not. Leaving `starvation` out
+removes the bound. `fair-share` divides the host equally between busy groups:
+a group's recent CPU is what its granted leases held, with each moment
+counting half as much a minute later, plus what the leases it holds now will
+add if they keep running, so the slots one release frees are spread between
+groups rather than handed to one. `order = ["starvation", "fair-share",
+"arrival"]` asks for equal shares between sessions.
+
+`admission.share-between-users = "none"` drops the division by usage in
+step 1. Group priorities and cache deadlines still rank only their own
+user's requests: each user's requests are ordered by the whole list, and the
+next user served is the one whose next request goes first by `starvation`,
+`fair-share` and `arrival` alone. With `fair-share` listed, busy groups then
+converge on equal shares across users, so a user with more busy groups takes
+more of the host. Use it only where users trust each other's load, such as a
+CI host.
 
 ## Estimate
 
@@ -129,6 +219,14 @@ client exits. RunQuota reports this only if you ask
 (`RUNQUOTA_REPORT_STANDALONE`), because a tool that wrapped every command in
 RunQuota and failed loudly on a host without a daemon would be a tool nobody
 could adopt incrementally.
+
+A daemon that is *there but cannot be used* is a different case and is always
+reported. When the endpoint exists and refuses the client (no permission on
+the socket, nothing listening on it, a failed ownership or mode check, or a
+daemon that refuses the client's handshake) the launcher prints one warning
+line naming the endpoint, the error and the usual remedy, then runs the
+command unleased. Set `RUNQUOTA_STRICT=1` to have every launcher refuse
+instead, in both cases: no lease, no run, exit 1.
 
 `runquota stats` is the exception: it distinguishes "the question has no
 answer" (exit 3) from "the instrument is not working" (exit 4) precisely so a

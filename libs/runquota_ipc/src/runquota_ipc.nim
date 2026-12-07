@@ -43,6 +43,24 @@ when defined(windows):
     ERROR_PIPE_CONNECTED = 535'i32
     ERROR_NO_DATA = 232'i32
     ERROR_BROKEN_PIPE = 109'i32
+    ERROR_FILE_NOT_FOUND_W = 2'i32
+    ERROR_PATH_NOT_FOUND_W = 3'i32
+    # Windows: the Security Quality of Service bits `CreateFile`'s
+    # `dwFlagsAndAttributes` accepts (winbase.h; Microsoft Learn,
+    # "CreateFileW function", the dwFlagsAndAttributes parameter's SQOS
+    # table names these flags but its current rendering drops their
+    # hex column -- these are the standard, unchanged-since-NT values).
+    # `SECURITY_IMPERSONATION` (0x00020000) is what a client gets WITHOUT
+    # this flag: the server can fully impersonate it. With
+    # `SECURITY_IDENTIFICATION`, a server can only learn who the client
+    # is, never act as it -- so a server this client goes on to refuse
+    # (the owner check below) can impersonate nothing.
+    SECURITY_SQOS_PRESENT_W = 0x00100000'i32
+    SECURITY_IDENTIFICATION_W = 0x00010000'i32
+    LocalSystemSid = "S-1-5-18"
+      ## The well-known SID of the `LocalSystem` account: what the shipped
+      ## MSI service's pipe is owned by when it sets an explicit owner: a
+      ## client authenticates the daemon as that service account.
 
   type
     WinHandle = winlean.Handle
@@ -201,10 +219,6 @@ proc endpointForPath*(path: string): Endpoint =
 # ---------------------------------------------------------------------------
 # The rendezvous path, and the trust that has to be verified rather than
 # assumed.
-#
-# Normative specification:
-# ``reprobuild-specs/RunQuota-Shared-Memory-Transport.md`` §"Trust and the
-# privilege boundary", §"Mechanism".
 #
 # ``runquotad`` is ONE DAEMON PER HOST, not one per user: bounding load on a
 # machine requires a single authority over that machine's resources, and
@@ -460,6 +474,126 @@ const statsTableSegmentName* = "stats-table"
   ## the state directory: that holds durable identity, and this is a
   ## working set that may be dropped, resized or zeroed at any moment.
 
+# ---------------------------------------------------------------------------
+# One socket per reservation class.
+#
+# Each `[reservation.<class>]` table of the host file gets its own daemon
+# socket, and the socket's permissions (owner, group and mode on POSIX, the
+# pipe's DACL on Windows) decide who may claim the class: the kernel's access
+# check at `connect(2)` / `CreateFile` is the authorisation, not anything the
+# client says. The socket is found by one rule, on every platform and for
+# every endpoint the daemon can serve: REPLACE THE ENDPOINT'S LAST COMPONENT
+# with `class-<class>.sock` (on Windows, with `class-<class>` beside the
+# daemon's pipe). The daemon binds there and the client connects there, so
+# both call `classEndpoint` and cannot disagree.
+# ---------------------------------------------------------------------------
+
+const
+  classSocketPrefix* = "class-"
+  classSocketSuffix* = ".sock"
+  unixSocketPathLimit* =
+    when defined(macosx) or defined(freebsd) or defined(openbsd) or
+        defined(netbsd): 104
+    else: 108
+    ## `sizeof(sockaddr_un.sun_path)`: 104 bytes on the BSD family (macOS),
+    ## 108 on Linux. A path must be shorter than this by its NUL.
+  windowsPipeNameLimit* = 256
+    ## The longest pipe name `CreateNamedPipeW` accepts, `\\.\pipe\`
+    ## included.
+
+type
+  ClassEndpointError* = object of EndpointTrustError
+    ## A class's socket path cannot be used: it does not fit the platform's
+    ## limit. Raised by `classEndpoint` for the daemon at bind and for the
+    ## client at connect, naming the path and its length.
+
+proc classSocketName*(className: string): string =
+  ## `class-<class>.sock`, the file name of a class's socket.
+  classSocketPrefix & className & classSocketSuffix
+
+proc replaceLastComponent(path: string; separators: set[char];
+                          name: string): string =
+  ## `path` with everything after its last separator replaced by `name`.
+  ## Only the final component goes: the spelling of the directory is kept
+  ## exactly (an ancestor symbolic link followed by `..` still names the
+  ## directory the kernel bound the endpoint in), as for the stats table.
+  var cut = -1
+  for i in countdown(path.high, 0):
+    if path[i] in separators:
+      cut = i
+      break
+  if cut < 0: name
+  else: path[0 .. cut] & name
+
+proc classSocketPathFor*(endpointPath: string; className: string;
+                         kind: EndpointKind;
+                         rendezvousPath = ""): string =
+  ## The path (Unix socket) or pipe name (Windows) of `className`'s socket
+  ## beside the endpoint `endpointPath`. Pure, and the same on every host,
+  ## so a test on one platform can check the derivation for another:
+  ##
+  ## * a Unix socket: `class-<class>.sock` in the endpoint's directory;
+  ## * a pipe named outright (`\\.\pipe\runquota\runquotad`): the pipe
+  ##   `class-<class>` beside it;
+  ## * a pipe mapped from a filesystem path (`rendezvousPath`, a `--socket`
+  ##   given as a `.sock` path on Windows): the pipe `endpointForPath` maps
+  ##   `class-<class>.sock` in that path's directory onto, so two daemons
+  ##   with different `--socket` directories never share a class pipe.
+  ##
+  ## The class name is not checked here (`classNameProblem` is); the length
+  ## is (`classEndpointProblem`).
+  case kind
+  of endpointNamedPipe:
+    if rendezvousPath.len > 0:
+      replaceLastComponent(rendezvousPath, {'/', '\\'},
+        classSocketName(className))
+    else:
+      replaceLastComponent(endpointPath, {'\\'}, classSocketPrefix & className)
+  of endpointUnixSocket, endpointUnsupported:
+    replaceLastComponent(endpointPath, {'/'}, classSocketName(className))
+
+proc classEndpointProblem*(path: string; kind: EndpointKind;
+                           limit = -1): string =
+  ## Why `path` cannot be a class socket on this platform (it does not fit),
+  ## or "". `limit` overrides the platform's bound, for tests of another
+  ## platform's rule.
+  case kind
+  of endpointNamedPipe:
+    let bound = if limit > 0: limit else: windowsPipeNameLimit
+    if path.len > bound:
+      return "the class pipe name " & path & " is " & $path.len &
+        " characters long, longer than the " & $bound & " a pipe name may be"
+  of endpointUnixSocket, endpointUnsupported:
+    let bound = if limit > 0: limit else: unixSocketPathLimit
+    if path.len >= bound:
+      return "the class socket path " & path & " is " & $path.len &
+        " bytes long; a Unix socket path must be shorter than " & $bound &
+        " bytes on this platform (shorten the endpoint's directory, for " &
+        "example RUNQUOTA_USER_ENDPOINT_DIR or --socket)"
+  ""
+
+proc classEndpoint*(endpoint: Endpoint; className: string): Endpoint =
+  ## The endpoint of `className`'s socket beside `endpoint`. Raises
+  ## `ClassEndpointError` when the derived path does not fit the platform.
+  case endpoint.kind
+  of endpointNamedPipe:
+    let derived = classSocketPathFor(endpoint.path, className,
+      endpointNamedPipe, endpoint.rendezvousPath)
+    result =
+      if endpoint.rendezvousPath.len > 0: endpointForPath(derived)
+      else: Endpoint(kind: endpointNamedPipe, path: derived)
+  of endpointUnixSocket:
+    let derived = classSocketPathFor(endpoint.path, className,
+      endpointUnixSocket)
+    result = Endpoint(kind: endpointUnixSocket, path: derived,
+      rendezvousPath: derived)
+  of endpointUnsupported:
+    raise newException(ClassEndpointError,
+      "an unsupported endpoint has no class sockets")
+  let problem = classEndpointProblem(result.path, result.kind)
+  if problem.len > 0:
+    raise newException(ClassEndpointError, problem)
+
 when defined(posix):
   proc socketDirectorySpelling(path: string): string =
     # `parentDir` and `/` normalize `..` before looking at symlinks, so
@@ -498,8 +632,6 @@ proc defaultStatsTablePath*(endpoint: Endpoint): string =
   ## everything the table can. Inventing a directory for it would put a
   ## daemon-owned segment on a path nobody provisioned and nobody verifies,
   ## which is the squatting hazard the rendezvous rules exist to exclude.
-  ## `RunQuota-Shared-Memory-Structures.md` §"Where the table lives on
-  ## Windows" records the decision and what would change it.
   case endpoint.kind
   of endpointUnixSocket:
     when defined(posix): besideSocket(endpoint.path, statsTableSegmentName)
@@ -962,6 +1094,13 @@ when defined(windows):
       return
 
 when defined(posix):
+  type DirectoryUnreadableError* = object of OSError
+    ## A component could not be inspected because the caller may not search
+    ## the directory above it (EACCES). ``resolvedParent`` is the fully
+    ## resolved directory that was readable up to that point; everything
+    ## the path names lies below it, whatever the unreadable part holds.
+    resolvedParent*: string
+
   proc resolveDirectoryPath*(path: string): string =
     ## Resolve existing symlinks in filesystem order, retaining an absent
     ## suffix. Unlike lexical normalization followed by realpath, this keeps
@@ -998,6 +1137,12 @@ when defined(posix):
           continue
         if not S_ISDIR(info.st_mode):
           raiseOSError(OSErrorCode(ENOTDIR), "resolving directory " & candidate)
+      elif errno == EACCES:
+        var denied = newException(DirectoryUnreadableError,
+          "resolving directory " & candidate & ": " &
+          osErrorMsg(OSErrorCode(EACCES)))
+        denied.resolvedParent = result
+        raise denied
       elif errno != ENOENT:
         raiseOSError(osLastError(), "resolving directory " & candidate)
       result = candidate
@@ -1005,10 +1150,22 @@ when defined(posix):
   proc directoryResolvesWithin*(path, directory: string): bool =
     ## Compare directory identities including absent suffixes; separators
     ## distinguish a descendant from an unrelated name sharing its prefix.
-    let candidate = resolveDirectoryPath(path)
     let boundary = resolveDirectoryPath(directory)
-    boundary == "/" or candidate == boundary or
-      candidate.startsWith(boundary & "/")
+    proc within(candidate: string): bool =
+      boundary == "/" or candidate == boundary or
+        candidate.startsWith(boundary & "/")
+    try:
+      within(resolveDirectoryPath(path))
+    except DirectoryUnreadableError as denied:
+      # The answer must not depend on the host's permissions: a boundary
+      # provisioned 0750 for a group the caller is not in is still the
+      # boundary. Resolution reached `resolvedParent` through readable
+      # directories only, so when that is inside the boundary the whole
+      # path is, however the unreadable remainder (symlinks, `..`) goes;
+      # nothing below it is inspected. Outside the boundary, an unreadable
+      # ancestor leaves the question open, so the error propagates.
+      if within(denied.resolvedParent): true
+      else: raise
 
 proc endpointDirectoryTrust*(endpoint: Endpoint;
                              policy = rendezvousPolicy()): PathTrust =
@@ -1201,10 +1358,6 @@ proc defaultEndpoint*(): Endpoint =
 # ---------------------------------------------------------------------------
 # The per-user endpoint, and the two lock files beside it.
 #
-# Normative specification: reprobuild-pm
-# ``spec/RunQuota-Host-Configuration.md`` §"The shared per-user daemon
-# (POSIX)".
-#
 # WHY A PER-USER ENDPOINT EXISTS AT ALL, given everything the section above
 # says against one. The section above is about the HOST endpoint, and it still
 # holds: a provisioned host has one daemon, at a fixed path, for everybody.
@@ -1318,8 +1471,10 @@ when defined(posix):
 
   proc startLockPath*(socketPath: string): string =
     ## ``<socket>.start``: held by a launcher while it adopts or starts, so
-    ## that concurrent invocations never start two daemons. The daemon never
-    ## takes it.
+    ## that concurrent invocations never start two daemons. A private-scope
+    ## daemon never takes it (its launcher holds it while starting it); a
+    ## host-scope daemon holds it only for the duration of its bind
+    ## (``bindEndpoint``).
     socketPath & startLockSuffix
 
   proc userEndpointDirRefusal(directory, problem: string): string =
@@ -1513,12 +1668,56 @@ proc provisionEndpointDirCommand*(directory: string;
   ## host-state refusal names its own: an operator left to guess creates
   ## the directory as whoever is logged in, which is the failure the rule
   ## exists to prevent.
+  ##
+  ## THE GROUP IS NAMED ONLY WHEN THE HOST HAS IT. A host without the
+  ## rendezvous group is in the owner-only single-user scope, where the
+  ## group is not checked at all (`RendezvousScope`), and it is exactly the
+  ## host that gets this message: naming the missing group there made the
+  ## operator's `chown` fail with "invalid group", so the directory was never
+  ## made.
   when defined(posix):
-    "sudo mkdir -p " & directory & " && sudo chown " & $policy.ownerUid &
-      ":" & policy.groupName & " " & directory & " && sudo chmod " &
-      modeText(policy.directoryMode) & " " & directory
+    let owner =
+      if policy.scope == rendezvousShared and policy.groupName.len > 0:
+        $policy.ownerUid & ":" & policy.groupName
+      else:
+        $policy.ownerUid
+    "sudo mkdir -p " & directory & " && sudo chown " & owner & " " &
+      directory & " && sudo chmod " & modeText(policy.directoryMode) & " " &
+      directory
   else:
     "mkdir " & directory
+
+proc missingEndpointDirRefusal*(directory: string;
+                                policy = rendezvousPolicy()): string =
+  ## The refusal for a fixed host-wide endpoint directory that does not exist.
+  ##
+  ## IT NAMES THE PROVISIONING THAT LASTS, beside the one-off commands. The
+  ## directory lives on a tmpfs (`/run`, `/var/run`) that every boot empties,
+  ## so a directory made by hand from this message is gone after the next
+  ## reboot and the daemon refuses again; the install step recreates it at
+  ## every boot, with the account and the group it needs.
+  result = "runquota endpoint directory " & directory &
+    ": does not exist. It is created by the RunQuota install " &
+    "step, never by the daemon; provision it with: " &
+    provisionEndpointDirCommand(directory, policy)
+  when defined(linux):
+    result.add " -- but " & parentDir(directory) & " is emptied at every " &
+      "reboot, so that lasts until the next one. To have it at every boot, " &
+      "with the runquota user and group, enable the install step: on NixOS " &
+      "services.runquotad.enable = true; elsewhere a systemd-tmpfiles rule " &
+      "(\"d " & directory & " " & modeText(policy.directoryMode) & " " &
+      $policy.ownerUid &
+      (if policy.scope == rendezvousShared: " " & policy.groupName else: "") &
+      " -\" in /etc/tmpfiles.d/runquota.conf)"
+  elif defined(macosx):
+    result.add " -- but " & parentDir(directory) & " is emptied at every " &
+      "reboot, so that lasts until the next one. To have it at every boot, " &
+      "with the runquota user and group, enable the install step: on " &
+      "nix-darwin services.runquotad.enable = true"
+  if policy.scope == rendezvousSingleUser:
+    result.add ". This host has no group \"" & policy.groupName &
+      "\", so the endpoint is owner-only; a host-wide one needs that group, " &
+      "which the install step creates"
 
 when defined(posix):
   proc createRendezvousDirTree(path: string; policy: RendezvousPolicy) =
@@ -1593,10 +1792,7 @@ proc ensureEndpointDir*(endpoint: Endpoint; policy = rendezvousPolicy()) =
         if policy.scope != rendezvousPrivate and
             directory == hostWideEndpointDir and not dirExists(directory):
           raise newException(EndpointTrustError,
-            "runquota endpoint directory " & directory &
-              ": does not exist. It is created by the RunQuota install " &
-              "step, never by the daemon; provision it with: " &
-              provisionEndpointDirCommand(directory, policy))
+            missingEndpointDirRefusal(directory, policy))
         let creationDirectory =
           if policy.scope == rendezvousPrivate:
             resolveDirectoryPath(socketDirectorySpelling(endpoint.path))
@@ -1611,7 +1807,50 @@ proc ensureEndpointDir*(endpoint: Endpoint; policy = rendezvousPolicy()) =
 
 when defined(windows):
   proc raiseLastWinError(prefix: string) =
-    raise newException(OSError, prefix & ": Windows error " & $osLastError().int32)
+    ## `newException(OSError, ...)` with the message built by hand used to
+    ## leave `OSError.errorCode` at its default (0): every caller through
+    ## this proc then raised an `OSError` that LOOKED like it carried
+    ## `GetLastError()`'s code in its text ("Windows error 2") but did not
+    ## carry it in the field anything downstream actually reads.
+    ## `runquota_client.tryConnectDefault`'s classifier
+    ## (`osErrorKind(error.errorCode)`) read 0, fell through to `cfkOther`
+    ## for every failure on this transport -- including a plain ENOENT-
+    ## shaped "no daemon here" (Windows error 2/3, which `osErrorKind`
+    ## already maps to `cfkAbsent`) -- so a build or test run with no
+    ## daemon printed a spurious "warning: cannot use the RunQuota
+    ## daemon..." on Windows where the POSIX transport (`raiseOSError`,
+    ## which does set the field) stays silent. `raiseOSError` builds the
+    ## same information (the system's own message for the code, the call
+    ## that failed as `additionalInfo`) and sets `errorCode` correctly.
+    raiseOSError(osLastError(), prefix)
+
+  var cachedPipeSecurity: PipeSecurity
+  var pipeSecurityBuilt = false
+
+  proc pipeSecurity(): ptr PipeSecurity =
+    ## Built ONCE per daemon process and reused for every instance this
+    ## accept loop creates -- group-SID lookup is a real syscall, and the
+    ## descriptor is immutable once built, so there is nothing instance-
+    ## specific to recompute. See `segment_mode.initPipeSecurity`'s doc
+    ## comment for what this descriptor expresses and why a pipe needs an
+    ## explicit owner that a plain mode-projecting `SegmentSecurity` does
+    ## not.
+    ##
+    ## OPERATOR DECISION, so that the host-wide pipe is both shared and
+    ## protected against squatting: "a runquota group, matching Linux and macOS... owner = the daemon
+    ## account (LocalSystem or the configured service account); DACL =
+    ## the daemon account and SYSTEM full control, the runquota group
+    ## read/write, nobody else; the same for class pipes." The group name
+    ## is `RUNQUOTA_ENDPOINT_GROUP` (default `runquota`), the SAME
+    ## variable `rendezvousPolicy`'s POSIX branch already reads, so the
+    ## two platforms agree on the one knob that names it.
+    if not pipeSecurityBuilt:
+      let ownerSid = processTokenUserSid()
+      let groupName = getEnv("RUNQUOTA_ENDPOINT_GROUP", defaultRendezvousGroup)
+      let groupSid = lookupLocalAccountSid(groupName)
+      initPipeSecurity(cachedPipeSecurity, ownerSid, groupSid)
+      pipeSecurityBuilt = true
+    addr cachedPipeSecurity
 
   proc createServerPipe(name: string; first: bool): WinHandle =
     # Windows: per CreateNamedPipeW, FILE_FLAG_FIRST_PIPE_INSTANCE (0x80000) is
@@ -1622,6 +1861,20 @@ when defined(windows):
       openMode = openMode or 0x00080000'i32  # FILE_FLAG_FIRST_PIPE_INSTANCE
     let mode = PIPE_TYPE_BYTE_W or PIPE_READMODE_BYTE_W or PIPE_WAIT_W or
       PIPE_REJECT_REMOTE_CLIENTS_W
+    let security = pipeSecurity()
+    # A SECURITY DESCRIPTOR BUILT HERE, NOT APPLIED AFTERWARDS: the same
+    # "created with its mode, not given it afterwards" rule
+    # `segment_mode`'s own header explains for files, and the only way to
+    # set an OWNER at all without hitting the `WRITE_OWNER`-access wall a
+    # post-creation `SetSecurityInfo` runs into (confirmed empirically
+    # while investigating this; see the issue's *Update 2026-11-30*).
+    # `security.ok` false (the group did not resolve and `buildAcl`-style
+    # construction failed for some other reason, or this process's own
+    # `TokenUser` could not be read) falls through to `nil`: the pipe
+    # still gets Windows's own default DACL rather than refusing to
+    # serve at all -- the same "host without the group degrades, it does
+    # not refuse" rule `rendezvousPolicy` already applies on POSIX.
+    let attrs = if security.ok: addr security.attributes else: nil
     result = createNamedPipeW(
       newWideCString(name),
       openMode,
@@ -1630,7 +1883,7 @@ when defined(windows):
       DefaultPipeBufferSize,
       DefaultPipeBufferSize,
       0'i32,
-      nil
+      attrs
     )
     if result == INVALID_HANDLE_VALUE:
       raiseLastWinError("CreateNamedPipeW failed for " & name)
@@ -1658,6 +1911,56 @@ when defined(windows):
     if err == ERROR_PIPE_CONNECTED or err == ERROR_NO_DATA:
       return true
     false
+
+when defined(windows):
+  const
+    TrustedDaemonSidEnvVar* = "RUNQUOTA_TRUSTED_DAEMON_SID"
+      ## Names an additional account (its string SID) a client accepts as
+      ## the pipe's owner, beside `LocalSystem` and this process's own
+      ## account -- for a service account other than `LocalSystem`. Unset:
+      ## only the two built-in anchors are accepted.
+
+  proc trustedDaemonOwnerSids(): seq[string] =
+    ## FIXED anchors, resolved from THIS process's own token and from
+    ## configuration -- never from anything read off any pipe at connect
+    ## time. A client that instead trusted whatever account the SHARED
+    ## endpoint happened to be owned by would let a squatter of THAT pipe
+    ## define what every class pipe trusts too, which is exactly the hole
+    ## this check exists to close (ct-review, condition 1).
+    result = @[LocalSystemSid]
+    let own = windowsSecurity.processUserSid()
+    if own.len > 0:
+      result.add(own)
+    let configured = getEnv(TrustedDaemonSidEnvVar).strip()
+    if configured.len > 0:
+      result.add(configured.toUpperAscii)
+
+  proc requireTrustedPipeOwner(handle: WinHandle; path: string) =
+    ## Refuses a pipe this process did not create, and whose owner is
+    ## none of `trustedDaemonOwnerSids()` -- read from the CONNECTED
+    ## HANDLE with `GetSecurityInfo`, never from
+    ## `GetNamedPipeServerProcessId` (a spoofable connection attribute,
+    ## `kernelObjectOwnerSid`'s own doc comment has the citation). Raises
+    ## `EndpointTrustError` (an `OSError` whose `errorCode` stays 0, so a
+    ## caller that maps `ERROR_FILE_NOT_FOUND`/`ERROR_PATH_NOT_FOUND` to a
+    ## "no daemon there" fallback -- `runquota_client.connectForClass`'s
+    ## class-pipe path -- never mistakes a mismatch for an absent pipe and
+    ## never falls back past it (ct-review, condition 2): an owner
+    ## mismatch is refused outright, the same as a host that denies the
+    ## class, not retried anywhere else and never run unleased.
+    let (ownerSid, errorCode) = windowsSecurity.kernelObjectOwnerSid(handle)
+    if errorCode != 0:
+      discard closeHandle(handle)
+      raise newException(EndpointTrustError,
+        "runquota pipe " & path & ": could not read its owner (Windows " &
+        "error " & $errorCode & "); a peer whose identity cannot be " &
+        "obtained is refused like a mismatched one")
+    if ownerSid.toUpperAscii notin trustedDaemonOwnerSids():
+      discard closeHandle(handle)
+      raise newException(EndpointTrustError,
+        "runquota pipe " & path & " is owned by " & ownerSid &
+        ", not by LocalSystem (" & LocalSystemSid & ") or this account's " &
+        "own SID; refusing it rather than trusting whoever created it")
 
 proc connectEndpoint*(endpoint: Endpoint;
                       policy: RendezvousPolicy): LocalConnection =
@@ -1701,6 +2004,12 @@ proc connectEndpoint*(endpoint: Endpoint;
       # was serving, and `runquota acquire` then ran its command standalone,
       # with no lease and no word said: reproduced on Windows CI, where the
       # killed-owner e2e saw the CLI's child running and no session.
+      #
+      # SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION: without it a named
+      # pipe server gets SECURITY_IMPERSONATION by default and can act as
+      # this client; with it, a server this client goes on to refuse (the
+      # owner check below) can only ever learn who connected, never
+      # impersonate it.
       let wide = newWideCString(endpoint.path)
       var handle: WinHandle = INVALID_HANDLE_VALUE
       let deadline = getMonoTime() +
@@ -1712,7 +2021,7 @@ proc connectEndpoint*(endpoint: Endpoint;
           0'i32,
           nil,
           OPEN_EXISTING_W,
-          0'i32,
+          SECURITY_SQOS_PRESENT_W or SECURITY_IDENTIFICATION_W,
           0
         )
         if handle != INVALID_HANDLE_VALUE:
@@ -1728,6 +2037,7 @@ proc connectEndpoint*(endpoint: Endpoint;
         # Returns as soon as an instance is free (or at once if the pipe
         # has gone, which the next CreateFileW then reports).
         discard waitNamedPipeW(wide, int32(min(remaining, 250'i64)))
+      requireTrustedPipeOwner(handle, endpoint.path)
       LocalConnection(kind: endpointNamedPipe, pipeHandle: int(handle), endpoint: endpoint)
     else:
       raise newException(OSError, "named-pipe endpoints are only supported on Windows")
@@ -1741,6 +2051,146 @@ proc connectEndpoint*(endpoint: Endpoint): LocalConnection =
 proc connectDefault*(): LocalConnection =
   connectEndpoint(defaultEndpoint())
 
+when defined(posix):
+  const
+    staleProbeAttempts =
+      when defined(linux): 1
+      else: 5
+      ## How many refused connects make a socket STALE. One on Linux, where
+      ## a non-blocking `connect(2)` to a live listener whose backlog is full
+      ## answers `EAGAIN`, so `ECONNREFUSED` means nobody is listening. More
+      ## elsewhere: on macOS a full backlog answers `ECONNREFUSED` too, so a
+      ## single refusal could be a busy live daemon. Repeated
+      ## refusals across `staleProbeIntervalMillis` narrow that to a daemon
+      ## whose backlog stayed full the whole time; they cannot close it.
+    staleProbeIntervalMillis = 100
+
+  proc fileKindText(mode: Mode): string =
+    if S_ISREG(mode): "a regular file"
+    elif S_ISLNK(mode): "a symbolic link"
+    elif S_ISDIR(mode): "a directory"
+    elif S_ISFIFO(mode): "a FIFO"
+    else: "a file of another type"
+
+  proc probeUnixListener(path: string): cint =
+    ## One NON-BLOCKING `connect(2)` to the socket at `path`; 0 when it was
+    ## accepted (or queued), the errno otherwise. Non-blocking because a
+    ## blocking connect to a live listener with a full backlog waits on
+    ## Linux, and a daemon start must not hang on another daemon's load.
+    ## The connection is closed at once, before any frame: the daemon that
+    ## owns it sees a client that left without a `Hello`.
+    var address: Sockaddr_un
+    if path.len >= sizeof(address.sun_path):
+      return ENAMETOOLONG
+    address.sun_family = TSa_Family(AF_UNIX)
+    for i, ch in path: address.sun_path[i] = ch
+    let fd = posix.socket(AF_UNIX, SOCK_STREAM, 0)
+    if fd == SocketHandle(-1):
+      return errno
+    defer: discard posix.close(fd)
+    setCloseOnExec(cint(fd))
+    let flags = fcntl(cint(fd), F_GETFL)
+    if flags < 0 or fcntl(cint(fd), F_SETFL, flags or O_NONBLOCK) < 0:
+      return errno
+    if connect(fd, cast[ptr SockAddr](addr address),
+        SockLen(sizeof(address))) == 0:
+      return 0
+    errno
+
+  proc clearStaleSharedEndpoint(path: string; declaredOwner = -1'i64) =
+    ## THE HOST (non-private) ENDPOINT IS CLEARED ONLY OF A STALE SOCKET.
+    ## A daemon killed with `SIGKILL` -- systemd does that to one that
+    ## overruns its stop timeout -- never unlinks its socket, and until this
+    ## existed every restart then died in `bind(2)` with `EADDRINUSE`: the
+    ## old code cleared the path with `fileExists`, which is false for a
+    ## socket, so the one leftover that really occurs was never removed.
+    ##
+    ## WHY A CONNECT AND NOT A LOCK. The private scope takes a lifetime lock
+    ## (`runquota_daemon.takeLifetimeLock`); the host endpoint deliberately
+    ## has none -- a service manager decides who serves it -- so the socket
+    ## itself is asked. Accepted: a daemon is serving, and this one is
+    ## REFUSED rather than allowed to unlink a live daemon's endpoint out
+    ## from under it. Refused: nobody listens, and the socket is debris.
+    ##
+    ## ANYTHING ELSE AT THE PATH IS REFUSED AND NEVER REMOVED -- a regular
+    ## file, a symbolic link, a directory, a socket another uid owns, or one
+    ## the probe could not reach for any other reason (its errno is named).
+    ## The same rule the per-user launcher follows for its stale socket when
+    ## it decides whether to adopt a daemon or start one: what the daemon did
+    ## not create is evidence, not debris.
+    ##
+    ## THE CALLER HOLDS THE START LOCK (`bindEndpoint`), and the probe is
+    ## only sound under it. A daemon that has bound but not yet listened
+    ## answers `ECONNREFUSED` exactly as a stale socket does; without the
+    ## lock a second daemon probing in that window would unlink the first
+    ## one's socket and bind its own, leaving the first listening on an
+    ## inode no client can reach. Under the lock every socket probed here
+    ## either belongs to a daemon that finished `listen` before releasing
+    ## it (accepted: refused as live) or to one that is gone (stale).
+    ##
+    ## Raises `EndpointTrustError` for every refusal, which `serve` turns
+    ## into `endpointRefusedExitCode` with the message on stdout.
+    var found: Stat
+    if lstat(path.cstring, found) != 0:
+      let code = errno
+      if code == ENOENT:
+        return
+      raise newException(EndpointTrustError, "RunQuota endpoint " & path &
+        " cannot be inspected (" & $strerror(code) & "); refusing to bind it")
+    if not S_ISSOCK(found.st_mode):
+      raise newException(EndpointTrustError, "RunQuota endpoint " & path &
+        " exists and is not a socket (it is " & fileKindText(found.st_mode) &
+        "); refusing to bind over it, and leaving it in place")
+    # `declaredOwner`: a CLASS socket the host file gives to another owner
+    # (`socket-owner`, which only a root daemon can apply) is this daemon's
+    # own leftover when it is owned by that uid, and is probed like one.
+    if found.st_uid != geteuid() and
+        (declaredOwner < 0 or int64(found.st_uid) != declaredOwner):
+      raise newException(EndpointTrustError, "RunQuota endpoint " & path &
+        " is a socket owned by uid " & $found.st_uid & ", not by this " &
+        "daemon's uid " & $geteuid() &
+        (if declaredOwner >= 0: " or the declared owner uid " &
+          $declaredOwner else: "") & "; refusing to remove it")
+    var attempt = 0
+    while true:
+      let code = probeUnixListener(path)
+      if code == ENOENT:
+        # Gone between the `lstat` and the probe: nothing left to clear.
+        return
+      if code == ECONNREFUSED:
+        inc attempt
+        if attempt >= staleProbeAttempts:
+          break
+        sleep(staleProbeIntervalMillis)
+        continue
+      if code == 0 or code == EAGAIN or code == EWOULDBLOCK or
+          code == EINPROGRESS:
+        raise newException(EndpointTrustError, "RunQuota endpoint " & path &
+          " is live: another runquotad is serving it (a connect to it was " &
+          "accepted); refusing to start a second daemon on it")
+      raise newException(EndpointTrustError, "RunQuota endpoint " & path &
+        " exists and could not be probed (" & $strerror(code) &
+        "); refusing to remove it")
+    # STALE. Unlinked only while the path still names the inode that was
+    # probed. Another DAEMON cannot have bound there meanwhile -- the
+    # caller holds the endpoint's start lock (`bindEndpoint`), and every
+    # host-scope bind takes it -- so this guards against anything else that
+    # writes the directory, such as an operator replacing the file by hand.
+    var again: Stat
+    if lstat(path.cstring, again) != 0:
+      if errno == ENOENT:
+        return
+      raise newException(EndpointTrustError, "RunQuota endpoint " & path &
+        " cannot be inspected (" & $strerror(errno) & "); refusing to bind it")
+    if again.st_dev != found.st_dev or again.st_ino != found.st_ino:
+      raise newException(EndpointTrustError, "RunQuota endpoint " & path &
+        " was replaced while its stale socket was being probed; refusing " &
+        "to remove the replacement")
+    if posix.unlink(path.cstring) != 0 and errno != ENOENT:
+      raise newException(EndpointTrustError, "RunQuota endpoint " & path &
+        " is a stale socket that could not be removed (" &
+        $strerror(errno) & ")")
+
 proc bindEndpoint*(endpoint: Endpoint;
                    policy: RendezvousPolicy): LocalListener =
   case endpoint.kind
@@ -1749,37 +2199,89 @@ proc bindEndpoint*(endpoint: Endpoint;
       raise newException(OSError, "Unix-socket endpoints are not supported on Windows")
     else:
       ensureEndpointDir(endpoint, policy)
+      # THE HOST ENDPOINT'S START LOCK (`<socket>.start`), held from the
+      # stale-socket probe until the listener is listening and its inode is
+      # recorded, and released on every path out, refusals included. It is
+      # what makes the probe sound: see `clearStaleSharedEndpoint`. Blocking,
+      # because the holder is another daemon that releases it within one
+      # bind. Never for the private scope: there the LAUNCHER holds this
+      # same lock while it starts the daemon, so a private daemon that took it would wait for its own
+      # launcher forever; its lifetime lock and its refusal of any existing
+      # endpoint already serialise it.
+      var startLock = cint(-1)
       when defined(posix):
-        if policy.scope == rendezvousPrivate:
-          var existing: Stat
-          if lstat(endpoint.path.cstring, existing) == 0:
-            raise newException(EndpointTrustError,
-              "private RunQuota endpoint already exists: " & endpoint.path)
-          if errno != ENOENT:
-            raiseOSError(osLastError())
-      if fileExists(endpoint.path):
-        removeFile(endpoint.path)
-      var socket = newSocket(AF_UNIX, SOCK_STREAM, IPPROTO_NONE)
-      setCloseOnExec(cint(socket.getFd()))
-      socket.bindUnix(endpoint.path)
-      # 0660, group `runquota`: a member may connect, a non-member is
-      # refused by the filesystem rather than by anything this process
-      # runs.
-      applySocketMode(endpoint.path, policy)
-      socket.listen()
-      var bound: Stat
-      var device, inode: uint64
-      if lstat(endpoint.path.cstring, bound) == 0 and S_ISSOCK(bound.st_mode):
-        device = uint64(bound.st_dev)
-        inode = uint64(bound.st_ino)
-      LocalListener(kind: endpointUnixSocket, socket: socket, endpoint: endpoint,
-        boundDevice: device, boundInode: inode)
+        if policy.scope != rendezvousPrivate:
+          try:
+            startLock = acquireStartLock(endpoint.path)
+          except EndpointTrustError:
+            raise
+          except OSError as error:
+            # A lock that cannot be opened or taken is a refusal to start,
+            # not an unhandled exception: `serve` reports only
+            # `EndpointTrustError` as one.
+            raise newException(EndpointTrustError, "RunQuota endpoint " &
+              endpoint.path & ": " & error.msg & "; refusing to bind it")
+      try:
+        when defined(posix):
+          if policy.scope == rendezvousPrivate:
+            var existing: Stat
+            if lstat(endpoint.path.cstring, existing) == 0:
+              raise newException(EndpointTrustError,
+                "private RunQuota endpoint already exists: " & endpoint.path)
+            if errno != ENOENT:
+              raiseOSError(osLastError())
+          else:
+            clearStaleSharedEndpoint(endpoint.path)
+        var socket = newSocket(AF_UNIX, SOCK_STREAM, IPPROTO_NONE)
+        setCloseOnExec(cint(socket.getFd()))
+        var listening = false
+        try:
+          try:
+            socket.bindUnix(endpoint.path)
+          except OSError as error:
+            when defined(posix):
+              # Under the start lock no other host-scope daemon can have
+              # bound the path since the probe; a private one, or a daemon
+              # of a build that predates the lock, still can. Either way it
+              # is a refusal, not an unhandled exception.
+              if error.errorCode == EADDRINUSE:
+                raise newException(EndpointTrustError, "RunQuota endpoint " &
+                  endpoint.path & " was bound by another daemon while this " &
+                  "one was starting; refusing to start a second daemon on it")
+            raise
+          # 0660, group `runquota`: a member may connect, a non-member is
+          # refused by the filesystem rather than by anything this process
+          # runs.
+          applySocketMode(endpoint.path, policy)
+          socket.listen()
+          listening = true
+        finally:
+          if not listening:
+            socket.close()
+        # THE INODE THIS LISTENER CREATED, which `close` compares before it
+        # unlinks. By `lstat` of the path and not `fstat` of the descriptor:
+        # `fstat` on a socket describes the socket object, not the
+        # filesystem entry `bind` created, so its dev/inode never match what
+        # `lstat` reports at the path. The path is read while the start lock
+        # is still held, so (for the host scope) no other daemon can have
+        # replaced it since this one bound it; a private endpoint's path is
+        # guarded by its lifetime lock the same way.
+        var bound: Stat
+        var device, inode: uint64
+        if lstat(endpoint.path.cstring, bound) == 0 and S_ISSOCK(bound.st_mode):
+          device = uint64(bound.st_dev)
+          inode = uint64(bound.st_ino)
+        result = LocalListener(kind: endpointUnixSocket, socket: socket,
+          endpoint: endpoint, boundDevice: device, boundInode: inode)
+      finally:
+        when defined(posix):
+          releaseEndpointLock(startLock)
   of endpointNamedPipe:
     when defined(windows):
       # Windows: pre-create the first pipe instance so the listener has an
       # instance ready for the very first accept call.
       let handle = createServerPipe(endpoint.path, first = true)
-      LocalListener(
+      result = LocalListener(
         kind: endpointNamedPipe,
         pendingPipeHandle: int(handle),
         endpoint: endpoint
@@ -1874,6 +2376,265 @@ when defined(posix):
     LocalListener(kind: endpointUnixSocket,
       socket: newSocket(SocketHandle(fd), AF_UNIX, SOCK_STREAM, IPPROTO_NONE),
       endpoint: endpoint, boundDevice: 0, boundInode: 0)
+
+when defined(posix):
+  proc renameCall(oldPath, newPath: cstring): cint {.importc: "rename",
+    header: "<stdio.h>".}
+    ## `rename(2)`; `std/posix` does not export it.
+
+  type
+    ClassSocketAccess* = object
+      ## The owner, group and mode a class socket is given (the host file's
+      ## `socket-owner`, `socket-group`, `socket-mode`, resolved).
+      ownerUid*: int64
+        ## -1: whoever created it (the daemon's effective uid).
+      groupGid*: int64
+        ## -1: whatever group it was created with (the daemon's).
+      mode*: int
+        ## `0o600`, `0o660` or `0o666`.
+
+    ClassSocketState* = object
+      ## What a class socket is, read with `lstat` at its path.
+      found*: bool
+      isSocket*: bool
+      ownerUid*: int64
+      groupGid*: int64
+      mode*: int
+
+  proc inspectClassSocket*(path: string): ClassSocketState =
+    ## `lstat` of `path`: whether it exists, is a socket (not a symbolic
+    ## link), and its owner, group and permission bits.
+    var info: Stat
+    if lstat(path.cstring, info) != 0:
+      return ClassSocketState(found: false, ownerUid: -1, groupGid: -1,
+        mode: -1)
+    ClassSocketState(found: true, isSocket: S_ISSOCK(info.st_mode),
+      ownerUid: int64(info.st_uid), groupGid: int64(info.st_gid),
+      mode: int(info.st_mode) and 0o7777)
+
+  proc classSocketAccessProblem*(access: ClassSocketAccess): string =
+    ## Why THIS PROCESS cannot give a socket `access`, or "". A process that
+    ## is not root may not give a file away (`chown(2)` of the owner), and
+    ## may change its group only to a group it is in -- its effective gid or
+    ## one of its supplementary groups (`getgroups(2)`), which is the
+    ## kernel's own test.
+    const maxId = 4294967294'i64
+      ## `(uid_t)-1` (4294967295) means "leave unchanged" to `chown(2)`.
+    for (id, what) in [(access.ownerUid, "owner uid"), (access.groupGid,
+        "group gid")]:
+      if id > maxId:
+        return "the " & what & " " & $id & " is out of range (at most " &
+          $maxId & ")"
+    let euid = int64(geteuid())
+    if euid == 0:
+      return ""
+    if access.ownerUid >= 0 and access.ownerUid != euid:
+      return "the daemon's account (uid " & $euid & ") cannot make uid " &
+        $access.ownerUid & " the socket's owner; only root can give a " &
+        "file away"
+    if access.groupGid >= 0 and access.groupGid != int64(getegid()):
+      var groups: array[0 .. 255, Gid]
+      let count = getgroups(cint(groups.len), addr groups)
+      var member = false
+      for i in 0 ..< max(count, 0):
+        if int64(groups[i]) == access.groupGid:
+          member = true
+      if not member:
+        var name = ""
+        let entry = getgrgid(Gid(access.groupGid))
+        if entry != nil: name = $entry.gr_name
+        return "the daemon's account (uid " & $euid & ") is not in group " &
+          (if name.len > 0: "`" & name & "` (gid " & $access.groupGid & ")"
+           else: "gid " & $access.groupGid) &
+          ", so it cannot give the socket that group"
+    ""
+
+  proc applyAccessAt(path: string; access: ClassSocketAccess): string =
+    ## chown and chmod `path` to `access`; the error, or "".
+    if access.ownerUid >= 0 or access.groupGid >= 0:
+      if posix.chown(path.cstring,
+          (if access.ownerUid >= 0: Uid(access.ownerUid) else: cast[Uid](-1'i32)),
+          (if access.groupGid >= 0: Gid(access.groupGid) else: cast[Gid](-1'i32))) != 0:
+        return "chown " & path & ": " & $strerror(errno)
+    if posix.chmod(path.cstring, Mode(access.mode)) != 0:
+      return "chmod " & path & ": " & $strerror(errno)
+    ""
+
+  var classSocketStagingCounter = 0
+    ## Distinguishes this process's staging directories; touched only by
+    ## the thread that binds class sockets, which holds the class-socket
+    ## registry's lock.
+
+  proc bindClassSocket*(endpoint: Endpoint; access: ClassSocketAccess;
+                        policy: RendezvousPolicy): LocalListener =
+    ## A listening class socket at `endpoint.path` with exactly `access`,
+    ## NEVER WIDER THAN `access` AT ANY MOMENT ANOTHER PROCESS COULD SEE IT.
+    ##
+    ## WHY NOT BIND IN PLACE. `bind(2)` creates the socket with the
+    ## process's umask applied to 0777, and its group is the creator's; a
+    ## `chown` and `chmod` afterwards leave a window in which a polling
+    ## reader sees a wider mode, or the default group, at the class's path.
+    ## The umask cannot be narrowed instead: it is per process, and the
+    ## daemon's other threads create files (the published table, the
+    ## observation store) while a reload runs. So the socket is BOUND IN A
+    ## PRIVATE `0700` STAGING DIRECTORY inside the rendezvous directory,
+    ## given its owner, group and mode there, put in the listening state,
+    ## and only then `rename(2)`d onto the class's path: the path names
+    ## nothing until it names the finished socket. Nothing else can create
+    ## files in the rendezvous directory (it is the daemon's, or the user's
+    ## own), so nothing can intervene at the rename.
+    ##
+    ## A PATH ALREADY OCCUPIED is treated as the shared endpoint's is: a
+    ## stale socket of this daemon's uid nobody accepts on is replaced, and
+    ## anything else -- a live daemon's socket, a regular file, a symbolic
+    ## link, another uid's socket -- refuses (`EndpointTrustError`). A host
+    ## scope bind holds the path's start lock (`<path>.start`) meanwhile, as
+    ## `bindEndpoint` does; the private scope's lifetime lock already
+    ## serialises its daemons.
+    ##
+    ## Raises `EndpointTrustError` for every refusal.
+    if endpoint.kind != endpointUnixSocket or endpoint.path.len == 0:
+      raise newException(EndpointTrustError,
+        "a class socket needs a Unix-socket path")
+    let lengthProblem = classEndpointProblem(endpoint.path, endpointUnixSocket)
+    if lengthProblem.len > 0:
+      raise newException(ClassEndpointError, lengthProblem)
+    let accessProblem = classSocketAccessProblem(access)
+    if accessProblem.len > 0:
+      raise newException(EndpointTrustError, accessProblem)
+    let directory = socketDirectorySpelling(endpoint.path)
+    var startLock = cint(-1)
+    if policy.scope != rendezvousPrivate:
+      try:
+        startLock = acquireStartLock(endpoint.path)
+      except EndpointTrustError:
+        raise
+      except OSError as error:
+        raise newException(EndpointTrustError, "RunQuota class socket " &
+          endpoint.path & ": " & error.msg & "; refusing to bind it")
+    var staging = ""
+    var staged = ""
+    var socket: Socket = nil
+    var done = false
+    try:
+      clearStaleSharedEndpoint(endpoint.path, access.ownerUid)
+      # THE STAGING DIRECTORY: short, so the staged path is no longer than
+      # the class path itself for any class name of two bytes or more.
+      while true:
+        inc classSocketStagingCounter
+        staging = besideSocket(endpoint.path, ".rq" &
+          toHex(classSocketStagingCounter and 0xffff, 4))
+        if posix.mkdir(staging.cstring, Mode(0o700)) == 0:
+          break
+        if errno != EEXIST or classSocketStagingCounter > 0x10000:
+          let code = errno
+          staging = ""
+          raise newException(EndpointTrustError, "RunQuota class socket " &
+            endpoint.path & ": cannot create a staging directory in " &
+            directory & " (" & $strerror(code) & ")")
+      staged = staging & "/s"
+      if staged.len >= unixSocketPathLimit:
+        raise newException(ClassEndpointError, classEndpointProblem(staged,
+          endpointUnixSocket))
+      socket = newSocket(AF_UNIX, SOCK_STREAM, IPPROTO_NONE)
+      setCloseOnExec(cint(socket.getFd()))
+      socket.bindUnix(staged)
+      let applied = applyAccessAt(staged, access)
+      if applied.len > 0:
+        raise newException(EndpointTrustError, "RunQuota class socket " &
+          endpoint.path & ": " & applied)
+      socket.listen()
+      if renameCall(staged.cstring, endpoint.path.cstring) != 0:
+        raise newException(EndpointTrustError, "RunQuota class socket " &
+          endpoint.path & ": cannot move it into place (" &
+          $strerror(errno) & ")")
+      staged = ""
+      var bound: Stat
+      var device, inode: uint64
+      if lstat(endpoint.path.cstring, bound) == 0 and S_ISSOCK(bound.st_mode):
+        device = uint64(bound.st_dev)
+        inode = uint64(bound.st_ino)
+      result = LocalListener(kind: endpointUnixSocket, socket: socket,
+        endpoint: endpoint, boundDevice: device, boundInode: inode)
+      done = true
+    finally:
+      if staged.len > 0:
+        discard posix.unlink(staged.cstring)
+      if staging.len > 0:
+        discard posix.rmdir(staging.cstring)
+      if not done and socket != nil:
+        socket.close()
+      releaseEndpointLock(startLock)
+
+  type
+    RawListener* = object
+      ## A listening Unix socket held by its descriptor alone, for a daemon
+      ## that waits on several listeners from one thread and changes the set
+      ## from another (the class sockets, which a reload adds and drops).
+      ## Plain data, so it can sit in a registry shared between threads
+      ## without a reference type in it.
+      fd*: cint
+      path*: string
+      boundDevice*: uint64
+      boundInode*: uint64
+        ## The inode this process created at `path`, 0 for a socket it did
+        ## not create (systemd's) or one already unlinked: only that inode
+        ## is ever unlinked.
+
+  proc rawListener*(listener: LocalListener): RawListener =
+    ## The descriptor and identity of a bound or adopted Unix listener. The
+    ## caller takes over the descriptor and must not also `close` the
+    ## `LocalListener` (its `Socket` holds no destructor that closes it).
+    RawListener(fd: cint(listener.socket.getFd()),
+      path: listener.endpoint.path, boundDevice: listener.boundDevice,
+      boundInode: listener.boundInode)
+
+  proc acceptRaw*(listener: RawListener): AcceptedConnection =
+    ## `acceptNativeConnection` for a `RawListener`.
+    let accepted = nativesockets.accept(SocketHandle(listener.fd))
+    if accepted[0] == osInvalidSocket:
+      raiseOSError(osLastError())
+    setCloseOnExec(cint(accepted[0]))
+    AcceptedConnection(kind: endpointUnixSocket, handle: accepted[0])
+
+  proc unlinkRawListener*(listener: var RawListener) =
+    ## Remove the socket's name, if it still names the inode this process
+    ## created, and keep listening: a client can no longer connect, and the
+    ## descriptor stays valid for whoever waits on it until `closeRawListener`.
+    if listener.path.len > 0 and listener.boundInode != 0:
+      var current: Stat
+      if lstat(listener.path.cstring, current) == 0 and
+          S_ISSOCK(current.st_mode) and
+          uint64(current.st_dev) == listener.boundDevice and
+          uint64(current.st_ino) == listener.boundInode:
+        discard posix.unlink(listener.path.cstring)
+    listener.boundInode = 0
+
+  proc closeRawListener*(listener: var RawListener) =
+    ## `close` for a `RawListener`: unlinked first (only its own inode), then
+    ## closed, in that order for the reason `close` gives.
+    listener.unlinkRawListener()
+    if listener.fd >= 0:
+      discard posix.close(listener.fd)
+      listener.fd = -1
+
+  proc reapplyClassSocket*(path: string; before, after: ClassSocketAccess):
+      string =
+    ## Change a live class socket from `before` to `after` without it ever
+    ## being wider than either: first the mode both allow (less the group
+    ## bits when the group changes, less the owner bits when the owner
+    ## does), then the owner and group, then `after`'s mode. The error, or
+    ## "". A connection already accepted is not touched: permissions are
+    ## checked at `connect(2)` only.
+    let problem = classSocketAccessProblem(after)
+    if problem.len > 0:
+      return problem
+    var narrow = before.mode and after.mode
+    if before.groupGid != after.groupGid: narrow = narrow and not 0o070
+    if before.ownerUid != after.ownerUid: narrow = narrow and not 0o700
+    if posix.chmod(path.cstring, Mode(narrow)) != 0:
+      return "chmod " & path & ": " & $strerror(errno)
+    applyAccessAt(path, after)
 
 proc acceptWaitHandle*(listener: LocalListener): int =
   ## THE DESCRIPTOR A CALLER MAY WAIT ON for "there is a connection to
@@ -2129,15 +2890,24 @@ proc close*(connection: var LocalConnection) =
 proc close*(listener: var LocalListener) =
   case listener.kind
   of endpointUnixSocket:
-    if listener.socket != nil:
-      listener.socket.close()
-      listener.socket = nil
     # THE SOCKET INODE IS UNLINKED, which `fileExists` never did: it answers
     # false for a socket, so the path used to outlive every daemon that
     # bound it, and a client dialling it got ECONNREFUSED instead of "no
-    # daemon here" -- which also kept the next daemon from binding the path.
-    # Only while the path still names the inode this listener created: a
-    # socket another daemon has bound there since is not ours to remove.
+    # daemon here". (A daemon that never reaches this -- one killed with
+    # SIGKILL -- still leaves its socket; the next host-scope `bindEndpoint`
+    # probes it and replaces it when nothing accepts, and a private-scope
+    # one leaves that to its launcher.) Only while the path still names the
+    # inode this listener created: a socket another daemon has bound there
+    # since is not ours to remove.
+    #
+    # UNLINKED WHILE STILL LISTENING, and only then closed. A host-scope
+    # `bindEndpoint` takes a socket that refuses a connect for stale and
+    # replaces it; this shutdown does not hold the start lock. Were the
+    # descriptor closed first, a daemon starting in the gap between the
+    # `lstat` below and the `unlink` could probe this socket (refused),
+    # replace it and listen, and this `unlink` would then remove that live
+    # daemon's socket. While this one still listens, a probe is accepted and
+    # the starter refuses, so the path cannot change under the comparison.
     when defined(posix):
       if listener.endpoint.path.len > 0 and listener.boundInode != 0:
         var current: Stat
@@ -2147,6 +2917,9 @@ proc close*(listener: var LocalListener) =
             uint64(current.st_ino) == listener.boundInode:
           discard posix.unlink(listener.endpoint.path.cstring)
       listener.boundInode = 0
+    if listener.socket != nil:
+      listener.socket.close()
+      listener.socket = nil
   of endpointNamedPipe:
     when defined(windows):
       if listener.pendingPipeHandle != 0:
@@ -2384,18 +3157,35 @@ proc readExact(connection: var LocalConnection; size: int; data: var string;
   else:
     false
 
-proc receiveFrame*(connection: var LocalConnection; frame: var RqspFrame;
-                   frameDiagnostic: var Diagnostic; timeoutMs = 0): bool =
-  ## Read one RQSP frame. ``timeoutMs > 0`` bounds each underlying read with an
-  ## absolute deadline (see ``readExactSocket``); used for the quick control
-  ## handshakes. ``timeoutMs == 0`` keeps the unbounded blocking behaviour for
+proc receiveFrameOfAnyKind*(connection: var LocalConnection;
+    frame: var RqspFrame; frameDiagnostic: var Diagnostic;
+    kindKnown: var bool; kindRaw: var uint16; timeoutMs = 0): bool =
+  ## Read one whole RQSP frame, WHATEVER ITS `msg_type`. Returns true with
+  ## ``kindKnown = false`` and the wire value in ``kindRaw`` for a kind this
+  ## build does not know: its payload has been read, so the stream is still
+  ## at a frame boundary and the caller can answer the frame's `request_id`
+  ## and go on reading (RQSP `UnsupportedMessage`). ``frame.header`` then
+  ## carries the request id, flags and payload length; its ``messageKind``
+  ## is a placeholder (``low(RqspMessageKind)``, a real kind), so a caller
+  ## MUST check ``kindKnown`` before dispatching on it.
+  ##
+  ## ``frame`` IS RESET FIRST. A header that fails to decode used to leave
+  ## the PREVIOUS frame's header in place, and the daemon answered that
+  ## failure under the previous, already answered `request_id`.
+  ##
+  ## ``timeoutMs > 0`` bounds each underlying read with an absolute deadline
+  ## (see ``readExactSocket``); used for the quick control handshakes.
+  ## ``timeoutMs == 0`` keeps the unbounded blocking behaviour for
   ## long-running reads such as the grant stream.
   frameDiagnostic = okDiagnostic()
+  frame = RqspFrame()
+  kindKnown = false
+  kindRaw = 0'u16
   var headerBytes: string
   if not connection.readExact(int(RqspHeaderLen), headerBytes, timeoutMs):
     return false
   var header: FrameHeader
-  if not decodeFrameHeader(headerBytes, header):
+  if not decodeFrameHeaderRaw(headerBytes, header, kindRaw, kindKnown):
     frameDiagnostic = diagnostic(diagProtocol, "invalid RQSP frame header")
     return false
   if header.payloadLen > DefaultMaxFrameBytes:
@@ -2410,6 +3200,26 @@ proc receiveFrame*(connection: var LocalConnection; frame: var RqspFrame;
   if not connection.readExact(int(header.payloadLen), payload, timeoutMs):
     return false
   frame = RqspFrame(header: header, payload: payload)
+  true
+
+proc receiveFrame*(connection: var LocalConnection; frame: var RqspFrame;
+                   frameDiagnostic: var Diagnostic; timeoutMs = 0): bool =
+  ## Read one RQSP frame of a kind this build knows. A frame of an unknown
+  ## kind is read whole and then refused as an invalid header, as it always
+  ## was: a CLIENT has no request of its own to answer it with. The daemon
+  ## reads through ``receiveFrameOfAnyKind`` instead.
+  var kindKnown: bool
+  var kindRaw: uint16
+  if not connection.receiveFrameOfAnyKind(frame, frameDiagnostic, kindKnown,
+      kindRaw, timeoutMs):
+    return false
+  if not kindKnown:
+    # Cleared, so no caller can read the placeholder `messageKind` of an
+    # unknown frame as a real kind.
+    frame = RqspFrame()
+    frameDiagnostic = diagnostic(diagProtocol, "invalid RQSP frame header",
+      "unknown msg_type=" & $kindRaw)
+    return false
   true
 
 proc receiveFrame*(connection: var LocalConnection; frame: var RqspFrame;

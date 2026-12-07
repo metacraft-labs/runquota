@@ -1,9 +1,7 @@
 ## Domain extensions: product-owned tables joined to the execution spine.
 ##
-## Normative specification:
-## ``reprobuild-specs/RunQuota-Observation-Store.md`` §"Domain Extensions",
-## and OS-5: *RunQuota manages extension registration, migration, retention
-## cascade and merge, and MUST NOT interpret extension columns.*
+## The rule (OS-5): *RunQuota manages extension registration, migration,
+## retention cascade and merge, and MUST NOT interpret extension columns.*
 ##
 ## Everything in this module is MECHANISM. Not one line of it knows what
 ## any extension column means, and that is not a matter of taste: an
@@ -189,13 +187,6 @@ proc isStorableIdentifier*(name: string): bool =
       return false
   true
 
-proc encodeValue(value: ExtensionValue): string =
-  case value.kind
-  of evNull: "null"
-  of evText: encodeText(value.text)
-  of evInt: encodeInt(value.number)
-  of evReal: encodeFloat(value.real)
-
 # ---------------------------------------------------------------------------
 # Statement builders. Exported so that what RunQuota emits against an
 # extension table can be inspected directly, rather than inferred from the
@@ -229,16 +220,28 @@ proc extensionShapeGate*(tableName: string): string =
     "count(distinct id) from pragma_foreign_key_list(" & quoted &
     ") where \"table\" = 'executions') >= 1 then 1 else 0 end;\n"
 
+proc boundValue(value: ExtensionValue): SqlValue =
+  case value.kind
+  of evNull: sqlNull()
+  of evText: sqlText(value.text)
+  of evInt: sqlInt(value.number)
+  of evReal: sqlFloat(value.real)
+
 proc extensionInsertStatement*(tableName: string; row: ExtensionRow): string =
-  ## The insert for one extension row. The key columns are RunQuota's; every
-  ## other column name in the result arrived in ``row.columns``.
+  ## The insert for one extension row, in the byte form of a bound statement
+  ## (``sqlite_inproc.encodeBound``). The key columns are RunQuota's; every
+  ## other column name in the result arrived in ``row.columns`` and was
+  ## checked to be a storable identifier by the caller. Every VALUE is bound,
+  ## never written into the SQL.
   var columns = @[keyHostColumn, keyExecutionColumn]
-  var values = @[encodeText(row.hostId), encodeText(row.executionId)]
+  var values = @[sqlText(row.hostId), sqlText(row.executionId)]
+  var marks = @["?", "?"]
   for i, name in row.columns:
     columns.add(name)
-    values.add(encodeValue(row.values[i]))
-  "insert into " & tableName & " (" & columns.join(", ") & ") values (" &
-    values.join(", ") & ");"
+    values.add(boundValue(row.values[i]))
+    marks.add("?")
+  encodeBound(bound("insert into " & tableName & " (" & columns.join(", ") &
+    ") values (" & marks.join(", ") & ")", values))
 
 proc startedBefore*(cutoffUnixMillis: int64): DoomedExecutions =
   DoomedExecutions(kind: dkStartedBefore, cutoffUnixMillis: cutoffUnixMillis)
@@ -327,6 +330,21 @@ proc rememberExtension*(store: ObservationStore;
   ## database to discover it would be one more spawn to learn something
   ## already in hand.
   store.knownExtensions[row.extensionId] = row
+
+proc declarationHandle*(store: ObservationStore): ObservationStore =
+  ## A second handle on the same store file, for running a declaration on a
+  ## thread that does not own ``store``.
+  ##
+  ## SOUND BECAUSE THE STORE IS PATH-ADDRESSED: every statement opens the
+  ## file by ``path`` (the observation writer and the retention sweeper
+  ## rely on the same fact), so a handle is its path, its verdict and what
+  ## it has learned. The copy starts with an empty ``knownExtensions`` and a
+  ## zero ``registryReads``; the owner of ``store`` folds back whatever it
+  ## needs from it.
+  if store.isNil:
+    return nil
+  ObservationStore(path: store.path, status: store.status,
+    report: store.report, schemaVersion: store.schemaVersion)
 
 proc knownExtensionRegistryEntry*(store: ObservationStore;
     extensionId: string): Option[ExtensionRegistryRow] =
@@ -419,6 +437,11 @@ proc declareExtension*(store: ObservationStore;
       # the store recorded, because they are refusals of different things:
       # one says the client's table is not joinable to the spine, the other
       # says its DDL did not run.
+      # A busy timeout is not a verdict on the declaration: the write lock
+      # was held (typically by a retention delete) for longer than the
+      # store waits. Answered `unavailable`, which the client already reads
+      # as "not now", and the store stays writable.
+      if isContention(store.lastError): return eoUnavailable
       return if extensionShapeConstraint in store.lastError: eoRefusedShape
              else: eoRefusedMigrationFailed
     store.rememberExtension(ExtensionRegistryRow(
@@ -466,6 +489,7 @@ proc declareExtension*(store: ObservationStore;
   sql.add(extensionShapeGate(tableName))
   sql.add("commit;\n")
   if not store.runStatement(sql):
+    if isContention(store.lastError): return eoUnavailable
     return if extensionShapeConstraint in store.lastError: eoRefusedShape
            else: eoRefusedMigrationFailed
   var migrated = registered
@@ -678,6 +702,15 @@ proc pruneExecutions*(store: ObservationStore; hostId: string;
     result.extensionRowsRemoved += count
   result.extensionsCascaded = extensionIds
   sql.add(carriedCascadeStatement(hostId, doomed) & "\n")
+  # CPU profiles are spine rows keyed by their execution: removed in the
+  # same transaction, before their parents, so the foreign key holds.
+  sql.add("delete from " & cpuProfileTable & " where (host_id, " &
+    "execution_id) in (select host_id, execution_id from executions where " &
+    clause & ");\n")
+  # Memory profiles (schema 8): the same rule as CPU profiles.
+  sql.add("delete from " & memoryProfileTable & " where (host_id, " &
+    "execution_id) in (select host_id, execution_id from executions where " &
+    clause & ");\n")
 
   sql.add("delete from executions where " & clause & ";\n")
   sql.add("commit;\n")

@@ -1,10 +1,10 @@
 ## A canonical, layout-independent rendering of a whole observation store.
 ##
 ## WHY THIS MODULE EXISTS, AND WHY IT IS NOT AN ORNAMENT.
-## ``reprobuild-specs/RunQuota-Observation-Store.md`` §"Merge And The
-## Company-Wide Knowledge Base" requires that merging the same source
+## The store's merge contract requires that merging the same source
 ## twice, or two sources in either order, "MUST produce the same
-## database". The M15 gate spells that as *byte-identical* databases.
+## database", and its acceptance gate spells that as *byte-identical*
+## databases.
 ##
 ## **A SQLite file cannot carry that claim, and pretending otherwise would
 ## be the weaker answer rather than the stronger one.** Every spine table
@@ -128,7 +128,7 @@ proc canonicalDump*(path: string): CanonicalDump =
                          tables: @[], objects: @[], rows: 0, text: "",
                          digest: "")
   if not sqliteToolAvailable():
-    result.detail = "the '" & sqliteTool & "' tool is not on PATH"
+    result.detail = sqliteLibraryReport()
     return
   if not fileExists(path):
     result.detail = "no such database: " & path

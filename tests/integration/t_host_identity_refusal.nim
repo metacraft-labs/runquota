@@ -1,11 +1,10 @@
-## M13c-fix: a `host_id` that cannot be persisted is a REFUSAL, and the
+## A `host_id` that cannot be persisted is a REFUSAL, and the
 ## host-wide state directory it lives in is created by INSTALLATION.
 ##
-## Normative: `reprobuild-specs/RunQuota-Observation-Store.md` §"The
-## Execution Spine" — "**A `host_id` that cannot be persisted MUST be a
-## refusal, never an ephemeral one.**" and "Because the file is host-wide
-## and daemon-owned, its directory MUST be provisioned by the install step
-## rather than created on demand by whichever process starts first."
+## The rule: a `host_id` that cannot be persisted MUST be a refusal, never an
+## ephemeral one; and because the file is host-wide and daemon-owned, its
+## directory MUST be provisioned by the install step rather than created on
+## demand by whichever process starts first.
 ##
 ## THE DECIDING CONTROL IN THIS FILE IS REPETITION, and it is the only
 ## check that can tell a real identity from a fresh one that looks fine.
@@ -20,7 +19,10 @@
 ##
 ## Nothing is mocked. The library assertions call the shipped
 ## `resolveHostIdentity`; the daemon assertions start the real `runquotad`
-## binary and take a real lease through the real `runquota` CLI.
+## binary and take a real lease through the real `runquota` CLI. The one
+## stand-in: the daemon's CPU pressure input is pinned to a zero-pressure file
+## through its supported `--cpu-pressure-file` override, so the result does
+## not depend on the shared host's load.
 ##
 ## THE REAL DEFAULT PATH IS EXERCISED HERE, with no argument passed. Every
 ## earlier experiment passed an explicit path under `/private/tmp`, so
@@ -34,6 +36,7 @@ import std/[os, osproc, streams, strutils, unittest]
 import runquota_ipc
 import runquota_observation_store
 import daemon_binary
+import pinned_cpu_pressure
 import scratch_root
 
 const EchoFixtureArg = "--echo-fixture"
@@ -103,8 +106,12 @@ proc startDaemon(socketPath, observationDb, identityFile: string):
     DaemonHandle =
   let process = startProcess(
     daemonPath(),
-    args = ["--socket", socketPath, "--observation-db", observationDb,
-            "--host-identity-file", identityFile],
+    args = @["--socket", socketPath, "--observation-db", observationDb,
+             # Capture is off by default (it costs more than the measurement
+             # budget allows); the identity is resolved only where it is on.
+             "--measurement", "capture=on",
+             "--host-identity-file", identityFile] &
+           pinnedCpuPressureArgs(socketPath.parentDir),
     options = {poStdErrToStdOut}
   )
   waitForSocket(socketPath)
@@ -351,6 +358,12 @@ suite "host_identity_refusal":
       check store.readHosts().len == 0
       check store.readExecutions().len == 0
       check not dirExists(absent)
+      # THIS TEST'S OWN pooled connection to `dbPath`, opened above, is a
+      # second handle on the store besides the daemon's: `daemon.stop()`
+      # below only stops the daemon, and `removeScratchRoot` cannot see an
+      # open handle that is not writing, so it would retry for its whole
+      # 30 s budget and still fail on Windows.
+      closePooledConnections(dbPath)
     finally:
       daemon.stop()
 
@@ -433,6 +446,11 @@ suite "host_identity_provisioning":
     # The INSTALL, not just the reference.
     check "rendezvous directory" in darwin
     check "-m ${hostState.endpointDirectoryMode}" in darwin
+    # The job provisions as root and runs the daemon as the account clients
+    # accept (`rendezvousPolicy`): the module creates that account and drops
+    # to it. `checks.module-eval` asserts the same on the evaluated output.
+    check "users.knownUsers" in darwin
+    check "chroot --userspec=" in darwin
 
     # The flake exposes them, so `imports = [ ... ]` can reach them.
     let flakeText = contents(flake)

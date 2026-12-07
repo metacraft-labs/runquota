@@ -1,6 +1,7 @@
 # A deliberately silent real socket peer models a wedged daemon; a healthy
 # daemon cannot exercise backpressure because it drains incoming requests.
 # Child supervision makes the original unbounded-write defect fail, not hang.
+import ../support/reasoned_skip
 import std/[os, osproc, unittest]
 
 when defined(posix):
@@ -242,4 +243,4 @@ when defined(posix):
 else:
   suite "local frame writes":
     test "Unix socket disconnect regression requires POSIX":
-      skip()
+      skipBecause("the disconnect regression is on Unix-domain sockets")

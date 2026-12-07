@@ -1,13 +1,41 @@
+import std/strutils
+
 import runquota_protocol/types as protocolTypes
+import runquota_protocol/client_namespaces
+import runquota_protocol/virtual_machines
 import runquota_codec
 import runquota_core
 
 export protocolTypes
+export client_namespaces
+export virtual_machines
 
 const libraryName* = "runquota_protocol"
 const RqspMagic* = "RQSP"
 const RqspProtocolMajor* = 2'u16
-const RqspProtocolMinor* = 2'u16
+const ClassSocketsServed* = defined(linux)
+  ## Whether this build's daemon serves ONE SOCKET PER RESERVATION CLASS
+  ## (`ClassSocketsMinor`). Linux first: the claim rests on the kernel
+  ## refusing `connect(2)` without write permission on the socket, which
+  ## each platform has to be shown to do before its daemon relies on it.
+  ## Until then a daemon elsewhere announces `ClassesMinor` and keeps that
+  ## minor's behaviour (the class block accepted on its one socket).
+const RqspProtocolMinor* = (when ClassSocketsServed: 16'u16 else: 16'u16)
+  ## MINOR 16 (`DeclinedRetirementMinor`) ON BOTH ARMS: a busy daemon
+  ## declines a handover on every platform.
+  ##
+  ## MINOR 15 (`IoMinor`) ON BOTH ARMS, for the reason minor 14 was: the
+  ## I/O figures are every platform's.
+  ##
+  ## MINOR 14 (`MemoryCapMinor`) ON BOTH ARMS. The memory cap is a feature of
+  ## every platform's daemon (the daemon computes the figure; each OS's
+  ## launcher enforces it with its own mechanism), so a daemon that does not
+  ## serve class sockets announces it too. Its minor then also passes
+  ## `ClassSocketsMinor`, which no client gates on: a client finds a class's
+  ## socket by its existence beside the endpoint, never by the minor, and
+  ## such a daemon creates none (`ClassSocketsServed`). The two arms stay
+  ## spelled out so the next minor that is not served everywhere has its
+  ## place to diverge again.
   ## MAJOR 2 BECAUSE ``LeaseFinished`` CHANGED SHAPE AND MEANING. The
   ## finish now travels as a CONCLUSION plus the evidence that conclusion
   ## requires, and the ``hardLimitOrOom`` boolean that used to trail it is
@@ -32,9 +60,10 @@ const RqspProtocolMinor* = 2'u16
   ##
   ## MINOR 1 ANNOUNCES ONE ADDITIVE REQUEST, `DeclarePools` (2026-10-01), and
   ## that is a use of the minor a client really does act on. Nothing about an
-  ## existing message changed. But a daemon that does not know a message kind
-  ## does not answer "unsupported": it fails to decode the frame header and
-  ## closes the connection, taking every session on it along. A client that
+  ## existing message changed. But a daemon below ``UnsupportedMessageMinor``
+  ## that does not know a message kind does not answer "unsupported": it
+  ## fails to decode the frame header and closes the connection, taking every
+  ## session on it along. A client that
   ## wants to declare pools therefore reads the daemon's minor from `HelloOk`
   ## (`capabilities.protocolMinor`) first, and sends `DeclarePools` only at
   ## `PoolDeclarationsMinor` or above. The majors still decide whether two
@@ -47,9 +76,168 @@ const RetirementMinor* = 2'u16
   ## IT, additively and for the same reason minor 1 announced `DeclarePools`:
   ## an older daemon closes the connection on a message kind it does not know,
   ## so a client reads the minor from `HelloOk` before it asks. A daemon below
-  ## this minor cannot be asked to make way at all; see
-  ## reprobuild-specs/RunQuota-Host-Configuration.md, "A daemon from another
-  ## build makes way".
+  ## this minor cannot be asked to make way for a daemon from another build
+  ## at all.
+const SessionGroupsMinor* = 3'u16
+  ## The first daemon minor that understands session groups: the optional
+  ## trailing group block of `RegisterSession` and the `UpdateSessionGroup`
+  ## request. MINOR 3 ANNOUNCES BOTH, additively. An older daemon refuses a
+  ## `RegisterSession` that carries trailing bytes and closes the connection
+  ## on an unknown message kind, so a client sends neither below this minor
+  ## -- and its session then lands in the interactive group, which is
+  ## exactly where the older daemon's admission would have treated it.
+const FinishTotalsMinor* = 4'u16
+  ## The first daemon minor that reads the optional trailing totals block
+  ## of `LeaseFinished` (CPU time, largest resident set, page faults and
+  ## duration from the launcher's wait, and an optional CPU profile). MINOR
+  ## 4 ANNOUNCES IT, additively: an older daemon refuses a `LeaseFinished`
+  ## with trailing bytes as malformed, so a client sends the block only to a
+  ## daemon at this minor or above, and an older client's finish, which has
+  ## no block, still decodes here with the totals not known.
+const NegotiatedWidthsMinor* = 6'u16
+  ## The first daemon minor that understands NEGOTIATED WIDTHS: the optional
+  ## trailing width block of `RequestLease` and `OfferCandidates` (a CPU
+  ## range and the `resizable` flag), and the `LeaseGrowRequest`,
+  ## `LeaseResize` and `LeaseResized` messages. MINOR 6 ANNOUNCES THEM,
+  ## additively. An older daemon refuses a request with trailing bytes and
+  ## closes the connection on a message kind it does not know, so a client
+  ## sends neither below this minor and asks for one CPU value instead, as
+  ## every client did before ranges existed.
+const PressureMinor* = 7'u16
+  ## The first daemon minor that understands BUILD-WAIT PRESSURE: the
+  ## one-way `PressureReport`, `QueryPressure` and its answer, and bit 2 of
+  ## the `LeaseFinished` totals block, which asks for the expected
+  ## uncontended duration in the acknowledgement. MINOR 7 ANNOUNCES THEM,
+  ## additively: an older daemon closes the connection on a message kind it
+  ## does not know and refuses an unknown presence bit, so a client sends
+  ## none of them below this minor and reports no pressure there.
+const ReclaimedGrantsMinor* = 8'u16
+  ## The first daemon minor that may make RECLAIMED grants: admission of a
+  ## request's minimum width into CPU it predicts the running leases' tails
+  ## leave free. MINOR 8 ANNOUNCES IT. A client asks to be eligible with
+  ## bit 1 of the width block's flags (``WidthRange.acceptsReclaimed``),
+  ## which every daemon from ``NegotiatedWidthsMinor`` on ignores when it
+  ## does not know it, so the bit needs no minor check. The grant is marked
+  ## in an optional trailing block of ``LeaseDecisionBatch`` and an
+  ## optional trailing flags word of ``LeaseGranted``, which the daemon
+  ## writes only when a decision in them IS reclaimed -- and it reclaims
+  ## only for a request that set the bit, so an older client never meets
+  ## either.
+const SizingMinor* = 9'u16
+  ## The first daemon minor that understands SIZING: the trailing sizing
+  ## block of `RegisterSession` (project and entry point), bits 3-5 of the
+  ## `LeaseFinished` totals block (memory profile, IO bytes, `after` lease
+  ## ids), and `QuerySizing` / `SizingAnswer`. MINOR 9 ANNOUNCES THEM,
+  ## additively: an older daemon refuses trailing bytes, unknown presence
+  ## bits and unknown message kinds, so a client sends none of them below
+  ## this minor and the declarations and figures are dropped there, never
+  ## the session or the finish.
+const UnsupportedMessageMinor* = 10'u16
+  ## The first daemon minor that ANSWERS A MESSAGE KIND IT DOES NOT KNOW
+  ## with `UnsupportedMessage` (`diagUnsupportedMessage`), correlated by the
+  ## frame's `request_id`, and keeps the connection and every session on it.
+  ## Every daemon below this minor fails to decode the frame header and
+  ## closes the connection instead -- the defect the comments on the minors
+  ## above route around. MINOR 10 ANNOUNCES THE REPAIR: no message
+  ## changed, and the only addition to the wire is the diagnostic code
+  ## `diagUnsupportedMessage` (u32 8), which only a client that sent an
+  ## unknown kind is ever sent.
+  ##
+  ## WHY A MINOR FOR SOMETHING NO CLIENT GATES ON. Every other minor here
+  ## announces a request a client acts on; this one gates nothing, and must
+  ## not -- daemons that close are deployed, so `UnsupportedMessage` is never
+  ## a way to discover a feature, and a client still sends a newer kind only
+  ## at the minor that announces it. The bump exists so that "which daemons
+  ## conform" has an answer an operator can read from `HelloOk` and the spec
+  ## can name, rather than a build date. It claims no compatibility the
+  ## decoder does not provide, which is what the comment above forbids.
+const VirtualMachinesMinor* = 11'u16
+  ## The first daemon minor that understands VIRTUAL MACHINES:
+  ## `RegisterVirtualMachine`, `VirtualMachineStarted`, and the host link
+  ## (`MachineLink`, `MachineReport`) a guest daemon speaks over vsock.
+  ## MINOR 11 ANNOUNCES THEM, additively: no existing message changed, and a
+  ## client sends none of them below this minor.
+const ClassesMinor* = 12'u16
+  ## The first daemon minor that understands CLASSES: the trailing class
+  ## block of `RegisterSession` (the session group's class, from
+  ## `RUNQUOTA_CLASS`), class reservations and the oversubscription target
+  ## in admission, and per-class figures in `QueryPressure`. MINOR 12
+  ## ANNOUNCES THEM, additively: an older daemon refuses trailing bytes, so
+  ## a client sends the class block only at this minor or above, and below
+  ## it the session is served without a class -- outside every reservation,
+  ## as that daemon serves every session.
+const ClassSocketsMinor* = 13'u16
+  ## The first daemon minor that serves ONE SOCKET PER RESERVATION CLASS:
+  ## `class-<class>.sock` beside the endpoint (`runquota_ipc.classEndpoint`),
+  ## whose permissions decide who may claim the class. A connection on a
+  ## class socket carries the class, and `HelloOk` there names it
+  ## (`HelloOkMessage.connectionClass`, an optional trailing string written
+  ## only on a class socket, so the shared socket's `HelloOk` is the bytes
+  ## minor 12 sent). On the shared socket a `RegisterSession` with a class
+  ## block is refused, naming the class socket. No existing message
+  ## changed. A client below this minor sends the class block as at minor
+  ## 12 (it knows no class socket); a client at it finds the class's socket
+  ## by `RUNQUOTA_CLASS` and does not fall back to the shared one.
+const MemoryCapMinor* = 14'u16
+  ## The first daemon minor that computes a PER-TASK MEMORY CAP: the
+  ## optional cap block of `LeaseGranted` and of each granted decision of a
+  ## `LeaseDecisionBatch`, the `lfCapExceeded` finish with the memory-cap
+  ## block of `LeaseFinished` (presence bit 6 of its totals block), and
+  ## `ExpectGrowth` / `GrowthExpectation`. MINOR 14 ANNOUNCES THEM,
+  ## additively, in both directions:
+  ##
+  ## * CLIENT TO DAEMON, gated as every earlier minor: an older daemon
+  ##   refuses an unknown finish ordinal, an unknown presence bit and an
+  ##   unknown message kind, so a client sends none of them below this minor
+  ##   (a cap kill is reported to such a daemon as the OOM kill it is, and
+  ##   the block is dropped).
+  ## * DAEMON TO CLIENT, which no earlier minor needed: an older CLIENT
+  ##   decodes `LeaseGranted` and the decision batch strictly (no bytes
+  ##   after the flags), so a grant carrying the block would be refused by
+  ##   it -- and a refused grant is a lease held with nobody to run it. The
+  ##   `Hello` carries no minor, so the client ANNOUNCES its own minor with
+  ##   a token in `Hello.desiredCapabilities` (`ClientMinorToken`), which
+  ##   every daemon ignores token by token, and the daemon writes the block
+  ##   only on a connection whose client announced this minor or above. An
+  ##   older client announces nothing and is sent exactly the bytes minor 13
+  ##   sent it.
+const IoMinor* = 15'u16
+  ## The first daemon minor that reads the tree's I/O SERIES and BLOCK-I/O
+  ## WAIT in a finish (presence bit 7 of its totals block, after the
+  ## memory-cap block) and folds them into the learned I/O class, so I/O
+  ## pressure becomes an admission input. Client to daemon, gated as every
+  ## earlier minor: an older daemon refuses an unknown presence bit, so a
+  ## client sends the section only to a daemon at this minor or above, and
+  ## drops it otherwise. The I/O TOTALS are not behind it: they travel in
+  ## the sizing block's I/O section (`SizingMinor`).
+const DeclinedRetirementMinor* = 16'u16
+  ## The first daemon minor that DECLINES A HANDOVER TO A BUSY DAEMON: a
+  ## `RetireDaemon` naming an image digest other than its own, while another
+  ## client connection is open, is answered `retirementDeclined` and the
+  ## daemon is not marked retiring.
+  ## Both directions are gated. The daemon sends `retirementDeclined` only on
+  ## a connection whose client announced this minor (`ClientMinorToken`),
+  ## because an older client refuses a decision value it does not know; it
+  ## answers that client `retirementRefused` instead, which such clients
+  ## already join. A daemon below this minor answers `retiring` where this
+  ## one declines.
+const ClientMinorToken* = "rqsp-minor="
+  ## The `Hello.desiredCapabilities` token by which a client announces the
+  ## protocol minor it decodes (`rqsp-minor=14`): what lets a daemon add
+  ## optional trailing blocks to messages it SENDS, which an older client
+  ## would refuse (`MemoryCapMinor`). Absent means "an older client": every
+  ## daemon reads it as minor 0 for this purpose.
+const MaxPressureWaitsPerReport* = 64
+  ## The most waits one `PressureReport` carries. A client with more keeps
+  ## the rest for its next report; the daemon refuses a longer list, so a
+  ## peer cannot make one report cost it unbounded work.
+const SubLeaseMinor* = 5'u16
+  ## The first daemon minor that understands `RequestSubLease`: a lease
+  ## granted from a parent lease rather than from the host ledger. MINOR 5
+  ## ANNOUNCES IT, additively and for the same reason minor 1 announced
+  ## `DeclarePools`: an older daemon closes the connection on a message kind
+  ## it does not know. A client below this minor takes a host lease, which is
+  ## what every client did before nested bridges existed.
 const RqspHeaderLen* = 24'u16
 const MaxCommandStatsIdBytes* = 64
 const FrameFlagRequest* = 0x0001'u16
@@ -89,6 +277,31 @@ proc defaultCapabilities*(platform: string; transport: string; cpuSlots: MilliCp
     memoryPressureRequired: false
   )
 
+proc clientMinorAnnouncement*(minor = RqspProtocolMinor): string =
+  ## The `Hello.desiredCapabilities` token announcing the minor this client
+  ## decodes (`ClientMinorToken`).
+  ClientMinorToken & $minor
+
+proc announcedClientMinor*(desiredCapabilities: string): uint16 =
+  ## The minor a client announced in its `Hello`, or 0 when it announced
+  ## none (a client older than `MemoryCapMinor`) or wrote something that is
+  ## not a minor. Tokens are space separated and read one by one, like the
+  ## namespace tokens; a malformed one is ignored rather than refused, since
+  ## the only effect of reading it as 0 is that the daemon sends the bytes
+  ## an older client expects.
+  for token in desiredCapabilities.split(' '):
+    if token.len > ClientMinorToken.len and token.startsWith(ClientMinorToken):
+      var value = 0'u32
+      var ok = true
+      for c in token[ClientMinorToken.len .. ^1]:
+        if c notin {'0' .. '9'} or value > 65535'u32:
+          ok = false
+          break
+        value = value * 10'u32 + uint32(ord(c) - ord('0'))
+      if ok and value <= 65535'u32:
+        return uint16(value)
+  0'u16
+
 proc messageKindFromWire*(value: uint16; kind: var RqspMessageKind): bool =
   if value < uint16(ord(low(RqspMessageKind))) or value > uint16(ord(high(
       RqspMessageKind))):
@@ -109,7 +322,17 @@ proc encodeFrame*(kind: RqspMessageKind; flags: uint16; requestId: uint64;
   w.data.add(payload)
   w.data
 
-proc decodeFrameHeader*(bytes: string; header: var FrameHeader): bool =
+proc decodeFrameHeaderRaw*(bytes: string; header: var FrameHeader;
+    kindRaw: var uint16; kindKnown: var bool): bool =
+  ## Decode a header whose layout is valid, WHATEVER ITS `msg_type`. On a
+  ## kind this build does not know it still returns true, with
+  ## ``kindKnown = false``, the wire value in ``kindRaw``, and every other
+  ## field of ``header`` filled -- ``messageKind`` excepted, which is then
+  ## meaningless. That is what lets a daemon read the frame's payload, answer
+  ## its `request_id` with `UnsupportedMessage` and keep the connection,
+  ## instead of losing the frame boundary and closing it.
+  kindKnown = false
+  kindRaw = 0'u16
   if bytes.len != int(RqspHeaderLen):
     return false
   if bytes.substr(0, RqspMagic.len - 1) != RqspMagic:
@@ -117,16 +340,15 @@ proc decodeFrameHeader*(bytes: string; header: var FrameHeader): bool =
   var r = reader(bytes.substr(RqspMagic.len))
   var version: uint16
   var headerLen: uint16
-  var kindRaw: uint16
   var flags: uint16
   var requestId: uint64
   var payloadLen: uint32
-  var kind: RqspMessageKind
+  var kind = low(RqspMessageKind)
   if not r.readU16(version): return false
   if not r.readU16(headerLen): return false
   if headerLen != RqspHeaderLen: return false
   if not r.readU16(kindRaw): return false
-  if not messageKindFromWire(kindRaw, kind): return false
+  kindKnown = messageKindFromWire(kindRaw, kind)
   if not r.readU16(flags): return false
   if not r.readU64(requestId): return false
   if not r.readU32(payloadLen): return false
@@ -138,6 +360,20 @@ proc decodeFrameHeader*(bytes: string; header: var FrameHeader): bool =
     requestId: requestId,
     payloadLen: payloadLen
   )
+  true
+
+proc decodeFrameHeader*(bytes: string; header: var FrameHeader): bool =
+  ## A header of a kind this build knows. An unknown `msg_type` is refused
+  ## here, as it always was; a reader that must survive one uses
+  ## ``decodeFrameHeaderRaw``.
+  var kindRaw: uint16
+  var kindKnown: bool
+  var decoded: FrameHeader
+  if not decodeFrameHeaderRaw(bytes, decoded, kindRaw, kindKnown):
+    return false
+  if not kindKnown:
+    return false
+  header = decoded
   true
 
 proc decodeFrame*(data: string; frame: var RqspFrame): bool =
@@ -222,6 +458,13 @@ proc encodeHelloOk*(msg: HelloOkMessage): string =
   w.writeU32(msg.flow.maxFrameBytes)
   w.writeU32(msg.flow.maxCandidatesPerBatch)
   w.writeU32(msg.flow.maxLeaseDecisionsPerBatch)
+  # THE CONNECTION'S CLASS, only when there is one: a `HelloOk` on the
+  # shared socket stays byte-identical to minor 12's, which a minor-12
+  # client decodes strictly (no trailing bytes). Only a class socket names
+  # a class, and a client that predates class sockets never connects to
+  # one.
+  if msg.connectionClass.len > 0:
+    w.writeString(msg.connectionClass)
   w.data
 
 proc decodeHelloOk*(payload: string; msg: var HelloOkMessage): bool =
@@ -244,8 +487,14 @@ proc decodeHelloOk*(payload: string; msg: var HelloOkMessage): bool =
   if not r.readU32(maxFrameBytes): return false
   if not r.readU32(maxCandidatesPerBatch): return false
   if not r.readU32(maxLeaseDecisionsPerBatch): return false
+  var connectionClass = ""
+  if r.remaining != 0:
+    if not r.readString(connectionClass): return false
+    # Written only when there is a class, and only a valid one.
+    if classNameProblem(connectionClass).len > 0: return false
   if r.remaining != 0: return false
   msg = HelloOkMessage(
+    connectionClass: connectionClass,
     selectedProtocolMajor: selectedProtocolMajor,
     selectedProtocolMinor: selectedProtocolMinor,
     daemonId: daemonId,
@@ -260,11 +509,48 @@ proc decodeHelloOk*(payload: string; msg: var HelloOkMessage): bool =
   )
   true
 
+proc readSessionPriority(r: var BinaryReader;
+    priority: var SessionPriority): bool =
+  ## Bounded by THIS build's `high()`: a level a newer peer added is refused
+  ## rather than read as some other level.
+  var raw: uint32
+  if not r.readU32(raw): return false
+  if raw > uint32(ord(high(SessionPriority))): return false
+  priority = SessionPriority(int(raw))
+  true
+
 proc encodeRegisterSession*(msg: RegisterSessionMessage): string =
   var w = writer()
   w.writeString(msg.name)
   w.writeString(msg.version)
   w.writeMetadata(msg.metadata)
+  # THE GROUP BLOCK IS OMITTED, NOT EMPTY, WHEN THERE IS NO GROUP. The bytes
+  # are then exactly what a client from before session groups sends, which is
+  # what lets one sentence -- "no group means the interactive group" -- cover
+  # both, and what lets this encoder talk to an older daemon at all.
+  # THE SIZING BLOCK FOLLOWS THE GROUP BLOCK, so a registration that
+  # declares a project but names no group writes the group block with an
+  # empty name. Only a minor-9 daemon is ever sent the sizing block (the
+  # client checks), and it reads an empty group name followed by more bytes
+  # as "no group".
+  # THE CLASS BLOCK FOLLOWS THE SIZING BLOCK, so a registration that names a
+  # class writes both earlier blocks, empty where they say nothing (an empty
+  # group name, an empty project and entry point). Only a minor-12 daemon is
+  # ever sent it (the client checks), and it reads those empty blocks
+  # followed by a class as "no group, nothing declared, this class".
+  let classed = msg.group.className.len > 0
+  let sizing = msg.project.len > 0 or msg.entryPoint.len > 0 or classed
+  if msg.group.name.len > 0 or sizing:
+    w.writeString(msg.group.name)
+    w.writeBool(msg.group.priorityPresent)
+    w.writeU32(uint32(ord(msg.group.priority)))
+    w.writeBool(msg.group.cacheDeadlinePresent)
+    w.writeU64(msg.group.cacheDeadlineUnixMillis)
+  if sizing:
+    w.writeString(msg.project)
+    w.writeString(msg.entryPoint)
+  if classed:
+    w.writeString(msg.group.className)
   w.data
 
 proc decodeRegisterSession*(payload: string;
@@ -276,8 +562,91 @@ proc decodeRegisterSession*(payload: string;
   if not r.readString(name): return false
   if not r.readString(version): return false
   if not r.readMetadata(metadata): return false
+  var group = SessionGroupDeclaration(priority: sessionPriorityNormal)
+  var project = ""
+  var entryPoint = ""
+  var className = ""
+  if r.remaining != 0:
+    if not r.readString(group.name): return false
+    if not r.readBool(group.priorityPresent): return false
+    if not r.readSessionPriority(group.priority): return false
+    if not r.readBool(group.cacheDeadlinePresent): return false
+    if not r.readU64(group.cacheDeadlineUnixMillis): return false
+    if r.remaining != 0:
+      if not r.readString(project): return false
+      if not r.readString(entryPoint): return false
+      if project.len > MaxSizingDeclarationBytes or
+          entryPoint.len > MaxSizingDeclarationBytes:
+        return false
+      if r.remaining != 0:
+        if not r.readString(className): return false
+        # An empty class is not something the encoder writes, and a name
+        # outside the class-name rule (`classNameProblem`) is refused: the
+        # client library refuses to send one.
+        if classNameProblem(className).len > 0: return false
+      # A sizing block that declares nothing, with no class after it, is
+      # not something the encoder writes.
+      elif project.len == 0 and entryPoint.len == 0: return false
+    elif group.name.len == 0:
+      # A group block that names no group and carries no sizing block after
+      # it is not something the encoder writes, so it is a malformed frame
+      # rather than a roundabout "no group".
+      return false
+    if group.name.len == 0:
+      group = SessionGroupDeclaration(priority: sessionPriorityNormal)
+    group.className = className
   if r.remaining != 0: return false
-  msg = RegisterSessionMessage(name: name, version: version, metadata: metadata)
+  msg = RegisterSessionMessage(name: name, version: version, metadata: metadata,
+    group: group, project: project, entryPoint: entryPoint)
+  true
+
+proc encodeUpdateSessionGroup*(msg: UpdateSessionGroupMessage): string =
+  var w = writer()
+  w.writeString(msg.group)
+  w.writeBool(msg.priorityPresent)
+  w.writeU32(uint32(ord(msg.priority)))
+  w.writeU32(uint32(ord(msg.cacheDeadlineChange)))
+  w.writeU64(msg.cacheDeadlineUnixMillis)
+  w.data
+
+proc decodeUpdateSessionGroup*(payload: string;
+    msg: var UpdateSessionGroupMessage): bool =
+  var r = reader(payload)
+  var decoded: UpdateSessionGroupMessage
+  if not r.readString(decoded.group): return false
+  if not r.readBool(decoded.priorityPresent): return false
+  if not r.readSessionPriority(decoded.priority): return false
+  var change: uint32
+  if not r.readU32(change): return false
+  if change > uint32(ord(high(CacheDeadlineChange))): return false
+  decoded.cacheDeadlineChange = CacheDeadlineChange(int(change))
+  if not r.readU64(decoded.cacheDeadlineUnixMillis): return false
+  if r.remaining != 0: return false
+  msg = decoded
+  true
+
+proc encodeSessionGroupUpdated*(msg: SessionGroupUpdatedMessage): string =
+  var w = writer()
+  w.writeString(msg.group)
+  w.writeU64(msg.ownerUid)
+  w.writeU32(uint32(ord(msg.priority)))
+  w.writeBool(msg.cacheDeadlinePresent)
+  w.writeU64(msg.cacheDeadlineUnixMillis)
+  w.writeU32(msg.sessions)
+  w.data
+
+proc decodeSessionGroupUpdated*(payload: string;
+    msg: var SessionGroupUpdatedMessage): bool =
+  var r = reader(payload)
+  var decoded: SessionGroupUpdatedMessage
+  if not r.readString(decoded.group): return false
+  if not r.readU64(decoded.ownerUid): return false
+  if not r.readSessionPriority(decoded.priority): return false
+  if not r.readBool(decoded.cacheDeadlinePresent): return false
+  if not r.readU64(decoded.cacheDeadlineUnixMillis): return false
+  if not r.readU32(decoded.sessions): return false
+  if r.remaining != 0: return false
+  msg = decoded
   true
 
 proc encodeSessionRegistered*(msg: SessionRegisteredMessage): string =
@@ -340,6 +709,93 @@ proc readClientEstimate(r: var BinaryReader;
   estimate = ClientEstimate(supplied: supplied, memoryBytes: memoryBytes)
   true
 
+const WidthResizableBit = 1'u32
+  ## Bit 0 of a width block's flags. The other bits are reserved: a decoder
+  ## ignores them, so a later minor can add a flag an older daemon reads as
+  ## absent rather than as a malformed frame.
+const WidthAcceptsReclaimedBit = 2'u32
+  ## Bit 1: ``WidthRange.acceptsReclaimed`` (``ReclaimedGrantsMinor``).
+const WidthIoChoiceShift = 2'u32
+const WidthIoChoiceMask = 3'u32 shl WidthIoChoiceShift
+  ## Bits 2-3 of a width block's flags (`IoMinor`): who chose the I/O class.
+  ## 0 nobody, 1 declared, 2 learned `normal`, 3 learned `io-heavy`. An
+  ## older daemon ignores them, as it does every reserved flag.
+const DecisionReclaimedBit = 1'u32
+  ## Bit 0 of a decision's flags (the trailing block of a decision batch,
+  ## and the trailing word of ``LeaseGranted``): a reclaimed grant. Other
+  ## bits are reserved and ignored by the decoder.
+const DecisionMemoryCapBit = 2'u32
+  ## Bit 1 of a decision's flags (`MemoryCapMinor`): the decision carries a
+  ## memory-cap block, which follows the flags (after the flags word of
+  ## ``LeaseGranted``; after the batch's flags block, one block per flagged
+  ## decision in decision order). An older decoder ignores the bit but
+  ## refuses the bytes after it, which is why the daemon sets it only for a
+  ## client that announced `MemoryCapMinor` (`ClientMinorToken`).
+
+proc writeGrantMemoryCap(w: var BinaryWriter; cap: GrantMemoryCap) =
+  ## The grant's cap block: the cap, its basis, the command's largest
+  ## successful peak, the factor the daemon applied and the machine's memory
+  ## budget the cap was clamped to.
+  w.writeU64(cap.capBytes)
+  w.writeU8(uint8(ord(cap.basis)))
+  w.writeU64(cap.previousMaxBytes)
+  w.writeU32(cap.factorMilli)
+  w.writeU64(cap.budgetBytes)
+
+proc readGrantMemoryCap(r: var BinaryReader; cap: var GrantMemoryCap): bool =
+  ## Structural, plus the one fact about the bytes a client must be able to
+  ## rely on: a GRANT's basis is one the daemon decides (`learned`,
+  ## `declared`, `budget`). `run-size` and `run-lifted` are the launcher's
+  ## own and never come from a daemon; bytes naming one spell no grant.
+  var basisRaw: uint8
+  var decoded = GrantMemoryCap(known: true)
+  if not r.readU64(decoded.capBytes): return false
+  if not r.readU8(basisRaw): return false
+  if basisRaw notin [uint8(ord(mcbLearned)), uint8(ord(mcbDeclared)),
+      uint8(ord(mcbBudget))]:
+    return false
+  decoded.basis = MemoryCapBasis(int(basisRaw))
+  if not r.readU64(decoded.previousMaxBytes): return false
+  if not r.readU32(decoded.factorMilli): return false
+  if not r.readU64(decoded.budgetBytes): return false
+  cap = decoded
+  true
+
+proc writeWidthFields(w: var BinaryWriter; width: WidthRange) =
+  w.writeU32(width.minMilli)
+  w.writeU32(width.preferredMilli)
+  var flags = 0'u32
+  if width.resizable: flags = flags or WidthResizableBit
+  if width.acceptsReclaimed: flags = flags or WidthAcceptsReclaimedBit
+  let choice =
+    case width.ioChoice
+    of icNone: 0'u32
+    of icDeclared: 1'u32
+    of icLearned: (if width.learnedIoClass == ioNormal: 2'u32 else: 3'u32)
+  w.writeU32(flags or (choice shl WidthIoChoiceShift))
+
+proc readWidthFields(r: var BinaryReader; width: var WidthRange): bool =
+  ## Structural only. Whether the range is well formed (non-zero minimum,
+  ## minimum <= preferred) is the daemon's to answer with a diagnostic the
+  ## client can show, not a frame it cannot read.
+  var flags: uint32
+  if not r.readU32(width.minMilli): return false
+  if not r.readU32(width.preferredMilli): return false
+  if not r.readU32(flags): return false
+  width.present = true
+  width.resizable = (flags and WidthResizableBit) != 0'u32
+  width.acceptsReclaimed = (flags and WidthAcceptsReclaimedBit) != 0'u32
+  case (flags and WidthIoChoiceMask) shr WidthIoChoiceShift
+  of 1'u32: width.ioChoice = icDeclared
+  of 2'u32:
+    width.ioChoice = icLearned
+    width.learnedIoClass = ioNormal
+  of 3'u32:
+    width.ioChoice = icLearned
+    width.learnedIoClass = ioHeavy
+  else: width.ioChoice = icNone
+  true
+
 proc encodeLeaseRequest*(msg: LeaseRequestMessage): string =
   var w = writer()
   w.writeU64(msg.sessionId.value)
@@ -351,6 +807,8 @@ proc encodeLeaseRequest*(msg: LeaseRequestMessage): string =
   w.writeU32(uint32(ord(msg.purpose)))
   w.writeMetadata(msg.metadata)
   w.writeClientEstimate(msg.estimate)
+  if msg.width.present:
+    w.writeWidthFields(msg.width)
   w.data
 
 proc decodeLeaseRequest*(payload: string; msg: var LeaseRequestMessage): bool =
@@ -401,6 +859,12 @@ proc decodeLeaseRequest*(payload: string; msg: var LeaseRequestMessage): bool =
   var estimate = ClientEstimate(supplied: false, memoryBytes: 0'u64)
   if r.remaining != 0:
     if not r.readClientEstimate(estimate): return false
+  # The width block follows the estimate, optional for the same reason: a
+  # request from before negotiated widths ends here and asks for exactly
+  # its CPU field.
+  var width: WidthRange
+  if r.remaining != 0:
+    if not r.readWidthFields(width): return false
   if r.remaining != 0: return false
   msg = LeaseRequestMessage(
     sessionId: sessionId(id),
@@ -411,7 +875,8 @@ proc decodeLeaseRequest*(payload: string; msg: var LeaseRequestMessage): bool =
     priority: PriorityClass(int(priorityRaw)),
     purpose: LeasePurpose(int(purposeRaw)),
     metadata: metadata,
-    estimate: estimate
+    estimate: estimate,
+    width: width
   )
   true
 
@@ -470,12 +935,67 @@ proc readLeaseCandidate(r: var BinaryReader;
   )
   true
 
+proc encodeRequestSubLease*(msg: RequestSubLeaseMessage): string =
+  var w = writer()
+  w.writeU64(msg.sessionId.value)
+  w.writeU64(msg.parentLeaseId.value)
+  w.writeU64(msg.clientCandidateId)
+  w.writeString(msg.label)
+  w.writeBytes(msg.commandStatsId)
+  w.writeU32(msg.cpuMinMilli)
+  w.writeU32(msg.cpuPreferredMilli)
+  w.writeU64(msg.memoryBytes)
+  w.data
+
+proc decodeRequestSubLease*(payload: string;
+    msg: var RequestSubLeaseMessage): bool =
+  ## Structural decode only. Whether the range is well formed (non-zero
+  ## minimum, minimum <= preferred) is the daemon's to answer, with a
+  ## diagnostic the client can show, not a frame it cannot read.
+  var r = reader(payload)
+  var decoded: RequestSubLeaseMessage
+  var sessionRaw, parentRaw: uint64
+  if not r.readU64(sessionRaw): return false
+  if not r.readU64(parentRaw): return false
+  if not r.readU64(decoded.clientCandidateId): return false
+  if not r.readString(decoded.label): return false
+  if not r.readBytes(decoded.commandStatsId): return false
+  # Truncated, not refused, for the reason `decodeLeaseRequest` gives.
+  if decoded.commandStatsId.len > MaxCommandStatsIdBytes:
+    decoded.commandStatsId.setLen(MaxCommandStatsIdBytes)
+  if not r.readU32(decoded.cpuMinMilli): return false
+  if not r.readU32(decoded.cpuPreferredMilli): return false
+  if not r.readU64(decoded.memoryBytes): return false
+  if r.remaining != 0: return false
+  decoded.sessionId = sessionId(sessionRaw)
+  decoded.parentLeaseId = leaseId(parentRaw)
+  msg = decoded
+  true
+
 proc encodeCandidateOffer*(msg: CandidateOfferMessage): string =
   var w = writer()
   w.writeU64(msg.sessionId.value)
   w.writeU32(uint32(msg.candidates.len))
   for candidate in msg.candidates:
     w.writeLeaseCandidate(candidate)
+  # THE WIDTH BLOCK, after the last candidate: a list cannot carry a
+  # trailing field per element, so the ranges travel as one parallel list,
+  # written only when some candidate has one. Without it the offer is
+  # byte-identical to one from before ranges existed.
+  var anyRange = false
+  for candidate in msg.candidates:
+    if candidate.width.present:
+      anyRange = true
+  if anyRange:
+    w.writeU32(uint32(msg.candidates.len))
+    for candidate in msg.candidates:
+      if candidate.width.present:
+        w.writeWidthFields(candidate.width)
+      else:
+        # A fixed candidate in a ranged offer: its own CPU, both ends.
+        w.writeWidthFields(WidthRange(present: true,
+          minMilli: candidate.resources.cpu.value,
+          preferredMilli: candidate.resources.cpu.value))
   w.data
 
 proc decodeCandidateOffer*(payload: string;
@@ -490,6 +1010,14 @@ proc decodeCandidateOffer*(payload: string;
     var candidate: LeaseCandidate
     if not r.readLeaseCandidate(candidate): return false
     candidates.add(candidate)
+  if r.remaining != 0:
+    var widths: uint32
+    if not r.readU32(widths): return false
+    # One entry per candidate or the block is malformed: a shorter list
+    # would leave which candidate a range belongs to to guesswork.
+    if widths != count: return false
+    for i in 0 ..< candidates.len:
+      if not r.readWidthFields(candidates[i].width): return false
   if r.remaining != 0: return false
   msg = CandidateOfferMessage(sessionId: sessionId(sessionRaw),
       candidates: candidates)
@@ -505,6 +1033,27 @@ proc encodeLeaseDecisionBatch*(msg: LeaseDecisionBatchMessage): string =
     w.writeU32(uint32(ord(decision.kind)))
     w.writeResourceVector(decision.resources)
     w.writeDiagnostic(decision.diagnostic)
+  # THE FLAGS BLOCK, after the last decision, only when some decision is a
+  # reclaimed grant or carries a memory cap: a list cannot carry a trailing
+  # field per element, and without the block the batch is byte-identical to
+  # minor 7. The cap blocks follow it, one per decision whose flags say so,
+  # in decision order. Whether a decision carries a cap is the DAEMON's
+  # choice, made per connection (`DecisionMemoryCapBit`): this encoder
+  # writes whatever it is given.
+  var anyFlags = false
+  for decision in msg.decisions:
+    if decision.reclaimed or decision.memoryCap.known:
+      anyFlags = true
+  if anyFlags:
+    w.writeU32(uint32(msg.decisions.len))
+    for decision in msg.decisions:
+      var flags = 0'u32
+      if decision.reclaimed: flags = flags or DecisionReclaimedBit
+      if decision.memoryCap.known: flags = flags or DecisionMemoryCapBit
+      w.writeU32(flags)
+    for decision in msg.decisions:
+      if decision.memoryCap.known:
+        w.writeGrantMemoryCap(decision.memoryCap)
   w.data
 
 proc decodeLeaseDecisionBatch*(payload: string;
@@ -534,6 +1083,21 @@ proc decodeLeaseDecisionBatch*(payload: string;
       resources: resources,
       diagnostic: diagnostic
     ))
+  if r.remaining != 0:
+    var flagsCount: uint32
+    if not r.readU32(flagsCount): return false
+    # One entry per decision or the block is malformed: which decision a
+    # flag belongs to must not be guesswork.
+    if flagsCount != count: return false
+    var capped: seq[int] = @[]
+    for i in 0 ..< decisions.len:
+      var flags: uint32
+      if not r.readU32(flags): return false
+      decisions[i].reclaimed = (flags and DecisionReclaimedBit) != 0'u32
+      if (flags and DecisionMemoryCapBit) != 0'u32:
+        capped.add(i)
+    for i in capped:
+      if not r.readGrantMemoryCap(decisions[i].memoryCap): return false
   if r.remaining != 0: return false
   msg = LeaseDecisionBatchMessage(sessionId: sessionId(sessionRaw),
       decisions: decisions)
@@ -557,6 +1121,16 @@ proc encodeLeaseGranted*(msg: LeaseGrantedMessage): string =
   w.writeU64(msg.sessionId.value)
   w.writeU64(msg.leaseId.value)
   w.writeResourceVector(msg.resources)
+  # Only for a reclaimed grant (``ReclaimedGrantsMinor``) or one carrying a
+  # memory cap (``MemoryCapMinor``); otherwise the message is byte-identical
+  # to minor 7. The cap block follows the word.
+  var flags = 0'u32
+  if msg.reclaimed: flags = flags or DecisionReclaimedBit
+  if msg.memoryCap.known: flags = flags or DecisionMemoryCapBit
+  if flags != 0'u32:
+    w.writeU32(flags)
+  if msg.memoryCap.known:
+    w.writeGrantMemoryCap(msg.memoryCap)
   w.data
 
 proc decodeLeaseGranted*(payload: string; msg: var LeaseGrantedMessage): bool =
@@ -564,14 +1138,22 @@ proc decodeLeaseGranted*(payload: string; msg: var LeaseGrantedMessage): bool =
   var sessionRaw: uint64
   var leaseRaw: uint64
   var resources: ResourceVector
+  var flags = 0'u32
   if not r.readU64(sessionRaw): return false
   if not r.readU64(leaseRaw): return false
   if not r.readResourceVector(resources): return false
+  var memoryCap = GrantMemoryCap(known: false)
+  if r.remaining != 0:
+    if not r.readU32(flags): return false
+    if (flags and DecisionMemoryCapBit) != 0'u32:
+      if not r.readGrantMemoryCap(memoryCap): return false
   if r.remaining != 0: return false
   msg = LeaseGrantedMessage(
     sessionId: sessionId(sessionRaw),
     leaseId: leaseId(leaseRaw),
-    resources: resources
+    resources: resources,
+    reclaimed: (flags and DecisionReclaimedBit) != 0'u32,
+    memoryCap: memoryCap
   )
   true
 
@@ -769,19 +1351,243 @@ proc leaseFinishFromWire*(kindRaw, exitCode, signal: uint32;
     if signal == 0'u32:
       return "a crashed finish names no signal"
     finish = crashed(signal)
-  of lfOomKilled, lfTimedOut:
+  of lfOomKilled, lfTimedOut, lfCapExceeded:
     if exitCode != 0'u32 and signal != 0'u32:
       return "a kill was reported by two kinds of evidence at once"
     var kill: KillEvidence
     if not killEvidence(exitCode, signal, kill):
       return "a kill was reported beside exit status 0 and no signal"
     finish =
-      if kind == lfOomKilled: oomKilled(kill) else: timedOut(kill)
+      case kind
+      of lfOomKilled: oomKilled(kill)
+      of lfCapExceeded: capExceeded(kill)
+      else: timedOut(kill)
   of lfCancelled, lfLaunchFailed:
     if exitCode != 0'u32 or signal != 0'u32:
       return "work that never produced a verdict carries one"
     finish = if kind == lfCancelled: cancelled() else: launchFailed()
   ""
+
+const
+  finishBlockTotals = 1'u32
+  finishBlockProfile = 2'u32
+  finishBlockWantExpected = 4'u32
+    ## No fields: asks for the expected uncontended duration in the
+    ## acknowledgement (`PressureMinor`).
+  finishBlockMemoryProfile = 8'u32
+    ## The tree's memory profile (`SizingMinor`).
+  finishBlockIo = 16'u32
+    ## The tree's read and written bytes (`SizingMinor`).
+  finishBlockAfter = 32'u32
+    ## The lease ids this execution declared it waited on (`SizingMinor`).
+  finishBlockMemoryCap = 64'u32
+    ## The launcher's memory-cap block (`MemoryCapMinor`).
+  finishBlockIoProfile = 128'u32
+    ## The tree's I/O series and block-I/O wait (`IoMinor`).
+  finishBlockKnownBits = finishBlockTotals or finishBlockProfile or
+    finishBlockWantExpected or finishBlockMemoryProfile or finishBlockIo or
+    finishBlockAfter or finishBlockMemoryCap or finishBlockIoProfile
+  finishIoWaitKnownBit = 1'u8
+    ## The I/O section's flags byte: the wait was measured.
+  finishCapReachedBit = 1'u8
+  finishExceededAdvisoryBit = 2'u8
+  finishCapKnownFlags = finishCapReachedBit or finishExceededAdvisoryBit
+    ## The memory-cap block's flags byte. Unknown bits are refused, as the
+    ## presence bits are: a later flag arrives with a later minor, which a
+    ## client sends only to a daemon that announced it.
+
+proc writeFinishMemoryCap(w: var BinaryWriter; cap: FinishMemoryCap) =
+  w.writeU64(cap.capBytes)
+  w.writeU8(uint8(ord(cap.basis)))
+  w.writeU64(cap.treePeakBytes)
+  w.writeU8(uint8(ord(cap.peakSource)))
+  var flags = 0'u8
+  if cap.capReached: flags = flags or finishCapReachedBit
+  if cap.exceededAdvisory: flags = flags or finishExceededAdvisoryBit
+  w.writeU8(flags)
+
+proc readFinishMemoryCap(r: var BinaryReader; cap: var FinishMemoryCap): bool =
+  ## Structural: ordinals in range and no unknown flag. A block is present
+  ## only when a launcher enforced or measured a cap, so its basis is never
+  ## `none`: a launcher that applied no cap sends no block.
+  var basisRaw, sourceRaw, flags: uint8
+  var decoded = FinishMemoryCap(present: true)
+  if not r.readU64(decoded.capBytes): return false
+  if not r.readU8(basisRaw): return false
+  if basisRaw == uint8(ord(mcbNone)) or
+      basisRaw > uint8(ord(high(MemoryCapBasis))):
+    return false
+  decoded.basis = MemoryCapBasis(int(basisRaw))
+  if not r.readU64(decoded.treePeakBytes): return false
+  if not r.readU8(sourceRaw): return false
+  if sourceRaw > uint8(ord(high(MemoryPeakSource))): return false
+  decoded.peakSource = MemoryPeakSource(int(sourceRaw))
+  if not r.readU8(flags): return false
+  if (flags and not finishCapKnownFlags) != 0'u8: return false
+  decoded.capReached = (flags and finishCapReachedBit) != 0'u8
+  decoded.exceededAdvisory = (flags and finishExceededAdvisoryBit) != 0'u8
+  cap = decoded
+  true
+
+proc writeFinishTotalsBlock(w: var BinaryWriter; totals: FinishTotals;
+                            profile: CpuProfile; wantExpected: bool;
+                            sizing: FinishSizing; memoryCap: FinishMemoryCap) =
+  ## The optional trailing block of `LeaseFinished` (`FinishTotalsMinor`):
+  ## a u32 of presence bits, then the totals (bit 0) and the profile
+  ## (bit 1). Written only when there is something in it, so a finish with
+  ## neither is byte-identical to one from before the block existed -- and
+  ## a client talking to an older daemon passes neither (see
+  ## `runquota_client.finish`).
+  var bits = 0'u32
+  if totals.known: bits = bits or finishBlockTotals
+  if profile.present: bits = bits or finishBlockProfile
+  if wantExpected: bits = bits or finishBlockWantExpected
+  if sizing.memoryProfile.present: bits = bits or finishBlockMemoryProfile
+  if sizing.io.known: bits = bits or finishBlockIo
+  # A longer list is not sent at all (see `MaxAfterLeases`).
+  let sendsAfter = sizing.afterKnown and
+    sizing.afterLeases.len <= MaxAfterLeases
+  if sendsAfter: bits = bits or finishBlockAfter
+  if memoryCap.present: bits = bits or finishBlockMemoryCap
+  let sendsIo = sizing.ioProfile.present or sizing.ioProfile.waitKnown
+  if sendsIo: bits = bits or finishBlockIoProfile
+  if bits == 0'u32:
+    return
+  w.writeU32(bits)
+  if totals.known:
+    w.writeU64(totals.cpuUserMicros)
+    w.writeU64(totals.cpuSysMicros)
+    w.writeU64(totals.maxRssBytes)
+    w.writeU64(totals.majorPageFaults)
+    w.writeU64(totals.durationMillis)
+  if profile.present:
+    let count = min(profile.samples.len, MaxCpuProfileSamples)
+    w.writeU32(profile.intervalMillis)
+    w.writeU16(uint16(count))
+    for i in 0 ..< count:
+      w.writeU16(profile.samples[i])
+  # THE SIZING FIELDS FOLLOW, in bit order, so a reader that knows only the
+  # bits below them still reads the frame position-correctly up to here.
+  if sizing.memoryProfile.present:
+    let count = min(sizing.memoryProfile.samplesMiB.len, MaxCpuProfileSamples)
+    w.writeU32(sizing.memoryProfile.intervalMillis)
+    w.writeU16(uint16(count))
+    for i in 0 ..< count:
+      w.writeU16(sizing.memoryProfile.samplesMiB[i])
+  if sizing.io.known:
+    w.writeU64(sizing.io.readBytes)
+    w.writeU64(sizing.io.writeBytes)
+  if sendsAfter:
+    w.writeU16(uint16(sizing.afterLeases.len))
+    for id in sizing.afterLeases:
+      w.writeU64(id)
+  # The memory-cap block last, in bit order like the sizing fields.
+  if memoryCap.present:
+    w.writeFinishMemoryCap(memoryCap)
+  # THE I/O SECTION (`IoMinor`): the series (interval 0 and no samples when
+  # only the wait was measured), then the flags byte and the wait.
+  if sendsIo:
+    let present = sizing.ioProfile.present
+    let count =
+      if present: min(sizing.ioProfile.samplesKiB.len, MaxCpuProfileSamples)
+      else: 0
+    w.writeU32(if present: sizing.ioProfile.intervalMillis else: 0'u32)
+    w.writeU16(uint16(count))
+    for i in 0 ..< count:
+      w.writeU32(sizing.ioProfile.samplesKiB[i])
+    w.writeU8(if sizing.ioProfile.waitKnown: finishIoWaitKnownBit else: 0'u8)
+    w.writeU64(if sizing.ioProfile.waitKnown: sizing.ioProfile.waitMicros
+               else: 0'u64)
+
+proc readFinishTotalsBlock(r: var BinaryReader; totals: var FinishTotals;
+                           profile: var CpuProfile;
+                           wantExpected: var bool;
+                           sizing: var FinishSizing;
+                           memoryCap: var FinishMemoryCap): bool =
+  ## Reads the block `writeFinishTotalsBlock` wrote. Refuses unknown
+  ## presence bits, a profile with a zero interval, and a profile longer
+  ## than `MaxCpuProfileSamples`: a bound the sender is required to keep is
+  ## a bound the receiver checks, or a peer could make the store hold an
+  ## unbounded row.
+  var bits: uint32
+  if not r.readU32(bits): return false
+  if bits == 0'u32 or (bits and not finishBlockKnownBits) != 0'u32:
+    return false
+  wantExpected = (bits and finishBlockWantExpected) != 0'u32
+  if (bits and finishBlockTotals) != 0'u32:
+    totals.known = true
+    if not r.readU64(totals.cpuUserMicros): return false
+    if not r.readU64(totals.cpuSysMicros): return false
+    if not r.readU64(totals.maxRssBytes): return false
+    if not r.readU64(totals.majorPageFaults): return false
+    if not r.readU64(totals.durationMillis): return false
+  if (bits and finishBlockProfile) != 0'u32:
+    var interval: uint32
+    var count: uint16
+    if not r.readU32(interval): return false
+    if not r.readU16(count): return false
+    if interval == 0'u32 or count == 0'u16 or
+        int(count) > MaxCpuProfileSamples:
+      return false
+    profile = CpuProfile(intervalMillis: interval, samples: @[])
+    for i in 0 ..< int(count):
+      var value: uint16
+      if not r.readU16(value): return false
+      profile.samples.add(value)
+  if (bits and finishBlockMemoryProfile) != 0'u32:
+    var interval: uint32
+    var count: uint16
+    if not r.readU32(interval): return false
+    if not r.readU16(count): return false
+    if interval == 0'u32 or count == 0'u16 or
+        int(count) > MaxCpuProfileSamples:
+      return false
+    sizing.memoryProfile = MemoryProfile(intervalMillis: interval,
+      samplesMiB: @[])
+    for i in 0 ..< int(count):
+      var value: uint16
+      if not r.readU16(value): return false
+      sizing.memoryProfile.samplesMiB.add(value)
+  if (bits and finishBlockIo) != 0'u32:
+    sizing.io.known = true
+    if not r.readU64(sizing.io.readBytes): return false
+    if not r.readU64(sizing.io.writeBytes): return false
+  if (bits and finishBlockAfter) != 0'u32:
+    var count: uint16
+    if not r.readU16(count): return false
+    if int(count) > MaxAfterLeases: return false
+    sizing.afterKnown = true
+    sizing.afterLeases = @[]
+    for i in 0 ..< int(count):
+      var id: uint64
+      if not r.readU64(id): return false
+      sizing.afterLeases.add(id)
+  if (bits and finishBlockMemoryCap) != 0'u32:
+    if not r.readFinishMemoryCap(memoryCap): return false
+  if (bits and finishBlockIoProfile) != 0'u32:
+    # Bounded like the CPU profile; an interval without samples, or
+    # samples without an interval, is not a series anyone sent.
+    var interval: uint32
+    var count: uint16
+    if not r.readU32(interval): return false
+    if not r.readU16(count): return false
+    if int(count) > MaxCpuProfileSamples or
+        (interval == 0'u32) != (count == 0'u16):
+      return false
+    sizing.ioProfile = IoProfile(intervalMillis: interval, samplesKiB: @[])
+    for i in 0 ..< int(count):
+      var value: uint32
+      if not r.readU32(value): return false
+      sizing.ioProfile.samplesKiB.add(value)
+    var flags: uint8
+    var wait: uint64
+    if not r.readU8(flags): return false
+    if (flags and not finishIoWaitKnownBit) != 0'u8: return false
+    if not r.readU64(wait): return false
+    sizing.ioProfile.waitKnown = (flags and finishIoWaitKnownBit) != 0'u8
+    sizing.ioProfile.waitMicros =
+      if sizing.ioProfile.waitKnown: wait else: 0'u64
+  true
 
 type LeaseFinishedDecode* = enum
   ## What came of reading a ``LeaseFinished`` payload.
@@ -811,6 +1617,8 @@ proc encodeLeaseFinished*(msg: LeaseFinishedMessage): string =
   w.writeU64(msg.majorPageFaults)
   w.writeU32(msg.pressureEvents)
   w.writeDiagnostic(msg.diagnostic)
+  w.writeFinishTotalsBlock(msg.totals, msg.cpuProfile,
+    msg.wantExpectedDuration, msg.sizing, msg.memoryCap)
   w.data
 
 proc decodeLeaseFinished*(payload: string;
@@ -836,9 +1644,27 @@ proc decodeLeaseFinished*(payload: string;
   if not r.readU64(majorPageFaults): return lfdMalformedPayload
   if not r.readU32(pressureEvents): return lfdMalformedPayload
   if not r.readDiagnostic(diagnostic): return lfdMalformedPayload
+  # THE TOTALS BLOCK IS OPTIONAL (`FinishTotalsMinor`): an older client
+  # sends none, and its finish decodes with the totals not known.
+  var totals = FinishTotals(known: false)
+  var profile = noCpuProfile()
+  var wantExpected = false
+  var sizing = noFinishSizing()
+  var memoryCap = FinishMemoryCap(present: false)
+  if r.remaining != 0:
+    if not r.readFinishTotalsBlock(totals, profile, wantExpected, sizing,
+        memoryCap):
+      return lfdMalformedPayload
   if r.remaining != 0: return lfdMalformedPayload
   var finish: LeaseFinish
   if leaseFinishFromWire(kindRaw, exitCode, signal, finish).len > 0:
+    return lfdContradictoryFinish
+  # A CAP KILL NAMES A CAP. `lfCapExceeded` says the tree was killed by the
+  # cap its grant carried, and the block is where that cap and the peak
+  # that passed it are; without it the finish claims a breach of nothing,
+  # which is the same kind of unsupported conclusion the kill evidence rule
+  # refuses.
+  if finish.kind == lfCapExceeded and not memoryCap.present:
     return lfdContradictoryFinish
   msg = LeaseFinishedMessage(
     sessionId: sessionId(sessionRaw),
@@ -848,7 +1674,12 @@ proc decodeLeaseFinished*(payload: string;
     processCount: processCount,
     majorPageFaults: majorPageFaults,
     pressureEvents: pressureEvents,
-    diagnostic: diagnostic
+    diagnostic: diagnostic,
+    totals: totals,
+    cpuProfile: profile,
+    sizing: sizing,
+    wantExpectedDuration: wantExpected,
+    memoryCap: memoryCap
   )
   lfdOk
 
@@ -856,6 +1687,10 @@ proc encodeLeaseFinishedAck*(msg: LeaseFinishedAckMessage): string =
   var w = writer()
   w.writeU64(msg.sessionId.value)
   w.writeU64(msg.leaseId.value)
+  # The expected duration trails only when the finish asked for it, so an
+  # ack to a client that did not is byte-identical to minor 6's.
+  if msg.expectedKnown:
+    w.writeU64(msg.expectedUncontendedMillis)
   w.data
 
 proc decodeLeaseFinishedAck*(payload: string;
@@ -865,9 +1700,15 @@ proc decodeLeaseFinishedAck*(payload: string;
   var leaseRaw: uint64
   if not r.readU64(sessionRaw): return false
   if not r.readU64(leaseRaw): return false
+  var expectedKnown = false
+  var expected = 0'u64
+  if r.remaining != 0:
+    if not r.readU64(expected): return false
+    expectedKnown = true
   if r.remaining != 0: return false
   msg = LeaseFinishedAckMessage(sessionId: sessionId(sessionRaw),
-      leaseId: leaseId(leaseRaw))
+      leaseId: leaseId(leaseRaw), expectedKnown: expectedKnown,
+      expectedUncontendedMillis: expected)
   true
 
 proc encodeStatus*(msg: DaemonStatusMessage): string =
@@ -1741,3 +2582,281 @@ proc retirementWord*(decision: RetirementDecision): string =
   of retirementCurrent: "current"
   of retirementRefused: "refused"
   of retirementManaged: "managed"
+  of retirementDeclined: "declined"
+
+proc encodeLeaseGrowRequest*(msg: LeaseGrowRequestMessage): string =
+  var w = writer()
+  w.writeU64(msg.sessionId.value)
+  w.writeU64(msg.leaseId.value)
+  w.writeU32(msg.cpuWantedMilli)
+  w.data
+
+proc decodeLeaseGrowRequest*(payload: string;
+                             msg: var LeaseGrowRequestMessage): bool =
+  var r = reader(payload)
+  var sessionRaw, leaseRaw: uint64
+  var wanted: uint32
+  if not r.readU64(sessionRaw): return false
+  if not r.readU64(leaseRaw): return false
+  if not r.readU32(wanted): return false
+  if r.remaining != 0: return false
+  msg = LeaseGrowRequestMessage(sessionId: sessionId(sessionRaw),
+    leaseId: leaseId(leaseRaw), cpuWantedMilli: wanted)
+  true
+
+proc encodeLeaseResized*(msg: LeaseResizedMessage): string =
+  var w = writer()
+  w.writeU64(msg.sessionId.value)
+  w.writeU64(msg.leaseId.value)
+  w.writeU32(msg.cpuCurrentMilli)
+  w.data
+
+proc decodeLeaseResized*(payload: string;
+                         msg: var LeaseResizedMessage): bool =
+  var r = reader(payload)
+  var sessionRaw, leaseRaw: uint64
+  var current: uint32
+  if not r.readU64(sessionRaw): return false
+  if not r.readU64(leaseRaw): return false
+  if not r.readU32(current): return false
+  if r.remaining != 0: return false
+  msg = LeaseResizedMessage(sessionId: sessionId(sessionRaw),
+    leaseId: leaseId(leaseRaw), cpuCurrentMilli: current)
+  true
+
+proc encodeLeaseResize*(msg: LeaseResizeMessage): string =
+  var w = writer()
+  w.writeU64(msg.sessionId.value)
+  w.writeU64(msg.leaseId.value)
+  w.writeU32(msg.cpuTargetMilli)
+  w.writeU32(msg.cpuChargedMilli)
+  w.data
+
+proc decodeLeaseResize*(payload: string; msg: var LeaseResizeMessage): bool =
+  var r = reader(payload)
+  var sessionRaw, leaseRaw: uint64
+  var target, charged: uint32
+  if not r.readU64(sessionRaw): return false
+  if not r.readU64(leaseRaw): return false
+  if not r.readU32(target): return false
+  if not r.readU32(charged): return false
+  if r.remaining != 0: return false
+  msg = LeaseResizeMessage(sessionId: sessionId(sessionRaw),
+    leaseId: leaseId(leaseRaw), cpuTargetMilli: target,
+    cpuChargedMilli: charged)
+  true
+
+# ---------------------------------------------------------------------------
+# Build-wait pressure (`PressureMinor`)
+# ---------------------------------------------------------------------------
+
+const pressureQueueOnlyBit = 1'u32
+  ## Bit 0 of a report's flags. The other bits are reserved and ignored, so
+  ## a later minor can add a flag an older daemon reads as absent.
+
+proc encodePressureReport*(msg: PressureReportMessage): string =
+  ## At most ``MaxPressureWaitsPerReport`` waits are written; the caller
+  ## keeps the rest for its next report.
+  var w = writer()
+  w.writeU64(msg.sessionId.value)
+  w.writeU32(if msg.queueOnly: pressureQueueOnlyBit else: 0'u32)
+  w.writeU64(msg.wallMicros)
+  w.writeU64(msg.someMicros)
+  w.writeU64(msg.fullMicros)
+  let count = min(msg.waits.len, MaxPressureWaitsPerReport)
+  w.writeU32(uint32(count))
+  for i in 0 ..< count:
+    w.writeU64(msg.waits[i].startedAtUnixMillis)
+    w.writeU64(msg.waits[i].lengthMillis)
+    w.writeU8(uint8(ord(msg.waits[i].kind)))
+  w.data
+
+proc decodePressureReport*(payload: string;
+                           msg: var PressureReportMessage): bool =
+  ## Structural. Refuses more than ``MaxPressureWaitsPerReport`` waits, a
+  ## wait kind this side does not know, and trailing bytes. The figures
+  ## themselves are clamped by the daemon, not here: a decoder cannot know
+  ## how long the session has been connected.
+  var r = reader(payload)
+  var sessionRaw, wall, some, full: uint64
+  var flags, count: uint32
+  if not r.readU64(sessionRaw): return false
+  if not r.readU32(flags): return false
+  if not r.readU64(wall): return false
+  if not r.readU64(some): return false
+  if not r.readU64(full): return false
+  if not r.readU32(count): return false
+  if count > uint32(MaxPressureWaitsPerReport): return false
+  var waits = newSeqOfCap[PressureWait](int(count))
+  for i in 0 ..< int(count):
+    var started, length: uint64
+    var kind: uint8
+    if not r.readU64(started): return false
+    if not r.readU64(length): return false
+    if not r.readU8(kind): return false
+    if int(kind) > ord(high(PressureWaitKind)): return false
+    waits.add(PressureWait(startedAtUnixMillis: started,
+      lengthMillis: length, kind: PressureWaitKind(int(kind))))
+  if r.remaining != 0: return false
+  msg = PressureReportMessage(sessionId: sessionId(sessionRaw),
+    queueOnly: (flags and pressureQueueOnlyBit) != 0'u32,
+    wallMicros: wall, someMicros: some, fullMicros: full, waits: waits)
+  true
+
+proc encodeQueryPressure*(msg: QueryPressureMessage): string =
+  var w = writer()
+  w.writeU8(uint8(ord(msg.scope)))
+  w.writeString(msg.groupName)
+  w.data
+
+proc decodeQueryPressure*(payload: string;
+                          msg: var QueryPressureMessage): bool =
+  var r = reader(payload)
+  var scope: uint8
+  var name: string
+  if not r.readU8(scope): return false
+  if int(scope) > ord(high(PressureScope)): return false
+  if not r.readString(name): return false
+  if r.remaining != 0: return false
+  msg = QueryPressureMessage(scope: PressureScope(int(scope)), groupName: name)
+  true
+
+proc encodePressureAnswer*(msg: PressureAnswerMessage): string =
+  var w = writer()
+  w.writeString(msg.json)
+  w.data
+
+proc decodePressureAnswer*(payload: string;
+                           msg: var PressureAnswerMessage): bool =
+  var r = reader(payload)
+  var json: string
+  if not r.readString(json): return false
+  if r.remaining != 0: return false
+  msg = PressureAnswerMessage(json: json)
+  true
+
+proc encodeQuerySizing*(msg: QuerySizingMessage): string =
+  var w = writer()
+  w.writeU8(uint8(ord(msg.what)))
+  w.writeString(msg.project)
+  w.writeString(msg.entryPoint)
+  let count = min(msg.cpus.len, MaxSizingCpuCounts)
+  w.writeU16(uint16(count))
+  for i in 0 ..< count:
+    w.writeU32(msg.cpus[i])
+  w.writeU32(msg.quantilePpm)
+  w.writeU64(msg.sinceMillis)
+  var flags = 0'u8
+  if msg.allProfiles: flags = flags or 1'u8
+  if msg.allUsers: flags = flags or 2'u8
+  w.writeU8(flags)
+  w.writeU8(uint8(ord(msg.redaction)))
+  w.writeU32(msg.offset)
+  w.data
+
+proc decodeQuerySizing*(payload: string; msg: var QuerySizingMessage): bool =
+  ## Structural only: whether a project was named where one is needed, and
+  ## whether each N is usable, is the daemon's to answer with a diagnostic.
+  var r = reader(payload)
+  var decoded: QuerySizingMessage
+  var whatRaw, flags, redactionRaw: uint8
+  var count: uint16
+  if not r.readU8(whatRaw): return false
+  if whatRaw > uint8(ord(high(SizingWhat))): return false
+  decoded.what = SizingWhat(int(whatRaw))
+  if not r.readString(decoded.project): return false
+  if not r.readString(decoded.entryPoint): return false
+  if decoded.project.len > MaxSizingDeclarationBytes or
+      decoded.entryPoint.len > MaxSizingDeclarationBytes:
+    return false
+  if not r.readU16(count): return false
+  if int(count) > MaxSizingCpuCounts: return false
+  for _ in 0 ..< int(count):
+    var n: uint32
+    if not r.readU32(n): return false
+    decoded.cpus.add(n)
+  if not r.readU32(decoded.quantilePpm): return false
+  if decoded.quantilePpm > 1_000_000'u32: return false
+  if not r.readU64(decoded.sinceMillis): return false
+  if not r.readU8(flags): return false
+  if (flags and not 3'u8) != 0'u8: return false
+  decoded.allProfiles = (flags and 1'u8) != 0'u8
+  decoded.allUsers = (flags and 2'u8) != 0'u8
+  if not r.readU8(redactionRaw): return false
+  if redactionRaw > uint8(ord(high(SizingRedaction))): return false
+  decoded.redaction = SizingRedaction(int(redactionRaw))
+  if not r.readU32(decoded.offset): return false
+  if r.remaining != 0: return false
+  msg = decoded
+  true
+
+proc encodeSizingAnswer*(msg: SizingAnswerMessage): string =
+  var w = writer()
+  w.writeString(msg.json)
+  w.data
+
+proc decodeSizingAnswer*(payload: string; msg: var SizingAnswerMessage): bool =
+  var r = reader(payload)
+  if not r.readString(msg.json): return false
+  r.remaining == 0
+
+# ---------------------------------------------------------------------------
+# Declared memory growth (`MemoryCapMinor`)
+# ---------------------------------------------------------------------------
+
+proc encodeExpectGrowth*(msg: ExpectGrowthMessage): string =
+  var w = writer()
+  w.writeBytes(msg.commandStatsId)
+  w.writeU8(uint8(ord(msg.action)))
+  w.writeU64(msg.sizeBytes)
+  w.data
+
+proc decodeExpectGrowth*(payload: string; msg: var ExpectGrowthMessage): bool =
+  ## Structural. An over-long command id is NOT truncated here, unlike a
+  ## lease request's: there it is a grouping hint, here it names the row a
+  ## declaration is written to, and a truncated id would declare growth for
+  ## a different command. The daemon refuses it with a diagnostic.
+  var r = reader(payload)
+  var decoded: ExpectGrowthMessage
+  var actionRaw: uint8
+  if not r.readBytes(decoded.commandStatsId): return false
+  if not r.readU8(actionRaw): return false
+  if actionRaw > uint8(ord(high(ExpectGrowthAction))): return false
+  decoded.action = ExpectGrowthAction(int(actionRaw))
+  if not r.readU64(decoded.sizeBytes): return false
+  if r.remaining != 0: return false
+  msg = decoded
+  true
+
+proc encodeGrowthExpectation*(msg: GrowthExpectationMessage): string =
+  var w = writer()
+  w.writeBool(msg.found)
+  w.writeU64(msg.maxObservedPeakBytes)
+  w.writeU64(msg.declaredCapBytes)
+  w.writeU64(msg.declaredByUid)
+  w.writeU64(msg.declaredUnixMillis)
+  w.writeU64(msg.lastBreachCapBytes)
+  w.writeU64(msg.lastBreachPeakBytes)
+  w.writeU64(msg.lastBreachUnixMillis)
+  w.writeU64(msg.conservativeMemoryBytes)
+  w.writeU32(msg.factorMilli)
+  w.data
+
+proc decodeGrowthExpectation*(payload: string;
+    msg: var GrowthExpectationMessage): bool =
+  var r = reader(payload)
+  var decoded: GrowthExpectationMessage
+  if not r.readBool(decoded.found): return false
+  if not r.readU64(decoded.maxObservedPeakBytes): return false
+  if not r.readU64(decoded.declaredCapBytes): return false
+  if not r.readU64(decoded.declaredByUid): return false
+  if not r.readU64(decoded.declaredUnixMillis): return false
+  if not r.readU64(decoded.lastBreachCapBytes): return false
+  if not r.readU64(decoded.lastBreachPeakBytes): return false
+  if not r.readU64(decoded.lastBreachUnixMillis): return false
+  if not r.readU64(decoded.conservativeMemoryBytes): return false
+  if not r.readU32(decoded.factorMilli): return false
+  if r.remaining != 0: return false
+  msg = decoded
+  true
+

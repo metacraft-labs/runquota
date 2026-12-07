@@ -2,14 +2,12 @@
 ## process, with the host and hardware dimension, ambient load, and a
 ## registry for product-owned extension tables.
 ##
-## Normative specification:
-## ``reprobuild-specs/RunQuota-Observation-Store.md``. Repository posture:
-## ``docs/database.md``.
+## Repository posture: ``docs/database.md``.
 ##
 ## Two rules shape every entry point below.
 ##
 ## * **Degrade, never fail (OS-4).** Nothing here raises. A missing
-##   ``sqlite3``, a corrupt file, an unwritable directory, or a database
+##   SQLite library, a corrupt file, an unwritable directory, or a database
 ##   written by a newer RunQuota all produce a store whose ``status`` is not
 ##   ``ssOpen`` and whose ``report`` says why. Callers check
 ##   ``captureEnabled`` and carry on; a build or a test run MUST NOT fail
@@ -25,7 +23,8 @@ import ./hardware, ./ids, ./schema, ./sqlite_cli, ./types
 export types
 export ids
 export hardware
-export schema.spineSchemaVersion, schema.spineTableNames
+export schema.spineSchemaVersion, schema.spineTableNames,
+  schema.cpuProfileTable, schema.memoryProfileTable
 
 const libraryName* = "runquota_observation_store"
 
@@ -40,12 +39,12 @@ type
       ## problem; it does not turn capture off.
     registryReads*: int64
       ## How many times the extension registry has been read FROM THE
-      ## DATABASE, which means how many `sqlite3` processes were spawned to
+      ## DATABASE, which means how many registry reads were made to
       ## answer "what does this store know about this extension".
       ##
       ## IT IS A COUNTER BECAUSE THE DEFECT IT BOUNDS IS INVISIBLE
       ## OTHERWISE. Reading the registry once per declaration is the design;
-      ## reading it once per extension ROW is a subprocess spawn per
+      ## reading it once per extension ROW is a database read per
       ## observed execution, and the two produce byte-identical stores. Only
       ## a count can tell them apart from outside the daemon, and the
       ## regression test asserts on this rather than on a stopwatch.
@@ -110,7 +109,7 @@ proc integrityDetail(path: string): string =
   let outcome = runSqlite(path, "pragma quick_check;")
   if not outcome.ok:
     let detail = outcome.error.strip()
-    return if detail.len > 0: detail else: "sqlite3 exited " & $outcome.exitCode
+    return if detail.len > 0: detail else: "quick_check failed"
   let text = outcome.output.strip()
   if text != "ok":
     return "quick_check reported: " & text
@@ -181,8 +180,8 @@ proc openObservationStore*(path: string; createParent = true): ObservationStore 
     return
   if not sqliteToolAvailable():
     result.degrade(ssNoSqliteTool,
-      "runquota observation store " & path & ": the '" & sqliteTool &
-        "' tool is not on PATH; capture disabled")
+      "runquota observation store " & path & ": " & sqliteLibraryReport() &
+        "; capture disabled")
     return
   let parent = path.parentDir
   if parent.len > 0 and not dirExists(parent) and not createParent:
@@ -261,14 +260,16 @@ proc backupTo*(store: ObservationStore; destination: string): bool =
   runSqlite(store.path, "vacuum into " & encodeText(destination) & ";").ok
 
 # ---------------------------------------------------------------------------
-# Encoding helpers for optional columns
+# Values. Every row value is BOUND to its statement, never spliced into SQL
+# text: the rows are observations clients reported, and a value that never
+# becomes SQL cannot be read as SQL.
 # ---------------------------------------------------------------------------
 
-proc encodeOptText(value: Option[string]): string =
-  if value.isNone: "null" else: encodeText(value.get)
+proc optText(value: Option[string]): SqlValue =
+  if value.isNone: sqlNull() else: sqlText(value.get)
 
-proc encodeOptInt(value: Option[int64]): string =
-  if value.isNone: "null" else: encodeInt(value.get)
+proc optInt(value: Option[int64]): SqlValue =
+  if value.isNone: sqlNull() else: sqlInt(value.get)
 
 proc decodeOptText(field: string): Option[string] =
   if field.isNullField: none(string) else: some(decodeText(field))
@@ -294,7 +295,7 @@ const
     "run_id", "host_id", "tool", "tool_version", "invocation_kind",
     "started_at_unix_millis", "finished_at_unix_millis", "exit_status",
     "workspace_id", "profile", "git_commit", "git_branch",
-    "capture_completeness", "dropped_observations"]
+    "capture_completeness", "dropped_observations", "project", "entry_point"]
 
   executionColumns = [
     "execution_id", "host_id", "host_profile_id", "run_id",
@@ -303,7 +304,8 @@ const
     "termination", "attempt", "retry_of", "peak_rss_bytes",
     "cpu_user_millis", "cpu_sys_millis", "max_processes",
     "major_page_faults", "io_read_bytes", "io_write_bytes",
-    "capture_completeness", "dropped_observations", "owner_uid"]
+    "capture_completeness", "dropped_observations", "owner_uid",
+    "requested_at_unix_millis", "cpu_granted_milli", "after_execution_ids"]
 
   ambientColumns = [
     "host_id", "sampled_at_unix_millis", "cpu_busy_pct",
@@ -314,61 +316,89 @@ const
     "extension_id", "schema_version", "owner", "table_name",
     "registered_at_unix_millis"]
 
+proc placeholders(count: int): string =
+  for i in 0 ..< count:
+    if i > 0:
+      result.add(", ")
+    result.add("?")
+
+proc insertBound(table: string; columns: openArray[string];
+                 values: openArray[SqlValue]; verb = "insert"): BoundStatement =
+  bound(verb & " into " & table & " (" & columns.join(", ") & ") values (" &
+    placeholders(values.len) & ")", values)
+
 proc insertStatement(table: string; columns: openArray[string];
-                     values: openArray[string]): string =
-  "insert into " & table & " (" & columns.join(", ") & ") values (" &
-    values.join(", ") & ");"
+                     values: openArray[SqlValue]): string =
+  ## The byte form (``encodeBound``) of one insert with bound values.
+  encodeBound(insertBound(table, columns, values))
 
-proc hostValues(row: HostRow): seq[string] =
-  @[encodeText(row.hostId), encodeInt(row.createdAtUnixMillis),
-    encodeText(row.lastBootId)]
+proc hostValues(row: HostRow): seq[SqlValue] =
+  @[sqlText(row.hostId), sqlInt(row.createdAtUnixMillis),
+    sqlText(row.lastBootId)]
 
-proc hostProfileValues(row: HostProfileRow): seq[string] =
-  @[encodeText(row.hostId), encodeText(row.profileId),
-    encodeText(row.profileHash), encodeInt(row.validFromUnixMillis),
-    encodeOptInt(row.validToUnixMillis), encodeText(row.cpuModel),
-    encodeInt(row.physicalCores), encodeInt(row.logicalCores),
-    encodeInt(row.ramBytes), encodeInt(row.swapBytes),
-    encodeText($row.diskClass), encodeText(row.fsType), encodeText(row.arch),
-    encodeText(row.os), encodeText(row.osVersion),
-    encodeText(row.kernelVersion), encodeText(row.virtualization),
-    encodeText(row.cpuShareGroup)]
+proc hostProfileValues(row: HostProfileRow): seq[SqlValue] =
+  @[sqlText(row.hostId), sqlText(row.profileId),
+    sqlText(row.profileHash), sqlInt(row.validFromUnixMillis),
+    optInt(row.validToUnixMillis), sqlText(row.cpuModel),
+    sqlInt(row.physicalCores), sqlInt(row.logicalCores),
+    sqlInt(row.ramBytes), sqlInt(row.swapBytes),
+    sqlText($row.diskClass), sqlText(row.fsType), sqlText(row.arch),
+    sqlText(row.os), sqlText(row.osVersion),
+    sqlText(row.kernelVersion), sqlText(row.virtualization),
+    sqlText(row.cpuShareGroup)]
 
-proc runValues(row: RunRow): seq[string] =
-  @[encodeText(row.runId), encodeText(row.hostId), encodeText(row.tool),
-    encodeText(row.toolVersion), encodeText(row.invocationKind),
-    encodeInt(row.startedAtUnixMillis),
-    encodeOptInt(row.finishedAtUnixMillis), encodeOptInt(row.exitStatus),
-    encodeOptText(row.workspaceId), encodeOptText(row.profile),
-    encodeOptText(row.gitCommit), encodeOptText(row.gitBranch),
-    encodeText($row.captureCompleteness), encodeInt(row.droppedObservations)]
+proc runValues(row: RunRow): seq[SqlValue] =
+  @[sqlText(row.runId), sqlText(row.hostId), sqlText(row.tool),
+    sqlText(row.toolVersion), sqlText(row.invocationKind),
+    sqlInt(row.startedAtUnixMillis),
+    optInt(row.finishedAtUnixMillis), optInt(row.exitStatus),
+    optText(row.workspaceId), optText(row.profile),
+    optText(row.gitCommit), optText(row.gitBranch),
+    sqlText($row.captureCompleteness), sqlInt(row.droppedObservations),
+    optText(row.project), optText(row.entryPoint)]
 
-proc executionValues(row: ExecutionRow): seq[string] =
-  @[encodeText(row.executionId), encodeText(row.hostId),
-    encodeOptText(row.hostProfileId), encodeText(row.runId),
-    encodeText(row.commandStatsId), encodeOptInt(row.leaseId),
-    encodeInt(row.startedAtUnixMillis), encodeInt(row.finishedAtUnixMillis),
-    encodeInt(row.durationMillis), encodeInt(row.exitStatus),
-    encodeText($row.termination), encodeInt(row.attempt),
-    encodeOptText(row.retryOf), encodeInt(row.peakRssBytes),
-    encodeOptInt(row.cpuUserMillis), encodeOptInt(row.cpuSysMillis),
-    encodeInt(row.maxProcesses), encodeInt(row.majorPageFaults),
-    encodeOptInt(row.ioReadBytes), encodeOptInt(row.ioWriteBytes),
-    encodeText($row.captureCompleteness), encodeInt(row.droppedObservations),
-    encodeOptInt(row.ownerUid)]
+proc afterText*(ids: Option[seq[string]]): Option[string] =
+  ## ``executions.after_execution_ids``: comma-separated, '' for a declared
+  ## empty list, NULL for none declared. Execution ids are opaque and never
+  ## contain a comma (``ids.opaqueId``).
+  if ids.isNone: none(string) else: some(ids.get.join(","))
 
-proc ambientValues(row: AmbientSampleRow): seq[string] =
-  @[encodeText(row.hostId), encodeInt(row.sampledAtUnixMillis),
-    encodeFloat(row.cpuBusyPct), encodeInt(row.memAvailableBytes),
-    encodeFloat(row.swapInRate), encodeFloat(row.ioQueueDepth),
-    encodeFloat(row.loadAvg1m), encodeFloat(row.selfCpuPct),
-    encodeInt(row.selfRssBytes), encodeFloat(row.foreignCpuPct),
-    encodeInt(row.foreignRssBytes)]
+proc parseAfterText*(text: Option[string]): Option[seq[string]] =
+  if text.isNone:
+    return none(seq[string])
+  var ids: seq[string] = @[]
+  for part in text.get.split(','):
+    if part.len > 0:
+      ids.add(part)
+  some(ids)
 
-proc extensionValues(row: ExtensionRegistryRow): seq[string] =
-  @[encodeText(row.extensionId), encodeInt(row.schemaVersion),
-    encodeText(row.owner), encodeText(row.tableName),
-    encodeInt(row.registeredAtUnixMillis)]
+proc executionValues(row: ExecutionRow): seq[SqlValue] =
+  @[sqlText(row.executionId), sqlText(row.hostId),
+    optText(row.hostProfileId), sqlText(row.runId),
+    sqlText(row.commandStatsId), optInt(row.leaseId),
+    sqlInt(row.startedAtUnixMillis), sqlInt(row.finishedAtUnixMillis),
+    sqlInt(row.durationMillis), sqlInt(row.exitStatus),
+    sqlText($row.termination), sqlInt(row.attempt),
+    optText(row.retryOf), sqlInt(row.peakRssBytes),
+    optInt(row.cpuUserMillis), optInt(row.cpuSysMillis),
+    sqlInt(row.maxProcesses), sqlInt(row.majorPageFaults),
+    optInt(row.ioReadBytes), optInt(row.ioWriteBytes),
+    sqlText($row.captureCompleteness), sqlInt(row.droppedObservations),
+    optInt(row.ownerUid), optInt(row.requestedAtUnixMillis),
+    optInt(row.cpuGrantedMilli), optText(afterText(row.afterExecutionIds))]
+
+proc ambientValues(row: AmbientSampleRow): seq[SqlValue] =
+  @[sqlText(row.hostId), sqlInt(row.sampledAtUnixMillis),
+    sqlFloat(row.cpuBusyPct), sqlInt(row.memAvailableBytes),
+    sqlFloat(row.swapInRate), sqlFloat(row.ioQueueDepth),
+    sqlFloat(row.loadAvg1m), sqlFloat(row.selfCpuPct),
+    sqlInt(row.selfRssBytes), sqlFloat(row.foreignCpuPct),
+    sqlInt(row.foreignRssBytes)]
+
+proc extensionValues(row: ExtensionRegistryRow): seq[SqlValue] =
+  @[sqlText(row.extensionId), sqlInt(row.schemaVersion),
+    sqlText(row.owner), sqlText(row.tableName),
+    sqlInt(row.registeredAtUnixMillis)]
 
 proc isRejection(error: string): bool =
   ## A row the schema refused, as opposed to a store that has stopped
@@ -376,6 +406,17 @@ proc isRejection(error: string): bool =
   ## capture for everyone else; the second must.
   let lowered = error.toLowerAscii
   "constraint" in lowered or "datatype mismatch" in lowered
+
+proc isContention*(error: string): bool =
+  ## SQLite gave up waiting for another writer (``SQLITE_BUSY``, "database
+  ## is locked", after the 5 s busy timeout) or hit a table lock. The store
+  ## is healthy; somebody else -- above all a retention delete -- held the
+  ## write lock for longer than the caller could wait. That is a transient
+  ## condition of THIS statement, not a verdict on the file: the caller
+  ## gets ``false`` and ``lastError`` and may retry, and capture stays on
+  ## for everyone else (OS-4 degrades a store that cannot be written, not
+  ## one that was busy).
+  "is locked" in error.toLowerAscii
 
 proc execute(store: ObservationStore; sql: string): bool =
   ## Runs ``sql`` when capture is enabled. Never raises. A store that has
@@ -386,7 +427,8 @@ proc execute(store: ObservationStore; sql: string): bool =
   let outcome = runSqlite(store.path, sql)
   if not outcome.ok:
     store.lastError = outcome.error.strip()
-    if not isRejection(store.lastError):
+    if not isRejection(store.lastError) and
+        not isContention(store.lastError):
       store.degrade(ssUnwritable,
         "runquota observation store " & store.path & ": write failed (" &
           store.lastError & "); capture disabled")
@@ -418,24 +460,53 @@ proc registerExtension*(store: ObservationStore;
     extensionValues(row)))
 
 proc runInsertStatement*(row: RunRow): string =
-  ## One run's insert, on its own. ``insert or ignore`` because several
+  ## One run's insert, on its own, in the byte form of a bound statement
+  ## (``sqlite_inproc.encodeBound``). ``insert or ignore`` because several
   ## executions share a run and the row may already exist.
   ##
   ## Exposed per-row because the background writer's queue holds BYTES rather
   ## than rows -- see the note at the head of ``writer.nim`` -- so the
   ## statement is composed on the thread that recorded the observation.
-  "insert or ignore into runs (" & runColumns.join(", ") & ") values (" &
-    runValues(row).join(", ") & ");"
+  encodeBound(insertBound("runs", runColumns, runValues(row),
+    verb = "insert or ignore"))
+
+proc cpuProfileBytes*(samples: openArray[uint16]): string =
+  ## The ``samples`` column: little-endian u16, as the blob's bytes.
+  for value in samples:
+    result.add(char(value and 0xff'u16))
+    result.add(char(value shr 8))
 
 proc executionInsertStatement*(row: ExecutionRow): string =
-  ## One execution's insert. Same reason as ``runInsertStatement``.
-  insertStatement("executions", executionColumns, executionValues(row))
+  ## One execution's insert, and its CPU profile's when it has one, in the
+  ## byte form. Same reason as ``runInsertStatement``.
+  ##
+  ## THE PROFILE TRAVELS IN THE SAME QUEUE ENTRY, so the writer queues,
+  ## counts and commits the pair as one observation: a profile can never
+  ## reach the store without its execution, and its foreign key is
+  ## satisfied by the statement before it.
+  result = insertStatement("executions", executionColumns, executionValues(row))
+  if row.cpuProfileIntervalMillis > 0 and row.cpuProfileSamples.len > 0:
+    result.add(insertStatement(cpuProfileTable,
+      ["host_id", "execution_id", "interval_ms", "samples", "source"],
+      [sqlText(row.hostId), sqlText(row.executionId),
+       sqlInt(row.cpuProfileIntervalMillis),
+       sqlBlob(cpuProfileBytes(row.cpuProfileSamples)),
+       sqlText("client-tree")]))
+  # THE MEMORY PROFILE IN THE SAME ENTRY, for the same reason (schema 8).
+  if row.memoryProfileIntervalMillis > 0 and row.memoryProfileSamples.len > 0:
+    result.add(insertStatement(memoryProfileTable,
+      ["host_id", "execution_id", "interval_ms", "samples", "source"],
+      [sqlText(row.hostId), sqlText(row.executionId),
+       sqlInt(row.memoryProfileIntervalMillis),
+       sqlBlob(cpuProfileBytes(row.memoryProfileSamples)),
+       sqlText("client-tree")]))
 
 proc batchStatement*(runs: openArray[RunRow];
                      executions: openArray[ExecutionRow];
                      extensionInserts: openArray[string] = []): string =
-  ## One transaction for a drained queue. ``insert or ignore`` for runs
-  ## because several executions share a run and the row may already exist.
+  ## A drained queue's statements, in the byte form, which ``runSqlite``
+  ## runs as ONE transaction. ``insert or ignore`` for runs because several
+  ## executions share a run and the row may already exist.
   ##
   ## EXTENSION INSERTS COME LAST, AND THE ORDER IS LOAD-BEARING. An
   ## extension row carries a foreign key to ``executions`` and
@@ -446,15 +517,14 @@ proc batchStatement*(runs: openArray[RunRow];
   ## only admitted after the lease that produced it finished.
   ##
   ## The statements are opaque here (see ``enqueueExtensionInsert``); this
-  ## procedure appends them and does not read them.
-  result = "begin immediate;\n"
+  ## procedure appends them and does not read them. The byte form
+  ## concatenates, so appending is all that joining them takes.
   for row in runs:
-    result.add(runInsertStatement(row) & "\n")
+    result.add(runInsertStatement(row))
   for row in executions:
-    result.add(executionInsertStatement(row) & "\n")
+    result.add(executionInsertStatement(row))
   for statement in extensionInserts:
-    result.add(statement & "\n")
-  result.add("commit;\n")
+    result.add(statement)
 
 proc appendBatchAt*(path: string; runs: openArray[RunRow];
                     executions: openArray[ExecutionRow];
@@ -467,7 +537,9 @@ proc appendBatchAt*(path: string; runs: openArray[RunRow];
 
 proc appendStatementsAt*(path: string;
                          statements: openArray[string]): SqliteOutcome =
-  ## Path-addressed batch append for statements the caller composed itself.
+  ## Path-addressed batch append for statements the caller composed itself,
+  ## each in the byte form of bound statements. One transaction, on a
+  ## pooled connection, with no SQLite process involved.
   ##
   ## ``appendBatchAt`` above is the same thing for callers that still hold
   ## rows. The background writer does not: its queue is process-owned storage
@@ -476,24 +548,29 @@ proc appendStatementsAt*(path: string;
   ## the order ``batchStatement`` would have put them in -- runs, then
   ## executions, then extension rows, which is load-bearing because an
   ## extension row carries a foreign key to its execution.
+  ##
+  ## A statement that is SQL text rather than the byte form is refused, and
+  ## the batch with it: the batch must be one transaction, and text runs on
+  ## a connection of its own.
   if statements.len == 0:
     return SqliteOutcome(ok: true, exitCode: 0, output: "", error: "")
-  var sql = "begin immediate;\n"
+  var decoded: seq[BoundStatement] = @[]
   for statement in statements:
-    sql.add(statement & "\n")
-  sql.add("commit;\n")
-  runSqlite(path, sql)
+    if not statement.isBound or not decodeBound(statement, decoded):
+      return SqliteOutcome(ok: false, exitCode: 1, output: "",
+        error: "a queued statement is not a bound statement")
+  let outcome = runBound(path, decoded)
+  SqliteOutcome(ok: outcome.ok, exitCode: (if outcome.ok: 0 else: 1),
+    output: outcome.output, error: outcome.error)
 
 proc ambientInsertStatement*(row: AmbientSampleRow): string =
   ## Compose on the sampling thread before copying bytes to the writer queue.
   insertStatement("ambient_samples", ambientColumns, ambientValues(row))
 
 proc ambientBatchStatement*(rows: openArray[AmbientSampleRow]): string =
-  ## One transaction for a drained run of ambient samples.
-  result = "begin immediate;\n"
+  ## One transaction's worth of ambient samples, in the byte form.
   for row in rows:
-    result.add(ambientInsertStatement(row) & "\n")
-  result.add("commit;\n")
+    result.add(ambientInsertStatement(row))
 
 proc appendAmbientSamplesAt*(path: string;
                              rows: openArray[AmbientSampleRow]): SqliteOutcome =
@@ -516,10 +593,19 @@ proc appendBatch*(store: ObservationStore; runs: openArray[RunRow];
 # Readers. Used by the round-trip gate and by clients reading history.
 # ---------------------------------------------------------------------------
 
-proc query(store: ObservationStore; sql: string): seq[seq[string]] =
+proc query(store: ObservationStore; sql: string;
+           params: openArray[SqlValue] = []): seq[seq[string]] =
   if store.isNil or store.status notin {ssOpen}:
     return @[]
-  let outcome = runSqlite(store.path, sql)
+  # ONE STATEMENT READS ON A POOLED CONNECTION, with or without bound
+  # values: that is every typed reader here, and the aggregate publisher
+  # reads through them once per dirty key. A multi-statement script (a
+  # caller's own ``begin; ...; commit``) runs as a script, on a connection
+  # of its own.
+  let outcome =
+    if params.len > 0 or sql.count(';') <= 1:
+      querySqlite(store.path, sql, params)
+    else: runSqlite(store.path, sql)
   if not outcome.ok:
     return @[]
   splitRows(outcome.output)
@@ -574,7 +660,8 @@ proc readRuns*(store: ObservationStore): seq[RunRow] =
     selectInt("finished_at_unix_millis"), selectInt("exit_status"),
     selectText("workspace_id"), selectText("profile"),
     selectText("git_commit"), selectText("git_branch"),
-    selectText("capture_completeness"), selectInt("dropped_observations")
+    selectText("capture_completeness"), selectInt("dropped_observations"),
+    selectText("project"), selectText("entry_point")
   ].join(" || '|' || ") & " from runs order by host_id, run_id;"
   for row in store.query(sql):
     result.add(RunRow(
@@ -591,7 +678,9 @@ proc readRuns*(store: ObservationStore): seq[RunRow] =
       gitCommit: decodeOptText(row[10]),
       gitBranch: decodeOptText(row[11]),
       captureCompleteness: parseEnum[CaptureCompleteness](decodeText(row[12])),
-      droppedObservations: parseBiggestInt(row[13])))
+      droppedObservations: parseBiggestInt(row[13]),
+      project: decodeOptText(row[14]),
+      entryPoint: decodeOptText(row[15])))
 
 proc readExecutions*(store: ObservationStore): seq[ExecutionRow] =
   let sql = "select " & [
@@ -606,7 +695,9 @@ proc readExecutions*(store: ObservationStore): seq[ExecutionRow] =
     selectInt("cpu_sys_millis"), selectInt("max_processes"),
     selectInt("major_page_faults"), selectInt("io_read_bytes"),
     selectInt("io_write_bytes"), selectText("capture_completeness"),
-    selectInt("dropped_observations"), selectInt("owner_uid")
+    selectInt("dropped_observations"), selectInt("owner_uid"),
+    selectInt("requested_at_unix_millis"), selectInt("cpu_granted_milli"),
+    selectText("after_execution_ids")
   ].join(" || '|' || ") & " from executions order by host_id, execution_id;"
   for row in store.query(sql):
     result.add(ExecutionRow(
@@ -632,7 +723,53 @@ proc readExecutions*(store: ObservationStore): seq[ExecutionRow] =
       ioWriteBytes: decodeOptInt(row[19]),
       captureCompleteness: parseEnum[CaptureCompleteness](decodeText(row[20])),
       droppedObservations: parseBiggestInt(row[21]),
-      ownerUid: decodeOptInt(row[22])))
+      ownerUid: decodeOptInt(row[22]),
+      requestedAtUnixMillis: decodeOptInt(row[23]),
+      cpuGrantedMilli: decodeOptInt(row[24]),
+      afterExecutionIds: parseAfterText(decodeOptText(row[25]))))
+
+proc readCpuProfiles*(store: ObservationStore): seq[CpuProfileRow] =
+  ## Every stored CPU profile, decoded. For tests and inspection; admission
+  ## never reads this table.
+  let sql = "select " & [
+    selectText("host_id"), selectText("execution_id"),
+    selectInt("interval_ms"), "hex(samples)", selectText("source")
+  ].join(" || '|' || ") & " from " & cpuProfileTable &
+    " order by host_id, execution_id;"
+  for row in store.query(sql):
+    var samples: seq[uint16] = @[]
+    let hex = row[3]
+    var i = 0
+    while i + 3 < hex.len:
+      let lo = uint16(parseHexInt(hex[i .. i + 1]))
+      let hi = uint16(parseHexInt(hex[i + 2 .. i + 3]))
+      samples.add(lo or (hi shl 8))
+      i += 4
+    result.add(CpuProfileRow(hostId: decodeText(row[0]),
+      executionId: decodeText(row[1]), intervalMillis: parseBiggestInt(row[2]),
+      samples: samples, source: decodeText(row[4])))
+
+proc decodeU16Hex*(hex: string): seq[uint16] =
+  ## A ``samples`` blob read back as ``hex(samples)``.
+  var i = 0
+  while i + 3 < hex.len:
+    let lo = uint16(parseHexInt(hex[i .. i + 1]))
+    let hi = uint16(parseHexInt(hex[i + 2 .. i + 3]))
+    result.add(lo or (hi shl 8))
+    i += 4
+
+proc readMemoryProfiles*(store: ObservationStore): seq[CpuProfileRow] =
+  ## Every stored memory profile, decoded (MiB per interval), in the CPU
+  ## profile's row type. For tests and inspection.
+  let sql = "select " & [
+    selectText("host_id"), selectText("execution_id"),
+    selectInt("interval_ms"), "hex(samples)", selectText("source")
+  ].join(" || '|' || ") & " from " & memoryProfileTable &
+    " order by host_id, execution_id;"
+  for row in store.query(sql):
+    result.add(CpuProfileRow(hostId: decodeText(row[0]),
+      executionId: decodeText(row[1]), intervalMillis: parseBiggestInt(row[2]),
+      samples: decodeU16Hex(row[3]), source: decodeText(row[4])))
 
 proc readAmbientSamples*(store: ObservationStore): seq[AmbientSampleRow] =
   let sql = "select " & [
@@ -666,13 +803,16 @@ proc runStatement*(store: ObservationStore; sql: string): bool =
   ## extension tables and MUST NOT interpret their columns (OS-5).
   store.execute(sql)
 
-proc runQuery*(store: ObservationStore; sql: string): seq[seq[string]] =
+proc runQuery*(store: ObservationStore; sql: string;
+               params: openArray[SqlValue] = []): seq[seq[string]] =
   ## The read half of ``runStatement``, with the same reason to exist.
-  store.query(sql)
+  ## ``params`` are bound to the statement's ``?`` placeholders; a value a
+  ## client supplied is passed there, never written into ``sql``.
+  store.query(sql, params)
 
 proc readExtensionRegistry*(store: ObservationStore):
     seq[ExtensionRegistryRow] =
-  ## The registry, read from the database. ALWAYS a `sqlite3` spawn, and
+  ## The registry, read from the database. ALWAYS a database read, and
   ## counted as one.
   inc store.registryReads
   let sql = "select " & [
@@ -707,11 +847,11 @@ proc ensureHostRow*(store: ObservationStore; hostId, lastBootId: string): bool =
   ## the immutable table (OS-3), and this is not it.
   if not store.captureEnabled or hostId.len == 0:
     return false
-  store.execute(
+  store.execute(encodeBound(bound(
     "insert into hosts (host_id, created_at_unix_millis, last_boot_id) " &
-    "values (" & encodeText(hostId) & ", " & encodeInt(unixMillisNow()) &
-      ", " & encodeText(lastBootId) & ") " &
-    "on conflict(host_id) do update set last_boot_id = excluded.last_boot_id;")
+    "values (?, ?, ?) " &
+    "on conflict(host_id) do update set last_boot_id = excluded.last_boot_id",
+    sqlText(hostId), sqlInt(unixMillisNow()), sqlText(lastBootId))))
 
 proc currentHostProfile*(store: ObservationStore;
                          hostId: string): Option[HostProfileRow] =
@@ -785,18 +925,13 @@ proc ensureHostProfile*(store: ObservationStore; hostId: string;
     # host with no current hardware at all, and an open successor beside an
     # open predecessor is refused by `host_profiles_current` anyway.
     if not store.execute(
-        "begin immediate;\n" &
-        "update host_profiles set valid_to_unix_millis = " &
-          encodeInt(closedAt) & " where host_id = " & encodeText(hostId) &
-          " and valid_to_unix_millis is null;\n" &
+        encodeBound(bound("update host_profiles set valid_to_unix_millis = " &
+          "? where host_id = ? and valid_to_unix_millis is null",
+          sqlInt(closedAt), sqlText(hostId))) &
         insertStatement("host_profiles", hostProfileColumns,
-          hostProfileValues(successor)) & "\n" &
-        "commit;"):
-      # No rollback is issued: every `runSqlite` is its own process and its
-      # own connection, so an aborted transaction dies with it. Issuing one
-      # would fail with "no transaction is active" and that failure, not
-      # being a constraint rejection, would disable capture for a write
-      # that already did nothing.
+          hostProfileValues(successor))):
+      # No rollback is issued here: bound statements run as one transaction
+      # that `runBound` itself rolls back on any failure.
       return ""
     return successor.profileId
 

@@ -6,8 +6,7 @@
 ## daemon was here". The socket file cannot say: a daemon killed by `SIGKILL`
 ## leaves it behind, and `ECONNREFUSED` is no test either -- on macOS a full
 ## listen backlog answers it too. A lock the kernel releases with the process
-## can (reprobuild-pm `spec/RunQuota-Host-Configuration.md`, "The shared
-## per-user daemon (POSIX)", `runquotad.sock.lock`). The clauses:
+## can: the shared per-user daemon holds `runquotad.sock.lock`. The clauses:
 ##
 ## * while the first daemon lives, its lock is held, and a second daemon on
 ##   the same private endpoint is refused with `endpointRefusedExitCode` (3)
@@ -99,4 +98,7 @@ when defined(posix):
       next.terminate()
       check next.exitWithin(ExitBudgetMillis) == 0
 else:
-  echo "t_lifetime_lock: POSIX only (the per-user daemon is the POSIX row)"
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_lifetime_lock", "POSIX",
+    "the per-user daemon is the POSIX row")

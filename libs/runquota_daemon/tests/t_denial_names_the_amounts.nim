@@ -1,7 +1,5 @@
 ## What a budget refusal says: the scope, the AMOUNT ASKED FOR, the BUDGET IN
-## FORCE, and WHICH DAEMON refused
-## (`reprobuild-pm/spec/RunQuota-Protocol-And-Client-Libraries.md`,
-## §"What A Budget Refusal Says").
+## FORCE, and WHICH DAEMON refused.
 ##
 ## `possible` has every one of those numbers in scope at the moment it builds
 ## the reason, and it used to print none of them:
@@ -14,8 +12,7 @@
 ## lower the request, or raise the budget. Nor does anything name the daemon,
 ## and since ONE runquotad SERVES THE WHOLE HOST the one that refused is
 ## routinely another workspace's, holding a budget this workspace never set;
-## establishing that took finding the process and reading its command line
-## (`reprobuild-pm/issues/2026-09-24-runquota-denial-omits-the-amounts.md`).
+## establishing that took finding the process and reading its command line.
 ##
 ## THE ASSERTIONS HERE COMPARE THE WHOLE REASON WITH `==`, on purpose. The
 ## amounts are a contract, not decoration: a `contains("budget")` would pass
@@ -102,7 +99,7 @@ proc refusal(daemon: RunQuotaDaemon; resources: ResourceVector): string =
   ## about a reason that was never produced, and continuing past that would
   ## compare two empty strings and pass.
   var reason = ""
-  doAssert not daemon.possible(resources, reason),
+  doAssert not daemon.possible(resources, "?", reason),
     "the daemon admitted a request this case requires it to refuse"
   reason
 
@@ -281,7 +278,7 @@ suite "a budget refusal names the amounts and the daemon":
     # The guard against a fix that formats its way into refusing everything.
     var daemon = testDaemon("admitted")
     var reason = "untouched"
-    check daemon.possible(asking(1000'u32, 1'u64 * GiB), reason)
+    check daemon.possible(asking(1000'u32, 1'u64 * GiB), "?", reason)
     check reason == "untouched"
 
 for root in scratchRoots:

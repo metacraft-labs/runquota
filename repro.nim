@@ -1,7 +1,8 @@
 ## Runquota repo project file.
 ##
-## A Mode 1 / Mode 3 hybrid (per
-## ``reprobuild-specs/Three-Mode-Convention-System.md``) modelled on
+## A hybrid of reprobuild's layout-as-manifest convention (the directory
+## tree declares the packages) and a minimal hand-written ``repro.nim``
+## (it declares only what the layout cannot say), modelled on
 ## reprobuild's own ``repro.nim``:
 ##
 ## * Declares the upstream tool dependencies via ``uses:`` so a
@@ -116,6 +117,11 @@ package runquota:
       "ps"
       "find"
       "nix"
+      # The do-nothing command several tests launch or lease, found on the
+      # action's PATH by ``tests/support/host_true_command.nim``. NixOS has
+      # no ``/bin/true`` to fall back on, so it must be declared, not merely
+      # share a directory with ``sleep``.
+      "true"
 
     # ``git``, which the static-helper gate's tool-store authority
     # (``scripts/static_helper_gate_toolstore.sh``, the arm ``just test`` runs
@@ -147,11 +153,11 @@ package runquota:
     "shellcheck"
     "shfmt"
     "typos"
-    # ``prek`` runs ``prek.toml`` -- the same ``just lint`` hook the flake's
-    # git-hooks.nix installs through pre-commit on Linux and macOS -- so the
-    # pre-commit hook also works from a Windows ``repro shell`` (install it
-    # once with ``repro exec -- prek install``). pre-commit itself stays the
-    # flake shell's: it is a Python application with no release binary.
+    # ``prek`` runs the committed ``.pre-commit-config.yaml`` -- the hooks the
+    # flake's dev shell installs through pre-commit on Linux and macOS -- so
+    # the pre-commit hook also works from a Windows ``repro shell`` (install
+    # it once with ``repro exec -- prek install``). pre-commit itself stays
+    # the flake shell's: it is a Python application with no release binary.
     "prek"
     # ``repomix`` everywhere: on Windows, where nobody publishes a binary, it
     # is upstream's npm package with its pinned dependency closure
@@ -165,6 +171,18 @@ package runquota:
     # ``just format`` says so on Windows rather than skipping silently.
     when not defined(windows):
       "nixfmt"
+
+    # THE JOBSERVER CLIENTS ``t_jobserver_command_windows`` drives: real cargo
+    # and rustc building a real workspace under ``runquota jobserver``. The
+    # test requires both on PATH and fails rather than skips without them
+    # (its header says why). The flake's dev shell carries ``pkgs.cargo`` and
+    # ``pkgs.rustc`` for the POSIX arm; on Windows they come from the
+    # reprobuild stdlib's ``cargo`` / ``rustc`` packages (the rust-lang
+    # standalone archive). The test builds library crates only, so no linker
+    # is needed.
+    when defined(windows):
+      "cargo"
+      "rustc"
 
   # ``repro shell`` / ``repro exec -- <cmd>``: the tools in ``uses:`` above,
   # provisioned per ``defaultToolProvisioning``. The source-library producer
@@ -245,14 +263,23 @@ package runquota:
     # execution edge because integration tests start real daemons and clients.
     const backendCompiler = (when defined(macosx): "clang" else: "gcc")
     const exeSuffix = (when defined(windows): ".exe" else: "")
+    #
+    # Discovery walks THIS project's tree (`projectRootPath`), never the
+    # working directory: a consumer such as CodeTracer evaluates this recipe as
+    # a cross-repo producer from its own root, where `libs/` holds its own
+    # vendored libraries. Walking that found two `tests/test_readme_examples.nim`
+    # (nim-faststreams' and nim-serialization's) and every CodeTracer build
+    # stopped the provider with "Duplicate test binary name". The paths stay
+    # relative to this project, as the actions expect.
     var testSources: seq[string] = @[]
     var libraryPaths: seq[string] = @[]
-    for kind, path in walkDir("libs"):
-      if kind == pcDir and dirExists(path / "src"):
-        libraryPaths.add(path / "src")
+    for kind, path in walkDir(projectRootPath / "libs", relative = true):
+      if kind == pcDir and dirExists(projectRootPath / "libs" / path / "src"):
+        libraryPaths.add("libs" / path / "src")
     libraryPaths.sort()
     for root in ["tests", "libs"]:
-      for source in walkDirRec(root):
+      for found in walkDirRec(projectRootPath / root, relative = true):
+        let source = root / found
         let normalized = source.replace('\\', '/')
         if normalized.endsWith(".nim") and normalized.extractFilename.startsWith("t") and
             (root == "tests" or "/tests/t" in normalized):
@@ -261,13 +288,20 @@ package runquota:
     const measurementTests = [
       "t_e2e_runquota_client_exit_releases_lease",
       "t_observation_retention_scheduled",
+      "t_extension_declaration_beside_a_prune",
       "t_observation_store_retention_crash",
       "t_ambient_sample_atomicity",
       "t_ambient_writer_contention",
       "t_host_load_reading_invariants",
       "t_completion_report_does_not_wait_on_the_store",
       "t_ambient_load_attribution",
-      "t_runquota_host_macos_native_process_telemetry"]
+      "t_runquota_host_macos_native_process_telemetry",
+      # The Windows Job Object CPU-cap pair: each runs a capped and an
+      # uncapped multi-burner tree and requires the uncapped control to reach
+      # twice the wall clock in CPU. On a 4-vCPU runner shared with the rest
+      # of the suite the control cannot get two free cores.
+      "t_run_command_windows",
+      "t_windows_job_object_cpu"]
     # These programs saturate the CPU or measure startup, retention, live
     # timing and process memory. Lifecycle helpers have bounded startup waits.
     # Run them after compilation and the rest of the suite, one at a time,
@@ -305,8 +339,8 @@ package runquota:
         # injects its own loader/session variables and changes that premise.
         # Preserve every assertion and monitored compilation. The depfile
         # supplies ordering, not complete runtime reads, so never cache this
-        # execution. See issues/2026-09-30-isolated-environment-fixture-
-        # inherits-monitor-injection.md and Monitor-Hook-Shim / Failure Semantics.
+        # execution: an action whose reads the monitor cannot see completely
+        # must not be served from the cache.
         let depfile = "build/test-deps/" & name & ".d"
         executeAfter.add(dslfs.unmonitorableActionDepfile(
           output = depfile, inputs = @[output],
@@ -314,20 +348,63 @@ package runquota:
             "outer monitor injection adds variables. Execution always reruns.",
           actionId = "runquota.test_dependencies." & name))
         executePolicy = makeDepfilePolicy(depfile, suppressMonitorShimSeed = true)
-      # Preserve the native harness's bound, kill grace and closed stdin.
-      # GNU timeout places the child tree in its own process group.
+      # Preserve the native harness's bound, kill grace and closed stdin
+      # (GNU timeout places the child tree in its own process group), and
+      # judge what the binary RAN, not only how it exited: a binary that
+      # reported no case, or skipped one without a reason, fails here as it
+      # does under `scripts/run_tests.sh` (`scripts/run_test_binary.sh`).
+      #
+      # AND ITS CGROUP RULE: no test writes the user's real cgroup root.
+      # `scripts/run_tests.sh` exports `RUNQUOTA_CGROUP_ROOT=off`, so
+      # RunQuota's launchers in the tests place nothing below the user's
+      # delegated subtree; the tests about placement name a root of their own
+      # (`tests/support/cgroup_test_root.nim`). Without the same setting here,
+      # a test run by `repro test` would place its trees in the user's
+      # `runquota.slice`, shared with every launcher the user runs meanwhile.
+      # Declared on the action (`extraEnv`) rather than inherited, so it is
+      # part of the action's key and an exported value cannot change a
+      # result the cache then serves for another.
+      #
+      # AND, ON WINDOWS, THE SQLITE LIBRARY THE STORES LOAD. On Linux and
+      # macOS the flake records nixpkgs' library in `RUNQUOTA_SQLITE_LIBRARY`
+      # for every binary and test. Windows has no such recording, and the
+      # tool store's `sqlite3` package carries only the command-line tools, so
+      # without this the stores load whichever `sqlite3.dll` the loader finds
+      # first on the action's search path (on CI, the one in the Reprobuild
+      # install; on a workstation, any stray copy), and
+      # `t_observation_store_degradation` has no library to name. Windows'
+      # own `winsqlite3.dll` (System32, the last of `sqlite_inproc`'s
+      # platform names) is the library every Windows host has; naming it makes
+      # it the only candidate. It is the OPERATING SYSTEM's SQLite, not one the
+      # tool store pins: pinning a library (naming a provisioned package's
+      # file in an action's environment) needs Reprobuild DSL features that do
+      # not exist yet, so its version is whatever the Windows build ships.
+      const testEnv =
+        when defined(windows):
+          @[("RUNQUOTA_CGROUP_ROOT", "off"),
+            ("RUNQUOTA_SQLITE_LIBRARY", "winsqlite3.dll")]
+        else:
+          @[("RUNQUOTA_CGROUP_ROOT", "off")]
       let executed = shell(
-        command = "timeout --kill-after=10 600 " & quoteShell(output) & " </dev/null",
+        command = "bash scripts/run_test_binary.sh " & quoteShell(output),
+        extraEnv = testEnv,
         after = executeAfter,
         extraInputs = @[output, "build/bin/runquota" & exeSuffix,
-                         "build/bin/runquotad" & exeSuffix],
+                         "build/bin/runquotad" & exeSuffix,
+                         "scripts/run_test_binary.sh",
+                         "scripts/test_bash.sh",
+                         "scripts/test_case_verdict.sh"],
         cacheable = not isolatesEnvironment,
         dependencyPolicy = executePolicy,
         actionId = "runquota.test_execute." & name)
       appendRegisteredActionToolIdentityRefs(executed.id,
         ["timeout", "sleep", "nim", backendCompiler, "sqlite3", "sh", "bash", "git", "mkdir"])
       when not defined(windows):
-        appendRegisteredActionToolIdentityRefs(executed.id, ["dirname", "uname", "ps", "find", "nix"])
+        appendRegisteredActionToolIdentityRefs(executed.id,
+          ["dirname", "uname", "ps", "find", "nix", "true"])
+      when defined(windows):
+        if name == "t_jobserver_command_windows":
+          appendRegisteredActionToolIdentityRefs(executed.id, ["cargo", "rustc"])
       when not defined(windows):
         if name == "t_shared_endpoint_second_uid":
           appendRegisteredActionToolIdentityRefs(executed.id, ["chmod", "cp", "mv", "rm", "printf"])

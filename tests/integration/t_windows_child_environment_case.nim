@@ -43,3 +43,9 @@ when defined(windows):
       check "entry=parent-value" notin completion.stdout
       check "entry=first-override" notin completion.stdout
       check getEnv(UpperName) == "parent-value"
+
+when not defined(windows):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_windows_child_environment_case", "Windows",
+    "it inspects a Windows environment block, whose names are case-insensitive")

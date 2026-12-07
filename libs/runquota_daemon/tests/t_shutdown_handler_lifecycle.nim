@@ -43,6 +43,8 @@
 ## is reported skipped rather than compiled against symbols that do not
 ## exist there.
 
+import ../../../tests/support/reasoned_skip
+
 when not defined(posix):
   import std/unittest
 
@@ -54,7 +56,7 @@ when not defined(posix):
         "a wake token left by one disarm does not disarm the next waker",
         "a byte from a stranded handler does not disarm the next waker"]:
       test name:
-        skip()
+        skipBecause("neither hazard has a Windows form: a busy pipe fails with ERROR_PIPE_BUSY instead of waiting, and no handler writes into a descriptor")
 else:
   import std/[atomics, os, posix, tempfiles, unittest]
 

@@ -33,6 +33,10 @@ type
     lastDiagnostic*: Diagnostic
     responseBuffer*: Table[uint64, RqspFrame]
     inflightRequestIds*: seq[uint64]
+    socketClass*: string
+      ## The reservation class whose socket this client connected to
+      ## (`connectForClass`), or "" for the shared socket. The daemon's
+      ## `HelloOk` on a class socket names the same class.
 
   RunQuotaSession* = object
     client*: ptr RunQuotaClient
@@ -48,6 +52,14 @@ type
     ## frames (which would buffer unbounded late responses).  ``0`` means
     ## "no GrantNext is currently outstanding".
     pendingGrantRequestId*: uint64
+    groupName*: string
+      ## The session group this session joined (`interactive` when it
+      ## named none).
+    declaredGroupPriority*: SessionPriority
+      ## The priority this session would have created its group with.
+    groupPriorityKnown*: bool
+    groupPriority*: SessionPriority
+      ## The group's priority in force, once `groupPriorityInForce` asked.
 
   RunQuotaLease* = object
     session*: ptr RunQuotaSession
@@ -55,6 +67,21 @@ type
     resources*: ResourceVector
     active*: bool
     state*: LeaseClientState
+    reclaimed*: bool
+      ## The daemon granted this lease into PREDICTED slack (the running
+      ## leases' tails), not into free capacity: the launcher must run its
+      ## tree at the lower weight. Only ever true for a request that
+      ## accepted it (``acceptingReclaimed``).
+    expectedUncontendedMillis*: uint64
+      ## After a ``finish`` that asked for it (``askExpectedDuration``), the
+      ## daemon's learned expected uncontended duration of this command at
+      ## its granted width; 0 when the daemon knew none or was not asked.
+    memoryCap*: GrantMemoryCap
+      ## The memory cap the daemon computed for this lease at the grant
+      ## (`MemoryCapMinor`): the launcher enforces it, measures it, or says
+      ## why it could not (`runquota_exec.resolveMemoryCap`). `known` is
+      ## false for a daemon below that minor and for a lease without a
+      ## memory dimension (a sub-lease runs inside its parent's cap).
 
   OfferedLease* = object
     clientCandidateId*: uint64
@@ -76,3 +103,7 @@ type
       ## a client that caches nothing and never estimates must keep
       ## working, and for it the daemon's learned table remains the
       ## fallback exactly as before. See ``withEstimate``.
+    width*: WidthRange
+      ## A CPU range instead of one value (``withWidthRange``). Sent only to
+      ## a daemon at ``NegotiatedWidthsMinor`` or above; to an older one the
+      ## request asks for exactly ``resources.cpu``.

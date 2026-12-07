@@ -28,6 +28,7 @@
 ## `host_id` needs root or a container, and the single-uid substitute below
 ## is labelled as a substitute rather than passed off as the clause.
 
+import ../support/reasoned_skip
 import private_broker_owner
 import std/[os, strutils, unittest]
 
@@ -55,9 +56,8 @@ useHostEndpointScope()
 #
 # The SEGMENT cases that put a file on disk and read its mode are NOT
 # restricted. On Windows a segment's mode is the projection of its DACL onto
-# owner / group / everybody else (`runquota_ipc/segment_mode`, and
-# `RunQuota-Shared-Memory-Structures.md` §"Segment files and their mode on
-# Windows"), so the same modes are set there and the same refusals are
+# owner / group / everybody else (`runquota_ipc/segment_mode`), so the same
+# modes are set there and the same refusals are
 # required of the same `segmentTrust`; ownership is compared as a SID. The
 # segment-scope constants and the host identity cases run everywhere.
 
@@ -341,7 +341,7 @@ else:
         "a directory that is not there yet is not a refusal",
         "connecting through a widened directory is REFUSED at attach time"]:
       test name:
-        skip()
+        skipBecause("the rendezvous directory, its group and its modes do not exist on Windows, where the endpoint is a named pipe")
 
 template segmentFileCase(body: untyped) =
   ## The on-disk half of a segment case: POSIX file modes, or the DACL's

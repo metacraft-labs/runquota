@@ -19,10 +19,9 @@ The measured excess does not establish blocking in the completion handler.
 
 ## Expected and investigation
 
-[Observation Store OS-1](../../reprobuild-specs/RunQuota-Observation-Store.md)
-requires observation recording not to block. This fixture targets the former
-synchronous store drain in `LeaseFinished`. The spec does not require the
-whole five-operation lifecycle to take less than 2 ms.
+The observation store requires observation recording not to block. This
+fixture targets the former synchronous store drain in `LeaseFinished`.
+Nothing requires the whole five-operation lifecycle to take less than 2 ms.
 
 Proposed: first measure each operation on the same real daemon and compiler,
 under the same monitored recipe. Compare the existing whole-lifecycle timer
