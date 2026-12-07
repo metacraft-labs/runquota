@@ -2629,6 +2629,47 @@ proc expectGrowth*(client: var RunQuotaClient; commandStatsId: string;
       "invalid GrowthExpectation payload")
     raise newException(RunQuotaClientError, client.lastDiagnostic.message)
 
+proc supportsFleetExport*(client: RunQuotaClient): bool =
+  ## Whether the daemon answers `ExportSince` and `AckExport`: its
+  ## `HelloOk` reported protocol minor `FleetExportMinor` or later.
+  client.capabilities.protocolMinor >= FleetExportMinor
+
+proc requireFleetExport(client: var RunQuotaClient) =
+  if not client.supportsFleetExport():
+    client.lastDiagnostic = diagnostic(diagUnsupportedVersion,
+      "the RunQuota daemon cannot export to the fleet store (protocol " &
+      "minor " & $client.capabilities.protocolMinor & ", needs " &
+      $FleetExportMinor & ")")
+    raise newException(RunQuotaClientError, client.lastDiagnostic.message)
+
+proc exportSince*(client: var RunQuotaClient; maxEntries = 0'u32;
+                  timeoutMs = 0): ExportAnswerMessage =
+  ## The next fleet artifacts from the ship journal (`runquota fleet
+  ## ship`). Host administrator only; a refusal raises
+  ## ``RunQuotaClientError`` with the daemon's diagnostic.
+  client.requireFleetExport()
+  let requestId = client.requestFrame(rqExportSince,
+    encodeExportSince(ExportSinceMessage(maxEntries: maxEntries)), timeoutMs)
+  let frame = client.readResponse(requestId, timeoutMs)
+  if frame.header.messageKind != rqExportAnswer or
+      not decodeExportAnswer(frame.payload, result):
+    client.lastDiagnostic = diagnostic(diagProtocol,
+      "invalid ExportAnswer payload")
+    raise newException(RunQuotaClientError, client.lastDiagnostic.message)
+
+proc ackExport*(client: var RunQuotaClient; msg: AckExportMessage;
+                timeoutMs = 0) =
+  ## Records the shipper's outcome: the hub committed up to `msg.seq`, or
+  ## the attempt failed. Host administrator only.
+  client.requireFleetExport()
+  let requestId = client.requestFrame(rqAckExport, encodeAckExport(msg),
+    timeoutMs)
+  let frame = client.readResponse(requestId, timeoutMs)
+  if frame.header.messageKind != rqExportAcked:
+    client.lastDiagnostic = diagnostic(diagProtocol,
+      "invalid ExportAcked answer")
+    raise newException(RunQuotaClientError, client.lastDiagnostic.message)
+
 proc supportsPoolDeclarations*(client: RunQuotaClient): bool =
   ## Whether the daemon this client is connected to understands
   ## `DeclarePools`: its `HelloOk` reported protocol minor

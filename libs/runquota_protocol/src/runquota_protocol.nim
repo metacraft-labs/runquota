@@ -24,7 +24,11 @@ const ClassSocketsServed* = defined(linux)
   ## each platform has to be shown to do before its daemon relies on it.
   ## Until then a daemon elsewhere announces `ClassesMinor` and keeps that
   ## minor's behaviour (the class block accepted on its one socket).
-const RqspProtocolMinor* = (when ClassSocketsServed: 25'u16 else: 25'u16)
+const RqspProtocolMinor* = (when ClassSocketsServed: 26'u16 else: 26'u16)
+  ## MINOR 26 (`FleetExportMinor`) ON BOTH ARMS: a host administrator may
+  ## export the ship journal's rows as fleet artifacts and acknowledge
+  ## them, on every platform.
+  ##
   ## MINOR 25 (`ExtensionSchemaMinor`) ON BOTH ARMS: every platform's
   ## daemon composes an extension's DDL from a declaration's data and runs
   ## no SQL text a client sent.
@@ -380,6 +384,16 @@ const KnownRequesterFlags =
   RequesterRecordBit or ExpectedMemoryBit or StateDependentPeakBit
   ## Every requester flag this build reads. Any other bit is refused, so a
   ## newer client's flag is never silently dropped by an older decoder.
+const FleetExportMinor* = 26'u16
+  ## The first minor that answers `ExportSince` and `AckExport`
+  ## (docs/database.md, "Shipping to the fleet store"). A client sends
+  ## neither to an older daemon. Numbered when it landed, as the next free
+  ## minor.
+const MaxExportArtifacts* = 2
+  ## One artifact per consent class.
+const MaxExportPrunedTables* = 256
+  ## The pruned counts an answer may carry: one per journaled table.
+
 const ExtensionSchemaMinor* = 25'u16
   ## The first minor whose `DeclareExtension` carries the extension's ladder
   ## as DATA (operations a daemon composes into DDL itself) instead of SQL
@@ -3293,6 +3307,94 @@ proc decodeSizingAnswer*(payload: string; msg: var SizingAnswerMessage): bool =
   var r = reader(payload)
   if not r.readString(msg.json): return false
   r.remaining == 0
+
+# ---------------------------------------------------------------------------
+# Fleet export (`FleetExportMinor`)
+# ---------------------------------------------------------------------------
+
+proc encodeExportSince*(msg: ExportSinceMessage): string =
+  var w = writer()
+  w.writeU32(msg.maxEntries)
+  w.data
+
+proc decodeExportSince*(payload: string; msg: var ExportSinceMessage): bool =
+  var r = reader(payload)
+  var decoded: ExportSinceMessage
+  if not r.readU32(decoded.maxEntries): return false
+  if r.remaining != 0: return false
+  msg = decoded
+  true
+
+proc encodeExportAnswer*(msg: ExportAnswerMessage): string =
+  var w = writer()
+  w.writeU64(msg.firstSeq)
+  w.writeU64(msg.lastSeq)
+  w.writeBool(msg.remaining)
+  w.writeU32(uint32(msg.artifacts.len))
+  for artifact in msg.artifacts:
+    w.writeBytes(artifact.consentClass)
+    w.writeBytes(artifact.policy)
+    w.writeBytes(artifact.path)
+    w.writeU64(artifact.sizeBytes)
+    w.writeBytes(artifact.digest)
+    w.writeU64(artifact.rows)
+  w.writeU32(uint32(msg.unshippedPruned.len))
+  for (table, rows) in msg.unshippedPruned:
+    w.writeBytes(table)
+    w.writeU64(rows)
+  w.data
+
+proc decodeExportAnswer*(payload: string; msg: var ExportAnswerMessage): bool =
+  ## Bounded: at most `MaxExportArtifacts` artifacts and
+  ## `MaxExportPrunedTables` pruned counts, so a peer cannot make the
+  ## reader allocate without limit.
+  var r = reader(payload)
+  var decoded: ExportAnswerMessage
+  if not r.readU64(decoded.firstSeq): return false
+  if not r.readU64(decoded.lastSeq): return false
+  if not r.readBool(decoded.remaining): return false
+  var count: uint32
+  if not r.readU32(count): return false
+  if count > uint32(MaxExportArtifacts): return false
+  for _ in 0'u32 ..< count:
+    var artifact: ExportArtifactWire
+    if not r.readBytes(artifact.consentClass): return false
+    if not r.readBytes(artifact.policy): return false
+    if not r.readBytes(artifact.path): return false
+    if not r.readU64(artifact.sizeBytes): return false
+    if not r.readBytes(artifact.digest): return false
+    if not r.readU64(artifact.rows): return false
+    decoded.artifacts.add(artifact)
+  if not r.readU32(count): return false
+  if count > uint32(MaxExportPrunedTables): return false
+  for _ in 0'u32 ..< count:
+    var table: string
+    var rows: uint64
+    if not r.readBytes(table): return false
+    if not r.readU64(rows): return false
+    decoded.unshippedPruned.add((table, rows))
+  if r.remaining != 0: return false
+  msg = decoded
+  true
+
+proc encodeAckExport*(msg: AckExportMessage): string =
+  var w = writer()
+  w.writeU64(msg.seq)
+  w.writeBool(msg.failed)
+  w.writeBytes(msg.error)
+  w.writeU64(msg.nextAttemptAtUnixMillis)
+  w.data
+
+proc decodeAckExport*(payload: string; msg: var AckExportMessage): bool =
+  var r = reader(payload)
+  var decoded: AckExportMessage
+  if not r.readU64(decoded.seq): return false
+  if not r.readBool(decoded.failed): return false
+  if not r.readBytes(decoded.error): return false
+  if not r.readU64(decoded.nextAttemptAtUnixMillis): return false
+  if r.remaining != 0: return false
+  msg = decoded
+  true
 
 # ---------------------------------------------------------------------------
 # Declared memory growth (`MemoryCapMinor`)

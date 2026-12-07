@@ -336,6 +336,16 @@ type
     ioPressureOn*: bool
       ## Whether the `io-pressure` measurement is on. Off, the I/O signal
       ## is never read and the I/O gate holds nothing.
+    fleetShipOn*: bool
+      ## Whether the `fleet-ship` measurement is on (default on). It keeps
+      ## the ship journal only where `fleetConfigured` is true as well.
+    fleetConfigured*: bool
+      ## The host file has a `[fleet]` table: this host ships to the fleet
+      ## store (re-read on reload).
+    fleetShareOwners*: seq[string]
+    fleetAgentOwners*: seq[string]
+      ## `[fleet] share-owners` and `agent-owners`: whose rows an export
+      ## ships as the service and agent class.
     hostBusyFile*: string
       ## `--host-cpu-busy-file`: where predictive admission reads the host's
       ## busy CPU share (a percentage) instead of the ambient sampler's

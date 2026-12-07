@@ -1295,6 +1295,106 @@ keeps the log and leaves every row in it — the condition in which a copy of
 the main file alone holds an empty store — and requires the template to equal
 the built store row for row.
 
+### Shipping to the fleet store
+
+A host can ship its observations to an organisation's fleet store, so
+questions that span machines ("which hosts run this test slowest") have one
+place to be answered. The host half is in the observation store and the
+daemon; the shipper that sends artifacts to the hub, and the hub, are
+separate programs. Nothing ships unless the host file has a `[fleet]` table
+(see the daemon chapter, *The host file*).
+
+**The ship journal (schema version 14).** An insert trigger on `runs`,
+`run_ends`, `executions`, `execution_cpu_profiles`,
+`execution_memory_profiles` and every `ext_*` table writes one
+`ship_journal` entry per inserted row, in the transaction that inserts it.
+A trigger, rather than the writer, so that no insert path can miss an entry
+and a batch that rolls back leaves neither rows nor entries. An entry names
+the row by its merge key (`host_id` and `run_id` or `execution_id`), and
+carries the owner and start time of the execution or run it belongs to,
+which is what consent is decided by. Entries carry a `seq` that is never
+reused (`autoincrement`), so a cursor over them cannot skip a row the way a
+cursor over rowids could after a delete.
+
+The triggers journal only rows whose `host_id` is the one in
+`fleet_shipping.journal_host_id`. The daemon sets it to its own host id when
+`[fleet]` is present and the `fleet-ship` measurement is on, and clears it
+otherwise, so turning shipping on starts the journal from that moment and
+rows merged in from another host's store are never shipped from this one:
+that host ships its own. Identity rows (`hosts`, `users`, the identity
+chain) are not journaled; they travel as the closure of the rows that
+reference them. `ambient_samples` are not shipped yet: they are host-wide and
+have no owner for the consent rule to place.
+
+The four fleet tables (`ship_journal`, `fleet_shipping`, `fleet_consent`,
+`fleet_unshipped_pruned`) and the journal triggers are the daemon's own. An
+export, a merge and a fleet artifact never carry them.
+
+**Export and acknowledgement.** The shipper asks the daemon, never the file:
+`ExportSince` reads the entries after the acknowledged cursor (at most
+50,000 per call by default), and keeps an entry when its owner is eligible:
+
+- named by `[fleet] share-owners` or `agent-owners` (an account name, a
+  decimal uid, or a glob over names with `*` and `?`): the **service**
+  class;
+- holding a `fleet_consent` interval that contains the row's start time:
+  the **person** class. Consent is never retroactive; a row that started
+  before the owner opted in, or after they opted out, stays on the host.
+
+Everyone else's rows never leave the host, and the cursor passes them.
+
+Each class present becomes one artifact, `runquota.fleet-artifact.v1`: an
+SQLite file built fresh from the migration ladder, holding the selected rows,
+their runs, the identity rows they reference, the extension registry rows of
+the extension tables they come from, and an `export_manifest` naming the
+format, the class, the host and the range. It is copied from one read
+transaction, so it holds committed rows only. Then it is redacted under
+`default` (the table in *Export and redaction*) and vacuumed, so no redacted
+value survives in a free page. Both classes use `default` until a CI policy
+that keeps the columns CI hosts may share exists. The artifact is written
+into `fleet-spool` beside the store, readable by the daemon's account only;
+the answer gives each artifact's path, size and `sha256:` digest. An export
+with no eligible entry writes no artifact and still answers the range it
+passed.
+
+`AckExport` moves the acknowledged cursor to a `seq` the shipper has
+delivered. It is refused past the last range an export answered. A failed
+send is acknowledged as a failure instead: the cursor stays, the failure is
+counted, and the error (cut at 1 KiB) and the next attempt time are kept.
+Until the ack, the next export answers the same range again, so a shipper
+that dies mid-send re-sends rather than loses.
+
+Both requests are refused (`permission denied`) from anyone but the daemon's
+own account or a host administrator, because an artifact holds every
+consenting owner's rows. A daemon without `[fleet]` answers `unavailable`:
+"this host does not ship to the fleet store". Both run outside the daemon's
+request lock, because an export can take seconds and may wait out a
+retention pass; nothing else on the host waits behind it.
+
+**Retention and the journal.** A retention pass deletes the journal entries
+at or below the acknowledged cursor, and never one above it. When a pass
+deletes a row before it was exported, the export skips its entry and, if the
+owner was eligible, counts it per table in `fleet_unshipped_pruned`, so a
+hole in the fleet's history is visible rather than silent.
+
+**Reading it.** `runquota fleet status` prints whether `[fleet]` is
+configured, whether the journal is on, the acknowledged and last exported
+`seq`, the backlog, the shipper's failure count, next attempt and last
+error, and the pruned counts; `--json` prints the `fleet` object of
+`runquota observations --json`:
+
+```json
+{"configured": true, "fleet_ship": true, "journal_on": true,
+ "store": {"acked_seq": 120, "last_exported_seq": 140, "backlog": 31,
+           "last_success_at_unix_millis": 1765180800000,
+           "consecutive_failures": 0, "next_attempt_at_unix_millis": null,
+           "last_error": null, "unshipped_pruned": {"executions": 2}}}
+```
+
+`store` is `null` while capture is off. The `fleet-ship` measurement (on by
+default, `runquotad --measurement fleet-ship=off`) is the daemon-side switch
+for the journal; it does nothing on a host without `[fleet]`.
+
 ## State-boundary requirements
 
 Any persistent RunQuota state must document schema ownership, migrations, backup,

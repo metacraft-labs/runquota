@@ -33,6 +33,13 @@ allowed-groups = ["bench"]
 max-queue-wait = "5m"
 max-hold = "30m"
 
+[fleet]
+hub = "https://runquota-hub.example.invalid"
+token-file = "/run/agenix/runquota-fleet/token"
+share-owners = ["github-runner", "ci-*"]
+agent-owners = ["agent"]
+defer-while-leased = true
+
 [enforcement]
 cgroups = "on"
 job-priority = "off"

@@ -1,0 +1,780 @@
+## Shipping to the fleet store, the host's half (``docs/database.md``,
+## "Shipping to the fleet store").
+##
+## The journal itself is written by insert triggers (schema version 14,
+## ``schema.migrationV14``), in the inserting statement's own transaction,
+## so no insert path can miss an entry. This module turns the journal on
+## and off, gives every extension table its trigger, and implements the two
+## requests the shipper makes through the daemon: ``exportSince`` writes
+## fleet artifacts from the entries after the acknowledged cursor, and
+## ``ackExport`` moves the cursor or records a failure.
+##
+## AN EXPORT NEVER WRITES THE ROWS IT SHIPS. It reads them in one read
+## transaction over committed rows and copies them into a small, fresh
+## artifact file; the only writes to the store are to the daemon-owned
+## ``fleet_*`` tables (the exported range and the pruned counts), in a
+## short transaction of their own. It runs no ``quick_check``, no
+## ``vacuum into`` and no whole-store scan: every row it reads is found
+## through a primary key, from the journal entry that names it.
+
+import std/[algorithm, options, os, sets, strutils, tables]
+
+import runquota_core/sha256 as core_sha256
+
+import ./canonical, ./extensions, ./redaction, ./schema, ./sqlite_cli, ./store,
+  ./types
+
+const
+  fleetArtifactFormat* = "runquota.fleet-artifact.v1"
+    ## The format the hub reads, recorded in each artifact's manifest.
+  defaultExportEntries* = 50_000
+    ## ``ExportSince``'s default batch, in journal entries.
+  fleetTables* = ["ship_journal", "fleet_shipping", "fleet_consent",
+                  "fleet_unshipped_pruned"]
+    ## The daemon-owned tables of schema 14. None is shipped, merged or
+    ## exported.
+  journaledSpineTables* = ["runs", "run_ends", "executions",
+                           "execution_cpu_profiles",
+                           "execution_memory_profiles"]
+    ## The spine tables whose inserts are journaled. Every ``ext_*`` table
+    ## is journaled too, through a trigger made with the table.
+  journalTriggerSuffix* = "__fleet_journal"
+  maxExportEntries* = 500_000
+    ## The most entries one ``ExportSince`` reads, whatever it asks for:
+    ## the selection is held in memory and handed to SQLite as a script,
+    ## so an unbounded request is an unbounded allocation in the daemon.
+  partialSuffix = ".partial"
+    ## An artifact is built under its final name plus this and renamed
+    ## only once it is redacted and compacted, so a crash never leaves an
+    ## unredacted file under a name the shipper would send.
+  sqlInsertChunk = 400
+    ## Rows per ``insert ... values`` statement when the export hands its
+    ## selection to SQLite.
+
+type
+  FleetOwners* = object
+    ## ``[fleet] share-owners`` and ``agent-owners``: whose rows ship as the
+    ## service and agent class. Account names, decimal uids, or globs over
+    ## names with ``*`` and ``?``.
+    shareOwners*: seq[string]
+    agentOwners*: seq[string]
+
+  ConsentClass* = enum
+    ## The two artifacts an export may write: one for the accounts
+    ## ``[fleet]`` names, one for the owners who opted in.
+    consentService = "service"   ## service and agent accounts
+    consentPerson = "person"     ## an owner who opted in
+
+  FleetArtifact* = object
+    consentClass*: ConsentClass
+    policy*: RedactionPolicy
+    path*: string
+    sizeBytes*: int64
+    digest*: string
+      ## ``sha256:`` and the 64 lowercase hex digits of the file.
+    rows*: int64
+      ## Event rows in the artifact (the journaled tables), including the
+      ## runs and executions the selected rows needed as their parents;
+      ## the identity rows are not counted.
+
+  FleetExport* = object
+    ok*: bool
+    detail*: string
+      ## Why ``ok`` is false.
+    firstSeq*: int64
+    lastSeq*: int64
+      ## The entries this export covered, shipped or skipped. 0 and 0 when
+      ## nothing was pending.
+    remaining*: bool
+    artifacts*: seq[FleetArtifact]
+    unshippedPruned*: seq[(string, int64)]
+      ## Per table, as of this export, in table order.
+
+  FleetStatus* = object
+    ok*: bool
+    detail*: string
+    journalOn*: bool
+    journalHostId*: string
+    ackedSeq*: int64
+    lastExportedSeq*: int64
+    backlog*: int64
+      ## Journal entries after the acknowledged cursor.
+    lastSuccessAtUnixMillis*: Option[int64]
+    consecutiveFailures*: int64
+    nextAttemptAtUnixMillis*: Option[int64]
+    lastError*: string
+    unshippedPruned*: seq[(string, int64)]
+
+  JournalEntry = object
+    seq: int64
+    table: string
+    hostId: string
+    rowId: string
+    owner: Option[int64]
+    startedAt: Option[int64]
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+proc hexText(hex: string): string =
+  ## The bytes ``hex(...)`` rendered, back. Malformed input yields "".
+  if hex.len mod 2 != 0:
+    return ""
+  result = newStringOfCap(hex.len div 2)
+  var i = 0
+  while i + 1 < hex.len:
+    try:
+      result.add(char(parseHexInt(hex[i .. i + 1])))
+    except ValueError:
+      return ""
+    i += 2
+
+proc optInt(field: string): Option[int64] =
+  if field.len == 0:
+    return none(int64)
+  try: some(parseBiggestInt(field))
+  except ValueError: none(int64)
+
+proc lines(outcome: SqliteOutcome): seq[string] =
+  for line in outcome.output.splitLines():
+    if line.len > 0:
+      result.add(line)
+
+proc keyColumn*(table: string): string =
+  ## The second column of a journaled table's merge key (the first is
+  ## ``host_id``).
+  if table in ["runs", "run_ends"]: "run_id" else: "execution_id"
+
+proc isExtensionTable(name: string): bool =
+  name.startsWith(extensionTablePrefix)
+
+proc isPlainIdentifier(name: string): bool =
+  ## A table name this module may write into SQL text: letters, digits and
+  ## ``_``. Every journaled name is one (the spine's, and an extension's,
+  ## which ``runquota_ladder`` restricts); anything else is skipped.
+  if name.len == 0:
+    return false
+  for ch in name:
+    if ch notin {'a'..'z', 'A'..'Z', '0'..'9', '_'}:
+      return false
+  true
+
+proc globMatches*(pattern, text: string): bool =
+  ## ``*`` matches any run, ``?`` one character; nothing else is special.
+  var p = 0
+  var t = 0
+  var star = -1
+  var mark = 0
+  while t < text.len:
+    if p < pattern.len and (pattern[p] == '?' or pattern[p] == text[t]):
+      inc p
+      inc t
+    elif p < pattern.len and pattern[p] == '*':
+      star = p
+      mark = t
+      inc p
+    elif star >= 0:
+      p = star + 1
+      inc mark
+      t = mark
+    else:
+      return false
+  while p < pattern.len and pattern[p] == '*':
+    inc p
+  p == pattern.len
+
+proc ownerNamed*(owners: FleetOwners; ownerUid: int64; principal: string;
+                 name: Option[string]): bool =
+  ## Whether ``[fleet]`` names this owner: a pattern equal to its decimal
+  ## uid (POSIX) or its principal (a Windows SID), or a glob matching its
+  ## account name.
+  for pattern in owners.shareOwners & owners.agentOwners:
+    if pattern == $ownerUid or pattern == principal:
+      return true
+    if name.isSome and globMatches(pattern, name.get):
+      return true
+  false
+
+# ---------------------------------------------------------------------------
+# The journal's switch and the extension triggers
+# ---------------------------------------------------------------------------
+
+proc setJournalHost*(store: ObservationStore; hostId: string): bool =
+  ## Turns the journal on for ``hostId``'s rows, or off with "". Keeps the
+  ## cursor and the backoff state either way. Writes nothing when the
+  ## journal is already in that state: the daemon re-applies it after every
+  ## reload and declaration, on hosts that never ship too, and a write
+  ## would take the store's write lock each time.
+  let current = runSqlite(store.path, "select coalesce(hex(journal_host_id)" &
+    ", '-') from fleet_shipping where id = 1;")
+  if current.ok:
+    let lines = current.lines
+    let now = if lines.len == 0: "" elif lines[0] == "-": ""
+              else: hexText(lines[0])
+    if now == hostId and (lines.len > 0 or hostId.len == 0):
+      return true
+  let value = if hostId.len > 0: encodeText(hostId) else: "null"
+  store.runStatement(
+    "insert into fleet_shipping (id, journal_host_id) values (1, " & value &
+    ") on conflict (id) do update set journal_host_id = excluded." &
+    "journal_host_id;")
+
+proc extensionJournalTrigger*(table: string): string =
+  ## The insert trigger that journals one extension table's rows: like the
+  ## profiles', it takes the owner and start of the row's execution.
+  "create trigger if not exists " & table & journalTriggerSuffix &
+    " after insert on " & table & " when new.host_id = (select " &
+    "journal_host_id from fleet_shipping where id = 1) begin insert into " &
+    "ship_journal (table_name, host_id, row_id, owner_uid, " &
+    "started_at_unix_millis) select " & encodeText(table) & ", new.host_id, " &
+    "new.execution_id, e.owner_uid, e.started_at_unix_millis from " &
+    "executions e where e.host_id = new.host_id and e.execution_id = " &
+    "new.execution_id; end;"
+
+proc ensureExtensionJournalTriggers*(store: ObservationStore): bool =
+  ## Gives every ``ext_*`` table its journal trigger. Idempotent; the
+  ## daemon runs it when it turns the journal on and after a declaration
+  ## creates a table. A table created while the journal was off journals
+  ## from when its trigger exists, like every other row.
+  let tables = runSqlite(store.path,
+    "select hex(name) from sqlite_master where type = 'table' and " &
+    "substr(name, 1, " & $extensionTablePrefix.len & ") = " &
+    encodeText(extensionTablePrefix) & ";")
+  if not tables.ok:
+    return false
+  var sql = ""
+  for line in tables.lines:
+    let table = hexText(line)
+    if isPlainIdentifier(table):
+      sql.add(extensionJournalTrigger(table) & "\n")
+  sql.len == 0 or store.runStatement(sql)
+
+# ---------------------------------------------------------------------------
+# Status
+# ---------------------------------------------------------------------------
+
+proc readUnshippedPruned(path: string): seq[(string, int64)] =
+  let outcome = runSqlite(path,
+    "select hex(table_name) || '|' || row_count from fleet_unshipped_pruned " &
+    "order by table_name;")
+  for line in outcome.lines:
+    let parts = line.split('|')
+    if parts.len == 2:
+      result.add((hexText(parts[0]), optInt(parts[1]).get(0)))
+
+proc fleetStatus*(store: ObservationStore): FleetStatus =
+  ## What ``runquota fleet status`` reports. Never raises.
+  result.ok = false
+  let outcome = runSqlite(store.path,
+    "select coalesce(hex(journal_host_id), '') || '|' || acked_seq || '|' || " &
+    "last_exported_seq || '|' || coalesce(last_success_at_unix_millis, '') " &
+    "|| '|' || consecutive_failures || '|' || " &
+    "coalesce(next_attempt_at_unix_millis, '') || '|' || " &
+    "coalesce(hex(last_error), '') || '|' || (select count(*) from " &
+    "ship_journal where seq > f.acked_seq) from fleet_shipping f where id = 1;")
+  if not outcome.ok:
+    result.detail = outcome.error.strip()
+    return
+  result.ok = true
+  let rows = outcome.lines
+  if rows.len == 0:
+    # Never configured: no row, the journal off, nothing pending.
+    let pending = runSqlite(store.path, "select count(*) from ship_journal;")
+    result.backlog = optInt(pending.output.strip()).get(0)
+    result.unshippedPruned = readUnshippedPruned(store.path)
+    return
+  let f = rows[0].split('|')
+  if f.len != 8:
+    result.ok = false
+    result.detail = "unreadable fleet_shipping row"
+    return
+  result.journalHostId = hexText(f[0])
+  result.journalOn = result.journalHostId.len > 0
+  result.ackedSeq = optInt(f[1]).get(0)
+  result.lastExportedSeq = optInt(f[2]).get(0)
+  result.lastSuccessAtUnixMillis = optInt(f[3])
+  result.consecutiveFailures = optInt(f[4]).get(0)
+  result.nextAttemptAtUnixMillis = optInt(f[5])
+  result.lastError = hexText(f[6])
+  result.backlog = optInt(f[7]).get(0)
+  result.unshippedPruned = readUnshippedPruned(store.path)
+
+# ---------------------------------------------------------------------------
+# AckExport
+# ---------------------------------------------------------------------------
+
+proc ackExport*(store: ObservationStore; seq: int64; failed: bool;
+                error: string; nextAttemptAtUnixMillis: int64;
+                nowUnixMillis: int64): string =
+  ## Records the shipper's outcome. Empty on success, else the refusal.
+  ## A success moves the cursor to ``seq`` when that is ahead of it and no
+  ## further than an export has answered; the failure count resets. A
+  ## failure keeps the cursor and records the error and the next attempt.
+  let status = store.fleetStatus()
+  if not status.ok:
+    return "fleet state unreadable: " & status.detail
+  if failed:
+    let next = if nextAttemptAtUnixMillis > 0: $nextAttemptAtUnixMillis
+               else: "null"
+    if not store.runStatement(
+        "insert into fleet_shipping (id) values (1) on conflict (id) do " &
+        "nothing;\nupdate fleet_shipping set consecutive_failures = " &
+        "consecutive_failures + 1, last_error = " & encodeText(error) &
+        ", next_attempt_at_unix_millis = " & next & " where id = 1;"):
+      return "could not record the failure: " & store.lastError
+    return ""
+  if seq < 0 or seq > status.lastExportedSeq:
+    return "acknowledged seq " & $seq & " is past the last export (" &
+      $status.lastExportedSeq & ")"
+  if not store.runStatement(
+      "update fleet_shipping set acked_seq = max(acked_seq, " & $seq &
+      "), consecutive_failures = 0, last_error = null, " &
+      "next_attempt_at_unix_millis = null, last_success_at_unix_millis = " &
+      $nowUnixMillis & " where id = 1;"):
+    return "could not record the acknowledgement: " & store.lastError
+  ""
+
+proc pruneAcknowledgedJournal*(store: ObservationStore): int64 =
+  ## The retention pass's part: deletes the entries at or below the
+  ## acknowledged cursor, which the hub holds. -1 on failure. Never an
+  ## entry above it: an export skips and counts an entry whose row a pass
+  ## removed.
+  store.runCountingStatement("begin immediate;\ndelete from ship_journal " &
+    "where seq <= coalesce((select acked_seq from fleet_shipping where id = " &
+    "1), 0);\nselect changes();\ncommit;\n")
+
+# ---------------------------------------------------------------------------
+# ExportSince
+# ---------------------------------------------------------------------------
+
+proc readEntries(path: string; afterSeq: int64; limit: int;
+                 entries: var seq[JournalEntry]; detail: var string): bool =
+  let outcome = runSqlite(path,
+    "select seq || '|' || hex(table_name) || '|' || hex(host_id) || '|' || " &
+    "hex(row_id) || '|' || coalesce(owner_uid, '') || '|' || " &
+    "coalesce(started_at_unix_millis, '') from ship_journal where seq > " &
+    $afterSeq & " order by seq limit " & $limit & ";")
+  if not outcome.ok:
+    detail = outcome.error.strip()
+    return false
+  for line in outcome.lines:
+    let f = line.split('|')
+    if f.len != 6:
+      detail = "unreadable journal entry"
+      return false
+    entries.add(JournalEntry(seq: optInt(f[0]).get(0), table: hexText(f[1]),
+      hostId: hexText(f[2]), rowId: hexText(f[3]), owner: optInt(f[4]),
+      startedAt: optInt(f[5])))
+  true
+
+proc serviceOwners(path: string; owners: FleetOwners;
+                   candidates: HashSet[int64]): HashSet[int64] =
+  ## Which of ``candidates`` ``[fleet]`` names, by uid, principal or name.
+  if candidates.len == 0 or
+      owners.shareOwners.len + owners.agentOwners.len == 0:
+    return
+  let outcome = runSqlite(path,
+    "select owner_uid || '|' || hex(principal) || '|' || " &
+    "coalesce(hex(name), '-') from users;")
+  var seen = initHashSet[int64]()
+  for line in outcome.lines:
+    let f = line.split('|')
+    if f.len != 3:
+      continue
+    let uid = optInt(f[0])
+    if uid.isNone or uid.get notin candidates:
+      continue
+    seen.incl(uid.get)
+    let name = if f[2] == "-": none(string) else: some(hexText(f[2]))
+    if owners.ownerNamed(uid.get, hexText(f[1]), name):
+      result.incl(uid.get)
+  # An owner with no `users` row is still named by its decimal uid.
+  for uid in candidates:
+    if uid notin seen and owners.ownerNamed(uid, $uid, none(string)):
+      result.incl(uid)
+
+proc consentIntervals(path: string):
+    Table[int64, seq[(int64, Option[int64])]] =
+  let outcome = runSqlite(path,
+    "select owner_uid || '|' || opened_at_unix_millis || '|' || " &
+    "coalesce(closed_at_unix_millis, '') from fleet_consent;")
+  for line in outcome.lines:
+    let f = line.split('|')
+    if f.len != 3:
+      continue
+    let owner = optInt(f[0])
+    let opened = optInt(f[1])
+    if owner.isNone or opened.isNone:
+      continue
+    result.mgetOrPut(owner.get, @[]).add((opened.get, optInt(f[2])))
+
+proc consented(intervals: Table[int64, seq[(int64, Option[int64])]];
+               owner: int64; startedAt: Option[int64]): bool =
+  ## Consent is never retroactive: the row must have STARTED inside an
+  ## interval (closed intervals are half-open, ``[opened, closed)``).
+  if startedAt.isNone or not intervals.hasKey(owner):
+    return false
+  for (opened, closed) in intervals[owner]:
+    if startedAt.get >= opened and
+        (closed.isNone or startedAt.get < closed.get):
+      return true
+  false
+
+proc createArtifactSchema*(path: string; detail: var string): bool =
+  ## A fresh file with this store's spine schema and nothing else: the
+  ## migration ladder run on an empty database, then every trigger and the
+  ## daemon-owned tables dropped. The artifact is a file the hub parses
+  ## against an exact allow-list, so it carries tables and their columns,
+  ## never code.
+  if fileExists(path):
+    detail = "artifact already exists: " & path
+    return false
+  for version in 0 ..< int(spineSchemaVersion):
+    var prelude = ""
+    if not migrationPrelude(path, int64(version) + 1, prelude):
+      detail = "could not prepare schema step " & $(version + 1)
+      return false
+    let step = runSqlite(path, "begin immediate;\n" & prelude &
+      migrations[version] & "\npragma user_version = " & $(version + 1) &
+      ";\ncommit;")
+    if not step.ok:
+      detail = "schema step " & $(version + 1) & " failed: " &
+        step.error.strip()
+      return false
+  let triggers = runSqlite(path,
+    "select hex(name) from sqlite_master where type = 'trigger';")
+  if not triggers.ok:
+    detail = triggers.error.strip()
+    return false
+  var drops = ""
+  for line in triggers.lines:
+    drops.add("drop trigger " & quoteIdentifier(hexText(line)) & ";\n")
+  for table in fleetTables:
+    drops.add("drop table " & table & ";\n")
+  drops.add("drop table if exists " & storeMetadataTable & ";\n")
+  let dropped = runSqlite(path, drops)
+  if not dropped.ok:
+    detail = "could not trim the artifact schema: " & dropped.error.strip()
+    return false
+  true
+
+proc fileDigest(path: string): string =
+  try:
+    "sha256:" & core_sha256.sha256Hex(readFile(path))
+  except CatchableError:
+    ""
+
+proc copyScript(artifactPath: string; entries: seq[JournalEntry];
+                extensionSql: Table[string, string];
+                countPrunedAbove: int64): string =
+  ## One script, one READ transaction on the store: the selected entries
+  ## into a temporary table, then each journaled table's rows, the runs of
+  ## the executions, the identity closure and the extension registry rows,
+  ## copied into the attached artifact through primary keys. It ends by
+  ## printing, per table, how many selected entries above
+  ## ``countPrunedAbove`` found no row (pruned before export; an entry at
+  ## or below it was counted by the export that first answered it), then
+  ## how many event rows were copied.
+  result = "pragma foreign_keys = off;\nattach database " &
+    encodeText(artifactPath) & " as art;\nbegin;\n" &
+    "create temp table sel (seq integer not null, table_name text not " &
+    "null, host_id text not null, row_id text not null);\n"
+  var i = 0
+  while i < entries.len:
+    var values: seq[string] = @[]
+    for e in entries[i ..< min(i + sqlInsertChunk, entries.len)]:
+      values.add("(" & $e.seq & ", " & encodeText(e.table) & ", " &
+        encodeText(e.hostId) &
+        ", " & encodeText(e.rowId) & ")")
+    result.add("insert into temp.sel values " & values.join(", ") & ";\n")
+    i += sqlInsertChunk
+  # THE OWNERS WHOSE `users` ROW MAY TRAVEL: this artifact's selected
+  # owners only. A run copied as an execution's parent can name another
+  # owner, whose identity this export has no consent to ship.
+  var owners = initOrderedSet[int64]()
+  for e in entries:
+    if e.owner.isSome:
+      owners.incl(e.owner.get)
+  result.add("create temp table owners (owner_uid integer primary key);\n")
+  var ownerValues: seq[string] = @[]
+  for owner in owners:
+    ownerValues.add("(" & $owner & ")")
+  if ownerValues.len > 0:
+    result.add("insert into temp.owners values " & ownerValues.join(", ") &
+      ";\n")
+  var tables = initOrderedSet[string]()
+  for e in entries:
+    tables.incl(e.table)
+  # Extension tables first get their shape in the artifact.
+  for table in tables:
+    if isExtensionTable(table) and extensionSql.hasKey(table):
+      let ddl = extensionSql[table]
+      let at = ddl.toLowerAscii.find("table")
+      if at >= 0:
+        result.add(ddl[0 ..< at + "table".len] & " art." &
+          ddl[at + "table".len .. ^1].strip(leading = true) & ";\n")
+  # Executions before their children, runs before their ends: the
+  # artifact's own order does not matter to the hub (it orders inserts
+  # itself), but a reader of the file sees the parent first.
+  let order = @["runs", "executions", "run_ends", "execution_cpu_profiles",
+                "execution_memory_profiles"]
+  var copyOrder: seq[string] = @[]
+  for t in order:
+    if t in tables: copyOrder.add(t)
+  for t in tables:
+    if t notin copyOrder and isExtensionTable(t) and extensionSql.hasKey(t):
+      copyOrder.add(t)
+  for t in copyOrder:
+    let key = keyColumn(t)
+    result.add("insert or ignore into art." & t & " select x.* from main." &
+      t & " x join temp.sel s on s.table_name = " & encodeText(t) &
+      " and x.host_id = s.host_id and x." & key & " = s.row_id;\n")
+  # The parent execution of every copied profile and extension row: the
+  # journal may hold a child whose execution was journaled before it (and
+  # already acknowledged) or never (it predates the journal). A child
+  # shares its execution's owner and start, so the parent is as eligible.
+  for t in copyOrder:
+    if t != "executions" and t != "runs" and t != "run_ends":
+      result.add("insert or ignore into art.executions select x.* from " &
+        "main.executions x join art." & t & " c on c.host_id = x.host_id " &
+        "and c.execution_id = x.execution_id;\n")
+  # The runs of every copied execution and run end, and their closure.
+  for t in ["executions", "run_ends"]:
+    if t in tables:
+      result.add("insert or ignore into art.runs select r.* from main.runs " &
+        "r join art." & t & " c on c.host_id = r.host_id and c.run_id = " &
+        "r.run_id;\n")
+  result.add("""
+insert or ignore into art.hosts select h.* from main.hosts h
+  where h.host_id in (select host_id from temp.sel);
+insert or ignore into art.users select u.* from main.users u
+  where u.owner_uid in (select owner_uid from art.executions
+                        union select owner_uid from art.runs)
+    and u.owner_uid in (select owner_uid from temp.owners);
+insert or ignore into art.host_hardware select hh.* from main.host_hardware hh
+  where exists (select 1 from art.executions e where e.host_id = hh.host_id
+                and e.hardware_id = hh.hardware_id);
+insert or ignore into art.hardware_identities select hi.* from
+  main.hardware_identities hi
+  where hi.hardware_id in (select hardware_id from art.host_hardware);
+insert or ignore into art.tasks select t.* from main.tasks t
+  where t.task_id in (select task_id from art.executions);
+insert or ignore into art.repositories select r.* from main.repositories r
+  where r.repository_id in (select repository_id from art.tasks);
+insert or ignore into art.projects select p.* from main.projects p
+  where p.project_id in (select project_id from art.runs);
+""")
+  var extensionTables: seq[string] = @[]
+  for t in copyOrder:
+    if isExtensionTable(t):
+      extensionTables.add(encodeText(t))
+  if extensionTables.len > 0:
+    result.add("insert or ignore into art.extension_registry select g.* " &
+      "from main.extension_registry g where g.table_name in (" &
+      extensionTables.join(", ") & ");\n")
+  # The report: pruned per table, then the copied event rows.
+  for t in tables:
+    if t in copyOrder:
+      let key = keyColumn(t)
+      result.add("select 'pruned|' || hex(" & encodeText(t) & ") || '|' || " &
+        "count(*) from temp.sel s where s.table_name = " & encodeText(t) &
+        " and s.seq > " & $countPrunedAbove & " and not exists (select 1 " &
+        "from main." & t & " x where x.host_id = s.host_id and x." & key &
+        " = s.row_id);\n")
+    else:
+      # A journaled table this store no longer has: every entry is gone.
+      result.add("select 'pruned|' || hex(" & encodeText(t) & ") || '|' || " &
+        "count(*) from temp.sel s where s.table_name = " & encodeText(t) &
+        " and s.seq > " & $countPrunedAbove & ";\n")
+  var counts: seq[string] = @[]
+  for t in copyOrder:
+    counts.add("(select count(*) from art." & t & ")")
+  # Parenthesised: `||` binds tighter than `+`.
+  result.add("select 'rows|' || (" & (if counts.len > 0: counts.join(" + ")
+    else: "0") & ");\n")
+  result.add("commit;\ndetach database art;\n")
+
+proc extensionTableSql(path: string): Table[string, string] =
+  ## Each extension table's ``create table`` text, as the store holds it.
+  let outcome = runSqlite(path,
+    "select hex(name) || '|' || hex(sql) from sqlite_master where type = " &
+    "'table' and substr(name, 1, " & $extensionTablePrefix.len & ") = " &
+    encodeText(extensionTablePrefix) & ";")
+  for line in outcome.lines:
+    let f = line.split('|')
+    if f.len == 2:
+      let name = hexText(f[0])
+      if isPlainIdentifier(name):
+        result[name] = hexText(f[1])
+
+proc exportSince*(store: ObservationStore; owners: FleetOwners;
+                  maxEntries: int; spoolDir: string;
+                  nowUnixMillis: int64): FleetExport =
+  ## ``ExportSince``: the entries after the acknowledged cursor, up to
+  ## ``maxEntries`` (``defaultExportEntries`` when 0 or less, and never
+  ## more than ``maxExportEntries``), written as one artifact per consent
+  ## class present. Never raises.
+  ##
+  ## NOT REENTRANT for one spool directory: it sweeps the ``.partial``
+  ## files it finds there, so a caller that may run two at once (the
+  ## daemon's connection workers) serializes them.
+  result.ok = false
+  let limit = if maxEntries > 0: min(maxEntries, maxExportEntries)
+              else: defaultExportEntries
+  let status = store.fleetStatus()
+  if not status.ok:
+    result.detail = "fleet state unreadable: " & status.detail
+    return
+  var entries: seq[JournalEntry] = @[]
+  var detail = ""
+  if not readEntries(store.path, status.ackedSeq, limit + 1, entries,
+      detail):
+    result.detail = "could not read the ship journal: " & detail
+    return
+  result.remaining = entries.len > limit
+  if entries.len > limit:
+    entries.setLen(limit)
+  if entries.len == 0:
+    result.ok = true
+    result.unshippedPruned = status.unshippedPruned
+    return
+  result.firstSeq = entries[0].seq
+  result.lastSeq = entries[^1].seq
+
+  # WHO IS ELIGIBLE: the service and agent class by `[fleet]`, a person by
+  # an interval that contains the row's start. Everyone else's entries are
+  # passed without a trace beyond the cursor.
+  var candidates = initHashSet[int64]()
+  for e in entries:
+    if e.owner.isSome:
+      candidates.incl(e.owner.get)
+  let service = serviceOwners(store.path, owners, candidates)
+  let intervals = consentIntervals(store.path)
+  var byClass: array[ConsentClass, seq[JournalEntry]]
+  for e in entries:
+    if e.owner.isNone:
+      continue
+    if e.owner.get in service:
+      byClass[consentService].add(e)
+    elif consented(intervals, e.owner.get, e.startedAt):
+      byClass[consentPerson].add(e)
+
+  try:
+    createDir(spoolDir)
+    when defined(posix):
+      setFilePermissions(spoolDir, {fpUserRead, fpUserWrite, fpUserExec})
+  except CatchableError as error:
+    result.detail = "cannot prepare the spool directory " & spoolDir & ": " &
+      error.msg
+    return
+  # A `.partial` file is an artifact an earlier export did not finish, so
+  # possibly not yet redacted: it is never sent, and goes now.
+  try:
+    for kind, file in walkDir(spoolDir):
+      # `.partial`, and SQLite's `.partial-journal` / `-wal` beside it.
+      if kind == pcFile and partialSuffix in extractFilename(file):
+        removeFile(file)
+  except CatchableError as error:
+    result.detail = "cannot clear the spool directory " & spoolDir & ": " &
+      error.msg
+    return
+
+  # On any failure below, nothing this export wrote stays behind: the
+  # shipper is told of no artifact, so it would never delete one.
+  proc discardWritten(artifacts: var seq[FleetArtifact]; partial: string) =
+    for artifact in artifacts:
+      try: removeFile(artifact.path)
+      except CatchableError: discard
+    artifacts = @[]
+    if partial.len > 0:
+      try: removeFile(partial)
+      except CatchableError: discard
+
+  let extensionSql = extensionTableSql(store.path)
+  var pruned = initOrderedTable[string, int64]()
+  for consentClass in ConsentClass:
+    let selected = byClass[consentClass]
+    if selected.len == 0:
+      continue
+    let finalPath = spoolDir / (selected[0].hostId & "-" &
+      $result.firstSeq & "-" & $result.lastSeq & "-" & $consentClass &
+      ".sqlite")
+    let artifactPath = finalPath & partialSuffix
+    var failure = ""
+    if not createArtifactSchema(artifactPath, failure):
+      result.detail = failure
+      discardWritten(result.artifacts, artifactPath)
+      return
+    let copied = runSqlite(store.path, copyScript(artifactPath, selected,
+      extensionSql, status.lastExportedSeq))
+    if not copied.ok:
+      result.detail = "could not copy the rows: " & copied.error.strip()
+      discardWritten(result.artifacts, artifactPath)
+      return
+    var rows = 0'i64
+    for line in copied.lines:
+      let f = line.split('|')
+      if f.len == 3 and f[0] == "pruned":
+        let table = hexText(f[1])
+        let count = optInt(f[2]).get(0)
+        if count > 0:
+          pruned[table] = pruned.getOrDefault(table) + count
+      elif f.len == 2 and f[0] == "rows":
+        rows = optInt(f[1]).get(0)
+    if rows == 0:
+      # Every selected row was pruned before export: nothing to send.
+      try: removeFile(artifactPath)
+      except CatchableError: discard
+      continue
+    # A `ci` policy that keeps what CI hosts may share does not exist
+    # yet; until it does, both classes ship under `default`.
+    let policy = rpDefault
+    let report = redactArtifactInPlace(artifactPath, policy, [
+      ("artifact.format", fleetArtifactFormat),
+      ("artifact.consent_class", $consentClass),
+      ("artifact.host_id", selected[0].hostId),
+      ("artifact.first_seq", $result.firstSeq),
+      ("artifact.last_seq", $result.lastSeq),
+      ("artifact.created_at_unix_millis", $nowUnixMillis)])
+    if report.outcome != xoExported:
+      result.detail = "could not redact the artifact: " & report.detail
+      discardWritten(result.artifacts, artifactPath)
+      return
+    # Redacted and compacted: only now under the name the shipper sends.
+    try:
+      moveFile(artifactPath, finalPath)
+    except CatchableError as error:
+      result.detail = "could not publish the artifact " & finalPath & ": " &
+        error.msg
+      discardWritten(result.artifacts, artifactPath)
+      return
+    var size = 0'i64
+    try: size = getFileSize(finalPath)
+    except CatchableError: discard
+    result.artifacts.add(FleetArtifact(consentClass: consentClass,
+      policy: policy, path: finalPath, sizeBytes: size,
+      digest: fileDigest(finalPath), rows: rows))
+
+  # THE ONE WRITE: the range answered, and the pruned counts, in a short
+  # transaction of its own after the read.
+  var sql = "begin immediate;\ninsert into fleet_shipping (id) values (1) " &
+    "on conflict (id) do nothing;\nupdate fleet_shipping set " &
+    "last_exported_seq = max(last_exported_seq, " & $result.lastSeq &
+    ") where id = 1;\n"
+  var tables: seq[string] = @[]
+  for table in pruned.keys:
+    tables.add(table)
+  tables.sort()
+  for table in tables:
+    sql.add("insert into fleet_unshipped_pruned (table_name, row_count) " &
+      "values (" & encodeText(table) & ", " & $pruned[table] & ") on " &
+      "conflict (table_name) do update set row_count = row_count + " &
+      "excluded.row_count;\n")
+  sql.add("commit;\n")
+  if not store.runStatement(sql):
+    result.detail = "could not record the export: " & store.lastError
+    discardWritten(result.artifacts, "")
+    return
+  result.unshippedPruned = readUnshippedPruned(store.path)
+  result.ok = true

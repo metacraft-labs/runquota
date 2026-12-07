@@ -162,6 +162,14 @@ type
       ## ONE-WAY, never answered: a repository's or a task's whole content,
       ## sent once per connection before the first finish that names the
       ## task (`IdentityMinor`).
+    rqExportSince = 61
+      ## The fleet shipper asks for the next artifacts (`FleetExportMinor`,
+      ## host administrator only). Answered with `rqExportAnswer`.
+    rqExportAnswer = 62
+    rqAckExport = 63
+      ## The shipper's outcome: the hub committed up to a seq, or the
+      ## attempt failed. Answered with `rqExportAcked`.
+    rqExportAcked = 64
 
   MessageKind* = RqspMessageKind
 
@@ -1463,6 +1471,42 @@ type
     ## What a `DeclareIdentity` declares. The wire value is the ordinal.
     ikRepository = 0
     ikTask = 1
+
+  ExportSinceMessage* = object
+    ## `rqExportSince` (`FleetExportMinor`).
+    maxEntries*: uint32
+      ## Journal entries to cover at most; 0 is the daemon's default.
+
+  ExportArtifactWire* = object
+    ## One artifact an export wrote, in `ExportAnswerMessage`.
+    consentClass*: string
+      ## `service` or `person`.
+    policy*: string
+      ## The redaction policy it was written under.
+    path*: string
+    sizeBytes*: uint64
+    digest*: string
+      ## `sha256:` and 64 lowercase hex digits.
+    rows*: uint64
+      ## Event rows it carries.
+
+  ExportAnswerMessage* = object
+    ## `rqExportAnswer`: the range covered, whether entries remain, the
+    ## artifacts written and the pruned counts per table.
+    firstSeq*: uint64
+    lastSeq*: uint64
+    remaining*: bool
+    artifacts*: seq[ExportArtifactWire]
+    unshippedPruned*: seq[(string, uint64)]
+
+  AckExportMessage* = object
+    ## `rqAckExport` (`FleetExportMinor`).
+    seq*: uint64
+      ## The hub committed everything up to here (ignored when `failed`).
+    failed*: bool
+    error*: string
+    nextAttemptAtUnixMillis*: uint64
+      ## When the shipper will try again, after a failure; 0 when unknown.
 
   DeclareIdentityMessage* = object
     ## `rqDeclareIdentity` (`IdentityMinor`): an identity's content and the

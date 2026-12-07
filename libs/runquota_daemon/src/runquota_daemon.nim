@@ -159,6 +159,7 @@ proc defaultDaemonConfig*(endpoint = defaultEndpoint();
     ioHeavyRateBytes: DefaultIoHeavyRateBytes,
     ioPressureFile: DefaultIoPressureFile,
     ioPressureOn: measureIoPressure in defaultMeasurements(),
+    fleetShipOn: measureFleetShip in defaultMeasurements(),
     hostBusyFile: ""
   )
 
@@ -192,6 +193,10 @@ proc daemonMeasurements*(config: DaemonConfig): MeasurementSet =
     result.incl(measureMetricsExport)
   if config.ioPressureOn:
     result.incl(measureIoPressure)
+  # Reported on only where it does something: a `[fleet]` table and capture.
+  if config.fleetShipOn and config.fleetConfigured and
+      measureCapture in result:
+    result.incl(measureFleetShip)
 
 proc applyDaemonMeasurementSwitches*(config: var DaemonConfig;
                                      switches: openArray[string]): string =
@@ -232,6 +237,10 @@ proc applyDaemonMeasurementSwitches*(config: var DaemonConfig;
     return "--measurement metrics-export=on needs --metrics-textfile PATH"
   config.captureOn = measureCapture in measurements
   config.ioPressureOn = measureIoPressure in measurements
+  if measureFleetShip in namedOn:
+    config.fleetShipOn = true
+  if measureFleetShip in namedOff:
+    config.fleetShipOn = false
   if measureAmbientSampling notin measurements:
     config.ambientSampleIntervalMillis = 0
   if measureMetricsExport notin measurements:
@@ -276,6 +285,13 @@ proc applyBenchmarkPolicy(config: var DaemonConfig; host: HostConfig) =
   config.benchmarkMaxHoldMillis =
     host.benchmarkMaxHoldMillis.get(DefaultBenchmarkMaxHoldMillis)
 
+proc applyFleetPolicy(config: var DaemonConfig; host: HostConfig) =
+  ## `[fleet]` of the host file. Used by start and by every reload
+  ## (`resolveBudget`): removing the table stops the journal.
+  config.fleetConfigured = host.fleetConfigured
+  config.fleetShareOwners = host.fleetShareOwners
+  config.fleetAgentOwners = host.fleetAgentOwners
+
 proc applyHostConfig*(config: var DaemonConfig; host: HostConfig) =
   ## Overlay the host budget file (`runquota_daemon/host_config`) onto
   ## `defaultDaemonConfig`. `runquotad` applies its flags after this, which is
@@ -292,6 +308,7 @@ proc applyHostConfig*(config: var DaemonConfig; host: HostConfig) =
   config.shareBetweenUsers = shareBetweenUsersOf(host)
   config.applyPredictiveKeys(host)
   config.applyBenchmarkPolicy(host)
+  config.applyFleetPolicy(host)
 
 proc recomputePoolCaps*(config: var DaemonConfig) =
   ## The pool caps from the bottom up: what open sessions declared
@@ -480,6 +497,7 @@ proc resolveBudget*(config: var DaemonConfig; host: HostConfig) =
   config.shareBetweenUsers = share
   config.applyPredictiveKeys(host)
   config.applyBenchmarkPolicy(host)
+  config.applyFleetPolicy(host)
   config.applyClassKeys(host)
 
 proc machineCapacity*(id: string; cpuSlots: MilliCpu; memoryBytes: Bytes;
@@ -1086,6 +1104,15 @@ proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
     result.installCapture(openCapture(effectiveConfig,
       createParent = config.observationDbPath.len > 0,
       bootId = result.observationBootId))
+    # The ship journal follows the store, as on the deferred path
+    # (`captureOpenerMain`). Nothing else holds this daemon yet, so it is
+    # applied here directly.
+    if result.observationStore.captureEnabled and
+        result.observationHostId.len > 0:
+      let on = result.config.fleetShipOn and result.config.fleetConfigured
+      discard result.observationStore.setJournalHost(
+        if on: result.observationHostId else: "") and
+        (not on or result.observationStore.ensureExtensionJournalTriggers())
 
 proc countLeases(daemon: RunQuotaDaemon; state: LeaseLifecycleState): uint32 =
   for lease in daemon.leases.values:
@@ -4393,6 +4420,38 @@ proc daemonMeasurementsJson(config: DaemonConfig): string =
     result.add("\"" & $m & "\":\"" & state & "\"")
   result.add('}')
 
+proc fleetJson(daemon: RunQuotaDaemon): string =
+  ## `runquota fleet status`: whether this host ships, the journal's cursor
+  ## and backlog, the shipper's backoff and the pruned counts. A few small
+  ## reads of the daemon-owned fleet tables; in WAL mode a reader never
+  ## waits on the writer or a retention pass, so this is safe under the
+  ## daemon lock.
+  var json = "{\"configured\":" & $daemon.config.fleetConfigured &
+    ",\"fleet_ship\":" & $daemon.config.fleetShipOn
+  if not daemon.observationCaptureEnabled():
+    return json & ",\"journal_on\":false,\"store\":null}"
+  let status = daemon.observationStore.fleetStatus()
+  if not status.ok:
+    return json & ",\"journal_on\":false,\"store\":{\"error\":" &
+      jsonEscape(status.detail) & "}}"
+  var pruned: seq[string] = @[]
+  for (table, rows) in status.unshippedPruned:
+    pruned.add(jsonEscape(table) & ":" & $rows)
+  proc optMillis(value: Option[int64]): string =
+    if value.isSome: $value.get else: "null"
+  json & ",\"journal_on\":" & $status.journalOn &
+    ",\"store\":{\"acked_seq\":" & $status.ackedSeq &
+    ",\"last_exported_seq\":" & $status.lastExportedSeq &
+    ",\"backlog\":" & $status.backlog &
+    ",\"last_success_at_unix_millis\":" &
+      optMillis(status.lastSuccessAtUnixMillis) &
+    ",\"consecutive_failures\":" & $status.consecutiveFailures &
+    ",\"next_attempt_at_unix_millis\":" &
+      optMillis(status.nextAttemptAtUnixMillis) &
+    ",\"last_error\":" & (if status.lastError.len > 0:
+      jsonEscape(status.lastError) else: "null") &
+    ",\"unshipped_pruned\":{" & pruned.join(",") & "}}}"
+
 proc observationsJson(daemon: RunQuotaDaemon): string =
   ## The write path's own honesty, readable from outside the daemon.
   ##
@@ -4416,6 +4475,7 @@ proc observationsJson(daemon: RunQuotaDaemon): string =
     # before the store's open-time check has returned.
     "\"store_status\":" & jsonEscape($daemon.observationStore.status) & "," &
     "\"write_stats_disabled\":" & $(daemon.config.writeStatsDisabled) & "," &
+    "\"fleet\":" & daemon.fleetJson() & "," &
     "\"accepted\":" & $daemon.observationsAccepted & "," &
     "\"rejected\":" & $daemon.observationsRejected & "," &
     "\"live_self_reports\":" & $liveSelfReports().len & "," &
@@ -10062,6 +10122,17 @@ type
   SharedDaemon = object
     lock: Lock
     daemon: RunQuotaDaemon
+    fleetLock: Lock
+      ## Serializes what the fleet does to the store OUTSIDE `lock`: the
+      ## journal plans applied, and `ExportSince` (which sweeps the spool's
+      ## unfinished files, so two at once would delete each other's).
+      ## Never taken while `lock` is held, nor `lock` while it is.
+    fleetPlanSerial: int64
+      ## Under `lock`: the serial of the latest journal plan decided.
+    fleetAppliedSerial: int64
+      ## Under `fleetLock`: the serial of the latest plan applied. A plan
+      ## decided earlier but applied later (two reloads racing to apply) is
+      ## skipped, so the journal always ends as the last decision said.
 
   QueuedConnection = object
     accepted: AcceptedConnection
@@ -10735,6 +10806,159 @@ else:
     "the host link needs vsock, which this platform does not have"
   proc stopVmLinkListener() = discard
 
+type
+  FleetJournalPlan = object
+    ## What the ship journal should be, decided under the daemon lock and
+    ## applied outside it: setting it is a write to the store, which may
+    ## wait out a retention pass, and nothing else on the host may wait
+    ## behind that: shipping must never cost the host's builds a wait.
+    valid: bool
+    handle: ObservationStore
+    hostId: string
+    on: bool
+    serial: int64
+
+proc fleetJournalPlan(daemon: RunQuotaDaemon): FleetJournalPlan =
+  ## Under the daemon lock. Nothing to do while capture is off: there is no
+  ## store to journal into, and the next install plans again.
+  if not daemon.observationCaptureEnabled:
+    return
+  result.valid = true
+  result.handle = daemon.observationStore.declarationHandle()
+  result.hostId = daemon.observationHostId
+  result.on = daemon.config.fleetShipOn and daemon.config.fleetConfigured and
+    result.hostId.len > 0
+
+proc planFleetJournal(): FleetJournalPlan =
+  ## Under `sharedDaemon.lock`: the plan, numbered in decision order.
+  result = sharedDaemon.daemon.fleetJournalPlan()
+  inc sharedDaemon.fleetPlanSerial
+  result.serial = sharedDaemon.fleetPlanSerial
+
+proc applyFleetJournal(plan: FleetJournalPlan) =
+  ## Outside the daemon lock, under the fleet lock: the journal on for this
+  ## host's rows (every extension table with its trigger), or off. A plan
+  ## older than one already applied is dropped.
+  if not plan.valid or plan.handle.isNil:
+    return
+  acquire(sharedDaemon.fleetLock)
+  defer: release(sharedDaemon.fleetLock)
+  if plan.serial <= sharedDaemon.fleetAppliedSerial:
+    return
+  sharedDaemon.fleetAppliedSerial = plan.serial
+  let ok =
+    if plan.on:
+      plan.handle.setJournalHost(plan.hostId) and
+        plan.handle.ensureExtensionJournalTriggers()
+    else:
+      plan.handle.setJournalHost("")
+  if not ok:
+    try:
+      echo "runquota fleet: could not turn the ship journal " &
+        (if plan.on: "on" else: "off") & ": " & plan.handle.lastError
+      flushFile(stdout)
+    except CatchableError:
+      discard
+
+const MaxAckErrorBytes = 1024
+  ## The longest shipper error an `AckExport` records; a longer one is cut.
+
+proc handleFleetRequest(connection: var LocalConnection;
+                        context: var ConnectionContext; frame: RqspFrame) =
+  ## `ExportSince` and `AckExport` (docs/database.md, "Shipping to the
+  ## fleet store"), on the connection worker and OUTSIDE the daemon lock:
+  ## only the snapshot of the store handle and `[fleet]` is taken under it.
+  ##
+  ## HOST ADMINISTRATOR ONLY, from peer credentials: an export holds every
+  ## consenting owner's rows, so only the host may ask (the shipper runs as
+  ## the daemon's account).
+  if not context.peer.peerIsHostAdministrator(daemonOwnerId()):
+    connection.sendError(frame.header.requestId, diagnostic(diagDenied,
+      "only a host administrator may export to the fleet store",
+      "the shipper (`runquota fleet ship`) runs as the daemon's account"))
+    return
+  var handle: ObservationStore = nil
+  var owners: FleetOwners
+  var configured = false
+  acquire(sharedDaemon.lock)
+  try:
+    if sharedDaemon.daemon.observationCaptureEnabled:
+      handle = sharedDaemon.daemon.observationStore.declarationHandle()
+    configured = sharedDaemon.daemon.config.fleetConfigured and
+      sharedDaemon.daemon.config.fleetShipOn
+    owners = FleetOwners(
+      shareOwners: sharedDaemon.daemon.config.fleetShareOwners,
+      agentOwners: sharedDaemon.daemon.config.fleetAgentOwners)
+  finally:
+    release(sharedDaemon.lock)
+  if handle.isNil:
+    connection.sendError(frame.header.requestId, diagnostic(diagUnavailable,
+      "capture is off on this daemon: there is no store to export from"))
+    return
+  case frame.header.messageKind
+  of rqExportSince:
+    var msg: ExportSinceMessage
+    if not decodeExportSince(frame.payload, msg):
+      connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
+        "invalid ExportSince payload"))
+      return
+    if not configured:
+      connection.sendError(frame.header.requestId, diagnostic(
+        diagUnavailable, "this host does not ship to the fleet store",
+        "the host file has no [fleet] table, or fleet-ship is off"))
+      return
+    let spool = handle.path.parentDir / "fleet-spool"
+    acquire(sharedDaemon.fleetLock)
+    let exported =
+      try:
+        handle.exportSince(owners, int(msg.maxEntries), spool,
+          unixMillisNow())
+      finally:
+        release(sharedDaemon.fleetLock)
+    if not exported.ok:
+      connection.sendError(frame.header.requestId, diagnostic(diagInternal,
+        "fleet export failed: " & exported.detail))
+      return
+    var answer = ExportAnswerMessage(firstSeq: uint64(exported.firstSeq),
+      lastSeq: uint64(exported.lastSeq), remaining: exported.remaining)
+    for artifact in exported.artifacts:
+      answer.artifacts.add(ExportArtifactWire(
+        consentClass: $artifact.consentClass, policy: $artifact.policy,
+        path: artifact.path, sizeBytes: uint64(max(0'i64, artifact.sizeBytes)),
+        digest: artifact.digest, rows: uint64(max(0'i64, artifact.rows))))
+    for (table, rows) in exported.unshippedPruned:
+      if answer.unshippedPruned.len < MaxExportPrunedTables:
+        answer.unshippedPruned.add((table, uint64(max(0'i64, rows))))
+    connection.sendResponse(rqExportAnswer, frame.header.requestId,
+      encodeExportAnswer(answer))
+  of rqAckExport:
+    var msg: AckExportMessage
+    if not decodeAckExport(frame.payload, msg):
+      connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
+        "invalid AckExport payload"))
+      return
+    if msg.seq > uint64(high(int64)) or
+        msg.nextAttemptAtUnixMillis > uint64(high(int64)):
+      connection.sendError(frame.header.requestId, diagnostic(
+        diagInvalidArgument, "AckExport value out of range"))
+      return
+    # Cut at a character boundary, so the kept text stays valid UTF-8 for
+    # `runquota fleet status --json`: back off over continuation bytes.
+    var cut = min(msg.error.len, MaxAckErrorBytes)
+    if cut < msg.error.len:
+      while cut > 0 and (uint8(msg.error[cut]) and 0xC0'u8) == 0x80'u8:
+        dec cut
+    let error = msg.error[0 ..< cut]
+    let refusal = handle.ackExport(int64(msg.seq), msg.failed, error,
+      int64(msg.nextAttemptAtUnixMillis), unixMillisNow())
+    if refusal.len > 0:
+      connection.sendError(frame.header.requestId, diagnostic(
+        diagInvalidArgument, refusal))
+      return
+    connection.sendResponse(rqExportAcked, frame.header.requestId, "")
+  else:
+    discard
+
 proc handleSharedConnection(accepted: AcceptedConnection;
                             socketClass: string) {.thread, gcsafe.} =
   {.cast(gcsafe).}:
@@ -10805,11 +11029,25 @@ proc handleSharedConnection(accepted: AcceptedConnection;
             release(sharedDaemon.lock)
           context.preparedDeclaration = prepareDeclaration(handle, captureOn,
             context, frame)
+        if frame.header.messageKind in {rqExportSince, rqAckExport}:
+          # OUTSIDE THE LOCK, WHOLE: an export reads the store and writes an
+          # artifact, which may take seconds and may wait out a retention
+          # pass. Only the snapshot of what it needs is taken under the
+          # lock, so shipping never makes another request wait.
+          handleFleetRequest(localConnection, context, frame)
+          continue
+        var journal: FleetJournalPlan
         acquire(sharedDaemon.lock)
         try:
           sharedDaemon.daemon.handleRequest(localConnection, context, frame)
+          # A reload may add or remove `[fleet]`, and a declaration may have
+          # created a table that needs its journal trigger.
+          if frame.header.messageKind in {rqReloadHostConfig,
+              rqDeclareExtension}:
+            journal = planFleetJournal()
         finally:
           release(sharedDaemon.lock)
+        applyFleetJournal(journal)
     finally:
       acquire(sharedDaemon.lock)
       try:
@@ -11519,6 +11757,7 @@ proc captureOpenerMain() {.thread, gcsafe.} =
         users: @[])
     var storeLine = ""
     var identityLine = ""
+    var journal: FleetJournalPlan
     acquire(sharedDaemon.lock)
     try:
       # MOVED, not copied: the store ref must end this block owned by the
@@ -11526,8 +11765,10 @@ proc captureOpenerMain() {.thread, gcsafe.} =
       sharedDaemon.daemon.installCapture(move setup)
       storeLine = sharedDaemon.daemon.observationStore.report
       identityLine = sharedDaemon.daemon.observationIdentityReport
+      journal = planFleetJournal()
     finally:
       release(sharedDaemon.lock)
+    applyFleetJournal(journal)
     try:
       echo storeLine
       echo identityLine
@@ -11675,6 +11916,7 @@ proc serve*(config: DaemonConfig): int =
       releaseEndpointLock(lifetimeLock)
     return endpointRefusedExitCode
   initLock(sharedDaemon.lock)
+  initLock(sharedDaemon.fleetLock)
   initConnectionQueue()
   # THE STORE IS NOT OPENED HERE. See `captureOpenerMain`.
   sharedDaemon.daemon = initDaemon(config, deferCapture = true)
@@ -11712,6 +11954,7 @@ proc serve*(config: DaemonConfig): int =
       if storeFileNarrowerActive(): stopStoreFileNarrower()
     stopObservationWriter()
     deinitLock(sharedDaemon.lock)
+    deinitLock(sharedDaemon.fleetLock)
     deinitConnectionQueue()
     when defined(posix):
       releaseEndpointLock(lifetimeLock)
@@ -12114,6 +12357,7 @@ proc serve*(config: DaemonConfig): int =
         listener.close()
         stopClassSockets()
       deinitLock(sharedDaemon.lock)
+      deinitLock(sharedDaemon.fleetLock)
       deinitConnectionQueue()
       # THE LIFETIME LOCK GOES LAST: until here this process still holds the
       # endpoint's directory files, and a launcher that saw the lock free

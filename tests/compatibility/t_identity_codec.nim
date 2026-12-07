@@ -84,7 +84,7 @@ suite "DeclareIdentity":
     check kind == rqLeaseNarrow
     check messageKindFromWire(59'u16, kind)
     check kind == rqDeclareLeasePlan
-    check not messageKindFromWire(61'u16, kind)
+    check not messageKindFromWire(65'u16, kind)
     check IdentityMinor == 23'u16
     check IdentityMinor == LearnedWidthMinor + 1'u16
     check RqspProtocolMinor >= IdentityMinor

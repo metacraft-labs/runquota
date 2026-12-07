@@ -119,7 +119,8 @@ suite "measurement switch parser":
     check implementedMeasurements() ==
       {measureCapture, measureAmbientSampling, measureTreeSampling,
        measureProfiles, measurePressureReports, measureSizingData,
-       measureMetricsExport, measureIoPressure, measureIoSeries}
+       measureMetricsExport, measureIoPressure, measureFleetShip,
+       measureIoSeries}
     # The I/O series is the launching client's, off by default.
     check measurementRegistry[measureIoSeries].implemented
     check measurementRegistry[measureIoSeries].side == measuredByClient
@@ -130,8 +131,10 @@ suite "measurement switch parser":
     check measurementRegistry[measureCapture].defaultOn
     check not measurementRegistry[measureTreeSampling].defaultOn
     check measurementRegistry[measureAmbientSampling].defaultOn
+    # fleet-ship is on by default but does nothing without a [fleet] table.
     check defaultMeasurements() ==
-      {measureCapture, measureAmbientSampling, measureProfiles}
+      {measureCapture, measureAmbientSampling, measureProfiles,
+       measureFleetShip}
     var problem: string
     check measureTreeSampling notin clientMeasurementsFrom("", problem)
 

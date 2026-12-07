@@ -693,7 +693,17 @@ proc redactCopy(path: string; active: set[RedactionCategory];
       report.detail = detail
       return false
 
-  var sql = "begin immediate;\npragma defer_foreign_keys = on;\n"
+  # CHECK CONSTRAINTS ARE NOT EVALUATED for the rewrite. An extension
+  # column declared with `allowed` values carries `check (col in (...))`,
+  # and its text is replaced by a redaction token like every other
+  # extension text, which no such list contains. Evaluated, the check
+  # would fail the whole pass, and every export of a store holding such a
+  # row would fail with it (for the fleet export, the same range on every
+  # retry). The copy is a redacted artifact, not a store anything writes
+  # to, so the constraint has nothing left to protect in it.
+  # https://sqlite.org/pragma.html#pragma_ignore_check_constraints
+  var sql = "pragma ignore_check_constraints = on;\nbegin immediate;\n" &
+    "pragma defer_foreign_keys = on;\n"
   for line in triggers:
     let parts = line.split(canonicalFieldSeparator)
     if parts.len != 2:
@@ -714,6 +724,52 @@ proc redactCopy(path: string; active: set[RedactionCategory];
       report.detail = "sqlite3 exited " & $outcome.exitCode
     return false
   true
+
+proc redactArtifactInPlace*(path: string; policy: RedactionPolicy;
+                            extra: openArray[(string, string)]): ExportReport =
+  ## Applies ``policy`` to an artifact someone else built at ``path`` (the
+  ## fleet export, ``fleet.nim``), records the manifest with the ``extra``
+  ## keys beside the export's own, and compacts the file. The same pass as
+  ## ``exportObservationStore``'s, on a file that is not a store copy: no
+  ## source digest, because the artifact is a selection, not a whole store.
+  ## Never raises.
+  result = ExportReport(outcome: xoFailed, detail: "", policy: policy,
+    categories: activeCategories(policy), cellsRewritten: 0, sourceDigest: "")
+  if not fileExists(path):
+    result.detail = "no such artifact: " & path
+    return
+  if result.categories.len > 0:
+    if not redactCopy(path, result.categories, result):
+      return
+  var manifest = manifestStatement(result)
+  for (key, value) in extra:
+    manifest.add("insert into " & exportManifestTable & " (key, value) " &
+      "values (" & encodeText(key) & ", " & encodeText(value) & ");\n")
+  if not runSqlite(path, manifest).ok:
+    result.detail = "could not record the applied policy"
+    return
+  # Compacted for the same reason as a full export: a replaced cell's old
+  # bytes must not survive in a free page of the file that is shipped.
+  if not runSqlite(path, "vacuum;").ok:
+    result.detail = "could not compact " & path
+    return
+  result.outcome = xoExported
+
+proc fleetTablesDropStatement(path: string): string =
+  ## The daemon-owned fleet tables and their journal triggers, dropped from
+  ## a full export's copy: the ship journal, the cursor, consent and the
+  ## pruned counts describe this host's shipping and are never exported
+  ## (docs/database.md, "Shipping to the fleet store").
+  let triggers = runSqlite(path,
+    "select hex(name) from sqlite_master where type = 'trigger' and " &
+    "substr(name, -15) = '__fleet_journal';")
+  for line in triggers.output.splitLines():
+    if line.len > 0:
+      result.add("drop trigger if exists " & quoteIdentifier(
+        parseHexStr(line)) & ";\n")
+  for table in ["ship_journal", "fleet_shipping", "fleet_consent",
+                "fleet_unshipped_pruned"]:
+    result.add("drop table if exists " & table & ";\n")
 
 proc exportObservationStore*(sourcePath, destinationPath: string;
                              policy: RedactionPolicy): ExportReport =
@@ -762,6 +818,13 @@ proc exportObservationStore*(sourcePath, destinationPath: string;
       "vacuum into " & encodeText(destinationPath) & ";").ok:
     result.outcome = xoFailed
     result.detail = "could not write " & destinationPath
+    return
+
+  let fleetDrops = fleetTablesDropStatement(destinationPath)
+  if fleetDrops.len > 0 and not runSqlite(destinationPath, fleetDrops).ok:
+    result.outcome = xoFailed
+    result.detail = "could not drop the fleet tables from the copy"
+    removeFile(destinationPath)
     return
 
   if result.categories.len > 0:

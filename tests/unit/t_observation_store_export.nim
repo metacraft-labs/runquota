@@ -352,10 +352,13 @@ proc rowCounts(path: string): seq[string] =
   ## table an export dropped is caught even though nothing here knows its
   ## name. The manifest is the one table an artifact is supposed to have
   ## that its source does not, so it is left out and asserted separately.
+  ## The fleet-shipping tables are the converse: the source has them and an
+  ## export drops them by design (`fleetTables`), which the fleet store's
+  ## own tests assert.
   let dump = canonicalDump(path)
   doAssert dump.ok, dump.detail
   for table in dump.tables:
-    if table == exportManifestTable:
+    if table == exportManifestTable or table in fleetTables:
       continue
     result.add(table & "=" & scalar(path, "select count(*) from \"" &
       table & "\";"))
@@ -369,12 +372,21 @@ proc fileHolds(path, secret: string): bool =
 proc dumpWithout(path, table: string): string =
   ## The canonical dump with one table's lines removed, so two stores that
   ## differ only by the export manifest can still be compared as wholes.
+  ## The fleet-shipping tables and their journal triggers, which an export
+  ## drops by design, are removed from both sides the same way.
   let dump = canonicalDump(path)
   doAssert dump.ok, dump.detail
+  proc names(line, name: string): bool =
+    ("|" & name & "|") in line or ("=" & name & "|") in line or
+      (canonicalFieldSeparator & name & canonicalFieldSeparator) in line
   var kept: seq[string] = @[]
   for line in dump.text.splitLines():
-    if ("|" & table & "|") in line or ("=" & table & "|") in line or
-        (canonicalFieldSeparator & table & canonicalFieldSeparator) in line:
+    if line.names(table) or journalTriggerSuffix in line:
+      continue
+    var fleet = false
+    for name in fleetTables:
+      if line.names(name): fleet = true
+    if fleet:
       continue
     kept.add(line)
   kept.join("\n")
