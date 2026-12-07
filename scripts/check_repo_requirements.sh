@@ -218,6 +218,15 @@ while read -r lib _; do
   require_file "libs/${lib}/src/${lib}.nim"
 done < libs/libraries.txt
 
+# The other direction: every library directory is listed. A library missing
+# from the list is skipped by `nim check` here and is missed by consumers that
+# mirror the list in their search paths (runquota_ladder, 2026-12-07:
+# Reprobuild stopped building at `cannot open file: runquota_ladder`).
+for dir in libs/*/; do
+  lib=$(basename "${dir}")
+  grep -Fxq "${lib}" libs/libraries.txt || fail "library ${lib} missing from libs/libraries.txt"
+done
+
 while read -r lib _; do
   case "${lib}" in
     ""|\#*) continue ;;
