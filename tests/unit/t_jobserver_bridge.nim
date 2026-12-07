@@ -22,6 +22,8 @@ import runquota_protocol
 import runquota_cli_support/jobserver_command
 when defined(posix):
   from runquota_cli_support/bridge_join import askBridgeToGrow
+when defined(linux):
+  from std/tempfiles import createTempDir
 
 suite "token arithmetic":
   test "an N-slot grant serves N - 1 tokens; the command holds the Nth":
@@ -892,8 +894,10 @@ suite "giving unused width back":
         if zombie.len > 0: break
         sleep(20)
       check zombie.len > 0
-      check hasLeft(zombie)
-      check not hasLeft($parent.processID)
+      var info: Stat
+      check stat(fifo.path.cstring, info) == 0
+      # Its `fd` cannot be opened, yet it holds nothing and hides nothing.
+      check holdsFile(zombie, info.st_dev, info.st_ino) == holdNo
       var watch = initReaderWatch(parent.processID, fifo.path)
       check watch.look(0) == lookNotWaiting
       check not watch.isBlind
@@ -905,8 +909,8 @@ suite "giving unused width back":
       # The leader calls pthread_exit while another thread opens the FIFO
       # and blocks reading it. The leader then reads Z with no memory map
       # and /proc/<pid>/fd is root's, as for a zombie, but the process
-      # lives and waits for a token: not `hasLeft`, and the watch sees the
-      # reader, neither blind nor taking it for nothing.
+      # lives and waits for a token: it holds the FIFO (`holdsFile`), and
+      # the watch sees the reader, neither blind nor taking it for nothing.
       if findExe("python3").len == 0:
         skip()
       else:
@@ -922,22 +926,83 @@ suite "giving unused width back":
           args = ["-c", script, fifo.path], options = {})
         defer: process.close()
         let pid = $process.processID
+        var info: Stat
+        check stat(fifo.path.cstring, info) == 0
         var leaderGone = false
+        var held = holdNo
         var seen = lookNotWaiting
         for _ in 0 ..< 250:
           let stat = try: readFile("/proc/" & pid & "/stat")
                      except IOError: ""
           leaderGone = ") Z " in stat
           if leaderGone:
+            held = holdsFile(pid, info.st_dev, info.st_ino)
             var watch = initReaderWatch(process.processID, fifo.path)
             seen = watch.look(0)
-            if seen == lookWaiting: break
+            if seen == lookWaiting and held == holdYes: break
           sleep(20)
         check leaderGone
-        check not hasLeft(pid)
+        check held == holdYes
         check seen == lookWaiting
         check fifo.issueTokens(1) == 1
         check process.waitForExit(5000) == 0
+
+    # AS ROOT, THE LEADER'S `fd` OPENS AND IS EMPTY. A leader that called
+    # pthread_exit has no descriptor table. Its /proc/<pid>/fd is root's and
+    # 0500, so for this user it is unreadable, but for root (or a process
+    # with CAP_DAC_READ_SEARCH, as in a root CI container) it opens and
+    # lists nothing. The live threads must be read either way.
+    #
+    # JUSTIFIED STAND-IN: root's view cannot be had without privilege. Under
+    # `unshare -r`, uid 0 in a user namespace still gets EACCES on that
+    # directory (measured on home-pc, Linux 6.12: the leader's `fd` belongs
+    # to the initial namespace's root, over which the namespace holds no
+    # capability). So the procfs entries `holdsFile` reads -- each task's
+    # `stat`, `status` and `fd` -- are laid out in a scratch directory
+    # (`procRoot`) as root would see them, and the `fd` entry of the live
+    # thread is a symlink to a real FIFO, compared by device and inode as
+    # /proc's own are. The real, unprivileged view is the case above.
+    when defined(linux):
+      proc fakeTask(dir, state: string; hasMap: bool;
+                    fds: openArray[string] = []) =
+        ## One task directory as procfs shows it: `stat` with `state` in
+        ## field 3, `status` with `VmSize` only while it has a memory map,
+        ## and an `fd` directory whose entries link to `fds`.
+        createDir(dir / "fd")
+        var fields = @[state]
+        for i in 1 .. 25: fields.add "0"
+        writeFile(dir / "stat", "4242 (python3) " & fields.join(" ") & "\n")
+        writeFile(dir / "status", "Name:\tpython3\nState:\t" & state &
+          "\n" & (if hasMap: "VmSize:\t  10000 kB\n" else: "") &
+          "Threads:\t2\n")
+        for i, target in fds:
+          createSymlink(target, dir / "fd" / $(i + 3))
+
+      test "a leader that has left is read through its live threads even " &
+          "when its own fd directory opens empty (root's view)":
+        var fifo = openJobserverFifo(0)
+        defer: fifo.closeJobserverFifo()
+        var info: Stat
+        check stat(fifo.path.cstring, info) == 0
+        let root = createTempDir("rqproc", "")
+        defer: removeDir(root)
+        # pthread_exit'ed leader 4242, empty `fd`; live thread 4243 holds
+        # the FIFO.
+        fakeTask(root / "4242", "Z", hasMap = false)
+        fakeTask(root / "4242" / "task" / "4242", "Z", hasMap = false)
+        fakeTask(root / "4242" / "task" / "4243", "S", hasMap = true,
+          [fifo.path])
+        check holdsFile("4242", info.st_dev, info.st_ino, root) == holdYes
+        # A live leader whose table is empty holds nothing, and its threads
+        # (which share that table) are not consulted.
+        fakeTask(root / "7", "S", hasMap = true)
+        fakeTask(root / "7" / "task" / "8", "S", hasMap = true, [fifo.path])
+        check holdsFile("7", info.st_dev, info.st_ino, root) == holdNo
+        # Every thread has left: nothing is held.
+        fakeTask(root / "9", "Z", hasMap = false)
+        fakeTask(root / "9" / "task" / "9", "Z", hasMap = false)
+        fakeTask(root / "9" / "task" / "10", "Z", hasMap = false)
+        check holdsFile("9", info.st_dev, info.st_ino, root) == holdNo
 
 suite "a range asked of an older daemon":
   test "below the negotiated-widths minor, the range becomes one value":

@@ -107,8 +107,9 @@
 ## that has given up its memory map on its way out, holds nothing and does
 ## not count as hidden -- once every thread of it has; a process whose main
 ## thread alone has exited (`pthread_exit`) is read through its live
-## threads (`hasLeft`, `holdsFile`). Where the bridge is the reaper of what its command
-## orphans, the orphans are walked too; where it leads its own group (job
+## threads (`holdsFile`), whether its leader's own descriptor directory
+## could not be opened or, as root, opened empty. Where the bridge is the
+## reaper of what its command orphans, the orphans are walked too; where it leads its own group (job
 ## control) and is not their reaper, a jobserver client that leaves the
 ## command's tree by a double fork is not seen, and under such a command the
 ## bridge may stay narrowed.
@@ -1760,38 +1761,21 @@ when defined(linux):
     # A live task has a memory map, which `status` shows as `VmSize`.
     "\nVmSize:" notin readSmall(task / "status")
 
-  proc hasLeft*(pid: string): bool =
-    ## Whether EVERY thread of `pid` is gone, a zombie, or so far into its
-    ## exit that it has given up its memory map (`taskHasLeft`). Such a
-    ## process can wait on nothing, and its `/proc/<pid>/fd` belongs to root
-    ## with mode 0500 (procfs gives a task with no memory map root's
-    ## credentials), so it would otherwise look like a process hiding its
-    ## descriptors.
-    ##
-    ## The leader alone does not say it. A process whose main thread has
-    ## called `pthread_exit` while other threads run has a leader that
-    ## reads exactly like a zombie's -- state `Z`, no `VmSize`, its `fd`
-    ## root's and 0500 -- and is alive: its other threads keep the memory
-    ## map and the descriptor table, and may be waiting for a token.
-    ## https://man7.org/linux/man-pages/man3/pthread_exit.3.html
-    if not taskHasLeft("/proc" / pid):
-      return false
-    for kind, task in walkDir("/proc" / pid / "task"):
-      if not taskHasLeft(task):
-        return false
-    true
-
-  type FileHold = enum
+  type FileHold* = enum
     holdNo ## it does not have the file open, or it has gone
     holdYes
     holdUnreadable ## alive, but its descriptors cannot be read
 
-  proc fdTableHolds(fdDir: string; device: Dev; inode: Ino): FileHold =
+  proc fdTableHolds(fdDir: string; device: Dev; inode: Ino;
+                    entries: var int): FileHold =
     ## Whether the descriptor directory `fdDir` (`/proc/<pid>/fd`, or a
     ## thread's `/proc/<pid>/task/<tid>/fd`) names the file `device`/`inode`;
-    ## `holdUnreadable` when the directory cannot be opened.
+    ## `holdUnreadable` when the directory cannot be opened. `entries`: how
+    ## many descriptors it listed before it answered.
+    entries = 0
     try:
       for kind, fd in walkDir(fdDir, checkDir = true):
+        inc entries
         var info: Stat
         if stat(fd.cstring, info) == 0 and info.st_dev == device and
             info.st_ino == inode:
@@ -1800,33 +1784,53 @@ when defined(linux):
       return holdUnreadable
     holdNo
 
-  proc holdsFile(pid: string; device: Dev; inode: Ino): FileHold =
+  proc holdsFile*(pid: string; device: Dev; inode: Ino;
+                  procRoot = "/proc"): FileHold =
     ## Whether `pid` has the file `device`/`inode` open. Compared by identity,
     ## not by the path a descriptor names: that path is resolved, so a FIFO
     ## made under a symlinked temporary directory would never match its own.
     ## A process whose `/proc/<pid>/fd` cannot be opened while it lives with
     ## a memory map -- a non-dumpable one, or one running with another
     ## user's credentials (a set-user-ID program) -- is `holdUnreadable`:
-    ## nothing can be said of it. A zombie or an exiting process (`hasLeft`)
-    ## is `holdNo`: it waits for nothing. A process whose leader has gone
-    ## that way while other threads live is read through those threads'
-    ## own `fd` directories, and is `holdUnreadable` only when none of them
-    ## can be read either.
-    result = fdTableHolds("/proc" / pid / "fd", device, inode)
-    if result != holdUnreadable:
+    ## nothing can be said of it.
+    ##
+    ## A LEADER THAT HAS LEFT (`taskHasLeft`: a zombie, or so far into its
+    ## exit that it gave up its memory map) has no descriptor table. Its
+    ## `fd` is root's and 0500 (procfs gives a task with no memory map
+    ## root's credentials), so to this user it cannot be opened, and to
+    ## root, or a process with CAP_DAC_READ_SEARCH (a root CI container), it
+    ## opens EMPTY. Either way it says nothing about the process. The live
+    ## threads do: a process whose main thread called `pthread_exit` reads
+    ## exactly like a zombie at its leader and is alive, its other threads
+    ## holding the memory map and the table, perhaps waiting for a token.
+    ## So such a process is read through its live threads' own `fd`
+    ## directories. It is `holdNo` when every thread has left (it waits for
+    ## nothing), and `holdUnreadable` only when no live thread's table can
+    ## be read either.
+    ## https://man7.org/linux/man-pages/man3/pthread_exit.3.html
+    ##
+    ## `procRoot` is where procfs is read; tests lay out root's view there.
+    let leader = procRoot / pid
+    var entries = 0
+    result = fdTableHolds(leader / "fd", device, inode, entries)
+    if result == holdYes or (result == holdNo and entries > 0):
+      # A table was listed: the leader has one, which its threads share.
       return
-    if not taskHasLeft("/proc" / pid):
-      # The leader lives with its memory map: its descriptors are hidden.
-      return holdUnreadable
+    # Empty or unreadable. Only now is the leader's state read, so a walk
+    # over live processes with descriptors costs nothing more.
+    if not taskHasLeft(leader):
+      # A live leader: an empty table holds nothing, and an unreadable one
+      # is hidden.
+      return
     # THE LEADER HAS LEFT. Only the live threads can say anything; each has
     # its own `fd` directory, owned as its own memory map makes it, and
     # threads made by `pthread_create` share one table. When every thread
     # has left, nothing is held.
     result = holdNo
-    for kind, task in walkDir("/proc" / pid / "task"):
+    for kind, task in walkDir(procRoot / pid / "task"):
       if taskHasLeft(task):
         continue
-      case fdTableHolds(task / "fd", device, inode)
+      case fdTableHolds(task / "fd", device, inode, entries)
       of holdYes: return holdYes
       of holdUnreadable: result = holdUnreadable
       of holdNo: discard
