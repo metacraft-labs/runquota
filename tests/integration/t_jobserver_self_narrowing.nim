@@ -77,6 +77,14 @@
 ## 14. A TREE THAT CANNOT BE READ STOPS THE NARROWING: a non-dumpable reader
 ##    hides its descriptors; the bridge stops narrowing and grows back, so
 ##    the reader gets its token (it waited for ever before).
+## 15. A ZOMBIE IS NOT A HIDDEN PROCESS: a never-reaped child's
+##    /proc/<pid>/fd is root's and 0500, but it holds nothing. The bridge
+##    narrows, grows for a reader, and narrows again; it used to stop
+##    narrowing for good at the first look.
+## 16. A CLIENT THAT LEFT THE TREE BY A DOUBLE FORK IS SEEN: re-parented to
+##    the bridge (its subreaper, when it does not lead its group), a reader
+##    started after the narrowing gets its token. It used to wait until the
+##    command ended and was killed as a leftover.
 ##
 ## Linux and macOS: Linux observes "a reader waiting for a token" through
 ## `/proc`; macOS cannot, and takes every token being out for a poll as one.
@@ -717,4 +725,72 @@ when defined(linux) or defined(macosx):
         checkpoint output
         check not stillWaiting
         check code == 0
+        check "took a token" in output
+
+      test "a zombie in the command's tree does not stop the narrowing":
+        # A child that has exited and is never reaped keeps its pid, but
+        # has no memory map, so its /proc/<pid>/fd is root's and 0500. It
+        # holds nothing: the bridge must not take it for a process that
+        # hides its descriptors, stop narrowing and stay wide for the rest
+        # of the run. Here the reader takes one token after the first
+        # narrowing, so the bridge grows, then idles again: it narrows a
+        # second time.
+        var daemon = startDaemon("rqjsn16")
+        defer: daemon.stop()
+        let script = "import os, re, time\n" &
+          "if os.fork() == 0:\n" &
+          "    os._exit(0)\n" &
+          "time.sleep(1.2)\n" &
+          "path = re.search(r'fifo:(\\S+)', " &
+          "os.environ['MAKEFLAGS']).group(1)\n" &
+          "fd = os.open(path, os.O_RDWR)\n" &
+          "token = os.read(fd, 1)\n" &
+          "os.write(fd, token)\n" &
+          "print('took a token', flush=True)\n" &
+          "time.sleep(1.5)\n"
+        var bridge = startBridge(daemon.env, daemon.root,
+          ["python3", "-c", script])
+        defer: bridge.close()
+        let deadline = getMonoTime() + initDuration(seconds = 15)
+        while bridge.running and getMonoTime() < deadline:
+          sleep(100)
+        let stillWaiting = bridge.running
+        if stillWaiting:
+          # Ours: the bridge this case started.
+          bridge.terminate()
+        let code = bridge.waitForExit()
+        let output = bridge.outputStream.readAll()
+        checkpoint output
+        check not stillWaiting
+        check code == 0
+        check "took a token" in output
+        check "cannot all be read in /proc" notin output
+        check output.linesSaying("narrowed itself to 1 ") >= 2
+
+      test "a reader that left the command's tree by a double fork is " &
+          "seen through the bridge it was re-parented to":
+        # `(reader &)` orphans the reader: its subshell exits at once. A
+        # bridge started by this test does not lead its process group, so
+        # it is the reaper of what its command orphans, and the reader is
+        # re-parented to the bridge, outside the command's tree. Started
+        # after the bridge narrowed itself, it waits for a token; the
+        # bridge must see it there and grow back. Before, it waited until
+        # the command ended and the bridge ended it as a leftover.
+        var daemon = startDaemon("rqjsn17")
+        defer: daemon.stop()
+        let reader = daemon.root / "reader.py"
+        writeFile(reader, "import os, re\n" &
+          "path = re.search(r'fifo:(\\S+)', " &
+          "os.environ['MAKEFLAGS']).group(1)\n" &
+          "fd = os.open(path, os.O_RDWR)\n" &
+          "token = os.read(fd, 1)\n" &
+          "os.write(fd, token)\n" &
+          "print('took a token', flush=True)\n")
+        var bridge = startBridge(daemon.env, daemon.root,
+          ["sh", "-c", "sleep 1.2; (python3 " & quoteShell(reader) &
+           " &); sleep 9"])
+        defer: bridge.close()
+        var output = ""
+        check bridge.finish("bridge", output) == 0
+        check "narrowed itself to 1 " in output
         check "took a token" in output

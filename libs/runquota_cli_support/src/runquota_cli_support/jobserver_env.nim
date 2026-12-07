@@ -27,6 +27,19 @@ const
     ## only one of them. The first that names any jobserver decides
     ## (`inheritedJobserver`).
 
+const GrowRequestName* = "grow"
+  ## The file name, beside a bridge's token FIFO in the bridge's own 0700
+  ## directory, of the FIFO a nested supervising client writes one byte into
+  ## to ask the bridge to grow (`growRequestPath`). It exists only while the
+  ## bridge narrows itself and its target is below its preferred width.
+
+proc growRequestPath*(bridgeFifo: string): string =
+  ## Where the bridge whose token FIFO is `bridgeFifo` takes requests to grow.
+  ## Derived from the FIFO's path rather than passed in a variable of its
+  ## own, so the one variable that names a bridge (`JobserverFifoEnvVar`)
+  ## also names this, and a client of a bridge that has none finds nothing.
+  if bridgeFifo.len == 0: "" else: parentDir(bridgeFifo) / GrowRequestName
+
 proc fifoNamedByMakeflags*(makeflags: string): string =
   ## The FIFO a `MAKEFLAGS` names (its last `--jobserver-auth=fifo:` word,
   ## which is the one make itself honours), or "".

@@ -518,6 +518,86 @@ suite "giving unused width back":
     check run.narrowings == 0
     check run.grows.len == 0
 
+  test "a nested client's request grows a narrowed bridge at the first look":
+    # Guessed demand waits for a second look a poll later; a request from a
+    # nested client is certain, and a client starts within about a poll.
+    var narrowing = initSelfNarrowing(1, 8, evidenceObservedReader)
+    var looks = 0
+    let step = narrowing.decideDemand(0, 0, 1, 0,
+      proc (): bool =
+        inc looks
+        false,
+      requested = true)
+    check step.action == demandGrow
+    check step.slots == 8
+    check step.requested
+    # Certain demand needs no reader check.
+    check looks == 0
+    # A request while that grow still waits at the daemon is not resent.
+    let again = narrowing.decideDemand(0, 0, 1, 20, proc (): bool = false,
+      requested = true)
+    check again.action == demandNone
+
+  test "a request is not held back by the backoff, and not asked at full " &
+      "width":
+    var narrowing = initSelfNarrowing(1, 8, evidenceObservedReader)
+    narrowing.backoff.waitMillis = MaxGrowBackoffMillis
+    narrowing.backoff.notBefore = 1_000_000
+    check narrowing.decideDemand(0, 0, 1, 0, proc (): bool = true,
+      requested = true).action == demandGrow
+    var full = initSelfNarrowing(1, 8, evidenceObservedReader)
+    check full.decideDemand(7, 0, 8, 0, proc (): bool = true,
+      requested = true).action == demandNone
+    var off = initSelfNarrowing(1, 8, evidenceNone)
+    check off.decideDemand(0, 0, 1, 0, proc (): bool = true,
+      requested = true).action == demandNone
+
+  test "a grown token's grace doubles with the backoff, from one poll to " &
+      "the cap":
+    var backoff: GrowBackoff
+    check growGraceMillis(backoff) == ResizePollMillis
+    backoff.waitMillis = ResizePollMillis
+    check growGraceMillis(backoff) == 2 * ResizePollMillis
+    backoff.waitMillis = 4 * ResizePollMillis
+    check growGraceMillis(backoff) == 8 * ResizePollMillis
+    backoff.waitMillis = MaxGrowBackoffMillis
+    check growGraceMillis(backoff) == MaxGrowBackoffMillis
+
+  test "a lost daemon restores only what the bridge's own narrowing took":
+    # Never narrowed itself: a target the daemon set is kept.
+    var never = initSelfNarrowing(1, 8, evidenceObservedReader)
+    check never.widthAfterDaemonLost(3, 8) == 3
+    # Narrowed itself from 8 to 1: back to 8.
+    var own = initSelfNarrowing(1, 8, evidenceObservedReader)
+    own.noteNarrowAnswer(1, 1, 0, before = 8)
+    check own.widthAfterDaemonLost(1, 8) == 8
+    # The daemon had narrowed it to 4 first, then the bridge to 1: back to
+    # 4, where the daemon had put it.
+    var both = initSelfNarrowing(1, 8, evidenceObservedReader)
+    both.noteNarrowAnswer(1, 1, 0, before = 4)
+    check both.widthAfterDaemonLost(1, 8) == 4
+    # A narrowing the daemon clamped to where it was is no narrowing.
+    var clamped = initSelfNarrowing(1, 8, evidenceObservedReader)
+    clamped.noteNarrowAnswer(1, 3, 0, before = 3)
+    check clamped.widthAfterDaemonLost(3, 8) == 3
+    # Never above the grant.
+    var wide = initSelfNarrowing(1, 8, evidenceObservedReader)
+    wide.noteNarrowAnswer(1, 1, 0, before = 8)
+    check wide.widthAfterDaemonLost(1, 6) == 6
+
+  when defined(linux):
+    test "a wait channel of 0 from a sleeping thread cannot be read":
+      check classifyWait("pipe_read\n", "S") == waitOnPipe
+      check classifyWait("do_poll.constprop.0", "S") == waitOnPipe
+      check classifyWait("do_nanosleep", "S") == waitNo
+      # `0` from a running thread is no wait; from a sleeping one (no
+      # kallsyms, or a ptrace check failed) it says nothing.
+      check classifyWait("0", "R") == waitNo
+      check classifyWait("0", "S") == waitUnknown
+      check classifyWait("0", "D") == waitUnknown
+      check classifyWait("0", "") == waitNo
+      check classifyWait("", "S") == waitNo
+
   test "which evidence each platform has":
     when defined(linux):
       check PlatformReaderEvidence == evidenceObservedReader
@@ -574,6 +654,84 @@ suite "giving unused width back":
       check fifo.issueTokens(1) == 1
       check reader.waitForExit(5000) == 0
       discard sleeper.waitForExit(5000)
+
+    test "the walk for holders backs off while none holds the FIFO":
+      var fifo = openJobserverFifo(0)
+      defer: fifo.closeJobserverFifo()
+      let idle = startProcess("/bin/sh", args = ["-c", "exec sleep 5"],
+        options = {})
+      defer: idle.close()
+      var watch = initReaderWatch(idle.processID, fifo.path)
+      check watch.look(0) == lookNotWaiting
+      check watch.walkInterval == HolderRebuildMillis
+      check watch.look(HolderRebuildMillis) == lookNotWaiting
+      check watch.walkInterval == 2 * HolderRebuildMillis
+      check watch.look(3 * HolderRebuildMillis) == lookNotWaiting
+      check watch.walkInterval == MaxHolderRebuildMillis
+      check watch.look(3 * HolderRebuildMillis + MaxHolderRebuildMillis) ==
+        lookNotWaiting
+      check watch.walkInterval == MaxHolderRebuildMillis
+      check watch.holderCount == 0
+      idle.terminate()
+      discard idle.waitForExit(5000)
+
+    test "a cached holder that let the FIFO go is not taken for a reader":
+      # Found holding the FIFO at a walk; before the next walk it closes it
+      # and blocks reading another pipe. Counted from the cache alone, that
+      # read was taken for a reader waiting on the bridge.
+      var fifo = openJobserverFifo(0)
+      defer: fifo.closeJobserverFifo()
+      var other = openJobserverFifo(0)
+      defer: other.closeJobserverFifo()
+      let holder = startProcess("/bin/sh", args = ["-c",
+        "exec 3<>" & quoteShell(fifo.path) & "; sleep 0.5; exec 3>&-; " &
+        "exec head -c 1 <>" & quoteShell(other.path)], options = {})
+      defer: holder.close()
+      var watch = initReaderWatch(holder.processID, fifo.path)
+      var found = false
+      for _ in 0 ..< 20:
+        watch = initReaderWatch(holder.processID, fifo.path)
+        discard watch.look(0)
+        # The shell, and the `sleep` it started with the FIFO inherited.
+        if watch.holderCount >= 1:
+          found = true
+          break
+        sleep(10)
+      check found
+      let cached = watch.holderCount
+      # Now it reads the other pipe, and no walk is due before 1 s.
+      sleep(1_000)
+      check watch.look(10) == lookNotWaiting
+      # Checked when it seemed to wait, and dropped.
+      check watch.holderCount < cached
+      check other.issueTokens(1) == 1
+      check holder.waitForExit(5000) == 0
+
+    test "a zombie in the tree does not make the watch blind":
+      # The shell forks `sleep 0` and then becomes `sleep 5`, which never
+      # reaps it: a zombie, whose /proc/<pid>/fd is root's and 0500.
+      var fifo = openJobserverFifo(0)
+      defer: fifo.closeJobserverFifo()
+      let parent = startProcess("/bin/sh", args = ["-c",
+        "sleep 0 & exec sleep 5"], options = {})
+      defer: parent.close()
+      var zombie = ""
+      for _ in 0 ..< 100:
+        for child in readFile("/proc/" & $parent.processID & "/task/" &
+            $parent.processID & "/children").splitWhitespace():
+          let stat = try: readFile("/proc/" & child & "/stat")
+                     except IOError: ""
+          if ") Z " in stat: zombie = child
+        if zombie.len > 0: break
+        sleep(20)
+      check zombie.len > 0
+      check hasLeft(zombie)
+      check not hasLeft($parent.processID)
+      var watch = initReaderWatch(parent.processID, fifo.path)
+      check watch.look(0) == lookNotWaiting
+      check not watch.isBlind
+      parent.terminate()
+      discard parent.waitForExit(5000)
 
 suite "a range asked of an older daemon":
   test "below the negotiated-widths minor, the range becomes one value":

@@ -77,6 +77,16 @@
 ## for a real sub-lease of the bridge's lease first, and runs under it,
 ## rather than going to the host, where it would queue behind the bridge.
 ##
+## A NARROWED BRIDGE GROWS BACK FOR A NESTED CLIENT. A bridge whose command
+## idles narrows itself to its minimum. A nested `runquota run --width 8`
+## started after that idle gap (a CI step's `run; sleep 1; run`) finds no
+## free token, and it starts within about one resize poll, far sooner than
+## a bridge that only guesses demand would ask to grow. So the client asks
+## the narrowed bridge to grow, and waits a little longer for the answer:
+## each of three runs, after idle gaps of 1 s and 0.3 s, gets width 8 on a
+## free host, and the bridge narrows itself in between. At the first
+## implementation the second and third got width 1.
+##
 ## NO EXPECTED PEAK INSIDE A BRIDGE. The bridge's lease already holds the
 ## memory its tree uses, so a joined `run --verbose --expect-mem 2GiB` says
 ## the peak is not sent because it joins the bridge, never that it was sent.
@@ -608,6 +618,32 @@ echo "expect-joined-rc=$?"
       check "runquota run: --expect-mem not sent: the command joins a " &
         "jobserver bridge" in outer.output
       check "expected peak" notin outer.output
+
+    test "a bridge narrowed by an idle gap grows back for a nested run":
+      var daemon = startNestedDaemon("rqbrn", 8000)
+      defer: daemon.stop()
+      discard daemon.writeFakeNim()
+      let script = daemon.writeScript("idle.sh", """
+echo "bridge-width=$RUNQUOTA_RUN_WIDTH"
+"$RQN_CLI" run --width 8 --stats-key first -- "$RQN_NIM" c first
+sleep 1
+"$RQN_CLI" run --width 8 --stats-key after-idle -- "$RQN_NIM" c after-idle
+sleep 0.3
+"$RQN_CLI" run --width 8 --stats-key after-short -- "$RQN_NIM" c after-short
+""")
+      let outer = daemon.runOuter(["jobserver", "--verbose", "--width",
+        "1:8", "--stats-key", "bridge", "--", "sh", script],
+        OuterBoundSeconds)
+      checkpoint outer.output
+      check not outer.timedOut
+      check outer.code == 0
+      check "bridge-width=8" in outer.output
+      check "first width=8" in outer.output
+      check "after-idle width=8" in outer.output
+      check "after-short width=8" in outer.output
+      # Not vacuous: the bridge did narrow itself in the idle gaps, so each
+      # later run's width came from a grow.
+      check outer.output.count("narrowed itself to 1 ") >= 2
 
     test "control: without the bridge's jobserver the nested run queues " &
         "at the host behind the bridge":

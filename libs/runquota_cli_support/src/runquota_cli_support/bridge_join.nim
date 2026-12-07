@@ -23,9 +23,17 @@
 ##      for tokens nobody returns until the make ends.
 ##    - It takes them only while they are free, up to `PREF - 1` (PREF
 ##      clamped to the bridge's `-jN`), and starts its command within
-##      `TokenWaitMillis` with whatever it got. It never blocks for more: a
+##      `TokenWaitMillis` (plus `GrowAnswerMillis` when it asked the bridge
+##      to grow, below) with whatever it got. It never blocks for more: a
 ##      client already holding tokens would otherwise starve a nested one,
 ##      whose tokens come back only when its own ancestor ends.
+##    - Short of that width, it asks the bridge to grow when the bridge
+##      offers it (`askBridgeToGrow`: a bridge that narrowed itself while
+##      its command idled, and is below its preferred width), and then
+##      collects for up to `GrowAnswerMillis` more. Without the request a
+##      CI step's `run; sleep 1; run` ran its second run at width 1: the
+##      bridge acts on demand it only guesses at after two looks a poll
+##      apart, and the client had started by then.
 ##    - A marker whose path is GONE is no bridge at all: `inheritedJobserver`
 ##      reports none, and the client asks the host, so leftover variables
 ##      never skip admission. A path that exists but cannot be opened, or is
@@ -128,6 +136,14 @@ const TokenWaitMillis* = 100
   ## with what it has: one resize poll of the bridge
   ## (`jobserver_command.ResizePollMillis`), so tokens a widening bridge
   ## writes at that moment are still taken.
+
+const GrowAnswerMillis* = 2 * TokenWaitMillis
+  ## How much longer a client waits for tokens after asking a narrowed
+  ## bridge to grow (`askBridgeToGrow`): the bridge takes the request within
+  ## a fifth of a resize poll, the daemon answers a grow in the request's own
+  ## admission pass, and the bridge writes the tokens at once, so on a host
+  ## with the width free they come well within this. On a host without it
+  ## the client starts with what it has, at most this much later.
 
 proc bridgeWidthWanted*(preferredWidth, bridgeJobs: int): int =
   ## The width a client inside a bridge of `bridgeJobs` slots (0 when the
@@ -269,6 +285,27 @@ when defined(posix):
       discard posix.poll(addr pfd, 1, cint(left))
     pendingSignal == 0
 
+  proc askBridgeToGrow*(bridgeFifo: string): bool =
+    ## Asks the bridge whose token FIFO is `bridgeFifo` to grow: one byte
+    ## into its grow-request FIFO (`jobserver_env.growRequestPath`). True when
+    ## it was written. False when there is none -- the bridge is at its
+    ## preferred width, does not narrow itself, or predates requests -- or
+    ## when what is there is not a FIFO, which is never written: the client
+    ## then starts with what it has, as it always did. Never blocks: the
+    ## bridge holds the FIFO open for reading, and one byte always fits.
+    let path = growRequestPath(bridgeFifo)
+    if path.len == 0:
+      return false
+    let fd = posix.open(path.cstring, O_WRONLY or O_NONBLOCK or O_CLOEXEC)
+    if fd < 0:
+      return false
+    defer: discard posix.close(fd)
+    var info: Stat
+    if fstat(fd, info) != 0 or not S_ISFIFO(info.st_mode):
+      return false
+    var request = 'g'
+    posix.write(fd, addr request, 1) == 1
+
   proc giveTokensBack*(tokens: var BridgeTokens) =
     ## Writes every held token back and closes the FIFO. Idempotent. The
     ## FIFO's buffer is far wider than any width, and the bridge holds it
@@ -350,11 +387,21 @@ when defined(posix):
     if why.len > 0:
       stderr.writeLine(who & ": cannot use the jobserver at " &
         jobserver.fifo & " (" & why & "); running at width 1")
-    elif tokens.fd >= 0 and
-        not tokens.takeTokens(wanted - 1, tokenWaitMillis(who)):
-      tokens.giveTokensBack()
-      result.code = 128 + int(pendingSignal)
-      return
+    elif tokens.fd >= 0:
+      var collected = tokens.takeTokens(wanted - 1, tokenWaitMillis(who))
+      # Short of its width, it asks a narrowed bridge to grow and waits a
+      # little longer for the answer: a bridge that narrowed itself over an
+      # idle gap would otherwise give every later nested client width 1.
+      if collected and tokens.held.len < wanted - 1 and
+          askBridgeToGrow(jobserver.fifo):
+        if verbose:
+          stderr.writeLine(who & ": asked the jobserver bridge to grow (" &
+            $(1 + tokens.held.len) & " of " & $wanted & " collected)")
+        collected = tokens.takeTokens(wanted - 1, GrowAnswerMillis)
+      if not collected:
+        tokens.giveTokensBack()
+        result.code = 128 + int(pendingSignal)
+        return
     result.width = 1 + tokens.held.len
     if verbose and why.len == 0 and not jobserver.nearer:
       stderr.writeLine(who & ": joined the jobserver at " & jobserver.fifo &
