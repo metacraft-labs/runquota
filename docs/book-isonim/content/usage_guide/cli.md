@@ -253,7 +253,7 @@ runquota run --adapter list
 
 | Flag | Default | Notes |
 |---|---|---|
-| `--width N` / `--width MIN:PREF` | `1:` host CPUs, at most 8 | `N` alone is a fixed width. With a range, the daemon grants the widest width in `MIN..PREF` that is free, at least `MIN`, and the command waits while not even `MIN` is free. Against a daemon too old to grant ranges, `run` asks for `PREF` slots and, if refused, retries at half, down to `MIN`. `MIN:` keeps the default `PREF`, `:PREF` keeps `MIN` at 1. A fixed width the budget cannot grant fails with exit 1 and the command does not run. |
+| `--width N` / `--width MIN:PREF` | `1:` host CPUs, at most 8 | `N` alone is a fixed width. With a range, the daemon grants the widest width in `MIN..PREF` that is free, at least `MIN`, and the command waits while not even `MIN` is free. Against a daemon too old to grant ranges, `run` asks for `PREF` slots and, if refused, retries at half, down to `MIN`. `MIN:` keeps the default `PREF`, `:PREF` keeps `MIN` at 1. A fixed width the budget cannot grant fails with exit 1 and the command does not run. Without `PREF`, the daemon may replace the default with the command's learned width (below). |
 | `--mem SIZE` | 128 MiB | Memory the lease declares. Inside another lease, none of its own unless given (see [nesting](#inside-another-lease-or-a-jobserver-bridge)). |
 | `--stats-key KEY` | `run/<program>@<project>` | Keys the recorded row and the [estimate](/getting_started/concepts#estimate) lookup. The default is the program's base name plus the name of the nearest enclosing git checkout of the working directory (or of the directory itself). |
 | `--expect-mem SIZE` | none | The memory you expect the command to peak at (bytes, or with a `K`, `M`, `G`, `T` or `KiB`, `MiB`, `GiB`, `TiB` suffix, binary multiples; at least one byte), for a command the daemon has not measured yet. While the stats key has no learned memory figure, the command is admitted at the larger of SIZE and the memory the lease declares (`--mem`, 128 MiB by default); once the daemon has learned a figure for the key, that figure governs and SIZE is ignored, whether it is larger or smaller. SIZE is never a memory cap, never changes what the daemon learns, and is not capped at the machine's budget: a SIZE no machine can hold is refused (exit 1) with the amounts. `runquota leases --json` shows it on the lease (`expected_memory_bytes`) and whether it decided the lease's memory (`expected_memory_applied`). A daemon too old to read it is not sent it, and `run` says `runquota run: --expect-mem not sent: the daemon predates expected-peak hints` on stderr before the command starts. With no daemon it has nothing to size. Under a parent lease or inside a jobserver bridge it is not sent either: the lease is then a sub-lease drawing on memory its parent (or the bridge) was already charged, so the peak has nothing to size, and with `--verbose` `run` says so on stderr instead of saying it was sent (see [nesting](#inside-another-lease-or-a-jobserver-bridge)). |
@@ -266,6 +266,56 @@ The command also gets two environment variables whatever the adapter:
 `RUNQUOTA_RUN_WIDTH` (the grant in slots, for scripts and tools no adapter
 covers) and `RUNQUOTA_RUN_STATS_KEY`. A `RUNQUOTA_SESSION` group exported by a
 launcher is joined, as for every other client.
+
+### The learned width
+
+Without `PREF`, `run` tells the daemon that its preferred width is only the
+default, and the daemon may use the command's learned width instead. The
+daemon learns it from the CPU profile each run sends when it finishes. A run
+sends one only when the `profiles` measurement is on
+(`RUNQUOTA_MEASUREMENT=profiles=on`), so without that switch nothing is
+learned and the default stays.
+
+- For each run that succeeds, the daemon records the largest CPU sample of
+  the profile (the run's peak), the width the run was granted, and the user
+  who ran it. It keeps each user's last 16 runs of each stats key, and keeps
+  them across restarts. A run that fails or is interrupted teaches nothing.
+- Your requests use only your own runs. Another user's runs of the same
+  command never change your width.
+- After 3 runs, the learned width is the 90th-percentile peak in whole
+  slots. A part of a slot is not counted when it is 0.1 of a CPU or less,
+  since the command's own shell and launcher use that much.
+- A command whose width reaches it as a flag (`-j N`) can never use more than
+  it was granted. So a narrow grant does not, on its own, make the learned
+  width narrow. The learned width replaces the default only when a recorded
+  run was granted more than the learned width and did not use the extra:
+  its peak, counted in slots the same way, was no higher than the learned
+  width. Otherwise `run` is granted up to the larger of the default and the
+  learned width.
+  - A single-threaded command first run at the default drops to one slot.
+  - A command that used more than it was granted asks for what it used.
+  - A command that fills every width it gets keeps the default.
+- Only a run that had the CPU it was granted counts as leaving room unused.
+  A run that shared a busy host may have peaked low because the CPU was
+  taken. The daemon judges each run from its own samples of the host's CPU
+  use. It takes them only while capture and ambient sampling are both on
+  (`--measurement capture=on`, with a nonzero
+  `--ambient-sample-interval-millis`, 1000 ms by default), so a run is
+  judged only when it lasts longer than one sampling interval. With capture
+  off, no run is judged, and the learned width never narrows a run below the
+  default. The same holds for a command whose runs all finish within one
+  interval.
+- When none of the recorded runs left room unused, the next run asks for the
+  default again. That run checks the learned width against a wider grant.
+- Runs of different sizes under one stats key (incremental and full builds,
+  say) are learned together, at the 90th percentile. Give them different
+  `--stats-key` values if the wide runs are rare.
+
+An explicit `PREF` is never replaced. `runquota leases --json` shows
+`preferred_width_learned` and the width that was sent, when the learned
+width changed it. `runquota estimates --json` shows each command's
+`learned_width` for your runs, with the runs it was learned from and
+whether each one was judged `uncontended`.
 
 ### Inside another lease or a jobserver bridge
 

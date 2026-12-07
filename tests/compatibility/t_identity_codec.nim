@@ -85,8 +85,8 @@ suite "DeclareIdentity":
     check messageKindFromWire(59'u16, kind)
     check kind == rqDeclareLeasePlan
     check not messageKindFromWire(61'u16, kind)
-    check IdentityMinor == 22'u16
-    check IdentityMinor == ClientNarrowMinor + 1'u16
+    check IdentityMinor == 23'u16
+    check IdentityMinor == LearnedWidthMinor + 1'u16
     check RqspProtocolMinor >= IdentityMinor
 
 suite "the finish names its task":

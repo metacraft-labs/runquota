@@ -25,6 +25,7 @@ import runquota_daemon/class_sockets
 import runquota_daemon/prediction
 import runquota_daemon/host_link
 import runquota_daemon/memory_caps
+import runquota_daemon/learned_width
 import runquota_daemon/memory_fit
 import runquota_admission
 import runquota_codec
@@ -1063,7 +1064,10 @@ proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
     # counts against `MaxDeclarations` nor costs a lookup.
     if row.scope == DeclarationScope and row.declaredCapBytes == 0'u64:
       continue
-    result.estimates[estimateTableKey(row.scope, row.commandStatsId)] = row
+    var loaded = row
+    # The width runs as `noteWidth` keeps them, whatever the file holds.
+    loaded.widthHistory.boundHistory()
+    result.estimates[estimateTableKey(row.scope, row.commandStatsId)] = loaded
     if row.scope == DeclarationScope:
       inc result.declarationCount
     else:
@@ -3715,6 +3719,10 @@ proc leasesJson(daemon: RunQuotaDaemon; viewer: Viewer;
       # last reported. `resources.cpu` is the charge, max(target, current).
       "\"width\":{\"min_milli\":" & $lease.cpuMinMilli &
         ",\"preferred_milli\":" & $lease.cpuPreferredMilli &
+        # LEARNED WIDTH: the preferred width above is the command's learned
+        # one, put in place of the default the client sent.
+        ",\"preferred_width_learned\":" & $lease.preferredWidthLearned &
+        ",\"preferred_sent_milli\":" & $lease.preferredWidthSentMilli &
         ",\"granted_milli\":" & $lease.grantCpuMilli &
         ",\"resizable\":" & $lease.resizable &
         ",\"target_milli\":" & $lease.cpuTargetMilli &
@@ -3868,6 +3876,41 @@ proc topologyJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
     result.add(jsonEscape(key))
   result.add("]}}")
 
+proc learnedWidthJson(history: openArray[WidthObservation];
+                      viewer: Viewer): string =
+  ## A learned row's width (`learned_width`), per owner whose runs it holds:
+  ## whether a width is known, the width and the quantile peak it was
+  ## rounded from, whether a run judged uncontended left room above it
+  ## unused, and the runs behind it, oldest first, each with its verdict.
+  ## Each owner's runs are their own: a caller sees its own, and an
+  ## administrator every owner's.
+  var owners: seq[int64]
+  for entry in history:
+    if entry.ownerId notin owners and (viewer.administrator or
+        (viewer.owner.isSome and viewer.owner.get == entry.ownerId)):
+      owners.add(entry.ownerId)
+  owners.sort()
+  result = "{\"owners\":["
+  for o, owner in owners:
+    if o > 0: result.add(",")
+    let learned = learnedWidth(history, owner)
+    result.add("{\"owner_id\":" & $owner &
+      ",\"known\":" & $learned.known &
+      ",\"width_milli\":" & $learned.widthMilli &
+      ",\"peak_milli\":" & $learned.peakMilli &
+      ",\"room_shown\":" & $learned.roomShown & ",\"runs\":[")
+    var first = true
+    for entry in history:
+      if entry.ownerId != owner:
+        continue
+      if not first: result.add(",")
+      first = false
+      result.add("{\"peak_milli\":" & $entry.peakMilli &
+        ",\"grant_milli\":" & $entry.grantMilli &
+        ",\"uncontended\":" & $entry.uncontended & "}")
+    result.add("]}")
+  result.add("]}")
+
 proc estimatesJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
   ## ``viewer`` is the caller (`host_administrator`). The figures are the
   ## host's, as the estimate path is (a command's cost is a property of the
@@ -3928,7 +3971,8 @@ proc estimatesJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
       # row is learned under `session:<name>` of the finishing session), so
       # it is withheld exactly where the scope is.
       "\"max_peak_session\":" &
-        (if shown: jsonEscape(row.maxPeakSession) else: "null") &
+        (if shown: jsonEscape(row.maxPeakSession) else: "null") & "," &
+      "\"learned_width\":" & learnedWidthJson(row.widthHistory, viewer) &
     "}"
     if shown: named.add(text) else: withheld.add(text)
   withheld.sort()
@@ -5141,8 +5185,42 @@ proc resolveIoClass(daemon: RunQuotaDaemon; lease: var LeaseRow;
       estimate.learnedIoClass(daemon.config.ioHeavyRateBytes)
     lease.ioClassLearned = true
 
+proc learnedWidthRange(daemon: RunQuotaDaemon; sessionId: SessionId;
+                       commandStatsId: string; width: WidthRange;
+                       sentPreferred: var uint32): WidthRange =
+  ## THE LEARNED WIDTH AT INTAKE (`learned_width`). A request whose width
+  ## block marks its preferred width as the client's default gets the
+  ## command's learned width in its place, never below its minimum, before
+  ## it is judged or queued; everything after sees only the range returned.
+  ## The lookup is the in-memory learned row the memory figure is read from
+  ## (the session's scope, the command stats id), so admission reads no
+  ## durable storage, and the width is learned from the runs of the
+  ## session's own owner. `sentPreferred` is the width the client sent when
+  ## it was replaced by a different one, else 0. A malformed range, a
+  ## resizable one (whose width moves anyway, and which teaches none) and
+  ## one from an owner the transport did not identify are returned as sent.
+  result = width
+  sentPreferred = 0'u32
+  if not width.present or not width.preferredDefault or width.resizable or
+      commandStatsId.len == 0 or widthRefusal(width).len > 0 or
+      not daemon.sessions.hasKey(sessionId.value):
+    return
+  let session = daemon.sessions[sessionId.value]
+  let owner = ownerIdOf(session.peer)
+  if owner.isNone:
+    return
+  let key = estimateTableKey(session.sessionScope(), commandStatsId)
+  if not daemon.estimates.hasKey(key):
+    return
+  let learned = learnedWidth(daemon.estimates[key].widthHistory, owner.get)
+  let chosen = learned.preferredFor(width.minMilli, width.preferredMilli)
+  if chosen != width.preferredMilli:
+    result.preferredMilli = chosen
+    sentPreferred = width.preferredMilli
+
 proc recordWidth(daemon: var RunQuotaDaemon; id: uint64;
-                 width: WidthRange; memoryPerSlot = 0'u64) =
+                 width: WidthRange; memoryPerSlot = 0'u64;
+                 sentPreferred = 0'u32) =
   ## Store a queued host lease's range. While queued its `resources.cpu`
   ## holds the preferred width; the grant narrows it to what fits. Its
   ## effective I/O class is resolved here too, from the same block's flags
@@ -5159,6 +5237,8 @@ proc recordWidth(daemon: var RunQuotaDaemon; id: uint64;
     lease.resizable = width.resizable
     lease.acceptsReclaimed = width.acceptsReclaimed
     lease.resources.cpu = milliCpu(width.preferredMilli)
+    lease.preferredWidthLearned = sentPreferred > 0'u32
+    lease.preferredWidthSentMilli = sentPreferred
   else:
     lease.cpuMinMilli = lease.resources.cpu.value
     lease.cpuPreferredMilli = lease.resources.cpu.value
@@ -5315,9 +5395,13 @@ proc finishPeakMemoryBytes(finish: LeaseFinishedMessage): uint64 =
   max(finish.peakMemoryBytes, finish.totals.maxRssBytes)
 
 proc updateEstimateFromFinish(daemon: var RunQuotaDaemon; lease: LeaseRow;
-                              finish: LeaseFinishedMessage) =
+                              finish: LeaseFinishedMessage;
+                              verdict: ContentionVerdict) =
   ## Fold a finish into its command's learned row (`memory_caps.learnFromFinish`
   ## holds the rules, including what a cap breach and an OOM kill teach).
+  ## `verdict` is whether the run was contended (`finishVerdict`): the
+  ## learned width takes a run as having left room unused only when it was
+  ## judged uncontended.
   ##
   ## THE OBSERVED PEAK includes the tree peak of the finish's memory-cap
   ## block when it has one: that figure is the cap mechanism's own
@@ -5345,9 +5429,24 @@ proc updateEstimateFromFinish(daemon: var RunQuotaDaemon; lease: LeaseRow;
   let key = estimateTableKey(scope, lease.commandStatsId)
   var row = daemon.estimates.getOrDefault(key, LearnedEstimateRow(
     scope: scope, commandStatsId: lease.commandStatsId))
-  if not row.learnFromFinish(clamped, observed,
-      uint64(clientInt64(lease.resources.memory.value)), nowUnixMillis(),
-      daemon.sessions[lease.sessionId.value].name):
+  let taughtMemory = row.learnFromFinish(clamped, observed,
+    uint64(clientInt64(lease.resources.memory.value)), nowUnixMillis(),
+    daemon.sessions[lease.sessionId.value].name)
+  # THE WIDTH THE RUN USED (`learned_width`): its CPU profile's peak beside
+  # the width it was granted, under the owner whose run it was. Only a
+  # SUCCESSFUL run of a HOST lease that is NOT RESIZABLE, from an owner the
+  # transport identified: a sub-lease's width comes from its parent and is
+  # never replaced by a learned one; a resizable lease's width moves while
+  # it runs, so its grant is not the room the run had; and a run that
+  # failed, was interrupted or was killed peaked at whatever it reached
+  # before it ended. A contended or unjudged run is recorded, and shows no
+  # room left unused (`learned_width`).
+  let widthOwner = ownerIdOf(lease.peer)
+  let taughtWidth = lease.parentLeaseId == 0'u64 and not lease.resizable and
+    finish.finish.kind == lfSucceeded and widthOwner.isSome and
+    row.widthHistory.noteWidth(profilePeakMilli(finish.cpuProfile),
+      lease.grantCpuMilli, widthOwner.get, verdict == cvUncontended)
+  if not (taughtMemory or taughtWidth):
     return
   row.taughtBy.addOwner(ownerIdOf(lease.peer))
   daemon.estimates[key] = row
@@ -5442,6 +5541,10 @@ proc growthExpectation(daemon: RunQuotaDaemon;
     if not daemon.estimates.hasKey(key):
       continue
     let row = daemon.estimates[key]
+    # A ROW TAUGHT ONLY A WIDTH (`learned_width`) holds no memory figure:
+    # every finish that teaches memory counts in `sampleCount`.
+    if row.sampleCount == 0'u32:
+      continue
     result.found = true
     result.maxObservedPeakBytes = max(result.maxObservedPeakBytes,
       row.maxObservedPeakBytes)
@@ -5472,25 +5575,35 @@ proc foldFinishAtGrant(daemon: var RunQuotaDaemon; key: string;
   estimate.foldIo(finish.totals, finish.sizing.io, finish.sizing.ioProfile)
   daemon.cpuEstimates[key] = estimate
 
+proc finishVerdict(daemon: RunQuotaDaemon;
+                   finish: LeaseFinishedMessage): ContentionVerdict =
+  ## Whether a run that has just finished was contended (`cpu_shape`),
+  ## judged against the ambient samples the sampler holds in memory for the
+  ## run's window; the store is not read. Unknown with no totals, and with
+  ## no sample in the window: capture off (the sampler runs only with it),
+  ## or a run shorter than one cadence.
+  if not finish.totals.known:
+    return cvUnknown
+  let finishedAt = unixMillisNow()
+  var busyPct = 0.0
+  let samples = meanHostCpuBusyPct(
+    finishedAt - min(finishedAt, clientInt64(finish.totals.durationMillis)),
+    finishedAt, busyPct)
+  contention(busyPct, samples, finish.totals.totalCpuMicros,
+    finish.totals.durationMillis, countProcessors(),
+    daemon.config.profileUncontendedPct)
+
 proc foldCpuEstimateFromFinish(daemon: var RunQuotaDaemon; lease: LeaseRow;
-                               finish: LeaseFinishedMessage) =
+                               finish: LeaseFinishedMessage;
+                               verdict: ContentionVerdict) =
   ## Fold a finish's totals and CPU profile into its key's learned CPU
-  ## estimate (``cpu_shape``). Judged against the ambient samples the
-  ## sampler holds in memory for the run's window; the store is not read.
+  ## estimate (``cpu_shape``), with the run's `verdict` (`finishVerdict`).
   if lease.commandStatsId.len == 0 or not finish.totals.known:
     return
   if not daemon.sessions.hasKey(lease.sessionId.value):
     return
   let scope = daemon.sessions[lease.sessionId.value].sessionScope()
   let key = estimateTableKey(scope, lease.commandStatsId)
-  let finishedAt = unixMillisNow()
-  var busyPct = 0.0
-  let samples = meanHostCpuBusyPct(
-    finishedAt - min(finishedAt, clientInt64(finish.totals.durationMillis)),
-    finishedAt, busyPct)
-  let verdict = contention(busyPct, samples, finish.totals.totalCpuMicros,
-    finish.totals.durationMillis, countProcessors(),
-    daemon.config.profileUncontendedPct)
   daemon.foldFinishAtGrant(key, lease, finish, verdict)
   daemon.cpuEstimateTeachers.mgetOrPut(key, @[]).addOwner(
     ownerIdOf(lease.peer))
@@ -8677,10 +8790,15 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       daemon.admission.noteRejected(rejectRefused)
       return
     var expectedApplied = false
+    # The range as admission will see it: a preferred width the client
+    # marked as its default is replaced by the learned one here, once.
+    var sentPreferred = 0'u32
+    let width = daemon.learnedWidthRange(msg.sessionId, msg.commandStatsId,
+      msg.width, sentPreferred)
     let effective = daemon.effectiveResources(msg.sessionId,
-        msg.commandStatsId, perSlotRequested(msg.resources, msg.width),
+        msg.commandStatsId, perSlotRequested(msg.resources, width),
         msg.estimate, msg.expectedMemory, expectedApplied)
-    let malformed = widthRefusal(msg.width)
+    let malformed = widthRefusal(width)
     if malformed.len > 0:
       daemon.admission.noteRejected(rejectInvalid)
       connection.sendResponse(rqLeaseDenied, frame.header.requestId,
@@ -8697,7 +8815,7 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     var reason = ""
     # The owner of the SESSION, which is what the lease will be recorded as
     # (`createQueuedLease` copies the session's peer).
-    if not daemon.possible(effective.rangedResources(msg.width),
+    if not daemon.possible(effective.rangedResources(width),
         ownerKeyOf(daemon.sessions[msg.sessionId.value].peer), reason,
         daemon.sessionClass(msg.sessionId)):
       daemon.admission.noteRejected(rejectBudget)
@@ -8717,8 +8835,8 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       msg.priority,
       msg.purpose
     )
-    daemon.recordWidth(queued.id.value, msg.width,
-      memoryPerSlotOf(msg.resources, msg.width, msg.estimate))
+    daemon.recordWidth(queued.id.value, width,
+      memoryPerSlotOf(msg.resources, width, msg.estimate), sentPreferred)
     daemon.leases[queued.id.value].recordRequester = msg.recordRequester
     daemon.recordExpectedMemory(queued.id.value, msg.expectedMemory,
       expectedApplied)
@@ -9051,11 +9169,14 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     for candidate in msg.candidates:
       var reason = ""
       var expectedApplied = false
+      var sentPreferred = 0'u32
+      let width = daemon.learnedWidthRange(msg.sessionId,
+        candidate.commandStatsId, candidate.width, sentPreferred)
       let effective = daemon.effectiveResources(msg.sessionId,
           candidate.commandStatsId,
-          perSlotRequested(candidate.resources, candidate.width),
+          perSlotRequested(candidate.resources, width),
           candidate.estimate, candidate.expectedMemory, expectedApplied)
-      let malformed = widthRefusal(candidate.width)
+      let malformed = widthRefusal(width)
       if malformed.len > 0:
         daemon.admission.noteRejected(rejectInvalid)
         decisions.add(LeaseDecision(
@@ -9073,7 +9194,7 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
           kind: leaseDecisionDenied,
           resources: effective,
           diagnostic: daemon.benchmarkRefusal()))
-      elif not daemon.possible(effective.rangedResources(candidate.width),
+      elif not daemon.possible(effective.rangedResources(width),
           ownerKeyOf(daemon.sessions[msg.sessionId.value].peer), reason,
           daemon.sessionClass(msg.sessionId)):
         daemon.admission.noteRejected(rejectBudget)
@@ -9094,9 +9215,9 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
           candidate.priority,
           candidate.purpose
         )
-        daemon.recordWidth(lease.id.value, candidate.width,
-          memoryPerSlotOf(candidate.resources, candidate.width,
-            candidate.estimate))
+        daemon.recordWidth(lease.id.value, width,
+          memoryPerSlotOf(candidate.resources, width,
+            candidate.estimate), sentPreferred)
         daemon.leases[lease.id.value].recordRequester =
           candidate.recordRequester
         daemon.recordExpectedMemory(lease.id.value, candidate.expectedMemory,
@@ -9241,7 +9362,11 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     lease.processCount = msg.processCount
     lease.majorPageFaults = msg.majorPageFaults
     lease.pressureEvents = msg.pressureEvents
-    daemon.updateEstimateFromFinish(lease, msg)
+    # JUDGED ONCE, for both learned figures: the CPU shape folds only an
+    # uncontended run, and the learned width takes only one as having left
+    # room unused.
+    let verdict = daemon.finishVerdict(msg)
+    daemon.updateEstimateFromFinish(lease, msg, verdict)
     # THE EXPECTED DURATION IS READ BEFORE THIS FINISH IS FOLDED IN: a
     # client compares its run against what was expected of it, and a run
     # compared with an estimate that already contains it would be measured
@@ -9249,7 +9374,7 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     let expectedMillis =
       if msg.wantExpectedDuration: daemon.expectedUncontendedMillis(lease)
       else: 0'u64
-    daemon.foldCpuEstimateFromFinish(lease, msg)
+    daemon.foldCpuEstimateFromFinish(lease, msg, verdict)
     # THE USED-CPU COUNTER, from what the launcher measured at exit -- never
     # from what was granted. A sub-lease's tree ran inside its parent's,
     # whose launcher's totals already include it.

@@ -32,8 +32,8 @@
 ##   directory this code itself created.
 ##
 ## A file that cannot be narrowed is reported, and the caller turns capture
-## off -- capture degrades and never fails the work it observes -- so rows
-## are not written where another user can read them.
+## off rather than stopping the daemon: rows are not written where another
+## user can read them, and leases are granted as before.
 
 when defined(posix):
   import std/posix
