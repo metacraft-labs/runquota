@@ -256,6 +256,7 @@ runquota run --adapter list
 | `--width N` / `--width MIN:PREF` | `1:` host CPUs, at most 8 | `N` alone is a fixed width. With a range, the daemon grants the widest width in `MIN..PREF` that is free, at least `MIN`, and the command waits while not even `MIN` is free. Against a daemon too old to grant ranges, `run` asks for `PREF` slots and, if refused, retries at half, down to `MIN`. `MIN:` keeps the default `PREF`, `:PREF` keeps `MIN` at 1. A fixed width the budget cannot grant fails with exit 1 and the command does not run. Without `PREF`, the daemon may replace the default with the command's learned width (below). |
 | `--mem SIZE` | 128 MiB | Memory the lease declares. Inside another lease, none of its own unless given (see [nesting](#inside-another-lease-or-a-jobserver-bridge)). |
 | `--stats-key KEY` | `run/<program>@<project>` | Keys the recorded row and the [estimate](/getting_started/concepts#estimate) lookup. The default is the program's base name plus the name of the nearest enclosing git checkout of the working directory (or of the directory itself). |
+| `--state-dependent-peak` | off | The command's peak memory depends on state the command does not name, such as cargo's target directory or an incremental compiler's cache, so a run that found nothing to do says nothing about the next one. The daemon then never caps the command from its history: its [memory cap](#memory-caps) is the memory free when it starts, or a size declared with `runquota expect-growth` when that is larger, however many runs are recorded. Admission and what the daemon learns are unchanged. `runquota leases --json` shows it on the lease (`state_dependent_peak`). A daemon too old to read it is not sent it, and `run` says `runquota run: --state-dependent-peak not sent: the daemon predates it, and may cap the command from its history` on stderr before the command starts. Under a parent lease or inside a jobserver bridge it is not sent: the lease is then a sub-lease, which has no cap of its own. |
 | `--expect-mem SIZE` | none | The memory you expect the command to peak at (bytes, or with a `K`, `M`, `G`, `T` or `KiB`, `MiB`, `GiB`, `TiB` suffix, binary multiples; at least one byte), for a command the daemon has not measured yet. While the stats key has no learned memory figure, the command is admitted at the larger of SIZE and the memory the lease declares (`--mem`, 128 MiB by default); once the daemon has learned a figure for the key, that figure governs and SIZE is ignored, whether it is larger or smaller. SIZE is never a memory cap, never changes what the daemon learns, and is not capped at the machine's budget: a SIZE no machine can hold is refused (exit 1) with the amounts. `runquota leases --json` shows it on the lease (`expected_memory_bytes`) and whether it decided the lease's memory (`expected_memory_applied`). A daemon too old to read it is not sent it, and `run` says `runquota run: --expect-mem not sent: the daemon predates expected-peak hints` on stderr before the command starts. With no daemon it has nothing to size. Under a parent lease or inside a jobserver bridge it is not sent either: the lease is then a sub-lease drawing on memory its parent (or the bridge) was already charged, so the peak has nothing to size, and with `--verbose` `run` says so on stderr instead of saying it was sent (see [nesting](#inside-another-lease-or-a-jobserver-bridge)). |
 | `--adapter NAME` | detected | `nim`, `go`, `nextest`, `nix`, `pnpm`, `yarn`, `playwright`, `npm`; `none` leaves the command line alone and only holds the lease; `list` prints the table and exits. |
 | `--verbose`, `-v` | off | Print the chosen width, the expected peak sent (with `--expect-mem`), what the adapter did and the final command line to stderr. |
@@ -637,7 +638,7 @@ returns it with the grant; the launcher (`run`, `acquire -- CMD`,
 
 | The command has | Cap |
 |---|---|
-| a largest successful peak *M* | the factor × *M* (2 by default), or a declared size when that is larger, never above the machine's budget |
+| a largest successful peak *M*, from at least three recorded runs | the factor × *M* (2 by default) but at least 1 GiB, or a declared size when that is larger, never above the machine's budget |
 | only a declared size | that size or the free budget, whichever is larger, never above the budget |
 | neither | the memory the budget had left when the lease was granted |
 
@@ -645,6 +646,19 @@ Only a successful run measured by the cap's own mechanism raises *M*. A run
 that exceeds its cap is reported, never learned: the launcher prints what the
 cap was, the peak, and both ways to say the growth is expected. A run that
 exceeds a cap computed from the free budget is told it is not a regression.
+
+**A command whose peak depends on state it does not name** gets no cap from
+its history. An incremental tool is the case: `cargo build` with a kept
+target directory peaks at about 25 MiB when everything is fresh and at well
+over 1 GiB when it compiles, with the same command line, so a cap learned from
+the fresh runs would kill the next one that compiles. Say so with
+`runquota run --state-dependent-peak` (or, from the client library,
+`withStateDependentPeak` on the request): such a command is capped as one with
+no recorded maximum, by the memory free when it starts or a declared size
+when that is larger, however many runs are recorded. Its runs still raise *M*,
+which `runquota expect-growth` still shows. Reprobuild marks its cargo actions
+this way itself. `runquota leases --json` shows the mark on the lease
+(`state_dependent_peak`).
 
 The cap is **on by default on Linux and macOS**, and **off by default on
 Windows**. When the host file does not choose a mode, each launch narrows

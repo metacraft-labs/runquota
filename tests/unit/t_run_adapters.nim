@@ -212,6 +212,13 @@ suite "run argument rules":
     check not parseRunArgs(@["--adapter", "nosuch", "--", "x"], options, error)
     check parseRunArgs(@["--adapter", "list"], options, error)
     check options.listAdapters
+    # `--state-dependent-peak` is a switch, off unless given.
+    check parseRunArgs(@["--", "cargo", "build"], options, error)
+    check not options.stateDependentPeak
+    check parseRunArgs(@["--state-dependent-peak", "--", "cargo", "build"],
+      options, error)
+    check options.stateDependentPeak
+    check options.command == @["cargo", "build"]
 
   test "--io-class declares the class; absent, nothing is declared":
     # Beside the learned I/O class, `runquota run` gains

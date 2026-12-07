@@ -22,7 +22,10 @@ const ClassSocketsServed* = defined(linux)
   ## each platform has to be shown to do before its daemon relies on it.
   ## Until then a daemon elsewhere announces `ClassesMinor` and keeps that
   ## minor's behaviour (the class block accepted on its one socket).
-const RqspProtocolMinor* = (when ClassSocketsServed: 23'u16 else: 23'u16)
+const RqspProtocolMinor* = (when ClassSocketsServed: 24'u16 else: 24'u16)
+  ## MINOR 24 (`StateDependentPeakMinor`) ON BOTH ARMS: a request may say its
+  ## command's peak depends on state outside the command, on every platform.
+  ##
   ## MINOR 23 (`IdentityMinor`) ON BOTH ARMS: a client may declare its
   ## repositories and tasks and name a task in a finish, on every platform.
   ##
@@ -328,6 +331,15 @@ const IdentityMinor* = 23'u16
   ## (a reply to a one-way message nobody waits for) and refuses an unknown
   ## presence bit; there its executions carry no task, as before.
   ## Numbered when it landed, as the next free minor.
+const StateDependentPeakMinor* = 24'u16
+  ## The first daemon minor that reads bit 2 of the requester flags word
+  ## (`StateDependentPeakBit`): the request's command has a peak that depends
+  ## on state the command does not name, so the daemon grants it no LEARNED
+  ## memory cap. Client to daemon only, and gated: a daemon below this minor
+  ## refuses the bit, as it refuses every unknown requester flag, so a client
+  ## sends it only to a daemon at this minor or above and otherwise sends the
+  ## request without it (that daemon then grants the cap it always did).
+  ## Numbered when it landed, as the next free minor.
 const MaxDeclaredIdentitiesPerConnection* = 4096
   ## The most identities one connection may declare. The daemon keeps each
   ## declaration's content for the connection's lifetime, so the number is
@@ -348,7 +360,18 @@ const ExpectedMemoryBit* = 2'u32
   ## after the requester flags block (a u32 count equal to the number of
   ## candidates, then one u64 per candidate, 0 for a candidate without the
   ## bit), written only when some candidate sets it.
-const KnownRequesterFlags = RequesterRecordBit or ExpectedMemoryBit
+const StateDependentPeakBit* = 4'u32
+  ## Bit 2 of a request's requester flags word (`StateDependentPeakMinor`):
+  ## the command's peak depends on state outside the command -- an
+  ## incremental tool's persistent output (cargo's target directory) decides
+  ## whether a run compiles everything or nothing -- so its history says
+  ## nothing about the next run's size. The daemon grants such a lease the
+  ## cap of a command with no recorded maximum (basis `budget`, or
+  ## `declared` when a declaration is the larger), whatever its learned row
+  ## holds; its successful finishes still raise that row's maximum. A bit
+  ## alone: no bytes follow it, in `RequestLease` or `OfferCandidates`.
+const KnownRequesterFlags =
+  RequesterRecordBit or ExpectedMemoryBit or StateDependentPeakBit
   ## Every requester flag this build reads. Any other bit is refused, so a
   ## newer client's flag is never silently dropped by an older decoder.
 const ClientMinorToken* = "rqsp-minor="
@@ -979,16 +1002,21 @@ proc encodeLeaseRequest*(msg: LeaseRequestMessage): string =
   # THE REQUESTER FLAGS WORD (`DaemonRunMinor`) follows the width block, so
   # the width block is written whenever it is: a request with one CPU value
   # writes that value at both ends, which every daemon reads as that value.
-  if msg.width.present or msg.recordRequester or msg.expectedMemory.present:
+  let anyFlag = msg.recordRequester or msg.expectedMemory.present or
+    msg.stateDependentPeak
+  if msg.width.present or anyFlag:
     let width =
       if msg.width.present: msg.width
       else: WidthRange(present: true, minMilli: msg.resources.cpu.value,
         preferredMilli: msg.resources.cpu.value)
     w.writeWidthFields(width)
-  if msg.recordRequester or msg.expectedMemory.present:
+  # A request with no flag set writes no word, so its bytes are those of a
+  # request from before the word existed.
+  if anyFlag:
     var flags = 0'u32
     if msg.recordRequester: flags = flags or RequesterRecordBit
     if msg.expectedMemory.present: flags = flags or ExpectedMemoryBit
+    if msg.stateDependentPeak: flags = flags or StateDependentPeakBit
     w.writeU32(flags)
   # The expected peak (`ExpectedMemoryMinor`) follows the flags word that
   # announces it.
@@ -1051,12 +1079,14 @@ proc decodeLeaseRequest*(payload: string; msg: var LeaseRequestMessage): bool =
   if r.remaining != 0:
     if not r.readWidthFields(width): return false
   var recordRequester = false
+  var stateDependentPeak = false
   var expectedMemory = ExpectedMemory(present: false, bytes: 0'u64)
   if r.remaining != 0:
     var flags: uint32
     if not r.readU32(flags): return false
     if (flags and not KnownRequesterFlags) != 0'u32: return false
     recordRequester = (flags and RequesterRecordBit) != 0'u32
+    stateDependentPeak = (flags and StateDependentPeakBit) != 0'u32
     # The bit promises the u64 after the word: a frame that sets it and
     # ends here is malformed, not a request without a hint.
     if (flags and ExpectedMemoryBit) != 0'u32:
@@ -1066,6 +1096,7 @@ proc decodeLeaseRequest*(payload: string; msg: var LeaseRequestMessage): bool =
   msg = LeaseRequestMessage(
     recordRequester: recordRequester,
     expectedMemory: expectedMemory,
+    stateDependentPeak: stateDependentPeak,
     sessionId: sessionId(id),
     label: label,
     commandStatsId: commandStatsId,
@@ -1191,6 +1222,7 @@ proc encodeCandidateOffer*(msg: CandidateOfferMessage): string =
   var anyRange = false
   var anyRecord = false
   var anyExpected = false
+  var anyStateDependent = false
   for candidate in msg.candidates:
     if candidate.width.present:
       anyRange = true
@@ -1198,10 +1230,12 @@ proc encodeCandidateOffer*(msg: CandidateOfferMessage): string =
       anyRecord = true
     if candidate.expectedMemory.present:
       anyExpected = true
+    if candidate.stateDependentPeak:
+      anyStateDependent = true
   # The requester flags block (`DaemonRunMinor`) follows the width block,
   # which is then written too; the expected-peak block (`ExpectedMemoryMinor`)
   # follows the flags block, which is then written too.
-  let anyFlags = anyRecord or anyExpected
+  let anyFlags = anyRecord or anyExpected or anyStateDependent
   if anyRange or anyFlags:
     w.writeU32(uint32(msg.candidates.len))
     for candidate in msg.candidates:
@@ -1218,6 +1252,7 @@ proc encodeCandidateOffer*(msg: CandidateOfferMessage): string =
       var flags = 0'u32
       if candidate.recordRequester: flags = flags or RequesterRecordBit
       if candidate.expectedMemory.present: flags = flags or ExpectedMemoryBit
+      if candidate.stateDependentPeak: flags = flags or StateDependentPeakBit
       w.writeU32(flags)
   if anyExpected:
     w.writeU32(uint32(msg.candidates.len))
@@ -1256,6 +1291,8 @@ proc decodeCandidateOffer*(payload: string;
       if not r.readU32(flags): return false
       if (flags and not KnownRequesterFlags) != 0'u32: return false
       candidates[i].recordRequester = (flags and RequesterRecordBit) != 0'u32
+      candidates[i].stateDependentPeak =
+        (flags and StateDependentPeakBit) != 0'u32
       if (flags and ExpectedMemoryBit) != 0'u32:
         candidates[i].expectedMemory.present = true
         anyExpected = true

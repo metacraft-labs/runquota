@@ -11,6 +11,14 @@
 ## `MinLearnedCapFinishes` finishes of the command are recorded (until then
 ## the budget's cap stands), and it is never below `MinLearnedMemoryCapBytes`.
 ## Before them, the first case below was capped at 46.6 MiB and killed.
+##
+## ARMING AND THE FLOOR DO NOT SETTLE IT. Measured with cargo 1.95 on codetracer's plugin host engine: a cold
+## compile peaks at 1.3 GiB, an up-to-date rerun at 25.4 MiB. After three
+## no-op finishes the learned cap is the 1 GiB floor, and the next compile is
+## killed. A request that says its peak depends on state outside the command
+## (`stateDependentPeak`) is granted the cap of a command with no recorded
+## maximum instead, whatever its row holds. Before that rule the marked case
+## below was capped at 1 GiB, under the 1.3 GiB it needs.
 
 import std/unittest
 
@@ -64,6 +72,58 @@ suite "a learned cap from a run that did no work":
     let cap = capAfter(row)
     check cap.basis == mcbLearned
     check cap.capBytes == 6'u64 * GiB
+
+suite "a command whose peak depends on state outside it":
+  const
+    CargoNoOp = 25'u64 * MiB + 410'u64 * 1024'u64   # 25.4 MiB
+    CargoCold = 1331'u64 * MiB                     # 1.3 GiB
+
+  proc noOpRow(): LearnedEstimateRow =
+    for i in 1 .. int(MinLearnedCapFinishes):
+      doAssert learnFromFinish(result, measuredSuccess(CargoNoOp), CargoNoOp,
+        0'u64, uint64(i))
+
+  test "marked: the budget's cap after any number of no-op finishes":
+    let row = noOpRow()
+    let cap = grantMemoryCap(row.maxObservedPeakBytes, 0'u64, Budget, 0'u64,
+      0'u32, row.sampleCount, stateDependentPeak = true)
+    checkpoint "cap " & $cap.capBytes & " basis " & $cap.basis
+    check cap.basis == mcbBudget
+    check cap.capBytes == Budget
+    check CargoCold <= cap.capBytes
+    # M is still reported beside the cap, though it bounds nothing.
+    check cap.previousMaxBytes == CargoNoOp
+
+  test "marked: the free budget, never below what other leases leave":
+    let row = noOpRow()
+    let held = 60'u64 * GiB
+    let cap = grantMemoryCap(row.maxObservedPeakBytes, 0'u64, Budget, held,
+      0'u32, row.sampleCount, stateDependentPeak = true)
+    check cap.basis == mcbBudget
+    check cap.capBytes == Budget - held
+
+  test "marked: a larger declaration still governs":
+    let row = noOpRow()
+    let declared = 8'u64 * GiB
+    let cap = grantMemoryCap(row.maxObservedPeakBytes, declared, Budget,
+      60'u64 * GiB, 0'u32, row.sampleCount, stateDependentPeak = true)
+    check cap.basis == mcbDeclared
+    check cap.capBytes == declared
+
+  test "unmarked: the same row still arms a learned cap at the floor":
+    let row = noOpRow()
+    let cap = grantMemoryCap(row.maxObservedPeakBytes, 0'u64, Budget, 0'u64,
+      0'u32, row.sampleCount)
+    check cap.basis == mcbLearned
+    check cap.capBytes == MinLearnedMemoryCapBytes
+    # Which is the kill the issue reports: the floor is below the real peak.
+    check cap.capBytes < CargoCold
+
+  test "marked: a successful finish still teaches M":
+    var row = noOpRow()
+    check learnFromFinish(row, measuredSuccess(CargoCold), CargoCold, 0'u64,
+      10'u64)
+    check row.maxObservedPeakBytes == CargoCold
 
 suite "where the largest successful peak came from":
   test "a finish that raises M records its time and session; one that does not, nothing":

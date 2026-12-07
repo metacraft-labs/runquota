@@ -489,6 +489,32 @@ when defined(posix):
       check result.code == 0
       check "expected peak 536870912 bytes (512.0 MiB) sent" in result.output
 
+    test "--state-dependent-peak reaches the lease, and its absence does not":
+      # The flag's whole effect is on the daemon's grant (the cap's basis),
+      # which `libs/runquota_daemon/tests` and
+      # `tests/integration/t_rqm_state_dependent_peak.nim` pin; here it is
+      # that the CLI sends it at all. Mutation: `run` not setting
+      # `withStateDependentPeak` leaves `state_dependent_peak` false.
+      let rq = quoteShell(cliPath())
+      let marked = runq(baseEnv,
+        ["run", "--state-dependent-peak", "--stats-key", "test/state-dep",
+         "--", "sh", "-c", rq & " leases --json"])
+      checkpoint marked.output
+      check marked.code == 0
+      let markedLease = leaseOf(marked.output, "test/state-dep")
+      check not markedLease.isNil
+      if not markedLease.isNil:
+        check markedLease["state_dependent_peak"].getBool()
+      let plain = runq(baseEnv,
+        ["run", "--stats-key", "test/state-dep-none",
+         "--", "sh", "-c", rq & " leases --json"])
+      checkpoint plain.output
+      check plain.code == 0
+      let plainLease = leaseOf(plain.output, "test/state-dep-none")
+      check not plainLease.isNil
+      if not plainLease.isNil:
+        check not plainLease["state_dependent_peak"].getBool()
+
     test "--expect-mem refuses zero, decimal units and junk with exit 2":
       for bad in ["0", "1GB", "1.5G", "-1G", "lots", ""]:
         let result = runq(baseEnv, ["run", "--expect-mem", bad, "--", "true"])

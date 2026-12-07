@@ -108,6 +108,26 @@ proc withExpectedMemory*(request: ResourceRequest;
   result = request
   result.expectedMemory = ExpectedMemory(present: true, bytes: memoryBytes)
 
+proc withStateDependentPeak*(request: ResourceRequest): ResourceRequest =
+  ## Says the command's peak memory depends on STATE THE COMMAND DOES NOT
+  ## NAME (`StateDependentPeakBit`): an incremental tool whose persistent
+  ## output decides how much work a run does. cargo with a kept target
+  ## directory is the case that needed it: a run that finds every crate fresh
+  ## peaks at about 25 MiB, the next one that compiles at well over 1 GiB,
+  ## and nothing in the command line tells the two apart.
+  ##
+  ## The daemon then grants the lease the memory cap of a command with no
+  ## recorded maximum -- the memory free at the grant, or a declared growth
+  ## (`runquota expect-growth`) when that is larger -- whatever the command's
+  ## history holds, so a run that did no work cannot cap the next one that
+  ## does. The finish is learned as always (its peak still raises the
+  ## command's recorded maximum, which admission and the reports read). It
+  ## changes neither admission nor the reservation. Dropped for a daemon
+  ## below ``StateDependentPeakMinor`` (``supportsStateDependentPeak``),
+  ## which grants the cap it always did.
+  result = request
+  result.stateDependentPeak = true
+
 proc withRequesterRecord*(request: ResourceRequest): ResourceRequest =
   ## Ask that, from the grant on, the daemon's lease file name THIS PROCESS
   ## as the lease's running child (`RequesterRecordBit`), so that a daemon
@@ -890,6 +910,12 @@ proc supportsExpectedMemory*(client: RunQuotaClient): bool =
   ## or later. Below it the hint is not sent.
   client.capabilities.protocolMinor >= ExpectedMemoryMinor
 
+proc supportsStateDependentPeak*(client: RunQuotaClient): bool =
+  ## Whether the daemon reads a request's state-dependent-peak bit
+  ## (``withStateDependentPeak``): its `HelloOk` reported
+  ## ``StateDependentPeakMinor`` or later. Below it the bit is not sent.
+  client.capabilities.protocolMinor >= StateDependentPeakMinor
+
 proc expectedForDaemon(client: RunQuotaClient;
                        expected: ExpectedMemory): ExpectedMemory =
   ## The expected peak as this daemon may be sent it: unchanged at
@@ -1198,7 +1224,11 @@ proc requestLease*(session: var RunQuotaSession;
     width: width,
     recordRequester: request.recordRequester and
       session.client[].capabilities.protocolMinor >= DaemonRunMinor,
-    expectedMemory: session.client[].expectedForDaemon(request.expectedMemory)
+    expectedMemory: session.client[].expectedForDaemon(request.expectedMemory),
+    # An older daemon refuses the whole request over a requester flag it
+    # does not know, so the bit goes only where it is read.
+    stateDependentPeak: request.stateDependentPeak and
+      session.client[].supportsStateDependentPeak()
   )
   var validDenial = false
   try:
@@ -1251,7 +1281,8 @@ proc toCandidate*(clientCandidateId: uint64;
     estimate: request.estimate,
     width: request.width,
     recordRequester: request.recordRequester,
-    expectedMemory: request.expectedMemory
+    expectedMemory: request.expectedMemory,
+    stateDependentPeak: request.stateDependentPeak
   )
 
 proc sendCandidateOffer*(session: var RunQuotaSession;
@@ -1270,6 +1301,8 @@ proc sendCandidateOffer*(session: var RunQuotaSession;
       session.client[].capabilities.protocolMinor >= DaemonRunMinor
     entry.expectedMemory = session.client[].expectedForDaemon(
       entry.expectedMemory)
+    entry.stateDependentPeak = entry.stateDependentPeak and
+      session.client[].supportsStateDependentPeak()
     copied.add(entry)
   let msg = CandidateOfferMessage(sessionId: session.id, candidates: copied)
   session.client[].requestFrame(rqOfferCandidates, encodeCandidateOffer(msg))

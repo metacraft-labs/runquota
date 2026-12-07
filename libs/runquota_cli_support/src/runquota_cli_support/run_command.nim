@@ -2,7 +2,8 @@
 ## adapter, run it, release the lease.
 ##
 ##   runquota run [--width MIN[:PREF]] [--mem SIZE] [--stats-key KEY]
-##                [--expect-mem SIZE] [--adapter NAME] [--cap] [--verbose]
+##                [--expect-mem SIZE] [--state-dependent-peak]
+##                [--adapter NAME] [--cap] [--verbose]
 ##                -- COMMAND [ARG...]
 ##
 ## This is the bridge for build tools that have no RunQuota client of
@@ -22,6 +23,16 @@
 ## is a hint, never a cap, and the lease's reservation is unchanged. A
 ## daemon too old to read it is not sent it, and that is said on stderr
 ## before the command starts; with no daemon there is nothing to size.
+##
+## STATE-DEPENDENT PEAK. `--state-dependent-peak` says the command's peak
+## memory depends on state the command line does not name -- an incremental
+## tool's kept output, cargo's target directory -- so a run that found
+## nothing to do says nothing about the next run's size. The request then
+## carries the bit (`withStateDependentPeak`) and the daemon grants the lease
+## the memory cap of a command with no recorded maximum, never one learned
+## from the command's history. A daemon too old to read it is not sent it,
+## and that is said on stderr before the command starts. A sub-lease has no
+## cap of its own, so it carries none.
 ##
 ## EXIT STATUS
 ##   the child's exit status when it ran;
@@ -128,6 +139,10 @@ type
     expectedMemoryBytes*: uint64
       ## `--expect-mem SIZE`: the expected peak to send, or 0 for none (the
       ## parser refuses a SIZE of zero, so 0 is never a size given).
+    stateDependentPeak*: bool
+      ## `--state-dependent-peak`: the command's peak depends on state it
+      ## does not name; its lease gets no learned memory cap (STATE-DEPENDENT
+      ## PEAK above).
     verbose*: bool
     listAdapters*: bool
     command*: seq[string]
@@ -309,6 +324,9 @@ proc parseRunArgs*(args: seq[string]; options: var RunOptions;
         return false
       options.expectedMemoryBytes = size
       i += 2
+    of "--state-dependent-peak":
+      options.stateDependentPeak = true
+      inc i
     of "--verbose", "-v":
       options.verbose = true
       inc i
@@ -323,7 +341,8 @@ proc parseRunArgs*(args: seq[string]; options: var RunOptions;
   if options.command.len == 0:
     error = "missing command; usage: runquota run [--width MIN[:PREF]] " &
       "[--mem SIZE] [--stats-key KEY] [--expect-mem SIZE] " &
-      "[--io-class CLASS] [--adapter NAME] -- COMMAND [ARG...]"
+      "[--state-dependent-peak] [--io-class CLASS] [--adapter NAME] " &
+      "-- COMMAND [ARG...]"
     return false
   true
 
@@ -581,7 +600,16 @@ proc runRun*(args: seq[string];
   # is known to be a host lease.
   let sendExpected = options.expectedMemoryBytes > 0'u64 and
     client.supportsExpectedMemory()
+  # THE STATE-DEPENDENT-PEAK BIT likewise goes only to a daemon that reads
+  # it; an older one would refuse the request. Said before the command
+  # starts: the caller asked that no learned cap bound it, and that daemon
+  # may grant one.
+  let sendStateDependent = options.stateDependentPeak and
+    client.supportsStateDependentPeak()
   proc noteExpectedForHostLease() =
+    if options.stateDependentPeak and not sendStateDependent:
+      stderr.writeLine("runquota run: --state-dependent-peak not sent: the " &
+        "daemon predates it, and may cap the command from its history")
     if options.expectedMemoryBytes > 0'u64:
       if not sendExpected:
         stderr.writeLine("runquota run: --expect-mem not sent: the daemon " &
@@ -709,6 +737,8 @@ proc runRun*(args: seq[string];
       request.commandStatsId = statsKey
       if sendExpected:
         request = request.withExpectedMemory(options.expectedMemoryBytes)
+      if sendStateDependent:
+        request = request.withStateDependentPeak()
       if options.ioClassDeclared:
         request = request.withIoClass(options.ioClass)
       try:

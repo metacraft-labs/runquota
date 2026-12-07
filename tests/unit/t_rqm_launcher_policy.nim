@@ -364,6 +364,24 @@ suite "memoryCapReport":
       "  no successful run of this command is recorded yet, so it had no learned\n" &
       "  cap. This is not a regression. The next run waits for more free memory.\n"
 
+  test "a budget cap over a recorded peak does not say nothing is recorded":
+    # A state-dependent lease, or one whose row is not yet armed, is capped
+    # from the budget although its row holds a largest successful peak;
+    # saying "no successful run is recorded" would contradict
+    # `runquota expect-growth`. Mutation: the old single sentence.
+    let grant = GrantMemoryCap(known: true, capBytes: 6656'u64 * MiB,
+      basis: mcbBudget, factorMilli: 2_000'u32, budgetBytes: 16'u64 * GiB,
+      previousMaxBytes: 25'u64 * MiB)
+    let report = memoryCapReport("cargo", "engine-cargo", grant,
+      FinishMemoryCap(present: true, capBytes: 6656'u64 * MiB,
+        basis: mcbBudget, treePeakBytes: 6656'u64 * MiB), killed = true)
+    check report ==
+      "runquota: stopped at the memory free when it started: cargo (command id engine-cargo)\n" &
+      "  cap 6.5 GiB = the host budget 16.0 GiB minus 9.5 GiB granted to other work;\n" &
+      "  its largest successful peak, 25.0 MiB, set no cap for it (too few runs\n" &
+      "  recorded, or its peak depends on state outside the command).\n" &
+      "  This is not a regression. The next run waits for more free memory.\n"
+
   test "no breach, no report":
     check memoryCapReport("x", "k", learnedGrant, FinishMemoryCap(
       present: true, capBytes: 2'u64 * GiB, basis: mcbLearned,

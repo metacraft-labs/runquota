@@ -11,6 +11,6 @@ deps = [
   # The entry above is this repository itself; its revision changes on every landing,
   # so it is kept apart from the pins below and a merge that moves one of them never touches it.
   { name = "nim-shm-lease", coord_kind = "vcs", url = "https://github.com/metacraft-labs/nim-shm-lease", revision = "9e1cd2b45860806a149e04e21d7036314ce486c7", integrity = "git-sha1:9e1cd2b45860806a149e04e21d7036314ce486c7", version = "", visibility = "public", participation = "", depends = "nim-shm-queue", tags = "" },
-  { name = "nim-shm-queue", coord_kind = "vcs", url = "https://github.com/metacraft-labs/nim-shm-queue", revision = "04c03df1ca2c01e90c1d40b3fee4c159c22dbd51", integrity = "git-sha1:04c03df1ca2c01e90c1d40b3fee4c159c22dbd51", version = "", visibility = "public", participation = "", depends = "", tags = "" },
+  { name = "nim-shm-queue", coord_kind = "vcs", url = "https://github.com/metacraft-labs/nim-shm-queue", revision = "6559215fb1a42f6680096c73e037e837a56ddb02", integrity = "git-sha1:6559215fb1a42f6680096c73e037e837a56ddb02", version = "", visibility = "public", participation = "", depends = "", tags = "" },
   { name = "reprobuild-packages", coord_kind = "vcs", url = "https://github.com/metacraft-labs/reprobuild-packages", revision = "28243245d7c7cfe7f52d3bfc3d8e5a586f144b8e", integrity = "git-sha1:28243245d7c7cfe7f52d3bfc3d8e5a586f144b8e", version = "", visibility = "public", participation = "", depends = "", tags = "" }
 ]

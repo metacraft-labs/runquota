@@ -548,6 +548,12 @@ type
       ## `runquota explain`):
       ## admission already folded it into `resources.memory`, and it is
       ## never written into the learned table.
+    stateDependentPeak*: bool
+      ## The request said the command's peak depends on state the command
+      ## does not name (`StateDependentPeakBit`): its grant's memory cap is
+      ## computed as for a command with no recorded maximum
+      ## (`memory_caps.grantMemoryCap`). Its finishes are learned as any
+      ## other's.
     expectedMemoryApplied*: bool
       ## Whether that expected peak DECIDED the effective memory: no
       ## estimate was supplied, the command had no learned memory figure,

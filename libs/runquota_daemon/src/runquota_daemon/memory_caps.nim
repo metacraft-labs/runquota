@@ -61,7 +61,8 @@ proc grantMemoryCap*(maxPeakBytes, declaredBytes, budgetBytes,
                      othersBytes: uint64; factorMilli: uint32;
                      recordedFinishes = MinLearnedCapFinishes;
                      maxPeakUnixMillis = 0'u64;
-                     maxPeakSession = ""): GrantMemoryCap =
+                     maxPeakSession = "";
+                     stateDependentPeak = false): GrantMemoryCap =
   ## The cap of a host lease with a memory dimension, from the command's
   ## largest successful peak (M), its declared cap (D), the target machine's
   ## memory budget (B) and what admission keeps from this lease on that
@@ -75,6 +76,13 @@ proc grantMemoryCap*(maxPeakBytes, declaredBytes, budgetBytes,
   ##   finish count keep a peak from a run that did no work (an incremental
   ##   compiler finding everything fresh) from capping the next real one;
   ## * M > 0 with fewer finishes recorded: as if M were 0, below;
+  ## * a lease whose request said its peak depends on state outside the
+  ##   command (`stateDependentPeak`, `StateDependentPeakBit`): as if M were
+  ##   0, below, however many finishes are recorded. Arming and the floor
+  ##   cannot settle such a command: an up-to-date cargo run peaks at 25 MiB
+  ##   and the next one that compiles at 1.3 GiB, so after three no-op
+  ##   finishes even the 1 GiB floor kills it. Only the client knows its
+  ##   command keeps state between runs, so it is the client that says so;
   ## * M = 0, D > 0: min(B, max(D, B − H)), basis `declared` when D is the
   ##   larger and `budget` otherwise -- a declaration only ever raises a cap;
   ## * otherwise B − H, basis `budget`: the memory admission had not promised
@@ -89,7 +97,11 @@ proc grantMemoryCap*(maxPeakBytes, declaredBytes, budgetBytes,
     provenanceKnown: maxPeakUnixMillis > 0'u64,
     previousMaxUnixMillis: maxPeakUnixMillis,
     previousMaxSession: maxPeakSession)
-  if maxPeakBytes > 0'u64 and recordedFinishes >= MinLearnedCapFinishes:
+  # `previousMaxBytes` above still reports M for a state-dependent lease:
+  # the report and the inspection output name the largest successful peak
+  # even where it is not used as a bound.
+  if maxPeakBytes > 0'u64 and recordedFinishes >= MinLearnedCapFinishes and
+      not stateDependentPeak:
     let learned = max(learnedCapBytes(maxPeakBytes, factor), MinLearnedMemoryCapBytes)
     if declaredBytes > learned:
       result.capBytes = min(budgetBytes, declaredBytes)

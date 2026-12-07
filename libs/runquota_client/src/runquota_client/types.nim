@@ -130,3 +130,9 @@ type
       ## only to a daemon at ``ExpectedMemoryMinor`` or above (an older one
       ## refuses the requester flag that announces it); check
       ## ``supportsExpectedMemory`` to tell a caller it was dropped.
+    stateDependentPeak*: bool
+      ## ``withStateDependentPeak``: the command's peak depends on state it
+      ## does not name, so the daemon grants it no learned memory cap. Sent
+      ## only to a daemon at ``StateDependentPeakMinor`` or above (an older
+      ## one refuses the requester flag); check
+      ## ``supportsStateDependentPeak`` to tell a caller it was dropped.

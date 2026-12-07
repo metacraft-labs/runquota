@@ -98,13 +98,16 @@ proc renderUsage*(programName: string): string =
     "    column is on the row, so jq does the ranking, percentiles and diffing.\n" &
     "    stats exit codes: 0 rows returned, 3 no answer (no-data/unknown-key/\n" &
     "    no-rows-in-scope), 4 no instrument (capture-off/daemon-unreachable/denied)\n" &
-    "  " & programName & " run [--width N|MIN:PREF] [--stats-key KEY] [--expect-mem SIZE] [--io-class CLASS] [--project P] [--entry-point E] [--adapter NAME|none|list] [--cap] [--verbose] -- COMMAND [ARG...]\n" &
+    "  " & programName & " run [--width N|MIN:PREF] [--stats-key KEY] [--expect-mem SIZE] [--state-dependent-peak] [--io-class CLASS] [--project P] [--entry-point E] [--adapter NAME|none|list] [--cap] [--verbose] -- COMMAND [ARG...]\n" &
     "    runs COMMAND under a CPU lease and passes the grant to it through an\n" &
     "    adapter (nim, go, nextest, nix, pnpm, yarn, playwright; --adapter list);\n" &
     "    --cap holds the tree to the granted width (Linux cgroup cpu.max; said\n" &
     "    on stderr where it cannot be enforced); --expect-mem SIZE admits a\n" &
     "    key with no learned memory figure at SIZE (a hint, never a cap; the\n" &
-    "    learned figure governs once there is one). Exits with the command's\n" &
+    "    learned figure governs once there is one); --state-dependent-peak\n" &
+    "    says the command's peak depends on state it does not name (cargo's\n" &
+    "    target dir), so its memory cap is never learned from its history.\n" &
+    "    Exits with the command's\n" &
     "    status, 2 on bad arguments, 1 when no lease was granted, 127 when it\n" &
     "    cannot start\n" &
     "  " & programName & " jobserver [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--project P] [--entry-point E] [--verbose] -- COMMAND [ARG...]\n" &

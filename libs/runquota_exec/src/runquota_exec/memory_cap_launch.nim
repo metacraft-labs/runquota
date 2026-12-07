@@ -300,13 +300,27 @@ proc memoryCapReport*(command, commandStatsId: string; grant: GrantMemoryCap;
       elif finishBlock.exceededAdvisory:
         "passed the memory free when it started, not killed (advisory)"
       else: "an allocation was refused at the memory free when it started"
+    # WHY THERE WAS NO LEARNED CAP. Either nothing is recorded, or a
+    # maximum is recorded and was not used as a bound: too few finishes to
+    # arm it, or a request that said the command's peak depends on state
+    # outside it (`StateDependentPeakBit`). Saying "nothing is recorded" in
+    # the second case would contradict `runquota expect-growth`'s answer.
+    let why =
+      if grant.previousMaxBytes == 0'u64:
+        "  no successful run of this command is recorded yet, so it had no " &
+          "learned\n" &
+          "  cap. "
+      else:
+        "  its largest successful peak, " &
+          formatBinaryBytes(grant.previousMaxBytes) &
+          ", set no cap for it (too few runs\n" &
+          "  recorded, or its peak depends on state outside the command).\n" &
+          "  "
     return "runquota: " & headline & ": " & subject & "\n" &
       "  cap " & formatBinaryBytes(capBytes) & " = the host budget " &
       formatBinaryBytes(grant.budgetBytes) & " minus " &
       formatBinaryBytes(others) & " granted to other work;\n" &
-      "  no successful run of this command is recorded yet, so it had no " &
-      "learned\n" &
-      "  cap. This is not a regression. The next run waits for more free " &
+      why & "This is not a regression. The next run waits for more free " &
       "memory.\n"
   let derivation =
     case basis

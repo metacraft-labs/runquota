@@ -3695,6 +3695,9 @@ proc leasesJson(daemon: RunQuotaDaemon; viewer: Viewer;
       # reservation was larger.
       "\"expected_memory_bytes\":" & $lease.expectedMemoryBytes & "," &
       "\"expected_memory_applied\":" & $lease.expectedMemoryApplied & "," &
+      # Whether the request said its peak depends on state outside the
+      # command, which keeps its memory cap off the learned basis.
+      "\"state_dependent_peak\":" & $lease.stateDependentPeak & "," &
       "\"peak_memory_bytes\":" & $lease.peakMemoryBytes & "," &
       "\"process_count\":" & $lease.processCount & "," &
       # WHICH PROCESS A `supervisor_lost` LEASE IS WAITING FOR. Without it an
@@ -5464,7 +5467,9 @@ proc leaseMemoryCap(daemon: RunQuotaDaemon; lease: LeaseRow;
   ##
   ## M is the command's largest successful peak in the SESSION's scope, the
   ## same row admission reads; D is the declaration, which is the command's
-  ## whatever launcher runs it (`DeclarationScope`).
+  ## whatever launcher runs it (`DeclarationScope`). A lease whose request
+  ## said its peak depends on state outside the command is never capped
+  ## from M (`LeaseRow.stateDependentPeak`).
   if lease.parentLeaseId != 0'u64 or lease.resources.memory.value == 0'u64:
     return GrantMemoryCap(known: false)
   var machine: MachineCapacity
@@ -5490,7 +5495,7 @@ proc leaseMemoryCap(daemon: RunQuotaDaemon; lease: LeaseRow;
       declared = daemon.estimates[declaration].declaredCapBytes
   grantMemoryCap(maxPeak, declared, machine.memoryBytes.value,
     othersMemoryBytes, daemon.config.memoryCapFactorMilli, finishes,
-    maxPeakAt, maxPeakSession)
+    maxPeakAt, maxPeakSession, lease.stateDependentPeak)
 
 proc memoryKeptFromLease(daemon: RunQuotaDaemon; lease: LeaseRow): uint64 =
   ## *H* of the memory cap (`memory_caps.grantMemoryCap`): what admission
@@ -8838,6 +8843,7 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     daemon.recordWidth(queued.id.value, width,
       memoryPerSlotOf(msg.resources, width, msg.estimate), sentPreferred)
     daemon.leases[queued.id.value].recordRequester = msg.recordRequester
+    daemon.leases[queued.id.value].stateDependentPeak = msg.stateDependentPeak
     daemon.recordExpectedMemory(queued.id.value, msg.expectedMemory,
       expectedApplied)
     # IT CANNOT WAIT: the CPU pressure gate may refuse it, as a request that
@@ -9220,6 +9226,8 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
             candidate.estimate), sentPreferred)
         daemon.leases[lease.id.value].recordRequester =
           candidate.recordRequester
+        daemon.leases[lease.id.value].stateDependentPeak =
+          candidate.stateDependentPeak
         daemon.recordExpectedMemory(lease.id.value, candidate.expectedMemory,
           expectedApplied)
         offeredIds.add(lease.id.value)

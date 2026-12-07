@@ -378,6 +378,12 @@ type
       ## The expected peak (`ExpectedMemoryMinor`; see `ExpectedMemoryBit`):
       ## announced by a bit of the requester flags word, which is then
       ## always written, and carried as one u64 after it.
+    stateDependentPeak*: bool
+      ## The command's peak depends on state the command does not name (an
+      ## incremental tool's persistent output), so the daemon grants it no
+      ## learned memory cap (`StateDependentPeakMinor`; see
+      ## `StateDependentPeakBit`). A bit of the requester flags word, which is
+      ## then always written; no bytes follow it.
 
   RequestSubLeaseMessage* = object
     ## A lease granted from a PARENT lease's width and memory, never from
@@ -429,6 +435,9 @@ type
       ## As `LeaseRequestMessage.expectedMemory`: its bit in the candidate's
       ## requester flags word, its bytes in the offer's parallel expected-peak
       ## block after the flags block (one u64 per candidate, 0 where absent).
+    stateDependentPeak*: bool
+      ## As `LeaseRequestMessage.stateDependentPeak`: its bit in the
+      ## candidate's requester flags word, and nothing else.
 
   CandidateOfferMessage* = object
     sessionId*: SessionId

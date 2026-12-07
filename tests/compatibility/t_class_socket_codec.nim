@@ -63,11 +63,12 @@ suite "class_socket_codec":
   test "the minor number":
     check ClassSocketsMinor == 13'u16
     check ClassSocketsMinor > ClassesMinor
-    # Every platform's daemon announces at least the identity minor (23),
-    # which passes this one; whether class sockets exist is
+    # Every platform's daemon announces at least the state-dependent-peak
+    # minor (24), which passes this one; whether class sockets exist is
     # `ClassSocketsServed`, and no client gates on the minor for them.
     check RqspProtocolMinor >= ClassSocketsMinor
-    check RqspProtocolMinor == IdentityMinor
+    check RqspProtocolMinor == StateDependentPeakMinor
+    check StateDependentPeakMinor == IdentityMinor + 1'u16
     check IdentityMinor == LearnedWidthMinor + 1'u16
     check LearnedWidthMinor == ClientNarrowMinor + 1'u16
     check ClientNarrowMinor == ExpectedMemoryMinor + 1'u16
