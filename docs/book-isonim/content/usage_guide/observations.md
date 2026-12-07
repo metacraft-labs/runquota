@@ -9,15 +9,14 @@ one row per executed process, plus the host-wide ambient load around it. It is
 what turns "how much memory will this need?" from a guess into a measurement,
 and it is what [`runquota stats`](/usage_guide/stats) reads.
 
-## Turning capture on
+## Capture is on
 
-Capture is **off by default**. It is the `capture` measurement (see
-[Measurement switches](#measurement-switches) below), and the overhead gate
-measured it above the measurement budget, so it stays off by default until a
-gate run passes with it on. Turn it on with `runquotad --measurement
-capture=on`. Nothing can retroactively capture the week that would have
-answered "did this test ever pass on this host", so turn it on on any host
-whose history you will want to ask about.
+Capture is **on by default**. It is the `capture` measurement (see
+[Measurement switches](#measurement-switches) below). Nothing can
+retroactively capture the week that would have answered "did this test ever
+pass on this host", so the history has to exist before anyone asks; the
+overhead gate keeps measuring what capture costs, and that cost is work to
+reduce. Turn it off with `runquotad --measurement capture=off`.
 
 With capture on, where the store lives, in precedence order:
 
@@ -55,10 +54,10 @@ measurement has a name and a switch:
 
 | Name | Taken by | Status |
 |---|---|---|
-| `capture` | the daemon: execution rows, extension rows and self-reports into this store | off by default: it costs more than the measurement budget allows |
+| `capture` | the daemon: execution rows, extension rows and self-reports into this store | on by default |
 | `ambient-sampling` | the daemon: the host-wide load sampler | on by default; it writes into this store, so it samples only while `capture` is on |
 | `tree-sampling` | the launching client: samples of the child tree's resident memory and process count while it waits, which become the finish's summed peak memory | off by default: it costs more than the measurement budget allows |
-| `profiles` | the launching client: a CPU profile of the child tree (Linux and macOS), see "CPU totals and profiles" below | off by default |
+| `profiles` | the launching client: a CPU profile of the child tree (Linux and macOS), see "CPU totals and profiles" below | on by default |
 | `metrics-export` | the daemon: the [capacity figures text file](/usage_guide/daemon#exporting-capacity-figures-for-prometheus) | off unless `runquotad --metrics-textfile PATH` names a file; `metrics-export=on` without one is refused |
 | `pressure-reports` | the launching client: [build-wait pressure](/usage_guide/daemon#build-wait-pressure) reports (Reprobuild, `runquota run`, `runquota jobserver`) | off by default |
 | `sizing-data` | the launching client: the tree's summed resident memory over time, the root's storage bytes at its exit, and (Reprobuild) each action's `after` list, see "Profiles and sizing" in the CLI guide (Linux and macOS) | off by default |

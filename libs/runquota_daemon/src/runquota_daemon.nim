@@ -637,10 +637,9 @@ proc addOwner(owners: var seq[int64]; owner: Option[int64]) =
 proc effectiveObservationDbPath*(config: DaemonConfig): string =
   ## Where this daemon's observation store lives, given its configuration.
   ##
-  ## CAPTURE IS OFF WITHOUT A SWITCH. It is the ``capture`` measurement,
-  ## and it is off by default because it costs more than the measurement
-  ## budget allows (``runquota_core/measurement``); ``--measurement
-  ## capture=on`` turns it on. An empty path is what every downstream
+  ## CAPTURE IS ON WITHOUT A SWITCH. It is the ``capture`` measurement,
+  ## on by default (``runquota_core/measurement``); ``--measurement
+  ## capture=off`` turns it off. An empty path is what every downstream
   ## component reads as "capture off".
   ##
   ## Four states, and the order matters:
@@ -648,8 +647,8 @@ proc effectiveObservationDbPath*(config: DaemonConfig): string =
   ## 1. ``writeStatsDisabled`` — the operator said no. It wins over
   ##    everything else, so ``--observation-db X --no-write-stats`` is off
   ##    rather than ambiguous.
-  ## 2. ``captureOn`` false — capture was not turned on. Naming a store
-  ##    file alone does not turn it on: the measurement has one switch.
+  ## 2. ``captureOn`` false — capture was turned off. Naming a store
+  ##    file does not turn it back on: the measurement has one switch.
   ## 3. an explicit ``observationDbPath`` — the operator named a file.
   ## 4. otherwise the host default, beside the host identity file.
   if config.writeStatsDisabled or not config.captureOn:
@@ -934,13 +933,13 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
       "runquota observation store: host identity and hardware profile not " &
         "recorded; capture disabled by --no-write-stats"
   elif not config.captureOn:
-    # OFF BY DEFAULT, said as such: a reader of the log must be able to
-    # tell "nobody turned it on" from "the operator turned it off" and from
-    # "the store would not open", and must be told the switch.
+    # TURNED OFF, said as such: a reader of the log must be able to tell
+    # "the operator turned it off" from "the store would not open", and
+    # must be told the switch.
     result.store.report =
-      "runquota observation store: capture off (the default; turn it on " &
-        "with --measurement capture=on); no observations are recorded and " &
-        "no store file is opened"
+      "runquota observation store: capture off (--measurement capture=off; " &
+        "it is on by default); no observations are recorded and no store " &
+        "file is opened"
     result.identityReport =
       "runquota observation store: host identity and hardware profile not " &
         "recorded; capture off"

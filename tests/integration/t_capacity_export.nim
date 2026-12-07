@@ -67,8 +67,8 @@ when defined(linux) or defined(macosx):
       "--cpu-milli", "16000",
       "--memory-pressure-source", "unavailable"]
     if capture:
-      # Capture is off by default (it costs more than the measurement
-      # budget allows), so naming a store is not enough.
+      # Capture is named explicitly (on by default; this test does not lean
+      # on the default), so naming a store is not enough.
       args.add(["--observation-db", root / "observations.sqlite3",
         "--measurement", "capture=on"])
     else:

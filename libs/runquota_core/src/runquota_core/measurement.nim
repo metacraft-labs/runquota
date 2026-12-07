@@ -86,7 +86,9 @@ type
       ## nothing; the overhead gate reports it as not measured.
     defaultOn*: bool
       ## Whether it is taken when no switch names it. A measurement that has
-      ## not passed the overhead gate is off by default.
+      ## not passed the overhead gate is off by default, unless an operator
+      ## decision turns it on before the gate passes (``capture`` and
+      ## ``profiles``), in which case the gate still measures it.
 
   MeasurementSet* = set[Measurement]
     ## The measurements that are ON.
@@ -96,24 +98,27 @@ const
     ## The client-side switch. Same value syntax as `runquotad --measurement`.
 
   measurementRegistry*: array[Measurement, MeasurementInfo] = [
-    # IMPLEMENTED, AND OFF BY DEFAULT: the overhead gate measured it above
-    # the budget (it costs more than the measurement budget allows). It is
-    # turned back on by default only when a gate run passes with it on.
+    # IMPLEMENTED, AND ON BY DEFAULT before a gate run passes with it on, by
+    # the operator's decision of 2026-12-04: a store that is empty when its
+    # history is first needed is the larger cost. The overhead gate still
+    # measures it, and a measured cost is work to do, not a reason to turn
+    # the default off. `capture=off` or `--no-write-stats` turns it off.
     measureCapture: MeasurementInfo(side: measuredByDaemon, implemented: true,
-      defaultOn: false),
+      defaultOn: true),
     # On by default. It writes into the observation store, so it samples
     # only while `capture` is on.
     measureAmbientSampling: MeasurementInfo(side: measuredByDaemon,
       implemented: true, defaultOn: true),
-    # IMPLEMENTED, AND OFF BY DEFAULT, for the same reason as `capture`.
-    # With it off a finish still carries the largest single process's peak
-    # memory (`ru_maxrss`) from the completion totals.
+    # IMPLEMENTED, AND OFF BY DEFAULT: the overhead gate measured it above
+    # the budget. With it off a finish still carries the largest single
+    # process's peak memory (`ru_maxrss`) from the completion totals.
     measureTreeSampling: MeasurementInfo(side: measuredByClient,
       implemented: true, defaultOn: false),
-    # IMPLEMENTED, AND OFF BY DEFAULT until the overhead gate passes with
-    # it on (see the specification's measurement switches section).
+    # IMPLEMENTED (Linux, macOS), AND ON BY DEFAULT with `capture`, by the
+    # same decision; the gate still measures it. A platform without
+    # profiles takes none, with the switch on or off.
     measureProfiles: MeasurementInfo(side: measuredByClient,
-      implemented: true, defaultOn: false),
+      implemented: true, defaultOn: true),
     # IMPLEMENTED, AND OFF BY DEFAULT until the overhead gate passes with
     # it on: the launching client's build-wait pressure reports
     # (Reprobuild's engine, `runquota run`, `runquota jobserver`).

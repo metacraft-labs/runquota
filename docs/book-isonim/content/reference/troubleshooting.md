@@ -49,9 +49,8 @@ conclude from a broken instrument that the system is fast.*
 
 ## The daemon starts but capture is off
 
-Capture is off by default: start `runquotad` with `--measurement capture=on`
-to record. With that given, its startup lines say why capture is still off.
-The common reason:
+Capture is on by default, so a daemon that is not recording says why in its
+startup lines. The common reason:
 
 ```text
 runquota host identity /var/lib/runquota/host-id: cannot persist -- the
@@ -72,15 +71,14 @@ enabled.
 And two that are not a problem at all:
 
 ```text
-runquota observation store: capture off (the default; turn it on with
---measurement capture=on); no observations are recorded and no store file is
-opened
+runquota observation store: capture off (--measurement capture=off; it is on
+by default); no observations are recorded and no store file is opened
 runquota observation store: capture disabled by --no-write-stats; no
 observations are recorded and no store file is opened
 ```
 
-Capture is off by default because it costs more than the measurement budget
-allows; see [the observation store](/usage_guide/observations#turning-capture-on).
+Both are the operator's choice; see
+[the observation store](/usage_guide/observations#capture-is-on).
 
 ## The socket is owner-only and colleagues cannot connect
 

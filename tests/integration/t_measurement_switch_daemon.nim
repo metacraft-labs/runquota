@@ -57,7 +57,8 @@ when defined(posix):
 
   proc captureOnArgs(root, socket: string; extra: openArray[string]):
       seq[string] =
-    ## As above, with capture turned ON: it is off by default.
+    ## As above, with capture named ON (it is on by default; the cases
+    ## below do not lean on the default).
     result = storeNamedArgs(root, socket,
       @["--measurement", "capture=on"] & @extra)
 
@@ -91,7 +92,9 @@ when defined(posix):
       check not observations["ambient_sampling"]["active"].getBool
       check not observations["write_stats_disabled"].getBool
 
-    test "with no switch the daemon takes the defaults: capture off":
+    test "with no switch the daemon takes the defaults: capture on":
+      # Capture is on by default (the operator's decision of 2026-12-04):
+      # with no switch the named scratch store is opened and written.
       let root = scratchDir("rqmeasdef")
       defer: removeDir(root)
       let socket = root / "ep" / "d.sock"
@@ -107,20 +110,40 @@ when defined(posix):
       check code == 0
       let observations = parseJson(text)["observations"]
       let measurements = observations["measurements"]
-      check measurements["capture"].getStr == "off"
+      check measurements["capture"].getStr == "on"
       check measurements["ambient-sampling"].getStr == "on"
-      check measurements["tree-sampling"].getStr == "client"
-      check not observations["capture_enabled"].getBool
-      # Off by default, not off by the operator's flag.
+      check measurements["profiles"].getStr == "client"
+      check observations["capture_enabled"].getBool
       check not observations["write_stats_disabled"].getBool
-      # Naming a store did not turn capture on: nothing was opened.
+      check fileExists(root / "observations.sqlite3")
+
+    test "capture=off turns it off, and the startup report names the switch":
+      let root = scratchDir("rqmeasoff")
+      defer: removeDir(root)
+      let socket = root / "ep" / "d.sock"
+      let env = privateEnv(socket)
+      let daemon = startProcess(daemonPath(), env = env,
+        args = storeNamedArgs(root, socket, ["--measurement", "capture=off"]),
+        options = {poStdErrToStdOut})
+      defer: stopOwned(daemon)
+      prerequisite awaitSocket(daemon, socket),
+        daemon.startupContext("the daemon did not bind " & socket)
+      let (code, text) = cli(env, ["observations", "--json"])
+      checkpoint text
+      check code == 0
+      let observations = parseJson(text)["observations"]
+      check observations["measurements"]["capture"].getStr == "off"
+      check not observations["capture_enabled"].getBool
+      # Off by the measurement switch, not by the older flag.
+      check not observations["write_stats_disabled"].getBool
+      # Naming a store did not turn capture back on: nothing was opened.
       check not fileExists(root / "observations.sqlite3")
       daemon.terminate()
       discard daemon.exitWithin(10_000)
       let output = daemon.output
       checkpoint output
-      check "capture off (the default; turn it on with --measurement " &
-        "capture=on)" in output
+      check "capture off (--measurement capture=off; it is on by default)" in
+        output
 
     test "unparsable or contradictory switches stop the daemon with exit 2":
       for (extra, expected) in [

@@ -65,22 +65,29 @@ suite "observation_write_path_rules":
     # An empty argument is the default host, not the current directory.
     check observationDbBeside("") == defaultObservationDbFile()
 
-  test "capture is off by default, capture=on turns it on, --no-write-stats wins":
+  test "capture is on by default, capture=off turns it off, --no-write-stats wins":
     var defaults = defaultDaemonConfig()
     defaults.hostIdentityFilePath = "/scratch/state/host-id"
 
-    # (0) NOTHING SET: no store. Capture is off by default because it costs
-    # more than the measurement budget allows; naming a path does not
-    # change that, because the measurement has one switch.
-    check not defaults.captureOn
+    # (0) NOTHING SET: the host default store, beside the identity file.
+    # Capture is on by default (the operator's decision of 2026-12-04).
+    check defaults.captureOn
     check defaults.writeStatsDisabled == false
-    check effectiveObservationDbPath(defaults) == ""
-    var namedOnly = defaults
+    check effectiveObservationDbPath(defaults) ==
+      unixToNativePath("/scratch/state/observations/observations.sqlite3")
+
+    # (0b) CAPTURE TURNED OFF: no store, and naming a path does not change
+    # that, because the measurement has one switch.
+    var off = defaults
+    check off.applyDaemonMeasurementSwitches(["capture=off"]) == ""
+    check not off.captureOn
+    check effectiveObservationDbPath(off) == ""
+    var namedOnly = off
     namedOnly.observationDbPath = "/tmp/named.sqlite3"
     check effectiveObservationDbPath(namedOnly) == ""
 
-    # (1) CAPTURE ON, NO PATH: the host default, beside the identity file.
-    var config = defaults
+    # (1) CAPTURE ON BY SWITCH, NO PATH: the same host default.
+    var config = off
     check config.applyDaemonMeasurementSwitches(["capture=on"]) == ""
     check config.observationDbPath.len == 0
     check effectiveObservationDbPath(config) ==
@@ -91,8 +98,8 @@ suite "observation_write_path_rules":
     explicitConfig.observationDbPath = "/tmp/named.sqlite3"
     check effectiveObservationDbPath(explicitConfig) == "/tmp/named.sqlite3"
 
-    # (3) THE OPERATOR'S OFF SWITCH, kept apart from "off by default" in the
-    # config so the startup report can tell them apart.
+    # (3) THE OPERATOR'S OLDER OFF SWITCH, kept apart from `capture=off` in
+    # the config so the startup report can tell them apart.
     var disabledConfig = config
     disabledConfig.writeStatsDisabled = true
     check effectiveObservationDbPath(disabledConfig) == ""

@@ -111,8 +111,8 @@ proc startDaemon(socketPath, stateDir: string): DaemonHandle =
   let process = startProcess(daemonPath(),
     args = @["--socket", socketPath,
              "--host-identity-file", stateDir / "host-id",
-             # Capture is off by default (it costs more than the
-             # measurement budget allows); this test reads what it records.
+             # Capture is named explicitly (on by default; this
+             # test does not lean on the default); this test reads what it records.
              "--measurement", "capture=on",
              "--ambient-sample-interval-millis", "0"] &
            pinnedCpuPressureArgs(stateDir),

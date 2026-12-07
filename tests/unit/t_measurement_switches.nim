@@ -104,12 +104,13 @@ suite "measurement switch parser":
     check measurementRegistry[measurePressureReports].implemented
     check measurementRegistry[measurePressureReports].side == measuredByClient
     check not measurementRegistry[measurePressureReports].defaultOn
-    # CPU profiles exist, are taken by the launching client, and stay off by
-    # default until the overhead gate passes with them on.
+    # CPU profiles exist, are taken by the launching client, and are on by
+    # default with capture (the operator's decision of 2026-12-04); the
+    # overhead gate still measures them.
     check measurementRegistry[measureProfiles].implemented
     check measurementRegistry[measureProfiles].side == measuredByClient
-    check not measurementRegistry[measureProfiles].defaultOn
-    check measureProfiles notin defaultMeasurements()
+    check measurementRegistry[measureProfiles].defaultOn
+    check measureProfiles in defaultMeasurements()
     # The I/O pressure signal exists, is read by the daemon, and stays off
     # by default until the overhead gate passes with it on.
     check measurementRegistry[measureIoPressure].implemented
@@ -125,11 +126,12 @@ suite "measurement switch parser":
     check not measurementRegistry[measureIoSeries].defaultOn
     check not measurementRegistry[measureMetricsExport].defaultOn
 
-  test "capture and tree-sampling are off by default, ambient sampling on":
-    check not measurementRegistry[measureCapture].defaultOn
+  test "capture, profiles and ambient sampling are on by default; tree-sampling off":
+    check measurementRegistry[measureCapture].defaultOn
     check not measurementRegistry[measureTreeSampling].defaultOn
     check measurementRegistry[measureAmbientSampling].defaultOn
-    check defaultMeasurements() == {measureAmbientSampling}
+    check defaultMeasurements() ==
+      {measureCapture, measureAmbientSampling, measureProfiles}
     var problem: string
     check measureTreeSampling notin clientMeasurementsFrom("", problem)
 

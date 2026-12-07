@@ -29,8 +29,8 @@ not monitor client process trees. Per-execution resource figures are therefore
 **client-reported**, as they already are for learned estimates; the daemon samples
 only host-wide totals and derives foreign load by difference.
 
-The implementation lives in `libs/runquota_observation_store`. Capture is off
-unless `runquotad --measurement capture=on` turns it on (see "Capture is off
+The implementation lives in `libs/runquota_observation_store`. Capture is on
+unless `runquotad --measurement capture=off` turns it off (see "Capture is on
 by default" below); the socket write path's benchmark measures its overhead as the fallback's
 cost and supplies the client-declared run boundaries the `runs` row is still
 missing.
@@ -760,16 +760,21 @@ creating the directory -- and needs the rights its directory grants: an
 elevated prompt on Windows, root elsewhere. The daemon's account only reads it,
 and a budget is not a secret, so the file is world-readable.
 
-## Capture is off by default
+## Capture is on by default
 
 Capture is the `capture` measurement. Every measurement is held to a budget
 (with all of them on, a build may take at most 1% more wall and CPU time than
 with all of them off), and the overhead gate (`just bench-overhead-gate`)
-measured capture above it, so it is **off by default** until a gate run passes
-with it on. `runquotad --measurement capture=on` turns it on. Its readers need
-the history to already exist at the moment a question is asked, and nobody
-can retroactively capture the week that would have answered "did this test
-ever pass on this host", so turn it on on any host whose history matters.
+measures capture against it. Capture is **on by default** all the same: its
+readers need the history to already exist at the moment a question is
+asked, and nobody can retroactively capture the week that would have
+answered "did this test ever pass on this host". A cost the gate measures is
+work to reduce, not a reason to turn it off. `runquotad --measurement
+capture=off` turns it off.
+
+A daemon started for a test or a benchmark therefore names its own host
+state (`--host-identity-file` in a scratch directory) or turns capture off;
+otherwise it records into the host's store.
 
 With capture on, `runquotad` with no store flag records into
 `<host state directory>/observations.sqlite3` — beside the host identity
@@ -783,8 +788,8 @@ Where, in precedence order:
 | Setting | Effect |
 |---|---|
 | `--no-write-stats` | Capture off; `--measurement capture=on` beside it is refused (exit 2) rather than settled by argument order. Nothing is opened, no store file and no host identity file is created, and admission carries on untouched. Wins over `--observation-db`. |
-| capture not turned on | Capture off (the default); the startup report says so and names the switch. |
-| `--observation-db PATH` | Capture into `PATH`. Naming a file does not turn capture on by itself. |
+| `--measurement capture=off` | Capture off; the startup report says so and names the switch. |
+| `--observation-db PATH` | Capture into `PATH`. Naming a file does not turn capture back on once it is off. |
 | neither | Capture into the host default beside the host identity file. |
 
 The ambient sampler writes into the store, so with capture off no ambient

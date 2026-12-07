@@ -160,8 +160,8 @@ when defined(linux) or defined(macosx):
       "--host-config", root / "host.toml",
       "--host-identity-file", root / "host-id",
       "--observation-db", root / "observations.sqlite3",
-      # Capture is off by default (it costs more than the
-      # measurement budget allows); this test reads what it records.
+      # Capture is named explicitly (on by default; this
+      # test does not lean on the default); this test reads what it records.
       "--measurement", "capture=on",
       "--estimate-db", root / "est.sqlite",
       "--cpu-milli", "16000",
@@ -235,7 +235,9 @@ when defined(linux) or defined(macosx):
         daemon.startupContext("the daemon did not bind " & socket)
       prerequisite awaitCapture(socket), "capture never came on"
       var env = privateEnv(socket)
-      env["RUNQUOTA_MEASUREMENT"] = "tree-sampling=off"
+      # Profiles off here (they are on by default): this case is about the
+      # totals alone, and must find no profile row.
+      env["RUNQUOTA_MEASUREMENT"] = "tree-sampling=off,profiles=off"
       let script = quoteShell(self) & " --burn 1 " & quoteShell(root / "a") &
         " & " & quoteShell(self) & " --burn 1 " & quoteShell(root / "b") &
         " & " & quoteShell(self) & " --burn 1 " & quoteShell(root / "c") &
@@ -263,7 +265,7 @@ when defined(linux) or defined(macosx):
         check row.durationMillis >= 1000
         # Tree sampling is off, yet the finish has a peak: `ru_maxrss`.
         check row.peakRssBytes > 0
-      # `profiles` is off by default: totals only, no profile row.
+      # `profiles` is off: totals only, no profile row.
       check store.readCpuProfiles().len == 0
 
     test "out-of-range totals from a client are stored saturated, not fatal":
