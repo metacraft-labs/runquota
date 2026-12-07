@@ -311,9 +311,10 @@ const IdentityMinor* = 22'u16
   ## The first daemon minor that understands identity declarations: the
   ## one-way `DeclareIdentity` (kind 60) and a finish naming its task (bit
   ## 8 of the `LeaseFinished` totals block). A client sends neither to an
-  ## older daemon, which closes the connection on an unknown kind and
-  ## refuses an unknown presence bit; there its executions carry no task,
-  ## as before. Numbered when it landed, as the next free minor.
+  ## older daemon, which answers an unknown kind with `UnsupportedMessage`
+  ## (a reply to a one-way message nobody waits for) and refuses an unknown
+  ## presence bit; there its executions carry no task, as before.
+  ## Numbered when it landed, as the next free minor.
 const MaxDeclaredIdentitiesPerConnection* = 4096
   ## The most identities one connection may declare. The daemon keeps each
   ## declaration's content for the connection's lifetime, so the number is

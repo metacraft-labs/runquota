@@ -730,3 +730,47 @@ pragma user_version = 11;
     sample.hardwareId = some(hw)
     check store.insertAmbientSample(sample)
     check scalar(store.path, "select count(*) from ambient_samples;") == "1"
+
+suite "the version-12 rebuild keeps what version 11 put on runs":
+  test "owner_uid, its index and both owner triggers survive the migration":
+    # A fresh store and a migrated one both pass through version 12, so
+    # comparing them cannot catch a rebuild of `runs` that drops what
+    # version 11 added. This builds a version-11 store with an owned run and
+    # migrates it. Falsifying mutation: dropping the trigger re-creation
+    # from the version-12 step lets the unknown and the changed owner in.
+    let dir = createTempDir("runquota_identity_v11_owner_", "")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let path = dir / "observations.sqlite"
+    var ladder = ""
+    for i in 0 ..< 11:
+      ladder.add(migrations[i] & "\n")
+    check runSqlite(path, ladder & """
+insert into hosts values ('h', 1, 'b');
+insert into users (owner_uid, principal_kind, principal,
+  first_seen_at_unix_millis) values (1000, 'uid', '1000', 1);
+insert into runs (run_id, host_id, tool, tool_version, invocation_kind,
+  started_at_unix_millis, capture_completeness, project, owner_uid)
+  values ('owned', 'h', 't', '1', 'build', 1, 'complete', 'p', 1000);
+pragma user_version = 11;
+""").ok
+    check openObservationStore(path).status == ssOpen
+    check userVersion(path) == 12
+    check scalar(path, "select owner_uid from runs where run_id = 'owned';") ==
+      "1000"
+    check scalar(path, "select count(*) from sqlite_master where type = " &
+      "'index' and name = 'runs_by_owner';") == "1"
+    # The triggers are there and do their work on the migrated store.
+    let unknown = runSqlite(path, "insert into runs (run_id, host_id, tool, " &
+      "tool_version, invocation_kind, started_at_unix_millis, " &
+      "capture_completeness, owner_uid) values ('stranger', 'h', 't', '1', " &
+      "'build', 1, 'complete', 2000);")
+    check not unknown.ok
+    check "names no users row" in unknown.error
+    let changed = runSqlite(path,
+      "update runs set owner_uid = null where run_id = 'owned';")
+    check not changed.ok
+    check "never changes" in changed.error
+    let removed = runSqlite(path, "delete from users where owner_uid = 1000;")
+    check not removed.ok

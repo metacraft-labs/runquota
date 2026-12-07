@@ -33,9 +33,24 @@ child's nice value off by the runner's own nice (10 here), already recorded in
 [the 2026-12-01 record](2026-12-01-twelve-tests-fail-at-the-agents-baseline-in-an-agent-session-on-a-host-with-a-system-daemon.md);
 they are not this record.
 
+## Update, 2026-12-07
+
+The fairness failure no longer reproduces once `agents` @ `db54aaf` is
+merged in: `26143bc` ("keep the fairness daemons off the host's budget
+file") gave the test's daemons their own budget, so the host's file no
+longer decided the grant. The full suite at the merge (`f6ac94b`) passed it.
+The reclaimed-grants failure still reproduces there.
+
+A third environment sensitivity showed in the same run:
+`t_private_endpoint_policy`, "private daemon and actual client ignore
+installed host identity", fails when the suite itself runs inside a
+RunQuota lease (`runquota run`). The test's `runquota acquire` inherits
+`RUNQUOTA_PARENT_LEASE` from the outer lease, prints that it cannot use it
+(the parent names another daemon run), and the extra line breaks the
+test's exact output check; the command itself runs.
+
 ## Not yet known
 
-Whether either failure is admission or the host. The fairness daemon is
-started with its CPU pressure pinned, so the host's load should not reach the
-share-group decision; the reclaimed case depends on measured timing and may
-not. Running both on an idle host at `aa83259` separates the two.
+Whether the reclaimed-grants failure is admission or the host: it depends
+on measured timing, so the host's load may reach it. Running it on an idle
+host at `db54aaf` separates the two.
