@@ -143,8 +143,12 @@ when defined(linux) or defined(macosx):
       "--memory-bytes", $(16 * GiB),
       "--memory-pressure-source", "unavailable"]
     args.add(pinnedCpuPressureArgs(root))
+    # Named either way: capture is on by default, and the capture-off case
+    # must not be capture-on by omission.
     if capture:
       args.add(["--measurement", "capture=on"])
+    else:
+      args.add(["--measurement", "capture=off"])
     for arg in extra: args.add(arg)
     startProcess(daemonPath(), env = privateEnv(socket), args = args,
       options = {poStdErrToStdOut})

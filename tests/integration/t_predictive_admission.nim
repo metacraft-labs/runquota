@@ -283,8 +283,12 @@ when defined(linux) or defined(macosx):
       "--profile-uncontended-pct", "100",
       "--cpu-pressure-file", root / "psi",
       "--host-cpu-busy-file", root / "host-busy"]
+    # Named either way: capture is on by default, and the capture-off case
+    # must not be capture-on by omission.
     if capture:
       args.add(["--measurement", "capture=on"])
+    else:
+      args.add(["--measurement", "capture=off"])
     if memoryBytes > 0'u64:
       args.add(["--memory-bytes", $memoryBytes])
     startProcess(daemonPath(), env = privateEnv(socket), args = args,

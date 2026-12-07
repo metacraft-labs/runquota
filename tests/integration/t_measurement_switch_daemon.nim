@@ -105,10 +105,21 @@ when defined(posix):
       defer: stopOwned(daemon)
       prerequisite awaitSocket(daemon, socket),
         daemon.startupContext("the daemon did not bind " & socket)
-      let (code, text) = cli(env, ["observations", "--json"])
+      # The daemon serves before its store is verified and opened, so
+      # capture comes on shortly after the socket binds: wait for it, up to
+      # a bound, rather than reading the first answer.
+      var text = ""
+      var observations: JsonNode = nil
+      for _ in 0 ..< 400:
+        let (code, answer) = cli(env, ["observations", "--json"])
+        text = answer
+        if code == 0:
+          observations = parseJson(answer)["observations"]
+          if observations["capture_enabled"].getBool:
+            break
+        sleep(25)
       checkpoint text
-      check code == 0
-      let observations = parseJson(text)["observations"]
+      prerequisite observations != nil, "no observations answer"
       let measurements = observations["measurements"]
       check measurements["capture"].getStr == "on"
       check measurements["ambient-sampling"].getStr == "on"
