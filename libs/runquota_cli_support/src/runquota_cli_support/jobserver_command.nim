@@ -109,10 +109,10 @@
 ## thread alone has exited (`pthread_exit`) is read through its live
 ## threads (`holdsFile`), whether its leader's own descriptor directory
 ## could not be opened or, as root, opened empty. Where the bridge is the
-## reaper of what its command orphans, the orphans are walked too; where it leads its own group (job
-## control) and is not their reaper, a jobserver client that leaves the
-## command's tree by a double fork is not seen, and under such a command the
-## bridge may stay narrowed.
+## reaper of what its command orphans, the orphans are walked too; where it
+## leads its own group (job control) and is not their reaper, a jobserver
+## client that leaves the command's tree by a double fork is not seen, and
+## under such a command the bridge may stay narrowed.
 ##
 ## A NESTED SUPERVISING CLIENT ASKS (`openGrowRequests`). While a grow
 ## request could change anything (`growRequestsUseful`: the bridge narrowed
@@ -1913,11 +1913,14 @@ when defined(linux):
     ## walk starts from its other children too: a client that left the tree
     ## by a double fork was re-parented there. The bridge's own helpers
     ## (`skipPids`; its group guard is a forked helper that waits on a pipe
-    ## of its own) are never walked. A holder's file descriptors are read,
-    ## never its threads, so the walk costs one `fd` directory per process
-    ## plus one `children` file per thread. Blind when the kernel has no
-    ## `children` files (`CONFIG_PROC_CHILDREN` off) or a live process's
-    ## descriptors cannot be read.
+    ## of its own) are never walked. A holder's file descriptors are read
+    ## from its leader's `fd` directory, which its threads share, so the walk
+    ## costs one `fd` directory per process plus one `children` file per
+    ## thread. Only when the leader has left (`pthread_exit`, see
+    ## `holdsFile`) are the `fd` directories of its live threads read
+    ## instead. Blind when the kernel has no `children` files
+    ## (`CONFIG_PROC_CHILDREN` off) or a live process's descriptors cannot be
+    ## read.
     watch.holders.setLen(0)
     watch.blind = false
     var fifo: Stat

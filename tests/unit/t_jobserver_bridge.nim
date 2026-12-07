@@ -3,14 +3,29 @@
 ## removed from make and ninja, joining an inherited bridge, `--mem` sizes,
 ## `RUNQUOTA_PARENT_LEASE` parsing and the `RequestSubLease` codec.
 ##
-## NO MOCKS, EXCEPT ONE MODEL, JUSTIFIED: every case is a value in and a
-## value out. The self-narrowing decisions (`decideDemand`) are driven tick
-## by tick against a small model of a free host (a grow granted at once, a
-## narrowing clamped to the minimum) and of a command holding a fixed number
-## of tokens. Only that model can run minutes of polls in microseconds and
-## count exactly how often the reader check ran; the function under test is
-## the one the bridge calls, and the same behaviour against a real daemon,
-## make and ninja is in `tests/integration/t_jobserver_self_narrowing.nim`.
+## NO MOCKS, EXCEPT TWO STAND-INS, BOTH JUSTIFIED. Every other case runs
+## the real code against real values, processes and `/proc`.
+##
+## 1. A MODEL OF A HOST AND A COMMAND. The self-narrowing decisions
+##    (`decideDemand`) are driven tick by tick against a small model of a
+##    free host (a grow granted at once, a narrowing clamped to the minimum)
+##    and of a command holding a fixed number of tokens. Only that model can
+##    run minutes of polls in microseconds and count exactly how often the
+##    reader check ran; the function under test is the one the bridge calls,
+##    and the same behaviour against a real daemon, make and ninja is in
+##    `tests/integration/t_jobserver_self_narrowing.nim`.
+## 2. A SCRATCH PROCFS (`procRoot`). How `holdsFile` reads a process whose
+##    leader called `pthread_exit` is checked against real processes as this
+##    user sees them. Root's view, where the leader's `fd` directory opens
+##    empty, cannot be had without privilege: under `unshare -r`, uid 0 in a
+##    user namespace still gets EACCES there, since that directory belongs
+##    to the initial namespace's root. So the entries `holdsFile` reads --
+##    each task's `stat`, `status` and `fd` -- are laid out in a scratch
+##    directory as root would see them, with each `fd` entry a symlink to a
+##    real FIFO, compared by device and inode as `/proc`'s own are. The
+##    function under test is the one the bridge calls, with `/proc` as its
+##    root.
+##
 ## The rest against real tools and a real daemon is in
 ## `tests/integration/t_jobserver_command.nim` and
 ## `tests/integration/t_sub_lease_admission.nim`.
