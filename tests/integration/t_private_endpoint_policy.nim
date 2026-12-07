@@ -21,6 +21,7 @@ when defined(posix):
   import runquota_protocol
   import runquota_stats_table
   import daemon_binary
+  import daemon_endpoint
   import pinned_cpu_pressure
   from private_daemon_fixture import IsolationKeys
   from runquota_core/child_process import runCapturedProcess
@@ -89,8 +90,11 @@ when defined(posix):
       options = {poStdErrToStdOut})
 
   proc awaitSocket(daemon: Process; socket: string): bool =
+    ## Until the socket ACCEPTS a connection, not merely exists: the daemon
+    ## binds before it listens, and every caller here connects next. See
+    ## `daemon_endpoint.endpointAcceptsConnections`.
     for _ in 0 ..< 400:
-      if isSocket(socket): return true
+      if endpointAcceptsConnections(socket): return true
       if not daemon.running: return false
       sleep(25)
 

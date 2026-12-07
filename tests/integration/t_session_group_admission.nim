@@ -109,12 +109,14 @@ when defined(posix):
   import runquota_ipc
   import runquota_protocol
   import daemon_binary
+  import host_setuid_tools
   import private_daemon_fixture
   import user_namespaces
 
   const
     IntruderSocketEnv = "RUNQUOTA_TEST_INTRUDER_SOCKET"
     IntruderGroupEnv = "RUNQUOTA_TEST_INTRUDER_GROUP"
+    NamespaceProbeEnv = "RUNQUOTA_TEST_SGA_NAMESPACE_PROBE"
       ## Set only on the re-executed intruder; see `runIntruder`.
     MiB = 1024'u64 * 1024'u64
     SlotMilli = 1000
@@ -191,6 +193,11 @@ when defined(posix):
 
   if existsEnv(IntruderSocketEnv):
     quit(runIntruder())
+  if existsEnv(NamespaceProbeEnv):
+    # `secondUidProblem`'s probe: this binary, run by `nsenter` inside the
+    # namespace, says which uid it runs as there.
+    echo "nsprobe uid=" & $getuid()
+    quit(0)
 
   # -------------------------------------------------------------------------
   # Fixture
@@ -261,13 +268,16 @@ when defined(posix):
 
   proc startFixture(tag: string; extra: openArray[string] = [];
                     launcher: seq[string] = @[]; slots = HostSlots;
-                    admission = ""; primaryGroup = false): Fixture =
+                    admission = ""; primaryGroup = false;
+                    toolsOnPath: seq[string] = @[]): Fixture =
     ## A private daemon with a `slots`-slot CPU budget (4 by default).
     ## `launcher`, when given, is the command the daemon is started under
     ## (`unshare ...`); `admission`, when given, is the body of the host
     ## file's `[admission]` table, read at start. `primaryGroup` starts the
     ## launcher under the account's primary group (`launchOwned`) and makes
     ## the root where that namespace can reach it (`namespaceScratchDir`).
+    ## `toolsOnPath` are tools (absolute paths) whose directories go at the
+    ## front of the launcher's `PATH`, for a launcher that runs them by name.
     if primaryGroup:
       result.root = namespaceScratchDir(tag)
       result.ownsRoot = true
@@ -276,6 +286,7 @@ when defined(posix):
     result.socket = result.root / "rq.sock"
     result.env = privateEnv(result.socket)
     cleanGroupEnv(result.env)
+    addToolDirsToPath(result.env, toolsOnPath)
     if admission.len > 0:
       writeHostConfig(result.root, admission)
     var args = daemonArgs(result.root, result.socket,
@@ -380,6 +391,77 @@ when defined(posix):
   # -------------------------------------------------------------------------
   # The second uid
   # -------------------------------------------------------------------------
+
+  proc secondUidProblem(launcher, toolsOnPath: seq[string]; nsenterExe: string;
+                        subUid: int64): string =
+    ## Why the second uid cannot be arranged here although its tools and id
+    ## ranges exist, or "". Asked by DOING what the case does, with a
+    ## process that only waits: `launcher` (the case's `unshare` and its id
+    ## maps) starts it, the uid map must then show namespace uid 0 mapped to
+    ## `subUid` -- the mapping happened -- and `nsenter` must be able to run
+    ## this binary as uid 0 inside. A host that creates the namespace but
+    ## does not let it map ids or exec there (Ubuntu 24.04's AppArmor
+    ## restriction: the daemon then saw the owner as uid 65534, and `nsenter`
+    ## got "Permission denied", exit 126) fails here, by name, instead of in
+    ## the case's assertions.
+    # NOT resolved through symlinks: on Nix `sleep` is a link to the
+    # multicall `coreutils`, which decides what to be from the name it is run
+    # by; run as `coreutils` it rejects `60`.
+    let sleepExe = findExe("sleep", followSymlinks = false)
+    if sleepExe.len == 0:
+      return "no sleep on PATH for the namespace probe"
+    var env = newStringTable(modeCaseSensitive)
+    for key, value in envPairs(): env[key] = value
+    addToolDirsToPath(env, toolsOnPath)
+    # Started as the case starts the daemon, under the account's primary
+    # group (`underPrimaryGroup`): `sg` execs, so the pid read below is
+    # still the `unshare` that became `sleep`.
+    let switched = underPrimaryGroup(launcher & @[sleepExe, "60"])
+    if switched.refused.len > 0:
+      return switched.refused
+    let holder = startProcess(switched.command[0], env = env,
+      args = switched.command[1 .. ^1], options = {poStdErrToStdOut})
+    defer:
+      if holder.running:
+        holder.kill()
+        discard holder.waitForExit(10_000)
+      holder.close()
+    # `unshare` without `--fork` writes the maps, then becomes `sleep`
+    # under the same pid: the map is read from that pid.
+    var mapped = false
+    for _ in 0 ..< 200:
+      if not holder.running:
+        let code = holder.peekExitCode()
+        return "unshare could not create the namespace (exit " & $code &
+          "): " & holder.outputStream.readAll().strip()
+      try:
+        for line in readFile("/proc/" & $holder.processID &
+            "/uid_map").splitLines():
+          let fields = line.splitWhitespace()
+          if fields.len == 3 and fields[0] == "0" and
+              fields[1] == $subUid and fields[2] == "1":
+            mapped = true
+      except IOError, OSError:
+        discard
+      if mapped: break
+      sleep(50)
+    if not mapped:
+      return "the user namespace's uid map never mapped uid 0 to " &
+        $subUid & " (newuidmap refused, or the host forbids mapping ids)"
+    var probeEnv = newStringTable(modeCaseSensitive)
+    for key, value in envPairs(): probeEnv[key] = value
+    probeEnv[NamespaceProbeEnv] = "1"
+    let probe = startProcess(nsenterExe, env = probeEnv,
+      args = ["--user", "--target", $holder.processID, "--",
+        getAppFilename()],
+      options = {poStdErrToStdOut})
+    let output = probe.outputStream.readAll()
+    let code = probe.waitForExit(30_000)
+    probe.close()
+    if code != 0 or "nsprobe uid=0" notin output:
+      return "this test binary cannot be run as uid 0 inside the user " &
+        "namespace (nsenter exited " & $code & "): " & output.strip()
+    ""
 
   proc twoRangeMapArgs(uid, subUid, gid, subGid: int64): seq[string] =
     ## The namespace of the second-uid case: this user's uid and gid mapped
@@ -729,6 +811,10 @@ when defined(posix):
       # credentials name another uid, and its attributes are unchanged.
       let unshareExe = findExe("unshare")
       let nsenterExe = findExe("nsenter")
+      # The host's set-user-id helper, which `unshare --map-users` runs by
+      # name: found where hosts install it, not only on this PATH.
+      let newuidmapExe = findSetuidTool("newuidmap")
+      let newgidmapExe = findSetuidTool("newgidmap")
       let subUid = subordinateUidStart()
       let subGid = subordinateGidStart()
       let uid = int64(getuid())
@@ -769,11 +855,12 @@ when defined(posix):
         check changed["priority"].getStr() == "urgent"
         check changed["cache_deadline_unix_millis"].kind == JNull
       elif unshareExe.len == 0 or nsenterExe.len == 0 or subUid < 0 or
-          subGid < 0 or findExe("newuidmap").len == 0:
-        echo "  NOT RUN: a second uid needs unshare, nsenter, newuidmap and " &
-          "a subordinate uid and gid range for this user (found unshare=" &
-          unshareExe & " nsenter=" & nsenterExe & " subuid=" & $subUid &
-          " subgid=" & $subGid & ")"
+          subGid < 0 or newuidmapExe.len == 0 or newgidmapExe.len == 0:
+        echo "  NOT RUN: a second uid needs unshare, nsenter, newuidmap, " &
+          "newgidmap and a subordinate uid and gid range for this user " &
+          "(found unshare=" & unshareExe & " nsenter=" & nsenterExe &
+          " newuidmap=" & newuidmapExe & " newgidmap=" & newgidmapExe &
+          " subuid=" & $subUid & " subgid=" & $subGid & ")"
         check false
       elif (let refused = userNamespaceUnavailable(); refused.len > 0):
         # Everything is installed, but the kernel will not give this user a
@@ -789,67 +876,78 @@ when defined(posix):
           "mapped): " & unmapped
         check false
       else:
-        var fixture = startFixture("sgauid", launcher = @[unshareExe] &
-          twoRangeMapArgs(uid, subUid, gid, subGid) & @["--"],
-          primaryGroup = true)
-        defer: stopFixture(fixture)
-        # The intruder enters the namespace by the daemon's pid. Under
-        # `sg` that pid must still be the `unshare` that became the daemon
-        # (`exec`, no fork): a pid in this namespace would let `nsenter`
-        # join our own, and the case would measure nothing.
-        check expandSymlink("/proc/" & $fixture.daemon.processID &
-          "/ns/user") != expandSymlink("/proc/self/ns/user")
-        let deadline = unixMillisNow() + 600_000'u64
-        let owner = fixture.party("owner", group("sga-owned",
-          sessionPriorityNormal, deadline))
-        defer: owner.close()
-        let before = fixture.statusJson().groupNamed("sga-owned")
-        check before != nil
-        check before["owner_uid"].getBiggestInt() == uid
-        check before["priority"].getStr() == "normal"
-        check before["cache_deadline_unix_millis"].getBiggestInt() ==
-          int64(deadline)
+        let launcher = @[unshareExe] &
+          twoRangeMapArgs(uid, subUid, gid, subGid) & @["--"]
+        let tools = @[newuidmapExe, newgidmapExe]
+        # The tools and ranges exist; whether this host lets the case do what
+        # it needs is asked separately, so a host that does not fails here
+        # naming the prerequisite. `fail()`, not `require`: `require` ends
+        # the whole binary, and the cases after this one must still run.
+        let problem = secondUidProblem(launcher, tools, nsenterExe, subUid)
+        if problem.len > 0:
+          checkpoint "MISSING PREREQUISITE: " & problem
+          fail()
+        else:
+          var fixture = startFixture("sgauid", toolsOnPath = tools,
+            launcher = launcher, primaryGroup = true)
+          defer: stopFixture(fixture)
+          # The intruder enters the namespace by the daemon's pid. Under
+          # `sg` that pid must still be the `unshare` that became the daemon
+          # (`exec`, no fork): a pid in this namespace would let `nsenter`
+          # join our own, and the case would measure nothing.
+          check expandSymlink("/proc/" & $fixture.daemon.processID &
+            "/ns/user") != expandSymlink("/proc/self/ns/user")
+          let deadline = unixMillisNow() + 600_000'u64
+          let owner = fixture.party("owner", group("sga-owned",
+            sessionPriorityNormal, deadline))
+          defer: owner.close()
+          let before = fixture.statusJson().groupNamed("sga-owned")
+          check before != nil
+          check before["owner_uid"].getBiggestInt() == uid
+          check before["priority"].getStr() == "normal"
+          check before["cache_deadline_unix_millis"].getBiggestInt() ==
+            int64(deadline)
 
-        var intruderEnv = newStringTable(modeCaseSensitive)
-        for key, value in fixture.env:
-          intruderEnv[key] = value
-        intruderEnv[IntruderSocketEnv] = fixture.socket
-        intruderEnv[IntruderGroupEnv] = "sga-owned"
-        let intruder = startProcess(nsenterExe, env = intruderEnv,
-          args = ["--user", "--target", $fixture.daemon.processID, "--",
-            getAppFilename()],
-          options = {poStdErrToStdOut})
-        let report = intruder.outputStream.readAll()
-        let code = intruder.waitForExit(60_000)
-        intruder.close()
-        echo report.strip().indent(2)
-        check code == 0
-        check "update=refused" in report
-        check "code=diagDenied" in report
-        check "belongs to another user" in report
-        # A DIFFERENT UID WAS SERVED, not refused at the door: its own
-        # session registered, and the daemon recorded its group under an
-        # owner other than this uid.
-        check "own_session=" in report
-        check "uid=0" in report
-        check "own_group_owner_uid=0" in report
-        check "own_group_priority=low" in report
+          var intruderEnv = newStringTable(modeCaseSensitive)
+          for key, value in fixture.env:
+            intruderEnv[key] = value
+          intruderEnv[IntruderSocketEnv] = fixture.socket
+          intruderEnv[IntruderGroupEnv] = "sga-owned"
+          let intruder = startProcess(nsenterExe, env = intruderEnv,
+            args = ["--user", "--target", $fixture.daemon.processID, "--",
+              getAppFilename()],
+            options = {poStdErrToStdOut})
+          let report = intruder.outputStream.readAll()
+          let code = intruder.waitForExit(60_000)
+          intruder.close()
+          echo report.strip().indent(2)
+          check code == 0
+          check "update=refused" in report
+          check "code=diagDenied" in report
+          check "belongs to another user" in report
+          # A DIFFERENT UID WAS SERVED, not refused at the door: its own
+          # session registered, and the daemon recorded its group under an
+          # owner other than this uid.
+          check "own_session=" in report
+          check "uid=0" in report
+          check "own_group_owner_uid=0" in report
+          check "own_group_priority=low" in report
 
-        let after = fixture.statusJson()
-        let owned = after.groupNamed("sga-owned")
-        check owned != nil
-        check owned["priority"].getStr() == "normal"
-        check owned["cache_deadline_unix_millis"].getBiggestInt() ==
-          int64(deadline)
+          let after = fixture.statusJson()
+          let owned = after.groupNamed("sga-owned")
+          check owned != nil
+          check owned["priority"].getStr() == "normal"
+          check owned["cache_deadline_unix_millis"].getBiggestInt() ==
+            int64(deadline)
 
-        # The owner may: the same change through the shipped CLI succeeds.
-        let (setCode, setOutput) = cli(fixture.env, ["session", "set",
-          "sga-owned", "--priority", "urgent", "--cache-deadline", "none"])
-        check setCode == 0
-        check "priority=urgent" in setOutput
-        let changed = fixture.statusJson().groupNamed("sga-owned")
-        check changed["priority"].getStr() == "urgent"
-        check changed["cache_deadline_unix_millis"].kind == JNull
+          # The owner may: the same change through the shipped CLI succeeds.
+          let (setCode, setOutput) = cli(fixture.env, ["session", "set",
+            "sga-owned", "--priority", "urgent", "--cache-deadline", "none"])
+          check setCode == 0
+          check "priority=urgent" in setOutput
+          let changed = fixture.statusJson().groupNamed("sga-owned")
+          check changed["priority"].getStr() == "urgent"
+          check changed["cache_deadline_unix_millis"].kind == JNull
 
     test "missing_session_group_is_interactive":
       # A client from before session groups sends a RegisterSession with no

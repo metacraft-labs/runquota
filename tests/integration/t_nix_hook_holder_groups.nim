@@ -40,9 +40,10 @@
 ## started. NO MOCKS: the drop, the lookups, the daemon and the connect are
 ## the real ones.
 ##
-## PREREQUISITES, which fail the test rather than skip it: `unshare` with
-## `--map-auto` (util-linux >= 2.38, and subordinate id ranges for this
-## user); `sg(1)` and a named primary group, when this process's real gid is
+## PREREQUISITES, which fail each case rather than skip it, naming what is
+## missing: `unshare` with `--map-auto` (util-linux >= 2.38, and subordinate
+## id ranges for this user) whose namespace root can `chown` (probed by doing
+## it); `sg(1)` and a named primary group, when this process's real gid is
 ## not its account's primary group (`newuidmap(1)` refuses it, so `unshare`
 ## is started under `sg <primary group>`); an account `nobody`; a
 ## supplementary group of the invoking account below 65536 that is not its
@@ -238,6 +239,41 @@ when defined(linux):
     discard posix.close(cint(accepted))
     discard posix.close(cint(listener))
 
+  proc gateGroup(account: string; gid: int): int =
+    ## The account's supplementary group the endpoint directory is given to:
+    ## not its primary group, and inside the namespace's 16-bit id map.
+    result = -1
+    for group in accountGroups(account, gid):
+      if group != gid and group > 0 and group < 65536: result = group
+
+  proc probeInsideNamespace(): int =
+    ## THE PREREQUISITE PROBE, run as root of the same kind of namespace the
+    ## cases use: the one privileged operation they need first -- giving a
+    ## directory to root and the account's supplementary group, as
+    ## `insideNamespace` does with the endpoint directory. A namespace that
+    ## is created but grants its root no capability (Ubuntu 24.04's AppArmor
+    ## restriction on unprivileged user namespaces) passes a probe that only
+    ## enters it, and then fails that `chown`. Prints why on failure; exit 0
+    ## when the operation succeeded.
+    let account = getEnv(AccountVar)
+    let entry = getpwnam(account.cstring)
+    if entry == nil:
+      echo "no account " & account & " inside the namespace"
+      return 1
+    let gate = gateGroup(account, int(entry.pw_gid))
+    if gate <= 0:
+      echo account & " has no usable supplementary group"
+      return 1
+    let dir = getEnv("RUNQUOTA_TEST_HOLDER_GROUPS_DIR") / "probe"
+    createDir(dir)
+    defer: removeDir(dir)
+    if chown(dir.cstring, 0, Gid(gate)) != 0:
+      echo "root of the user namespace cannot chown a directory to 0:" &
+        $gate & " (" & $strerror(errno) & "): the namespace gives its " &
+        "root no capabilities here"
+      return 1
+    0
+
   proc insideNamespace() =
     ## Root of the user namespace. Prints one `case <name> <verdict>` line
     ## per case for the outer test to check.
@@ -246,9 +282,7 @@ when defined(linux):
     doAssert entry != nil, "no account " & account
     let uid = int(entry.pw_uid)
     let gid = int(entry.pw_gid)
-    var gate = -1
-    for group in accountGroups(account, gid):
-      if group != gid and group > 0 and group < 65536: gate = group
+    let gate = gateGroup(account, gid)
     doAssert gate > 0, account & " has no usable supplementary group"
     let nobody = getpwnam("nobody")
     doAssert nobody != nil, "no account nobody"
@@ -296,6 +330,8 @@ when defined(linux):
   if getEnv(RoleVar) == "inside":
     insideNamespace()
     quit(0)
+  if getEnv(RoleVar) == "probe":
+    quit(probeInsideNamespace())
 
   proc field(line, key: string): string =
     let at = line.find(key & "=")
@@ -304,24 +340,61 @@ when defined(linux):
     if rest.startsWith("["): rest[1 ..< rest.find(']')]
     else: rest.split(' ')[0]
 
+  template whenPrerequisites(problem: string; body: untyped) =
+    ## Runs `body`, the case, when the prerequisites hold. Otherwise the case
+    ## FAILS, with `problem` -- what is missing -- in its report, and the
+    ## binary goes on to the next case. A failure, not a skip. Not `require`
+    ## and not a suite-level `prerequisite`: either ends the whole binary at
+    ## the first one, so the report shows an exception instead of the cases.
+    if problem.len > 0:
+      checkpoint "MISSING PREREQUISITE: " & problem
+      fail()
+    else:
+      body
+
+  proc inNamespace(unshare, root, role: string): tuple[code: int,
+      output: string] =
+    ## This binary again, in `role`, as root of a user namespace whose ids
+    ## 1..65535 map to this user's subordinate ids (`--map-auto`). Started
+    ## under `sg <primary group>` where this process's real gid is not its
+    ## account's primary group (`underPrimaryGroup`), which `newuidmap`
+    ## requires.
+    var env = newStringTable(modeCaseSensitive)
+    for key, value in envPairs(): env[key] = value
+    env[RoleVar] = role
+    env[AccountVar] = $getpwuid(getuid()).pw_name
+    env["RUNQUOTA_TEST_HOLDER_GROUPS_DIR"] = root
+    let launch = underPrimaryGroup([unshare, "--map-auto", "--map-root-user",
+      getAppFilename()]).command
+    let inner = startProcess(launch[0], workingDir = getCurrentDir(),
+      env = env, args = launch[1 .. ^1], options = {poStdErrToStdOut})
+    result.output = inner.outputStream.readAll()
+    result.code = inner.waitForExit()
+    inner.close()
+
   suite "the holder's groups, as root in a user namespace":
-    let unshare = findExe("unshare")
-    prerequisite unshare.len > 0, "unshare is not on PATH (a prerequisite)"
     discard cliPath()      # refuse a stale build before anything starts
-    # The namespace itself is a prerequisite, said as such: a host without
-    # subordinate ids refuses everyone. `newuidmap` also refuses a process
-    # whose real gid is not its account's primary group (a shell under
-    # `sg <group>` or `newgrp`, an agent session started with gid
-    # `runquota`), so the probe and the test both start `unshare` under
-    # `sg <primary group>` when the gid differs (`user_namespaces`); only a
-    # session that cannot switch fails here, naming why.
-    let probe = underPrimaryGroup([unshare, "--map-auto", "--map-root-user",
-      "true"])
-    prerequisite probe.refused.len == 0, probe.refused
-    let probed = execCmdEx(quoteShellCommand(probe.command))
-    prerequisite probed.exitCode == 0,
-      "cannot create a user namespace with mapped ids (a prerequisite): " &
-      probed.output.strip()
+    # THE PREREQUISITES, each named, and each failing every case that needs
+    # it rather than ending the binary: `unshare` on PATH; a way to start it
+    # as this account's primary group (`newuidmap` refuses a process whose
+    # real gid is not that group -- a shell under `sg <group>` or `newgrp`,
+    # an agent session started with gid `runquota` -- so `unshare` is
+    # started under `sg <primary group>` when the gid differs, and only a
+    # session that cannot switch fails, naming why: `user_namespaces`); the
+    # scratch directory's ancestors searchable by other users; and a user
+    # namespace whose root can do what the cases need. That last one is
+    # asked by DOING it (`inNamespace`): a host without subordinate ids
+    # refuses everyone, and a host may create the namespace yet give its
+    # root no capabilities, which only the operation itself shows.
+    let unshare = findExe("unshare")
+    var problem = ""
+    if unshare.len == 0:
+      problem = "unshare is not on PATH"
+    else:
+      let launch = underPrimaryGroup([unshare, "--map-auto",
+        "--map-root-user", "true"])
+      if launch.refused.len > 0:
+        problem = launch.refused
     # THE SCRATCH DIRECTORY MUST BE REACHABLE BY THE DROPPED IDS: they are
     # other uids, and a private TMPDIR (`nix develop` sets a 0700
     # `/tmp/nix-shell.*`) would refuse them on its way to the endpoint,
@@ -329,64 +402,71 @@ when defined(linux):
     # is made in `/tmp` itself, whatever TMPDIR says, and every ancestor is
     # checked to be searchable by others.
     let root = createTempDir("rqgrp", "", "/tmp")
-    var ancestor = root
-    while true:
-      ancestor = parentDir(ancestor)
-      if ancestor.len == 0: break
-      var info: Stat
-      prerequisite stat(ancestor.cstring, info) == 0 and
-        (int(info.st_mode) and 0o001) != 0,
-        ancestor & " is not searchable by other users (a prerequisite)"
-      if ancestor == "/": break
     defer: removeDir(root)
-    var env = newStringTable(modeCaseSensitive)
-    for key, value in envPairs(): env[key] = value
-    env[RoleVar] = "inside"
-    env[AccountVar] = $getpwuid(getuid()).pw_name
-    env["RUNQUOTA_TEST_HOLDER_GROUPS_DIR"] = root
-    let launch = underPrimaryGroup([unshare, "--map-auto",
-      "--map-root-user", getAppFilename()]).command
-    let inner = startProcess(launch[0], workingDir = getCurrentDir(),
-      env = env, args = launch[1 .. ^1], options = {poStdErrToStdOut})
-    let output = inner.outputStream.readAll()
-    let code = inner.waitForExit()
-    inner.close()
+    if problem.len == 0:
+      var ancestor = root
+      while true:
+        ancestor = parentDir(ancestor)
+        if ancestor.len == 0: break
+        var info: Stat
+        if stat(ancestor.cstring, info) != 0 or
+            (int(info.st_mode) and 0o001) == 0:
+          problem = ancestor & " is not searchable by other users"
+          break
+        if ancestor == "/": break
+    if problem.len == 0:
+      # `chmod` first, as `insideNamespace` does: the probe's directory is
+      # created inside `root`, which the namespace's root must reach.
+      discard chmod(root.cstring, 0o755)
+      let probe = inNamespace(unshare, root, "probe")
+      if probe.code != 0:
+        problem = "a user namespace with mapped ids whose root can chown " &
+          "(run outside sg/newgrp; unshare exited " & $probe.code & "): " &
+          probe.output.strip()
+    var output = ""
+    var code = 0
+    if problem.len == 0:
+      (code, output) = inNamespace(unshare, root, "inside")
     var memberLine, otherLine = ""
     for line in output.splitLines():
       if line.startsWith("case member "): memberLine = line
       elif line.startsWith("case nonmember "): otherLine = line
-    if memberLine.len == 0 or otherLine.len == 0 or code != 0:
+    if problem.len == 0 and
+        (memberLine.len == 0 or otherLine.len == 0 or code != 0):
       echo output
 
     test "a_member_keeps_the_endpoint_group_and_connects":
-      echo memberLine
-      let gate = memberLine.field("gate")
-      check gate.len > 0
-      check memberLine.field("group") == gate
-      check " dropped=as uid " in memberLine
-      check memberLine.field("status") == gate
-      check memberLine.field("reach") == "ok"
-      check memberLine.field("connected") == "yes"
+      whenPrerequisites(problem):
+        echo memberLine
+        let gate = memberLine.field("gate")
+        check gate.len > 0
+        check memberLine.field("group") == gate
+        check " dropped=as uid " in memberLine
+        check memberLine.field("status") == gate
+        check memberLine.field("reach") == "ok"
+        check memberLine.field("connected") == "yes"
 
     test "the_root_hook_passes_the_group_to_its_holder":
-      # The whole chain: the hook's own endpoint, its policy, the requester
-      # lookup, `--endpoint-group`, the holder's drop and its lease.
-      var hookLine = ""
-      for line in output.splitLines():
-        if line.startsWith("case hook "): hookLine = line
-      echo hookLine
-      check hookLine.field("answer") == "decline"
-      check hookLine.field("groups") == memberLine.field("gate")
-      check hookLine.field("granted") == "1000"
+      whenPrerequisites(problem):
+        # The whole chain: the hook's own endpoint, its policy, the requester
+        # lookup, `--endpoint-group`, the holder's drop and its lease.
+        var hookLine = ""
+        for line in output.splitLines():
+          if line.startsWith("case hook "): hookLine = line
+        echo hookLine
+        check hookLine.field("answer") == "decline"
+        check hookLine.field("groups") == memberLine.field("gate")
+        check hookLine.field("granted") == "1000"
 
     test "a_non_member_keeps_no_group_and_cannot_connect":
-      echo otherLine
-      check otherLine.field("group") == "-1"
-      check "not a member" in otherLine
-      check " dropped=as uid " in otherLine
-      check otherLine.field("status") == ""
-      check otherLine.field("reach") == "ok"
-      check otherLine.field("connected") == "no"
+      whenPrerequisites(problem):
+        echo otherLine
+        check otherLine.field("group") == "-1"
+        check "not a member" in otherLine
+        check " dropped=as uid " in otherLine
+        check otherLine.field("status") == ""
+        check otherLine.field("reach") == "ok"
+        check otherLine.field("connected") == "no"
 
 when not defined(linux):
   import ../support/reasoned_skip

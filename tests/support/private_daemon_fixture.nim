@@ -26,6 +26,7 @@ when defined(posix):
 
   import daemon_binary
   import user_namespaces
+  import daemon_endpoint
 
   type
     LockState* = enum
@@ -52,7 +53,7 @@ when defined(posix):
     "RUNQUOTA_ENDPOINT_GROUP", "RUNQUOTA_SOCKET", "RUNQUOTA_USER_ENDPOINT_DIR",
     "RUNQUOTA_EXIT_WITH_PARENT", "RUNQUOTA_EXIT_WITH_PARENT_PID",
     "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES", "RUNQUOTA_PARENT_LEASE",
-    "RUNQUOTA_STRICT"]
+    "RUNQUOTA_RUN_WIDTH", "RUNQUOTA_STRICT"]
     ## Removed from every child's environment before the fixture sets its
     ## own: an inherited value of any of them would point the daemon at
     ## something other than the scratch endpoint, or change its lifetime.
@@ -62,6 +63,12 @@ when defined(posix):
     ## lease and places nothing, so a placement test would judge the
     ## outer step instead of its own launch. A test about nesting sets it
     ## itself, after this.
+    ## `RUNQUOTA_RUN_WIDTH` is the granted width that outer launcher gives
+    ## its tree, exported with the lease (reprobuild exports both to every
+    ## leased action, so under `repro test` this test process inherits
+    ## them): it names state in the outer daemon, and a client that inherits
+    ## it behaves as a sub-lease client of a lease the scratch daemon does
+    ## not have.
     ## `RUNQUOTA_STRICT` is exported into agent sessions (the `ai` harness
     ## sets it): a client that inherits it refuses where the specified
     ## default warns and runs the command unleased, so a case about that
@@ -175,11 +182,22 @@ when defined(posix):
 
   proc awaitSocket*(daemon: Process; socket: string;
                     budgetMillis = 30_000): bool =
-    ## Generous: the host these run on is shared and often loaded, and a
-    ## daemon that exits ends the wait at once.
+    ## True once the daemon's socket ACCEPTS A CONNECTION, so the caller can
+    ## connect at once. Generous: the host these run on is shared and often
+    ## loaded, and a daemon that exits ends the wait at once.
+    ##
+    ## NOT "A SOCKET EXISTS". The daemon binds (the inode appears), sets the
+    ## socket's mode and only then listens; a connect in between is refused.
+    ## This used to return on `isSocket`, and on a loaded host
+    ## `t_build_wait_pressure` connected inside that window and failed with
+    ## `Connection refused`. The probe is
+    ## `daemon_endpoint.endpointAcceptsConnections`; the one connection it
+    ## makes ends before `Hello`, which the daemon counts in
+    ## `connections_failed` and reports once on its output (no caller of
+    ## this asserts either).
     var waited = 0
     while waited < budgetMillis:
-      if isSocket(socket): return true
+      if endpointAcceptsConnections(socket): return true
       if not daemon.running: return false
       sleep(25)
       waited += 25

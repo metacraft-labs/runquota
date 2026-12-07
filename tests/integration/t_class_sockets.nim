@@ -819,11 +819,21 @@ when defined(linux):
       echo "  PREREQUISITE MISSING: " & refused
       check false
     else:
-      let binaries = [daemonPath(), cliPath(), getAppFilename()].join(",")
-      let (code, output) = enterAccountsHost(name,
-        [(BinariesEnvVar, binaries)])
-      echo output
-      check code == 0
+      # The tools and id ranges exist; whether the host lets this user ENTER
+      # the namespace is asked separately, so on a host that forbids it the
+      # case fails naming that prerequisite rather than with the scenario's
+      # exit status. `fail()`, not `require`: `require` ends the whole binary,
+      # and every other scenario must still run and report.
+      let problem = accountsHostProblem()
+      if problem.len > 0:
+        checkpoint "MISSING PREREQUISITE: " & problem
+        fail()
+      else:
+        let binaries = [daemonPath(), cliPath(), getAppFilename()].join(",")
+        let (code, output) = enterAccountsHost(name,
+          [(BinariesEnvVar, binaries)])
+        echo output
+        check code == 0
 
   suite "class_sockets":
     test "class_socket_refuses_unpermitted_user":

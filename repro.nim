@@ -172,6 +172,18 @@ package runquota:
     when not defined(windows):
       "nixfmt"
 
+    # THE JOBSERVER CLIENTS ``t_jobserver_command_windows`` drives: real cargo
+    # and rustc building a real workspace under ``runquota jobserver``. The
+    # test requires both on PATH and fails rather than skips without them
+    # (its header says why). The flake's dev shell carries ``pkgs.cargo`` and
+    # ``pkgs.rustc`` for the POSIX arm; on Windows they come from the
+    # reprobuild stdlib's ``cargo`` / ``rustc`` packages (the rust-lang
+    # standalone archive). The test builds library crates only, so no linker
+    # is needed.
+    when defined(windows):
+      "cargo"
+      "rustc"
+
   # ``repro shell`` / ``repro exec -- <cmd>``: the tools in ``uses:`` above,
   # provisioned per ``defaultToolProvisioning``. The source-library producer
   # above supplies nim-shm-lease to engine builds; config.nims retains its
@@ -325,7 +337,13 @@ package runquota:
       "t_host_load_reading_invariants",
       "t_completion_report_does_not_wait_on_the_store",
       "t_ambient_load_attribution",
-      "t_runquota_host_macos_native_process_telemetry"]
+      "t_runquota_host_macos_native_process_telemetry",
+      # The Windows Job Object CPU-cap pair: each runs a capped and an
+      # uncapped multi-burner tree and requires the uncapped control to reach
+      # twice the wall clock in CPU. On a 4-vCPU runner shared with the rest
+      # of the suite the control cannot get two free cores.
+      "t_run_command_windows",
+      "t_windows_job_object_cpu"]
     # These programs saturate the CPU or measure startup, retention, live
     # timing and process memory. Lifecycle helpers have bounded startup waits.
     # Run them after compilation and the rest of the suite, one at a time,
@@ -377,8 +395,41 @@ package runquota:
       # judge what the binary RAN, not only how it exited: a binary that
       # reported no case, or skipped one without a reason, fails here as it
       # does under `scripts/run_tests.sh` (`scripts/run_test_binary.sh`).
+      #
+      # AND ITS CGROUP RULE: no test writes the user's real cgroup root.
+      # `scripts/run_tests.sh` exports `RUNQUOTA_CGROUP_ROOT=off`, so
+      # RunQuota's launchers in the tests place nothing below the user's
+      # delegated subtree; the tests about placement name a root of their own
+      # (`tests/support/cgroup_test_root.nim`). Without the same setting here,
+      # a test run by `repro test` would place its trees in the user's
+      # `runquota.slice`, shared with every launcher the user runs meanwhile.
+      # Declared on the action (`extraEnv`) rather than inherited, so it is
+      # part of the action's key and an exported value cannot change a
+      # result the cache then serves for another.
+      #
+      # AND, ON WINDOWS, THE SQLITE LIBRARY THE STORES LOAD. On Linux and
+      # macOS the flake records nixpkgs' library in `RUNQUOTA_SQLITE_LIBRARY`
+      # for every binary and test. Windows has no such recording, and the
+      # tool store's `sqlite3` package carries only the command-line tools, so
+      # without this the stores load whichever `sqlite3.dll` the loader finds
+      # first on the action's search path (on CI, the one in the Reprobuild
+      # install; on a workstation, any stray copy), and
+      # `t_observation_store_degradation` has no library to name. Windows'
+      # own `winsqlite3.dll` (System32, the last of `sqlite_inproc`'s
+      # platform names) is the library every Windows host has; naming it makes
+      # it the only candidate. It is the OPERATING SYSTEM's SQLite, not one the
+      # tool store pins: pinning a library (naming a provisioned package's
+      # file in an action's environment) needs Reprobuild DSL features that do
+      # not exist yet, so its version is whatever the Windows build ships.
+      const testEnv =
+        when defined(windows):
+          @[("RUNQUOTA_CGROUP_ROOT", "off"),
+            ("RUNQUOTA_SQLITE_LIBRARY", "winsqlite3.dll")]
+        else:
+          @[("RUNQUOTA_CGROUP_ROOT", "off")]
       let executed = shell(
         command = "bash scripts/run_test_binary.sh " & quoteShell(output),
+        extraEnv = testEnv,
         after = executeAfter,
         extraInputs = @[output, testAppsDir & "/runquota" & exeSuffix,
                          testAppsDir & "/runquotad" & exeSuffix,
@@ -394,6 +445,9 @@ package runquota:
       when not defined(windows):
         appendRegisteredActionToolIdentityRefs(executed.id,
           ["dirname", "uname", "ps", "find", "nix", "true"])
+      when defined(windows):
+        if name == "t_jobserver_command_windows":
+          appendRegisteredActionToolIdentityRefs(executed.id, ["cargo", "rustc"])
       when not defined(windows):
         if name == "t_shared_endpoint_second_uid":
           appendRegisteredActionToolIdentityRefs(executed.id, ["chmod", "cp", "mv", "rm", "printf"])

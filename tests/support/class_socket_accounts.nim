@@ -60,6 +60,7 @@ import user_namespaces
 
 when defined(linux):
   import std/posix
+  import host_true_command
 
 type
   Account* = object
@@ -127,27 +128,21 @@ proc accountsUnavailable*(): string =
   else:
     "no two-account helper for this platform yet"
 
-proc enterAccountsHost*(scenario: string; extraEnv: openArray[(string,
-                        string)] = []): tuple[code: int, output: string] =
-  ## Run this test binary again, as the root of a host where the accounts
-  ## can exist, with `InsideEnvVar` set to `scenario`. Returns its exit code
-  ## and output.
-  when defined(linux):
+when defined(linux):
+  proc runInAccountsHost(exe: string; env: StringTableRef):
+      tuple[code: int, output: string] =
+    ## `exe`, with `env`, as the root of a host where the accounts can
+    ## exist: a user and mount namespace with this user's subordinate ids
+    ## mapped. Its exit code and output.
     let user = currentUserName()
     let uids = subordinateRange("/etc/subuid", user, int(getuid()))
     let gids = subordinateRange("/etc/subgid", user, int(getgid()))
-    var env = newStringTable(modeCaseSensitive)
-    for key, value in envPairs():
-      env[key] = value
-    env[InsideEnvVar] = scenario
-    for (key, value) in extraEnv:
-      env[key] = value
     let count = min(min(uids.count, gids.count), 65536) - 1
     var command = @[tool("unshare"), "--user", "--map-root-user",
       "--map-users=1:" & $uids.start & ":" & $count,
       "--map-groups=1:" & $gids.start & ":" & $count,
       "--setgroups=allow", "--mount", "--fork", "--",
-      getAppFilename()]
+      exe]
     # BACK TO THE ACCOUNT'S PRIMARY GROUP FIRST (`user_namespaces`): nothing
     # about the scenario depends on the gid outside the namespace, so a
     # session with another real gid runs `unshare` under `sg <primary
@@ -164,6 +159,40 @@ proc enterAccountsHost*(scenario: string; extraEnv: openArray[(string,
     let code = process.waitForExit()
     process.close()
     (code: code, output: output)
+
+proc accountsHostProblem*(): string =
+  ## Why the accounts host cannot be ENTERED here although its tools and id
+  ## ranges exist, or "". Asked by entering it once with a command that does
+  ## nothing: a host that forbids unprivileged user namespaces, or forbids
+  ## writing their id maps (Ubuntu 24.04's AppArmor restriction does:
+  ## "unshare: cannot open /proc/self/setgroups: Permission denied"), fails
+  ## here, so the scenario reports that prerequisite by name instead of an
+  ## exit status the reader must decode.
+  when defined(linux):
+    var env = newStringTable(modeCaseSensitive)
+    for key, value in envPairs():
+      env[key] = value
+    let (code, output) = runInAccountsHost(trueCommand(), env)
+    if code == 0: ""
+    else: "unprivileged user namespaces with this user's subordinate ids " &
+      "mapped cannot be entered here (unshare exited " & $code & "): " &
+      output.strip()
+  else:
+    "no two-account helper for this platform"
+
+proc enterAccountsHost*(scenario: string; extraEnv: openArray[(string,
+                        string)] = []): tuple[code: int, output: string] =
+  ## Run this test binary again, as the root of a host where the accounts
+  ## can exist, with `InsideEnvVar` set to `scenario`. Returns its exit code
+  ## and output.
+  when defined(linux):
+    var env = newStringTable(modeCaseSensitive)
+    for key, value in envPairs():
+      env[key] = value
+    env[InsideEnvVar] = scenario
+    for (key, value) in extraEnv:
+      env[key] = value
+    runInAccountsHost(getAppFilename(), env)
   else:
     (code: 1, output: "no two-account helper for this platform")
 

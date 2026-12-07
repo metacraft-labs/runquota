@@ -155,6 +155,21 @@ when defined(posix):
         next.terminate()
         check next.exitWithin(ExitBudgetMillis) == 0
         check not pathExists(socket)
+      else:
+        # DIAGNOSTIC ONLY, after every check above has been made against the
+        # daemon as it was. A next daemon that runs without serving prints
+        # nothing while it runs (`startupContext` says only "still
+        # running"), so the reason it did not serve was lost: seen on
+        # GitHub's hosted runners, never on a development host. Stop it the
+        # polite way, as `stopOwned` would, and print what it said.
+        if next.running:
+          next.terminate()
+          discard next.waitForExit(ExitBudgetMillis)
+          if next.running:
+            next.kill()
+            discard next.waitForExit(ExitBudgetMillis)
+        echo "the next daemon did not serve " & socket &
+          "; stopped, its output:\n" & next.output
 
     test "a second daemon on a live host endpoint is refused and the first keeps serving":
       let root = scratchDir("rqlv")

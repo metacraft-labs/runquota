@@ -3,7 +3,11 @@
 ## RAN ON: Linux (x86_64). Every case runs on any POSIX host, and the
 ## reader cases read the file as each platform would (`HostConfigPlatform`),
 ## so the Windows keys' acceptance and the Linux and macOS keys' refusal on
-## Windows are covered here too.
+## Windows are covered here too. The daemon serves class sockets only where
+## `runquota_protocol.ClassSocketsServed` is true (Linux; the macOS leg is
+## not enabled): there the daemon cases expect a class socket, elsewhere
+## (macOS) they expect none at the path, and the refusals themselves are
+## checked the same way on both.
 ##
 ## WHAT IS GUARDED, and the change each case fails under.
 ##
@@ -23,7 +27,7 @@
 ## NO MOCKS: the daemon's own reader over real text, the shipped CLI, and a
 ## real `runquotad` on a private socket in a scratch directory
 ## (`tests/support/private_daemon_fixture`), which gives every declared class
-## an owner-only socket.
+## an owner-only socket where class sockets are served.
 
 import std/[os, strutils, tables, unittest]
 
@@ -203,6 +207,7 @@ when defined(posix):
       # and creates no class socket, so the check below is that it does
       # exactly what this build promises, not that it serves one.
       check isSocket(classSocket) == ClassSocketsServed
+      check pathExists(classSocket) == ClassSocketsServed
       for (body, needle) in [
           ("[reservation.ci]\ncpu-milli = 2000\nsocket-mode = \"0644\"\n",
             "socket-mode"),
@@ -218,6 +223,7 @@ when defined(posix):
         check "unchanged" in output
         # The class socket and the reservation in force are the old ones.
         check isSocket(classSocket) == ClassSocketsServed
+        check pathExists(classSocket) == ClassSocketsServed
         check not isSocket(root / "class-gpu.sock")
         let (statusCode, status) = cli(env, ["status", "--json"])
         check statusCode == 0
