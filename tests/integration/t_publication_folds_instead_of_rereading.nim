@@ -41,6 +41,7 @@ import runquota_stats_table
 import daemon_binary
 import scratch_root
 import daemon_endpoint
+import pinned_cpu_pressure
 
 const
   MiB = 1024'u64 * 1024'u64
@@ -82,13 +83,17 @@ proc startDaemon(socketPath, stateDir: string): DaemonHandle =
   ## Capture on (it is off by default); the store is named explicitly so the
   ## second daemon reads exactly the rows the first one wrote, and so no
   ## run of this test touches a store outside its scratch directory.
+  # The CPU pressure input is pinned at zero, as in every test that starts
+  # a daemon: this one measures what a publication reads, and the host's
+  # real load must not decide whether a lease is admitted on time.
   let process = startProcess(daemonPath(),
-    args = ["--socket", socketPath,
-            "--host-identity-file", stateDir / "host-id",
-            "--observation-db", stateDir / "observations.sqlite3",
-            "--estimate-db", stateDir / "estimates.sqlite3",
-            "--measurement", "capture=on",
-            "--ambient-sample-interval-millis", "0"],
+    args = @["--socket", socketPath,
+             "--host-identity-file", stateDir / "host-id",
+             "--observation-db", stateDir / "observations.sqlite3",
+             "--estimate-db", stateDir / "estimates.sqlite3",
+             "--measurement", "capture=on",
+             "--ambient-sample-interval-millis", "0"] &
+      pinnedCpuPressureArgs(stateDir),
     options = {poStdErrToStdOut})
   for _ in 0 ..< 400:
     if endpointIsBound(socketPath): break

@@ -277,7 +277,8 @@ proc buildLocalStoreOnce(dir, path: string): ObservationStore =
     sampledAtUnixMillis: 1_500, cpuBusyPct: 41.5,
     memAvailableBytes: 1 shl 33, swapInRate: 0.0, ioQueueDepth: 1.5,
     loadAvg1m: 3.25, selfCpuPct: 12.5, selfRssBytes: 1 shl 20,
-    foreignCpuPct: 29.0, foreignRssBytes: 1 shl 21))
+    foreignCpuPct: 29.0, foreignRssBytes: 1 shl 21,
+    hardwareId: some(profileHash(localHardware))))
 
   let vendor = dir / "vendor.sqlite"
   discard vendorSource(vendor)

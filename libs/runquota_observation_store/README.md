@@ -119,6 +119,7 @@ would abort at load time.
 | 8 | Sizing data: `runs.project` / `entry_point`, `executions.requested_at_unix_millis` / `cpu_granted_milli` / `after_execution_ids`, and `execution_memory_profiles`. |
 | 9 | The `cap_exceeded` termination (`executions` rebuilt to widen its check). |
 | 10 | `run_ends`: one immutable row per run whose end the daemon saw, carrying the losses of the run's observations it counted (queue refusals, rolled-back batches, refused frames, leases never finished). A `runs` row is written at registration and never changes, so this is where a later loss goes; a run's verdict is the two rows read together. |
+| 11 | The identity chain: `hardware_identities`, `host_hardware`, `repositories`, `tasks` and `projects`, each under a content-address id, referenced by id from `executions` (`hardware_id`, `task_id`), `runs` (`project_id`) and `ambient_samples` (`hardware_id`); `store_metadata` keeps what the migration could not resolve. `host_profiles` is dropped. See `docs/database.md`, "The identity chain". |
 
 Migrations are forward-only and a shipped step is never edited afterwards:
 `tests/unit/t_observation_store_migration.nim` builds a version-1 database

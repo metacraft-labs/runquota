@@ -425,7 +425,8 @@ when defined(linux) or defined(macosx):
       execs.add(s.execRow(runId, runId & "-b", 2, started, 10_000, 5 * MiB))
       doAssert store.insertAmbientSample(AmbientSampleRow(hostId: s.hostId,
         sampledAtUnixMillis: started + 5_000, cpuBusyPct: 10.0,
-        memAvailableBytes: GiB, foreignRssBytes: int64(k + 1) * MiB))
+        memAvailableBytes: GiB, foreignRssBytes: int64(k + 1) * MiB,
+        hardwareId: some(s.profileId)))
     for k in 0 ..< 5:
       let started = base + 7_000_000 + int64(k) * 60_000
       let runId = "synth-incomplete-" & $k
@@ -462,7 +463,8 @@ when defined(linux) or defined(macosx):
       execs.add(legacy)
       doAssert store.insertAmbientSample(AmbientSampleRow(hostId: s.hostId,
         sampledAtUnixMillis: started + 1_000, cpuBusyPct: 10.0,
-        memAvailableBytes: GiB, foreignRssBytes: int64(200 + k) * MiB))
+        memAvailableBytes: GiB, foreignRssBytes: int64(200 + k) * MiB,
+        hardwareId: some(s.profileId)))
     doAssert store.appendBatch(runs, execs), store.lastError
 
   proc sizingJson(socket: string; args: openArray[string]):

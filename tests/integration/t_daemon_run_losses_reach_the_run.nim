@@ -205,8 +205,8 @@ when defined(linux) or defined(macosx):
     ## run has none yet.
     sqliteScalar(db, "select x.capture_completeness || '|' || " &
       "x.dropped_observations from runs r join run_ends x on " &
-      "x.host_id = r.host_id and x.run_id = r.run_id where r.project = '" &
-      project & "';")
+      "x.host_id = r.host_id and x.run_id = r.run_id join projects p on " &
+      "p.project_id = r.project_id where p.name = '" & project & "';")
 
   suite "a daemon-backed run's losses reach the run":
     let root = scratchDir("rqrunloss")

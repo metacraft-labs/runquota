@@ -282,11 +282,23 @@ suite "observation_store_round_trip":
 
     # Ambient attribution must clamp the foreign residual at zero. The schema makes a
     # negative residual unstorable, so a clamp regression cannot be
-    # persisted even if it reaches the writer.
-    check not store.insertAmbientSample(AmbientSampleRow(hostId: "h1",
+    # persisted even if it reaches the writer. The sample names real
+    # hardware, so the refusal below is the schema's and not the writer's
+    # refusal of a sample without a hardware_id; the control proves it.
+    let ambientHardware = store.ensureHostHardware("h1", HardwareProfile(cpuModel: "cpu", physicalCores: 1,
+      logicalCores: 1, ramBytes: 1 shl 30, swapBytes: 0, diskClass: dcSsd,
+      fsType: "ext4", arch: "x86_64", os: "linux", osVersion: "6",
+      kernelVersion: "6.1", virtualization: "bare-metal", cpuShareGroup: ""))
+    check ambientHardware.len > 0
+    var negativeSample = AmbientSampleRow(hostId: "h1",
       sampledAtUnixMillis: 1, cpuBusyPct: 10, memAvailableBytes: 1,
       swapInRate: 0, ioQueueDepth: 0, loadAvg1m: 0, selfCpuPct: 50,
-      selfRssBytes: 1, foreignCpuPct: -1.0, foreignRssBytes: 1))
+      selfRssBytes: 1, foreignCpuPct: -1.0, foreignRssBytes: 1,
+      hardwareId: some(ambientHardware))
+    check not store.insertAmbientSample(negativeSample)
+    check "constraint" in store.lastError.toLowerAscii
+    negativeSample.foreignCpuPct = 0.0
+    check store.insertAmbientSample(negativeSample)
 
     # An extension table must be named after its extension.
     check not store.registerExtension(ExtensionRegistryRow(

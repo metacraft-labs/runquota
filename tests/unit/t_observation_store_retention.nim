@@ -118,7 +118,8 @@ proc ambient(sampledAt: int64): AmbientSampleRow =
   AmbientSampleRow(hostId: theHost, sampledAtUnixMillis: sampledAt,
     cpuBusyPct: 1.0, memAvailableBytes: 1024, swapInRate: 0.0,
     ioQueueDepth: -1.0, loadAvg1m: 0.5, selfCpuPct: 0.0, selfRssBytes: 0,
-    foreignCpuPct: 1.0, foreignRssBytes: 1024)
+    foreignCpuPct: 1.0, foreignRssBytes: 1024,
+    hardwareId: some(currentProfile))
 
 proc seedStore(path: string; executionTimes: openArray[int64];
                ambientTimes: openArray[int64] = []): ObservationStore =

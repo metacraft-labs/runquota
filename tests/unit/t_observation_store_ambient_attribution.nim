@@ -398,8 +398,17 @@ suite "observation_store_ambient_attribution":
     check store.captureEnabled
     let hostId = resolveHostIdentity(dir / "host-id").hostId
     check store.ensureHostRow(hostId, "boot-0")
+    # Real hardware, so a refusal below is the schema's refusal of the
+    # negative value, not the writer's refusal of a sample without a
+    # hardware_id.
+    let hardwareId = store.ensureHostHardware(hostId, HardwareProfile(cpuModel: "cpu", physicalCores: 1,
+        logicalCores: 1, ramBytes: 1 shl 30, swapBytes: 0, diskClass: dcSsd,
+        fsType: "ext4", arch: "x86_64", os: "linux", osVersion: "6",
+        kernelVersion: "6.1", virtualization: "bare-metal", cpuShareGroup: ""))
+    check hardwareId.len > 0
     var stored = row
     stored.hostId = hostId
+    stored.hardwareId = some(hardwareId)
     check store.insertAmbientSample(stored)
     let readBack = store.readAmbientSamples()
     check readBack.len == 1
@@ -411,6 +420,7 @@ suite "observation_store_ambient_attribution":
     var negative = stored
     negative.foreignCpuPct = -0.5
     check not store.insertAmbientSample(negative)
+    check "constraint" in store.lastError.toLowerAscii
     negative = stored
     negative.sampledAtUnixMillis += 1
     negative.foreignRssBytes = -1
