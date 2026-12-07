@@ -1,11 +1,14 @@
 ## A cgroup root that belongs to one test run, below the user's own
-## systemd-delegated subtree, and its removal.
+## systemd-delegated subtree (inside the limited, delegated cgroup the test
+## runs under, where there is one), and its removal.
 ##
 ## WHY A ROOT OF ITS OWN. RunQuota's launchers place trees below
 ## `runquota.slice` in the user's `user@<uid>.service` subtree by default. A
 ## test must never write there: that is the user's real root, shared with
 ## every RunQuota launcher the user runs while the suite runs. Each test run
-## therefore gets `runquota-test-<pid>-<n>.slice` beside it, names it in
+## therefore gets `runquota-test-<pid>-<n>-<ms>.slice` beside it, or
+## `L/runquota-test-<pid>-<n>-<ms>` inside the delegated, limited cgroup L
+## that runs it (`delegatedTestRoot`), names it in
 ## `RUNQUOTA_CGROUP_ROOT` for the clients it starts, and removes it at the
 ## end. The suite runner sets `RUNQUOTA_CGROUP_ROOT=off` for every other
 ## test (`scripts/run_tests.sh`).
@@ -19,6 +22,7 @@
 when defined(linux):
   import std/[algorithm, os, posix, strutils, times]
 
+  import runquota_core
   import runquota_process
 
   var rootSequence = 0
@@ -28,43 +32,78 @@ when defined(linux):
     ## `delegatedTestRoot` then checks against this process's limits itself.
     ""
 
+  proc forTest(launcherReason: string): string =
+    ## A launcher's refusal, reworded for a skipped test: the launcher's
+    ## refusals end by saying what happens to its tree ("the tree runs in
+    ## the launcher's cgroup, under the limit"), which is not what happens
+    ## to a test that has no root -- it is skipped. That clause is replaced.
+    const consequence = "the tree runs in the launcher's cgroup"
+    var text = launcherReason
+    let at = text.find(consequence)
+    if at >= 0:
+      text = text[0 ..< at].strip(leading = false, chars = {' ', ';', ','})
+    text & "; so this test has no cgroup root and is skipped"
+
   proc delegatedTestRoot*(reason: var string; checkLimits = true): string =
-    ## A fresh, test-owned root below this user's delegated subtree, or ""
-    ## with `reason` when this host gives the user no delegated cgroup v2
-    ## subtree with the cpu controller (a CI container, a system service).
-    ## The root is not created here: the first launch creates it, as in
-    ## production, and `removeTestRoot` takes it away.
+    ## A fresh, test-owned root, or "" with `reason` when this host gives
+    ## the user no delegated cgroup v2 subtree with the cpu controller (a CI
+    ## container, a system service) or the test runs under a limit it cannot
+    ## stay under. The root is not created here: the first launch creates
+    ## it, as in production, and `removeTestRoot` takes it away.
     ##
-    ## THE TEST PROCESS'S OWN LIMITS. The root is a sibling of the user's
-    ## `runquota.slice`, so a tree placed in it leaves every cgroup between
-    ## this process and `user@<uid>.service`. A launcher keeps a tree under a
-    ## limited one of those (`limitingCgroup`), unless it is the agent
-    ## session's scope that `RUNQUOTA_AGENT_SESSION_SCOPE` names. So with
-    ## `checkLimits` (the default) this returns "" with that limit as the
-    ## reason, and the test reports SKIPPED, when the suite runs under a
-    ## limited cgroup the marker does not name: an agent session whose
-    ## harness does not set the marker, or a `systemd-run -p MemoryMax=...`
-    ## around the suite. Set the marker to the session's scope unit name to
-    ## run these tests there. `checkLimits = false` is for the test that
-    ## starts its launchers in scopes of their own.
+    ## WHERE IT GOES follows the rule RunQuota's launchers follow for their
+    ## own root (`resolveCgroupRoot`, the caller's limits): a tree placed
+    ## beside the user's `runquota.slice` leaves every cgroup between this
+    ## process and `user@<uid>.service`, so with `checkLimits` (the default)
+    ## the deepest limited one of those, L, other than the agent session's
+    ## scope that `RUNQUOTA_AGENT_SESSION_SCOPE` names, decides:
+    ##
+    ## * no such L: `runquota-test-<pid>-<n>-<ms>.slice` beside
+    ##   `runquota.slice`, as before;
+    ## * L delegated by systemd (a `systemd-run --user -p MemoryMax=... -p
+    ##   Delegate=yes` around the suite, the way shared build hosts cap a
+    ##   step): `L/runquota-test-<pid>-<n>-<ms>`, inside L, so the test's
+    ##   trees stay under L's limit. L is prepared as a launcher prepares a
+    ##   holder (`prepareHolder`): L's processes, this one included, move
+    ##   into `L/caller` and the controllers are enabled below L;
+    ## * L not delegated: "", and the reason is the launcher's own refusal,
+    ##   which names L, its limit and `-p Delegate=yes`.
+    ##
+    ## `checkLimits = false` is for the test that starts its launchers in
+    ## scopes of their own: always the slice beside `runquota.slice`.
     let own = readFile("/proc/self/cgroup")
-    let default = resolveCgroupRoot("", own, int(getuid()),
+    let uid = int(getuid())
+    let default = resolveCgroupRoot("", own, uid,
       hostSwitchOn = true, read = noCgroupLimits)
     if not default.usable:
       reason = default.reason
       return ""
+    var parent = default.path.parentDir
+    var suffix = ".slice"
     if checkLimits:
-      let limited = limitingCgroup(parseOwnCgroup(own), default.path,
-        getEnv(AgentSessionScopeEnvVar).strip(), readCgroupInterfaceFile)
-      if limited.dir.len > 0:
-        reason = "this test runs under cgroup " & limited.dir & " (" &
-          limited.limit & "), which a tree placed beside runquota.slice " &
-          "would leave; if it is the agent session's scope, name its unit " &
-          "in " & AgentSessionScopeEnvVar
+      # The production resolution with the real limits and the real
+      # delegation answer: a root of its own only where a launcher here
+      # would place its trees too.
+      let held = resolveCgroupRoot("", own, uid, hostSwitchOn = true,
+        agentScope = getEnv(AgentSessionScopeEnvVar).strip())
+      if not held.usable:
+        reason = forTest(held.reason)
         return ""
+      if held.holder.len > 0:
+        var problem = ""
+        let holderTarget = CgroupTarget(root: held.path, holder: held.holder,
+          holderLimit: held.holderLimit, cpuWeight: cpuWeightFor(
+            sessionPriorityNormal))
+        if not prepareHolder(holderTarget, problem):
+          reason = forTest(problem)
+          return ""
+        parent = held.holder
+        # Inside a delegated unit the payload's cgroups carry no unit
+        # suffix: they are not systemd's units (systemd.io/CGROUP_DELEGATION).
+        suffix = ""
     inc rootSequence
-    let root = default.path.parentDir / ("runquota-test-" & $getCurrentProcessId() &
-      "-" & $rootSequence & "-" & $int64(epochTime() * 1000) & ".slice")
+    let root = parent / ("runquota-test-" & $getCurrentProcessId() &
+      "-" & $rootSequence & "-" & $int64(epochTime() * 1000) & suffix)
     let problem = probeRoot(CgroupRoot(state: crsExplicit, path: root))
     if problem.len > 0:
       reason = problem

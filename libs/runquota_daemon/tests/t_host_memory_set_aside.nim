@@ -31,6 +31,7 @@ import std/[os, strutils, tables, times, unittest]
 import runquota_core
 import runquota_daemon {.all.}
 import runquota_daemon/host_config
+import runquota_daemon/host_administrator
 import runquota_daemon/capacity_metrics
 import runquota_ipc
 
@@ -572,7 +573,8 @@ when defined(linux):
       check daemon.passesAbandoned == 1'u64
       # And reported: in `status --json` and the metrics file. Fails when
       # the count stays inside the daemon.
-      check "\"admission_passes_abandoned\":1" in daemon.statusJson()
+      check "\"admission_passes_abandoned\":1" in
+        daemon.statusJson(Viewer(administrator: true))
       check "runquota_host_admission_passes_abandoned_total 1\n" in
         expositionText(capacitySnapshot(daemon.capacityCopy()))
       removeDir(root)

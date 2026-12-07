@@ -33,6 +33,10 @@ type
     lastDiagnostic*: Diagnostic
     responseBuffer*: Table[uint64, RqspFrame]
     inflightRequestIds*: seq[uint64]
+    abandonedRequestIds*: HashSet[uint64]
+      ## Requests whose bounded read gave up waiting for the answer. They no
+      ## longer count as in flight; an answer that still arrives for one is
+      ## dropped instead of buffered.
     daemonRunId*: uint64
       ## The run of the daemon this client is connected to (`HelloOk`,
       ## `DaemonRunMinor`); 0 for a daemon that names no run. Carried by
@@ -120,3 +124,9 @@ type
       ## ``withRequesterRecord``: sent only to a daemon at ``DaemonRunMinor``
       ## or above (an older one refuses the trailing word, and keeps no
       ## lease file anyway).
+    expectedMemory*: ExpectedMemory
+      ## ``withExpectedMemory``: the peak the client expects, used by the
+      ## daemon only while the command has no learned memory figure. Sent
+      ## only to a daemon at ``ExpectedMemoryMinor`` or above (an older one
+      ## refuses the requester flag that announces it); check
+      ## ``supportsExpectedMemory`` to tell a caller it was dropped.

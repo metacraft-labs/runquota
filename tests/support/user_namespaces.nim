@@ -5,8 +5,9 @@
 ## Several Linux integration tests need a second kernel identity or a private
 ## mount: `t_class_sockets` (real accounts in a namespace with subordinate
 ## ids), `t_session_group_admission` (a connection from another uid),
-## `t_foreign_namespace_client` (a client in its own user and pid namespace)
-## and `t_stats_table_on_a_full_filesystem` (a private tmpfs). They create
+## `t_foreign_namespace_client` (a client in its own user and pid namespace),
+## `t_stats_table_on_a_full_filesystem` (a private tmpfs) and
+## `t_nix_hook_holder_groups` (root over subordinate ids). They create
 ## those with `unshare --user`. The suite MUST NOT pass them vacuously where
 ## the kernel refuses, so a test that cannot have one fails, and says why.
 ##
@@ -28,8 +29,24 @@
 ## caught the same way.
 ##
 ## No mocks: the probe is the real `unshare(1)` on the real kernel.
+##
+## SUBORDINATE IDS ARE MAPPED FROM THE ACCOUNT'S PRIMARY GROUP. A namespace
+## with more than this user's own ids (`--map-users=`, `--map-groups=`,
+## `--map-auto`, a second range) is written by the set-user-id
+## `newuidmap(1)` / `newgidmap(1)`, and shadow's `newuidmap` refuses a target
+## process whose real gid is not its account's primary group ("Target process
+## is owned by a different user"): a shell under `sg <group>` or `newgrp`, or
+## a session whose login gives it another gid (agent sessions on the fleet run
+## with gid `runquota`). `underPrimaryGroup` is the one place a test turns
+## such an `unshare` command into one that runs under
+## `sg <primary group>`, which needs no password, so every test that maps
+## subordinate ids runs from any session of the account, and fails naming
+## the prerequisite only where it cannot switch.
 
 import std/[os, osproc, streams, strutils]
+
+when defined(linux):
+  import std/posix
 
 const
   RestrictSysctl* = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
@@ -80,3 +97,54 @@ proc userNamespaceUnavailable*(extraFlags: openArray[string] = []): string =
   else:
     discard extraFlags
     "unprivileged user namespaces are a Linux facility"
+
+proc hostTool*(name: string): string =
+  ## A host tool, from PATH or its usual place. `newuidmap` and `sg` must be
+  ## the set-user-id ones the distribution installs (on NixOS,
+  ## `/run/wrappers/bin`, which is on PATH).
+  result = findExe(name)
+  if result.len == 0 and fileExists("/usr/bin/" & name):
+    result = "/usr/bin/" & name
+
+proc primaryGroupId*(): int =
+  ## The account's primary gid (`pw_gid` of the real uid): the gid a process
+  ## started through `underPrimaryGroup` runs with, and so the gid a test
+  ## maps to itself in such a namespace. The real gid when the account has
+  ## no passwd entry (newuidmap then refuses it, naming why).
+  when defined(linux):
+    let entry = getpwuid(getuid())
+    if entry == nil: int(getgid()) else: int(entry.pw_gid)
+  else:
+    -1
+
+proc underPrimaryGroup*(command: openArray[string]):
+    tuple[command: seq[string], refused: string] =
+  ## `command` (an `unshare` that maps subordinate ids, with its arguments)
+  ## as it must be started so that `newuidmap(1)` accepts it: unchanged when
+  ## this process's real gid is already its account's primary group, and
+  ## otherwise `sg <primary group> -c 'exec <command>'`. `exec` keeps the
+  ## process id: the started process IS the `unshare` (and, without
+  ## `--fork`, the program it runs), so a caller that signals it or enters
+  ## its namespace by pid reaches the right process. `sg` keeps the
+  ## environment, except that the dynamic loader drops `LD_*` across its
+  ## set-user-id exec.
+  ##
+  ## `refused` is non-empty, naming the prerequisite, only where the switch
+  ## is impossible: no `sg(1)`, or a primary gid with no group name.
+  result = (command: @command, refused: "")
+  when defined(linux):
+    let entry = getpwuid(getuid())
+    if entry == nil or getgid() == entry.pw_gid:
+      return
+    let primary = getgrgid(entry.pw_gid)
+    let sg = hostTool("sg")
+    if primary == nil or sg.len == 0:
+      result.refused = "PREREQUISITE MISSING: this process's real gid " &
+        $getgid() & " is not its account's primary group " & $entry.pw_gid &
+        ", which newuidmap(1) refuses, and " &
+        (if sg.len == 0: "sg(1) is not installed to switch back"
+         else: "that group has no name for sg(1)") &
+        "; run the test from a process whose real gid is the primary group"
+      return
+    result.command = @[sg, $primary.gr_name, "-c",
+      "exec " & quoteShellCommand(command)]

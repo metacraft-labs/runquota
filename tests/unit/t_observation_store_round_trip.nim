@@ -40,7 +40,7 @@ suite "observation_store_round_trip":
       lastBootId: "boot-" & hostileText)
     check store.insertHost(host)
 
-    # Two hardware identities on the host (schema 11): the current one and
+    # Two hardware identities on the host (schema 12): the current one and
     # one it had before. The ids are written as given -- the round trip
     # is about the bytes, not about the content address.
     let profile = HardwareIdentityRow(

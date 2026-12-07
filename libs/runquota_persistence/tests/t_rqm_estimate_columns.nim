@@ -76,6 +76,8 @@ suite "the memory-cap columns of the learned-estimate store":
     # a row from before the provenance columns: "not recorded"
     check row.maxPeakUnixMillis == 0'u64
     check row.maxPeakSession == ""
+    # Taught by nobody the daemon can name: a row from before `taught_by`.
+    check row.taughtBy.len == 0
 
     # Opening again adds no column twice.
     check loadLearnedEstimates(path).len == 1
@@ -88,6 +90,7 @@ suite "the memory-cap columns of the learned-estimate store":
     for column in MemoryCapColumns:
       check names.count(column) == 1
     check names.count("max_peak_session") == 1
+    check names.count("taught_by") == 1
 
     var updated = row
     updated.maxObservedPeakBytes = 4_000'u64
@@ -99,6 +102,10 @@ suite "the memory-cap columns of the learned-estimate store":
     updated.lastBreachUnixMillis = 1_800_000_000_001'u64
     updated.maxPeakUnixMillis = 1_800_000_000_002'u64
     updated.maxPeakSession = "build-once, cc"
+    # Who taught it, through the writer's queue and back: a negative owner
+    # id is a Windows SID's. Mutation: a queue encoding without `taughtBy`
+    # stores '' and the row below comes back taught by nobody.
+    updated.taughtBy = @[-7_000_000_000'i64, 1000'i64]
     let store = startEstimateStore(path)
     check enqueueEstimateWrite(store, updated)
     check waitForRow(path, "cc foo.c",

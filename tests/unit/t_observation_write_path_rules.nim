@@ -36,8 +36,17 @@ suite "observation_write_path_rules":
     # default to "" and "" meant capture off, which made "capture is on
     # without any flag" unstatable.
     check defaultObservationDbFile().len > 0
-    check defaultObservationDbFile() == hostWideStateDir / "observations.sqlite3"
-    check defaultObservationDbFile().parentDir ==
+    check defaultObservationDbFile() ==
+      hostWideStateDir / "observations" / "observations.sqlite3"
+    # THE STORE HAS ITS OWN SUBDIRECTORY, one level below the identity
+    # file's: `narrowStoreDirectory` can only ever create that
+    # subdirectory born narrow (never retrofit the host-wide directory
+    # itself, which `hostStateDirectoryRefusal` already verifies and
+    # refuses rather than repairs). The identity file's own directory IS
+    # the store directory's parent, not the same directory as the store.
+    check defaultObservationDbFile().parentDir !=
+      defaultHostIdentityFile().parentDir
+    check defaultObservationDbFile().parentDir.parentDir ==
       defaultHostIdentityFile().parentDir
     # Nothing per-user may appear in it, for the reason `identity.nim`
     # gives: HOME differs between two users of one host, and a host-wide
@@ -51,7 +60,8 @@ suite "observation_write_path_rules":
     let relocated = observationDbBeside("/somewhere/else/host-id")
     # `unixToNativePath`: the store path is built with the os `/` operator,
     # so on Windows it comes back with backslashes. Same path, native form.
-    check relocated == unixToNativePath("/somewhere/else/observations.sqlite3")
+    check relocated ==
+      unixToNativePath("/somewhere/else/observations/observations.sqlite3")
     # An empty argument is the default host, not the current directory.
     check observationDbBeside("") == defaultObservationDbFile()
 
@@ -74,7 +84,7 @@ suite "observation_write_path_rules":
     check config.applyDaemonMeasurementSwitches(["capture=on"]) == ""
     check config.observationDbPath.len == 0
     check effectiveObservationDbPath(config) ==
-      unixToNativePath("/scratch/state/observations.sqlite3")
+      unixToNativePath("/scratch/state/observations/observations.sqlite3")
 
     # (2) AN EXPLICIT PATH WINS OVER THE DEFAULT.
     var explicitConfig = config

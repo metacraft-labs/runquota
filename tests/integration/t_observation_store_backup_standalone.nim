@@ -162,7 +162,7 @@ suite "observation_store_backup_standalone":
     let socketPath = rendezvousDir(root, endpointPolicy1) / "d.sock"
     let state = hostStateDir(root)
     let identityFile = state / "host-id"
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     check fileExists(daemonPath())
 
     putEnv("RUNQUOTA_SOCKET", socketPath)

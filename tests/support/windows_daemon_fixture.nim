@@ -32,11 +32,14 @@ when defined(windows):
 
   const IsolationKeys* = ["RUNQUOTA_ENDPOINT_SCOPE", "RUNQUOTA_SOCKET",
     "RUNQUOTA_PARENT_LEASE", "RUNQUOTA_JOBSERVER_FIFO",
-    "RUNQUOTA_JOBSERVER_SEMAPHORE", "MAKEFLAGS", "MFLAGS", "CARGO_MAKEFLAGS"]
+    "RUNQUOTA_JOBSERVER_SEMAPHORE", "MAKEFLAGS", "MFLAGS", "CARGO_MAKEFLAGS",
+    "RUNQUOTA_STRICT"]
     ## Removed from every child's environment before the fixture sets its own:
     ## an inherited value of any of them would redirect the daemon, hand a
-    ## bridge a parent it should not have, or point a tool at an outer
-    ## jobserver.
+    ## bridge a parent it should not have, point a tool at an outer
+    ## jobserver, or (`RUNQUOTA_STRICT`, which agent sessions export) turn
+    ## the specified warn-and-run default into a refusal. A case about strict
+    ## behaviour sets it itself.
 
   proc prerequisite*(condition: bool; message = "fixture prerequisite failed") =
     ## Raises so the test's own `defer`s still stop what it started.

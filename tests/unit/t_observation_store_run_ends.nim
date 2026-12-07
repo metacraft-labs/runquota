@@ -40,7 +40,7 @@ let
 proc seed(store: ObservationStore; runs: openArray[string]) =
   doAssert store.insertHost(HostRow(hostId: hostId,
     createdAtUnixMillis: 1_000, lastBootId: "boot"))
-  # The hardware is written under its content address (schema 11): merge
+  # The hardware is written under its content address (schema 12): merge
   # recomputes every identity id and refuses one that does not match.
   doAssert store.ensureHostHardware(hostId, fixtureHardware, 1_000) == prof
   for i, runId in runs:

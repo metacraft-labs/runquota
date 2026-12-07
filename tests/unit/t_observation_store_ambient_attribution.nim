@@ -709,7 +709,7 @@ suite "observation_store_ambient_attribution":
     check not ambientSamplerActive()
     startAmbientSampler(getTempDir() / "nowhere.sqlite", "", "hw-x")
     check not ambientSamplerActive()
-    # From schema 11 every sample names its hardware, so a sampler with no
+    # From schema 12 every sample names its hardware, so a sampler with no
     # hardware identity writes none rather than samples no join qualifies.
     startAmbientSampler(getTempDir() / "nowhere.sqlite", "host-x", "")
     check not ambientSamplerActive()

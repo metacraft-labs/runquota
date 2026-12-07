@@ -185,7 +185,7 @@ type
       ## ``users.name``: an account's display name (``DOMAIN\user``, or a
       ## login name). It names a person, which no other spine column does.
     rcProject = "project"
-      ## ``projects.name`` (schema 11; ``runs.project`` before it) and
+      ## ``projects.name`` (schema 12; ``runs.project`` before it) and
       ## ``runs.entry_point`` (schema 8): the names of a
       ## project and of the entry point a session ran under, replaced whole
       ## by ``default`` and ``strict``. A project name is usually a
@@ -197,12 +197,12 @@ type
       ## A text value in a product-owned or carried row, replaced whole
       ## because RunQuota may not read it.
     rcRepository = "repository"
-      ## ``repositories.canonical_remote`` (schema 11): a repository's
+      ## ``repositories.canonical_remote`` (schema 12): a repository's
       ## remote. Its id is kept under ``default``, and is a content address
       ## of a guessable value, so a ``default`` export MUST NOT be
       ## described as hiding which repositories it covers.
     rcTask = "task"
-      ## ``tasks.name`` (schema 11): a suite and test name, an action's
+      ## ``tasks.name`` (schema 12): a suite and test name, an action's
       ## identity. Same reasoning as ``rcRepository``.
 
   ExportOutcome* = enum
@@ -557,7 +557,7 @@ proc drawStrictKey(detail: var string): string =
 proc strictRekeyStatements(path, key: string; detail: var string): string =
   ## The updates that replace every repository, task and project id in the
   ## copy by ``hmac:`` and an HMAC-SHA-256 under a key drawn for this
-  ## export and then discarded (schema 11, "The identity chain"). A content
+  ## export and then discarded (schema 12, "The identity chain"). A content
   ## address of a guessable value is not anonymous -- anyone can hash
   ## candidate remotes and names -- and ``strict`` is for handing data out.
   ## The foreign keys are deferred by the caller's transaction, so the

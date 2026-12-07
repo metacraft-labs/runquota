@@ -7,6 +7,17 @@ mkdir -p build/bin build/nimcache
 . "$(dirname "$0")/lib/build_mode.sh"
 resolve_build_mode debug
 
+# TEST KNOBS ARE COMPILED IN ONLY WHEN ASKED FOR. Some client behaviour is
+# too brief for a test to reach reliably (a client's wait for jobserver
+# tokens lasts a tenth of a second), and the apps read a test-only variable
+# to lengthen it only when built with -d:runquotaTestKnobs. `run_tests.sh`
+# asks for it with RUNQUOTA_TEST_KNOBS=1; every other build, packaging and
+# releases included, leaves it out, so a shipped binary ignores the variable.
+knob_flags=()
+if [ "${RUNQUOTA_TEST_KNOBS:-0}" = 1 ]; then
+  knob_flags=(-d:runquotaTestKnobs)
+fi
+
 while read -r name path _; do
   name="${name%$'\r'}"
   path="${path%$'\r'}"
@@ -17,6 +28,7 @@ while read -r name path _; do
     --parallelBuild:"${NIX_BUILD_CORES:-0}" \
     --threads:on \
     ${nim_mode_flags[@]+"${nim_mode_flags[@]}"} \
+    ${knob_flags[@]+"${knob_flags[@]}"} \
     --nimcache:"build/nimcache/${name}" \
     --out:"build/bin/${name}" \
     "${path}"
@@ -27,4 +39,5 @@ done < apps/entrypoints.txt
 # benchmark; its mere existence says nothing about how it was compiled, and a
 # benchmark that reused a debug daemon published a number for a pair of
 # binaries built two different ways.
-printf '%s\n' "${RUNQUOTA_RESOLVED_BUILD_MODE}" > "$(build_apps_mode_stamp)"
+# The mode, and whether the test knobs are in (`apps_mode_label`).
+apps_mode_label "${RUNQUOTA_RESOLVED_BUILD_MODE}" > "$(build_apps_mode_stamp)"

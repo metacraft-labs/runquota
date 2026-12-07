@@ -147,11 +147,20 @@ type
       ## reports protocol minor >= `MemoryCapMinor`, for the reason
       ## `rqDeclarePools` gives.
     rqGrowthExpectation = 57
+    rqLeaseNarrow = 58
+      ## The lease holder lowers its own target (`LeaseNarrowMessage`).
+      ## Answered with `rqLeaseResize`, under `rqLeaseResized`'s ownership
+      ## rules. Sent only to a daemon whose `HelloOk` reports protocol minor
+      ## >= `ClientNarrowMinor`.
+    rqDeclareLeasePlan = 59
+      ## The lease holder states the width it plans to use from now on
+      ## (`DeclareLeasePlanMessage`), as advice to predictive admission.
+      ## Answered with `rqLeaseResize`; same rules and minor as
+      ## `rqLeaseNarrow`.
     rqDeclareIdentity = 60
       ## ONE-WAY, never answered: a repository's or a task's whole content,
       ## sent once per connection before the first finish that names the
-      ## task (`IdentityMinor`). 58 and 59 are held for `ClientNarrowMinor`'s
-      ## two messages and are not kinds of this build.
+      ## task (`IdentityMinor`).
 
   MessageKind* = RqspMessageKind
 
@@ -277,6 +286,21 @@ type
     supplied*: bool
     memoryBytes*: uint64
 
+  ExpectedMemory* = object
+    ## The memory the client EXPECTS the work to peak at, for a command
+    ## RunQuota has not yet measured (`ExpectedMemoryMinor`). Unlike a
+    ## `ClientEstimate`, it is a hint the daemon's own measurements outrank:
+    ## when no estimate is supplied it sizes admission (the larger of it and
+    ## the reservation) only while the request's command stats id has no
+    ## learned memory figure, and is ignored once it has one. It is never a
+    ## memory cap and never written into the learned table.
+    ##
+    ## ``present`` is a separate field rather than "zero means absent" for
+    ## the reason `ClientEstimate.supplied` is: "no hint was sent" must be
+    ## statable apart from any figure, so the lease can record which it was.
+    present*: bool
+    bytes*: uint64
+
   IoChoice* = enum
     ## Who chose a request's I/O class: the client, the daemon's learned
     ## class, or nobody.
@@ -344,6 +368,10 @@ type
       ## the lease file from the grant on (`DaemonRunMinor`; see
       ## `RequesterRecordBit`). A trailing flags word after the width block,
       ## which is then always written.
+    expectedMemory*: ExpectedMemory
+      ## The expected peak (`ExpectedMemoryMinor`; see `ExpectedMemoryBit`):
+      ## announced by a bit of the requester flags word, which is then
+      ## always written, and carried as one u64 after it.
 
   RequestSubLeaseMessage* = object
     ## A lease granted from a PARENT lease's width and memory, never from
@@ -391,6 +419,10 @@ type
     recordRequester*: bool
       ## As `LeaseRequestMessage.recordRequester`, in the offer's optional
       ## trailing flags block (one word per candidate, after the width block).
+    expectedMemory*: ExpectedMemory
+      ## As `LeaseRequestMessage.expectedMemory`: its bit in the candidate's
+      ## requester flags word, its bytes in the offer's parallel expected-peak
+      ## block after the flags block (one u64 per candidate, 0 where absent).
 
   CandidateOfferMessage* = object
     sessionId*: SessionId
@@ -716,6 +748,31 @@ type
     sessionId*: SessionId
     leaseId*: LeaseId
     cpuCurrentMilli*: uint32
+
+  LeaseNarrowMessage* = object
+    ## `rqLeaseNarrow`: the target the holder lowers its lease to. The
+    ## daemon clamps it up to the lease's minimum width and to what its own
+    ## sub-leases hold. Below the target in force, it becomes the target,
+    ## and the floor (the width the daemon never narrows the lease below)
+    ## comes down to it if the floor was higher. At or above the target in
+    ## force, the target and the floor stay, and the width the daemon
+    ## widens the lease to is capped at it.
+    sessionId*: SessionId
+    leaseId*: LeaseId
+    cpuTargetMilli*: uint32
+
+  LeasePlanPhase* = object
+    ## One phase of a declared plan: the width the holder plans to use, for
+    ## ``expectedMillis`` (0: until the run ends).
+    cpuMilli*: uint32
+    expectedMillis*: uint32
+
+  DeclareLeasePlanMessage* = object
+    ## `rqDeclareLeasePlan`: the phases from now on, in order, at most
+    ## `MaxLeasePlanPhases`. A new declaration replaces the previous one.
+    sessionId*: SessionId
+    leaseId*: LeaseId
+    phases*: seq[LeasePlanPhase]
 
   LeaseResizeMessage* = object
     ## `rqLeaseResize`: the width the lease should follow now. Widening is

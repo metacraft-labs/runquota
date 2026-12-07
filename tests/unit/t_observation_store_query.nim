@@ -80,7 +80,7 @@ let
   oldHardware = hardware("Fixture Builder 32", 32, 128_000_000_000'i64)
   newHardware = hardware("Fixture Laptop 8", 8, 16_000_000_000'i64)
   OldProfileId = profileHash(oldHardware)
-    ## Hardware identities are content addresses (schema 11).
+    ## Hardware identities are content addresses (schema 12).
   NewProfileId = profileHash(newHardware)
 
 let fixtureRows = [

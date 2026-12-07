@@ -126,7 +126,7 @@ suite "sigterm_drains_before_exit":
       defer: restorePrivateBrokerPolicy(endpointPolicy1)
       let socketPath = rendezvousDir(root, endpointPolicy1) / "d.sock"
       let state = hostStateDir(root)
-      let expectedDb = state / "observations.sqlite3"
+      let expectedDb = state / "observations" / "observations.sqlite3"
       require fileExists(daemonPath())
 
       putEnv("RUNQUOTA_SOCKET", socketPath)

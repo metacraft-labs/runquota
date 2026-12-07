@@ -72,7 +72,7 @@
 ## and deleted. The source file is not written; a merge that migrated it in
 ## place would have changed a file the caller only asked to read.
 ##
-## IDENTITY ROWS ARE IMMUTABLE FACTS UNDER CONTENT ADDRESSES (schema 11,
+## IDENTITY ROWS ARE IMMUTABLE FACTS UNDER CONTENT ADDRESSES (schema 12,
 ## "The identity chain" in ``docs/database.md``), so they too join by
 ## insert-or-ignore, with three rules that keep a source from planting a
 ## row that later causes refusals:

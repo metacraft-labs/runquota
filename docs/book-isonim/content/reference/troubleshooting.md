@@ -146,6 +146,12 @@ the system's error as `reason`, and queued requests name it. Free the space
 or fix the directory: the next admission decision creates the file and
 grants, without a restart.
 
+A directory that does not exist at all is not this case. The daemon then runs
+without a lease file and grants (`state: "off"`, with a `reason` naming the
+directory). On Windows that is `C:\ProgramData\runquota` on an unprovisioned
+host; [Provisioning a host](/getting_started/provisioning#provisioning-by-hand)
+creates it.
+
 ## Lease counts look wrong after a client crashed
 
 `runquota status` reports `supervisor_lost_leases`. A client that vanishes has

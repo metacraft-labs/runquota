@@ -89,6 +89,13 @@ proc degrade(store: ObservationStore; status: StoreStatus; report: string) =
   store.status = status
   store.report = oneLine(report)
 
+proc degradeCapture*(store: ObservationStore; report: string) =
+  ## Turns capture off for a reason the store itself cannot see -- the
+  ## daemon found the store's files readable by others (`store_files`) --
+  ## with ``report`` saying why. The store is degraded, never failed: the
+  ## work it observes goes on without it.
+  store.degrade(ssUnwritable, report)
+
 # ---------------------------------------------------------------------------
 # Opening, integrity, and migration
 # ---------------------------------------------------------------------------
@@ -156,22 +163,22 @@ proc migrationPrelude*(path: string; toVersion: int64;
                        prelude: var string): bool =
   ## SQL that must run, in the step's own transaction, before migration
   ## step ``toVersion``: what the step needs and SQLite cannot compute.
-  ## Empty for every step but 11, whose project ids are SHA-256 content
+  ## Empty for every step but 12, whose project ids are SHA-256 content
   ## addresses (``runquota_core/identity_ids``): the project names are
   ## read here and handed to the step as the temporary
-  ## ``v11_project_ids`` table. A name written after this read has no id
+  ## ``v12_project_ids`` table. A name written after this read has no id
   ## in that table, and the step's guard then fails it, leaving the store
-  ## at version 10 for the next open to retry.
+  ## at version 11 for the next open to retry.
   prelude = ""
-  if toVersion != 11:
+  if toVersion != 12:
     return true
   let outcome = runSqlite(path,
     "select distinct 'x' || hex(cast(project as blob)) from runs " &
-      "where project is not null and " & v11ValidProjectSql & ";")
+      "where project is not null and " & v12ValidProjectSql & ";")
   if not outcome.ok:
     return false
-  prelude = "drop table if exists temp." & v11ProjectIdsTable & ";\n" &
-    "create temp table " & v11ProjectIdsTable &
+  prelude = "drop table if exists temp." & v12ProjectIdsTable & ";\n" &
+    "create temp table " & v12ProjectIdsTable &
     " (name text primary key, project_id text not null);\n"
   for line in outcome.output.splitLines():
     # Each line is `x` and the name's bytes in hex, so an empty name is a
@@ -180,7 +187,7 @@ proc migrationPrelude*(path: string; toVersion: int64;
     if not text.startsWith('x'):
       continue
     let name = hexDecode(text[1 .. ^1])
-    prelude.add("insert into temp." & v11ProjectIdsTable &
+    prelude.add("insert into temp." & v12ProjectIdsTable &
       " (name, project_id) values (" & blobLiteral(name) & ", " &
       encodeText(projectId(name)) & ");\n")
   true
@@ -354,7 +361,7 @@ const
     "started_at_unix_millis", "finished_at_unix_millis", "exit_status",
     "workspace_id", "profile", "git_commit", "git_branch",
     "capture_completeness", "dropped_observations", "project_id",
-    "entry_point"]
+    "entry_point", "owner_uid"]
 
   executionColumns = [
     "execution_id", "host_id", "hardware_id", "run_id",
@@ -433,7 +440,7 @@ proc runValues(row: RunRow): seq[SqlValue] =
     optText(row.workspaceId), optText(row.profile),
     optText(row.gitCommit), optText(row.gitBranch),
     sqlText($row.captureCompleteness), sqlInt(row.droppedObservations),
-    optText(projectIdOf(row)), optText(row.entryPoint)]
+    optText(projectIdOf(row)), optText(row.entryPoint), optInt(row.ownerUid)]
 
 proc afterText*(ids: Option[seq[string]]): Option[string] =
   ## ``executions.after_execution_ids``: comma-separated, '' for a declared
@@ -612,7 +619,7 @@ proc insertHostHardware*(store: ObservationStore;
 
 proc insertAmbientSample*(store: ObservationStore;
                           row: AmbientSampleRow): bool =
-  ## Refuses a sample with no ``hardware_id``: from schema 11 a NULL there
+  ## Refuses a sample with no ``hardware_id``: from schema 12 a NULL there
   ## means a sample written before the migration, and nothing else.
   if row.hardwareId.isNone or row.hardwareId.get.len == 0:
     store.lastError = "an ambient sample names no hardware_id"
@@ -914,7 +921,7 @@ proc readProjects*(store: ObservationStore): seq[ProjectRow] =
 
 proc readStoreMetadata*(store: ObservationStore; key: string): Option[int64] =
   ## A fact about the store file (``store_metadata``), such as
-  ## ``v11_unresolved_hardware``.
+  ## ``v12_unresolved_hardware``.
   let rows = store.query("select " & selectInt("value") & " from " &
     storeMetadataTable & " where key = ?;", [sqlText(key)])
   if rows.len == 1 and rows[0].len == 1 and not rows[0][0].isNullField:
@@ -932,7 +939,7 @@ proc readRuns*(store: ObservationStore): seq[RunRow] =
     selectText("git_commit"), selectText("git_branch"),
     selectText("capture_completeness"), selectInt("dropped_observations"),
     selectText("p.name"), selectText("r.entry_point"),
-    selectText("r.project_id")
+    selectText("r.project_id"), selectInt("r.owner_uid")
   ].join(" || '|' || ") & " from runs r left join projects p" &
     " on p.project_id = r.project_id order by r.host_id, r.run_id;"
   for row in store.query(sql):
@@ -953,7 +960,8 @@ proc readRuns*(store: ObservationStore): seq[RunRow] =
       droppedObservations: parseBiggestInt(row[13]),
       project: decodeOptText(row[14]),
       entryPoint: decodeOptText(row[15]),
-      projectId: decodeOptText(row[16])))
+      projectId: decodeOptText(row[16]),
+      ownerUid: decodeOptInt(row[17])))
 
 proc readExecutions*(store: ObservationStore): seq[ExecutionRow] =
   let sql = "select " & [

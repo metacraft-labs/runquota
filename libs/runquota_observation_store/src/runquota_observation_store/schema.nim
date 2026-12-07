@@ -11,7 +11,7 @@
 ## registered in ``extension_registry``.
 
 const
-  spineSchemaVersion* = 11'i64
+  spineSchemaVersion* = 12'i64
     ## The schema version this build understands. A database whose
     ## ``user_version`` exceeds it is REFUSED, never degraded (see
     ## ``openObservationStore``).
@@ -31,22 +31,22 @@ const
     ## with this one (``runVerdictCompleteness``).
 
   storeMetadataTable* = "store_metadata"
-    ## Facts about the store file itself (schema version 11), as key and
+    ## Facts about the store file itself (schema version 12), as key and
     ## value: what a migration could not carry over, counted where a
     ## later reader finds it rather than only printed once.
 
-  v11ProjectIdsTable* = "v11_project_ids"
-  v11ValidProjectSql* = "length(cast(project as blob)) between 1 and 256"
-    ## A ``runs.project`` that can become a ``projects`` row: within
-    ## ``validProjectName``'s bounds (``runquota_core/identity_ids``). A
-    ## version-10 store did not bound the name, so the migration leaves a
-    ## run whose name is outside them with no project and counts it in
-    ## ``store_metadata`` as ``v11_unrecorded_projects``, rather than fail
-    ## on every open.
-    ## A TEMPORARY table the migration to version 11 reads, filled by the
+  v12ProjectIdsTable* = "v12_project_ids"
+    ## A TEMPORARY table the migration to version 12 reads, filled by the
     ## store before the step runs (``migrationPrelude``): SQLite has no
     ## SHA-256, so the project ids, which are content addresses, are
     ## computed in Nim and handed to the SQL step.
+  v12ValidProjectSql* = "length(cast(project as blob)) between 1 and 256"
+    ## A ``runs.project`` that can become a ``projects`` row: within
+    ## ``validProjectName``'s bounds (``runquota_core/identity_ids``). A
+    ## version-11 store did not bound the name, so the migration leaves a
+    ## run whose name is outside them with no project and counts it in
+    ## ``store_metadata`` as ``v12_unrecorded_projects``, rather than fail
+    ## on every open.
 
   carriedExtensionTable* = "carried_extension_rows"
     ## Quarantine for extension rows a merge could not place, named here
@@ -592,14 +592,83 @@ begin
 end;
 """
 
+  # VERSION 11: A RUN HAS AN OWNER. The owner of the session that registered
+  # the run, recorded by the daemon from peer credentials like
+  # `executions.owner_uid` and never declared by a client. Until now a run's
+  # owner could only be inferred from its executions, so a run with none
+  # (every action cached, admission refused, capture dropped its rows)
+  # belonged to nobody: a query scoped to its owner could not find it, and
+  # only a query over every user could count it.
+  #
+  # THE BACKFILL GIVES AN EXISTING RUN AN OWNER ONLY WHERE ITS EXECUTIONS
+  # SETTLE IT: every one of them names an owner, and all name the same one.
+  # A run with no executions, with one whose owner is unknown, or with two
+  # owners keeps NULL, "the owner is unknown", because docs/database.md holds
+  # a wrong owner worse than an absent one. `runs` has no immutability
+  # trigger, so the update needs none lifted.
+  #
+  # THE REFERENCE TO `users` IS A TRIGGER, as `executions`' is (version 6),
+  # and for the same reason: SQLite cannot add a constraint to an existing
+  # column. Every owner the backfill copies already has a `users` row,
+  # because version 6's trigger made it so for the executions it copies
+  # from. The owner never changes once written, and a `users` row a run
+  # names is kept like one an execution names, so `users_referenced_are_kept`
+  # is re-created to cover both.
+  migrationV11 = """
+alter table runs add column owner_uid integer;
 
-  # VERSION 11: THE IDENTITY CHAIN. A hardware identity, a repository, a
+update runs set owner_uid = (
+  select min(e.owner_uid) from executions e
+  where e.host_id = runs.host_id and e.run_id = runs.run_id)
+where exists (
+    select 1 from executions e
+    where e.host_id = runs.host_id and e.run_id = runs.run_id)
+  and not exists (
+    select 1 from executions e
+    where e.host_id = runs.host_id and e.run_id = runs.run_id
+      and e.owner_uid is null)
+  and (select count(distinct e.owner_uid) from executions e
+       where e.host_id = runs.host_id and e.run_id = runs.run_id) = 1;
+
+create index runs_by_owner on runs(owner_uid);
+
+create trigger runs_owner_is_a_user
+before insert on runs
+when new.owner_uid is not null
+  and not exists (select 1 from users where owner_uid = new.owner_uid)
+begin
+  select raise(abort,
+    'runquota: runs.owner_uid names no users row (constraint)');
+end;
+
+create trigger runs_owner_is_immutable
+before update of owner_uid on runs
+when new.owner_uid is not old.owner_uid
+begin
+  select raise(abort,
+    'runquota: runs.owner_uid is recorded once and never changes (constraint)');
+end;
+
+drop trigger users_referenced_are_kept;
+
+create trigger users_referenced_are_kept
+before delete on users
+when exists (select 1 from executions where owner_uid = old.owner_uid)
+  or exists (select 1 from runs where owner_uid = old.owner_uid)
+begin
+  select raise(abort,
+    'runquota: users rows referenced by executions or runs are never deleted (constraint)');
+end;
+"""
+
+
+  # VERSION 12: THE IDENTITY CHAIN. A hardware identity, a repository, a
   # task and a project each become a row of their own, written once and
   # referenced by id from every event (docs/database.md, "The identity
   # chain"). The ids are content addresses (``runquota_core/identity_ids``):
   # ``hardware_id`` is the ``profile_hash`` the store already kept, so the
   # hardware rows come straight from ``host_profiles``; a project id is
-  # computed in Nim and handed in through the temporary ``v11_project_ids``
+  # computed in Nim and handed in through the temporary ``v12_project_ids``
   # table, because SQLite has no SHA-256.
   #
   # `runs` and `executions` are REBUILT by version 9's procedure (rows
@@ -612,9 +681,9 @@ end;
   # foreign key, which `alter table` cannot add.
   #
   # TWO GUARDS turn a migration that would lose a fact into one that fails
-  # and leaves the store at version 10. A run whose project has no id in
+  # and leaves the store at version 11. A run whose project has no id in
   # the handed-in table (one written after the store read the names)
-  # fails the CHECK of the temporary `v11_guard` table; and every row
+  # fails the CHECK of the temporary `v12_guard` table; and every row
   # copied back must re-parent the profiles and extension rows that point
   # at it, or the deferred foreign keys fail the commit, as in version 9.
   #
@@ -622,7 +691,7 @@ end;
   # the order-dependent merge of the closed-in-place profile can have
   # lost it) gets a NULL `hardware_id`, like one that never had a profile,
   # and the count is kept in `store_metadata` under
-  # `v11_unresolved_hardware`. NULL is excluded from estimates and refused
+  # `v12_unresolved_hardware`. NULL is excluded from estimates and refused
   # by merge, so the migration does not launder it into a mergeable row.
   # Existing ambient samples keep a NULL `hardware_id`: inferring one from
   # validity intervals would trust exactly the intervals that record shows
@@ -630,8 +699,11 @@ end;
   #
   # The columns are listed in the order earlier steps gave them, with the
   # replaced column in its old place and `task_id` last, so a migrated
-  # store and a fresh one have the same tables.
-  migrationV11 = """
+  # store and a fresh one have the same tables. Dropping `runs` drops what
+  # version 11 hung on it -- `runs_by_owner` and the two owner triggers --
+  # so the rebuild creates them again, verbatim; `users_referenced_are_kept`
+  # is a trigger on `users` and survives.
+  migrationV12 = """
 pragma defer_foreign_keys = on;
 
 create table hardware_identities (
@@ -694,7 +766,7 @@ create table projects (
 );
 
 insert into projects (project_id, name)
-select project_id, name from temp.v11_project_ids;
+select project_id, name from temp.v12_project_ids;
 
 create table store_metadata (
   key text primary key,
@@ -702,31 +774,31 @@ create table store_metadata (
 );
 
 insert into store_metadata (key, value)
-select 'v11_unresolved_hardware', count(*)
+select 'v12_unresolved_hardware', count(*)
 from executions e
 where e.host_profile_id is not null
   and not exists (select 1 from host_profiles p
                   where p.host_id = e.host_id
                     and p.profile_id = e.host_profile_id);
 
-create temp table v11_guard (
+create temp table v12_guard (
   unresolved_projects integer not null check (unresolved_projects = 0)
 );
 
 insert into store_metadata (key, value)
-select 'v11_unrecorded_projects', count(*)
+select 'v12_unrecorded_projects', count(*)
 from runs
 where project is not null
   and not (length(cast(project as blob)) between 1 and 256);
 
-insert into temp.v11_guard
+insert into temp.v12_guard
 select count(*) from runs r
 where r.project is not null
   and length(cast(r.project as blob)) between 1 and 256
-  and not exists (select 1 from temp.v11_project_ids m
+  and not exists (select 1 from temp.v12_project_ids m
                   where m.name = r.project);
 
-create table runs_v10 as select * from runs;
+create table runs_v11 as select * from runs;
 
 drop table runs;
 
@@ -748,26 +820,45 @@ create table runs (
   dropped_observations integer not null default 0,
   project_id text references projects(project_id),
   entry_point text,
+  owner_uid integer,
   primary key (host_id, run_id)
 );
 
 insert into runs (run_id, host_id, tool, tool_version, invocation_kind,
   started_at_unix_millis, finished_at_unix_millis, exit_status,
   workspace_id, profile, git_commit, git_branch, capture_completeness,
-  dropped_observations, project_id, entry_point)
+  dropped_observations, project_id, entry_point, owner_uid)
 select r.run_id, r.host_id, r.tool, r.tool_version, r.invocation_kind,
   r.started_at_unix_millis, r.finished_at_unix_millis, r.exit_status,
   r.workspace_id, r.profile, r.git_commit, r.git_branch,
   r.capture_completeness, r.dropped_observations,
-  (select m.project_id from temp.v11_project_ids m where m.name = r.project),
-  r.entry_point
-from runs_v10 r;
+  (select m.project_id from temp.v12_project_ids m where m.name = r.project),
+  r.entry_point, r.owner_uid
+from runs_v11 r;
 
-drop table runs_v10;
+drop table runs_v11;
 
 create index runs_by_project on runs(project_id);
+create index runs_by_owner on runs(owner_uid);
 
-create table executions_v10 as select * from executions;
+create trigger runs_owner_is_a_user
+before insert on runs
+when new.owner_uid is not null
+  and not exists (select 1 from users where owner_uid = new.owner_uid)
+begin
+  select raise(abort,
+    'runquota: runs.owner_uid names no users row (constraint)');
+end;
+
+create trigger runs_owner_is_immutable
+before update of owner_uid on runs
+when new.owner_uid is not old.owner_uid
+begin
+  select raise(abort,
+    'runquota: runs.owner_uid is recorded once and never changes (constraint)');
+end;
+
+create table executions_v11 as select * from executions;
 
 drop table executions;
 
@@ -830,9 +921,9 @@ select e.execution_id, e.host_id,
   e.capture_completeness, e.dropped_observations, e.owner_uid,
   e.requested_at_unix_millis, e.cpu_granted_milli, e.after_execution_ids,
   null
-from executions_v10 e;
+from executions_v11 e;
 
-drop table executions_v10;
+drop table executions_v11;
 
 create index executions_by_run on executions(host_id, run_id);
 create index executions_by_command_stats_id on executions(command_stats_id);
@@ -859,13 +950,13 @@ alter table ambient_samples
 
 drop table host_profiles;
 
-drop table temp.v11_guard;
-drop table temp.v11_project_ids;
+drop table temp.v12_guard;
+drop table temp.v12_project_ids;
 """
 
   migrations* = [migrationV1, migrationV2, migrationV3, migrationV4,
                  migrationV5, migrationV6, migrationV7, migrationV8,
-                 migrationV9, migrationV10, migrationV11]
+                 migrationV9, migrationV10, migrationV11, migrationV12]
     ## Index ``i`` migrates ``user_version`` ``i`` to ``i + 1``.
 
 static:

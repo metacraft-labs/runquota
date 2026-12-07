@@ -33,6 +33,7 @@ import std/[os, strutils, tables, unittest]
 import runquota_core
 import runquota_daemon {.all.}
 import runquota_daemon/host_config
+import runquota_daemon/host_administrator
 import runquota_protocol
 
 const GiB = 1024'u64 * 1024'u64 * 1024'u64
@@ -211,7 +212,9 @@ suite "pools a session declares":
     writePools(root, "compile = 4\n")
     var daemon = testDaemon(root)
     discard daemon.declare(1, [("compile", 8'u32), ("serial", 1'u32)])
-    let json = daemon.topologyJson()
+    # An administrator: the declaring connection reported no credentials,
+    # and only an administrator sees such an owner's pool by name.
+    let json = daemon.topologyJson(Viewer(administrator: true))
     check "{\"name\":\"compile\",\"units\":4,\"source\":\"host-file\"}" in json
     check ("{\"name\":\"serial\",\"units\":1,\"source\":\"declared\"," &
       "\"owner\":null}") in json

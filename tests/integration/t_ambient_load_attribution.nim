@@ -406,7 +406,7 @@ proc openSampledStore(dir: string; cadenceMillis: int):
   doAssert store.captureEnabled, store.report
   let hostId = resolveHostIdentity(dir / "host-id").hostId
   doAssert store.ensureHostRow(hostId, "boot-m11")
-  # Every sample names the hardware it was taken on (schema 11).
+  # Every sample names the hardware it was taken on (schema 12).
   let hardwareId = store.ensureHostHardware(hostId, detectHardwareProfile(dir))
   doAssert hardwareId.len > 0
   startAmbientSampler(path, hostId, hardwareId, cadenceMillis,

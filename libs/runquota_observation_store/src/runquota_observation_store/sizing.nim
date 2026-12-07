@@ -94,13 +94,20 @@ proc runPredicate(query: SizingQuery; params: var seq[SqlValue]): string =
   result = " where r.started_at_unix_millis >= ?"
   params.add(sqlInt(query.sinceUnixMillis))
   if query.project.len > 0:
-    # A project is named by its id (schema 11), the content address of its
+    # A project is named by its id (schema 12), the content address of its
     # name, so the filter needs no join.
     result.add(" and r.project_id = ?")
     params.add(sqlText(projectId(query.project)))
   if query.entryPoint.len > 0:
     result.add(" and r.entry_point = ?")
     params.add(sqlText(query.entryPoint))
+  # THE RUN'S OWN OWNER (schema 11), not its executions': a run with no
+  # executions is still its owner's, and the limit on runs read counts
+  # only the caller's. A run whose owner is unknown (NULL) is nobody's and
+  # is read only for every user.
+  if not query.allUsers:
+    result.add(" and r.owner_uid = ?")
+    params.add(sqlInt(query.ownerUid.get))
 
 proc ownerScopeRefuses(query: SizingQuery): bool =
   ## A caller whose owner id is unknown is answered empty, never widened.
@@ -113,9 +120,10 @@ proc runOrderKey(prefix: string): string =
 
 proc readSizingRuns*(store: ObservationStore; query: SizingQuery): SizingRead =
   ## The candidate runs of ``query`` with their executions (step 1's
-  ## candidates, before any exclusion). Runs with no execution in scope
-  ## are candidates only when every user's rows are read: a run without
-  ## executions has no owner, so it cannot be said to be the caller's.
+  ## candidates, before any exclusion), scoped by the run's own owner
+  ## (``runs.owner_uid``) unless every user's rows are read. A run without
+  ## executions is a candidate in its owner's scope, where step 1 counts it
+  ## ``empty``.
   ##
   ## BOUNDED. The daemon answers on its request path, so at most
   ## ``maxRuns`` runs and ``maxExecutions`` executions are read, the NEWEST
@@ -180,12 +188,13 @@ proc readSizingRuns*(store: ObservationStore; query: SizingQuery): SizingRead =
   # Only the runs read above: none older than the oldest of them.
   sql.add(" and r.started_at_unix_millis >= ?")
   params.add(sqlInt(runs[^1].startedAt))
+  # Executions are scoped like `runquota stats` as well (step 1): an
+  # execution another owner recorded under the caller's run is not read.
   if not query.allUsers:
     sql.add(" and e.owner_uid = ?")
     params.add(sqlInt(query.ownerUid.get))
   sql.add(runOrderKey("r.") & ", e.execution_id limit " &
     $(maxExecutions + 1) & ";")
-  var owned = initHashSet[int]()
   var read = 0
   # The run the execution limit cut, if any: it and every older run are
   # dropped whole.
@@ -227,11 +236,9 @@ proc readSizingRuns*(store: ObservationStore; query: SizingQuery): SizingRead =
       commandStatsId: decodeText(row[20]),
       ioReadBytes: optIntField(row[21]))
     runs[index].executions.add(e)
-    owned.incl(index)
   # Oldest first, as the answers and the export list them.
   for i in countdown(cutAt - 1, 0):
-    if query.allUsers or i in owned:
-      result.runs.add(runs[i])
+    result.runs.add(runs[i])
 
 proc readAmbientPoints*(store: ObservationStore; runs: seq[SizingRun];
                         truncated: var bool): seq[AmbientPoint] =

@@ -19,6 +19,9 @@
 # (https://ubuntu.com/blog/ubuntu-23-10-restricted-unprivileged-user-namespaces).
 # The hosted image grants passwordless sudo and is discarded after the job, so
 # lifting the restriction there changes nothing that outlives the job.
+# Lifting it here, rather than moving these legs to runners without the
+# restriction, is the operator's ruling of 2026-12-05 (`docs/ci.md`, "What the
+# Linux Runners Must Provide").
 #
 # WHERE NOTHING IS DONE. A host without the switch (NixOS, the self-hosted
 # fleet, any kernel without AppArmor's restriction) or with it already off is

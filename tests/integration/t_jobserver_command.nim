@@ -552,17 +552,36 @@ when defined(posix):
       check "parent lease 999 is unknown" in unknown.output
 
     test "a sub-lease wider than its parent is refused, not fallen back":
+      # Without the parent's granted CPU (`RUNQUOTA_PARENT_CPU_MILLI`, which
+      # the parent's supervisor exports beside its lease) the minimum is
+      # sent as asked, and the daemon refuses one wider than the parent.
       var daemon = startDaemon("rqjsw", 4000)
       defer: daemon.stop()
       let rq = quoteShell(cliPath())
       let marker = daemon.root / "must-not-exist"
       let run = runqWithin(daemon.env, ["acquire", "--cpu", "1000", "--mem",
-        "1GiB", "--", "sh", "-c", rq & " jobserver --width 3 -- touch '" &
-        marker & "'; echo inner=$?"], 60, daemon)
+        "1GiB", "--", "sh", "-c", "env -u RUNQUOTA_PARENT_CPU_MILLI " & rq &
+        " jobserver --width 3 -- touch '" & marker & "'; echo inner=$?"],
+        60, daemon)
       checkpoint run.output
       check "inner=1" in run.output
       check "exceeds its parent's CPU" in run.output
       check not fileExists(marker)
+
+    test "a minimum wider than its parent is clamped to the parent's grant":
+      # With it, the minimum is clamped to the parent's grant: the bridge
+      # is a sub-lease of the 1-slot parent at width 1, never a host lease.
+      var daemon = startDaemon("rqjsk", 4000)
+      defer: daemon.stop()
+      let rq = quoteShell(cliPath())
+      let run = runqWithin(daemon.env, ["acquire", "--cpu", "1000", "--mem",
+        "1GiB", "--", "sh", "-c", rq & " jobserver --verbose --width 3 -- " &
+        "sh -c 'echo clamped-width=$RUNQUOTA_RUN_WIDTH'; echo inner=$?"],
+        60, daemon)
+      checkpoint run.output
+      check "inner=0" in run.output
+      check "clamped-width=1" in run.output
+      check "of parent lease" in run.output
 
     test "no daemon: the command runs unchanged, with no jobserver":
       let root = scratchDir("rqjs0")

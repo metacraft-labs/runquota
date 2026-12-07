@@ -210,6 +210,16 @@ A `runquotad` older than this table refuses a file that has it: it does not
 start, and a reload is refused with the budget in force unchanged. Upgrade
 the daemon before adding the table.
 
+A client that knows its own plan better than the curve does can say so. A
+resizable lease's holder may declare the width it plans to use, phase by
+phase, and that plan replaces the learned curve for the rest of its run (a
+reclaimed lease stays at its charge). It may also give width back itself by
+lowering its target: its charge falls as its workers finish, and the daemon
+never narrows the lease below the lowered target or its grant, whichever is
+lower (growing again is a request, and what it gains is lent). A holder that names a width at or above
+its current target caps the width the daemon widens it to. `runquota leases
+--json` shows each lease's `floor_milli` and declared `plan`.
+
 **Classes, reservations and the oversubscription target.** A launcher
 puts its sessions in a *class* by exporting `RUNQUOTA_CLASS` (for example
 `ci`), and the host file can reserve capacity for a class and let CPU
@@ -583,7 +593,13 @@ config show` and `runquota topology --json` name each pool's source (`flag`,
 `host-file`, `declared`). They list a declared pool once for each user that
 declares it, with that user's figure, and `topology` gives the user's owner
 id as `owner` (`null` for a connection that reported no credentials; all such
-connections count as one user).
+connections count as one user). A declared pool is its user's own record: you
+see your own pools by name, and another user's only by their figure and
+source (`"other_owner":true` in `topology`), after the named ones. A host
+administrator (root or the daemon's account; on Windows LocalSystem, the
+daemon's account or an elevated administrator) sees every pool by name. The
+same holds for another user's lease in `leases --json` and `explain`: a pool
+it demands is named only when the host file or a flag sizes it.
 
 The host file's keys are bare TOML keys, so a pool whose name contains `.` or
 `/` (`nim_pty.pty-serial`, `host/linker`) cannot be written there; such a pool
@@ -891,7 +907,18 @@ the process that wrote it, but not a reboot -- which ends every lease anyway.
   --json` shows them with `"recharged": true` and the lease and run they came
   from. No client can release them: they belong to no session of the new
   daemon.
-- A file recorded on another boot is discarded.
+- Sub-leases are recorded too, each naming its parent, so a restarted daemon
+  rebuilds the tree: a recharged sub-lease is again a sub-lease of its
+  recharged parent and charges nothing of its own to the host. Every
+  sub-lease is recorded, reporting-only ones included. When a file's tree
+  is broken -- a record names a parent that is not there, or records form a
+  cycle -- its top (the record naming the missing parent, or the cycle's
+  lowest id) is charged to the host as a lease of its own, at its recorded
+  charge, and what is below it stays its sub-lease (`charged_as_host` in
+  `runquota status --json`).
+- A file recorded on another boot is discarded. A file an older `runquotad`
+  wrote (record version 1) is read as before: its leases are recharged, and
+  it holds no sub-leases.
 - **A file the daemon cannot read stops every grant.** That is a format
   version newer than this `runquotad` knows, or a record that fails its
   checks. Requests queue, saying why. The startup line and `runquota status
@@ -906,6 +933,16 @@ the process that wrote it, but not a reboot -- which ends every lease anyway.
   `unavailable`, with the system's error as `reason`. Every admission
   decision tries again, so the daemon grants as soon as the file can be
   created.
+- **Where the file's directory does not exist at all, the daemon runs without
+  a lease file** and grants as usual. On Windows this is the state directory
+  `C:\ProgramData\runquota` on a host that was never provisioned, such as a
+  CI runner that starts its own daemon on the host-wide pipe. The daemon
+  does not create that directory: only the install step does, with the owner
+  and ACL in [Provisioning a host](/getting_started/provisioning#provisioning-by-hand). Without
+  the file, a restart does not charge leases still running, as before lease
+  files existed. `lease_file.state` is `off`, and `reason` names the missing
+  directory. Anything else standing in the way, such as a file where the
+  directory should be, is the `unavailable` case above.
 - A grant never takes the file's last free slot: it is kept so that a VM
   restarted in place can be recorded under its new process before its old
   record is freed.
@@ -913,8 +950,11 @@ the process that wrote it, but not a reboot -- which ends every lease anyway.
 The file is owner-only and nothing but the daemon reads it. Each daemon run
 also takes a random **run identifier** (`run_id` in `runquota status --json`),
 and `RUNQUOTA_PARENT_LEASE` names it beside the lease id, so a nested client
-that outlives a restart is refused rather than given a lease of the new run
-that happens to have the same number.
+that outlives a restart is never given a lease of the new run that happens
+to have the same number. What it names instead is the lease's origin, which
+every record keeps across any number of restarts: a client whose parent was
+recharged gets a sub-lease of the recharged lease, at any depth of nesting,
+and only a parent that is gone sends it to the host.
 
 ### One daemon per user on an unprovisioned host
 

@@ -935,7 +935,7 @@ suite "observation_store_export":
         check row.hardwareId.get == vendorProfile
     check first.toolVersion == "2.14.0"
     check first.invocationKind == "build"
-    # A STRICT EXPORT IS FOR HANDING DATA OUT, NOT FOR MERGING (schema 11):
+    # A STRICT EXPORT IS FOR HANDING DATA OUT, NOT FOR MERGING (schema 12):
     # its identity ids are keyed hashes that join within the artifact and
     # nowhere else, so a merge refuses it before writing anything.
     let strictMerge = mergeObservationStores(dir / "receiver.sqlite", strict)

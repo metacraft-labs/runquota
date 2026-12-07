@@ -69,7 +69,7 @@ type
     ## reader needs what it takes to notice.
     hostId*: string
     hardwareId*: Option[string]
-      ## The hardware identity (schema 11). ``none`` only for rows whose
+      ## The hardware identity (schema 12). ``none`` only for rows whose
       ## hardware could not be established. Such rows never reach a
       ## distribution; see ``estimateFor``.
     cpuModel*: string

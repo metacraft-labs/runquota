@@ -1,10 +1,10 @@
-## The identity chain in the observation store (schema 11).
+## The identity chain in the observation store (schema 12).
 ##
 ## Hardware, repositories, tasks and projects are rows of their own, under
 ## content-address ids (``runquota_core/identity_ids``), and every event
 ## references them by id. This file proves the store's half of that:
 ##
-##   * the migration from version 10 carries every fact over -- hardware
+##   * the migration from version 11 carries every fact over -- hardware
 ##     from the profiles, each execution's hardware id, each run's project --
 ##     counts what it could not resolve, and lands on the fresh schema;
 ##   * a run's project and an execution's task are written with their
@@ -68,15 +68,15 @@ proc freshStore(dir, name: string): ObservationStore =
   result = openObservationStore(dir / name)
   doAssert result.captureEnabled, result.report
 
-suite "migration to schema 11":
-  test "a version-10 store with rows migrates and keeps every fact":
-    let dir = createTempDir("runquota_identity_v10_", "")
+suite "migration to schema 12":
+  test "a version-11 store with rows migrates and keeps every fact":
+    let dir = createTempDir("runquota_identity_v11_", "")
     defer:
       closePooledConnections()
       removeDir(dir)
     let path = dir / "observations.sqlite"
     var ladder = ""
-    for i in 0 ..< 10:
+    for i in 0 ..< 11:
       ladder.add(migrations[i] & "\n")
     # Two hosts with IDENTICAL hardware (one hash), and host-a with an
     # earlier, closed profile too. A run with a project whose name holds a
@@ -119,7 +119,7 @@ create table ext_probe (host_id text not null, execution_id text not null,
   foreign key (host_id, execution_id)
     references executions(host_id, execution_id));
 insert into ext_probe values ('host-b', 'e-b', 42);
-pragma user_version = 10;
+pragma user_version = 11;
 """)
     check created.ok
     check runSqlite(path, "pragma foreign_keys = off;\n" &
@@ -132,7 +132,7 @@ pragma user_version = 10;
 
     let store = openObservationStore(path)
     check store.status == ssOpen
-    check userVersion(path) == 11
+    check userVersion(path) == 12
 
     # Hardware: one row per distinct hash, one pair per (host, hash), the
     # pair's first_seen the earliest valid_from.
@@ -162,7 +162,7 @@ pragma user_version = 10;
       of "e-null", "e-lost": check e.hardwareId.isNone
       else: check false
       check e.taskId.isNone
-    check store.readStoreMetadata("v11_unresolved_hardware") == some(1'i64)
+    check store.readStoreMetadata("v12_unresolved_hardware") == some(1'i64)
 
     # The run's project became a projects row under its content address,
     # and reads back by name, bytes intact.
@@ -200,20 +200,20 @@ pragma user_version = 10;
       closePooledConnections()
       removeDir(dir)
     var ladder = ""
-    for i in 0 ..< 10:
+    for i in 0 ..< 11:
       ladder.add(migrations[i] & "\n")
     check runSqlite(dir / "migrated.sqlite",
-      ladder & "pragma user_version = 10;").ok
+      ladder & "pragma user_version = 11;").ok
     check openObservationStore(dir / "migrated.sqlite").status == ssOpen
     check openObservationStore(dir / "fresh.sqlite").status == ssOpen
     check schemaFingerprint(dir / "migrated.sqlite") ==
       schemaFingerprint(dir / "fresh.sqlite")
 
-  test "a project with no id fails the step and leaves version 10":
+  test "a project with no id fails the step and leaves version 11":
     # The step runs with the project ids the store read beforehand. A run
     # whose project is missing from them (written after the read) must fail
     # the step's guard rather than lose its project. Falsifying mutation:
-    # dropping the `v11_guard` insert lets the step commit with that run's
+    # dropping the `v12_guard` insert lets the step commit with that run's
     # project_id NULL.
     let dir = createTempDir("runquota_identity_guard_", "")
     defer:
@@ -221,7 +221,7 @@ pragma user_version = 10;
       removeDir(dir)
     let path = dir / "observations.sqlite"
     var ladder = ""
-    for i in 0 ..< 10:
+    for i in 0 ..< 11:
       ladder.add(migrations[i] & "\n")
     check runSqlite(path, ladder & """
 insert into hosts values ('h', 1, 'b');
@@ -229,24 +229,24 @@ insert into runs (run_id, host_id, tool, tool_version, invocation_kind,
   started_at_unix_millis, capture_completeness, project)
   values ('r1', 'h', 't', '1', 'build', 1, 'complete', 'known'),
          ('r2', 'h', 't', '1', 'build', 1, 'complete', 'late');
-pragma user_version = 10;
+pragma user_version = 11;
 """).ok
     let step = runSqlite(path, "begin immediate;\n" &
-      "create temp table v11_project_ids (name text primary key, " &
+      "create temp table v12_project_ids (name text primary key, " &
       "project_id text not null);\n" &
-      "insert into temp.v11_project_ids values ('known', " &
-      "'" & projectId("known") & "');\n" & migrations[10] &
-      "\npragma user_version = 11;\ncommit;")
+      "insert into temp.v12_project_ids values ('known', " &
+      "'" & projectId("known") & "');\n" & migrations[11] &
+      "\npragma user_version = 12;\ncommit;")
     check not step.ok
     check "constraint" in step.error.toLowerAscii
-    check userVersion(path) == 10
+    check userVersion(path) == 11
     check scalar(path, "select count(*) from pragma_table_info('runs') " &
       "where name = 'project';") == "1"
     check scalar(path, "select count(*) from sqlite_master where " &
       "name = 'host_profiles';") == "1"
     # With the store's own prelude the same store migrates.
     check openObservationStore(path).status == ssOpen
-    check userVersion(path) == 11
+    check userVersion(path) == 12
 
 suite "identity rows are written with the events":
   test "a run writes its project, an execution its task and repository":
@@ -607,7 +607,7 @@ suite "review findings: bounds, tokens and shapes":
       redactionToken(rcTask, "suite/secret")
 
   test "the migration leaves an out-of-bounds project name unrecorded":
-    # A version-10 store did not bound `runs.project`. A name the projects
+    # A version-11 store did not bound `runs.project`. A name the projects
     # table cannot hold (empty, or over 256 bytes) must not fail the step
     # on every open. Falsifying mutation: dropping the bound from the
     # prelude's select makes the step's CHECK fail and the store stay at 10.
@@ -617,7 +617,7 @@ suite "review findings: bounds, tokens and shapes":
       removeDir(dir)
     let path = dir / "observations.sqlite"
     var ladder = ""
-    for i in 0 ..< 10:
+    for i in 0 ..< 11:
       ladder.add(migrations[i] & "\n")
     check runSqlite(path, ladder & """
 insert into hosts values ('h', 1, 'b');
@@ -626,15 +626,15 @@ insert into runs (run_id, host_id, tool, tool_version, invocation_kind,
   values ('r1', 'h', 't', '1', 'build', 1, 'complete', 'ok'),
          ('r2', 'h', 't', '1', 'build', 1, 'complete', ''),
          ('r3', 'h', 't', '1', 'build', 1, 'complete', printf('%.300c', 'p'));
-pragma user_version = 10;
+pragma user_version = 11;
 """).ok
     check openObservationStore(path).status == ssOpen
-    check userVersion(path) == 11
+    check userVersion(path) == 12
     check scalar(path, "select name from projects;") == "ok"
     check scalar(path, "select count(*) from runs where project_id is null;") ==
       "2"
     check scalar(path, "select value from store_metadata where key = " &
-      "'v11_unrecorded_projects';") == "2"
+      "'v12_unrecorded_projects';") == "2"
 
   test "the writer drops an out-of-bounds project or task, not the batch":
     let dir = createTempDir("runquota_identity_writer_bounds_", "")

@@ -106,3 +106,9 @@ when defined(posix):
       check target in message
       check "runquota daemon pin --clear" in message
       check "runquota daemon pin " in message
+
+when not defined(posix):
+  import ../../../tests/support/reasoned_skip
+  platformUnavailable(
+    "t_daemon_pin", "Linux and macOS",
+    "the pin names the runquotad image the per-user POSIX daemon starts; Windows runs the daemon as a service")

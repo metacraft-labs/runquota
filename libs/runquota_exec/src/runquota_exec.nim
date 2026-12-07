@@ -321,49 +321,34 @@ proc endChildOfUnansweredLease*(child: var LaunchedProcess) =
   except CatchableError:
     discard
 
+proc parentCpuEnvEntry*(lease: RunQuotaLease): string =
+  ## `RUNQUOTA_PARENT_CPU_MILLI=<granted CPU>`, set wherever
+  ## `parentLeaseEnvEntry` is: a nested client clamps its minimum to it.
+  ParentCpuMilliEnvVar & "=" & $lease.resources.cpu.value
+
 proc memoryCapFromEnvironment*(): string =
   ## `RUNQUOTA_MEMORY_CAP` as this process inherited it, "" when unset.
   getEnv(MemoryCapEnvVar)
 
-proc runWithLease*(session: var RunQuotaSession; request: ResourceRequest;
-                   command: CommandSpec; releaseAfterFinish = true;
-                   waitForQueued = false;
-                   exportParentLease = true;
-                   placeTree = true;
-                   cgroupRoot = currentCgroupRoot();
-                   jobPriorityOn = currentJobPriorityOn();
-                   qosOn = currentQosOn();
-                   memoryCapMode = mcmOff;
-                   memoryCapEnv = memoryCapFromEnvironment();
-                   memoryCapModeReason = ""):
+proc runWithGrantedLease*(session: var RunQuotaSession;
+                          lease: var RunQuotaLease; commandStatsId: string;
+                          command: CommandSpec; releaseAfterFinish = true;
+                          exportParentLease = true;
+                          placeTree = true;
+                          cgroupRoot = currentCgroupRoot();
+                          jobPriorityOn = currentJobPriorityOn();
+                          qosOn = currentQosOn();
+                          memoryCapMode = mcmOff;
+                          memoryCapEnv = memoryCapFromEnvironment();
+                          memoryCapModeReason = ""):
     LeaseExecutionResult =
-  ## `exportParentLease` gives the child `RUNQUOTA_PARENT_LEASE` naming the
-  ## lease it runs under. It is layered over `command.env`, so it also
-  ## replaces a value the launcher itself inherited: the nearest supervisor
-  ## is the one whose capacity the tree runs in.
-  ##
-  ## `placeTree` creates the tree in its session group's cgroup (or the
-  ## reclaimed subtree) under `cgroupRoot` when placement is on there
-  ## (`treePlacement`); a caller that placed `command` itself passes false.
-  ## The default root reads only the environment, so placement is on only
-  ## when `RUNQUOTA_CGROUP_ROOT` names a root; a launcher that honours the
-  ## host file's switch passes the root it resolved with it.
-  ##
-  ## `memoryCapMode` is the host file's `[enforcement] memoryCap`, read by
-  ## the caller (this library reads no host file), and `memoryCapEnv` the
-  ## per-run override: together with the grant they decide the tree's memory
-  ## cap (`resolveMemoryCap`). A value of the variable that is not one raises
-  ## before anything is launched, and the lease is released.
-  ## `memoryCapModeReason` says why the mode is what it is when the caller
-  ## narrowed a default (`MemoryCapModeChoice.reason`).
+  ## `runWithLease` for a lease the caller already holds: a sub-lease of an
+  ## inherited parent, say, which is not asked for with a `ResourceRequest`.
+  ## The parameters are `runWithLease`'s; `commandStatsId` is the key the
+  ## lease was requested under, which the memory-cap report names.
   result = LeaseExecutionResult(
     state: esWaitingForLease
   )
-  var lease =
-    if waitForQueued:
-      session.requestLeaseWaiting(request)
-    else:
-      session.requestLease(request)
   result.leaseId = lease.id.value
   try:
     # Resolved before the lease is marked starting, so a refused variable
@@ -384,6 +369,7 @@ proc runWithLease*(session: var RunQuotaSession; request: ResourceRequest;
         jobPriorityOn = jobPriorityOn, qosOn = qosOn))
     if exportParentLease:
       spec.env.add(lease.parentLeaseEnvEntry())
+      spec.env.add(lease.parentCpuEnvEntry())
     var child = launchProcess(spec)
     result.memoryCapNote = cap.memoryCapNotEnforced(child.info)
     result.backend = child.info.backend
@@ -416,7 +402,7 @@ proc runWithLease*(session: var RunQuotaSession; request: ResourceRequest;
       memoryCap = capBlock
     )
     result.memoryCapReport = memoryCapReport(command.argv.join(" "),
-      request.commandStatsId, lease.memoryCap, capBlock,
+      commandStatsId, lease.memoryCap, capBlock,
       killed = outcome.kind == lfCapExceeded)
     result.process = completion
     result.stdoutBytes = completion.stdoutBytes
@@ -434,6 +420,49 @@ proc runWithLease*(session: var RunQuotaSession; request: ResourceRequest;
       lease.release()
       result.leaseReleased = true
       result.state = esReleased
+
+proc runWithLease*(session: var RunQuotaSession; request: ResourceRequest;
+                   command: CommandSpec; releaseAfterFinish = true;
+                   waitForQueued = false;
+                   exportParentLease = true;
+                   placeTree = true;
+                   cgroupRoot = currentCgroupRoot();
+                   jobPriorityOn = currentJobPriorityOn();
+                   qosOn = currentQosOn();
+                   memoryCapMode = mcmOff;
+                   memoryCapEnv = memoryCapFromEnvironment();
+                   memoryCapModeReason = ""):
+    LeaseExecutionResult =
+  ## `exportParentLease` gives the child `RUNQUOTA_PARENT_LEASE` naming the
+  ## lease it runs under. It is layered over `command.env`, so it also
+  ## replaces a value the launcher itself inherited: the nearest supervisor
+  ## is the one whose capacity the tree runs in.
+  ##
+  ## `placeTree` creates the tree in its session group's cgroup (or the
+  ## reclaimed subtree) under `cgroupRoot` when placement is on there
+  ## (`treePlacement`); a caller that placed `command` itself passes false.
+  ## The default root reads only the environment, so placement is on only
+  ## when `RUNQUOTA_CGROUP_ROOT` names a root; a launcher that honours the
+  ## host file's switch passes the root it resolved with it.
+  ##
+  ## `memoryCapMode` is the host file's `[enforcement] memoryCap`, read by
+  ## the caller (this library reads no host file), and `memoryCapEnv` the
+  ## per-run override: together with the grant they decide the tree's memory
+  ## cap (`resolveMemoryCap`). A value of the variable that is not one raises
+  ## before anything is launched, and the lease is released.
+  ## `memoryCapModeReason` says why the mode is what it is when the caller
+  ## narrowed a default (`MemoryCapModeChoice.reason`).
+  var lease =
+    if waitForQueued:
+      session.requestLeaseWaiting(request)
+    else:
+      session.requestLease(request)
+  session.runWithGrantedLease(lease, request.commandStatsId, command,
+    releaseAfterFinish = releaseAfterFinish,
+    exportParentLease = exportParentLease, placeTree = placeTree,
+    cgroupRoot = cgroupRoot, jobPriorityOn = jobPriorityOn, qosOn = qosOn,
+    memoryCapMode = memoryCapMode, memoryCapEnv = memoryCapEnv,
+    memoryCapModeReason = memoryCapModeReason)
 
 proc runWithLease*(session: var RunQuotaSession; request: ResourceRequest;
                    argv: openArray[string]; cwd = ""; env: openArray[string] = [];

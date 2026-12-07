@@ -9,6 +9,12 @@
 ## over before a sampler could see two of them overlap), and it does not
 ## change what the compiler does.
 ##
+## The nextest tests run the real cargo, rustc and cargo-nextest (all in the
+## development shell; a missing one fails the test rather than skipping it).
+## They measure the same way: a `RUSTC_WRAPPER` logs each real compile and
+## sleeps one second inside it, and each fixture test logs around a sleep of
+## its own. The wrapper runs the real rustc with the real arguments.
+##
 ## The nix test uses a STUB `nix` executable earlier on PATH that records its
 ## argv. A real `nix build` under a test would depend on the store, the
 ## daemon and the network, and the contract under test is the command line
@@ -30,7 +36,8 @@
 import ../support/reasoned_skip
 
 when defined(posix):
-  import std/[algorithm, os, osproc, streams, strtabs, strutils, unittest]
+  import std/[algorithm, json, os, osproc, streams, strtabs, strutils,
+    unittest]
 
   import daemon_binary
   import private_daemon_fixture
@@ -170,6 +177,153 @@ when defined(posix):
       check capped.peak <= 3
 
     # -----------------------------------------------------------------
+    # nextest_compile_and_tests_bounded
+    # -----------------------------------------------------------------
+
+    proc nextestWorkspace(name: string; crates: int): tuple[
+        dir, compileLog, testLog: string, env: StringTableRef] =
+      ## A workspace of `crates` independent library crates, each with one
+      ## test that logs `+`/`-` around a 0.8 s sleep, and a `RUSTC_WRAPPER`
+      ## that logs each real compile (not cargo's `-vV` and target-info
+      ## probes) and sleeps one second inside it. A fresh directory per
+      ## call, so every run compiles from nothing.
+      let dir = root / name
+      createDir(dir)
+      result.dir = dir
+      result.compileLog = dir / "compile.log"
+      result.testLog = dir / "test.log"
+      var members: seq[string] = @[]
+      for k in 0 ..< crates:
+        let crate = "c" & $k
+        members.add "\"" & crate & "\""
+        createDir(dir / crate / "src")
+        writeFile(dir / crate / "Cargo.toml",
+          "[package]\nname = \"" & crate & "\"\nversion = \"0.1.0\"\n" &
+          "edition = \"2021\"\n\n[lib]\npath = \"src/lib.rs\"\n")
+        writeFile(dir / crate / "src" / "lib.rs",
+          "pub fn f() -> u32 { " & $(k + 1) & " }\n\n" &
+          "#[test]\nfn marks() {\n" &
+          "    use std::io::Write;\n" &
+          "    let log = std::env::var(\"RQ_TEST_LOG\").unwrap();\n" &
+          "    let mark = |c: &str| {\n" &
+          "        let n = std::time::SystemTime::now()\n" &
+          "            .duration_since(std::time::UNIX_EPOCH).unwrap()\n" &
+          "            .as_nanos();\n" &
+          "        let mut f = std::fs::OpenOptions::new().create(true)\n" &
+          "            .append(true).open(&log).unwrap();\n" &
+          "        // One write per line: `writeln!` on a File issues a\n" &
+          "        // write per piece, and six tests append at once.\n" &
+          "        f.write_all(format!(\"{} {}\\n\", c, n).as_bytes())\n" &
+          "            .unwrap();\n" &
+          "    };\n" &
+          "    mark(\"+\");\n" &
+          "    std::thread::sleep(std::time::Duration::from_millis(800));\n" &
+          "    mark(\"-\");\n" &
+          "    assert_eq!(f(), " & $(k + 1) & ");\n" &
+          "}\n")
+      writeFile(dir / "Cargo.toml", "[workspace]\nresolver = \"2\"\n" &
+        "members = [" & members.join(", ") & "]\n")
+      let wrapper = dir / "rustc-wrapper.sh"
+      writeScript(wrapper,
+        "case \" $* \" in\n" &
+        "  *\" --crate-name ___ \"*) exec \"$@\" ;;\n" &
+        "  *\" --crate-name \"*)\n" &
+        "    echo \"+ $(date +%s%N)\" >> '" & result.compileLog & "'\n" &
+        "    sleep 1\n" &
+        "    \"$@\"; rc=$?\n" &
+        "    echo \"- $(date +%s%N)\" >> '" & result.compileLog & "'\n" &
+        "    exit $rc ;;\n" &
+        "  *) exec \"$@\" ;;\n" &
+        "esac\n")
+      # `CARGO_BUILD_JOBS` and nextest's own variables are dropped so the
+      # host's settings cannot stand in for the bound under test; each test
+      # sets cargo's job count itself (`nextestRun`'s `envExtra`).
+      var env = newStringTable(modeCaseSensitive)
+      for key, value in baseEnv.pairs:
+        if key notin ["CARGO_BUILD_JOBS", "NEXTEST_TEST_THREADS",
+            "NEXTEST_BUILD_JOBS"]:
+          env[key] = value
+      result.env = env.withVars({"RUSTC_WRAPPER": wrapper,
+        "CARGO_HOME": dir / "cargo-home",
+        "CARGO_TARGET_DIR": dir / "target",
+        "CARGO_TERM_COLOR": "never",
+        "CARGO_INCREMENTAL": "0",
+        "RQ_TEST_LOG": result.testLog})
+
+    proc nextestRun(name: string; runArgs: seq[string];
+                    nextestExtra: seq[string] = @[];
+                    envExtra: seq[(string, string)] = @[]): tuple[
+        run: RunResult, compilePeak, compiles, testPeak, tests: int] =
+      ## Six crates under `runquota <runArgs> cargo nextest run
+      ## <nextestExtra> --offline --workspace`, and the peak of each phase.
+      prerequisite findExe("cargo").len > 0, "cargo is not on PATH (it " &
+        "is in the development shell; run the suite from `nix develop`)"
+      prerequisite findExe("cargo-nextest").len > 0, "cargo-nextest is " &
+        "not on PATH (it is in the development shell; run the suite from " &
+        "`nix develop`)"
+      let ws = nextestWorkspace(name, 6)
+      var args = runArgs
+      args.add ["cargo", "nextest", "run"]
+      args.add nextestExtra
+      args.add ["--offline", "--workspace"]
+      let run = runq(ws.env.withVars(envExtra), args, workDir = ws.dir)
+      let compiled = peakConcurrency(ws.compileLog)
+      let tested = peakConcurrency(ws.testLog)
+      (run, compiled.peak, compiled.compiles, tested.peak, tested.compiles)
+
+    test "nextest_compile_and_tests_bounded: cargo nextest run under a " &
+        "2-slot grant never runs more than 2 compiles, nor 2 tests, at once":
+      # The T2 bound covers the whole command: nextest first builds the
+      # test binaries with cargo's own job count, then runs the tests.
+      # `CARGO_BUILD_JOBS=6` makes cargo's own job count wider than the
+      # grant on any host, so only the adapter's `--build-jobs` can keep
+      # the compile at 2 (the CLI flag outranks the variable).
+      let bounded = nextestRun("nextest-bounded",
+        @["run", "--width", "2", "--"], @[], @[("CARGO_BUILD_JOBS", "6")])
+      checkpoint bounded.run.output
+      check bounded.run.code == 0
+      check bounded.compiles >= 6
+      check bounded.tests == 6
+      check bounded.compilePeak <= 2
+      check bounded.testPeak <= 2
+      # Not vacuous: both phases really reached the bound.
+      check bounded.compilePeak >= 2
+      check bounded.testPeak >= 2
+
+    test "nextest_compile_and_tests_bounded (control): a tests-only " &
+        "bound (-j 2) leaves the compile wider than 2":
+      # What the adapter inserted before it bounded the compile: `-j` is
+      # nextest's test count and nothing else. The fixture can exceed the
+      # grant, so the bounded case above measures the adapter.
+      # `CARGO_BUILD_JOBS=6` stands in for cargo's default of one job per
+      # CPU, so the control holds on a host with 2 CPUs too, exactly as in
+      # the bounded case above.
+      let control = nextestRun("nextest-control",
+        @["run", "--width", "2", "--adapter", "none", "--"], @["-j", "2"],
+        @[("CARGO_BUILD_JOBS", "6")])
+      checkpoint control.run.output
+      check control.run.code == 0
+      check control.tests == 6
+      check control.testPeak <= 2
+      check control.compilePeak > 2
+
+    test "a --build-jobs the user set too wide is capped to the grant":
+      let capped = nextestRun("nextest-capped",
+        @["run", "--width", "2", "--"], @["--build-jobs", "16"],
+        @[("CARGO_BUILD_JOBS", "16")])
+      # `CARGO_BUILD_JOBS=16` as well: an adapter that deleted the user's
+      # flag instead of capping it would leave cargo at 16 and fail here.
+      checkpoint capped.run.output
+      check capped.run.code == 0
+      check capped.compiles >= 6
+      check capped.tests == 6
+      check capped.compilePeak <= 2
+      check capped.testPeak <= 2
+      # Not vacuous: the capped flag still let the compile reach the grant.
+      check capped.compilePeak >= 2
+      check capped.testPeak >= 2
+
+    # -----------------------------------------------------------------
     # nix_build_gets_granted_cores
     # -----------------------------------------------------------------
 
@@ -232,6 +386,105 @@ when defined(posix):
       check "width=3" in during.output
       let after = runq(baseEnv, ["leases", "--json"])
       check after.output.strip() == "{\"leases\":[]}"
+
+    # -----------------------------------------------------------------
+    # --expect-mem: an expected peak for a key with no learned figure
+    # -----------------------------------------------------------------
+
+    proc leaseOf(output, statsKey: string): JsonNode =
+      ## The entry of `runquota leases --json` (printed by the command
+      ## inside the run) whose stats key is `statsKey`, or nil.
+      for line in output.splitLines():
+        if not line.startsWith("{\"leases\""): continue
+        for lease in parseJson(line)["leases"]:
+          if lease["command_stats_id"].getStr() == statsKey:
+            return lease
+      nil
+
+    proc learnedMemoryOf(statsKey: string): BiggestInt =
+      ## The daemon's learned admission figure for `statsKey`, or -1 when it
+      ## has no row for it.
+      result = -1
+      let text = runq(baseEnv, ["estimates", "--json"]).output
+      for row in parseJson(text.strip())["estimates"]:
+        if row["command_stats_id"].getStr() == statsKey:
+          return row["conservative_memory_bytes"].getBiggestInt()
+
+    test "--expect-mem sizes a key with no history, and the learned " &
+        "figure governs once there is one":
+      const Key = "test/expect-mem-fresh"
+      const Hint = 3'u64 * 1024'u64 * 1024'u64 * 1024'u64
+      const Reservation = 128 * 1024 * 1024
+      let rq = quoteShell(cliPath())
+      check learnedMemoryOf(Key) == -1
+      # THE FIRST RUN: no learned row, so the hint is the effective memory.
+      # The command also holds ~300 MB in one process (`tail` keeps the
+      # whole newline-free stream as its last line), so the row the run
+      # teaches is above the 128 MiB reservation and the second run below
+      # shows a LEARNED figure, not the reservation, winning over the hint.
+      let first = runq(baseEnv,
+        ["run", "--expect-mem", "3G", "--stats-key", Key, "--",
+         "sh", "-c", rq & " leases --json; " &
+           "head -c 300000000 /dev/zero | tail -n 1 > /dev/null"])
+      checkpoint first.output
+      check first.code == 0
+      let fresh = leaseOf(first.output, Key)
+      check not fresh.isNil
+      if not fresh.isNil:
+        check fresh["resources"]["memory_bytes"].getBiggestInt() ==
+          BiggestInt(Hint)
+        check fresh["expected_memory_bytes"].getBiggestInt() ==
+          BiggestInt(Hint)
+        check fresh["expected_memory_applied"].getBool()
+      # THE SECOND RUN: the key now has a learned row, and a hint larger than
+      # it is ignored: the reservation raised by the learned figure governs.
+      let learned = learnedMemoryOf(Key)
+      checkpoint "learned conservative_memory_bytes: " & $learned
+      check learned > 0
+      let second = runq(baseEnv,
+        ["run", "--expect-mem", "5GiB", "--stats-key", Key, "--",
+         "sh", "-c", rq & " leases --json"])
+      checkpoint second.output
+      check second.code == 0
+      let known = leaseOf(second.output, Key)
+      check not known.isNil
+      if not known.isNil:
+        check known["resources"]["memory_bytes"].getBiggestInt() ==
+          max(BiggestInt(Reservation), learned)
+        check known["expected_memory_bytes"].getBiggestInt() ==
+          BiggestInt(5'u64 * Hint div 3'u64)
+        check not known["expected_memory_applied"].getBool()
+
+    test "without --expect-mem a lease records no expected peak":
+      let rq = quoteShell(cliPath())
+      let result = runq(baseEnv,
+        ["run", "--stats-key", "test/expect-mem-none", "--",
+         "sh", "-c", rq & " leases --json"])
+      checkpoint result.output
+      check result.code == 0
+      let lease = leaseOf(result.output, "test/expect-mem-none")
+      check not lease.isNil
+      if not lease.isNil:
+        check lease["expected_memory_bytes"].getBiggestInt() == 0
+        check not lease["expected_memory_applied"].getBool()
+        check lease["resources"]["memory_bytes"].getBiggestInt() ==
+          128 * 1024 * 1024
+
+    test "--verbose names the expected peak sent":
+      let result = runq(baseEnv,
+        ["run", "-v", "--expect-mem", "512M", "--stats-key",
+         "test/expect-mem-verbose", "--", "true"])
+      checkpoint result.output
+      check result.code == 0
+      check "expected peak 536870912 bytes (512.0 MiB) sent" in result.output
+
+    test "--expect-mem refuses zero, decimal units and junk with exit 2":
+      for bad in ["0", "1GB", "1.5G", "-1G", "lots", ""]:
+        let result = runq(baseEnv, ["run", "--expect-mem", bad, "--", "true"])
+        checkpoint bad & ": " & result.output
+        check result.code == 2
+        check "--expect-mem takes a size" in result.output
+      check runq(baseEnv, ["run", "--expect-mem"]).code == 2
 
     test "the lease is released when the command fails too":
       check runq(baseEnv, ["run", "--", "sh", "-c", "exit 5"]).code == 5

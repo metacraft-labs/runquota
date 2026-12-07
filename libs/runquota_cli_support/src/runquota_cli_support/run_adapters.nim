@@ -2,8 +2,8 @@
 ##
 ## An adapter turns a CPU grant into the command line (and environment) a
 ## particular tool understands: `nim c --parallelBuild:N`, `go build -p N`,
-## `cargo nextest run -j N`, and so on. Each one is a PURE FUNCTION
-## `(argv, grant) -> argv + env`: it opens no connection, reads no
+## `cargo nextest run --build-jobs N -j N`, and so on. Each one is a PURE
+## FUNCTION `(argv, grant) -> argv + env`: it opens no connection, reads no
 ## environment and starts no process, which is what lets the table in
 ## `tests/unit/t_run_adapters.nim` pin every rule without a daemon.
 ##
@@ -50,6 +50,14 @@ type
     rules*: string
     locate*: LocateProc
     edit*: EditProc
+    jobserverClient*: bool
+      ## The tool it bounds is itself a GNU make jobserver client (cargo
+      ## reads `CARGO_MAKEFLAGS`): inside a `runquota jobserver` bridge it
+      ## takes the bridge's tokens on its own (`widthUseInsideBridge`).
+    editInsideBridge*: EditProc
+      ## For a jobserver-client adapter: what it bounds inside a bridge, where
+      ## the jobserver bounds the rest (`applyAdapterInsideBridge`). Nil:
+      ## the command is passed through unchanged there.
 
   FlagForm = enum
     ffSeparate ## `--workers 4`: the value is the next token
@@ -241,17 +249,61 @@ proc locateNextest(argv: seq[string]): int =
   if argv[i + 1] == "run": i + 1 else: -1
 
 proc editNextest(argv: seq[string]; at, grant: int): AdapterOutcome =
-  ## `-j N` / `--test-threads N` is the number of tests run at once.
+  ## `cargo nextest run` does two parallel things, one after the other, and
+  ## each has its own knob, so the grant goes to both:
+  ##
+  ## - `--build-jobs N` is the job count of the cargo build that compiles
+  ##   the test binaries first (nextest passes it to cargo as `-j`); without
+  ##   it that build runs one job per CPU whatever the lease;
+  ## - `-j N` / `--test-threads N` (also spelled `--jobs N`) is the number
+  ##   of tests run at once.
+  ##
+  ## The two phases do not overlap, so the command never runs more than the
+  ## grant at once. Each knob is respected and capped on its own (rule 2);
+  ## the ones the user did not write are inserted together after `run`.
+  ## `cargo nextest run --help` lists them under "Compilation options" and
+  ## "Runner options" (<https://nexte.st/docs/running/>).
+  var args = argv
+  var notes: seq[string] = @[]
+  var extra: seq[string] = @[]
+  let stop = untilTerminator(args, at + 1)
+  let buildHits = findFlags(args, at + 1, stop, ["--build-jobs"],
+    equalsSeparators = "=")
+  if buildHits.len > 0:
+    capHits(args, buildHits, grant, "--build-jobs", notes)
+  else:
+    extra.add ["--build-jobs", $grant]
+    notes.add "added --build-jobs " & $grant
+  let testHits = findFlags(args, at + 1, stop,
+    ["-j", "--test-threads", "--jobs"], attached = "-j")
+  if testHits.len > 0:
+    capHits(args, testHits, grant, "-j", notes)
+  else:
+    extra.add ["-j", $grant]
+    notes.add "added -j " & $grant
+  if extra.len > 0:
+    args = insertAfter(args, at, extra)
+  AdapterOutcome(argv: args, notes: notes, applied: true)
+
+proc editNextestInsideBridge(argv: seq[string]; at, grant: int):
+    AdapterOutcome =
+  ## `cargo nextest run` inside a jobserver bridge. Its build phase is
+  ## cargo, a jobserver client that takes the bridge's tokens itself through
+  ## `CARGO_MAKEFLAGS`, so `--build-jobs` is left as written. Its test phase
+  ## is nextest's own runner, which is NOT a jobserver client and would run
+  ## one test per host CPU, so `-j` is inserted, or an explicit
+  ## `-j`/`--test-threads`/`--jobs` capped, at the width the client holds.
   var args = argv
   var notes: seq[string] = @[]
   let stop = untilTerminator(args, at + 1)
-  let hits = findFlags(args, at + 1, stop, ["-j", "--test-threads"],
-    attached = "-j")
-  if hits.len > 0:
-    capHits(args, hits, grant, "-j", notes)
+  let testHits = findFlags(args, at + 1, stop,
+    ["-j", "--test-threads", "--jobs"], attached = "-j")
+  if testHits.len > 0:
+    capHits(args, testHits, grant, "-j", notes)
   else:
     args = insertAfter(args, at, ["-j", $grant])
-    notes.add "added -j " & $grant
+    notes.add "added -j " & $grant & " (the build takes the bridge's " &
+      "tokens itself)"
   AdapterOutcome(argv: args, notes: notes, applied: true)
 
 # ---------------------------------------------------------------------------
@@ -467,10 +519,11 @@ proc registry*(): seq[Adapter] =
         "--workers/-j",
       locate: locatePlaywright, edit: editPlaywright),
     Adapter(name: "nextest",
-      summary: "cargo nextest: -j N",
-      rules: "`cargo [+toolchain] nextest run`; flag inserted after `run`; " &
-        "respects -j/--test-threads",
-      locate: locateNextest, edit: editNextest),
+      summary: "cargo nextest: --build-jobs N -j N",
+      rules: "`cargo [+toolchain] nextest run`; flags inserted after " &
+        "`run`; respects --build-jobs and -j/--test-threads/--jobs",
+      locate: locateNextest, edit: editNextest, jobserverClient: true,
+      editInsideBridge: editNextestInsideBridge),
     Adapter(name: "go",
       summary: "go build/install/test/vet: -p N",
       rules: "`go build|install|test|vet`; flag inserted after the " &
@@ -529,6 +582,60 @@ proc applyAdapter*(adapter: Adapter; argv: seq[string]; grant: int):
     return unchanged(argv, "adapter " & adapter.name &
       " does not recognise this command; passed through unchanged")
   result = adapter.edit(argv, at, grant)
+
+type
+  BridgeWidthUse* = enum
+    ## What a client inside a jobserver bridge does with its command
+    ## (`widthUseInsideBridge`).
+    bwuNoAdapter
+      ## Nothing bounds the command: the client holds only its implicit
+      ## token, and the command reaches the bridge itself (make, ninja) or
+      ## runs at width 1.
+    bwuExplicit
+      ## An adapter passes the width as a flag: the client takes free tokens
+      ## for it and rewrites the command for the width it got.
+    bwuJobserverClient
+      ## An adapter recognises it, but the tool is a jobserver client: the
+      ## client takes no tokens and passes the command through unchanged,
+      ## so the tool takes the bridge's tokens itself.
+
+proc widthUseInsideBridge*(adapterIndex: int; argv: seq[string]):
+    BridgeWidthUse =
+  ## Whether a client inside a bridge takes tokens for `argv` (the adapter
+  ## at `adapterIndex` in `registry()`, -1 for none). The adapters are pure
+  ## functions of argv, so asking one at width 1 says whether it applies
+  ## without running anything.
+  if adapterIndex < 0:
+    return bwuNoAdapter
+  let adapter = registry()[adapterIndex]
+  if not applyAdapter(adapter, argv, 1).applied:
+    return bwuNoAdapter
+  if adapter.jobserverClient: bwuJobserverClient else: bwuExplicit
+
+proc adapterWidthInsideBridge*(use: BridgeWidthUse; held, bridgeJobs: int):
+    int =
+  ## The width a client inside a bridge gives its adapter. A jobserver-client
+  ## tool (nextest) gets the bridge's width (`bridgeJobs`, its `-jN`): the
+  ## client holds no tokens for it, and the part the client bounds (the test
+  ## phase) runs once the build has given the bridge's tokens back. Without
+  ## a known bridge width, and for any other adapter, the width the client
+  ## holds.
+  if use == bwuJobserverClient and bridgeJobs > 0: bridgeJobs else: held
+
+proc applyAdapterInsideBridge*(adapter: Adapter; argv: seq[string];
+                               grant: int): AdapterOutcome =
+  ## What a client inside a bridge runs for a jobserver-client adapter's
+  ## command (`bwuJobserverClient`): what the jobserver does not bound,
+  ## bounded at `grant` (`editInsideBridge`), and the rest passed through.
+  ## Any other adapter is applied as outside a bridge.
+  doAssert grant >= 1, "a grant is at least one slot"
+  if not adapter.jobserverClient:
+    return applyAdapter(adapter, argv, grant)
+  let at = adapter.locate(argv)
+  if at < 0 or adapter.editInsideBridge == nil:
+    return unchanged(argv, "adapter " & adapter.name &
+      ": passed through unchanged inside a jobserver bridge")
+  adapter.editInsideBridge(argv, at, grant)
 
 proc renderAdapterList*(): string =
   ## The text of `runquota run --adapter list`.

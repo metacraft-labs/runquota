@@ -126,7 +126,7 @@ a time.
 
 | Flag | Default | With the flag |
 |---|---|---|
-| `--all-users` | your own uid only | every uid on the host |
+| `--all-users` | your own uid only | every uid on the host: rankings over every user's rows; rows and exports of another user only for a host administrator (root or the daemon's own account; on Windows LocalSystem, the daemon's account or an elevated administrator) |
 | `--all-profiles` | this host's hardware profile only | every hardware profile |
 
 The uid comes from **peer credentials on the socket**, not from anything the

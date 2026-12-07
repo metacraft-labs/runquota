@@ -75,7 +75,7 @@ type
     leaseId*: int64
       ## -1 when the execution held no lease.
     hardwareId*: string
-      ## The row's hardware identity (schema 11), "" when it names none.
+      ## The row's hardware identity (schema 12), "" when it names none.
       ## A replay's profile is the run's host AND this (``sizingProfile``).
     commandStatsId*: string
       ## Carried for the export; the replay does not read it.

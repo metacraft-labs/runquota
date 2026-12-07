@@ -214,7 +214,7 @@ suite "ambient sample atomicity":
     check store.captureEnabled
     let hostId = resolveHostIdentity(dir / "host-id").hostId
     check store.ensureHostRow(hostId, "boot-0")
-    # Every sample names the hardware it was taken on (schema 11).
+    # Every sample names the hardware it was taken on (schema 12).
     let hardwareId = store.ensureHostHardware(hostId,
       detectHardwareProfile(dir))
     check hardwareId.len > 0

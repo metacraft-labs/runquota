@@ -153,3 +153,9 @@ when defined(posix):
         "\n" & after.output
       check after.code == 0
       check daemon.running
+
+when not defined(posix):
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_held_connections_do_not_starve_new_clients", "Linux and macOS",
+    "it holds open Unix-domain socket connections to a private per-user daemon")

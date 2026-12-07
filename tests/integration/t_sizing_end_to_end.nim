@@ -34,9 +34,14 @@
 ## * macOS memory: the libproc tree reader (`runquota_host_macos`
 ##   `sampleMacosProcessTreeTelemetryNative`) sums `pti_resident_size`;
 ##   taking the maximum instead fails job_peak_is_tree_sum.
-## * `after` over the wire: a finish naming an earlier lease of its session
-##   records that lease's execution id; one naming another session's lease
-##   records nothing for it. Mutation: storing the lease ids verbatim.
+## * `after` over the wire: a finish naming earlier leases of its session
+##   records their execution ids. A list with one id the daemon cannot
+##   translate -- another session's lease, or a lease that never finished
+##   -- is stored NULL, not declared, so the replay falls back to its
+##   positional order instead of reading a list that lost an edge.
+##   Mutations: storing the lease ids verbatim fails the translation;
+##   dropping only the untranslatable id (the old rule) stores the rest as
+##   a declared list and fails both NULL checks.
 ## * quantile_and_baseline_reported and
 ##   offline_replay_matches_daemon: see the cases.
 ## * Capture off: `sizing` and `profile` answer `capture-off` with exit 4,
@@ -178,6 +183,16 @@ when defined(linux) or defined(macosx):
       else:
         return candidate
     ""
+
+  proc sizingJson(socket: string; args: openArray[string]):
+      tuple[code: int, json: JsonNode, text: string] =
+    let (code, text) = cli(privateEnv(socket), args)
+    var node: JsonNode = nil
+    try:
+      node = parseJson(text)
+    except CatchableError:
+      discard
+    (code, node, text)
 
   suite "sizing data from the launcher":
     test "job_peak_is_tree_sum":
@@ -352,8 +367,15 @@ when defined(linux) or defined(macosx):
         lease.id.value
       let first = session.runOne("first")
       let foreignLease = foreign.runOne("foreign")
+      # THE CONTROL: every id translates, so the list is declared.
       discard session.runOne("second", FinishSizing(afterKnown: true,
-        afterLeases: @[first, foreignLease, 999_999'u64]))
+        afterLeases: @[first]))
+      # One id of no lease of this session: the whole list is not declared.
+      discard session.runOne("unknown", FinishSizing(afterKnown: true,
+        afterLeases: @[first, 999_999'u64]))
+      # One lease of ANOTHER session: likewise.
+      discard session.runOne("foreign-edge", FinishSizing(afterKnown: true,
+        afterLeases: @[first, foreignLease]))
       discard session.runOne("root", FinishSizing(afterKnown: true))
       session.closeSession()
       foreign.closeSession()
@@ -365,10 +387,96 @@ when defined(linux) or defined(macosx):
         ids[row.commandStatsId] = row
       check ids["first"].afterExecutionIds.isNone
       check ids["second"].afterExecutionIds == some(@[ids["first"].executionId])
+      check ids["unknown"].afterExecutionIds.isNone
+      check ids["foreign-edge"].afterExecutionIds.isNone
       check ids["root"].afterExecutionIds == some(newSeq[string]())
       for run in store.readRuns():
         if run.runId == ids["first"].runId:
           check run.project == some("sizing-after")
+
+    test "a run without executions is its owner's":
+      # Schema 11: the daemon records the registering session's owner on its
+      # run, so a run with no executions is still the caller's and sizing
+      # counts it `empty` in the caller's own scope. Falsifying mutations:
+      # leaving `ownerUid` out of `openObservationRun` stores NULL (the
+      # first checks fail), and scoping runs by their executions again (the
+      # old `owned` filter in `readSizingRuns`) drops the empty run from the
+      # caller's scope, so `candidates` reads 1. The other owner's run is
+      # the control that the scope is the owner's and not everybody's.
+      let root = scratchDir("rqszowner")
+      defer: removeDir(root)
+      let socket = root / "ep" / "d.sock"
+      var daemon = startDaemon(root, socket, extra =
+        ["--ambient-sample-interval-millis", "0"])
+      defer:
+        if daemon != nil: stopOwned(daemon)
+      prerequisite awaitSocket(daemon, socket),
+        daemon.startupContext("the daemon did not bind " & socket)
+      prerequisite awaitCapture(socket), "capture never came on"
+      putEnv("RUNQUOTA_ENDPOINT_SCOPE", "private")
+      putEnv("RUNQUOTA_SOCKET", socket)
+      var client = connectDefault()
+      var empty = client.registerSession("owner-empty", "0.1.0", "owned",
+        "build")
+      empty.closeSession()
+      var full = client.registerSession("owner-full", "0.1.0", "owned",
+        "build")
+      var request = resourceRequest("owned-one", milliCpu(1000),
+        bytes(64 * MiB))
+      request.commandStatsId = "owned-one"
+      var lease = full.requestLease(request)
+      lease.markStarting()
+      lease.markRunning(childProcessId = uint64(getCurrentProcessId()))
+      lease.finish(outcome = succeeded())
+      lease.release()
+      full.closeSession()
+      client.close()
+      let first = daemon
+      daemon = nil
+      let store = stoppedStore(first, root)
+      let me = int64(getuid())
+      var mine = 0
+      var hostId = ""
+      for run in store.readRuns():
+        if run.project == some("owned"):
+          check run.ownerUid == some(me)
+          hostId = run.hostId
+          inc mine
+      check mine == 2
+      # ANOTHER OWNER'S RUN in the same project, also without executions.
+      # Written into the stopped daemon's store (no second account is
+      # available to a test); the daemon reads it as it reads its own.
+      let other = me + 1
+      check store.recordUser(other, pkUid, $other, none(string))
+      let otherRunWritten = store.insertRun(RunRow(runId: "other-empty",
+        hostId: hostId,
+        tool: "other", toolVersion: "1", invocationKind: "build",
+        startedAtUnixMillis: (getTime().toUnix - 60) * 1000,
+        captureCompleteness: ccComplete, project: some("owned"),
+        entryPoint: some("build"), ownerUid: some(other)))
+      checkpoint store.lastError
+      check otherRunWritten
+      closePooledConnections()
+      daemon = startDaemon(root, socket, extra =
+        ["--ambient-sample-interval-millis", "0"])
+      prerequisite awaitSocket(daemon, socket),
+        daemon.startupContext("the daemon did not restart on " & socket)
+      prerequisite awaitCapture(socket), "capture never came on again"
+      let (code, answer, text) = sizingJson(socket, ["sizing", "--project",
+        "owned", "--cpus", "2", "--since", "1d", "--json"])
+      checkpoint text
+      check code == 0
+      check answer{"scope"}.getStr() == "owner"
+      check answer{"runs"}{"candidates"}.getInt() == 2
+      check answer{"runs"}{"empty"}.getInt() == 1
+      check answer{"runs"}{"replayed"}.getInt() == 1
+      let (wideCode, wide, wideText) = sizingJson(socket, ["sizing",
+        "--project", "owned", "--cpus", "2", "--since", "1d", "--all-users",
+        "--json"])
+      checkpoint wideText
+      check wideCode == 0
+      check wide{"runs"}{"candidates"}.getInt() == 3
+      check wide{"runs"}{"empty"}.getInt() == 2
 
   # ------------------------------------------------------------------------
   # The synthetic store for the replay cases.
@@ -466,16 +574,6 @@ when defined(linux) or defined(macosx):
         memAvailableBytes: GiB, foreignRssBytes: int64(200 + k) * MiB,
         hardwareId: some(s.profileId)))
     doAssert store.appendBatch(runs, execs), store.lastError
-
-  proc sizingJson(socket: string; args: openArray[string]):
-      tuple[code: int, json: JsonNode, text: string] =
-    let (code, text) = cli(privateEnv(socket), args)
-    var node: JsonNode = nil
-    try:
-      node = parseJson(text)
-    except CatchableError:
-      discard
-    (code, node, text)
 
   proc exportLines(socket: string; args: openArray[string]): string =
     ## stdout only: the export's status line goes to stderr.

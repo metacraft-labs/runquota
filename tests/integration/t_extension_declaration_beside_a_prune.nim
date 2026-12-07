@@ -292,7 +292,7 @@ suite "extension_declaration_beside_a_prune":
     let socketPath = rendezvousDir(root, endpointPolicy) / "d.sock"
     let state = hostStateDir(root)
     let identityFile = state / "host-id"
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     let hostId = mintIdentity(identityFile)
     seedStore(dbPath, hostId, seededExecutions, unixMillisNow() - 400_000)
     check registryVersion(dbPath, declaredExtension) == -1
@@ -438,7 +438,7 @@ suite "extension_declaration_beside_a_prune":
     let socketPath = rendezvousDir(root, endpointPolicy) / "d.sock"
     let state = hostStateDir(root)
     let identityFile = state / "host-id"
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     let hostId = mintIdentity(identityFile)
     seedStore(dbPath, hostId, seededExecutions, unixMillisNow() - 400_000)
 

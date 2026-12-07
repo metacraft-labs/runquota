@@ -45,7 +45,7 @@ suite "ambient writer contention":
       require store.captureEnabled
       let hostId = resolveHostIdentity(dir / "host-id").hostId
       require store.ensureHostRow(hostId, "boot-contention")
-      # Every sample names the hardware it was taken on (schema 11).
+      # Every sample names the hardware it was taken on (schema 12).
       let hardwareId = store.ensureHostHardware(hostId,
         detectHardwareProfile(dir))
       require hardwareId.len > 0

@@ -937,6 +937,10 @@
               # cannot find one of them fails rather than skips.
               pkgs.cargo
               pkgs.rustc
+              # `runquota run`'s nextest adapter is tested against the real
+              # cargo-nextest: the compile it starts and the tests it runs
+              # are both measured under the grant.
+              pkgs.cargo-nextest
               pkgs.gnumake
               pkgs.ninja
               # PROMETHEUS'S `promtool`, which the capacity-metrics tests run

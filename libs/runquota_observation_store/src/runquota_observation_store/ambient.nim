@@ -558,7 +558,7 @@ var
   samplerPath = ""
   samplerHostId = ""
   samplerHardwareId = ""
-    ## The daemon's hardware identity, stamped on every sample (schema 11).
+    ## The daemon's hardware identity, stamped on every sample (schema 12).
   samplerCadenceMillis = defaultAmbientCadenceMillis
   samplerFlushSamples = defaultAmbientFlushSamples
   samplerCapacity = 0
@@ -1156,7 +1156,7 @@ proc startAmbientSampler*(path, hostId, hardwareId: string;
                           capacity = 4096) =
   ## Starts the fixed-cadence sampler for ``path``. An empty path or host
   ## id leaves it inactive, which is how a degraded or disabled store is
-  ## represented. So does an empty ``hardwareId``: from schema 11 every
+  ## represented. So does an empty ``hardwareId``: from schema 12 every
   ## sample names the hardware it was taken on, and a sampler that could
   ## not name it writes none rather than samples no join can qualify.
   acquire(samplerLock)

@@ -118,7 +118,7 @@ proc alienV1(): ExtensionDeclaration =
 
 proc hostHardware(hostId: string): HardwareProfile =
   ## Each fixture host has hardware of its own, so its hardware identity (a
-  ## content address, schema 11) is its own too. The ``profileId`` the
+  ## content address, schema 12) is its own too. The ``profileId`` the
   ## helpers below take is kept as a label only.
   HardwareProfile(cpuModel: "synthetic-" & hostId,
     physicalCores: 4, logicalCores: 8, ramBytes: 1 shl 34, swapBytes: 0,

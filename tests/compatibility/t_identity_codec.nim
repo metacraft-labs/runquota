@@ -73,13 +73,20 @@ suite "DeclareIdentity":
     for cut in 0 ..< whole.len:
       check not decodeDeclareIdentity(whole[0 ..< cut], decoded)
 
-  test "kind 60 is known, and the reserved 58 and 59 are not kinds":
+  test "kind 60 is known, beside the narrowing kinds 58 and 59":
+    # Every kind from 58 to 60 names a message: lease narrowing took 58 and
+    # 59 (`ClientNarrowMinor`), and a refusal of them here would close every
+    # connection that narrows a lease.
     var kind: RqspMessageKind
     check messageKindFromWire(60'u16, kind)
     check kind == rqDeclareIdentity
-    check not messageKindFromWire(58'u16, kind)
-    check not messageKindFromWire(59'u16, kind)
-    check IdentityMinor == 20'u16
+    check messageKindFromWire(58'u16, kind)
+    check kind == rqLeaseNarrow
+    check messageKindFromWire(59'u16, kind)
+    check kind == rqDeclareLeasePlan
+    check not messageKindFromWire(61'u16, kind)
+    check IdentityMinor == 22'u16
+    check IdentityMinor == ClientNarrowMinor + 1'u16
     check RqspProtocolMinor >= IdentityMinor
 
 suite "the finish names its task":

@@ -58,3 +58,22 @@ compare the child's nice with an absolute value instead of with the nice
 they were started at. `t_ambient_load_attribution` refused its CPU-headroom
 precondition in the suite run (host busy 75-88% against a 70% ceiling) and
 passed at both revisions when run alone.
+
+## Also on a second Linux CI host (2026-12-05)
+
+`just test` at runquota `a3dd8a4` (`agents` @ `9314210` plus a lock-only move
+of nim-shm-lease from `909ff16` to `9e1cd2b`; the only source file between
+those two changes is `shm_lease/obsring.nim`, which runquota does not import),
+from an Agent Harbor session, Linux x86_64, under
+`systemd-run --user --scope -p MemoryMax=16G`. Already in the tables above:
+`t_isolated_environment`, `t_inherited_fd_isolation` (both still fail with the
+session's `AH_*`/`RUNQUOTA_*`/`LD_PRELOAD` variables unset and fd 1000 closed,
+because the shim re-injects them), `t_jobserver_command`, `t_run_command`,
+`t_standalone_daemonless_degradation`, and `t_nix_daemon_builds_within_budget`
+(also in `2026-12-02-five-tests-fail-at-the-agents-baseline-on-a-macos-workstation.md`;
+here the test's private nix daemon reset its connection). Two more:
+
+| Test | First failure |
+| --- | --- |
+| `t_session_group_admission` | `update_refused_for_other_uid`: `PREREQUISITE MISSING (a second uid needs both id ranges mapped)`. `unshare --user --map-users=... --map-groups=...` exits non-zero, so this host has no second id range for the user. It fails in every run; the test reports a missing host prerequisite as a failure |
+| `t_private_endpoint_policy` | `a failed real prerequisite unwinds the exact ready daemon fixture`: `cleanedExit was 139` (the cleaning child died of SIGSEGV) and the socket was left behind. Once in the full run; passed in 2 of 2 runs alone |

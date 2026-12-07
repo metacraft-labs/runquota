@@ -40,11 +40,16 @@
 ## `runquota run` or another supervising client), the lease is a SUB-LEASE of
 ## that parent: its slots come out of the parent's grant and never from the
 ## host ledger, so a nested tool cannot queue on the host behind its own
-## parent. Inside a bridge the jobserver itself is the nesting mechanism: the
+## parent. Against a daemon that predates sub-leases it exits 1 unrun and
+## names the upgrade, rather than queue on the host behind that parent.
+## Inside a bridge the jobserver itself is the nesting mechanism: the
 ## bridge removes `RUNQUOTA_PARENT_LEASE` from its command's environment (its
 ## whole width is already out as tokens), and a `runquota jobserver` started
 ## inside another bridge's tree joins that bridge's jobserver, as a recursive
-## make joins its parent's.
+## make joins its parent's. A `runquota run` or `runquota acquire` started
+## there takes its width from the bridge's tokens too, and reports itself
+## under the bridge's lease, which the bridge exports for that alone as
+## `RUNQUOTA_BRIDGE_LEASE` (`bridge_join`).
 ##
 ## A MOVING WIDTH. Against a daemon that negotiates widths, a host lease is
 ## one request for the range MIN..PREF, declared resizable: the daemon may
@@ -141,12 +146,11 @@ when defined(macosx):
   import runquota_host_macos
 import runquota_protocol
 import runquota_cli_support/run_command
+import runquota_cli_support/jobserver_env
+
+export jobserver_env
 
 const
-  JobserverFifoEnvVar* = "RUNQUOTA_JOBSERVER_FIFO"
-    ## Exported to the command: the bridge's FIFO. A nested
-    ## `runquota jobserver` that finds it, and finds `MAKEFLAGS` still naming
-    ## it, joins this jobserver instead of taking a lease of its own.
   JobserverTreeEnvVar* = "RUNQUOTA_JOBSERVER_TREE"
     ## Exported to the command: the FIFO paths of every bridge the command
     ## runs under, outermost first, ':'-separated. A nested bridge appends
@@ -271,22 +275,6 @@ proc bridgeMakeflags*(inherited: string; slots: int; fifoPath: string):
       kept.add word
   result = (if kept.len > 0: " " & kept.join(" ") else: "")
   result.add " -j" & $max(1, slots) & " --jobserver-auth=fifo:" & fifoPath
-
-proc fifoNamedByMakeflags*(makeflags: string): string =
-  ## The FIFO a `MAKEFLAGS` names (its last `--jobserver-auth=fifo:` word,
-  ## which is the one make itself honours), or "".
-  for word in makeflags.splitWhitespace():
-    const prefix = "--jobserver-auth=fifo:"
-    if word.startsWith(prefix):
-      result = word[prefix.len .. ^1]
-
-proc joinsInheritedBridge*(makeflags, bridgeFifo: string): bool =
-  ## Whether this process runs inside another bridge's jobserver: the
-  ## bridge's marker names a FIFO and the `MAKEFLAGS` the tools below it
-  ## pass on still names the same one. A marker alone is not enough -- a
-  ## tool in between may have started its own jobserver, and then that one
-  ## is what this process's implicit token belongs to.
-  bridgeFifo.len > 0 and fifoNamedByMakeflags(makeflags) == bridgeFifo
 
 proc bridgeMakeflagsWindows*(inherited: string; slots: int; semName: string):
     string =
@@ -1307,28 +1295,57 @@ proc acquireBridgeLease(session: var RunQuotaSession;
                         describeFailure: proc(message: string;
                           last: Diagnostic): string;
                         lease: var RunQuotaLease; resizable: var bool;
-                        error: var string;
+                        error: var string; implicitOnly: var bool;
                         notice: QueueNotice = nil): bool =
   ## A sub-lease of the inherited parent when there is a usable one, else a
   ## host lease: one resizable request for the range when the daemon
   ## negotiates widths, otherwise negotiated down the same ladder as
-  ## `runquota run`'s.
+  ## `runquota run`'s. Under a parent and a daemon that predates
+  ## sub-leases, neither: false, with `error` naming the upgrade. Under a
+  ## hidden bridge whose lease cannot hold one slot (`denied`): false with
+  ## `implicitOnly` set, and the caller runs the command on its implicit
+  ## token, as under a nearer jobserver.
   let label = "jobserver " & extractFilename(options.command[0])
   let preferred = preferredWidthFor(RunOptions(minWidth: options.minWidth,
     preferredWidth: options.preferredWidth), statsKey)
-  let parent = parentLeaseFromEnvironment()
+  var parent = parentLeaseFromEnvironment()
+  var hidden = false
+  when defined(posix):
+    # A BRIDGE WHOSE FIFO THIS PROCESS CANNOT SEE (its marker names a path
+    # that is gone): a sub-lease of the bridge's lease first, as a nested
+    # `run` takes one (`bridge_join.hiddenBridgeParent`); the host only
+    # when the daemon says that lease is not live.
+    if parent.isNone and inheritedJobserver().markerGone:
+      parent = bridgeLeaseFromEnvironment()
+      hidden = parent.isSome
+  let parentVar = if hidden: BridgeLeaseEnvVar else: ParentLeaseEnvVar
   if parent.isSome and client.supportsSubLeases():
     try:
+      # MIN clamped to the parent's grant when its supervisor said what
+      # that was; the daemon fits the grant into the range. Under a hidden
+      # bridge, the implicit token only (one slot, no memory), whatever
+      # `--width` and `--mem` say, as a nested `run` asks there: the
+      # bridge's width is already out as tokens.
+      let minMilli =
+        if hidden: 1000'u32
+        else: clampMinToParent(uint32(options.minWidth) * 1000'u32)
+      let preferredMilli =
+        if hidden: 1000'u32
+        else: max(minMilli, uint32(preferred) * 1000'u32)
       lease = session.requestSubLeaseWaiting(parent.get(), label, statsKey,
-        milliCpu(uint32(options.minWidth) * 1000'u32),
-        milliCpu(uint32(preferred) * 1000'u32),
+        milliCpu(minMilli), milliCpu(preferredMilli),
         # Inside the parent's reservation unless the caller says otherwise.
-        bytes(if options.memoryGiven: options.memoryBytes else: 0'u64),
+        bytes(if options.memoryGiven and not hidden: options.memoryBytes
+              else: 0'u64),
         whileQueued = notice.hookFor("a sub-lease of lease " &
-          $parent.get() & " (width " & widthText(options.minWidth,
-          preferred) & ", memory " &
-          (if options.memoryGiven: formatBinaryBytes(options.memoryBytes)
-           else: "within the parent's") & ")"))
+          $parent.get() & (if hidden:
+            " (1000m, no memory: the implicit token of a bridge whose " &
+              "FIFO this process cannot see)"
+          else:
+            " (width " & widthText(options.minWidth, preferred) &
+              ", memory " &
+              (if options.memoryGiven: formatBinaryBytes(options.memoryBytes)
+               else: "within the parent's") & ")")))
       if options.verbose:
         say("runquota jobserver: sub-lease " & $lease.id.value &
           " of parent lease " & $parent.get())
@@ -1336,16 +1353,27 @@ proc acquireBridgeLease(session: var RunQuotaSession;
     except RunQuotaClientError as refusal:
       if client.lastDiagnostic.code != diagInvalidArgument:
         error = describeFailure(refusal.msg, client.lastDiagnostic)
+        if hidden:
+          # A HIDDEN BRIDGE WHOSE LEASE CANNOT HOLD ONE SLOT: a client that
+          # saw its FIFO would run on its implicit token, so this one does
+          # too, never asking the host. One line, as `run` and `acquire`
+          # say it.
+          implicitOnly = true
+          error = parentVar & "=" & $parent.get() & " cannot hold one " &
+            "slot (" & refusal.msg & "); running the command on the " &
+            "implicit token"
         return false
       # THE PARENT IS UNUSABLE -- stale, ended, or another user's. There is
       # nothing to wait behind, so the host is the right place to ask; a
       # leftover variable must not make the command unrunnable.
-      say("runquota jobserver: " & ParentLeaseEnvVar & "=" &
+      say("runquota jobserver: " & parentVar & "=" &
         $parent.get() & " cannot be used (" & refusal.msg &
         "); taking a host lease")
   elif parent.isSome:
-    say("runquota jobserver: the daemon predates sub-leases; " &
-      "taking a host lease although " & ParentLeaseEnvVar & " is set")
+    # NEVER A HOST LEASE UNDER A PARENT: it would wait behind the parent's
+    # own reservation. The caller says this and exits 1 unrun.
+    error = client.subLeaseUpgradeRefusal(parent.get())
+    return false
   var lastError = ""
   if client.supportsNegotiatedWidths():
     # ONE REQUEST FOR THE RANGE, RESIZABLE: the daemon grants the widest
@@ -1525,11 +1553,22 @@ proc runJobserverVerb(args: seq[string];
       " from the command line: an explicit width overrides the jobserver")
 
   when defined(posix):
-    if joinsInheritedBridge(getEnv("MAKEFLAGS"),
-        getEnv(JobserverFifoEnvVar)):
+    let inherited = inheritedJobserver()
+    if inherited.fifo.len > 0:
       if options.verbose:
         say("runquota jobserver: joining the jobserver at " &
           getEnv(JobserverFifoEnvVar))
+      return execInPlace(command)
+    if inherited.nearer:
+      # INSIDE A BRIDGE'S TREE, UNDER A NEARER JOBSERVER (a sub-make run
+      # with its own `-jN`): this process's implicit token is that
+      # jobserver's, and the bridge's whole width is out as tokens. The
+      # command runs on the implicit token, `MAKEFLAGS` still naming the
+      # nearer jobserver, as a recursive make joins its parent's. Asking the
+      # host from here would wait behind the bridge for ever.
+      if options.verbose:
+        say("runquota jobserver: inside a jobserver bridge, under a " &
+          "nearer jobserver: running the command on the implicit token")
       return execInPlace(command)
 
     let statsKey =
@@ -1562,8 +1601,14 @@ proc runJobserverVerb(args: seq[string];
       # (`pressure-reports`, off by default).
       pressure = startSingleCommandPressure()
       pressure.noteRequested()
+      var implicitOnly = false
       if not acquireBridgeLease(session, client, options, statsKey,
-          describeFailure, lease, resizable, error, notice):
+          describeFailure, lease, resizable, error, implicitOnly, notice):
+        if implicitOnly:
+          say("runquota jobserver: " & error)
+          session.closeSession()
+          client.close()
+          return execInPlace(command)
         say("runquota jobserver: " & error)
         return 1
       pressure.reportGranted(session)
@@ -1594,7 +1639,11 @@ proc runJobserverVerb(args: seq[string];
       JobserverFifoEnvVar & "=" & fifo.path,
       JobserverTreeEnvVar & "=" & treeWith(getEnv(JobserverTreeEnvVar),
         fifo.path),
-      WidthEnvVar & "=" & $slots, StatsKeyEnvVar & "=" & statsKey]
+      WidthEnvVar & "=" & $slots, StatsKeyEnvVar & "=" & statsKey,
+      # The bridge's own lease, for a nested `runquota run` or `acquire`
+      # that joins it to report under; never `RUNQUOTA_PARENT_LEASE`
+      # (removed below), since the bridge's width is out as tokens.
+      BridgeLeaseEnvVar & "=" & lease.parentLeaseValue()]
     if options.verbose:
       say("runquota jobserver: lease " & $lease.id.value &
         " width " & $slots & ", " & $fifo.served & " tokens at " & fifo.path &
@@ -1645,7 +1694,7 @@ proc runJobserverVerb(args: seq[string];
         createProcessGroup = leader)
       # The bridge's whole width is out as tokens: a sub-lease of its lease
       # would count the same slots twice (see the module header).
-      spec.unsetEnv = @[ParentLeaseEnvVar]
+      spec.unsetEnv = @[ParentLeaseEnvVar, ParentCpuMilliEnvVar]
       # Below admission: the tree runs in its session group's cgroup where
       # this host allows it; a bridge inside a parent lease's tree stays
       # where its parent put it (`runquota_exec.treePlacement`).
@@ -1841,8 +1890,9 @@ proc runJobserverVerb(args: seq[string];
         options.project, options.entryPoint)
       pressure = startSingleCommandPressure()
       pressure.noteRequested()
+      var implicitOnly = false
       if not acquireBridgeLease(session, client, options, statsKey,
-          describeFailure, lease, resizable, error, notice):
+          describeFailure, lease, resizable, error, implicitOnly, notice):
         say("runquota jobserver: " & error)
         return 1
       pressure.reportGranted(session)
@@ -1871,7 +1921,11 @@ proc runJobserverVerb(args: seq[string];
     let makeflags = bridgeMakeflagsWindows(getEnv("MAKEFLAGS"), slots, sem.name)
     let env = @["MAKEFLAGS=" & makeflags, "CARGO_MAKEFLAGS=" & makeflags,
       JobserverSemaphoreEnvVar & "=" & sem.name,
-      WidthEnvVar & "=" & $slots, StatsKeyEnvVar & "=" & statsKey]
+      WidthEnvVar & "=" & $slots, StatsKeyEnvVar & "=" & statsKey,
+      # The bridge's own lease, for a nested `runquota run` or `acquire`
+      # that joins it to report under; never `RUNQUOTA_PARENT_LEASE`
+      # (removed below), since the bridge's width is out as tokens.
+      BridgeLeaseEnvVar & "=" & lease.parentLeaseValue()]
     if options.verbose:
       say("runquota jobserver: lease " & $lease.id.value &
         " width " & $slots & ", " & $sem.served & " tokens via semaphore " &
@@ -1892,7 +1946,7 @@ proc runJobserverVerb(args: seq[string];
         createProcessGroup = false)
       # The bridge's whole width is out as tokens: a sub-lease of its lease
       # would count the same slots twice (see the module header).
-      spec.unsetEnv = @[ParentLeaseEnvVar]
+      spec.unsetEnv = @[ParentLeaseEnvVar, ParentCpuMilliEnvVar]
       # No cgroups on Windows: the root only says placement is off.
       let capMode = launcherMemoryCapMode(options.statsKey.len > 0,
         launcherCgroupRoot())

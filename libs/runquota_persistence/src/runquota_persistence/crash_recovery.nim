@@ -90,7 +90,7 @@
 ## written before it. A record without the mark holds no child identity and
 ## is released on reload. The daemon commits before it answers `LeaseRunning`.
 
-import std/[os, strutils, sysrand, times]
+import std/[os, sets, strutils, sysrand, tables, times]
 
 from runquota_core/types import IoClass, LeasePurpose, PriorityClass
 
@@ -116,11 +116,17 @@ const
   LeaseFileFormatVersion* = 1'u32
     ## The newest header format this build writes and reads. Every older one
     ## must stay readable.
-  LeaseRecordVersion* = 1'u32
-    ## The newest record format this build writes and reads.
+  LeaseRecordVersion* = 2'u32
+    ## The newest record format this build writes and reads. Version 2
+    ## appends a lease's ORIGIN (the daemon run and lease id it was granted
+    ## under, kept across every restart) and, for a sub-lease, its parent's
+    ## lease id in the same file. Version 1 records stay readable.
   HeaderSize* = 256
   SlotSize* = 512
   RecordFixedSizeV1* = 96
+  RecordFixedSizeV2* = 128
+    ## Version 1's fixed part plus `SlotOffOriginRun`, `SlotOffOriginLease`,
+    ## `SlotOffParentLease` and 8 reserved bytes.
   DefaultLeaseSlots* = 4096
     ## Records the daemon's file holds: one per granted host lease. A grant
     ## that finds no free slot waits as one that does not fit the budget
@@ -173,6 +179,10 @@ const
   SlotOffProcessCount = 84
   SlotOffVarLength = 88
   SlotOffFlags = 92
+  # Version 2.
+  SlotOffOriginRun = 96
+  SlotOffOriginLease = 104
+  SlotOffParentLease = 112
   ChecksumFrom = 16
 
 type
@@ -201,9 +211,18 @@ type
     label*: string
     pools*: seq[PoolCharge]
     flags*: uint32
+    originRunId*: uint64
+    originLeaseId*: uint64
+      ## Version 2: the daemon run and lease id the lease was GRANTED under,
+      ## which every `RUNQUOTA_PARENT_LEASE` naming it carries. Kept as found
+      ## across restarts. Both 0 in a version-1 record.
+    parentLeaseId*: uint64
+      ## Version 2: for a sub-lease, its parent's lease id IN THIS FILE (the
+      ## writing run's numbering); 0 for a host lease and in version 1.
     recordVersion*: uint32
-      ## The version the record was READ at (a reload); writes always use
-      ## `LeaseRecordVersion`.
+      ## The version the record was READ at (a reload). A write uses
+      ## `LeaseRecordVersion`, unless this is 1: then the version-1 layout
+      ## is written, without the version-2 fields (compatibility tests).
 
   LeaseFileVerdict* = enum
     lfvAbsent      ## no file: nothing to charge
@@ -296,14 +315,17 @@ proc takeString(buf: string; at: var int; last: int;
   at += n
   true
 
-proc parseRecordV1(buf: string; s, slotSize: int; index: int;
-                   record: var LeaseRecord; problem: var string): bool =
-  ## Read a committed version-1 record (or a later version's version-1
-  ## prefix). False with `problem` when it fails validation.
+proc parseRecord(buf: string; s, slotSize: int; index: int;
+                 record: var LeaseRecord; problem: var string): bool =
+  ## Read a committed record of `record.recordVersion` (1 or 2; a later
+  ## version's known prefix would read the same way). False with `problem`
+  ## when it fails validation.
+  let minimum =
+    if record.recordVersion >= 2'u32: RecordFixedSizeV2 else: RecordFixedSizeV1
   let fixedSize = int(buf.getU32(s + SlotOffFixedSize))
-  if fixedSize < RecordFixedSizeV1 or fixedSize > slotSize:
+  if fixedSize < minimum or fixedSize > slotSize:
     problem = "slot " & $index & ": fixed size " & $fixedSize &
-      " is outside " & $RecordFixedSizeV1 & ".." & $slotSize
+      " is outside " & $minimum & ".." & $slotSize
     return false
   let stored = buf.getU64(s + SlotOffChecksum)
   if stored != checksumOf(buf, s, slotSize):
@@ -337,6 +359,10 @@ proc parseRecordV1(buf: string; s, slotSize: int; index: int;
   record.priority = PriorityClass(priority)
   record.processCount = buf.getU32(s + SlotOffProcessCount)
   record.flags = buf.getU32(s + SlotOffFlags)
+  if record.recordVersion >= 2'u32:
+    record.originRunId = buf.getU64(s + SlotOffOriginRun)
+    record.originLeaseId = buf.getU64(s + SlotOffOriginLease)
+    record.parentLeaseId = buf.getU64(s + SlotOffParentLease)
   # THE STRING REGION, every read bounded by its declared length.
   let first = s + fixedSize
   let last = first + varLength
@@ -421,7 +447,7 @@ proc parseLeaseFile*(buf: string; currentBoot: uint64): LeaseFileLoad =
         return
       var record = LeaseRecord(recordVersion: version)
       var problem = ""
-      if not parseRecordV1(buf, s, slotSize, i, record, problem):
+      if not parseRecord(buf, s, slotSize, i, record, problem):
         result.refused(problem)
         return
       result.records.add(record)
@@ -525,10 +551,15 @@ when leaseFileSupported:
     ## while the slot is NOT committed (free or taken), so a reader can never
     ## take a half-written record for a committed one.
     let s = slotStart(slot)
+    # Version 1 only when asked for (a compatibility test writing what an
+    # older daemon wrote); every other write is the current version.
+    let version =
+      if record.recordVersion == 1'u32: 1'u32 else: LeaseRecordVersion
+    let fixedSize = if version == 1'u32: RecordFixedSizeV1 else: RecordFixedSizeV2
     zeroMem(addr base[s + ChecksumFrom], SlotSize - ChecksumFrom)
     storeU32Relaxed(base, s + SlotOffCharge, record.cpuMilli)
-    storeU32Relaxed(base, s + SlotOffRecordVersion, LeaseRecordVersion)
-    storeU32Relaxed(base, s + SlotOffFixedSize, uint32(RecordFixedSizeV1))
+    storeU32Relaxed(base, s + SlotOffRecordVersion, version)
+    storeU32Relaxed(base, s + SlotOffFixedSize, uint32(fixedSize))
     storeU64Relaxed(base, s + SlotOffLeaseId, record.leaseId)
     storeU64Relaxed(base, s + SlotOffSessionId, record.sessionId)
     storeU64Relaxed(base, s + SlotOffChildPid, record.childPid)
@@ -541,12 +572,16 @@ when leaseFileSupported:
     base[s + SlotOffPurpose] = uint8(ord(record.purpose))
     base[s + SlotOffPriority] = uint8(ord(record.priority))
     storeU32Relaxed(base, s + SlotOffProcessCount, record.processCount)
+    if version >= 2'u32:
+      storeU64Relaxed(base, s + SlotOffOriginRun, record.originRunId)
+      storeU64Relaxed(base, s + SlotOffOriginLease, record.originLeaseId)
+      storeU64Relaxed(base, s + SlotOffParentLease, record.parentLeaseId)
     # THE STRING REGION. The machine id and the class decide where the
     # charge lands, so they always fit (`fitsRecord` is checked first); the
     # label is shortened, and named pools are dropped (flagged) only when
     # they cannot all fit -- a reloaded lease then charges its machine but
     # not those pools, which is said in the flags rather than hidden.
-    let room = SlotSize - RecordFixedSizeV1
+    let room = SlotSize - fixedSize
     var flags = record.flags and not (FlagLabelTruncated or FlagPoolsDropped)
     var poolBytes = 2
     for pool in record.pools:
@@ -561,7 +596,7 @@ when leaseFileSupported:
     if label.len > max(0, labelRoom):
       label.setLen(max(0, labelRoom))
       flags = flags or FlagLabelTruncated
-    var v = s + RecordFixedSizeV1
+    var v = s + fixedSize
     for text in [record.machineId, record.className, label]:
       storeU16(base, v, uint16(text.len))
       v += 2
@@ -583,10 +618,71 @@ when leaseFileSupported:
       storeU16(base, v, 0'u16)
       v += 2
     storeU32Relaxed(base, s + SlotOffVarLength,
-      uint32(v - (s + RecordFixedSizeV1)))
+      uint32(v - (s + fixedSize)))
     storeU32Relaxed(base, s + SlotOffFlags, flags)
     storeU64Relaxed(base, s + SlotOffChecksum,
       fnv1a64(base, s + ChecksumFrom, s + SlotSize))
+
+proc subLeaseTreeTops*(records: openArray[LeaseRecord]): HashSet[int] =
+  ## The INDICES of the records whose parent link a reload CUTS, making them
+  ## host leases: the TOP of each broken subtree. A record's parent is named
+  ## by id in the same file; a chain that never reaches a host record
+  ## (parent 0) is broken either by a parent that is not in the file -- the
+  ## record naming it is the top -- or by a cycle, whose lowest id is the top
+  ## (a record that is its own parent is a cycle of one). Every other record
+  ## keeps its parent, so what is below a top stays its sub-lease and the
+  ## same capacity is charged once.
+  ##
+  ## A DUPLICATED ID names its first copy: a parent link to it, and the
+  ## walk, follow that copy, and every later copy is a top, charged as a
+  ## host lease of its own. A reload may then charge too much, never too
+  ## little, and no lookup by id can miss.
+  ##
+  ## ONE PASS, LINEAR in the number of records: each record is visited once,
+  ## in a three-state walk (unvisited, on the current path, done). A path
+  ## that meets a done record, a host record or a missing parent ends; one
+  ## that meets a record on itself has found a cycle. Walking every record's
+  ## chain afresh was quadratic: a 4095-record cycle took seconds to load.
+  const OnPath = 1'u8
+  const Done = 2'u8
+  var indexOf = initTable[uint64, int](max(4, records.len * 2))
+  for i, record in records:
+    if indexOf.hasKey(record.leaseId):
+      result.incl(i)
+    else:
+      indexOf[record.leaseId] = i
+  var state = newSeq[uint8](records.len)
+  var path: seq[int] = @[]
+  for first in 0 ..< records.len:
+    if state[first] != 0'u8 or first in result:
+      continue
+    path.setLen(0)
+    var at = first
+    while true:
+      if state[at] == Done:
+        break
+      if state[at] == OnPath:
+        # A cycle: the members are the path from `at` to its end; the top is
+        # the lowest lease id among them.
+        var top = at
+        var i = path.high
+        while path[i] != at:
+          if records[path[i]].leaseId < records[top].leaseId:
+            top = path[i]
+          dec i
+        result.incl(top)
+        break
+      state[at] = OnPath
+      path.add(at)
+      let parent = records[at].parentLeaseId
+      if parent == 0'u64:
+        break
+      if not indexOf.hasKey(parent):
+        result.incl(at)
+        break
+      at = indexOf[parent]
+    for index in path:
+      state[index] = Done
 
 proc fitsRecord*(record: LeaseRecord): bool =
   ## Whether the record's machine id and class fit a slot, which is what
@@ -594,7 +690,7 @@ proc fitsRecord*(record: LeaseRecord): bool =
   ## charge nothing on reload. Every machine id and class the daemon accepts
   ## is far shorter; a false here is reported, not truncated.
   2 + record.machineId.len + 2 + record.className.len + 2 + 2 <=
-    SlotSize - RecordFixedSizeV1
+    SlotSize - RecordFixedSizeV2
 
 proc leaseFileSegmentSize*(slotCount: int): int =
   let raw = HeaderSize + slotCount * SlotSize

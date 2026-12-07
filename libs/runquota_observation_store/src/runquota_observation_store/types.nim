@@ -82,7 +82,7 @@ type
     cpuShareGroup*: string
 
   HardwareIdentityRow* = object
-    ## One ``hardware_identities`` row (schema 11): a machine's hardware,
+    ## One ``hardware_identities`` row (schema 12): a machine's hardware,
     ## recorded once whatever host has it, under its content address
     ## ``hardwareId`` (= ``profileHash(hardware)``). No host and no
     ## validity interval: which hardware a host had is ``host_hardware``.
@@ -90,7 +90,7 @@ type
     hardware*: HardwareProfile
 
   HostHardwareRow* = object
-    ## One (host, hardware) pair a host has had (schema 11). Never closed
+    ## One (host, hardware) pair a host has had (schema 12). Never closed
     ## in place: a host that changes hardware gains a pair, and which pair
     ## is current is known only to the daemon, which detects it.
     hostId*: string
@@ -98,7 +98,7 @@ type
     firstSeenAtUnixMillis*: int64
 
   RepositoryRow* = object
-    ## One ``repositories`` row (schema 11). ``canonicalRemote`` is the
+    ## One ``repositories`` row (schema 12). ``canonicalRemote`` is the
     ## remote canonicalized by rule version 1 (``runquota_core``
     ## ``identity_ids``), ``local:<root commit>``, or empty for the empty
     ## repository.
@@ -106,7 +106,7 @@ type
     canonicalRemote*: string
 
   TaskRow* = object
-    ## One ``tasks`` row (schema 11): the client's stable name for a task,
+    ## One ``tasks`` row (schema 12): the client's stable name for a task,
     ## of a kind, in a repository.
     taskId*: string
     repositoryId*: string
@@ -114,7 +114,7 @@ type
     name*: string
 
   ProjectRow* = object
-    ## One ``projects`` row (schema 11).
+    ## One ``projects`` row (schema 12).
     projectId*: string
     name*: string
 
@@ -145,7 +145,7 @@ type
     droppedObservations*: int64
     project*: Option[string]
       ## The session's project NAME. Written as ``runs.project_id`` (schema
-      ## 11), with an insert-or-ignore of its ``projects`` row; read back
+      ## 12), with an insert-or-ignore of its ``projects`` row; read back
       ## through that row. ``none``: not declared.
     entryPoint*: Option[string]
       ## Sizing declarations of the session (schema 8). ``none``: not
@@ -153,12 +153,17 @@ type
     projectId*: Option[string]
       ## ``runs.project_id`` as read back. Ignored on write, where the id
       ## is computed from ``project``.
+    ownerUid*: Option[int64]
+      ## The owner of the session that registered the run (schema 11),
+      ## from peer credentials, never client-declared. ``none`` (NULL, never
+      ## 0) where the transport reported none. A run has one whether or not
+      ## it has executions.
 
   ExecutionRow* = object
     executionId*: string
     hostId*: string
     hardwareId*: Option[string]
-      ## The hardware identity current when this ran (schema 11; it
+      ## The hardware identity current when this ran (schema 12; it
       ## replaced ``host_profile_id``). Stamped by the daemon, never taken
       ## from a client. ``none`` exactly where no profile was known; such a
       ## row is excluded from estimates.
@@ -207,7 +212,7 @@ type
       ## MiB per interval, at most 256.
     task*: Option[TaskIdentity]
       ## The task this execution ran, as declared on its connection
-      ## (schema 11). On write it sets ``executions.task_id`` and carries
+      ## (schema 12). On write it sets ``executions.task_id`` and carries
       ## the task's and its repository's insert-or-ignore in the same queue
       ## entry. ``none``: no task declared; the row is keyed by its stats
       ## key alone.
@@ -237,7 +242,7 @@ type
     foreignRssBytes*: int64
     hardwareId*: Option[string]
       ## The daemon's hardware identity when it took the sample (schema
-      ## 11). ``none`` only on a sample written before version 11: the
+      ## 12). ``none`` only on a sample written before version 12: the
       ## writer refuses a new one without it.
 
   ExtensionRegistryRow* = object

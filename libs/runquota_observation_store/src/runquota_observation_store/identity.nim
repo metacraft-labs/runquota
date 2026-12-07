@@ -67,16 +67,35 @@ const hostIdPrefix* = "host-"
 const
   hostIdentityFileName = "host-id"
   observationDbFileName* = "observations.sqlite3"
-    ## The default store file, kept in the SAME host-wide directory as the
-    ## identity file. Both are host state, both are daemon-owned, and both
-    ## are provisioned by the same install step, so an operator who has to
-    ## relocate one has to relocate the other — one decision rather than
-    ## two paths that can silently disagree.
+    ## The default store file's name, inside `observationDbDirName` below
+    ## -- itself inside the SAME host-wide directory as the identity
+    ## file.
     ##
     ## This does NOT put the identity inside a database *directory*, which
-    ## is what the module comment above forbids: the store is one file
-    ## beside the identity file, so copying, merging or discarding a store
-    ## never carries the machine's identity with it.
+    ## is what the module comment above forbids: the identity file stays
+    ## directly in the host-wide directory, one level above the store's
+    ## own, so copying, merging or discarding a store never carries the
+    ## machine's identity with it.
+  observationDbDirName* = "observations"
+    ## The store's OWN subdirectory, which `runquota_daemon`'s
+    ## `narrowStoreDirectory` creates BORN NARROW (an inheritable,
+    ## owner-and-`LocalSystem`-only DACL on Windows) when it does not yet
+    ## exist. Before this existed, the store lived directly IN the
+    ## host-wide directory -- the SAME directory `hostStateDirectoryRefusal`
+    ## verifies and, on an untrusted host, refuses rather than repairs.
+    ## A directory that check has already judged is not one anything else
+    ## may then narrow (narrowing it would erase the evidence the refusal
+    ## exists to act on); only a directory NOTHING has judged yet -- one
+    ## this subdirectory's own creation makes true even on an
+    ## ALREADY-PROVISIONED host -- is safe to create narrow. The identity
+    ## file is deliberately NOT moved here: see `observationDbFileName`'s
+    ## own comment.
+    ##
+    ## `legacyObservationDbBeside` is the pre-subdirectory path (the store
+    ## directly beside the identity file): an already-provisioned host
+    ## upgrading to this layout has its existing store there, and
+    ## `runquota_daemon.migrateLegacyObservationDb` moves it into this
+    ## subdirectory once, on first start after the upgrade.
   # HOST-WIDE AND DAEMON-OWNED, not per-user.
   #
   # `runquotad` is one daemon per host, so `host_id` identifies the MACHINE
@@ -213,6 +232,19 @@ proc observationDbBeside*(hostIdentityFile: string): string =
   ## Reads no environment, for the reason ``defaultHostIdentityFile``
   ## gives: a per-user override reintroduces per-user divergence into
   ## host-wide state.
+  let file =
+    if hostIdentityFile.len > 0: hostIdentityFile else: defaultHostIdentityFile()
+  let directory = file.parentDir
+  if directory.len == 0:
+    return observationDbDirName / observationDbFileName
+  directory / observationDbDirName / observationDbFileName
+
+proc legacyObservationDbBeside*(hostIdentityFile: string): string =
+  ## Where ``observationDbBeside`` put the store before
+  ## ``observationDbDirName`` existed: directly beside the identity file,
+  ## not in a subdirectory of its own. An already-provisioned host's
+  ## store is still here on its first start after the upgrade;
+  ## ``runquota_daemon.migrateLegacyObservationDb`` is what moves it.
   let file =
     if hostIdentityFile.len > 0: hostIdentityFile else: defaultHostIdentityFile()
   let directory = file.parentDir

@@ -1,4 +1,4 @@
-## Host identity and hardware identities (schema 11).
+## Host identity and hardware identities (schema 12).
 ##
 ## No mocks. Every assertion below runs against a real SQLite database in
 ## a temporary directory, through the same entry points the daemon calls,

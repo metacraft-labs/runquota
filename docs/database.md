@@ -89,7 +89,18 @@ threads, and both exist so that nothing on the lease path waits for IO:
   Each loss is also charged to its run: the queue refusing a row, a batch
   rolled back, a `LeaseFinished` refused as contradictory, and a lease
   released or reclaimed while its execution was still running. One
-  execution is charged once, however many of those happen to it. A `runs` row is written when its
+  execution is charged once, however many of those happen to it. A `runs`
+  row is not lost that way: every later execution of the run names it, and
+  `executions`' foreign key to `runs` would refuse each one and its whole
+  batch with it. A `runs` row the queue refuses is owed by the daemon and
+  offered again ahead of the run's next row, and an execution whose run is
+  still owed its row is not queued at all (it is counted dropped and charged
+  to the run). A `runs` row rolled back with its batch goes back to the
+  front of the writer's next pass, for up to five passes, and is then
+  handed back to the daemon, which owes it again. It is counted dropped
+  only when its run ends without it; `run_rows_owed` in
+  `runquota observations --json` says how many runs are owed theirs now. A
+  `runs` row is written when its
   session registers and never changes, so when the session ends the daemon
   writes the run's **end record** (`run_ends`, schema version 10): the
   count, and `degraded` when it is not 0. A run's verdict is the two rows
@@ -191,7 +202,7 @@ closes nothing, so already-written `executions` keep pointing at the hardware
 that was current when they ran, and hardware that comes back returns to its
 earlier id.
 
-### The identity chain (schema version 11)
+### The identity chain (schema version 12)
 
 Hardware, a repository, a task and a project are each a row of their own,
 written once and referenced by id from every event, so no event repeats an
@@ -261,15 +272,17 @@ aggregate groups by (`host_id`, `hardware_id`); nothing pools two hosts'
 rows. `runquota profile` and `runquota sizing` write a profile as
 `<host_id>/<hardware_id>`.
 
-**Migrating to version 11** fills the hardware rows from the old profiles,
+**Migrating to version 12** fills the hardware rows from the old profiles,
 gives each execution its profile's hash (NULL when it had no profile, or when
 its profile row was missing; that count is kept in `store_metadata` under
-`v11_unresolved_hardware`), turns each run's project name into a `projects`
-row (a name that is empty or longer than 256 bytes, which version 10 did not
+`v12_unresolved_hardware`), turns each run's project name into a `projects`
+row (a name that is empty or longer than 256 bytes, which version 11 did not
 bound, leaves the run with no project, counted under
-`v11_unrecorded_projects`), keeps old ambient samples with a NULL `hardware_id`, and drops the old
+`v12_unrecorded_projects`), keeps old ambient samples with a NULL `hardware_id`, and drops the old
 profile table. `runs` and `executions` are rebuilt in place, as version 9
-rebuilt `executions`. It is one transaction: a failure leaves version 10.
+rebuilt `executions`; the rebuilt `runs` keeps its `owner_uid` and the
+version-11 triggers on it. It is one transaction: a failure leaves
+version 11.
 
 Two detection notes. `swap_bytes` is recorded at whole-GiB granularity because
 macOS has no configured swap size — the dynamic pager grows swap files on
@@ -348,6 +361,9 @@ Two consequences, stated rather than discovered:
   during verification is judged against the owners seen by this daemon only;
   an owner-id collision with an owner recorded by an EARLIER daemon is refused
   from the moment the store is installed, not before.
+- **An owner first seen during verification is recorded when the store is
+  installed.** Its `users` row is queued then, ahead of any execution its
+  still-open connection can finish (see "users" above).
 - **A shutdown during verification waits for the check.** The check running
   on its thread is not interrupted; the daemon joins the thread before it
   stops the writer threads that thread starts.
@@ -406,6 +422,20 @@ principal first connects, queued on the observation writer ahead of every row
 that principal's leases can produce. The name is resolved on the connection's
 own worker **before** the daemon-wide lock, because resolution can block on
 NSS/LDAP or a domain controller.
+
+**An owner first seen while capture is off still gets its row.** A Hello
+answered before capture is on — most often while the store is still being
+verified (see "When the endpoint appears") — cannot write anything, but the
+daemon remembers the principal and the name it resolved to. When the store is
+installed it queues the row for every such owner, and it checks again ahead of
+every execution it queues, so a connection opened before capture and used
+after it does not have its executions refused by `executions_owner_is_a_user`.
+A row the writer refused at the door is owed in the same way and queued again
+ahead of that owner's next execution. A row that was queued and then rolled
+back with its batch (a lock held past the busy timeout, a full disk) is not
+lost with it: the writer puts it back at the front of its next pass, for up
+to five passes, and only then counts it in `owner_records_lost` and hands the
+owner back to the daemon, which owes it a row again.
 
 **Renames.** The key is stable across a rename — a uid or a SID does not change
 when an account's name does — but the stored name can go stale. When the name
@@ -769,6 +799,10 @@ reason: an advisory subsystem may not take out a machine's build capacity.
 reports whether
 capture is on, which store is open, how many in-flight client reports were
 accepted and refused, and how many rows were dropped or failed to write.
+A batch the store refused is counted in `write_failures`, and the reason
+SQLite gave for the latest one is `last_write_error` (empty while
+`write_failures` is 0); the first such failure is also printed on the
+daemon's stdout, once.
 
 ## Reading it back
 

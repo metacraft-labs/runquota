@@ -58,7 +58,8 @@ jobs:
         uses: DeterminateSystems/magic-nix-cache-action@main
 
       # The book's `just test` (docs/book-isonim/Justfile): the content-graph
-      # suite, the retired-async-API gate, the build and the dev-server suite,
+      # suite, the retired-async-API gate, a compile check of the server-side
+      # render entry, the build and the dev-server suite,
       # in the book's flake shell, against the committed
       # docs/book-isonim/flake.lock (--no-update-lock-file).
       - name: Run the book's tests

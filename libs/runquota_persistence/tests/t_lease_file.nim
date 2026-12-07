@@ -8,7 +8,7 @@
 ## siblings; this file pins the module's own contract, case by case, on a
 ## real file in a scratch directory. NO MOCKS.
 
-import std/[os, strutils, tempfiles, unittest]
+import std/[monotimes, os, sets, strutils, tempfiles, times, unittest]
 
 import runquota_core/types
 import runquota_persistence/crash_recovery
@@ -152,7 +152,7 @@ when leaseFileSupported:
       let good = readFile(path)
       # A byte of the label changed after the checksum.
       var bytes = good
-      let at = HeaderSize + RecordFixedSizeV1 + 2 + "local".len + 2 + "ci".len +
+      let at = HeaderSize + RecordFixedSizeV2 + 2 + "local".len + 2 + "ci".len +
         2
       bytes[at] = char(ord(bytes[at]) xor 1)
       writeFile(path, bytes)
@@ -211,6 +211,89 @@ when leaseFileSupported:
         check load.verdict == lfvRead
         check load.records[0].cpuMilli == charge
       file.close()
+
+    test "a record carries its origin and its parent's id":
+      # Record version 2: the run and lease id the lease was GRANTED under
+      # (what a `RUNQUOTA_PARENT_LEASE` naming it carries, kept across every
+      # restart), and for a sub-lease its parent's id in the same file.
+      let path = dir / "leases"
+      var file = createLeaseFile(path, 7, [], slotCount = 4)
+      var record = sampleRecord(4)
+      record.originRunId = 0xABCDEF'u64
+      record.originLeaseId = 41
+      record.parentLeaseId = 3
+      let slot = file.takeSlot(4)
+      file.commitSlot(slot, record)
+      file.close()
+      let load = loadLeaseFile(path)
+      check load.verdict == lfvRead
+      check load.records.len == 1
+      let got = load.records[0]
+      check got.recordVersion == LeaseRecordVersion
+      check LeaseRecordVersion >= 2'u32
+      check got.originRunId == 0xABCDEF'u64
+      check got.originLeaseId == 41'u64
+      check got.parentLeaseId == 3'u64
+      check got.label == record.label and got.pools == record.pools
+
+    test "a version-1 record, written before origins, still reads":
+      # A file an older daemon left: the record has no origin and no parent,
+      # which the daemon reloads as before (a host lease whose origin is the
+      # previous run and the record's id).
+      let path = dir / "leases"
+      var file = createLeaseFile(path, 7, [], slotCount = 4)
+      var old = sampleRecord(9)
+      old.originRunId = 0xFFFF'u64   # not written in version 1
+      old.parentLeaseId = 2          # not written in version 1
+      old.recordVersion = 1
+      let slot = file.takeSlot(9)
+      file.commitSlot(slot, old)
+      file.close()
+      let load = loadLeaseFile(path)
+      check load.verdict == lfvRead
+      check load.records.len == 1
+      let got = load.records[0]
+      check got.recordVersion == 1'u32
+      check got.originRunId == 0'u64
+      check got.originLeaseId == 0'u64
+      check got.parentLeaseId == 0'u64
+      var want = sampleRecord(9)
+      want.recordVersion = 1
+      check got == want
+
+    test "a broken lease tree is cut at its top, in one linear pass":
+      # `subLeaseTreeTops`: the indices of the records whose parent link the
+      # next daemon cuts, making them host leases -- the one whose parent is
+      # missing, the lowest id of each cycle (a self-parent is a cycle of
+      # one), and every copy of a duplicated id after the first. Everything
+      # else keeps its parent.
+      proc rec(id, parent: uint64): LeaseRecord =
+        LeaseRecord(leaseId: id, parentLeaseId: parent)
+      check subLeaseTreeTops([rec(1, 0), rec(2, 1), rec(3, 2)]).len == 0
+      check subLeaseTreeTops([rec(7, 7)]) == toHashSet([0])
+      check subLeaseTreeTops([rec(11, 99), rec(12, 11), rec(13, 12)]) ==
+        toHashSet([0])
+      check subLeaseTreeTops([rec(5, 6), rec(6, 4), rec(4, 5), rec(8, 4)]) ==
+        toHashSet([2])
+      # DUPLICATE IDS: every copy after the first is a top, so each is
+      # charged as a host lease of its own (a reload may charge too much,
+      # never too little) and no lookup by id can miss.
+      check subLeaseTreeTops([rec(5, 99), rec(5, 0)]) == toHashSet([0, 1])
+      check subLeaseTreeTops([rec(5, 5), rec(5, 0)]) == toHashSet([0, 1])
+      check subLeaseTreeTops([rec(1, 0), rec(2, 1), rec(2, 1)]) ==
+        toHashSet([2])
+      # A file the size of the default one, all of it a single cycle: the
+      # walk is memoized, so this takes milliseconds. (Walking each
+      # record's chain afresh took seconds: n^2 steps.)
+      var cycle: seq[LeaseRecord] = @[]
+      for id in 1'u64 .. 4095'u64:
+        cycle.add rec(id, (id mod 4095'u64) + 1'u64)
+      let started = getMonoTime()
+      let tops = subLeaseTreeTops(cycle)
+      let elapsed = getMonoTime() - started
+      echo "4095-record cycle: ", elapsed.inMicroseconds, " us"
+      check tops == toHashSet([0])
+      check elapsed < initDuration(milliseconds = 250)
 
     test "a run identifier is never 0, and two runs differ":
       let a = newRunId()

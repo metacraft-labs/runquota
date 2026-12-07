@@ -542,6 +542,16 @@ type
       ## lease file name the client itself as this lease's child, for the
       ## next daemon only: this run keeps the lease granted and releases it
       ## with the connection, as any granted lease.
+    expectedMemoryBytes*: uint64
+      ## The expected peak the request sent (`ExpectedMemoryBit`), 0 when it
+      ## sent none. Kept for inspection only (`runquota leases --json` and
+      ## `runquota explain`):
+      ## admission already folded it into `resources.memory`, and it is
+      ## never written into the learned table.
+    expectedMemoryApplied*: bool
+      ## Whether that expected peak DECIDED the effective memory: no
+      ## estimate was supplied, the command had no learned memory figure,
+      ## and the hint exceeded the reservation (`effectiveResources`).
     fileSlotCommitted*: bool
       ## Whether `fileSlot` holds a committed record (the child's identity).
       ## A committed record whose child changes is moved to a fresh slot, never
@@ -554,6 +564,15 @@ type
     rechargedFrom*: string
       ## Which lease of which run it was ("lease 7 of run 0123..."), for
       ## inspection.
+    originRunId*: uint64
+    originLeaseId*: uint64
+      ## For a recharged lease, its ORIGIN: the daemon run and lease id it
+      ## was GRANTED under, which is the pair every `RUNQUOTA_PARENT_LEASE`
+      ## naming it carries. Kept in its lease-file record across every
+      ## restart, so a nested client of the recharged tree is granted from
+      ## this lease however many restarts it outlived
+      ## (`resolveSubLeaseParent`). 0 for a lease of this run, whose origin
+      ## is this run and its own id (`originOf`).
     parentLeaseId*: uint64
       ## 0 for a host lease. Otherwise this is a SUB-LEASE, granted from the
       ## named parent's width and memory and never from the host ledger
@@ -589,9 +608,19 @@ type
       ## widen the lease above its grant while nothing waits, and narrow it
       ## back towards the grant when something does.
     grantCpuMilli*: uint32
-      ## The width the lease was granted. Narrowing never goes below it: the
-      ## grant is what admission promised, and only width added by widening
-      ## is lent.
+      ## The width the lease was granted, as recorded and inspected. It never
+      ## changes after the grant; the floor below is what narrowing respects.
+    floorCpuMilli*: uint32
+      ## The width RunQuota never narrows the lease below: its grant, until
+      ## the holder gives width back itself (`LeaseNarrow`), which lowers the
+      ## floor to the target it asked for when that is below it
+      ## (min(floor, target)); it never rises. Only width above the floor is
+      ## lent, and only that is taken back for a waiter.
+    plan*: seq[LeasePlanPhase]
+    planDeclaredAtMillis*: int64
+      ## The phases the holder declared (`DeclareLeasePlan`), clamped to the
+      ## lease's range, and when (monotonic milliseconds). Advice to
+      ## predictive admission only; empty when none was declared.
     cpuTargetMilli*: uint32
     cpuCurrentMilli*: uint32
       ## The width the jobserver should follow, and the width it last said it
@@ -823,6 +852,11 @@ type
     declarationCount*: int
       ## Growth declarations held in `estimates` (`DeclarationScope`),
       ## bounded by `MaxDeclarations`.
+    cpuEstimateTeachers*: Table[string, seq[int64]]
+      ## Per CPU estimate key, the owners whose finishes taught it, ascending
+      ## and distinct: as `LearnedEstimateRow.taughtBy` is for a memory row,
+      ## and held in memory as the CPU estimates are. `estimatesJson` names
+      ## the key's scope only to them and to an administrator.
     cpuEstimates*: Table[string, CpuShapeEstimate]
       ## The learned CPU estimate per estimate key: totals, uncontended
       ## durations per width and the CPU shape (``cpu_shape``). In memory
@@ -837,15 +871,32 @@ type
       ## name changed.
     observationHostId*: string
     observationHardwareId*: string
-      ## The hardware identity current for this daemon's host (schema 11:
+      ## The hardware identity current for this daemon's host (schema 12:
       ## its content address). Every ``executions`` and ambient row it
       ## writes references this and nothing else, so
       ## a profile transition mid-life would need a restart to be picked
-      ## up — a deliberate deferral of the host-identity work.
+      ## up — a deliberate deferral of the host-identity work. Reported as
+      ## ``hardware_id`` in the daemon's status (a ``sha256:`` id); empty
+      ## when detection established none.
     observationIdentityReport*: string
     observationBootId*: string
     observationRunIds*: Table[uint64, string]
       ## Session id to the ``runs`` row it opened.
+    observationRunsOwed*: Table[string, string]
+      ## Run id to the ``runs`` statement still OWED to the store: refused
+      ## by the writer queue when it was offered, or given up by the writer
+      ## after its batches rolled back (``takeAbandonedRuns``). Queued again
+      ## ahead of the run's next row (``runRowQueued``); every later row of
+      ## the run names it, and ``executions``' foreign key to ``runs`` would
+      ## refuse each one and its whole batch. Only owed runs have an entry,
+      ## and an entry goes when its run ends.
+    observationRunOwners*: Table[string, Option[int64]]
+      ## The owner each OPEN run's ``runs`` row names (schema 11), by run id.
+      ## The writer hands an abandoned run statement back opaque, and a run
+      ## row naming an owner the store has no ``users`` row for is refused
+      ## by ``runs_owner_is_a_user`` with its whole batch, so every re-offer
+      ## of an owed row queues that owner's owed row first
+      ## (``recordOwedOwner``). Forgotten with the run.
     observationRunLosses*: Table[uint64, int64]
       ## Session id to the observations of its run this daemon lost where
       ## it can see them: refused by the writer queue, or refused as a
@@ -983,6 +1034,10 @@ type
       ## Leases reloaded from the previous run's file at start.
     leaseFileReleasedAtLoad*: int
       ## Slots the previous run had taken and never committed: released.
+    leaseFileBrokenTree*: int
+      ## Sub-lease records reloaded as host leases at their recorded charge
+      ## because their parent chain did not reach a host record of the file
+      ## (a missing parent, a self-parent, a cycle).
     leaseFileDiscarded*: string
       ## Why the file found at start was not read ("another boot"), or "".
     leaseFileUnrecorded*: uint64

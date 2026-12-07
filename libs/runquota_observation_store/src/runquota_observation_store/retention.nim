@@ -10,7 +10,7 @@
 ## * ``hosts``, ``users``, ``hardware_identities``, ``host_hardware`` and
 ##   ``projects`` are never pruned — a pruned execution history MUST NOT
 ##   orphan hardware context — and ``tasks`` and ``repositories`` are pruned
-##   only when nothing references them (schema 11, "The identity chain"
+##   only when nothing references them (schema 12, "The identity chain"
 ##   in ``docs/database.md``).
 ##
 ## THE CASCADE BELONGS TO THE EXTENSION MECHANISM AND IS NOT REBUILT HERE. ``extensions.nim`` already
