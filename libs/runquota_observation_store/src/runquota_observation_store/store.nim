@@ -89,7 +89,8 @@ proc degrade(store: ObservationStore; status: StoreStatus; report: string) =
 proc degradeCapture*(store: ObservationStore; report: string) =
   ## Turns capture off for a reason the store itself cannot see -- the
   ## daemon found the store's files readable by others (`store_files`) --
-  ## with ``report`` saying why. OS-4: degraded, never failed.
+  ## with ``report`` saying why. Capture is degraded, never failed: the
+  ## daemon keeps granting leases without it.
   store.degrade(ssUnwritable, report)
 
 # ---------------------------------------------------------------------------
