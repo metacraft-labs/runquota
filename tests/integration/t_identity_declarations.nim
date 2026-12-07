@@ -25,6 +25,15 @@
 ##   declared first, a remote that is not canonical, and a declaration
 ##   naming a session this connection does not own. Mutation: skipping the
 ##   id recomputation accepts the first.
+## * PAST THE DECLARATION CAP a finish is recorded WITHOUT its task, never
+##   lost: once a connection holds ``MaxDeclaredIdentitiesPerConnection``
+##   identities, ``declareTask`` sends nothing and returns "", and a finish
+##   given "" writes its row with a NULL ``task_id``; a task declared under
+##   the cap still reaches its row. The daemon holds the same cap and
+##   refuses (and counts) a raw declaration past it. Mutations: dropping
+##   the client's cap check sends the declaration, the daemon refuses it,
+##   and the finish names a task the daemon does not hold, so its row is
+##   lost; dropping the daemon's cap check accepts the raw declaration.
 ##
 ## NO MOCKS: the real ``runquotad`` binary over a real socket, the real
 ## client library, a real SQLite store read back after the daemon stopped.
@@ -207,6 +216,79 @@ when defined(linux) or defined(macosx):
           "x.host_id = r.host_id and x.run_id = r.run_id join projects p " &
           "on p.project_id = r.project_id where p.name = " &
           "'rqidentity-declared';") == "complete|0"
+      finally:
+        if daemon != nil: stopOwned(daemon)
+        try: removeDir(root)
+        except CatchableError: discard
+
+    test "past the declaration cap a finish is recorded without its task":
+      let root = scratchDir("rqidcap")
+      let socket = root / "ep" / "d.sock"
+      let db = root / "observations.sqlite3"
+      var daemon: Process = nil
+      try:
+        daemon = startDaemon(root, socket)
+        prerequisite awaitSocket(daemon, socket),
+          daemon.startupContext("the daemon did not bind " & socket)
+        prerequisite awaitCapture(socket), "capture never came on"
+        putEnv("RUNQUOTA_SOCKET", socket)
+        putEnv("RUNQUOTA_ENDPOINT_SCOPE", "private")
+        putEnv("RUNQUOTA_MEMORY_CAP", "none")
+
+        var client = connectDefault()
+        var session = client.registerSession("rq-identity", "1",
+          project = "rqidentity-cap", entryPoint = "test")
+        # The repository and MaxDeclaredIdentitiesPerConnection - 1 tasks:
+        # exactly the cap.
+        let first = session.declareTask(Remote, "test", "suite/t0")
+        check first == taskId(repositoryId(Remote), "test", "suite/t0")
+        var declared = 1
+        for i in 1 ..< MaxDeclaredIdentitiesPerConnection - 1:
+          if session.declareTask(Remote, "test", "suite/t" & $i).len > 0:
+            inc declared
+        check declared == MaxDeclaredIdentitiesPerConnection - 1
+        check client.declaredIdentities.len == MaxDeclaredIdentitiesPerConnection
+        # One more: nothing is sent, and the caller gets no task.
+        let over = session.declareTask(Remote, "test", "suite/over")
+        check over == ""
+        check client.declaredIdentities.len == MaxDeclaredIdentitiesPerConnection
+        check client.counter("identity_declarations_refused") == 0
+
+        # A finish given "" is recorded without a task; one under the cap
+        # keeps its task.
+        var overLease = session.runningLease("identity-over-cap")
+        overLease.finish(succeeded(), taskId = over)
+        var underLease = session.runningLease("identity-under-cap")
+        underLease.finish(succeeded(), taskId = first)
+        check client.counter("identity_references_refused") == 0
+
+        # The daemon's own cap: a raw declaration past it is refused.
+        let raw = taskId(repositoryId(Remote), "test", "suite/raw-over")
+        client.sendDeclaration(DeclareIdentityMessage(sessionId: session.id,
+          id: raw, kind: ikTask, repositoryId: repositoryId(Remote),
+          taskKind: "test", name: "suite/raw-over"))
+        check client.counter("identity_declarations_refused") == 1
+        session.closeSession()
+        client.close()
+
+        check awaitScalar(db, "select count(*) from run_ends;", "1")
+        stopOwned(daemon)
+        daemon = nil
+        let store = openObservationStore(db)
+        var seen = 0
+        for row in store.readExecutions():
+          if row.commandStatsId == "identity-over-cap":
+            inc seen
+            check row.taskId.isNone
+          elif row.commandStatsId == "identity-under-cap":
+            inc seen
+            check row.taskId == some(first)
+        check seen == 2
+        check sqliteScalar(db, "select x.capture_completeness || '|' || " &
+          "x.dropped_observations from runs r join run_ends x on " &
+          "x.host_id = r.host_id and x.run_id = r.run_id join projects p " &
+          "on p.project_id = r.project_id where p.name = " &
+          "'rqidentity-cap';") == "complete|0"
       finally:
         if daemon != nil: stopOwned(daemon)
         try: removeDir(root)
