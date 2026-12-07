@@ -1163,8 +1163,8 @@ suite "ambient_load_attribution":
     let daemon = startProcess(daemonBinary,
       args = @["--socket", socketPath, "--observation-db", dbPath,
                "--host-identity-file", dir / "host-id",
-               # Capture is off by default (it costs more than the
-               # measurement budget allows); this test reads what it records.
+               # Capture is named explicitly (on by default; this
+               # test does not lean on the default); this test reads what it records.
                "--measurement", "capture=on",
                "--ambient-sample-interval-millis", $cadenceMillis] &
              pinnedCpuPressureArgs(dir),
@@ -1438,8 +1438,8 @@ suite "ambient_load_attribution":
       let process = startProcess(binary,
         args = @["--socket", socketPath, "--observation-db", dbPath,
                  "--host-identity-file", root / "host-id",
-                 # Capture is off by default (it costs more than the
-                 # measurement budget allows); this test reads what it records.
+                 # Capture is named explicitly (on by default; this
+                 # test does not lean on the default); this test reads what it records.
                  "--measurement", "capture=on",
                  "--ambient-sample-interval-millis", $cadenceMillis] &
                pinnedCpuPressureArgs(root),

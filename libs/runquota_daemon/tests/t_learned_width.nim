@@ -60,7 +60,7 @@
 ##   replacement labels a lease learned whose width did not change.
 ## * `recordWidth` keeps the sent width, and the leases inspection shows
 ##   both; the estimates inspection shows an owner their own runs only.
-## * WITH CAPTURE OFF (the default, and every host's until it is turned on)
+## * WITH CAPTURE OFF (turned off, or a store that would not open)
 ##   the daemon takes no ambient samples, so `finishFreeAboveGrant` judges
 ##   no run: the runs are recorded, none shows room, and a
 ##   `preferred-default` request keeps the default. Mutation: an unsampled
@@ -413,7 +413,8 @@ suite "the learned width in the daemon":
   test "with capture off, a run is not judged and the default stands":
     # The daemon judges the CPU free to a run from its ambient CPU samples,
     # which it takes only while capture is on; this daemon's capture is
-    # off, as it is by default. Its runs are recorded and their width is
+    # off (its configuration leaves it unset). Its runs are recorded and
+    # their width is
     # known, but none shows room left unused, so a `preferred-default`
     # request keeps the default and is not labelled learned. Mutation:
     # judging an unsampled run to have free CPU narrows the request to 2

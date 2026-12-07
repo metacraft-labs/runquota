@@ -501,15 +501,14 @@ suite "observation_socket_write_path":
   # THE GATE: --no-write-stats disables it
   # -------------------------------------------------------------------------
 
-  test "with NO capture switch nothing is written: capture is off by default":
+  test "with NO capture switch the host default store is written: capture is on by default":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
     defer: restorePrivateBrokerOwner(privateOwner)
-    # THE DEFAULT. Capture costs more than the measurement budget allows,
-    # so a daemon given no switch records nothing, opens nothing, and says
-    # so as a default rather than as the operator's refusal. Falsifying
-    # mutation: `capture`'s `defaultOn` back to true, and the store file
-    # and the host identity appear and the startup line says "capture
-    # enabled".
+    # THE DEFAULT. Capture is on by default (the operator's decision of
+    # 2026-12-04), so a daemon given no switch opens the store beside its
+    # host identity file and records there. Falsifying mutation:
+    # `capture`'s `defaultOn` back to false, and neither the store file nor
+    # the host identity appears and the startup line says "capture off".
     let root = scratchRoot("dflt")
     defer: removeScratchRoot(root)
     var endpointPolicy: PrivateBrokerCallerPolicyBinding
@@ -525,8 +524,6 @@ suite "observation_socket_write_path":
     var reported: JsonNode = nil
     var status = DaemonStatusMessage()
     try:
-      check daemon.startupLines[1].contains("capture off (the default")
-      check daemon.startupLines[1].contains("--measurement capture=on")
       var client = connectDefault()
       discard client.completeOneExecution("socket-write", true)
       reported = client.observations()
@@ -537,14 +534,12 @@ suite "observation_socket_write_path":
       daemon.stop()
       closePooledConnections()
 
-    check not fileExists(defaultDb)
-    check not fileExists(identityFile)
+    check fileExists(defaultDb)
+    check fileExists(identityFile)
     check reported != nil
-    check reported["capture_enabled"].getBool() == false
-    # Off by default, NOT by the operator's flag.
+    check reported["capture_enabled"].getBool()
     check reported["write_stats_disabled"].getBool() == false
-    check reported["measurements"]["capture"].getStr() == "off"
-    check reported["live_self_reports"].getInt() == 0
+    check reported["measurements"]["capture"].getStr() == "on"
     check status.totalGranted >= 1'u64
     check status.totalFinished >= 1'u64
 

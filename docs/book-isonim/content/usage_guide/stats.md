@@ -64,13 +64,13 @@ daemon detail: {...}
 ```
 
 Caveats, when they apply, are printed as `! ` lines. The one you will see on a
-daemon that was not started with `--measurement capture=on` (capture is off by
-default), or on an unprovisioned host:
+daemon started with `--measurement capture=off`, or on an unprovisioned host:
 
 ```text
 ! capture is OFF on this daemon: nothing has been recorded and nothing will be.
-  This is NOT an empty result — it is an absent instrument. Capture is off by
-  default; 'runquotad --measurement capture=on' turns it on.
+  This is NOT an empty result — it is an absent instrument. It was turned off
+  ('runquotad --measurement capture=off' or --no-write-stats), or the store
+  would not open; the daemon's startup report says which.
 ```
 
 ## `stats top`

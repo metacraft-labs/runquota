@@ -637,10 +637,9 @@ proc addOwner(owners: var seq[int64]; owner: Option[int64]) =
 proc effectiveObservationDbPath*(config: DaemonConfig): string =
   ## Where this daemon's observation store lives, given its configuration.
   ##
-  ## CAPTURE IS OFF WITHOUT A SWITCH. It is the ``capture`` measurement,
-  ## and it is off by default because it costs more than the measurement
-  ## budget allows (``runquota_core/measurement``); ``--measurement
-  ## capture=on`` turns it on. An empty path is what every downstream
+  ## CAPTURE IS ON WITHOUT A SWITCH. It is the ``capture`` measurement,
+  ## on by default (``runquota_core/measurement``); ``--measurement
+  ## capture=off`` turns it off. An empty path is what every downstream
   ## component reads as "capture off".
   ##
   ## Four states, and the order matters:
@@ -648,8 +647,8 @@ proc effectiveObservationDbPath*(config: DaemonConfig): string =
   ## 1. ``writeStatsDisabled`` — the operator said no. It wins over
   ##    everything else, so ``--observation-db X --no-write-stats`` is off
   ##    rather than ambiguous.
-  ## 2. ``captureOn`` false — capture was not turned on. Naming a store
-  ##    file alone does not turn it on: the measurement has one switch.
+  ## 2. ``captureOn`` false — capture was turned off. Naming a store
+  ##    file does not turn it back on: the measurement has one switch.
   ## 3. an explicit ``observationDbPath`` — the operator named a file.
   ## 4. otherwise the host default, beside the host identity file.
   if config.writeStatsDisabled or not config.captureOn:
@@ -934,13 +933,13 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
       "runquota observation store: host identity and hardware profile not " &
         "recorded; capture disabled by --no-write-stats"
   elif not config.captureOn:
-    # OFF BY DEFAULT, said as such: a reader of the log must be able to
-    # tell "nobody turned it on" from "the operator turned it off" and from
-    # "the store would not open", and must be told the switch.
+    # TURNED OFF, said as such: a reader of the log must be able to tell
+    # "the operator turned it off" from "the store would not open", and
+    # must be told the switch.
     result.store.report =
-      "runquota observation store: capture off (the default; turn it on " &
-        "with --measurement capture=on); no observations are recorded and " &
-        "no store file is opened"
+      "runquota observation store: capture off (--measurement capture=off; " &
+        "it is on by default); no observations are recorded and no store " &
+        "file is opened"
     result.identityReport =
       "runquota observation store: host identity and hardware profile not " &
         "recorded; capture off"
@@ -11974,12 +11973,6 @@ proc serve*(config: DaemonConfig): int =
     # operator who signals twice is asking for the stop to stop being
     # polite.
     uninstallShutdownHandler()
-    stopConnectionQueue()
-    joinConnectionWorkers()
-    # Both link threads take the daemon lock, so they go before it is taken
-    # below and long before it is deinitialised.
-    stopVmLinkListener()
-    stopHostLink()
     # THE OPENER MUST HAVE FINISHED before the writer, sampler and sweeper
     # are stopped below, because it is what starts them: stopping them first
     # would let it start them again behind the shutdown. It also takes the
@@ -11987,6 +11980,13 @@ proc serve*(config: DaemonConfig): int =
     # shutdown that arrives during the store's check therefore waits for the
     # check -- a read in progress on that thread is not ours to interrupt
     # mid-way. It is JOINED at the very end; see `captureOpenerLock`.
+    #
+    # AND BEFORE THE CONNECTION WORKERS ARE JOINED. Installing the store
+    # updates the owner ledger (`recordOwedOwner`), whose entries a worker
+    # allocated when it answered a Hello; under ORC freeing them needs that
+    # worker's allocator, which dies with the worker. A SIGTERM during the
+    # store's check used to join the workers first, and the opener then
+    # crashed the daemon (SIGSEGV) freeing their memory.
     if captureOpenerRunning:
       acquire(captureOpenerLock)
       try:
@@ -11994,6 +11994,12 @@ proc serve*(config: DaemonConfig): int =
           wait(captureOpenerCond, captureOpenerLock)
       finally:
         release(captureOpenerLock)
+    stopConnectionQueue()
+    joinConnectionWorkers()
+    # Both link threads take the daemon lock, so they go before it is taken
+    # below and long before it is deinitialised.
+    stopVmLinkListener()
+    stopHostLink()
     # BEFORE the daemon lock is taken below, and before the writer is
     # stopped: this thread takes that lock itself, so joining it from
     # inside would deadlock, and its final drain needs the observation

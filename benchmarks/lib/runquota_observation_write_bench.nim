@@ -12,7 +12,7 @@
 ## client library, the same lease lifecycle and the same message sequence,
 ## including the in-flight `LeaseObservation` report. The only difference
 ## is the capture switch: `--measurement capture=on` on the capture daemon
-## (capture is off by default) and `--no-write-stats` on the control
+## (named although it is the default) and `--no-write-stats` on the control
 ## daemon, which turns off the store,
 ## the writer thread, the ambient sampler and the self-report intake. What
 ## is measured is therefore the daemon-side cost of capture and nothing
@@ -215,8 +215,7 @@ proc startArmDaemon*(socketPath, identityFile: string; captureOn: bool;
     "--cpu-milli", "64000",
     "--memory-bytes", $(64'u64 * 1024'u64 * 1024'u64 * 1024'u64)
   ] & pinnedCpuPressureArgs(identityFile.parentDir)
-  # Capture is off by default (it costs more than the measurement budget
-  # allows), so the capture arm turns it on; the control still says off
+  # The capture arm names capture on and the control says off, both
   # explicitly, so neither arm depends on the default.
   if captureOn:
     args.add(["--measurement", "capture=on"])
