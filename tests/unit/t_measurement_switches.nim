@@ -147,12 +147,16 @@ suite "measurement switch parser":
     check problem.len > 0
 
 suite "daemon measurement switches":
-  test "the default configuration does not capture, even with a store named":
+  test "the default configuration captures; capture=off stops it, even with a store named":
+    # Capture is on by default (the operator's decision of 2026-12-04).
     var config = defaultDaemonConfig(defaultEndpoint())
-    check daemonMeasurements(config) == {measureAmbientSampling}
-    check not config.captureOn
+    check daemonMeasurements(config) == {measureCapture, measureAmbientSampling}
+    check config.captureOn
     check not config.writeStatsDisabled
     config.observationDbPath = "/tmp/named-store.sqlite3"
+    check effectiveObservationDbPath(config) == "/tmp/named-store.sqlite3"
+    check config.applyDaemonMeasurementSwitches(["capture=off"]) == ""
+    check not config.captureOn
     check effectiveObservationDbPath(config) == ""
     check config.applyDaemonMeasurementSwitches(["capture=on"]) == ""
     check config.captureOn
@@ -174,7 +178,8 @@ suite "daemon measurement switches":
     let before = config.ambientSampleIntervalMillis
     check config.applyDaemonMeasurementSwitches(
       ["tree-sampling=on,profiles=on,pressure-reports=on"]) == ""
-    check not config.captureOn
+    # Unchanged from the default: client-side names do not touch capture.
+    check config.captureOn
     check not config.writeStatsDisabled
     check config.ambientSampleIntervalMillis == before
 
