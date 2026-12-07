@@ -57,6 +57,7 @@ import std/[json, options, os, strutils, tables, unittest]
 import runquota_core
 import runquota_core/sqlite_inproc
 import runquota_daemon {.all.}
+import runquota_daemon/cpu_shape
 import runquota_daemon/host_administrator
 import runquota_ipc
 import runquota_persistence
@@ -104,7 +105,8 @@ proc teach(daemon: var RunQuotaDaemon; session: uint64; command: string;
     commandStatsId: command, peer: peer,
     resources: resourceVector(milliCpu(1000), bytes(64'u64 * 1024 * 1024)))
   daemon.updateEstimateFromFinish(lease, LeaseFinishedMessage(
-    sessionId: sessionId(session), peakMemoryBytes: 50'u64 * 1024 * 1024))
+    sessionId: sessionId(session), peakMemoryBytes: 50'u64 * 1024 * 1024),
+    cvUnknown)
 
 proc scopes(daemon: RunQuotaDaemon; viewer: Viewer): Table[string, string] =
   ## command id -> the scope the viewer is shown ("" when withheld).
@@ -147,7 +149,8 @@ suite "a learned estimate's scope goes to the owners who taught it":
       commandStatsId: "cmd-cpu", peer: alice,
       resources: resourceVector(milliCpu(1000), bytes(64'u64 * 1024 * 1024))),
       LeaseFinishedMessage(sessionId: sessionId(1), totals: FinishTotals(
-        known: true, cpuUserMicros: 900_000'u64, durationMillis: 1_000'u64)))
+        known: true, cpuUserMicros: 900_000'u64, durationMillis: 1_000'u64)),
+      cvUnknown)
     check daemon.cpuEstimates.len == 1
     # The rows were learned: the checks below are not vacuous.
     check daemon.estimates.len == 4
@@ -222,7 +225,7 @@ suite "a learned estimate's scope goes to the owners who taught it":
       sessionId: sessionId(session), finish: succeeded(),
       peakMemoryBytes: 50'u64 * 1024 * 1024,
       memoryCap: FinishMemoryCap(present: true,
-        treePeakBytes: 50'u64 * 1024 * 1024)))
+        treePeakBytes: 50'u64 * 1024 * 1024)), cvUnknown)
 
   test "the session that set a row's peak follows its scope":
     let root = getTempDir() / ("rq-estimate-peak-session-" &

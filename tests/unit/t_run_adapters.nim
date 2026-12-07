@@ -235,13 +235,13 @@ suite "run argument rules":
     check widthLadder(3, 3) == @[3]
     check widthLadder(1, 1) == @[1]
 
-  test "learned width is absent until the daemon can supply one":
+  test "the client asks for the default or PREF; the daemon learns":
     var options: RunOptions
     var error = ""
     doAssert parseRunArgs(@["--", "x"], options, error)
-    check preferredWidthFor(options, "k") == defaultPreferredWidth()
+    check preferredWidthFor(options) == defaultPreferredWidth()
     doAssert parseRunArgs(@["--width", "5:", "--", "x"], options, error)
-    check preferredWidthFor(options, "k") >= 5
+    check preferredWidthFor(options) >= 5
 
   test "stats key derives from the program and the project of the cwd":
     let root = getTempDir() / ("rq-run-key-" & $getCurrentProcessId())

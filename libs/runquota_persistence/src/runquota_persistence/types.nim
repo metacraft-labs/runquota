@@ -5,6 +5,25 @@ type
     pmInMemory
     pmSqlite
 
+  WidthObservation* = object
+    ## What one finish taught about its command's width: the largest sample
+    ## of its CPU profile and the width its lease was granted, both in
+    ## milli-CPUs, and the owner (peer credentials) whose run it was. A run
+    ## granted fewer slots than its command could use peaks at its grant,
+    ## so the grant is kept beside the peak: it says whether the run had
+    ## room it did not use. The owner keeps one user's runs from setting
+    ## another's width: a request is given a width learned from its own
+    ## owner's runs only.
+    peakMilli*: uint32
+    grantMilli*: uint32
+    ownerId*: int64
+    uncontended*: bool
+      ## The daemon judged the run uncontended from the host's ambient CPU
+      ## samples over it. False when it was contended, and when it could not
+      ## be judged (capture off, so no samples): a run that shared a busy
+      ## host may have peaked below its grant for want of CPU, so only a
+      ## run judged uncontended shows that its command left room unused.
+
   LearnedEstimateRow* = object
     scope*: string
     commandStatsId*: string
@@ -42,6 +61,12 @@ type
       ## identifying detail of these owners, and goes only to them and to a
       ## host administrator. Bounded by the accounts that run on the host.
       ## Empty for a row written before it existed: such a row is nobody's.
+    widthHistory*: seq[WidthObservation]
+      ## The width the command's recent runs used, oldest first, at most
+      ## `runquota_daemon/learned_width.WidthHistory`: one entry per finish
+      ## that carried a CPU profile. What the learned width is computed from
+      ## (`learned_width`). Empty for a command whose launchers send no
+      ## profiles, and for a row written before it existed.
 
   EstimateStore* = ref object
     mode*: PersistenceMode

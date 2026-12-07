@@ -1307,7 +1307,7 @@ proc acquireBridgeLease(session: var RunQuotaSession;
   ## token, as under a nearer jobserver.
   let label = "jobserver " & extractFilename(options.command[0])
   let preferred = preferredWidthFor(RunOptions(minWidth: options.minWidth,
-    preferredWidth: options.preferredWidth), statsKey)
+    preferredWidth: options.preferredWidth))
   var parent = parentLeaseFromEnvironment()
   var hidden = false
   when defined(posix):

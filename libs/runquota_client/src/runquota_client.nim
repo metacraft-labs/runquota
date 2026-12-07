@@ -163,6 +163,20 @@ proc acceptingReclaimed*(request: ResourceRequest): ResourceRequest =
       preferredMilli: request.resources.cpu.value)
   result.width.acceptsReclaimed = true
 
+proc withPreferredDefault*(request: ResourceRequest): ResourceRequest =
+  ## Says the request's preferred width is this client's DEFAULT, not one
+  ## its caller chose (`LearnedWidthMinor`): the daemon may put the
+  ## command's learned width in its place, never below the minimum. Set it
+  ## after ``withWidthRange``, which starts a new range without it. A request
+  ## with no range gets one with both ends equal. A daemon that predates the
+  ## bit ignores it and grants within the range as sent.
+  result = request
+  if not result.width.present:
+    result.width = WidthRange(present: true,
+      minMilli: request.resources.cpu.value,
+      preferredMilli: request.resources.cpu.value)
+  result.width.preferredDefault = true
+
 proc ensureWidthBlock(request: var ResourceRequest) =
   ## A request for one CPU value gets a block with both ends equal, so a
   ## flag can travel (as ``acceptingReclaimed`` does).
@@ -853,6 +867,11 @@ proc supportsClientNarrowing*(client: RunQuotaClient): bool =
   ## Whether the daemon lets a resizable lease's holder lower its own target
   ## and declare its plan (``ClientNarrowMinor``).
   client.capabilities.protocolMinor >= ClientNarrowMinor
+
+proc supportsLearnedWidth*(client: RunQuotaClient): bool =
+  ## Whether the daemon puts a command's learned width in place of a
+  ## preferred width marked as the client's default (``LearnedWidthMinor``).
+  client.capabilities.protocolMinor >= LearnedWidthMinor
 
 proc supportsNegotiatedWidths*(client: RunQuotaClient): bool =
   ## Whether the daemon understands CPU ranges on host leases and the resize

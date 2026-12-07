@@ -348,24 +348,16 @@ proc deriveStatsKey*(command: seq[string]; cwd: string): string =
   let program = if command.len > 0: baseName(command[0]) else: "command"
   "run/" & program & "@" & projectNameOf(cwd)
 
-proc learnedWidth*(statsKey: string): Option[int] =
-  ## HOOK FOR THE LEARNED WIDTH. When the daemon exposes per-key CPU
-  ## profile totals (the peak slots a command under this key has used over
-  ## its recent runs), this returns that peak and `runquota run` without
-  ## `--width` requests it as its preferred width instead of the default.
-  ## Until then there is nothing to learn from, so the answer is none and
-  ## the default applies. Do not synthesise a number here: a plausible
-  ## figure in place of a measured one is worse than none.
-  discard statsKey
-  none(int)
-
-proc preferredWidthFor*(options: RunOptions; statsKey: string): int =
-  ## The width asked for first: an explicit PREF, else the learned width
-  ## for the key, else the host default; never below MIN.
-  var wanted = options.preferredWidth
-  if wanted == 0:
-    let learned = learnedWidth(statsKey)
-    wanted = if learned.isSome: learned.get() else: defaultPreferredWidth()
+proc preferredWidthFor*(options: RunOptions): int =
+  ## The width asked for first: an explicit PREF, else the host default;
+  ## never below MIN. THE LEARNED WIDTH IS THE DAEMON'S: `runquota run`'s
+  ## host request marks this default as one when no PREF was given
+  ## (`withPreferredDefault`), and a daemon at `LearnedWidthMinor` puts the
+  ## command's learned width in its place, from the CPU profiles of the
+  ## key's earlier runs. The client has nothing to learn from itself.
+  let wanted =
+    if options.preferredWidth > 0: options.preferredWidth
+    else: defaultPreferredWidth()
   max(wanted, options.minWidth)
 
 proc widthLadder*(preferred, minimum: int): seq[int] =
@@ -481,7 +473,7 @@ when defined(posix):
         "joins a jobserver bridge, whose lease already holds the memory " &
         "its tree uses")
     let adapters = registry()
-    let preferred = preferredWidthFor(options, statsKey)
+    let preferred = preferredWidthFor(options)
     # Tokens are taken only for a command given its width explicitly: one
     # an adapter recognises and bounds (`widthUseInsideBridge`). Anything
     # else (make, a script) is left to take the bridge's tokens itself
@@ -605,7 +597,7 @@ proc runRun*(args: seq[string];
   var granted = false
   try:
     pressure.noteRequested()
-    let preferred = preferredWidthFor(options, statsKey)
+    let preferred = preferredWidthFor(options)
     let label = "run " & baseName(options.command[0])
     if parent.isSome and client.supportsSubLeases():
       # A SUB-LEASE OF THE PARENT, never a host lease: the parent holds the
@@ -709,6 +701,11 @@ proc runRun*(args: seq[string];
         # The command is launched below at the lower weight when the grant
         # is reclaimed (`reclaimedNice`), so this launcher may receive one.
         request = request.acceptingReclaimed()
+        # NO PREF GIVEN: the default may give way to the command's learned
+        # width. Only on the one request a negotiating daemon is sent; the
+        # ladder for an older daemon asks for widths as given.
+        if options.preferredWidth == 0 and client.supportsLearnedWidth():
+          request = request.withPreferredDefault()
       request.commandStatsId = statsKey
       if sendExpected:
         request = request.withExpectedMemory(options.expectedMemoryBytes)

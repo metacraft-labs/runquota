@@ -26,12 +26,20 @@
 ## stopped (the daemon, through its `Process`). Nothing touches the host
 ## endpoint.
 ##
-## WHAT IS DELIBERATELY NOT HERE: `--cap` enforcement and the learned width.
-## On Linux `--cap` enforcement is in `t_priority_enforcement`, which needs a
-## cgroup root of its own; on Windows (Job Object CPU rate control) it is in
-## `tests/integration/t_run_command_windows.nim`. The learned width waits on
-## work outside this file and is written as a visible pending test so it
-## cannot be mistaken for a pass.
+## WHAT IS DELIBERATELY NOT HERE: `--cap` enforcement. On Linux it is in
+## `t_priority_enforcement`, which needs a cgroup root of its own; on
+## Windows (Job Object CPU rate control) it is in
+## `tests/integration/t_run_command_windows.nim`. The learned width's rules
+## are pinned over plain numbers in `t_learned_width`; here, that a real
+## `run` with `profiles` on teaches it and the next `run` without PREF gets
+## it -- on a daemon with capture on, which judges the runs uncontended --
+## and that on one with capture off, which cannot judge them, the next
+## `run` keeps its default. Mutations: `run` not marking its default, or the
+## daemon ignoring the mark (the fourth run is granted 4); `run` marking an
+## explicit PREF too, or the daemon replacing a range without the mark (the
+## explicit run is granted 2 or 1); the daemon not replacing the width at
+## either intake, `OfferCandidates` or `RequestLease` (that request is
+## granted 4).
 
 import ../support/reasoned_skip
 
@@ -41,6 +49,9 @@ when defined(posix):
 
   import daemon_binary
   import private_daemon_fixture
+  from runquota_ipc import endpointForPath
+  import runquota_client
+  import runquota_core
 
   const BudgetMilli = 4000
 
@@ -590,16 +601,196 @@ when defined(posix):
           "playwright", "npm"]:
         check name in result.output
 
-    test "PENDING learned_width_used: three runs peaking at 6 " &
-        "slots make `run` without --width request 6":
-      # NOT IMPLEMENTED, NOT FAKED. The width a command used is a CPU
-      # profile total the daemon has to record and serve (per-lease peak
-      # slots under the stats key); the client has nothing to read until
-      # then, and `learnedWidth` in run_command.nim answers none. The test
-      # is written when that lands: run a command three times that holds six
-      # busy processes, then assert the next `run` (no --width) holds a
-      # 6000 milli-CPU lease.
-      skipBecause("not implemented: the daemon records no learned width yet, so `run` has nothing to read")
+    proc teachTwoBusy(env: StringTableRef; key: string) =
+      ## Three runs granted the whole 4-slot budget (`--width 1:4`) that
+      ## keep two CPUs busy for 4 s, with `profiles` on: the daemon records
+      ## each run's peak from the CPU profile `run` sends only then.
+      let busy = "timeout 4 sh -c 'while :; do :; done' & " &
+        "timeout 4 sh -c 'while :; do :; done' & wait"
+      for i in 1 .. 3:
+        let teach = runq(env, ["run", "--width", "1:4", "--stats-key", key,
+          "--", "sh", "-c", busy & "; echo width=$RUNQUOTA_RUN_WIDTH"])
+        checkpoint teach.output
+        check teach.code == 0
+        check "width=4" in teach.output
+
+    proc learnedOwners(env: StringTableRef; key: string): seq[JsonNode] =
+      let estimates = runq(env, ["estimates", "--json"])
+      checkpoint estimates.output
+      for row in parseJson(estimates.output)["estimates"]:
+        if row["command_stats_id"].getStr() == key:
+          for owner in row["learned_width"]["owners"]:
+            result.add(owner)
+
+    proc defaultWiderThanLearned(): bool =
+      ## ANTI-VACUITY: without the learned width, a run is granted the
+      ## default PREF capped at the budget's 4 slots. Below 3 logical CPUs
+      ## that default is no wider than what is learned, and neither case
+      ## below could tell them apart.
+      min(countProcessors(), 8) >= 3
+
+    test "learned_width_used: three uncontended runs keeping two CPUs busy " &
+        "make `run` without --width ask for two":
+      # The daemon replaces the default PREF of the next request that leaves
+      # it to the default with the learned width once a run judged
+      # UNCONTENDED left room unused. Judging contention reads the ambient
+      # CPU samples the daemon takes only with capture on, so this case runs
+      # its own daemon with capture on, sampling every 250 ms, and every run
+      # counted as uncontended (`--profile-uncontended-pct 100`): the shared
+      # host's own load must not decide the case.
+      if not defaultWiderThanLearned():
+        skipBecause("this host has fewer than 3 logical CPUs, so the " &
+          "default width is no wider than the learned one and the case " &
+          "cannot tell them apart")
+      let capRoot = scratchDir("rqrunw")
+      let capSocket = capRoot / "d.sock"
+      let capEnv = privateEnv(capSocket)
+      var args: seq[string]
+      for arg in daemonArgs(capRoot, capSocket, ["--cpu-milli", $BudgetMilli,
+          "--observation-db", capRoot / "observations.sqlite3",
+          "--measurement", "capture=on",
+          "--ambient-sample-interval-millis", "250",
+          "--profile-uncontended-pct", "100"]):
+        # The fixture turns capture off with the older spelling, which wins
+        # over `capture=on`; this daemon needs it on.
+        if arg != "--no-write-stats": args.add(arg)
+      var capDaemon = launchOwned(capRoot, capSocket, capEnv, args)
+      defer:
+        stopOwned(capDaemon)
+        removeDir(capRoot)
+      # The endpoint is served before the store is verified, and the
+      # sampler starts with capture: wait for it.
+      var captureOn = false
+      for _ in 0 ..< 600:
+        let observed = runq(capEnv, ["observations", "--json"])
+        if observed.code == 0 and "\"capture_enabled\":true" in observed.output:
+          captureOn = true
+          break
+        sleep(50)
+      check captureOn
+      let env = capEnv.withVars({"RUNQUOTA_MEASUREMENT": "profiles=on"})
+      let key = "learned-width-two"
+      teachTwoBusy(env, key)
+      let rq = quoteShell(cliPath())
+      let learned = runq(env, ["run", "--stats-key", key, "--", "sh", "-c",
+        "echo width=$RUNQUOTA_RUN_WIDTH; " & rq & " leases --json"])
+      checkpoint learned.output
+      check learned.code == 0
+      # Two busy CPUs, read on a shared host: two slots; one when the host
+      # gave the loops less than 1.1 CPUs at their peak; three when a
+      # sample's interval ran long enough to read over 2.1. Never the
+      # default's 4.
+      check "width=1" in learned.output or "width=2" in learned.output or
+        "width=3" in learned.output
+      check "\"preferred_width_learned\":true" in learned.output
+      var shown = false
+      for owner in learnedOwners(env, key):
+        shown = shown or (owner["known"].getBool() and
+          owner["room_shown"].getBool())
+      check shown
+      # A REPRODUCIBLE BUILD ENGINE'S OFFER gets the same width: a candidate
+      # of `OfferCandidates` marked the same way, under the same launcher
+      # name and owner. Mutation: not replacing the width at that intake
+      # grants the candidate the budget's 4 slots.
+      # The library reads the endpoint policy from this process's
+      # environment, as the CLI reads it from its own: the private policy
+      # the fixture gives every client, for this connection only.
+      var saved: seq[(string, string, bool)]
+      for name, value in capEnv:
+        saved.add((name, getEnv(name), existsEnv(name)))
+        putEnv(name, value)
+      defer:
+        for (name, value, present) in saved:
+          if present: putEnv(name, value) else: delEnv(name)
+      var client = connect(endpointForPath(capSocket))
+      var session = client.registerSession("runquota run", "test")
+      var request = resourceRequest("offer", milliCpu(4000),
+        bytes(1'u64 shl 27)).withWidthRange(milliCpu(1000),
+        milliCpu(4000)).withPreferredDefault()
+      request.commandStatsId = key
+      var offered = session.offerCandidates([toCandidate(1'u64, request)])
+      check offered.len == 1
+      check offered[0].lease.active and not offered[0].queued
+      checkpoint "offered width: " & $offered[0].lease.resources.cpu.value
+      check offered[0].lease.resources.cpu.value <= 3000'u32
+      offered[0].lease.release()
+      # A PLAIN `RequestLease` carrying the mark gets it too: `run` and the
+      # offer above both reach the daemon as `OfferCandidates`, so this is
+      # the one check of the other intake. Mutation: not replacing the
+      # width there grants this request the budget's 4 slots.
+      var direct = session.requestLease(request)
+      checkpoint "requested width: " & $direct.resources.cpu.value
+      check direct.active
+      check direct.resources.cpu.value <= 3000'u32
+      direct.release()
+      session.closeSession()
+      client.close()
+      # An explicit PREF is never replaced.
+      let explicit = runq(env, ["run", "--width", "1:4", "--stats-key", key,
+        "--", "sh", "-c", "echo width=$RUNQUOTA_RUN_WIDTH"])
+      checkpoint explicit.output
+      check "width=4" in explicit.output
+
+    test "with capture off, runs are not judged and `run` keeps its default":
+      # The suite's daemon runs with capture off, as a host does by default:
+      # it takes no ambient samples, so it cannot judge whether a run had
+      # the CPU it was granted. The same three runs are recorded and their
+      # width is known, but none shows room left unused, and the next `run`
+      # without --width is granted the default. Mutation: taking an
+      # unjudged run as uncontended narrows it as in the case above.
+      if not defaultWiderThanLearned():
+        skipBecause("this host has fewer than 3 logical CPUs, so the " &
+          "default width is no wider than the learned one and the case " &
+          "cannot tell them apart")
+      let env = baseEnv.withVars({"RUNQUOTA_MEASUREMENT": "profiles=on"})
+      let key = "learned-width-unjudged"
+      teachTwoBusy(env, key)
+      let rq = quoteShell(cliPath())
+      let fourth = runq(env, ["run", "--stats-key", key, "--", "sh", "-c",
+        "echo width=$RUNQUOTA_RUN_WIDTH; " & rq & " leases --json"])
+      checkpoint fourth.output
+      check fourth.code == 0
+      # The default: the host's logical CPUs, at most 8, within the
+      # budget's 4 slots.
+      let defaultWidth = min(min(countProcessors(), 8), BudgetMilli div 1000)
+      check ("width=" & $defaultWidth) in fourth.output
+      check "\"preferred_width_learned\":false" in fourth.output
+      check "\"preferred_width_learned\":true" notin fourth.output
+      var known = false
+      for owner in learnedOwners(env, key):
+        known = known or owner["known"].getBool()
+        check not owner["room_shown"].getBool()
+        for run in owner["runs"]:
+          check not run["uncontended"].getBool()
+      check known
+
+    test "a parent run's recorded peak includes its sub-lease's tree":
+      # The parent's launcher reads its own descendants, and a nested `run`
+      # (a sub-lease of the parent) and the command it starts are among
+      # them. So the CPU a sub-lease's tree uses is in the parent's profile,
+      # and the width learned for the parent covers it. The parent's own
+      # shell is idle: a recorded peak above one slot can only be the
+      # child's two busy loops. Mutation: a launcher that read only the
+      # root's own CPU records the idle shell (a peak near 0).
+      let env = baseEnv.withVars({"RUNQUOTA_MEASUREMENT": "profiles=on"})
+      let rq = quoteShell(cliPath())
+      let busy = "timeout 4 sh -c 'while :; do :; done' & " &
+        "timeout 4 sh -c 'while :; do :; done' & wait"
+      let nested = runq(env, ["run", "--width", "1:4", "--stats-key",
+        "nested-parent", "--", "sh", "-c", rq & " run --width 2 " &
+        "--stats-key nested-child -- sh -c " & quoteShell(busy)])
+      checkpoint nested.output
+      check nested.code == 0
+      let estimates = runq(env, ["estimates", "--json"])
+      checkpoint estimates.output
+      var parentPeak = -1
+      for row in parseJson(estimates.output)["estimates"]:
+        if row["command_stats_id"].getStr() == "nested-parent":
+          for owner in row["learned_width"]["owners"]:
+            for run in owner["runs"]:
+              parentPeak = max(parentPeak, run["peak_milli"].getInt())
+      checkpoint "parent peak: " & $parentPeak
+      check parentPeak > 1100
   stopOwned(daemon)
   removeDir(root)
 else:

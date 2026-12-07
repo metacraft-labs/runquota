@@ -20,7 +20,10 @@ const ClassSocketsServed* = defined(linux)
   ## each platform has to be shown to do before its daemon relies on it.
   ## Until then a daemon elsewhere announces `ClassesMinor` and keeps that
   ## minor's behaviour (the class block accepted on its one socket).
-const RqspProtocolMinor* = (when ClassSocketsServed: 21'u16 else: 21'u16)
+const RqspProtocolMinor* = (when ClassSocketsServed: 22'u16 else: 22'u16)
+  ## MINOR 22 (`LearnedWidthMinor`) ON BOTH ARMS: a request may leave its
+  ## preferred width to the daemon's learned width, on every platform.
+  ##
   ## MINOR 21 (`ClientNarrowMinor`) ON BOTH ARMS: a client may narrow its own
   ## resizable lease and declare its plan on every platform.
   ##
@@ -296,6 +299,16 @@ const ClientNarrowMinor* = 21'u16
   ## (`rqDeclareLeasePlan`). A client sends neither to an older daemon; there
   ## it keeps its target and waits to be narrowed. Reserved as 16 when it was
   ## specified, and numbered when it landed, as the next free minor.
+
+const LearnedWidthMinor* = 22'u16
+  ## The first daemon minor that reads bit 5 of the width block's flags
+  ## (`WidthRange.preferredDefault`): the request's preferred width is the
+  ## client's default, and the daemon replaces it with the command's learned
+  ## width when it has one (`runquota_daemon/learned_width`). An older
+  ## daemon ignores the bit, as it ignores every unknown width flag, and
+  ## grants within the range as sent; the bit needs no gate, and the minor
+  ## only tells a client that it is read. Numbered when it landed, as the
+  ## next free minor.
 
 const MaxLeasePlanPhases* = 32
   ## The most phases one `DeclareLeasePlan` may carry: a plan is a handful of
@@ -839,6 +852,8 @@ const WidthIoChoiceMask = 3'u32 shl WidthIoChoiceShift
   ## older daemon ignores them, as it does every reserved flag.
 const WidthMemoryPerSlotBit = 16'u32
   ## Bit 4 (`MemoryPerSlotMinor`): ``WidthRange.memoryPerSlot``.
+const WidthPreferredDefaultBit = 32'u32
+  ## Bit 5 (`LearnedWidthMinor`): ``WidthRange.preferredDefault``.
 const DecisionReclaimedBit = 1'u32
   ## Bit 0 of a decision's flags (the trailing block of a decision batch,
   ## and the trailing word of ``LeaseGranted``): a reclaimed grant. Other
@@ -901,6 +916,7 @@ proc writeWidthFields(w: var BinaryWriter; width: WidthRange) =
   if width.resizable: flags = flags or WidthResizableBit
   if width.acceptsReclaimed: flags = flags or WidthAcceptsReclaimedBit
   if width.memoryPerSlot: flags = flags or WidthMemoryPerSlotBit
+  if width.preferredDefault: flags = flags or WidthPreferredDefaultBit
   let choice =
     case width.ioChoice
     of icNone: 0'u32
@@ -920,6 +936,7 @@ proc readWidthFields(r: var BinaryReader; width: var WidthRange): bool =
   width.resizable = (flags and WidthResizableBit) != 0'u32
   width.acceptsReclaimed = (flags and WidthAcceptsReclaimedBit) != 0'u32
   width.memoryPerSlot = (flags and WidthMemoryPerSlotBit) != 0'u32
+  width.preferredDefault = (flags and WidthPreferredDefaultBit) != 0'u32
   case (flags and WidthIoChoiceMask) shr WidthIoChoiceShift
   of 1'u32: width.ioChoice = icDeclared
   of 2'u32:

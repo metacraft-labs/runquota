@@ -593,6 +593,12 @@ type
       ## A host lease's CPU range (negotiated widths). A request with one CPU
       ## value has both equal to it. While QUEUED, `resources.cpu` holds the
       ## preferred width; the grant narrows it to the widest value that fits.
+    preferredWidthLearned*: bool
+    preferredWidthSentMilli*: uint32
+      ## The request marked its preferred width as the client's default
+      ## (`WidthRange.preferredDefault`) and the command's learned width was
+      ## put in its place (`learned_width`): `cpuPreferredMilli` is the
+      ## width chosen, and this is the one the client sent.
     memoryPerSlotBytes*: uint64
       ## A ranged request's memory PER WHOLE SLOT (`WidthRange.memoryPerSlot`,
       ## `MemoryPerSlotMinor`); 0 when the request stated one total, or

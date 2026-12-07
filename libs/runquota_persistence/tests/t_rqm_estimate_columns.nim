@@ -20,6 +20,11 @@
 ## Falsifying mutation: bump `EstimateSchemaVersion` to 2 (the obvious
 ## "migration") -- case 1 then loads no rows at all.
 ##
+## The learned width's runs (`widthHistory`, the `width_history` column) are
+## guarded the same way: an old row loads with none, and the writer stores
+## and reloads them. Mutations: leaving them out of the pending queue's
+## encoding, or out of the upsert, brings the row back without them.
+##
 ## NO MOCKS: real SQLite files, the production writer thread.
 
 import std/[os, sequtils, strutils, tempfiles, unittest]
@@ -78,6 +83,8 @@ suite "the memory-cap columns of the learned-estimate store":
     check row.maxPeakSession == ""
     # Taught by nobody the daemon can name: a row from before `taught_by`.
     check row.taughtBy.len == 0
+    # No run recorded, so no learned width: a row from before the column.
+    check row.widthHistory.len == 0
 
     # Opening again adds no column twice.
     check loadLearnedEstimates(path).len == 1
@@ -91,6 +98,7 @@ suite "the memory-cap columns of the learned-estimate store":
       check names.count(column) == 1
     check names.count("max_peak_session") == 1
     check names.count("taught_by") == 1
+    check names.count("width_history") == 1
 
     var updated = row
     updated.maxObservedPeakBytes = 4_000'u64
@@ -106,6 +114,16 @@ suite "the memory-cap columns of the learned-estimate store":
     # id is a Windows SID's. Mutation: a queue encoding without `taughtBy`
     # stores '' and the row below comes back taught by nobody.
     updated.taughtBy = @[-7_000_000_000'i64, 1000'i64]
+    # The runs the learned width is computed from, oldest first, each with
+    # whether it was judged uncontended. Mutation: storing every run as
+    # not judged brings the first back without its verdict.
+    updated.widthHistory = @[
+      WidthObservation(peakMilli: 3990'u32, grantMilli: 4000'u32,
+        ownerId: 1000'i64, uncontended: true),
+      WidthObservation(peakMilli: 1000'u32, grantMilli: 8000'u32,
+        ownerId: -7_000_000_000'i64),
+      WidthObservation(peakMilli: 65535'u32, grantMilli: 8000'u32,
+        ownerId: 1000'i64)]
     let store = startEstimateStore(path)
     check enqueueEstimateWrite(store, updated)
     check waitForRow(path, "cc foo.c",

@@ -341,6 +341,12 @@ type
       ## the widest width in the range that memory leaves room for; that
       ## width then caps the range. A daemon below the minor ignores the
       ## bit, so a client sends it only to a daemon at that minor or above.
+    preferredDefault*: bool
+      ## ``preferredMilli`` is the client's DEFAULT, not a width its caller
+      ## chose (`LearnedWidthMinor`): the daemon may put the command's
+      ## learned width in its place (`runquota_daemon/learned_width`). A
+      ## daemon below the minor ignores the bit and grants within the range
+      ## as sent, which is what the client asked for before the bit existed.
     ioChoice*: IoChoice
     learnedIoClass*: IoClass
       ## With ``icLearned``: `normal` or `io-heavy` (a learned class is never
