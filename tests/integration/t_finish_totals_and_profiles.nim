@@ -32,6 +32,12 @@
 ##      (every burner's wall time within 5% of its CPU time); when they did
 ##      not, the nominal comparison is skipped and the output says so and
 ##      why. The tolerance is never widened to make a loaded host pass.
+##    Neither per-second comparison judges the seconds of the phase
+##    change (from the first phase's first burner ending to the second's
+##    last starting): the profile and the clocks split that edge between
+##    seconds differently, so a bound there would test where it fell. A
+##    deterministic case checks the per-second comparison against a run
+##    that failed on such a second (1391 against 1263).
 ##    Falsifying mutation: feed the sampler the live processes' own CPU
 ##    only (no reaped descendants' time): when the first phase's burners
 ##    are reaped the reading falls, the sampler holds it, and the second
@@ -221,6 +227,40 @@ when defined(linux) or defined(macosx):
       if not within(float64(shape[k]), 2000.0, 0.10):
         result.add($k & ": " & $shape[k] & " vs 2000")
 
+  proc edgeSeconds(edgeStartMillis, edgeEndMillis: int64): Slice[int] =
+    ## The profile seconds the phase change touches: every second that
+    ## overlaps `[edgeStart, edgeEnd]` ms after the clock mark, where
+    ## `edgeStart` is the end of the first phase's first burner to finish
+    ## and `edgeEnd` the start of the second phase's last burner to start.
+    int(edgeStartMillis div 1000) .. int(edgeEndMillis div 1000)
+
+  proc perSecondMisses[T: SomeInteger](samples: openArray[T];
+                       truth: openArray[float64];
+                       edge: Slice[int]):
+                       tuple[misses: seq[string], compared: int] =
+    ## The profile against the burners' own CPU, second by second, within
+    ## 10%. Skipped: the first sample (it includes the launch), the last
+    ## (it may be partial), seconds the burners used no CPU in, and the
+    ## seconds in `edge`. Those are boundary seconds too: the profile's
+    ## grid starts at the launch and the clocks' grid at the mark the
+    ## launched shell writes a few ms later, so the two split the falling
+    ## edge between seconds differently. Each ms of offset moves up to 8
+    ## CPU-ms across the boundary: a few % of 8000, but 10% of the little
+    ## that is left once most of the first phase has ended (a real run:
+    ## 1391 against 1263). A bound there tests where the edge fell, not the
+    ## sampler. Each miss is reported as "i: actual vs truth." (the truth
+    ## rounded to whole milli-CPUs, as `formatFloat` prints it);
+    ## `compared` counts the seconds actually judged, so a caller can
+    ## tell a clean run from one that skipped everything.
+    for i in 1 ..< samples.len - 1:
+      if i in edge or i >= truth.len: continue
+      let expected = truth[i]
+      if expected <= 0.0: continue
+      inc result.compared
+      if not within(float64(samples[i]), expected, 0.10):
+        result.misses.add($i & ": " & $samples[i] & " vs " &
+          formatFloat(expected, ffDecimal, 0))
+
   let self = getAppFilename()
 
   suite "finish totals from the launcher":
@@ -380,6 +420,15 @@ when defined(linux) or defined(macosx):
       var phase1End = 0'i64
       for i in 0 ..< 8: phase1End = max(phase1End, burns[i].endNs - origin)
       checkpoint "first phase ended at " & $(phase1End div 1_000_000) & " ms"
+      # The phase change, from the first burner of the first phase to end
+      # to the last of the second to start: the falling and rising edges.
+      var edgeStart = high(int64)
+      var edgeEnd = phase1End
+      for i in 0 ..< 8: edgeStart = min(edgeStart, burns[i].endNs - origin)
+      for i in 8 ..< 10: edgeEnd = max(edgeEnd, burns[i].startNs - origin)
+      let edge = edgeSeconds(edgeStart div 1_000_000, edgeEnd div 1_000_000)
+      checkpoint "phase change from " & $(edgeStart div 1_000_000) & " to " &
+        $(edgeEnd div 1_000_000) & " ms: seconds " & $edge
       # DID THE BURNERS GET THEIR CPU? Each is bounded by CPU time, so one
       # that shared its core ran longer than the CPU it used. Within 5%,
       # every one of them had a core to itself and the nominal curve is
@@ -399,16 +448,17 @@ when defined(linux) or defined(macosx):
       checkpoint "worst burner wall/CPU " & formatFloat(worstStretch, ffDecimal, 3)
 
       # Every full second but the boundary seconds: within 10% of the real
-      # use. The last sample may be partial and the first includes launch.
-      var mismatches: seq[string] = @[]
-      for i in 1 ..< samples.len - 1:
-        let expected = truth(i)
-        if expected <= 0.0: continue
-        if not within(float64(samples[i]), expected, 0.10):
-          mismatches.add($i & ": " & $samples[i] & " vs " &
-            formatFloat(expected, ffDecimal, 0))
+      # use (perSecondMisses says which are boundary seconds and why).
+      var truths: seq[float64] = @[]
+      for i in 0 ..< samples.len: truths.add(truth(i))
+      let (mismatches, compared) = perSecondMisses(samples, truths, edge)
       checkpoint "against the burners' own CPU: " & $mismatches
       check mismatches.len == 0
+      # Not vacuous: the phase change leaves most of a ~30 s run compared.
+      # Counted by the comparison itself, so a skip rule that swallowed
+      # the run fails here and not only in the deterministic case.
+      checkpoint "seconds compared " & $compared
+      check compared >= 20
 
       # Against the nominal curve, the seconds wholly inside each phase --
       # when that is the curve that ran.
@@ -422,7 +472,7 @@ when defined(linux) or defined(macosx):
           if hi <= phase1End and i < 10: 8000.0
           elif lo >= phase1End: 2000.0
           else: -1.0
-        if nominal < 0.0: continue
+        if nominal < 0.0 or i in edge: continue
         if not within(float64(samples[i]), nominal, 0.10):
           nominalMisses.add($i & ": " & $samples[i] & " vs " & $nominal)
       checkpoint "against the nominal curve: " & $nominalMisses
@@ -503,6 +553,41 @@ when defined(linux) or defined(macosx):
       var high = observed
       high[3] = 9000
       check nominalShapeMisses(high) == @["3: 9000 vs 8000"]
+
+    test "the per-second comparison skips the seconds of the phase change":
+      # A run on a contended host (runquota 34fb3f7c) whose first phase
+      # ended at 11106 ms read second 10, inside the falling edge, as 1391
+      # against the clocks' 1263 (+10.1%); every other second matched.
+      # Second 10 is that run's; the rest of the profile is illustrative,
+      # with the clocks 1% above it. Second 10 lies in that run's edge
+      # whatever its start: the first phase still burned in it (1263 > 0)
+      # and had partly ended before it closed (1263 < 8000).
+      const samples = [8650, 7850, 7900, 7950, 8010, 7990, 7930, 7960, 8020,
+        7970, 1391, 2180, 1980, 2000, 2010, 1990, 2005, 1995, 2000, 1985,
+        2010, 1990, 2000, 2005, 1995, 2000, 1990, 2010, 2000, 2005, 1200]
+      var truth: seq[float64] = @[]
+      for i in 0 ..< samples.len:
+        truth.add(float64(samples[i]) * 1.01)
+      truth[10] = 1263.0
+      let edge = edgeSeconds(10_040, 11_106)
+      check edge == 10 .. 11
+      # Seconds 1 to 29 but the edge's two: 27 judged, none missed.
+      check perSecondMisses(samples, truth, edge) ==
+        (misses: newSeq[string](), compared: 27)
+      # Judged with no second excluded, the run fails on second 10 alone,
+      # as the suite did.
+      check perSecondMisses(samples, truth, 0 .. -1) ==
+        (misses: @["10: 1391 vs 1263."], compared: 29)
+      # Negative controls: the seconds either side of the edge are still
+      # compared.
+      var low = samples
+      low[9] = 7000
+      check perSecondMisses(low, truth, edge).misses ==
+        @["9: 7000 vs 8050."]
+      var high = samples
+      high[12] = 2300
+      check perSecondMisses(high, truth, edge).misses ==
+        @["12: 2300 vs 2000."]
 
     test "a tree burning 8 CPUs for 10 s then 2 for 20 s yields that curve (profiles alone)":
       curveCase("profiles=on,tree-sampling=off")
