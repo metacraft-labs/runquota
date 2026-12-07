@@ -29,12 +29,19 @@
 ## * A PARENT THAT HOLDS NO MEMORY OF ITS OWN (a nested `run` without
 ##   `--mem`) exports 0, and a client below it asking for 1 GiB runs inside
 ##   the reservation above it, at 0, with the notice.
+## * THE NOTICE IS ON STDERR: each of the three, with its two streams
+##   written to separate files, prints the notice on stderr, and its stdout
+##   holds exactly what its command printed.
+## * A PARENT THE DAEMON CANNOT USE (it names another daemon run): each of
+##   the three falls back to a host lease sent the `--mem` asked for,
+##   unclamped, and prints no clamp notice. A notice printed before the
+##   sub-lease request was refused would be false.
 ##
 ## No mocks: the shipped `runquota` and `runquotad`, a private daemon, and
 ## `/bin/sh` scripts standing in for a build step.
 
 when defined(posix):
-  import std/[json, os, strutils, unittest]
+  import std/[json, os, strtabs, strutils, unittest]
 
   import nested_clients_fixture
 
@@ -152,6 +159,78 @@ echo "unclamped-rc=$?"
       check middle.memoryOf == 0
       check bottom.parentOf == middle.idOf
       check bottom.memoryOf == 0
+
+    test "the notice is on stderr, and the command's stdout is untouched":
+      # `runOuter` merges the outer client's streams, so each nested client
+      # writes its own two streams to separate files here.
+      var daemon = startNestedDaemon("rqmcs", 1000)
+      defer: daemon.stop()
+      let script = daemon.writeScript("streams.sh", """
+"$RQN_CLI" acquire --mem 2gib --stats-key s-acquire -- echo s-acquire-stdout > "$RQN_DIR/acquire.out" 2> "$RQN_DIR/acquire.err"
+echo "s-acquire-rc=$?"
+"$RQN_CLI" run --width 1 --mem 2GiB --stats-key s-run -- echo s-run-stdout > "$RQN_DIR/run.out" 2> "$RQN_DIR/run.err"
+echo "s-run-rc=$?"
+"$RQN_CLI" jobserver --width 1 --mem 2GiB --stats-key s-jobserver -- echo s-jobserver-stdout > "$RQN_DIR/jobserver.out" 2> "$RQN_DIR/jobserver.err"
+echo "s-jobserver-rc=$?"
+""")
+      let outer = daemon.runOuter(["run", "--width", "1", "--stats-key",
+        "outer", "--", "sh", script], OuterBoundSeconds)
+      checkpoint outer.output
+      check not outer.timedOut
+      check outer.code == 0
+      for (who, key, stem) in [("runquota acquire", "s-acquire", "acquire"),
+                               ("runquota run", "s-run", "run"),
+                               ("runquota jobserver", "s-jobserver",
+                                "jobserver")]:
+        checkpoint who
+        check (key & "-rc=0") in outer.output
+        let errPath = daemon.root / (stem & ".err")
+        let outPath = daemon.root / (stem & ".out")
+        let errText = if fileExists(errPath): readFile(errPath) else: ""
+        let outText = if fileExists(outPath): readFile(outPath) else: ""
+        checkpoint "stderr: " & errText
+        checkpoint "stdout: " & outText
+        check errText.noticeCount(who) == 1
+        # Exactly what the command printed: no notice, nothing else.
+        check outText == key & "-stdout\n"
+
+    test "a parent the daemon cannot use: no notice, and a host lease " &
+        "with the memory asked for":
+      # The parent named by the environment does not exist, so the daemon
+      # refuses it as unusable and each client falls back to a host lease.
+      # That lease is sent the `--mem` asked for, unclamped, so a clamp
+      # notice printed before the refusal would be false.
+      var daemon = startNestedDaemon("rqmcu", 1000)
+      defer: daemon.stop()
+      let asked = 64'i64 * 1024 * 1024
+      for (verb, key) in [("acquire", "u-acquire"), ("run", "u-run"),
+                          ("jobserver", "u-jobserver")]:
+        let who = "runquota " & verb
+        checkpoint who
+        var env = newStringTable(modeCaseSensitive)
+        for k, v in daemon.env: env[k] = v
+        env["RUNQUOTA_PARENT_LEASE"] = "9999@0123456789abcdef"
+        env["RUNQUOTA_PARENT_MEMORY_BYTES"] = "0"
+        let file = key & ".json"
+        var args = @[verb]
+        if verb != "acquire": args.add @["--width", "1"]
+        args.add @["--mem", "64MiB", "--stats-key", key, "--", "sh", "-c",
+          "\"$RQN_CLI\" leases --json > \"$RQN_DIR/" & file & "\"; echo " &
+            key & "-ran"]
+        let run = daemon.runWith(env, args, OuterBoundSeconds)
+        checkpoint run.output
+        check not run.timedOut
+        check run.code == 0
+        check (key & "-ran") in run.output
+        # The unusable-parent path really was taken.
+        check "cannot be used" in run.output
+        check "taking a host lease" in run.output
+        check ClampNotice notin run.output
+        let leases = readJsonFile(daemon.root / file)
+        checkpoint file & ": " & (if leases.isNil: "missing" else: $leases)
+        let lease = leases.leaseByStatsKey(key)
+        check lease.parentOf == 0
+        check lease.memoryOf == asked
 else:
   import ../support/reasoned_skip
   platformUnavailable(
