@@ -119,6 +119,13 @@ type
       ## (Unix milliseconds); 0 when not recorded.
     previousMaxSession*: string
       ## The name of the session that ran it; "" when not recorded.
+    killBytes*: uint64
+      ## WARN FIRST, KILL AT THE BUDGET (protocol minor `WarnFirstMinor`):
+      ## for a `learned` or `declared` cap, the figure a kill-mode launcher
+      ## enforces, min(B, max(the cap, B − H)): the memory admission had not
+      ## promised to anyone else at the grant. The cap itself is then a
+      ## warning threshold. 0 for a `budget` cap (its cap already is
+      ## B − H), and from a daemon below the minor.
 
   FinishMemoryCap* = object
     ## What a launcher that enforced or measured a cap reports with the

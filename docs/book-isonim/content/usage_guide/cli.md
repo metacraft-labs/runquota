@@ -691,6 +691,21 @@ that exceeds its cap is reported, never learned: the launcher prints what the
 cap was, the peak, and both ways to say the growth is expected. A run that
 exceeds a cap computed from the free budget is told it is not a regression.
 
+**A learned or declared cap warns; it does not kill.** One command id often
+covers runs of different sizes, such as every provider compile on a host or
+every `nix develop -c ...` in a repository, so a run can legitimately need
+several times the largest peak recorded so far. In `kill` mode, a tree that
+passes its learned or declared cap is therefore not stopped. It ends
+normally, and the launcher prints `memory cap passed (warning)` with the same
+details and remedies. The tree is killed only when it passes the memory that
+was free when its lease was granted, which is memory promised to other work.
+That figure is never below the cap. Such a kill is reported as
+`stopped at the memory free when it started`, and names the cap it passed
+first. A cap computed from the free budget, and a size given in
+`RUNQUOTA_MEMORY_CAP`, still kill at the cap. This needs a daemon from this
+release or later: an older daemon does not send the free-memory figure, so
+the launcher kills only past the machine's whole budget.
+
 **A command whose peak depends on state it does not name** gets no cap from
 its history. An incremental tool is the case: `cargo build` with a kept
 target directory peaks at about 25 MiB when everything is fresh and at well

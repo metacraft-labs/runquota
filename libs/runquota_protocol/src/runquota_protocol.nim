@@ -24,7 +24,11 @@ const ClassSocketsServed* = defined(linux)
   ## each platform has to be shown to do before its daemon relies on it.
   ## Until then a daemon elsewhere announces `ClassesMinor` and keeps that
   ## minor's behaviour (the class block accepted on its one socket).
-const RqspProtocolMinor* = (when ClassSocketsServed: 27'u16 else: 27'u16)
+const RqspProtocolMinor* = (when ClassSocketsServed: 28'u16 else: 28'u16)
+  ## MINOR 28 (`WarnFirstMinor`) ON BOTH ARMS: a learned or declared cap
+  ## is a warning, and the grant carries the kill figure a launcher
+  ## enforces instead, on every platform.
+  ##
   ## MINOR 27 (`FreeMemoryClampMinor`) ON BOTH ARMS: every platform's
   ## daemon clamps a sub-lease's memory marked clampable to its parent's
   ## free memory.
@@ -432,6 +436,18 @@ const SubLeaseMemoryClampBit* = 1'u32
   ## the request's memory is clampable to the parent's free memory.
 const KnownSubLeaseFlags = SubLeaseMemoryClampBit
   ## Every `RequestSubLease` flag this build reads; any other is refused.
+const WarnFirstMinor* = 28'u16
+  ## The first daemon minor that WARNS AT A LEARNED CAP AND KILLS ONLY AT THE
+  ## BUDGET: a cap block flagged `DecisionCapKillBit` is followed (after the
+  ## provenance, when that is flagged too) by the kill figure K as a u64, and
+  ## the block's cap is then a warning threshold. Daemon to client, gated as
+  ## `CapProvenanceMinor` is: the daemon sets the bit only on a connection
+  ## whose client announced this minor. An older client, which would kill at
+  ## the cap it is sent, is sent K as a `budget` cap instead
+  ## (`memory_caps.capForClientMinor`). A client at this minor reading a
+  ## `learned` or `declared` block without the bit (an older daemon) kills
+  ## only past the machine's budget. Numbered when it landed, as the next
+  ## free minor.
 const ClientMinorToken* = "rqsp-minor="
   ## The `Hello.desiredCapabilities` token by which a client announces the
   ## protocol minor it decodes (`rqsp-minor=14`): what lets a daemon add
@@ -959,6 +975,9 @@ const DecisionReclaimedBit = 1'u32
 const DecisionCapProvenanceBit = 4'u32
   ## Bit 2 of a decision's flags (`CapProvenanceMinor`): its cap block is
   ## followed by the provenance of the largest successful peak.
+const DecisionCapKillBit = 8'u32
+  ## Bit 3 of a decision's flags (`WarnFirstMinor`): its cap block is
+  ## followed by the kill figure, after the provenance when bit 2 is set.
 const DecisionMemoryCapBit = 2'u32
   ## Bit 1 of a decision's flags (`MemoryCapMinor`): the decision carries a
   ## memory-cap block, which follows the flags (after the flags word of
@@ -987,6 +1006,13 @@ proc readCapProvenance(r: var BinaryReader; cap: var GrantMemoryCap): bool =
   if not r.readString(cap.previousMaxSession): return false
   cap.provenanceKnown = true
   true
+
+proc readCapKill(r: var BinaryReader; cap: var GrantMemoryCap): bool =
+  ## After the cap block (and the provenance), when flagged
+  ## `DecisionCapKillBit`. A kill figure of 0 is not one: the bit says K is
+  ## present, so 0 bytes spell no grant.
+  if not r.readU64(cap.killBytes): return false
+  cap.killBytes > 0'u64
 
 proc readGrantMemoryCap(r: var BinaryReader; cap: var GrantMemoryCap): bool =
   ## Structural, plus the one fact about the bytes a client must be able to
@@ -1416,12 +1442,16 @@ proc encodeLeaseDecisionBatch*(msg: LeaseDecisionBatchMessage): string =
       if decision.memoryCap.known: flags = flags or DecisionMemoryCapBit
       if decision.memoryCap.known and decision.memoryCap.provenanceKnown:
         flags = flags or DecisionCapProvenanceBit
+      if decision.memoryCap.known and decision.memoryCap.killBytes > 0'u64:
+        flags = flags or DecisionCapKillBit
       w.writeU32(flags)
     for decision in msg.decisions:
       if decision.memoryCap.known:
         w.writeGrantMemoryCap(decision.memoryCap)
         if decision.memoryCap.provenanceKnown:
           w.writeCapProvenance(decision.memoryCap)
+        if decision.memoryCap.killBytes > 0'u64:
+          w.writeU64(decision.memoryCap.killBytes)
   w.data
 
 proc decodeLeaseDecisionBatch*(payload: string;
@@ -1457,16 +1487,18 @@ proc decodeLeaseDecisionBatch*(payload: string;
     # One entry per decision or the block is malformed: which decision a
     # flag belongs to must not be guesswork.
     if flagsCount != count: return false
-    var capped: seq[(int, bool)] = @[]
+    var capped: seq[(int, bool, bool)] = @[]
     for i in 0 ..< decisions.len:
       var flags: uint32
       if not r.readU32(flags): return false
       decisions[i].reclaimed = (flags and DecisionReclaimedBit) != 0'u32
       if (flags and DecisionMemoryCapBit) != 0'u32:
-        capped.add((i, (flags and DecisionCapProvenanceBit) != 0'u32))
-    for (i, provenance) in capped:
+        capped.add((i, (flags and DecisionCapProvenanceBit) != 0'u32,
+          (flags and DecisionCapKillBit) != 0'u32))
+    for (i, provenance, kill) in capped:
       if not r.readGrantMemoryCap(decisions[i].memoryCap): return false
       if provenance and not r.readCapProvenance(decisions[i].memoryCap): return false
+      if kill and not r.readCapKill(decisions[i].memoryCap): return false
   if r.remaining != 0: return false
   msg = LeaseDecisionBatchMessage(sessionId: sessionId(sessionRaw),
       decisions: decisions)
@@ -1498,12 +1530,16 @@ proc encodeLeaseGranted*(msg: LeaseGrantedMessage): string =
   if msg.memoryCap.known: flags = flags or DecisionMemoryCapBit
   if msg.memoryCap.known and msg.memoryCap.provenanceKnown:
     flags = flags or DecisionCapProvenanceBit
+  if msg.memoryCap.known and msg.memoryCap.killBytes > 0'u64:
+    flags = flags or DecisionCapKillBit
   if flags != 0'u32:
     w.writeU32(flags)
   if msg.memoryCap.known:
     w.writeGrantMemoryCap(msg.memoryCap)
     if msg.memoryCap.provenanceKnown:
       w.writeCapProvenance(msg.memoryCap)
+    if msg.memoryCap.killBytes > 0'u64:
+      w.writeU64(msg.memoryCap.killBytes)
   w.data
 
 proc decodeLeaseGranted*(payload: string; msg: var LeaseGrantedMessage): bool =
@@ -1522,6 +1558,8 @@ proc decodeLeaseGranted*(payload: string; msg: var LeaseGrantedMessage): bool =
       if not r.readGrantMemoryCap(memoryCap): return false
       if (flags and DecisionCapProvenanceBit) != 0'u32 and
           not r.readCapProvenance(memoryCap): return false
+      if (flags and DecisionCapKillBit) != 0'u32 and
+          not r.readCapKill(memoryCap): return false
   if r.remaining != 0: return false
   msg = LeaseGrantedMessage(
     sessionId: sessionId(sessionRaw),

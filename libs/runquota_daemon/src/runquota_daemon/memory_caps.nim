@@ -19,6 +19,7 @@
 import runquota_core/memory_cap
 import runquota_persistence/types
 import runquota_protocol/types as protocolTypes
+from runquota_protocol import WarnFirstMinor
 
 const DeclarationScope* = "declared:"
   ## The estimate-table scope that holds GROWTH DECLARATIONS
@@ -99,7 +100,17 @@ proc grantMemoryCap*(maxPeakBytes, declaredBytes, budgetBytes,
   ##   this is at least its own effective memory, and the cap never undercuts
   ##   what admission charged. A breach of it is not a regression: the
   ##   command has no recorded maximum and the host was short.
+  ##
+  ## WARN FIRST, KILL AT THE BUDGET (operator decision 2026-12-07). A
+  ## `learned` or `declared` cap is a warning threshold, and the grant also
+  ## carries the kill figure K = min(B, max(the cap, B − H)) in `killBytes`:
+  ## a kill-mode launcher enforces K and only warns at the cap. K is never
+  ## below the cap, so no run is killed sooner than the cap alone would
+  ## have killed it, and it is fixed at the grant like the `budget` cap. A
+  ## `budget` cap has none: its cap already is B − H.
   let factor = effectiveFactorMilli(factorMilli)
+  let free =
+    if othersBytes >= budgetBytes: 0'u64 else: budgetBytes - othersBytes
   result = GrantMemoryCap(known: true, previousMaxBytes: maxPeakBytes,
     factorMilli: factor, budgetBytes: budgetBytes,
     provenanceKnown: maxPeakUnixMillis > 0'u64,
@@ -118,8 +129,6 @@ proc grantMemoryCap*(maxPeakBytes, declaredBytes, budgetBytes,
       result.capBytes = min(budgetBytes, learned)
       result.basis = mcbLearned
   else:
-    let free =
-      if othersBytes >= budgetBytes: 0'u64 else: budgetBytes - othersBytes
     # A DECLARATION ONLY RAISES A CAP. With no recorded maximum the cap
     # would otherwise be the free budget, and a declaration smaller than
     # that would LOWER it -- turning "this command is expected to grow" into
@@ -131,6 +140,23 @@ proc grantMemoryCap*(maxPeakBytes, declaredBytes, budgetBytes,
     else:
       result.capBytes = free
       result.basis = mcbBudget
+  if result.basis in {mcbLearned, mcbDeclared}:
+    result.killBytes = min(budgetBytes, max(result.capBytes, free))
+
+proc capForClientMinor*(cap: GrantMemoryCap; clientMinor: uint16):
+    GrantMemoryCap =
+  ## The cap block a client that announced `clientMinor` is sent, as far as
+  ## the kill figure goes (`WarnFirstMinor`). A client below the minor kills
+  ## at the cap it is given, so a `learned` or `declared` cap with a kill
+  ## figure goes to it as that figure with basis `budget`: it then kills
+  ## only where a current client would, never warns, and its measured
+  ## successes still raise M (the learned figures do not depend on the
+  ## basis of a clean finish). Every other block goes as it is.
+  result = cap
+  if clientMinor < WarnFirstMinor and cap.known and cap.killBytes > 0'u64:
+    result.capBytes = cap.killBytes
+    result.basis = mcbBudget
+    result.killBytes = 0'u64
 
 proc finishBreachesCap*(finish: LeaseFinishedMessage): bool =
   ## A finish that passed its cap: killed by it, or a block that says an
@@ -150,13 +176,16 @@ proc learnFromFinish*(row: var LearnedEstimateRow; finish: LeaseFinishedMessage;
   ##
   ## THE RULES (each one is a sentence of the memory-cap design, in order):
   ##
-  ## 1. A BREACH DOES NOT CHANGE THE LEARNED FIGURES. A cap-exceeded finish,
-  ##    or a block flagged `capReached` or `exceededAdvisory`, of basis
-  ##    `learned`, `declared`, `run-size` or `run-lifted`, changes neither
-  ##    the conservative figure nor M: exceeding the cap is an issue to
-  ##    report, and learning it would make the next cap follow the
-  ##    regression. The row records the outcome and the breach's cap, peak
-  ##    and time, so the report can say what was exceeded and when.
+  ## 1. A BREACH DOES NOT CHANGE M. A cap-exceeded finish, or a block
+  ##    flagged `capReached` or `exceededAdvisory`, of basis `learned`,
+  ##    `declared`, `run-size` or `run-lifted`, leaves M alone: exceeding the
+  ##    cap is an issue to report, and learning it would make the next cap
+  ##    follow the regression. The row records the outcome and the breach's
+  ##    cap, peak and time, so the report can say what was exceeded and
+  ##    when. A tree that passed its cap and RAN ON (`exceededAdvisory`
+  ##    without a kill: a warning under warn-first, or an advisory breach)
+  ##    raises the conservative figure to 1.25 × its peak, since admission
+  ##    must charge what it used (amended 2026-12-08).
   ## 2. A BREACH OF A `budget` CAP is not a regression -- the command has no
   ##    recorded maximum and the host was short -- so it is treated as an
   ##    outside kill: the conservative figure becomes max(current, 2 ×
@@ -196,6 +225,15 @@ proc learnFromFinish*(row: var LearnedEstimateRow; finish: LeaseFinishedMessage;
     if capBlock.basis == mcbBudget:
       row.conservativeMemoryBytes = max(row.conservativeMemoryBytes,
         doubledFor(breachPeak, leaseMemoryBytes))
+    elif capBlock.exceededAdvisory and finish.finish.kind != lfCapExceeded:
+      # A TREE THAT PASSED ITS CAP AND RAN ON (a warning in kill mode, or
+      # an advisory breach) used that memory: admission must charge it, or
+      # a command that keeps warning is admitted at its old size while it
+      # runs at the new one. M stays: the breach is still not learned as
+      # the command's size.
+      let scaled = saturatingMul(breachPeak, 125'u64) div 100'u64
+      row.conservativeMemoryBytes = max(row.conservativeMemoryBytes,
+        max(breachPeak, scaled))
     return true
   if observedPeakBytes > 0'u64:
     row.recentPeakMemoryBytes = observedPeakBytes

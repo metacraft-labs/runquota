@@ -845,7 +845,12 @@ proc runRun*(args: seq[string];
     stderr.writeLine("runquota run: memory cap " &
       (if memoryCap.capBytes > 0'u64:
         $memoryCap.capBytes & " bytes (" & $memoryCap.basis & ", " &
-          $memoryCap.action & ")"
+          $memoryCap.action & ")" &
+          (if memoryCap.warnBytes > 0'u64:
+            "; warns past " & $memoryCap.warnBytes & " bytes (" &
+              $memoryCap.basis & "), kills past " & $memoryCap.capBytes &
+              " bytes"
+           else: "")
        elif memoryCap.measure: "lifted; measured"
        else: "none: " & memoryCap.reason) &
       (if memoryCap.capBytes > 0'u64 and capMode.reason.len > 0:
@@ -934,7 +939,8 @@ proc runRun*(args: seq[string];
     # sent.
     printMemoryCapReport(memoryCapReport(options.command.join(" "),
       statsKey, lease.memoryCap, capBlock,
-      killed = outcome.kind == lfCapExceeded))
+      killed = outcome.kind == lfCapExceeded,
+        killBytes = memoryCap.warnFirstKillBytes))
     lease.finish(outcome = outcome,
       peakMemoryBytes = completion.peakResidentMemoryBytes,
       processCount = completion.processCount,

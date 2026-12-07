@@ -415,7 +415,8 @@ proc runWithGrantedLease*(session: var RunQuotaSession;
     let capBlock = completion.finishMemoryCap(cap)
     result.memoryCapReport = memoryCapReport(command.argv.join(" "),
       commandStatsId, lease.memoryCap, capBlock,
-      killed = outcome.kind == lfCapExceeded)
+      killed = outcome.kind == lfCapExceeded,
+        killBytes = cap.warnFirstKillBytes)
     result.process = completion
     result.stdoutBytes = completion.stdoutBytes
     result.stderrBytes = completion.stderrBytes

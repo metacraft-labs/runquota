@@ -2862,7 +2862,8 @@ proc runJobserverVerb(args: seq[string];
       let capBlock = completion.finishMemoryCap(memoryCap)
       unstoppableWrites:
         printMemoryCapReport(memoryCapReport(command.join(" "), statsKey,
-          lease.memoryCap, capBlock, killed = outcome.kind == lfCapExceeded))
+          lease.memoryCap, capBlock, killed = outcome.kind == lfCapExceeded,
+        killBytes = memoryCap.warnFirstKillBytes))
       lease.finish(outcome = outcome,
         peakMemoryBytes = completion.peakResidentMemoryBytes,
         processCount = completion.processCount,
@@ -3057,7 +3058,8 @@ proc runJobserverVerb(args: seq[string];
       let outcome = finishOutcome(completion)
       let capBlock = completion.finishMemoryCap(memoryCap)
       printMemoryCapReport(memoryCapReport(command.join(" "), statsKey,
-        lease.memoryCap, capBlock, killed = outcome.kind == lfCapExceeded))
+        lease.memoryCap, capBlock, killed = outcome.kind == lfCapExceeded,
+        killBytes = memoryCap.warnFirstKillBytes))
       lease.finish(outcome = outcome,
         peakMemoryBytes = completion.peakResidentMemoryBytes,
         processCount = completion.processCount,

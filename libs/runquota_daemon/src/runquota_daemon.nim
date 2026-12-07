@@ -2937,10 +2937,12 @@ proc sendsMemoryCap(context: ConnectionContext): bool =
 
 proc capFor(context: ConnectionContext; cap: GrantMemoryCap): GrantMemoryCap =
   ## The cap block this connection's client decodes: none below
-  ## `MemoryCapMinor`, and without the provenance below `CapProvenanceMinor`
-  ## (an older client refuses bytes after the cap block).
+  ## `MemoryCapMinor`, without the provenance below `CapProvenanceMinor`
+  ## (an older client refuses bytes after the cap block), and below
+  ## `WarnFirstMinor` with the kill figure as a `budget` cap
+  ## (`capForClientMinor`): such a client kills at the cap it is sent.
   if not context.sendsMemoryCap(): return GrantMemoryCap(known: false)
-  result = cap
+  result = capForClientMinor(cap, context.clientMinor)
   if context.clientMinor < CapProvenanceMinor:
     result.provenanceKnown = false
     result.previousMaxUnixMillis = 0'u64
