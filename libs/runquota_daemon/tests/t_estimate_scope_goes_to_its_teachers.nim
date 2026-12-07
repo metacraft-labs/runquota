@@ -106,7 +106,7 @@ proc teach(daemon: var RunQuotaDaemon; session: uint64; command: string;
     resources: resourceVector(milliCpu(1000), bytes(64'u64 * 1024 * 1024)))
   daemon.updateEstimateFromFinish(lease, LeaseFinishedMessage(
     sessionId: sessionId(session), peakMemoryBytes: 50'u64 * 1024 * 1024),
-    cvUnknown)
+    false)
 
 proc scopes(daemon: RunQuotaDaemon; viewer: Viewer): Table[string, string] =
   ## command id -> the scope the viewer is shown ("" when withheld).
@@ -225,7 +225,7 @@ suite "a learned estimate's scope goes to the owners who taught it":
       sessionId: sessionId(session), finish: succeeded(),
       peakMemoryBytes: 50'u64 * 1024 * 1024,
       memoryCap: FinishMemoryCap(present: true,
-        treePeakBytes: 50'u64 * 1024 * 1024)), cvUnknown)
+        treePeakBytes: 50'u64 * 1024 * 1024)), false)
 
   test "the session that set a row's peak follows its scope":
     let root = getTempDir() / ("rq-estimate-peak-session-" &

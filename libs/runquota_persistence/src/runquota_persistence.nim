@@ -162,15 +162,23 @@ const MemoryCapColumns* = ["max_observed_peak_bytes", "declared_cap_bytes",
   ## order the reads and the upsert list them.
 
 proc encodeWidthHistory*(history: openArray[WidthObservation]): string =
-  ## `peak:grant:owner:uncontended` entries (milli-CPUs, milli-CPUs, owner
-  ## id, 1 or 0), `;`-separated, oldest first: the `width_history`
-  ## column's text, and the pending queue's field. It holds neither `,` nor `|`, the separators
-  ## those split on. Text, as `taught_by` is, so a row stays readable with
-  ## the `sqlite3` shell.
+  ## `peak:grant:owner:free` entries (milli-CPUs, milli-CPUs, owner id, and
+  ## 2 or 0 for `freeAboveGrant`), `;`-separated, oldest first: the
+  ## `width_history` column's text, and the pending queue's field. It holds
+  ## neither `,` nor `|`, the separators those split on.
+  ##
+  ## A FLAG OF 1 IS AN OLDER JUDGEMENT, read as 0 (`decodeWidthHistory`): it
+  ## said the run's other load was at most a share of the whole host, which
+  ## on a small host holds while a whole CPU of the grant was taken. Writing
+  ## the new judgement as 2 keeps a store written by the older rule from
+  ## showing room it never measured.
+  ##
+  ## Text, as `taught_by` is, so a row stays readable with the `sqlite3`
+  ## shell.
   for i, entry in history:
     if i > 0: result.add(';')
     result.add($entry.peakMilli & ":" & $entry.grantMilli & ":" &
-      $entry.ownerId & ":" & (if entry.uncontended: "1" else: "0"))
+      $entry.ownerId & ":" & (if entry.freeAboveGrant: "2" else: "0"))
 
 proc decodeWidthHistory*(text: string): seq[WidthObservation] =
   ## Inverse of `encodeWidthHistory`. A malformed entry, or one with no
@@ -181,7 +189,7 @@ proc decodeWidthHistory*(text: string): seq[WidthObservation] =
   ## more is trimmed when it is read.
   for entry in text.split(';'):
     let parts = entry.split(':')
-    if parts.len != 4 or parts[3] notin ["0", "1"]:
+    if parts.len != 4 or parts[3] notin ["0", "1", "2"]:
       continue
     try:
       let peak = parseUInt(parts[0])
@@ -191,7 +199,7 @@ proc decodeWidthHistory*(text: string): seq[WidthObservation] =
           grant <= uint64(high(uint32)):
         result.add(WidthObservation(peakMilli: uint32(peak),
           grantMilli: uint32(grant), ownerId: int64(owner),
-          uncontended: parts[3] == "1"))
+          freeAboveGrant: parts[3] == "2"))
     except ValueError:
       discard
 

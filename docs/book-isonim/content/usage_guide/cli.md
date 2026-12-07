@@ -296,11 +296,15 @@ learned and the default stays.
   - A single-threaded command first run at the default drops to one slot.
   - A command that used more than it was granted asks for what it used.
   - A command that fills every width it gets keeps the default.
-- Only a run that had the CPU it was granted counts as leaving room unused.
-  A run that shared a busy host may have peaked low because the CPU was
-  taken. The daemon judges each run from its own samples of the host's CPU
-  use. It takes them only while capture and ambient sampling are both on
-  (`--measurement capture=on`, with a nonzero
+- Only a run that had CPU free beyond what it was granted counts as leaving
+  room unused. A run that shared a busy host may have peaked low because the
+  CPU was taken. At every sample taken during the run, the host's CPUs minus
+  the load that was not the run's own must have been at least its grant plus
+  one CPU. So on a 4-CPU host a run granted 4 never shows room, and with one
+  CPU busy elsewhere neither does a run granted 3. The daemon judges each run
+  from its own samples of the host's CPU use, and a run longer than about an
+  hour on its last hour. It takes the samples only while capture and ambient
+  sampling are both on (`--measurement capture=on`, with a nonzero
   `--ambient-sample-interval-millis`, 1000 ms by default), so a run is
   judged only when it lasts longer than one sampling interval. With capture
   off, no run is judged, and the learned width never narrows a run below the
@@ -316,7 +320,7 @@ An explicit `PREF` is never replaced. `runquota leases --json` shows
 `preferred_width_learned` and the width that was sent, when the learned
 width changed it. `runquota estimates --json` shows each command's
 `learned_width` for your runs, with the runs it was learned from and
-whether each one was judged `uncontended`.
+whether each one had CPU free beyond its grant (`free_above_grant`).
 
 ### Inside another lease or a jobserver bridge
 

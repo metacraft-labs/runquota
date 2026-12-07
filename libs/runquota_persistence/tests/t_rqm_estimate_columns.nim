@@ -24,6 +24,9 @@
 ## guarded the same way: an old row loads with none, and the writer stores
 ## and reloads them. Mutations: leaving them out of the pending queue's
 ## encoding, or out of the upsert, brings the row back without them.
+## Whether a run had CPU free above its grant is written as 2, and a 1 (the
+## older whole-host judgement) reads as without it. Mutation: reading 1 as
+## free lets a store written by the older rule show room it never measured.
 ##
 ## NO MOCKS: real SQLite files, the production writer thread.
 
@@ -115,11 +118,11 @@ suite "the memory-cap columns of the learned-estimate store":
     # stores '' and the row below comes back taught by nobody.
     updated.taughtBy = @[-7_000_000_000'i64, 1000'i64]
     # The runs the learned width is computed from, oldest first, each with
-    # whether it was judged uncontended. Mutation: storing every run as
-    # not judged brings the first back without its verdict.
+    # whether the CPU free to it stayed above its grant. Mutation: storing
+    # every run as without it brings the first back without its judgement.
     updated.widthHistory = @[
       WidthObservation(peakMilli: 3990'u32, grantMilli: 4000'u32,
-        ownerId: 1000'i64, uncontended: true),
+        ownerId: 1000'i64, freeAboveGrant: true),
       WidthObservation(peakMilli: 1000'u32, grantMilli: 8000'u32,
         ownerId: -7_000_000_000'i64),
       WidthObservation(peakMilli: 65535'u32, grantMilli: 8000'u32,
@@ -132,6 +135,20 @@ suite "the memory-cap columns of the learned-estimate store":
     let after = loadLearnedEstimates(path)
     check after.len == 1
     check after[0] == updated
+
+  test "a run's free CPU is written as 2, and an older 1 reads as none":
+    let runs = @[WidthObservation(peakMilli: 2000'u32, grantMilli: 8000'u32,
+        ownerId: 1000'i64, freeAboveGrant: true),
+      WidthObservation(peakMilli: 1000'u32, grantMilli: 8000'u32,
+        ownerId: 1000'i64)]
+    check encodeWidthHistory(runs) == "2000:8000:1000:2;1000:8000:1000:0"
+    check decodeWidthHistory(encodeWidthHistory(runs)) == runs
+    let older = decodeWidthHistory("2000:8000:1000:1;1000:8000:1000:0")
+    check older.len == 2
+    check not older[0].freeAboveGrant
+    check older[0].peakMilli == 2000'u32
+    # Any other flag is malformed, and the entry is dropped.
+    check decodeWidthHistory("2000:8000:1000:3").len == 0
 
   test "a figure past int64 saturates instead of losing the row":
     # The store keeps signed 64-bit integers. A figure of 2^63 or more cast
