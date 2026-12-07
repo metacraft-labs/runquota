@@ -222,10 +222,12 @@ suite "daemon measurement switches":
     check config.applyDaemonMeasurementSwitches(["all=off"]) == ""
 
   test "a refused switch leaves the configuration unchanged":
+    # The valid half would turn capture OFF (it is on by default), so a
+    # configuration it had touched would show it.
     var config = defaultDaemonConfig(defaultEndpoint())
     check config.applyDaemonMeasurementSwitches(
-      ["capture=on", "bogus=off"]).len > 0
-    check not config.captureOn
+      ["capture=off", "bogus=off"]).len > 0
+    check config.captureOn
     check not config.writeStatsDisabled
 
 when defined(linux) or defined(macosx):
