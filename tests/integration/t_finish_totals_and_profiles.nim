@@ -40,10 +40,15 @@
 ##    shape: twenty points, each within 10% of the burners' real CPU over
 ##    its twentieth of the run (and, when the burners got their CPU, the
 ##    first phase's near 8000 and the second's near 2000), and an expected
-##    duration at the granted width. The
-##    uncontended ceiling is set to 100% here (`--profile-uncontended-pct`)
-##    because whether the host is busy when the suite runs is not what this
-##    test is about; the verdict itself is unit-tested.
+##    duration at the granted width. Neither shape comparison uses the
+##    first point (it holds the launch) or the last (the profile's last
+##    sample is partial, by however much the run's end falls short of a
+##    whole profile interval); a deterministic case checks the nominal
+##    comparison against a shape whose last point is 11.8% low, as a real
+##    run's was. The uncontended ceiling is set to 100% here
+##    (`--profile-uncontended-pct`) because whether the host is busy when
+##    the suite runs is not what this test is about; the verdict itself is
+##    unit-tested.
 ##
 ## FIXTURE: the test binary re-executes itself as the burner
 ## (`--burn SECONDS OUT`) and as a clock mark (`--mark OUT`), so the
@@ -194,6 +199,27 @@ when defined(linux) or defined(macosx):
 
   proc within(actual, expected, fraction: float64): bool =
     abs(actual - expected) <= fraction * expected
+
+  const
+    shapeFirstWhole = 1
+      ## The learned shape's first point holds the launch, so no comparison
+      ## uses it.
+    shapeLastWhole = 18
+      ## The last point (19) is skipped by every comparison: the profile's
+      ## last sample is partial (how partial depends on where the run's end
+      ## falls in the one-second profile interval) and is stretched to the
+      ## end, so it can sit well below the phase it belongs to.
+
+  proc nominalShapeMisses(shape: openArray[int]): seq[string] =
+    ## The 20-point shape against the nominal curve: points 1-5 lie in the
+    ## first phase (1.5 s each, 8000 milli-CPUs), 8 to the last whole point
+    ## in the second (2000). Each miss is reported as "k: actual vs nominal".
+    for k in shapeFirstWhole .. 5:
+      if not within(float64(shape[k]), 8000.0, 0.10):
+        result.add($k & ": " & $shape[k] & " vs 8000")
+    for k in 8 .. shapeLastWhole:
+      if not within(float64(shape[k]), 2000.0, 0.10):
+        result.add($k & ": " & $shape[k] & " vs 2000")
 
   let self = getAppFilename()
 
@@ -428,7 +454,7 @@ when defined(linux) or defined(macosx):
           let bin = duration / 20.0
           let change = float64(phase1End) / 1e6
           var shapeMisses: seq[string] = @[]
-          for k in 1 .. 18:
+          for k in shapeFirstWhole .. shapeLastWhole:
             let lo = bin * float64(k)
             let hi = lo + bin
             if hi > change - 1000.0 and lo < change + 1000.0:
@@ -439,13 +465,14 @@ when defined(linux) or defined(macosx):
                 formatFloat(expected, ffDecimal, 0))
           checkpoint "shape against the burners' own CPU: " & $shapeMisses
           check shapeMisses.len == 0
-          # And, when the nominal curve is what ran: points 1-5 lie in the
-          # first phase (1.5 s each), 8-19 in the second.
+          # And, when the nominal curve is what ran, against that curve.
           if gotTheirCpu:
-            for k in 1 .. 5:
-              check within(float64(shape[k].getInt), 8000.0, 0.10)
-            for k in 8 .. 19:
-              check within(float64(shape[k].getInt), 2000.0, 0.10)
+            var points: seq[int] = @[]
+            for point in shape:
+              points.add(point.getInt)
+            let nominalShape = nominalShapeMisses(points)
+            checkpoint "shape against the nominal curve: " & $nominalShape
+            check nominalShape.len == 0
           else:
             echo "SKIPPED the nominal-shape comparison: ", starvedReason
         let widths = entry["expected_duration_by_width"]
@@ -456,6 +483,25 @@ when defined(linux) or defined(macosx):
       check found
 
   suite "CPU profiles":
+    test "the nominal shape comparison skips the partial last point":
+      # A shape of a run that burned the nominal curve: every whole point
+      # within 10% of it, and the last point, partial and stretched, 11.8%
+      # below 2000. The last four points are those of a real run (runquota
+      # aa83259) that failed the comparison on point 19 alone. The
+      # comparison must not count that point, or the curve cases pass or
+      # fail by where the run ended.
+      const observed = [8650, 8010, 7990, 8020, 7980, 7900, 4400, 2010,
+        1990, 2000, 1985, 2005, 1995, 2010, 1980, 2000, 1975, 1972, 1975,
+        1765]
+      check nominalShapeMisses(observed).len == 0
+      # Negative control: a whole point outside 10% is still reported.
+      var low = observed
+      low[18] = 1765
+      check nominalShapeMisses(low) == @["18: 1765 vs 2000"]
+      var high = observed
+      high[3] = 9000
+      check nominalShapeMisses(high) == @["3: 9000 vs 8000"]
+
     test "a tree burning 8 CPUs for 10 s then 2 for 20 s yields that curve (profiles alone)":
       curveCase("profiles=on,tree-sampling=off")
 
