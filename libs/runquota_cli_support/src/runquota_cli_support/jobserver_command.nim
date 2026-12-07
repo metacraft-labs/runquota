@@ -105,22 +105,30 @@
 ## holder asleep where its wait channel cannot be read) the bridge stops
 ## narrowing and asks for its preferred width back. A zombie, or a process
 ## that has given up its memory map on its way out, holds nothing and does
-## not count as hidden. Where the bridge is the reaper of what its command
+## not count as hidden -- once every thread of it has; a process whose main
+## thread alone has exited (`pthread_exit`) is read through its live
+## threads (`hasLeft`, `holdsFile`). Where the bridge is the reaper of what its command
 ## orphans, the orphans are walked too; where it leads its own group (job
 ## control) and is not their reaper, a jobserver client that leaves the
 ## command's tree by a double fork is not seen, and under such a command the
 ## bridge may stay narrowed.
 ##
-## A NESTED SUPERVISING CLIENT ASKS (`openGrowRequests`). While the bridge
-## narrows itself and its target is below its preferred width, a FIFO named
-## `jobserver_env.GrowRequestName` sits beside the token FIFO. A nested
-## `runquota run` or `runquota acquire` that could not collect the width it
-## wanted writes one byte into it and waits a little longer
+## A NESTED SUPERVISING CLIENT ASKS (`openGrowRequests`). While a grow
+## request could change anything (`growRequestsUseful`: the bridge narrowed
+## itself since it last asked to grow, and is below its preferred width), a
+## FIFO named `jobserver_env.GrowRequestName` sits beside the token FIFO. A
+## nested `runquota run` or `runquota acquire` that could not collect the
+## width it wanted writes one byte into it and waits a little longer
 ## (`bridge_join.GrowAnswerMillis`); the bridge asks to grow at once on such
 ## a request, without the second look and the backoff guessed demand needs.
 ## The client starts within about one resize poll whatever it got, so it was
 ## gone before guessed demand was ever acted on, and after any idle gap a
-## CI step's nested runs ran at width 1.
+## CI step's nested runs ran at width 1. RunQuota grows a lease toward the
+## width it was last asked to grow to whenever CPU is free, and only the
+## lease's own narrowing lowers that width, so at any other time the FIFO is
+## withdrawn: a request would cost the client two polls and change nothing.
+## Requests are read at every turn (`growRequestsThisTurn`), and dropped
+## while the tokens are still on their way to the target in force.
 ##
 ## Narrowing gives back CPU only: the memory reserved at the grant stays
 ## charged. A narrowing takes the idle tokens out of the FIFO before it
@@ -129,7 +137,8 @@
 ## while the target stays where it was clamped.
 ## A daemon lost while narrowed gets the tokens the bridge withheld by its
 ## own narrowing written back, up to the grant; a target the daemon set is
-## kept. Elsewhere the bridge does not narrow, because a narrowed make it
+## kept, also when it lowered the target after one of those narrowings
+## (`noteDaemonTarget`). Elsewhere the bridge does not narrow, because a narrowed make it
 ## could not see waiting would stay at its minimum for the rest of its run.
 ##
 ## WHO DOES JOB CONTROL (`leadsItsGroup`). A bridge that leads its own
@@ -667,6 +676,51 @@ when defined(posix):
     if ioctlCount(fifo.fd, FIONREAD, addr count) != 0:
       return 0
     max(0, int(count))
+
+  proc settleTokens*(fifo: var JobserverFifo; target: int) =
+    ## Brings the tokens in circulation to `target` slots (the implicit one
+    ## and `target - 1` served) as far as can be done now: the missing ones
+    ## written at once, the ones owed taken from those back in the FIFO
+    ## without waiting. Run after every resize request, answered or failed,
+    ## so a clamp or a refusal puts back what was taken out for it.
+    let owed = fifo.served + 1 - target
+    if owed > 0:
+      discard fifo.withholdTokens(owed)
+    elif owed < 0:
+      discard fifo.issueTokens(-owed)
+
+  type NarrowOutcome* = object
+    withheld*: int ## idle tokens taken out of the FIFO for the narrowing
+    asked*: int ## the target asked for; 0 when nothing was asked
+    inForce*: int ## the target in force after the answer
+
+  proc narrowIdleOut*(fifo: var JobserverFifo; target, slots: int;
+                      ask: proc (asked: int): int): NarrowOutcome =
+    ## A narrowing from `target` to `slots`, IN THIS ORDER: the idle tokens
+    ## are read out of the FIFO first, and only then is the narrowing asked
+    ## (`ask`, the daemon's `LeaseNarrow`, answering the target in force)
+    ## for what is still served. `slots` was worked out from an idle count
+    ## read a moment ago; a reader that took one of those tokens since would
+    ## otherwise leave the target below what the command holds, a token
+    ## owed, and no grow can be asked while one is. Nothing read out,
+    ## nothing asked: `inForce` is then `target`. `ask` may raise; the
+    ## tokens read out stay withheld, and the caller's `settleTokens` to the
+    ## target in force puts them back.
+    result.withheld = fifo.withholdTokens(target - slots)
+    result.inForce = target
+    if result.withheld <= 0:
+      result.withheld = 0
+      return
+    result.asked = fifo.served + 1
+    result.inForce = ask(result.asked)
+
+  proc growRequestsThisTurn*(fifo: var JobserverFifo; settled: bool): bool =
+    ## Whether a nested client asked to grow since the last turn. Read at
+    ## EVERY turn of the bridge's loop, so requests never pile up; those
+    ## read while the tokens are not yet `settled` at the target in force
+    ## (a token owed, or one to issue) are dropped rather than kept as
+    ## stale demand for a later turn, where they would skip the backoff.
+    fifo.takeGrowRequests() > 0 and settled
 
 # ---------------------------------------------------------------------------
 # The semaphore (Windows)
@@ -1695,22 +1749,56 @@ when defined(linux):
       of waitUnknown: result = waitUnknown
       of waitNo: discard
 
-  proc hasLeft*(pid: string): bool =
-    ## Whether `pid` is gone, a zombie, or so far into its exit that it has
-    ## given up its memory map. Such a task can wait on nothing, and its
-    ## `/proc/<pid>/fd` belongs to root with mode 0500 (procfs gives a task
-    ## with no memory map root's credentials), so it would otherwise look
-    ## like a process hiding its descriptors.
-    let fields = statFields(readSmall("/proc" / pid / "stat"))
+  proc taskHasLeft(task: string): bool =
+    ## Whether the task whose procfs directory is `task` (`/proc/<pid>` for
+    ## a process's leader, `/proc/<pid>/task/<tid>` for any of its threads)
+    ## is gone, a zombie, or so far into its exit that it has given up its
+    ## memory map. Such a task can wait on nothing.
+    let fields = statFields(readSmall(task / "stat"))
     if fields.len == 0 or fields[0] in ["Z", "X", "x"]:
       return true
-    # A live process has a memory map, which `status` shows as `VmSize`.
-    "\nVmSize:" notin readSmall("/proc" / pid / "status")
+    # A live task has a memory map, which `status` shows as `VmSize`.
+    "\nVmSize:" notin readSmall(task / "status")
+
+  proc hasLeft*(pid: string): bool =
+    ## Whether EVERY thread of `pid` is gone, a zombie, or so far into its
+    ## exit that it has given up its memory map (`taskHasLeft`). Such a
+    ## process can wait on nothing, and its `/proc/<pid>/fd` belongs to root
+    ## with mode 0500 (procfs gives a task with no memory map root's
+    ## credentials), so it would otherwise look like a process hiding its
+    ## descriptors.
+    ##
+    ## The leader alone does not say it. A process whose main thread has
+    ## called `pthread_exit` while other threads run has a leader that
+    ## reads exactly like a zombie's -- state `Z`, no `VmSize`, its `fd`
+    ## root's and 0500 -- and is alive: its other threads keep the memory
+    ## map and the descriptor table, and may be waiting for a token.
+    ## https://man7.org/linux/man-pages/man3/pthread_exit.3.html
+    if not taskHasLeft("/proc" / pid):
+      return false
+    for kind, task in walkDir("/proc" / pid / "task"):
+      if not taskHasLeft(task):
+        return false
+    true
 
   type FileHold = enum
     holdNo ## it does not have the file open, or it has gone
     holdYes
     holdUnreadable ## alive, but its descriptors cannot be read
+
+  proc fdTableHolds(fdDir: string; device: Dev; inode: Ino): FileHold =
+    ## Whether the descriptor directory `fdDir` (`/proc/<pid>/fd`, or a
+    ## thread's `/proc/<pid>/task/<tid>/fd`) names the file `device`/`inode`;
+    ## `holdUnreadable` when the directory cannot be opened.
+    try:
+      for kind, fd in walkDir(fdDir, checkDir = true):
+        var info: Stat
+        if stat(fd.cstring, info) == 0 and info.st_dev == device and
+            info.st_ino == inode:
+          return holdYes
+    except OSError:
+      return holdUnreadable
+    holdNo
 
   proc holdsFile(pid: string; device: Dev; inode: Ino): FileHold =
     ## Whether `pid` has the file `device`/`inode` open. Compared by identity,
@@ -1720,16 +1808,28 @@ when defined(linux):
     ## a memory map -- a non-dumpable one, or one running with another
     ## user's credentials (a set-user-ID program) -- is `holdUnreadable`:
     ## nothing can be said of it. A zombie or an exiting process (`hasLeft`)
-    ## is `holdNo`: it waits for nothing.
-    try:
-      for kind, fd in walkDir("/proc" / pid / "fd", checkDir = true):
-        var info: Stat
-        if stat(fd.cstring, info) == 0 and info.st_dev == device and
-            info.st_ino == inode:
-          return holdYes
-    except OSError:
-      return (if hasLeft(pid): holdNo else: holdUnreadable)
-    holdNo
+    ## is `holdNo`: it waits for nothing. A process whose leader has gone
+    ## that way while other threads live is read through those threads'
+    ## own `fd` directories, and is `holdUnreadable` only when none of them
+    ## can be read either.
+    result = fdTableHolds("/proc" / pid / "fd", device, inode)
+    if result != holdUnreadable:
+      return
+    if not taskHasLeft("/proc" / pid):
+      # The leader lives with its memory map: its descriptors are hidden.
+      return holdUnreadable
+    # THE LEADER HAS LEFT. Only the live threads can say anything; each has
+    # its own `fd` directory, owned as its own memory map makes it, and
+    # threads made by `pthread_create` share one table. When every thread
+    # has left, nothing is held.
+    result = holdNo
+    for kind, task in walkDir("/proc" / pid / "task"):
+      if taskHasLeft(task):
+        continue
+      case fdTableHolds(task / "fd", device, inode)
+      of holdYes: return holdYes
+      of holdUnreadable: result = holdUnreadable
+      of holdNo: discard
 
   const
     HolderRebuildMillis* = 1_000
@@ -1999,8 +2099,14 @@ type
     graceUntil: int64 ## no narrowing before this, after a grow was granted
     restoreTo: int
       ## The widest target in force just before one of the bridge's own
-      ## narrowings; 0 while it has never narrowed itself. A lost daemon
-      ## gives the command back up to this (`widthAfterDaemonLost`).
+      ## narrowings, lowered to any target the daemon set below it since
+      ## (`noteDaemonTarget`); 0 while it has never narrowed itself. A lost
+      ## daemon gives the command back up to this (`widthAfterDaemonLost`).
+    narrowedSinceGrow: bool
+      ## The bridge has narrowed itself since it last asked to grow. Only
+      ## its own narrowing lowers the width RunQuota grows the lease toward
+      ## (the daemon's narrowing for a waiter does not), so only now can a
+      ## grow request change anything (`growRequestsUseful`).
     backoff*: GrowBackoff
   DemandAction* = enum
     demandNone
@@ -2026,6 +2132,24 @@ proc growGraceMillis*(backoff: GrowBackoff): int =
   ## whose tokens went unused doubles the next grace with the next wait.
   min(MaxGrowBackoffMillis, max(ResizePollMillis, 2 * backoff.waitMillis))
 
+proc growRequestsUseful*(narrowing: SelfNarrowing; target: int): bool =
+  ## Whether a nested client's request to grow could change anything, and
+  ## so whether the bridge offers its grow-request FIFO
+  ## (`openGrowRequests`) and acts on a request: narrowing itself is on,
+  ## the target is below the preferred width, and the bridge has narrowed
+  ## itself since it last asked to grow.
+  ##
+  ## RunQuota widens a resizable lease toward the width it was last asked
+  ## to grow to whenever CPU is free (initially its preferred width), and
+  ## only the lease's own `LeaseNarrow` lowers that width. So a bridge that
+  ## never narrowed itself, or that asked to grow since -- whether that grow
+  ## still waits, came back short of the preferred width (the budget is
+  ## smaller), or was taken back for a waiter -- would ask for what its
+  ## lease already grows toward, and every nested client short of tokens
+  ## would wait two more polls for nothing.
+  narrowing.enabled and narrowing.narrowedSinceGrow and
+    target < narrowing.preferredSlots
+
 proc decideDemand*(narrowing: var SelfNarrowing; tokens, idle, target: int;
                    nowMillis: int64;
                    readerWaiting: proc (): bool;
@@ -2046,10 +2170,11 @@ proc decideDemand*(narrowing: var SelfNarrowing; tokens, idle, target: int;
   ## `requested`: a nested supervising client asked for more tokens than
   ## were free (`takeGrowRequests`). That demand is CERTAIN, not guessed, so
   ## it is not held for a second look a poll later, and the backoff does not
-  ## delay it: the bridge asks to grow at once, unless the target is already
-  ## its preferred width or a grow it asked for is still waiting at the
-  ## daemon. A client starts within a few polls whatever it got, so a rule
-  ## that wants demand at two looks a poll apart never saw it at all.
+  ## delay it: the bridge asks to grow at once, but only while such a
+  ## request could change anything (`growRequestsUseful`: it narrowed
+  ## itself since it last asked, and is below its preferred width). A
+  ## client starts within a few polls whatever it got, so a rule that wants
+  ## demand at two looks a poll apart never saw it at all.
   if not narrowing.enabled:
     return
   let poll = ResizePollMillis
@@ -2081,11 +2206,13 @@ proc decideDemand*(narrowing: var SelfNarrowing; tokens, idle, target: int;
       narrowing.growAsked = false
       narrowing.grownTo = 0
       narrowing.backoff.noteNarrowed(nowMillis)
-  if requested and target < narrowing.preferredSlots and
-      not (narrowing.growAsked and narrowing.grownTo == 0):
+  if requested and narrowing.growRequestsUseful(target):
+    # Asking a grow ends `narrowedSinceGrow`, so a grow still waiting at the
+    # daemon is never asked for twice.
     narrowing.idleSince = -1
     narrowing.waitingSince = -1
     narrowing.growAsked = true
+    narrowing.narrowedSinceGrow = false
     narrowing.askedAt = target
     narrowing.grownTo = 0
     narrowing.backoff.noteGrow(inUse)
@@ -2131,6 +2258,7 @@ proc decideDemand*(narrowing: var SelfNarrowing; tokens, idle, target: int;
   elif nowMillis - narrowing.waitingSince >= poll:
     narrowing.waitingSince = -1
     narrowing.growAsked = true
+    narrowing.narrowedSinceGrow = false
     narrowing.askedAt = target
     narrowing.grownTo = 0
     narrowing.backoff.noteGrow(inUse)
@@ -2146,9 +2274,22 @@ proc noteNarrowAnswer*(narrowing: var SelfNarrowing; asked, inForce: int;
     narrowing.restoreTo = max(narrowing.restoreTo, before)
   narrowing.growAsked = false
   narrowing.grownTo = 0
+  # Any narrowing answered, clamped or not, has lowered the width RunQuota
+  # grows the lease toward: a grow request can bring it back.
+  narrowing.narrowedSinceGrow = true
   narrowing.backoff.noteNarrowed(nowMillis)
   if inForce > asked:
     narrowing.clampedTo = inForce
+
+proc noteDaemonTarget*(narrowing: var SelfNarrowing; before, after: int) =
+  ## The daemon moved the target from `before` to `after` on its own (the
+  ## answer to a report, not to one of the bridge's narrowings). A target
+  ## it LOWERED is one a lost daemon must leave in force
+  ## (`widthAfterDaemonLost`), even after a narrowing of the bridge's own
+  ## and a grow back: what is restored is at most that target. A target it
+  ## raised changes nothing to restore.
+  if after < before and narrowing.restoreTo > after:
+    narrowing.restoreTo = after
 
 proc widthAfterDaemonLost*(narrowing: SelfNarrowing;
                            target, grantedSlots: int): int =
@@ -2214,13 +2355,15 @@ proc monoMillis(at: MonoTime): int64 =
 when defined(posix):
   proc followDemand(narrowing: var SelfNarrowing; lease: var RunQuotaLease;
                     fifo: var JobserverFifo; watch: var ReaderWatch;
-                    target: var int; verbose: bool; now: MonoTime) =
-    ## `decideDemand` over the FIFO, and the request it asks for. Raises the
-    ## client's transport errors, as `reportResized` does. A narrowing gives
-    ## back CPU only: the memory reserved at the grant stays charged.
+                    target: var int; verbose: bool; now: MonoTime;
+                    requested: bool) =
+    ## `decideDemand` over the FIFO, and the request it asks for.
+    ## `requested`: a nested client asked to grow this turn
+    ## (`growRequestsThisTurn`). Raises the client's transport errors, as
+    ## `reportResized` does. A narrowing gives back CPU only: the memory
+    ## reserved at the grant stays charged.
     let tokens = fifo.served
     let idle = fifo.idleTokens()
-    let requested = fifo.takeGrowRequests() > 0
     let nowMillis = monoMillis(now)
     var blind = false
     let watched = addr watch
@@ -2253,23 +2396,21 @@ when defined(posix):
       discard
     of demandNarrow:
       # THE IDLE TOKENS ARE TAKEN OUT FIRST, THEN THE TARGET LOWERED to what
-      # is still served. `idle` was counted a moment ago: a reader that took
-      # one of those tokens since would otherwise leave the bridge narrowed
-      # below what its command holds, owed a token it waits for, and while a
-      # token is owed no grow can be asked. Taken first, the narrowing asks
-      # only for what was really withheld; nothing withheld, nothing asked.
-      let withheld = fifo.withholdTokens(target - step.slots)
-      if withheld <= 0:
+      # is still served (`narrowIdleOut`): nothing withheld, nothing asked.
+      let leaseRef = addr lease
+      let outcome = fifo.narrowIdleOut(target, step.slots,
+        proc (asked: int): int =
+          slotsForTarget(leaseRef[].narrowTo(
+            milliCpu(uint32(asked) * 1000'u32)).cpuTargetMilli))
+      if outcome.asked == 0:
         return
-      let asked = fifo.served + 1
-      let answer = lease.narrowTo(milliCpu(uint32(asked) * 1000'u32))
-      let inForce = slotsForTarget(answer.cpuTargetMilli)
-      narrowing.noteNarrowAnswer(asked, inForce, nowMillis, before = target)
+      narrowing.noteNarrowAnswer(outcome.asked, outcome.inForce, nowMillis,
+        before = target)
       if verbose:
         say("runquota jobserver: lease " & $lease.id.value & " narrowed " &
-          "itself to " & $inForce & " (" & $withheld & " of " & $tokens &
-          " tokens unused)")
-      target = inForce
+          "itself to " & $outcome.inForce & " (" & $outcome.withheld &
+          " of " & $tokens & " tokens unused)")
+      target = outcome.inForce
     of demandGrow:
       let answer = lease.requestGrow(milliCpu(uint32(step.slots) * 1000'u32))
       let inForce = slotsForTarget(answer.cpuTargetMilli)
@@ -2317,19 +2458,22 @@ when defined(posix):
       elif held > target:
         discard fifo.withholdTokens(held - target, OwedPollMillis)
       # NESTED CLIENTS MAY ASK THIS BRIDGE TO GROW only while that could
-      # help: it narrows itself and its target is below its preferred
-      # width. Otherwise there is no grow-request FIFO, and a client that
-      # could not collect its width starts at once with what it got.
-      let offerGrow = narrowing.enabled and not daemonLost and
-        target < narrowing.preferredSlots
+      # change anything (`growRequestsUseful`): it narrowed itself since it
+      # last asked to grow, and its target is below its preferred width.
+      # Otherwise there is no grow-request FIFO, and a client that could not
+      # collect its width starts at once with what it got.
+      let offerGrow = not daemonLost and narrowing.growRequestsUseful(target)
       if offerGrow and not fifo.growOpen:
         discard fifo.openGrowRequests()
       elif not offerGrow and fifo.growOpen:
         fifo.closeGrowRequests()
       let now = getMonoTime()
-      if narrowing.enabled and not daemonLost and fifo.served + 1 == target:
+      let settled = fifo.served + 1 == target
+      let requested = fifo.growRequestsThisTurn(settled)
+      if narrowing.enabled and not daemonLost and settled:
         try:
-          narrowing.followDemand(lease, fifo, watch, target, verbose, now)
+          narrowing.followDemand(lease, fifo, watch, target, verbose, now,
+            requested)
         except RunQuotaClientError as failure:
           # Refused (or the connection is gone, which the report below
           # finds too): stop narrowing and keep following the daemon's
@@ -2347,12 +2491,9 @@ when defined(posix):
             say("runquota jobserver: cannot report the width (" &
               failure.msg & "); keeping " & $(fifo.served + 1))
         # A narrowing just set reads its idle tokens back at once, so the
-        # report below already gives the slots back.
-        let owed = fifo.served + 1 - target
-        if owed > 0:
-          discard fifo.withholdTokens(owed)
-        elif owed < 0:
-          discard fifo.issueTokens(-owed)
+        # report below already gives the slots back; one clamped or refused
+        # gets what it took out put back.
+        fifo.settleTokens(target)
       let width = fifo.served + 1
       if not daemonLost and (width != lastReported or now >= nextReport):
         try:
@@ -2361,6 +2502,8 @@ when defined(posix):
           if verbose and wanted != target:
             say("runquota jobserver: lease " & $lease.id.value &
               " target " & $wanted & " (holding " & $width & ")")
+          # A target the daemon lowered stays in force if it is lost later.
+          narrowing.noteDaemonTarget(before = target, after = wanted)
           target = wanted
           lastReported = width
         except RunQuotaClientError, OSError, IOError:

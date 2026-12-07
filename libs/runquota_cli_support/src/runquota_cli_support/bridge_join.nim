@@ -29,7 +29,8 @@
 ##      whose tokens come back only when its own ancestor ends.
 ##    - Short of that width, it asks the bridge to grow when the bridge
 ##      offers it (`askBridgeToGrow`: a bridge that narrowed itself while
-##      its command idled, and is below its preferred width), and then
+##      its command idled, has not asked to grow since, and is below its
+##      preferred width), and then
 ##      collects for up to `GrowAnswerMillis` more. Without the request a
 ##      CI step's `run; sleep 1; run` ran its second run at width 1: the
 ##      bridge acts on demand it only guesses at after two looks a poll

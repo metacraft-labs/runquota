@@ -30,8 +30,9 @@ const
 const GrowRequestName* = "grow"
   ## The file name, beside a bridge's token FIFO in the bridge's own 0700
   ## directory, of the FIFO a nested supervising client writes one byte into
-  ## to ask the bridge to grow (`growRequestPath`). It exists only while the
-  ## bridge narrows itself and its target is below its preferred width.
+  ## to ask the bridge to grow (`growRequestPath`). It exists only while a
+  ## request could change anything: the bridge narrowed itself since it
+  ## last asked to grow, and its target is below its preferred width.
 
 proc growRequestPath*(bridgeFifo: string): string =
   ## Where the bridge whose token FIFO is `bridgeFifo` takes requests to grow.

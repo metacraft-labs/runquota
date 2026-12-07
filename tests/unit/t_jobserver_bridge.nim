@@ -20,6 +20,8 @@ import runquota_client
 import runquota_core
 import runquota_protocol
 import runquota_cli_support/jobserver_command
+when defined(posix):
+  from runquota_cli_support/bridge_join import askBridgeToGrow
 
 suite "token arithmetic":
   test "an N-slot grant serves N - 1 tokens; the command holds the Nth":
@@ -522,6 +524,9 @@ suite "giving unused width back":
     # Guessed demand waits for a second look a poll later; a request from a
     # nested client is certain, and a client starts within about a poll.
     var narrowing = initSelfNarrowing(1, 8, evidenceObservedReader)
+    # Narrowed itself from 8 to 1: only that lowers the width RunQuota grows
+    # the lease towards, so only now can a grow request change anything.
+    narrowing.noteNarrowAnswer(1, 1, 0, before = 8)
     var looks = 0
     let step = narrowing.decideDemand(0, 0, 1, 0,
       proc (): bool =
@@ -541,16 +546,54 @@ suite "giving unused width back":
   test "a request is not held back by the backoff, and not asked at full " &
       "width":
     var narrowing = initSelfNarrowing(1, 8, evidenceObservedReader)
+    narrowing.noteNarrowAnswer(1, 1, 0, before = 8)
     narrowing.backoff.waitMillis = MaxGrowBackoffMillis
     narrowing.backoff.notBefore = 1_000_000
     check narrowing.decideDemand(0, 0, 1, 0, proc (): bool = true,
       requested = true).action == demandGrow
     var full = initSelfNarrowing(1, 8, evidenceObservedReader)
+    full.noteNarrowAnswer(1, 1, 0, before = 8)
     check full.decideDemand(7, 0, 8, 0, proc (): bool = true,
       requested = true).action == demandNone
     var off = initSelfNarrowing(1, 8, evidenceNone)
+    off.noteNarrowAnswer(1, 1, 0, before = 8)
     check off.decideDemand(0, 0, 1, 0, proc (): bool = true,
       requested = true).action == demandNone
+
+  test "grow requests are taken only between a narrowing of the bridge's " &
+      "own and its next grow":
+    # RunQuota grows a lease toward the width it last asked to grow to
+    # whenever CPU is free; only the bridge's own narrowing lowers that
+    # width. Granted 8 of a 1..16 range, never narrowed: a grow request
+    # changes nothing, so there is no FIFO and a request is not acted on.
+    var wide = initSelfNarrowing(1, 16, evidenceObservedReader)
+    check not wide.growRequestsUseful(8)
+    check wide.decideDemand(7, 0, 8, 0, proc (): bool = false,
+      requested = true).action == demandNone
+    # Narrowed itself to 1: a request may help.
+    wide.noteNarrowAnswer(1, 1, 0, before = 8)
+    check wide.growRequestsUseful(1)
+    let grow = wide.decideDemand(0, 0, 1, 10, proc (): bool = false,
+      requested = true)
+    check grow.action == demandGrow
+    check grow.slots == 16
+    # Waiting at the daemon, granted short of 16 (clamped to the budget at
+    # 8), or taken back by RunQuota: the lease already grows toward 16, so
+    # nothing until the bridge narrows itself again.
+    check not wide.growRequestsUseful(1)
+    check not wide.growRequestsUseful(8)
+    check wide.decideDemand(7, 0, 8, 20, proc (): bool = false,
+      requested = true).action == demandNone
+    check wide.decideDemand(3, 0, 4, 40, proc (): bool = false,
+      requested = true).action == demandNone
+    wide.noteNarrowAnswer(1, 1, 60, before = 4)
+    check wide.growRequestsUseful(1)
+    # At its preferred width, or with narrowing off, never.
+    var full = initSelfNarrowing(1, 8, evidenceObservedReader)
+    full.noteNarrowAnswer(1, 1, 0, before = 8)
+    check not full.growRequestsUseful(8)
+    full.enabled = false
+    check not full.growRequestsUseful(1)
 
   test "a grown token's grace doubles with the backoff, from one poll to " &
       "the cap":
@@ -584,6 +627,28 @@ suite "giving unused width back":
     var wide = initSelfNarrowing(1, 8, evidenceObservedReader)
     wide.noteNarrowAnswer(1, 1, 0, before = 8)
     check wide.widthAfterDaemonLost(1, 6) == 6
+
+  test "a target the daemon lowered after the bridge's own narrowing wins":
+    # Narrowed itself 8 -> 1, grew back to 8, then RunQuota narrowed it to 2
+    # for a waiter, and the daemon is lost: 2 is a target the daemon set,
+    # kept as a bridge without self-narrowing keeps it. At the first
+    # implementation the bridge restored 8.
+    var narrowing = initSelfNarrowing(1, 8, evidenceObservedReader)
+    narrowing.noteNarrowAnswer(1, 1, 0, before = 8)
+    narrowing.noteDaemonTarget(before = 8, after = 2)
+    check narrowing.widthAfterDaemonLost(2, 8) == 2
+    # Its own narrowing after that restores up to the daemon's 2, no more.
+    narrowing.noteNarrowAnswer(1, 1, 100, before = 2)
+    check narrowing.widthAfterDaemonLost(1, 8) == 2
+    # The daemon widening it changes nothing to restore.
+    var widened = initSelfNarrowing(1, 8, evidenceObservedReader)
+    widened.noteNarrowAnswer(1, 1, 0, before = 8)
+    widened.noteDaemonTarget(before = 1, after = 8)
+    check widened.widthAfterDaemonLost(1, 8) == 8
+    # A daemon narrowing before any of the bridge's own is kept as before.
+    var daemonOnly = initSelfNarrowing(1, 8, evidenceObservedReader)
+    daemonOnly.noteDaemonTarget(before = 8, after = 3)
+    check daemonOnly.widthAfterDaemonLost(3, 8) == 3
 
   when defined(linux):
     test "a wait channel of 0 from a sleeping thread cannot be read":
@@ -619,6 +684,108 @@ suite "giving unused width back":
       check fifo.idleTokens() == 3
       check fifo.served == 5
       discard posix.close(reader)
+
+    # A NARROWING TAKES THE IDLE TOKENS OUT FIRST (`narrowIdleOut`), then
+    # asks, and the loop then brings the tokens in circulation to whatever
+    # target is in force (`settleTokens`). The FIFO is real; the daemon's
+    # answer is a closure. JUSTIFIED STAND-IN: the order is what is under
+    # test -- what the FIFO holds AT THE MOMENT the narrowing is asked, and
+    # a clamp or a failure at exactly that moment -- and a real daemon
+    # answers over a socket at an instant this test cannot pin. The same
+    # path against a real daemon is in t_jobserver_self_narrowing.nim (a
+    # clamped narrowing, a lost daemon).
+    test "a narrowing withholds the idle tokens before it asks":
+      var fifo = openJobserverFifo(7) # 8 slots
+      defer: fifo.closeJobserverFifo()
+      var seenServed, seenIdle = -1
+      let outcome = fifo.narrowIdleOut(8, 1,
+        proc (asked: int): int =
+          seenServed = fifo.served
+          seenIdle = fifo.idleTokens()
+          asked)
+      # When it asked, every idle token was already out of the FIFO and no
+      # longer counted as served: the target asked is what is still out.
+      check seenServed == 0
+      check seenIdle == 0
+      check outcome.withheld == 7
+      check outcome.asked == 1
+      check outcome.inForce == 1
+      fifo.settleTokens(outcome.inForce)
+      check fifo.served + 1 == 1
+
+    test "a reader that took the idle tokens first leaves nothing to ask":
+      var fifo = openJobserverFifo(3) # 4 slots
+      defer: fifo.closeJobserverFifo()
+      let reader = posix.open(fifo.path.cstring, O_RDONLY or O_NONBLOCK)
+      check reader >= 0
+      var held: array[3, char]
+      # Counted idle a moment ago; read by the command since.
+      check posix.read(reader, addr held[0], held.len) == 3
+      var asked = 0
+      let outcome = fifo.narrowIdleOut(4, 1,
+        proc (slots: int): int =
+          inc asked
+          slots)
+      check asked == 0
+      check outcome.withheld == 0
+      check outcome.inForce == 4
+      # Nothing owed: the command holds what it was given.
+      check fifo.served == 3
+      discard posix.close(reader)
+
+    test "a clamped narrowing gives the tokens back, and so does a failed one":
+      var fifo = openJobserverFifo(7) # 8 slots
+      defer: fifo.closeJobserverFifo()
+      # Clamped to 3 (sub-leases hold that much): two of the seven come back.
+      let clamped = fifo.narrowIdleOut(8, 1, proc (asked: int): int = 3)
+      check clamped.withheld == 7
+      check clamped.asked == 1
+      check clamped.inForce == 3
+      check fifo.served == 0
+      fifo.settleTokens(clamped.inForce)
+      check fifo.served == 2
+      check fifo.idleTokens() == 2
+      # Refused: the target in force stays 3, and the loop's settle puts
+      # back the two tokens taken out before the request failed.
+      var failed = false
+      var servedWhenAsked = -1
+      try:
+        discard fifo.narrowIdleOut(3, 1,
+          proc (asked: int): int =
+            servedWhenAsked = fifo.served
+            raise newException(RunQuotaClientError, "refused"))
+      except RunQuotaClientError:
+        failed = true
+      check failed
+      check servedWhenAsked == 0
+      check fifo.served == 0
+      fifo.settleTokens(3)
+      check fifo.served == 2
+      check fifo.idleTokens() == 2
+      # Owed the other way: a target below what is served withholds the
+      # tokens that are back in the FIFO.
+      fifo.settleTokens(1)
+      check fifo.served == 0
+
+    # GROW REQUESTS ARE READ AT EVERY TURN (`growRequestsThisTurn`), and
+    # those that arrive while the bridge is still moving its tokens to a
+    # target are dropped, not kept for a later turn as demand that skips the
+    # backoff.
+    test "grow requests are drained every turn, and dropped while unsettled":
+      var fifo = openJobserverFifo(0)
+      defer: fifo.closeJobserverFifo()
+      check fifo.openGrowRequests()
+      check askBridgeToGrow(fifo.path)
+      check askBridgeToGrow(fifo.path)
+      check not fifo.growRequestsThisTurn(settled = false)
+      # Drained: nothing is left for the next settled turn.
+      check not fifo.growRequestsThisTurn(settled = true)
+      check askBridgeToGrow(fifo.path)
+      check fifo.growRequestsThisTurn(settled = true)
+      check not fifo.growRequestsThisTurn(settled = true)
+      fifo.closeGrowRequests()
+      check not askBridgeToGrow(fifo.path)
+      check not fifo.growRequestsThisTurn(settled = true)
 
   when defined(linux):
     test "a process blocked reading the FIFO is a waiting reader":
@@ -732,6 +899,45 @@ suite "giving unused width back":
       check not watch.isBlind
       parent.terminate()
       discard parent.waitForExit(5000)
+
+    test "a process whose main thread has exited is seen through its " &
+        "live thread":
+      # The leader calls pthread_exit while another thread opens the FIFO
+      # and blocks reading it. The leader then reads Z with no memory map
+      # and /proc/<pid>/fd is root's, as for a zombie, but the process
+      # lives and waits for a token: not `hasLeft`, and the watch sees the
+      # reader, neither blind nor taking it for nothing.
+      if findExe("python3").len == 0:
+        skip()
+      else:
+        var fifo = openJobserverFifo(0)
+        defer: fifo.closeJobserverFifo()
+        let script = "import ctypes, os, sys, threading\n" &
+          "def reader():\n" &
+          "    fd = os.open(sys.argv[1], os.O_RDWR)\n" &
+          "    os.read(fd, 1)\n" &
+          "threading.Thread(target=reader).start()\n" &
+          "ctypes.CDLL(None).pthread_exit(None)\n"
+        let process = startProcess(findExe("python3"),
+          args = ["-c", script, fifo.path], options = {})
+        defer: process.close()
+        let pid = $process.processID
+        var leaderGone = false
+        var seen = lookNotWaiting
+        for _ in 0 ..< 250:
+          let stat = try: readFile("/proc/" & pid & "/stat")
+                     except IOError: ""
+          leaderGone = ") Z " in stat
+          if leaderGone:
+            var watch = initReaderWatch(process.processID, fifo.path)
+            seen = watch.look(0)
+            if seen == lookWaiting: break
+          sleep(20)
+        check leaderGone
+        check not hasLeft(pid)
+        check seen == lookWaiting
+        check fifo.issueTokens(1) == 1
+        check process.waitForExit(5000) == 0
 
 suite "a range asked of an older daemon":
   test "below the negotiated-widths minor, the range becomes one value":

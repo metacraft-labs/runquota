@@ -85,6 +85,11 @@
 ##    the bridge (its subreaper, when it does not lead its group), a reader
 ##    started after the narrowing gets its token. It used to wait until the
 ##    command ended and was killed as a leftover.
+## 17. A PROCESS WHOSE MAIN THREAD HAS EXITED IS NOT A ZOMBIE: a reader
+##    thread of a process whose leader called pthread_exit gets its token.
+##    The leader reads Z with no memory map, as a zombie does, and the
+##    bridge took the whole process for one: it never grew, and the reader
+##    waited for ever (measured at runquota `38eb5f79`).
 ##
 ## Linux and macOS: Linux observes "a reader waiting for a token" through
 ## `/proc`; macOS cannot, and takes every token being out for a poll as one.
@@ -766,6 +771,51 @@ when defined(linux) or defined(macosx):
         check "took a token" in output
         check "cannot all be read in /proc" notin output
         check output.linesSaying("narrowed itself to 1 ") >= 2
+
+      test "a reader whose main thread has exited is still seen reading":
+        # The main thread ends with pthread_exit; another thread of the
+        # same process opens the FIFO after the bridge narrowed and blocks
+        # reading it. The leader then reads like a zombie that gave up its
+        # memory map (state Z, no VmSize, /proc/<pid>/fd root's and 0500),
+        # but the process is alive and waits for a token. Taken for a
+        # process that has left, it held nothing: the bridge never grew,
+        # and the reader waited until it was killed.
+        var daemon = startDaemon("rqjsn18")
+        defer: daemon.stop()
+        let script = "import ctypes, os, re, threading, time\n" &
+          "def reader():\n" &
+          "    time.sleep(1.2)\n" &
+          "    path = re.search(r'fifo:(\\S+)', " &
+          "os.environ['MAKEFLAGS']).group(1)\n" &
+          "    fd = os.open(path, os.O_RDWR)\n" &
+          "    token = os.read(fd, 1)\n" &
+          "    os.write(fd, token)\n" &
+          "    print('took ' + 'a token', flush=True)\n" &
+          "threading.Thread(target=reader).start()\n" &
+          "ctypes.CDLL(None).pthread_exit(None)\n"
+        var bridge = startBridge(daemon.env, daemon.root,
+          ["python3", "-c", script])
+        defer: bridge.close()
+        let deadline = getMonoTime() + initDuration(seconds = 15)
+        while bridge.running and getMonoTime() < deadline:
+          sleep(100)
+        let stillWaiting = bridge.running
+        if stillWaiting:
+          # Ours: the bridge this case started, still narrowed at 1.
+          bridge.terminate()
+        let code = bridge.waitForExit()
+        let output = bridge.outputStream.readAll()
+        checkpoint output
+        check not stillWaiting
+        check code == 0
+        # Printed as two strings joined, so the command line the bridge
+        # echoes (`--verbose`) does not already hold the text.
+        check "took a token" in output
+        # Not vacuous: the reader came after the narrowing, and it was seen,
+        # not merely let through by a bridge gone blind.
+        check "narrowed itself to 1 " in output
+        check "every token out, a reader waiting" in output
+        check "cannot all be read in /proc" notin output
 
       test "a reader that left the command's tree by a double fork is " &
           "seen through the bridge it was re-parented to":
