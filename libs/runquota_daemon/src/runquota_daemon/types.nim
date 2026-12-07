@@ -641,6 +641,9 @@ type
       ## Not known for a queued lease, a sub-lease (it runs inside its
       ## parent's tree and cap) or a lease with no memory dimension.
 
+  DeclaredTask* = tuple[repositoryId, kind, name: string]
+    ## A task as declared on a connection (``declaredTasks``).
+
   ConnectionContext* = object
     socketClass*: string
       ## The reservation class of the socket the connection arrived on, ""
@@ -668,9 +671,13 @@ type
       ## (`DeclareIdentity`, `IdentityMinor`). Kept for the connection's
       ## lifetime: a finish naming a task is written with its task's and
       ## repository's rows, from this content, and only on this connection.
-    declaredTasks*: Table[string, TaskIdentity]
-      ## Task id -> its whole content (with its repository's remote), as
-      ## declared on this connection. Together with
+    declaredTasks*: Table[string, DeclaredTask]
+      ## Task id -> its content, naming its repository by id, as declared
+      ## on this connection. The remote is looked up in
+      ## ``declaredRepositories`` when a finish names the task rather than
+      ## copied into every task: a remote is up to 512 bytes, its id 71,
+      ## and a connection may declare thousands of tasks of one repository.
+      ## Together with
       ## ``declaredRepositories`` at most
       ## ``MaxDeclaredIdentitiesPerConnection`` entries.
     preparedDeclaration*: PreparedDeclaration

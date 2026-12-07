@@ -136,3 +136,24 @@ suite "canonical remote, rule version 1":
     check validProjectName("reprobuild")
     check not validProjectName("")
     check not validProjectName('p'.repeat(MaxProjectNameBytes + 1))
+
+  test "review findings: every result is a fixed point, no host is local:":
+    # Each of these once canonicalized to a value the daemon's own check
+    # refused (so the client's declaration was dropped), or to a `local:`
+    # value that collides with a local repository's id.
+    check canon("https://h/a.git.git") == "h/a"
+    check canon("https://h/a.git/.git/") == "h/a"
+    check canon("https://host:80:90/x") == "<none>"
+    check canon("https://local:abc/x") == "<none>"
+    check canon("https://local:" & '0'.repeat(39) & "a") == "<none>"
+    check canon("https://user@exa mple.com/x") == "<none>"
+    check canon("user@[::1]:repo.git") == "[::1]/repo"
+    check canon("[::1]:a/b") == "[::1]/a/b"
+    check canon("host:a[b") == "host/a[b"
+    check canon("user@[::1/x") == "<none>"
+    for remote in ["https://h/a.git.git", "user@[::1]:repo.git",
+        "ssh://[::1]:22/x", "host:a[b", "git@gitlab.com:A/B.git.git/"]:
+      let value = canonicalRemote(remote)
+      check value.isSome
+      check isCanonicalRemote(value.get)
+      check canonicalRemote("ssh://" & value.get) == value

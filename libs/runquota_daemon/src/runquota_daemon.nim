@@ -5376,8 +5376,7 @@ proc applyIdentityDeclaration(daemon: RunQuotaDaemon;
         not context.declaredRepositories.hasKey(msg.repositoryId) or
         taskId(msg.repositoryId, msg.taskKind, msg.name) != msg.id:
       return false
-    let task = TaskIdentity(
-      canonicalRemote: context.declaredRepositories[msg.repositoryId],
+    let task: DeclaredTask = (repositoryId: msg.repositoryId,
       kind: msg.taskKind, name: msg.name)
     if context.declaredTasks.hasKey(msg.id):
       return context.declaredTasks[msg.id] == task
@@ -8480,8 +8479,13 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     if msg.taskId.len == 0:
       daemon.captureObservation(lease, msg)
     elif context.declaredTasks.hasKey(msg.taskId):
-      daemon.captureObservation(lease, msg,
-        some(context.declaredTasks[msg.taskId]))
+      # A declared task's repository is always declared on the same
+      # connection (applyIdentityDeclaration refuses a task without one),
+      # and neither table ever drops an entry.
+      let task = context.declaredTasks[msg.taskId]
+      daemon.captureObservation(lease, msg, some(TaskIdentity(
+        canonicalRemote: context.declaredRepositories[task.repositoryId],
+        kind: task.kind, name: task.name)))
     else:
       inc daemon.identityReferencesRefused
       if daemon.observationCaptureEnabled and

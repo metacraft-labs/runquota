@@ -227,10 +227,14 @@ is a new tag, which gives new ids rather than colliding with the old ones.
 `tests/unit/t_identity_ids.nim` pins them.
 
 A repository's `canonical_remote` is the URL of the remote the client builds
-from with the scheme, credentials, port, a trailing `/` and a trailing
-`.git` removed, an SCP-style `git@host:owner/name` rewritten as
-`host/owner/name`, and the host lowercased; the path is lowercased only on
-`github.com`. A `file://` remote, a path or no remote gives `local:` and the
+from with the scheme, credentials, port and every trailing `/` and `.git`
+removed, an SCP-style `git@host:owner/name` rewritten as `host/owner/name`
+(`user@[::1]:path` as `[::1]/path`), and the host lowercased; the path is
+lowercased only on `github.com`. Canonicalizing the result again changes
+nothing, which is what the daemon checks of a declared remote. A host must be
+a host name (letters, digits, `.`, `-`, `_`) or a bracketed IP literal, and a
+remote with any other host counts as having none. `host:repo` and
+`host:/repo` give the same id. A `file://` remote, a path or no remote gives `local:` and the
 repository's root commit (the smallest by hash when there are several); a
 shallow clone has no root and names the empty repository, whose
 `canonical_remote` is `''`. A task outside any repository names the empty
@@ -242,9 +246,14 @@ and a nullable `task_id`; a non-NULL (`host_id`, `hardware_id`) must be a
 name. `ambient_samples` carries the daemon's `hardware_id`, and a daemon that
 could not establish its hardware writes no samples. The daemon stamps the
 host and hardware itself; a client supplies only the task and the project.
-A row that names an identity is queued together with an insert-or-ignore of
-that identity's row, so a row is never written without its identity and
-retention can never leave its reference dangling.
+A row that names an identity is queued together with that identity's row, so
+a row is never written without its identity and retention can never leave its
+reference dangling. The identity row is inserted when new, and replaces a row
+the store holds only as a redacted copy (one merged in from a `default`
+export); otherwise the existing row stands. A project name or a task outside
+the bounds (an empty name, one longer than the table holds, a remote that is
+not canonical) is written as no project or no task, never as a refused
+batch; the daemon already refuses one on the wire.
 
 **Reads are per host and hardware.** Because identical machines share a
 `hardware_id`, every estimate, ranking, sizing profile and published
@@ -256,7 +265,9 @@ rows. `runquota profile` and `runquota sizing` write a profile as
 gives each execution its profile's hash (NULL when it had no profile, or when
 its profile row was missing; that count is kept in `store_metadata` under
 `v11_unresolved_hardware`), turns each run's project name into a `projects`
-row, keeps old ambient samples with a NULL `hardware_id`, and drops the old
+row (a name that is empty or longer than 256 bytes, which version 10 did not
+bound, leaves the run with no project, counted under
+`v11_unrecorded_projects`), keeps old ambient samples with a NULL `hardware_id`, and drops the old
 profile table. `runs` and `executions` are rebuilt in place, as version 9
 rebuilt `executions`. It is one transaction: a failure leaves version 10.
 
@@ -1036,9 +1047,11 @@ the two-path entry point takes only file names.
   id does not match refuses the merge (`refused-identities`) before anything
   is written, as does one id holding different content in each store. A row
   holding a redaction token anywhere in its content is weaker than one holding
-  none: it is never checked or compared, and a token-free row arriving for its
-  id replaces it — the only change an identity row ever undergoes. A `strict`
-  export is refused outright, since its ids join nowhere outside it.
+  none: it is never checked against or compared with its content (though its
+  id must still be `sha256:` and 64 lowercase hex digits), and a token-free row
+  arriving for its id replaces it — the only change an identity row ever
+  undergoes. A `strict` export, or any source holding an `hmac:` id in any
+  letter case, is refused outright, since its ids join nowhere outside it.
   `host_hardware.first_seen_at` and `hosts.created_at` take the earlier of the
   two; `hosts.last_boot_id` is never taken from a source, and a host new to the
   receiver gets `''`. A source at a schema newer than this build
@@ -1134,7 +1147,10 @@ the rows it describes, and a `default` export must not be described as hiding
 which repositories it covers. `strict` replaces every one of them, in its table
 and in every column that references it, by `hmac:` and an HMAC-SHA-256 under a
 key drawn for that export and then discarded, so they join within the export
-and nowhere else; merge refuses such an export.
+and nowhere else; merge refuses such an export. The redaction tokens of the
+remotes, task names, project names and entry points are keyed with the same
+key, because an unkeyed token is itself a hash of a guessable value: it would
+undo the keyed ids, and two `strict` exports would share it.
 
 Two rules explain the shape of that table. Path redaction is **value-shaped**:
 a path can appear in any text cell, including columns the specification says

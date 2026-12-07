@@ -257,8 +257,10 @@ proc pruneUnreferenced(store: ObservationStore; table, key, referrer,
   ## transaction and deleting in another would delete a row a batch had
   ## just referenced.
   ##
-  ## The count read before each chunk only steers the loop and the report;
-  ## the delete decides again inside its own transaction.
+  ## The count read before each chunk only steers the loop; the delete
+  ## decides again inside its own transaction, and the report counts what
+  ## that delete removed (``changes()``), not what the read saw: a batch
+  ## that referenced an id in between kept its row.
   let unreferenced = " from " & table & " t where not exists (select 1 from " &
     referrer & " r where r." & referrerKey & " = t." & key & ")"
   while true:
@@ -269,12 +271,13 @@ proc pruneUnreferenced(store: ObservationStore; table, key, referrer,
       return false
     if pending == 0:
       return true
-    if not store.runStatement("begin immediate;\ndelete from " & table &
-        " where " & key & " in (select t." & key & unreferenced & " limit " &
-        $IdentityPruneChunk & ");\ncommit;\n"):
+    let deleted = store.runCountingStatement("begin immediate;\ndelete from " &
+      table & " where " & key & " in (select t." & key & unreferenced &
+      " limit " & $IdentityPruneChunk & ");\nselect changes();\ncommit;\n")
+    if deleted < 0:
       detail = store.lastError
       return false
-    removed += pending
+    removed += deleted
     if pending < IdentityPruneChunk:
       return true
 

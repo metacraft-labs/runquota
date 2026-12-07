@@ -407,14 +407,17 @@ proc identityDetail*(destinationPath, sourcePath: string): string =
   if manifest.ok and manifest.policy == rpStrict:
     return "the source is a strict export: its ids are keyed hashes that " &
       "join within the export and nowhere else"
+  # The prefix is matched without case: a source that wrote `HMAC:` is
+  # still a keyed export, never a content address.
+  proc keyed(column: string): string =
+    "lower(substr(" & column & ", 1, 5)) = 'hmac:'"
   let hmacIds = scalarOf(sourcePath,
     "select (select count(*) from repositories where " &
-    "substr(repository_id, 1, 5) = 'hmac:') + (select count(*) from tasks " &
-    "where substr(task_id, 1, 5) = 'hmac:' or substr(repository_id, 1, 5) " &
-    "= 'hmac:') + (select count(*) from projects where substr(project_id, " &
-    "1, 5) = 'hmac:') + (select count(*) from executions where " &
-    "substr(task_id, 1, 5) = 'hmac:') + (select count(*) from runs where " &
-    "substr(project_id, 1, 5) = 'hmac:');")
+    keyed("repository_id") & ") + (select count(*) from tasks where " &
+    keyed("task_id") & " or " & keyed("repository_id") & ") + " &
+    "(select count(*) from projects where " & keyed("project_id") & ") + " &
+    "(select count(*) from executions where " & keyed("task_id") & ") + " &
+    "(select count(*) from runs where " & keyed("project_id") & ");")
   if hmacIds < 0:
     return "source identities could not be read"
   if hmacIds > 0:
@@ -444,6 +447,11 @@ proc identityDetail*(destinationPath, sourcePath: string): string =
             token = true
         let id = parseHexStr(parts[0])
         if token:
+          # A redacted row is never hashed (its content is gone), but its
+          # id must still have the shape of one: otherwise a crafted source
+          # plants a row under any string at all.
+          if not isIdentityId(id):
+            mismatched.add(table.name & " " & id)
           continue
         if recomputedId(table.name, fields) != id:
           mismatched.add(table.name & " " & id)

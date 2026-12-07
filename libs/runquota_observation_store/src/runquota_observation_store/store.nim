@@ -167,7 +167,7 @@ proc migrationPrelude*(path: string; toVersion: int64;
     return true
   let outcome = runSqlite(path,
     "select distinct 'x' || hex(cast(project as blob)) from runs " &
-      "where project is not null;")
+      "where project is not null and " & v11ValidProjectSql & ";")
   if not outcome.ok:
     return false
   prelude = "drop table if exists temp." & v11ProjectIdsTable & ";\n" &
@@ -409,8 +409,14 @@ proc hardwareIdentityValues(hardwareId: string;
 
 proc projectIdOf(row: RunRow): Option[string] =
   ## A run's project id, computed from its name: a content address, so the
-  ## writer needs no lookup and no round trip.
-  if row.project.isSome: some(projectId(row.project.get)) else: none(string)
+  ## writer needs no lookup and no round trip. A name outside the project
+  ## bounds (empty, or longer than ``projects.name`` holds) is no project:
+  ## the daemon refuses one on the wire, and a library caller that passes
+  ## one must not get its whole batch refused by the table's CHECK.
+  if row.project.isSome and validProjectName(row.project.get):
+    some(projectId(row.project.get))
+  else:
+    none(string)
 
 type TaskIdentityIds* = tuple[repositoryId, taskId: string]
 
@@ -444,9 +450,41 @@ proc parseAfterText*(text: Option[string]): Option[seq[string]] =
       ids.add(part)
   some(ids)
 
+proc writtenTask(row: ExecutionRow): Option[TaskIdentity] =
+  ## The task an execution is written with: its declared task when that is
+  ## within the identity chain's bounds and its remote is canonical, else
+  ## none. The daemon refuses such a declaration on the wire; a library
+  ## caller that passes one gets an execution with no task rather than a
+  ## batch refused by a CHECK or a foreign key.
+  if row.task.isSome:
+    let task = row.task.get
+    if validTaskContent(task.kind, task.name) and
+        isCanonicalRemote(task.canonicalRemote):
+      return some(task)
+  none(TaskIdentity)
+
+proc identityUpsert(table, key: string; columns: openArray[string];
+                    values: openArray[SqlValue]): string =
+  ## An identity row's write, in the byte form: inserted when new, and
+  ## replacing a row held only as a redacted copy (one merged in from a
+  ## ``default`` export), since the writer always has the real content --
+  ## the one change an identity row undergoes (docs/database.md, "The
+  ## identity chain"). Otherwise the existing row stands.
+  var assignments: seq[string] = @[]
+  var redacted: seq[string] = @[]
+  for column in columns:
+    if column != key:
+      assignments.add(column & " = excluded." & column)
+      redacted.add("instr(" & table & "." & column & ", '[redacted:') > 0")
+  encodeBound(bound("insert into " & table & " (" & columns.join(", ") &
+    ") values (" & placeholders(values.len) & ") on conflict (" & key &
+    ") do update set " & assignments.join(", ") & " where " &
+    redacted.join(" or "), values))
+
 proc executionValues(row: ExecutionRow): seq[SqlValue] =
+  let task = writtenTask(row)
   let taskId =
-    if row.task.isSome: some(taskIdentityIds(row.task.get).taskId)
+    if task.isSome: some(taskIdentityIds(task.get).taskId)
     else: none(string)
   @[sqlText(row.executionId), sqlText(row.hostId),
     optText(row.hardwareId), sqlText(row.runId),
@@ -494,13 +532,16 @@ proc isContention*(error: string): bool =
   ## one that was busy).
   "is locked" in error.toLowerAscii
 
-proc execute(store: ObservationStore; sql: string): bool =
-  ## Runs ``sql`` when capture is enabled. Never raises. A store that has
-  ## stopped accepting writes degrades to no capture so the next caller
-  ## stops paying for it.
+proc executeWithOutput(store: ObservationStore; sql: string;
+                       output: var string): bool =
+  ## Runs ``sql`` when capture is enabled, keeping what it printed. Never
+  ## raises. A store that has stopped accepting writes degrades to no
+  ## capture so the next caller stops paying for it.
+  output = ""
   if not store.captureEnabled:
     return false
   let outcome = runSqlite(store.path, sql)
+  output = outcome.output
   if not outcome.ok:
     store.lastError = outcome.error.strip()
     if not isRejection(store.lastError) and
@@ -511,35 +552,39 @@ proc execute(store: ObservationStore; sql: string): bool =
     return false
   true
 
+proc execute(store: ObservationStore; sql: string): bool =
+  var output = ""
+  store.executeWithOutput(sql, output)
+
 proc insertHost*(store: ObservationStore; row: HostRow): bool =
   store.execute(insertStatement("hosts", hostColumns, hostValues(row)))
 
 proc projectInsertStatement(row: RunRow): string =
-  ## The insert-or-ignore of a run's ``projects`` row, in the byte form,
+  ## The upsert (``identityUpsert``) of a run's ``projects`` row, in the byte form,
   ## or nothing for a run with no project. It travels in the run's own
   ## queue entry: there is no cache of which ids the store holds, so a run
   ## is never written without its project's row (docs/database.md, "The
   ## identity chain").
-  if row.project.isSome:
-    result = encodeBound(insertBound("projects", ["project_id", "name"],
-      [sqlText(projectId(row.project.get)), sqlText(row.project.get)],
-      verb = "insert or ignore"))
+  let id = projectIdOf(row)
+  if id.isSome:
+    result = identityUpsert("projects", "project_id", ["project_id", "name"],
+      [sqlText(id.get), sqlText(row.project.get)])
 
 proc taskInsertStatements(row: ExecutionRow): string =
-  ## The insert-or-ignore of an execution's task's row and its
+  ## The upsert (``identityUpsert``) of an execution's task's row and its
   ## repository's, repository first for the foreign key, or nothing for an
   ## execution with no task. Same reason as ``projectInsertStatement``.
-  if row.task.isSome:
-    let task = row.task.get
+  let written = writtenTask(row)
+  if written.isSome:
+    let task = written.get
     let ids = taskIdentityIds(task)
-    result = encodeBound(insertBound("repositories",
+    result = identityUpsert("repositories", "repository_id",
       ["repository_id", "canonical_remote"],
-      [sqlText(ids.repositoryId), sqlText(task.canonicalRemote)],
-      verb = "insert or ignore"))
-    result.add(encodeBound(insertBound("tasks",
+      [sqlText(ids.repositoryId), sqlText(task.canonicalRemote)])
+    result.add(identityUpsert("tasks", "task_id",
       ["task_id", "repository_id", "kind", "name"],
       [sqlText(ids.taskId), sqlText(ids.repositoryId), sqlText(task.kind),
-       sqlText(task.name)], verb = "insert or ignore")))
+       sqlText(task.name)]))
 
 proc insertRun*(store: ObservationStore; row: RunRow): bool =
   store.execute(projectInsertStatement(row) &
@@ -567,6 +612,11 @@ proc insertHostHardware*(store: ObservationStore;
 
 proc insertAmbientSample*(store: ObservationStore;
                           row: AmbientSampleRow): bool =
+  ## Refuses a sample with no ``hardware_id``: from schema 11 a NULL there
+  ## means a sample written before the migration, and nothing else.
+  if row.hardwareId.isNone or row.hardwareId.get.len == 0:
+    store.lastError = "an ambient sample names no hardware_id"
+    return false
   store.execute(insertStatement("ambient_samples", ambientColumns,
     ambientValues(row)))
 
@@ -740,6 +790,9 @@ proc appendStatementsAt*(path: string;
 
 proc ambientInsertStatement*(row: AmbientSampleRow): string =
   ## Compose on the sampling thread before copying bytes to the writer queue.
+  ## Nothing for a sample with no ``hardware_id`` (``insertAmbientSample``).
+  if row.hardwareId.isNone or row.hardwareId.get.len == 0:
+    return ""
   insertStatement("ambient_samples", ambientColumns, ambientValues(row))
 
 proc ambientBatchStatement*(rows: openArray[AmbientSampleRow]): string =
@@ -1024,6 +1077,21 @@ proc runStatement*(store: ObservationStore; sql: string): bool =
   ## and which therefore cannot be spelled out here: RunQuota manages
   ## extension tables and MUST NOT interpret their columns.
   store.execute(sql)
+
+proc runCountingStatement*(store: ObservationStore; sql: string): int64 =
+  ## ``runStatement`` for a write whose last output line is a count (a
+  ## ``select changes();`` inside its own transaction), so the count is the
+  ## one the write itself made, not one read before it. -1 on failure.
+  var output = ""
+  if not store.executeWithOutput(sql, output):
+    return -1
+  let lines = output.strip().splitLines()
+  if lines.len == 0:
+    return -1
+  try:
+    parseBiggestInt(lines[^1].strip())
+  except ValueError:
+    -1
 
 proc runQuery*(store: ObservationStore; sql: string;
                params: openArray[SqlValue] = []): seq[seq[string]] =

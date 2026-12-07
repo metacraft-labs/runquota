@@ -36,6 +36,13 @@ const
     ## later reader finds it rather than only printed once.
 
   v11ProjectIdsTable* = "v11_project_ids"
+  v11ValidProjectSql* = "length(cast(project as blob)) between 1 and 256"
+    ## A ``runs.project`` that can become a ``projects`` row: within
+    ## ``validProjectName``'s bounds (``runquota_core/identity_ids``). A
+    ## version-10 store did not bound the name, so the migration leaves a
+    ## run whose name is outside them with no project and counts it in
+    ## ``store_metadata`` as ``v11_unrecorded_projects``, rather than fail
+    ## on every open.
     ## A TEMPORARY table the migration to version 11 reads, filled by the
     ## store before the step runs (``migrationPrelude``): SQLite has no
     ## SHA-256, so the project ids, which are content addresses, are
@@ -706,9 +713,16 @@ create temp table v11_guard (
   unresolved_projects integer not null check (unresolved_projects = 0)
 );
 
+insert into store_metadata (key, value)
+select 'v11_unrecorded_projects', count(*)
+from runs
+where project is not null
+  and not (length(cast(project as blob)) between 1 and 256);
+
 insert into temp.v11_guard
 select count(*) from runs r
 where r.project is not null
+  and length(cast(r.project as blob)) between 1 and 256
   and not exists (select 1 from temp.v11_project_ids m
                   where m.name = r.project);
 

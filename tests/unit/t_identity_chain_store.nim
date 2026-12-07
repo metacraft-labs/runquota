@@ -573,3 +573,160 @@ suite "merge joins identities by content address":
     let merged = mergeObservationStores(dest, exported)
     check merged.outcome == moRefusedIdentities
     check "strict" in merged.detail
+
+suite "review findings: bounds, tokens and shapes":
+  test "a strict export keys the identity content tokens too":
+    # A content cell's unkeyed token is a hash of a guessable value: it
+    # would let anyone match a test name or a remote, and join two strict
+    # exports, undoing the keyed ids. Falsifying mutation: passing no key to
+    # `redactCell` makes both exports' tokens equal and equal to the
+    # unkeyed token.
+    let dir = createTempDir("runquota_identity_strict_tokens_", "")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let real = storeWithTask(dir, "real.sqlite", "host-x", "github.com/o/n",
+      "suite/secret")
+    let one = dir / "one.sqlite"
+    let two = dir / "two.sqlite"
+    check exportObservationStore(real, one, rpStrict).outcome == xoExported
+    check exportObservationStore(real, two, rpStrict).outcome == xoExported
+    for (table, column, category, value) in [
+        ("tasks", "name", rcTask, "suite/secret"),
+        ("repositories", "canonical_remote", rcRepository, "github.com/o/n"),
+        ("projects", "name", rcProject, "proj")]:
+      let a = scalar(one, "select " & column & " from " & table & ";")
+      let b = scalar(two, "select " & column & " from " & table & ";")
+      check a.startsWith("[redacted:" & $category & ":")
+      check a != redactionToken(category, value)
+      check a != b
+    # `default` keeps the unkeyed, stable token: it is not for handing out.
+    let plain = dir / "plain.sqlite"
+    check exportObservationStore(real, plain, rpDefault).outcome == xoExported
+    check scalar(plain, "select name from tasks;") ==
+      redactionToken(rcTask, "suite/secret")
+
+  test "the migration leaves an out-of-bounds project name unrecorded":
+    # A version-10 store did not bound `runs.project`. A name the projects
+    # table cannot hold (empty, or over 256 bytes) must not fail the step
+    # on every open. Falsifying mutation: dropping the bound from the
+    # prelude's select makes the step's CHECK fail and the store stay at 10.
+    let dir = createTempDir("runquota_identity_long_project_", "")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let path = dir / "observations.sqlite"
+    var ladder = ""
+    for i in 0 ..< 10:
+      ladder.add(migrations[i] & "\n")
+    check runSqlite(path, ladder & """
+insert into hosts values ('h', 1, 'b');
+insert into runs (run_id, host_id, tool, tool_version, invocation_kind,
+  started_at_unix_millis, capture_completeness, project)
+  values ('r1', 'h', 't', '1', 'build', 1, 'complete', 'ok'),
+         ('r2', 'h', 't', '1', 'build', 1, 'complete', ''),
+         ('r3', 'h', 't', '1', 'build', 1, 'complete', printf('%.300c', 'p'));
+pragma user_version = 10;
+""").ok
+    check openObservationStore(path).status == ssOpen
+    check userVersion(path) == 11
+    check scalar(path, "select name from projects;") == "ok"
+    check scalar(path, "select count(*) from runs where project_id is null;") ==
+      "2"
+    check scalar(path, "select value from store_metadata where key = " &
+      "'v11_unrecorded_projects';") == "2"
+
+  test "the writer drops an out-of-bounds project or task, not the batch":
+    let dir = createTempDir("runquota_identity_writer_bounds_", "")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let store = freshStore(dir, "s.sqlite")
+    check store.ensureHostRow("host-a", "boot")
+    let hw = store.ensureHostHardware("host-a", hardware("cpu"))
+    check store.insertRun(run("run-1", "host-a", some("")))
+    check store.insertRun(run("run-2", "host-a", some('p'.repeat(300))))
+    check store.readProjects().len == 0
+    check appendStatementsAt(store.path, [
+      executionInsertStatement(execution("host-a", "run-1", some(hw),
+        task = some(task("https://github.com/o/n", "t")))),
+      executionInsertStatement(execution("host-a", "run-1", some(hw),
+        task = some(task("github.com/o/n", 'n'.repeat(600)))))]).ok
+    check store.readExecutions().len == 2
+    for row in store.readExecutions():
+      check row.taskId.isNone
+    check store.readTasks().len == 0
+    check store.readRepositories().len == 0
+
+  test "the writer replaces a redacted identity row with its real content":
+    # A store that merged a `default` export holds token rows; the daemon
+    # writing the same identity has the real content. Falsifying mutation:
+    # `insert or ignore` for identity rows leaves the tokens in place.
+    let dir = createTempDir("runquota_identity_writer_upgrade_", "")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let real = storeWithTask(dir, "real.sqlite", "host-x", "github.com/o/n",
+      "suite/secret")
+    let exported = dir / "export.sqlite"
+    check exportObservationStore(real, exported, rpDefault).outcome ==
+      xoExported
+    let dest = storeWithTask(dir, "dest.sqlite", "host-z", "", "z")
+    check mergeObservationStores(dest, exported).outcome == moMerged
+    let store = openObservationStore(dest)
+    check store.captureEnabled
+    let hw = store.ensureHostHardware("host-z", hardware("cpu"))
+    check store.insertRun(run("run-new", "host-z", some("proj")))
+    check appendStatementsAt(dest, [executionInsertStatement(execution(
+      "host-z", "run-new", some(hw),
+      task = some(task("github.com/o/n", "suite/secret"))))]).ok
+    check scalar(dest, "select count(*) from tasks where name like " &
+      "'[redacted:%';") == "0"
+    check scalar(dest, "select count(*) from repositories where " &
+      "canonical_remote like '[redacted:%';") == "0"
+    check scalar(dest, "select count(*) from projects where name like " &
+      "'[redacted:%';") == "0"
+    check scalar(dest, "select name from tasks where name <> 'z';") ==
+      "suite/secret"
+
+  test "merge refuses a redacted row under a malformed id, and HMAC: in caps":
+    let dir = createTempDir("runquota_identity_shape_", "")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let real = storeWithTask(dir, "real.sqlite", "host-x", "github.com/o/n",
+      "t")
+    let exported = dir / "export.sqlite"
+    check exportObservationStore(real, exported, rpDefault).outcome ==
+      xoExported
+    check runSqlite(exported, "insert into projects values ('anything', " &
+      "'[redacted:project:0000000000000000]');").ok
+    let dest = storeWithTask(dir, "dest.sqlite", "host-z", "", "z")
+    let refused = mergeObservationStores(dest, exported)
+    check refused.outcome == moRefusedIdentities
+    check "anything" in refused.detail
+    check scalar(dest, "select count(*) from projects where project_id = " &
+      "'anything';") == "0"
+    let keyed = dir / "keyed.sqlite"
+    check exportObservationStore(real, keyed, rpDefault).outcome == xoExported
+    check runSqlite(keyed, "pragma foreign_keys = off;\n" &
+      "update runs set project_id = 'HMAC:00';").ok
+    let caps = mergeObservationStores(dest, keyed)
+    check caps.outcome == moRefusedIdentities
+    check "hmac" in caps.detail
+
+  test "an ambient sample with no hardware is refused":
+    let dir = createTempDir("runquota_identity_ambient_", "")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let store = freshStore(dir, "s.sqlite")
+    check store.ensureHostRow("host-a", "boot")
+    let hw = store.ensureHostHardware("host-a", hardware("cpu"))
+    var sample = AmbientSampleRow(hostId: "host-a", sampledAtUnixMillis: 10,
+      cpuBusyPct: 1.0)
+    check not store.insertAmbientSample(sample)
+    check ambientInsertStatement(sample) == ""
+    sample.hardwareId = some(hw)
+    check store.insertAmbientSample(sample)
+    check scalar(store.path, "select count(*) from ambient_samples;") == "1"

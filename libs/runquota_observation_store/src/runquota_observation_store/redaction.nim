@@ -392,14 +392,56 @@ proc columnCategory*(table, column: string;
     return some(rcExtension)
   none(RedactionCategory)
 
+proc hexBytes(hex: string): string =
+  result = newStringOfCap(hex.len div 2)
+  var i = 0
+  while i + 1 < hex.len:
+    result.add(char(parseHexInt(hex[i .. i + 1])))
+    i += 2
+
+proc hmacSha256Hex*(key, message: string): string =
+  ## HMAC-SHA-256 (RFC 2104, https://www.rfc-editor.org/rfc/rfc2104), in
+  ## lowercase hex. The key is at most one 64-byte block here (a strict
+  ## export draws 32 random bytes), so it is never hashed first.
+  const blockSize = 64
+  var k = key
+  if k.len > blockSize:
+    k = hexBytes(sha256Hex(k))
+  k.setLen(blockSize)
+  var inner = newString(blockSize)
+  var outer = newString(blockSize)
+  for i in 0 ..< blockSize:
+    inner[i] = char(ord(k[i]) xor 0x36)
+    outer[i] = char(ord(k[i]) xor 0x5c)
+  sha256Hex(outer & hexBytes(sha256Hex(inner & message)))
+
+const identityContentCategories* = {rcRepository, rcTask, rcProject}
+  ## The categories whose values an identity id is computed from (or, for
+  ## ``runs.entry_point``, sit beside one). A ``strict`` export keys their
+  ## tokens as it keys the ids.
+
+proc keyedRedactionToken*(key: string; category: RedactionCategory;
+                          value: string): string =
+  ## ``redactionToken`` under an export's key: the same shape, but a digest
+  ## nobody without the key can recompute. An unkeyed token is a hash of a
+  ## guessable value -- a test name, a remote, a project name -- so it
+  ## would undo what keying the ids does, and it would join two exports.
+  redactionTokenPrefix & $category & ":" &
+    hmacSha256Hex(key, $category & "\0" & value)[0 ..< 16] & "]"
+
 proc redactCell*(table, column, value: string;
                  active: set[RedactionCategory];
-                 counts: var RedactionCounts): string =
+                 counts: var RedactionCounts;
+                 strictKey = ""): string =
   ## One text cell, rewritten. Returns the value unchanged when nothing
   ## applies, which is what lets the pass write only the cells it moved.
+  ## ``strictKey`` is a ``strict`` export's key; with it, the identity
+  ## content categories are keyed (``keyedRedactionToken``).
   let wholesale = columnCategory(table, column, active)
   if wholesale.isSome:
     counts[wholesale.get] += 1
+    if strictKey.len > 0 and wholesale.get in identityContentCategories:
+      return keyedRedactionToken(strictKey, wholesale.get, value)
     return redactionToken(wholesale.get, value)
   if rcPath notin active:
     return value
@@ -493,29 +535,6 @@ proc protectedColumns*(path: string; detail: var string): seq[string] =
     if detail.len > 0:
       return @[]
 
-proc hexBytes(hex: string): string =
-  result = newStringOfCap(hex.len div 2)
-  var i = 0
-  while i + 1 < hex.len:
-    result.add(char(parseHexInt(hex[i .. i + 1])))
-    i += 2
-
-proc hmacSha256Hex*(key, message: string): string =
-  ## HMAC-SHA-256 (RFC 2104, https://www.rfc-editor.org/rfc/rfc2104), in
-  ## lowercase hex. The key is at most one 64-byte block here (a strict
-  ## export draws 32 random bytes), so it is never hashed first.
-  const blockSize = 64
-  var k = key
-  if k.len > blockSize:
-    k = hexBytes(sha256Hex(k))
-  k.setLen(blockSize)
-  var inner = newString(blockSize)
-  var outer = newString(blockSize)
-  for i in 0 ..< blockSize:
-    inner[i] = char(ord(k[i]) xor 0x36)
-    outer[i] = char(ord(k[i]) xor 0x5c)
-  sha256Hex(outer & hexBytes(sha256Hex(inner & message)))
-
 const strictRekeyedColumns = [
   ("repositories", "repository_id"), ("tasks", "task_id"),
   ("tasks", "repository_id"), ("executions", "task_id"),
@@ -524,7 +543,18 @@ const strictRekeyedColumns = [
   ## export rewrites them all together, so the ids still join inside the
   ## export and nowhere else.
 
-proc strictRekeyStatements(path: string; detail: var string): string =
+proc drawStrictKey(detail: var string): string =
+  ## A key for one ``strict`` export, discarded with it.
+  try:
+    result = cast[string](urandom(32))
+  except CatchableError as error:
+    detail = "cannot draw a strict export key: " & error.msg
+    return ""
+  if result.len != 32:
+    detail = "cannot draw a strict export key"
+    return ""
+
+proc strictRekeyStatements(path, key: string; detail: var string): string =
   ## The updates that replace every repository, task and project id in the
   ## copy by ``hmac:`` and an HMAC-SHA-256 under a key drawn for this
   ## export and then discarded (schema 11, "The identity chain"). A content
@@ -532,15 +562,6 @@ proc strictRekeyStatements(path: string; detail: var string): string =
   ## candidate remotes and names -- and ``strict`` is for handing data out.
   ## The foreign keys are deferred by the caller's transaction, so the
   ## referencing columns may be rewritten in any order.
-  var key = ""
-  try:
-    key = cast[string](urandom(32))
-  except CatchableError as error:
-    detail = "cannot draw a strict export key: " & error.msg
-    return ""
-  if key.len != 32:
-    detail = "cannot draw a strict export key"
-    return ""
   var ids: seq[string] = @[]
   for (table, column) in [("repositories", "repository_id"),
                           ("tasks", "task_id"), ("projects", "project_id")]:
@@ -602,6 +623,16 @@ proc redactCopy(path: string; active: set[RedactionCategory];
     report.detail = detail
     return false
 
+  # A STRICT EXPORT'S KEY is drawn before the cells are rewritten: the
+  # identity content cells are tokenized under it, and the ids rekeyed
+  # under it below.
+  var strictKey = ""
+  if report.policy == rpStrict:
+    strictKey = drawStrictKey(detail)
+    if detail.len > 0:
+      report.detail = detail
+      return false
+
   var updates = ""
   for table in tables:
     let columns = columnsOf.getOrDefault(table)
@@ -631,7 +662,8 @@ proc redactCopy(path: string; active: set[RedactionCategory];
         if keyReference(table, column) in protected:
           continue
         let value = decodeText(field)
-        let rewritten = redactCell(table, column, value, active, report.counts)
+        let rewritten = redactCell(table, column, value, active,
+          report.counts, strictKey)
         if rewritten != value:
           report.cellsRewritten += 1
           assignments.add(quoteIdentifier(column) & " = " &
@@ -646,7 +678,7 @@ proc redactCopy(path: string; active: set[RedactionCategory];
   # after the row it names.
   var rekey = ""
   if report.policy == rpStrict:
-    rekey = strictRekeyStatements(path, detail)
+    rekey = strictRekeyStatements(path, strictKey, detail)
     if detail.len > 0:
       report.detail = detail
       return false

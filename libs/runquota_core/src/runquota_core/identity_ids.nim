@@ -128,20 +128,43 @@ proc schemeEnd(remote: string): int =
   marker + 3
 
 proc trimPath(path: string): string =
-  ## A trailing ``/``, then a trailing ``.git``, then any ``/`` left.
+  ## Trailing ``/`` and ``.git`` suffixes, every one of them, in any order,
+  ## and leading ``/``. Removing them until none is left (rather than one
+  ## ``.git``) is what makes the result a fixed point: canonicalizing it
+  ## again changes nothing, which is the daemon's check.
   result = path
-  while result.endsWith('/'):
-    result.setLen(result.len - 1)
-  if result.endsWith(".git"):
-    result.setLen(result.len - 4)
-  while result.endsWith('/'):
-    result.setLen(result.len - 1)
+  while true:
+    if result.endsWith('/'):
+      result.setLen(result.len - 1)
+    elif result.endsWith(".git"):
+      result.setLen(result.len - 4)
+    else:
+      break
   while result.startsWith('/'):
     result = result[1 .. ^1]
 
+proc validHost(host: string): bool =
+  ## A host name (letters, digits, ``.``, ``-``, ``_``) or a bracketed IP
+  ## literal (``[`` hex digits, ``:`` and ``.`` ``]``). Anything else --
+  ## a second ``:``, a stray ``@``, a ``local:`` -- is not a host, and the
+  ## remote is then treated as having none (RFC 3986 § 3.2.2).
+  if host.len == 0:
+    return false
+  if host[0] == '[':
+    if host.len < 3 or host[^1] != ']':
+      return false
+    for ch in host[1 ..< ^1]:
+      if ch notin HexDigits + {':', '.'}:
+        return false
+    return true
+  for ch in host:
+    if ch notin Letters + Digits + {'.', '-', '_'}:
+      return false
+  true
+
 proc assemble(host, path: string): Option[string] =
   let host = host.toLowerAscii
-  if host.len == 0:
+  if not validHost(host):
     return none(string)
   var path = trimPath(path)
   if host in CaseInsensitivePathHosts:
@@ -191,8 +214,20 @@ proc canonicalRemote*(remote: string): Option[string] =
   # path (`C:\x`, `C:/x`), or has no `:` before its first `/`.
   if remote[0] in {'/', '.', '~', '\\'}:
     return none(string)
-  let colon = remote.find(':')
   let slash = remote.find('/')
+  # A bracketed host (`[::1]:path`, `user@[::1]:path`) holds colons of its
+  # own; the separating `:` is the one right after its `]`.
+  let bracket = remote.find('[')
+  let firstColon = remote.find(':')
+  var colon = -1
+  if bracket >= 0 and (slash < 0 or bracket < slash) and
+      (firstColon < 0 or bracket < firstColon):
+    let close = remote.find(']', bracket)
+    if close < 0 or close + 1 >= remote.len or remote[close + 1] != ':':
+      return none(string)
+    colon = close + 1
+  else:
+    colon = remote.find(':')
   if colon < 0 or (slash >= 0 and slash < colon):
     return none(string)
   if colon == 1 and remote[0] in Letters:
