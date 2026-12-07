@@ -78,9 +78,10 @@ TREE="$SCRATCH/tree"
 # `libs/` stays empty but must exist: the runner refuses a discovery whose
 # `find` failed, and `find libs` fails on a missing directory.
 mkdir -p "$TREE/scripts/lib" "$TREE/apps" "$TREE/tests" "$TREE/libs" "$TREE/build/test-logs"
-for f in run_tests.sh build_apps.sh test_case_verdict.sh lib/build_mode.sh; do
-  cp "$REPO/scripts/$f" "$TREE/scripts/$f"
-done
+# The whole of `scripts/`, not a list of the files the runner reads today: the
+# runner sources helpers by path (`test_bash.sh`, `lib/build_mode.sh`, ...), and
+# a list went stale when it gained one, failing this test on every run.
+cp -R "$REPO/scripts/." "$TREE/scripts/"
 : >"$TREE/apps/entrypoints.txt"
 cat >"$TREE/tests/t_log_race_probe.nim" <<'EOF'
 import std/unittest
@@ -130,9 +131,7 @@ grep -Eq '\[OK\] runs' "$RUNNER_LOG" ||
 # A LOG THAT CANNOT BE EMPTIED FAILS ONE TEST, NOT THE RUN.
 TREE2="$SCRATCH/tree2"
 mkdir -p "$TREE2/scripts/lib" "$TREE2/apps" "$TREE2/tests" "$TREE2/libs" "$TREE2/build/test-logs/t_log_race_probe.log"
-for f in run_tests.sh build_apps.sh test_case_verdict.sh lib/build_mode.sh; do
-  cp "$REPO/scripts/$f" "$TREE2/scripts/$f"
-done
+cp -R "$REPO/scripts/." "$TREE2/scripts/"
 : >"$TREE2/apps/entrypoints.txt"
 cp "$TREE/tests/t_log_race_probe.nim" "$TREE2/tests/"
 RUNNER_LOG="$SCRATCH/runner2.log"
