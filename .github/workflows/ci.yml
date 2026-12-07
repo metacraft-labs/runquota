@@ -22,6 +22,17 @@ jobs:
     # Native macOS jobs retain their full gates while the fleet repair lands.
     # Owner: zah. Internal follow-up:
     # 2026-09-28-shared-macos-host-has-no-headroom-for-runquota-measurements
+    #
+    # This choice now serves Lint and Nix Build only. DECIDED 2026-12-08 by
+    # the operator: the macOS Test job runs on the self-hosted Mac
+    # (["self-hosted","macos","arm64","aarch64-darwin"], set in the `test`
+    # job itself), never on the hosted image. The hosted macos-26 image has
+    # 3 vCPUs and 7 GB,
+    # and two cases need more by design and fail naming the missing
+    # prerequisite rather than skip: t_predictive_admission's training run
+    # needs 4 CPUs to itself (a 3-CPU wide phase on a 4-CPU budget), and
+    # t_sizing_end_to_end's job_peak_is_tree_sum holds 4 GiB at once and
+    # needs 6 GiB available. Those tests are not relaxed to fit a runner.
     uses: metacraft-labs/devops-modules/.github/workflows/reusable-choose-runner.yml@146ea35853f859bcf78cc5da7fa53705a825da30
     with:
       preferred: macos-26
@@ -74,7 +85,7 @@ jobs:
           retention-days: 30
 
   test:
-    needs: [choose-linux, choose-macos]
+    needs: [choose-linux]
     name: Test
     strategy:
       fail-fast: false
@@ -83,7 +94,11 @@ jobs:
     timeout-minutes: 90
     # Temporary native Linux ARM64 migration for this build/test job; owner: zah.
     # Internal follow-up: 2026-09-28-release-linux-arm64-runner-migration
-    runs-on: ${{ contains(matrix.runner, 'macos') && fromJSON(needs.choose-macos.outputs.runs_on) || contains(matrix.runner, 'linux') && contains(matrix.runner, 'x64') && fromJSON(needs.choose-linux.outputs.runs_on) || (contains(matrix.runner, 'linux') && contains(matrix.runner, 'arm64') && 'ubuntu-24.04-arm' || matrix.runner) }}
+    # The macOS leg runs on the self-hosted Mac, never through choose-macos:
+    # see the decision recorded there (2026-12-08). `aarch64-darwin` narrows
+    # it to the general nix-darwin runners and keeps it off a benchmark-only
+    # runner that carries the plain macOS labels.
+    runs-on: ${{ contains(matrix.runner, 'macos') && fromJSON('["self-hosted","macos","arm64","aarch64-darwin"]') || contains(matrix.runner, 'linux') && contains(matrix.runner, 'x64') && fromJSON(needs.choose-linux.outputs.runs_on) || (contains(matrix.runner, 'linux') && contains(matrix.runner, 'arm64') && 'ubuntu-24.04-arm' || matrix.runner) }}
     steps:
       - uses: actions/checkout@v4
       - name: Setup Nix
