@@ -26,6 +26,22 @@
 ##     Windows `readCpuPressure` file-override (so the synthetic file is never
 ##     read) leaves the gate open throughout and the "high" check fails;
 ##     widening without consulting the gate (`allowsWidening`) fails it too.
+##     This case runs with `admission.pressure-floor` set to the whole
+##     budget, so the gate on declared grants (CPU pressure holding
+##     declared-width grants beyond the pressure floor, since 2026-12-01)
+##     never holds its requests and it tests widening alone, as
+##     its Linux twin `t_negotiated_widths` does;
+##   * THE GATE ON DECLARED GRANTS, at the default floor (a quarter of the
+##     budget): with pressure high, a request granted while nothing is
+##     charged goes ahead, and the next one, with the floor already charged,
+##     is held (queued) until the pressure falls, then granted at its
+##     minimum, well inside `pressure-max-hold` (so the pressure, not the
+##     gate's timer, released it). Its POSIX test,
+##     `t_cpu_pressure_holds_declared_grants`, does not run on Windows, so
+##     this is the gate's Windows coverage. Mutations: not calling
+##     `cpuGateInForce` grants the second request at once and the "held"
+##     check fails; never reopening the gate leaves it to the timer and the
+##     timing check fails.
 ##
 ## NO MOCKS: the built `runquotad`, a real named pipe, the real client
 ## library. The one substitution is the CPU pressure signal, held where the
@@ -33,7 +49,7 @@
 ## native PDH reader is exercised by `t_cpu_pressure_windows`.
 
 when defined(windows):
-  import std/[json, os, strutils, unittest]
+  import std/[json, monotimes, os, strutils, times, unittest]
 
   import runquota_client
   import runquota_core
@@ -57,9 +73,17 @@ when defined(windows):
       "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
     moveFile(path & ".tmp", path)
 
-  proc startFixture(): Fixture =
+  proc startFixture(floorMilli = 0): Fixture =
+    ## `floorMilli` > 0 writes `admission.pressure-floor` into the host
+    ## config the daemon reads (`daemonArgs` names `<root>/host.toml`);
+    ## 0 leaves the daemon on its default floor, a quarter of the budget.
     result.root = scratchDir("rqwidthwin")
     writePressure(result.root, 0.0)
+    if floorMilli > 0:
+      writeFile(result.root / "host.toml",
+        "schema = \"runquota.host-config.v1\"\n" &
+        "[admission]\n" &
+        "pressure-floor = \"" & $floorMilli & "\"\n")
     result.daemon.root = result.root
     result.daemon.pipe = uniquePipe()
     result.daemon.env = hostEnv(result.daemon.pipe)
@@ -91,7 +115,13 @@ when defined(windows):
   suite "windows negotiated widths pressure gate":
 
     test "widening stops while CPU pressure is high and resumes when it falls":
-      var fixture = startFixture()
+      # THE GATE ON DECLARED GRANTS STAYS OUT OF THIS CASE: a floor of the
+      # whole budget means a request that fits the ledger is never held by
+      # CPU pressure (the declared-grant gate, since 2026-12-01), so the
+      # high pressure below stops widening and nothing else. At the default
+      # floor (2000 of 8000), the ranged request beside the 6000 neighbour
+      # would be held, which is the next case's subject.
+      var fixture = startFixture(floorMilli = BudgetMilli)
       defer:
         fixture.daemon.stop()
         try: removeDir(fixture.root) except CatchableError: discard
@@ -148,6 +178,66 @@ when defined(windows):
       check not fixture.daemon.gateClosed()
 
       lease.release()
+      neighbourSession.closeSession()
+      session.closeSession()
+
+    test "at the default floor a fitting request is held while pressure " &
+        "is high, then granted when it falls":
+      var fixture = startFixture()
+      defer:
+        fixture.daemon.stop()
+        try: removeDir(fixture.root) except CatchableError: discard
+      putEnv("RUNQUOTA_SOCKET", fixture.daemon.pipe)
+      delEnv("RUNQUOTA_SESSION")
+      delEnv("RUNQUOTA_SESSION_PRIORITY")
+      var client = connect(namedPipeEndpoint(fixture.daemon.pipe), "widths")
+      defer: client.close()
+      var neighbourSession = client.registerSession("neighbour", "1")
+      var session = client.registerSession("jobserver", "1")
+
+      writePressure(fixture.root, 50.0)
+      # The gate is read at most every 500 ms: let a fresh reading be due.
+      sleep(600)
+
+      # BELOW THE FLOOR NOTHING IS HELD: nothing is charged, under the
+      # default floor of 2000 (8000 / 4), so the 6000 goes ahead whatever
+      # the pressure. The daemon does not even read the signal below the
+      # floor (`cpuGateInForce`), so the gate's state is checked only once
+      # a request is held, below.
+      var neighbour = neighbourSession.fixed(6000)
+      check neighbour.resources.cpu.value == 6000'u32
+
+      # ABOVE THE FLOOR A FITTING REQUEST IS HELD: 6000 is charged, at or
+      # over the floor, and the gate is closed, so the 2000 that fits is
+      # queued. The wait's hook runs only while it stays queued: there the
+      # case notes that it was held, then lowers the pressure below
+      # `pressure-low`.
+      let daemon = fixture.daemon
+      let root = fixture.root
+      var held = false
+      var closedWhileHeld = false
+      var loweredAt: MonoTime
+      var lease = session.requestLeaseWaiting(ranged(2000, 8000),
+        pollMillis = 100, maxPolls = 100,
+        whileQueued = proc (queuedMillis: int64) =
+          if not held:
+            held = true
+            closedWhileHeld = daemon.gateClosed()
+            loweredAt = getMonoTime()
+            writePressure(root, 1.0))
+      let releasedAfter = (getMonoTime() - loweredAt).inMilliseconds
+      checkpoint "granted " & $releasedAfter & " ms after the pressure fell"
+      check held
+      check closedWhileHeld
+      # GRANTED WHEN THE PRESSURE FALLS, at its minimum, and well before the
+      # gate's timer (`pressure-max-hold`, 10 s by default) could have
+      # released it.
+      check lease.resources.cpu.value == 2000'u32
+      check releasedAfter < 5000
+      check not fixture.daemon.gateClosed()
+
+      lease.release()
+      neighbour.release()
       neighbourSession.closeSession()
       session.closeSession()
 else:
