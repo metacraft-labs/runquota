@@ -40,6 +40,9 @@
 ##   2   bad arguments;
 ##   1   the daemon refused or lost the lease, so the command never ran;
 ##   127 the command could not be started.
+## A daemon lost after the command was reported running changes none of
+## this: the command runs to its end, its status is the exit status, and the
+## loss is said once on stderr (the run's statistics are lost with it).
 ## SIGTERM and SIGHUP sent to the wrapper are forwarded to the command;
 ## SIGINT is left to the terminal, which delivers it to the command itself.
 ## No daemon answering is NOT an error: the command runs unchanged and
@@ -457,6 +460,30 @@ proc memoryCapEnvRefusal*(): string =
   ## valid or not whatever the grant turns out to be.
   resolveMemoryCap(GrantMemoryCap(known: false), mcmOff,
     memoryCapFromEnvironment(), nested = false).error
+
+proc daemonLostAfterCommandNotice*(reason: string): string =
+  ## The one line a launcher (`run`, `acquire -- CMD`) writes, after its
+  ## verb, when the daemon was lost at the finish, the release or the close
+  ## after its command had ended. The command's exit status and output stand,
+  ## as for the jobserver bridge: the command ran under a granted lease, and
+  ## what is lost is the record of the run, which the daemon learns sizes
+  ## from.
+  "the daemon was lost after the command ran (" & reason &
+    "); the command's status stands, the run's statistics are lost with it"
+
+proc closeSessionAfterCommand*(session: var RunQuotaSession;
+                               verb: string): bool =
+  ## Close `session` once its command has ended. A daemon lost by then does
+  ## not fail the launcher: the loss is said once on stderr (prefixed with
+  ## `verb`, e.g. "runquota acquire") and false is returned. Every transport
+  ## error counts as the daemon lost, a client error and the socket's own
+  ## (EPIPE) alike.
+  try:
+    session.closeSession()
+    true
+  except CatchableError as lost:
+    stderr.writeLine(verb & ": " & daemonLostAfterCommandNotice(lost.msg))
+    false
 
 proc printMemoryCapReport*(report: string) =
   ## The report of a tree that passed its memory cap, on stderr, as the
@@ -878,6 +905,10 @@ proc runRun*(args: seq[string];
     when defined(posix):
       childEnded()
     child.close()
+    # The command's verdict, settled before anything that talks to the
+    # daemon: a daemon lost at the finish must not change it.
+    code = exitCodeOf(completion)
+    ran = true
     # The tree's totals and (with `profiles` on) its CPU profile, as
     # `runquota acquire -- CMD` sends them: they are what the daemon learns
     # a command's shape from, and predictive admission reads that shape.
@@ -896,15 +927,22 @@ proc runRun*(args: seq[string];
       cpuProfile = completion.cpuProfile,
       sizing = completion.finishSizing(),
       memoryCap = capBlock)
-    code = exitCodeOf(completion)
-    ran = true
     lease.release()
     pressure.reportEnded(session)
     session.closeSession()
-  except RunQuotaClientError as failure:
-    # The command already ran (or never started); losing the daemon at the
-    # end must not change its verdict.
-    stderr.writeLine("runquota run: " &
-      describeFailure(failure.msg, client.lastDiagnostic))
-    if not ran: code = 1
+  except CatchableError as failure:
+    # Every transport error counts as the daemon lost: a client error, and
+    # the socket's own (a write into a closed connection: EPIPE), which is
+    # not a `RunQuotaClientError`. Before the command ran it is the failure
+    # `run` exits 1 for; after, the command's verdict stands and the loss is
+    # said once (the EXIT STATUS list in this module's header).
+    let reason =
+      if failure of RunQuotaClientError:
+        describeFailure(failure.msg, client.lastDiagnostic)
+      else: failure.msg
+    if ran:
+      stderr.writeLine("runquota run: " & daemonLostAfterCommandNotice(reason))
+    else:
+      stderr.writeLine("runquota run: " & reason)
+      code = 1
   code

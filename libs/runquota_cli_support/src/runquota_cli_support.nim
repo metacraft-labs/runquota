@@ -1093,12 +1093,16 @@ proc runPressure(programName: string; args: seq[string]): int =
 
 proc printAcquireExecution(execution: LeaseExecutionResult): int =
   ## What `acquire -- CMD` says once its command has run under a lease: the
-  ## command's captured output, then its status.
+  ## command's captured output, then its status. A daemon lost at the finish
+  ## or the release changes neither; it is said once, after the output.
   if execution.memoryCapNote.len > 0:
     stderr.writeLine("runquota acquire: " & execution.memoryCapNote)
   stdout.write(execution.process.stdout)
   stderr.write(execution.process.stderr)
   printMemoryCapReport(execution.memoryCapReport)
+  if execution.daemonLost.len > 0:
+    stderr.writeLine("runquota acquire: " &
+      daemonLostAfterCommandNotice(execution.daemonLost))
   if execution.process.exited:
     return execution.process.exitCode
   if execution.process.signaled:
@@ -1349,7 +1353,8 @@ proc runDebugAcquire(args: seq[string]): int =
             memoryCapMode = capMode.mode,
             memoryCapModeReason = capMode.reason)
           result = printAcquireExecution(execution)
-          session.closeSession()
+          if execution.daemonLost.len == 0:
+            discard session.closeSessionAfterCommand("runquota acquire")
           return result
         echo "lease " & $lease.id & " granted"
         lease.release()
@@ -1382,7 +1387,8 @@ proc runDebugAcquire(args: seq[string]): int =
           memoryCapMode = capMode.mode,
           memoryCapModeReason = capMode.reason)
       result = printAcquireExecution(execution)
-      session.closeSession()
+      if execution.daemonLost.len == 0:
+        discard session.closeSessionAfterCommand("runquota acquire")
       return result
     # The no-command form waits for a queued grant too, for the same reason.
     var lease = session.requestLeaseWaiting(request)

@@ -32,3 +32,9 @@ type
     memoryCapReport*: string
       ## The report of a tree that passed its memory cap
       ## (`memoryCapReport`), "" when it did not. The launcher shows it.
+    daemonLost*: string
+      ## Why the finish or the release failed after the command had ended
+      ## (the daemon was lost then: a client error or the socket's own, such
+      ## as EPIPE), "" when both were answered. The command's verdict in
+      ## `process` stands; only the run's statistics are lost with the
+      ## daemon. The launcher says it once.

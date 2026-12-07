@@ -220,6 +220,13 @@ existing pipeline without changing its meaning. Without a command it takes the
 lease, prints `lease <id> granted` / `lease <id> released`, and returns 0. A
 bad flag returns **2**.
 
+**A daemon lost while the command runs does not change its result.** If the
+daemon stops after your command has started, the command runs to its end,
+`acquire` prints everything it wrote and exits with its status, and says once
+on stderr `runquota acquire: the daemon was lost after the command ran
+(<reason>); ...`. What is lost with the daemon is the record of the run, which
+RunQuota learns sizes from.
+
 **With no daemon, it still runs your command.** No lease, no recording, no
 estimate — see [standalone mode](/getting_started/concepts#standalone-mode).
 Set `RUNQUOTA_REPORT_STANDALONE` to any non-empty value to have that printed to
@@ -450,6 +457,9 @@ duration.
 **2** for bad arguments; **1** when the daemon refused or lost
 the lease so the command never ran; **127** when the command could not be
 started. The lease is released when the command ends, whatever its status.
+A daemon lost after the command started changes none of this: the command
+runs to its end, `run` exits with its status, and says once on stderr
+`runquota run: the daemon was lost after the command ran (<reason>); ...`.
 
 **With no daemon, it still runs your command**, unchanged and unbounded, as
 `acquire` does, with the same warning when the endpoint exists but cannot be

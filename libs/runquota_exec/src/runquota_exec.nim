@@ -346,10 +346,23 @@ proc runWithGrantedLease*(session: var RunQuotaSession;
   ## inherited parent, say, which is not asked for with a `ResourceRequest`.
   ## The parameters are `runWithLease`'s; `commandStatsId` is the key the
   ## lease was requested under, which the memory-cap report names.
+  ##
+  ## A DAEMON LOST AFTER THE COMMAND ENDED DOES NOT UNDO IT. Once the
+  ## command was reported running and has ended, its completion (status and
+  ## captured output) is the result whatever happens to the finish and the
+  ## release: a transport error from either -- a client error, or the
+  ## socket's own such as EPIPE -- is recorded in `daemonLost` and does not
+  ## raise. The command ran under a lease that was granted and reported
+  ## running, so losing the daemon afterwards loses only the record of the
+  ## run, as for the jobserver bridge (docs/book-isonim usage guide, `cli.md`
+  ## § `runquota acquire`). Before the command ended, a lost daemon still
+  ## raises: the command never ran, or was ended because its report went
+  ## unanswered.
   result = LeaseExecutionResult(
     state: esWaitingForLease
   )
   result.leaseId = lease.id.value
+  var commandEnded = false
   try:
     # Resolved before the lease is marked starting, so a refused variable
     # releases a lease that never started anything (the `finally` below).
@@ -390,23 +403,30 @@ proc runWithGrantedLease*(session: var RunQuotaSession;
       raise
     let completion = child.waitForCompletion()
     child.close()
+    # The command's verdict, settled before anything that talks to the
+    # daemon: a daemon lost at the finish must not change it.
     let outcome = finishOutcome(completion)
     let capBlock = completion.finishMemoryCap(cap)
-    lease.finish(
-      outcome = outcome,
-      peakMemoryBytes = completion.peakResidentMemoryBytes,
-      processCount = completion.processCount,
-      totals = completion.totals,
-      cpuProfile = completion.cpuProfile,
-      sizing = completion.finishSizing(),
-      memoryCap = capBlock
-    )
     result.memoryCapReport = memoryCapReport(command.argv.join(" "),
       commandStatsId, lease.memoryCap, capBlock,
       killed = outcome.kind == lfCapExceeded)
     result.process = completion
     result.stdoutBytes = completion.stdoutBytes
     result.stderrBytes = completion.stderrBytes
+    commandEnded = true
+    try:
+      lease.finish(
+        outcome = outcome,
+        peakMemoryBytes = completion.peakResidentMemoryBytes,
+        processCount = completion.processCount,
+        totals = completion.totals,
+        cpuProfile = completion.cpuProfile,
+        sizing = completion.finishSizing(),
+        memoryCap = capBlock
+      )
+    except CatchableError as lost:
+      result.daemonLost = lost.msg
+      return
     result.leaseFinishedSent = true
     result.state = esFinished
   except CatchableError:
@@ -416,10 +436,19 @@ proc runWithGrantedLease*(session: var RunQuotaSession;
       result.state = esFinished
     raise
   finally:
-    if releaseAfterFinish and lease.active:
-      lease.release()
-      result.leaseReleased = true
-      result.state = esReleased
+    # Nothing is released over a connection already lost at the finish.
+    if releaseAfterFinish and lease.active and result.daemonLost.len == 0:
+      if commandEnded:
+        try:
+          lease.release()
+          result.leaseReleased = true
+          result.state = esReleased
+        except CatchableError as lost:
+          result.daemonLost = lost.msg
+      else:
+        lease.release()
+        result.leaseReleased = true
+        result.state = esReleased
 
 proc runWithLease*(session: var RunQuotaSession; request: ResourceRequest;
                    command: CommandSpec; releaseAfterFinish = true;
