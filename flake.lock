@@ -1173,11 +1173,11 @@
     "nim-shm-lease": {
       "flake": false,
       "locked": {
-        "lastModified": 1796465141,
-        "narHash": "sha256-PsxQFLMwuuxEQMrPq3nq88iQPtgpMmqjxwvm42BdDj0=",
+        "lastModified": 1796638973,
+        "narHash": "sha256-X+ix1hY3iwu11sqjngUC8EEc0lfYbCyt5CNrY2j9TLU=",
         "owner": "metacraft-labs",
         "repo": "nim-shm-lease",
-        "rev": "9e1cd2b45860806a149e04e21d7036314ce486c7",
+        "rev": "41089ceb88875a2fec2a090b9c7c27cf7515fe0a",
         "type": "github"
       },
       "original": {
@@ -1748,11 +1748,11 @@
         "vscode-server": "vscode-server"
       },
       "locked": {
-        "lastModified": 1796399158,
-        "narHash": "sha256-yH49pCamwHF3Gi4qb1b5Xp4AMzlPMKigO1v8Tu3z170=",
+        "lastModified": 1796606127,
+        "narHash": "sha256-Y/AlE8bs2Tj6gPEFn5WvjA/AHNCNJA/L1xz/3/TYrq4=",
         "owner": "metacraft-labs",
         "repo": "devops-modules",
-        "rev": "fc73535ba9c71f1c61b754a0473557638fe3d469",
+        "rev": "c09dde499a860769f6dcc34fed95f375122c53e2",
         "type": "github"
       },
       "original": {
