@@ -480,6 +480,39 @@ suite "giving unused width back":
     # Backed off: waits of 1, 2, 4, 8, 16 polls. Without it, about 20.
     check grows.len <= 7
 
+  test "a clamped target the lease left and came back to may be narrowed":
+    var narrowing = initSelfNarrowing(1, 8, evidenceObservedReader)
+    var asked = 0
+    var now = 0'i64
+    var target = 8
+    # Every token unused at 8: narrowed, and clamped to 3 by sub-leases.
+    while now < 1_000:
+      let step = narrowing.decideDemand(target - 1, target - 1, target, now,
+        proc (): bool = false)
+      if step.action == demandNarrow:
+        inc asked
+        narrowing.noteNarrowAnswer(step.slots, 3, now)
+        target = 3
+      now += 20
+    check asked == 1
+    # RunQuota widens it to 5, and the command uses every token there.
+    target = 5
+    while now < 2_000:
+      discard narrowing.decideDemand(target - 1, 0, target, now,
+        proc (): bool = false)
+      now += 20
+    # Back at 3, every token unused again; what clamped it may be gone, so
+    # the bridge asks once more.
+    target = 3
+    while now < 3_000:
+      let step = narrowing.decideDemand(target - 1, target - 1, target, now,
+        proc (): bool = false)
+      if step.action == demandNarrow:
+        inc asked
+        narrowing.noteNarrowAnswer(step.slots, 3, now)
+      now += 20
+    check asked == 2
+
   test "no evidence, no narrowing and no growth":
     let run = drive(evidenceNone, holds = 0, millis = 2_000)
     check run.narrowings == 0
@@ -529,8 +562,14 @@ suite "giving unused width back":
         sleep(20)
       check seenReader
       check not tokenReaderWaiting(sleeper.processID, fifo.path)
-      # Its own other pipe is not the FIFO.
-      check not tokenReaderWaiting(reader.processID, fifo.path & ".other")
+      # Another bridge's FIFO, which it does not hold, is not the one it
+      # waits on: a real FIFO, so the check compares two files that exist.
+      var other = openJobserverFifo(0)
+      defer: other.closeJobserverFifo()
+      var otherInfo: Stat
+      check stat(other.path.cstring, otherInfo) == 0
+      check S_ISFIFO(otherInfo.st_mode)
+      check not tokenReaderWaiting(reader.processID, other.path)
       sleeper.terminate()
       check fifo.issueTokens(1) == 1
       check reader.waitForExit(5000) == 0

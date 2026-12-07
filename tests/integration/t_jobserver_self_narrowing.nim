@@ -66,6 +66,17 @@
 ##    re-widens a lease to the width it last asked to grow to by itself, so
 ##    this case passes with or without the bridge re-arming its own ask; the
 ##    re-arming is guarded by the unit tests of `decideDemand`.
+## 12. THE READER CHECK STAYS CHEAP WHILE NARROWED: over 32 processes of 128
+##    sleeping threads that hold no FIFO, a narrowed bridge spends under
+##    1 s of CPU in 12 s (6.6 s when it read every thread's wait channel at
+##    every poll).
+## 13. A NARROWED NINJA GROWS BACK: ninja takes a token only when a job
+##    ends, so over 16 edges of 2 s it reaches a peak of at least 4 only if
+##    grown tokens get a grace before they are narrowed back (peak 1 and
+##    33.7 s with a grace of one poll).
+## 14. A TREE THAT CANNOT BE READ STOPS THE NARROWING: a non-dumpable reader
+##    hides its descriptors; the bridge stops narrowing and grows back, so
+##    the reader gets its token (it waited for ever before).
 ##
 ## Linux and macOS: Linux observes "a reader waiting for a token" through
 ## `/proc`; macOS cannot, and takes every token being out for a poll as one.
@@ -614,3 +625,96 @@ when defined(linux) or defined(macosx):
           " s over a 10 s full-width build"
         # Walking /proc every 20 ms cost about 3 s here.
         check cpu < 0.5
+
+      test "a narrowed bridge over 32 processes of 128 sleeping threads " &
+          "keeps its CPU low":
+        # No process holds the FIFO, and the bridge sits narrowed to 1 with
+        # every token out, so a grow could be asked at every poll and the
+        # reader check runs. It used to read every thread's wait channel at
+        # every poll: 9.4 s of CPU in 15 s at this size.
+        var daemon = startDaemon("rqjsn13")
+        defer: daemon.stop()
+        var client = connectDefault()
+        defer: client.close()
+        let script = "for i in $(seq 32); do python3 -c \"import " &
+          "threading,time; [threading.Thread(target=time.sleep," &
+          "args=(12,)).start() for _ in range(128)]\" & done; wait"
+        var bridge = startBridge(daemon.env, daemon.root,
+          ["sh", "-c", script])
+        defer: bridge.close()
+        check waitFor(proc (): bool = client.targetOfOnlyBridge() == 1000, 5)
+        var cpu = 0.0
+        while bridge.running:
+          let sample = cpuSecondsOf(bridge.processID)
+          if sample >= 0.0: cpu = sample
+          sleep(200)
+        check bridge.finish("bridge") == 0
+        echo "    measured: narrowed bridge CPU ",
+          formatFloat(cpu, ffDecimal, 2), " s over 12 s of 32 x 128 threads"
+        check cpu < 1.0
+
+    suite "runquota jobserver: readers the bridge must still see":
+      prerequisite findExe("ninja").len > 0 and findExe("python3").len > 0,
+        "ninja or python3 is not on PATH (both are in the development shell)"
+
+      test "a narrowed ninja over 2 s edges grows back and runs them in " &
+          "parallel":
+        # ninja reads a token only when one of its jobs ends. Grown tokens
+        # it has not read yet must not be narrowed back after one 100 ms
+        # poll, or a narrowed ninja runs its edges one at a time (33.8 s at
+        # peak 1 for these 16 edges, against 4.1 s at peak 8 un-narrowed).
+        var daemon = startDaemon("rqjsn14")
+        defer: daemon.stop()
+        let dir = daemon.root / "ninja"
+        let log = daemon.root / "jobs.log"
+        createDir(dir)
+        var rules = "rule s\n  command = echo \"+ $$(date +%s%N) $out\" >> " &
+          log & "; sleep 2; echo \"- $$(date +%s%N) $out\" >> " & log & "\n"
+        for k in 1 .. 16:
+          rules.add "build " & $k & ": s\n"
+        writeFile(dir / "build.ninja", rules)
+        let started = nowNanos()
+        var bridge = startBridge(daemon.env, dir,
+          ["sh", "-c", "sleep 1.5; exec ninja"])
+        defer: bridge.close()
+        check bridge.finish("bridge") == 0
+        let wallMillis = (nowNanos() - started) div 1_000_000
+        let evs = events(log)
+        echo "    measured: ", wallMillis, " ms, peak ", peak(evs)
+        check evs.len == 32
+        check peak(evs) >= 4
+
+      test "a reader whose descriptors cannot be read stops the narrowing":
+        # A non-dumpable process (prctl PR_SET_DUMPABLE 0) hides
+        # /proc/<pid>/fd from its own user, so the bridge cannot tell
+        # whether it holds the FIFO. It must not stay narrowed on that: a
+        # reader it cannot see would wait for a token for ever.
+        var daemon = startDaemon("rqjsn15")
+        defer: daemon.stop()
+        let script = "import ctypes, os, re, time\n" &
+          "ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)\n" &
+          "time.sleep(1.5)\n" &
+          "path = re.search(r'fifo:(\\S+)', " &
+          "os.environ['MAKEFLAGS']).group(1)\n" &
+          "fd = os.open(path, os.O_RDWR)\n" &
+          "token = os.read(fd, 1)\n" &
+          "os.write(fd, token)\n" &
+          "print('took a token', flush=True)\n"
+        var bridge = startBridge(daemon.env, daemon.root,
+          ["python3", "-c", script])
+        defer: bridge.close()
+        # Not `waitForExit(timeout)`, which SIGKILLs on expiry and would
+        # leave the blocked reader behind: SIGTERM lets the bridge end it.
+        let deadline = getMonoTime() + initDuration(seconds = 15)
+        while bridge.running and getMonoTime() < deadline:
+          sleep(100)
+        let stillWaiting = bridge.running
+        if stillWaiting:
+          # Ours: the bridge this case started, still narrowed at 1.
+          bridge.terminate()
+        let code = bridge.waitForExit()
+        let output = bridge.outputStream.readAll()
+        checkpoint output
+        check not stillWaiting
+        check code == 0
+        check "took a token" in output

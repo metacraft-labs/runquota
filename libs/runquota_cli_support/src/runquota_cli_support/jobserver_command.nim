@@ -84,18 +84,29 @@
 ## A sub-lease cannot narrow itself (its width is its parent's), and against
 ## an older daemon nothing changes: the lease keeps its target until the
 ## daemon narrows it. "A reader waiting" (`demandSeen`) is observed on
-## Linux (`tokenReaderWaiting`, through `/proc`). macOS offers no way to see
+## Linux (`ReaderWatch`, through `/proc`). macOS offers no way to see
 ## it, so there every token being out for the poll counts as a waiting
 ## reader. Neither guess is certain (ninja holds the FIFO open and sleeps in
 ## `ppoll` while it wants no token), so growth backs off everywhere
 ## (`GrowBackoff`): after a grow whose tokens were narrowed back unused, the
 ## next waits twice as long as the last, from one poll up to
 ## `MaxGrowBackoffMillis`, and the wait resets only once the command takes a
-## token from a grow -- holds more than it held when the grow was asked. The
-## `/proc` walk runs only while a grow could be asked, at most once per poll.
-## Narrowing gives back CPU only: the memory reserved at the grant stays
-## charged. A narrowing the daemon clamped (to what the lease's sub-leases
-## hold) is not asked for again while the target stays where it was clamped.
+## token from a grow -- holds more than it held when the grow was asked. A
+## granted grow's tokens are not narrowed back within a grace
+## (`growGraceMillis`) that grows with that wait, from one poll up to the
+## same cap: ninja takes a token only when one of its jobs ends. The reader
+## check runs only while a grow could be asked, at most once per poll. It
+## reads the wait channels of the processes known to hold the FIFO, and
+## walks the command's tree for them only every `HolderRebuildMillis`
+## (backing off to `MaxHolderRebuildMillis` while none does). When the tree
+## cannot be read (no `children` files, or a process whose descriptors are
+## hidden) the bridge stops narrowing and asks for its preferred width back.
+## A jobserver client that leaves the command's tree (a double fork that
+## re-parents it outside) is not seen: under such a command the bridge may
+## stay narrowed. Narrowing gives back CPU only: the memory reserved at the
+## grant stays charged. A narrowing the daemon clamped (to what the lease's
+## sub-leases hold) is not asked for again while the target stays where it
+## was clamped.
 ## A daemon lost while narrowed gets the withheld tokens written
 ## back, up to the grant. Elsewhere the bridge does not narrow, because
 ## a narrowed make it could not see waiting would stay at its minimum for
@@ -1547,44 +1558,146 @@ when defined(linux):
     try: readFile(path) except IOError, OSError: ""
 
   proc sleepsOnPipeWait(pid: string): bool =
+    ## Whether a thread of `pid` sleeps where a pipe reader waits. One read
+    ## of `wchan` per thread, so it is asked only of processes already known
+    ## to hold the FIFO.
     for kind, task in walkDir("/proc" / pid / "task"):
       let channel = readSmall(task / "wchan").strip()
       if channel.len > 0 and channel.split('.')[0] in TokenWaitChannels:
         return true
 
-  proc holdsFile(pid: string; device: Dev; inode: Ino): bool =
+  type FileHold = enum
+    holdNo ## it does not have the file open, or it has gone
+    holdYes
+    holdUnreadable ## alive, but its descriptors cannot be read
+
+  proc holdsFile(pid: string; device: Dev; inode: Ino): FileHold =
     ## Whether `pid` has the file `device`/`inode` open. Compared by identity,
     ## not by the path a descriptor names: that path is resolved, so a FIFO
     ## made under a symlinked temporary directory would never match its own.
-    for kind, fd in walkDir("/proc" / pid / "fd"):
-      var info: Stat
-      if stat(fd.cstring, info) == 0 and info.st_dev == device and
-          info.st_ino == inode:
-        return true
+    ## A process whose `/proc/<pid>/fd` cannot be opened while it lives (a
+    ## non-dumpable one) is `holdUnreadable`: nothing can be said of it.
+    try:
+      for kind, fd in walkDir("/proc" / pid / "fd", checkDir = true):
+        var info: Stat
+        if stat(fd.cstring, info) == 0 and info.st_dev == device and
+            info.st_ino == inode:
+          return holdYes
+    except OSError:
+      return (if dirExists("/proc" / pid): holdUnreadable else: holdNo)
+    holdNo
 
-  proc tokenReaderWaiting*(commandPid: int; fifoPath: string): bool =
-    ## Whether a process of the command's tree waits to read a token: it has
-    ## the bridge's FIFO open and one of its threads sleeps where a pipe
-    ## reader waits (`TokenWaitChannels`). The tree is walked from the
-    ## command down through `/proc/<pid>/task/<tid>/children`, never from the
-    ## bridge, whose group guard is a forked helper that waits on a pipe of
-    ## its own. A process that holds the FIFO and waits on something else in
-    ## the same `select` or `poll` reads as waiting too -- ninja does, while
-    ## it wants no token -- which is why growth backs off (`GrowBackoff`).
+  const
+    HolderRebuildMillis* = 1_000
+      ## How often the command's tree is walked again for processes holding
+      ## the FIFO while some do: new jobserver clients start as the build
+      ## goes on.
+    MaxHolderRebuildMillis* = 4_000
+      ## The longest the walk is put off while no process holds the FIFO
+      ## (doubling from `HolderRebuildMillis`): a command that holds none,
+      ## such as a single-threaded step, is checked rarely.
+
+  type
+    ReaderLook* = enum
+      lookNotWaiting ## no holder of the FIFO waits
+      lookWaiting ## a holder of the FIFO sleeps where a pipe reader waits
+      lookBlind ## the tree cannot be seen, so a reader could be missed
+    ReaderWatch* = object
+      ## The processes of a command's tree that hold the bridge's FIFO,
+      ## found by a walk of the tree that is repeated only every
+      ## `HolderRebuildMillis` (backing off to `MaxHolderRebuildMillis` while
+      ## none holds it). Between walks only the holders' threads are read.
+      commandPid: int
+      fifoPath: string
+      device: Dev
+      inode: Ino
+      holders: seq[string]
+      nextWalk: int64 ## monotonic milliseconds; 0: walk at the next look
+      walkEvery: int ## the current interval between walks
+      blind: bool
+
+  proc initReaderWatch*(commandPid: int; fifoPath: string): ReaderWatch =
+    ## A watch over `commandPid`'s tree for readers of `fifoPath`.
+    ReaderWatch(commandPid: commandPid, fifoPath: fifoPath,
+      walkEvery: HolderRebuildMillis)
+
+  proc walkTree(watch: var ReaderWatch) =
+    ## Finds the processes of the command's tree that hold the FIFO, down
+    ## from the command through `/proc/<pid>/task/<tid>/children` -- never
+    ## from the bridge, whose group guard is a forked helper that waits on a
+    ## pipe of its own. A holder's file descriptors are read, never its
+    ## threads, so the walk costs one `fd` directory per process plus one
+    ## `children` file per thread. Blind when the kernel has no `children`
+    ## files (`CONFIG_PROC_CHILDREN` off) or a process's descriptors cannot
+    ## be read.
+    watch.holders.setLen(0)
+    watch.blind = false
     var fifo: Stat
-    if stat(fifoPath.cstring, fifo) != 0:
-      return false
-    var pending = @[$commandPid]
+    if stat(watch.fifoPath.cstring, fifo) != 0:
+      return
+    watch.device = fifo.st_dev
+    watch.inode = fifo.st_ino
+    let root = $watch.commandPid
+    if dirExists("/proc" / root) and
+        not fileExists("/proc" / root / "task" / root / "children"):
+      watch.blind = true
+      return
+    var pending = @[root]
     var seen = 0
     while pending.len > 0 and seen < MaxTreeProcesses:
       let pid = pending.pop()
       inc seen
-      if sleepsOnPipeWait(pid) and holdsFile(pid, fifo.st_dev, fifo.st_ino):
-        return true
+      case holdsFile(pid, watch.device, watch.inode)
+      of holdYes: watch.holders.add pid
+      of holdUnreadable: watch.blind = true
+      of holdNo: discard
       for kind, task in walkDir("/proc" / pid / "task"):
         for child in readSmall(task / "children").splitWhitespace():
           pending.add child
-    false
+
+  proc look*(watch: var ReaderWatch; nowMillis: int64): ReaderLook =
+    ## Whether a process of the command's tree waits to read a token: it has
+    ## the bridge's FIFO open and one of its threads sleeps where a pipe
+    ## reader waits (`TokenWaitChannels`). A process that holds the FIFO and
+    ## waits on something else in the same `select` or `poll` reads as
+    ## waiting too -- ninja does, while it wants no token -- which is why
+    ## growth backs off (`GrowBackoff`).
+    if nowMillis >= watch.nextWalk:
+      watch.walkTree()
+      watch.walkEvery =
+        if watch.holders.len > 0 or watch.blind: HolderRebuildMillis
+        elif watch.nextWalk == 0: HolderRebuildMillis
+        else: min(MaxHolderRebuildMillis, watch.walkEvery * 2)
+      watch.nextWalk = nowMillis + watch.walkEvery
+    elif not watch.blind:
+      # The command itself is checked at every look, at the cost of one
+      # `fd` directory: a command that becomes the jobserver client in
+      # place (`sh -c '...; exec make'`) is seen at once, not at the next
+      # walk.
+      let root = $watch.commandPid
+      if root notin watch.holders:
+        case holdsFile(root, watch.device, watch.inode)
+        of holdYes: watch.holders.add root
+        of holdUnreadable: watch.blind = true
+        of holdNo: discard
+    if watch.blind:
+      return lookBlind
+    for holder in watch.holders:
+      if sleepsOnPipeWait(holder):
+        return lookWaiting
+    lookNotWaiting
+
+  proc tokenReaderWaiting*(commandPid: int; fifoPath: string): bool =
+    ## One fresh look (`ReaderWatch`): whether a process of `commandPid`'s
+    ## tree waits to read a token from `fifoPath`.
+    var watch = initReaderWatch(commandPid, fifoPath)
+    watch.look(0) == lookWaiting
+
+when not defined(linux):
+  type ReaderWatch = object
+    ## Nothing to watch: no platform but Linux shows a waiting reader.
+  proc initReaderWatch(commandPid: int; fifoPath: string): ReaderWatch =
+    discard
 
 type
   ReaderEvidence* = enum
@@ -1668,6 +1781,7 @@ type
     askedAt: int ## the target when that grow was asked
     grownTo: int ## the widest target seen since, above `askedAt`; 0: none
     clampedTo: int ## the target a narrowing was last clamped to; 0: none
+    graceUntil: int64 ## no narrowing before this, after a grow was granted
     backoff*: GrowBackoff
   DemandAction* = enum
     demandNone
@@ -1685,13 +1799,21 @@ proc initSelfNarrowing*(minSlots, preferredSlots: int;
     minSlots: max(1, minSlots), preferredSlots: max(preferredSlots, minSlots),
     idleSince: -1, waitingSince: -1, lastLook: -1)
 
+proc growGraceMillis*(backoff: GrowBackoff): int =
+  ## How long the tokens of a grow granted now may sit unread before the
+  ## bridge narrows them back: twice the backoff's current wait, at least
+  ## one `ResizePollMillis` and at most `MaxGrowBackoffMillis`. So every grow
+  ## whose tokens went unused doubles the next grace with the next wait.
+  min(MaxGrowBackoffMillis, max(ResizePollMillis, 2 * backoff.waitMillis))
+
 proc decideDemand*(narrowing: var SelfNarrowing; tokens, idle, target: int;
                    nowMillis: int64;
                    readerWaiting: proc (): bool): DemandStep =
   ## One look at how the command uses its tokens, while the width held is
   ## the target (`tokens` served besides the implicit one, `idle` of them in
   ## the FIFO): narrow when at least half have sat unused for one
-  ## `ResizePollMillis`; ask to grow when demand (`demandSeen`) has held
+  ## `ResizePollMillis`, but not within a granted grow's grace
+  ## (`growGraceMillis`); ask to grow when demand (`demandSeen`) has held
   ## that long, no grow stands, the target is below the preferred width and
   ## the backoff allows it. `readerWaiting` (the `/proc` walk) runs only then,
   ## and at most once per poll. A grow returned is taken as asked; a
@@ -1704,10 +1826,22 @@ proc decideDemand*(narrowing: var SelfNarrowing; tokens, idle, target: int;
   let poll = ResizePollMillis
   let inUse = max(0, tokens - idle)
   narrowing.backoff.noteInUse(inUse)
+  if narrowing.clampedTo != 0 and target != narrowing.clampedTo:
+    # The target left the value the daemon clamped a narrowing to. What
+    # clamped it (the lease's sub-leases) may be gone by the time it is
+    # back there, so a narrowing may be asked again then.
+    narrowing.clampedTo = 0
   if narrowing.growAsked:
     if narrowing.grownTo == 0 or target >= narrowing.grownTo:
       # Not granted yet, or granted (possibly in steps): note how far.
       if target > narrowing.askedAt:
+        if narrowing.grownTo == 0:
+          # GRANTED: the grown tokens get a grace before they can be
+          # narrowed back. A reader may take a token only when one of its
+          # own jobs ends (ninja does), so one poll is far too short for an
+          # edge of a second or more; the grace grows with the backoff,
+          # from one poll to `MaxGrowBackoffMillis`.
+          narrowing.graceUntil = nowMillis + growGraceMillis(narrowing.backoff)
         narrowing.grownTo = max(narrowing.grownTo, target)
     else:
       # THE GROW WAS GRANTED AND RUNQUOTA HAS TAKEN IT BACK (for a waiter):
@@ -1718,7 +1852,9 @@ proc decideDemand*(narrowing: var SelfNarrowing; tokens, idle, target: int;
       narrowing.growAsked = false
       narrowing.grownTo = 0
       narrowing.backoff.noteNarrowed(nowMillis)
-  if idleEnoughToNarrow(tokens, idle):
+  if nowMillis < narrowing.graceUntil:
+    narrowing.idleSince = -1
+  elif idleEnoughToNarrow(tokens, idle):
     if narrowing.idleSince < 0:
       narrowing.idleSince = nowMillis
     elif nowMillis - narrowing.idleSince >= poll:
@@ -1821,19 +1957,39 @@ proc monoMillis(at: MonoTime): int64 =
 
 when defined(posix):
   proc followDemand(narrowing: var SelfNarrowing; lease: var RunQuotaLease;
-                    fifo: JobserverFifo; commandPid: int; target: var int;
-                    verbose: bool; now: MonoTime) =
+                    fifo: JobserverFifo; watch: var ReaderWatch;
+                    target: var int; verbose: bool; now: MonoTime) =
     ## `decideDemand` over the FIFO, and the request it asks for. Raises the
     ## client's transport errors, as `reportResized` does. A narrowing gives
     ## back CPU only: the memory reserved at the grant stays charged.
     let tokens = fifo.served
     let idle = fifo.idleTokens()
     let nowMillis = monoMillis(now)
-    let path = fifo.path
+    var blind = false
+    let watched = addr watch
     let step = narrowing.decideDemand(tokens, idle, target, nowMillis,
       proc (): bool =
-        when defined(linux): tokenReaderWaiting(commandPid, path)
+        when defined(linux):
+          let seen = watched[].look(nowMillis)
+          if seen == lookBlind: blind = true
+          seen == lookWaiting
         else: false)
+    if blind:
+      # A READER THAT CANNOT BE SEEN MAY BE WAITING: the command's tree
+      # cannot be read (no `children` files, or a process whose descriptors
+      # are hidden), so demand is unknown. The bridge stops narrowing and
+      # asks for its preferred width back, as a bridge that never narrowed
+      # itself would hold it.
+      narrowing.enabled = false
+      if verbose:
+        say("runquota jobserver: the command's processes cannot all be " &
+          "read in /proc, so a reader waiting for a token could be missed; " &
+          "no longer narrowing the lease")
+      if target < narrowing.preferredSlots:
+        let answer = lease.requestGrow(
+          milliCpu(uint32(narrowing.preferredSlots) * 1000'u32))
+        target = slotsForTarget(answer.cpuTargetMilli)
+      return
     case step.action
     of demandNone:
       discard
@@ -1870,6 +2026,7 @@ when defined(posix):
     var lastReported = -1
     var nextReport = getMonoTime()
     var daemonLost = false
+    var watch = initReaderWatch(int(child.info.processId), fifo.path)
     while not child.pollCompletion():
       # A stopped command returns no tokens and the width it holds stays
       # reported: the job, and its lease, still exist.
@@ -1887,8 +2044,7 @@ when defined(posix):
       let now = getMonoTime()
       if narrowing.enabled and not daemonLost and fifo.served + 1 == target:
         try:
-          narrowing.followDemand(lease, fifo, int(child.info.processId),
-            target, verbose, now)
+          narrowing.followDemand(lease, fifo, watch, target, verbose, now)
         except RunQuotaClientError as failure:
           # Refused (or the connection is gone, which the report below
           # finds too): stop narrowing and keep following the daemon's
