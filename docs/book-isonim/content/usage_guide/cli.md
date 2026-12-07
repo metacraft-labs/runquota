@@ -742,7 +742,11 @@ that runs that command id is granted a cap of at least that size, clamped to
 the machine's memory budget. A declaration only ever raises a cap: where the
 cap would be larger without it (a command with no recorded peak gets the free
 budget), the declaration changes nothing. Only the user who made a
-declaration, or root, may replace or reset it. `--json` prints the figures as
+declaration, or root, may replace or reset it. A daemon holds at most 4096
+declarations, and a user other than root at most 256 of them, so one user
+cannot use up the table for the others; a declaration past either limit is
+refused with a message naming it (replacing your own declaration takes no new
+place, and a reset frees one). `--json` prints the figures as
 JSON. Sizes take a `K`, `M`, `G` or `T` binary suffix; a
 declaration below 1 MiB is refused. Exit status 1 when the daemon refuses or
 cannot be reached, 2 on bad arguments.

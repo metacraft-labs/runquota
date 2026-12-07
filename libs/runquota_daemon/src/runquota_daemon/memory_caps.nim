@@ -38,6 +38,14 @@ const MaxDeclarations* = 4096
   ## one, so the number is bounded; a declaration past it is refused with a
   ## message saying so, never silently dropped.
 
+const MaxDeclarationsPerUid* = 256
+  ## The most of those `MaxDeclarations` one uid other than root holds.
+  ## The table is host-wide and a declaration can be freed only by the uid
+  ## that made it or by root, so without a per-uid share one user could
+  ## take every place and leave the others unable to declare until root
+  ## reset them. Root has no share of its own: it is the one that can free
+  ## any place. A declaration past the share is refused naming it.
+
 proc saturatingMul(a, b: uint64): uint64 =
   if a != 0'u64 and b > high(uint64) div a: high(uint64) else: a * b
 

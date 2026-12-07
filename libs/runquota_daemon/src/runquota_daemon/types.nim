@@ -864,6 +864,10 @@ type
     declarationCount*: int
       ## Growth declarations held in `estimates` (`DeclarationScope`),
       ## bounded by `MaxDeclarations`.
+    declarationsByUid*: Table[uint64, int]
+      ## Of those, how many each declaring uid holds, so a uid other than
+      ## root is bounded by `MaxDeclarationsPerUid`. A uid holding none has
+      ## no entry.
     cpuEstimateTeachers*: Table[string, seq[int64]]
       ## Per CPU estimate key, the owners whose finishes taught it, ascending
       ## and distinct: as `LearnedEstimateRow.taughtBy` is for a memory row,

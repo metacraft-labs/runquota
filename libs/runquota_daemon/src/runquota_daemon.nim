@@ -948,6 +948,16 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
       "runquota observation store " & config.observationDbPath &
         ": host identity and hardware profile not recorded; capture disabled"
 
+proc noteDeclarationsHeld(daemon: var RunQuotaDaemon; uid: uint64;
+    delta: int) =
+  ## Moves `uid`'s count of held growth declarations by `delta`, dropping
+  ## the entry at zero so the table holds only uids that hold one.
+  let held = daemon.declarationsByUid.getOrDefault(uid) + delta
+  if held > 0:
+    daemon.declarationsByUid[uid] = held
+  else:
+    daemon.declarationsByUid.del(uid)
+
 proc recordOwedOwner(daemon: var RunQuotaDaemon; ownerId: int64)
 
 proc installCapture*(daemon: var RunQuotaDaemon; setup: sink CaptureSetup) =
@@ -1069,6 +1079,7 @@ proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
     result.estimates[estimateTableKey(row.scope, row.commandStatsId)] = loaded
     if row.scope == DeclarationScope:
       inc result.declarationCount
+      result.noteDeclarationsHeld(row.declaredByUid, 1)
     else:
       result.estimateScopes.incl(row.scope)
   if not deferCapture:
@@ -9888,6 +9899,22 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
             "reset declarations that are no longer needed " &
             "(runquota expect-growth <command-id> --reset)"))
         return
+      if msg.action == egSet and caller != 0'u64 and
+          not (held and row.declaredByUid == caller) and
+          daemon.declarationsByUid.getOrDefault(caller) >=
+            MaxDeclarationsPerUid:
+        # A SHARE PER USER. The table above is host-wide, and only the
+        # declaring uid or root can free a place in it, so without a share
+        # one user could take every place and leave the others unable to
+        # declare until root reset them. Root has no share: it can free any
+        # place. Replacing one's own declaration takes no new place.
+        connection.sendError(frame.header.requestId, diagnostic(
+            diagDenied, "uid " & $caller & " holds " &
+            $MaxDeclarationsPerUid & " growth declarations already, the " &
+            "most one user other than root may hold",
+            "reset declarations that are no longer needed " &
+            "(runquota expect-growth <command-id> --reset)"))
+        return
       # DURABLE BEFORE THE ANSWER. A declaration is the persistent,
       # auditable form of "this command will grow", so it is committed to
       # the store on this request, not handed to the bounded writer queue
@@ -9896,6 +9923,9 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       # changes only after the store has: a write that fails is refused
       # with its reason and the declaration in force stays as it was.
       let now = nowUnixMillis()
+      # The uid holding the place now, if anyone: root replacing another
+      # user's declaration moves the place to root.
+      let previousUid = row.declaredByUid
       if msg.action == egSet:
         row.declaredCapBytes = msg.sizeBytes
         row.declaredByUid = caller
@@ -9909,6 +9939,9 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
           return
         if not existing:
           inc daemon.declarationCount
+        if held:
+          daemon.noteDeclarationsHeld(previousUid, -1)
+        daemon.noteDeclarationsHeld(caller, 1)
         daemon.estimates[key] = row
       elif existing:
         # A declaration row holds nothing but the declaration, so a reset
@@ -9922,6 +9955,8 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
           return
         daemon.estimates.del(key)
         dec daemon.declarationCount
+        if held:
+          daemon.noteDeclarationsHeld(previousUid, -1)
     connection.sendResponse(rqGrowthExpectation, frame.header.requestId,
         encodeGrowthExpectation(daemon.growthExpectation(msg.commandStatsId)))
   of rqInspectionRequest:
