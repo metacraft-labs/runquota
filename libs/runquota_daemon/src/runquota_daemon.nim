@@ -11965,12 +11965,6 @@ proc serve*(config: DaemonConfig): int =
     # operator who signals twice is asking for the stop to stop being
     # polite.
     uninstallShutdownHandler()
-    stopConnectionQueue()
-    joinConnectionWorkers()
-    # Both link threads take the daemon lock, so they go before it is taken
-    # below and long before it is deinitialised.
-    stopVmLinkListener()
-    stopHostLink()
     # THE OPENER MUST HAVE FINISHED before the writer, sampler and sweeper
     # are stopped below, because it is what starts them: stopping them first
     # would let it start them again behind the shutdown. It also takes the
@@ -11978,6 +11972,13 @@ proc serve*(config: DaemonConfig): int =
     # shutdown that arrives during the store's check therefore waits for the
     # check -- a read in progress on that thread is not ours to interrupt
     # mid-way. It is JOINED at the very end; see `captureOpenerLock`.
+    #
+    # AND BEFORE THE CONNECTION WORKERS ARE JOINED. Installing the store
+    # updates the owner ledger (`recordOwedOwner`), whose entries a worker
+    # allocated when it answered a Hello; under ORC freeing them needs that
+    # worker's allocator, which dies with the worker. A SIGTERM during the
+    # store's check used to join the workers first, and the opener then
+    # crashed the daemon (SIGSEGV) freeing their memory.
     if captureOpenerRunning:
       acquire(captureOpenerLock)
       try:
@@ -11985,6 +11986,12 @@ proc serve*(config: DaemonConfig): int =
           wait(captureOpenerCond, captureOpenerLock)
       finally:
         release(captureOpenerLock)
+    stopConnectionQueue()
+    joinConnectionWorkers()
+    # Both link threads take the daemon lock, so they go before it is taken
+    # below and long before it is deinitialised.
+    stopVmLinkListener()
+    stopHostLink()
     # BEFORE the daemon lock is taken below, and before the writer is
     # stopped: this thread takes that lock itself, so joining it from
     # inside would deadlock, and its final drain needs the observation
