@@ -25,7 +25,23 @@
 ## `MergeTree`, ordered by nothing in particular.
 ##
 ## The HUB'S OWN TABLES, the host registry and the record of received
-## artifacts, are created with them (`registry.registryTableStatements`).
+## artifacts, are created with them (`registry.registryTables`).
+##
+## VERSIONED, AND MIGRATED AT START (Fleet-Store § Deployment). The DDL is
+## a function of two versions: the spine's schema version, from which the
+## artifact tables are derived, and `hubSchemaRevision`, the revision of the
+## hub's own DDL. `createFleetSchema` records both in `hub_schema` and, at
+## every start:
+##
+## * refuses a fleet store recorded at a NEWER version than this hub knows
+##   (a downgraded hub must not write into a schema it does not know);
+## * creates a missing table;
+## * adds a missing column (`ALTER TABLE … ADD COLUMN`): the store's
+##   migrations add columns, and that is the one change inferred here;
+## * refuses any other difference (a column whose type changed, a table
+##   whose key changed), naming it, for a migration written by hand. A
+##   column the hub no longer derives is left in place: rows are inserted
+##   and read by column name, so it is not in the way.
 ##
 ## The HUB'S OWN COLUMNS: `users` gains `host_id`, so the hub keys an owner
 ## by (`host_id`, `owner_uid`) on every platform and one host can only
@@ -35,24 +51,15 @@ import std/[os, strutils, tempfiles]
 
 import runquota_observation_store
 import ./clickhouse
+import ./hub_table
 import ./registry
 
-type
-  HubColumn* = object
-    name*: string
-    chType*: string
-      ## The ClickHouse type, `Nullable(...)` included.
-    sqliteType*: string
-      ## The type SQLite declares, which decides how a value is written back
-      ## to SQLite (a `blob` column takes bytes, a text column text).
-    hubOnly*: bool
-      ## A column the hub adds (`users.host_id`), absent from SQLite.
+export hub_table
 
-  HubTable* = object
-    name*: string
-    columns*: seq[HubColumn]
-    key*: seq[string]
-      ## The merge key, in primary-key order; empty when the table has none.
+const
+  hubSchemaRevision* = 1'i64
+    ## The revision of the hub's own DDL (its tables and columns beside the
+    ## artifact's): raised with every change to it.
 
 proc outputLines(outcome: SqliteOutcome): seq[string] =
   for line in outcome.output.splitLines():
@@ -149,28 +156,110 @@ proc createTableStatement*(table: HubTable; database: string): string =
   for c in table.columns:
     columns.add(c.name & " " & c.chType)
   let engine =
-    if table.key.len > 0:
+    if table.engine.len > 0:
+      table.engine
+    elif table.key.len > 0:
       "ReplacingMergeTree ORDER BY (" & table.key.join(", ") & ")"
     else:
       "MergeTree ORDER BY tuple()"
   "CREATE TABLE IF NOT EXISTS " & database & "." & table.name & " (" &
     columns.join(", ") & ") ENGINE = " & engine
 
+proc fleetTables*(detail: var string): seq[HubTable] =
+  ## Every table of the fleet store: the artifact's and the hub's own.
+  result = artifactTables(detail)
+  if result.len > 0:
+    result.add(registryTables())
+
+proc databaseParam(database: string): (string, string) =
+  ("param_d", stringParam(database))
+
+proc existingColumns(ch: ClickHouse; database, table: string):
+    seq[(string, string)] =
+  let answer = ch.execute("SELECT name, type FROM system.columns WHERE " &
+    "database = {d:String} AND table = {t:String} ORDER BY position " &
+    "FORMAT TSV", [databaseParam(database), ("param_t", stringParam(table))])
+  for line in answer.splitLines():
+    let f = line.split('\t')
+    if f.len == 2:
+      result.add((f[0], f[1]))
+
+proc existingSortingKey(ch: ClickHouse; database, table: string): string =
+  ch.execute("SELECT sorting_key FROM system.tables WHERE database = " &
+    "{d:String} AND name = {t:String} FORMAT TSV",
+    [databaseParam(database), ("param_t", stringParam(table))]).strip()
+
+proc wantedSortingKey(table: HubTable): string =
+  if table.engine.len > 0:
+    let at = table.engine.find("ORDER BY ")
+    result = table.engine[at + "ORDER BY ".len .. ^1].strip()
+    if result.startsWith("(") and result.endsWith(")"):
+      result = result[1 .. ^2]
+  else:
+    result = table.key.join(", ")
+
+proc storedVersions(ch: ClickHouse; database: string): (int64, int64) =
+  ## The newest versions recorded in `hub_schema`; (0, 0) when none is.
+  let answer = ch.execute("SELECT max(spine_version), max(hub_revision) " &
+    "FROM " & database & ".hub_schema FORMAT TSV").strip().split('\t')
+  try:
+    (parseBiggestInt(answer[0]), parseBiggestInt(answer[1]))
+  except ValueError, IndexDefect:
+    raise newException(ClickHouseError, "unreadable hub_schema")
+
+proc migrateTable(ch: ClickHouse; database: string; table: HubTable): string =
+  ## One table brought to its derived form: "" when it is, otherwise the
+  ## difference that needs a migration written by hand.
+  let existing = existingColumns(ch, database, table.name)
+  if existing.len == 0:
+    discard ch.execute(createTableStatement(table, database))
+    return ""
+  let key = existingSortingKey(ch, database, table.name)
+  if key != table.wantedSortingKey:
+    return database & "." & table.name & " is ordered by (" & key &
+      "), not (" & table.wantedSortingKey & ")"
+  for column in table.columns:
+    var found = false
+    for (name, kind) in existing:
+      if name == column.name:
+        found = true
+        if kind != column.chType:
+          return database & "." & table.name & "." & name & " is " & kind &
+            ", not " & column.chType
+    if not found:
+      discard ch.execute("ALTER TABLE " & database & "." & table.name &
+        " ADD COLUMN IF NOT EXISTS " & column.name & " " & column.chType)
+  ""
+
 proc createFleetSchema*(ch: ClickHouse; database: string): string =
-  ## The database and every artifact table in it. "" on success, otherwise
-  ## why not. Idempotent.
+  ## The database and every fleet table in it, created or migrated (the
+  ## module header): "" on success, otherwise why not. `ch` must name no
+  ## default database, or the server's. Idempotent.
   if not clickhouse.isPlainIdentifier(database):
     return "not a plain database name: " & database
   var detail = ""
-  let tables = artifactTables(detail)
+  let tables = fleetTables(detail)
   if tables.len == 0:
     return "the artifact format could not be read: " & detail
   try:
     discard ch.execute("CREATE DATABASE IF NOT EXISTS " & database)
+    discard ch.execute("CREATE TABLE IF NOT EXISTS " & database &
+      ".hub_schema (spine_version Int64, hub_revision Int64, " &
+      "applied_at DateTime64(3) DEFAULT now64(3)) " &
+      "ENGINE = MergeTree ORDER BY applied_at")
+    let (spine, revision) = storedVersions(ch, database)
+    if spine > spineSchemaVersion or revision > hubSchemaRevision:
+      return "the fleet store " & database & " is at schema " & $spine &
+        "." & $revision & ", newer than this hub's " & $spineSchemaVersion &
+        "." & $hubSchemaRevision
     for table in tables:
-      discard ch.execute(createTableStatement(table, database))
-    for statement in registryTableStatements(database):
-      discard ch.execute(statement)
+      let failure = migrateTable(ch, database, table)
+      if failure.len > 0:
+        return failure & ": a migration written by hand is needed"
+    if spine != spineSchemaVersion or revision != hubSchemaRevision:
+      discard ch.execute("INSERT INTO " & database & ".hub_schema " &
+        "(spine_version, hub_revision) VALUES (" & $spineSchemaVersion &
+        ", " & $hubSchemaRevision & ")")
   except ClickHouseError as error:
     return error.msg
   ""

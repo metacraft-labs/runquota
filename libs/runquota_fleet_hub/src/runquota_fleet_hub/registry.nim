@@ -40,6 +40,7 @@ import std/[math, options, sysrand, strutils]
 
 import runquota_core/sha256
 import ./clickhouse
+import ./hub_table
 import ./rowbinary
 
 const
@@ -107,21 +108,26 @@ type
       ## only: a refused artifact is resent with the same counters, and
       ## recording them twice would count them twice.
 
-proc registryTableStatements*(database: string): seq[string] =
+proc registryTables*(): seq[HubTable] =
   ## The hub's own tables, beside the artifact's (`ddl.createFleetSchema`).
+  proc col(name, chType: string): HubColumn =
+    HubColumn(name: name, chType: chType, hubOnly: true)
   @[
-    "CREATE TABLE IF NOT EXISTS " & database & ".host_registry (" &
-      "fleet_name String, token_sha256 String, host_id String, " &
-      "former_host_ids Array(String), daily_allowance_bytes Int64, " &
-      "added_at_unix_millis Int64, version Int64) " &
-      "ENGINE = ReplacingMergeTree(version) ORDER BY fleet_name",
-    "CREATE TABLE IF NOT EXISTS " & database & ".ingest_batches (" &
-      "fleet_name String, host_id String, received_at_unix_millis Int64, " &
-      "digest String, artifact_bytes Int64, format_version Int64, " &
-      "outcome String, detail String, " &
-      "rows_inserted Map(String, Int64), rows_skipped Map(String, Int64), " &
-      "unshipped_pruned Map(String, Int64)) " &
-      "ENGINE = MergeTree ORDER BY (fleet_name, received_at_unix_millis)"]
+    HubTable(name: "host_registry", columns: @[col("fleet_name", "String"),
+      col("token_sha256", "String"), col("host_id", "String"),
+      col("former_host_ids", "Array(String)"),
+      col("daily_allowance_bytes", "Int64"),
+      col("added_at_unix_millis", "Int64"), col("version", "Int64")],
+      key: @["fleet_name"],
+      engine: "ReplacingMergeTree(version) ORDER BY fleet_name"),
+    HubTable(name: "ingest_batches", columns: @[col("fleet_name", "String"),
+      col("host_id", "String"), col("received_at_unix_millis", "Int64"),
+      col("digest", "String"), col("artifact_bytes", "Int64"),
+      col("format_version", "Int64"), col("outcome", "String"),
+      col("detail", "String"), col("rows_inserted", "Map(String, Int64)"),
+      col("rows_skipped", "Map(String, Int64)"),
+      col("unshipped_pruned", "Map(String, Int64)")],
+      engine: "MergeTree ORDER BY (fleet_name, received_at_unix_millis)")]
 
 proc isRegistryName*(name: string): bool =
   ## Fleet names and host ids: 1 to 128 of letters, digits, `.`, `_`, `-`
