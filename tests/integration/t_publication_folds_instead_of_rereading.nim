@@ -86,8 +86,23 @@ proc startDaemon(socketPath, stateDir: string): DaemonHandle =
   # The CPU pressure input is pinned at zero, as in every test that starts
   # a daemon: this one measures what a publication reads, and the host's
   # real load must not decide whether a lease is admitted on time.
+  #
+  # The host's memory is taken out of admission for the same reason: a host
+  # file with no floor and no warning level, so the fit rule holds no
+  # request whatever the host has free, and no memory pressure source. On a
+  # desktop Mac with about 2.7 GiB available against the default 2 GiB
+  # floor, the leases this test asks for waited on host memory and the case
+  # failed with nothing wrong in what it measures. (Linux could point the
+  # daemon's sample at a procfs root of the test's own; macOS reads
+  # `host_statistics64`, so the host file is the lever on every platform.)
+  createDir(stateDir)
+  let hostConfig = stateDir / "host.toml"
+  writeFile(hostConfig, "schema = \"runquota.host-config.v1\"\n" &
+    "[memory]\nfloor_bytes = 0\nwarning = \"100\"\ncritical = \"100\"\n")
   let process = startProcess(daemonPath(),
     args = @["--socket", socketPath,
+             "--host-config", hostConfig,
+             "--memory-pressure-source", "unavailable",
              "--host-identity-file", stateDir / "host-id",
              "--observation-db", stateDir / "observations.sqlite3",
              "--estimate-db", stateDir / "estimates.sqlite3",
