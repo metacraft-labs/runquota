@@ -1,6 +1,6 @@
 ## The fleet hub's library (`runquota-hubd`): see this library's README.
 
 import runquota_fleet_hub/[artifact, clickhouse, ddl, ingest, normalize,
-  registry, rowbinary, transfer]
+  registry, rowbinary, service, transfer, zstd]
 export artifact, clickhouse, ddl, ingest, normalize, registry, rowbinary,
-  transfer
+  service, transfer, zstd

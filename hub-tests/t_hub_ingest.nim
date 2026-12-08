@@ -103,7 +103,8 @@ suite "the hub's ingest":
   proc ingest(db: ClickHouse; host: RegisteredHost; artifact: string;
               stopAfterTables = -1): IngestResult =
     let scratch = createTempDir("rq_hub_scratch_", "", dir)
-    result = db.ingestArtifact(host, artifact, scratch, Now, stopAfterTables)
+    result = db.ingestArtifact(host, artifact, scratch, Now,
+      stopAfterTables = stopAfterTables)
     checkpoint host.fleetName & ": " & result.refusal & " " & result.detail
 
   test "one artifact gives merge's digest":

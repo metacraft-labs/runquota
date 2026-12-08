@@ -29,8 +29,8 @@
 ##   `refused-format-downgrade`, so a host cannot step back under a later
 ##   format's controls.
 ##
-## Both read and write only this host's rows, and ingest is serialized per
-## host (§ Inserting by the lattice, "One writer per host"), so the sum read
+## Both read and write only this host's rows, and ingest is serialized for
+## the whole hub (§ Inserting by the lattice, "One writer"), so the sum read
 ## before an insert is still the sum when the batch is recorded.
 ##
 ## Registry rows are versioned (`ReplacingMergeTree(version)`) and read with
@@ -52,7 +52,8 @@ const
     "version"]
 
   batchColumns = ["fleet_name", "host_id", "received_at_unix_millis",
-    "digest", "artifact_bytes", "format_version", "outcome", "detail"]
+    "digest", "artifact_bytes", "format_version", "outcome", "detail",
+    "rows_inserted", "rows_skipped", "unshipped_pruned"]
 
   acceptedOutcome* = "accepted"
 
@@ -97,6 +98,14 @@ type
     outcome*: string
       ## `accepted`, or the refusal's reason.
     detail*: string
+    rowsInserted*: seq[(string, int64)]
+    rowsSkipped*: seq[(string, int64)]
+      ## Per stored table, for an accepted artifact.
+    unshippedPruned*: seq[(string, int64)]
+      ## The host's `unshipped_pruned` counters sent with an accepted
+      ## artifact (the wire contract). Recorded with the accepted batch
+      ## only: a refused artifact is resent with the same counters, and
+      ## recording them twice would count them twice.
 
 proc registryTableStatements*(database: string): seq[string] =
   ## The hub's own tables, beside the artifact's (`ddl.createFleetSchema`).
@@ -109,7 +118,9 @@ proc registryTableStatements*(database: string): seq[string] =
     "CREATE TABLE IF NOT EXISTS " & database & ".ingest_batches (" &
       "fleet_name String, host_id String, received_at_unix_millis Int64, " &
       "digest String, artifact_bytes Int64, format_version Int64, " &
-      "outcome String, detail String) " &
+      "outcome String, detail String, " &
+      "rows_inserted Map(String, Int64), rows_skipped Map(String, Int64), " &
+      "unshipped_pruned Map(String, Int64)) " &
       "ENGINE = MergeTree ORDER BY (fleet_name, received_at_unix_millis)"]
 
 proc isRegistryName*(name: string): bool =
@@ -294,4 +305,6 @@ proc recordBatch*(ch: ClickHouse; batch: IngestBatch) =
   w.putInt64(batch.formatVersion)
   w.putString(batch.outcome)
   w.putString(batch.detail)
+  for counts in [batch.rowsInserted, batch.rowsSkipped, batch.unshippedPruned]:
+    w.putMap(counts)
   ch.insertRowBinary("ingest_batches", batchColumns, w.buf)

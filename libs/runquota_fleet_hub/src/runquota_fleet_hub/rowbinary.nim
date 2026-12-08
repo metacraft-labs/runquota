@@ -54,6 +54,15 @@ proc putString*(w: var RowBinaryWriter; value: string) =
   w.putVarUInt(uint64(value.len))
   w.buf.add(value)
 
+proc putMap*(w: var RowBinaryWriter; entries: openArray[(string, int64)]) =
+  ## A `Map(String, Int64)`, which RowBinary writes as an
+  ## `Array(Tuple(String, Int64))`: the entry count, then each key and value
+  ## (https://clickhouse.com/docs/en/interfaces/formats/RowBinary).
+  w.putVarUInt(uint64(entries.len))
+  for (key, value) in entries:
+    w.putString(key)
+    w.putInt64(value)
+
 proc putNullableString*(w: var RowBinaryWriter; value: Option[string]) =
   if value.isNone:
     w.putUInt8(1)

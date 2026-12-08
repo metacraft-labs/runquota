@@ -191,11 +191,14 @@ proc refusalOf(report: MergeReport): string =
 
 proc ingestArtifact*(ch: ClickHouse; host: RegisteredHost;
                      artifactPath, scratchDir: string; nowUnixMillis: int64;
+                     unshippedPruned: seq[(string, int64)] = @[];
                      stopAfterTables = -1): IngestResult =
   ## The module header's five steps for one artifact `host` shipped, using
   ## `scratchDir` (empty, private to this ingest). The caller runs one
   ## ingest at a time for the whole hub. `stopAfterTables` stops after that
   ## many stored tables were inserted, as a crash would (tests only).
+  ## `unshippedPruned` is the host's counters sent with the artifact,
+  ## recorded with it if it is accepted.
   var size = -1'i64
   try: size = getFileSize(artifactPath)
   except CatchableError: discard
@@ -289,5 +292,9 @@ proc ingestArtifact*(ch: ClickHouse; host: RegisteredHost;
 
   # Step 5.
   batch.outcome = acceptedOutcome
+  for count in result.tables:
+    batch.rowsInserted.add((count.table, int64(count.inserted)))
+    batch.rowsSkipped.add((count.table, int64(count.skipped)))
+  batch.unshippedPruned = unshippedPruned
   ch.recordBatch(batch)
   result.digest = batch.digest
