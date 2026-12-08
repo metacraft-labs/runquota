@@ -794,10 +794,12 @@ when defined(posix):
           primaryGroup = true)
         defer: stopFixture(fixture)
         # The intruder enters the namespace by the daemon's pid. Under
-        # `sg` that pid must still be the `unshare` that became the daemon
-        # (`exec`, no fork): a pid in this namespace would let `nsenter`
-        # join our own, and the case would measure nothing.
-        check expandSymlink("/proc/" & $fixture.daemon.processID &
+        # `sg` that is the `unshare` that became the daemon (`exec`, no
+        # fork), which `startedProcessId` finds below an `sg` that stays as
+        # the parent: a pid in this namespace would let `nsenter` join our
+        # own, and the case would measure nothing.
+        let daemonPid = startedProcessId(fixture.daemon)
+        check expandSymlink("/proc/" & $daemonPid &
           "/ns/user") != expandSymlink("/proc/self/ns/user")
         let deadline = unixMillisNow() + 600_000'u64
         let owner = fixture.party("owner", group("sga-owned",
@@ -816,7 +818,7 @@ when defined(posix):
         intruderEnv[IntruderSocketEnv] = fixture.socket
         intruderEnv[IntruderGroupEnv] = "sga-owned"
         let intruder = startProcess(nsenterExe, env = intruderEnv,
-          args = ["--user", "--target", $fixture.daemon.processID, "--",
+          args = ["--user", "--target", $daemonPid, "--",
             getAppFilename()],
           options = {poStdErrToStdOut})
         let report = intruder.outputStream.readAll()

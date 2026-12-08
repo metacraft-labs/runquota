@@ -137,9 +137,14 @@ proc underPrimaryGroup*(command: openArray[string]):
   ## as it must be started so that `newuidmap(1)` accepts it: unchanged when
   ## this process's real gid is already its account's primary group, and
   ## otherwise `sg <primary group> -c 'exec <command>'`. `exec` keeps the
-  ## process id: the started process IS the `unshare` (and, without
-  ## `--fork`, the program it runs), so a caller that signals it or enters
-  ## its namespace by pid reaches the right process. `sg` keeps the
+  ## shell's process id for the `unshare` (and, without `--fork`, the
+  ## program it runs). Whether that is the STARTED process depends on `sg`:
+  ## one that execs the shell (NixOS) leaves it so, while shadow with
+  ## `SYSLOG_SG_ENAB yes` in `/etc/login.defs` (Debian and Ubuntu, and so
+  ## GitHub's hosted images) forks, stays as the set-user-id parent to log
+  ## the group's end, and runs the shell as its child. A caller that signals
+  ## the command or enters its namespace by pid takes the pid from
+  ## `startedProcessId`, never from `Process.processID`. `sg` keeps the
   ## environment, except that the dynamic loader drops `LD_*` across its
   ## set-user-id exec.
   ##
@@ -162,6 +167,61 @@ proc underPrimaryGroup*(command: openArray[string]):
       return
     result.command = @[sg, $primary.gr_name, "-c",
       "exec " & quoteShellCommand(command)]
+
+proc startedProcessId*(p: Process; budgetMillis = 10_000): int =
+  ## The pid of the command `p` was started with through
+  ## `underPrimaryGroup`: `p.processID` itself, or, where `sg` stays as the
+  ## parent (see `underPrimaryGroup`), its child, which is the shell that
+  ## `exec`s the command. Waits up to `budgetMillis` for `sg` to either
+  ## replace itself or start that child; `p.processID` when it does neither
+  ## in time, when `p` has exited, and off Linux.
+  ##
+  ## `p` is recognised as `sg` by its `/proc/<pid>/comm` (`sg`, or `newgrp`
+  ## where it is started by that name), which the kernel sets from the
+  ## executed file's name and lets any process read (mode 0644), even
+  ## while `sg` runs set-user-id. The child is found through
+  ## `/proc/<pid>/task/<pid>/children` (kernel `CONFIG_PROC_CHILDREN`), and
+  ## otherwise by the parent pid each `/proc/<pid>/stat` names.
+  ##
+  ## Until `p` shows a comm other than the calling thread's own, it is still
+  ## the copy `startProcess` forked, and is waited for: `startProcess` returns
+  ## once its close-on-exec error pipe closes, and `begin_new_exec` in the
+  ## kernel's `fs/exec.c` closes those descriptors BEFORE it sets the new
+  ## comm. Read in that window, `sg` would pass for the command. A command
+  ## that is a copy of this program therefore costs the whole budget.
+  result = p.processID
+  when defined(linux):
+    proc readOr(path: string): string =
+      try: readFile(path) except IOError, OSError: ""
+    proc childOf(pid: int): int =
+      for field in readOr("/proc/" & $pid & "/task/" & $pid &
+                          "/children").splitWhitespace():
+        try: return parseInt(field) except ValueError: discard
+      for kind, entry in walkDir("/proc", relative = true):
+        if kind != pcDir or entry.len == 0 or not entry[0].isDigit: continue
+        let stat = readOr("/proc/" & entry & "/stat")
+        # `pid (comm) state ppid ...`: comm may hold spaces and parentheses,
+        # so the fields are counted from the last `)`.
+        let close = stat.rfind(')')
+        if close < 0: continue
+        let fields = stat[close + 1 .. ^1].splitWhitespace()
+        if fields.len > 1 and fields[1] == $pid:
+          try: return parseInt(entry) except ValueError: discard
+      0
+    let pid = p.processID
+    # The thread's, not the process's: the fork copies the calling thread.
+    let own = readOr("/proc/thread-self/comm").strip()
+    var waited = 0
+    while true:
+      if not p.running: return
+      let comm = readOr("/proc/" & $pid & "/comm").strip()
+      if comm != own or own.len == 0:
+        if comm notin ["sg", "newgrp"]: return
+        let child = childOf(pid)
+        if child > 0: return child
+      if waited >= budgetMillis: return
+      sleep(10)
+      waited += 10
 
 proc runWithoutTerminal*(command: openArray[string]): int =
   ## Run `command` (an absolute path and its arguments) to completion with

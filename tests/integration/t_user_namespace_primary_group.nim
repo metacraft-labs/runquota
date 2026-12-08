@@ -26,14 +26,21 @@
 ##   through `underPrimaryGroup` exits 0 and the namespace maps a
 ##   subordinate range, not only this user's own id. Mutation that fails it:
 ##   returning the command unchanged (the fault before the fix).
-## * `the_helper_keeps_the_process_id` -- the started process is the one
-##   that enters the namespace (`sg` execs the shell, which `exec`s
-##   `unshare`), so a test that signals the daemon or `nsenter`s it by pid
-##   reaches it. Mutation that fails it: dropping the `exec`, through the
+## * `the_helper_keeps_the_process_id` -- the process `startedProcessId`
+##   names is the one that enters the namespace (the shell `sg` starts
+##   `exec`s `unshare`), so a test that signals the daemon or `nsenter`s it
+##   by pid reaches it. Where `sg` stays as the parent (Debian and Ubuntu),
+##   that is not `Process.processID`: read there, this case failed on
+##   GitHub's hosted runner once the hang below was gone (CI run
+##   48028799972). Mutation that fails it: dropping the `exec`, through the
 ##   check that the shell command starts with it. The pid check alone cannot
 ##   catch that mutation where `/bin/sh` is bash (NixOS), which replaces
 ##   itself with the lone command of `sh -c` without being told to; the
 ##   `exec` is what holds for a shell that forks instead.
+## * `a_forking_sg_is_seen_through` -- the same, against a stand-in `sg`
+##   that stays as the parent, so it holds on a host whose `sg` execs:
+##   `startedProcessId` names the child, which runs the command. Mutation
+##   that fails it: `startedProcessId` returning `processID`.
 ## * `sg_is_started_by_its_own_name` -- the regression for the hang this
 ##   test had on GitHub's hosted `ubuntu-24.04` (CI run 47934361963: its
 ##   whole 600 s bound, printing nothing). There `/usr/bin/sg` is a symlink
@@ -198,10 +205,17 @@ when defined(linux):
       check switched.command[^1].startsWith("exec ")
       let p = startProcess(switched.command[0],
         args = switched.command[1 .. ^1], options = {poStdErrToStdOut})
+      var started = 0
       defer:
+        # Below an `sg` that stays as the parent, killing `p` would leave
+        # the command running.
+        if started > 0 and started != p.processID:
+          discard posix.kill(Pid(started), SIGKILL)
         if p.running: p.kill()
         discard p.waitForExit()
         p.close()
+      started = startedProcessId(p)
+      echo "  started as pid ", p.processID, ", the command is pid ", started
       let mine = expandSymlink("/proc/self/ns/user")
       var theirs = mine
       for _ in 0 ..< 200:
@@ -209,13 +223,47 @@ when defined(linux):
         # While the process is still the set-user-id `sg` its `/proc`
         # entries are root's and the read is refused; keep polling.
         try:
-          theirs = expandSymlink("/proc/" & $p.processID & "/ns/user")
+          theirs = expandSymlink("/proc/" & $started & "/ns/user")
         except OSError:
           discard
         if theirs != mine: break
         sleep(50)
       check p.running
       check theirs != mine
+
+    test "a_forking_sg_is_seen_through":
+      # Debian's and Ubuntu's `sg` (`SYSLOG_SG_ENAB yes`), recreated where
+      # it can be: a stand-in named `sg` that runs the command as its child
+      # and stays as the parent. Where the host's `sg` execs instead, the
+      # previous case cannot tell `startedProcessId` from `processID`.
+      let dir = createTempDir("runquota-forking-sg-", "")
+      defer: removeDir(dir)
+      writeFile(dir / "sg",
+        "#!/bin/sh\n/bin/sh -c \"$3\"\nstatus=$?\nexit $status\n")
+      setFilePermissions(dir / "sg", {fpUserRead, fpUserWrite, fpUserExec})
+      let p = startProcess(dir / "sg", args = ["group", "-c", "exec sleep 30"],
+        options = {poStdErrToStdOut})
+      var started = 0
+      defer:
+        if started > 0 and started != p.processID:
+          discard posix.kill(Pid(started), SIGKILL)
+        if p.running: p.kill()
+        discard p.waitForExit()
+        p.close()
+      started = startedProcessId(p)
+      check started != p.processID
+      # The child may still be the shell, about to exec `sleep`.
+      var comm = ""
+      for _ in 0 ..< 200:
+        try: comm = readFile("/proc/" & $started & "/comm").strip()
+        except IOError, OSError: discard
+        if comm == "sleep": break
+        sleep(50)
+      check comm == "sleep"
+      # Ending the command ends the stand-in, as it does the real `sg`.
+      discard posix.kill(Pid(started), SIGTERM)
+      check p.waitForExit(10_000) != 0
+      check not p.running
 
     test "sg_is_started_by_its_own_name":
       # Debian's and Ubuntu's layout, recreated where it can be: `sg` a
