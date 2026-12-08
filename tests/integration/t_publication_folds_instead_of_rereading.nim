@@ -28,6 +28,19 @@
 ##
 ## NO MOCKS. The real ``runquotad`` from ``build/bin``, a real socket, a
 ## real store file, the shipped client library and the published segment.
+##
+## THE HOST DOES NOT DECIDE ADMISSION. What is measured is publication, so
+## nothing about the host may decide whether a lease is granted. The daemon's
+## CPU pressure input is pinned at zero (``pinnedCpuPressureArgs``), and its
+## memory is taken out of admission the same way. It runs with a host file
+## that sets no memory floor and no warning or critical level, so the fit rule
+## holds no request, and with no memory pressure source. These are the
+## daemon's supported configuration, not stand-ins. The case once failed on a
+## desktop Mac with about 2.7 GiB available against the default 2 GiB floor:
+## its leases waited on host memory while nothing it measures was wrong. A
+## named memory prerequisite would only have renamed that failure. Linux
+## could point the daemon at a procfs root of the test's own, but macOS reads
+## ``host_statistics64``, so the host file is the lever on every platform.
 
 import private_broker_owner
 import std/[json, os, osproc, times, unittest]
@@ -86,15 +99,8 @@ proc startDaemon(socketPath, stateDir: string): DaemonHandle =
   # The CPU pressure input is pinned at zero, as in every test that starts
   # a daemon: this one measures what a publication reads, and the host's
   # real load must not decide whether a lease is admitted on time.
-  #
-  # The host's memory is taken out of admission for the same reason: a host
-  # file with no floor and no warning level, so the fit rule holds no
-  # request whatever the host has free, and no memory pressure source. On a
-  # desktop Mac with about 2.7 GiB available against the default 2 GiB
-  # floor, the leases this test asks for waited on host memory and the case
-  # failed with nothing wrong in what it measures. (Linux could point the
-  # daemon's sample at a procfs root of the test's own; macOS reads
-  # `host_statistics64`, so the host file is the lever on every platform.)
+  # The host's memory is taken out of admission for the same reason (see
+  # "THE HOST DOES NOT DECIDE ADMISSION" above).
   createDir(stateDir)
   let hostConfig = stateDir / "host.toml"
   writeFile(hostConfig, "schema = \"runquota.host-config.v1\"\n" &
