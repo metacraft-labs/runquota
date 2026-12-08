@@ -877,8 +877,10 @@ type
       ## The OS error code of the failed connect, 0 when the failure was not
       ## an OS error (as `ClassSocketRefusedError.osError`).
     pathTooLong*: bool
-      ## The failure was an `EndpointPathTooLongError`: the path does not
-      ## fit the platform's socket address, so no connect was made. Said
+      ## The path does not fit the platform's socket address, so no connect
+      ## was made: an `EndpointPathTooLongError`, or a class refusal whose
+      ## `classCause` is `crcPathTooLong` (set whenever that is the cause,
+      ## whichever route raised it). Said
       ## outright rather than read from `osError`, whose code for it
       ## (`ENAMETOOLONG`, or Windows' 206 for a pipe name) depends on which
       ## check refused it, not on the host.
@@ -1006,7 +1008,10 @@ proc tryConnectDefault*(client: var RunQuotaClient;
       errorName: "class " & error.className & " refused" &
         (if error.osError != 0: ", " & osErrorName(error.osError) else: ""),
       detail: oneLine(error.msg), classCause: error.cause,
-      classSocket: error.socketPath, osError: error.osError)
+      classSocket: error.socketPath, osError: error.osError,
+      # The flag and the cause say the same thing on every route, so a
+      # caller reading either gets one answer.
+      pathTooLong: error.cause == crcPathTooLong)
   except RunQuotaRefusedError as error:
     failure = ConnectFailure(kind: cfkDenied, endpoint: endpoint,
       errorName: "Hello refused", detail: oneLine(error.msg))
