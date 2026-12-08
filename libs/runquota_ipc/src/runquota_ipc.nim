@@ -333,10 +333,13 @@ type
     ## a caller must not read this as "no daemon".
 
   EndpointPathTooLongError* = object of OSError
-    ## The Unix socket path does not fit `sun_path`, so no `connect(2)` was
-    ## made (`errorCode` is `ENAMETOOLONG`). Nothing can listen at such a
-    ## path, so a caller must not read this as a daemon that may yet answer:
-    ## it never will until the path is shorter.
+    ## The Unix socket path does not fit `sun_path` (`errorCode` is
+    ## `ENAMETOOLONG`), or the pipe name is longer than
+    ## `windowsPipeNameLimit` (`errorCode` is Windows'
+    ## `ERROR_FILENAME_EXCED_RANGE`, 206), so no connect or open was made.
+    ## Nothing can listen at such a path, so a caller must not read this as
+    ## a daemon that may yet answer: it never will until the path is
+    ## shorter.
 
   SegmentScope* = enum
     ## THE PER-USER RULE IS NOT UNIFORM, and code that assumes it is will
@@ -2019,6 +2022,22 @@ when defined(windows):
         ", not by LocalSystem (" & LocalSystemSid & ") or this account's " &
         "own SID; refusing it rather than trusting whoever created it")
 
+proc requireFitsPipeName(path: string) =
+  ## Raises `EndpointPathTooLongError` when `path` is longer than a pipe
+  ## name may be (`windowsPipeNameLimit`, the rule `classEndpointProblem`
+  ## applies to a class pipe). Checked before the open: `CreateFileW`
+  ## answers such a name with an error of its own, which a caller read as
+  ## "nobody answered" and retried. The bound is the name's, so it is
+  ## checked on every host, which also lets a test on any host hold the
+  ## rule.
+  if path.len > windowsPipeNameLimit:
+    var error = newException(EndpointPathTooLongError,
+      "pipe name too long: " & path & " is " & $path.len &
+      " characters; a pipe name may be at most " & $windowsPipeNameLimit &
+      " characters, \\\\.\\pipe\\ included")
+    error.errorCode = 206'i32 # Windows: ERROR_FILENAME_EXCED_RANGE
+    raise error
+
 when defined(posix):
   proc requireFitsSunPath(path: string) =
     ## Raises `EndpointPathTooLongError` when `path` cannot be put in a
@@ -2147,6 +2166,7 @@ proc connectEndpoint*(endpoint: Endpoint;
         socket.connectUnix(endpoint.path)
       LocalConnection(kind: endpointUnixSocket, socket: socket, endpoint: endpoint)
   of endpointNamedPipe:
+    requireFitsPipeName(endpoint.path)
     when defined(windows):
       # Windows: open the pipe with read+write access. ERROR_PIPE_BUSY means
       # the daemon IS there and another client took the one instance it had

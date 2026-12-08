@@ -513,12 +513,20 @@ type
     ## answers "refused" for a socket that this client's own trust check
     ## refused before any connect was made.
     crcInvalidClass
-      ## The class outside the class-name rule, or an endpoint that has no
-      ## class sockets at all. Kept first, so a zeroed error is never read
-      ## as a kernel denial or as a refusal a retry could change.
+      ## The class outside the class-name rule. Kept first, so a zeroed
+      ## error is never read as a kernel denial or as a refusal a retry
+      ## could change.
+    crcUnsupportedEndpoint
+      ## The endpoint is of a kind that has no class sockets at all
+      ## (`endpointUnsupported`: what `defaultEndpoint` answers on a
+      ## platform with neither Unix sockets nor named pipes). No connect
+      ## was made (`failedEndpoint` empty, `osError` 0), and neither a
+      ## daemon, a retry nor another class name changes it. It was
+      ## `crcInvalidClass`, whose hint told the user to name a valid class.
     crcPathTooLong
       ## A path the client had to connect to does not fit the platform's
-      ## socket address (`sun_path`, or a pipe name's bound): the class
+      ## socket address (`sun_path`, or `windowsPipeNameLimit` for a pipe
+      ## name, both checked before any connect or open): the class
       ## socket's own path (`failedEndpoint` empty: nothing was tried), or
       ## the shared endpoint's when the class has no socket
       ## (`failedEndpoint` names it). No connect was made, so `osError` is
@@ -571,20 +579,26 @@ type
       ## The OS error code of the failed connect (`errno` on POSIX, the
       ## Windows error), 0 when the failure was not an OS error.
 
-proc classSocketRefusal(path, className, why: string): string =
+proc classSocketRefusal(path, className, why: string;
+                        wentToShared: bool): string =
+  ## The refusal's message. `wentToShared`: the class had no socket, so the
+  ## client went on to the shared endpoint and that is what failed; the
+  ## message must not then say the client does not fall back to it.
   "cannot claim class " & className &
     (if path.len > 0: " at its socket " & path else: "") & ": " & why &
     ". Who may claim a class is decided by the host file's [reservation." &
     className & "] (socket-owner, socket-group and socket-mode; " &
-    "allowed-users and allowed-groups on Windows); the client does not " &
-    "fall back to the shared socket. Unset " & classEnvVarName &
-    " to run without the class"
+    "allowed-users and allowed-groups on Windows)" &
+    (if wentToShared: ""
+     else: "; the client does not fall back to the shared socket") &
+    ". Unset " & classEnvVarName & " to run without the class"
 
 template raiseClassRefused(path, className, why: string;
                            refusalCause: ClassRefusalCause; failedAt = "";
                            errorCode = 0'i32) =
   var error = newException(ClassSocketRefusedError,
-    classSocketRefusal(path, className, why))
+    classSocketRefusal(path, className, why,
+      wentToShared = failedAt.len > 0 and failedAt != path))
   error.socketPath = path
   error.className = className
   error.cause = refusalCause
@@ -714,6 +728,12 @@ proc connectForClass*(className: string; endpoint = defaultEndpoint();
       of crcKernelDenied, crcUntrusted, crcDaemonRefused:
         "there is no socket there, and the shared endpoint " &
           endpoint.path & " refused this process (" & shared.message & ")"
+      of crcPathTooLong:
+        # Nothing was asked: the shared endpoint's path cannot even be put
+        # in a socket address, so no daemon can ever be reached there.
+        "there is no socket there, and the shared endpoint's path " &
+          endpoint.path & " does not fit this platform's socket address, " &
+          "so no daemon can be reached there (" & shared.message & ")"
       else:
         "there is no socket there, and no daemon answered " &
           "at the shared endpoint " & endpoint.path & " either (" &
@@ -728,7 +748,7 @@ proc connectForClass*(className: string; endpoint = defaultEndpoint();
     # sockets, and a derived path that does not fit the platform.
     raiseClassRefused(classSocketPathFor(endpoint.path, className,
       endpoint.kind, endpoint.rendezvousPath), className, error.msg,
-      (if endpoint.kind == endpointUnsupported: crcInvalidClass
+      (if endpoint.kind == endpointUnsupported: crcUnsupportedEndpoint
        else: crcPathTooLong))
   if not classSocketExists(classSocket):
     return fallbackToSharedEndpoint(classSocket.path)
@@ -872,6 +892,7 @@ proc osErrorName(code: int32): string =
     of 2: "ERROR_FILE_NOT_FOUND"
     of 3: "ERROR_PATH_NOT_FOUND"
     of 5: "ERROR_ACCESS_DENIED"
+    of 206: "ERROR_FILENAME_EXCED_RANGE"
     of 231: "ERROR_PIPE_BUSY"
     else: "error " & $code
   else:
@@ -1032,6 +1053,9 @@ proc failureHint*(failure: ConnectFailure): string =
           "or --socket)."
       of crcInvalidClass:
         "Name a valid class in RUNQUOTA_CLASS."
+      of crcUnsupportedEndpoint:
+        "This platform has no RunQuota endpoint (neither Unix sockets nor " &
+          "named pipes), so no daemon can serve a class here."
     lead & remedy & " Or unset RUNQUOTA_CLASS to run the work without the " &
       "class."
   of cfkUntrusted, cfkDenied, cfkOther, cfkNone:

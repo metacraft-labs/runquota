@@ -50,7 +50,20 @@
 ##   errno; and a class socket path that does not fit: `crcPathTooLong`,
 ##   nothing tried. Mutation: the connect's own "socket path too long"
 ##   (a `ValueError`, or an `OSError` with no code) read as `crcNoAnswer`,
-##   which a launcher retries, fails the first.
+##   which a launcher retries, fails the first;
+## * an endpoint kind with no class sockets (`endpointUnsupported`):
+##   `crcUnsupportedEndpoint`, whose hint does not ask for a valid class
+##   (mapping it to `crcInvalidClass`, as before, fails it);
+## * a pipe name longer than `windowsPipeNameLimit`: `connectEndpoint`
+##   raises `EndpointPathTooLongError` before any open, on every host (the
+##   bound is the name's), so a Windows launcher reads it as
+##   `crcPathTooLong`, not as no answer; a name at the bound is not refused
+##   for its length.
+##
+## The messages say where the client went: one reached by falling back to
+## the shared endpoint does not claim the client "does not fall back to the
+## shared socket", and a shared endpoint whose path does not fit is not "no
+## daemon answered ... either".
 ##
 ## THE LAUNCHER DECIDES FROM THE CAUSE AND NAMES THE PATH THAT FAILED
 ## (`tryConnectDefault`, `failureHint`), in case "no class failure runs the
@@ -250,6 +263,63 @@ when defined(posix):
         let deepClass = refusalOf(repeat('c', 40), deep / "rq.sock")
         check deepClass.cause == "crcPathTooLong"
         check deepClass.failedEndpoint == ""
+        # THE MESSAGE SAYS WHERE THE CLIENT WENT. A refusal at the class
+        # socket says the client did not fall back to the shared one; a
+        # refusal reached by falling back to the shared endpoint must not
+        # say that, and a shared endpoint whose path cannot even be formed
+        # is not "no daemon answered".
+        check "does not fall back to the shared socket" in stale.msg
+        check "does not fall back to the shared socket" notin nothing.msg
+        check "does not fall back to the shared socket" notin tooLong.msg
+        check "no daemon answered" notin tooLong.msg
+        check "does not fit this platform's socket address" in tooLong.msg
+        # An endpoint kind with no class sockets at all (`endpointUnsupported`,
+        # what `defaultEndpoint` answers on a platform with neither Unix
+        # sockets nor named pipes): not an invalid class, and its hint must
+        # not tell the user to name a valid one.
+        try:
+          var client = connectForClass("ci", Endpoint(kind: endpointUnsupported),
+            "rqcr")
+          client.close()
+          check false
+        except ClassSocketRefusedError as error:
+          checkpoint error.msg
+          check $error.cause == "crcUnsupportedEndpoint"
+          check error.failedEndpoint == ""
+          let hint = failureHint(ConnectFailure(kind: cfkClassRefused,
+            endpoint: error.failedEndpoint, classCause: error.cause,
+            classSocket: error.socketPath))
+          checkpoint hint
+          check "Name a valid class" notin hint
+          check "no RunQuota endpoint" in hint
+        # A pipe name longer than Windows allows is refused as too long
+        # before any open, as a Unix socket path that does not fit
+        # `sun_path` is, and not left to `CreateFileW`'s own error, which a
+        # launcher would read as "no answer". The bound is the name's own,
+        # so it is checked the same way on every host.
+        let pipePrefix = "\\\\.\\pipe\\"
+        let overlong = pipePrefix & repeat('p', windowsPipeNameLimit -
+          pipePrefix.len + 1)
+        let longest = pipePrefix & repeat('p', windowsPipeNameLimit -
+          pipePrefix.len)
+        var overlongRaised = ""
+        try:
+          discard connectEndpoint(Endpoint(kind: endpointNamedPipe,
+            path: overlong))
+        except EndpointPathTooLongError:
+          overlongRaised = "EndpointPathTooLongError"
+        except CatchableError as error:
+          overlongRaised = $error.name & ": " & error.msg
+        check overlongRaised == "EndpointPathTooLongError"
+        var longestRaised = ""
+        try:
+          discard connectEndpoint(Endpoint(kind: endpointNamedPipe,
+            path: longest))
+        except EndpointPathTooLongError:
+          longestRaised = "EndpointPathTooLongError"
+        except CatchableError:
+          longestRaised = "another error"
+        check longestRaised == "another error"
         # A class socket whose daemon answers the Hello with an RQSP Error.
         let env = newStringTable(modeCaseSensitive)
         for key, value in envPairs(): env[key] = value
