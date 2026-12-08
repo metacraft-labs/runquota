@@ -183,6 +183,14 @@ proc serveHub*(service: ref HubService; host: string; port: Port;
     else:
       await sleepAsync(100)
 
+proc checkRollupsNightly(service: ref HubService) {.async.} =
+  ## The rollups' drift check, once a day after the one at start. It runs
+  ## on the event loop like a request, so never beside an ingest.
+  while true:
+    await sleepAsync(24 * 60 * 60 * 1000)
+    {.cast(gcsafe).}:
+      service[].checkRollups()
+
 proc announceOnStdout(host: string; port: Port) =
   stdout.writeLine("listening on " & host & ":" & $port.int)
   stdout.flushFile()
@@ -218,6 +226,8 @@ proc runHubd*(params: seq[string]): int =
       let service = new HubService
       service[] = newHubService(ch, args.scratch)
       service.approved = approved
+      service[].checkRollups()
+      asyncCheck checkRollupsNightly(service)
       waitFor serveHub(service, host, port, announceOnStdout)
     of "hosts":
       if words.len < 2:

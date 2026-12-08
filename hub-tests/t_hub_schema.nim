@@ -16,7 +16,8 @@
 ## * `users` is keyed by (`host_id`, `owner_uid`). Mutation: the host column
 ##   not added.
 ## * Creating the schema twice changes nothing and fails nothing.
-## * MIGRATED AT START. A column the store gained is added; a column whose
+## * MIGRATED AT START. (The cases alter `retry_of`, a column no rollup
+##   reads: ClickHouse refuses to drop one a materialized view reads.) A column the store gained is added; a column whose
 ##   type changed, or a table whose key changed, is refused by name; a fleet
 ##   store recorded at a newer version than the hub's is refused before
 ##   anything is changed; the versions are recorded once. Mutations: the
@@ -125,13 +126,13 @@ suite "the fleet store's tables":
     check ch.client.versionRows() == $spineSchemaVersion & "\t" &
       $hubSchemaRevision
     discard ch.client.execute("ALTER TABLE " & Database & ".executions " &
-      "DROP COLUMN cpu_user_millis")
+      "DROP COLUMN retry_of")
     discard ch.client.execute("ALTER TABLE " & Database & ".ingest_batches " &
       "DROP COLUMN unshipped_pruned")
-    check ("cpu_user_millis", "Nullable(Int64)") notin
+    check ("retry_of", "Nullable(String)") notin
       ch.client.columnsOf("executions")
     check createFleetSchema(ch.client, Database) == ""
-    check ("cpu_user_millis", "Nullable(Int64)") in
+    check ("retry_of", "Nullable(String)") in
       ch.client.columnsOf("executions")
     check ("unshipped_pruned", "Map(String, Int64)") in
       ch.client.columnsOf("ingest_batches")
@@ -141,10 +142,10 @@ suite "the fleet store's tables":
   test "a changed type or key is refused by name":
     check createFleetSchema(ch.client, Database) == ""
     discard ch.client.execute("ALTER TABLE " & Database & ".executions " &
-      "MODIFY COLUMN cpu_user_millis Nullable(String)")
+      "MODIFY COLUMN retry_of Nullable(Int64)")
     let typed = createFleetSchema(ch.client, Database)
     checkpoint typed
-    check "executions.cpu_user_millis is Nullable(String)" in typed
+    check "executions.retry_of is Nullable(Int64)" in typed
     discard ch.client.execute("DROP TABLE " & Database & ".executions")
     discard ch.client.execute("CREATE TABLE " & Database & ".executions " &
       "(host_id String) ENGINE = MergeTree ORDER BY tuple()")
@@ -158,11 +159,11 @@ suite "the fleet store's tables":
       "(spine_version, hub_revision) VALUES (" & $(spineSchemaVersion + 1) &
       ", " & $hubSchemaRevision & ")")
     discard ch.client.execute("ALTER TABLE " & Database & ".executions " &
-      "DROP COLUMN cpu_user_millis")
+      "DROP COLUMN retry_of")
     let refused = createFleetSchema(ch.client, Database)
     checkpoint refused
     check "newer than this hub's" in refused
-    check ("cpu_user_millis", "Nullable(Int64)") notin
+    check ("retry_of", "Nullable(String)") notin
       ch.client.columnsOf("executions")
     discard ch.client.execute("INSERT INTO " & Database & ".hub_schema " &
       "(spine_version, hub_revision) VALUES (" & $spineSchemaVersion &

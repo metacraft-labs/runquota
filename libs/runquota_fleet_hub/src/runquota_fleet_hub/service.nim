@@ -29,6 +29,7 @@ import ./artifact
 import ./clickhouse
 import ./ingest
 import ./registry
+import ./rollups
 import ./zstd
 
 const
@@ -69,6 +70,9 @@ type
     approved*: seq[ApprovedExtension]
       ## The extensions the operator approved (`approved`), whose tables
       ## the schema was created with.
+    rollupDrift*: int64
+      ## `rollups.rollupDrift` as last computed; -1 before it is, or when
+      ## computing it failed.
     now*: proc (): int64 {.gcsafe.}
       ## Unix milliseconds; replaceable so a test can move to another day.
     metrics: HubMetrics
@@ -79,7 +83,7 @@ proc systemNowMillis(): int64 =
 proc newHubService*(ch: ClickHouse; scratchRoot: string): HubService =
   HubService(ch: ch, scratchRoot: scratchRoot,
     maxCompressedBytes: maxCompressedBytes, maxArtifactBytes: maxArtifactBytes,
-    now: systemNowMillis)
+    rollupDrift: -1, now: systemNowMillis)
 
 proc jsonResponse(status: int; node: JsonNode): HubResponse =
   HubResponse(status: status, contentType: "application/json",
@@ -235,6 +239,14 @@ proc handleIngest*(service: var HubService; authorization, contentType,
   jsonResponse(200, %*{"outcome": acceptedOutcome, "digest": outcome.digest,
     "tables": tables})
 
+proc checkRollups*(service: var HubService) =
+  ## Recomputes `rollupDrift` (the nightly job). A failure leaves it -1, so
+  ## the gauge disappears rather than reading as no drift.
+  try:
+    service.rollupDrift = rollupDrift(service.ch, service.now())
+  except CatchableError:
+    service.rollupDrift = -1
+
 proc handleFormats*(): HubResponse =
   ## `GET /v1/formats`: the schema versions this hub reads.
   var versions = newJArray()
@@ -298,5 +310,10 @@ proc handleMetrics*(service: HubService): HubResponse =
     $m.ingestCount)
   lines.add("runquota_hub_ingest_seconds_sum " & $m.ingestSum)
   lines.add("runquota_hub_ingest_seconds_count " & $m.ingestCount)
+  if service.rollupDrift >= 0:
+    lines.add("# HELP runquota_hub_rollup_drift Rollup keys of the last " &
+      $driftDays & " days that differ from the base tables.")
+    lines.add("# TYPE runquota_hub_rollup_drift gauge")
+    lines.add("runquota_hub_rollup_drift " & $service.rollupDrift)
   HubResponse(status: 200, contentType: "text/plain; version=0.0.4",
     body: lines.join("\n") & "\n")

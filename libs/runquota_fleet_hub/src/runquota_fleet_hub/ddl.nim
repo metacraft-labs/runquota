@@ -38,7 +38,8 @@
 ## * creates a missing table;
 ## * adds a missing column (`ALTER TABLE … ADD COLUMN`): the store's
 ##   migrations add columns, and that is the one change inferred here;
-## * replaces every view (`views`), which holds no data;
+## * replaces every view (`views`) and the rollups' materialized views
+##   (`rollups`), which hold no data;
 ## * refuses any other difference (a column whose type changed, a table
 ##   whose key changed), naming it, for a migration written by hand. A
 ##   column the hub no longer derives is left in place: rows are inserted
@@ -54,6 +55,7 @@ import runquota_observation_store
 import ./clickhouse
 import ./hub_table
 import ./registry
+import ./rollups
 import ./views
 
 export hub_table
@@ -174,10 +176,28 @@ proc fleetTables*(detail: var string;
   result = artifactTables(detail)
   if result.len > 0:
     result.add(registryTables())
+    result.add(rollupTables())
     result.add(extensionTables)
 
 proc databaseParam(database: string): (string, string) =
   ("param_d", stringParam(database))
+
+proc unescapeTsv(field: string): string =
+  ## A TSV field as ClickHouse escapes it (`\\`, `\t`, `\n`, `\'`, …;
+  ## https://clickhouse.com/docs/en/interfaces/formats/TabSeparated).
+  var i = 0
+  while i < field.len:
+    if field[i] == '\\' and i + 1 < field.len:
+      inc i
+      result.add(case field[i]
+        of 't': '\t'
+        of 'n': '\n'
+        of 'r': '\r'
+        of '0': '\0'
+        else: field[i])
+    else:
+      result.add(field[i])
+    inc i
 
 proc existingColumns(ch: ClickHouse; database, table: string):
     seq[(string, string)] =
@@ -187,12 +207,13 @@ proc existingColumns(ch: ClickHouse; database, table: string):
   for line in answer.splitLines():
     let f = line.split('\t')
     if f.len == 2:
-      result.add((f[0], f[1]))
+      result.add((unescapeTsv(f[0]), unescapeTsv(f[1])))
 
 proc existingSortingKey(ch: ClickHouse; database, table: string): string =
   ch.execute("SELECT sorting_key FROM system.tables WHERE database = " &
     "{d:String} AND name = {t:String} FORMAT TSV",
-    [databaseParam(database), ("param_t", stringParam(table))]).strip()
+    [databaseParam(database), ("param_t", stringParam(table))]).strip().
+    unescapeTsv()
 
 proc wantedSortingKey(table: HubTable): string =
   if table.engine.len > 0:
@@ -263,7 +284,8 @@ proc createFleetSchema*(ch: ClickHouse; database: string;
       let failure = migrateTable(ch, database, table)
       if failure.len > 0:
         return failure & ": a migration written by hand is needed"
-    for statement in viewStatements(database):
+    for statement in viewStatements(database) &
+        rollupViewStatements(database):
       discard ch.execute(statement)
     if spine != spineSchemaVersion or revision != hubSchemaRevision:
       discard ch.execute("INSERT INTO " & database & ".hub_schema " &
