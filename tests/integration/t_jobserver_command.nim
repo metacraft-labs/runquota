@@ -1915,11 +1915,22 @@ when defined(posix):
       # exits. That report differs by platform (the specification's
       # limitation): Linux tells the shell that the bridge continued the
       # reader (SIGCHLD with CLD_CONTINUED), so the job is never shown
-      # stopped. XNU sends the parent nothing for a continue, and bash,
-      # which saw the reader stop, shows the job "Stopped" once the bridge
-      # has exited although the reader runs; `fg` then waits for it.
-      # Measured on macOS 26.5.1 with bash 5.3.9, and without RunQuota by
-      # continuing a pipeline member from a third process.
+      # stopped. XNU sends the parent nothing for a continue. Bash MAY then
+      # show the job "Stopped" once the bridge has exited although the
+      # reader runs, and `fg` then waits for it: it does when it reaped the
+      # reader's stop before the bridge continued the reader, and does not
+      # when the continue came first (m1-mini, load 5: 2 runs of 15). XNU
+      # shows no one whether a parent has reaped a stop, so neither the
+      # bridge nor this test can wait for it. Measured on macOS 26.5.1 with
+      # bash 5.3.9, and without RunQuota by continuing a pipeline member
+      # from a third process.
+      #
+      # WHAT IS GUARANTEED, on both paths: the reader gets the terminal and
+      # reads what is typed there. It prints the marker it read; the
+      # terminal's echo of the typed line carries no `GOT2=` before it, and
+      # the command line spells it `GOT$((1+1))`, so only the reader's own
+      # output can match.
+      const marker = "rqpm-typed-7319"
       shell.send(quoteShell(cliPath()) & " jobserver -- sleep 4 | " &
         "{ sleep 1.5; n=0; until read x </dev/tty; do n=$((n+1)); " &
         "[ $n -lt 3 ] || break; done; echo GOT$((1+1))=$x; cat; sleep 2; " &
@@ -1928,15 +1939,26 @@ when defined(posix):
       prerequisite child > 0, "the bridge's lease never reported a child"
       prerequisite shell.awaitHandedTo(child), "no hand-over"
       shell.pump(2500)
-      shell.send("hello\n")
-      let got = shell.expect("GOT2=hello", 20)
+      shell.send(marker & "\n")
+      let got = shell.expect("GOT2=" & marker, 20)
       check got
+      var finished = false
       when defined(macosx):
-        # REQUIRED, not tolerated: this is the specified macOS limitation.
-        # A future fix changes the specification and this check together.
-        check shell.expect("Stopped", 15)
-        shell.send("fg\n")
-      let finished = shell.expect("RDONE2", 20)
+        # Either path: "Stopped" and then `fg`, or a straight finish.
+        var stopped = false
+        let deadline = getMonoTime() + initDuration(seconds = 35)
+        while not finished and getMonoTime() < deadline:
+          let rest = shell.output[min(shell.cursor, shell.output.len) .. ^1]
+          if "RDONE2" in rest:
+            finished = true
+          elif not stopped and "Stopped" in rest:
+            stopped = true
+            shell.send("fg\n")
+          else:
+            shell.pump(50)
+        echo "    path: ", (if stopped: "Stopped, then fg" else: "straight finish")
+      else:
+        finished = shell.expect("RDONE2", 20)
       shell.pump(500)
       checkpoint shell.output
       check finished
