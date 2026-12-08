@@ -101,7 +101,7 @@ read a ranking as more than it is.
 Every recorded column, one JSON object per execution.
 
 ```sh
-runquota stats export | jq -s 'group_by(.stats_key) | map({key: .[0].stats_key, p95: (map(.duration_millis) | sort | .[(length*0.95)|floor])})'
+runquota stats export | jq -s 'group_by(.command_stats_id) | map({key: .[0].command_stats_id, p95: (map(.duration_millis) | sort | .[(length*0.95)|floor])})'
 ```
 
 **NDJSON on stdout, status on stderr.** A status line mixed into the stream
