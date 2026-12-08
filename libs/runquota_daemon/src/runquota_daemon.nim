@@ -4,6 +4,9 @@ import std/[algorithm, atomics, cpuinfo, locks, monotimes, options, os, sets,
 when defined(posix):
   # `getuid` for the host-state-directory ownership check below.
   import std/posix
+  # A served connection's descriptor (`servedDescriptor`, `closeServed`).
+  from std/nativesockets import osInvalidSocket
+  from std/net import getFd
 
 import runquota_daemon/types as daemonTypes
 # The Service Control Manager host. Imported unconditionally -- the POSIX
@@ -10186,6 +10189,15 @@ type
       ## `Thread` is allocated on its own and never moved: Nim's thread
       ## wrapper keeps the object's address for the thread's whole life, so
       ## they cannot live in a seq that grows.
+    served: seq[int]
+      ## POSIX: the descriptor of every connection a worker is serving, so
+      ## the shutdown can end them (`endServedConnections`). A worker adds
+      ## its descriptor before it reads the first frame and removes it
+      ## BEFORE it closes it, both under `lock`, so the shutdown never acts
+      ## on a descriptor number the process has since reused.
+    endingServed: bool
+      ## Set by `endServedConnections`: a connection a worker takes up
+      ## after it is ended at once rather than served.
 
 var sharedDaemon: SharedDaemon
 var connectionQueue: ConnectionQueue
@@ -10557,6 +10569,83 @@ proc stopConnectionQueue() =
   try:
     connectionQueue.stopping = true
     broadcast(connectionQueue.ready)
+  finally:
+    release(connectionQueue.lock)
+
+proc servedDescriptor(accepted: AcceptedConnection): int =
+  ## The descriptor `endServedConnections` acts on, or -1 when there is
+  ## none it can end (a named pipe; see that proc).
+  when defined(posix):
+    if accepted.kind == endpointUnixSocket and
+        accepted.handle != osInvalidSocket:
+      return int(accepted.handle)
+  -1
+
+proc beginServing(accepted: AcceptedConnection) =
+  ## A worker is about to serve `accepted`: record it, so the shutdown can
+  ## end it. A connection taken up after the shutdown began to end them is
+  ## ended here at once, so its first read sees end of input.
+  let fd = servedDescriptor(accepted)
+  if fd < 0:
+    return
+  acquire(connectionQueue.lock)
+  try:
+    connectionQueue.served.add(fd)
+    when defined(posix):
+      if connectionQueue.endingServed:
+        discard posix.shutdown(SocketHandle(fd), SHUT_RDWR)
+  finally:
+    release(connectionQueue.lock)
+
+proc stopServing(fd: int) =
+  ## The worker is done with `fd` and is about to close it. MUST come before
+  ## the close: once closed, the number may be reused by anything else in
+  ## the process, and `endServedConnections` must not shut that down.
+  if fd < 0:
+    return
+  acquire(connectionQueue.lock)
+  try:
+    let at = connectionQueue.served.find(fd)
+    if at >= 0:
+      connectionQueue.served.del(at)
+  finally:
+    release(connectionQueue.lock)
+
+proc closeServed(connection: var LocalConnection) =
+  ## Close a connection a worker served, forgetting it first.
+  when defined(posix):
+    if connection.kind == endpointUnixSocket and connection.socket != nil:
+      stopServing(int(connection.socket.getFd()))
+  connection.close()
+
+proc endServedConnections(): int =
+  ## THE SHUTDOWN DOES NOT WAIT FOR ITS CLIENTS. Ends every connection a
+  ## worker is serving and returns how many, so `joinConnectionWorkers`
+  ## can join them.
+  ##
+  ## Without this, the join waited for each client to hang up, and a
+  ## `runquota run` holds its connection for as long as its command runs:
+  ## on a busy host SIGTERM waited for the longest build, and systemd
+  ## SIGKILLed the daemon at its stop timeout (90 s) -- skipping everything
+  ## below, on four of eight fleet hosts at every deploy.
+  ##
+  ## `shutdown(2)` rather than `close(2)`: the worker still owns the
+  ## descriptor and closes it itself. Its blocked read returns end of
+  ## input, it leaves its loop, and `cleanupConnection` treats each session
+  ## as lost exactly as when a client goes away: a running lease becomes
+  ## supervisor-lost and stays in the lease file for the next daemon to
+  ## charge. The client's next request fails with a closed connection.
+  ##
+  ## POSIX only. A Windows worker is blocked in a synchronous `ReadFile` on
+  ## its pipe, which this cannot end; the SCM stop keeps waiting for its
+  ## pipe clients until that is built and verified on a Windows host.
+  acquire(connectionQueue.lock)
+  try:
+    connectionQueue.endingServed = true
+    when defined(posix):
+      for fd in connectionQueue.served:
+        if posix.shutdown(SocketHandle(fd), SHUT_RDWR) == 0:
+          inc result
   finally:
     release(connectionQueue.lock)
 
@@ -11038,7 +11127,7 @@ proc handleSharedConnection(accepted: AcceptedConnection;
       noteConnectionFailure(
         "runquota connection ended before Hello: " &
         "the peer sent no readable frame of a known kind")
-      localConnection.close()
+      closeServed(localConnection)
       return
     # OUTSIDE THE LOCK: reading the peer's token and resolving its name may
     # block, and nothing else on the host may wait behind that.
@@ -11058,7 +11147,7 @@ proc handleSharedConnection(accepted: AcceptedConnection;
       noteConnectionFailure(
         "runquota connection refused at Hello: " &
         "the peer's opening frame was rejected")
-      localConnection.close()
+      closeServed(localConnection)
       return
     try:
       while localConnection.receiveFrameOrDiagnostic(frame):
@@ -11105,7 +11194,7 @@ proc handleSharedConnection(accepted: AcceptedConnection;
         sharedDaemon.daemon.cleanupConnection(context)
       finally:
         release(sharedDaemon.lock)
-      localConnection.close()
+      closeServed(localConnection)
 
 proc connectionWorker() {.thread, gcsafe.} =
   ## ONE CONNECTION MUST NOT BE ABLE TO TAKE THE HOST'S LEASE AUTHORITY WITH
@@ -11136,13 +11225,16 @@ proc connectionWorker() {.thread, gcsafe.} =
     if not dequeueConnection(queued):
       break
     let accepted = queued.accepted
+    beginServing(accepted)
     try:
       handleSharedConnection(accepted, queued.socketClass)
     except CatchableError as error:
       # The descriptor is ours to release: `handleSharedConnection` closes
       # its `LocalConnection` on every path it reaches, so anything arriving
       # here either never built one or died holding a wrapper that closing
-      # again would not help.
+      # again would not help. Forgotten first, as every close of a served
+      # connection is (`stopServing`).
+      stopServing(servedDescriptor(accepted))
       accepted.close()
       # Counted through the one helper, which also carries the "said once"
       # rule. THIS ARM IS NOT LIMITED TO POST-HELLO FAILURES: it wraps the
@@ -12346,6 +12438,13 @@ proc serve*(config: DaemonConfig): int =
       finally:
         release(captureOpenerLock)
     stopConnectionQueue()
+    # NOT WAITING FOR CLIENTS: see `endServedConnections`. Said in the log,
+    # so a stop that still runs long can be told apart from one that ended
+    # every client and then waited on something else.
+    let ended = endServedConnections()
+    if ended > 0:
+      stderr.writeLine("runquotad: stopping; ended " & $ended &
+        " client connection(s) still open")
     joinConnectionWorkers()
     # Both link threads take the daemon lock, so they go before it is taken
     # below and long before it is deinitialised.
