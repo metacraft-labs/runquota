@@ -28,6 +28,7 @@ usage:
   runquota stats capture [--json]
   runquota stats top [KEY] [--limit N] [--all-users] [--all-profiles] [--json]
   runquota stats export [KEY] [--limit N] [--all-users] [--all-profiles] [--json]
+  runquota stats summary KEY [--limit N] [--all-users] [--all-profiles] [--json]
   runquota run [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--expect-mem SIZE] [--io-class CLASS] [--adapter NAME|none|list] [--verbose] -- COMMAND [ARG...]
   runquota jobserver [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--verbose] -- COMMAND [ARG...]
   runquota acquire --cpu MILLI --mem SIZE [--label TEXT] [--machine ID] [--stats-key KEY] [--io-class CLASS] [--benchmark] [-- COMMAND [ARG...]]

@@ -39,6 +39,11 @@
 ##      together. This is the field shape, and it extends the claim from "the
 ##      socket" to "any scratch state": the shutdown that follows the wake
 ##      must also tolerate the absence of every path it would tidy.
+##   3. **A client keeps its connection open** across the SIGTERM, as a
+##      `runquota run` does for as long as its command runs. Shutdown must
+##      end that connection rather than wait for the client to hang up; on
+##      a busy host there is always such a client, and waiting for it is
+##      what made systemd SIGKILL the daemon at its stop timeout.
 ##
 ## THE CLAUSE IN BOTH IS THE SAME ONE, and it is the strongest available: the
 ## daemon must reach `exit(0)` inside a bounded window. 0 is only reachable
@@ -253,10 +258,17 @@ when defined(posix):
       # the exiting child closes the pipe must not be read as a stall. The
       # caller checks the clock against the deadline after a success.
       while not eof and result.outcome.len == 0:
-        let remaining = int((deadline - getMonoTime()).inMilliseconds)
-        if remaining <= 0:
+        # THE DEADLINE IS COMPARED AS A MONOTIME, and the poll's timeout is
+        # rounded UP to whole milliseconds. Truncating it fired the watchdog
+        # up to a millisecond early: with 0.9 ms left, `inMilliseconds`
+        # reads 0, and the control case below measured 1999 ms against its
+        # 2000 ms deadline on a CI runner.
+        let left = deadline - getMonoTime()
+        if left <= DurationZero:
           result.watchdogFired = true
           break
+        let remaining = int((left + initDuration(nanoseconds = 999_999)).
+          inMilliseconds)
         var pfd = TPollfd(fd: fds[0], events: POLLIN)
         let ready = poll(addr pfd, Tnfds(1), cint(remaining))
         if ready < 0:
@@ -511,6 +523,67 @@ suite "sigterm_exits_with_the_socket_gone":
       report("scratch tree removed", ending)
       check ending.exitCode == 0
       check ending.elapsedMillis < float(ShutdownBudgetMillis)
+
+      removeDir(root)
+    else:
+      skipBecause("there is no SIGTERM on Windows; runquotad's stop request comes from the Service Control Manager there")
+
+  test "a TERMed daemon exits while a client still holds its connection open":
+    # THE FLEET'S HANG. A busy build host always has a client connected: a
+    # `runquota run` holds its connection for as long as its command runs.
+    # Shutdown used to join every connection worker, and a worker returns
+    # only when its client hangs up, so SIGTERM waited for the longest
+    # running build on the host and systemd SIGKILLed the daemon at its 90 s
+    # stop timeout. The clause is the same as the cases above: exit 0 inside
+    # the budget. Without the fix this daemon is SIGKILLed at the budget
+    # (137), parked in the worker join. And the client must see its
+    # connection end rather than hang on a daemon that has gone.
+    let privateOwner = bindPrivateBrokerOwnerToCaller()
+    defer: restorePrivateBrokerOwner(privateOwner)
+    when defined(posix):
+      let root = scratchRoot("held")
+      var endpointPolicy4: PrivateBrokerCallerPolicyBinding
+      defer: restorePrivateBrokerPolicy(endpointPolicy4)
+      let endpointDir = rendezvousDir(root, endpointPolicy4)
+      let socketPath = endpointDir / "d.sock"
+      let state = hostStateDir(root)
+      require fileExists(daemonPath())
+
+      let bindDeadline = getMonoTime() + initDuration(milliseconds = BindBudgetMillis)
+      var daemon = startDaemon(socketPath, state)
+      var ending: Ending
+      var sessionEnded = false
+      try:
+        require endpointIsBound(socketPath)
+        proveServing(socketPath, bindDeadline)
+        # A REAL SESSION ON A REAL CONNECTION, left open across the SIGTERM:
+        # the daemon answered Hello and RegisterSession on it, so a worker is
+        # serving it and is parked reading its next frame.
+        putEnv("RUNQUOTA_SOCKET", socketPath)
+        var client = connectDefault()
+        try:
+          var session = client.registerSession("sigterm-client-held", "0.1.0")
+          ending = termAndWait(daemon, ShutdownBudgetMillis)
+          # The daemon is gone, so the session's next request must fail. A
+          # client left waiting here would be the same hang one side over.
+          try:
+            session.closeSession()
+          except CatchableError as error:
+            echo "  held client after the stop: ", error.msg
+            sessionEnded = true
+        finally:
+          client.close()
+          delEnv("RUNQUOTA_SOCKET")
+      finally:
+        if daemon.running:
+          daemon.kill()
+          discard daemon.waitForExit(5000)
+        daemon.close()
+
+      report("client connection held", ending)
+      check ending.exitCode == 0
+      check ending.elapsedMillis < float(ShutdownBudgetMillis)
+      check sessionEnded
 
       removeDir(root)
     else:

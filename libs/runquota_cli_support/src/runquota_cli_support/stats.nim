@@ -1,4 +1,4 @@
-## `runquota stats` — three verbs over the observation store's read path.
+## `runquota stats` — four verbs over the observation store's read path.
 ##
 ## OVER THE SOCKET, ALWAYS. `runquotad` is the only sanctioned reader of
 ## the store (AGENTS.md, §"Boundaries"), and the inspection gate in
@@ -29,6 +29,17 @@
 ## knowledge — whether this host is recording at all — and it is where
 ## documentation genuinely earns its keep. `top` stays because it answers
 ## the single most common question in one step and already worked.
+##
+## `summary` WAS ADDED BY DECISION, 2026-12-08, and it is the one place the
+## rule above gives way. Three questions are asked of a key every time an
+## agent works on it — what is its baseline, is it flaky, when did it last
+## pass — and each was a `jq` program every session wrote again from the
+## column list, at the cost of reading this documentation first. So
+## `summary KEY` answers them, one line per hardware profile. It is
+## computed HERE, from the same rows `export` returns, so the daemon still
+## does no analysis and the protocol did not change; and because those
+## rows are the newest `--limit` (at most 600), it says when that window
+## binds. Anything else is still `export` and `jq`.
 ##
 ## ---------------------------------------------------------------------
 ## AN EMPTY RESULT MUST NEVER LOOK LIKE A HEALTHY ONE
@@ -62,7 +73,7 @@
 ## caller that would rather have one self-describing document than a
 ## stream.
 
-import std/[strutils, tables]
+import std/[algorithm, json, math, strutils, tables, times]
 
 from runquota_codec import jsonEscape
 import runquota_core
@@ -73,6 +84,7 @@ type
     svCapture = "capture"
     svTop = "top"
     svExport = "export"
+    svSummary = "summary"
 
   AnswerStatus* = enum
     asOk = "ok"
@@ -99,6 +111,31 @@ type
     profile*: ProfileIdentityWire
     rankings*: seq[KeyRankingWire]
 
+  SummaryOutcome* = object
+    startedAtUnixMillis*: int64
+    gitCommit*: string
+      ## "" where the run recorded none.
+    termination*: string
+    exitStatus*: int64
+
+  ProfileSummary* = object
+    ## `summary` only: one hardware profile's answer, never pooled with
+    ## another's, for the same reason a ranking is not.
+    profile*: ProfileIdentityWire
+    runs*: int
+    completeRuns*: int
+    durationsPresent*: bool
+      ## False when no row is `complete`: durations from degraded or
+      ## sampled captures are not comparable, so none is reported.
+    p50Millis*, p90Millis*, maxMillis*: int64
+    peakPresent*: bool
+    peakRssBytes*: int64
+    ended*: OrderedTable[string, int]
+      ## `ok` (exited 0), `failed` (exited non-zero), then each other
+      ## termination by name.
+    lastPassPresent*, lastFailPresent*: bool
+    lastPass*, lastFail*: SummaryOutcome
+
   StatsAnswerView* = object
     ## THE ONE VALUE EVERY RENDERER CONSUMES, so "the JSON says something
     ## the text does not" is not a bug that can be written.
@@ -119,8 +156,18 @@ type
       ## carried through here without being parsed. A CLI that re-parsed
       ## them would be a second opinion about their shape.
     probeRowCount*: int
+    summaries*: seq[ProfileSummary]
+      ## `summary` only.
+    rowsRead*: int
+    limit*: uint32
+      ## `summary` only: the export rows read, and the window asked for.
 
 const
+  MaxSummaryLimit* = 600'u32
+    ## The `export` ceiling, which `summary` reads through.
+  SummaryOutcomeNames* = ["ok", "failed", "signalled", "timeout",
+    "oom_killed", "cap_exceeded", "refused"]
+
   CaptureOffCaveat* =
     "capture is OFF on this daemon: nothing has been recorded and nothing " &
     "will be. This is NOT an empty result — it is an absent instrument. " &
@@ -252,6 +299,123 @@ proc viewOfExport*(options: StatsOptions; response: StatsResponseMessage;
       options.limit > 0'u32:
     result.caveats.add(ExportLimitCaveat)
 
+# ---------------------------------------------------------------------------
+# `summary`: one line per hardware profile, computed here from export rows
+# ---------------------------------------------------------------------------
+
+proc nearestRank(sorted: seq[int64]; quantile: float): int64 =
+  ## Nearest-rank percentile: the smallest value with at least `quantile`
+  ## of the sample at or below it. No interpolation, so every figure
+  ## printed is a duration some run actually took.
+  ## https://en.wikipedia.org/wiki/Percentile#The_nearest-rank_method
+  let rank = max(1, int(ceil(quantile * float(sorted.len))))
+  sorted[min(rank, sorted.len) - 1]
+
+proc textField(row: JsonNode; name: string): string =
+  if row.hasKey(name) and row[name].kind == JString: row[name].getStr else: ""
+
+proc intField(row: JsonNode; name: string; present: var bool): int64 =
+  present = row.hasKey(name) and row[name].kind == JInt
+  if present: row[name].getBiggestInt else: 0
+
+proc outcomeOf(row: JsonNode): SummaryOutcome =
+  var present = false
+  SummaryOutcome(
+    startedAtUnixMillis: intField(row, "started_at_unix_millis", present),
+    gitCommit: textField(row, "run_git_commit"),
+    termination: textField(row, "termination"),
+    exitStatus: intField(row, "exit_status", present))
+
+proc viewOfSummary*(options: StatsOptions; response: StatsResponseMessage;
+                    probeRows: int): StatsAnswerView =
+  ## THE SAME ROWS `export` RETURNS, folded per hardware profile. The
+  ## daemon still does no analysis: it answers the export query, and this
+  ## reads the handful of columns a summary needs out of each row. Rows
+  ## arrive newest first, so the first passing and the first failing row
+  ## met are the last pass and the last failure.
+  result = baseView(svSummary, options, response)
+  result.limit = options.limit
+  var order: seq[string] = @[]
+  var byProfile = initTable[string, ProfileSummary]()
+  var durations = initTable[string, seq[int64]]()
+  for entry in response.extensionRows:
+    if entry.values.len != 1:
+      continue
+    var row: JsonNode
+    try:
+      row = parseJson(entry.values[0])
+    except CatchableError:
+      continue
+    inc result.rowsRead
+    let profileId = textField(row, "hardware_id")
+    if not byProfile.hasKey(profileId):
+      order.add(profileId)
+      var present = false
+      let cores = intField(row, "logical_cores", present)
+      byProfile[profileId] = ProfileSummary(
+        profile: ProfileIdentityWire(
+          profileIdPresent: profileId.len > 0, profileId: profileId,
+          hostId: textField(row, "host_id"),
+          cpuModel: textField(row, "cpu_model"),
+          logicalCores: uint64(max(cores, 0))),
+        ended: initOrderedTable[string, int]())
+      for name in SummaryOutcomeNames:
+        byProfile[profileId].ended[name] = 0
+      durations[profileId] = @[]
+    var summary = addr byProfile[profileId]
+    inc summary.runs
+    var present = false
+    let termination = textField(row, "termination")
+    let exitStatus = intField(row, "exit_status", present)
+    let passed = termination == "exited" and present and exitStatus == 0
+    let outcome =
+      if passed: "ok"
+      elif termination == "exited": "failed"
+      else: termination
+    summary.ended[outcome] = summary.ended.getOrDefault(outcome) + 1
+    if textField(row, "capture_completeness") == "complete":
+      inc summary.completeRuns
+      let millis = intField(row, "duration_millis", present)
+      if present:
+        durations[profileId].add(millis)
+    let peak = intField(row, "peak_rss_bytes", present)
+    if present and (not summary.peakPresent or peak > summary.peakRssBytes):
+      summary.peakPresent = true
+      summary.peakRssBytes = peak
+    if passed and not summary.lastPassPresent:
+      summary.lastPassPresent = true
+      summary.lastPass = outcomeOf(row)
+    elif not passed and termination != "refused" and
+        not summary.lastFailPresent:
+      # A REFUSED ROW IS NOT A FAILURE: the command never ran. It is
+      # counted under `ended` and never reported as the last failure.
+      summary.lastFailPresent = true
+      summary.lastFail = outcomeOf(row)
+  for profileId in order:
+    var summary = byProfile[profileId]
+    var sorted = durations[profileId]
+    sort(sorted)
+    if sorted.len > 0:
+      summary.durationsPresent = true
+      summary.p50Millis = nearestRank(sorted, 0.5)
+      summary.p90Millis = nearestRank(sorted, 0.9)
+      summary.maxMillis = sorted[^1]
+    result.summaries.add(summary)
+  result.classify(result.rowsRead > 0, true, probeRows)
+  if result.status == asOk:
+    if result.summaries.len > 1:
+      result.caveats.add(MultiProfileCaveat)
+    if uint32(result.rowsRead) >= options.limit and options.limit > 0'u32:
+      result.caveats.add("this summary covers only the newest " &
+        $options.limit & " rows of this key; older rows are not in it. " &
+        "The limit is at most " & $MaxSummaryLimit & ".")
+    for summary in result.summaries:
+      if not summary.durationsPresent:
+        result.caveats.add("profile " & summary.profile.profileId &
+          " has no complete row, so it reports no durations: degraded " &
+          "and sampled rows are not comparable with each other.")
+        break
+
 proc unreachableView*(options: StatsOptions; detail: string): StatsAnswerView =
   ## NO DAEMON IS NOT AN EMPTY RESULT EITHER. `runquota acquire` treats a
   ## missing daemon as a non-error and runs the work standalone, which is
@@ -304,8 +468,87 @@ proc statusLines*(view: StatsAnswerView): string =
     lines.add("! " & caveat)
   lines.join("\n")
 
+proc isoMillis(millis: int64): string =
+  fromUnix(millis div 1000).utc.format("yyyy-MM-dd'T'HH:mm:ss'Z'")
+
+proc shortCommit(commit: string): string =
+  if commit.len == 0: "unknown commit"
+  elif commit.len > 12: commit[0 ..< 12]
+  else: commit
+
+proc summaryLine*(summary: ProfileSummary): string =
+  ## ONE LINE PER PROFILE, everything an agent asks of a key on it: how
+  ## many runs, how long, how much memory, how they ended, and when it last
+  ## passed and last failed.
+  var parts = @[profileLabel(summary.profile) & ": n " & $summary.runs &
+    " (" & $summary.completeRuns & " complete)"]
+  parts.add(
+    if summary.durationsPresent:
+      "p50 " & $summary.p50Millis & "ms p90 " & $summary.p90Millis &
+        "ms max " & $summary.maxMillis & "ms"
+    else: "no complete row, no durations")
+  parts.add(
+    if summary.peakPresent:
+      "peak rss " & formatSize(summary.peakRssBytes, prefix = bpIEC,
+        includeSpace = true)
+    else: "peak rss unknown")
+  var ended: seq[string] = @[]
+  for name, count in summary.ended:
+    if count > 0: ended.add(name & " " & $count)
+  parts.add(ended.join(", "))
+  parts.add(
+    if summary.lastPassPresent:
+      "last pass " & isoMillis(summary.lastPass.startedAtUnixMillis) &
+        " at " & shortCommit(summary.lastPass.gitCommit)
+    else: "no pass")
+  parts.add(
+    if summary.lastFailPresent:
+      "last fail " & isoMillis(summary.lastFail.startedAtUnixMillis) & " " &
+        (if summary.lastFail.termination == "exited":
+           "exit " & $summary.lastFail.exitStatus
+         else: summary.lastFail.termination) &
+        " at " & shortCommit(summary.lastFail.gitCommit)
+    else: "no failure")
+  parts.join(" | ")
+
+proc outcomeJson(present: bool; outcome: SummaryOutcome): string =
+  if not present: return "null"
+  "{\"started_at_unix_millis\":" & $outcome.startedAtUnixMillis &
+    ",\"git_commit\":" &
+    (if outcome.gitCommit.len > 0: jsonEscape(outcome.gitCommit) else: "null") &
+    ",\"termination\":" & jsonEscape(outcome.termination) &
+    ",\"exit_status\":" & $outcome.exitStatus & "}"
+
+proc summaryJson(summary: ProfileSummary): string =
+  var ended: seq[string] = @[]
+  for name, count in summary.ended:
+    ended.add(jsonEscape(name) & ":" & $count)
+  "{\"profile\":{\"profile_id\":" &
+    (if summary.profile.profileIdPresent:
+       jsonEscape(summary.profile.profileId) else: "null") &
+    ",\"host_id\":" & jsonEscape(summary.profile.hostId) &
+    ",\"cpu_model\":" & jsonEscape(summary.profile.cpuModel) &
+    ",\"logical_cores\":" & $summary.profile.logicalCores & "}" &
+    ",\"runs\":" & $summary.runs &
+    ",\"complete_runs\":" & $summary.completeRuns &
+    ",\"duration_millis\":" &
+    (if summary.durationsPresent:
+       "{\"p50\":" & $summary.p50Millis & ",\"p90\":" & $summary.p90Millis &
+         ",\"max\":" & $summary.maxMillis & "}"
+     else: "null") &
+    ",\"peak_rss_bytes\":" &
+    (if summary.peakPresent: $summary.peakRssBytes else: "null") &
+    ",\"ended\":{" & ended.join(",") & "}" &
+    ",\"last_pass\":" & outcomeJson(summary.lastPassPresent, summary.lastPass) &
+    ",\"last_fail\":" & outcomeJson(summary.lastFailPresent, summary.lastFail) &
+    "}"
+
 proc renderHuman*(view: StatsAnswerView): string =
   var lines = @[statusLines(view)]
+  if view.verb == svSummary:
+    for summary in view.summaries:
+      lines.add(summaryLine(summary))
+    return lines.join("\n")
   for group in view.groups:
     lines.add("")
     lines.add(profileLabel(group.profile))
@@ -370,6 +613,12 @@ proc renderJson*(view: StatsAnswerView): string =
     body = ",\"profiles\":[" & groups.join(",") & "]"
   of svExport:
     body = ",\"rows\":[" & view.rows.join(",") & "]"
+  of svSummary:
+    var profiles: seq[string] = @[]
+    for summary in view.summaries:
+      profiles.add(summaryJson(summary))
+    body = ",\"limit\":" & $view.limit & ",\"rows_read\":" & $view.rowsRead &
+      ",\"profiles\":[" & profiles.join(",") & "]"
   of svCapture:
     discard
   "{" & metadataJson(view) & body & "}"

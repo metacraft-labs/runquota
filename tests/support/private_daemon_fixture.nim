@@ -217,12 +217,26 @@ when defined(posix):
   proc stopOwned*(daemon: Process) =
     ## Ends a daemon THIS TEST started, politely first. Never raises: it runs
     ## from `defer` and must not mask the failure being reported.
+    ##
+    ## The signal goes to the daemon, not only to the process `launchOwned`
+    ## started: through an `sg` that stays as the parent
+    ## (`user_namespaces.underPrimaryGroup`), signalling the started
+    ## process ends `sg` and leaves the daemon running. That `sg` exits when
+    ## its child does.
+    proc signal(daemon: Process; sig: cint) =
+      let started = startedProcessId(daemon, budgetMillis = 0)
+      if started != daemon.processID:
+        discard posix.kill(Pid(started), sig)
+      elif sig == SIGKILL:
+        daemon.kill()
+      else:
+        daemon.terminate()
     try:
       if daemon.running:
-        daemon.terminate()
+        daemon.signal(SIGTERM)
         discard daemon.waitForExit(10_000)
       if daemon.running:
-        daemon.kill()
+        daemon.signal(SIGKILL)
         discard daemon.waitForExit(10_000)
       daemon.close()
     except CatchableError:
@@ -255,7 +269,8 @@ when defined(posix):
     ## that whole command through `user_namespaces.underPrimaryGroup`, as a
     ## launcher that maps subordinate ids must be (`newuidmap(1)` refuses a
     ## real gid other than the account's primary group); the returned
-    ## process is still the launcher's, which `exec`s the daemon.
+    ## process is then the one `sg` started as, and the daemon's own pid is
+    ## `user_namespaces.startedProcessId` of it.
     ##
     ## THE HELPER OWNS THE DAEMON UNTIL IT RETURNS. No `defer` of the caller
     ## can stop a daemon before the helper has handed it back, so anything

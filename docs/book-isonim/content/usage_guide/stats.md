@@ -4,12 +4,13 @@ order: 3
 ---
 # Reading the history — `runquota stats`
 
-Three verbs over everything RunQuota has recorded:
+Four verbs over everything RunQuota has recorded:
 
 ```text
 runquota stats capture [--json]
-runquota stats top    [KEY] [--limit N] [--all-users] [--all-profiles] [--json]
-runquota stats export [KEY] [--limit N] [--all-users] [--all-profiles] [--json]
+runquota stats top     [KEY] [--limit N] [--all-users] [--all-profiles] [--json]
+runquota stats export  [KEY] [--limit N] [--all-users] [--all-profiles] [--json]
+runquota stats summary KEY   [--limit N] [--all-users] [--all-profiles] [--json]
 ```
 
 Every one of them goes **over the socket**. `runquotad` is the only sanctioned
@@ -17,7 +18,7 @@ reader of the store, so these commands ask it rather than opening the database
 — which is what gets you uid scoping and hardware qualification for free
 instead of silently skipping both.
 
-## Why three and not thirteen
+## Why four and not thirteen
 
 The obvious design is a verb per question: rank, rows, spread, compare. The
 trouble is that the next question is always the one that is not there, and the
@@ -33,6 +34,14 @@ of yet are `jq` expressions over that, written by somebody who already knows
 `capture` stays because whether this host is recording at all is the one thing
 that is not general knowledge. `top` stays because it answers the most common
 question in one step.
+
+`summary` was added on 2026-12-08, by decision, and it is the one exception to
+"you do the analysis". Three questions are asked of a key every time someone
+works on it: what is its baseline, is it flaky, and when did it last pass.
+Each was a `jq` program every caller wrote again from the column list. So
+`summary KEY` answers all three, one line per hardware profile. It is computed
+by the CLI from the same rows `export` returns, so the daemon still does no
+analysis. Anything else is still `export` and `jq`.
 
 ## An empty result must never look like a healthy one
 
@@ -121,6 +130,39 @@ a time.
 > page**: the protocol carries a row limit but no time cursor, so a deeper
 > history needs a larger `--limit`, not a second call. The command tells you
 > this when the limit binds.
+
+## `stats summary`
+
+One line per hardware profile for one stats key: how many runs, how long they
+took, how much memory they used, how they ended, and when the key last passed
+and last failed.
+
+```sh
+runquota stats summary build.compile
+runquota stats summary build.compile --all-profiles --json
+```
+
+```text
+profile 3f9c… — AMD EPYC 7543 — 64 logical cores — host 1a2b…: n 42 (40 complete) | p50 8120ms p90 9875ms max 11002ms | peak rss 1.4 GiB | ok 39, failed 2, oom_killed 1 | last pass 2026-12-08T09:12:44Z at 4c1d9e0a7b2f | last fail 2026-12-07T17:03:10Z oom_killed at 9e0f1a2b3c4d
+```
+
+| Figure | How it is computed |
+|---|---|
+| `n` | Rows read for this profile, and how many of them are `complete` captures. |
+| `p50`, `p90`, `max` | Nearest-rank percentiles of `duration_millis` over **complete** rows only: degraded and sampled captures are not comparable with each other. A profile with no complete row reports no durations, and says so. |
+| `peak rss` | The largest `peak_rss_bytes` over every row. |
+| ended | `ok` (exited 0), `failed` (exited non-zero), then each other `termination` by name: `signalled`, `timeout`, `oom_killed`, `cap_exceeded`, `refused`. |
+| `last pass`, `last fail` | The newest row that exited 0, and the newest that did not, with its start time, how it ended and its run's `run_git_commit`. A `refused` row never ran, so it is never the last failure. |
+
+`KEY` is required: a summary over every key would pool unrelated work. The
+figures are over the newest `--limit` rows of the key (default and maximum
+600, the `export` ceiling, which it reads through), and the answer says so when
+that window binds. Profiles are never pooled, exactly as in `top`. Statuses and
+exit codes are those of the other verbs. `--json` carries the same figures:
+`runs`, `complete_runs`, `duration_millis` (`p50`, `p90`, `max`, or `null`),
+`peak_rss_bytes`, `ended`, and `last_pass` / `last_fail` (each `null` or
+`started_at_unix_millis`, `git_commit`, `termination`, `exit_status`), per
+profile, plus `limit` and `rows_read`.
 
 ## Scope
 

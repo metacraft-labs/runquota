@@ -414,8 +414,9 @@ when defined(posix):
     for key, value in envPairs(): env[key] = value
     addToolDirsToPath(env, toolsOnPath)
     # Started as the case starts the daemon, under the account's primary
-    # group (`underPrimaryGroup`): `sg` execs, so the pid read below is
-    # still the `unshare` that became `sleep`.
+    # group (`underPrimaryGroup`). The pid read below is the `unshare` that
+    # became `sleep`: `holder` itself where `sg` execs, its child where `sg`
+    # stays as the parent (`startedProcessId`).
     let switched = underPrimaryGroup(launcher & @[sleepExe, "60"])
     if switched.refused.len > 0:
       return switched.refused
@@ -428,6 +429,7 @@ when defined(posix):
       holder.close()
     # `unshare` without `--fork` writes the maps, then becomes `sleep`
     # under the same pid: the map is read from that pid.
+    let holderPid = startedProcessId(holder)
     var mapped = false
     for _ in 0 ..< 200:
       if not holder.running:
@@ -435,7 +437,7 @@ when defined(posix):
         return "unshare could not create the namespace (exit " & $code &
           "): " & holder.outputStream.readAll().strip()
       try:
-        for line in readFile("/proc/" & $holder.processID &
+        for line in readFile("/proc/" & $holderPid &
             "/uid_map").splitLines():
           let fields = line.splitWhitespace()
           if fields.len == 3 and fields[0] == "0" and
@@ -452,7 +454,7 @@ when defined(posix):
     for key, value in envPairs(): probeEnv[key] = value
     probeEnv[NamespaceProbeEnv] = "1"
     let probe = startProcess(nsenterExe, env = probeEnv,
-      args = ["--user", "--target", $holder.processID, "--",
+      args = ["--user", "--target", $holderPid, "--",
         getAppFilename()],
       options = {poStdErrToStdOut})
     let output = probe.outputStream.readAll()
@@ -892,10 +894,12 @@ when defined(posix):
             launcher = launcher, primaryGroup = true)
           defer: stopFixture(fixture)
           # The intruder enters the namespace by the daemon's pid. Under
-          # `sg` that pid must still be the `unshare` that became the daemon
-          # (`exec`, no fork): a pid in this namespace would let `nsenter`
-          # join our own, and the case would measure nothing.
-          check expandSymlink("/proc/" & $fixture.daemon.processID &
+          # `sg` that is the `unshare` that became the daemon (`exec`, no
+          # fork), which `startedProcessId` finds below an `sg` that stays as
+          # the parent: a pid in this namespace would let `nsenter` join our
+          # own, and the case would measure nothing.
+          let daemonPid = startedProcessId(fixture.daemon)
+          check expandSymlink("/proc/" & $daemonPid &
             "/ns/user") != expandSymlink("/proc/self/ns/user")
           let deadline = unixMillisNow() + 600_000'u64
           let owner = fixture.party("owner", group("sga-owned",
@@ -914,7 +918,7 @@ when defined(posix):
           intruderEnv[IntruderSocketEnv] = fixture.socket
           intruderEnv[IntruderGroupEnv] = "sga-owned"
           let intruder = startProcess(nsenterExe, env = intruderEnv,
-            args = ["--user", "--target", $fixture.daemon.processID, "--",
+            args = ["--user", "--target", $daemonPid, "--",
               getAppFilename()],
             options = {poStdErrToStdOut})
           let report = intruder.outputStream.readAll()
