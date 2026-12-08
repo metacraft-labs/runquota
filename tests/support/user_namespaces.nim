@@ -48,6 +48,9 @@ import std/[os, osproc, streams, strutils]
 when defined(linux):
   import std/posix
 
+  var TIOCNOTTY {.importc, header: "<sys/ioctl.h>".}: culong
+    ## Give up the controlling terminal (`runWithoutTerminal`).
+
 const
   RestrictSysctl* = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns"
     ## Present only where the AppArmor restriction exists.
@@ -148,3 +151,92 @@ proc underPrimaryGroup*(command: openArray[string]):
       return
     result.command = @[sg, $primary.gr_name, "-c",
       "exec " & quoteShellCommand(command)]
+
+proc runWithoutTerminal*(command: openArray[string]): int =
+  ## Run `command` (an absolute path and its arguments) to completion with
+  ## stdin on `/dev/null` and NO CONTROLLING TERMINAL, its stdout and stderr
+  ## inherited, and return its exit status (128 + the signal when a signal
+  ## ended it, -1 when it could not be started).
+  ##
+  ## This is the non-interactive form of `sg(1)`. `sg` asks for the group's
+  ## password whenever shadow's membership check fails -- it reads members
+  ## from `/etc/gshadow` where that exists, which an unprivileged test cannot
+  ## read, so `/etc/group` cannot predict it. Shadow before 4.14 (Ubuntu
+  ## 24.04, and so GitHub's hosted images, ship 4.13) asks with glibc's
+  ## `getpass(3)`, which reads `/dev/tty` and, where the process has no
+  ## controlling terminal, falls back to stdin. A child of `startProcess`
+  ## holds a pipe there that nobody writes or closes, so the prompt waited
+  ## for the runner's bound, printing nothing. Later shadow
+  ## (`readpassphrase(3)` with `RPP_REQUIRE_TTY`) blocks the same way
+  ## wherever a terminal exists. With neither a terminal nor readable stdin
+  ## the prompt reads end-of-file and `sg` fails at once, which the caller
+  ## reports. See shadow's `src/newgrp.c` (`check_perms`) and
+  ## https://man7.org/linux/man-pages/man3/getpass.3.html.
+  ##
+  ## The child gives up the terminal with `TIOCNOTTY` rather than `setsid(2)`
+  ## so that it stays in this process group, which the test runner kills on
+  ## its bound (https://man7.org/linux/man-pages/man2/TIOCNOTTY.2const.html:
+  ## a process that is not a session leader just loses its terminal).
+  when defined(linux):
+    if command.len == 0:
+      return -1
+    # Everything the child needs is prepared before the fork: the child
+    # only makes system calls and execs.
+    let argv = allocCStringArray(command)
+    defer: deallocCStringArray(argv)
+    let path = command[0]
+    let pid = fork()
+    if pid < 0:
+      return -1
+    if pid == 0:
+      let null = posix.open("/dev/null", O_RDWR)
+      if null < 0 or dup2(null, 0) < 0:
+        exitnow(126)
+      if null != 0:
+        discard posix.close(null)
+      let tty = posix.open("/dev/tty", O_RDWR or O_NOCTTY)
+      if tty >= 0:
+        discard ioctl(tty, TIOCNOTTY)
+        discard posix.close(tty)
+      discard execv(path.cstring, argv)
+      exitnow(127)
+    var status: cint
+    while waitpid(pid, status, 0) < 0:
+      if errno != EINTR:
+        return -1
+    if WIFEXITED(status): int(WEXITSTATUS(status))
+    elif WIFSIGNALED(status): 128 + int(WTERMSIG(status))
+    else: -1
+  else:
+    discard command
+    -1
+
+proc supplementaryGroupsToSwitchTo*(): seq[string] =
+  ## The named supplementary groups of this process other than the account's
+  ## primary group: the groups a test may `sg` to in order to run with
+  ## another real gid. Those that `/etc/group` lists the account in come
+  ## first, since `sg` lets a listed member in without a password; the rest
+  ## follow, because membership is finally decided by `/etc/gshadow`, which
+  ## only `sg` itself can read.
+  when defined(linux):
+    let user = getpwuid(getuid())
+    let primary = Gid(primaryGroupId())
+    var groups: array[0 .. 255, Gid]
+    let count = getgroups(cint(groups.len), addr groups)
+    var listed, unlisted: seq[string]
+    for i in 0 ..< max(count, 0):
+      if groups[i] == primary: continue
+      let entry = getgrgid(groups[i])
+      if entry == nil: continue
+      let name = $entry.gr_name
+      if name in listed or name in unlisted: continue
+      var member = false
+      if user != nil and entry.gr_mem != nil:
+        var k = 0
+        while entry.gr_mem[k] != nil:
+          if $entry.gr_mem[k] == $user.pw_name: member = true
+          inc k
+      if member: listed.add name else: unlisted.add name
+    listed & unlisted
+  else:
+    @[]
