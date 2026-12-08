@@ -137,6 +137,7 @@ const
   SQLITE_TEXT = 3.cint
   SQLITE_BLOB = 4.cint
   SQLITE_NULL = 5.cint
+  SQLITE_OPEN_READONLY = 0x00000001.cint
   SQLITE_OPEN_READWRITE = 0x00000002.cint
   SQLITE_OPEN_CREATE = 0x00000004.cint
   SQLITE_OPEN_FULLMUTEX = 0x00010000.cint
@@ -176,6 +177,10 @@ type
   SetAuthorizer = proc (db: Db; callback: AuthorizerCallback;
                         userData: pointer): cint {.cdecl, gcsafe.}
   LimitFn = proc (db: Db; id: cint; newValue: cint): cint {.cdecl, gcsafe.}
+  DbConfig = proc (db: Db; op: cint): cint {.cdecl, varargs, gcsafe.}
+    ## `sqlite3_db_config` is VARIADIC in C, and is bound as such: on
+    ## arm64 Apple platforms a variadic argument is passed on the stack, so
+    ## calling it through a fixed-argument type would pass garbage.
 
 var
   sqlOpen: OpenV2
@@ -207,6 +212,7 @@ var
   sqlThreadsafe: LibInt
   sqlSetAuthorizer: SetAuthorizer
   sqlLimit: LimitFn
+  sqlDbConfig: DbConfig
   libraryLoaded = false
   libraryReportBuffer: array[1024, char]
     ## Which library was loaded, or why none was. A fixed buffer and not a
@@ -269,6 +275,7 @@ proc loadFrom(path: string; problem: var string): bool =
   bindSym(sqlThreadsafe, "sqlite3_threadsafe")
   bindSym(sqlSetAuthorizer, "sqlite3_set_authorizer")
   bindSym(sqlLimit, "sqlite3_limit")
+  bindSym(sqlDbConfig, "sqlite3_db_config")
   let version = int(sqlLibVersionNumber())
   if version < minimumSqliteVersion:
     problem = path & ": SQLite " & $sqlLibVersion() & " is older than " &
@@ -1157,3 +1164,85 @@ proc queryBound*(path, sql: string;
       transaction = false, output)
     result.output = output
     releaseConnection(path, lease, reusable = true)
+
+# ---------------------------------------------------------------------------
+# Reading a file nobody vouches for
+# ---------------------------------------------------------------------------
+#
+# The fleet hub reads SQLite files that hosts ship, and a host may be
+# hostile. `runReadOnlyScript` opens such a file so that reading it can do
+# nothing but read:
+# - read-only, without create (`SQLITE_OPEN_READONLY`);
+# - `SQLITE_DBCONFIG_DEFENSIVE` on, so nothing can corrupt the file through
+#   `writable_schema` or the like
+#   (https://www.sqlite.org/c3ref/c_dbconfig_defensive.html);
+# - `SQLITE_DBCONFIG_TRUSTED_SCHEMA` off, so no function, view or trigger in
+#   the file's own schema runs as if the application had written it
+#   (https://www.sqlite.org/c3ref/c_dbconfig_defensive.html#sqlitedbconfigtrustedschema);
+# - no database may be attached (`SQLITE_LIMIT_ATTACHED` = 0);
+# - an authorizer that allows reading tables and the schema, the pragmas
+#   listed below, and functions other than the ones with side effects.
+# A bug in SQLite's parser is not stopped by any of this; that is what the
+# reader's process confinement is for.
+
+const
+  SQLITE_DBCONFIG_DEFENSIVE = 1010.cint
+  SQLITE_DBCONFIG_TRUSTED_SCHEMA = 1017.cint
+  readOnlyPragmas = ["user_version", "quick_check", "table_info",
+    "table_xinfo", "index_list", "index_info", "foreign_key_list"]
+  sideEffectFunctions = ["load_extension", "readfile", "writefile", "edit",
+    "fts3_tokenizer", "sqlite_dbpage", "zipfile"]
+
+proc readOnlyAuthorizer(userData: pointer; action: cint;
+                        a1, a2, a3, a4: cstring): cint {.cdecl, gcsafe.} =
+  {.cast(gcsafe).}:
+    let first = if a1.isNil: "" else: ($a1).toLowerAscii
+    let second = if a2.isNil: "" else: ($a2).toLowerAscii
+    case action
+    of authRead, authSelect:
+      SQLITE_OK
+    of authPragma:
+      # A pragma that only reads (a1 is the pragma's name); never one that
+      # takes an assignment (a2 is its argument for the table-valued form,
+      # never a value for these).
+      if first in readOnlyPragmas: SQLITE_OK else: SQLITE_DENY
+    of authFunction:
+      if second in sideEffectFunctions: SQLITE_DENY else: SQLITE_OK
+    else:
+      SQLITE_DENY
+
+proc runReadOnlyScript*(path, sql: string): SqlOutcome {.gcsafe.} =
+  ## Runs `sql`, which only reads, against a file nobody vouches for (see
+  ## above). Returns every row, as `runSqlScript` does; a statement that
+  ## would write, attach, or call a side-effecting function fails.
+  {.cast(gcsafe).}:
+    if not libraryLoaded:
+      return SqlOutcome(ok: false, error: sqliteLibraryReport())
+    if not fileExists(path):
+      return SqlOutcome(ok: false, error: "no such file: " & path)
+    var db: Db = nil
+    let rc = sqlOpen(cstring(path), addr db,
+      SQLITE_OPEN_READONLY or SQLITE_OPEN_FULLMUTEX, nil)
+    if rc != SQLITE_OK:
+      result = failure(db, "cannot open " & path)
+      if not db.isNil:
+        discard sqlClose(db)
+      return
+    defer: discard sqlClose(db)
+    discard sqlExtendedResultCodes(db, 1)
+    var applied: cint = -1
+    if sqlDbConfig(db, SQLITE_DBCONFIG_DEFENSIVE, 1.cint, addr applied) !=
+        SQLITE_OK or applied != 1:
+      return SqlOutcome(ok: false,
+        error: "SQLite refused SQLITE_DBCONFIG_DEFENSIVE")
+    applied = -1
+    if sqlDbConfig(db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0.cint,
+        addr applied) != SQLITE_OK or applied != 0:
+      return SqlOutcome(ok: false,
+        error: "SQLite refused SQLITE_DBCONFIG_TRUSTED_SCHEMA off")
+    discard sqlLimit(db, SQLITE_LIMIT_ATTACHED, 0)
+    if sqlSetAuthorizer(db, readOnlyAuthorizer, nil) != SQLITE_OK:
+      return SqlOutcome(ok: false, error: "cannot install the authorizer")
+    var output = ""
+    result = execScript(db, sql, output)
+    result.output = output

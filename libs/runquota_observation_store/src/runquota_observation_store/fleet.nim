@@ -421,7 +421,8 @@ proc consented(intervals: Table[int64, seq[(int64, Option[int64])]];
       return true
   false
 
-proc createArtifactSchema*(path: string; detail: var string): bool =
+proc createArtifactSchema*(path: string; detail: var string;
+                           atVersion = spineSchemaVersion): bool =
   ## A fresh file with this store's spine schema and nothing else: the
   ## migration ladder run on an empty database, then every trigger and the
   ## daemon-owned tables dropped. The artifact is a file the hub parses
@@ -429,6 +430,13 @@ proc createArtifactSchema*(path: string; detail: var string): bool =
   ## never code. ``path`` may already exist EMPTY (the caller created it
   ## with its access restricted, ``exportSince``'s ``createFile``): SQLite
   ## takes an empty file as a new database and keeps the file's access.
+  ##
+  ## ``atVersion`` builds the schema an older store wrote, by running the
+  ## ladder only that far: the fleet hub compares an artifact from a host
+  ## not yet upgraded with the schema of ITS version.
+  if atVersion < 1 or atVersion > spineSchemaVersion:
+    detail = "no artifact schema at version " & $atVersion
+    return false
   if symlinkExists(path):
     detail = "artifact path is a symbolic link: " & path
     return false
@@ -439,7 +447,7 @@ proc createArtifactSchema*(path: string; detail: var string): bool =
   if existing != 0:
     detail = "artifact already exists: " & path
     return false
-  for version in 0 ..< int(spineSchemaVersion):
+  for version in 0 ..< int(atVersion):
     var prelude = ""
     if not migrationPrelude(path, int64(version) + 1, prelude):
       detail = "could not prepare schema step " & $(version + 1)
@@ -460,7 +468,7 @@ proc createArtifactSchema*(path: string; detail: var string): bool =
   for line in triggers.lines:
     drops.add("drop trigger " & quoteIdentifier(hexText(line)) & ";\n")
   for table in fleetTables:
-    drops.add("drop table " & table & ";\n")
+    drops.add("drop table if exists " & table & ";\n")
   drops.add("drop table if exists " & storeMetadataTable & ";\n")
   let dropped = runSqlite(path, drops)
   if not dropped.ok:
