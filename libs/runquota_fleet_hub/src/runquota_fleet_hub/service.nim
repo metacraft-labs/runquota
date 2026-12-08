@@ -112,17 +112,26 @@ proc observeSeconds(metrics: var HubMetrics; seconds: float) =
   metrics.ingestCount += 1
   metrics.ingestSum += seconds
 
+const maxPrunedTables = 64
+
 proc parsePruned*(header: string; counts: var seq[(string, int64)]): bool =
   ## `<table>=<count>,…` (the wire contract); empty is no counters. False
-  ## for anything else: a table that is not a plain identifier, a count that
-  ## is not a non-negative integer, a table named twice.
+  ## for anything else: a table that is not one an artifact ships (a stored
+  ## table, or an `ext_*` one), a count that is not a non-negative integer,
+  ## a table named twice, more than `maxPrunedTables` tables. The names
+  ## become `/metrics` labels and `ingest_batches` keys, so a host must not
+  ## be able to mint them.
   counts = @[]
   let text = header.strip()
   if text.len == 0:
     return true
   for part in text.split(','):
     let pair = part.strip().split('=')
-    if pair.len != 2 or not isPlainIdentifier(pair[0]):
+    if pair.len != 2 or not isPlainIdentifier(pair[0]) or
+        counts.len >= maxPrunedTables:
+      return false
+    if pair[0] notin storedTables() and
+        not pair[0].startsWith(extensionTablePrefix):
       return false
     for (seen, _) in counts:
       if seen == pair[0]:
@@ -157,9 +166,10 @@ proc handleIngest*(service: var HubService; authorization, contentType,
       return refusalResponse(unauthenticatedRefusal, "",
         "no known host token")
     host = found.get
-  except CatchableError as error:
+  except CatchableError:
+    # No host is known yet: say nothing about the hub's insides.
     service.metrics.count("", internalFailure)
-    return refusalResponse(internalFailure, "", error.msg)
+    return refusalResponse(internalFailure, "", "the hub cannot serve now")
 
   let now = service.now()
   var batch = IngestBatch(fleetName: host.fleetName, hostId: host.hostId,

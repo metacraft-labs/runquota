@@ -18,7 +18,12 @@
 ##   by `owner_uid`, which is derived from the SID and so equal everywhere;
 ##   the shipped principal is a redaction token and is not compared. Every
 ##   other owner is a person of its own host, keyed (`host_id`,
-##   `owner_uid`). `owner_key` names the owner either way.
+##   `owner_uid`). `owner_key` names the owner either way. NO HOST NAMES
+##   ANOTHER'S OWNER: `name` is the owner's name only when every host that
+##   describes it agrees, NULL otherwise, and `names` lists each host's own
+##   name for it beside that host's fleet name. Taking the newest name across
+##   hosts would let any host rename another's owner by shipping a later
+##   `name_updated_at` (§ The hub's ingest, "Owners are per host").
 ## * `v_runs` and `v_executions`: the events joined to their identities:
 ##   fleet name, project or task and repository, hardware, owner's latest
 ##   name, and `DateTime64(3)` start times for Grafana's time macros.
@@ -72,14 +77,15 @@ proc viewStatements*(database: string): seq[string] =
     # column the key reads would be read inside the key.
     "CREATE OR REPLACE VIEW " & d & "v_owners AS " &
       "SELECT owner_key, any(kind) AS principal_kind, " &
-      "argMax(owner_name, coalesce(named_at, 0)) AS name, " &
+      "if(uniqExact(owner_name) = 1, any(owner_name), NULL) AS name, " &
+      "arraySort(groupUniqArray((fleet, owner_name))) AS names, " &
       "min(first_seen) AS first_seen_at_unix_millis, " &
       "groupUniqArray(host) AS host_ids, " &
       "groupUniqArray(fleet) AS fleet_names " &
       "FROM (SELECT if(principal_kind = 'sid', 'sid:' || " &
       "toString(owner_uid), host_id || ':' || toString(owner_uid)) AS " &
       "owner_key, principal_kind AS kind, name AS owner_name, " &
-      "name_updated_at_unix_millis AS named_at, first_seen_at_unix_millis " &
+      "first_seen_at_unix_millis " &
       "AS first_seen, host_id AS host, fleet_name AS fleet FROM " & d &
       "v_users) GROUP BY owner_key",
 

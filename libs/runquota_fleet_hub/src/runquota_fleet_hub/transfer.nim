@@ -129,9 +129,25 @@ proc putValue(w: var RowBinaryWriter; value: SqlValue; column: HubColumn) =
       w.putUInt8(1)
       return
     w.putUInt8(0)
+  # THE COLUMN'S TYPE DECIDES THE ENCODING, and a value of another kind is
+  # refused: `RowBinary` has no per-value tags, so a text written where an
+  # `Int64` belongs would shift every later column of the row. Rows read
+  # from SQLite were already refused at `decodeValue` (a non-STRICT table
+  # keeps `'abc'` in an `integer` column); this is the second line, for a
+  # row any other code builds.
+  let base = column.chType.baseType
+  let fits =
+    case value.kind
+    of svNull: false
+    of svInt: base == "Int64"
+    of svFloat: base == "Float64"
+    of svText, svBlob: base == "String"
+  if not fits:
+    raise newException(TransferError, (if value.kind == svNull: "NULL"
+      else: "a " & $value.kind & " value") & " in " & column.name & ", " &
+      base)
   case value.kind
-  of svNull:
-    raise newException(TransferError, "NULL in " & column.name)
+  of svNull: discard
   of svInt:
     w.putInt64(value.intValue)
   of svFloat:
@@ -167,15 +183,23 @@ proc readSqliteRows*(sqlitePath: string; table: HubTable;
       row.add(decodeValue(fields[i], c, table.name))
     result.rows.add(row)
 
-proc insertRows*(ch: ClickHouse; rows: HubRows;
-                 hubValues: openArray[(string, string)] = []) =
-  ## `rows` into their ClickHouse table, with `hubValues` filling the hub's
-  ## own (String) columns. Waits until a following read sees them.
-  if rows.rows.len == 0:
-    return
-  var names: seq[string] = @[]
+type
+  EncodedRows* = object
+    ## Rows encoded for one insert (`encodeRows`), not yet sent.
+    table*: string
+    columns*: seq[string]
+    body*: string
+    count*: int
+
+proc encodeRows*(rows: HubRows; hubValues: openArray[(string, string)] = []):
+    EncodedRows =
+  ## `rows` as the `RowBinary` body of their insert, with `hubValues`
+  ## filling the hub's own (String) columns. Raises `TransferError` for a
+  ## value that does not fit its column, so a caller can encode every table
+  ## before inserting any.
+  result = EncodedRows(table: rows.table.name, count: rows.rows.len)
   for c in rows.table.columns:
-    names.add(c.name)
+    result.columns.add(c.name)
   var w: RowBinaryWriter
   for row in rows.rows:
     var i = 0
@@ -192,7 +216,19 @@ proc insertRows*(ch: ClickHouse; rows: HubRows;
       else:
         w.putValue(row[i], c)
         inc i
-  ch.insertRowBinary(rows.table.name, names, w.buf)
+  result.body = w.buf
+
+proc insertEncoded*(ch: ClickHouse; encoded: EncodedRows) =
+  ## Sends `encodeRows`' result. Waits until a following read sees it.
+  if encoded.count > 0:
+    ch.insertRowBinary(encoded.table, encoded.columns, encoded.body)
+
+proc insertRows*(ch: ClickHouse; rows: HubRows;
+                 hubValues: openArray[(string, string)] = []) =
+  ## `rows` into their ClickHouse table, with `hubValues` filling the hub's
+  ## own (String) columns. Waits until a following read sees them.
+  if rows.rows.len > 0:
+    ch.insertEncoded(encodeRows(rows, hubValues))
 
 proc encodedClickHouse(column: HubColumn): string =
   let value = "assumeNotNull(" & column.name & ")"

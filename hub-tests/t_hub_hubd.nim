@@ -14,13 +14,21 @@
 ## * `hosts rebind`: the old host id's artifact is now `refused-foreign-host`
 ##   and the new one's is accepted.
 ## * A usage error exits 2 and prints the usage.
+## * A second `serve` on the same scratch directory exits 1. Mutation: the
+##   writer lock not taken.
+## * The hub's own request reader: a chunked body, or a POST without a
+##   length, is 411; a declared length over the compressed limit is 413
+##   before the body is read; an oversized head is 431; a header given twice
+##   or a bad request line is 400; and the hub answers afterwards.
+##   Mutations: `Transfer-Encoding` accepted; the declared length not
+##   checked.
 ##
 ## NO MOCKS: the built binary (`build/bin/runquota-hubd`, built by
 ## `run_tests.sh` from apps/hub-entrypoints.txt), a real ClickHouse server,
 ## real HTTP over loopback, artifacts from the observation store's export.
 
-import std/[httpclient, json, os, osproc, streams, strutils, tempfiles,
-  unittest]
+import std/[httpclient, json, net, os, osproc, streams, strutils,
+  tempfiles, unittest]
 
 import runquota_core/sqlite_inproc
 import runquota_fleet_hub
@@ -78,6 +86,20 @@ suite "runquota-hubd":
     let ready = server.outputStream.readLine()
     checkpoint ready
     check ready.startsWith("listening on 127.0.0.1:")
+    # One writer: a second hub on the same scratch directory refuses to
+    # start.
+    let second = startProcess(hubd, args = @["serve", "--listen",
+      "127.0.0.1:0", "--scratch", dir / "scratch"] & connection,
+      options = {poStdErrToStdOut})
+    var waited = 0
+    while second.running and waited < 30_000:
+      sleep(100)
+      waited += 100
+    if second.running:
+      second.kill()
+    check second.waitForExit() == 1
+    check "another runquota-hubd serves" in second.outputStream.readAll()
+    second.close()
     let base = "http://" & ready["listening on ".len .. ^1]
 
     let client = newHttpClient(timeout = 120_000)
@@ -113,6 +135,34 @@ suite "runquota-hubd":
     check formats.code == Http200
     check parseJson(formats.body)["artifact_format"].getStr ==
       "runquota.fleet-artifact.v1"
+    # What the hub's own reader refuses, over a raw socket: the status
+    # line, and the hub still answering afterwards.
+    let port = Port(parseInt(base.split(':')[^1]))
+    proc raw(request: string): string =
+      let socket = newSocket()
+      defer: socket.close()
+      socket.connect("127.0.0.1", port)
+      socket.send(request)
+      while true:
+        let part = socket.recv(65536, timeout = 30_000)
+        if part.len == 0:
+          break
+        result.add(part)
+      checkpoint result.splitLines()[0]
+    # A chunked body, even beside a Content-Length (RFC 9112, 6.3: the
+    # length must not be trusted then).
+    check raw("POST /v1/ingest HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: " &
+      "chunked\r\nContent-Length: 5\r\n\r\n10\r\n0123456789abcdef\r\n").
+      startsWith("HTTP/1.1 411 ")
+    check raw("POST /v1/ingest HTTP/1.1\r\nContent-Length: " &
+      $(maxCompressedBytes + 1) & "\r\n\r\n").startsWith("HTTP/1.1 413 ")
+    check raw("POST /v1/ingest HTTP/1.1\r\n\r\n").startsWith(
+      "HTTP/1.1 411 ")
+    check raw("GET /metrics HTTP/1.1\r\nX-Big: " & repeat('a', 20_000) &
+      "\r\n\r\n").startsWith("HTTP/1.1 431 ")
+    check raw("GET /metrics HTTP/1.1\r\nA: 1\r\na: 2\r\n\r\n").
+      startsWith("HTTP/1.1 400 ")
+    check raw("nonsense\r\n\r\n").startsWith("HTTP/1.1 400 ")
     let metrics = client.request(base & "/metrics")
     check metrics.code == Http200
     check "runquota_hub_ingest_batches_total{host=\"one\"," &

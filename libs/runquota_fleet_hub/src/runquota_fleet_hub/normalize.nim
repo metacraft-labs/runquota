@@ -11,10 +11,11 @@
 ## the merge included, reads only the copy, so no file a host wrote is ever
 ## opened for writing or migrated.
 ##
-## Reading the artifact this way runs no code from it: `checkArtifact`
-## already allowed exactly the version's tables (no view, no trigger) and
-## plain extension tables without generated columns, and the connection
-## does not trust the attached file's schema (`trusted_schema = off`).
+## Reading the artifact this way runs no code from it and cannot write it:
+## `checkArtifact` already allowed exactly the version's tables (no view, no
+## trigger) and plain extension tables without generated columns, and the
+## copy attaches the file read-only on a defensive connection that trusts no
+## schema (`runScriptReadingUntrusted`).
 ##
 ## EXTENSION ROWS are carried, exactly as the observation-store library's
 ## merge carries a source extension the receiver does not know: one
@@ -114,8 +115,10 @@ proc normalizeArtifact*(artifactPath: string; check: ArtifactCheck;
     return Normalized(refusal: copyFailedRefusal,
       detail: "cannot build format " & $check.version & ": " & detail)
   let formatTables = tableNames(formatPath)
-  var sql = "pragma foreign_keys = off;\npragma trusted_schema = off;\n" &
-    "attach database " & encodeText(artifactPath) & " as src;\n" &
+  # The artifact is attached READ-ONLY as `src` by
+  # `runScriptReadingUntrusted`, on a defensive connection that trusts no
+  # schema; `ap` is the hub's own file.
+  var sql = "pragma foreign_keys = off;\n" &
     "attach database " & encodeText(result.approvedPath) & " as ap;\nbegin;\n"
   # The manifest the reader already read: the copy carries the same pairs.
   sql.add("create table " & exportManifestTable &
@@ -169,7 +172,8 @@ proc normalizeArtifact*(artifactPath: string; check: ArtifactCheck;
     result.carriedExtensions.add(extensionId)
   sql.add("commit;\ndetach database src;\ndetach database ap;\n" &
     "pragma foreign_keys = on;\n")
-  let copied = runSqlScript(result.path, sql)
+  let copied = runScriptReadingUntrusted(result.path, artifactPath, "src",
+    sql)
   closePooledConnections(result.path)
   if not copied.ok:
     return Normalized(refusal: copyFailedRefusal,

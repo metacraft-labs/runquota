@@ -13,6 +13,11 @@
 ## * A different ladder, or another version, under the approved id: carried,
 ##   not tabled; so is a registry row claiming another version over the
 ##   approved ladder. Mutations: the digest or the version not compared.
+## * A carried row resent with another payload under its key keeps the
+##   first. Mutation: carried rows compared by the whole row.
+## * An approved row its table cannot hold (`'abc'` in an integer column):
+##   `refused-malformed`, nothing inserted. Mutations: the value's kind not
+##   checked against its column; tables inserted as they are encoded.
 ## * An approved row naming another host: `refused-foreign-host`; one whose
 ##   execution is nowhere: `refused-reference`; nothing inserted either way.
 ##   Mutations: the approved rows not bound; the reference not checked.
@@ -144,6 +149,29 @@ suite "extension rows on the hub":
       check db.q("SELECT count() FROM carried_extension_rows WHERE " &
         "extension_id = 'probe'") == "4"
 
+  test "a carried row is kept as first shipped, by its key":
+    # No extension approved: every row is carried. A resend whose payload
+    # changed under the same key keeps the first, as the merge does.
+    let (db, one, approved) = freshHub("[]")
+    let a = buildArtifacts(dir / "a", probeSpec("host-one"))[0]
+    check db.ingest(one, a, approved).refusal == ""
+    let payloads = "SELECT payload FROM carried_extension_rows FINAL " &
+      "ORDER BY execution_id"
+    let first = db.q(payloads)
+    let changed = dir / "changed.sqlite"
+    copyFile(a, changed)
+    let r = runSqlite(changed, "update ext_probe set probe_label = 'changed';")
+    doAssert r.ok, r.error
+    closePooledConnections()
+    # Not vacuous: on a hub of its own, the changed artifact's payloads
+    # differ from the first's.
+    let (other, otherOne, _) = freshHub("[]")
+    check other.ingest(otherOne, changed, approved).refusal == ""
+    check other.q(payloads) != first
+    check db.ingest(one, changed, approved).refusal == ""
+    check db.q("SELECT count() FROM carried_extension_rows FINAL") == "4"
+    check db.q(payloads) == first
+
   test "a registry claiming another version over the approved ladder":
     # The ladder's digest covers the steps up to the version a store
     # declared, so only a forged registry row separates the two: the
@@ -160,6 +188,24 @@ suite "extension rows on the hub":
     check db.q("SELECT count() FROM ext_probe") == "0"
     check db.q("SELECT count() FROM carried_extension_rows WHERE " &
       "extension_id = 'probe'") == "4"
+
+  test "an approved row its table cannot hold refuses, inserting nothing":
+    # The merge never types extension rows, so the hub's own encoding is
+    # what refuses this one; every table is encoded before any is inserted.
+    let (db, one, approved) = freshHub(listOf("probe", 1, probeSteps()))
+    let a = buildArtifacts(dir / "a", probeSpec("host-one"))[0]
+    let path = dir / "mistyped.sqlite"
+    copyFile(a, path)
+    let r = runSqlite(path, "pragma foreign_keys = off; update ext_probe " &
+      "set probe_count = 'abc' where rowid = (select min(rowid) from " &
+      "ext_probe);")
+    doAssert r.ok, r.error
+    closePooledConnections()
+    let refused = db.ingest(one, path, approved)
+    check refused.refusal == "refused-malformed"
+    check "probe_count" in refused.detail
+    for table in ["hosts", "executions", "ext_probe"]:
+      check db.q("SELECT count() FROM " & table) == "0"
 
   test "approved rows are bound and their executions must exist":
     let (db, one, approved) = freshHub(listOf("probe", 1, probeSteps()))

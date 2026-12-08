@@ -7,9 +7,11 @@
 ##   every event with its fleet name and owner's name. THE POSITIVE CONTROL.
 ## * A row stored twice (a resend the anti-join missed, a merge not yet
 ##   run) is read once. Mutation: a view not reading FINAL.
-## * `v_owners` groups a Windows owner by `owner_uid` across hosts, with its
-##   newest name, and keeps every other owner per host. Mutations: Windows
-##   owners kept per host; every owner grouped by `owner_uid`.
+## * `v_owners` groups a Windows owner by `owner_uid` across hosts and keeps
+##   every other owner per host; a name is shown only when every host
+##   agrees, each host's own beside it, so no host renames another's owner.
+##   Mutations: Windows owners kept per host; every owner grouped by
+##   `owner_uid`; the newest name across hosts taken.
 ## * After a rebind the retired id keeps its fleet name, not current.
 ##   Mutation: former ids left out of `v_fleet_names`.
 ##
@@ -93,7 +95,17 @@ suite "the fleet store's views":
       "ORDER BY owner_key") ==
       "host-one:2001\t" & shipped & "\t1\t['host-one']\t['one']\n" &
       "host-two:2001\t" & shipped & "\t1\t['host-two']\t['two']\n" &
-      "sid:777\talice-b\t3\t['host-one','host-two']\t['one','two']"
+      "sid:777\t\\N\t3\t['host-one','host-two']\t['one','two']"
+    # Each host's own name, and no host's name taken for the others', even
+    # one shipped as renamed far in the future.
+    check q("SELECT names FROM v_owners WHERE owner_key = 'sid:777'") ==
+      "[('one','alice'),('two','alice-b')]"
+    discard db.execute("INSERT INTO users (host_id, owner_uid, " &
+      "principal_kind, principal, name, first_seen_at_unix_millis, " &
+      "name_updated_at_unix_millis) VALUES " &
+      "('host-two', 777, 'sid', 'redacted-2', 'alice', 4, 9)")
+    check q("SELECT name FROM v_owners WHERE owner_key = 'sid:777'") ==
+      "alice"
 
   test "a retired host id keeps its fleet name":
     db.rebindHost("one", "host-one-b", Now + 1)

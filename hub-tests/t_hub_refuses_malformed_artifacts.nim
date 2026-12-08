@@ -16,6 +16,11 @@
 ##   `sqlite_master` allow-list check removed.
 ## * A reference to a row neither in the artifact nor in the hub: 422
 ##   `refused-reference`. Mutation: the merge's refusal ignored.
+## * A value its column cannot hold (`'abc'` in an `integer` column, which a
+##   non-STRICT table keeps): 422 `refused-malformed`, before anything is
+##   inserted, never a `503` the host would retry forever. Mutations: the
+##   value's kind not checked against the column; tables inserted as they
+##   are encoded.
 ## * A well-formed artifact through the same path: 200. THE POSITIVE
 ##   CONTROL, so the refusals are the cases', not the path's.
 ##
@@ -57,6 +62,10 @@ suite "the hub refuses malformed artifacts":
       ("missing reference", variant(a, dir / "orphan.sqlite",
         "pragma foreign_keys = off; delete from runs;"), 422,
         "refused-reference", 0, 0),
+      ("a value its column cannot hold", variant(a, dir / "mistyped.sqlite",
+        "update executions set duration_millis = 'abc' where rowid = " &
+        "(select min(rowid) from executions);"), 422, "refused-malformed", 0,
+        0),
       ("over the compressed limit", a, 413, "refused-too-large", 1000, 0),
       ("over the decompressed limit", a, 413, "refused-too-large", 0,
         getFileSize(a) - 1),

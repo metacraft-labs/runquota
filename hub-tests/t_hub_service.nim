@@ -151,6 +151,7 @@ suite "the hub's HTTP surface":
         ("counters", "application/zstd", "executions=-1", body),
         ("counters twice", "application/zstd", "runs=1,runs=2", body),
         ("counters name", "application/zstd", "runs;drop=1", body),
+        ("counters table", "application/zstd", "no_such_table=1", body),
         ("not a frame", "application/zstd", "", readFile(a))]:
       checkpoint name
       let r = service.handleIngest("Bearer " & tokens[0], contentType,
@@ -158,7 +159,7 @@ suite "the hub's HTTP surface":
       check r.status == 422
       check parseJson(r.body)["outcome"].getStr == "refused-malformed"
     check service.ch.execute("SELECT count() FROM ingest_batches WHERE " &
-      "outcome = 'refused-malformed'").strip() == "5"
+      "outcome = 'refused-malformed'").strip() == "6"
     check service.ch.execute("SELECT count() FROM executions").strip() == "0"
     # The charset parameter and the header's case do not matter.
     check service.handleIngest("bearer " & tokens[0],

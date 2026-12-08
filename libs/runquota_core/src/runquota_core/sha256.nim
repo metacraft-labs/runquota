@@ -51,72 +51,115 @@ const roundConstants: array[64, uint32] = [
 proc rotr(x: uint32; n: uint32): uint32 {.inline.} =
   (x shr n) or (x shl (32'u32 - n))
 
+type
+  Sha256* = object
+    ## A running SHA-256: `initSha256`, any number of `update`s, then
+    ## `finishHex`. No `ref`, so the static client may use it too.
+    state: array[8, uint32]
+    pending: array[64, char]
+    pendingLen: int
+    length: uint64
+      ## Bytes given to `update` so far.
+
+proc compress(state: var array[8, uint32]; data: openArray[char]) =
+  ## One 64-byte block into `state` (FIPS 180-4, 6.2.2).
+  var schedule: array[64, uint32]
+  for i in 0 ..< 16:
+    let base = i * 4
+    schedule[i] =
+      (uint32(byte(data[base])) shl 24) or
+      (uint32(byte(data[base + 1])) shl 16) or
+      (uint32(byte(data[base + 2])) shl 8) or
+      uint32(byte(data[base + 3]))
+  for i in 16 ..< 64:
+    let s0 = rotr(schedule[i - 15], 7) xor rotr(schedule[i - 15], 18) xor
+      (schedule[i - 15] shr 3'u32)
+    let s1 = rotr(schedule[i - 2], 17) xor rotr(schedule[i - 2], 19) xor
+      (schedule[i - 2] shr 10'u32)
+    schedule[i] = schedule[i - 16] + s0 + schedule[i - 7] + s1
+
+  var a = state[0]
+  var b = state[1]
+  var c = state[2]
+  var d = state[3]
+  var e = state[4]
+  var f = state[5]
+  var g = state[6]
+  var h = state[7]
+
+  for i in 0 ..< 64:
+    let s1 = rotr(e, 6) xor rotr(e, 11) xor rotr(e, 25)
+    let choose = (e and f) xor ((not e) and g)
+    let temp1 = h + s1 + choose + roundConstants[i] + schedule[i]
+    let s0 = rotr(a, 2) xor rotr(a, 13) xor rotr(a, 22)
+    let majority = (a and b) xor (a and c) xor (b and c)
+    let temp2 = s0 + majority
+    h = g
+    g = f
+    f = e
+    e = d + temp1
+    d = c
+    c = b
+    b = a
+    a = temp1 + temp2
+
+  state[0] += a
+  state[1] += b
+  state[2] += c
+  state[3] += d
+  state[4] += e
+  state[5] += f
+  state[6] += g
+  state[7] += h
+
+proc initSha256*(): Sha256 =
+  Sha256(state: [
+    0x6a09e667'u32, 0xbb67ae85'u32, 0x3c6ef372'u32, 0xa54ff53a'u32,
+    0x510e527f'u32, 0x9b05688c'u32, 0x1f83d9ab'u32, 0x5be0cd19'u32])
+
+proc update*(ctx: var Sha256; data: openArray[char]) =
+  ## Hashes `data` after everything given before.
+  ctx.length += uint64(data.len)
+  var i = 0
+  if ctx.pendingLen > 0:
+    while i < data.len and ctx.pendingLen < 64:
+      ctx.pending[ctx.pendingLen] = data[i]
+      inc ctx.pendingLen
+      inc i
+    if ctx.pendingLen < 64:
+      return
+    compress(ctx.state, ctx.pending)
+    ctx.pendingLen = 0
+  while i + 64 <= data.len:
+    compress(ctx.state, data.toOpenArray(i, i + 63))
+    i += 64
+  while i < data.len:
+    ctx.pending[ctx.pendingLen] = data[i]
+    inc ctx.pendingLen
+    inc i
+
+proc finishHex*(ctx: var Sha256): string =
+  ## The lowercase hex digest of everything given to `update`. The context
+  ## is spent.
+  let bitLength = ctx.length * 8'u64
+  var tail: array[72, char]
+  tail[0] = '\x80'
+  # Padding to 56 bytes past a block boundary, then the 64-bit length.
+  let padding = (if ctx.pendingLen < 56: 56 - ctx.pendingLen
+                 else: 120 - ctx.pendingLen)
+  for shiftIndex in 0 ..< 8:
+    tail[padding + shiftIndex] = char((bitLength shr
+      (uint64(7 - shiftIndex) * 8'u64)) and 0xff'u64)
+  let savedLength = ctx.length
+  ctx.update(tail.toOpenArray(0, padding + 7))
+  ctx.length = savedLength
+  doAssert ctx.pendingLen == 0
+  result = newStringOfCap(64)
+  for word in ctx.state:
+    result.add(toHex(word, 8).toLowerAscii)
+
 proc sha256Hex*(data: string): string =
   ## Lowercase hex digest of ``data``.
-  var state: array[8, uint32] = [
-    0x6a09e667'u32, 0xbb67ae85'u32, 0x3c6ef372'u32, 0xa54ff53a'u32,
-    0x510e527f'u32, 0x9b05688c'u32, 0x1f83d9ab'u32, 0x5be0cd19'u32]
-
-  var message = data
-  let bitLength = uint64(data.len) * 8'u64
-  message.add('\x80')
-  while message.len mod 64 != 56:
-    message.add('\0')
-  for shiftIndex in countdown(7, 0):
-    message.add(char((bitLength shr (uint64(shiftIndex) * 8'u64)) and 0xff'u64))
-
-  var schedule: array[64, uint32]
-  var offset = 0
-  while offset < message.len:
-    for i in 0 ..< 16:
-      let base = offset + i * 4
-      schedule[i] =
-        (uint32(byte(message[base])) shl 24) or
-        (uint32(byte(message[base + 1])) shl 16) or
-        (uint32(byte(message[base + 2])) shl 8) or
-        uint32(byte(message[base + 3]))
-    for i in 16 ..< 64:
-      let s0 = rotr(schedule[i - 15], 7) xor rotr(schedule[i - 15], 18) xor
-        (schedule[i - 15] shr 3'u32)
-      let s1 = rotr(schedule[i - 2], 17) xor rotr(schedule[i - 2], 19) xor
-        (schedule[i - 2] shr 10'u32)
-      schedule[i] = schedule[i - 16] + s0 + schedule[i - 7] + s1
-
-    var a = state[0]
-    var b = state[1]
-    var c = state[2]
-    var d = state[3]
-    var e = state[4]
-    var f = state[5]
-    var g = state[6]
-    var h = state[7]
-
-    for i in 0 ..< 64:
-      let s1 = rotr(e, 6) xor rotr(e, 11) xor rotr(e, 25)
-      let choose = (e and f) xor ((not e) and g)
-      let temp1 = h + s1 + choose + roundConstants[i] + schedule[i]
-      let s0 = rotr(a, 2) xor rotr(a, 13) xor rotr(a, 22)
-      let majority = (a and b) xor (a and c) xor (b and c)
-      let temp2 = s0 + majority
-      h = g
-      g = f
-      f = e
-      e = d + temp1
-      d = c
-      c = b
-      b = a
-      a = temp1 + temp2
-
-    state[0] += a
-    state[1] += b
-    state[2] += c
-    state[3] += d
-    state[4] += e
-    state[5] += f
-    state[6] += g
-    state[7] += h
-    offset += 64
-
-  result = newStringOfCap(64)
-  for word in state:
-    result.add(toHex(word, 8).toLowerAscii)
+  var ctx = initSha256()
+  ctx.update(data)
+  ctx.finishHex()

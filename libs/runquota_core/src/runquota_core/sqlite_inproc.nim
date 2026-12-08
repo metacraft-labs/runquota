@@ -141,6 +141,7 @@ const
   SQLITE_OPEN_READWRITE = 0x00000002.cint
   SQLITE_OPEN_CREATE = 0x00000004.cint
   SQLITE_OPEN_FULLMUTEX = 0x00010000.cint
+  SQLITE_OPEN_URI = 0x00000040.cint
   busyTimeoutMillis = 5000.cint
 
 let SQLITE_TRANSIENT = cast[pointer](-1)
@@ -1246,3 +1247,59 @@ proc runReadOnlyScript*(path, sql: string): SqlOutcome {.gcsafe.} =
     var output = ""
     result = execScript(db, sql, output)
     result.output = output
+
+proc uriPath(path: string): string =
+  ## `path` as the path of a `file:` URI (https://www.sqlite.org/uri.html):
+  ## the characters a URI gives meaning to are percent-encoded.
+  for c in path:
+    case c
+    of '%': result.add("%25")
+    of '?': result.add("%3f")
+    of '#': result.add("%23")
+    else: result.add(c)
+
+proc runScriptReadingUntrusted*(path, untrusted, alias, sql: string):
+    SqlOutcome {.gcsafe.} =
+  ## Runs the caller's own `sql` against `path`, a file the caller owns, with
+  ## `untrusted`, a file nobody vouches for, attached as `alias` READ-ONLY
+  ## (`mode=ro`), so the script can copy out of it and never write it. The
+  ## connection is defensive and does not trust any schema
+  ## (`SQLITE_DBCONFIG_DEFENSIVE`, `SQLITE_DBCONFIG_TRUSTED_SCHEMA` off), as
+  ## `runReadOnlyScript`'s is. `sql` may attach further files of the
+  ## caller's own. Not pooled.
+  {.cast(gcsafe).}:
+    if not libraryLoaded:
+      return SqlOutcome(ok: false, error: sqliteLibraryReport())
+    if not fileExists(untrusted):
+      return SqlOutcome(ok: false, error: "no such file: " & untrusted)
+    var db: Db = nil
+    let rc = sqlOpen(cstring(path), addr db, SQLITE_OPEN_READWRITE or
+      SQLITE_OPEN_CREATE or SQLITE_OPEN_FULLMUTEX or SQLITE_OPEN_URI, nil)
+    if rc != SQLITE_OK:
+      result = failure(db, "cannot open " & path)
+      if not db.isNil:
+        discard sqlClose(db)
+      return
+    defer: discard sqlClose(db)
+    discard sqlExtendedResultCodes(db, 1)
+    var applied: cint = -1
+    if sqlDbConfig(db, SQLITE_DBCONFIG_DEFENSIVE, 1.cint, addr applied) !=
+        SQLITE_OK or applied != 1:
+      return SqlOutcome(ok: false,
+        error: "SQLite refused SQLITE_DBCONFIG_DEFENSIVE")
+    applied = -1
+    if sqlDbConfig(db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0.cint,
+        addr applied) != SQLITE_OK or applied != 0:
+      return SqlOutcome(ok: false,
+        error: "SQLite refused SQLITE_DBCONFIG_TRUSTED_SCHEMA off")
+    var output = ""
+    let attached = execScript(db, "attach database " &
+      "'" & ("file:" & uriPath(untrusted) & "?mode=ro").replace("'", "''") &
+      "' as " &
+      alias & ";", output)
+    if not attached.ok:
+      return attached
+    output = ""
+    result = execScript(db, sql, output)
+    result.output = output
+

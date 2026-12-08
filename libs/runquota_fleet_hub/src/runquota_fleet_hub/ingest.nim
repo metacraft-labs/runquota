@@ -138,6 +138,20 @@ proc count(path, table: string): int =
     quoteIdentifier(table) & ";").output.strip())
   except ValueError: -1
 
+proc fileDigest(path: string): string =
+  ## The file's SHA-256, read a MiB at a time rather than whole: an
+  ## artifact may be the decompressed limit's 512 MiB.
+  var ctx = initSha256()
+  var file = open(path)
+  defer: file.close()
+  var buffer = newString(1024 * 1024)
+  while true:
+    let n = file.readBuffer(addr buffer[0], buffer.len)
+    if n <= 0:
+      break
+    ctx.update(buffer.toOpenArray(0, n - 1))
+  "sha256:" & ctx.finishHex()
+
 proc columnIndex(columns: seq[HubColumn]; name: string): int =
   for i, c in columns:
     if c.name == name:
@@ -196,8 +210,11 @@ proc refusalOf(report: MergeReport): string =
   of moRefusedNoHostDimension: "refused-no-host-dimension"
   of moRefusedLadderConflict: "refused-ladder-conflict"
   of moFailed:
+    # The merge runs on the hub's own scratch files over the hub's rows and
+    # the artifact's, so a failure it reports is the artifact's: a resend
+    # fails the same way, and a 4xx tells the host so.
     if "FOREIGN KEY" in report.detail.toUpperAscii: referenceRefusal
-    else: internalFailure
+    else: copyFailedRefusal
   else: copyFailedRefusal
 
 proc ingestArtifact*(ch: ClickHouse; host: RegisteredHost;
@@ -217,13 +234,16 @@ proc ingestArtifact*(ch: ClickHouse; host: RegisteredHost;
   var batch = IngestBatch(fleetName: host.fleetName, hostId: host.hostId,
     receivedAtUnixMillis: nowUnixMillis, artifactBytes: max(size, 0))
   proc refuse(reason, detail: string): IngestResult =
-    batch.outcome = reason
-    ch.recordBatch(batch)
+    # The hub's own failure is not the artifact's, and is not recorded
+    # (the wire contract): the host resends after its backoff.
+    if reason != internalFailure:
+      batch.outcome = reason
+      ch.recordBatch(batch)
     IngestResult(refusal: reason, detail: detail, digest: batch.digest)
 
   let check = checkArtifact(artifactPath)
   if check.refusal != arTooLarge and size >= 0:
-    batch.digest = "sha256:" & sha256Hex(readFile(artifactPath))
+    batch.digest = fileDigest(artifactPath)
   batch.formatVersion = check.version
   if check.refusal != arAccepted:
     return refuse($check.refusal, check.detail)
@@ -277,84 +297,103 @@ proc ingestArtifact*(ch: ClickHouse; host: RegisteredHost;
   if refusal.len > 0:
     return refuse(refusal, report.detail)
 
-  # The approved extensions' rows, each with its execution's start: from
-  # the copy, else from the store; one found in neither refuses the
-  # artifact here, before step 4 inserts anything.
-  var extensionRows: seq[HubRows] = @[]
-  for a in copy.approvedExtensions:
-    let shipped = HubTable(name: a.table.name, key: a.table.key,
-      columns: sqliteColumns(a.table))
-    let rows = readSqliteRows(copy.approvedPath, shipped)
-    let executions = byName["executions"]
-    let keys = keysOf(copy.approvedPath, a.table.name, a.table.key,
-      executions.key, executions)
-    var started = initTable[string, SqlValue]()
-    let startedAt = sqliteColumns(executions).columnIndex(startedAtColumn)
-    let keyAt = [sqliteColumns(executions).columnIndex(keyHostColumn),
-      sqliteColumns(executions).columnIndex(keyExecutionColumn)]
-    for source in [readSqliteRows(copy.path, executions),
-                   ch.fetchRows(executions, keys)]:
-      for row in source.rows:
-        started[rowKey(@[row[keyAt[0]], row[keyAt[1]]])] = row[startedAt]
-    var table = a.table
-    for c in table.columns.mitems:
-      c.hubOnly = false
-    var withStart = HubRows(table: table)
-    let rowKeyAt = [shipped.columns.columnIndex(keyHostColumn),
-      shipped.columns.columnIndex(keyExecutionColumn)]
-    for row in rows.rows:
-      let key = rowKey(@[row[rowKeyAt[0]], row[rowKeyAt[1]]])
-      if not started.hasKey(key):
-        return refuse(referenceRefusal, a.extensionId &
-          ": a row whose execution is neither in the artifact nor stored")
-      withStart.rows.add(row & started[key])
-    extensionRows.add(withStart)
+  # Step 4. Every table's new rows are worked out and ENCODED first, so a
+  # value that does not fit its column (`encodeRows`) refuses the artifact
+  # before anything is inserted; then they are inserted, parents first.
+  var pending: seq[(EncodedRows, TableCount)] = @[]
+  try:
+    # The approved extensions' rows, each with its execution's start: from
+    # the copy, else from the store; one found in neither refuses the
+    # artifact here, before anything is inserted.
+    var extensionRows: seq[HubRows] = @[]
+    for a in copy.approvedExtensions:
+      let shipped = HubTable(name: a.table.name, key: a.table.key,
+        columns: sqliteColumns(a.table))
+      let rows = readSqliteRows(copy.approvedPath, shipped)
+      let executions = byName["executions"]
+      let keys = keysOf(copy.approvedPath, a.table.name, a.table.key,
+        executions.key, executions)
+      var started = initTable[string, SqlValue]()
+      let startedAt = sqliteColumns(executions).columnIndex(startedAtColumn)
+      let keyAt = [sqliteColumns(executions).columnIndex(keyHostColumn),
+        sqliteColumns(executions).columnIndex(keyExecutionColumn)]
+      for source in [readSqliteRows(copy.path, executions),
+                     ch.fetchRows(executions, keys)]:
+        for row in source.rows:
+          started[rowKey(@[row[keyAt[0]], row[keyAt[1]]])] = row[startedAt]
+      var table = a.table
+      for c in table.columns.mitems:
+        c.hubOnly = false
+      var withStart = HubRows(table: table)
+      let rowKeyAt = [shipped.columns.columnIndex(keyHostColumn),
+        shipped.columns.columnIndex(keyExecutionColumn)]
+      for row in rows.rows:
+        let key = rowKey(@[row[rowKeyAt[0]], row[rowKeyAt[1]]])
+        if not started.hasKey(key):
+          return refuse(referenceRefusal, a.extensionId &
+            ": a row whose execution is neither in the artifact nor stored")
+        withStart.rows.add(row & started[key])
+      extensionRows.add(withStart)
 
-  # Step 4.
-  for i, name in storedTables():
-    let table = byName[name]
-    var fresh = HubRows(table: table)
-    if name == carriedExtensionTable:
-      let carried = readSqliteRows(copy.path, table)
-      let keys = keysOf(copy.path, name, sqliteKey(table), sqliteKey(table),
-        table)
+    for name in storedTables():
+      let table = byName[name]
+      var fresh = HubRows(table: table)
+      if name == carriedExtensionTable:
+        # By key, as the merge keeps the first row it was given under one.
+        let carried = readSqliteRows(copy.path, table)
+        let keyColumns = sqliteKey(table)
+        var keyAt: seq[int] = @[]
+        for k in keyColumns:
+          keyAt.add(sqliteColumns(table).columnIndex(k))
+        proc keyOf(row: seq[SqlValue]): string =
+          var key: seq[SqlValue] = @[]
+          for i in keyAt:
+            key.add(row[i])
+          rowKey(key)
+        let keys = keysOf(copy.path, name, keyColumns, keyColumns, table)
+        var held = initHashSet[string]()
+        for row in ch.fetchRows(table, keys).rows:
+          held.incl(keyOf(row))
+        for row in carried.rows:
+          if keyOf(row) notin held:
+            fresh.rows.add(row)
+      else:
+        for row in readSqliteRows(stage.path, table).rows:
+          if rowKey(row) notin before[name]:
+            fresh.rows.add(row)
+      let shipped = count(copy.path, name)
+      pending.add((encodeRows(fresh, [("host_id", host.hostId)]),
+        TableCount(table: name, inserted: fresh.rows.len,
+          skipped: max(shipped - fresh.rows.len, 0))))
+
+    for rows in extensionRows:
+      # The anti-join by key: a row the store holds under its key is
+      # skipped, as the merge keeps the first row it was given.
+      let keyAt = [rows.table.columns.columnIndex(keyHostColumn),
+        rows.table.columns.columnIndex(keyExecutionColumn)]
+      let keys = keysOf(copy.approvedPath, rows.table.name, rows.table.key,
+        rows.table.key, rows.table)
       var held = initHashSet[string]()
-      for row in ch.fetchRows(table, keys).rows:
-        held.incl(rowKey(row))
-      for row in carried.rows:
-        if rowKey(row) notin held:
+      var stored = rows.table
+      stored.columns.setLen(stored.columns.len - 1)
+      for row in ch.fetchRows(stored, keys).rows:
+        held.incl(rowKey(@[row[keyAt[0]], row[keyAt[1]]]))
+      var fresh = HubRows(table: rows.table)
+      for row in rows.rows:
+        if rowKey(@[row[keyAt[0]], row[keyAt[1]]]) notin held:
           fresh.rows.add(row)
-    else:
-      for row in readSqliteRows(stage.path, table).rows:
-        if rowKey(row) notin before[name]:
-          fresh.rows.add(row)
-    ch.insertRows(fresh, [("host_id", host.hostId)])
-    let shipped = count(copy.path, name)
-    result.tables.add(TableCount(table: name, inserted: fresh.rows.len,
-      skipped: max(shipped - fresh.rows.len, 0)))
+      pending.add((encodeRows(fresh), TableCount(table: rows.table.name,
+        inserted: fresh.rows.len, skipped: rows.rows.len - fresh.rows.len)))
+  except TransferError as error:
+    return refuse(copyFailedRefusal, "a value that does not fit its " &
+      "column: " & error.msg)
+
+  for i, (encoded, counted) in pending:
+    ch.insertEncoded(encoded)
+    result.tables.add(counted)
     if i == stopAfterTables:
       return IngestResult(refusal: interruptedRefusal, digest: batch.digest,
         tables: result.tables)
-
-  for rows in extensionRows:
-    # The anti-join by key: a row the store holds under its key is skipped,
-    # as the merge keeps the first row it was given.
-    let keyAt = [rows.table.columns.columnIndex(keyHostColumn),
-      rows.table.columns.columnIndex(keyExecutionColumn)]
-    let keys = keysOf(copy.approvedPath, rows.table.name, rows.table.key,
-      rows.table.key, rows.table)
-    var held = initHashSet[string]()
-    var stored = rows.table
-    stored.columns.setLen(stored.columns.len - 1)
-    for row in ch.fetchRows(stored, keys).rows:
-      held.incl(rowKey(@[row[keyAt[0]], row[keyAt[1]]]))
-    var fresh = HubRows(table: rows.table)
-    for row in rows.rows:
-      if rowKey(@[row[keyAt[0]], row[keyAt[1]]]) notin held:
-        fresh.rows.add(row)
-    ch.insertRows(fresh, [])
-    result.tables.add(TableCount(table: rows.table.name,
-      inserted: fresh.rows.len, skipped: rows.rows.len - fresh.rows.len))
 
   # Step 5.
   batch.outcome = acceptedOutcome
