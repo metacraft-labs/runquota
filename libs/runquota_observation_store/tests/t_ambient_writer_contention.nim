@@ -130,15 +130,30 @@ when defined(macosx):
         for key, value in envPairs():
           childEnv[key] = value
         childEnv["RUNQUOTA_TEST_BACKGROUND_CADENCE"] = "1"
+        # THE CHILD'S DEADLINE IS A WEDGE BOUND, NOT A SPEED REQUIREMENT.
+        # What this case asserts is in the child's own checks: ticks at the
+        # 50 ms cadence across a measured window, bounded overflow, every
+        # sample settled. None of them depends on how long the child takes
+        # overall. Under background policy on a loaded host the child is
+        # throttled as a whole -- process start, the sqlite3 lock holder, the
+        # setup waits -- and a 15 s deadline killed it (exit 137) before its
+        # first case reported, at load 10 to 17 on a 10-CPU Mac, while the
+        # same binary passed unloaded. The deadline only has to stop a child
+        # that never finishes, well inside the runner's per-test bound.
+        const ChildDeadlineMillis = 180_000
         let child = startProcess(getAppFilename(),
           env = childEnv, options = {poStdErrToStdOut})
         defer: child.close()
-        let code = child.waitForExit(15000)
+        let started = getMonoTime()
+        let code = child.waitForExit(ChildDeadlineMillis)
         if code == -1:
           child.kill()
           discard child.waitForExit()
         let output = child.outputStream.readAll()
         echo output
+        checkpoint "background child exit " & $code & " after " &
+          $(getMonoTime() - started).inMilliseconds & " ms (deadline " &
+          $ChildDeadlineMillis & " ms)"
         check code == 0
         check output.count("[OK]") == 3
 

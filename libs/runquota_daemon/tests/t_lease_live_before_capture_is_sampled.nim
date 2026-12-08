@@ -70,12 +70,24 @@ when defined(linux) or defined(macosx):
       require ambientSamplerActive()
       check ambientLiveLeaseCount() == 1
       # And the run is sampled: the window a finish would be judged on holds
-      # samples (at 20 ms cadence, 400 ms leaves room for a slow first tick).
+      # samples. The cadence is 20 ms, but WHEN the first tick lands is up to
+      # the scheduler: on a loaded host (macOS at load 10 on 10 CPUs) a fixed
+      # 400 ms wait saw none. So the window stays open until a sample arrives
+      # or the deadline passes. That bounds a wait, not the behaviour: with
+      # the republish dropped the sampler never sees a live lease and takes no
+      # sample however long the window stays open, so the mutation still
+      # fails, just after the deadline instead of after 400 ms.
+      const SampleDeadlineMillis = 15_000
       let since = unixMillisNow()
-      sleep(400)
       var busy = 0.0
-      let samples = meanHostCpuBusyPct(since, unixMillisNow(), busy)
-      checkpoint "samples in the window: " & $samples
+      var samples = 0
+      while true:
+        sleep(20)
+        samples = meanHostCpuBusyPct(since, unixMillisNow(), busy)
+        if samples > 0 or unixMillisNow() - since >= SampleDeadlineMillis:
+          break
+      checkpoint "samples in the window: " & $samples & " after " &
+        $(unixMillisNow() - since) & " ms"
       check samples > 0
 
 when not (defined(linux) or defined(macosx)):
