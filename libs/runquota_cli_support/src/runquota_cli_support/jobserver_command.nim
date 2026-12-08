@@ -1709,16 +1709,22 @@ proc acquireBridgeLease(session: var RunQuotaSession;
   false
 
 when defined(linux):
-  const TokenWaitChannels = ["pipe_read", "pipe_wait", "pipe_wait_readable",
-    "do_select", "core_sys_select", "do_sys_poll", "do_poll", "ep_poll",
-    "do_epoll_wait"]
+  const TokenWaitChannels = ["anon_pipe_read", "pipe_read", "pipe_wait",
+    "pipe_wait_readable", "poll_schedule_timeout", "do_select",
+    "core_sys_select", "do_sys_poll", "do_poll", "ep_poll", "do_epoll_wait"]
     ## The kernel functions a thread sleeps in (`/proc/<pid>/task/<tid>/wchan`)
-    ## while it waits to read a pipe: a blocking `read` (`pipe_read` and
-    ## `pipe_wait` before Linux 5.x's `pipe_wait_readable`), `select`/`pselect`
-    ## (GNU make's jobserver wait), `poll`/`ppoll` (cargo's `jobserver`
-    ## crate, ninja) and `epoll_wait`. A name may carry a compiler suffix
-    ## (`do_poll.constprop.0`), so only the part before the first `.` is
-    ## compared.
+    ## while it waits to read a pipe: a blocking `read` (`anon_pipe_read`,
+    ## which Linux 6.18.55 reports for a read blocked on a FIFO such as the
+    ## jobserver's, as well as on an anonymous pipe; `pipe_read` on older
+    ## kernels, and `pipe_wait` before Linux 5.x's `pipe_wait_readable`),
+    ## `select`/`pselect` (GNU make's jobserver wait) and `poll`/`ppoll`
+    ## (cargo's `jobserver` crate, ninja), which Linux 6.18.55 reports as
+    ## `poll_schedule_timeout` for both and older kernels as `do_select`,
+    ## `core_sys_select`, `do_sys_poll` or `do_poll`, and `epoll_wait`
+    ## (`ep_poll`, `do_epoll_wait`). Each was read from a thread blocked on
+    ## a FIFO on 6.18.55. A name may carry a compiler suffix
+    ## (`poll_schedule_timeout.constprop.0`), so only the part before the
+    ## first `.` is compared.
   const MaxTreeProcesses = 4096
     ## A bound on how much of the command's tree one look walks, so a fork
     ## storm cannot make the bridge's poll arbitrarily slow.

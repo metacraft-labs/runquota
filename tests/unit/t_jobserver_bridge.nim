@@ -670,6 +670,12 @@ suite "giving unused width back":
   when defined(linux):
     test "a wait channel of 0 from a sleeping thread cannot be read":
       check classifyWait("pipe_read\n", "S") == waitOnPipe
+      # What Linux 6.18.55 reports for a thread blocked on the jobserver's
+      # FIFO, in a `read` and in `select`/`poll` (make, ninja): without them
+      # the bridge never sees a waiting reader there.
+      check classifyWait("anon_pipe_read", "S") == waitOnPipe
+      check classifyWait("poll_schedule_timeout.constprop.0", "S") ==
+        waitOnPipe
       check classifyWait("do_poll.constprop.0", "S") == waitOnPipe
       check classifyWait("do_nanosleep", "S") == waitNo
       # `0` from a running thread is no wait; from a sleeping one (no
