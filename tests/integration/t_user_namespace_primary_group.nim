@@ -34,9 +34,17 @@
 ##   catch that mutation where `/bin/sh` is bash (NixOS), which replaces
 ##   itself with the lone command of `sh -c` without being told to; the
 ##   `exec` is what holds for a shell that forks instead.
-## * `a_group_password_prompt_cannot_block` -- the hang the re-execution
-##   once had, for its whole 600 s bound and printing nothing, on GitHub's
-##   hosted `ubuntu-24.04` (CI run 47934361963): `sg` to a group whose
+## * `sg_is_started_by_its_own_name` -- the regression for the hang this
+##   test had on GitHub's hosted `ubuntu-24.04` (CI run 47934361963: its
+##   whole 600 s bound, printing nothing). There `/usr/bin/sg` is a symlink
+##   to `newgrp`, `hostTool` resolved it, and `newgrp <group> -c <command>`
+##   started a login shell reading the stdin pipe nobody wrote. The case
+##   recreates that layout in a directory of its own and checks that
+##   `hostTool` and `underPrimaryGroup` name `sg`, and that the program
+##   started through it sees the name `sg`. Mutation that fails it:
+##   `findExe` with its default `followSymlinks = true`.
+## * `a_group_password_prompt_cannot_block` -- the other way `sg` can wait
+##   without end: `sg` to a group whose
 ##   password it wants, started as `startProcess` starts it under a terminal,
 ##   is still waiting after 3 s (the negative control, proving the prompt is
 ##   real here), while the same `sg` through `runWithoutTerminal` exits
@@ -209,8 +217,32 @@ when defined(linux):
       check p.running
       check theirs != mine
 
+    test "sg_is_started_by_its_own_name":
+      # Debian's and Ubuntu's layout, recreated where it can be: `sg` a
+      # symlink to `newgrp`, one program that acts by the name it is started
+      # under. The stand-in `newgrp` prints that name.
+      let dir = createTempDir("runquota-sg-name-", "")
+      defer: removeDir(dir)
+      writeFile(dir / "newgrp", "#!/bin/sh\necho \"${0##*/}\"\n")
+      setFilePermissions(dir / "newgrp", {fpUserRead, fpUserWrite, fpUserExec})
+      createSymlink("newgrp", dir / "sg")
+      let path = getEnv("PATH")
+      putEnv("PATH", dir)
+      var found: string
+      var switched: tuple[command: seq[string], refused: string]
+      try:
+        found = hostTool("sg")
+        switched = underPrimaryGroup(mapAuto)
+      finally:
+        putEnv("PATH", path)
+      check found == dir / "sg"
+      check switched.refused == ""
+      check switched.command.len > 0 and switched.command[0] == dir / "sg"
+      let (code, output) = run([found])
+      check code == 0
+      check output.strip() == "sg"
+
     test "a_group_password_prompt_cannot_block":
-      # The hang this suite once hit on GitHub's hosted runner, recreated:
       # `sg` to a group whose password it wants, with a terminal to ask on
       # and stdin held open by a parent that never writes it.
       let script = hostTool("script")

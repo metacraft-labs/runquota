@@ -105,7 +105,18 @@ proc hostTool*(name: string): string =
   ## A host tool, from PATH or its usual place. `newuidmap` and `sg` must be
   ## the set-user-id ones the distribution installs (on NixOS,
   ## `/run/wrappers/bin`, which is on PATH).
-  result = findExe(name)
+  ##
+  ## The path is returned AS FOUND, never with its symlinks resolved. Shadow
+  ## installs `sg` as a symlink to `newgrp` (Debian and Ubuntu, and so
+  ## GitHub's hosted images: `/usr/bin/sg -> newgrp`), and the one binary
+  ## acts as `sg` only when started by that name. Started as `newgrp`,
+  ## `newgrp <group> -c <command>` ignores the command and starts a login
+  ## shell that reads its commands from stdin: with a pipe nobody writes
+  ## there, it waits for ever (the 600 s hang of
+  ## `t_user_namespace_primary_group` on the hosted runner), and with
+  ## `/dev/null` it exits 0 having run nothing. `findExe` follows symlinks
+  ## unless told not to.
+  result = findExe(name, followSymlinks = false)
   if result.len == 0 and fileExists("/usr/bin/" & name):
     result = "/usr/bin/" & name
 
@@ -162,15 +173,13 @@ proc runWithoutTerminal*(command: openArray[string]): int =
   ## password whenever shadow's membership check fails -- it reads members
   ## from `/etc/gshadow` where that exists, which an unprivileged test cannot
   ## read, so `/etc/group` cannot predict it. Shadow before 4.14 (Ubuntu
-  ## 24.04, and so GitHub's hosted images, ship 4.13) asks with glibc's
-  ## `getpass(3)`, which reads `/dev/tty` and, where the process has no
-  ## controlling terminal, falls back to stdin. A child of `startProcess`
-  ## holds a pipe there that nobody writes or closes, so the prompt waited
-  ## for the runner's bound, printing nothing. Later shadow
-  ## (`readpassphrase(3)` with `RPP_REQUIRE_TTY`) blocks the same way
-  ## wherever a terminal exists. With neither a terminal nor readable stdin
-  ## the prompt reads end-of-file and `sg` fails at once, which the caller
-  ## reports. See shadow's `src/newgrp.c` (`check_perms`) and
+  ## 24.04 ships 4.13) asks with glibc's `getpass(3)`, which reads `/dev/tty`
+  ## and, where the process has no controlling terminal, falls back to
+  ## stdin; a child of `startProcess` holds a pipe there that nobody writes
+  ## or closes. Later shadow (`readpassphrase(3)` with `RPP_REQUIRE_TTY`)
+  ## waits wherever a terminal exists. With neither a terminal nor readable
+  ## stdin the prompt reads end-of-file and `sg` fails at once, which the
+  ## caller reports. See shadow's `src/newgrp.c` (`check_perms`) and
   ## https://man7.org/linux/man-pages/man3/getpass.3.html.
   ##
   ## The child gives up the terminal with `TIOCNOTTY` rather than `setsid(2)`
