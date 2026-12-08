@@ -68,10 +68,13 @@ when defined(linux):
   import ../../benchmarks/lib/runquota_overhead_gate as gate
   import ../../benchmarks/lib/runquota_overhead_gate/process_cost
 
-  proc delegatedParent(): string =
+  proc delegatedParent(jail: string): string =
     ## The directory the gate makes its roots in: the parent of the default
-    ## root, resolved as the gate resolves it.
-    let default = resolveCgroupRoot("", readFile("/proc/self/cgroup"),
+    ## root, resolved as the gate resolves it, from the cgroup it runs in
+    ## (`jail`, a directory under `CgroupMountPoint`): its
+    ## `/proc/self/cgroup` is that cgroup's single cgroup v2 line.
+    let own = "0::/" & jail.relativePath(CgroupMountPoint) & "\n"
+    let default = resolveCgroupRoot("", own,
       int(getuid()), hostSwitchOn = true,
       agentScope = getEnv(AgentSessionScopeEnvVar).strip(), mayAsk = false)
     if default.usable: default.path.parentDir else: ""
@@ -205,23 +208,6 @@ when defined(linux):
     ## Start the gate on `run-64 --switch=<switch>`, wait until its
     ## `rootCount` roots exist (each arm's is made by its first launch) and
     ## `trigger` holds, send `sig`, and report what it left.
-    let parent = delegatedParent()
-    if parent.len == 0:
-      return
-    # A dead gate's root, which this run must sweep.
-    let stale = parent / (GateCgroupPrefix & $deadPid() & "-on.slice")
-    createDir(stale / "leaf")
-    defer: removeTree(stale)
-    # Short: the arms' sockets live in the scratch directory under it.
-    let tmp = "/tmp/rqgs-" & $getpid() & "-" & $sig & "-" & $trigger
-    createDir(tmp)
-    defer: removeDir(tmp)
-    let log = tmp & ".log"
-    defer: removeFile(log)
-    var argv = @[gateBinary, "--case=run-64", "--switch=" & switch,
-      "--cli=" & cliPath(), "--daemon=" & daemonPath(), "--max-rounds=200"]
-    if trigger == inRound:
-      argv.add("--action-turns=" & $InRoundTurns)
     # THE GATE RUNS IN A CGROUP OF THE TEST'S OWN, joined before it execs,
     # so every process it starts -- its daemons, a round's driver, the
     # launchers and their trees, reparented or not -- can be found and
@@ -241,6 +227,27 @@ when defined(linux):
       let left = removeTestRoot(jail, waitMillis = 10_000)
       if left.len > 0:
         echo left
+    # Where the gate makes its roots, resolved from the jail, the cgroup the
+    # gate runs in, not from this process's: under a limited, delegated unit
+    # (`systemd-run -p MemoryMax=... -p Delegate=yes`) the two differ, and a
+    # test looking in its own unit would never see the gate's roots.
+    let parent = delegatedParent(jail)
+    if parent.len == 0:
+      return
+    # A dead gate's root, which this run must sweep.
+    let stale = parent / (GateCgroupPrefix & $deadPid() & "-on.slice")
+    createDir(stale / "leaf")
+    defer: removeTree(stale)
+    # Short: the arms' sockets live in the scratch directory under it.
+    let tmp = "/tmp/rqgs-" & $getpid() & "-" & $sig & "-" & $trigger
+    createDir(tmp)
+    defer: removeDir(tmp)
+    let log = tmp & ".log"
+    defer: removeFile(log)
+    var argv = @[gateBinary, "--case=run-64", "--switch=" & switch,
+      "--cli=" & cliPath(), "--daemon=" & daemonPath(), "--max-rounds=200"]
+    if trigger == inRound:
+      argv.add("--action-turns=" & $InRoundTurns)
     argv = @[findExe("sh", followSymlinks = false), "-c",
       "echo $$ > \"$0/cgroup.procs\" && exec \"$@\"", jail] & argv
     let pid = spawnChild(argv, childEnv(tmp), getCurrentDir(), log)
