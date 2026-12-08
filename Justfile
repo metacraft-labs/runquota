@@ -23,6 +23,14 @@ test:
 
 t: test
 
+# THE FLEET HUB'S SUITE (hub-tests/): every test runs a real ClickHouse
+# server, so it runs in the `hub` dev shell, which carries one
+# (`nix develop .#hub --command just test-hub`). Without a server its tests
+# fail, naming what is missing; they never skip.
+test-hub:
+    mkdir -p test-logs
+    RUNQUOTA_TEST_ROOT=hub-tests bash scripts/run_tests.sh 2>&1 | tee test-logs/test-hub.log
+
 # THE SAME SUITE, COMPILED OPTIMISED. Not a nicety: a memory-ordering defect
 # is invisible at -O0, so a clause about release/acquire fences that only ever
 # ran under `just test` has asserted nothing. `RUNQUOTA_BUILD_MODE` is the

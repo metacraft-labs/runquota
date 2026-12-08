@@ -93,7 +93,12 @@
       };
 
       perSystem =
-        { pkgs, system, ... }:
+        {
+          pkgs,
+          system,
+          self',
+          ...
+        }:
         let
           hostState = import ./nix/host-state.nix;
           # THE DARWIN MODULE IS EVALUATED, NOT MERELY PARSED.
@@ -1032,6 +1037,18 @@
                 || echo "warning: the pre-commit hook was not installed; read the diagnostic above, then run 'bash scripts/install-git-hooks.sh \"\$(command -v pre-commit)\"' from this shell." >&2
             '';
           };
+
+          # THE FLEET HUB'S SHELL: the default shell plus a ClickHouse server
+          # for `just test-hub` (hub-tests/). Kept out of the default shell
+          # because ClickHouse's closure is about 1.4 GB, which every host and
+          # runner would otherwise fetch for a suite only the hub needs.
+          # ClickHouse refuses to start without a time-zone database, and NixOS
+          # has no /usr/share/zoneinfo, hence TZDIR.
+          devShells.hub = self'.devShells.default.overrideAttrs (old: {
+            nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.clickhouse ];
+            RUNQUOTA_CLICKHOUSE = "${pkgs.clickhouse}/bin/clickhouse";
+            TZDIR = "${pkgs.tzdata}/share/zoneinfo";
+          });
         };
     };
 }

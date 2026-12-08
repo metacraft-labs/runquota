@@ -27,6 +27,7 @@ Classes:
 | `build` | ci | `ci-reprobuild.yml` | | Cross-check of `repro build`, on every platform of that workflow. |
 | `test` | ci | `ci.yml` | | Linux x64, Linux ARM64 and macOS ARM64; `ci-reprobuild.yml` runs it too. |
 | `t` | alias | `test` | | |
+| `test-hub` | manual | | | The fleet hub's suite (`hub-tests/`), run as `nix develop .#hub --command just test-hub`: every test starts a real ClickHouse server, which only the `hub` dev shell carries (its closure is about 1.4 GB, so the default shell does not). No CI job runs it yet; one is to be added, on Linux x64, before the hub is deployed. Without a server its tests fail rather than skip. |
 | `test-release` | ci | `ci.yml` | | The suite compiled with `-d:release`, job `test-release`, on Linux x64 and Linux ARM64. A memory-ordering defect does not show at `-O0`, and ARM64 is the weakly ordered host. Runs in addition to `just test`. |
 | `lint` | ci | `ci.yml` | | |
 | `format` | tool | | | Rewrites sources. `just lint` checks the formatting. |
