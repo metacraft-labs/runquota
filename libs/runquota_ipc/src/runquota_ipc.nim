@@ -1,4 +1,7 @@
 import std/[net, nativesockets, os, strutils, times, monotimes]
+# Only these two: the rest of std/unicode (`strip`, `split`, ...) overloads
+# strutils' procs over `string` and makes their calls here ambiguous.
+from std/unicode import Rune, runes
 
 when defined(posix):
   import std/posix
@@ -513,8 +516,24 @@ const
     ## `sizeof(sockaddr_un.sun_path)`: 104 bytes on the BSD family (macOS),
     ## 108 on Linux. A path must be shorter than this by its NUL.
   windowsPipeNameLimit* = 256
-    ## The longest pipe name `CreateNamedPipeW` accepts, `\\.\pipe\`
-    ## included.
+    ## The longest pipe name `CreateNamedPipeW` accepts, in UTF-16 code
+    ## units (`pipeNameLength`), its `\\.\pipe\` or `\\?\pipe\` prefix
+    ## included: "the entire pipe name string can be up to 256 characters
+    ## long", and the W API's characters are WCHARs.
+    ## https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-createnamedpipea
+  pipeNamePrefixes = "the \\\\.\\pipe\\ or \\\\?\\pipe\\ prefix included"
+    ## How the refusals say what the bound counts.
+
+proc pipeNameLength*(name: string): int =
+  ## The length of `name` (UTF-8, as every Nim string here) in UTF-16 code
+  ## units, the unit `windowsPipeNameLimit` counts: one per character in
+  ## the Basic Multilingual Plane, two (a surrogate pair) per character
+  ## beyond it. `name.len` counts UTF-8 bytes, which refused a name of 200
+  ## Cyrillic letters (409 bytes, 209 code units) that Windows accepts. A
+  ## byte that does not start valid UTF-8 counts as one unit, as the one
+  ## replacement character the conversion to UTF-16 makes of it.
+  for rune in name.runes:
+    result += (if int32(rune) > 0xFFFF: 2 else: 1)
 
 type
   ClassEndpointError* = object of EndpointTrustError
@@ -575,9 +594,11 @@ proc classEndpointProblem*(path: string; kind: EndpointKind;
   case kind
   of endpointNamedPipe:
     let bound = if limit > 0: limit else: windowsPipeNameLimit
-    if path.len > bound:
-      return "the class pipe name " & path & " is " & $path.len &
-        " characters long, longer than the " & $bound & " a pipe name may be"
+    let length = pipeNameLength(path)
+    if length > bound:
+      return "the class pipe name " & path & " is " & $length &
+        " UTF-16 characters long, longer than the " & $bound &
+        " a pipe name may be (" & pipeNamePrefixes & ")"
   of endpointUnixSocket, endpointUnsupported:
     let bound = if limit > 0: limit else: unixSocketPathLimit
     if path.len >= bound:
@@ -2029,12 +2050,13 @@ proc requireFitsPipeName(path: string) =
   ## answers such a name with an error of its own, which a caller read as
   ## "nobody answered" and retried. The bound is the name's, so it is
   ## checked on every host, which also lets a test on any host hold the
-  ## rule.
-  if path.len > windowsPipeNameLimit:
+  ## rule. The length is in UTF-16 code units (`pipeNameLength`), not bytes.
+  let length = pipeNameLength(path)
+  if length > windowsPipeNameLimit:
     var error = newException(EndpointPathTooLongError,
-      "pipe name too long: " & path & " is " & $path.len &
-      " characters; a pipe name may be at most " & $windowsPipeNameLimit &
-      " characters, \\\\.\\pipe\\ included")
+      "pipe name too long: " & path & " is " & $length &
+      " UTF-16 characters; a pipe name may be at most " &
+      $windowsPipeNameLimit & " (" & pipeNamePrefixes & ")")
     error.errorCode = 206'i32 # Windows: ERROR_FILENAME_EXCED_RANGE
     raise error
 
