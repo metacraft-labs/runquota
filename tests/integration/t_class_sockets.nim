@@ -26,7 +26,14 @@
 ##   the cause from anything but the failed connect's own errno (every
 ##   Hello failure as "no answer") fails the first; reporting the class
 ##   socket as the failed path after the client went on to the shared one
-##   fails the second.
+##   fails the second. In that second case `runquota run` as the outsider
+##   refuses, naming the SHARED socket and its `EACCES`
+##   (`cannot use the RunQuota daemon at <shared>: class gpu refused,
+##   EACCES`), says the class has no socket of its own, and gives the
+##   missing-group hint for the shared socket, never "start the daemon".
+##   Mutation: `tryConnectDefault` reporting the refusal's `socketPath`
+##   (the absent class socket) and one hint for every cause, as it did
+##   before it read `failedEndpoint` and `cause`.
 ## * `class_socket_permitted_claim` -- a member of `ci` connects on
 ##   `class-ci.sock`, `HelloOk` there names `ci`, its session's group carries
 ##   class `ci` and its owner is the member's uid, and it is granted within
@@ -370,9 +377,17 @@ when defined(linux):
       host.daemon.close()
       host.daemon = nil
 
-  proc cliAs(host: Host; account: Account; args: openArray[string]):
+  proc cliAs(host: Host; account: Account; args: openArray[string];
+             extraEnv: openArray[(string, string)] = []):
       tuple[code: int, output: string] =
-    let process = startAs(account, host.bin / "runquota", args, host.clientEnv)
+    ## The shipped `runquota` CLI as `account`, with the clients'
+    ## environment and `extraEnv` on top; stderr merged into the output.
+    var env = host.clientEnv
+    if extraEnv.len > 0:
+      env = newStringTable(modeCaseSensitive)
+      for key, value in host.clientEnv: env[key] = value
+      for (key, value) in extraEnv: env[key] = value
+    let process = startAs(account, host.bin / "runquota", args, env)
     process.inputStream.close()
     let output = process.outputStream.readAll()
     let code = process.waitForExit()
@@ -517,6 +532,29 @@ when defined(linux):
     expect ("errno=" & $EACCES & " ") in whyShared, "it carries EACCES"
     expect whyShared.endsWith("failed=" & host.socket),
       "it names the shared socket as the path that failed"
+    # And RunQuota's own launcher decides from those fields: `runquota run`
+    # in the same case names the SHARED socket as the endpoint that refused
+    # and gives the missing-group hint, not "start a daemon" for a daemon
+    # that is running.
+    expect chmod(host.socket.cstring, Mode(0o600)) == 0,
+      "the shared socket can be made owner-only again"
+    let launched = host.cliAs(OutsiderAccount, ["run", "--", "true"],
+      [(ClassEnvVar, "gpu")])
+    discard chmod(host.socket.cstring, Mode(0o660))
+    echo "  outsider, runquota run, class gpu, shared socket 0600: " &
+      oneLine(launched.output)
+    expect launched.code == StrictRefusalExitCode,
+      "the launcher refuses and does not run the command"
+    expect ("cannot use the RunQuota daemon at " & host.socket &
+      ": class gpu refused, EACCES") in launched.output,
+      "the launcher names the shared socket and its EACCES"
+    expect ("does not carry the group that may connect to " & host.socket) in
+      launched.output, "the launcher gives the missing-group hint there"
+    expect ("The class has no socket of its own (" &
+      (host.run / "class-gpu.sock") & ")") in launched.output,
+      "the launcher says the class socket it looked for is absent"
+    expect "runquota daemon start" notin launched.output,
+      "the launcher does not tell it to start a daemon that is running"
 
   proc scenarioPermittedClaim() =
     var host = newHost("permit")

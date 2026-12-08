@@ -44,7 +44,24 @@
 ## * a class socket whose daemon answers the Hello with an RQSP `Error`:
 ##   `crcDaemonRefused` (treating every Hello failure as no answer fails it);
 ## * a link and a socket of another class (with the real daemon, in the
-##   second case): `crcUntrusted` and `crcWrongClass`.
+##   second case): `crcUntrusted` and `crcWrongClass`;
+## * a shared endpoint whose path does not fit `sun_path`, beside a class
+##   socket path that does: `crcPathTooLong` at the shared endpoint, no
+##   errno; and a class socket path that does not fit: `crcPathTooLong`,
+##   nothing tried. Mutation: the connect's own "socket path too long"
+##   (a `ValueError`, or an `OSError` with no code) read as `crcNoAnswer`,
+##   which a launcher retries, fails the first.
+##
+## THE LAUNCHER DECIDES FROM THE CAUSE AND NAMES THE PATH THAT FAILED
+## (`tryConnectDefault`, `failureHint`), in case "no class failure runs the
+## command unleased": with no daemon at all, `runquota run` names the SHARED
+## endpoint (`cannot use the RunQuota daemon at <shared>: class ci refused,
+## ENOENT`) and says the class has no socket of its own; a path too long
+## for the platform, of the class socket or of the shared endpoint, is told
+## to shorten the endpoint's directory and never to start a daemon; an
+## invalid class is told to name a valid one. Mutation: the launcher
+## reporting `socketPath` and one hint for every cause, as before, fails
+## each.
 ##
 ## The kernel's own denial, `crcKernelDenied` with `EACCES`, needs a second
 ## account and is in `t_class_sockets` (`class_refusal_says_why`).
@@ -215,6 +232,24 @@ when defined(posix):
         check silent.osError == 0
         discard posix.close(wedged)
         discard posix.unlink(ciSocket.cstring)
+        # A shared endpoint whose path does not fit `sun_path`, beside a
+        # class socket path that does: no class socket, so the client went
+        # to the shared endpoint and could not even form its address. That
+        # is not "no answer", which a launcher answers by starting a daemon
+        # and trying again.
+        let longShared = root / (repeat('s', 110) & ".sock")
+        prerequisite ciSocket.len < 100 and not fileExists(ciSocket),
+          "the class socket beside it fits, and there is none"
+        let tooLong = refusalOf("ci", longShared)
+        check tooLong.cause == "crcPathTooLong"
+        check tooLong.failedEndpoint == longShared
+        check tooLong.osError == 0
+        # A class socket path that does not fit: nothing was tried.
+        let deep = root / repeat('d', 60) / repeat('e', 40)
+        createDir(deep)
+        let deepClass = refusalOf(repeat('c', 40), deep / "rq.sock")
+        check deepClass.cause == "crcPathTooLong"
+        check deepClass.failedEndpoint == ""
         # A class socket whose daemon answers the Hello with an RQSP Error.
         let env = newStringTable(modeCaseSensitive)
         for key, value in envPairs(): env[key] = value
@@ -242,13 +277,31 @@ when defined(posix):
       let nothing = runWithClass(env, "ci")
       refused(nothing, "ci", root / "class-ci.sock")
       check "runquota daemon start" in nothing.output
+      # The launcher names the path whose connect failed: the shared
+      # endpoint, since there was no class socket to connect to.
+      check ("cannot use the RunQuota daemon at " & socket & ": class ci " &
+        "refused, ENOENT") in nothing.output
+      check "The class has no socket of its own" in nothing.output
       # An invalid class.
-      refused(runWithClass(env, "c i"), "c i", "")
+      let invalid = runWithClass(env, "c i")
+      refused(invalid, "c i", "")
+      check "Name a valid class in RUNQUOTA_CLASS" in invalid.output
       # A class socket path too long for the platform.
       let deep = root / repeat('d', 60) / repeat('e', 40)
       createDir(deep)
       let deepEnv = privateEnv(deep / "rq.sock")
-      refused(runWithClass(deepEnv, repeat('c', 40)), repeat('c', 40), "")
+      let deepRun = runWithClass(deepEnv, repeat('c', 40))
+      refused(deepRun, repeat('c', 40), "")
+      check "shorten the endpoint's directory" in deepRun.output
+      check "runquota daemon start" notin deepRun.output
+      # A shared endpoint too long for the platform, beside a class socket
+      # path that fits: refused, and not told to start a daemon that could
+      # never be reached there.
+      let longShared = root / (repeat('s', 110) & ".sock")
+      let longRun = runWithClass(privateEnv(longShared), "ci")
+      refused(longRun, "ci", longShared)
+      check "shorten the endpoint's directory" in longRun.output
+      check "runquota daemon start" notin longRun.output
       # A leftover class socket nobody listens on.
       let leftover = listenOn(root / "class-ci.sock")
       discard posix.close(leftover)
