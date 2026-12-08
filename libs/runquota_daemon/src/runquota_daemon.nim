@@ -799,6 +799,15 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
       let migrated = migrateLegacyObservationDb(legacyPath, dbPath)
       if migrated.len > 0:
         exposed = migrated
+    when defined(posix):
+      # A STORE ANOTHER ACCOUNT LEFT is renamed aside before the fresh one
+      # is created, rather than refused below (`setAsideStoreNotOwnedBy`).
+      if exposed.len == 0 and dbPath.len > 0:
+        let aside = setAsideStoreNotOwnedBy(dbPath, int(getuid()))
+        if aside.refusal.len > 0:
+          exposed = aside.refusal
+        elif aside.report.len > 0:
+          stderr.writeLine("runquotad: observation store: " & aside.report)
     if exposed.len == 0 and (parent.len == 0 or dirExists(parent)):
       let created = createStoreFile(dbPath)
       if created.len > 0:

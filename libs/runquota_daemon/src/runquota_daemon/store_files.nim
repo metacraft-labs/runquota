@@ -195,6 +195,83 @@ proc narrowStoreFiles*(path: string): string =
         ") and could not be restricted to the daemon's account"
   ""
 
+type StoreSetAside* = object
+  ## What `setAsideStoreNotOwnedBy` did. At most one field is non-empty.
+  refusal*: string
+    ## Why a store another account owns was left in place: capture stays
+    ## off, and this is the reason given.
+  report*: string
+    ## The line to log when it was set aside.
+
+proc setAsideStoreNotOwnedBy*(path: string; daemonUid: int): StoreSetAside =
+  ## A STORE ANOTHER ACCOUNT OWNS IS SET ASIDE, NOT REFUSED
+  ## (RunQuota-Observation-Store § Query Interface). An earlier daemon that
+  ## ran as another account -- a per-user daemon before the host-wide one --
+  ## leaves a store the host-wide daemon may not trust, and refusing it kept
+  ## capture off at every start, with only a root `chown` to clear it. So,
+  ## as the fleet spool does (`prepareFleetSpool`), what is not provably the
+  ## daemon's is renamed aside, never opened or deleted, and the caller then
+  ## creates a fresh store.
+  ##
+  ## Only when the store's directory is a real directory owned by
+  ## `daemonUid`: entries in a directory somebody else controls are not the
+  ## daemon's to rearrange, and the store is then left in place with the
+  ## reason in `refusal`. The `-wal` and `-shm` go first, so a journal is
+  ## never left beside the new store, where SQLite would replay it into
+  ## it. A name already taken, or a rename that fails, stops it there.
+  ##
+  ## Symbolic links are not handled here: `narrowStoreFiles` refuses them.
+  ## Nothing to do (no store, or every file the daemon's) returns both
+  ## fields empty. POSIX only; on Windows the store's DACL is what is set.
+  when defined(posix):
+    if path.len == 0:
+      return
+    var foreign = ""
+    var foreignUid = -1
+    for file in storeFiles(path):
+      var info: Stat
+      if lstat(file.cstring, info) != 0 or not S_ISREG(info.st_mode):
+        continue
+      if int(info.st_uid) != daemonUid and foreign.len == 0:
+        foreign = file
+        foreignUid = int(info.st_uid)
+    if foreign.len == 0:
+      return
+    let owned = foreign & " is owned by uid " & $foreignUid &
+      ", not by the daemon's account (uid " & $daemonUid & ")"
+    let dir = path.parentDir
+    var dirInfo: Stat
+    if lstat((if dir.len == 0: "." else: dir).cstring, dirInfo) != 0 or
+        not S_ISDIR(dirInfo.st_mode) or int(dirInfo.st_uid) != daemonUid:
+      result.refusal = owned & ", and its directory is not the daemon's, " &
+        "so it was left in place"
+      return
+    let aside = path & ".set-aside-" & $getTime().toUnix()
+    for suffix in ["-wal", "-shm", ""]:
+      let target = aside & suffix
+      if fileExists(target) or symlinkExists(target) or dirExists(target):
+        result.refusal = owned & ", and " & target & " already exists, " &
+          "so it was left in place"
+        return
+    for suffix in ["-wal", "-shm", ""]:
+      let source = path & suffix
+      var info: Stat
+      if lstat(source.cstring, info) != 0:
+        continue
+      # Within one directory `moveFile` is rename(2): the entry moves, a
+      # link is never followed, and nothing is copied.
+      try:
+        moveFile(source, aside & suffix)
+      except OSError as error:
+        result.refusal = owned & ", and " & source & " could not be " &
+          "renamed aside (" & error.msg.strip() & ")"
+        return
+    result.report = owned & "; set aside as " & aside &
+      ", and a new store is created in its place"
+  else:
+    discard path
+    discard daemonUid
+
 when defined(windows):
   ## THE DEFENSIVE BACKSTOP, NOT THE PRIMARY MECHANISM. `narrowStoreDirectory`
   ## is what keeps `-wal`/`-shm` narrow now: an inheritable DACL on the
