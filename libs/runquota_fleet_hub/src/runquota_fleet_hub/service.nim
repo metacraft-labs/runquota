@@ -196,6 +196,25 @@ proc handleIngest*(service: var HubService; authorization, contentType,
   if not parsePruned(unshippedPruned, pruned):
     return service.refuse(malformedRefusal,
       "unreadable " & prunedHeaderName & " header")
+  # An extension the hub has no table for is counted where its rows go,
+  # under `carried_extension_rows`, so a host cannot mint a label per name.
+  var approvedNames: seq[string] = @[]
+  for a in service.approved:
+    approvedNames.add(a.table.name)
+  var folded: seq[(string, int64)] = @[]
+  for (table, n) in pruned:
+    let key =
+      if table.startsWith(extensionTablePrefix) and table notin approvedNames:
+        carriedExtensionTable
+      else: table
+    var found = false
+    for entry in folded.mitems:
+      if entry[0] == key:
+        entry[1] += n
+        found = true
+    if not found:
+      folded.add((key, n))
+  pruned = folded
 
   var scratch = ""
   try:

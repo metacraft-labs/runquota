@@ -75,7 +75,8 @@ suite "the hub's HTTP surface":
     var service = freshService(tokens)
     let a = buildArtifacts(dir / "a", defaultSpec("host-one"))[0]
     let body = compressZstd(readFile(a))
-    let r = service.post(tokens[0], body, "executions=3, runs=1")
+    let r = service.post(tokens[0], body,
+      "executions=3, runs=1, ext_unknown=2, ext_other=3")
     check r.status == 200
     check r.contentType == "application/json"
     let answer = parseJson(r.body)
@@ -84,8 +85,10 @@ suite "the hub's HTTP surface":
     check answer["tables"]["executions"]["inserted"].getInt == 4
     check answer["tables"]["executions"]["skipped"].getInt == 0
     check service.ch.execute("SELECT rows_inserted['executions'], " &
-      "unshipped_pruned['executions'], unshipped_pruned['runs'] " &
-      "FROM ingest_batches FORMAT TSV").strip() == "4\t3\t1"
+      "unshipped_pruned['executions'], unshipped_pruned['runs'], " &
+      "unshipped_pruned['carried_extension_rows'], " &
+      "length(mapKeys(unshipped_pruned)) FROM ingest_batches FORMAT TSV").
+      strip() == "4\t3\t1\t5\t3"
     let metrics = service.handleMetrics().body
     check "runquota_hub_ingest_batches_total{host=\"one\"," &
       "outcome=\"accepted\"} 1" in metrics

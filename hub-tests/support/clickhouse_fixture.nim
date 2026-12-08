@@ -7,12 +7,18 @@
 ## A test that cannot start it FAILS, naming what is missing: the hub tests
 ## have no other way to observe what ClickHouse does with a request.
 ##
+## NO SERVER OUTLIVES ITS TEST. A test killed by the runner's timeout runs
+## no teardown, so every server lives under one directory per user, named
+## after the test's pid, with its own pid file, and each start first stops
+## the servers of test processes that are gone (`reapOrphans`). ClickHouse's
+## own watchdog is turned off, so the process a fixture holds is the server.
+##
 ## The config differs from the deployment's on purpose in two ways: one user,
 ## `hub`, with a password and loopback-only networks, and `system.query_log`
 ## enabled with a short flush interval, so a test can check what the query
 ## log keeps.
 
-import std/[net, os, osproc, random, strtabs, strutils, times]
+import std/[net, os, osproc, posix, random, strtabs, strutils, times]
 
 import runquota_fleet_hub/clickhouse
 
@@ -49,10 +55,48 @@ proc zoneinfoDir(): string =
     raise newException(IOError, "no time-zone database: set TZDIR (the " &
       "`hub` dev shell does)")
 
+proc serversRoot(): string =
+  ## One directory per user, the same in every shell (a dev shell's TMPDIR
+  ## is its own, so a later shell would not see an earlier one's servers).
+  result = "/tmp" / ("rq-hub-tests-" & $getuid())
+  createDir(result)
+  setFilePermissions(result, {fpUserRead, fpUserWrite, fpUserExec})
+
+proc alive(pid: int): bool =
+  pid > 0 and posix.kill(Pid(pid), 0) == 0
+
+proc reapOrphans() =
+  ## Stops the server of every test process that is gone, and removes its
+  ## directory.
+  for kind, path in walkDir(serversRoot()):
+    if kind != pcDir:
+      continue
+    let parts = path.extractFilename.split('-')
+    if parts.len != 2:
+      continue
+    var owner = 0
+    try: owner = parseInt(parts[0])
+    except ValueError: continue
+    if alive(owner):
+      continue
+    var server = 0
+    try: server = parseInt(readFile(path / "server.pid").strip())
+    except CatchableError: discard
+    if alive(server):
+      discard posix.kill(Pid(server), SIGTERM)
+      for _ in 0 ..< 50:
+        if not alive(server):
+          break
+        sleep(100)
+      if alive(server):
+        discard posix.kill(Pid(server), SIGKILL)
+    try: removeDir(path)
+    except OSError: discard
+
 proc startClickHouse*(): ClickHouseFixture =
   randomize()
-  let dir = getTempDir() / ("rq-hub-ch-" & $getCurrentProcessId() & "-" &
-    $rand(1_000_000))
+  reapOrphans()
+  let dir = serversRoot() / ($getCurrentProcessId() & "-" & $rand(1_000_000))
   for sub in ["data", "tmp", "user_files", "format_schemas"]:
     createDir(dir / sub)
   let http = freePort()
@@ -97,8 +141,10 @@ proc startClickHouse*(): ClickHouseFixture =
     env[k] = v
   env["TZ"] = "UTC"
   env["TZDIR"] = zoneinfoDir()
+  env["CLICKHOUSE_WATCHDOG_ENABLE"] = "0"
   let process = startProcess(clickhouseBinary(),
-    args = ["server", "--config-file=" & dir / "config.xml"],
+    args = ["server", "--config-file=" & dir / "config.xml",
+      "--pid-file=" & dir / "server.pid"],
     workingDir = dir, env = env, options = {poStdErrToStdOut})
   result = ClickHouseFixture(dir: dir, port: http, process: process,
     client: ClickHouse(endpoint: "http://127.0.0.1:" & $http, user: "hub",

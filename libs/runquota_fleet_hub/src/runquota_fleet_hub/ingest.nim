@@ -210,11 +210,15 @@ proc refusalOf(report: MergeReport): string =
   of moRefusedNoHostDimension: "refused-no-host-dimension"
   of moRefusedLadderConflict: "refused-ladder-conflict"
   of moFailed:
-    # The merge runs on the hub's own scratch files over the hub's rows and
-    # the artifact's, so a failure it reports is the artifact's: a resend
-    # fails the same way, and a 4xx tells the host so.
-    if "FOREIGN KEY" in report.detail.toUpperAscii: referenceRefusal
-    else: copyFailedRefusal
+    # A constraint the artifact's rows break is the artifact's fault: a
+    # resend fails the same way, and a 4xx tells the host so. Anything else
+    # (a full scratch disk, an I/O error) is the hub's.
+    let detail = report.detail.toUpperAscii
+    if "FOREIGN KEY" in detail: referenceRefusal
+    elif "CONSTRAINT" in detail or "UNIQUE" in detail or "CHECK" in detail or
+        "NOT NULL" in detail or "DATATYPE MISMATCH" in detail:
+      copyFailedRefusal
+    else: internalFailure
   else: copyFailedRefusal
 
 proc ingestArtifact*(ch: ClickHouse; host: RegisteredHost;
@@ -262,46 +266,49 @@ proc ingestArtifact*(ch: ClickHouse; host: RegisteredHost;
   for name in storedTables():
     if not byName.hasKey(name):
       return refuse(internalFailure, "the hub has no table " & name)
+  # Steps 2 to 4 read the artifact's values, and a value its column
+  # cannot hold (`decodeValue`, `encodeRows`) refuses the artifact before
+  # anything is inserted: every table's new rows are worked out and ENCODED
+  # first, then inserted, parents first.
+  # The copy's own foreign keys: the hub's file, so a failure is the hub's.
   let references = referencesOf(copy.path, byName)
-
-  # Step 2.
-  let gatheredPath = scratchDir / "gathered.sqlite"
-  if not createArtifactSchema(gatheredPath, detail):
-    return refuse(internalFailure, detail)
-  ch.gather(copy.path, gatheredPath, host.hostId, byName, references)
-
-  # Step 3.
-  let stage = openObservationStore(scratchDir / "stage.sqlite")
-  if not stage.captureEnabled:
-    return refuse(internalFailure, stage.report)
-  var gathered: seq[HubRows] = @[]
-  for name in storedTables():
-    if name != carriedExtensionTable:
-      gathered.add(readSqliteRows(gatheredPath, byName[name]))
-  try:
-    writeIntoSqlite(stage.path, gathered)
-  except TransferError as error:
-    return refuse(internalFailure, "the stored rows are incomplete: " &
-      error.msg)
-  var before = initTable[string, HashSet[string]]()
-  for name in storedTables():
-    if name == carriedExtensionTable:
-      continue
-    var keys = initHashSet[string]()
-    for row in readSqliteRows(stage.path, byName[name]).rows:
-      keys.incl(rowKey(row))
-    before[name] = keys
-  let report = mergeObservationStore(stage, copy.path)
-  closePooledConnections(stage.path)
-  let refusal = refusalOf(report)
-  if refusal.len > 0:
-    return refuse(refusal, report.detail)
-
-  # Step 4. Every table's new rows are worked out and ENCODED first, so a
-  # value that does not fit its column (`encodeRows`) refuses the artifact
-  # before anything is inserted; then they are inserted, parents first.
   var pending: seq[(EncodedRows, TableCount)] = @[]
   try:
+
+    # Step 2.
+    let gatheredPath = scratchDir / "gathered.sqlite"
+    if not createArtifactSchema(gatheredPath, detail):
+      return refuse(internalFailure, detail)
+    ch.gather(copy.path, gatheredPath, host.hostId, byName, references)
+
+    # Step 3.
+    let stage = openObservationStore(scratchDir / "stage.sqlite")
+    if not stage.captureEnabled:
+      return refuse(internalFailure, stage.report)
+    var gathered: seq[HubRows] = @[]
+    for name in storedTables():
+      if name != carriedExtensionTable:
+        gathered.add(readSqliteRows(gatheredPath, byName[name]))
+    try:
+      writeIntoSqlite(stage.path, gathered)
+    except TransferError as error:
+      return refuse(internalFailure, "the stored rows are incomplete: " &
+        error.msg)
+    var before = initTable[string, HashSet[string]]()
+    for name in storedTables():
+      if name == carriedExtensionTable:
+        continue
+      var keys = initHashSet[string]()
+      for row in readSqliteRows(stage.path, byName[name]).rows:
+        keys.incl(rowKey(row))
+      before[name] = keys
+    let report = mergeObservationStore(stage, copy.path)
+    closePooledConnections(stage.path)
+    let refusal = refusalOf(report)
+    if refusal.len > 0:
+      return refuse(refusal, report.detail)
+
+    # Step 4.
     # The approved extensions' rows, each with its execution's start: from
     # the copy, else from the store; one found in neither refuses the
     # artifact here, before anything is inserted.

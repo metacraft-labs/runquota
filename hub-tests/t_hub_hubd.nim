@@ -19,7 +19,9 @@
 ## * The hub's own request reader: a chunked body, or a POST without a
 ##   length, is 411; a declared length over the compressed limit is 413
 ##   before the body is read; an oversized head is 431; a header given twice
-##   or a bad request line is 400; and the hub answers afterwards.
+##   or a bad request line is 400, a length past int64 too; a third
+##   connection from one address is 503 while two are open; and the hub
+##   answers afterwards.
 ##   Mutations: `Transfer-Encoding` accepted; the declared length not
 ##   checked.
 ##
@@ -63,7 +65,7 @@ suite "runquota-hubd":
       p.close()
       checkpoint words.join(" ") & ": " & output
 
-    check run(@["schema"])[1] == 0
+    check run(@["schema", "--scratch", dir / "scratch"])[1] == 0
     let (added, addedCode) = run(@["hosts", "add", "one", "--host-id",
       "host-one", "--role", "ci"])
     check addedCode == 0
@@ -163,6 +165,22 @@ suite "runquota-hubd":
     check raw("GET /metrics HTTP/1.1\r\nA: 1\r\na: 2\r\n\r\n").
       startsWith("HTTP/1.1 400 ")
     check raw("nonsense\r\n\r\n").startsWith("HTTP/1.1 400 ")
+    # A length past int64, which once raised out of the reader and stopped
+    # the hub: 400, and the hub answers on.
+    check raw("POST /v1/ingest HTTP/1.1\r\nContent-Length: " &
+      "9999999999999999999\r\n\r\n").startsWith("HTTP/1.1 400 ")
+    # Two idle connections from one address hold all of its share.
+    var idle: seq[Socket] = @[]
+    for _ in 0 ..< 2:
+      let socket = newSocket()
+      socket.connect("127.0.0.1", port)
+      idle.add(socket)
+    sleep(300)
+    check raw("GET /metrics HTTP/1.1\r\n\r\n").startsWith("HTTP/1.1 503 ")
+    for socket in idle:
+      socket.close()
+    sleep(500)
+    check raw("GET /metrics HTTP/1.1\r\n\r\n").startsWith("HTTP/1.1 200 ")
     let metrics = client.request(base & "/metrics")
     check metrics.code == Http200
     check "runquota_hub_ingest_batches_total{host=\"one\"," &

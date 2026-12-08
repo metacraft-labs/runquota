@@ -5,7 +5,8 @@
 ##
 ##   runquota-hubd serve --listen HOST:PORT --scratch DIR
 ##                       [--approved-extensions FILE] [connection]
-##   runquota-hubd schema [--approved-extensions FILE] [connection]
+##   runquota-hubd schema --scratch DIR [--approved-extensions FILE]
+##                        [connection]
 ##   runquota-hubd hosts add <fleet-name> --host-id ID [--role ROLE]
 ##                           [--daily-allowance-bytes N] [connection]
 ##   runquota-hubd hosts rebind <fleet-name> --host-id ID [connection]
@@ -26,15 +27,16 @@
 ## waits for an ingest in progress.
 ##
 ## THE COMPRESSED LIMIT AT THE SOCKET. The hub reads its requests itself
-## (`readRequest`), bounded, rather than with `std/asynchttpserver`, whose
+## (`readHead`, `readBody`), bounded, rather than with `std/asynchttpserver`, whose
 ## chunked-body branch appends without limit before any handler runs (Nim
 ## 2.2.4, `asynchttpserver.nim`, the `hasChunkedEncoding` branch). A body is
 ## read only by its `Content-Length`; one over the compressed limit is
 ## answered 413 from that length, before the token is read, so it is neither
 ## recorded nor counted per host; any `Transfer-Encoding` is answered 411 (the
-## wire contract). At most `maxConnections` requests are read at once, each
-## within a deadline, so a slow or idle client holds a connection, never the
-## hub. A body within the limit is checked by `handleIngest` like any other.
+## wire contract). At most `maxConnections` requests are read at once, at
+## most `maxConnectionsPerPeer` from one address, the head within 10 s and
+## the body within 120 s, the body a MiB at a time; and nothing a client
+## sends can raise out of its own connection. A body within the limit is checked by `handleIngest` like any other.
 ##
 ## `hosts add` prints the new token on stdout and nothing else, so it can be
 ## piped into the secret store; the hub keeps only its hash.
@@ -54,7 +56,7 @@ const
   usageText* = """usage:
   runquota-hubd serve --listen HOST:PORT --scratch DIR
                       [--approved-extensions FILE] [connection]
-  runquota-hubd schema [--approved-extensions FILE] [connection]
+  runquota-hubd schema --scratch DIR [--approved-extensions FILE] [connection]
   runquota-hubd hosts add <fleet-name> --host-id ID [--role ROLE]
                           [--daily-allowance-bytes N] [connection]
   runquota-hubd hosts rebind <fleet-name> --host-id ID [connection]
@@ -151,7 +153,7 @@ proc splitListen(listen: string): (string, Port) =
 
 type
   HubRequest* = object
-    ## One request as `readRequest` read it.
+    ## One request as `readHead` and `readBody` read it.
     httpMethod*: string
     path*: string
       ## Without its query.
@@ -163,11 +165,18 @@ const
   maxHeaderBytes = 16 * 1024
     ## The request line and every header together.
   maxHeaderLines = 64
-  requestDeadlineMillis = 120_000
-    ## A request not read in full by then is dropped unanswered.
+  headDeadlineMillis = 10_000
+    ## A request whose head is not read by then is dropped unanswered.
+  bodyDeadlineMillis = 120_000
+    ## Likewise for its body: 64 MiB at well under 1 MiB/s.
   maxConnections* = 8
     ## Requests read at once; one more is answered 503 at once, so at most
     ## this many bodies are buffered.
+  maxConnectionsPerPeer* = 2
+    ## Of those, from one address, so one client cannot take them all.
+  bodyPiece = 1024 * 1024
+    ## A body is read in pieces of this size, so memory follows what
+    ## arrived, not what was declared.
 
 proc reasonPhrase(status: int): string =
   case status
@@ -190,7 +199,7 @@ proc plain(status: int; text: string): HubResponse =
 proc header*(request: HubRequest; name: string): string =
   request.headers.getOrDefault(name.toLowerAscii, "")
 
-proc readRequest*(client: AsyncSocket; maxBody: int64):
+proc readHead*(client: AsyncSocket; maxBody: int64):
     Future[(HubRequest, HubResponse)] {.async.} =
   ## Reads one HTTP/1.1 request (RFC 9112) from `client`, bounded: the head
   ## at `maxHeaderBytes` and `maxHeaderLines`, the body at `maxBody`, read
@@ -232,7 +241,8 @@ proc readRequest*(client: AsyncSocket; maxBody: int64):
   var length = 0
   if request.headers.hasKey("content-length"):
     let text = request.headers["content-length"]
-    if text.len == 0 or text.len > 19 or not text.allCharsInSet(Digits):
+    # At most 18 digits, so the value fits an int64 whatever they are.
+    if text.len == 0 or text.len > 18 or not text.allCharsInSet(Digits):
       return (request, plain(400, "bad Content-Length"))
     let declared = parseBiggestInt(text)
     if declared > maxBody:
@@ -242,11 +252,22 @@ proc readRequest*(client: AsyncSocket; maxBody: int64):
     length = int(declared)
   elif request.httpMethod == "POST":
     return (request, plain(411, "a Content-Length is required"))
-  if length > 0:
-    request.body = await client.recv(length)
-    if request.body.len != length:
-      return (request, HubResponse(status: -1))
+  # The length to read, for `readBody`; the body itself is read after.
+  request.body = newStringOfCap(0)
+  request.headers["content-length"] = $length
   (request, HubResponse(status: 0))
+
+proc readBody*(client: AsyncSocket; length: int):
+    Future[(bool, string)] {.async.} =
+  ## Reads a body of `length` bytes, a piece at a time: (true, the body),
+  ## or (false, "") when the client went away first.
+  var body = ""
+  while body.len < length:
+    let piece = await client.recv(min(bodyPiece, length - body.len))
+    if piece.len == 0:
+      return (false, "")
+    body.add(piece)
+  (true, body)
 
 proc writeResponse(client: AsyncSocket; response: HubResponse) {.async.} =
   var head = "HTTP/1.1 " & $response.status & " " &
@@ -309,27 +330,50 @@ proc serveHub*(service: ref HubService; host: string; port: Port;
   server.listen()
   announce(host, server.getLocalAddr()[1])
   var open = 0
+  var perPeer = initCountTable[string]()
   proc serveOne(client: AsyncSocket) {.async.} =
+    var peer = ""
+    try:
+      peer = client.getPeerAddr()[0]
+    except CatchableError:
+      discard
     inc open
+    perPeer.inc(peer)
     defer:
       dec open
+      perPeer.inc(peer, -1)
       client.close()
-    if open > maxConnections:
-      await client.writeResponse(plain(503, "busy"))
-      return
-    let reading = client.readRequest(service.maxCompressedBytes)
-    if not await reading.withTimeout(requestDeadlineMillis):
-      return
-    let (request, refusal) = reading.read()
-    if refusal.status < 0:
-      return
-    var response = refusal
-    if refusal.status == 0:
-      {.cast(gcsafe).}:
-        response = route(service[], request)
-    await client.writeResponse(response)
-    if refusal.status != 0:
-      await client.drain()
+    # Nothing a client sends may stop the hub: whatever this raises ends
+    # this connection only.
+    try:
+      if open > maxConnections or perPeer[peer] > maxConnectionsPerPeer:
+        await client.writeResponse(plain(503, "busy"))
+        await client.drain()
+        return
+      let head = client.readHead(service.maxCompressedBytes)
+      if not await head.withTimeout(headDeadlineMillis):
+        return
+      var (request, refusal) = head.read()
+      if refusal.status < 0:
+        return
+      if refusal.status == 0:
+        let body = client.readBody(parseInt(request.header("Content-Length")))
+        let inTime = await body.withTimeout(bodyDeadlineMillis)
+        if not inTime:
+          return
+        let (complete, data) = body.read()
+        if not complete:
+          return
+        request.body = data
+        var response: HubResponse
+        {.cast(gcsafe).}:
+          response = route(service[], request)
+        await client.writeResponse(response)
+      else:
+        await client.writeResponse(refusal)
+        await client.drain()
+    except CatchableError:
+      discard
   while true:
     let client = await server.accept()
     asyncCheck serveOne(client)
@@ -357,8 +401,13 @@ proc runHubd*(params: seq[string]): int =
       raise newException(UsageError, "no command")
     case words[0]
     of "schema":
-      if words.len != 1:
-        raise newException(UsageError, "schema takes no argument")
+      if words.len != 1 or args.scratch.len == 0:
+        raise newException(UsageError, "schema needs --scratch")
+      # It replaces the rollups' views, so never beside a serving hub.
+      if not holdWriterLock(args.scratch):
+        stderr.writeLine("runquota-hubd: another runquota-hubd serves from " &
+          args.scratch)
+        return 1
       let failure = createSchema(args.connect(), args.database,
         args.approvedOf())
       if failure.len > 0:
