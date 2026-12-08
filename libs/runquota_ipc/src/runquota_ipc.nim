@@ -1,7 +1,7 @@
 import std/[net, nativesockets, os, strutils, times, monotimes]
-# Only these two: the rest of std/unicode (`strip`, `split`, ...) overloads
-# strutils' procs over `string` and makes their calls here ambiguous.
-from std/unicode import Rune, runes
+# `newWideCString`, on every host: `pipeNameLength` counts its output, which
+# is what the Windows W APIs receive.
+import std/widestrs
 
 when defined(posix):
   import std/posix
@@ -529,11 +529,24 @@ proc pipeNameLength*(name: string): int =
   ## units, the unit `windowsPipeNameLimit` counts: one per character in
   ## the Basic Multilingual Plane, two (a surrogate pair) per character
   ## beyond it. `name.len` counts UTF-8 bytes, which refused a name of 200
-  ## Cyrillic letters (409 bytes, 209 code units) that Windows accepts. A
-  ## byte that does not start valid UTF-8 counts as one unit, as the one
-  ## replacement character the conversion to UTF-16 makes of it.
-  for rune in name.runes:
-    result += (if int32(rune) > 0xFFFF: 2 else: 1)
+  ## Cyrillic letters (409 bytes, 209 code units) that Windows accepts.
+  ##
+  ## It is counted on the output of `newWideCString` (std/widestrs), the
+  ## conversion that hands the name to `CreateNamedPipeW` and `CreateFileW`,
+  ## up to that output's terminating NUL -- the string the W API reads. So
+  ## malformed UTF-8 counts exactly as that conversion decodes it, whatever
+  ## its rules are: in Nim 2.2 an `F8`-`FF` lead byte and each stray
+  ## continuation byte become one U+FFFD each (a five-byte `F8` sequence is
+  ## 5 units), an `F5`-`F7` lead is read as a four-byte sequence past
+  ## U+10FFFF and becomes one U+FFFD, and a lead byte too close to the end
+  ## becomes one U+FFFD. `std/unicode.runes` decodes these differently (the
+  ## `F8` sequence is 2 runes there), so counting its runes let names
+  ## through that Windows then refused. A NUL byte that the conversion
+  ## decodes as its own character ends the count, as it ends the name the
+  ## W API reads.
+  let wide = newWideCString(name)
+  while int16(wide[result]) != 0'i16:
+    inc result
 
 type
   ClassEndpointError* = object of EndpointTrustError

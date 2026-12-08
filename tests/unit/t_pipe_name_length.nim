@@ -25,11 +25,19 @@
 ## * at the bound in surrogate pairs likewise -- counting each pair as one
 ##   (counting runes, not code units) accepts the overlong name;
 ## * a `\\?\pipe\` name is bounded the same way, and the refusal says so --
-##   a message naming only `\\.\pipe\` fails it.
+##   a message naming only `\\.\pipe\` fails it;
+## * malformed UTF-8 counts as the code units `newWideCString` makes of it,
+##   because that conversion is what hands the name to `CreateNamedPipeW`
+##   and `CreateFileW`. `std/unicode.runes` decodes malformed input
+##   differently (a five-byte `F8` sequence is 2 runes there and 5 code
+##   units in the wide string), so counting its runes fails these cases,
+##   and a name near the bound that only that miscount lets through is
+##   accepted by it.
 ##
-## No mocks: the real checks the client and the daemon call.
+## No mocks: the real checks the client and the daemon call, and the real
+## standard-library conversion they pass the name through.
 
-import std/[strutils, unittest]
+import std/[strutils, unittest, widestrs]
 import runquota_ipc
 
 const
@@ -96,3 +104,64 @@ suite "a pipe name is bounded in UTF-16 code units":
     let problem = classEndpointProblem(atBound & "x", endpointNamedPipe)
     checkpoint problem
     check questionPrefix in problem
+
+proc wideUnits(name: string): int =
+  ## The code units `newWideCString` produces for `name`, read off its
+  ## output up to the terminating NUL: what `CreateNamedPipeW` receives.
+  ## Independent of `pipeNameLength`'s implementation on purpose.
+  let wide = newWideCString(name)
+  while int16(wide[result]) != 0'i16:
+    inc result
+
+suite "malformed UTF-8 counts as the wide conversion makes it":
+  const
+    fiveByteLead = "\xF8\x88\x80\x80\x80"   # F8: no UTF-8 lead at all
+    sixByteLead = "\xFC\x84\x80\x80\x80\x80" # FC: likewise
+    outOfRangeLead = "\xF5\x80\x80\x80"     # F5-F7: beyond U+10FFFF
+    truncatedFourByte = "\xF0\x9D"          # a 4-byte lead cut short
+    loneSurrogate = "\xED\xA0\x80"          # U+D800 encoded directly
+
+  test "each malformed sequence counts the units newWideCString makes":
+    # The expected numbers are std/widestrs' decoding, spelled out: an
+    # F8/FC lead and each following byte are one U+FFFD apiece; an F5-F7
+    # lead is decoded as four bytes to a value past U+10FFFF, one U+FFFD.
+    check wideUnits(fiveByteLead) == 5
+    check wideUnits(sixByteLead) == 6
+    check wideUnits(outOfRangeLead) == 1
+    for sample in [fiveByteLead, sixByteLead, outOfRangeLead,
+                   truncatedFourByte, loneSurrogate,
+                   "\xC3", "\xC3\x28", "\x80\x80", "a\xE2\x82"]:
+      checkpoint "sample " & sample.toHex
+      check pipeNameLength(sample) == wideUnits(sample)
+      check pipeNameLength(dotPrefix & sample & "z") ==
+        wideUnits(dotPrefix & sample & "z")
+
+  test "every short byte sequence counts as newWideCString counts it":
+    # All 1- and 2-byte strings over a byte set that covers every lead
+    # class std/widestrs distinguishes, and continuation bytes.
+    const interesting = [0x41, 0x7F, 0x80, 0xBF, 0xC2, 0xDF, 0xE0, 0xED,
+                         0xEF, 0xF0, 0xF4, 0xF5, 0xF7, 0xF8, 0xFB, 0xFC,
+                         0xFE, 0xFF]
+    var mismatches = 0
+    for a in interesting:
+      for b in interesting:
+        for sample in [$char(a), $char(a) & $char(b),
+                       $char(a) & $char(b) & "\x80\x80\x80"]:
+          if pipeNameLength(sample) != wideUnits(sample):
+            inc mismatches
+            checkpoint "mismatch on " & sample.toHex
+    check mismatches == 0
+
+  test "a name that only fits by miscounting malformed bytes is refused":
+    # 9 + 245 + 5 = 259 code units as Windows receives it; counting
+    # std/unicode runes makes it 9 + 245 + 2 = 256, which fits.
+    let name = dotPrefix & repeated("a", windowsPipeNameLimit -
+      dotPrefix.len - 2) & fiveByteLead
+    check wideUnits(name) == 259
+    check pipeNameLength(name) == 259
+    let problem = classEndpointProblem(name, endpointNamedPipe)
+    checkpoint problem
+    check "259 UTF-16" in problem
+    let refusal = lengthRefusal(name)
+    checkpoint refusal
+    check "259 UTF-16" in refusal
