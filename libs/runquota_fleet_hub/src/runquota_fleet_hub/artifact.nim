@@ -15,7 +15,8 @@
 ## 4. **Exactly the schema of that version** (`refused-schema`): every row of
 ##    `sqlite_master` is one the host library writes into an artifact at
 ##    that version (tables, their automatic indexes, `export_manifest`),
-##    byte for byte, or a plain `ext_*` table with its automatic indexes.
+##    byte for byte, or a plain `ext_*` table (no generated column) with its
+##    automatic indexes.
 ##    No view, no trigger, no other table or index; and nothing the
 ##    version's artifact has may be missing.
 ## 5. **A fleet artifact** (`refused-manifest`): `export_manifest` names the
@@ -170,6 +171,14 @@ proc checkArtifact*(path: string): ArtifactCheck =
         row.split('|')[1]
       return
   for table in extensions:
+    # A generated column's expression runs whenever the column is read, so
+    # an extension table may only hold stored values.
+    let generated = runReadOnlyScript(path, "select count(*) from " &
+      "pragma_table_xinfo('" & table & "') where hidden != 0;")
+    if not generated.ok or generated.output.strip() != "0":
+      result.refusal = arSchema
+      result.detail = "a generated column in " & table
+      return
     result.extensionTables.add(table)
   let manifest = runReadOnlyScript(path, "select hex(key) || '|' || " &
     "hex(value) from " & exportManifestTable & " order by key;")

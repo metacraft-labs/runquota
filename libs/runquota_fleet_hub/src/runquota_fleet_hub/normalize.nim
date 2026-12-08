@@ -1,0 +1,146 @@
+## The hub's own copy of an artifact `checkArtifact` accepted: the
+## artifact's rows in a file the hub created, at the hub's schema version
+## (Fleet-Store § The hub's ingest, steps 2 and 4).
+##
+## WHY A COPY. The hub never runs a migration on what a host shipped; it
+## reads each format version it lists with code of its own. The copy is that
+## code: a fresh file with the hub's artifact schema (`createArtifactSchema`),
+## and for every table the format version has, `insert … select` of the
+## columns both versions share. A column a later version added takes its
+## declared default, as it does for an older client. Everything after this,
+## the merge included, reads only the copy, so no file a host wrote is ever
+## opened for writing or migrated.
+##
+## Reading the artifact this way runs no code from it: `checkArtifact`
+## already allowed exactly the version's tables (no view, no trigger) and
+## plain extension tables without generated columns, and the connection
+## does not trust the attached file's schema (`trusted_schema = off`).
+##
+## EXTENSION ROWS are carried, exactly as the observation-store library's
+## merge carries a source extension the receiver does not know: one
+## `carried_extension_rows` row each, with the payload rendering of
+## `carriedPayloadExpression` and the schema version the host's own registry
+## claims (0 when it has none). A table without the `host_id` and
+## `execution_id` columns joins nothing and is left out, as the merge leaves
+## it. Approved extensions (the hub's configuration, G16) are composed from
+## the approved declaration later in the ingest, never from this file.
+##
+## THE BINDING (FS-9). Every `host_id` in every table of the copy must be the
+## one the host's token is bound to, otherwise the artifact is refused
+## `refused-foreign-host`, naming the table. `users` has no `host_id`: the hub
+## keys an owner by the host that shipped it.
+
+import std/[os, strutils]
+
+import runquota_core/sqlite_inproc
+import runquota_observation_store
+import ./artifact
+import ./ddl
+
+const
+  foreignHostRefusal* = "refused-foreign-host"
+  copyFailedRefusal* = "refused-malformed"
+
+type
+  Normalized* = object
+    refusal*: string
+      ## "" when the copy was made and is bound to the host; else the
+      ## refusal's reason.
+    detail*: string
+      ## Names a table or a count; never row content.
+    path*: string
+    carriedExtensions*: seq[string]
+      ## The extension ids whose rows became carried rows.
+
+proc linesOf(output: string): seq[string] =
+  for line in output.splitLines():
+    if line.len > 0:
+      result.add(line)
+
+proc tableNames(path: string): seq[string] =
+  linesOf(runSqlite(path, "select name from sqlite_master where type = " &
+    "'table' and name not like 'sqlite_%' order by name;").output)
+
+proc columnNames(path, table: string): seq[string] =
+  ## A trusted file's table's columns, in order.
+  var detail = ""
+  for c in describeTable(path, table, detail).columns:
+    result.add(c.name)
+
+proc extensionVersion(artifactPath, extensionId: string): int64 =
+  ## What the host's registry claims, as the merge reads it; 0 when absent.
+  let outcome = runReadOnlyScript(artifactPath, "select coalesce((select " &
+    "schema_version from extension_registry where extension_id = " &
+    encodeText(extensionId) & "), 0);")
+  try: parseBiggestInt(outcome.output.strip())
+  except ValueError: 0
+
+proc normalizeArtifact*(artifactPath: string; check: ArtifactCheck;
+                        boundHostId, scratchDir: string): Normalized =
+  ## The module header's copy, in `scratchDir`, and the binding check.
+  result.path = scratchDir / "normalized.sqlite"
+  var detail = ""
+  if check.refusal != arAccepted:
+    return Normalized(refusal: $check.refusal, detail: check.detail)
+  if not createArtifactSchema(result.path, detail):
+    return Normalized(refusal: copyFailedRefusal,
+      detail: "cannot create the hub's copy: " & detail)
+  let formatPath = scratchDir / "format.sqlite"
+  if not createArtifactSchema(formatPath, detail, check.version):
+    return Normalized(refusal: copyFailedRefusal,
+      detail: "cannot build format " & $check.version & ": " & detail)
+  let formatTables = tableNames(formatPath)
+  var sql = "pragma foreign_keys = off;\npragma trusted_schema = off;\n" &
+    "attach database " & encodeText(artifactPath) & " as src;\nbegin;\n"
+  # The manifest the reader already read: the copy carries the same pairs.
+  sql.add("create table " & exportManifestTable &
+    " (key text primary key, value text not null);\n")
+  for (key, value) in check.manifest:
+    sql.add("insert into " & exportManifestTable & " (key, value) values (" &
+      encodeText(key) & ", " & encodeText(value) & ");\n")
+  for table in tableNames(result.path):
+    if table notin formatTables:
+      continue
+    let wanted = columnNames(formatPath, table)
+    var shared: seq[string] = @[]
+    for column in columnNames(result.path, table):
+      if column in wanted:
+        shared.add(quoteIdentifier(column))
+    if shared.len == 0:
+      continue
+    sql.add("insert into main." & quoteIdentifier(table) & " (" &
+      shared.join(", ") & ") select " & shared.join(", ") & " from src." &
+      quoteIdentifier(table) & ";\n")
+  for table in check.extensionTables:
+    let extensionId = table[extensionTablePrefix.len .. ^1]
+    if not isStorableIdentifier(extensionId):
+      continue
+    let columns = linesOf(runReadOnlyScript(artifactPath, "select name from " &
+      "pragma_table_info(" & encodeText(table) & ") order by cid;").output)
+    if keyHostColumn notin columns or keyExecutionColumn notin columns:
+      continue
+    sql.add("insert or ignore into main." & carriedExtensionTable &
+      " (extension_id, schema_version, " & keyHostColumn & ", " &
+      keyExecutionColumn & ", payload, queryable) select " &
+      encodeText(extensionId) & ", " &
+      $extensionVersion(artifactPath, extensionId) & ", " & keyHostColumn &
+      ", " & keyExecutionColumn & ", " & carriedPayloadExpression(columns) &
+      ", 0 from src." & quoteIdentifier(table) & ";\n")
+    result.carriedExtensions.add(extensionId)
+  sql.add("commit;\ndetach database src;\npragma foreign_keys = on;\n")
+  let copied = runSqlScript(result.path, sql)
+  closePooledConnections(result.path)
+  if not copied.ok:
+    return Normalized(refusal: copyFailedRefusal,
+      detail: "the artifact's rows cannot be copied")
+  for table in tableNames(result.path):
+    if "host_id" notin columnNames(result.path, table):
+      continue
+    let foreign = runSqlite(result.path, "select count(*) from " &
+      quoteIdentifier(table) & " where host_id is not " &
+      encodeText(boundHostId) & ";")
+    let count = foreign.output.strip()
+    if not foreign.ok or count != "0":
+      return Normalized(refusal: foreignHostRefusal, path: result.path,
+        detail: (if foreign.ok: count else: "unreadable") & " row(s) of " &
+          table & " under a host id this token is not bound to")

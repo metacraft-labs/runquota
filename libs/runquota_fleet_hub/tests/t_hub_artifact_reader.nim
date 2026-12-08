@@ -14,7 +14,9 @@
 ##   Mutation: comparing names only, not the definitions.
 ## * A table the version's artifact has, dropped, is refused. Mutation: the
 ##   missing-row check dropped.
-## * A plain `ext_*` table is accepted and named; an `ext_*` VIEW is not.
+## * A plain `ext_*` table is accepted and named; an `ext_*` VIEW is not,
+##   nor one with a generated column, whose expression would run when the
+##   hub reads it. Mutation: the generated-column check dropped.
 ## * A schema version the hub does not read is refused
 ##   (`refused-unknown-format`); a file that is not a database
 ##   (`refused-malformed`); a manifest that is not a fleet artifact's
@@ -91,7 +93,11 @@ suite "the hub's reading of an artifact":
         ("trigger", "create trigger tr after insert on runs begin " &
           "select 1; end;"),
         ("index", "create index idx_runs_tool on runs (tool);"),
-        ("ext-view", "create view ext_probe as select 1;")]:
+        ("ext-view", "create view ext_probe as select 1;"),
+        ("ext-generated", "create table ext_gen (host_id text, " &
+          "execution_id text, g text as (upper(host_id)));"),
+        ("ext-generated-stored", "create table ext_gen (host_id text, " &
+          "execution_id text, g text as (upper(host_id)) stored);")]:
       let c = checkArtifact(variant(name, sql))
       checkpoint name & ": " & c.detail
       check c.refusal == arSchema
