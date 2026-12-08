@@ -1217,6 +1217,7 @@ The policies are `CLI/stats.md`'s `--redact=none|default|strict`:
 | `runs.git_branch`, `runs.workspace_id` | | ✓ | ✓ |
 | `executions.command_stats_id` | | ✓ | ✓ |
 | `users.name` | | ✓ | ✓ |
+| `users.principal` when it is a SID (`principal_kind` is `sid`) | | ✓ | ✓ |
 | `projects.name`, `runs.entry_point` | | ✓ | ✓ |
 | `repositories.canonical_remote`, `tasks.name` | | ✓ | ✓ |
 | repository, task and project ids, rekeyed as `hmac:` | | | ✓ |
@@ -1267,12 +1268,19 @@ key is a broken join, and the spine's ids are specified as opaque anyway), and
 every integer and real — the durations and byte counts the artifact exists to
 carry.
 
-`users.principal` is not redacted either, and that is a limit rather than a
-choice: it is the preimage of `owner_uid` — the uid, or the SID — and merge
-compares it to refuse a hash collision, so a redacted principal would make every
-merge of that export into a store holding the real one look like a collision.
-A SID's domain and RID therefore travel with an export; an organisation that
-must not disclose them should not export that host's store.
+`users.principal` is redacted when it is a SID: a SID names a Windows account
+and its domain, as a name does. A POSIX principal is the decimal uid, which
+`owner_uid` already equals, so it is kept; redacting it would hide nothing.
+Merge compares principals to refuse an owner-id collision (two accounts whose
+ids collided), and a token carries no principal to compare, so merge treats a
+redacted principal as the weaker side, in either order: it matches any
+principal of the same owner id, and the real principal replaces it (schema
+version 15 lets exactly that change through the store's immutability
+trigger). Two real, different principals are still refused. One limit
+remains: a Windows owner id is derived from the SID, and SIDs are
+enumerable (a domain's SID and small relative ids), so someone who hashes
+candidate SIDs can still find the account behind an owner id. The token
+stops casual disclosure, not that.
 
 The applied policy is recorded in an `export_manifest` table written into the
 destination only. It records the format, the policy, the **set of categories

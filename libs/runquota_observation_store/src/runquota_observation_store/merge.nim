@@ -295,8 +295,15 @@ proc ownerDetail*(destinationPath, sourcePath: string): string =
     "quote(m.principal) || ' here, ' || s.principal_kind || ' ' || " &
     "quote(s.principal) || ' in the source' from main.users m join " &
     "src.users s on s.owner_uid = m.owner_uid where m.principal_kind is " &
-    "not s.principal_kind or m.principal is not s.principal " &
-    "order by m.owner_uid;")
+    "not s.principal_kind or (m.principal is not s.principal and " &
+    # A REDACTED PRINCIPAL is the weaker side, in either order: a
+    # `default` export tokenizes a SID, and a token carries no principal to
+    # compare, so it matches any principal of the same owner id. Only two
+    # real, different principals are a collision.
+    "substr(m.principal, 1, " & $redactionTokenPrefix.len & ") <> " &
+    encodeText(redactionTokenPrefix) & " and substr(s.principal, 1, " &
+    $redactionTokenPrefix.len & ") <> " & encodeText(redactionTokenPrefix) &
+    ") order by m.owner_uid;")
   if collisions.len > 0:
     return "owner id collision: " & $collisions.len &
       " owner_uid value(s) name a different principal in each store (" &
@@ -392,7 +399,15 @@ proc usersMergeStatement(): string =
     "first_seen_at_unix_millis, name_updated_at_unix_millis from " &
     "src.users where true on conflict (owner_uid) do update set " &
     "principal_kind = excluded.principal_kind, " &
-    "principal = excluded.principal, " &
+    # The real principal wins over a token, whichever side brought it, so
+    # the result does not depend on the order of the merges. Two real
+    # principals that differ never get here (`ownerDetail` refused them),
+    # and if one did, setting it would meet the immutability trigger.
+    "principal = case when substr(users.principal, 1, " &
+    $redactionTokenPrefix.len & ") = " & encodeText(redactionTokenPrefix) &
+    " and substr(excluded.principal, 1, " & $redactionTokenPrefix.len &
+    ") <> " & encodeText(redactionTokenPrefix) &
+    " then excluded.principal else users.principal end, " &
     "first_seen_at_unix_millis = min(users.first_seen_at_unix_millis, " &
     "excluded.first_seen_at_unix_millis), " &
     "name = case when " & wins & " then excluded.name else users.name end, " &
