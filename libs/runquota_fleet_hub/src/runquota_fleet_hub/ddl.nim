@@ -42,6 +42,11 @@ type
     name*: string
     chType*: string
       ## The ClickHouse type, `Nullable(...)` included.
+    sqliteType*: string
+      ## The type SQLite declares, which decides how a value is written back
+      ## to SQLite (a `blob` column takes bytes, a text column text).
+    hubOnly*: bool
+      ## A column the hub adds (`users.host_id`), absent from SQLite.
 
   HubTable* = object
     name*: string
@@ -73,9 +78,46 @@ proc clickhouseTypeOf*(declared: string): string =
     # integer would not round-trip through Int64, so keep it as text.
     "String"
 
+proc describeTable*(path, name: string; detail: var string): HubTable =
+  ## `name`'s columns and primary key in the SQLite file `path`, mapped as
+  ## the module header states. `result.name` is empty, with `detail` set,
+  ## when the table cannot be read or uses a name the hub cannot.
+  if not clickhouse.isPlainIdentifier(name):
+    detail = "a table has a name the hub cannot use: " & name
+    return
+  let info = runSqlite(path, "select name || '|' || type || '|' || " &
+    "\"notnull\" || '|' || pk from pragma_table_info(" & encodeText(name) &
+    ") order by cid;")
+  if not info.ok:
+    detail = info.error.strip()
+    return
+  var table = HubTable(name: name)
+  var keyed: seq[(int, string)] = @[]
+  for line in info.outputLines:
+    let f = line.split('|')
+    if f.len != 4 or not clickhouse.isPlainIdentifier(f[0]):
+      detail = "unreadable column of " & name & ": " & line
+      return
+    let pk = parseInt(f[3])
+    let base = clickhouseTypeOf(f[1])
+    let nullable = f[2] == "0" and pk == 0
+    table.columns.add(HubColumn(name: f[0], sqliteType: f[1],
+      chType: if nullable: "Nullable(" & base & ")" else: base))
+    if pk > 0:
+      keyed.add((pk, f[0]))
+  if table.columns.len == 0:
+    detail = "no table " & name
+    return
+  for i in 1 .. keyed.len:
+    for (n, column) in keyed:
+      if n == i:
+        table.key.add(column)
+  table
+
 proc artifactTables*(detail: var string): seq[HubTable] =
-  ## The artifact format's tables, as a host builds them now. Empty, with
-  ## `detail` set, when the empty artifact cannot be built or read.
+  ## The artifact format's tables, as a host builds them now, in name order.
+  ## Empty, with `detail` set, when the empty artifact cannot be built or
+  ## read.
   let dir = createTempDir("rq-hub-ddl-", "")
   defer:
     try: removeDir(dir)
@@ -89,36 +131,13 @@ proc artifactTables*(detail: var string): seq[HubTable] =
     detail = names.error.strip()
     return @[]
   for name in names.outputLines:
-    if not clickhouse.isPlainIdentifier(name):
-      detail = "an artifact table has a name the hub cannot use: " & name
+    var table = describeTable(path, name, detail)
+    if table.name.len == 0:
       return @[]
-    let info = runSqlite(path, "select name || '|' || type || '|' || " &
-      "\"notnull\" || '|' || pk from pragma_table_info(" & encodeText(name) &
-      ") order by cid;")
-    if not info.ok:
-      detail = info.error.strip()
-      return @[]
-    var table = HubTable(name: name)
-    var keyed: seq[(int, string)] = @[]
-    for line in info.outputLines:
-      let f = line.split('|')
-      if f.len != 4 or not clickhouse.isPlainIdentifier(f[0]):
-        detail = "unreadable column of " & name & ": " & line
-        return @[]
-      let pk = parseInt(f[3])
-      let base = clickhouseTypeOf(f[1])
-      let nullable = f[2] == "0" and pk == 0
-      table.columns.add(HubColumn(name: f[0],
-        chType: if nullable: "Nullable(" & base & ")" else: base))
-      if pk > 0:
-        keyed.add((pk, f[0]))
-    for i in 1 .. keyed.len:
-      for (n, column) in keyed:
-        if n == i:
-          table.key.add(column)
     if name == "users":
       # FS-9: the hub keys an owner by the host that described it.
-      table.columns.insert(HubColumn(name: "host_id", chType: "String"), 0)
+      table.columns.insert(HubColumn(name: "host_id", chType: "String",
+        hubOnly: true), 0)
       table.key.insert("host_id", 0)
     result.add(table)
 

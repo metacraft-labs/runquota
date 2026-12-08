@@ -23,9 +23,8 @@
 ##
 ## NO MOCKS: the host library writes the artifact; real SQLite files.
 
-import std/[options, os, strutils, tempfiles, unittest]
+import std/[options, os, tempfiles, unittest]
 
-import runquota_core/identity_ids
 import runquota_observation_store
 import runquota_fleet_hub/artifact
 
