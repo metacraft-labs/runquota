@@ -6819,6 +6819,10 @@ proc subLeaseRefusal(daemon: RunQuotaDaemon; peer: PeerIdentity;
       $msg.cpuMinMilli & "m, parent " & milliCpuText(parent.resources.cpu) & ")"
   # MEMORY MARKED CLAMPABLE IS NEVER DENIED: it is lowered to what the
   # parent has free when it is granted (`promoteQueuedSubLeases`).
+  # Skipping the denial is sound ONLY because that grant-time clamp exists:
+  # without it a request larger than its parent would be queued here and
+  # then never fit (`subLeaseFit`) until its parent ended. Change the two
+  # together.
   if not msg.memoryClampable and
       msg.memoryBytes > parent.resources.memory.value:
     return "sub-lease exceeds its parent's memory: lease " &
@@ -6872,6 +6876,10 @@ proc promoteQueuedSubLeases(daemon: var RunQuotaDaemon): seq[uint64] =
     # nobody chose) must not serialise its children. Lowered on a copy, and
     # kept only with the grant: a request still waiting for CPU is clamped
     # again, against what is free when it is granted.
+    # `subLeaseRefusal` relies on this clamp: it does not deny clampable
+    # memory larger than the parent, so removing or narrowing the clamp
+    # here leaves such requests queued until their parent ends. Change the
+    # two together.
     let memory =
       if lease.subMemoryClampable:
         min(lease.resources.memory.value,
