@@ -257,11 +257,14 @@ proc fetchAllRows*(ch: ClickHouse; table: HubTable;
                    hubFilter: openArray[(string, string)] = []): HubRows =
   selectRows(ch, table, KeyBatch(), false, hubFilter)
 
-proc writeIntoSqlite*(sqlitePath: string; tables: openArray[HubRows]) =
-  ## Every row into the trusted file `sqlitePath`, in one transaction with
-  ## the foreign keys checked at its commit, so the tables may come in any
-  ## order. A row whose key is there already is left as it is.
-  var statements = @[BoundStatement(sql: "pragma defer_foreign_keys = on")]
+proc writeIntoSqlite*(sqlitePath: string; tables: openArray[HubRows];
+                      checkForeignKeys = true) =
+  ## Every row into the trusted file `sqlitePath`, in one transaction. A row
+  ## whose key is there already is left as it is. With `checkForeignKeys`
+  ## the references are checked at the commit, so the tables may come in any
+  ## order; without, they are not checked at all (a collection of rows whose
+  ## parents are still being gathered).
+  var statements: seq[BoundStatement] = @[]
   for rows in tables:
     var names: seq[string] = @[]
     var marks: seq[string] = @[]
@@ -272,9 +275,21 @@ proc writeIntoSqlite*(sqlitePath: string; tables: openArray[HubRows]) =
       " (" & names.join(", ") & ") values (" & marks.join(", ") & ")"
     for row in rows.rows:
       statements.add(BoundStatement(sql: sql, params: row))
-  if statements.len == 1:
+  if statements.len == 0:
     return
-  let outcome = runBound(sqlitePath, statements)
+  var outcome: SqlOutcome
+  if checkForeignKeys:
+    statements.insert(BoundStatement(sql: "pragma defer_foreign_keys = on"), 0)
+    outcome = runBound(sqlitePath, statements)
+  else:
+    # `foreign_keys` cannot change inside a transaction, so this one is
+    # opened here, and the pooled connection is dropped afterwards so no
+    # later use inherits the setting.
+    statements.insert(BoundStatement(sql: "begin immediate"), 0)
+    statements.insert(BoundStatement(sql: "pragma foreign_keys = off"), 0)
+    statements.add(BoundStatement(sql: "commit"))
+    outcome = runBound(sqlitePath, statements, transaction = false)
+    closePooledConnections(sqlitePath)
   if not outcome.ok:
     raise newException(TransferError, "cannot write the rows: " &
       outcome.error.strip())
