@@ -41,12 +41,15 @@
 
 import std/[os, strutils, times, unittest]
 
-when defined(posix):
-  import std/posix
-  import runquota_process
 when defined(linux):
   import runquota_core
   import cgroup_test_root
+when defined(posix):
+  # The helpers and the first three cases are POSIX: process groups and
+  # their signals are the same on Linux and macOS, and 2dd16b0's rule is in
+  # the shared POSIX launcher. Only the cap-leaf case below is Linux's.
+  import std/posix
+  import runquota_process
 
   let sleepExe = findExe("sleep", followSymlinks = false)
   doAssert sleepExe.len > 0, "the test needs `sleep` on PATH"
@@ -182,6 +185,13 @@ when defined(linux):
         0)
       check exited
       check code == 0
+
+when not defined(posix):
+  import ../../../tests/support/reasoned_skip
+  platformUnavailable(
+    "t_cancel_signals_only_owned_tree", "POSIX",
+    "it tests process-group signalling; Windows cancels through the " &
+    "tree's Job Object and has no process groups")
 
 when defined(linux):
   suite "cancel signals only what the launch owns (Linux cap leaf)":
