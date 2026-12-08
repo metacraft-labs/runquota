@@ -50,7 +50,7 @@ const
 
   registryColumns = ["fleet_name", "token_sha256", "host_id",
     "former_host_ids", "daily_allowance_bytes", "added_at_unix_millis",
-    "version"]
+    "version", "role"]
 
   batchColumns = ["fleet_name", "host_id", "received_at_unix_millis",
     "digest", "artifact_bytes", "format_version", "outcome", "detail",
@@ -69,6 +69,9 @@ type
       ## Ids it was bound to before a rebind: history, no longer accepted.
     dailyAllowanceBytes*: int64
     addedAtUnixMillis*: int64
+    role*: string
+      ## What the operator says the host is for (`ci`, `workstation`, …);
+      ## "" when not said. Shown beside its fleet name (`v_hosts`).
     tokenSha256: string
     version: int64
 
@@ -117,7 +120,8 @@ proc registryTables*(): seq[HubTable] =
       col("token_sha256", "String"), col("host_id", "String"),
       col("former_host_ids", "Array(String)"),
       col("daily_allowance_bytes", "Int64"),
-      col("added_at_unix_millis", "Int64"), col("version", "Int64")],
+      col("added_at_unix_millis", "Int64"), col("version", "Int64"),
+      col("role", "String")],
       key: @["fleet_name"],
       engine: "ReplacingMergeTree(version) ORDER BY fleet_name"),
     HubTable(name: "ingest_batches", columns: @[col("fleet_name", "String"),
@@ -163,7 +167,8 @@ proc loadRegistry*(ch: ClickHouse): HostRegistry =
   ## hub reads it whole for each request instead of caching it: an operator's
   ## `hosts add` takes effect at the next request.
   let text = ch.execute("SELECT fleet_name, token_sha256, host_id, " &
-    "former_host_ids, daily_allowance_bytes, added_at_unix_millis, version " &
+    "former_host_ids, daily_allowance_bytes, added_at_unix_millis, version, " &
+    "role " &
     "FROM host_registry FINAL ORDER BY fleet_name FORMAT TSV")
   for line in text.splitLines():
     if line.len == 0:
@@ -176,7 +181,7 @@ proc loadRegistry*(ch: ClickHouse): HostRegistry =
         hostId: f[2], formerHostIds: parseArray(f[3]),
         dailyAllowanceBytes: parseBiggestInt(f[4]),
         addedAtUnixMillis: parseBiggestInt(f[5]),
-        version: parseBiggestInt(f[6])))
+        version: parseBiggestInt(f[6]), role: f[7]))
     except ValueError:
       raise newException(RegistryError, "unreadable registry row")
 
@@ -222,6 +227,7 @@ proc writeHost(ch: ClickHouse; host: RegisteredHost) =
   w.putInt64(host.dailyAllowanceBytes)
   w.putInt64(host.addedAtUnixMillis)
   w.putInt64(host.version)
+  w.putString(host.role)
   ch.insertRowBinary("host_registry", registryColumns, w.buf)
 
 proc checkUnbound(registry: HostRegistry; hostId: string) =
@@ -231,7 +237,8 @@ proc checkUnbound(registry: HostRegistry; hostId: string) =
         " is already bound to " & host.fleetName)
 
 proc addHost*(ch: ClickHouse; fleetName, hostId: string; nowUnixMillis: int64;
-              dailyAllowanceBytes = defaultDailyAllowanceBytes): string =
+              dailyAllowanceBytes = defaultDailyAllowanceBytes;
+              role = ""): string =
   ## Issues a host's token, bound to `fleetName` and `hostId`, and returns it.
   ## The token is shown to the operator this once; the hub keeps its hash.
   ## Not for concurrent use: the operator runs one registry command at a time.
@@ -241,6 +248,8 @@ proc addHost*(ch: ClickHouse; fleetName, hostId: string; nowUnixMillis: int64;
     raise newException(RegistryError, "not a usable host id")
   if dailyAllowanceBytes <= 0:
     raise newException(RegistryError, "the daily allowance must be positive")
+  if role.len > 0 and not isRegistryName(role):
+    raise newException(RegistryError, "not a usable role")
   let registry = ch.loadRegistry()
   for host in registry.hosts:
     if host.fleetName == fleetName:
@@ -251,7 +260,7 @@ proc addHost*(ch: ClickHouse; fleetName, hostId: string; nowUnixMillis: int64;
   ch.writeHost(RegisteredHost(fleetName: fleetName,
     tokenSha256: sha256Hex(result), hostId: hostId,
     dailyAllowanceBytes: dailyAllowanceBytes,
-    addedAtUnixMillis: nowUnixMillis, version: nowUnixMillis))
+    addedAtUnixMillis: nowUnixMillis, version: nowUnixMillis, role: role))
 
 proc rebindHost*(ch: ClickHouse; fleetName, newHostId: string;
                  nowUnixMillis: int64) =

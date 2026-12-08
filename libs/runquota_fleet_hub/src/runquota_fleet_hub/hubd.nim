@@ -5,7 +5,7 @@
 ##
 ##   runquota-hubd serve --listen HOST:PORT --scratch DIR [connection]
 ##   runquota-hubd schema [connection]
-##   runquota-hubd hosts add <fleet-name> --host-id ID
+##   runquota-hubd hosts add <fleet-name> --host-id ID [--role ROLE]
 ##                           [--daily-allowance-bytes N] [connection]
 ##   runquota-hubd hosts rebind <fleet-name> --host-id ID [connection]
 ##   runquota-hubd hosts list [connection]
@@ -47,7 +47,8 @@ const
   usageText* = """usage:
   runquota-hubd serve --listen HOST:PORT --scratch DIR [connection]
   runquota-hubd schema [connection]
-  runquota-hubd hosts add <fleet-name> --host-id ID [--daily-allowance-bytes N] [connection]
+  runquota-hubd hosts add <fleet-name> --host-id ID [--role ROLE]
+                          [--daily-allowance-bytes N] [connection]
   runquota-hubd hosts rebind <fleet-name> --host-id ID [connection]
   runquota-hubd hosts list [connection]
 connection: --clickhouse URL --clickhouse-user NAME
@@ -57,7 +58,7 @@ type
   HubdArgs = object
     words: seq[string]
     clickhouse, user, passwordFile, database: string
-    listen, scratch, hostId: string
+    listen, scratch, hostId, role: string
     dailyAllowanceBytes: int64
 
   UsageError = object of CatchableError
@@ -84,6 +85,7 @@ proc parseArgs(params: seq[string]): HubdArgs =
       of "listen": result.listen = value
       of "scratch": result.scratch = value
       of "host-id": result.hostId = value
+      of "role": result.role = value
       of "daily-allowance-bytes":
         try: result.dailyAllowanceBytes = parseBiggestInt(value)
         except ValueError:
@@ -214,7 +216,7 @@ proc runHubd*(params: seq[string]): int =
           raise newException(UsageError,
             "hosts add <fleet-name> --host-id ID")
         stdout.writeLine(ch.addHost(words[2], args.hostId, nowMillis(),
-          args.dailyAllowanceBytes))
+          args.dailyAllowanceBytes, args.role))
       of "rebind":
         if words.len != 3 or args.hostId.len == 0:
           raise newException(UsageError,
@@ -225,7 +227,8 @@ proc runHubd*(params: seq[string]): int =
           raise newException(UsageError, "hosts list takes no argument")
         for host in ch.loadRegistry().hosts:
           stdout.writeLine([host.fleetName, host.hostId,
-            host.formerHostIds.join(","), $host.dailyAllowanceBytes].join("\t"))
+            host.formerHostIds.join(","), $host.dailyAllowanceBytes,
+            host.role].join("\t"))
       else:
         raise newException(UsageError, "hosts add|rebind|list")
     else:

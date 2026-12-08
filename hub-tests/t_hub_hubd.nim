@@ -57,13 +57,13 @@ suite "runquota-hubd":
 
     check run(@["schema"])[1] == 0
     let (added, addedCode) = run(@["hosts", "add", "one", "--host-id",
-      "host-one"])
+      "host-one", "--role", "ci"])
     check addedCode == 0
     let token = added.strip()
     check token.startsWith("rqfh_")
     check token.splitLines().len == 1
     check run(@["hosts", "list"])[0].strip() == "one\thost-one\t\t" &
-      $defaultDailyAllowanceBytes
+      $defaultDailyAllowanceBytes & "\tci"
 
     let (usage, usageCode) = run(@["hosts", "add", "one"])
     check usageCode == 2
@@ -121,7 +121,7 @@ suite "runquota-hubd":
     # A reinstalled host: its new id is accepted, its old one no longer.
     check run(@["hosts", "rebind", "one", "--host-id", "host-one-b"])[1] == 0
     check run(@["hosts", "list"])[0].strip() == "one\thost-one-b\thost-one\t" &
-      $defaultDailyAllowanceBytes
+      $defaultDailyAllowanceBytes & "\tci"
     let b = buildArtifacts(dir / "b", defaultSpec("host-one-b"))[0]
     check post(token, compressZstd(readFile(b))).code == Http200
     let old = post(token, compressZstd(readFile(a)))

@@ -38,6 +38,7 @@
 ## * creates a missing table;
 ## * adds a missing column (`ALTER TABLE … ADD COLUMN`): the store's
 ##   migrations add columns, and that is the one change inferred here;
+## * replaces every view (`views`), which holds no data;
 ## * refuses any other difference (a column whose type changed, a table
 ##   whose key changed), naming it, for a migration written by hand. A
 ##   column the hub no longer derives is left in place: rows are inserted
@@ -53,6 +54,7 @@ import runquota_observation_store
 import ./clickhouse
 import ./hub_table
 import ./registry
+import ./views
 
 export hub_table
 
@@ -256,6 +258,8 @@ proc createFleetSchema*(ch: ClickHouse; database: string): string =
       let failure = migrateTable(ch, database, table)
       if failure.len > 0:
         return failure & ": a migration written by hand is needed"
+    for statement in viewStatements(database):
+      discard ch.execute(statement)
     if spine != spineSchemaVersion or revision != hubSchemaRevision:
       discard ch.execute("INSERT INTO " & database & ".hub_schema " &
         "(spine_version, hub_revision) VALUES (" & $spineSchemaVersion &
