@@ -546,9 +546,15 @@ suite "observation_store_users":
       let exported = openObservationStore(destination)
       let row = exported.userRow(alice)
       check row.isSome
-      # The key and its preimage travel unredacted under every policy:
-      # merge compares the principal to refuse collisions.
-      check row.get.principal == AliceSid
+      # The key travels under every policy. A SID principal travels as
+      # itself only unredacted; from `default` upward it is a redaction
+      # token, and the merge keeps a real principal over a token
+      # (`t_sid_principal_redaction_and_merge`).
+      if policy == rpNone:
+        check row.get.principal == AliceSid
+      else:
+        check row.get.principal.startsWith("[redacted:owner-principal:")
+        check AliceSid notin row.get.principal
       let manifest = readExportManifest(destination)
       check manifest.ok
       if policy == rpNone:
