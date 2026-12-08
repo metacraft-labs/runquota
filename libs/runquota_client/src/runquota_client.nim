@@ -525,8 +525,10 @@ type
       ## `crcInvalidClass`, whose hint told the user to name a valid class.
     crcPathTooLong
       ## A path the client had to connect to does not fit the platform's
-      ## socket address (`sun_path`, or `windowsPipeNameLimit` for a pipe
-      ## name, both checked before any connect or open): the class
+      ## socket address (`sun_path`, or `windowsPipeNameLimit` UTF-16 code
+      ## units for a pipe name, both checked before any connect or open;
+      ## `tryConnectDefault` reads an `EndpointPathTooLongError` raised
+      ## outside `connectForClass` the same way, `asClassRefusal`): the class
       ## socket's own path (`failedEndpoint` empty: nothing was tried), or
       ## the shared endpoint's when the class has no socket
       ## (`failedEndpoint` names it). No connect was made, so `osError` is
@@ -874,6 +876,12 @@ type
     osError*: int32
       ## The OS error code of the failed connect, 0 when the failure was not
       ## an OS error (as `ClassSocketRefusedError.osError`).
+    pathTooLong*: bool
+      ## The failure was an `EndpointPathTooLongError`: the path does not
+      ## fit the platform's socket address, so no connect was made. Said
+      ## outright rather than read from `osError`, whose code for it
+      ## (`ENAMETOOLONG`, or Windows' 206 for a pipe name) depends on which
+      ## check refused it, not on the host.
 
   UnleasedFallback* = object
     ## What a launcher does after `tryConnectDefault` failed.
@@ -923,6 +931,53 @@ proc osErrorKind(code: int32): ConnectFailureKind =
 proc oneLine(text: string): string =
   text.replace('\n', ' ').replace('\r', ' ').strip()
 
+proc osConnectFailure*(endpoint: string; code: int32; message: string;
+                       pathTooLong: bool): ConnectFailure =
+  ## The `ConnectFailure` `tryConnectDefault` reports for an `OSError` with
+  ## `code` and `message` raised while connecting to `endpoint`.
+  ## `pathTooLong` says the error was an `EndpointPathTooLongError`, whose
+  ## own message names the path and its length; the OS's text for its code
+  ## would only say "File name too long".
+  var text = ""
+  if code != 0 and not pathTooLong:
+    text = osErrorMsg(OSErrorCode(code)).oneLine()
+  if text.len == 0:
+    text = oneLine(message)
+  ConnectFailure(
+    kind: (if code != 0: osErrorKind(code) else: cfkOther),
+    endpoint: endpoint,
+    errorName: (if code != 0: osErrorName(code) else: "error"),
+    detail: text, osError: code, pathTooLong: pathTooLong)
+
+proc asClassRefusal*(failure: ConnectFailure;
+                     className: string): ConnectFailure =
+  ## `failure` (any kind but `cfkClassRefused`) as the class refusal it is
+  ## when `className` was named: `tryConnectDefault` never runs work that
+  ## named a class unleased, whatever failed. Its cause is read from the
+  ## failure the same way `connectForClass` reads a connect's.
+  ##
+  ## A PATH TOO LONG IS `crcPathTooLong` HERE TOO (`pathTooLong`). Its
+  ## error code (`ENAMETOOLONG`, or 206 for a pipe name) reads as
+  ## `cfkOther`, and as "no answer" it told the user to start a daemon, and
+  ## a launcher retried, for a path no daemon can ever listen at. As in
+  ## `connectForClass`, no connect was made, so `osError` is 0.
+  let pathTooLong = failure.pathTooLong
+  let cause =
+    if pathTooLong: crcPathTooLong
+    else:
+      case failure.kind
+      of cfkRefused: crcKernelDenied
+      of cfkUntrusted: crcUntrusted
+      of cfkDenied: crcDaemonRefused
+      of cfkAbsent, cfkNotListening, cfkOther, cfkNone, cfkClassRefused:
+        crcNoAnswer
+  ConnectFailure(kind: cfkClassRefused, endpoint: failure.endpoint,
+    errorName: "class " & className & " refused",
+    detail: failure.errorName & (if failure.detail.len > 0:
+      ": " & failure.detail else: ""),
+    classCause: cause, osError: (if pathTooLong: 0'i32 else: failure.osError),
+    pathTooLong: pathTooLong)
+
 proc tryConnectDefault*(client: var RunQuotaClient;
                         failure: var ConnectFailure): bool =
   ## `connectDefault` that answers instead of raising: `true` with `client`
@@ -959,38 +1014,17 @@ proc tryConnectDefault*(client: var RunQuotaClient;
     failure = ConnectFailure(kind: cfkUntrusted, endpoint: endpoint,
       errorName: "trust check", detail: oneLine(error.msg))
   except OSError as error:
-    let code = error.errorCode
-    var text = ""
-    if code != 0 and not (error of EndpointPathTooLongError):
-      text = osErrorMsg(OSErrorCode(code)).oneLine()
-    if text.len == 0:
-      text = oneLine(error.msg)
-    failure = ConnectFailure(
-      kind: (if code != 0: osErrorKind(code) else: cfkOther),
-      endpoint: endpoint,
-      errorName: (if code != 0: osErrorName(code) else: "error"),
-      detail: text, osError: code)
+    failure = osConnectFailure(endpoint, error.errorCode, error.msg,
+      error of EndpointPathTooLongError)
   except CatchableError as error:
     failure = ConnectFailure(kind: cfkOther, endpoint: endpoint,
       errorName: "error", detail: oneLine(error.msg))
   # WITH A CLASS NAMED, NOTHING THAT FAILED IS RUN UNLEASED -- not even a
   # failure before `connectForClass` was reached (an endpoint that could not
-  # be resolved): the work asked for a reservation. Its cause is read from
-  # the failure the same way `connectForClass` reads a connect's.
+  # be resolved): the work asked for a reservation.
   let className = getEnv(classEnvVarName).strip()
   if className.len > 0 and failure.kind != cfkClassRefused:
-    let cause =
-      case failure.kind
-      of cfkRefused: crcKernelDenied
-      of cfkUntrusted: crcUntrusted
-      of cfkDenied: crcDaemonRefused
-      of cfkAbsent, cfkNotListening, cfkOther, cfkNone, cfkClassRefused:
-        crcNoAnswer
-    failure = ConnectFailure(kind: cfkClassRefused, endpoint: failure.endpoint,
-      errorName: "class " & className & " refused",
-      detail: failure.errorName & (if failure.detail.len > 0:
-        ": " & failure.detail else: ""),
-      classCause: cause, osError: failure.osError)
+    failure = asClassRefusal(failure, className)
   false
 
 proc strictRequested*(): bool =
