@@ -1,7 +1,9 @@
 ## With `RUNQUOTA_CLASS` set, no failure to reach the class ends with the
 ## command running unleased.
 ##
-## RAN ON: Linux (x86_64); every case runs on any POSIX host.
+## RAN ON: Linux (x86_64), macOS (aarch64). The first case runs on any POSIX
+## host. The second needs a daemon that serves a class socket, which only
+## Linux's does (`ClassSocketsServed`); elsewhere it skips with that reason.
 ##
 ## A launcher that cannot reach a daemon usually warns and runs its command
 ## without a lease. Work that names a class asked for a reservation, and
@@ -32,6 +34,7 @@ when defined(posix):
   import std/[os, posix, strtabs, strutils, unittest]
 
   import runquota_client
+  from runquota_protocol import ClassSocketsServed
   import host_true_command
   import private_daemon_fixture
 
@@ -101,38 +104,44 @@ when defined(posix):
       discard posix.unlink((root / "class-ci.sock").cstring)
 
     test "a class socket that answers for another class is refused":
-      let root = scratchDir("clswrong")
-      defer: removeDir(root)
-      let socket = root / "rq.sock"
-      let env = privateEnv(socket)
-      # A real daemon declaring `gpu`, whose socket is linked where `ci`'s
-      # would be: the HelloOk names gpu.
-      writeFile(root / "host.toml", Head & "[reservation.gpu]\n")
-      var daemon = launchOwned(root, socket, env,
-        daemonArgs(root, socket, @["--cpu-milli", "4000"]),
-        what = "the private daemon")
-      var stopped = false
-      defer:
-        if not stopped: stopOwned(daemon)
-      prerequisite symlinkExists(root / "class-ci.sock") == false
-      createSymlink(root / "class-gpu.sock", root / "class-ci.sock")
-      # A link is not a socket: refused before any connect.
-      refused(runWithClass(env, "ci"), "ci", root / "class-ci.sock")
-      discard posix.unlink((root / "class-ci.sock").cstring)
-      prerequisite posix.link((root / "class-gpu.sock").cstring,
-        (root / "class-ci.sock").cstring) == 0
-      refused(runWithClass(env, "ci"), "ci", root / "class-ci.sock")
-      check "answered for class gpu" in runWithClass(env, "ci").output
-      discard posix.unlink((root / "class-ci.sock").cstring)
-      # And the declared class is served, the command run under a lease.
-      let served = runWithClass(env, "gpu")
-      checkpoint served.output
-      check served.code == 0
-      # A stopped daemon (both sockets unlinked): refused, not standalone.
-      stopOwned(daemon)
-      stopped = true
-      check not isSocket(root / "class-gpu.sock")
-      refused(runWithClass(env, "gpu"), "gpu", root / "class-gpu.sock")
+      when not ClassSocketsServed:
+        # The case needs a real daemon that serves a class socket to link
+        # where another class's would be; only Linux's daemon serves one.
+        echo "SKIPPED: this platform's daemon serves no class sockets yet"
+        skip()
+      else:
+        let root = scratchDir("clswrong")
+        defer: removeDir(root)
+        let socket = root / "rq.sock"
+        let env = privateEnv(socket)
+        # A real daemon declaring `gpu`, whose socket is linked where `ci`'s
+        # would be: the HelloOk names gpu.
+        writeFile(root / "host.toml", Head & "[reservation.gpu]\n")
+        var daemon = launchOwned(root, socket, env,
+          daemonArgs(root, socket, @["--cpu-milli", "4000"]),
+          what = "the private daemon")
+        var stopped = false
+        defer:
+          if not stopped: stopOwned(daemon)
+        prerequisite symlinkExists(root / "class-ci.sock") == false
+        createSymlink(root / "class-gpu.sock", root / "class-ci.sock")
+        # A link is not a socket: refused before any connect.
+        refused(runWithClass(env, "ci"), "ci", root / "class-ci.sock")
+        discard posix.unlink((root / "class-ci.sock").cstring)
+        prerequisite posix.link((root / "class-gpu.sock").cstring,
+          (root / "class-ci.sock").cstring) == 0
+        refused(runWithClass(env, "ci"), "ci", root / "class-ci.sock")
+        check "answered for class gpu" in runWithClass(env, "ci").output
+        discard posix.unlink((root / "class-ci.sock").cstring)
+        # And the declared class is served, the command run under a lease.
+        let served = runWithClass(env, "gpu")
+        checkpoint served.output
+        check served.code == 0
+        # A stopped daemon (both sockets unlinked): refused, not standalone.
+        stopOwned(daemon)
+        stopped = true
+        check not isSocket(root / "class-gpu.sock")
+        refused(runWithClass(env, "gpu"), "gpu", root / "class-gpu.sock")
 
 when not defined(posix):
   import ../support/reasoned_skip
