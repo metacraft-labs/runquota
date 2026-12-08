@@ -533,7 +533,10 @@ type
       ## the shared endpoint's when the class has no socket
       ## (`failedEndpoint` names it). No connect was made, so `osError` is
       ## 0. No daemon can ever answer there: neither another process nor a
-      ## retry changes it, only a shorter endpoint directory does.
+      ## retry changes it, only a shorter endpoint directory does. A pipe
+      ## name holding a NUL character (`runquota_ipc.pipeNameHoldsNul`) is
+      ## refused for this cause too: it cannot be represented either, since
+      ## Windows would read it only up to the NUL.
     crcUntrusted
       ## This client's own trust check refused the path before connecting:
       ## not a socket (a link, a file), a directory or socket whose owner,
@@ -902,6 +905,7 @@ proc osErrorName(code: int32): string =
     of 2: "ERROR_FILE_NOT_FOUND"
     of 3: "ERROR_PATH_NOT_FOUND"
     of 5: "ERROR_ACCESS_DENIED"
+    of 123: "ERROR_INVALID_NAME"
     of 206: "ERROR_FILENAME_EXCED_RANGE"
     of 231: "ERROR_PIPE_BUSY"
     else: "error " & $code
@@ -1089,7 +1093,8 @@ proc failureHint*(failure: ConnectFailure): string =
       of crcPathTooLong:
         "A socket path there does not fit the platform; shorten the " &
           "endpoint's directory (RUNQUOTA_SOCKET, RUNQUOTA_USER_ENDPOINT_DIR " &
-          "or --socket)."
+          "or --socket), or remove the NUL character from a pipe name that " &
+          "holds one."
       of crcInvalidClass:
         "Name a valid class in RUNQUOTA_CLASS."
       of crcUnsupportedEndpoint:
