@@ -510,6 +510,12 @@ type
     dir*: string
     path*: string
     fd*: cint
+      ## Read-write: tokens are written and withheld through it, and it
+      ## keeps the FIFO open between the command's readers.
+    countFd*: cint
+      ## Read-only, never read from: what `idleTokens` counts through.
+      ## XNU answers FIONREAD on a read-write FIFO descriptor with the
+      ## write side's count, always 0 (`idleTokens`).
     served*: int
     growOpen*: bool
       ## Whether the grow-request FIFO (`openGrowRequests`) is in place.
@@ -522,7 +528,8 @@ when defined(posix):
     ## A fresh FIFO holding `tokens` bytes, in a fresh 0700 directory under
     ## the temporary directory, opened read-write and close-on-exec by this
     ## process. The command opens it by path; this descriptor is what keeps
-    ## the tokens alive between their readers.
+    ## the tokens alive between their readers. A second, read-only
+    ## descriptor (`countFd`) is opened only to count the idle tokens.
     var pattern = getTempDir() / "runquota-js.XXXXXX"
     let made = mkdtemp(pattern.cstring)
     if made.isNil:
@@ -531,6 +538,7 @@ when defined(posix):
     result.dir = $made
     result.path = result.dir / "fifo"
     result.fd = -1
+    result.countFd = -1
     if mkfifo(result.path.cstring, Mode(0o600)) != 0:
       let reason = $strerror(errno)
       discard rmdir(result.dir.cstring)
@@ -543,12 +551,24 @@ when defined(posix):
       discard unlink(result.path.cstring)
       discard rmdir(result.dir.cstring)
       raise newException(OSError, "cannot open the jobserver FIFO: " & reason)
+    # Opened after the read-write end, so a non-blocking read-only open
+    # cannot fail for want of a writer (it never does, but there is one).
+    result.countFd = posix.open(result.path.cstring,
+      O_RDONLY or O_NONBLOCK or O_CLOEXEC)
+    if result.countFd < 0:
+      let reason = $strerror(errno)
+      discard posix.close(result.fd)
+      discard unlink(result.path.cstring)
+      discard rmdir(result.dir.cstring)
+      raise newException(OSError, "cannot open the jobserver FIFO for " &
+        "counting: " & reason)
     if tokens > 0:
       let bytes = repeat(TokenByte, tokens)
       # A FIFO's buffer is at least PIPE_BUF (4 KiB) and a grant is far
       # narrower than that, so one write puts every token in at once.
       if posix.write(result.fd, bytes.cstring, bytes.len) != bytes.len:
         let reason = $strerror(errno)
+        discard posix.close(result.countFd)
         discard posix.close(result.fd)
         discard unlink(result.path.cstring)
         discard rmdir(result.dir.cstring)
@@ -620,6 +640,9 @@ when defined(posix):
     ## Removes the FIFO and its directory. A process that still has the
     ## FIFO open keeps its descriptor, but no new one can find it.
     fifo.closeGrowRequests()
+    if fifo.countFd >= 0:
+      discard posix.close(fifo.countFd)
+      fifo.countFd = -1
     if fifo.fd >= 0:
       discard posix.close(fifo.fd)
       fifo.fd = -1
@@ -669,12 +692,19 @@ when defined(posix):
 
   proc idleTokens*(fifo: JobserverFifo): int =
     ## How many tokens sit in the FIFO unused right now, without taking any:
-    ## the bytes waiting to be read (`FIONREAD`, which Linux and macOS both
-    ## answer for a FIFO). 0 when the count cannot be had, which reads as
-    ## "all in use": it never narrows, and a grow request still needs a
-    ## reader seen waiting.
+    ## the bytes waiting to be read (`FIONREAD`), asked of the READ-ONLY
+    ## `countFd`. Linux answers any FIFO descriptor. XNU answers one opened
+    ## read-write twice, first with the read side's count and then,
+    ## overwriting it, with the write side's, which is always 0
+    ## (`fifo_ioctl`:
+    ## https://github.com/apple-oss-distributions/xnu/blob/main/bsd/miscfs/fifofs/fifo_vnops.c).
+    ## `fstat`'s `st_size` is no substitute: both kernels report 0 for a
+    ## FIFO. 0 when the count cannot be had, which reads as "all in use":
+    ## it never narrows, and a grow request still needs a reader seen
+    ## waiting.
     var count: cint = 0
-    if ioctlCount(fifo.fd, FIONREAD, addr count) != 0:
+    if fifo.countFd < 0 or
+        ioctlCount(fifo.countFd, FIONREAD, addr count) != 0:
       return 0
     max(0, int(count))
 
