@@ -258,10 +258,17 @@ when defined(posix):
       # the exiting child closes the pipe must not be read as a stall. The
       # caller checks the clock against the deadline after a success.
       while not eof and result.outcome.len == 0:
-        let remaining = int((deadline - getMonoTime()).inMilliseconds)
-        if remaining <= 0:
+        # THE DEADLINE IS COMPARED AS A MONOTIME, and the poll's timeout is
+        # rounded UP to whole milliseconds. Truncating it fired the watchdog
+        # up to a millisecond early: with 0.9 ms left, `inMilliseconds`
+        # reads 0, and the control case below measured 1999 ms against its
+        # 2000 ms deadline on a CI runner.
+        let left = deadline - getMonoTime()
+        if left <= DurationZero:
           result.watchdogFired = true
           break
+        let remaining = int((left + initDuration(nanoseconds = 999_999)).
+          inMilliseconds)
         var pfd = TPollfd(fd: fds[0], events: POLLIN)
         let ready = poll(addr pfd, Tnfds(1), cint(remaining))
         if ready < 0:
