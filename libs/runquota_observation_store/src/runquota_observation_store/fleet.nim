@@ -426,8 +426,17 @@ proc createArtifactSchema*(path: string; detail: var string): bool =
   ## migration ladder run on an empty database, then every trigger and the
   ## daemon-owned tables dropped. The artifact is a file the hub parses
   ## against an exact allow-list, so it carries tables and their columns,
-  ## never code.
+  ## never code. ``path`` may already exist EMPTY (the caller created it
+  ## with its access restricted, ``exportSince``'s ``createFile``): SQLite
+  ## takes an empty file as a new database and keeps the file's access.
+  if symlinkExists(path):
+    detail = "artifact path is a symbolic link: " & path
+    return false
+  var existing = 0'i64
   if fileExists(path):
+    try: existing = getFileSize(path)
+    except CatchableError: existing = -1
+  if existing != 0:
     detail = "artifact already exists: " & path
     return false
   for version in 0 ..< int(spineSchemaVersion):
@@ -608,9 +617,16 @@ proc extensionTableSql(path: string): Table[string, string] =
       if isPlainIdentifier(name):
         result[name] = hexText(f[1])
 
+type ArtifactFileCreator* = proc (path: string): string {.nimcall, gcsafe.}
+  ## Creates ``path`` EMPTY with access for the exporting account only, ""
+  ## on success or why not. The daemon passes its store-file creator, so
+  ## an artifact is that narrow from its first instant on every platform
+  ## (a Windows DACL is part of the create), not narrowed afterwards.
+
 proc exportSince*(store: ObservationStore; owners: FleetOwners;
                   maxEntries: int; spoolDir: string;
-                  nowUnixMillis: int64): FleetExport =
+                  nowUnixMillis: int64;
+                  createFile: ArtifactFileCreator = nil): FleetExport =
   ## ``ExportSince``: the entries after the acknowledged cursor, up to
   ## ``maxEntries`` (``defaultExportEntries`` when 0 or less, and never
   ## more than ``maxExportEntries``), written as one artifact per consent
@@ -661,9 +677,10 @@ proc exportSince*(store: ObservationStore; owners: FleetOwners;
       byClass[consentPerson].add(e)
 
   try:
+    # Restricting the spool is the CALLER's (the daemon's `store_files`),
+    # which can prove it on every platform; a caller without one gets a
+    # plain directory.
     createDir(spoolDir)
-    when defined(posix):
-      setFilePermissions(spoolDir, {fpUserRead, fpUserWrite, fpUserExec})
   except CatchableError as error:
     result.detail = "cannot prepare the spool directory " & spoolDir & ": " &
       error.msg
@@ -702,6 +719,12 @@ proc exportSince*(store: ObservationStore; owners: FleetOwners;
       ".sqlite")
     let artifactPath = finalPath & partialSuffix
     var failure = ""
+    if createFile != nil:
+      failure = createFile(artifactPath)
+      if failure.len > 0:
+        result.detail = "could not create the artifact: " & failure
+        discardWritten(result.artifacts, artifactPath)
+        return
     if not createArtifactSchema(artifactPath, failure):
       result.detail = failure
       discardWritten(result.artifacts, artifactPath)

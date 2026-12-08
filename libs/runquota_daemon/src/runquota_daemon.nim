@@ -10155,6 +10155,10 @@ type
       ## Never taken while `lock` is held, nor `lock` while it is.
     fleetPlanSerial: int64
       ## Under `lock`: the serial of the latest journal plan decided.
+    fleetSpoolReady: string
+      ## Under `fleetLock`: the spool this process has prepared
+      ## (`prepareFleetSpool`), so it is proven once, before the first
+      ## export, and not set aside again by every later one.
     fleetAppliedSerial: int64
       ## Under `fleetLock`: the serial of the latest plan applied. A plan
       ## decided earlier but applied later (two reloads racing to apply) is
@@ -10935,12 +10939,31 @@ proc handleFleetRequest(connection: var LocalConnection;
       return
     let spool = handle.path.parentDir / "fleet-spool"
     acquire(sharedDaemon.fleetLock)
+    var spoolRefusal = ""
     let exported =
       try:
-        handle.exportSince(owners, int(msg.maxEntries), spool,
-          unixMillisNow())
+        # The spool and every artifact are the daemon's alone from their
+        # first instant (`store_files`), on Windows by a DACL set at create.
+        if sharedDaemon.fleetSpoolReady != spool:
+          var aside = ""
+          spoolRefusal = prepareFleetSpool(spool, aside)
+          if spoolRefusal.len == 0:
+            sharedDaemon.fleetSpoolReady = spool
+          if aside.len > 0:
+            try:
+              echo "runquota fleet: the existing spool was not provably " &
+                "the daemon's and was set aside at " & aside
+              flushFile(stdout)
+            except CatchableError: discard
+        if spoolRefusal.len > 0: FleetExport()
+        else: handle.exportSince(owners, int(msg.maxEntries), spool,
+          unixMillisNow(), createArtifactFile)
       finally:
         release(sharedDaemon.fleetLock)
+    if spoolRefusal.len > 0:
+      connection.sendError(frame.header.requestId, diagnostic(diagInternal,
+        "fleet export refused: " & spoolRefusal))
+      return
     if not exported.ok:
       connection.sendError(frame.header.requestId, diagnostic(diagInternal,
         "fleet export failed: " & exported.detail))

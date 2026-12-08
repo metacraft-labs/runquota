@@ -10,6 +10,11 @@
 ##   artifact (the owner is named by `share-owners`) carrying that
 ##   execution, and answers its range; `AckExport` moves the cursor, which
 ##   `runquota fleet status --json` reports.
+## * The artifact is created with mode 0600 before SQLite writes into it,
+##   in a spool of mode 0700. Mutation: the daemon not passing its
+##   store-file creator (the artifact comes out under the umask, 0644).
+##   The Windows arm (DACLs set at create, `store_files`) is compiled by
+##   `nim check --os:windows` but not executed here: the fixture is POSIX.
 ## * A reload without `[fleet]` turns the journal off, and `ExportSince` is
 ##   then refused as not shipping. Mutation: the reload not re-planning the
 ##   journal (a lease after it is still journaled).
@@ -102,6 +107,15 @@ when defined(linux) or defined(macosx):
       let db = root / "observations.sqlite3"
       hostFile(root, fleet = true)
       var daemon: Process = nil
+      # A permissive umask, inherited by the daemon, so a file it did NOT
+      # create narrow would show it (0644), whatever the runner's umask.
+      let savedUmask = umask(Mode(0o022))
+      defer: discard umask(savedUmask)
+      # A spool left from before, wide and holding a stale file: the
+      # daemon narrows its own (POSIX: a real directory of its account).
+      createDir(root / "fleet-spool")
+      setFilePermissions(root / "fleet-spool", {fpUserRead, fpUserWrite,
+        fpUserExec, fpGroupRead, fpGroupExec, fpOthersRead, fpOthersExec})
       try:
         daemon = startDaemon(root, socket)
         prerequisite awaitSocket(daemon, socket),
@@ -126,6 +140,13 @@ when defined(linux) or defined(macosx):
           check artifact.digest.startsWith("sha256:")
           check artifact.rows >= 2   # the run and the execution
           check fileExists(artifact.path)
+          # The daemon's alone from their first instant: the artifact is
+          # created 0600 before SQLite writes into it, the spool is 0700.
+          # (Under the umask set above, a file SQLite created is 0644.)
+          check getFilePermissions(artifact.path) == {fpUserRead,
+            fpUserWrite}
+          check getFilePermissions(artifact.path.parentDir) == {fpUserRead,
+            fpUserWrite, fpUserExec}
           # The key itself is redacted under `default`, so count the rows:
           # the store held exactly this one execution when it was exported.
           let (count, code) = execCmdEx(quoteShell(findExe("sqlite3")) &
