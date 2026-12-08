@@ -429,7 +429,7 @@ package runquota:
           @[("RUNQUOTA_CGROUP_ROOT", "off")]
       let executed = shell(
         command = "bash scripts/run_test_binary.sh " & quoteShell(output),
-        extraEnv = testEnv,
+        extraEnv = testEnv & @[("RUNQUOTA_TEST_APPS_DIR", testAppsDir)],
         after = executeAfter,
         extraInputs = @[output, testAppsDir & "/runquota" & exeSuffix,
                          testAppsDir & "/runquotad" & exeSuffix,
@@ -438,7 +438,6 @@ package runquota:
                          "scripts/test_case_verdict.sh"],
         cacheable = not isolatesEnvironment,
         dependencyPolicy = executePolicy,
-        extraEnv = [("RUNQUOTA_TEST_APPS_DIR", testAppsDir)],
         actionId = "runquota.test_execute." & name)
       appendRegisteredActionToolIdentityRefs(executed.id,
         ["timeout", "sleep", "nim", backendCompiler, "sqlite3", "sh", "bash", "git", "mkdir"])
