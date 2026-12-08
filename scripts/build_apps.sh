@@ -18,6 +18,11 @@ if [ "${RUNQUOTA_TEST_KNOBS:-0}" = 1 ]; then
   knob_flags=(-d:runquotaTestKnobs)
 fi
 
+# WHICH APPS. apps/entrypoints.txt by default; the fleet hub's
+# (apps/hub-entrypoints.txt) link libzstd, which only the `hub` dev shell
+# carries, so they are built only when asked for.
+entrypoints="${RUNQUOTA_ENTRYPOINTS:-apps/entrypoints.txt}"
+
 while read -r name path _; do
   name="${name%$'\r'}"
   path="${path%$'\r'}"
@@ -32,7 +37,7 @@ while read -r name path _; do
     --nimcache:"build/nimcache/${name}" \
     --out:"build/bin/${name}" \
     "${path}"
-done < apps/entrypoints.txt
+done < "${entrypoints}"
 
 # RECORD WHAT WAS BUILT, so a later consumer can ask rather than assume.
 # `build/bin/runquotad` is an INPUT to the integration tests and to every

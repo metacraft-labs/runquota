@@ -247,6 +247,15 @@ fi
 # Application binaries are a prerequisite for the tests (t_entrypoints and the
 # e2e suites exec them), so a failure here is fatal rather than aggregated.
 ./scripts/build_apps.sh
+# A separate suite's own apps: `apps/<suite>-entrypoints.txt` for
+# RUNQUOTA_TEST_ROOT=<suite>-tests (the fleet hub's, which only its dev
+# shell can link).
+if [ -n "${RUNQUOTA_TEST_ROOT:-}" ]; then
+  suite_entrypoints="apps/${RUNQUOTA_TEST_ROOT%-tests}-entrypoints.txt"
+  if [ -f "${suite_entrypoints}" ]; then
+    RUNQUOTA_ENTRYPOINTS="${suite_entrypoints}" ./scripts/build_apps.sh
+  fi
+fi
 
 # ---------------------------------------------------------------------------
 # What a binary ran, not only how it exited

@@ -1,0 +1,6 @@
+# The fleet hub's apps: built by `scripts/build_apps.sh` with
+# RUNQUOTA_ENTRYPOINTS=apps/hub-entrypoints.txt, in the `hub` dev shell,
+# which carries the libzstd they link. Kept out of apps/entrypoints.txt so
+# that the hosts' build, packaging and Windows CI never need it.
+# name path
+runquota-hubd apps/runquota-hubd/runquota_hubd.nim
