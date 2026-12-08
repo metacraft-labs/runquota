@@ -16,7 +16,7 @@ Re-measuring takes as long as the work itself, and gives you a sample of one.
 **`runquotad`** (the daemon, and the only reader of the store), the
 **observation store** (`observations.sqlite3` in the host state directory),
 the **stats key** (`command_stats_id`, the key that groups rows),
-**`runquota stats capture | top | export`**, **`capture=on|off`** (the daemon's
+**`runquota stats capture | top | export | summary`**, **`capture=on|off`** (the daemon's
 `--measurement` switch), **host profile** (the hardware a row was measured
 on), and **`termination`** (`exited` / `signalled` / `timeout` /
 `oom_killed` / `cap_exceeded` / `refused`).
@@ -107,12 +107,16 @@ runquota stats capture
 # The costliest keys on this hardware (total, count and max per key)
 runquota stats top --limit 30
 
+# Baseline, outcomes and last pass/fail of one key, one line per hardware
+# profile (add --json for the same figures as one document)
+runquota stats summary KEY
+
 # The last 20 runs of one key: when, how long, how they ended, at which commit
 runquota stats export KEY --limit 20 \
   | jq -c '{t: .started_at_unix_millis, ms: .duration_millis,
             end: .termination, exit: .exit_status, commit: .run_git_commit}'
 
-# A baseline: n, p50, p90 and max over complete captures only
+# The same baseline by hand: n, p50, p90 and max over complete captures only
 runquota stats export KEY --limit 600 | jq -s '
   map(select(.capture_completeness == "complete") | .duration_millis) | sort
   | {n: length, p50: .[length/2|floor], p90: .[length*0.9|floor], max: .[-1]}'

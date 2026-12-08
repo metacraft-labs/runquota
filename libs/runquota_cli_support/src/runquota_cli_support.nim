@@ -96,6 +96,10 @@ proc renderUsage*(programName: string): string =
     "    export writes one JSON object per execution to stdout (NDJSON) and its\n" &
     "    status to stderr, so 'stats export | jq ...' works; every recorded\n" &
     "    column is on the row, so jq does the ranking, percentiles and diffing.\n" &
+    "  " & programName & " stats summary KEY [--limit N] [--all-users] [--all-profiles] [--json]\n" &
+    "    summary prints one line per hardware profile over the newest --limit\n" &
+    "    rows (default and most 600): runs, p50/p90/max duration over complete\n" &
+    "    rows, peak memory, how the runs ended, and the last pass and failure.\n" &
     "    stats exit codes: 0 rows returned, 3 no answer (no-data/unknown-key/\n" &
     "    no-rows-in-scope), 4 no instrument (capture-off/daemon-unreachable/denied)\n" &
     "  " & programName & " run [--width N|MIN:PREF] [--stats-key KEY] [--expect-mem SIZE] [--state-dependent-peak] [--io-class CLASS] [--project P] [--entry-point E] [--adapter NAME|none|list] [--cap] [--verbose] -- COMMAND [ARG...]\n" &
@@ -1584,6 +1588,32 @@ proc runStatsExport(options: StatsOptions): int =
       echo renderNdjson(view)
   exitCode(view.status)
 
+proc runStatsSummary(options: StatsOptions): int =
+  ## The export query, folded per hardware profile by `viewOfSummary`. A
+  ## transport failure is reported as the instrument failing (exit 4), as
+  ## `export` reports it, never as an empty summary.
+  var client: RunQuotaClient
+  var failure = 0
+  if not connectForStats(options, client, failure):
+    return failure
+  defer: client.close()
+  var view: StatsAnswerView
+  try:
+    let answer = client.queryStats(statsSubjectExport, options.statsKey,
+      scope = statsScopeOf(options), span = statsSpanOf(options),
+      limit = options.limit)
+    let probe =
+      if answer.extensionRows.len == 0 and answer.captureEnabled:
+        probeRowCount(client, statsSubjectExport, options.statsKey)
+      else: 0
+    view = viewOfSummary(options, answer, probe)
+  except CatchableError as error:
+    view = unreachableView(options,
+      error.msg & " — a response this size may have exceeded the " &
+      "transport's frame limit; retry with a smaller --limit.")
+  echo render(view, options.json)
+  exitCode(view.status)
+
 proc runStatsCapture(asJson: bool): int =
   ## "IS CAPTURE EVEN ON?" — asked the way every other verb asks it, from
   ## the same `captureEnabled` field they gate their answers on.
@@ -1628,14 +1658,17 @@ proc parseStatsOptions(args: seq[string]; options: var StatsOptions): string =
   ## that really does not exist, and a refused VALUE names the flag, the
   ## value and the bound it broke.
   if args.len == 0:
-    return "'stats' needs a verb: capture, top or export"
+    return "'stats' needs a verb: capture, top, export or summary"
   try:
     options.verb = parseEnum[StatsVerb](args[0])
   except ValueError:
     return "unrecognised 'stats' verb '" & args[0] &
-      "'; expected capture, top or export"
+      "'; expected capture, top, export or summary"
   options.limit =
-    if options.verb == svExport: DefaultExportLimit else: DefaultTopLimit
+    case options.verb
+    of svExport: DefaultExportLimit
+    of svSummary: MaxSummaryLimit
+    else: DefaultTopLimit
   var index = 1
   if index < args.len and not args[index].startsWith("--"):
     options.statsKey = args[index]
@@ -1661,14 +1694,18 @@ proc parseStatsOptions(args: seq[string]; options: var StatsOptions): string =
     else:
       return "unrecognised 'stats " & $options.verb & "' argument '" &
         args[index] & "'"
-  if options.verb == svExport and
+  if options.verb == svSummary and options.statsKey.len == 0:
+    return "'stats summary' needs a KEY: it summarises one stats key " &
+      "('runquota stats top' lists the keys the store holds)"
+  if options.verb in {svExport, svSummary} and
       (options.limit == 0'u32 or options.limit > MaxExportLimit):
     # REFUSED, NOT CLAMPED. A caller who asked for 5000 rows and silently
     # got 1200 would draw conclusions from a window they did not choose;
     # a caller told the bound can decide whether it matters. Zero is
     # refused with the rest: on the wire it means "no limit", which is the
     # largest export of all. (`top` keeps zero: a ranking row is small.)
-    return "--limit " & $options.limit & " is outside the 'stats export' " &
+    return "--limit " & $options.limit & " is outside the 'stats " &
+      $options.verb & "' " &
       "range of 1 to " & $MaxExportLimit & " rows: a response must fit " &
       "one 1 MiB protocol frame and a full row is about 1.4 KB. The rows " &
       "are the newest ones; export one KEY at a time to reach further " &
@@ -1694,6 +1731,7 @@ proc runStats(programName: string; args: seq[string]): int =
   of svCapture: runStatsCapture(options.json)
   of svTop: runStatsTop(options)
   of svExport: runStatsExport(options)
+  of svSummary: runStatsSummary(options)
 
 proc runThinApp*(programName: string): int =
   let args = commandLineParams()
