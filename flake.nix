@@ -1046,6 +1046,9 @@
           # has no /usr/share/zoneinfo, hence TZDIR.
           devShells.hub = self'.devShells.default.overrideAttrs (old: {
             nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.clickhouse ];
+            # The hub links libzstd (runquota_fleet_hub/zstd); in buildInputs
+            # so the compiler wrapper adds its headers and library path.
+            buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.zstd ];
             RUNQUOTA_CLICKHOUSE = "${pkgs.clickhouse}/bin/clickhouse";
             TZDIR = "${pkgs.tzdata}/share/zoneinfo";
           });
