@@ -675,20 +675,23 @@ proc runRun*(args: seq[string];
         let preferredMilli =
           if hidden: 1000'u32
           else: max(minMilli, uint32(preferred) * 1000'u32)
-        # MEMORY clamped to the parent's the same way, with a one-line
-        # notice: a lease's memory is a reservation, not a limit, and the
-        # host already admitted the parent.
-        let memory = clampMemoryToParent(
+        # MEMORY clamped to what the parent has free, by the daemon, with a
+        # one-line notice (to its total, by this client, against an older
+        # daemon; `subLeaseMemory`): a lease's memory is a reservation, not
+        # a limit, and the host already admitted the parent.
+        let memory = client.subLeaseMemory(
           if options.memoryGiven and not hidden: options.memoryBytes
           else: 0'u64)
         lease = session.requestSubLeaseWaiting(parent.get(), label, statsKey,
-          milliCpu(minMilli), milliCpu(preferredMilli), bytes(memory.bytes))
+          milliCpu(minMilli), milliCpu(preferredMilli), bytes(memory.bytes),
+          memoryClampable = memory.clampable)
         granted = true
-        # THE NOTICE ONLY ONCE THE CLAMPED SUB-LEASE IS HELD: a parent the
-        # daemon refuses as unusable sends this client to a host lease with
-        # the memory asked for, and a notice printed before the request
-        # would then be false.
-        let memoryNotice = memory.memoryClampNotice($parent.get())
+        # THE NOTICE ONLY ONCE THE CLAMPED SUB-LEASE IS HELD, naming what
+        # was granted: a parent the daemon refuses as unusable sends this
+        # client to a host lease with the memory asked for, and a notice
+        # printed before the request would then be false.
+        let memoryNotice = memory.memoryClampNotice(
+          lease.resources.memory.value, $parent.get())
         if memoryNotice.len > 0:
           stderr.writeLine("runquota run: " & memoryNotice)
         if options.verbose:

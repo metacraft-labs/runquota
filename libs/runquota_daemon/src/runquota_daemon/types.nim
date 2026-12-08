@@ -599,6 +599,11 @@ type
     subCpuMinMilli*: uint32
       ## A queued sub-lease's minimum width. Its `resources.cpu` holds the
       ## preferred width until the grant, which narrows it to what fits.
+    subMemoryClampable*: bool
+      ## A queued sub-lease whose memory its client marked clampable
+      ## (`SubLeaseMemoryClampBit`): its `resources.memory` holds what was
+      ## asked until the grant, which lowers it to the parent's free memory
+      ## then, 0 included. Such a sub-lease never waits for memory.
     subHeldCpuMilli*: uint32
     subHeldMemoryBytes*: uint64
       ## What this lease's granted sub-leases hold of it. Maintained on the

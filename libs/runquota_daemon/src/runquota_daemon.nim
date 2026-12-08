@@ -6741,6 +6741,12 @@ proc resolveSubLeaseParent(daemon: RunQuotaDaemon;
       return id
   0'u64
 
+proc subLeaseFreeMemory(parent: LeaseRow): uint64 =
+  ## The parent's memory not held by its granted sub-leases.
+  if parent.resources.memory.value >= parent.subHeldMemoryBytes:
+    parent.resources.memory.value - parent.subHeldMemoryBytes
+  else: 0'u64
+
 proc subLeaseFit(parent: LeaseRow; minimum, preferred: uint32;
                  memory: uint64): uint32 =
   ## The widest CPU in `minimum .. preferred` that the parent's CPU not held
@@ -6750,11 +6756,7 @@ proc subLeaseFit(parent: LeaseRow; minimum, preferred: uint32;
     if parent.resources.cpu.value >= parent.subHeldCpuMilli:
       parent.resources.cpu.value - parent.subHeldCpuMilli
     else: 0'u32
-  let freeMemory =
-    if parent.resources.memory.value >= parent.subHeldMemoryBytes:
-      parent.resources.memory.value - parent.subHeldMemoryBytes
-    else: 0'u64
-  if memory > freeMemory or minimum > freeCpu:
+  if memory > parent.subLeaseFreeMemory() or minimum > freeCpu:
     return 0'u32
   min(preferred, freeCpu)
 
@@ -6815,7 +6817,10 @@ proc subLeaseRefusal(daemon: RunQuotaDaemon; peer: PeerIdentity;
     return "sub-lease exceeds its parent's CPU: lease " &
       $msg.parentLeaseId.value & " (requested at least " &
       $msg.cpuMinMilli & "m, parent " & milliCpuText(parent.resources.cpu) & ")"
-  if msg.memoryBytes > parent.resources.memory.value:
+  # MEMORY MARKED CLAMPABLE IS NEVER DENIED: it is lowered to what the
+  # parent has free when it is granted (`promoteQueuedSubLeases`).
+  if not msg.memoryClampable and
+      msg.memoryBytes > parent.resources.memory.value:
     return "sub-lease exceeds its parent's memory: lease " &
       $msg.parentLeaseId.value & " (requested " & humanBytes(msg.memoryBytes) &
       ", parent " & humanBytes(parent.resources.memory.value) & ")"
@@ -6861,8 +6866,19 @@ proc promoteQueuedSubLeases(daemon: var RunQuotaDaemon): seq[uint64] =
       continue
     if parentId in blockedParents:
       continue
+    # CLAMPABLE MEMORY is lowered to what the parent has free NOW, 0
+    # included, so it always fits and the request waits only for CPU: memory
+    # caps are advisory, and a parent's declaration (a plain `run`'s 128 MiB
+    # nobody chose) must not serialise its children. Lowered on a copy, and
+    # kept only with the grant: a request still waiting for CPU is clamped
+    # again, against what is free when it is granted.
+    let memory =
+      if lease.subMemoryClampable:
+        min(lease.resources.memory.value,
+            daemon.leases[parentId].subLeaseFreeMemory())
+      else: lease.resources.memory.value
     let width = daemon.leases[parentId].subLeaseFit(lease.subCpuMinMilli,
-      lease.resources.cpu.value, lease.resources.memory.value)
+      lease.resources.cpu.value, memory)
     if width == 0'u32:
       blockedParents.add(parentId)
       lease.queueDiagnostic = diagnostic(diagDenied,
@@ -6871,6 +6887,7 @@ proc promoteQueuedSubLeases(daemon: var RunQuotaDaemon): seq[uint64] =
       daemon.leases[id] = lease
       continue
     lease.resources.cpu = milliCpu(width)
+    lease.resources.memory = bytes(memory)
     daemon.leases[id] = lease
     daemon.grantQueuedLease(id, false)
     result.add(id)
@@ -9052,7 +9069,8 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
         queuedAtMicros: monoMicros(),
         requestedAtUnixMillis: unixMillisNow(),
         parentLeaseId: parentId,
-        subCpuMinMilli: msg.cpuMinMilli)
+        subCpuMinMilli: msg.cpuMinMilli,
+        subMemoryClampable: msg.memoryClampable)
       discard daemon.tryPromoteQueued(
         defaultFlowControlLimits().maxLeaseDecisionsPerBatch)
       var row = daemon.leases[id.value]

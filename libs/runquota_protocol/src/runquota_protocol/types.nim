@@ -423,6 +423,13 @@ type
       ## Encoder: write ``parentRunId`` (the daemon is at `DaemonRunMinor`
       ## or above). Decoder: set when it was present; a daemon at that
       ## minor refuses a request without it, since its parent names no run.
+    memoryClampable*: bool
+      ## ``memoryBytes`` may be clamped to the parent's FREE memory (the
+      ## parent's memory not held by its other sub-leases), 0 included,
+      ## instead of the request queueing or being denied for memory
+      ## (`FreeMemoryClampMinor`, `SubLeaseMemoryClampBit`). Carried in a
+      ## trailing flags word after ``parentRunId``, written only when set
+      ## (and so only with ``sendParentRunId``).
 
   LeaseCandidate* = object
     clientCandidateId*: uint64

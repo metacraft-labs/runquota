@@ -1304,20 +1304,23 @@ proc runDebugAcquire(args: seq[string]): int =
         # that was; the daemon fits the grant into MIN..`--cpu`. Under a
         # hidden bridge, the implicit token only (one slot, no memory),
         # whatever `--cpu` and `--mem` say, as `runquota run` asks there.
-        # `--mem` is clamped to the parent's memory the same way, with a
-        # one-line notice: a lease's memory is a reservation, not a limit.
+        # `--mem` is clamped to what the parent has free, by the daemon
+        # (to its total, by this client, against an older daemon;
+        # `subLeaseMemory`), with a one-line notice: a lease's memory is a
+        # reservation, not a limit.
         let hidden = parentVar == BridgeLeaseEnvVar
-        let subMemory = clampMemoryToParent(
+        let subMemory = client.subLeaseMemory(
           if memoryGiven and not hidden: memory else: 0'u64)
         lease = session.requestSubLeaseWaiting(parent.get(), label, statsKey,
           milliCpu(if hidden: 1000'u32 else: clampMinToParent(cpu)),
           milliCpu(if hidden: 1000'u32 else: cpu),
-          bytes(subMemory.bytes))
+          bytes(subMemory.bytes), memoryClampable = subMemory.clampable)
         granted = true
-        # Only once the clamped sub-lease is held: an unusable parent sends
-        # this client to a host lease with the memory asked for, and the
-        # notice would then be false.
-        let memoryNotice = subMemory.memoryClampNotice($parent.get())
+        # Only once the clamped sub-lease is held, naming what was granted:
+        # an unusable parent sends this client to a host lease with the
+        # memory asked for, and the notice would then be false.
+        let memoryNotice = subMemory.memoryClampNotice(
+          lease.resources.memory.value, $parent.get())
         if memoryNotice.len > 0:
           stderr.writeLine("runquota acquire: " & memoryNotice)
       except RunQuotaClientError as refusal:

@@ -24,7 +24,11 @@ const ClassSocketsServed* = defined(linux)
   ## each platform has to be shown to do before its daemon relies on it.
   ## Until then a daemon elsewhere announces `ClassesMinor` and keeps that
   ## minor's behaviour (the class block accepted on its one socket).
-const RqspProtocolMinor* = (when ClassSocketsServed: 26'u16 else: 26'u16)
+const RqspProtocolMinor* = (when ClassSocketsServed: 27'u16 else: 27'u16)
+  ## MINOR 27 (`FreeMemoryClampMinor`) ON BOTH ARMS: every platform's
+  ## daemon clamps a sub-lease's memory marked clampable to its parent's
+  ## free memory.
+  ##
   ## MINOR 26 (`FleetExportMinor`) ON BOTH ARMS: a host administrator may
   ## export the ship journal's rows as fleet artifacts and acknowledge
   ## them, on every platform.
@@ -405,6 +409,29 @@ const ExtensionSchemaMinor* = 25'u16
   ## and to an older daemon the DDL its own copy of the composer renders
   ## from the same steps (`runquota_ladder.composeSteps`), so what an older
   ## daemon runs is still RunQuota's composition.
+const FreeMemoryClampMinor* = 27'u16
+  ## The first daemon minor that reads the `RequestSubLease` FLAGS WORD (a
+  ## u32 after the parent's run identifier) and bit 0 of it,
+  ## `SubLeaseMemoryClampBit`: the request's memory may be clamped to the
+  ## parent's FREE memory -- its memory not held by its other sub-leases --
+  ## 0 included. The daemon then grants `min(memory, free)` and never
+  ## queues or denies the request for memory; it waits only for CPU. Client
+  ## to daemon only, and gated: a daemon below this minor refuses trailing
+  ## bytes, so a client writes the word only to a daemon at this minor or
+  ## above, and only with a bit set; against an older one it clamps to the
+  ## parent's total memory itself (`RUNQUOTA_PARENT_MEMORY_BYTES`).
+  ##
+  ## WHY. Memory caps are advisory, and a plain `runquota run` declares
+  ## 128 MiB that nobody chose. Clamped to the parent's whole memory, each
+  ## child held all of it, so siblings under one parent ran one at a time;
+  ## only the daemon knows what the other sub-leases hold. Numbered as the
+  ## next free minor; renumbered at the landing rebase if another lands
+  ## first.
+const SubLeaseMemoryClampBit* = 1'u32
+  ## Bit 0 of the `RequestSubLease` flags word (`FreeMemoryClampMinor`):
+  ## the request's memory is clampable to the parent's free memory.
+const KnownSubLeaseFlags = SubLeaseMemoryClampBit
+  ## Every `RequestSubLease` flag this build reads; any other is refused.
 const ClientMinorToken* = "rqsp-minor="
   ## The `Hello.desiredCapabilities` token by which a client announces the
   ## protocol minor it decodes (`rqsp-minor=14`): what lets a daemon add
@@ -1210,6 +1237,11 @@ proc encodeRequestSubLease*(msg: RequestSubLeaseMessage): string =
   # it: an older one refuses trailing bytes.
   if msg.sendParentRunId:
     w.writeU64(msg.parentRunId)
+    # The flags word (`FreeMemoryClampMinor`), only when a bit is set: a
+    # daemon below that minor refuses trailing bytes, so a client sets a
+    # bit only for a daemon at it.
+    if msg.memoryClampable:
+      w.writeU32(SubLeaseMemoryClampBit)
   w.data
 
 proc decodeRequestSubLease*(payload: string;
@@ -1234,6 +1266,13 @@ proc decodeRequestSubLease*(payload: string;
   if r.remaining != 0:
     if not r.readU64(decoded.parentRunId): return false
     decoded.sendParentRunId = true
+  if r.remaining != 0:
+    # The flags word: every bit this build does not read is refused, so a
+    # newer client's flag is never silently dropped.
+    var flags: uint32
+    if not r.readU32(flags): return false
+    if (flags and not KnownSubLeaseFlags) != 0'u32: return false
+    decoded.memoryClampable = (flags and SubLeaseMemoryClampBit) != 0'u32
   if r.remaining != 0: return false
   decoded.sessionId = sessionId(sessionRaw)
   decoded.parentLeaseId = leaseId(parentRaw)

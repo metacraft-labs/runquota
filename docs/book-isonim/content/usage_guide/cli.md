@@ -350,28 +350,38 @@ names its lease in `RUNQUOTA_BRIDGE_LEASE` instead; see below.)
   against the parent's memory.
 - Its minimum width is lowered to the parent's grant, so `--width 4` under a
   2-slot parent runs at width 2 rather than being refused.
-- Its memory is lowered to the parent's, so `acquire --mem 2gib` inside a
-  plain `runquota run` (which declares 128 MiB) runs with 128 MiB rather than
-  being refused, and says so on stderr in one line, for example
-  `runquota acquire: --mem 2.0 GiB is more than parent lease 7@... holds
-  (128.0 MiB); asking for 128.0 MiB`. A lease's memory is what admission
-  reserved for it, not a limit the child is held to, and the host already
-  admitted the parent. A request within the parent's memory is sent as asked,
-  with no notice. The notice is printed only once the sub-lease is granted:
-  when the parent turns out to be unusable (see below), the client
-  takes an ordinary lease with the `--mem` it was given, and says nothing
-  about a clamp.
+- Its memory is lowered to what the parent has **free** (its memory not held
+  by its other sub-leases), 0 included, so it never waits for memory: only
+  for width. `acquire --mem 2gib` inside a plain `runquota run` (which
+  declares 128 MiB) runs with 128 MiB when nothing else holds the parent's
+  memory, rather than being refused, and says so on stderr in one line, for
+  example `runquota acquire: --mem 2.0 GiB is more than parent lease 7@...
+  has free; granted 128.0 MiB`. Three such steps started together under
+  `runquota run --width 4` all run at once: the first is granted 128 MiB and
+  the others 0. A lease's memory is what admission reserved for it, not a
+  limit the child is held to, and the host already admitted the parent; a
+  plain `run`'s 128 MiB, a figure nobody chose, must not make its children
+  take turns. A request within the parent's free memory is granted exactly,
+  with no notice. The notice names the memory granted, and is printed only
+  once the sub-lease is granted: when the parent turns out to be unusable
+  (see below), the client takes an ordinary lease with the `--mem` it was
+  given, and says nothing about a clamp.
+- A daemon older than protocol minor 27 cannot clamp to the free memory.
+  There the client lowers `--mem` to the parent's whole memory itself, from
+  `RUNQUOTA_PARENT_MEMORY_BYTES`, and says `... holds (128.0 MiB); granted
+  128.0 MiB`; siblings each holding all of it then run one at a time.
 - A parent that holds no memory of its own (a nested `run` or `acquire`
   started without `--mem`, which exports `RUNQUOTA_PARENT_MEMORY_BYTES=0`)
-  clamps every `--mem` below it to 0. Its children then reserve no memory at
-  all, so memory gating is off among them: any number of them can hold their
-  sub-leases at once, whatever they declared, and only the parent's width
-  limits them. The memory they use comes out of whatever reservation lies
-  above the parent.
-- A request the parent can never hold (more memory than the parent has when
-  `RUNQUOTA_PARENT_MEMORY_BYTES` is absent, or a minimum wider than the
-  parent when `RUNQUOTA_PARENT_CPU_MILLI` is absent) exits **1** at once
-  without running the command.
+  has none free, so every `--mem` below it is lowered to 0. Its children then
+  reserve no memory at all, so memory gating is off among them: any number
+  of them can hold their sub-leases at once, whatever they declared, and
+  only the parent's width limits them. The memory they use comes out of
+  whatever reservation lies above the parent.
+- A request the parent can never hold (with a daemon older than minor 27,
+  more memory than the parent has when `RUNQUOTA_PARENT_MEMORY_BYTES` is
+  absent; or a minimum wider than the parent when
+  `RUNQUOTA_PARENT_CPU_MILLI` is absent) exits **1** at once without running
+  the command.
 - A `RUNQUOTA_PARENT_LEASE` naming a lease that has ended, another user's,
   or one granted by another run of the daemon (it was restarted since, or
   the value names no run) is said on stderr, and the client takes an

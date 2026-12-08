@@ -108,6 +108,38 @@ suite "daemon run on the wire":
     check decodeRequestSubLease(w.data & tail.data, decoded)
     check decoded.sendParentRunId and decoded.parentRunId == 0xAABB'u64
 
+  test "RequestSubLease's flags word trails the run only when a bit is set":
+    # `FreeMemoryClampMinor`: bit 0 marks the memory clampable to the
+    # parent's free memory. Without it the request is byte-identical to the
+    # minor-18 form, which every older daemon still reads.
+    let base = RequestSubLeaseMessage(sessionId: sessionId(3),
+      parentLeaseId: leaseId(41), clientCandidateId: 9, label: "x",
+      commandStatsId: "", cpuMinMilli: 1000, cpuPreferredMilli: 1000,
+      memoryBytes: 2'u64 shl 30, parentRunId: 0xAABB'u64,
+      sendParentRunId: true)
+    let plain = encodeRequestSubLease(base)
+    var clampable = base
+    clampable.memoryClampable = true
+    let wire = encodeRequestSubLease(clampable)
+    check wire.len == plain.len + 4
+    check wire.startsWith(plain)
+    var flags = writer()
+    flags.writeU32(SubLeaseMemoryClampBit)
+    check wire == plain & flags.data
+    var decoded: RequestSubLeaseMessage
+    check decodeRequestSubLease(plain, decoded)
+    check not decoded.memoryClampable
+    check decodeRequestSubLease(wire, decoded)
+    check decoded.memoryClampable
+    check decoded.memoryBytes == 2'u64 shl 30
+    check decoded.parentRunId == 0xAABB'u64
+    # A reserved bit is refused, as is a truncated word or a byte after it.
+    var reserved = writer()
+    reserved.writeU32(SubLeaseMemoryClampBit or 2'u32)
+    check not decodeRequestSubLease(plain & reserved.data, decoded)
+    check not decodeRequestSubLease(wire[0 ..< wire.len - 1], decoded)
+    check not decodeRequestSubLease(wire & "\0", decoded)
+
   test "the requester flags word trails a request only when it is set":
     # `RequesterRecordBit`: after the width block, which is then always
     # written (a fixed request at both ends of its CPU value), so a request

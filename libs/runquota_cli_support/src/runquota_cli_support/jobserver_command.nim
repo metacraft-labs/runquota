@@ -1554,10 +1554,11 @@ proc acquireBridgeLease(session: var RunQuotaSession;
         if hidden: 1000'u32
         else: max(minMilli, uint32(preferred) * 1000'u32)
       # Inside the parent's reservation unless the caller says otherwise,
-      # and an explicit `--mem` clamped to the parent's memory as MIN is to
-      # its CPU, with a one-line notice: a lease's memory is a reservation,
-      # not a limit, and the host already admitted the parent.
-      let memory = clampMemoryToParent(
+      # and an explicit `--mem` clamped to what the parent has free, by the
+      # daemon (to its total, by this client, against an older daemon;
+      # `subLeaseMemory`), with a one-line notice: a lease's memory is a
+      # reservation, not a limit, and the host already admitted the parent.
+      let memory = client.subLeaseMemory(
         if options.memoryGiven and not hidden: options.memoryBytes
         else: 0'u64)
       lease = session.requestSubLeaseWaiting(parent.get(), label, statsKey,
@@ -1569,12 +1570,17 @@ proc acquireBridgeLease(session: var RunQuotaSession;
           else:
             " (width " & widthText(options.minWidth, preferred) &
               ", memory " &
-              (if options.memoryGiven: formatBinaryBytes(memory.bytes)
-               else: "within the parent's") & ")")))
-      # Only once the clamped sub-lease is held: an unusable parent sends
-      # the bridge to a host lease with the memory asked for, and the notice
-      # would then be false.
-      let memoryNotice = memory.memoryClampNotice($parent.get())
+              (if not options.memoryGiven: "within the parent's"
+               elif memory.clampable:
+                 "up to " & formatBinaryBytes(memory.bytes) &
+                   " of what the parent has free"
+               else: formatBinaryBytes(memory.bytes)) & ")")),
+        memoryClampable = memory.clampable)
+      # Only once the clamped sub-lease is held, naming what was granted:
+      # an unusable parent sends the bridge to a host lease with the memory
+      # asked for, and the notice would then be false.
+      let memoryNotice = memory.memoryClampNotice(
+        lease.resources.memory.value, $parent.get())
       if memoryNotice.len > 0:
         say("runquota jobserver: " & memoryNotice)
       if options.verbose:
