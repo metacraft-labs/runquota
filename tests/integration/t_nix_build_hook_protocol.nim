@@ -289,6 +289,8 @@ when defined(linux) or defined(macosx):
   import process_listing
   import fake_remote_builder
   import runquota_cli_support/nix_hook
+  when not defined(linux):
+    import class_socket_accounts
 
   const
     SettingSecret = "github.com=rqtest-setting-secret-4f1c"
@@ -2726,8 +2728,14 @@ int main(int argc, char **argv) {
       # ANOTHER UID, HOW: on Linux, an unprivileged user namespace with
       # subordinate ids (`unshare --map-auto --map-root-user`, then
       # `setpriv` to an id mapped to one of this user's subuids: a
-      # different uid on the host); on darwin, `sudo -n -u nobody` (m3's
-      # sudoers allows it without a password). Both are prerequisites. The
+      # different uid on the host). Elsewhere, the two-account helper the
+      # class-socket tests declare (`class_socket_accounts`): where it
+      # cannot arrange a second account the case is SKIPPED, saying so, as
+      # `t_class_sockets` is. It never borrows the host's `sudo`: whether a
+      # runner's sudoers lets this account become another is not something
+      # the suite declares or controls, and a hosted runner and a
+      # self-hosted one answer differently. The Linux route is a
+      # prerequisite (it fails, naming it). The
       # directory's parents are opened to others for this case, so only
       # the directory's own mode stands between them: the mutation that
       # creates it 0777 lets the bind through and fails this case. The
@@ -2735,35 +2743,42 @@ int main(int argc, char **argv) {
       # own mode (0600): the mutation that opens both (directory 0777,
       # socket 0777) lets the connect through and fails it too; opening
       # either one alone does not.
-      let base = "/tmp" / ("rqhandoff-" & $getCurrentProcessId())
-      createDir(base)
-      setFilePermissions(base, {fpUserRead, fpUserWrite, fpUserExec,
-        fpGroupRead, fpGroupExec, fpOthersRead, fpOthersExec})
-      defer: removeDir(base)
-      copyFile(getAppFilename(), base / "probe")
-      setFilePermissions(base / "probe", {fpUserRead, fpUserWrite,
-        fpUserExec, fpGroupRead, fpGroupExec, fpOthersRead, fpOthersExec})
-      var fixture: Fixture
-      defer: fixture.stop()
-      fixture.startDaemon(cpus = 2)
-      var env = fixture.handoffEnv("accept-hold")
-      for i, entry in env:
-        if entry[0] == "TMPDIR": env[i] = ("TMPDIR", base)
-      fixture.startHook(extraEnv = env,
-        builderLog = fixture.root / "builder.log")
-      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
-        cores = 2, maxJobs = 4))
-      let (aFd, _) = fixture.queueBehind(["b"])
-      discard fixture.acceptRemote()
-      let dir = base / ("runquota-nix-hook-" & $geteuid())
-      let name = handoffName(getCurrentProcessId(),
-        workerStartOf(getCurrentProcessId()), dir)
-      for _ in 0 ..< 30:
-        if fileExists(name) or symlinkExists(name) or dirExists(name): break
-        var info: Stat
-        if stat(name.cstring, info) == 0: break
-        sleep(100)
-      when defined(linux):
+      when not defined(linux):
+        # When a platform's two-account helper exists, this case runs its
+        # probe through that helper's `startAs`; until then
+        # `accountsUnavailable` says why not, and the case reports it.
+        echo "SKIPPED: a second account cannot be arranged here: " &
+          accountsUnavailable()
+        skip()
+      else:
+        let base = "/tmp" / ("rqhandoff-" & $getCurrentProcessId())
+        createDir(base)
+        setFilePermissions(base, {fpUserRead, fpUserWrite, fpUserExec,
+          fpGroupRead, fpGroupExec, fpOthersRead, fpOthersExec})
+        defer: removeDir(base)
+        copyFile(getAppFilename(), base / "probe")
+        setFilePermissions(base / "probe", {fpUserRead, fpUserWrite,
+          fpUserExec, fpGroupRead, fpGroupExec, fpOthersRead, fpOthersExec})
+        var fixture: Fixture
+        defer: fixture.stop()
+        fixture.startDaemon(cpus = 2)
+        var env = fixture.handoffEnv("accept-hold")
+        for i, entry in env:
+          if entry[0] == "TMPDIR": env[i] = ("TMPDIR", base)
+        fixture.startHook(extraEnv = env,
+          builderLog = fixture.root / "builder.log")
+        fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+          cores = 2, maxJobs = 4))
+        let (aFd, _) = fixture.queueBehind(["b"])
+        discard fixture.acceptRemote()
+        let dir = base / ("runquota-nix-hook-" & $geteuid())
+        let name = handoffName(getCurrentProcessId(),
+          workerStartOf(getCurrentProcessId()), dir)
+        for _ in 0 ..< 30:
+          if fileExists(name) or symlinkExists(name) or dirExists(name): break
+          var info: Stat
+          if stat(name.cstring, info) == 0: break
+          sleep(100)
         # `newuidmap` maps subordinate ids only for a process whose gid is
         # its user's primary group (the test may run under `sg`), hence the
         # `sg` back to it.
@@ -2773,16 +2788,13 @@ int main(int argc, char **argv) {
           "setpriv --reuid=1000 --regid=1000 --clear-groups " &
           quoteShell(base / "probe") & " handoff-probe " & quoteShell(name) &
           " " & quoteShell(dir))
-      else:
-        let command = "sudo -n -u nobody " & quoteShell(base / "probe") &
-          " handoff-probe " & quoteShell(name) & " " & quoteShell(dir)
-      let (output, code) = execCmdEx(command)
-      prerequisite code == 0 and "connect=" in output,
-        "cannot run the probe as another user: " & output
-      echo output.strip()
-      check ("connect=" & $EACCES) in output
-      check ("bind=" & $EACCES) in output
-      fixture.dropLock(aFd)
+        let (output, code) = execCmdEx(command)
+        prerequisite code == 0 and "connect=" in output,
+          "cannot run the probe as another user: " & output
+        echo output.strip()
+        check ("connect=" & $EACCES) in output
+        check ("bind=" & $EACCES) in output
+        fixture.dropLock(aFd)
 
     test "with_no_next_hook_the_holders_are_ended":
       var fixture: Fixture
