@@ -3,8 +3,9 @@
 ## `runHubd(commandLineParams())`; everything is here so it is usable, and
 ## tested, as a library.
 ##
-##   runquota-hubd serve --listen HOST:PORT --scratch DIR [connection]
-##   runquota-hubd schema [connection]
+##   runquota-hubd serve --listen HOST:PORT --scratch DIR
+##                       [--approved-extensions FILE] [connection]
+##   runquota-hubd schema [--approved-extensions FILE] [connection]
 ##   runquota-hubd hosts add <fleet-name> --host-id ID [--role ROLE]
 ##                           [--daily-allowance-bytes N] [connection]
 ##   runquota-hubd hosts rebind <fleet-name> --host-id ID [connection]
@@ -36,6 +37,7 @@
 import std/[asyncdispatch, asynchttpserver, nativesockets, parseopt, strutils,
   times]
 
+import ./approved
 import ./clickhouse
 import ./ddl
 import ./registry
@@ -45,8 +47,9 @@ const
   defaultEndpoint = "http://127.0.0.1:8123"
   defaultDatabase* = "runquota_fleet"
   usageText* = """usage:
-  runquota-hubd serve --listen HOST:PORT --scratch DIR [connection]
-  runquota-hubd schema [connection]
+  runquota-hubd serve --listen HOST:PORT --scratch DIR
+                      [--approved-extensions FILE] [connection]
+  runquota-hubd schema [--approved-extensions FILE] [connection]
   runquota-hubd hosts add <fleet-name> --host-id ID [--role ROLE]
                           [--daily-allowance-bytes N] [connection]
   runquota-hubd hosts rebind <fleet-name> --host-id ID [connection]
@@ -58,7 +61,7 @@ type
   HubdArgs = object
     words: seq[string]
     clickhouse, user, passwordFile, database: string
-    listen, scratch, hostId, role: string
+    listen, scratch, hostId, role, approvedFile: string
     dailyAllowanceBytes: int64
 
   UsageError = object of CatchableError
@@ -86,6 +89,7 @@ proc parseArgs(params: seq[string]): HubdArgs =
       of "scratch": result.scratch = value
       of "host-id": result.hostId = value
       of "role": result.role = value
+      of "approved-extensions": result.approvedFile = value
       of "daily-allowance-bytes":
         try: result.dailyAllowanceBytes = parseBiggestInt(value)
         except ValueError:
@@ -101,12 +105,18 @@ proc connect(args: HubdArgs): ClickHouse =
   if args.passwordFile.len > 0:
     result.password = readFile(args.passwordFile).strip(leading = false)
 
-proc createSchema(ch: ClickHouse; database: string): string =
+proc approvedOf(args: HubdArgs): seq[ApprovedExtension] =
+  ## The approved list `--approved-extensions` names; none without it.
+  if args.approvedFile.len > 0:
+    result = parseApproved(readFile(args.approvedFile))
+
+proc createSchema(ch: ClickHouse; database: string;
+                  approved: seq[ApprovedExtension]): string =
   ## `createFleetSchema` over a connection with no default database: the
   ## database may not exist yet, and its statements name it.
   var server = ch
   server.database = ""
-  createFleetSchema(server, database)
+  createFleetSchema(server, database, approvedTables(approved))
 
 proc nowMillis(): int64 =
   int64(epochTime() * 1000)
@@ -190,7 +200,8 @@ proc runHubd*(params: seq[string]): int =
     of "schema":
       if words.len != 1:
         raise newException(UsageError, "schema takes no argument")
-      let failure = createSchema(args.connect(), args.database)
+      let failure = createSchema(args.connect(), args.database,
+        args.approvedOf())
       if failure.len > 0:
         stderr.writeLine("runquota-hubd: " & failure)
         return 1
@@ -199,12 +210,14 @@ proc runHubd*(params: seq[string]): int =
         raise newException(UsageError, "serve needs --listen and --scratch")
       let (host, port) = splitListen(args.listen)
       let ch = args.connect()
-      let failure = createSchema(ch, args.database)
+      let approved = args.approvedOf()
+      let failure = createSchema(ch, args.database, approved)
       if failure.len > 0:
         stderr.writeLine("runquota-hubd: " & failure)
         return 1
       let service = new HubService
       service[] = newHubService(ch, args.scratch)
+      service.approved = approved
       waitFor serveHub(service, host, port, announceOnStdout)
     of "hosts":
       if words.len < 2:

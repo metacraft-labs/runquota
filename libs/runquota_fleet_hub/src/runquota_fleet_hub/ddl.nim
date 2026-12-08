@@ -167,11 +167,14 @@ proc createTableStatement*(table: HubTable; database: string): string =
   "CREATE TABLE IF NOT EXISTS " & database & "." & table.name & " (" &
     columns.join(", ") & ") ENGINE = " & engine
 
-proc fleetTables*(detail: var string): seq[HubTable] =
-  ## Every table of the fleet store: the artifact's and the hub's own.
+proc fleetTables*(detail: var string;
+                  extensionTables: openArray[HubTable] = []): seq[HubTable] =
+  ## Every table of the fleet store: the artifact's, the hub's own, and
+  ## the approved extensions' (`approved`).
   result = artifactTables(detail)
   if result.len > 0:
     result.add(registryTables())
+    result.add(extensionTables)
 
 proc databaseParam(database: string): (string, string) =
   ("param_d", stringParam(database))
@@ -233,14 +236,16 @@ proc migrateTable(ch: ClickHouse; database: string; table: HubTable): string =
         " ADD COLUMN IF NOT EXISTS " & column.name & " " & column.chType)
   ""
 
-proc createFleetSchema*(ch: ClickHouse; database: string): string =
+proc createFleetSchema*(ch: ClickHouse; database: string;
+                        extensionTables: openArray[HubTable] = []): string =
   ## The database and every fleet table in it, created or migrated (the
   ## module header): "" on success, otherwise why not. `ch` must name no
-  ## default database, or the server's. Idempotent.
+  ## default database, or the server's. `extensionTables` are the approved
+  ## extensions' (`approved.approvedTables`). Idempotent.
   if not clickhouse.isPlainIdentifier(database):
     return "not a plain database name: " & database
   var detail = ""
-  let tables = fleetTables(detail)
+  let tables = fleetTables(detail, extensionTables)
   if tables.len == 0:
     return "the artifact format could not be read: " & detail
   try:

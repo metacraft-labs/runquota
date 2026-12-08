@@ -17,6 +17,9 @@ type
     owner*: int64
     ownerName*: string
       ## A service account's: the artifact is the `ci` consent class's.
+    extension*: ExtensionDeclaration
+      ## When its id is set, declared, with one row per execution:
+      ## `probe_label` its name, `probe_count` its index in the run.
 
 proc hardware*(): HardwareProfile =
   HardwareProfile(cpuModel: "cpu-model", physicalCores: 4, logicalCores: 8,
@@ -62,6 +65,19 @@ proc buildArtifacts*(dir: string; spec: ArtifactSpec): seq[string] =
       statements.add(executionInsertStatement(row))
   let written = appendStatementsAt(store.path, statements)
   doAssert written.ok, written.error
+  if spec.extension.extensionId.len > 0:
+    let declared = store.declareExtension(spec.extension)
+    doAssert declared == eoCreated, $declared
+    # As the daemon does after a declaration creates a table: its rows are
+    # journaled, so the export ships them.
+    doAssert store.ensureExtensionJournalTriggers()
+    for r in 0 ..< spec.runs:
+      for e in 0 ..< 2:
+        let id = spec.host & "-run-" & $r & "-exec-" & $e
+        doAssert store.insertExtensionRow(spec.extension, ExtensionRow(
+          hostId: spec.host, executionId: id,
+          columns: @["probe_label", "probe_count"],
+          values: @[extText(id), extInt(e)])) == ewWritten
   let exported = store.exportSince(FleetOwners(shareOwners: @[$spec.owner]),
     0, dir / "spool",
     spec.startedAt + 1_000_000)

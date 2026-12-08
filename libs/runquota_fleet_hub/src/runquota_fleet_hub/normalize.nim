@@ -22,8 +22,13 @@
 ## `carriedPayloadExpression` and the schema version the host's own registry
 ## claims (0 when it has none). A table without the `host_id` and
 ## `execution_id` columns joins nothing and is left out, as the merge leaves
-## it. Approved extensions (the hub's configuration, G16) are composed from
-## the approved declaration later in the ingest, never from this file.
+## it.
+##
+## An APPROVED extension (G16, `approved`) whose shipped declaration is the
+## approved one, the same version and a ladder with the same digest, is not
+## carried: its rows, the approved table's columns only, go to a second file
+## (`approvedPath`), from which the ingest inserts them into the extension's
+## fleet table. Any other declaration under an approved id is carried.
 ##
 ## THE BINDING (FS-9). Every `host_id` in every table of the copy must be the
 ## one the host's token is bound to, otherwise the artifact is refused
@@ -34,6 +39,7 @@ import std/[os, strutils]
 
 import runquota_core/sqlite_inproc
 import runquota_observation_store
+import ./approved
 import ./artifact
 import ./ddl
 
@@ -51,6 +57,10 @@ type
     path*: string
     carriedExtensions*: seq[string]
       ## The extension ids whose rows became carried rows.
+    approvedPath*: string
+      ## The approved extensions' rows, one table each.
+    approvedExtensions*: seq[ApprovedExtension]
+      ## The approved extensions whose rows are in `approvedPath`.
 
 proc linesOf(output: string): seq[string] =
   for line in output.splitLines():
@@ -75,10 +85,24 @@ proc extensionVersion(artifactPath, extensionId: string): int64 =
   try: parseBiggestInt(outcome.output.strip())
   except ValueError: 0
 
+proc shippedLadderDigest(artifactPath, extensionId: string): string =
+  ## The digest of the ladder the host's registry records; "" when none.
+  let outcome = runReadOnlyScript(artifactPath, "select coalesce(hex((select " &
+    "ladder from extension_registry where extension_id = " &
+    encodeText(extensionId) & ")), '');")
+  let text = outcome.output.strip()
+  if not outcome.ok or text.len == 0 or text.len mod 2 != 0:
+    return ""
+  try: ladderDigest(parseHexStr(text))
+  except ValueError: ""
+
 proc normalizeArtifact*(artifactPath: string; check: ArtifactCheck;
-                        boundHostId, scratchDir: string): Normalized =
+                        boundHostId, scratchDir: string;
+                        approved: openArray[ApprovedExtension] = []):
+    Normalized =
   ## The module header's copy, in `scratchDir`, and the binding check.
   result.path = scratchDir / "normalized.sqlite"
+  result.approvedPath = scratchDir / "approved.sqlite"
   var detail = ""
   if check.refusal != arAccepted:
     return Normalized(refusal: $check.refusal, detail: check.detail)
@@ -91,7 +115,8 @@ proc normalizeArtifact*(artifactPath: string; check: ArtifactCheck;
       detail: "cannot build format " & $check.version & ": " & detail)
   let formatTables = tableNames(formatPath)
   var sql = "pragma foreign_keys = off;\npragma trusted_schema = off;\n" &
-    "attach database " & encodeText(artifactPath) & " as src;\nbegin;\n"
+    "attach database " & encodeText(artifactPath) & " as src;\n" &
+    "attach database " & encodeText(result.approvedPath) & " as ap;\nbegin;\n"
   # The manifest the reader already read: the copy carries the same pairs.
   sql.add("create table " & exportManifestTable &
     " (key text primary key, value text not null);\n")
@@ -119,6 +144,21 @@ proc normalizeArtifact*(artifactPath: string; check: ArtifactCheck;
       "pragma_table_info(" & encodeText(table) & ") order by cid;").output)
     if keyHostColumn notin columns or keyExecutionColumn notin columns:
       continue
+    var match = -1
+    for i, a in approved:
+      if a.extensionId == extensionId and
+          a.schemaVersion == extensionVersion(artifactPath, extensionId) and
+          a.ladderDigest == shippedLadderDigest(artifactPath, extensionId):
+        match = i
+    if match >= 0:
+      var wanted: seq[string] = @[]
+      for c in approved[match].table.columns:
+        if not c.hubOnly:
+          wanted.add(quoteIdentifier(c.name))
+      sql.add("create table ap." & quoteIdentifier(table) & " as select " &
+        wanted.join(", ") & " from src." & quoteIdentifier(table) & ";\n")
+      result.approvedExtensions.add(approved[match])
+      continue
     sql.add("insert or ignore into main." & carriedExtensionTable &
       " (extension_id, schema_version, " & keyHostColumn & ", " &
       keyExecutionColumn & ", payload, queryable) select " &
@@ -127,20 +167,24 @@ proc normalizeArtifact*(artifactPath: string; check: ArtifactCheck;
       ", " & keyExecutionColumn & ", " & carriedPayloadExpression(columns) &
       ", 0 from src." & quoteIdentifier(table) & ";\n")
     result.carriedExtensions.add(extensionId)
-  sql.add("commit;\ndetach database src;\npragma foreign_keys = on;\n")
+  sql.add("commit;\ndetach database src;\ndetach database ap;\n" &
+    "pragma foreign_keys = on;\n")
   let copied = runSqlScript(result.path, sql)
   closePooledConnections(result.path)
   if not copied.ok:
     return Normalized(refusal: copyFailedRefusal,
       detail: "the artifact's rows cannot be copied")
-  for table in tableNames(result.path):
-    if "host_id" notin columnNames(result.path, table):
-      continue
-    let foreign = runSqlite(result.path, "select count(*) from " &
-      quoteIdentifier(table) & " where host_id is not " &
-      encodeText(boundHostId) & ";")
-    let count = foreign.output.strip()
-    if not foreign.ok or count != "0":
-      return Normalized(refusal: foreignHostRefusal, path: result.path,
-        detail: (if foreign.ok: count else: "unreadable") & " row(s) of " &
-          table & " under a host id this token is not bound to")
+  # Both files: the approved extensions' rows are bound like every other.
+  closePooledConnections(result.approvedPath)
+  for path in [result.path, result.approvedPath]:
+    for table in tableNames(path):
+      if "host_id" notin columnNames(path, table):
+        continue
+      let foreign = runSqlite(path, "select count(*) from " &
+        quoteIdentifier(table) & " where host_id is not " &
+        encodeText(boundHostId) & ";")
+      let count = foreign.output.strip()
+      if not foreign.ok or count != "0":
+        return Normalized(refusal: foreignHostRefusal, path: result.path,
+          detail: (if foreign.ok: count else: "unreadable") & " row(s) of " &
+            table & " under a host id this token is not bound to")

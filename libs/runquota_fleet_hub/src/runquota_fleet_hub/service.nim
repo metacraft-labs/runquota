@@ -24,6 +24,7 @@ import std/[algorithm, json, monotimes, options, os, strutils, tables,
   tempfiles, times]
 
 import runquota_observation_store
+import ./approved
 import ./artifact
 import ./clickhouse
 import ./ingest
@@ -65,6 +66,9 @@ type
       ## inside it, removed when it is answered.
     maxCompressedBytes*: int64
     maxArtifactBytes*: int64
+    approved*: seq[ApprovedExtension]
+      ## The extensions the operator approved (`approved`), whose tables
+      ## the schema was created with.
     now*: proc (): int64 {.gcsafe.}
       ## Unix milliseconds; replaceable so a test can move to another day.
     metrics: HubMetrics
@@ -206,7 +210,7 @@ proc handleIngest*(service: var HubService; authorization, contentType,
   try:
     createDir(work)
     outcome = ingestArtifact(service.ch, host, artifactPath, work, now,
-      unshippedPruned = pruned)
+      unshippedPruned = pruned, approved = service.approved)
   except CatchableError as error:
     # ClickHouse unreachable, a full disk: the hub's failure, not the
     # artifact's. Not recorded; the host resends after its backoff.

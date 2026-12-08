@@ -38,14 +38,19 @@
 ## has not had its acknowledgement and resends; the resend gathers the
 ## prefix in step 2, so the merge does not count it as new.
 ##
-## Extension rows: every extension table is carried (`normalizeArtifact`);
-## the carried rows are inserted unless the store holds their key.
+## Extension rows: an extension the operator approved, shipped under the
+## approved declaration, goes to its own table (`approved`), each row with
+## its execution's start; every other is carried (`normalizeArtifact`). Both
+## are inserted unless the store holds their key, after the spine, and an
+## approved row whose execution is neither in the artifact nor in the store
+## refuses the artifact (`refused-reference`) before anything is inserted.
 
 import std/[os, sets, strutils, tables]
 
 import runquota_core/sha256
 import runquota_core/sqlite_inproc
 import runquota_observation_store
+import ./approved
 import ./artifact
 import ./clickhouse
 import ./ddl
@@ -133,6 +138,12 @@ proc count(path, table: string): int =
     quoteIdentifier(table) & ";").output.strip())
   except ValueError: -1
 
+proc columnIndex(columns: seq[HubColumn]; name: string): int =
+  for i, c in columns:
+    if c.name == name:
+      return i
+  raise newException(TransferError, "no column " & name)
+
 proc rowKey(row: seq[SqlValue]): string =
   ## One row's identity, storage classes included.
   for v in row:
@@ -192,6 +203,7 @@ proc refusalOf(report: MergeReport): string =
 proc ingestArtifact*(ch: ClickHouse; host: RegisteredHost;
                      artifactPath, scratchDir: string; nowUnixMillis: int64;
                      unshippedPruned: seq[(string, int64)] = @[];
+                     approved: seq[ApprovedExtension] = @[];
                      stopAfterTables = -1): IngestResult =
   ## The module header's five steps for one artifact `host` shipped, using
   ## `scratchDir` (empty, private to this ingest). The caller runs one
@@ -218,7 +230,8 @@ proc ingestArtifact*(ch: ClickHouse; host: RegisteredHost;
   let admission = ch.admit(host, size, check.version, nowUnixMillis)
   if admission.refusal != adAdmitted:
     return refuse($admission.refusal, admission.detail)
-  let copy = normalizeArtifact(artifactPath, check, host.hostId, scratchDir)
+  let copy = normalizeArtifact(artifactPath, check, host.hostId, scratchDir,
+    approved)
   if copy.refusal.len > 0:
     return refuse(copy.refusal, copy.detail)
 
@@ -264,6 +277,39 @@ proc ingestArtifact*(ch: ClickHouse; host: RegisteredHost;
   if refusal.len > 0:
     return refuse(refusal, report.detail)
 
+  # The approved extensions' rows, each with its execution's start: from
+  # the copy, else from the store; one found in neither refuses the
+  # artifact here, before step 4 inserts anything.
+  var extensionRows: seq[HubRows] = @[]
+  for a in copy.approvedExtensions:
+    let shipped = HubTable(name: a.table.name, key: a.table.key,
+      columns: sqliteColumns(a.table))
+    let rows = readSqliteRows(copy.approvedPath, shipped)
+    let executions = byName["executions"]
+    let keys = keysOf(copy.approvedPath, a.table.name, a.table.key,
+      executions.key, executions)
+    var started = initTable[string, SqlValue]()
+    let startedAt = sqliteColumns(executions).columnIndex(startedAtColumn)
+    let keyAt = [sqliteColumns(executions).columnIndex(keyHostColumn),
+      sqliteColumns(executions).columnIndex(keyExecutionColumn)]
+    for source in [readSqliteRows(copy.path, executions),
+                   ch.fetchRows(executions, keys)]:
+      for row in source.rows:
+        started[rowKey(@[row[keyAt[0]], row[keyAt[1]]])] = row[startedAt]
+    var table = a.table
+    for c in table.columns.mitems:
+      c.hubOnly = false
+    var withStart = HubRows(table: table)
+    let rowKeyAt = [shipped.columns.columnIndex(keyHostColumn),
+      shipped.columns.columnIndex(keyExecutionColumn)]
+    for row in rows.rows:
+      let key = rowKey(@[row[rowKeyAt[0]], row[rowKeyAt[1]]])
+      if not started.hasKey(key):
+        return refuse(referenceRefusal, a.extensionId &
+          ": a row whose execution is neither in the artifact nor stored")
+      withStart.rows.add(row & started[key])
+    extensionRows.add(withStart)
+
   # Step 4.
   for i, name in storedTables():
     let table = byName[name]
@@ -289,6 +335,26 @@ proc ingestArtifact*(ch: ClickHouse; host: RegisteredHost;
     if i == stopAfterTables:
       return IngestResult(refusal: interruptedRefusal, digest: batch.digest,
         tables: result.tables)
+
+  for rows in extensionRows:
+    # The anti-join by key: a row the store holds under its key is skipped,
+    # as the merge keeps the first row it was given.
+    let keyAt = [rows.table.columns.columnIndex(keyHostColumn),
+      rows.table.columns.columnIndex(keyExecutionColumn)]
+    let keys = keysOf(copy.approvedPath, rows.table.name, rows.table.key,
+      rows.table.key, rows.table)
+    var held = initHashSet[string]()
+    var stored = rows.table
+    stored.columns.setLen(stored.columns.len - 1)
+    for row in ch.fetchRows(stored, keys).rows:
+      held.incl(rowKey(@[row[keyAt[0]], row[keyAt[1]]]))
+    var fresh = HubRows(table: rows.table)
+    for row in rows.rows:
+      if rowKey(@[row[keyAt[0]], row[keyAt[1]]]) notin held:
+        fresh.rows.add(row)
+    ch.insertRows(fresh, [])
+    result.tables.add(TableCount(table: rows.table.name,
+      inserted: fresh.rows.len, skipped: rows.rows.len - fresh.rows.len))
 
   # Step 5.
   batch.outcome = acceptedOutcome
