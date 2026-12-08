@@ -23,22 +23,30 @@
 ##   principal unconditionally (the token wins in one order).
 ## * Two real, different principals under one owner id are still refused,
 ##   naming both. Mutation: the token exemption applied to every principal.
+## * A token is accepted only when PROVEN to stand for the real principal it
+##   meets: the token is recomputed from it, and the principal must derive
+##   the row's owner id. A crafted token, a principal that does not derive
+##   the owner id, and two different tokens are refused; two equal tokens
+##   merge. Mutation: the proof dropped (any token matches).
 ## * The store's own trigger lets a token become the real principal, and
 ##   refuses every other change of a principal or its kind. Mutation: the
-##   trigger left as it was (token -> real is refused). A store migrated
-##   from schema version 14 gets the same trigger from the same statement
-##   (`t_observation_store_migration` checks the ladder).
+##   trigger left as it was (token -> real is refused). A store rewound to
+##   schema version 14, with its old trigger, gets the new one on reopening.
 ##
 ## NO MOCKS: real SQLite files written by the store's own code.
 
 import std/[options, os, strutils, tempfiles, unittest]
 
+import runquota_core/owner_id
 import runquota_observation_store
 
 const
   Sid = "S-1-5-21-1004336348-1177238915-682003330-1001"
-  SidOwner = 4611686018427387904'i64 + 777
   UidOwner = 1001'i64
+
+let SidOwner = ownerIdFromSid(Sid)
+  ## Derived, as the daemon derives it: merge now checks that a principal
+  ## that replaces a token derives the row's owner id.
 
 proc scalar(path, sql: string): string =
   let outcome = runSqlite(path, sql)
@@ -153,6 +161,80 @@ suite "a SID principal is redacted, and merge treats the token as weaker":
     check not runSqlite(path, "update users set principal = " &
       encodeText(Sid & "8") & " where owner_uid = " & $other & ";").ok
     check principalOf(path, other) == Sid & "7"
-    # The owner id and the kind never move, token or not.
-    check not runSqlite(path, "update users set principal_kind = 'uid' " &
-      "where owner_uid = " & $SidOwner & ";").ok
+    # The owner id never moves: a change only the trigger can refuse (the
+    # new id is in the SID range, so the CHECK constraint allows it).
+    let moved = runSqlite(path, "update users set owner_uid = " &
+      $(other + 1) & " where owner_uid = " & $other & ";")
+    check not moved.ok
+    check "owner id collision" in moved.error
+
+  test "a token is the weaker side only when proven to stand for the principal":
+    let dir = createTempDir("rq_sid_proof_", "")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let local = dir / "local.sqlite"
+    storeWithOwners(local)
+    proc withPrincipal(name, principal: string): string =
+      result = dir / name
+      copyStore(local, result)
+      doAssert runSqlite(result, "drop trigger users_principal_is_immutable;" &
+        "\nupdate users set principal = " & encodeText(principal) &
+        " where owner_uid = " & $SidOwner & ";").ok
+    let real = redactionToken(rcOwnerPrincipal, Sid)
+    # A crafted token, and the genuine token of another SID: refused.
+    for i, bad in ["[redacted:owner-principal:0123456789abcdef]",
+                   redactionToken(rcOwnerPrincipal, Sid & "9")]:
+      let target = withPrincipal("bad-" & $i & ".sqlite", Sid)
+      let source = withPrincipal("src-" & $i & ".sqlite", bad)
+      let report = mergeObservationStores(target, source)
+      check report.outcome == moRefusedOwners
+    # The right token, but on an owner id the SID does not derive: refused.
+    let wrongId = SidOwner + 5
+    let a = dir / "wrong-id-a.sqlite"
+    let b = dir / "wrong-id-b.sqlite"
+    for (path, principal) in [(a, real), (b, Sid)]:
+      let st = openObservationStore(path)
+      doAssert st.captureEnabled, st.report
+      doAssert runSqlite(path, "insert into users (owner_uid, " &
+        "principal_kind, principal, name, first_seen_at_unix_millis, " &
+        "name_updated_at_unix_millis) values (" & $wrongId & ", 'sid', " &
+        encodeText(principal) & ", null, 1, null);").ok
+    check mergeObservationStores(a, b).outcome == moRefusedOwners
+    # Two equal tokens merge; two different ones are refused.
+    let tokA = withPrincipal("tok-a.sqlite", real)
+    check mergeObservationStores(tokA, withPrincipal("tok-b.sqlite",
+      real)).outcome == moMerged
+    let tokC = withPrincipal("tok-c.sqlite", real)
+    check mergeObservationStores(tokC, withPrincipal("tok-d.sqlite",
+      redactionToken(rcOwnerPrincipal, Sid & "9"))).outcome ==
+      moRefusedOwners
+
+  test "a store at schema 14, with the old trigger, gets the new one":
+    let dir = createTempDir("rq_sid_v14_", "")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let path = dir / "s.sqlite"
+    storeWithOwners(path)
+    closePooledConnections()
+    # Rewind: the version-6 trigger back, and the version number to 14.
+    check runSqlite(path, "drop trigger users_principal_is_immutable;\n" &
+      "create trigger users_principal_is_immutable before update of " &
+      "owner_uid, principal_kind, principal on users when new.owner_uid " &
+      "is not old.owner_uid or new.principal_kind is not " &
+      "old.principal_kind or new.principal is not old.principal begin " &
+      "select raise(abort, 'old trigger'); end;\n" &
+      "insert into users (owner_uid, principal_kind, principal, name, " &
+      "first_seen_at_unix_millis, name_updated_at_unix_millis) values (" &
+      $(SidOwner + 1) & ", 'sid', " & encodeText(redactionToken(
+      rcOwnerPrincipal, Sid & "1")) & ", null, 1, null);\n" &
+      "pragma user_version = 14;").ok
+    check not runSqlite(path, "update users set principal = 'x' where " &
+      "owner_uid = " & $(SidOwner + 1) & ";").ok       # the old trigger
+    let reopened = openObservationStore(path)
+    check reopened.captureEnabled
+    check scalar(path, "pragma user_version;") == $spineSchemaVersion
+    check runSqlite(path, "update users set principal = " &
+      encodeText(Sid & "1") & " where owner_uid = " & $(SidOwner + 1) &
+      ";").ok

@@ -108,6 +108,7 @@
 import std/[algorithm, options, os, strutils, tables, times]
 
 import runquota_core/identity_ids
+import runquota_core/owner_id
 
 import ./aggregate_fold, ./canonical, ./extensions, ./hardware, ./redaction,
   ./schema, ./sqlite_cli, ./store, ./types
@@ -290,20 +291,45 @@ proc ownerDetail*(destinationPath, sourcePath: string): string =
   ## destination's schema refuses it, and a merge that got halfway before
   ## finding out would be worse than one that did not start.
   let attach = "attach database " & encodeText(sourcePath) & " as src;\n"
-  let collisions = linesOf(destinationPath, attach &
-    "select m.owner_uid || ': ' || m.principal_kind || ' ' || " &
-    "quote(m.principal) || ' here, ' || s.principal_kind || ' ' || " &
-    "quote(s.principal) || ' in the source' from main.users m join " &
-    "src.users s on s.owner_uid = m.owner_uid where m.principal_kind is " &
-    "not s.principal_kind or (m.principal is not s.principal and " &
-    # A REDACTED PRINCIPAL is the weaker side, in either order: a
-    # `default` export tokenizes a SID, and a token carries no principal to
-    # compare, so it matches any principal of the same owner id. Only two
-    # real, different principals are a collision.
-    "substr(m.principal, 1, " & $redactionTokenPrefix.len & ") <> " &
-    encodeText(redactionTokenPrefix) & " and substr(s.principal, 1, " &
-    $redactionTokenPrefix.len & ") <> " & encodeText(redactionTokenPrefix) &
-    ") order by m.owner_uid;")
+  # Every owner id whose two sides differ, decided below. A REDACTED
+  # PRINCIPAL (a `default` export's token for a SID) is the weaker side, in
+  # either order, but only once it is PROVEN to stand for the real
+  # principal it meets: the token is the deterministic
+  # `redactionToken(rcOwnerPrincipal, sid)`, and the owner id is
+  # `ownerIdFromSid(sid)`, so both are recomputed here. A token that does
+  # not match, two different tokens, a token for a kind other than `sid`,
+  # and two real, different principals are all collisions.
+  let differing = linesOf(destinationPath, attach &
+    "select m.owner_uid || '|' || m.principal_kind || '|' || " &
+    "hex(m.principal) || '|' || s.principal_kind || '|' || " &
+    "hex(s.principal) from main.users m join src.users s on " &
+    "s.owner_uid = m.owner_uid where m.principal_kind is not " &
+    "s.principal_kind or m.principal is not s.principal " &
+    "order by m.owner_uid;")
+  var collisions: seq[string] = @[]
+  for line in differing:
+    let f = line.split('|')
+    if f.len != 5:
+      return "source owners could not be read"
+    let ownerUid = (try: parseBiggestInt(f[0]) except ValueError: -1'i64)
+    let here = parseHexStr(f[2])
+    let there = parseHexStr(f[4])
+    let describe = $ownerUid & ": " & f[1] & " " & here & " here, " & f[3] &
+      " " & there & " in the source"
+    if f[1] != f[3] or f[1] != "sid":
+      collisions.add(describe)
+      continue
+    let hereToken = here.startsWith(redactionTokenPrefix)
+    let thereToken = there.startsWith(redactionTokenPrefix)
+    if hereToken == thereToken:
+      # Two real principals, or two tokens: they differ, so they stand for
+      # different SIDs (a token is deterministic in its SID).
+      collisions.add(describe)
+      continue
+    let (token, real) = if hereToken: (here, there) else: (there, here)
+    if redactionToken(rcOwnerPrincipal, real) != token or
+        ownerIdFromSid(real) != ownerUid:
+      collisions.add(describe)
   if collisions.len > 0:
     return "owner id collision: " & $collisions.len &
       " owner_uid value(s) name a different principal in each store (" &
