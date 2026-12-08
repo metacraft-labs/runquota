@@ -17,6 +17,11 @@ type
     owner*: int64
     ownerName*: string
       ## A service account's: the artifact is the `ci` consent class's.
+    hardware*: HardwareProfile
+      ## The host's hardware; `hardware()` when its CPU model is empty.
+    firstRun*: int
+      ## The first run's number, so two batches of one host name different
+      ## runs.
     extension*: ExtensionDeclaration
       ## When its id is set, declared, with one row per execution:
       ## `probe_label` its name, `probe_count` its index in the run.
@@ -37,14 +42,15 @@ proc buildArtifacts*(dir: string; spec: ArtifactSpec): seq[string] =
   let store = openObservationStore(dir / "store.sqlite")
   doAssert store.captureEnabled, store.report
   doAssert store.ensureHostRow(spec.host, "boot")
-  let hw = store.ensureHostHardware(spec.host, hardware())
+  let hw = store.ensureHostHardware(spec.host,
+    if spec.hardware.cpuModel.len > 0: spec.hardware else: hardware())
   doAssert store.recordUser(spec.owner, pkUid, $spec.owner,
     some(spec.ownerName), 1)
   doAssert store.setJournalHost(spec.host)
   var statements: seq[string] = @[]
-  for r in 0 ..< spec.runs:
+  for r in spec.firstRun ..< spec.firstRun + spec.runs:
     let runId = spec.host & "-run-" & $r
-    let at = spec.startedAt + int64(r) * 1000
+    let at = spec.startedAt + int64(r - spec.firstRun) * 1000
     statements.add(runInsertStatement(RunRow(runId: runId, hostId: spec.host,
       tool: "tool", toolVersion: "1", invocationKind: "test",
       startedAtUnixMillis: at, captureCompleteness: ccComplete,
@@ -71,7 +77,7 @@ proc buildArtifacts*(dir: string; spec: ArtifactSpec): seq[string] =
     # As the daemon does after a declaration creates a table: its rows are
     # journaled, so the export ships them.
     doAssert store.ensureExtensionJournalTriggers()
-    for r in 0 ..< spec.runs:
+    for r in spec.firstRun ..< spec.firstRun + spec.runs:
       for e in 0 ..< 2:
         let id = spec.host & "-run-" & $r & "-exec-" & $e
         doAssert store.insertExtensionRow(spec.extension, ExtensionRow(
