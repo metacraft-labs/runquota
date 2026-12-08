@@ -24,6 +24,9 @@
 ## § Inserting by the lattice). A table without a primary key is a plain
 ## `MergeTree`, ordered by nothing in particular.
 ##
+## The HUB'S OWN TABLES, the host registry and the record of received
+## artifacts, are created with them (`registry.registryTableStatements`).
+##
 ## The HUB'S OWN COLUMNS: `users` gains `host_id`, so the hub keys an owner
 ## by (`host_id`, `owner_uid`) on every platform and one host can only
 ## describe its own view of an owner (FS-9).
@@ -32,6 +35,7 @@ import std/[os, strutils, tempfiles]
 
 import runquota_observation_store
 import ./clickhouse
+import ./registry
 
 type
   HubColumn* = object
@@ -146,6 +150,8 @@ proc createFleetSchema*(ch: ClickHouse; database: string): string =
     discard ch.execute("CREATE DATABASE IF NOT EXISTS " & database)
     for table in tables:
       discard ch.execute(createTableStatement(table, database))
+    for statement in registryTableStatements(database):
+      discard ch.execute(statement)
   except ClickHouseError as error:
     return error.msg
   ""
