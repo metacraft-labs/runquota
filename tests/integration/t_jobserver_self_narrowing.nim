@@ -109,7 +109,8 @@
 ## bridge guess demand as a macOS bridge does (every token out for a poll),
 ## so the macOS rule runs against a real daemon and make on a host where
 ## runquota's development shell can be entered. The bridge says on stderr
-## that it applied the knob, and the case checks that it did.
+## that it applied the knob, and the case checks that it did on Linux, and
+## that on macOS, where the rule is already the bridge's own, it did not.
 ##
 ## WHAT A READER PRINTS IS BUILT AT RUN TIME. A bridge run with `--verbose`
 ## echoes its command line, and a reader passed as `python3 -c SCRIPT` puts
@@ -443,7 +444,14 @@ when defined(linux) or defined(macosx):
       defer: bridge.close()
       var output = ""
       check bridge.finish("bridge", output) == 0
-      check output.linesSaying("RUNQUOTA_TEST_GUESS_DEMAND=1 applied") == 1
+      # The knob turns the Linux rule into the macOS one; on macOS that
+      # rule is already the bridge's own, so there is nothing to apply and
+      # nothing is said.
+      let applied = output.linesSaying("RUNQUOTA_TEST_GUESS_DEMAND=1 applied")
+      when defined(linux):
+        check applied == 1
+      else:
+        check applied == 0
       let grows = output.linesSaying("asked to grow")
       echo "    measured: ", grows, " grow requests, ",
         output.linesSaying("narrowed itself"), " narrowings"
