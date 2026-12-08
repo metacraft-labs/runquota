@@ -55,7 +55,12 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LANE="$ROOT/scripts/downstream_lane.sh"
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/runquota-downstream-test.XXXXXX")"
+# The physical path: on macOS `TMPDIR` under `nix develop` is
+# `/tmp/nix-shell.*`, `/tmp` is a symlink to `/private/tmp`, and Nix refuses a
+# `git+file` input whose path goes through a symlink, so the synthetic
+# consumer's flake did not evaluate. `scripts/run_tests.sh` resolves its own
+# scratch root the same way.
+WORK="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/runquota-downstream-test.XXXXXX")" && pwd -P)"
 trap 'chmod -R u+w "$WORK" 2>/dev/null || true; rm -rf "$WORK"' EXIT
 
 checks=0
@@ -252,8 +257,14 @@ printf '#!/usr/bin/env bash\necho "pass a check before the hang" >>"$RUNQUOTA_DO
 echo "synthetic example/synthetic dev runquota-src $SLOW $WORK/leg.ps1" >"$WORK/slowtable"
 export LEG_STARTED="$WORK/leg-started"
 rm -f "$LEG_STARTED"
-setsid bash "$LANE" synthetic --consumers-file "$WORK/slowtable" --consumer-dir "$CON" --runquota "$RQ" >"$WORK/slow.out" 2>&1 &
+# The lane runs in a process group of its own, so the signal below reaches
+# the lane and its leg and never this script. Job control (`set -m`) gives a
+# background job that group on every platform; `setsid(1)` is util-linux's,
+# and macOS has none.
+set -m
+bash "$LANE" synthetic --consumers-file "$WORK/slowtable" --consumer-dir "$CON" --runquota "$RQ" >"$WORK/slow.out" 2>&1 &
 slow_pid=$!
+set +m
 for _ in $(seq 1 600); do [ -e "$LEG_STARTED" ] && break; sleep 0.2; done
 [ -e "$LEG_STARTED" ] || { cat "$WORK/slow.out" >&2; fail "the slow leg never started"; }
 kill -TERM -- "-$slow_pid"

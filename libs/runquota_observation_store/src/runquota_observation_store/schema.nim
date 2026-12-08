@@ -11,7 +11,7 @@
 ## registered in ``extension_registry``.
 
 const
-  spineSchemaVersion* = 13'i64
+  spineSchemaVersion* = 14'i64
     ## The schema version this build understands. A database whose
     ## ``user_version`` exceeds it is REFUSED, never degraded (see
     ## ``openObservationStore``).
@@ -972,10 +972,108 @@ alter table extension_registry add column ladder_digest text
       and substr(ladder_digest, 1, 7) = 'sha256:')));
 """
 
+  # VERSION 14: THE SHIP JOURNAL (docs/database.md, "Shipping to the fleet
+  # store"). Four daemon-owned tables: the journal of rows to ship, the
+  # cursor and the shipper's backoff, the consent intervals and the count of
+  # rows pruned before they were exported. None of them is shipped, merged
+  # or exported. The INSERT TRIGGERS on the journaled spine tables write
+  # each entry in the inserting statement's own transaction, whatever path
+  # inserts the row; an extension table gets its trigger when it is created
+  # (``fleet.ensureExtensionJournalTriggers``). They journal only rows of
+  # the host ``fleet_shipping.journal_host_id`` names: with no row, or a
+  # NULL, the journal is off, and rows merged in from another host's store
+  # are never journaled. A child takes its execution's owner and start; a
+  # run end its run's.
+  migrationV14 = """
+create table ship_journal (
+  seq integer primary key autoincrement,
+  table_name text not null,
+  host_id text not null,
+  row_id text not null,
+  owner_uid integer,
+  started_at_unix_millis integer
+);
+
+create table fleet_shipping (
+  id integer primary key check (id = 1),
+  journal_host_id text,
+  acked_seq integer not null default 0,
+  last_exported_seq integer not null default 0,
+  last_success_at_unix_millis integer,
+  consecutive_failures integer not null default 0,
+  next_attempt_at_unix_millis integer,
+  last_error text
+);
+
+create table fleet_consent (
+  owner_uid integer not null,
+  opened_at_unix_millis integer not null,
+  closed_at_unix_millis integer,
+  primary key (owner_uid, opened_at_unix_millis)
+);
+
+create table fleet_unshipped_pruned (
+  table_name text primary key,
+  row_count integer not null
+);
+
+create trigger runs__fleet_journal after insert on runs
+when new.host_id = (select journal_host_id from fleet_shipping where id = 1)
+begin
+  insert into ship_journal (table_name, host_id, row_id, owner_uid,
+    started_at_unix_millis)
+  values ('runs', new.host_id, new.run_id, new.owner_uid,
+    new.started_at_unix_millis);
+end;
+
+create trigger run_ends__fleet_journal after insert on run_ends
+when new.host_id = (select journal_host_id from fleet_shipping where id = 1)
+begin
+  insert into ship_journal (table_name, host_id, row_id, owner_uid,
+    started_at_unix_millis)
+  select 'run_ends', new.host_id, new.run_id, r.owner_uid,
+    r.started_at_unix_millis
+  from runs r where r.host_id = new.host_id and r.run_id = new.run_id;
+end;
+
+create trigger executions__fleet_journal after insert on executions
+when new.host_id = (select journal_host_id from fleet_shipping where id = 1)
+begin
+  insert into ship_journal (table_name, host_id, row_id, owner_uid,
+    started_at_unix_millis)
+  values ('executions', new.host_id, new.execution_id, new.owner_uid,
+    new.started_at_unix_millis);
+end;
+
+create trigger execution_cpu_profiles__fleet_journal
+after insert on execution_cpu_profiles
+when new.host_id = (select journal_host_id from fleet_shipping where id = 1)
+begin
+  insert into ship_journal (table_name, host_id, row_id, owner_uid,
+    started_at_unix_millis)
+  select 'execution_cpu_profiles', new.host_id, new.execution_id,
+    e.owner_uid, e.started_at_unix_millis
+  from executions e
+  where e.host_id = new.host_id and e.execution_id = new.execution_id;
+end;
+
+create trigger execution_memory_profiles__fleet_journal
+after insert on execution_memory_profiles
+when new.host_id = (select journal_host_id from fleet_shipping where id = 1)
+begin
+  insert into ship_journal (table_name, host_id, row_id, owner_uid,
+    started_at_unix_millis)
+  select 'execution_memory_profiles', new.host_id, new.execution_id,
+    e.owner_uid, e.started_at_unix_millis
+  from executions e
+  where e.host_id = new.host_id and e.execution_id = new.execution_id;
+end;
+"""
+
   migrations* = [migrationV1, migrationV2, migrationV3, migrationV4,
                  migrationV5, migrationV6, migrationV7, migrationV8,
                  migrationV9, migrationV10, migrationV11, migrationV12,
-                 migrationV13]
+                 migrationV13, migrationV14]
     ## Index ``i`` migrates ``user_version`` ``i`` to ``i + 1``.
 
 static:

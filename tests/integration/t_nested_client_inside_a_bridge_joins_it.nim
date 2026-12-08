@@ -77,6 +77,26 @@
 ## for a real sub-lease of the bridge's lease first, and runs under it,
 ## rather than going to the host, where it would queue behind the bridge.
 ##
+## A NARROWED BRIDGE GROWS BACK FOR A NESTED CLIENT. A bridge whose command
+## idles narrows itself to its minimum. A nested `runquota run --width 8`
+## started after that idle gap (a CI step's `run; sleep 1; run`) finds no
+## free token, and it starts within about one resize poll, far sooner than
+## a bridge that only guesses demand would ask to grow. So the client asks
+## the narrowed bridge to grow, and waits a little longer for the answer:
+## each of three runs, after idle gaps of 1 s and 0.3 s, gets width 8 on a
+## free host, and the bridge narrows itself in between. At the first
+## implementation the second and third got width 1.
+##
+## ...AND ONLY WHEN A GROW COULD HELP. RunQuota widens a lease toward the
+## width it last asked to grow to whenever CPU is free, and only the
+## bridge's own narrowing lowers that width. So a bridge offers its grow
+## FIFO only between a narrowing of its own and its next grow request. A
+## `--width 1:16` bridge on an 8-CPU budget, its tokens all held by a
+## sibling, gives a nested run nothing to ask through, before it ever
+## narrowed and after it grew back: the run starts at once. At the first
+## implementation it asked and waited two more polls (about 1310 ms for a
+## 1 s command).
+##
 ## NO EXPECTED PEAK INSIDE A BRIDGE. The bridge's lease already holds the
 ## memory its tree uses, so a joined `run --verbose --expect-mem 2GiB` says
 ## the peak is not sent because it joins the bridge, never that it was sent.
@@ -94,6 +114,7 @@
 when defined(posix):
   import std/[json, os, strtabs, strutils, unittest]
 
+  import runquota_protocol
   import nested_clients_fixture
   import ../support/reasoned_skip
 
@@ -593,8 +614,12 @@ echo "small-jobserver-rc=$?"
         "says why":
       var daemon = startNestedDaemon("rqbrx", 2000)
       defer: daemon.stop()
+      # `run --verbose` echoes its command line, so the command builds its
+      # marker with printf: "expect-joined-ran" reaches the output only when
+      # the command really ran (an `echo expect-joined-ran` passed the check
+      # with the command replaced by `true`).
       let script = daemon.writeScript("expect.sh", """
-"$RQN_CLI" run --verbose --expect-mem 2GiB --stats-key expect-joined -- echo expect-joined-ran
+"$RQN_CLI" run --verbose --expect-mem 2GiB --stats-key expect-joined -- printf '%s-ran\n' expect-joined
 echo "expect-joined-rc=$?"
 """)
       let outer = daemon.runOuter(["jobserver", "--width", "2",
@@ -608,6 +633,83 @@ echo "expect-joined-rc=$?"
         "jobserver bridge" in outer.output
       check "expected peak" notin outer.output
 
+    test "a bridge narrowed by an idle gap grows back for a nested run":
+      var daemon = startNestedDaemon("rqbrn", 8000)
+      defer: daemon.stop()
+      discard daemon.writeFakeNim()
+      let script = daemon.writeScript("idle.sh", """
+echo "bridge-width=$RUNQUOTA_RUN_WIDTH"
+"$RQN_CLI" run --width 8 --stats-key first -- "$RQN_NIM" c first
+sleep 1
+"$RQN_CLI" run --width 8 --stats-key after-idle -- "$RQN_NIM" c after-idle
+sleep 0.3
+"$RQN_CLI" run --width 8 --stats-key after-short -- "$RQN_NIM" c after-short
+""")
+      let outer = daemon.runOuter(["jobserver", "--verbose", "--width",
+        "1:8", "--stats-key", "bridge", "--", "sh", script],
+        OuterBoundSeconds)
+      checkpoint outer.output
+      check not outer.timedOut
+      check outer.code == 0
+      check "bridge-width=8" in outer.output
+      check "first width=8" in outer.output
+      check "after-idle width=8" in outer.output
+      check "after-short width=8" in outer.output
+      # Not vacuous: the bridge did narrow itself in the idle gaps, so each
+      # later run's width came from a grow.
+      check outer.output.count("narrowed itself to 1 ") >= 2
+
+    test "a bridge that cannot grow offers no grow FIFO, so a nested run " &
+        "short of tokens starts at once":
+      # `--width 1:16` on an 8-CPU budget: granted 8, below its preferred
+      # width for good. RunQuota widens a lease toward the width it last
+      # asked to grow to whenever CPU is free, and only the bridge's own
+      # narrowing lowers that width, so a grow request changes nothing
+      # until the bridge narrows itself again. A nested run that finds every
+      # token held by a sibling must start at once, not ask and wait two
+      # more polls (about 1310 ms for a 1 s command, against 1100 ms).
+      # Twice: before the bridge ever narrowed, and after it narrowed over
+      # an idle gap and grew back for the second holder, whose own grow
+      # must still work (the case above).
+      var daemon = startNestedDaemon("rqbrg", 8000)
+      defer: daemon.stop()
+      discard daemon.writeFakeNim()
+      for k in 1 .. 2:
+        discard daemon.writeScript("nested" & $k & ".sh", """
+t0=$(date +%s%N)
+"$RQN_CLI" run --verbose --width 8 --stats-key nested""" & $k &
+          """ -- "$RQN_NIM" c nested""" & $k & """ "$RQN_DIR/sleep1.sh"
+t1=$(date +%s%N)
+echo "nested""" & $k & """-millis=$(( (t1 - t0) / 1000000 ))"
+""")
+      discard daemon.writeScript("sleep1.sh", "sleep 1\n")
+      let script = daemon.writeScript("full.sh", """
+echo "bridge-width=$RUNQUOTA_RUN_WIDTH"
+"$RQN_CLI" run --width 8 --stats-key holder1 -- "$RQN_NIM" c holder1 "$RQN_DIR/nested1.sh"
+sleep 1
+"$RQN_CLI" run --width 8 --stats-key holder2 -- "$RQN_NIM" c holder2 "$RQN_DIR/nested2.sh"
+""")
+      let outer = daemon.runOuter(["jobserver", "--verbose", "--width",
+        "1:16", "--stats-key", "bridge", "--", "sh", script],
+        OuterBoundSeconds)
+      checkpoint outer.output
+      prerequisite "bridge-width=8" in outer.output,
+        "the bridge was not granted the whole 8-CPU budget:\n" & outer.output
+      check not outer.timedOut
+      check outer.code == 0
+      check "holder1 width=8" in outer.output
+      check "nested1 width=1" in outer.output
+      # The bridge narrowed itself in the gap, and the holder's grow
+      # brought it back to the budget.
+      check "narrowed itself to 1 " in outer.output
+      check "holder2 width=8" in outer.output
+      check "nested2 width=1" in outer.output
+      # Neither nested run asked: no grow FIFO was there to ask through.
+      check "asked the jobserver bridge to grow" notin outer.output
+      for line in outer.output.splitLines():
+        if line.startsWith("nested") and "-millis=" in line:
+          echo "    measured: ", line
+
     test "control: without the bridge's jobserver the nested run queues " &
         "at the host behind the bridge":
       var daemon = startNestedDaemon("rqbrc", 8000)
@@ -617,7 +719,16 @@ echo "bridge-width=$RUNQUOTA_RUN_WIDTH"
 env -u MAKEFLAGS -u CARGO_MAKEFLAGS -u RUNQUOTA_JOBSERVER_FIFO timeout -k 2 5 "$RQN_CLI" run --width 1 --stats-key control -- echo control-ran
 echo "control-rc=$?"
 """)
-      let outer = daemon.runOuter(["jobserver", "--width", "1:8",
+      # The bridge must hold the whole budget while the nested run asks.
+      # A bridge that narrows itself gives its idle width back, and the
+      # nested run would then be admitted at the host, which is not what
+      # this control is about. So it is told the daemon predates client
+      # narrowing (`RUNQUOTA_TEST_ASSUME_DAEMON_MINOR`), as a bridge that
+      # keeps its grant.
+      let env = newStringTable(modeCaseSensitive)
+      for key, value in daemon.env: env[key] = value
+      env["RUNQUOTA_TEST_ASSUME_DAEMON_MINOR"] = $(ClientNarrowMinor - 1)
+      let outer = daemon.runWith(env, ["jobserver", "--width", "1:8",
         "--stats-key", "bridge", "--", "sh", script], OuterBoundSeconds)
       checkpoint outer.output
       prerequisite "bridge-width=8" in outer.output,

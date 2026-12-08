@@ -37,13 +37,18 @@
 
 when defined(posix):
   import std/posix
+  # From the C header, not from std/posix: its macOS arm declares neither,
+  # and the values differ between platforms and architectures (Linux
+  # x86_64 and aarch64 alone disagree), so they are never written here.
+  var oNoFollow {.importc: "O_NOFOLLOW", header: "<fcntl.h>".}: cint
+  var oDirectory {.importc: "O_DIRECTORY", header: "<fcntl.h>".}: cint
 
 when defined(windows):
   import std/[locks, winlean]
   from runquota_ipc/segment_mode import SegmentSecurity, initSegmentSecurity,
     initSegmentDirectorySecurity
 
-import std/[os, strutils]
+import std/[os, strutils, times]
 
 import runquota_ipc
 
@@ -277,3 +282,128 @@ when defined(windows):
     acquire(narrowerLock)
     result = narrowerActive
     release(narrowerLock)
+
+proc createArtifactFile*(path: string): string =
+  ## Creates a fleet artifact EMPTY and narrow, and FAILS when anything is
+  ## already at ``path`` -- a file, a directory or a link, dangling or not.
+  ## Unlike ``createStoreFile``, an existing name is never accepted: an
+  ## artifact is always new, and a name someone else made would receive
+  ## every consenting owner's rows. "" on success, otherwise why not.
+  if path.len == 0:
+    return "no artifact path"
+  when defined(posix):
+    # O_EXCL fails on any existing name, a dangling symlink included, and
+    # O_NOFOLLOW makes doubly sure no link is followed.
+    let fd = posix.open(path.cstring, O_WRONLY or O_CREAT or O_EXCL or
+      oNoFollow or O_CLOEXEC, Mode(StoreFileMode))
+    if fd < 0:
+      return path & ": cannot be created new with mode 0600 (" &
+        $strerror(errno) & ")"
+    discard posix.close(fd)
+    if chmod(path.cstring, Mode(StoreFileMode)) != 0:
+      return path & ": cannot be given mode 0600 (" & $strerror(errno) & ")"
+    ""
+  else:
+    var security: SegmentSecurity
+    initSegmentSecurity(security, StoreFileMode)
+    if not security.ok:
+      return path & ": cannot be restricted to the daemon's account " &
+        "(its security descriptor could not be built)"
+    # CREATE_NEW fails on any existing name, and the DACL is part of the
+    # create, so there is no window in which another account can open it.
+    let handle = createFileW(newWideCString(path),
+      GENERIC_READ or GENERIC_WRITE, 0, addr security.attributes,
+      CREATE_NEW, FILE_ATTRIBUTE_NORMAL, Handle(0))
+    if handle == INVALID_HANDLE_VALUE:
+      return path & ": cannot be created new with its own account's DACL (" &
+        osErrorMsg(osLastError()) & ")"
+    discard closeHandle(handle)
+    ""
+
+proc createSpoolDirectoryNew(path: string): string =
+  ## Creates ``path`` as a new directory the daemon's account alone may
+  ## enter, FAILING when the name exists. Windows: the store directory's
+  ## protected, inheritable DACL is part of the create, so every file
+  ## SQLite makes inside (a rollback journal holds unredacted pages while
+  ## the redaction runs) is narrow from its first instant. POSIX: 0700.
+  when defined(windows):
+    var security: SegmentSecurity
+    initSegmentDirectorySecurity(security)
+    if not security.ok:
+      return path & ": cannot be restricted to the daemon's account " &
+        "(its security descriptor could not be built)"
+    if createDirectoryW(newWideCString(path),
+        addr security.attributes) == 0:
+      return path & ": cannot be created new with its own account's " &
+        "DACL (" & osErrorMsg(osLastError()) & ")"
+    ""
+  elif defined(posix):
+    if mkdir(path.cstring, Mode(0o700)) != 0:
+      return path & ": cannot be created new with mode 0700 (" &
+        $strerror(errno) & ")"
+    if chmod(path.cstring, Mode(0o700)) != 0:
+      return path & ": cannot be given mode 0700 (" & $strerror(errno) & ")"
+    ""
+  else:
+    "no spool on this platform"
+
+proc ownSpoolDirectory(path: string): bool =
+  ## POSIX: whether ``path`` is a real directory (not a link) of the
+  ## daemon's account, narrowed to 0700 through a descriptor opened
+  ## without following links, so the mode lands on what was checked.
+  when defined(posix):
+    let fd = posix.open(path.cstring, O_RDONLY or oDirectory or
+      oNoFollow or O_CLOEXEC)
+    if fd < 0:
+      return false
+    defer: discard posix.close(fd)
+    var info: Stat
+    if fstat(fd, info) != 0 or not S_ISDIR(info.st_mode) or
+        info.st_uid != getuid():
+      return false
+    fchmod(fd, Mode(0o700)) == 0
+  else:
+    false
+
+proc prepareFleetSpool*(path: string; setAside: var string): string =
+  ## Makes the fleet export's spool (docs/database.md, "Shipping to the
+  ## fleet store") a directory the daemon's account alone may read: an
+  ## artifact holds every consenting owner's rows, and SQLite's rollback
+  ## journal beside it holds them unredacted while the redaction runs.
+  ## The daemon calls it once per process, before its first export. ""
+  ## when ready, otherwise why not; ``setAside`` names where an existing
+  ## spool that could not be kept was moved, "" when none was.
+  ##
+  ## AN EXISTING SPOOL IS KEPT ONLY WHEN IT PROVABLY IS THE DAEMON'S: on
+  ## POSIX a real directory of its account (then narrowed to 0700). On
+  ## Windows nothing here can prove that a DACL denies READ to everyone
+  ## else, so an existing spool is never trusted there. Anything not kept
+  ## is RENAMED ASIDE, never deleted: it may be another account's, holding
+  ## links or junctions that a recursive delete by the daemon would
+  ## follow. Its contents are artifacts the shipper has not acknowledged,
+  ## which the next export answers again. Then a new spool is created
+  ## narrow by a create that fails if the name was taken in between.
+  setAside = ""
+  if path.len == 0:
+    return "no spool directory"
+  var present = false
+  try:
+    present = symlinkExists(path) or fileExists(path) or dirExists(path)
+  except CatchableError:
+    present = true
+  if present:
+    if ownSpoolDirectory(path):
+      return ""
+    let aside = path & ".set-aside-" & $getTime().toUnix()
+    try:
+      # A rename moves the directory entry itself, a link included, and
+      # never follows it.
+      moveFile(path, aside)
+    except CatchableError as error:
+      try:
+        moveDir(path, aside)
+      except CatchableError:
+        return path & " exists and is not provably the daemon's, and " &
+          "could not be set aside (" & error.msg.strip() & ")"
+    setAside = aside
+  createSpoolDirectoryNew(path)

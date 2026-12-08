@@ -949,6 +949,13 @@
               # that defines it, not by a reimplementation in the test. The
               # `cli` output holds promtool alone, without the server.
               pkgs.prometheus.cli
+              # PERL, for the overhead gate's macOS memory-cap probe
+              # (`memoryCapProbeScriptMacos`), which touches 1.25 GiB and
+              # holds it. Taken from here, not from the host: a self-hosted
+              # runner's job PATH need not reach /usr/bin, and a missing perl
+              # made both arms of `t_overhead_gate_memory_cap_macos` read the
+              # cap as 'unknown'.
+              pkgs.perl
               # `flock(1)`, a prerequisite the Nix-daemon budget test declares
               # on Linux and darwin (it serialises its ledger with it). macOS
               # ships none. Only `flock` is exposed, not the rest of

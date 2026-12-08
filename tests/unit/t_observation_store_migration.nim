@@ -500,9 +500,9 @@ pragma user_version = 8;
       "and name not like 'sqlite_autoindex_%' order by name;")
     check objects.ok
     check objects.output.strip().splitLines() == @[
-      "executions_by_command_stats_id", "executions_by_run",
-      "executions_by_task", "executions_immutable",
-      "executions_owner_is_a_user"]
+      "executions__fleet_journal", "executions_by_command_stats_id",
+      "executions_by_run", "executions_by_task",
+      "executions_immutable", "executions_owner_is_a_user"]
     check not runSqlite(path,
       "update executions set duration_millis = 1;").ok
     check not runSqlite(path, "pragma foreign_keys = on;\n" &

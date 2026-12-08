@@ -1667,9 +1667,11 @@ const ParentMemoryBytesEnvVar* = "RUNQUOTA_PARENT_MEMORY_BYTES"
   ## to the memory (bytes) that lease was granted; 0 for a lease that holds
   ## none of its own (a sub-lease asked for without `--mem`). The daemon
   ## refuses a sub-lease asking for more memory than its parent holds as one
-  ## that can never be granted; a nested client asks for at most this value
-  ## instead (`clampMemoryToParent`), and says so. Without it the memory is
-  ## sent as asked.
+  ## that can never be granted. A daemon at `FreeMemoryClampMinor` clamps a
+  ## request marked clampable itself, to the parent's FREE memory, and the
+  ## client does not read this. Against an older daemon a nested client asks
+  ## for at most this value instead (`clampMemoryToParent`), and says so.
+  ## Without it the memory is then sent as asked.
   ##
   ## WHY CLAMP RATHER THAN REFUSE. A lease's memory is what admission
   ## reserved for it, not a limit its tree is held to: memory caps are
@@ -1801,13 +1803,18 @@ proc parentMemoryBytesFromEnvironment*(): Option[uint64] =
 
 type MemoryClamp* = object
   ## What a nested client asks for as its sub-lease's memory
-  ## (`clampMemoryToParent`).
+  ## (`clampMemoryToParent`, `subLeaseMemory`).
   requested*: uint64
     ## What its caller asked for.
   bytes*: uint64
     ## What it asks the daemon for.
   clamped*: bool
-    ## Whether `bytes` is below `requested` because the parent holds less.
+    ## Whether `bytes` is below `requested` because the parent holds less
+    ## (the client's own clamp, to the parent's total memory).
+  clampable*: bool
+    ## Whether the request is marked for the DAEMON to clamp to the
+    ## parent's free memory (`FreeMemoryClampMinor`); `bytes` is then
+    ## `requested`, and the grant says what was given.
 
 proc clampMemoryTo*(requested: uint64; parentBytes: Option[uint64]):
     MemoryClamp =
@@ -1825,15 +1832,21 @@ proc clampMemoryToParent*(requested: uint64): MemoryClamp =
   ## (`RUNQUOTA_PARENT_MEMORY_BYTES`); unchanged otherwise.
   clampMemoryTo(requested, parentMemoryBytesFromEnvironment())
 
-proc memoryClampNotice*(clamp: MemoryClamp; parentText: string): string =
-  ## The one line a clamping client prints (after its own name and ": "),
-  ## or "" when nothing was clamped. `parentText` names the parent lease
-  ## (`$ParentLeaseRef`).
-  if not clamp.clamped:
+proc memoryClampNotice*(clamp: MemoryClamp; granted: uint64;
+                        parentText: string): string =
+  ## The one line a clamping client prints (after its own name and ": ")
+  ## once its sub-lease is GRANTED, naming the memory `granted`; "" when it
+  ## was given what it asked for. `parentText` names the parent lease
+  ## (`$ParentLeaseRef`). Printed only after the grant: a parent the daemon
+  ## refuses as unusable sends the client to a host lease with the memory
+  ## asked for, and a notice printed before would then be false.
+  if granted >= clamp.requested:
     return ""
   "--mem " & formatBinaryBytes(clamp.requested) & " is more than parent " &
-    "lease " & parentText & " holds (" & formatBinaryBytes(clamp.bytes) &
-    "); asking for " & formatBinaryBytes(clamp.bytes)
+    "lease " & parentText &
+    (if clamp.clampable: " has free"
+     else: " holds (" & formatBinaryBytes(clamp.bytes) & ")") &
+    "; granted " & formatBinaryBytes(granted)
 
 proc bridgeLeaseFromEnvironment*(): Option[ParentLeaseRef] =
   ## The bridge lease named by `RUNQUOTA_BRIDGE_LEASE`, or none (absent or
@@ -1845,6 +1858,30 @@ proc supportsSubLeases*(client: RunQuotaClient): bool =
   ## Whether the daemon understands `RequestSubLease`. Below
   ## `SubLeaseMinor` a client takes a host lease instead.
   client.capabilities.protocolMinor >= SubLeaseMinor
+
+proc supportsFreeMemoryClamp*(client: RunQuotaClient): bool =
+  ## Whether the daemon clamps a sub-lease's memory marked clampable to the
+  ## parent's free memory (`FreeMemoryClampMinor`). Below it the mark is
+  ## never sent: an older daemon refuses the trailing flags word.
+  client.capabilities.protocolMinor >= FreeMemoryClampMinor
+
+proc subLeaseMemory*(client: RunQuotaClient; requested: uint64): MemoryClamp =
+  ## What a supervising client asks for as a sub-lease's memory when its
+  ## caller asked for `requested`. A daemon at `FreeMemoryClampMinor` is
+  ## sent `requested` marked clampable, and grants at most what the parent
+  ## has FREE, 0 included, so the child never queues on memory: the parent's
+  ## other sub-leases are known only to the daemon. An older daemon is sent
+  ## `requested` clamped to the parent's total memory by the client itself
+  ## (`clampMemoryToParent`). A request of 0 is sent as 0, unmarked.
+  ##
+  ## WHY THE FREE MEMORY. Memory caps are advisory, and a plain `runquota
+  ## run` declares 128 MiB that nobody chose; clamped to the parent's whole
+  ## memory, every child of it held all of it, and siblings ran one at a
+  ## time.
+  if requested > 0'u64 and client.supportsFreeMemoryClamp():
+    MemoryClamp(requested: requested, bytes: requested, clampable: true)
+  else:
+    clampMemoryToParent(requested)
 
 proc subLeaseUpgradeRefusal*(client: RunQuotaClient;
                              parent: ParentLeaseRef): string =
@@ -1864,7 +1901,8 @@ proc offerSubLease*(session: var RunQuotaSession; parent: ParentLeaseRef;
                     clientCandidateId: uint64;
                     label, commandStatsId: string;
                     cpuMin, cpuPreferred: MilliCpu;
-                    memory: Bytes): seq[OfferedLease] =
+                    memory: Bytes;
+                    memoryClampable = false): seq[OfferedLease] =
   ## Ask for a sub-lease of `parent` with a CPU range WITHOUT waiting: the
   ## daemon's decision batch as it answers, which holds one decision for
   ## `clientCandidateId` -- granted, queued or denied -- exactly as
@@ -1879,6 +1917,11 @@ proc offerSubLease*(session: var RunQuotaSession; parent: ParentLeaseRef;
   ## unusable (unknown, ended, or another owner's) and the caller may fall
   ## back to a host lease; `diagUnsupportedVersion` that the daemon predates
   ## sub-leases.
+  ##
+  ## `memoryClampable` asks the daemon to clamp `memory` to the parent's
+  ## free memory instead of queueing or denying it (`subLeaseMemory`). It
+  ## is sent only to a daemon at `FreeMemoryClampMinor` or above; to an
+  ## older one the request goes unmarked.
   if not session.active:
     session.client[].lastDiagnostic = diagnostic(diagInvalidArgument,
       "session is not active")
@@ -1904,7 +1947,9 @@ proc offerSubLease*(session: var RunQuotaSession; parent: ParentLeaseRef;
     commandStatsId: commandStatsId,
     cpuMinMilli: cpuMin.value,
     cpuPreferredMilli: cpuPreferred.value,
-    memoryBytes: memory.value)
+    memoryBytes: memory.value,
+    memoryClampable: memoryClampable and
+      session.client[].supportsFreeMemoryClamp())
   let requestId = session.client[].requestFrame(rqRequestSubLease,
     encodeRequestSubLease(msg))
   session.decodeDecisionBatch(session.client[].readResponse(requestId))
@@ -1915,7 +1960,8 @@ proc requestSubLeaseWaiting*(session: var RunQuotaSession;
                              cpuMin, cpuPreferred: MilliCpu;
                              memory: Bytes;
                              pollMillis = 50; maxPolls = 0;
-                             whileQueued: QueuedWaitHook = nil): RunQuotaLease =
+                             whileQueued: QueuedWaitHook = nil;
+                             memoryClampable = false): RunQuotaLease =
   ## Ask for a sub-lease of `parent` with a CPU range, waiting while the
   ## parent's other sub-leases hold what it needs. The grant's
   ## `resources.cpu` is the width the daemon fitted into the range.
@@ -1926,7 +1972,7 @@ proc requestSubLeaseWaiting*(session: var RunQuotaSession;
   ## `diagDenied` means the request can never fit the parent.
   let candidateId = session.client[].nextRequestId + 1'u64
   let decisions = session.offerSubLease(parent, candidateId, label,
-    commandStatsId, cpuMin, cpuPreferred, memory)
+    commandStatsId, cpuMin, cpuPreferred, memory, memoryClampable)
   var queued = false
   for decision in decisions:
     if decision.clientCandidateId == candidateId:
@@ -2627,6 +2673,47 @@ proc expectGrowth*(client: var RunQuotaClient; commandStatsId: string;
       not decodeGrowthExpectation(frame.payload, result):
     client.lastDiagnostic = diagnostic(diagProtocol,
       "invalid GrowthExpectation payload")
+    raise newException(RunQuotaClientError, client.lastDiagnostic.message)
+
+proc supportsFleetExport*(client: RunQuotaClient): bool =
+  ## Whether the daemon answers `ExportSince` and `AckExport`: its
+  ## `HelloOk` reported protocol minor `FleetExportMinor` or later.
+  client.capabilities.protocolMinor >= FleetExportMinor
+
+proc requireFleetExport(client: var RunQuotaClient) =
+  if not client.supportsFleetExport():
+    client.lastDiagnostic = diagnostic(diagUnsupportedVersion,
+      "the RunQuota daemon cannot export to the fleet store (protocol " &
+      "minor " & $client.capabilities.protocolMinor & ", needs " &
+      $FleetExportMinor & ")")
+    raise newException(RunQuotaClientError, client.lastDiagnostic.message)
+
+proc exportSince*(client: var RunQuotaClient; maxEntries = 0'u32;
+                  timeoutMs = 0): ExportAnswerMessage =
+  ## The next fleet artifacts from the ship journal (`runquota fleet
+  ## ship`). Host administrator only; a refusal raises
+  ## ``RunQuotaClientError`` with the daemon's diagnostic.
+  client.requireFleetExport()
+  let requestId = client.requestFrame(rqExportSince,
+    encodeExportSince(ExportSinceMessage(maxEntries: maxEntries)), timeoutMs)
+  let frame = client.readResponse(requestId, timeoutMs)
+  if frame.header.messageKind != rqExportAnswer or
+      not decodeExportAnswer(frame.payload, result):
+    client.lastDiagnostic = diagnostic(diagProtocol,
+      "invalid ExportAnswer payload")
+    raise newException(RunQuotaClientError, client.lastDiagnostic.message)
+
+proc ackExport*(client: var RunQuotaClient; msg: AckExportMessage;
+                timeoutMs = 0) =
+  ## Records the shipper's outcome: the hub committed up to `msg.seq`, or
+  ## the attempt failed. Host administrator only.
+  client.requireFleetExport()
+  let requestId = client.requestFrame(rqAckExport, encodeAckExport(msg),
+    timeoutMs)
+  let frame = client.readResponse(requestId, timeoutMs)
+  if frame.header.messageKind != rqExportAcked:
+    client.lastDiagnostic = diagnostic(diagProtocol,
+      "invalid ExportAcked answer")
     raise newException(RunQuotaClientError, client.lastDiagnostic.message)
 
 proc supportsPoolDeclarations*(client: RunQuotaClient): bool =

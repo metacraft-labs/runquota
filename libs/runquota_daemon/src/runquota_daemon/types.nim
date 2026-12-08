@@ -336,6 +336,16 @@ type
     ioPressureOn*: bool
       ## Whether the `io-pressure` measurement is on. Off, the I/O signal
       ## is never read and the I/O gate holds nothing.
+    fleetShipOn*: bool
+      ## Whether the `fleet-ship` measurement is on (default on). It keeps
+      ## the ship journal only where `fleetConfigured` is true as well.
+    fleetConfigured*: bool
+      ## The host file has a `[fleet]` table: this host ships to the fleet
+      ## store (re-read on reload).
+    fleetShareOwners*: seq[string]
+    fleetAgentOwners*: seq[string]
+      ## `[fleet] share-owners` and `agent-owners`: whose rows an export
+      ## ships as the service and agent class.
     hostBusyFile*: string
       ## `--host-cpu-busy-file`: where predictive admission reads the host's
       ## busy CPU share (a percentage) instead of the ambient sampler's
@@ -589,6 +599,11 @@ type
     subCpuMinMilli*: uint32
       ## A queued sub-lease's minimum width. Its `resources.cpu` holds the
       ## preferred width until the grant, which narrows it to what fits.
+    subMemoryClampable*: bool
+      ## A queued sub-lease whose memory its client marked clampable
+      ## (`SubLeaseMemoryClampBit`): its `resources.memory` holds what was
+      ## asked until the grant, which lowers it to the parent's free memory
+      ## then, 0 included. Such a sub-lease never waits for memory.
     subHeldCpuMilli*: uint32
     subHeldMemoryBytes*: uint64
       ## What this lease's granted sub-leases hold of it. Maintained on the

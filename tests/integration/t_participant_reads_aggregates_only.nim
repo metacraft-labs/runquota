@@ -378,6 +378,10 @@ else:
     result.add(clientBinary & " inspect estimates > " &
       quoteShell(outDir / "estimates.json") & " 2> " &
       quoteShell(outDir / "estimates.json.err") & " || true")
+    # `ExportSince` has no CLI verb yet (the shipper is a separate program).
+    result.add(clientBinary & " export > " &
+      quoteShell(outDir / "export.txt") & " 2> " &
+      quoteShell(outDir / "export.txt.err") & " || true")
 
   proc clientExports(socketPath: string; memberGid, daemonUid: int64):
       seq[string] =
@@ -869,6 +873,12 @@ else:
           check ADoneKey notin bSizingKeys                          # Z1
           check BDoneKey in bSizingKeys                             # Z2
 
+          # F1: A FLEET EXPORT IS A HOST ADMINISTRATOR'S ONLY. B is refused
+          # as denied; the admin control (below) gets past the check and is
+          # told this host does not ship. Mutation: dropping the check in
+          # `handleFleetRequest` gives B the admin's answer.
+          check "only a host administrator may export" in
+            rawText(bDir / "export.txt.err")
           let profileWide = readJson(bDir / "profile-wide.json")    # Z3
           let profileOwn = readJson(bDir / "profile-own.json")
           check strOf(profileWide, "scope") == "host"
@@ -1025,6 +1035,9 @@ else:
             strOf(it, "session_group") == AGroup)
           check elemsOf(readJson(adminDir / "pressure.json"), "groups").anyIt(
             strOf(it, "name") == AGroup and intOf(it, "owner_uid") == aUid)
+          let adminExportErr = rawText(adminDir / "export.txt.err")
+          check "does not ship to the fleet store" in adminExportErr
+          check "only a host administrator" notin adminExportErr
           check elemsOf(readJson(adminDir / "estimates.json"),     # C4
             "estimates").anyIt(strOf(it, "scope") == "session:" & ASession and
             strOf(it, "command_stats_id") == ATaughtKey)

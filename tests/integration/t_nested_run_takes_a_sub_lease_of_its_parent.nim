@@ -23,6 +23,9 @@
 ## (`--mem` above the parent's memory, with `RUNQUOTA_PARENT_MEMORY_BYTES`
 ## removed so that it is not clamped to the parent's) exits 1 at once
 ## without running its command, rather than falling back to the host. The
+## client is told its daemon predates `FreeMemoryClampMinor`
+## (`RUNQUOTA_TEST_DAEMON_MINOR`): a current daemon clamps the memory itself
+## and never denies it, so only an unmarked request is still denied. The
 ## clamp itself is `t_nested_client_memory_is_clamped_to_its_parent`.
 ##
 ## THE MINIMUM IS CLAMPED TO THE PARENT. The outer supervisor exports the
@@ -51,6 +54,7 @@ when defined(posix):
   import std/[json, os, strtabs, strutils, unittest]
 
   import nested_clients_fixture
+  import runquota_protocol
 
   const OuterBoundSeconds = 60
     ## Far above the few seconds the nested runs take on a loaded host.
@@ -114,11 +118,13 @@ echo "control-rc=$?"
       defer: daemon.stop()
       # The outer run reserves 128 MiB; 1 GiB can never fit inside it. A
       # client that turned the denial into a host request would wait on the
-      # full host until the outer bound.
+      # full host until the outer bound. The client sends the request
+      # unmarked, as to a daemon one minor before the free-memory clamp.
+      daemon.env["RQN_OLD_MINOR"] = $(FreeMemoryClampMinor - 1'u16)
       let script = daemon.writeScript("denied.sh", """
-env -u RUNQUOTA_PARENT_MEMORY_BYTES "$RQN_CLI" run --width 1 --mem 1GiB --stats-key denied-run -- touch "$RQN_DIR/run-ran"
+env -u RUNQUOTA_PARENT_MEMORY_BYTES RUNQUOTA_TEST_DAEMON_MINOR="$RQN_OLD_MINOR" "$RQN_CLI" run --width 1 --mem 1GiB --stats-key denied-run -- touch "$RQN_DIR/run-ran"
 echo "denied-run-rc=$?"
-env -u RUNQUOTA_PARENT_MEMORY_BYTES "$RQN_CLI" acquire --mem 1GiB --stats-key denied-acquire -- touch "$RQN_DIR/acquire-ran"
+env -u RUNQUOTA_PARENT_MEMORY_BYTES RUNQUOTA_TEST_DAEMON_MINOR="$RQN_OLD_MINOR" "$RQN_CLI" acquire --mem 1GiB --stats-key denied-acquire -- touch "$RQN_DIR/acquire-ran"
 echo "denied-acquire-rc=$?"
 """)
       let outer = daemon.runOuter(["run", "--width", "1", "--stats-key",

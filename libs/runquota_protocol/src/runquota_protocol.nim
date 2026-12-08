@@ -24,7 +24,19 @@ const ClassSocketsServed* = defined(linux)
   ## each platform has to be shown to do before its daemon relies on it.
   ## Until then a daemon elsewhere announces `ClassesMinor` and keeps that
   ## minor's behaviour (the class block accepted on its one socket).
-const RqspProtocolMinor* = (when ClassSocketsServed: 25'u16 else: 25'u16)
+const RqspProtocolMinor* = (when ClassSocketsServed: 28'u16 else: 28'u16)
+  ## MINOR 28 (`WarnFirstMinor`) ON BOTH ARMS: a learned or declared cap
+  ## is a warning, and the grant carries the kill figure a launcher
+  ## enforces instead, on every platform.
+  ##
+  ## MINOR 27 (`FreeMemoryClampMinor`) ON BOTH ARMS: every platform's
+  ## daemon clamps a sub-lease's memory marked clampable to its parent's
+  ## free memory.
+  ##
+  ## MINOR 26 (`FleetExportMinor`) ON BOTH ARMS: a host administrator may
+  ## export the ship journal's rows as fleet artifacts and acknowledge
+  ## them, on every platform.
+  ##
   ## MINOR 25 (`ExtensionSchemaMinor`) ON BOTH ARMS: every platform's
   ## daemon composes an extension's DDL from a declaration's data and runs
   ## no SQL text a client sent.
@@ -380,6 +392,16 @@ const KnownRequesterFlags =
   RequesterRecordBit or ExpectedMemoryBit or StateDependentPeakBit
   ## Every requester flag this build reads. Any other bit is refused, so a
   ## newer client's flag is never silently dropped by an older decoder.
+const FleetExportMinor* = 26'u16
+  ## The first minor that answers `ExportSince` and `AckExport`
+  ## (docs/database.md, "Shipping to the fleet store"). A client sends
+  ## neither to an older daemon. Numbered when it landed, as the next free
+  ## minor.
+const MaxExportArtifacts* = 2
+  ## One artifact per consent class.
+const MaxExportPrunedTables* = 256
+  ## The pruned counts an answer may carry: one per journaled table.
+
 const ExtensionSchemaMinor* = 25'u16
   ## The first minor whose `DeclareExtension` carries the extension's ladder
   ## as DATA (operations a daemon composes into DDL itself) instead of SQL
@@ -391,6 +413,41 @@ const ExtensionSchemaMinor* = 25'u16
   ## and to an older daemon the DDL its own copy of the composer renders
   ## from the same steps (`runquota_ladder.composeSteps`), so what an older
   ## daemon runs is still RunQuota's composition.
+const FreeMemoryClampMinor* = 27'u16
+  ## The first daemon minor that reads the `RequestSubLease` FLAGS WORD (a
+  ## u32 after the parent's run identifier) and bit 0 of it,
+  ## `SubLeaseMemoryClampBit`: the request's memory may be clamped to the
+  ## parent's FREE memory -- its memory not held by its other sub-leases --
+  ## 0 included. The daemon then grants `min(memory, free)` and never
+  ## queues or denies the request for memory; it waits only for CPU. Client
+  ## to daemon only, and gated: a daemon below this minor refuses trailing
+  ## bytes, so a client writes the word only to a daemon at this minor or
+  ## above, and only with a bit set; against an older one it clamps to the
+  ## parent's total memory itself (`RUNQUOTA_PARENT_MEMORY_BYTES`).
+  ##
+  ## WHY. Memory caps are advisory, and a plain `runquota run` declares
+  ## 128 MiB that nobody chose. Clamped to the parent's whole memory, each
+  ## child held all of it, so siblings under one parent ran one at a time;
+  ## only the daemon knows what the other sub-leases hold. Numbered as the
+  ## next free minor; renumbered at the landing rebase if another lands
+  ## first.
+const SubLeaseMemoryClampBit* = 1'u32
+  ## Bit 0 of the `RequestSubLease` flags word (`FreeMemoryClampMinor`):
+  ## the request's memory is clampable to the parent's free memory.
+const KnownSubLeaseFlags = SubLeaseMemoryClampBit
+  ## Every `RequestSubLease` flag this build reads; any other is refused.
+const WarnFirstMinor* = 28'u16
+  ## The first daemon minor that WARNS AT A LEARNED CAP AND KILLS ONLY AT THE
+  ## BUDGET: a cap block flagged `DecisionCapKillBit` is followed (after the
+  ## provenance, when that is flagged too) by the kill figure K as a u64, and
+  ## the block's cap is then a warning threshold. Daemon to client, gated as
+  ## `CapProvenanceMinor` is: the daemon sets the bit only on a connection
+  ## whose client announced this minor. An older client, which would kill at
+  ## the cap it is sent, is sent K as a `budget` cap instead
+  ## (`memory_caps.capForClientMinor`). A client at this minor reading a
+  ## `learned` or `declared` block without the bit (an older daemon) kills
+  ## only past the machine's budget. Numbered when it landed, as the next
+  ## free minor.
 const ClientMinorToken* = "rqsp-minor="
   ## The `Hello.desiredCapabilities` token by which a client announces the
   ## protocol minor it decodes (`rqsp-minor=14`): what lets a daemon add
@@ -918,6 +975,9 @@ const DecisionReclaimedBit = 1'u32
 const DecisionCapProvenanceBit = 4'u32
   ## Bit 2 of a decision's flags (`CapProvenanceMinor`): its cap block is
   ## followed by the provenance of the largest successful peak.
+const DecisionCapKillBit = 8'u32
+  ## Bit 3 of a decision's flags (`WarnFirstMinor`): its cap block is
+  ## followed by the kill figure, after the provenance when bit 2 is set.
 const DecisionMemoryCapBit = 2'u32
   ## Bit 1 of a decision's flags (`MemoryCapMinor`): the decision carries a
   ## memory-cap block, which follows the flags (after the flags word of
@@ -946,6 +1006,13 @@ proc readCapProvenance(r: var BinaryReader; cap: var GrantMemoryCap): bool =
   if not r.readString(cap.previousMaxSession): return false
   cap.provenanceKnown = true
   true
+
+proc readCapKill(r: var BinaryReader; cap: var GrantMemoryCap): bool =
+  ## After the cap block (and the provenance), when flagged
+  ## `DecisionCapKillBit`. A kill figure of 0 is not one: the bit says K is
+  ## present, so 0 bytes spell no grant.
+  if not r.readU64(cap.killBytes): return false
+  cap.killBytes > 0'u64
 
 proc readGrantMemoryCap(r: var BinaryReader; cap: var GrantMemoryCap): bool =
   ## Structural, plus the one fact about the bytes a client must be able to
@@ -1196,6 +1263,11 @@ proc encodeRequestSubLease*(msg: RequestSubLeaseMessage): string =
   # it: an older one refuses trailing bytes.
   if msg.sendParentRunId:
     w.writeU64(msg.parentRunId)
+    # The flags word (`FreeMemoryClampMinor`), only when a bit is set: a
+    # daemon below that minor refuses trailing bytes, so a client sets a
+    # bit only for a daemon at it.
+    if msg.memoryClampable:
+      w.writeU32(SubLeaseMemoryClampBit)
   w.data
 
 proc decodeRequestSubLease*(payload: string;
@@ -1220,6 +1292,13 @@ proc decodeRequestSubLease*(payload: string;
   if r.remaining != 0:
     if not r.readU64(decoded.parentRunId): return false
     decoded.sendParentRunId = true
+  if r.remaining != 0:
+    # The flags word: every bit this build does not read is refused, so a
+    # newer client's flag is never silently dropped.
+    var flags: uint32
+    if not r.readU32(flags): return false
+    if (flags and not KnownSubLeaseFlags) != 0'u32: return false
+    decoded.memoryClampable = (flags and SubLeaseMemoryClampBit) != 0'u32
   if r.remaining != 0: return false
   decoded.sessionId = sessionId(sessionRaw)
   decoded.parentLeaseId = leaseId(parentRaw)
@@ -1363,12 +1442,16 @@ proc encodeLeaseDecisionBatch*(msg: LeaseDecisionBatchMessage): string =
       if decision.memoryCap.known: flags = flags or DecisionMemoryCapBit
       if decision.memoryCap.known and decision.memoryCap.provenanceKnown:
         flags = flags or DecisionCapProvenanceBit
+      if decision.memoryCap.known and decision.memoryCap.killBytes > 0'u64:
+        flags = flags or DecisionCapKillBit
       w.writeU32(flags)
     for decision in msg.decisions:
       if decision.memoryCap.known:
         w.writeGrantMemoryCap(decision.memoryCap)
         if decision.memoryCap.provenanceKnown:
           w.writeCapProvenance(decision.memoryCap)
+        if decision.memoryCap.killBytes > 0'u64:
+          w.writeU64(decision.memoryCap.killBytes)
   w.data
 
 proc decodeLeaseDecisionBatch*(payload: string;
@@ -1404,16 +1487,18 @@ proc decodeLeaseDecisionBatch*(payload: string;
     # One entry per decision or the block is malformed: which decision a
     # flag belongs to must not be guesswork.
     if flagsCount != count: return false
-    var capped: seq[(int, bool)] = @[]
+    var capped: seq[(int, bool, bool)] = @[]
     for i in 0 ..< decisions.len:
       var flags: uint32
       if not r.readU32(flags): return false
       decisions[i].reclaimed = (flags and DecisionReclaimedBit) != 0'u32
       if (flags and DecisionMemoryCapBit) != 0'u32:
-        capped.add((i, (flags and DecisionCapProvenanceBit) != 0'u32))
-    for (i, provenance) in capped:
+        capped.add((i, (flags and DecisionCapProvenanceBit) != 0'u32,
+          (flags and DecisionCapKillBit) != 0'u32))
+    for (i, provenance, kill) in capped:
       if not r.readGrantMemoryCap(decisions[i].memoryCap): return false
       if provenance and not r.readCapProvenance(decisions[i].memoryCap): return false
+      if kill and not r.readCapKill(decisions[i].memoryCap): return false
   if r.remaining != 0: return false
   msg = LeaseDecisionBatchMessage(sessionId: sessionId(sessionRaw),
       decisions: decisions)
@@ -1445,12 +1530,16 @@ proc encodeLeaseGranted*(msg: LeaseGrantedMessage): string =
   if msg.memoryCap.known: flags = flags or DecisionMemoryCapBit
   if msg.memoryCap.known and msg.memoryCap.provenanceKnown:
     flags = flags or DecisionCapProvenanceBit
+  if msg.memoryCap.known and msg.memoryCap.killBytes > 0'u64:
+    flags = flags or DecisionCapKillBit
   if flags != 0'u32:
     w.writeU32(flags)
   if msg.memoryCap.known:
     w.writeGrantMemoryCap(msg.memoryCap)
     if msg.memoryCap.provenanceKnown:
       w.writeCapProvenance(msg.memoryCap)
+    if msg.memoryCap.killBytes > 0'u64:
+      w.writeU64(msg.memoryCap.killBytes)
   w.data
 
 proc decodeLeaseGranted*(payload: string; msg: var LeaseGrantedMessage): bool =
@@ -1469,6 +1558,8 @@ proc decodeLeaseGranted*(payload: string; msg: var LeaseGrantedMessage): bool =
       if not r.readGrantMemoryCap(memoryCap): return false
       if (flags and DecisionCapProvenanceBit) != 0'u32 and
           not r.readCapProvenance(memoryCap): return false
+      if (flags and DecisionCapKillBit) != 0'u32 and
+          not r.readCapKill(memoryCap): return false
   if r.remaining != 0: return false
   msg = LeaseGrantedMessage(
     sessionId: sessionId(sessionRaw),
@@ -3293,6 +3384,94 @@ proc decodeSizingAnswer*(payload: string; msg: var SizingAnswerMessage): bool =
   var r = reader(payload)
   if not r.readString(msg.json): return false
   r.remaining == 0
+
+# ---------------------------------------------------------------------------
+# Fleet export (`FleetExportMinor`)
+# ---------------------------------------------------------------------------
+
+proc encodeExportSince*(msg: ExportSinceMessage): string =
+  var w = writer()
+  w.writeU32(msg.maxEntries)
+  w.data
+
+proc decodeExportSince*(payload: string; msg: var ExportSinceMessage): bool =
+  var r = reader(payload)
+  var decoded: ExportSinceMessage
+  if not r.readU32(decoded.maxEntries): return false
+  if r.remaining != 0: return false
+  msg = decoded
+  true
+
+proc encodeExportAnswer*(msg: ExportAnswerMessage): string =
+  var w = writer()
+  w.writeU64(msg.firstSeq)
+  w.writeU64(msg.lastSeq)
+  w.writeBool(msg.remaining)
+  w.writeU32(uint32(msg.artifacts.len))
+  for artifact in msg.artifacts:
+    w.writeBytes(artifact.consentClass)
+    w.writeBytes(artifact.policy)
+    w.writeBytes(artifact.path)
+    w.writeU64(artifact.sizeBytes)
+    w.writeBytes(artifact.digest)
+    w.writeU64(artifact.rows)
+  w.writeU32(uint32(msg.unshippedPruned.len))
+  for (table, rows) in msg.unshippedPruned:
+    w.writeBytes(table)
+    w.writeU64(rows)
+  w.data
+
+proc decodeExportAnswer*(payload: string; msg: var ExportAnswerMessage): bool =
+  ## Bounded: at most `MaxExportArtifacts` artifacts and
+  ## `MaxExportPrunedTables` pruned counts, so a peer cannot make the
+  ## reader allocate without limit.
+  var r = reader(payload)
+  var decoded: ExportAnswerMessage
+  if not r.readU64(decoded.firstSeq): return false
+  if not r.readU64(decoded.lastSeq): return false
+  if not r.readBool(decoded.remaining): return false
+  var count: uint32
+  if not r.readU32(count): return false
+  if count > uint32(MaxExportArtifacts): return false
+  for _ in 0'u32 ..< count:
+    var artifact: ExportArtifactWire
+    if not r.readBytes(artifact.consentClass): return false
+    if not r.readBytes(artifact.policy): return false
+    if not r.readBytes(artifact.path): return false
+    if not r.readU64(artifact.sizeBytes): return false
+    if not r.readBytes(artifact.digest): return false
+    if not r.readU64(artifact.rows): return false
+    decoded.artifacts.add(artifact)
+  if not r.readU32(count): return false
+  if count > uint32(MaxExportPrunedTables): return false
+  for _ in 0'u32 ..< count:
+    var table: string
+    var rows: uint64
+    if not r.readBytes(table): return false
+    if not r.readU64(rows): return false
+    decoded.unshippedPruned.add((table, rows))
+  if r.remaining != 0: return false
+  msg = decoded
+  true
+
+proc encodeAckExport*(msg: AckExportMessage): string =
+  var w = writer()
+  w.writeU64(msg.seq)
+  w.writeBool(msg.failed)
+  w.writeBytes(msg.error)
+  w.writeU64(msg.nextAttemptAtUnixMillis)
+  w.data
+
+proc decodeAckExport*(payload: string; msg: var AckExportMessage): bool =
+  var r = reader(payload)
+  var decoded: AckExportMessage
+  if not r.readU64(decoded.seq): return false
+  if not r.readBool(decoded.failed): return false
+  if not r.readBytes(decoded.error): return false
+  if not r.readU64(decoded.nextAttemptAtUnixMillis): return false
+  if r.remaining != 0: return false
+  msg = decoded
+  true
 
 # ---------------------------------------------------------------------------
 # Declared memory growth (`MemoryCapMinor`)

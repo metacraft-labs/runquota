@@ -68,6 +68,10 @@ type
       ## (Linux PSI `some` avg10 of `/proc/pressure/io`, the macOS IOKit
       ## block-storage busy share, Windows `% Idle Time`). Off, the signal
       ## is never read and the I/O gate holds nothing.
+    measureFleetShip = "fleet-ship"
+      ## Daemon: the ship journal's appends in the writer's transaction and
+      ## the fleet export (docs/database.md). On by default, but it does
+      ## nothing unless the host file has a `[fleet]` table.
     measureIoSeries = "io-series"
       ## Client: the tree's I/O series (bytes per profile interval) and its
       ## block-I/O wait, read beside the CPU reading at the profile cadence
@@ -139,6 +143,13 @@ const
     # I/O-heavy request to judge, at most every 500 ms.
     measureIoPressure: MeasurementInfo(side: measuredByDaemon,
       implemented: true, defaultOn: false),
+    # IMPLEMENTED, AND ON BY DEFAULT WHEREVER THE HOST SHIPS: the journal
+    # is kept only while the host file has a `[fleet]` table, so on any
+    # other host the switch does nothing. Like capture, it is on before a
+    # gate run has passed with it on: the fleet's history cannot be
+    # captured retroactively, and a measured cost is work to reduce.
+    measureFleetShip: MeasurementInfo(side: measuredByDaemon,
+      implemented: true, defaultOn: true),
     # IMPLEMENTED, AND OFF BY DEFAULT until the overhead gate passes with
     # it on: one more read per member per profile interval.
     measureIoSeries: MeasurementInfo(side: measuredByClient,

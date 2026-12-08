@@ -193,8 +193,14 @@ when defined(posix):
       writeFile(work / "main.nim",
         "import " & imports.join(", ") & "\necho " & sum.join(" + ") & "\n")
       let log = work / "cc.log"
-      let realCc = findExe("gcc")
-      prerequisite realCc.len > 0, "no gcc on PATH"
+      # The C compiler Nim uses on this platform: clang on macOS (Nim's
+      # default there, and the dev shell's `cc`), gcc elsewhere. Not gcc
+      # everywhere: on macOS `/usr/bin/gcc` is Apple's `xcrun` stub, which
+      # exists but cannot resolve a gcc inside a Nix dev shell, so every
+      # compile failed with "tool 'gcc' not found".
+      const ccName = when defined(macosx): "clang" else: "gcc"
+      let realCc = findExe(ccName)
+      prerequisite realCc.len > 0, "no " & ccName & " on PATH"
       let wrapper = work / "cc-wrapper.sh"
       writeScript(wrapper,
         "case \" $* \" in\n" &
@@ -209,7 +215,8 @@ when defined(posix):
       var args = runArgs
       args.add ["nim", "c", "--hints:off", "--verbosity:0",
         "--nimcache:" & work / "nc", "--out:" & work / "main",
-        "--cc:gcc", "--gcc.exe:" & wrapper, "--gcc.linkerexe:" & wrapper]
+        "--cc:" & ccName, "--" & ccName & ".exe:" & wrapper,
+        "--" & ccName & ".linkerexe:" & wrapper]
       args.add nimExtra
       args.add work / "main.nim"
       let run = runq(baseEnv, args, workDir = work)

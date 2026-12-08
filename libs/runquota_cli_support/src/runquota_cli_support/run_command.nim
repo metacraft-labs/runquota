@@ -675,18 +675,25 @@ proc runRun*(args: seq[string];
         let preferredMilli =
           if hidden: 1000'u32
           else: max(minMilli, uint32(preferred) * 1000'u32)
-        # MEMORY clamped to the parent's the same way, with a one-line
-        # notice: a lease's memory is a reservation, not a limit, and the
-        # host already admitted the parent.
-        let memory = clampMemoryToParent(
+        # MEMORY clamped to what the parent has free, by the daemon, with a
+        # one-line notice (to its total, by this client, against an older
+        # daemon; `subLeaseMemory`): a lease's memory is a reservation, not
+        # a limit, and the host already admitted the parent.
+        let memory = client.subLeaseMemory(
           if options.memoryGiven and not hidden: options.memoryBytes
           else: 0'u64)
-        let memoryNotice = memory.memoryClampNotice($parent.get())
+        lease = session.requestSubLeaseWaiting(parent.get(), label, statsKey,
+          milliCpu(minMilli), milliCpu(preferredMilli), bytes(memory.bytes),
+          memoryClampable = memory.clampable)
+        granted = true
+        # THE NOTICE ONLY ONCE THE CLAMPED SUB-LEASE IS HELD, naming what
+        # was granted: a parent the daemon refuses as unusable sends this
+        # client to a host lease with the memory asked for, and a notice
+        # printed before the request would then be false.
+        let memoryNotice = memory.memoryClampNotice(
+          lease.resources.memory.value, $parent.get())
         if memoryNotice.len > 0:
           stderr.writeLine("runquota run: " & memoryNotice)
-        lease = session.requestSubLeaseWaiting(parent.get(), label, statsKey,
-          milliCpu(minMilli), milliCpu(preferredMilli), bytes(memory.bytes))
-        granted = true
         if options.verbose:
           stderr.writeLine("runquota run: sub-lease " & $lease.id.value &
             " of parent lease " & $parent.get())
@@ -838,7 +845,12 @@ proc runRun*(args: seq[string];
     stderr.writeLine("runquota run: memory cap " &
       (if memoryCap.capBytes > 0'u64:
         $memoryCap.capBytes & " bytes (" & $memoryCap.basis & ", " &
-          $memoryCap.action & ")"
+          $memoryCap.action & ")" &
+          (if memoryCap.warnBytes > 0'u64:
+            "; warns past " & $memoryCap.warnBytes & " bytes (" &
+              $memoryCap.basis & "), kills past " & $memoryCap.capBytes &
+              " bytes"
+           else: "")
        elif memoryCap.measure: "lifted; measured"
        else: "none: " & memoryCap.reason) &
       (if memoryCap.capBytes > 0'u64 and capMode.reason.len > 0:
@@ -927,7 +939,8 @@ proc runRun*(args: seq[string];
     # sent.
     printMemoryCapReport(memoryCapReport(options.command.join(" "),
       statsKey, lease.memoryCap, capBlock,
-      killed = outcome.kind == lfCapExceeded))
+      killed = outcome.kind == lfCapExceeded,
+        killBytes = memoryCap.warnFirstKillBytes))
     lease.finish(outcome = outcome,
       peakMemoryBytes = completion.peakResidentMemoryBytes,
       processCount = completion.processCount,

@@ -311,6 +311,31 @@ in
         maxHold = nullable positiveDuration "`[benchmark] max-hold`: how long a granted benchmark gates admission.";
       };
 
+      fleet = {
+        enable = lib.mkOption {
+          type = types.bool;
+          default = false;
+          description = ''
+            Whether the file has a `[fleet]` table. Its presence turns
+            shipping to the fleet store on for this host: the daemon keeps
+            its ship journal from then (docs/database.md, "Shipping to the fleet store").
+          '';
+        };
+        hub = nullable (types.strMatching "https://[^\"\\\\[:space:]]+") "`[fleet] hub`: the fleet hub's `https://` URL (the shipper's).";
+        tokenFile = nullable (types.strMatching "/[^\"\\\\\n\r]*") "`[fleet] token-file`: the absolute path of this host's token (the shipper's).";
+        shareOwners = lib.mkOption {
+          type = types.listOf arrayItem;
+          default = [ ];
+          description = "`[fleet] share-owners`: service accounts (names, decimal uids or globs) whose rows ship.";
+        };
+        agentOwners = lib.mkOption {
+          type = types.listOf arrayItem;
+          default = [ ];
+          description = "`[fleet] agent-owners`: the accounts the fleet's agents run under, whose rows ship.";
+        };
+        deferWhileLeased = nullable types.bool "`[fleet] defer-while-leased`: the shipper waits while a lease is live (benchmark hosts).";
+      };
+
       enforcement = {
         cgroups = nullable types.bool ''
           `[enforcement] cgroups`: RunQuota's launchers place their trees in
@@ -516,6 +541,23 @@ in
         ) "allowed-groups = ${stringArray cfg.benchmark.allowedGroups}"
         ++ entry "max-queue-wait" cfg.benchmark.maxQueueWait quoted
         ++ entry "max-hold" cfg.benchmark.maxHold quoted
+      )
+      # Written whenever it is enabled, keys or not: the table's presence is
+      # what turns shipping on.
+      ++ lib.optionals cfg.fleet.enable (
+        [
+          ""
+          "[fleet]"
+        ]
+        ++ entry "hub" cfg.fleet.hub quoted
+        ++ entry "token-file" cfg.fleet.tokenFile quoted
+        ++ lib.optional (
+          cfg.fleet.shareOwners != [ ]
+        ) "share-owners = ${stringArray cfg.fleet.shareOwners}"
+        ++ lib.optional (
+          cfg.fleet.agentOwners != [ ]
+        ) "agent-owners = ${stringArray cfg.fleet.agentOwners}"
+        ++ entry "defer-while-leased" cfg.fleet.deferWhileLeased (value: if value then "true" else "false")
       )
       ++ table "[enforcement]" (
         entry "cgroups" cfg.enforcement.cgroups onOff

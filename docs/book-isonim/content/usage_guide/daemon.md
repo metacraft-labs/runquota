@@ -342,7 +342,7 @@ the socket keys: its directory is the user's alone.
 
 The reader accepts exactly this shape: an optional `schema` string; the
 tables `[machine]`, `[pools]`, `[admission]`, `[reservation.<class>]`,
-`[memory]`, `[enforcement]` and `[benchmark]`, each with only its own keys
+`[memory]`, `[enforcement]`, `[benchmark]` and `[fleet]`, each with only its own keys
 and each value in the form its key documents (an integer may put `_`
 between digits, a string is plain double-quoted without escapes, an array
 fits on one line); and `#` comments. Anything else
@@ -368,6 +368,31 @@ reaches it. On an unprovisioned Linux or macOS host reprobuild starts a daemon
 private to one build, on a socket of its own (exported to the build as
 `RUNQUOTA_SOCKET`), and stops it when the build ends; a change to the file is
 in force from the next build.
+
+#### Shipping to the fleet store: `[fleet]`
+
+```toml
+[fleet]
+hub                = "https://runquota-hub.example.com"
+token-file         = "/run/secrets/runquota-fleet/token"
+share-owners       = ["github-runner", "ci-*"]   # account names, uids or globs
+agent-owners       = ["agent"]                   # accounts coding agents run under
+defer-while-leased = false                       # true on benchmark hosts
+```
+
+The table's presence turns shipping on: from then the daemon journals this
+host's observation rows for export (see [Shipping to the fleet
+store](/usage_guide/observations#shipping-to-the-fleet-store)). Removing it
+stops the journal; entries already in it stay until exported or until the
+table returns. `share-owners` and `agent-owners` are arrays of account names,
+decimal uids, or globs over names (`*` and `?` only); their rows ship.
+Absent, nobody's do. `hub` must be an `https://` URL and `token-file` an
+absolute path; they are the shipper's, and the daemon reads neither, but a
+typo is refused when the file is read rather than at the first ship.
+`defer-while-leased` is `true` or `false` (default `false`). A reload re-reads
+the table; there is no `runquota config set` spelling for it. Under Nix the
+module's `fleet` option set (`enable`, `hub`, `tokenFile`, `shareOwners`,
+`agentOwners`, `deferWhileLeased`) renders it.
 
 ### Memory-heavy requests
 

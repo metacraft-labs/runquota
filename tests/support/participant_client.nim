@@ -59,18 +59,30 @@ proc declarePool(name: string; units: uint32;
   session.closeSession()
   0
 
+proc exportOnce(): int =
+  ## `ExportSince`, the fleet shipper's request: answered only to a host
+  ## administrator. Prints the answer's range; a refusal goes to stderr
+  ## through ``main``.
+  var client = runquota_client.connectDefault()
+  defer: client.close()
+  let answer = client.exportSince()
+  echo "exported ", answer.firstSeq, "..", answer.lastSeq
+  0
+
 proc main(): int =
   let args = commandLineParams()
   try:
     if args.len == 2 and args[0] == "inspect":
       return inspect(args[1])
+    if args.len == 1 and args[0] == "export":
+      return exportOnce()
     if args.len == 6 and args[0] == "declare-pool":
       return declarePool(args[1], uint32(parseUInt(args[2])), args[3],
         args[4], args[5])
   except CatchableError as error:
     stderr.writeLine("participant_client: " & error.msg)
     return 1
-  stderr.writeLine("usage: participant_client inspect SUBJECT | " &
+  stderr.writeLine("usage: participant_client inspect SUBJECT | export | " &
     "declare-pool NAME UNITS MARKER RELEASE SESSION")
   2
 

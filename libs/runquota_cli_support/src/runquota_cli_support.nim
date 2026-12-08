@@ -1304,19 +1304,25 @@ proc runDebugAcquire(args: seq[string]): int =
         # that was; the daemon fits the grant into MIN..`--cpu`. Under a
         # hidden bridge, the implicit token only (one slot, no memory),
         # whatever `--cpu` and `--mem` say, as `runquota run` asks there.
-        # `--mem` is clamped to the parent's memory the same way, with a
-        # one-line notice: a lease's memory is a reservation, not a limit.
+        # `--mem` is clamped to what the parent has free, by the daemon
+        # (to its total, by this client, against an older daemon;
+        # `subLeaseMemory`), with a one-line notice: a lease's memory is a
+        # reservation, not a limit.
         let hidden = parentVar == BridgeLeaseEnvVar
-        let subMemory = clampMemoryToParent(
+        let subMemory = client.subLeaseMemory(
           if memoryGiven and not hidden: memory else: 0'u64)
-        let memoryNotice = subMemory.memoryClampNotice($parent.get())
-        if memoryNotice.len > 0:
-          stderr.writeLine("runquota acquire: " & memoryNotice)
         lease = session.requestSubLeaseWaiting(parent.get(), label, statsKey,
           milliCpu(if hidden: 1000'u32 else: clampMinToParent(cpu)),
           milliCpu(if hidden: 1000'u32 else: cpu),
-          bytes(subMemory.bytes))
+          bytes(subMemory.bytes), memoryClampable = subMemory.clampable)
         granted = true
+        # Only once the clamped sub-lease is held, naming what was granted:
+        # an unusable parent sends this client to a host lease with the
+        # memory asked for, and the notice would then be false.
+        let memoryNotice = subMemory.memoryClampNotice(
+          lease.resources.memory.value, $parent.get())
+        if memoryNotice.len > 0:
+          stderr.writeLine("runquota acquire: " & memoryNotice)
       except RunQuotaClientError as refusal:
         if client.lastDiagnostic.code != diagInvalidArgument:
           when defined(posix):
@@ -1724,6 +1730,35 @@ proc runThinApp*(programName: string): int =
         if args.len >= 2 and args[1] == "export":
           # `--format sizing`: the sizing records, NDJSON on stdout.
           return runSizingVerb("export", args[2 .. ^1])
+      of "fleet":
+        # Shipping to the fleet store, the host's half: whether this host
+        # ships, the journal's cursor and backlog, the shipper's backoff and
+        # the rows pruned before export (`fleet` of `observations --json`).
+        if args.len >= 2 and args[1] == "status":
+          var client = connectDefault()
+          defer: client.close()
+          let fleet = parseJson(client.inspectionJson("observations")){
+            "observations"}{"fleet"}
+          if fleet.isNil:
+            stderr.writeLine("runquota fleet status: the daemon reports no " &
+              "fleet state (it predates the fleet store)")
+            return 1
+          if args.len == 3 and args[2] == "--json":
+            echo $fleet
+          else:
+            echo "configured: ", fleet{"configured"}.getBool,
+              "  journal: ", (if fleet{"journal_on"}.getBool: "on" else: "off")
+            let store = fleet{"store"}
+            if not store.isNil and store.kind == JObject and
+                store.hasKey("acked_seq"):
+              echo "acknowledged seq: ", store{"acked_seq"}.getBiggestInt,
+                "  backlog: ", store{"backlog"}.getBiggestInt,
+                "  failures: ", store{"consecutive_failures"}.getBiggestInt
+              if store{"last_error"}.kind == JString:
+                echo "last error: ", store{"last_error"}.getStr
+              for table, rows in store{"unshipped_pruned"}.pairs:
+                echo "pruned before export: ", table, " ", rows.getBiggestInt
+          return 0
       of "profile":
         return runSizingVerb("profile", args[1 .. ^1])
       of "sizing":

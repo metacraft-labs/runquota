@@ -45,6 +45,14 @@ const
 proc unsetProblem[T](name: string; value: Option[T]): string =
   if value.isNone: name & " is not set" else: ""
 
+proc unsetProblem(name: string; value: bool): string =
+  ## A boolean is "set" when the fixture turns it away from its default,
+  ## false (`fleetConfigured`, `fleetDeferWhileLeased`).
+  if not value: name & " is false" else: ""
+
+proc unsetProblem(name: string; value: string): string =
+  if value.len == 0: name & " is empty" else: ""
+
 proc unsetProblem(name: string; value: seq[string]): string =
   if value.len == 0: name & " is empty" else: ""
 

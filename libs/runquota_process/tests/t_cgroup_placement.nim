@@ -7,7 +7,9 @@
 ##   reclaimed 1), and the nice fallback (reclaimed +10, low +5, else 0).
 ##   Mutation: any other value. A child's nice is checked as that increment
 ##   over the launcher's own nice (`tests/support/relative_nice.nim`), so the
-##   suite holds under a niced launcher such as an agent session.
+##   suite holds under a niced launcher such as an agent session; where the
+##   kernel's clamp would hide the increment the nice is reported NOT
+##   CHECKED, or its case skipped, rather than checked vacuously.
 ## * A group name can never leave its directory: every byte outside
 ##   `[A-Za-z0-9_:@-]` is escaped, so `/`, `.`, `..`, `cgroup.procs`, control
 ##   bytes and non-ASCII bytes all become one plain component below the
@@ -50,6 +52,7 @@ when defined(linux):
   import std/posix
   import cgroup_test_root
   import relative_nice
+  import reasoned_skip
 
 when defined(linux):
   proc childNice(report: string): int =
@@ -381,14 +384,18 @@ when defined(linux):
       let parts = launchAndReport(target, LowPriorityNiceIncrement).split('|')
       check parts[0] == ""
       check "cannot create cgroup" in parts[1]
-      check childNice(parts[2]) == nicedBy(LowPriorityNiceIncrement)
+      checkNice(childNice(parts[2]), nicedBy(LowPriorityNiceIncrement))
       check not dirExists(root.parentDir)
 
     test "no target: the fallback nice alone":
-      let parts = launchAndReport(CgroupTarget(), ReclaimedNiceIncrement).split('|')
-      check parts[0] == ""
-      check parts[1] == ""
-      check childNice(parts[2]) == nicedBy(ReclaimedNiceIncrement)
+      # The nice IS this case's subject: where the clamp hides it, skip.
+      if not niceRoomFrom(launcherNice):
+        skipBecause(noNiceRoomReason(launcherNice))
+      else:
+        let parts = launchAndReport(CgroupTarget(), ReclaimedNiceIncrement).split('|')
+        check parts[0] == ""
+        check parts[1] == ""
+        check childNice(parts[2]) == nicedBy(ReclaimedNiceIncrement)
 
     var reason = ""
     let testRoot = delegatedTestRoot(reason)
@@ -404,7 +411,7 @@ when defined(linux):
         check parts[0] == target.leafPath
         check parts[1] == ""
         let report = parts[2].splitWhitespace()
-        check childNice(parts[2]) == launcherNice   # placed: no fallback nice
+        checkNice(childNice(parts[2]), launcherNice)   # placed: no fallback nice
         check report[1] == target.leafPath[CgroupMountPoint.len .. ^1]
         check not dirExists(target.leafPath)
         check not dirExists(target.dirPath)
@@ -455,7 +462,7 @@ when defined(linux):
         let parts = launchAndReport(target, LowPriorityNiceIncrement).split('|')
         check parts[0] == ""
         check "the child could not join " & target.leafPath in parts[1]
-        check childNice(parts[2]) == nicedBy(LowPriorityNiceIncrement)
+        checkNice(childNice(parts[2]), nicedBy(LowPriorityNiceIncrement))
         check parts[2].splitWhitespace()[1] !=
           target.leafPath[CgroupMountPoint.len .. ^1]
         # The failed attempt's empty directories were taken away.

@@ -466,7 +466,7 @@ when defined(linux):
           for record in burners:
             check record.cgroup == relativeCgroup(testRoot / ReclaimedDirName /
               SharedLeafName)
-            check record.nice == nicedBy(ReclaimedNiceIncrement)
+            checkNice(record.nice, nicedBy(ReclaimedNiceIncrement))
         let best = min(alone)
         let bestBeside = min(beside)
         let slowdown = bestBeside / best - 1.0

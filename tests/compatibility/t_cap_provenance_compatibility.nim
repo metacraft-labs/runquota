@@ -165,6 +165,9 @@ when defined(posix):
       var oldView: LeaseGrantedMessage
       check decodeLeaseGranted(grant.payload, oldView)
       check oldView.memoryCap.known
-      check oldView.memoryCap.basis == mcbLearned
+      # Below `WarnFirstMinor` the learned cap goes as its kill figure, a
+      # `budget` cap (t_warn_first_compatibility), and still without the
+      # provenance this client cannot decode.
+      check oldView.memoryCap.basis == mcbBudget
       check not oldView.memoryCap.provenanceKnown
       session.closeSession()

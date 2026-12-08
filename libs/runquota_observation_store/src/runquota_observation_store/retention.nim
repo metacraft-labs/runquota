@@ -61,7 +61,7 @@
 
 import std/[locks, options, os, strutils]
 
-import ./ambient, ./extensions, ./ids, ./schema, ./sqlite_cli, ./store
+import ./ambient, ./extensions, ./fleet, ./ids, ./schema, ./sqlite_cli, ./store
 
 type
   RetentionPolicy* = object
@@ -86,6 +86,9 @@ type
     repositoriesRemoved*: int64
       ## Identities no execution (a task) or no task (a repository)
       ## referenced any more, pruned store-wide after the executions.
+    journalEntriesRemoved*: int64
+      ## Ship-journal entries at or below the acknowledged cursor, which
+      ## the fleet hub already holds (``fleet.pruneAcknowledgedJournal``).
     hostsRetained*: int64
       ## Counted AFTER the pass. The caller compares it with what was there
       ## before; a retention run that removed hardware context would be
@@ -349,6 +352,14 @@ proc applyRetention*(store: ObservationStore; hostId: string;
   if not store.pruneUnreferenced("repositories", "repository_id", "tasks",
       "repository_id", result.repositoriesRemoved, result.detail):
     return
+  # THE SHIP JOURNAL'S ACKNOWLEDGED ENTRIES, and only those: an entry above
+  # the cursor stays until an export reaches it, which skips a row this pass
+  # removed and counts it (docs/database.md, "Shipping to the fleet store").
+  let journalRemoved = store.pruneAcknowledgedJournal()
+  if journalRemoved < 0:
+    result.detail = store.lastError
+    return
+  result.journalEntriesRemoved += journalRemoved
 
   let retained = store.runQuery("select (select count(*) from hosts), " &
     "(select count(*) from hardware_identities);")
