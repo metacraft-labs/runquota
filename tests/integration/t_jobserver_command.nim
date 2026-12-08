@@ -1451,18 +1451,58 @@ when defined(posix):
       # A subshell that starts the bridge in the background and exits
       # orphans the bridge's group. Its command touches the terminal, which
       # the kernel refuses an orphaned background group (EIO), so it ends.
+      #
+      # THE COMMAND WAITS FOR THE TEST, NOT FOR A CLOCK. It blocks reading
+      # a FIFO (`gate`) until the test has read the bridge's pid and seen
+      # the subshell gone, and only then touches the terminal. With a
+      # `sleep 1` in its place, a loaded host could let the command end
+      # before the test read its parent ("cannot read the command's
+      # parent", m3 at load 52-86). The bridge is held back from reporting
+      # its command running for 4 s (`RUNQUOTA_TEST_MARK_RUNNING_DELAY_MS`),
+      # longer than the command used to live, so a timed wait fails here
+      # on every host, loaded or not.
       var daemon = startDaemon("rqjso", 4000)
       defer: daemon.stop()
       defer: daemon.endLeaseGroups()
       var shell = daemon.interactiveShell()
       defer: shell.finish()
-      shell.send("(" & quoteShell(cliPath()) & " jobserver -- sh -c " &
-        "'sleep 1; stty -echo </dev/tty; sleep 2; echo X' " &
-        ">/dev/null 2>&1 &)\n")
+      let gate = daemon.root / "gate"
+      let subshellFile = daemon.root / "subshell.pid"
+      prerequisite mkfifo(gate.cstring, Mode(0o600)) == 0,
+        "cannot make the gate FIFO"
+      shell.send("(echo $BASHPID >" & quoteShell(subshellFile) & "; " &
+        "RUNQUOTA_TEST_MARK_RUNNING_DELAY_MS=4000 " &
+        quoteShell(cliPath()) & " jobserver -- sh -c " &
+        quoteShell("read _ <" & quoteShell(gate) &
+          "; stty -echo </dev/tty; sleep 2; echo X") &
+        " >/dev/null 2>&1 &)\n")
       let child = daemon.awaitRunningLease()
       prerequisite child > 0, "the bridge never ran"
       let bridgePid = parentOf(child)
       prerequisite bridgePid > 0, "cannot read the command's parent"
+      # The bridge's group is orphaned once the subshell has exited (and
+      # its shell reaped it).
+      var subshell = 0
+      try: subshell = parseInt(readFile(subshellFile).strip())
+      except CatchableError: discard
+      prerequisite subshell > 0, "the subshell never said its pid"
+      let orphanedBy = getMonoTime() + initDuration(seconds = 20)
+      while kill(Pid(subshell), 0) == 0 and getMonoTime() < orphanedBy:
+        shell.pump(50)
+      prerequisite kill(Pid(subshell), 0) != 0, "the subshell never exited"
+      # Open the gate: a writer that opens and closes it gives the waiting
+      # reader end-of-file. Non-blocking, so a reader not yet there (ENXIO)
+      # is waited for here rather than in a blocking open.
+      var opened = false
+      let gateBy = getMonoTime() + initDuration(seconds = 20)
+      while not opened and getMonoTime() < gateBy:
+        let writer = posix.open(gate.cstring, O_WRONLY or O_NONBLOCK)
+        if writer >= 0:
+          discard posix.close(writer)
+          opened = true
+        else:
+          shell.pump(50)
+      prerequisite opened, "the command never waited at the gate"
       # The bridge's CPU share over its life, sampled until it is gone: a
       # bridge that spins (a stop-and-continue loop, a poll with no wait)
       # spends most of its time on the CPU; a waiting one almost none.
