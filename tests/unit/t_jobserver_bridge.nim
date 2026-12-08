@@ -718,6 +718,12 @@ suite "giving unused width back":
       check (fcntl(fifo.countFd, F_GETFL) and O_ACCMODE) == O_RDONLY
       check (fcntl(fifo.countFd, F_GETFD) and FD_CLOEXEC) != 0
       check fifo.idleTokens() == 5
+      # The count needs only the read-only descriptor. Linux would answer
+      # through the read-write one too, so without this a count taken
+      # through `fd` again would pass here and fail only on macOS.
+      var countOnly = fifo
+      countOnly.fd = -1
+      check countOnly.idleTokens() == 5
       # Tokens the bridge itself moves are counted, both ways.
       check fifo.withholdTokens(2) == 2
       check fifo.idleTokens() == 3
