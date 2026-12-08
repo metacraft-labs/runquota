@@ -184,6 +184,12 @@ type
     rcOwnerName = "owner-name"
       ## ``users.name``: an account's display name (``DOMAIN\user``, or a
       ## login name). It names a person, which no other spine column does.
+    rcOwnerPrincipal = "owner-principal"
+      ## ``users.principal`` when ``principal_kind`` is ``sid``: a Windows
+      ## account's SID, which names the account and its domain as a name
+      ## does. A ``uid`` principal is the decimal uid, which ``owner_uid``
+      ## already equals, so it is never redacted: that would hide nothing.
+      ## Merge treats a redacted principal as the weaker side (``merge``).
     rcProject = "project"
       ## ``projects.name`` (schema 12; ``runs.project`` before it) and
       ## ``runs.entry_point`` (schema 8): the names of a
@@ -287,15 +293,12 @@ const
     ("repositories", "canonical_remote", rcRepository),
     ("tasks", "name", rcTask)
   ]
-    ## ``users.principal`` IS DELIBERATELY ABSENT, and that is a limit, not
-    ## an oversight. It is the preimage of ``owner_uid`` -- the uid, or the
-    ## SID -- and merge compares it to refuse a hash collision between two
-    ## principals. A redacted principal would make every merge of that
-    ## export into a store holding the real one look like a collision, or
-    ## else force merge to stop checking. The owner id itself is an integer
-    ## and never redacted either, so a SID's domain and RID travel with an
-    ## export; an organisation that must not disclose them should not
-    ## export the ``users`` table's host.
+    ## ``users.principal`` is not in this table because it is redacted on
+    ## a condition of its row, not as a column: only a SID
+    ## (``rcOwnerPrincipal``, applied by ``redactCopy``). The owner id is an
+    ## integer and never redacted, and a Windows owner id is derived from
+    ## the SID; SIDs are enumerable, so hashing candidates can still
+    ## reverse it. The token stops casual disclosure, not that.
 
 proc activeCategories*(policy: RedactionPolicy): set[RedactionCategory] =
   ## The one place a policy is turned into a set of categories.
@@ -307,11 +310,12 @@ proc activeCategories*(policy: RedactionPolicy): set[RedactionCategory] =
     # export selects, and §"Redaction" makes that the safe one: extension
     # text RunQuota may not read is redacted, not passed through. See the
     # module header.
-    {rcPath, rcBranch, rcWorkspace, rcCommand, rcOwnerName, rcProject,
-     rcExtension, rcRepository, rcTask}
+    {rcPath, rcBranch, rcWorkspace, rcCommand, rcOwnerName,
+     rcOwnerPrincipal, rcProject, rcExtension, rcRepository, rcTask}
   of rpStrict:
     {rcPath, rcRelativePath, rcBranch, rcWorkspace, rcCommand, rcRevision,
-     rcProfile, rcOwnerName, rcProject, rcExtension, rcRepository, rcTask}
+     rcProfile, rcOwnerName, rcOwnerPrincipal, rcProject, rcExtension,
+     rcRepository, rcTask}
 
 proc parseRedactionPolicy*(text: string): Option[RedactionPolicy] =
   for policy in RedactionPolicy:
@@ -655,6 +659,13 @@ proc redactCopy(path: string; active: set[RedactionCategory];
         report.detail = "unreadable row in " & table
         return false
       var assignments: seq[string] = @[]
+      # A SID principal is redacted on a condition of its row
+      # (`rcOwnerPrincipal`): find this row's principal kind first.
+      var principalKind = ""
+      if table == "users":
+        let kindAt = columns.find("principal_kind")
+        if kindAt >= 0 and not isNullField(fields[kindAt + 1]):
+          principalKind = decodeText(fields[kindAt + 1])
       for index, column in columns:
         let field = fields[index + 1]
         if isNullField(field):
@@ -662,8 +673,19 @@ proc redactCopy(path: string; active: set[RedactionCategory];
         if keyReference(table, column) in protected:
           continue
         let value = decodeText(field)
-        let rewritten = redactCell(table, column, value, active,
-          report.counts, strictKey)
+        var rewritten: string
+        if table == "users" and column == "principal":
+          rewritten = value
+          if principalKind == "sid" and rcOwnerPrincipal in active:
+            report.counts[rcOwnerPrincipal] += 1
+            rewritten =
+              if strictKey.len > 0:
+                keyedRedactionToken(strictKey, rcOwnerPrincipal, value)
+              else:
+                redactionToken(rcOwnerPrincipal, value)
+        else:
+          rewritten = redactCell(table, column, value, active,
+            report.counts, strictKey)
         if rewritten != value:
           report.cellsRewritten += 1
           assignments.add(quoteIdentifier(column) & " = " &

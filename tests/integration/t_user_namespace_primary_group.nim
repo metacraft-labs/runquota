@@ -14,7 +14,10 @@
 ##   this process already runs with its primary gid, it re-executes itself
 ##   under `sg <one of the account's supplementary groups>`, so the cases
 ##   below always run with another real gid whatever session started the
-##   suite.
+##   suite. It runs `sg` through `user_namespaces.runWithoutTerminal`, and
+##   tries each group in turn: `sg` wants a password for a group whose
+##   `/etc/gshadow` entry does not list the account, and that prompt must
+##   fail at once rather than wait.
 ## * `a_raw_unshare_is_refused` -- the negative control, and what makes the
 ##   next case mean something: the same `unshare --map-auto` started
 ##   directly is refused by `newuidmap`. Without it a host that accepted any
@@ -31,24 +34,45 @@
 ##   catch that mutation where `/bin/sh` is bash (NixOS), which replaces
 ##   itself with the lone command of `sh -c` without being told to; the
 ##   `exec` is what holds for a shell that forks instead.
+## * `sg_is_started_by_its_own_name` -- the regression for the hang this
+##   test had on GitHub's hosted `ubuntu-24.04` (CI run 47934361963: its
+##   whole 600 s bound, printing nothing). There `/usr/bin/sg` is a symlink
+##   to `newgrp`, `hostTool` resolved it, and `newgrp <group> -c <command>`
+##   started a login shell reading the stdin pipe nobody wrote. The case
+##   recreates that layout in a directory of its own and checks that
+##   `hostTool` and `underPrimaryGroup` name `sg`, and that the program
+##   started through it sees the name `sg`. Mutation that fails it:
+##   `findExe` with its default `followSymlinks = true`.
+## * `a_group_password_prompt_cannot_block` -- the other way `sg` can wait
+##   without end: `sg` to a group whose
+##   password it wants, started as `startProcess` starts it under a terminal,
+##   is still waiting after 3 s (the negative control, proving the prompt is
+##   real here), while the same `sg` through `runWithoutTerminal` exits
+##   non-zero within 20 s. Mutation that fails it: starting `sg` in
+##   `runWithoutTerminal` without dropping the terminal (the prompt then
+##   waits on it), or with stdin left as a pipe nobody writes (where shadow
+##   reads the password with `getpass(3)`, as Ubuntu's 4.13 does).
 ## * `the_refusal_names_sg` -- where `sg(1)` cannot be found, the helper
 ##   refuses naming it instead of starting a command that would fail inside
 ##   `newuidmap`. Run only where the fallback `/usr/bin/sg` does not exist,
 ##   since that fallback is what the helper is meant to find.
 ##
 ## PREREQUISITES, which fail the test rather than skip it: `unshare` with
-## `--map-auto`, `sg`, subordinate id ranges for this user, and a named
-## supplementary group to recreate the condition from a primary-gid session.
+## `--map-auto`, `sg`, `script(1)`, subordinate id ranges for this user, a
+## supplementary group `sg` lets the account into without a password to
+## recreate the condition from a primary-gid session, and a group it is not
+## a member of.
 ##
-## No mocks: the real `sg`, `unshare`, `newuidmap` and kernel.
+## No mocks: the real `sg`, `script`, `unshare`, `newuidmap` and kernel.
 
 when defined(linux):
-  import std/[os, osproc, posix, streams, strutils, unittest]
+  import std/[os, osproc, posix, streams, strutils, tempfiles, unittest]
 
   import user_namespaces
 
   const ReexecVar = "RUNQUOTA_TEST_PRIMARY_GROUP_REEXEC"
-    ## Set on the copy re-executed under `sg`, so it never re-executes again.
+    ## Set on the copy re-executed under `sg`, so it never re-executes again,
+    ## to a file the copy creates first thing.
 
   proc run(command: openArray[string]): tuple[code: int, output: string] =
     try:
@@ -60,34 +84,79 @@ when defined(linux):
     except OSError as e:
       result = (code: -1, output: e.msg)
 
-  proc otherNamedGroup(): string =
-    ## A supplementary group of this process with a name, other than the
-    ## account's primary group, or "".
-    let primary = Gid(primaryGroupId())
-    var groups: array[0 .. 255, Gid]
-    let count = getgroups(cint(groups.len), addr groups)
-    for i in 0 ..< max(count, 0):
-      if groups[i] != primary:
-        let entry = getgrgid(groups[i])
-        if entry != nil: return $entry.gr_name
-    ""
+  proc groupThatWantsAPassword(): string =
+    ## A named group, `root` where it qualifies, that this account is neither
+    ## in nor listed as a member of, so `sg` asks for its password; or "".
+    let user = getpwuid(getuid())
+    if user == nil: return ""
+    var mine: array[0 .. 255, Gid]
+    let count = getgroups(cint(mine.len), addr mine)
+    proc qualifies(entry: ptr Group): bool =
+      if entry == nil or entry.gr_gid == user.pw_gid: return false
+      for i in 0 ..< max(count, 0):
+        if mine[i] == entry.gr_gid: return false
+      if entry.gr_mem != nil:
+        var k = 0
+        while entry.gr_mem[k] != nil:
+          if $entry.gr_mem[k] == $user.pw_name: return false
+          inc k
+      true
+    if qualifies(getgrnam("root")): return "root"
+    setgrent()
+    defer: endgrent()
+    while true:
+      let entry = getgrent()
+      if entry == nil: return ""
+      if qualifies(entry): return $entry.gr_name
+
+  const ProbeVar = "RUNQUOTA_TEST_SG_PROBE_GROUP"
+    ## Set by `a_group_password_prompt_cannot_block` on the copy it starts
+    ## under a terminal: that copy only runs `sg <group> -c true` the way the
+    ## re-execution below does, and exits with its status.
+
+  if getEnv(ProbeVar).len > 0:
+    quit(runWithoutTerminal([hostTool("sg"), getEnv(ProbeVar), "-c", "true"]))
 
   let primary = Gid(primaryGroupId())
   if getgid() == primary and getEnv(ReexecVar).len == 0:
     # Recreate the condition: the account's primary gid is the only one
-    # `newuidmap` accepts, so run the cases with another one.
-    let group = otherNamedGroup()
+    # `newuidmap` accepts, so run the cases with another one. `sg` asks for
+    # a password where the account is not a member of the group as shadow
+    # reads it, so it runs without a terminal and fails at once there
+    # (`runWithoutTerminal`), and the next group is tried. Its output is not
+    # captured: the copy's cases print as they run.
+    let groups = supplementaryGroupsToSwitchTo()
     let sg = hostTool("sg")
-    if group.len == 0 or sg.len == 0:
+    if groups.len == 0 or sg.len == 0:
       echo "PREREQUISITE MISSING: recreating a non-primary real gid needs " &
         "sg(1) (found '" & sg & "') and a named supplementary group other " &
-        "than the primary one (found '" & group & "')"
+        "than the primary one (found none)"
       quit(1)
-    putEnv(ReexecVar, "1")
-    let (code, output) = run([sg, group, "-c",
-      "exec " & quoteShellCommand([getAppFilename()])])
-    stdout.write(output)
-    quit(code)
+    # The copy creates this file before anything else, which tells a case
+    # that failed from an `sg` that never started the copy.
+    # It lives in a fresh private directory, so no other account can plant
+    # it or a symbolic link in its place.
+    let markerDir = createTempDir("runquota-primary-group-", "")
+    let started = markerDir / "started"
+    putEnv(ReexecVar, started)
+    var refusals: seq[string]
+    for group in groups:
+      removeFile(started)
+      let code = runWithoutTerminal([sg, group, "-c",
+        "exec " & quoteShellCommand([getAppFilename()])])
+      if fileExists(started):
+        removeDir(markerDir)
+        quit(code)
+      refusals.add "sg " & group & " exited " & $code
+    removeDir(markerDir)
+    echo "PREREQUISITE MISSING: sg(1) let this account into none of its " &
+      "supplementary groups without a password (" & refusals.join("; ") &
+      "). A group password cannot be given to a test; make the account a " &
+      "member of one of them in /etc/gshadow (`gpasswd -a`)"
+    quit(1)
+
+  if getEnv(ReexecVar).len > 0:
+    writeFile(getEnv(ReexecVar), "")
 
   let unshare = findExe("unshare")
   let mapAuto = [unshare, "--map-auto", "--map-root-user", "--", "cat",
@@ -147,6 +216,70 @@ when defined(linux):
         sleep(50)
       check p.running
       check theirs != mine
+
+    test "sg_is_started_by_its_own_name":
+      # Debian's and Ubuntu's layout, recreated where it can be: `sg` a
+      # symlink to `newgrp`, one program that acts by the name it is started
+      # under. The stand-in `newgrp` prints that name.
+      let dir = createTempDir("runquota-sg-name-", "")
+      defer: removeDir(dir)
+      writeFile(dir / "newgrp", "#!/bin/sh\necho \"${0##*/}\"\n")
+      setFilePermissions(dir / "newgrp", {fpUserRead, fpUserWrite, fpUserExec})
+      createSymlink("newgrp", dir / "sg")
+      let path = getEnv("PATH")
+      putEnv("PATH", dir)
+      var found: string
+      var switched: tuple[command: seq[string], refused: string]
+      try:
+        found = hostTool("sg")
+        switched = underPrimaryGroup(mapAuto)
+      finally:
+        putEnv("PATH", path)
+      check found == dir / "sg"
+      check switched.refused == ""
+      check switched.command.len > 0 and switched.command[0] == dir / "sg"
+      let (code, output) = run([found])
+      check code == 0
+      check output.strip() == "sg"
+
+    test "a_group_password_prompt_cannot_block":
+      # `sg` to a group whose password it wants, with a terminal to ask on
+      # and stdin held open by a parent that never writes it.
+      let script = hostTool("script")
+      let sg = hostTool("sg")
+      let group = groupThatWantsAPassword()
+      check script.len > 0
+      check sg.len > 0
+      check group.len > 0
+      if script.len > 0 and sg.len > 0 and group.len > 0:
+        proc underTerminal(command: string): Process =
+          startProcess(script, args = ["-q", "-e", "-c", command, "/dev/null"],
+            options = {poStdErrToStdOut})
+        proc exitsWithin(p: Process, seconds: int): bool =
+          for _ in 0 ..< seconds * 20:
+            if not p.running: return true
+            sleep(50)
+          false
+        # The negative control: `sg` started as `startProcess` starts it does
+        # wait for the password. Without this, a host where `sg` never asked
+        # would pass the next check vacuously.
+        let direct = underTerminal(quoteShellCommand([sg, group, "-c", "true"]))
+        let directBlocked = not direct.exitsWithin(3)
+        if direct.running: direct.kill()
+        discard direct.waitForExit()
+        direct.close()
+        check directBlocked
+        # The regression: the form the re-execution uses fails at once.
+        let probe = underTerminal(quoteShellCommand(["env",
+          ProbeVar & "=" & group, getAppFilename()]))
+        let probeExited = probe.exitsWithin(20)
+        if probe.running: probe.kill()
+        let probeCode = probe.waitForExit()
+        let said = probe.outputStream.readAll().strip()
+        if said.len > 0: echo said.indent(2)
+        probe.close()
+        check probeExited
+        check probeCode != 0
 
     test "the_refusal_names_sg":
       if fileExists("/usr/bin/sg"):

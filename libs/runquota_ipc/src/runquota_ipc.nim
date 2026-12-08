@@ -332,6 +332,15 @@ type
     ## a named pipe every instance of which stayed busy. A daemon is THERE;
     ## a caller must not read this as "no daemon".
 
+  EndpointPathTooLongError* = object of OSError
+    ## The Unix socket path does not fit `sun_path` (`errorCode` is
+    ## `ENAMETOOLONG`), or the pipe name is longer than
+    ## `windowsPipeNameLimit` (`errorCode` is Windows'
+    ## `ERROR_FILENAME_EXCED_RANGE`, 206), so no connect or open was made.
+    ## Nothing can listen at such a path, so a caller must not read this as
+    ## a daemon that may yet answer: it never will until the path is
+    ## shorter.
+
   SegmentScope* = enum
     ## THE PER-USER RULE IS NOT UNIFORM, and code that assumes it is will
     ## break the design rather than enforce it.
@@ -2013,7 +2022,38 @@ when defined(windows):
         ", not by LocalSystem (" & LocalSystemSid & ") or this account's " &
         "own SID; refusing it rather than trusting whoever created it")
 
+proc requireFitsPipeName(path: string) =
+  ## Raises `EndpointPathTooLongError` when `path` is longer than a pipe
+  ## name may be (`windowsPipeNameLimit`, the rule `classEndpointProblem`
+  ## applies to a class pipe). Checked before the open: `CreateFileW`
+  ## answers such a name with an error of its own, which a caller read as
+  ## "nobody answered" and retried. The bound is the name's, so it is
+  ## checked on every host, which also lets a test on any host hold the
+  ## rule.
+  if path.len > windowsPipeNameLimit:
+    var error = newException(EndpointPathTooLongError,
+      "pipe name too long: " & path & " is " & $path.len &
+      " characters; a pipe name may be at most " & $windowsPipeNameLimit &
+      " characters, \\\\.\\pipe\\ included")
+    error.errorCode = 206'i32 # Windows: ERROR_FILENAME_EXCED_RANGE
+    raise error
+
 when defined(posix):
+  proc requireFitsSunPath(path: string) =
+    ## Raises `EndpointPathTooLongError` when `path` cannot be put in a
+    ## `sockaddr_un`. Checked before either connect below: `std/net`'s
+    ## `connectUnix` raises a bare `ValueError` for it, and the bounded
+    ## connect used to raise an `OSError` with no code, both of which a
+    ## caller read as "nobody answered" and retried.
+    var address: Sockaddr_un
+    if path.len >= sizeof(address.sun_path):
+      var error = newException(EndpointPathTooLongError,
+        "socket path too long: " & path & " is " & $path.len &
+        " bytes; a Unix socket path must be shorter than " &
+        $sizeof(address.sun_path) & " bytes on this platform")
+      error.errorCode = int32(ENAMETOOLONG)
+      raise error
+
   proc connectUnixWithin(socket: Socket; path: string; budgetMillis: int64) =
     ## `connectUnix`, but giving up after `budgetMillis` with
     ## `EndpointBusyError` when the listener does not take the connection.
@@ -2026,9 +2066,8 @@ when defined(posix):
     ## raises as `connectUnix` would. The socket is blocking again on return.
     ## (macOS answers a full backlog with `ECONNREFUSED`, the same answer a
     ## dead daemon's socket gives, so there it raises as "refused".)
+    requireFitsSunPath(path)
     var address: Sockaddr_un
-    if path.len >= sizeof(address.sun_path):
-      raise newException(OSError, "socket path too long: " & path)
     address.sun_family = TSa_Family(AF_UNIX)
     for i, c in path:
       address.sun_path[i] = c
@@ -2110,6 +2149,11 @@ proc connectEndpoint*(endpoint: Endpoint;
       # SOCK_CLOEXEC to `socket(2)`, so this is the earliest point available.
       setCloseOnExec(cint(socket.getFd()))
       when defined(posix):
+        try:
+          requireFitsSunPath(endpoint.path)
+        except EndpointPathTooLongError:
+          socket.close()
+          raise
         if busyBudgetMillis >= 0:
           try:
             socket.connectUnixWithin(endpoint.path, busyBudgetMillis)
@@ -2122,6 +2166,7 @@ proc connectEndpoint*(endpoint: Endpoint;
         socket.connectUnix(endpoint.path)
       LocalConnection(kind: endpointUnixSocket, socket: socket, endpoint: endpoint)
   of endpointNamedPipe:
+    requireFitsPipeName(endpoint.path)
     when defined(windows):
       # Windows: open the pipe with read+write access. ERROR_PIPE_BUSY means
       # the daemon IS there and another client took the one instance it had

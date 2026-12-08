@@ -17,6 +17,23 @@
 ##   lets the refused user's session register in class `ci`. (A client that
 ##   fell back to the shared socket is refused there:
 ##   `shared_socket_refuses_class_claim`.)
+## * `class_refusal_says_why` -- the same refusal, as the client library
+##   classifies it: `ClassSocketRefusedError.cause` is `crcKernelDenied`
+##   with `osError` `EACCES` and `failedEndpoint` the class socket. And for
+##   a class with no socket (`gpu`), with the shared socket made `0600`:
+##   `crcKernelDenied` with `EACCES` at the SHARED socket, while the
+##   message still names the class socket looked for. Mutations: taking
+##   the cause from anything but the failed connect's own errno (every
+##   Hello failure as "no answer") fails the first; reporting the class
+##   socket as the failed path after the client went on to the shared one
+##   fails the second. In that second case `runquota run` as the outsider
+##   refuses, naming the SHARED socket and its `EACCES`
+##   (`cannot use the RunQuota daemon at <shared>: class gpu refused,
+##   EACCES`), says the class has no socket of its own, and gives the
+##   missing-group hint for the shared socket, never "start the daemon".
+##   Mutation: `tryConnectDefault` reporting the refusal's `socketPath`
+##   (the absent class socket) and one hint for every cause, as it did
+##   before it read `failedEndpoint` and `cause`.
 ## * `class_socket_permitted_claim` -- a member of `ci` connects on
 ##   `class-ci.sock`, `HelloOk` there names `ci`, its session's group carries
 ##   class `ci` and its owner is the member's uid, and it is granted within
@@ -116,6 +133,15 @@ when defined(linux):
         else: connectForClass(className, defaultEndpoint(), "rqcs")
     except CatchableError as error:
       echo "connect-failed " & oneLine(error.msg)
+      # WHY, as the library classified it (`ClassRefusalCause`): which path
+      # failed, and the errno of its connect.
+      if error of ClassSocketRefusedError:
+        let refusal = (ref ClassSocketRefusedError)(error)
+        when compiles(refusal.cause):
+          echo "refusal cause=" & $refusal.cause & " errno=" &
+            $refusal.osError & " failed=" & refusal.failedEndpoint
+        else:
+          echo "refusal cause=(this client does not say why)"
       return 3
     echo "connected socket_class=" &
       (if client.socketClass.len > 0: client.socketClass else: "-")
@@ -351,9 +377,17 @@ when defined(linux):
       host.daemon.close()
       host.daemon = nil
 
-  proc cliAs(host: Host; account: Account; args: openArray[string]):
+  proc cliAs(host: Host; account: Account; args: openArray[string];
+             extraEnv: openArray[(string, string)] = []):
       tuple[code: int, output: string] =
-    let process = startAs(account, host.bin / "runquota", args, host.clientEnv)
+    ## The shipped `runquota` CLI as `account`, with the clients'
+    ## environment and `extraEnv` on top; stderr merged into the output.
+    var env = host.clientEnv
+    if extraEnv.len > 0:
+      env = newStringTable(modeCaseSensitive)
+      for key, value in host.clientEnv: env[key] = value
+      for (key, value) in extraEnv: env[key] = value
+    let process = startAs(account, host.bin / "runquota", args, env)
     process.inputStream.close()
     let output = process.outputStream.readAll()
     let code = process.waitForExit()
@@ -451,6 +485,76 @@ when defined(linux):
     expect classed == 0, "no session group of class ci for the outsider"
     expect status{"active_sessions"}.getInt(-1) == 0,
       "no session at all was opened"
+
+  proc scenarioRefusalSaysWhy() =
+    ## The kernel's own denial, as a host makes it, is classified as one:
+    ## `crcKernelDenied` with `EACCES`, at the path whose connect failed.
+    var host = newHost("why")
+    defer:
+      host.stopDaemon()
+      removeDir(host.root)
+    host.writeHostFile(ciTable())
+    let ciSocket = host.run / "class-ci.sock"
+    expect host.startDaemon(waitFor = [ciSocket]),
+      "the daemon starts: " & host.daemonOutput
+    # The class socket is 0660 of group `ci`; the outsider is not in `ci`,
+    # so `connect(2)` fails with EACCES by the group bits.
+    var outsider = host.startClient(OutsiderAccount, "claim", "ci")
+    let failed = outsider.readUntil(["connect-failed", "connected"])
+    let why = outsider.readUntil(["refusal "])
+    outsider.finish()
+    echo "  outsider, class ci: " & failed
+    echo "  outsider, class ci: " & why
+    expect failed.startsWith("connect-failed"),
+      "the outsider cannot connect on the class socket"
+    expect "cause=crcKernelDenied" in why,
+      "the kernel's refusal of the class socket is a kernel denial"
+    expect ("errno=" & $EACCES & " ") in why, "it carries EACCES"
+    expect ("failed=" & ciSocket) in why, "it names the class socket"
+    # No socket for class `gpu`, and a shared socket this client may not
+    # use: the path that failed is the SHARED socket, and the refusal is
+    # the kernel's there, although the class socket looked for is absent.
+    expect chmod(host.socket.cstring, Mode(0o600)) == 0,
+      "the shared socket can be made owner-only"
+    var shut = host.startClient(OutsiderAccount, "claim", "gpu")
+    let failedShared = shut.readUntil(["connect-failed", "connected"])
+    let whyShared = shut.readUntil(["refusal "])
+    shut.finish()
+    discard chmod(host.socket.cstring, Mode(0o660))
+    echo "  outsider, class gpu, shared socket 0600: " & failedShared
+    echo "  outsider, class gpu, shared socket 0600: " & whyShared
+    expect failedShared.startsWith("connect-failed"),
+      "the outsider cannot connect on the shared socket"
+    expect (host.run / "class-gpu.sock") in failedShared,
+      "the message still names the class socket it looked for"
+    expect "cause=crcKernelDenied" in whyShared,
+      "the kernel's refusal of the shared socket is a kernel denial"
+    expect ("errno=" & $EACCES & " ") in whyShared, "it carries EACCES"
+    expect whyShared.endsWith("failed=" & host.socket),
+      "it names the shared socket as the path that failed"
+    # And RunQuota's own launcher decides from those fields: `runquota run`
+    # in the same case names the SHARED socket as the endpoint that refused
+    # and gives the missing-group hint, not "start a daemon" for a daemon
+    # that is running.
+    expect chmod(host.socket.cstring, Mode(0o600)) == 0,
+      "the shared socket can be made owner-only again"
+    let launched = host.cliAs(OutsiderAccount, ["run", "--", "true"],
+      [(ClassEnvVar, "gpu")])
+    discard chmod(host.socket.cstring, Mode(0o660))
+    echo "  outsider, runquota run, class gpu, shared socket 0600: " &
+      oneLine(launched.output)
+    expect launched.code == StrictRefusalExitCode,
+      "the launcher refuses and does not run the command"
+    expect ("cannot use the RunQuota daemon at " & host.socket &
+      ": class gpu refused, EACCES") in launched.output,
+      "the launcher names the shared socket and its EACCES"
+    expect ("does not carry the group that may connect to " & host.socket) in
+      launched.output, "the launcher gives the missing-group hint there"
+    expect ("The class has no socket of its own (" &
+      (host.run / "class-gpu.sock") & ")") in launched.output,
+      "the launcher says the class socket it looked for is absent"
+    expect "runquota daemon start" notin launched.output,
+      "the launcher does not tell it to start a daemon that is running"
 
   proc scenarioPermittedClaim() =
     var host = newHost("permit")
@@ -771,11 +875,13 @@ when defined(linux):
   proc insideMain(scenario: string): int =
     ## The accounts host's root: arrange the accounts, run one scenario.
     echo "RAN ON: " & accountsPlatform()
+    usePrivateTmp()
     let made = createTempDir("rqcs-accounts-", "", "/tmp")
     try:
       prepareAccounts(made)
       case scenario
       of "refuses_unpermitted_user": scenarioRefusesUnpermittedUser()
+      of "refusal_says_why": scenarioRefusalSaysWhy()
       of "permitted_claim": scenarioPermittedClaim()
       of "shared_socket_refuses": scenarioSharedSocketRefuses()
       of "created_as_declared": scenarioCreatedAsDeclared()
@@ -838,6 +944,8 @@ when defined(linux):
   suite "class_sockets":
     test "class_socket_refuses_unpermitted_user":
       runScenario("refuses_unpermitted_user")
+    test "class_refusal_says_why":
+      runScenario("refusal_says_why")
     test "class_socket_permitted_claim":
       runScenario("permitted_claim")
     test "shared_socket_refuses_class_claim":
@@ -855,6 +963,7 @@ else:
 
   suite "class_sockets":
     for name in ["class_socket_refuses_unpermitted_user",
+                 "class_refusal_says_why",
                  "class_socket_permitted_claim",
                  "shared_socket_refuses_class_claim",
                  "class_sockets_created_as_declared",

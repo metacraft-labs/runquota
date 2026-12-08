@@ -1451,18 +1451,58 @@ when defined(posix):
       # A subshell that starts the bridge in the background and exits
       # orphans the bridge's group. Its command touches the terminal, which
       # the kernel refuses an orphaned background group (EIO), so it ends.
+      #
+      # THE COMMAND WAITS FOR THE TEST, NOT FOR A CLOCK. It blocks reading
+      # a FIFO (`gate`) until the test has read the bridge's pid and seen
+      # the subshell gone, and only then touches the terminal. With a
+      # `sleep 1` in its place, a loaded host could let the command end
+      # before the test read its parent ("cannot read the command's
+      # parent", m3 at load 52-86). The bridge is held back from reporting
+      # its command running for 4 s (`RUNQUOTA_TEST_MARK_RUNNING_DELAY_MS`),
+      # longer than the command used to live, so a timed wait fails here
+      # on every host, loaded or not.
       var daemon = startDaemon("rqjso", 4000)
       defer: daemon.stop()
       defer: daemon.endLeaseGroups()
       var shell = daemon.interactiveShell()
       defer: shell.finish()
-      shell.send("(" & quoteShell(cliPath()) & " jobserver -- sh -c " &
-        "'sleep 1; stty -echo </dev/tty; sleep 2; echo X' " &
-        ">/dev/null 2>&1 &)\n")
+      let gate = daemon.root / "gate"
+      let subshellFile = daemon.root / "subshell.pid"
+      prerequisite mkfifo(gate.cstring, Mode(0o600)) == 0,
+        "cannot make the gate FIFO"
+      shell.send("(echo $BASHPID >" & quoteShell(subshellFile) & "; " &
+        "RUNQUOTA_TEST_MARK_RUNNING_DELAY_MS=4000 " &
+        quoteShell(cliPath()) & " jobserver -- sh -c " &
+        quoteShell("read _ <" & quoteShell(gate) &
+          "; stty -echo </dev/tty; sleep 2; echo X") &
+        " >/dev/null 2>&1 &)\n")
       let child = daemon.awaitRunningLease()
       prerequisite child > 0, "the bridge never ran"
       let bridgePid = parentOf(child)
       prerequisite bridgePid > 0, "cannot read the command's parent"
+      # The bridge's group is orphaned once the subshell has exited (and
+      # its shell reaped it).
+      var subshell = 0
+      try: subshell = parseInt(readFile(subshellFile).strip())
+      except CatchableError: discard
+      prerequisite subshell > 0, "the subshell never said its pid"
+      let orphanedBy = getMonoTime() + initDuration(seconds = 20)
+      while kill(Pid(subshell), 0) == 0 and getMonoTime() < orphanedBy:
+        shell.pump(50)
+      prerequisite kill(Pid(subshell), 0) != 0, "the subshell never exited"
+      # Open the gate: a writer that opens and closes it gives the waiting
+      # reader end-of-file. Non-blocking, so a reader not yet there (ENXIO)
+      # is waited for here rather than in a blocking open.
+      var opened = false
+      let gateBy = getMonoTime() + initDuration(seconds = 20)
+      while not opened and getMonoTime() < gateBy:
+        let writer = posix.open(gate.cstring, O_WRONLY or O_NONBLOCK)
+        if writer >= 0:
+          discard posix.close(writer)
+          opened = true
+        else:
+          shell.pump(50)
+      prerequisite opened, "the command never waited at the gate"
       # The bridge's CPU share over its life, sampled until it is gone: a
       # bridge that spins (a stop-and-continue loop, a poll with no wait)
       # spends most of its time on the CPU; a waiting one almost none.
@@ -1875,11 +1915,22 @@ when defined(posix):
       # exits. That report differs by platform (the specification's
       # limitation): Linux tells the shell that the bridge continued the
       # reader (SIGCHLD with CLD_CONTINUED), so the job is never shown
-      # stopped. XNU sends the parent nothing for a continue, and bash,
-      # which saw the reader stop, shows the job "Stopped" once the bridge
-      # has exited although the reader runs; `fg` then waits for it.
-      # Measured on macOS 26.5.1 with bash 5.3.9, and without RunQuota by
-      # continuing a pipeline member from a third process.
+      # stopped. XNU sends the parent nothing for a continue. Bash MAY then
+      # show the job "Stopped" once the bridge has exited although the
+      # reader runs, and `fg` then waits for it: it does when it reaped the
+      # reader's stop before the bridge continued the reader, and does not
+      # when the continue came first (m1-mini, load 5: 2 runs of 15). XNU
+      # shows no one whether a parent has reaped a stop, so neither the
+      # bridge nor this test can wait for it. Measured on macOS 26.5.1 with
+      # bash 5.3.9, and without RunQuota by continuing a pipeline member
+      # from a third process.
+      #
+      # WHAT IS GUARANTEED, on both paths: the reader gets the terminal and
+      # reads what is typed there. It prints the marker it read; the
+      # terminal's echo of the typed line carries no `GOT2=` before it, and
+      # the command line spells it `GOT$((1+1))`, so only the reader's own
+      # output can match.
+      const marker = "rqpm-typed-7319"
       shell.send(quoteShell(cliPath()) & " jobserver -- sleep 4 | " &
         "{ sleep 1.5; n=0; until read x </dev/tty; do n=$((n+1)); " &
         "[ $n -lt 3 ] || break; done; echo GOT$((1+1))=$x; cat; sleep 2; " &
@@ -1888,15 +1939,26 @@ when defined(posix):
       prerequisite child > 0, "the bridge's lease never reported a child"
       prerequisite shell.awaitHandedTo(child), "no hand-over"
       shell.pump(2500)
-      shell.send("hello\n")
-      let got = shell.expect("GOT2=hello", 20)
+      shell.send(marker & "\n")
+      let got = shell.expect("GOT2=" & marker, 20)
       check got
+      var finished = false
       when defined(macosx):
-        # REQUIRED, not tolerated: this is the specified macOS limitation.
-        # A future fix changes the specification and this check together.
-        check shell.expect("Stopped", 15)
-        shell.send("fg\n")
-      let finished = shell.expect("RDONE2", 20)
+        # Either path: "Stopped" and then `fg`, or a straight finish.
+        var stopped = false
+        let deadline = getMonoTime() + initDuration(seconds = 35)
+        while not finished and getMonoTime() < deadline:
+          let rest = shell.output[min(shell.cursor, shell.output.len) .. ^1]
+          if "RDONE2" in rest:
+            finished = true
+          elif not stopped and "Stopped" in rest:
+            stopped = true
+            shell.send("fg\n")
+          else:
+            shell.pump(50)
+        echo "    path: ", (if stopped: "Stopped, then fg" else: "straight finish")
+      else:
+        finished = shell.expect("RDONE2", 20)
       shell.pump(500)
       checkpoint shell.output
       check finished

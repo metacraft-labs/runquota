@@ -501,6 +501,60 @@ proc connect*(endpoint: Endpoint; clientName = "runquota-nim";
 const classEnvVarName = "RUNQUOTA_CLASS"
 
 type
+  ClassRefusalCause* = enum
+    ## WHY the class could not be reached, so a launcher can act on the
+    ## kind of failure without reading the message or asking the
+    ## filesystem again. The message says the same in words.
+    ##
+    ## The cause is read from the failure itself -- the `connect(2)`'s own
+    ## errno, the exception the Hello raised -- never from a second look at
+    ## the path afterwards: a separate `access(2)` answers for the process's
+    ## REAL ids, not the effective ones `connect(2)` is judged by, and
+    ## answers "refused" for a socket that this client's own trust check
+    ## refused before any connect was made.
+    crcInvalidClass
+      ## The class outside the class-name rule. Kept first, so a zeroed
+      ## error is never read as a kernel denial or as a refusal a retry
+      ## could change.
+    crcUnsupportedEndpoint
+      ## The endpoint is of a kind that has no class sockets at all
+      ## (`endpointUnsupported`: what `defaultEndpoint` answers on a
+      ## platform with neither Unix sockets nor named pipes). No connect
+      ## was made (`failedEndpoint` empty, `osError` 0), and neither a
+      ## daemon, a retry nor another class name changes it. It was
+      ## `crcInvalidClass`, whose hint told the user to name a valid class.
+    crcPathTooLong
+      ## A path the client had to connect to does not fit the platform's
+      ## socket address (`sun_path`, or `windowsPipeNameLimit` for a pipe
+      ## name, both checked before any connect or open): the class
+      ## socket's own path (`failedEndpoint` empty: nothing was tried), or
+      ## the shared endpoint's when the class has no socket
+      ## (`failedEndpoint` names it). No connect was made, so `osError` is
+      ## 0. No daemon can ever answer there: neither another process nor a
+      ## retry changes it, only a shorter endpoint directory does.
+    crcUntrusted
+      ## This client's own trust check refused the path before connecting:
+      ## not a socket (a link, a file), a directory or socket whose owner,
+      ## group or mode the endpoint policy does not accept.
+    crcKernelDenied
+      ## The kernel refused the `connect(2)` with `EACCES` or `EPERM`
+      ## (`osError`): the socket's owner, group and mode, or a directory on
+      ## its path, deny this process's credentials. The one cause that
+      ## depends on which process connects.
+    crcDaemonRefused
+      ## A daemon answered the Hello with an RQSP `Error` frame: it is
+      ## serving and its answer is no.
+    crcWrongClass
+      ## A daemon answered, for another class (or none): the path is not
+      ## that class's socket.
+    crcNoAnswer
+      ## Nobody answered: no socket (and, without one, no daemon at the
+      ## shared endpoint either), nothing listening, a connection closed or
+      ## timed out before `HelloOk`, a backlog that stayed full, or an
+      ## answer that was not a `HelloOk`. A daemon that is exiting or not
+      ## yet started looks like this, so it is the one cause a launcher may
+      ## answer by starting or waiting for a daemon and trying once more.
+
   ClassSocketRefusedError* = object of RunQuotaClientError
     ## The class this process names cannot be reached: its socket refused
     ## this process or failed its trust check, or there is no socket for
@@ -512,22 +566,103 @@ type
     ## instead.
     socketPath*: string
     className*: string
+    cause*: ClassRefusalCause
+      ## Why (`ClassRefusalCause`).
+    failedEndpoint*: string
+      ## The path whose connect or Hello failed: the class socket, or the
+      ## shared endpoint when the class has no socket and the client went
+      ## there. Empty when no connect was attempted (an invalid class).
+      ## A launcher that judges the failure by its path (whose group would
+      ## admit this process) looks HERE, not at `socketPath`, which may
+      ## name a socket that does not exist.
+    osError*: int32
+      ## The OS error code of the failed connect (`errno` on POSIX, the
+      ## Windows error), 0 when the failure was not an OS error.
 
-proc classSocketRefusal(path, className, why: string): string =
+proc classSocketRefusal(path, className, why: string;
+                        wentToShared: bool): string =
+  ## The refusal's message. `wentToShared`: the class had no socket, so the
+  ## client went on to the shared endpoint and that is what failed; the
+  ## message must not then say the client does not fall back to it.
   "cannot claim class " & className &
     (if path.len > 0: " at its socket " & path else: "") & ": " & why &
     ". Who may claim a class is decided by the host file's [reservation." &
     className & "] (socket-owner, socket-group and socket-mode; " &
-    "allowed-users and allowed-groups on Windows); the client does not " &
-    "fall back to the shared socket. Unset " & classEnvVarName &
-    " to run without the class"
+    "allowed-users and allowed-groups on Windows)" &
+    (if wentToShared: ""
+     else: "; the client does not fall back to the shared socket") &
+    ". Unset " & classEnvVarName & " to run without the class"
 
-template raiseClassRefused(path, className, why: string) =
+template raiseClassRefused(path, className, why: string;
+                           refusalCause: ClassRefusalCause; failedAt = "";
+                           errorCode = 0'i32) =
   var error = newException(ClassSocketRefusedError,
-    classSocketRefusal(path, className, why))
+    classSocketRefusal(path, className, why,
+      wentToShared = failedAt.len > 0 and failedAt != path))
   error.socketPath = path
   error.className = className
+  error.cause = refusalCause
+  error.failedEndpoint = failedAt
+  error.osError = errorCode
   raise error
+
+type ConnectAttempt = object
+  ## One `connect` (the connect and its Hello) to one endpoint: the client,
+  ## or why there is none, read from what the attempt raised. (An object
+  ## rather than the exception itself: this library is a static helper, and
+  ## the static-helper gate refuses `ref` type tokens in its source.)
+  connected: bool
+  client: RunQuotaClient
+  cause: ClassRefusalCause
+  osError: int32
+    ## The OS error code when the attempt raised an OS error, else 0.
+  message: string
+    ## What the attempt raised, said by itself.
+
+proc attemptConnect(endpoint: Endpoint;
+                    clientName, clientVersion: string): ConnectAttempt =
+  try:
+    result.client = connect(endpoint, clientName, clientVersion)
+    result.connected = true
+  except RunQuotaRefusedError as error:
+    # An RQSP `Error` frame: the daemon answered, and its answer was no.
+    result.cause = crcDaemonRefused
+    result.message = error.msg.strip()
+  except EndpointBusyError as error:
+    # Listening, but its backlog stayed full for the whole budget.
+    result.cause = crcNoAnswer
+    result.message = error.msg.strip()
+  except EndpointTrustError as error:
+    # This client refused the path (`connectEndpoint`'s trust checks)
+    # before the kernel was asked anything.
+    result.cause = crcUntrusted
+    result.message = error.msg.strip()
+  except EndpointPathTooLongError as error:
+    # The path cannot be put in a socket address, so no `connect(2)` was
+    # made. Before this cause existed it fell through to "no answer", and a
+    # launcher that retries on no answer retried for nothing.
+    result.cause = crcPathTooLong
+    result.message = error.msg.strip()
+  except OSError as error:
+    # The `connect(2)` itself (or a write to a peer that has gone). Only
+    # the kernel's refusal of these credentials is a denial; every other
+    # errno means nobody served the connection.
+    result.osError = error.errorCode
+    result.message = error.msg.strip()
+    let code = result.osError
+    when defined(windows):
+      result.cause =
+        if code == 5'i32: crcKernelDenied   # ERROR_ACCESS_DENIED
+        else: crcNoAnswer
+    else:
+      result.cause =
+        if code == EACCES or code == EPERM: crcKernelDenied
+        else: crcNoAnswer
+  except CatchableError as error:
+    # The Hello's own failures: a connection closed or timed out before
+    # its answer, an answer that is not a `HelloOk`.
+    result.cause = crcNoAnswer
+    result.message = error.msg.strip()
 
 proc classSocketExists(endpoint: Endpoint): bool =
   ## Whether there is anything at the class socket's path. Only a plain
@@ -565,12 +700,15 @@ proc connectForClass*(className: string; endpoint = defaultEndpoint();
   ## reservation must not end up running unleased, outside every budget,
   ## because the daemon that would have refused it was not reachable. With
   ## no class, it raises what `connect` raises.
+  ##
+  ## The error's `cause`, `failedEndpoint` and `osError` say which path
+  ## failed and how (`ClassRefusalCause`), read from the failure itself.
   if className.len == 0:
     return connect(endpoint, clientName, clientVersion)
   let problem = classNameProblem(className)
   if problem.len > 0:
     raiseClassRefused("", className, "the class " & classEnvVarName &
-      " names is invalid: " & problem)
+      " names is invalid: " & problem, crcInvalidClass)
   proc fallbackToSharedEndpoint(classSocketPath: string): RunQuotaClient =
     # NO SOCKET FOR THE CLASS: the shared endpoint, where a daemon with
     # class sockets answers that the host declares no such class and one
@@ -578,20 +716,40 @@ proc connectForClass*(className: string; endpoint = defaultEndpoint();
     # either is a refusal, not standalone mode: see above. Like every other
     # class refusal it names the class socket it looked for, which is the
     # path the operator needs (a cleanly stopped daemon unlinked it), and
-    # the shared endpoint that did not answer either.
-    try:
-      return connect(endpoint, clientName, clientVersion)
-    except CatchableError as error:
-      raiseClassRefused(classSocketPath, className,
+    # the shared endpoint that did not answer either. The failure's own
+    # path is the SHARED endpoint's, and its cause is that connect's: a
+    # shared socket that refuses this process's credentials is a kernel
+    # denial there, not a missing class socket.
+    let shared = attemptConnect(endpoint, clientName, clientVersion)
+    if shared.connected:
+      return shared.client
+    let said =
+      case shared.cause
+      of crcKernelDenied, crcUntrusted, crcDaemonRefused:
+        "there is no socket there, and the shared endpoint " &
+          endpoint.path & " refused this process (" & shared.message & ")"
+      of crcPathTooLong:
+        # Nothing was asked: the shared endpoint's path cannot even be put
+        # in a socket address, so no daemon can ever be reached there.
+        "there is no socket there, and the shared endpoint's path " &
+          endpoint.path & " does not fit this platform's socket address, " &
+          "so no daemon can be reached there (" & shared.message & ")"
+      else:
         "there is no socket there, and no daemon answered " &
-        "at the shared endpoint " & endpoint.path & " either (" &
-        error.msg.strip() & ")")
+          "at the shared endpoint " & endpoint.path & " either (" &
+          shared.message & ")"
+    raiseClassRefused(classSocketPath, className, said, shared.cause,
+      endpoint.path, shared.osError)
   var classSocket: Endpoint
   try:
     classSocket = classEndpoint(endpoint, className)
   except ClassEndpointError as error:
+    # `classEndpoint` refuses two things: an endpoint kind with no class
+    # sockets, and a derived path that does not fit the platform.
     raiseClassRefused(classSocketPathFor(endpoint.path, className,
-      endpoint.kind, endpoint.rendezvousPath), className, error.msg)
+      endpoint.kind, endpoint.rendezvousPath), className, error.msg,
+      (if endpoint.kind == endpointUnsupported: crcUnsupportedEndpoint
+       else: crcPathTooLong))
   if not classSocketExists(classSocket):
     return fallbackToSharedEndpoint(classSocket.path)
   when defined(posix):
@@ -601,11 +759,10 @@ proc connectForClass*(className: string; endpoint = defaultEndpoint();
           not S_ISSOCK(info.st_mode):
         raiseClassRefused(classSocket.path, className,
           "it is not a socket (a symbolic link or another kind of file), " &
-          "so it is not the daemon's")
-  try:
-    result = connect(classSocket, clientName, clientVersion)
-  except OSError as error:
-    let code = error.errorCode
+          "so it is not the daemon's", crcUntrusted, classSocket.path)
+  let attempt = attemptConnect(classSocket, clientName, clientVersion)
+  if not attempt.connected:
+    let code = attempt.osError
     when defined(windows):
       # A NAMED PIPE'S "EXISTS" CHECK IS ONLY EVER THIS CONNECT ATTEMPT
       # (`classSocketExists`'s own comment: it cannot list one cheaply, so
@@ -629,14 +786,15 @@ proc connectForClass*(className: string; endpoint = defaultEndpoint();
       # and so claim, any class through it.
       if code == 2'i32 or code == 3'i32:
         return fallbackToSharedEndpoint(classSocket.path)
+    # An OS error is said in the OS's words; a daemon that answered and
+    # refused, never answered, or answered with something that is not a
+    # `HelloOk` is said in its own.
     let why =
       if code != 0: osErrorMsg(OSErrorCode(code)).strip()
-      else: error.msg.strip()
-    raiseClassRefused(classSocket.path, className, why)
-  except CatchableError as error:
-    # The daemon answered and refused, never answered, or answered with
-    # something that is not a `HelloOk`: its own words are the reason.
-    raiseClassRefused(classSocket.path, className, error.msg.strip())
+      else: attempt.message
+    raiseClassRefused(classSocket.path, className, why, attempt.cause,
+      classSocket.path, code)
+  result = attempt.client
   if result.socketClass != className:
     let answered = result.socketClass
     result.connection.close()
@@ -644,7 +802,7 @@ proc connectForClass*(className: string; endpoint = defaultEndpoint();
     raiseClassRefused(classSocket.path, className,
       "the daemon there answered " &
       (if answered.len > 0: "for class " & answered else: "for no class") &
-      ", so it is not that class's socket")
+      ", so it is not that class's socket", crcWrongClass, classSocket.path)
 
 proc connectDefault*(): RunQuotaClient =
   ## Connect for this process's work: the socket of the class
@@ -694,13 +852,28 @@ type
     ## Why `tryConnectDefault` got no session.
     kind*: ConnectFailureKind
     endpoint*: string
-      ## The path (or pipe name) that was tried; empty when even the
-      ## endpoint could not be resolved.
+      ## The path (or pipe name) whose connect failed; empty when even the
+      ## endpoint could not be resolved. For a class refusal it is the
+      ## refusal's `failedEndpoint` -- the SHARED endpoint when the class has
+      ## no socket and the client went there -- and the class socket only
+      ## when no connect was tried at all.
     errorName*: string
       ## `EACCES`, `ECONNREFUSED`, ... for an OS error; otherwise a short
-      ## name of the failure (`trust check`, `Hello refused`, ...).
+      ## name of the failure (`trust check`, `Hello refused`, ...). A class
+      ## refusal's starts `class <name> refused`.
     detail*: string
       ## The error's own text.
+    classCause*: ClassRefusalCause
+      ## Why the class could not be reached (`ClassRefusalCause`). Meaningful
+      ## only when `kind` is `cfkClassRefused`; a launcher decides from it,
+      ## never from the message.
+    classSocket*: string
+      ## The class socket looked for, when `kind` is `cfkClassRefused` and a
+      ## path could be derived. It differs from `endpoint` when the class
+      ## has no socket and the shared endpoint is what failed.
+    osError*: int32
+      ## The OS error code of the failed connect, 0 when the failure was not
+      ## an OS error (as `ClassSocketRefusedError.osError`).
 
   UnleasedFallback* = object
     ## What a launcher does after `tryConnectDefault` failed.
@@ -719,6 +892,7 @@ proc osErrorName(code: int32): string =
     of 2: "ERROR_FILE_NOT_FOUND"
     of 3: "ERROR_PATH_NOT_FOUND"
     of 5: "ERROR_ACCESS_DENIED"
+    of 206: "ERROR_FILENAME_EXCED_RANGE"
     of 231: "ERROR_PIPE_BUSY"
     else: "error " & $code
   else:
@@ -764,9 +938,20 @@ proc tryConnectDefault*(client: var RunQuotaClient;
   except ClassSocketRefusedError as error:
     # NEVER RUN UNLEASED FOR THIS: the work named a class, and running it
     # outside the class's reservation is exactly what the refusal is for.
-    failure = ConnectFailure(kind: cfkClassRefused, endpoint: error.socketPath,
-      errorName: "class " & error.className & " refused",
-      detail: oneLine(error.msg))
+    #
+    # THE PATH NAMED IS THE ONE WHOSE CONNECT FAILED (`failedEndpoint`).
+    # When the class has no socket the client went on to the shared
+    # endpoint, and a refusal there is the shared endpoint's: naming the
+    # absent class socket instead sent the operator to a file that does not
+    # exist, with a hint about a daemon that was in fact running.
+    let failedAt =
+      if error.failedEndpoint.len > 0: error.failedEndpoint
+      else: error.socketPath
+    failure = ConnectFailure(kind: cfkClassRefused, endpoint: failedAt,
+      errorName: "class " & error.className & " refused" &
+        (if error.osError != 0: ", " & osErrorName(error.osError) else: ""),
+      detail: oneLine(error.msg), classCause: error.cause,
+      classSocket: error.socketPath, osError: error.osError)
   except RunQuotaRefusedError as error:
     failure = ConnectFailure(kind: cfkDenied, endpoint: endpoint,
       errorName: "Hello refused", detail: oneLine(error.msg))
@@ -776,7 +961,7 @@ proc tryConnectDefault*(client: var RunQuotaClient;
   except OSError as error:
     let code = error.errorCode
     var text = ""
-    if code != 0:
+    if code != 0 and not (error of EndpointPathTooLongError):
       text = osErrorMsg(OSErrorCode(code)).oneLine()
     if text.len == 0:
       text = oneLine(error.msg)
@@ -784,19 +969,28 @@ proc tryConnectDefault*(client: var RunQuotaClient;
       kind: (if code != 0: osErrorKind(code) else: cfkOther),
       endpoint: endpoint,
       errorName: (if code != 0: osErrorName(code) else: "error"),
-      detail: text)
+      detail: text, osError: code)
   except CatchableError as error:
     failure = ConnectFailure(kind: cfkOther, endpoint: endpoint,
       errorName: "error", detail: oneLine(error.msg))
   # WITH A CLASS NAMED, NOTHING THAT FAILED IS RUN UNLEASED -- not even a
   # failure before `connectForClass` was reached (an endpoint that could not
-  # be resolved): the work asked for a reservation.
+  # be resolved): the work asked for a reservation. Its cause is read from
+  # the failure the same way `connectForClass` reads a connect's.
   let className = getEnv(classEnvVarName).strip()
   if className.len > 0 and failure.kind != cfkClassRefused:
+    let cause =
+      case failure.kind
+      of cfkRefused: crcKernelDenied
+      of cfkUntrusted: crcUntrusted
+      of cfkDenied: crcDaemonRefused
+      of cfkAbsent, cfkNotListening, cfkOther, cfkNone, cfkClassRefused:
+        crcNoAnswer
     failure = ConnectFailure(kind: cfkClassRefused, endpoint: failure.endpoint,
       errorName: "class " & className & " refused",
       detail: failure.errorName & (if failure.detail.len > 0:
-        ": " & failure.detail else: ""))
+        ": " & failure.detail else: ""),
+      classCause: cause, osError: failure.osError)
   false
 
 proc strictRequested*(): bool =
@@ -818,14 +1012,52 @@ proc failureHint*(failure: ConnectFailure): string =
   of cfkAbsent:
     "No daemon is provisioned at that path."
   of cfkClassRefused:
-    # One hint for every class refusal, so it names both remedies: the
-    # refusal may be the host file's (who may claim the class) or no
-    # daemon at all (a class socket nobody listens on, or neither a class
-    # socket nor a daemon at the shared endpoint).
-    "If no daemon is running, start it (`runquota daemon start` or the " &
-      "host service); otherwise the host file decides who may claim the " &
-      "class, so ask its operator. Or unset RUNQUOTA_CLASS to run the work " &
-      "without the class."
+    # THE HINT FOLLOWS THE CAUSE (`classCause`), read from the connect that
+    # failed, at the path that failed (`endpoint`). One hint for every class
+    # refusal told a process that lacked a group to start a daemon that was
+    # running, and told one whose daemon was down to ask the operator.
+    let path =
+      if failure.endpoint.len > 0: failure.endpoint else: "the class socket"
+    let viaShared = failure.classSocket.len > 0 and
+      failure.endpoint.len > 0 and failure.endpoint != failure.classSocket
+    let lead =
+      if viaShared:
+        "The class has no socket of its own (" & failure.classSocket &
+          "), so the client went to the shared endpoint " & path & ". "
+      else: ""
+    let remedy =
+      case failure.classCause
+      of crcKernelDenied:
+        "This process does not carry the group that may connect to " & path &
+          " (for example, its user was added to the group after the " &
+          "session started); start a new login session. If its user is " &
+          "not in that group, the host file decides who may claim the " &
+          "class, so ask its operator."
+      of crcNoAnswer:
+        "No daemon answered at " & path & ": start it (`runquota daemon " &
+          "start` or the host service), or wait for the one that is " &
+          "starting."
+      of crcDaemonRefused:
+        "The daemon at " & path & " answered and refused this client: the " &
+          "host file decides who may claim the class, so ask its operator."
+      of crcUntrusted:
+        "This client refused " & path & " before connecting: it is not the " &
+          "daemon's socket, or its owner, group or mode is not one the " &
+          "endpoint policy accepts. Ask the host's operator."
+      of crcWrongClass:
+        "The socket at " & path & " answers for another class, so it is " &
+          "not this class's socket; ask the host's operator."
+      of crcPathTooLong:
+        "A socket path there does not fit the platform; shorten the " &
+          "endpoint's directory (RUNQUOTA_SOCKET, RUNQUOTA_USER_ENDPOINT_DIR " &
+          "or --socket)."
+      of crcInvalidClass:
+        "Name a valid class in RUNQUOTA_CLASS."
+      of crcUnsupportedEndpoint:
+        "This platform has no RunQuota endpoint (neither Unix sockets nor " &
+          "named pipes), so no daemon can serve a class here."
+    lead & remedy & " Or unset RUNQUOTA_CLASS to run the work without the " &
+      "class."
   of cfkUntrusted, cfkDenied, cfkOther, cfkNone:
     ""
 

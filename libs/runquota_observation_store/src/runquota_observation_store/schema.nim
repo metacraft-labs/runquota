@@ -11,7 +11,7 @@
 ## registered in ``extension_registry``.
 
 const
-  spineSchemaVersion* = 14'i64
+  spineSchemaVersion* = 15'i64
     ## The schema version this build understands. A database whose
     ## ``user_version`` exceeds it is REFUSED, never degraded (see
     ## ``openObservationStore``).
@@ -1070,10 +1070,34 @@ begin
 end;
 """
 
+  # SCHEMA VERSION 15: A REDACTED PRINCIPAL MAY BECOME THE REAL ONE. A
+  # `default` export replaces a SID principal by a redaction token
+  # (`redaction.rcOwnerPrincipal`), and merge treats the token as the
+  # weaker side: merged into a store holding the token, the real principal
+  # replaces it. The version-6 trigger refused every change of a principal,
+  # so it is re-created to allow exactly that one change -- from a token to
+  # a principal that is not a token -- and to refuse every other, as
+  # before: a real principal never changes, and the owner id and the kind
+  # never change at all.
+  migrationV15 = """
+drop trigger if exists users_principal_is_immutable;
+create trigger users_principal_is_immutable
+before update of owner_uid, principal_kind, principal on users
+when new.owner_uid is not old.owner_uid
+  or new.principal_kind is not old.principal_kind
+  or (new.principal is not old.principal
+      and not (substr(old.principal, 1, 10) = '[redacted:'
+               and substr(new.principal, 1, 10) <> '[redacted:'))
+begin
+  select raise(abort,
+    'runquota: owner id collision: users.principal is the key''s preimage and never changes (constraint)');
+end;
+"""
+
   migrations* = [migrationV1, migrationV2, migrationV3, migrationV4,
                  migrationV5, migrationV6, migrationV7, migrationV8,
                  migrationV9, migrationV10, migrationV11, migrationV12,
-                 migrationV13, migrationV14]
+                 migrationV13, migrationV14, migrationV15]
     ## Index ``i`` migrates ``user_version`` ``i`` to ``i + 1``.
 
 static:

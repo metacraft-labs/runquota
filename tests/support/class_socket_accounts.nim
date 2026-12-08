@@ -245,6 +245,28 @@ when defined(linux):
         result.add("group " & name & " resolves to gid " & $entry.gr_gid &
           ", not " & $gid)
 
+const PrivateTmpEnvVar* = "RUNQUOTA_TEST_ACCOUNTS_TMP"
+  ## A directory to stand in for `/tmp` inside the accounts host
+  ## (`usePrivateTmp`). Unset: the host's `/tmp`.
+
+proc usePrivateTmp*() =
+  ## Inside the accounts host, when `PrivateTmpEnvVar` names a directory:
+  ## bind it over `/tmp` in the host's private mount namespace, so the
+  ## scenario's scratch files (copies of the binaries among them) land there
+  ## and not in the machine's `/tmp`. The accounts must reach them, and
+  ## their path must not cross a directory they may not search (a home
+  ## directory is usually `0700`), which is why the directory is mounted at
+  ## `/tmp` rather than used where it is; it is made `1777`, as `/tmp` is.
+  when defined(linux):
+    let source = getEnv(PrivateTmpEnvVar)
+    if source.len == 0:
+      return
+    createDir(source)
+    if posix.chmod(source.cstring, Mode(0o1777)) != 0:
+      raise newException(OSError, "chmod 1777 " & source & ": " &
+        $strerror(errno))
+    bindOver(source, "/tmp")
+
 proc prepareAccounts*(root: string) =
   ## Inside the accounts host: make the accounts and groups of the table
   ## above exist, by name. `root` holds the files that stand in for the
