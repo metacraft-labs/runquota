@@ -52,6 +52,13 @@ const
     # exempt because it is daemon-side and never linked by a client, and
     # THAT is asserted below rather than asserted here in a comment.
     "libs/runquota_persistence",
+    # THE FLEET HUB, which reads no host's store: it opens the artifacts
+    # hosts ship, and scratch stores of its own, with the store library's
+    # merge (the fleet hub's ingest is that merge's). It is server-side and
+    # never linked by a client, and THAT is asserted below as for the two
+    # above.
+    "libs/runquota_fleet_hub",
+    "apps/runquota-hubd",
     # THE IN-PROCESS SQLITE BINDING both of the above reach SQLite through.
     # It is a library and opens no store of its own; it is exempt for the
     # same reason as the estimate store, and the same assertion below --
@@ -204,6 +211,8 @@ suite "observation_store_reader_boundary":
     check "No client\n  may open the database file directly" in boundary
     check "must not clamp it, second-guess it, or validate it against its own" in
       boundary
+    check "reads no host's store" in boundary
+    check "No client-facing library may\n  link it." in boundary
 
   test "the scanner flags client code that opens the database directly":
     # THE NEGATIVE CONTROL. This is the shape the gate exists to refuse,
@@ -284,6 +293,7 @@ suite "observation_store_reader_boundary":
       check "runquota_persistence" notin text
       check "runquota_observation_store" notin text
       check "sqlite_inproc" notin text
+      check "runquota_fleet_hub" notin text
 
   test "the client library reaches the store only over the socket":
     # Stated separately from the sweep above, because this is the file the

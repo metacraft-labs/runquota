@@ -42,7 +42,11 @@
   every answer with the hardware profile it describes. A client that read the
   file would skip both, silently, on a schema RunQuota owns. Arbitrary reads
   are request/response on the socket and must never be placed on the
-  observation ring, which is a one-way write path of the opposite shape.
+  observation ring, which is a one-way write path of the opposite shape. The
+  fleet hub (`runquota-hubd`, `libs/runquota_fleet_hub`) is server-side and
+  reads no host's store: it opens the artifacts hosts ship, and scratch stores
+  of its own, with the store library's merge. No client-facing library may
+  link it.
 - A client-supplied estimate on a lease request is taken at face value. RunQuota
   must not clamp it, second-guess it, or validate it against its own learned
   table; the learned estimate is the fallback when none is supplied.
