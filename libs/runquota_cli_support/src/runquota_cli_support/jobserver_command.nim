@@ -551,8 +551,9 @@ when defined(posix):
       discard unlink(result.path.cstring)
       discard rmdir(result.dir.cstring)
       raise newException(OSError, "cannot open the jobserver FIFO: " & reason)
-    # Opened after the read-write end, so a non-blocking read-only open
-    # cannot fail for want of a writer (it never does, but there is one).
+    # A non-blocking read-only open of a FIFO returns at once on Linux and
+    # on macOS, writer or not (POSIX open(2), O_NONBLOCK). It never waits
+    # for a writer.
     result.countFd = posix.open(result.path.cstring,
       O_RDONLY or O_NONBLOCK or O_CLOEXEC)
     if result.countFd < 0:
