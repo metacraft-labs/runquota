@@ -702,6 +702,45 @@ suite "giving unused width back":
       check fifo.served == 5
       discard posix.close(reader)
 
+    # THE COUNT IS READ THROUGH A READ-ONLY DESCRIPTOR, on every POSIX
+    # platform. XNU answers FIONREAD on a FIFO descriptor opened read-write
+    # twice, the read side's count overwritten by the write side's (always
+    # 0): `fifo_ioctl` in
+    # https://github.com/apple-oss-distributions/xnu/blob/main/bsd/miscfs/fifofs/fifo_vnops.c
+    # A 0 reads as "every token in use", so a macOS bridge counting through
+    # its read-write descriptor never narrowed. Linux answers either
+    # descriptor; one method serves both.
+    test "the idle count goes through a read-only descriptor":
+      var fifo = openJobserverFifo(5)
+      defer: fifo.closeJobserverFifo()
+      check fifo.countFd >= 0
+      check fifo.countFd != fifo.fd
+      check (fcntl(fifo.countFd, F_GETFL) and O_ACCMODE) == O_RDONLY
+      check (fcntl(fifo.countFd, F_GETFD) and FD_CLOEXEC) != 0
+      check fifo.idleTokens() == 5
+      # Tokens the bridge itself moves are counted, both ways.
+      check fifo.withholdTokens(2) == 2
+      check fifo.idleTokens() == 3
+      check fifo.issueTokens(4) == 4
+      check fifo.idleTokens() == 7
+      # As are tokens a client of the command takes and hands back.
+      let reader = posix.open(fifo.path.cstring, O_RDONLY or O_NONBLOCK)
+      check reader >= 0
+      var held: array[6, char]
+      check posix.read(reader, addr held[0], held.len) == 6
+      check fifo.idleTokens() == 1
+      let writer = posix.open(fifo.path.cstring, O_WRONLY or O_NONBLOCK)
+      check writer >= 0
+      check posix.write(writer, addr held[0], 6) == 6
+      check fifo.idleTokens() == 7
+      discard posix.close(writer)
+      discard posix.close(reader)
+      # Closing the FIFO closes the counting descriptor too.
+      let counting = fifo.countFd
+      fifo.closeJobserverFifo()
+      check fifo.countFd == -1
+      check fcntl(counting, F_GETFD) == -1
+
     # A NARROWING TAKES THE IDLE TOKENS OUT FIRST (`narrowIdleOut`), then
     # asks, and the loop then brings the tokens in circulation to whatever
     # target is in force (`settleTokens`). The FIFO is real; the daemon's
