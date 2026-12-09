@@ -131,3 +131,8 @@ when defined(linux):
           2'u64 * afterKill.figure("last_breach_peak_bytes")
         hold.release()
         session.closeSession()
+else:
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_rqm_warn_first", "Linux",
+    "it drives the launcher's kill at K through cgroup v2 memory limits on a delegated cgroup root; the warn-first policy itself is covered on every platform by tests/unit/t_rqm_launcher_policy.nim")
