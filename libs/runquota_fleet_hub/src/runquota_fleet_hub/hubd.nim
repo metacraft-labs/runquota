@@ -11,6 +11,9 @@
 ##                           [--daily-allowance-bytes N] [connection]
 ##   runquota-hubd hosts rebind <fleet-name> --host-id ID [connection]
 ##   runquota-hubd hosts list [connection]
+##   runquota-hubd readers add <name> [connection]
+##   runquota-hubd readers remove <name> [connection]
+##   runquota-hubd readers list [connection]
 ##
 ## connection: --clickhouse URL (http://127.0.0.1:8123)
 ##             --clickhouse-user NAME (default)
@@ -38,8 +41,14 @@
 ## the body within 120 s, the body a MiB at a time; and nothing a client
 ## sends can raise out of its own connection. A body within the limit is checked by `handleIngest` like any other.
 ##
-## `hosts add` prints the new token on stdout and nothing else, so it can be
-## piped into the secret store; the hub keeps only its hash.
+## `hosts add` and `readers add` print the new token on stdout and nothing
+## else, so it can be piped into the secret store; the hub keeps only its
+## hash.
+##
+## THE ROUTES ARE A CLOSED VOCABULARY (Fleet-Store § The read API):
+## `routeTable` lists every path the hub answers and the one method it
+## answers it with. Any other path is `404 refused-route`; a listed path
+## with another method is `405`.
 
 import std/[asyncdispatch, asyncnet, nativesockets, net, os, parseopt, posix,
   strutils, tables, times]
@@ -47,6 +56,8 @@ import std/[asyncdispatch, asyncnet, nativesockets, net, os, parseopt, posix,
 import ./approved
 import ./clickhouse
 import ./ddl
+import ./read_api
+import ./readers
 import ./registry
 import ./service
 
@@ -61,6 +72,8 @@ const
                           [--daily-allowance-bytes N] [connection]
   runquota-hubd hosts rebind <fleet-name> --host-id ID [connection]
   runquota-hubd hosts list [connection]
+  runquota-hubd readers add|remove <name> [connection]
+  runquota-hubd readers list [connection]
 connection: --clickhouse URL --clickhouse-user NAME
             --clickhouse-password-file PATH --database NAME"""
 
@@ -157,6 +170,9 @@ type
     httpMethod*: string
     path*: string
       ## Without its query.
+    query*: string
+      ## The request target after its first `?`, still percent-encoded;
+      ## "" when it has none.
     headers*: Table[string, string]
       ## By lowercased name; a name given twice is refused.
     body*: string
@@ -218,7 +234,13 @@ proc readHead*(client: AsyncSocket; maxBody: int64):
       not parts[2].startsWith("HTTP/1."):
     return (request, plain(400, "bad request line"))
   request.httpMethod = parts[0]
-  request.path = parts[1].split('?')[0]
+  let target = parts[1]
+  let mark = target.find('?')
+  if mark < 0:
+    request.path = target
+  else:
+    request.path = target[0 ..< mark]
+    request.query = target[mark + 1 .. ^1]
   while true:
     let line = await client.recvLine(maxLength = maxHeaderBytes)
     used += line.len
@@ -298,15 +320,19 @@ proc drain(client: AsyncSocket) {.async.} =
   except CatchableError:
     discard
 
+const routeTable* = [("/v1/ingest", "POST"), ("/v1/formats", "GET"),
+  ("/metrics", "GET"), (topRoute, "GET"), (exportRoute, "GET")]
+  ## Every path the hub answers, with its method: the hub's whole vocabulary
+  ## (module header).
+
 proc route*(service: var HubService; request: HubRequest): HubResponse =
-  ## The answer to one request: the wire contract's two endpoints and
-  ## `/metrics`.
-  let wanted =
-    case request.path
-    of "/v1/ingest": "POST"
-    of "/v1/formats", "/metrics": "GET"
-    else:
-      return plain(404, "not found")
+  ## The answer to one request, for a path in `routeTable`.
+  var wanted = ""
+  for (path, verb) in routeTable:
+    if path == request.path:
+      wanted = verb
+  if wanted.len == 0:
+    return plain(404, "refused-route")
   if request.httpMethod != wanted:
     return plain(405, "method not allowed")
   case request.path
@@ -315,7 +341,10 @@ proc route*(service: var HubService; request: HubRequest): HubResponse =
       request.header("Content-Type"), request.header(prunedHeaderName),
       request.body)
   of "/v1/formats": handleFormats()
-  else: service.handleMetrics()
+  of "/metrics": service.handleMetrics()
+  else:
+    service.handleReadRequest(request.path, request.query,
+      request.header("Authorization"))
 
 proc serveHub*(service: ref HubService; host: string; port: Port;
                announce: proc (host: string; port: Port) {.gcsafe.}) {.async.} =
@@ -458,6 +487,22 @@ proc runHubd*(params: seq[string]): int =
             host.role].join("\t"))
       else:
         raise newException(UsageError, "hosts add|rebind|list")
+    of "readers":
+      if words.len != 3 and not (words.len == 2 and words[1] == "list"):
+        raise newException(UsageError, "readers add|remove <name>, " &
+          "readers list")
+      let ch = args.connect()
+      case words[1]
+      of "add":
+        stdout.writeLine(ch.addReader(words[2], nowMillis()))
+      of "remove":
+        ch.removeReader(words[2], nowMillis())
+      of "list":
+        for reader in ch.loadReaders().readers:
+          if not reader.removed:
+            stdout.writeLine(reader.name & "\t" & $reader.addedAtUnixMillis)
+      else:
+        raise newException(UsageError, "readers add|remove|list")
     else:
       raise newException(UsageError, "unknown command " & words[0])
     0

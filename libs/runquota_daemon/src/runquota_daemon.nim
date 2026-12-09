@@ -4763,25 +4763,6 @@ proc sizingAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
       body.add(line)
     body & "]}"
 
-proc exportRowJson(columns: seq[ExportColumn];
-                   cells: seq[ExportCell]): string =
-  ## One execution as one JSON object.
-  ##
-  ## NULL IS `null`, NEVER 0 AND NEVER "". Four of these columns are NULL
-  ## on every row this daemon has ever written, and a renderer that turned
-  ## an unmeasured column into a zero would be reporting a measurement
-  ## nobody took.
-  var parts: seq[string] = @[]
-  for index, column in columns:
-    if index >= cells.len:
-      break
-    let cell = cells[index]
-    parts.add(jsonEscape(column.name) & ":" &
-      (if cell.isNull: "null"
-       elif cell.kind == exportInt: cell.text
-       else: jsonEscape(cell.text)))
-  "{" & parts.join(",") & "}"
-
 proc statsAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
                  request: StatsQueryMessage): StatsResponseMessage =
   ## Answers one query over the recorded rows.

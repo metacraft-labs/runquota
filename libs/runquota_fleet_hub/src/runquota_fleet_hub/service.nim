@@ -1,5 +1,6 @@
 ## The hub's HTTP surface as plain procedures: what `runquota-hubd` answers
-## to `POST /v1/ingest`, `GET /v1/formats` and `GET /metrics`
+## to `POST /v1/ingest`, `GET /v1/formats`, `GET /metrics` and the read
+## routes `GET /v1/stats/top` and `GET /v1/stats/export` (§ The read API)
 ## (Fleet-Store § The hub's ingest, "The wire contract"; § Grafana
 ## dashboards, the hub's metrics). The HTTP server around them only moves
 ## headers and bodies, so everything a host can send is tested here against
@@ -28,6 +29,7 @@ import ./approved
 import ./artifact
 import ./clickhouse
 import ./ingest
+import ./read_api
 import ./registry
 import ./rollups
 import ./zstd
@@ -56,6 +58,9 @@ type
     unshippedPruned: Table[(string, string), int64]
     lastIngest: Table[string, float]
       ## Host to the Unix time of its last accepted artifact.
+    reads: Table[(string, string), int64]
+      ## (route, outcome) of each read request; never the reader's name,
+      ## which the hub neither counts nor logs.
     ingestBuckets: array[ingestSecondsBuckets.len, int64]
     ingestCount: int64
     ingestSum: float
@@ -339,6 +344,9 @@ proc handleMetrics*(service: HubService): HubResponse =
     $m.ingestCount)
   lines.add("runquota_hub_ingest_seconds_sum " & $m.ingestSum)
   lines.add("runquota_hub_ingest_seconds_count " & $m.ingestCount)
+  lines.renderPairs("runquota_hub_reads_total",
+    "Read API requests, by route and outcome.", "counter", "route",
+    "outcome", m.reads)
   if service.rollupDrift >= 0:
     lines.add("# HELP runquota_hub_rollup_drift Rollup keys of the last " &
       $driftDays & " days that differ from the base tables.")
@@ -346,3 +354,17 @@ proc handleMetrics*(service: HubService): HubResponse =
     lines.add("runquota_hub_rollup_drift " & $service.rollupDrift)
   HubResponse(status: 200, contentType: "text/plain; version=0.0.4",
     body: lines.join("\n") & "\n")
+
+proc handleReadRequest*(service: var HubService; route, query,
+                        authorization: string): HubResponse =
+  ## A read route (`read_api.handleRead`), counted in `/metrics` by route
+  ## and outcome. A refusal's body names its reason and, for a parameter,
+  ## which one; never a value the request carried.
+  let outcome = service.ch.handleRead(route, query, authorization)
+  service.metrics.reads.mgetOrPut((route, outcome.reason), 0) += 1
+  if outcome.status == 200:
+    HubResponse(status: 200, contentType: "application/json",
+      body: outcome.body)
+  else:
+    jsonResponse(outcome.status, %*{"outcome": outcome.reason,
+      "detail": outcome.detail})

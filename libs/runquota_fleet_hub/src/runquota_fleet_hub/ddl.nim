@@ -54,6 +54,7 @@ import std/[os, strutils, tempfiles]
 import runquota_observation_store
 import ./clickhouse
 import ./hub_table
+import ./readers
 import ./registry
 import ./rollups
 import ./views
@@ -61,9 +62,9 @@ import ./views
 export hub_table
 
 const
-  hubSchemaRevision* = 1'i64
+  hubSchemaRevision* = 2'i64
     ## The revision of the hub's own DDL (its tables and columns beside the
-    ## artifact's): raised with every change to it.
+    ## artifact's): raised with every change to it. 2: `reader_registry`.
 
 proc outputLines(outcome: SqliteOutcome): seq[string] =
   for line in outcome.output.splitLines():
@@ -176,6 +177,7 @@ proc fleetTables*(detail: var string;
   result = artifactTables(detail)
   if result.len > 0:
     result.add(registryTables())
+    result.add(readerTables())
     result.add(rollupTables())
     result.add(extensionTables)
 

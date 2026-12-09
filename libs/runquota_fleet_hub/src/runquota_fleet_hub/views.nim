@@ -28,11 +28,59 @@
 ##   fleet name, project or task and repository, hardware, owner's latest
 ##   name, and `DateTime64(3)` start times for Grafana's time macros.
 ##
+## * `v_hardware`: each hardware identity, as the store describes it.
+## * `v_tasks`: each task with its kind, name and repository's canonical
+##   remote, which a read API filter by repository resolves through.
+## * `v_execution_export`: one row per execution under exactly the columns
+##   `runquota stats export` prints, built from the store's own column list
+##   (`exportColumns`) and its run-verdict expressions, so a fleet export row
+##   has the local row's names, order and meaning (FS-6); plus `fleet_name`
+##   and `repository`, which the read API filters on and does not print. It
+##   reads with `join_use_nulls = 1`, the local export's LEFT JOIN meaning:
+##   ClickHouse otherwise fills an unmatched column with its type's default,
+##   `''` or `0`, where SQLite says `null`. With the rows ingest accepts
+##   every printed column's join matches (an execution names its run, its
+##   hardware and its owner), and the run's end record, which may be
+##   missing, is read through `coalesce` and `case`; so the setting changes
+##   no answer today and keeps the meaning if that ever stops holding.
+##   `v_tasks` is made under the same setting, which ClickHouse requires of
+##   a view read inside another. (These three: Fleet-Store § The read API,
+##   2026-12-09.)
+##
 ## A view holds no data, so each is created with `CREATE OR REPLACE VIEW`
 ## at every start (`ddl.createFleetSchema`): its definition is always this
 ## hub's.
 
 import std/strutils
+
+import runquota_observation_store
+
+proc exportViewStatement(database: string): string =
+  ## `v_execution_export` (module header). The aliases are the local
+  ## export's: `e` the execution, `r` its run, `x` the run's end record, `p`
+  ## the hardware, `u` the owner. Each table is read `FINAL`, and an owner is
+  ## the one of the execution's own host (`users` is keyed per host here).
+  let d = database & "."
+  proc final(table: string): string =
+    "(SELECT * FROM " & d & table & " FINAL)"
+  var selected: seq[string] = @[]
+  for column in exportColumns():
+    selected.add(column.expression & " AS " & column.name)
+  "CREATE OR REPLACE VIEW " & d & "v_execution_export AS SELECT " &
+    selected.join(", ") & ", f.fleet_name AS fleet_name, " &
+    "t.repository AS repository " &
+    "FROM " & final("executions") & " AS e " &
+    "LEFT JOIN " & final("runs") & " AS r ON r.host_id = e.host_id " &
+    "AND r.run_id = e.run_id " &
+    "LEFT JOIN " & final("run_ends") & " AS x ON x.host_id = r.host_id " &
+    "AND x.run_id = r.run_id " &
+    "LEFT JOIN " & final("hardware_identities") & " AS p " &
+    "ON p.hardware_id = e.hardware_id " &
+    "LEFT JOIN " & final("users") & " AS u ON u.host_id = e.host_id " &
+    "AND u.owner_uid = e.owner_uid " &
+    "LEFT JOIN " & d & "v_fleet_names AS f ON f.host_id = e.host_id " &
+    "LEFT JOIN " & d & "v_tasks AS t ON t.task_id = e.task_id " &
+    "SETTINGS join_use_nulls = 1"
 
 proc viewStatements*(database: string): seq[string] =
   ## The views' DDL for `database`, a plain identifier the caller checked.
@@ -118,7 +166,22 @@ proc viewStatements*(database: string): seq[string] =
       "LEFT JOIN " & final("hardware_identities") & " AS hw " &
       "ON hw.hardware_id = e.hardware_id " &
       "LEFT JOIN " & d & "v_users AS u ON u.host_id = e.host_id " &
-      "AND u.owner_uid = e.owner_uid"]
+      "AND u.owner_uid = e.owner_uid",
+
+    "CREATE OR REPLACE VIEW " & d & "v_hardware AS " &
+      "SELECT * FROM " & final("hardware_identities"),
+
+    "CREATE OR REPLACE VIEW " & d & "v_tasks AS " &
+      "SELECT t.task_id AS task_id, t.kind AS kind, t.name AS name, " &
+      "t.repository_id AS repository_id, repo.canonical_remote AS " &
+      "repository FROM " & final("tasks") & " AS t " &
+      "LEFT JOIN " & final("repositories") & " AS repo " &
+      "ON repo.repository_id = t.repository_id " &
+      # The setting `v_execution_export` reads it under: ClickHouse refuses
+      # a view queried under another `join_use_nulls` than it was made with.
+      "SETTINGS join_use_nulls = 1",
+
+    exportViewStatement(database)]
 
 proc viewNames*(): seq[string] =
   ## The views `viewStatements` creates, in creation order.

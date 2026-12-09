@@ -39,6 +39,8 @@
 
 import std/[algorithm, options, strutils, tables]
 
+from runquota_codec import jsonEscape
+
 import ./extensions, ./sqlite_cli, ./store, ./types
 
 type
@@ -554,6 +556,29 @@ proc exportColumns*(): seq[ExportColumn] =
     textColumn("kernel_version", "p.kernel_version"),
     textColumn("virtualization", "p.virtualization"),
     textColumn("cpu_share_group", "p.cpu_share_group")]
+
+proc exportRowJson*(columns: seq[ExportColumn];
+                    cells: seq[ExportCell]): string =
+  ## One execution as one JSON object: the row `runquota stats export`
+  ## prints. THE ONE RENDERER of an export row. The daemon renders its rows
+  ## with it, and so does the fleet hub's read API, so a fleet export row is
+  ## byte for byte what a local one would be for the same facts (Fleet-Store
+  ## FS-6).
+  ##
+  ## NULL IS `null`, NEVER 0 AND NEVER "". Four of these columns are NULL
+  ## on every row this daemon has ever written, and a renderer that turned
+  ## an unmeasured column into a zero would be reporting a measurement
+  ## nobody took.
+  var parts: seq[string] = @[]
+  for index, column in columns:
+    if index >= cells.len:
+      break
+    let cell = cells[index]
+    parts.add(jsonEscape(column.name) & ":" &
+      (if cell.isNull: "null"
+       elif cell.kind == exportInt: cell.text
+       else: jsonEscape(cell.text)))
+  "{" & parts.join(",") & "}"
 
 proc queryExport*(store: ObservationStore;
                   query: RowQuery): seq[seq[ExportCell]] =

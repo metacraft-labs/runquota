@@ -195,6 +195,10 @@ proc sameDigest(a, b: string): bool =
     diff = diff or (ord(a[i]) xor ord(b[i]))
   diff == 0
 
+proc isHostTokenForm*(bearer: string): bool =
+  ## Whether `bearer` has a host token's form: the prefix and 64 hex digits.
+  bearer.startsWith(tokenPrefix) and bearer.len == tokenPrefix.len + 64
+
 proc authenticate*(registry: HostRegistry; bearer: string):
     Option[RegisteredHost] =
   ## The host whose token `bearer` is, if any. Only a value of the token's
