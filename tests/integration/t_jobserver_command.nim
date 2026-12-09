@@ -811,11 +811,18 @@ when defined(posix):
   proc endLeaseGroups(daemon: Daemon) =
     ## Clean-up after a failure only: SIGKILL to the process group of every
     ## command a bridge this test started still runs (the bridge put each
-    ## in a group of its own, whose id is the command's pid).
+    ## in a group of its own, whose id is the command's pid), and SIGKILL
+    ## to the command itself, for a command that has no group of its own.
     try:
       for lease in daemon.runningLeases():
         let child = lease{"child_process_id"}.getInt()
-        if child > 0: discard kill(Pid(-child), SIGKILL)
+        if child > 0:
+          discard kill(Pid(-child), SIGKILL)
+          # A command left in its bridge's group (an orphaned background
+          # bridge does not give it one of its own) is not in the group
+          # named by its pid, so it is killed by pid too; its bridge, which
+          # waits for it, then ends.
+          discard kill(Pid(child), SIGKILL)
     except CatchableError:
       discard
 
@@ -832,9 +839,30 @@ when defined(posix):
     else:
       false
 
+  const PsTool = when defined(macosx): "/bin/ps" else: "ps"
+    ## THE SYSTEM'S `ps` ON macOS, BY ITS PATH. The CI runners' PATH has
+    ## nixpkgs' `procps` (adv_cmds `ps`) ahead of `/bin`. That build prints
+    ## the `state` column EMPTY for `/bin/sh`, `/bin/sleep` and the like
+    ## (Apple platform binaries; presumably it lacks the entitlement
+    ## `/bin/ps` has to read their task), while `ppid` still prints, so a
+    ## split of "state ppid" yields one field: measured on m3 (macOS
+    ## 26.5.1), `ps -o state=,ppid= -p <pid of /bin/sh>` gives "S  70878"
+    ## from `/bin/ps` and "     70878" from the nixpkgs one.
+
+  proc psColumn(pid: int; column: string): string =
+    ## One `ps` column of `pid`, stripped, or "" when `ps` prints nothing
+    ## (no such process) or cannot be run. One column per call: an empty
+    ## column among several would shift the others when split.
+    try:
+      result = execProcess(PsTool, args = ["-o", column & "=", "-p", $pid],
+        options = {poUsePath}).strip()
+    except CatchableError:
+      result = ""
+
   proc statFields(pid: int): seq[string] =
     ## A process's state letter and parent pid, or empty: from
-    ## `/proc/<pid>/stat` on Linux, from `ps` elsewhere.
+    ## `/proc/<pid>/stat` on Linux, from `ps` elsewhere ("?" for a state
+    ## `ps` cannot read).
     when defined(linux):
       try:
         let stat = readFile("/proc/" & $pid & "/stat")
@@ -842,11 +870,10 @@ when defined(posix):
       except IOError, OSError:
         discard
     else:
-      try:
-        result = execProcess("ps", args = ["-o", "state=,ppid=", "-p",
-          $pid], options = {poUsePath}).splitWhitespace()
-      except CatchableError:
-        discard
+      let parent = psColumn(pid, "ppid")
+      if parent.len == 0: return
+      let state = psColumn(pid, "state")
+      result = @[(if state.len > 0: state else: "?"), parent]
 
   proc stateOf(pid: int): char =
     ## The process state letter ('T' for stopped), or '?' when unknown.
@@ -856,7 +883,7 @@ when defined(posix):
   proc cpuShareOf(pid: int): float =
     ## CPU time over wall time since `pid` started, or -1 when it cannot be
     ## read: from `/proc/<pid>/stat` and `/proc/uptime` on Linux, from
-    ## `ps -o time=,etime=` elsewhere.
+    ## `ps`'s `time` and `etime` columns elsewhere, read one at a time.
     when defined(linux):
       try:
         let stat = readFile("/proc/" & $pid & "/stat")
@@ -882,11 +909,11 @@ when defined(posix):
           result = result * 60.0 + parseFloat(part)
         result += days * 86400.0
       try:
-        let parts = execProcess("ps", args = ["-o", "time=,etime=", "-p",
-          $pid], options = {poUsePath}).splitWhitespace()
-        if parts.len < 2: return -1.0
-        let wall = seconds(parts[1])
-        result = if wall > 0.2: seconds(parts[0]) / wall else: -1.0
+        let cpu = psColumn(pid, "time")
+        let elapsed = psColumn(pid, "etime")
+        if cpu.len == 0 or elapsed.len == 0: return -1.0
+        let wall = seconds(elapsed)
+        result = if wall > 0.2: seconds(cpu) / wall else: -1.0
       except CatchableError:
         result = -1.0
 
@@ -1255,8 +1282,8 @@ when defined(posix):
       ## the last component of `ps -o comm=` elsewhere. Not `ucomm`
       ## (`p_comm`): macOS takes that from the file the path resolves to,
       ## and nixpkgs' coreutils there are symlinks to one `coreutils`
-      ## binary (measured on m3, macOS 26.5.1: `exec sleep` reads `ucomm`
-      ## "coreutils", `comm` "sleep").
+      ## binary (measured on m3, macOS 26.5.1, with `/bin/ps`: `exec sleep`
+      ## reads `ucomm` "coreutils", `comm` "sleep").
       when defined(linux):
         try:
           let stat = readFile("/proc/" & $pid & "/stat")
@@ -1265,7 +1292,7 @@ when defined(posix):
           discard
       else:
         try:
-          result = execProcess("ps", args = ["-ww", "-o", "comm=", "-p",
+          result = execProcess(PsTool, args = ["-ww", "-o", "comm=", "-p",
             $pid], options = {poUsePath}).strip().extractFilename()
         except CatchableError:
           discard
@@ -1306,6 +1333,7 @@ when defined(posix):
         let child = daemon.awaitRunningLease()
         prerequisite child > 0, "the bridge's lease never reported a child"
         let bridgePid = parentOf(child)
+        prerequisite bridgePid > 0, "cannot read the command's parent"
         prerequisite shell.awaitHandedTo(child), "no hand-over"
         # The ^Z only once the command ignores it.
         prerequisite shell.expect("IGN2", 30), "the command never ignored ^Z"
@@ -2152,14 +2180,22 @@ when defined(posix):
       defer: bridge.close()
       sleep(1500)
       var zombies = 0
-      let table = execProcess("ps", args = ["-A", "-o", "ppid=,stat="],
+      var unreadable = 0
+      let table = execProcess(PsTool, args = ["-A", "-o", "ppid=,stat="],
         options = {poUsePath})
       for line in table.splitLines():
         let fields = line.splitWhitespace()
-        if fields.len == 2 and fields[0] == $bridge.processID and
+        if fields.len == 0: continue
+        # A row whose state `ps` left empty cannot say whether it is a
+        # zombie, so a child of the bridge in that state fails the case
+        # rather than passing it unexamined.
+        if fields[0] == $bridge.processID and fields.len < 2:
+          inc unreadable
+        elif fields.len == 2 and fields[0] == $bridge.processID and
             fields[1].startsWith("Z"):
           inc zombies
       check bridge.waitForExit(30_000) == 0
+      check unreadable == 0
       check zombies == 0
 
     test "tostop_bridge_message_does_not_spin: with `stty tostop`, a " &
@@ -2181,6 +2217,7 @@ when defined(posix):
       prerequisite child > 0, "the bridge's lease never reported a child"
       prerequisite shell.awaitHandedTo(child), "no hand-over"
       let bridgePid = parentOf(child)
+      prerequisite bridgePid > 0, "cannot read the command's parent"
       daemon.killDaemon()
       var share = -1.0
       let until = getMonoTime() + initDuration(seconds = 15)
@@ -2194,6 +2231,7 @@ when defined(posix):
       check "DONE2" in shell.output
       check done
       check "cannot report the width" in shell.output
+      check share >= 0.0
       check share < 0.5
 
     test "broken_stderr_does_not_end_the_command: a bridge whose standard " &
