@@ -1468,6 +1468,11 @@ when defined(posix):
       defer: shell.finish()
       let gate = daemon.root / "gate"
       let subshellFile = daemon.root / "subshell.pid"
+      # The bridge's (and its command's) standard error, for the failure
+      # report below: a bridge that gives up prints why there, whether or
+      # not it is verbose. A regular file, so writing it never stops a
+      # background bridge (SIGTTOU is for a terminal).
+      let bridgeLog = daemon.root / "bridge.log"
       prerequisite mkfifo(gate.cstring, Mode(0o600)) == 0,
         "cannot make the gate FIFO"
       shell.send("(echo $BASHPID >" & quoteShell(subshellFile) & "; " &
@@ -1475,11 +1480,28 @@ when defined(posix):
         quoteShell(cliPath()) & " jobserver -- sh -c " &
         quoteShell("read _ <" & quoteShell(gate) &
           "; stty -echo </dev/tty; sleep 2; echo X") &
-        " >/dev/null 2>&1 &)\n")
+        " >/dev/null 2>" & quoteShell(bridgeLog) & " &)\n")
       let child = daemon.awaitRunningLease()
       prerequisite child > 0, "the bridge never ran"
       let bridgePid = parentOf(child)
-      prerequisite bridgePid > 0, "cannot read the command's parent"
+      if bridgePid <= 0:
+        # WHICH OF TWO THINGS HAPPENED: the command is gone (it ended, or
+        # something ended it, before its gate opened), or it runs and its
+        # parent could not be read. The macOS CI host showed only the
+        # bare message; this says which.
+        var psOut = ""
+        try:
+          psOut = execProcess("ps", args = ["-o", "pid=,ppid=,pgid=,stat=",
+            "-p", $child], options = {poUsePath, poStdErrToStdOut})
+        except CatchableError as error:
+          psOut = "ps failed: " & error.msg
+        var logText = ""
+        try: logText = readFile(bridgeLog)
+        except CatchableError: logText = "(no bridge log)"
+        prerequisite false, "cannot read the command's parent: command " &
+          $child & (if kill(Pid(child), 0) == 0: " still exists"
+                    else: " is gone") & "; ps: " & psOut.strip() &
+          "; bridge stderr: " & logText.strip()
       # The bridge's group is orphaned once the subshell has exited (and
       # its shell reaped it).
       var subshell = 0
@@ -1514,7 +1536,11 @@ when defined(posix):
         if sample >= 0.0: share = sample
         ended = daemon.noLeases()
         if not ended: shell.pump(200)
-      checkpoint shell.output & "\nCPU share " & $share
+      var endLog = ""
+      try: endLog = readFile(bridgeLog)
+      except CatchableError: discard
+      checkpoint shell.output & "\nCPU share " & $share &
+        "\nbridge stderr: " & endLog
       check ended
       check share >= 0.0
       check share < 0.5
