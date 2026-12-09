@@ -131,3 +131,12 @@ when defined(linux):
           2'u64 * afterKill.figure("last_breach_peak_bytes")
         hold.release()
         session.closeSession()
+
+else:
+  # A file with no case here would print nothing and exit 0, which the
+  # runner refuses (scripts/test_case_verdict.sh): it reports one skipped
+  # case carrying its capability record instead.
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_rqm_warn_first", "Linux",
+    "the kill at the budget is enforced through a delegated cgroup v2 root, which only Linux has")

@@ -238,3 +238,12 @@ when defined(posix):
 
   stopOwned(daemon)
   removeDir(root)
+
+else:
+  # A file with no case here would print nothing and exit 0, which the
+  # runner refuses (scripts/test_case_verdict.sh): it reports one skipped
+  # case carrying its capability record instead.
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_memory_per_slot", "POSIX",
+    "not ported: it drives `runquota jobserver` against a private runquotad on a Unix-domain socket (private_daemon_fixture); the Windows named-pipe daemon has its own fixture (windows_daemon_fixture) and this file has no cases on it")

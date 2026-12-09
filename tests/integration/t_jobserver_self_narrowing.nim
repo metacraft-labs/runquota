@@ -857,3 +857,12 @@ when defined(linux) or defined(macosx):
         check bridge.finish("bridge", output) == 0
         check "narrowed itself to 1 " in output
         check "took a token" in output
+
+else:
+  # A file with no case here would print nothing and exit 0, which the
+  # runner refuses (scripts/test_case_verdict.sh): it reports one skipped
+  # case carrying its capability record instead.
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_jobserver_self_narrowing", "Linux and macOS",
+    "the bridge it drives is the POSIX FIFO jobserver, with GNU make and ninja as its clients, against a private runquotad on a Unix-domain socket; the Windows jobserver is a different mechanism with its own tests (t_jobserver_command_windows)")

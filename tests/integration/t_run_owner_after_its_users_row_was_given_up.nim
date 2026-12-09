@@ -185,9 +185,11 @@ when defined(linux) or defined(macosx):
         delEnv("RUNQUOTA_SOCKET")
         closePooledConnections(dbPath)
 else:
-  import std/unittest
-  suite "run_owner_after_its_users_row_was_given_up":
-    test "a run with no executions is written after its owner's row was given up":
-      # POSIX ONLY HERE, as `t_owner_row_lost_with_its_batch_is_queued_again`
-      # is: the lock holder is the `sqlite3` tool on a Unix-socket daemon.
-      skip()
+  # POSIX ONLY HERE, as `t_owner_row_lost_with_its_batch_is_queued_again`
+  # is: the lock holder is the `sqlite3` tool on a Unix-socket daemon. The
+  # one skipped case carries its capability record, which the runner requires
+  # of every skip (scripts/test_case_verdict.sh).
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_run_owner_after_its_users_row_was_given_up", "Linux and macOS",
+    "not ported: it drives a private runquotad over a Unix-domain socket and holds the store's write lock with the sqlite3 tool (sqlite_lock_holder); the Windows named-pipe daemon has its own fixture (windows_daemon_fixture)")

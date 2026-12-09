@@ -293,3 +293,12 @@ when defined(linux) or defined(macosx):
         if daemon != nil: stopOwned(daemon)
         try: removeDir(root)
         except CatchableError: discard
+
+else:
+  # A file with no case here would print nothing and exit 0, which the
+  # runner refuses (scripts/test_case_verdict.sh): it reports one skipped
+  # case carrying its capability record instead.
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_identity_declarations", "Linux and macOS",
+    "not ported: it drives a private runquotad over a Unix-domain socket (private_daemon_fixture) and sends raw frames on that socket; the Windows named-pipe daemon has its own fixture (windows_daemon_fixture) and this file has no cases on it")

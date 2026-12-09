@@ -190,3 +190,12 @@ when defined(posix):
         "their own status, print their output, and say nothing of a loss":
       expectVerdicts(lose = false, tail = "exit 0", expected = 0)
       expectVerdicts(lose = false, tail = "exit 7", expected = 7)
+
+else:
+  # A file with no case here would print nothing and exit 0, which the
+  # runner refuses (scripts/test_case_verdict.sh): it reports one skipped
+  # case carrying its capability record instead.
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_run_and_acquire_keep_the_verdict_of_a_daemon_lost_at_the_finish", "POSIX",
+    "not ported: it SIGKILLs a private runquotad on a Unix-domain socket so the socket closes under its clients (private_daemon_fixture); the Windows named-pipe daemon has its own fixture (windows_daemon_fixture) and this file has no cases on it")
