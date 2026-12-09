@@ -92,7 +92,15 @@ suite "stats --fleet answers what stats answers locally":
       hub.terminate()
       discard hub.waitForExit()
       hub.close()
-    let ready = hub.outputStream.readLine()
+    # The hub may say other things first, on the stderr that startProcess
+    # merges in: this store holds batches and no checkpoint yet, so its
+    # start records a possibly-lost window and says so (`durability`).
+    var ready = ""
+    try:
+      while not ready.startsWith("listening on "):
+        ready = hub.outputStream.readLine()
+    except IOError:
+      discard
     require ready.startsWith("listening on ")
     let hubUrl = "http://" & ready["listening on ".len .. ^1].strip()
 

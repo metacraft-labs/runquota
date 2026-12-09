@@ -4,7 +4,8 @@
 ## tested, as a library.
 ##
 ##   runquota-hubd serve --listen HOST:PORT --scratch DIR
-##                       [--approved-extensions FILE] [connection]
+##                       [--approved-extensions FILE]
+##                       [--checkpoint-interval-millis N] [connection]
 ##   runquota-hubd schema --scratch DIR [--approved-extensions FILE]
 ##                        [connection]
 ##   runquota-hubd hosts add <fleet-name> --host-id ID [--role ROLE]
@@ -41,6 +42,12 @@
 ## the body within 120 s, the body a MiB at a time; and nothing a client
 ## sends can raise out of its own connection. A body within the limit is checked by `handleIngest` like any other.
 ##
+## DURABILITY (`durability`). Before it serves, `serve` records what a power
+## loss during its previous run may have lost, then writes a checkpoint
+## every `--checkpoint-interval-millis` (60000 by default). SIGTERM and
+## SIGINT stop it, on the event loop and so never during an ingest: a last
+## checkpoint marked `stopped`, then exit 0.
+##
 ## `hosts add` and `readers add` print the new token on stdout and nothing
 ## else, so it can be piped into the secret store; the hub keeps only its
 ## hash.
@@ -56,6 +63,7 @@ import std/[asyncdispatch, asyncnet, nativesockets, net, os, parseopt, posix,
 import ./approved
 import ./clickhouse
 import ./ddl
+import ./durability
 import ./read_api
 import ./readers
 import ./registry
@@ -66,7 +74,8 @@ const
   defaultDatabase* = "runquota_fleet"
   usageText* = """usage:
   runquota-hubd serve --listen HOST:PORT --scratch DIR
-                      [--approved-extensions FILE] [connection]
+                      [--approved-extensions FILE]
+                      [--checkpoint-interval-millis N] [connection]
   runquota-hubd schema --scratch DIR [--approved-extensions FILE] [connection]
   runquota-hubd hosts add <fleet-name> --host-id ID [--role ROLE]
                           [--daily-allowance-bytes N] [connection]
@@ -82,13 +91,14 @@ type
     words: seq[string]
     clickhouse, user, passwordFile, database: string
     listen, scratch, hostId, role, approvedFile: string
-    dailyAllowanceBytes: int64
+    dailyAllowanceBytes, checkpointIntervalMillis: int64
 
   UsageError = object of CatchableError
 
 proc parseArgs(params: seq[string]): HubdArgs =
   result = HubdArgs(clickhouse: defaultEndpoint, user: "default",
-    database: defaultDatabase, dailyAllowanceBytes: defaultDailyAllowanceBytes)
+    database: defaultDatabase, dailyAllowanceBytes: defaultDailyAllowanceBytes,
+    checkpointIntervalMillis: checkpointIntervalMillis)
   # A non-empty `longNoVal` is what makes parseopt take `--key value` as
   # well as `--key=value`; no option here is a bare switch.
   var p = initOptParser(params, longNoVal = @["help"],
@@ -114,6 +124,16 @@ proc parseArgs(params: seq[string]): HubdArgs =
         try: result.dailyAllowanceBytes = parseBiggestInt(value)
         except ValueError:
           raise newException(UsageError, "--daily-allowance-bytes: " & value)
+      of "checkpoint-interval-millis":
+        try: result.checkpointIntervalMillis = parseBiggestInt(value)
+        except ValueError:
+          raise newException(UsageError, "--checkpoint-interval-millis: " &
+            value)
+        if result.checkpointIntervalMillis notin
+            1_000'i64 .. maxCheckpointIntervalMillis:
+          raise newException(UsageError,
+            "--checkpoint-interval-millis: from 1000 to " &
+            $maxCheckpointIntervalMillis)
       else:
         raise newException(UsageError, "unknown option --" & key)
     of cmdShortOption, cmdEnd:
@@ -415,6 +435,39 @@ proc checkRollupsNightly(service: ref HubService) {.async.} =
     {.cast(gcsafe).}:
       service[].checkRollups()
 
+proc keepCheckpoints(ch: ClickHouse; bootId: string;
+                     intervalMillis: int64) {.async.} =
+  ## The checkpoint every `intervalMillis`. It runs on the event loop, so
+  ## never during an ingest. A failed one ends the hub (exit 1), and the
+  ## unit restarts it: without its checkpoints the next start's window
+  ## would be wrong.
+  while true:
+    await sleepAsync(int(intervalMillis))
+    try:
+      {.cast(gcsafe).}:
+        ch.writeCheckpoint(Checkpoint(atUnixMillis: nowMillis(),
+          bootId: bootId))
+    except CatchableError as error:
+      stderr.writeLine("runquota-hubd: no checkpoint: " & error.msg)
+      quit(1)
+
+proc stopOnSignals(ch: ClickHouse; bootId: string) =
+  ## SIGTERM and SIGINT, taken on the event loop (`addSignal`: blocked,
+  ## then read from a signalfd), so a stop never interrupts an ingest or
+  ## a ClickHouse call in progress: the last checkpoint, `stopped`, is
+  ## written between two requests, then the hub exits 0. Installed before
+  ## the start's recovery, so a stop that early waits for the loop too.
+  for signal in [SIGTERM, SIGINT]:
+    addSignal(signal.int, proc (fd: AsyncFD): bool {.gcsafe.} =
+      try:
+        {.cast(gcsafe).}:
+          ch.writeCheckpoint(Checkpoint(atUnixMillis: nowMillis(),
+            bootId: bootId, stopped: true))
+      except CatchableError as error:
+        stderr.writeLine("runquota-hubd: no last checkpoint: " & error.msg)
+        quit(1)
+      quit(0))
+
 proc announceOnStdout(host: string; port: Port) =
   stdout.writeLine("listening on " & host & ":" & $port.int)
   stdout.flushFile()
@@ -459,7 +512,15 @@ proc runHubd*(params: seq[string]): int =
       let service = new HubService
       service[] = newHubService(ch, args.scratch)
       service.approved = approved
+      let bootId = currentBootId()
+      stopOnSignals(ch, bootId)
+      let window = ch.recoverDurability(bootId, nowMillis())
+      if window.found:
+        stderr.writeLine("runquota-hubd: batches acknowledged from " &
+          $window.fromUnixMillis & " to " & $window.untilUnixMillis &
+          " may be lost (" & window.reason & "); recorded as possibly-lost")
       service[].checkRollups()
+      asyncCheck keepCheckpoints(ch, bootId, args.checkpointIntervalMillis)
       asyncCheck checkRollupsNightly(service)
       waitFor serveHub(service, host, port, announceOnStdout)
     of "hosts":

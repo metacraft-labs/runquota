@@ -62,9 +62,10 @@ import ./views
 export hub_table
 
 const
-  hubSchemaRevision* = 2'i64
+  hubSchemaRevision* = 3'i64
     ## The revision of the hub's own DDL (its tables and columns beside the
     ## artifact's): raised with every change to it. 2: `reader_registry`.
+    ## 3: `hub_checkpoints`, and `ingest_batches.lost_until_unix_millis`.
 
 proc outputLines(outcome: SqliteOutcome): seq[string] =
   for line in outcome.output.splitLines():

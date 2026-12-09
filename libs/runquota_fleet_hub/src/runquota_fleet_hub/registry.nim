@@ -54,7 +54,8 @@ const
 
   batchColumns = ["fleet_name", "host_id", "received_at_unix_millis",
     "digest", "artifact_bytes", "format_version", "outcome", "detail",
-    "rows_inserted", "rows_skipped", "unshipped_pruned"]
+    "rows_inserted", "rows_skipped", "unshipped_pruned",
+    "lost_until_unix_millis"]
 
   acceptedOutcome* = "accepted"
 
@@ -110,6 +111,9 @@ type
       ## artifact (the wire contract). Recorded with the accepted batch
       ## only: a refused artifact is resent with the same counters, and
       ## recording them twice would count them twice.
+    lostUntilUnixMillis*: int64
+      ## For a `possibly-lost` row (`durability`), the end of the window
+      ## that starts at `receivedAtUnixMillis`; 0 on every other row.
 
 proc registryTables*(): seq[HubTable] =
   ## The hub's own tables, beside the artifact's (`ddl.createFleetSchema`).
@@ -130,8 +134,14 @@ proc registryTables*(): seq[HubTable] =
       col("format_version", "Int64"), col("outcome", "String"),
       col("detail", "String"), col("rows_inserted", "Map(String, Int64)"),
       col("rows_skipped", "Map(String, Int64)"),
-      col("unshipped_pruned", "Map(String, Int64)")],
-      engine: "MergeTree ORDER BY (fleet_name, received_at_unix_millis)")]
+      col("unshipped_pruned", "Map(String, Int64)"),
+      col("lost_until_unix_millis", "Int64")],
+      engine: "MergeTree ORDER BY (fleet_name, received_at_unix_millis)"),
+    # `durability`'s checkpoints: the newest by `sequence` is the one read.
+    HubTable(name: "hub_checkpoints", columns: @[col("slot", "Int64"),
+      col("sequence", "Int64"), col("at_unix_millis", "Int64"),
+      col("boot_id", "String"), col("stopped", "Int64")],
+      engine: "ReplacingMergeTree(sequence) ORDER BY slot")]
 
 proc isRegistryName*(name: string): bool =
   ## Fleet names and host ids: 1 to 128 of letters, digits, `.`, `_`, `-`
@@ -326,4 +336,5 @@ proc recordBatch*(ch: ClickHouse; batch: IngestBatch) =
   w.putString(batch.detail)
   for counts in [batch.rowsInserted, batch.rowsSkipped, batch.unshippedPruned]:
     w.putMap(counts)
+  w.putInt64(batch.lostUntilUnixMillis)
   ch.insertRowBinary("ingest_batches", batchColumns, w.buf)
