@@ -231,7 +231,10 @@ when defined(macosx):
     if kill(Pid(pid), 0) != 0:
       return false
     # proc_pidinfo reports a zombie with no task; `ps` is the plain reading.
-    let state = execShellCmd("ps -o stat= -p " & $pid &
+    # `/bin/ps` by its path: a nixpkgs `ps` ahead of `/bin` on PATH (as on
+    # the CI runners) prints `stat` empty for Apple's own binaries, and an
+    # empty column would read as "not a zombie".
+    let state = execShellCmd("/bin/ps -o stat= -p " & $pid &
       " | grep -q Z") == 0
     not state
 
