@@ -15,8 +15,13 @@
 ##   store-file creator (the artifact comes out under the umask, 0644).
 ##   The Windows arm (DACLs set at create, `store_files`) is compiled by
 ##   `nim check --os:windows` but not executed here: the fixture is POSIX.
-## * A reload without `[fleet]` turns the journal off, and `ExportSince` is
-##   then refused as not shipping. Mutation: the reload not re-planning the
+## * `BackfillJournal` from the daemon's account journals the acknowledged
+##   run and execution again, answers how far back the store reaches, and
+##   the next export carries the execution again. Mutation: the daemon not
+##   routing `BackfillJournal` to the fleet handler (the request is
+##   refused as unknown).
+## * A reload without `[fleet]` turns the journal off, and `ExportSince` and
+##   `BackfillJournal` are then refused as not shipping. Mutation: the reload not re-planning the
 ##   journal (a lease after it is still journaled).
 ##
 ## The refusal of a non-administrator is in
@@ -154,10 +159,27 @@ when defined(linux) or defined(macosx):
             "select count(*) from executions;"))
           check code == 0 and count.strip() == "1"
         client.ackExport(AckExportMessage(seq: answer.lastSeq))
-        client.close()
         let acked = fleetStatus(socket)
         check acked{"store"}{"acked_seq"}.getBiggestInt ==
           int64(answer.lastSeq)
+
+        # Backfill: the acknowledged run and execution are journaled again,
+        # and the next export carries the execution again (the hub's
+        # inserts are idempotent, so a re-ship costs transfer only).
+        check client.supportsFleetBackfill()
+        let filled = client.backfillJournal(0)
+        check filled.entries >= 2'u64   # the run and the execution
+        check filled.oldestStartedAtUnixMillis > 0
+        let again = client.exportSince()
+        check again.firstSeq > answer.lastSeq
+        check again.artifacts.len == 1
+        if again.artifacts.len == 1:
+          let (count, code) = execCmdEx(quoteShell(findExe("sqlite3")) &
+            " " & quoteShell(again.artifacts[0].path) & " " & quoteShell(
+            "select count(*) from executions;"))
+          check code == 0 and count.strip() == "1"
+        client.ackExport(AckExportMessage(seq: again.lastSeq))
+        client.close()
 
         # Reload without [fleet]: the journal turns off.
         hostFile(root, fleet = false)
@@ -172,6 +194,9 @@ when defined(linux) or defined(macosx):
         var after = connectDefault()
         expect RunQuotaClientError:
           discard after.exportSince()
+        check "does not ship" in after.lastDiagnostic.message
+        expect RunQuotaClientError:
+          discard after.backfillJournal(0)
         check "does not ship" in after.lastDiagnostic.message
         after.close()
       finally:

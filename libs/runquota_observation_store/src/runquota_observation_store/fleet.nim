@@ -335,6 +335,214 @@ proc ackExport*(store: ObservationStore; seq: int64; failed: bool;
     return "could not record the acknowledgement: " & store.lastError
   ""
 
+type
+  FleetBackfill* = object
+    ## What ``backfillJournal`` did.
+    ok*: bool
+    detail*: string
+      ## Why not, when not ``ok``.
+    entries*: int64
+      ## The journal entries it appended.
+    oldestStartedAtUnixMillis*: Option[int64]
+      ## The earliest start of a run or an execution of this host the store
+      ## still holds: how far back any backfill can reach, since retention
+      ## pruned what is older. None when the store holds none.
+
+const
+  backfillBatchExecutions* = 20_000
+    ## A backfill batch's bound in executions started since the date: whole
+    ## runs are added to a batch until the next would pass it (a run larger
+    ## than the bound is a batch of its own). With a profile or two per
+    ## execution that is under 100,000 entries, each reached through an
+    ## index, so the batch's transaction holds the store's write lock well
+    ## under SQLite's busy timeout and a queued writer batch never gives up
+    ## behind it (the writer drops what it cannot write).
+  backfillBatchRuns* = 1_000
+    ## A batch's bound in runs, which keeps its run list short.
+
+  journalHostSql = "(select journal_host_id from fleet_shipping where id = 1)"
+    ## The journal's host, read inside each statement as the insert
+    ## triggers read it: when a reload turns shipping off meanwhile, the
+    ## statements match nothing.
+
+proc backfillBatchSql(runIds: openArray[string]; sinceUnixMillis: int64;
+                      extensionTables: openArray[string]): string =
+  ## One batch of whole runs as one transaction whose last output line is
+  ## the count of entries it appended. Every statement reaches its rows
+  ## through an index by run (the primary keys of `runs` and `run_ends`,
+  ## `executions_by_run`, then each child's primary key from its
+  ## execution), never by scanning a table. Each writes the columns the
+  ## table's insert trigger writes, so an entry is the one the trigger
+  ## would have made, and the tables go PARENTS FIRST: the runs; their end
+  ## records; the executions; then the executions' profiles and extension
+  ## rows, which take their execution's owner and start. A run and its
+  ## executions are always in one batch, so the order holds across batches.
+  ## A run that started before the date is not journaled (the export copies
+  ## it as an execution's parent), and neither is its end record.
+  var ids: seq[string] = @[]
+  for id in runIds:
+    ids.add(encodeText(id))
+  let runs = "(" & ids.join(", ") & ")"
+  let since = $sinceUnixMillis
+  result = "begin immediate;\n" &
+    "create temp table if not exists fleet_backfill_mark (seq integer);\n" &
+    "delete from temp.fleet_backfill_mark;\n" &
+    "insert into temp.fleet_backfill_mark select coalesce(max(seq), 0) " &
+    "from ship_journal;\n" &
+    "insert into ship_journal (table_name, host_id, row_id, owner_uid, " &
+    "started_at_unix_millis) select 'runs', host_id, run_id, owner_uid, " &
+    "started_at_unix_millis from runs where host_id = " & journalHostSql &
+    " and run_id in " & runs & " and started_at_unix_millis >= " & since &
+    " order by started_at_unix_millis, run_id;\n" &
+    "insert into ship_journal (table_name, host_id, row_id, owner_uid, " &
+    "started_at_unix_millis) select 'run_ends', x.host_id, x.run_id, " &
+    "r.owner_uid, r.started_at_unix_millis from runs r join run_ends x on " &
+    "x.host_id = r.host_id and x.run_id = r.run_id where r.host_id = " &
+    journalHostSql & " and r.run_id in " & runs & " and " &
+    "r.started_at_unix_millis >= " & since & " order by " &
+    "r.started_at_unix_millis, r.run_id;\n" &
+    "insert into ship_journal (table_name, host_id, row_id, owner_uid, " &
+    "started_at_unix_millis) select 'executions', host_id, execution_id, " &
+    "owner_uid, started_at_unix_millis from executions where host_id = " &
+    journalHostSql & " and run_id in " & runs & " and " &
+    "started_at_unix_millis >= " & since & " order by " &
+    "started_at_unix_millis, execution_id;\n"
+  var children = @["execution_cpu_profiles", "execution_memory_profiles"]
+  for table in extensionTables:
+    children.add(table)
+  for table in children:
+    result.add("insert into ship_journal (table_name, host_id, row_id, " &
+      "owner_uid, started_at_unix_millis) select " & encodeText(table) &
+      ", c.host_id, c.execution_id, e.owner_uid, e.started_at_unix_millis " &
+      "from executions e join " & table & " c on c.host_id = e.host_id " &
+      "and c.execution_id = e.execution_id where e.host_id = " &
+      journalHostSql & " and e.run_id in " & runs & " and " &
+      "e.started_at_unix_millis >= " & since & " order by " &
+      "e.started_at_unix_millis, c.execution_id;\n")
+  result.add("select count(*) from ship_journal where seq > (select seq " &
+    "from temp.fleet_backfill_mark);\ncommit;\n")
+
+proc backfillBatches(store: ObservationStore; hostId: string;
+                     sinceUnixMillis: int64; batchExecutions,
+                     batchRuns: int; batches: var seq[seq[string]];
+                     detail: var string): bool =
+  ## The runs to journal, grouped into batches: every run of `hostId` that
+  ## started at or after the date or has an execution that did, with that
+  ## count of executions. One read, outside any write transaction (the
+  ## store is in WAL mode, so it holds no lock the writer waits on).
+  let host = encodeText(hostId)
+  let since = $sinceUnixMillis
+  let answer = runSqlite(store.path, "select hex(run_id), sum(n) from (" &
+    "select run_id, 0 as n from runs where host_id = " & host & " and " &
+    "started_at_unix_millis >= " & since & " union all select run_id, 1 " &
+    "from executions where host_id = " & host & " and " &
+    "started_at_unix_millis >= " & since & ") group by run_id order by " &
+    "run_id;")
+  if not answer.ok:
+    detail = "could not read the runs to backfill: " & answer.error
+    return false
+  var batch: seq[string] = @[]
+  var executions = 0
+  for line in answer.lines:
+    let fields = line.split('|')
+    if fields.len != 2:
+      detail = "unreadable run list line: " & line
+      return false
+    let count =
+      try: parseInt(fields[1])
+      except ValueError:
+        detail = "unreadable run list line: " & line
+        return false
+    if batch.len > 0 and (executions + count > batchExecutions or
+                          batch.len >= batchRuns):
+      batches.add(batch)
+      batch = @[]
+      executions = 0
+    batch.add(hexText(fields[0]))
+    executions += count
+  if batch.len > 0:
+    batches.add(batch)
+  true
+
+proc backfillJournal*(store: ObservationStore; sinceUnixMillis: int64;
+                      batchExecutions = backfillBatchExecutions;
+                      batchRuns = backfillBatchRuns): FleetBackfill =
+  ## ``runquota fleet ship --backfill-since``: journals every row of the
+  ## journal's host that started at or after ``sinceUnixMillis`` and is
+  ## still in the store, in every journaled table, so the ordinary export
+  ## ships it under the ordinary consent rule. A batch of whole runs at a
+  ## time, each its own short transaction through the tables' indexes
+  ## (``backfillBatchExecutions``), never the whole history at once. Rows
+  ## the hub already holds are journaled again; the hub's inserts are
+  ## idempotent, so that costs transfer, not duplicates, and so does a
+  ## backfill run again after one stopped part way. Refused while the
+  ## journal is off, and not ``ok`` when it was turned off part way.
+  ## Never raises.
+  result.ok = false
+  let status = store.fleetStatus()
+  if not status.ok:
+    result.detail = "fleet state unreadable: " & status.detail
+    return
+  if not status.journalOn or status.journalHostId.len == 0:
+    result.detail = "the ship journal is off: [fleet] is not configured"
+    return
+  let tables = runSqlite(store.path,
+    "select hex(name) from sqlite_master where type = 'table' and " &
+    "substr(name, 1, " & $extensionTablePrefix.len & ") = " &
+    encodeText(extensionTablePrefix) & " order by name;")
+  if not tables.ok:
+    result.detail = "could not list the extension tables: " & tables.error
+    return
+  var extensionTables: seq[string] = @[]
+  for line in tables.lines:
+    let table = hexText(line)
+    if isPlainIdentifier(table):
+      extensionTables.add(table)
+  var batches: seq[seq[string]] = @[]
+  if not store.backfillBatches(status.journalHostId, sinceUnixMillis,
+      max(1, batchExecutions), max(1, batchRuns), batches, result.detail):
+    return
+  proc stillShipping(store: ObservationStore; hostId: string;
+                     entries: int64; detail: var string): bool =
+    # Before every batch and after the last: a batch run while shipping was
+    # off appends nothing, and must not pass for a complete backfill even
+    # when shipping came back on before the next one.
+    let now = store.fleetStatus()
+    if not now.ok:
+      detail = "could not re-read the fleet state after " & $entries &
+        " entries: " & now.detail
+      return false
+    if now.journalHostId != hostId:
+      detail = "shipping was turned off during the backfill, after " &
+        $entries & " entries"
+      return false
+    true
+  for batch in batches:
+    if not store.stillShipping(status.journalHostId, result.entries,
+        result.detail):
+      return
+    let appended = store.runCountingStatement(backfillBatchSql(batch,
+      sinceUnixMillis, extensionTables))
+    if appended < 0:
+      result.detail = "could not journal the backfill after " &
+        $result.entries & " entries: " & store.lastError
+      return
+    result.entries += appended
+  if not store.stillShipping(status.journalHostId, result.entries,
+      result.detail):
+    return
+  let oldest = runSqlite(store.path, "select min(m) from (select " &
+    "min(started_at_unix_millis) as m from runs where host_id = " &
+    encodeText(status.journalHostId) & " union all select " &
+    "min(started_at_unix_millis) from executions where host_id = " &
+    encodeText(status.journalHostId) & ");")
+  if not oldest.ok or oldest.lines.len == 0:
+    result.detail = "journaled " & $result.entries & " entries, but could " &
+      "not read the oldest start the store holds: " & oldest.error
+    return
+  result.oldestStartedAtUnixMillis = optInt(oldest.lines[0])
+  result.ok = true
+
 proc pruneAcknowledgedJournal*(store: ObservationStore): int64 =
   ## The retention pass's part: deletes the entries at or below the
   ## acknowledged cursor, which the hub holds. -1 on failure. Never an

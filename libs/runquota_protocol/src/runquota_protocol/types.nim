@@ -170,6 +170,11 @@ type
       ## The shipper's outcome: the hub committed up to a seq, or the
       ## attempt failed. Answered with `rqExportAcked`.
     rqExportAcked = 64
+    rqBackfillJournal = 65
+      ## `runquota fleet ship --backfill-since`: journal every row of the
+      ## journal's host started since a date (`FleetBackfillMinor`, host
+      ## administrator only). Answered with `rqBackfillAnswer`.
+    rqBackfillAnswer = 66
 
   MessageKind* = RqspMessageKind
 
@@ -1515,6 +1520,20 @@ type
     error*: string
     nextAttemptAtUnixMillis*: uint64
       ## When the shipper will try again, after a failure; 0 when unknown.
+
+  BackfillJournalMessage* = object
+    ## `rqBackfillJournal` (`FleetBackfillMinor`).
+    sinceUnixMillis*: int64
+      ## Rows started at or after this instant are journaled.
+
+  BackfillAnswerMessage* = object
+    ## `rqBackfillAnswer`: what the backfill journaled.
+    entries*: uint64
+      ## The journal entries appended.
+    oldestStartedAtUnixMillis*: int64
+      ## The earliest start of a run or an execution of the journal's host
+      ## the store still holds (how far back a backfill reaches); 0 when it
+      ## holds none.
 
   DeclareIdentityMessage* = object
     ## `rqDeclareIdentity` (`IdentityMinor`): an identity's content and the

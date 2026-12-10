@@ -2979,6 +2979,37 @@ proc exportSince*(client: var RunQuotaClient; maxEntries = 0'u32;
       "invalid ExportAnswer payload")
     raise newException(RunQuotaClientError, client.lastDiagnostic.message)
 
+proc supportsFleetBackfill*(client: RunQuotaClient): bool =
+  ## Whether the daemon answers `BackfillJournal`: its `HelloOk` reported
+  ## protocol minor `FleetBackfillMinor` or later.
+  client.capabilities.protocolMinor >= FleetBackfillMinor
+
+proc backfillJournal*(client: var RunQuotaClient; sinceUnixMillis: int64;
+                      timeoutMs = 0): BackfillAnswerMessage =
+  ## `runquota fleet ship --backfill-since`: has the daemon journal every
+  ## row of its host started at or after `sinceUnixMillis`, so the next
+  ## exports ship it. Host administrator only; a refusal raises
+  ## ``RunQuotaClientError`` with the daemon's diagnostic.
+  if sinceUnixMillis < 0:
+    client.lastDiagnostic = diagnostic(diagInvalidArgument,
+      "a backfill starts at an instant, not before the epoch")
+    raise newException(RunQuotaClientError, client.lastDiagnostic.message)
+  if not client.supportsFleetBackfill():
+    client.lastDiagnostic = diagnostic(diagUnsupportedVersion,
+      "the RunQuota daemon cannot backfill the ship journal (protocol " &
+      "minor " & $client.capabilities.protocolMinor & ", needs " &
+      $FleetBackfillMinor & ")")
+    raise newException(RunQuotaClientError, client.lastDiagnostic.message)
+  let requestId = client.requestFrame(rqBackfillJournal,
+    encodeBackfillJournal(BackfillJournalMessage(
+      sinceUnixMillis: sinceUnixMillis)), timeoutMs)
+  let frame = client.readResponse(requestId, timeoutMs)
+  if frame.header.messageKind != rqBackfillAnswer or
+      not decodeBackfillAnswer(frame.payload, result):
+    client.lastDiagnostic = diagnostic(diagProtocol,
+      "invalid BackfillAnswer payload")
+    raise newException(RunQuotaClientError, client.lastDiagnostic.message)
+
 proc ackExport*(client: var RunQuotaClient; msg: AckExportMessage;
                 timeoutMs = 0) =
   ## Records the shipper's outcome: the hub committed up to `msg.seq`, or

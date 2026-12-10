@@ -11208,8 +11208,9 @@ const MaxAckErrorBytes = 1024
 
 proc handleFleetRequest(connection: var LocalConnection;
                         context: var ConnectionContext; frame: RqspFrame) =
-  ## `ExportSince` and `AckExport` (docs/database.md, "Shipping to the
-  ## fleet store"), on the connection worker and OUTSIDE the daemon lock:
+  ## `ExportSince`, `AckExport` and `BackfillJournal` (docs/database.md,
+  ## "Shipping to the fleet store"), on the connection worker and OUTSIDE
+  ## the daemon lock:
   ## only the snapshot of the store handle and `[fleet]` is taken under it.
   ##
   ## HOST ADMINISTRATOR ONLY, from peer credentials: an export holds every
@@ -11318,6 +11319,36 @@ proc handleFleetRequest(connection: var LocalConnection;
         diagInvalidArgument, refusal))
       return
     connection.sendResponse(rqExportAcked, frame.header.requestId, "")
+  of rqBackfillJournal:
+    var msg: BackfillJournalMessage
+    if not decodeBackfillJournal(frame.payload, msg):
+      connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
+        "invalid BackfillJournal payload"))
+      return
+    if not configured:
+      connection.sendError(frame.header.requestId, diagnostic(
+        diagUnavailable, "this host does not ship to the fleet store",
+        "the host file has no [fleet] table, or fleet-ship is off"))
+      return
+    # Under the fleet lock, so a backfill never interleaves with an export
+    # reading the journal it appends to.
+    acquire(sharedDaemon.fleetLock)
+    let filled =
+      try: handle.backfillJournal(msg.sinceUnixMillis)
+      finally: release(sharedDaemon.fleetLock)
+    if not filled.ok:
+      # The store's write lock held past SQLite's busy timeout is the
+      # writer's or a retention pass's turn, not a fault: say to retry.
+      let busy = "database is locked" in filled.detail
+      connection.sendError(frame.header.requestId, diagnostic(
+        (if busy: diagUnavailable else: diagInternal),
+        "fleet backfill failed: " & filled.detail,
+        (if busy: "the store was busy; run the backfill again" else: "")))
+      return
+    connection.sendResponse(rqBackfillAnswer, frame.header.requestId,
+      encodeBackfillAnswer(BackfillAnswerMessage(
+        entries: uint64(max(0'i64, filled.entries)),
+        oldestStartedAtUnixMillis: filled.oldestStartedAtUnixMillis.get(0))))
   else:
     discard
 
@@ -11391,7 +11422,8 @@ proc handleSharedConnection(accepted: AcceptedConnection;
             release(sharedDaemon.lock)
           context.preparedDeclaration = prepareDeclaration(handle, captureOn,
             context, frame)
-        if frame.header.messageKind in {rqExportSince, rqAckExport}:
+        if frame.header.messageKind in {rqExportSince, rqAckExport,
+                                        rqBackfillJournal}:
           # OUTSIDE THE LOCK, WHOLE: an export reads the store and writes an
           # artifact, which may take seconds and may wait out a retention
           # pass. Only the snapshot of what it needs is taken under the

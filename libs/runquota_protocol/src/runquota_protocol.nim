@@ -24,7 +24,11 @@ const ClassSocketsServed* = defined(linux)
   ## each platform has to be shown to do before its daemon relies on it.
   ## Until then a daemon elsewhere announces `ClassesMinor` and keeps that
   ## minor's behaviour (the class block accepted on its one socket).
-const RqspProtocolMinor* = (when ClassSocketsServed: 28'u16 else: 28'u16)
+const RqspProtocolMinor* = (when ClassSocketsServed: 29'u16 else: 29'u16)
+  ## MINOR 29 (`FleetBackfillMinor`) ON BOTH ARMS: a host administrator may
+  ## have the daemon journal its host's rows since a date, on every
+  ## platform.
+  ##
   ## MINOR 28 (`WarnFirstMinor`) ON BOTH ARMS: a learned or declared cap
   ## is a warning, and the grant carries the kill figure a launcher
   ## enforces instead, on every platform.
@@ -436,6 +440,10 @@ const SubLeaseMemoryClampBit* = 1'u32
   ## the request's memory is clampable to the parent's free memory.
 const KnownSubLeaseFlags = SubLeaseMemoryClampBit
   ## Every `RequestSubLease` flag this build reads; any other is refused.
+const FleetBackfillMinor* = 29'u16
+  ## The first minor that answers `BackfillJournal` (docs/database.md,
+  ## "Shipping to the fleet store"). A client sends it to no older daemon.
+  ## Numbered when it landed, as the next free minor.
 const WarnFirstMinor* = 28'u16
   ## The first daemon minor that WARNS AT A LEARNED CAP AND KILLS ONLY AT THE
   ## BUDGET: a cap block flagged `DecisionCapKillBit` is followed (after the
@@ -3470,6 +3478,41 @@ proc decodeAckExport*(payload: string; msg: var AckExportMessage): bool =
   if not r.readBytes(decoded.error): return false
   if not r.readU64(decoded.nextAttemptAtUnixMillis): return false
   if r.remaining != 0: return false
+  msg = decoded
+  true
+
+proc encodeBackfillJournal*(msg: BackfillJournalMessage): string =
+  var w = writer()
+  w.writeU64(uint64(max(0'i64, msg.sinceUnixMillis)))
+  w.data
+
+proc decodeBackfillJournal*(payload: string;
+                            msg: var BackfillJournalMessage): bool =
+  ## An instant past `int64` is refused, not wrapped.
+  var r = reader(payload)
+  var since: uint64
+  if not r.readU64(since): return false
+  if since > uint64(high(int64)): return false
+  if r.remaining != 0: return false
+  msg = BackfillJournalMessage(sinceUnixMillis: int64(since))
+  true
+
+proc encodeBackfillAnswer*(msg: BackfillAnswerMessage): string =
+  var w = writer()
+  w.writeU64(msg.entries)
+  w.writeU64(uint64(max(0'i64, msg.oldestStartedAtUnixMillis)))
+  w.data
+
+proc decodeBackfillAnswer*(payload: string;
+                           msg: var BackfillAnswerMessage): bool =
+  var r = reader(payload)
+  var decoded: BackfillAnswerMessage
+  var oldest: uint64
+  if not r.readU64(decoded.entries): return false
+  if not r.readU64(oldest): return false
+  if oldest > uint64(high(int64)): return false
+  if r.remaining != 0: return false
+  decoded.oldestStartedAtUnixMillis = int64(oldest)
   msg = decoded
   true
 
