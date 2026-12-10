@@ -1299,7 +1299,7 @@ proc groupFor(daemon: RunQuotaDaemon; key: string): SessionGroupRow =
   if key.len > 0 and daemon.sessionGroups.hasKey(key):
     return daemon.sessionGroups[key]
   SessionGroupRow(key: key, name: InteractiveSessionGroup,
-    priority: sessionPriorityHigh)
+    priority: sessionPriorityNormal)
 
 proc sessionClass(daemon: RunQuotaDaemon; id: SessionId): string =
   ## The class of the session's group, which its leases are admitted under.
@@ -1379,9 +1379,10 @@ proc joinSessionGroup(daemon: var RunQuotaDaemon; peer: PeerIdentity;
     ownerUid: (if owner.isSome: owner.get else: 0'i64),
     priority: sessionPriorityNormal,
     sessions: 1)
-  if name == InteractiveSessionGroup:
-    # The group of a user at a terminal: high, and no cache to lose.
-    group.priority = sessionPriorityHigh
+  # The catch-all `interactive` group keeps the default `normal`: it pools
+  # every session of the user that declared no group (ssh-started steps,
+  # gates run by hand), and at `high` it went ahead of every registered
+  # lane of the same uid (2026-12-10: a lane had no grant all afternoon).
   if declaration.name.len > 0:
     if declaration.priorityPresent:
       group.priority = declaration.priority
@@ -6804,7 +6805,14 @@ proc pendingRequest(daemon: RunQuotaDaemon; lease: LeaseRow;
     cacheDeadlineUnixMillis: group.cacheDeadlineUnixMillis,
     # Zero for a lease whose group has gone or never existed: such leases
     # then order among themselves by class and arrival, as one group would.
-    groupArrival: group.busySince,
+    # THE CATCH-ALL `interactive` group is unrelated sessions pooled by
+    # default, not one build: each of its requests takes its place from its
+    # own arrival, as if it were a group of its own. A group-wide place
+    # would keep it at the front for as long as any of its sessions is
+    # busy, which with many sessions is always (2026-12-10).
+    groupArrival:
+      if group.name == InteractiveSessionGroup: lease.queueOrder + 1'u64
+      else: group.busySince,
     localRank: priorityRank(lease.priority),
     queueOrder: lease.queueOrder,
     waitedMillis: max(0'i64, now - lease.queuedAtMillis),

@@ -1365,7 +1365,7 @@ proc registerSession*(client: var RunQuotaClient; name, version: string;
   let declared =
     if group.name.len == 0 and msg.group.className.len > 0:
       sessionPriorityNormal
-    elif group.name.len == 0: sessionPriorityHigh
+    elif group.name.len == 0: sessionPriorityNormal
     elif group.priorityPresent: group.priority
     else: sessionPriorityNormal
   RunQuotaSession(client: addr client, id: registered.sessionId, active: true,
