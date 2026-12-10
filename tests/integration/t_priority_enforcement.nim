@@ -75,6 +75,20 @@
 ##   inflated by foreign load, so noise can only push the measured slowdown
 ##   toward the arm that happened to be disturbed less, and alternating
 ##   gives both arms the same chances. No slack is added to the 10% bound.
+##   WHAT A FAILURE MUST SAY. Three readings are printed with the times, so
+##   a slowdown over the bound can be told apart from what it is not:
+##   (a) how late each build's work began after its common start `t0`,
+##   since an arm is timed from `t0` and a late start would count as
+##   slowdown (sub-millisecond on a quiet x86_64 host); (b) the reclaimed
+##   directory's CPU share from `t0` to the build's end, from its
+##   `cpu.stat`, which is a few percent when the weight works and about
+##   half when it does not (1-5% measured on that host, with slowdowns of
+##   -2.7% to 1.5%); (c) the reclaimed directory's `cpu.weight`, read while
+##   each burner runs and CHECKED to be 1, so a reclaim that is not in force
+##   fails on its own line. A Linux arm64 CI run failed at 10.6% with three
+##   steady arms (alone 1.498-1.503 s, beside 1.657-1.713 s): a steady
+##   offset, not noise, which more rounds would not remove. These readings
+##   are there to find its cause.
 ## * Case 4's bound is derived from how the kernel enforces `cpu.max`, term
 ##   by term (`capBoundNs` below). The quota rule: at most `quota` µs of CPU
 ##   per 100 ms period, so over a window of W seconds the tree can use at
@@ -164,12 +178,16 @@ when defined(linux):
       $ownNice() & " " & $(x and 1) & "\n")
 
   proc burnWork(chunks: int; startNs: int64; output: string) =
-    ## A fixed amount of work from `startNs`; record when it ended.
+    ## A fixed amount of work from `startNs`; record when it ended, and in
+    ## `<output>.start` when the work really began (later than `startNs` when
+    ## the process was not running by then).
     waitUntil(startNs)
+    let began = monoNs()
     var x = 0'u64
     for _ in 0 ..< chunks:
       spinChunk(x)
     writeFile(output, $monoNs() & " " & ownCgroup() & " " & $(x and 1) & "\n")
+    writeFile(output & ".start", $began & "\n")
 
   proc runTool(count: int; mode: seq[string]; outputPrefix: string) =
     ## Start `count` copies of this binary in `mode`, wait for all of them.
@@ -213,6 +231,9 @@ when defined(linux):
       ## (its window starts late and its file says so via the CPU check).
     SlowdownBound = 0.10
       ## The requirement's bound, unchanged.
+    BuildLeadSeconds = 0.5
+      ## Between launching a build's `runquota run` and the common start of
+      ## its two processes.
     Rounds = 3
     CapPeriodMicros = 100_000
 
@@ -290,12 +311,27 @@ when defined(linux):
 
   proc records(dir, prefix: string): seq[BurnerRecord] =
     for kind, path in walkDir(dir):
-      if kind == pcFile and path.extractFilename.startsWith(prefix & "-"):
+      # `<output>.start` (when a build's work began) is not a record.
+      if kind == pcFile and path.extractFilename.startsWith(prefix & "-") and
+          not path.endsWith(".start"):
         let parts = readFile(path).splitWhitespace()
         var record = BurnerRecord(value: parseBiggestInt(parts[0]),
           cgroup: parts[1])
         if parts.len >= 4: record.nice = parseInt(parts[2])
         result.add(record)
+
+  proc cgroupUsageUs(dir: string): int64 =
+    ## `usage_usec` from a cgroup's `cpu.stat`: the CPU time of every
+    ## process that ran in it, including those that have exited. -1 when it
+    ## cannot be read.
+    try:
+      for line in readFile(dir / "cpu.stat").splitLines():
+        let parts = line.splitWhitespace()
+        if parts.len == 2 and parts[0] == "usage_usec":
+          return parseBiggestInt(parts[1])
+    except IOError, OSError, ValueError:
+      discard
+    -1
 
   proc sumOf(items: seq[BurnerRecord]): int64 =
     for item in items: result += item.value
@@ -418,13 +454,24 @@ when defined(linux):
         var burnerSession = client.registerSession("reclaimed burner", "test",
           SessionGroupDeclaration(name: "rq-test-burner-" & groupTag))
         var alone, beside: seq[float]
+        var lateMs: seq[float]
+        var burnerShares: seq[float]
+        var reclaimedWeights: seq[string]
+        let reclaimedDir = testRoot / ReclaimedDirName
 
         proc runBuild(tag: string): float =
-          let t0 = monoNs() + 500_000_000'i64
+          let t0 = monoNs() + int64(BuildLeadSeconds * 1e9)
           let job = startRun(clientEnv(socket, testRoot, buildGroup),
             ["--width", "2", "--adapter", "none", "--", self, "--tool", "2",
              dir / tag, "--burn-work", $chunks, $t0])
+          # The burner's CPU time is read from the build's common start, so
+          # the window is the build's own and not its start-up's.
+          waitUntil(t0)
+          let usageBefore = cgroupUsageUs(reclaimedDir)
+          let w0 = monoNs()
           let (code, text) = job.finish()
+          let w1 = monoNs()
+          let usageAfter = cgroupUsageUs(reclaimedDir)
           check code == 0
           if code != 0: echo text
           var endNs = 0'i64
@@ -434,6 +481,26 @@ when defined(linux):
             endNs = max(endNs, record.value)
             check record.cgroup == relativeCgroup(testRoot /
               groupDirName(buildGroup) / SharedLeafName)
+          # WHEN THE WORK REALLY BEGAN. The arm is timed from `t0`, so a
+          # build process that was not yet running at `t0` would count its
+          # late start as slowdown. That is start-up, not priority, so it is
+          # recorded and checked on its own below rather than mixed in.
+          var began = t0
+          for i in 0 ..< 2:
+            let path = dir / (tag & "-" & $i & ".start")
+            if fileExists(path):
+              began = max(began, parseBiggestInt(readFile(path).strip()))
+          lateMs.add(float(began - t0) / 1e6)
+          # WHAT THE BURNER TOOK while the build ran: the reclaimed
+          # directory's CPU time from `t0` until the build had exited, as a
+          # share of the two test CPUs. A few percent when the weight is in
+          # force; about half when it is not. The window's tail, after the
+          # build's processes end, is the burner's alone, so this is an
+          # upper bound. Read for the beside arms only (the burner is not
+          # running in the alone arms).
+          if usageBefore >= 0 and usageAfter >= 0 and tag.startsWith("beside"):
+            burnerShares.add(float(usageAfter - usageBefore) /
+              (float(w1 - w0) / 1000.0 * float(cpus.len)))
           seconds(endNs - t0)
 
         for round in 1 .. Rounds:
@@ -455,6 +522,13 @@ when defined(linux):
           var burner = launchProcess(spec)
           check burner.info.cgroupPath == testRoot / ReclaimedDirName /
             SharedLeafName
+          # THE RECLAIM IS IN FORCE while the burner runs: its directory
+          # carries weight 1. Read now, because the directory is removed
+          # once its last tree has gone.
+          let weightNow = try: readFile(reclaimedDir / "cpu.weight").strip()
+            except IOError, OSError: "unreadable"
+          reclaimedWeights.add(weightNow)
+          check weightNow == $ReclaimedCpuWeight
           waitUntil(b0)
           beside.add(runBuild("beside" & $round))
           let completion = burner.waitForCompletion()
@@ -473,6 +547,10 @@ when defined(linux):
         echo "build alone " & $alone & " s, beside a reclaimed burner " &
           $beside & " s; slowdown of the minima " &
           formatFloat(slowdown * 100.0, ffDecimal, 1) & "%"
+        echo "  build start after t0 (ms, alone then beside, alternating): " &
+          $lateMs & "; burner CPU share from t0 to each beside build's end: " &
+          $burnerShares & "; reclaimed cpu.weight per round " &
+          $reclaimedWeights
         check slowdown < SlowdownBound
         burnerSession.closeSession()
 
