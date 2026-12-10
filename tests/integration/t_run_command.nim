@@ -514,6 +514,15 @@ when defined(posix):
         check fresh["expected_memory_bytes"].getBiggestInt() ==
           BiggestInt(Hint)
         check fresh["expected_memory_applied"].getBool()
+      # Two more runs of the same command: a learned figure needs three
+      # runs of the key to agree (the second-largest peak of its recent
+      # runs), so one run teaches none.
+      for _ in 1 .. 2:
+        let teach = runq(baseEnv,
+          ["run", "--expect-mem", "3G", "--stats-key", Key, "--",
+           "sh", "-c", "head -c 300000000 /dev/zero | tail -n 1 > /dev/null"])
+        checkpoint teach.output
+        check teach.code == 0
       # THE SECOND RUN: the key now has a learned row, and the hint still
       # sizes admission (operator decision 2026-12-10: an explicit
       # declaration wins over the learned figure; the learned figure keeps

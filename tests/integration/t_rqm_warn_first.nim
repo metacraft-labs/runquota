@@ -12,8 +12,10 @@
 ##   cap in kill mode (the old rule) kills the allocator, and this test goes
 ##   red on its exit status.
 ## * a tree that passes K is killed there, and the report says it passed its
-##   learned cap first. The daemon treats the kill as a breach of the budget
-##   (the admission figure rises).
+##   learned cap first. The daemon records the kill as a breach of the
+##   budget; one such kill does not raise the admission figure (since
+##   2026-12-10, a second among the last 8 finishes would), and neither
+##   does one warned run, whose peak only enters the window.
 ##
 ## How it is driven (Linux only, needing a delegated cgroup root of the
 ## test's own; it skips with the reason without one). A private runquotad
@@ -105,16 +107,19 @@ when defined(linux):
         check "memory cap passed (warning)" in warned.output
         check "killed only past 1.5 GiB" in warned.output
         # The floor set this cap, and the report says so rather than "2 ×".
-        check "cap 1.0 GiB = the 1.0 GiB floor (2 × the largest successful peak" in
+        check "cap 1.0 GiB = the 1.0 GiB floor (2 × the corroborated peak P" in
           warned.output
         let afterWarn = client.learnedRow(Key, "session:runquota run")
         checkpoint $afterWarn
         check afterWarn.figure("max_observed_peak_bytes") == maxBefore
         check afterWarn.figure("last_breach_cap_bytes") == 1'u64 * GiB
         check afterWarn.figure("last_breach_peak_bytes") > 1'u64 * GiB
-        # The warned run used that memory: admission charges it now.
-        check afterWarn.figure("conservative_memory_bytes") >=
-          afterWarn.figure("last_breach_peak_bytes") * 5'u64 div 4'u64
+        # One warned run is not corroborated: admission stays 1.25 × P, the
+        # second-largest peak of the window, which is an arming run's.
+        let p = afterWarn.figure("corroborated_peak_bytes")
+        check p > 0'u64 and p < 512'u64 * MiB
+        check afterWarn.figure("conservative_memory_bytes") ==
+          p * 125'u64 div 100'u64
 
         # Past K: killed there, reported as having passed the learned cap.
         let killed = runAlloc(env, 2000)
@@ -127,8 +132,9 @@ when defined(linux):
         checkpoint $afterKill
         check afterKill.figure("max_observed_peak_bytes") == maxBefore
         check afterKill.figure("last_breach_cap_bytes") == 1536'u64 * MiB
-        check afterKill.figure("conservative_memory_bytes") >=
-          2'u64 * afterKill.figure("last_breach_peak_bytes")
+        # One kill at K is recorded only.
+        check afterKill.figure("conservative_memory_bytes") ==
+          afterWarn.figure("conservative_memory_bytes")
         hold.release()
         session.closeSession()
 else:

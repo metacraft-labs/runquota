@@ -4153,6 +4153,30 @@ proc learnedWidthJson(history: openArray[WidthObservation];
     result.add("]}")
   result.add("]}")
 
+proc peakWindowJson(window: openArray[uint64]): string =
+  ## A row's peak window, oldest first, as a JSON array of byte counts.
+  result = "["
+  for i, peak in window:
+    if i > 0: result.add(",")
+    result.add($peak)
+  result.add("]")
+
+proc recentFinishesJson(finishes: openArray[MemoryFinish]): string =
+  ## A row's recent finishes, oldest first: `ran` (its peak is in the
+  ## window), `stopped`, or `memory-kill` with the kill's peak and its
+  ## lease's memory, which the kill rule reads.
+  result = "["
+  for i, finish in finishes:
+    if i > 0: result.add(",")
+    case finish.kind
+    of mfRanToEnd: result.add("{\"kind\":\"ran\"}")
+    of mfStopped: result.add("{\"kind\":\"stopped\"}")
+    of mfMemoryKill:
+      result.add("{\"kind\":\"memory-kill\",\"peak_bytes\":" &
+        $finish.peakBytes & ",\"lease_memory_bytes\":" &
+        $finish.leaseMemoryBytes & "}")
+  result.add("]")
+
 proc estimatesJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
   ## ``viewer`` is the caller (`host_administrator`). The figures are the
   ## host's, as the estimate path is (a command's cost is a property of the
@@ -4214,6 +4238,12 @@ proc estimatesJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
       # it is withheld exactly where the scope is.
       "\"max_peak_session\":" &
         (if shown: jsonEscape(row.maxPeakSession) else: "null") & "," &
+      # THE CORROBORATED PEAK and what it is computed from: the window of
+      # run peaks, oldest first, and the recent finishes the kill rule
+      # counts (`memory_caps.corroboratedAdmissionBytes`).
+      "\"corroborated_peak_bytes\":" & $corroboratedPeakBytes(row) & "," &
+      "\"peak_window\":" & peakWindowJson(row.peakWindow) & "," &
+      "\"recent_finishes\":" & recentFinishesJson(row.recentFinishes) & "," &
       "\"learned_width\":" & learnedWidthJson(row.widthHistory, viewer) &
     "}"
     if shown: named.add(text) else: withheld.add(text)
@@ -5537,9 +5567,9 @@ proc effectiveResources(daemon: RunQuotaDaemon; sessionId: SessionId;
   ## for a key may come from unlike runs pooled under it, and the caller's
   ## statement about this run wins for admission (operator decision,
   ## 2026-12-10; before it, the hint was ignored once the key had a
-  ## learned figure). The learned row is untouched, and the learned
-  ## figure still sets the memory cap, so a run past it is warned. Unlike the learned
-  ## figure it is not capped at the machine budget: like an estimate it is
+  ## learned figure). The learned row is untouched, and the memory cap
+  ## still comes from the row's corroborated peak, so a run past it is
+  ## warned. Unlike the learned figure it is not capped at the machine budget: like an estimate it is
   ## the client's own statement, and one no machine can hold is refused by
   ## `possible`, which names the amounts.
   result = requested
@@ -5561,14 +5591,14 @@ proc effectiveResources(daemon: RunQuotaDaemon; sessionId: SessionId;
   if learned == 0'u64:
     return
   block:
-    # A learned figure is capped at the target machine's memory budget. The
-    # estimate only ratchets upward (see `updateEstimateFromFinish`), so one
-    # inflated sample — an OOM doubling, or a peak that absorbed another
-    # process's working set — would otherwise make every later request for
-    # this command exceed the budget, and `possible` refuses such a request
-    # forever: a permanent static-capacity deadlock no amount of waiting
-    # clears. At the cap the command runs with the whole machine to itself,
-    # which is the most any estimate can honestly ask for. A client-SUPPLIED
+    # A learned figure is capped at the target machine's memory budget. A
+    # figure above it -- two OOM kills doubled, or runs whose peaks absorbed
+    # another process's working set -- would otherwise make every later
+    # request for this command exceed the budget until the window moved,
+    # and `possible` refuses such a request outright: a static-capacity
+    # deadlock no amount of waiting clears. At the cap the command runs with
+    # the whole machine to itself, which is the most any estimate can
+    # honestly ask for. A client-SUPPLIED
     # estimate (the branch above) is the client's own statement and is not
     # capped here.
     var machine: MachineCapacity
@@ -5719,20 +5749,23 @@ proc leaseMemoryCap(daemon: RunQuotaDaemon; lease: LeaseRow;
   ## sub-lease runs inside its parent's tree and its parent's cap, and a
   ## lease with no memory (a pool-only lease) has nothing to cap.
   ##
-  ## M is the command's largest successful peak in the SESSION's scope, the
-  ## same row admission reads; D is the declaration, which is the command's
-  ## whatever launcher runs it (`DeclarationScope`). A lease whose request
-  ## said its peak depends on state outside the command is never capped
-  ## from M (`LeaseRow.stateDependentPeak`).
+  ## P (the corroborated peak) and M (the largest successful peak, reported
+  ## only) come from the command's row in the SESSION's scope, the same row
+  ## admission reads; D is the declaration, which is the command's whatever
+  ## launcher runs it (`DeclarationScope`). A lease whose request said its
+  ## peak depends on state outside the command is never capped from P
+  ## (`LeaseRow.stateDependentPeak`).
   if lease.parentLeaseId != 0'u64 or lease.resources.memory.value == 0'u64:
     return GrantMemoryCap(known: false)
   var machine: MachineCapacity
   if not daemon.machineFor(lease.resources.resolvedMachineId(), machine):
     return GrantMemoryCap(known: false)
+  # The figures are read out of the row in place: a grant copies no row
+  # (its window and width history are sequences).
+  var corroborated = 0'u64
   var maxPeak = 0'u64
   var maxPeakAt = 0'u64
   var maxPeakSession = ""
-  var finishes = 0'u32
   var declared = 0'u64
   if lease.commandStatsId.len > 0:
     if daemon.sessions.hasKey(lease.sessionId.value):
@@ -5740,15 +5773,15 @@ proc leaseMemoryCap(daemon: RunQuotaDaemon; lease: LeaseRow;
         daemon.sessions[lease.sessionId.value].sessionScope(),
         lease.commandStatsId)
       if daemon.estimates.hasKey(key):
+        corroborated = corroboratedPeakBytes(daemon.estimates[key].peakWindow)
         maxPeak = daemon.estimates[key].maxObservedPeakBytes
         maxPeakAt = daemon.estimates[key].maxPeakUnixMillis
         maxPeakSession = daemon.estimates[key].maxPeakSession
-        finishes = daemon.estimates[key].sampleCount
     let declaration = estimateTableKey(DeclarationScope, lease.commandStatsId)
     if daemon.estimates.hasKey(declaration):
       declared = daemon.estimates[declaration].declaredCapBytes
-  grantMemoryCap(maxPeak, declared, machine.memoryBytes.value,
-    othersMemoryBytes, daemon.config.memoryCapFactorMilli, finishes,
+  grantMemoryCap(corroborated, declared, machine.memoryBytes.value,
+    othersMemoryBytes, daemon.config.memoryCapFactorMilli, maxPeak,
     maxPeakAt, maxPeakSession, lease.stateDependentPeak)
 
 proc memoryKeptFromLease(daemon: RunQuotaDaemon; lease: LeaseRow): uint64 =

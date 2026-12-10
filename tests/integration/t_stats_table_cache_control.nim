@@ -125,6 +125,14 @@ proc completeOneExecution(client: var RunQuotaClient; statsKey: string;
   lease.release()
   session.closeSession()
 
+proc completeCorroboratedExecutions(client: var RunQuotaClient;
+                                    statsKey: string; peakBytes: uint64) =
+  ## Three executions at the same peak: a learned admission figure needs
+  ## three runs of the command to agree (the second-largest peak of its
+  ## recent runs), so the learned fallback below is in play only then.
+  for _ in 1 .. 3:
+    completeOneExecution(client, statsKey, peakBytes)
+
 type StoreGateAnswers = object
   ## THE STORE GATES, as the query interface stated them: a resource distribution over a
   ## stats key, rows for the human surfaces, and the unknown-versus-zero
@@ -247,7 +255,7 @@ suite "stats_table_cache_control":
       check fileExists(tablePath)
 
       var client = connectDefault()
-      completeOneExecution(client, CacheKey, ObservedPeakBytes)
+      completeCorroboratedExecutions(client, CacheKey, ObservedPeakBytes)
       # These real store queries settle the queued observation before the
       # resident/emptied comparison. The publication suite separately tests
       # automatic publication without a setup query.
@@ -369,7 +377,7 @@ suite "stats_table_cache_control":
       check not fileExists(endpointDir / "stats-table")
 
       var client = connectDefault()
-      completeOneExecution(client, CacheKey, ObservedPeakBytes)
+      completeCorroboratedExecutions(client, CacheKey, ObservedPeakBytes)
 
       let storeGates = readStoreGates(client, CacheKey)
       let clientGate = readClientGate(client, CacheKey)

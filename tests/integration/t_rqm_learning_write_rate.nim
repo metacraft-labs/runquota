@@ -11,21 +11,23 @@
 ##   measured peak (M), the last breach's cap and peak -- differ from the
 ##   ones its key last committed is committed with the next batch, as before;
 ## * a row that differs only in bookkeeping (sample count, recent peak,
-##   outcome, time, the time of a breach identical to the last) is committed
-##   at most once per key per refresh interval;
+##   outcome, time, the time of a breach identical to the last, a peak
+##   window whose corroborated peak is unchanged, a first memory kill) is
+##   committed at most once per key per refresh interval;
 ## * a clean stop commits every row still held back, so it loses nothing.
 ##
 ## WHAT IS GUARDED, one case per clause, each with the mutation that turns it
 ## red:
 ##
-## * test_bookkeeping_finishes_are_rate_limited: twenty paced finishes below
-##   M, inside the interval of the key's first commit, are not committed at
-##   all, while the row in memory counts every one of them. Mutation: never
-##   hold a row back (`admit`) -- the paced finishes then land in a batch
-##   each.
+## * test_bookkeeping_finishes_are_rate_limited: twenty paced finishes at
+##   the peak the key's window is full of, inside the interval of the key's
+##   last commit, are not committed at all, while the row in memory counts
+##   every one of them. Mutation: never hold a row back (`admit`) -- the
+##   paced finishes then land in a batch each.
 ## * test_decision_figures_are_written_at_once: raising M, raising the
-##   conservative figure (an outside OOM kill) and recording a breach are
-##   each committed within a second (twenty writer batches) of the finish,
+##   conservative figure (a second outside OOM kill among the last 8
+##   finishes) and recording a breach are each committed within a second
+##   (twenty writer batches) of the finish,
 ##   and the store read back after a SIGKILL -- no final drain -- holds all
 ##   three. Mutation: hold rows back on time alone, ignoring the figures --
 ##   none of the three is committed in time, and the killed daemon's store
@@ -83,12 +85,33 @@ when defined(posix):
 
   proc establishMax(client: var RunQuotaClient;
                     session: var RunQuotaSession): int =
-    ## The first, decisive finish of `Key` (it creates the row and sets M),
-    ## and the write count once it is committed.
+    ## The decisive finishes of `Key`: a full peak window at `MaxPeak`,
+    ## which creates the row, sets M and corroborates P (so the admission
+    ## figure is 1.25 × `MaxPeak`), and the write count once they are
+    ## committed. EXACTLY TWO WRITES, each awaited:
+    ##
+    ## * the first finish creates the row (a key's first row is committed at
+    ##   once) and sets M;
+    ## * the second changes no decision figure (one peak is no P), so it is
+    ##   held back; the third makes P defined, which raises the admission
+    ##   figure from 0 to 1.25 × `MaxPeak`, and is committed at once, in
+    ##   place of the held-back row;
+    ## * the other five change no decision figure and are held back.
     let before = client.rowsWritten()
     session.finishMeasured(succeeded(), MaxPeak)
-    result = client.awaitRowsWritten(before + 1, 5_000)
-    doAssert result == before + 1, "the first finish was not written"
+    doAssert client.awaitRowsWritten(before + 1, 5_000) == before + 1,
+      "the first finish was not written"
+    session.finishMeasured(succeeded(), MaxPeak)
+    session.finishMeasured(succeeded(), MaxPeak)
+    doAssert client.awaitRowsWritten(before + 2, 5_000) == before + 2,
+      "the finish that corroborated P was not written"
+    for _ in 4 .. PeakWindowSize:
+      session.finishMeasured(succeeded(), MaxPeak)
+    sleep(300) # a few drains: anything these five wrote would show here
+    result = client.rowsWritten()
+    doAssert result == before + 2,
+      "finishes that changed no decision figure were written: " &
+        $(result - before) & " writes"
 
   proc storedRow(root: string): LearnedEstimateRow =
     for row in loadLearnedEstimates(root / "est.sqlite"):
@@ -115,11 +138,12 @@ when defined(posix):
       let started = epochTime()
       const finishes = 20
       for i in 0 ..< finishes:
-        # Below M and below the conservative figure (1.25 × M): nothing a
-        # decision reads changes. PACED past the writer's 50 ms drain, so
-        # a write per finish would show as one batch each rather than be
-        # coalesced by the queue.
-        session.finishMeasured(succeeded(), 1'u64 * GiB + uint64(i) * MiB)
+        # At the peak the window is full of: P, the conservative figure
+        # and M stay as they are, so nothing a decision reads changes. A
+        # smaller peak would, once the window filled with it, lower P.
+        # PACED past the writer's 50 ms drain, so a write per finish would
+        # show as one batch each rather than be coalesced by the queue.
+        session.finishMeasured(succeeded(), MaxPeak)
         sleep(60)
       sleep(300) # a few more drains, for anything queued late
       let elapsed = epochTime() - started
@@ -130,10 +154,9 @@ when defined(posix):
       check written == 0
       # The row in memory took every finish: admission is not rate-limited.
       let row = client.learnedRow(Key)
-      check row.figure("sample_count") == uint64(finishes + 1)
+      check row.figure("sample_count") == uint64(finishes + PeakWindowSize)
       check row.figure("max_observed_peak_bytes") == MaxPeak
-      check row.figure("recent_peak_memory_bytes") ==
-        1'u64 * GiB + uint64(finishes - 1) * MiB
+      check row.figure("conservative_memory_bytes") == MaxPeak * 5'u64 div 4'u64
       session.closeSession()
 
     test "test_decision_figures_are_written_at_once":
@@ -154,8 +177,11 @@ when defined(posix):
       check client.awaitRowsWritten(written + 1, 1_000) == written + 1
       inc written
 
-      # Raising the conservative figure: an outside OOM kill doubles the
-      # larger of its peak and the lease's memory (2 × 6 GiB), M unchanged.
+      # Raising the conservative figure: a second outside OOM kill among
+      # the last 8 finishes doubles the larger of the kills' peaks and the
+      # lease's memory (2 × 6 GiB), M unchanged. The first is recorded
+      # only, which is bookkeeping.
+      session.finishMeasured(oomKilled(killedBySignal(9'u32)), raisedMax)
       session.finishMeasured(oomKilled(killedBySignal(9'u32)), raisedMax)
       check client.awaitRowsWritten(written + 1, 1_000) == written + 1
       inc written
@@ -186,20 +212,25 @@ when defined(posix):
         defer: client.close()
         var session = client.registerSession(SessionName, "0")
         let established = client.establishMax(session)
+        let storedCount = storedRow(daemon.root).sampleCount
         for i in 0 ..< 5:
+          # Below `MaxPeak`, but five of them leave three runs at it in
+          # the window: P, and so every decision figure, is unchanged.
           session.finishMeasured(succeeded(), 1'u64 * GiB + uint64(i) * MiB)
         sleep(300)
-        # Rate-limited: the store still holds the first write's count.
+        # Rate-limited: the store still holds the established count.
         check client.rowsWritten() == established
-        check storedRow(daemon.root).sampleCount == 1'u32
+        check storedRow(daemon.root).sampleCount == storedCount
         session.closeSession()
       daemon.halt() # SIGTERM: the orderly shutdown
-      check storedRow(daemon.root).sampleCount == 6'u32
+      check storedRow(daemon.root).sampleCount ==
+        uint32(PeakWindowSize + 5)
       let restarted = startRqmDaemon("", root = daemon.root)
       defer: restarted.stop()
       var client = connectDefault()
       defer: client.close()
-      check client.learnedRow(Key).figure("sample_count") == 6'u64
+      check client.learnedRow(Key).figure("sample_count") ==
+        uint64(PeakWindowSize + 5)
 
 when not defined(posix):
   import ../support/reasoned_skip

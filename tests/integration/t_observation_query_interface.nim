@@ -525,16 +525,20 @@ suite "observation_query_interface":
       # Teach the daemon an estimate, the only way it can be taught: by
       # finishing an execution that really reported a peak.
       # ------------------------------------------------------------------
-      var seed = resourceRequest("seed", milliCpu(1000), bytes(1'u64 * MiB))
-      seed.commandStatsId = EstimateKey
-      var seedLease = session.requestLease(seed)
-      check seedLease.active
-      seedLease.markStarting()
-      seedLease.markRunning(childProcessId = uint64(getCurrentProcessId()))
-      seedLease.finish(outcome = succeeded(),
-        peakMemoryBytes = ObservedPeakBytes, processCount = 1'u32,
-        majorPageFaults = 0'u64)
-      seedLease.release()
+      # THREE executions: a learned figure needs three runs of the command
+      # to agree (the second-largest peak of its recent runs), so one run
+      # teaches no admission figure.
+      for _ in 1 .. 3:
+        var seed = resourceRequest("seed", milliCpu(1000), bytes(1'u64 * MiB))
+        seed.commandStatsId = EstimateKey
+        var seedLease = session.requestLease(seed)
+        check seedLease.active
+        seedLease.markStarting()
+        seedLease.markRunning(childProcessId = uint64(getCurrentProcessId()))
+        seedLease.finish(outcome = succeeded(),
+          peakMemoryBytes = ObservedPeakBytes, processCount = 1'u32,
+          majorPageFaults = 0'u64)
+        seedLease.release()
       # THE FIXTURE FOR THIS CLAUSE IS "THE DAEMON HOLDS A LEARNED
       # ESTIMATE", and it is asserted before anything is asserted about
       # pass-through: against an empty table, "the supplied estimate was

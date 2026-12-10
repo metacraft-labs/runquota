@@ -63,11 +63,12 @@ suite "class_socket_codec":
   test "the minor number":
     check ClassSocketsMinor == 13'u16
     check ClassSocketsMinor > ClassesMinor
-    # Every platform's daemon announces at least the fleet backfill minor
-    # (29), which passes this one; whether class sockets exist is
+    # Every platform's daemon announces at least the corroborated-peak
+    # minor (30), which passes this one; whether class sockets exist is
     # `ClassSocketsServed`, and no client gates on the minor for them.
     check RqspProtocolMinor >= ClassSocketsMinor
-    check RqspProtocolMinor == FleetBackfillMinor
+    check RqspProtocolMinor == CorroboratedPeakMinor
+    check CorroboratedPeakMinor == FleetBackfillMinor + 1'u16
     check FleetBackfillMinor == WarnFirstMinor + 1'u16
     check WarnFirstMinor == FreeMemoryClampMinor + 1'u16
     check FreeMemoryClampMinor == FleetExportMinor + 1'u16

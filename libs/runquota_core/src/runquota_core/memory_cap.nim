@@ -19,8 +19,8 @@ import std/strutils
 
 const
   DefaultMemoryCapFactorMilli* = 2_000'u32
-    ## The cap is this factor (in thousandths) times the command's largest
-    ## successful tree peak, unless the host file says otherwise.
+    ## The cap is this factor (in thousandths) times the command's
+    ## corroborated peak, unless the host file says otherwise.
   MinMemoryCapFactorMilli* = 1_500'u32
     ## A factor below 1.5 would kill healthy runs on ordinary run-to-run
     ## noise, so a host file that asks for one does not parse.
@@ -32,9 +32,13 @@ const
     ## MiB for (a 46.6 MiB cap from a 23.3 MiB no-op success killed a cargo
     ## build at its first crate).
   MinLearnedCapFinishes* = 3'u32
-    ## A learned cap is armed only once this many finishes of the command
-    ## are recorded. Until then the largest successful peak may be a single
-    ## run that did no work, and the cap stays the budget's.
+    ## How many peaks a command's peak window must hold before its
+    ## corroborated peak P is defined (since 2026-12-10; before, how many
+    ## finishes of any kind armed a cap from the largest peak). P is the
+    ## second-largest peak in the window, so with three it is the middle
+    ## one and no single run can set it. Until then the command has no
+    ## learned admission figure and no learned cap: one run may have done
+    ## no work, or have been an outlier.
   MinDeclaredMemoryCapBytes* = 1'u64 shl 20
     ## The smallest size `runquota expect-growth --to` accepts (1 MiB): a
     ## smaller declaration is a typo, not an expectation.
@@ -55,7 +59,8 @@ type
       ## No cap was computed (no memory dimension, or a daemon that does not
       ## compute one).
     mcbLearned = 1
-      ## The factor times the command's largest successful tree peak.
+      ## The factor times the command's corroborated peak (the
+      ## second-largest of its recent run peaks), never below 1 GiB.
     mcbDeclared = 2
       ## A growth declaration (`runquota expect-growth --to`), larger than
       ## the learned figure or standing in for a missing one.
@@ -126,6 +131,14 @@ type
       ## promised to anyone else at the grant. The cap itself is then a
       ## warning threshold. 0 for a `budget` cap (its cap already is
       ## B − H), and from a daemon below the minor.
+    corroboratedPeakBytes*: uint64
+      ## THE COMMAND'S CORROBORATED PEAK P (protocol minor
+      ## `CorroboratedPeakMinor`): the second-largest tree peak among its
+      ## last runs that ran to their own end, defined once three are
+      ## recorded. What its learned cap and admission figure are computed
+      ## from; a launcher compares it with an expected peak the request
+      ## declared and says when they disagree. 0 when the command has no P,
+      ## toward a client below the minor, and from a daemon below it.
 
   FinishMemoryCap* = object
     ## What a launcher that enforced or measured a cap reports with the

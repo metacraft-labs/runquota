@@ -19,7 +19,7 @@
 import runquota_core/memory_cap
 import runquota_persistence/types
 import runquota_protocol/types as protocolTypes
-from runquota_protocol import WarnFirstMinor
+from runquota_protocol import WarnFirstMinor, CorroboratedPeakMinor
 
 const DeclarationScope* = "declared:"
   ## The estimate-table scope that holds GROWTH DECLARATIONS
@@ -66,33 +66,36 @@ proc effectiveFactorMilli*(configured: uint32): uint32 =
   ## non-zero value here is always at least `MinMemoryCapFactorMilli`.
   if configured == 0'u32: DefaultMemoryCapFactorMilli else: configured
 
-proc grantMemoryCap*(maxPeakBytes, declaredBytes, budgetBytes,
+proc grantMemoryCap*(corroboratedPeakBytes, declaredBytes, budgetBytes,
                      othersBytes: uint64; factorMilli: uint32;
-                     recordedFinishes = MinLearnedCapFinishes;
+                     maxPeakBytes = 0'u64;
                      maxPeakUnixMillis = 0'u64;
                      maxPeakSession = "";
                      stateDependentPeak = false): GrantMemoryCap =
   ## The cap of a host lease with a memory dimension, from the command's
-  ## largest successful peak (M), its declared cap (D), the target machine's
-  ## memory budget (B) and what admission keeps from this lease on that
-  ## machine at the grant (H): the memory every OTHER lease there holds, plus
-  ## the reserved memory of every other class that the class does not hold
-  ## (the same figure admission charges it, `protectedFrom` in the daemon):
+  ## corroborated peak (P, `corroboratedPeakBytes`), its declared cap (D),
+  ## the target machine's memory budget (B) and what admission keeps from
+  ## this lease on that machine at the grant (H): the memory every OTHER
+  ## lease there holds, plus the reserved memory of every other class that
+  ## the class does not hold (the same figure admission charges it,
+  ## `protectedFrom` in the daemon). The command's largest successful peak
+  ## (M, `maxPeakBytes`) and where it came from are reported in the grant
+  ## and bound nothing (since 2026-12-10; before, the cap was f × M):
   ##
-  ## * M > 0 and at least `MinLearnedCapFinishes` finishes recorded:
-  ##   min(B, max(⌈f × M⌉, 1 GiB, D)), basis `learned`, or `declared` when D
-  ##   is the larger. The 1 GiB floor (`MinLearnedMemoryCapBytes`) and the
-  ##   finish count keep a peak from a run that did no work (an incremental
+  ## * P > 0: min(B, max(⌈f × P⌉, 1 GiB, D)), basis `learned`, or
+  ##   `declared` when D is the larger. P is defined only once three runs
+  ##   of the command corroborate it (`corroboratedPeakBytes`), so no single
+  ##   run, an outlier or one that did no work, sets a cap; the 1 GiB floor
+  ##   (`MinLearnedMemoryCapBytes`) keeps several no-op runs (an incremental
   ##   compiler finding everything fresh) from capping the next real one;
-  ## * M > 0 with fewer finishes recorded: as if M were 0, below;
   ## * a lease whose request said its peak depends on state outside the
-  ##   command (`stateDependentPeak`, `StateDependentPeakBit`): as if M were
-  ##   0, below, however many finishes are recorded. Arming and the floor
-  ##   cannot settle such a command: an up-to-date cargo run peaks at 25 MiB
-  ##   and the next one that compiles at 1.3 GiB, so after three no-op
-  ##   finishes even the 1 GiB floor kills it. Only the client knows its
-  ##   command keeps state between runs, so it is the client that says so;
-  ## * M = 0, D > 0: min(B, max(D, B − H)), basis `declared` when D is the
+  ##   command (`stateDependentPeak`, `StateDependentPeakBit`): as if P were
+  ##   0, below. Corroboration and the floor cannot settle such a command:
+  ##   an up-to-date cargo run peaks at 25 MiB and the next one that
+  ##   compiles at 1.3 GiB, so after three no-op runs even the 1 GiB floor
+  ##   kills it. Only the client knows its command keeps state between
+  ##   runs, so it is the client that says so;
+  ## * P = 0, D > 0: min(B, max(D, B − H)), basis `declared` when D is the
   ##   larger and `budget` otherwise -- a declaration only ever raises a cap;
   ## * otherwise B − H, basis `budget`: the memory admission had not promised
   ##   to anyone else, another lease or another class's reservation, when
@@ -115,13 +118,14 @@ proc grantMemoryCap*(maxPeakBytes, declaredBytes, budgetBytes,
     factorMilli: factor, budgetBytes: budgetBytes,
     provenanceKnown: maxPeakUnixMillis > 0'u64,
     previousMaxUnixMillis: maxPeakUnixMillis,
-    previousMaxSession: maxPeakSession)
-  # `previousMaxBytes` above still reports M for a state-dependent lease:
-  # the report and the inspection output name the largest successful peak
-  # even where it is not used as a bound.
-  if maxPeakBytes > 0'u64 and recordedFinishes >= MinLearnedCapFinishes and
-      not stateDependentPeak:
-    let learned = max(learnedCapBytes(maxPeakBytes, factor), MinLearnedMemoryCapBytes)
+    previousMaxSession: maxPeakSession,
+    corroboratedPeakBytes: corroboratedPeakBytes)
+  # `previousMaxBytes` and `corroboratedPeakBytes` above are reported for a
+  # state-dependent lease too: the report and the inspection output name
+  # them even where they are not used as a bound.
+  if corroboratedPeakBytes > 0'u64 and not stateDependentPeak:
+    let learned = max(learnedCapBytes(corroboratedPeakBytes, factor),
+      MinLearnedMemoryCapBytes)
     if declaredBytes > learned:
       result.capBytes = min(budgetBytes, declaredBytes)
       result.basis = mcbDeclared
@@ -146,13 +150,18 @@ proc grantMemoryCap*(maxPeakBytes, declaredBytes, budgetBytes,
 proc capForClientMinor*(cap: GrantMemoryCap; clientMinor: uint16):
     GrantMemoryCap =
   ## The cap block a client that announced `clientMinor` is sent, as far as
-  ## the kill figure goes (`WarnFirstMinor`). A client below the minor kills
+  ## the kill figure (`WarnFirstMinor`) and the corroborated peak
+  ## (`CorroboratedPeakMinor`) go. A client below `WarnFirstMinor` kills
   ## at the cap it is given, so a `learned` or `declared` cap with a kill
   ## figure goes to it as that figure with basis `budget`: it then kills
   ## only where a current client would, never warns, and its measured
   ## successes still raise M (the learned figures do not depend on the
-  ## basis of a clean finish). Every other block goes as it is.
+  ## basis of a clean finish). A client below `CorroboratedPeakMinor`
+  ## would refuse the bytes of P after the block, so it is sent none.
+  ## Every other block goes as it is.
   result = cap
+  if clientMinor < CorroboratedPeakMinor:
+    result.corroboratedPeakBytes = 0'u64
   if clientMinor < WarnFirstMinor and cap.known and cap.killBytes > 0'u64:
     result.capBytes = cap.killBytes
     result.basis = mcbBudget
@@ -166,95 +175,158 @@ proc finishBreachesCap*(finish: LeaseFinishedMessage): bool =
 proc doubledFor(peakBytes, leaseMemoryBytes: uint64): uint64 =
   saturatingMul(max(peakBytes, leaseMemoryBytes), 2'u64)
 
+proc withQuarter(bytes: uint64): uint64 =
+  ## 1.25 × `bytes`, saturating, and never below `bytes` itself.
+  max(bytes, saturatingMul(bytes, 125'u64) div 100'u64)
+
+proc corroboratedPeakBytes*(window: openArray[uint64]): uint64 =
+  ## THE CORROBORATED PEAK P of a peak window: its SECOND-LARGEST entry,
+  ## defined only once it holds `MinLearnedCapFinishes` (3) peaks; 0
+  ## before. One run alone can never set it: it takes two runs at a level.
+  ## With 8 peaks it is about the 88th percentile; with 3, the middle one.
+  if window.len < int(MinLearnedCapFinishes):
+    return 0'u64
+  var largest, second = 0'u64
+  for peak in window:
+    if peak >= largest:
+      second = largest
+      largest = peak
+    elif peak > second:
+      second = peak
+  second
+
+proc corroboratedPeakBytes*(row: LearnedEstimateRow): uint64 =
+  ## The row's P (`corroboratedPeakBytes` over its `peakWindow`).
+  corroboratedPeakBytes(row.peakWindow)
+
+proc corroboratedAdmissionBytes*(row: LearnedEstimateRow): uint64 =
+  ## THE LEARNED ADMISSION FIGURE (the row's conservative figure) under
+  ## corroboration: 1.25 × P, or 0 when the row has no P. When at least two
+  ## of the command's recent finishes (`recentFinishes`, the last
+  ## `PeakWindowSize`) were memory kills, it is at least 2 × max(the larger
+  ## kill's peak, the memory the killed lease held). One kill alone is
+  ## recorded and raises nothing: the host may have been short for reasons
+  ## of its own, and a kill corroborated by another kill is evidence.
+  result = withQuarter(corroboratedPeakBytes(row))
+  var kills = 0
+  var killFigure = 0'u64
+  for finish in row.recentFinishes:
+    if finish.kind == mfMemoryKill:
+      inc kills
+      killFigure = max(killFigure,
+        doubledFor(finish.peakBytes, finish.leaseMemoryBytes))
+  if kills >= 2:
+    result = max(result, killFigure)
+
+proc grantMemoryCapFor*(row: LearnedEstimateRow; declaredBytes, budgetBytes,
+                        othersBytes: uint64; factorMilli: uint32;
+                        stateDependentPeak = false): GrantMemoryCap =
+  ## `grantMemoryCap` from a command's learned row: its P, its M and M's
+  ## provenance.
+  grantMemoryCap(corroboratedPeakBytes(row), declaredBytes, budgetBytes,
+    othersBytes, factorMilli, row.maxObservedPeakBytes,
+    row.maxPeakUnixMillis, row.maxPeakSession, stateDependentPeak)
+
+proc memoryFinishKind(finish: LeaseFinishedMessage): MemoryFinishKind =
+  ## How a finish ended as far as the command's memory goes. A tree that
+  ## ran to its own end (succeeded, failed by its exit status, crashed, or
+  ## ran on past a warning) is a run of the command. A tree stopped for
+  ## memory by something other than a cap of its own (an OOM kill; a kill
+  ## or a refused allocation at the kill figure, which the launcher reports
+  ## as a breach of a `budget` cap) is a memory kill. Anything else stopped
+  ## it (a timeout, a cancellation, a failed launch, or its own learned,
+  ## declared or per-run cap) and says nothing about either.
+  let capBlock = finish.memoryCap
+  let budget = capBlock.present and capBlock.basis == mcbBudget
+  case finish.finish.kind
+  of lfOomKilled:
+    mfMemoryKill
+  of lfCapExceeded:
+    if budget: mfMemoryKill else: mfStopped
+  of lfTimedOut, lfCancelled, lfLaunchFailed:
+    mfStopped
+  of lfSucceeded, lfFailed, lfCrashed:
+    if capBlock.present and capBlock.capReached:
+      if budget: mfMemoryKill else: mfStopped
+    else:
+      mfRanToEnd
+
+proc keepNewest[T](items: var seq[T]; item: T) =
+  ## Append `item`, keeping at most `PeakWindowSize` of the newest.
+  items.add(item)
+  while items.len > PeakWindowSize:
+    items.delete(0)
+
 proc learnFromFinish*(row: var LearnedEstimateRow; finish: LeaseFinishedMessage;
                       observedPeakBytes, leaseMemoryBytes,
                       nowMillis: uint64; sessionName = ""): bool =
   ## Fold one finish into the command's learned row. Returns false when the
   ## finish teaches nothing and the row must not be written (no peak was
-  ## observed and nothing was breached): a row is never created out of a
-  ## finish that carried no figure.
+  ## observed, nothing was breached, and it was not an OOM kill): a row is
+  ## never created out of a finish that carried no figure.
   ##
-  ## THE RULES (each one is a sentence of the memory-cap design, in order):
+  ## CORROBORATION (since 2026-12-10): no learned figure rests on one run.
   ##
-  ## 1. A BREACH DOES NOT CHANGE M. A cap-exceeded finish, or a block
-  ##    flagged `capReached` or `exceededAdvisory`, of basis `learned`,
-  ##    `declared`, `run-size` or `run-lifted`, leaves M alone: exceeding the
-  ##    cap is an issue to report, and learning it would make the next cap
-  ##    follow the regression. The row records the outcome and the breach's
-  ##    cap, peak and time, so the report can say what was exceeded and
-  ##    when. A tree that passed its cap and RAN ON (`exceededAdvisory`
-  ##    without a kill: a warning under warn-first, or an advisory breach)
-  ##    raises the conservative figure to 1.25 × its peak, since admission
-  ##    must charge what it used (amended 2026-12-08).
-  ## 2. A BREACH OF A `budget` CAP THAT STOPPED THE TREE (a cap kill or a
-  ##    `capReached` block; one that only warned takes rule 1's 1.25 ×) is
-  ##    not a regression -- the command has no recorded maximum and the host
-  ##    was short -- so it is treated as an outside kill: the conservative figure becomes max(current, 2 ×
-  ##    max(peak, the lease's memory)), so the next run waits for more room;
-  ##    M is unchanged and the breach is recorded.
-  ## 3. AN `lfOomKilled` FINISH raises the admission figure only: max(current,
-  ##    2 × max(peak, the lease's memory)); M never changes.
-  ## 4. ANY OTHER FINISH sets the conservative figure to max(1.25 × peak,
-  ##    current).
-  ## 5. ONLY A MEASURED SUCCESS RAISES M: max(M, the block's tree peak) for an
-  ##    `lfSucceeded` finish whose block is present and flags no breach. A
-  ##    peak from `ru_maxrss` or tree sampling never feeds M: those are lower
-  ##    bounds of another mechanism, and a cap computed from one would kill a
-  ##    healthy tree whose memory is spread over several processes.
-  ##
-  ## The conservative figure never decreases, as before.
+  ## 1. THE PEAK WINDOW. A finish that ran to its own end (`mfRanToEnd`:
+  ##    succeeded, failed by exit status, crashed, or ran on past a
+  ##    warning) adds its peak to the row's window of the last
+  ##    `PeakWindowSize`: the memory-cap block's tree peak when the block
+  ##    is present, else the observed peak. Every finish is also recorded
+  ##    among the last `PeakWindowSize` finishes (`recentFinishes`), a
+  ##    memory kill with its peak and its lease's memory.
+  ## 2. THE ADMISSION FIGURE is recomputed on every finish
+  ##    (`corroboratedAdmissionBytes`): 1.25 × P, the window's
+  ##    second-largest peak once it holds three, and 0 without P. So it
+  ##    falls when the command's runs shrink, and an outlier never raises
+  ##    it. Two memory kills among the recent finishes raise it to 2 ×
+  ##    max(the larger kill's peak, the lease's memory); one does not.
+  ##    A row learned before the window has none until this finish, which
+  ##    recomputes its figure under these rules.
+  ## 3. A BREACH IS RECORDED: a cap-exceeded finish, or a block flagged
+  ##    `capReached` or `exceededAdvisory`, records the outcome and the
+  ##    breach's cap, peak and time, so the report can say what was
+  ##    exceeded and when. It never changes M.
+  ## 4. ONLY A MEASURED SUCCESS RAISES M: max(M, the block's tree peak) for
+  ##    an `lfSucceeded` finish whose block is present and flags no breach.
+  ##    A peak from `ru_maxrss` or tree sampling never feeds M: those are
+  ##    lower bounds of another mechanism. M is reported; it no longer sets
+  ##    the cap, which is computed from P (`grantMemoryCap`).
   let capBlock = finish.memoryCap
   let breach = finishBreachesCap(finish)
   let measuredSuccess = finish.finish.kind == lfSucceeded and
     capBlock.present and not breach
+  # AN OOM KILL ALWAYS TEACHES: it counts toward the two-kill rule, and
+  # its figure is max(peak, the lease's memory), which a launcher that
+  # measured nothing (peak 0) still leaves meaningful.
   if observedPeakBytes == 0'u64 and not breach and
-      not (measuredSuccess and capBlock.treePeakBytes > 0'u64):
+      not (measuredSuccess and capBlock.treePeakBytes > 0'u64) and
+      finish.finish.kind != lfOomKilled:
     return false
   row.sampleCount += 1'u32
   row.lastOutcome = uint32(ord(finish.finish.kind))
   row.updatedUnixMillis = nowMillis
+  # The peak the cap's own mechanism measured, when the launcher sent one.
+  let treePeak =
+    if capBlock.present and capBlock.treePeakBytes > 0'u64: capBlock.treePeakBytes
+    else: observedPeakBytes
   if breach:
-    # The peak that passed the cap is the one the cap's own mechanism
-    # measured; a launcher that sent no block (impossible for a cap kill,
-    # which the decoder refuses without one) leaves the observed peak.
-    let breachPeak =
-      if capBlock.present and capBlock.treePeakBytes > 0'u64: capBlock.treePeakBytes
-      else: observedPeakBytes
     row.lastBreachCapBytes = capBlock.capBytes
-    row.lastBreachPeakBytes = breachPeak
+    row.lastBreachPeakBytes = treePeak
     row.lastBreachUnixMillis = nowMillis
-    # A `budget` block with `capReached` is a tree held at the memory not
-    # promised to others (an allocation refused there): the host was short,
-    # so it doubles below. Any other block flagged `exceededAdvisory`
-    # whose tree was not killed ran on.
-    let ranOn = capBlock.exceededAdvisory and
-      finish.finish.kind != lfCapExceeded and
-      not (capBlock.basis == mcbBudget and capBlock.capReached)
-    if ranOn:
-      # A TREE THAT PASSED ITS CAP AND RAN ON (a warning in kill mode, or
-      # an advisory breach, of any basis) used that memory: admission must
-      # charge it, or a command that keeps warning is admitted at its old
-      # size while it runs at the new one. M stays: the breach is still
-      # not learned as the command's size. Checked BEFORE the budget rule:
-      # doubling is for a tree the host's shortage stopped, and nothing
-      # stopped this one (clarified 2026-12-09; doubling an advisory
-      # `budget` breach made one key's admission figure 97% of a host).
-      let scaled = saturatingMul(breachPeak, 125'u64) div 100'u64
-      row.conservativeMemoryBytes = max(row.conservativeMemoryBytes,
-        max(breachPeak, scaled))
-    elif capBlock.basis == mcbBudget:
-      row.conservativeMemoryBytes = max(row.conservativeMemoryBytes,
-        doubledFor(breachPeak, leaseMemoryBytes))
-    return true
-  if observedPeakBytes > 0'u64:
-    row.recentPeakMemoryBytes = observedPeakBytes
-  if finish.finish.kind == lfOomKilled:
-    row.conservativeMemoryBytes = max(row.conservativeMemoryBytes,
-      doubledFor(observedPeakBytes, leaseMemoryBytes))
   elif observedPeakBytes > 0'u64:
-    let scaled = saturatingMul(observedPeakBytes, 125'u64) div 100'u64
-    row.conservativeMemoryBytes = max(row.conservativeMemoryBytes,
-      max(observedPeakBytes, scaled))
+    row.recentPeakMemoryBytes = observedPeakBytes
+  let kind = memoryFinishKind(finish)
+  case kind
+  of mfRanToEnd:
+    if treePeak > 0'u64:
+      row.peakWindow.keepNewest(treePeak)
+    row.recentFinishes.keepNewest(MemoryFinish(kind: mfRanToEnd))
+  of mfMemoryKill:
+    row.recentFinishes.keepNewest(MemoryFinish(kind: mfMemoryKill,
+      peakBytes: treePeak, leaseMemoryBytes: leaseMemoryBytes))
+  of mfStopped:
+    row.recentFinishes.keepNewest(MemoryFinish(kind: mfStopped))
+  row.conservativeMemoryBytes = corroboratedAdmissionBytes(row)
   if measuredSuccess:
     if capBlock.treePeakBytes > row.maxObservedPeakBytes:
       # where the new maximum came from (CapProvenanceMinor)

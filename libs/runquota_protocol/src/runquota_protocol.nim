@@ -24,7 +24,11 @@ const ClassSocketsServed* = defined(linux)
   ## each platform has to be shown to do before its daemon relies on it.
   ## Until then a daemon elsewhere announces `ClassesMinor` and keeps that
   ## minor's behaviour (the class block accepted on its one socket).
-const RqspProtocolMinor* = (when ClassSocketsServed: 29'u16 else: 29'u16)
+const RqspProtocolMinor* = (when ClassSocketsServed: 30'u16 else: 30'u16)
+  ## MINOR 30 (`CorroboratedPeakMinor`) ON BOTH ARMS: a grant carries the
+  ## command's corroborated peak, which a launcher compares with a declared
+  ## expected peak, on every platform.
+  ##
   ## MINOR 29 (`FleetBackfillMinor`) ON BOTH ARMS: a host administrator may
   ## have the daemon journal its host's rows since a date, on every
   ## platform.
@@ -456,6 +460,19 @@ const WarnFirstMinor* = 28'u16
   ## `learned` or `declared` block without the bit (an older daemon) kills
   ## only past the machine's budget. Numbered when it landed, as the next
   ## free minor.
+const CorroboratedPeakMinor* = 30'u16
+  ## The first daemon minor that SENDS THE COMMAND'S CORROBORATED PEAK P in
+  ## a grant: a cap block flagged `DecisionCorroboratedPeakBit` is followed
+  ## (after the kill figure, when that is flagged too) by P as a u64. P is
+  ## the second-largest peak of the command's recent runs that ran to their
+  ## own end, defined once three are recorded; the learned cap and the
+  ## admission figure are computed from it. A launcher whose request
+  ## declared an expected peak compares the two and says, before the
+  ## command starts, when the declaration is far under or far over P.
+  ## Daemon to client, gated as `WarnFirstMinor` is: the daemon sets the
+  ## bit only on a connection whose client announced this minor, and only
+  ## when the command has a P. A client reading no bit has P = 0 and says
+  ## nothing. Numbered when it landed, as the next free minor.
 const ClientMinorToken* = "rqsp-minor="
   ## The `Hello.desiredCapabilities` token by which a client announces the
   ## protocol minor it decodes (`rqsp-minor=14`): what lets a daemon add
@@ -986,6 +1003,10 @@ const DecisionCapProvenanceBit = 4'u32
 const DecisionCapKillBit = 8'u32
   ## Bit 3 of a decision's flags (`WarnFirstMinor`): its cap block is
   ## followed by the kill figure, after the provenance when bit 2 is set.
+const DecisionCorroboratedPeakBit = 16'u32
+  ## Bit 4 of a decision's flags (`CorroboratedPeakMinor`): its cap block is
+  ## followed by the command's corroborated peak, after the kill figure when
+  ## bit 3 is set.
 const DecisionMemoryCapBit = 2'u32
   ## Bit 1 of a decision's flags (`MemoryCapMinor`): the decision carries a
   ## memory-cap block, which follows the flags (after the flags word of
@@ -1021,6 +1042,13 @@ proc readCapKill(r: var BinaryReader; cap: var GrantMemoryCap): bool =
   ## present, so 0 bytes spell no grant.
   if not r.readU64(cap.killBytes): return false
   cap.killBytes > 0'u64
+
+proc readCorroboratedPeak(r: var BinaryReader; cap: var GrantMemoryCap): bool =
+  ## After the cap block (and the provenance and the kill figure), when
+  ## flagged `DecisionCorroboratedPeakBit`. A P of 0 is not one: the bit
+  ## says P is present, so 0 bytes spell no grant.
+  if not r.readU64(cap.corroboratedPeakBytes): return false
+  cap.corroboratedPeakBytes > 0'u64
 
 proc readGrantMemoryCap(r: var BinaryReader; cap: var GrantMemoryCap): bool =
   ## Structural, plus the one fact about the bytes a client must be able to
@@ -1452,6 +1480,9 @@ proc encodeLeaseDecisionBatch*(msg: LeaseDecisionBatchMessage): string =
         flags = flags or DecisionCapProvenanceBit
       if decision.memoryCap.known and decision.memoryCap.killBytes > 0'u64:
         flags = flags or DecisionCapKillBit
+      if decision.memoryCap.known and
+          decision.memoryCap.corroboratedPeakBytes > 0'u64:
+        flags = flags or DecisionCorroboratedPeakBit
       w.writeU32(flags)
     for decision in msg.decisions:
       if decision.memoryCap.known:
@@ -1460,6 +1491,8 @@ proc encodeLeaseDecisionBatch*(msg: LeaseDecisionBatchMessage): string =
           w.writeCapProvenance(decision.memoryCap)
         if decision.memoryCap.killBytes > 0'u64:
           w.writeU64(decision.memoryCap.killBytes)
+        if decision.memoryCap.corroboratedPeakBytes > 0'u64:
+          w.writeU64(decision.memoryCap.corroboratedPeakBytes)
   w.data
 
 proc decodeLeaseDecisionBatch*(payload: string;
@@ -1495,18 +1528,20 @@ proc decodeLeaseDecisionBatch*(payload: string;
     # One entry per decision or the block is malformed: which decision a
     # flag belongs to must not be guesswork.
     if flagsCount != count: return false
-    var capped: seq[(int, bool, bool)] = @[]
+    var capped: seq[(int, bool, bool, bool)] = @[]
     for i in 0 ..< decisions.len:
       var flags: uint32
       if not r.readU32(flags): return false
       decisions[i].reclaimed = (flags and DecisionReclaimedBit) != 0'u32
       if (flags and DecisionMemoryCapBit) != 0'u32:
         capped.add((i, (flags and DecisionCapProvenanceBit) != 0'u32,
-          (flags and DecisionCapKillBit) != 0'u32))
-    for (i, provenance, kill) in capped:
+          (flags and DecisionCapKillBit) != 0'u32,
+          (flags and DecisionCorroboratedPeakBit) != 0'u32))
+    for (i, provenance, kill, peak) in capped:
       if not r.readGrantMemoryCap(decisions[i].memoryCap): return false
       if provenance and not r.readCapProvenance(decisions[i].memoryCap): return false
       if kill and not r.readCapKill(decisions[i].memoryCap): return false
+      if peak and not r.readCorroboratedPeak(decisions[i].memoryCap): return false
   if r.remaining != 0: return false
   msg = LeaseDecisionBatchMessage(sessionId: sessionId(sessionRaw),
       decisions: decisions)
@@ -1540,6 +1575,8 @@ proc encodeLeaseGranted*(msg: LeaseGrantedMessage): string =
     flags = flags or DecisionCapProvenanceBit
   if msg.memoryCap.known and msg.memoryCap.killBytes > 0'u64:
     flags = flags or DecisionCapKillBit
+  if msg.memoryCap.known and msg.memoryCap.corroboratedPeakBytes > 0'u64:
+    flags = flags or DecisionCorroboratedPeakBit
   if flags != 0'u32:
     w.writeU32(flags)
   if msg.memoryCap.known:
@@ -1548,6 +1585,8 @@ proc encodeLeaseGranted*(msg: LeaseGrantedMessage): string =
       w.writeCapProvenance(msg.memoryCap)
     if msg.memoryCap.killBytes > 0'u64:
       w.writeU64(msg.memoryCap.killBytes)
+    if msg.memoryCap.corroboratedPeakBytes > 0'u64:
+      w.writeU64(msg.memoryCap.corroboratedPeakBytes)
   w.data
 
 proc decodeLeaseGranted*(payload: string; msg: var LeaseGrantedMessage): bool =
@@ -1568,6 +1607,8 @@ proc decodeLeaseGranted*(payload: string; msg: var LeaseGrantedMessage): bool =
           not r.readCapProvenance(memoryCap): return false
       if (flags and DecisionCapKillBit) != 0'u32 and
           not r.readCapKill(memoryCap): return false
+      if (flags and DecisionCorroboratedPeakBit) != 0'u32 and
+          not r.readCorroboratedPeak(memoryCap): return false
   if r.remaining != 0: return false
   msg = LeaseGrantedMessage(
     sessionId: sessionId(sessionRaw),
