@@ -34,7 +34,7 @@
 ## shows the hint did not arrive. Nothing else is mocked: the built
 ## `runquotad`, a real socket, the real client library.
 ##
-## The rule's learned-row half (a key with history ignores the hint) is
+## The rule's learned-row half (the hint sizes a key with history too) is
 ## covered end to end by `t_run_command` and unit by
 ## `libs/runquota_daemon/tests/t_expected_memory_hint.nim`.
 

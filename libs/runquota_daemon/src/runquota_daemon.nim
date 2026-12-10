@@ -5529,16 +5529,16 @@ proc effectiveResources(daemon: RunQuotaDaemon; sessionId: SessionId;
   ## "none was supplied" has to be a statable fact for the rule above to
   ## be a rule at all.
   ##
-  ## THE EXPECTED PEAK (`ExpectedMemoryMinor`) is a hint for the second
-  ## branch only, and only while the command has NO LEARNED MEMORY FIGURE
-  ## (no row, or a row whose figure is still zero, in the session's scope;
-  ## a request with no command stats id has no key and so never has one).
-  ## Then the effective memory is the larger of the reservation and the
-  ## hint, and ``expectedApplied`` says whether the hint was the larger.
-  ## Once a learned figure exists the hint plays no part, whether it is
-  ## larger or smaller than that figure: RunQuota trusts its own
-  ## measurements over a client's expectation, and this is what keeps a
-  ## hint from lowering or inflating a learned figure. Unlike the learned
+  ## THE EXPECTED PEAK (`ExpectedMemoryMinor`) is the client's explicit
+  ## statement of this run's peak, for the second branch: when it is sent,
+  ## the effective memory is the larger of the reservation and it, WHETHER
+  ## OR NOT the command has a learned memory figure, and
+  ## ``expectedApplied`` says whether it was the larger. A learned figure
+  ## for a key may come from unlike runs pooled under it, and the caller's
+  ## statement about this run wins for admission (operator decision,
+  ## 2026-12-10; before it, the hint was ignored once the key had a
+  ## learned figure). The learned row is untouched, and the learned
+  ## figure still sets the memory cap, so a run past it is warned. Unlike the learned
   ## figure it is not capped at the machine budget: like an estimate it is
   ## the client's own statement, and one no machine can hold is refused by
   ## `possible`, which names the amounts.
@@ -5547,6 +5547,11 @@ proc effectiveResources(daemon: RunQuotaDaemon; sessionId: SessionId;
   if estimate.supplied:
     result.memory = bytes(estimate.memoryBytes)
     return
+  if expected.present:
+    if expected.bytes > result.memory.value:
+      result.memory = bytes(expected.bytes)
+      expectedApplied = true
+    return
   var learned = 0'u64
   if commandStatsId.len > 0 and daemon.sessions.hasKey(sessionId.value):
     let scope = daemon.sessions[sessionId.value].sessionScope()
@@ -5554,10 +5559,6 @@ proc effectiveResources(daemon: RunQuotaDaemon; sessionId: SessionId;
     if daemon.estimates.hasKey(key):
       learned = daemon.estimates[key].conservativeMemoryBytes
   if learned == 0'u64:
-    # No history: the hint, when it is larger than the reservation.
-    if expected.present and expected.bytes > result.memory.value:
-      result.memory = bytes(expected.bytes)
-      expectedApplied = true
     return
   block:
     # A learned figure is capped at the target machine's memory budget. The

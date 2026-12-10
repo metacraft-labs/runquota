@@ -297,12 +297,13 @@ type
 
   ExpectedMemory* = object
     ## The memory the client EXPECTS the work to peak at, for a command
-    ## RunQuota has not yet measured (`ExpectedMemoryMinor`). Unlike a
-    ## `ClientEstimate`, it is a hint the daemon's own measurements outrank:
-    ## when no estimate is supplied it sizes admission (the larger of it and
-    ## the reservation) only while the request's command stats id has no
-    ## learned memory figure, and is ignored once it has one. It is never a
-    ## memory cap and never written into the learned table.
+    ## RunQuota has not yet measured (`ExpectedMemoryMinor`). When no
+    ## estimate is supplied it sizes admission (the larger of it and the
+    ## reservation), whether or not the request's command stats id has a
+    ## learned memory figure: the caller's statement about this run wins
+    ## over a figure learned from other runs (since 2026-12-10). It is never
+    ## a memory cap and never written into the learned table; the learned
+    ## figure still sets the cap.
     ##
     ## ``present`` is a separate field rather than "zero means absent" for
     ## the reason `ClientEstimate.supplied` is: "no hint was sent" must be

@@ -488,8 +488,8 @@ when defined(posix):
         if row["command_stats_id"].getStr() == statsKey:
           return row["conservative_memory_bytes"].getBiggestInt()
 
-    test "--expect-mem sizes a key with no history, and the learned " &
-        "figure governs once there is one":
+    test "--expect-mem sizes a key with no history, and still sizes it " &
+        "once the key has a learned figure":
       const Key = "test/expect-mem-fresh"
       const Hint = 3'u64 * 1024'u64 * 1024'u64 * 1024'u64
       const Reservation = 128 * 1024 * 1024
@@ -498,8 +498,8 @@ when defined(posix):
       # THE FIRST RUN: no learned row, so the hint is the effective memory.
       # The command also holds ~300 MB in one process (`tail` keeps the
       # whole newline-free stream as its last line), so the row the run
-      # teaches is above the 128 MiB reservation and the second run below
-      # shows a LEARNED figure, not the reservation, winning over the hint.
+      # teaches is above the 128 MiB reservation, and the second run below
+      # shows the hint winning over that learned figure.
       let first = runq(baseEnv,
         ["run", "--expect-mem", "3G", "--stats-key", Key, "--",
          "sh", "-c", rq & " leases --json; " &
@@ -514,8 +514,11 @@ when defined(posix):
         check fresh["expected_memory_bytes"].getBiggestInt() ==
           BiggestInt(Hint)
         check fresh["expected_memory_applied"].getBool()
-      # THE SECOND RUN: the key now has a learned row, and a hint larger than
-      # it is ignored: the reservation raised by the learned figure governs.
+      # THE SECOND RUN: the key now has a learned row, and the hint still
+      # sizes admission (operator decision 2026-12-10: an explicit
+      # declaration wins over the learned figure; the learned figure keeps
+      # setting the cap). Mutation: the old "ignored once the key has
+      # history" admits at the learned figure.
       let learned = learnedMemoryOf(Key)
       checkpoint "learned conservative_memory_bytes: " & $learned
       check learned > 0
@@ -528,10 +531,10 @@ when defined(posix):
       check not known.isNil
       if not known.isNil:
         check known["resources"]["memory_bytes"].getBiggestInt() ==
-          max(BiggestInt(Reservation), learned)
+          BiggestInt(5'u64 * Hint div 3'u64)
         check known["expected_memory_bytes"].getBiggestInt() ==
           BiggestInt(5'u64 * Hint div 3'u64)
-        check not known["expected_memory_applied"].getBool()
+        check known["expected_memory_applied"].getBool()
 
     test "without --expect-mem a lease records no expected peak":
       let rq = quoteShell(cliPath())
