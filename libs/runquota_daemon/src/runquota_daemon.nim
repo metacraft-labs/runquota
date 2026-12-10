@@ -2661,6 +2661,192 @@ proc fitsNow(daemon: RunQuotaDaemon; resources: ResourceVector;
       return false
   true
 
+proc minimumResources(lease: LeaseRow): ResourceVector
+
+proc fitsBackfillRoom(daemon: RunQuotaDaemon; resources: ResourceVector;
+                      owner: string): bool =
+  ## Whether a request behind the held request (`backfillHeldId`) may take
+  ## `resources` without delaying it. Two limits, on each dimension the
+  ## held request asks for (the `starvation` rule since 2026-12-09):
+  ##
+  ## * THE ALLOWANCE: what was free when the hold began, less every grant
+  ##   made past it since, never given back. Capacity freed while the
+  ##   request is held is collected for it, never backfilled.
+  ## * THE ROOM: the budget, less everything other classes' reservations
+  ##   can keep from the held request (all their memory, all their CPU: a
+  ##   lending class takes its CPU back when it asks), less the held
+  ##   request's minimum, less what the leases granted past the hold still
+  ##   hold. So once the leases that held the capacity when it was held
+  ##   have ended, it fits.
+  ##
+  ## CPU is judged on the held request's machine and on its shared CPU
+  ## group, which other machines may share; memory and I/O slots on its
+  ## machine; named pools for its owner. Anything else is not limited.
+  ## With no hold, or a held request that is no longer queued, everything
+  ## fits.
+  let heldId = daemon.backfillHeldId
+  if heldId == 0'u64 or heldId notin daemon.leases:
+    return true
+  let held = daemon.leases[heldId]
+  if held.state != leaseStateQueued:
+    return true
+  let need = held.minimumResources()
+  let heldOwner = ownerKeyOf(held.peer)
+  var heldMachine, machine: MachineCapacity
+  if not daemon.machineFor(need.resolvedMachineId(), heldMachine):
+    return true
+  let heldGroup = daemon.cpuShareGroupFor(heldMachine)
+  let hasMachine = daemon.machineFor(resources.resolvedMachineId(), machine)
+  let sameMachine = hasMachine and machine.id == heldMachine.id
+  let sameGroup = hasMachine and
+    daemon.cpuShareGroupFor(machine).id == heldGroup.id
+  # What the leases granted past the hold still hold.
+  var pastMachineCpu, pastGroupCpu, pastMemory, pastIo: uint64
+  var pastPools = initTable[string, uint64]()
+  for id in daemon.backfillGrantedPast:
+    if id notin daemon.leases:
+      continue
+    let past = daemon.leases[id]
+    if not isResourceActive(past.state):
+      continue
+    var pastOn: MachineCapacity
+    if daemon.machineFor(past.resources.resolvedMachineId(), pastOn):
+      if pastOn.id == heldMachine.id:
+        pastMachineCpu += uint64(past.resources.cpu.value)
+        pastMemory += past.resources.memory.value
+        pastIo += uint64(past.resources.ioSlots(heldMachine.ioSlots))
+      if daemon.cpuShareGroupFor(pastOn).id == heldGroup.id:
+        pastGroupCpu += uint64(past.resources.cpu.value)
+    if ownerKeyOf(past.peer) == heldOwner:
+      for demand in past.resources.namedPools:
+        pastPools[demand.name] = pastPools.getOrDefault(demand.name, 0'u64) +
+          uint64(demand.units)
+  # Saturating: a room the minimum and the past grants already fill reads
+  # as none, never as a wrap.
+  proc room(budget, kept, needed, taken: uint64): uint64 =
+    let used = kept + needed + taken
+    if used >= budget: 0'u64 else: budget - used
+  var keptCpu, keptMemory: uint64
+  if heldMachine.id == DefaultMachineId:
+    for name, reservation in daemon.config.reservations.pairs:
+      if name != held.className:
+        keptCpu += reservation.cpuMilli
+        keptMemory += reservation.memoryBytes
+  let askCpu = uint64(resources.cpu.value)
+  if need.cpu.value > 0'u32 and askCpu > 0'u64 and (sameMachine or sameGroup):
+    if sameMachine and askCpu > room(
+        uint64(daemon.oversubscribed(heldMachine.cpuSlots.value)), keptCpu,
+        uint64(need.cpu.value), pastMachineCpu):
+      return false
+    if askCpu > room(uint64(daemon.oversubscribed(heldGroup.cpuSlots.value)),
+        keptCpu, uint64(need.cpu.value), pastGroupCpu):
+      return false
+    if askCpu > daemon.backfillAllowanceCpu:
+      return false
+  if sameMachine:
+    if need.memory.value > 0'u64 and resources.memory.value > 0'u64:
+      if resources.memory.value > room(heldMachine.memoryBytes.value,
+          keptMemory, need.memory.value, pastMemory):
+        return false
+      if resources.memory.value > daemon.backfillAllowanceMemory:
+        return false
+    let needIo = need.ioSlots(heldMachine.ioSlots)
+    let askIo = uint64(resources.ioSlots(heldMachine.ioSlots))
+    if needIo > 0'u32 and askIo > 0'u64:
+      if askIo > room(uint64(heldMachine.ioSlots), 0'u64, uint64(needIo),
+          pastIo):
+        return false
+      if askIo > daemon.backfillAllowanceIo:
+        return false
+  if owner == heldOwner:
+    for demand in need.namedPools:
+      let cap = uint64(daemon.config.poolCapFor(heldOwner, demand.name))
+      var asked = 0'u64
+      for other in resources.namedPools:
+        if other.name == demand.name:
+          asked += uint64(other.units)
+      if asked > room(cap, 0'u64, uint64(demand.units),
+          pastPools.getOrDefault(demand.name, 0'u64)):
+        return false
+  true
+
+proc clearBackfillHold(daemon: var RunQuotaDaemon) =
+  daemon.backfillHeldId = 0'u64
+  daemon.backfillGrantedPast.clear()
+  daemon.backfillAllowanceCpu = 0'u64
+  daemon.backfillAllowanceMemory = 0'u64
+  daemon.backfillAllowanceIo = 0'u64
+
+proc startBackfillHold(daemon: var RunQuotaDaemon; heldId: uint64) =
+  ## A request becomes the held request: nothing was granted past it yet,
+  ## and its allowance is what its machine has free now (less what other
+  ## classes' reservations keep from it now), LESS WHAT WAS RELEASED SINCE
+  ## THE LAST PASS. A pass runs on events, so the first pass that sees a
+  ## request starved is usually the one a release triggered; that release
+  ## happened while it was starved and is collected for it, not backfilled.
+  daemon.clearBackfillHold()
+  daemon.backfillHeldId = heldId
+  if heldId notin daemon.leases:
+    return
+  let held = daemon.leases[heldId]
+  var machine: MachineCapacity
+  if not daemon.machineFor(held.resources.resolvedMachineId(), machine):
+    return
+  var protectedCpu, protectedMemory: uint64
+  if machine.id == DefaultMachineId:
+    daemon.protectedFrom(held.className, protectedCpu, protectedMemory)
+  let usage = daemon.machineUsage.getOrDefault(machine.id, MachineUsage())
+  let before = daemon.usageAtLastPass.getOrDefault(machine.id, usage)
+  let group = daemon.cpuShareGroupFor(machine)
+  let usedGroup = uint64(daemon.cpuShareGroupUsage.getOrDefault(group.id,
+    0'u32))
+  let groupBefore = daemon.groupUsageAtLastPass.getOrDefault(group.id,
+    uint32(usedGroup))
+  proc left(budget, used: uint64): uint64 =
+    if used >= budget: 0'u64 else: budget - used
+  proc released(before, now: uint64): uint64 =
+    if before > now: before - now else: 0'u64
+  let freeCpu = min(
+    left(uint64(daemon.oversubscribed(machine.cpuSlots.value)),
+      uint64(usage.cpu) + protectedCpu),
+    left(uint64(daemon.oversubscribed(group.cpuSlots.value)),
+      usedGroup + protectedCpu))
+  let releasedCpu = max(released(uint64(before.cpu), uint64(usage.cpu)),
+    released(uint64(groupBefore), usedGroup))
+  daemon.backfillAllowanceCpu = left(freeCpu, releasedCpu)
+  daemon.backfillAllowanceMemory = left(
+    left(machine.memoryBytes.value, usage.memory + protectedMemory),
+    released(before.memory, usage.memory))
+  daemon.backfillAllowanceIo = left(
+    left(uint64(machine.ioSlots), uint64(usage.ioSlots)),
+    released(uint64(before.ioSlots), uint64(usage.ioSlots)))
+
+proc chargeBackfill(daemon: var RunQuotaDaemon; id: uint64) =
+  ## A lease granted past the hold: it counts against the room while it
+  ## holds capacity, and its grant comes off the allowance for good (CPU
+  ## when it shares the held request's CPU group, memory and I/O slots
+  ## when it is on the held request's machine).
+  daemon.backfillGrantedPast.incl(id)
+  if id notin daemon.leases or daemon.backfillHeldId notin daemon.leases:
+    return
+  let granted = daemon.leases[id].resources
+  var heldMachine, machine: MachineCapacity
+  if not daemon.machineFor(daemon.leases[daemon.backfillHeldId].resources.
+      resolvedMachineId(), heldMachine) or
+      not daemon.machineFor(granted.resolvedMachineId(), machine):
+    return
+  proc less(value, taken: uint64): uint64 =
+    if taken >= value: 0'u64 else: value - taken
+  if daemon.cpuShareGroupFor(machine).id ==
+      daemon.cpuShareGroupFor(heldMachine).id:
+    daemon.backfillAllowanceCpu = less(daemon.backfillAllowanceCpu,
+      uint64(granted.cpu.value))
+  if machine.id == heldMachine.id:
+    daemon.backfillAllowanceMemory = less(daemon.backfillAllowanceMemory,
+      granted.memory.value)
+    daemon.backfillAllowanceIo = less(daemon.backfillAllowanceIo,
+      uint64(granted.ioSlots(heldMachine.ioSlots)))
+
 proc freeCpuFor(daemon: RunQuotaDaemon; resources: ResourceVector;
                 className = ""): uint32 =
   ## The CPU a lease on `resources`' machine could still be granted now: the
@@ -7729,6 +7915,8 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
   daemon.gateHeldInLastPass = 0'u64
   daemon.gateHeldIds.clear()
   daemon.ioGateHeldIds.clear()
+  # The request `starvation` holds in this pass (0: none yet).
+  var holdThisPass = 0'u64
   while promoted < maxDecisions and plan.next(candidate):
     if not daemon.leaseFile.hasFreeSlot:
       waiting = true
@@ -7746,10 +7934,24 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
       # on a condition no grant can change.
       continue
     let minimum = lease.minimumResources()
+    # PAST A HELD REQUEST, only within its backfill room: what is granted
+    # behind it never takes what it needs (since 2026-12-09). A request ahead of it, or with no hold, is not limited.
+    let behindHold = holdThisPass != 0'u64
     let fitsLedger = daemon.fitsNow(minimum, ownerKeyOf(lease.peer),
-      className = lease.className)
+      className = lease.className) and
+      (not behindHold or daemon.fitsBackfillRoom(minimum,
+        ownerKeyOf(lease.peer)))
     let reclaimable =
-      if fitsLedger: 0'u32 else: daemon.reclaimWidth(reclaim, lease, now)
+      if fitsLedger: 0'u32
+      else:
+        let width = daemon.reclaimWidth(reclaim, lease, now)
+        var atWidth = minimum
+        atWidth.cpu = milliCpu(width)
+        if width > 0'u32 and behindHold and
+            not daemon.fitsBackfillRoom(atWidth, ownerKeyOf(lease.peer)):
+          0'u32
+        else:
+          width
     # The gate is decided BEFORE host memory, so a request it holds costs
     # no host memory sample however many passes it waits through; only the
     # one its timer lets through goes on to the memory check.
@@ -7799,6 +8001,8 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
         daemon.noteGateTimerGrant(candidate.id, now)
       let width = daemon.grantFromFree(candidate.id, minimum,
         atMinimum = daemon.closedForRange(lease, minimum, now))
+      if behindHold:
+        daemon.chargeBackfill(candidate.id)
       charged += uint64(width)
       daemon.noteGrantInPass(lease.resources.memory.value)
       plan.noteGranted(candidate.owner, uint64(width),
@@ -7827,6 +8031,8 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
         # gate on the shared timer.
         daemon.noteGateTimerGrant(candidate.id, now)
       daemon.grantQueuedLease(candidate.id, false)
+      if behindHold:
+        daemon.chargeBackfill(candidate.id)
       daemon.noteGrantInPass(lease.resources.memory.value)
       charged += uint64(width)
       inc daemon.reclaimedGranted
@@ -7839,14 +8045,31 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
       waiting = true
       if headWaiter == 0'u64:
         headWaiter = candidate.id
-      if candidate.starved:
-        # HELD FOR: it waits only for capacity, so nothing behind it is
-        # granted in this pass, and the slots that free up accumulate until
-        # it fits instead of going to a request that arrived later.
-        break
+      if candidate.starved and holdThisPass == 0'u64:
+        # HELD FOR: it waits only for capacity. The capacity that frees up
+        # accumulates for it, and a request behind it is granted only
+        # within its backfill room, so lighter work keeps moving without
+        # ever taking what it needs (`fitsBackfillRoom`; before
+        # 2026-12-09, nothing behind it was granted at all).
+        holdThisPass = candidate.id
+        if daemon.backfillHeldId != candidate.id:
+          # A new hold: leases granted past an earlier one are ordinary
+          # running work for this one, which waits for them to end.
+          daemon.startBackfillHold(candidate.id)
   if promoted >= maxDecisions:
     # The pass stopped early; what it did not reach may be waiting too.
     waiting = true
+  if daemon.backfillHeldId != 0'u64 and
+      (daemon.backfillHeldId notin daemon.leases or
+       daemon.leases[daemon.backfillHeldId].state != leaseStateQueued):
+    # The hold is over: the held request was granted or left the queue. A
+    # held request a pass did not reach, or passed over for pressure or
+    # host memory, keeps its hold, its allowance and its past grants.
+    daemon.clearBackfillHold()
+  # What each machine and CPU group held at the end of this pass: a hold
+  # that begins in the next pass collects what was released in between.
+  daemon.usageAtLastPass = daemon.machineUsage
+  daemon.groupUsageAtLastPass = daemon.cpuShareGroupUsage
   if headWaiter != 0'u64:
     daemon.narrowFor(headWaiter)
   elif not waiting:

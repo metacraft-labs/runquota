@@ -1194,6 +1194,28 @@ type
       ## Held by the CPU gate.
     ioGateHeldIds*: HashSet[uint64]
       ## Held by the I/O gate in the last pass (a request can be in both).
+    backfillHeldId*: uint64
+      ## THE HELD REQUEST of `starvation` (0: none): the first starved
+      ## request the last admission pass could not grant. Requests behind
+      ## it are granted only within its backfill room
+      ## (`fitsBackfillRoom`; the `starvation` rule since 2026-12-09).
+    backfillGrantedPast*: HashSet[uint64]
+      ## The leases granted past that hold, while it stood. What they still
+      ## hold comes off the room, so backfill never takes what the held
+      ## request needs. Cleared when the hold ends or moves to another
+      ## request.
+    backfillAllowanceCpu*: uint64
+    backfillAllowanceMemory*: uint64
+    backfillAllowanceIo*: uint64
+      ## THE BACKFILL ALLOWANCE on the held request's machine: what was free
+      ## there when the hold began, less every grant made past it since
+      ## (never given back). Capacity freed while the request is held is
+      ## COLLECTED for it, so backfill takes only what was already free.
+    usageAtLastPass*: Table[string, MachineUsage]
+    groupUsageAtLastPass*: Table[string, uint32]
+      ## Each machine's and CPU group's usage at the end of the last
+      ## admission pass: a hold that begins in a pass collects what was
+      ## released since (`startBackfillHold`).
     gateTimerGrants*: uint64
       ## Requests granted since start because they had waited
       ## `pressure-max-hold` under a closed gate.
