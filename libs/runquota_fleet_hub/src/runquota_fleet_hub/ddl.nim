@@ -287,7 +287,7 @@ proc createFleetSchema*(ch: ClickHouse; database: string;
       let failure = migrateTable(ch, database, table)
       if failure.len > 0:
         return failure & ": a migration written by hand is needed"
-    for statement in viewStatements(database) &
+    for statement in viewStatements(database, tables) &
         rollupViewStatements(database):
       discard ch.execute(statement)
     if spine != spineSchemaVersion or revision != hubSchemaRevision:
