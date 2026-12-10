@@ -402,6 +402,26 @@ for it. Under Nix the module's `fleet` option set (`enable`, `hub`,
 `tokenFile`, `hubCaFile`, `shareOwners`, `agentOwners`, `deferWhileLeased`)
 renders it.
 
+**The shipper** is `runquota fleet ship`, a short-lived process a timer
+starts every five minutes; it is not part of the daemon. The NixOS and
+nix-darwin modules define that timer wherever `fleet` is enabled
+(`services.runquotad.fleetShip.enable`, with `fleetShip.cpuAffinity` on
+NixOS to keep it on a benchmark host's housekeeping CPUs): a systemd timer
+with up to a minute of jitter, at `nice 19` and idle I/O, and a launchd
+job under `taskpolicy -b`. On Windows the package installs
+`runquota-fleet-ship-task.ps1`, which an administrator runs once to
+register the equivalent scheduled task (as `SYSTEM`, the service's
+account, at below-normal priority, running the `runquota.exe` installed
+beside the service's binary; `-Remove` deletes it). The shipper sends
+with `curl`, which the Nix modules put first on its `PATH`. Against an
+`https` hub it trusts only `hub-ca-file`, and on macOS it refuses Apple's
+`/usr/bin/curl`, which also trusts the system keychain. The shipper
+reads the hub and its backoff from the daemon, sends what the journal
+holds, and records a failure and the next attempt (five minutes, doubling
+to an hour) for its next run; `--now` ignores that wait, and
+`--backfill-since YYYY-MM-DD` first journals this host's history since
+that day.
+
 ### Memory-heavy requests
 
 The memory budget counts leases only. Memory used outside them (long-lived

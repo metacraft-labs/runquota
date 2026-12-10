@@ -159,9 +159,12 @@ foreach ($row in (Get-MsiRows -Sql "SELECT File, FileName FROM File" -Columns 2)
   if ($long -match '\|') { $long = $long.Split('|')[-1] }
   $files[$long.ToLowerInvariant()] = $row[0]
 }
-Assert-That -Condition ($files.Count -ge 3) `
-  -What "the File table carries at least the three shipped files (found $($files.Count))"
-foreach ($shipped in @('runquota.exe', 'runquotad.exe', 'LICENSE')) {
+Assert-That -Condition ($files.Count -ge 4) `
+  -What "the File table carries at least the four shipped files (found $($files.Count))"
+# The fleet shipper's scheduled-task script: the install step a host that
+# ships runs (packaging/windows/runquota-fleet-ship-task.ps1).
+foreach ($shipped in @('runquota.exe', 'runquotad.exe', 'LICENSE',
+                       'runquota-fleet-ship-task.ps1')) {
   Assert-That -Condition ($files.ContainsKey($shipped.ToLowerInvariant())) `
     -What "the File table carries $shipped"
 }

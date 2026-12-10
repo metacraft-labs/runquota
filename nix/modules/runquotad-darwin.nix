@@ -131,6 +131,29 @@ in
       description = "Additional arguments passed to `runquotad`.";
     };
 
+    fleetShip.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = cfg.hostConfig != null && cfg.hostConfig.fleet.enable;
+      defaultText = lib.literalExpression "hostConfig.fleet.enable";
+      description = ''
+        Run `runquota fleet ship` from a launchd job every 5 minutes, as the
+        daemon's account, under `taskpolicy -b` (background CPU and I/O
+        priority). On by default wherever `hostConfig.fleet` is.
+      '';
+    };
+
+    fleetShip.curl = lib.mkOption {
+      type = lib.types.package;
+      default = pkgs.curl;
+      defaultText = lib.literalExpression "pkgs.curl";
+      description = ''
+        The `curl` the shipper runs, first on the job's `PATH`. Never
+        Apple's `/usr/bin/curl`: it falls back to the system keychain when
+        a certificate fails against `--cacert`, so it does not pin the
+        hub's authority, and the shipper refuses it.
+      '';
+    };
+
     hostConfig = lib.mkOption {
       type = lib.types.nullOr hostConfigLib.optionType;
       default = null;
@@ -292,6 +315,35 @@ in
         Label = "org.metacraft-labs.runquotad";
         RunAtLoad = true;
         KeepAlive = true;
+      };
+    };
+
+    # THE FLEET SHIPPER: a short-lived process a launchd interval job starts,
+    # as the daemon's account, at background priority (docs/database.md,
+    # "Shipping to the fleet store"). launchd has no random delay; the
+    # shipper's exports are small and the hub accepts them in any order.
+    launchd.daemons.runquota-fleet-ship = lib.mkIf cfg.fleetShip.enable {
+      serviceConfig = {
+        Label = "org.metacraft-labs.runquota-fleet-ship";
+        ProgramArguments = [
+          "/usr/sbin/taskpolicy"
+          "-b"
+          "${cfg.package}/bin/runquota"
+          "fleet"
+          "ship"
+        ];
+        UserName = cfg.user;
+        GroupName = cfg.group;
+        StartInterval = 300;
+        RunAtLoad = false;
+        ProcessType = "Background";
+        LowPriorityIO = true;
+        Nice = 19;
+        EnvironmentVariables = {
+          RUNQUOTA_SOCKET = "${endpointDir}/${hostState.endpointSocketName}";
+          # launchd's default PATH finds Apple's curl, which does not pin.
+          PATH = "${cfg.fleetShip.curl}/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+        };
       };
     };
   };

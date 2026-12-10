@@ -124,6 +124,9 @@
                 services.runquotad.enable = true;
                 services.runquotad.members = [ "alice" ];
                 services.runquotad.hostConfig.memoryBytes = 25769803776;
+                # The shipper's launchd job, without a [fleet] table to
+                # imply it.
+                services.runquotad.fleetShip.enable = true;
               }
             ];
           };
@@ -638,6 +641,37 @@
                       RunAtLoad
                       ;
                   };
+                  # The fleet shipper's timer and unit (the full host config
+                  # has [fleet], which turns it on), and its launchd job.
+                  # Store paths are dropped, as below, so this EVALUATION
+                  # check demands no build.
+                  nixosShipTimer = builtins.toJSON {
+                    inherit (nixosEval.config.systemd.timers.runquota-fleet-ship) wantedBy timerConfig;
+                  };
+                  nixosShipService = builtins.toJSON (
+                    removeAttrs nixosEval.config.systemd.services.runquota-fleet-ship.serviceConfig [ "ExecStart" ]
+                  );
+                  nixosShipExecStart = builtins.unsafeDiscardStringContext nixosEval.config.systemd.services.runquota-fleet-ship.serviceConfig.ExecStart;
+                  # The shipper runs `curl` from PATH: the unit's and the
+                  # job's must carry a store curl first.
+                  nixosShipPath = builtins.unsafeDiscardStringContext nixosEval.config.systemd.services.runquota-fleet-ship.environment.PATH or "";
+                  darwinShipPath = builtins.unsafeDiscardStringContext darwinEval.config.launchd.daemons.runquota-fleet-ship.serviceConfig.EnvironmentVariables.PATH or "";
+                  darwinShip = builtins.toJSON (
+                    let
+                      job = darwinEval.config.launchd.daemons.runquota-fleet-ship.serviceConfig;
+                    in
+                    {
+                      inherit (job)
+                        Label
+                        UserName
+                        StartInterval
+                        ProcessType
+                        LowPriorityIO
+                        Nice
+                        ;
+                      args = map builtins.unsafeDiscardStringContext job.ProgramArguments;
+                    }
+                  );
                   nixosTmpfiles = builtins.toJSON nixosEval.config.systemd.tmpfiles.rules;
                   # The host budget file each module renders, which the
                   # daemon's strict reader must accept.
@@ -845,6 +879,37 @@
                     exit 1
                   fi
                   grep -F '/etc/runquota' darwin-activation
+
+                  # The fleet shipper: every 5 minutes with jitter, as the
+                  # daemon's account, at idle priority; the launchd job
+                  # under taskpolicy -b.
+                  printf '%s' "$nixosShipTimer" > ship-timer
+                  grep -F '"wantedBy":["timers.target"]' ship-timer
+                  grep -F '"OnUnitActiveSec":"5min"' ship-timer
+                  grep -F '"RandomizedDelaySec":"60s"' ship-timer
+                  printf '%s' "$nixosShipService" > ship-service
+                  grep -F '"User":"${hostState.user}"' ship-service
+                  grep -F '"Nice":19' ship-service
+                  grep -F '"IOSchedulingClass":"idle"' ship-service
+                  grep -F '"Type":"oneshot"' ship-service
+                  case "$nixosShipExecStart" in
+                    */bin/runquota\ fleet\ ship) ;;
+                    *) echo "unexpected shipper ExecStart: $nixosShipExecStart" >&2; exit 1 ;;
+                  esac
+                  case "$nixosShipPath" in
+                    /nix/store/*-curl-*/bin:*) ;;
+                    *) echo "the shipper unit's PATH has no store curl first: $nixosShipPath" >&2; exit 1 ;;
+                  esac
+                  case "$darwinShipPath" in
+                    /nix/store/*-curl-*/bin:*) ;;
+                    *) echo "the shipper job's PATH has no store curl first: $darwinShipPath" >&2; exit 1 ;;
+                  esac
+                  printf '%s' "$darwinShip" > darwin-ship
+                  grep -F '"StartInterval":300' darwin-ship
+                  grep -F '"ProcessType":"Background"' darwin-ship
+                  grep -F '"UserName":"${hostState.user}"' darwin-ship
+                  grep -F '"args":["/usr/sbin/taskpolicy","-b",' darwin-ship
+                  grep -F '/bin/runquota","fleet","ship"]' darwin-ship
 
                   printf '%s' "$nixosService" > nixos-service
                   grep -F 'RuntimeDirectory' nixos-service
