@@ -32,8 +32,12 @@
 ##   `lost_until_unix_millis` is added, the batches are kept (their new
 ##   column reads 0), both revisions are recorded, and the first start
 ##   records a window from the oldest batch, the one the store cannot rule
-##   out. Mutations: `hub_checkpoints` left out of the hub's tables; the
-##   missing column not added.
+##   out. Mutation: `hub_checkpoints` left out of the hub's tables. (The
+##   missing column is no longer this case's to guard: since hub schema
+##   revision 4, a store below it is rebuilt into the current form, which
+##   carries the column, before columns are added. Disabling the add is
+##   caught by t_hub_schema's "a column the store gained is added", on a
+##   store already at the current revision.)
 ## * The interval is refused above 300 s, ClickHouse's merge margin.
 ## * NOT GUARDED BY A TEST: the `sync()` before each checkpoint, and the
 ##   one after the start's. Only a power loss tells them apart, and a test
