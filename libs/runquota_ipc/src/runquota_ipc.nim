@@ -1,4 +1,7 @@
 import std/[net, nativesockets, os, strutils, times, monotimes]
+# `newWideCString`, on every host: `pipeNameLength` counts its output, which
+# is what the Windows W APIs receive.
+import std/widestrs
 
 when defined(posix):
   import std/posix
@@ -336,7 +339,9 @@ type
     ## The Unix socket path does not fit `sun_path` (`errorCode` is
     ## `ENAMETOOLONG`), or the pipe name is longer than
     ## `windowsPipeNameLimit` (`errorCode` is Windows'
-    ## `ERROR_FILENAME_EXCED_RANGE`, 206), so no connect or open was made.
+    ## `ERROR_FILENAME_EXCED_RANGE`, 206), or the pipe name holds a NUL
+    ## character (`pipeNameHoldsNul`; `errorCode` is Windows'
+    ## `ERROR_INVALID_NAME`, 123), so no connect or open was made.
     ## Nothing can listen at such a path, so a caller must not read this as
     ## a daemon that may yet answer: it never will until the path is
     ## shorter.
@@ -513,8 +518,124 @@ const
     ## `sizeof(sockaddr_un.sun_path)`: 104 bytes on the BSD family (macOS),
     ## 108 on Linux. A path must be shorter than this by its NUL.
   windowsPipeNameLimit* = 256
-    ## The longest pipe name `CreateNamedPipeW` accepts, `\\.\pipe\`
-    ## included.
+    ## The longest pipe name `CreateNamedPipeW` accepts, in UTF-16 code
+    ## units (`pipeNameLength`), its `\\.\pipe\` or `\\?\pipe\` prefix
+    ## included: "the entire pipe name string can be up to 256 characters
+    ## long", and the W API's characters are WCHARs.
+    ## https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-createnamedpipea
+  pipeNamePrefixes = "the \\\\.\\pipe\\ or \\\\?\\pipe\\ prefix included"
+    ## How the refusals say what the bound counts.
+
+proc pipeNameLength*(name: string): int =
+  ## The length of `name` (UTF-8, as every Nim string here) in UTF-16 code
+  ## units, the unit `windowsPipeNameLimit` counts: one per character in
+  ## the Basic Multilingual Plane, two (a surrogate pair) per character
+  ## beyond it. `name.len` counts UTF-8 bytes, which refused a name of 200
+  ## Cyrillic letters (409 bytes, 209 code units) that Windows accepts.
+  ##
+  ## It is counted on the output of `newWideCString` (std/widestrs), the
+  ## conversion that hands the name to `CreateNamedPipeW` and `CreateFileW`,
+  ## up to that output's terminating NUL -- the string the W API reads. So
+  ## malformed UTF-8 counts exactly as that conversion decodes it, whatever
+  ## its rules are: in Nim 2.2 an `F8`-`FF` lead byte and each stray
+  ## continuation byte become one U+FFFD each (a five-byte `F8` sequence is
+  ## 5 units), an `F5`-`F7` lead is read as a four-byte sequence past
+  ## U+10FFFF and becomes one U+FFFD, and a lead byte too close to the end
+  ## becomes one U+FFFD; so does an `F4` lead followed by `90`-`BF`, a
+  ## four-byte sequence past U+10FFFF. `std/unicode.runes` decodes these
+  ## differently (the `F8` sequence is one rune there, counted as 2 units),
+  ## so counting its runes let names through that Windows then refused.
+  ##
+  ## A NUL code unit ends the count, as it ends the name the W API reads.
+  ## The conversion writes one for a NUL byte, and also for an overlong
+  ## encoding of NUL: `C0 80`, `E0 80 80` and `F0 80 80 80` decode to
+  ## U+0000, and since std/widestrs does not check continuation bytes, so
+  ## does a `C0`, `E0` or `F0` lead followed by any bytes whose low six bits
+  ## are zero. Such a name is not one the W API can be given at all, so
+  ## both checks refuse it (`pipeNameHoldsNul`) rather than measure it.
+  let wide = newWideCString(name)
+  while int16(wide[result]) != 0'i16:
+    inc result
+
+proc wideUnitsWritten(name: string): int =
+  ## The number of UTF-16 code units `newWideCString(name)` WRITES before
+  ## its terminating NUL, a NUL unit it decoded from the name included.
+  ## Its output cannot tell us this: the buffer is NUL-terminated, so a
+  ## reader of it stops at the first NUL, wherever it came from.
+  ##
+  ## This walks the name by the rules of std/widestrs' `fastRuneAt` and
+  ## `newWideCString(source, L)` (Nim 2.2.4, lib/std/widestrs.nim), which
+  ## decode one character per step:
+  ##
+  ## * a byte up to `7F` is one character;
+  ## * a lead whose top bits are `110`, `1110` or `11110` takes 1, 2 or 3
+  ##   more bytes, whatever they are (continuation bytes are not checked),
+  ##   when that many remain, and is one U+FFFD of one byte otherwise;
+  ## * any other byte (a stray continuation byte, `F8`-`FF`) is one U+FFFD.
+  ##
+  ## A character past U+FFFF and up to U+10FFFF is written as two units (a
+  ## surrogate pair), every other character as one (a surrogate code point
+  ## or a value past U+10FFFF as one U+FFFD). Only the count is needed,
+  ## not the values, so it does not decode them.
+  ##
+  ## Kept equal to the conversion by `t_pipe_name_length`, whose sweep over
+  ## short byte sequences compares the refusal this drives with what the
+  ## conversion actually wrote into its buffer.
+  var index = 0
+  while index < name.len:
+    let lead = ord(name[index])
+    var size = 1
+    var value = 0
+    if lead <= 0x7F:
+      value = lead
+    elif lead shr 5 == 0b110 and index + 2 <= name.len:
+      size = 2
+      value = (lead and 0x1F) shl 6 or (ord(name[index + 1]) and 0x3F)
+    elif lead shr 4 == 0b1110 and index + 3 <= name.len:
+      size = 3
+      value = (lead and 0x0F) shl 12 or
+        (ord(name[index + 1]) and 0x3F) shl 6 or
+        (ord(name[index + 2]) and 0x3F)
+    elif lead shr 3 == 0b11110 and index + 4 <= name.len:
+      size = 4
+      value = (lead and 0x07) shl 18 or
+        (ord(name[index + 1]) and 0x3F) shl 12 or
+        (ord(name[index + 2]) and 0x3F) shl 6 or
+        (ord(name[index + 3]) and 0x3F)
+    else:
+      value = 0xFFFD
+    index += size
+    result += (if value > 0xFFFF and value <= 0x10FFFF: 2 else: 1)
+
+proc pipeNameHoldsNul*(name: string): bool =
+  ## Whether the wide conversion of `name` holds a NUL code unit before its
+  ## end: the units it wrote (`wideUnitsWritten`) are more than the units
+  ## before its first NUL (`pipeNameLength`). The W API reads such a name
+  ## only up to that NUL, so it would create or open a different, shorter
+  ## pipe than the one every message names, and two endpoints that share a
+  ## prefix before the NUL would meet on one pipe. A NUL byte and an
+  ## overlong encoding of NUL (`pipeNameLength`) both do this.
+  pipeNameLength(name) != wideUnitsWritten(name)
+
+proc printablePipeName(name: string): string =
+  ## `name` for a refusal that is about its bytes: every byte that is not
+  ## printable ASCII spelled `\xNN`, so a NUL, or an overlong encoding of
+  ## one, shows where it is. Backslashes are kept as they are, so the
+  ## `\\.\pipe\` prefix reads as written.
+  for ch in name:
+    if ch in {' ' .. '~'}: result.add ch
+    else: result.add "\\x" & toHex(ord(ch), 2)
+
+proc pipeNameNulProblem(name: string; what: string): string =
+  ## The refusal of a pipe name that holds a NUL (`pipeNameHoldsNul`), or
+  ## "". `what` names the name ("the class pipe name", "pipe name").
+  if pipeNameHoldsNul(name):
+    what & " " & printablePipeName(name) & " contains a NUL character " &
+      "(a NUL byte, or an overlong UTF-8 encoding of one); Windows would " &
+      "read the name only up to it, " & printablePipeName(
+        $newWideCString(name)) & ", and open that pipe instead"
+  else:
+    ""
 
 type
   ClassEndpointError* = object of EndpointTrustError
@@ -569,15 +690,27 @@ proc classSocketPathFor*(endpointPath: string; className: string;
 
 proc classEndpointProblem*(path: string; kind: EndpointKind;
                            limit = -1): string =
-  ## Why `path` cannot be a class socket on this platform (it does not fit),
-  ## or "". `limit` overrides the platform's bound, for tests of another
+  ## Why `path` cannot be a class socket on this platform (it does not fit,
+  ## or it is a pipe name holding a NUL, `pipeNameHoldsNul`), or "".
+  ## `limit` overrides the platform's bound, for tests of another
   ## platform's rule.
+  ##
+  ## A NUL is refused before the length is measured: the length up to the
+  ## NUL is not the name's, and the name past it is not the one Windows
+  ## would open. Both make the name one the platform cannot represent, and
+  ## no daemon or retry changes that, so `connectForClass` reports either as
+  ## `crcPathTooLong`.
   case kind
   of endpointNamedPipe:
+    let nulProblem = pipeNameNulProblem(path, "the class pipe name")
+    if nulProblem.len > 0:
+      return nulProblem
     let bound = if limit > 0: limit else: windowsPipeNameLimit
-    if path.len > bound:
-      return "the class pipe name " & path & " is " & $path.len &
-        " characters long, longer than the " & $bound & " a pipe name may be"
+    let length = pipeNameLength(path)
+    if length > bound:
+      return "the class pipe name " & path & " is " & $length &
+        " UTF-16 characters long, longer than the " & $bound &
+        " a pipe name may be (" & pipeNamePrefixes & ")"
   of endpointUnixSocket, endpointUnsupported:
     let bound = if limit > 0: limit else: unixSocketPathLimit
     if path.len >= bound:
@@ -2029,12 +2162,23 @@ proc requireFitsPipeName(path: string) =
   ## answers such a name with an error of its own, which a caller read as
   ## "nobody answered" and retried. The bound is the name's, so it is
   ## checked on every host, which also lets a test on any host hold the
-  ## rule.
-  if path.len > windowsPipeNameLimit:
+  ## rule. The length is in UTF-16 code units (`pipeNameLength`), not bytes.
+  ##
+  ## A name holding a NUL (`pipeNameHoldsNul`) is refused the same way,
+  ## with Windows' `ERROR_INVALID_NAME` (123) as its code: `CreateFileW`
+  ## would read it only up to the NUL and open another pipe, and nothing
+  ## can ever listen at the name as given.
+  let nulProblem = pipeNameNulProblem(path, "pipe name")
+  if nulProblem.len > 0:
+    var error = newException(EndpointPathTooLongError, nulProblem)
+    error.errorCode = 123'i32 # Windows: ERROR_INVALID_NAME
+    raise error
+  let length = pipeNameLength(path)
+  if length > windowsPipeNameLimit:
     var error = newException(EndpointPathTooLongError,
-      "pipe name too long: " & path & " is " & $path.len &
-      " characters; a pipe name may be at most " & $windowsPipeNameLimit &
-      " characters, \\\\.\\pipe\\ included")
+      "pipe name too long: " & path & " is " & $length &
+      " UTF-16 characters; a pipe name may be at most " &
+      $windowsPipeNameLimit & " (" & pipeNamePrefixes & ")")
     error.errorCode = 206'i32 # Windows: ERROR_FILENAME_EXCED_RANGE
     raise error
 

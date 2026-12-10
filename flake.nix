@@ -14,7 +14,7 @@
     # Interface catalog consumed by the selected reprobuild SDK. Keep this
     # immutable pin independent of an older workspace catalog checkout.
     runquota-package-catalog = {
-      url = "github:metacraft-labs/reprobuild-packages/28243245d7c7cfe7f52d3bfc3d8e5a586f144b8e";
+      url = "github:metacraft-labs/reprobuild-packages/2b0f2d99b2ec4b17f232cadf2df88bf86596c63a";
       flake = false;
     };
 
@@ -93,7 +93,12 @@
       };
 
       perSystem =
-        { pkgs, system, ... }:
+        {
+          pkgs,
+          system,
+          self',
+          ...
+        }:
         let
           hostState = import ./nix/host-state.nix;
           # THE DARWIN MODULE IS EVALUATED, NOT MERELY PARSED.
@@ -1032,6 +1037,21 @@
                 || echo "warning: the pre-commit hook was not installed; read the diagnostic above, then run 'bash scripts/install-git-hooks.sh \"\$(command -v pre-commit)\"' from this shell." >&2
             '';
           };
+
+          # THE FLEET HUB'S SHELL: the default shell plus a ClickHouse server
+          # for `just test-hub` (hub-tests/). Kept out of the default shell
+          # because ClickHouse's closure is about 1.4 GB, which every host and
+          # runner would otherwise fetch for a suite only the hub needs.
+          # ClickHouse refuses to start without a time-zone database, and NixOS
+          # has no /usr/share/zoneinfo, hence TZDIR.
+          devShells.hub = self'.devShells.default.overrideAttrs (old: {
+            nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.clickhouse ];
+            # The hub links libzstd (runquota_fleet_hub/zstd); in buildInputs
+            # so the compiler wrapper adds its headers and library path.
+            buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.zstd ];
+            RUNQUOTA_CLICKHOUSE = "${pkgs.clickhouse}/bin/clickhouse";
+            TZDIR = "${pkgs.tzdata}/share/zoneinfo";
+          });
         };
     };
 }

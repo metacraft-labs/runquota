@@ -4763,25 +4763,6 @@ proc sizingAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
       body.add(line)
     body & "]}"
 
-proc exportRowJson(columns: seq[ExportColumn];
-                   cells: seq[ExportCell]): string =
-  ## One execution as one JSON object.
-  ##
-  ## NULL IS `null`, NEVER 0 AND NEVER "". Four of these columns are NULL
-  ## on every row this daemon has ever written, and a renderer that turned
-  ## an unmeasured column into a zero would be reporting a measurement
-  ## nobody took.
-  var parts: seq[string] = @[]
-  for index, column in columns:
-    if index >= cells.len:
-      break
-    let cell = cells[index]
-    parts.add(jsonEscape(column.name) & ":" &
-      (if cell.isNull: "null"
-       elif cell.kind == exportInt: cell.text
-       else: jsonEscape(cell.text)))
-  "{" & parts.join(",") & "}"
-
 proc statsAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
                  request: StatsQueryMessage): StatsResponseMessage =
   ## Answers one query over the recorded rows.
@@ -11641,6 +11622,52 @@ when defined(posix):
     if shutdownWakerRunning:
       joinThread(shutdownWakerThread)
       shutdownWakerRunning = false
+
+  # A SIGTERM WHILE THE DAEMON IS STILL STARTING IS HELD, NOT LOST AND NOT
+  # LEFT TO ITS DEFAULT. `serve` binds its endpoint well before it can arm
+  # the handler: the handler's waker needs a socket to dial, and in between
+  # come the class sockets, the listening line and the threads `initDaemon`
+  # starts. A SIGTERM in that window used to take the default disposition,
+  # so the daemon died of 143 with its socket file still on disk, and the
+  # next daemon on that path refused it ("private RunQuota endpoint already
+  # exists"). A supervisor that stops a daemon that has only just started
+  # lands there, and so did a test that started a daemon and stopped it at
+  # once on a loaded macOS runner.
+  #
+  # THE FIX IS THE SIGNAL MASK, NOT AN EARLIER HANDLER. SIGTERM is blocked
+  # from just before the first thread `serve` starts until the handler is
+  # armed, so a SIGTERM sent in between stays pending and is delivered to
+  # the handler at the unblock, which starts the orderly shutdown that
+  # removes the socket. Blocking before the first thread matters: a thread
+  # inherits its creator's mask, so every thread started in the window
+  # keeps SIGTERM blocked for good, and the process-directed signal can
+  # only reach the main thread, which unblocks it. A thread that did not
+  # block it would take the signal with its default disposition, and the
+  # hole would be back. An earlier handler would have to wake a loop that
+  # does not exist yet. The early refusals before the block keep the
+  # default disposition: such a daemon has bound nothing, so a SIGTERM
+  # there has nothing to clean up.
+  var termHeldUntilArmed = false
+
+  proc holdTermUntilArmed() =
+    ## Blocks SIGTERM on the calling thread (`serve`'s), so a SIGTERM sent
+    ## before `releaseHeldTerm` stays pending instead of ending the process.
+    var held, previous: Sigset
+    discard sigemptyset(held)
+    discard sigaddset(held, SIGTERM)
+    termHeldUntilArmed = pthread_sigmask(SIG_BLOCK, held, previous) == 0
+
+  proc releaseHeldTerm() =
+    ## Unblocks SIGTERM again. Called right after the handler is armed, so a
+    ## pending SIGTERM is delivered to it now, and on every path that leaves
+    ## `serve` before the arming, where a pending SIGTERM takes its default
+    ## disposition as it always did. Idempotent.
+    if termHeldUntilArmed:
+      termHeldUntilArmed = false
+      var held, previous: Sigset
+      discard sigemptyset(held)
+      discard sigaddset(held, SIGTERM)
+      discard pthread_sigmask(SIG_UNBLOCK, held, previous)
 else:
   # WINDOWS HAS NO SIGTERM, AND THAT IS NOT THE SAME AS HAVING NO STOP.
   #
@@ -12067,6 +12094,13 @@ proc serve*(config: DaemonConfig): int =
     when defined(posix):
       releaseEndpointLock(lifetimeLock)
     return endpointRefusedExitCode
+  # SIGTERM IS HELD FROM HERE UNTIL THE HANDLER IS ARMED: before the first
+  # thread starts, so every thread started in between inherits the block.
+  # See `holdTermUntilArmed`. The `defer` covers every return before the
+  # arming; after it, the release is a no-op.
+  when defined(posix):
+    holdTermUntilArmed()
+    defer: releaseHeldTerm()
   initLock(sharedDaemon.lock)
   initLock(sharedDaemon.fleetLock)
   initConnectionQueue()
@@ -12179,6 +12213,11 @@ proc serve*(config: DaemonConfig): int =
   # before any worker exists, because the shutdown this arms is the one that
   # joins them.
   installShutdownHandler(wakeDialPath)
+  # AND ONLY NOW IS SIGTERM UNBLOCKED: one sent since `holdTermUntilArmed`
+  # is delivered to the handler here, and the accept loop's first flag
+  # check sees it.
+  when defined(posix):
+    releaseHeldTerm()
   # `RUNQUOTA_EXIT_WITH_PARENT`: AFTER the handler is armed, because the watch
   # stops the daemon by sending it SIGTERM, and a SIGTERM that arrived before
   # the arming would take the default disposition instead of the orderly

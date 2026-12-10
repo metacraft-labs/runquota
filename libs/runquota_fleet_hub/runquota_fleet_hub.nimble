@@ -1,0 +1,8 @@
+version = "0.1.0"
+author = "Metacraft Labs"
+description = "RunQuota fleet hub: artifact ingest into ClickHouse"
+license = "MIT"
+srcDir = "src"
+requires "nim >= 2.2.0"
+requires "runquota_core >= 0.1.0"
+requires "runquota_observation_store >= 0.1.0"

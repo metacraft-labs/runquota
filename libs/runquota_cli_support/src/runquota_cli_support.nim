@@ -13,6 +13,7 @@ import runquota_ipc/daemon_pin
 import runquota_protocol
 import runquota_stats_table
 import runquota_cli_support/stats
+import runquota_cli_support/fleet_reader
 import runquota_cli_support/stop_wait
 import runquota_cli_support/config
 import runquota_cli_support/nix_hook
@@ -1657,6 +1658,13 @@ proc parseStatsOptions(args: seq[string]; options: var StatsOptions): string =
   ## about the ceiling and concluded the command was broken. So "unrecognised" is reserved for a verb or a flag
   ## that really does not exist, and a refused VALUE names the flag, the
   ## value and the bound it broke.
+  # `--fleet` may come before the verb (`stats --fleet top`, as the
+  # fleet store's spec writes it) or among the flags.
+  var args = @args
+  let fleetAt = args.find("--fleet")
+  if fleetAt >= 0:
+    options.fleet = true
+    args.delete(fleetAt)
   if args.len == 0:
     return "'stats' needs a verb: capture, top, export or summary"
   try:
@@ -1691,9 +1699,48 @@ proc parseStatsOptions(args: seq[string]; options: var StatsOptions): string =
         return "--limit " & args[index + 1] & " is not a whole number of " &
           "rows no larger than " & $high(uint32)
       index += 2
+    of "--host", "--hardware", "--repository", "--pool":
+      let flag = args[index]
+      if index + 1 >= args.len or args[index + 1].len == 0:
+        return flag & " needs a value"
+      let value = args[index + 1]
+      case flag
+      of "--host": options.hosts.add(value)
+      of "--hardware": options.hardware = value
+      of "--repository": options.repository = value
+      else:
+        if value notin ["hosts", "all"]:
+          return "--pool " & value & " is neither hosts nor all"
+        options.pool = value
+      index += 2
     else:
       return "unrecognised 'stats " & $options.verb & "' argument '" &
         args[index] & "'"
+  if not options.fleet and (options.hosts.len > 0 or
+      options.hardware.len > 0 or options.repository.len > 0 or
+      options.pool.len > 0):
+    return "--host, --hardware, --repository and --pool select over the " &
+      "fleet store: add --fleet"
+  if options.fleet:
+    if options.verb == svCapture:
+      return "'stats capture' has no fleet form: 'runquota fleet status' " &
+        "says whether this host ships"
+    if options.allUsers or options.allProfiles:
+      return "--all-users and --all-profiles have no meaning with --fleet: " &
+        "every shipped row is readable fleet-wide, and the answer is per " &
+        "host and hardware unless --pool names what to combine"
+    if options.pool.len > 0 and options.verb == svExport:
+      return "--pool combines a ranking or a summary; export rows are " &
+        "never combined"
+    if options.verb == svTop and options.limit == 0'u32:
+      return "--limit 0 means no limit, which the fleet store does not " &
+        "answer: give 1 to 600"
+    if options.limit > 600'u32:
+      return "--limit " & $options.limit & " is outside the fleet store's " &
+        "range of 1 to 600"
+    let problem = fleetOptionsProblem(options)
+    if problem.len > 0:
+      return problem
   if options.verb == svSummary and options.statsKey.len == 0:
     return "'stats summary' needs a KEY: it summarises one stats key " &
       "('runquota stats top' lists the keys the store holds)"
@@ -1712,6 +1759,19 @@ proc parseStatsOptions(args: seq[string]; options: var StatsOptions): string =
       "back, or retry with --limit " & $MaxExportLimit & " or less."
   ""
 
+proc runFleetStats(options: StatsOptions): int =
+  ## `stats --fleet`: the same verbs over the fleet store, rendered exactly
+  ## as a local answer is (`fleet_reader`). `export` keeps its rule: rows
+  ## to stdout, status to stderr.
+  let view = fleetView(options)
+  if options.verb == svExport and not options.json:
+    stderr.writeLine(statusLines(view))
+    if view.rows.len > 0:
+      echo renderNdjson(view)
+  else:
+    echo render(view, options.json)
+  exitCode(view.status)
+
 proc runStats(programName: string; args: seq[string]): int =
   var options = StatsOptions()
   let refusal = parseStatsOptions(args, options)
@@ -1727,6 +1787,8 @@ proc runStats(programName: string; args: seq[string]): int =
     stderr.writeLine(refusal)
     stderr.writeLine(renderUsage(programName))
     return 2
+  if options.fleet:
+    return runFleetStats(options)
   case options.verb
   of svCapture: runStatsCapture(options.json)
   of svTop: runStatsTop(options)

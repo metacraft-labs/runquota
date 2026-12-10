@@ -247,6 +247,15 @@ fi
 # Application binaries are a prerequisite for the tests (t_entrypoints and the
 # e2e suites exec them), so a failure here is fatal rather than aggregated.
 ./scripts/build_apps.sh
+# A separate suite's own apps: `apps/<suite>-entrypoints.txt` for
+# RUNQUOTA_TEST_ROOT=<suite>-tests (the fleet hub's, which only its dev
+# shell can link).
+if [ -n "${RUNQUOTA_TEST_ROOT:-}" ]; then
+  suite_entrypoints="apps/${RUNQUOTA_TEST_ROOT%-tests}-entrypoints.txt"
+  if [ -f "${suite_entrypoints}" ]; then
+    RUNQUOTA_ENTRYPOINTS="${suite_entrypoints}" ./scripts/build_apps.sh
+  fi
+fi
 
 # ---------------------------------------------------------------------------
 # What a binary ran, not only how it exited
@@ -330,8 +339,18 @@ done < <(
     # status, so a `find` that failed here would silently yield a SMALLER set
     # and the run would look clean. Fail loudly inside the substitution
     # instead: the marker is read back as a normal entry and rejected below.
-    find tests -type f -name 't*.nim' -print0 || printf 'DISCOVERY_FAILED\0'
-    find libs -path '*/tests/t*.nim' -type f -print0 || printf 'DISCOVERY_FAILED\0'
+    # RUNQUOTA_TEST_ROOT runs a separate suite instead of the default one:
+    # `hub-tests/`, whose tests need a ClickHouse server the default dev
+    # shell does not carry (`just test-hub`, the `hub` dev shell). The
+    # default discovery never looks there, so the default suite needs no
+    # server and nothing in it skips for want of one.
+    if [ -n "${RUNQUOTA_TEST_ROOT:-}" ]; then
+      find "${RUNQUOTA_TEST_ROOT}" -type f -name 't*.nim' -print0 ||
+        printf 'DISCOVERY_FAILED\0'
+    else
+      find tests -type f -name 't*.nim' -print0 || printf 'DISCOVERY_FAILED\0'
+      find libs -path '*/tests/t*.nim' -type f -print0 || printf 'DISCOVERY_FAILED\0'
+    fi
   } | LC_ALL=C sort -z
 )
 

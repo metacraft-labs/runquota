@@ -59,7 +59,10 @@
 ##      `no-rows-in-scope`   rows exist, but not under the filters asked
 ##   4  `capture-off`        nothing has been recorded and nothing will be
 ##      `daemon-unreachable` no `runquotad` answered
-##      `denied`             the daemon refused to answer, with a reason
+##      `hub-unreachable`    `--fleet`: no fleet hub answered, or its answer
+##                           could not be read
+##      `denied`             the daemon (or the fleet hub) refused to
+##                           answer, with a reason
 ##
 ## Three and four are different on purpose. Three is "the question has no
 ## answer"; four is "the instrument is not working". A caller that treats
@@ -93,6 +96,8 @@ type
     asNoRowsInScope = "no-rows-in-scope"
     asCaptureOff = "capture-off"
     asDaemonUnreachable = "daemon-unreachable"
+    asHubUnreachable = "hub-unreachable"
+      ## `--fleet`: no fleet hub answered, or its answer could not be read.
     asDenied = "denied"
 
   StatsOptions* = object
@@ -102,6 +107,17 @@ type
     allUsers*: bool
     allProfiles*: bool
     json*: bool
+    fleet*: bool
+      ## `--fleet`: ask the fleet hub's read API instead of this host's
+      ## daemon (Fleet-Store § The read API).
+    hosts*: seq[string]
+      ## `--host NAME`, repeatable: fleet names. `--fleet` only.
+    hardware*: string
+      ## `--hardware ID`. `--fleet` only.
+    repository*: string
+      ## `--repository R`, a canonical remote. `--fleet` only.
+    pool*: string
+      ## `--pool hosts|all`: "" for none. `--fleet` only (FS-5).
 
   ProfileGroup* = object
     ## `top` only. Rankings are computed per hardware profile and are
@@ -161,6 +177,14 @@ type
     rowsRead*: int
     limit*: uint32
       ## `summary` only: the export rows read, and the window asked for.
+    fleet*: bool
+      ## Answered by the fleet hub, not this host's daemon.
+    hostNames*: OrderedTable[string, string]
+      ## `--fleet` only: `host_id` to fleet name.
+    pool*: string
+      ## `--fleet` only: what was pooled (`hosts`, `all`), "" for nothing.
+    pooledHostIds*, pooledHardwareIds*: seq[string]
+      ## `--fleet` only: what a pooled answer combined.
 
 const
   MaxSummaryLimit* = 600'u32
@@ -192,14 +216,36 @@ proc exitCode*(status: AnswerStatus): int =
   case status
   of asOk: 0
   of asNoData, asUnknownKey, asNoRowsInScope: 3
-  of asCaptureOff, asDaemonUnreachable, asDenied: 4
+  of asCaptureOff, asDaemonUnreachable, asHubUnreachable, asDenied: 4
 
 # ---------------------------------------------------------------------------
 # Building the view from what came back
 # ---------------------------------------------------------------------------
 
 proc profileKey(profile: ProfileIdentityWire): string =
-  if profile.profileIdPresent: profile.profileId else: ""
+  ## A group is one HOST and one HARDWARE identity. Locally every row is
+  ## this host's, so the host changes nothing; over the fleet store two
+  ## hosts on identical hardware share a `hardware_id` and are still two
+  ## answers (Fleet-Store FS-5), so the host is part of the key.
+  profile.hostId & "\0" & (if profile.profileIdPresent: profile.profileId
+                            else: "")
+
+proc profileLabel*(profile: ProfileIdentityWire): string
+
+proc groupLabel*(view: StatsAnswerView; profile: ProfileIdentityWire): string =
+  ## A group's heading. A fleet answer names the host by its fleet name
+  ## beside its id; a pooled group says what it pooled rather than reading
+  ## like a row whose hardware was never established.
+  if view.fleet and view.pool == "all":
+    return "POOLED across every host and hardware identity (--pool all)"
+  if view.fleet and view.pool == "hosts":
+    return "POOLED across hosts on " & (if profile.profileIdPresent:
+      "profile " & profile.profileId else: "unknown hardware") &
+      (if profile.cpuModel.len > 0: " — " & profile.cpuModel else: "") &
+      " (--pool hosts)"
+  result = profileLabel(profile)
+  if view.fleet and view.hostNames.getOrDefault(profile.hostId).len > 0:
+    result.add(" (" & view.hostNames[profile.hostId] & ")")
 
 proc profileLabel*(profile: ProfileIdentityWire): string =
   var parts: seq[string] = @[]
@@ -229,7 +275,7 @@ proc baseView(verb: StatsVerb; options: StatsOptions;
     caveats: @[], groups: @[], rows: @[], probeRowCount: 0)
 
 proc classify(view: var StatsAnswerView; hasRows: bool; keyNamed: bool;
-              probeRows: int) =
+              probeRows: int; fleet = false) =
   ## THE ORDER IS THE POINT. Capture first, because a store that was never
   ## opened cannot have "no rows"; then the daemon's own refusal, because a
   ## denied query has not looked; then rows; and only then the two flavours
@@ -245,7 +291,13 @@ proc classify(view: var StatsAnswerView; hasRows: bool; keyNamed: bool;
     view.status = asOk
     return
   view.probeRowCount = probeRows
-  if probeRows > 0:
+  if probeRows > 0 and fleet:
+    view.status = asNoRowsInScope
+    view.caveats.add(
+      "the filters applied here found nothing, but at least " & $probeRows &
+      " row(s) for this key exist in the fleet store — retry without " &
+      "--host, --hardware or --repository.")
+  elif probeRows > 0:
     view.status = asNoRowsInScope
     view.caveats.add(
       "the filters applied here found nothing, but at least " & $probeRows &
@@ -253,6 +305,13 @@ proc classify(view: var StatsAnswerView; hasRows: bool; keyNamed: bool;
       "another hardware profile — retry with --all-profiles, or with " &
       "--all-users (another user's rows are listed only to a host " &
       "administrator; anybody else gets rankings over them).")
+  elif keyNamed and fleet:
+    view.status = asUnknownKey
+    view.caveats.add(
+      "no execution under this stats key is in the fleet store. The key " &
+      "may be misspelled, or shipped redacted: a key that leaves a host " &
+      "under the default policy arrives as a [redacted:…] token, which " &
+      "'runquota stats --fleet top' lists.")
   elif keyNamed:
     view.status = asUnknownKey
     view.caveats.add(
@@ -279,7 +338,7 @@ proc viewOfRanking*(options: StatsOptions; response: StatsResponseMessage;
   for key in order:
     result.groups.add(byKey[key])
   result.classify(response.rankings.len > 0, options.statsKey.len > 0,
-    probeRows)
+    probeRows, options.fleet)
   if result.spanApplied == profileSpanWireAll and result.groups.len > 1:
     result.caveats.add(MultiProfileCaveat)
   if result.status == asOk:
@@ -294,7 +353,8 @@ proc viewOfExport*(options: StatsOptions; response: StatsResponseMessage;
   for entry in response.extensionRows:
     if entry.values.len == 1:
       result.rows.add(entry.values[0])
-  result.classify(result.rows.len > 0, options.statsKey.len > 0, probeRows)
+  result.classify(result.rows.len > 0, options.statsKey.len > 0, probeRows,
+    options.fleet)
   if result.status == asOk and uint32(result.rows.len) >= options.limit and
       options.limit > 0'u32:
     result.caveats.add(ExportLimitCaveat)
@@ -347,21 +407,35 @@ proc viewOfSummary*(options: StatsOptions; response: StatsResponseMessage;
     except CatchableError:
       continue
     inc result.rowsRead
-    let profileId = textField(row, "hardware_id")
+    let rowHardware = textField(row, "hardware_id")
+    # Keyed by host AND hardware, as `profileKey` is (see there), unless
+    # the reader asked for pooling by name (`--fleet --pool`, FS-5).
+    let hardwareId = if options.pool == "all": "" else: rowHardware
+    let rowHost = if options.pool in ["hosts", "all"]: ""
+                  else: textField(row, "host_id")
+    let profileId = rowHost & "\0" & hardwareId
     if not byProfile.hasKey(profileId):
       order.add(profileId)
       var present = false
       let cores = intField(row, "logical_cores", present)
       byProfile[profileId] = ProfileSummary(
         profile: ProfileIdentityWire(
-          profileIdPresent: profileId.len > 0, profileId: profileId,
-          hostId: textField(row, "host_id"),
-          cpuModel: textField(row, "cpu_model"),
-          logicalCores: uint64(max(cores, 0))),
+          profileIdPresent: hardwareId.len > 0, profileId: hardwareId,
+          hostId: rowHost,
+          cpuModel: if options.pool == "all": "" else:
+            textField(row, "cpu_model"),
+          logicalCores: if options.pool == "all": 0'u64 else:
+            uint64(max(cores, 0))),
         ended: initOrderedTable[string, int]())
       for name in SummaryOutcomeNames:
         byProfile[profileId].ended[name] = 0
       durations[profileId] = @[]
+    if options.pool.len > 0:
+      let host = textField(row, "host_id")
+      if host.len > 0 and host notin result.pooledHostIds:
+        result.pooledHostIds.add(host)
+      if rowHardware.len > 0 and rowHardware notin result.pooledHardwareIds:
+        result.pooledHardwareIds.add(rowHardware)
     var summary = addr byProfile[profileId]
     inc summary.runs
     var present = false
@@ -401,7 +475,7 @@ proc viewOfSummary*(options: StatsOptions; response: StatsResponseMessage;
       summary.p90Millis = nearestRank(sorted, 0.9)
       summary.maxMillis = sorted[^1]
     result.summaries.add(summary)
-  result.classify(result.rowsRead > 0, true, probeRows)
+  result.classify(result.rowsRead > 0, true, probeRows, options.fleet)
   if result.status == asOk:
     if result.summaries.len > 1:
       result.caveats.add(MultiProfileCaveat)
@@ -434,6 +508,27 @@ proc unreachableView*(options: StatsOptions; detail: string): StatsAnswerView =
       "so with no daemon there is no answer to be had — not an empty one."],
     groups: @[], rows: @[], probeRowCount: 0)
 
+proc hubUnreachableView*(options: StatsOptions; detail: string;
+                         status = asHubUnreachable): StatsAnswerView =
+  ## `--fleet`'s counterpart of `unreachableView`: no fleet hub answered,
+  ## its answer could not be read, or (`asDenied`) it refused this reader.
+  ## Never an empty result.
+  result = StatsAnswerView(
+    verb: options.verb, statsKey: options.statsKey, status: status,
+    captureEnabled: false, scopeApplied: statsScopeWireHost,
+    spanApplied: profileSpanWireAll, fleet: true,
+    diagnostic: diagnostic(
+      if status == asDenied: diagDenied else: diagUnavailable,
+      if status == asDenied: "the fleet hub refused this reader"
+      else: "no answer from the fleet hub", detail),
+    caveats: @[
+      if status == asDenied:
+        "the fleet hub answers a reader token only; a host's token cannot " &
+        "read, and a removed reader's token is refused."
+      else:
+        "the fleet store is read only through its hub, so with no answer " &
+        "from it there is no answer to be had — not an empty one."])
+
 # ---------------------------------------------------------------------------
 # Rendering
 # ---------------------------------------------------------------------------
@@ -455,8 +550,8 @@ proc statusLines*(view: StatsAnswerView): string =
   ## to stderr. Capture and status come BEFORE any number, always: a
   ## reader who scrolled past a table to find out whether to believe it
   ## would be reading the table first.
-  var lines = @["runquota stats " & $view.verb &
-    (if view.statsKey.len > 0: " " & view.statsKey else: "")]
+  var lines = @["runquota stats " & (if view.fleet: "--fleet " else: "") &
+    $view.verb & (if view.statsKey.len > 0: " " & view.statsKey else: "")]
   lines.add("capture: " & (if view.captureEnabled: "ON" else: "OFF") &
     "   status: " & $view.status & "   " & view.scopeLabel())
   if view.diagnostic.code != diagOk:
@@ -476,11 +571,13 @@ proc shortCommit(commit: string): string =
   elif commit.len > 12: commit[0 ..< 12]
   else: commit
 
-proc summaryLine*(summary: ProfileSummary): string =
+proc summaryLine*(summary: ProfileSummary; label = ""): string =
   ## ONE LINE PER PROFILE, everything an agent asks of a key on it: how
   ## many runs, how long, how much memory, how they ended, and when it last
-  ## passed and last failed.
-  var parts = @[profileLabel(summary.profile) & ": n " & $summary.runs &
+  ## passed and last failed. `label` replaces the profile's own heading
+  ## (`groupLabel`, for a fleet answer).
+  var parts = @[(if label.len > 0: label else: profileLabel(summary.profile)) &
+    ": n " & $summary.runs &
     " (" & $summary.completeRuns & " complete)"]
   parts.add(
     if summary.durationsPresent:
@@ -547,11 +644,11 @@ proc renderHuman*(view: StatsAnswerView): string =
   var lines = @[statusLines(view)]
   if view.verb == svSummary:
     for summary in view.summaries:
-      lines.add(summaryLine(summary))
+      lines.add(summaryLine(summary, groupLabel(view, summary.profile)))
     return lines.join("\n")
   for group in view.groups:
     lines.add("")
-    lines.add(profileLabel(group.profile))
+    lines.add(groupLabel(view, group.profile))
     lines.add("  " & align("total", 12) & align("n", 8) &
       align("max", 12) & "  key")
     for entry in group.rankings:
@@ -559,6 +656,22 @@ proc renderHuman*(view: StatsAnswerView): string =
         align($entry.sampleCount, 8) &
         align($entry.maxDurationMillis & "ms", 12) & "  " & entry.statsKey)
   lines.join("\n")
+
+proc fleetJson(view: StatsAnswerView): string =
+  ## What only a fleet answer has: the hosts' fleet names and what was
+  ## pooled (FS-5).
+  var hosts: seq[string] = @[]
+  for id, name in view.hostNames:
+    hosts.add(jsonEscape(id) & ":" & jsonEscape(name))
+  var pooledHosts, pooledHardware: seq[string] = @[]
+  for id in view.pooledHostIds:
+    pooledHosts.add(jsonEscape(id))
+  for id in view.pooledHardwareIds:
+    pooledHardware.add(jsonEscape(id))
+  "{\"hosts\":{" & hosts.join(",") & "},\"pool\":" &
+    (if view.pool.len > 0: jsonEscape(view.pool) else: "null") &
+    ",\"pooled_host_ids\":[" & pooledHosts.join(",") & "]" &
+    ",\"pooled_hardware_ids\":[" & pooledHardware.join(",") & "]}"
 
 proc metadataJson(view: StatsAnswerView): string =
   var caveats: seq[string] = @[]
@@ -583,7 +696,8 @@ proc metadataJson(view: StatsAnswerView): string =
     ",\"message\":" & jsonEscape(view.diagnostic.message) &
     ",\"detail\":" & jsonEscape(view.diagnostic.detail) & "}" &
     ",\"widened_probe_row_count\":" & $view.probeRowCount &
-    ",\"caveats\":[" & caveats.join(",") & "]"
+    ",\"caveats\":[" & caveats.join(",") & "]" &
+    (if view.fleet: ",\"fleet\":" & fleetJson(view) else: "")
 
 proc renderJson*(view: StatsAnswerView): string =
   ## THE SAME CAVEATS, NOT JUST THE SAME NUMBERS. An agent parsing this

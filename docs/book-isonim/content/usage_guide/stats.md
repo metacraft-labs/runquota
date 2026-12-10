@@ -13,7 +13,8 @@ runquota stats export  [KEY] [--limit N] [--all-users] [--all-profiles] [--json]
 runquota stats summary KEY   [--limit N] [--all-users] [--all-profiles] [--json]
 ```
 
-Every one of them goes **over the socket**. `runquotad` is the only sanctioned
+Every one of them goes **over the socket**. (`--fleet`, at the end of this
+chapter, asks the fleet hub instead.) `runquotad` is the only sanctioned
 reader of the store, so these commands ask it rather than opening the database
 — which is what gets you uid scoping and hardware qualification for free
 instead of silently skipping both.
@@ -174,3 +175,58 @@ profile, plus `limit` and `rows_read`.
 The uid comes from **peer credentials on the socket**, not from anything the
 client claims. The scope actually applied is printed in the header of every
 answer, so a narrowed result never looks like a whole one.
+
+## Across the fleet: `--fleet`
+
+```text
+runquota stats --fleet top     [KEY] [--host NAME]… [--hardware ID]
+                               [--repository R] [--pool hosts|all]
+                               [--limit N] [--json]
+runquota stats --fleet export  [KEY] [--host NAME]… [--hardware ID]
+                               [--repository R] [--limit N] [--json]
+runquota stats --fleet summary KEY   [--host NAME]… [--hardware ID]
+                               [--repository R] [--pool hosts|all]
+                               [--limit N] [--json]
+```
+
+Hosts that ship to the fleet store (see "Shipping to the fleet store" in the
+observations chapter) can be read together through the fleet hub. The same
+three verbs answer over every host's shipped rows. **The answers are built by
+the same code as the local ones**: the hub replies with the message the local
+daemon would send for the same question, so `sample_count`, the durations,
+the export rows and the summary lines mean exactly what they mean locally.
+
+- **Per host and hardware, unless you say otherwise.** Two hosts on identical
+  hardware are still two answers. `--pool hosts` combines the hosts that share
+  a hardware identity, and `--pool all` gives one figure per key. A pooled
+  answer is labelled `POOLED`, and its JSON lists the host and hardware ids it
+  combined. Export rows are never combined.
+- **Filters.** `--host` takes a fleet name and may be repeated. `--hardware`
+  takes a hardware id, and `--repository` a repository's canonical remote
+  (`github.com/org/repo`). `--all-users` and `--all-profiles` have no meaning
+  here: every shipped row is readable fleet-wide, because it was shipped by
+  consent.
+- **`--limit` is 1 to 600.** The defaults are 20 for `top` and 250 for
+  `export`, as locally.
+- **Hosts are shown by their fleet names** beside their ids. The JSON carries
+  them under `fleet.hosts`.
+- **`capture` has no fleet form.** `runquota fleet status` says whether this
+  host ships.
+
+**Where the hub and your token are.** The hub is `[fleet] hub` in the host
+file, or `$RUNQUOTA_FLEET_HUB`. It must be an `https://` URL; plain `http://`
+is accepted only on a loopback address. Your reader token is the one line in
+`$XDG_CONFIG_HOME/runquota/fleet-reader-token`, by default
+`~/.config/runquota/fleet-reader-token`. The hub's operator issues it with
+`runquota-hubd readers add NAME`. The file must be readable by you alone
+(`chmod 600`). A host's shipping token is not a reader token, and the hub
+refuses it.
+
+The hub is reached with the system's `curl`, so `runquota` itself links no TLS
+library. The token is given to `curl` on its standard input, never on its
+command line.
+
+**Statuses are the local ones.** `hub-unreachable` (exit 4) means that no hub
+answered, that no token is configured, or that the hub's answer could not be
+read. `denied` (exit 4) means that the hub refused your token. Neither is ever
+an empty result.
