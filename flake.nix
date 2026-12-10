@@ -1077,7 +1077,14 @@
           # ClickHouse refuses to start without a time-zone database, and NixOS
           # has no /usr/share/zoneinfo, hence TZDIR.
           devShells.hub = self'.devShells.default.overrideAttrs (old: {
-            nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.clickhouse ];
+            # openssl mints the certificate authorities the shipper's
+            # pinned-CA case needs, and socat terminates TLS in front of the
+            # hub for it (hub-tests/t_fleet_ship.nim).
+            nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [
+              pkgs.clickhouse
+              pkgs.openssl
+              pkgs.socat
+            ];
             RUNQUOTA_CLICKHOUSE = "${pkgs.clickhouse}/bin/clickhouse";
             TZDIR = "${pkgs.tzdata}/share/zoneinfo";
           });

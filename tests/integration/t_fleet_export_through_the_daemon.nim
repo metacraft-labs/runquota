@@ -36,8 +36,9 @@
 ##   shipper records a failure and backs off); the shipper not reading the
 ##   not-ready text (it exits 1).
 ## * A reload without `[fleet]` turns the journal off, and `ExportSince` and
-##   `BackfillJournal` are then refused as not shipping. Mutation: the reload not re-planning the
-##   journal (a lease after it is still journaled).
+##   `BackfillJournal` are then refused as not shipping. Mutation: the
+##   reload not re-planning the journal (a lease after it is still
+##   journaled).
 ##
 ## The refusal of a non-administrator is in
 ## `t_participant_reads_aggregates_only`, which has a real second uid.
