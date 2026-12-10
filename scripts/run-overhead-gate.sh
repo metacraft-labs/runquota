@@ -3,7 +3,7 @@
 # THE MEASUREMENT OVERHEAD GATE: does turning RunQuota's measurements on make
 # a build more than 1% slower, in wall time or CPU time?
 #
-#   scripts/run-overhead-gate.sh [reprobuild-64|run-64|cargo-jobserver|synthetic] [gate options]
+#   scripts/run-overhead-gate.sh [reprobuild-64|run-64|fleet-ship|cargo-jobserver|synthetic] [gate options]
 #
 # See benchmarks/lib/runquota_overhead_gate.nim for what the gate does and
 # benchmarks/README.md for how to read its report. Exit status is the gate's:
@@ -89,11 +89,19 @@ case "${case_name}" in
       "--cli=$(pwd)/build/bin/runquota")
     run_gate ${pin[@]+"${pin[@]}"} "${gate_bin}" "${args[@]}" "$@"
     ;;
+  fleet-ship)
+    # run-64's workload with shipping to the fleet store in the ON arm only:
+    # the ship journal (a [fleet] table, fleet-ship=on) and the shipper's
+    # daemon-side exports every --fleet-ship-cadence seconds (default 30).
+    args+=("--daemon=$(pwd)/build/bin/runquotad"
+      "--cli=$(pwd)/build/bin/runquota")
+    run_gate ${pin[@]+"${pin[@]}"} "${gate_bin}" "${args[@]}" "$@"
+    ;;
   cargo-jobserver|synthetic)
     run_gate ${pin[@]+"${pin[@]}"} "${gate_bin}" "${args[@]}" "$@"
     ;;
   *)
-    echo "usage: $0 [reprobuild-64|run-64|cargo-jobserver|synthetic] [gate options]" >&2
+    echo "usage: $0 [reprobuild-64|run-64|fleet-ship|cargo-jobserver|synthetic] [gate options]" >&2
     exit 2
     ;;
 esac
