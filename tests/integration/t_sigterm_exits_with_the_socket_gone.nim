@@ -44,6 +44,16 @@
 ##      end that connection rather than wait for the client to hang up; on
 ##      a busy host there is always such a client, and waiting for it is
 ##      what made systemd SIGKILL the daemon at its stop timeout.
+##   4. **The SIGTERM arrives the moment the socket appears**, while the
+##      daemon is still starting. The endpoint is bound some way before the
+##      handler is armed, and a SIGTERM in between used to take its default
+##      disposition: exit 143 and the socket file left behind, so the next
+##      daemon on that path refused it ("private RunQuota endpoint already
+##      exists"). A supervisor stopping a daemon that has only just started,
+##      and every test that starts a daemon and stops it at once, land there.
+##      So this case asserts the opposite of the readiness rule below: it
+##      signals at the bound socket on purpose, and requires exit 0 with the
+##      socket gone.
 ##
 ## THE CLAUSE IN BOTH IS THE SAME ONE, and it is the strongest available: the
 ## daemon must reach `exit(0)` inside a bounded window. 0 is only reachable
@@ -66,11 +76,11 @@
 ## READINESS IS A COMPLETED ROUND TRIP AND NOT A BOUND SOCKET, and the
 ## distinction is load-bearing rather than fastidious. The endpoint is bound
 ## several steps BEFORE the SIGTERM handler is armed and the accept loop
-## starts, so a signal sent as soon as the socket appears lands in a window
-## where SIGTERM still has its default disposition -- the first draft of this
-## file did exactly that and watched the daemon die of 143 without ever
-## reaching the code under test, and watched the other case exit 0 from the
-## flag check the loop makes before its first `accept`. A served request is
+## starts. A signal sent in that window is held until the arming and then
+## handled (case 4 asserts it), so the shutdown it starts never goes through
+## the accept loop's wait at all: it exits from the flag check the loop
+## makes before its first `accept`. Cases 1 to 3 are about that wait, so
+## they must not signal before the loop has waited once. A served request is
 ## the only readiness signal that rules both out: the reply cannot exist
 ## unless the accept loop accepted the connection and a worker answered it,
 ## and both of those are downstream of the arming.
@@ -139,19 +149,25 @@ proc hostStateDir(root: string): string =
   setFilePermissions(result, {fpUserRead, fpUserWrite, fpUserExec,
     fpGroupRead, fpGroupExec, fpOthersRead, fpOthersExec})
 
-proc startDaemon(socketPath, stateDir: string): Process =
+proc startDaemon(socketPath, stateDir: string; spin = false): Process =
   ## A REAL DAEMON, waited for by the endpoint it binds rather than by its
   ## own account of having bound it.
+  ##
+  ## `spin` polls without sleeping, so the caller learns of the socket within
+  ## microseconds of the `bind`. Case 4 needs that: a 25 ms poll finds the
+  ## daemon already past the arming of its handler, and a SIGTERM sent then
+  ## says nothing about the window between the two. Measured: with the poll
+  ## the case passed against a daemon without the fix.
   result = startProcess(daemonPath(),
     args = @["--socket", socketPath,
             "--host-identity-file", stateDir / "host-id",
             "--ambient-sample-interval-millis", "0"] &
       pinnedCpuPressureArgs(stateDir),
     options = {poParentStreams})
-  var waited = 0
-  while waited < BindBudgetMillis and not endpointIsBound(socketPath):
-    sleep(25)
-    waited += 25
+  let deadline = getMonoTime() + initDuration(milliseconds = BindBudgetMillis)
+  while getMonoTime() < deadline and not endpointIsBound(socketPath):
+    if not spin:
+      sleep(25)
 
 proc requestServing(socketPath: string; step: proc (name: string)) =
   ## ONE REAL REQUEST, ANSWERED. `connect` already waits for `HelloOk` and
@@ -586,6 +602,49 @@ suite "sigterm_exits_with_the_socket_gone":
       check sessionEnded
 
       removeDir(root)
+    else:
+      skipBecause("there is no SIGTERM on Windows; runquotad's stop request comes from the Service Control Manager there")
+
+  test "a daemon TERMed the moment its socket appears exits and takes the socket with it":
+    # NO READINESS ROUND TRIP HERE, ON PURPOSE: `startDaemon(spin = true)`
+    # returns as soon as the socket inode exists, before the handler is armed.
+    # Three daemons, each on its own path and each checked on its own, so
+    # any one of them dying of the default disposition fails the case.
+    let privateOwner = bindPrivateBrokerOwnerToCaller()
+    defer: restorePrivateBrokerOwner(privateOwner)
+    when defined(posix):
+      for attempt in 1 .. 3:
+        let root = scratchRoot("early" & $attempt)
+        var endpointPolicy5: PrivateBrokerCallerPolicyBinding
+        defer: restorePrivateBrokerPolicy(endpointPolicy5)
+        let endpointDir = rendezvousDir(root, endpointPolicy5)
+        let socketPath = endpointDir / "d.sock"
+        let state = hostStateDir(root)
+        require fileExists(daemonPath())
+
+        var daemon = startDaemon(socketPath, state, spin = true)
+        var ending: Ending
+        try:
+          # The precondition: the daemon has bound its endpoint, so a stop
+          # now has a socket to take away.
+          require endpointIsBound(socketPath)
+          ending = termAndWait(daemon, ShutdownBudgetMillis)
+        finally:
+          if daemon.running:
+            daemon.kill()
+            discard daemon.waitForExit(5000)
+          daemon.close()
+
+        report("TERM at bind, attempt " & $attempt, ending)
+        # 0, not 143: the signal was handled, not left to its default.
+        check ending.exitCode == 0
+        check ending.elapsedMillis < float(ShutdownBudgetMillis)
+        # And the endpoint is free for the next daemon on this path: no
+        # socket inode left (`fileExists` is false for a socket, so it
+        # cannot say this).
+        check not endpointIsBound(socketPath)
+
+        removeDir(root)
     else:
       skipBecause("there is no SIGTERM on Windows; runquotad's stop request comes from the Service Control Manager there")
 
