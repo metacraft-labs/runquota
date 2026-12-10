@@ -25,7 +25,7 @@
 ## `execution_id` columns joins nothing and is left out, as the merge leaves
 ## it.
 ##
-## An APPROVED extension (G16, `approved`) whose shipped declaration is the
+## An APPROVED extension (`approved`) whose shipped declaration is the
 ## approved one, the same version and a ladder with the same digest, is not
 ## carried: its rows, the approved table's columns only, go to a second file
 ## (`approvedPath`), from which the ingest inserts them into the extension's

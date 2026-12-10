@@ -1,7 +1,6 @@
 ## An artifact naming a host id not bound to its token is refused with
 ## `refused-foreign-host` and inserts nothing; after `hosts rebind` the new
-## id is accepted (RFS-F2's `t_hub_refuses_a_foreign_host`; Fleet-Store
-## § The hub's ingest, step 4; FS-9).
+## id is accepted (Fleet-Store § The hub's ingest, step 4; FS-9).
 ##
 ## WHAT IS GUARDED, AND THE MUTATION EACH CASE IS KNOWN TO FAIL UNDER.
 ##

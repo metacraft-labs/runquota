@@ -1,5 +1,7 @@
 ## The extensions the operator approved: the only ones the fleet store has
-## tables for (Fleet-Store § The hub's ingest, step 5; G16).
+## tables for (Fleet-Store § The hub's ingest, step 5). Approval
+## is how an extension's rows become queryable columns, so an unapproved
+## declaration cannot create a table on the hub.
 ##
 ## The approved declarations are a list in the hub's Nix module options,
 ## handed to `runquota-hubd` as a JSON file:

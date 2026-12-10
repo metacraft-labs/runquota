@@ -15,11 +15,12 @@
 ## in `ingest_batches` with its outcome, refused or accepted, except when
 ## the hub itself failed (`503 failed`), which is not the artifact's fault.
 ## A request without a known token is counted in `/metrics` by reason only:
-## no host is known, and nothing it sent is kept (G15).
+## no host is known, and nothing it sent is kept, so an
+## unauthenticated sender cannot make the hub store or log its bytes.
 ##
 ## WHAT IS LOGGED. Nothing here logs. A refusal's detail goes back to the
 ## host that shipped the artifact and may name ids; the hub stores only the
-## reason and the digest (G15).
+## reason and the digest, never the detail.
 
 import std/[algorithm, json, monotimes, options, os, strutils, tables,
   tempfiles, times]

@@ -1,6 +1,5 @@
 ## The same artifact ingested twice inserts nothing the second time, and
-## every rollup counts each row once (RFS-F2's
-## `t_hub_ingest_is_idempotent`; Fleet-Store § Inserting by the lattice).
+## every rollup counts each row once (Fleet-Store § Inserting by the lattice).
 ##
 ## WHAT IS GUARDED, AND THE MUTATION EACH CASE IS KNOWN TO FAIL UNDER.
 ##

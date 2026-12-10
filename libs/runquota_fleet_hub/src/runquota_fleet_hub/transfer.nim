@@ -26,7 +26,8 @@
 ##   Strings become blobs in a column SQLite declares `blob`, text
 ##   otherwise.
 ## * Keys the hub asks for travel as an external data table, outside the
-##   query text (G3).
+##   query text, so no shipped value lands in ClickHouse's query log
+##   (which keeps the text, and the parameters, of every query).
 
 import std/[strutils]
 
