@@ -280,13 +280,37 @@ suite "cgroup placement rules":
     check resolveCgroupRoot("", own, 1000, hostSwitchOn = true, isLinux = false).state ==
       crsUnavailable
 
+proc entryOf(record: EnforcementRecord;
+             mechanism: EnforcementMechanism): EnforcementEntry =
+  for item in record.entries:
+    if item.mechanism == mechanism:
+      return item
+  raise newException(KeyError, "no " & $mechanism & " entry")
+
 suite "capability records":
   test "Linux with placement, and without":
+    # A root whose parent has no `cpu.idle` (a kernel before 5.15, or this
+    # path that names no cgroup at all): reclaimed work is held by the
+    # weight alone, which the record calls degraded and explains.
     let on = enforcementRecordFor("linux",
       CgroupRoot(state: crsDefault, path: "/sys/fs/cgroup/u/runquota.slice"), "")
     check on.placement == "on"
-    check on.gaps.len == 1
-    check on.gaps[0].mechanism == emMemoryCap
+    check on.gaps.len == 2
+    check on.entryOf(emReclaimed).level == elDegraded
+    check "no cgroup v2 cpu.idle" in on.entryOf(emReclaimed).gap
+    check on.entryOf(emMemoryCap).gap.len > 0
+    # The same with `cpu.idle` there: enforced, as an idle entity. The file
+    # is all the record reads (`cpuIdleOffered`), so a scratch parent that
+    # carries one stands for a kernel that offers it; nothing is placed.
+    let idleParent = getTempDir() / ("rq-idle-" & $getCurrentProcessId())
+    createDir(idleParent)
+    defer: removeDir(idleParent)
+    writeFile(idleParent / CpuIdleFileName, "0\n")
+    let idle = enforcementRecordFor("linux",
+      CgroupRoot(state: crsDefault, path: idleParent / "runquota.slice"), "")
+    check idle.gaps.len == 1
+    check idle.entryOf(emReclaimed).level == elEnforced
+    check "cpu.idle 1" in idle.entryOf(emReclaimed).how
     let off = enforcementRecordFor("linux",
       CgroupRoot(state: crsDefault, path: "/sys/fs/cgroup/u/runquota.slice"),
       "the cpu controller is not delegated")

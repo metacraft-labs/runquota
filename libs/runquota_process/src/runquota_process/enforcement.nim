@@ -134,9 +134,20 @@ proc linuxRecord(root: CgroupRoot; probeProblem: string; memory: MemoryProbe;
       entry(emPriority, elEnforced, "cgroup v2 cpu.weight of " &
         root.path & "/" & GroupDirPrefix & "<group> (low 25, normal 100, " &
         "high 400, urgent 1600)"),
-      entry(emReclaimed, elEnforced, "cgroup v2 cpu.weight " &
-        $ReclaimedCpuWeight & " of " & root.path & "/" & ReclaimedDirName &
-        ", and nice +" & $ReclaimedNiceIncrement),
+      # Enforced only as an idle entity (`cpu.idle 1`). The weight alone
+      # let a reclaimed burner take ~10% of the CPUs from a granted build
+      # on a Linux arm64 runner, so without `cpu.idle` it is degraded.
+      (if cpuIdleOffered(root):
+         entry(emReclaimed, elEnforced, "cgroup v2 cpu.idle 1 and cpu.weight " &
+           $ReclaimedCpuWeight & " of " & root.path & "/" & ReclaimedDirName &
+           ", and nice +" & $ReclaimedNiceIncrement)
+       else:
+         entry(emReclaimed, elDegraded, "cgroup v2 cpu.weight " &
+           $ReclaimedCpuWeight & " of " & root.path & "/" & ReclaimedDirName &
+           ", and nice +" & $ReclaimedNiceIncrement,
+           "this kernel has no cgroup v2 cpu.idle (Linux 5.15+), so " &
+           "reclaimed work is held by the minimum weight alone, which can " &
+           "leave it a few percent of the CPUs a granted build would use")),
       entry(emWidthCap, elEnforced,
         "cgroup v2 cpu.max of the tree's own leaf (runquota run --cap)"),
       linuxMemoryCapEntry(true, "", memory, memoryCapMode),

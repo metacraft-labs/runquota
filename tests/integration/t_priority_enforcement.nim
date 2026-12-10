@@ -17,7 +17,12 @@
 ##    one cgroup and the tool takes most of the CPU.
 ## 2. A reclaimed CPU burner (four processes) beside a granted build slows
 ##    the build by under 10% against the build alone. The burner runs in
-##    `reclaimed/shared` at weight 1. Mutation: running reclaimed work at
+##    `reclaimed/shared` at weight 1, and as an idle entity (`cpu.idle` 1)
+##    where the kernel offers it: weight 1 alone let a burner take 9.6-12.6%
+##    of the two CPUs on a Linux arm64 runner and slow the build 10.5%. The
+##    case checks both settings while each burner runs; without the
+##    `cpu.idle` write it fails on every Linux kernel that has the file
+##    (verified: `cpu.idle` read 0 in all three rounds). Mutation: running reclaimed work at
 ##    normal weight (`targetFor` giving the reclaimed directory its group's
 ##    weight) -- the build then gets about half the CPUs and takes about
 ##    twice as long.
@@ -364,6 +369,13 @@ when defined(linux):
   var daemon: Process
   var daemonStarted = false
   let cpus = cpuSetForTest()
+  # Whether this kernel has cgroup v2 `cpu.idle` (Linux 5.15+): the reclaimed
+  # directory is then expected to be an idle entity, not only weight 1. Read
+  # on the test root's PARENT, which exists before any launch and has the
+  # cpu controller (placement needs it delegated there); the root itself is
+  # created by the first launch, after this.
+  let kernelOffersCpuIdle = testRoot.len > 0 and
+    fileExists(testRoot.parentDir / "cpu.idle")
 
   if testRoot.len > 0:
     echo "host load at start: " & readFile("/proc/loadavg").strip() &
@@ -457,6 +469,7 @@ when defined(linux):
         var lateMs: seq[float]
         var burnerShares: seq[float]
         var reclaimedWeights: seq[string]
+        var reclaimedIdles: seq[string]
         let reclaimedDir = testRoot / ReclaimedDirName
 
         proc runBuild(tag: string): float =
@@ -529,6 +542,16 @@ when defined(linux):
             except IOError, OSError: "unreadable"
           reclaimedWeights.add(weightNow)
           check weightNow == $ReclaimedCpuWeight
+          # AND IT IS AN IDLE ENTITY where the kernel offers `cpu.idle`
+          # (cgroup v2, Linux 5.15+): weight 1 alone let a burner take 10%
+          # of the CPUs on a Linux arm64 runner. Where the kernel has no such
+          # file the weight is the fallback, and case 3 checks the record
+          # says `degraded`.
+          if kernelOffersCpuIdle:
+            let idleNow = try: readFile(reclaimedDir / "cpu.idle").strip()
+              except IOError, OSError: "unreadable"
+            reclaimedIdles.add(idleNow)
+            check idleNow == "1"
           waitUntil(b0)
           beside.add(runBuild("beside" & $round))
           let completion = burner.waitForCompletion()
@@ -550,7 +573,9 @@ when defined(linux):
         echo "  build start after t0 (ms, alone then beside, alternating): " &
           $lateMs & "; burner CPU share from t0 to each beside build's end: " &
           $burnerShares & "; reclaimed cpu.weight per round " &
-          $reclaimedWeights
+          $reclaimedWeights & ", cpu.idle per round " &
+          (if kernelOffersCpuIdle: $reclaimedIdles
+           else: "(this kernel has no cpu.idle)")
         check slowdown < SlowdownBound
         burnerSession.closeSession()
 
@@ -561,7 +586,13 @@ when defined(linux):
         check code == 0
         check "enforcement_os: linux placement=on cgroup_root=" & testRoot in text
         check "enforcement: priority enforced" in text
-        check "enforcement: reclaimed enforced" in text
+        # Reclaimed work is ENFORCED only as an idle entity; with the
+        # weight alone (a kernel without `cpu.idle`) it is degraded.
+        if kernelOffersCpuIdle:
+          check "enforcement: reclaimed enforced" in text
+          check "cpu.idle 1" in text
+        else:
+          check "enforcement: reclaimed degraded" in text
         check "enforcement: width-cap enforced" in text
         # The memory cap is kill by default on Linux, so with no host file
         # it is enforced wherever the root has the memory controller.

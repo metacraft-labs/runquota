@@ -133,7 +133,16 @@ const
   CapLeafPrefix* = "cap-"
   ReclaimedCpuWeight* = 1
     ## The kernel's minimum weight: a reclaimed tree yields to every placed
-    ## group and to unplaced work alike.
+    ## group and to unplaced work alike. Where the kernel offers `cpu.idle`
+    ## the reclaimed directory is also an idle entity (`cpuIdleOffered`);
+    ## the weight alone is the fallback.
+  CpuIdleFileName* = "cpu.idle"
+    ## cgroup v2 `cpu.idle` (Linux 5.15+). `1` schedules the directory as an
+    ## idle entity against its siblings: it runs only on CPU time every
+    ## other group and unplaced work leave unused. Weight 1 alone did not
+    ## hold that: on a Linux arm64 CI runner a weight-1 burner took 9.6-12.6%
+    ## of two CPUs from a weight-100 build in about half the rounds.
+    ## https://docs.kernel.org/admin-guide/cgroup-v2.html#cpu-interface-files
   CpuMaxPeriodMicros* = 100_000
     ## The kernel's default `cpu.max` period (100 ms).
   MinCpuMaxQuotaMicros* = 1_000
@@ -1806,6 +1815,16 @@ proc prepareTarget*(target: CgroupTarget; problem: var string;
       if not writeCgroupFile(dir / "cpu.weight", $target.cpuWeight, problem,
           vanished):
         return false
+      # THE RECLAIMED DIRECTORY IS AN IDLE ENTITY where the kernel offers
+      # `cpu.idle` (see `CpuIdleFileName`). A kernel without the file has
+      # the weight alone, which is the fallback and what the capability
+      # record then says (`degraded`). A file that is there and cannot be
+      # written is a failure like the weight's.
+      if target.dirName == ReclaimedDirName and
+          fileExists(dir / CpuIdleFileName):
+        if not writeCgroupFile(dir / CpuIdleFileName, "1", problem,
+            vanished):
+          return false
       if not enableCpuBelow(dir, problem, vanished): return false
     # `mcsControllerRoot` stops at the root: the group directory has the
     # memory files and its leaves are charged to it.
@@ -2061,6 +2080,21 @@ proc probeRoot*(root: CgroupRoot): string =
     ""
   else:
     "cgroups exist only on Linux"
+
+proc cpuIdleOffered*(root: CgroupRoot): bool =
+  ## Whether this kernel offers cgroup v2 `cpu.idle`, so the reclaimed
+  ## directory is placed as an idle entity and not by its weight alone.
+  ## WITHOUT creating anything, like `probeRoot`: read on the root when it
+  ## exists, else on its parent (which has the cpu controller, or there is
+  ## no placement at all). A cgroup with the cpu controller has `cpu.idle`
+  ## exactly when the kernel offers it (Linux 5.15+).
+  when defined(linux):
+    if not root.usable: return false
+    if dirExists(root.path):
+      return fileExists(root.path / CpuIdleFileName)
+    fileExists(root.path.parentDir / CpuIdleFileName)
+  else:
+    false
 
 proc rewriteGroupWeight*(root: CgroupRoot; group: string;
                          priority: SessionPriority;
