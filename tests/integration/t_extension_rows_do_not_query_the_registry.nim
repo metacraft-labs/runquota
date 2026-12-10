@@ -1,5 +1,5 @@
-## OS-1 ON THE EXTENSION ROW PATH: attaching a row to an execution must not
-## ask the database anything.
+## OBSERVATION NEVER PERTURBS, ON THE EXTENSION ROW PATH: attaching a row to
+## an execution must not ask the database anything.
 ##
 ## THE DEFECT THIS EXISTS FOR. ``admitExtensionRow`` read
 ## ``extension_registry`` out of the store for EVERY row, to learn two
@@ -13,7 +13,7 @@
 ## IT WAS INVISIBLE FROM THE ONE PLACE ANYBODY WAS LOOKING, and that is the
 ## harder half. ``rqExtensionRow`` is ONE-WAY: the sender is never
 ## acknowledged, so the spawn appears in no round-trip latency and in no
-## per-message percentile. The M1 socket baseline priced 268 per-execution
+## per-message percentile. The socket baseline priced 268 per-execution
 ## round trips per build at 4.3 ms and reported the remaining cost as
 ## belonging to ``CloseSession`` — 51 ms, twice a build, in a handler that
 ## touches no store at all. It was the backlog: a build sends its rows at
@@ -65,16 +65,6 @@ const
   ProbeExtension = "regreads_probe"
   UndeclaredExtension = "regreads_absent"
   ProbeKey = "regreads-write-path"
-  probeDdl = """
-create table ext_regreads_probe (
-  host_id text not null,
-  execution_id text not null,
-  probe_label text,
-  primary key (host_id, execution_id),
-  foreign key (host_id, execution_id)
-    references executions(host_id, execution_id)
-);
-"""
   MiB = 1024'u64 * 1024'u64
   BurstRows = 40
     ## Enough that "one read per row" and "no reads at all" cannot be
@@ -89,6 +79,10 @@ create table ext_regreads_probe (
     ## above the fixed figure and ten times below the defect, so no amount
     ## of load on a healthy host can reach it and no spawning
     ## implementation can duck under it.
+
+
+proc probeSteps(): seq[LadderStep] =
+  @[@[createTable([ladderColumn("probe_label", lctText)])]]
 
 proc scratchRoot(name: string): string =
   # Short on purpose: `Sockaddr_un_path_length` is 92 on macOS.
@@ -115,8 +109,8 @@ proc startDaemon(socketPath, stateDir: string): DaemonHandle =
   let process = startProcess(daemonPath(),
     args = @["--socket", socketPath,
              "--host-identity-file", stateDir / "host-id",
-             # Capture is off by default (it costs more than the
-             # measurement budget allows); this test reads what it records.
+             # Capture is named explicitly (on by default; this
+             # test does not lean on the default); this test reads what it records.
              "--measurement", "capture=on",
              # The ambient sampler is off so that nothing but this test's own
              # traffic can touch the store while the counters are being read.
@@ -186,7 +180,7 @@ suite "extension_rows_do_not_query_the_registry":
     defer: restorePrivateBrokerPolicy(endpointPolicy1)
     let socketPath = rendezvousDir(root, endpointPolicy1) / "d.sock"
     let state = hostStateDir(root)
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     require fileExists(daemonPath())
 
     putEnv("RUNQUOTA_SOCKET", socketPath)
@@ -201,7 +195,7 @@ suite "extension_rows_do_not_query_the_registry":
       # ---------------------------------------------------------------
       let beforeDeclare = rowCounters(client)
       check session.declareExtension(ProbeExtension, "regreads-test", 1,
-        [probeDdl]) == ""
+        probeSteps()) == ""
       let afterDeclare = rowCounters(client)
       check afterDeclare.registryReads > beforeDeclare.registryReads
 
@@ -285,7 +279,7 @@ suite "extension_rows_do_not_query_the_registry":
       var client = connectDefault()
       var session = client.registerSession("regreads-miss", "0.1.0")
       check session.declareExtension(ProbeExtension, "regreads-test", 1,
-        [probeDdl]) == ""
+        probeSteps()) == ""
 
       let leaseId = completeOneExecution(session)
       let before = rowCounters(client)
@@ -327,7 +321,7 @@ suite "extension_rows_do_not_query_the_registry":
       var client = connectDefault()
       var session = client.registerSession("regreads-ver", "0.1.0")
       check session.declareExtension(ProbeExtension, "regreads-test", 1,
-        [probeDdl]) == ""
+        probeSteps()) == ""
 
       let leaseId = completeOneExecution(session)
       let before = rowCounters(client)
@@ -370,7 +364,7 @@ suite "extension_rows_do_not_query_the_registry":
     defer: restorePrivateBrokerPolicy(endpointPolicy3)
     let socketPath = rendezvousDir(root, endpointPolicy3) / "d.sock"
     let state = hostStateDir(root)
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     require fileExists(daemonPath())
 
     putEnv("RUNQUOTA_SOCKET", socketPath)
@@ -379,7 +373,7 @@ suite "extension_rows_do_not_query_the_registry":
       var client = connectDefault()
       var session = client.registerSession("regreads-first", "0.1.0")
       check session.declareExtension(ProbeExtension, "regreads-test", 1,
-        [probeDdl]) == ""
+        probeSteps()) == ""
       session.closeSession()
       client.close()
     finally:
@@ -393,7 +387,7 @@ suite "extension_rows_do_not_query_the_registry":
       let beforeDeclare = rowCounters(client)
       # UP TO DATE: the store already carries version 1.
       check session.declareExtension(ProbeExtension, "regreads-test", 1,
-        [probeDdl]) == ""
+        probeSteps()) == ""
       let afterDeclare = rowCounters(client)
       check afterDeclare.registryReads == beforeDeclare.registryReads + 1
 

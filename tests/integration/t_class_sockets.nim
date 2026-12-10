@@ -17,6 +17,23 @@
 ##   lets the refused user's session register in class `ci`. (A client that
 ##   fell back to the shared socket is refused there:
 ##   `shared_socket_refuses_class_claim`.)
+## * `class_refusal_says_why` -- the same refusal, as the client library
+##   classifies it: `ClassSocketRefusedError.cause` is `crcKernelDenied`
+##   with `osError` `EACCES` and `failedEndpoint` the class socket. And for
+##   a class with no socket (`gpu`), with the shared socket made `0600`:
+##   `crcKernelDenied` with `EACCES` at the SHARED socket, while the
+##   message still names the class socket looked for. Mutations: taking
+##   the cause from anything but the failed connect's own errno (every
+##   Hello failure as "no answer") fails the first; reporting the class
+##   socket as the failed path after the client went on to the shared one
+##   fails the second. In that second case `runquota run` as the outsider
+##   refuses, naming the SHARED socket and its `EACCES`
+##   (`cannot use the RunQuota daemon at <shared>: class gpu refused,
+##   EACCES`), says the class has no socket of its own, and gives the
+##   missing-group hint for the shared socket, never "start the daemon".
+##   Mutation: `tryConnectDefault` reporting the refusal's `socketPath`
+##   (the absent class socket) and one hint for every cause, as it did
+##   before it read `failedEndpoint` and `cause`.
 ## * `class_socket_permitted_claim` -- a member of `ci` connects on
 ##   `class-ci.sock`, `HelloOk` there names `ci`, its session's group carries
 ##   class `ci` and its owner is the member's uid, and it is granted within
@@ -45,6 +62,17 @@
 ##   wider mode and the default group; skipping the group change leaves the
 ##   default group and fails the `lstat` assertion.
 ##
+## * `the accounts resolve by name in a fresh process` -- inside the
+##   accounts host, a process started after the accounts were arranged (as
+##   the daemon is), resolves every account
+##   and group of the table by name to its number through the C library.
+##   Mutation: not hiding the host's nscd (`prepareAccounts`) leaves the
+##   accounts unresolved on a host that runs nscd; `prepareAccounts`' own
+##   check then fails every scenario naming them, and without that check
+##   every other scenario reports a daemon refusing `socket-group = "ci"`.
+##   The case prints whether this host has an nscd socket directory; on a
+##   host without one the mutation is not visible here.
+##
 ## HOW IT RUNS. The suite (this process, the invoking user) re-executes this
 ## binary as the root of a user namespace (`enterAccountsHost`), which
 ## creates the accounts and runs one scenario: a real `runquotad` as `rqd`,
@@ -61,7 +89,7 @@
 import ../support/reasoned_skip
 
 when defined(linux):
-  import std/[json, os, osproc, posix, sets, streams, strtabs,
+  import std/[json, os, osproc, posix, sequtils, sets, streams, strtabs,
     strutils, tables, tempfiles, times, unittest]
 
   import runquota_client
@@ -76,6 +104,7 @@ when defined(linux):
     Head = "schema = \"runquota.host-config.v1\"\n"
     ClientRoleEnvVar = "RUNQUOTA_TEST_CLASS_SOCKET_CLIENT"
     PollRoleEnvVar = "RUNQUOTA_TEST_CLASS_SOCKET_POLL"
+    ResolveRoleEnvVar = "RUNQUOTA_TEST_CLASS_SOCKET_RESOLVE"
     BinariesEnvVar = "RUNQUOTA_TEST_CLASS_SOCKET_BIN"
     MiB = 1024'u64 * 1024'u64
 
@@ -104,6 +133,15 @@ when defined(linux):
         else: connectForClass(className, defaultEndpoint(), "rqcs")
     except CatchableError as error:
       echo "connect-failed " & oneLine(error.msg)
+      # WHY, as the library classified it (`ClassRefusalCause`): which path
+      # failed, and the errno of its connect.
+      if error of ClassSocketRefusedError:
+        let refusal = (ref ClassSocketRefusedError)(error)
+        when compiles(refusal.cause):
+          echo "refusal cause=" & $refusal.cause & " errno=" &
+            $refusal.osError & " failed=" & refusal.failedEndpoint
+        else:
+          echo "refusal cause=(this client does not say why)"
       return 3
     echo "connected socket_class=" &
       (if client.socketClass.len > 0: client.socketClass else: "-")
@@ -292,12 +330,33 @@ when defined(linux):
     ## Start `runquotad` as the daemon's account; true once its endpoint and
     ## every path in `waitFor` exist, false when it exited first (its output
     ## is then in `daemonOutput`).
-    host.daemon = startAs(host.daemonAccount, host.bin / "runquotad",
-      host.daemonArguments(cpuMilli), host.baseEnv())
+    ##
+    ## ITS OUTPUT GOES TO A FILE, NOT A PIPE. Nothing reads the daemon's
+    ## output while it runs, and it logs every connection and reload: a
+    ## pipe fills at 64 KiB, the daemon then blocks in `write(2)` with the
+    ## reload it is answering still open, and the scenario waits on that
+    ## reload forever (`class_sockets_created_as_declared` reloads 80
+    ## times). A file has no reader to wait for. `sh` opens it as the
+    ## daemon's account and `exec`s the daemon, so `host.daemon` is the
+    ## daemon's own pid for `running` and `terminate`. The log's path is
+    ## an argument (`$1`), not part of the script, so no character in it
+    ## needs quoting. The log is read on a timeout too, so a daemon that
+    ## never becomes ready is reported with what it said.
+    let log = host.root / "daemon.log"
+    writeFile(log, "")
+    chownTo(log, host.daemonAccount)
+    let sh = findExe("sh")
+    if sh.len == 0:
+      raise newException(OSError, "no `sh` on PATH to start runquotad with " &
+        "its output in a file")
+    var args = @["-c", "log=$1; shift; exec \"$@\" >>\"$log\" 2>&1", "sh",
+      log, host.bin / "runquotad"]
+    args.add(host.daemonArguments(cpuMilli))
+    host.daemon = startAs(host.daemonAccount, sh, args, host.baseEnv())
     let deadline = epochTime() + 30.0
     while epochTime() < deadline:
       if not host.daemon.running:
-        host.daemonOutput = host.daemon.outputStream.readAll()
+        host.daemonOutput = readFile(log)
         return false
       var info: Stat
       var ready = lstat(host.socket.cstring, info) == 0
@@ -307,6 +366,7 @@ when defined(linux):
       if ready:
         return true
       sleep(20)
+    host.daemonOutput = readFile(log)
     false
 
   proc stopDaemon(host: var Host) =
@@ -317,9 +377,17 @@ when defined(linux):
       host.daemon.close()
       host.daemon = nil
 
-  proc cliAs(host: Host; account: Account; args: openArray[string]):
+  proc cliAs(host: Host; account: Account; args: openArray[string];
+             extraEnv: openArray[(string, string)] = []):
       tuple[code: int, output: string] =
-    let process = startAs(account, host.bin / "runquota", args, host.clientEnv)
+    ## The shipped `runquota` CLI as `account`, with the clients'
+    ## environment and `extraEnv` on top; stderr merged into the output.
+    var env = host.clientEnv
+    if extraEnv.len > 0:
+      env = newStringTable(modeCaseSensitive)
+      for key, value in host.clientEnv: env[key] = value
+      for (key, value) in extraEnv: env[key] = value
+    let process = startAs(account, host.bin / "runquota", args, env)
     process.inputStream.close()
     let output = process.outputStream.readAll()
     let code = process.waitForExit()
@@ -417,6 +485,76 @@ when defined(linux):
     expect classed == 0, "no session group of class ci for the outsider"
     expect status{"active_sessions"}.getInt(-1) == 0,
       "no session at all was opened"
+
+  proc scenarioRefusalSaysWhy() =
+    ## The kernel's own denial, as a host makes it, is classified as one:
+    ## `crcKernelDenied` with `EACCES`, at the path whose connect failed.
+    var host = newHost("why")
+    defer:
+      host.stopDaemon()
+      removeDir(host.root)
+    host.writeHostFile(ciTable())
+    let ciSocket = host.run / "class-ci.sock"
+    expect host.startDaemon(waitFor = [ciSocket]),
+      "the daemon starts: " & host.daemonOutput
+    # The class socket is 0660 of group `ci`; the outsider is not in `ci`,
+    # so `connect(2)` fails with EACCES by the group bits.
+    var outsider = host.startClient(OutsiderAccount, "claim", "ci")
+    let failed = outsider.readUntil(["connect-failed", "connected"])
+    let why = outsider.readUntil(["refusal "])
+    outsider.finish()
+    echo "  outsider, class ci: " & failed
+    echo "  outsider, class ci: " & why
+    expect failed.startsWith("connect-failed"),
+      "the outsider cannot connect on the class socket"
+    expect "cause=crcKernelDenied" in why,
+      "the kernel's refusal of the class socket is a kernel denial"
+    expect ("errno=" & $EACCES & " ") in why, "it carries EACCES"
+    expect ("failed=" & ciSocket) in why, "it names the class socket"
+    # No socket for class `gpu`, and a shared socket this client may not
+    # use: the path that failed is the SHARED socket, and the refusal is
+    # the kernel's there, although the class socket looked for is absent.
+    expect chmod(host.socket.cstring, Mode(0o600)) == 0,
+      "the shared socket can be made owner-only"
+    var shut = host.startClient(OutsiderAccount, "claim", "gpu")
+    let failedShared = shut.readUntil(["connect-failed", "connected"])
+    let whyShared = shut.readUntil(["refusal "])
+    shut.finish()
+    discard chmod(host.socket.cstring, Mode(0o660))
+    echo "  outsider, class gpu, shared socket 0600: " & failedShared
+    echo "  outsider, class gpu, shared socket 0600: " & whyShared
+    expect failedShared.startsWith("connect-failed"),
+      "the outsider cannot connect on the shared socket"
+    expect (host.run / "class-gpu.sock") in failedShared,
+      "the message still names the class socket it looked for"
+    expect "cause=crcKernelDenied" in whyShared,
+      "the kernel's refusal of the shared socket is a kernel denial"
+    expect ("errno=" & $EACCES & " ") in whyShared, "it carries EACCES"
+    expect whyShared.endsWith("failed=" & host.socket),
+      "it names the shared socket as the path that failed"
+    # And RunQuota's own launcher decides from those fields: `runquota run`
+    # in the same case names the SHARED socket as the endpoint that refused
+    # and gives the missing-group hint, not "start a daemon" for a daemon
+    # that is running.
+    expect chmod(host.socket.cstring, Mode(0o600)) == 0,
+      "the shared socket can be made owner-only again"
+    let launched = host.cliAs(OutsiderAccount, ["run", "--", "true"],
+      [(ClassEnvVar, "gpu")])
+    discard chmod(host.socket.cstring, Mode(0o660))
+    echo "  outsider, runquota run, class gpu, shared socket 0600: " &
+      oneLine(launched.output)
+    expect launched.code == StrictRefusalExitCode,
+      "the launcher refuses and does not run the command"
+    expect ("cannot use the RunQuota daemon at " & host.socket &
+      ": class gpu refused, EACCES") in launched.output,
+      "the launcher names the shared socket and its EACCES"
+    expect ("does not carry the group that may connect to " & host.socket) in
+      launched.output, "the launcher gives the missing-group hint there"
+    expect ("The class has no socket of its own (" &
+      (host.run / "class-gpu.sock") & ")") in launched.output,
+      "the launcher says the class socket it looked for is absent"
+    expect "runquota daemon start" notin launched.output,
+      "the launcher does not tell it to start a daemon that is running"
 
   proc scenarioPermittedClaim() =
     var host = newHost("permit")
@@ -701,19 +839,55 @@ when defined(linux):
     expect gpuAfter.mode == gpuBefore.mode and
       gpuAfter.groupGid == gpuBefore.groupGid, "class-gpu.sock is unchanged"
 
+  proc resolveRole(): int =
+    ## The resolve role: look every account and group up by name, as a
+    ## process started after the accounts host was arranged, and print what
+    ## did not resolve.
+    let problems = resolutionProblems()
+    for problem in problems:
+      echo "unresolved " & problem
+    echo "resolved problems=" & $problems.len
+    0
+
+  proc scenarioAccountsResolve() =
+    ## A fresh process resolves the accounts by name, as the daemon must.
+    # The directory stays (hidden under an empty one), so it tells whether
+    # the host runs nscd; its socket must not be visible in it.
+    # `lstat`, not `fileExists`: a socket is not a regular file.
+    var info: Stat
+    let hostNscd = NscdSocketDirs.anyIt(dirExists(it))
+    let nscd = NscdSocketDirs.anyIt(lstat(cstring(it / "socket"), info) == 0)
+    echo "  this host has an nscd socket directory: " & $hostNscd &
+      "; its socket is visible inside: " & $nscd
+    var env = newStringTable(modeCaseSensitive)
+    env["PATH"] = getEnv("PATH")
+    env[ResolveRoleEnvVar] = "1"
+    let exe = getAppFilename()
+    let process = startAs(RootAccount, exe, [], env)
+    let output = process.outputStream.readAll()
+    let code = process.waitForExit()
+    process.close()
+    echo "  fresh process: " & oneLine(output)
+    expect code == 0 and "resolved problems=0" in output,
+      "every account and group resolves by name in a fresh process"
+    expect not nscd, "no nscd socket is visible inside the accounts host"
+
   proc insideMain(scenario: string): int =
     ## The accounts host's root: arrange the accounts, run one scenario.
     echo "RAN ON: " & accountsPlatform()
+    usePrivateTmp()
     let made = createTempDir("rqcs-accounts-", "", "/tmp")
     try:
       prepareAccounts(made)
       case scenario
       of "refuses_unpermitted_user": scenarioRefusesUnpermittedUser()
+      of "refusal_says_why": scenarioRefusalSaysWhy()
       of "permitted_claim": scenarioPermittedClaim()
       of "shared_socket_refuses": scenarioSharedSocketRefuses()
       of "created_as_declared": scenarioCreatedAsDeclared()
       of "root_daemon_restarts": scenarioRootDaemonRestarts()
       of "refused_reload_changes_nothing": scenarioRefusedReloadChangesNothing()
+      of "accounts_resolve": scenarioAccountsResolve()
       else: failures.add("unknown scenario " & scenario)
     except CatchableError as error:
       failures.add("the scenario raised: " & error.msg)
@@ -730,6 +904,8 @@ when defined(linux):
     quit(clientRole())
   if existsEnv(PollRoleEnvVar):
     quit(pollRole())
+  if existsEnv(ResolveRoleEnvVar):
+    quit(resolveRole())
   if existsEnv(InsideEnvVar):
     quit(insideMain(getEnv(InsideEnvVar)))
 
@@ -768,6 +944,8 @@ when defined(linux):
   suite "class_sockets":
     test "class_socket_refuses_unpermitted_user":
       runScenario("refuses_unpermitted_user")
+    test "class_refusal_says_why":
+      runScenario("refusal_says_why")
     test "class_socket_permitted_claim":
       runScenario("permitted_claim")
     test "shared_socket_refuses_class_claim":
@@ -778,16 +956,20 @@ when defined(linux):
       runScenario("root_daemon_restarts")
     test "a refused reload changes no class socket":
       runScenario("refused_reload_changes_nothing")
+    test "the accounts resolve by name in a fresh process":
+      runScenario("accounts_resolve")
 else:
   import std/unittest
 
   suite "class_sockets":
     for name in ["class_socket_refuses_unpermitted_user",
+                 "class_refusal_says_why",
                  "class_socket_permitted_claim",
                  "shared_socket_refuses_class_claim",
                  "class_sockets_created_as_declared",
                  "a root daemon restarts over a class socket it gave away",
-                 "a refused reload changes no class socket"]:
+                 "a refused reload changes no class socket",
+                 "the accounts resolve by name in a fresh process"]:
       test name:
         # No two-account helper for this platform yet
         # (`tests/support/class_socket_accounts`).

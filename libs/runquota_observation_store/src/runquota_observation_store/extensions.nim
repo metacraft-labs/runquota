@@ -1,6 +1,6 @@
 ## Domain extensions: product-owned tables joined to the execution spine.
 ##
-## The rule (OS-5): *RunQuota manages extension registration, migration,
+## The rule: *RunQuota manages extension registration, migration,
 ## retention cascade and merge, and MUST NOT interpret extension columns.*
 ##
 ## Everything in this module is MECHANISM. Not one line of it knows what
@@ -28,7 +28,7 @@
 ##
 ## Two other rules shape the entry points below.
 ##
-## * **Degrade, never fail (OS-4).** Nothing here raises. Every refusal is
+## * **Degrade, never fail.** Nothing here raises. Every refusal is
 ##   a returned value; a store that is not open answers "unavailable".
 ## * **A version that cannot be stored is REFUSED, never approximated.** A
 ##   client declaring a schema version this database has no route to would
@@ -37,9 +37,14 @@
 ##   carry. That is the extension-level form of the refusal the spine
 ##   already makes at ``openObservationStore``.
 
-import std/[options, strutils, tables]
+import std/[algorithm, options, strutils, tables]
 
-import ./ids, ./schema, ./sqlite_cli, ./store, ./types
+import runquota_ladder
+
+import ./aggregate_fold, ./ids, ./schema, ./sha256, ./sqlite_cli, ./store,
+  ./types
+
+export runquota_ladder
 
 const
   extensionTablePrefix* = "ext_"
@@ -62,10 +67,14 @@ const
 
 type
   ExtensionDeclaration* = object
-    ## What a client says about its own extension. ``migrations[i]`` takes
-    ## the extension's table from version ``i`` to version ``i + 1``, so
-    ## ``migrations[0]`` is the ``create table`` and the ladder is
-    ## forward-only exactly as the spine's is.
+    ## What a client says about its own extension. ``steps[i]`` takes the
+    ## extension's table from version ``i`` to version ``i + 1``, so
+    ## ``steps[0]`` creates the table and the ladder is forward-only
+    ## exactly as the spine's is.
+    ##
+    ## THE LADDER IS DATA, NEVER SQL (``runquota_ladder``).
+    ## RunQuota composes every statement from it; a declaration cannot name
+    ## another table, a trigger, a pragma or a file.
     ##
     ## The ladder is what makes a declared version STORABLE. A client that
     ## declares version N and carries fewer than N steps has named a
@@ -73,10 +82,10 @@ type
     extensionId*: string
     owner*: string
     schemaVersion*: int64
-    migrations*: seq[string]
+    steps*: seq[LadderStep]
 
   ExtensionOutcome* = enum
-    ## The result of declaring an extension. Four acceptances and five
+    ## The result of declaring an extension. Four acceptances and the
     ## refusals, distinguished because "refused" and "accepted an older
     ## client" must never be told apart by their side effects alone.
     eoCreated = "created"
@@ -89,6 +98,13 @@ type
     eoRefusedShape = "refused-shape"
     eoRefusedMigrationFailed = "refused-migration-failed"
     eoRefusedOwner = "refused-owner"
+    eoRefusedFormat = "refused-format"
+      ## The declaration's ladder breaks a rule of the data form, or it
+      ## arrived as SQL text, which the daemon never runs.
+    eoRefusedLadderConflict = "refused-ladder-conflict"
+      ## The declaration's steps differ from the ladder the registry
+      ## recorded for the versions both cover: one id and version name one
+      ## schema, so a second ladder under them is another product's table.
 
   ExtensionWrite* = enum
     ## The result of writing one extension row.
@@ -127,8 +143,8 @@ type
   DoomedExecutions* = object
     ## WHICH executions a pass is about, as a value.
     ##
-    ## M12 had one shape and spelled it as an ``int64`` cutoff. M15's
-    ## row-count bound cannot be spelled that way at all: with N rows to
+    ## The extension mechanism had one shape and spelled it as an
+    ## ``int64`` cutoff. Retention's row-count bound cannot be spelled that way at all: with N rows to
     ## keep, whether a given row is doomed depends on how many others there
     ## are, so there is no timestamp that expresses it. Making the doomed
     ## set a value keeps ONE cascade — the registry-driven one below — for
@@ -286,7 +302,8 @@ proc extensionCascadeWhere*(tableName, hostId: string;
 
 proc extensionCascadeStatement*(tableName, hostId: string;
                                 startedBeforeUnixMillis: int64): string =
-  ## The age-bounded cascade, which is the shape M12 shipped.
+  ## The age-bounded cascade, which is the shape the extension mechanism
+  ## shipped with.
   extensionCascadeWhere(tableName, hostId,
     startedBefore(startedBeforeUnixMillis))
 
@@ -378,10 +395,114 @@ proc extensionTableExists*(store: ObservationStore;
   rows.len == 1 and rows[0].len == 1 and rows[0][0].strip() == "1"
 
 proc ladderCovers(declaration: ExtensionDeclaration; upTo: int64): bool =
-  ## Whether the declaration carries the DDL to reach version ``upTo``.
+  ## Whether the declaration carries the steps to reach version ``upTo``.
   ## This is what "a version this database can store" means: a version is
   ## storable exactly when there is a step for every version below it.
-  upTo >= 1 and declaration.migrations.len >= int(upTo)
+  upTo >= 1 and declaration.steps.len >= int(upTo)
+
+proc declarationRefusal*(declaration: ExtensionDeclaration): string =
+  ## Why this declaration's ladder breaks a rule of the data form, or "".
+  ## Checked over the steps up to the declared version, which are the only
+  ## steps a declaration ever runs.
+  ladderRefusal(declaration.extensionId, declaration.steps,
+    int(declaration.schemaVersion))
+
+proc ladderDigest*(ladder: string): string =
+  ## The digest of a ladder's byte form (``encodeLadder``), in the store's
+  ## identity style: ``sha256:`` and 64 lowercase hex digits.
+  "sha256:" & sha256Hex(ladder)
+
+proc declaredLadder(declaration: ExtensionDeclaration; upTo: int64): string =
+  ## The byte form of the declaration's first ``upTo`` steps, which is what
+  ## the registry records for a declaration that reached version ``upTo``.
+  encodeLadder(declaration.steps[0 ..< min(int(upTo),
+    declaration.steps.len)])
+
+proc registeredSteps*(row: ExtensionRegistryRow;
+                      steps: var seq[LadderStep]): bool =
+  ## The ladder the registry recorded for ``row``, decoded. False when none
+  ## is recorded (an extension registered while ladders were SQL text) or
+  ## the recorded bytes do not decode.
+  row.ladder.len > 0 and decodeLadder(row.ladder, steps)
+
+proc releasableColumns*(row: ExtensionRegistryRow): seq[string] =
+  ## The columns the registered ladder marks RELEASABLE, in the order the
+  ## ladder adds them: the owning product's statement that each carries no
+  ## path, branch name or command shape, which an export policy that
+  ## redacts extension text reads. Empty when no ladder is recorded, so an
+  ## extension whose ladder RunQuota never saw has nothing releasable.
+  var steps: seq[LadderStep]
+  if row.registeredSteps(steps):
+    result = releasableColumns(steps, steps.len)
+
+proc ladderConflicts(registered: ExtensionRegistryRow;
+                     declaration: ExtensionDeclaration): bool =
+  ## Whether the declaration's steps differ from the registered ladder for
+  ## the versions both cover. The registered ladder holds the steps up to
+  ## the registered version; a declaration of an older version covers fewer
+  ## and is compared on those, one of a newer version on all of them. A
+  ## registry with no ladder recorded conflicts with nothing. A recorded
+  ## ladder that no longer decodes conflicts with everything: the registry
+  ## is RunQuota's own record, and a declaration is never measured against
+  ## a record it cannot read.
+  if registered.ladder.len == 0:
+    return false
+  var recorded: seq[LadderStep]
+  if not decodeLadder(registered.ladder, recorded):
+    return true
+  let shared = min(min(recorded.len, declaration.steps.len),
+    int(declaration.schemaVersion))
+  encodeLadder(recorded[0 ..< shared]) !=
+    encodeLadder(declaration.steps[0 ..< shared])
+
+proc recordLadderStatement(extensionId, ladder: string): string =
+  ## The registry update that records ``ladder`` for ``extensionId``.
+  "update extension_registry set ladder = x'" & ladder.toHex() &
+    "', ladder_digest = " & encodeText(ladderDigest(ladder)) &
+    " where extension_id = " & encodeText(extensionId) & ";\n"
+
+const registryMovedConstraint* = "rq_registry_moved"
+  ## The name SQLite reports when the registry row a declaration read was
+  ## changed before its write: another process declared the same extension
+  ## in between.
+
+proc registryUnmovedGate*(update: string): string =
+  ## ``update`` (one registry update whose WHERE names the row exactly as
+  ## it was read), then a statement that ABORTS the declaration's
+  ## transaction unless the update changed that row. The registry is read
+  ## outside the transaction, so a write must not land on a row another
+  ## declarer moved in between: that one's ladder would be overwritten
+  ## without ever being compared.
+  "create temp table rq_registry_gate (ok integer constraint " &
+    registryMovedConstraint & " check (ok = 1));\n" & update &
+    "insert into rq_registry_gate select changes();\n"
+
+proc tableColumnsMatch(store: ObservationStore; tableName: string;
+                       steps: openArray[LadderStep]; upTo: int): bool =
+  ## Whether the table has exactly the columns the first ``upTo`` steps
+  ## compose. Asked before a ladder is recorded for a table an older SQL
+  ## ladder created, so the record describes the table that exists.
+  var expected = ladderColumnNames(steps, upTo)
+  var actual: seq[string] = @[]
+  for row in store.runQuery("select hex(name) from pragma_table_info(" &
+      encodeText(tableName) & ");"):
+    if row.len != 1: return false
+    try: actual.add(parseHexStr(row[0].strip()))
+    except ValueError: return false
+  expected.sort()
+  actual.sort()
+  expected == actual
+
+proc declarationFailure(store: ObservationStore): ExtensionOutcome =
+  ## What a declaration that failed to run is answered. The shape gate, a
+  ## step that failed (or that the guard refused) and contention are told
+  ## apart by the error the store recorded: one says the table is not
+  ## joinable to the spine, one that its DDL did not run, and a busy
+  ## timeout is not a verdict on the declaration at all ("not now").
+  if isContention(store.lastError): eoUnavailable
+  elif registryMovedConstraint in store.lastError: eoUnavailable
+  elif extensionShapeConstraint in store.lastError: eoRefusedShape
+  else: eoRefusedMigrationFailed
 
 proc declareExtension*(store: ObservationStore;
                        declaration: ExtensionDeclaration): ExtensionOutcome =
@@ -419,37 +540,38 @@ proc declareExtension*(store: ObservationStore;
   let registeredAt = unixMillisNow()
 
   if existing.isNone:
+    # A NEW extension's id also holds no `__`, so its table name can never
+    # be another extension's index name. An extension registered before
+    # that rule keeps its id.
+    if not isExtensionIdentifier(declaration.extensionId):
+      return eoRefusedIdentifier
     if not ladderCovers(declaration, declaration.schemaVersion):
       return eoRefusedUnstorableVersion
-    var sql = "begin immediate;\n"
-    for step in 0 ..< int(declaration.schemaVersion):
-      sql.add(declaration.migrations[step] & "\n")
-    sql.add(extensionShapeGate(tableName))
-    sql.add("insert into extension_registry (extension_id, schema_version, " &
-      "owner, table_name, registered_at_unix_millis) values (" &
+    if declarationRefusal(declaration).len > 0:
+      return eoRefusedFormat
+    let guarded = composeSteps(declaration.extensionId, declaration.steps, 0,
+      int(declaration.schemaVersion)).join("\n")
+    var after = extensionShapeGate(tableName)
+    let ladder = declaration.declaredLadder(declaration.schemaVersion)
+    after.add("insert into extension_registry (extension_id, schema_version, " &
+      "owner, table_name, registered_at_unix_millis, ladder, ladder_digest) " &
+      "values (" &
       encodeText(declaration.extensionId) & ", " &
       encodeInt(declaration.schemaVersion) & ", " &
       encodeText(declaration.owner) & ", " & encodeText(tableName) & ", " &
-      encodeInt(registeredAt) & ");\n")
-    sql.add("commit;\n")
-    if not store.runStatement(sql):
-      # The shape gate and a failing migration step are told apart by what
-      # the store recorded, because they are refusals of different things:
-      # one says the client's table is not joinable to the spine, the other
-      # says its DDL did not run.
-      # A busy timeout is not a verdict on the declaration: the write lock
-      # was held (typically by a retention delete) for longer than the
-      # store waits. Answered `unavailable`, which the client already reads
-      # as "not now", and the store stays writable.
-      if isContention(store.lastError): return eoUnavailable
-      return if extensionShapeConstraint in store.lastError: eoRefusedShape
-             else: eoRefusedMigrationFailed
+      encodeInt(registeredAt) & ", x'" & ladder.toHex() & "', " &
+      encodeText(ladderDigest(ladder)) & ");\n")
+    after.add("commit;\n")
+    if not store.executeDeclaration(guarded, after, tableName):
+      return store.declarationFailure()
     store.rememberExtension(ExtensionRegistryRow(
       extensionId: declaration.extensionId,
       schemaVersion: declaration.schemaVersion,
       owner: declaration.owner,
       tableName: tableName,
-      registeredAtUnixMillis: registeredAt))
+      registeredAtUnixMillis: registeredAt,
+      ladder: ladder,
+      ladderDigest: ladderDigest(ladder)))
     return eoCreated
 
   let registered = existing.get
@@ -458,7 +580,8 @@ proc declareExtension*(store: ObservationStore;
   # second client declaring the same id under a different owner was
   # silently accepted and wrote into the first one's table -- which is what
   # a forked copy of a shared extension constant looks like from here, and
-  # exactly what OS-8 asks two runners NOT to do accidentally. Two runners
+  # exactly what framework neutrality asks two runners NOT to do
+  # accidentally. Two runners
   # that legitimately share one generic extension share one owner constant
   # precisely so that this comparison holds for them; a runner that spelled
   # its own would be the case this refuses.
@@ -473,27 +596,76 @@ proc declareExtension*(store: ObservationStore;
     # from, and the honest answer is that this database cannot store the
     # extension at all.
     return eoRefusedShape
+  # A LADDER THAT BREAKS A RULE IS REFUSED EVEN WHEN NOTHING WOULD RUN: an
+  # up-to-date or older declaration composes no DDL, but it is still a
+  # declaration, and one that breaks a rule of the data form is refused.
+  # The rules of the STEPS: a registered id keeps its id even when it
+  # predates the rule on ids, but never escapes the rules of its ladder.
+  let covers = ladderCovers(declaration, declaration.schemaVersion)
+  if covers and stepsRefusal(declaration.steps,
+      int(declaration.schemaVersion)).len > 0:
+    return eoRefusedFormat
+  # ONE ID AND VERSION NAME ONE SCHEMA. Checked before the version
+  # comparison, so an up-to-date or older declaration with another ladder is
+  # refused too, and REFUSED BEFORE ANYTHING RUNS.
+  if ladderConflicts(registered, declaration):
+    return eoRefusedLadderConflict
   if declaration.schemaVersion == registered.schemaVersion:
+    if registered.ladder.len == 0 and covers:
+      # A TABLE AN OLDER LADDER CREATED gets its ladder recorded by the
+      # first data-form declaration of its version: the product's own
+      # statement of the table it already has, and the only source of its
+      # releasable marks. Only when the steps compose exactly the columns
+      # the table has; a ladder that describes another table conflicts
+      # with the one registered. Nothing else changes.
+      if not store.tableColumnsMatch(tableName, declaration.steps,
+          int(declaration.schemaVersion)):
+        return eoRefusedLadderConflict
+      let ladder = declaration.declaredLadder(declaration.schemaVersion)
+      var after = registryUnmovedGate(recordLadderStatement(
+        declaration.extensionId, ladder).replace(";\n",
+        " and ladder is null and schema_version = " &
+        encodeInt(registered.schemaVersion) & ";\n"))
+      after.add("commit;\n")
+      if not store.executeDeclaration("", after, tableName):
+        return store.declarationFailure()
+      var recorded = registered
+      recorded.ladder = ladder
+      recorded.ladderDigest = ladderDigest(ladder)
+      store.rememberExtension(recorded)
     return eoUpToDate
   if declaration.schemaVersion < registered.schemaVersion:
     return eoAcceptedOlder
-  if not ladderCovers(declaration, declaration.schemaVersion):
+  if not covers:
     return eoRefusedUnstorableVersion
+  if registered.ladder.len == 0 and not store.tableColumnsMatch(tableName,
+      declaration.steps, int(registered.schemaVersion)):
+    # A table an older ladder created is migrated only by a ladder whose
+    # steps up to its version compose the columns it has: those steps are
+    # recorded as its ladder below.
+    return eoRefusedLadderConflict
 
-  var sql = "begin immediate;\n"
-  for step in int(registered.schemaVersion) ..< int(declaration.schemaVersion):
-    sql.add(declaration.migrations[step] & "\n")
-  sql.add("update extension_registry set schema_version = " &
-    encodeInt(declaration.schemaVersion) & " where extension_id = " &
-    encodeText(declaration.extensionId) & ";\n")
-  sql.add(extensionShapeGate(tableName))
-  sql.add("commit;\n")
-  if not store.runStatement(sql):
-    if isContention(store.lastError): return eoUnavailable
-    return if extensionShapeConstraint in store.lastError: eoRefusedShape
-           else: eoRefusedMigrationFailed
+  let guarded = composeSteps(declaration.extensionId, declaration.steps,
+    int(registered.schemaVersion), int(declaration.schemaVersion)).join("\n")
+  let ladder = declaration.declaredLadder(declaration.schemaVersion)
+  # The version moves only from the version read, and the ladder only from
+  # the ladder read (none, or the one compared above).
+  var after = registryUnmovedGate("update extension_registry set " &
+    "schema_version = " & encodeInt(declaration.schemaVersion) &
+    " where extension_id = " & encodeText(declaration.extensionId) &
+    " and schema_version = " & encodeInt(registered.schemaVersion) &
+    " and " & (if registered.ladder.len == 0: "ladder is null"
+               else: "ladder = x'" & registered.ladder.toHex() & "'") &
+    ";\n")
+  after.add(recordLadderStatement(declaration.extensionId, ladder))
+  after.add(extensionShapeGate(tableName))
+  after.add("commit;\n")
+  if not store.executeDeclaration(guarded, after, tableName):
+    return store.declarationFailure()
   var migrated = registered
   migrated.schemaVersion = declaration.schemaVersion
+  migrated.ladder = ladder
+  migrated.ladderDigest = ladderDigest(ladder)
   store.rememberExtension(migrated)
   eoMigrated
 
@@ -508,7 +680,8 @@ proc admitExtensionRow*(store: ObservationStore;
   ## Every check ``insertExtensionRow`` makes, WITHOUT executing anything,
   ## returning the statement that would be run.
   ##
-  ## Split out for the write path M17 needs and for no other reason. The
+  ## Split out for the write path reprobuild's action extension table
+  ## needs and for no other reason. The
   ## background observation writer is PATH-ADDRESSED — it must not touch
   ## the ``ObservationStore`` ref owned by the daemon thread — so the
   ## checks, every one of which needs the registry, have to happen on the
@@ -562,7 +735,7 @@ proc insertExtensionRow*(store: ObservationStore;
                          row: ExtensionRow): ExtensionWrite =
   ## Writes one extension row on behalf of a client declaring
   ## ``declaration.schemaVersion``. Admission and execution, in the
-  ## synchronous shape M12 shipped.
+  ## synchronous shape the extension mechanism shipped with.
   let admitted = store.admitExtensionRow(declaration, row)
   if admitted.outcome != ewWritten:
     return admitted.outcome
@@ -715,7 +888,18 @@ proc pruneExecutions*(store: ObservationStore; hostId: string;
   sql.add("delete from executions where " & clause & ";\n")
   sql.add("commit;\n")
 
-  if not store.runStatement(sql):
+  let deleted = store.runStatement(sql)
+  # THE PUBLISHED AGGREGATE'S FOLDS MAY HAVE COUNTED THE ROWS THIS REMOVED,
+  # so they are discarded after EVERY attempt, whatever it answered and
+  # whatever ``counts`` said. ``counts`` is read before the delete's own
+  # transaction, so it cannot see rows the observation writer committed in
+  # between; a count bound at its steady state reads 0 doomed rows and
+  # then deletes the ones that commit next. A fold re-read from the store
+  # costs one query per key; a fold that kept a removed row would publish
+  # a count and a peak the socket no longer answers, for the daemon's
+  # lifetime (``aggregate_fold``).
+  discardAggregateFolds()
+  if not deleted:
     result.executionsRemoved = 0
     result.extensionRowsRemoved = 0
     result.carriedRowsRemoved = 0
@@ -725,5 +909,6 @@ proc pruneExecutions*(store: ObservationStore; hostId: string;
 
 proc pruneExecutionsBefore*(store: ObservationStore; hostId: string;
                             startedBeforeUnixMillis: int64): PruneOutcome =
-  ## The age-bounded pass, which is the shape M12 shipped.
+  ## The age-bounded pass, which is the shape the extension mechanism
+  ## shipped with.
   store.pruneExecutions(hostId, startedBefore(startedBeforeUnixMillis))

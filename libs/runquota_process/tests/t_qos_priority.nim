@@ -42,10 +42,11 @@ import runquota_process
 
 when defined(macosx):
   import std/posix
+  import relative_nice
+  import reasoned_skip
 
   proc getpriority(which: cint; who: cuint): cint {.
     importc, header: "<sys/resource.h>".}
-  var PRIO_PROCESS {.importc, header: "<sys/resource.h>".}: cint
   var PRIO_DARWIN_PROCESS {.importc, header: "<sys/resource.h>".}: cint
 
   type ProcTaskInfo {.importc: "struct proc_taskinfo",
@@ -64,7 +65,7 @@ when defined(macosx):
     var info: ProcTaskInfo
     discard procPidinfo(getpid(), PROC_PIDTASKINFO, 0'u64, addr info,
       cint(sizeof(info)))
-    $getpriority(PRIO_PROCESS, 0) & " " &
+    $ownNice() & " " &
       $getpriority(PRIO_DARWIN_PROCESS, 0) & " " & $info.pti_priority
 
   if paramCount() >= 1 and paramStr(1) == "--report":
@@ -211,7 +212,7 @@ when defined(macosx):
       check none.background == 0
       check background.background == 1
       check background.schedulingPriority < none.schedulingPriority
-      check background.nice == none.nice   # the tier adds no nice
+      checkNice(background.nice, none.nice, base = none.nice)   # the tier adds no nice
       # The grandchild: the child starts a process of its own.
       var tree = commandSpec([getAppFilename(), "--report", "--grandchild"])
       tree.qosTier = QosTierBackground
@@ -260,9 +261,13 @@ when defined(macosx):
 
     test "a reclaimed nice is kept beside the tier":
       let none = launchObserved(commandSpec([getAppFilename(), "--report"]))
-      var spec = commandSpec([getAppFilename(), "--report"])
-      spec.niceIncrement = 10
-      spec.qosTier = QosTierBackground
-      let observed = launchObserved(spec)
-      check observed.nice == none.nice + 10
-      check observed.background == 1
+      # The nice IS this case's subject: where the clamp hides it, skip.
+      if not niceRoomFrom(none.nice):
+        skipBecause(noNiceRoomReason(none.nice))
+      else:
+        var spec = commandSpec([getAppFilename(), "--report"])
+        spec.niceIncrement = ReclaimedNiceIncrement
+        spec.qosTier = QosTierBackground
+        let observed = launchObserved(spec)
+        check observed.nice == nicedFrom(none.nice, ReclaimedNiceIncrement)
+        check observed.background == 1

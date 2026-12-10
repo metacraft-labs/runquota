@@ -107,8 +107,8 @@ proc startDaemon(socketPath, observationDb, identityFile: string):
   let process = startProcess(
     daemonPath(),
     args = @["--socket", socketPath, "--observation-db", observationDb,
-             # Capture is off by default (it costs more than the measurement
-             # budget allows); the identity is resolved only where it is on.
+             # Capture is named explicitly (on by default; this test does not lean
+             # on the default); the identity is resolved only where it is on.
              "--measurement", "capture=on",
              "--host-identity-file", identityFile] &
            pinnedCpuPressureArgs(socketPath.parentDir),
@@ -232,7 +232,7 @@ suite "host_identity_refusal":
     checkStableIdentity(first, second)
 
   test "the REAL default path resolves to one outcome, not one per call":
-    ## M13c's same-`host_id` clause, re-run against what actually ships.
+    ## The scope work's same-`host_id` clause, re-run against what actually ships.
     ## Both earlier experiments passed an explicit path in `/private/tmp`,
     ## so `defaultHostIdentityFile()` had never been resolved by a test.
     ##
@@ -413,7 +413,7 @@ suite "host_identity_provisioning":
     check defaultHostIdentityFile() == hostWideStateDir / "host-id"
     check "identityFileName = \"host-id\"" in hostState
 
-    # M13d: THE RENDEZVOUS DIRECTORY IS THE SECOND HOST-WIDE PATH, and it
+    # THE RENDEZVOUS DIRECTORY IS THE SECOND HOST-WIDE PATH, and it
     # is duplicated the same way, so it can drift the same way. Its group
     # is checked too: the group is the admission list, and a rendezvous
     # provisioned without one is either unreachable or open to everybody.

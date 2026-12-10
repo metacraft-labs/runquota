@@ -43,8 +43,11 @@
 ## PREREQUISITES, which fail each case rather than skip it, naming what is
 ## missing: `unshare` with `--map-auto` (util-linux >= 2.38, and subordinate
 ## id ranges for this user) whose namespace root can `chown` (probed by doing
-## it); an account `nobody`; a supplementary group of the invoking account
-## below 65536 that is not its primary group.
+## it); `sg(1)` and a named primary group, when this process's real gid is
+## not its account's primary group (`newuidmap(1)` refuses it, so `unshare`
+## is started under `sg <primary group>`); an account `nobody`; a
+## supplementary group of the invoking account below 65536 that is not its
+## primary group.
 ##
 ## Linux only: darwin has no user namespaces; the same drop was run there
 ## as real root with `sudo`.
@@ -58,6 +61,7 @@ when defined(linux):
   import daemon_binary
   import private_daemon_fixture
   import runquota_client
+  import user_namespaces
   import runquota_cli_support/nix_hook
 
   proc flockCall(fd: cint; operation: cint): cint {.
@@ -351,15 +355,19 @@ when defined(linux):
   proc inNamespace(unshare, root, role: string): tuple[code: int,
       output: string] =
     ## This binary again, in `role`, as root of a user namespace whose ids
-    ## 1..65535 map to this user's subordinate ids (`--map-auto`).
+    ## 1..65535 map to this user's subordinate ids (`--map-auto`). Started
+    ## under `sg <primary group>` where this process's real gid is not its
+    ## account's primary group (`underPrimaryGroup`), which `newuidmap`
+    ## requires.
     var env = newStringTable(modeCaseSensitive)
     for key, value in envPairs(): env[key] = value
     env[RoleVar] = role
     env[AccountVar] = $getpwuid(getuid()).pw_name
     env["RUNQUOTA_TEST_HOLDER_GROUPS_DIR"] = root
-    let inner = startProcess(unshare, workingDir = getCurrentDir(), env = env,
-      args = ["--map-auto", "--map-root-user", getAppFilename()],
-      options = {poStdErrToStdOut})
+    let launch = underPrimaryGroup([unshare, "--map-auto", "--map-root-user",
+      getAppFilename()]).command
+    let inner = startProcess(launch[0], workingDir = getCurrentDir(),
+      env = env, args = launch[1 .. ^1], options = {poStdErrToStdOut})
     result.output = inner.outputStream.readAll()
     result.code = inner.waitForExit()
     inner.close()
@@ -367,18 +375,26 @@ when defined(linux):
   suite "the holder's groups, as root in a user namespace":
     discard cliPath()      # refuse a stale build before anything starts
     # THE PREREQUISITES, each named, and each failing every case that needs
-    # it rather than ending the binary: `unshare` on PATH; the scratch
-    # directory's ancestors searchable by other users; and a user namespace
-    # whose root can do what the cases need. That last one is asked by
-    # DOING it (`probeInsideNamespace`): `newuidmap` refuses a process
-    # whose real gid is not its account's primary group (a shell under
-    # `sg <group>` or `newgrp`), a host without subordinate ids refuses
-    # everyone, and a host may create the namespace yet give its root no
-    # capabilities, which only the operation itself shows.
+    # it rather than ending the binary: `unshare` on PATH; a way to start it
+    # as this account's primary group (`newuidmap` refuses a process whose
+    # real gid is not that group -- a shell under `sg <group>` or `newgrp`,
+    # an agent session started with gid `runquota` -- so `unshare` is
+    # started under `sg <primary group>` when the gid differs, and only a
+    # session that cannot switch fails, naming why: `user_namespaces`); the
+    # scratch directory's ancestors searchable by other users; and a user
+    # namespace whose root can do what the cases need. That last one is
+    # asked by DOING it (`inNamespace`): a host without subordinate ids
+    # refuses everyone, and a host may create the namespace yet give its
+    # root no capabilities, which only the operation itself shows.
     let unshare = findExe("unshare")
     var problem = ""
     if unshare.len == 0:
       problem = "unshare is not on PATH"
+    else:
+      let launch = underPrimaryGroup([unshare, "--map-auto",
+        "--map-root-user", "true"])
+      if launch.refused.len > 0:
+        problem = launch.refused
     # THE SCRATCH DIRECTORY MUST BE REACHABLE BY THE DROPPED IDS: they are
     # other uids, and a private TMPDIR (`nix develop` sets a 0700
     # `/tmp/nix-shell.*`) would refuse them on its way to the endpoint,

@@ -10,7 +10,7 @@
 ## * **Nothing here raises.** Detection runs on the daemon's startup path
 ##   and a machine that will not answer a question yields the documented
 ##   ``unknown`` for that field, never an exception and never a plausible
-##   guess. OS-4 applies to observation, and hardware detection is
+##   guess. Degrade-never-fail applies to observation, and hardware detection is
 ##   observation.
 ## * **Only stable facts.** Every field feeds ``profileHash``, so a value
 ##   that moves on its own forks the machine's history into two profiles
@@ -55,24 +55,6 @@ proc quantizeSwapBytes*(raw: int64): int64 =
   if raw <= 0:
     return 0
   ((raw + gibiByte div 2) div gibiByte) * gibiByte
-
-proc hardwareProfile*(row: HostProfileRow): HardwareProfile =
-  ## The descriptive half of a stored row, so a detected profile and a
-  ## stored one can be compared as values.
-  HardwareProfile(
-    cpuModel: row.cpuModel,
-    physicalCores: row.physicalCores,
-    logicalCores: row.logicalCores,
-    ramBytes: row.ramBytes,
-    swapBytes: row.swapBytes,
-    diskClass: row.diskClass,
-    fsType: row.fsType,
-    arch: row.arch,
-    os: row.os,
-    osVersion: row.osVersion,
-    kernelVersion: row.kernelVersion,
-    virtualization: row.virtualization,
-    cpuShareGroup: row.cpuShareGroup)
 
 proc canonicalEncoding*(profile: HardwareProfile): string =
   ## The exact bytes ``profileHash`` digests.
@@ -497,7 +479,7 @@ elif defined(windows):
 
 else:
   # Any other platform: not written speculatively. Reporting `unknown` is a
-  # worse profile and an honest one: `ensureHostProfile` still reuses rather
+  # worse profile and an honest one: `ensureHostHardware` still reuses rather
   # than accumulates, because `unknown` is stable.
   import std/cpuinfo
 

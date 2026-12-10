@@ -5,10 +5,10 @@
 ## Repository posture and state-boundary requirements: ``docs/database.md``.
 
 import runquota_observation_store/[
-  ambient, canonical, extensions, hardware, identity, ids, merge, query,
+  aggregate_fold, ambient, canonical, extensions, fleet, hardware, identity, ids, merge, query,
   redaction, retention, schema, sha256, sizing, sizing_replay, sqlite_cli,
   store, types, users, writer]
 
-export ambient, canonical, extensions, hardware, identity, ids, merge, query,
+export aggregate_fold, ambient, canonical, extensions, fleet, hardware, identity, ids, merge, query,
   redaction, retention, schema, sha256, sizing, sizing_replay, sqlite_cli,
   store, types, users, writer

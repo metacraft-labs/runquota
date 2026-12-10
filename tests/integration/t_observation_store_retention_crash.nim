@@ -1,7 +1,9 @@
-## M15 gate, the clause M12 could not make: **pruning is crash-safe —
-## killed mid-prune leaves a consistent store.**
+## Retention gate, the clause the extension mechanism's tests could not
+## make: **pruning is crash-safe — killed mid-prune leaves a consistent
+## store.**
 ##
-## M12 asserted "a prune that cannot finish removes nothing" with an
+## The extension-mechanism tests asserted "a prune that cannot finish
+## removes nothing" with an
 ## INDUCED CONSTRAINT FAILURE, and its own record says plainly that this is
 ## atomicity rather than crash recovery. It also records the sharper
 ## lesson: the first version of that check placed the obstruction where
@@ -67,19 +69,13 @@ const
 
 proc extensionId(index: int): string = "m15c_probe" & $index
 
-proc extensionDdl(index: int): string =
-  "create table " & extensionTableName(extensionId(index)) & " (\n" &
-  "  host_id text not null,\n" &
-  "  execution_id text not null,\n" &
-  "  probe_payload text not null,\n" &
-  "  primary key (host_id, execution_id),\n" &
-  "  foreign key (host_id, execution_id)\n" &
-  "    references executions(host_id, execution_id)\n);"
+proc extensionSteps(): seq[LadderStep] =
+  @[@[createTable([ladderColumn("probe_payload", lctText, required = true)])]]
 
 proc declaration(index: int): ExtensionDeclaration =
   ExtensionDeclaration(extensionId: extensionId(index),
     owner: "runquota-m15", schemaVersion: 1,
-    migrations: @[extensionDdl(index)])
+    steps: extensionSteps())
 
 # ---------------------------------------------------------------------------
 # The group the prune runs in
@@ -217,12 +213,16 @@ proc seedStore(path: string) =
   doAssert store.captureEnabled, store.report
   doAssert store.insertHost(HostRow(hostId: crashHost,
     createdAtUnixMillis: 1_000, lastBootId: "boot"))
-  doAssert store.insertHostProfile(HostProfileRow(hostId: crashHost,
-    profileId: "p", profileHash: "sha256:p", validFromUnixMillis: 1_000,
-    cpuModel: "synthetic", physicalCores: 4, logicalCores: 8,
-    ramBytes: 1 shl 34, swapBytes: 0, diskClass: dcSsd, fsType: "apfs",
-    arch: "arm64", os: "macos", osVersion: "15", kernelVersion: "24",
-    virtualization: "none", cpuShareGroup: "default"))
+  doAssert store.insertHardwareIdentity(HardwareIdentityRow(
+    hardwareId: "p",
+    hardware: HardwareProfile(
+      cpuModel: "synthetic", physicalCores: 4, logicalCores: 8,
+      ramBytes: 1 shl 34, swapBytes: 0, diskClass: dcSsd, fsType: "apfs",
+      arch: "arm64", os: "macos", osVersion: "15", kernelVersion: "24",
+      virtualization: "none", cpuShareGroup: "default")))
+  doAssert store.insertHostHardware(HostHardwareRow(
+    hostId: crashHost, hardwareId: "p",
+    firstSeenAtUnixMillis: 1_000))
   doAssert store.insertRun(RunRow(runId: "run-1", hostId: crashHost,
     tool: "t", toolVersion: "v", invocationKind: "build",
     startedAtUnixMillis: 1_000, captureCompleteness: ccComplete))
@@ -232,7 +232,7 @@ proc seedStore(path: string) =
   var sql = "begin immediate;\n"
   for i in 1 .. seededExecutions:
     let id = "exec-" & align($i, 6, '0')
-    sql.add("insert into executions (execution_id, host_id, host_profile_id," &
+    sql.add("insert into executions (execution_id, host_id, hardware_id," &
       " run_id, command_stats_id, started_at_unix_millis, " &
       "finished_at_unix_millis, duration_millis, exit_status, termination, " &
       "attempt, peak_rss_bytes, max_processes, major_page_faults, " &
@@ -458,7 +458,7 @@ suite "observation_store_retention_crash":
     # ------------------------------------------------------------------
     #
     # THE POINT OF THIS PHASE IS THE NUMBER IT PRODUCES, and that number is
-    # what keeps this test from repeating M12's mistake. Killing as soon as
+    # what keeps this test from repeating that earlier check's mistake. Killing as soon as
     # the transaction has written *anything* lands inside the FIRST
     # statement of the batch — and a prune built out of separate statements
     # rolls that one statement back too, so "nothing moved" would hold for
@@ -586,8 +586,8 @@ suite "observation_store_retention_crash":
     check locked
     # THE SECOND HALF OF THE TRIGGER, AND THE ONE THAT DECIDES THIS TEST.
     # A transaction that has only just opened has written nothing, and
-    # killing there tests the same "nothing had happened yet" edge M12's
-    # obstruction sat on — a pass built out of separate statements would
+    # killing there tests the same "nothing had happened yet" edge the
+    # earlier induced obstruction sat on — a pass built out of separate statements would
     # have its one in-flight statement rolled back too, and would pass.
     # So the kill waits until the log holds three quarters of what the
     # whole pass produces, measured above. Past that point a

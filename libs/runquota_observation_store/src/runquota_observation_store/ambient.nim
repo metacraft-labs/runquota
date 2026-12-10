@@ -1,4 +1,5 @@
-## Ambient load sampling with self/foreign attribution (M11, OS-6).
+## Ambient load sampling with self/foreign attribution, so that statistics
+## stay hardware-qualified.
 ##
 ## THE DESIGN CONSTRAINT. ``runquota/AGENTS.md`` says ``runquotad`` "is a
 ## lease authority. It must not spawn, sandbox, monitor, or kill client
@@ -39,7 +40,7 @@
 ## from a measured idle machine. Database publication runs on a separate
 ## worker so a slow SQLite operation cannot suspend those readings.
 
-import std/[locks, math, monotimes, os, strutils, times]
+import std/[locks, math, monotimes, options, os, strutils, times]
 
 import ./ambient_cadence, ./ids, ./store, ./types
 import runquota_core/process_owned
@@ -98,14 +99,15 @@ type
       ## WHO WOULD HAVE TO DIE FOR THIS REPORT TO BE GARBAGE.
       ##
       ## A report has exactly two honest exits: the client says the
-      ## execution ended, or the client itself is gone. Before M13 there
+      ## execution ended, or the client itself is gone. Before the socket
+      ## write path there
       ## was only the first, because a report was keyed by a bare
       ## ``executionId`` with no association to anything the daemon
       ## already reclaims — so a client that reported an execution and then
       ## crashed leaked its figures into ``self_*`` for the daemon's whole
       ## lifetime, understating every later ``foreign_*`` until the clamp
       ## pinned it to zero. That was latent only because nothing in
-      ## production called ``reportSelfExecution``; M13 is what makes it
+      ## production called ``reportSelfExecution``; the socket write path is what makes it
       ## live, so the second exit has to exist.
       ##
       ## The key is opaque here on purpose: this library knows nothing
@@ -463,7 +465,7 @@ proc ambientSampleFollows*(lastSampledAtUnixMillis,
   ## things an implementation can do with the loser, and only one of them
   ## is honest: drop it, or move its timestamp. Moving it writes an instant
   ## at which nothing was read — a measurement nobody made, presented in
-  ## the store as an observation, which OS-2 forbids. It is dropped and
+  ## the store as an observation, which honest completeness forbids. It is dropped and
   ## counted instead, exactly as a stale or discontinuous pair is, and the
   ## count is readable through ``ambientSamplesCollided``.
   sampledAtUnixMillis > lastSampledAtUnixMillis
@@ -472,7 +474,7 @@ proc attributeAmbientSample*(hostId: string;
                              previous, current: HostLoadReading;
                              reports: openArray[SelfReport]):
     AmbientSampleRow =
-  ## The whole of M11's arithmetic, as a pure function of two host-wide
+  ## The whole of the self/foreign attribution arithmetic, as a pure function of two host-wide
   ## readings and what clients said about themselves.
   ##
   ## ``previous`` is the preceding reading; the CPU and swap columns are
@@ -525,15 +527,15 @@ proc attributeAmbientSample*(hostId: string;
 # state below is module-level so no `ref` crosses a thread boundary.
 #
 # Cadence is FIXED and independent of execution boundaries. Sampling per
-# execution would put the measurement cost on the hot path OS-1 protects
-# and would say nothing about what happened between executions -- which is
+# execution would put the measurement cost on the hot path that observation
+# must never perturb, and would say nothing about what happened between executions -- which is
 # where an idle machine and a machine somebody else is hammering look most
 # alike.
 
 const
   defaultAmbientCadenceMillis* = 1000
     ## One sample a second. The consequence is a row a second per host --
-    ## about 86k rows a day -- which is why retention (M15) is a
+    ## about 86k rows a day -- which is why retention is a
     ## prerequisite for leaving this on forever rather than an
     ## afterthought.
   defaultAmbientFlushSamples* = 10
@@ -555,6 +557,8 @@ var
   samplerWriterStop = false
   samplerPath = ""
   samplerHostId = ""
+  samplerHardwareId = ""
+    ## The daemon's hardware identity, stamped on every sample (schema 12).
   samplerCadenceMillis = defaultAmbientCadenceMillis
   samplerFlushSamples = defaultAmbientFlushSamples
   samplerCapacity = 0
@@ -1032,7 +1036,8 @@ proc takeAmbientSample(previous: var HostLoadReading) {.gcsafe.} =
     # exactly when a capacity rule most needs to tell an idle host from one
     # busy with work RunQuota does not see. It is the row the gate below
     # writes when it writes one, computed once.
-    let row = attributeAmbientSample(samplerHostId, previous, current, reports)
+    var row = attributeAmbientSample(samplerHostId, previous, current, reports)
+    row.hardwareId = some(samplerHardwareId)
     var covered = false
     acquire(samplerLock)
     try:
@@ -1062,7 +1067,7 @@ proc takeAmbientSample(previous: var HostLoadReading) {.gcsafe.} =
       # a discontinuous one. Re-timing it to the next free millisecond
       # would put an instant in `sampled_at` at which no reading was taken
       # -- a fabricated value presented as an observation, which is what
-      # OS-2 forbids and what this store exists to refuse.
+      # honest completeness forbids and what this store exists to refuse.
       if not ambientSampleFollows(samplerLastSampledAt,
           row.sampledAtUnixMillis):
         samplerCollided += 1
@@ -1145,19 +1150,22 @@ proc samplerMain() {.thread.} =
         finally:
           release(samplerLock)
 
-proc startAmbientSampler*(path, hostId: string;
+proc startAmbientSampler*(path, hostId, hardwareId: string;
                           cadenceMillis = defaultAmbientCadenceMillis;
                           flushSamples = defaultAmbientFlushSamples;
                           capacity = 4096) =
   ## Starts the fixed-cadence sampler for ``path``. An empty path or host
   ## id leaves it inactive, which is how a degraded or disabled store is
-  ## represented.
+  ## represented. So does an empty ``hardwareId``: from schema 12 every
+  ## sample names the hardware it was taken on, and a sampler that could
+  ## not name it writes none rather than samples no join can qualify.
   acquire(samplerLock)
   try:
     if samplerActive:
       return
     samplerPath = path
     samplerHostId = hostId
+    samplerHardwareId = hardwareId
     samplerCadenceMillis = max(1, cadenceMillis)
     samplerFlushSamples = max(1, flushSamples)
     samplerCapacity = max(1, capacity)
@@ -1187,7 +1195,7 @@ proc startAmbientSampler*(path, hostId: string;
     samplerLiveLeases = 0
     samplerLeaseCovered = false
     samplerStop = false
-    if path.len == 0 or hostId.len == 0:
+    if path.len == 0 or hostId.len == 0 or hardwareId.len == 0:
       return
     samplerActive = true
   finally:
@@ -1208,6 +1216,7 @@ proc startAmbientSampler*(path, hostId: string;
     samplerActive = false
     samplerPath = ""
     samplerHostId = ""
+    samplerHardwareId = ""
     release(samplerLock)
     raise
 
@@ -1332,6 +1341,27 @@ proc meanHostCpuBusyPct*(fromUnixMillis, toUnixMillis: int64;
   if result > 0:
     meanPct = total / float64(result)
 
+proc peakHostCpuBusyPct*(fromUnixMillis, toUnixMillis: int64;
+                         peakPct: var float64): int =
+  ## The largest host CPU busy share (percent of the whole host) among the
+  ## samples taken in ``(fromUnixMillis, toUnixMillis]``, and how many there
+  ## were, over the same window and the same in-memory samples as
+  ## ``meanHostCpuBusyPct``. 0 samples means the window cannot be judged and
+  ## ``peakPct`` is untouched. In memory and under the sampler's lock only.
+  var peak = 0.0
+  {.cast(gcsafe).}:
+    acquire(samplerLock)
+    try:
+      for i in 0 ..< recentBusyCount:
+        let at = recentBusyAt[i]
+        if at > fromUnixMillis and at <= toUnixMillis:
+          peak = max(peak, recentBusyPct[i])
+          inc result
+    finally:
+      release(samplerLock)
+  if result > 0:
+    peakPct = peak
+
 proc latestAmbientCpu*(busyPct, foreignPct: var float64;
                        takenAt: var int64): bool =
   ## The latest reading's CPU busy and foreign shares (percent of the whole
@@ -1375,6 +1405,7 @@ proc stopAmbientSampler*() =
     samplerActive = false
     samplerPath = ""
     samplerHostId = ""
+    samplerHardwareId = ""
     clearSelfReportSlots()
     samplerLiveLeases = 0
     samplerLeaseCovered = false

@@ -38,6 +38,12 @@
 ##   Mutation: compare the breach time too -- every repeated breach then
 ##   commits.
 ##
+## * a row whose only change is a new owner who taught it (`taughtBy`) is
+##   committed at once: who taught a row decides who may see its scope, so
+##   a held-back teacher would be lost by a crash inside the interval.
+##   Mutation: drop `teachers` from `DecisionFigures` -- the row waits the
+##   whole interval and the 1 s check fails.
+##
 ## NO MOCKS: real SQLite files, the production writer thread, read back
 ## through `loadLearnedEstimates`. The failed batch is a real SQLite abort,
 ## from a trigger the test installs on the store.
@@ -114,6 +120,19 @@ suite "the estimate writer's refresh interval":
       check enqueueEstimateWrite(store, sample(3, maxPeak = 200'u64))
       check awaitSampleCount(path, 3, 1_000)
       check stored(path).maxObservedPeakBytes == 200'u64
+
+  test "a new teacher is committed at once":
+    withStore("rqrefteach", 600_000'i64, DefaultEstimateWaitingCapacity):
+      var first = sample(1)
+      first.taughtBy = @[1001'i64]
+      check enqueueEstimateWrite(store, first)
+      check awaitSampleCount(path, 1, 2_000)
+      # Bookkeeping plus a second teacher, inside a ten-minute interval.
+      var second = sample(2)
+      second.taughtBy = @[1001'i64, 1002'i64]
+      check enqueueEstimateWrite(store, second)
+      check awaitSampleCount(path, 2, 1_000)
+      check stored(path).taughtBy == @[1001'i64, 1002'i64]
 
   test "the stop commits the rows still held back":
     withStore("rqrefstop", 600_000'i64, DefaultEstimateWaitingCapacity):

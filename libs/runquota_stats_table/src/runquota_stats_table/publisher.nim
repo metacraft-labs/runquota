@@ -24,9 +24,9 @@
 ## THE PUBLISHING ROUND
 ## ------------------------------------------------------------------------
 ##
-## Rendered as the C11 seqlock (Boehm, MSPC 2012), which is what MV3's
-## ``verification/litmus/seqlock-recheck-vs-payload.litmus`` says M13b must be
-## written as:
+## Rendered as the C11 seqlock (Boehm, MSPC 2012), which is what the seqlock
+## model's ``verification/litmus/seqlock-recheck-vs-payload.litmus`` says the
+## published stats table must be written as:
 ##
 ## ``` text
 ##   seq <- s+1   relaxed          (odd: a round is in flight)
@@ -37,8 +37,8 @@
 ## ```
 ##
 ## **The counter is a full 64-bit word.** It is never packed beside the key
-## hash to save room in a fixed-size entry, which is precisely the saving MV3
-## found the protocol cannot survive: on a narrow counter the shipped protocol,
+## hash to save room in a fixed-size entry, which is precisely the saving the seqlock
+## model found the protocol cannot survive: on a narrow counter the shipped protocol,
 ## unmodified, violates ``NoTornRead`` at depth 19 by admitting the seqlock's
 ## ABA. The saving is real and the protocol it breaks is invisible.
 ##
@@ -488,7 +488,7 @@ proc publishEstimate*(publisher: var StatsPublisher; key: string;
     return sprUnavailable
 
 proc unsafeMappedBase*(publisher: StatsPublisher): pointer =
-  ## The writer's mapping address. Exists so the SM-7 assertion can show
+  ## The writer's mapping address. Exists so the position-independence assertion can show
   ## that the publisher and the reader really are at DIFFERENT virtual
   ## bases — an assertion nobody can make without both numbers, and one
   ## that is worthless if the two processes happened to land at the same

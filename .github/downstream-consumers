@@ -1,0 +1,32 @@
+# runquota's downstream consumers: the repositories that compile against
+# runquota's libraries (and run its daemon), each built and tested against
+# every runquota change by the downstream lane
+# (`just test-downstream <name>`, scripts/downstream_lane.sh on Linux,
+# scripts/downstream_lane_windows.ps1 on Windows,
+# .github/workflows/downstream.yml). The rule is docs/ci.md, "The downstream
+# lane".
+#
+# One consumer per line, six whitespace-separated fields:
+#   name           the lane's name for it, and its checkout directory
+#                  (../<name> beside this checkout)
+#   repository     owner/name on GitHub
+#   ref            the consumer ref the lane tests (its mainline)
+#   input          the consumer's flake input that carries runquota; the Linux
+#                  lane relocks it, and only it, to the runquota revision under
+#                  test -- or, when it `follows` another input's runquota
+#                  (CodeTracer `dev`: `reprobuild/runquota-src`), the input it
+#                  follows. runquota's own source dependency (nim-shm-lease)
+#                  comes with it through the nested lock, so no second input
+#                  is relocked.
+#   linux-leg      the runquota script that drives the consumer's own entry
+#                  points on Linux (inside its Nix dev shell)
+#   windows-leg    the runquota script that drives them on Windows (inside the
+#                  consumer's own env.ps1; no Nix)
+#
+# reprobuild: the build engine and its RunQuota client (`repro_runquota`), and
+#   every reprobuild test that imports a runquota module; its dev shell also
+#   puts the runquotad built from this input on PATH.
+# codetracer: `ct` / `ct-test`, which launch every process through
+#   `runquota_process`, through CodeTracer's Nix package and `ct test run`.
+reprobuild  metacraft-labs/reprobuild  dev  runquota-src  scripts/downstream/reprobuild.sh  scripts/downstream/reprobuild-windows.ps1
+codetracer  metacraft-labs/codetracer  dev  runquota      scripts/downstream/codetracer.sh  scripts/downstream/codetracer-windows.ps1

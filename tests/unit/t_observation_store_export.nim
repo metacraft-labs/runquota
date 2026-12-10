@@ -1,4 +1,4 @@
-## M16 gate: an export records the policy that was applied to it,
+## Redaction on export: an export records the policy that was applied to it,
 ## command-line fragments / paths / branch names are redacted PER POLICY,
 ## and redaction happens at EXPORT and not at capture — a local store
 ## retains full detail.
@@ -8,7 +8,7 @@
 ## TO SATISFY BY ACCIDENT
 ## ---------------------------------------------------------------------
 ##
-## "The export does not contain ``/Users/zahary``" is satisfied by an
+## "The export does not contain ``/Users/alice``" is satisfied by an
 ## export that is EMPTY, TRUNCATED, or that never ran. Every absence
 ## asserted below is therefore paired with a POSITIVE CONTROL proving the
 ## artifact carries what it is for: per-table row counts equal to the
@@ -21,7 +21,7 @@
 ##
 ## "Redaction is at export, not at capture" is an absence about the OTHER
 ## database, and it passes trivially in any run that simply did not look at
-## the local store. It is asserted by digesting the local store with M15's
+## the local store. It is asserted by digesting the local store with the merge's
 ## canonical form BEFORE and AFTER an export and requiring equality, and
 ## then — because two unreadable stores also compare equal — by reading the
 ## originals back out of it through the library's own read path.
@@ -101,23 +101,23 @@ proc scratchDir(name: string): string =
 # ---------------------------------------------------------------------------
 
 const
-  secretAbsolutePath = "/Users/zahary/work/acme-payments/build/bin/repro"
+  secretAbsolutePath = "/Users/alice/work/acme-payments/build/bin/repro"
   secretRelativePath = "vendor/acme-invoicing/bin/linker"
-  secretWindowsPath = "C:\\Users\\zahary\\acme-billing\\build.log"
+  secretWindowsPath = "C:\\Users\\alice\\acme-billing\\build.log"
   secretHomePath = "~/src/acme-ledger/main.nim"
   secretWorkspace = "ws-acme-payments-prod"
   secretBranch = "feature/acme-launch"
   secretCommit = "9f1c2d3e4b5a69780f1e2d3c4b5a6978c0ffee11"
   secretProfile = "release-acme-payments"
   secretCommand = "nim-c:acme_settlement_engine"
-  secretExtPath = "/Users/zahary/work/acme-payments/src/settlement.nim"
+  secretExtPath = "/Users/alice/work/acme-payments/src/settlement.nim"
   secretExtBranch = "feature/acme-invoicing-v2"
-  secretCarriedPath = "/Users/zahary/work/acme-vendor/third_party/x.c"
+  secretCarriedPath = "/Users/alice/work/acme-vendor/third_party/x.c"
 
   # NOT in `everySecret`, because it is the one path an export does NOT
   # remove. It is placed in a KEY column and, verbatim, in an ordinary one,
   # so the limit is a measured pair rather than a sentence in a comment.
-  secretIdPath = "/Users/zahary/work/acme-keys/run-3"
+  secretIdPath = "/Users/alice/work/acme-keys/run-3"
 
   everySecret = [secretAbsolutePath, secretRelativePath, secretWindowsPath,
                  secretHomePath, secretWorkspace, secretBranch, secretCommit,
@@ -125,65 +125,54 @@ const
                  secretCarriedPath]
 
   localHost = "host-m16"
-  localProfile = "profile-m16"
   vendorHost = "host-m16-vendor"
-  vendorProfile = "profile-m16-vendor"
 
   knownExtension = "m16x_action"
   vendorExtension = "m16x_vendor"
   fixtureOwner = "runquota-m16"
 
-  knownDdl = """
-create table ext_m16x_action (
-  host_id text not null,
-  execution_id text not null,
-  action_label text,
-  branch_label text,
-  log_path text,
-  wall_millis integer,
-  weight real,
-  primary key (host_id, execution_id),
-  foreign key (host_id, execution_id)
-    references executions(host_id, execution_id)
-);
-"""
-
-  vendorDdl = """
-create table ext_m16x_vendor (
-  host_id text not null,
-  execution_id text not null,
-  vendor_path text not null,
-  primary key (host_id, execution_id),
-  foreign key (host_id, execution_id)
-    references executions(host_id, execution_id)
-);
-"""
 
 proc knownDeclaration(): ExtensionDeclaration =
   ExtensionDeclaration(extensionId: knownExtension, owner: fixtureOwner,
-    schemaVersion: 1, migrations: @[knownDdl])
+    schemaVersion: 1, steps: @[@[createTable([
+      ladderColumn("action_label", lctText),
+      ladderColumn("branch_label", lctText),
+      ladderColumn("log_path", lctText),
+      ladderColumn("wall_millis", lctInteger),
+      ladderColumn("weight", lctReal)])]])
 
 proc vendorDeclaration(): ExtensionDeclaration =
   ExtensionDeclaration(extensionId: vendorExtension, owner: fixtureOwner,
-    schemaVersion: 1, migrations: @[vendorDdl])
+    schemaVersion: 1, steps: @[@[createTable([
+      ladderColumn("vendor_path", lctText, required = true)])]])
 
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
 
-proc profileRow(hostId, profileId: string): HostProfileRow =
-  HostProfileRow(hostId: hostId, profileId: profileId,
-    profileHash: "sha256:" & profileId, validFromUnixMillis: 1_000,
-    validToUnixMillis: none(int64), cpuModel: "Apple M2 Max",
+proc fixtureHardware(kernelVersion: string): HardwareProfile =
+  ## The two machines differ in their kernel only, so they hold two
+  ## hardware identities (content addresses) that describe the same CPU.
+  HardwareProfile(cpuModel: "Apple M2 Max",
     physicalCores: 12, logicalCores: 12, ramBytes: 1 shl 36, swapBytes: 0,
     diskClass: dcNvme, fsType: "apfs", arch: "arm64", os: "macos",
-    osVersion: "15.3", kernelVersion: "24.3.0", virtualization: "none",
+    osVersion: "15.3", kernelVersion: kernelVersion, virtualization: "none",
     cpuShareGroup: "default")
+
+let
+  localHardware = fixtureHardware("24.3.0")
+  vendorHardware = fixtureHardware("24.2.0")
+  localProfile = profileHash(localHardware)
+  vendorProfile = profileHash(vendorHardware)
+
+proc addHardware(store: ObservationStore; hostId: string): bool =
+  let hardware = if hostId == vendorHost: vendorHardware else: localHardware
+  store.ensureHostHardware(hostId, hardware, 1_000) == profileHash(hardware)
 
 proc execution(hostId, profileId, runId, id, commandStatsId: string;
                startedAt, duration: int64): ExecutionRow =
   ExecutionRow(executionId: id, hostId: hostId,
-    hostProfileId: some(profileId), runId: runId,
+    hardwareId: some(profileId), runId: runId,
     commandStatsId: commandStatsId, startedAtUnixMillis: startedAt,
     finishedAtUnixMillis: startedAt + duration, durationMillis: duration,
     exitStatus: 0, termination: tExited, attempt: 1, peakRssBytes: 4096,
@@ -197,7 +186,7 @@ proc vendorSource(path: string): ObservationStore =
   doAssert result.captureEnabled, result.report
   doAssert result.insertHost(HostRow(hostId: vendorHost,
     createdAtUnixMillis: 500, lastBootId: "boot-vendor"))
-  doAssert result.insertHostProfile(profileRow(vendorHost, vendorProfile))
+  doAssert result.addHardware(vendorHost)
   doAssert result.insertRun(RunRow(runId: "run-vendor", hostId: vendorHost,
     tool: "vendor-build", toolVersion: "1.0", invocationKind: "build",
     startedAtUnixMillis: 500, captureCompleteness: ccComplete))
@@ -211,12 +200,13 @@ proc vendorSource(path: string): ObservationStore =
 
 proc buildLocalStoreOnce(dir, path: string): ObservationStore =
   ## The store a developer's machine accumulates: full detail, nothing
-  ## redacted, exactly as OS-3 and the "redact at export" rule require.
+  ## redacted, exactly as the immutable-rows rule and the "redact at export" rule
+  ## require.
   result = openObservationStore(path)
   doAssert result.captureEnabled, result.report
   doAssert result.insertHost(HostRow(hostId: localHost,
     createdAtUnixMillis: 1_000, lastBootId: "boot-local"))
-  doAssert result.insertHostProfile(profileRow(localHost, localProfile))
+  doAssert result.addHardware(localHost)
   doAssert result.declareExtension(knownDeclaration()) == eoCreated
 
   # RUN ONE carries every column-classified secret at once.
@@ -268,7 +258,8 @@ proc buildLocalStoreOnce(dir, path: string): ObservationStore =
     sampledAtUnixMillis: 1_500, cpuBusyPct: 41.5,
     memAvailableBytes: 1 shl 33, swapInRate: 0.0, ioQueueDepth: 1.5,
     loadAvg1m: 3.25, selfCpuPct: 12.5, selfRssBytes: 1 shl 20,
-    foreignCpuPct: 29.0, foreignRssBytes: 1 shl 21))
+    foreignCpuPct: 29.0, foreignRssBytes: 1 shl 21,
+    hardwareId: some(profileHash(localHardware))))
 
   let vendor = dir / "vendor.sqlite"
   discard vendorSource(vendor)
@@ -340,7 +331,7 @@ proc plainStore(path: string): ObservationStore =
   doAssert result.captureEnabled, result.report
   doAssert result.insertHost(HostRow(hostId: localHost,
     createdAtUnixMillis: 1_000, lastBootId: "boot-plain"))
-  doAssert result.insertHostProfile(profileRow(localHost, localProfile))
+  doAssert result.addHardware(localHost)
   doAssert result.insertRun(RunRow(runId: "run-1", hostId: localHost,
     tool: "repro", toolVersion: "2.14.0", invocationKind: "build",
     startedAtUnixMillis: 1_000, captureCompleteness: ccComplete))
@@ -361,10 +352,13 @@ proc rowCounts(path: string): seq[string] =
   ## table an export dropped is caught even though nothing here knows its
   ## name. The manifest is the one table an artifact is supposed to have
   ## that its source does not, so it is left out and asserted separately.
+  ## The fleet-shipping tables are the converse: the source has them and an
+  ## export drops them by design (`fleetTables`), which the fleet store's
+  ## own tests assert.
   let dump = canonicalDump(path)
   doAssert dump.ok, dump.detail
   for table in dump.tables:
-    if table == exportManifestTable:
+    if table == exportManifestTable or table in fleetTables:
       continue
     result.add(table & "=" & scalar(path, "select count(*) from \"" &
       table & "\";"))
@@ -378,12 +372,21 @@ proc fileHolds(path, secret: string): bool =
 proc dumpWithout(path, table: string): string =
   ## The canonical dump with one table's lines removed, so two stores that
   ## differ only by the export manifest can still be compared as wholes.
+  ## The fleet-shipping tables and their journal triggers, which an export
+  ## drops by design, are removed from both sides the same way.
   let dump = canonicalDump(path)
   doAssert dump.ok, dump.detail
+  proc names(line, name: string): bool =
+    ("|" & name & "|") in line or ("=" & name & "|") in line or
+      (canonicalFieldSeparator & name & canonicalFieldSeparator) in line
   var kept: seq[string] = @[]
   for line in dump.text.splitLines():
-    if ("|" & table & "|") in line or ("=" & table & "|") in line or
-        (canonicalFieldSeparator & table & canonicalFieldSeparator) in line:
+    if line.names(table) or journalTriggerSuffix in line:
+      continue
+    var fleet = false
+    for name in fleetTables:
+      if line.names(name): fleet = true
+    if fleet:
       continue
     kept.add(line)
   kept.join("\n")
@@ -416,7 +419,7 @@ suite "observation_store_export":
     counts = default(RedactionCounts)
     let windows = redactPathsIn(secretWindowsPath, false, counts)
     check "C:" notin windows
-    check "zahary" notin windows
+    check "alice" notin windows
     check counts[rcPath] == 1
 
     counts = default(RedactionCounts)
@@ -562,7 +565,8 @@ suite "observation_store_export":
     # full copy before anything is asserted to be missing.
     check rowCounts(artifact) == rowCounts(local)
     check rowCounts(local).len >= 8
-    for table in ["hosts", "host_profiles", "runs", "executions",
+    for table in ["hosts", "hardware_identities", "host_hardware", "runs",
+                  "executions",
                   "ambient_samples", "extension_registry",
                   carriedExtensionTable, extensionTableName(knownExtension)]:
       check (table & "=0") notin rowCounts(artifact)
@@ -577,7 +581,7 @@ suite "observation_store_export":
     # columns a reader would think to check.
     for secret in [secretAbsolutePath, secretWindowsPath, secretHomePath,
                    secretWorkspace, secretBranch, secretCommand,
-                   secretExtPath, secretCarriedPath]:
+                   secretExtPath, secretExtBranch, secretCarriedPath]:
       check not fileHolds(artifact, secret)
     # AND THE CONTROL FOR THAT SCAN: it finds them all in the local store,
     # so "not found" is a fact about the artifact rather than about the
@@ -644,10 +648,13 @@ suite "observation_store_export":
       inc redactedCommands
     check redactedCommands == 5
 
-    # THE PRODUCT'S OWN COLUMNS: the path inside one is redacted, because
-    # a text value is scannable; the BRANCH NAME beside it is not, because
-    # RunQuota may not interpret an extension column (OS-5). That hole is
-    # asserted rather than left to be discovered, and `strict` closes it.
+    # THE PRODUCT'S OWN COLUMNS are replaced WHOLE, every non-key text
+    # value of them, without being read: RunQuota may not interpret an
+    # extension column, so it cannot tell the branch name from the path
+    # beside it, and blindness at a trust boundary resolves to redaction
+    # (§"Redaction"). The path cells are therefore `extension` tokens, not
+    # `path` ones -- the wholesale rule runs before the path scan -- and the
+    # branch name, which no path scan would catch as one, is gone too.
     let labels = exported.readExtensionColumns(knownExtension,
       ["action_label", "branch_label", "log_path"])
     check labels.len == 3
@@ -655,13 +662,14 @@ suite "observation_store_export":
     var sawExtBranch = false
     var sawWindows = false
     for row in labels:
-      if row[0].startsWith(redactionTokenPrefix & "path:"):
+      if row[0] == redactionToken(rcExtension, secretExtPath):
         sawExtPath = true
-      if row[1] == secretExtBranch:
+      if row[1] == redactionToken(rcExtension, secretExtBranch):
         sawExtBranch = true
-      if row[2].startsWith(redactionTokenPrefix & "path:"):
+      if row[2] == redactionToken(rcExtension, secretWindowsPath):
         sawWindows = true
       check secretExtPath notin row[0]
+      check secretExtBranch notin row[1]
       check secretWindowsPath notin row[2]
     check sawExtPath
     check sawExtBranch
@@ -687,21 +695,22 @@ suite "observation_store_export":
     for row in executions:
       check row.termination == tExited
       check row.captureCompleteness == ccComplete
-      # OS-6's dimension survives the export: every execution still names
+      # The hardware dimension survives the export: every execution still names
       # the hardware profile it ran on, and it is the right one.
-      check row.hostProfileId.isSome
+      check row.hardwareId.isSome
       if row.hostId == localHost:
-        check row.hostProfileId.get == localProfile
+        check row.hardwareId.get == localProfile
       else:
-        check row.hostProfileId.get == vendorProfile
-    let profiles = exported.readHostProfiles()
+        check row.hardwareId.get == vendorProfile
+    let profiles = exported.readHardwareIdentities()
     check profiles.len == 2
     for row in profiles:
-      check row.cpuModel == "Apple M2 Max"
-      check row.logicalCores == 12
-      check row.ramBytes == 1 shl 36
-      check row.diskClass == dcNvme
-      check row.fsType == "apfs"
+      check row.hardware.cpuModel == "Apple M2 Max"
+      check row.hardware.logicalCores == 12
+      check row.hardware.ramBytes == 1 shl 36
+      check row.hardware.diskClass == dcNvme
+      check row.hardware.fsType == "apfs"
+    check exported.readHostHardware().len == 2
     check exported.readAmbientSamples() == store.readAmbientSamples()
     # THE KEYS SURVIVE, which is what keeps the artifact joinable — and is
     # also the documented limit: a path in a key column would not be
@@ -719,25 +728,106 @@ suite "observation_store_export":
     check merged.outcome == moMerged
     check merged.executionsAdded == 5
     check merged.hostsAdded == 2
-    check merged.hostProfilesAdded == 2
+    check merged.hardwareIdentitiesAdded == 2
+    check merged.hostHardwareAdded == 2
 
     check report.counts[rcBranch] == 1
     check report.counts[rcWorkspace] == 1
     check report.counts[rcCommand] == 5
-    check report.counts[rcPath] >= 4
+    # The two absolute `tool` values (run one and run three). The paths in
+    # the extension rows are counted as `extension`, not `path`, because
+    # they are replaced wholesale before any scan.
+    check report.counts[rcPath] == 2
+    # Seven extension text cells (three on each of two rows, one on the
+    # third) and the one carried payload.
+    check report.counts[rcExtension] == 8
+    check rcExtension in report.categories
     check report.counts[rcRelativePath] == 0
     check report.counts[rcRevision] == 0
 
-    # ---- AND IT IS STILL IMMUTABLE: OS-3's trigger survived the export's
+    # ---- AND IT IS STILL IMMUTABLE: the immutability trigger survived the export's
     # trigger surgery. Asserted LAST because the refusal degrades this
     # handle — `execute` reads a `raise(abort)` that is not a constraint
     # violation as a store that has stopped working, which is the existing
-    # OS-4 behaviour and not this milestone's to change.
+    # degrade-never-fail behaviour and not this test's to change.
     check not exported.runStatement("update executions set exit_status = 9;")
     check "immutable" in exported.lastError.toLowerAscii
     check not exported.captureEnabled
     # The row did not move, which is what the refusal was for.
     check scalar(artifact, "select sum(exit_status) from executions;") == "0"
+
+  # -------------------------------------------------------------------
+  test "the default policy redacts extension text it cannot path-scan":
+    # §"Redaction": "Blindness at a trust boundary resolves to redaction."
+    # RunQuota may not interpret an extension column, so it cannot tell a
+    # branch name or a command line in one from an innocuous label; the
+    # SAFE policy -- the one an unqualified export selects -- therefore
+    # replaces every non-key text value of an `ext_` table wholesale, as it
+    # already does the carried payload. The two values below carry NO path
+    # separator on purpose: the path scanner cannot see them, so the only
+    # thing that can remove them is the wholesale rule this case pins.
+    const
+      slashlessBranch = "acme-release-train-q4"
+      slashlessCommand = "cc -O2 -c settlement_engine.c -o settlement_engine.o"
+    for value in [slashlessBranch, slashlessCommand]:
+      doAssert '/' notin value and '\\' notin value, value
+      for secret in everySecret:
+        doAssert value notin secret and secret notin value, value
+
+    let dir = scratchDir("default-ext")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let local = dir / "local.sqlite"
+    let store = buildLocalStore(dir, local)
+    # exec-4 has no extension row in the fixture, so this row is the only
+    # one carrying the two slashless values.
+    doAssert store.insertExtensionRow(knownDeclaration(), ExtensionRow(
+      hostId: localHost, executionId: "exec-4",
+      columns: @["action_label", "branch_label", "wall_millis", "weight"],
+      values: @[extText(slashlessCommand), extText(slashlessBranch),
+                extInt(4_242), extReal(0.75)])) == ewWritten, store.lastError
+    # The control that makes the absences below mean something: the local
+    # store holds both. Read through the library rather than scanned in the
+    # file, because the row was just written and may still be only in the
+    # write-ahead log; the `none` export below is the file-level control.
+    let localRows = store.readExtensionColumns(knownExtension,
+      ["execution_id", "action_label", "branch_label"])
+    check @["exec-4", slashlessCommand, slashlessBranch] in localRows
+
+    # ---- CONTROL: `none` carries both values verbatim.
+    let untouched = dir / "none.sqlite"
+    discard exportOf(local, untouched, rpNone)
+    check fileHolds(untouched, slashlessBranch)
+    check fileHolds(untouched, slashlessCommand)
+
+    # ---- `default` carries neither, anywhere in the file.
+    let artifact = dir / "default.sqlite"
+    let report = exportOf(local, artifact, rpDefault)
+    check rcExtension in report.categories
+    check rcExtension in activeCategories(rpDefault)
+    check not fileHolds(artifact, slashlessBranch)
+    check not fileHolds(artifact, slashlessCommand)
+
+    # Each cell is the wholesale extension token, the join keys are
+    # untouched, and the numbers beside them are intact.
+    let rows = readExtensionColumns(openObservationStore(artifact),
+      knownExtension, ["host_id", "execution_id", "action_label",
+                       "branch_label", "wall_millis", "weight"])
+    var found = 0
+    for row in rows:
+      if row[1] != "exec-4":
+        continue
+      inc found
+      check row[0] == localHost
+      check row[2] == redactionToken(rcExtension, slashlessCommand)
+      check row[3] == redactionToken(rcExtension, slashlessBranch)
+      check row[4] == "4242"
+      check row[5] == "0.75"
+    check found == 1
+    check scalar(artifact, "select wall_millis from " &
+      extensionTableName(knownExtension) &
+      " where execution_id = 'exec-4';") == "4242"
 
   # -------------------------------------------------------------------
   test "none really is none, and strict is strictly more than default":
@@ -760,7 +850,8 @@ suite "observation_store_export":
     check dumpWithout(untouched, exportManifestTable) ==
       dumpWithout(local, exportManifestTable)
 
-    # ---- `strict` ⊋ `default`, asserted on the four things that differ.
+    # ---- `strict` ⊋ `default`, asserted on the three things that differ:
+    # relative paths, the revision and the profile.
     let strict = dir / "strict.sqlite"
     let strictReport = exportOf(local, strict, rpStrict)
     for secret in everySecret:
@@ -787,11 +878,11 @@ suite "observation_store_export":
     check first.gitCommit.get == redactionToken(rcRevision, secretCommit)
     check first.profile.get == redactionToken(rcProfile, secretProfile)
     check second.tool == redactionToken(rcRelativePath, secretRelativePath)
-    # THE HOLE `default` LEAVES IS CLOSED HERE: the branch name in a
-    # product-owned column, which `default` cannot classify without
-    # interpreting an extension column, is gone. A NULL stays NULL —
-    # redacting an absence would invent a value the store deliberately
-    # records as never having been supplied.
+    # EXTENSION TEXT IS REDACTED WHOLE HERE AS UNDER `default`: it is not
+    # one of the differences, and is checked again so that `strict` cannot
+    # drift below `default` on it. A NULL stays NULL — redacting an absence
+    # would invent a value the store deliberately records as never having
+    # been supplied.
     let labels = strictStore.readExtensionColumns(knownExtension,
       ["branch_label"])
     check labels.len == 3
@@ -819,26 +910,30 @@ suite "observation_store_export":
       extensionTableName(knownExtension) & ";") ==
       scalar(local, "select sum(wall_millis) from " &
       extensionTableName(knownExtension) & ";")
-    check strictStore.readHostProfiles().len == 2
-    for row in strictStore.readHostProfiles():
-      check row.cpuModel == "Apple M2 Max"
-      check row.ramBytes == 1 shl 36
-      check row.logicalCores == 12
+    check strictStore.readHardwareIdentities().len == 2
+    for row in strictStore.readHardwareIdentities():
+      check row.hardware.cpuModel == "Apple M2 Max"
+      check row.hardware.ramBytes == 1 shl 36
+      check row.hardware.logicalCores == 12
     check strictStore.readAmbientSamples().len == 1
     check strictStore.readAmbientSamples()[0].cpuBusyPct == 41.5
     check strictStore.readExecutions().len == 5
     for row in strictStore.readExecutions():
       check row.termination == tExited
       check row.captureCompleteness == ccComplete
-      check row.hostProfileId.isSome
+      check row.hardwareId.isSome
       if row.hostId == localHost:
-        check row.hostProfileId.get == localProfile
+        check row.hardwareId.get == localProfile
       else:
-        check row.hostProfileId.get == vendorProfile
+        check row.hardwareId.get == vendorProfile
     check first.toolVersion == "2.14.0"
     check first.invocationKind == "build"
-    check mergeObservationStores(dir / "receiver.sqlite", strict).outcome ==
-      moMerged
+    # A STRICT EXPORT IS FOR HANDING DATA OUT, NOT FOR MERGING (schema 12):
+    # its identity ids are keyed hashes that join within the artifact and
+    # nowhere else, so a merge refuses it before writing anything.
+    let strictMerge = mergeObservationStores(dir / "receiver.sqlite", strict)
+    check strictMerge.outcome == moRefusedIdentities
+    check "strict" in strictMerge.detail
 
   # -------------------------------------------------------------------
   test "redaction is applied at export and never at capture":
@@ -849,7 +944,7 @@ suite "observation_store_export":
     let local = dir / "local.sqlite"
     let store = buildLocalStore(dir, local)
 
-    # THE INSTRUMENT IS M15'S CANONICAL FORM: total over everything
+    # THE INSTRUMENT IS THE MERGE'S CANONICAL FORM: total over everything
     # observable, insensitive only to physical layout. If an export
     # rewrote so much as one cell of the local store, this moves.
     let before = canonicalDigest(local)
@@ -901,7 +996,7 @@ suite "observation_store_export":
 
     # TWO EXPORTS OF ONE STORE ARE THE SAME DATABASE. Without it a receiver
     # merging two shipments of the same history would count every row
-    # twice, which is OS-7 lost at the trust boundary rather than in the
+    # twice, which is idempotent merge lost at the trust boundary rather than in the
     # merge.
     let firstPath = dir / "first.sqlite"
     let secondPath = dir / "second.sqlite"
@@ -964,7 +1059,7 @@ suite "observation_store_export":
     check not fileExists(unwritable)
     check canonicalDigest(local) == digest
 
-    # NO SQLITE LIBRARY AT ALL — OS-4's condition, and the reason the
+    # NO SQLITE LIBRARY AT ALL — the degrade-never-fail condition, and the reason the
     # library is loaded at start-up rather than linked. Both entry points
     # have this arm and both must take it. The library is loaded once per
     # process, so the absence is arranged for a CHILD: this binary,
@@ -1023,13 +1118,20 @@ create table ext_m16x_rowidless (
     references executions(host_id, execution_id)
 ) without rowid;
 """
+    # A WITHOUT ROWID extension table can no longer be DECLARED -- ladders
+    # are data and the composer writes ordinary tables -- but a store an
+    # older RunQuota wrote, when a ladder was SQL text, can still hold one,
+    # and export must still refuse to half-redact it. The table and its
+    # registry row are written here as that older daemon wrote them.
     let store = openObservationStore(local)
     check store.captureEnabled
+    check runSqlite(local, rowidlessDdl &
+      "insert into extension_registry (extension_id, schema_version, " &
+      "owner, table_name, registered_at_unix_millis) values (" &
+      encodeText(rowidlessId) & ", 1, " & encodeText(fixtureOwner) & ", " &
+      encodeText(extensionTableName(rowidlessId)) & ", 1000);").ok
     let declaration = ExtensionDeclaration(extensionId: rowidlessId,
-      owner: fixtureOwner, schemaVersion: 1, migrations: @[rowidlessDdl])
-    # The declaration is ACCEPTED — this is a legal extension, not a
-    # malformed one, which is what makes the refusal below load-bearing.
-    check store.declareExtension(declaration) == eoCreated
+      owner: fixtureOwner, schemaVersion: 1)
     check store.insertExtensionRow(declaration, ExtensionRow(
       hostId: localHost, executionId: "exec-1", columns: @["label"],
       values: @[extText(secretAbsolutePath)])) == ewWritten

@@ -61,14 +61,22 @@
 
 import std/[algorithm, math, options, tables]
 
+proc sizingProfile*(hostId, hardwareId: string): string =
+  ## The profile a sizing answer groups and selects by: ``<host>/<hardware>``,
+  ## because identical machines share a hardware identity and pooling
+  ## their runs is a decision this read does not make. "" for a row that
+  ## names no hardware.
+  if hardwareId.len == 0: "" else: hostId & "/" & hardwareId
+
 type
   SizingExecution* = object
     ## One recorded execution, as the replay reads it.
     executionId*: string
     leaseId*: int64
       ## -1 when the execution held no lease.
-    hostProfileId*: string
-      ## "" when the row names none.
+    hardwareId*: string
+      ## The row's hardware identity (schema 12), "" when it names none.
+      ## A replay's profile is the run's host AND this (``sizingProfile``).
     commandStatsId*: string
       ## Carried for the export; the replay does not read it.
     ioReadBytes*: Option[int64]
@@ -181,9 +189,9 @@ proc runProfile*(run: SizingRun; mixed: var bool): string =
     if (orderTime(a), a.leaseId, a.executionId) <
         (orderTime(b), b.leaseId, b.executionId):
       first = i
-  result = run.executions[first].hostProfileId
+  result = sizingProfile(run.hostId, run.executions[first].hardwareId)
   for e in run.executions:
-    if e.hostProfileId != result:
+    if sizingProfile(run.hostId, e.hardwareId) != result:
       mixed = true
 
 proc classifyRun*(run: SizingRun; currentProfile: string;
@@ -503,8 +511,9 @@ proc computeSizing*(runs: seq[SizingRun]; ambient: seq[AmbientPoint];
       var mixed = false
       let profile = run.runProfile(mixed)
       for e in run.executions:
-        if e.hostProfileId notin profiles:
-          profiles.add(e.hostProfileId)
+        let each = sizingProfile(run.hostId, e.hardwareId)
+        if each notin profiles:
+          profiles.add(each)
       if profile notin profiles:
         profiles.add(profile)
   profiles.sort()

@@ -101,13 +101,16 @@
 ## names the mechanism that IS used (nice +10), so the missing mechanism is a
 ## visible capability record, never a silent pass. The lower weight on macOS
 ## is `nice` (`setpriority` through `nice(2)` in the child before `exec`,
-## inherited by the tree): the second job's own `getpriority` reads 10
-## above the test's own nice.
+## inherited by the tree): the second job's own `getpriority` reads 10 more
+## than the test process's own nice (`tests/support/relative_nice.nim`).
 ## Background QoS for reclaimed trees is not implemented yet, so not used here.
 
 when defined(linux) or defined(macosx):
   import std/[json, monotimes, os, osproc, streams, strtabs, strutils, unittest]
-  import std/posix
+  when defined(linux):
+    import std/[inotify, posix]
+  else:
+    import ../support/reasoned_skip
 
   import runquota_client
   import runquota_core
@@ -115,45 +118,44 @@ when defined(linux) or defined(macosx):
   when defined(linux):
     import cgroup_test_root
   import daemon_binary
+  import relative_nice
   import private_daemon_fixture
 
-  proc getpriority(which: cint; who: Id): cint {.importc, header: "<sys/resource.h>".}
-  var PRIO_PROCESS {.importc, header: "<sys/resource.h>".}: cint
 
   proc monoNs(): int64 = getMonoTime().ticks
+
+  proc writeWhole(path, text: string) =
+    ## Write `text` to a temporary name beside `path` and rename it into
+    ## place, so a reader polling `path` sees no file or the whole file,
+    ## never the empty one `writeFile` leaves between creating and writing
+    ## it. rename(2) replaces the name atomically within one directory.
+    let tmp = path & ".tmp"
+    writeFile(tmp, text)
+    moveFile(tmp, path)
 
   proc spin(seconds: float64; output: string) =
     ## Spin one CPU until `seconds` of WALL time have passed. Writes
     ## `OUT.start` (start ns, the nice value it runs at and its cgroup) at
-    ## once and
-    ## `OUT` (start and end ns) at the end.
+    ## once and `OUT` (start and end ns) at the end, each whole (see
+    ## `writeWhole`): `timesOf()` polls them while the job runs.
     let started = monoNs()
-    let nice = getpriority(PRIO_PROCESS, Id(0))
+    let nice = ownNice()
     let cgroup =
       when defined(linux): cgroupOfPid(getCurrentProcessId())
       else: "-"
-    writeFile(output & ".start", $started & " " & $nice & " " & cgroup & "\n")
+    writeWhole(output & ".start", $started & " " & $nice & " " & cgroup & "\n")
     let deadline = started + int64(seconds * 1e9)
     var x = 0'u64
     while monoNs() < deadline:
       for i in 0 ..< 50_000:
         x = x * 6364136223846793005'u64 + 1442695040888963407'u64
-    writeFile(output, $started & " " & $monoNs() & " " & $(x and 1) & "\n")
+    writeWhole(output, $started & " " & $monoNs() & " " & $(x and 1) & "\n")
 
   if paramCount() >= 3 and paramStr(1) == "--spin":
     spin(parseFloat(paramStr(2)), paramStr(3))
     quit(0)
 
   let self = getAppFilename()
-  let baseNice = int(getpriority(PRIO_PROCESS, Id(0)))
-    ## The nice this test runs at, which every job it starts inherits. The
-    ## reclaimed nice is an INCREMENT (`nice(2)` in the child before
-    ## `exec`), so a reclaimed tree reads `baseNice + ReclaimedNiceIncrement`
-    ## and a tree at its own weight reads `baseNice`. The suite is often
-    ## itself started niced (an agent harness runs it at +5), and an
-    ## absolute expectation then fails on a correct launcher. The kernel
-    ## clamps nice at 19, so a base above 9 fails the reclaimed checks
-    ## rather than passing them vacuously.
 
   const
     ProfileSlackMilli = 12
@@ -256,11 +258,9 @@ when defined(linux) or defined(macosx):
   proc writePressure(path: string; pct: float64) =
     ## The daemon's CPU pressure, in `/proc/pressure/cpu`'s format; written
     ## whole and renamed into place so a reader never sees half a file.
-    let tmp = path & ".tmp"
-    writeFile(tmp, "some avg10=" & formatFloat(pct, ffDecimal, 2) &
+    writeWhole(path, "some avg10=" & formatFloat(pct, ffDecimal, 2) &
       " avg60=0.00 avg300=0.00 total=0\n" &
       "full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
-    moveFile(tmp, path)
 
   proc startDaemon(root, socket: string; predictive: bool; capture = true;
                    cpuMilli = Budget; memoryBytes = 0'u64): Process =
@@ -282,8 +282,12 @@ when defined(linux) or defined(macosx):
       "--profile-uncontended-pct", "100",
       "--cpu-pressure-file", root / "psi",
       "--host-cpu-busy-file", root / "host-busy"]
+    # Named either way: capture is on by default, and the capture-off case
+    # must not be capture-on by omission.
     if capture:
       args.add(["--measurement", "capture=on"])
+    else:
+      args.add(["--measurement", "capture=off"])
     if memoryBytes > 0'u64:
       args.add(["--memory-bytes", $memoryBytes])
     startProcess(daemonPath(), env = privateEnv(socket), args = args,
@@ -421,7 +425,7 @@ when defined(linux) or defined(macosx):
           " s after the first"
         # Sanity: under declared widths the second waits for the first.
         check run.second.startNs >= run.first.endNs
-        check run.second.nice == baseNice
+        checkNice(run.second.nice, launcherNice)
         check reclaimedGranted(socket) == 0
       # PREDICTIVE ADMISSION.
       let root = scratchDir("rqtailp")
@@ -460,8 +464,8 @@ when defined(linux) or defined(macosx):
       check run.second.startNs >= run.first.wideEndNs
       check run.second.startNs < run.first.endNs
       # Reclaimed, so at the lower weight; the first is not.
-      check run.second.nice == baseNice + ReclaimedNiceIncrement
-      check run.first.nice == baseNice
+      checkNice(run.second.nice, nicedBy(ReclaimedNiceIncrement))
+      checkNice(run.first.nice, launcherNice)
       check reclaimedGranted(socket) == 1
       when defined(linux):
         if cgroupRoot.len > 0:
@@ -557,7 +561,7 @@ when defined(linux) or defined(macosx):
         seconds(first.endNs - first.startNs), " s"
       check second.startNs >= firstStart + 8_500_000_000'i64
       check second.startNs < first.endNs
-      check second.nice == baseNice + ReclaimedNiceIncrement
+      checkNice(second.nice, nicedBy(ReclaimedNiceIncrement))
       check reclaimedGranted(socket) == 1
 
     test "reclaimed admission never grants memory beyond the budget":
@@ -638,7 +642,7 @@ when defined(linux) or defined(macosx):
       let first = timesOf(firstDir)
       let second = timesOf(otherDir)
       check second.startNs < first.endNs
-      check second.nice == baseNice + ReclaimedNiceIncrement
+      checkNice(second.nice, nicedBy(ReclaimedNiceIncrement))
       check reclaimedGranted(socket) == 1
       check peak <= memoryBudget
       holderSession.closeSession()
@@ -683,7 +687,7 @@ when defined(linux) or defined(macosx):
       checkpoint "admission: " &
         $inspect(socket, "status")["admission_prediction"]
       let first = timesOf(root / "a")
-      check timesOf(root / "b").nice == baseNice
+      checkNice(timesOf(root / "b").nice, launcherNice)
       var inTail, afterEnd = 0
       for name in ["c", "d", "e"]:
         let t = timesOf(root / name)
@@ -691,11 +695,18 @@ when defined(linux) or defined(macosx):
           " s after the first (wide phase ended at ",
           seconds(first.wideEndNs - first.startNs), " s, first ended at ",
           seconds(first.endNs - first.startNs), " s), nice ", t.nice
+        # Where the clamp makes the two nice values equal, only the start
+        # times tell the jobs apart (`relative_nice.nim`).
+        let reclaimedNice = not niceRoomFrom(launcherNice) or
+          t.nice == nicedBy(ReclaimedNiceIncrement)
+        let ownWeight = not niceRoomFrom(launcherNice) or t.nice == launcherNice
         if t.startNs >= first.wideEndNs and t.startNs < first.endNs and
-            t.nice == baseNice + ReclaimedNiceIncrement:
+            reclaimedNice:
           inc inTail
-        elif t.startNs >= first.endNs and t.nice == baseNice:
+        elif t.startNs >= first.endNs and ownWeight:
           inc afterEnd
+      if not niceRoomFrom(launcherNice):
+        echo "  NOT CHECKED (nice): ", noNiceRoomReason(launcherNice)
       # Two reclaimed in the tail, the third at its own weight after it.
       check inTail == 2
       check afterEnd == 1
@@ -720,7 +731,7 @@ when defined(linux) or defined(macosx):
       let prediction = inspect(socket, "status")["admission_prediction"]
       checkpoint $prediction
       check run.second.startNs >= run.first.endNs
-      check run.second.nice == baseNice
+      checkNice(run.second.nice, launcherNice)
       check reclaimedGranted(socket) == 0
       check "background" in prediction["last_reclaim_decision"].getStr
       check prediction["host_busy_source"].getStr ==
@@ -744,7 +755,7 @@ when defined(linux) or defined(macosx):
       let run = pair(root, env, 1.5, 1.5)
       checkpoint run.outputs
       check run.second.startNs >= run.first.endNs
-      check run.second.nice == baseNice
+      checkNice(run.second.nice, launcherNice)
       check reclaimedGranted(socket) == 0
 
     test "capture off in the daemon: nothing learned, nothing reclaimed":
@@ -762,10 +773,67 @@ when defined(linux) or defined(macosx):
       let run = pair(root, env, 1.5, 1.5)
       checkpoint run.outputs
       check run.second.startNs >= run.first.endNs
-      check run.second.nice == baseNice
+      checkNice(run.second.nice, launcherNice)
       check reclaimedGranted(socket) == 0
       let prediction = inspect(socket, "status")["admission_prediction"]
       check prediction["predictive"].getBool
+
+  suite "the burners' own files":
+    test "a burner's start and end files appear whole, by rename, never created in place":
+      # `timesOf()` is polled every 10 ms while jobs launch, and it indexes
+      # the fields of whatever start file it finds. A burner that created
+      # its file under the final name and then wrote the contents let such a
+      # read see an empty file, and on a loaded host a case crashed with an
+      # IndexDefect instead of checking anything. Racing a reader against
+      # that window is no test: it is microseconds wide, and ~1300 polled
+      # reads never landed in it.
+      # The kernel's own record is exact instead: inotify reports IN_CREATE
+      # for a name created in place and IN_MOVED_TO for a name renamed into
+      # place, so every final name must arrive by IN_MOVED_TO and none by
+      # IN_CREATE (inotify(7)).
+      when defined(linux):
+        let root = scratchDir("rqwhole")
+        defer: removeDir(root)
+        let fd = inotify_init1(O_NONBLOCK)
+        prerequisite fd >= 0, "inotify_init1 failed: " & osErrorMsg(osLastError())
+        defer: discard posix.close(fd)
+        prerequisite inotify_add_watch(fd, root.cstring,
+          IN_CREATE or IN_MOVED_TO) >= 0,
+          "inotify_add_watch failed: " & osErrorMsg(osLastError())
+        const Names = ["t", "w1", "w2"]
+        var children: seq[Process]
+        for name in Names:
+          children.add startProcess(self,
+            args = ["--spin", "0", root / name], options = {})
+        for child in children:
+          check child.waitForExit() == 0
+          child.close()
+        var created, renamedTo: seq[string]
+        var overflowed = false
+        var buffer = newSeq[byte](64 * 1024)
+        while true:
+          let n = posix.read(fd, addr buffer[0], buffer.len)
+          if n <= 0:
+            break
+          for event in inotify_events(addr buffer[0], n):
+            if (event.mask and IN_Q_OVERFLOW) != 0:
+              overflowed = true
+              continue
+            let name = $cast[cstring](addr event.name)
+            if (event.mask and IN_CREATE) != 0: created.add name
+            if (event.mask and IN_MOVED_TO) != 0: renamedTo.add name
+        checkpoint "created in place: " & $created
+        checkpoint "renamed into place: " & $renamedTo
+        prerequisite not overflowed, "the inotify queue overflowed"
+        for name in Names:
+          for final in [name & ".start", name]:
+            check fileExists(root / final)
+            check final notin created
+            check final in renamedTo
+            check readFile(root / final).splitWhitespace().len >= 3
+      else:
+        skipBecause("inotify is Linux-only, and macOS has no event that " &
+          "tells a name created in place from one renamed into place")
 
 when not (defined(linux) or defined(macosx)):
   import ../support/reasoned_skip

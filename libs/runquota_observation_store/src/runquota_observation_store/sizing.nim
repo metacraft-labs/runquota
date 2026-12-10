@@ -17,6 +17,8 @@
 
 import std/[algorithm, options, sequtils, sets, strutils, tables]
 
+import runquota_core/identity_ids
+
 import ./redaction, ./sizing_replay, ./sqlite_cli, ./store, ./types
 
 export sizing_replay
@@ -92,11 +94,20 @@ proc runPredicate(query: SizingQuery; params: var seq[SqlValue]): string =
   result = " where r.started_at_unix_millis >= ?"
   params.add(sqlInt(query.sinceUnixMillis))
   if query.project.len > 0:
-    result.add(" and r.project = ?")
-    params.add(sqlText(query.project))
+    # A project is named by its id (schema 12), the content address of its
+    # name, so the filter needs no join.
+    result.add(" and r.project_id = ?")
+    params.add(sqlText(projectId(query.project)))
   if query.entryPoint.len > 0:
     result.add(" and r.entry_point = ?")
     params.add(sqlText(query.entryPoint))
+  # THE RUN'S OWN OWNER (schema 11), not its executions': a run with no
+  # executions is still its owner's, and the limit on runs read counts
+  # only the caller's. A run whose owner is unknown (NULL) is nobody's and
+  # is read only for every user.
+  if not query.allUsers:
+    result.add(" and r.owner_uid = ?")
+    params.add(sqlInt(query.ownerUid.get))
 
 proc ownerScopeRefuses(query: SizingQuery): bool =
   ## A caller whose owner id is unknown is answered empty, never widened.
@@ -109,9 +120,10 @@ proc runOrderKey(prefix: string): string =
 
 proc readSizingRuns*(store: ObservationStore; query: SizingQuery): SizingRead =
   ## The candidate runs of ``query`` with their executions (step 1's
-  ## candidates, before any exclusion). Runs with no execution in scope
-  ## are candidates only when every user's rows are read: a run without
-  ## executions has no owner, so it cannot be said to be the caller's.
+  ## candidates, before any exclusion), scoped by the run's own owner
+  ## (``runs.owner_uid``) unless every user's rows are read. A run without
+  ## executions is a candidate in its owner's scope, where step 1 counts it
+  ## ``empty``.
   ##
   ## BOUNDED. The daemon answers on its request path, so at most
   ## ``maxRuns`` runs and ``maxExecutions`` executions are read, the NEWEST
@@ -125,10 +137,14 @@ proc readSizingRuns*(store: ObservationStore; query: SizingQuery): SizingRead =
     if query.maxExecutions > 0: query.maxExecutions else: MaxSizingExecutions
   var runParams: seq[SqlValue] = @[]
   let runSql = "select " & [
-    selectText("r.run_id"), selectText("r.host_id"), selectText("r.project"),
+    selectText("r.run_id"), selectText("r.host_id"), selectText("p.name"),
     selectText("r.entry_point"), selectInt("r.started_at_unix_millis"),
-    selectText("r.capture_completeness")
-  ].join(" || '|' || ") & " from runs r" & runPredicate(query, runParams) &
+    # The run's verdict with its end record, never the registration row
+    # alone: a run the daemon lost observations of is `incomplete` (step 1).
+    selectText(runVerdictCompleteness("r", "x"))
+  ].join(" || '|' || ") & " from runs r" & runVerdictJoin("r", "x") &
+    " left join projects p on p.project_id = r.project_id" &
+    runPredicate(query, runParams) &
     runOrderKey("r.") & " limit " & $(maxRuns + 1) & ";"
   var runs: seq[SizingRun] = @[]
   var byKey = initTable[string, int]()
@@ -151,7 +167,7 @@ proc readSizingRuns*(store: ObservationStore; query: SizingQuery): SizingRead =
   var sql = "select " & [
     selectText("e.host_id"), selectText("e.run_id"),
     selectText("e.execution_id"), selectInt("e.lease_id"),
-    selectText("e.host_profile_id"), selectInt("e.requested_at_unix_millis"),
+    selectText("e.hardware_id"), selectInt("e.requested_at_unix_millis"),
     selectInt("e.started_at_unix_millis"), selectInt("e.finished_at_unix_millis"),
     selectInt("e.duration_millis"), selectInt("e.peak_rss_bytes"),
     selectInt("e.cpu_user_millis"), selectInt("e.cpu_sys_millis"),
@@ -172,12 +188,13 @@ proc readSizingRuns*(store: ObservationStore; query: SizingQuery): SizingRead =
   # Only the runs read above: none older than the oldest of them.
   sql.add(" and r.started_at_unix_millis >= ?")
   params.add(sqlInt(runs[^1].startedAt))
+  # Executions are scoped like `runquota stats` as well (step 1): an
+  # execution another owner recorded under the caller's run is not read.
   if not query.allUsers:
     sql.add(" and e.owner_uid = ?")
     params.add(sqlInt(query.ownerUid.get))
   sql.add(runOrderKey("r.") & ", e.execution_id limit " &
     $(maxExecutions + 1) & ";")
-  var owned = initHashSet[int]()
   var read = 0
   # The run the execution limit cut, if any: it and every older run are
   # dropped whole.
@@ -200,7 +217,7 @@ proc readSizingRuns*(store: ObservationStore; query: SizingQuery): SizingRead =
     var e = SizingExecution(
       executionId: decodeText(row[2]),
       leaseId: lease.get(-1),
-      hostProfileId: decodeText(row[4]),
+      hardwareId: (if row[4].isNullField: "" else: decodeText(row[4])),
       requestedAt: optIntField(row[5]),
       startedAt: parseBiggestInt(row[6]),
       finishedAt: parseBiggestInt(row[7]),
@@ -219,11 +236,9 @@ proc readSizingRuns*(store: ObservationStore; query: SizingQuery): SizingRead =
       commandStatsId: decodeText(row[20]),
       ioReadBytes: optIntField(row[21]))
     runs[index].executions.add(e)
-    owned.incl(index)
   # Oldest first, as the answers and the export list them.
   for i in countdown(cutAt - 1, 0):
-    if query.allUsers or i in owned:
-      result.runs.add(runs[i])
+    result.runs.add(runs[i])
 
 proc readAmbientPoints*(store: ObservationStore; runs: seq[SizingRun];
                         truncated: var bool): seq[AmbientPoint] =
@@ -418,10 +433,11 @@ proc profileAnswerJson*(runs: seq[SizingRun]; status: SizingAnswerStatus;
   for run in runs:
     for e in run.executions:
       let key = run.project.get("\x01") & "\0" & run.entryPoint.get("\x01") &
-        "\0" & e.hostProfileId
+        "\0" & sizingProfile(run.hostId, e.hardwareId)
       if not groups.hasKey(key):
         groups[key] = Group(project: run.project, entryPoint: run.entryPoint,
-          profile: e.hostProfileId, runs: initHashSet[string]())
+          profile: sizingProfile(run.hostId, e.hardwareId),
+          runs: initHashSet[string]())
       var g = groups[key]
       if not e.complete:
         inc g.excluded
@@ -536,7 +552,7 @@ proc sizingExportLines*(runs: seq[SizingRun]; ambient: seq[AmbientPoint];
         ",\"host_id\":" & jsonString(run.hostId) &
         ",\"execution_id\":" & jsonString(e.executionId) &
         ",\"lease_id\":" & (if e.leaseId >= 0: $e.leaseId else: "null") &
-        ",\"host_profile_id\":" & jsonString(e.hostProfileId) &
+        ",\"hardware_id\":" & jsonString(e.hardwareId) &
         ",\"command_stats_id\":" & jsonString(text(e.commandStatsId, rcCommand)) &
         ",\"requested_at_unix_millis\":" & jsonOptInt(e.requestedAt) &
         ",\"started_at_unix_millis\":" & $e.startedAt &

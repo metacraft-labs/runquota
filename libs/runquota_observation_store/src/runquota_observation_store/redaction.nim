@@ -31,8 +31,8 @@
 ## by ``vacuum into``, which takes a READ transaction, and by
 ## ``canonicalDigest``. ``tests/unit/t_observation_store_export.nim``
 ## asserts it from the outside, by digesting the local store before and
-## after and requiring the two to be equal — the same canonical form M15
-## introduced, used here as an instrument for "nothing moved".
+## after and requiring the two to be equal — the same canonical form
+## backup/restore introduced, used here as an instrument for "nothing moved".
 ##
 ## Exporting onto the source itself is REFUSED rather than allowed to be
 ## the one redact-in-place path, because a caller who names one path twice
@@ -47,7 +47,7 @@
 ## transaction, so a store being written by a live ``runquotad`` can be
 ## exported without stopping it.
 ##
-## But ``executions`` carries the ``executions_immutable`` trigger (OS-3),
+## But ``executions`` carries the ``executions_immutable`` trigger,
 ## which aborts every ``update``, including the ones a redaction pass has
 ## to make to ``command_stats_id``. So the pass drops the copy's triggers,
 ## rewrites, and RE-CREATES THEM FROM THE SQL THE COPY ITSELF CARRIES in
@@ -98,32 +98,37 @@
 ## otherwise.
 ##
 ## ---------------------------------------------------------------------
-## EXTENSION TABLES, WHERE OS-5 CONSTRAINS THE ANSWER
+## EXTENSION TABLES, WHERE OPACITY CONSTRAINS THE ANSWER
 ## ---------------------------------------------------------------------
 ##
 ## RunQuota MUST NOT interpret extension columns, so it cannot classify
-## one as "a branch name" and redact it as such. Two consequences, and both
-## are asserted in the test rather than left as prose:
+## one as "a branch name" or "a command line" and redact it as such. The
+## store specification's §"Redaction" settles what that blindness means at
+## an export: "Blindness at a trust boundary resolves to redaction", and
+## "redacting a column wholesale without reading it is not interpreting
+## it". So:
 ##
-## * Under ``default``, an ``ext_`` table's text columns are PATH-SCANNED
-##   like any other text and nothing else. A branch name sitting in a
-##   product's own column survives. That is a real hole and it is visible:
-##   the way to close it is ``strict``, or a future registration that lets
-##   the declaring product mark its own columns, which is a schema change
-##   this milestone does not make.
-## * Under ``strict``, every non-key text value in an ``ext_`` table is
-##   replaced wholesale. That is not interpretation; it is the refusal to
-##   interpret, resolved conservatively at a trust boundary. Integers and
-##   reals — the durations and byte counts an export exists to carry —
-##   are untouched under every policy.
+## * Under ``default`` AND ``strict``, every non-key text value in an
+##   ``ext_`` table is replaced wholesale by an ``extension`` token, without
+##   being read. ``default`` is the policy an unqualified export selects, and
+##   the specification requires that one to be the safe one; a path scan
+##   alone would let a branch name or a command line with no separator in
+##   it straight through, which is the identity the two real extensions
+##   will hold. The join keys (``host_id``, ``execution_id``) are never
+##   touched. Integers and reals — the durations and byte counts an export
+##   exists to carry — are untouched under every policy.
+## * Under ``none``, nothing is rewritten, as everywhere else.
 ##
-## ``carried_extension_rows.payload`` is redacted wholesale under
-## ``default`` TOO, and the asymmetry is the point: a carried payload is a
-## HEX rendering of somebody else's row, so the path scanner is blind
-## inside it. Blindness at a trust boundary resolves to redaction, not to
-## "no paths were found". Decoding the payload to scan it would be
-## possible — RunQuota wrote that rendering — but it would hand the
-## receiver bytes the exporter never inspected, which is the thing an
+## The test asserts both: a slashless branch name and command line in a
+## product's own column survive ``none`` and are tokens under ``default``.
+##
+## ``carried_extension_rows.payload`` is redacted wholesale from
+## ``default`` upward by the same rule, and for a second reason besides: a
+## carried payload is a HEX rendering of somebody else's row, so even the
+## path scanner is blind inside it. Blindness at a trust boundary resolves
+## to redaction, not to "no paths were found". Decoding the payload to scan
+## it would be possible — RunQuota wrote that rendering — but it would hand
+## the receiver bytes the exporter never inspected, which is the thing an
 ## export is supposed to stop.
 ##
 ## ---------------------------------------------------------------------
@@ -133,7 +138,7 @@
 ## **Key columns.** Every column that is part of a table's primary key, or
 ## either end of a foreign key anywhere in the database, is left alone. A
 ## rewritten key is a broken join, and an exported store whose executions
-## no longer reach their run or their hardware profile is one OS-6 forbids
+## no longer reach their run or their hardware profile is one hardware qualification forbids
 ## the receiver from aggregating at all. The spine's ids are specified as
 ## opaque and machine-generated precisely so that this costs nothing —
 ## ``host_id`` "MUST NOT be a hostname" — and the four categories the
@@ -151,7 +156,7 @@
 ## to carry; a policy that redacted them would produce an artifact with
 ## nothing in it, and the test's controls fail for exactly that reason.
 
-import std/[options, os, strutils, tables]
+import std/[options, os, strutils, sysrand, tables]
 
 import ./canonical, ./extensions, ./schema, ./sha256, ./sqlite_cli
 
@@ -179,8 +184,15 @@ type
     rcOwnerName = "owner-name"
       ## ``users.name``: an account's display name (``DOMAIN\user``, or a
       ## login name). It names a person, which no other spine column does.
+    rcOwnerPrincipal = "owner-principal"
+      ## ``users.principal`` when ``principal_kind`` is ``sid``: a Windows
+      ## account's SID, which names the account and its domain as a name
+      ## does. A ``uid`` principal is the decimal uid, which ``owner_uid``
+      ## already equals, so it is never redacted: that would hide nothing.
+      ## Merge treats a redacted principal as the weaker side (``merge``).
     rcProject = "project"
-      ## ``runs.project`` / ``runs.entry_point`` (schema 8): the names of a
+      ## ``projects.name`` (schema 12; ``runs.project`` before it) and
+      ## ``runs.entry_point`` (schema 8): the names of a
       ## project and of the entry point a session ran under, replaced whole
       ## by ``default`` and ``strict``. A project name is usually a
       ## directory or repository name and an entry point can be a CI job
@@ -189,7 +201,15 @@ type
       ## safe default costs the export nothing.
     rcExtension = "extension"
       ## A text value in a product-owned or carried row, replaced whole
-      ## because RunQuota may not read it (OS-5).
+      ## because RunQuota may not read it.
+    rcRepository = "repository"
+      ## ``repositories.canonical_remote`` (schema 12): a repository's
+      ## remote. Its id is kept under ``default``, and is a content address
+      ## of a guessable value, so a ``default`` export MUST NOT be
+      ## described as hiding which repositories it covers.
+    rcTask = "task"
+      ## ``tasks.name`` (schema 12): a suite and test name, an action's
+      ## identity. Same reasoning as ``rcRepository``.
 
   ExportOutcome* = enum
     xoExported = "exported"
@@ -261,25 +281,24 @@ const
     ## and an extension row that cannot be joined is a row the receiver
     ## cannot use for anything at all.
 
-  spineColumnCategories*: array[8, (string, string, RedactionCategory)] = [
+  spineColumnCategories*: array[10, (string, string, RedactionCategory)] = [
     ("runs", "workspace_id", rcWorkspace),
     ("runs", "git_branch", rcBranch),
     ("runs", "git_commit", rcRevision),
     ("runs", "profile", rcProfile),
     ("executions", "command_stats_id", rcCommand),
     ("users", "name", rcOwnerName),
-    ("runs", "project", rcProject),
-    ("runs", "entry_point", rcProject)
+    ("projects", "name", rcProject),
+    ("runs", "entry_point", rcProject),
+    ("repositories", "canonical_remote", rcRepository),
+    ("tasks", "name", rcTask)
   ]
-    ## ``users.principal`` IS DELIBERATELY ABSENT, and that is a limit, not
-    ## an oversight. It is the preimage of ``owner_uid`` -- the uid, or the
-    ## SID -- and merge compares it to refuse a hash collision between two
-    ## principals. A redacted principal would make every merge of that
-    ## export into a store holding the real one look like a collision, or
-    ## else force merge to stop checking. The owner id itself is an integer
-    ## and never redacted either, so a SID's domain and RID travel with an
-    ## export; an organisation that must not disclose them should not
-    ## export the ``users`` table's host.
+    ## ``users.principal`` is not in this table because it is redacted on
+    ## a condition of its row, not as a column: only a SID
+    ## (``rcOwnerPrincipal``, applied by ``redactCopy``). The owner id is an
+    ## integer and never redacted, and a Windows owner id is derived from
+    ## the SID; SIDs are enumerable, so hashing candidates can still
+    ## reverse it. The token stops casual disclosure, not that.
 
 proc activeCategories*(policy: RedactionPolicy): set[RedactionCategory] =
   ## The one place a policy is turned into a set of categories.
@@ -287,10 +306,16 @@ proc activeCategories*(policy: RedactionPolicy): set[RedactionCategory] =
   of rpNone:
     {}
   of rpDefault:
-    {rcPath, rcBranch, rcWorkspace, rcCommand, rcOwnerName, rcProject}
+    # `rcExtension` is here because `default` is the policy an unqualified
+    # export selects, and §"Redaction" makes that the safe one: extension
+    # text RunQuota may not read is redacted, not passed through. See the
+    # module header.
+    {rcPath, rcBranch, rcWorkspace, rcCommand, rcOwnerName,
+     rcOwnerPrincipal, rcProject, rcExtension, rcRepository, rcTask}
   of rpStrict:
     {rcPath, rcRelativePath, rcBranch, rcWorkspace, rcCommand, rcRevision,
-     rcProfile, rcOwnerName, rcProject, rcExtension}
+     rcProfile, rcOwnerName, rcOwnerPrincipal, rcProject, rcExtension,
+     rcRepository, rcTask}
 
 proc parseRedactionPolicy*(text: string): Option[RedactionPolicy] =
   for policy in RedactionPolicy:
@@ -371,14 +396,56 @@ proc columnCategory*(table, column: string;
     return some(rcExtension)
   none(RedactionCategory)
 
+proc hexBytes(hex: string): string =
+  result = newStringOfCap(hex.len div 2)
+  var i = 0
+  while i + 1 < hex.len:
+    result.add(char(parseHexInt(hex[i .. i + 1])))
+    i += 2
+
+proc hmacSha256Hex*(key, message: string): string =
+  ## HMAC-SHA-256 (RFC 2104, https://www.rfc-editor.org/rfc/rfc2104), in
+  ## lowercase hex. The key is at most one 64-byte block here (a strict
+  ## export draws 32 random bytes), so it is never hashed first.
+  const blockSize = 64
+  var k = key
+  if k.len > blockSize:
+    k = hexBytes(sha256Hex(k))
+  k.setLen(blockSize)
+  var inner = newString(blockSize)
+  var outer = newString(blockSize)
+  for i in 0 ..< blockSize:
+    inner[i] = char(ord(k[i]) xor 0x36)
+    outer[i] = char(ord(k[i]) xor 0x5c)
+  sha256Hex(outer & hexBytes(sha256Hex(inner & message)))
+
+const identityContentCategories* = {rcRepository, rcTask, rcProject}
+  ## The categories whose values an identity id is computed from (or, for
+  ## ``runs.entry_point``, sit beside one). A ``strict`` export keys their
+  ## tokens as it keys the ids.
+
+proc keyedRedactionToken*(key: string; category: RedactionCategory;
+                          value: string): string =
+  ## ``redactionToken`` under an export's key: the same shape, but a digest
+  ## nobody without the key can recompute. An unkeyed token is a hash of a
+  ## guessable value -- a test name, a remote, a project name -- so it
+  ## would undo what keying the ids does, and it would join two exports.
+  redactionTokenPrefix & $category & ":" &
+    hmacSha256Hex(key, $category & "\0" & value)[0 ..< 16] & "]"
+
 proc redactCell*(table, column, value: string;
                  active: set[RedactionCategory];
-                 counts: var RedactionCounts): string =
+                 counts: var RedactionCounts;
+                 strictKey = ""): string =
   ## One text cell, rewritten. Returns the value unchanged when nothing
   ## applies, which is what lets the pass write only the cells it moved.
+  ## ``strictKey`` is a ``strict`` export's key; with it, the identity
+  ## content categories are keyed (``keyedRedactionToken``).
   let wholesale = columnCategory(table, column, active)
   if wholesale.isSome:
     counts[wholesale.get] += 1
+    if strictKey.len > 0 and wholesale.get in identityContentCategories:
+      return keyedRedactionToken(strictKey, wholesale.get, value)
     return redactionToken(wholesale.get, value)
   if rcPath notin active:
     return value
@@ -472,6 +539,48 @@ proc protectedColumns*(path: string; detail: var string): seq[string] =
     if detail.len > 0:
       return @[]
 
+const strictRekeyedColumns = [
+  ("repositories", "repository_id"), ("tasks", "task_id"),
+  ("tasks", "repository_id"), ("executions", "task_id"),
+  ("projects", "project_id"), ("runs", "project_id")]
+  ## Every column holding a repository, task or project id: a ``strict``
+  ## export rewrites them all together, so the ids still join inside the
+  ## export and nowhere else.
+
+proc drawStrictKey(detail: var string): string =
+  ## A key for one ``strict`` export, discarded with it.
+  try:
+    result = cast[string](urandom(32))
+  except CatchableError as error:
+    detail = "cannot draw a strict export key: " & error.msg
+    return ""
+  if result.len != 32:
+    detail = "cannot draw a strict export key"
+    return ""
+
+proc strictRekeyStatements(path, key: string; detail: var string): string =
+  ## The updates that replace every repository, task and project id in the
+  ## copy by ``hmac:`` and an HMAC-SHA-256 under a key drawn for this
+  ## export and then discarded (schema 12, "The identity chain"). A content
+  ## address of a guessable value is not anonymous -- anyone can hash
+  ## candidate remotes and names -- and ``strict`` is for handing data out.
+  ## The foreign keys are deferred by the caller's transaction, so the
+  ## referencing columns may be rewritten in any order.
+  var ids: seq[string] = @[]
+  for (table, column) in [("repositories", "repository_id"),
+                          ("tasks", "task_id"), ("projects", "project_id")]:
+    for line in linesOf(path, "select hex(" & column & ") from " & table &
+        " where " & column & " is not null;", detail):
+      ids.add(parseHexStr(line))
+    if detail.len > 0:
+      return ""
+  for id in ids:
+    let keyed = "hmac:" & hmacSha256Hex(key, id)
+    for (table, column) in strictRekeyedColumns:
+      result.add("update " & table & " set " & column & " = " &
+        encodeText(keyed) & " where " & column & " = " & encodeText(id) &
+        ";\n")
+
 proc redactCopy(path: string; active: set[RedactionCategory];
                 report: var ExportReport): bool =
   ## The rewriting pass over the destination. Returns false with the reason
@@ -518,6 +627,16 @@ proc redactCopy(path: string; active: set[RedactionCategory];
     report.detail = detail
     return false
 
+  # A STRICT EXPORT'S KEY is drawn before the cells are rewritten: the
+  # identity content cells are tokenized under it, and the ids rekeyed
+  # under it below.
+  var strictKey = ""
+  if report.policy == rpStrict:
+    strictKey = drawStrictKey(detail)
+    if detail.len > 0:
+      report.detail = detail
+      return false
+
   var updates = ""
   for table in tables:
     let columns = columnsOf.getOrDefault(table)
@@ -540,6 +659,13 @@ proc redactCopy(path: string; active: set[RedactionCategory];
         report.detail = "unreadable row in " & table
         return false
       var assignments: seq[string] = @[]
+      # A SID principal is redacted on a condition of its row
+      # (`rcOwnerPrincipal`): find this row's principal kind first.
+      var principalKind = ""
+      if table == "users":
+        let kindAt = columns.find("principal_kind")
+        if kindAt >= 0 and not isNullField(fields[kindAt + 1]):
+          principalKind = decodeText(fields[kindAt + 1])
       for index, column in columns:
         let field = fields[index + 1]
         if isNullField(field):
@@ -547,16 +673,59 @@ proc redactCopy(path: string; active: set[RedactionCategory];
         if keyReference(table, column) in protected:
           continue
         let value = decodeText(field)
-        let rewritten = redactCell(table, column, value, active, report.counts)
+        var rewritten: string
+        if table == "users" and column == "principal":
+          rewritten = value
+          if principalKind == "sid" and rcOwnerPrincipal in active:
+            report.counts[rcOwnerPrincipal] += 1
+            rewritten =
+              if strictKey.len > 0:
+                keyedRedactionToken(strictKey, rcOwnerPrincipal, value)
+              else:
+                redactionToken(rcOwnerPrincipal, value)
+        else:
+          rewritten = redactCell(table, column, value, active,
+            report.counts, strictKey)
         if rewritten != value:
           report.cellsRewritten += 1
           assignments.add(quoteIdentifier(column) & " = " &
             encodeText(rewritten))
       if assignments.len > 0:
+        # THE ROW ID IS PARSED, NEVER PASTED. A table may hold a column that
+        # shadows `rowid` (an extension table written before such names
+        # were reserved), and then `fields[0]` is that column's text, which
+        # a client wrote. Only an integer is written back into the SQL.
+        var rowId: BiggestInt
+        try:
+          rowId = parseBiggestInt(fields[0])
+        except ValueError:
+          report.detail = "a row of " & table & " has no integer rowid"
+          return false
         updates.add("update " & quoteIdentifier(table) & " set " &
-          assignments.join(", ") & " where rowid = " & fields[0] & ";\n")
+          assignments.join(", ") & " where rowid = " & $rowId & ";\n")
 
-  var sql = "begin immediate;\n"
+  # A STRICT EXPORT REKEYS THE IDENTITY IDS, after the cell rewrites (which
+  # never touch a key column) and inside the same transaction, with the
+  # foreign keys deferred so a referencing column may change before or
+  # after the row it names.
+  var rekey = ""
+  if report.policy == rpStrict:
+    rekey = strictRekeyStatements(path, strictKey, detail)
+    if detail.len > 0:
+      report.detail = detail
+      return false
+
+  # CHECK CONSTRAINTS ARE NOT EVALUATED for the rewrite. An extension
+  # column declared with `allowed` values carries `check (col in (...))`,
+  # and its text is replaced by a redaction token like every other
+  # extension text, which no such list contains. Evaluated, the check
+  # would fail the whole pass, and every export of a store holding such a
+  # row would fail with it (for the fleet export, the same range on every
+  # retry). The copy is a redacted artifact, not a store anything writes
+  # to, so the constraint has nothing left to protect in it.
+  # https://sqlite.org/pragma.html#pragma_ignore_check_constraints
+  var sql = "pragma ignore_check_constraints = on;\nbegin immediate;\n" &
+    "pragma defer_foreign_keys = on;\n"
   for line in triggers:
     let parts = line.split(canonicalFieldSeparator)
     if parts.len != 2:
@@ -564,6 +733,7 @@ proc redactCopy(path: string; active: set[RedactionCategory];
       return false
     sql.add("drop trigger " & quoteIdentifier(parseHexStr(parts[0])) & ";\n")
   sql.add(updates)
+  sql.add(rekey)
   for line in triggers:
     let parts = line.split(canonicalFieldSeparator)
     sql.add(parseHexStr(parts[1]) & ";\n")
@@ -576,6 +746,52 @@ proc redactCopy(path: string; active: set[RedactionCategory];
       report.detail = "sqlite3 exited " & $outcome.exitCode
     return false
   true
+
+proc redactArtifactInPlace*(path: string; policy: RedactionPolicy;
+                            extra: openArray[(string, string)]): ExportReport =
+  ## Applies ``policy`` to an artifact someone else built at ``path`` (the
+  ## fleet export, ``fleet.nim``), records the manifest with the ``extra``
+  ## keys beside the export's own, and compacts the file. The same pass as
+  ## ``exportObservationStore``'s, on a file that is not a store copy: no
+  ## source digest, because the artifact is a selection, not a whole store.
+  ## Never raises.
+  result = ExportReport(outcome: xoFailed, detail: "", policy: policy,
+    categories: activeCategories(policy), cellsRewritten: 0, sourceDigest: "")
+  if not fileExists(path):
+    result.detail = "no such artifact: " & path
+    return
+  if result.categories.len > 0:
+    if not redactCopy(path, result.categories, result):
+      return
+  var manifest = manifestStatement(result)
+  for (key, value) in extra:
+    manifest.add("insert into " & exportManifestTable & " (key, value) " &
+      "values (" & encodeText(key) & ", " & encodeText(value) & ");\n")
+  if not runSqlite(path, manifest).ok:
+    result.detail = "could not record the applied policy"
+    return
+  # Compacted for the same reason as a full export: a replaced cell's old
+  # bytes must not survive in a free page of the file that is shipped.
+  if not runSqlite(path, "vacuum;").ok:
+    result.detail = "could not compact " & path
+    return
+  result.outcome = xoExported
+
+proc fleetTablesDropStatement(path: string): string =
+  ## The daemon-owned fleet tables and their journal triggers, dropped from
+  ## a full export's copy: the ship journal, the cursor, consent and the
+  ## pruned counts describe this host's shipping and are never exported
+  ## (docs/database.md, "Shipping to the fleet store").
+  let triggers = runSqlite(path,
+    "select hex(name) from sqlite_master where type = 'trigger' and " &
+    "substr(name, -15) = '__fleet_journal';")
+  for line in triggers.output.splitLines():
+    if line.len > 0:
+      result.add("drop trigger if exists " & quoteIdentifier(
+        parseHexStr(line)) & ";\n")
+  for table in ["ship_journal", "fleet_shipping", "fleet_consent",
+                "fleet_unshipped_pruned"]:
+    result.add("drop table if exists " & table & ";\n")
 
 proc exportObservationStore*(sourcePath, destinationPath: string;
                              policy: RedactionPolicy): ExportReport =
@@ -624,6 +840,13 @@ proc exportObservationStore*(sourcePath, destinationPath: string;
       "vacuum into " & encodeText(destinationPath) & ";").ok:
     result.outcome = xoFailed
     result.detail = "could not write " & destinationPath
+    return
+
+  let fleetDrops = fleetTablesDropStatement(destinationPath)
+  if fleetDrops.len > 0 and not runSqlite(destinationPath, fleetDrops).ok:
+    result.outcome = xoFailed
+    result.detail = "could not drop the fleet tables from the copy"
+    removeFile(destinationPath)
     return
 
   if result.categories.len > 0:

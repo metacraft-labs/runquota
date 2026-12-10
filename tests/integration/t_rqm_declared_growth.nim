@@ -19,8 +19,10 @@
 ##   RAISES a cap: with no recorded peak the cap is the larger of the
 ##   declaration and the free budget, clamped to the budget. Mutation: let
 ##   the declaration stand when it is smaller (the old min(B, D)).
-## * Only the declaring uid or root may replace or reset a declaration, and
-##   a daemon holds at most `MaxDeclarations` of them.
+## * Only the declaring uid or root may replace or reset a declaration, a
+##   daemon holds at most `MaxDeclarations` of them, and a uid other than
+##   root holds at most `MaxDeclarationsPerUid` of those, so one user cannot
+##   use up the table for the others.
 ## * A declaration is committed to the store before the daemon answers, so
 ##   a burst past the writer queue's size survives a kill; a reset deletes
 ##   its row.
@@ -64,10 +66,13 @@ when defined(posix):
       var client = connectDefault()
       defer: client.close()
       var session = client.registerSession(SessionName, "0")
-      var first = session.grantOf("grow")
-      first.finishWith(succeeded(), peakBytes = 1'u64 * GiB,
-        capBlock = measured(first.memoryCap.capBytes, 1'u64 * GiB,
-          first.memoryCap.basis))
+      # A learned cap arms only after `MinLearnedCapFinishes` recorded
+      # finishes (one no-op success is no bound on the next run).
+      for i in 1 .. int(MinLearnedCapFinishes):
+        var first = session.grantOf("grow")
+        first.finishWith(succeeded(), peakBytes = 1'u64 * GiB,
+          capBlock = measured(first.memoryCap.capBytes, 1'u64 * GiB,
+            first.memoryCap.basis))
       check session.capOf("grow").capBytes == 2'u64 * GiB
 
       let declared = daemon.rqmCli(["expect-growth", "grow", "--to", "8G"])
@@ -214,21 +219,99 @@ when defined(posix):
       check cap.capBytes == BudgetBytes
       session.closeSession()
 
-    test "at most 4096 declarations":
-      # Falsifying mutation: drop the bound -- the 4097th is then accepted.
-      let daemon = startRqmDaemon("rqmmany")
+    test "a uid other than root holds at most 256 declarations":
+      # One user cannot use up the host-wide table for the others. The 256th
+      # declaration of this uid is the control and is accepted; the 257th is
+      # refused naming the per-uid limit, and the table holds 256 of this
+      # uid's declarations. Run as root, the same 257th is accepted: root
+      # has no per-uid limit. Falsifying mutations: drop the per-uid check --
+      # the 257th is accepted; stop counting the declarations a restarted
+      # daemon loads per uid -- the 257th after the restart is accepted.
+      let daemon = startRqmDaemon("rqmuid")
+      var stopped = false
+      defer:
+        if not stopped: daemon.stop()
+      let me = uint64(getuid())
+      block:
+        var client = connectDefault()
+        defer: client.close()
+        for i in 0 ..< MaxDeclarationsPerUid:
+          check client.expectGrowth("u" & $i, egSet,
+            2'u64 * GiB).declaredByUid == me
+        # Replacing one's own declaration is not a new one.
+        check client.expectGrowth("u0", egSet,
+          3'u64 * GiB).declaredCapBytes == 3'u64 * GiB
+        if me == 0'u64:
+          check client.expectGrowth("u-over", egSet,
+            2'u64 * GiB).declaredByUid == 0'u64
+          discard client.expectGrowth("u-over", egReset)
+        else:
+          expect RunQuotaClientError:
+            discard client.expectGrowth("u-over", egSet, 2'u64 * GiB)
+          let refusal = client.lastDiagnostic.message
+          checkpoint(refusal)
+          check $MaxDeclarationsPerUid in refusal
+          check ("uid " & $me) in refusal
+          check client.expectGrowth("u-over", egQuery).declaredCapBytes ==
+            0'u64
+        let inspected = parseJson(client.inspectionJson("estimates"))
+        var mine = 0
+        for d in inspected["declarations"]:
+          if uint64(d["declared_by_uid"].getBiggestInt()) == me:
+            inc mine
+        check mine == MaxDeclarationsPerUid
+      # The count is rebuilt from the store when the daemon restarts.
+      daemon.halt()
+      stopped = true
+      let restarted = startRqmDaemon("", root = daemon.root)
+      defer: restarted.stop()
+      var client = connectDefault()
+      defer: client.close()
+      if me != 0'u64:
+        expect RunQuotaClientError:
+          discard client.expectGrowth("u-over", egSet, 2'u64 * GiB)
+        check $MaxDeclarationsPerUid in client.lastDiagnostic.message
+        # A reset frees one of this uid's places.
+        discard client.expectGrowth("u1", egReset)
+        check client.expectGrowth("u-over", egSet,
+          2'u64 * GiB).declaredCapBytes == 2'u64 * GiB
+
+    test "at most 4096 declarations on one daemon":
+      # The host-wide bound, reached by many users: the store holds
+      # MaxDeclarations - 1 declarations made by other uids, at most
+      # MaxDeclarationsPerUid each, as a restarted daemon finds them. This
+      # uid's first declaration takes the last place; its second is refused
+      # naming the host-wide limit. Falsifying mutation: drop the bound --
+      # the second is then accepted.
+      let root = scratchDir("rqmmany")
+      let me = uint64(getuid())
+      let store = startEstimateStore(root / "est.sqlite",
+        queueCapacity = MaxDeclarations)
+      var uid = 5000'u64
+      for i in 0 ..< MaxDeclarations - 1:
+        if i mod MaxDeclarationsPerUid == 0:
+          inc uid
+          if uid == me: inc uid
+        check enqueueEstimateWrite(store, LearnedEstimateRow(
+          scope: DeclarationScope, commandStatsId: "other" & $i,
+          declaredCapBytes: 2'u64 * GiB, declaredByUid: uid,
+          declaredUnixMillis: 1_800_000_000_000'u64,
+          updatedUnixMillis: 1_800_000_000_000'u64))
+      stopEstimateStore(store)
+      let daemon = startRqmDaemon("", root = root)
       defer: daemon.stop()
       var client = connectDefault()
       defer: client.close()
-      for i in 0 ..< MaxDeclarations:
-        discard client.expectGrowth("d" & $i, egSet, 2'u64 * GiB)
-      # Replacing one's own declaration is not a new one.
-      discard client.expectGrowth("d0", egSet, 3'u64 * GiB)
+      check client.expectGrowth("last-place", egSet,
+        2'u64 * GiB).declaredCapBytes == 2'u64 * GiB
       expect RunQuotaClientError:
         discard client.expectGrowth("one-too-many", egSet, 2'u64 * GiB)
       check $MaxDeclarations in client.lastDiagnostic.message
+      # Replacing one's own declaration is not a new one.
+      check client.expectGrowth("last-place", egSet,
+        3'u64 * GiB).declaredCapBytes == 3'u64 * GiB
       # A reset frees a place.
-      discard client.expectGrowth("d1", egReset)
+      discard client.expectGrowth("last-place", egReset)
       check client.expectGrowth("one-more", egSet,
         2'u64 * GiB).declaredCapBytes == 2'u64 * GiB
 
@@ -237,8 +320,9 @@ when defined(posix):
       # (128), then the daemon KILLED at once -- no drain -- and restarted:
       # every declaration answered is there. Falsifying mutation: hand the
       # declaration to the queue (`enqueueEstimateWrite`) instead of
-      # committing it -- the rows still queued at the kill are lost.
-      let burst = 300
+      # committing it -- the rows still queued at the kill are lost. The
+      # burst is the most one uid other than root may hold, twice the queue.
+      let burst = MaxDeclarationsPerUid
       let daemon = startRqmDaemon("rqmdur")
       var killed = false
       defer:

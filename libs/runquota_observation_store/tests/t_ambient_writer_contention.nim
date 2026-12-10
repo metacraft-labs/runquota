@@ -10,6 +10,7 @@
 
 import std/[monotimes, os, osproc, streams, strtabs, strutils, tempfiles, times, unittest]
 import runquota_observation_store
+import ../../../tests/support/sqlite_lock_holder
 
 when defined(macosx):
   import std/posix
@@ -32,22 +33,6 @@ proc waitFor(predicate: proc(): bool {.closure.}; millis = 3500): bool =
     sleep(10)
   predicate()
 
-proc startLocker(path, ready: string): Process =
-  result = startProcess(findExe("sqlite3"),
-    args = ["-batch", "-bail", path], options = {poStdErrToStdOut})
-  result.inputStream.write(".timeout 5000\nbegin immediate;\n.once '" &
-    ready.replace('\\', '/') & "'\nselect 'locked';\n")
-  result.inputStream.flush()
-
-proc unlock(locker: Process) =
-  locker.inputStream.write("rollback;\n.quit\n")
-  locker.inputStream.flush()
-  let code = locker.waitForExit(5000)
-  if code == -1:
-    locker.kill()
-    discard locker.waitForExit()
-  doAssert code == 0, "SQLite lock holder did not exit cleanly"
-
 suite "ambient writer contention":
   for capacity in [128, 1]:
     test "sampling continues during SQLite contention, capacity " & $capacity:
@@ -60,21 +45,22 @@ suite "ambient writer contention":
       require store.captureEnabled
       let hostId = resolveHostIdentity(dir / "host-id").hostId
       require store.ensureHostRow(hostId, "boot-contention")
+      # Every sample names the hardware it was taken on (schema 12).
+      let hardwareId = store.ensureHostHardware(hostId,
+        detectHardwareProfile(dir))
+      require hardwareId.len > 0
       let ready = dir / "locked"
-      let locker = startLocker(path, ready)
+      let locker = startSqliteLockHolder(path, ready)
       var released = false
       defer:
         if not released:
-          locker.kill()
-          discard locker.waitForExit()
+          locker.abandonSqliteLock()
         locker.close()
         stopAmbientSampler()
       # .once opens the file before SQLite writes the following SELECT result.
       # Readiness is the complete acknowledgment, within the same setup bound.
-      require waitFor(proc(): bool =
-        fileExists(ready) and readFile(ready).strip() == "locked")
-      require readFile(ready).strip() == "locked"
-      startAmbientSampler(path, hostId, cadenceMillis = 50,
+      require awaitSqliteLock(ready, millis = 3500)
+      startAmbientSampler(path, hostId, hardwareId, cadenceMillis = 50,
         flushSamples = 1, capacity = capacity)
       setAmbientLiveLeaseCount(1)
       require waitFor(proc(): bool = ambientSamplerTiming().flushesStarted > 0)
@@ -101,7 +87,7 @@ suite "ambient writer contention":
         require waitFor(proc(): bool = ambientSamplesDropped() > 0, 2300)
       else:
         check ambientSamplesDropped() == 0
-      unlock(locker)
+      releaseSqliteLock(locker)
       released = true
       stopAmbientSampler()
       let rows = store.readAmbientSamples()
@@ -123,7 +109,8 @@ suite "ambient writer contention":
     let store = openObservationStore(path)
     require store.captureEnabled
     # No host row: the real foreign-key constraint must reject publication.
-    startAmbientSampler(path, "unregistered-host", cadenceMillis = 50,
+    startAmbientSampler(path, "unregistered-host", "sha256:unregistered",
+      cadenceMillis = 50,
       flushSamples = 1)
     defer: stopAmbientSampler()
     setAmbientLiveLeaseCount(1)
@@ -143,15 +130,30 @@ when defined(macosx):
         for key, value in envPairs():
           childEnv[key] = value
         childEnv["RUNQUOTA_TEST_BACKGROUND_CADENCE"] = "1"
+        # THE CHILD'S DEADLINE IS A WEDGE BOUND, NOT A SPEED REQUIREMENT.
+        # What this case asserts is in the child's own checks: ticks at the
+        # 50 ms cadence across a measured window, bounded overflow, every
+        # sample settled. None of them depends on how long the child takes
+        # overall. Under background policy on a loaded host the child is
+        # throttled as a whole -- process start, the sqlite3 lock holder, the
+        # setup waits -- and a 15 s deadline killed it (exit 137) before its
+        # first case reported, at load 10 to 17 on a 10-CPU Mac, while the
+        # same binary passed unloaded. The deadline only has to stop a child
+        # that never finishes, well inside the runner's per-test bound.
+        const ChildDeadlineMillis = 180_000
         let child = startProcess(getAppFilename(),
           env = childEnv, options = {poStdErrToStdOut})
         defer: child.close()
-        let code = child.waitForExit(15000)
+        let started = getMonoTime()
+        let code = child.waitForExit(ChildDeadlineMillis)
         if code == -1:
           child.kill()
           discard child.waitForExit()
         let output = child.outputStream.readAll()
         echo output
+        checkpoint "background child exit " & $code & " after " &
+          $(getMonoTime() - started).inMilliseconds & " ms (deadline " &
+          $ChildDeadlineMillis & " ms)"
         check code == 0
         check output.count("[OK]") == 3
 

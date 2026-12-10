@@ -1,4 +1,4 @@
-import std/[json, options, os, osproc, strutils, times]
+import std/[json, monotimes, options, os, osproc, strutils, times]
 
 import runquota_client
 import runquota_client/pressure_text
@@ -13,10 +13,12 @@ import runquota_ipc/daemon_pin
 import runquota_protocol
 import runquota_stats_table
 import runquota_cli_support/stats
+import runquota_cli_support/stop_wait
 import runquota_cli_support/config
 import runquota_cli_support/nix_hook
 import runquota_cli_support/run_command
 import runquota_cli_support/jobserver_command
+import runquota_cli_support/bridge_join
 import runquota_cli_support/sizing_command
 import runquota_cli_support/vm_command
 import runquota_cli_support/expect_growth_command
@@ -94,13 +96,22 @@ proc renderUsage*(programName: string): string =
     "    export writes one JSON object per execution to stdout (NDJSON) and its\n" &
     "    status to stderr, so 'stats export | jq ...' works; every recorded\n" &
     "    column is on the row, so jq does the ranking, percentiles and diffing.\n" &
+    "  " & programName & " stats summary KEY [--limit N] [--all-users] [--all-profiles] [--json]\n" &
+    "    summary prints one line per hardware profile over the newest --limit\n" &
+    "    rows (default and most 600): runs, p50/p90/max duration over complete\n" &
+    "    rows, peak memory, how the runs ended, and the last pass and failure.\n" &
     "    stats exit codes: 0 rows returned, 3 no answer (no-data/unknown-key/\n" &
     "    no-rows-in-scope), 4 no instrument (capture-off/daemon-unreachable/denied)\n" &
-    "  " & programName & " run [--width N|MIN:PREF] [--stats-key KEY] [--io-class CLASS] [--project P] [--entry-point E] [--adapter NAME|none|list] [--cap] [--verbose] -- COMMAND [ARG...]\n" &
+    "  " & programName & " run [--width N|MIN:PREF] [--stats-key KEY] [--expect-mem SIZE] [--state-dependent-peak] [--io-class CLASS] [--project P] [--entry-point E] [--adapter NAME|none|list] [--cap] [--verbose] -- COMMAND [ARG...]\n" &
     "    runs COMMAND under a CPU lease and passes the grant to it through an\n" &
     "    adapter (nim, go, nextest, nix, pnpm, yarn, playwright; --adapter list);\n" &
     "    --cap holds the tree to the granted width (Linux cgroup cpu.max; said\n" &
-    "    on stderr where it cannot be enforced). Exits with the command's\n" &
+    "    on stderr where it cannot be enforced); --expect-mem SIZE admits a\n" &
+    "    key with no learned memory figure at SIZE (a hint, never a cap; the\n" &
+    "    learned figure governs once there is one); --state-dependent-peak\n" &
+    "    says the command's peak depends on state it does not name (cargo's\n" &
+    "    target dir), so its memory cap is never learned from its history.\n" &
+    "    Exits with the command's\n" &
     "    status, 2 on bad arguments, 1 when no lease was granted, 127 when it\n" &
     "    cannot start\n" &
     "  " & programName & " jobserver [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--project P] [--entry-point E] [--verbose] -- COMMAND [ARG...]\n" &
@@ -702,16 +713,38 @@ proc runDaemonStop*(args: seq[string]): int =
         " other client connection(s) close; it admits no new one after that"
   if not wait:
     return 0
-  let deadline = epochTime() + float(timeoutSeconds)
-  while true:
-    if not daemonReachable(endpoint):
-      echo "runquotad (pid " & $answer.daemonProcessId & ") has stopped"
-      return 0
-    if epochTime() >= deadline:
-      echo "runquotad (pid " & $answer.daemonProcessId & ") still answers " &
-        "after " & $timeoutSeconds & "s: clients are still connected to it"
-      return daemonStopNotReachedExitCode
-    sleep(100)
+  # The probes back off so that they cannot keep the daemon busy themselves:
+  # see `runquota_cli_support/stop_wait`. Each is bounded by the time left,
+  # and a daemon that accepts the connection but does not answer in that
+  # time is still there: only nobody accepting it means it has stopped.
+  #
+  # Whether the daemon ANSWERED at any point, not only at the last probe,
+  # decides the message: the last probe falls on the deadline with no time
+  # left, so a daemon that is merely held open by its clients times out there
+  # too.
+  var everAnswered = false
+  let stopped = waitUntilUnreachable(
+    stillAnswers = proc(remainingMillis: int64): bool =
+      let probe = probeEndpoint(endpoint,
+        int(min(remainingMillis, int64(high(int32)))))
+      if probe == probeAnswered:
+        everAnswered = true
+      probe != probeNobodyListens,
+    timeoutMillis = secondsToMillis(int64(timeoutSeconds)),
+    nowMillis = proc(): int64 = getMonoTime().ticks div 1_000_000,
+    pause = proc(millis: int64) =
+      sleepInPieces(millis, proc(piece: int) = sleep(piece)))
+  if stopped:
+    echo "runquotad (pid " & $answer.daemonProcessId & ") has stopped"
+    return 0
+  if not everAnswered:
+    echo "runquotad (pid " & $answer.daemonProcessId & ") still accepts " &
+      "connections after " & $timeoutSeconds & "s but answered none of " &
+      "them"
+  else:
+    echo "runquotad (pid " & $answer.daemonProcessId & ") still answers " &
+      "after " & $timeoutSeconds & "s: clients are still connected to it"
+  return daemonStopNotReachedExitCode
 
 proc runDaemonStart(daemonArgs: seq[string]): int =
   ## Start a detached `runquotad`, unless one already answers.
@@ -766,7 +799,7 @@ proc openPublishedTable*(): StatsTable =
 
 proc socketEstimateFallback*(client: ptr RunQuotaClient): SocketEstimateFallback =
   ## THE ANSWER OF RECORD, and the reason the fast path above it is safe to
-  ## have. M13a's ``statsSubjectDistribution`` read, over the socket, is what
+  ## have. The ``statsSubjectDistribution`` read, over the socket, is what
   ## the daemon publishes into the table in the first place — the same rows,
   ## the same profile, the same number. So a table miss costs a round trip
   ## and changes no admission decision, which is what "a cache, not a second
@@ -845,7 +878,7 @@ proc runStandaloneAcquire(label, statsKey: string;
   ## `runquota acquire` WITH NO DAEMON: run the work, buffer the
   ## observation, report no error.
   ##
-  ## THE WHOLE OF M14 IS VISIBLE IN WHAT THIS PROC DOES NOT DO. It takes no
+  ## THE WHOLE OF STANDALONE MODE IS VISIBLE IN WHAT THIS PROC DOES NOT DO. It takes no
   ## lease, because there is no authority to grant one. It opens no
   ## database, because a client that wrote the store to compensate for a
   ## missing daemon would have put a database write on the per-execution
@@ -1062,9 +1095,40 @@ proc runPressure(programName: string; args: seq[string]): int =
     return 1
   0
 
+proc printAcquireExecution(execution: LeaseExecutionResult): int =
+  ## What `acquire -- CMD` says once its command has run under a lease: the
+  ## command's captured output, then its status. A daemon lost at the finish
+  ## or the release changes neither; it is said once, after the output.
+  if execution.memoryCapNote.len > 0:
+    stderr.writeLine("runquota acquire: " & execution.memoryCapNote)
+  stdout.write(execution.process.stdout)
+  stderr.write(execution.process.stderr)
+  printMemoryCapReport(execution.memoryCapReport)
+  if execution.daemonLost.len > 0:
+    stderr.writeLine("runquota acquire: " &
+      daemonLostAfterCommandNotice(execution.daemonLost))
+  if execution.process.exited:
+    return execution.process.exitCode
+  if execution.process.signaled:
+    return 128 + execution.process.signal
+  1
+
 proc runDebugAcquire(args: seq[string]): int =
+  ## `runquota acquire`. Started under a parent lease
+  ## (`RUNQUOTA_PARENT_LEASE`) it takes a SUB-LEASE of that parent rather
+  ## than a host lease: `--cpu`, its minimum clamped to the parent's grant
+  ## (`RUNQUOTA_PARENT_CPU_MILLI`), no memory of its own unless
+  ## `--mem` is given, and a denial exits 1 at once; against a daemon that
+  ## predates sub-leases it exits 1 unrun, naming the upgrade. Started inside a
+  ## `runquota jobserver` bridge's tree it joins the bridge instead and
+  ## never asks the host (`bridge_join`): it passes its command no width,
+  ## so it holds only its implicit token and leaves the bridge's tokens to
+  ## the command; `--mem` is ignored there, the bridge's lease holding the
+  ## memory. A `--benchmark` request and the form without a command
+  ## keep asking the host in both places.
   var cpu = 1000'u32
   var memory = 128'u64 * 1024'u64 * 1024'u64
+  var memoryGiven = false
   var label = "debug"
   var machineId = ""
   var statsKey = ""
@@ -1093,6 +1157,7 @@ proc runDebugAcquire(args: seq[string]): int =
     of "--mem":
       if i + 1 >= args.len: return 2
       memory = parseMemory(args[i + 1])
+      memoryGiven = true
       i += 2
     of "--label":
       if i + 1 >= args.len: return 2
@@ -1133,10 +1198,44 @@ proc runDebugAcquire(args: seq[string]): int =
     if capRefusal.len > 0:
       stderr.writeLine("runquota acquire: " & capRefusal)
       return 2
-  # NO DAEMON IS NOT AN ERROR (OS-4, §"Standalone mode"). The CodeTracer
+  # THE NEAREST SUPERVISOR DECIDES WHERE THE WIDTH COMES FROM: a bridge
+  # removes `RUNQUOTA_PARENT_LEASE` from its command's environment, so a
+  # parent lease seen here is nearer than any bridge (as in `runquota run`).
+  var parent = parentLeaseFromEnvironment()
+  var parentVar = ParentLeaseEnvVar
+  let joinsBridge = command.len > 0 and not benchmark and parent.isNone
+  when defined(posix):
+    let jobserver = inheritedJobserver()
+    proc acquireInsideBridge(jobserver: InheritedJobserver): int =
+      if memoryGiven:
+        stderr.writeLine("runquota acquire: --mem ignored inside a " &
+          "jobserver bridge: the bridge's lease holds the memory")
+      let slots = max(1, (int(cpu) + 999) div 1000)
+      # `acquire` passes its command no width, so it takes no tokens beyond
+      # its implicit one: the command takes the bridge's tokens itself.
+      let run = runInsideBridge(jobserver, "runquota acquire", versionString(),
+        label, statsKey, slots, slots, explicitWidth = false, verbose = false,
+        # In this process's group, as `runquota run` keeps its command: the
+        # terminal's interrupt then reaches the command itself.
+        proc (width: int): CommandSpec =
+          commandSpec(command, createProcessGroup = false))
+      if run.ran:
+        stdout.write(run.completion.stdout)
+        stderr.write(run.completion.stderr)
+      run.code
+    if joinsBridge and (jobserver.fifo.len > 0 or jobserver.nearer):
+      return acquireInsideBridge(jobserver)
+    # A BRIDGE WHOSE FIFO THIS PROCESS CANNOT SEE: a sub-lease of the
+    # bridge's lease first, the host only when that lease is not live
+    # (`hiddenBridgeParent`, as in `runquota run`).
+    if joinsBridge:
+      parent = hiddenBridgeParent(jobserver)
+      if parent.isSome:
+        parentVar = BridgeLeaseEnvVar
+  # NO DAEMON IS NOT AN ERROR (degrade, never fail; §"Standalone mode"). The CodeTracer
   # test runner explicitly MAY run without RunQuota and Reprobuild has
   # direct-mode invocations, so refusing here would fail work that has
-  # nothing wrong with it. This supersedes the M7 rule under which a
+  # nothing wrong with it. This supersedes the earlier crash-safety rule under which a
   # direct-mode `--write-stats` failed clearly.
   var client: RunQuotaClient
   var failure: ConnectFailure
@@ -1199,6 +1298,93 @@ proc runDebugAcquire(args: seq[string]): int =
   # error reaches the dispatcher the `defer` above has closed the client and
   # the diagnostic's detail is gone with it.
   try:
+    if parent.isSome and not benchmark and client.supportsSubLeases():
+      # A SUB-LEASE OF THE PARENT, never a host lease: the parent holds the
+      # width this tree may use, and the host may have nothing else left.
+      var lease: RunQuotaLease
+      var granted = false
+      try:
+        # MIN clamped to the parent's grant when its supervisor said what
+        # that was; the daemon fits the grant into MIN..`--cpu`. Under a
+        # hidden bridge, the implicit token only (one slot, no memory),
+        # whatever `--cpu` and `--mem` say, as `runquota run` asks there.
+        # `--mem` is clamped to what the parent has free, by the daemon
+        # (to its total, by this client, against an older daemon;
+        # `subLeaseMemory`), with a one-line notice: a lease's memory is a
+        # reservation, not a limit.
+        let hidden = parentVar == BridgeLeaseEnvVar
+        let subMemory = client.subLeaseMemory(
+          if memoryGiven and not hidden: memory else: 0'u64)
+        lease = session.requestSubLeaseWaiting(parent.get(), label, statsKey,
+          milliCpu(if hidden: 1000'u32 else: clampMinToParent(cpu)),
+          milliCpu(if hidden: 1000'u32 else: cpu),
+          bytes(subMemory.bytes), memoryClampable = subMemory.clampable)
+        granted = true
+        # Only once the clamped sub-lease is held, naming what was granted:
+        # an unusable parent sends this client to a host lease with the
+        # memory asked for, and the notice would then be false.
+        let memoryNotice = subMemory.memoryClampNotice(
+          lease.resources.memory.value, $parent.get())
+        if memoryNotice.len > 0:
+          stderr.writeLine("runquota acquire: " & memoryNotice)
+      except RunQuotaClientError as refusal:
+        if client.lastDiagnostic.code != diagInvalidArgument:
+          when defined(posix):
+            if parentVar == BridgeLeaseEnvVar:
+              # A HIDDEN BRIDGE WHOSE LEASE CANNOT HOLD ONE SLOT: on the
+              # implicit token, as a client that saw its FIFO, never asking
+              # the host.
+              stderr.writeLine("runquota acquire: " & BridgeLeaseEnvVar &
+                "=" & $parent.get() & " cannot hold one slot (" &
+                refusal.msg & "); running on the implicit token")
+              session.closeSession()
+              client.close()
+              return acquireInsideBridge(InheritedJobserver(nearer: true))
+          # `denied`: the parent can never hold it. Final, at once.
+          raise
+        # THE PARENT IS UNUSABLE -- stale, ended, or another user's: there
+        # is nothing to wait behind, and a leftover variable must not make
+        # the command unrunnable.
+        when defined(posix):
+          let toBridge = command.len > 0 and
+            (jobserver.fifo.len > 0 or jobserver.nearer)
+        else:
+          let toBridge = false
+        stderr.writeLine("runquota acquire: " & parentVar & "=" &
+          $parent.get() & " cannot be used (" & refusal.msg & ")" &
+          (if toBridge: "; joining the jobserver bridge"
+           else: "; taking a host lease"))
+        when defined(posix):
+          if toBridge:
+            session.closeSession()
+            client.close()
+            return acquireInsideBridge(jobserver)
+      if granted:
+        if command.len > 0:
+          let cgroupRoot = launcherCgroupRoot()
+          let capMode = launcherMemoryCapMode(statsKey.len > 0, cgroupRoot)
+          let execution = session.runWithGrantedLease(lease, statsKey,
+            commandSpec(command), cgroupRoot = cgroupRoot,
+            jobPriorityOn = launcherJobPriorityOn(),
+            qosOn = launcherQosOn(),
+            memoryCapMode = capMode.mode,
+            memoryCapModeReason = capMode.reason)
+          result = printAcquireExecution(execution)
+          if execution.daemonLost.len == 0:
+            discard session.closeSessionAfterCommand("runquota acquire")
+          return result
+        echo "lease " & $lease.id & " granted"
+        lease.release()
+        session.closeSession()
+        echo "lease " & $lease.id & " released"
+        return 0
+    elif parent.isSome and not benchmark:
+      # NEVER A HOST LEASE UNDER A PARENT: it would wait behind the
+      # parent's own reservation. Final, before the command runs.
+      stderr.writeLine("runquota acquire: " &
+        client.subLeaseUpgradeRefusal(parent.get()))
+      session.closeSession()
+      return 1
     if command.len > 0:
       # A REQUEST THAT DOES NOT FIT RIGHT NOW WAITS. A queue is not a
       # refusal: the daemon grants it once budget frees, and `acquire`
@@ -1217,17 +1403,10 @@ proc runDebugAcquire(args: seq[string]): int =
           qosOn = launcherQosOn(),
           memoryCapMode = capMode.mode,
           memoryCapModeReason = capMode.reason)
-      if execution.memoryCapNote.len > 0:
-        stderr.writeLine("runquota acquire: " & execution.memoryCapNote)
-      stdout.write(execution.process.stdout)
-      stderr.write(execution.process.stderr)
-      printMemoryCapReport(execution.memoryCapReport)
-      session.closeSession()
-      if execution.process.exited:
-        return execution.process.exitCode
-      if execution.process.signaled:
-        return 128 + execution.process.signal
-      return 1
+      result = printAcquireExecution(execution)
+      if execution.daemonLost.len == 0:
+        discard session.closeSessionAfterCommand("runquota acquire")
+      return result
     # The no-command form waits for a queued grant too, for the same reason.
     var lease = session.requestLeaseWaiting(request)
     echo "lease " & $lease.id & " granted"
@@ -1291,7 +1470,24 @@ proc probeRowCount(client: var RunQuotaClient; subject: StatsSubject;
   ## an answer and must not become one: the probe only ever upgrades
   ## `unknown-key` to `no-rows-in-scope`, so losing it leaves the stricter
   ## of the two verdicts standing.
+  ##
+  ## ROWS ARE COUNTED THROUGH THE RANKING, which is an aggregate and widens
+  ## for every participant: a widened export or execution listing returns
+  ## only the caller's own rows to anybody but a host administrator, and
+  ## the count of rows withheld from a scope is an aggregate that stays in
+  ## the answer. A ranking entry's `sample_count` is the number of
+  ## executions behind it.
   try:
+    case subject
+    of statsSubjectExport, statsSubjectExecutions:
+      let widened = client.queryStats(statsSubjectRanking, statsKey,
+        scope = statsScopeWireHost, span = profileSpanWireAll,
+        limit = StatsProbeLimit)
+      var rows = 0
+      for entry in widened.rankings:
+        rows += int(min(entry.sampleCount, uint64(high(int32))))
+      return rows
+    else: discard
     let widened = client.queryStats(subject, statsKey,
       scope = statsScopeWireHost, span = profileSpanWireAll,
       limit = StatsProbeLimit)
@@ -1392,6 +1588,32 @@ proc runStatsExport(options: StatsOptions): int =
       echo renderNdjson(view)
   exitCode(view.status)
 
+proc runStatsSummary(options: StatsOptions): int =
+  ## The export query, folded per hardware profile by `viewOfSummary`. A
+  ## transport failure is reported as the instrument failing (exit 4), as
+  ## `export` reports it, never as an empty summary.
+  var client: RunQuotaClient
+  var failure = 0
+  if not connectForStats(options, client, failure):
+    return failure
+  defer: client.close()
+  var view: StatsAnswerView
+  try:
+    let answer = client.queryStats(statsSubjectExport, options.statsKey,
+      scope = statsScopeOf(options), span = statsSpanOf(options),
+      limit = options.limit)
+    let probe =
+      if answer.extensionRows.len == 0 and answer.captureEnabled:
+        probeRowCount(client, statsSubjectExport, options.statsKey)
+      else: 0
+    view = viewOfSummary(options, answer, probe)
+  except CatchableError as error:
+    view = unreachableView(options,
+      error.msg & " — a response this size may have exceeded the " &
+      "transport's frame limit; retry with a smaller --limit.")
+  echo render(view, options.json)
+  exitCode(view.status)
+
 proc runStatsCapture(asJson: bool): int =
   ## "IS CAPTURE EVEN ON?" — asked the way every other verb asks it, from
   ## the same `captureEnabled` field they gate their answers on.
@@ -1436,14 +1658,17 @@ proc parseStatsOptions(args: seq[string]; options: var StatsOptions): string =
   ## that really does not exist, and a refused VALUE names the flag, the
   ## value and the bound it broke.
   if args.len == 0:
-    return "'stats' needs a verb: capture, top or export"
+    return "'stats' needs a verb: capture, top, export or summary"
   try:
     options.verb = parseEnum[StatsVerb](args[0])
   except ValueError:
     return "unrecognised 'stats' verb '" & args[0] &
-      "'; expected capture, top or export"
+      "'; expected capture, top, export or summary"
   options.limit =
-    if options.verb == svExport: DefaultExportLimit else: DefaultTopLimit
+    case options.verb
+    of svExport: DefaultExportLimit
+    of svSummary: MaxSummaryLimit
+    else: DefaultTopLimit
   var index = 1
   if index < args.len and not args[index].startsWith("--"):
     options.statsKey = args[index]
@@ -1469,14 +1694,18 @@ proc parseStatsOptions(args: seq[string]; options: var StatsOptions): string =
     else:
       return "unrecognised 'stats " & $options.verb & "' argument '" &
         args[index] & "'"
-  if options.verb == svExport and
+  if options.verb == svSummary and options.statsKey.len == 0:
+    return "'stats summary' needs a KEY: it summarises one stats key " &
+      "('runquota stats top' lists the keys the store holds)"
+  if options.verb in {svExport, svSummary} and
       (options.limit == 0'u32 or options.limit > MaxExportLimit):
     # REFUSED, NOT CLAMPED. A caller who asked for 5000 rows and silently
     # got 1200 would draw conclusions from a window they did not choose;
     # a caller told the bound can decide whether it matters. Zero is
     # refused with the rest: on the wire it means "no limit", which is the
     # largest export of all. (`top` keeps zero: a ranking row is small.)
-    return "--limit " & $options.limit & " is outside the 'stats export' " &
+    return "--limit " & $options.limit & " is outside the 'stats " &
+      $options.verb & "' " &
       "range of 1 to " & $MaxExportLimit & " rows: a response must fit " &
       "one 1 MiB protocol frame and a full row is about 1.4 KB. The rows " &
       "are the newest ones; export one KEY at a time to reach further " &
@@ -1502,6 +1731,7 @@ proc runStats(programName: string; args: seq[string]): int =
   of svCapture: runStatsCapture(options.json)
   of svTop: runStatsTop(options)
   of svExport: runStatsExport(options)
+  of svSummary: runStatsSummary(options)
 
 proc runThinApp*(programName: string): int =
   let args = commandLineParams()
@@ -1538,6 +1768,35 @@ proc runThinApp*(programName: string): int =
         if args.len >= 2 and args[1] == "export":
           # `--format sizing`: the sizing records, NDJSON on stdout.
           return runSizingVerb("export", args[2 .. ^1])
+      of "fleet":
+        # Shipping to the fleet store, the host's half: whether this host
+        # ships, the journal's cursor and backlog, the shipper's backoff and
+        # the rows pruned before export (`fleet` of `observations --json`).
+        if args.len >= 2 and args[1] == "status":
+          var client = connectDefault()
+          defer: client.close()
+          let fleet = parseJson(client.inspectionJson("observations")){
+            "observations"}{"fleet"}
+          if fleet.isNil:
+            stderr.writeLine("runquota fleet status: the daemon reports no " &
+              "fleet state (it predates the fleet store)")
+            return 1
+          if args.len == 3 and args[2] == "--json":
+            echo $fleet
+          else:
+            echo "configured: ", fleet{"configured"}.getBool,
+              "  journal: ", (if fleet{"journal_on"}.getBool: "on" else: "off")
+            let store = fleet{"store"}
+            if not store.isNil and store.kind == JObject and
+                store.hasKey("acked_seq"):
+              echo "acknowledged seq: ", store{"acked_seq"}.getBiggestInt,
+                "  backlog: ", store{"backlog"}.getBiggestInt,
+                "  failures: ", store{"consecutive_failures"}.getBiggestInt
+              if store{"last_error"}.kind == JString:
+                echo "last error: ", store{"last_error"}.getStr
+              for table, rows in store{"unshipped_pruned"}.pairs:
+                echo "pruned before export: ", table, " ", rows.getBiggestInt
+          return 0
       of "profile":
         return runSizingVerb("profile", args[1 .. ^1])
       of "sizing":
@@ -1606,7 +1865,12 @@ proc runThinApp*(programName: string): int =
       else:
         discard
     except CatchableError as error:
-      echo error.msg
+      # An error is never on stdout as text: a `--json` caller parses
+      # stdout, and "Permission denied" there was no parseable output. It
+      # gets the error as JSON; everyone gets the message on stderr.
+      if "--json" in args:
+        echo $(%*{"error": error.msg})
+      stderr.writeLine(error.msg)
       return 1
   echo renderUsage(programName)
   0

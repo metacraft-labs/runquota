@@ -1,4 +1,4 @@
-## M13c: the scope boundaries enforced by the REAL daemon, over a real
+## The host-wide and per-user scope boundaries enforced by the REAL daemon, over a real
 ## Unix socket, against real directories on the real filesystem.
 ##
 ## `t_scope_boundary_rules` asserts the rules. This file asserts that the
@@ -215,8 +215,8 @@ proc startDaemon(socketPath, observationDb, identityFile: string):
   let process = startProcess(
     daemonPath(),
     args = @["--socket", socketPath, "--observation-db", observationDb,
-            # Capture is off by default (it costs more than the
-            # measurement budget allows); this test reads what it records.
+            # Capture is named explicitly (on by default; this
+            # test does not lean on the default); this test reads what it records.
             "--measurement", "capture=on",
             "--host-identity-file", identityFile] &
       pinnedCpuPressureArgs(identityFile.parentDir),
@@ -346,7 +346,7 @@ when defined(posix):
         check (modeOf(dir) and 0o022) == 0
         check ownerOf(dir) == int64(getuid())
         check socketExists(socketPath)
-        # M13d: the socket the daemon bound is 0660, so a group member may
+        # The shared endpoint: the socket the daemon bound is 0660, so a group member may
         # connect through it and a non-member is refused by the filesystem.
         check modeOf(socketPath) == 0o660
       finally:

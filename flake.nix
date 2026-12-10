@@ -36,8 +36,8 @@
       flake = false;
     };
 
-    # THE SHARED-MEMORY LIBRARY, and M13b is the first thing in this repo
-    # that needs it. `runquota_stats_table` -- the published aggregate
+    # THE SHARED-MEMORY LIBRARY, and the published aggregate table is the
+    # first thing in this repo that needs it. `runquota_stats_table` -- the published aggregate
     # table -- reuses `shm_lease/anchor` (boot id, process start time, the
     # pid-reuse-proof liveness verdict), `shm_lease/waitword` (the host
     # page size, which is 16 KiB on Apple Silicon and never 4096) and, in
@@ -937,6 +937,10 @@
               # cannot find one of them fails rather than skips.
               pkgs.cargo
               pkgs.rustc
+              # `runquota run`'s nextest adapter is tested against the real
+              # cargo-nextest: the compile it starts and the tests it runs
+              # are both measured under the grant.
+              pkgs.cargo-nextest
               pkgs.gnumake
               pkgs.ninja
               # PROMETHEUS'S `promtool`, which the capacity-metrics tests run
@@ -945,6 +949,13 @@
               # that defines it, not by a reimplementation in the test. The
               # `cli` output holds promtool alone, without the server.
               pkgs.prometheus.cli
+              # PERL, for the overhead gate's macOS memory-cap probe
+              # (`memoryCapProbeScriptMacos`), which touches 1.25 GiB and
+              # holds it. Taken from here, not from the host: a self-hosted
+              # runner's job PATH need not reach /usr/bin, and a missing perl
+              # made both arms of `t_overhead_gate_memory_cap_macos` read the
+              # cap as 'unknown'.
+              pkgs.perl
               # `flock(1)`, a prerequisite the Nix-daemon budget test declares
               # on Linux and darwin (it serialises its ledger with it). macOS
               # ships none. Only `flock` is exposed, not the rest of

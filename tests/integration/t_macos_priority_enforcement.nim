@@ -69,10 +69,10 @@ when defined(macosx):
   import runquota_daemon/host_config
   import daemon_binary
   import private_daemon_fixture
+  import relative_nice
 
   proc getpriority(which: cint; who: cuint): cint {.
     importc, header: "<sys/resource.h>".}
-  var PRIO_PROCESS {.importc, header: "<sys/resource.h>".}: cint
   var PRIO_DARWIN_PROCESS {.importc, header: "<sys/resource.h>".}: cint
 
   type ProcTaskInfo {.importc: "struct proc_taskinfo",
@@ -103,7 +103,7 @@ when defined(macosx):
     var info: ProcTaskInfo
     discard procPidinfo(getpid(), PROC_PIDTASKINFO, 0'u64, addr info,
       cint(sizeof(info)))
-    $getpriority(PRIO_PROCESS, 0) & " " &
+    $ownNice() & " " &
       $getpriority(PRIO_DARWIN_PROCESS, 0) & " " & $info.pti_priority
 
   proc spinChunk(x: var uint64) =
@@ -219,8 +219,6 @@ when defined(macosx):
   let socket = scratch / "d.sock"
   let groupTag = $getCurrentProcessId()
   let cpuCount = countProcessors()
-  let baseNice = int(getpriority(PRIO_PROCESS, 0))
-    ## What every child inherits from this test: the nice the tiers add to.
   echo "host load at start: " & loadNow() & "; " & $cpuCount & " logical CPUs"
   let daemon = launchOwned(scratch, socket, privateEnv(socket),
     daemonArgs(scratch, socket, ["--cpu-milli", $(cpuCount * 4 * 1000),
@@ -259,12 +257,12 @@ when defined(macosx):
       # The kernel's own reading of each burner, from inside it.
       let unlowered = normals[0]
       check unlowered.background == 0
-      check unlowered.nice == baseNice
+      checkNice(unlowered.nice, launcherNice)
       for record in lows:
         check record.background == 1
       for record in normals:
         check record.background == 0
-        check record.nice == baseNice
+        checkNice(record.nice, launcherNice)
       check lowCpu < normalCpu
       if lowCpu >= normalCpu or lowCode != 0 or normalCode != 0:
         echo lowText
@@ -322,7 +320,7 @@ when defined(macosx):
           stdio = inheritStdio)
         spec.niceIncrement = lease.reclaimedNice()
         spec.applyPlacement(burnerSession.treePlacement(lease,
-          parent = none(LeaseId), qosOn = true))
+          parent = none(ParentLeaseRef), qosOn = true))
         lease.markStarting()
         var burner = launchProcess(spec)
         check burner.info.qosTier == QosTierBackground
@@ -336,7 +334,7 @@ when defined(macosx):
         check burners.len == 2 * cpuCount
         for record in burners:
           check record.background == 1
-          check record.nice == baseNice + ReclaimedNiceIncrement
+          checkNice(record.nice, nicedBy(ReclaimedNiceIncrement))
       let best = min(alone)
       let bestBeside = min(beside)
       let slowdown = bestBeside / best - 1.0
@@ -365,7 +363,7 @@ when defined(macosx):
         "--burn-until", $t0, $t1], stdio = inheritStdio)
       spec.niceIncrement = lease.reclaimedNice()
       spec.applyPlacement(session.treePlacement(lease,
-        parent = none(LeaseId), qosOn = true))
+        parent = none(ParentLeaseRef), qosOn = true))
       lease.markStarting()
       var burner = launchProcess(spec)
       let normal = startRun(clientEnv(socket, "rq-test-share-n-" & groupTag),
@@ -462,7 +460,7 @@ when defined(macosx):
         stdio = inheritStdio)
       spec.niceIncrement = lease.reclaimedNice()
       spec.applyPlacement(session.treePlacement(lease,
-        parent = none(LeaseId), qosOn = false))
+        parent = none(ParentLeaseRef), qosOn = false))
       lease.markStarting()
       var child = launchProcess(spec)
       check child.info.qosTier == QosTierNone
@@ -471,7 +469,9 @@ when defined(macosx):
       lease.release()
       session.closeSession()
       let rec = readFile(dir / "rec").splitWhitespace()
-      check parseInt(rec[0]) == parseInt(refState[0]) + ReclaimedNiceIncrement
+      let refNice = parseInt(refState[0])
+      checkNice(parseInt(rec[0]), nicedFrom(refNice, ReclaimedNiceIncrement),
+        base = refNice)
       check rec[1] == "0"                      # no background policy
 
     test "the capability record names what is and is not enforced":

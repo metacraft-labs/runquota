@@ -38,7 +38,7 @@ const DefaultStandaloneCapacity* = 1024
   ## BOUNDED IS THE POINT, not the number. An unbounded buffer turns a
   ## missing daemon into a memory leak proportional to the length of the
   ## build, which is a way of failing the work being observed — the one
-  ## outcome OS-4 forbids. Losses are counted, so a bounded buffer is
+  ## outcome a missing daemon must never cause. Losses are counted, so a bounded buffer is
   ## honest where an unbounded one would be merely optimistic.
 
 type
@@ -86,7 +86,7 @@ type
     invocationKind*: string
     records: seq[DeferredExecutionRecord]
     droppedObservations*: uint32
-      ## Counted, per OS-2. Losses from the bounded buffer while running,
+      ## Counted, because every dropped observation is. Losses from the bounded buffer while running,
       ## plus everything abandoned at exit.
     recorded*: uint64
       ## Everything ever offered to this buffer, so "buffered + dropped"
@@ -123,7 +123,7 @@ proc completeness*(capture: StandaloneCapture): CaptureCompleteness =
   ## construction. Even a buffer that dropped nothing was never *observed*:
   ## no daemon was sampling ambient load beside it, no host or hardware
   ## profile was established for it, and whether the single exit flush
-  ## lands is not knowable at the moment the verdict is formed. OS-2 says a
+  ## lands is not knowable at the moment the verdict is formed. A
   ## thin sample must never be presentable as a complete one, and this is
   ## the thinnest sample the system produces.
   ##

@@ -23,11 +23,24 @@
 ## -- are exactly the ones a host with those accounts makes. `/etc/passwd`
 ## and `/etc/group` are bind-mounted over with the test's accounts inside the
 ## private mount namespace, so names (`ci`, `member`) resolve as on a real
-## host; nothing outside the namespace sees them. The host's name-service
-## cache (nscd / nsncd), which would answer from the host's database instead
-## of those files, is hidden there by an empty tmpfs over its socket's
-## directory. No root and no persistent change on the host: the namespace
-## ends with the test.
+## host; nothing outside the namespace sees them. No root and no persistent
+## change on the host: the namespace ends with the test.
+## `newuidmap(1)` refuses a process whose real gid is not its account's
+## primary group, so when it differs (`sg`, `newgrp`, a session started with
+## another gid) `unshare` is started under `sg <primary group>`, through
+## `user_namespaces.underPrimaryGroup` as every subordinate-id mapping is.
+##
+## NSCD IS HIDDEN TOO. glibc asks the name service cache daemon before it
+## reads `/etc/group`, and a host's nscd (the NixOS default,
+## `services.nscd`) answers from the HOST's files, which the bind mount
+## does not reach: `getent group ci` then finds nothing although
+## `/etc/group` lists it, and the daemon refuses `socket-group = "ci"`. So
+## an empty directory is bind-mounted over each nscd socket directory that
+## exists (`/run/nscd`, `/var/run/nscd`); glibc finds no socket and reads
+## the files, as on a host without nscd. `prepareAccounts` then checks, in
+## this process, that every account and group resolves by name and number,
+## so a lookup source the mount does not reach fails the scenario naming
+## it rather than as a daemon that "names no group".
 ##
 ## Accounts, as the scenario expects them on every platform:
 ##
@@ -43,10 +56,10 @@
 
 import std/[os, osproc, streams, strtabs, strutils]
 
+import user_namespaces
+
 when defined(linux):
   import std/posix
-
-  import host_setuid_tools
   import host_true_command
 
 type
@@ -96,15 +109,7 @@ when defined(linux):
     let entry = getpwuid(getuid())
     if entry == nil: "" else: $entry.pw_name
 
-  proc tool(name: string): string =
-    ## A host tool, from PATH or its usual place. `newuidmap` and `newgidmap`
-    ## must be the set-user-id ones the distribution installs, which are
-    ## looked for where hosts put them (`host_setuid_tools`).
-    if name in ["newuidmap", "newgidmap"]:
-      return findSetuidTool(name)
-    result = findExe(name)
-    if result.len == 0 and fileExists("/usr/bin/" & name):
-      result = "/usr/bin/" & name
+  proc tool(name: string): string = hostTool(name)
 
 proc accountsUnavailable*(): string =
   ## Why the accounts cannot be arranged here (the test is then SKIPPED,
@@ -124,22 +129,31 @@ proc accountsUnavailable*(): string =
     "no two-account helper for this platform yet"
 
 when defined(linux):
-  proc runInAccountsHost(command: string; env: StringTableRef):
+  proc runInAccountsHost(exe: string; env: StringTableRef):
       tuple[code: int, output: string] =
-    ## `command`, as the root of a user and mount namespace with this user's
-    ## subordinate ids mapped to 1 and up.
+    ## `exe`, with `env`, as the root of a host where the accounts can
+    ## exist: a user and mount namespace with this user's subordinate ids
+    ## mapped. Its exit code and output.
     let user = currentUserName()
     let uids = subordinateRange("/etc/subuid", user, int(getuid()))
     let gids = subordinateRange("/etc/subgid", user, int(getgid()))
-    # `unshare` runs `newuidmap` and `newgidmap` by name: give it the ones
-    # `accountsUnavailable` found, whether or not they are on our PATH.
-    addToolDirsToPath(env, [tool("newuidmap"), tool("newgidmap")])
     let count = min(min(uids.count, gids.count), 65536) - 1
-    let process = startProcess(tool("unshare"), args = [
-        "--user", "--map-root-user",
-        "--map-users=1:" & $uids.start & ":" & $count,
-        "--map-groups=1:" & $gids.start & ":" & $count,
-        "--setgroups=allow", "--mount", "--fork", "--", command],
+    var command = @[tool("unshare"), "--user", "--map-root-user",
+      "--map-users=1:" & $uids.start & ":" & $count,
+      "--map-groups=1:" & $gids.start & ":" & $count,
+      "--setgroups=allow", "--mount", "--fork", "--",
+      exe]
+    # BACK TO THE ACCOUNT'S PRIMARY GROUP FIRST (`user_namespaces`): nothing
+    # about the scenario depends on the gid outside the namespace, so a
+    # session with another real gid runs `unshare` under `sg <primary
+    # group>` rather than failing for a reason unrelated to class sockets.
+    let switched = underPrimaryGroup(command)
+    if switched.refused.len > 0:
+      return (code: 1, output: switched.refused)
+    command = switched.command
+    let exe = command[0]
+    let args = command[1 .. ^1]
+    let process = startProcess(exe, args = args,
       env = env, options = {poStdErrToStdOut})
     let output = process.outputStream.readAll()
     let code = process.waitForExit()
@@ -188,6 +202,71 @@ when defined(linux):
     header: "<sys/mount.h>".}
   const msBind = culong(4096)
 
+  const NscdSocketDirs* = ["/run/nscd", "/var/run/nscd"]
+    ## Where glibc's nscd client looks for the daemon's socket
+    ## (`_PATH_NSCDSOCKET`, `/var/run/nscd/socket`; `/var/run` is a link to
+    ## `/run` on most hosts, a directory of its own on some).
+
+  proc bindOver(source, target: string) =
+    if mountCall(source.cstring, target.cstring, nil, msBind, nil) != 0:
+      raise newException(OSError, "bind-mounting " & source & " over " &
+        target & ": " & $strerror(errno))
+
+  proc hideNscd(empty: string) =
+    ## Bind the empty directory `empty` over every nscd socket directory
+    ## that exists here, once per real directory.
+    var hidden: seq[string] = @[]
+    for dir in NscdSocketDirs:
+      if not dirExists(dir):
+        continue
+      let real = expandFilename(dir)
+      if real in hidden:
+        continue
+      bindOver(empty, real)
+      hidden.add(real)
+
+  proc resolutionProblems*(): seq[string] =
+    ## Every account and group of the table above that does not resolve, by
+    ## name, to its number through the C library (NSS, as the daemon and
+    ## `setpriv` look them up). Empty when all do.
+    for account in [RqdAccount, MemberAccount, OutsiderAccount]:
+      let entry = getpwnam(account.name.cstring)
+      if entry == nil:
+        result.add("user " & account.name & " does not resolve")
+      elif int(entry.pw_uid) != account.uid:
+        result.add("user " & account.name & " resolves to uid " &
+          $entry.pw_uid & ", not " & $account.uid)
+    for (name, gid) in [RendezvousGroup, ClassGroup, ForeignGroup,
+                        (name: "member", gid: 1002)]:
+      let entry = getgrnam(name.cstring)
+      if entry == nil:
+        result.add("group " & name & " does not resolve")
+      elif int(entry.gr_gid) != gid:
+        result.add("group " & name & " resolves to gid " & $entry.gr_gid &
+          ", not " & $gid)
+
+const PrivateTmpEnvVar* = "RUNQUOTA_TEST_ACCOUNTS_TMP"
+  ## A directory to stand in for `/tmp` inside the accounts host
+  ## (`usePrivateTmp`). Unset: the host's `/tmp`.
+
+proc usePrivateTmp*() =
+  ## Inside the accounts host, when `PrivateTmpEnvVar` names a directory:
+  ## bind it over `/tmp` in the host's private mount namespace, so the
+  ## scenario's scratch files (copies of the binaries among them) land there
+  ## and not in the machine's `/tmp`. The accounts must reach them, and
+  ## their path must not cross a directory they may not search (a home
+  ## directory is usually `0700`), which is why the directory is mounted at
+  ## `/tmp` rather than used where it is; it is made `1777`, as `/tmp` is.
+  when defined(linux):
+    let source = getEnv(PrivateTmpEnvVar)
+    if source.len == 0:
+      return
+    createDir(source)
+    if posix.chmod(source.cstring, Mode(0o1777)) != 0:
+      raise newException(OSError, "chmod 1777 " & source & ": " &
+        $strerror(errno))
+    bindOver(source, "/tmp")
+
 proc prepareAccounts*(root: string) =
   ## Inside the accounts host: make the accounts and groups of the table
   ## above exist, by name. `root` holds the files that stand in for the
@@ -211,28 +290,15 @@ proc prepareAccounts*(root: string) =
       setFilePermissions(path, {fpUserRead, fpUserWrite, fpGroupRead,
         fpOthersRead})
     for (source, target) in [(passwd, "/etc/passwd"), (group, "/etc/group")]:
-      if mountCall(source.cstring, target.cstring, nil, msBind, nil) != 0:
-        raise newException(OSError, "bind-mounting " & source & " over " &
-          target & ": " & $strerror(errno))
-    # THE HOST'S NAME-SERVICE CACHE MUST NOT ANSWER IN HERE. glibc asks
-    # nscd (nsncd on NixOS) over its socket before it reads /etc/group, and
-    # that daemon answers from the HOST's account database, never from the
-    # files bound above: `getgrnam("ci")` then fails in the daemon (its
-    # start is refused) and `getgrnam("rqgrp")` fails in every client (the
-    # endpoint degrades to owner-only 0700). An empty tmpfs over the
-    # socket's directory, in this private mount namespace only, makes glibc
-    # fall back to the files, as on a host without a cache. tmpfs may be
-    # mounted by a user namespace's root in a mount namespace it owns, which
-    # `enterAccountsHost` arranges; a failure is raised, not ignored.
-    var hidden: seq[string] = @[]
-    for dir in ["/run/nscd", "/var/run/nscd"]:
-      if not dirExists(dir): continue
-      let real = expandFilename(dir)   # /var/run is often a link to /run
-      if real in hidden: continue
-      if mountCall("tmpfs", real.cstring, "tmpfs", 0, nil) != 0:
-        raise newException(OSError, "hiding the name-service cache at " &
-          real & ": " & $strerror(errno))
-      hidden.add(real)
+      bindOver(source, target)
+    let empty = root / "no-nscd"
+    createDir(empty)
+    hideNscd(empty)
+    let problems = resolutionProblems()
+    if problems.len > 0:
+      raise newException(OSError, "the accounts do not resolve by name " &
+        "after the account database was replaced: " & problems.join("; ") &
+        " (a lookup source the bind mounts do not reach answers first)")
   else:
     discard root
 

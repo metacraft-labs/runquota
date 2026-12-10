@@ -1,8 +1,10 @@
 ## `runquota run`: take a CPU lease, hand the grant to the command through an
 ## adapter, run it, release the lease.
 ##
-##   runquota run [--width MIN[:PREF]] [--stats-key KEY] [--adapter NAME]
-##                [--cap] [--verbose] -- COMMAND [ARG...]
+##   runquota run [--width MIN[:PREF]] [--mem SIZE] [--stats-key KEY]
+##                [--expect-mem SIZE] [--state-dependent-peak]
+##                [--adapter NAME] [--cap] [--verbose]
+##                -- COMMAND [ARG...]
 ##
 ## This is the bridge for build tools that have no RunQuota client of
 ## their own: the tool keeps its own parallelism, and this wrapper makes
@@ -12,12 +14,35 @@
 ## terminal (its output streams instead of being captured and replayed) and
 ## that the width is negotiated rather than fixed.
 ##
+## EXPECTED PEAK. The wrapper cannot know the tool's footprint, so its lease
+## declares a nominal `RunLeaseMemoryBytes` and the daemon raises it to the
+## figure it learned under the stats key. A caller that knows the command's
+## peak before the daemon has measured it says so with `--expect-mem SIZE`:
+## the request then carries SIZE as its expected peak (`withExpectedMemory`),
+## which the daemon uses only while the key has no learned memory figure. It
+## is a hint, never a cap, and the lease's reservation is unchanged. A
+## daemon too old to read it is not sent it, and that is said on stderr
+## before the command starts; with no daemon there is nothing to size.
+##
+## STATE-DEPENDENT PEAK. `--state-dependent-peak` says the command's peak
+## memory depends on state the command line does not name -- an incremental
+## tool's kept output, cargo's target directory -- so a run that found
+## nothing to do says nothing about the next run's size. The request then
+## carries the bit (`withStateDependentPeak`) and the daemon grants the lease
+## the memory cap of a command with no recorded maximum, never one learned
+## from the command's history. A daemon too old to read it is not sent it,
+## and that is said on stderr before the command starts. A sub-lease has no
+## cap of its own, so it carries none.
+##
 ## EXIT STATUS
 ##   the child's exit status when it ran;
 ##   128 + N when the child was killed by signal N (as `acquire` reports);
 ##   2   bad arguments;
 ##   1   the daemon refused or lost the lease, so the command never ran;
 ##   127 the command could not be started.
+## A daemon lost after the command was reported running changes none of
+## this: the command runs to its end, its status is the exit status, and the
+## loss is said once on stderr (the run's statistics are lost with it).
 ## SIGTERM and SIGHUP sent to the wrapper are forwarded to the command;
 ## SIGINT is left to the terminal, which delivers it to the command itself.
 ## No daemon answering is NOT an error: the command runs unchanged and
@@ -40,6 +65,21 @@
 ## is reported on stderr: refusing would make `--cap` unusable in a command
 ## line shared across operating systems, and the gap is in the capability
 ## record.
+##
+## NESTED. Started under a parent lease (`RUNQUOTA_PARENT_LEASE`, which a
+## supervising client exports to the tree it launches), the lease is a
+## SUB-LEASE of that parent, taken out of the parent's width and memory and
+## never from the host ledger: asking the host would wait behind the
+## parent whenever it holds the budget. It reserves no memory of its own
+## unless `--mem` is given, and a sub-lease the parent can never hold
+## (`denied`) exits 1 at once. A variable that names no live lease (refused
+## as an invalid argument) is said and falls through to what follows; a
+## daemon that predates sub-leases is refused: `run` exits 1 unrun and names
+## the upgrade, since a host lease would wait behind the parent. No
+## `--expect-mem` peak is sent for a sub-lease, whose memory the parent was
+## already charged (with `--verbose` it says so). Started
+## inside a `runquota jobserver` bridge's tree, it takes its width as the
+## bridge's tokens instead and never asks the host (`bridge_join`).
 import std/[cpuinfo, options, os, strutils]
 when defined(posix):
   import std/posix
@@ -51,10 +91,13 @@ import runquota_process
 import runquota_protocol
 import runquota_cli_support/run_adapters
 import runquota_cli_support/launcher_enforcement
+import runquota_cli_support/bridge_join
+import runquota_core/byte_sizes
 import runquota_daemon/host_config
 import runquota_process/cgroup_placement
 import runquota_process/memory_cap_unit
 import runquota_core/memory_cap
+import runquota_core/byte_sizes
 
 export launcher_enforcement
 
@@ -63,7 +106,8 @@ const
     ## What the lease declares for memory. The wrapper cannot know the
     ## tool's footprint; this is the same nominal figure `acquire` uses, and
     ## a learned estimate (when the daemon has one under the stats key)
-    ## takes precedence on the daemon side.
+    ## takes precedence on the daemon side, and until it has one an
+    ## `--expect-mem` hint does (EXPECTED PEAK above).
   DefaultPreferredWidthCap* = 8
     ## `PREF` defaults to the host's logical CPU count capped here: a
     ## single build or test run seldom scales past it, and the remainder
@@ -78,6 +122,10 @@ type
     minWidth*: int
     preferredWidth*: int
       ## 0 until resolved: the default depends on the host.
+    memoryBytes*: uint64
+    memoryGiven*: bool
+      ## `--mem`: the lease's memory. Without it a host lease declares
+      ## `RunLeaseMemoryBytes` and a sub-lease none of its own.
     statsKey*: string
     project*: string
     entryPoint*: string
@@ -91,22 +139,65 @@ type
       ## `--io-class`: the class is DECLARED (charged IO slots when not
       ## `normal`, and never replaced by a learned one). Absent, the daemon
       ## applies the class it learned for the command.
+    expectedMemoryBytes*: uint64
+      ## `--expect-mem SIZE`: the expected peak to send, or 0 for none (the
+      ## parser refuses a SIZE of zero, so 0 is never a size given).
+    stateDependentPeak*: bool
+      ## `--state-dependent-peak`: the command's peak depends on state it
+      ## does not name; its lease gets no learned memory cap (STATE-DEPENDENT
+      ## PEAK above).
     verbose*: bool
     listAdapters*: bool
     command*: seq[string]
 
 when defined(posix):
-  var forwardTarget: cint = 0
+  var forwardTarget {.volatile.}: cint = 0
     ## The pid of the child THIS process started, or 0. Plain integer
     ## because a signal handler may touch nothing else.
+  var pendingTermination {.volatile.}: cint = 0
+    ## A SIGTERM or SIGHUP that arrived while there was no child to forward
+    ## it to, or 0.
 
   proc forwardTerminationSignal(signal: cint) {.noconv.} =
     ## SIGTERM and SIGHUP sent to the wrapper alone would otherwise end it
     ## with the child still running and its lease already released, so the
     ## child would keep consuming CPU the daemon no longer accounts for.
-    ## Forwarded to the one pid we started.
+    ## Forwarded to the one pid we started. ONE THAT ARRIVES BEFORE THERE
+    ## IS A CHILD is kept (the handler is installed before the launch, which
+    ## places the tree and so can take a while): the launcher then starts no
+    ## command at all, or forwards it the moment the child exists
+    ## (`childStarted`). Dropping it, as this once did, left a launcher that
+    ## had been told to stop running its command to the end.
     if forwardTarget > 0:
       discard kill(Pid(forwardTarget), signal)
+    else:
+      pendingTermination = signal
+
+  proc pendingTerminationSignal*(): cint =
+    ## The SIGTERM or SIGHUP received before any child was started, or 0.
+    pendingTermination
+
+  proc childStarted*(pid: int) =
+    ## Make `pid` the target of forwarded signals, and send it one that
+    ## arrived before it existed. A signal handled between the two steps is
+    ## forwarded by the handler itself; one handled before them is seen
+    ## here.
+    forwardTarget = cint(pid)
+    let pending = pendingTermination
+    if pending != 0:
+      discard kill(Pid(pid), pending)
+
+  proc childEnded*() =
+    forwardTarget = 0
+
+  proc terminationHandlerForTests*(signal: cint) =
+    ## The handler itself, for tests that cannot time a real signal into
+    ## the window before the launch.
+    forwardTerminationSignal(signal)
+
+  proc resetTerminationForTests*() =
+    forwardTarget = 0
+    pendingTermination = 0
 
   proc ignoreInterruptHere(signal: cint) {.noconv.} =
     ## SIGINT from a terminal already reaches the child, which shares this
@@ -177,6 +268,14 @@ proc parseRunArgs*(args: seq[string]; options: var RunOptions;
           "(MIN <= PREF)"
         return false
       i += 2
+    of "--mem":
+      if i + 1 >= args.len or
+          not parseByteSize(args[i + 1], options.memoryBytes):
+        error = "--mem takes a size: bytes, or a whole number with a " &
+          "K, M, G or T (KiB ... TiB) suffix, above 0"
+        return false
+      options.memoryGiven = true
+      i += 2
     of "--project":
       if i + 1 >= args.len or args[i + 1].len == 0:
         error = "--project needs a value"
@@ -217,6 +316,20 @@ proc parseRunArgs*(args: seq[string]; options: var RunOptions;
         return false
       options.ioClassDeclared = true
       i += 2
+    of "--expect-mem":
+      # The one size parser every RunQuota command line shares, so
+      # `--expect-mem 4G` and `--mem 4G` cannot mean two different sizes.
+      var size = 0'u64
+      if i + 1 >= args.len or not parseByteSize(args[i + 1], size):
+        error = "--expect-mem takes a size of at least one byte: bytes, " &
+          "or a whole number with K, M, G, T or KiB, MiB, GiB, TiB " &
+          "(binary multiples)"
+        return false
+      options.expectedMemoryBytes = size
+      i += 2
+    of "--state-dependent-peak":
+      options.stateDependentPeak = true
+      inc i
     of "--verbose", "-v":
       options.verbose = true
       inc i
@@ -230,7 +343,9 @@ proc parseRunArgs*(args: seq[string]; options: var RunOptions;
     return true
   if options.command.len == 0:
     error = "missing command; usage: runquota run [--width MIN[:PREF]] " &
-      "[--stats-key KEY] [--io-class CLASS] [--adapter NAME] -- COMMAND [ARG...]"
+      "[--mem SIZE] [--stats-key KEY] [--expect-mem SIZE] " &
+      "[--state-dependent-peak] [--io-class CLASS] [--adapter NAME] " &
+      "-- COMMAND [ARG...]"
     return false
   true
 
@@ -255,24 +370,16 @@ proc deriveStatsKey*(command: seq[string]; cwd: string): string =
   let program = if command.len > 0: baseName(command[0]) else: "command"
   "run/" & program & "@" & projectNameOf(cwd)
 
-proc learnedWidth*(statsKey: string): Option[int] =
-  ## HOOK FOR THE LEARNED WIDTH. When the daemon exposes per-key CPU
-  ## profile totals (the peak slots a command under this key has used over
-  ## its recent runs), this returns that peak and `runquota run` without
-  ## `--width` requests it as its preferred width instead of the default.
-  ## Until then there is nothing to learn from, so the answer is none and
-  ## the default applies. Do not synthesise a number here: a plausible
-  ## figure in place of a measured one is worse than none.
-  discard statsKey
-  none(int)
-
-proc preferredWidthFor*(options: RunOptions; statsKey: string): int =
-  ## The width asked for first: an explicit PREF, else the learned width
-  ## for the key, else the host default; never below MIN.
-  var wanted = options.preferredWidth
-  if wanted == 0:
-    let learned = learnedWidth(statsKey)
-    wanted = if learned.isSome: learned.get() else: defaultPreferredWidth()
+proc preferredWidthFor*(options: RunOptions): int =
+  ## The width asked for first: an explicit PREF, else the host default;
+  ## never below MIN. THE LEARNED WIDTH IS THE DAEMON'S: `runquota run`'s
+  ## host request marks this default as one when no PREF was given
+  ## (`withPreferredDefault`), and a daemon at `LearnedWidthMinor` puts the
+  ## command's learned width in its place, from the CPU profiles of the
+  ## key's earlier runs. The client has nothing to learn from itself.
+  let wanted =
+    if options.preferredWidth > 0: options.preferredWidth
+    else: defaultPreferredWidth()
   max(wanted, options.minWidth)
 
 proc widthLadder*(preferred, minimum: int): seq[int] =
@@ -354,6 +461,30 @@ proc memoryCapEnvRefusal*(): string =
   resolveMemoryCap(GrantMemoryCap(known: false), mcmOff,
     memoryCapFromEnvironment(), nested = false).error
 
+proc daemonLostAfterCommandNotice*(reason: string): string =
+  ## The one line a launcher (`run`, `acquire -- CMD`) writes, after its
+  ## verb, when the daemon was lost at the finish, the release or the close
+  ## after its command had ended. The command's exit status and output stand,
+  ## as for the jobserver bridge: the command ran under a granted lease, and
+  ## what is lost is the record of the run, which the daemon learns sizes
+  ## from.
+  "the daemon was lost after the command ran (" & reason &
+    "); the command's status stands, the run's statistics are lost with it"
+
+proc closeSessionAfterCommand*(session: var RunQuotaSession;
+                               verb: string): bool =
+  ## Close `session` once its command has ended. A daemon lost by then does
+  ## not fail the launcher: the loss is said once on stderr (prefixed with
+  ## `verb`, e.g. "runquota acquire") and false is returned. Every transport
+  ## error counts as the daemon lost, a client error and the socket's own
+  ## (EPIPE) alike.
+  try:
+    session.closeSession()
+    true
+  except CatchableError as lost:
+    stderr.writeLine(verb & ": " & daemonLostAfterCommandNotice(lost.msg))
+    false
+
 proc printMemoryCapReport*(report: string) =
   ## The report of a tree that passed its memory cap, on stderr, as the
   ## command ends (empty: nothing to say).
@@ -366,6 +497,61 @@ proc chooseAdapter(options: RunOptions): int =
   of "none": -1
   of "": detectAdapter(options.command)
   else: findAdapter(options.adapter)
+
+when defined(posix):
+  proc runInsideBridge(options: RunOptions; statsKey: string;
+                       adapterIndex: int; clientVersion: string;
+                       jobserver: InheritedJobserver): int =
+    ## `run` inside a jobserver bridge's tree: the width is the bridge's
+    ## tokens (`bridge_join`), handed to the command through the adapter
+    ## and `RUNQUOTA_RUN_WIDTH` exactly as a granted width would be. A
+    ## command no adapter bounds gets width 1 here, and takes the bridge's
+    ## tokens itself.
+    if options.cap:
+      # The tree is the bridge's; a leaf of its own would move it out.
+      stderr.writeLine("runquota run: --cap not enforced: the command " &
+        "runs inside a jobserver bridge's tree, at the width of the " &
+        "bridge's tokens it took")
+    if options.verbose and options.expectedMemoryBytes > 0'u64:
+      # NOTHING TO SIZE: the bridge's lease already holds the memory its
+      # tree uses, and the report is a fixed reporting-only sub-lease.
+      stderr.writeLine("runquota run: --expect-mem not sent: the command " &
+        "joins a jobserver bridge, whose lease already holds the memory " &
+        "its tree uses")
+    let adapters = registry()
+    let preferred = preferredWidthFor(options)
+    # Tokens are taken only for a command given its width explicitly: one
+    # an adapter recognises and bounds (`widthUseInsideBridge`). Anything
+    # else (make, a script) is left to take the bridge's tokens itself
+    # through `MAKEFLAGS`, and so is a tool that is itself a jobserver
+    # client (cargo under `cargo nextest`, through `CARGO_MAKEFLAGS`): the
+    # client takes no tokens for it, since its own cargo would then wait for
+    # them. What the jobserver does not bound (nextest's test threads) is
+    # still bounded, at the width the client holds
+    # (`applyAdapterInsideBridge`).
+    let use = widthUseInsideBridge(adapterIndex, options.command)
+    let commandFor = proc (width: int): CommandSpec =
+      var command = options.command
+      var env = @[WidthEnvVar & "=" & $width, StatsKeyEnvVar & "=" & statsKey]
+      if use in {bwuExplicit, bwuJobserverClient}:
+        let outcome = applyAdapterInsideBridge(adapters[adapterIndex],
+          options.command,
+          adapterWidthInsideBridge(use, width, jobserver.jobs))
+        command = outcome.argv
+        env.add outcome.env
+        if options.verbose:
+          for note in outcome.notes:
+            stderr.writeLine("runquota run: " & adapters[adapterIndex].name &
+              ": " & note)
+      if options.verbose:
+        stderr.writeLine("runquota run: width " & $width & ": " &
+          command.join(" "))
+      commandSpec(command, env = env, stdio = inheritStdio,
+        createProcessGroup = false)
+    let explicitWidth = use == bwuExplicit
+    runInsideBridge(jobserver, "runquota run", clientVersion,
+      "run " & baseName(options.command[0]), statsKey, options.minWidth,
+      preferred, explicitWidth, options.verbose, commandFor).code
 
 proc runRun*(args: seq[string];
              describeFailure: proc(message: string; last: Diagnostic): string;
@@ -390,6 +576,27 @@ proc runRun*(args: seq[string];
   let adapterIndex = chooseAdapter(options)
   let adapters = registry()
 
+  # THE NEAREST SUPERVISOR DECIDES WHERE THE WIDTH COMES FROM. A bridge
+  # removes `RUNQUOTA_PARENT_LEASE` from its command's environment, so a
+  # parent lease seen here was exported below any bridge this process runs
+  # in, and is the nearer of the two.
+  var parent = parentLeaseFromEnvironment()
+  var parentVar = ParentLeaseEnvVar
+  when defined(posix):
+    let jobserver = inheritedJobserver()
+    # Inside a bridge's tree: joined to it, or under a nearer jobserver
+    # inside it. Either way the host is not asked.
+    if parent.isNone and (jobserver.fifo.len > 0 or jobserver.nearer):
+      return runInsideBridge(options, statsKey, adapterIndex, clientVersion,
+        jobserver)
+    # A BRIDGE WHOSE FIFO THIS PROCESS CANNOT SEE: a sub-lease of the
+    # bridge's lease first, as under a parent lease; the host only when the
+    # daemon says that lease is not live (`hiddenBridgeParent`).
+    if parent.isNone:
+      parent = hiddenBridgeParent(jobserver)
+      if parent.isSome:
+        parentVar = BridgeLeaseEnvVar
+
   var client: RunQuotaClient
   var failure: ConnectFailure
   if not tryConnectDefault(client, failure):
@@ -412,6 +619,32 @@ proc runRun*(args: seq[string];
 
   var session = client.registerSession("runquota run", clientVersion,
     options.project, options.entryPoint)
+  # THE EXPECTED PEAK goes only on a HOST lease, and only to a daemon that
+  # reads it: an older one refuses the requester flag that announces it, and
+  # would refuse the whole request. Said before the command starts, never
+  # silently, since the caller asked for a sizing the daemon will not apply.
+  # A sub-lease carries none (below), so this is said only once the request
+  # is known to be a host lease.
+  let sendExpected = options.expectedMemoryBytes > 0'u64 and
+    client.supportsExpectedMemory()
+  # THE STATE-DEPENDENT-PEAK BIT likewise goes only to a daemon that reads
+  # it; an older one would refuse the request. Said before the command
+  # starts: the caller asked that no learned cap bound it, and that daemon
+  # may grant one.
+  let sendStateDependent = options.stateDependentPeak and
+    client.supportsStateDependentPeak()
+  proc noteExpectedForHostLease() =
+    if options.stateDependentPeak and not sendStateDependent:
+      stderr.writeLine("runquota run: --state-dependent-peak not sent: the " &
+        "daemon predates it, and may cap the command from its history")
+    if options.expectedMemoryBytes > 0'u64:
+      if not sendExpected:
+        stderr.writeLine("runquota run: --expect-mem not sent: the daemon " &
+          "predates expected-peak hints")
+      elif options.verbose:
+        stderr.writeLine("runquota run: expected peak " &
+          $options.expectedMemoryBytes & " bytes (" &
+          formatBinaryBytes(options.expectedMemoryBytes) & ") sent")
   # Build-wait pressure: the queue wait, reported at the grant
   # (`pressure-reports`, off by default).
   var pressure = startSingleCommandPressure()
@@ -419,17 +652,116 @@ proc runRun*(args: seq[string];
   var granted = false
   try:
     pressure.noteRequested()
-    let preferred = preferredWidthFor(options, statsKey)
+    let preferred = preferredWidthFor(options)
+    let label = "run " & baseName(options.command[0])
+    if parent.isSome and client.supportsSubLeases():
+      # A SUB-LEASE OF THE PARENT, never a host lease: the parent holds the
+      # width this tree may use, and the host may have nothing else left.
+      # No memory of its own unless `--mem` says otherwise.
+      try:
+        # MIN clamped to the parent's grant when its supervisor said what
+        # that was; otherwise as asked, and a minimum wider than the parent
+        # is denied.
+        #
+        # UNDER A HIDDEN BRIDGE, THE IMPLICIT TOKEN ONLY: one slot, no
+        # memory, whatever `--width` and `--mem` say -- what a client that
+        # sees the FIFO runs on. The bridge's width is out as tokens, so more
+        # would count it twice, and a request sized by these flags could be
+        # denied where that client runs.
+        let hidden = parentVar == BridgeLeaseEnvVar
+        let minMilli =
+          if hidden: 1000'u32
+          else: clampMinToParent(uint32(options.minWidth) * 1000'u32)
+        let preferredMilli =
+          if hidden: 1000'u32
+          else: max(minMilli, uint32(preferred) * 1000'u32)
+        # MEMORY clamped to what the parent has free, by the daemon, with a
+        # one-line notice (to its total, by this client, against an older
+        # daemon; `subLeaseMemory`): a lease's memory is a reservation, not
+        # a limit, and the host already admitted the parent.
+        let memory = client.subLeaseMemory(
+          if options.memoryGiven and not hidden: options.memoryBytes
+          else: 0'u64)
+        lease = session.requestSubLeaseWaiting(parent.get(), label, statsKey,
+          milliCpu(minMilli), milliCpu(preferredMilli), bytes(memory.bytes),
+          memoryClampable = memory.clampable)
+        granted = true
+        # THE NOTICE ONLY ONCE THE CLAMPED SUB-LEASE IS HELD, naming what
+        # was granted: a parent the daemon refuses as unusable sends this
+        # client to a host lease with the memory asked for, and a notice
+        # printed before the request would then be false.
+        let memoryNotice = memory.memoryClampNotice(
+          lease.resources.memory.value, $parent.get())
+        if memoryNotice.len > 0:
+          stderr.writeLine("runquota run: " & memoryNotice)
+        if options.verbose:
+          stderr.writeLine("runquota run: sub-lease " & $lease.id.value &
+            " of parent lease " & $parent.get())
+          if options.expectedMemoryBytes > 0'u64:
+            # NOTHING TO SIZE: a sub-lease draws on memory the parent was
+            # already charged, so the request carried no expected peak.
+            stderr.writeLine("runquota run: --expect-mem not sent: the " &
+              "lease is a sub-lease of parent lease " & $parent.get() &
+              ", whose memory the host already charged")
+      except RunQuotaClientError as refusal:
+        if client.lastDiagnostic.code != diagInvalidArgument:
+          when defined(posix):
+            if parentVar == BridgeLeaseEnvVar:
+              # A HIDDEN BRIDGE WHOSE LEASE CANNOT HOLD ONE SLOT: a client
+              # that saw its FIFO would run on its implicit token, so this
+              # one does too, at width 1, never asking the host
+              # (`bridge_join`, as under a nearer jobserver).
+              stderr.writeLine("runquota run: " & BridgeLeaseEnvVar & "=" &
+                $parent.get() & " cannot hold one slot (" & refusal.msg &
+                "); running at width 1 on the implicit token")
+              session.closeSession()
+              client.close()
+              return runInsideBridge(options, statsKey, adapterIndex,
+                clientVersion, InheritedJobserver(nearer: true))
+          # `denied`: the parent can never hold it. Final, at once: a host
+          # lease would not make it fit, and waiting would not either.
+          stderr.writeLine("runquota run: no sub-lease of " &
+            (if parentVar == BridgeLeaseEnvVar: "bridge lease "
+             else: "parent lease ") & $parent.get() & ": " &
+            describeFailure(refusal.msg, client.lastDiagnostic))
+          return 1
+        # THE PARENT IS UNUSABLE -- stale, ended, or another user's. There
+        # is nothing to wait behind; a leftover variable must not make the
+        # command unrunnable.
+        stderr.writeLine("runquota run: " & parentVar & "=" &
+          $parent.get() & " cannot be used (" & refusal.msg & ")" &
+          (when defined(posix):
+            (if jobserver.fifo.len > 0 or jobserver.nearer:
+               "; joining the jobserver bridge"
+             else: "; taking a host lease")
+           else: "; taking a host lease"))
+        when defined(posix):
+          if jobserver.fifo.len > 0 or jobserver.nearer:
+            session.closeSession()
+            client.close()
+            return runInsideBridge(options, statsKey, adapterIndex,
+              clientVersion, jobserver)
+    elif parent.isSome:
+      # NEVER A HOST LEASE UNDER A PARENT: it would wait behind the
+      # parent's own reservation. Final, before the command runs.
+      stderr.writeLine("runquota run: " &
+        client.subLeaseUpgradeRefusal(parent.get()))
+      return 1
     # A daemon that negotiates widths is asked once, for the range: it
     # grants the widest width that is free. An older one grants a single
     # value whole or refuses it, so the range is walked down a ladder.
+    if not granted:
+      noteExpectedForHostLease()
     let ladder =
-      if client.supportsNegotiatedWidths(): @[preferred]
+      if granted: @[]
+      elif client.supportsNegotiatedWidths(): @[preferred]
       else: widthLadder(preferred, options.minWidth)
     var lastError = ""
     for width in ladder:
-      var request = resourceRequest("run " & baseName(options.command[0]),
-        milliCpu(uint32(width) * 1000'u32), bytes(RunLeaseMemoryBytes))
+      var request = resourceRequest(label,
+        milliCpu(uint32(width) * 1000'u32),
+        bytes(if options.memoryGiven: options.memoryBytes
+              else: RunLeaseMemoryBytes))
       if client.supportsNegotiatedWidths():
         # Not resizable: the width reaches the command once, as a flag.
         request = request.withWidthRange(
@@ -438,7 +770,16 @@ proc runRun*(args: seq[string];
         # The command is launched below at the lower weight when the grant
         # is reclaimed (`reclaimedNice`), so this launcher may receive one.
         request = request.acceptingReclaimed()
+        # NO PREF GIVEN: the default may give way to the command's learned
+        # width. Only on the one request a negotiating daemon is sent; the
+        # ladder for an older daemon asks for widths as given.
+        if options.preferredWidth == 0 and client.supportsLearnedWidth():
+          request = request.withPreferredDefault()
       request.commandStatsId = statsKey
+      if sendExpected:
+        request = request.withExpectedMemory(options.expectedMemoryBytes)
+      if sendStateDependent:
+        request = request.withStateDependentPeak()
       if options.ioClassDeclared:
         request = request.withIoClass(options.ioClass)
       try:
@@ -460,7 +801,8 @@ proc runRun*(args: seq[string];
   let slots = grantedSlots(lease)
   var command = options.command
   var env = @[WidthEnvVar & "=" & $slots, StatsKeyEnvVar & "=" & statsKey,
-    lease.parentLeaseEnvEntry()]
+    lease.parentLeaseEnvEntry(), lease.parentCpuEnvEntry(),
+    lease.parentMemoryEnvEntry()]
   if adapterIndex >= 0:
     let outcome = applyAdapter(adapters[adapterIndex], options.command, slots)
     command = outcome.argv
@@ -503,7 +845,12 @@ proc runRun*(args: seq[string];
     stderr.writeLine("runquota run: memory cap " &
       (if memoryCap.capBytes > 0'u64:
         $memoryCap.capBytes & " bytes (" & $memoryCap.basis & ", " &
-          $memoryCap.action & ")"
+          $memoryCap.action & ")" &
+          (if memoryCap.warnBytes > 0'u64:
+            "; warns past " & $memoryCap.warnBytes & " bytes (" &
+              $memoryCap.basis & "), kills past " & $memoryCap.capBytes &
+              " bytes"
+           else: "")
        elif memoryCap.measure: "lifted; measured"
        else: "none: " & memoryCap.reason) &
       (if memoryCap.capBytes > 0'u64 and capMode.reason.len > 0:
@@ -514,6 +861,18 @@ proc runRun*(args: seq[string];
   when defined(posix):
     installSignalForwarding()
   try:
+    when defined(posix):
+      # Told to stop while the lease was being granted or the handler armed:
+      # start nothing.
+      let early = pendingTerminationSignal()
+      if early != 0:
+        # Nothing ran, so there is no execution to finish: the lease is
+        # given back as it was granted.
+        lease.release()
+        session.closeSession()
+        stderr.writeLine("runquota run: stopped by signal " & $early &
+          " before the command started")
+        return 128 + int(early)
     lease.markStarting()
     var child: LaunchedProcess
     try:
@@ -536,7 +895,7 @@ proc runRun*(args: seq[string];
         failure.msg)
       return 127
     when defined(posix):
-      forwardTarget = cint(child.info.processId)
+      childStarted(int(child.info.processId))
     when not defined(windows):
       # (Windows enforces `--cap` through the Job Object's CPU rate above.)
       if options.cap and child.info.cgroupPath.len == 0:
@@ -551,11 +910,25 @@ proc runRun*(args: seq[string];
     let capNote = memoryCap.memoryCapNotEnforced(child.info)
     if capNote.len > 0:
       stderr.writeLine("runquota run: " & capNote)
-    lease.markRunning(childProcessId = child.info.processId)
+    try:
+      lease.markRunning(childProcessId = child.info.processId)
+    except CatchableError:
+      # The daemon did not answer the report: the command may be charged by
+      # no lease file, so it is ended rather than left running unleased
+      # (`endChildOfUnansweredLease`). The error then reports as before.
+      when defined(posix):
+        forwardTarget = 0
+      child.endChildOfUnansweredLease()
+      child.close()
+      raise
     let completion = child.waitForCompletion()
     when defined(posix):
-      forwardTarget = 0
+      childEnded()
     child.close()
+    # The command's verdict, settled before anything that talks to the
+    # daemon: a daemon lost at the finish must not change it.
+    code = exitCodeOf(completion)
+    ran = true
     # The tree's totals and (with `profiles` on) its CPU profile, as
     # `runquota acquire -- CMD` sends them: they are what the daemon learns
     # a command's shape from, and predictive admission reads that shape.
@@ -566,7 +939,8 @@ proc runRun*(args: seq[string];
     # sent.
     printMemoryCapReport(memoryCapReport(options.command.join(" "),
       statsKey, lease.memoryCap, capBlock,
-      killed = outcome.kind == lfCapExceeded))
+      killed = outcome.kind == lfCapExceeded,
+        killBytes = memoryCap.warnFirstKillBytes))
     lease.finish(outcome = outcome,
       peakMemoryBytes = completion.peakResidentMemoryBytes,
       processCount = completion.processCount,
@@ -574,15 +948,22 @@ proc runRun*(args: seq[string];
       cpuProfile = completion.cpuProfile,
       sizing = completion.finishSizing(),
       memoryCap = capBlock)
-    code = exitCodeOf(completion)
-    ran = true
     lease.release()
     pressure.reportEnded(session)
     session.closeSession()
-  except RunQuotaClientError as failure:
-    # The command already ran (or never started); losing the daemon at the
-    # end must not change its verdict.
-    stderr.writeLine("runquota run: " &
-      describeFailure(failure.msg, client.lastDiagnostic))
-    if not ran: code = 1
+  except CatchableError as failure:
+    # Every transport error counts as the daemon lost: a client error, and
+    # the socket's own (a write into a closed connection: EPIPE), which is
+    # not a `RunQuotaClientError`. Before the command ran it is the failure
+    # `run` exits 1 for; after, the command's verdict stands and the loss is
+    # said once (the EXIT STATUS list in this module's header).
+    let reason =
+      if failure of RunQuotaClientError:
+        describeFailure(failure.msg, client.lastDiagnostic)
+      else: failure.msg
+    if ran:
+      stderr.writeLine("runquota run: " & daemonLostAfterCommandNotice(reason))
+    else:
+      stderr.writeLine("runquota run: " & reason)
+      code = 1
   code

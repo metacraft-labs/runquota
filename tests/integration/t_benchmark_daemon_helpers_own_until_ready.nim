@@ -51,9 +51,9 @@ when defined(linux):
   import private_broker_owner
 
   import ../../benchmarks/lib/runquota_overhead_gate as gate
-  import ../../benchmarks/lib/runquota_m5_bench as m5
-  import ../../benchmarks/lib/runquota_m13_bench as m13
-  import ../../benchmarks/lib/runquota_m1_bench as m1
+  import ../../benchmarks/lib/runquota_process_ipc_bench as processIpc
+  import ../../benchmarks/lib/runquota_observation_write_bench as observationWrite
+  import ../../benchmarks/lib/runquota_socket_baseline_bench as socketBaseline
 
   const NoBudget = 0
     ## The readiness budget the failure cases pass: the deadline has passed
@@ -203,16 +203,16 @@ when defined(linux):
       setFilePermissions(socketDir, endpointDirectoryPermissions())
       var raised = ""
       try:
-        var daemon = m5.startDaemon(socketDir / "d.sock",
+        var daemon = processIpc.startDaemon(socketDir / "d.sock",
           readyBudgetMillis = NoBudget)
-        m5.stopDaemon(daemon)
+        processIpc.stopDaemon(daemon)
         checkpoint "the daemon answered within a budget of 0 ms"
         fail()
       except OSError as failure:
         raised = failure.msg
       checkpoint "startDaemon raised: " & raised
       check "did not become ready" in raised
-      checkNoChildren("runquota_m5_bench.startDaemon")
+      checkNoChildren("runquota_process_ipc_bench.startDaemon")
 
     test "m5: a daemon that answers is handed back running":
       discard daemonPath()
@@ -222,10 +222,10 @@ when defined(linux):
         privateEndpointGroup(socketDir))
       defer: restorePrivateBrokerPolicy(policy)
       setFilePermissions(socketDir, endpointDirectoryPermissions())
-      var daemon = m5.startDaemon(socketDir / "d.sock")
+      var daemon = processIpc.startDaemon(socketDir / "d.sock")
       check daemon.running
-      m5.stopDaemon(daemon)
-      checkNoChildren("runquota_m5_bench.stopDaemon")
+      processIpc.stopDaemon(daemon)
+      checkNoChildren("runquota_process_ipc_bench.stopDaemon")
 
     test "m13: a daemon still starting at the deadline is stopped":
       discard daemonPath()
@@ -242,16 +242,16 @@ when defined(linux):
       setFilePermissions(root, endpointDirectoryPermissions())
       var raised = ""
       try:
-        var daemon = m13.startArmDaemon(root / "d.sock", root / "host-id",
+        var daemon = observationWrite.startArmDaemon(root / "d.sock", root / "host-id",
           captureOn = false, readyBudgetMillis = NoBudget)
-        m13.stopDaemon(daemon)
+        observationWrite.stopDaemon(daemon)
         checkpoint "the daemon answered within a budget of 0 ms"
         fail()
       except OSError as failure:
         raised = failure.msg
       checkpoint "startArmDaemon raised: " & raised
       check "did not become ready" in raised
-      checkNoChildren("runquota_m13_bench.startArmDaemon")
+      checkNoChildren("runquota_observation_write_bench.startArmDaemon")
 
     test "m13: a daemon that answers is handed back running":
       discard daemonPath()
@@ -260,11 +260,11 @@ when defined(linux):
       let policy = bindPrivateBrokerPolicyToCaller(privateEndpointGroup(root))
       defer: restorePrivateBrokerPolicy(policy)
       setFilePermissions(root, endpointDirectoryPermissions())
-      var daemon = m13.startArmDaemon(root / "d.sock", root / "host-id",
+      var daemon = observationWrite.startArmDaemon(root / "d.sock", root / "host-id",
         captureOn = false)
       check daemon.running
-      m13.stopDaemon(daemon)
-      checkNoChildren("runquota_m13_bench.stopDaemon")
+      observationWrite.stopDaemon(daemon)
+      checkNoChildren("runquota_observation_write_bench.stopDaemon")
 
     test "m1: a daemon still starting at the deadline is stopped":
       let root = createTempDir("rqbm1", "")
@@ -275,14 +275,14 @@ when defined(linux):
         memoryBytes: 8'u64 shl 30), root: root)
       var raised = ""
       try:
-        m1.startDaemon(s, readyBudgetMillis = NoBudget)
+        socketBaseline.startDaemon(s, readyBudgetMillis = NoBudget)
         checkpoint "the daemon answered within a budget of 0 ms"
         fail()
       except OSError as failure:
         raised = failure.msg
       checkpoint "startDaemon raised: " & raised
       check "did not become reachable" in raised
-      checkNoChildren("runquota_m1_bench.startDaemon")
+      checkNoChildren("runquota_socket_baseline_bench.startDaemon")
       check s.daemon == nil
       check not dirExists(root / "daemon")
       check not dirExists(root / "state")
@@ -295,11 +295,11 @@ when defined(linux):
       var s = Study(cfg: Config(daemonBin: daemonPath(), cpuMilli: 4000,
         memoryBytes: 8'u64 shl 30), root: root)
       try:
-        m1.startDaemon(s)
+        socketBaseline.startDaemon(s)
         check s.daemon != nil and s.daemon.running
       finally:
-        m1.stopDaemon(s)
-      checkNoChildren("runquota_m1_bench.stopDaemon")
+        socketBaseline.stopDaemon(s)
+      checkNoChildren("runquota_socket_baseline_bench.stopDaemon")
 
 when not defined(linux):
   import ../support/reasoned_skip

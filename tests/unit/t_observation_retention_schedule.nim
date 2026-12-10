@@ -69,17 +69,11 @@ proc scratchDir(name: string): string =
   removeDir(result)
   createDir(result)
 
-proc extensionDdl(): string =
-  "create table " & extensionTableName(probeExtension) & " (\n" &
-  "  host_id text not null,\n" &
-  "  execution_id text not null,\n" &
-  "  probe_payload text not null,\n" &
-  "  primary key (host_id, execution_id),\n" &
-  "  foreign key (host_id, execution_id)\n" &
-  "    references executions(host_id, execution_id)\n);"
+proc extensionSteps(): seq[LadderStep] =
+  @[@[createTable([ladderColumn("probe_payload", lctText, required = true)])]]
 
 proc executionInsert(id, hostId: string; startedAt: int64): string =
-  "insert into executions (execution_id, host_id, host_profile_id, run_id, " &
+  "insert into executions (execution_id, host_id, hardware_id, run_id, " &
   "command_stats_id, started_at_unix_millis, finished_at_unix_millis, " &
   "duration_millis, exit_status, termination, attempt, peak_rss_bytes, " &
   "max_processes, major_page_faults, capture_completeness) values (" &
@@ -97,18 +91,22 @@ proc seedStore(path, hostId: string; executions: int; firstStartedAt: int64;
   doAssert store.captureEnabled, store.report
   doAssert store.insertHost(HostRow(hostId: hostId,
     createdAtUnixMillis: 1_000, lastBootId: "boot"))
-  doAssert store.insertHostProfile(HostProfileRow(hostId: hostId,
-    profileId: "p", profileHash: "sha256:p", validFromUnixMillis: 1_000,
-    cpuModel: "synthetic", physicalCores: 4, logicalCores: 8,
-    ramBytes: 1 shl 34, swapBytes: 0, diskClass: dcSsd, fsType: "apfs",
-    arch: "arm64", os: "macos", osVersion: "15", kernelVersion: "24",
-    virtualization: "none", cpuShareGroup: "default"))
+  doAssert store.insertHardwareIdentity(HardwareIdentityRow(
+    hardwareId: "p",
+    hardware: HardwareProfile(
+      cpuModel: "synthetic", physicalCores: 4, logicalCores: 8,
+      ramBytes: 1 shl 34, swapBytes: 0, diskClass: dcSsd, fsType: "apfs",
+      arch: "arm64", os: "macos", osVersion: "15", kernelVersion: "24",
+      virtualization: "none", cpuShareGroup: "default")))
+  doAssert store.insertHostHardware(HostHardwareRow(
+    hostId: hostId, hardwareId: "p",
+    firstSeenAtUnixMillis: 1_000))
   doAssert store.insertRun(RunRow(runId: "run-1", hostId: hostId,
     tool: "t", toolVersion: "v", invocationKind: "build",
     startedAtUnixMillis: 1_000, captureCompleteness: ccComplete))
   doAssert store.declareExtension(ExtensionDeclaration(
     extensionId: probeExtension, owner: "runquota-m15s", schemaVersion: 1,
-    migrations: @[extensionDdl()])) == eoCreated
+    steps: extensionSteps())) == eoCreated
 
   var sql = "begin immediate;\n"
   for i in 0 ..< executions:
@@ -164,8 +162,8 @@ suite "observation_retention_schedule":
       policy.maxExecutionAgeMillis.get
 
   test "a daemon is configured to sweep without any flag":
-    # THE WHOLE GAP THIS CLOSES, at the configuration boundary. M15 built
-    # the bounds and nothing scheduled them; a default of zero here would
+    # THE WHOLE GAP THIS CLOSES, at the configuration boundary. Retention
+    # built the bounds and nothing scheduled them; a default of zero here would
     # leave that true with more code in the tree.
     let config = defaultDaemonConfig()
     check config.retentionSweepIntervalMillis > 0
@@ -207,7 +205,7 @@ suite "observation_retention_schedule":
     check before.extensionRowCount(probeExtension) == 40
     check ambientCount(path) == 20
     check before.readHosts().len == 1
-    check before.readHostProfiles().len == 1
+    check before.readHostHardware().len == 1
 
     setAmbientLiveLeaseCount(0)
     startRetentionSweeper(path, host,
@@ -241,7 +239,7 @@ suite "observation_retention_schedule":
     # orphaned its hardware context would be durations pooled across
     # unknown machines.
     check after.readHosts().len == 1
-    check after.readHostProfiles().len == 1
+    check after.readHostHardware().len == 1
     let orphanage = after.orphanReport()
     check orphanage.checked
     check orphanage.orphans == 0
@@ -439,7 +437,7 @@ suite "observation_retention_schedule":
       intervalMillis = 30, maxDeferredSweeps = 4)
     check waitFor(scFailures, 1) >= 1
 
-    # COUNTED, WITH A REASON, AND NOTHING RAISED. OS-4: a store that
+    # COUNTED, WITH A REASON, AND NOTHING RAISED. Degrade, never fail: a store that
     # cannot be pruned degrades to no pruning; it may not fail anything.
     check retentionLastDetail().len > 0
     check retentionExecutionsRemoved() == 0

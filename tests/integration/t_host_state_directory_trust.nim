@@ -1,7 +1,7 @@
-## M13d: the host-wide state directory's OWNERSHIP AND MODE are verified on
+## The host-wide state directory's OWNERSHIP AND MODE are verified on
 ## every daemon start, not merely its existence.
 ##
-## WHAT WAS LEFT OPEN. M13c closed "existence is not trust" for the
+## WHAT WAS LEFT OPEN. Scope enforcement closed "existence is not trust" for the
 ## rendezvous directory and left the same half-check standing for the state
 ## directory: `resolveHostIdentity` asked `dirExists` and nothing else, so a
 ## `/var/db/runquota` owned by the wrong uid was accepted for as long as the
@@ -20,7 +20,7 @@
 ##
 ## THE DAEMON STILL SERVES. Admission is the mission: a machine's build
 ## capacity must not be taken out because a statistics directory has the
-## wrong mode. That is the same answer OS-4 already gives to the
+## wrong mode. That is the same answer degrade-never-fail already gives to the
 ## neighbouring failure, and two different answers to two indistinguishable
 ## operator-visible failures would be the surprising design.
 ##
@@ -124,8 +124,8 @@ when defined(windows):
       DaemonHandle =
     let process = startProcess(daemonPath(),
       args = @["--socket", socketPath, "--observation-db", observationDb,
-               # Capture is off by default (it costs more than the measurement
-               # budget allows); the identity is resolved only where it is on.
+               # Capture is named explicitly (on by default; this test does not lean
+               # on the default); the identity is resolved only where it is on.
                "--measurement", "capture=on",
                "--host-identity-file", identityFile] &
              pinnedCpuPressureArgs(),
@@ -407,8 +407,8 @@ else:
     setFilePermissions(endpointDir, endpointDirectoryPermissions())
     let process = startProcess(daemonPath(),
       args = @["--socket", socketPath, "--observation-db", observationDb,
-               # Capture is off by default (it costs more than the measurement
-               # budget allows); the identity is resolved only where it is on.
+               # Capture is named explicitly (on by default; this test does not lean
+               # on the default); the identity is resolved only where it is on.
                "--measurement", "capture=on",
                "--host-identity-file", identityFile] &
              pinnedCpuPressureArgs(),
@@ -499,7 +499,7 @@ else:
       defer: restorePrivateBrokerOwner(privateOwner)
       ## REPETITION, against a real process. The defect class this whole
       ## check belongs to is invisible within one invocation and only shows
-      ## up across two: the pre-M13c code answered an unusable directory by
+      ## up across two: the code before scope enforcement answered an unusable directory by
       ## minting a fresh id every start, and every line read as healthy.
       let root = scratchDir("hstwice")
       defer: removeDir(root)

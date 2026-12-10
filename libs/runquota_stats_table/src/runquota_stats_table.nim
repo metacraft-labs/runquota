@@ -4,7 +4,7 @@
 ## `runquotad` publishes the current aggregate for hot stats keys into a
 ## host-wide segment as it folds in each run's results
 ## (``runquota_stats_table/publisher``); this module is what every client
-## reads it with. The socket interface of M13a remains the FALLBACK and the
+## reads it with. The socket query interface remains the FALLBACK and the
 ## ANSWER OF RECORD — see ``runquota_client.queryStats`` — and this module
 ## exists only to remove the round trip from the one read that has a latency
 ## budget.
@@ -41,8 +41,8 @@
 ## **4. The seqlock is written as the C11 seqlock, not as the sketch.** See
 ## ``readSlot`` below. "Read it and check the counter twice" is not an
 ## implementation: the reader races the writer BY CONSTRUCTION, so the
-## payload accesses must be relaxed atomics with EXPLICIT FENCES. MV3
-## model-checked both ordering pairs with ``herd7`` and recorded, per model,
+## payload accesses must be relaxed atomics with EXPLICIT FENCES. The
+## seqlock model checked both ordering pairs with ``herd7`` and recorded, per model,
 ## that the shipped rendering is Forbidden on C11, x86-TSO and ARMv8 while
 ## the relaxed variant of EITHER pair is *Allowed on C11 and ARMv8 and
 ## Forbidden on x86-TSO*. A defect here is therefore invisible to any amount
@@ -121,7 +121,7 @@ type
       ## tolerated condition into a behaviour difference.
     retryCount*: uint64
       ## THE CONCURRENCY WITNESS. Incremented every time a slot read is
-      ## re-attempted because the counter was odd or had moved. M13b's gate
+      ## re-attempted because the counter was odd or had moved. The stats table's gate
       ## asserts this NON-ZERO under a writer updating continuously, because
       ## a broken retry loop passes every other clause when the writer
       ## happens to be idle — and a run in which this counter is zero is a
@@ -185,10 +185,10 @@ proc openStatsTable*(path: string; wantBase: pointer = nil): StatsTable =
   ##
   ## ``wantBase`` maps at a CHOSEN virtual address (``MAP_FIXED``). It is a
   ## first-class parameter for the same reason it is one throughout
-  ## ``nim-shm-lease``: SM-7 — "correct when the daemon and each client map
-  ## it at DIFFERENT virtual bases" — is only PROVABLE if a test can choose
+  ## ``nim-shm-lease``: position independence — "correct when the daemon and
+  ## each client map it at DIFFERENT virtual bases" — is only PROVABLE if a test can choose
   ## the bases, and two processes both calling ``mmap(nil, ...)`` would very
-  ## likely land at the same address and prove nothing. MV3 explicitly did
+  ## likely land at the same address and prove nothing. The seqlock model did
   ## not model cross-mapping; it is asserted by execution.
   result.available = false
   result.path = path
@@ -307,7 +307,7 @@ proc close*(table: var StatsTable) =
 proc unsafeMappedBase*(table: StatsTable): pointer =
   ## The raw mapping, for the two tests that have to reason about the
   ## MAPPING rather than about its contents: the cross-mapping assertion
-  ## (SM-7) needs to know the bases really differ, and the read-only
+  ## (position independence) needs to know the bases really differ, and the read-only
   ## assertion has to store through it in a child process and observe the
   ## kernel refuse. Nothing in the library itself calls this.
   when statsTableSupported:
@@ -320,7 +320,8 @@ when statsTableSupported:
                 wantedWords: array[StatsTableMaxKeyBytes div 8, uint64];
                 estimate: var PublishedEstimate): SlotRead =
     ## ONE SLOT, ONE STABLE SNAPSHOT — the C11 seqlock reader, rendered
-    ## exactly as MV3's ``litmus/seqlock-*.litmus`` pair requires:
+    ## exactly as the seqlock model's ``litmus/seqlock-*.litmus`` pair
+    ## requires:
     ##
     ## ``` text
     ##   s1 <- seq            ACQUIRE          <-- pair (a) against the
@@ -459,7 +460,7 @@ type
 
   SocketEstimateFallback* = proc (statsKey: string;
                                   memoryBytes: var uint64): bool {.closure.}
-    ## The M13a socket read, supplied by the caller. Passed in rather than
+    ## The socket query read, supplied by the caller. Passed in rather than
     ## imported so this library does not depend on ``runquota_client``, and
     ## so the ORDER below is one thing rather than a pattern re-typed at
     ## every call site.

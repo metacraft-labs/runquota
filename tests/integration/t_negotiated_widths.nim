@@ -333,7 +333,7 @@ when defined(posix):
       check client.widthOf(lease)["target_milli"].getInt() == 2000
       # Before any token comes back, a sub-lease of 6 is carved from the 8
       # the lease is still charged.
-      var sub = session.requestSubLeaseWaiting(lease.id, "sub", "",
+      var sub = session.requestSubLeaseWaiting(lease.parentLeaseReference(), "sub", "",
         milliCpu(6000), milliCpu(6000), bytes(GiB div 4), maxPolls = 1)
       check sub.resources.cpu.value == 6000'u32
       # The holder then reports 2. The 6 its sub-lease runs on are still

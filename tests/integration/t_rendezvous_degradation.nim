@@ -1,4 +1,4 @@
-## M13d: a `runquota` group that cannot be resolved must NOT silently
+## A `runquota` group that cannot be resolved must NOT silently
 ## switch the group check off.
 ##
 ## THE RULING, AND WHY IT IS NOT THE `host_id` RULING. The group IS the
@@ -113,7 +113,8 @@ else:
     # three. The degradation is APPENDED to it rather than printed on its own
     # line precisely so that this read stays a read of line one: the startup
     # output is consumed by count, and a reader that guessed wrong would
-    # block or misread. (Before M13 there were three startup lines only when
+    # block or misread. (Before the socket write path there were three
+    # startup lines only when
     # a store path was given and one when it was not; capture is on without
     # any flag now, so there are always three and the first is still this.)
     let line = process.outputStream.readLine()

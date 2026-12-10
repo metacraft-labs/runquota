@@ -104,12 +104,13 @@ suite "measurement switch parser":
     check measurementRegistry[measurePressureReports].implemented
     check measurementRegistry[measurePressureReports].side == measuredByClient
     check not measurementRegistry[measurePressureReports].defaultOn
-    # CPU profiles exist, are taken by the launching client, and stay off by
-    # default until the overhead gate passes with them on.
+    # CPU profiles exist, are taken by the launching client, and are on by
+    # default with capture (the operator's decision of 2026-12-04); the
+    # overhead gate still measures them.
     check measurementRegistry[measureProfiles].implemented
     check measurementRegistry[measureProfiles].side == measuredByClient
-    check not measurementRegistry[measureProfiles].defaultOn
-    check measureProfiles notin defaultMeasurements()
+    check measurementRegistry[measureProfiles].defaultOn
+    check measureProfiles in defaultMeasurements()
     # The I/O pressure signal exists, is read by the daemon, and stays off
     # by default until the overhead gate passes with it on.
     check measurementRegistry[measureIoPressure].implemented
@@ -118,18 +119,22 @@ suite "measurement switch parser":
     check implementedMeasurements() ==
       {measureCapture, measureAmbientSampling, measureTreeSampling,
        measureProfiles, measurePressureReports, measureSizingData,
-       measureMetricsExport, measureIoPressure, measureIoSeries}
+       measureMetricsExport, measureIoPressure, measureFleetShip,
+       measureIoSeries}
     # The I/O series is the launching client's, off by default.
     check measurementRegistry[measureIoSeries].implemented
     check measurementRegistry[measureIoSeries].side == measuredByClient
     check not measurementRegistry[measureIoSeries].defaultOn
     check not measurementRegistry[measureMetricsExport].defaultOn
 
-  test "capture and tree-sampling are off by default, ambient sampling on":
-    check not measurementRegistry[measureCapture].defaultOn
+  test "capture, profiles and ambient sampling are on by default; tree-sampling off":
+    check measurementRegistry[measureCapture].defaultOn
     check not measurementRegistry[measureTreeSampling].defaultOn
     check measurementRegistry[measureAmbientSampling].defaultOn
-    check defaultMeasurements() == {measureAmbientSampling}
+    # fleet-ship is on by default but does nothing without a [fleet] table.
+    check defaultMeasurements() ==
+      {measureCapture, measureAmbientSampling, measureProfiles,
+       measureFleetShip}
     var problem: string
     check measureTreeSampling notin clientMeasurementsFrom("", problem)
 
@@ -145,12 +150,16 @@ suite "measurement switch parser":
     check problem.len > 0
 
 suite "daemon measurement switches":
-  test "the default configuration does not capture, even with a store named":
+  test "the default configuration captures; capture=off stops it, even with a store named":
+    # Capture is on by default (the operator's decision of 2026-12-04).
     var config = defaultDaemonConfig(defaultEndpoint())
-    check daemonMeasurements(config) == {measureAmbientSampling}
-    check not config.captureOn
+    check daemonMeasurements(config) == {measureCapture, measureAmbientSampling}
+    check config.captureOn
     check not config.writeStatsDisabled
     config.observationDbPath = "/tmp/named-store.sqlite3"
+    check effectiveObservationDbPath(config) == "/tmp/named-store.sqlite3"
+    check config.applyDaemonMeasurementSwitches(["capture=off"]) == ""
+    check not config.captureOn
     check effectiveObservationDbPath(config) == ""
     check config.applyDaemonMeasurementSwitches(["capture=on"]) == ""
     check config.captureOn
@@ -172,7 +181,8 @@ suite "daemon measurement switches":
     let before = config.ambientSampleIntervalMillis
     check config.applyDaemonMeasurementSwitches(
       ["tree-sampling=on,profiles=on,pressure-reports=on"]) == ""
-    check not config.captureOn
+    # Unchanged from the default: client-side names do not touch capture.
+    check config.captureOn
     check not config.writeStatsDisabled
     check config.ambientSampleIntervalMillis == before
 
@@ -215,10 +225,12 @@ suite "daemon measurement switches":
     check config.applyDaemonMeasurementSwitches(["all=off"]) == ""
 
   test "a refused switch leaves the configuration unchanged":
+    # The valid half would turn capture OFF (it is on by default), so a
+    # configuration it had touched would show it.
     var config = defaultDaemonConfig(defaultEndpoint())
     check config.applyDaemonMeasurementSwitches(
-      ["capture=on", "bogus=off"]).len > 0
-    check not config.captureOn
+      ["capture=off", "bogus=off"]).len > 0
+    check config.captureOn
     check not config.writeStatsDisabled
 
 when defined(linux) or defined(macosx):

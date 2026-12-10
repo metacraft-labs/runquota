@@ -28,6 +28,12 @@
 ## fabricates. The binaries under `build/bin` in the scratch tree are never
 ## executed; only their modification times are read, which is all
 ## `daemon_binary` reads. Everything else is production code.
+##
+## THE SCRATCH TREE HOLDS `build/bin`, so the test-apps override is cleared
+## before anything resolves: `repro test` sets `RUNQUOTA_TEST_APPS_DIR` for
+## every test it runs (`repro.nim`), and with it set these cases would look
+## for binaries the scratch tree does not have. The last case sets it on
+## purpose, to check what the refusal then says.
 
 import std/[exitprocs, os, osproc, strutils, tempfiles, times, unittest]
 
@@ -38,6 +44,10 @@ const SleeperRole = "--stale-binary-test-sleeper"
 if paramCount() >= 1 and paramStr(1) == SleeperRole:
   sleep(120_000)
   quit(0)
+
+# The scratch trees below are laid out as `build/bin`; see the header.
+const AppsOverride = "RUNQUOTA_TEST_APPS_DIR"
+delEnv(AppsOverride)
 
 var sentinel: Process = nil
   ## The live child standing in for an already-spawned daemon. Module-level
@@ -159,3 +169,18 @@ suite "a refused app binary unwinds":
     inTree tree:
       check daemonPath().endsWith(addFileExt("runquotad", ExeExt))
       check cliPath().endsWith(addFileExt("runquota", ExeExt))
+
+  test "with the test-apps override set, the refusal names that build":
+    let tree = scratchTree(staleCli = false)
+    inTree tree:
+      putEnv(AppsOverride, "build/test-apps")
+      var raised = ""
+      try:
+        discard daemonPath()
+      except AppBinaryUnusable as refusal:
+        raised = refusal.msg
+      finally:
+        delEnv(AppsOverride)
+      check "runquota is not built" in raised
+      check "build/test-apps" in raised
+      check "repro build .#test-apps" in raised

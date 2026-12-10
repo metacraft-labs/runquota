@@ -6,7 +6,7 @@ run `36788912758`, job `110136908931`.
 ## Observed
 
 All monitored actions pass. The final native cross-check runs all 100 test
-programs; 99 pass and `t_m5_process_exec_bench_contract` fails in its quick
+programs; 99 pass and `t_process_exec_bench_contract` fails in its quick
 process benchmark. The benchmark compiles successfully, then reports:
 
 ```text
@@ -14,7 +14,7 @@ The process cannot access the file because it is being used by another process.
 Additional info: ...\runquota-m5-process-16200\observations.sqlite3
 ```
 
-`benchmarks/lib/runquota_m5_bench.nim` stops the daemon and directly calls
+`benchmarks/lib/runquota_process_ipc_bench.nim` stops the daemon and directly calls
 `removeDir(socketDir)`. On Windows that stop uses `TerminateProcess` and
 waits for the daemon, without waiting for its SQLite children. Existing test
 support documents this exact teardown race. The log does not identify the
@@ -29,7 +29,7 @@ as executable repository checks. The established cleanup contract in
 `removeScratchRoot`, which waits for file activity and retries Windows
 removal within a fixed 30-second bound, still raising on persistent locks.
 
-Use that shared helper for both M5 benchmark daemon scratch directories.
+Use that shared helper for both process/IPC benchmark daemon scratch directories.
 Include its source in the isolated benchmark copy made by the existing
 integration test. Preserve real daemons, observation capture, metric checks,
 the test's 600-second bound and fatal cleanup errors. Validate the existing
@@ -47,7 +47,7 @@ removal. The unrelated Windows WSL-Bash benchmark issue is already recorded.
 ## Candidate validation
 
 Candidate `9f88e77`, above prepared-hook candidate `7fd57f4`, uses the
-shared helper for both M5 daemon scratch roots and copies `tests/support`
+shared helper for both process/IPC benchmark daemon scratch roots and copies `tests/support`
 into the existing isolated benchmark tree. The complete local process
 contract passes with real clients, daemon and benchmark compilation. Windows
 amd64 type checking and repository lint also pass. Source files were unchanged

@@ -326,6 +326,21 @@ type
     ## Raised instead of falling back. A rendezvous directory that fails
     ## these checks is not a degraded mode to carry on in.
 
+  EndpointBusyError* = object of OSError
+    ## Something is bound at the endpoint but did not take the connection
+    ## within the budget: a Unix socket whose listen backlog stayed full, or
+    ## a named pipe every instance of which stayed busy. A daemon is THERE;
+    ## a caller must not read this as "no daemon".
+
+  EndpointPathTooLongError* = object of OSError
+    ## The Unix socket path does not fit `sun_path` (`errorCode` is
+    ## `ENAMETOOLONG`), or the pipe name is longer than
+    ## `windowsPipeNameLimit` (`errorCode` is Windows'
+    ## `ERROR_FILENAME_EXCED_RANGE`, 206), so no connect or open was made.
+    ## Nothing can listen at such a path, so a caller must not read this as
+    ## a daemon that may yet answer: it never will until the path is
+    ## shorter.
+
   SegmentScope* = enum
     ## THE PER-USER RULE IS NOT UNIFORM, and code that assumes it is will
     ## break the design rather than enforce it.
@@ -639,6 +654,51 @@ proc defaultStatsTablePath*(endpoint: Endpoint): string =
   of endpointNamedPipe:
     if endpoint.rendezvousPath.len == 0: ""
     else: parentDir(endpoint.rendezvousPath) / statsTableSegmentName
+  of endpointUnsupported: ""
+
+const leaseFileSuffix* = ".leases"
+  ## The daemon's lease file: every running lease, kept in shared memory so
+  ## that the next daemon on this endpoint charges the children that outlive
+  ## this one (the user book's "Running leases across a restart"). Beside the
+  ## socket, in the verified rendezvous directory, which the boot clears on
+  ## Linux and macOS -- when every lease ends anyway.
+  ##
+  ## NAMED AFTER THE ENDPOINT, as the lifetime lock is (`<socket>.lock`), and
+  ## not one fixed name per directory: two daemons can share a rendezvous
+  ## directory (the per-user directory holds `runquotad-<digest>.sock` beside
+  ## `runquotad.sock` when a running daemon refuses a client), and one file
+  ## for both would give one endpoint's leases two writers, each replacing
+  ## the other's file at start.
+
+proc defaultLeaseFilePath*(endpoint: Endpoint; stateDirectory: string): string =
+  ## Where the daemon serving `endpoint` keeps its lease file.
+  ##
+  ## POSIX: `<socket path>.leases`, beside the socket. WINDOWS: beside the
+  ## path the pipe was derived from (`<that path>.leases`); a pipe named
+  ## outright has no directory of its own, so its daemon keeps the file in
+  ## its own state directory (`stateDirectory`, the directory of the host
+  ## identity file, verified on start), named after the pipe. Unlike the
+  ## published table, a lease file cannot be skipped -- without it a restart
+  ## over-admits -- so the pipe named outright gets a place rather than none.
+  ## The one exception is a host whose state directory was never created
+  ## (unprovisioned): the daemon does not create it, and runs without a file
+  ## (`startLeaseFile`).
+  ## "" only for an endpoint kind with no file system at all.
+  case endpoint.kind
+  of endpointUnixSocket:
+    endpoint.path & leaseFileSuffix
+  of endpointNamedPipe:
+    if endpoint.rendezvousPath.len > 0:
+      endpoint.rendezvousPath & leaseFileSuffix
+    elif stateDirectory.len > 0:
+      var name = ""
+      let at = endpoint.path.rfind('\\')
+      for ch in (if at >= 0: endpoint.path[at + 1 .. ^1] else: endpoint.path):
+        name.add(if ch in {'a'..'z', 'A'..'Z', '0'..'9', '-', '_', '.'}: ch
+                 else: '_')
+      if name.len == 0: name = "runquotad"
+      stateDirectory / (name & leaseFileSuffix)
+    else: ""
   of endpointUnsupported: ""
 
 proc requiredSegmentMode*(scope: SegmentScope): int =
@@ -1962,8 +2022,108 @@ when defined(windows):
         ", not by LocalSystem (" & LocalSystemSid & ") or this account's " &
         "own SID; refusing it rather than trusting whoever created it")
 
+proc requireFitsPipeName(path: string) =
+  ## Raises `EndpointPathTooLongError` when `path` is longer than a pipe
+  ## name may be (`windowsPipeNameLimit`, the rule `classEndpointProblem`
+  ## applies to a class pipe). Checked before the open: `CreateFileW`
+  ## answers such a name with an error of its own, which a caller read as
+  ## "nobody answered" and retried. The bound is the name's, so it is
+  ## checked on every host, which also lets a test on any host hold the
+  ## rule.
+  if path.len > windowsPipeNameLimit:
+    var error = newException(EndpointPathTooLongError,
+      "pipe name too long: " & path & " is " & $path.len &
+      " characters; a pipe name may be at most " & $windowsPipeNameLimit &
+      " characters, \\\\.\\pipe\\ included")
+    error.errorCode = 206'i32 # Windows: ERROR_FILENAME_EXCED_RANGE
+    raise error
+
+when defined(posix):
+  proc requireFitsSunPath(path: string) =
+    ## Raises `EndpointPathTooLongError` when `path` cannot be put in a
+    ## `sockaddr_un`. Checked before either connect below: `std/net`'s
+    ## `connectUnix` raises a bare `ValueError` for it, and the bounded
+    ## connect used to raise an `OSError` with no code, both of which a
+    ## caller read as "nobody answered" and retried.
+    var address: Sockaddr_un
+    if path.len >= sizeof(address.sun_path):
+      var error = newException(EndpointPathTooLongError,
+        "socket path too long: " & path & " is " & $path.len &
+        " bytes; a Unix socket path must be shorter than " &
+        $sizeof(address.sun_path) & " bytes on this platform")
+      error.errorCode = int32(ENAMETOOLONG)
+      raise error
+
+  proc connectUnixWithin(socket: Socket; path: string; budgetMillis: int64) =
+    ## `connectUnix`, but giving up after `budgetMillis` with
+    ## `EndpointBusyError` when the listener does not take the connection.
+    ## A blocking `connect(2)` to a Unix socket whose listen backlog is full
+    ## waits, on Linux, until the listener accepts, with no limit. So the
+    ## socket is put in non-blocking mode for the connect: Linux then answers
+    ## a full backlog with `EAGAIN` at once and the connect is retried until
+    ## the budget runs out; a platform that answers `EINPROGRESS` is polled
+    ## for completion. Every other failure (`ENOENT`, `ECONNREFUSED`, ...)
+    ## raises as `connectUnix` would. The socket is blocking again on return.
+    ## (macOS answers a full backlog with `ECONNREFUSED`, the same answer a
+    ## dead daemon's socket gives, so there it raises as "refused".)
+    requireFitsSunPath(path)
+    var address: Sockaddr_un
+    address.sun_family = TSa_Family(AF_UNIX)
+    for i, c in path:
+      address.sun_path[i] = c
+    let fd = socket.getFd()
+    socket.getFd().setBlocking(false)
+    defer: socket.getFd().setBlocking(true)
+    let deadline = getMonoTime() +
+      initDuration(milliseconds = max(budgetMillis, 0'i64))
+    while true:
+      if posix.connect(SocketHandle(fd), cast[ptr SockAddr](addr address),
+          SockLen(sizeof(address))) == 0:
+        return
+      let err = osLastError()
+      let remaining = inMilliseconds(deadline - getMonoTime())
+      if err.int32 == EAGAIN or err.int32 == EWOULDBLOCK:
+        # Linux: the backlog is full. Nothing to wait on; ask again shortly.
+        if remaining <= 0:
+          raise newException(EndpointBusyError, "runquota socket " & path &
+            " did not take the connection within " & $budgetMillis &
+            " ms: its listen backlog stayed full")
+        sleep(int(min(remaining, 10'i64)))
+        continue
+      if err.int32 == EINPROGRESS:
+        var ready = [TPollfd(fd: cint(fd), events: POLLOUT)]
+        var polled: cint
+        while true:
+          # A signal ends `poll` early with EINTR; that is no answer about
+          # the listener, so wait again for what is left. The timeout is
+          # clamped to what `poll` takes.
+          let left = clamp(inMilliseconds(deadline - getMonoTime()), 0'i64,
+            int64(high(cint)))
+          polled = poll(addr ready[0], Tnfds(1), cint(left))
+          if polled >= 0 or osLastError().int32 != EINTR:
+            break
+        if polled < 0:
+          raiseOSError(osLastError(), "poll on " & path)
+        if polled == 0:
+          raise newException(EndpointBusyError, "runquota socket " & path &
+            " did not take the connection within " & $budgetMillis & " ms")
+        var soError: cint = 0
+        var soLen = SockLen(sizeof(soError))
+        if getsockopt(SocketHandle(fd), SOL_SOCKET, SO_ERROR,
+            addr soError, addr soLen) != 0:
+          raiseOSError(osLastError(), "getsockopt on " & path)
+        if soError != 0:
+          raiseOSError(OSErrorCode(soError), "connect to " & path)
+        return
+      raiseOSError(err, "connect to " & path)
+
 proc connectEndpoint*(endpoint: Endpoint;
-                      policy: RendezvousPolicy): LocalConnection =
+                      policy: RendezvousPolicy;
+                      busyBudgetMillis: int64): LocalConnection =
+  ## Connect, waiting at most `busyBudgetMillis` for a daemon that is there
+  ## but busy to take the connection, when it is not negative; then raise
+  ## `EndpointBusyError`. Negative keeps each transport's own wait: an
+  ## unbounded blocking connect on POSIX, `pipeBusyBudgetMillis` on Windows.
   case endpoint.kind
   of endpointUnixSocket:
     when defined(windows):
@@ -1988,9 +2148,25 @@ proc connectEndpoint*(endpoint: Endpoint;
       # it as opaque external input. `std/net` offers no way to pass
       # SOCK_CLOEXEC to `socket(2)`, so this is the earliest point available.
       setCloseOnExec(cint(socket.getFd()))
-      socket.connectUnix(endpoint.path)
+      when defined(posix):
+        try:
+          requireFitsSunPath(endpoint.path)
+        except EndpointPathTooLongError:
+          socket.close()
+          raise
+        if busyBudgetMillis >= 0:
+          try:
+            socket.connectUnixWithin(endpoint.path, busyBudgetMillis)
+          except CatchableError:
+            socket.close()
+            raise
+        else:
+          socket.connectUnix(endpoint.path)
+      else:
+        socket.connectUnix(endpoint.path)
       LocalConnection(kind: endpointUnixSocket, socket: socket, endpoint: endpoint)
   of endpointNamedPipe:
+    requireFitsPipeName(endpoint.path)
     when defined(windows):
       # Windows: open the pipe with read+write access. ERROR_PIPE_BUSY means
       # the daemon IS there and another client took the one instance it had
@@ -2012,8 +2188,10 @@ proc connectEndpoint*(endpoint: Endpoint;
       # impersonate it.
       let wide = newWideCString(endpoint.path)
       var handle: WinHandle = INVALID_HANDLE_VALUE
-      let deadline = getMonoTime() +
-        initDuration(milliseconds = pipeBusyBudgetMillis)
+      let budget =
+        if busyBudgetMillis >= 0: busyBudgetMillis
+        else: pipeBusyBudgetMillis
+      let deadline = getMonoTime() + initDuration(milliseconds = budget)
       while true:
         handle = createFileW(
           wide,
@@ -2031,9 +2209,10 @@ proc connectEndpoint*(endpoint: Endpoint;
           raiseLastWinError("CreateFileW failed for " & endpoint.path)
         let remaining = inMilliseconds(deadline - getMonoTime())
         if remaining <= 0:
-          raise newException(OSError, "could not open named pipe " &
+          # The pipe exists, so a daemon is serving it: busy, not absent.
+          raise newException(EndpointBusyError, "could not open named pipe " &
             endpoint.path & ": every instance stayed busy for " &
-            $pipeBusyBudgetMillis & " ms")
+            $budget & " ms")
         # Returns as soon as an instance is free (or at once if the pipe
         # has gone, which the next CreateFileW then reports).
         discard waitNamedPipeW(wide, int32(min(remaining, 250'i64)))
@@ -2043,6 +2222,10 @@ proc connectEndpoint*(endpoint: Endpoint;
       raise newException(OSError, "named-pipe endpoints are only supported on Windows")
   else:
     raise newException(OSError, "unsupported RunQuota endpoint")
+
+proc connectEndpoint*(endpoint: Endpoint;
+                      policy: RendezvousPolicy): LocalConnection =
+  connectEndpoint(endpoint, policy, busyBudgetMillis = -1)
 
 proc connectEndpoint*(endpoint: Endpoint): LocalConnection =
   ## Preserve the one-argument procedure type for callback consumers.
@@ -2332,7 +2515,7 @@ when defined(posix):
       # Darwin has the SO_ACCEPTCONN flag but does not implement it as a
       # readable option: getsockopt answers ENOPROTOOPT ("Protocol not
       # available") for every AF_UNIX socket, listening or not (measured
-      # on Darwin 25.5.0, m4). Without a way to ask that leaves the state
+      # on Darwin 25.5.0, a macOS workstation). Without a way to ask that leaves the state
       # unchanged, listen(2) is the test, and it is deliberately more
       # lenient than the Linux path:
       #   * already listening: listen(2) succeeds and only resets the
@@ -2792,13 +2975,14 @@ when defined(windows):
     if getNamedPipeClientProcessId(pipe, addr clientPid) == 0:
       return
     identity.processId = uint64(clientPid)
-    let sid = processIdUserSid(clientPid)
+    let (sid, elevated) = processIdUserSidAndElevation(clientPid)
     if sid.len == 0:
       return
     let principal = sidPrincipal(sid)
     identity.kind = peerIdentityProcess
     identity.sid = principal.principal
     identity.userId = uint64(principal.ownerId)
+    identity.elevatedAdministrator = elevated
 
 proc peerIdentity*(connection: LocalConnection): PeerIdentity =
   case connection.kind
@@ -3057,12 +3241,53 @@ when defined(posix):
     ## reads end of input instead of waiting forever for the missing tail.
     discard posix.shutdown(socket.getFd(), SHUT_RDWR)
 
-proc sendFrame*(connection: var LocalConnection; frame: string;
-                frameDiagnostic: var Diagnostic; timeoutMs = 0): bool =
-  ## Positive timeouts bound the entire POSIX socket write. Zero retains
-  ## blocking writes. Windows named-pipe writes remain synchronous/unbounded.
-  ## After failure, discard the connection. A POSIX timeout after a partial
-  ## frame shuts the socket down so neither end can reuse the broken stream.
+type
+  FrameWriteOutcome* = enum
+    ## How a ``writeFrame`` ended. The cases differ in what is left of the
+    ## connection, which is what a caller needs to decide whether it may go
+    ## on using it.
+    frameWritten
+      ## The whole frame was handed to the kernel.
+    frameWriteTimedOutUnsent
+      ## The bound ran out before ANY byte of the frame was sent: the peer
+      ## was not draining the socket. The stream is still at a frame
+      ## boundary and the connection is intact; the frame was simply not
+      ## sent, and the caller may send it (or another) later. Only a
+      ## caller that has nothing to lose by asking again should treat this
+      ## as anything but a failure: a peer that stays this slow is silent,
+      ## and silence needs a bound of its own.
+    frameWriteTimedOutPartial
+      ## The bound ran out after part of the frame was sent. The stream can
+      ## no longer be framed, so the socket has been shut down in both
+      ## directions; discard the connection.
+    frameWritePeerClosed
+      ## The peer closed the connection during the write.
+
+proc frameWriteTimeoutDiagnostic(outcome: FrameWriteOutcome;
+                                 timeoutMs: int): Diagnostic =
+  ## Both timeouts keep the historical "RQSP frame write timed out" prefix
+  ## (callers and logs match it), name the bound that ran out, and say in
+  ## the detail what was left of the connection.
+  let message = "RQSP frame write timed out after " & $timeoutMs & " ms"
+  case outcome
+  of frameWriteTimedOutUnsent:
+    diagnostic(diagProtocol, message,
+      "nothing was sent; the connection is intact")
+  else:
+    diagnostic(diagProtocol, message,
+      "part of the frame was sent; the connection was shut down")
+
+proc writeFrame*(connection: var LocalConnection; frame: string;
+                 frameDiagnostic: var Diagnostic;
+                 timeoutMs = 0): FrameWriteOutcome =
+  ## Writes one whole frame. Positive timeouts bound the entire POSIX socket
+  ## write. Zero retains blocking writes. Windows named-pipe writes remain
+  ## synchronous/unbounded. OS failures raise.
+  ##
+  ## The outcome says what is left of the connection (``FrameWriteOutcome``):
+  ## after ``frameWriteTimedOutUnsent`` it may be reused, after any other
+  ## failure it must be discarded. A POSIX timeout after a partial frame shuts
+  ## the socket down so neither end can reuse the broken stream.
   frameDiagnostic = okDiagnostic()
   case connection.kind
   of endpointUnixSocket:
@@ -3086,17 +3311,23 @@ proc sendFrame*(connection: var LocalConnection; frame: string;
         while offset < frame.len:
           let remainingMs = deadline.remainingMs
           if remainingMs <= 0:
+            result =
+              if offset > 0: frameWriteTimedOutPartial
+              else: frameWriteTimedOutUnsent
             if offset > 0:
               connection.socket.poisonAfterPartialWrite()
-            frameDiagnostic = diagnostic(diagProtocol, "RQSP frame write timed out")
-            return false
+            frameDiagnostic = frameWriteTimeoutDiagnostic(result, timeoutMs)
+            return
           var fds = TPollfd(fd: cint(connection.socket.getFd()), events: POLLOUT)
           let ready = poll(addr fds, Tnfds(1), cint(remainingMs))
           if ready == 0:
+            result =
+              if offset > 0: frameWriteTimedOutPartial
+              else: frameWriteTimedOutUnsent
             if offset > 0:
               connection.socket.poisonAfterPartialWrite()
-            frameDiagnostic = diagnostic(diagProtocol, "RQSP frame write timed out")
-            return false
+            frameDiagnostic = frameWriteTimeoutDiagnostic(result, timeoutMs)
+            return
           if ready < 0:
             let error = osLastError()
             if error == OSErrorCode(EINTR):
@@ -3124,9 +3355,9 @@ proc sendFrame*(connection: var LocalConnection; frame: string;
             raiseOSError(error)
           if sent == 0:
             frameDiagnostic = diagnostic(diagProtocol, "RQSP connection closed during write")
-            return false
+            return frameWritePeerClosed
           offset += sent
-        return true
+        return frameWritten
     connection.socket.send(frame, flags = {})
   of endpointNamedPipe:
     when defined(windows):
@@ -3136,7 +3367,15 @@ proc sendFrame*(connection: var LocalConnection; frame: string;
       raise newException(OSError, "named-pipe send is only supported on Windows")
   else:
     raise newException(OSError, "unsupported RunQuota connection")
-  true
+  frameWritten
+
+proc sendFrame*(connection: var LocalConnection; frame: string;
+                frameDiagnostic: var Diagnostic; timeoutMs = 0): bool =
+  ## ``writeFrame`` for callers that only need to know whether the frame was
+  ## written: false on any failure, after which the connection should be
+  ## discarded. A caller that can go on after a write that timed out with
+  ## nothing sent uses ``writeFrame`` instead.
+  connection.writeFrame(frame, frameDiagnostic, timeoutMs) == frameWritten
 
 proc sendFrame*(connection: var LocalConnection; frame: string; timeoutMs = 0) =
   ## Convenience form for callers that use exceptions for transport failures.

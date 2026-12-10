@@ -21,7 +21,7 @@ type
 
   CaptureCompleteness* = enum
     ## Per-run and per-row honesty about whether the observation window is
-    ## whole (OS-2). ``ccDegraded`` means observations were lost.
+    ## whole. ``ccDegraded`` means observations were lost.
     ##
     ## HERE RATHER THAN IN THE STORE LIBRARY, and the move is load-bearing
     ## rather than tidiness. A standalone client — one running with no

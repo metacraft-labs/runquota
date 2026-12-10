@@ -40,11 +40,16 @@
 ## `runquota run` or another supervising client), the lease is a SUB-LEASE of
 ## that parent: its slots come out of the parent's grant and never from the
 ## host ledger, so a nested tool cannot queue on the host behind its own
-## parent. Inside a bridge the jobserver itself is the nesting mechanism: the
+## parent. Against a daemon that predates sub-leases it exits 1 unrun and
+## names the upgrade, rather than queue on the host behind that parent.
+## Inside a bridge the jobserver itself is the nesting mechanism: the
 ## bridge removes `RUNQUOTA_PARENT_LEASE` from its command's environment (its
 ## whole width is already out as tokens), and a `runquota jobserver` started
 ## inside another bridge's tree joins that bridge's jobserver, as a recursive
-## make joins its parent's.
+## make joins its parent's. A `runquota run` or `runquota acquire` started
+## there takes its width from the bridge's tokens too, and reports itself
+## under the bridge's lease, which the bridge exports for that alone as
+## `RUNQUOTA_BRIDGE_LEASE` (`bridge_join`).
 ##
 ## A MOVING WIDTH. Against a daemon that negotiates widths, a host lease is
 ## one request for the range MIN..PREF, declared resizable: the daemon may
@@ -56,6 +61,86 @@
 ## them. A token a running process holds is never taken and no process is
 ## signalled; while a narrowing is owed the bridge waits on the FIFO, so it
 ## is a reader of each returned token like the tool's own.
+##
+## GIVING UNUSED WIDTH BACK (`SelfNarrowing`). The grant is the widest width
+## that is free, so a command that never reads a token -- a single-threaded
+## step under a `1:8` bridge -- would otherwise hold a whole idle host from
+## other work: four such bridges on 8 CPUs ran one after another. Against a
+## daemon that lets a lease's holder lower its own target (protocol minor
+## `ClientNarrowMinor`, `supportsClientNarrowing`), a host lease's bridge
+## therefore:
+##   - narrows itself, while at least half of its tokens have sat unused in
+##     the FIFO for one `ResizePollMillis`, to its minimum plus the tokens in
+##     use (`narrowTo`). Only the target moves at once; the charge follows
+##     the width reported as the idle tokens are read back, so the freed
+##     slots go to waiting work in that report's admission pass. A token a
+##     running process holds is never taken, and the new target becomes the
+##     lease's floor;
+##   - asks to grow back to its preferred width (`requestGrow`) when every
+##     token is out and a reader has been waiting for one for one
+##     `ResizePollMillis`. What it regains that way is lent: the daemon may
+##     narrow it back to the floor when other work waits. Once it has, the
+##     bridge may ask again (still under the backoff below).
+## A sub-lease cannot narrow itself (its width is its parent's), and against
+## an older daemon nothing changes: the lease keeps its target until the
+## daemon narrows it. "A reader waiting" (`demandSeen`) is observed on
+## Linux (`ReaderWatch`, through `/proc`). macOS offers no way to see
+## it, so there every token being out for the poll counts as a waiting
+## reader. Neither guess is certain (ninja holds the FIFO open and sleeps in
+## `ppoll` while it wants no token), so growth backs off everywhere
+## (`GrowBackoff`): after a grow whose tokens were narrowed back unused, the
+## next waits twice as long as the last, from one poll up to
+## `MaxGrowBackoffMillis`, and the wait resets only once the command takes a
+## token from a grow -- holds more than it held when the grow was asked. A
+## granted grow's tokens are not narrowed back within a grace
+## (`growGraceMillis`) that grows with that wait, from one poll up to the
+## same cap: ninja takes a token only when one of its jobs ends. The reader
+## check runs only while a grow could be asked, at most once per poll. It
+## reads the wait channels of the processes known to hold the FIFO, and
+## walks the command's tree for them only every `HolderRebuildMillis`
+## (backing off to `MaxHolderRebuildMillis` while none does); a holder seen
+## waiting between walks counts only once it is checked to be the same
+## process, still holding the FIFO. When the tree cannot be read (no
+## `children` files, a live process whose descriptors are hidden, or a
+## holder asleep where its wait channel cannot be read) the bridge stops
+## narrowing and asks for its preferred width back. A zombie, or a process
+## that has given up its memory map on its way out, holds nothing and does
+## not count as hidden -- once every thread of it has; a process whose main
+## thread alone has exited (`pthread_exit`) is read through its live
+## threads (`holdsFile`), whether its leader's own descriptor directory
+## could not be opened or, as root, opened empty. Where the bridge is the
+## reaper of what its command orphans, the orphans are walked too; where it
+## leads its own group (job control) and is not their reaper, a jobserver
+## client that leaves the command's tree by a double fork is not seen, and
+## under such a command the bridge may stay narrowed.
+##
+## A NESTED SUPERVISING CLIENT ASKS (`openGrowRequests`). While a grow
+## request could change anything (`growRequestsUseful`: the bridge narrowed
+## itself since it last asked to grow, and is below its preferred width), a
+## FIFO named `jobserver_env.GrowRequestName` sits beside the token FIFO. A
+## nested `runquota run` or `runquota acquire` that could not collect the
+## width it wanted writes one byte into it and waits a little longer
+## (`bridge_join.GrowAnswerMillis`); the bridge asks to grow at once on such
+## a request, without the second look and the backoff guessed demand needs.
+## The client starts within about one resize poll whatever it got, so it was
+## gone before guessed demand was ever acted on, and after any idle gap a
+## CI step's nested runs ran at width 1. RunQuota grows a lease toward the
+## width it was last asked to grow to whenever CPU is free, and only the
+## lease's own narrowing lowers that width, so at any other time the FIFO is
+## withdrawn: a request would cost the client two polls and change nothing.
+## Requests are read at every turn (`growRequestsThisTurn`), and dropped
+## while the tokens are still on their way to the target in force.
+##
+## Narrowing gives back CPU only: the memory reserved at the grant stays
+## charged. A narrowing takes the idle tokens out of the FIFO before it
+## lowers the target, to what is then still served. A narrowing the daemon
+## clamped (to what the lease's sub-leases hold) is not asked for again
+## while the target stays where it was clamped.
+## A daemon lost while narrowed gets the tokens the bridge withheld by its
+## own narrowing written back, up to the grant; a target the daemon set is
+## kept, also when it lowered the target after one of those narrowings
+## (`noteDaemonTarget`). Elsewhere the bridge does not narrow, because a narrowed make it
+## could not see waiting would stay at its minimum for the rest of its run.
 ##
 ## WHO DOES JOB CONTROL (`leadsItsGroup`). A bridge that leads its own
 ## process group -- a job-control shell made it a job, or a supervisor
@@ -141,12 +226,11 @@ when defined(macosx):
   import runquota_host_macos
 import runquota_protocol
 import runquota_cli_support/run_command
+import runquota_cli_support/jobserver_env
+
+export jobserver_env
 
 const
-  JobserverFifoEnvVar* = "RUNQUOTA_JOBSERVER_FIFO"
-    ## Exported to the command: the bridge's FIFO. A nested
-    ## `runquota jobserver` that finds it, and finds `MAKEFLAGS` still naming
-    ## it, joins this jobserver instead of taking a lease of its own.
   JobserverTreeEnvVar* = "RUNQUOTA_JOBSERVER_TREE"
     ## Exported to the command: the FIFO paths of every bridge the command
     ## runs under, outermost first, ':'-separated. A nested bridge appends
@@ -163,17 +247,36 @@ const
     ## Test-only: "1" makes the bridge skip its guard process, the state a
     ## failed fork of it leaves (no test can fail that one fork alone). Said
     ## on stderr when applied.
+  NoMemoryPerSlotTestVar = "RUNQUOTA_TEST_NO_MEMORY_PER_SLOT"
+    ## Test-only: "1" makes the bridge treat the daemon as one between
+    ## `NegotiatedWidthsMinor` and `MemoryPerSlotMinor`: the range goes out
+    ## with the preferred width's total, as such a daemon is sent it, so the
+    ## ladder that follows its refusal can be tested against the current
+    ## daemon (no test can start a daemon of an older minor). Said on stderr
+    ## when applied.
   MarkRunningDelayTestVar = "RUNQUOTA_TEST_MARK_RUNNING_DELAY_MS"
     ## Test-only: milliseconds the bridge waits, once the command runs and
     ## holds the terminal, before telling the daemon it runs -- the window in
     ## which a test can lose the daemon at exactly that point. Clamped to
     ## `MaxMarkRunningDelayMillis`; said on stderr when applied.
   MaxMarkRunningDelayMillis = 10_000
+  GuessDemandTestVar = "RUNQUOTA_TEST_GUESS_DEMAND"
+    ## Test-only: "1" makes a Linux bridge guess demand as a macOS bridge
+    ## does (every token out for a poll), so the macOS rule can be driven
+    ## where it can be tested. Said on stderr when applied.
+  AssumeDaemonMinorTestVar = "RUNQUOTA_TEST_ASSUME_DAEMON_MINOR"
+    ## Test-only: a protocol minor the bridge takes the daemon to be at when
+    ## it decides whether it may narrow itself, applied only when lower than
+    ## the daemon's own -- so a test can show that against a daemon older
+    ## than client-initiated narrowing nothing changes. Said on stderr when
+    ## applied.
   DefaultMemoryPerSlot* = 512'u64 * 1024'u64 * 1024'u64
     ## What a host lease reserves per granted slot when `--mem` is not
     ## given. A nominal figure: the bridge cannot know the tool's footprint,
     ## and the daemon's learned estimate under the stats key raises it once
     ## the key has history.
+    ## Sent per slot (`withMemoryPerSlot`) to a daemon that reads it so, which
+    ## then fits the range against memory as it does against CPU.
   TokenByte = '+'
     ## GNU make writes `+`; clients hand back whatever byte they read, so
     ## the value only matters for being one byte.
@@ -262,22 +365,6 @@ proc bridgeMakeflags*(inherited: string; slots: int; fifoPath: string):
       kept.add word
   result = (if kept.len > 0: " " & kept.join(" ") else: "")
   result.add " -j" & $max(1, slots) & " --jobserver-auth=fifo:" & fifoPath
-
-proc fifoNamedByMakeflags*(makeflags: string): string =
-  ## The FIFO a `MAKEFLAGS` names (its last `--jobserver-auth=fifo:` word,
-  ## which is the one make itself honours), or "".
-  for word in makeflags.splitWhitespace():
-    const prefix = "--jobserver-auth=fifo:"
-    if word.startsWith(prefix):
-      result = word[prefix.len .. ^1]
-
-proc joinsInheritedBridge*(makeflags, bridgeFifo: string): bool =
-  ## Whether this process runs inside another bridge's jobserver: the
-  ## bridge's marker names a FIFO and the `MAKEFLAGS` the tools below it
-  ## pass on still names the same one. A marker alone is not enough -- a
-  ## tool in between may have started its own jobserver, and then that one
-  ## is what this process's implicit token belongs to.
-  bridgeFifo.len > 0 and fifoNamedByMakeflags(makeflags) == bridgeFifo
 
 proc bridgeMakeflagsWindows*(inherited: string; slots: int; semName: string):
     string =
@@ -423,7 +510,16 @@ type
     dir*: string
     path*: string
     fd*: cint
+      ## Read-write: tokens are written and withheld through it, and it
+      ## keeps the FIFO open between the command's readers.
+    countFd*: cint
+      ## Read-only, never read from: what `idleTokens` counts through.
+      ## XNU answers FIONREAD on a read-write FIFO descriptor with the
+      ## write side's count, always 0 (`idleTokens`).
     served*: int
+    growOpen*: bool
+      ## Whether the grow-request FIFO (`openGrowRequests`) is in place.
+    growFd: cint ## its read end, while `growOpen`
 
 when defined(posix):
   proc mkdtemp(pattern: cstring): cstring {.importc, header: "<stdlib.h>".}
@@ -432,7 +528,8 @@ when defined(posix):
     ## A fresh FIFO holding `tokens` bytes, in a fresh 0700 directory under
     ## the temporary directory, opened read-write and close-on-exec by this
     ## process. The command opens it by path; this descriptor is what keeps
-    ## the tokens alive between their readers.
+    ## the tokens alive between their readers. A second, read-only
+    ## descriptor (`countFd`) is opened only to count the idle tokens.
     var pattern = getTempDir() / "runquota-js.XXXXXX"
     let made = mkdtemp(pattern.cstring)
     if made.isNil:
@@ -441,6 +538,7 @@ when defined(posix):
     result.dir = $made
     result.path = result.dir / "fifo"
     result.fd = -1
+    result.countFd = -1
     if mkfifo(result.path.cstring, Mode(0o600)) != 0:
       let reason = $strerror(errno)
       discard rmdir(result.dir.cstring)
@@ -453,12 +551,25 @@ when defined(posix):
       discard unlink(result.path.cstring)
       discard rmdir(result.dir.cstring)
       raise newException(OSError, "cannot open the jobserver FIFO: " & reason)
+    # A non-blocking read-only open of a FIFO returns at once on Linux and
+    # on macOS, writer or not (POSIX open(2), O_NONBLOCK). It never waits
+    # for a writer.
+    result.countFd = posix.open(result.path.cstring,
+      O_RDONLY or O_NONBLOCK or O_CLOEXEC)
+    if result.countFd < 0:
+      let reason = $strerror(errno)
+      discard posix.close(result.fd)
+      discard unlink(result.path.cstring)
+      discard rmdir(result.dir.cstring)
+      raise newException(OSError, "cannot open the jobserver FIFO for " &
+        "counting: " & reason)
     if tokens > 0:
       let bytes = repeat(TokenByte, tokens)
       # A FIFO's buffer is at least PIPE_BUF (4 KiB) and a grant is far
       # narrower than that, so one write puts every token in at once.
       if posix.write(result.fd, bytes.cstring, bytes.len) != bytes.len:
         let reason = $strerror(errno)
+        discard posix.close(result.countFd)
         discard posix.close(result.fd)
         discard unlink(result.path.cstring)
         discard rmdir(result.dir.cstring)
@@ -475,9 +586,64 @@ when defined(posix):
       if got <= 0: break
       result += got
 
+  proc openGrowRequests*(fifo: var JobserverFifo): bool =
+    ## Puts the grow-request FIFO (`jobserver_env.growRequestPath`) beside
+    ## the token FIFO, opened read-write (so a client's write never fails
+    ## for want of a reader) and non-blocking. A nested supervising client
+    ## that finds it writes one byte there when it could not collect the
+    ## tokens it wanted, and the bridge asks to grow at once
+    ## (`takeGrowRequests`). False when it cannot be made: clients then
+    ## start with what they got, as at a bridge that never narrowed.
+    if fifo.growOpen:
+      return true
+    if fifo.path.len == 0:
+      return false
+    let path = growRequestPath(fifo.path)
+    if mkfifo(path.cstring, Mode(0o600)) != 0 and errno != EEXIST:
+      return false
+    let fd = posix.open(path.cstring, O_RDWR or O_NONBLOCK or O_CLOEXEC)
+    if fd < 0:
+      discard unlink(path.cstring)
+      return false
+    var info: Stat
+    if fstat(fd, info) != 0 or not S_ISFIFO(info.st_mode):
+      discard posix.close(fd)
+      return false
+    fifo.growFd = fd
+    fifo.growOpen = true
+    true
+
+  proc closeGrowRequests*(fifo: var JobserverFifo) =
+    ## Removes the grow-request FIFO: unlinked first, so a client that
+    ## looks for it from now on finds none and starts with what it got.
+    ## A request written just before is dropped with it, which costs that
+    ## client only its short wait. Idempotent.
+    if not fifo.growOpen:
+      return
+    if fifo.path.len > 0:
+      discard unlink(growRequestPath(fifo.path).cstring)
+    discard posix.close(fifo.growFd)
+    fifo.growOpen = false
+
+  proc takeGrowRequests*(fifo: var JobserverFifo): int =
+    ## How many requests to grow nested clients have written since the last
+    ## call, read out so each is answered once. 0 while there is no
+    ## grow-request FIFO.
+    if not fifo.growOpen:
+      return 0
+    var buffer: array[64, char]
+    while true:
+      let got = posix.read(fifo.growFd, addr buffer[0], buffer.len)
+      if got <= 0: break
+      result += got
+
   proc closeJobserverFifo*(fifo: var JobserverFifo) =
     ## Removes the FIFO and its directory. A process that still has the
     ## FIFO open keeps its descriptor, but no new one can find it.
+    fifo.closeGrowRequests()
+    if fifo.countFd >= 0:
+      discard posix.close(fifo.countFd)
+      fifo.countFd = -1
     if fifo.fd >= 0:
       discard posix.close(fifo.fd)
       fifo.fd = -1
@@ -520,6 +686,73 @@ when defined(posix):
     if got > 0:
       fifo.served -= got
       result = got
+
+  var FIONREAD {.importc, header: "<sys/ioctl.h>".}: culong
+  proc ioctlCount(fd: cint; request: culong; count: ptr cint): cint {.
+    importc: "ioctl", header: "<sys/ioctl.h>".}
+
+  proc idleTokens*(fifo: JobserverFifo): int =
+    ## How many tokens sit in the FIFO unused right now, without taking any:
+    ## the bytes waiting to be read (`FIONREAD`), asked of the READ-ONLY
+    ## `countFd`. Linux answers any FIFO descriptor. XNU answers one opened
+    ## read-write twice, first with the read side's count and then,
+    ## overwriting it, with the write side's, which is always 0
+    ## (`fifo_ioctl`:
+    ## https://github.com/apple-oss-distributions/xnu/blob/main/bsd/miscfs/fifofs/fifo_vnops.c).
+    ## `fstat`'s `st_size` is no substitute: both kernels report 0 for a
+    ## FIFO. 0 when the count cannot be had, which reads as "all in use":
+    ## it never narrows, and a grow request still needs a reader seen
+    ## waiting.
+    var count: cint = 0
+    if fifo.countFd < 0 or
+        ioctlCount(fifo.countFd, FIONREAD, addr count) != 0:
+      return 0
+    max(0, int(count))
+
+  proc settleTokens*(fifo: var JobserverFifo; target: int) =
+    ## Brings the tokens in circulation to `target` slots (the implicit one
+    ## and `target - 1` served) as far as can be done now: the missing ones
+    ## written at once, the ones owed taken from those back in the FIFO
+    ## without waiting. Run after every resize request, answered or failed,
+    ## so a clamp or a refusal puts back what was taken out for it.
+    let owed = fifo.served + 1 - target
+    if owed > 0:
+      discard fifo.withholdTokens(owed)
+    elif owed < 0:
+      discard fifo.issueTokens(-owed)
+
+  type NarrowOutcome* = object
+    withheld*: int ## idle tokens taken out of the FIFO for the narrowing
+    asked*: int ## the target asked for; 0 when nothing was asked
+    inForce*: int ## the target in force after the answer
+
+  proc narrowIdleOut*(fifo: var JobserverFifo; target, slots: int;
+                      ask: proc (asked: int): int): NarrowOutcome =
+    ## A narrowing from `target` to `slots`, IN THIS ORDER: the idle tokens
+    ## are read out of the FIFO first, and only then is the narrowing asked
+    ## (`ask`, the daemon's `LeaseNarrow`, answering the target in force)
+    ## for what is still served. `slots` was worked out from an idle count
+    ## read a moment ago; a reader that took one of those tokens since would
+    ## otherwise leave the target below what the command holds, a token
+    ## owed, and no grow can be asked while one is. Nothing read out,
+    ## nothing asked: `inForce` is then `target`. `ask` may raise; the
+    ## tokens read out stay withheld, and the caller's `settleTokens` to the
+    ## target in force puts them back.
+    result.withheld = fifo.withholdTokens(target - slots)
+    result.inForce = target
+    if result.withheld <= 0:
+      result.withheld = 0
+      return
+    result.asked = fifo.served + 1
+    result.inForce = ask(result.asked)
+
+  proc growRequestsThisTurn*(fifo: var JobserverFifo; settled: bool): bool =
+    ## Whether a nested client asked to grow since the last turn. Read at
+    ## EVERY turn of the bridge's loop, so requests never pile up; those
+    ## read while the tokens are not yet `settled` at the target in force
+    ## (a token owed, or one to issue) are dropped rather than kept as
+    ## stale demand for a later turn, where they would skip the backoff.
+    fifo.takeGrowRequests() > 0 and settled
 
 # ---------------------------------------------------------------------------
 # The semaphore (Windows)
@@ -650,6 +883,18 @@ proc slotsForTarget*(targetMilli: uint32): int =
   ## too many would run a job nothing reserved), never fewer than one (the
   ## command's own implicit token is not the bridge's to take).
   max(1, int(targetMilli div 1000'u32))
+
+proc idleEnoughToNarrow*(tokens, idle: int): bool =
+  ## Whether enough of a bridge's `tokens` (those it serves, the implicit one
+  ## not counted) sit unused in its FIFO (`idle`) for it to give width back:
+  ## at least half of them, and at least one.
+  idle > 0 and idle * 2 >= tokens
+
+proc narrowedSlots*(minSlots, tokens, idle: int): int =
+  ## The width a bridge narrows itself to: its minimum plus the tokens its
+  ## command holds (served but not in the FIFO). The command's implicit token
+  ## is part of the minimum, which is never below one.
+  max(1, minSlots) + max(0, tokens - idle)
 
 # ---------------------------------------------------------------------------
 # Signals, the terminal, and what the command leaves behind
@@ -1298,68 +1543,157 @@ proc acquireBridgeLease(session: var RunQuotaSession;
                         describeFailure: proc(message: string;
                           last: Diagnostic): string;
                         lease: var RunQuotaLease; resizable: var bool;
-                        error: var string;
+                        preferredSlots: var int; error: var string;
+                        implicitOnly: var bool;
                         notice: QueueNotice = nil): bool =
   ## A sub-lease of the inherited parent when there is a usable one, else a
   ## host lease: one resizable request for the range when the daemon
   ## negotiates widths, otherwise negotiated down the same ladder as
-  ## `runquota run`'s.
+  ## `runquota run`'s. Under a parent and a daemon that predates
+  ## sub-leases, neither: false, with `error` naming the upgrade. Under a
+  ## hidden bridge whose lease cannot hold one slot (`denied`): false with
+  ## `implicitOnly` set, and the caller runs the command on its implicit
+  ## token, as under a nearer jobserver. `preferredSlots` receives the
+  ## preferred width asked for: the width a narrowed bridge grows back
+  ## towards.
   let label = "jobserver " & extractFilename(options.command[0])
   let preferred = preferredWidthFor(RunOptions(minWidth: options.minWidth,
-    preferredWidth: options.preferredWidth), statsKey)
-  let parent = parentLeaseFromEnvironment()
+    preferredWidth: options.preferredWidth))
+  preferredSlots = preferred
+  var parent = parentLeaseFromEnvironment()
+  var hidden = false
+  when defined(posix):
+    # A BRIDGE WHOSE FIFO THIS PROCESS CANNOT SEE (its marker names a path
+    # that is gone): a sub-lease of the bridge's lease first, as a nested
+    # `run` takes one (`bridge_join.hiddenBridgeParent`); the host only
+    # when the daemon says that lease is not live.
+    if parent.isNone and inheritedJobserver().markerGone:
+      parent = bridgeLeaseFromEnvironment()
+      hidden = parent.isSome
+  let parentVar = if hidden: BridgeLeaseEnvVar else: ParentLeaseEnvVar
   if parent.isSome and client.supportsSubLeases():
     try:
+      # MIN clamped to the parent's grant when its supervisor said what
+      # that was; the daemon fits the grant into the range. Under a hidden
+      # bridge, the implicit token only (one slot, no memory), whatever
+      # `--width` and `--mem` say, as a nested `run` asks there: the
+      # bridge's width is already out as tokens.
+      let minMilli =
+        if hidden: 1000'u32
+        else: clampMinToParent(uint32(options.minWidth) * 1000'u32)
+      let preferredMilli =
+        if hidden: 1000'u32
+        else: max(minMilli, uint32(preferred) * 1000'u32)
+      # Inside the parent's reservation unless the caller says otherwise,
+      # and an explicit `--mem` clamped to what the parent has free, by the
+      # daemon (to its total, by this client, against an older daemon;
+      # `subLeaseMemory`), with a one-line notice: a lease's memory is a
+      # reservation, not a limit, and the host already admitted the parent.
+      let memory = client.subLeaseMemory(
+        if options.memoryGiven and not hidden: options.memoryBytes
+        else: 0'u64)
       lease = session.requestSubLeaseWaiting(parent.get(), label, statsKey,
-        milliCpu(uint32(options.minWidth) * 1000'u32),
-        milliCpu(uint32(preferred) * 1000'u32),
-        # Inside the parent's reservation unless the caller says otherwise.
-        bytes(if options.memoryGiven: options.memoryBytes else: 0'u64),
+        milliCpu(minMilli), milliCpu(preferredMilli), bytes(memory.bytes),
         whileQueued = notice.hookFor("a sub-lease of lease " &
-          $parent.get().value & " (width " & widthText(options.minWidth,
-          preferred) & ", memory " &
-          (if options.memoryGiven: formatBinaryBytes(options.memoryBytes)
-           else: "within the parent's") & ")"))
+          $parent.get() & (if hidden:
+            " (1000m, no memory: the implicit token of a bridge whose " &
+              "FIFO this process cannot see)"
+          else:
+            " (width " & widthText(options.minWidth, preferred) &
+              ", memory " &
+              (if not options.memoryGiven: "within the parent's"
+               elif memory.clampable:
+                 "up to " & formatBinaryBytes(memory.bytes) &
+                   " of what the parent has free"
+               else: formatBinaryBytes(memory.bytes)) & ")")),
+        memoryClampable = memory.clampable)
+      # Only once the clamped sub-lease is held, naming what was granted:
+      # an unusable parent sends the bridge to a host lease with the memory
+      # asked for, and the notice would then be false.
+      let memoryNotice = memory.memoryClampNotice(
+        lease.resources.memory.value, $parent.get())
+      if memoryNotice.len > 0:
+        say("runquota jobserver: " & memoryNotice)
       if options.verbose:
         say("runquota jobserver: sub-lease " & $lease.id.value &
-          " of parent lease " & $parent.get().value)
+          " of parent lease " & $parent.get())
       return true
     except RunQuotaClientError as refusal:
       if client.lastDiagnostic.code != diagInvalidArgument:
         error = describeFailure(refusal.msg, client.lastDiagnostic)
+        if hidden:
+          # A HIDDEN BRIDGE WHOSE LEASE CANNOT HOLD ONE SLOT: a client that
+          # saw its FIFO would run on its implicit token, so this one does
+          # too, never asking the host. One line, as `run` and `acquire`
+          # say it.
+          implicitOnly = true
+          error = parentVar & "=" & $parent.get() & " cannot hold one " &
+            "slot (" & refusal.msg & "); running the command on the " &
+            "implicit token"
         return false
       # THE PARENT IS UNUSABLE -- stale, ended, or another user's. There is
       # nothing to wait behind, so the host is the right place to ask; a
       # leftover variable must not make the command unrunnable.
-      say("runquota jobserver: " & ParentLeaseEnvVar & "=" &
-        $parent.get().value & " cannot be used (" & refusal.msg &
+      say("runquota jobserver: " & parentVar & "=" &
+        $parent.get() & " cannot be used (" & refusal.msg &
         "); taking a host lease")
   elif parent.isSome:
-    say("runquota jobserver: the daemon predates sub-leases; " &
-      "taking a host lease although " & ParentLeaseEnvVar & " is set")
+    # NEVER A HOST LEASE UNDER A PARENT: it would wait behind the parent's
+    # own reservation. The caller says this and exits 1 unrun.
+    error = client.subLeaseUpgradeRefusal(parent.get())
+    return false
   var lastError = ""
   if client.supportsNegotiatedWidths():
     # ONE REQUEST FOR THE RANGE, RESIZABLE: the daemon grants the widest
     # width that is free and moves it while the command runs; the ladder
     # below is for a daemon that can only grant one value whole.
+    #
+    # THE DEFAULT MEMORY IS PER SLOT. Sent as one total for the preferred
+    # width, a range is judged against that total, so a budget that holds
+    # the minimum's memory but not the preferred width's refuses the whole
+    # range. A daemon at `MemoryPerSlotMinor` reads it per slot and fits the
+    # range against memory as it does against CPU. An older one gets the
+    # preferred width's total, and the ladder after a refusal.
+    let olderTest = getEnv(NoMemoryPerSlotTestVar) == "1"
+    if olderTest:
+      say("runquota jobserver: " & NoMemoryPerSlotTestVar &
+        "=1 applied: the range is sent as one total")
+    let perSlot = not options.memoryGiven and not olderTest and
+      client.supportsMemoryPerSlot()
     var request = resourceRequest(label,
       milliCpu(uint32(preferred) * 1000'u32),
       bytes(options.hostMemoryFor(preferred))).withWidthRange(
         milliCpu(uint32(options.minWidth) * 1000'u32),
         milliCpu(uint32(preferred) * 1000'u32), resizable = true)
+    if perSlot:
+      request = request.withMemoryPerSlot(bytes(DefaultMemoryPerSlot))
     request.commandStatsId = statsKey
+    let memoryText =
+      if perSlot: formatBinaryBytes(DefaultMemoryPerSlot) & " per slot"
+      else: formatBinaryBytes(options.hostMemoryFor(preferred))
     try:
       lease = session.requestLeaseWaiting(request,
         whileQueued = notice.hookFor("a lease (width " &
           widthText(options.minWidth, preferred) & ", memory " &
-          formatBinaryBytes(options.hostMemoryFor(preferred)) & ")"))
+          memoryText & ")"))
       resizable = true
       return true
     except RunQuotaClientError as refusal:
-      error = "no lease at width " & $options.minWidth & " or above: " &
-        describeFailure(refusal.msg, client.lastDiagnostic)
-      return false
+      lastError = describeFailure(refusal.msg, client.lastDiagnostic)
+      if perSlot or options.memoryGiven or preferred == options.minWidth:
+        # Nothing narrower would be judged differently.
+        error = "no lease at width " & $options.minWidth & " or above: " &
+          lastError
+        return false
+      # An older daemon judged the whole range at the preferred width's
+      # memory: each narrower width, with its own memory, may still fit.
+      if options.verbose:
+        say("runquota jobserver: the range was refused (" & lastError &
+          "); trying each width down to " & $options.minWidth)
   for width in widthLadder(preferred, options.minWidth):
+    if lastError.len > 0 and width == preferred:
+      # The preferred width, with its memory, is what was just refused.
+      continue
     var request = resourceRequest(label,
       milliCpu(uint32(width) * 1000'u32),
       bytes(options.hostMemoryFor(width)))
@@ -1374,11 +1708,781 @@ proc acquireBridgeLease(session: var RunQuotaSession;
   error = "no lease at width " & $options.minWidth & " or above: " & lastError
   false
 
+when defined(linux):
+  const TokenWaitChannels = ["anon_pipe_read", "pipe_read", "pipe_wait",
+    "pipe_wait_readable", "poll_schedule_timeout", "do_select",
+    "core_sys_select", "do_sys_poll", "do_poll", "ep_poll", "do_epoll_wait"]
+    ## The kernel functions a thread sleeps in (`/proc/<pid>/task/<tid>/wchan`)
+    ## while it waits to read a pipe: a blocking `read` (`anon_pipe_read`,
+    ## which Linux 6.18.55 reports for a read blocked on a FIFO such as the
+    ## jobserver's, as well as on an anonymous pipe; `pipe_read` on older
+    ## kernels, and `pipe_wait` before Linux 5.x's `pipe_wait_readable`),
+    ## `select`/`pselect` (GNU make's jobserver wait) and `poll`/`ppoll`
+    ## (cargo's `jobserver` crate, ninja), which Linux 6.18.55 reports as
+    ## `poll_schedule_timeout` for both and older kernels as `do_select`,
+    ## `core_sys_select`, `do_sys_poll` or `do_poll`, and `epoll_wait`
+    ## (`ep_poll`, `do_epoll_wait`). Each was read from a thread blocked on
+    ## a FIFO on 6.18.55. A name may carry a compiler suffix
+    ## (`poll_schedule_timeout.constprop.0`), so only the part before the
+    ## first `.` is compared.
+  const MaxTreeProcesses = 4096
+    ## A bound on how much of the command's tree one look walks, so a fork
+    ## storm cannot make the bridge's poll arbitrarily slow.
+
+  proc readSmall(path: string): string =
+    ## A small `/proc` file, or "" when the process or thread has gone.
+    try: readFile(path) except IOError, OSError: ""
+
+  proc statFields(text: string): seq[string] =
+    ## The fields of a `/proc/<pid>/stat` (or `task/<tid>/stat`) line after
+    ## the parenthesised command name, which may itself hold spaces and `)`:
+    ## `[0]` is the state (field 3 of proc(5)), `[19]` the start time (field
+    ## 22). Empty when the file could not be read.
+    ## https://man7.org/linux/man-pages/man5/proc_pid_stat.5.html
+    let close = text.rfind(')')
+    if close < 0 or close + 2 >= text.len:
+      return @[]
+    text[close + 2 .. ^1].splitWhitespace()
+
+  proc startTimeOf(pid: string): string =
+    ## When `pid` started (ticks since boot), or "" once it has gone: with
+    ## the pid it names one process, since a reused pid starts later.
+    let fields = statFields(readSmall("/proc" / pid / "stat"))
+    if fields.len > 19: fields[19] else: ""
+
+  type ThreadWait* = enum
+    waitNo ## not asleep where a pipe reader waits (or gone)
+    waitOnPipe ## asleep where a pipe reader waits (`TokenWaitChannels`)
+    waitUnknown ## asleep, but where cannot be read
+
+  proc classifyWait*(channel, state: string): ThreadWait =
+    ## One thread's wait, from its `wchan` (`channel`) and its state letter
+    ## (`state`, field 3 of its `stat`). The kernel prints `0` both for a
+    ## thread that is not asleep and for one whose wait channel it will not
+    ## show (no kallsyms, or a ptrace access check this process fails), so a
+    ## `0` from a thread asleep (`S`, `D`) says nothing: `waitUnknown`.
+    ## https://man7.org/linux/man-pages/man5/proc_pid_wchan.5.html
+    let name = channel.strip()
+    if name.len == 0:
+      waitNo
+    elif name != "0":
+      if name.split('.')[0] in TokenWaitChannels: waitOnPipe else: waitNo
+    elif state in ["S", "D"]:
+      waitUnknown
+    else:
+      waitNo
+
+  proc holderWait(pid: string): ThreadWait =
+    ## Whether a thread of `pid` sleeps where a pipe reader waits. One read
+    ## of `wchan` per thread (and of its `stat` only when that reads `0`),
+    ## so it is asked only of processes already known to hold the FIFO.
+    result = waitNo
+    proc stateOf(task: string): string =
+      let fields = statFields(readSmall(task / "stat"))
+      if fields.len > 0: fields[0] else: ""
+    for kind, task in walkDir("/proc" / pid / "task"):
+      var channel = readSmall(task / "wchan")
+      var state = ""
+      if channel.strip() == "0":
+        # `0` is also what a thread that was running a moment ago shows. It
+        # counts as unreadable only when the thread is asleep both before
+        # and after a second read of its wait channel that still says `0`.
+        let before = stateOf(task)
+        channel = readSmall(task / "wchan")
+        let after = stateOf(task)
+        state = if before == after: after else: ""
+      case classifyWait(channel, state)
+      of waitOnPipe: return waitOnPipe
+      of waitUnknown: result = waitUnknown
+      of waitNo: discard
+
+  proc taskHasLeft(task: string): bool =
+    ## Whether the task whose procfs directory is `task` (`/proc/<pid>` for
+    ## a process's leader, `/proc/<pid>/task/<tid>` for any of its threads)
+    ## is gone, a zombie, or so far into its exit that it has given up its
+    ## memory map. Such a task can wait on nothing.
+    let fields = statFields(readSmall(task / "stat"))
+    if fields.len == 0 or fields[0] in ["Z", "X", "x"]:
+      return true
+    # A live task has a memory map, which `status` shows as `VmSize`.
+    "\nVmSize:" notin readSmall(task / "status")
+
+  type FileHold* = enum
+    holdNo ## it does not have the file open, or it has gone
+    holdYes
+    holdUnreadable ## alive, but its descriptors cannot be read
+
+  proc fdTableHolds(fdDir: string; device: Dev; inode: Ino;
+                    entries: var int): FileHold =
+    ## Whether the descriptor directory `fdDir` (`/proc/<pid>/fd`, or a
+    ## thread's `/proc/<pid>/task/<tid>/fd`) names the file `device`/`inode`;
+    ## `holdUnreadable` when the directory cannot be opened. `entries`: how
+    ## many descriptors it listed before it answered.
+    entries = 0
+    try:
+      for kind, fd in walkDir(fdDir, checkDir = true):
+        inc entries
+        var info: Stat
+        if stat(fd.cstring, info) == 0 and info.st_dev == device and
+            info.st_ino == inode:
+          return holdYes
+    except OSError:
+      return holdUnreadable
+    holdNo
+
+  proc holdsFile*(pid: string; device: Dev; inode: Ino;
+                  procRoot = "/proc"): FileHold =
+    ## Whether `pid` has the file `device`/`inode` open. Compared by identity,
+    ## not by the path a descriptor names: that path is resolved, so a FIFO
+    ## made under a symlinked temporary directory would never match its own.
+    ## A process whose `/proc/<pid>/fd` cannot be opened while it lives with
+    ## a memory map -- a non-dumpable one, or one running with another
+    ## user's credentials (a set-user-ID program) -- is `holdUnreadable`:
+    ## nothing can be said of it.
+    ##
+    ## A LEADER THAT HAS LEFT (`taskHasLeft`: a zombie, or so far into its
+    ## exit that it gave up its memory map) has no descriptor table. Its
+    ## `fd` is root's and 0500 (procfs gives a task with no memory map
+    ## root's credentials), so to this user it cannot be opened, and to
+    ## root, or a process with CAP_DAC_READ_SEARCH (a root CI container), it
+    ## opens EMPTY. Either way it says nothing about the process. The live
+    ## threads do: a process whose main thread called `pthread_exit` reads
+    ## exactly like a zombie at its leader and is alive, its other threads
+    ## holding the memory map and the table, perhaps waiting for a token.
+    ## So such a process is read through its live threads' own `fd`
+    ## directories. It is `holdNo` when every thread has left (it waits for
+    ## nothing), and `holdUnreadable` only when no live thread's table can
+    ## be read either.
+    ## https://man7.org/linux/man-pages/man3/pthread_exit.3.html
+    ##
+    ## `procRoot` is where procfs is read; tests lay out root's view there.
+    let leader = procRoot / pid
+    var entries = 0
+    result = fdTableHolds(leader / "fd", device, inode, entries)
+    if result == holdYes or (result == holdNo and entries > 0):
+      # A table was listed: the leader has one, which its threads share.
+      return
+    # Empty or unreadable. Only now is the leader's state read, so a walk
+    # over live processes with descriptors costs nothing more.
+    if not taskHasLeft(leader):
+      # A live leader: an empty table holds nothing, and an unreadable one
+      # is hidden.
+      return
+    # THE LEADER HAS LEFT. Only the live threads can say anything; each has
+    # its own `fd` directory, owned as its own memory map makes it, and
+    # threads made by `pthread_create` share one table. When every thread
+    # has left, nothing is held.
+    result = holdNo
+    for kind, task in walkDir(procRoot / pid / "task"):
+      if taskHasLeft(task):
+        continue
+      case fdTableHolds(task / "fd", device, inode, entries)
+      of holdYes: return holdYes
+      of holdUnreadable: result = holdUnreadable
+      of holdNo: discard
+
+  const
+    HolderRebuildMillis* = 1_000
+      ## How often the command's tree is walked again for processes holding
+      ## the FIFO while some do: new jobserver clients start as the build
+      ## goes on.
+    MaxHolderRebuildMillis* = 4_000
+      ## The longest the walk is put off while no process holds the FIFO
+      ## (doubling from `HolderRebuildMillis`): a command that holds none,
+      ## such as a single-threaded step, is checked rarely.
+
+  type
+    ReaderLook* = enum
+      lookNotWaiting ## no holder of the FIFO waits
+      lookWaiting ## a holder of the FIFO sleeps where a pipe reader waits
+      lookBlind ## the tree cannot be seen, so a reader could be missed
+    FifoHolder = object
+      pid: string
+      started: string ## its start time, so a reused pid is not taken for it
+    ReaderWatch* = object
+      ## The processes of a command's tree that hold the bridge's FIFO,
+      ## found by a walk of the tree that is repeated only every
+      ## `HolderRebuildMillis` (backing off to `MaxHolderRebuildMillis` while
+      ## none holds it). Between walks only the holders' threads are read,
+      ## and a holder seen waiting is checked to be the same process and to
+      ## hold the FIFO still before it counts.
+      commandPid: int
+      fifoPath: string
+      reaperPid: int
+        ## The bridge, when it is the reaper of what its command orphans
+        ## (`becomeSubreaper`), else 0. Its other children are then the
+        ## command's orphans, which the walk covers too.
+      skipPids: seq[int] ## the bridge's own helpers, never walked
+      device: Dev
+      inode: Ino
+      holders: seq[FifoHolder]
+      nextWalk: int64 ## monotonic milliseconds; 0: walk at the next look
+      walkEvery: int ## the current interval between walks
+      blind: bool
+
+  proc initReaderWatch*(commandPid: int; fifoPath: string; reaperPid = 0;
+                        skipPids: seq[int] = @[]): ReaderWatch =
+    ## A watch over `commandPid`'s tree for readers of `fifoPath`, and over
+    ## the other children of `reaperPid` (not 0 when the bridge is the
+    ## reaper of what the command orphans) but `skipPids`.
+    ReaderWatch(commandPid: commandPid, fifoPath: fifoPath,
+      reaperPid: reaperPid, skipPids: skipPids,
+      walkEvery: HolderRebuildMillis)
+
+  proc holderCount*(watch: ReaderWatch): int =
+    ## How many processes the watch knows to hold the FIFO.
+    watch.holders.len
+
+  proc walkInterval*(watch: ReaderWatch): int =
+    ## The interval, in milliseconds, until the walk after the last one.
+    watch.walkEvery
+
+  proc isBlind*(watch: ReaderWatch): bool =
+    ## Whether the last look could not see the whole tree.
+    watch.blind
+
+  proc childrenOf(pid: string): seq[string] =
+    ## The children of every thread of `pid`.
+    for kind, task in walkDir("/proc" / pid / "task"):
+      for child in readSmall(task / "children").splitWhitespace():
+        result.add child
+
+  proc noteHolder(watch: var ReaderWatch; pid: string) =
+    let started = startTimeOf(pid)
+    if started.len > 0:
+      watch.holders.add FifoHolder(pid: pid, started: started)
+
+  proc walkTree(watch: var ReaderWatch) =
+    ## Finds the processes of the command's tree that hold the FIFO, down
+    ## from the command through `/proc/<pid>/task/<tid>/children`. When the
+    ## bridge is the reaper of what its command orphans (`reaperPid`), the
+    ## walk starts from its other children too: a client that left the tree
+    ## by a double fork was re-parented there. The bridge's own helpers
+    ## (`skipPids`; its group guard is a forked helper that waits on a pipe
+    ## of its own) are never walked. A holder's file descriptors are read
+    ## from its leader's `fd` directory, which its threads share, so the walk
+    ## costs one `fd` directory per process plus one `children` file per
+    ## thread. Only when the leader has left (`pthread_exit`, see
+    ## `holdsFile`) are the `fd` directories of its live threads read
+    ## instead. Blind when the kernel has no `children` files
+    ## (`CONFIG_PROC_CHILDREN` off) or a live process's descriptors cannot be
+    ## read.
+    watch.holders.setLen(0)
+    watch.blind = false
+    var fifo: Stat
+    if stat(watch.fifoPath.cstring, fifo) != 0:
+      return
+    watch.device = fifo.st_dev
+    watch.inode = fifo.st_ino
+    let root = $watch.commandPid
+    if dirExists("/proc" / root) and
+        not fileExists("/proc" / root / "task" / root / "children"):
+      watch.blind = true
+      return
+    var pending = @[root]
+    if watch.reaperPid > 0:
+      for child in childrenOf($watch.reaperPid):
+        var pid = 0
+        try: pid = parseInt(child)
+        except ValueError: continue
+        if child != root and pid notin watch.skipPids:
+          pending.add child
+    var seen = 0
+    while pending.len > 0 and seen < MaxTreeProcesses:
+      let pid = pending.pop()
+      inc seen
+      case holdsFile(pid, watch.device, watch.inode)
+      of holdYes: watch.noteHolder(pid)
+      of holdUnreadable: watch.blind = true
+      of holdNo: discard
+      for child in childrenOf(pid):
+        pending.add child
+
+  proc stillHolds(watch: ReaderWatch; holder: FifoHolder): bool =
+    ## Whether a holder found earlier is the same process (same start time)
+    ## and still has the FIFO open: between walks a holder may have closed
+    ## it, or ended and its pid been given to an unrelated process.
+    startTimeOf(holder.pid) == holder.started and
+      holdsFile(holder.pid, watch.device, watch.inode) == holdYes
+
+  proc look*(watch: var ReaderWatch; nowMillis: int64): ReaderLook =
+    ## Whether a process of the command's tree waits to read a token: it has
+    ## the bridge's FIFO open and one of its threads sleeps where a pipe
+    ## reader waits (`TokenWaitChannels`). A process that holds the FIFO and
+    ## waits on something else in the same `select` or `poll` reads as
+    ## waiting too -- ninja does, while it wants no token -- which is why
+    ## growth backs off (`GrowBackoff`). Blind when a holder sleeps where its
+    ## wait channel cannot be read (`classifyWait`).
+    if nowMillis >= watch.nextWalk:
+      watch.walkTree()
+      watch.walkEvery =
+        if watch.holders.len > 0 or watch.blind: HolderRebuildMillis
+        elif watch.nextWalk == 0: HolderRebuildMillis
+        else: min(MaxHolderRebuildMillis, watch.walkEvery * 2)
+      watch.nextWalk = nowMillis + watch.walkEvery
+    elif not watch.blind:
+      # The command itself is checked at every look, at the cost of one
+      # `fd` directory: a command that becomes the jobserver client in
+      # place (`sh -c '...; exec make'`) is seen at once, not at the next
+      # walk.
+      let root = $watch.commandPid
+      var known = false
+      for holder in watch.holders:
+        if holder.pid == root: known = true
+      if not known:
+        case holdsFile(root, watch.device, watch.inode)
+        of holdYes: watch.noteHolder(root)
+        of holdUnreadable: watch.blind = true
+        of holdNo: discard
+    if watch.blind:
+      return lookBlind
+    var i = 0
+    while i < watch.holders.len:
+      let wait = holderWait(watch.holders[i].pid)
+      if wait == waitNo:
+        inc i
+        continue
+      # Only a holder that seems to wait is checked again, so the cost
+      # between walks stays one `wchan` per holder thread.
+      if not watch.stillHolds(watch.holders[i]):
+        watch.holders.delete(i)
+        continue
+      if wait == waitOnPipe:
+        return lookWaiting
+      # Asleep where the kernel will not say: a reader could be missed.
+      watch.blind = true
+      return lookBlind
+    lookNotWaiting
+
+  proc tokenReaderWaiting*(commandPid: int; fifoPath: string): bool =
+    ## One fresh look (`ReaderWatch`): whether a process of `commandPid`'s
+    ## tree waits to read a token from `fifoPath`.
+    var watch = initReaderWatch(commandPid, fifoPath)
+    watch.look(0) == lookWaiting
+
+when not defined(linux):
+  type ReaderWatch = object
+    ## Nothing to watch: no platform but Linux shows a waiting reader.
+  proc initReaderWatch(commandPid: int; fifoPath: string; reaperPid = 0;
+                       skipPids: seq[int] = @[]): ReaderWatch =
+    discard
+
+type
+  ReaderEvidence* = enum
+    ## What a bridge on this platform takes as a reader waiting for a token.
+    evidenceNone ## nothing: the bridge does not narrow itself
+    evidenceObservedReader ## a reader seen waiting (`tokenReaderWaiting`)
+    evidenceAllTokensOut ## every token out of the FIFO, the reader unseen
+
+const PlatformReaderEvidence* =
+  when defined(linux): evidenceObservedReader
+  elif defined(macosx): evidenceAllTokensOut
+  else: evidenceNone
+
+proc demandSeen*(evidence: ReaderEvidence; idle: int;
+                 readerWaiting: bool): bool =
+  ## Whether one look shows the command waiting for a token it cannot have:
+  ## every token out of the FIFO (`idle` is 0) and, where a reader can be
+  ## observed, one seen waiting. Asked to grow once it holds for a poll.
+  case evidence
+  of evidenceNone: false
+  of evidenceObservedReader: idle == 0 and readerWaiting
+  of evidenceAllTokensOut: idle == 0
+
+const MaxGrowBackoffMillis* = 30_000
+  ## The longest a bridge waits between grow requests whose tokens went
+  ## unused.
+
+type
+  GrowBackoff* = object
+    ## Spacing of grow requests. Demand is never certain -- macOS guesses
+    ## it, and on Linux a reader seen waiting may want something else -- so
+    ## a grow whose tokens go unused makes the next one wait. Times are
+    ## milliseconds on any monotonic clock.
+    waitMillis*: int ## the wait after the last unused grow; 0: none
+    notBefore*: int64 ## the next grow may be asked from here on
+    standing*: bool ## a grow was asked and none of its tokens taken yet
+    inUseAtGrow*: int ## the tokens in use when it was asked
+
+proc mayGrow*(backoff: GrowBackoff; nowMillis: int64): bool =
+  ## Whether a grow may be asked now.
+  nowMillis >= backoff.notBefore
+
+proc noteGrow*(backoff: var GrowBackoff; inUse: int) =
+  ## A grow was asked while the command held `inUse` tokens.
+  backoff.standing = true
+  backoff.inUseAtGrow = inUse
+
+proc noteInUse*(backoff: var GrowBackoff; inUse: int) =
+  ## The command holds `inUse` tokens now. More than it held when the grow
+  ## standing was asked means it took one of the grow's: the demand was
+  ## real, so the next grow waits for nothing. Merely holding tokens it
+  ## already had does not count.
+  if backoff.standing and inUse > backoff.inUseAtGrow:
+    backoff.standing = false
+    backoff.waitMillis = 0
+    backoff.notBefore = 0
+
+proc noteNarrowed*(backoff: var GrowBackoff; nowMillis: int64) =
+  ## The bridge narrowed itself. With a grow standing, none of whose tokens
+  ## was taken, the demand was not real: the next grow waits twice as long
+  ## as the last (one poll the first time), at most `MaxGrowBackoffMillis`.
+  if backoff.standing:
+    backoff.standing = false
+    backoff.waitMillis =
+      if backoff.waitMillis == 0: ResizePollMillis
+      else: min(backoff.waitMillis * 2, MaxGrowBackoffMillis)
+    backoff.notBefore = nowMillis + backoff.waitMillis
+
+type
+  SelfNarrowing* = object
+    ## The state of a bridge giving back width its command does not use
+    ## (the module header's GIVING UNUSED WIDTH BACK). Times are
+    ## milliseconds on a monotonic clock; -1 is "not since anything".
+    enabled*: bool
+    evidence*: ReaderEvidence
+    minSlots*, preferredSlots*: int
+    idleSince: int64 ## since when half the tokens sat unused
+    waitingSince: int64 ## since when demand has been seen
+    lastLook: int64 ## when the reader check last ran
+    growAsked: bool ## a grow request stands since the last narrowing
+    askedAt: int ## the target when that grow was asked
+    grownTo: int ## the widest target seen since, above `askedAt`; 0: none
+    clampedTo: int ## the target a narrowing was last clamped to; 0: none
+    graceUntil: int64 ## no narrowing before this, after a grow was granted
+    restoreTo: int
+      ## The widest target in force just before one of the bridge's own
+      ## narrowings, lowered to any target the daemon set below it since
+      ## (`noteDaemonTarget`); 0 while it has never narrowed itself. A lost
+      ## daemon gives the command back up to this (`widthAfterDaemonLost`).
+    narrowedSinceGrow: bool
+      ## The bridge has narrowed itself since it last asked to grow. Only
+      ## its own narrowing lowers the width RunQuota grows the lease toward
+      ## (the daemon's narrowing for a waiter does not), so only now can a
+      ## grow request change anything (`growRequestsUseful`).
+    backoff*: GrowBackoff
+  DemandAction* = enum
+    demandNone
+    demandNarrow ## ask `narrowTo(slots)`
+    demandGrow ## ask `requestGrow(slots)`
+  DemandStep* = object
+    action*: DemandAction
+    slots*: int
+    requested*: bool ## a grow a nested client asked for, not one guessed
+
+proc initSelfNarrowing*(minSlots, preferredSlots: int;
+                        evidence: ReaderEvidence): SelfNarrowing =
+  ## Narrowing state for a bridge of range `minSlots`..`preferredSlots`,
+  ## enabled unless `evidence` is `evidenceNone`.
+  SelfNarrowing(enabled: evidence != evidenceNone, evidence: evidence,
+    minSlots: max(1, minSlots), preferredSlots: max(preferredSlots, minSlots),
+    idleSince: -1, waitingSince: -1, lastLook: -1)
+
+proc growGraceMillis*(backoff: GrowBackoff): int =
+  ## How long the tokens of a grow granted now may sit unread before the
+  ## bridge narrows them back: twice the backoff's current wait, at least
+  ## one `ResizePollMillis` and at most `MaxGrowBackoffMillis`. So every grow
+  ## whose tokens went unused doubles the next grace with the next wait.
+  min(MaxGrowBackoffMillis, max(ResizePollMillis, 2 * backoff.waitMillis))
+
+proc growRequestsUseful*(narrowing: SelfNarrowing; target: int): bool =
+  ## Whether a nested client's request to grow could change anything, and
+  ## so whether the bridge offers its grow-request FIFO
+  ## (`openGrowRequests`) and acts on a request: narrowing itself is on,
+  ## the target is below the preferred width, and the bridge has narrowed
+  ## itself since it last asked to grow.
+  ##
+  ## RunQuota widens a resizable lease toward the width it was last asked
+  ## to grow to whenever CPU is free (initially its preferred width), and
+  ## only the lease's own `LeaseNarrow` lowers that width. So a bridge that
+  ## never narrowed itself, or that asked to grow since -- whether that grow
+  ## still waits, came back short of the preferred width (the budget is
+  ## smaller), or was taken back for a waiter -- would ask for what its
+  ## lease already grows toward, and every nested client short of tokens
+  ## would wait two more polls for nothing.
+  narrowing.enabled and narrowing.narrowedSinceGrow and
+    target < narrowing.preferredSlots
+
+proc decideDemand*(narrowing: var SelfNarrowing; tokens, idle, target: int;
+                   nowMillis: int64;
+                   readerWaiting: proc (): bool;
+                   requested = false): DemandStep =
+  ## One look at how the command uses its tokens, while the width held is
+  ## the target (`tokens` served besides the implicit one, `idle` of them in
+  ## the FIFO): narrow when at least half have sat unused for one
+  ## `ResizePollMillis`, but not within a granted grow's grace
+  ## (`growGraceMillis`); ask to grow when demand (`demandSeen`) has held
+  ## that long, no grow stands, the target is below the preferred width and
+  ## the backoff allows it. `readerWaiting` (the `/proc` walk) runs only then,
+  ## and at most once per poll. A grow returned is taken as asked; a
+  ## narrowing returned is settled by `noteNarrowAnswer`. A grow stands until
+  ## the bridge narrows itself, or until it was granted and the target then
+  ## fell back below what it reached (RunQuota narrowing lent width for a
+  ## waiter). Nothing while `enabled` is off.
+  ##
+  ## `requested`: a nested supervising client asked for more tokens than
+  ## were free (`takeGrowRequests`). That demand is CERTAIN, not guessed, so
+  ## it is not held for a second look a poll later, and the backoff does not
+  ## delay it: the bridge asks to grow at once, but only while such a
+  ## request could change anything (`growRequestsUseful`: it narrowed
+  ## itself since it last asked, and is below its preferred width). A
+  ## client starts within a few polls whatever it got, so a rule that wants
+  ## demand at two looks a poll apart never saw it at all.
+  if not narrowing.enabled:
+    return
+  let poll = ResizePollMillis
+  let inUse = max(0, tokens - idle)
+  narrowing.backoff.noteInUse(inUse)
+  if narrowing.clampedTo != 0 and target != narrowing.clampedTo:
+    # The target left the value the daemon clamped a narrowing to. What
+    # clamped it (the lease's sub-leases) may be gone by the time it is
+    # back there, so a narrowing may be asked again then.
+    narrowing.clampedTo = 0
+  if narrowing.growAsked:
+    if narrowing.grownTo == 0 or target >= narrowing.grownTo:
+      # Not granted yet, or granted (possibly in steps): note how far.
+      if target > narrowing.askedAt:
+        if narrowing.grownTo == 0:
+          # GRANTED: the grown tokens get a grace before they can be
+          # narrowed back. A reader may take a token only when one of its
+          # own jobs ends (ninja does), so one poll is far too short for an
+          # edge of a second or more; the grace grows with the backoff,
+          # from one poll to `MaxGrowBackoffMillis`.
+          narrowing.graceUntil = nowMillis + growGraceMillis(narrowing.backoff)
+        narrowing.grownTo = max(narrowing.grownTo, target)
+    else:
+      # THE GROW WAS GRANTED AND RUNQUOTA HAS TAKEN IT BACK (for a waiter):
+      # it no longer stands, so the bridge may ask again when demand is
+      # seen. A grow whose tokens went unused backs off as if the bridge
+      # had narrowed itself, so a command that never takes them is not
+      # widened and narrowed back every two polls.
+      narrowing.growAsked = false
+      narrowing.grownTo = 0
+      narrowing.backoff.noteNarrowed(nowMillis)
+  if requested and narrowing.growRequestsUseful(target):
+    # Asking a grow ends `narrowedSinceGrow`, so a grow still waiting at the
+    # daemon is never asked for twice.
+    narrowing.idleSince = -1
+    narrowing.waitingSince = -1
+    narrowing.growAsked = true
+    narrowing.narrowedSinceGrow = false
+    narrowing.askedAt = target
+    narrowing.grownTo = 0
+    narrowing.backoff.noteGrow(inUse)
+    return DemandStep(action: demandGrow, slots: narrowing.preferredSlots,
+      requested: true)
+  if nowMillis < narrowing.graceUntil:
+    narrowing.idleSince = -1
+  elif idleEnoughToNarrow(tokens, idle):
+    if narrowing.idleSince < 0:
+      narrowing.idleSince = nowMillis
+    elif nowMillis - narrowing.idleSince >= poll:
+      narrowing.idleSince = -1
+      let wanted = narrowedSlots(narrowing.minSlots, tokens, idle)
+      # Only ever lower: a narrowing at or above the target in force is not
+      # a no-op to rely on (it may withdraw a standing grow request). And not
+      # again while the target is the one the daemon clamped the last
+      # narrowing to: it would answer the same. A target moved since (a
+      # grow, or the daemon narrowing it) may be narrowed again.
+      if wanted < target and target != narrowing.clampedTo:
+        return DemandStep(action: demandNarrow, slots: wanted)
+  else:
+    narrowing.idleSince = -1
+  if narrowing.growAsked or idle != 0 or
+      target >= narrowing.preferredSlots or
+      not narrowing.backoff.mayGrow(nowMillis):
+    narrowing.waitingSince = -1
+    return
+  var waiting = false
+  case narrowing.evidence
+  of evidenceNone:
+    return
+  of evidenceAllTokensOut:
+    waiting = demandSeen(evidenceAllTokensOut, idle, false)
+  of evidenceObservedReader:
+    if narrowing.lastLook >= 0 and nowMillis - narrowing.lastLook < poll:
+      return # between looks, demand stands as last seen
+    narrowing.lastLook = nowMillis
+    waiting = demandSeen(evidenceObservedReader, idle, readerWaiting())
+  if not waiting:
+    narrowing.waitingSince = -1
+  elif narrowing.waitingSince < 0:
+    narrowing.waitingSince = nowMillis
+  elif nowMillis - narrowing.waitingSince >= poll:
+    narrowing.waitingSince = -1
+    narrowing.growAsked = true
+    narrowing.narrowedSinceGrow = false
+    narrowing.askedAt = target
+    narrowing.grownTo = 0
+    narrowing.backoff.noteGrow(inUse)
+    result = DemandStep(action: demandGrow, slots: narrowing.preferredSlots)
+
+proc noteNarrowAnswer*(narrowing: var SelfNarrowing; asked, inForce: int;
+                       nowMillis: int64; before = 0) =
+  ## The daemon answered a narrowing to `asked`, from the target `before`,
+  ## with the target `inForce`. A standing grow ends (and backs off, if its
+  ## tokens went unused); a target clamped above what was asked is not asked
+  ## for again.
+  if inForce < before:
+    narrowing.restoreTo = max(narrowing.restoreTo, before)
+  narrowing.growAsked = false
+  narrowing.grownTo = 0
+  # Any narrowing answered, clamped or not, has lowered the width RunQuota
+  # grows the lease toward: a grow request can bring it back.
+  narrowing.narrowedSinceGrow = true
+  narrowing.backoff.noteNarrowed(nowMillis)
+  if inForce > asked:
+    narrowing.clampedTo = inForce
+
+proc noteDaemonTarget*(narrowing: var SelfNarrowing; before, after: int) =
+  ## The daemon moved the target from `before` to `after` on its own (the
+  ## answer to a report, not to one of the bridge's narrowings). A target
+  ## it LOWERED is one a lost daemon must leave in force
+  ## (`widthAfterDaemonLost`), even after a narrowing of the bridge's own
+  ## and a grow back: what is restored is at most that target. A target it
+  ## raised changes nothing to restore.
+  if after < before and narrowing.restoreTo > after:
+    narrowing.restoreTo = after
+
+proc widthAfterDaemonLost*(narrowing: SelfNarrowing;
+                           target, grantedSlots: int): int =
+  ## The target a bridge follows once its daemon is lost. Only tokens the
+  ## bridge withheld by narrowing ITSELF go back to the command: a lost
+  ## daemon can never grow it back, and a narrowed make would stay at its
+  ## minimum for the rest of its run. A target the daemon set by its own
+  ## narrowing (for a waiter, against a daemon too old for client
+  ## narrowing, or with self-narrowing off) is kept, as a bridge without
+  ## self-narrowing keeps it. Never above the grant.
+  if narrowing.restoreTo > target:
+    min(grantedSlots, narrowing.restoreTo)
+  else:
+    target
+
+proc readerEvidenceFor(): ReaderEvidence =
+  ## The platform's evidence, or `evidenceAllTokensOut` on Linux when
+  ## `GuessDemandTestVar` is "1", so a test can drive the macOS rule there.
+  result = PlatformReaderEvidence
+  if getEnv(GuessDemandTestVar) == "1" and
+      result == evidenceObservedReader:
+    say("runquota jobserver: test knob " & GuessDemandTestVar & "=1 applied")
+    result = evidenceAllTokensOut
+
+proc daemonMinorForNarrowing(client: RunQuotaClient): uint16 =
+  ## The daemon's protocol minor, or `AssumeDaemonMinorTestVar` when that is
+  ## set and lower.
+  result = client.capabilities.protocolMinor
+  let assumed = getEnv(AssumeDaemonMinorTestVar)
+  if assumed.len > 0:
+    try:
+      let minor = parseInt(assumed)
+      if minor >= 0 and minor < int(result):
+        say("runquota jobserver: test knob " & AssumeDaemonMinorTestVar &
+          "=" & assumed & " applied")
+        result = uint16(minor)
+    except ValueError:
+      discard
+
+proc selfNarrowingFor(client: RunQuotaClient; options: JobserverOptions;
+                      preferredSlots: int): SelfNarrowing =
+  ## Whether and how a resizable HOST lease's bridge narrows itself. Off
+  ## against a daemon older than client-initiated narrowing, and where a
+  ## waiting reader cannot be observed; said once, under `--verbose`.
+  let minor = client.daemonMinorForNarrowing()
+  if minor < ClientNarrowMinor:
+    if options.verbose:
+      say("runquota jobserver: the daemon (protocol minor " & $minor &
+        ") predates client-initiated narrowing; the lease keeps its " &
+        "target until the daemon narrows it")
+    return initSelfNarrowing(options.minWidth, preferredSlots, evidenceNone)
+  let evidence = readerEvidenceFor()
+  if evidence == evidenceNone and options.verbose:
+    say("runquota jobserver: a reader waiting for a token cannot be " &
+      "observed on this platform; the lease keeps its target until the " &
+      "daemon narrows it")
+  initSelfNarrowing(options.minWidth, preferredSlots, evidence)
+
+proc monoMillis(at: MonoTime): int64 =
+  ## `at` in milliseconds, for `SelfNarrowing`.
+  at.ticks div 1_000_000
+
 when defined(posix):
+  proc followDemand(narrowing: var SelfNarrowing; lease: var RunQuotaLease;
+                    fifo: var JobserverFifo; watch: var ReaderWatch;
+                    target: var int; verbose: bool; now: MonoTime;
+                    requested: bool) =
+    ## `decideDemand` over the FIFO, and the request it asks for.
+    ## `requested`: a nested client asked to grow this turn
+    ## (`growRequestsThisTurn`). Raises the client's transport errors, as
+    ## `reportResized` does. A narrowing gives back CPU only: the memory
+    ## reserved at the grant stays charged.
+    let tokens = fifo.served
+    let idle = fifo.idleTokens()
+    let nowMillis = monoMillis(now)
+    var blind = false
+    let watched = addr watch
+    let step = narrowing.decideDemand(tokens, idle, target, nowMillis,
+      proc (): bool =
+        when defined(linux):
+          let seen = watched[].look(nowMillis)
+          if seen == lookBlind: blind = true
+          seen == lookWaiting
+        else: false,
+      requested)
+    if blind:
+      # A READER THAT CANNOT BE SEEN MAY BE WAITING: the command's tree
+      # cannot be read (no `children` files, or a process whose descriptors
+      # are hidden), so demand is unknown. The bridge stops narrowing and
+      # asks for its preferred width back, as a bridge that never narrowed
+      # itself would hold it.
+      narrowing.enabled = false
+      if verbose:
+        say("runquota jobserver: the command's processes cannot all be " &
+          "read in /proc, so a reader waiting for a token could be missed; " &
+          "no longer narrowing the lease")
+      if target < narrowing.preferredSlots:
+        let answer = lease.requestGrow(
+          milliCpu(uint32(narrowing.preferredSlots) * 1000'u32))
+        target = slotsForTarget(answer.cpuTargetMilli)
+      return
+    case step.action
+    of demandNone:
+      discard
+    of demandNarrow:
+      # THE IDLE TOKENS ARE TAKEN OUT FIRST, THEN THE TARGET LOWERED to what
+      # is still served (`narrowIdleOut`): nothing withheld, nothing asked.
+      let leaseRef = addr lease
+      let outcome = fifo.narrowIdleOut(target, step.slots,
+        proc (asked: int): int =
+          slotsForTarget(leaseRef[].narrowTo(
+            milliCpu(uint32(asked) * 1000'u32)).cpuTargetMilli))
+      if outcome.asked == 0:
+        return
+      narrowing.noteNarrowAnswer(outcome.asked, outcome.inForce, nowMillis,
+        before = target)
+      if verbose:
+        say("runquota jobserver: lease " & $lease.id.value & " narrowed " &
+          "itself to " & $outcome.inForce & " (" & $outcome.withheld &
+          " of " & $tokens & " tokens unused)")
+      target = outcome.inForce
+    of demandGrow:
+      let answer = lease.requestGrow(milliCpu(uint32(step.slots) * 1000'u32))
+      let inForce = slotsForTarget(answer.cpuTargetMilli)
+      if verbose:
+        say("runquota jobserver: lease " & $lease.id.value & " asked to " &
+          "grow to " & $step.slots &
+          (if step.requested: " (a nested client asked for tokens)"
+           else: " (every token out, a reader waiting)") &
+          "; target " & $inForce)
+      target = inForce
+
   proc followLeaseWidth(child: var LaunchedProcess; lease: var RunQuotaLease;
                         fifo: var JobserverFifo; grantedSlots: int;
                         verbose: bool; job: var JobControl;
-                        guard: var GroupGuard) =
+                        guard: var GroupGuard;
+                        narrowing: var SelfNarrowing; reaperPid = 0) =
+    ## `reaperPid`: this bridge, when it is the reaper of what its command
+    ## orphans, else 0 (`ReaderWatch`).
+    ##
     ## While the command runs, keep the tokens in circulation equal to the
     ## lease's target: report the width held (`LeaseResized`) every
     ## `ResizePollMillis` and whenever it changes, and follow each answer.
@@ -1389,16 +2493,60 @@ when defined(posix):
     var lastReported = -1
     var nextReport = getMonoTime()
     var daemonLost = false
+    var watch = initReaderWatch(int(child.info.processId), fifo.path,
+      reaperPid, skipPids = (if guard.pid > 0: @[int(guard.pid)] else: @[]))
     while not child.pollCompletion():
       # A stopped command returns no tokens and the width it holds stays
       # reported: the job, and its lease, still exist.
       jobTurn(child, job, guard)
+      # A lost daemon can neither narrow the lease nor grow it back, so the
+      # tokens the bridge withheld by narrowing ITSELF go back to the
+      # command, up to the width it was granted. A target the daemon
+      # narrowed is kept, as a bridge that never narrows itself keeps it.
+      if daemonLost:
+        target = narrowing.widthAfterDaemonLost(target, grantedSlots)
       let held = fifo.served + 1
       if held < target:
         discard fifo.issueTokens(target - held)
       elif held > target:
         discard fifo.withholdTokens(held - target, OwedPollMillis)
+      # NESTED CLIENTS MAY ASK THIS BRIDGE TO GROW only while that could
+      # change anything (`growRequestsUseful`): it narrowed itself since it
+      # last asked to grow, and its target is below its preferred width.
+      # Otherwise there is no grow-request FIFO, and a client that could not
+      # collect its width starts at once with what it got.
+      let offerGrow = not daemonLost and narrowing.growRequestsUseful(target)
+      if offerGrow and not fifo.growOpen:
+        discard fifo.openGrowRequests()
+      elif not offerGrow and fifo.growOpen:
+        fifo.closeGrowRequests()
       let now = getMonoTime()
+      let settled = fifo.served + 1 == target
+      let requested = fifo.growRequestsThisTurn(settled)
+      if narrowing.enabled and not daemonLost and settled:
+        try:
+          narrowing.followDemand(lease, fifo, watch, target, verbose, now,
+            requested)
+        except RunQuotaClientError as failure:
+          # Refused (or the connection is gone, which the report below
+          # finds too): stop narrowing and keep following the daemon's
+          # target, as a bridge that never narrowed itself does.
+          narrowing.enabled = false
+          if verbose:
+            say("runquota jobserver: cannot resize the lease (" &
+              failure.msg & "); no longer narrowing it")
+        except OSError, IOError:
+          # As for a report below, and said the same way: the daemon went
+          # away, so the command keeps (or gets back) its width and finishes.
+          let failure = getCurrentException()
+          daemonLost = true
+          if verbose:
+            say("runquota jobserver: cannot report the width (" &
+              failure.msg & "); keeping " & $(fifo.served + 1))
+        # A narrowing just set reads its idle tokens back at once, so the
+        # report below already gives the slots back; one clamped or refused
+        # gets what it took out put back.
+        fifo.settleTokens(target)
       let width = fifo.served + 1
       if not daemonLost and (width != lastReported or now >= nextReport):
         try:
@@ -1407,6 +2555,8 @@ when defined(posix):
           if verbose and wanted != target:
             say("runquota jobserver: lease " & $lease.id.value &
               " target " & $wanted & " (holding " & $width & ")")
+          # A target the daemon lowered stays in force if it is lost later.
+          narrowing.noteDaemonTarget(before = target, after = wanted)
           target = wanted
           lastReported = width
         except RunQuotaClientError, OSError, IOError:
@@ -1423,6 +2573,8 @@ when defined(posix):
         nextReport = now + initDuration(milliseconds = ResizePollMillis)
       if fifo.served + 1 <= target:
         sleep(OwedPollMillis * 4)
+    # The command has ended: no client is left to ask for a grow.
+    fifo.closeGrowRequests()
 
 when defined(windows):
   proc followLeaseWidth(child: var LaunchedProcess; lease: var RunQuotaLease;
@@ -1487,11 +2639,22 @@ proc runJobserverVerb(args: seq[string];
       " from the command line: an explicit width overrides the jobserver")
 
   when defined(posix):
-    if joinsInheritedBridge(getEnv("MAKEFLAGS"),
-        getEnv(JobserverFifoEnvVar)):
+    let inherited = inheritedJobserver()
+    if inherited.fifo.len > 0:
       if options.verbose:
         say("runquota jobserver: joining the jobserver at " &
           getEnv(JobserverFifoEnvVar))
+      return execInPlace(command)
+    if inherited.nearer:
+      # INSIDE A BRIDGE'S TREE, UNDER A NEARER JOBSERVER (a sub-make run
+      # with its own `-jN`): this process's implicit token is that
+      # jobserver's, and the bridge's whole width is out as tokens. The
+      # command runs on the implicit token, `MAKEFLAGS` still naming the
+      # nearer jobserver, as a recursive make joins its parent's. Asking the
+      # host from here would wait behind the bridge for ever.
+      if options.verbose:
+        say("runquota jobserver: inside a jobserver bridge, under a " &
+          "nearer jobserver: running the command on the implicit token")
       return execInPlace(command)
 
     let statsKey =
@@ -1515,6 +2678,7 @@ proc runJobserverVerb(args: seq[string];
     var session: RunQuotaSession
     var lease: RunQuotaLease
     var resizable = false
+    var preferredSlots = 0
     var pressure: SingleCommandPressure
     let notice = newQueueNotice(isatty(STDERR_FILENO) != 0)
     try:
@@ -1524,8 +2688,15 @@ proc runJobserverVerb(args: seq[string];
       # (`pressure-reports`, off by default).
       pressure = startSingleCommandPressure()
       pressure.noteRequested()
+      var implicitOnly = false
       if not acquireBridgeLease(session, client, options, statsKey,
-          describeFailure, lease, resizable, error, notice):
+          describeFailure, lease, resizable, preferredSlots, error,
+          implicitOnly, notice):
+        if implicitOnly:
+          say("runquota jobserver: " & error)
+          session.closeSession()
+          client.close()
+          return execInPlace(command)
         say("runquota jobserver: " & error)
         return 1
       pressure.reportGranted(session)
@@ -1556,7 +2727,11 @@ proc runJobserverVerb(args: seq[string];
       JobserverFifoEnvVar & "=" & fifo.path,
       JobserverTreeEnvVar & "=" & treeWith(getEnv(JobserverTreeEnvVar),
         fifo.path),
-      WidthEnvVar & "=" & $slots, StatsKeyEnvVar & "=" & statsKey]
+      WidthEnvVar & "=" & $slots, StatsKeyEnvVar & "=" & statsKey,
+      # The bridge's own lease, for a nested `runquota run` or `acquire`
+      # that joins it to report under; never `RUNQUOTA_PARENT_LEASE`
+      # (removed below), since the bridge's width is out as tokens.
+      BridgeLeaseEnvVar & "=" & lease.parentLeaseValue()]
     if options.verbose:
       say("runquota jobserver: lease " & $lease.id.value &
         " width " & $slots & ", " & $fifo.served & " tokens at " & fifo.path &
@@ -1592,8 +2767,10 @@ proc runJobserverVerb(args: seq[string];
     let terminal = if leader: sessionTerminal else: cint(-1)
     defer:
       if terminal >= 0: discard posix.close(terminal)
-    if not leader:
-      discard becomeSubreaper()
+    # The reaper of what the command orphans, outside job control: its
+    # leftovers stay below it (`endDescendants`), and a jobserver client
+    # that left the command's tree by a double fork is still seen waiting.
+    let subreaper = not leader and becomeSubreaper()
     var guard = noGroupGuard()
     defer: guard.standDown()
     var job = JobControl(leader: leader, terminal: terminal)
@@ -1607,7 +2784,8 @@ proc runJobserverVerb(args: seq[string];
         createProcessGroup = leader)
       # The bridge's whole width is out as tokens: a sub-lease of its lease
       # would count the same slots twice (see the module header).
-      spec.unsetEnv = @[ParentLeaseEnvVar]
+      spec.unsetEnv = @[ParentLeaseEnvVar, ParentCpuMilliEnvVar,
+        ParentMemoryBytesEnvVar]
       # Below admission: the tree runs in its session group's cgroup where
       # this host allows it; a bridge inside a parent lease's tree stays
       # where its parent put it (`runquota_exec.treePlacement`).
@@ -1672,8 +2850,9 @@ proc runJobserverVerb(args: seq[string];
       lease.markRunning(childProcessId = child.info.processId,
         processGroupId = child.info.processGroupId)
       if resizable:
+        var narrowing = selfNarrowingFor(client, options, preferredSlots)
         followLeaseWidth(child, lease, fifo, slots, options.verbose, job,
-          guard)
+          guard, narrowing, reaperPid = (if subreaper: int(getpid()) else: 0))
       else:
         superviseCommand(child, job, guard)
       let completion = child.waitForCompletion()
@@ -1720,7 +2899,8 @@ proc runJobserverVerb(args: seq[string];
       let capBlock = completion.finishMemoryCap(memoryCap)
       unstoppableWrites:
         printMemoryCapReport(memoryCapReport(command.join(" "), statsKey,
-          lease.memoryCap, capBlock, killed = outcome.kind == lfCapExceeded))
+          lease.memoryCap, capBlock, killed = outcome.kind == lfCapExceeded,
+        killBytes = memoryCap.warnFirstKillBytes))
       lease.finish(outcome = outcome,
         peakMemoryBytes = completion.peakResidentMemoryBytes,
         processCount = completion.processCount,
@@ -1796,6 +2976,7 @@ proc runJobserverVerb(args: seq[string];
     var session: RunQuotaSession
     var lease: RunQuotaLease
     var resizable = false
+    var preferredSlots = 0
     var pressure: SingleCommandPressure
     let notice = newQueueNotice(stderrIsConsole())
     try:
@@ -1803,8 +2984,10 @@ proc runJobserverVerb(args: seq[string];
         options.project, options.entryPoint)
       pressure = startSingleCommandPressure()
       pressure.noteRequested()
+      var implicitOnly = false
       if not acquireBridgeLease(session, client, options, statsKey,
-          describeFailure, lease, resizable, error, notice):
+          describeFailure, lease, resizable, preferredSlots, error,
+          implicitOnly, notice):
         say("runquota jobserver: " & error)
         return 1
       pressure.reportGranted(session)
@@ -1833,7 +3016,11 @@ proc runJobserverVerb(args: seq[string];
     let makeflags = bridgeMakeflagsWindows(getEnv("MAKEFLAGS"), slots, sem.name)
     let env = @["MAKEFLAGS=" & makeflags, "CARGO_MAKEFLAGS=" & makeflags,
       JobserverSemaphoreEnvVar & "=" & sem.name,
-      WidthEnvVar & "=" & $slots, StatsKeyEnvVar & "=" & statsKey]
+      WidthEnvVar & "=" & $slots, StatsKeyEnvVar & "=" & statsKey,
+      # The bridge's own lease, for a nested `runquota run` or `acquire`
+      # that joins it to report under; never `RUNQUOTA_PARENT_LEASE`
+      # (removed below), since the bridge's width is out as tokens.
+      BridgeLeaseEnvVar & "=" & lease.parentLeaseValue()]
     if options.verbose:
       say("runquota jobserver: lease " & $lease.id.value &
         " width " & $slots & ", " & $sem.served & " tokens via semaphore " &
@@ -1854,7 +3041,8 @@ proc runJobserverVerb(args: seq[string];
         createProcessGroup = false)
       # The bridge's whole width is out as tokens: a sub-lease of its lease
       # would count the same slots twice (see the module header).
-      spec.unsetEnv = @[ParentLeaseEnvVar]
+      spec.unsetEnv = @[ParentLeaseEnvVar, ParentCpuMilliEnvVar,
+        ParentMemoryBytesEnvVar]
       # No cgroups on Windows: the root only says placement is off.
       let capMode = launcherMemoryCapMode(options.statsKey.len > 0,
         launcherCgroupRoot())
@@ -1876,8 +3064,18 @@ proc runJobserverVerb(args: seq[string];
       let capNote = memoryCap.memoryCapNotEnforced(child.info)
       if capNote.len > 0:
         say("runquota jobserver: " & capNote)
-      lease.markRunning(childProcessId = child.info.processId,
-        processGroupId = child.info.processGroupId)
+      try:
+        lease.markRunning(childProcessId = child.info.processId,
+          processGroupId = child.info.processGroupId)
+      except CatchableError:
+        # Lost before the command was reported running: nothing would hold
+        # its lease or end it, so it is ended here, as on POSIX (the whole
+        # Job Object), and the semaphore goes with it.
+        child.endChildOfUnansweredLease()
+        discard endJobLeftovers(child)
+        child.close()
+        sem.closeJobserverSemaphore()
+        raise
       if resizable:
         followLeaseWidth(child, lease, sem, slots, options.verbose)
       let completion = child.waitForCompletion()
@@ -1897,7 +3095,8 @@ proc runJobserverVerb(args: seq[string];
       let outcome = finishOutcome(completion)
       let capBlock = completion.finishMemoryCap(memoryCap)
       printMemoryCapReport(memoryCapReport(command.join(" "), statsKey,
-        lease.memoryCap, capBlock, killed = outcome.kind == lfCapExceeded))
+        lease.memoryCap, capBlock, killed = outcome.kind == lfCapExceeded,
+        killBytes = memoryCap.warnFirstKillBytes))
       lease.finish(outcome = outcome,
         peakMemoryBytes = completion.peakResidentMemoryBytes,
         processCount = completion.processCount,

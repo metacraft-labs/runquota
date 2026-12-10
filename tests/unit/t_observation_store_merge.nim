@@ -1,12 +1,13 @@
-## M15 gate, the merge half: merging the same source twice and two sources
+## Merge: merging the same source twice and two sources
 ## in both orders yields the same database; extension rows with an unknown
 ## schema are CARRIED and marked unqueryable, never dropped; a merge
 ## attempted without the host/profile dimension is REFUSED.
 ##
-## This is also where OS-5's fourth limb lands. M12 narrowed its own
-## ``:proves:`` because OS-5 names registration, migration, retention
-## cascade and MERGE, and only the first three existed; the merge code is
-## here, so the invariant is established in full from this milestone on.
+## This is also where the opaque-extensions rule's fourth limb lands. The
+## extension mechanism could prove only part of it, because the rule names
+## registration, migration, retention cascade and MERGE, and only the first
+## three existed then; the merge code is here, so the rule is established
+## in full from here on.
 ##
 ## ---------------------------------------------------------------------
 ## THE GATE SAYS "BYTE-IDENTICAL DATABASES" AND THAT IS NOT ACHIEVABLE
@@ -73,52 +74,33 @@ const
   alienId = "m15m_alien"
   fixtureOwner = "runquota-m15"
 
-  knownV1Ddl = """
-create table ext_m15m_known (
-  host_id text not null,
-  execution_id text not null,
-  known_label text not null,
-  primary key (host_id, execution_id),
-  foreign key (host_id, execution_id)
-    references executions(host_id, execution_id)
-);
-"""
 
-  knownV2Step = """
-alter table ext_m15m_known add column known_weight real;
-"""
-
-  alienV1Ddl = """
-create table ext_m15m_alien (
-  host_id text not null,
-  execution_id text not null,
-  alien_label text not null,
-  primary key (host_id, execution_id),
-  foreign key (host_id, execution_id)
-    references executions(host_id, execution_id)
-);
-"""
+proc knownSteps(): seq[LadderStep] =
+  @[@[createTable([ladderColumn("known_label", lctText, required = true)])],
+    @[addColumn(ladderColumn("known_weight", lctReal))]]
 
 proc knownV1(): ExtensionDeclaration =
   ExtensionDeclaration(extensionId: knownId, owner: fixtureOwner,
-    schemaVersion: 1, migrations: @[knownV1Ddl])
+    schemaVersion: 1, steps: knownSteps()[0 .. 0])
 
 proc knownV2(): ExtensionDeclaration =
   ExtensionDeclaration(extensionId: knownId, owner: fixtureOwner,
-    schemaVersion: 2, migrations: @[knownV1Ddl, knownV2Step])
+    schemaVersion: 2, steps: knownSteps())
 
 proc alienV1(): ExtensionDeclaration =
   ExtensionDeclaration(extensionId: alienId, owner: fixtureOwner,
-    schemaVersion: 1, migrations: @[alienV1Ddl])
+    schemaVersion: 1, steps: @[@[createTable([
+      ladderColumn("alien_label", lctText, required = true)])]])
 
 # ---------------------------------------------------------------------------
 # Spine fixtures
 # ---------------------------------------------------------------------------
 
-proc profileRow(hostId, profileId: string): HostProfileRow =
-  HostProfileRow(hostId: hostId, profileId: profileId,
-    profileHash: "sha256:" & profileId, validFromUnixMillis: 1_000,
-    validToUnixMillis: none(int64), cpuModel: "synthetic-" & hostId,
+proc hostHardware(hostId: string): HardwareProfile =
+  ## Each fixture host has hardware of its own, so its hardware identity (a
+  ## content address, schema 12) is its own too. The ``profileId`` the
+  ## helpers below take is kept as a label only.
+  HardwareProfile(cpuModel: "synthetic-" & hostId,
     physicalCores: 4, logicalCores: 8, ramBytes: 1 shl 34, swapBytes: 0,
     diskClass: dcSsd, fsType: "apfs", arch: "arm64", os: "macos",
     osVersion: "15", kernelVersion: "24", virtualization: "none",
@@ -126,8 +108,9 @@ proc profileRow(hostId, profileId: string): HostProfileRow =
 
 proc execution(hostId, profileId, id: string;
                startedAt: int64): ExecutionRow =
+  discard profileId
   ExecutionRow(executionId: id, hostId: hostId,
-    hostProfileId: some(profileId), runId: "run-" & hostId,
+    hardwareId: some(profileHash(hostHardware(hostId))), runId: "run-" & hostId,
     commandStatsId: "c", startedAtUnixMillis: startedAt,
     finishedAtUnixMillis: startedAt + 1, durationMillis: 1, exitStatus: 0,
     termination: tExited, attempt: 1, peakRssBytes: 0, maxProcesses: 1,
@@ -138,7 +121,9 @@ proc seedSpine(store: ObservationStore; hostId, profileId: string;
   doAssert store.insertHost(HostRow(hostId: hostId,
     createdAtUnixMillis: 1_000, lastBootId: "boot-" & hostId))
   if qualified:
-    doAssert store.insertHostProfile(profileRow(hostId, profileId))
+    discard profileId
+    doAssert store.ensureHostHardware(hostId, hostHardware(hostId), 1_000) ==
+      profileHash(hostHardware(hostId))
   doAssert store.insertRun(RunRow(runId: "run-" & hostId, hostId: hostId,
     tool: "t", toolVersion: "v", invocationKind: "build",
     startedAtUnixMillis: 1_000, captureCompleteness: ccComplete))
@@ -335,7 +320,8 @@ suite "observation_store_merge":
     let first = onceStore.mergeObservationStore(source)
     check first.outcome == moMerged
     check first.hostsAdded == 1
-    check first.hostProfilesAdded == 1
+    check first.hardwareIdentitiesAdded == 1
+    check first.hostHardwareAdded == 1
     check first.runsAdded == 1
     check first.executionsAdded == 3
     check first.extensionRowsAdded == 3
@@ -516,7 +502,7 @@ suite "observation_store_merge":
       check source.captureEnabled
       seedSpine(source, "host-u", "pu", qualified = false)
       check source.insertExecution(ExecutionRow(executionId: "u-exec-1",
-        hostId: "host-u", hostProfileId: none(string), runId: "run-host-u",
+        hostId: "host-u", hardwareId: none(string), runId: "run-host-u",
         commandStatsId: "c", startedAtUnixMillis: 1_000,
         finishedAtUnixMillis: 1_001, durationMillis: 1, exitStatus: 0,
         termination: tExited, attempt: 1, peakRssBytes: 0, maxProcesses: 1,
@@ -558,7 +544,7 @@ suite "observation_store_merge":
       seedSpine(source, "host-d", "pd")
       check source.insertExecution(execution("host-d", "pd", "d-exec-1", 1000))
       check source.runStatement(
-        "pragma foreign_keys = off;\ndelete from host_profiles;")
+        "pragma foreign_keys = off;\ndelete from host_hardware;")
     let danglingRefusal = store.mergeObservationStore(danglingProfile)
     check danglingRefusal.outcome == moRefusedNoHostDimension
     check "not there" in danglingRefusal.detail
@@ -608,7 +594,7 @@ suite "observation_store_merge":
     check $(spineSchemaVersion + 3) in refused.detail
 
     # And a destination that is not open answers "unavailable" rather than
-    # failing: OS-4 reaches this path too.
+    # failing: degrade-never-fail reaches this path too.
     check mergeObservationStores(dir / "nothing" / "x.sqlite", a).outcome ==
       moMerged  # a destination is CREATED, which is not the same as broken
     check runSqlite(dest,

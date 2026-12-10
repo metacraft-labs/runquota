@@ -1,15 +1,15 @@
-## M13d: the rendezvous is SHARED, lives at a FIXED path, and is reached
+## The shared endpoint: the rendezvous is SHARED, lives at a FIXED path, and is reached
 ## through GROUP MEMBERSHIP.
 ##
-## WHY THIS FILE EXISTS. M13c enforced the scope boundaries faithfully and
-## then found several of its own gate clauses NOT EXPRESSIBLE, because the
+## WHY THIS FILE EXISTS. The scope work enforced the scope boundaries
+## faithfully and then found several of its own gate clauses NOT EXPRESSIBLE, because the
 ## endpoint was `<runtime>/runquota-$UID/runquotad.sock` inside a `0700`
 ## directory. The failure that produces is worse than a second uid being
 ## locked out: the path was DERIVED FROM THE CALLER, so user B did not get
 ## `EACCES` -- B computed a DIFFERENT path, found nothing there, and
 ## started a daemon of their own. A host-wide daemon degraded silently into
 ## one daemon per user, which is exactly what the host-wide decision exists
-## to prevent, and every check M13c added then guarded a boundary nothing
+## to prevent, and every check the scope work added then guarded a boundary nothing
 ## could cross.
 ##
 ## NEGATIVE CONTROLS ARE THE GATE. A fixed path that resolves, a directory
@@ -233,7 +233,7 @@ suite "shared_endpoint_fixed_path":
 
     # THE DEFECT, STATED AS A PROPERTY. `runquota-$UID` is a uid rendered
     # into a path, so the path contained a digit. Nothing caller-derived
-    # can survive this assertion, and it goes red against the pre-M13d
+    # can survive this assertion, and it goes red against the old per-uid
     # default on any host whose uid is not the empty string -- which is
     # every host.
     for ch in path:

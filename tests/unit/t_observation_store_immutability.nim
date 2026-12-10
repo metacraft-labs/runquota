@@ -1,4 +1,4 @@
-## M9 gate, clause 3, and OS-3: an attempt to update a written execution
+## Rows are immutable after write: an attempt to update a written execution
 ## row fails.
 ##
 ## The assertion is made at the SQL level rather than through the library's
@@ -62,7 +62,9 @@ suite "observation_store_immutability":
       "update executions set peak_rss_bytes = 0;")
     check not update.ok
     check "executions" in update.error
-    check "OS-3" in update.error
+    # The trigger's message, frozen in every store's schema (see
+    # scripts/check_private_references.sh).
+    check "rows are immutable after write (OS-3)" in update.error
 
   test "an update inside a transaction is rolled back whole":
     let dir = scratchDir("txn")
@@ -92,7 +94,7 @@ suite "observation_store_immutability":
 
   test "deletion stays possible, because retention has to prune":
     # Immutability is about the CONTENT of a row, not its existence.
-    # Append-only retention (M15) deletes whole rows and cascades to
+    # Append-only retention deletes whole rows and cascades to
     # extension tables; a trigger that blocked deletes would make the
     # store unbounded.
     let dir = scratchDir("delete")

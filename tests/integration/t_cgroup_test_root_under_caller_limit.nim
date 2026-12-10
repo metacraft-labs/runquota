@@ -160,6 +160,9 @@ when defined(linux):
         check output.field("caller_cgroup") in why
         check "memory.max=1073741824" in why
         check "-p Delegate=yes" in why
+        # The skip says what happens to the test, not to a launcher's tree.
+        check "the tree runs in the launcher's cgroup" notin why
+        check why.endsWith("so this test has no cgroup root and is skipped")
 
     test "(c) the agent session's scope is left: the root is beside runquota.slice":
       if reason.len > 0:

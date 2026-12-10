@@ -3,7 +3,7 @@
 | Field | Value |
 | --- | --- |
 | Status | Open |
-| Observed in | runquota `agents` @ `a434a787` (rebased past `7c41272d`), `scripts/run_tests.sh` with `RUNQUOTA_ALLOW_MISSING_SQLITE=1`, full suite, Windows 11 (eli-pc), 2026-12-04 |
+| Observed in | runquota `agents` @ `a434a787` (rebased past `7c41272d`), `scripts/run_tests.sh` with `RUNQUOTA_ALLOW_MISSING_SQLITE=1`, full suite, a Windows 11 workstation, 2026-12-04 |
 | Area | `libs/runquota_core/src/runquota_core/sqlite_inproc.nim` (`openConnection`), every test that opens a real `runquota_observation_store` |
 | Expectation | `scripts/run_tests.sh` header: the suite runs green on a developer host; `RUNQUOTA_ALLOW_MISSING_SQLITE=1` degrades gracefully where sqlite is genuinely absent |
 | Kind | defect (test environment sensitivity) |

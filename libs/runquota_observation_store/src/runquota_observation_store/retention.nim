@@ -7,11 +7,13 @@
 ## * bounded by BOTH age and row count, with configurable limits;
 ## * pruning cascades to extension rows;
 ## * pruning is crash-safe and does not hold the write path;
-## * ``hosts`` and ``host_profiles`` are retained as long as any row
-##   references them — a pruned execution history MUST NOT orphan hardware
-##   context.
+## * ``hosts``, ``users``, ``hardware_identities``, ``host_hardware`` and
+##   ``projects`` are never pruned — a pruned execution history MUST NOT
+##   orphan hardware context — and ``tasks`` and ``repositories`` are pruned
+##   only when nothing references them (schema 12, "The identity chain"
+##   in ``docs/database.md``).
 ##
-## THE CASCADE IS M12'S AND IS NOT REBUILT HERE. ``extensions.nim`` already
+## THE CASCADE BELONGS TO THE EXTENSION MECHANISM AND IS NOT REBUILT HERE. ``extensions.nim`` already
 ## owns "which extension tables exist" (the registry) and "one transaction
 ## per pass"; this module supplies the two BOUNDS and the ambient table,
 ## and reaches the extension rows through the same code. What is new below
@@ -23,20 +25,22 @@
 ## WHAT THIS MODULE DELIBERATELY DOES NOT DELETE, and why the omission is
 ## the requirement rather than an oversight:
 ##
-## * ``hosts`` and ``host_profiles``. A machine whose hardware last changed
-##   two years ago has a CURRENT profile row whose ``valid_from`` is two
-##   years old, and every execution ever recorded on it points at that row.
-##   An age bound applied to hardware would delete exactly the row every
-##   surviving execution needs, and OS-6 would be gone with it: an
-##   execution whose profile cannot be resolved is a duration pooled across
-##   unknown hardware. The hardware dimension is not aged out; it is
-##   retained as long as anything references it, which for a live machine
-##   is forever.
+## * ``hosts``, ``hardware_identities`` and ``host_hardware``. A machine
+##   whose hardware last changed two years ago has a hardware row first
+##   seen two years ago, and every execution ever recorded on it points at
+##   that row. An age bound applied to hardware would delete exactly the
+##   row every surviving execution needs, and hardware-qualified statistics
+##   would be gone with it: an execution whose hardware cannot be resolved
+##   is a duration pooled across unknown hardware. These grow with
+##   machines and hardware changes, not with work, and pruning
+##   ``host_hardware`` would reset a pair's ``first_seen_at`` when it was
+##   written again. ``projects`` is never pruned either: runs are kept, so
+##   a project always stays referenced.
 ## * ``runs``. A run is the parent of the executions retention removes, and
 ##   the spine's foreign keys point from execution to run rather than the
 ##   other way, so a run left behind orphans nothing. Pruning empty runs
 ##   would be a defensible extra; it is not what the specification asks
-##   for, and M12's cascade test pins that a prune leaves them alone.
+##   for, and the extension cascade test pins that a prune leaves them alone.
 ##
 ## CRASH SAFETY, STATED PRECISELY. Each pass below is one SQLite
 ## transaction, so a process killed while one is open leaves the store as
@@ -57,7 +61,7 @@
 
 import std/[locks, options, os, strutils]
 
-import ./ambient, ./extensions, ./ids, ./schema, ./sqlite_cli, ./store
+import ./ambient, ./extensions, ./fleet, ./ids, ./schema, ./sqlite_cli, ./store
 
 type
   RetentionPolicy* = object
@@ -78,11 +82,18 @@ type
     carriedRowsRemoved*: int64
     ambientSamplesRemoved*: int64
     extensionsCascaded*: seq[string]
+    tasksRemoved*: int64
+    repositoriesRemoved*: int64
+      ## Identities no execution (a task) or no task (a repository)
+      ## referenced any more, pruned store-wide after the executions.
+    journalEntriesRemoved*: int64
+      ## Ship-journal entries at or below the acknowledged cursor, which
+      ## the fleet hub already holds (``fleet.pruneAcknowledgedJournal``).
     hostsRetained*: int64
       ## Counted AFTER the pass. The caller compares it with what was there
       ## before; a retention run that removed hardware context would be
       ## visible here and in ``orphanReport`` both.
-    hostProfilesRetained*: int64
+    hardwareIdentitiesRetained*: int64
     detail*: string
 
   OrphanReport* = object
@@ -92,13 +103,18 @@ type
     ## a manufactured orphan of each shape and requires it to report one.
     checked*: bool
     detail*: string
-    hostProfilesWithoutHost*: int64
+    hostHardwareWithoutHost*: int64
+    hostHardwareWithoutIdentity*: int64
     runsWithoutHost*: int64
+    runsWithoutProject*: int64
     executionsWithoutHost*: int64
     executionsWithoutProfile*: int64
-      ## Counts rows whose ``host_profile_id`` is SET and does not resolve.
-      ## A NULL profile is not an orphan, it is an unknown — the store
-      ## records "nobody said" as NULL everywhere else too.
+      ## Counts rows whose ``hardware_id`` is SET and whose (host,
+      ## hardware) pair is not in ``host_hardware``. A NULL hardware id is
+      ## not an orphan, it is an unknown — the store records "nobody said"
+      ## as NULL everywhere else too.
+    executionsWithoutTask*: int64
+    tasksWithoutRepository*: int64
     ambientSamplesWithoutHost*: int64
     extensionRowsWithoutExecution*: int64
     carriedRowsWithoutExecution*: int64
@@ -112,8 +128,10 @@ proc noRetention*(): RetentionPolicy =
 
 proc orphans*(report: OrphanReport): int64 =
   ## The single number the assertions are written against.
-  report.hostProfilesWithoutHost + report.runsWithoutHost +
+  report.hostHardwareWithoutHost + report.hostHardwareWithoutIdentity +
+    report.runsWithoutHost + report.runsWithoutProject +
     report.executionsWithoutHost + report.executionsWithoutProfile +
+    report.executionsWithoutTask + report.tasksWithoutRepository +
     report.ambientSamplesWithoutHost +
     report.extensionRowsWithoutExecution +
     report.carriedRowsWithoutExecution
@@ -143,19 +161,33 @@ proc orphanReport*(store: ObservationStore): OrphanReport =
     result.detail = "store is not open"
     return
 
-  result.hostProfilesWithoutHost = store.scalar(
-    "select count(*) from host_profiles p where not exists (" &
+  result.hostHardwareWithoutHost = store.scalar(
+    "select count(*) from host_hardware p where not exists (" &
     "select 1 from hosts h where h.host_id = p.host_id);")
+  result.hostHardwareWithoutIdentity = store.scalar(
+    "select count(*) from host_hardware p where not exists (" &
+    "select 1 from hardware_identities i where " &
+    "i.hardware_id = p.hardware_id);")
   result.runsWithoutHost = store.scalar(
     "select count(*) from runs r where not exists (" &
     "select 1 from hosts h where h.host_id = r.host_id);")
+  result.runsWithoutProject = store.scalar(
+    "select count(*) from runs r where r.project_id is not null and " &
+    "not exists (select 1 from projects p where " &
+    "p.project_id = r.project_id);")
   result.executionsWithoutHost = store.scalar(
     "select count(*) from executions e where not exists (" &
     "select 1 from hosts h where h.host_id = e.host_id);")
   result.executionsWithoutProfile = store.scalar(
-    "select count(*) from executions e where e.host_profile_id is not null " &
-    "and not exists (select 1 from host_profiles p where " &
-    "p.host_id = e.host_id and p.profile_id = e.host_profile_id);")
+    "select count(*) from executions e where e.hardware_id is not null " &
+    "and not exists (select 1 from host_hardware p where " &
+    "p.host_id = e.host_id and p.hardware_id = e.hardware_id);")
+  result.executionsWithoutTask = store.scalar(
+    "select count(*) from executions e where e.task_id is not null " &
+    "and not exists (select 1 from tasks t where t.task_id = e.task_id);")
+  result.tasksWithoutRepository = store.scalar(
+    "select count(*) from tasks t where not exists (select 1 from " &
+    "repositories r where r.repository_id = t.repository_id);")
   result.ambientSamplesWithoutHost = store.scalar(
     "select count(*) from ambient_samples a where not exists (" &
     "select 1 from hosts h where h.host_id = a.host_id);")
@@ -210,12 +242,55 @@ proc pruneAmbientSamples(store: ObservationStore; hostId: string;
     if doomed > 0:
       report.ambientSamplesRemoved += doomed
 
+const IdentityPruneChunk* = 512
+  ## Identity rows decided and deleted per transaction. Each chunk is short
+  ## (an index lookup per row, through ``executions_by_task`` and
+  ## ``tasks_by_repository``), so a queued writer batch never waits on one
+  ## for longer than SQLite's busy timeout.
+
+proc pruneUnreferenced(store: ObservationStore; table, key, referrer,
+                       referrerKey: string; removed: var int64;
+                       detail: var string): bool =
+  ## Deletes every row of ``table`` that no row of ``referrer`` references,
+  ## store-wide, in chunks of ``IdentityPruneChunk``. EACH CHUNK DECIDES
+  ## AND DELETES IN ONE TRANSACTION: SQLite runs one write transaction at a
+  ## time, so a writer batch that names one of these ids either commits
+  ## first (and the delete sees the reference) or after (and writes the
+  ## identity again with its own insert-or-ignore). Deciding in one
+  ## transaction and deleting in another would delete a row a batch had
+  ## just referenced.
+  ##
+  ## The count read before each chunk only steers the loop; the delete
+  ## decides again inside its own transaction, and the report counts what
+  ## that delete removed (``changes()``), not what the read saw: a batch
+  ## that referenced an id in between kept its row.
+  let unreferenced = " from " & table & " t where not exists (select 1 from " &
+    referrer & " r where r." & referrerKey & " = t." & key & ")"
+  while true:
+    let pending = store.scalar("select count(*) from (select 1" &
+      unreferenced & " limit " & $IdentityPruneChunk & ");")
+    if pending < 0:
+      detail = store.lastError
+      return false
+    if pending == 0:
+      return true
+    let deleted = store.runCountingStatement("begin immediate;\ndelete from " &
+      table & " where " & key & " in (select t." & key & unreferenced &
+      " limit " & $IdentityPruneChunk & ");\nselect changes();\ncommit;\n")
+    if deleted < 0:
+      detail = store.lastError
+      return false
+    removed += deleted
+    if pending < IdentityPruneChunk:
+      return true
+
 proc applyRetention*(store: ObservationStore; hostId: string;
                      nowUnixMillis: int64;
                      policy: RetentionPolicy): RetentionReport =
   ## Enforces both bounds for one host, cascading to every extension row
-  ## and every carried row, and never touching ``hosts`` or
-  ## ``host_profiles``.
+  ## and every carried row, then prunes the tasks and repositories nothing
+  ## references any more, and never touches ``hosts`` or the hardware
+  ## rows.
   ##
   ## The AGE bound runs first and the COUNT bound second, and the order is
   ## not arbitrary: the count bound asks "which rows are outside the newest
@@ -226,7 +301,8 @@ proc applyRetention*(store: ObservationStore; hostId: string;
   result = RetentionReport(applied: false, ageBoundApplied: false,
     countBoundApplied: false, executionsRemoved: 0, extensionRowsRemoved: 0,
     carriedRowsRemoved: 0, ambientSamplesRemoved: 0, extensionsCascaded: @[],
-    hostsRetained: -1, hostProfilesRetained: -1, detail: "")
+    tasksRemoved: 0, repositoriesRemoved: 0,
+    hostsRetained: -1, hardwareIdentitiesRetained: -1, detail: "")
   if not store.captureEnabled:
     result.detail = "store is not open"
     return
@@ -266,14 +342,34 @@ proc applyRetention*(store: ObservationStore; hostId: string;
   if result.detail.len > 0:
     return
 
+  # THE IDENTITIES THE PRUNED EXECUTIONS LEFT UNREFERENCED, tasks before
+  # repositories (a task references its repository). Only the spine's
+  # references count: an extension row is opaque, so an identity named only
+  # by one is pruned like any other.
+  if not store.pruneUnreferenced("tasks", "task_id", "executions",
+      "task_id", result.tasksRemoved, result.detail):
+    return
+  if not store.pruneUnreferenced("repositories", "repository_id", "tasks",
+      "repository_id", result.repositoriesRemoved, result.detail):
+    return
+  # THE SHIP JOURNAL'S ACKNOWLEDGED ENTRIES, and only those: an entry above
+  # the cursor stays until an export reaches it, which skips a row this pass
+  # removed and counts it (docs/database.md, "Shipping to the fleet store").
+  let journalRemoved = store.pruneAcknowledgedJournal()
+  if journalRemoved < 0:
+    result.detail = store.lastError
+    return
+  result.journalEntriesRemoved += journalRemoved
+
   let retained = store.runQuery("select (select count(*) from hosts), " &
-    "(select count(*) from host_profiles);")
+    "(select count(*) from hardware_identities);")
   if retained.len != 1 or retained[0].len != 2:
     result.detail = "retention completed, but retained host counts could not be read"
     return
   try:
     result.hostsRetained = parseBiggestInt(retained[0][0].strip())
-    result.hostProfilesRetained = parseBiggestInt(retained[0][1].strip())
+    result.hardwareIdentitiesRetained =
+      parseBiggestInt(retained[0][1].strip())
   except ValueError:
     result.detail = "retained host counts could not be decoded"
     return
@@ -283,7 +379,7 @@ proc applyRetention*(store: ObservationStore; hostId: string;
 # The scheduled pass
 # ---------------------------------------------------------------------------
 #
-# WHY THIS EXISTS AT ALL. Everything above was built by M15 and CALLED BY
+# WHY THIS EXISTS AT ALL. Everything above was built with retention and CALLED BY
 # NOBODY: the only occurrence of ``applyRetention`` outside the tests was
 # its own definition, so a long-lived ``runquotad`` grew its store without
 # limit. Any store that captures for long -- capture turned on by a
@@ -307,7 +403,7 @@ proc applyRetention*(store: ObservationStore; hostId: string;
 #
 # WHY IT PREFERS AN IDLE MACHINE, AND WHY IT WILL NOT WAIT FOREVER. A bulk
 # delete competes for the same disk as the work being observed, which is
-# what OS-1 exists to prevent, and the natural moment to pay for it is one
+# what "observation never perturbs" exists to prevent, and the natural moment to pay for it is one
 # where no lease is live. The lease authority already publishes that number
 # for the ambient sampler, so the gate costs nothing new. But "prune only
 # when idle" alone is not a bound: a machine that is never idle would never
@@ -425,8 +521,8 @@ proc sweepOnce(store: var ObservationStore; path, hostId: string;
   ## One pass, with NO LOCK HELD while it runs.
   ##
   ## The handle is reopened whenever it is no longer usable. A pass that
-  ## fails a write degrades its own store object permanently (OS-4's
-  ## "degrade, never fail" applies to the object, not to the file), so
+  ## fails a write degrades its own store object permanently ("degrade,
+  ## never fail" applies to the object, not to the file), so
   ## without this a single full disk would silence retention for the
   ## daemon's whole life even after the disk was emptied. The reopen is
   ## once per tick at worst, which at the default cadence is once an hour.
@@ -456,7 +552,7 @@ proc sweepOnce(store: var ObservationStore; path, hostId: string;
         sweeperAmbientSamplesRemoved += report.ambientSamplesRemoved
         sweeperLastDetail = ""
       else:
-        # OS-4. A pass that could not run is COUNTED and the reason kept;
+        # Degrade, never fail. A pass that could not run is COUNTED and the reason kept;
         # it is never raised, never retried in a tight loop, and never
         # allowed to reach the lease authority. A full disk, a store made
         # read-only underneath the daemon, or a file somebody deleted all

@@ -18,8 +18,8 @@ resource peaks, ambient host load, and product-specific facts in extension table
 This document describes the schema, the extension mechanism, retention,
 cross-host merge, redaction and the write path. Observations reach the
 daemon over its socket today. A shared-memory ring that carries them off the
-client's hot path is planned, with the socket kept as its fallback (the M13
-and M22 measurements below).
+client's hot path is planned, with the socket kept as its fallback (see the socket write-path
+and ring measurements below).
 
 Both Reprobuild and the CodeTracer test runner are clients of this store; the
 test runner reports each test process it runs.
@@ -29,17 +29,18 @@ not monitor client process trees. Per-execution resource figures are therefore
 **client-reported**, as they already are for learned estimates; the daemon samples
 only host-wide totals and derives foreign load by difference.
 
-The implementation lives in `libs/runquota_observation_store`. Capture is off
-unless `runquotad --measurement capture=on` turns it on (see "Capture is off
-by default" below); M13 measures the socket path's overhead as the fallback's
+The implementation lives in `libs/runquota_observation_store`. Capture is on
+unless `runquotad --measurement capture=off` turns it off (see "Capture is on
+by default" below); the socket write path's benchmark measures its overhead as the fallback's
 cost and supplies the client-declared run boundaries the `runs` row is still
 missing.
 
 ### What exists today
 
-The execution spine (`runs`, `executions`), `hosts`, `host_profiles`,
-`ambient_samples` and `extension_registry` are created, migrated, written and
-read. The daemon opens the store at startup — after binding its endpoint,
+The execution spine (`runs`, `executions`), `hosts`, the identity tables
+(`hardware_identities`, `host_hardware`, `repositories`, `tasks`,
+`projects`; see "The identity chain" below), `ambient_samples` and
+`extension_registry` are created, migrated, written and read. The daemon opens the store at startup — after binding its endpoint,
 see "When the endpoint appears" — and reports on stdout whether capture is on.
 
 **Domain extensions are live as a mechanism, with no extension yet using
@@ -52,9 +53,49 @@ Retention cascades from the spine into every registered extension in one
 transaction, driven by `extension_registry` rather than by any list in
 RunQuota. **An extension's version and the spine's move independently**:
 neither migration touches the other's schema. The two extensions that will
-really exist, `ext_test_execution` and `ext_repro_action`, are M19 and M17;
+really exist, `ext_test_execution` and `ext_repro_action`, belong to the test runner's
+history reporter and to Reprobuild's action table;
 the mechanism was deliberately built and gated against a synthetic
 extension so that no one product's shape decided what it can express.
+
+**A declaration is data, never SQL.** A ladder is a list of steps, and each
+step is a list of three kinds of operation: create the table, add a column,
+create an index. A column has a name, one of four types (`text`, `integer`,
+`real`, `blob`), whether it is required, an optional default, an optional
+list of allowed values, and whether it is *releasable*. RunQuota writes every
+statement itself: the two key columns, the primary key on them and the
+foreign key to `executions` are always its own, names that would need quoting
+are refused rather than quoted, and defaults and allowed values are written
+as literals RunQuota encodes. The composed statements run on a connection
+that can attach no database, under a SQLite authorizer
+([`sqlite3_set_authorizer`](https://www.sqlite.org/c3ref/set_authorizer.html))
+that admits only the extension table's own DDL and the handful of built-in
+functions SQLite's own `alter table` calls. SQLite does not show the authorizer
+the functions in an added column's DEFAULT or CHECK, so the composed text is
+also checked for any parenthesis outside RunQuota's own constructs, and for
+`select`. A client that predates the data form and sends SQL text is answered
+`refused-format`, and none of its text runs. A client talking to a daemon
+that predates the data form sends that daemon the DDL its own copy of the
+composer renders, so even an older daemon runs only RunQuota's composition.
+
+**The registry keeps the ladder it was declared with.** `extension_registry`
+records each extension's steps up to its registered version in the ladder's
+canonical byte form (`ladder`, the same bytes the protocol carries) and the
+SHA-256 of those bytes (`ladder_digest`, `sha256:` and 64 lowercase hex
+digits). One extension id and version name one schema: a declaration whose
+steps differ from the recorded ladder for the versions both cover is refused
+`refused-ladder-conflict`, and nothing runs. That covers a second ladder for
+the registered version, an older client's first steps, and a newer client
+that rewrites a step instead of adding one. A releasable column is the owning
+product's statement that the column carries no path, branch name or command
+shape, so an export policy that redacts extension text may keep it.
+RunQuota records the mark with the ladder and does not interpret the column.
+An extension registered while ladders were SQL text has no recorded ladder,
+and conflicts with nothing, until a data-form declaration records one: the
+first declaration of its registered version, or the first that migrates it.
+Either is accepted only when its steps up to the registered version compose
+exactly the columns the table has, and is otherwise refused
+`refused-ladder-conflict`.
 
 **Attaching a row asks the database nothing.** Admitting a row needs two
 facts from `extension_registry` — that the extension is registered, and
@@ -84,6 +125,28 @@ threads, and both exist so that nothing on the lease path waits for IO:
   session, one immutable `executions` row per finished lease — and a drain
   thread batches them to SQLite. A full queue drops the row and counts it;
   losing an observation always beats perturbing the work being observed.
+  Each loss is also charged to its run: the queue refusing a row, a batch
+  rolled back, a `LeaseFinished` refused as contradictory, and a lease
+  released or reclaimed while its execution was still running. One
+  execution is charged once, however many of those happen to it. A `runs`
+  row is not lost that way: every later execution of the run names it, and
+  `executions`' foreign key to `runs` would refuse each one and its whole
+  batch with it. A `runs` row the queue refuses is owed by the daemon and
+  offered again ahead of the run's next row, and an execution whose run is
+  still owed its row is not queued at all (it is counted dropped and charged
+  to the run). A `runs` row rolled back with its batch goes back to the
+  front of the writer's next pass, for up to five passes, and is then
+  handed back to the daemon, which owes it again. It is counted dropped
+  only when its run ends without it; `run_rows_owed` in
+  `runquota observations --json` says how many runs are owed theirs now. A
+  `runs` row is written when its
+  session registers and never changes, so when the session ends the daemon
+  writes the run's **end record** (`run_ends`, schema version 10): the
+  count, and `degraded` when it is not 0. A run's verdict is the two rows
+  read together (the drops summed, the worse completeness), and the export's
+  `run_capture_completeness` / `run_dropped_observations` and sizing replay
+  read it that way. `runquota observations --json` reports
+  `run_ends_written` and `run_ends_lost`.
 - The **ambient sampler** takes `ambient_samples`, on a fixed cadence rather
   than on an event. `--ambient-sample-interval-millis N` sets the cadence and
   `0` turns it off. **It writes only while at least one lease is live.** Fixed
@@ -93,7 +156,7 @@ threads, and both exist so that nothing on the lease path waits for IO:
   gate a one-second cadence would write about 86k such rows per host per day
   through an idle night. Gating costs no information and bounds ambient growth
   by build activity, the same bound the spine already obeys. Bounded retention
-  (M15) is scheduled by the daemon as well — see "Retention" below — so both
+  is scheduled by the daemon as well — see "Retention" below — so both
   tables are bounded in row count and in age, not only by how much work the
   host does.
 
@@ -141,7 +204,8 @@ and does not inspect client process trees, so `self_*` is the arithmetic sum of
 what clients report about their own live executions and `foreign_*` is the
 residual, clamped at zero. Nothing feeds `self_*` in production yet — RQSP
 carries no in-flight figures from a running client — so a live daemon currently
-records everything it admitted as foreign, and M13 is where that is wired up.
+records everything it admitted as foreign, and the socket write path is where
+that is wired up.
 
 A tick that cannot support a measurement writes **no row** and is counted
 instead: an unavailable reading, a pair of kernel counters that did not move, a
@@ -170,12 +234,94 @@ failure mode hardest to notice, because the aggregates still carry *a* hardware
 dimension and simply never pool. `host_id` is not derived from the hostname, the
 address, or anything else two machines can share, because a derived identity
 silently merges the histories of unrelated machines. At startup the daemon
-detects its hardware, hashes the descriptive columns, and reuses the current
-`host_profiles` row when the hash is unchanged. A change closes the old row at
-that instant and opens the new one at the same instant, so the intervals are
-contiguous and non-overlapping; already-written `executions` keep pointing at
-the profile that was current when they ran. Schema version 3 enforces at most
-one open profile per host.
+detects its hardware and hashes the descriptive columns; the hash is the
+hardware's identity (see "The identity chain" below). Unchanged hardware
+writes nothing. A change adds a hardware row and a (host, hardware) pair and
+closes nothing, so already-written `executions` keep pointing at the hardware
+that was current when they ran, and hardware that comes back returns to its
+earlier id.
+
+### The identity chain (schema version 12)
+
+Hardware, a repository, a task and a project are each a row of their own,
+written once and referenced by id from every event, so no event repeats an
+identity's content:
+
+```text
+execution ──► task ──► repository
+    ├──► host ──► host_hardware ──► hardware identity
+    ├──► hardware identity  (the one current when it ran)
+    ├──► run ──► host, project
+    └──► owner (users)
+```
+
+| Table | Key | Content |
+|-------|-----|---------|
+| `hardware_identities` | `hardware_id` | the descriptive hardware columns; no host, no interval |
+| `host_hardware` | (`host_id`, `hardware_id`) | `first_seen_at_unix_millis` |
+| `repositories` | `repository_id` | `canonical_remote` (at most 512 bytes) |
+| `tasks` | `task_id` | `repository_id`, `kind` (at most 32 bytes), `name` (at most 512 bytes) |
+| `projects` | `project_id` | `name` (at most 256 bytes) |
+
+**The ids are content addresses**, so any reporter computes them with no
+round trip and sends only the id: `sha256:` and the SHA-256, in lowercase
+hex, of a version tag on the first line followed by one field per line written
+`name=<byte length>:<value>`, which no value can forge a boundary in.
+`hardware_id` is the profile hash the store always kept (tag
+`runquota-host-profile/1`), so two machines with identical hardware share it.
+The others are `runquota-repository/1` over `canonical_remote`,
+`runquota-task/1` over `repository_id`, `kind` and `name`, and
+`runquota-project/1` over `name`. The encodings never change: a changed rule
+is a new tag, which gives new ids rather than colliding with the old ones.
+`libs/runquota_core/src/runquota_core/identity_ids.nim` holds them, and
+`tests/unit/t_identity_ids.nim` pins them.
+
+A repository's `canonical_remote` is the URL of the remote the client builds
+from with the scheme, credentials, port and every trailing `/` and `.git`
+removed, an SCP-style `git@host:owner/name` rewritten as `host/owner/name`
+(`user@[::1]:path` as `[::1]/path`), and the host lowercased; the path is
+lowercased only on `github.com`. Canonicalizing the result again changes
+nothing, which is what the daemon checks of a declared remote. A host must be
+a host name (letters, digits, `.`, `-`, `_`) or a bracketed IP literal, and a
+remote with any other host counts as having none. `host:repo` and
+`host:/repo` give the same id. A `file://` remote, a path or no remote gives `local:` and the
+repository's root commit (the smallest by hash when there are several); a
+shallow clone has no root and names the empty repository, whose
+`canonical_remote` is `''`. A task outside any repository names the empty
+repository too.
+
+`executions` carries `hardware_id` (in place of the old per-host profile id)
+and a nullable `task_id`; a non-NULL (`host_id`, `hardware_id`) must be a
+`host_hardware` row. `runs` carries `project_id` in place of the project's
+name. `ambient_samples` carries the daemon's `hardware_id`, and a daemon that
+could not establish its hardware writes no samples. The daemon stamps the
+host and hardware itself; a client supplies only the task and the project.
+A row that names an identity is queued together with that identity's row, so
+a row is never written without its identity and retention can never leave its
+reference dangling. The identity row is inserted when new, and replaces a row
+the store holds only as a redacted copy (one merged in from a `default`
+export); otherwise the existing row stands. A project name or a task outside
+the bounds (an empty name, one longer than the table holds, a remote that is
+not canonical) is written as no project or no task, never as a refused
+batch; the daemon already refuses one on the wire.
+
+**Reads are per host and hardware.** Because identical machines share a
+`hardware_id`, every estimate, ranking, sizing profile and published
+aggregate groups by (`host_id`, `hardware_id`); nothing pools two hosts'
+rows. `runquota profile` and `runquota sizing` write a profile as
+`<host_id>/<hardware_id>`.
+
+**Migrating to version 12** fills the hardware rows from the old profiles,
+gives each execution its profile's hash (NULL when it had no profile, or when
+its profile row was missing; that count is kept in `store_metadata` under
+`v12_unresolved_hardware`), turns each run's project name into a `projects`
+row (a name that is empty or longer than 256 bytes, which version 11 did not
+bound, leaves the run with no project, counted under
+`v12_unrecorded_projects`), keeps old ambient samples with a NULL `hardware_id`, and drops the old
+profile table. `runs` and `executions` are rebuilt in place, as version 9
+rebuilt `executions`; the rebuilt `runs` keeps its `owner_uid` and the
+version-11 triggers on it. It is one transaction: a failure leaves
+version 11.
 
 Two detection notes. `swap_bytes` is recorded at whole-GiB granularity because
 macOS has no configured swap size — the dynamic pager grows swap files on
@@ -220,7 +366,7 @@ bound its endpoint, so for all of it the daemon had no socket and had printed
 nothing, and a client that starts a daemon and waits a bounded time for it
 reported it unreachable.
 
-OS-4 already said the store is secondary to lease service — a store that fails
+The degrade-never-fail rule already said the store is secondary to lease service — a store that fails
 its check degrades to no capture and the daemon keeps serving leases — so
 nothing about admission waits for the verdict. The order is now:
 
@@ -254,6 +400,9 @@ Two consequences, stated rather than discovered:
   during verification is judged against the owners seen by this daemon only;
   an owner-id collision with an owner recorded by an EARLIER daemon is refused
   from the moment the store is installed, not before.
+- **An owner first seen during verification is recorded when the store is
+  installed.** Its `users` row is queued then, ahead of any execution its
+  still-open connection can finish (see "users" above).
 - **A shutdown during verification waits for the check.** The check running
   on its thread is not interrupted; the daemon joins the thread before it
   stops the writer threads that thread starts.
@@ -312,6 +461,20 @@ principal first connects, queued on the observation writer ahead of every row
 that principal's leases can produce. The name is resolved on the connection's
 own worker **before** the daemon-wide lock, because resolution can block on
 NSS/LDAP or a domain controller.
+
+**An owner first seen while capture is off still gets its row.** A Hello
+answered before capture is on — most often while the store is still being
+verified (see "When the endpoint appears") — cannot write anything, but the
+daemon remembers the principal and the name it resolved to. When the store is
+installed it queues the row for every such owner, and it checks again ahead of
+every execution it queues, so a connection opened before capture and used
+after it does not have its executions refused by `executions_owner_is_a_user`.
+A row the writer refused at the door is owed in the same way and queued again
+ahead of that owner's next execution. A row that was queued and then rolled
+back with its batch (a lock held past the busy timeout, a full disk) is not
+lost with it: the writer puts it back at the front of its next pass, for up
+to five passes, and only then counts it in `owner_records_lost` and hands the
+owner back to the daemon, which owes it a row again.
 
 **Renames.** The key is stable across a rename — a uid or a SID does not change
 when an account's name does — but the stored name can go stale. When the name
@@ -636,16 +799,21 @@ creating the directory -- and needs the rights its directory grants: an
 elevated prompt on Windows, root elsewhere. The daemon's account only reads it,
 and a budget is not a secret, so the file is world-readable.
 
-## Capture is off by default
+## Capture is on by default
 
 Capture is the `capture` measurement. Every measurement is held to a budget
 (with all of them on, a build may take at most 1% more wall and CPU time than
 with all of them off), and the overhead gate (`just bench-overhead-gate`)
-measured capture above it, so it is **off by default** until a gate run passes
-with it on. `runquotad --measurement capture=on` turns it on. Its readers need
-the history to already exist at the moment a question is asked, and nobody
-can retroactively capture the week that would have answered "did this test
-ever pass on this host", so turn it on on any host whose history matters.
+measures capture against it. Capture is **on by default** all the same: its
+readers need the history to already exist at the moment a question is
+asked, and nobody can retroactively capture the week that would have
+answered "did this test ever pass on this host". A cost the gate measures is
+work to reduce, not a reason to turn it off. `runquotad --measurement
+capture=off` turns it off.
+
+A daemon started for a test or a benchmark therefore names its own host
+state (`--host-identity-file` in a scratch directory) or turns capture off;
+otherwise it records into the host's store.
 
 With capture on, `runquotad` with no store flag records into
 `<host state directory>/observations.sqlite3` — beside the host identity
@@ -659,8 +827,8 @@ Where, in precedence order:
 | Setting | Effect |
 |---|---|
 | `--no-write-stats` | Capture off; `--measurement capture=on` beside it is refused (exit 2) rather than settled by argument order. Nothing is opened, no store file and no host identity file is created, and admission carries on untouched. Wins over `--observation-db`. |
-| capture not turned on | Capture off (the default); the startup report says so and names the switch. |
-| `--observation-db PATH` | Capture into `PATH`. Naming a file does not turn capture on by itself. |
+| `--measurement capture=off` | Capture off; the startup report says so and names the switch. |
+| `--observation-db PATH` | Capture into `PATH`. Naming a file does not turn capture back on once it is off. |
 | neither | Capture into the host default beside the host identity file. |
 
 The ambient sampler writes into the store, so with capture off no ambient
@@ -668,13 +836,17 @@ samples are taken either.
 
 On a host where the state directory has not been provisioned, capture
 degrades to off with a report naming the directory and the command that
-creates it — the same OS-4 degradation a corrupt store gets, and for the same
+creates it — the same degrade-never-fail degradation a corrupt store gets, and for the same
 reason: an advisory subsystem may not take out a machine's build capacity.
 
 `runquota observations --json` (RQSP inspection subject `observations`)
 reports whether
 capture is on, which store is open, how many in-flight client reports were
 accepted and refused, and how many rows were dropped or failed to write.
+A batch the store refused is counted in `write_failures`, and the reason
+SQLite gave for the latest one is `last_write_error` (empty while
+`write_failures` is 0); the first such failure is also printed on the
+daemon's stdout, once.
 
 ## Reading it back
 
@@ -730,7 +902,7 @@ Flags: `--limit N`, `--all-users` (widen to host scope), `--all-profiles`,
 
 **`export` is the general answer and `top` is a shortcut.** An exported
 row carries every column of `executions` plus the `runs` and
-`host_profiles` context that makes it readable on its own, so percentiles,
+`hardware_identities` context that makes it readable on its own, so percentiles,
 before-and-after comparisons, grade filtering and every question nobody
 has anticipated are `jq` expressions over it. RunQuota deliberately ships
 no query language, no filter grammar and no verb per question: those are
@@ -791,13 +963,21 @@ any list in RunQuota. The doomed set is a value (`DoomedExecutions`) rather
 than a timestamp, because a row-count bound cannot be expressed as one: which
 rows are outside the newest N depends on how many others there are.
 
-**Retention never deletes `hosts` or `host_profiles`, and that is the
-requirement rather than an omission.** A machine whose hardware last changed
-two years ago has a *current* profile row whose `valid_from` is two years old
-and which every surviving execution points at, so an age bound applied to
-hardware deletes exactly the row every survivor needs — and OS-6 goes with
-it, because an execution whose profile cannot be resolved is a duration
-pooled across unknown hardware. `orphanReport` checks the whole store by
+**Retention never deletes `hosts`, `users`, `hardware_identities`,
+`host_hardware` or `projects`, and that is the requirement rather than an
+omission.** A machine whose hardware last changed two years ago has a hardware
+row first seen two years ago that every surviving execution points at, so an
+age bound applied to hardware deletes exactly the row every survivor needs —
+and hardware-qualified statistics go with it, because an execution whose
+hardware cannot be resolved is a duration pooled across unknown hardware.
+Runs are kept, so a project always stays referenced. **Tasks and
+repositories grow with work** and are pruned once nothing references them:
+after the executions, every task no execution names and then every
+repository no task names, store-wide, in chunks of 512, each chunk one short
+transaction that decides and deletes together, so a writer batch naming one
+of them either commits first and is seen, or commits after and writes the
+identity again. Only spine columns count as references; an identity named
+only by an extension row is pruned. `orphanReport` checks the whole store by
 outer join rather than by trusting foreign keys, so it can see a state the
 library itself cannot create.
 
@@ -864,8 +1044,8 @@ integration test takes a lease and records an in-flight report inside a real
 pass and pins both against the instants the daemon stamped the pass with.
 The *drain* is a different matter: the writer's batch waits on SQLite's
 five-second busy timeout while a pass holds the write lock. **`LeaseFinished`
-no longer waits for that**, and until recently it did: M13b published the
-aggregate on the completion path, which flushed the writer synchronously, so
+no longer waits for that**, and until recently it did: the published aggregate
+table was refreshed on the completion path, which flushed the writer synchronously, so
 a lease that finished mid-prune waited for the prune. Publication is now
 deferred to a background thread, and the only threads that can wait on a
 pass are that one, the writer's own drain thread, and a client that has asked
@@ -898,12 +1078,13 @@ dropped — but that holds because the writer's 25 ms background drain wins the
 race, not because of the timeout: rebuilding with `.timeout 0` leaves the arm
 green. The timeout only does work for a pass longer than five seconds, which
 is above the fixture's ceiling. When it *is* exhausted the writer drops the
-whole batch and counts it, which is OS-2-honest and is the trade OS-1 asks
-for — losing an observation over perturbing the work — and nothing bounds how
+whole batch and counts it, which is honest about completeness (every drop
+counted) and is the trade the never-perturb rule asks for — losing an observation over perturbing the work — and nothing bounds how
 long a `LeaseFinished` waits below that. The realistic way to reach it is the
 first sweep over a store that accumulated before retention was scheduled.
 
-**Failures degrade and are counted (OS-1, OS-4).** A pass that cannot run —
+**Failures degrade and are counted: observation never perturbs the work,
+and the store degrades rather than fails.** A pass that cannot run —
 a full disk, a store made read-only underneath the daemon, a file somebody
 removed — increments `failures`, keeps its reason in `last_detail`, and
 changes nothing else: the sweeper keeps its cadence, and the daemon keeps
@@ -916,8 +1097,8 @@ whole life.
 `mergeObservationStore` / `mergeObservationStores` union a source database
 into a destination. Every row is an immutable fact about a completed event,
 so the merge is an append-only union with no conflict resolution: executions
-dedup on (`host_id`, `execution_id`), runs on (`host_id`, `run_id`),
-`host_profiles` on (`host_id`, `profile_id`). Neither side needs a daemon —
+dedup on (`host_id`, `execution_id`), runs on (`host_id`, `run_id`), and the
+identity tables on their ids. Neither side needs a daemon —
 the two-path entry point takes only file names.
 
 - **A merge writes nothing that depends on when it ran.** There is no clock
@@ -937,9 +1118,21 @@ the two-path entry point takes only file names.
   an extension the receiver does not know would make the receiver claim to
   know it, which is the claim the quarantine exists to avoid.
 - **A source without the host and hardware dimension is refused**, before
-  anything is written: no `hosts`/`host_profiles` table, a row naming a host
-  that is not there, an execution with a NULL `host_profile_id`, or one naming
-  a profile that is not there. A source at a schema newer than this build
+  anything is written: a missing spine table, a row naming a host that is not
+  there, an execution with a NULL `hardware_id`, or one whose host and
+  hardware are not a `host_hardware` pair.
+- **Every identity row's id is recomputed from its content**, and a row whose
+  id does not match refuses the merge (`refused-identities`) before anything
+  is written, as does one id holding different content in each store. A row
+  holding a redaction token anywhere in its content is weaker than one holding
+  none: it is never checked against or compared with its content (though its
+  id must still be `sha256:` and 64 lowercase hex digits), and a token-free row
+  arriving for its id replaces it — the only change an identity row ever
+  undergoes. A `strict` export, or any source holding an `hmac:` id in any
+  letter case, is refused outright, since its ids join nowhere outside it.
+  `host_hardware.first_seen_at` and `hosts.created_at` take the earlier of the
+  two; `hosts.last_boot_id` is never taken from a source, and a host new to the
+  receiver gets `''`. A source at a schema newer than this build
   understands is refused too, exactly as `openObservationStore` refuses one.
 - **Owners merge as a lattice, and a collision is refused.** `users` rows are
   keyed by an id derived from the principal, so one account seen on two hosts
@@ -950,6 +1143,12 @@ the two-path entry point takes only file names.
   a *different* principal is refused before anything is written, naming both
   principals (`refused-owners`), as is a source execution naming an owner with
   no `users` row on either side.
+- **Two stores that recorded different ladders for one extension are
+  refused** before anything is written (`refused-ladder-conflict`), naming
+  each such extension with both stores' versions and digests. The ladders
+  themselves are compared, never the digests a source stores, and they are
+  compared on the versions both cover, so a store at version 2 of a ladder
+  and one at version 1 of the same ladder merge.
 - **A source older than this build is migrated on a private copy**, taken with
   `vacuum into` beside the destination and deleted afterwards. The source file
   is only read.
@@ -1018,23 +1217,45 @@ The policies are `CLI/stats.md`'s `--redact=none|default|strict`:
 | `runs.git_branch`, `runs.workspace_id` | | ✓ | ✓ |
 | `executions.command_stats_id` | | ✓ | ✓ |
 | `users.name` | | ✓ | ✓ |
+| `users.principal` when it is a SID (`principal_kind` is `sid`) | | ✓ | ✓ |
+| `projects.name`, `runs.entry_point` | | ✓ | ✓ |
+| `repositories.canonical_remote`, `tasks.name` | | ✓ | ✓ |
+| repository, task and project ids, rekeyed as `hmac:` | | | ✓ |
 | `carried_extension_rows.payload` | | ✓ | ✓ |
 | `runs.git_commit`, `runs.profile` | | | ✓ |
-| non-key text in `ext_*` tables | | | ✓ |
+| non-key text in `ext_*` tables | | ✓ | ✓ |
+
+A repository, task or project id is the content address of a guessable
+value, so it is not anonymous: anyone can hash candidate remotes and names and
+compare. `default` keeps the ids, so a later merge can join a redacted export to
+the rows it describes, and a `default` export must not be described as hiding
+which repositories it covers. `strict` replaces every one of them, in its table
+and in every column that references it, by `hmac:` and an HMAC-SHA-256 under a
+key drawn for that export and then discarded, so they join within the export
+and nowhere else; merge refuses such an export. The redaction tokens of the
+remotes, task names, project names and entry points are keyed with the same
+key, because an unkeyed token is itself a hash of a guessable value: it would
+undo the keyed ids, and two `strict` exports would share it.
 
 Two rules explain the shape of that table. Path redaction is **value-shaped**:
 a path can appear in any text cell, including columns the specification says
 are not paths, so it is applied to every table discovered from `sqlite_master`
 rather than to a list of columns somebody expected paths in. Everything else is
-**column-shaped**, and only for spine columns RunQuota owns and can classify —
-OS-5 forbids it from deciding that a product's own column is a branch name, so
-`strict` resolves that by redacting all of them and `default` by redacting none
-of them, which is a visible hole rather than a silent one.
+**column-shaped**, and only for spine columns RunQuota owns and can classify.
 
-`carried_extension_rows.payload` is redacted from `default` upward because it
-is a hex rendering of another machine's row: the scanner is structurally blind
-inside it, and blindness at a trust boundary resolves to redaction rather than
-to "no paths were found".
+Extensions are opaque to RunQuota, which forbids it from deciding that a
+product's own column holds a branch name or a command line. That blindness
+resolves to redaction: replacing a value wholesale without reading it is not
+interpreting it, so both `default` and `strict` replace every non-key text
+value of an `ext_*` table with an `extension` token. A path scan alone would
+not do, because a branch name or a command line need not contain a separator.
+The join keys (`host_id`, `execution_id`) are kept, and integers and reals are
+untouched, as everywhere else.
+
+`carried_extension_rows.payload` is redacted from `default` upward by the same
+rule: it is a hex rendering of another machine's row, so even the path scanner
+is structurally blind inside it, and blindness at a trust boundary resolves to
+redaction rather than to "no paths were found".
 
 Values become `[redacted:<category>:<16 hex of sha256>]`, which is stable, so a
 receiver can still group by a path it cannot read and two exports of one store
@@ -1047,12 +1268,19 @@ key is a broken join, and the spine's ids are specified as opaque anyway), and
 every integer and real — the durations and byte counts the artifact exists to
 carry.
 
-`users.principal` is not redacted either, and that is a limit rather than a
-choice: it is the preimage of `owner_uid` — the uid, or the SID — and merge
-compares it to refuse a hash collision, so a redacted principal would make every
-merge of that export into a store holding the real one look like a collision.
-A SID's domain and RID therefore travel with an export; an organisation that
-must not disclose them should not export that host's store.
+`users.principal` is redacted when it is a SID: a SID names a Windows account
+and its domain, as a name does. A POSIX principal is the decimal uid, which
+`owner_uid` already equals, so it is kept; redacting it would hide nothing.
+Merge compares principals to refuse an owner-id collision (two accounts whose
+ids collided), and a token carries no principal to compare, so merge treats a
+redacted principal as the weaker side, in either order: it matches any
+principal of the same owner id, and the real principal replaces it (schema
+version 15 lets exactly that change through the store's immutability
+trigger). Two real, different principals are still refused. One limit
+remains: a Windows owner id is derived from the SID, and SIDs are
+enumerable (a domain's SID and small relative ids), so someone who hashes
+candidate SIDs can still find the account behind an owner id. The token
+stops casual disclosure, not that.
 
 The applied policy is recorded in an `export_manifest` table written into the
 destination only. It records the format, the policy, the **set of categories
@@ -1074,6 +1302,106 @@ run this way, and its last case rebuilds that template under a `sqlite3` that
 keeps the log and leaves every row in it — the condition in which a copy of
 the main file alone holds an empty store — and requires the template to equal
 the built store row for row.
+
+### Shipping to the fleet store
+
+A host can ship its observations to an organisation's fleet store, so
+questions that span machines ("which hosts run this test slowest") have one
+place to be answered. The host half is in the observation store and the
+daemon; the shipper that sends artifacts to the hub, and the hub, are
+separate programs. Nothing ships unless the host file has a `[fleet]` table
+(see the daemon chapter, *The host file*).
+
+**The ship journal (schema version 14).** An insert trigger on `runs`,
+`run_ends`, `executions`, `execution_cpu_profiles`,
+`execution_memory_profiles` and every `ext_*` table writes one
+`ship_journal` entry per inserted row, in the transaction that inserts it.
+A trigger, rather than the writer, so that no insert path can miss an entry
+and a batch that rolls back leaves neither rows nor entries. An entry names
+the row by its merge key (`host_id` and `run_id` or `execution_id`), and
+carries the owner and start time of the execution or run it belongs to,
+which is what consent is decided by. Entries carry a `seq` that is never
+reused (`autoincrement`), so a cursor over them cannot skip a row the way a
+cursor over rowids could after a delete.
+
+The triggers journal only rows whose `host_id` is the one in
+`fleet_shipping.journal_host_id`. The daemon sets it to its own host id when
+`[fleet]` is present and the `fleet-ship` measurement is on, and clears it
+otherwise, so turning shipping on starts the journal from that moment and
+rows merged in from another host's store are never shipped from this one:
+that host ships its own. Identity rows (`hosts`, `users`, the identity
+chain) are not journaled; they travel as the closure of the rows that
+reference them. `ambient_samples` are not shipped yet: they are host-wide and
+have no owner for the consent rule to place.
+
+The four fleet tables (`ship_journal`, `fleet_shipping`, `fleet_consent`,
+`fleet_unshipped_pruned`) and the journal triggers are the daemon's own. An
+export, a merge and a fleet artifact never carry them.
+
+**Export and acknowledgement.** The shipper asks the daemon, never the file:
+`ExportSince` reads the entries after the acknowledged cursor (at most
+50,000 per call by default), and keeps an entry when its owner is eligible:
+
+- named by `[fleet] share-owners` or `agent-owners` (an account name, a
+  decimal uid, or a glob over names with `*` and `?`): the **service**
+  class;
+- holding a `fleet_consent` interval that contains the row's start time:
+  the **person** class. Consent is never retroactive; a row that started
+  before the owner opted in, or after they opted out, stays on the host.
+
+Everyone else's rows never leave the host, and the cursor passes them.
+
+Each class present becomes one artifact, `runquota.fleet-artifact.v1`: an
+SQLite file built fresh from the migration ladder, holding the selected rows,
+their runs, the identity rows they reference, the extension registry rows of
+the extension tables they come from, and an `export_manifest` naming the
+format, the class, the host and the range. It is copied from one read
+transaction, so it holds committed rows only. Then it is redacted under
+`default` (the table in *Export and redaction*) and vacuumed, so no redacted
+value survives in a free page. Both classes use `default` until a CI policy
+that keeps the columns CI hosts may share exists. The artifact is written
+into `fleet-spool` beside the store, readable by the daemon's account only;
+the answer gives each artifact's path, size and `sha256:` digest. An export
+with no eligible entry writes no artifact and still answers the range it
+passed.
+
+`AckExport` moves the acknowledged cursor to a `seq` the shipper has
+delivered. It is refused past the last range an export answered. A failed
+send is acknowledged as a failure instead: the cursor stays, the failure is
+counted, and the error (cut at 1 KiB) and the next attempt time are kept.
+Until the ack, the next export answers the same range again, so a shipper
+that dies mid-send re-sends rather than loses.
+
+Both requests are refused (`permission denied`) from anyone but the daemon's
+own account or a host administrator, because an artifact holds every
+consenting owner's rows. A daemon without `[fleet]` answers `unavailable`:
+"this host does not ship to the fleet store". Both run outside the daemon's
+request lock, because an export can take seconds and may wait out a
+retention pass; nothing else on the host waits behind it.
+
+**Retention and the journal.** A retention pass deletes the journal entries
+at or below the acknowledged cursor, and never one above it. When a pass
+deletes a row before it was exported, the export skips its entry and, if the
+owner was eligible, counts it per table in `fleet_unshipped_pruned`, so a
+hole in the fleet's history is visible rather than silent.
+
+**Reading it.** `runquota fleet status` prints whether `[fleet]` is
+configured, whether the journal is on, the acknowledged and last exported
+`seq`, the backlog, the shipper's failure count, next attempt and last
+error, and the pruned counts; `--json` prints the `fleet` object of
+`runquota observations --json`:
+
+```json
+{"configured": true, "fleet_ship": true, "journal_on": true,
+ "store": {"acked_seq": 120, "last_exported_seq": 140, "backlog": 31,
+           "last_success_at_unix_millis": 1765180800000,
+           "consecutive_failures": 0, "next_attempt_at_unix_millis": null,
+           "last_error": null, "unshipped_pruned": {"executions": 2}}}
+```
+
+`store` is `null` while capture is off. The `fleet-ship` measurement (on by
+default, `runquotad --measurement fleet-ship=off`) is the daemon-side switch
+for the journal; it does nothing on a host without `[fleet]`.
 
 ## State-boundary requirements
 
@@ -1114,7 +1442,7 @@ For the observation store, as implemented:
   built its requests with `resourceRequest(label, …)` — whose first
   parameter is the label — and never assigned `commandStatsId`, so it took
   an early return through the daemon's aggregate publication for the whole
-  of M13's life. With a stats key set, on the same host and the same
+  life of its first version. With a stats key set, on the same host and the same
   release build, the added latency was **53.6 ms**: publication ran
   synchronously on the completion path and cost three `sqlite3` subprocess
   spawns per finished action. Publication is now deferred to a background
@@ -1142,7 +1470,7 @@ For the observation store, as implemented:
   Two limits on these numbers, stated because a benchmark figure whose
   provenance is not recorded is no better than an unattributed test result.
   The **harness binary itself was unoptimised in every run above**:
-  `scripts/run-m13-benchmark.sh` compiles it with no build-mode plumbing,
+  `scripts/run-observation-write-benchmark.sh` compiles it with no build-mode plumbing,
   so `RUNQUOTA_BUILD_MODE` reaches the daemons under test and not the
   measuring code. And that script rebuilds the daemons only when the binary
   is absent, so on a warm tree the variable silently does nothing — the
@@ -1157,15 +1485,15 @@ For the observation store, as implemented:
   JSON, which moves the figures and so belongs with its own re-derived
   thresholds rather than in a documentation correction.
 
-  Pairing rather than a before/after pair is not fussiness: M11 measured
+  Pairing rather than a before/after pair is not fussiness: the ambient-load sampler measured
   this machine's host-wide busy figure wandering between 56 % and 88 % over
   twenty consecutive one-second readings, which is larger than the effect
   being measured. The harness also refuses to report at all unless the
   capture arm recorded one row per execution and the control arm wrote no
   store, so a silently degraded store cannot produce a flattering figure.
 
-  **This number does not decide the default.** M13 is the fallback path;
-  M22 measures the ring and carries the default-on decision.
+  **This number does not decide the default.** The socket write path is the
+  fallback path; the ring's own measurement carries the default-on decision.
 
 Two rules apply to every persistent store here:
 

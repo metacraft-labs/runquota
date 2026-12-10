@@ -3,7 +3,7 @@
 | Field | Value |
 | --- | --- |
 | Status | Open |
-| Observed in | `runquota` @ `86bf4711f` (`agents` tip, up to date with origin); CLI `runquota 0.1.3` from `/Users/zahary/.nix-profile/bin/runquota`; macOS aarch64-darwin, 2026-10-14 |
+| Observed in | `runquota` @ `86bf4711f` (`agents` tip, up to date with origin); CLI `runquota 0.1.3` from the user's Nix profile (`~/.nix-profile/bin/runquota`); a macOS aarch64-darwin workstation, 2026-10-14 |
 | Area | `isBareKey()` / `parseHostConfigKey()` in `libs/runquota_daemon/src/runquota_daemon/host_config.nim` |
 | Expectation | Not specified in a runquota doc. Proposed below, grounded in the consumer's naming. |
 

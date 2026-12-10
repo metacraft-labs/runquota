@@ -47,39 +47,44 @@ proc testConfig(root: string): DaemonConfig =
     captureOn: true,
     ambientSampleIntervalMillis: 20)
 
-when defined(linux) or defined(macosx):
-  suite "a lease live before the store is installed":
-    test "the sampler counts it and samples its run":
-      let root = createTempDir("runquota-live-before-capture", "")
-      defer:
-        try: removeDir(root) except CatchableError: discard
-      var daemon = initDaemon(testConfig(root), deferCapture = true)
-      # The grant, before the store is open: what a client that connects
-      # right after the socket binds gets.
-      let lease = LeaseRow(id: leaseId(1'u64),
-        resources: resourceVector(milliCpu(1000), bytes(64'u64 shl 20)))
-      daemon.applyLeaseResourceUsage(lease, add = true)
-      require daemon.activeLeaseCount == 1'u32
-      # The opener thread's work, then its hand-over.
-      var setup = openCapture(daemon.config, true, daemon.observationBootId)
-      daemon.installCapture(move setup)
-      defer:
-        stopAmbientSampler()
-        stopRetentionSweeper()
-        stopObservationWriter()
-      require ambientSamplerActive()
-      check ambientLiveLeaseCount() == 1
-      # And the run is sampled: the window a finish would be judged on holds
-      # samples (at 20 ms cadence, 400 ms leaves room for a slow first tick).
-      let since = unixMillisNow()
-      sleep(400)
-      var busy = 0.0
-      let samples = meanHostCpuBusyPct(since, unixMillisNow(), busy)
-      checkpoint "samples in the window: " & $samples
-      check samples > 0
-
-when not (defined(linux) or defined(macosx)):
-  import ../../../tests/support/reasoned_skip
-  platformUnavailable(
-    "t_lease_live_before_capture_is_sampled", "Linux and macOS",
-    "not ported: its cases have been run on Linux and macOS only")
+suite "a lease live before the store is installed":
+  test "the sampler counts it and samples its run":
+    let root = createTempDir("runquota-live-before-capture", "")
+    defer:
+      try: removeDir(root) except CatchableError: discard
+    var daemon = initDaemon(testConfig(root), deferCapture = true)
+    # The grant, before the store is open: what a client that connects
+    # right after the socket binds gets.
+    let lease = LeaseRow(id: leaseId(1'u64),
+      resources: resourceVector(milliCpu(1000), bytes(64'u64 shl 20)))
+    daemon.applyLeaseResourceUsage(lease, add = true)
+    require daemon.activeLeaseCount == 1'u32
+    # The opener thread's work, then its hand-over.
+    var setup = openCapture(daemon.config, true, daemon.observationBootId)
+    daemon.installCapture(move setup)
+    defer:
+      stopAmbientSampler()
+      stopRetentionSweeper()
+      stopObservationWriter()
+    require ambientSamplerActive()
+    check ambientLiveLeaseCount() == 1
+    # And the run is sampled: the window a finish would be judged on holds
+    # samples. The cadence is 20 ms, but WHEN the first tick lands is up to
+    # the scheduler: on a loaded host (macOS at load 10 on 10 CPUs) a fixed
+    # 400 ms wait saw none. So the window stays open until a sample arrives
+    # or the deadline passes. That bounds a wait, not the behaviour: with
+    # the republish dropped the sampler never sees a live lease and takes no
+    # sample however long the window stays open, so the mutation still
+    # fails, just after the deadline instead of after 400 ms.
+    const SampleDeadlineMillis = 15_000
+    let since = unixMillisNow()
+    var busy = 0.0
+    var samples = 0
+    while true:
+      sleep(20)
+      samples = meanHostCpuBusyPct(since, unixMillisNow(), busy)
+      if samples > 0 or unixMillisNow() - since >= SampleDeadlineMillis:
+        break
+    checkpoint "samples in the window: " & $samples & " after " &
+      $(unixMillisNow() - since) & " ms"
+    check samples > 0

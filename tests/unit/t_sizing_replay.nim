@@ -34,7 +34,7 @@ const
 proc job(id: string; lease: int64; requestedAt, durationMillis: int64;
          peak: int64; width = 1000'i64; after = none(seq[string])):
     SizingExecution =
-  SizingExecution(executionId: id, leaseId: lease, hostProfileId: "p1",
+  SizingExecution(executionId: id, leaseId: lease, hardwareId: "p1",
     requestedAt: some(requestedAt), startedAt: requestedAt,
     finishedAt: requestedAt + durationMillis, durationMillis: durationMillis,
     peakRssBytes: peak, cpuGrantedMilli: some(width), after: after,
@@ -179,7 +179,7 @@ suite "quantiles, baseline and exclusions":
       complete: true))
     var other = runs[0]
     other.runId = "other"
-    other.executions[0].hostProfileId = "p2"
+    other.executions[0].hardwareId = "p2"
     runs.add(other)
     let ambient = @[
       AmbientPoint(hostId: "h", sampledAt: 5_000, foreignRssBytes: 3 * GiB),
@@ -187,7 +187,8 @@ suite "quantiles, baseline and exclusions":
       AmbientPoint(hostId: "h", sampledAt: 305_000, foreignRssBytes: GiB),
       AmbientPoint(hostId: "other-host", sampledAt: 5_000,
         foreignRssBytes: 50 * GiB)]
-    let figures = computeSizing(runs, ambient, @[1, 2], 0.5, "p1", false)
+    let figures = computeSizing(runs, ambient, @[1, 2], 0.5,
+      sizingProfile("h", "p1"), false)
     check figures.candidates == 6
     check figures.exclusions[exIncluded] == 2
     check figures.exclusions[exIncomplete] == 1
@@ -201,9 +202,11 @@ suite "quantiles, baseline and exclusions":
     check figures.baselineSamples == 2
     check figures.baselineMaxBytes == 3 * GiB
     check figures.baselineQuantileBytes == GiB
-    let all = computeSizing(runs, ambient, @[1], 0.5, "p1", true)
+    let all = computeSizing(runs, ambient, @[1], 0.5,
+      sizingProfile("h", "p1"), true)
     check all.exclusions[exIncluded] == 3
-    check all.profiles == @["p1", "p2"]
+    check all.profiles ==
+      @[sizingProfile("h", "p1"), sizingProfile("h", "p2")]
 
 suite "the replay's work is bounded":
   test "the budget replays the newest runs that fit and counts the rest":
@@ -219,7 +222,8 @@ suite "the replay's work is bounded":
           int64(i) * 100_000, 1_000, int64(i + 1) * GiB))
       runs.add(run)
     check replayCost(runs[0], 2) == 200
-    let figures = computeSizing(runs, @[], @[1, 8], 0.01, "p1", false,
+    let figures = computeSizing(runs, @[], @[1, 8], 0.01,
+      sizingProfile("h", "p1"), false,
       workBudget = 400)
     check figures.exclusions[exIncluded] == 2
     check figures.exclusions[exOverBudget] == 1
@@ -228,7 +232,8 @@ suite "the replay's work is bounded":
     check figures.sizes[1].memoryQuantileBytes == 16 * GiB
     check figures.sizes[1].memoryMaxBytes == 24 * GiB
     check figures.counts.executions == 20
-    let unbounded = computeSizing(runs, @[], @[1, 8], 1.0, "p1", false)
+    let unbounded = computeSizing(runs, @[], @[1, 8], 1.0,
+      sizingProfile("h", "p1"), false)
     check unbounded.exclusions[exIncluded] == 3
     check unbounded.exclusions[exOverBudget] == 0
 

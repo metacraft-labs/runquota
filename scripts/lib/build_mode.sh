@@ -6,12 +6,13 @@
 # compiled with a bare `--threads:on`, so every benchmark this repository has
 # ever published came out of a Nim DEBUG build (`opt: none`).
 #
-# THAT IS NOT A SLOW NUMBER, IT IS A WRONG COMPARISON. The shm arm of the M8
+# THAT IS NOT A SLOW NUMBER, IT IS A WRONG COMPARISON. The shm arm of the
 # preemption study is built `-d:release` on all three of its arms
 # (`nim-shm-lease`'s `just preemption-study`). Measuring RunQuota's socket arm
 # debug and comparing the two would bias the result toward shared memory by
-# whatever debug costs on this code -- and M8's verdict decides whether M23
-# and M24 get built at all. A benchmark that answers a design question has to
+# whatever debug costs on this code -- and that study's verdict decides
+# whether admission over shared memory, and non-blocking admission in the
+# engine's readiness loop, get built at all. A benchmark that answers a design question has to
 # be built the way the thing it is deciding about was built.
 #
 # SO BENCHMARKS DEFAULT TO RELEASE and everything else defaults to debug.
@@ -42,6 +43,19 @@ resolve_build_mode() {
 # The mode `build/bin` was last built with, or the empty string when nothing
 # recorded one. `build_apps.sh` is what writes it.
 build_apps_mode_stamp() { echo "build/bin/.build-mode"; }
+
+# The label `build_apps.sh` writes to the stamp for a build in mode $1:
+# the mode, with `+test-knobs` when RUNQUOTA_TEST_KNOBS=1 compiled the apps'
+# test knobs in (`build_apps.sh`). A test build therefore never matches a
+# plain mode: `ensure_apps_built_in_mode` rebuilds over it, and
+# `stage_package_payload.sh` refuses to package it.
+apps_mode_label() {
+  if [ "${RUNQUOTA_TEST_KNOBS:-0}" = 1 ]; then
+    echo "$1+test-knobs"
+  else
+    echo "$1"
+  fi
+}
 
 recorded_apps_mode() {
   local stamp

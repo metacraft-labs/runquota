@@ -14,7 +14,7 @@
 ## Static-helper rules apply (no `ref` types): `runquota_exec` is linked into
 ## the static helpers.
 
-import std/strutils
+import std/[strutils, times]
 
 import runquota_core/byte_sizes
 import runquota_core/memory_cap
@@ -35,6 +35,13 @@ type
     basis*: MemoryCapBasis
       ## Where the applied cap came from: the grant's basis, or `run-size` /
       ## `run-lifted` from the variable. `mcbNone` when nothing is applied.
+    warnBytes*: uint64
+      ## WARN FIRST, KILL AT THE BUDGET: in kill mode, a `learned` or
+      ## `declared` cap is a warning threshold, and `capBytes` is then the
+      ## grant's kill figure. A tree whose peak passes this figure without
+      ## reaching `capBytes` finishes with its own conclusion and a block
+      ## flagged `exceededAdvisory`. 0 when the applied cap is itself the
+      ## only figure (advisory mode, a `budget` cap, a run's size).
     reason*: string
       ## Why no cap is applied (empty when one is): for the launcher's
       ## verbose output and the capability record, never an error.
@@ -42,6 +49,22 @@ type
       ## A value of `RUNQUOTA_MEMORY_CAP` that is none of the accepted ones.
       ## The launcher refuses to launch and prints this: a typo in a switch
       ## that decides whether a tree may be killed must not be guessed at.
+
+proc killFigureBytes*(grant: GrantMemoryCap): uint64 =
+  ## The figure a kill-mode launcher enforces for a `learned` or `declared`
+  ## grant: the grant's kill figure (`WarnFirstMinor`), never below its cap;
+  ## from a daemon below the minor, which sends none, the machine's whole
+  ## budget, since this client cannot know what other leases hold. 0 for
+  ## any other grant, and when neither figure is known.
+  if not grant.known or grant.basis notin {mcbLearned, mcbDeclared}:
+    return 0'u64
+  if grant.killBytes > 0'u64: max(grant.killBytes, grant.capBytes)
+  elif grant.budgetBytes > 0'u64: max(grant.budgetBytes, grant.capBytes)
+  else: 0'u64
+
+proc warnFirstKillBytes*(resolution: MemoryCapResolution): uint64 =
+  ## The kill figure of a warn-first launch, for its report; 0 otherwise.
+  if resolution.warnBytes > 0'u64: resolution.capBytes else: 0'u64
 
 proc applies*(resolution: MemoryCapResolution): bool =
   ## Whether the launch has anything to do for the cap: apply one, or
@@ -149,6 +172,19 @@ proc resolveMemoryCap*(grant: GrantMemoryCap; hostMode: MemoryCapMode;
   result.basis = grant.basis
   result.measure = true
   result.action = actionOf(mode)
+  # WARN FIRST, KILL AT THE BUDGET (operator decision 2026-12-07): a kill
+  # at a cap learned from the command's history, or declared for it, cost
+  # legitimate work whenever one command id covered runs of unlike size. So
+  # in kill mode such a cap only warns, and the mechanism enforces the
+  # memory nobody else was promised. Without a kill figure the cap is not
+  # enforced at all: measured and reported, as in advisory mode.
+  if result.action == mcaKill and grant.basis in {mcbLearned, mcbDeclared}:
+    let kill = killFigureBytes(grant)
+    if kill > 0'u64:
+      result.warnBytes = grant.capBytes
+      result.capBytes = kill
+    else:
+      result.action = mcaAdvisory
 
 proc applyMemoryCap*(spec: var CommandSpec; resolution: MemoryCapResolution) =
   ## Put the resolved cap on a launch. Nothing is applied for a resolution
@@ -174,8 +210,9 @@ proc platformMemoryCapGap(): string =
 proc memoryCapNotEnforced*(resolution: MemoryCapResolution;
                            launch: LaunchResult): string =
   ## "memory cap not enforced: <why>" when the launch was asked to apply a
-  ## cap (or to measure a lifted run, "memory cap not measured: <why>") and
-  ## the platform layer did not; "" when it did, or when nothing was asked.
+  ## kill-mode cap (or to measure a lifted run of a kill-mode host, "memory
+  ## cap not measured: <why>") and the platform layer did not; "" when it
+  ## did, when nothing was asked, or when the cap is advisory.
   ##
   ## SAID, NEVER SILENT. A cap the host file turned on and the grant
   ## carried, but that nothing enforces, is the state a user must be able
@@ -184,8 +221,16 @@ proc memoryCapNotEnforced*(resolution: MemoryCapResolution;
   ## (the tree runs regardless), exactly as an unenforceable `--cap` does.
   ## The reason is the launch's own (`LaunchResult.memoryCapProblem`), or,
   ## where the platform has no mechanism yet, that it has none.
+  ##
+  ## ONLY FOR KILL MODE. An advisory cap asks for no enforcement, whether
+  ## the caller chose it (`RUNQUOTA_MEMORY_CAP=advisory`), the host file
+  ## did, or the launcher narrowed a default to it, so a launch that could
+  ## not put it in place has failed at nothing the caller asked for and
+  ## says nothing; otherwise every leased step on a host without a cgroup
+  ## root would print a failure for a requested mode. The capability record
+  ## (`runquota status`) still says what the host cannot do.
   if resolution.error.len > 0 or not resolution.applies or
-      launch.memoryCapApplied:
+      resolution.action == mcaAdvisory or launch.memoryCapApplied:
     return ""
   var why =
     if launch.memoryCapProblem.len > 0: launch.memoryCapProblem
@@ -220,6 +265,34 @@ proc finishMemoryCap*(completion: ProcessCompletion;
   let killedForCap = completion.capKilled and
     ((completion.signaled and completion.signal > 0) or
      (completion.exited and completion.exitCode > 0))
+  if resolution.warnBytes > 0'u64:
+    # WARN FIRST. The enforced figure is the kill figure: a tree killed or
+    # refused an allocation there took memory promised to others, which is
+    # a breach of the budget (the daemon raises the admission figure, as
+    # for any `budget` breach). Short of that, the block names the warning
+    # cap and flags a tree that passed it, so the daemon records the
+    # breach and does not learn the peak as the command's new size.
+    # `capExceeded` counts too: the macOS poll can see the tree past K and
+    # find it gone before its kill lands, and that tree still took memory
+    # promised to others.
+    if completion.capKilled or completion.capReached or
+        completion.capExceeded:
+      return FinishMemoryCap(
+        present: true,
+        capBytes: completion.memoryCapBytes,
+        basis: mcbBudget,
+        treePeakBytes: completion.memoryPeakBytes,
+        peakSource: completion.memoryPeakSource,
+        capReached: completion.capReached and not killedForCap,
+        exceededAdvisory: (completion.capKilled or completion.capExceeded) and
+          not killedForCap)
+    return FinishMemoryCap(
+      present: true,
+      capBytes: resolution.warnBytes,
+      basis: resolution.basis,
+      treePeakBytes: completion.memoryPeakBytes,
+      peakSource: completion.memoryPeakSource,
+      exceededAdvisory: completion.memoryPeakBytes > resolution.warnBytes)
   FinishMemoryCap(
     present: true,
     capBytes: completion.memoryCapBytes,
@@ -239,8 +312,40 @@ proc factorText(factorMilli: uint32): string =
       digits.setLen(digits.len - 1)
     result.add("." & digits)
 
+
+proc provenanceText*(grant: GrantMemoryCap): string =
+  ## Where the largest successful peak came from (`CapProvenanceMinor`):
+  ## " (recorded 2026-12-03 21:14 UTC by session `name`)", or
+  ## " (not recorded)" from an older daemon or a row from before the
+  ## provenance columns, so the report can always be checked.
+  if not grant.provenanceKnown or grant.previousMaxUnixMillis == 0'u64:
+    return " (not recorded)"
+  let at = fromUnix(int64(grant.previousMaxUnixMillis div 1000'u64)).utc
+  " (recorded " & at.format("yyyy-MM-dd HH:mm") & " UTC" &
+    (if grant.previousMaxSession.len > 0:
+       " by session `" & grant.previousMaxSession & "`" else: "") & ")"
+
+proc learnedText(grant: GrantMemoryCap): string =
+  ## How a `learned` cap was derived: "2 × the largest successful peak, 1.0
+  ## GiB (recorded ...)", or, where the floor raised it, "the 1.0 GiB floor
+  ## (2 × the largest successful peak, 65.3 MiB (...), is less)". Saying "2 ×"
+  ## of a cap the floor set would contradict its own figures.
+  let product = grant.previousMaxBytes * uint64(grant.factorMilli)
+  let scaled = product div 1000'u64 +
+    (if product mod 1000'u64 != 0'u64: 1'u64 else: 0'u64)
+  let fromPeak = factorText(grant.factorMilli) &
+    " × the largest successful peak, " &
+    formatBinaryBytes(grant.previousMaxBytes) & provenanceText(grant)
+  if grant.capBytes == MinLearnedMemoryCapBytes and
+      scaled < MinLearnedMemoryCapBytes:
+    "the " & formatBinaryBytes(MinLearnedMemoryCapBytes) & " floor (" &
+      fromPeak & ", is less)"
+  else:
+    fromPeak
+
 proc memoryCapReport*(command, commandStatsId: string; grant: GrantMemoryCap;
-                      finishBlock: FinishMemoryCap; killed: bool): string =
+                      finishBlock: FinishMemoryCap; killed: bool;
+                      killBytes = 0'u64): string =
   ## The report a launcher prints (the `runquota` CLI on stderr; Reprobuild
   ## with the action's failure) when a tree passed its memory cap: killed by
   ## it (`killed`, an `lfCapExceeded` finish), or, short of a kill, a block
@@ -254,6 +359,12 @@ proc memoryCapReport*(command, commandStatsId: string; grant: GrantMemoryCap;
   ## anything -- no successful run is recorded -- so the report says what it
   ## was and that it is not a regression, lest a healthy first run near the
   ## budget be blamed for one.
+  ##
+  ## WARN FIRST. `killBytes` is the launch's kill figure when its learned or
+  ## declared cap only warned (`warnFirstKillBytes`): a breach of that cap
+  ## is then reported as a warning naming the figure the tree would be
+  ## killed at, and a kill at that figure as the budget shape, naming the
+  ## cap it passed first.
   let breached = killed or finishBlock.breached
   if not breached:
     return ""
@@ -264,8 +375,13 @@ proc memoryCapReport*(command, commandStatsId: string; grant: GrantMemoryCap;
   let peakText =
     if finishBlock.present: formatBinaryBytes(finishBlock.treePeakBytes)
     else: "unknown"
+  let warning = not killed and finishBlock.exceededAdvisory and
+    killBytes > 0'u64 and finishBlock.basis in {mcbLearned, mcbDeclared}
   let outcome =
     if killed: "killed"
+    elif warning:
+      "not killed: a warning; killed only past " &
+        formatBinaryBytes(killBytes) & ", the memory not promised to other work"
     elif finishBlock.exceededAdvisory: "not killed (advisory)"
     else: "an allocation was refused at the cap"
   let subject = command & " (command id " & commandStatsId & ")"
@@ -278,20 +394,64 @@ proc memoryCapReport*(command, commandStatsId: string; grant: GrantMemoryCap;
       elif finishBlock.exceededAdvisory:
         "passed the memory free when it started, not killed (advisory)"
       else: "an allocation was refused at the memory free when it started"
+    # WHY THERE WAS NO LEARNED CAP. Either nothing is recorded, or a
+    # maximum is recorded and was not used as a bound: too few finishes to
+    # arm it, or a request that said the command's peak depends on state
+    # outside it (`StateDependentPeakBit`). Saying "nothing is recorded" in
+    # the second case would contradict `runquota expect-growth`'s answer.
+    if grant.basis in {mcbLearned, mcbDeclared}:
+      # Killed at the kill figure after passing a learned or declared cap.
+      let passed =
+        if grant.basis == mcbLearned:
+          "  it passed its learned cap of " & formatBinaryBytes(grant.capBytes) &
+            " first (" & learnedText(grant) & ")"
+        else:
+          "  it passed its declared cap of " & formatBinaryBytes(grant.capBytes) &
+            " first (runquota expect-growth)"
+      # Which figure K was: the cap itself (B − H was no larger, so the cap
+      # could not only warn), the whole budget (nothing else held memory,
+      # or an older daemon that sends no K), or the budget less what others
+      # held.
+      if capBytes <= grant.capBytes:
+        return "runquota: " & headline & ": " & subject & "\n" &
+          "  cap " & formatBinaryBytes(capBytes) & " = its " &
+          (if grant.basis == mcbLearned: "learned" else: "declared") &
+          " cap (" & (if grant.basis == mcbLearned: learnedText(grant)
+                      else: "runquota expect-growth") & "):\n" &
+          "  other work held the rest of the host budget " &
+          formatBinaryBytes(grant.budgetBytes) &
+          ", so the cap could not only warn.\n" &
+          "  The next run waits for more free memory.\n"
+      let figure =
+        if capBytes >= grant.budgetBytes: " = the host budget " &
+          formatBinaryBytes(grant.budgetBytes) & ";\n"
+        else: " = the host budget " & formatBinaryBytes(grant.budgetBytes) &
+          " minus " & formatBinaryBytes(others) & " granted to other work;\n"
+      return "runquota: " & headline & ": " & subject & "\n" &
+        "  cap " & formatBinaryBytes(capBytes) & figure &
+        passed & ", which only warns. The next run waits for more free " &
+        "memory.\n"
+    let why =
+      if grant.previousMaxBytes == 0'u64:
+        "  no successful run of this command is recorded yet, so it had no " &
+          "learned\n" &
+          "  cap. "
+      else:
+        "  its largest successful peak, " &
+          formatBinaryBytes(grant.previousMaxBytes) &
+          ", set no cap for it (too few runs\n" &
+          "  recorded, or its peak depends on state outside the command).\n" &
+          "  "
     return "runquota: " & headline & ": " & subject & "\n" &
       "  cap " & formatBinaryBytes(capBytes) & " = the host budget " &
       formatBinaryBytes(grant.budgetBytes) & " minus " &
       formatBinaryBytes(others) & " granted to other work;\n" &
-      "  no successful run of this command is recorded yet, so it had no " &
-      "learned\n" &
-      "  cap. This is not a regression. The next run waits for more free " &
+      why & "This is not a regression. The next run waits for more free " &
       "memory.\n"
   let derivation =
     case basis
     of mcbLearned:
-      " = " & factorText(grant.factorMilli) &
-        " × the largest successful peak, " &
-        formatBinaryBytes(grant.previousMaxBytes)
+      " = " & learnedText(grant)
     of mcbDeclared:
       " = the declared growth (runquota expect-growth)" &
         (if grant.previousMaxBytes > 0'u64:
@@ -305,7 +465,8 @@ proc memoryCapReport*(command, commandStatsId: string; grant: GrantMemoryCap;
     of mcbNone, mcbBudget:
       ""
   let headline =
-    if killed or finishBlock.exceededAdvisory: "memory cap exceeded"
+    if warning: "memory cap passed (warning)"
+    elif killed or finishBlock.exceededAdvisory: "memory cap exceeded"
     else: "memory cap reached"
   "runquota: " & headline & ": " & subject & "\n" &
     "  cap " & formatBinaryBytes(capBytes) & derivation & "; peak " &

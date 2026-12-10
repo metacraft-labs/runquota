@@ -41,7 +41,7 @@ type
   StoreStatus* = enum
     ## Why capture is or is not running. Only ``ssOpen`` enables capture;
     ## every other value degrades to no capture and MUST NOT fail a build
-    ## or a test run (OS-4).
+    ## or a test run.
     ssOpen = "open"
     ssDisabled = "disabled"
     ssNoSqliteTool = "degraded-no-sqlite-tool"
@@ -81,25 +81,52 @@ type
     virtualization*: string
     cpuShareGroup*: string
 
-  HostProfileRow* = object
+  HardwareIdentityRow* = object
+    ## One ``hardware_identities`` row (schema 12): a machine's hardware,
+    ## recorded once whatever host has it, under its content address
+    ## ``hardwareId`` (= ``profileHash(hardware)``). No host and no
+    ## validity interval: which hardware a host had is ``host_hardware``.
+    hardwareId*: string
+    hardware*: HardwareProfile
+
+  HostHardwareRow* = object
+    ## One (host, hardware) pair a host has had (schema 12). Never closed
+    ## in place: a host that changes hardware gains a pair, and which pair
+    ## is current is known only to the daemon, which detects it.
     hostId*: string
-    profileId*: string
-    profileHash*: string
-    validFromUnixMillis*: int64
-    validToUnixMillis*: Option[int64]
-    cpuModel*: string
-    physicalCores*: int64
-    logicalCores*: int64
-    ramBytes*: int64
-    swapBytes*: int64
-    diskClass*: DiskClass
-    fsType*: string
-    arch*: string
-    os*: string
-    osVersion*: string
-    kernelVersion*: string
-    virtualization*: string
-    cpuShareGroup*: string
+    hardwareId*: string
+    firstSeenAtUnixMillis*: int64
+
+  RepositoryRow* = object
+    ## One ``repositories`` row (schema 12). ``canonicalRemote`` is the
+    ## remote canonicalized by rule version 1 (``runquota_core``
+    ## ``identity_ids``), ``local:<root commit>``, or empty for the empty
+    ## repository.
+    repositoryId*: string
+    canonicalRemote*: string
+
+  TaskRow* = object
+    ## One ``tasks`` row (schema 12): the client's stable name for a task,
+    ## of a kind, in a repository.
+    taskId*: string
+    repositoryId*: string
+    kind*: string
+    name*: string
+
+  ProjectRow* = object
+    ## One ``projects`` row (schema 12).
+    projectId*: string
+    name*: string
+
+  TaskIdentity* = object
+    ## A task's whole content, as a client declared it: what an execution
+    ## that names the task carries to the writer, so the task's and its
+    ## repository's rows are written with it (insert-or-ignore) and never
+    ## depend on what the store already holds. Its ids are computed from
+    ## it (``taskIdentityIds``).
+    canonicalRemote*: string
+    kind*: string
+    name*: string
 
   RunRow* = object
     runId*: string
@@ -117,14 +144,29 @@ type
     captureCompleteness*: CaptureCompleteness
     droppedObservations*: int64
     project*: Option[string]
+      ## The session's project NAME. Written as ``runs.project_id`` (schema
+      ## 12), with an insert-or-ignore of its ``projects`` row; read back
+      ## through that row. ``none``: not declared.
     entryPoint*: Option[string]
       ## Sizing declarations of the session (schema 8). ``none``: not
       ## declared.
+    projectId*: Option[string]
+      ## ``runs.project_id`` as read back. Ignored on write, where the id
+      ## is computed from ``project``.
+    ownerUid*: Option[int64]
+      ## The owner of the session that registered the run (schema 11),
+      ## from peer credentials, never client-declared. ``none`` (NULL, never
+      ## 0) where the transport reported none. A run has one whether or not
+      ## it has executions.
 
   ExecutionRow* = object
     executionId*: string
     hostId*: string
-    hostProfileId*: Option[string]
+    hardwareId*: Option[string]
+      ## The hardware identity current when this ran (schema 12; it
+      ## replaced ``host_profile_id``). Stamped by the daemon, never taken
+      ## from a client. ``none`` exactly where no profile was known; such a
+      ## row is excluded from estimates.
     runId*: string
     commandStatsId*: string
     leaseId*: Option[int64]
@@ -168,6 +210,15 @@ type
       ## interval, 0 when it has none.
     memoryProfileSamples*: seq[uint16]
       ## MiB per interval, at most 256.
+    task*: Option[TaskIdentity]
+      ## The task this execution ran, as declared on its connection
+      ## (schema 12). On write it sets ``executions.task_id`` and carries
+      ## the task's and its repository's insert-or-ignore in the same queue
+      ## entry. ``none``: no task declared; the row is keyed by its stats
+      ## key alone.
+    taskId*: Option[string]
+      ## ``executions.task_id`` as read back. Ignored on write, where the id
+      ## is computed from ``task``.
 
   CpuProfileRow* = object
     ## One row of ``execution_cpu_profiles``, as read back.
@@ -189,6 +240,10 @@ type
     selfRssBytes*: int64
     foreignCpuPct*: float64
     foreignRssBytes*: int64
+    hardwareId*: Option[string]
+      ## The daemon's hardware identity when it took the sample (schema
+      ## 12). ``none`` only on a sample written before version 12: the
+      ## writer refuses a new one without it.
 
   ExtensionRegistryRow* = object
     extensionId*: string
@@ -196,6 +251,14 @@ type
     owner*: string
     tableName*: string
     registeredAtUnixMillis*: int64
+    ladder*: string
+      ## The registered ladder's steps up to ``schemaVersion``, in the one
+      ## byte form of ``runquota_ladder.encodeLadder`` (schema version 13).
+      ## Empty when none is recorded: an extension registered while ladders
+      ## were SQL text, until a data-form declaration of it records one.
+    ladderDigest*: string
+      ## ``sha256:`` and the 64 lowercase hex digits of the SHA-256 of
+      ## ``ladder``; empty exactly when ``ladder`` is.
 
   PrincipalKind* = enum
     ## What a ``users`` row's owner id was derived from.

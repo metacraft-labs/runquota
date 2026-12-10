@@ -1,6 +1,7 @@
 import runquota_core
 import runquota_core/cpu_profile
 import runquota_codec
+import runquota_ladder
 
 export cpu_profile
 
@@ -147,6 +148,28 @@ type
       ## reports protocol minor >= `MemoryCapMinor`, for the reason
       ## `rqDeclarePools` gives.
     rqGrowthExpectation = 57
+    rqLeaseNarrow = 58
+      ## The lease holder lowers its own target (`LeaseNarrowMessage`).
+      ## Answered with `rqLeaseResize`, under `rqLeaseResized`'s ownership
+      ## rules. Sent only to a daemon whose `HelloOk` reports protocol minor
+      ## >= `ClientNarrowMinor`.
+    rqDeclareLeasePlan = 59
+      ## The lease holder states the width it plans to use from now on
+      ## (`DeclareLeasePlanMessage`), as advice to predictive admission.
+      ## Answered with `rqLeaseResize`; same rules and minor as
+      ## `rqLeaseNarrow`.
+    rqDeclareIdentity = 60
+      ## ONE-WAY, never answered: a repository's or a task's whole content,
+      ## sent once per connection before the first finish that names the
+      ## task (`IdentityMinor`).
+    rqExportSince = 61
+      ## The fleet shipper asks for the next artifacts (`FleetExportMinor`,
+      ## host administrator only). Answered with `rqExportAnswer`.
+    rqExportAnswer = 62
+    rqAckExport = 63
+      ## The shipper's outcome: the hub committed up to a seq, or the
+      ## attempt failed. Answered with `rqExportAcked`.
+    rqExportAcked = 64
 
   MessageKind* = RqspMessageKind
 
@@ -187,7 +210,15 @@ type
     connectionClass*: string
       ## The reservation class of the socket this connection arrived on
       ## (`ClassSocketsMinor`), or empty on the shared socket. Sent as an
-      ## optional trailing string, only when non-empty.
+      ## optional trailing string, only when non-empty -- or always, empty
+      ## or not, when ``sendDaemonRunId`` is set.
+    daemonRunId*: uint64
+      ## The random identifier the daemon took for this run at start
+      ## (`DaemonRunMinor`); 0 from a daemon below that minor, which names
+      ## no run. A lease reference that crosses a connection carries it.
+    sendDaemonRunId*: bool
+      ## Encoder: write ``daemonRunId`` (the client announced
+      ## `DaemonRunMinor`). Decoder: set when the identifier was present.
 
   SessionGroupDeclaration* = object
     ## The session group a session joins, and the attributes the group
@@ -264,6 +295,21 @@ type
     supplied*: bool
     memoryBytes*: uint64
 
+  ExpectedMemory* = object
+    ## The memory the client EXPECTS the work to peak at, for a command
+    ## RunQuota has not yet measured (`ExpectedMemoryMinor`). Unlike a
+    ## `ClientEstimate`, it is a hint the daemon's own measurements outrank:
+    ## when no estimate is supplied it sizes admission (the larger of it and
+    ## the reservation) only while the request's command stats id has no
+    ## learned memory figure, and is ignored once it has one. It is never a
+    ## memory cap and never written into the learned table.
+    ##
+    ## ``present`` is a separate field rather than "zero means absent" for
+    ## the reason `ClientEstimate.supplied` is: "no hint was sent" must be
+    ## statable apart from any figure, so the lease can record which it was.
+    present*: bool
+    bytes*: uint64
+
   IoChoice* = enum
     ## Who chose a request's I/O class: the client, the daemon's learned
     ## class, or nobody.
@@ -300,6 +346,20 @@ type
       ## daemon predicts the running leases' tails leave free) at a lower
       ## scheduling weight, and so may be given one. Only a launcher that
       ## lowers the tree's weight may set it; an older daemon ignores it.
+    memoryPerSlot*: bool
+      ## The request's memory figure is the reservation for EACH WHOLE SLOT
+      ## (1000 milli-CPU) of the width, not for the whole lease
+      ## (`MemoryPerSlotMinor`). The daemon judges the request at its
+      ## minimum width's memory and, at the grant, reserves the memory of
+      ## the widest width in the range that memory leaves room for; that
+      ## width then caps the range. A daemon below the minor ignores the
+      ## bit, so a client sends it only to a daemon at that minor or above.
+    preferredDefault*: bool
+      ## ``preferredMilli`` is the client's DEFAULT, not a width its caller
+      ## chose (`LearnedWidthMinor`): the daemon may put the command's
+      ## learned width in its place (`runquota_daemon/learned_width`). A
+      ## daemon below the minor ignores the bit and grants within the range
+      ## as sent, which is what the client asked for before the bit existed.
     ioChoice*: IoChoice
     learnedIoClass*: IoClass
       ## With ``icLearned``: `normal` or `io-heavy` (a learned class is never
@@ -318,6 +378,21 @@ type
     estimate*: ClientEstimate
     width*: WidthRange
       ## Optional trailing block (protocol minor ``NegotiatedWidthsMinor``).
+    recordRequester*: bool
+      ## Record the requesting client's OWN identity as this lease's child in
+      ## the lease file from the grant on (`DaemonRunMinor`; see
+      ## `RequesterRecordBit`). A trailing flags word after the width block,
+      ## which is then always written.
+    expectedMemory*: ExpectedMemory
+      ## The expected peak (`ExpectedMemoryMinor`; see `ExpectedMemoryBit`):
+      ## announced by a bit of the requester flags word, which is then
+      ## always written, and carried as one u64 after it.
+    stateDependentPeak*: bool
+      ## The command's peak depends on state the command does not name (an
+      ## incremental tool's persistent output), so the daemon grants it no
+      ## learned memory cap (`StateDependentPeakMinor`; see
+      ## `StateDependentPeakBit`). A bit of the requester flags word, which is
+      ## then always written; no bytes follow it.
 
   RequestSubLeaseMessage* = object
     ## A lease granted from a PARENT lease's width and memory, never from
@@ -341,6 +416,20 @@ type
     cpuMinMilli*: uint32
     cpuPreferredMilli*: uint32
     memoryBytes*: uint64
+    parentRunId*: uint64
+      ## The daemon run the parent lease was granted under
+      ## (`DaemonRunMinor`); a reference from another run is refused.
+    sendParentRunId*: bool
+      ## Encoder: write ``parentRunId`` (the daemon is at `DaemonRunMinor`
+      ## or above). Decoder: set when it was present; a daemon at that
+      ## minor refuses a request without it, since its parent names no run.
+    memoryClampable*: bool
+      ## ``memoryBytes`` may be clamped to the parent's FREE memory (the
+      ## parent's memory not held by its other sub-leases), 0 included,
+      ## instead of the request queueing or being denied for memory
+      ## (`FreeMemoryClampMinor`, `SubLeaseMemoryClampBit`). Carried in a
+      ## trailing flags word after ``parentRunId``, written only when set
+      ## (and so only with ``sendParentRunId``).
 
   LeaseCandidate* = object
     clientCandidateId*: uint64
@@ -355,6 +444,16 @@ type
     width*: WidthRange
       ## Travels in the offer's optional trailing width block, one entry per
       ## candidate, written only when some candidate has a range.
+    recordRequester*: bool
+      ## As `LeaseRequestMessage.recordRequester`, in the offer's optional
+      ## trailing flags block (one word per candidate, after the width block).
+    expectedMemory*: ExpectedMemory
+      ## As `LeaseRequestMessage.expectedMemory`: its bit in the candidate's
+      ## requester flags word, its bytes in the offer's parallel expected-peak
+      ## block after the flags block (one u64 per candidate, 0 where absent).
+    stateDependentPeak*: bool
+      ## As `LeaseRequestMessage.stateDependentPeak`: its bit in the
+      ## candidate's requester flags word, and nothing else.
 
   CandidateOfferMessage* = object
     sessionId*: SessionId
@@ -435,7 +534,7 @@ type
     ## contradict, and the pair that cannot both be true is a kill beside
     ## exit status 0 with no signal: the kill says the supervisor ENDED
     ## this process, the clean exit says it ended of its own accord and
-    ## succeeded. That row is immutable (OS-3) and unfalsifiable, and no
+    ## succeeded. That row is immutable once written and unfalsifiable, and no
     ## later reader can tell it from a measurement.
     ##
     ## A VARIANT RATHER THAN TWO INTEGERS, so the state is not refused but
@@ -545,6 +644,11 @@ type
       ## (presence bit 2 of the totals block, protocol minor
       ## ``PressureMinor``). Set only towards a daemon at that minor: an
       ## older one refuses an unknown presence bit.
+    taskId*: string
+      ## The task this execution ran, by its id (`IdentityMinor`, presence
+      ## bit 8 of the totals block). Empty: no task. The task must have been
+      ## declared (`DeclareIdentity`) on the finishing connection; the
+      ## daemon refuses the execution's row otherwise, never the finish.
     memoryCap*: FinishMemoryCap
       ## What a launcher that enforced or measured a memory cap saw: the cap
       ## it applied, its basis, the tree's peak by the cap's own mechanism
@@ -676,6 +780,31 @@ type
     leaseId*: LeaseId
     cpuCurrentMilli*: uint32
 
+  LeaseNarrowMessage* = object
+    ## `rqLeaseNarrow`: the target the holder lowers its lease to. The
+    ## daemon clamps it up to the lease's minimum width and to what its own
+    ## sub-leases hold. Below the target in force, it becomes the target,
+    ## and the floor (the width the daemon never narrows the lease below)
+    ## comes down to it if the floor was higher. At or above the target in
+    ## force, the target and the floor stay, and the width the daemon
+    ## widens the lease to is capped at it.
+    sessionId*: SessionId
+    leaseId*: LeaseId
+    cpuTargetMilli*: uint32
+
+  LeasePlanPhase* = object
+    ## One phase of a declared plan: the width the holder plans to use, for
+    ## ``expectedMillis`` (0: until the run ends).
+    cpuMilli*: uint32
+    expectedMillis*: uint32
+
+  DeclareLeasePlanMessage* = object
+    ## `rqDeclareLeasePlan`: the phases from now on, in order, at most
+    ## `MaxLeasePlanPhases`. A new declaration replaces the previous one.
+    sessionId*: SessionId
+    leaseId*: LeaseId
+    phases*: seq[LeasePlanPhase]
+
   LeaseResizeMessage* = object
     ## `rqLeaseResize`: the width the lease should follow now. Widening is
     ## to be reached at once (issue the tokens); narrowing only as tokens
@@ -789,7 +918,7 @@ type
     ## keep out of it.
     ##
     ## ONE-WAY: the daemon sends no acknowledgement, so a client pays one
-    ## buffered write and no round trip (OS-1, and §"Write Path": "No
+    ## buffered write and no round trip (observation never perturbs, and §"Write Path": "No
     ## observation may introduce an additional round trip").
     sessionId*: SessionId
     leaseId*: LeaseId
@@ -835,7 +964,7 @@ type
     ##
     ## ``completeness`` MAY NOT BE ``ccComplete``, and the daemon refuses
     ## the batch when it is. A window nothing drained while it was open is
-    ## incomplete by construction, and OS-2 says a thin sample must never
+    ## incomplete by construction, and a thin sample must never
     ## be presentable as a whole one. The verdict is on the message rather
     ## than assumed by the daemon so that the client states it — it is the
     ## only party that knows how much it dropped.
@@ -848,17 +977,17 @@ type
     completeness*: CaptureCompleteness
     droppedObservations*: uint32
       ## How many observations the buffer had to throw away. Counted
-      ## rather than estimated, because OS-2 requires dropped observations
+      ## rather than estimated, because honest completeness requires dropped observations
       ## to be counted and a run whose losses are unknown is not a run
       ## whose losses are zero.
     records*: seq[DeferredExecutionRecord]
 
   # -------------------------------------------------------------------------
-  # The read path (M13a). ARBITRARY READS GO OVER THE SOCKET, never on the
+  # The read path. ARBITRARY READS GO OVER THE SOCKET, never on the
   # observation ring: the ring is a one-way MPSC write path and a read is
   # request/response with a variable-size result. The one read with a
   # latency budget is the admission estimate, and it is served from the
-  # published aggregate table instead (M13b).
+  # published aggregate table instead.
   #
   # These are WIRE types, deliberately distinct from the store's own query
   # types even though they mirror them. `runquota_client` must be able to
@@ -879,7 +1008,7 @@ type
     statsSubjectExtensionRows = 3
       ## Product-owned extension rows, for the executions the same scope
       ## and span rules select. RunQuota carries the payload and does not
-      ## interpret it (OS-5): the caller names the extension and the
+      ## interpret it: the caller names the extension and the
       ## columns, and gets text back.
     statsSubjectExport = 4
       ## Every recorded column of the executions the same scope and span
@@ -943,9 +1072,9 @@ type
       ## any of them mean.
 
   # -------------------------------------------------------------------------
-  # The extension WRITE path (M17). M12 built the extension mechanism as a
+  # The extension WRITE path. The extension mechanism was first built as a
   # STORE API and gated it against a synthetic extension declared in the
-  # daemon's own process; M13a then gave extension rows a way OUT over the
+  # daemon's own process; the query interface then gave extension rows a way OUT over the
   # socket but none in. A real client cannot use an in-process API: no
   # client may open the database file, so without these three messages the
   # only way for a product to populate its own extension would be the one
@@ -956,7 +1085,7 @@ type
   # transport can express everything the mechanism can. A wire that
   # carried only text and integers would have quietly narrowed the
   # mechanism to what its first client happened to need, which is the
-  # failure M12's synthetic-extension gate exists to prevent.
+  # failure the mechanism's synthetic-extension gate exists to prevent.
   # -------------------------------------------------------------------------
 
   ExtensionCellKind* = enum
@@ -989,9 +1118,16 @@ type
     owner*: string
     schemaVersion*: uint32
     migrations*: seq[string]
-      ## ``migrations[i]`` takes the table from version ``i`` to ``i + 1``.
-      ## Passed through to the store verbatim; RunQuota runs these
-      ## statements and does not read them.
+      ## The SQL-text form, from a client that announced a minor below
+      ## ``ExtensionSchemaMinor``. The daemon never runs it: such a
+      ## declaration is answered ``refused-format``. A client at that minor
+      ## or above sends ``steps`` instead (``declarative``).
+    declarative*: bool
+      ## Whether the payload is the data form (``steps``), which it is
+      ## exactly when the client announced ``ExtensionSchemaMinor`` or above.
+    steps*: seq[LadderStep]
+      ## ``steps[i]`` takes the table from version ``i`` to ``i + 1``;
+      ## RunQuota composes the DDL from them.
 
   ExtensionDeclaredMessage* = object
     ## What happened, in the store's own vocabulary.
@@ -1337,6 +1473,64 @@ type
       ## Set the declared cap to `sizeBytes`.
     egReset = 2
       ## Remove the declaration.
+
+  IdentityKind* = enum
+    ## What a `DeclareIdentity` declares. The wire value is the ordinal.
+    ikRepository = 0
+    ikTask = 1
+
+  ExportSinceMessage* = object
+    ## `rqExportSince` (`FleetExportMinor`).
+    maxEntries*: uint32
+      ## Journal entries to cover at most; 0 is the daemon's default.
+
+  ExportArtifactWire* = object
+    ## One artifact an export wrote, in `ExportAnswerMessage`.
+    consentClass*: string
+      ## `service` or `person`.
+    policy*: string
+      ## The redaction policy it was written under.
+    path*: string
+    sizeBytes*: uint64
+    digest*: string
+      ## `sha256:` and 64 lowercase hex digits.
+    rows*: uint64
+      ## Event rows it carries.
+
+  ExportAnswerMessage* = object
+    ## `rqExportAnswer`: the range covered, whether entries remain, the
+    ## artifacts written and the pruned counts per table.
+    firstSeq*: uint64
+    lastSeq*: uint64
+    remaining*: bool
+    artifacts*: seq[ExportArtifactWire]
+    unshippedPruned*: seq[(string, uint64)]
+
+  AckExportMessage* = object
+    ## `rqAckExport` (`FleetExportMinor`).
+    seq*: uint64
+      ## The hub committed everything up to here (ignored when `failed`).
+    failed*: bool
+    error*: string
+    nextAttemptAtUnixMillis*: uint64
+      ## When the shipper will try again, after a failure; 0 when unknown.
+
+  DeclareIdentityMessage* = object
+    ## `rqDeclareIdentity` (`IdentityMinor`): an identity's content and the
+    ## id the client computed from it (a content address,
+    ## `runquota_core/identity_ids`). The daemon recomputes the id and keeps
+    ## the content for the connection's lifetime, so a finish can name the
+    ## task by id and the store still writes the task's and its
+    ## repository's rows from content declared on that connection.
+    sessionId*: SessionId
+    id*: string
+    case kind*: IdentityKind
+    of ikRepository:
+      canonicalRemote*: string
+    of ikTask:
+      repositoryId*: string
+      taskKind*: string
+      name*: string
 
   ExpectGrowthMessage* = object
     ## `rqExpectGrowth` (`MemoryCapMinor`).

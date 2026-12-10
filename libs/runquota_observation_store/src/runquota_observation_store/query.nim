@@ -14,8 +14,9 @@
 ## them is a REFUSAL and refusals do not survive being left to care:
 ##
 ## * **Nothing is ever blended across hardware profiles.** A distribution
-##   is computed per ``host_profile_id`` and the profile identity travels
-##   with the figures. There is deliberately no code path that pools rows
+##   is computed per (``host_id``, ``hardware_id``) -- a hardware identity
+##   is a content address shared by identical machines, so the host is half
+##   of the key -- and the profile identity travels with the figures. There is deliberately no code path that pools rows
 ##   from two profiles into one set of numbers: a caller that wants
 ##   cross-host data asks for ``spanAllProfiles`` and gets one distribution
 ##   PER PROFILE, which it may combine itself if it decides that is sound.
@@ -67,10 +68,10 @@ type
     ## record written on a 32-core builder can be read on a laptop, and the
     ## reader needs what it takes to notice.
     hostId*: string
-    profileId*: Option[string]
-      ## ``none`` only for rows whose profile could not be established.
-      ## Such rows never reach a distribution; see ``estimateFor``.
-    profileHash*: string
+    hardwareId*: Option[string]
+      ## The hardware identity (schema 12). ``none`` only for rows whose
+      ## hardware could not be established. Such rows never reach a
+      ## distribution; see ``estimateFor``.
     cpuModel*: string
     logicalCores*: int64
 
@@ -120,7 +121,7 @@ type
     ## One product-owned extension row, with the spine context of the
     ## execution it is attached to.
     ##
-    ## THE VALUES ARE OPAQUE (OS-5). RunQuota carries them as the text
+    ## THE VALUES ARE OPAQUE. RunQuota carries them as the text
     ## SQLite renders them and does not parse them; it does not know which
     ## of these columns is a duration and which is a name. ``columns`` is
     ## echoed back so a reader can pair them up without RunQuota having an
@@ -165,13 +166,16 @@ type
     scope*: StatsScope
     ownerUid*: Option[int64]
     span*: ProfileSpan
-    profileId*: Option[string]
-      ## The profile a ``spanSingleProfile`` query is about.
+    hostId*: string
+    hardwareId*: Option[string]
+      ## The host and hardware a ``spanSingleProfile`` query is about:
+      ## both, because identical machines share a ``hardware_id``.
     limit*: int
       ## Zero or less means unbounded.
 
-const
-  unknownProfileHash* = ""
+proc profileKey*(hostId: string; hardwareId: Option[string]): string =
+  ## The key a profile's rows are grouped under: host and hardware.
+  hostId & "\0" & hardwareId.get("")
 
 proc percentile(sorted: openArray[int64]; percent: int): int64 =
   ## Nearest-rank percentile over an ascending sequence. Exact and
@@ -186,25 +190,21 @@ proc percentile(sorted: openArray[int64]; percent: int): int64 =
     rank = sorted.len
   sorted[rank - 1]
 
-proc profileTable(store: ObservationStore): Table[string, ProfileIdentity] =
-  ## Every profile in the store, by ``profile_id``. Read once per query so
-  ## that a response's hardware identity comes from the same snapshot as
-  ## its figures.
-  result = initTable[string, ProfileIdentity]()
-  for row in store.readHostProfiles():
-    result[row.profileId] = ProfileIdentity(
-      hostId: row.hostId,
-      profileId: some(row.profileId),
-      profileHash: row.profileHash,
-      cpuModel: row.cpuModel,
-      logicalCores: row.logicalCores)
+proc hardwareTable(store: ObservationStore): Table[string, HardwareProfile] =
+  ## Every hardware identity in the store, by ``hardware_id``. Read once
+  ## per query so that a response's hardware identity comes from the same
+  ## snapshot as its figures.
+  result = initTable[string, HardwareProfile]()
+  for row in store.readHardwareIdentities():
+    result[row.hardwareId] = row.hardware
 
-proc identityFor(profiles: Table[string, ProfileIdentity];
-                 profileId: Option[string]): ProfileIdentity =
-  if profileId.isSome and profiles.hasKey(profileId.get):
-    return profiles[profileId.get]
-  ProfileIdentity(hostId: "", profileId: profileId,
-    profileHash: unknownProfileHash, cpuModel: "", logicalCores: 0)
+proc identityFor(hardware: Table[string, HardwareProfile]; hostId: string;
+                 hardwareId: Option[string]): ProfileIdentity =
+  result = ProfileIdentity(hostId: hostId, hardwareId: hardwareId,
+    cpuModel: "", logicalCores: 0)
+  if hardwareId.isSome and hardware.hasKey(hardwareId.get):
+    result.cpuModel = hardware[hardwareId.get].cpuModel
+    result.logicalCores = hardware[hardwareId.get].logicalCores
 
 # THE PREDICATES BIND THEIR VALUES. A stats key, an owner and a profile id
 # arrive in a client's query; each becomes a ``?`` in the statement and a
@@ -230,22 +230,28 @@ proc ownerPredicate(scope: StatsScope; ownerUid: Option[int64];
       params.add(sqlInt(ownerUid.get))
       " and " & prefix & "owner_uid = ?"
 
-proc profilePredicate(span: ProfileSpan; profileId: Option[string];
+proc profilePredicate(span: ProfileSpan; hostId: string;
+                      hardwareId: Option[string];
                       params: var seq[SqlValue]; prefix = ""): string =
+  ## One profile is one HOST and one HARDWARE: a ``hardware_id`` alone
+  ## would select every identical machine's rows.
   case span
-  of spanAllProfiles: ""
+  of spanAllProfiles: result = ""
   of spanSingleProfile:
-    if profileId.isNone: " and " & prefix & "host_profile_id is null"
+    params.add(sqlText(hostId))
+    result = " and " & prefix & "host_id = ?"
+    if hardwareId.isNone:
+      result.add(" and " & prefix & "hardware_id is null")
     else:
-      params.add(sqlText(profileId.get))
-      " and " & prefix & "host_profile_id = ?"
+      params.add(sqlText(hardwareId.get))
+      result.add(" and " & prefix & "hardware_id = ?")
 
 proc limitClause(limit: int): string =
   if limit > 0: " limit " & $limit else: ""
 
 proc estimateFor*(store: ObservationStore; statsKey: string;
-                  span = spanSingleProfile;
-                  profileId = none(string)): StatsAnswer =
+                  span = spanSingleProfile; hostId = "";
+                  hardwareId = none(string)): StatsAnswer =
   ## The admission consumer's read: what has this kind of work cost before,
   ## as a resource distribution over ``statsKey``.
   ##
@@ -253,7 +259,7 @@ proc estimateFor*(store: ObservationStore; statsKey: string;
   ## be narrowed by a caller who thinks it should be. See the module
   ## header.
   ##
-  ## Rows whose ``host_profile_id`` is NULL are EXCLUDED, never pooled: a
+  ## Rows whose ``hardware_id`` is NULL are EXCLUDED, never pooled: a
   ## duration measured on hardware nobody recorded is not a weaker
   ## statistic, it is a misleading one, and the specification refuses the
   ## same pooling at merge time for the same reason.
@@ -261,28 +267,32 @@ proc estimateFor*(store: ObservationStore; statsKey: string;
     knowledge: statsUnknown, distributions: @[])
   if store.isNil or not store.captureEnabled:
     return
-  let profiles = store.profileTable()
+  let hardware = store.hardwareTable()
   var params: seq[SqlValue] = @[]
   let sql = "select " & [
-      selectText("host_profile_id"), selectInt("duration_millis"),
-      selectInt("peak_rss_bytes")
+      selectText("host_id"), selectText("hardware_id"),
+      selectInt("duration_millis"), selectInt("peak_rss_bytes")
     ].join(" || '|' || ") &
-    " from executions where host_profile_id is not null" &
+    " from executions where hardware_id is not null" &
     statsKeyPredicate(statsKey, params) &
-    profilePredicate(span, profileId, params) &
-    " order by host_profile_id, started_at_unix_millis;"
+    profilePredicate(span, hostId, hardwareId, params) &
+    " order by host_id, hardware_id, started_at_unix_millis;"
 
   var durations = initTable[string, seq[int64]]()
   var peaks = initTable[string, int64]()
+  var owners = initTable[string, (string, string)]()
   var order: seq[string] = @[]
   for row in store.runQuery(sql, params):
-    let id = decodeText(row[0])
+    let host = decodeText(row[0])
+    let hw = decodeText(row[1])
+    let id = profileKey(host, some(hw))
     if not durations.hasKey(id):
       durations[id] = @[]
       peaks[id] = 0
+      owners[id] = (host, hw)
       order.add(id)
-    durations[id].add(parseBiggestInt(row[1]))
-    let peak = parseBiggestInt(row[2])
+    durations[id].add(parseBiggestInt(row[2]))
+    let peak = parseBiggestInt(row[3])
     if peak > peaks[id]:
       peaks[id] = peak
 
@@ -295,7 +305,7 @@ proc estimateFor*(store: ObservationStore; statsKey: string;
     var samples = durations[id]
     samples.sort()
     result.distributions.add(ResourceDistribution(
-      profile: identityFor(profiles, some(id)),
+      profile: identityFor(hardware, owners[id][0], some(owners[id][1])),
       knowledge: statsKnown,
       sampleCount: int64(samples.len),
       durationMillisMin: samples[0],
@@ -315,7 +325,7 @@ proc estimateFor*(store: ObservationStore; statsKey: string;
   result.knowledge = statsUnknown
   if span == spanSingleProfile:
     result.distributions.add(ResourceDistribution(
-      profile: identityFor(profiles, profileId),
+      profile: identityFor(hardware, hostId, hardwareId),
       knowledge: statsUnknown,
       sampleCount: 0,
       durationMillisMin: 0,
@@ -325,8 +335,8 @@ proc estimateFor*(store: ObservationStore; statsKey: string;
       peakRssBytesMax: 0))
 
 proc estimateForAt*(path: string; statsKey: string;
-                    span = spanSingleProfile;
-                    profileId = none(string)): StatsAnswer =
+                    span = spanSingleProfile; hostId = "";
+                    hardwareId = none(string)): StatsAnswer =
   ## Path-addressed ``estimateFor``, for the aggregate publisher's
   ## background thread: it must not touch the ``ObservationStore`` ref the
   ## daemon thread owns, exactly as ``appendBatchAt`` must not.
@@ -343,7 +353,7 @@ proc estimateForAt*(path: string; statsKey: string;
     return StatsAnswer(statsKey: statsKey, span: span,
       knowledge: statsUnknown, distributions: @[])
   let handle = ObservationStore(path: path, status: ssOpen)
-  handle.estimateFor(statsKey, span, profileId)
+  handle.estimateFor(statsKey, span, hostId, hardwareId)
 
 proc queryExecutions*(store: ObservationStore;
                       query: RowQuery): seq[ExecutionSummary] =
@@ -351,28 +361,28 @@ proc queryExecutions*(store: ObservationStore;
   ## caller widened to ``statsScopeHost``.
   if store.isNil or not store.captureEnabled:
     return @[]
-  let profiles = store.profileTable()
+  let hardware = store.hardwareTable()
   var params: seq[SqlValue] = @[]
   let sql = "select " & [
       selectText("execution_id"), selectText("command_stats_id"),
-      selectText("host_profile_id"), selectInt("owner_uid"),
+      selectText("hardware_id"), selectInt("owner_uid"),
       selectInt("started_at_unix_millis"), selectInt("duration_millis"),
       selectInt("peak_rss_bytes"), selectInt("exit_status"),
-      selectText("termination")
+      selectText("termination"), selectText("host_id")
     ].join(" || '|' || ") &
     " from executions where 1 = 1" &
     statsKeyPredicate(query.statsKey, params) &
     ownerPredicate(query.scope, query.ownerUid, params) &
-    profilePredicate(query.span, query.profileId, params) &
+    profilePredicate(query.span, query.hostId, query.hardwareId, params) &
     " order by started_at_unix_millis desc, execution_id" &
     limitClause(query.limit) & ";"
   for row in store.runQuery(sql, params):
-    let profileId =
+    let hardwareId =
       if row[2].isNullField: none(string) else: some(decodeText(row[2]))
     result.add(ExecutionSummary(
       executionId: decodeText(row[0]),
       statsKey: decodeText(row[1]),
-      profile: identityFor(profiles, profileId),
+      profile: identityFor(hardware, decodeText(row[9]), hardwareId),
       ownerUid:
         if row[3].isNullField: none(int64) else: some(parseBiggestInt(row[3])),
       startedAtUnixMillis: parseBiggestInt(row[4]),
@@ -393,7 +403,7 @@ proc queryExtensionRows*(store: ObservationStore; query: RowQuery;
   ## profile rules cannot drift out of step with the ones above, because
   ## there is only one copy of them.
   ##
-  ## RUNQUOTA DOES NOT INTERPRET THE PAYLOAD (OS-5). The only column names
+  ## RUNQUOTA DOES NOT INTERPRET THE PAYLOAD. The only column names
   ## it writes into the statement against the extension table are the SPINE
   ## KEY it is joined by; every other name arrived from the caller and is
   ## checked only for being a storable identifier. Values come back as
@@ -453,7 +463,7 @@ proc intColumn(name, expression: string): ExportColumn =
 
 proc exportColumns*(): seq[ExportColumn] =
   ## EVERY COLUMN THE SPINE HOLDS, plus the `runs`, `users` and
-  ## `host_profiles` context that makes one row readable on its own.
+  ## `hardware_identities` context that makes one row readable on its own.
   ##
   ## WHY A ROW CARRIES ITS OWN CONTEXT. `command_stats_id` is opaque to
   ## RunQuota by design, so a row that carried only that would need a join
@@ -483,7 +493,7 @@ proc exportColumns*(): seq[ExportColumn] =
     # --- the execution itself --------------------------------------------
     textColumn("execution_id", "e.execution_id"),
     textColumn("host_id", "e.host_id"),
-    textColumn("host_profile_id", "e.host_profile_id"),
+    textColumn("hardware_id", "e.hardware_id"),
     textColumn("run_id", "e.run_id"),
     textColumn("command_stats_id", "e.command_stats_id"),
     intColumn("lease_id", "e.lease_id"),
@@ -504,6 +514,7 @@ proc exportColumns*(): seq[ExportColumn] =
     textColumn("capture_completeness", "e.capture_completeness"),
     intColumn("dropped_observations", "e.dropped_observations"),
     intColumn("owner_uid", "e.owner_uid"),
+    textColumn("task_id", "e.task_id"),
     # --- who that owner is -----------------------------------------------
     # From `users`, where each owner's name is recorded once. `owner_uid` is
     # the uid on POSIX but a hash on Windows, and neither is something a
@@ -524,10 +535,12 @@ proc exportColumns*(): seq[ExportColumn] =
     textColumn("run_profile", "r.profile"),
     textColumn("run_git_commit", "r.git_commit"),
     textColumn("run_git_branch", "r.git_branch"),
-    textColumn("run_capture_completeness", "r.capture_completeness"),
-    intColumn("run_dropped_observations", "r.dropped_observations"),
+    # THE RUN'S VERDICT, NOT ITS REGISTRATION ROW'S. The `runs` row was
+    # written when the run began; what the daemon lost afterwards is in the
+    # run's end record (`run_ends`), and the two together are the verdict.
+    textColumn("run_capture_completeness", runVerdictCompleteness("r", "x")),
+    intColumn("run_dropped_observations", runVerdictDropped("r", "x")),
     # --- what hardware it ran on -----------------------------------------
-    textColumn("profile_hash", "p.profile_hash"),
     textColumn("cpu_model", "p.cpu_model"),
     intColumn("physical_cores", "p.physical_cores"),
     intColumn("logical_cores", "p.logical_cores"),
@@ -570,13 +583,14 @@ proc queryExport*(store: ObservationStore;
   let sql = "select " & selected.join(" || '|' || ") &
     " from executions e" &
     " left join runs r on r.host_id = e.host_id and r.run_id = e.run_id" &
-    " left join host_profiles p on p.host_id = e.host_id" &
-    " and p.profile_id = e.host_profile_id" &
+    runVerdictJoin("r", "x") &
+    " left join hardware_identities p on p.hardware_id = e.hardware_id" &
     " left join users u on u.owner_uid = e.owner_uid" &
     " where 1 = 1" &
     statsKeyPredicate(query.statsKey, params, "e.") &
     ownerPredicate(query.scope, query.ownerUid, params, "e.") &
-    profilePredicate(query.span, query.profileId, params, "e.") &
+    profilePredicate(query.span, query.hostId, query.hardwareId, params,
+      "e.") &
     " order by e.started_at_unix_millis desc, e.execution_id" &
     limitClause(query.limit) & ";"
   for row in store.runQuery(sql, params):
@@ -598,26 +612,26 @@ proc queryRanking*(store: ObservationStore;
   ## WITHIN a profile and never across one.
   if store.isNil or not store.captureEnabled:
     return @[]
-  let profiles = store.profileTable()
+  let hardware = store.hardwareTable()
   var params: seq[SqlValue] = @[]
   let sql = "select " & [
-      selectText("command_stats_id"), selectText("host_profile_id"),
+      selectText("command_stats_id"), selectText("hardware_id"),
       selectInt("count(*)"), selectInt("sum(duration_millis)"),
-      selectInt("max(duration_millis)")
+      selectInt("max(duration_millis)"), selectText("host_id")
     ].join(" || '|' || ") &
     " from executions where 1 = 1" &
     statsKeyPredicate(query.statsKey, params) &
     ownerPredicate(query.scope, query.ownerUid, params) &
-    profilePredicate(query.span, query.profileId, params) &
-    " group by command_stats_id, host_profile_id" &
+    profilePredicate(query.span, query.hostId, query.hardwareId, params) &
+    " group by command_stats_id, host_id, hardware_id" &
     " order by sum(duration_millis) desc, command_stats_id" &
     limitClause(query.limit) & ";"
   for row in store.runQuery(sql, params):
-    let profileId =
+    let hardwareId =
       if row[1].isNullField: none(string) else: some(decodeText(row[1]))
     result.add(KeyRanking(
       statsKey: decodeText(row[0]),
-      profile: identityFor(profiles, profileId),
+      profile: identityFor(hardware, decodeText(row[5]), hardwareId),
       sampleCount: parseBiggestInt(row[2]),
       totalDurationMillis: parseBiggestInt(row[3]),
       maxDurationMillis: parseBiggestInt(row[4])))

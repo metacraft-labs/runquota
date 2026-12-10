@@ -289,6 +289,8 @@ when defined(linux) or defined(macosx):
   import process_listing
   import fake_remote_builder
   import runquota_cli_support/nix_hook
+  when not defined(linux):
+    import class_socket_accounts
 
   const
     SettingSecret = "github.com=rqtest-setting-secret-4f1c"
@@ -1387,6 +1389,116 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
         check marked.len == 1 and marked[0].endsWith(" running")
         fixture.dropLock(fd)
         check fixture.grantedBecomes(0)
+
+    when defined(linux):
+      proc crashAndRestartDaemon(fixture: var Fixture) =
+        ## SIGKILL the private daemon -- a crash, no orderly shutdown -- and
+        ## start another on the same endpoint. The dead daemon's socket file
+        ## is moved aside (a new daemon refuses a name that is taken); its
+        ## lease file is left exactly as the dead one left it.
+        discard kill(Pid(fixture.rqDaemon.processID), SIGKILL)
+        discard fixture.rqDaemon.waitForExit(10_000)
+        fixture.rqDaemon.close()
+        fixture.rqStarted = false
+        if fileExists(fixture.rqSocket) or symlinkExists(fixture.rqSocket) or
+            isSocket(fixture.rqSocket):
+          moveFile(fixture.rqSocket, fixture.root / "stale.sock")
+        fixture.rqDaemon = startProcess(daemonPath(),
+          env = privateEnv(fixture.rqSocket),
+          args = daemonArgs(fixture.root, fixture.rqSocket,
+            ["--cpu-milli", "2000",
+             "--memory-bytes", $(64'u64 * 1024 * 1024 * 1024)]),
+          options = {poStdErrToStdOut})
+        fixture.rqStarted = true
+        prerequisite awaitSocket(fixture.rqDaemon, fixture.rqSocket),
+          startupContext(fixture.rqDaemon, "the restarted runquotad did not bind")
+
+      proc rechargedHolder(fixture: Fixture): int =
+        ## The pid the restarted daemon charges a recharged lease for, or 0.
+        let (code, text) = cli(privateEnv(fixture.rqSocket),
+          ["leases", "--json"])
+        prerequisite code == 0, "runquota leases failed: " & text
+        for lease in parseJson(text)["leases"]:
+          if lease["recharged"].getBool():
+            return lease["child_process_id"].getInt()
+
+      proc wholeBudgetRequest(fixture: Fixture): Process =
+        var env = privateEnv(fixture.rqSocket)
+        env.del("RUNQUOTA_PARENT_LEASE")
+        startProcess(cliPath(), env = env, args = ["acquire", "--cpu",
+          "2000", "--mem", "1GiB", "--label", "after-restart", "--", "true"],
+          options = {poStdErrToStdOut})
+
+      proc claimedButNotMarked(fixture: var Fixture) =
+        ## A build claimed and confirmed whose lease is not yet the build's:
+        ## the worker (this test) cannot be looked at, so no probe sees it
+        ## hold the lock (as in the case above).
+        fixture.startDaemon(cpus = 2)
+        fixture.startHook()
+        fixture.send(preamble("local?real=" & fixture.root / "store",
+          cores = 2, maxJobs = 4))
+        let (drv, _) = fixture.writeDrv("r")
+        setDumpable(false)
+        var answer = ""
+        for _ in 0 ..< 10:
+          answer = fixture.ask(drv, willing = true)
+          if answer != "postpone": break
+          sleep(200)
+        prerequisite answer == "decline", "the build was not claimed: " &
+          answer
+        sleep(500)
+        prerequisite fixture.granted() == 2000 and
+          fixture.claimedLeases().len == 0,
+          "the lease was not granted-and-unmarked"
+
+      test "a_daemon_lost_between_the_claim_and_the_mark_leaves_the_holder_charged":
+        # The holder asked for its own identity to be recorded from the grant
+        # on (`withRequesterRecord`). The daemon is killed after the claim
+        # and before the lease is marked as the build's; the next daemon on
+        # the endpoint charges the lease for as long as the holder lives,
+        # and grants once it is gone.
+        var fixture: Fixture
+        var holder = 0
+        defer:
+          setDumpable(true)
+          if holder > 0: discard kill(Pid(holder), SIGKILL)
+          fixture.stop()
+        fixture.claimedButNotMarked()
+        fixture.crashAndRestartDaemon()
+        holder = fixture.rechargedHolder()
+        check holder > 0 and kill(Pid(holder), 0) == 0
+        let request = fixture.wholeBudgetRequest()
+        defer:
+          if request.running: request.kill()
+          request.close()
+        sleep(3000)
+        check request.running
+        discard kill(Pid(holder), SIGKILL)
+        discard request.waitForExit(30_000)
+        check not request.running
+        check request.peekExitCode() == 0
+
+      test "control: a holder gone before the restart leaves nothing charged":
+        var fixture: Fixture
+        defer:
+          setDumpable(true)
+          fixture.stop()
+        fixture.claimedButNotMarked()
+        # The hook (and with it its watcher and holder) goes first.
+        if fixture.hook.process.running:
+          fixture.hook.process.kill()
+          discard fixture.hook.process.waitForExit(10_000)
+        for _ in 0 ..< 100:
+          if fixture.granted() == 0 or fixture.claimedLeases().len > 0: break
+          sleep(100)
+        fixture.crashAndRestartDaemon()
+        let request = fixture.wholeBudgetRequest()
+        defer:
+          if request.running: request.kill()
+          request.close()
+        discard request.waitForExit(30_000)
+        check not request.running
+        check request.peekExitCode() == 0
 
     test "a_stopped_runquotad_does_not_hold_up_a_claim":
       # A holder confirms its claim before it says anything to runquotad, so
@@ -2624,8 +2736,14 @@ int main(int argc, char **argv) {
       # ANOTHER UID, HOW: on Linux, an unprivileged user namespace with
       # subordinate ids (`unshare --map-auto --map-root-user`, then
       # `setpriv` to an id mapped to one of this user's subuids: a
-      # different uid on the host); on darwin, `sudo -n -u nobody` (m3's
-      # sudoers allows it without a password). Both are prerequisites. The
+      # different uid on the host). Elsewhere, the two-account helper the
+      # class-socket tests declare (`class_socket_accounts`): where it
+      # cannot arrange a second account the case is SKIPPED, saying so, as
+      # `t_class_sockets` is. It never borrows the host's `sudo`: whether a
+      # runner's sudoers lets this account become another is not something
+      # the suite declares or controls, and a hosted runner and a
+      # self-hosted one answer differently. The Linux route is a
+      # prerequisite (it fails, naming it). The
       # directory's parents are opened to others for this case, so only
       # the directory's own mode stands between them: the mutation that
       # creates it 0777 lets the bind through and fails this case. The
@@ -2633,35 +2751,42 @@ int main(int argc, char **argv) {
       # own mode (0600): the mutation that opens both (directory 0777,
       # socket 0777) lets the connect through and fails it too; opening
       # either one alone does not.
-      let base = "/tmp" / ("rqhandoff-" & $getCurrentProcessId())
-      createDir(base)
-      setFilePermissions(base, {fpUserRead, fpUserWrite, fpUserExec,
-        fpGroupRead, fpGroupExec, fpOthersRead, fpOthersExec})
-      defer: removeDir(base)
-      copyFile(getAppFilename(), base / "probe")
-      setFilePermissions(base / "probe", {fpUserRead, fpUserWrite,
-        fpUserExec, fpGroupRead, fpGroupExec, fpOthersRead, fpOthersExec})
-      var fixture: Fixture
-      defer: fixture.stop()
-      fixture.startDaemon(cpus = 2)
-      var env = fixture.handoffEnv("accept-hold")
-      for i, entry in env:
-        if entry[0] == "TMPDIR": env[i] = ("TMPDIR", base)
-      fixture.startHook(extraEnv = env,
-        builderLog = fixture.root / "builder.log")
-      fixture.send(remotePreamble("local?real=" & fixture.root / "store",
-        cores = 2, maxJobs = 4))
-      let (aFd, _) = fixture.queueBehind(["b"])
-      discard fixture.acceptRemote()
-      let dir = base / ("runquota-nix-hook-" & $geteuid())
-      let name = handoffName(getCurrentProcessId(),
-        workerStartOf(getCurrentProcessId()), dir)
-      for _ in 0 ..< 30:
-        if fileExists(name) or symlinkExists(name) or dirExists(name): break
-        var info: Stat
-        if stat(name.cstring, info) == 0: break
-        sleep(100)
-      when defined(linux):
+      when not defined(linux):
+        # When a platform's two-account helper exists, this case runs its
+        # probe through that helper's `startAs`; until then
+        # `accountsUnavailable` says why not, and the case reports it.
+        echo "SKIPPED: a second account cannot be arranged here: " &
+          accountsUnavailable()
+        skip()
+      else:
+        let base = "/tmp" / ("rqhandoff-" & $getCurrentProcessId())
+        createDir(base)
+        setFilePermissions(base, {fpUserRead, fpUserWrite, fpUserExec,
+          fpGroupRead, fpGroupExec, fpOthersRead, fpOthersExec})
+        defer: removeDir(base)
+        copyFile(getAppFilename(), base / "probe")
+        setFilePermissions(base / "probe", {fpUserRead, fpUserWrite,
+          fpUserExec, fpGroupRead, fpGroupExec, fpOthersRead, fpOthersExec})
+        var fixture: Fixture
+        defer: fixture.stop()
+        fixture.startDaemon(cpus = 2)
+        var env = fixture.handoffEnv("accept-hold")
+        for i, entry in env:
+          if entry[0] == "TMPDIR": env[i] = ("TMPDIR", base)
+        fixture.startHook(extraEnv = env,
+          builderLog = fixture.root / "builder.log")
+        fixture.send(remotePreamble("local?real=" & fixture.root / "store",
+          cores = 2, maxJobs = 4))
+        let (aFd, _) = fixture.queueBehind(["b"])
+        discard fixture.acceptRemote()
+        let dir = base / ("runquota-nix-hook-" & $geteuid())
+        let name = handoffName(getCurrentProcessId(),
+          workerStartOf(getCurrentProcessId()), dir)
+        for _ in 0 ..< 30:
+          if fileExists(name) or symlinkExists(name) or dirExists(name): break
+          var info: Stat
+          if stat(name.cstring, info) == 0: break
+          sleep(100)
         # `newuidmap` maps subordinate ids only for a process whose gid is
         # its user's primary group (the test may run under `sg`), hence the
         # `sg` back to it.
@@ -2671,16 +2796,13 @@ int main(int argc, char **argv) {
           "setpriv --reuid=1000 --regid=1000 --clear-groups " &
           quoteShell(base / "probe") & " handoff-probe " & quoteShell(name) &
           " " & quoteShell(dir))
-      else:
-        let command = "sudo -n -u nobody " & quoteShell(base / "probe") &
-          " handoff-probe " & quoteShell(name) & " " & quoteShell(dir)
-      let (output, code) = execCmdEx(command)
-      prerequisite code == 0 and "connect=" in output,
-        "cannot run the probe as another user: " & output
-      echo output.strip()
-      check ("connect=" & $EACCES) in output
-      check ("bind=" & $EACCES) in output
-      fixture.dropLock(aFd)
+        let (output, code) = execCmdEx(command)
+        prerequisite code == 0 and "connect=" in output,
+          "cannot run the probe as another user: " & output
+        echo output.strip()
+        check ("connect=" & $EACCES) in output
+        check ("bind=" & $EACCES) in output
+        fixture.dropLock(aFd)
 
     test "with_no_next_hook_the_holders_are_ended":
       var fixture: Fixture

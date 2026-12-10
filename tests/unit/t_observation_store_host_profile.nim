@@ -1,4 +1,4 @@
-## M10 gate: host identity and versioned hardware profiles.
+## Host identity and hardware identities (schema 12).
 ##
 ## No mocks. Every assertion below runs against a real SQLite database in
 ## a temporary directory, through the same entry points the daemon calls,
@@ -14,10 +14,10 @@
 ##
 ## The two clauses most at risk of being vacuous are handled explicitly:
 ##
-## * "existing execution rows continue to reference the OLD profile" is
+## * "existing execution rows continue to reference the OLD hardware" is
 ##   worthless unless the hardware really changed in between, so the
 ##   execution is written first, the change is applied second, and the
-##   old profile row is re-read and checked to still describe the OLD
+##   old hardware row is re-read and checked to still describe the OLD
 ##   hardware — not merely to still exist.
 ## * "`host_id` is not derived from the hostname" cannot be proven by a
 ##   substring check alone. On this host the name is short and the id is
@@ -40,16 +40,17 @@ proc scratchDir(name: string): string =
   removeDir(result)
   createDir(result)
 
-proc profileById(store: ObservationStore; profileId: string): HostProfileRow =
-  for row in store.readHostProfiles():
-    if row.profileId == profileId:
-      return row
-  doAssert false, "no host_profiles row with profile_id " & profileId
+proc hardwareById(store: ObservationStore; hardwareId: string): HardwareProfile =
+  for row in store.readHardwareIdentities():
+    if row.hardwareId == hardwareId:
+      return row.hardware
+  doAssert false, "no hardware_identities row with hardware_id " & hardwareId
 
-proc currentProfileCount(store: ObservationStore): int =
-  for row in store.readHostProfiles():
-    if row.validToUnixMillis.isNone:
-      result += 1
+proc firstSeen(store: ObservationStore; hostId, hardwareId: string): int64 =
+  for row in store.readHostHardware():
+    if row.hostId == hostId and row.hardwareId == hardwareId:
+      return row.firstSeenAtUnixMillis
+  doAssert false, "no host_hardware row for " & hostId & " " & hardwareId
 
 proc changedHardware(base: HardwareProfile): HardwareProfile =
   ## The machine gains RAM and cores and loses its NVMe — the three fields
@@ -119,9 +120,9 @@ suite "observation_store_host_profile":
     check profileHash(shifted) != baseHash
 
   test "detection twice in a row describes the same machine":
-    # If any field moved on its own, `ensureHostProfile` would open a
-    # fresh profile on every daemon start and the table would grow without
-    # bound. This is where a utilisation figure smuggled in as a capacity
+    # If any field moved on its own, `ensureHostHardware` would record a
+    # fresh hardware identity on every daemon start and the table would
+    # grow without bound. This is where a utilisation figure smuggled in as a capacity
     # gets caught.
     let first = detectHardwareProfile(getTempDir())
     let second = detectHardwareProfile(getTempDir())
@@ -203,13 +204,13 @@ suite "observation_store_host_profile":
 
     # And the residual is real rather than hidden: crossing a GiB boundary
     # DOES fork the profile, so the quantization bounds the churn without
-    # removing it (M10 `:deferred:` (2)).
+    # removing it (a known, deliberately deferred limit).
     var crossed = base
     crossed.swapBytes = quantizeSwapBytes(4_400_000_000'i64)
     check crossed.swapBytes != grown.swapBytes
     check profileHash(crossed) != profileHash(grown)
 
-  test "unchanged hardware reuses the profile row across many starts":
+  test "unchanged hardware reuses the hardware rows across many starts":
     let dir = scratchDir("reuse")
     defer:
       closePooledConnections()
@@ -220,24 +221,30 @@ suite "observation_store_host_profile":
     let hostId = resolveHostIdentity(dir / "host-id").hostId
     let hardware = detectHardwareProfile(dir)
 
-    var profileIds: seq[string] = @[]
+    var hardwareIds: seq[string] = @[]
     for start in 0 ..< 8:
       # Each iteration is a daemon start over the same store.
       check store.ensureHostRow(hostId, "boot-" & $start)
-      profileIds.add(store.ensureHostProfile(hostId, hardware))
+      hardwareIds.add(store.ensureHostHardware(hostId, hardware,
+        1_700_000_000_000'i64 + int64(start)))
 
-    check profileIds.len == 8
-    check profileIds[0].len > 0
-    check profileIds.allIt(it == profileIds[0])
+    check hardwareIds.len == 8
+    check hardwareIds[0].len > 0
+    check hardwareIds.allIt(it == hardwareIds[0])
+    # The id IS the content address of the hardware.
+    check hardwareIds[0] == profileHash(hardware)
 
-    # No accumulation, in either table.
-    let profiles = store.readHostProfiles()
-    check profiles.len == 1
-    check profiles[0].profileId == profileIds[0]
-    check profiles[0].validToUnixMillis.isNone
-    check profiles[0].profileHash == profileHash(hardware)
-    check profiles[0].hostId == hostId
-    check hardwareProfile(profiles[0]) == hardware
+    # No accumulation, in any table.
+    let identities = store.readHardwareIdentities()
+    check identities.len == 1
+    check identities[0].hardwareId == hardwareIds[0]
+    check identities[0].hardware == hardware
+    let pairs = store.readHostHardware()
+    check pairs.len == 1
+    check pairs[0].hostId == hostId
+    check pairs[0].hardwareId == hardwareIds[0]
+    # The first start's time is kept: insert-or-ignore never moves it.
+    check pairs[0].firstSeenAtUnixMillis == 1_700_000_000_000'i64
 
     let hosts = store.readHosts()
     check hosts.len == 1
@@ -246,7 +253,7 @@ suite "observation_store_host_profile":
     # machine, and the machine rebooted seven times.
     check hosts[0].lastBootId == "boot-7"
 
-  test "a hardware change opens a new profile and bounds the old one":
+  test "a hardware change adds a row and closes nothing":
     let dir = scratchDir("change")
     defer:
       closePooledConnections()
@@ -264,56 +271,48 @@ suite "observation_store_host_profile":
     let t1 = 1_700_000_000_000'i64
     let t2 = t1 + 3_600_000
     let t3 = t2 + 86_400_000
+    let t4 = t3 + 86_400_000
 
-    let id1 = store.ensureHostProfile(hostId, generationOne, t1)
-    # An unchanged re-detection between the two changes must not open a
+    let id1 = store.ensureHostHardware(hostId, generationOne, t1)
+    # An unchanged re-detection between the two changes must not add a
     # row, or "no accumulation" would only hold for a store nobody
     # restarted.
-    check store.ensureHostProfile(hostId, generationOne, t1 + 1) == id1
-    let id2 = store.ensureHostProfile(hostId, generationTwo, t2)
-    check store.ensureHostProfile(hostId, generationTwo, t2 + 1) == id2
-    let id3 = store.ensureHostProfile(hostId, generationThree, t3)
+    check store.ensureHostHardware(hostId, generationOne, t1 + 1) == id1
+    let id2 = store.ensureHostHardware(hostId, generationTwo, t2)
+    check store.ensureHostHardware(hostId, generationTwo, t2 + 1) == id2
+    let id3 = store.ensureHostHardware(hostId, generationThree, t3)
 
     check id1.len > 0
     check id1 != id2
     check id2 != id3
     check id1 != id3
 
-    let profiles = store.readHostProfiles()
-    check profiles.len == 3
-    check currentProfileCount(store) == 1
+    check store.readHardwareIdentities().len == 3
+    check store.readHostHardware().len == 3
 
-    let first = profileById(store, id1)
-    let second = profileById(store, id2)
-    let third = profileById(store, id3)
+    # Every row still describes the hardware it described: nothing was
+    # updated in place.
+    check hardwareById(store, id1) == generationOne
+    check hardwareById(store, id2) == generationTwo
+    check hardwareById(store, id3) == generationThree
+    check hardwareById(store, id1).ramBytes == generationOne.ramBytes
+    check hardwareById(store, id2).ramBytes == generationOne.ramBytes * 2
+    check id1 == profileHash(generationOne)
+    check id2 == profileHash(generationTwo)
+    check id3 == profileHash(generationThree)
+    check firstSeen(store, hostId, id1) == t1
+    check firstSeen(store, hostId, id2) == t2
+    check firstSeen(store, hostId, id3) == t3
 
-    # Bounded: each interval closes exactly where the next one opens, so
-    # an execution at any instant has exactly one profile and never two.
-    check first.validFromUnixMillis == t1
-    check first.validToUnixMillis == some(t2)
-    check second.validFromUnixMillis == t2
-    check second.validToUnixMillis == some(t3)
-    check third.validFromUnixMillis == t3
-    check third.validToUnixMillis.isNone
-    check first.validToUnixMillis.get == second.validFromUnixMillis
-    check second.validToUnixMillis.get == third.validFromUnixMillis
-    check first.validFromUnixMillis < first.validToUnixMillis.get
-    check second.validFromUnixMillis < second.validToUnixMillis.get
+    # HARDWARE THAT RETURNS gets its earlier id back (a macOS host whose
+    # swap moved back across a GiB boundary), keeps that pair's first-seen
+    # time, and adds no row.
+    check store.ensureHostHardware(hostId, generationOne, t4) == id1
+    check store.readHardwareIdentities().len == 3
+    check store.readHostHardware().len == 3
+    check firstSeen(store, hostId, id1) == t1
 
-    # The superseded rows still describe the hardware they described.
-    check hardwareProfile(first) == generationOne
-    check hardwareProfile(second) == generationTwo
-    check hardwareProfile(third) == generationThree
-    check first.ramBytes == generationOne.ramBytes
-    check second.ramBytes == generationOne.ramBytes * 2
-    check first.profileHash == profileHash(generationOne)
-    check second.profileHash == profileHash(generationTwo)
-    check third.profileHash == profileHash(generationThree)
-    check first.profileHash != second.profileHash
-
-    check store.currentHostProfile(hostId).get.profileId == id3
-
-  test "executions written before a hardware change still name the old profile":
+  test "executions written before a hardware change still name the old hardware":
     let dir = scratchDir("history")
     defer:
       closePooledConnections()
@@ -328,17 +327,17 @@ suite "observation_store_host_profile":
     let t1 = 1_700_000_000_000'i64
     let t2 = t1 + 3_600_000
 
-    let oldProfileId = store.ensureHostProfile(hostId, oldHardware, t1)
+    let oldId = store.ensureHostHardware(hostId, oldHardware, t1)
     check store.insertRun(RunRow(
       runId: "run-1", hostId: hostId, tool: "repro-build",
       toolVersion: "0.1.0", invocationKind: "build",
       startedAtUnixMillis: t1, captureCompleteness: ccComplete,
       droppedObservations: 0))
 
-    proc execution(id, profileId: string; startedAt, finishedAt: int64):
+    proc execution(id, hardwareId: string; startedAt, finishedAt: int64):
         ExecutionRow =
       ExecutionRow(
-        executionId: id, hostId: hostId, hostProfileId: some(profileId),
+        executionId: id, hostId: hostId, hardwareId: some(hardwareId),
         runId: "run-1", commandStatsId: "cc-hello", leaseId: some(1'i64),
         startedAtUnixMillis: startedAt, finishedAtUnixMillis: finishedAt,
         durationMillis: finishedAt - startedAt, exitStatus: 0,
@@ -349,15 +348,15 @@ suite "observation_store_host_profile":
         captureCompleteness: ccComplete, droppedObservations: 0)
 
     check store.insertExecution(
-      execution("exec-before", oldProfileId, t1 + 1000, t1 + 5000))
+      execution("exec-before", oldId, t1 + 1000, t1 + 5000))
 
     # THE HARDWARE REALLY CHANGES HERE. Without this line every assertion
     # below is satisfied by a store where nothing ever happened.
-    let newProfileId = store.ensureHostProfile(hostId, newHardware, t2)
-    check newProfileId != oldProfileId
+    let newId = store.ensureHostHardware(hostId, newHardware, t2)
+    check newId != oldId
 
     check store.insertExecution(
-      execution("exec-after", newProfileId, t2 + 1000, t2 + 5000))
+      execution("exec-after", newId, t2 + 1000, t2 + 5000))
 
     let executions = store.readExecutions()
     check executions.len == 2
@@ -369,65 +368,66 @@ suite "observation_store_host_profile":
     check after.executionId == "exec-after"
 
     # The past did not move.
-    check before.hostProfileId == some(oldProfileId)
-    check after.hostProfileId == some(newProfileId)
+    check before.hardwareId == some(oldId)
+    check after.hardwareId == some(newId)
 
-    # And the profile the old execution names still describes the hardware
-    # that ran it, rather than having been rewritten in place. This is the
-    # assertion the whole versioning scheme exists to make true: an
-    # in-place update would leave `exec-before` pointing at a row claiming
-    # twice the RAM the machine had.
-    let oldProfile = profileById(store, oldProfileId)
-    check hardwareProfile(oldProfile) == oldHardware
-    check oldProfile.ramBytes == oldHardware.ramBytes
-    check oldProfile.ramBytes != newHardware.ramBytes
-    check oldProfile.profileHash == profileHash(oldHardware)
+    # And the hardware the old execution names still describes the machine
+    # that ran it, rather than having been rewritten in place: an in-place
+    # update would leave `exec-before` pointing at a row claiming twice the
+    # RAM the machine had.
+    let oldRow = hardwareById(store, oldId)
+    check oldRow == oldHardware
+    check oldRow.ramBytes != newHardware.ramBytes
+    check firstSeen(store, hostId, oldId) <= before.startedAtUnixMillis
+    check firstSeen(store, hostId, newId) <= after.startedAtUnixMillis
 
-    # The execution ran inside the window its profile was current for.
-    check before.startedAtUnixMillis >= oldProfile.validFromUnixMillis
-    check oldProfile.validToUnixMillis.isSome
-    check before.finishedAtUnixMillis <= oldProfile.validToUnixMillis.get
-    let newProfile = profileById(store, newProfileId)
-    check after.startedAtUnixMillis >= newProfile.validFromUnixMillis
-    check newProfile.validToUnixMillis.isNone
-
-  test "the schema refuses a second current profile for one host":
-    # `ensureHostProfile` reusing the current row is a property of the
-    # code; one current profile per host is a property of the database,
-    # and holds against a client reaching past this library.
-    let dir = scratchDir("unique")
+  test "identical machines share a hardware id, and each keeps its own pair":
+    # A content address is shared by two hosts with the same hardware. The
+    # schema keeps them apart through `host_hardware`, and an execution's
+    # (host, hardware) pair must name a pair the store holds: a client
+    # reaching past this library cannot attach a row to hardware its host
+    # never had.
+    let dir = scratchDir("shared")
     defer:
       closePooledConnections()
       removeDir(dir)
     let path = dir / "observations.sqlite"
     let store = openObservationStore(path)
     check store.captureEnabled
-    let hostId = resolveHostIdentity(dir / "host-id").hostId
-    check store.ensureHostRow(hostId, "boot-0")
-    discard store.ensureHostProfile(hostId, detectHardwareProfile(dir), 1000)
+    let hardware = detectHardwareProfile(dir)
+    let hostA = "host-" & "a".repeat(32)
+    let hostB = "host-" & "b".repeat(32)
+    check store.ensureHostRow(hostA, "boot")
+    check store.ensureHostRow(hostB, "boot")
+    let idA = store.ensureHostHardware(hostA, hardware, 1000)
+    let idB = store.ensureHostHardware(hostB, hardware, 2000)
+    check idA == idB
+    check store.readHardwareIdentities().len == 1
+    check store.readHostHardware().len == 2
+    check firstSeen(store, hostA, idA) == 1000
+    check firstSeen(store, hostB, idB) == 2000
 
-    proc insertRaw(profileId: string; validTo: string): SqliteOutcome =
-      runSqlite(path,
-        "insert into host_profiles (host_id, profile_id, profile_hash, " &
-        "valid_from_unix_millis, valid_to_unix_millis, cpu_model, " &
-        "physical_cores, logical_cores, ram_bytes, swap_bytes, disk_class, " &
-        "fs_type, arch, os, os_version, kernel_version, virtualization, " &
-        "cpu_share_group) values ('" & hostId & "', '" & profileId &
-        "', 'sha256:0', 500, " & validTo & ", 'cpu', 1, 1, 1, 0, 'ssd', " &
-        "'apfs', 'arm64', 'darwin', '1', '1', 'bare-metal', 'local');")
+    # The pair is a key: a second row for it is refused.
+    let duplicate = runSqlite(path, "insert into host_hardware values ('" &
+      hostA & "', '" & idA & "', 5);")
+    check not duplicate.ok
+    check "UNIQUE" in duplicate.error.toUpperAscii
 
-    let rejected = insertRaw("profile-second-current", "null")
-    check not rejected.ok
-    check "UNIQUE" in rejected.error.toUpperAscii
-    check store.readHostProfiles().len == 1
-
-    # The positive control: the index constrains *current* profiles only.
-    # Without this, an index that forbade every second row would pass the
-    # assertion above while making history impossible to record.
-    let accepted = insertRaw("profile-superseded", "400")
-    check accepted.ok
-    check store.readHostProfiles().len == 2
-    check currentProfileCount(store) == 1
+    # An execution naming hardware its host never had is refused by the
+    # composite foreign key; the positive control names the host's pair.
+    let hostC = "host-" & "c".repeat(32)
+    check store.ensureHostRow(hostC, "boot")
+    check store.insertRun(RunRow(runId: "run-c", hostId: hostC,
+      tool: "t", toolVersion: "1", invocationKind: "build",
+      startedAtUnixMillis: 1, captureCompleteness: ccComplete))
+    let row = ExecutionRow(executionId: "exec-c", hostId: hostC,
+      hardwareId: some(idA), runId: "run-c", commandStatsId: "k",
+      startedAtUnixMillis: 1, finishedAtUnixMillis: 2, durationMillis: 1,
+      termination: tExited, attempt: 1, peakRssBytes: 1,
+      captureCompleteness: ccComplete)
+    check not store.insertExecution(row)
+    discard store.ensureHostHardware(hostC, hardware, 3000)
+    check store.insertExecution(row)
 
   test "host_id is machine identity, not a name":
     let dir = scratchDir("identity")
@@ -500,7 +500,7 @@ suite "observation_store_host_profile":
 
     # A file where a directory would have to be. The state directory is
     # provisioned by installation and never created here, so this is a
-    # refusal; OS-4 says the daemon carries on serving leases regardless.
+    # refusal; degrade-never-fail says the daemon carries on serving leases regardless.
     let blocker = dir / "blocked"
     writeFile(blocker, "not a directory\n")
     let identity = resolveHostIdentity(blocker / "runquota" / "host-id")
@@ -519,8 +519,8 @@ suite "observation_store_host_profile":
     check readFile(foreign) == "important\n"
     check "left alone" in second.report
 
-  test "a store that will not open reports no host and no profile":
-    # OS-4 on this path too: identity and profile writes are attempted
+  test "a store that will not open reports no host and no hardware":
+    # Degrade, never fail, on this path too: identity and profile writes are attempted
     # only behind `captureEnabled`, and refuse rather than raise.
     let dir = scratchDir("degraded")
     defer:
@@ -538,6 +538,6 @@ suite "observation_store_host_profile":
     check store.status == ssCorrupt
     check not store.captureEnabled
     check not store.ensureHostRow("host-" & "0".repeat(32), "boot-0")
-    check store.ensureHostProfile("host-" & "0".repeat(32),
+    check store.ensureHostHardware("host-" & "0".repeat(32),
       detectHardwareProfile(dir)) == ""
-    check store.currentHostProfile("host-" & "0".repeat(32)).isNone
+    check store.readHardwareIdentities().len == 0

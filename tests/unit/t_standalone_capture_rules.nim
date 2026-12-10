@@ -1,4 +1,4 @@
-## M14, the deterministic half: the rules daemonless capture is made of.
+## Daemonless capture, the deterministic half: the rules daemonless capture is made of.
 ##
 ## NO MOCKS. Everything here is a pure function, the real buffer object
 ## from ``runquota_client/standalone``, or the real wire codec from
@@ -8,7 +8,7 @@
 ## ``tests/integration/t_standalone_daemonless_degradation``.
 ##
 ## WHY THIS FILE EXISTS SEPARATELY, AND WHY EVERY CLAUSE IN IT IS SUSPECT
-## BY DEFAULT. M14 is a milestone about what does NOT happen: a run that
+## BY DEFAULT. Daemonless degradation is about what does NOT happen: a run that
 ## does not fail, a window that is not marked complete, a flush that
 ## happens once and not twice, a database write that never occurs. The
 ## campaign's working conventions say a refusal or a degradation asserted
@@ -81,7 +81,7 @@ suite "standalone_capture_rules":
     check capture.bufferedCount == 3
     check capture.droppedObservations == 4'u32
     # Everything offered is accounted for: nothing vanished uncounted,
-    # which is OS-2's requirement that dropped observations be COUNTED.
+    # which is the requirement that dropped observations be COUNTED.
     check uint64(capture.bufferedCount) + uint64(capture.droppedObservations) ==
       capture.recorded
     # The survivors are the LATEST, not the first three. A buffer that
@@ -142,7 +142,7 @@ suite "standalone_capture_rules":
     # THE TWO OUTCOMES MUST BE DISTINGUISHABLE FROM THE COUNTERS ALONE. A
     # client that emptied its buffer either way and counted neither would
     # report identical numbers whether the daemon was there or not, which
-    # is the state OS-2 exists to make impossible.
+    # is the state honest completeness exists to make impossible.
     var lost = initStandaloneCapture("t", "1", "standalone", clLongLived)
     lost.record(sampleRecord("a"))
     lost.record(sampleRecord("b"))
@@ -176,7 +176,7 @@ suite "standalone_capture_rules":
 
     # THE ACCEPTING CASES FIRST. A predicate that refuses everything
     # satisfies every refusal below and deletes the feature — the failure
-    # mode M11's record names ("clamped at zero" implemented as "always
+    # mode ambient attribution's record names ("clamped at zero" implemented as "always
     # zero").
     check deferredObservationsRefusal(base) == ""
     var sampled = base
@@ -190,7 +190,7 @@ suite "standalone_capture_rules":
     check "complete" in deferredObservationsRefusal(complete)
 
     # And an anonymous batch: rows whose `tool` is empty cannot be
-    # attributed to anything, and OS-6-style qualification is the whole
+    # attributed to anything, and hardware-style qualification is the whole
     # reason the spine carries the column.
     var anonymous = base
     anonymous.tool = ""

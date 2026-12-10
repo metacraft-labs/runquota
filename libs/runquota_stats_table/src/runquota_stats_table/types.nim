@@ -14,7 +14,7 @@
 ##
 ## THE COUNTER IS A FULL WORD AND THAT IS LOAD-BEARING, NOT INCIDENTAL.
 ## ``s2 == s1`` is evidence that the payload was stable ONLY because the
-## counter cannot return to a value it has left. MV3 model-checked the
+## counter cannot return to a value it has left. The seqlock model checked the
 ## shipped protocol, unmodified, on a NARROW counter and it violates
 ## ``NoTornRead`` at depth 19 — the seqlock's ABA, a reader accepting a
 ## snapshot belonging to no round at all. The trap is specific and this
@@ -161,7 +161,7 @@ const
 static:
   doAssert StatsEntryOffKeyLen - StatsEntryOffSeq == 8,
     "the sequence counter must own a full word; packing it beside a key " &
-    "hash admits the seqlock's ABA (MV3 finding 7)"
+    "hash admits the seqlock's ABA (found by model-checking the seqlock)"
   doAssert StatsEntryOffKey + StatsTableMaxKeyBytes <= StatsEntryOffKnowledge
   doAssert StatsEntryOffReserved + 8 <= StatsEntryStride
   doAssert StatsTableMaxKeyBytes mod 8 == 0

@@ -41,6 +41,17 @@
     maxQueueWait = "5m";
     maxHold = "30m";
   };
+  fleet = {
+    enable = true;
+    hub = "https://runquota-hub.example.invalid";
+    tokenFile = "/run/agenix/runquota-fleet/token";
+    shareOwners = [
+      "github-runner"
+      "ci-*"
+    ];
+    agentOwners = [ "agent" ];
+    deferWhileLeased = true;
+  };
   enforcement = {
     cgroups = true;
     jobPriority = false;

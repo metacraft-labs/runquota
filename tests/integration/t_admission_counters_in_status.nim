@@ -26,6 +26,10 @@
 ##    id in its identity file) and `null` when capture is off. Mutation:
 ##    print `observationHostId` without checking that capture runs, or
 ##    invent one, and the off case is not `null`.
+## 4a. `hardware_id` is the `profile_hash` of the daemon's current host
+##    profile in its store (a `sha256:` id) when capture is on, and `null`
+##    with `host_id`. Mutation: report the profile's random `profile_id`
+##    instead of its hash, or report it with capture off.
 ## 5. The text `runquota status` prints `host_id:`, `total_rejected:` and
 ##    `total_wait_micros:` right after `total_finished:`.
 ##
@@ -114,6 +118,8 @@ when defined(linux) or defined(macosx):
       let status = statusOf(socket)
       checkpoint $status
       check status["host_id"].kind == JNull
+      check status.hasKey("hardware_id")
+      check status["hardware_id"].kind == JNull
       check status["total_rejected"].u64 == 0
       # Beside the counters: admission passes abandoned (spec, status
       # bullets). Fails when the member is missing.
@@ -143,7 +149,7 @@ when defined(linux) or defined(macosx):
       request.resources.ioClass = ioHeavy
       var held = session.requestLease(request)
       prerequisite held.active, "the held lease was not granted"
-      var sub = session.requestSubLeaseWaiting(held.id, "sub", "",
+      var sub = session.requestSubLeaseWaiting(held.parentLeaseReference(), "sub", "",
         milliCpu(500), milliCpu(500), bytes(GiB), pollMillis = 20,
         maxPolls = 100)
       prerequisite sub.active, "the sub-lease was not granted"
@@ -195,7 +201,7 @@ when defined(linux) or defined(macosx):
       prerequisite parent.active, "the parent lease was not granted"
       var subRefused = false
       try:
-        discard session.requestSubLeaseWaiting(parent.id, "sub", "",
+        discard session.requestSubLeaseWaiting(parent.parentLeaseReference(), "sub", "",
           milliCpu(2000), milliCpu(2000), bytes(0), maxPolls = 1)
       except RunQuotaClientError:
         subRefused = true
@@ -340,6 +346,24 @@ when defined(linux) or defined(macosx):
       let (code, text) = cli(privateEnv(socket), ["status"])
       check code == 0
       check ("host_id: " & status["host_id"].getStr) in text
+      # The hardware identity is the current profile's hash, read back from
+      # the store the daemon wrote (with the sqlite3 tool, as other tests
+      # inspect stores) after the daemon has stopped.
+      check status.hasKey("hardware_id")
+      check status["hardware_id"].kind == JString
+      let hardwareId = status["hardware_id"].getStr
+      # The full form: `sha256:` and 64 lowercase hex digits.
+      check hardwareId.len == 71
+      check hardwareId.startsWith("sha256:")
+      check hardwareId[7 .. ^1].allCharsInSet({'0' .. '9', 'a' .. 'f'})
+      stopOwned(daemon)
+      # The hardware the store recorded for this host (schema 12: its
+      # `host_hardware` row, under the same content address).
+      let stored = execProcess("sqlite3", args = [root / "observations.sqlite3",
+        "select hardware_id from host_hardware;"],
+        options = {poUsePath}).strip()
+      checkpoint stored
+      check stored == hardwareId
 else:
   import ../support/reasoned_skip
   platformUnavailable(

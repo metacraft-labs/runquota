@@ -99,7 +99,7 @@ if reprobuildSrc.len > 0:
   ], "shm_gset.nim")
 
 # `nim-shm-lease` — THE FIRST DEPENDENCY RUNQUOTA HAS ON THE SHARED-MEMORY
-# LIBRARY, introduced by M13b's published aggregate table.
+# LIBRARY, introduced by the published aggregate table in shared memory.
 #
 # Unlike the REPROBUILD_SRC block above, this one is NOT opt-in, and the
 # difference is deliberate. The reprobuild block is a convenience for
@@ -129,6 +129,7 @@ block shmLeasePath:
 
 switch("path", "libs/runquota_core/src")
 switch("path", "libs/runquota_codec/src")
+switch("path", "libs/runquota_ladder/src")
 switch("path", "libs/runquota_protocol/src")
 switch("path", "libs/runquota_ipc/src")
 switch("path", "libs/runquota_client/src")

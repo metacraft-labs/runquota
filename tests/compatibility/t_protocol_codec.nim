@@ -112,16 +112,17 @@ suite "RQSP protocol and codec":
     check offer.candidates[0].estimate.supplied
     check offer.candidates[0].estimate.memoryBytes == 0'u64
 
-  test "a PRE-M13a lease request still decodes, which is what MINOR 4 promised":
-    # M13a added `ClientEstimate` to `LeaseRequestMessage` and shipped it as
-    # protocol MINOR 4, with a comment calling the change purely additive --
-    # while the decoder read the field unconditionally and rejected a frame
-    # that ended before it. A genuinely pre-M13a client's payload therefore
-    # FAILED to decode against a version number promising it would not.
+  test "a lease request with no client estimate still decodes, as MINOR 4 promised":
+    # The query-interface work added `ClientEstimate` to `LeaseRequestMessage`
+    # and shipped it as protocol MINOR 4, with a comment calling the change
+    # purely additive -- while the decoder read the field unconditionally and
+    # rejected a frame that ended before it. A genuinely older client's
+    # payload therefore FAILED to decode against a version number promising
+    # it would not.
     #
     # THE FIXTURE IS THE OLD ENCODER, WRITTEN OUT. Re-encoding with the
     # current one and truncating would be a test of `encodeLeaseRequest`'s
-    # field order; what has to decode is the byte sequence a pre-M13a peer
+    # field order; what has to decode is the byte sequence a pre-MINOR-4 peer
     # really produces, which is every field up to and including the metadata
     # and then nothing.
     var writer = writer()
@@ -230,7 +231,7 @@ suite "RQSP protocol and codec":
     # from the two sequences it was given, so encode-then-decode can never
     # produce a mispaired row -- and a check nothing constructs the fixture
     # for is a check that has never run. The refusal matters because
-    # RunQuota does not know what these columns MEAN (OS-5): it cannot
+    # RunQuota does not know what these columns MEAN (extensions are opaque): it cannot
     # repair a mispairing, and zipping as far as it goes would turn a
     # product's fact into a different fact.
     proc mispaired(columns, values: seq[string]): string =

@@ -210,6 +210,16 @@ A `runquotad` older than this table refuses a file that has it: it does not
 start, and a reload is refused with the budget in force unchanged. Upgrade
 the daemon before adding the table.
 
+A client that knows its own plan better than the curve does can say so. A
+resizable lease's holder may declare the width it plans to use, phase by
+phase, and that plan replaces the learned curve for the rest of its run (a
+reclaimed lease stays at its charge). It may also give width back itself by
+lowering its target: its charge falls as its workers finish, and the daemon
+never narrows the lease below the lowered target or its grant, whichever is
+lower (growing again is a request, and what it gains is lent). A holder that names a width at or above
+its current target caps the width the daemon widens it to. `runquota leases
+--json` shows each lease's `floor_milli` and declared `plan`.
+
 **Classes, reservations and the oversubscription target.** A launcher
 puts its sessions in a *class* by exporting `RUNQUOTA_CLASS` (for example
 `ci`), and the host file can reserve capacity for a class and let CPU
@@ -332,7 +342,7 @@ the socket keys: its directory is the user's alone.
 
 The reader accepts exactly this shape: an optional `schema` string; the
 tables `[machine]`, `[pools]`, `[admission]`, `[reservation.<class>]`,
-`[memory]`, `[enforcement]` and `[benchmark]`, each with only its own keys
+`[memory]`, `[enforcement]`, `[benchmark]` and `[fleet]`, each with only its own keys
 and each value in the form its key documents (an integer may put `_`
 between digits, a string is plain double-quoted without escapes, an array
 fits on one line); and `#` comments. Anything else
@@ -358,6 +368,31 @@ reaches it. On an unprovisioned Linux or macOS host reprobuild starts a daemon
 private to one build, on a socket of its own (exported to the build as
 `RUNQUOTA_SOCKET`), and stops it when the build ends; a change to the file is
 in force from the next build.
+
+#### Shipping to the fleet store: `[fleet]`
+
+```toml
+[fleet]
+hub                = "https://runquota-hub.example.com"
+token-file         = "/run/secrets/runquota-fleet/token"
+share-owners       = ["github-runner", "ci-*"]   # account names, uids or globs
+agent-owners       = ["agent"]                   # accounts coding agents run under
+defer-while-leased = false                       # true on benchmark hosts
+```
+
+The table's presence turns shipping on: from then the daemon journals this
+host's observation rows for export (see [Shipping to the fleet
+store](/usage_guide/observations#shipping-to-the-fleet-store)). Removing it
+stops the journal; entries already in it stay until exported or until the
+table returns. `share-owners` and `agent-owners` are arrays of account names,
+decimal uids, or globs over names (`*` and `?` only); their rows ship.
+Absent, nobody's do. `hub` must be an `https://` URL and `token-file` an
+absolute path; they are the shipper's, and the daemon reads neither, but a
+typo is refused when the file is read rather than at the first ship.
+`defer-while-leased` is `true` or `false` (default `false`). A reload re-reads
+the table; there is no `runquota config set` spelling for it. Under Nix the
+module's `fleet` option set (`enable`, `hub`, `tokenFile`, `shareOwners`,
+`agentOwners`, `deferWhileLeased`) renders it.
 
 ### Memory-heavy requests
 
@@ -583,7 +618,13 @@ config show` and `runquota topology --json` name each pool's source (`flag`,
 `host-file`, `declared`). They list a declared pool once for each user that
 declares it, with that user's figure, and `topology` gives the user's owner
 id as `owner` (`null` for a connection that reported no credentials; all such
-connections count as one user).
+connections count as one user). A declared pool is its user's own record: you
+see your own pools by name, and another user's only by their figure and
+source (`"other_owner":true` in `topology`), after the named ones. A host
+administrator (root or the daemon's account; on Windows LocalSystem, the
+daemon's account or an elevated administrator) sees every pool by name. The
+same holds for another user's lease in `leases --json` and `explain`: a pool
+it demands is named only when the host file or a flag sizes it.
 
 The host file's keys are bare TOML keys, so a pool whose name contains `.` or
 `/` (`nim_pty.pty-serial`, `host/linker`) cannot be written there; such a pool
@@ -632,11 +673,11 @@ Recording (see [the observation store](/usage_guide/observations)):
 | Flag | Default | Meaning |
 |---|---|---|
 | `--observation-db PATH` | beside the host identity file | Where to record once capture is on. Naming a file does not turn capture on. |
-| `--no-write-stats` | off | The older spelling of `--measurement capture=off`. Capture is off by default, so this matters only beside something that turns it on; it wins over `--observation-db` regardless of order. |
+| `--no-write-stats` | off | The older spelling of `--measurement capture=off`. Capture is on by default, so this is how a daemon runs without a store; it wins over `--observation-db` regardless of order. |
 | `--estimate-db PATH` | — | The learned-estimate database. |
 | `--ambient-sample-interval-millis N` | `1000` | Host-wide sampling cadence; `0` turns sampling off. |
 | `--profile-uncontended-pct N` | `25` | The most of the host's CPU that everything other than a finished execution may have used over its run for the run to be folded into its command's learned duration and CPU curve. |
-| `--measurement NAME=on\|off[,...]` | the defaults | Turns daemon-side measurements on or off by name, repeatable, applied after every other flag. Capture is off by default (it costs more than the measurement budget allows); `capture=on` turns it on, and with it the ambient sampler, which writes into the store. `capture=off` is `--no-write-stats`; `ambient-sampling=off` is an interval of `0`; `metrics-export=off` drops `--metrics-textfile`. An explicit `=on` against one of those older flags (or `metrics-export=on` with no `--metrics-textfile`), an unknown name, or a value other than `on`/`off` is a refusal (exit 2). See [Measurement switches](/usage_guide/observations#measurement-switches). |
+| `--measurement NAME=on\|off[,...]` | the defaults | Turns daemon-side measurements on or off by name, repeatable, applied after every other flag. Capture is on by default, and with it the ambient sampler, which writes into the store; `capture=off` turns both off and is `--no-write-stats`; `ambient-sampling=off` is an interval of `0`; `metrics-export=off` drops `--metrics-textfile`. An explicit `=on` against one of those older flags (or `metrics-export=on` with no `--metrics-textfile`), an unknown name, or a value other than `on`/`off` is a refusal (exit 2). See [Measurement switches](/usage_guide/observations#measurement-switches). |
 | `--metrics-textfile PATH` | none | Write the [capacity figures](#exporting-capacity-figures-for-prometheus) to `PATH` in Prometheus text format. Naming a file is what turns the `metrics-export` measurement on. |
 | `--metrics-interval-millis N` | `15000` | How often that file is rewritten. A positive number; anything else is a usage error (exit 2). |
 | `--pressure-long-wait-millis N` | `300000` | A reported [build-wait](#build-wait-pressure) at least this long is counted as long. A positive number; anything else is a usage error (exit 2). |
@@ -789,8 +830,9 @@ That is a daemon with `--measurement capture=on`. With capture off (the
 default) the second line says so and names the switch, and the third says
 that no host identity or hardware profile was recorded.
 
-1. where it is listening, plus any rendezvous degradation and the state of the
-   published aggregate table;
+1. where it is listening, plus any rendezvous degradation, the state of the
+   published aggregate table and that of the lease file (`lease file: <path>
+   slots=N recharged=K run=<id>`, or `LEASE FILE REFUSED: ...`);
 2. the observation store — open, or the reason it is not;
 3. the host identity and hardware profile.
 
@@ -817,7 +859,9 @@ writer, so a sweep in flight cannot outlive the writer it depends on.
 
 The stats-table file is deliberately **left behind**. A table whose publisher
 has exited is stale, not invalid, and a reader that finds it says so:
-`(publisher not running; entries are stale)`.
+`(publisher not running; entries are stale)`. So is the lease file, for a
+stronger reason: it is how the next daemon charges the leases still running
+([Running leases across a restart](#running-leases-across-a-restart)).
 
 ### Stopping with the process that started it
 
@@ -848,9 +892,13 @@ started with it: both are meant to outlive whoever started them.
 
 `runquotad --idle-exit-after SECONDS` makes a daemon end itself once no client
 connection has been open for `SECONDS`, counted from start-up or from the
-moment the last connection closed. Leases live in sessions and sessions on
-connections, so "no connection" includes "no lease"; a client that merely
-holds a connection open, saying nothing, keeps the daemon alive. When the
+moment the last connection closed. The rule counts connections, not leases:
+a client that merely holds a connection open, saying nothing, keeps the
+daemon alive, and a lease whose client is gone while its child still runs
+(`supervisor_lost`) has no connection, so the daemon can idle out under it.
+That lease is not forgotten: it is in the daemon's lease file, and the next
+daemon on the endpoint charges it until the child is gone ([Running leases
+across a restart](#running-leases-across-a-restart)). When the
 period passes the daemon prints
 
 ```text
@@ -864,6 +912,74 @@ a client whose connection lands in that instant is closed unserved, exactly as
 during a `SIGTERM` shutdown, and should start or find the next daemon.
 
 Without the flag a daemon never idles out.
+
+### Running leases across a restart
+
+A process started under a lease keeps running when the daemon that leased it
+crashes, is upgraded, idles out or retires. So the daemon records every
+running lease in a **lease file** beside its endpoint, `<socket>.leases`
+(`/run/runquota/runquotad.sock.leases`; on Windows beside the path the pipe
+was derived from, or in the state directory for a pipe named outright). The
+file is shared memory: writing a record costs a few stores, and it survives
+the process that wrote it, but not a reboot -- which ends every lease anyway.
+
+- A lease takes a slot when it is granted. When its client reports the child
+  running, the daemon writes the child's pid and start time, and only then
+  answers. A client whose report goes unanswered ends the child itself.
+- A daemon that starts reads the file its predecessor left, and charges every
+  recorded running lease against the budget as `supervisor_lost`. Each is
+  released, as any lost lease is, once its process is gone. `runquota leases
+  --json` shows them with `"recharged": true` and the lease and run they came
+  from. No client can release them: they belong to no session of the new
+  daemon.
+- Sub-leases are recorded too, each naming its parent, so a restarted daemon
+  rebuilds the tree: a recharged sub-lease is again a sub-lease of its
+  recharged parent and charges nothing of its own to the host. Every
+  sub-lease is recorded, reporting-only ones included. When a file's tree
+  is broken -- a record names a parent that is not there, or records form a
+  cycle -- its top (the record naming the missing parent, or the cycle's
+  lowest id) is charged to the host as a lease of its own, at its recorded
+  charge, and what is below it stays its sub-lease (`charged_as_host` in
+  `runquota status --json`).
+- A file recorded on another boot is discarded. A file an older `runquotad`
+  wrote (record version 1) is read as before: its leases are recharged, and
+  it holds no sub-leases.
+- **A file the daemon cannot read stops every grant.** That is a format
+  version newer than this `runquotad` knows, or a record that fails its
+  checks. Requests queue, saying why. The startup line and `runquota status
+  --json` (`lease_file`: `path`, `state: "refused"`, `found_version`,
+  `reason`) name the file and the version found. Either start a `runquotad`
+  that reads that version, or remove the file once no process leased under
+  it is still running: the next admission decision grants again, without a
+  restart.
+- **A file the daemon cannot create stops every grant too.** A lease it could
+  not record before answering would not be charged by the next daemon. This
+  happens, for example, when the file system is full. `lease_file.state` is
+  `unavailable`, with the system's error as `reason`. Every admission
+  decision tries again, so the daemon grants as soon as the file can be
+  created.
+- **Where the file's directory does not exist at all, the daemon runs without
+  a lease file** and grants as usual. On Windows this is the state directory
+  `C:\ProgramData\runquota` on a host that was never provisioned, such as a
+  CI runner that starts its own daemon on the host-wide pipe. The daemon
+  does not create that directory: only the install step does, with the owner
+  and ACL in [Provisioning a host](/getting_started/provisioning#provisioning-by-hand). Without
+  the file, a restart does not charge leases still running, as before lease
+  files existed. `lease_file.state` is `off`, and `reason` names the missing
+  directory. Anything else standing in the way, such as a file where the
+  directory should be, is the `unavailable` case above.
+- A grant never takes the file's last free slot: it is kept so that a VM
+  restarted in place can be recorded under its new process before its old
+  record is freed.
+
+The file is owner-only and nothing but the daemon reads it. Each daemon run
+also takes a random **run identifier** (`run_id` in `runquota status --json`),
+and `RUNQUOTA_PARENT_LEASE` names it beside the lease id, so a nested client
+that outlives a restart is never given a lease of the new run that happens
+to have the same number. What it names instead is the lease's origin, which
+every record keeps across any number of restarts: a client whose parent was
+recharged gets a sub-lease of the recharged lease, at any depth of nesting,
+and only a parent that is gone sends it to the host.
 
 ### One daemon per user on an unprovisioned host
 

@@ -1,4 +1,4 @@
-## M13, the deterministic half: the rules the socket write path is made of.
+## The socket write path, the deterministic half: the rules the socket write path is made of.
 ##
 ## NO MOCKS. Everything here is a pure function or the real module-level
 ## self-report live set from ``runquota_observation_store/ambient``; there
@@ -36,8 +36,17 @@ suite "observation_write_path_rules":
     # default to "" and "" meant capture off, which made "capture is on
     # without any flag" unstatable.
     check defaultObservationDbFile().len > 0
-    check defaultObservationDbFile() == hostWideStateDir / "observations.sqlite3"
-    check defaultObservationDbFile().parentDir ==
+    check defaultObservationDbFile() ==
+      hostWideStateDir / "observations" / "observations.sqlite3"
+    # THE STORE HAS ITS OWN SUBDIRECTORY, one level below the identity
+    # file's: `narrowStoreDirectory` can only ever create that
+    # subdirectory born narrow (never retrofit the host-wide directory
+    # itself, which `hostStateDirectoryRefusal` already verifies and
+    # refuses rather than repairs). The identity file's own directory IS
+    # the store directory's parent, not the same directory as the store.
+    check defaultObservationDbFile().parentDir !=
+      defaultHostIdentityFile().parentDir
+    check defaultObservationDbFile().parentDir.parentDir ==
       defaultHostIdentityFile().parentDir
     # Nothing per-user may appear in it, for the reason `identity.nim`
     # gives: HOME differs between two users of one host, and a host-wide
@@ -51,38 +60,46 @@ suite "observation_write_path_rules":
     let relocated = observationDbBeside("/somewhere/else/host-id")
     # `unixToNativePath`: the store path is built with the os `/` operator,
     # so on Windows it comes back with backslashes. Same path, native form.
-    check relocated == unixToNativePath("/somewhere/else/observations.sqlite3")
+    check relocated ==
+      unixToNativePath("/somewhere/else/observations/observations.sqlite3")
     # An empty argument is the default host, not the current directory.
     check observationDbBeside("") == defaultObservationDbFile()
 
-  test "capture is off by default, capture=on turns it on, --no-write-stats wins":
+  test "capture is on by default, capture=off turns it off, --no-write-stats wins":
     var defaults = defaultDaemonConfig()
     defaults.hostIdentityFilePath = "/scratch/state/host-id"
 
-    # (0) NOTHING SET: no store. Capture is off by default because it costs
-    # more than the measurement budget allows; naming a path does not
-    # change that, because the measurement has one switch.
-    check not defaults.captureOn
+    # (0) NOTHING SET: the host default store, beside the identity file.
+    # Capture is on by default (the operator's decision of 2026-12-04).
+    check defaults.captureOn
     check defaults.writeStatsDisabled == false
-    check effectiveObservationDbPath(defaults) == ""
-    var namedOnly = defaults
+    check effectiveObservationDbPath(defaults) ==
+      unixToNativePath("/scratch/state/observations/observations.sqlite3")
+
+    # (0b) CAPTURE TURNED OFF: no store, and naming a path does not change
+    # that, because the measurement has one switch.
+    var off = defaults
+    check off.applyDaemonMeasurementSwitches(["capture=off"]) == ""
+    check not off.captureOn
+    check effectiveObservationDbPath(off) == ""
+    var namedOnly = off
     namedOnly.observationDbPath = "/tmp/named.sqlite3"
     check effectiveObservationDbPath(namedOnly) == ""
 
-    # (1) CAPTURE ON, NO PATH: the host default, beside the identity file.
-    var config = defaults
+    # (1) CAPTURE ON BY SWITCH, NO PATH: the same host default.
+    var config = off
     check config.applyDaemonMeasurementSwitches(["capture=on"]) == ""
     check config.observationDbPath.len == 0
     check effectiveObservationDbPath(config) ==
-      unixToNativePath("/scratch/state/observations.sqlite3")
+      unixToNativePath("/scratch/state/observations/observations.sqlite3")
 
     # (2) AN EXPLICIT PATH WINS OVER THE DEFAULT.
     var explicitConfig = config
     explicitConfig.observationDbPath = "/tmp/named.sqlite3"
     check effectiveObservationDbPath(explicitConfig) == "/tmp/named.sqlite3"
 
-    # (3) THE OPERATOR'S OFF SWITCH, kept apart from "off by default" in the
-    # config so the startup report can tell them apart.
+    # (3) THE OPERATOR'S OLDER OFF SWITCH, kept apart from `capture=off` in
+    # the config so the startup report can tell them apart.
     var disabledConfig = config
     disabledConfig.writeStatsDisabled = true
     check effectiveObservationDbPath(disabledConfig) == ""
@@ -122,7 +139,7 @@ suite "observation_write_path_rules":
 
     # THE ACCEPTING CASE FIRST. A predicate that refuses everything
     # satisfies every refusal clause below and destroys the feature, which
-    # is the failure mode M11's record calls out by name ("clamped at zero"
+    # is the failure mode ambient attribution's record calls out by name ("clamped at zero"
     # implemented as "always zero").
     check leaseObservationRefusal(observationAt(now), now) == ""
 
@@ -143,8 +160,8 @@ suite "observation_write_path_rules":
       observationAt(now + ObservationFutureSkewMillis + 1), now)
 
     # TOO STALE TO SUBTRACT. `foreign = host_total - sum(self)` means
-    # nothing unless both terms describe about the same instant; M11 found
-    # this the expensive way at a gap of milliseconds.
+    # nothing unless both terms describe about the same instant; ambient
+    # attribution found this the expensive way at a gap of milliseconds.
     check leaseObservationRefusal(
       observationAt(now - ObservationMaxAgeMillis), now) == ""
     check leaseObservationRefusal(
@@ -541,7 +558,7 @@ suite "observation_write_path_rules":
     # A CONTRADICTORY RECORD IS DROPPED AND COUNTED, NOT ALLOWED TO FAIL
     # THE BATCH. A batch is one client's entire exit flush; discarding a
     # hundred readable rows over the hundred-and-first is a larger loss
-    # than the one the refusal exists to prevent (OS-4).
+    # than the one the refusal exists to prevent (degrade, never fail).
     proc recordOf(finish: LeaseFinish): DeferredExecutionRecord =
       DeferredExecutionRecord(
         label: "probe",
@@ -622,7 +639,7 @@ suite "observation_write_path_rules":
     check liveSelfReports().len == 3
     check sumSelfCpuPct(liveSelfReports()) == 60.0
 
-    # THE CRASH EXIT. Before M13 a report keyed by a bare execution id had
+    # THE CRASH EXIT. Before the socket write path a report keyed by a bare execution id had
     # nothing the daemon's reclamation path could reap it BY, so a client
     # that died mid-execution leaked its figures for the daemon's whole
     # life. This is the reap, and its return value is what makes "the leak
@@ -644,7 +661,7 @@ suite "observation_write_path_rules":
     clearSelfReportedExecutions()
     defer: clearSelfReportedExecutions()
 
-    # The default `ownerKey` is empty, which is what every pre-M13 caller
+    # The default `ownerKey` is empty, which is what every older caller
     # passes. Such a report belongs to no session, and sweeping "everything
     # with no owner" on one session's teardown would make the reaped set
     # depend on which session happened to end first.
@@ -681,8 +698,9 @@ suite "observation_write_path_rules":
     check liveSelfReports().len == 0
 
   test "self figures reach the row, and foreign is what is left of the host":
-    # The arithmetic M13 now feeds, asserted end to end from reports the
-    # protocol could have delivered. `attributeAmbientSample` is M11's and
+    # The arithmetic the write path now feeds, asserted end to end from
+    # reports the protocol could have delivered. `attributeAmbientSample`
+    # belongs to ambient attribution and
     # is tested to the bit there; what is new here is that the reports
     # carry owners and still sum the same.
     clearSelfReportedExecutions()

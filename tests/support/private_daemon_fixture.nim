@@ -25,6 +25,7 @@ when defined(posix):
   import std/[os, osproc, posix, streams, strtabs, strutils, tempfiles]
 
   import daemon_binary
+  import user_namespaces
   import daemon_endpoint
 
   type
@@ -51,21 +52,28 @@ when defined(posix):
   const IsolationKeys* = ["RUNQUOTA_ENDPOINT_SCOPE", "RUNQUOTA_ENDPOINT_OWNER_UID",
     "RUNQUOTA_ENDPOINT_GROUP", "RUNQUOTA_SOCKET", "RUNQUOTA_USER_ENDPOINT_DIR",
     "RUNQUOTA_EXIT_WITH_PARENT", "RUNQUOTA_EXIT_WITH_PARENT_PID",
-    "RUNQUOTA_PARENT_LEASE", "RUNQUOTA_RUN_WIDTH",
-    "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES"]
+    "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES", "RUNQUOTA_PARENT_LEASE",
+    "RUNQUOTA_RUN_WIDTH", "RUNQUOTA_STRICT"]
     ## Removed from every child's environment before the fixture sets its
     ## own: an inherited value of any of them would point the daemon at
     ## something other than the scratch endpoint, or change its lifetime.
-    ##
-    ## `RUNQUOTA_PARENT_LEASE` and `RUNQUOTA_RUN_WIDTH` are the lease and the
-    ## granted width an OUTER launcher gives its tree: reprobuild exports
-    ## both to every leased action, so under `repro test` this test process
-    ## inherits them, and so does `runquota run`'s tree. They name state in
-    ## the outer daemon. The scratch daemon has no such lease, and a client
-    ## that inherits them behaves as a sub-lease client of it: `jobserver`
-    ## reports the parent lease unknown, `run` and `acquire` treat the
-    ## memory cap as their launcher's, and `run --cap` reports the tree as
-    ## placed by its launcher -- none of which the test is about.
+    ## `RUNQUOTA_PARENT_LEASE` is set for everything inside a leased step
+    ## (`runquota run`, as a host's step admission starts the suite): a
+    ## launcher that inherits it believes it runs inside another daemon's
+    ## lease and places nothing, so a placement test would judge the
+    ## outer step instead of its own launch. A test about nesting sets it
+    ## itself, after this.
+    ## `RUNQUOTA_RUN_WIDTH` is the granted width that outer launcher gives
+    ## its tree, exported with the lease (reprobuild exports both to every
+    ## leased action, so under `repro test` this test process inherits
+    ## them): it names state in the outer daemon, and a client that inherits
+    ## it behaves as a sub-lease client of a lease the scratch daemon does
+    ## not have.
+    ## `RUNQUOTA_STRICT` is exported into agent sessions (the `ai` harness
+    ## sets it): a client that inherits it refuses where the specified
+    ## default warns and runs the command unleased, so a case about that
+    ## default would judge the caller's session instead. A case about
+    ## strict behaviour sets it itself, after this.
 
   proc prerequisite*(condition: bool; message = "fixture prerequisite failed") =
     ## Always active, in every build mode; raises so the test's own `defer`s
@@ -209,12 +217,26 @@ when defined(posix):
   proc stopOwned*(daemon: Process) =
     ## Ends a daemon THIS TEST started, politely first. Never raises: it runs
     ## from `defer` and must not mask the failure being reported.
+    ##
+    ## The signal goes to the daemon, not only to the process `launchOwned`
+    ## started: through an `sg` that stays as the parent
+    ## (`user_namespaces.underPrimaryGroup`), signalling the started
+    ## process ends `sg` and leaves the daemon running. That `sg` exits when
+    ## its child does.
+    proc signal(daemon: Process; sig: cint) =
+      let started = startedProcessId(daemon, budgetMillis = 0)
+      if started != daemon.processID:
+        discard posix.kill(Pid(started), sig)
+      elif sig == SIGKILL:
+        daemon.kill()
+      else:
+        daemon.terminate()
     try:
       if daemon.running:
-        daemon.terminate()
+        daemon.signal(SIGTERM)
         discard daemon.waitForExit(10_000)
       if daemon.running:
-        daemon.kill()
+        daemon.signal(SIGKILL)
         discard daemon.waitForExit(10_000)
       daemon.close()
     except CatchableError:
@@ -238,11 +260,17 @@ when defined(posix):
 
   proc launchOwned*(root, socket: string; env: StringTableRef;
                     args: openArray[string]; launcher: openArray[string] = [];
-                    what = "the daemon"; budgetMillis = 30_000): Process =
+                    what = "the daemon"; budgetMillis = 30_000;
+                    primaryGroup = false): Process =
     ## Starts `runquotad` with `args` (the full argument list, normally from
     ## `daemonArgs`) and waits until it has bound `socket`. `launcher`, when
     ## given, is a command the daemon is started under (`unshare ...`): the
-    ## daemon's path and `args` are appended to it.
+    ## daemon's path and `args` are appended to it. `primaryGroup` starts
+    ## that whole command through `user_namespaces.underPrimaryGroup`, as a
+    ## launcher that maps subordinate ids must be (`newuidmap(1)` refuses a
+    ## real gid other than the account's primary group); the returned
+    ## process is then the one `sg` started as, and the daemon's own pid is
+    ## `user_namespaces.startedProcessId` of it.
     ##
     ## THE HELPER OWNS THE DAEMON UNTIL IT RETURNS. No `defer` of the caller
     ## can stop a daemon before the helper has handed it back, so anything
@@ -260,14 +288,13 @@ when defined(posix):
     var bound = false
     try:
       let daemon = daemonPath()
-      result =
-        if launcher.len == 0:
-          startProcess(daemon, env = env, args = args,
-            options = {poStdErrToStdOut})
-        else:
-          startProcess(launcher[0], env = env,
-            args = launcher[1 .. ^1] & @[daemon] & @args,
-            options = {poStdErrToStdOut})
+      var command = @launcher & @[daemon] & @args
+      if primaryGroup:
+        let switched = underPrimaryGroup(command)
+        prerequisite switched.refused.len == 0, switched.refused
+        command = switched.command
+      result = startProcess(command[0], env = env, args = command[1 .. ^1],
+        options = {poStdErrToStdOut})
       prerequisite awaitSocket(result, socket, budgetMillis),
         result.startupContext(what & " did not bind " & socket)
       bound = true

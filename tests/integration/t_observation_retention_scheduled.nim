@@ -1,4 +1,4 @@
-## The gap M15 named and left open: **nothing scheduled retention.** The
+## The gap the retention work named and left open: **nothing scheduled retention.** The
 ## bounds, the cascade and the crash-safe prune were all built and the only
 ## occurrence of ``applyRetention`` outside the tests was its own
 ## definition, so a long-lived ``runquotad`` grew its store forever. This
@@ -9,14 +9,16 @@
 ## client library, and a real SQLite store on the real filesystem. The rows
 ## asserted on are read back out of the database file the daemon pruned.
 ##
-## WHY THE DAEMON BINARY RATHER THAN ``initDaemon`` IN PROCESS. M10's
-## record and M11's mutation both say the same thing, and M13 repeats it:
+## WHY THE DAEMON BINARY RATHER THAN ``initDaemon`` IN PROCESS. The
+## host-identity record and the attribution mutation both say the same
+## thing, and the socket write path repeats it:
 ## ``build/bin/runquotad`` is an INPUT to these tests and not an output of
 ## compiling them, so a mutation that recompiles only the test reports
 ## green while the code under test never executes. ``scripts/run_tests.sh``
 ## builds the apps first; an ad-hoc ``nim c -r`` of this file does not.
 ##
-## THE CLAUSE THIS FILE EXISTS FOR, and the one M15 could not state:
+## THE CLAUSE THIS FILE EXISTS FOR, and the one the retention work could
+## not state:
 ## §"Retention" says pruning "MUST NOT hold the write path", and until
 ## something scheduled a pass there was nothing to assert that against. In
 ## ``runquotad`` it is not a figure of speech — every request is handled
@@ -25,7 +27,7 @@
 ## ordering with timestamps the daemon itself records: the pass had started
 ## before the requests were issued, and it had not finished when they were
 ## answered. Both endpoints are MEASURED, not sampled, which is the defect
-## class M15's own crash test had to repair.
+## class the retention crash test had to repair.
 ##
 ## THE CPU PRESSURE INPUT IS PINNED, the one input held fixed: a
 ## zero-pressure file through the daemon's supported `--cpu-pressure-file`
@@ -198,14 +200,8 @@ proc mintIdentity(identityFile: string): string =
   result = opaqueId("host-")
   writeFile(identityFile, result & "\n")
 
-proc extensionDdl(): string =
-  "create table " & extensionTableName(probeExtension) & " (\n" &
-  "  host_id text not null,\n" &
-  "  execution_id text not null,\n" &
-  "  probe_payload text not null,\n" &
-  "  primary key (host_id, execution_id),\n" &
-  "  foreign key (host_id, execution_id)\n" &
-  "    references executions(host_id, execution_id)\n);"
+proc extensionSteps(): seq[LadderStep] =
+  @[@[createTable([ladderColumn("probe_payload", lctText, required = true)])]]
 
 proc seedStore(path, hostId: string; executions: int; firstStartedAt: int64;
                withExtension = true) =
@@ -213,25 +209,28 @@ proc seedStore(path, hostId: string; executions: int; firstStartedAt: int64;
   doAssert store.captureEnabled, store.report
   doAssert store.insertHost(HostRow(hostId: hostId,
     createdAtUnixMillis: 1_000, lastBootId: "boot"))
-  doAssert store.insertHostProfile(HostProfileRow(hostId: hostId,
-    profileId: "seeded", profileHash: "sha256:seeded",
-    validFromUnixMillis: 1_000,
-    cpuModel: "synthetic", physicalCores: 4, logicalCores: 8,
-    ramBytes: 1 shl 34, swapBytes: 0, diskClass: dcSsd, fsType: "apfs",
-    arch: "arm64", os: "macos", osVersion: "15", kernelVersion: "24",
-    virtualization: "none", cpuShareGroup: "default"))
+  doAssert store.insertHardwareIdentity(HardwareIdentityRow(
+    hardwareId: "seeded",
+    hardware: HardwareProfile(
+      cpuModel: "synthetic", physicalCores: 4, logicalCores: 8,
+      ramBytes: 1 shl 34, swapBytes: 0, diskClass: dcSsd, fsType: "apfs",
+      arch: "arm64", os: "macos", osVersion: "15", kernelVersion: "24",
+      virtualization: "none", cpuShareGroup: "default")))
+  doAssert store.insertHostHardware(HostHardwareRow(
+    hostId: hostId, hardwareId: "seeded",
+    firstSeenAtUnixMillis: 1_000))
   doAssert store.insertRun(RunRow(runId: "seed-run", hostId: hostId,
     tool: "t", toolVersion: "v", invocationKind: "build",
     startedAtUnixMillis: 1_000, captureCompleteness: ccComplete))
   if withExtension:
     doAssert store.declareExtension(ExtensionDeclaration(
       extensionId: probeExtension, owner: "runquota-m15r", schemaVersion: 1,
-      migrations: @[extensionDdl()])) == eoCreated
+      steps: extensionSteps())) == eoCreated
 
   var sql = "begin immediate;\n"
   for i in 0 ..< executions:
     let id = "seed-" & align($i, 7, '0')
-    sql.add("insert into executions (execution_id, host_id, host_profile_id," &
+    sql.add("insert into executions (execution_id, host_id, hardware_id," &
       " run_id, command_stats_id, started_at_unix_millis, " &
       "finished_at_unix_millis, duration_millis, exit_status, termination, " &
       "attempt, peak_rss_bytes, max_processes, major_page_faults, " &
@@ -333,7 +332,7 @@ suite "observation_retention_scheduled":
     let socketPath = rendezvousDir(root, endpointPolicy1) / "d.sock"
     let state = hostStateDir(root)
     let identityFile = state / "host-id"
-    let expectedDb = state / "observations.sqlite3"
+    let expectedDb = state / "observations" / "observations.sqlite3"
     check fileExists(daemonPath())
 
     putEnv("RUNQUOTA_SOCKET", socketPath)
@@ -398,15 +397,15 @@ suite "observation_retention_scheduled":
     check kept[1].executionId == ordered[5].executionId
     # AND THE HARDWARE DIMENSION SURVIVED THE PRUNE.
     check after.readHosts().len == 1
-    check after.readHostProfiles().len >= 1
-    check kept[0].hostProfileId.isSome
+    check after.readHostHardware().len >= 1
+    check kept[0].hardwareId.isSome
     let orphanage = after.orphanReport()
     check orphanage.checked
     check orphanage.orphans == 0
     closePooledConnections(expectedDb)
 
   # -------------------------------------------------------------------------
-  # THE CLAUSE M15 COULD NOT STATE: retention must not hold the write path
+  # THE CLAUSE NOTHING COULD STATE BEFORE: retention must not hold the write path
   # -------------------------------------------------------------------------
 
   test "a lease is granted and an observation recorded while a prune runs":
@@ -426,7 +425,7 @@ suite "observation_retention_scheduled":
     # the daemon-wide lock -- would stop both dead.
     #
     # `LeaseFinished` IS DELIBERATELY NOT IN THE WINDOW ASSERTION, and
-    # saying so is the honest part. M13b publishes the aggregate on that
+    # saying so is the honest part. The daemon publishes the aggregate on that
     # path and flushes the writer synchronously first, so a finish landing
     # mid-prune waits on SQLite's busy timeout for the pass to commit. That
     # is a real cost and it is bounded twice over: the sweeper defers while
@@ -442,8 +441,8 @@ suite "observation_retention_scheduled":
     # timeout's contribution is only reachable by a pass longer than five
     # seconds, which is above this fixture's ceiling for the reason given
     # at `seededExecutions`; when it IS exhausted the whole batch is
-    # dropped and counted, which is OS-2-honest and the trade OS-1 asks
-    # for, and no assertion here covers it.
+    # dropped and counted, which is honest completeness and the trade
+    # "observation never perturbs" asks for, and no assertion here covers it.
     let root = scratchRoot("hold")
     defer: removeScratchRoot(root)
     var endpointPolicy2: PrivateBrokerCallerPolicyBinding
@@ -451,7 +450,7 @@ suite "observation_retention_scheduled":
     let socketPath = rendezvousDir(root, endpointPolicy2) / "d.sock"
     let state = hostStateDir(root)
     let identityFile = state / "host-id"
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     let hostId = mintIdentity(identityFile)
     seedStore(dbPath, hostId, seededExecutions, unixMillisNow() - 400_000)
     check executionCount(dbPath) == seededExecutions
@@ -512,7 +511,7 @@ suite "observation_retention_scheduled":
       check accepted == 1
 
       # AND ONLY NOW THE FINISH, which is allowed to wait: see the note
-      # above on M13b's synchronous flush.
+      # above on the publication's synchronous flush.
       lease.finish(outcome = succeeded(),
         peakMemoryBytes = 1_234_567'u64, processCount = 3'u32,
         majorPageFaults = 11'u64)
@@ -620,7 +619,7 @@ suite "observation_retention_scheduled":
     let socketPath = rendezvousDir(root, endpointPolicy) / "d.sock"
     let state = hostStateDir(root)
     let identityFile = state / "host-id"
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     let hostId = mintIdentity(identityFile)
     seedStore(dbPath, hostId, seededExecutions, unixMillisNow() - 400_000)
     check executionCount(dbPath) == seededExecutions
@@ -763,7 +762,7 @@ suite "observation_retention_scheduled":
     let socketPath = rendezvousDir(root, endpointPolicy3) / "d.sock"
     let state = hostStateDir(root)
     let identityFile = state / "host-id"
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     let hostId = mintIdentity(identityFile)
     seedStore(dbPath, hostId, 40, unixMillisNow() - 40)
     check executionCount(dbPath) == 40
@@ -808,7 +807,7 @@ suite "observation_retention_scheduled":
     # as a NEGATIVE value, so zero has to survive the flag as a REAL bound
     # of zero rows. `none` and `some(0)` are different instructions and the
     # parser is the only place they can be confused: the library's own
-    # `some(0)` behaviour is gated by M15's unit test, which constructs the
+    # `some(0)` behaviour is gated by the retention unit test, which constructs the
     # policy directly and therefore cannot see a flag that turned zero into
     # `none`. Verified by mutation — spelling the parser `value <= 0` left
     # every other arm in this file green.
@@ -819,7 +818,7 @@ suite "observation_retention_scheduled":
     let socketPath = rendezvousDir(root, endpointPolicy4) / "d.sock"
     let state = hostStateDir(root)
     let identityFile = state / "host-id"
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     let hostId = mintIdentity(identityFile)
     seedStore(dbPath, hostId, 40, unixMillisNow() - 40)
     check executionCount(dbPath) == 40
@@ -870,7 +869,7 @@ suite "observation_retention_scheduled":
     check after.captureEnabled
     check after.readExecutions().len == 0
     check after.readHosts().len == 1
-    check after.readHostProfiles().len >= 1
+    check after.readHostHardware().len >= 1
     let orphanage = after.orphanReport()
     check orphanage.checked
     check orphanage.orphans == 0
@@ -888,7 +887,7 @@ suite "observation_retention_scheduled":
     let socketPath = rendezvousDir(root, endpointPolicy5) / "d.sock"
     let state = hostStateDir(root)
     let identityFile = state / "host-id"
-    let defaultDb = state / "observations.sqlite3"
+    let defaultDb = state / "observations" / "observations.sqlite3"
 
     putEnv("RUNQUOTA_SOCKET", socketPath)
     var daemon = startDaemon(socketPath,
@@ -911,7 +910,7 @@ suite "observation_retention_scheduled":
   test "a corrupt store leaves no sweeper and a daemon that still grants leases":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
     defer: restorePrivateBrokerOwner(privateOwner)
-    # OS-4's third named failure, beside a missing daemon and a full disk.
+    # Degrade-never-fail's third named failure, beside a missing daemon and a full disk.
     # A store that will not open has nothing to prune and no schema to
     # prune it with, so a sweeper started against one would spend the
     # daemon's whole life failing on a cadence — and the daemon itself
@@ -924,10 +923,14 @@ suite "observation_retention_scheduled":
     let socketPath = rendezvousDir(root, endpointPolicy6) / "d.sock"
     let state = hostStateDir(root)
     let identityFile = state / "host-id"
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     # A FILE THAT IS NOT A DATABASE, and big enough that `quick_check`
     # reads a header rather than an empty file — an empty path is the
-    # "create it" case and is not this one.
+    # "create it" case and is not this one. Its directory is made by
+    # hand here: the daemon, not this test, is what would ordinarily
+    # create it, and this fixture must plant the corrupt file before
+    # the daemon ever starts.
+    createDir(dbPath.parentDir)
     writeFile(dbPath, "SQLite format 3\x00" & repeat("\xa5", 4096))
     let untouched = readFile(dbPath)
 
@@ -976,12 +979,13 @@ suite "observation_retention_scheduled":
   test "a store that turns unwritable mid-flight costs pruning and nothing else":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
     defer: restorePrivateBrokerOwner(privateOwner)
-    # OS-4 AND OS-1 TOGETHER. Retention failing must degrade, never fail a
+    # DEGRADE-NEVER-FAIL AND NEVER-PERTURB TOGETHER. Retention failing
+    # must degrade, never fail a
     # build: the daemon has to keep granting leases with nobody telling
     # the client anything went wrong.
     let root = scratchRoot("ro")
     let state = hostStateDir(root)
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     defer:
       setFilePermissions(state, {fpUserRead, fpUserWrite, fpUserExec})
       for suffix in ["", "-wal", "-shm"]:

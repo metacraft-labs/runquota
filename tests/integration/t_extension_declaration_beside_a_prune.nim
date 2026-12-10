@@ -139,37 +139,34 @@ proc mintIdentity(identityFile: string): string =
   result = opaqueId("host-")
   writeFile(identityFile, result & "\n")
 
-proc extensionDdl(extensionId, column: string): string =
-  "create table " & extensionTableName(extensionId) & " (\n" &
-  "  host_id text not null,\n" &
-  "  execution_id text not null,\n" &
-  "  " & column & " text not null,\n" &
-  "  primary key (host_id, execution_id),\n" &
-  "  foreign key (host_id, execution_id)\n" &
-  "    references executions(host_id, execution_id)\n);"
+proc extensionSteps(column: string): seq[LadderStep] =
+  @[@[createTable([ladderColumn(column, lctText, required = true)])]]
 
 proc seedStore(path, hostId: string; executions: int; firstStartedAt: int64) =
   let store = openObservationStore(path)
   doAssert store.captureEnabled, store.report
   doAssert store.insertHost(HostRow(hostId: hostId,
     createdAtUnixMillis: 1_000, lastBootId: "boot"))
-  doAssert store.insertHostProfile(HostProfileRow(hostId: hostId,
-    profileId: "seeded", profileHash: "sha256:seeded",
-    validFromUnixMillis: 1_000,
-    cpuModel: "synthetic", physicalCores: 4, logicalCores: 8,
-    ramBytes: 1 shl 34, swapBytes: 0, diskClass: dcSsd, fsType: "apfs",
-    arch: "arm64", os: "macos", osVersion: "15", kernelVersion: "24",
-    virtualization: "none", cpuShareGroup: "default"))
+  doAssert store.insertHardwareIdentity(HardwareIdentityRow(
+    hardwareId: "seeded",
+    hardware: HardwareProfile(
+      cpuModel: "synthetic", physicalCores: 4, logicalCores: 8,
+      ramBytes: 1 shl 34, swapBytes: 0, diskClass: dcSsd, fsType: "apfs",
+      arch: "arm64", os: "macos", osVersion: "15", kernelVersion: "24",
+      virtualization: "none", cpuShareGroup: "default")))
+  doAssert store.insertHostHardware(HostHardwareRow(
+    hostId: hostId, hardwareId: "seeded",
+    firstSeenAtUnixMillis: 1_000))
   doAssert store.insertRun(RunRow(runId: "seed-run", hostId: hostId,
     tool: "t", toolVersion: "v", invocationKind: "build",
     startedAtUnixMillis: 1_000, captureCompleteness: ccComplete))
   doAssert store.declareExtension(ExtensionDeclaration(
     extensionId: seededExtension, owner: declaredOwner, schemaVersion: 1,
-    migrations: @[extensionDdl(seededExtension, "payload")])) == eoCreated
+    steps: extensionSteps("payload"))) == eoCreated
   var sql = "begin immediate;\n"
   for i in 0 ..< executions:
     let id = "seed-" & align($i, 7, '0')
-    sql.add("insert into executions (execution_id, host_id, host_profile_id," &
+    sql.add("insert into executions (execution_id, host_id, hardware_id," &
       " run_id, command_stats_id, started_at_unix_millis, " &
       "finished_at_unix_millis, duration_millis, exit_status, termination, " &
       "attempt, peak_rss_bytes, max_processes, major_page_faults, " &
@@ -244,7 +241,7 @@ proc declareOnItsOwnClient() {.thread.} =
       var session = client.registerSession("m15d-declarer", "0.2.0")
       declarationAboutToSend.store(true)
       declarationOutcome = session.declareExtension(declaredExtension,
-        declaredOwner, 1, [extensionDdl(declaredExtension, "note")])
+        declaredOwner, 1, extensionSteps("note"))
       declarationAnsweredAtMillis = unixMillisNow()
       declarationAnswered.store(true)
       session.closeSession()
@@ -271,7 +268,7 @@ proc declareAsRacer(index: int) {.thread.} =
       while not racerGo.load():
         sleep(0)
       racerOutcome[index] = session.declareExtension(declaredExtension,
-        declaredOwner, 1, [extensionDdl(declaredExtension, "note")])
+        declaredOwner, 1, extensionSteps("note"))
       session.closeSession()
       client.close()
     except CatchableError as error:
@@ -289,7 +286,7 @@ suite "extension_declaration_beside_a_prune":
     let socketPath = rendezvousDir(root, endpointPolicy) / "d.sock"
     let state = hostStateDir(root)
     let identityFile = state / "host-id"
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     let hostId = mintIdentity(identityFile)
     seedStore(dbPath, hostId, seededExecutions, unixMillisNow() - 400_000)
     check registryVersion(dbPath, declaredExtension) == -1
@@ -435,7 +432,7 @@ suite "extension_declaration_beside_a_prune":
     let socketPath = rendezvousDir(root, endpointPolicy) / "d.sock"
     let state = hostStateDir(root)
     let identityFile = state / "host-id"
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     let hostId = mintIdentity(identityFile)
     seedStore(dbPath, hostId, seededExecutions, unixMillisNow() - 400_000)
 
@@ -481,7 +478,7 @@ suite "extension_declaration_beside_a_prune":
       # as `unavailable`.
       var session = probe.registerSession("m15d-after-race", "0.2.0")
       captureAfter = session.declareExtension(declaredExtension,
-        declaredOwner, 1, [extensionDdl(declaredExtension, "note")])
+        declaredOwner, 1, extensionSteps("note"))
       session.closeSession()
       probe.close()
     finally:

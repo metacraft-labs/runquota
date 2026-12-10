@@ -1375,44 +1375,118 @@ proc run64Script*(cli: string; statsKey = ""; turns = run64LoopTurns;
     "pids=\"$pids $!\"; i=$((i+1)); done; " &
     "for p in $pids; do wait $p || fail=1; done; exit $fail"
 
+const MigrationProbeGroup* = "migration-probe"
+  ## The session group `migrationProbe` places its children in.
+
+const GateCgroupPrefix* = "runquota-gate-"
+  ## Every cgroup root a gate makes is named `runquota-gate-<pid>.slice` or
+  ## `runquota-gate-<pid>-<what>.slice`, `<pid>` being the gate's own, so a
+  ## later gate can tell whose it is (`sweepDeadGateCgroups`).
+
+when defined(linux):
+  proc defaultCgroupRoot(): CgroupRoot =
+    ## The root a launcher here would place under by default, resolved as a
+    ## launcher would (with the agent session's marker, so a gate run from
+    ## an agent session keeps its root), read-only: no manager is asked.
+    let own = try: readFile("/proc/self/cgroup") except IOError, OSError: ""
+    resolveCgroupRoot("", own, int(getuid()),
+      hostSwitchOn = true, agentScope = getEnv(AgentSessionScopeEnvVar).strip(),
+      mayAsk = false)
+
 proc gateCgroupRoot(): string =
   ## A gate-owned cgroup root below this user's delegated subtree, beside
   ## `runquota.slice`, or "". cgroup v2 is Linux-only; callers already treat
   ## "" (no root) as a reason to refuse `--switch=cgroups`
   ## (`CaseUnavailable`) or, for `--switch=memory-cap`, as "this OS enforces
-  ## the cap by a different mechanism" (Windows: a Job Object). Resolved as
-  ## a launcher would (with the agent session's marker, so a gate run from
-  ## an agent session keeps its root), read-only: the gate asks no manager
-  ## and writes nothing. A gate under another limited cgroup would have its
+  ## the cap by a different mechanism" (Windows: a Job Object). Nothing is
+  ## created here. A gate under another limited cgroup would have its
   ## clients' trees held inside that cgroup, not beside `runquota.slice`, so
   ## it gets no root.
   when defined(linux):
-    let own = try: readFile("/proc/self/cgroup") except IOError, OSError: ""
-    let default = resolveCgroupRoot("", own, int(getuid()),
-      hostSwitchOn = true, agentScope = getEnv(AgentSessionScopeEnvVar).strip(),
-      mayAsk = false)
+    let default = defaultCgroupRoot()
     if not default.usable or default.holder.len > 0:
       return ""
-    default.path.parentDir / ("runquota-gate-" & $getpid() & ".slice")
+    default.path.parentDir / (GateCgroupPrefix & $getpid() & ".slice")
   else:
     ""
 
+proc gateCgroupOwner*(name: string): int =
+  ## The pid in a gate root's name (`GateCgroupPrefix`), or 0 when `name`
+  ## is not one.
+  if not (name.startsWith(GateCgroupPrefix) and name.endsWith(".slice")):
+    return 0
+  var digits = 0
+  let start = GateCgroupPrefix.len
+  while start + digits < name.len and name[start + digits] in Digits:
+    inc digits
+  if digits == 0 or digits > 9:
+    return 0
+  let next = name[start + digits]
+  if next != '-' and next != '.':
+    return 0
+  parseInt(name[start ..< start + digits])
+
+proc sweepDeadGateCgroups*(parent: string): seq[string] =
+  ## Remove, from `parent`, the gate roots of gate processes that no longer
+  ## exist, as a launcher sweeps a dead launcher's cap leaves
+  ## (`sweepStaleCapLeaves`): a gate that was killed outright (SIGKILL, a
+  ## lost host) never ran its clean-up. Only empty cgroups go, deepest first
+  ## -- the kernel refuses a populated one, so a tree still running in a
+  ## dead gate's root keeps it -- and only those of a pid that is gone, so a
+  ## running gate's root is never taken from under it. Returns the roots
+  ## removed. Linux only; elsewhere there is nothing to sweep.
+  when defined(linux):
+    if parent.len == 0 or not dirExists(parent):
+      return
+    var stale: seq[string]
+    try:
+      for kind, name in walkDir(parent, relative = true):
+        if kind != pcDir:
+          continue
+        let pid = gateCgroupOwner(name)
+        if pid <= 0 or pid == int(getpid()):
+          continue
+        if posix.kill(Pid(pid), 0) == 0 or errno != ESRCH:
+          continue
+        stale.add(parent / name)
+    except OSError:
+      return
+    for root in stale:
+      removeEmptyDescendants(root)
+      if removeEmptyCgroup(root):
+        result.add(root)
+
 proc removeGateCgroups(root: string) =
-  ## Remove the gate's root once its trees are gone, deepest first. Kills
-  ## nothing: every tree in it was this gate's and has exited.
+  ## Remove the gate's root, deepest first. Everything in it is this gate's
+  ## (its arms' trees, its probe's children), so whatever is still running
+  ## there -- a tree a stopped run's launcher left, which no signal to the
+  ## run reached -- is ended first (`cgroup.kill`, Linux 5.14:
+  ## https://docs.kernel.org/admin-guide/cgroup-v2.html#core-interface-files).
+  ## A cgroup that still cannot be removed is said on stderr, never left
+  ## in silence.
   if root.len == 0 or not dirExists(root):
     return
+  try:
+    writeFile(root / "cgroup.kill", "1")
+  except IOError:
+    discard
   var dirs: seq[string]
   for path in walkDirRec(root, yieldFilter = {pcDir}, followFilter = {pcDir}):
     dirs.add(path)
   dirs.sort(proc (a, b: string): int = cmp(b.len, a.len))
   dirs.add(root)
   for dir in dirs:
+    var removed = false
     for _ in 0 ..< 200:
-      if removeEmptyCgroup(dir): break
+      if removeEmptyCgroup(dir):
+        removed = true
+        break
       sleep(50)
+    if not removed:
+      stderr.writeLine("overhead gate: cannot remove " & dir &
+        "; remove it by hand once it is empty")
 
-proc migrationProbe(root: string): JsonNode =
+proc migrationProbe*(root: string): JsonNode =
   ## The migration alone: fork `migrationProbeSamples` children, one at a
   ## time, each writing itself into a gate-owned leaf's `cgroup.procs` and
   ## timing that one write (the step that takes the kernel's cgroup
@@ -1423,7 +1497,7 @@ proc migrationProbe(root: string): JsonNode =
   ## it exists so the file compiles everywhere, not to be reached.
   when defined(linux):
     let target = targetFor(CgroupRoot(state: crsExplicit, path: root),
-      "migration-probe", sessionPriorityNormal, reclaimed = false)
+      MigrationProbeGroup, sessionPriorityNormal, reclaimed = false)
     var problem = ""
     if not prepareTarget(target, problem):
       raise newException(OSError, "migration probe: " & problem)
@@ -1446,11 +1520,18 @@ proc migrationProbe(root: string): JsonNode =
         exitnow(0)
       discard posix.close(fds[1])
       discard posix.close(fd)
+      # A stop signal interrupts these waits (`armStopSignals` installs
+      # its handler without `SA_RESTART`); the child is quick, so each is
+      # retried, and the stop is taken after the child is reaped.
       var elapsed = -1'i64
-      discard posix.read(fds[0], addr elapsed, sizeof(elapsed))
+      while posix.read(fds[0], addr elapsed, sizeof(elapsed)) < 0 and
+          errno == EINTR:
+        discard
       discard posix.close(fds[0])
       var status: cint
-      discard waitpid(pid, status, 0)
+      while waitpid(pid, status, 0) < 0 and errno == EINTR:
+        discard
+      raiseIfStopped()
       if elapsed < 0:
         raise newException(OSError, "migration probe: a child could not join")
       samples.add(elapsed)
@@ -1974,6 +2055,7 @@ proc runGate*(cfg: GateConfig; gateCase: GateCase;
   var daemonCpu: seq[tuple[off, on: float]]
   var decision: GateDecision
   while true:
+    raiseIfStopped()
     var costs: array[Arm, RunCost]
     let first = firstArm(rounds.len)
     let order = [first, (if first == armOff: armOn else: armOff)]
@@ -2243,6 +2325,17 @@ proc serveWinMemCapProbe*(args: openArray[string]): bool =
       return false
   false
 
+proc stopOrError(err: ref CatchableError): string =
+  ## The line `main` prints for an exception that ended the gate early. One
+  ## raised while a stop signal is being honoured -- a wait it interrupted,
+  ## a run it ended -- is the stop's doing, and reported as the stop.
+  let sig = stopRequested()
+  if sig != 0:
+    "STOPPED: stopped by signal " & $sig & "; cleaning up" &
+      (if err of GateStopped: "" else: " (" & err.msg & ")")
+  else:
+    "ERROR: " & err.msg
+
 proc main(): int =
   let args = commandLineParams()
   if serveSyntheticChild(args):
@@ -2257,6 +2350,19 @@ proc main(): int =
   except ValueError as err:
     stderr.writeLine(err.msg & "\n" & usageText)
     return exitUsage
+  # A STOP SIGNAL IS A REQUEST, from here on (`process_cost`'s header):
+  # the run in flight is ended and the gate unwinds through the `finally`
+  # below, which stops the case (its daemons and cgroup roots) and removes
+  # the scratch directory. Armed before anything that needs undoing exists.
+  armStopSignals()
+  # Roots that a gate killed outright left behind; this run's own are
+  # named by its pid, which no other live gate has.
+  when defined(linux):
+    let defaultRoot = defaultCgroupRoot()
+    if defaultRoot.usable:
+      for root in sweepDeadGateCgroups(defaultRoot.path.parentDir):
+        stderr.writeLine("overhead gate: removed " & root &
+          ", left by a gate that no longer runs")
   let scratch = createTempDir("rqgate", "")
   var gateCase: GateCase
   var started = false
@@ -2264,10 +2370,16 @@ proc main(): int =
     try:
       gateCase = makeCase(cfg, scratch)
       started = true
-    except ValueError as err:
-      stderr.writeLine(err.msg & "\n" & usageText)
-      return exitUsage
-    except CaseUnavailable as err:
+    except CatchableError as err:
+      # A stop first: whatever a stop interrupted is reported as the stop,
+      # never as a usage error or an unavailable case.
+      if stopRequested() != 0 or not (err of ValueError or
+          err of CaseUnavailable):
+        stderr.writeLine(stopOrError(err))
+        return exitError
+      if err of ValueError:
+        stderr.writeLine(err.msg & "\n" & usageText)
+        return exitUsage
       let report = %*{"gate": "runquota-measurement-overhead",
         "case": cfg.caseName, "verdict": "unavailable", "reason": err.msg}
       echo report.pretty
@@ -2275,14 +2387,11 @@ proc main(): int =
         writeFile(cfg.outPath, report.pretty & "\n")
       stderr.writeLine("UNAVAILABLE: " & err.msg)
       return exitUnavailable
-    except CatchableError as err:
-      stderr.writeLine("ERROR: " & err.msg)
-      return exitError
     var outcome: GateResult
     try:
       outcome = runGate(cfg, gateCase)
     except CatchableError as err:
-      stderr.writeLine("ERROR: " & err.msg)
+      stderr.writeLine(stopOrError(err))
       return exitError
     echo outcome.report.pretty
     if cfg.outPath.len > 0:
@@ -2315,4 +2424,7 @@ proc main(): int =
           sleep(50)
 
 when isMainModule:
-  quit main()
+  let status = main()
+  # Stopped by a signal: end by it, now that the clean-up has run.
+  exitByStopSignal()
+  quit status

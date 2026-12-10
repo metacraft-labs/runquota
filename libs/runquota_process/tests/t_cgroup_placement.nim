@@ -5,7 +5,11 @@
 ##
 ## * Priority to `cpu.weight` (low 25, normal 100, high 400, urgent 1600,
 ##   reclaimed 1), and the nice fallback (reclaimed +10, low +5, else 0).
-##   Mutation: any other value.
+##   Mutation: any other value. A child's nice is checked as that increment
+##   over the launcher's own nice (`tests/support/relative_nice.nim`), so the
+##   suite holds under a niced launcher such as an agent session; where the
+##   kernel's clamp would hide the increment the nice is reported NOT
+##   CHECKED, or its case skipped, rather than checked vacuously.
 ## * A group name can never leave its directory: every byte outside
 ##   `[A-Za-z0-9_:@-]` is escaped, so `/`, `.`, `..`, `cgroup.procs`, control
 ##   bytes and non-ASCII bytes all become one plain component below the
@@ -47,20 +51,13 @@ import runquota_process
 when defined(linux):
   import std/posix
   import cgroup_test_root
+  import relative_nice
+  import reasoned_skip
 
 when defined(linux):
-  proc getpriority(which: cint; who: Id): cint {.importc, header: "<sys/resource.h>".}
-  var PRIO_PROCESS {.importc, header: "<sys/resource.h>".}: cint
-
-  let baseNice = int(getpriority(PRIO_PROCESS, Id(0)))
-    ## The nice this test runs at, which every child inherits. The fallback
-    ## is an INCREMENT (`nice(2)` in the child before `exec`), so a child
-    ## given a fallback of N reads `baseNice + N`, and an unlowered child
-    ## reads `baseNice`. The suite is often itself started niced (an agent
-    ## harness or a background job runs it at +5), and an absolute
-    ## expectation then fails on a launcher that is correct. The kernel
-    ## clamps nice at 19, so a base above 9 makes the reclaimed check fail
-    ## rather than pass vacuously.
+  proc childNice(report: string): int =
+    ## The nice the reporting child ran at: its `--report` line's first field.
+    parseInt(report.splitWhitespace()[0])
 
   proc launchAndReport(target: CgroupTarget; fallback: int): string =
     ## Launch this binary in `--report` mode with `target` and `fallback`;
@@ -76,7 +73,7 @@ when defined(linux):
 
   if paramCount() >= 1 and paramStr(1) == "--report":
     # The child: its nice value and its cgroup.
-    echo $getpriority(PRIO_PROCESS, Id(0)) & " " &
+    echo $ownNice() & " " &
       cgroupOfPid(getCurrentProcessId())
     quit(0)
 
@@ -387,14 +384,18 @@ when defined(linux):
       let parts = launchAndReport(target, LowPriorityNiceIncrement).split('|')
       check parts[0] == ""
       check "cannot create cgroup" in parts[1]
-      check parts[2].splitWhitespace()[0] == $(baseNice + LowPriorityNiceIncrement)
+      checkNice(childNice(parts[2]), nicedBy(LowPriorityNiceIncrement))
       check not dirExists(root.parentDir)
 
     test "no target: the fallback nice alone":
-      let parts = launchAndReport(CgroupTarget(), ReclaimedNiceIncrement).split('|')
-      check parts[0] == ""
-      check parts[1] == ""
-      check parts[2].splitWhitespace()[0] == $(baseNice + ReclaimedNiceIncrement)
+      # The nice IS this case's subject: where the clamp hides it, skip.
+      if not niceRoomFrom(launcherNice):
+        skipBecause(noNiceRoomReason(launcherNice))
+      else:
+        let parts = launchAndReport(CgroupTarget(), ReclaimedNiceIncrement).split('|')
+        check parts[0] == ""
+        check parts[1] == ""
+        check childNice(parts[2]) == nicedBy(ReclaimedNiceIncrement)
 
     var reason = ""
     let testRoot = delegatedTestRoot(reason)
@@ -410,7 +411,7 @@ when defined(linux):
         check parts[0] == target.leafPath
         check parts[1] == ""
         let report = parts[2].splitWhitespace()
-        check report[0] == $baseNice   # placed: no fallback nice
+        checkNice(childNice(parts[2]), launcherNice)   # placed: no fallback nice
         check report[1] == target.leafPath[CgroupMountPoint.len .. ^1]
         check not dirExists(target.leafPath)
         check not dirExists(target.dirPath)
@@ -461,7 +462,7 @@ when defined(linux):
         let parts = launchAndReport(target, LowPriorityNiceIncrement).split('|')
         check parts[0] == ""
         check "the child could not join " & target.leafPath in parts[1]
-        check parts[2].splitWhitespace()[0] == $(baseNice + LowPriorityNiceIncrement)
+        checkNice(childNice(parts[2]), nicedBy(LowPriorityNiceIncrement))
         check parts[2].splitWhitespace()[1] !=
           target.leafPath[CgroupMountPoint.len .. ^1]
         # The failed attempt's empty directories were taken away.

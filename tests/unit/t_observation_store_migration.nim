@@ -1,4 +1,4 @@
-## M9 gate, clause 2: a database one version old migrates forward, and a
+## Schema migration: a database one version old migrates forward, and a
 ## database one version NEWER is refused to open rather than degraded.
 ##
 ## The version-1 database is built from the frozen copy of the version-1
@@ -189,7 +189,8 @@ suite "observation_store_migration":
     check executions[0].executionId == "exec-v1"
     check executions[0].peakRssBytes == 4096
     check executions[0].leaseId == some(7'i64)
-    check executions[0].hostProfileId.isNone
+    check executions[0].hardwareId.isNone
+    check executions[0].taskId.isNone
     check executions[0].droppedObservations == 0
 
     # New rows are accepted on the migrated database.
@@ -342,7 +343,9 @@ pragma user_version = 7;
       startedAtUnixMillis: 5000, captureCompleteness: ccComplete,
       project: some("p"), entryPoint: some("build")))
     let row = ExecutionRow(executionId: "exec-8", hostId: "host-7",
-      hostProfileId: some("prof-7"), runId: "run-8", commandStatsId: "k",
+      # The version-7 profile is a hardware identity now (schema 12),
+      # under the profile_hash the version-7 daemon stored.
+      hardwareId: some("hash"), runId: "run-8", commandStatsId: "k",
       startedAtUnixMillis: 5100, finishedAtUnixMillis: 6100,
       durationMillis: 1000, termination: tExited, attempt: 1,
       peakRssBytes: 1, captureCompleteness: ccComplete,
@@ -362,7 +365,8 @@ pragma user_version = 7;
     let sizingRuns = store.readSizingRuns(SizingQuery(sinceUnixMillis: 0,
       allUsers: true, allProfiles: true)).runs
     check sizingRuns.len == 2
-    let figures = computeSizing(sizingRuns, @[], @[2], 0.99, "prof-7", true)
+    let figures = computeSizing(sizingRuns, @[], @[2], 0.99,
+      sizingProfile("host-7", "hash"), true)
     check figures.exclusions[exIncluded] == 2
     check figures.counts.readyTimeUnknown == 1
     check figures.counts.widthUnknown == 1
@@ -405,7 +409,7 @@ pragma user_version = 7;
     check again.status == ssOpen
     check schemaFingerprint(path) == fingerprint
 
-  test "a version-8 store with rows migrates to 9 and keeps every row":
+  test "a version-8 store with rows migrates forward and keeps every row":
     # Schema 9 adds the `cap_exceeded` termination, which a CHECK constraint
     # cannot be altered to allow, so `executions` is rebuilt. Every row must
     # come back -- the executions, and the rows that point at them: a CPU
@@ -466,7 +470,7 @@ pragma user_version = 8;
 
     let store = openObservationStore(path)
     check store.status == ssOpen
-    check userVersion(path) == 9
+    check userVersion(path) == spineSchemaVersion
 
     let executions = store.readExecutions()
     check executions.len == 2
@@ -496,7 +500,8 @@ pragma user_version = 8;
       "and name not like 'sqlite_autoindex_%' order by name;")
     check objects.ok
     check objects.output.strip().splitLines() == @[
-      "executions_by_command_stats_id", "executions_by_run",
+      "executions__fleet_journal", "executions_by_command_stats_id",
+      "executions_by_run", "executions_by_task",
       "executions_immutable", "executions_owner_is_a_user"]
     check not runSqlite(path,
       "update executions set duration_millis = 1;").ok
@@ -510,7 +515,7 @@ pragma user_version = 8;
 
     # And a cap-exceeded execution is accepted.
     let capped = ExecutionRow(executionId: "exec-9", hostId: "host-8",
-      hostProfileId: some("prof-8"), runId: "run-8", commandStatsId: "key-8",
+      hardwareId: some("hash"), runId: "run-8", commandStatsId: "key-8",
       startedAtUnixMillis: 5100, finishedAtUnixMillis: 6100,
       durationMillis: 1000, exitStatus: 137, termination: tCapExceeded,
       attempt: 1, peakRssBytes: 2147483648'i64,

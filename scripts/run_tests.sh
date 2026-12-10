@@ -53,6 +53,10 @@ mkdir -p build/test-bin build/nimcache build/test-logs
 # own (`tests/support/cgroup_test_root.nim`).
 export RUNQUOTA_CGROUP_ROOT="${RUNQUOTA_CGROUP_ROOT:-off}"
 
+# The apps under test carry their test knobs (`scripts/build_apps.sh`), and
+# the tests that use one read this to know they do.
+export RUNQUOTA_TEST_KNOBS=1
+
 # The bash this runs in, for a test that needs one (`scripts/test_bash.sh`).
 # shellcheck source=scripts/test_bash.sh
 . "$(dirname "$0")/test_bash.sh"
@@ -61,8 +65,8 @@ export RUNQUOTA_CGROUP_ROOT="${RUNQUOTA_CGROUP_ROOT:-off}"
 # Build mode
 # ---------------------------------------------------------------------------
 #
-# THE SUITE MUST BE ABLE TO COMPILE OPTIMISED, and until M13b it could not.
-# A memory-ordering defect is INVISIBLE IN A DEBUG BUILD: removing the
+# THE SUITE MUST BE ABLE TO COMPILE OPTIMISED, and until the published
+# aggregate table in shared memory landed it could not. A memory-ordering defect is INVISIBLE IN A DEBUG BUILD: removing the
 # publisher's release fences or the reader's acquire fence leaves the suite
 # green at -O0 and turns it red under `-d:release`, because the optimiser is
 # what exposes the reordering the fences forbid. A runner with no build-mode
@@ -107,7 +111,7 @@ nim_flags=(--threads:on ${nim_mode_flags[@]+"${nim_mode_flags[@]}"})
 #     t_observation_extension_write_path           48.5 s
 #     t_host_load_reading_invariants               31.4 s
 #     t_observation_store_degraded_capture_build   24.8 s
-#     t_m5_process_exec_bench_contract             16.8 s
+#     t_process_exec_bench_contract                16.8 s
 #
 # The slowest is wall-clock BY CONSTRUCTION -- it measures the ambient
 # sampler over fixed windows -- and so are most of the others, which is why
@@ -194,7 +198,7 @@ fi
 #
 # THE SAME FALSE-SIGNAL CLASS AS AN UNBOUNDED RUN, POINTING THE OTHER WAY.
 # `openObservationStore` degrades to no capture when no SQLite library can be
-# loaded, which is correct PRODUCT behaviour (OS-4) and is itself driven by
+# loaded, which is correct PRODUCT behaviour (degrade, never fail) and is itself driven by
 # `tests/unit/t_observation_store_degradation`'s "no SQLite library" case,
 # which arranges the absence from INSIDE the test. It is not correct
 # TEST-HOST behaviour: a suite run without the library reddens
@@ -285,12 +289,12 @@ verdict_script="$(dirname "$0")/test_case_verdict.sh"
 log_offset=0
 copy_new_log_bytes() {
   local log="$1" size
-  # THE LOG MAY NOT EXIST YET. The test is started in the background with
-  # `>"${test_log}" &`, and the backgrounded shell opens that file only once
-  # it runs; the first copy can come first. `wc -c <missing` then fails, and
-  # under `set -e` that aborted the whole runner, reporting a failed run
-  # whose test never got to write a line (seen 2026-12-01 on a loaded host).
-  # Nothing has been written yet, so there is nothing to copy.
+  # THE LOG MAY NOT EXIST. The runner now empties every test's log before it
+  # launches the test, so this no longer happens in a normal run; it covers a
+  # log removed from outside while the test runs. `wc -c <missing` would
+  # fail, and under `set -e` that would abort the whole runner (seen
+  # 2026-12-01 on a loaded host, before the runner created the log itself).
+  # Nothing can be copied from a missing file, so there is nothing to do.
   [ -e "${log}" ] || return 0
   size=$(wc -c <"${log}" | tr -d '[:space:]')
   if [ "${size}" -gt "${log_offset}" ]; then
@@ -416,6 +420,23 @@ for test_file in "${test_files[@]}"; do
   # wedge, introduced by the fix for the first. Nothing in this suite reads
   # stdin; closing it here makes that a property of the runner.
   test_log="build/test-logs/${test_name}.log"
+  # THE RUNNER EMPTIES THE LOG, NOT THE TEST. The `>"${test_log}"` below is
+  # opened by the forked child, after the fork, while the bounded branch's
+  # parent goes straight on to read the log (`copy_new_log_bytes`). On a
+  # loaded host the parent can get there first. A missing log is skipped
+  # (see `copy_new_log_bytes`), but a log left by an EARLIER run is not
+  # missing: the parent would stream that run's output as this one's, move
+  # `log_offset` to its size, and then drop this run's output up to that
+  # size once the child's `>` truncated the file. Emptying it here, before
+  # the launch, means every byte the parent reads was written by this run;
+  # the child's own `>` truncates it again, which is harmless. A log that
+  # cannot be emptied (a directory in its place, say) fails this one test
+  # and the run goes on to its summary. Before, such a log ended the whole
+  # run: the runner's own read of it failed under `set -e`.
+  if ! : >"${test_log}"; then
+    failures+=("${test_name} (its log could not be emptied: ${test_log}) [${test_file}]")
+    continue
+  fi
   if [ -z "${timeout_bin}" ]; then
     # UNBOUNDED RUNS STAY IN THE FOREGROUND, and their output is printed when
     # they end. Without job control, bash starts an asynchronous command with
@@ -429,6 +450,13 @@ for test_file in "${test_files[@]}"; do
     log_offset=0
     copy_new_log_bytes "${test_log}"
   else
+    # THE LOG EXISTS BEFORE THE BACKGROUND JOB STARTS. The redirection below
+    # is performed by the background shell, so without this the first
+    # `copy_new_log_bytes` could run before that shell had created the file;
+    # its `wc -c <log` then fails, and under `set -e` that ends the whole
+    # runner mid-suite ("No such file or directory" at the size read, no
+    # summary). Seen twice on a loaded host on 2026-12-01.
+    : >"${test_log}"
     "${timeout_bin}" --kill-after="${test_kill_grace}" "${test_timeout}" \
       "./build/test-bin/${test_name}" </dev/null >"${test_log}" 2>&1 &
     bounded_pgid=$!

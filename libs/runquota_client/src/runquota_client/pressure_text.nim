@@ -58,13 +58,24 @@ proc renderPressureText*(answer: string): string =
     if root["groups"].len == 0:
       lines.add("groups: none has reported")
     for group in root["groups"]:
+      # ANOTHER OWNER'S GROUP carries its figures only (`other_owner`, no
+      # name and no `owner_uid`): the daemon names it only to its owner or
+      # a host administrator.
+      if group{"other_owner"}.getBool:
+        lines.add(scopeLines("group of another owner", group))
+        continue
+      let ownerNode = group{"owner_uid"}
       let owner =
-        if group{"owner_uid"}.kind == JInt: "uid " & $group{"owner_uid"}.getInt
+        if not ownerNode.isNil and ownerNode.kind == JInt:
+          "uid " & $ownerNode.getInt
         else: "owner unknown"
       lines.add(scopeLines("group " & group{"name"}.getStr & " (" & owner &
         ")", group))
   if root.hasKey("sessions"):
     for session in root["sessions"]:
+      if session{"other_owner"}.getBool:
+        lines.add(scopeLines("session of another owner", session))
+        continue
       lines.add(scopeLines("session " & $session{"session_id"}.getBiggestInt &
         " " & session{"name"}.getStr & " (group " & session{"group"}.getStr &
         ")", session))

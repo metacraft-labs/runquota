@@ -1,8 +1,8 @@
-## M15 gate, the backup half: **the store is copied while the daemon runs
+## Retention/backup gate, the backup half: **the store is copied while the daemon runs
 ## and the copy is usable standalone.**
 ##
 ## Also the `docs/database.md` state-boundary requirement the observation
-## store has been carrying as a promissory note since M9 — "the store MUST
+## store has been carrying as a promissory note since its schema landed — "the store MUST
 ## be copyable while the daemon runs, and a restored copy MUST be usable
 ## without the originating daemon".
 ##
@@ -132,20 +132,10 @@ proc waitForExecutions(path: string; atLeast: int): int =
 # a restored store is actually for rather than only readable.
 # ---------------------------------------------------------------------------
 
-const restoredDdl = """
-create table ext_m15b_restored (
-  host_id text not null,
-  execution_id text not null,
-  restored_label text not null,
-  primary key (host_id, execution_id),
-  foreign key (host_id, execution_id)
-    references executions(host_id, execution_id)
-);
-"""
-
 proc restoredExtension(): ExtensionDeclaration =
   ExtensionDeclaration(extensionId: "m15b_restored", owner: "runquota-m15",
-    schemaVersion: 1, migrations: @[restoredDdl])
+    schemaVersion: 1, steps: @[@[createTable([
+      ladderColumn("restored_label", lctText, required = true)])]])
 
 suite "observation_store_backup_standalone":
 
@@ -162,7 +152,7 @@ suite "observation_store_backup_standalone":
     let socketPath = rendezvousDir(root, endpointPolicy1) / "d.sock"
     let state = hostStateDir(root)
     let identityFile = state / "host-id"
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     check fileExists(daemonPath())
 
     putEnv("RUNQUOTA_SOCKET", socketPath)
@@ -231,7 +221,7 @@ suite "observation_store_backup_standalone":
     check rows.len == beforeCopy
     var labels = 0
     for row in rows:
-      check row.hostProfileId.isSome
+      check row.hardwareId.isSome
       if row.ownerUid.isSome:
         labels += 1
     check labels == beforeCopy
@@ -240,7 +230,7 @@ suite "observation_store_backup_standalone":
     # restored copy worth merging: every execution still resolves to the
     # profile it ran under.
     check restored.readHosts().len == 1
-    check restored.readHostProfiles().len >= 1
+    check restored.readHostHardware().len >= 1
     check restored.orphanReport().checked
     check restored.orphanReport().orphans == 0
 
@@ -276,19 +266,23 @@ suite "observation_store_backup_standalone":
     check store.captureEnabled
     check store.insertHost(HostRow(hostId: "host-w",
       createdAtUnixMillis: 1_000, lastBootId: "boot"))
-    check store.insertHostProfile(HostProfileRow(hostId: "host-w",
-      profileId: "p", profileHash: "sha256:p", validFromUnixMillis: 1_000,
-      cpuModel: "synthetic", physicalCores: 4, logicalCores: 8,
-      ramBytes: 1 shl 34, swapBytes: 0, diskClass: dcSsd, fsType: "apfs",
-      arch: "arm64", os: "macos", osVersion: "15", kernelVersion: "24",
-      virtualization: "none", cpuShareGroup: "default"))
+    check store.insertHardwareIdentity(HardwareIdentityRow(
+      hardwareId: "p",
+      hardware: HardwareProfile(
+        cpuModel: "synthetic", physicalCores: 4, logicalCores: 8,
+        ramBytes: 1 shl 34, swapBytes: 0, diskClass: dcSsd, fsType: "apfs",
+        arch: "arm64", os: "macos", osVersion: "15", kernelVersion: "24",
+        virtualization: "none", cpuShareGroup: "default")))
+    check store.insertHostHardware(HostHardwareRow(
+      hostId: "host-w", hardwareId: "p",
+      firstSeenAtUnixMillis: 1_000))
     check store.insertRun(RunRow(runId: "run-1", hostId: "host-w", tool: "t",
       toolVersion: "v", invocationKind: "build", startedAtUnixMillis: 1_000,
       captureCompleteness: ccComplete))
 
     proc addExecution(id: string; startedAt: int64) =
       check store.insertExecution(ExecutionRow(executionId: id,
-        hostId: "host-w", hostProfileId: some("p"), runId: "run-1",
+        hostId: "host-w", hardwareId: some("p"), runId: "run-1",
         commandStatsId: "c", startedAtUnixMillis: startedAt,
         finishedAtUnixMillis: startedAt + 1, durationMillis: 1,
         exitStatus: 0, termination: tExited, attempt: 1, peakRssBytes: 0,

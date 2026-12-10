@@ -86,7 +86,7 @@ const
     ## (`ServiceDef.execArgs`) is passed through verbatim by every service
     ## renderer, and a habit of writing environment references in
     ## service-visible paths is how `--root=%ProgramData%...` becomes a
-    ## directory literally called `%ProgramData%` (reprobuild's M1 N22).
+    ## directory literally called `%ProgramData%` (as it once did in reprobuild).
 
 when isMainModule:
   # `RUNQUOTA_EXIT_WITH_PARENT=1` -- FIRST, before anything else runs. The
@@ -288,9 +288,8 @@ when isMainModule:
         quit 2
       i += 2
     of "--no-write-stats":
-      # THE OLDER SPELLING OF `--measurement capture=off`. Capture is off
-      # by default (it costs more than the measurement budget allows), so
-      # this matters where something else turns it on; it takes no
+      # THE OLDER SPELLING OF `--measurement capture=off`. Capture is on
+      # by default, so this is how a daemon runs without a store; it takes no
       # argument and it wins over `--observation-db`, and an explicit
       # `capture=on` beside it is refused, so "disabled" is never a matter
       # of argument order.

@@ -13,9 +13,10 @@
 ##   the conservative figure instead of M (the cap then follows the 1.25 ×
 ##   admission figure, not M).
 ## * test_rqm_cap_exceeded_does_not_learn: after a cap-exceeded finish -- and
-##   after an advisory breach of a successful one -- the conservative figure
-##   and M are unchanged, and the breach (cap, peak, time) and the outcome
-##   are recorded. Mutation: apply the old doubling to a cap-exceeded finish.
+##   after an advisory breach of a successful one -- M is unchanged, and the
+##   breach (cap, peak, time) and the outcome are recorded. The kill leaves
+##   the conservative figure; the tree that ran on raises it to 1.25 × its
+##   peak. Mutation: apply the old doubling to a cap-exceeded finish.
 ## * test_rqm_outside_oom_raises_admission_only: an `lfOomKilled` finish
 ##   raises the conservative figure to 2 × max(peak, the lease's memory) and
 ##   leaves M alone, even with a measured block. Mutation: fold the peak into
@@ -49,11 +50,13 @@ when defined(posix):
 
   proc establishMax(session: var RunQuotaSession; key: string;
                     peakBytes: uint64) =
-    ## A first, successful, measured run of `key` with tree peak `peakBytes`.
-    var lease = session.grantOf(key)
-    lease.finishWith(succeeded(), peakBytes = peakBytes,
-      capBlock = measured(lease.memoryCap.capBytes, peakBytes,
-        lease.memoryCap.basis))
+    ## Successful, measured runs of `key` with tree peak `peakBytes`: as
+    ## many as arm a learned cap (`MinLearnedCapFinishes`).
+    for i in 1 .. int(MinLearnedCapFinishes):
+      var lease = session.grantOf(key)
+      lease.finishWith(succeeded(), peakBytes = peakBytes,
+        capBlock = measured(lease.memoryCap.capBytes, peakBytes,
+          lease.memoryCap.basis))
 
   suite "the memory cap a grant carries":
     test "test_rqm_learned_cap_is_factor_times_max":
@@ -172,7 +175,7 @@ when defined(posix):
       check parent.memoryCap.known
       parent.markStarting()
       parent.markRunning(childProcessId = uint64(getCurrentProcessId()))
-      var child = session.requestSubLeaseWaiting(parent.id, "child", "child",
+      var child = session.requestSubLeaseWaiting(parent.parentLeaseReference(), "child", "child",
         milliCpu(500), milliCpu(500), bytes(1'u64 * GiB))
       check child.active
       check not child.memoryCap.known
@@ -239,12 +242,15 @@ when defined(posix):
       # The next cap is still 2 × the old maximum.
       var again = session.grantOf("regress")
       check again.memoryCap.capBytes == 2'u64 * GiB
-      # A success that passed its cap in advisory mode teaches nothing either.
+      # A success that passed its cap without being killed (advisory, or a
+      # warning under warn-first) leaves M, but admission charges what it
+      # used: 1.25 × its peak.
       again.finishWith(succeeded(), peakBytes = 3'u64 * GiB,
         capBlock = measured(2'u64 * GiB, 3'u64 * GiB, mcbLearned,
           exceededAdvisory = true))
       let advisory = client.learnedRow("regress")
-      check advisory.figure("conservative_memory_bytes") == conservative
+      check advisory.figure("conservative_memory_bytes") ==
+        max(conservative, 3'u64 * GiB * 5'u64 div 4'u64)
       check advisory.figure("max_observed_peak_bytes") == 1'u64 * GiB
       check advisory.figure("last_breach_peak_bytes") == 3'u64 * GiB
       session.closeSession()

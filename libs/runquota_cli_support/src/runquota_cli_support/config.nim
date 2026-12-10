@@ -184,6 +184,12 @@ proc showDaemon(): int =
         echo "  cpu_milli    = " & $machine["cpu_milli"].getBiggestInt
     if topology.hasKey("pools"):
       for pool in topology["pools"]:
+        # ANOTHER OWNER'S DECLARED POOL comes by its units only: its name
+        # and owner are that owner's (`other_owner`).
+        if pool{"other_owner"}.getBool:
+          echo "  a pool another owner's open sessions declared = " &
+            $pool["units"].getInt & " (for that owner's work alone)"
+          continue
         # Where the cap comes from: a flag, the file, or -- for a pool
         # neither names -- the smallest capacity one owner's open sessions
         # declared. A declared pool is that owner's alone, so it is printed

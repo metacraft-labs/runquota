@@ -4,8 +4,8 @@ description = "RunQuota local resource lease coordinator"
 license = "MIT"
 requires "nim >= 2.2.0"
 
-task build, "Build all M0 application entry points":
+task build, "Build all application entry points":
   exec "just build"
 
-task test, "Run the M0 test suite":
+task test, "Run the test suite":
   exec "just test"

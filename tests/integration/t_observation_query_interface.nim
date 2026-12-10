@@ -1,4 +1,4 @@
-## M13a gate, the daemon half: ``runquotad`` answers queries over the
+## Query interface gate, the daemon half: ``runquotad`` answers queries over the
 ## SOCKET, and admission takes a client's estimate at face value.
 ##
 ## NO MOCKS, AND NOTHING SUBSTITUTED. Every arm runs the real ``runquotad``
@@ -10,8 +10,8 @@
 ## the shared host's load.
 ##
 ## THE CONSUMER IS SYNTHETIC, AND SAYS SO. The two consumers the
-## specification names — ``repro stats`` (M18) and ``ct test stats`` (M21)
-## — DO NOT EXIST YET. This file is the consumer: it drives the same
+## specification names — ``repro stats`` and ``ct test stats`` — DO NOT
+## EXIST YET. This file is the consumer: it drives the same
 ## interface they will, through ``runquota_client.queryStats``, and asserts
 ## what comes back. Nothing here pretends to exercise a downstream tool.
 ##
@@ -24,7 +24,8 @@
 ## socket. The direct writes are the fixture; they are never the answer.
 ##
 ## WHY THE DAEMON BINARY RATHER THAN ``initDaemon`` IN PROCESS. The same
-## reason M10, M11 and M13 give: a mutation that only recompiles the test
+## reason the host-identity, attribution and write-path gates give: a
+## mutation that only recompiles the test
 ## reports green while the code under test never executes.
 
 import private_broker_owner
@@ -59,17 +60,6 @@ const
     ## makes that rescue have to happen six times running.
   OtherUid = 4042'i64
   ProbeExtensionId = "m13a_wire_probe"
-  probeDdl = """
-create table ext_m13a_wire_probe (
-  host_id text not null,
-  execution_id text not null,
-  probe_label text,
-  probe_count integer,
-  primary key (host_id, execution_id),
-  foreign key (host_id, execution_id)
-    references executions(host_id, execution_id)
-);
-"""
   MiB = 1024'u64 * 1024'u64
   ObservedPeakBytes = 800'u64 * MiB
   LearnedConservativeBytes = 1000'u64 * MiB
@@ -83,6 +73,11 @@ create table ext_m13a_wire_probe (
 # ---------------------------------------------------------------------------
 # Fixture plumbing
 # ---------------------------------------------------------------------------
+
+
+proc probeSteps(): seq[LadderStep] =
+  @[@[createTable([ladderColumn("probe_label", lctText),
+                   ladderColumn("probe_count", lctInteger)])]]
 
 proc scratchRoot(name: string): string =
   # Short on purpose: `Sockaddr_un_path_length` is 92 on macOS, so the whole
@@ -180,7 +175,7 @@ proc insertSynthetic(store: ObservationStore; hostId, runId: string;
     doAssert store.insertExecution(ExecutionRow(
       executionId: "exec-m13a-wire-" & $index,
       hostId: hostId,
-      hostProfileId: some(row.profileId),
+      hardwareId: some(row.profileId),
       runId: runId,
       commandStatsId: row.statsKey,
       leaseId: none(int64),
@@ -202,28 +197,16 @@ proc insertSynthetic(store: ObservationStore; hostId, runId: string;
       droppedObservations: 0,
       ownerUid: row.ownerUid)), store.lastError
 
-proc syntheticProfile(hostId, profileId: string): HostProfileRow =
-  ## A SUPERSEDED profile beside the daemon's live one. Superseded because
-  ## `host_profiles_current` allows exactly one open profile per host —
-  ## which is the constraint that makes "two profiles" mean "hardware that
-  ## changed", the situation the no-blending rule exists for.
-  let hardware = HardwareProfile(
-    cpuModel: "M13a Retired Builder 64", physicalCores: 64,
+proc retiredHardware(): HardwareProfile =
+  ## A RETIRED hardware identity beside the daemon's live one: the
+  ## situation the no-blending rule exists for, a host whose hardware
+  ## changed under a history that outlives it.
+  HardwareProfile(
+    cpuModel: "Query Interface Retired Builder 64", physicalCores: 64,
     logicalCores: 64, ramBytes: 256_000_000_000'i64, swapBytes: 0,
     diskClass: dcNvme, fsType: "apfs", arch: "arm64", os: "macos",
     osVersion: "14.0", kernelVersion: "23.0", virtualization: "none",
     cpuShareGroup: "")
-  HostProfileRow(
-    hostId: hostId, profileId: profileId,
-    profileHash: profileHash(hardware),
-    validFromUnixMillis: 1, validToUnixMillis: some(2'i64),
-    cpuModel: hardware.cpuModel, physicalCores: hardware.physicalCores,
-    logicalCores: hardware.logicalCores, ramBytes: hardware.ramBytes,
-    swapBytes: hardware.swapBytes, diskClass: hardware.diskClass,
-    fsType: hardware.fsType, arch: hardware.arch, os: hardware.os,
-    osVersion: hardware.osVersion, kernelVersion: hardware.kernelVersion,
-    virtualization: hardware.virtualization,
-    cpuShareGroup: hardware.cpuShareGroup)
 
 proc distributionFor(response: StatsResponseMessage;
                      profileId: string): ResourceDistributionWire =
@@ -249,7 +232,7 @@ suite "observation_query_interface":
     let socketPath = rendezvousDir(root, endpointPolicy1) / "d.sock"
     let state = hostStateDir(root)
     let identityFile = state / "host-id"
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     check fileExists(daemonPath())
 
     putEnv("RUNQUOTA_SOCKET", socketPath)
@@ -262,18 +245,18 @@ suite "observation_query_interface":
       let realRows = waitForExecutions(dbPath, 1)
       check realRows.len == 1
       let hostId = realRows[0].hostId
-      let liveProfileId = realRows[0].hostProfileId
+      let liveProfileId = realRows[0].hardwareId
       check liveProfileId.isSome
       let runId = realRows[0].runId
 
       # ------------------------------------------------------------------
       # THE FIXTURE, ASSERTED BEFORE ANY ANSWER IS ASSERTED.
       # ------------------------------------------------------------------
-      let retiredProfileId = "profile-m13a-retired"
       let store = openObservationStore(dbPath)
       check store.captureEnabled
-      check store.insertHostProfile(
-        syntheticProfile(hostId, retiredProfileId))
+      let retiredProfileId =
+        store.ensureHostHardware(hostId, retiredHardware(), 1)
+      check retiredProfileId == profileHash(retiredHardware())
       let myUid = callerOwnerUid()
       # THE CALLER'S OWNER WAS RECORDED BY THE DAEMON, from the peer
       # credentials of the connection above -- the uid, or on Windows the
@@ -308,14 +291,9 @@ suite "observation_query_interface":
         SyntheticRow(statsKey: ZeroKey, profileId: liveProfileId.get,
           ownerUid: none(int64), durationMillis: 0, peakRssBytes: 0)])
 
-      let profiles = store.readHostProfiles()
-      check profiles.len == 2
+      check store.readHardwareIdentities().len == 2
+      check store.readHostHardware().len == 2
       check retiredProfileId != liveProfileId.get
-      var openProfiles = 0
-      for profile in profiles:
-        if profile.validToUnixMillis.isNone:
-          openProfiles += 1
-      check openProfiles == 1
       var uids: seq[int64] = @[]
       var never = 0
       for row in store.readExecutions():
@@ -341,7 +319,7 @@ suite "observation_query_interface":
       let live = spanned.distributionFor(liveProfileId.get)
       # THE HARDWARE IDENTITY CAME BACK WITH THE FIGURES.
       check retired.profile.hostId == hostId
-      check retired.profile.cpuModel == "M13a Retired Builder 64"
+      check retired.profile.cpuModel == "Query Interface Retired Builder 64"
       check retired.profile.logicalCores == 64'u64
       check retired.profile.profileHash.len > 0
       check live.profile.profileHash != retired.profile.profileHash
@@ -466,12 +444,12 @@ suite "observation_query_interface":
       # ------------------------------------------------------------------
       let declaration = ExtensionDeclaration(
         extensionId: ProbeExtensionId, owner: "runquota-m13a",
-        schemaVersion: 1, migrations: @[probeDdl])
+        schemaVersion: 1, steps: probeSteps())
       check store.declareExtension(declaration) == eoCreated
       var attached = 0
       for row in store.readExecutions():
         if row.commandStatsId != HistoryKey or
-            row.hostProfileId != some(liveProfileId.get):
+            row.hardwareId != some(liveProfileId.get):
           continue
         check store.insertExtensionRow(declaration, extensions.ExtensionRow(
           hostId: row.hostId, executionId: row.executionId,
@@ -689,7 +667,7 @@ suite "observation_query_interface":
     defer: restorePrivateBrokerPolicy(endpointPolicy3)
     let socketPath = rendezvousDir(root, endpointPolicy3) / "d.sock"
     let state = hostStateDir(root)
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
 
     putEnv("RUNQUOTA_SOCKET", socketPath)
     var daemon = startDaemon(socketPath,

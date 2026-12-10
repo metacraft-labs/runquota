@@ -63,7 +63,7 @@ another. Even-odd counter; the writer bumps to odd, writes **key and
 payload**, bumps to even; the reader loads the counter, reads, re-loads and
 retries on an odd or changed value.
 
-Three things MV3's models established before this was written, all now
+Three things the seqlock models established before this was written, all now
 normative in the structures spec:
 
 1. **The counter is a full word.** `s2 == s1` proves the payload was stable

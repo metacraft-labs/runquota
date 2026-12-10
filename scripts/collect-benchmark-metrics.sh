@@ -108,7 +108,7 @@ write_report() {
     cat <<HTML
 <!doctype html>
 <meta charset="utf-8">
-<title>RunQuota M0 Benchmark Report</title>
+<title>RunQuota Benchmark Report</title>
 <style>
 body { font-family: system-ui, sans-serif; margin: 2rem; color: #202124; }
 table { border-collapse: collapse; width: 100%; margin-top: 1rem; }
@@ -116,7 +116,7 @@ th, td { border: 1px solid #d0d7de; padding: 0.5rem; text-align: left; }
 th { background: #f6f8fa; }
 code { background: #f6f8fa; padding: 0.1rem 0.25rem; }
 </style>
-<h1>RunQuota M0 Benchmark Report</h1>
+<h1>RunQuota Benchmark Report</h1>
 <p>Generated: <code>$(html_escape "${generated_at}")</code></p>
 <p>Commit: <code>$(html_escape "${commit}")</code></p>
 <p>Host: <code>$(html_escape "${host}")</code></p>
@@ -142,41 +142,41 @@ nim_sources="$(find libs apps tests -type f -name '*.nim' | wc -l | tr -d '[:spa
 static_helpers="$(grep -cvE '^[[:space:]]*(#|$)' libs/static_helpers.txt)"
 app_entrypoints="$(grep -cvE '^[[:space:]]*(#|$)' apps/entrypoints.txt)"
 
-echo "running RunQuota M0 benchmark suite (quick=${quick})" >&2
+echo "running RunQuota benchmark suite (quick=${quick})" >&2
 
 measure_ms \
-  "RunQuota M0 source enumeration" \
+  "RunQuota source enumeration" \
   "quick=${quick}; nim_sources=${nim_sources}; static_helpers=${static_helpers}; app_entrypoints=${app_entrypoints}" \
   bash -c 'find libs apps tests -type f -name "*.nim" | sort >/dev/null'
 
 measure_ms \
-  "RunQuota M0 core static helper compile" \
+  "RunQuota core static helper compile" \
   "quick=${quick}; target=libs/runquota_core/src/runquota_core.nim; flags=--mm:arc --app:staticlib" \
   nim c --mm:arc --app:staticlib --nimcache:build/nimcache/bench-static-runquota-core --out:build/static-libs/bench-librunquota_core.a libs/runquota_core/src/runquota_core.nim
 
 measure_ms \
-  "RunQuota M0 entrypoint manifest nim check" \
+  "RunQuota entrypoint manifest nim check" \
   "quick=${quick}; target=tests/integration/t_entrypoints.nim" \
   nim check --nimcache:build/nimcache/bench-t-entrypoints tests/integration/t_entrypoints.nim
 
 if [ "${quick}" = false ]; then
   measure_ms \
-    "RunQuota M0 all Nim source checks" \
+    "RunQuota all Nim source checks" \
     "quick=${quick}; command=scripts/check_nim_sources.sh" \
     bash scripts/check_nim_sources.sh
 
   measure_ms \
-    "RunQuota M0 all static helper compiles" \
+    "RunQuota all static helper compiles" \
     "quick=${quick}; command=scripts/check_static_helpers.sh" \
     bash scripts/check_static_helpers.sh
 
   measure_ms \
-    "RunQuota M0 repository requirements gate" \
+    "RunQuota repository requirements gate" \
     "quick=${quick}; command=scripts/check_repo_requirements.sh" \
     bash scripts/check_repo_requirements.sh
 
   measure_ms \
-    "RunQuota M0 test compile and run" \
+    "RunQuota test compile and run" \
     "quick=${quick}; command=scripts/run_tests.sh" \
     bash scripts/run_tests.sh
 fi

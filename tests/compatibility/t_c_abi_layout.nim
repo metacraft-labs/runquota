@@ -45,8 +45,21 @@ suite "RunQuota C ABI layout":
     check rq_resource_request_v1_size() == uint32(sizeof(RqResourceRequestV1))
     let version = rq_abi_version()
     check version.major == 1'u16
-    # Minor 1: `ioClass` carries `RQ_IO_CLASS_DECLARED`.
-    check version.minor == 1'u16
+    # Minor 1: `ioClass` carries `RQ_IO_CLASS_DECLARED`. Minor 2:
+    # `rq_lease_narrow` and `rq_lease_declare_plan` were added.
+    check version.minor == 2'u16
+
+  test "a plan phase is two u32 fields, in that order, unpadded":
+    # `rq_lease_declare_plan` reads an array of these that C code laid out,
+    # so the size, the field order and the stride are the ABI. Mutation:
+    # widening a field or reordering them moves an offset or the size.
+    check sizeof(RqLeasePlanPhase) == 8
+    var phase: RqLeasePlanPhase
+    let base = cast[uint](addr phase)
+    check cast[uint](addr phase.cpuMilli) - base == 0'u
+    check cast[uint](addr phase.expectedMillis) - base == 4'u
+    var two: array[2, RqLeasePlanPhase]
+    check cast[uint](addr two[1]) - cast[uint](addr two[0]) == 8'u
 
   test "status codes keep their v1 numeric values":
     check ord(rqOk) == 0

@@ -50,19 +50,34 @@ suite "adapter command-line rewriting":
       ("go", "go build -p=12 ./...", 3, "go build -p=3 ./..."),
       ("go", "go test ./... -args -p 99", 3,
         "go test -p 3 ./... -args -p 99"),
-      # cargo nextest
-      ("nextest", "cargo nextest run", 4, "cargo nextest run -j 4"),
+      # cargo nextest: `-j` is the test count, `--build-jobs` the
+      # compile's job count; each is added or capped on its own.
+      ("nextest", "cargo nextest run", 4,
+        "cargo nextest run --build-jobs 4 -j 4"),
       ("nextest", "cargo +nightly nextest run -p foo", 4,
-        "cargo +nightly nextest run -j 4 -p foo"),
-      ("nextest", "cargo nextest run -j 2", 4, "cargo nextest run -j 2"),
-      ("nextest", "cargo nextest run -j 64", 4, "cargo nextest run -j 4"),
-      ("nextest", "cargo nextest run -j64", 4, "cargo nextest run -j4"),
+        "cargo +nightly nextest run --build-jobs 4 -j 4 -p foo"),
+      ("nextest", "cargo nextest run -j 2", 4,
+        "cargo nextest run --build-jobs 4 -j 2"),
+      ("nextest", "cargo nextest run -j 64", 4,
+        "cargo nextest run --build-jobs 4 -j 4"),
+      ("nextest", "cargo nextest run -j64", 4,
+        "cargo nextest run --build-jobs 4 -j4"),
       ("nextest", "cargo nextest run --test-threads=99", 4,
-        "cargo nextest run --test-threads=4"),
+        "cargo nextest run --build-jobs 4 --test-threads=4"),
+      ("nextest", "cargo nextest run --jobs 64", 4,
+        "cargo nextest run --build-jobs 4 --jobs 4"),
       ("nextest", "cargo nextest run -j num-cpus", 4,
-        "cargo nextest run -j 4"),
+        "cargo nextest run --build-jobs 4 -j 4"),
       ("nextest", "cargo nextest run -- -j 99", 4,
-        "cargo nextest run -j 4 -- -j 99"),
+        "cargo nextest run --build-jobs 4 -j 4 -- -j 99"),
+      ("nextest", "cargo nextest run --build-jobs 2", 4,
+        "cargo nextest run -j 4 --build-jobs 2"),
+      ("nextest", "cargo nextest run --build-jobs 16 -j 3", 4,
+        "cargo nextest run --build-jobs 4 -j 3"),
+      ("nextest", "cargo nextest run --build-jobs=0", 4,
+        "cargo nextest run -j 4 --build-jobs=4"),
+      ("nextest", "cargo nextest run -- --build-jobs 99", 4,
+        "cargo nextest run --build-jobs 4 -j 4 -- --build-jobs 99"),
       # Playwright
       ("playwright", "playwright test", 2, "playwright test --workers=2"),
       ("playwright", "npx playwright test a.spec.ts", 3,
@@ -197,6 +212,13 @@ suite "run argument rules":
     check not parseRunArgs(@["--adapter", "nosuch", "--", "x"], options, error)
     check parseRunArgs(@["--adapter", "list"], options, error)
     check options.listAdapters
+    # `--state-dependent-peak` is a switch, off unless given.
+    check parseRunArgs(@["--", "cargo", "build"], options, error)
+    check not options.stateDependentPeak
+    check parseRunArgs(@["--state-dependent-peak", "--", "cargo", "build"],
+      options, error)
+    check options.stateDependentPeak
+    check options.command == @["cargo", "build"]
 
   test "--io-class declares the class; absent, nothing is declared":
     # Beside the learned I/O class, `runquota run` gains
@@ -220,13 +242,13 @@ suite "run argument rules":
     check widthLadder(3, 3) == @[3]
     check widthLadder(1, 1) == @[1]
 
-  test "learned width is absent until the daemon can supply one":
+  test "the client asks for the default or PREF; the daemon learns":
     var options: RunOptions
     var error = ""
     doAssert parseRunArgs(@["--", "x"], options, error)
-    check preferredWidthFor(options, "k") == defaultPreferredWidth()
+    check preferredWidthFor(options) == defaultPreferredWidth()
     doAssert parseRunArgs(@["--width", "5:", "--", "x"], options, error)
-    check preferredWidthFor(options, "k") >= 5
+    check preferredWidthFor(options) >= 5
 
   test "stats key derives from the program and the project of the cwd":
     let root = getTempDir() / ("rq-run-key-" & $getCurrentProcessId())
@@ -237,3 +259,54 @@ suite "run argument rules":
         "deep") ==
       "run/nim@proj"
     check deriveStatsKey(@["go"], root / "proj") == "run/go@proj"
+
+suite "what a client inside a jobserver bridge does with an adapter":
+  # Inside a bridge a client takes tokens only for a command it gives its
+  # width explicitly. A tool that is itself a jobserver client (cargo, under
+  # `cargo nextest`) takes the bridge's tokens through `CARGO_MAKEFLAGS`;
+  # a client that also took them for it would leave cargo waiting for tokens
+  # the client holds, so such a command is passed through unchanged.
+  proc use(line: string): BridgeWidthUse =
+    let argv = line.splitWhitespace()
+    widthUseInsideBridge(detectAdapter(argv), argv)
+
+  test "an explicit width flag takes tokens; a jobserver client does not":
+    check use("nim c --hints:off main.nim") == bwuExplicit
+    check use("go test ./...") == bwuExplicit
+    check use("cargo nextest run --workspace") == bwuJobserverClient
+    check use("cargo +nightly nextest run") == bwuJobserverClient
+    # No adapter at all: the command reaches the bridge itself.
+    check use("make -C sub all") == bwuNoAdapter
+    # An adapter that recognises nothing here bounds nothing either.
+    check use("npm run build") == bwuNoAdapter
+
+suite "cargo nextest inside a jobserver bridge":
+  # Its build phase is cargo, a jobserver client that takes the bridge's
+  # tokens itself, so `--build-jobs` is left as written. Its test phase is
+  # nextest's own runner, which is not one, so the client still bounds it:
+  # `-j` is inserted, or an explicit test-thread count capped, at the width
+  # the client holds.
+  proc insideBridge(line: string; width: int): string =
+    let argv = line.splitWhitespace()
+    applyAdapterInsideBridge(registry()[detectAdapter(argv)], argv,
+      width).argv.join(" ")
+
+  test "the test phase is bounded, the build phase left to the jobserver":
+    check insideBridge("cargo nextest run --workspace", 1) ==
+      "cargo nextest run -j 1 --workspace"
+    check insideBridge("cargo nextest run --test-threads 16 --workspace", 2) ==
+      "cargo nextest run --test-threads 2 --workspace"
+    check insideBridge("cargo nextest run -j3", 4) == "cargo nextest run -j3"
+    check insideBridge("cargo nextest run --build-jobs 8 -- --exact a", 1) ==
+      "cargo nextest run -j 1 --build-jobs 8 -- --exact a"
+
+suite "the width a client inside a bridge gives an adapter":
+  # nextest's test phase runs once its build has given the bridge's tokens
+  # back, so it is capped at the bridge's width (its `-jN`), not at the one
+  # implicit token the client holds; an explicit-width adapter gets the
+  # width the client took.
+  test "a jobserver client gets the bridge's width; others what was taken":
+    check adapterWidthInsideBridge(bwuJobserverClient, 1, 8) == 8
+    check adapterWidthInsideBridge(bwuJobserverClient, 1, 0) == 1
+    check adapterWidthInsideBridge(bwuExplicit, 3, 8) == 3
+    check adapterWidthInsideBridge(bwuNoAdapter, 1, 8) == 1

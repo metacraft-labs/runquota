@@ -261,7 +261,7 @@ suite "process-wide locks are armed before any thread":
     # be capable of failing.
     #
     # THE SWEEP IS MADE TO FAIL ON PURPOSE. `applyRetention` against a store
-    # that would not open returns `applied == false` with a reason -- OS-4's
+    # that would not open returns `applied == false` with a reason -- the
     # degrade-never-fail path -- and that moves `started`, `finished`,
     # `failures`, both timestamps and `last_detail` in a single tick without
     # needing a database or a `sqlite3` on PATH.

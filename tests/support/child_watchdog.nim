@@ -358,8 +358,12 @@ proc survivingProcesses*(marker: string): seq[string] =
   else:
     # stderr is folded into stdout rather than left on an unread pipe -- the
     # defect these tests exist for.
+    # The system `ps` by its path on macOS: a nixpkgs `ps` ahead of `/bin`
+    # on PATH (as on the CI runners) leaves the `state` column empty for
+    # Apple's own binaries (measured on m3; `command` was not measured), and
+    # an empty command line would hide a survivor.
     let listing = execProcess(
-      "ps",
+      when defined(macosx): "/bin/ps" else: "ps",
       args = ["-axo", "pid=,command="],
       options = {poUsePath, poStdErrToStdOut}
     )

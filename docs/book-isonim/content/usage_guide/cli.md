@@ -28,7 +28,8 @@ usage:
   runquota stats capture [--json]
   runquota stats top [KEY] [--limit N] [--all-users] [--all-profiles] [--json]
   runquota stats export [KEY] [--limit N] [--all-users] [--all-profiles] [--json]
-  runquota run [--width N|MIN:PREF] [--stats-key KEY] [--io-class CLASS] [--adapter NAME|none|list] [--verbose] -- COMMAND [ARG...]
+  runquota stats summary KEY [--limit N] [--all-users] [--all-profiles] [--json]
+  runquota run [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--expect-mem SIZE] [--io-class CLASS] [--adapter NAME|none|list] [--verbose] -- COMMAND [ARG...]
   runquota jobserver [--width N|MIN:PREF] [--mem SIZE] [--stats-key KEY] [--verbose] -- COMMAND [ARG...]
   runquota acquire --cpu MILLI --mem SIZE [--label TEXT] [--machine ID] [--stats-key KEY] [--io-class CLASS] [--benchmark] [-- COMMAND [ARG...]]
 ```
@@ -118,13 +119,16 @@ wraps.
 | Field | Meaning |
 |---|---|
 | `host_id` | The daemon's observation host id, the one every observation row carries; `null` while it has none (capture off, the identity refused, or the store still being verified). |
+| `hardware_id` | The hardware identity the daemon detected at start, as a `sha256:` id: the hash of the machine's description (CPU model, cores, memory, swap rounded to a GiB, disk class, file system, architecture, OS and kernel versions, virtualization, and the configured CPU share group). Two machines share it only when every one of those is the same. `null` whenever `host_id` is, and also when the daemon could not record its host profile. |
 | `total_rejected` | Lease requests refused since start: `RequestLease`, each entry of a batch request, `RequestSubLease` and VM registrations, whether refused at once or after queueing. A refused resize is not counted. |
 | `rejected` | The same count by reason, adding up to `total_rejected`: `budget` (can never fit the host, a pool, a class or the parent lease, including a queued memory-heavy request whose memory plus the floor a later reading shows to exceed the host's total memory), `wait_limit` (queued and then dropped: a benchmark past `[benchmark] max-queue-wait`, a sub-lease whose parent ended, a `RequestLease`, which never waits, on a host with no room now), `refused` (a policy refusal: a benchmark the session may not take, a session another connection registered, another owner's parent lease), `invalid` (an unreadable request or malformed arguments). |
 | `admission_passes_abandoned` | Admission passes asked for while a pass was running that the daemon stopped running after eight in a row; the next event ran one. An internal defect's signature: normally 0. Also `runquota_host_admission_passes_abandoned_total` in the metrics file. |
 | `total_wait_micros` | The monotonic time the grants in `total_granted` (sub-leases included) spent queued, summed. `Δtotal_wait_micros / Δtotal_granted` between two scrapes is the mean admission delay. |
 | `lease_wait_histogram` | The same waits as a cumulative Prometheus-style histogram: `le_micros` (1 ms to 10 min), `buckets[i]` (waits at most `le_micros[i]`), `count` (= `total_granted`) and `sum_micros` (= `total_wait_micros`). |
-| `budget` | What the daemon enforces now, after any reload: `cpu_milli`, `memory_bytes`, `io_slots` and `pools` (the host-wide pools, name to units; pools a session declared are per owner and listed by `topology --json`). |
+| `budget` | What the daemon enforces now, after any reload: `cpu_milli`, `memory_bytes`, `io_slots` and `pools` (the host-wide pools, name to units; pools a session declared are per owner and listed by `topology --json`, by name only to their owner or a host administrator: anybody else sees another owner's pool as `{"other_owner":true}` with its units and source). |
 | `reserved` | What granted host leases hold of it now, in the same shape (CPU at each lease's current charge). Sub-leases are part of their parent and are not added again. |
+| `run_id` | This daemon run's random identifier (16 hex digits). `RUNQUOTA_PARENT_LEASE` carries it, and a reference from another run is refused. |
+| `lease_file` | The file that carries running leases to the next daemon: `path`, `state` (`open`, `refused`, `unavailable` or `off`), `format_version` and `record_version` this build writes, `found_version` (the version of the file found at start), `reason`, `slots`, `slots_used`, `recharged` (leases charged from the previous run), `released_at_load`, `charged_as_host` (the tops of broken sub-lease trees in the file found at start -- a record naming a missing parent, or a cycle's lowest id -- charged as host leases), `discarded` and `unrecorded` (grants, sub-leases among them, that found no slot). See [Running leases across a restart](/usage_guide/daemon#running-leases-across-a-restart). |
 
 ## `runquota session set`
 
@@ -207,11 +211,22 @@ runquota acquire --cpu 4000 --mem 2gib -- cargo build --release
 | `--benchmark` | off | Marks the lease as a benchmark and waits for a grant rather than giving up if queued. |
 | `-- COMMAND [ARG...]` | none | Everything after `--` is the command. |
 
+Started inside another lease or a jobserver bridge, `acquire` takes its share
+from that instead of asking the host: see [nesting under
+`run`](#inside-another-lease-or-a-jobserver-bridge).
+
 **Exit codes.** With a command, you get the child's exit code, or `128 +
 signal` if it was killed — `acquire` is transparent, so it can sit inside an
 existing pipeline without changing its meaning. Without a command it takes the
 lease, prints `lease <id> granted` / `lease <id> released`, and returns 0. A
 bad flag returns **2**.
+
+**A daemon lost while the command runs does not change its result.** If the
+daemon stops after your command has started, the command runs to its end,
+`acquire` prints everything it wrote and exits with its status, and says once
+on stderr `runquota acquire: the daemon was lost after the command ran
+(<reason>); ...`. What is lost with the daemon is the record of the run, which
+RunQuota learns sizes from.
 
 **With no daemon, it still runs your command.** No lease, no recording, no
 estimate — see [standalone mode](/getting_started/concepts#standalone-mode).
@@ -246,10 +261,13 @@ runquota run --adapter list
 
 | Flag | Default | Notes |
 |---|---|---|
-| `--width N` / `--width MIN:PREF` | `1:` host CPUs, at most 8 | `N` alone is a fixed width. With a range, the daemon grants the widest width in `MIN..PREF` that is free, at least `MIN`, and the command waits while not even `MIN` is free. Against a daemon too old to grant ranges, `run` asks for `PREF` slots and, if refused, retries at half, down to `MIN`. `MIN:` keeps the default `PREF`, `:PREF` keeps `MIN` at 1. A fixed width the budget cannot grant fails with exit 1 and the command does not run. |
+| `--width N` / `--width MIN:PREF` | `1:` host CPUs, at most 8 | `N` alone is a fixed width. With a range, the daemon grants the widest width in `MIN..PREF` that is free, at least `MIN`, and the command waits while not even `MIN` is free. Against a daemon too old to grant ranges, `run` asks for `PREF` slots and, if refused, retries at half, down to `MIN`. `MIN:` keeps the default `PREF`, `:PREF` keeps `MIN` at 1. A fixed width the budget cannot grant fails with exit 1 and the command does not run. Without `PREF`, the daemon may replace the default with the command's learned width (below). |
+| `--mem SIZE` | 128 MiB | Memory the lease declares. Inside another lease, none of its own unless given (see [nesting](#inside-another-lease-or-a-jobserver-bridge)). |
 | `--stats-key KEY` | `run/<program>@<project>` | Keys the recorded row and the [estimate](/getting_started/concepts#estimate) lookup. The default is the program's base name plus the name of the nearest enclosing git checkout of the working directory (or of the directory itself). |
+| `--state-dependent-peak` | off | The command's peak memory depends on state the command does not name, such as cargo's target directory or an incremental compiler's cache, so a run that found nothing to do says nothing about the next one. The daemon then never caps the command from its history: its [memory cap](#memory-caps) is the memory free when it starts, or a size declared with `runquota expect-growth` when that is larger, however many runs are recorded. Admission and what the daemon learns are unchanged. `runquota leases --json` shows it on the lease (`state_dependent_peak`). A daemon too old to read it is not sent it, and `run` says `runquota run: --state-dependent-peak not sent: the daemon predates it, and may cap the command from its history` on stderr before the command starts. Under a parent lease or inside a jobserver bridge it is not sent: the lease is then a sub-lease, which has no cap of its own. |
+| `--expect-mem SIZE` | none | The memory you expect the command to peak at (bytes, or with a `K`, `M`, `G`, `T` or `KiB`, `MiB`, `GiB`, `TiB` suffix, binary multiples; at least one byte), for a command the daemon has not measured yet. While the stats key has no learned memory figure, the command is admitted at the larger of SIZE and the memory the lease declares (`--mem`, 128 MiB by default); once the daemon has learned a figure for the key, that figure governs and SIZE is ignored, whether it is larger or smaller. SIZE is never a memory cap, never changes what the daemon learns, and is not capped at the machine's budget: a SIZE no machine can hold is refused (exit 1) with the amounts. `runquota leases --json` shows it on the lease (`expected_memory_bytes`) and whether it decided the lease's memory (`expected_memory_applied`). A daemon too old to read it is not sent it, and `run` says `runquota run: --expect-mem not sent: the daemon predates expected-peak hints` on stderr before the command starts. With no daemon it has nothing to size. Under a parent lease or inside a jobserver bridge it is not sent either: the lease is then a sub-lease drawing on memory its parent (or the bridge) was already charged, so the peak has nothing to size, and with `--verbose` `run` says so on stderr instead of saying it was sent (see [nesting](#inside-another-lease-or-a-jobserver-bridge)). |
 | `--adapter NAME` | detected | `nim`, `go`, `nextest`, `nix`, `pnpm`, `yarn`, `playwright`, `npm`; `none` leaves the command line alone and only holds the lease; `list` prints the table and exits. |
-| `--verbose`, `-v` | off | Print the chosen width, what the adapter did and the final command line to stderr. |
+| `--verbose`, `-v` | off | Print the chosen width, the expected peak sent (with `--expect-mem`), what the adapter did and the final command line to stderr. |
 | `--cap` | off | Hold the command's whole process tree to the granted width. **Linux:** a cgroup of its own whose `cpu.max` is the grant, when [placement](#priority-below-admission) is on. **Windows:** a Job Object whose CPU-rate control is capped at the granted width, so however many threads or processes the command spawns it cannot use more CPU than the lease bought. Where neither can be done (macOS, Linux with placement off or unavailable, or inside another lease's tree) the command still runs, uncapped, and `run` says `--cap not enforced: <why>` on stderr. |
 | `-- COMMAND [ARG...]` | required | Everything after `--` is the command. Its own flags are never read by `run`. |
 
@@ -257,6 +275,186 @@ The command also gets two environment variables whatever the adapter:
 `RUNQUOTA_RUN_WIDTH` (the grant in slots, for scripts and tools no adapter
 covers) and `RUNQUOTA_RUN_STATS_KEY`. A `RUNQUOTA_SESSION` group exported by a
 launcher is joined, as for every other client.
+
+### The learned width
+
+Without `PREF`, `run` tells the daemon that its preferred width is only the
+default, and the daemon may use the command's learned width instead. The
+daemon learns it from the CPU profile each run sends when it finishes. A run
+sends one only when the `profiles` measurement is on
+(`RUNQUOTA_MEASUREMENT=profiles=on`), so without that switch nothing is
+learned and the default stays.
+
+- For each run that succeeds, the daemon records the largest CPU sample of
+  the profile (the run's peak), the width the run was granted, and the user
+  who ran it. It keeps each user's last 16 runs of each stats key, and keeps
+  them across restarts. A run that fails or is interrupted teaches nothing.
+- Your requests use only your own runs. Another user's runs of the same
+  command never change your width.
+- After 3 runs, the learned width is the 90th-percentile peak in whole
+  slots. A part of a slot is not counted when it is 0.1 of a CPU or less,
+  since the command's own shell and launcher use that much.
+- A command whose width reaches it as a flag (`-j N`) can never use more than
+  it was granted. So a narrow grant does not, on its own, make the learned
+  width narrow. The learned width replaces the default only when a recorded
+  run was granted more than the learned width and did not use the extra:
+  its peak, counted in slots the same way, was no higher than the learned
+  width. Otherwise `run` is granted up to the larger of the default and the
+  learned width.
+  - A single-threaded command first run at the default drops to one slot.
+  - A command that used more than it was granted asks for what it used.
+  - A command that fills every width it gets keeps the default.
+- Only a run that had CPU free beyond what it was granted counts as leaving
+  room unused. A run that shared a busy host may have peaked low because the
+  CPU was taken. At every sample taken during the run, the host's CPUs minus
+  the load that was not the run's own must have been at least its grant plus
+  one CPU. So on a 4-CPU host a run granted 4 never shows room, and with one
+  CPU busy elsewhere neither does a run granted 3. The daemon judges each run
+  from its own samples of the host's CPU use, and a run longer than about an
+  hour on its last hour. It takes the samples only while capture and ambient
+  sampling are both on (`--measurement capture=on`, with a nonzero
+  `--ambient-sample-interval-millis`, 1000 ms by default), so a run is
+  judged only when it lasts longer than one sampling interval. With capture
+  off, no run is judged, and the learned width never narrows a run below the
+  default. The same holds for a command whose runs all finish within one
+  interval.
+- When none of the recorded runs left room unused, the next run asks for the
+  default again. That run checks the learned width against a wider grant.
+- Runs of different sizes under one stats key (incremental and full builds,
+  say) are learned together, at the 90th percentile. Give them different
+  `--stats-key` values if the wide runs are rare.
+
+An explicit `PREF` is never replaced. `runquota leases --json` shows
+`preferred_width_learned` and the width that was sent, when the learned
+width changed it. `runquota estimates --json` shows each command's
+`learned_width` for your runs, with the runs it was learned from and
+whether each one had CPU free beyond its grant (`free_above_grant`).
+
+### Inside another lease or a jobserver bridge
+
+A build often runs `runquota run` or `runquota acquire` for steps of its own
+while it is itself running under one. Asking the host for a second lease
+there would count the same work twice, and when the outer command holds the
+whole budget it would wait for ever behind its own parent. So a nested
+`run` or `acquire` takes its width from whatever it runs under.
+
+**Under a lease.** `run` and `acquire -- CMD` give the command they start
+`RUNQUOTA_PARENT_LEASE` (their lease), `RUNQUOTA_PARENT_CPU_MILLI` (the CPU
+it was granted) and `RUNQUOTA_PARENT_MEMORY_BYTES` (the memory it was
+granted). A `run` or `acquire` started with them takes a *sub-lease*
+of that parent instead of a host lease: its width comes out of the parent's
+grant and never from the host's budget. (`jobserver` removes all three from
+its command's environment, because its width is already out as tokens, and
+names its lease in `RUNQUOTA_BRIDGE_LEASE` instead; see below.)
+
+- It holds no memory of its own unless `--mem` is given, which is then held
+  against the parent's memory.
+- Its minimum width is lowered to the parent's grant, so `--width 4` under a
+  2-slot parent runs at width 2 rather than being refused.
+- Its memory is lowered to what the parent has **free** (its memory not held
+  by its other sub-leases), 0 included, so it never waits for memory: only
+  for width. `acquire --mem 2gib` inside a plain `runquota run` (which
+  declares 128 MiB) runs with 128 MiB when nothing else holds the parent's
+  memory, rather than being refused, and says so on stderr in one line, for
+  example `runquota acquire: --mem 2.0 GiB is more than parent lease 7@...
+  has free; granted 128.0 MiB`. Three such steps started together under
+  `runquota run --width 4` all run at once: the first is granted 128 MiB and
+  the others 0. A lease's memory is what admission reserved for it, not a
+  limit the child is held to, and the host already admitted the parent; a
+  plain `run`'s 128 MiB, a figure nobody chose, must not make its children
+  take turns. A request within the parent's free memory is granted exactly,
+  with no notice. The notice names the memory granted, and is printed only
+  once the sub-lease is granted: when the parent turns out to be unusable
+  (see below), the client takes an ordinary lease with the `--mem` it was
+  given, and says nothing about a clamp.
+- A daemon older than protocol minor 27 cannot clamp to the free memory.
+  There the client lowers `--mem` to the parent's whole memory itself, from
+  `RUNQUOTA_PARENT_MEMORY_BYTES`, and says `... holds (128.0 MiB); granted
+  128.0 MiB`; siblings each holding all of it then run one at a time.
+- A parent that holds no memory of its own (a nested `run` or `acquire`
+  started without `--mem`, which exports `RUNQUOTA_PARENT_MEMORY_BYTES=0`)
+  has none free, so every `--mem` below it is lowered to 0. Its children then
+  reserve no memory at all, so memory gating is off among them: any number
+  of them can hold their sub-leases at once, whatever they declared, and
+  only the parent's width limits them. The memory they use comes out of
+  whatever reservation lies above the parent.
+- A request the parent can never hold (with a daemon older than minor 27,
+  more memory than the parent has when `RUNQUOTA_PARENT_MEMORY_BYTES` is
+  absent; or a minimum wider than the parent when
+  `RUNQUOTA_PARENT_CPU_MILLI` is absent) exits **1** at once without running
+  the command.
+- A `RUNQUOTA_PARENT_LEASE` naming a lease that has ended, another user's,
+  or one granted by another run of the daemon (it was restarted since, or
+  the value names no run) is said on stderr, and the client takes an
+  ordinary lease.
+- Against a daemon too old to grant sub-leases (protocol minor below 5),
+  `run`, `acquire` and `jobserver` exit **1** without running the command
+  and say `the daemon speaks protocol minor N, which predates sub-leases`
+  and `upgrade runquotad to protocol minor 5 or later`. An ordinary lease
+  there would wait behind the reservation the parent already holds.
+- `--expect-mem` is not sent for a sub-lease: its memory is the parent's,
+  which the host already charged. With `--verbose`, `run` says
+  `--expect-mem not sent: the lease is a sub-lease of parent lease ...`.
+
+**Inside a jobserver bridge.** A [`runquota jobserver`](#runquota-jobserver)
+hands its whole width out as jobserver tokens, and its command finds them
+through `MAKEFLAGS`. A `run` or `acquire` started in that command's tree
+joins the bridge instead of asking the host:
+
+- It holds one implicit token, as every jobserver client does, so it can
+  always start.
+- It takes more tokens only when it passes the width to its command
+  explicitly, through an [adapter](#adapters) (`nim c --parallelBuild:N`,
+  `go test -p N`, ...): then it takes what is free, up to `PREF`, within a
+  tenth of a second, and never waits longer for more. `cargo nextest` is the
+  exception: cargo is itself a jobserver client and finds the bridge through
+  `CARGO_MAKEFLAGS`, so `run` takes no tokens for it and leaves
+  `--build-jobs` as written. nextest's test runner is not a jobserver client,
+  so `run` still bounds it: `-j` is added, or an explicit
+  `-j`/`--test-threads` capped, at the bridge's width, since the tests run
+  once the build has given the bridge's tokens back.
+- Otherwise it runs at **width 1** and leaves the bridge's tokens to its
+  command. make, cargo and ninja find the bridge through `MAKEFLAGS` and take
+  the tokens themselves, so `runquota run -- make` inside a 4-wide bridge
+  still runs four jobs.
+- The tokens it took go back when the command ends, fails or cannot start,
+  and when `run` is sent a signal that would end it (it passes the signal to
+  the command first). A client killed with `SIGKILL` loses them.
+- A sub-make with a `-jN` of its own starts a jobserver nearer than the
+  bridge's. A client under it runs at width 1 and does not ask the host
+  either; a nested `runquota jobserver` there runs its command on its
+  implicit token, with `MAKEFLAGS` still naming the sub-make's jobserver.
+- Variables whose `RUNQUOTA_JOBSERVER_FIFO` names a path that no longer
+  exists are not a bridge to join, so leftover variables never skip
+  admission. With `RUNQUOTA_BRIDGE_LEASE` also set the bridge may still be
+  running, its FIFO only hidden from this process (a private `/tmp`): `run`,
+  `acquire` and `jobserver` then ask for a sub-lease of the bridge's lease
+  of exactly the implicit token a visible bridge would give them -- one
+  slot, no memory, whatever `--width`, `--cpu` or `--mem` say -- and run at
+  width 1. They ask the host only if the daemon says that lease has ended,
+  and say so naming `RUNQUOTA_BRIDGE_LEASE`. A bridge's lease too small to
+  hold one slot (under `acquire --cpu 500`, say) gives them width 1 on their
+  implicit token, with one line on stderr, and the host is not asked. A path that exists but
+  is not a FIFO gives width 1 and one line on stderr, and is never written.
+- It appears in `runquota leases` as a sub-lease of the bridge's lease of
+  one thousandth of a slot and no memory, which the bridge names to its command
+  in `RUNQUOTA_BRIDGE_LEASE`. That records the run under its stats key and
+  takes nothing from the host's budget.
+- `--expect-mem` is not sent: the bridge's lease already holds the memory
+  its tree uses. With `--verbose`, `run` says `--expect-mem not sent: the
+  command joins a jobserver bridge ...`. The bridge's tokens are not a lease
+  of the host, so a daemon too old to grant sub-leases does not stop a
+  client here; its run is just not reported.
+
+> **Scripts that size themselves from `RUNQUOTA_RUN_WIDTH` run serially
+> inside a bridge.** A command no adapter recognises gets width 1 there,
+> because the bridge's tokens stay with its own jobserver clients. Give such
+> a command an adapter, or run it outside the bridge.
+
+`acquire` passes its command no width, so inside a bridge it always holds
+only its implicit token. `--mem` is ignored there, with a notice, because the
+bridge's lease holds the memory. `acquire --benchmark`, and `acquire` without
+a command, still ask the host, inside a lease or a bridge.
 
 ### Adapters
 
@@ -268,7 +466,7 @@ before any `--` that passes the rest of the line on.
 |---|---|---|
 | `nim` | `nim c`, `cc`, `cpp`, `objc`, `js`, `r`, `compile*` | `--parallelBuild:N` |
 | `go` | `go build`, `install`, `test`, `vet` | `-p N` |
-| `nextest` | `cargo [+toolchain] nextest run` | `-j N` |
+| `nextest` | `cargo [+toolchain] nextest run` | `--build-jobs N -j N`: the build of the test binaries runs at most N jobs, then at most N tests run at once |
 | `playwright` | `playwright test`, also behind `npx`, `pnpm`, `yarn`, `npm`, `bunx`, `bun` | `--workers=N` |
 | `nix` | `nix [flags] build`, `nix-build` | `--max-jobs 1 --cores N` |
 | `pnpm` | `pnpm` with `-r`, `--recursive`, `--filter`, or a script-running or install command | `--workspace-concurrency=N` |
@@ -278,8 +476,10 @@ before any `--` that passes the rest of the line on.
 **A width flag you already wrote is kept, and capped.** A value from 1 up to the
 grant stays exactly as written. A larger value, `0`, a negative number, or
 anything that is not a plain integer (`50%`, `auto`, `num-cpus`) becomes the
-grant, because none of those can be shown to fit. For `nix`, `--max-jobs` and
-`--cores` share the grant so that jobs times cores never exceeds it: with
+grant, because none of those can be shown to fit. For `cargo nextest run`,
+`--build-jobs` and `-j` (or `--test-threads`, `--jobs`) are kept or capped
+each on its own. For `nix`, `--max-jobs` and `--cores` share the grant so
+that jobs times cores never exceeds it: with
 `--max-jobs M` the cores per build are the grant divided by M. A command that
 no adapter recognises is run unchanged; the lease is still held for its
 duration.
@@ -288,6 +488,9 @@ duration.
 **2** for bad arguments; **1** when the daemon refused or lost
 the lease so the command never ran; **127** when the command could not be
 started. The lease is released when the command ends, whatever its status.
+A daemon lost after the command started changes none of this: the command
+runs to its end, `run` exits with its status, and says once on stderr
+`runquota run: the daemon was lost after the command ran (<reason>); ...`.
 
 **With no daemon, it still runs your command**, unchanged and unbounded, as
 `acquire` does, with the same warning when the endpoint exists but cannot be
@@ -480,7 +683,7 @@ returns it with the grant; the launcher (`run`, `acquire -- CMD`,
 
 | The command has | Cap |
 |---|---|
-| a largest successful peak *M* | the factor × *M* (2 by default), or a declared size when that is larger, never above the machine's budget |
+| a largest successful peak *M*, from at least three recorded runs | the factor × *M* (2 by default) but at least 1 GiB, or a declared size when that is larger, never above the machine's budget |
 | only a declared size | that size or the free budget, whichever is larger, never above the budget |
 | neither | the memory the budget had left when the lease was granted |
 
@@ -488,6 +691,34 @@ Only a successful run measured by the cap's own mechanism raises *M*. A run
 that exceeds its cap is reported, never learned: the launcher prints what the
 cap was, the peak, and both ways to say the growth is expected. A run that
 exceeds a cap computed from the free budget is told it is not a regression.
+
+**A learned or declared cap warns; it does not kill.** One command id often
+covers runs of different sizes, such as every provider compile on a host or
+every `nix develop -c ...` in a repository, so a run can legitimately need
+several times the largest peak recorded so far. In `kill` mode, a tree that
+passes its learned or declared cap is therefore not stopped. It ends
+normally, and the launcher prints `memory cap passed (warning)` with the same
+details and remedies. The tree is killed only when it passes the memory that
+was free when its lease was granted, which is memory promised to other work.
+That figure is never below the cap. Such a kill is reported as
+`stopped at the memory free when it started`, and names the cap it passed
+first. A cap computed from the free budget, and a size given in
+`RUNQUOTA_MEMORY_CAP`, still kill at the cap. This needs a daemon from this
+release or later: an older daemon does not send the free-memory figure, so
+the launcher kills only past the machine's whole budget.
+
+**A command whose peak depends on state it does not name** gets no cap from
+its history. An incremental tool is the case: `cargo build` with a kept
+target directory peaks at about 25 MiB when everything is fresh and at well
+over 1 GiB when it compiles, with the same command line, so a cap learned from
+the fresh runs would kill the next one that compiles. Say so with
+`runquota run --state-dependent-peak` (or, from the client library,
+`withStateDependentPeak` on the request): such a command is capped as one with
+no recorded maximum, by the memory free when it starts or a declared size
+when that is larger, however many runs are recorded. Its runs still raise *M*,
+which `runquota expect-growth` still shows. Reprobuild marks its cargo actions
+this way itself. `runquota leases --json` shows the mark on the lease
+(`state_dependent_peak`).
 
 The cap is **on by default on Linux and macOS**, and **off by default on
 Windows**. When the host file does not choose a mode, each launch narrows
@@ -535,9 +766,12 @@ cap; the kernel kills the whole tree, and only it, when it passes the cap. On
 can pass unseen. On **Windows** the tree's Job Object carries a commit limit
 at the cap and the launcher terminates the job when it reaches it; commit is
 not resident memory, so the same cap is stricter there. Where a cap applies
-and the launcher could not put it in place (Linux without a cgroup root, a
-tree outside its Job Object), it says so on stderr as the command starts — `memory cap not
-enforced: <why>` — and the command runs uncapped.
+in `kill` mode and the launcher could not put it in place (Linux without a
+cgroup root, a tree outside its Job Object), it says so on stderr as the
+command starts — `memory cap not enforced: <why>` — and the command runs
+uncapped. An `advisory` cap asks for no enforcement, so the launcher prints
+nothing about it, whether the host file, `RUNQUOTA_MEMORY_CAP=advisory` or
+the narrowed default chose it.
 
 
 ## `runquota expect-growth`
@@ -554,7 +788,11 @@ that runs that command id is granted a cap of at least that size, clamped to
 the machine's memory budget. A declaration only ever raises a cap: where the
 cap would be larger without it (a command with no recorded peak gets the free
 budget), the declaration changes nothing. Only the user who made a
-declaration, or root, may replace or reset it. `--json` prints the figures as
+declaration, or root, may replace or reset it. A daemon holds at most 4096
+declarations, and a user other than root at most 256 of them, so one user
+cannot use up the table for the others; a declaration past either limit is
+refused with a message naming it (replacing your own declaration takes no new
+place, and a reset frees one). `--json` prints the figures as
 JSON. Sizes take a `K`, `M`, `G` or `T` binary suffix; a
 declaration below 1 MiB is refused. Exit status 1 when the daemon refuses or
 cannot be reached, 2 on bad arguments.
@@ -582,7 +820,7 @@ form) in a fresh private directory, removed when the command ends.
 | Flag | Default | Notes |
 |---|---|---|
 | `--width N` / `--width MIN:PREF` | `1:` host CPUs, at most 8 | As for `run`. |
-| `--mem SIZE` | 512 MiB per slot; inside a parent, the parent's reservation | The memory reserved on the lease (bytes, or with `KiB`, `MiB`, `GiB`). Tokens carry only CPU, so memory is reserved here. A learned estimate under the stats key raises the default. |
+| `--mem SIZE` | 512 MiB per slot; inside a parent, the parent's reservation | The memory reserved on the lease (bytes, or with `KiB`, `MiB`, `GiB`). Tokens carry only CPU, so memory is reserved here. A learned estimate under the stats key raises the default. The default is fitted to the width: a `MIN:PREF` range is admitted when the minimum's memory fits, and is granted no wider than the memory budget has room for at 512 MiB a slot, so `--width 1:32` on a host with 2 GiB to give runs at 4 slots rather than being refused. An explicit `--mem` is one total for the whole lease. |
 | `--stats-key KEY` | `run/<program>@<project>` | As for `run`. |
 | `--verbose`, `-v` | off | Print the lease, the tokens served and returned, and any width flag removed. |
 
@@ -602,17 +840,28 @@ program is `make`, `gmake` or `ninja`, `jobserver` removes `-j`, `-jN`,
 `-j N`, `--jobs` and `--jobs=N` from the command line.
 
 **Nesting.** `runquota acquire` and `runquota run` give the command they start
-`RUNQUOTA_PARENT_LEASE`, naming their lease. A `runquota jobserver` started
+`RUNQUOTA_PARENT_LEASE`, naming their lease and the daemon run that granted
+it (`<lease id>@<run id>`). A `runquota jobserver` started
 with it takes a *sub-lease* of that parent: its slots come out of the
 parent's grant and never from the host's budget, so a nested build cannot
 wait on the host behind its own parent. The daemon fits the sub-lease's width
 to what the parent's other sub-leases leave and queues it while not even the
-minimum fits. A parent that is unknown, has ended or belongs to another user
-makes `jobserver` fall back to an ordinary lease (and say so); a width larger
-than the parent's is refused. Inside a bridge, the jobserver is the nesting
-mechanism: the command does not get `RUNQUOTA_PARENT_LEASE`, and a
-`runquota jobserver` started inside it joins the existing jobserver and takes
-no lease of its own, as a recursive make does. A sub-lease keeps its granted width for the command's
+minimum fits. A parent that is unknown, has ended, belongs to another user or
+was granted by another run of the daemon (it was restarted since, or the value
+names no run) makes `jobserver` fall back to an ordinary lease (and say so). A
+daemon too old to grant sub-leases (protocol minor below 5) makes it exit 1
+without running the command and name the upgrade, since an ordinary lease
+would wait behind the parent's own reservation. A minimum wider
+than the parent is lowered to the parent's grant when the parent named it in
+`RUNQUOTA_PARENT_CPU_MILLI`, and refused when it did not. An explicit `--mem`
+above the parent's memory is lowered to it, with a one-line notice, when the
+parent named it in `RUNQUOTA_PARENT_MEMORY_BYTES`, and refused when it did
+not. Inside a bridge, the
+jobserver is the nesting mechanism: the command does not get
+`RUNQUOTA_PARENT_LEASE`, a `runquota jobserver` started inside it joins the
+existing jobserver and takes no lease of its own, as a recursive make does,
+and a `runquota run` or `acquire` joins it as [`run`
+describes](#inside-another-lease-or-a-jobserver-bridge). A sub-lease keeps its granted width for the command's
 lifetime.
 
 **The width moves while the command runs.** An ordinary (not nested) lease is
@@ -723,7 +972,8 @@ again within the grace.
 
 A SIGTERM or SIGINT ends the command *without* releasing: the daemon then
 keeps the reservation exactly as long as the VM process lives, because that
-process is the lease's watched child. Neither RunQuota nor this command ever
+process is the lease's watched child -- across a restart of the daemon too,
+through its lease file. Neither RunQuota nor this command ever
 stops the VM.
 
 ## Resource profiles and sizing

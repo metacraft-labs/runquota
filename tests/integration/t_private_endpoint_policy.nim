@@ -5,6 +5,11 @@
 ## The CPU pressure input is pinned to a zero-pressure file through the
 ## daemon's supported `--cpu-pressure-file` override, so the result does not
 ## depend on the shared host's load.
+## Every child's environment drops the shared fixture's `IsolationKeys`
+## (`tests/support/private_daemon_fixture`), the same list every
+## private-daemon test uses: an inherited `RUNQUOTA_PARENT_LEASE` or
+## `RUNQUOTA_STRICT` changes what the CLI prints, and the first case compares
+## that output exactly.
 ## POSIX-only contract; Windows has no Unix rendezvous directory to verify.
 
 when defined(posix):
@@ -18,10 +23,8 @@ when defined(posix):
   import daemon_binary
   import daemon_endpoint
   import pinned_cpu_pressure
+  from private_daemon_fixture import IsolationKeys
   from runquota_core/child_process import runCapturedProcess
-
-  const PolicyKeys = ["RUNQUOTA_ENDPOINT_SCOPE", "RUNQUOTA_ENDPOINT_OWNER_UID",
-    "RUNQUOTA_ENDPOINT_GROUP", "RUNQUOTA_SOCKET"]
 
   proc prerequisite(condition: bool; message = "fixture prerequisite failed") =
     # Always active, including release/danger; CatchableError unwinds owned
@@ -35,7 +38,7 @@ when defined(posix):
   proc cleanEnvironment(): StringTableRef =
     result = newStringTable(modeCaseSensitive)
     for key, value in envPairs():
-      if key notin PolicyKeys: result[key] = value
+      if key notin IsolationKeys: result[key] = value
 
   proc modeOf(path: string): int =
     var info: Stat
@@ -63,6 +66,14 @@ when defined(posix):
       daemon.kill()
       discard daemon.waitForExit(5000)
       result = -1
+    if result != 0 and not daemon.running:
+      # A daemon that did not stop cleanly explains why on its own output,
+      # which no case reads after it stops; keep it with the failure. Only
+      # once it has exited: a live daemon holds the pipe open, so reading it
+      # would block forever instead of reporting the daemon that did not exit.
+      try: checkpoint "runquotad exited " & $result & ":\n" &
+        daemon.outputStream.readAll()
+      except CatchableError: discard
     try:
       prerequisite not daemon.running, "owned daemon did not exit"
     finally:
@@ -105,6 +116,18 @@ when defined(posix):
 
   suite "explicit private rendezvous":
     test "private daemon and actual client ignore installed host identity, and clean up":
+      # THE SUITE IS OFTEN RUN INSIDE A LEASED STEP (`runquota run`), which
+      # exports `RUNQUOTA_PARENT_LEASE` to it. A client that inherits that
+      # lease warns on stderr that this private daemon does not know it,
+      # and the exact output compared below then judged the caller's
+      # environment. The inherited lease is set here so the isolation is
+      # tested on every run, not only on the runs that happen to be leased.
+      let hadParentLease = existsEnv("RUNQUOTA_PARENT_LEASE")
+      let outerParentLease = getEnv("RUNQUOTA_PARENT_LEASE")
+      putEnv("RUNQUOTA_PARENT_LEASE", "4242")
+      defer:
+        if hadParentLease: putEnv("RUNQUOTA_PARENT_LEASE", outerParentLease)
+        else: delEnv("RUNQUOTA_PARENT_LEASE")
       let root = scratchDir("rqp")
       defer: removeDir(root)
       let socket = root / "ep" / "d.sock"

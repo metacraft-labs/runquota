@@ -4,6 +4,9 @@ import std/[algorithm, atomics, cpuinfo, locks, monotimes, options, os, sets,
 when defined(posix):
   # `getuid` for the host-state-directory ownership check below.
   import std/posix
+  # A served connection's descriptor (`servedDescriptor`, `closeServed`).
+  from std/nativesockets import osInvalidSocket
+  from std/net import getFd
 
 import runquota_daemon/types as daemonTypes
 # The Service Control Manager host. Imported unconditionally -- the POSIX
@@ -13,6 +16,8 @@ import runquota_daemon/types as daemonTypes
 import runquota_daemon/windows_service
 import runquota_daemon/host_config
 import runquota_daemon/benchmark_policy
+import runquota_daemon/host_administrator
+import runquota_daemon/store_files
 import runquota_daemon/host_memory
 import runquota_daemon/reload_report
 import runquota_daemon/child_identity
@@ -23,6 +28,7 @@ import runquota_daemon/class_sockets
 import runquota_daemon/prediction
 import runquota_daemon/host_link
 import runquota_daemon/memory_caps
+import runquota_daemon/learned_width
 import runquota_daemon/memory_fit
 import runquota_admission
 import runquota_codec
@@ -156,6 +162,7 @@ proc defaultDaemonConfig*(endpoint = defaultEndpoint();
     ioHeavyRateBytes: DefaultIoHeavyRateBytes,
     ioPressureFile: DefaultIoPressureFile,
     ioPressureOn: measureIoPressure in defaultMeasurements(),
+    fleetShipOn: measureFleetShip in defaultMeasurements(),
     hostBusyFile: ""
   )
 
@@ -189,6 +196,10 @@ proc daemonMeasurements*(config: DaemonConfig): MeasurementSet =
     result.incl(measureMetricsExport)
   if config.ioPressureOn:
     result.incl(measureIoPressure)
+  # Reported on only where it does something: a `[fleet]` table and capture.
+  if config.fleetShipOn and config.fleetConfigured and
+      measureCapture in result:
+    result.incl(measureFleetShip)
 
 proc applyDaemonMeasurementSwitches*(config: var DaemonConfig;
                                      switches: openArray[string]): string =
@@ -229,6 +240,10 @@ proc applyDaemonMeasurementSwitches*(config: var DaemonConfig;
     return "--measurement metrics-export=on needs --metrics-textfile PATH"
   config.captureOn = measureCapture in measurements
   config.ioPressureOn = measureIoPressure in measurements
+  if measureFleetShip in namedOn:
+    config.fleetShipOn = true
+  if measureFleetShip in namedOff:
+    config.fleetShipOn = false
   if measureAmbientSampling notin measurements:
     config.ambientSampleIntervalMillis = 0
   if measureMetricsExport notin measurements:
@@ -273,6 +288,13 @@ proc applyBenchmarkPolicy(config: var DaemonConfig; host: HostConfig) =
   config.benchmarkMaxHoldMillis =
     host.benchmarkMaxHoldMillis.get(DefaultBenchmarkMaxHoldMillis)
 
+proc applyFleetPolicy(config: var DaemonConfig; host: HostConfig) =
+  ## `[fleet]` of the host file. Used by start and by every reload
+  ## (`resolveBudget`): removing the table stops the journal.
+  config.fleetConfigured = host.fleetConfigured
+  config.fleetShareOwners = host.fleetShareOwners
+  config.fleetAgentOwners = host.fleetAgentOwners
+
 proc applyHostConfig*(config: var DaemonConfig; host: HostConfig) =
   ## Overlay the host budget file (`runquota_daemon/host_config`) onto
   ## `defaultDaemonConfig`. `runquotad` applies its flags after this, which is
@@ -289,6 +311,7 @@ proc applyHostConfig*(config: var DaemonConfig; host: HostConfig) =
   config.shareBetweenUsers = shareBetweenUsersOf(host)
   config.applyPredictiveKeys(host)
   config.applyBenchmarkPolicy(host)
+  config.applyFleetPolicy(host)
 
 proc recomputePoolCaps*(config: var DaemonConfig) =
   ## The pool caps from the bottom up: what open sessions declared
@@ -477,6 +500,7 @@ proc resolveBudget*(config: var DaemonConfig; host: HostConfig) =
   config.shareBetweenUsers = share
   config.applyPredictiveKeys(host)
   config.applyBenchmarkPolicy(host)
+  config.applyFleetPolicy(host)
   config.applyClassKeys(host)
 
 proc machineCapacity*(id: string; cpuSlots: MilliCpu; memoryBytes: Bytes;
@@ -538,11 +562,11 @@ proc localCpuShareGroup(config: DaemonConfig): string =
   DefaultMachineId
 
 proc hostStateDirectoryRefusal(config: DaemonConfig): string =
-  ## M13d: the host-wide state directory's OWNER AND MODE, verified on
+  ## The host-wide state directory's OWNER AND MODE, verified on
   ## every daemon start.
   ##
   ## Its EXISTENCE was already checked, in `resolveHostIdentity`, and
-  ## existence alone is the same half-check M13c closed for the rendezvous
+  ## existence alone is the same half-check the scope enforcement closed for the rendezvous
   ## and left open here: a `/var/db/runquota` owned by the wrong uid is
   ## accepted for as long as the daemon can still write in it. Exploiting
   ## that needs root, since `/var/db` is root-owned `0755` -- but the
@@ -621,13 +645,22 @@ proc estimateTableKey(scope, commandStatsId: string): string =
 proc sessionScope(session: SessionRow): string =
   "session:" & session.name
 
+proc addOwner(owners: var seq[int64]; owner: Option[int64]) =
+  ## Adds ``owner`` to an ascending, distinct list; nothing for a peer the
+  ## transport could not identify.
+  if owner.isNone:
+    return
+  let at = owners.lowerBound(owner.get)
+  if at < owners.len and owners[at] == owner.get:
+    return
+  owners.insert(owner.get, at)
+
 proc effectiveObservationDbPath*(config: DaemonConfig): string =
   ## Where this daemon's observation store lives, given its configuration.
   ##
-  ## CAPTURE IS OFF WITHOUT A SWITCH. It is the ``capture`` measurement,
-  ## and it is off by default because it costs more than the measurement
-  ## budget allows (``runquota_core/measurement``); ``--measurement
-  ## capture=on`` turns it on. An empty path is what every downstream
+  ## CAPTURE IS ON WITHOUT A SWITCH. It is the ``capture`` measurement,
+  ## on by default (``runquota_core/measurement``); ``--measurement
+  ## capture=off`` turns it off. An empty path is what every downstream
   ## component reads as "capture off".
   ##
   ## Four states, and the order matters:
@@ -635,8 +668,8 @@ proc effectiveObservationDbPath*(config: DaemonConfig): string =
   ## 1. ``writeStatsDisabled`` — the operator said no. It wins over
   ##    everything else, so ``--observation-db X --no-write-stats`` is off
   ##    rather than ambiguous.
-  ## 2. ``captureOn`` false — capture was not turned on. Naming a store
-  ##    file alone does not turn it on: the measurement has one switch.
+  ## 2. ``captureOn`` false — capture was turned off. Naming a store
+  ##    file does not turn it back on: the measurement has one switch.
   ## 3. an explicit ``observationDbPath`` — the operator named a file.
   ## 4. otherwise the host default, beside the host identity file.
   if config.writeStatsDisabled or not config.captureOn:
@@ -685,7 +718,9 @@ type
     ## and handed over in one step by ``installCapture``.
     store*: ObservationStore
     hostId*: string
-    profileId*: string
+    hardwareId*: string
+      ## The daemon's hardware identity (its content address), stamped on
+      ## every row it writes; empty when detection established none.
     identityReport*: string
     users*: seq[UserRow]
 
@@ -700,20 +735,98 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
   ##
   ## NOTHING IS WRITTEN INTO THE STORE BEFORE ITS CHECK HAS PASSED: every
   ## writer is started below, and only on the ``captureEnabled`` arm.
-  result = CaptureSetup(store: nil, hostId: "", profileId: "",
+  result = CaptureSetup(store: nil, hostId: "", hardwareId: "",
     identityReport: "", users: @[])
-  # OS-4: a store that will not open is reported and then ignored. The
+  # Degrade, never fail: a store that will not open is reported and then ignored. The
   # daemon keeps serving leases; only capture is lost.
   #
   # An explicitly named store may have its directory made for it; the
   # DEFAULT one lives in the provisioned host-state directory, which the
   # daemon must never create (see `openObservationStore`).
-  result.store = openObservationStore(config.observationDbPath,
-    createParent = createParent)
+  # THE FILES ARE THE DAEMON'S ALONE (`store_files`): the store is created
+  # with mode 0600 before SQLite opens it, and the store, `-wal` and `-shm`
+  # are narrowed to it once open. A file that cannot be narrowed turns
+  # capture off, so no row is written where another user can read it.
+  #
+  # NARROWED BEFORE IT OPENS as well as after: a store that then fails to
+  # open (corrupt, newer than this build, no SQLite library) still holds
+  # every row it ever recorded, and must not stay readable by others.
+  var exposed = ""
+  let dbPath = config.observationDbPath
+  if dbPath.len > 0:
+    let parent = dbPath.parentDir
+    if parent.len > 0 and not dirExists(parent):
+      let grandparent = parent.parentDir
+      # Allowed to create the store's own directory in two cases: an
+      # explicitly named store (createParent), or -- the default path,
+      # now its own subdirectory below the host-wide state directory
+      # (`identity.observationDbDirName`) -- when that ALREADY-PROVISIONED
+      # directory exists. The host-wide directory itself is still never
+      # created by this code (see `openObservationStore`): only a
+      # directory one level below something already there is.
+      if createParent or (grandparent.len > 0 and dirExists(grandparent)):
+        # Made here, so the store file below is created with its mode
+        # rather than by SQLite with the umask's. On Windows, BORN with
+        # an inheritable owner-and-LocalSystem-only DACL
+        # (narrowStoreDirectory), so whatever SQLite creates under it
+        # later -- the store file and, eventually, -wal/-shm -- is
+        # narrow from its own first instant, never the directory's
+        # wider ambient default. NEVER for an ALREADY-EXISTING
+        # directory: that may be the host-wide state directory
+        # `hostStateDirectoryRefusal` below verifies and refuses rather
+        # than silently repairs, and narrowing it here first would
+        # erase the evidence that check exists to act on -- which is
+        # exactly why this directory, one level below it, is what gets
+        # created fresh instead of the host-wide one itself.
+        when defined(windows):
+          let madeNarrow = narrowStoreDirectory(parent)
+          if madeNarrow.len > 0:
+            exposed = madeNarrow
+        else:
+          try: createDir(parent)
+          except OSError: discard
+    if exposed.len == 0 and not createParent and dirExists(parent):
+      # AN ALREADY-PROVISIONED HOST'S STORE MAY STILL BE AT THE OLD,
+      # PRE-SUBDIRECTORY LOCATION -- directly beside the identity file,
+      # where every version before this one put it. Checked on every
+      # default-path start, not only the one that just created the
+      # subdirectory above: the legacy file can arrive (an operator's
+      # own copy, or a daemon that predates this fix) after the
+      # subdirectory already exists. Never for an explicitly named
+      # store: an operator who passed --observation-db chose that exact
+      # file, which nothing here moves.
+      let legacyPath = parent.parentDir / extractFilename(dbPath)
+      let migrated = migrateLegacyObservationDb(legacyPath, dbPath)
+      if migrated.len > 0:
+        exposed = migrated
+    when defined(posix):
+      # A STORE ANOTHER ACCOUNT LEFT is renamed aside before the fresh one
+      # is created, rather than refused below (`setAsideStoreNotOwnedBy`).
+      if exposed.len == 0 and dbPath.len > 0:
+        let aside = setAsideStoreNotOwnedBy(dbPath, int(getuid()))
+        if aside.refusal.len > 0:
+          exposed = aside.refusal
+        elif aside.report.len > 0:
+          stderr.writeLine("runquotad: observation store: " & aside.report)
+    if exposed.len == 0 and (parent.len == 0 or dirExists(parent)):
+      let created = createStoreFile(dbPath)
+      if created.len > 0:
+        exposed = created
+      if exposed.len == 0:
+        exposed = narrowStoreFiles(dbPath)
+  result.store = openObservationStore(dbPath, createParent = createParent)
+  if exposed.len == 0 and dbPath.len > 0:
+    exposed = narrowStoreFiles(dbPath)
+  if exposed.len > 0 and result.store.captureEnabled:
+    result.store.degradeCapture(
+      "runquota observation store: " & exposed & "; capture disabled")
+  elif exposed.len > 0:
+    stderr.writeLine("runquotad: observation store: " & exposed)
   if result.store.captureEnabled:
     # Identity first, and from the machine rather than from the database:
     # `host_id` is not derived from the hostname, the address, or anything
-    # else that two machines can share (M10, OS-6).
+    # else that two machines can share, because statistics are only
+    # meaningful qualified by the host they were measured on.
     #
     # The directory is verified BEFORE the identity is read out of it. An
     # id minted into, or read from, a directory somebody else can write is
@@ -731,7 +844,7 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
         resolveHostIdentity(config.hostIdentityFilePath)
     result.hostId = identity.hostId
     if not identity.persisted:
-      # OS-6. AN IDENTITY THAT CANNOT BE PERSISTED IS A REFUSAL. The daemon
+      # AN IDENTITY THAT CANNOT BE PERSISTED IS A REFUSAL. The daemon
       # says which path and why, and records nothing; `resolveHostIdentity`
       # has already declined to invent an id, so `observationHostId` is
       # empty and `observationCaptureEnabled` is false for the process's
@@ -742,7 +855,8 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
       # record history can still keep a machine from thrashing itself to
       # death, and refusing to admit anything because a statistics
       # directory is missing would let an advisory subsystem take out the
-      # host's whole build capacity. It is also the response OS-4 already
+      # host's whole build capacity. It is also the response the
+      # degrade-never-fail rule already
       # gives to the neighbouring failure -- a store that will not open
       # degrades to no capture and the daemon carries on -- and two
       # different answers to two indistinguishable operator-visible
@@ -755,14 +869,15 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
       # The disk that matters to a build's duration is the one the work
       # happens on, and the store lives beside it.
       #
-      # DETECTION HAPPENS HERE AND NOWHERE ELSE. M10 left "the profile is
-      # detected once at startup and never again" for M11's sampler to
-      # revisit, and M11's answer is that it stays that way ON PURPOSE.
+      # DETECTION HAPPENS HERE AND NOWHERE ELSE. The host-identity work
+      # left "the profile is detected once at startup and never again" for
+      # the ambient load sampler to revisit, and the sampler's answer is
+      # that it stays that way ON PURPOSE.
       # Re-detecting on the sampler's cadence would buy almost nothing --
       # adding RAM, swapping a disk, or upgrading the kernel all restart
       # the machine and therefore this daemon -- and it would cost a
       # `diskutil` process spawn per tick plus a standing invitation to
-      # the one residual M10 recorded: `swap_bytes` is quantized, not
+      # the one residual the host-identity work recorded: `swap_bytes` is quantized, not
       # stable, so a macOS host whose dynamic pager crosses a GiB boundary
       # forks its hardware profile, and periodic re-detection is precisely
       # what would make that happen repeatedly. What this leaves uncovered
@@ -771,25 +886,25 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
       let hardware = detectHardwareProfile(
         result.store.path.parentDir,
         localCpuShareGroup(config))
-      result.profileId =
-        result.store.ensureHostProfile(identity.hostId, hardware)
+      result.hardwareId =
+        result.store.ensureHostHardware(identity.hostId, hardware)
       startObservationWriter(result.store.path,
         config.observationQueueCapacity)
       result.users = result.store.readUsers()
-      # Ambient load sampling (M11, OS-6). Host-wide totals only: the
+      # Ambient load sampling. Host-wide totals only: the
       # daemon is a lease authority and does not inspect client process
       # trees, so `self_*` comes from what clients report about themselves
       # and `foreign_*` is the residual.
       var ambientReport = "ambient sampling off"
       if config.ambientSampleIntervalMillis > 0:
         startAmbientSampler(result.store.path, identity.hostId,
-          config.ambientSampleIntervalMillis)
+          result.hardwareId, config.ambientSampleIntervalMillis)
         if ambientSamplerActive():
           ambientReport = "ambient sampling every " &
             $config.ambientSampleIntervalMillis &
             "ms while a lease is live"
-      # RETENTION IS SCHEDULED HERE, AND THIS IS THE WHOLE OF WHAT M15 WAS
-      # MISSING. The bounds, the cascade and the crash-safe prune all
+      # RETENTION IS SCHEDULED HERE, AND THIS IS THE WHOLE OF WHAT RETENTION
+      # WAS MISSING. The bounds, the cascade and the crash-safe prune all
       # existed and NOTHING CALLED THEM, so a daemon that ran for a year
       # kept a year of rows, which is a promise nobody meant to make.
       #
@@ -808,10 +923,25 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
           retentionReport = "retention every " &
             $config.retentionSweepIntervalMillis & "ms when idle (" &
             describe(config.retentionPolicy) & ")"
+      # WINDOWS ONLY (`store_files`'s own doc comment): `-wal`/`-shm` take
+      # the directory's inherited DACL, not the narrowed one
+      # `narrowStoreFiles` already applied above, whenever SQLite creates
+      # them -- which includes the FIRST write after this daemon started,
+      # not only a later recreation. The startup narrow calls run before
+      # either file exists, so they never catch this on their own. A FIXED
+      # SHORT interval, independent of retention's own (which defaults to
+      # an hour -- long enough to leave every fresh store exposed from its
+      # first write until retention's first pass): this is three small
+      # files' DACLs, cheap enough to check every second for as long as
+      # capture stays on.
+      when defined(windows):
+        const storeFileNarrowIntervalMillis = 1_000
+        startStoreFileNarrower(dbPath, storeFileNarrowIntervalMillis,
+          result.store)
       result.identityReport =
         "runquota observation store " & result.store.path &
           ": host " & identity.hostId & "; hardware profile " &
-          (if result.profileId.len > 0: result.profileId
+          (if result.hardwareId.len > 0: result.hardwareId
             else: "unavailable") & "; " & ambientReport & "; " &
           retentionReport & "; " & identity.report
     else:
@@ -833,13 +963,13 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
       "runquota observation store: host identity and hardware profile not " &
         "recorded; capture disabled by --no-write-stats"
   elif not config.captureOn:
-    # OFF BY DEFAULT, said as such: a reader of the log must be able to
-    # tell "nobody turned it on" from "the operator turned it off" and from
-    # "the store would not open", and must be told the switch.
+    # TURNED OFF, said as such: a reader of the log must be able to tell
+    # "the operator turned it off" from "the store would not open", and
+    # must be told the switch.
     result.store.report =
-      "runquota observation store: capture off (the default; turn it on " &
-        "with --measurement capture=on); no observations are recorded and " &
-        "no store file is opened"
+      "runquota observation store: capture off (--measurement capture=off; " &
+        "it is on by default); no observations are recorded and no store " &
+        "file is opened"
     result.identityReport =
       "runquota observation store: host identity and hardware profile not " &
         "recorded; capture off"
@@ -848,6 +978,18 @@ proc openCapture*(config: DaemonConfig; createParent: bool;
       "runquota observation store " & config.observationDbPath &
         ": host identity and hardware profile not recorded; capture disabled"
 
+proc noteDeclarationsHeld(daemon: var RunQuotaDaemon; uid: uint64;
+    delta: int) =
+  ## Moves `uid`'s count of held growth declarations by `delta`, dropping
+  ## the entry at zero so the table holds only uids that hold one.
+  let held = daemon.declarationsByUid.getOrDefault(uid) + delta
+  if held > 0:
+    daemon.declarationsByUid[uid] = held
+  else:
+    daemon.declarationsByUid.del(uid)
+
+proc recordOwedOwner(daemon: var RunQuotaDaemon; ownerId: int64)
+
 proc installCapture*(daemon: var RunQuotaDaemon; setup: sink CaptureSetup) =
   ## Hands the result of ``openCapture`` to the daemon. The caller holds
   ## whatever lock guards ``daemon``. From here on
@@ -855,13 +997,19 @@ proc installCapture*(daemon: var RunQuotaDaemon; setup: sink CaptureSetup) =
   ## before it, the store is ``ssVerifying`` and nothing is captured.
   daemon.observationStore = setup.store
   daemon.observationHostId = setup.hostId
-  daemon.observationProfileId = setup.profileId
+  daemon.observationHardwareId = setup.hardwareId
   daemon.observationIdentityReport = setup.identityReport
   # The owner ledger learns what earlier daemons recorded. A Hello answered
   # while the store was still being verified was judged against only the
   # owners seen by THIS daemon; see `docs/database.md`, "When the endpoint
   # appears".
   daemon.owners.seed(setup.users)
+  # AND EVERY OWNER IT SAW BEFORE THEN IS STILL OWED ITS ROW. A Hello
+  # answered while the store was being verified remembered its principal
+  # but could write nothing; that connection may now register sessions and
+  # finish leases without ever saying Hello again.
+  for ownerId in daemon.owners.unrecorded():
+    daemon.recordOwedOwner(ownerId)
   # THE SAMPLER STARTED FROM ZERO LIVE LEASES (`startAmbientSampler`), but
   # `serve` grants leases while the store opens, so leases may already be
   # live. Republish the count here, under the same lock as every grant and
@@ -916,17 +1064,26 @@ proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
       effectiveConfig.observationDbPath),
     owners: initOwnerLedger(),
     observationHostId: "",
-    observationProfileId: "",
+    observationHardwareId: "",
     observationIdentityReport: "",
     observationBootId: opaqueId("boot-"),
     observationRunIds: initTable[uint64, string](),
+    observationRunsOwed: initTable[string, string](),
+    observationRunOwners: initTable[string, Option[int64]](),
+    observationRunLosses: initTable[uint64, int64](),
+    observationLostLeases: initHashSet[uint64](),
     observationsAccepted: 0'u64,
     observationsRejected: 0'u64,
     deferredBatchesAccepted: 0'u64,
     deferredBatchesRefused: 0'u64,
     deferredExecutionsRecorded: 0'u64,
     selfReportsReaped: 0'u64,
-    lostLeasesReaped: 0'u64
+    lostLeasesReaped: 0'u64,
+    # THIS RUN'S IDENTIFIER, taken once (§ Running Leases Across A Daemon
+    # Restart). The lease file stays off until `serve` has bound the
+    # endpoint: an in-process daemon records nothing.
+    runId: newRunId(),
+    leaseFile: LeaseFile(state: lfsOff)
   )
   # THE HOST MEMORY THE FIT RULE READS: the procfs root (a test's only in
   # a private-scope daemon), and the total, read once.
@@ -946,15 +1103,28 @@ proc initDaemon*(config: DaemonConfig; deferCapture = false): RunQuotaDaemon =
     # counts against `MaxDeclarations` nor costs a lookup.
     if row.scope == DeclarationScope and row.declaredCapBytes == 0'u64:
       continue
-    result.estimates[estimateTableKey(row.scope, row.commandStatsId)] = row
+    var loaded = row
+    # The width runs as `noteWidth` keeps them, whatever the file holds.
+    loaded.widthHistory.boundHistory()
+    result.estimates[estimateTableKey(row.scope, row.commandStatsId)] = loaded
     if row.scope == DeclarationScope:
       inc result.declarationCount
+      result.noteDeclarationsHeld(row.declaredByUid, 1)
     else:
       result.estimateScopes.incl(row.scope)
   if not deferCapture:
     result.installCapture(openCapture(effectiveConfig,
       createParent = config.observationDbPath.len > 0,
       bootId = result.observationBootId))
+    # The ship journal follows the store, as on the deferred path
+    # (`captureOpenerMain`). Nothing else holds this daemon yet, so it is
+    # applied here directly.
+    if result.observationStore.captureEnabled and
+        result.observationHostId.len > 0:
+      let on = result.config.fleetShipOn and result.config.fleetConfigured
+      discard result.observationStore.setJournalHost(
+        if on: result.observationHostId else: "") and
+        (not on or result.observationStore.ensureExtensionJournalTriggers())
 
 proc countLeases(daemon: RunQuotaDaemon; state: LeaseLifecycleState): uint32 =
   for lease in daemon.leases.values:
@@ -1095,6 +1265,14 @@ proc ownerKeyOf(peer: PeerIdentity): string =
   ## `?` for a transport that reported none. Never the uid a client declared.
   let owner = ownerIdOf(peer)
   if owner.isSome: $owner.get else: "?"
+
+proc poolOwnerId(key: string): Option[int64] =
+  ## The owner id an ``ownerKeyOf`` key names; none for `?`, an owner the
+  ## transport could not identify.
+  try:
+    some(int64(parseBiggestInt(key)))
+  except ValueError:
+    none(int64)
 
 proc sessionGroupKey(peer: PeerIdentity; name: string): string =
   ## A group is the pair (owner, name). The owner key holds no `/`, so the
@@ -1446,6 +1624,10 @@ proc setLeaseCharge(daemon: var RunQuotaDaemon; id: uint64;
       int64(charge) - int64(old))
   lease.chargeSinceMillis = monoMillis()
   lease.resources.cpu = milliCpu(charge)
+  # The record charges what the lease charges: one atomic store, so a
+  # crash between two resizes leaves a valid record.
+  if lease.fileSlot != 0:
+    daemon.leaseFile.setSlotCharge(lease.fileSlot - 1, charge)
   daemon.leases[id] = lease
   noteHostLinkGranted(daemon.totalGrantedCpuMilli())
 
@@ -1468,6 +1650,118 @@ proc resizeCharge(lease: LeaseRow): uint32 =
   max(max(lease.cpuTargetMilli, lease.cpuCurrentMilli),
     lease.subHeldCpuMilli)
 
+# ---------------------------------------------------------------------------
+# The lease file (§ Running Leases Across A Daemon Restart).
+#
+# A host lease takes a slot when it is granted and frees it when it stops
+# holding capacity -- the same two moments `applyLeaseResourceUsage` charges
+# and uncharges it, so the file and the ledger cannot disagree about which
+# leases hold capacity. The slot is COMMITTED, with the child's identity,
+# before `LeaseRunningAck` (and before a VM's `VirtualMachineStarted` is
+# accepted). A SUB-LEASE TAKES A SLOT TOO, naming its parent: it charges
+# nothing of the host (its parent's record carries the charge), but the next
+# daemon must rebuild the tree, or a client naming the sub-lease would match
+# nothing after a restart and queue behind its own recharged root.
+# ---------------------------------------------------------------------------
+
+proc originOf(daemon: RunQuotaDaemon; lease: LeaseRow): (uint64, uint64) =
+  ## The run and lease id `lease` was GRANTED under: what a
+  ## `RUNQUOTA_PARENT_LEASE` naming it carries.
+  if lease.recharged and lease.originRunId != 0'u64:
+    (lease.originRunId, lease.originLeaseId)
+  else:
+    (daemon.runId, lease.id.value)
+
+proc leaseRecordOf(daemon: RunQuotaDaemon; lease: LeaseRow): LeaseRecord =
+  ## What the next daemon needs to charge `lease`, to know when its child is
+  ## gone, to find it by the reference its tree carries (its origin), and
+  ## for a sub-lease, to hang it under its parent again.
+  let (originRun, originLease) = daemon.originOf(lease)
+  result = LeaseRecord(
+    originRunId: originRun,
+    originLeaseId: originLease,
+    parentLeaseId: lease.parentLeaseId,
+    leaseId: lease.id.value,
+    sessionId: lease.sessionId.value,
+    childPid: lease.childProcessId,
+    childStartStamp: lease.childStartStamp,
+    cpuMilli: lease.resources.cpu.value,
+    memoryBytes: lease.resources.memory.value,
+    hardMemoryLimit: lease.resources.hardMemoryLimit.value,
+    ownerId: lease.peer.userId,
+    ownerKind: uint8(ord(lease.peer.kind)),
+    ioClass: lease.resources.ioClass,
+    purpose: lease.purpose,
+    priority: lease.priority,
+    processCount: lease.resources.processCount,
+    machineId: lease.resources.machineId,
+    className: lease.className,
+    label: lease.label)
+  for demand in lease.resources.namedPools:
+    result.pools.add(PoolCharge(name: demand.name, units: demand.units))
+
+proc takeFileSlot(daemon: var RunQuotaDaemon; lease: var LeaseRow) =
+  if lease.fileSlot != 0 or not daemon.leaseFile.recording:
+    return
+  if not daemon.leaseRecordOf(lease).fitsRecord:
+    inc daemon.leaseFileUnrecorded
+    return
+  if lease.parentLeaseId != 0'u64:
+    # EVERY SUB-LEASE IS RECORDED, a reporting-only one included: its
+    # shape (one thousandth of a slot, no memory) is also what real work
+    # asks for (`acquire --cpu 1` under a parent, a client clamped by
+    # `RUNQUOTA_PARENT_CPU_MILLI`), and one left out deadlocks its
+    # grandchild after a restart. A sub-lease is granted whether or not a
+    # slot is free (it charges nothing of the host, so admission does not
+    # wait for one); without one it is counted as unrecorded.
+    if not daemon.leaseFile.hasFreeSlot:
+      inc daemon.leaseFileUnrecorded
+      return
+  let slot = daemon.leaseFile.takeSlot(lease.id.value)
+  if slot >= 0:
+    lease.fileSlot = slot + 1
+  else:
+    # A host lease: admission checks for a free slot before it grants
+    # (`tryPromoteQueuedOnce`), so this is a grant no path should make.
+    inc daemon.leaseFileUnrecorded
+
+proc freeFileSlot(daemon: var RunQuotaDaemon; lease: var LeaseRow) =
+  if lease.fileSlot != 0:
+    daemon.leaseFile.freeSlot(lease.fileSlot - 1)
+    lease.fileSlot = 0
+    lease.fileSlotCommitted = false
+
+proc commitFileSlot(daemon: var RunQuotaDaemon; lease: var LeaseRow) =
+  ## Record `lease`'s child: called after its identity is known and BEFORE
+  ## the answer that tells the client it is running. The caller stores the
+  ## row afterwards.
+  ##
+  ## A RECORD ALREADY COMMITTED IS NEVER REWRITTEN IN PLACE. A VM restarted
+  ## in place names a new process while its old one may still be ending;
+  ## rewriting the slot would leave an instant in which neither identity is
+  ## committed, and a crash then would let the next daemon grant on top of
+  ## the running VM. So the new identity is committed in a FRESH slot (the
+  ## spare `SpareSlots` guarantees one), and only then is the old slot
+  ## freed: at every instant a committed record names the process.
+  if lease.fileSlot == 0:
+    return
+  if not lease.fileSlotCommitted:
+    daemon.leaseFile.commitSlot(lease.fileSlot - 1,
+      daemon.leaseRecordOf(lease))
+    lease.fileSlotCommitted = true
+    return
+  let fresh = daemon.leaseFile.takeSlot(lease.id.value, spare = true)
+  if fresh < 0:
+    # Unreachable while the file is open (the spare is kept for this); the
+    # in-place write is the fallback, and it is counted.
+    inc daemon.leaseFileUnrecorded
+    daemon.leaseFile.commitSlot(lease.fileSlot - 1,
+      daemon.leaseRecordOf(lease))
+    return
+  daemon.leaseFile.commitSlot(fresh, daemon.leaseRecordOf(lease))
+  daemon.leaseFile.freeSlot(lease.fileSlot - 1)
+  lease.fileSlot = fresh + 1
+
 proc transitionLeaseState(daemon: var RunQuotaDaemon; lease: var LeaseRow;
                           newState: LeaseLifecycleState) =
   let oldActive = lease.state.isResourceActive
@@ -1475,16 +1769,20 @@ proc transitionLeaseState(daemon: var RunQuotaDaemon; lease: var LeaseRow;
   lease.state = newState
   if not oldActive and newActive:
     daemon.applyLeaseResourceUsage(lease, true)
+    daemon.takeFileSlot(lease)
   elif oldActive and not newActive:
     daemon.applyLeaseResourceUsage(lease, false)
+    daemon.freeFileSlot(lease)
 
 proc removeLeaseFromTable(daemon: var RunQuotaDaemon; id: uint64) =
   if not daemon.leases.hasKey(id):
     return
-  let lease = daemon.leases[id]
+  var lease = daemon.leases[id]
   if lease.state.isResourceActive:
     daemon.applyLeaseResourceUsage(lease, false)
+  daemon.freeFileSlot(lease)
   daemon.leases.del(id)
+  daemon.observationLostLeases.excl(id)
   # A REGISTERED VM GOES WITH ITS LEASE, however the lease ended (released,
   # finished, reaped after its holder was lost and the VM process exited, or
   # its session lost before the grant). Its link, if any, is closed by the
@@ -1494,6 +1792,291 @@ proc removeLeaseFromTable(daemon: var RunQuotaDaemon; id: uint64) =
     daemon.virtualMachines.del(id)
     if linked:
       wakeVmLinkListener()
+
+proc leaseFilePath*(config: DaemonConfig): string =
+  ## Where this daemon keeps its lease file: beside the endpoint, or for a
+  ## Windows pipe named outright in the state directory (the directory of
+  ## the host identity file). "" for an endpoint with no file system.
+  let identityPath =
+    if config.hostIdentityFilePath.len > 0: config.hostIdentityFilePath
+    else: defaultHostIdentityFile()
+  defaultLeaseFilePath(config.endpoint, identityPath.parentDir)
+
+proc rechargeRecord(daemon: var RunQuotaDaemon; record: LeaseRecord;
+                    previousRun: uint64): LeaseRow =
+  ## A lease the previous run recorded as running, as a lease of this run:
+  ## `supervisor_lost` (no supervisor of this run holds it), in no session,
+  ## charged against the budget until the orphan policy finds its child gone.
+  let id = daemon.nextLeaseId
+  inc daemon.nextLeaseId
+  var resources = ResourceVector(
+    machineId: record.machineId,
+    cpu: milliCpu(record.cpuMilli),
+    memory: bytes(record.memoryBytes),
+    hardMemoryLimit: bytes(record.hardMemoryLimit),
+    ioClass: record.ioClass,
+    processCount: record.processCount)
+  for pool in record.pools:
+    resources.namedPools.add(namedPoolDemand(pool.name, pool.units))
+  # A MACHINE THIS RUN DOES NOT KNOW (the topology changed between the two
+  # runs) is charged to the local machine rather than to nothing: the child
+  # still runs on this host, and an uncharged lease is the over-admission
+  # this whole file exists to prevent.
+  var machine: MachineCapacity
+  if not daemon.machineFor(resources.resolvedMachineId(), machine):
+    resources.machineId = DefaultMachineId
+  let kind =
+    if int(record.ownerKind) <= ord(high(PeerIdentityKind)):
+      PeerIdentityKind(record.ownerKind)
+    else: peerIdentityUnavailable
+  # THE ORIGIN: as recorded (record version 2), or for a version-1 record,
+  # which carries none, the previous run and the record's own id -- what
+  # such a record named before origins were kept.
+  let (originRun, originLease) =
+    if record.originRunId != 0'u64:
+      (record.originRunId, record.originLeaseId)
+    else:
+      (previousRun, record.leaseId)
+  let origin = "lease " & $originLease & " of run " & runIdText(originRun)
+  LeaseRow(
+    id: leaseId(id),
+    sessionId: sessionId(0),
+    label: record.label,
+    resources: resources,
+    priority: record.priority,
+    purpose: record.purpose,
+    delivered: true,
+    state: leaseStateSupervisorLost,
+    peer: PeerIdentity(kind: kind, userId: record.ownerId),
+    childProcessId: record.childPid,
+    childStartStamp: record.childStartStamp,
+    finish: cancelled(),
+    finishDiagnostic: diagnostic(diagCancelled,
+      "recharged from the lease file: " & origin,
+      "a lease of an earlier daemon run whose child was recorded as running"),
+    queueDiagnostic: okDiagnostic(),
+    className: record.className,
+    grantedAtMillis: monoMillis(),
+    chargeSinceMillis: monoMillis(),
+    cpuMinMilli: record.cpuMilli,
+    cpuPreferredMilli: record.cpuMilli,
+    grantCpuMilli: record.cpuMilli,
+    cpuTargetMilli: record.cpuMilli,
+    cpuCurrentMilli: record.cpuMilli,
+    recharged: true,
+    rechargedFrom: origin,
+    originRunId: originRun,
+    originLeaseId: originLease)
+
+proc startLeaseFile*(daemon: var RunQuotaDaemon) =
+  ## Read what the previous daemon on this endpoint recorded, charge it, and
+  ## start recording. Called by `serve` AFTER the endpoint is bound and
+  ## before any connection is served, so one endpoint has one writer and no
+  ## grant precedes the charge (§ Running Leases Across A Daemon Restart).
+  ##
+  ## * no file, or one of another boot: start empty (no lease survives a
+  ##   reboot);
+  ## * a file it reads: each committed record becomes a `supervisor_lost`
+  ##   lease of this run, charged now; the orphan policy releases the ones
+  ##   whose child is gone at the first admission decision. Records the
+  ##   previous run took and never committed hold no child: released;
+  ## * a file it cannot read: left exactly as found, and nothing is granted
+  ##   until it is removed (`retryRefusedLeaseFile`) or a release that reads
+  ##   it replaces this daemon;
+  ## * nothing at the file's directory (an unprovisioned host): no file, and
+  ##   grants go on (`lfsOff`, the reason naming the directory).
+  ##
+  ## The file is then REPLACED by this run's own (`createLeaseFile`), with
+  ## the recharged records renumbered into this run, so the next daemon reads
+  ## one run's file and never a mix.
+  let path = daemon.config.leaseFilePath()
+  if path.len == 0:
+    daemon.leaseFile = LeaseFile(state: lfsOff, runId: daemon.runId,
+      reason: "the endpoint has no directory to keep a lease file in")
+    return
+  # NOTHING AT THE DIRECTORY'S PATH: an unprovisioned host, so run without a
+  # lease file, as every daemon did before the file existed. This happens on
+  # Windows, where a daemon on a pipe named outright keeps the file in the
+  # host state directory (`C:\ProgramData\runquota`). Only the install step
+  # creates that directory, with the owner and DACL decided there; a daemon
+  # that created it would leave it with the owner and ACL of whichever
+  # account started a daemon first (`docs/database.md`). A CI runner that
+  # starts its own daemon on a host never provisioned has no such directory,
+  # and refusing every grant over a file it was never meant to be able to
+  # create stops that host's builds outright. No earlier file can be there
+  # either, so nothing goes uncharged that the file would have charged.
+  # Anything else that stops the create (a file in the directory's place,
+  # permission, space) is NOT this case: it stays `lfsUnavailable`.
+  let directory = path.parentDir
+  if directory.len > 0 and not dirExists(directory) and
+      not fileExists(directory) and not symlinkExists(directory):
+    daemon.leaseFile = LeaseFile(state: lfsOff, runId: daemon.runId,
+      reason: "its directory " & directory & " does not exist: this host " &
+        "is not provisioned, and a daemon does not create that directory, " &
+        "so a restart will not charge leases still running")
+    return
+  let load = loadLeaseFile(path)
+  if load.verdict == lfvRefused:
+    daemon.leaseFile = refusedLeaseFile(path, daemon.runId, load)
+    return
+  var records: seq[LeaseRecord] = @[]
+  var rows: seq[LeaseRow] = @[]
+  case load.verdict
+  of lfvOtherBoot:
+    daemon.leaseFileDiscarded = "it was recorded on another boot"
+  of lfvRead:
+    daemon.leaseFileReleasedAtLoad = load.uncommitted
+    # Every record is renumbered into this run first, so a sub-lease's
+    # record can name its parent by the parent's new id.
+    var newIdOf = initTable[uint64, uint64]()
+    var loaded: seq[(LeaseRow, LeaseRecord)] = @[]
+    for record in load.records:
+      let row = daemon.rechargeRecord(record, load.previousRunId)
+      # A duplicated id names its FIRST copy (`subLeaseTreeTops`).
+      if not newIdOf.hasKey(record.leaseId):
+        newIdOf[record.leaseId] = row.id.value
+      loaded.add((row, record))
+    # A BROKEN TREE IS CUT AT ITS TOP. A record whose chain never reaches a
+    # host record (a missing parent, a self-parent, a cycle) cannot say what
+    # it belonged to, and loaded as a sub-lease it would charge nothing
+    # while its process still runs. The top of each broken subtree -- the
+    # record naming a missing parent, or a cycle's lowest id -- is reloaded
+    # as a HOST lease at its recorded charge (too much errs the way a
+    # duplicate lease id already does, where nothing would over-admit), and
+    # what is below it stays its sub-lease, so the capacity is charged once
+    # (`subLeaseTreeTops`, one linear pass).
+    let tops = subLeaseTreeTops(load.records)
+    for index, (loadedRow, record) in loaded:
+      var row = loadedRow
+      if record.parentLeaseId != 0'u64:
+        # A top, or (never expected: a top covers it) a parent with no
+        # reloaded row: a host lease at its recorded charge.
+        if index in tops or not newIdOf.hasKey(record.parentLeaseId):
+          inc daemon.leaseFileBrokenTree
+        else:
+          row.parentLeaseId = newIdOf[record.parentLeaseId]
+      var renumbered = daemon.leaseRecordOf(row)
+      renumbered.flags = record.flags
+      records.add(renumbered)
+      row.fileSlot = records.len
+      row.fileSlotCommitted = true
+      rows.add(row)
+  else:
+    discard
+  daemon.leaseFile = createLeaseFile(path, daemon.runId, records)
+  daemon.leaseFile.foundVersion = load.foundVersion
+  # Every row in the table before any is charged: a sub-lease is charged
+  # against its parent (`applySubLeaseUsage`), which must be there.
+  for row in rows.mitems:
+    if not daemon.leaseFile.recording:
+      row.fileSlot = 0
+      row.fileSlotCommitted = false
+    daemon.leases[row.id.value] = row
+  for row in rows:
+    daemon.applyLeaseResourceUsage(row, true)
+  daemon.leaseFileRecharged = rows.len
+
+proc leaseFileReport*(daemon: RunQuotaDaemon): string
+
+proc recreateLeaseFile(daemon: var RunQuotaDaemon) =
+  ## Create this run's file afresh, holding every lease that holds host
+  ## capacity with a child recorded (while grants are refused those are the
+  ## leases recharged at start), and give each its slot.
+  var ids: seq[uint64] = @[]
+  var records: seq[LeaseRecord] = @[]
+  for id, lease in daemon.leases.pairs:
+    if lease.state in {leaseStateRunning, leaseStateSupervisorLost}:
+      ids.add(id)
+      records.add(daemon.leaseRecordOf(lease))
+  let found = daemon.leaseFile.foundVersion
+  daemon.leaseFile = createLeaseFile(daemon.leaseFile.path, daemon.runId,
+    records)
+  daemon.leaseFile.foundVersion = found
+  for i, id in ids:
+    var row = daemon.leases[id]
+    if daemon.leaseFile.recording:
+      row.fileSlot = i + 1
+      row.fileSlotCommitted = true
+    else:
+      row.fileSlot = 0
+      row.fileSlotCommitted = false
+    daemon.leases[id] = row
+
+proc retryRefusedLeaseFile(daemon: var RunQuotaDaemon) =
+  ## While grants are refused: over a file that cannot be read, once it is
+  ## gone (an administrator removed it); over a file this daemon could not
+  ## create or map, at every decision, so space or permission coming back is
+  ## enough. Either way the daemon grants again without a restart.
+  let file = daemon.leaseFile
+  case file.state
+  of lfsRefused:
+    if not file.fileIsGone: return
+  of lfsUnavailable:
+    discard
+  else:
+    return
+  let previous = file.state
+  daemon.recreateLeaseFile()
+  if daemon.leaseFile.recording:
+    echo "runquotad: lease file " & file.path &
+      (if previous == lfsRefused: " was removed" else: " is created") &
+      "; granting again"
+    flushFile(stdout)
+  elif previous == lfsRefused:
+    # Said once, on the change; a failed retry at every decision is not.
+    echo "runquotad: " & daemon.leaseFileReport()
+    flushFile(stdout)
+
+proc leaseFileReport*(daemon: RunQuotaDaemon): string =
+  ## One clause for the listening line (whose line count readers rely on):
+  ## where the lease file is and what this daemon made of it.
+  let file = daemon.leaseFile
+  case file.state
+  of lfsOff:
+    "no lease file" & (if file.reason.len > 0: " (" & file.reason & ")"
+                       else: "")
+  of lfsOpen:
+    "lease file: " & file.path & " slots=" & $file.slotCount &
+      " recharged=" & $daemon.leaseFileRecharged &
+      (if daemon.leaseFileBrokenTree > 0:
+         " (" & $daemon.leaseFileBrokenTree & " sub-lease record(s) with " &
+           "no host lease above them charged as host leases)"
+       else: "") &
+      (if daemon.leaseFileDiscarded.len > 0:
+         " (the previous file was discarded: " & daemon.leaseFileDiscarded &
+           ")"
+       else: "") & " run=" & runIdText(daemon.runId)
+  of lfsRefused:
+    "LEASE FILE REFUSED: " & file.path & " format version " &
+      $file.foundVersion & ": " & file.reason & "; no lease is granted " &
+      "until a runquotad that reads it starts, or it is removed once no " &
+      "process leased under it is still running"
+  of lfsUnavailable:
+    "LEASE FILE UNAVAILABLE: " & file.path & ": " & file.reason &
+      "; no lease is granted until it can be created, which each " &
+      "admission decision retries"
+
+proc leaseFileJson(daemon: RunQuotaDaemon): string =
+  let file = daemon.leaseFile
+  let state =
+    case file.state
+    of lfsOff: "off"
+    of lfsOpen: "open"
+    of lfsRefused: "refused"
+    of lfsUnavailable: "unavailable"
+  "{\"path\":" & jsonEscape(file.path) &
+    ",\"state\":" & jsonEscape(state) &
+    ",\"format_version\":" & $LeaseFileFormatVersion &
+    ",\"record_version\":" & $LeaseRecordVersion &
+    ",\"found_version\":" & $file.foundVersion &
+    ",\"reason\":" & jsonEscape(file.reason) &
+    ",\"slots\":" & $file.slotCount &
+    ",\"slots_used\":" & $file.slotsUsed &
+    ",\"recharged\":" & $daemon.leaseFileRecharged &
+    ",\"released_at_load\":" & $daemon.leaseFileReleasedAtLoad &
+    ",\"charged_as_host\":" & $daemon.leaseFileBrokenTree &
+    ",\"discarded\":" & jsonEscape(daemon.leaseFileDiscarded) &
+    ",\"unrecorded\":" & $daemon.leaseFileUnrecorded & "}"
 
 proc milliCpuText(cpu: MilliCpu): string =
   ## CPU in the ONE spelling the product uses for it: milli-CPU with an `m`
@@ -2127,6 +2710,102 @@ proc minimumResources(lease: LeaseRow): ResourceVector =
   if lease.cpuMinMilli > 0'u32:
     result.cpu = milliCpu(lease.cpuMinMilli)
 
+proc slotsOf(milli: uint32): uint64 =
+  ## Whole slots a width occupies: a part of a slot counts as one.
+  (uint64(milli) + 999'u64) div 1000'u64
+
+proc perSlotTotal(perSlot, slots: uint64): uint64 =
+  ## `perSlot` for `slots` slots, saturating: the figure comes off the wire.
+  if slots > 0'u64 and perSlot > high(uint64) div slots: high(uint64)
+  else: perSlot * slots
+
+proc perSlotRequested(requested: ResourceVector;
+                      width: WidthRange): ResourceVector =
+  ## A request whose memory is stated PER SLOT (`MemoryPerSlotMinor`) as the
+  ## reservation of its MINIMUM width: what it is judged by (`possible`,
+  ## fitting, the learned raise), exactly as a fixed request of that width
+  ## and that memory would be. The grant reserves more when memory leaves
+  ## room for a wider width (`fitMemoryWidth`).
+  result = requested
+  if width.present and width.memoryPerSlot:
+    result.memory = bytes(perSlotTotal(requested.memory.value,
+      slotsOf(width.minMilli)))
+
+proc memoryPerSlotOf(msgResources: ResourceVector; width: WidthRange;
+                     estimate: ClientEstimate): uint64 =
+  ## The per-slot figure a queued lease scales by, or 0. A supplied estimate
+  ## is the effective memory exactly as sent (§ Client Estimate And Learned
+  ## Estimate, case 1), so it is never scaled.
+  if width.present and width.memoryPerSlot and not estimate.supplied:
+    msgResources.memory.value
+  else: 0'u64
+
+proc memoryForSlots(lease: LeaseRow; slots: uint64): uint64 =
+  ## A per-slot lease's memory at `slots` whole slots: the per-slot figure
+  ## times the slots, never below the minimum width's effective memory
+  ## (which a learned estimate may have raised).
+  max(perSlotTotal(lease.memoryPerSlotBytes, slots), lease.memoryMinimumBytes)
+
+proc fitMemoryWidth(daemon: var RunQuotaDaemon; id: uint64;
+                    reserved = false): bool =
+  ## THE HOST-MEMORY JUDGEMENT OF A GRANT, and for a per-slot request
+  ## (`memoryPerSlotBytes`) the memory it is granted: called once the
+  ## ledger would grant the request's minimum, in place of
+  ## `hostMemoryAllows` on its resources. True means grant it now.
+  ##
+  ## A request with one memory total is judged on it, as ever. A per-slot
+  ## one is fitted against memory AS ITS RANGE IS FITTED AGAINST CPU: the
+  ## widest whole-slot width up to its preferred one whose memory the ledger
+  ## has room for (with its class's reservation, in the reserved pass), and
+  ## then the widest of those the host-memory rule allows, down to the
+  ## minimum. The lease reserves that width's memory, and its range is
+  ## capped at that width (`cpuPreferredMilli`, `growWantedMilli`): a lease
+  ## never runs wider than the memory it holds, and its memory never moves
+  ## after the grant.
+  var lease = daemon.leases[id]
+  if lease.memoryPerSlotBytes == 0'u64:
+    return daemon.hostMemoryAllows(id, lease.resources,
+      withinReservation = reserved)
+  let minimum = lease.minimumResources()
+  let owner = ownerKeyOf(lease.peer)
+  let lowest = slotsOf(lease.cpuMinMilli)
+  let highest = max(lowest, slotsOf(lease.cpuPreferredMilli))
+  proc at(slots: uint64): ResourceVector =
+    result = minimum
+    result.memory = bytes(lease.memoryForSlots(slots))
+  proc ledgerFits(daemon: RunQuotaDaemon; slots: uint64): bool =
+    let resources = at(slots)
+    daemon.fitsNow(resources, owner, judgeCpu = false,
+      className = lease.className) and
+      (not reserved or daemon.withinReservation(lease.className, resources))
+  # The ledger: memory fits monotonically in the width, so the widest that
+  # fits is found by bisection. The minimum fits (the caller asked).
+  var fits = lowest
+  var above = highest + 1'u64
+  while above - fits > 1'u64:
+    let middle = fits + (above - fits) div 2'u64
+    if daemon.ledgerFits(middle): fits = middle
+    else: above = middle
+  # Host memory: one sample per pass, so stepping down costs arithmetic.
+  var slots = fits
+  while not daemon.hostMemoryAllows(id, at(slots),
+      withinReservation = reserved):
+    if slots == lowest:
+      return false
+    dec slots
+  # A wider width it was held at does not make the grant a wait.
+  daemon.memoryPass.held.del(id)
+  # Re-read: a refusal above may have recorded on the row
+  # (`heldBySetAsideSinceMillis`), and the copy taken before is stale.
+  lease = daemon.leases[id]
+  lease.resources.memory = bytes(lease.memoryForSlots(slots))
+  let capped = max(lease.cpuMinMilli,
+    uint32(min(uint64(lease.cpuPreferredMilli), slots * 1000'u64)))
+  lease.cpuPreferredMilli = capped
+  lease.growWantedMilli = min(lease.growWantedMilli, capped)
+  daemon.leases[id] = lease
+  true
+
 proc earliestQueuedBenchmarkId(daemon: RunQuotaDaemon): uint64 =
   var bestPriority = high(int)
   var bestOrder = high(uint64)
@@ -2149,8 +2828,34 @@ proc benchmarkGateAllows(daemon: RunQuotaDaemon; lease: LeaseRow): bool =
     return false
   benchmarkId == 0'u64
 
+proc leaseFileRefusalDiagnostic(file: LeaseFile): Diagnostic =
+  ## Why nothing is granted while the lease file cannot be read, or cannot
+  ## be created: the file, the version found or the system's error, and the
+  ## ways out.
+  if file.state == lfsUnavailable:
+    return diagnostic(diagDenied, "waiting: the lease file " & file.path &
+      " cannot be created (" & file.reason & ")",
+      "runquotad grants nothing it cannot record before it answers: an " &
+      "unrecorded lease would not be charged by the next daemon. Free space " &
+      "or permission on that directory; the next admission decision " &
+      "creates the file and grants")
+  diagnostic(diagDenied, "waiting: the lease file " & file.path &
+    " cannot be read (format version " & $file.foundVersion & ": " &
+    file.reason & ")",
+    "runquotad grants nothing while the leases an earlier daemon recorded " &
+    "cannot be read: they may hold capacity still in use. Start a runquotad " &
+    "that reads this version, or remove the file once no process leased " &
+    "under it is still running; the next admission decision then grants")
+
 proc waitingDiagnostic(daemon: var RunQuotaDaemon;
     lease: LeaseRow): Diagnostic =
+  if daemon.leaseFile.refusesGrants:
+    return leaseFileRefusalDiagnostic(daemon.leaseFile)
+  if not daemon.leaseFile.hasFreeSlot:
+    return diagnostic(diagDenied, "waiting for a lease file slot",
+      "every slot of " & daemon.leaseFile.path & " holds a granted lease (" &
+      $daemon.leaseFile.slotCount & "); a grant waits for one to be " &
+      "released, as a grant that does not fit the budget waits")
   if not daemon.benchmarkGateAllows(lease):
     if lease.purpose == leasePurposeBenchmark:
       return diagnostic(
@@ -2242,19 +2947,33 @@ proc sendsMemoryCap(context: ConnectionContext): bool =
   ## refuses a grant with bytes after its flags, so it is sent none.
   context.clientMinor >= MemoryCapMinor
 
+proc capFor(context: ConnectionContext; cap: GrantMemoryCap): GrantMemoryCap =
+  ## The cap block this connection's client decodes: none below
+  ## `MemoryCapMinor`, without the provenance below `CapProvenanceMinor`
+  ## (an older client refuses bytes after the cap block), and below
+  ## `WarnFirstMinor` with the kill figure as a `budget` cap
+  ## (`capForClientMinor`): such a client kills at the cap it is sent.
+  if not context.sendsMemoryCap(): return GrantMemoryCap(known: false)
+  result = capForClientMinor(cap, context.clientMinor)
+  if context.clientMinor < CapProvenanceMinor:
+    result.provenanceKnown = false
+    result.previousMaxUnixMillis = 0'u64
+    result.previousMaxSession = ""
+
 proc encodeDecisionsFor(context: ConnectionContext;
                         msg: LeaseDecisionBatchMessage): string =
   ## `encodeLeaseDecisionBatch`, with every decision's memory cap dropped for
   ## a client that cannot decode it (`sendsMemoryCap`). The caps stay on the
   ## lease rows either way; only what goes on this connection changes.
-  if context.sendsMemoryCap():
-    return encodeLeaseDecisionBatch(msg)
   var stripped = msg
   for decision in stripped.decisions.mitems:
-    decision.memoryCap = GrantMemoryCap(known: false)
+    decision.memoryCap = context.capFor(decision.memoryCap)
   encodeLeaseDecisionBatch(stripped)
 
-proc sessionsJson(daemon: RunQuotaDaemon): string =
+proc sessionsJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
+  ## Every open session. ANOTHER OWNER'S SESSION is shown by capacity only
+  ## (`host_administrator.sees`): it is counted, and its name, version and
+  ## group are not shown to anybody but its owner or a host administrator.
   var ids: seq[uint64] = @[]
   for id in daemon.sessions.keys:
     ids.add(id)
@@ -2264,6 +2983,9 @@ proc sessionsJson(daemon: RunQuotaDaemon): string =
     if i > 0:
       result.add(",")
     let session = daemon.sessions[id]
+    if not viewer.sees(ownerIdOf(session.peer)):
+      result.add("{\"other_owner\":true}")
+      continue
     result.add("{" &
       "\"id\":" & $session.id.value & "," &
       "\"name\":" & jsonEscape(session.name) & "," &
@@ -2273,7 +2995,7 @@ proc sessionsJson(daemon: RunQuotaDaemon): string =
     "}")
   result.add("]}")
 
-proc sessionGroupsJson(daemon: RunQuotaDaemon): string =
+proc sessionGroupsJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
   ## Per-group grant, usage and wait counters, for `runquota status`.
   ## INSPECTION OUTPUT ONLY: nothing reads it back, and it is not wire or
   ## persistent state.
@@ -2308,10 +3030,16 @@ proc sessionGroupsJson(daemon: RunQuotaDaemon): string =
         heldMemory += lease.resources.memory.value
     if i > 0:
       result.add(",")
+    # ANOTHER OWNER'S GROUP is shown by its counters only: no name, no
+    # owner (`host_administrator.sees`).
+    let visible = viewer.sees(
+      if group.ownerKnown: some(group.ownerUid) else: none(int64))
     result.add("{" &
-      "\"name\":" & jsonEscape(group.name) & "," &
-      "\"owner_uid\":" &
-        (if group.ownerKnown: $group.ownerUid else: "null") & "," &
+      (if visible:
+         "\"name\":" & jsonEscape(group.name) & "," &
+         "\"owner_uid\":" &
+           (if group.ownerKnown: $group.ownerUid else: "null") & ","
+       else: "\"other_owner\":true,") &
       "\"priority\":" & jsonEscape(sessionPriorityName(group.priority)) & "," &
       "\"class\":" &
         (if group.className.len > 0: jsonEscape(group.className)
@@ -2443,7 +3171,7 @@ proc expectedUncontendedMillis(daemon: RunQuotaDaemon; lease: LeaseRow): uint64 
   let key = estimateTableKey(scope, lease.commandStatsId)
   if not daemon.cpuEstimates.hasKey(key):
     return 0'u64
-  daemon.cpuEstimates[key].expectedDurationMillis(lease.resources.cpu.value)
+  daemon.cpuEstimates[key].expectedDurationMillis(lease.grantCpuMilli)
 
 proc capacityCopy(daemon: RunQuotaDaemon): CapacityCopy =
   ## What the capacity figures are computed from, copied. READ-ONLY: the
@@ -2486,7 +3214,7 @@ proc capacitySnapshot(copy: CapacityCopy): CapacitySnapshot =
   result.ambient = ambient
 
 proc pressureJson(daemon: RunQuotaDaemon; scope: PressureScope;
-                  groupName: string): string =
+                  groupName: string; viewer: Viewer): string =
   ## The `QueryPressure` answer, and the `pressure` member of `status
   ## --json`: the host, the groups that have reported (optionally only those
   ## named `groupName`), the open sessions that have reported, and the
@@ -2511,10 +3239,17 @@ proc pressureJson(daemon: RunQuotaDaemon; scope: PressureScope;
       if not first:
         result.add(",")
       first = false
-      result.add("{\"owner_uid\":" &
-        (if group.ownerKnown: $group.ownerUid else: "null") &
-        ",\"name\":" & jsonEscape(group.name) & "," &
-        pressureFiguresJson(group.pressure, now) & "}")
+      # Another owner's group is named only to that owner or a host
+      # administrator; anybody else gets its figures.
+      if viewer.sees(
+          if group.ownerKnown: some(group.ownerUid) else: none(int64)):
+        result.add("{\"owner_uid\":" &
+          (if group.ownerKnown: $group.ownerUid else: "null") &
+          ",\"name\":" & jsonEscape(group.name) & "," &
+          pressureFiguresJson(group.pressure, now) & "}")
+      else:
+        result.add("{\"other_owner\":true," &
+          pressureFiguresJson(group.pressure, now) & "}")
     result.add("]")
   if scope == psAll:
     var ids: seq[uint64]
@@ -2540,6 +3275,10 @@ proc pressureJson(daemon: RunQuotaDaemon; scope: PressureScope;
       var ownerUid: int64
       var name: string
       groupKeyParts(session.groupKey, ownerKnown, ownerUid, name)
+      if not viewer.sees(ownerIdOf(session.peer)):
+        result.add("{\"other_owner\":true," &
+          pressureFiguresJson(session.pressure, now) & "}")
+        continue
       result.add("{\"session_id\":" & $id & ",\"name\":" &
         jsonEscape(session.name) & ",\"group\":" & jsonEscape(name) &
         ",\"owner_uid\":" & (if ownerKnown: $ownerUid else: "null") & "," &
@@ -2682,9 +3421,11 @@ proc ioPressureJson(daemon: RunQuotaDaemon): string =
     ",\"held\":" & $daemon.ioGateHeldIds.len &
     ",\"io_heavy_rate_bytes\":" & $daemon.config.ioHeavyRateBytes & "}"
 
-proc virtualMachinesJson(daemon: RunQuotaDaemon): string =
+proc virtualMachinesJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
   ## Every registered VM, with what it is charged and why
-  ## (`vm_records.virtualMachineJson`), ordered by lease id.
+  ## (`vm_records.virtualMachineJson`), ordered by lease id. ANOTHER
+  ## OWNER'S VM is shown by its charge only (`host_administrator.sees`):
+  ## no name, pid, CID or owner.
   var ids: seq[uint64] = @[]
   for id in daemon.virtualMachines.keys:
     ids.add(id)
@@ -2698,6 +3439,7 @@ proc virtualMachinesJson(daemon: RunQuotaDaemon): string =
     var state = "unknown"
     var owner = "null"
     var charged = row.chargeMilli
+    var visible = viewer.administrator
     if daemon.leases.hasKey(id):
       let lease = daemon.leases[id]
       state = lease.state.stateName
@@ -2705,6 +3447,11 @@ proc virtualMachinesJson(daemon: RunQuotaDaemon): string =
         owner = $lease.peer.userId
       if lease.state.isResourceActive:
         charged = lease.resources.cpu.value
+      visible = viewer.sees(ownerIdOf(lease.peer))
+    if not visible:
+      result.add("{\"other_owner\":true,\"state\":" & jsonEscape(state) &
+        ",\"charged_cpu_milli\":" & $charged & "}")
+      continue
     result.add(row.virtualMachineJson(now, state, owner, charged))
   result.add("]")
 
@@ -2853,7 +3600,17 @@ proc hostIdJson(daemon: RunQuotaDaemon): string =
   if daemon.observationCaptureEnabled(): jsonEscape(daemon.observationHostId)
   else: "null"
 
-proc statusJson(daemon: RunQuotaDaemon): string =
+proc hardwareIdJson(daemon: RunQuotaDaemon): string =
+  ## The hardware identity every row this daemon writes is stamped with,
+  ## or `null` exactly when the host id is: capture off, the identity
+  ## refused, or the store still being verified. Also `null` when the
+  ## profile could not be established, which leaves rows without one.
+  if daemon.observationCaptureEnabled() and
+      daemon.observationHardwareId.len > 0:
+    jsonEscape(daemon.observationHardwareId)
+  else: "null"
+
+proc statusJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
   ## The `status` inspection subject: the wire status, as JSON, with the
   ## session groups and the capacity figures beside it.
   ##
@@ -2869,8 +3626,15 @@ proc statusJson(daemon: RunQuotaDaemon): string =
   for key in daemon.config.admissionOrder:
     order.add(jsonEscape($key))
   base & ",\"host_id\":" & daemon.hostIdJson() &
+    ",\"hardware_id\":" & daemon.hardwareIdJson() &
     "," & daemon.admission.rejectedJson() &
     ",\"admission_passes_abandoned\":" & $daemon.passesAbandoned &
+    # Identity declarations (one-way) and finishes naming an undeclared
+    # task: the only place either refusal is reported.
+    ",\"identity_declarations_refused\":" &
+      $daemon.identityDeclarationsRefused &
+    ",\"identity_references_refused\":" &
+      $daemon.identityReferencesRefused &
     "," & daemon.admission.waitJson() &
     "," & daemon.budgetAndReservedJson() &
     ",\"admission_max_wait_millis\":" &
@@ -2879,10 +3643,12 @@ proc statusJson(daemon: RunQuotaDaemon): string =
     ",\"admission_share_between_users\":" &
       jsonEscape($daemon.config.shareBetweenUsers) &
     "," & daemon.admissionClassesJson() &
-    ",\"session_groups\":" & daemon.sessionGroupsJson() &
+    ",\"session_groups\":" & daemon.sessionGroupsJson(viewer) &
     ",\"capacity\":" & capacityJson(capacitySnapshot(daemon.capacityCopy()),
-      metricsTextfileJson(daemon.config)) &
-    ",\"pressure\":" & daemon.pressureJson(psAll, "") &
+      metricsTextfileJson(daemon.config),
+      proc (ownerKnown: bool; ownerUid: int64): bool =
+        viewer.sees(if ownerKnown: some(ownerUid) else: none(int64))) &
+    ",\"pressure\":" & daemon.pressureJson(psAll, "", viewer) &
     ",\"admission_prediction\":" & daemon.admissionPredictionJson() &
     ",\"io_pressure\":" & daemon.ioPressureJson() &
     # `[machine] write_bytes_per_sec`: reported, never admitted against.
@@ -2891,11 +3657,54 @@ proc statusJson(daemon: RunQuotaDaemon): string =
        else: "null") &
     # Registered VMs and what each is charged; the link listener (host) and
     # this daemon's own link to its host (guest).
-    ",\"virtual_machines\":" & daemon.virtualMachinesJson() &
+    ",\"virtual_machines\":" & daemon.virtualMachinesJson(viewer) &
     ",\"vm_link\":" & daemon.vmLinkJson() &
-    ",\"host_link\":" & hostLinkJson() & "}"
+    ",\"host_link\":" & hostLinkJson() &
+    # THIS RUN, and the lease file that carries its running leases to the
+    # next one: a file it refused is named here with the version found.
+    ",\"run_id\":" & jsonEscape(runIdText(daemon.runId)) &
+    ",\"lease_file\":" & daemon.leaseFileJson() & "}"
 
-proc leasesJson(daemon: RunQuotaDaemon; onlySession = sessionId(0)): string =
+proc planJson(plan: openArray[LeasePlanPhase]): string =
+  ## A declared plan as inspected: `null` when none, else its phases.
+  if plan.len == 0:
+    return "null"
+  result = "["
+  for i, phase in plan:
+    if i > 0:
+      result.add(",")
+    result.add("{\"cpu_milli\":" & $phase.cpuMilli &
+      ",\"expected_millis\":" & $phase.expectedMillis & "}")
+  result.add("]")
+
+proc otherOwnerResourceJson(daemon: RunQuotaDaemon;
+                            resources: ResourceVector): string =
+  ## ``inspectionResourceJson`` for ANOTHER OWNER'S lease: the same figures,
+  ## but a named pool only the host file or a flag sizes keeps its name; a
+  ## pool the owner declared is that owner's and comes as
+  ## ``{"other_owner_pool":true,"units":N}``.
+  var shown = resources
+  shown.namedPools = @[]
+  result = inspectionResourceJson(shown)
+  var pools = "["
+  for i, demand in resources.namedPools:
+    if i > 0:
+      pools.add(",")
+    if daemon.config.isHostWidePool(demand.name):
+      pools.add("{\"name\":" & jsonEscape(demand.name) & ",\"units\":" &
+        $demand.units & "}")
+    else:
+      pools.add("{\"other_owner_pool\":true,\"units\":" & $demand.units &
+        "}")
+  pools.add("]")
+  result = result.replace("\"named_pools\":[]", "\"named_pools\":" & pools)
+
+proc leasesJson(daemon: RunQuotaDaemon; viewer: Viewer;
+                onlySession = sessionId(0)): string =
+  ## Every lease, or one session's. ANOTHER OWNER'S LEASE is shown by
+  ## capacity only (`host_administrator.sees`): its id, state, purpose,
+  ## resources and width, and none of its label, command, session, process
+  ## ids, VM name or diagnostic text.
   var ids: seq[uint64] = @[]
   for id, lease in daemon.leases.pairs:
     if onlySession.value == 0 or lease.sessionId.value == onlySession.value:
@@ -2906,6 +3715,17 @@ proc leasesJson(daemon: RunQuotaDaemon; onlySession = sessionId(0)): string =
     if i > 0:
       result.add(",")
     let lease = daemon.leases[id]
+    if not viewer.sees(ownerIdOf(lease.peer)):
+      result.add("{" &
+        "\"id\":" & $lease.id.value & "," &
+        "\"other_owner\":true," &
+        "\"state\":" & jsonEscape(lease.state.stateName) & "," &
+        "\"purpose\":" & jsonEscape(lease.purpose.purposeName) & "," &
+        "\"resources\":" & daemon.otherOwnerResourceJson(lease.resources) &
+          "," &
+        "\"width\":{\"granted_milli\":" & $lease.grantCpuMilli & "}" &
+      "}")
+      continue
     result.add("{" &
       "\"id\":" & $lease.id.value & "," &
       "\"session_id\":" & $lease.sessionId.value & "," &
@@ -2920,6 +3740,15 @@ proc leasesJson(daemon: RunQuotaDaemon; onlySession = sessionId(0)): string =
       # is judged by the gate only and charges no IO slot.
       "\"io_class\":" & jsonEscape($lease.effectiveIoClass) & "," &
       "\"io_class_learned\":" & $lease.ioClassLearned & "," &
+      # THE EXPECTED PEAK the request sent (0 when none), and whether it
+      # decided `resources.memory`: false when an estimate was supplied,
+      # when the command already had a learned figure, or when the
+      # reservation was larger.
+      "\"expected_memory_bytes\":" & $lease.expectedMemoryBytes & "," &
+      "\"expected_memory_applied\":" & $lease.expectedMemoryApplied & "," &
+      # Whether the request said its peak depends on state outside the
+      # command, which keeps its memory cap off the learned basis.
+      "\"state_dependent_peak\":" & $lease.stateDependentPeak & "," &
       "\"peak_memory_bytes\":" & $lease.peakMemoryBytes & "," &
       "\"process_count\":" & $lease.processCount & "," &
       # WHICH PROCESS A `supervisor_lost` LEASE IS WAITING FOR. Without it an
@@ -2935,16 +3764,26 @@ proc leasesJson(daemon: RunQuotaDaemon; onlySession = sessionId(0)): string =
       # the client reported (`watchedChildProcessId`).
       "\"foreign_pid_namespace\":" & $lease.foreignPidNamespace & "," &
       "\"parent_lease_id\":" & $lease.parentLeaseId & "," &
+      # RECHARGED FROM THE LEASE FILE: a lease of an earlier daemon run whose
+      # child was still recorded as running; no session of this run holds it.
+      "\"recharged\":" & $lease.recharged & "," &
+      "\"recharged_from\":" & jsonEscape(lease.rechargedFrom) & "," &
       # NEGOTIATED WIDTH: the range asked for, the width granted, and for a
       # resizable lease the target its jobserver follows and the width it
       # last reported. `resources.cpu` is the charge, max(target, current).
       "\"width\":{\"min_milli\":" & $lease.cpuMinMilli &
         ",\"preferred_milli\":" & $lease.cpuPreferredMilli &
+        # LEARNED WIDTH: the preferred width above is the command's learned
+        # one, put in place of the default the client sent.
+        ",\"preferred_width_learned\":" & $lease.preferredWidthLearned &
+        ",\"preferred_sent_milli\":" & $lease.preferredWidthSentMilli &
         ",\"granted_milli\":" & $lease.grantCpuMilli &
         ",\"resizable\":" & $lease.resizable &
         ",\"target_milli\":" & $lease.cpuTargetMilli &
         ",\"current_milli\":" & $lease.cpuCurrentMilli &
-        ",\"wanted_milli\":" & $lease.growWantedMilli & "}," &
+        ",\"wanted_milli\":" & $lease.growWantedMilli &
+        ",\"floor_milli\":" & $lease.floorCpuMilli &
+        ",\"plan\":" & planJson(lease.plan) & "}," &
       # Granted into predicted slack (predictive admission): its tree runs
       # at the lower weight.
       "\"reclaimed\":" & $lease.reclaimed & "," &
@@ -2983,7 +3822,10 @@ proc pinnedKeys*(config: DaemonConfig): seq[string] =
   for name in names:
     result.add("pools." & name)
 
-proc topologyJson(daemon: RunQuotaDaemon): string =
+proc topologyJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
+  ## ``viewer`` is the caller (`host_administrator`): ANOTHER OWNER'S
+  ## DECLARED POOL is a per-user record, so it is listed by its units and
+  ## source only, as ``{"other_owner":true,...}``, without its name or owner.
   var machineIds: seq[string] = @[]
   for id in daemon.config.machines.keys:
     machineIds.add(id)
@@ -3030,14 +3872,34 @@ proc topologyJson(daemon: RunQuotaDaemon): string =
     for name in declared.keys:
       if not daemon.config.isHostWidePool(name):
         pools.add((name: name, owner: owner, declared: true))
+  # Rows the viewer may not name go LAST, ordered by their figures only: in
+  # name order, a hidden row's place among the named ones would bound its
+  # name.
+  proc hidden(pool: tuple[name, owner: string; declared: bool]): bool =
+    pool.declared and not viewer.sees(poolOwnerId(pool.owner))
   pools.sort(proc (a, b: tuple[name, owner: string; declared: bool]): int =
-    result = cmp(a.name, b.name)
-    if result == 0:
-      result = cmp(a.owner, b.owner))
+    result = cmp(a.hidden, b.hidden)
+    if result == 0 and a.hidden:
+      # Units, then source: everything a hidden row shows. Rows equal in
+      # both render identically, so their order says nothing.
+      result = cmp(daemon.config.poolCapFor(a.owner, a.name),
+        daemon.config.poolCapFor(b.owner, b.name))
+      if result == 0:
+        result = cmp(daemon.config.poolCapSource(a.name, a.owner),
+          daemon.config.poolCapSource(b.name, b.owner))
+    elif result == 0:
+      result = cmp(a.name, b.name)
+      if result == 0:
+        result = cmp(a.owner, b.owner))
   result.add("],\"pools\":[")
   for i, pool in pools:
     if i > 0:
       result.add(",")
+    if pool.hidden:
+      result.add("{\"other_owner\":true,\"units\":" &
+        $daemon.config.poolCapFor(pool.owner, pool.name) & ",\"source\":" &
+        jsonEscape(daemon.config.poolCapSource(pool.name, pool.owner)) & "}")
+      continue
     result.add("{\"name\":" & jsonEscape(pool.name) & ",\"units\":" &
       $daemon.config.poolCapFor(pool.owner, pool.name) & ",\"source\":" &
       jsonEscape(daemon.config.poolCapSource(pool.name, pool.owner)))
@@ -3068,7 +3930,66 @@ proc topologyJson(daemon: RunQuotaDaemon): string =
     result.add(jsonEscape(key))
   result.add("]}}")
 
-proc estimatesJson(daemon: RunQuotaDaemon): string =
+proc learnedWidthJson(history: openArray[WidthObservation];
+                      viewer: Viewer): string =
+  ## A learned row's width (`learned_width`), per owner whose runs it holds:
+  ## whether a width is known, the width and the quantile peak it was
+  ## rounded from, whether a run with CPU free above its grant left room
+  ## above it unused, and the runs behind it, oldest first, each with
+  ## whether it had that free CPU.
+  ## Each owner's runs are their own: a caller sees its own, and an
+  ## administrator every owner's.
+  var owners: seq[int64]
+  for entry in history:
+    if entry.ownerId notin owners and (viewer.administrator or
+        (viewer.owner.isSome and viewer.owner.get == entry.ownerId)):
+      owners.add(entry.ownerId)
+  owners.sort()
+  result = "{\"owners\":["
+  for o, owner in owners:
+    if o > 0: result.add(",")
+    let learned = learnedWidth(history, owner)
+    result.add("{\"owner_id\":" & $owner &
+      ",\"known\":" & $learned.known &
+      ",\"width_milli\":" & $learned.widthMilli &
+      ",\"peak_milli\":" & $learned.peakMilli &
+      ",\"room_shown\":" & $learned.roomShown & ",\"runs\":[")
+    var first = true
+    for entry in history:
+      if entry.ownerId != owner:
+        continue
+      if not first: result.add(",")
+      first = false
+      result.add("{\"peak_milli\":" & $entry.peakMilli &
+        ",\"grant_milli\":" & $entry.grantMilli &
+        ",\"free_above_grant\":" & $entry.freeAboveGrant & "}")
+    result.add("]}")
+  result.add("]}")
+
+proc estimatesJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
+  ## ``viewer`` is the caller (`host_administrator`). The figures are the
+  ## host's, as the estimate path is (a command's cost is a property of the
+  ## work). A LEARNED ROW'S ``scope`` -- the launching session's name, also
+  ## the first part of a CPU estimate's ``key`` -- is an identifying detail
+  ## of the owners whose finishes taught THAT row (``taughtBy``; for a CPU
+  ## estimate, ``cpuEstimateTeachers``). It goes only to them and to an
+  ## administrator; anybody else gets ``"scope":null,"scope_withheld":true``
+  ## (``"key":null`` for a CPU estimate). A session of that name open, or a
+  ## row taught under the same scope for another command, grants nothing. A
+  ## row written before owners were recorded is nobody's.
+  ##
+  ## WITHHELD ROWS COME LAST, ordered by their own rendered text: in key
+  ## order a withheld row's place among the named ones would bound its scope
+  ## (a caller can teach rows under names of its choosing to bisect it).
+  ## Rows whose text is equal are indistinguishable, so their order says
+  ## nothing.
+  ##
+  ## A growth declaration's ``declared_by_uid`` stays: a declaration is one
+  ## host-wide record every launcher honours, and who made it is printed to
+  ## every user by design, so the next reader knows who raised a cap.
+  proc taught(owners: openArray[int64]): bool =
+    viewer.administrator or (viewer.owner.isSome and
+      viewer.owner.get in owners)
   var keys: seq[string] = @[]
   for key in daemon.estimates.keys:
     keys.add(key)
@@ -3077,18 +3998,17 @@ proc estimatesJson(daemon: RunQuotaDaemon): string =
   # skipped and nothing is mistaken for something else: a declaration row
   # holds no learned figure, and listing it among the learned rows would
   # show a command with a zero admission figure that was never measured.
-  # Every learned row carries its scope (the launching session's name).
-  result = "{\"estimates\":["
-  var first = true
+  var named, withheld: seq[string] = @[]
   for key in keys:
     let row = daemon.estimates[key]
     if row.scope == DeclarationScope:
       continue
-    if not first:
-      result.add(",")
-    first = false
-    result.add("{" &
-      "\"scope\":" & jsonEscape(row.scope) & "," &
+    let shown = taught(row.taughtBy)
+    let scopeText =
+      if shown: "\"scope\":" & jsonEscape(row.scope)
+      else: "\"scope\":null,\"scope_withheld\":true"
+    let text = "{" &
+      scopeText & "," &
       "\"command_stats_id\":" & jsonEscape(row.commandStatsId) & "," &
       "\"conservative_memory_bytes\":" & $row.conservativeMemoryBytes & "," &
       "\"recent_peak_memory_bytes\":" & $row.recentPeakMemoryBytes & "," &
@@ -3100,10 +4020,20 @@ proc estimatesJson(daemon: RunQuotaDaemon): string =
       "\"declared_unix_millis\":" & $row.declaredUnixMillis & "," &
       "\"last_breach_cap_bytes\":" & $row.lastBreachCapBytes & "," &
       "\"last_breach_peak_bytes\":" & $row.lastBreachPeakBytes & "," &
-      "\"last_breach_unix_millis\":" & $row.lastBreachUnixMillis &
-    "}")
+      "\"last_breach_unix_millis\":" & $row.lastBreachUnixMillis & "," &
+      "\"max_peak_unix_millis\":" & $row.maxPeakUnixMillis & "," &
+      # THE SESSION THAT SET THE PEAK is the session the scope names (the
+      # row is learned under `session:<name>` of the finishing session), so
+      # it is withheld exactly where the scope is.
+      "\"max_peak_session\":" &
+        (if shown: jsonEscape(row.maxPeakSession) else: "null") & "," &
+      "\"learned_width\":" & learnedWidthJson(row.widthHistory, viewer) &
+    "}"
+    if shown: named.add(text) else: withheld.add(text)
+  withheld.sort()
+  result = "{\"estimates\":[" & (named & withheld).join(",")
   result.add("],\"declarations\":[")
-  first = true
+  var first = true
   for key in keys:
     let row = daemon.estimates[key]
     if row.scope != DeclarationScope:
@@ -3122,9 +4052,9 @@ proc estimatesJson(daemon: RunQuotaDaemon): string =
   for key in daemon.cpuEstimates.keys:
     cpuKeys.add(key)
   cpuKeys.sort()
-  for i, key in cpuKeys:
-    if i > 0:
-      result.add(",")
+  named.setLen(0)
+  withheld.setLen(0)
+  for key in cpuKeys:
     let estimate = daemon.cpuEstimates[key]
     var shapeText = ""
     if estimate.hasShape:
@@ -3146,7 +4076,20 @@ proc estimatesJson(daemon: RunQuotaDaemon): string =
         if k > 0:
           ioShapeText.add(",")
         ioShapeText.add($value)
-    result.add("{\"key\":" & jsonEscape(key) & "," &
+    # The key is `<scope>\0<command id>`: its scope is withheld as a learned
+    # row's is, by the owners who taught this estimate.
+    let separator = key.find('\0')
+    var shown = viewer.administrator
+    if not shown:
+      daemon.cpuEstimateTeachers.withValue(key, owners):
+        shown = taught(owners)
+    let keyText =
+      if shown:
+        "\"key\":" & jsonEscape(key)
+      else:
+        "\"key\":null,\"scope_withheld\":true,\"command_stats_id\":" &
+          jsonEscape(if separator >= 0: key[separator + 1 .. ^1] else: "")
+    let text = "{" & keyText & "," &
       "\"totals_seen\":" & $estimate.totalsSeen & "," &
       # The learned I/O figures and the class they give at this host's
       # `admission.io-heavy-rate`.
@@ -3167,7 +4110,10 @@ proc estimatesJson(daemon: RunQuotaDaemon): string =
       "\"unjudged_skipped\":" & $estimate.unjudgedSkipped & "," &
       "\"shape_milli_cpu\":" & (if estimate.hasShape: "[" & shapeText & "]"
                                  else: "null") & "," &
-      "\"expected_duration_by_width\":[" & widthsText & "]}")
+      "\"expected_duration_by_width\":[" & widthsText & "]}"
+    if shown: named.add(text) else: withheld.add(text)
+  withheld.sort()
+  result.add((named & withheld).join(","))
   result.add("]}")
 
 proc hostMemoryPressureJson(daemon: RunQuotaDaemon): string =
@@ -3234,21 +4180,22 @@ proc pressureJson(daemon: var RunQuotaDaemon): string =
 proc observationCaptureEnabled(daemon: RunQuotaDaemon): bool =
   ## Capture is running IF AND ONLY IF both halves hold: a store that
   ## opened, and a host identity that persisted. An identity that could not
-  ## be persisted is a refusal (M13c-fix), so rows would have no honest
-  ## `host_id` to carry and OS-6 forbids writing them anyway.
+  ## be persisted is a refusal, so rows would have no honest `host_id` to
+  ## carry, and statistics without a host dimension must not be written.
   daemon.observationStore.captureEnabled and daemon.observationHostId.len > 0
 
 # ---------------------------------------------------------------------------
 # Aggregate publication, deferred.
 #
-# WHAT WAS WRONG. M13b published the aggregate for a stats key from inside
+# WHAT WAS WRONG. The first version of the published aggregate table
+# published the aggregate for a stats key from inside
 # `LeaseFinished`, and publishing means a synchronous drain of the
 # observation writer's queue followed by `estimateFor` -- three `sqlite3`
 # subprocess spawns, measured at 25 ms and 40 ms respectively on the
 # completion path, all of it under the daemon-wide lock that every other
 # connection worker is waiting on. `flushObservationWriter`'s own contract
 # says "for the read path, never for the write path", and a completion
-# report IS the write path. M1 measured the consequence from outside: a
+# report IS the write path. The socket baseline measured the consequence from outside: a
 # `LeaseFinished` round trip cost 21.9 ms with capture on and 47.8 us with
 # it off, 2.4 s of a 92 s build.
 #
@@ -3356,7 +4303,7 @@ proc notePendingKey(statsKey: string) =
         inc publicationsCoalesced
         return
     if publicationPending.len >= MaxPendingPublications:
-      # DROPPED AND COUNTED, never blocked: OS-1 says recording must not
+      # DROPPED AND COUNTED, never blocked: recording must not
       # perturb the work being observed, and waiting here would perturb it
       # exactly as the synchronous publication used to.
       inc publicationsDropped
@@ -3402,7 +4349,13 @@ proc aggregatePublicationJson(): string =
     # publication batch are not. Only a counter can tell those apart from
     # outside, and without one the regression is invisible in every
     # functional assertion the suite makes.
-    "\"synchronous_drains\":" & $observationWriterFlushes() &
+    "\"synchronous_drains\":" & $observationWriterFlushes() & "," &
+    # ONE STORE READ PER KEY, NOT PER PUBLICATION: how often a
+    # key's fold was seeded from the store, how often that read failed, and
+    # how often retention or a merge made every fold be read again.
+    "\"fold_seeds\":" & $aggregateFoldSeeds() & "," &
+    "\"fold_seed_failures\":" & $aggregateFoldSeedFailures() & "," &
+    "\"fold_discards\":" & $aggregateFoldDiscards() &
   "}"
 
 proc retentionJson(intervalMillis: int): string =
@@ -3481,11 +4434,43 @@ proc daemonMeasurementsJson(config: DaemonConfig): string =
     result.add("\"" & $m & "\":\"" & state & "\"")
   result.add('}')
 
+proc fleetJson(daemon: RunQuotaDaemon): string =
+  ## `runquota fleet status`: whether this host ships, the journal's cursor
+  ## and backlog, the shipper's backoff and the pruned counts. A few small
+  ## reads of the daemon-owned fleet tables; in WAL mode a reader never
+  ## waits on the writer or a retention pass, so this is safe under the
+  ## daemon lock.
+  var json = "{\"configured\":" & $daemon.config.fleetConfigured &
+    ",\"fleet_ship\":" & $daemon.config.fleetShipOn
+  if not daemon.observationCaptureEnabled():
+    return json & ",\"journal_on\":false,\"store\":null}"
+  let status = daemon.observationStore.fleetStatus()
+  if not status.ok:
+    return json & ",\"journal_on\":false,\"store\":{\"error\":" &
+      jsonEscape(status.detail) & "}}"
+  var pruned: seq[string] = @[]
+  for (table, rows) in status.unshippedPruned:
+    pruned.add(jsonEscape(table) & ":" & $rows)
+  proc optMillis(value: Option[int64]): string =
+    if value.isSome: $value.get else: "null"
+  json & ",\"journal_on\":" & $status.journalOn &
+    ",\"store\":{\"acked_seq\":" & $status.ackedSeq &
+    ",\"last_exported_seq\":" & $status.lastExportedSeq &
+    ",\"backlog\":" & $status.backlog &
+    ",\"last_success_at_unix_millis\":" &
+      optMillis(status.lastSuccessAtUnixMillis) &
+    ",\"consecutive_failures\":" & $status.consecutiveFailures &
+    ",\"next_attempt_at_unix_millis\":" &
+      optMillis(status.nextAttemptAtUnixMillis) &
+    ",\"last_error\":" & (if status.lastError.len > 0:
+      jsonEscape(status.lastError) else: "null") &
+    ",\"unshipped_pruned\":{" & pruned.join(",") & "}}}"
+
 proc observationsJson(daemon: RunQuotaDaemon): string =
   ## The write path's own honesty, readable from outside the daemon.
   ##
   ## ``rqLeaseObservation`` is one-way, so a client is never told that its
-  ## report was refused — which leaves nowhere else for OS-2's "every
+  ## report was refused — which leaves nowhere else for the rule "every
   ## dropped observation MUST be counted" to be satisfied on this path.
   ## ``rejected`` is that count. ``self_reports_reaped`` is the crash
   ## exit's, and it is here rather than inferred because "the leak is
@@ -3504,6 +4489,7 @@ proc observationsJson(daemon: RunQuotaDaemon): string =
     # before the store's open-time check has returned.
     "\"store_status\":" & jsonEscape($daemon.observationStore.status) & "," &
     "\"write_stats_disabled\":" & $(daemon.config.writeStatsDisabled) & "," &
+    "\"fleet\":" & daemon.fleetJson() & "," &
     "\"accepted\":" & $daemon.observationsAccepted & "," &
     "\"rejected\":" & $daemon.observationsRejected & "," &
     "\"live_self_reports\":" & $liveSelfReports().len & "," &
@@ -3537,7 +4523,7 @@ proc observationsJson(daemon: RunQuotaDaemon): string =
     "\"owner_records_written\":" & $ownerRecordsWritten() & "," &
     "\"owner_records_lost\":" & $ownerRecordsLost() & "," &
     "\"owner_collisions_refused\":" & $daemon.owners.collisionsRefused & "," &
-    # M17: same reasoning as ``rejected`` above. ``rqExtensionRow`` is
+    # Extension rows: same reasoning as ``rejected`` above. ``rqExtensionRow`` is
     # one-way, so a client is never told its row was refused, and this is
     # the only place the loss can be counted.
     "\"extension_rows\":" & $daemon.observationExtensionRows & "," &
@@ -3554,6 +4540,21 @@ proc observationsJson(daemon: RunQuotaDaemon): string =
     "\"queued\":" & $observationsWritten() & "," &
     "\"dropped\":" & $observationsDropped() & "," &
     "\"write_failures\":" & $observationWriteFailures() & "," &
+    # WHY the latest failed batch failed, as SQLite said it: "" while
+    # `write_failures` is 0. A count alone said rows were lost and nothing
+    # about which constraint or which disk lost them.
+    "\"last_write_error\":" & jsonEscape(observationLastWriteError()) & "," &
+    # RUN END RECORDS: written, and never written (the store refused every
+    # attempt, or the writer was inactive). A lost one leaves its run
+    # reading from its registration row alone.
+    "\"run_ends_written\":" & $observationRunEndsWritten() & "," &
+    "\"run_ends_lost\":" & $observationRunEndsLost() & "," &
+    # RUNS STILL OWED THEIR `runs` ROW: refused by the queue, or handed
+    # back by the writer after their batches rolled back, and offered again
+    # ahead of each run's next row (`runRowQueued`). Not 0 while the queue
+    # is full or the store refuses writes; back to 0 once each row is
+    # queued or its run has ended.
+    "\"run_rows_owed\":" & $daemon.observationRunsOwed.len & "," &
     # THE LEARNED-ESTIMATE STORE'S OWN LOSSES, for exactly the reason
     # `connections_failed` above is here. `noteEstimateWriteFailure` counts
     # every dropped batch and prints the FIRST one -- said once, because a
@@ -3564,7 +4565,7 @@ proc observationsJson(daemon: RunQuotaDaemon): string =
     # every batch since.
     #
     # THE POLICY IS UNCHANGED and deliberately so: not raising is correct
-    # (OS-4), because a learned estimate is a cache and a daemon that
+    # (degrade, never fail), because a learned estimate is a cache and a daemon that
     # stopped granting leases because it forgot how much memory a command
     # used last time has failed at its actual job. What changes here is only
     # that the number can be RETRIEVED.
@@ -3588,7 +4589,7 @@ proc observationsJson(daemon: RunQuotaDaemon): string =
   "}}"
 
 # ---------------------------------------------------------------------------
-# The read path (M13a). `runquotad` is the ONLY sanctioned reader of the
+# The read path. `runquotad` is the ONLY sanctioned reader of the
 # observation store, so everything below is the whole of what a client can
 # learn from it.
 # ---------------------------------------------------------------------------
@@ -3616,9 +4617,12 @@ proc toWire(knowledge: StatsKnowledge): StatsKnowledgeWire =
 proc toWire(profile: ProfileIdentity): ProfileIdentityWire =
   ProfileIdentityWire(
     hostId: profile.hostId,
-    profileIdPresent: profile.profileId.isSome,
-    profileId: if profile.profileId.isSome: profile.profileId.get else: "",
-    profileHash: profile.profileHash,
+    # THE WIRE KEEPS ITS FIELD NAMES (schema 12): `profile_id` and
+    # `profile_hash` both carry the hardware identity, which is its own
+    # content address, and the host travels beside it as before.
+    profileIdPresent: profile.hardwareId.isSome,
+    profileId: profile.hardwareId.get(""),
+    profileHash: profile.hardwareId.get(""),
     cpuModel: profile.cpuModel,
     logicalCores: uint64(max(0'i64, profile.logicalCores)))
 
@@ -3671,10 +4675,17 @@ proc sizingAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
   for id in daemon.sessions.keys:
     if daemon.observationRunIds.hasKey(id):
       openRuns.incl(daemon.observationRunIds[id])
+  # A PROFILE OR A SIZING ANSWER IS AN AGGREGATE over every owner's runs
+  # and widens for any participant. AN EXPORT IS ROWS: widened, it returns
+  # another owner's runs only to a host administrator (`host_administrator`)
+  # and the caller's own to everybody else.
+  let allUsers = msg.allUsers and (msg.what != swExport or
+    context.peer.peerIsHostAdministrator(daemonOwnerId()))
   let query = SizingQuery(project: msg.project, entryPoint: msg.entryPoint,
-    sinceUnixMillis: max(0'i64, now - since), allUsers: msg.allUsers,
+    sinceUnixMillis: max(0'i64, now - since), allUsers: allUsers,
     ownerUid: statsOwnerUid(context), allProfiles: msg.allProfiles,
-    currentProfile: daemon.observationProfileId, openRunIds: openRuns)
+    currentProfile: sizingProfile(daemon.observationHostId,
+      daemon.observationHardwareId), openRunIds: openRuns)
   let hostWrite =
     if daemon.config.writeBytesPerSec > 0: some(daemon.config.writeBytesPerSec)
     else: none(int64)
@@ -3705,7 +4716,8 @@ proc sizingAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
     let ambient = daemon.observationStore.readAmbientPoints(runs,
       ambientTruncated)
     let figures = computeSizing(runs, ambient, cpus, q,
-      daemon.observationProfileId, msg.allProfiles)
+      sizingProfile(daemon.observationHostId, daemon.observationHardwareId),
+      msg.allProfiles)
     let status =
       if not capture: sasCaptureOff
       elif figures.exclusions[exIncluded] == 0: sasNoRuns
@@ -3778,9 +4790,9 @@ proc statsAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
   ## one is honoured but never merged: the store layer returns one
   ## distribution per profile and nothing here folds them together.
   let span = request.span.toStore
-  let profileId =
-    if daemon.observationProfileId.len > 0:
-      some(daemon.observationProfileId)
+  let hardwareId =
+    if daemon.observationHardwareId.len > 0:
+      some(daemon.observationHardwareId)
     else:
       none(string)
   # A query must see what the daemon has already recorded. The observation
@@ -3816,7 +4828,7 @@ proc statsAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
     # accounts build the same tree. `estimateFor` takes no uid at all, so
     # this cannot be got wrong by passing one.
     let answer = daemon.observationStore.estimateFor(
-      request.statsKey, span, profileId)
+      request.statsKey, span, daemon.observationHostId, hardwareId)
     result.scopeApplied = statsScopeWireHost
     result.ownerUidPresent = false
     result.knowledge = answer.knowledge.toWire
@@ -3833,14 +4845,28 @@ proc statsAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
   of statsSubjectExecutions, statsSubjectRanking, statsSubjectExtensionRows,
       statsSubjectExport:
     let owner = statsOwnerUid(context)
+    # A PARTICIPANT'S WIDENED QUERY RETURNS AGGREGATES ONLY. A ranking is an
+    # aggregate per key and widens to the whole host; execution rows,
+    # extension rows and an export of another owner go only to that owner
+    # or to a host administrator (`host_administrator`). For anybody else
+    # those subjects stay scoped to the caller's own rows, and the answer
+    # says so through `scopeApplied` rather than refusing: the caller still
+    # gets every row it may see.
+    var scope = request.scope
+    if scope == statsScopeWireHost and
+        request.subject != statsSubjectRanking and
+        not context.peer.peerIsHostAdministrator(daemonOwnerId()):
+      scope = statsScopeWireOwner
+    result.scopeApplied = scope
     let query = RowQuery(
       statsKey: request.statsKey,
-      scope: request.scope.toStore,
+      scope: scope.toStore,
       ownerUid: owner,
       span: span,
-      profileId: profileId,
+      hostId: daemon.observationHostId,
+      hardwareId: hardwareId,
       limit: int(request.limit))
-    if request.scope == statsScopeWireOwner and owner.isSome:
+    if scope == statsScopeWireOwner and owner.isSome:
       result.ownerUidPresent = true
       result.ownerUid = uint64(owner.get)
     if request.subject == statsSubjectExport:
@@ -3870,7 +4896,7 @@ proc statsAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
       if result.extensionRows.len > 0:
         result.knowledge = statsKnowledgeWireKnown
     elif request.subject == statsSubjectExtensionRows:
-      # THE PAYLOAD PASSES THROUGH UNINTERPRETED (OS-5). The extension and
+      # THE PAYLOAD PASSES THROUGH UNINTERPRETED. The extension and
       # its columns are named by the CALLER; the daemon checks nothing
       # about what they mean, and the scope rules that decided which
       # executions are visible are the same ones applied above -- an
@@ -3919,30 +4945,32 @@ proc statsAnswer(daemon: var RunQuotaDaemon; context: ConnectionContext;
           maxDurationMillis: nonNegative(entry.maxDurationMillis)))
       if result.rankings.len > 0:
         result.knowledge = statsKnowledgeWireKnown
-    if request.scope == statsScopeWireOwner and owner.isNone:
+    if scope == statsScopeWireOwner and owner.isNone:
       result.diagnostic = diagnostic(diagDenied,
         "the transport did not report peer credentials",
         "a uid-scoped query is answered empty rather than widened")
 
 proc inspectionJson(daemon: var RunQuotaDaemon;
-    request: InspectionRequestMessage): string =
+    request: InspectionRequestMessage; viewer: Viewer): string =
+  ## ``viewer`` is the caller (`host_administrator`): another owner's
+  ## sessions, groups and leases are shown to it by capacity only.
   case request.subject
   of "sessions":
-    daemon.sessionsJson()
+    daemon.sessionsJson(viewer)
   of "observations":
     daemon.observationsJson()
   of "leases":
-    daemon.leasesJson()
+    daemon.leasesJson(viewer)
   of "explain":
-    daemon.leasesJson(request.sessionId)
+    daemon.leasesJson(viewer, request.sessionId)
   of "status":
-    daemon.statusJson()
+    daemon.statusJson(viewer)
   of "estimates":
-    daemon.estimatesJson()
+    daemon.estimatesJson(viewer)
   of "pressure":
     daemon.pressureJson()
   of "topology":
-    daemon.topologyJson()
+    daemon.topologyJson(viewer)
   else:
     "{\"error\":\"unknown inspection subject\"}"
 
@@ -3954,6 +4982,35 @@ proc observeHelloPeer*(connection: LocalConnection): HelloPeer =
   HelloPeer(identity: identity, ownerName: observePeerOwner(identity).name,
             namespaces: observePeerNamespaces(identity))
 
+proc recordOwedOwner(daemon: var RunQuotaDaemon; ownerId: int64) =
+  ## Queues the ``users`` row still owed for ``ownerId`` (``owners.pending``),
+  ## if any. Called when capture comes on, for every owner seen before it,
+  ## and AHEAD OF every row that names an owner: a connection whose Hello
+  ## was answered while capture was off -- the store still being verified --
+  ## has no other moment at which its owner's row would be written, and
+  ## without it every execution that connection finishes is refused by
+  ## ``executions_owner_is_a_user`` and lost with its whole batch.
+  ##
+  ## The row is enqueued before the caller's row and the writer drains
+  ## ``users`` first (``writer.nim``), so it is in the same batch or an
+  ## earlier one. A refusal at the door leaves the owner unrecorded, to be
+  ## tried again ahead of its next row.
+  if not daemon.observationCaptureEnabled:
+    return
+  # AN UPSERT THE WRITER GAVE UP ON was counted recorded when it was queued.
+  # A batch that rolls back requeues its upserts itself (`writer.nim`,
+  # `requeueOwnersLocked`); only one that failed every attempt, or met a
+  # stopping writer, comes back here, and its owner is owed a row again.
+  for abandoned in takeAbandonedOwners():
+    daemon.owners.unconfirm(abandoned)
+  let owed = daemon.owners.pending(ownerId, unixMillisNow())
+  if owed.statement.len > 0 and enqueueUserRecord(owed.statement, ownerId):
+    daemon.owners.confirm(owed.principal, owed.name)
+
+proc recordOwedOwner(daemon: var RunQuotaDaemon; ownerId: Option[int64]) =
+  if ownerId.isSome:
+    daemon.recordOwedOwner(ownerId.get)
+
 proc noteOwner(daemon: var RunQuotaDaemon; principal: OwnerPrincipal;
                name: Option[string]): string =
   ## Records a connecting principal in ``users``, from PEER CREDENTIALS, by
@@ -3963,7 +5020,8 @@ proc noteOwner(daemon: var RunQuotaDaemon; principal: OwnerPrincipal;
     daemon.observationCaptureEnabled())
   if decision.refusal.len > 0:
     return decision.refusal
-  if decision.statement.len > 0 and enqueueUserRecord(decision.statement):
+  if decision.statement.len > 0 and
+      enqueueUserRecord(decision.statement, principal.ownerId):
     # QUEUED AHEAD OF every row this connection's leases can produce: the
     # writer drains `users` first (`writer.nim`), so an execution never
     # reaches the store before the owner it names.
@@ -4060,6 +5118,7 @@ proc handleHello(daemon: var RunQuotaDaemon; connection: var LocalConnection;
   effectiveCaps.hardMemoryLimitMode = memoryLimitAdvisory
   effectiveCaps.memoryPressureAvailable = daemon.configuredPressureAvailable()
   effectiveCaps.memoryPressureRequired = daemon.config.pressureRequired
+  let announcedMinor = announcedClientMinor(hello.desiredCapabilities)
   let helloOk = HelloOkMessage(
     selectedProtocolMajor: compatibility.selectedMajor,
     selectedProtocolMinor: compatibility.selectedMinor,
@@ -4069,7 +5128,11 @@ proc handleHello(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     flow: defaultFlowControlLimits(),
     # THE CONNECTION'S CLASS, on a class socket only: the shared socket's
     # answer stays the bytes a minor-12 client decodes.
-    connectionClass: context.socketClass
+    connectionClass: context.socketClass,
+    # THIS RUN, to a client that decodes it (`DaemonRunMinor`); an older
+    # client is sent the bytes above.
+    daemonRunId: daemon.runId,
+    sendDaemonRunId: announcedMinor >= DaemonRunMinor
   )
   connection.sendResponse(rqHelloOk, frame.header.requestId, encodeHelloOk(helloOk))
   context.supervisorProcessId = hello.processId
@@ -4083,7 +5146,7 @@ proc handleHello(daemon: var RunQuotaDaemon; connection: var LocalConnection;
   # WHAT THIS CLIENT DECODES, from its own announcement: a client that
   # announces nothing is older than the announcement and is sent the bytes
   # such a client expects.
-  context.clientMinor = announcedClientMinor(hello.desiredCapabilities)
+  context.clientMinor = announcedMinor
   true
 
 proc benchmarkPermitted(daemon: RunQuotaDaemon; sessionId: SessionId): bool =
@@ -4210,20 +5273,60 @@ proc resolveIoClass(daemon: RunQuotaDaemon; lease: var LeaseRow;
       estimate.learnedIoClass(daemon.config.ioHeavyRateBytes)
     lease.ioClassLearned = true
 
+proc learnedWidthRange(daemon: RunQuotaDaemon; sessionId: SessionId;
+                       commandStatsId: string; width: WidthRange;
+                       sentPreferred: var uint32): WidthRange =
+  ## THE LEARNED WIDTH AT INTAKE (`learned_width`). A request whose width
+  ## block marks its preferred width as the client's default gets the
+  ## command's learned width in its place, never below its minimum, before
+  ## it is judged or queued; everything after sees only the range returned.
+  ## The lookup is the in-memory learned row the memory figure is read from
+  ## (the session's scope, the command stats id), so admission reads no
+  ## durable storage, and the width is learned from the runs of the
+  ## session's own owner. `sentPreferred` is the width the client sent when
+  ## it was replaced by a different one, else 0. A malformed range, a
+  ## resizable one (whose width moves anyway, and which teaches none) and
+  ## one from an owner the transport did not identify are returned as sent.
+  result = width
+  sentPreferred = 0'u32
+  if not width.present or not width.preferredDefault or width.resizable or
+      commandStatsId.len == 0 or widthRefusal(width).len > 0 or
+      not daemon.sessions.hasKey(sessionId.value):
+    return
+  let session = daemon.sessions[sessionId.value]
+  let owner = ownerIdOf(session.peer)
+  if owner.isNone:
+    return
+  let key = estimateTableKey(session.sessionScope(), commandStatsId)
+  if not daemon.estimates.hasKey(key):
+    return
+  let learned = learnedWidth(daemon.estimates[key].widthHistory, owner.get)
+  let chosen = learned.preferredFor(width.minMilli, width.preferredMilli)
+  if chosen != width.preferredMilli:
+    result.preferredMilli = chosen
+    sentPreferred = width.preferredMilli
+
 proc recordWidth(daemon: var RunQuotaDaemon; id: uint64;
-                 width: WidthRange) =
+                 width: WidthRange; memoryPerSlot = 0'u64;
+                 sentPreferred = 0'u32) =
   ## Store a queued host lease's range. While queued its `resources.cpu`
   ## holds the preferred width; the grant narrows it to what fits. Its
   ## effective I/O class is resolved here too, from the same block's flags
-  ## (`resolveIoClass`).
+  ## (`resolveIoClass`). `memoryPerSlot` is `memoryPerSlotOf`'s figure; the
+  ## queued `resources.memory` is then the minimum width's.
   var lease = daemon.leases[id]
   daemon.resolveIoClass(lease, width)
+  if memoryPerSlot > 0'u64:
+    lease.memoryPerSlotBytes = memoryPerSlot
+    lease.memoryMinimumBytes = lease.resources.memory.value
   if width.present:
     lease.cpuMinMilli = width.minMilli
     lease.cpuPreferredMilli = width.preferredMilli
     lease.resizable = width.resizable
     lease.acceptsReclaimed = width.acceptsReclaimed
     lease.resources.cpu = milliCpu(width.preferredMilli)
+    lease.preferredWidthLearned = sentPreferred > 0'u32
+    lease.preferredWidthSentMilli = sentPreferred
   else:
     lease.cpuMinMilli = lease.resources.cpu.value
     lease.cpuPreferredMilli = lease.resources.cpu.value
@@ -4232,7 +5335,8 @@ proc recordWidth(daemon: var RunQuotaDaemon; id: uint64;
 
 proc effectiveResources(daemon: RunQuotaDaemon; sessionId: SessionId;
                         commandStatsId: string; requested: ResourceVector;
-                        estimate: ClientEstimate): ResourceVector =
+                        estimate: ClientEstimate; expected: ExpectedMemory;
+                        expectedApplied: var bool): ResourceVector =
   ## What admission actually reserves for a request.
   ##
   ## TWO BRANCHES, AND WHICH ONE FIRES IS DECIDED BY ONE FACT: whether the
@@ -4256,16 +5360,38 @@ proc effectiveResources(daemon: RunQuotaDaemon; sessionId: SessionId;
   ## by a zero sentinel, because zero is a legitimate estimate and because
   ## "none was supplied" has to be a statable fact for the rule above to
   ## be a rule at all.
+  ##
+  ## THE EXPECTED PEAK (`ExpectedMemoryMinor`) is a hint for the second
+  ## branch only, and only while the command has NO LEARNED MEMORY FIGURE
+  ## (no row, or a row whose figure is still zero, in the session's scope;
+  ## a request with no command stats id has no key and so never has one).
+  ## Then the effective memory is the larger of the reservation and the
+  ## hint, and ``expectedApplied`` says whether the hint was the larger.
+  ## Once a learned figure exists the hint plays no part, whether it is
+  ## larger or smaller than that figure: RunQuota trusts its own
+  ## measurements over a client's expectation, and this is what keeps a
+  ## hint from lowering or inflating a learned figure. Unlike the learned
+  ## figure it is not capped at the machine budget: like an estimate it is
+  ## the client's own statement, and one no machine can hold is refused by
+  ## `possible`, which names the amounts.
   result = requested
+  expectedApplied = false
   if estimate.supplied:
     result.memory = bytes(estimate.memoryBytes)
     return
-  if commandStatsId.len == 0 or not daemon.sessions.hasKey(sessionId.value):
+  var learned = 0'u64
+  if commandStatsId.len > 0 and daemon.sessions.hasKey(sessionId.value):
+    let scope = daemon.sessions[sessionId.value].sessionScope()
+    let key = estimateTableKey(scope, commandStatsId)
+    if daemon.estimates.hasKey(key):
+      learned = daemon.estimates[key].conservativeMemoryBytes
+  if learned == 0'u64:
+    # No history: the hint, when it is larger than the reservation.
+    if expected.present and expected.bytes > result.memory.value:
+      result.memory = bytes(expected.bytes)
+      expectedApplied = true
     return
-  let scope = daemon.sessions[sessionId.value].sessionScope()
-  let key = estimateTableKey(scope, commandStatsId)
-  if daemon.estimates.hasKey(key):
-    var learned = daemon.estimates[key].conservativeMemoryBytes
+  block:
     # A learned figure is capped at the target machine's memory budget. The
     # estimate only ratchets upward (see `updateEstimateFromFinish`), so one
     # inflated sample — an OOM doubling, or a peak that absorbed another
@@ -4283,20 +5409,46 @@ proc effectiveResources(daemon: RunQuotaDaemon; sessionId: SessionId;
     if learned > result.memory.value:
       result.memory = bytes(learned)
 
-proc aggregatePayload(storePath, statsKey: string;
-                      profileId: Option[string]): PublishedEstimate =
+proc effectiveResources(daemon: RunQuotaDaemon; sessionId: SessionId;
+                        commandStatsId: string; requested: ResourceVector;
+                        estimate: ClientEstimate): ResourceVector =
+  ## `effectiveResources` for a request that sent no expected peak.
+  var applied = false
+  daemon.effectiveResources(sessionId, commandStatsId, requested, estimate,
+    ExpectedMemory(), applied)
+
+proc recordExpectedMemory(daemon: var RunQuotaDaemon; id: uint64;
+                          expected: ExpectedMemory; applied: bool) =
+  ## Keep a queued lease's expected peak, and whether it decided the
+  ## effective memory, for the lease's inspection entry (`runquota leases
+  ## --json`, `runquota explain`).
+  if expected.present:
+    daemon.leases[id].expectedMemoryBytes = expected.bytes
+  daemon.leases[id].expectedMemoryApplied = applied
+
+proc aggregatePayload(storePath, statsKey, hostId: string;
+                      hardwareId: Option[string]): PublishedEstimate =
   ## THE PUBLISHED FIGURE IS THE ONE THE SOCKET ANSWERS WITH, deliberately
-  ## and to the byte: ``estimateForAt`` delegates to ``estimateFor``, the
-  ## same call ``statsAnswer`` makes for ``statsSubjectDistribution``, over
-  ## the same rows, for the same profile. That equality is what makes the
-  ## table a CACHE — a miss costs a round trip and changes no number — and
-  ## it is what ``t_stats_table_cache_control.nim`` measures with the table
-  ## emptied. Publishing some other, better figure here would be the moment
-  ## the table quietly became a second source of truth.
+  ## and to the byte: the ``sampleCount`` and ``peakRssBytesMax`` that
+  ## ``estimateFor`` (the call ``statsAnswer`` makes for
+  ## ``statsSubjectDistribution``) computes over the same rows, for the same
+  ## profile. That equality is what makes the table a CACHE — a miss costs a
+  ## round trip and changes no number — and it is what
+  ## ``t_stats_table_cache_control.nim`` measures with the table emptied.
+  ## Publishing some other, better figure here would be the moment the table
+  ## quietly became a second source of truth.
+  ##
+  ## FROM THE FOLD, NOT FROM A RE-READ OF THE HISTORY. This used
+  ## to call ``estimateFor`` itself, which reads and sorts every row of the
+  ## key, so every publication cost time proportional to the key's history
+  ## and capture's cost grew with each build. The two figures are a count
+  ## and a maximum, so ``aggregate_fold`` keeps them exactly: seeded from
+  ## the store once per key, then updated from each committed row.
+  ## ``t_publication_folds_instead_of_rereading`` pins both the equality
+  ## and the single read.
   ##
   ## PATH-ADDRESSED because the caller is a background thread and the
   ## ``ObservationStore`` ref belongs to whoever holds the daemon lock.
-  let answer = estimateForAt(storePath, statsKey, spanSingleProfile, profileId)
   result = PublishedEstimate(
     statsKey: statsKey,
     knowledge: statsTableUnknown,
@@ -4304,13 +5456,16 @@ proc aggregatePayload(storePath, statsKey: string;
     recentPeakBytes: 0'u64,
     sampleCount: 0'u64,
     updatedUnixMillis: nowUnixMillis())
-  for entry in answer.distributions:
-    if entry.knowledge == statsKnown:
-      result.knowledge = statsTableKnown
-      result.memoryBytes = uint64(max(0'i64, entry.peakRssBytesMax))
-      result.recentPeakBytes = result.memoryBytes
-      result.sampleCount = uint64(max(0'i64, entry.sampleCount))
-      break
+  # No hardware: `estimateFor` reads `hardware_id is null` and also
+  # `is not null`, so it answers nothing, and neither does this.
+  if storePath.len == 0 or hostId.len == 0 or hardwareId.isNone:
+    return
+  let fold = foldedAggregate(storePath, statsKey, hostId, hardwareId.get)
+  if fold.ok and fold.count > 0:
+    result.knowledge = statsTableKnown
+    result.memoryBytes = uint64(max(0'i64, fold.maxPeak))
+    result.recentPeakBytes = result.memoryBytes
+    result.sampleCount = uint64(fold.count)
 
 proc clientInt64(value: uint64): int64 =
   ## A client-sent unsigned figure as a store integer, SATURATING at
@@ -4328,9 +5483,13 @@ proc finishPeakMemoryBytes(finish: LeaseFinishedMessage): uint64 =
   max(finish.peakMemoryBytes, finish.totals.maxRssBytes)
 
 proc updateEstimateFromFinish(daemon: var RunQuotaDaemon; lease: LeaseRow;
-                              finish: LeaseFinishedMessage) =
+                              finish: LeaseFinishedMessage;
+                              freeAboveGrant: bool) =
   ## Fold a finish into its command's learned row (`memory_caps.learnFromFinish`
   ## holds the rules, including what a cap breach and an OOM kill teach).
+  ## `freeAboveGrant` is whether the CPU free to the run stayed above its
+  ## grant (`finishFreeAboveGrant`): the learned width takes a run as having
+  ## left room unused only then.
   ##
   ## THE OBSERVED PEAK includes the tree peak of the finish's memory-cap
   ## block when it has one: that figure is the cap mechanism's own
@@ -4358,9 +5517,26 @@ proc updateEstimateFromFinish(daemon: var RunQuotaDaemon; lease: LeaseRow;
   let key = estimateTableKey(scope, lease.commandStatsId)
   var row = daemon.estimates.getOrDefault(key, LearnedEstimateRow(
     scope: scope, commandStatsId: lease.commandStatsId))
-  if not row.learnFromFinish(clamped, observed,
-      uint64(clientInt64(lease.resources.memory.value)), nowUnixMillis()):
+  let taughtMemory = row.learnFromFinish(clamped, observed,
+    uint64(clientInt64(lease.resources.memory.value)), nowUnixMillis(),
+    daemon.sessions[lease.sessionId.value].name)
+  # THE WIDTH THE RUN USED (`learned_width`): its CPU profile's peak beside
+  # the width it was granted, under the owner whose run it was. Only a
+  # SUCCESSFUL run of a HOST lease that is NOT RESIZABLE, from an owner the
+  # transport identified: a sub-lease's width comes from its parent and is
+  # never replaced by a learned one; a resizable lease's width moves while
+  # it runs, so its grant is not the room the run had; and a run that
+  # failed, was interrupted or was killed peaked at whatever it reached
+  # before it ended. A run without CPU free above its grant, or unjudged, is
+  # recorded, and shows no room left unused (`learned_width`).
+  let widthOwner = ownerIdOf(lease.peer)
+  let taughtWidth = lease.parentLeaseId == 0'u64 and not lease.resizable and
+    finish.finish.kind == lfSucceeded and widthOwner.isSome and
+    row.widthHistory.noteWidth(profilePeakMilli(finish.cpuProfile),
+      lease.grantCpuMilli, widthOwner.get, freeAboveGrant)
+  if not (taughtMemory or taughtWidth):
     return
+  row.taughtBy.addOwner(ownerIdOf(lease.peer))
   daemon.estimates[key] = row
   daemon.estimateScopes.incl(scope)
   # Queued on every finish; the store's writer decides how soon it reaches
@@ -4376,13 +5552,18 @@ proc leaseMemoryCap(daemon: RunQuotaDaemon; lease: LeaseRow;
   ##
   ## M is the command's largest successful peak in the SESSION's scope, the
   ## same row admission reads; D is the declaration, which is the command's
-  ## whatever launcher runs it (`DeclarationScope`).
+  ## whatever launcher runs it (`DeclarationScope`). A lease whose request
+  ## said its peak depends on state outside the command is never capped
+  ## from M (`LeaseRow.stateDependentPeak`).
   if lease.parentLeaseId != 0'u64 or lease.resources.memory.value == 0'u64:
     return GrantMemoryCap(known: false)
   var machine: MachineCapacity
   if not daemon.machineFor(lease.resources.resolvedMachineId(), machine):
     return GrantMemoryCap(known: false)
   var maxPeak = 0'u64
+  var maxPeakAt = 0'u64
+  var maxPeakSession = ""
+  var finishes = 0'u32
   var declared = 0'u64
   if lease.commandStatsId.len > 0:
     if daemon.sessions.hasKey(lease.sessionId.value):
@@ -4391,21 +5572,39 @@ proc leaseMemoryCap(daemon: RunQuotaDaemon; lease: LeaseRow;
         lease.commandStatsId)
       if daemon.estimates.hasKey(key):
         maxPeak = daemon.estimates[key].maxObservedPeakBytes
+        maxPeakAt = daemon.estimates[key].maxPeakUnixMillis
+        maxPeakSession = daemon.estimates[key].maxPeakSession
+        finishes = daemon.estimates[key].sampleCount
     let declaration = estimateTableKey(DeclarationScope, lease.commandStatsId)
     if daemon.estimates.hasKey(declaration):
       declared = daemon.estimates[declaration].declaredCapBytes
   grantMemoryCap(maxPeak, declared, machine.memoryBytes.value,
-    othersMemoryBytes, daemon.config.memoryCapFactorMilli)
+    othersMemoryBytes, daemon.config.memoryCapFactorMilli, finishes,
+    maxPeakAt, maxPeakSession, lease.stateDependentPeak)
 
-proc machineMemoryHeld(daemon: RunQuotaDaemon; lease: LeaseRow): uint64 =
-  ## What the leases holding memory on `lease`'s machine charge to its
-  ## ledger now: granted, starting or running, any user. The USAGE figure,
-  ## not the class reservations: it is what admission has granted, which is
-  ## what the free budget is free of.
+proc memoryKeptFromLease(daemon: RunQuotaDaemon; lease: LeaseRow): uint64 =
+  ## *H* of the memory cap (`memory_caps.grantMemoryCap`): what admission
+  ## keeps from `lease` on its machine now, the figure `fitsNow` judged it
+  ## against.
+  ##
+  ## * The memory the OTHER leases on that machine charge to its ledger:
+  ##   granted, starting or running, any user. Read before `lease` itself is
+  ##   charged, so it is every other lease's.
+  ## * Plus the reserved memory of every class other than `lease`'s own that
+  ##   the class does not hold (`protectedFrom`). Reserved memory is never
+  ##   lent, so admission could never grant it to `lease`, and a `budget`
+  ##   cap that left it in would let a first-run lease outside the class
+  ##   grow into what the class was promised. What a class holds is already
+  ##   in the ledger figure, so only the unheld part is added. Reservations
+  ##   apply to the `local` machine only, as in `fits`.
   var machine: MachineCapacity
   if not daemon.machineFor(lease.resources.resolvedMachineId(), machine):
     return 0'u64
-  daemon.machineUsage.getOrDefault(machine.id, MachineUsage()).memory
+  result = daemon.machineUsage.getOrDefault(machine.id, MachineUsage()).memory
+  if machine.id == DefaultMachineId:
+    var protectedCpu, protectedMemory: uint64
+    daemon.protectedFrom(lease.className, protectedCpu, protectedMemory)
+    result += protectedMemory
 
 proc growthExpectation(daemon: RunQuotaDaemon;
                        commandStatsId: string): GrowthExpectationMessage =
@@ -4432,6 +5631,10 @@ proc growthExpectation(daemon: RunQuotaDaemon;
     if not daemon.estimates.hasKey(key):
       continue
     let row = daemon.estimates[key]
+    # A ROW TAUGHT ONLY A WIDTH (`learned_width`) holds no memory figure:
+    # every finish that teaches memory counts in `sampleCount`.
+    if row.sampleCount == 0'u32:
+      continue
     result.found = true
     result.maxObservedPeakBytes = max(result.maxObservedPeakBytes,
       row.maxObservedPeakBytes)
@@ -4442,28 +5645,18 @@ proc growthExpectation(daemon: RunQuotaDaemon;
       result.lastBreachPeakBytes = row.lastBreachPeakBytes
       result.lastBreachUnixMillis = row.lastBreachUnixMillis
 
-proc foldCpuEstimateFromFinish(daemon: var RunQuotaDaemon; lease: LeaseRow;
-                               finish: LeaseFinishedMessage) =
-  ## Fold a finish's totals and CPU profile into its key's learned CPU
-  ## estimate (``cpu_shape``). Judged against the ambient samples the
-  ## sampler holds in memory for the run's window; the store is not read.
-  if lease.commandStatsId.len == 0 or not finish.totals.known:
-    return
-  if not daemon.sessions.hasKey(lease.sessionId.value):
-    return
-  let scope = daemon.sessions[lease.sessionId.value].sessionScope()
-  let key = estimateTableKey(scope, lease.commandStatsId)
-  let finishedAt = unixMillisNow()
-  var busyPct = 0.0
-  let samples = meanHostCpuBusyPct(
-    finishedAt - min(finishedAt, clientInt64(finish.totals.durationMillis)),
-    finishedAt, busyPct)
-  let verdict = contention(busyPct, samples, finish.totals.totalCpuMicros,
-    finish.totals.durationMillis, countProcessors(),
-    daemon.config.profileUncontendedPct)
+proc foldFinishAtGrant(daemon: var RunQuotaDaemon; key: string;
+                       lease: LeaseRow; finish: LeaseFinishedMessage;
+                       verdict: ContentionVerdict) =
+  ## Fold a judged finish into `key`'s estimate AT THE WIDTH THE LEASE WAS
+  ## GRANTED, as the execution row records it: a resizable lease's charge at
+  ## its finish is wherever its narrowing and widening left it, and a VM
+  ## lease's is the guest's last reported use, neither of which is the width
+  ## the run is learned at. Apart from the judgement (which reads the host's
+  ## ambient samples) so a test can hand it a verdict.
   var estimate = daemon.cpuEstimates.getOrDefault(key)
   estimate.fold(finish.totals, finish.cpuProfile,
-    lease.resources.cpu.value, verdict)
+    lease.grantCpuMilli, verdict)
   # THE I/O FIGURES, from the same finish, in memory with the rest of the
   # key's estimate: the rate from the totals every finish carries, the
   # wait share and the shape where the launcher took the series. They are
@@ -4472,17 +5665,151 @@ proc foldCpuEstimateFromFinish(daemon: var RunQuotaDaemon; lease: LeaseRow;
   estimate.foldIo(finish.totals, finish.sizing.io, finish.sizing.ioProfile)
   daemon.cpuEstimates[key] = estimate
 
+proc finishVerdict(daemon: RunQuotaDaemon;
+                   finish: LeaseFinishedMessage): ContentionVerdict =
+  ## Whether a run that has just finished was contended (`cpu_shape`),
+  ## judged against the ambient samples the sampler holds in memory for the
+  ## run's window; the store is not read. Unknown with no totals, and with
+  ## no sample in the window: capture off (the sampler runs only with it),
+  ## or a run shorter than one cadence.
+  if not finish.totals.known:
+    return cvUnknown
+  let finishedAt = unixMillisNow()
+  var busyPct = 0.0
+  let samples = meanHostCpuBusyPct(
+    finishedAt - min(finishedAt, clientInt64(finish.totals.durationMillis)),
+    finishedAt, busyPct)
+  contention(busyPct, samples, finish.totals.totalCpuMicros,
+    finish.totals.durationMillis, countProcessors(),
+    daemon.config.profileUncontendedPct)
+
+proc finishFreeAboveGrant(finish: LeaseFinishedMessage; grantMilli: uint32;
+                          finishedAt = unixMillisNow()): bool =
+  ## Whether the CPU free to a run that finished at `finishedAt` (Unix
+  ## milliseconds; now, for a finish being handled) stayed at least its
+  ## grant plus one slot (`learned_width.hadFreeAboveGrant`), judged against
+  ## the busiest of the ambient samples the sampler holds in memory for the
+  ## run's window, computed as `finishVerdict` computes it (each from its
+  ## own reading of the clock); the store is not read. False with no
+  ## totals, and with no sample in the window: capture off (the sampler runs
+  ## only with it), or a run shorter than one cadence.
+  if not finish.totals.known:
+    return false
+  var peakPct = 0.0
+  let samples = peakHostCpuBusyPct(
+    finishedAt - min(finishedAt, clientInt64(finish.totals.durationMillis)),
+    finishedAt, peakPct)
+  hadFreeAboveGrant(peakPct, samples, finish.totals.totalCpuMicros,
+    finish.totals.durationMillis, countProcessors(), grantMilli)
+
+proc foldCpuEstimateFromFinish(daemon: var RunQuotaDaemon; lease: LeaseRow;
+                               finish: LeaseFinishedMessage;
+                               verdict: ContentionVerdict) =
+  ## Fold a finish's totals and CPU profile into its key's learned CPU
+  ## estimate (``cpu_shape``), with the run's `verdict` (`finishVerdict`).
+  if lease.commandStatsId.len == 0 or not finish.totals.known:
+    return
+  if not daemon.sessions.hasKey(lease.sessionId.value):
+    return
+  let scope = daemon.sessions[lease.sessionId.value].sessionScope()
+  let key = estimateTableKey(scope, lease.commandStatsId)
+  daemon.foldFinishAtGrant(key, lease, finish, verdict)
+  daemon.cpuEstimateTeachers.mgetOrPut(key, @[]).addOwner(
+    ownerIdOf(lease.peer))
+
+proc queueRunRow(daemon: var RunQuotaDaemon; row: RunRow) =
+  ## Queues a run's ``runs`` row, or keeps it OWED when the writer refuses
+  ## it at the door (a full queue, the allocator), to be offered again
+  ## ahead of the run's next row (``runRowQueued``). An owed row is counted
+  ## dropped once, when it is forgotten unwritten (``forgetOwedRun``), not at
+  ## every refusal: one that reaches the store in the end was never lost.
+  let statement = runInsertStatement(row)
+  if not enqueueRunStatement(statement, row.runId, countRefusal = false):
+    daemon.observationRunsOwed[row.runId] = statement
+
+proc forgetOwedRun(daemon: var RunQuotaDaemon; runId: string) =
+  ## The run is over, and a row still owed for it never will be written:
+  ## counted dropped, daemon-wide, once.
+  if daemon.observationRunsOwed.hasKey(runId):
+    daemon.observationRunsOwed.del(runId)
+    noteObservationsDropped()
+
+proc runIsOpen(daemon: RunQuotaDaemon; runId: string): bool =
+  for open in daemon.observationRunIds.values:
+    if open == runId:
+      return true
+  false
+
+proc runRowQueued(daemon: var RunQuotaDaemon; runId: string): bool =
+  ## Whether ``runId``'s ``runs`` row is queued or written, so a row that
+  ## names the run may be queued after it. Called AHEAD OF every such row.
+  ##
+  ## A PREREQUISITE COUNTS AS RECORDED ONLY ONCE ITS BATCH HAS COMMITTED
+  ## (`docs/database.md`, "users" and "Two writers"). A row the writer
+  ## refused at the door is owed here; one it gave up after its batches
+  ## rolled back comes back through ``takeAbandonedRuns`` and is owed again
+  ## if its run is still open. An owed row is offered again now, ahead of
+  ## the caller's row; the writer drains ``runs`` ahead of ``executions``,
+  ## so the run is in the same batch as that row or an earlier one. False
+  ## means the row is still owed, and the caller must not queue a row that
+  ## names it: the store would refuse it and take its batch down with it.
+  for abandoned in takeAbandonedRuns():
+    # THE CALLER'S OWN RUN IS OPEN BY DEFINITION: it is about to queue a row
+    # that names it. That is not the same test as ``runIsOpen`` for a
+    # standalone client's flush (``captureDeferredBatch``), whose run has no
+    # session and so no entry in ``observationRunIds``. Without this, a
+    # flush whose row the writer gave up on mid-loop would count the row
+    # dropped, find it not owed, and queue the flush's remaining records
+    # under a run the store has no row for.
+    if abandoned.runId == runId or daemon.runIsOpen(abandoned.runId):
+      daemon.observationRunsOwed[abandoned.runId] = abandoned.statement
+    else:
+      # Its run has ended: nothing will name it again.
+      noteObservationsDropped()
+  if not daemon.observationRunsOwed.hasKey(runId):
+    return true
+  # ITS OWNER'S `users` ROW FIRST: a run row is owed because a batch was
+  # refused or rolled back, and the owner's row may have been lost with it.
+  daemon.recordOwedOwner(daemon.observationRunOwners.getOrDefault(runId))
+  if enqueueRunStatement(daemon.observationRunsOwed[runId], runId,
+      countRefusal = false):
+    daemon.observationRunsOwed.del(runId)
+    return true
+  false
+
 proc openObservationRun(daemon: var RunQuotaDaemon; session: SessionRow) =
   ## One ``runs`` row per registered session. The row is written once, at
   ## registration, and never updated: ``finished_at`` and ``exit_status``
   ## stay NULL until the protocol carries client-declared run boundaries
-  ## (M13). NULL says "not declared"; a zero would have claimed a
+  ## over the socket. NULL says "not declared"; a zero would have claimed a
   ## measurement nobody made.
+  ##
+  ## ``complete`` and 0 drops say what is known NOW, which is that nothing
+  ## has been lost yet. What the run loses later is written in its end
+  ## record when the session ends (``endObservationRun``), and a run's
+  ## verdict is the two rows read together.
   if not daemon.observationCaptureEnabled:
     return
+  # THE OWNER'S `users` ROW GOES FIRST: `runs_owner_is_a_user` aborts a run
+  # naming an owner with no row -- taking the whole writer batch, every
+  # user's rows in it, with it. The row may be owed for two reasons: the
+  # Hello was answered while capture was off (the store still being
+  # verified), or the writer gave up on the upsert it queued then. A
+  # principal the ledger refuses (an id collision) is recorded as no owner
+  # rather than the colliding one; otherwise `recordOwedOwner` queues
+  # whatever is owed, abandoned rows included, ahead of the run row.
+  var owner = ownerIdOf(session.peer)
+  let principal = ownerPrincipalOf(session.peer)
+  if principal.isSome and
+      daemon.noteOwner(principal.get, none(string)).len > 0:
+    owner = none(int64)
+  daemon.recordOwedOwner(owner)
   let runId = opaqueId("run-")
   daemon.observationRunIds[session.id.value] = runId
-  discard enqueueRunRow(RunRow(
+  daemon.observationRunOwners[runId] = owner
+  # NOT DISCARDED WHEN THE QUEUE REFUSES IT: owed, and offered again ahead
+  # of the run's next row (`runRowQueued`).
+  daemon.queueRunRow(RunRow(
     runId: runId,
     hostId: daemon.observationHostId,
     tool: session.name,
@@ -4503,8 +5830,63 @@ proc openObservationRun(daemon: var RunQuotaDaemon; session: SessionRow) =
       if session.project.len > 0: some(session.project) else: none(string),
     entryPoint:
       if session.entryPoint.len > 0: some(session.entryPoint)
-      else: none(string)
+      else: none(string),
+    # THE SESSION'S OWNER, FROM PEER CREDENTIALS (schema 11), so a run with
+    # no executions is still its owner's: sizing scopes candidate runs by
+    # it. Its `users` row is queued ahead of this one (above).
+    ownerUid: owner
   ))
+
+proc noteRunLoss(daemon: var RunQuotaDaemon; sessionId: uint64;
+                 count = 1'i64) =
+  ## Charge ``count`` lost observations to the run of ``sessionId``. A
+  ## session with no run (capture off, or registered before it came on)
+  ## has nothing to charge.
+  if count <= 0 or not daemon.observationRunIds.hasKey(sessionId):
+    return
+  daemon.observationRunLosses[sessionId] =
+    daemon.observationRunLosses.getOrDefault(sessionId, 0'i64) + count
+
+proc noteLostExecution(daemon: var RunQuotaDaemon; lease: LeaseRow) =
+  ## ``lease`` started an execution that will produce no row: its
+  ## ``LeaseFinished`` was refused, or it is leaving the live set without
+  ## one (released, or reclaimed with its client). Charged to the lease's
+  ## run ONCE, however many of those happen to the same lease -- the refused
+  ## frame leaves the lease running, and the release or reclaim that
+  ## follows is the same lost execution. A lease that never started ran
+  ## nothing, and a finished one has its row.
+  if lease.state notin {leaseStateStarting, leaseStateRunning}:
+    return
+  if daemon.observationLostLeases.containsOrIncl(lease.id.value):
+    return
+  daemon.noteRunLoss(lease.sessionId.value)
+
+proc endObservationRun(daemon: var RunQuotaDaemon; sessionId: uint64) =
+  ## THE RUN OF ``sessionId`` HAS ENDED: queue its END RECORD.
+  ##
+  ## The ``runs`` row was written at registration and is immutable, so this
+  ## is where what the run lost goes (``run_ends``): the losses this daemon
+  ## charged to the session, to which the writer adds the rows it lost with
+  ## a rolled-back batch. Called when
+  ## the session closes and when it is reclaimed because its client went
+  ## away -- every end the daemon sees. Nothing of the session can be
+  ## recorded after it, so the session's run is forgotten here, and a second
+  ## call does nothing.
+  if not daemon.observationRunIds.hasKey(sessionId):
+    return
+  let runId = daemon.observationRunIds[sessionId]
+  # A RUN THAT IS STILL OWED ITS ROW gets one last offer, so a run whose
+  # row was refused and that recorded nothing since is still in the store
+  # ahead of its end record. Owed after that, it is forgotten with the run:
+  # its end record is then a no-op (`runEndInsertStatement`).
+  discard daemon.runRowQueued(runId)
+  daemon.forgetOwedRun(runId)
+  daemon.observationRunOwners.del(runId)
+  let losses = daemon.observationRunLosses.getOrDefault(sessionId, 0'i64)
+  daemon.observationRunIds.del(sessionId)
+  daemon.observationRunLosses.del(sessionId)
+  discard enqueueRunEnd(daemon.observationHostId, runId, unixMillisNow(),
+    losses)
 
 proc selfReportExecutionKey(id: LeaseId): string =
   ## The live-set key for one lease's in-flight figures.
@@ -4525,7 +5907,7 @@ proc applyLeaseObservation(daemon: var RunQuotaDaemon;
   ## NOTHING IS APPLIED UNTIL EVERY CHECK HAS PASSED. The order below is
   ## checks first, single mutation last, and it is not stylistic: a
   ## half-applied report is a row that describes no moment — the exact
-  ## defect M11 spent a rewrite removing from the sampler — and "reject
+  ## defect the ambient-sampler work spent a rewrite removing from the sampler — and "reject
   ## the rest of the message" is no help once the CPU figure is already in
   ## the live set.
   ##
@@ -4612,7 +5994,7 @@ proc observationTermination*(finish: LeaseFinish): Termination =
 
 const MaxRememberedExecutions = 4096
   ## How many finished leases keep their execution id available for an
-  ## extension row (M17). Large enough that a client sending its rows at
+  ## extension row. Large enough that a client sending its rows at
   ## the END of a build -- which is when a build system knows the output
   ## sizes and evidence counts -- still finds them, small enough that a
   ## client which never sends any costs a bounded amount.
@@ -4620,27 +6002,39 @@ const MaxRememberedExecutions = 4096
 proc afterExecutionIds(daemon: RunQuotaDaemon; lease: LeaseRow;
                        sizing: FinishSizing): Option[seq[string]] =
   ## The client's `after` list (lease ids of its own session) as the
-  ## execution ids this daemon recorded for those leases. A lease of
-  ## another session, one that never finished, or one evicted from
-  ## ``observationExecutionIds`` is dropped: the list may only name
-  ## executions of the same run, and the daemon cannot vouch for one it no
-  ## longer remembers. Declared-but-empty stays declared (``some(@[])``).
+  ## execution ids this daemon recorded for those leases.
+  ## Declared-but-empty stays declared (``some(@[])``).
+  ##
+  ## A LIST WITH ONE ID THIS DAEMON CANNOT TRANSLATE IS NOT DECLARED AT ALL
+  ## (``none``, stored NULL): a lease of another session, one that never
+  ## finished, or one evicted from ``observationExecutionIds``. Dropping
+  ## only that id used to store the rest as the declared list, and the
+  ## sizing replay then made the execution ready when the remaining
+  ## prerequisites finished -- possibly before the dropped one, so the
+  ## replayed peak and makespan were computed for a dependency graph the
+  ## build did not have, with nothing recording that an edge was lost. With
+  ## no list the replay falls back to its positional order, which keeps
+  ## every earlier execution ahead of this one.
   if not sizing.afterKnown:
     return none(seq[string])
   var ids: seq[string] = @[]
   for raw in sizing.afterLeases:
-    if daemon.observationExecutionIds.hasKey(raw):
-      let entry = daemon.observationExecutionIds[raw]
-      if entry.sessionId == lease.sessionId.value and
-          entry.executionId notin ids:
-        ids.add(entry.executionId)
+    if not daemon.observationExecutionIds.hasKey(raw):
+      return none(seq[string])
+    let entry = daemon.observationExecutionIds[raw]
+    if entry.sessionId != lease.sessionId.value:
+      return none(seq[string])
+    if entry.executionId notin ids:
+      ids.add(entry.executionId)
   some(ids)
 
 proc captureObservation(daemon: var RunQuotaDaemon; lease: LeaseRow;
-                        finish: LeaseFinishedMessage) =
+                        finish: LeaseFinishedMessage;
+                        task = none(TaskIdentity)) =
   ## Appends one immutable execution row. In-memory only: the enqueue takes
   ## an uncontended lock and returns, and a background thread does the IO
-  ## (OS-1). A dropped row is counted, never an error to the client.
+  ## so recording never blocks the work. A dropped row is counted, never
+  ## an error to the client.
   ##
   ## NOTHING HERE CHECKS THE FINISH AGAINST ITSELF ANY MORE, and that is
   ## the point of ``LeaseFinish`` rather than an omission. This proc used
@@ -4655,12 +6049,22 @@ proc captureObservation(daemon: var RunQuotaDaemon; lease: LeaseRow;
   ## THE REFUSAL DID NOT DISAPPEAR, IT MOVED TO THE FRAME. Bytes from a
   ## socket are outside the type system, so the check now lives where the
   ## bytes are read and what it catches is a MALFORMED FRAME -- see
-  ## ``leaseFinishFromWire``. The loss is still COUNTED (OS-2) in
+  ## ``leaseFinishFromWire``. The loss is still COUNTED in
   ## ``observationsContradictory`` and still readable through the
   ## ``observations`` inspection subject.
   if not daemon.observationCaptureEnabled:
     return
   if not daemon.observationRunIds.hasKey(lease.sessionId.value):
+    return
+  # THE RUN'S ROW FIRST, if it is still owed (`runRowQueued`). One that
+  # cannot be queued now leaves this execution unrecorded rather than
+  # refused by the store with every other row of its batch, and the loss is
+  # counted daemon-wide and charged to the run like any refusal at the
+  # door. Checked before the execution is remembered, so no extension row
+  # can name an execution that will not exist.
+  if not daemon.runRowQueued(daemon.observationRunIds[lease.sessionId.value]):
+    noteObservationsDropped()
+    daemon.noteRunLoss(lease.sessionId.value)
     return
   let finishedAt = unixMillisNow()
   let startedAt =
@@ -4677,16 +6081,18 @@ proc captureObservation(daemon: var RunQuotaDaemon; lease: LeaseRow;
     let evicted = daemon.observationExecutionOrder[0]
     daemon.observationExecutionOrder.delete(0)
     daemon.observationExecutionIds.del(evicted)
-  discard enqueueExecutionRow(ExecutionRow(
+  # THE OWNER'S ROW FIRST, if it is still owed; see `recordOwedOwner`.
+  daemon.recordOwedOwner(ownerIdOf(lease.peer))
+  let queued = enqueueExecutionRow(ExecutionRow(
     executionId: executionId,
     hostId: daemon.observationHostId,
-    # The profile current when this ran (OS-6). NULL only when detection
+    # The profile current when this ran. NULL only when detection
     # could not establish one: a wrong profile id would be worse than an
     # absent one, because an aggregate would then be reported against
     # hardware that was never measured.
-    hostProfileId:
-      if daemon.observationProfileId.len > 0:
-        some(daemon.observationProfileId)
+    hardwareId:
+      if daemon.observationHardwareId.len > 0:
+        some(daemon.observationHardwareId)
       else:
         none(string),
     runId: daemon.observationRunIds[lease.sessionId.value],
@@ -4738,7 +6144,9 @@ proc captureObservation(daemon: var RunQuotaDaemon; lease: LeaseRow;
     requestedAtUnixMillis:
       if lease.requestedAtUnixMillis > 0: some(lease.requestedAtUnixMillis)
       else: none(int64),
-    cpuGrantedMilli: some(int64(lease.resources.cpu.value)),
+    # The width it was GRANTED, not its charge at the finish: a resizable
+    # lease's narrowings and widenings are in its CPU profile.
+    cpuGrantedMilli: some(int64(lease.grantCpuMilli)),
     afterExecutionIds: daemon.afterExecutionIds(lease, finish.sizing),
     memoryProfileIntervalMillis:
       if finish.sizing.memoryProfile.present:
@@ -4750,8 +6158,18 @@ proc captureObservation(daemon: var RunQuotaDaemon; lease: LeaseRow;
       else: none(int64),
     ioWriteBytes:
       if finish.sizing.io.known: some(clientInt64(finish.sizing.io.writeBytes))
-      else: none(int64)
+      else: none(int64),
+    # THE TASK, AS DECLARED ON THE FINISHING CONNECTION. The store computes
+    # its id and queues the task's and its repository's insert-or-ignore in
+    # this row's own queue entry, so the row never depends on what the
+    # store already holds.
+    task: task
   ))
+  # REFUSED BY THE QUEUE: full, or capture inactive. The writer counts it
+  # daemon-wide; the run is charged here, because only this call knows
+  # whose execution it was.
+  if not queued:
+    daemon.noteRunLoss(lease.sessionId.value)
 
 proc ownsSession(context: ConnectionContext; sessionId: uint64): bool =
   for id in context.sessionIds:
@@ -4759,12 +6177,64 @@ proc ownsSession(context: ConnectionContext; sessionId: uint64): bool =
       return true
   false
 
+proc applyIdentityDeclaration(daemon: RunQuotaDaemon;
+                              context: var ConnectionContext;
+                              msg: DeclareIdentityMessage): bool =
+  ## Keeps one declared identity for this connection, or refuses it.
+  ##
+  ## THE DAEMON CHECKS WHAT IT CAN. The id must be the content address of
+  ## the content (``runquota_core/identity_ids``), a remote must be one
+  ## that canonicalizing again leaves unchanged (or ``local:`` and a commit
+  ## hash, or empty), and a task's kind and name must be within their
+  ## bounds. It cannot check which remote the client chose, or that a
+  ## ``local:`` hash is really the root; a client that chooses differently
+  ## splits one repository across two ids, in the visible direction.
+  ##
+  ## A TASK NEEDS ITS REPOSITORY DECLARED HERE FIRST: the store writes the
+  ## repository's row with the task's, and only content declared on this
+  ## connection is written. The same id with the same content changes
+  ## nothing; with other content it is refused (it cannot happen without a
+  ## hash collision or a client that lies about one of them).
+  if not context.ownsSession(msg.sessionId.value) or
+      not daemon.sessions.hasKey(msg.sessionId.value):
+    return false
+  let held = context.declaredRepositories.len + context.declaredTasks.len
+  case msg.kind
+  of ikRepository:
+    if not isCanonicalRemote(msg.canonicalRemote) or
+        repositoryId(msg.canonicalRemote) != msg.id:
+      return false
+    if context.declaredRepositories.hasKey(msg.id):
+      return context.declaredRepositories[msg.id] == msg.canonicalRemote
+    if held >= MaxDeclaredIdentitiesPerConnection:
+      return false
+    context.declaredRepositories[msg.id] = msg.canonicalRemote
+    true
+  of ikTask:
+    if not validTaskContent(msg.taskKind, msg.name) or
+        not context.declaredRepositories.hasKey(msg.repositoryId) or
+        taskId(msg.repositoryId, msg.taskKind, msg.name) != msg.id:
+      return false
+    let task: DeclaredTask = (repositoryId: msg.repositoryId,
+      kind: msg.taskKind, name: msg.name)
+    if context.declaredTasks.hasKey(msg.id):
+      return context.declaredTasks[msg.id] == task
+    if held >= MaxDeclaredIdentitiesPerConnection:
+      return false
+    context.declaredTasks[msg.id] = task
+    true
+
 proc toDeclaration(msg: DeclareExtensionMessage): ExtensionDeclaration =
   ExtensionDeclaration(
     extensionId: msg.extensionId,
     owner: msg.owner,
     schemaVersion: int64(msg.schemaVersion),
-    migrations: msg.migrations)
+    steps: msg.steps)
+
+proc declaresData(context: ConnectionContext): bool =
+  ## Whether this connection's declarations carry their ladder as data,
+  ## which is what its client announced (`ExtensionSchemaMinor`).
+  context.clientMinor >= ExtensionSchemaMinor
 
 var declarationLock: Lock
   ## Serializes the store half of every `DeclareExtension`, which runs
@@ -4804,15 +6274,22 @@ proc prepareDeclaration(store: ObservationStore; captureOn: bool;
       store.isNil:
     return
   var msg: DeclareExtensionMessage
-  if not decodeDeclareExtension(frame.payload, msg):
+  if not decodeDeclareExtension(frame.payload, msg, context.declaresData()):
     return
   if not context.ownsSession(msg.sessionId.value):
     return
-  acquire(declarationLock)
-  try:
-    result.outcome = store.declareExtension(msg.toDeclaration())
-  finally:
-    release(declarationLock)
+  if not msg.declarative:
+    # A LADDER OF SQL TEXT IS NEVER RUN. A client below the data form's
+    # minor sent statements it wrote itself, which would run with the
+    # daemon's rights on every table of the store; it is answered
+    # `refused-format` and the store is not touched.
+    result.outcome = eoRefusedFormat
+  else:
+    acquire(declarationLock)
+    try:
+      result.outcome = store.declareExtension(msg.toDeclaration())
+    finally:
+      release(declarationLock)
   result.present = true
   result.requestId = frame.header.requestId
   result.registryReads = store.registryReads
@@ -4827,12 +6304,13 @@ proc declareClientExtension(daemon: var RunQuotaDaemon;
                             msg: DeclareExtensionMessage;
                             prepared: PreparedDeclaration):
     ExtensionDeclaredMessage =
-  ## Register a client's extension (M17), answering with the store's own
+  ## Register a client's extension, answering with the store's own
   ## outcome.
   ##
-  ## RUNQUOTA DOES NOT READ THE LADDER. The migration statements are the
-  ## product's, run verbatim; nothing here parses them, and nothing here
-  ## knows what a column of this extension means (OS-5). Every refusal the
+  ## RUNQUOTA WRITES THE LADDER'S SQL ITSELF. The declaration's steps are
+  ## data the store composes into DDL (`runquota_ladder`), so a client's
+  ## text never runs; nothing here knows what a column of this extension
+  ## means. Every refusal the
   ## store can make is passed through by NAME, because "refused" and
   ## "accepted an older client" must never be told apart by their side
   ## effects alone.
@@ -4942,7 +6420,7 @@ proc recordClientExtensionRow(daemon: var RunQuotaDaemon;
       extensionId: msg.extensionId,
       owner: "",
       schemaVersion: int64(msg.schemaVersion),
-      migrations: @[]),
+      steps: @[]),
     ExtensionRow(
       hostId: daemon.observationHostId,
       executionId: recorded.executionId,
@@ -4950,7 +6428,12 @@ proc recordClientExtensionRow(daemon: var RunQuotaDaemon;
       values: cells))
   if admitted.outcome != ewWritten:
     return false
-  enqueueExtensionInsert(admitted.statement)
+  # The run of the execution the row joins, so a lost row is charged to it,
+  # whether the queue refuses it here or a batch loses it later.
+  let runId = daemon.observationRunIds.getOrDefault(recorded.sessionId, "")
+  result = enqueueExtensionInsert(admitted.statement, runId)
+  if not result:
+    daemon.noteRunLoss(recorded.sessionId)
 
 proc captureDeferredBatch(daemon: var RunQuotaDaemon;
                           context: ConnectionContext;
@@ -4964,7 +6447,7 @@ proc captureDeferredBatch(daemon: var RunQuotaDaemon;
   ## dropped, so it cannot form the verdict itself — but it can and does
   ## refuse the one verdict that cannot be true. ``ccComplete`` on a batch
   ## like this claims a window that nothing drained was nevertheless whole,
-  ## and OS-2 exists to keep exactly that out of the store.
+  ## and honest completeness exists to keep exactly that out of the store.
   ##
   ## THE ROWS CARRY NO ``lease_id``. Nothing admitted these executions;
   ## synthesising an id would put a lease in the store that no decision
@@ -4976,18 +6459,22 @@ proc captureDeferredBatch(daemon: var RunQuotaDaemon;
   ## ``decodeDeferredObservations`` discards it and reports how many in
   ## ``contradictory``, so every record below carries a finish that
   ## reconciles by construction. The count is applied BEFORE the ``runs``
-  ## row is enqueued because that row is immutable once written (OS-3) and
+  ## row is enqueued because that row is immutable once written and
   ## carries the window's `dropped_observations`: a loss discovered
-  ## afterwards would have nowhere to go, and OS-2 wants the verdict at
+  ## afterwards would have nowhere to go, and the verdict belongs at
   ## the run's granularity as well as in the daemon's counters.
   if not daemon.observationCaptureEnabled:
     return false
   if deferredObservationsRefusal(msg, contradictory).len > 0:
     return false
   daemon.observationsContradictory += uint64(contradictory)
+  # THE OWNER'S ROW FIRST, if it is still owed; see `recordOwedOwner`.
+  daemon.recordOwedOwner(ownerIdOf(context.peer))
   let runId = opaqueId("run-")
   let now = unixMillisNow()
-  discard enqueueRunRow(RunRow(
+  # Owed if the queue refuses it, and offered again ahead of each record
+  # below (`runRowQueued`).
+  daemon.queueRunRow(RunRow(
     runId: runId,
     hostId: daemon.observationHostId,
     tool: msg.tool,
@@ -5001,17 +6488,27 @@ proc captureDeferredBatch(daemon: var RunQuotaDaemon;
     gitCommit: none(string),
     gitBranch: none(string),
     captureCompleteness: msg.completeness,
-    droppedObservations: int64(msg.droppedObservations) + int64(contradictory)
+    droppedObservations: int64(msg.droppedObservations) + int64(contradictory),
+    # From peer credentials, like the rows' own `owner_uid` below.
+    ownerUid: ownerIdOf(context.peer)
   ))
+  var refused = 0'i64
   for record in msg.records:
+    # THE RUN'S ROW AHEAD OF EVERY RECORD THAT NAMES IT. A record whose run
+    # is still owed its row is not queued: the store would refuse it and
+    # take its batch down with it.
+    if not daemon.runRowQueued(runId):
+      noteObservationsDropped()
+      inc refused
+      continue
     let startedAt = int64(record.startedAtUnixMillis)
     let finishedAt = int64(record.finishedAtUnixMillis)
-    discard enqueueExecutionRow(ExecutionRow(
+    if not enqueueExecutionRow(ExecutionRow(
       executionId: opaqueId("exec-"),
       hostId: daemon.observationHostId,
-      hostProfileId:
-        if daemon.observationProfileId.len > 0:
-          some(daemon.observationProfileId)
+      hardwareId:
+        if daemon.observationHardwareId.len > 0:
+          some(daemon.observationHardwareId)
         else:
           none(string),
       runId: runId,
@@ -5031,7 +6528,7 @@ proc captureDeferredBatch(daemon: var RunQuotaDaemon;
       majorPageFaults: int64(record.majorPageFaults),
       ioReadBytes: none(int64),
       ioWriteBytes: none(int64),
-      # PER-ROW, not merely per-run. OS-2 wants the verdict at both
+      # PER-ROW, not merely per-run. The verdict belongs at both
       # granularities, and a reader that filtered executions without
       # joining `runs` would otherwise see rows with nothing on them
       # saying the window they came from lost records.
@@ -5041,7 +6538,16 @@ proc captureDeferredBatch(daemon: var RunQuotaDaemon;
       # standalone client is no more entitled to name its own owner than
       # a leased one.
       ownerUid: ownerIdOf(context.peer)
-    ))
+    )):
+      inc refused
+  # THE FLUSH IS THE WHOLE RUN, SO IT ENDS HERE. Its ``runs`` row already
+  # carries the client's verdict; what this daemon lost of it on the way to
+  # the store -- rows the queue refused just now, rows a batch rolls back
+  # later -- goes in the run's end record like any other run's. A run
+  # whose row is still owed is over: it is forgotten, and its end record is
+  # a no-op (`runEndInsertStatement`).
+  daemon.forgetOwedRun(runId)
+  discard enqueueRunEnd(daemon.observationHostId, runId, now, refused)
   # ROWS WRITTEN, not records offered. A count that included the ones the
   # decoder refused would say the flush landed whole when part of it did
   # not -- and ``msg.records`` IS the rows written, because
@@ -5054,14 +6560,43 @@ proc captureDeferredBatch(daemon: var RunQuotaDaemon;
 proc grantQueuedLease(daemon: var RunQuotaDaemon; id: uint64; delivered: bool) =
   var lease = daemon.leases[id]
   lease.grantedAtMillis = monoMillis()
+  # THE GRANTED WIDTH, for every grant. A host lease granted from free
+  # capacity or into reclaimed slack has it set by its grant already; a
+  # sub-lease, or any other grant, is granted at the width it holds now.
+  # The execution row and the learned estimates read it, not the charge,
+  # which a resizable lease's narrowing and widening move.
+  if lease.grantCpuMilli == 0'u32:
+    lease.grantCpuMilli = lease.resources.cpu.value
+    lease.floorCpuMilli = lease.resources.cpu.value
   # THE MEMORY CAP, computed here because every grant passes here (a
   # request, an offer, a `GrantNext` promotion, a sub-lease) and fixed from
   # here on. Read BEFORE the transition charges this lease to the ledger, so
-  # the memory held is what every OTHER lease holds at this moment.
+  # the memory held is what every OTHER lease holds at this moment, and
+  # with it what other classes' reservations keep from this lease.
   if lease.parentLeaseId == 0'u64:
     lease.memoryCap = daemon.leaseMemoryCap(lease,
-      daemon.machineMemoryHeld(lease))
+      daemon.memoryKeptFromLease(lease))
   daemon.transitionLeaseState(lease, leaseStateGranted)
+  # THE REQUESTER AS THE CHILD, FOR THE NEXT DAEMON ONLY
+  # (`RequesterRecordBit`): committed before the grant is answered, naming
+  # the requesting client's own process (the connection's peer, or the pid
+  # its `Hello` reported where the kernel names none and the client shares
+  # this pid namespace) and its start stamp, read now while the client is
+  # connected. In THIS run nothing changes: the lease stays granted, its
+  # child unreported, and a closed connection releases it and frees the slot.
+  # A daemon lost before `LeaseRunning` leaves the next one charging it while
+  # the client lives; `LeaseRunning` moves the record to the real child.
+  if lease.recordRequester and lease.fileSlot != 0:
+    let requester =
+      if lease.peer.kind == peerIdentityProcess: lease.peer.processId
+      elif not lease.foreignPidNamespace: lease.supervisorProcessId
+      else: 0'u64
+    if requester != 0'u64:
+      var record = daemon.leaseRecordOf(lease)
+      record.childPid = requester
+      record.childStartStamp = processStartStamp(requester)
+      daemon.leaseFile.commitSlot(lease.fileSlot - 1, record)
+      lease.fileSlotCommitted = true
   lease.delivered = delivered
   lease.grantSeq = daemon.totalGranted + 1'u64
   daemon.leases[id] = lease
@@ -5193,7 +6728,38 @@ proc parentHolds(parent: LeaseRow): bool =
   ## its supervisor is still there. A `supervisor_lost` lease still holds
   ## capacity, but nothing supervises the tree any more, so it grants no new
   ## sub-lease: a parent that is not running cannot have children asking.
-  parent.state in {leaseStateGranted, leaseStateStarting, leaseStateRunning}
+  ##
+  ## EXCEPT A RECHARGED ONE. A lease reloaded from the previous run's lease
+  ## file is `supervisor_lost` only because its supervisor's DAEMON died: the
+  ## supervisor and its tree still run, and the charge is that tree's
+  ## reservation. A nested client of it that was refused would take a host
+  ## lease and queue behind its own parent's charge for ever, so it is
+  ## granted from the recharged lease instead, within what it charges.
+  parent.state in {leaseStateGranted, leaseStateStarting, leaseStateRunning} or
+    (parent.recharged and parent.state == leaseStateSupervisorLost)
+
+proc resolveSubLeaseParent(daemon: RunQuotaDaemon;
+                           msg: RequestSubLeaseMessage): uint64 =
+  ## The id, in THIS run, of the lease a `RequestSubLease` names, or 0 when
+  ## it names none here. A reference of this run names its own id; one of an
+  ## earlier run names the lease this run recharged with that ORIGIN
+  ## (`originRunId` / `originLeaseId`), which its record kept across every
+  ## restart since, at any depth of the tree.
+  if not msg.sendParentRunId or msg.parentRunId == 0'u64:
+    return 0'u64
+  if msg.parentRunId == daemon.runId:
+    return msg.parentLeaseId.value
+  for id, lease in daemon.leases.pairs:
+    if lease.recharged and lease.originRunId == msg.parentRunId and
+        lease.originLeaseId == msg.parentLeaseId.value:
+      return id
+  0'u64
+
+proc subLeaseFreeMemory(parent: LeaseRow): uint64 =
+  ## The parent's memory not held by its granted sub-leases.
+  if parent.resources.memory.value >= parent.subHeldMemoryBytes:
+    parent.resources.memory.value - parent.subHeldMemoryBytes
+  else: 0'u64
 
 proc subLeaseFit(parent: LeaseRow; minimum, preferred: uint32;
                  memory: uint64): uint32 =
@@ -5204,11 +6770,7 @@ proc subLeaseFit(parent: LeaseRow; minimum, preferred: uint32;
     if parent.resources.cpu.value >= parent.subHeldCpuMilli:
       parent.resources.cpu.value - parent.subHeldCpuMilli
     else: 0'u32
-  let freeMemory =
-    if parent.resources.memory.value >= parent.subHeldMemoryBytes:
-      parent.resources.memory.value - parent.subHeldMemoryBytes
-    else: 0'u64
-  if memory > freeMemory or minimum > freeCpu:
+  if memory > parent.subLeaseFreeMemory() or minimum > freeCpu:
     return 0'u32
   min(preferred, freeCpu)
 
@@ -5235,9 +6797,24 @@ proc subLeaseRefusal(daemon: RunQuotaDaemon; peer: PeerIdentity;
   if msg.cpuMinMilli == 0'u32 or msg.cpuPreferredMilli < msg.cpuMinMilli:
     return "sub-lease CPU range must have 0 < minimum <= preferred " &
       "(requested " & $msg.cpuMinMilli & "m.." & $msg.cpuPreferredMilli & "m)"
-  if not daemon.leases.hasKey(msg.parentLeaseId.value):
+  # THE PARENT MUST BE A LEASE OF THIS RUN. Lease ids restart with every
+  # daemon run, so a reference that outlived a restart names, by its id
+  # alone, whatever lease of this run has the same number -- possibly the
+  # same owner's, which the owner check below would let through
+  # (§ Running Leases Across A Daemon Restart).
+  if not msg.sendParentRunId or msg.parentRunId == 0'u64:
+    return "parent lease " & $msg.parentLeaseId.value & " names no daemon " &
+      "run (its launcher predates run identifiers), so it may be a lease " &
+      "of another daemon run; this daemon's run is " & runIdText(daemon.runId)
+  let parentId = daemon.resolveSubLeaseParent(msg)
+  if msg.parentRunId != daemon.runId and parentId == 0'u64:
+    return "parent lease " & $msg.parentLeaseId.value & " was granted by " &
+      "another daemon run (" & runIdText(msg.parentRunId) & "; this " &
+      "daemon's run is " & runIdText(daemon.runId) & ") and is not " &
+      "recharged here"
+  if not daemon.leases.hasKey(parentId):
     return "parent lease " & $msg.parentLeaseId.value & " is unknown"
-  let parent = daemon.leases[msg.parentLeaseId.value]
+  let parent = daemon.leases[parentId]
   if ownerKeyOf(parent.peer) != ownerKeyOf(peer):
     # The lease id is a capability only for the uid that holds the parent:
     # another user could otherwise run inside a reservation that is not
@@ -5254,7 +6831,14 @@ proc subLeaseRefusal(daemon: RunQuotaDaemon; peer: PeerIdentity;
     return "sub-lease exceeds its parent's CPU: lease " &
       $msg.parentLeaseId.value & " (requested at least " &
       $msg.cpuMinMilli & "m, parent " & milliCpuText(parent.resources.cpu) & ")"
-  if msg.memoryBytes > parent.resources.memory.value:
+  # MEMORY MARKED CLAMPABLE IS NEVER DENIED: it is lowered to what the
+  # parent has free when it is granted (`promoteQueuedSubLeases`).
+  # Skipping the denial is sound ONLY because that grant-time clamp exists:
+  # without it a request larger than its parent would be queued here and
+  # then never fit (`subLeaseFit`) until its parent ended. Change the two
+  # together.
+  if not msg.memoryClampable and
+      msg.memoryBytes > parent.resources.memory.value:
     return "sub-lease exceeds its parent's memory: lease " &
       $msg.parentLeaseId.value & " (requested " & humanBytes(msg.memoryBytes) &
       ", parent " & humanBytes(parent.resources.memory.value) & ")"
@@ -5300,8 +6884,23 @@ proc promoteQueuedSubLeases(daemon: var RunQuotaDaemon): seq[uint64] =
       continue
     if parentId in blockedParents:
       continue
+    # CLAMPABLE MEMORY is lowered to what the parent has free NOW, 0
+    # included, so it always fits and the request waits only for CPU: memory
+    # caps are advisory, and a parent's declaration (a plain `run`'s 128 MiB
+    # nobody chose) must not serialise its children. Lowered on a copy, and
+    # kept only with the grant: a request still waiting for CPU is clamped
+    # again, against what is free when it is granted.
+    # `subLeaseRefusal` relies on this clamp: it does not deny clampable
+    # memory larger than the parent, so removing or narrowing the clamp
+    # here leaves such requests queued until their parent ends. Change the
+    # two together.
+    let memory =
+      if lease.subMemoryClampable:
+        min(lease.resources.memory.value,
+            daemon.leases[parentId].subLeaseFreeMemory())
+      else: lease.resources.memory.value
     let width = daemon.leases[parentId].subLeaseFit(lease.subCpuMinMilli,
-      lease.resources.cpu.value, lease.resources.memory.value)
+      lease.resources.cpu.value, memory)
     if width == 0'u32:
       blockedParents.add(parentId)
       lease.queueDiagnostic = diagnostic(diagDenied,
@@ -5310,6 +6909,7 @@ proc promoteQueuedSubLeases(daemon: var RunQuotaDaemon): seq[uint64] =
       daemon.leases[id] = lease
       continue
     lease.resources.cpu = milliCpu(width)
+    lease.resources.memory = bytes(memory)
     daemon.leases[id] = lease
     daemon.grantQueuedLease(id, false)
     result.add(id)
@@ -5347,6 +6947,26 @@ proc forecastOf(daemon: RunQuotaDaemon; lease: LeaseRow;
   ## reclaimed one is already a bet on a prediction.
   result = LeaseForecast(chargeMilli: lease.resources.cpu.value,
     elapsedMillis: now - lease.grantedAtMillis)
+  # A RECLAIMED LEASE STAYS AT ITS CHARGE, plan or not: it was granted on a
+  # prediction already, and a second bet on its own plan would let the
+  # slack it runs in be lent twice.
+  if lease.reclaimed:
+    return
+  if lease.plan.len > 0:
+    # A DECLARED PLAN replaces the learned shape for the rest of the run:
+    # the holder knows its phases better than the history of its key does.
+    result.plan = lease.plan
+    # NO PHASE BELOW THE LEASE'S SUB-LEASES. They are carved from its
+    # charge (`resizeCharge`) and the reclaim view counts host leases only,
+    # so a phase declared narrower than what they hold -- or one that was
+    # wide enough until a sub-lease was granted after the plan -- would
+    # predict slack they are running on. Clamped here, at forecast time,
+    # because what they hold changes after the plan is declared.
+    if lease.subHeldCpuMilli > 0'u32:
+      for phase in result.plan.mitems:
+        phase.cpuMilli = max(phase.cpuMilli, lease.subHeldCpuMilli)
+    result.planElapsedMillis = now - lease.planDeclaredAtMillis
+    return
   if lease.reclaimed or lease.resizable or lease.commandStatsId.len == 0 or
       not daemon.sessions.hasKey(lease.sessionId.value):
     return
@@ -5492,7 +7112,8 @@ proc narrowFor(daemon: var RunQuotaDaemon; waiterId: uint64) =
   ## request lacks comes back to the ledger as their tokens are returned.
   ##
   ## ONLY WIDTH ADDED BY WIDENING IS TAKEN BACK: a lease is never narrowed
-  ## below the width it was granted, nor below what its own sub-leases hold.
+  ## below its floor (the width it was granted, or less if its holder gave
+  ## width back itself), nor below what its own sub-leases hold.
   ## The grant is what admission promised; widening lent the rest, from
   ## slots nothing was waiting for, and a waiter is what ends the loan.
   ##
@@ -5518,7 +7139,7 @@ proc narrowFor(daemon: var RunQuotaDaemon; waiterId: uint64) =
     if lease.cpuCurrentMilli > lease.cpuTargetMilli:
       let coming = lease.cpuCurrentMilli - lease.cpuTargetMilli
       deficit = (if deficit > coming: deficit - coming else: 0'u32)
-    let floor = max(lease.grantCpuMilli, lease.subHeldCpuMilli)
+    let floor = max(lease.floorCpuMilli, lease.subHeldCpuMilli)
     if lease.cpuTargetMilli > floor:
       narrowable.add((lease.cpuTargetMilli - floor, id))
   if deficit == 0'u32 or narrowable.len == 0:
@@ -5958,6 +7579,19 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
   # Before deciding what fits, stop counting what is no longer there.
   discard daemon.reapLostLeases()
   daemon.enforceBenchmarkBounds()
+  # A LEASE FILE THIS DAEMON CANNOT READ STOPS EVERY GRANT: what it records
+  # may be capacity still in use. Each decision asks whether the file has
+  # been removed (the administrator's way out), and grants again once it is.
+  if daemon.leaseFile.refusesGrants:
+    daemon.retryRefusedLeaseFile()
+  if daemon.leaseFile.refusesGrants:
+    let why = leaseFileRefusalDiagnostic(daemon.leaseFile)
+    for id, lease in daemon.leases.pairs:
+      if lease.state == leaseStateQueued:
+        var updated = lease
+        updated.queueDiagnostic = why
+        daemon.leases[id] = updated
+    return
   # THE ORDER IS `runquota_admission`'s: fairness between owners (unless the
   # host configured `share-between-users = none`, which drops only the
   # division by usage: group attributes still rank only their owner's
@@ -6035,6 +7669,7 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
         daemon.freeCpuFor(minimum, lease.className))
     lease.resources.cpu = milliCpu(width)
     lease.grantCpuMilli = width
+    lease.floorCpuMilli = width
     lease.cpuTargetMilli = width
     lease.cpuCurrentMilli = width
     if lease.resizable and width < lease.growWantedMilli:
@@ -6049,6 +7684,11 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
     var reservedPlan = planAdmission(reservedPending, daemon.ownerLoads(),
       policy)
     while promoted < maxDecisions and reservedPlan.next(candidate):
+      if not daemon.leaseFile.hasFreeSlot:
+        # No slot to record a grant in: everything waits, as for a budget
+        # that does not fit (the reason is `waitingDiagnostic`'s).
+        waiting = true
+        break
       daemon.memoryPass.reached.incl(candidate.id)
       let lease = daemon.leases[candidate.id]
       var pressureDiagnostic: Diagnostic
@@ -6062,17 +7702,18 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
         continue
       if daemon.fitsNow(minimum, ownerKeyOf(lease.peer),
           className = lease.className):
-        if not daemon.hostMemoryAllows(candidate.id, lease.resources,
-            withinReservation = true):
+        if not daemon.fitMemoryWidth(candidate.id, reserved = true):
           # Not held for, like any memory pressure: no grant frees host
           # memory used outside RunQuota. Within its reservation, no
           # set-aside holds it either.
           continue
         let width = daemon.grantFromFree(candidate.id, minimum,
-          atMinimum = daemon.closedForRange(lease, minimum, now))
-        daemon.noteGrantInPass(lease.resources.memory.value)
+          atMinimum = daemon.closedForRange(daemon.leases[candidate.id],
+            minimum, now))
+        let grantedMemory = daemon.leases[candidate.id].resources.memory.value
+        daemon.noteGrantInPass(grantedMemory)
         reservedPlan.noteGranted(candidate.owner, uint64(width),
-          lease.resources.memory.value, candidate.groupKey)
+          grantedMemory, candidate.groupKey)
         result.add(candidate.id)
         grantedInPass.incl(candidate.id)
         inc promoted
@@ -6108,6 +7749,9 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
   daemon.gateHeldIds.clear()
   daemon.ioGateHeldIds.clear()
   while promoted < maxDecisions and plan.next(candidate):
+    if not daemon.leaseFile.hasFreeSlot:
+      waiting = true
+      break
     daemon.memoryPass.reached.incl(candidate.id)
     var lease = daemon.leases[candidate.id]
     var pressureDiagnostic: Diagnostic
@@ -6161,11 +7805,14 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
         continue
       onGateTimer = true
     if (fitsLedger or reclaimable > 0'u32) and
-        not daemon.hostMemoryAllows(candidate.id, lease.resources):
+        not daemon.fitMemoryWidth(candidate.id):
       # THE LEDGER WOULD GRANT IT, HOST MEMORY DOES NOT. Not held for, as
       # memory pressure never is: capacity freeing up does not free host
       # memory used outside RunQuota.
       continue
+    # A per-slot request now holds the memory, and the capped range, of the
+    # width it is granted (`fitMemoryWidth`).
+    lease = daemon.leases[candidate.id]
     if fitsLedger:
       if onGateTimer:
         daemon.noteGateTimerGrant(candidate.id, now)
@@ -6186,6 +7833,7 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
       # grant, so nothing is granted from free capacity on top of it.
       lease.resources.cpu = milliCpu(width)
       lease.grantCpuMilli = width
+      lease.floorCpuMilli = width
       lease.cpuTargetMilli = width
       lease.cpuCurrentMilli = width
       lease.reclaimed = true
@@ -6664,6 +8312,11 @@ proc startVirtualMachine*(daemon: var RunQuotaDaemon; id: uint64;
   row.vsockCid = if linkKind == vmLinkVsock: vsockCid else: 0'u32
   daemon.virtualMachines[id] = row
   daemon.applyVmCharge(id)
+  # The VM process is the lease's child from now on, in the lease file too,
+  # before the registration is answered.
+  var recorded = daemon.leases[id]
+  daemon.commitFileSlot(recorded)
+  daemon.leases[id] = recorded
   ""
 
 proc grantNextDecisions*(daemon: var RunQuotaDaemon;
@@ -6760,6 +8413,10 @@ proc cleanupLostSession(daemon: var RunQuotaDaemon; sessionId: SessionId) =
       of leaseStateSupervisorLost:
         discard
   for id in lostLeaseIds:
+    # Charged before the state changes below, which is what makes it a
+    # lease that started and never finished.
+    daemon.noteLostExecution(daemon.leases[id])
+  for id in lostLeaseIds:
     var lost = daemon.leases[id]
     daemon.transitionLeaseState(lost, leaseStateSupervisorLost)
     lost.finishDiagnostic = diagnostic(
@@ -6776,12 +8433,15 @@ proc cleanupLostSession(daemon: var RunQuotaDaemon; sessionId: SessionId) =
   # This is the path a client takes when it does not get to say anything:
   # killed mid-execution, or its socket dropped. Its leases are reclaimed
   # above and always were; its reported CPU and RSS figures were not, and
-  # before M13 they stayed in the live set for the daemon's whole lifetime,
+  # before the socket write path they stayed in the live set for the daemon's whole lifetime,
   # subtracting a dead process's load from every subsequent `foreign_*`
   # until the clamp pinned the column to zero. Nothing about that is
   # visible in the data — the arithmetic stays self-consistent — which is
   # why it is reaped here rather than bounded by a timeout somewhere.
   daemon.reapSessionSelfReports(sessionId)
+  # THE RUN ENDS HERE TOO. Every execution its client never finished was
+  # charged to it above: the process ran, and no row for it will come.
+  daemon.endObservationRun(sessionId.value)
   daemon.pendingDenials.del(sessionId.value)
   daemon.leaveSessionGroup(daemon.sessions[sessionId.value].groupKey)
   daemon.sessions.del(sessionId.value)
@@ -7254,6 +8914,8 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     # An orderly close is still a close: whatever the session reported and
     # did not end goes with it, by the same key the crash path uses.
     daemon.reapSessionSelfReports(msg.sessionId)
+    # THE RUN ENDS WITH ITS SESSION, and its end record is written now.
+    daemon.endObservationRun(msg.sessionId.value)
     daemon.pendingDenials.del(msg.sessionId.value)
     daemon.leaveSessionGroup(daemon.sessions[msg.sessionId.value].groupKey)
     daemon.sessions.del(msg.sessionId.value)
@@ -7274,9 +8936,16 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
         frame.header.requestId, msg.sessionId):
       daemon.admission.noteRejected(rejectRefused)
       return
+    var expectedApplied = false
+    # The range as admission will see it: a preferred width the client
+    # marked as its default is replaced by the learned one here, once.
+    var sentPreferred = 0'u32
+    let width = daemon.learnedWidthRange(msg.sessionId, msg.commandStatsId,
+      msg.width, sentPreferred)
     let effective = daemon.effectiveResources(msg.sessionId,
-        msg.commandStatsId, msg.resources, msg.estimate)
-    let malformed = widthRefusal(msg.width)
+        msg.commandStatsId, perSlotRequested(msg.resources, width),
+        msg.estimate, msg.expectedMemory, expectedApplied)
+    let malformed = widthRefusal(width)
     if malformed.len > 0:
       daemon.admission.noteRejected(rejectInvalid)
       connection.sendResponse(rqLeaseDenied, frame.header.requestId,
@@ -7293,7 +8962,7 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     var reason = ""
     # The owner of the SESSION, which is what the lease will be recorded as
     # (`createQueuedLease` copies the session's peer).
-    if not daemon.possible(effective.rangedResources(msg.width),
+    if not daemon.possible(effective.rangedResources(width),
         ownerKeyOf(daemon.sessions[msg.sessionId.value].peer), reason,
         daemon.sessionClass(msg.sessionId)):
       daemon.admission.noteRejected(rejectBudget)
@@ -7313,7 +8982,12 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       msg.priority,
       msg.purpose
     )
-    daemon.recordWidth(queued.id.value, msg.width)
+    daemon.recordWidth(queued.id.value, width,
+      memoryPerSlotOf(msg.resources, width, msg.estimate), sentPreferred)
+    daemon.leases[queued.id.value].recordRequester = msg.recordRequester
+    daemon.leases[queued.id.value].stateDependentPeak = msg.stateDependentPeak
+    daemon.recordExpectedMemory(queued.id.value, msg.expectedMemory,
+      expectedApplied)
     # IT CANNOT WAIT: the CPU pressure gate may refuse it, as a request that
     # does not fit is refused. It is gone after this pass, so its wait
     # never runs out and it never takes the gate's timer (`gateTimerDue`).
@@ -7339,9 +9013,7 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       leaseId: queued.id,
       resources: grantedLease.resources,
       reclaimed: grantedLease.reclaimed,
-      memoryCap:
-        if context.sendsMemoryCap(): grantedLease.memoryCap
-        else: GrantMemoryCap(known: false)
+      memoryCap: context.capFor(grantedLease.memoryCap)
     )
     connection.sendResponse(rqLeaseGranted, frame.header.requestId,
         encodeLeaseGranted(granted))
@@ -7381,7 +9053,10 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
           bytes(msg.memoryBytes)),
         diagnostic: diagnostic(code, refusal, daemon.refusedByText()))
     else:
-      let parent = daemon.leases[msg.parentLeaseId.value]
+      # The parent as THIS run numbers it: a recharged lease of the run
+      # before is renumbered, and the sub-lease hangs off the new id.
+      let parentId = daemon.resolveSubLeaseParent(msg)
+      let parent = daemon.leases[parentId]
       # THE PARENT'S MACHINE, so inspection shows where the capacity lives;
       # nothing on that machine's ledger moves for it.
       var resources = resourceVector(milliCpu(msg.cpuPreferredMilli),
@@ -7415,8 +9090,9 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
         queuedAtMillis: monoMillis(),
         queuedAtMicros: monoMicros(),
         requestedAtUnixMillis: unixMillisNow(),
-        parentLeaseId: msg.parentLeaseId.value,
-        subCpuMinMilli: msg.cpuMinMilli)
+        parentLeaseId: parentId,
+        subCpuMinMilli: msg.cpuMinMilli,
+        subMemoryClampable: msg.memoryClampable)
       discard daemon.tryPromoteQueued(
         defaultFlowControlLimits().maxLeaseDecisionsPerBatch)
       var row = daemon.leases[id.value]
@@ -7431,6 +9107,90 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       frame.header.requestId,
       context.encodeDecisionsFor(LeaseDecisionBatchMessage(
           sessionId: msg.sessionId, decisions: @[decision])))
+  of rqLeaseNarrow, rqDeclareLeasePlan:
+    # The holder gives width back (`LeaseNarrow`) or states its plan
+    # (`DeclareLeasePlan`). Both are answered with the target in force, under
+    # the ownership rules of the other two lease-holder frames below.
+    var sessionRaw = sessionId(0)
+    var leaseRaw = leaseId(0)
+    var narrowTo = 0'u32
+    var phases: seq[LeasePlanPhase] = @[]
+    var decoded = false
+    if frame.header.messageKind == rqLeaseNarrow:
+      var msg: LeaseNarrowMessage
+      decoded = decodeLeaseNarrow(frame.payload, msg)
+      sessionRaw = msg.sessionId
+      leaseRaw = msg.leaseId
+      narrowTo = msg.cpuTargetMilli
+    else:
+      var msg: DeclareLeasePlanMessage
+      decoded = decodeDeclareLeasePlan(frame.payload, msg)
+      sessionRaw = msg.sessionId
+      leaseRaw = msg.leaseId
+      phases = msg.phases
+    if not decoded:
+      connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
+          "invalid " & (if frame.header.messageKind == rqLeaseNarrow:
+            "LeaseNarrow" else: "DeclareLeasePlan") & " payload"))
+      return
+    var owned = false
+    for id in context.sessionIds:
+      if id.value == sessionRaw.value:
+        owned = true
+    if not owned or not daemon.sessions.hasKey(sessionRaw.value):
+      connection.sendError(frame.header.requestId, diagnostic(
+          diagInvalidArgument, "unknown session id"))
+      return
+    var lease: LeaseRow
+    if not daemon.requireOwnedLease(context, connection, frame.header.requestId,
+        sessionRaw, leaseRaw, lease):
+      return
+    if not lease.resizableHolds():
+      connection.sendError(frame.header.requestId, diagnostic(
+          diagInvalidArgument, "lease is not a running resizable host lease",
+          "only a granted, starting or running lease whose request declared " &
+          "resizable can be narrowed or given a plan"))
+      return
+    if frame.header.messageKind == rqLeaseNarrow:
+      # Never below the range's minimum nor below what the lease's own
+      # sub-leases hold. At or above the target in force the target and the
+      # floor stay and only the wanted width comes down (below); growing is
+      # `LeaseGrowRequest`'s, in admission passes.
+      let target = max(narrowTo, max(lease.cpuMinMilli, lease.subHeldCpuMilli))
+      if target < lease.cpuTargetMilli:
+        lease.cpuTargetMilli = target
+        # GIVING WIDTH BACK GIVES UP THE PROMISE: the target is the new floor
+        # and the width the lease grows towards, so the end-of-pass widening
+        # does not hand it straight back. Growing again is a request, and
+        # what it gains is lent.
+        lease.floorCpuMilli = min(lease.floorCpuMilli, target)
+        lease.growWantedMilli = target
+      else:
+        # AT OR ABOVE THE TARGET IN FORCE the target stays, but the holder
+        # has said it needs no more than this: the width it grows towards
+        # comes down to it, so the end-of-pass widening does not take the
+        # lease past what it will use (an engine with six runnable tests at
+        # a target of four narrows to six). The floor is not touched:
+        # nothing was given back.
+        lease.growWantedMilli = min(lease.growWantedMilli, target)
+    else:
+      # Each phase's width clamped to the lease's range.
+      for phase in phases.mitems:
+        phase.cpuMilli = min(max(phase.cpuMilli, lease.cpuMinMilli),
+          lease.cpuPreferredMilli)
+      lease.plan = phases
+      lease.planDeclaredAtMillis = monoMillis()
+    daemon.leases[leaseRaw.value] = lease
+    daemon.setLeaseCharge(leaseRaw.value, lease.resizeCharge())
+    # The slots a narrowing returns go to waiting work in this same pass, as
+    # each token comes back (the charge is max(target, current)).
+    discard daemon.tryPromoteQueued(
+      defaultFlowControlLimits().maxLeaseDecisionsPerBatch)
+    let now = daemon.leases[leaseRaw.value]
+    connection.sendResponse(rqLeaseResize, frame.header.requestId,
+      encodeLeaseResize(LeaseResizeMessage(sessionId: sessionRaw,
+        leaseId: leaseRaw, cpuTargetMilli: now.cpuTargetMilli,
+        cpuChargedMilli: now.resources.cpu.value)))
   of rqLeaseResized, rqLeaseGrowRequest:
     # Both report on, or ask about, a RESIZABLE lease and are answered with
     # the target in force (`LeaseResize`): RQSP is request and response, so
@@ -7517,6 +9277,10 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
         frame.header.requestId, msg.sessionId, msg.leaseId, lease):
       return
     daemon.endLeaseSelfReport(msg.leaseId)
+    # A LEASE RELEASED WHILE ITS EXECUTION IS STILL STARTING OR RUNNING was
+    # never finished, and no row for that execution will come: a lost
+    # observation of its run, like one whose client went away.
+    daemon.noteLostExecution(lease)
     daemon.releaseLease(msg.leaseId)
     connection.sendResponse(
       rqLeaseReleased,
@@ -7553,9 +9317,15 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     var decisions: seq[LeaseDecision] = @[]
     for candidate in msg.candidates:
       var reason = ""
+      var expectedApplied = false
+      var sentPreferred = 0'u32
+      let width = daemon.learnedWidthRange(msg.sessionId,
+        candidate.commandStatsId, candidate.width, sentPreferred)
       let effective = daemon.effectiveResources(msg.sessionId,
-          candidate.commandStatsId, candidate.resources, candidate.estimate)
-      let malformed = widthRefusal(candidate.width)
+          candidate.commandStatsId,
+          perSlotRequested(candidate.resources, width),
+          candidate.estimate, candidate.expectedMemory, expectedApplied)
+      let malformed = widthRefusal(width)
       if malformed.len > 0:
         daemon.admission.noteRejected(rejectInvalid)
         decisions.add(LeaseDecision(
@@ -7573,7 +9343,7 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
           kind: leaseDecisionDenied,
           resources: effective,
           diagnostic: daemon.benchmarkRefusal()))
-      elif not daemon.possible(effective.rangedResources(candidate.width),
+      elif not daemon.possible(effective.rangedResources(width),
           ownerKeyOf(daemon.sessions[msg.sessionId.value].peer), reason,
           daemon.sessionClass(msg.sessionId)):
         daemon.admission.noteRejected(rejectBudget)
@@ -7594,7 +9364,15 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
           candidate.priority,
           candidate.purpose
         )
-        daemon.recordWidth(lease.id.value, candidate.width)
+        daemon.recordWidth(lease.id.value, width,
+          memoryPerSlotOf(candidate.resources, width,
+            candidate.estimate), sentPreferred)
+        daemon.leases[lease.id.value].recordRequester =
+          candidate.recordRequester
+        daemon.leases[lease.id.value].stateDependentPeak =
+          candidate.stateDependentPeak
+        daemon.recordExpectedMemory(lease.id.value, candidate.expectedMemory,
+          expectedApplied)
         offeredIds.add(lease.id.value)
     discard daemon.tryPromoteQueued(flow.maxLeaseDecisionsPerBatch)
     for id in offeredIds:
@@ -7673,6 +9451,11 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     lease.childStartStamp = processStartStamp(lease.childProcessId)
     lease.processGroupId = msg.processGroupId
     lease.cleanupRegistered = msg.cleanupRegistered
+    # IN THE LEASE FILE BEFORE THE ANSWER: a client that reads the answer
+    # may lose this daemon at any moment after it, and the next daemon must
+    # then find the child (§ Running Leases Across A Daemon Restart). One
+    # whose answer never arrives ends its child itself.
+    daemon.commitFileSlot(lease)
     daemon.leases[msg.leaseId.value] = lease
     connection.sendResponse(
       rqLeaseRunningAck,
@@ -7688,16 +9471,26 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     # IT USED TO BE ACKNOWLEDGED, and that was right while a correct
     # client could produce one: `finish` took the conclusion and its
     # evidence as four independent parameters, so a self-contradicting
-    # finish was one argument list away on the public API, and OS-4
-    # forbids failing a client's work over capture. No client library can
+    # finish was one argument list away on the public API, and capture
+    # must never fail a client's work. No client library can
     # produce these bytes any more -- ``LeaseFinish`` has nowhere to put
     # them -- so a peer that sends them is speaking a protocol this daemon
     # does not, and pretending to have understood it is the less honest of
     # the two answers. The peer is told, and the ``observations`` subject
-    # still carries the count OS-2 asks for.
+    # still carries the count every dropped observation is owed.
     let decoded = decodeLeaseFinished(frame.payload, msg)
     if decoded == lfdContradictoryFinish:
       inc daemon.observationsContradictory
+      # AND CHARGED TO THE RUN of the lease the frame names -- only when
+      # this connection owns that session and the lease is its, so a peer
+      # cannot mark somebody else's run degraded, and only once per lease
+      # (``noteLostExecution``): the lease stays running, and the release
+      # or reclaim that follows is the same lost execution.
+      if context.ownsSession(msg.sessionId.value) and
+          daemon.leases.hasKey(msg.leaseId.value) and
+          daemon.leases[msg.leaseId.value].sessionId.value ==
+            msg.sessionId.value:
+        daemon.noteLostExecution(daemon.leases[msg.leaseId.value])
       connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
           "LeaseFinished names an outcome its own evidence cannot support"))
       return
@@ -7720,7 +9513,14 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     lease.processCount = msg.processCount
     lease.majorPageFaults = msg.majorPageFaults
     lease.pressureEvents = msg.pressureEvents
-    daemon.updateEstimateFromFinish(lease, msg)
+    # JUDGED TWICE, BY DIFFERENT RULES, over the same samples: the CPU
+    # shape folds only a run whose other load was a small share of the
+    # whole host, and the learned width takes a run as having left room
+    # unused only when the CPU free to it stayed above its grant
+    # (`learned_width`), which a small host's share rule does not show.
+    let verdict = daemon.finishVerdict(msg)
+    daemon.updateEstimateFromFinish(lease, msg,
+      finishFreeAboveGrant(msg, lease.grantCpuMilli))
     # THE EXPECTED DURATION IS READ BEFORE THIS FINISH IS FOLDED IN: a
     # client compares its run against what was expected of it, and a run
     # compared with an estimate that already contains it would be measured
@@ -7728,14 +9528,34 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     let expectedMillis =
       if msg.wantExpectedDuration: daemon.expectedUncontendedMillis(lease)
       else: 0'u64
-    daemon.foldCpuEstimateFromFinish(lease, msg)
+    daemon.foldCpuEstimateFromFinish(lease, msg, verdict)
     # THE USED-CPU COUNTER, from what the launcher measured at exit -- never
     # from what was granted. A sub-lease's tree ran inside its parent's,
     # whose launcher's totals already include it.
     if lease.parentLeaseId == 0'u64:
       daemon.capacity.noteFinish(lease.groupKey, msg.totals, monoMillis())
-    daemon.captureObservation(lease, msg)
-    # M13b: THE KEY IS MARKED DIRTY, NOT PUBLISHED. Ordered after
+    # A FINISH NAMING A TASK NOT DECLARED ON THIS CONNECTION costs the
+    # execution's ROW, not the finish: the store may only write a task's
+    # row from content declared on the connection that names it, and a row
+    # pointing at a task nobody described would be a reference to nothing.
+    # The loss is counted twice over -- daemon-wide, and against the run,
+    # whose end record then says it is incomplete.
+    if msg.taskId.len == 0:
+      daemon.captureObservation(lease, msg)
+    elif context.declaredTasks.hasKey(msg.taskId):
+      # A declared task's repository is always declared on the same
+      # connection (applyIdentityDeclaration refuses a task without one),
+      # and neither table ever drops an entry.
+      let task = context.declaredTasks[msg.taskId]
+      daemon.captureObservation(lease, msg, some(TaskIdentity(
+        canonicalRemote: context.declaredRepositories[task.repositoryId],
+        kind: task.kind, name: task.name)))
+    else:
+      inc daemon.identityReferencesRefused
+      if daemon.observationCaptureEnabled and
+          daemon.observationRunIds.hasKey(lease.sessionId.value):
+        daemon.noteRunLoss(lease.sessionId.value)
+    # THE KEY IS MARKED DIRTY, NOT PUBLISHED. Ordered after
     # `captureObservation` because the aggregate must include the run that
     # triggered it, and the publisher's flush is what makes that true; but
     # the flush and the query themselves happen on a background thread,
@@ -7759,14 +9579,14 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     # path here — not on success, not on a refusal, not on a payload that
     # will not decode. §"Write Path" says an observation may not introduce
     # an additional round trip, and a reply the client would have to read
-    # is exactly that; OS-1 says recording an observation must not block
+    # is exactly that; recording an observation must not block
     # the work being observed, and a reply is what a client would block on.
     #
     # A REFUSAL IS THEREFORE COUNTED RATHER THAN REPORTED. The client is
     # not told, because telling it would cost the round trip this message
     # exists to avoid, and because a client cannot do anything useful with
     # the news. The count is readable through the `observations` inspection
-    # subject, which is where OS-2's "every dropped observation MUST be
+    # subject, which is where the rule "every dropped observation MUST be
     # counted" is satisfied for this path.
     var msg: LeaseObservationMessage
     if not decodeLeaseObservation(frame.payload, msg):
@@ -7795,6 +9615,14 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       inc daemon.pressureReportsRefused
       return
     daemon.applyPressureReport(msg)
+  of rqDeclareIdentity:
+    # ONE-WAY, like ``rqPressureReport``: a declaration must not add a
+    # round trip, so nothing is answered on any path and a refusal is
+    # counted (``identity_declarations_refused`` in the status).
+    var msg: DeclareIdentityMessage
+    if not decodeDeclareIdentity(frame.payload, msg) or
+        not daemon.applyIdentityDeclaration(context, msg):
+      inc daemon.identityDeclarationsRefused
   of rqQueryPressure:
     # Read-only, and answered on any connection, as `status` is: the
     # figures are per host and per group, the same ones the capacity
@@ -7806,7 +9634,8 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       return
     connection.sendResponse(rqPressureAnswer, frame.header.requestId,
       encodePressureAnswer(PressureAnswerMessage(
-        json: daemon.pressureJson(msg.scope, msg.groupName))))
+        json: daemon.pressureJson(msg.scope, msg.groupName,
+          viewerOf(context.peer, daemonOwnerId())))))
   of rqPressureAnswer:
     connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
         "PressureAnswer is the daemon's answer, not a request"))
@@ -7856,9 +9685,18 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     if prepared.requestId != frame.header.requestId:
       prepared = PreparedDeclaration()
     var msg: DeclareExtensionMessage
-    if not decodeDeclareExtension(frame.payload, msg):
-      connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
-          "invalid DeclareExtension payload"))
+    if not decodeDeclareExtension(frame.payload, msg, context.declaresData()):
+      if context.declaresData():
+        # A LADDER THAT BREAKS A WIRE RULE IS A REFUSED FORMAT, not a broken
+        # peer: an unknown operation kind, a flag bit this minor does not
+        # define or a count past its bound is answered `refused-format`,
+        # as a rule the composer checks would be.
+        connection.sendResponse(rqExtensionDeclared, frame.header.requestId,
+          encodeExtensionDeclared(ExtensionDeclaredMessage(accepted: false,
+            outcome: $eoRefusedFormat)))
+      else:
+        connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
+            "invalid DeclareExtension payload"))
       return
     connection.sendResponse(
       rqExtensionDeclared,
@@ -8161,6 +9999,22 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
             "reset declarations that are no longer needed " &
             "(runquota expect-growth <command-id> --reset)"))
         return
+      if msg.action == egSet and caller != 0'u64 and
+          not (held and row.declaredByUid == caller) and
+          daemon.declarationsByUid.getOrDefault(caller) >=
+            MaxDeclarationsPerUid:
+        # A SHARE PER USER. The table above is host-wide, and only the
+        # declaring uid or root can free a place in it, so without a share
+        # one user could take every place and leave the others unable to
+        # declare until root reset them. Root has no share: it can free any
+        # place. Replacing one's own declaration takes no new place.
+        connection.sendError(frame.header.requestId, diagnostic(
+            diagDenied, "uid " & $caller & " holds " &
+            $MaxDeclarationsPerUid & " growth declarations already, the " &
+            "most one user other than root may hold",
+            "reset declarations that are no longer needed " &
+            "(runquota expect-growth <command-id> --reset)"))
+        return
       # DURABLE BEFORE THE ANSWER. A declaration is the persistent,
       # auditable form of "this command will grow", so it is committed to
       # the store on this request, not handed to the bounded writer queue
@@ -8169,6 +10023,9 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       # changes only after the store has: a write that fails is refused
       # with its reason and the declaration in force stays as it was.
       let now = nowUnixMillis()
+      # The uid holding the place now, if anyone: root replacing another
+      # user's declaration moves the place to root.
+      let previousUid = row.declaredByUid
       if msg.action == egSet:
         row.declaredCapBytes = msg.sizeBytes
         row.declaredByUid = caller
@@ -8182,6 +10039,9 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
           return
         if not existing:
           inc daemon.declarationCount
+        if held:
+          daemon.noteDeclarationsHeld(previousUid, -1)
+        daemon.noteDeclarationsHeld(caller, 1)
         daemon.estimates[key] = row
       elif existing:
         # A declaration row holds nothing but the declaration, so a reset
@@ -8195,6 +10055,8 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
           return
         daemon.estimates.del(key)
         dec daemon.declarationCount
+        if held:
+          daemon.noteDeclarationsHeld(previousUid, -1)
     connection.sendResponse(rqGrowthExpectation, frame.header.requestId,
         encodeGrowthExpectation(daemon.growthExpectation(msg.commandStatsId)))
   of rqInspectionRequest:
@@ -8207,7 +10069,8 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
       rqInspectionResponse,
       frame.header.requestId,
       encodeInspectionResponse(InspectionResponseMessage(
-          json: daemon.inspectionJson(msg)))
+          json: daemon.inspectionJson(msg,
+            viewerOf(context.peer, daemonOwnerId()))))
     )
   else:
     # A kind this daemon knows but does not accept from a client (a
@@ -8299,6 +10162,21 @@ type
   SharedDaemon = object
     lock: Lock
     daemon: RunQuotaDaemon
+    fleetLock: Lock
+      ## Serializes what the fleet does to the store OUTSIDE `lock`: the
+      ## journal plans applied, and `ExportSince` (which sweeps the spool's
+      ## unfinished files, so two at once would delete each other's).
+      ## Never taken while `lock` is held, nor `lock` while it is.
+    fleetPlanSerial: int64
+      ## Under `lock`: the serial of the latest journal plan decided.
+    fleetSpoolReady: string
+      ## Under `fleetLock`: the spool this process has prepared
+      ## (`prepareFleetSpool`), so it is proven once, before the first
+      ## export, and not set aside again by every later one.
+    fleetAppliedSerial: int64
+      ## Under `fleetLock`: the serial of the latest plan applied. A plan
+      ## decided earlier but applied later (two reloads racing to apply) is
+      ## skipped, so the journal always ends as the last decision said.
 
   QueuedConnection = object
     accepted: AcceptedConnection
@@ -8320,6 +10198,15 @@ type
       ## `Thread` is allocated on its own and never moved: Nim's thread
       ## wrapper keeps the object's address for the thread's whole life, so
       ## they cannot live in a seq that grows.
+    served: seq[int]
+      ## POSIX: the descriptor of every connection a worker is serving, so
+      ## the shutdown can end them (`endServedConnections`). A worker adds
+      ## its descriptor before it reads the first frame and removes it
+      ## BEFORE it closes it, both under `lock`, so the shutdown never acts
+      ## on a descriptor number the process has since reused.
+    endingServed: bool
+      ## Set by `endServedConnections`: a connection a worker takes up
+      ## after it is ended at once rather than served.
 
 var sharedDaemon: SharedDaemon
 var connectionQueue: ConnectionQueue
@@ -8372,16 +10259,18 @@ proc publishDirtyAggregates() {.gcsafe.} =
     # `flushObservationWriter`; see the contract there.
     flushObservationWriter()
     var storePath = ""
-    var profileId = none(string)
+    var hostId = ""
+    var hardwareId = none(string)
     acquire(sharedDaemon.lock)
     try:
       storePath = sharedDaemon.daemon.observationStore.path
-      if sharedDaemon.daemon.observationProfileId.len > 0:
-        profileId = some(sharedDaemon.daemon.observationProfileId)
+      hostId = sharedDaemon.daemon.observationHostId
+      if sharedDaemon.daemon.observationHardwareId.len > 0:
+        hardwareId = some(sharedDaemon.daemon.observationHardwareId)
     finally:
       release(sharedDaemon.lock)
     for key in keys:
-      let payload = aggregatePayload(storePath, key, profileId)
+      let payload = aggregatePayload(storePath, key, hostId, hardwareId)
       acquire(sharedDaemon.lock)
       try:
         discard sharedDaemon.daemon.statsPublisher.publishEstimate(key, payload)
@@ -8692,6 +10581,83 @@ proc stopConnectionQueue() =
   finally:
     release(connectionQueue.lock)
 
+proc servedDescriptor(accepted: AcceptedConnection): int =
+  ## The descriptor `endServedConnections` acts on, or -1 when there is
+  ## none it can end (a named pipe; see that proc).
+  when defined(posix):
+    if accepted.kind == endpointUnixSocket and
+        accepted.handle != osInvalidSocket:
+      return int(accepted.handle)
+  -1
+
+proc beginServing(accepted: AcceptedConnection) =
+  ## A worker is about to serve `accepted`: record it, so the shutdown can
+  ## end it. A connection taken up after the shutdown began to end them is
+  ## ended here at once, so its first read sees end of input.
+  let fd = servedDescriptor(accepted)
+  if fd < 0:
+    return
+  acquire(connectionQueue.lock)
+  try:
+    connectionQueue.served.add(fd)
+    when defined(posix):
+      if connectionQueue.endingServed:
+        discard posix.shutdown(SocketHandle(fd), SHUT_RDWR)
+  finally:
+    release(connectionQueue.lock)
+
+proc stopServing(fd: int) =
+  ## The worker is done with `fd` and is about to close it. MUST come before
+  ## the close: once closed, the number may be reused by anything else in
+  ## the process, and `endServedConnections` must not shut that down.
+  if fd < 0:
+    return
+  acquire(connectionQueue.lock)
+  try:
+    let at = connectionQueue.served.find(fd)
+    if at >= 0:
+      connectionQueue.served.del(at)
+  finally:
+    release(connectionQueue.lock)
+
+proc closeServed(connection: var LocalConnection) =
+  ## Close a connection a worker served, forgetting it first.
+  when defined(posix):
+    if connection.kind == endpointUnixSocket and connection.socket != nil:
+      stopServing(int(connection.socket.getFd()))
+  connection.close()
+
+proc endServedConnections(): int =
+  ## THE SHUTDOWN DOES NOT WAIT FOR ITS CLIENTS. Ends every connection a
+  ## worker is serving and returns how many, so `joinConnectionWorkers`
+  ## can join them.
+  ##
+  ## Without this, the join waited for each client to hang up, and a
+  ## `runquota run` holds its connection for as long as its command runs:
+  ## on a busy host SIGTERM waited for the longest build, and systemd
+  ## SIGKILLed the daemon at its stop timeout (90 s) -- skipping everything
+  ## below, on four of eight fleet hosts at every deploy.
+  ##
+  ## `shutdown(2)` rather than `close(2)`: the worker still owns the
+  ## descriptor and closes it itself. Its blocked read returns end of
+  ## input, it leaves its loop, and `cleanupConnection` treats each session
+  ## as lost exactly as when a client goes away: a running lease becomes
+  ## supervisor-lost and stays in the lease file for the next daemon to
+  ## charge. The client's next request fails with a closed connection.
+  ##
+  ## POSIX only. A Windows worker is blocked in a synchronous `ReadFile` on
+  ## its pipe, which this cannot end; the SCM stop keeps waiting for its
+  ## pipe clients until that is built and verified on a Windows host.
+  acquire(connectionQueue.lock)
+  try:
+    connectionQueue.endingServed = true
+    when defined(posix):
+      for fd in connectionQueue.served:
+        if posix.shutdown(SocketHandle(fd), SHUT_RDWR) == 0:
+          inc result
+  finally:
+    release(connectionQueue.lock)
+
 proc joinConnectionWorkers() =
   ## Joins every worker ever started and frees its `Thread`. After
   ## `stopConnectionQueue`, which stops any more from starting: the list is
@@ -8970,6 +10936,178 @@ else:
     "the host link needs vsock, which this platform does not have"
   proc stopVmLinkListener() = discard
 
+type
+  FleetJournalPlan = object
+    ## What the ship journal should be, decided under the daemon lock and
+    ## applied outside it: setting it is a write to the store, which may
+    ## wait out a retention pass, and nothing else on the host may wait
+    ## behind that: shipping must never cost the host's builds a wait.
+    valid: bool
+    handle: ObservationStore
+    hostId: string
+    on: bool
+    serial: int64
+
+proc fleetJournalPlan(daemon: RunQuotaDaemon): FleetJournalPlan =
+  ## Under the daemon lock. Nothing to do while capture is off: there is no
+  ## store to journal into, and the next install plans again.
+  if not daemon.observationCaptureEnabled:
+    return
+  result.valid = true
+  result.handle = daemon.observationStore.declarationHandle()
+  result.hostId = daemon.observationHostId
+  result.on = daemon.config.fleetShipOn and daemon.config.fleetConfigured and
+    result.hostId.len > 0
+
+proc planFleetJournal(): FleetJournalPlan =
+  ## Under `sharedDaemon.lock`: the plan, numbered in decision order.
+  result = sharedDaemon.daemon.fleetJournalPlan()
+  inc sharedDaemon.fleetPlanSerial
+  result.serial = sharedDaemon.fleetPlanSerial
+
+proc applyFleetJournal(plan: FleetJournalPlan) =
+  ## Outside the daemon lock, under the fleet lock: the journal on for this
+  ## host's rows (every extension table with its trigger), or off. A plan
+  ## older than one already applied is dropped.
+  if not plan.valid or plan.handle.isNil:
+    return
+  acquire(sharedDaemon.fleetLock)
+  defer: release(sharedDaemon.fleetLock)
+  if plan.serial <= sharedDaemon.fleetAppliedSerial:
+    return
+  sharedDaemon.fleetAppliedSerial = plan.serial
+  let ok =
+    if plan.on:
+      plan.handle.setJournalHost(plan.hostId) and
+        plan.handle.ensureExtensionJournalTriggers()
+    else:
+      plan.handle.setJournalHost("")
+  if not ok:
+    try:
+      echo "runquota fleet: could not turn the ship journal " &
+        (if plan.on: "on" else: "off") & ": " & plan.handle.lastError
+      flushFile(stdout)
+    except CatchableError:
+      discard
+
+const MaxAckErrorBytes = 1024
+  ## The longest shipper error an `AckExport` records; a longer one is cut.
+
+proc handleFleetRequest(connection: var LocalConnection;
+                        context: var ConnectionContext; frame: RqspFrame) =
+  ## `ExportSince` and `AckExport` (docs/database.md, "Shipping to the
+  ## fleet store"), on the connection worker and OUTSIDE the daemon lock:
+  ## only the snapshot of the store handle and `[fleet]` is taken under it.
+  ##
+  ## HOST ADMINISTRATOR ONLY, from peer credentials: an export holds every
+  ## consenting owner's rows, so only the host may ask (the shipper runs as
+  ## the daemon's account).
+  if not context.peer.peerIsHostAdministrator(daemonOwnerId()):
+    connection.sendError(frame.header.requestId, diagnostic(diagDenied,
+      "only a host administrator may export to the fleet store",
+      "the shipper (`runquota fleet ship`) runs as the daemon's account"))
+    return
+  var handle: ObservationStore = nil
+  var owners: FleetOwners
+  var configured = false
+  acquire(sharedDaemon.lock)
+  try:
+    if sharedDaemon.daemon.observationCaptureEnabled:
+      handle = sharedDaemon.daemon.observationStore.declarationHandle()
+    configured = sharedDaemon.daemon.config.fleetConfigured and
+      sharedDaemon.daemon.config.fleetShipOn
+    owners = FleetOwners(
+      shareOwners: sharedDaemon.daemon.config.fleetShareOwners,
+      agentOwners: sharedDaemon.daemon.config.fleetAgentOwners)
+  finally:
+    release(sharedDaemon.lock)
+  if handle.isNil:
+    connection.sendError(frame.header.requestId, diagnostic(diagUnavailable,
+      "capture is off on this daemon: there is no store to export from"))
+    return
+  case frame.header.messageKind
+  of rqExportSince:
+    var msg: ExportSinceMessage
+    if not decodeExportSince(frame.payload, msg):
+      connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
+        "invalid ExportSince payload"))
+      return
+    if not configured:
+      connection.sendError(frame.header.requestId, diagnostic(
+        diagUnavailable, "this host does not ship to the fleet store",
+        "the host file has no [fleet] table, or fleet-ship is off"))
+      return
+    let spool = handle.path.parentDir / "fleet-spool"
+    acquire(sharedDaemon.fleetLock)
+    var spoolRefusal = ""
+    let exported =
+      try:
+        # The spool and every artifact are the daemon's alone from their
+        # first instant (`store_files`), on Windows by a DACL set at create.
+        if sharedDaemon.fleetSpoolReady != spool:
+          var aside = ""
+          spoolRefusal = prepareFleetSpool(spool, aside)
+          if spoolRefusal.len == 0:
+            sharedDaemon.fleetSpoolReady = spool
+          if aside.len > 0:
+            try:
+              echo "runquota fleet: the existing spool was not provably " &
+                "the daemon's and was set aside at " & aside
+              flushFile(stdout)
+            except CatchableError: discard
+        if spoolRefusal.len > 0: FleetExport()
+        else: handle.exportSince(owners, int(msg.maxEntries), spool,
+          unixMillisNow(), createArtifactFile)
+      finally:
+        release(sharedDaemon.fleetLock)
+    if spoolRefusal.len > 0:
+      connection.sendError(frame.header.requestId, diagnostic(diagInternal,
+        "fleet export refused: " & spoolRefusal))
+      return
+    if not exported.ok:
+      connection.sendError(frame.header.requestId, diagnostic(diagInternal,
+        "fleet export failed: " & exported.detail))
+      return
+    var answer = ExportAnswerMessage(firstSeq: uint64(exported.firstSeq),
+      lastSeq: uint64(exported.lastSeq), remaining: exported.remaining)
+    for artifact in exported.artifacts:
+      answer.artifacts.add(ExportArtifactWire(
+        consentClass: $artifact.consentClass, policy: $artifact.policy,
+        path: artifact.path, sizeBytes: uint64(max(0'i64, artifact.sizeBytes)),
+        digest: artifact.digest, rows: uint64(max(0'i64, artifact.rows))))
+    for (table, rows) in exported.unshippedPruned:
+      if answer.unshippedPruned.len < MaxExportPrunedTables:
+        answer.unshippedPruned.add((table, uint64(max(0'i64, rows))))
+    connection.sendResponse(rqExportAnswer, frame.header.requestId,
+      encodeExportAnswer(answer))
+  of rqAckExport:
+    var msg: AckExportMessage
+    if not decodeAckExport(frame.payload, msg):
+      connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
+        "invalid AckExport payload"))
+      return
+    if msg.seq > uint64(high(int64)) or
+        msg.nextAttemptAtUnixMillis > uint64(high(int64)):
+      connection.sendError(frame.header.requestId, diagnostic(
+        diagInvalidArgument, "AckExport value out of range"))
+      return
+    # Cut at a character boundary, so the kept text stays valid UTF-8 for
+    # `runquota fleet status --json`: back off over continuation bytes.
+    var cut = min(msg.error.len, MaxAckErrorBytes)
+    if cut < msg.error.len:
+      while cut > 0 and (uint8(msg.error[cut]) and 0xC0'u8) == 0x80'u8:
+        dec cut
+    let error = msg.error[0 ..< cut]
+    let refusal = handle.ackExport(int64(msg.seq), msg.failed, error,
+      int64(msg.nextAttemptAtUnixMillis), unixMillisNow())
+    if refusal.len > 0:
+      connection.sendError(frame.header.requestId, diagnostic(
+        diagInvalidArgument, refusal))
+      return
+    connection.sendResponse(rqExportAcked, frame.header.requestId, "")
+  else:
+    discard
+
 proc handleSharedConnection(accepted: AcceptedConnection;
                             socketClass: string) {.thread, gcsafe.} =
   {.cast(gcsafe).}:
@@ -8998,7 +11136,7 @@ proc handleSharedConnection(accepted: AcceptedConnection;
       noteConnectionFailure(
         "runquota connection ended before Hello: " &
         "the peer sent no readable frame of a known kind")
-      localConnection.close()
+      closeServed(localConnection)
       return
     # OUTSIDE THE LOCK: reading the peer's token and resolving its name may
     # block, and nothing else on the host may wait behind that.
@@ -9018,7 +11156,7 @@ proc handleSharedConnection(accepted: AcceptedConnection;
       noteConnectionFailure(
         "runquota connection refused at Hello: " &
         "the peer's opening frame was rejected")
-      localConnection.close()
+      closeServed(localConnection)
       return
     try:
       while localConnection.receiveFrameOrDiagnostic(frame):
@@ -9040,18 +11178,32 @@ proc handleSharedConnection(accepted: AcceptedConnection;
             release(sharedDaemon.lock)
           context.preparedDeclaration = prepareDeclaration(handle, captureOn,
             context, frame)
+        if frame.header.messageKind in {rqExportSince, rqAckExport}:
+          # OUTSIDE THE LOCK, WHOLE: an export reads the store and writes an
+          # artifact, which may take seconds and may wait out a retention
+          # pass. Only the snapshot of what it needs is taken under the
+          # lock, so shipping never makes another request wait.
+          handleFleetRequest(localConnection, context, frame)
+          continue
+        var journal: FleetJournalPlan
         acquire(sharedDaemon.lock)
         try:
           sharedDaemon.daemon.handleRequest(localConnection, context, frame)
+          # A reload may add or remove `[fleet]`, and a declaration may have
+          # created a table that needs its journal trigger.
+          if frame.header.messageKind in {rqReloadHostConfig,
+              rqDeclareExtension}:
+            journal = planFleetJournal()
         finally:
           release(sharedDaemon.lock)
+        applyFleetJournal(journal)
     finally:
       acquire(sharedDaemon.lock)
       try:
         sharedDaemon.daemon.cleanupConnection(context)
       finally:
         release(sharedDaemon.lock)
-      localConnection.close()
+      closeServed(localConnection)
 
 proc connectionWorker() {.thread, gcsafe.} =
   ## ONE CONNECTION MUST NOT BE ABLE TO TAKE THE HOST'S LEASE AUTHORITY WITH
@@ -9082,13 +11234,16 @@ proc connectionWorker() {.thread, gcsafe.} =
     if not dequeueConnection(queued):
       break
     let accepted = queued.accepted
+    beginServing(accepted)
     try:
       handleSharedConnection(accepted, queued.socketClass)
     except CatchableError as error:
       # The descriptor is ours to release: `handleSharedConnection` closes
       # its `LocalConnection` on every path it reaches, so anything arriving
       # here either never built one or died holding a wrapper that closing
-      # again would not help.
+      # again would not help. Forgotten first, as every close of a served
+      # connection is (`stopServing`).
+      stopServing(servedDescriptor(accepted))
       accepted.close()
       # Counted through the one helper, which also carries the "said once"
       # rule. THIS ARM IS NOT LIMITED TO POST-HELLO FAILURES: it wraps the
@@ -9603,7 +11758,7 @@ else:
 # that starts a daemon and waits a bounded time for it (reprobuild waits
 # 15 s) reported it unreachable.
 #
-# WHY DEFERRING IS ALLOWED. OS-4 (`docs/database.md`, "Corruption
+# WHY DEFERRING IS ALLOWED. Degrade, never fail (`docs/database.md`, "Corruption
 # handling"): a store that fails its check "degrades to no capture and the
 # daemon keeps serving leases". Lease service never depended on the verdict;
 # only capture does. So the endpoint binds and serves at once, and capture
@@ -9725,7 +11880,7 @@ proc captureOpenerMain() {.thread, gcsafe.} =
   ##
   ## A FAILURE HERE MUST NOT TAKE THE HOST'S LEASE AUTHORITY WITH IT (see
   ## `connectionWorker`): it is reported as a store that could not be
-  ## opened, which is what OS-4 says a store failure is.
+  ## opened, which degrades to no capture and nothing worse.
   {.cast(gcsafe).}:
     var config: DaemonConfig
     var bootId = ""
@@ -9746,7 +11901,7 @@ proc captureOpenerMain() {.thread, gcsafe.} =
             ": could not be opened (" & error.msg.replace("\n", " ") &
             "); capture disabled",
           schemaVersion: -1),
-        hostId: "", profileId: "",
+        hostId: "", hardwareId: "",
         identityReport: "runquota observation store " &
           config.observationDbPath &
           ": host identity and hardware profile not recorded; capture " &
@@ -9754,6 +11909,7 @@ proc captureOpenerMain() {.thread, gcsafe.} =
         users: @[])
     var storeLine = ""
     var identityLine = ""
+    var journal: FleetJournalPlan
     acquire(sharedDaemon.lock)
     try:
       # MOVED, not copied: the store ref must end this block owned by the
@@ -9761,8 +11917,10 @@ proc captureOpenerMain() {.thread, gcsafe.} =
       sharedDaemon.daemon.installCapture(move setup)
       storeLine = sharedDaemon.daemon.observationStore.report
       identityLine = sharedDaemon.daemon.observationIdentityReport
+      journal = planFleetJournal()
     finally:
       release(sharedDaemon.lock)
+    applyFleetJournal(journal)
     try:
       echo storeLine
       echo identityLine
@@ -9910,6 +12068,7 @@ proc serve*(config: DaemonConfig): int =
       releaseEndpointLock(lifetimeLock)
     return endpointRefusedExitCode
   initLock(sharedDaemon.lock)
+  initLock(sharedDaemon.fleetLock)
   initConnectionQueue()
   # THE STORE IS NOT OPENED HERE. See `captureOpenerMain`.
   sharedDaemon.daemon = initDaemon(config, deferCapture = true)
@@ -9943,13 +12102,20 @@ proc serve*(config: DaemonConfig): int =
     stopEstimateStore(sharedDaemon.daemon.estimateStore)
     stopAmbientSampler()
     stopRetentionSweeper()
+    when defined(windows):
+      if storeFileNarrowerActive(): stopStoreFileNarrower()
     stopObservationWriter()
     deinitLock(sharedDaemon.lock)
+    deinitLock(sharedDaemon.fleetLock)
     deinitConnectionQueue()
     when defined(posix):
       releaseEndpointLock(lifetimeLock)
     return startRefusal
   sharedDaemon.daemon.state = dsServing
+  # THE LEASE FILE, AFTER THE ENDPOINT IS BOUND -- one endpoint, one writer --
+  # and BEFORE any connection is served, so no grant precedes the charge of
+  # the leases the previous daemon recorded as running.
+  sharedDaemon.daemon.startLeaseFile()
   # AFTER the rendezvous directory exists and has been verified, because the
   # published table lives in it and is discovered the same way the socket is.
   sharedDaemon.daemon.startStatsPublisher()
@@ -9967,22 +12133,23 @@ proc serve*(config: DaemonConfig): int =
   # operator sees, on the line they already read, whether this host's
   # endpoint is group-gated or owner-only.
   #
-  # M13b's table is reported on THIS line for the same reason the
+  # The published aggregate table is reported on THIS line for the same reason the
   # degradation is: the startup output is a FIXED THREE LINES that readers
   # consume by count, and a fourth would leave every reader of the third one
   # misreading or blocked. That rule has already cost this campaign one
-  # defect (M13's unfolded `OSError.msg`), so a new subsystem appends rather
+  # defect (an unfolded `OSError.msg`), so a new subsystem appends rather
   # than announces.
   echo "runquotad listening " & config.endpoint.path &
     rendezvousDegradationReport() &
     (if activated: " (socket activation: descriptor " &
        $config.socketActivation.fd & ")" else: "") &
     classSocketReport() & "; " &
-    statsPublisherReport(sharedDaemon.daemon.statsPublisher)
-  # The report is the "clear report" half of OS-4: a store that will not
+    statsPublisherReport(sharedDaemon.daemon.statsPublisher) & "; " &
+    sharedDaemon.daemon.leaseFileReport()
+  # The report is the "clear report" half of degrade-never-fail: a store that will not
   # open says so on stdout and the daemon carries on serving leases.
   #
-  # EXACTLY THREE STARTUP LINES, ALWAYS, and the "always" is new with M13.
+  # EXACTLY THREE STARTUP LINES, ALWAYS, and the "always" is new with the socket write path.
   # It used to be three lines when a store path was given and one when it
   # was not — a distinction that stopped existing the moment capture became
   # ON WITHOUT ANY FLAG, because there is now always a store to report on,
@@ -10048,8 +12215,8 @@ proc serve*(config: DaemonConfig): int =
   # exists to serve what the loop below accepts -- so this is the first
   # moment at which "running" is true. The observation store is NOT part of
   # that: it may still be under its open-time check, and leases do not wait
-  # for it (OS-4), so neither does the SCM -- whose start timeout a cold
-  # check of a large store would otherwise exceed. Reporting it from the dispatcher thread instead would
+  # for it (a store failure degrades, never fails), so neither does the
+  # SCM -- whose start timeout a cold check of a large store would otherwise exceed. Reporting it from the dispatcher thread instead would
   # make `sc start runquotad` succeed for a daemon that then refused its
   # endpoint and exited 3, which is precisely the class of failure the SCM
   # protocol exists to stop hiding.
@@ -10228,6 +12395,13 @@ proc serve*(config: DaemonConfig): int =
       listener.close()
       stopClassSockets()
       listenerClosed = true
+      # AND ITS LEASE FILE, at once. No client is connected (that is the
+      # decision), so nothing is left to record, and the daemon that follows
+      # may already be starting: on Windows a file still mapped here could
+      # not be replaced by it.
+      acquire(sharedDaemon.lock)
+      sharedDaemon.daemon.leaseFile.close()
+      release(sharedDaemon.lock)
     # THE SCM'S STOP GRACE IS RE-ARMED BEFORE THE LONG PART BEGINS. What
     # follows joins a worker pool, stops four background threads and lets a
     # retention pass and an observation-store drain finish; under load that
@@ -10251,12 +12425,6 @@ proc serve*(config: DaemonConfig): int =
     # operator who signals twice is asking for the stop to stop being
     # polite.
     uninstallShutdownHandler()
-    stopConnectionQueue()
-    joinConnectionWorkers()
-    # Both link threads take the daemon lock, so they go before it is taken
-    # below and long before it is deinitialised.
-    stopVmLinkListener()
-    stopHostLink()
     # THE OPENER MUST HAVE FINISHED before the writer, sampler and sweeper
     # are stopped below, because it is what starts them: stopping them first
     # would let it start them again behind the shutdown. It also takes the
@@ -10264,6 +12432,13 @@ proc serve*(config: DaemonConfig): int =
     # shutdown that arrives during the store's check therefore waits for the
     # check -- a read in progress on that thread is not ours to interrupt
     # mid-way. It is JOINED at the very end; see `captureOpenerLock`.
+    #
+    # AND BEFORE THE CONNECTION WORKERS ARE JOINED. Installing the store
+    # updates the owner ledger (`recordOwedOwner`), whose entries a worker
+    # allocated when it answered a Hello; under ORC freeing them needs that
+    # worker's allocator, which dies with the worker. A SIGTERM during the
+    # store's check used to join the workers first, and the opener then
+    # crashed the daemon (SIGSEGV) freeing their memory.
     if captureOpenerRunning:
       acquire(captureOpenerLock)
       try:
@@ -10271,6 +12446,19 @@ proc serve*(config: DaemonConfig): int =
           wait(captureOpenerCond, captureOpenerLock)
       finally:
         release(captureOpenerLock)
+    stopConnectionQueue()
+    # NOT WAITING FOR CLIENTS: see `endServedConnections`. Said in the log,
+    # so a stop that still runs long can be told apart from one that ended
+    # every client and then waited on something else.
+    let ended = endServedConnections()
+    if ended > 0:
+      stderr.writeLine("runquotad: stopping; ended " & $ended &
+        " client connection(s) still open")
+    joinConnectionWorkers()
+    # Both link threads take the daemon lock, so they go before it is taken
+    # below and long before it is deinitialised.
+    stopVmLinkListener()
+    stopHostLink()
     # BEFORE the daemon lock is taken below, and before the writer is
     # stopped: this thread takes that lock itself, so joining it from
     # inside would deadlock, and its final drain needs the observation
@@ -10290,6 +12478,8 @@ proc serve*(config: DaemonConfig): int =
       # leave its final drain queued behind a transaction nothing was
       # waiting on any more.
       stopRetentionSweeper()
+      when defined(windows):
+        if storeFileNarrowerActive(): stopStoreFileNarrower()
       stopObservationWriter()
       # EVERY WRITER HAS STOPPED, so the pooled SQLite connections are idle
       # and nothing will take one again. Closing them is what checkpoints
@@ -10303,6 +12493,9 @@ proc serve*(config: DaemonConfig): int =
       # would turn "tolerate staleness", which is specified behaviour, into
       # a path nothing ever takes.
       sharedDaemon.daemon.statsPublisher.close()
+      # The FILE stays too, and it matters more: it is what the next daemon
+      # reads to charge the leases still running.
+      sharedDaemon.daemon.leaseFile.close()
     finally:
       release(sharedDaemon.lock)
       # LAST, after the writer's state has been reset and every thread that
@@ -10323,6 +12516,7 @@ proc serve*(config: DaemonConfig): int =
         listener.close()
         stopClassSockets()
       deinitLock(sharedDaemon.lock)
+      deinitLock(sharedDaemon.fleetLock)
       deinitConnectionQueue()
       # THE LIFETIME LOCK GOES LAST: until here this process still holds the
       # endpoint's directory files, and a launcher that saw the lock free

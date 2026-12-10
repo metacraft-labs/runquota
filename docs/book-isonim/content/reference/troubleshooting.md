@@ -49,9 +49,8 @@ conclude from a broken instrument that the system is fast.*
 
 ## The daemon starts but capture is off
 
-Capture is off by default: start `runquotad` with `--measurement capture=on`
-to record. With that given, its startup lines say why capture is still off.
-The common reason:
+Capture is on by default, so a daemon that is not recording says why in its
+startup lines. The common reason:
 
 ```text
 runquota host identity /var/lib/runquota/host-id: cannot persist -- the
@@ -72,15 +71,14 @@ enabled.
 And two that are not a problem at all:
 
 ```text
-runquota observation store: capture off (the default; turn it on with
---measurement capture=on); no observations are recorded and no store file is
-opened
+runquota observation store: capture off (--measurement capture=off; it is on
+by default); no observations are recorded and no store file is opened
 runquota observation store: capture disabled by --no-write-stats; no
 observations are recorded and no store file is opened
 ```
 
-Capture is off by default because it costs more than the measurement budget
-allows; see [the observation store](/usage_guide/observations#turning-capture-on).
+Both are the operator's choice; see
+[the observation store](/usage_guide/observations#capture-is-on).
 
 ## The socket is owner-only and colleagues cannot connect
 
@@ -124,6 +122,33 @@ The CLI did not recognise the invocation, a
 [usage error](/usage_guide/cli#the-runquota-cli). The most common cause is a
 missing `--json` — `sessions`, `leases`, `topology` and `observations` all
 require it and have no text renderer.
+
+## Nothing is granted, and the startup line says LEASE FILE REFUSED
+
+The daemon found a lease file it cannot read: a format version newer than it
+knows, or a record that fails its checks. Requests queue with a reason naming
+the file, and `runquota status --json` shows `lease_file` with `state:
+"refused"`, `found_version` and `reason`. Such a file may describe processes
+that still hold capacity, so the daemon grants nothing rather than guess.
+Start a `runquotad` that reads that version, or, once no process leased under
+it is still running, remove the file: the next admission decision then
+grants, without a restart. See [Running leases across a
+restart](/usage_guide/daemon#running-leases-across-a-restart).
+
+## Nothing is granted, and the startup line says LEASE FILE UNAVAILABLE
+
+The daemon could not create its lease file (`<socket>.leases`), usually
+because the file system holding the endpoint is full or read-only.
+`runquota status --json` shows `lease_file` with `state: "unavailable"` and
+the system's error as `reason`, and queued requests name it. Free the space
+or fix the directory: the next admission decision creates the file and
+grants, without a restart.
+
+A directory that does not exist at all is not this case. The daemon then runs
+without a lease file and grants (`state: "off"`, with a `reason` naming the
+directory). On Windows that is `C:\ProgramData\runquota` on an unprovisioned
+host; [Provisioning a host](/getting_started/provisioning#provisioning-by-hand)
+creates it.
 
 ## Lease counts look wrong after a client crashed
 

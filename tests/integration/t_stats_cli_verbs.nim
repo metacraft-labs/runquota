@@ -59,6 +59,7 @@ const
   OtherKey = "cli/owned-by-someone-else"
   OomKey = "cli/oom-victim"
   NeverKey = "cli/never-recorded"
+  SummaryKey = "cli/summarised"
   OtherUid = 4043'i64
   OtherOwnerName = "fixture-other-owner"
   MiB = 1024'u64 * 1024'u64
@@ -179,25 +180,34 @@ type SyntheticRow = object
   termination: Termination
   exitStatus: int64
   completeness: CaptureCompleteness
+  startedAt: int64
+    ## 0: the fixture default, ``30_000 + index``. A case that inserts rows
+    ## from several runs sets it, so "newest" is a fact of the fixture and
+    ## not of insertion order.
+  peakRss: int64
+    ## 0: the fixture default, ``1_000 + index``.
 
 proc insertSynthetic(store: ObservationStore; hostId, runId: string;
                      rows: openArray[SyntheticRow]) =
   for index, row in rows:
+    let started =
+      if row.startedAt > 0: row.startedAt else: 30_000 + int64(index)
     doAssert store.insertExecution(ExecutionRow(
       executionId: "exec-cli-" & row.suffix & "-" & $index,
       hostId: hostId,
-      hostProfileId: some(row.profileId),
+      hardwareId: some(row.profileId),
       runId: runId,
       commandStatsId: row.statsKey,
       leaseId: none(int64),
-      startedAtUnixMillis: 30_000 + int64(index),
-      finishedAtUnixMillis: 30_000 + int64(index) + row.durationMillis,
+      startedAtUnixMillis: started,
+      finishedAtUnixMillis: started + row.durationMillis,
       durationMillis: row.durationMillis,
       exitStatus: row.exitStatus,
       termination: row.termination,
       attempt: 1,
       retryOf: none(string),
-      peakRssBytes: 1_000 + int64(index),
+      peakRssBytes:
+        (if row.peakRss > 0: row.peakRss else: 1_000 + int64(index)),
       cpuUserMillis: none(int64),
       cpuSysMillis: none(int64),
       maxProcesses: 1,
@@ -208,24 +218,15 @@ proc insertSynthetic(store: ObservationStore; hostId, runId: string;
       droppedObservations: 0,
       ownerUid: row.ownerUid)), store.lastError
 
-proc syntheticProfile(hostId, profileId: string): HostProfileRow =
-  let hardware = HardwareProfile(
+proc retiredHardware(): HardwareProfile =
+  ## A second hardware identity on the daemon's host, as a host whose
+  ## hardware changed holds one.
+  HardwareProfile(
     cpuModel: "CLI Retired Builder 64", physicalCores: 64,
     logicalCores: 64, ramBytes: 256_000_000_000'i64, swapBytes: 0,
     diskClass: dcNvme, fsType: "ext4", arch: "x86_64", os: "linux",
     osVersion: "6.0", kernelVersion: "6.0", virtualization: "none",
     cpuShareGroup: "")
-  HostProfileRow(
-    hostId: hostId, profileId: profileId,
-    profileHash: profileHash(hardware),
-    validFromUnixMillis: 1, validToUnixMillis: some(2'i64),
-    cpuModel: hardware.cpuModel, physicalCores: hardware.physicalCores,
-    logicalCores: hardware.logicalCores, ramBytes: hardware.ramBytes,
-    swapBytes: hardware.swapBytes, diskClass: hardware.diskClass,
-    fsType: hardware.fsType, arch: hardware.arch, os: hardware.os,
-    osVersion: hardware.osVersion, kernelVersion: hardware.kernelVersion,
-    virtualization: hardware.virtualization,
-    cpuShareGroup: hardware.cpuShareGroup)
 
 proc ndjson(answer: CliResult): seq[JsonNode] =
   for line in answer.outText.splitLines():
@@ -257,9 +258,10 @@ suite "stats_cli_verbs":
       ["--host-identity-file", offState / "host-id",
        "--ambient-sample-interval-millis", "0",
        "--no-write-stats"])
-    var offExport, offTop, offCapture: CliResult
+    var offExport, offSummary, offTop, offCapture: CliResult
     try:
       offExport = runCli("stats", "export")
+      offSummary = runCli("stats", "summary", SeedKey)
       offTop = runCli("stats", "top", "--json")
       offCapture = runCli("stats", "capture", "--json")
     finally:
@@ -274,6 +276,8 @@ suite "stats_cli_verbs":
     check "capture-off" in offExport.errText
     check "NOT an empty result" in offExport.errText
     check offTop.code == 4
+    check offSummary.code == 4
+    check "capture-off" in offSummary.outText
     check offCapture.code == 4
     let offTopJson = parseJson(offTop.outText)
     check offTopJson["status"].getStr == "capture-off"
@@ -286,7 +290,7 @@ suite "stats_cli_verbs":
     let onSocket = rendezvousDir(onRoot, endpointPolicy2) / "d.sock"
     require privateEndpointGroup(offSocket.parentDir) == privateEndpointGroup(onSocket.parentDir)
     let onState = hostStateDir(onRoot)
-    let dbPath = onState / "observations.sqlite3"
+    let dbPath = onState / "observations" / "observations.sqlite3"
     putEnv("RUNQUOTA_SOCKET", onSocket)
     var onDaemon = startDaemon(onSocket,
       ["--host-identity-file", onState / "host-id",
@@ -346,7 +350,7 @@ suite "stats_cli_verbs":
     defer: restorePrivateBrokerPolicy(endpointPolicy3)
     let socketPath = rendezvousDir(root, endpointPolicy3) / "d.sock"
     let state = hostStateDir(root)
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     putEnv("RUNQUOTA_SOCKET", socketPath)
     var daemon = startDaemon(socketPath,
       ["--host-identity-file", state / "host-id",
@@ -404,7 +408,7 @@ suite "stats_cli_verbs":
     defer: restorePrivateBrokerPolicy(endpointPolicyLimit)
     let socketPath = rendezvousDir(root, endpointPolicyLimit) / "d.sock"
     let state = hostStateDir(root)
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     putEnv("RUNQUOTA_SOCKET", socketPath)
     var daemon = startDaemon(socketPath,
       ["--host-identity-file", state / "host-id",
@@ -475,7 +479,7 @@ suite "stats_cli_verbs":
     defer: restorePrivateBrokerPolicy(endpointPolicy4)
     let socketPath = rendezvousDir(root, endpointPolicy4) / "d.sock"
     let state = hostStateDir(root)
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     putEnv("RUNQUOTA_SOCKET", socketPath)
     var daemon = startDaemon(socketPath,
       ["--host-identity-file", state / "host-id",
@@ -486,15 +490,15 @@ suite "stats_cli_verbs":
       let realRows = waitForExecutions(dbPath, 1)
       check realRows.len >= 1
       let hostId = realRows[0].hostId
-      let liveProfileId = realRows[0].hostProfileId.get
+      let liveProfileId = realRows[0].hardwareId.get
       let runId = realRows[0].runId
       client.close()
 
       let store = openObservationStore(dbPath)
       check store.captureEnabled
-      let retiredProfileId = "profile-cli-retired"
-      check store.insertHostProfile(syntheticProfile(hostId,
-        retiredProfileId))
+      let retiredProfileId = store.ensureHostHardware(hostId,
+        retiredHardware(), 1)
+      check retiredProfileId == profileHash(retiredHardware())
       # The other owner is a fixture and needs its `users` row before an
       # execution may name it (schema version 6); the caller's was recorded
       # by the daemon from the connection above.
@@ -516,7 +520,7 @@ suite "stats_cli_verbs":
 
       # SELF-DESCRIBING: the row carries the opaque stats key AND the
       # context that explains it. A caller cannot join to `runs` or
-      # `host_profiles` themselves -- the daemon is the only reader -- so
+      # `hardware_identities` themselves -- the daemon is the only reader -- so
       # a row that carried only ids would be unusable.
       let oom = runCli("stats", "export", OomKey).ndjson
       check oom.len == 1
@@ -526,7 +530,7 @@ suite "stats_cli_verbs":
       check row["cpu_model"].getStr.len > 0
       check row["logical_cores"].getInt > 0
       check row["os"].getStr.len > 0
-      check row["host_profile_id"].getStr == liveProfileId
+      check row["hardware_id"].getStr == liveProfileId
 
       # THE TERMINATION IS THE ANSWER TO "WAS THAT AN OOM", and it is not
       # inferable from the exit status, which is 0 on this row.
@@ -578,20 +582,20 @@ suite "stats_cli_verbs":
       let narrow = runCli("stats", "export", SeedKey)
       var narrowProfiles: seq[string] = @[]
       for entry in narrow.ndjson:
-        if entry["host_profile_id"].getStr notin narrowProfiles:
-          narrowProfiles.add(entry["host_profile_id"].getStr)
+        if entry["hardware_id"].getStr notin narrowProfiles:
+          narrowProfiles.add(entry["hardware_id"].getStr)
       check narrowProfiles == @[liveProfileId]
       let wide = runCli("stats", "export", SeedKey, "--all-profiles")
       var wideProfiles: seq[string] = @[]
       for entry in wide.ndjson:
-        if entry["host_profile_id"].getStr notin wideProfiles:
-          wideProfiles.add(entry["host_profile_id"].getStr)
+        if entry["hardware_id"].getStr notin wideProfiles:
+          wideProfiles.add(entry["hardware_id"].getStr)
       check retiredProfileId in wideProfiles
       check liveProfileId in wideProfiles
       # And the hardware travels with the row, so the two are visibly not
       # the same measurement.
       for entry in wide.ndjson:
-        if entry["host_profile_id"].getStr == retiredProfileId:
+        if entry["hardware_id"].getStr == retiredProfileId:
           check entry["cpu_model"].getStr == "CLI Retired Builder 64"
     finally:
       daemon.stop()
@@ -610,7 +614,7 @@ suite "stats_cli_verbs":
     defer: restorePrivateBrokerPolicy(endpointPolicy5)
     let socketPath = rendezvousDir(root, endpointPolicy5) / "d.sock"
     let state = hostStateDir(root)
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     putEnv("RUNQUOTA_SOCKET", socketPath)
     var daemon = startDaemon(socketPath,
       ["--host-identity-file", state / "host-id",
@@ -621,14 +625,14 @@ suite "stats_cli_verbs":
       let realRows = waitForExecutions(dbPath, 1)
       check realRows.len >= 1
       let hostId = realRows[0].hostId
-      let liveProfileId = realRows[0].hostProfileId.get
+      let liveProfileId = realRows[0].hardwareId.get
       let runId = realRows[0].runId
       client.close()
 
       let store = openObservationStore(dbPath)
-      let retiredProfileId = "profile-cli-retired"
-      check store.insertHostProfile(syntheticProfile(hostId,
-        retiredProfileId))
+      let retiredProfileId = store.ensureHostHardware(hostId,
+        retiredHardware(), 1)
+      check retiredProfileId == profileHash(retiredHardware())
       store.insertSynthetic(hostId, runId, [
         SyntheticRow(suffix: "r1", statsKey: SeedKey,
           profileId: retiredProfileId, ownerUid: some(callerOwnerUid()),
@@ -654,6 +658,158 @@ suite "stats_cli_verbs":
           total += entry["sample_count"].getInt
       check total == 3
       check "never combined" in wide.outText
+    finally:
+      daemon.stop()
+      closePooledConnections(dbPath)
+
+  # -------------------------------------------------------------------------
+  # `summary`: the baseline, the flakiness and the last pass in one step.
+  # -------------------------------------------------------------------------
+
+  test "summary answers baseline, outcomes and last pass per hardware profile":
+    # THE FIXTURE IS WORKED OUT BY HAND, so every figure asserted below is
+    # one a reader can recompute. On the live profile, two runs:
+    #
+    #   run A, commit aaaa: exited 0 in 100, 200, 300 ms; exited 1 in 400 ms
+    #   run B, commit bbbb: exited 0 in 500 ms; OOM-killed (degraded) after
+    #                       900 ms with a 9 MB peak; exited 0 in 600 ms
+    #
+    # Durations are taken over COMPLETE rows only (the degraded 900 ms is not
+    # comparable), nearest-rank: of 100..600, p50 is the 3rd = 300 and p90
+    # the 6th = 600, and max is 600, not 900. Peak memory is over every row:
+    # 9 MB. Outcomes: 5 ok, 1 failed, 1 oom_killed. The newest pass is the
+    # 600 ms row at bbbb; the newest failure is the OOM at bbbb, and the
+    # exit-1 row at aaaa is older. On a retired profile: two passes, 50 and
+    # 70 ms, which must never be folded into the figures above.
+    let privateOwner = bindPrivateBrokerOwnerToCaller()
+    defer: restorePrivateBrokerOwner(privateOwner)
+    let root = scratchRoot("summary")
+    defer: removeScratchRoot(root)
+    var endpointPolicy6: PrivateBrokerCallerPolicyBinding
+    defer: restorePrivateBrokerPolicy(endpointPolicy6)
+    let socketPath = rendezvousDir(root, endpointPolicy6) / "d.sock"
+    let state = hostStateDir(root)
+    let dbPath = state / "observations" / "observations.sqlite3"
+    putEnv("RUNQUOTA_SOCKET", socketPath)
+    var daemon = startDaemon(socketPath,
+      ["--host-identity-file", state / "host-id",
+       "--ambient-sample-interval-millis", "0"])
+    try:
+      var client = connectDefault()
+      client.completeOneExecution(SeedKey, 20)
+      let realRows = waitForExecutions(dbPath, 1)
+      check realRows.len >= 1
+      let hostId = realRows[0].hostId
+      let liveProfileId = realRows[0].hardwareId.get
+      let me = some(callerOwnerUid())
+      client.close()
+
+      let store = openObservationStore(dbPath)
+      let retiredProfileId = store.ensureHostHardware(hostId,
+        retiredHardware(), 1)
+      for (runId, commit) in [("run-summary-a", "aaaa"),
+                              ("run-summary-b", "bbbb")]:
+        check store.insertRun(RunRow(runId: runId, hostId: hostId,
+          tool: "fixture", toolVersion: "1", invocationKind: "test",
+          startedAtUnixMillis: 1_000, gitCommit: some(commit),
+          captureCompleteness: ccComplete, ownerUid: me))
+      proc row(suffix: string; profile: string; started, millis: int64;
+               termination = tExited; exitStatus = 0'i64;
+               completeness = ccComplete; peak = 0'i64): SyntheticRow =
+        SyntheticRow(suffix: suffix, statsKey: SummaryKey, profileId: profile,
+          ownerUid: me, durationMillis: millis, termination: termination,
+          exitStatus: exitStatus, completeness: completeness,
+          startedAt: started, peakRss: peak)
+      store.insertSynthetic(hostId, "run-summary-a", [
+        row("a1", liveProfileId, 41_000, 100),
+        row("a2", liveProfileId, 41_001, 200),
+        row("a3", liveProfileId, 41_002, 300),
+        row("a4", liveProfileId, 41_003, 400, exitStatus = 1),
+        row("r1", retiredProfileId, 41_004, 50),
+        row("r2", retiredProfileId, 41_005, 70)])
+      store.insertSynthetic(hostId, "run-summary-b", [
+        row("b1", liveProfileId, 42_000, 500),
+        row("b2", liveProfileId, 42_001, 900, termination = tOomKilled,
+          completeness = ccDegraded, peak = 9_000_000),
+        row("b3", liveProfileId, 42_002, 600)])
+
+      let narrow = runCli("stats", "summary", SummaryKey, "--json")
+      check narrow.code == 0
+      let parsed = parseJson(narrow.outText)
+      check parsed["verb"].getStr == "summary"
+      check parsed["status"].getStr == "ok"
+      check parsed["profiles"].len == 1
+      let live = parsed["profiles"][0]
+      check live["profile"]["profile_id"].getStr == liveProfileId
+      check live["runs"].getInt == 7
+      check live["complete_runs"].getInt == 6
+      check live["duration_millis"]["p50"].getInt == 300
+      check live["duration_millis"]["p90"].getInt == 600
+      check live["duration_millis"]["max"].getInt == 600
+      check live["peak_rss_bytes"].getInt == 9_000_000
+      check live["ended"]["ok"].getInt == 5
+      check live["ended"]["failed"].getInt == 1
+      check live["ended"]["oom_killed"].getInt == 1
+      check live["last_pass"]["started_at_unix_millis"].getInt == 42_002
+      check live["last_pass"]["git_commit"].getStr == "bbbb"
+      check live["last_fail"]["started_at_unix_millis"].getInt == 42_001
+      check live["last_fail"]["termination"].getStr == "oom_killed"
+      check live["last_fail"]["git_commit"].getStr == "bbbb"
+
+      # NEVER POOLED: widened, the retired profile is its own answer, and no
+      # profile carries the blended count of 9.
+      let wide = runCli("stats", "summary", SummaryKey, "--all-profiles",
+        "--json")
+      check wide.code == 0
+      let wideParsed = parseJson(wide.outText)
+      check wideParsed["profiles"].len == 2
+      for group in wideParsed["profiles"]:
+        check group["runs"].getInt != 9
+        if group["profile"]["profile_id"].getStr == retiredProfileId:
+          check group["runs"].getInt == 2
+          check group["duration_millis"]["p50"].getInt == 50
+          check group["duration_millis"]["max"].getInt == 70
+          check group["last_fail"].kind == JNull
+
+      # ONE LINE PER PROFILE in text, after the status header, carrying the
+      # same figures as the JSON.
+      let text = runCli("stats", "summary", SummaryKey, "--all-profiles")
+      check text.code == 0
+      var profileLines: seq[string] = @[]
+      for line in text.outText.splitLines():
+        if line.startsWith("profile "):
+          profileLines.add(line)
+      check profileLines.len == 2
+      var liveLine = ""
+      for line in profileLines:
+        if liveProfileId in line: liveLine = line
+      check "n 7 (6 complete)" in liveLine
+      check "p50 300ms" in liveLine
+      check "p90 600ms" in liveLine
+      check "ok 5" in liveLine
+      check "oom_killed 1" in liveLine
+      check "last pass" in liveLine and "bbbb" in liveLine
+
+      # THE WINDOW IS STATED, and says when it binds.
+      let windowed = runCli("stats", "summary", SummaryKey, "--limit", "3",
+        "--json")
+      check windowed.code == 0
+      let windowParsed = parseJson(windowed.outText)
+      check windowParsed["rows_read"].getInt == 3
+      check windowParsed["profiles"][0]["runs"].getInt == 3
+      check "newest 3" in windowed.outText
+
+      # The statuses and refusals of the other verbs, unchanged.
+      let absent = runCli("stats", "summary", NeverKey)
+      check absent.code == 3
+      check "unknown-key" in absent.outText
+      let keyless = runCli("stats", "summary")
+      check keyless.code == 2
+      check keyless.outText.len == 0
+      check "KEY" in keyless.errText
+      let tooMany = runCli("stats", "summary", SummaryKey, "--limit", "601")
+      check tooMany.code == 2
+      check "600" in tooMany.errText
     finally:
       daemon.stop()
       closePooledConnections(dbPath)

@@ -1,4 +1,4 @@
-## M13b gate, the end-to-end half: the REAL ``runquotad`` publishes the
+## Published stats table gate, the end-to-end half: the REAL ``runquotad`` publishes the
 ## current aggregate for a stats key as it folds in a run's results, and a
 ## real client reads its admission estimate from the segment with ZERO
 ## SYSCALLS.
@@ -171,7 +171,7 @@ proc startDaemon(socketPath: string; extraArgs: openArray[string];
   for _ in 0 ..< 400:
     if endpointIsBound(socketPath): break
     sleep(25)
-  # EXACTLY THREE STARTUP LINES, still. M13b appends its report to the
+  # EXACTLY THREE STARTUP LINES, still. The stats table appends its report to the
   # listening line rather than printing a fourth, because the startup output
   # is consumed by count and a reader that guessed wrong would block.
   let startupLines = readRequiredStartupLines(process, 3, "t_stats_table_publication")
@@ -228,7 +228,7 @@ proc waitForPublished(path, statsKey: string; timeoutMs: int;
   false
 
 proc socketPeakFor(client: var RunQuotaClient; statsKey: string): uint64 =
-  ## THE ANSWER OF RECORD. What M13a's socket read says about the same key,
+  ## THE ANSWER OF RECORD. What the query interface's socket read says about the same key,
   ## which is what the published entry has to equal.
   let answer = client.queryStats(statsSubjectDistribution, statsKey = statsKey)
   for entry in answer.distributions:

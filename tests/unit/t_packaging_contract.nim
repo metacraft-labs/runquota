@@ -18,8 +18,8 @@
 ##     registers and cannot run.
 ##
 ##   * THE STATE DIRECTORIES. The package documents where host state
-##     lives; the daemon's `hostWideStateDir` decides. Reprobuild's M1
-##     N22 is what the two disagreeing looks like — an MSI that
+##     lives; the daemon's `hostWideStateDir` decides. Reprobuild's
+##     packaging hit what the two disagreeing looks like — an MSI that
 ##     registered a service with `--root=/var/lib/...` on a machine with
 ##     no such path. RunQuota's answer is that the SERVICE PASSES NO
 ##     PATH AT ALL, which is only correct while the constants here agree

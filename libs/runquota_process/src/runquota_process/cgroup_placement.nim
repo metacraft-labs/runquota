@@ -1912,6 +1912,22 @@ proc removeEmptyCgroup*(path: string): bool =
   else:
     false
 
+proc killCapLeaf*(target: CgroupTarget): bool =
+  ## SIGKILL every process in `target`'s leaf through its `cgroup.kill`
+  ## (Linux 5.14 and later), when `target` is a placed cap leaf: a cap leaf
+  ## holds exactly one tree (`freshLeaf`), so this ends that tree and
+  ## nothing else, including descendants that left the root's process
+  ## group. A shared leaf holds other launches' trees and is never killed.
+  ## False, and nothing done, otherwise or when the kernel refused.
+  when defined(linux):
+    if not target.placed or not target.isCapLeaf:
+      return false
+    var problem = ""
+    writeCgroupFile(target.leafPath / "cgroup.kill", "1", problem)
+  else:
+    discard target
+    false
+
 proc waitUntilEmpty*(dir: string; timeoutMillis: int): bool =
   ## Whether `dir`'s subtree holds no process (`cgroup.events` `populated
   ## 0`), waiting up to `timeoutMillis` for that. For a leaf whose tree the

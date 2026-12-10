@@ -317,6 +317,23 @@ type
       ## sum of CPU grants may reach the budget x (1 + target).
     reservations*: OrderedTable[string, ClassReservation]
       ## `[reservation.<class>]` tables, in file order.
+    fleetConfigured*: bool
+      ## Whether the file has a `[fleet]` table: shipping to the fleet store
+      ## is on for this host, and the daemon keeps its ship journal
+      ## (the daemon chapter of the book, "Shipping to the fleet store").
+    fleetHub*: string
+      ## `[fleet] hub`, an `https://` URL; the shipper's, not the daemon's.
+    fleetTokenFile*: string
+      ## `[fleet] token-file`, an absolute path; the shipper's.
+    fleetShareOwners*: seq[string]
+      ## `[fleet] share-owners`: account names, decimal uids or globs over
+      ## names (`*`, `?`) whose rows ship as the service class.
+    fleetAgentOwners*: seq[string]
+      ## `[fleet] agent-owners`: the accounts the fleet's agents run under,
+      ## shipped as the service and agent class too.
+    fleetDeferWhileLeased*: bool
+      ## `[fleet] defer-while-leased`: the shipper waits while a lease is
+      ## live (benchmark hosts). Default false.
     sourcePath*: string
       ## Where it was read from; empty when no file existed. Kept so a denial
       ## can say whose budget it enforced.
@@ -461,6 +478,19 @@ proc parsePercent(key, value, path: string; lineNo: int): float64 =
     fail(path, lineNo, key & " must be a percentage from 0 to 100 " &
       "such as \"10\" or \"2.5\", got " & value)
   pct
+
+proc validFleetOwnerPattern*(pattern: string): bool =
+  ## An entry of `[fleet] share-owners` or `agent-owners`: an account name,
+  ## a decimal uid, or a glob over names using `*` and `?` only. Names are
+  ## the platform's (POSIX logins, Windows `DOMAIN\user` or SIDs), so the
+  ## check refuses only what no account is called: empty, whitespace,
+  ## control bytes, and the glob characters this reader does not model.
+  if pattern.len == 0 or pattern.len > 256:
+    return false
+  for ch in pattern:
+    if ord(ch) <= 0x20 or ord(ch) == 0x7f or ch in {'[', ']', '{', '}'}:
+      return false
+  true
 
 proc parseStringArray(raw, path: string; lineNo: int): seq[string] =
   ## A one-line array of `parseQuoted` strings: `["a", "b"]`. A trailing
@@ -668,10 +698,14 @@ proc parseHostConfig*(text, path: string;
         result.reservations[reserved] = newClassReservation()
         continue
       if section notin ["machine", "pools", "admission", "benchmark",
-          "enforcement", "memory"]:
+          "enforcement", "memory", "fleet"]:
         fail(path, lineNo, "unknown table `[" & section & "]`; expected " &
           "[machine], [pools], [admission], [benchmark], [enforcement], " &
-          "[memory] or [reservation.<class>]")
+          "[memory], [fleet] or [reservation.<class>]")
+      if section == "fleet":
+        if result.fleetConfigured:
+          fail(path, lineNo, "table `[fleet]` appears twice")
+        result.fleetConfigured = true
       continue
     let eq = line.find('=')
     if eq <= 0:
@@ -844,6 +878,44 @@ proc parseHostConfig*(text, path: string;
       else:
         fail(path, lineNo, "unknown key `" & key & "` in [benchmark]; " &
           "expected allowed-users, allowed-groups, max-queue-wait or max-hold")
+    of "fleet":
+      case key
+      of "hub":
+        let hub = parseQuoted(value, path, lineNo)
+        var plain = true
+        for ch in hub:
+          if ord(ch) <= 0x20 or ord(ch) == 0x7f:
+            plain = false
+        if not hub.startsWith("https://") or hub.len <= "https://".len or
+            not plain:
+          fail(path, lineNo, "[fleet] hub must be an https:// URL, got " &
+            value)
+        result.fleetHub = hub
+      of "token-file":
+        let file = parseQuoted(value, path, lineNo)
+        if not file.isAbsolute:
+          fail(path, lineNo, "[fleet] token-file must be an absolute " &
+            "path, got " & value)
+        result.fleetTokenFile = file
+      of "share-owners", "agent-owners":
+        let owners = parseStringArray(value, path, lineNo)
+        for owner in owners:
+          if not validFleetOwnerPattern(owner):
+            fail(path, lineNo, "[fleet] " & key & ": `" & owner & "` is " &
+              "not an account name, a decimal uid or a glob over names")
+        if key == "share-owners": result.fleetShareOwners = owners
+        else: result.fleetAgentOwners = owners
+      of "defer-while-leased":
+        case value
+        of "true": result.fleetDeferWhileLeased = true
+        of "false": result.fleetDeferWhileLeased = false
+        else:
+          fail(path, lineNo, "[fleet] defer-while-leased must be true or " &
+            "false, got " & value)
+      else:
+        fail(path, lineNo, "unknown key `" & key & "` in [fleet]; " &
+          "expected hub, token-file, share-owners, agent-owners or " &
+          "defer-while-leased")
     of "enforcement":
       case key
       of "cgroups":

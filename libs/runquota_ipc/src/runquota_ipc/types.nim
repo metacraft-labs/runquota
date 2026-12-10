@@ -41,6 +41,11 @@ type
     groupId*: uint64
     # Windows: the textual SID of the peer when available (empty otherwise).
     sid*: string
+    elevatedAdministrator*: bool
+      ## Windows: the peer's token had ``BUILTIN\Administrators`` enabled
+      ## when the connection was accepted, read from the SAME token as
+      ## ``sid``. Decided once, at accept, so a pid reused later cannot
+      ## lend a connection somebody else's elevation. Always false on POSIX.
 
   AcceptedConnection* = object
     case kind*: EndpointKind

@@ -20,6 +20,14 @@
 ## Falsifying mutation: bump `EstimateSchemaVersion` to 2 (the obvious
 ## "migration") -- case 1 then loads no rows at all.
 ##
+## The learned width's runs (`widthHistory`, the `width_history` column) are
+## guarded the same way: an old row loads with none, and the writer stores
+## and reloads them. Mutations: leaving them out of the pending queue's
+## encoding, or out of the upsert, brings the row back without them.
+## Whether a run had CPU free above its grant is written as 2, and a 1 (the
+## older whole-host judgement) reads as without it. Mutation: reading 1 as
+## free lets a store written by the older rule show room it never measured.
+##
 ## NO MOCKS: real SQLite files, the production writer thread.
 
 import std/[os, sequtils, strutils, tempfiles, unittest]
@@ -73,6 +81,13 @@ suite "the memory-cap columns of the learned-estimate store":
     check row.maxObservedPeakBytes == 0'u64
     check row.declaredCapBytes == 0'u64
     check row.lastBreachUnixMillis == 0'u64
+    # a row from before the provenance columns: "not recorded"
+    check row.maxPeakUnixMillis == 0'u64
+    check row.maxPeakSession == ""
+    # Taught by nobody the daemon can name: a row from before `taught_by`.
+    check row.taughtBy.len == 0
+    # No run recorded, so no learned width: a row from before the column.
+    check row.widthHistory.len == 0
 
     # Opening again adds no column twice.
     check loadLearnedEstimates(path).len == 1
@@ -84,6 +99,9 @@ suite "the memory-cap columns of the learned-estimate store":
       if fields.len >= 2: names.add(fields[1])
     for column in MemoryCapColumns:
       check names.count(column) == 1
+    check names.count("max_peak_session") == 1
+    check names.count("taught_by") == 1
+    check names.count("width_history") == 1
 
     var updated = row
     updated.maxObservedPeakBytes = 4_000'u64
@@ -93,6 +111,22 @@ suite "the memory-cap columns of the learned-estimate store":
     updated.lastBreachCapBytes = 2_000'u64
     updated.lastBreachPeakBytes = 2_100'u64
     updated.lastBreachUnixMillis = 1_800_000_000_001'u64
+    updated.maxPeakUnixMillis = 1_800_000_000_002'u64
+    updated.maxPeakSession = "build-once, cc"
+    # Who taught it, through the writer's queue and back: a negative owner
+    # id is a Windows SID's. Mutation: a queue encoding without `taughtBy`
+    # stores '' and the row below comes back taught by nobody.
+    updated.taughtBy = @[-7_000_000_000'i64, 1000'i64]
+    # The runs the learned width is computed from, oldest first, each with
+    # whether the CPU free to it stayed above its grant. Mutation: storing
+    # every run as without it brings the first back without its judgement.
+    updated.widthHistory = @[
+      WidthObservation(peakMilli: 3990'u32, grantMilli: 4000'u32,
+        ownerId: 1000'i64, freeAboveGrant: true),
+      WidthObservation(peakMilli: 1000'u32, grantMilli: 8000'u32,
+        ownerId: -7_000_000_000'i64),
+      WidthObservation(peakMilli: 65535'u32, grantMilli: 8000'u32,
+        ownerId: 1000'i64)]
     let store = startEstimateStore(path)
     check enqueueEstimateWrite(store, updated)
     check waitForRow(path, "cc foo.c",
@@ -101,6 +135,20 @@ suite "the memory-cap columns of the learned-estimate store":
     let after = loadLearnedEstimates(path)
     check after.len == 1
     check after[0] == updated
+
+  test "a run's free CPU is written as 2, and an older 1 reads as none":
+    let runs = @[WidthObservation(peakMilli: 2000'u32, grantMilli: 8000'u32,
+        ownerId: 1000'i64, freeAboveGrant: true),
+      WidthObservation(peakMilli: 1000'u32, grantMilli: 8000'u32,
+        ownerId: 1000'i64)]
+    check encodeWidthHistory(runs) == "2000:8000:1000:2;1000:8000:1000:0"
+    check decodeWidthHistory(encodeWidthHistory(runs)) == runs
+    let older = decodeWidthHistory("2000:8000:1000:1;1000:8000:1000:0")
+    check older.len == 2
+    check not older[0].freeAboveGrant
+    check older[0].peakMilli == 2000'u32
+    # Any other flag is malformed, and the entry is dropped.
+    check decodeWidthHistory("2000:8000:1000:3").len == 0
 
   test "a figure past int64 saturates instead of losing the row":
     # The store keeps signed 64-bit integers. A figure of 2^63 or more cast

@@ -147,7 +147,7 @@ proc treePlacement*(session: var RunQuotaSession; lease: RunQuotaLease;
   ## and out of a parent's cap with it; forcing its priority class would do
   ## the same below admission.
   if parent.isSome:
-    result.rootProblem = "inside the tree of lease " & $parent.get.value &
+    result.rootProblem = "inside the tree of lease " & $parent.get.id.value &
       ", which its own launcher placed"
     return
   let cgroupOff = root.state == crsOff
@@ -287,14 +287,175 @@ proc finishOutcome*(completion: ProcessCompletion): LeaseFinish =
     cancelled()
 
 proc parentLeaseEnvEntry*(lease: RunQuotaLease): string =
-  ## `RUNQUOTA_PARENT_LEASE=<id>` for the tree launched under `lease`: a
-  ## client in that tree asks for a sub-lease of it instead of queueing on
-  ## the host behind its own parent.
-  ParentLeaseEnvVar & "=" & $lease.id.value
+  ## `RUNQUOTA_PARENT_LEASE=<id>@<run>` for the tree launched under `lease`
+  ## (`parentLeaseValue`): a client in that tree asks for a sub-lease of it
+  ## instead of queueing on the host behind its own parent, and a daemon of
+  ## another run refuses the reference rather than reading it as one of its
+  ## own leases.
+  ParentLeaseEnvVar & "=" & lease.parentLeaseValue()
+
+const LostDaemonGraceMillis* = 2000
+  ## How long a child whose `LeaseRunning` went unanswered is given to end
+  ## on SIGTERM before it is killed. The bridges' leftover grace, so every
+  ## launcher ends such a child on the same schedule.
+
+proc endChildOfUnansweredLease*(child: var LaunchedProcess) =
+  ## End a child whose `LeaseRunning` a lost daemon did not answer, and wait
+  ## for it.
+  ##
+  ## WHY THE LAUNCHER, AND NOT THE DAEMON. The daemon records a running lease
+  ## in its lease file before it acknowledges `LeaseRunning`, so a lease the
+  ## next daemon charges is exactly one that was acknowledged (the user book's
+  ## "Running leases across a restart"). A child whose report went unanswered
+  ## may not be in the file, and nothing would charge it: the launcher has not
+  ## reaped it (§ Supervisor-Lost Orphan Policy), so it still owns it and
+  ## ends it. `runquotad` never signals a client's tree.
+  ##
+  ## SIGTERM first, then SIGKILL after `LostDaemonGraceMillis`; on Windows
+  ## both are the Job Object's termination. Never raises.
+  try:
+    discard child.cancelAndWait(LostDaemonGraceMillis)
+    if child.running:
+      child.killNow()
+      discard child.waitForCompletion(LostDaemonGraceMillis)
+  except CatchableError:
+    discard
+
+proc parentCpuEnvEntry*(lease: RunQuotaLease): string =
+  ## `RUNQUOTA_PARENT_CPU_MILLI=<granted CPU>`, set wherever
+  ## `parentLeaseEnvEntry` is: a nested client clamps its minimum to it.
+  ParentCpuMilliEnvVar & "=" & $lease.resources.cpu.value
+
+proc parentMemoryEnvEntry*(lease: RunQuotaLease): string =
+  ## `RUNQUOTA_PARENT_MEMORY_BYTES=<granted memory>`, set wherever
+  ## `parentCpuEnvEntry` is: a nested client clamps its memory to it.
+  ParentMemoryBytesEnvVar & "=" & $lease.resources.memory.value
 
 proc memoryCapFromEnvironment*(): string =
   ## `RUNQUOTA_MEMORY_CAP` as this process inherited it, "" when unset.
   getEnv(MemoryCapEnvVar)
+
+proc runWithGrantedLease*(session: var RunQuotaSession;
+                          lease: var RunQuotaLease; commandStatsId: string;
+                          command: CommandSpec; releaseAfterFinish = true;
+                          exportParentLease = true;
+                          placeTree = true;
+                          cgroupRoot = currentCgroupRoot();
+                          jobPriorityOn = currentJobPriorityOn();
+                          qosOn = currentQosOn();
+                          memoryCapMode = mcmOff;
+                          memoryCapEnv = memoryCapFromEnvironment();
+                          memoryCapModeReason = ""):
+    LeaseExecutionResult =
+  ## `runWithLease` for a lease the caller already holds: a sub-lease of an
+  ## inherited parent, say, which is not asked for with a `ResourceRequest`.
+  ## The parameters are `runWithLease`'s; `commandStatsId` is the key the
+  ## lease was requested under, which the memory-cap report names.
+  ##
+  ## A DAEMON LOST AFTER THE COMMAND ENDED DOES NOT UNDO IT. Once the
+  ## command was reported running and has ended, its completion (status and
+  ## captured output) is the result whatever happens to the finish and the
+  ## release: a transport error from either -- a client error, or the
+  ## socket's own such as EPIPE -- is recorded in `daemonLost` and does not
+  ## raise. The command ran under a lease that was granted and reported
+  ## running, so losing the daemon afterwards loses only the record of the
+  ## run, as for the jobserver bridge (docs/book-isonim usage guide, `cli.md`
+  ## § `runquota acquire`). Before the command ended, a lost daemon still
+  ## raises: the command never ran, or was ended because its report went
+  ## unanswered.
+  result = LeaseExecutionResult(
+    state: esWaitingForLease
+  )
+  result.leaseId = lease.id.value
+  var commandEnded = false
+  try:
+    # Resolved before the lease is marked starting, so a refused variable
+    # releases a lease that never started anything (the `finally` below).
+    let cap = resolveMemoryCap(lease.memoryCap, memoryCapMode, memoryCapEnv,
+      nested = parentLeaseFromEnvironment().isSome,
+      modeReason = memoryCapModeReason)
+    if cap.error.len > 0:
+      raise newException(ValueError, cap.error)
+    result.state = esStarting
+    lease.markStarting()
+    var spec = command
+    # A reclaimed grant runs at the lower weight, whatever the caller asked.
+    spec.niceIncrement = max(spec.niceIncrement, lease.reclaimedNice())
+    spec.applyMemoryCap(cap)
+    if placeTree:
+      spec.applyPlacement(session.treePlacement(lease, root = cgroupRoot,
+        jobPriorityOn = jobPriorityOn, qosOn = qosOn))
+    if exportParentLease:
+      spec.env.add(lease.parentLeaseEnvEntry())
+      spec.env.add(lease.parentCpuEnvEntry())
+      spec.env.add(lease.parentMemoryEnvEntry())
+    var child = launchProcess(spec)
+    result.memoryCapNote = cap.memoryCapNotEnforced(child.info)
+    result.backend = child.info.backend
+    result.cgroupPath = child.info.cgroupPath
+    result.cgroupProblem = child.info.cgroupProblem
+    result.state = esRunning
+    try:
+      lease.markRunning(
+        childProcessId = child.info.processId,
+        processGroupId = child.info.processGroupId,
+        cleanupRegistered = true
+      )
+    except CatchableError:
+      # THE DAEMON DID NOT ANSWER THE REPORT: the child may be in no lease
+      # file, so nothing would charge it. It is ended, and the error goes on.
+      child.endChildOfUnansweredLease()
+      child.close()
+      raise
+    let completion = child.waitForCompletion()
+    child.close()
+    # The command's verdict, settled before anything that talks to the
+    # daemon: a daemon lost at the finish must not change it.
+    let outcome = finishOutcome(completion)
+    let capBlock = completion.finishMemoryCap(cap)
+    result.memoryCapReport = memoryCapReport(command.argv.join(" "),
+      commandStatsId, lease.memoryCap, capBlock,
+      killed = outcome.kind == lfCapExceeded,
+        killBytes = cap.warnFirstKillBytes)
+    result.process = completion
+    result.stdoutBytes = completion.stdoutBytes
+    result.stderrBytes = completion.stderrBytes
+    commandEnded = true
+    try:
+      lease.finish(
+        outcome = outcome,
+        peakMemoryBytes = completion.peakResidentMemoryBytes,
+        processCount = completion.processCount,
+        totals = completion.totals,
+        cpuProfile = completion.cpuProfile,
+        sizing = completion.finishSizing(),
+        memoryCap = capBlock
+      )
+    except CatchableError as lost:
+      result.daemonLost = lost.msg
+      return
+    result.leaseFinishedSent = true
+    result.state = esFinished
+  except CatchableError:
+    if lease.active and lease.state == leaseClientStarting:
+      lease.finish(outcome = launchFailed())
+      result.leaseFinishedSent = true
+      result.state = esFinished
+    raise
+  finally:
+    # Nothing is released over a connection already lost at the finish.
+    if releaseAfterFinish and lease.active and result.daemonLost.len == 0:
+      if commandEnded:
+        try:
+          lease.release()
+          result.leaseReleased = true
+          result.state = esReleased
+        except CatchableError as lost:
+          result.daemonLost = lost.msg
+      else:
+        lease.release()
+        result.leaseReleased = true
+        result.state = esReleased
 
 proc runWithLease*(session: var RunQuotaSession; request: ResourceRequest;
                    command: CommandSpec; releaseAfterFinish = true;
@@ -327,77 +488,17 @@ proc runWithLease*(session: var RunQuotaSession; request: ResourceRequest;
   ## before anything is launched, and the lease is released.
   ## `memoryCapModeReason` says why the mode is what it is when the caller
   ## narrowed a default (`MemoryCapModeChoice.reason`).
-  result = LeaseExecutionResult(
-    state: esWaitingForLease
-  )
   var lease =
     if waitForQueued:
       session.requestLeaseWaiting(request)
     else:
       session.requestLease(request)
-  result.leaseId = lease.id.value
-  try:
-    # Resolved before the lease is marked starting, so a refused variable
-    # releases a lease that never started anything (the `finally` below).
-    let cap = resolveMemoryCap(lease.memoryCap, memoryCapMode, memoryCapEnv,
-      nested = parentLeaseFromEnvironment().isSome,
-      modeReason = memoryCapModeReason)
-    if cap.error.len > 0:
-      raise newException(ValueError, cap.error)
-    result.state = esStarting
-    lease.markStarting()
-    var spec = command
-    # A reclaimed grant runs at the lower weight, whatever the caller asked.
-    spec.niceIncrement = max(spec.niceIncrement, lease.reclaimedNice())
-    spec.applyMemoryCap(cap)
-    if placeTree:
-      spec.applyPlacement(session.treePlacement(lease, root = cgroupRoot,
-        jobPriorityOn = jobPriorityOn, qosOn = qosOn))
-    if exportParentLease:
-      spec.env.add(lease.parentLeaseEnvEntry())
-    var child = launchProcess(spec)
-    result.memoryCapNote = cap.memoryCapNotEnforced(child.info)
-    result.backend = child.info.backend
-    result.cgroupPath = child.info.cgroupPath
-    result.cgroupProblem = child.info.cgroupProblem
-    result.state = esRunning
-    lease.markRunning(
-      childProcessId = child.info.processId,
-      processGroupId = child.info.processGroupId,
-      cleanupRegistered = true
-    )
-    let completion = child.waitForCompletion()
-    child.close()
-    let outcome = finishOutcome(completion)
-    let capBlock = completion.finishMemoryCap(cap)
-    lease.finish(
-      outcome = outcome,
-      peakMemoryBytes = completion.peakResidentMemoryBytes,
-      processCount = completion.processCount,
-      totals = completion.totals,
-      cpuProfile = completion.cpuProfile,
-      sizing = completion.finishSizing(),
-      memoryCap = capBlock
-    )
-    result.memoryCapReport = memoryCapReport(command.argv.join(" "),
-      request.commandStatsId, lease.memoryCap, capBlock,
-      killed = outcome.kind == lfCapExceeded)
-    result.process = completion
-    result.stdoutBytes = completion.stdoutBytes
-    result.stderrBytes = completion.stderrBytes
-    result.leaseFinishedSent = true
-    result.state = esFinished
-  except CatchableError:
-    if lease.active and lease.state == leaseClientStarting:
-      lease.finish(outcome = launchFailed())
-      result.leaseFinishedSent = true
-      result.state = esFinished
-    raise
-  finally:
-    if releaseAfterFinish and lease.active:
-      lease.release()
-      result.leaseReleased = true
-      result.state = esReleased
+  session.runWithGrantedLease(lease, request.commandStatsId, command,
+    releaseAfterFinish = releaseAfterFinish,
+    exportParentLease = exportParentLease, placeTree = placeTree,
+    cgroupRoot = cgroupRoot, jobPriorityOn = jobPriorityOn, qosOn = qosOn,
+    memoryCapMode = memoryCapMode, memoryCapEnv = memoryCapEnv,
+    memoryCapModeReason = memoryCapModeReason)
 
 proc runWithLease*(session: var RunQuotaSession; request: ResourceRequest;
                    argv: openArray[string]; cwd = ""; env: openArray[string] = [];

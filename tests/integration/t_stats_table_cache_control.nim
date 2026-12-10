@@ -1,4 +1,5 @@
-## M13b's DECISIVE NEGATIVE CONTROL: with the table forcibly EMPTIED, every
+## THE PUBLISHED STATS TABLE'S DECISIVE NEGATIVE CONTROL: with the table
+## forcibly EMPTIED, every
 ## store gate and every client gate still passes.
 ##
 ## THIS IS THE CLAUSE THAT MAKES THE TABLE A CACHE. A published aggregate
@@ -125,7 +126,7 @@ proc completeOneExecution(client: var RunQuotaClient; statsKey: string;
   session.closeSession()
 
 type StoreGateAnswers = object
-  ## THE STORE GATES, as M13a stated them: a resource distribution over a
+  ## THE STORE GATES, as the query interface stated them: a resource distribution over a
   ## stats key, rows for the human surfaces, and the unknown-versus-zero
   ## distinction. Captured as a value so the two runs can be compared field
   ## by field rather than re-asserted by hand in each state.

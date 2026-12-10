@@ -1,8 +1,8 @@
 ## A rendezvous prober that is meant to be run AS A DIFFERENT UID from the
 ## one that started the daemon.
 ##
-## WHY A SEPARATE BINARY. The M13d gate is a SECOND UID, and single-uid runs
-## of it prove nothing. This host has no root and no `sudo`, so the only
+## WHY A SEPARATE BINARY. The shared-endpoint gate is a SECOND UID, and
+## single-uid runs of it prove nothing. This host has no root and no `sudo`, so the only
 ## real second uid available is a Nix build user -- and a Nix builder runs a
 ## command, not a Nim `unittest` suite. So the clause's client half lives
 ## here, prints its findings as key=value lines, and

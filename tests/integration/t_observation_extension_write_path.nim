@@ -1,10 +1,11 @@
-## M17's enabling half: a CLIENT declares its own extension and attaches
-## rows to its own executions, over the socket.
+## The enabling half of a product-owned action extension table: a CLIENT
+## declares its own extension and attaches rows to its own executions, over
+## the socket.
 ##
-## WHY THIS EXISTS AT ALL, AND IT IS A FINDING ABOUT M12. M12 built the
-## extension mechanism as a STORE API and gated it against a synthetic
-## extension declared in the daemon's own process. M13a then gave extension
-## rows a way OUT over the socket and none in. A real product cannot use an
+## WHY THIS EXISTS AT ALL, AND IT IS A FINDING ABOUT THE EXTENSION
+## MECHANISM. It was built as a STORE API and gated against a synthetic
+## extension declared in the daemon's own process. The query interface then
+## gave extension rows a way OUT over the socket and none in. A real product cannot use an
 ## in-process API: `runquotad` is the only sanctioned reader and the only
 ## writer, and no client may open the database file -- so before this file's
 ## subject existed, the only route for a product to populate its own
@@ -46,19 +47,13 @@ import daemon_endpoint
 const
   ProbeExtension = "m17_probe"
   ProbeKey = "m17-write-path"
-  probeDdl = """
-create table ext_m17_probe (
-  host_id text not null,
-  execution_id text not null,
-  probe_label text,
-  probe_count integer,
-  probe_ratio real,
-  primary key (host_id, execution_id),
-  foreign key (host_id, execution_id)
-    references executions(host_id, execution_id)
-);
-"""
   MiB = 1024'u64 * 1024'u64
+
+
+proc probeSteps(): seq[LadderStep] =
+  @[@[createTable([ladderColumn("probe_label", lctText),
+                   ladderColumn("probe_count", lctInteger),
+                   ladderColumn("probe_ratio", lctReal)])]]
 
 proc scratchRoot(name: string): string =
   result = getTempDir() / ("rq-x-" & $getCurrentProcessId() & "-" & name)
@@ -84,8 +79,8 @@ proc startDaemon(socketPath, identityFile: string): DaemonHandle =
   let process = startProcess(daemonPath(),
     args = @["--socket", socketPath,
              "--host-identity-file", identityFile,
-             # Capture is off by default (it costs more than the
-             # measurement budget allows); this test reads what it records.
+             # Capture is named explicitly (on by default; this
+             # test does not lean on the default); this test reads what it records.
              "--measurement", "capture=on",
              "--ambient-sample-interval-millis", "0"] &
       pinnedCpuPressureArgs(identityFile.parentDir),
@@ -166,9 +161,9 @@ template withWedgeDeadline(seconds: float; body: untyped) =
     joinThread(wedgeThread)
 
 proc probeDeclaration(): tuple[id, owner: string; version: int64;
-    ladder: seq[string]] =
+    ladder: seq[LadderStep]] =
   (id: ProbeExtension, owner: "m17-test", version: 1'i64,
-   ladder: @[probeDdl])
+   ladder: probeSteps())
 
 proc declareProbe(session: var RunQuotaSession): string =
   let d = probeDeclaration()
@@ -205,7 +200,7 @@ suite "observation_extension_write_path":
     defer: restorePrivateBrokerPolicy(endpointPolicy1)
     let socketPath = rendezvousDir(root, endpointPolicy1) / "d.sock"
     let state = hostStateDir(root)
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     check fileExists(daemonPath())
     putEnv("RUNQUOTA_SOCKET", socketPath)
     var daemon = startDaemon(socketPath, state / "host-id")
@@ -258,7 +253,7 @@ suite "observation_extension_write_path":
     defer: restorePrivateBrokerPolicy(endpointPolicy2)
     let socketPath = rendezvousDir(root, endpointPolicy2) / "d.sock"
     let state = hostStateDir(root)
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     putEnv("RUNQUOTA_SOCKET", socketPath)
     var daemon = startDaemon(socketPath, state / "host-id")
     try:
@@ -311,7 +306,7 @@ suite "observation_extension_write_path":
     defer: restorePrivateBrokerPolicy(endpointPolicy3)
     let socketPath = rendezvousDir(root, endpointPolicy3) / "d.sock"
     let state = hostStateDir(root)
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     putEnv("RUNQUOTA_SOCKET", socketPath)
     var daemon = startDaemon(socketPath, state / "host-id")
     try:
@@ -368,7 +363,7 @@ suite "observation_extension_write_path":
     defer: restorePrivateBrokerPolicy(endpointPolicy4)
     let socketPath = rendezvousDir(root, endpointPolicy4) / "d.sock"
     let state = hostStateDir(root)
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     putEnv("RUNQUOTA_SOCKET", socketPath)
     var daemon = startDaemon(socketPath, state / "host-id")
     try:
@@ -414,7 +409,7 @@ suite "observation_extension_write_path":
     defer: restorePrivateBrokerPolicy(endpointPolicy5)
     let socketPath = rendezvousDir(root, endpointPolicy5) / "d.sock"
     let state = hostStateDir(root)
-    let dbPath = state / "observations.sqlite3"
+    let dbPath = state / "observations" / "observations.sqlite3"
     putEnv("RUNQUOTA_SOCKET", socketPath)
     var daemon = startDaemon(socketPath, state / "host-id")
     try:
@@ -484,7 +479,7 @@ suite "observation_extension_write_path":
       var otherSession = other.registerSession("m17-decl-other", "0.1.0")
       otherSession.id = ownerSession.id
       check otherSession.declareExtension(ProbeExtension, "m17-test", 1,
-        [probeDdl]) == "unknown-session"
+        probeSteps()) == "unknown-session"
 
       # NON-VACUITY, and it is the whole point: the IDENTICAL declaration
       # from the connection that really registered that session is
@@ -516,7 +511,7 @@ suite "observation_extension_write_path":
       # accepting it would mean writing rows into a shape that is not the
       # one the client described while the registry claims otherwise.
       let refusal = session.declareExtension(ProbeExtension, "m17-test", 3,
-        [probeDdl])
+        probeSteps())
       check refusal == "refused-unstorable-version"
       # AND THE CONVERSE, without which the check above would pass on an
       # implementation that refused everything.
@@ -597,7 +592,7 @@ suite "observation_extension_write_path_codec":
     # -- only asserting on the statement the batch actually emits does.
     let execution = ExecutionRow(
       executionId: "exec-order-probe", hostId: "host-order-probe",
-      hostProfileId: none(string), runId: "run-order-probe",
+      hardwareId: none(string), runId: "run-order-probe",
       commandStatsId: ProbeKey, leaseId: none(int64),
       startedAtUnixMillis: 1, finishedAtUnixMillis: 2, durationMillis: 1,
       exitStatus: 0, termination: tExited, attempt: 1, retryOf: none(string),

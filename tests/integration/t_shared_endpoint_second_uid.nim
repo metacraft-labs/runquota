@@ -1,6 +1,6 @@
-## M13d: THE GATE IS A SECOND UID.
+## The shared endpoint: THE GATE IS A SECOND UID.
 ##
-## This file executes the clauses M13c recorded as NOT RUN because they
+## This file executes the clauses scope enforcement recorded as NOT RUN because they
 ## were NOT EXPRESSIBLE against a `runquota-$UID` endpoint inside a `0700`
 ## directory: a second uid attaching and being attributed correctly, and a
 ## second uid attempting a spoofed owner. Honest-but-unexecuted is a debt
@@ -559,8 +559,8 @@ else:
           "chmod 0755 " & rv & "/state",
           toolDir & "/runquotad --socket " & socketPath &
             " --observation-db " & dbPath &
-            # Capture is off by default (it costs more than the
-            # measurement budget allows); this test reads it back.
+            # Capture is named explicitly (on by default; this
+            # test does not lean on the default); this test reads it back.
             " --measurement capture=on" &
             " --host-identity-file " & rv & "/state/host-id" &
             " " & pressureArgs[0] & " " & quoteShell(pressureArgs[1]) &
@@ -719,7 +719,7 @@ else:
             check honest.getOrDefault("connect") == "OK"
             check honest.getOrDefault("hello") == "ok"
 
-            # M13c's spoofed-owner clause, from a SECOND UID at last. The
+            # Scope enforcement's spoofed-owner clause, from a SECOND UID at last. The
             # single-uid version could only have one process declare a uid
             # nobody owned; this is a real other user declaring THIS one.
             let spoof = parseReport(section(clientText, "spoof"))

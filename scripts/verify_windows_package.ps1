@@ -15,7 +15,7 @@
     service at all and no error anywhere;
   * `execArgs` is passed through VERBATIM by every service renderer, so a
     POSIX path in it lands in `BINARY_PATH_NAME` on a host that has no
-    such path (reprobuild's M1 N22, found by reading `sc qc` and not by
+    such path (found in reprobuild by reading `sc qc` and not by
     any build-time check);
   * a service row pointing at the wrapper rather than the real image
     fails to start with error 193, and the wrapper is what `crExecutable`

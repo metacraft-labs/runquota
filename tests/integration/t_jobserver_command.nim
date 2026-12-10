@@ -526,26 +526,62 @@ when defined(posix):
     test "a stale RUNQUOTA_PARENT_LEASE falls back to a host lease":
       var daemon = startDaemon("rqjss", 4000)
       defer: daemon.stop()
+      # A bare id names no daemon run (a launcher older than run ids wrote
+      # it): refused before the id is even looked up, since it may be a
+      # lease of another run.
       let run = runq(daemon.env.withVars({"RUNQUOTA_PARENT_LEASE": "999"}),
         ["jobserver", "--width", "2", "--verbose", "--", "true"])
       checkpoint run.output
       check run.code == 0
       check "cannot be used" in run.output
-      check "parent lease 999 is unknown" in run.output
+      check "parent lease 999 names no daemon run" in run.output
       check "width 2, 1 tokens" in run.output
+      # An id of THIS run that names no lease is unknown. The run comes from
+      # `runquota status`, which every client may read.
+      let status = runq(daemon.env, ["status", "--json"])
+      let marker = "\"run_id\":\""
+      let at = status.output.find(marker)
+      check at >= 0
+      let runId = status.output[at + marker.len ..< at + marker.len + 16]
+      let unknown = runq(daemon.env.withVars({
+          "RUNQUOTA_PARENT_LEASE": "999@" & runId}),
+        ["jobserver", "--width", "2", "--verbose", "--", "true"])
+      checkpoint unknown.output
+      check unknown.code == 0
+      check "cannot be used" in unknown.output
+      check "parent lease 999 is unknown" in unknown.output
 
     test "a sub-lease wider than its parent is refused, not fallen back":
+      # Without the parent's granted CPU (`RUNQUOTA_PARENT_CPU_MILLI`, which
+      # the parent's supervisor exports beside its lease) the minimum is
+      # sent as asked, and the daemon refuses one wider than the parent.
       var daemon = startDaemon("rqjsw", 4000)
       defer: daemon.stop()
       let rq = quoteShell(cliPath())
       let marker = daemon.root / "must-not-exist"
       let run = runqWithin(daemon.env, ["acquire", "--cpu", "1000", "--mem",
-        "1GiB", "--", "sh", "-c", rq & " jobserver --width 3 -- touch '" &
-        marker & "'; echo inner=$?"], 60, daemon)
+        "1GiB", "--", "sh", "-c", "env -u RUNQUOTA_PARENT_CPU_MILLI " & rq &
+        " jobserver --width 3 -- touch '" & marker & "'; echo inner=$?"],
+        60, daemon)
       checkpoint run.output
       check "inner=1" in run.output
       check "exceeds its parent's CPU" in run.output
       check not fileExists(marker)
+
+    test "a minimum wider than its parent is clamped to the parent's grant":
+      # With it, the minimum is clamped to the parent's grant: the bridge
+      # is a sub-lease of the 1-slot parent at width 1, never a host lease.
+      var daemon = startDaemon("rqjsk", 4000)
+      defer: daemon.stop()
+      let rq = quoteShell(cliPath())
+      let run = runqWithin(daemon.env, ["acquire", "--cpu", "1000", "--mem",
+        "1GiB", "--", "sh", "-c", rq & " jobserver --verbose --width 3 -- " &
+        "sh -c 'echo clamped-width=$RUNQUOTA_RUN_WIDTH'; echo inner=$?"],
+        60, daemon)
+      checkpoint run.output
+      check "inner=0" in run.output
+      check "clamped-width=1" in run.output
+      check "of parent lease" in run.output
 
     test "no daemon: the command runs unchanged, with no jobserver":
       let root = scratchDir("rqjs0")
@@ -775,11 +811,18 @@ when defined(posix):
   proc endLeaseGroups(daemon: Daemon) =
     ## Clean-up after a failure only: SIGKILL to the process group of every
     ## command a bridge this test started still runs (the bridge put each
-    ## in a group of its own, whose id is the command's pid).
+    ## in a group of its own, whose id is the command's pid), and SIGKILL
+    ## to the command itself, for a command that has no group of its own.
     try:
       for lease in daemon.runningLeases():
         let child = lease{"child_process_id"}.getInt()
-        if child > 0: discard kill(Pid(-child), SIGKILL)
+        if child > 0:
+          discard kill(Pid(-child), SIGKILL)
+          # A command left in its bridge's group (an orphaned background
+          # bridge does not give it one of its own) is not in the group
+          # named by its pid, so it is killed by pid too; its bridge, which
+          # waits for it, then ends.
+          discard kill(Pid(child), SIGKILL)
     except CatchableError:
       discard
 
@@ -796,9 +839,30 @@ when defined(posix):
     else:
       false
 
+  const PsTool = when defined(macosx): "/bin/ps" else: "ps"
+    ## THE SYSTEM'S `ps` ON macOS, BY ITS PATH. The CI runners' PATH has
+    ## nixpkgs' `procps` (adv_cmds `ps`) ahead of `/bin`. That build prints
+    ## the `state` column EMPTY for `/bin/sh`, `/bin/sleep` and the like
+    ## (Apple platform binaries; presumably it lacks the entitlement
+    ## `/bin/ps` has to read their task), while `ppid` still prints, so a
+    ## split of "state ppid" yields one field: measured on m3 (macOS
+    ## 26.5.1), `ps -o state=,ppid= -p <pid of /bin/sh>` gives "S  70878"
+    ## from `/bin/ps` and "     70878" from the nixpkgs one.
+
+  proc psColumn(pid: int; column: string): string =
+    ## One `ps` column of `pid`, stripped, or "" when `ps` prints nothing
+    ## (no such process) or cannot be run. One column per call: an empty
+    ## column among several would shift the others when split.
+    try:
+      result = execProcess(PsTool, args = ["-o", column & "=", "-p", $pid],
+        options = {poUsePath}).strip()
+    except CatchableError:
+      result = ""
+
   proc statFields(pid: int): seq[string] =
     ## A process's state letter and parent pid, or empty: from
-    ## `/proc/<pid>/stat` on Linux, from `ps` elsewhere.
+    ## `/proc/<pid>/stat` on Linux, from `ps` elsewhere ("?" for a state
+    ## `ps` cannot read).
     when defined(linux):
       try:
         let stat = readFile("/proc/" & $pid & "/stat")
@@ -806,11 +870,10 @@ when defined(posix):
       except IOError, OSError:
         discard
     else:
-      try:
-        result = execProcess("ps", args = ["-o", "state=,ppid=", "-p",
-          $pid], options = {poUsePath}).splitWhitespace()
-      except CatchableError:
-        discard
+      let parent = psColumn(pid, "ppid")
+      if parent.len == 0: return
+      let state = psColumn(pid, "state")
+      result = @[(if state.len > 0: state else: "?"), parent]
 
   proc stateOf(pid: int): char =
     ## The process state letter ('T' for stopped), or '?' when unknown.
@@ -820,7 +883,7 @@ when defined(posix):
   proc cpuShareOf(pid: int): float =
     ## CPU time over wall time since `pid` started, or -1 when it cannot be
     ## read: from `/proc/<pid>/stat` and `/proc/uptime` on Linux, from
-    ## `ps -o time=,etime=` elsewhere.
+    ## `ps`'s `time` and `etime` columns elsewhere, read one at a time.
     when defined(linux):
       try:
         let stat = readFile("/proc/" & $pid & "/stat")
@@ -846,11 +909,11 @@ when defined(posix):
           result = result * 60.0 + parseFloat(part)
         result += days * 86400.0
       try:
-        let parts = execProcess("ps", args = ["-o", "time=,etime=", "-p",
-          $pid], options = {poUsePath}).splitWhitespace()
-        if parts.len < 2: return -1.0
-        let wall = seconds(parts[1])
-        result = if wall > 0.2: seconds(parts[0]) / wall else: -1.0
+        let cpu = psColumn(pid, "time")
+        let elapsed = psColumn(pid, "etime")
+        if cpu.len == 0 or elapsed.len == 0: return -1.0
+        let wall = seconds(elapsed)
+        result = if wall > 0.2: seconds(cpu) / wall else: -1.0
       except CatchableError:
         result = -1.0
 
@@ -1219,8 +1282,8 @@ when defined(posix):
       ## the last component of `ps -o comm=` elsewhere. Not `ucomm`
       ## (`p_comm`): macOS takes that from the file the path resolves to,
       ## and nixpkgs' coreutils there are symlinks to one `coreutils`
-      ## binary (measured on m3, macOS 26.5.1: `exec sleep` reads `ucomm`
-      ## "coreutils", `comm` "sleep").
+      ## binary (measured on m3, macOS 26.5.1, with `/bin/ps`: `exec sleep`
+      ## reads `ucomm` "coreutils", `comm` "sleep").
       when defined(linux):
         try:
           let stat = readFile("/proc/" & $pid & "/stat")
@@ -1229,7 +1292,7 @@ when defined(posix):
           discard
       else:
         try:
-          result = execProcess("ps", args = ["-ww", "-o", "comm=", "-p",
+          result = execProcess(PsTool, args = ["-ww", "-o", "comm=", "-p",
             $pid], options = {poUsePath}).strip().extractFilename()
         except CatchableError:
           discard
@@ -1270,6 +1333,7 @@ when defined(posix):
         let child = daemon.awaitRunningLease()
         prerequisite child > 0, "the bridge's lease never reported a child"
         let bridgePid = parentOf(child)
+        prerequisite bridgePid > 0, "cannot read the command's parent"
         prerequisite shell.awaitHandedTo(child), "no hand-over"
         # The ^Z only once the command ignores it.
         prerequisite shell.expect("IGN2", 30), "the command never ignored ^Z"
@@ -1415,18 +1479,80 @@ when defined(posix):
       # A subshell that starts the bridge in the background and exits
       # orphans the bridge's group. Its command touches the terminal, which
       # the kernel refuses an orphaned background group (EIO), so it ends.
+      #
+      # THE COMMAND WAITS FOR THE TEST, NOT FOR A CLOCK. It blocks reading
+      # a FIFO (`gate`) until the test has read the bridge's pid and seen
+      # the subshell gone, and only then touches the terminal. With a
+      # `sleep 1` in its place, a loaded host could let the command end
+      # before the test read its parent ("cannot read the command's
+      # parent", m3 at load 52-86). The bridge is held back from reporting
+      # its command running for 4 s (`RUNQUOTA_TEST_MARK_RUNNING_DELAY_MS`),
+      # longer than the command used to live, so a timed wait fails here
+      # on every host, loaded or not.
       var daemon = startDaemon("rqjso", 4000)
       defer: daemon.stop()
       defer: daemon.endLeaseGroups()
       var shell = daemon.interactiveShell()
       defer: shell.finish()
-      shell.send("(" & quoteShell(cliPath()) & " jobserver -- sh -c " &
-        "'sleep 1; stty -echo </dev/tty; sleep 2; echo X' " &
-        ">/dev/null 2>&1 &)\n")
+      let gate = daemon.root / "gate"
+      let subshellFile = daemon.root / "subshell.pid"
+      # The bridge's (and its command's) standard error, for the failure
+      # report below: a bridge that gives up prints why there, whether or
+      # not it is verbose. A regular file, so writing it never stops a
+      # background bridge (SIGTTOU is for a terminal).
+      let bridgeLog = daemon.root / "bridge.log"
+      prerequisite mkfifo(gate.cstring, Mode(0o600)) == 0,
+        "cannot make the gate FIFO"
+      shell.send("(echo $BASHPID >" & quoteShell(subshellFile) & "; " &
+        "RUNQUOTA_TEST_MARK_RUNNING_DELAY_MS=4000 " &
+        quoteShell(cliPath()) & " jobserver -- sh -c " &
+        quoteShell("read _ <" & quoteShell(gate) &
+          "; stty -echo </dev/tty; sleep 2; echo X") &
+        " >/dev/null 2>" & quoteShell(bridgeLog) & " &)\n")
       let child = daemon.awaitRunningLease()
       prerequisite child > 0, "the bridge never ran"
       let bridgePid = parentOf(child)
-      prerequisite bridgePid > 0, "cannot read the command's parent"
+      if bridgePid <= 0:
+        # WHICH OF TWO THINGS HAPPENED: the command is gone (it ended, or
+        # something ended it, before its gate opened), or it runs and its
+        # parent could not be read. The macOS CI host showed only the
+        # bare message; this says which.
+        var psOut = ""
+        try:
+          psOut = execProcess("ps", args = ["-o", "pid=,ppid=,pgid=,stat=",
+            "-p", $child], options = {poUsePath, poStdErrToStdOut})
+        except CatchableError as error:
+          psOut = "ps failed: " & error.msg
+        var logText = ""
+        try: logText = readFile(bridgeLog)
+        except CatchableError: logText = "(no bridge log)"
+        prerequisite false, "cannot read the command's parent: command " &
+          $child & (if kill(Pid(child), 0) == 0: " still exists"
+                    else: " is gone") & "; ps: " & psOut.strip() &
+          "; bridge stderr: " & logText.strip()
+      # The bridge's group is orphaned once the subshell has exited (and
+      # its shell reaped it).
+      var subshell = 0
+      try: subshell = parseInt(readFile(subshellFile).strip())
+      except CatchableError: discard
+      prerequisite subshell > 0, "the subshell never said its pid"
+      let orphanedBy = getMonoTime() + initDuration(seconds = 20)
+      while kill(Pid(subshell), 0) == 0 and getMonoTime() < orphanedBy:
+        shell.pump(50)
+      prerequisite kill(Pid(subshell), 0) != 0, "the subshell never exited"
+      # Open the gate: a writer that opens and closes it gives the waiting
+      # reader end-of-file. Non-blocking, so a reader not yet there (ENXIO)
+      # is waited for here rather than in a blocking open.
+      var opened = false
+      let gateBy = getMonoTime() + initDuration(seconds = 20)
+      while not opened and getMonoTime() < gateBy:
+        let writer = posix.open(gate.cstring, O_WRONLY or O_NONBLOCK)
+        if writer >= 0:
+          discard posix.close(writer)
+          opened = true
+        else:
+          shell.pump(50)
+      prerequisite opened, "the command never waited at the gate"
       # The bridge's CPU share over its life, sampled until it is gone: a
       # bridge that spins (a stop-and-continue loop, a poll with no wait)
       # spends most of its time on the CPU; a waiting one almost none.
@@ -1438,7 +1564,11 @@ when defined(posix):
         if sample >= 0.0: share = sample
         ended = daemon.noLeases()
         if not ended: shell.pump(200)
-      checkpoint shell.output & "\nCPU share " & $share
+      var endLog = ""
+      try: endLog = readFile(bridgeLog)
+      except CatchableError: discard
+      checkpoint shell.output & "\nCPU share " & $share &
+        "\nbridge stderr: " & endLog
       check ended
       check share >= 0.0
       check share < 0.5
@@ -1839,11 +1969,22 @@ when defined(posix):
       # exits. That report differs by platform (the specification's
       # limitation): Linux tells the shell that the bridge continued the
       # reader (SIGCHLD with CLD_CONTINUED), so the job is never shown
-      # stopped. XNU sends the parent nothing for a continue, and bash,
-      # which saw the reader stop, shows the job "Stopped" once the bridge
-      # has exited although the reader runs; `fg` then waits for it.
-      # Measured on macOS 26.5.1 with bash 5.3.9, and without RunQuota by
-      # continuing a pipeline member from a third process.
+      # stopped. XNU sends the parent nothing for a continue. Bash MAY then
+      # show the job "Stopped" once the bridge has exited although the
+      # reader runs, and `fg` then waits for it: it does when it reaped the
+      # reader's stop before the bridge continued the reader, and does not
+      # when the continue came first (m1-mini, load 5: 2 runs of 15). XNU
+      # shows no one whether a parent has reaped a stop, so neither the
+      # bridge nor this test can wait for it. Measured on macOS 26.5.1 with
+      # bash 5.3.9, and without RunQuota by continuing a pipeline member
+      # from a third process.
+      #
+      # WHAT IS GUARANTEED, on both paths: the reader gets the terminal and
+      # reads what is typed there. It prints the marker it read; the
+      # terminal's echo of the typed line carries no `GOT2=` before it, and
+      # the command line spells it `GOT$((1+1))`, so only the reader's own
+      # output can match.
+      const marker = "rqpm-typed-7319"
       shell.send(quoteShell(cliPath()) & " jobserver -- sleep 4 | " &
         "{ sleep 1.5; n=0; until read x </dev/tty; do n=$((n+1)); " &
         "[ $n -lt 3 ] || break; done; echo GOT$((1+1))=$x; cat; sleep 2; " &
@@ -1852,15 +1993,26 @@ when defined(posix):
       prerequisite child > 0, "the bridge's lease never reported a child"
       prerequisite shell.awaitHandedTo(child), "no hand-over"
       shell.pump(2500)
-      shell.send("hello\n")
-      let got = shell.expect("GOT2=hello", 20)
+      shell.send(marker & "\n")
+      let got = shell.expect("GOT2=" & marker, 20)
       check got
+      var finished = false
       when defined(macosx):
-        # REQUIRED, not tolerated: this is the specified macOS limitation.
-        # A future fix changes the specification and this check together.
-        check shell.expect("Stopped", 15)
-        shell.send("fg\n")
-      let finished = shell.expect("RDONE2", 20)
+        # Either path: "Stopped" and then `fg`, or a straight finish.
+        var stopped = false
+        let deadline = getMonoTime() + initDuration(seconds = 35)
+        while not finished and getMonoTime() < deadline:
+          let rest = shell.output[min(shell.cursor, shell.output.len) .. ^1]
+          if "RDONE2" in rest:
+            finished = true
+          elif not stopped and "Stopped" in rest:
+            stopped = true
+            shell.send("fg\n")
+          else:
+            shell.pump(50)
+        echo "    path: ", (if stopped: "Stopped, then fg" else: "straight finish")
+      else:
+        finished = shell.expect("RDONE2", 20)
       shell.pump(500)
       checkpoint shell.output
       check finished
@@ -2054,14 +2206,22 @@ when defined(posix):
       defer: bridge.close()
       sleep(1500)
       var zombies = 0
-      let table = execProcess("ps", args = ["-A", "-o", "ppid=,stat="],
+      var unreadable = 0
+      let table = execProcess(PsTool, args = ["-A", "-o", "ppid=,stat="],
         options = {poUsePath})
       for line in table.splitLines():
         let fields = line.splitWhitespace()
-        if fields.len == 2 and fields[0] == $bridge.processID and
+        if fields.len == 0: continue
+        # A row whose state `ps` left empty cannot say whether it is a
+        # zombie, so a child of the bridge in that state fails the case
+        # rather than passing it unexamined.
+        if fields[0] == $bridge.processID and fields.len < 2:
+          inc unreadable
+        elif fields.len == 2 and fields[0] == $bridge.processID and
             fields[1].startsWith("Z"):
           inc zombies
       check bridge.waitForExit(30_000) == 0
+      check unreadable == 0
       check zombies == 0
 
     test "tostop_bridge_message_does_not_spin: with `stty tostop`, a " &
@@ -2083,6 +2243,7 @@ when defined(posix):
       prerequisite child > 0, "the bridge's lease never reported a child"
       prerequisite shell.awaitHandedTo(child), "no hand-over"
       let bridgePid = parentOf(child)
+      prerequisite bridgePid > 0, "cannot read the command's parent"
       daemon.killDaemon()
       var share = -1.0
       let until = getMonoTime() + initDuration(seconds = 15)
@@ -2096,6 +2257,7 @@ when defined(posix):
       check "DONE2" in shell.output
       check done
       check "cannot report the width" in shell.output
+      check share >= 0.0
       check share < 0.5
 
     test "broken_stderr_does_not_end_the_command: a bridge whose standard " &

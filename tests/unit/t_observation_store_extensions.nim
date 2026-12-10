@@ -1,4 +1,4 @@
-## M12 gate, the behavioural half: a synthetic extension registers, writes
+## The extension mechanism, the behavioural half: a synthetic extension registers, writes
 ## rows, migrates its schema INDEPENDENTLY OF THE SPINE, and has its rows
 ## pruned when the parent execution is pruned. The refusal clause — a
 ## client declaring a version this database cannot store is refused rather
@@ -9,7 +9,7 @@
 ## No mocks: real SQLite files, written by `sqlite3` and read back by the
 ## same code the daemon uses. The extension is SYNTHETIC on purpose. The
 ## two extensions that will really exist — the generic test-execution layer
-## and Reprobuild's action layer — are M17 and M19, and building the
+## and Reprobuild's action layer — are built separately, and building the
 ## mechanism against one of them would let that one product's shape decide
 ## what the mechanism can express. ``m12_probe`` exists only here.
 ##
@@ -44,78 +44,40 @@ const
   probeId = "m12_probe"
   probeOwner = "runquota-m12"
 
-  probeV1Ddl = """
-create table ext_m12_probe (
-  host_id text not null,
-  execution_id text not null,
-  probe_label text not null,
-  probe_count integer not null,
-  primary key (host_id, execution_id),
-  foreign key (host_id, execution_id)
-    references executions(host_id, execution_id)
-);
-"""
+# A ladder is DATA (`runquota_ladder`): RunQuota composes the DDL.
 
-  probeV2Step = """
-alter table ext_m12_probe add column probe_weight real;
-"""
+proc probeSteps(): seq[LadderStep] =
+  @[@[createTable([ladderColumn("probe_label", lctText, required = true),
+                   ladderColumn("probe_count", lctInteger, required = true)])],
+    @[addColumn(ladderColumn("probe_weight", lctReal))]]
 
-  # An extension table with no spine key and no foreign key. The
-  # specification requires both, and a table without them cannot be joined
-  # to an execution or cascaded from one.
-  unkeyedDdl = """
-create table ext_m12_unkeyed (
-  host_id text not null,
-  execution_id text not null,
-  probe_label text not null
-);
-"""
-
-  # The DDL of an extension whose REGISTRY ROW exists and whose TABLE does
-  # not. It is never run -- an absent table is the whole point of the
-  # fixture -- and it is spelled out anyway so the declaration refused
-  # against it is a real one a client could have made.
-  ghostDdl = """
-create table ext_m12_ghost (
-  host_id text not null,
-  execution_id text not null,
-  probe_label text not null,
-  primary key (host_id, execution_id),
-  foreign key (host_id, execution_id)
-    references executions(host_id, execution_id)
-);
-"""
-
-  # A second extension, used only to prove the prune is ONE transaction.
-  guardDdl = """
-create table ext_m12_guard (
-  host_id text not null,
-  execution_id text not null,
-  probe_label text not null,
-  primary key (host_id, execution_id),
-  foreign key (host_id, execution_id)
-    references executions(host_id, execution_id)
-);
-"""
+proc labelOnly(): seq[LadderStep] =
+  @[@[createTable([ladderColumn("probe_label", lctText, required = true)])]]
 
 proc probeV1(): ExtensionDeclaration =
   ExtensionDeclaration(extensionId: probeId, owner: probeOwner,
-    schemaVersion: 1, migrations: @[probeV1Ddl])
+    schemaVersion: 1, steps: probeSteps()[0 .. 0])
 
 proc probeV2(): ExtensionDeclaration =
   ExtensionDeclaration(extensionId: probeId, owner: probeOwner,
-    schemaVersion: 2, migrations: @[probeV1Ddl, probeV2Step])
+    schemaVersion: 2, steps: probeSteps())
 
 proc probeV3WithoutItsStep(): ExtensionDeclaration =
-  ## A client that DECLARES version 3 and carries the DDL for two. This is
+  ## A client that DECLARES version 3 and carries the steps for two. This is
   ## what "an unknown-newer schema version" is at the extension layer: a
   ## version this database has no route to, because nobody gave it one.
   ExtensionDeclaration(extensionId: probeId, owner: probeOwner,
-    schemaVersion: 3, migrations: @[probeV1Ddl, probeV2Step])
+    schemaVersion: 3, steps: probeSteps())
 
 proc guardV1(): ExtensionDeclaration =
+  ## A second extension, used only to prove the prune is ONE transaction.
   ExtensionDeclaration(extensionId: "m12_guard", owner: probeOwner,
-    schemaVersion: 1, migrations: @[guardDdl])
+    schemaVersion: 1, steps: labelOnly())
+
+proc probeDdlUpTo(version: int): string =
+  ## The DDL RunQuota composes for the probe, for fixtures that build an
+  ## older store by hand.
+  composeSteps(probeId, probeSteps(), 0, version).join("\n") & "\n"
 
 # ---------------------------------------------------------------------------
 # Spine fixtures
@@ -390,11 +352,16 @@ suite "observation_store_extensions":
     check userVersion(path) == versionBefore
     check store.captureEnabled
 
-    # A table without the spine key and the foreign key is refused, and
-    # nothing of it survives: no table, no registry row.
+    # A LADDER THAT BREAKS A RULE OF THE DATA FORM IS REFUSED, and nothing
+    # of it survives: no table, no registry row. A table without the spine
+    # key and the foreign key can no longer be declared at all -- the
+    # composer writes both -- so the shape gate is now the second test of
+    # a shape that holds by construction; here the ladder names a key
+    # column as payload.
     check store.declareExtension(ExtensionDeclaration(
       extensionId: "m12_unkeyed", owner: probeOwner, schemaVersion: 1,
-      migrations: @[unkeyedDdl])) == eoRefusedShape
+      steps: @[@[createTable([ladderColumn("host_id", lctText)])]])) ==
+        eoRefusedFormat
     check not store.extensionTableExists("ext_m12_unkeyed")
     check store.readExtensionRegistry().len == 1
     check store.captureEnabled
@@ -404,7 +371,8 @@ suite "observation_store_extensions":
     # first registration and compared against nothing afterwards, so a
     # runner that had forked the shared extension constant instead of
     # importing it declared the same id under its own name, was accepted,
-    # and wrote into the first product's table. M20 caught that class of
+    # and wrote into the first product's table. A second test runner's
+    # integration caught that class of
     # mistake with a SOURCE SCAN, which is evidence about one repository at
     # one moment rather than a property of the store.
     let dir = scratchDir("extowner")
@@ -433,7 +401,7 @@ suite "observation_store_extensions":
     check store.declareExtension(forkedNewer) == eoRefusedOwner
     # THE LENGTH BEFORE THE SUBSCRIPT, and that ordering is the clause
     # rather than a style note. The failure this whole test exists to
-    # exclude -- M20's, where a declaration that fails inside `begin
+    # exclude -- the second runner's, where a declaration that fails inside `begin
     # immediate` leaves EVERY table reading as empty -- makes this registry
     # read return nothing, and an unguarded `[0]` turns that into an
     # `IndexDefect` several clauses before the one written to report it.
@@ -572,7 +540,7 @@ suite "observation_store_extensions":
 
     # A version-1 spine carrying an extension already at ITS version 2.
     let created = runSqlite(path,
-      frozenSpineV1 & frozenSpineV1Rows & probeV1Ddl & probeV2Step &
+      frozenSpineV1 & frozenSpineV1Rows & probeDdlUpTo(2) &
       "insert into ext_m12_probe values ('host-v1', 'exec-old', 'alpha', " &
       "3, 0.25);\n" &
       "insert into extension_registry values ('m12_probe', 2, 'runquota-m12'," &
@@ -793,7 +761,9 @@ suite "observation_store_extensions":
     # perfectly well formed -- which is the point: nothing below the
     # registry can catch this.
     check store.runStatement(
-      "insert into extension_registry values ('m12_ghost', 1, " &
+      "insert into extension_registry (extension_id, schema_version, " &
+        "owner, table_name, registered_at_unix_millis) values " &
+        "('m12_ghost', 1, " &
         encodeText(probeOwner) & ", 'ext_m12_ghost', 1000);")
     check store.readExtensionRegistry().len == 2
     check not store.extensionTableExists("ext_m12_ghost")
@@ -802,12 +772,12 @@ suite "observation_store_extensions":
     # declares EQUALS the one the registry records, so every comparison
     # downstream of the missing-table check would have said yes.
     let ghost = ExtensionDeclaration(extensionId: "m12_ghost",
-      owner: probeOwner, schemaVersion: 1, migrations: @[ghostDdl])
+      owner: probeOwner, schemaVersion: 1, steps: labelOnly())
     check store.declareExtension(ghost) == eoRefusedShape
     check store.captureEnabled
 
     # And it is a refusal of THAT extension only -- the store is not now
-    # broken for everyone, which is the OS-4 half of the clause.
+    # broken for everyone, which is the degrade-never-fail half of the clause.
     check store.declareExtension(probeV1()) == eoUpToDate
     check store.insertExtensionRow(probeV1(),
       probeRow("host-a", "exec-new", "recent", 2)) == ewWritten
@@ -909,7 +879,7 @@ insert into m12_probe_dependent values ('host-a', 'exec-old');
     check store.extensionRowCount("m12_guard") == 0
 
   test "a store that is not open refuses every extension operation":
-    # OS-4 on this path too: the extension mechanism is capture, and
+    # Degrade, never fail, on this path too: the extension mechanism is capture, and
     # capture that cannot run must not fail anything.
     let dir = scratchDir("closed")
     defer:
@@ -930,3 +900,60 @@ insert into m12_probe_dependent values ('host-a', 'exec-old');
     let outcome = store.pruneExecutionsBefore("host-a", 5000)
     check not outcome.pruned
     check outcome.detail == "store is not open"
+
+suite "observation_store_extensions: ladders are data":
+  # Folded in from a parallel implementation of the same fix, so both of its
+  # end-to-end cases hold here too.
+  const hostile = "'); drop trigger executions_immutable; --"
+
+  proc triggerPresent(store: ObservationStore; name: string): bool =
+    store.runQuery("select count(*) from sqlite_master where type = " &
+      "'trigger' and name = ?;", [sqlText(name)]) == @[@["1"]]
+
+  test "a value that spells SQL is stored as text, and runs nothing":
+    let dir = scratchDir("literal")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let store = openObservationStore(dir / "o.sqlite3")
+    check store.captureEnabled
+    check store.triggerPresent("executions_immutable")
+    let declaration = ExtensionDeclaration(extensionId: "guard_probe",
+      owner: probeOwner, schemaVersion: 1, steps: @[@[createTable([
+        ladderColumn("label", lctText, required = true).withDefault(
+          ladderText(hostile)),
+        ladderColumn("kind", lctText).withAllowed([ladderText(hostile),
+          ladderText("plain")])])]])
+    check store.declareExtension(declaration) == eoCreated
+    check store.triggerPresent("executions_immutable")
+    # The default is the text as declared, quotes and all.
+    let ddl = store.runQuery("select sql from sqlite_master where name = " &
+      "'ext_guard_probe';")
+    check ddl.len == 1
+    check "default '''); drop trigger" in ddl[0][0]
+
+  test "a table not joined to the spine is refused when a declaration migrates it":
+    # What an old SQL ladder could leave: keyed, but no foreign key to
+    # `executions`, and registered at version 1. The composer always writes
+    # the foreign key, so only such a table can fail the shape gate now.
+    let dir = scratchDir("shape")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let store = openObservationStore(dir / "o.sqlite3")
+    check store.captureEnabled
+    check store.runStatement("create table ext_legacy (host_id text not " &
+      "null, execution_id text not null, label text, primary key " &
+      "(host_id, execution_id));\ninsert into extension_registry " &
+      "(extension_id, schema_version, owner, table_name, " &
+      "registered_at_unix_millis) values " &
+      "('legacy', 1, " & encodeText(probeOwner) & ", 'ext_legacy', 1);")
+    let v2 = ExtensionDeclaration(extensionId: "legacy", owner: probeOwner,
+      schemaVersion: 2, steps: @[
+        @[createTable([ladderColumn("label", lctText)])],
+        @[addColumn(ladderColumn("extra", lctText))]])
+    check store.declareExtension(v2) == eoRefusedShape
+    # Rolled back: the column was not added.
+    check store.runQuery("select count(*) from pragma_table_info(" &
+      "'ext_legacy') where name = 'extra';") == @[@["0"]]
+    check store.captureEnabled

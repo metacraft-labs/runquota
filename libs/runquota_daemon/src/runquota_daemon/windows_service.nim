@@ -25,7 +25,7 @@
 ## it must keep answering `SERVICE_CONTROL_STOP`. Reprobuild's
 ## `repro-binary-cache` met exactly this failure with a package whose
 ## service rows were correct in every other respect
-## (Distribution-And-Packaging M1), and the answer it arrived at --
+## (during its packaging work), and the answer it arrived at --
 ## teach the binary the protocol rather than ship a wrapper process --
 ## is the one adopted here. It adds no artifact to any package and it
 ## leaves the console behaviour byte-identical.

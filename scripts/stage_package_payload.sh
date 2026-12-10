@@ -34,7 +34,17 @@ share_out="packaging/prebuilt/share"
 # REMOVED AND RECREATED, not overwritten. A binary that stopped being
 # shipped -- or one renamed -- would otherwise stay in the staging tree
 # and keep appearing in every package built afterwards. Reprobuild's own
-# M1 shipped a deleted binary for exactly this reason.
+# packaging once shipped a deleted binary for exactly this reason.
+# A TEST BUILD IS NEVER PACKAGED. `scripts/run_tests.sh` builds the apps into
+# this same `build/bin` with their test knobs compiled in, and says so in the
+# build stamp (`apps_mode_label`). Refused before anything is removed or
+# copied, so `just test` followed by a package build cannot ship it.
+. scripts/lib/build_mode.sh
+case "$(recorded_apps_mode)" in
+  *+test-knobs)
+    fail "build/bin holds a test build (test knobs compiled in, stamp '$(recorded_apps_mode)'); run 'just build' first" ;;
+esac
+
 rm -rf packaging/prebuilt
 mkdir -p "${bin_out}" "${share_out}"
 

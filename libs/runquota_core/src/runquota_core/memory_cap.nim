@@ -24,6 +24,17 @@ const
   MinMemoryCapFactorMilli* = 1_500'u32
     ## A factor below 1.5 would kill healthy runs on ordinary run-to-run
     ## noise, so a host file that asks for one does not parse.
+  MinLearnedMemoryCapBytes* = 1'u64 shl 30
+    ## A learned cap is never below 1 GiB. A command whose work depends on
+    ## what is fresh (cargo, nim, any incremental compiler) can succeed at a
+    ## few MiB when nothing needed rebuilding; twice that is no bound on the
+    ## next cold compile, which a real rustc or C compiler needs hundreds of
+    ## MiB for (a 46.6 MiB cap from a 23.3 MiB no-op success killed a cargo
+    ## build at its first crate).
+  MinLearnedCapFinishes* = 3'u32
+    ## A learned cap is armed only once this many finishes of the command
+    ## are recorded. Until then the largest successful peak may be a single
+    ## run that did no work, and the cap stays the budget's.
   MinDeclaredMemoryCapBytes* = 1'u64 shl 20
     ## The smallest size `runquota expect-growth --to` accepts (1 MiB): a
     ## smaller declaration is a typo, not an expectation.
@@ -99,6 +110,22 @@ type
       ## basis the cap is this minus what other leases held, so a report can
       ## say how the free memory came about without a second question to
       ## the daemon.
+    provenanceKnown*: bool
+      ## The grant says where `previousMaxBytes` came from (protocol minor
+      ## `CapProvenanceMinor`): false from an older daemon, toward an older
+      ## client, and for a row written before the provenance columns.
+    previousMaxUnixMillis*: uint64
+      ## When the finish that set the largest successful peak was recorded
+      ## (Unix milliseconds); 0 when not recorded.
+    previousMaxSession*: string
+      ## The name of the session that ran it; "" when not recorded.
+    killBytes*: uint64
+      ## WARN FIRST, KILL AT THE BUDGET (protocol minor `WarnFirstMinor`):
+      ## for a `learned` or `declared` cap, the figure a kill-mode launcher
+      ## enforces, min(B, max(the cap, B − H)): the memory admission had not
+      ## promised to anyone else at the grant. The cap itself is then a
+      ## warning threshold. 0 for a `budget` cap (its cap already is
+      ## B − H), and from a daemon below the minor.
 
   FinishMemoryCap* = object
     ## What a launcher that enforced or measured a cap reports with the

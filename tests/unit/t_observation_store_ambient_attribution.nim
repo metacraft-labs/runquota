@@ -1,4 +1,4 @@
-## M11 gate, the deterministic half: the attribution arithmetic, the clamp,
+## Ambient load attribution, the deterministic half: the attribution arithmetic, the clamp,
 ## and the boundary that says the daemon may not look at process trees.
 ##
 ## No mocks, and nothing here is a stand-in for a measurement: the two
@@ -398,8 +398,17 @@ suite "observation_store_ambient_attribution":
     check store.captureEnabled
     let hostId = resolveHostIdentity(dir / "host-id").hostId
     check store.ensureHostRow(hostId, "boot-0")
+    # Real hardware, so a refusal below is the schema's refusal of the
+    # negative value, not the writer's refusal of a sample without a
+    # hardware_id.
+    let hardwareId = store.ensureHostHardware(hostId, HardwareProfile(cpuModel: "cpu", physicalCores: 1,
+        logicalCores: 1, ramBytes: 1 shl 30, swapBytes: 0, diskClass: dcSsd,
+        fsType: "ext4", arch: "x86_64", os: "linux", osVersion: "6",
+        kernelVersion: "6.1", virtualization: "bare-metal", cpuShareGroup: ""))
+    check hardwareId.len > 0
     var stored = row
     stored.hostId = hostId
+    stored.hardwareId = some(hardwareId)
     check store.insertAmbientSample(stored)
     let readBack = store.readAmbientSamples()
     check readBack.len == 1
@@ -411,6 +420,7 @@ suite "observation_store_ambient_attribution":
     var negative = stored
     negative.foreignCpuPct = -0.5
     check not store.insertAmbientSample(negative)
+    check "constraint" in store.lastError.toLowerAscii
     negative = stored
     negative.sampledAtUnixMillis += 1
     negative.foreignRssBytes = -1
@@ -590,8 +600,8 @@ suite "observation_store_ambient_attribution":
     # inside one millisecond collide, and the only two things an
     # implementation can do with the loser are to drop it or to move its
     # timestamp. Moving it writes an instant at which no reading was taken
-    # -- a fabricated value presented as an observation, which OS-2
-    # forbids -- so it is dropped and counted, exactly as this module
+    # -- a fabricated value presented as an observation, which honest
+    # completeness forbids -- so it is dropped and counted, exactly as this module
     # already treats a stale pair and a discontinuous one.
     check ambientSampleFollows(1_700_000_000_000'i64, 1_700_000_000_001'i64)
     check not ambientSampleFollows(1_700_000_000_000'i64,
@@ -603,7 +613,7 @@ suite "observation_store_ambient_attribution":
     # sampler that has taken no colliding sample reads zero rather than
     # not being readable at all.
     stopAmbientSampler()
-    startAmbientSampler("", "host-x")
+    startAmbientSampler("", "host-x", "hw-x")
     check ambientSamplesCollided() == 0
     stopAmbientSampler()
 
@@ -676,7 +686,7 @@ suite "observation_store_ambient_attribution":
     # here is that the default is "no work is live" rather than "assume
     # some is".
     stopAmbientSampler()
-    startAmbientSampler("", "host-x")
+    startAmbientSampler("", "host-x", "hw-x")
     check ambientLiveLeaseCount() == 0
     check ambientTicksWithoutLease() == 0
 
@@ -692,12 +702,16 @@ suite "observation_store_ambient_attribution":
     stopAmbientSampler()
 
   test "an unusable store or host leaves the sampler inactive":
-    # OS-4 on this path too: ambient sampling is capture, and capture that
+    # Degrade, never fail, on this path too: ambient sampling is capture, and capture that
     # cannot run must not fail anything.
     stopAmbientSampler()
-    startAmbientSampler("", "host-x")
+    startAmbientSampler("", "host-x", "hw-x")
     check not ambientSamplerActive()
-    startAmbientSampler(getTempDir() / "nowhere.sqlite", "")
+    startAmbientSampler(getTempDir() / "nowhere.sqlite", "", "hw-x")
+    check not ambientSamplerActive()
+    # From schema 12 every sample names its hardware, so a sampler with no
+    # hardware identity writes none rather than samples no join qualifies.
+    startAmbientSampler(getTempDir() / "nowhere.sqlite", "host-x", "")
     check not ambientSamplerActive()
     stopAmbientSampler()
 

@@ -96,9 +96,8 @@ when defined(linux):
   import runquota_core
   import runquota_process
   import cgroup_test_root
+  import relative_nice
 
-  proc getpriority(which: cint; who: Id): cint {.importc, header: "<sys/resource.h>".}
-  var PRIO_PROCESS {.importc, header: "<sys/resource.h>".}: cint
   var MAP_ANONYMOUS_FLAG {.importc: "MAP_ANONYMOUS", header: "<sys/mman.h>".}: cint
 
   proc ownDir(): string = CgroupMountPoint & cgroupOfPid(getCurrentProcessId())
@@ -123,7 +122,7 @@ when defined(linux):
       f.close()
 
   if paramCount() >= 1 and paramStr(1) == "--report":
-    echo $getpriority(PRIO_PROCESS, Id(0)) & " " &
+    echo $ownNice() & " " &
       cgroupOfPid(getCurrentProcessId())
     quit(0)
 
@@ -214,7 +213,7 @@ when defined(linux):
     echo "recorded=" & recordedAnswer(if root.holder.len > 0: root.holder
       else: ownDir())
     echo "caller_cgroup=" & cgroupOfPid(getCurrentProcessId())
-    echo "caller_nice=" & $getpriority(PRIO_PROCESS, Id(0))
+    echo "caller_nice=" & $ownNice()
     discard scope
     if getEnv("RQTEST_SECOND") == "1":
       # A SECOND LAUNCHER PROCESS in the same scope, as the next `runquota
@@ -406,8 +405,10 @@ when defined(linux):
         check reportCgroup(output, "report") == caller
         let report = output.field("report_stdout").splitWhitespace()
         check report.len == 2
-        check report.len == 2 and report[0] == $min(parseInt(
-          output.field("caller_nice")) + LowPriorityNiceIncrement, 19)
+        if report.len == 2:
+          let callerNice = parseInt(output.field("caller_nice"))
+          checkNice(parseInt(report[0]),
+            nicedFrom(callerNice, LowPriorityNiceIncrement), base = callerNice)
         check "memory.max=1073741824" in output.field("report_memory_problem")
         check not dirExists(testRoot)
 
