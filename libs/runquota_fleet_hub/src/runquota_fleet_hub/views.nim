@@ -113,7 +113,10 @@ proc columnsAs(tables: openArray[HubTable]; name, alias: string): string =
   for table in tables:
     if table.name == name:
       for column in table.columns:
-        columns.add(alias & "." & column.name & " AS " & column.name)
+        # An ALIAS column (the time aliases) is not in `SELECT *`, so it
+        # cannot be read through the subquery; the view states its own.
+        if column.isStored:
+          columns.add(alias & "." & column.name & " AS " & column.name)
   columns.join(", ")
 
 proc viewStatements*(database: string;
@@ -217,6 +220,17 @@ proc viewStatements*(database: string;
       "repository FROM " & final("tasks") & " AS t " &
       "LEFT JOIN " & final("repositories") & " AS repo " &
       "ON repo.repository_id = t.repository_id " & nulls,
+
+    # The record of received batches: the store's health, which Grafana
+    # reads through a view like everything else (its read-only user may read
+    # only the views and the rollups), with its time as a `DateTime64(3)`
+    # for Grafana's macros.
+    "CREATE OR REPLACE VIEW " & d & "v_ingest_batches AS " &
+      "SELECT fleet_name, host_id, received_at_unix_millis, " &
+      "fromUnixTimestamp64Milli(received_at_unix_millis) AS received_at, " &
+      "digest, artifact_bytes, format_version, outcome, detail, " &
+      "rows_inserted, rows_skipped, unshipped_pruned, " &
+      "lost_until_unix_millis FROM " & d & "ingest_batches",
 
     exportViewStatement(database)]
 

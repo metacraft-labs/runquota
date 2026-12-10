@@ -102,8 +102,10 @@ suite "the hub's durability record":
     # The store as revision 2 left it: no checkpoints table, no window
     # column, and revision 2 the newest recorded.
     discard db.execute("DROP TABLE hub_checkpoints")
-    discard db.execute("ALTER TABLE ingest_batches DROP COLUMN " &
-      "lost_until_unix_millis")
+    # (The time aliases came with revision 4; one reads the window column,
+    # so it goes first.)
+    discard db.execute("ALTER TABLE ingest_batches DROP COLUMN lost_until, " &
+      "DROP COLUMN received_at, DROP COLUMN lost_until_unix_millis")
     discard db.execute("TRUNCATE TABLE hub_schema")
     discard db.execute("INSERT INTO hub_schema (spine_version, " &
       "hub_revision) VALUES (" & $spineSchemaVersion & ", 2)")

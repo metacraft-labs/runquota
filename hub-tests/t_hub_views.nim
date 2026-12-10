@@ -99,8 +99,11 @@ suite "the fleet store's views":
     for (view, table) in [("v_runs", "runs"), ("v_executions",
                           "executions")]:
       checkpoint view
+      # Its stored columns: the time aliases (revision 4) are computed when
+      # read, and the view states its own times.
       let tableColumns = q("SELECT name FROM system.columns WHERE " &
-        "database = 'fleet' AND table = '" & table & "' ORDER BY position")
+        "database = 'fleet' AND table = '" & table & "' AND " &
+        "default_kind != 'ALIAS' ORDER BY position")
       let viewColumns = q("SELECT name FROM system.columns WHERE " &
         "database = 'fleet' AND table = '" & view & "' ORDER BY position")
       check viewColumns.startsWith(tableColumns & "\n")
@@ -189,3 +192,15 @@ suite "the fleet store's views":
     check q("SELECT countIf(isNull(fleet_name) OR isNull(owner_name) OR " &
       "isNull(cpu_model)) FROM v_executions WHERE host_id != 'host-x'") ==
       "0"
+
+  test "the record of received batches is a view, with its time":
+    # Grafana may read only the views and the rollups, so the store's
+    # health is read through v_ingest_batches, never the table.
+    check q("SELECT count() FROM v_ingest_batches WHERE outcome = " &
+      "'accepted'") == "2"
+    check q("SELECT count() FROM v_ingest_batches") ==
+      q("SELECT count() FROM ingest_batches")
+    check q("SELECT countIf(received_at != fromUnixTimestamp64Milli(" &
+      "received_at_unix_millis)) FROM v_ingest_batches") == "0"
+    check q("SELECT arraySort(groupUniqArray(fleet_name)) FROM " &
+      "v_ingest_batches") == "['one','two']"

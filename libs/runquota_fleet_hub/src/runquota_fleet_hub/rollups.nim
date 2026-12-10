@@ -88,8 +88,13 @@ const
   cpuMillis = "assumeNotNull(cpu_user_millis) + assumeNotNull(cpu_sys_millis)"
   ioKnown = "isNotNull(io_read_bytes) AND isNotNull(io_write_bytes)"
   ioBytes = "assumeNotNull(io_read_bytes) + assumeNotNull(io_write_bytes)"
-  executionKey = "host_id, coalesce(hardware_id, '') AS hardware_id, " &
-    "coalesce(task_id, '') AS task_id, command_stats_id, termination, " &
+  # The ids are `FixedString(71)` in `executions` and `String` here (a
+  # missing one is keyed as ''), so each is read as text first: '' would
+  # otherwise become 71 zero bytes. `termination` is `LowCardinality`.
+  executionKey = "host_id, coalesce(CAST(hardware_id AS Nullable(String)), " &
+    "'') AS hardware_id, coalesce(CAST(task_id AS Nullable(String)), '') " &
+    "AS task_id, command_stats_id, CAST(termination AS String) AS " &
+    "termination, " &
     "toDate(fromUnixTimestamp64Milli(started_at_unix_millis), 'UTC') AS day"
   ambientKey = "host_id, toStartOfHour(fromUnixTimestamp64Milli(" &
     "sampled_at_unix_millis, 'UTC')) AS hour"

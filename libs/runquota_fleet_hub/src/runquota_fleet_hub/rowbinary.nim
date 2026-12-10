@@ -50,6 +50,11 @@ proc putInt64*(w: var RowBinaryWriter; value: int64) =
 proc putFloat64*(w: var RowBinaryWriter; value: float64) =
   w.putUInt64(cast[uint64](value))
 
+proc putRaw*(w: var RowBinaryWriter; bytes: string) =
+  ## `bytes` as they are, with no length: a `FixedString(N)` value, whose
+  ## length the column's type states.
+  w.buf.add(bytes)
+
 proc putString*(w: var RowBinaryWriter; value: string) =
   w.putVarUInt(uint64(value.len))
   w.buf.add(value)
