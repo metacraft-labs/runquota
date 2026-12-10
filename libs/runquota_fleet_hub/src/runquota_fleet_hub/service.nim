@@ -31,7 +31,7 @@ import ./ingest
 import ./read_api
 import ./registry
 import ./rollups
-import ./zstd
+import runquota_zstd
 
 const
   maxCompressedBytes* = 64'i64 * 1024 * 1024

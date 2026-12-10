@@ -536,15 +536,14 @@
               ];
             };
           };
-          # THE FLEET HUB, packaged apart from the hosts' binaries: it links
-          # libzstd, which no host's build needs (apps/hub-entrypoints.txt).
-          # Built from the same sources and the same build script, so the
+          # THE FLEET HUB, packaged apart from the hosts' binaries, since no
+          # host runs it (apps/hub-entrypoints.txt). Its zstd is compiled in
+          # (runquota_zstd), as the shipper's is. Built from the same sources and the same build script, so the
           # daemon a deployment runs and the schema a consumer's check creates
           # with it are the ones the hub tests exercise.
           runquota-hubd = runquota.overrideAttrs (old: {
             pname = "runquota-hubd";
             RUNQUOTA_ENTRYPOINTS = "apps/hub-entrypoints.txt";
-            buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.zstd ];
             installPhase = ''
               runHook preInstall
               mkdir -p "$out/bin"
@@ -1079,9 +1078,6 @@
           # has no /usr/share/zoneinfo, hence TZDIR.
           devShells.hub = self'.devShells.default.overrideAttrs (old: {
             nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.clickhouse ];
-            # The hub links libzstd (runquota_fleet_hub/zstd); in buildInputs
-            # so the compiler wrapper adds its headers and library path.
-            buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.zstd ];
             RUNQUOTA_CLICKHOUSE = "${pkgs.clickhouse}/bin/clickhouse";
             TZDIR = "${pkgs.tzdata}/share/zoneinfo";
           });
