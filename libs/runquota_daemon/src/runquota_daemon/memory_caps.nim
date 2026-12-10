@@ -186,9 +186,10 @@ proc learnFromFinish*(row: var LearnedEstimateRow; finish: LeaseFinishedMessage;
   ##    without a kill: a warning under warn-first, or an advisory breach)
   ##    raises the conservative figure to 1.25 × its peak, since admission
   ##    must charge what it used (amended 2026-12-08).
-  ## 2. A BREACH OF A `budget` CAP is not a regression -- the command has no
-  ##    recorded maximum and the host was short -- so it is treated as an
-  ##    outside kill: the conservative figure becomes max(current, 2 ×
+  ## 2. A BREACH OF A `budget` CAP THAT STOPPED THE TREE (a cap kill or a
+  ##    `capReached` block; one that only warned takes rule 1's 1.25 ×) is
+  ##    not a regression -- the command has no recorded maximum and the host
+  ##    was short -- so it is treated as an outside kill: the conservative figure becomes max(current, 2 ×
   ##    max(peak, the lease's memory)), so the next run waits for more room;
   ##    M is unchanged and the breach is recorded.
   ## 3. AN `lfOomKilled` FINISH raises the admission figure only: max(current,
@@ -222,18 +223,28 @@ proc learnFromFinish*(row: var LearnedEstimateRow; finish: LeaseFinishedMessage;
     row.lastBreachCapBytes = capBlock.capBytes
     row.lastBreachPeakBytes = breachPeak
     row.lastBreachUnixMillis = nowMillis
-    if capBlock.basis == mcbBudget:
-      row.conservativeMemoryBytes = max(row.conservativeMemoryBytes,
-        doubledFor(breachPeak, leaseMemoryBytes))
-    elif capBlock.exceededAdvisory and finish.finish.kind != lfCapExceeded:
+    # A `budget` block with `capReached` is a tree held at the memory not
+    # promised to others (an allocation refused there): the host was short,
+    # so it doubles below. Any other block flagged `exceededAdvisory`
+    # whose tree was not killed ran on.
+    let ranOn = capBlock.exceededAdvisory and
+      finish.finish.kind != lfCapExceeded and
+      not (capBlock.basis == mcbBudget and capBlock.capReached)
+    if ranOn:
       # A TREE THAT PASSED ITS CAP AND RAN ON (a warning in kill mode, or
-      # an advisory breach) used that memory: admission must charge it, or
-      # a command that keeps warning is admitted at its old size while it
-      # runs at the new one. M stays: the breach is still not learned as
-      # the command's size.
+      # an advisory breach, of any basis) used that memory: admission must
+      # charge it, or a command that keeps warning is admitted at its old
+      # size while it runs at the new one. M stays: the breach is still
+      # not learned as the command's size. Checked BEFORE the budget rule:
+      # doubling is for a tree the host's shortage stopped, and nothing
+      # stopped this one (clarified 2026-12-09; doubling an advisory
+      # `budget` breach made one key's admission figure 97% of a host).
       let scaled = saturatingMul(breachPeak, 125'u64) div 100'u64
       row.conservativeMemoryBytes = max(row.conservativeMemoryBytes,
         max(breachPeak, scaled))
+    elif capBlock.basis == mcbBudget:
+      row.conservativeMemoryBytes = max(row.conservativeMemoryBytes,
+        doubledFor(breachPeak, leaseMemoryBytes))
     return true
   if observedPeakBytes > 0'u64:
     row.recentPeakMemoryBytes = observedPeakBytes

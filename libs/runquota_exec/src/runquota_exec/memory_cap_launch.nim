@@ -268,8 +268,9 @@ proc finishMemoryCap*(completion: ProcessCompletion;
   if resolution.warnBytes > 0'u64:
     # WARN FIRST. The enforced figure is the kill figure: a tree killed or
     # refused an allocation there took memory promised to others, which is
-    # a breach of the budget (the daemon raises the admission figure, as
-    # for any `budget` breach). Short of that, the block names the warning
+    # a breach of the budget (the daemon doubles the admission figure for
+    # a tree that was killed or held there, and takes 1.25 × the peak of
+    # one that ended on its own, as for any tree that ran on). Short of that, the block names the warning
     # cap and flags a tree that passed it, so the daemon records the
     # breach and does not learn the peak as the command's new size.
     # `capExceeded` counts too: the macOS poll can see the tree past K and

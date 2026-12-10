@@ -143,6 +143,48 @@ suite "what a warned run teaches":
     check row.lastBreachCapBytes == GiBytes
     check row.lastBreachPeakBytes == 1200'u64 shl 20
 
+  test "a budget breach that ran on takes 1.25 × its peak, not 2 ×":
+    # Seen on a shared build host, 2026-12-09: a step ran with an advisory
+    # cap of basis `budget` (27.2 GiB); its tree's peak reached 51.68 GiB
+    # and it ran on to exit 100. Doubling that run, which nothing stopped,
+    # made the key's admission figure 103.35 GiB of a 106.68 GiB budget.
+    # Mutation: the budget branch taken first (the old order) gives 2 ×.
+    const breachPeak = 55_487_426_560'u64
+    var row = LearnedEstimateRow(conservativeMemoryBytes: 13'u64 * GiBytes,
+      maxObservedPeakBytes: 13_273_796_608'u64, sampleCount: 137)
+    let ranOn = FinishMemoryCap(present: true, capBytes: 29_227_005_337'u64,
+      basis: mcbBudget, treePeakBytes: breachPeak, peakSource: mpsCgroup,
+      exceededAdvisory: true)
+    check learnFromFinish(row, finishOf(failed(100'u32), ranOn),
+      breachPeak, 4'u64 * GiBytes, 1_000'u64)
+    check row.conservativeMemoryBytes == breachPeak * 125'u64 div 100'u64
+    check row.maxObservedPeakBytes == 13_273_796_608'u64
+    check row.lastBreachPeakBytes == breachPeak
+
+  test "a kill at K, a budget breach, still doubles the admission figure":
+    var row = LearnedEstimateRow(conservativeMemoryBytes: 80'u64 shl 20,
+      maxObservedPeakBytes: 64'u64 shl 20, sampleCount: 3)
+    let killed = FinishMemoryCap(present: true, capBytes: 12'u64 * GiBytes,
+      basis: mcbBudget, treePeakBytes: 12'u64 * GiBytes,
+      peakSource: mpsCgroup, capReached: true)
+    check learnFromFinish(row, finishOf(capExceeded(killedBySignal(9'u32)),
+      killed), 12'u64 * GiBytes, 2'u64 * GiBytes, 1_000'u64)
+    check row.conservativeMemoryBytes == 24'u64 * GiBytes
+    check row.maxObservedPeakBytes == 64'u64 shl 20
+
+  test "a learned block past its cap and held there, not killed, ran on":
+    # `capReached` with `exceededAdvisory` on a learned basis: the tree was
+    # not killed, so admission charges 1.25 × its peak, as before.
+    var row = LearnedEstimateRow(conservativeMemoryBytes: 80'u64 shl 20,
+      maxObservedPeakBytes: 64'u64 shl 20, sampleCount: 3)
+    let blk = FinishMemoryCap(present: true, capBytes: GiBytes,
+      basis: mcbLearned, treePeakBytes: 1200'u64 shl 20,
+      peakSource: mpsCgroup, capReached: true, exceededAdvisory: true)
+    check learnFromFinish(row, finishOf(failed(1'u32), blk),
+      1200'u64 shl 20, 80'u64 shl 20, 1_000'u64)
+    check row.conservativeMemoryBytes == 1500'u64 shl 20
+    check row.maxObservedPeakBytes == 64'u64 shl 20
+
   test "a kill at a learned cap still changes neither":
     var row = LearnedEstimateRow(conservativeMemoryBytes: 80'u64 shl 20,
       maxObservedPeakBytes: 64'u64 shl 20, sampleCount: 3)
