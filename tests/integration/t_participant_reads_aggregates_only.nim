@@ -144,18 +144,26 @@
 ## is reported skipped there.
 
 when not defined(posix):
-  import std/unittest
+  # Each case still reports, skipped with the reason the runner requires of
+  # every skip (scripts/test_case_verdict.sh), so the cases this file guards
+  # on POSIX stay visible by name in the Windows run.
+  import ../support/reasoned_skip
+
+  const WindowsReason = "POSIX only by design: administrators are " &
+    "recognised by uid and the second principal is a Nix build user; " &
+    "Windows recognises administrators by SID and token " &
+    "(host_administrator) and has no build users to borrow"
 
   suite "participant_reads_aggregates_only_preflight":
     for name in [
         "the probe and the shipped binaries are placed where a build user can reach them",
         "a real second uid is available"]:
       test name:
-        skip()
+        skipBecause(WindowsReason)
 
   suite "participant_reads_aggregates_only":
     test "a participant's widened reads return aggregates only; an administrator sees rows":
-      skip()
+      skipBecause(WindowsReason)
 else:
   import std/[json, os, osproc, posix, sequtils, streams, strutils, tables,
     times, unittest]

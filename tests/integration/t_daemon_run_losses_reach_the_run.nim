@@ -369,3 +369,12 @@ when defined(linux) or defined(macosx):
         if daemon2 != nil: stopOwned(daemon2)
         try: removeDir(root2)
         except CatchableError: discard
+
+else:
+  # A file with no case here would print nothing and exit 0, which the
+  # runner refuses (scripts/test_case_verdict.sh): it reports one skipped
+  # case carrying its capability record instead.
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_daemon_run_losses_reach_the_run", "Linux and macOS",
+    "not ported: it drives a private runquotad over a Unix-domain socket (private_daemon_fixture) and holds the store's write lock with the sqlite3 tool; the Windows named-pipe daemon has its own fixture (windows_daemon_fixture) and this file has no cases on it")

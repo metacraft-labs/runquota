@@ -47,6 +47,15 @@ proc scratchDir(name: string): string =
   removeDir(result)
   createDir(result)
 
+proc removeScratch(dir: string) =
+  ## Every statement on a store, and every `runSqlite`, takes a connection
+  ## from the in-process pool and returns it open (`sqlite_inproc`), so the
+  ## stores' files are still open when a case ends. POSIX unlinks an open
+  ## file; Windows refuses ("being used by another process"). The pool is
+  ## closed first, as the daemon does on its own shutdown.
+  closePooledConnections()
+  removeDir(dir)
+
 const
   extId = "ladder_probe"
   extOwner = "runquota-ladder-test"
@@ -110,7 +119,7 @@ suite "a second ladder for a registered version":
     # The control: the same ladder again changes nothing and is accepted.
     check store.declareExtension(declaration(1, firstLadder()[0 .. 0])) ==
       eoUpToDate
-    removeDir(dir)
+    removeScratch(dir)
 
   test "is compared on the versions both sides cover":
     let dir = scratchDir("covered")
@@ -138,7 +147,7 @@ suite "a second ladder for a registered version":
       eoAcceptedOlder
     check store.declareExtension(declaration(1, otherLadder())) ==
       eoRefusedLadderConflict
-    removeDir(dir)
+    removeScratch(dir)
 
   test "a table an older ladder created records its ladder once declared as data":
     let dir = scratchDir("legacy")
@@ -161,7 +170,7 @@ suite "a second ladder for a registered version":
     # Recorded, so now it is compared.
     check reopened.declareExtension(declaration(1, otherLadder())) ==
       eoRefusedLadderConflict
-    removeDir(dir)
+    removeScratch(dir)
 
   test "an older store's registration migrates with no ladder recorded":
     # Built to version 11 by the store's own migrations, so the store's own
@@ -185,7 +194,7 @@ suite "a second ladder for a registered version":
     let row = store.registryRow()
     check row.schemaVersion == 1
     check row.ladder.len == 0 and row.ladderDigest.len == 0
-    removeDir(dir)
+    removeScratch(dir)
 
 
   test "a legacy registration's ladder keeps the rules of its steps":
@@ -210,7 +219,7 @@ suite "a second ladder for a registered version":
       owner: extOwner, schemaVersion: 2, steps: firstLadder())) == eoMigrated
     check store.extensionRegistryEntry(legacyId).get.ladder ==
       encodeLadder(firstLadder())
-    removeDir(dir)
+    removeScratch(dir)
 
   test "a legacy table records only a ladder that composes its columns":
     let dir = scratchDir("legacy-shape")
@@ -232,7 +241,7 @@ suite "a second ladder for a registered version":
     # The control: the ladder that built it migrates it and is recorded.
     check store.declareExtension(declaration(2, firstLadder())) == eoMigrated
     check store.registryRow().ladder == encodeLadder(firstLadder())
-    removeDir(dir)
+    removeScratch(dir)
 
   test "a recorded ladder that does not decode is never read as agreeing":
     let dir = scratchDir("undecodable")
@@ -244,7 +253,7 @@ suite "a second ladder for a registered version":
       "where extension_id = '" & extId & "';").ok
     check store.declareExtension(declaration(1, firstLadder()[0 .. 0])) ==
       eoRefusedLadderConflict
-    removeDir(dir)
+    removeScratch(dir)
 
   test "a registry write lands only on the row as it was read":
     # The registry is read outside the declaration's transaction, so its
@@ -267,7 +276,7 @@ suite "a second ladder for a registered version":
     check runSqlite(path, "begin immediate;\n" & registryUnmovedGate(asRead) &
       "commit;\n").ok
     check store.registryRow().schemaVersion == 2
-    removeDir(dir)
+    removeScratch(dir)
 
   test "the registry refuses a digest without its ladder":
     let dir = scratchDir("pair")
@@ -282,7 +291,7 @@ suite "a second ladder for a registered version":
       "');")
     check not insert.ok
     check "constraint" in insert.error.toLowerAscii
-    removeDir(dir)
+    removeScratch(dir)
 
 suite "a merge of two stores whose ladders differ":
   test "is refused before anything is written, naming both":
@@ -300,7 +309,7 @@ suite "a merge of two stores whose ladders differ":
     check extId in report.detail
     check "here" in report.detail and "in the source" in report.detail
     check report.knownExtensions.len == 0
-    removeDir(dir)
+    removeScratch(dir)
 
   test "stores whose ladders agree on the versions both cover merge":
     let dir = scratchDir("merge-agree")
@@ -315,7 +324,7 @@ suite "a merge of two stores whose ladders differ":
     let report = destination.mergeObservationStore(there)
     checkpoint report.detail
     check report.outcome == moMerged
-    removeDir(dir)
+    removeScratch(dir)
 
   test "a source's stored digest is not believed":
     # The source's digest is copied from the destination's beside another
@@ -336,7 +345,7 @@ suite "a merge of two stores whose ladders differ":
     check report.outcome == moRefusedLadderConflict
     # The digest named for the source is the one of its bytes.
     check "sha256:" & sha256Hex(encodeLadder(otherLadder())) in report.detail
-    removeDir(dir)
+    removeScratch(dir)
 
   test "an undecodable source ladder refuses the merge":
     let dir = scratchDir("merge-undecodable")
@@ -352,4 +361,4 @@ suite "a merge of two stores whose ladders differ":
     let report = destination.mergeObservationStore(there)
     checkpoint report.detail
     check report.outcome == moRefusedLadderConflict
-    removeDir(dir)
+    removeScratch(dir)

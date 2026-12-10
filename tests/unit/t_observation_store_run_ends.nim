@@ -27,6 +27,15 @@ proc scratchDir(name: string): string =
   removeDir(result)
   createDir(result)
 
+proc removeScratch(dir: string) =
+  ## Every statement on a store takes a connection from the in-process pool
+  ## and returns it open (`sqlite_inproc`), so the stores' files are still
+  ## open when a case ends. POSIX unlinks an open file; Windows refuses
+  ## ("being used by another process"). The pool is closed first, as the
+  ## daemon does on its own shutdown.
+  closePooledConnections()
+  removeDir(dir)
+
 const hostId = "host-e"
 
 let
@@ -85,7 +94,7 @@ proc verdictOf(store: ObservationStore; key: string): (string, int64) =
 suite "run end records":
   test "a run's verdict is its runs row and its end record together":
     let dir = scratchDir("verdict")
-    defer: removeDir(dir)
+    defer: removeScratch(dir)
     let store = openObservationStore(dir / "o.sqlite3")
     require store.captureEnabled
     store.seed(["run-lost", "run-whole", "run-open"])
@@ -101,7 +110,7 @@ suite "run end records":
 
   test "an end record is immutable":
     let dir = scratchDir("immutable")
-    defer: removeDir(dir)
+    defer: removeScratch(dir)
     let store = openObservationStore(dir / "o.sqlite3")
     require store.captureEnabled
     store.seed(["run-a"])
@@ -118,7 +127,7 @@ suite "run end records":
 
   test "an end record for a run that never reached the store is a no-op":
     let dir = scratchDir("orphan")
-    defer: removeDir(dir)
+    defer: removeScratch(dir)
     let store = openObservationStore(dir / "o.sqlite3")
     require store.captureEnabled
     store.seed(["run-a"])
@@ -131,7 +140,7 @@ suite "run end records":
 
   test "merge carries end records, once":
     let dir = scratchDir("merge")
-    defer: removeDir(dir)
+    defer: removeScratch(dir)
     let source = openObservationStore(dir / "src.sqlite3")
     require source.captureEnabled
     source.seed(["run-a"])

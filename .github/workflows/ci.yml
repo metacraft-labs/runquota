@@ -91,7 +91,14 @@ jobs:
       fail-fast: false
       matrix:
         runner: [[self-hosted, linux, x64], [self-hosted, linux, arm64], [self-hosted, macos, arm64]]
-    timeout-minutes: 90
+    # Sized from run 48195957360 (2026-12-09, 333 suite files): the x64 job
+    # took 89.6 min end to end, and the hosted ubuntu-24.04-arm job reached
+    # the suite summary at 89.8 min, so its remaining `just test` gates and the
+    # dev-shell step (about 1 min on x64) would have ended near 91 min. The
+    # old bound of 90 cancelled it before those gates ran. 120 is the same
+    # bound as `test-release`, whose arm64 job took 94 min in that run, and
+    # leaves about 30% over the slowest measured leg.
+    timeout-minutes: 120
     # Temporary native Linux ARM64 migration for this build/test job; owner: zah.
     # Internal follow-up: 2026-09-28-release-linux-arm64-runner-migration
     # The macOS leg runs on the self-hosted Mac, never through choose-macos:
@@ -151,6 +158,8 @@ jobs:
       fail-fast: false
       matrix:
         runner: [[self-hosted, linux, x64], [self-hosted, linux, arm64]]
+    # Run 48195957360 (2026-12-09): x64 73 min and arm64 94 min end to end,
+    # so 120 leaves about 28% over the slower leg.
     timeout-minutes: 120
     # Temporary native Linux ARM64 migration for this build/test job; owner: zah.
     # Internal follow-up: 2026-09-28-release-linux-arm64-runner-migration

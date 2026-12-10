@@ -454,10 +454,12 @@ when defined(posix):
   discard daemon.waitForExit(5000)
   daemon.close()
 else:
-  import std/unittest
-  suite "client-initiated narrowing":
-    test "the daemon announces client narrowing":
-      # POSIX ONLY HERE, as `t_negotiated_widths` is: the fixture launches a
-      # private daemon on a Unix socket. The Windows leg is
-      # `t_negotiated_widths_windows`'s counterpart, written on Windows.
-      skip()
+  # POSIX ONLY HERE, as `t_negotiated_widths` is: the fixture launches a
+  # private daemon on a Unix socket. The Windows leg is
+  # `t_negotiated_widths_windows`'s counterpart, written on Windows. The one
+  # skipped case carries its capability record, which the runner requires of
+  # every skip (scripts/test_case_verdict.sh).
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_client_narrowing", "POSIX",
+    "its fixture launches a private runquotad on a Unix-domain socket; the Windows named-pipe daemon's widths are tested by t_negotiated_widths_windows")

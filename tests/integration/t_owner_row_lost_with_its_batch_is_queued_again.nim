@@ -211,3 +211,12 @@ when defined(linux) or defined(macosx):
           stopDaemon(daemon)
         delEnv("RUNQUOTA_SOCKET")
         closePooledConnections(dbPath)
+
+else:
+  # A file with no case here would print nothing and exit 0, which the
+  # runner refuses (scripts/test_case_verdict.sh): it reports one skipped
+  # case carrying its capability record instead.
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_owner_row_lost_with_its_batch_is_queued_again", "Linux and macOS",
+    "not ported: it drives a private runquotad over a Unix-domain socket and holds the store's write lock with the sqlite3 tool (sqlite_lock_holder); the Windows named-pipe daemon has its own fixture (windows_daemon_fixture) and this file has no cases on it")
