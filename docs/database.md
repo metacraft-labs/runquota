@@ -1409,18 +1409,46 @@ deletes a row before it was exported, the export skips its entry and, if the
 owner was eligible, counts it per table in `fleet_unshipped_pruned`, so a
 hole in the fleet's history is visible rather than silent.
 
+**Deferring while leased (schema version 16).** On a host whose `[fleet]
+defer-while-leased` is `true` (a benchmark host), `ExportSince` exports
+nothing while any lease is held, so shipping never competes with a
+measurement. It refuses with `unavailable` and a message beginning
+`fleet export deferred`, which a shipper treats as "not now", and records
+in `fleet_shipping.deferring_since_unix_millis` when deferring began. Once
+that is a day old it exports anyway, so an always-busy host still ships
+daily, and counts each such export in `forced_after_deferral`. With
+nothing pending there is nothing to defer: such an export is an ordinary
+one, uncounted, and it ends the deferral, so rows written during the next
+measurement start a deferral of their own. A successful `AckExport` that
+leaves nothing pending clears the start too. The daemon decides this because
+it holds the leases and the store, and the shipper keeps no state.
+
+**Just after the daemon starts.** The daemon answers requests before its
+store's open-time integrity check has finished (`store_status` is
+`verifying`). In that window `ExportSince`, `AckExport` and
+`BackfillJournal` refuse with `unavailable` and a message beginning
+`fleet export not ready`. The shipper treats that as "not now" as well: it
+exits 0 without recording a failure, and its next run asks again. "Capture
+is off" is reserved for a daemon that has no store to export from.
+
 **Reading it.** `runquota fleet status` prints whether `[fleet]` is
 configured, whether the journal is on, the acknowledged and last exported
 `seq`, the backlog, the shipper's failure count, next attempt and last
 error, and the pruned counts; `--json` prints the `fleet` object of
-`runquota observations --json`:
+`runquota observations --json`, with the shipper's configuration (paths,
+never the token):
 
 ```json
-{"configured": true, "fleet_ship": true, "journal_on": true,
+{"configured": true, "fleet_ship": true,
+ "hub": "https://runquota-hub.example.com",
+ "token_file": "/run/secrets/runquota-fleet/token",
+ "hub_ca_file": "/etc/runquota/fleet-hub-ca.pem",
+ "defer_while_leased": false, "journal_on": true,
  "store": {"acked_seq": 120, "last_exported_seq": 140, "backlog": 31,
            "last_success_at_unix_millis": 1765180800000,
            "consecutive_failures": 0, "next_attempt_at_unix_millis": null,
-           "last_error": null, "unshipped_pruned": {"executions": 2}}}
+           "last_error": null, "deferring_since_unix_millis": null,
+           "forced_after_deferral": 0, "unshipped_pruned": {"executions": 2}}}
 ```
 
 `store` is `null` while capture is off. The `fleet-ship` measurement (on by

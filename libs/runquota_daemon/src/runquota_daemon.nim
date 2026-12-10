@@ -294,6 +294,10 @@ proc applyFleetPolicy(config: var DaemonConfig; host: HostConfig) =
   config.fleetConfigured = host.fleetConfigured
   config.fleetShareOwners = host.fleetShareOwners
   config.fleetAgentOwners = host.fleetAgentOwners
+  config.fleetHub = host.fleetHub
+  config.fleetTokenFile = host.fleetTokenFile
+  config.fleetHubCaFile = host.fleetHubCaFile
+  config.fleetDeferWhileLeased = host.fleetDeferWhileLeased
 
 proc applyHostConfig*(config: var DaemonConfig; host: HostConfig) =
   ## Overlay the host budget file (`runquota_daemon/host_config`) onto
@@ -4657,8 +4661,16 @@ proc fleetJson(daemon: RunQuotaDaemon): string =
   ## reads of the daemon-owned fleet tables; in WAL mode a reader never
   ## waits on the writer or a retention pass, so this is safe under the
   ## daemon lock.
+  # The shipper's configuration, which it reads here, running as the
+  # daemon's account: paths only, never the token.
+  proc orNull(text: string): string =
+    if text.len > 0: jsonEscape(text) else: "null"
   var json = "{\"configured\":" & $daemon.config.fleetConfigured &
-    ",\"fleet_ship\":" & $daemon.config.fleetShipOn
+    ",\"fleet_ship\":" & $daemon.config.fleetShipOn &
+    ",\"hub\":" & orNull(daemon.config.fleetHub) &
+    ",\"token_file\":" & orNull(daemon.config.fleetTokenFile) &
+    ",\"hub_ca_file\":" & orNull(daemon.config.fleetHubCaFile) &
+    ",\"defer_while_leased\":" & $daemon.config.fleetDeferWhileLeased
   if not daemon.observationCaptureEnabled():
     return json & ",\"journal_on\":false,\"store\":null}"
   let status = daemon.observationStore.fleetStatus()
@@ -4681,6 +4693,9 @@ proc fleetJson(daemon: RunQuotaDaemon): string =
       optMillis(status.nextAttemptAtUnixMillis) &
     ",\"last_error\":" & (if status.lastError.len > 0:
       jsonEscape(status.lastError) else: "null") &
+    ",\"deferring_since_unix_millis\":" &
+      optMillis(status.deferringSinceUnixMillis) &
+    ",\"forced_after_deferral\":" & $status.forcedAfterDeferral &
     ",\"unshipped_pruned\":{" & pruned.join(",") & "}}}"
 
 proc observationsJson(daemon: RunQuotaDaemon): string =
@@ -11257,10 +11272,24 @@ proc handleFleetRequest(connection: var LocalConnection;
   var handle: ObservationStore = nil
   var owners: FleetOwners
   var configured = false
+  var deferWhileLeased = false
+  var leaseLive = false
+  var storeStatus = ssDisabled
   acquire(sharedDaemon.lock)
   try:
+    # `[fleet] defer-while-leased`: whether any lease holds the host now. A
+    # queued request holds nothing yet; a supervisor-lost lease still does.
+    deferWhileLeased = sharedDaemon.daemon.config.fleetDeferWhileLeased
+    if deferWhileLeased:
+      for lease in sharedDaemon.daemon.leases.values:
+        if lease.state in {leaseStateGranted, leaseStateStarting,
+                           leaseStateRunning, leaseStateSupervisorLost}:
+          leaseLive = true
+          break
     if sharedDaemon.daemon.observationCaptureEnabled:
       handle = sharedDaemon.daemon.observationStore.declarationHandle()
+    elif not sharedDaemon.daemon.observationStore.isNil:
+      storeStatus = sharedDaemon.daemon.observationStore.status
     configured = sharedDaemon.daemon.config.fleetConfigured and
       sharedDaemon.daemon.config.fleetShipOn
     owners = FleetOwners(
@@ -11268,6 +11297,18 @@ proc handleFleetRequest(connection: var LocalConnection;
       agentOwners: sharedDaemon.daemon.config.fleetAgentOwners)
   finally:
     release(sharedDaemon.lock)
+  if handle.isNil and storeStatus == ssVerifying:
+    # THE STORE IS STILL BEING OPENED: `serve` binds the endpoint before the
+    # store's open-time check ends, and hands the store over only after it
+    # (`installCapture`). Not "capture is off", which the store may never
+    # be: `fleet export not ready` is stable text the shipper reads as
+    # "nothing to do yet", like a deferral, and the next timer tick asks
+    # again.
+    connection.sendError(frame.header.requestId, diagnostic(diagUnavailable,
+      "fleet export not ready: the observation store is still being " &
+      "opened", "ask again once it is open (`runquota fleet status` " &
+      "shows the store)"))
+    return
   if handle.isNil:
     connection.sendError(frame.header.requestId, diagnostic(diagUnavailable,
       "capture is off on this daemon: there is no store to export from"))
@@ -11284,6 +11325,23 @@ proc handleFleetRequest(connection: var LocalConnection;
         diagUnavailable, "this host does not ship to the fleet store",
         "the host file has no [fleet] table, or fleet-ship is off"))
       return
+    if deferWhileLeased:
+      # The deferral is the daemon's decision, kept in the store, because
+      # the shipper keeps no state (docs/database.md, "Shipping to the
+      # fleet store"). `fleet export deferred` is stable text the shipper
+      # matches: a deferral is not a failure.
+      var decision = fdShip
+      let problem = handle.deferExport(leaseLive, unixMillisNow(), decision)
+      if problem.len > 0:
+        connection.sendError(frame.header.requestId, diagnostic(diagInternal,
+          "fleet export failed: " & problem))
+        return
+      if decision == fdDefer:
+        connection.sendError(frame.header.requestId, diagnostic(
+          diagUnavailable, "fleet export deferred: a lease is live and " &
+          "[fleet] defer-while-leased is set",
+          "the host ships once no lease is live, or after a day of deferral"))
+        return
     let spool = handle.path.parentDir / "fleet-spool"
     acquire(sharedDaemon.fleetLock)
     var spoolRefusal = ""

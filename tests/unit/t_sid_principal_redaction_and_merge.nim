@@ -218,8 +218,14 @@ suite "a SID principal is redacted, and merge treats the token as weaker":
     let path = dir / "s.sqlite"
     storeWithOwners(path)
     closePooledConnections()
-    # Rewind: the version-6 trigger back, and the version number to 14.
-    check runSqlite(path, "drop trigger users_principal_is_immutable;\n" &
+    # Rewind: the version-6 trigger back, the columns later versions added
+    # removed (version 16's two on fleet_shipping), and the version number
+    # to 14, so the reopen runs every migration from 15 on as a real
+    # version-14 store would.
+    check runSqlite(path, "alter table fleet_shipping drop column " &
+      "deferring_since_unix_millis;\nalter table fleet_shipping drop " &
+      "column forced_after_deferral;\n" &
+      "drop trigger users_principal_is_immutable;\n" &
       "create trigger users_principal_is_immutable before update of " &
       "owner_uid, principal_kind, principal on users when new.owner_uid " &
       "is not old.owner_uid or new.principal_kind is not " &

@@ -321,8 +321,9 @@ in
             its ship journal from then (docs/database.md, "Shipping to the fleet store").
           '';
         };
-        hub = nullable (types.strMatching "https://[^\"\\\\[:space:]]+") "`[fleet] hub`: the fleet hub's `https://` URL (the shipper's).";
+        hub = nullable (types.strMatching "https://[^\"\\\\[:space:]]+|http://(127\\.0\\.0\\.1|[[]::1[]]|localhost)([:/][^\"\\\\[:space:]@]*)?") "`[fleet] hub`: the fleet hub's `https://` URL, or an `http://` one on a loopback address, without user information (the shipper's).";
         tokenFile = nullable (types.strMatching "/[^\"\\\\\n\r]*") "`[fleet] token-file`: the absolute path of this host's token (the shipper's).";
+        hubCaFile = nullable (types.strMatching "/[^\"\\\\\n\r]*") "`[fleet] hub-ca-file`: the absolute path of the only certificate authority the shipper trusts for an `https://` hub.";
         shareOwners = lib.mkOption {
           type = types.listOf arrayItem;
           default = [ ];
@@ -551,6 +552,7 @@ in
         ]
         ++ entry "hub" cfg.fleet.hub quoted
         ++ entry "token-file" cfg.fleet.tokenFile quoted
+        ++ entry "hub-ca-file" cfg.fleet.hubCaFile quoted
         ++ lib.optional (
           cfg.fleet.shareOwners != [ ]
         ) "share-owners = ${stringArray cfg.fleet.shareOwners}"

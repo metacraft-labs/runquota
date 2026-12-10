@@ -348,3 +348,40 @@ suite "host config: placement's default":
     check enforcementCgroupsSetting(problem, broken).isNone
     check problem.len > 0
     check enforcementCgroupsOn(problem, broken) == DefaultCgroupsOn
+
+suite "host config: [fleet]":
+  # WHAT IS GUARDED: the hub is https://, or http:// only to a loopback
+  # address (127.0.0.1, [::1], localhost, with a port or a path), never
+  # plain HTTP across a network; hub-ca-file is read as an absolute path,
+  # and an https hub without one is still accepted here, because the
+  # shipper refuses it and records why, and the daemon never contacts the
+  # hub. Mutations: the loopback rule matching any http:// URL; a prefix
+  # match letting `http://127.0.0.10` through; user information accepted
+  # (`http://127.0.0.1:80@evil.example` is evil.example).
+  proc fleet(keys: string): string =
+    "schema = \"runquota.host-config.v1\"\n[fleet]\n" & keys & "\n"
+
+  test "the hub: https, or http on a loopback address only":
+    for hub in ["https://runquota-hub.example.invalid",
+                "http://127.0.0.1:8123", "http://[::1]/", "http://localhost",
+                "http://localhost:9000/v1"]:
+      checkpoint hub
+      check parseHostConfig(fleet("hub = \"" & hub & "\""),
+        "host.toml").fleetHub == hub
+    for hub in ["http://hub.example.invalid", "http://127.0.0.10",
+                "http://localhost.example.invalid", "http://10.0.0.1:80",
+                "ftp://127.0.0.1", "https://",
+                # User information: the host is the part after the `@`.
+                "http://127.0.0.1:80@evil.example/",
+                "http://localhost:x@evil.example"]:
+      checkpoint hub
+      check "[fleet] hub must be" in refusal(fleet("hub = \"" & hub & "\""))
+
+  test "hub-ca-file is an absolute path; an https hub may lack it here":
+    let host = parseHostConfig(fleet("hub = \"https://h.example.invalid\"\n" &
+      "hub-ca-file = \"/etc/runquota/fleet-hub-ca.pem\""), "host.toml")
+    check host.fleetHubCaFile == "/etc/runquota/fleet-hub-ca.pem"
+    check "hub-ca-file must be an absolute" in refusal(fleet(
+      "hub-ca-file = \"ca.pem\""))
+    check parseHostConfig(fleet("hub = \"https://h.example.invalid\""),
+      "host.toml").fleetHubCaFile == ""
