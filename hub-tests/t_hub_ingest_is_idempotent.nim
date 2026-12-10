@@ -1,5 +1,5 @@
 ## The same artifact ingested twice inserts nothing the second time, and
-## every rollup counts each row once (Fleet-Store § Inserting by the lattice).
+## every rollup counts each row once.
 ##
 ## WHAT IS GUARDED, AND THE MUTATION EACH CASE IS KNOWN TO FAIL UNDER.
 ##

@@ -1,6 +1,5 @@
-## The fleet store's rollups, for trends past raw retention (Fleet-Store
-## § Schema, "Rollups"), and their drift check (§ Inserting by the lattice,
-## second line).
+## The fleet store's rollups, for trends past raw retention, and their drift
+## check.
 ##
 ## `key_daily` holds one row per (`host_id`, `hardware_id`, `task_id`,
 ## `command_stats_id`, `termination`, UTC day) of executions, and
@@ -11,7 +10,8 @@
 ## that, and `rollupDrift` checks it.
 ##
 ## * `sample_count`, `duration_ms_*` and `peak_rss_bytes_max` mean what the
-##   socket's figures mean, restricted to one day (FS-6).
+##   socket's figures mean, restricted to one day: a fleet figure named like
+##   a local one must mean what the local one means.
 ## * `cpu_ms_*` and `io_bytes_*` count and sum only the rows where both of
 ##   their columns are known, so a mean is `sum / count` of known rows.
 ## * `duration_tdigest` is a `quantilesTDigest` state at 0.5, 0.9 and 0.99;

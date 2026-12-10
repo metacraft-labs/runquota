@@ -300,8 +300,7 @@ when defined(linux) or defined(macosx):
       ## ImmediateGrantMillis + ClaimConfirmMillis` plus a process start);
       ## the margin is for a loaded host.
     SpecFreeProbes = 3
-      ## The spec's number of consecutive free probes before a release
-      ## (Build-Engine § Nix daemon builds under leases, "Release"). A
+      ## The required number of consecutive free probes before a release. A
       ## literal, not the module's `ReleaseMisses`: a holder built with
       ## another number is what the exact check below must catch.
     HolderDecisionBoundMillis = 600
@@ -1637,8 +1636,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
       check noHoldersLeft(fixture.rqSocket)
 
   # -------------------------------------------------------------------------
-  # The remote-builder chain (Build-Engine § Nix daemon builds under leases,
-  # "Remote builders"): with the fake remote builder above.
+  # The remote-builder chain, with the fake remote builder above.
   # -------------------------------------------------------------------------
 
   const
@@ -2490,9 +2488,8 @@ int main(int argc, char **argv) {
       check "eof" in fixture.remoteLog()
 
   # -------------------------------------------------------------------------
-  # The holder handoff (Build-Engine § Nix daemon builds under leases,
-  # "Holders across a remote build's `# accept`"): at a remote `# accept`
-  # the hook passes its queued holders to the worker's next hook.
+  # The holder handoff: at a remote build's `# accept` the hook passes its
+  # queued holders to the worker's next hook.
   # -------------------------------------------------------------------------
 
   proc handoffEnv(fixture: Fixture; actions: string; holdMillis = 8000):

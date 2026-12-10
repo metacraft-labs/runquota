@@ -1,6 +1,5 @@
-## What `runquota-hubd` answers to what a host sends: the wire contract of
-## Fleet-Store § The hub's ingest, and the hub's metrics (§ Grafana
-## dashboards).
+## What `runquota-hubd` answers to what a host sends: the ingest wire
+## contract, and the hub's metrics.
 ##
 ## WHAT IS GUARDED, AND THE MUTATION EACH CASE IS KNOWN TO FAIL UNDER.
 ##

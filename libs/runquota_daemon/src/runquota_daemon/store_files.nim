@@ -204,14 +204,13 @@ type StoreSetAside* = object
     ## The line to log when it was set aside.
 
 proc setAsideStoreNotOwnedBy*(path: string; daemonUid: int): StoreSetAside =
-  ## A STORE ANOTHER ACCOUNT OWNS IS SET ASIDE, NOT REFUSED
-  ## (RunQuota-Observation-Store § Query Interface). An earlier daemon that
-  ## ran as another account -- a per-user daemon before the host-wide one --
-  ## leaves a store the host-wide daemon may not trust, and refusing it kept
-  ## capture off at every start, with only a root `chown` to clear it. So,
-  ## as the fleet spool does (`prepareFleetSpool`), what is not provably the
-  ## daemon's is renamed aside, never opened or deleted, and the caller then
-  ## creates a fresh store.
+  ## A STORE ANOTHER ACCOUNT OWNS IS SET ASIDE, NOT REFUSED. An earlier
+  ## daemon that ran as another account -- a per-user daemon before the
+  ## host-wide one -- leaves a store the host-wide daemon may not trust, and
+  ## refusing it kept capture off at every start, with only a root `chown`
+  ## to clear it. So, as the fleet spool does (`prepareFleetSpool`), what is
+  ## not provably the daemon's is renamed aside, never opened or deleted,
+  ## and the caller then creates a fresh store.
   ##
   ## Only when the store's directory is a real directory owned by
   ## `daemonUid`: entries in a directory somebody else controls are not the

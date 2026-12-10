@@ -1,10 +1,10 @@
-## The hub's read API: `GET /v1/stats/top` and `GET /v1/stats/export`
-## (Fleet-Store § The read API).
+## The hub's read API: `GET /v1/stats/top` and `GET /v1/stats/export`.
 ##
 ## AN ANSWER IS THE LOCAL SOCKET'S ANSWER. Each route answers the
 ## `StatsResponseMessage` the local daemon would give for the same subject,
 ## as JSON (`runquota_protocol/stats_json`), so `runquota stats --fleet`
-## builds its answer with the code that builds a local one (FS-6):
+## builds its answer with the code that builds a local one, and a fleet
+## figure named like a local one means exactly what the local one means:
 ##
 ## * `top` is the ranking subject: per (`command_stats_id`, `host_id`,
 ##   `hardware_id`) the number of executions, their summed duration and
@@ -16,12 +16,13 @@
 ##   rendered by the store's own `exportRowJson` from `v_execution_export`,
 ##   whose columns are the store's `exportColumns`.
 ##
-## GROUPING (FS-5). Answers are per host and hardware identity. `pool=hosts`
-## (hosts sharing a hardware identity combined) and `pool=all` (one figure
-## per key) are asked for by name, only for `top`, and the answer lists the
-## host and hardware ids it combined. Every row on the hub has a hardware
-## identity: ingest refuses an execution without one, as the store's merge
-## does.
+## GROUPING. Answers are per host and hardware identity: durations pooled
+## across different hardware are not a weaker figure but a misleading one.
+## `pool=hosts` (hosts sharing a hardware identity combined) and `pool=all`
+## (one figure per key) are asked for by name, only for `top`, and the answer
+## lists the host and hardware ids it combined. Every row on the hub has a
+## hardware identity: ingest refuses an execution without one, as the store's
+## merge does.
 ##
 ## NO REQUEST VALUE IS EVER SQL TEXT, AND NONE IS A QUERY PARAMETER. The
 ## statement a read runs is chosen by WHICH parameters are present, from text written below. The values themselves travel as rows of

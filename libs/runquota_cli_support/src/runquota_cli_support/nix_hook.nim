@@ -2064,8 +2064,7 @@ when defined(posix):
         else: readFile("/proc/self/status"))
 
 proc holderGroupList*(gid, endpointGroup: int; darwin: bool): seq[int] =
-  ## The group list a dropped holder gets (Build-Engine § Nix daemon builds
-  ## under leases, "The endpoint's group"): the endpoint's group when there
+  ## The group list a dropped holder gets: the endpoint's group when there
   ## is one (`endpointGroup >= 0`; see `endpointGroupFor`), and on darwin
   ## the requester's gid first. Linux: empty, or the endpoint's group
   ## alone. Darwin: `[gid]` or `[gid, endpoint group]`, because XNU turns an
@@ -2223,8 +2222,7 @@ proc endpointGroupFor*(ops: GroupOps; endpointPath: string;
   ## hook itself would connect to, never one a client names -- exactly when
   ## the requester is a member of it by the account database. -1 when
   ## there is none, with `diagnostic` saying why when that is not simply
-  ## "no group needed" (Build-Engine § Nix daemon builds under leases, "The
-  ## endpoint's group"). A private endpoint is owned by the daemon's user
+  ## "no group needed". A private endpoint is owned by the daemon's user
   ## and adds no group. The directory's group must also be the group the
   ## endpoint policy is configured with (`configuredGroup`, the gid of
   ## `RUNQUOTA_ENDPOINT_GROUP`; -1 when there is none), and is never gid 0:
@@ -3625,10 +3623,9 @@ when defined(posix):
 
   proc startRemote(state: var HookState): string =
     ## Starts the remote-builder child and writes it the preamble; "" when
-    ## it runs, else why it could not be started. See the module header and
-    ## Build-Engine § Nix daemon builds under leases, "Remote builders":
-    ## the program Nix would run as its own hook, `__build-remote` and the
-    ## verbosity, the hook's environment, standard input from the hook,
+    ## it runs, else why it could not be started. See the module header. It
+    ## gets the program Nix would run as its own hook, `__build-remote` and
+    ## the verbosity, the hook's environment, standard input from the hook,
     ## standard output and error to it, descriptors 4 and 5 as the hook has
     ## them and nothing else, default signal dispositions, an empty signal
     ## mask, and the hook's process group (so the worker's kill of that
@@ -3740,8 +3737,9 @@ when defined(posix):
   proc extendGranted(state: var HookState) =
     ## Tells every granted, unclaimed holder of this hook to keep its grant
     ## a while longer: the worker cannot claim it while it waits on the
-    ## remote builder (Build-Engine § Nix daemon builds under leases,
-    ## "Remote builders", the relay's bound on grants).
+    ## remote builder, and an unclaimed grant would otherwise be given back.
+    ## The holder bounds the extension (`RelayExtensionMillis`), so a remote
+    ## builder that never answers cannot pin a lease.
     for _, holder in state.pending:
       if holder.readEvent(0) and holder.event.startsWith("granted "):
         discard holder.send("extend")
@@ -5326,8 +5324,7 @@ static int rq_ho_holds_pcb(int pid, unsigned long long pcb) {
         else:
           # Not a local build: Nix's own remote-builder hook decides, and
           # a remote build takes no lease. What it does not take goes the
-          # local path, a lease first (Build-Engine § Nix daemon builds
-          # under leases, "Remote builders").
+          # local path, a lease first.
           outcome = state.answerRemote(request, answer)
           if outcome == roLocal:
             answer = state.decide(request)

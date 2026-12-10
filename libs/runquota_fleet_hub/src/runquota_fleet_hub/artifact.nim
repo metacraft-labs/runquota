@@ -35,7 +35,7 @@ import ./clickhouse
 
 const
   maxArtifactBytes* = 512'i64 * 1024 * 1024
-    ## The decompressed limit (Fleet-Store § The hub's ingest, step 2).
+    ## The decompressed limit of an artifact.
   minimumArtifactVersion* = 14'i64
     ## The first schema version that ships artifacts (the ship journal).
 

@@ -1,6 +1,5 @@
 ## zstd for the fleet hub: one frame a host sent, decompressed into a file
-## with the decompressed limit enforced while decompressing (Fleet-Store
-## § The hub's ingest, step 2, and the wire contract).
+## with the decompressed limit enforced while decompressing.
 ##
 ## The streaming API is used so that the limit holds whatever the frame
 ## claims about its own size: a frame header's content size is the sender's

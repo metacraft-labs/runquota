@@ -1,5 +1,4 @@
-## The hub's host registry and its record of the artifacts it received
-## (Fleet-Store § The hub's ingest, steps 1, 2 and 4; FS-9).
+## The hub's host registry and its record of the artifacts it received.
 ##
 ## WHO MAY SHIP. The operator issues each host a token with
 ## `runquota-hubd hosts add <fleet-name> --host-id ID` (`addHost`). The host
@@ -31,8 +30,8 @@
 ##   format's controls.
 ##
 ## Both read and write only this host's rows, and ingest is serialized for
-## the whole hub (§ Inserting by the lattice, "One writer"), so the sum read
-## before an insert is still the sum when the batch is recorded.
+## the whole hub (ONE WRITER in `ingest`), so the sum read before an insert
+## is still the sum when the batch is recorded.
 ##
 ## Registry rows are versioned (`ReplacingMergeTree(version)`) and read with
 ## `FINAL`, so a rebind replaces the row it updates.
@@ -96,7 +95,7 @@ type
     hostId*: string
     receivedAtUnixMillis*: int64
     digest*: string
-      ## The artifact's SHA-256, which a refusal names in place of
+      ## The artifact's SHA-256, which the stored record keeps in place of
       ## anything the artifact holds.
     artifactBytes*: int64
       ## Decompressed.

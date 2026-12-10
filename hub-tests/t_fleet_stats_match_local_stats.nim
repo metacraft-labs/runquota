@@ -1,6 +1,6 @@
 ## For one host's shipped rows, every `stats --fleet` view equals the local
-## `stats` view over the same rows, per host and hardware (Fleet-Store FS-6
-## and FS-5; § The read API).
+## `stats` view over the same rows, per host and hardware: a fleet figure
+## named like a local one must mean exactly what the local one means.
 ##
 ## HOW. One observation store is filled by the store's own writers and
 ## exported, as a host ships it. The artifact is merged into an empty store,
@@ -12,7 +12,7 @@
 ## rankings, the export rows (byte for byte) and the summaries must be
 ## equal, and so must each answer's status. (Comparing against the host's
 ## own unexported store would compare redacted fleet rows with unredacted
-## local ones: FS-6 is about the same rows.)
+## local ones: the promise is about the same rows.)
 ##
 ## WHAT IS GUARDED, AND THE MUTATION EACH CASE IS KNOWN TO FAIL UNDER.
 ##

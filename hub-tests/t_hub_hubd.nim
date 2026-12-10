@@ -1,8 +1,8 @@
 ## `runquota-hubd` as an operator and a host meet it: its commands, and its
-## HTTP server answering the wire contract (Fleet-Store § The hub's ingest).
+## HTTP server answering the ingest wire contract.
 ## `t_hub_service` covers every outcome of an ingest; this test covers what
 ## the binary adds: the commands, the routes, the headers reaching the
-## handler, and a rebind (FS-9).
+## handler, and a rebind.
 ##
 ## WHAT IS GUARDED.
 ##

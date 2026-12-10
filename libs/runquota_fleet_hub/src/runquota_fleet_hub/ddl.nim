@@ -3,8 +3,8 @@
 ##
 ## WHY DERIVED. Every fleet table mirrors the observation store's spine table
 ## for table and column for column: a figure named like a local one means
-## exactly what the local one means (Fleet-Store FS-6, in docs/database.md
-## "Shipping to the fleet store"). A hand-written copy of the spine's schema
+## exactly what the local one means (docs/database.md "Shipping to the
+## fleet store"). A hand-written copy of the spine's schema
 ## would drift from it at the next migration. So the hub builds an empty
 ## artifact with the very code a host uses (`createArtifactSchema`), reads
 ## each table's columns and primary key back from SQLite, and maps them:
@@ -20,14 +20,13 @@
 ##
 ## Every table is a `ReplacingMergeTree` ordered by its merge key, the
 ## primary key in the store: two inserts of one immutable row collapse at the
-## next merge, the second line behind the hub's anti-join (Fleet-Store
-## § Inserting by the lattice). A table without a primary key is a plain
-## `MergeTree`, ordered by nothing in particular.
+## next merge, the second line behind the hub's anti-join. A table without a
+## primary key is a plain `MergeTree`, ordered by nothing in particular.
 ##
 ## The HUB'S OWN TABLES, the host registry and the record of received
 ## artifacts, are created with them (`registry.registryTables`).
 ##
-## VERSIONED, AND MIGRATED AT START (Fleet-Store § Deployment). The DDL is
+## VERSIONED, AND MIGRATED AT START. The DDL is
 ## a function of two versions: the spine's schema version, from which the
 ## artifact tables are derived, and `hubSchemaRevision`, the revision of the
 ## hub's own DDL. `createFleetSchema` records both in `hub_schema` and, at
@@ -47,7 +46,7 @@
 ##
 ## The HUB'S OWN COLUMNS: `users` gains `host_id`, so the hub keys an owner
 ## by (`host_id`, `owner_uid`) on every platform and one host can only
-## describe its own view of an owner (FS-9).
+## describe its own view of an owner.
 
 import std/[os, strutils, tempfiles]
 
@@ -148,7 +147,7 @@ proc artifactTables*(detail: var string): seq[HubTable] =
     if table.name.len == 0:
       return @[]
     if name == "users":
-      # FS-9: the hub keys an owner by the host that described it.
+      # The hub keys an owner by the host that described it.
       table.columns.insert(HubColumn(name: "host_id", chType: "String",
         hubOnly: true), 0)
       table.key.insert("host_id", 0)

@@ -1,5 +1,4 @@
-## The fleet store's rollups and their drift check (Fleet-Store § Schema,
-## "Rollups"; § Inserting by the lattice, second line).
+## The fleet store's rollups and their drift check.
 ##
 ## WHAT IS GUARDED, AND THE MUTATION EACH CASE IS KNOWN TO FAIL UNDER.
 ##

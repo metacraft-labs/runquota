@@ -1,5 +1,5 @@
 ## The hub's read API: its routes, its parameters, how it builds its
-## queries, and how it groups (Fleet-Store § The read API).
+## queries, and how it groups.
 ##
 ## WHAT IS GUARDED, AND THE MUTATION EACH CASE IS KNOWN TO FAIL UNDER.
 ##

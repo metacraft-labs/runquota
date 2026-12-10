@@ -1,8 +1,8 @@
 ## After `checkArtifact` accepts a file, the hub copies its rows into a file
 ## of its own, at the hub's schema version, with code of its own: no
-## migration ever runs on what a host shipped (Fleet-Store § The hub's
-## ingest, step 2). Every `host_id` in every table of that copy must be the
-## one the host's token is bound to (step 4, FS-9).
+## migration ever runs on what a host shipped. Every `host_id` in every table
+## of that copy must be the one the host's token is bound to, so a host can
+## write rows only as itself.
 ##
 ## WHAT IS GUARDED, AND THE MUTATION EACH CASE IS KNOWN TO FAIL UNDER.
 ##

@@ -109,7 +109,7 @@ type
     json*: bool
     fleet*: bool
       ## `--fleet`: ask the fleet hub's read API instead of this host's
-      ## daemon (Fleet-Store § The read API).
+      ## daemon.
     hosts*: seq[string]
       ## `--host NAME`, repeatable: fleet names. `--fleet` only.
     hardware*: string
@@ -117,7 +117,7 @@ type
     repository*: string
       ## `--repository R`, a canonical remote. `--fleet` only.
     pool*: string
-      ## `--pool hosts|all`: "" for none. `--fleet` only (FS-5).
+      ## `--pool hosts|all`: "" for none. `--fleet` only.
 
   ProfileGroup* = object
     ## `top` only. Rankings are computed per hardware profile and are
@@ -226,7 +226,8 @@ proc profileKey(profile: ProfileIdentityWire): string =
   ## A group is one HOST and one HARDWARE identity. Locally every row is
   ## this host's, so the host changes nothing; over the fleet store two
   ## hosts on identical hardware share a `hardware_id` and are still two
-  ## answers (Fleet-Store FS-5), so the host is part of the key.
+  ## answers unless pooling is asked for by name, so the host is part of
+  ## the key.
   profile.hostId & "\0" & (if profile.profileIdPresent: profile.profileId
                             else: "")
 
@@ -409,7 +410,7 @@ proc viewOfSummary*(options: StatsOptions; response: StatsResponseMessage;
     inc result.rowsRead
     let rowHardware = textField(row, "hardware_id")
     # Keyed by host AND hardware, as `profileKey` is (see there), unless
-    # the reader asked for pooling by name (`--fleet --pool`, FS-5).
+    # the reader asked for pooling by name (`--fleet --pool`).
     let hardwareId = if options.pool == "all": "" else: rowHardware
     let rowHost = if options.pool in ["hosts", "all"]: ""
                   else: textField(row, "host_id")
@@ -659,7 +660,7 @@ proc renderHuman*(view: StatsAnswerView): string =
 
 proc fleetJson(view: StatsAnswerView): string =
   ## What only a fleet answer has: the hosts' fleet names and what was
-  ## pooled (FS-5).
+  ## pooled.
   var hosts: seq[string] = @[]
   for id, name in view.hostNames:
     hosts.add(jsonEscape(id) & ":" & jsonEscape(name))

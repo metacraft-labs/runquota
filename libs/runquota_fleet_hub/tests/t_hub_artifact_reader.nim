@@ -2,8 +2,8 @@
 ## its size, that it is a sound database, a format version it reads, exactly
 ## the schema of that version, and a fleet manifest (`checkArtifact`).
 ##
-## WHAT IS GUARDED, AND THE MUTATION EACH CASE IS KNOWN TO FAIL UNDER (the
-## MS-2 shape: with a check removed, the artifact it exists for is accepted).
+## WHAT IS GUARDED, AND THE MUTATION EACH CASE IS KNOWN TO FAIL UNDER (with
+## a check removed, the artifact it exists for is accepted).
 ##
 ## * A genuine artifact, written by the host library's own export, is
 ##   accepted, with its version and manifest read back. THE POSITIVE

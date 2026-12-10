@@ -1,11 +1,11 @@
 ## Rows between SQLite files the hub trusts and the fleet store in
 ## ClickHouse, value for value.
 ##
-## The hub's ingest is a merge (Fleet-Store § Inserting by the lattice): the
-## rows it holds for an artifact's keys go into a staging store, the
-## observation-store library merges the artifact into it, and what the merge
-## added goes back to ClickHouse. Every value must therefore come back as
-## SQLite would compare it: the same storage class and the same bytes.
+## The hub's ingest is a merge: the rows it holds for an artifact's keys go
+## into a staging store, the observation-store library merges the artifact
+## into it, and what the merge added goes back to ClickHouse. Every value
+## must therefore come back as SQLite would compare it: the same storage
+## class and the same bytes.
 ##
 ## ONLY TRUSTED FILES. The SQLite side is always a file the hub wrote (a
 ## staging store, a normalized copy of an artifact), never a host's file

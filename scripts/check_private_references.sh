@@ -25,9 +25,16 @@
 #               capitalised, hyphen-joined words (`Some-Spec-Name.md`), or a
 #               path under `spec/` (this repository has no `spec/`). No
 #               tracked file here is named that way; public docs use
-#               lower-case names.
+#               lower-case names. Also a private document by its short
+#               name before a section sign (`Some-Spec § Section`), the
+#               way the specs cite one another.
 #   plan        a private milestone plan (`*.milestones.org`).
-#   id          a private requirement or milestone id (`RQE-...`, `AREQ<n>`).
+#   id          a private requirement or milestone id (`RQE-...`, `AREQ<n>`),
+#               and the ids of the fleet store's private plan: requirements
+#               (`FS-<n>`), milestones (`RFS-...`), threat-model goals,
+#               flows and checks (`G<n>`, `FLOW-<n>`, `EVID-<n>`, `CONF-<n>`,
+#               `DET-<n>`) and operator decisions (`D<n>`). Say what the
+#               requirement or decision is instead.
 #   milestone   a private plan's milestone or invariant id (`M13a`, `OS-4`,
 #               `MV3`). Say what the milestone delivered or what the
 #               invariant requires instead.
@@ -81,15 +88,27 @@ patterns=(
   'repository|-i|metacraft-dev-guidelines|(^|[^[:alnum:]_/.-])infra/(docs|machines)/'
   'document||(^|[^[:alnum:]_-])[A-Z][[:alnum:]]*(-[A-Z0-9][[:alnum:]]*)+\.md([^[:alnum:]_]|$)'
   'document||(^|[^[:alnum:]_/.-])spec/[A-Z]'
+  # A short name before a section sign and its title (`Some-Spec § The
+  # Title`, `Some-Spec, §"Title"`). A numbered section of a public
+  # standard (`Apache-License § 4`) is not this form.
+  'document||(^|[^[:alnum:]_-])[A-Z][[:alnum:]]*(-[A-Z][[:alnum:]]*)+,? ?§ ?["A-Z]'
+  # A private specification by its bare name, `RunQuota-Some-Spec`.
+  'document||(^|[^[:alnum:]_-])RunQuota(-[A-Z][[:alnum:]]*)+([^-.[:alnum:]_]|$)'
   'plan|-i|\.milestones\.org'
   'id||(^|[^[:alnum:]_])(RQE-[A-Z0-9]|AREQ[0-9])'
+  # The fleet store plan's ids.
+  'id||(^|[^[:alnum:]_-])(FS-[0-9]+[a-z]?|RFS-[A-Z0-9]+|FLOW-[0-9]+|EVID-[0-9]+|CONF-[0-9]+|DET-[0-9]+)([^[:alnum:]_]|$)'
+  # Its threat-model goals (`G15`) and operator decisions (`D2`) are cited
+  # in a list or parentheses: `(G4)`, `(G16, approved)`, `; D2;`. Standing
+  # alone they are ordinary names (the G1 collector, D3.js, PCI D3).
+  'id||[(;,] ?(G[0-9]{1,2}[a-z]?|D[0-9]{1,2})[);,]'
   # Milestone and requirement ids of private plans: `M13`, `M13a`, `OS-4`,
   # `MV3`. An Apple chip (`Apple M3 Max`) is a product name, not a plan id.
   # One id is frozen in stored data: the observation store's immutability
   # triggers end their message with `(OS-3)`, and that DDL text is part of
   # every existing store's schema and of its canonical digest, so changing
   # it would make identical stores of two builds digest differently.
-  'milestone|--not -e Apple.M[[:digit:]] --and --not -e immutable.after.write.\(OS-3\) --and|(^|[^[:alnum:]_])(M[0-9]+[a-z]?|OS-[0-9]+|SM-[0-9]+|MV[0-9]+|MP[0-9]+)([^[:alnum:]_]|$)'
+  'milestone|--not -e Apple.M[[:digit:]] --and --not -e immutable.after.write.\(OS-3\) --and|(^|[^[:alnum:]_])(M[0-9]+[a-z]?|OS-[0-9]+|SM-[0-9]+|MS-[0-9]+|MV[0-9]+|MP[0-9]+)([^[:alnum:]_]|$)'
   # Internal hosts, the people behind them, and the agents that work on
   # them. Name a host by its role instead: "a 32-core Linux CI host".
   'host|-i|high-mem-server|[a-z]+-ci-bare(-[0-9]+)?|wincibare|win-hms|eli-pc|zahary'
@@ -174,12 +193,25 @@ printf 'see metacraft-dev%sguidelines/policies\n' "$dash" >"$scratch/repository-
 printf 'see infra/%s/runbooks\n' "docs" >"$scratch/repository-4.txt"
 printf 'see (Some%sHost%sConfiguration.md)\n' "$dash" "$dash" >"$scratch/document-1.txt"
 printf 'see spec/%s for it\n' "Build" >"$scratch/document-2.txt"
+printf 'hosts ship (Fleet%sStore %s The shipper)\n' "$dash" "§" >"$scratch/document-3.txt"
+printf 'the answer (RunQuota%sObservation-Store, "A store")\n' "$dash" >"$scratch/document-4.txt"
+printf 'as said (Build-Engine, %s"Remote builders")\n' "§" >"$scratch/document-5.txt"
 printf 'per Campaign.milestones%sorg M3\n' "." >"$scratch/plan-1.txt"
 printf 'covers RQE%sM25 and AREQ%s4\n' "$dash" "" >"$scratch/id-1.txt"
+printf 'per host (FS%s9).\n' "$dash" >"$scratch/id-2.txt"
+printf 'done in RFS%sF2 for it\n' "$dash" >"$scratch/id-3.txt"
+printf 'the token is hashed (G%s).\n' "15" >"$scratch/id-4.txt"
+printf 'relaxed durability; D%s; the\n' "2" >"$scratch/id-5.txt"
+printf 'route vocabulary (FLOW%s2)\n' "$dash" >"$scratch/id-6.txt"
+printf 'kept as evidence (EVID%s6)\n' "$dash" >"$scratch/id-7.txt"
+printf 'egress policy (CONF%s6)\n' "$dash" >"$scratch/id-8.txt"
+printf 'reaches the sink (DET%s2)\n' "$dash" >"$scratch/id-9.txt"
+printf 'extensions (G%s, approved)\n' "16" >"$scratch/id-10.txt"
 printf 'as %s13a measured\n' "M" >"$scratch/milestone-1.txt"
 printf 'invariant (OS%s4) holds\n' "$dash" >"$scratch/milestone-2.txt"
 printf 'the %s3 table\n' "MV" >"$scratch/milestone-3.txt"
 printf 'asks (SM%s7) for it\n' "$dash" >"$scratch/milestone-4.txt"
+printf 'the (MS%s2 shape)\n' "$dash" >"$scratch/milestone-5.txt"
 printf 'load 24 on nixos-ci%sbare-002\n' "$dash" >"$scratch/host-1.txt"
 printf 'on Darwin 25.5.0, %s4).\n' "m" >"$scratch/host-2.txt"
 printf 'under /Users/%s/work\n' "zahary" >"$scratch/host-3.txt"
@@ -192,12 +224,18 @@ printf '%s\n' \
   'nix/infra/docs is a path inside this repository' \
   'an Apple M3 Max, MiB, MAX_M, OSX, the m1-lease token' \
   'rq-memcap-sleeper-1 and rq-daemon-start-x in a temp dir, a m4a file' \
-  'a 32-core Linux CI host and a macOS workstation' >"$scratch/clean.txt"
+  'a 32-core Linux CI host and a macOS workstation' \
+  'XFS-4, OFS-2, a 3D view, a G12x7 grid, GPT-4, D2D, 2 GiB, UTF-8 and SHA-256' \
+  'docs/database.md §"Provisioning" and RFC 3986 § 3.1' \
+  'charts drawn with D3.js, the JVM G1 collector, PCI D3 sleep, G2 hardware' \
+  'Apache-License § 4, POSIX-Shell §2.3, grid cell G7.' \
+  'agents/RunQuota-Intro-for-Agents.md and X-RunQuota-Unshipped-Pruned' >"$scratch/clean.txt"
 printf '<path d="M200-520q-33,0-56.5" />\n' >"$scratch/icon.svg"
 
 control=$(cd "$scratch" && scan --no-index -- . "${not_prose[@]}") || exit 1
 for planted in repository-1 repository-2 repository-3 repository-4 document-1 \
-  document-2 plan-1 id-1 milestone-1 milestone-2 milestone-3 milestone-4 host-1 host-2 \
+  document-2 document-3 document-4 document-5 plan-1 id-1 id-2 id-3 id-4 \
+  id-5 id-6 id-7 id-8 id-9 id-10 milestone-1 milestone-2 milestone-3 milestone-4 milestone-5 host-1 host-2 \
   host-3 agent-1 agent-2; do
   want=${planted%-*}
   if ! grep -q -F "$(printf '%s\t%s.txt:' "$want" "$planted")" <<<"$control"; then

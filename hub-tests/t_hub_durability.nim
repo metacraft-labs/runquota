@@ -1,7 +1,8 @@
-## What a power loss may have cost is recorded, never silent (Fleet-Store
-## § Schema, "Durability is relaxed"; D2; FS-4): the hub's checkpoints in
-## `hub_checkpoints`, and the `possibly-lost` window recorded at the next
-## start.
+## What a power loss may have cost is recorded, never silent: the hub's
+## checkpoints in `hub_checkpoints`, and the `possibly-lost` window recorded
+## at the next start. The hub does not fsync its inserts, so a power loss can
+## lose batches it acknowledged; that loss is accepted for this data, but it
+## must show as a gap, never pass for a quiet period.
 ##
 ## WHAT IS GUARDED, AND THE MUTATION EACH CASE IS KNOWN TO FAIL UNDER.
 ##

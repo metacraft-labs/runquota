@@ -1,6 +1,7 @@
 ## An artifact naming a host id not bound to its token is refused with
 ## `refused-foreign-host` and inserts nothing; after `hosts rebind` the new
-## id is accepted (Fleet-Store § The hub's ingest, step 4; FS-9).
+## id is accepted. A host writes only itself: every row, in every table,
+## must carry the host id its token is bound to.
 ##
 ## WHAT IS GUARDED, AND THE MUTATION EACH CASE IS KNOWN TO FAIL UNDER.
 ##

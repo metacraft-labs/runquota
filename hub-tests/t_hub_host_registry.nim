@@ -1,6 +1,5 @@
 ## The hub's host registry: who may ship, as which host, how much a day, and
-## no older a format than it shipped before (Fleet-Store § The hub's ingest,
-## steps 1, 2 and 4).
+## no older a format than it shipped before.
 ##
 ## WHAT IS GUARDED, AND THE MUTATION EACH CASE IS KNOWN TO FAIL UNDER.
 ##

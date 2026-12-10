@@ -1,7 +1,6 @@
-## `runquota-hubd`: the fleet hub's daemon and its operator commands
-## (Fleet-Store § The hub's ingest, § CLI, § Deployment). The app is
-## `runHubd(commandLineParams())`; everything is here so it is usable, and
-## tested, as a library.
+## `runquota-hubd`: the fleet hub's daemon and its operator commands. The
+## app is `runHubd(commandLineParams())`; everything is here so it is usable,
+## and tested, as a library.
 ##
 ##   runquota-hubd serve --listen HOST:PORT --scratch DIR
 ##                       [--approved-extensions FILE]
@@ -27,8 +26,8 @@
 ##
 ## ONE WRITER. Requests are handled on one event loop and every handler runs
 ## to its end without yielding, so one ingest runs at a time for the whole
-## hub (§ Inserting by the lattice, "One writer"). A scrape of `/metrics`
-## waits for an ingest in progress.
+## hub (why: ONE WRITER in `ingest`). A scrape of `/metrics` waits for an
+## ingest in progress.
 ##
 ## THE COMPRESSED LIMIT AT THE SOCKET. The hub reads its requests itself
 ## (`readHead`, `readBody`), bounded, rather than with `std/asynchttpserver`, whose
@@ -52,7 +51,7 @@
 ## else, so it can be piped into the secret store; the hub keeps only its
 ## hash.
 ##
-## THE ROUTES ARE A CLOSED VOCABULARY (Fleet-Store § The read API):
+## THE ROUTES ARE A CLOSED VOCABULARY:
 ## `routeTable` lists every path the hub answers and the one method it
 ## answers it with. Any other path is `404 refused-route`; a listed path
 ## with another method is `405`.

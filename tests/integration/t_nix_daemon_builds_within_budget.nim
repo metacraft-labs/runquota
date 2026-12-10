@@ -732,11 +732,10 @@ builtins.genList (i: builtins.derivation {
       # remote builder one after another (one slot, each held 3 s), so the
       # worker starts a new hook at every accept. Each queued local
       # derivation must keep ONE lease request from first try to grant:
-      # the hook at each accept hands its queued holders to the next
-      # (Build-Engine § Nix daemon builds under leases, "Holders across a
-      # remote build's `# accept`"). Without the handoff each accept ends
-      # them and the next hook requests again: a new lease row, a new
-      # starvation clock, the back of the group's queue.
+      # the hook at each accept hands its queued holders to the next.
+      # Without the handoff each accept ends them and the next hook requests
+      # again: a new lease row, a new starvation clock, the back of the
+      # group's queue.
       #
       # THE REMOTE BUILDER IS A FAKE, JUSTIFIED: this binary, run by the
       # hook as `$NIX_BIN_DIR/nix __build-remote` (`tests/support/

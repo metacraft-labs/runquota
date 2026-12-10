@@ -1,4 +1,4 @@
-## Extension rows on the hub (Fleet-Store § The hub's ingest, step 5):
+## Extension rows on the hub, as its ingest inserts them:
 ## an extension the operator approved gets its own table, composed from the
 ## approved declaration; every other extension's rows are carried.
 ##

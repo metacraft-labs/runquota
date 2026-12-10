@@ -1,4 +1,4 @@
-## The fleet store's views (Fleet-Store § Schema, `v_*`): what Grafana and
+## The fleet store's views (`v_*`): what Grafana and
 ## the read API read.
 ##
 ## WHAT IS GUARDED, AND THE MUTATION EACH CASE IS KNOWN TO FAIL UNDER.

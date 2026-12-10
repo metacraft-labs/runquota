@@ -1,8 +1,7 @@
 ## The hub's ingest gives exactly what the observation-store library's
-## merge gives (Fleet-Store § The hub's ingest, § Inserting by the lattice):
-## artifacts ingested into ClickHouse, then the fleet store dumped into an
-## observation store, has the same canonical digest as merging the same
-## artifacts into an empty store.
+## merge gives: artifacts ingested into ClickHouse, then the fleet store
+## dumped into an observation store, has the same canonical digest as merging
+## the same artifacts into an empty store.
 ##
 ## WHAT IS GUARDED, AND THE MUTATION EACH CASE IS KNOWN TO FAIL UNDER.
 ##

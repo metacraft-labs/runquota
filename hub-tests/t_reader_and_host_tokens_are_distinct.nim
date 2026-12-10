@@ -1,5 +1,5 @@
-## Host tokens are never reader tokens (Fleet-Store § The read API, "Reader
-## tokens").
+## Host tokens are never reader tokens: a host's token may only write that
+## host's rows, and a reader's may only read.
 ##
 ## WHAT IS GUARDED, AND THE MUTATION EACH CASE IS KNOWN TO FAIL UNDER.
 ##

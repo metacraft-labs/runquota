@@ -121,8 +121,8 @@ proc insertRowBinary*(ch: ClickHouse; table: string;
   ## only the table's and the columns' names, which must be plain
   ## identifiers. With `waitForAsync` the insert is buffered by
   ## `async_insert` and returns once its buffer is flushed to a part, so a
-  ## following read sees it (Fleet-Store § Inserting by the lattice,
-  ## "Read-your-writes").
+  ## following read sees it: the next artifact's anti-join must find the
+  ## rows this one inserted.
   if not isPlainIdentifier(table):
     raise newException(ClickHouseError, "not a plain table name: " & table)
   for c in columns:
@@ -143,8 +143,8 @@ proc selectWithExternal*(ch: ClickHouse; statement: string;
   ## Runs `statement`, which reads `tableName` as a table whose `columns`
   ## are (name, ClickHouse type) and whose rows are `rows`, a `RowBinary`
   ## body. The rows travel as a multipart file part, outside the query text,
-  ## so they never reach `system.query_log`. The anti-join of
-  ## Fleet-Store § Inserting by the lattice sends a batch's keys this way.
+  ## so they never reach `system.query_log`. The hub's ingest sends a
+  ## batch's keys this way when it asks which of them it already holds.
   if not isPlainIdentifier(tableName):
     raise newException(ClickHouseError, "not a plain table name: " &
       tableName)

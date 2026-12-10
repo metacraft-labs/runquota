@@ -1,7 +1,6 @@
 ## An artifact over either size limit, with an extra table, view or
 ## trigger, or with a reference to a row neither in it nor in the hub, is
-## refused with its reason, inserts nothing, is recorded and is counted
-## (Fleet-Store § The hub's ingest, steps 2 and 3, and the wire contract).
+## refused with its reason, inserts nothing, is recorded and is counted.
 ##
 ## "With each check removed in turn, its case is accepted and the test
 ## fails" is each case's mutation, listed below and run against this test.

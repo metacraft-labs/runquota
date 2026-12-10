@@ -1,5 +1,4 @@
-## The fleet store's views: the only thing Grafana and the read API query
-## (Fleet-Store § Schema, `v_*`; § Grafana dashboards).
+## The fleet store's views: the only thing Grafana and the read API query.
 ##
 ## Every base table is a `ReplacingMergeTree`, whose duplicates collapse only
 ## when ClickHouse merges parts, so every view reads its tables `FINAL`: a
@@ -8,22 +7,22 @@
 ##
 ## * `v_fleet_names`: every host id the registry binds or bound, with its
 ##   fleet name and role; `current` is 0 for an id a rebind retired, whose
-##   rows keep their fleet name (FS-9).
+##   rows keep their fleet name.
 ## * `v_hosts`: each host with its fleet name, role, and the hardware it was
 ##   last seen on, with that hardware's operating system.
 ## * `v_users`: each host's owners, with their latest names.
 ## * `v_owners`: owners collapsed across hosts, by a view and never by a
-##   write (§ The hub's ingest, "Owners are per host on the hub"). A Windows
-##   owner (`principal_kind = 'sid'`) is one person on every host, grouped
-##   by `owner_uid`, which is derived from the SID and so equal everywhere;
-##   the shipped principal is a redaction token and is not compared. Every
-##   other owner is a person of its own host, keyed (`host_id`,
-##   `owner_uid`). `owner_key` names the owner either way. NO HOST NAMES
-##   ANOTHER'S OWNER: `name` is the owner's name only when every host that
-##   describes it agrees, NULL otherwise, and `names` lists each host's own
-##   name for it beside that host's fleet name. Taking the newest name across
-##   hosts would let any host rename another's owner by shipping a later
-##   `name_updated_at` (§ The hub's ingest, "Owners are per host").
+##   write: the hub stores each owner per host, as that host described it,
+##   so no host can write another's. A Windows owner (`principal_kind =
+##   'sid'`) is one person on every host, grouped by `owner_uid`, which is
+##   derived from the SID and so equal everywhere; the shipped principal is
+##   a redaction token and is not compared. Every other owner is a person of
+##   its own host, keyed (`host_id`, `owner_uid`). `owner_key` names the
+##   owner either way. NO HOST NAMES ANOTHER'S OWNER: `name` is the owner's
+##   name only when every host that describes it agrees, NULL otherwise, and
+##   `names` lists each host's own name for it beside that host's fleet
+##   name. Taking the newest name across hosts would let any host rename
+##   another's owner by shipping a later `name_updated_at`.
 ## * `v_runs` and `v_executions`: the events joined to their identities:
 ##   fleet name, project or task and repository, hardware, owner's latest
 ##   name, and `DateTime64(3)` start times for Grafana's time macros.
@@ -34,7 +33,7 @@
 ## * `v_execution_export`: one row per execution under exactly the columns
 ##   `runquota stats export` prints, built from the store's own column list
 ##   (`exportColumns`) and its run-verdict expressions, so a fleet export row
-##   has the local row's names, order and meaning (FS-6); plus `fleet_name`
+##   has the local row's names, order and meaning; plus `fleet_name`
 ##   and `repository`, which the read API filters on and does not print. It
 ##   reads with `join_use_nulls = 1`, the local export's LEFT JOIN meaning:
 ##   ClickHouse otherwise fills an unmatched column with its type's default,
@@ -43,7 +42,6 @@
 ##   hardware and its owner), and the run's end record, which may be
 ##   missing, is read through `coalesce` and `case`; so the setting changes
 ##   no answer today and keeps the meaning if that ever stops holding.
-##   (These three: Fleet-Store § The read API, 2026-12-09.)
 ##
 ## A JOIN THAT MATCHES NOTHING READS NULL. Every view that joins is made
 ## with `join_use_nulls = 1`: a host no registry entry names reads a NULL

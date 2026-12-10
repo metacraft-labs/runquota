@@ -1,15 +1,13 @@
 ## The hub's HTTP surface as plain procedures: what `runquota-hubd` answers
 ## to `POST /v1/ingest`, `GET /v1/formats`, `GET /metrics` and the read
-## routes `GET /v1/stats/top` and `GET /v1/stats/export` (§ The read API)
-## (Fleet-Store § The hub's ingest, "The wire contract"; § Grafana
-## dashboards, the hub's metrics). The HTTP server around them only moves
-## headers and bodies, so everything a host can send is tested here against
-## a real ClickHouse, without a socket.
+## routes `GET /v1/stats/top` and `GET /v1/stats/export`. The HTTP server
+## around them only moves headers and bodies, so everything a host can send
+## is tested here against a real ClickHouse, without a socket.
 ##
 ## ONE WRITER. `handleIngest` takes the service `var` and runs to the end:
-## the caller runs one at a time for the whole hub (§ Inserting by the
-## lattice, "One writer"). `runquota-hubd` calls it from its one event loop,
-## which never runs two handlers at once.
+## the caller runs one at a time for the whole hub (why: ONE WRITER in
+## `ingest`). `runquota-hubd` calls it from its one event loop, which never
+## runs two handlers at once.
 ##
 ## WHAT IS RECORDED. Every artifact from an authenticated host is recorded
 ## in `ingest_batches` with its outcome, refused or accepted, except when
@@ -37,7 +35,7 @@ import ./zstd
 
 const
   maxCompressedBytes* = 64'i64 * 1024 * 1024
-    ## The compressed limit (§ The hub's ingest, step 2).
+    ## The compressed limit of a request body.
   unauthenticatedRefusal* = "refused-unauthenticated"
   tooLargeRefusal* = $arTooLarge
   malformedRefusal* = $arMalformed

@@ -312,8 +312,8 @@ when defined(linux) or defined(macosx):
         # CAPABILITY RECORD (macOS): `proc_pid_rusage` reports a process's
         # OWN storage bytes and has no reaped-children share, so a root that
         # only forks a writer reads low. This measures that on this host and
-        # fails if it changes, so the spec's statement (Observation Store §
-        # Sizing data and replay) is re-examined when it does.
+        # fails if it changes, so that this limitation is re-examined when
+        # it does.
         let dir = diskBackedDir()
         prerequisite dir.len > 0, "no disk-backed directory to write in"
         let target = dir / ("rqsz-io-child-" & $getCurrentProcessId())

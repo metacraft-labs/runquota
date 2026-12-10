@@ -1,7 +1,6 @@
 ## The extensions the operator approved: the only ones the fleet store has
-## tables for (Fleet-Store § The hub's ingest, step 5). Approval
-## is how an extension's rows become queryable columns, so an unapproved
-## declaration cannot create a table on the hub.
+## tables for. Approval is how an extension's rows become queryable columns,
+## so an unapproved declaration cannot create a table on the hub.
 ##
 ## The approved declarations are a list in the hub's Nix module options,
 ## handed to `runquota-hubd` as a JSON file:
@@ -19,7 +18,7 @@
 ## observation store (`declareExtension`), which composes the SQLite table a
 ## host would have, and the fleet table is derived from it like every other
 ## (`ddl.describeTable`), with the execution's `started_at_unix_millis`
-## added, copied by the hub at ingest (§ Schema).
+## added, copied by the hub at ingest.
 ##
 ## AN ARTIFACT'S ROWS GO TO THE TABLE only when its own declaration is the
 ## approved one: the same version, and a ladder with the same digest. Any
