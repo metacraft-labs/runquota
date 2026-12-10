@@ -91,6 +91,8 @@ type
     clickhouse, user, passwordFile, database: string
     listen, scratch, hostId, role, approvedFile: string
     dailyAllowanceBytes, checkpointIntervalMillis: int64
+    help: bool
+      ## `--help` or `-h` anywhere: print the usage, run nothing.
 
   UsageError = object of CatchableError
 
@@ -99,14 +101,20 @@ proc parseArgs(params: seq[string]): HubdArgs =
     database: defaultDatabase, dailyAllowanceBytes: defaultDailyAllowanceBytes,
     checkpointIntervalMillis: checkpointIntervalMillis)
   # A non-empty `longNoVal` is what makes parseopt take `--key value` as
-  # well as `--key=value`; no option here is a bare switch.
+  # well as `--key=value`; `--help` is the one bare switch.
   var p = initOptParser(params, longNoVal = @["help"],
     allowWhitespaceAfterColon = false)
   for kind, key, value in p.getopt():
     case kind
     of cmdArgument:
       result.words.add(key)
-    of cmdLongOption:
+    of cmdLongOption, cmdShortOption:
+      if (kind == cmdLongOption and key == "help") or
+          (kind == cmdShortOption and key == "h"):
+        result.help = true
+        continue
+      if kind == cmdShortOption:
+        raise newException(UsageError, "unknown option -" & key)
       if value.len == 0:
         raise newException(UsageError, "--" & key & " needs a value")
       case key
@@ -135,8 +143,8 @@ proc parseArgs(params: seq[string]): HubdArgs =
             $maxCheckpointIntervalMillis)
       else:
         raise newException(UsageError, "unknown option --" & key)
-    of cmdShortOption, cmdEnd:
-      raise newException(UsageError, "unknown option -" & key)
+    of cmdEnd:
+      discard
 
 proc connect(args: HubdArgs): ClickHouse =
   result = ClickHouse(endpoint: args.clickhouse, user: args.user,
@@ -477,6 +485,9 @@ proc runHubd*(params: seq[string]): int =
   var args: HubdArgs
   try:
     args = parseArgs(params)
+    if args.help:
+      stdout.writeLine(usageText)
+      return 0
     let words = args.words
     if words.len == 0:
       raise newException(UsageError, "no command")

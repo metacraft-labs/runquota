@@ -13,7 +13,9 @@
 ##   `/v1/formats` and `/metrics` answer.
 ## * `hosts rebind`: the old host id's artifact is now `refused-foreign-host`
 ##   and the new one's is accepted.
-## * A usage error exits 2 and prints the usage.
+## * A usage error exits 2 and prints the usage. `--help` and `-h`, alone
+##   or after a command, print the usage on stdout and exit 0. Mutation:
+##   `--help` read as an option that needs a value.
 ## * A second `serve` on the same scratch directory exits 1. Mutation: the
 ##   writer lock not taken.
 ## * The hub's own request reader: a chunked body, or a POST without a
@@ -78,6 +80,17 @@ suite "runquota-hubd":
     let (usage, usageCode) = run(@["hosts", "add", "one"])
     check usageCode == 2
     check "usage:" in usage
+    # Asked for, the usage is the answer: stdout, exit 0, and no connection
+    # needed.
+    for asked in [@["--help"], @["-h"], @["serve", "--help"]]:
+      # stdout alone: startProcess merges stderr into it by default.
+      let p = startProcess(hubd, args = asked, options = {})
+      let output = p.outputStream.readAll()
+      let code = p.waitForExit()
+      p.close()
+      checkpoint asked.join(" ") & ": " & $code & ": " & output
+      check code == 0
+      check output.startsWith("usage:")
 
     let server = startProcess(hubd, args = @["serve", "--listen",
       "127.0.0.1:0", "--scratch", dir / "scratch"] & connection)
