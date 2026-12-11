@@ -18,64 +18,75 @@
 ## ordinary client library under the session `runquota run` registers, as
 ## `tests/support/rqm_daemon.nim` explains; the run that prints is the real
 ## `runquota` CLI. No mocks.
+##
+## ON EVERY PLATFORM. The line and the launcher's print of it are the same
+## code everywhere; `rqm_daemon` starts the private daemon over a
+## Unix-domain socket on POSIX and over a named pipe on Windows. The command
+## the CLI runs is the platform's own shell printing one word: `sh -c` on
+## POSIX, `cmd.exe /c` (`%ComSpec%`) on Windows.
 
-when defined(posix):
-  import std/[strutils, unittest]
+import std/[strutils, unittest]
+when defined(windows):
+  import std/os
 
-  import runquota_client
-  import runquota_core
-  import runquota_protocol
-  import rqm_daemon
+import runquota_client
+import runquota_core
+import runquota_protocol
+import rqm_daemon
 
-  proc teach(session: var RunQuotaSession; key: string; peak: uint64;
-             runs: int) =
-    for _ in 1 .. runs:
-      var lease = session.requestLease(request(key, 1'u64 * GiB))
-      lease.finishWith(succeeded(), peakBytes = peak,
-        capBlock = measured(lease.memoryCap.capBytes, peak,
-          lease.memoryCap.basis))
+proc teach(session: var RunQuotaSession; key: string; peak: uint64;
+           runs: int) =
+  for _ in 1 .. runs:
+    var lease = session.requestLease(request(key, 1'u64 * GiB))
+    lease.finishWith(succeeded(), peakBytes = peak,
+      capBlock = measured(lease.memoryCap.capBytes, peak,
+        lease.memoryCap.basis))
 
-  proc runWith(daemon: RqmDaemon; key, expected: string):
-      tuple[code: int, output: string] =
+proc runWith(daemon: RqmDaemon; key, expected: string):
+    tuple[code: int, output: string] =
+  when defined(windows):
+    daemon.rqmCli(["run", "--stats-key", key, "--expect-mem", expected,
+      "--", getEnv("ComSpec", "cmd.exe"), "/c", "echo", "COMMAND-RAN"])
+  else:
     daemon.rqmCli(["run", "--stats-key", key, "--expect-mem", expected,
       "--", "sh", "-c", "echo COMMAND-RAN"])
 
-  suite "a declaration that disagrees with the corroborated peak":
-    test "under and over print one line before the command; agreement and no P, none":
-      let daemon = startRqmDaemon("rqmmismatch")
-      defer: daemon.stop()
-      var client = connectDefault()
-      defer: client.close()
-      # The scope `runquota run` learns in.
-      var session = client.registerSession("runquota run", "0")
-      session.teach("mm-under", 4'u64 * GiB, 3)
-      session.teach("mm-over", 1'u64 * GiB, 3)
-      session.teach("mm-fresh", 4'u64 * GiB, 2)
+suite "a declaration that disagrees with the corroborated peak":
+  test "under and over print one line before the command; agreement and no P, none":
+    let daemon = startRqmDaemon("rqmmismatch")
+    defer: daemon.stop()
+    var client = connectDefault()
+    defer: client.close()
+    # The scope `runquota run` learns in.
+    var session = client.registerSession("runquota run", "0")
+    session.teach("mm-under", 4'u64 * GiB, 3)
+    session.teach("mm-over", 1'u64 * GiB, 3)
+    session.teach("mm-fresh", 4'u64 * GiB, 2)
 
-      let under = daemon.runWith("mm-under", "1G")
-      checkpoint under.output
-      check under.code == 0
-      check "under-declared" in under.output
-      check under.output.find("under-declared") <
-        under.output.find("COMMAND-RAN")
-      check under.output.count("declared:") == 1
+    let under = daemon.runWith("mm-under", "1G")
+    checkpoint under.output
+    check under.code == 0
+    check "under-declared" in under.output
+    check under.output.find("under-declared") <
+      under.output.find("COMMAND-RAN")
+    check under.output.count("declared:") == 1
 
-      let over = daemon.runWith("mm-over", "8G")
-      checkpoint over.output
-      check over.code == 0
-      check "over-declared" in over.output
-      check over.output.find("over-declared") <
-        over.output.find("COMMAND-RAN")
+    let over = daemon.runWith("mm-over", "8G")
+    checkpoint over.output
+    check over.code == 0
+    check "over-declared" in over.output
+    check over.output.find("over-declared") <
+      over.output.find("COMMAND-RAN")
 
-      let agreeing = daemon.runWith("mm-over", "1G")
-      checkpoint agreeing.output
-      check agreeing.code == 0
-      check "declared" notin agreeing.output
-      check "COMMAND-RAN" in agreeing.output
+    let agreeing = daemon.runWith("mm-over", "1G")
+    checkpoint agreeing.output
+    check agreeing.code == 0
+    check "declared" notin agreeing.output
+    check "COMMAND-RAN" in agreeing.output
 
-      let fresh = daemon.runWith("mm-fresh", "1G")
-      checkpoint fresh.output
-      check fresh.code == 0
-      check "declared" notin fresh.output
-      check "COMMAND-RAN" in fresh.output
-      session.closeSession()
+    let fresh = daemon.runWith("mm-fresh", "1G")
+    checkpoint fresh.output
+    check fresh.code == 0
+    check "declared" notin fresh.output
+    check "COMMAND-RAN" in fresh.output
+    session.closeSession()
