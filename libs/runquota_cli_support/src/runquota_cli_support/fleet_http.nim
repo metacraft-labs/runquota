@@ -191,16 +191,19 @@ proc fleetRequest*(url: string; headers: openArray[string];
     let messages = readToEnd(process.errorStream)
     let code = process.waitForExit()
     let at = output.rfind(statusMarker)
+    # What curl said, bounded: it is kept in the store as the last error.
+    let said = messages.strip()
+    let saidTail = said[max(0, said.len - 300) .. ^1]
     if code != 0:
       return FleetReply(failure: "curl failed (exit " & $code & "): " &
-        messages.strip())
+        saidTail)
     if at < 0:
       # What curl did print, so the failure explains itself: its length and
       # its last bytes, escaped.
       let tail = output[max(0, output.len - 160) .. ^1]
       return FleetReply(failure: "curl printed no status (" & $output.len &
         " bytes on stdout, ending " & tail.escape & "; stderr " &
-        messages.strip().escape & ")")
+        saidTail.escape & ")")
     var status = 0
     try:
       status = parseInt(output[at + statusMarker.len .. ^1].strip())
