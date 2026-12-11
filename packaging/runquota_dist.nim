@@ -129,8 +129,9 @@ proc runQuotaConfigurationComponents*(targetOs: TargetOs): seq[DistComponent] =
     result.add(component(crConfigFile, HostConfigTemplatePath,
       subdir = "runquota", installName = HostConfigFileName))
   else:
-    result.add(component(crDataFile, FleetShipTaskScriptPath,
-      subdir = "runquota"))
+    # A data file installs under `share/<package name>`, so no subdir: the
+    # release stages it at `share/runquota/` (scripts/release/build.ps1).
+    result.add(component(crDataFile, FleetShipTaskScriptPath))
 
 func runQuotaHostDirectories*(targetOs: TargetOs): seq[HostDirectory] =
   ## What the installer provisions outside the prefix. Windows only: the

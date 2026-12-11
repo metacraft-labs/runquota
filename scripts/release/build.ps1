@@ -7,6 +7,12 @@ foreach ($line in Get-Content apps/entrypoints.txt) {
   Invoke-ReleaseNim $parts[1] "$ReleaseStage/bin/$($parts[0]).exe"
 }
 Copy-Item LICENSE $ReleaseStage
+# The fleet shipper's scheduled-task script, the install step a Windows host
+# that ships runs (packaging/runquota_dist.nim, FleetShipTaskScriptPath). It
+# is staged where a data file of the package installs, share/runquota, so
+# the MSI carries it; the MSI's own table check requires it.
+New-Item -ItemType Directory -Force "$ReleaseStage/share/runquota" | Out-Null
+Copy-Item packaging/windows/runquota-fleet-ship-task.ps1 "$ReleaseStage/share/runquota/"
 # The package renderers come from the Reprobuild that pins/reprobuild.json
 # names, read at the metacraft-github-actions revision flake.lock records:
 # the same source flake.nix's RELEASE_PACKAGING_SRC is.
