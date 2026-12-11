@@ -2088,13 +2088,15 @@ proc cpuIdleOffered*(root: CgroupRoot): bool =
   ## exists, else on its parent (which has the cpu controller, or there is
   ## no placement at all). A cgroup with the cpu controller has `cpu.idle`
   ## exactly when the kernel offers it (Linux 5.15+).
-  when defined(linux):
-    if not root.usable: return false
-    if dirExists(root.path):
-      return fileExists(root.path / CpuIdleFileName)
-    fileExists(root.path.parentDir / CpuIdleFileName)
-  else:
-    false
+  ##
+  ## NOT GATED ON THE BUILD'S OS. The Linux capability record is built on
+  ## every platform (`enforcementRecordFor("linux", ...)`, which its tests
+  ## run on macOS and Windows too), and the answer is a plain file check
+  ## that is false wherever no such cgroup exists.
+  if not root.usable: return false
+  if dirExists(root.path):
+    return fileExists(root.path / CpuIdleFileName)
+  fileExists(root.path.parentDir / CpuIdleFileName)
 
 proc rewriteGroupWeight*(root: CgroupRoot; group: string;
                          priority: SessionPriority;
