@@ -74,8 +74,10 @@ proc readTokenFile*(path, what, hint: string; token: var string;
     return false
   true
 
-const statusMarker = "\n--runquota-http-status:"
-  ## What `--write-out` prints after the body, then the HTTP status.
+const statusMarker = "--runquota-http-status:"
+  ## What `--write-out` prints after the body, then the HTTP status; the
+  ## last occurrence is curl's. No control character in it: it travels on
+  ## curl's command line, which Windows passes as one string.
 
 proc curlArguments*(url: string; timeoutSeconds: int; caFile = "";
                     emptyCaDir = ""; bodyFile = ""): seq[string] =
@@ -175,9 +177,16 @@ proc fleetRequest*(url: string; headers: openArray[string];
     let messages = process.errorStream.readAll()
     let code = process.waitForExit()
     let at = output.rfind(statusMarker)
-    if code != 0 or at < 0:
+    if code != 0:
       return FleetReply(failure: "curl failed (exit " & $code & "): " &
         messages.strip())
+    if at < 0:
+      # What curl did print, so the failure explains itself: its length and
+      # its last bytes, escaped.
+      let tail = output[max(0, output.len - 160) .. ^1]
+      return FleetReply(failure: "curl printed no status (" & $output.len &
+        " bytes on stdout, ending " & tail.escape & "; stderr " &
+        messages.strip().escape & ")")
     var status = 0
     try:
       status = parseInt(output[at + statusMarker.len .. ^1].strip())
