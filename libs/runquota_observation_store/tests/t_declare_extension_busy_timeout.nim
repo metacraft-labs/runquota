@@ -34,6 +34,21 @@
 ## The checks stay anti-vacuous: the declaration must have waited at least
 ## the busy timeout (the lock really was contended) and the lock must still
 ## have been held when it answered.
+##
+## THE DECLARING THREAD OUTLIVES WHAT IT ALLOCATED. The declaration writes
+## the store's ``lastError`` on that thread, so the string belongs to that
+## thread's ORC region, and the store frees it on this one when it goes.
+## Freeing a block after the thread that allocated it has exited
+## dereferences a region that died with the thread
+## (``runquota_core/process_owned`` explains the mechanism; the daemon's
+## capture opener parks for the same reason). Joined straight after it
+## answered, the thread was gone before the store was destroyed, and the
+## Windows CI leg crashed with SIGSEGV twice where that free happens: once
+## inside ``addToSharedFreeList``, called from the store's destructor, and
+## once in ``closePooledConnections``, the call that follows it (a write
+## into freed memory fails wherever that memory is used next). So the
+## thread parks once it has answered, and is released and joined only after
+## the store and everything holding it have been destroyed.
 
 import std/[atomics, monotimes, os, osproc, strutils, tempfiles, times, unittest]
 
@@ -57,7 +72,10 @@ type
     outcome: ExtensionOutcome
     waited: Duration
 
-var declarationAnswered: Atomic[bool]
+var
+  declarationAnswered: Atomic[bool]
+  declarerMayExit: Atomic[bool]
+    ## Set once everything the declaring thread allocated has been freed.
 
 proc extensionSteps(): seq[LadderStep] =
   @[@[createTable([ladderColumn("note", lctText, required = true)])]]
@@ -72,6 +90,9 @@ proc declare(run: ptr DeclarationRun) {.thread.} =
     run.outcome = run.store.declareExtension(declaration())
     run.waited = getMonoTime() - began
     declarationAnswered.store(true)
+    # Parked, touching nothing, until this thread's allocations are freed.
+    while not declarerMayExit.load():
+      sleep(10)
 
 suite "declare_extension_busy_timeout":
   test "a declaration that outwaits the write lock is unavailable, not a degrade":
@@ -79,51 +100,65 @@ suite "declare_extension_busy_timeout":
     defer:
       closePooledConnections()
       removeDir(dir)
-    let path = dir / "observations.sqlite3"
-    let store = openObservationStore(path)
-    doAssert store.captureEnabled, store.report
-
-    let ready = dir / "locked"
-    let holder = startSqliteLockHolder(path, ready)
-    var released = false
-    defer:
-      if not released:
-        holder.abandonSqliteLock()
-      holder.close()
-    require awaitSqliteLock(ready)
-
     declarationAnswered.store(false)
-    var run = DeclarationRun(store: store)
+    declarerMayExit.store(false)
     var declarer: Thread[ptr DeclarationRun]
-    createThread(declarer, declare, addr run)
-    var doneWhenAnswered = true
+    var declarerStarted = false
     try:
-      let deadline = getMonoTime() + releaseDeadline
-      while not declarationAnswered.load() and getMonoTime() < deadline:
-        sleep(10)
-      # Whether the lock was given up before the declaration answered: only
-      # the deadline does that.
-      doneWhenAnswered = not declarationAnswered.load()
-      releaseSqliteLock(holder)
-      released = true
-    finally:
-      # The declaring thread writes into `run`, which lives in this frame,
-      # and uses the store and the connection pool the defers above close:
-      # it must have ended before any of them goes, on a failure path too.
-      # Ending the hold is what lets a waiting declaration end.
-      if not released:
-        holder.abandonSqliteLock()
-        released = true
-      joinThread(declarer)
-    let waited = run.waited.inMilliseconds.float / 1000.0
-    let statusAfter = store.status
-    let errorAfter = store.lastError
+      # Everything the declaring thread allocated into -- the store and
+      # `run`, which holds it -- is destroyed at the end of this block, while
+      # the thread is still parked.
+      block:
+        let path = dir / "observations.sqlite3"
+        let store = openObservationStore(path)
+        doAssert store.captureEnabled, store.report
 
-    check waited >= 4.5
-    check not doneWhenAnswered   # the lock really outlasted the declaration
-    check "locked" in errorAfter
-    check run.outcome == eoUnavailable
-    check statusAfter == ssOpen
-    check store.captureEnabled
-    # The store is still usable, and the declaration succeeds when retried.
-    check store.declareExtension(declaration()) == eoCreated
+        let ready = dir / "locked"
+        let holder = startSqliteLockHolder(path, ready)
+        var released = false
+        defer:
+          if not released:
+            holder.abandonSqliteLock()
+          holder.close()
+        require awaitSqliteLock(ready)
+
+        var run = DeclarationRun(store: store)
+        createThread(declarer, declare, addr run)
+        declarerStarted = true
+        var doneWhenAnswered = true
+        try:
+          let deadline = getMonoTime() + releaseDeadline
+          while not declarationAnswered.load() and getMonoTime() < deadline:
+            sleep(10)
+          # Whether the lock was given up before the declaration answered:
+          # only the deadline does that.
+          doneWhenAnswered = not declarationAnswered.load()
+          releaseSqliteLock(holder)
+          released = true
+        finally:
+          # The declaring thread writes into `run`, which lives in this
+          # block, and uses the store and the connection pool the defers
+          # close: it must have answered -- and so stopped using all of them
+          # -- before any of them goes, on a failure path too. Ending the
+          # hold is what lets a waiting declaration end.
+          if not released:
+            holder.abandonSqliteLock()
+            released = true
+          while not declarationAnswered.load():
+            sleep(10)
+        let waited = run.waited.inMilliseconds.float / 1000.0
+        let statusAfter = store.status
+        let errorAfter = store.lastError
+
+        check waited >= 4.5
+        check not doneWhenAnswered   # the lock really outlasted the declaration
+        check "locked" in errorAfter
+        check run.outcome == eoUnavailable
+        check statusAfter == ssOpen
+        check store.captureEnabled
+        # The store is still usable, and the declaration succeeds when retried.
+        check store.declareExtension(declaration()) == eoCreated
+    finally:
+      if declarerStarted:
+        declarerMayExit.store(true)
+        joinThread(declarer)

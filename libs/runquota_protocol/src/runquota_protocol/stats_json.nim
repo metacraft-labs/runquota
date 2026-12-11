@@ -1,13 +1,12 @@
 ## The JSON form of a stats answer: how the fleet hub's read API carries a
-## `StatsResponseMessage` (Fleet-Store § The read API, "An answer is the
-## local socket's answer").
+## `StatsResponseMessage`, so that its answer is the local socket's answer.
 ##
 ## WHY THE SOCKET'S MESSAGE AND NOT A SHAPE OF ITS OWN. `runquota stats`
 ## builds every answer it prints from a `StatsResponseMessage`
 ## (`viewOfRanking`, `viewOfExport`, `viewOfSummary`). If the hub answers
 ## with the same message, field for field, `runquota stats --fleet` decodes
 ## it and hands it to the same builders, so a fleet figure named like a
-## local one is computed by the same code (FS-6). A hub-specific shape would
+## local one is computed by the same code. A hub-specific shape would
 ## need a second builder, and the two would drift.
 ##
 ## WHAT TRAVELS. The fields a stats answer is built from: the subject, the
@@ -41,7 +40,7 @@ type
       ## `host_id` to fleet name, for every host the answer names.
     pooled*: bool
       ## Whether the answer combined hosts or hardware identities, which a
-      ## reader asked for by name (Fleet-Store FS-5). A pooled ranking's
+      ## reader asked for by name. A pooled ranking's
       ## profile leaves out what was combined.
     pooledHostIds*, pooledHardwareIds*: seq[string]
       ## What a pooled answer combined, so it names what it pools.

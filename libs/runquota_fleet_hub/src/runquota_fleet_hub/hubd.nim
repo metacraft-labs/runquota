@@ -1,7 +1,6 @@
-## `runquota-hubd`: the fleet hub's daemon and its operator commands
-## (Fleet-Store § The hub's ingest, § CLI, § Deployment). The app is
-## `runHubd(commandLineParams())`; everything is here so it is usable, and
-## tested, as a library.
+## `runquota-hubd`: the fleet hub's daemon and its operator commands. The
+## app is `runHubd(commandLineParams())`; everything is here so it is usable,
+## and tested, as a library.
 ##
 ##   runquota-hubd serve --listen HOST:PORT --scratch DIR
 ##                       [--approved-extensions FILE]
@@ -27,8 +26,8 @@
 ##
 ## ONE WRITER. Requests are handled on one event loop and every handler runs
 ## to its end without yielding, so one ingest runs at a time for the whole
-## hub (§ Inserting by the lattice, "One writer"). A scrape of `/metrics`
-## waits for an ingest in progress.
+## hub (why: ONE WRITER in `ingest`). A scrape of `/metrics` waits for an
+## ingest in progress.
 ##
 ## THE COMPRESSED LIMIT AT THE SOCKET. The hub reads its requests itself
 ## (`readHead`, `readBody`), bounded, rather than with `std/asynchttpserver`, whose
@@ -52,7 +51,7 @@
 ## else, so it can be piped into the secret store; the hub keeps only its
 ## hash.
 ##
-## THE ROUTES ARE A CLOSED VOCABULARY (Fleet-Store § The read API):
+## THE ROUTES ARE A CLOSED VOCABULARY:
 ## `routeTable` lists every path the hub answers and the one method it
 ## answers it with. Any other path is `404 refused-route`; a listed path
 ## with another method is `405`.
@@ -92,6 +91,8 @@ type
     clickhouse, user, passwordFile, database: string
     listen, scratch, hostId, role, approvedFile: string
     dailyAllowanceBytes, checkpointIntervalMillis: int64
+    help: bool
+      ## `--help` or `-h` anywhere: print the usage, run nothing.
 
   UsageError = object of CatchableError
 
@@ -100,14 +101,20 @@ proc parseArgs(params: seq[string]): HubdArgs =
     database: defaultDatabase, dailyAllowanceBytes: defaultDailyAllowanceBytes,
     checkpointIntervalMillis: checkpointIntervalMillis)
   # A non-empty `longNoVal` is what makes parseopt take `--key value` as
-  # well as `--key=value`; no option here is a bare switch.
+  # well as `--key=value`; `--help` is the one bare switch.
   var p = initOptParser(params, longNoVal = @["help"],
     allowWhitespaceAfterColon = false)
   for kind, key, value in p.getopt():
     case kind
     of cmdArgument:
       result.words.add(key)
-    of cmdLongOption:
+    of cmdLongOption, cmdShortOption:
+      if (kind == cmdLongOption and key == "help") or
+          (kind == cmdShortOption and key == "h"):
+        result.help = true
+        continue
+      if kind == cmdShortOption:
+        raise newException(UsageError, "unknown option -" & key)
       if value.len == 0:
         raise newException(UsageError, "--" & key & " needs a value")
       case key
@@ -136,8 +143,8 @@ proc parseArgs(params: seq[string]): HubdArgs =
             $maxCheckpointIntervalMillis)
       else:
         raise newException(UsageError, "unknown option --" & key)
-    of cmdShortOption, cmdEnd:
-      raise newException(UsageError, "unknown option -" & key)
+    of cmdEnd:
+      discard
 
 proc connect(args: HubdArgs): ClickHouse =
   result = ClickHouse(endpoint: args.clickhouse, user: args.user,
@@ -478,6 +485,9 @@ proc runHubd*(params: seq[string]): int =
   var args: HubdArgs
   try:
     args = parseArgs(params)
+    if args.help:
+      stdout.writeLine(usageText)
+      return 0
     let words = args.words
     if words.len == 0:
       raise newException(UsageError, "no command")

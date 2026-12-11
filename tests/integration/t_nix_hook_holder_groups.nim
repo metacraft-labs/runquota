@@ -1,7 +1,6 @@
 ## The nix build hook's holder drop, FOR REAL, as root in a user namespace:
 ## the group list a dropped holder gets, and whether it can then reach a
-## host endpoint that its group gates (Build-Engine § Nix daemon builds
-## under leases, "The endpoint's group").
+## host endpoint that its group gates.
 ##
 ## WHAT IS UNDER TEST. A root hook's holder drops to the requester. The
 ## host endpoint's directory is mode 0750 and owned by a group (`runquota`

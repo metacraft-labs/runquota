@@ -279,6 +279,23 @@ suite "integration_runquota_memory_pressure_gate":
         learnedTelemetry.processCount
       )
 
+      # NO LEARNED FIGURE FROM A SINGLE RUN: the admission figure is 1.25 ×
+      # the second-largest peak of the command's recent runs, defined once
+      # three are recorded. Two more runs of the command at the same peak
+      # corroborate it. Each asks for 1 MiB, which fits what the heavy lease
+      # leaves free, and is admitted because the key has no learned figure
+      # until the third finish.
+      for teachId in [108'u64, 109'u64]:
+        let teach = session.offerCandidates([
+          candidate(teachId, req("learned-teach", 1, "learned-stat"))
+        ])
+        check not teach.findDecision(teachId).queued
+        var teachLease = teach.findDecision(teachId).lease
+        var teachChild = teachLease.launchForLease()
+        teachLease.finishLaunched(teachChild,
+          learnedTelemetry.residentMemoryBytes,
+          learnedTelemetry.processCount)
+
       # Candidate 106 asks for 1 MiB, which fits the budget the heavy lease
       # leaves free. Queueing it is therefore only possible if the learned
       # estimate inflates it past that remainder; without this the check

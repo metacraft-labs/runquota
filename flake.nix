@@ -536,10 +536,40 @@
               ];
             };
           };
+          # THE FLEET HUB, packaged apart from the hosts' binaries: it links
+          # libzstd, which no host's build needs (apps/hub-entrypoints.txt).
+          # Built from the same sources and the same build script, so the
+          # daemon a deployment runs and the schema a consumer's check creates
+          # with it are the ones the hub tests exercise.
+          runquota-hubd = runquota.overrideAttrs (old: {
+            pname = "runquota-hubd";
+            RUNQUOTA_ENTRYPOINTS = "apps/hub-entrypoints.txt";
+            buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.zstd ];
+            installPhase = ''
+              runHook preInstall
+              mkdir -p "$out/bin"
+              install -m755 build/bin/runquota-hubd "$out/bin/runquota-hubd"
+              runHook postInstall
+            '';
+            meta = old.meta // {
+              description = "The RunQuota fleet hub: ingest, schema and read API over ClickHouse";
+              mainProgram = "runquota-hubd";
+              platforms = [
+                "x86_64-linux"
+                "aarch64-linux"
+              ];
+            };
+          });
         in
         {
-          packages.default = runquota;
-          packages.runquota = runquota;
+          packages = {
+            default = runquota;
+            inherit runquota;
+          }
+          # The hub runs only on Linux; its package is not offered elsewhere.
+          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            inherit runquota-hubd;
+          };
 
           checks = {
             # Keep the original complete hook, with its native source inputs.
@@ -549,6 +579,9 @@
           # A switch that changes a class socket, in a NixOS VM (Linux only:
           # it boots a VM). Built from the nixpkgs the NixOS evaluations use.
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            # The hub's package builds, so a consumer's input never names
+            # one that does not.
+            hub-package-build = runquota-hubd;
             nixos-class-socket-switch = import ./nix/tests/class-socket-switch.nix {
               nixosTest = inputs.nixos-modules.inputs.nixpkgs.legacyPackages.${system}.testers.runNixOSTest;
               runquotadModule = self.nixosModules.runquotad;

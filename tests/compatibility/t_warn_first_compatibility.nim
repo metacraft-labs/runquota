@@ -19,7 +19,8 @@
 ##   daemon sends it K as a `budget` cap: bytes such a client decodes, and
 ##   no kill below K. Mutation: sending the learned cap unchanged (the
 ##   client kills at 2 × M, the defect this minor fixes).
-## * A real runquotad, a learned cap armed by three measured successes: the
+## * A real runquotad, a learned cap armed by three measured successes (its
+##   corroborated peak): the
 ##   current client gets the learned cap and K = B − H; with another lease
 ##   holding memory, K drops by what it holds (anti-vacuity for H); a
 ##   minor-27 client gets K as a budget cap.
@@ -124,34 +125,112 @@ suite "the kill figure at the grant":
     check capForClientMinor(budget, WarnFirstMinor - 1) == budget
 
 suite "what a warned run teaches":
-  # A tree that passed its cap and ran on raises the admission figure to
-  # 1.25 × its peak, M unchanged; a kill at the cap changes neither.
-  # Mutation: the breach path returning before the admission figure.
+  # A tree that passed its cap and ran on is a run of the command: its peak
+  # enters the peak window, so one warned run raises nothing and a second
+  # at that level corroborates it (since 2026-12-10; before, the first
+  # warned run raised the admission figure to 1.25 × its peak). M is never
+  # changed by a breach; a kill at the cap is not a peak of the command.
+  # Mutation: the breach path returning before the window.
   proc finishOf(kind: LeaseFinish; blk: FinishMemoryCap): LeaseFinishedMessage =
     LeaseFinishedMessage(finish: kind, memoryCap: blk)
 
-  test "a warning raises the admission figure, not M":
-    var row = LearnedEstimateRow(conservativeMemoryBytes: 80'u64 shl 20,
-      maxObservedPeakBytes: 64'u64 shl 20, sampleCount: 3)
+  proc settledRow(): LearnedEstimateRow =
+    # Three measured successes at 64 MiB: P = 64 MiB, admission 80 MiB.
+    for i in 1 .. 3:
+      doAssert learnFromFinish(result, finishOf(succeeded(),
+        FinishMemoryCap(present: true, capBytes: GiBytes, basis: mcbBudget,
+          treePeakBytes: 64'u64 shl 20, peakSource: mpsCgroup)),
+        64'u64 shl 20, 80'u64 shl 20, uint64(i))
+    doAssert result.conservativeMemoryBytes == 80'u64 shl 20
+
+  test "a second warning at a level raises the admission figure, not M":
+    var row = settledRow()
     let warned = FinishMemoryCap(present: true, capBytes: GiBytes,
       basis: mcbLearned, treePeakBytes: 1200'u64 shl 20,
       peakSource: mpsCgroup, exceededAdvisory: true)
     check learnFromFinish(row, finishOf(succeeded(), warned),
       1200'u64 shl 20, 80'u64 shl 20, 1_000'u64)
     check row.maxObservedPeakBytes == 64'u64 shl 20
-    check row.conservativeMemoryBytes == 1500'u64 shl 20
+    check row.conservativeMemoryBytes == 80'u64 shl 20
     check row.lastBreachCapBytes == GiBytes
+    check row.lastBreachPeakBytes == 1200'u64 shl 20
+    check learnFromFinish(row, finishOf(succeeded(), warned),
+      1200'u64 shl 20, 80'u64 shl 20, 2_000'u64)
+    check row.maxObservedPeakBytes == 64'u64 shl 20
+    check row.conservativeMemoryBytes == 1500'u64 shl 20
+
+  test "a budget breach that ran on is a run, never doubled":
+    # Seen on a shared build host, 2026-12-09: a step ran with an advisory
+    # cap of basis `budget` (27.2 GiB); its tree's peak reached 51.68 GiB
+    # and it ran on to exit 100. Doubling that run, which nothing stopped,
+    # made the key's admission figure 103.35 GiB of a 106.68 GiB budget.
+    # Nothing stopped it, so it is a run of the command: its peak enters
+    # the window. One such run raises nothing; a second at that level is
+    # corroborated and charged 1.25 × its peak, never 2 ×. Mutations: the
+    # budget breach doubled; the ran-on breach kept out of the window.
+    const breachPeak = 55_487_426_560'u64
+    const usual = 13_273_796_608'u64
+    var row: LearnedEstimateRow
+    for i in 1 .. 3:
+      doAssert learnFromFinish(row, finishOf(succeeded(),
+        FinishMemoryCap(present: true, capBytes: 29_227_005_337'u64,
+          basis: mcbBudget, treePeakBytes: usual, peakSource: mpsCgroup)),
+        usual, 4'u64 * GiBytes, uint64(i))
+    let settled = row.conservativeMemoryBytes
+    check settled == usual * 125'u64 div 100'u64
+    let ranOn = FinishMemoryCap(present: true, capBytes: 29_227_005_337'u64,
+      basis: mcbBudget, treePeakBytes: breachPeak, peakSource: mpsCgroup,
+      exceededAdvisory: true)
+    check learnFromFinish(row, finishOf(failed(100'u32), ranOn),
+      breachPeak, 4'u64 * GiBytes, 1_000'u64)
+    check row.conservativeMemoryBytes == settled
+    check row.maxObservedPeakBytes == usual
+    check row.lastBreachPeakBytes == breachPeak
+    check learnFromFinish(row, finishOf(failed(100'u32), ranOn),
+      breachPeak, 4'u64 * GiBytes, 2_000'u64)
+    check row.conservativeMemoryBytes == breachPeak * 125'u64 div 100'u64
+    check row.maxObservedPeakBytes == usual
+
+  test "kills at K, budget breaches, double the admission figure from the second":
+    # One kill at K is recorded only; a second among the last 8 finishes
+    # doubles: 2 × max(the larger kill's peak, the lease's memory).
+    var row = settledRow()
+    let killed = FinishMemoryCap(present: true, capBytes: 12'u64 * GiBytes,
+      basis: mcbBudget, treePeakBytes: 12'u64 * GiBytes,
+      peakSource: mpsCgroup, capReached: true)
+    check learnFromFinish(row, finishOf(capExceeded(killedBySignal(9'u32)),
+      killed), 12'u64 * GiBytes, 2'u64 * GiBytes, 1_000'u64)
+    check row.conservativeMemoryBytes == 80'u64 shl 20
+    check learnFromFinish(row, finishOf(capExceeded(killedBySignal(9'u32)),
+      killed), 12'u64 * GiBytes, 2'u64 * GiBytes, 2_000'u64)
+    check row.conservativeMemoryBytes == 24'u64 * GiBytes
+    check row.maxObservedPeakBytes == 64'u64 shl 20
+
+  test "a learned block that refused an allocation at its cap is stopped":
+    # `capReached` with `exceededAdvisory` on a learned basis: the tree was
+    # not killed, but an allocation was refused at the cap, so it did not
+    # run to its own end, and its peak is not a peak of the command. It is
+    # recorded (the breach), and neither admission nor M moves.
+    var row = settledRow()
+    let blk = FinishMemoryCap(present: true, capBytes: GiBytes,
+      basis: mcbLearned, treePeakBytes: 1200'u64 shl 20,
+      peakSource: mpsCgroup, capReached: true, exceededAdvisory: true)
+    check learnFromFinish(row, finishOf(failed(1'u32), blk),
+      1200'u64 shl 20, 80'u64 shl 20, 1_000'u64)
+    check row.conservativeMemoryBytes == 80'u64 shl 20
+    check row.maxObservedPeakBytes == 64'u64 shl 20
+    check row.peakWindow.len == 3
     check row.lastBreachPeakBytes == 1200'u64 shl 20
 
   test "a kill at a learned cap still changes neither":
-    var row = LearnedEstimateRow(conservativeMemoryBytes: 80'u64 shl 20,
-      maxObservedPeakBytes: 64'u64 shl 20, sampleCount: 3)
+    var row = settledRow()
     let killed = FinishMemoryCap(present: true, capBytes: GiBytes,
       basis: mcbLearned, treePeakBytes: GiBytes, peakSource: mpsCgroup)
     check learnFromFinish(row, finishOf(capExceeded(killedBySignal(9'u32)),
       killed), GiBytes, 80'u64 shl 20, 1_000'u64)
     check row.maxObservedPeakBytes == 64'u64 shl 20
     check row.conservativeMemoryBytes == 80'u64 shl 20
+    check row.peakWindow.len == 3
 
 suite "the kill figure on the wire":
   test "minor 28 announces it":

@@ -3,9 +3,8 @@
 ## THE DEFECT. A host-wide daemon found its observation store owned by the
 ## account of an earlier per-user daemon (the operator's), refused it as not
 ## its own, and ran with capture off at every start. Clearing it needed a
-## root `chown`. The specified answer (RunQuota-Observation-Store, "A store
-## another account owns is set aside, not refused") is the one the fleet
-## spool already has: rename what is not provably the daemon's aside, inside
+## root `chown`. The answer, a store another account owns is set aside and
+## not refused, is the one the fleet spool already has: rename what is not provably the daemon's aside, inside
 ## the daemon's own directory, and start a fresh store.
 ##
 ## WHAT IS ASSERTED, against the real `runquotad` running as one account and

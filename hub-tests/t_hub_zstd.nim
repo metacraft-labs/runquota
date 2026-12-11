@@ -1,7 +1,6 @@
 ## The hub decompresses what a host sends into a file, and stops at the
 ## decompressed limit: a small body can expand to any size (a zstd frame of
-## zeros), so the limit is enforced while decompressing, never after
-## (Fleet-Store § The hub's ingest, step 2; the wire contract).
+## zeros), so the limit is enforced while decompressing, never after.
 ##
 ## WHAT IS GUARDED, AND THE MUTATION EACH CASE IS KNOWN TO FAIL UNDER.
 ##

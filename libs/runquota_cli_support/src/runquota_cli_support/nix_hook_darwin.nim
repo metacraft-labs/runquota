@@ -1,7 +1,7 @@
 ## The darwin kernel queries of `runquota nix-build-hook` (see the module
-## header of `nix_hook` and Build-Engine § Nix daemon builds under leases,
-## "Darwin"). Linux answers the same questions from `sock_diag` and `/proc`;
-## darwin has neither, and answers them through `libproc` and `sysctl(3)`:
+## header of `nix_hook`). Linux answers the same questions from `sock_diag`
+## and `/proc`; darwin has neither, and answers them through `libproc` and
+## `sysctl(3)`:
 ##
 ## * a process's open descriptors, and what each one is
 ##   (`proc_pidinfo(PROC_PIDLISTFDS)`, `proc_pidfdinfo`), which is how `lsof`

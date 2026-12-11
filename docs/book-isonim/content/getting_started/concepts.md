@@ -191,12 +191,25 @@ knows things about this particular run that no aggregate does. (Zero is a
 legitimate estimate, which is why "supplied" is tracked separately from the
 value.)
 
-An **expected peak** is weaker than an estimate: a hint for work the daemon
-has never measured (`runquota run --expect-mem SIZE`). Without an estimate,
-the daemon admits the request at the larger of its reservation and the
-expected peak only while the stats key has no learned memory figure. Once it
-has learned one, its own measurement governs and the hint is ignored. The
-hint is never a memory cap and never changes the learned table.
+An **expected peak** is your statement of what this run will use
+(`runquota run --expect-mem SIZE`). Without an estimate, the daemon admits
+the request at the larger of its reservation and the expected peak, even
+when it has learned a figure for the stats key: a key can be shared by
+unlike runs, and you know this one. The memory cap still comes from the
+key's history, not from the expected peak or the admission figure: it is
+computed from the key's corroborated peak, the second-largest peak of its
+recent runs once three agree, so a run that passes it is warned. The expected peak is never a
+memory cap and never changes the learned table. When it disagrees with the
+key's corroborated peak, the second-largest peak of its recent runs, by
+half again under it or three times over it, `runquota run` says so in one
+line before the command starts.
+
+The learned memory figure itself needs **corroboration**: it is 1.25 × the
+second-largest peak of the command's last 8 runs that ran to their own end,
+and exists once three are recorded, so a single run, however large, never
+sets it. It is recomputed after every run, and falls when the runs shrink.
+One out-of-memory kill is recorded and changes nothing; a second among the
+last 8 runs doubles the figure.
 
 ## Published aggregate table
 

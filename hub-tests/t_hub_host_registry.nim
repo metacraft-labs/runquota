@@ -1,13 +1,13 @@
 ## The hub's host registry: who may ship, as which host, how much a day, and
-## no older a format than it shipped before (Fleet-Store § The hub's ingest,
-## steps 1, 2 and 4).
+## no older a format than it shipped before.
 ##
 ## WHAT IS GUARDED, AND THE MUTATION EACH CASE IS KNOWN TO FAIL UNDER.
 ##
 ## * `hosts add` issues a token bound to a fleet name AND a host id at once
-##   (G4). The registry keeps only the token's hash: the token's text is in
-##   no table and in no logged query. Mutation: the token stored instead of
-##   its hash.
+##   (so a token stolen before its host's first ship binds nothing the
+##   thief chose). The registry keeps only the token's hash: the token's
+##   text is in no table and in no logged query. Mutation: the token
+##   stored instead of its hash.
 ## * The token authenticates as its host; a wrong token, an empty one, and
 ##   the token's HASH presented as a token do not. Mutation: matching the
 ##   presented value against the stored hash without hashing it.

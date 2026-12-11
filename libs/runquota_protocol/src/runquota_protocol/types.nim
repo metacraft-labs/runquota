@@ -170,6 +170,11 @@ type
       ## The shipper's outcome: the hub committed up to a seq, or the
       ## attempt failed. Answered with `rqExportAcked`.
     rqExportAcked = 64
+    rqBackfillJournal = 65
+      ## `runquota fleet ship --backfill-since`: journal every row of the
+      ## journal's host started since a date (`FleetBackfillMinor`, host
+      ## administrator only). Answered with `rqBackfillAnswer`.
+    rqBackfillAnswer = 66
 
   MessageKind* = RqspMessageKind
 
@@ -297,12 +302,13 @@ type
 
   ExpectedMemory* = object
     ## The memory the client EXPECTS the work to peak at, for a command
-    ## RunQuota has not yet measured (`ExpectedMemoryMinor`). Unlike a
-    ## `ClientEstimate`, it is a hint the daemon's own measurements outrank:
-    ## when no estimate is supplied it sizes admission (the larger of it and
-    ## the reservation) only while the request's command stats id has no
-    ## learned memory figure, and is ignored once it has one. It is never a
-    ## memory cap and never written into the learned table.
+    ## RunQuota has not yet measured (`ExpectedMemoryMinor`). When no
+    ## estimate is supplied it sizes admission (the larger of it and the
+    ## reservation), whether or not the request's command stats id has a
+    ## learned memory figure: the caller's statement about this run wins
+    ## over a figure learned from other runs (since 2026-12-10). It is never
+    ## a memory cap and never written into the learned table; the learned
+    ## figure still sets the cap.
     ##
     ## ``present`` is a separate field rather than "zero means absent" for
     ## the reason `ClientEstimate.supplied` is: "no hint was sent" must be
@@ -1514,6 +1520,20 @@ type
     error*: string
     nextAttemptAtUnixMillis*: uint64
       ## When the shipper will try again, after a failure; 0 when unknown.
+
+  BackfillJournalMessage* = object
+    ## `rqBackfillJournal` (`FleetBackfillMinor`).
+    sinceUnixMillis*: int64
+      ## Rows started at or after this instant are journaled.
+
+  BackfillAnswerMessage* = object
+    ## `rqBackfillAnswer`: what the backfill journaled.
+    entries*: uint64
+      ## The journal entries appended.
+    oldestStartedAtUnixMillis*: int64
+      ## The earliest start of a run or an execution of the journal's host
+      ## the store still holds (how far back a backfill reaches); 0 when it
+      ## holds none.
 
   DeclareIdentityMessage* = object
     ## `rqDeclareIdentity` (`IdentityMinor`): an identity's content and the

@@ -1,6 +1,4 @@
-## Who may read the fleet store through the hub's read API
-## (Fleet-Store § The read API, "Reader tokens"; § CLI, "Authentication to
-## the read API").
+## Who may read the fleet store through the hub's read API.
 ##
 ## The operator issues a reader a token with `runquota-hubd readers add
 ## NAME` (`addReader`). Like a host token it is 32 random bytes from the

@@ -1,14 +1,14 @@
 ## `runquota stats --fleet`: the local `stats` verbs over the fleet store,
-## through the hub's read API (Fleet-Store § The read API, § CLI).
+## through the hub's read API.
 ##
 ## THE SAME ANSWER, BUILT BY THE SAME CODE. The hub answers each read with
 ## the `StatsResponseMessage` the local daemon would give for the same
 ## subject (`runquota_protocol/stats_json`). This module decodes it and
 ## hands it to `viewOfRanking`, `viewOfExport` and `viewOfSummary`, the
 ## builders a local answer goes through, so a fleet figure named like a
-## local one is computed by the same code (FS-6). What it adds is only what
-## a fleet answer has and a local one does not: the hosts' fleet names and
-## what a pooled answer combined.
+## local one is computed by the same code and means the same. What it adds
+## is only what a fleet answer has and a local one does not: the hosts' fleet
+## names and what a pooled answer combined.
 ##
 ## THE HUB IS REACHED THROUGH `curl`. The `runquota` binary wraps every
 ## leased command, and linking a TLS library into it would load that library
@@ -165,7 +165,7 @@ proc fleetGet*(hub, route: string; params: openArray[(string, string)];
 proc fleetOptionsProblem*(options: StatsOptions): string =
   ## A value the hub would refuse as `refused-parameter`, found before
   ## asking it, so it is a usage error (exit 2) rather than a failed hub.
-  ## The bounds are the hub's (Fleet-Store § The read API, "Parameters").
+  ## The bounds are the hub's.
   for host in options.hosts:
     if not isFleetName(host):
       return "--host " & host & " is not a fleet name: 1 to 128 of " &

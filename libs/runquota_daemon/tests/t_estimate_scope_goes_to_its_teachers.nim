@@ -4,7 +4,7 @@
 ## every user who runs it, which is why the estimate path is not scoped by
 ## owner. Its `scope` is not a figure: it is `session:<name>`, the name of
 ## the session whose finishes taught the row, an identifying detail of the
-## users who ran it (RunQuota-Observation-Store § Scoping on a shared host).
+## users who ran it.
 ## A row records the owners who taught it (`LearnedEstimateRow.taughtBy`,
 ## column `taught_by`), and `estimatesJson` names a row's scope only to
 ## the owners who taught THAT row and to a host administrator. What is

@@ -11,10 +11,12 @@
 ##   peak. A query changes nothing; `--json` prints the same figures.
 ## * The declaration is the COMMAND's, whichever launcher runs it: a session
 ##   of another name, with no learned row of its own, is granted it too.
-## * `--reset` removes it: the next cap is the learned 2 × M again.
+## * `--reset` removes it: the next cap is the learned 2 × P again.
 ## * A successful finish of a run whose cap was lifted
 ##   (`RUNQUOTA_MEMORY_CAP=off`, basis `run-lifted`, cap 0, measured in its
-##   leaf) raises M, and the next cap follows the new maximum.
+##   leaf) raises M at once; the cap follows once a second such run
+##   corroborates the new peak (no figure from a single run, since
+##   2026-12-10).
 ## * A command with no row takes a declaration-only row. A declaration only
 ##   RAISES a cap: with no recorded peak the cap is the larger of the
 ##   declaration and the free budget, clamped to the budget. Mutation: let
@@ -121,12 +123,17 @@ when defined(posix):
       check learned.capBytes == 2'u64 * GiB
 
       # RUNQUOTA_MEMORY_CAP=off for one run: the cap is lifted, the tree is
-      # measured, it succeeds at 3 GiB, and the next cap follows it.
+      # measured, it succeeds at 3 GiB, and M follows it. The cap follows
+      # once a second run corroborates the new peak.
       var lifted = session.grantOf("grow")
       lifted.finishWith(succeeded(), peakBytes = 3'u64 * GiB,
         capBlock = measured(0'u64, 3'u64 * GiB, mcbRunLifted))
       check client.learnedRow("grow").figure("max_observed_peak_bytes") ==
         3'u64 * GiB
+      check session.capOf("grow").capBytes == 2'u64 * GiB
+      var liftedAgain = session.grantOf("grow")
+      liftedAgain.finishWith(succeeded(), peakBytes = 3'u64 * GiB,
+        capBlock = measured(0'u64, 3'u64 * GiB, mcbRunLifted))
       let followed = session.capOf("grow")
       check followed.basis == mcbLearned
       check followed.capBytes == 6'u64 * GiB

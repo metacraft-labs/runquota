@@ -126,8 +126,8 @@ ticks per contention window. Host reads occupy about 1–2 milliseconds in each
 window. This does not establish why the CI runner sampled more slowly.
 
 The sampler currently sleeps a full cadence after each iteration, so host-read,
-formatting and scheduler delays accumulate. The fixed-cadence requirement in
-Observation Store §ambient_samples supports budgeting waits against monotonic
+formatting and scheduler delays accumulate. The fixed-cadence requirement for
+`ambient_samples` supports budgeting waits against monotonic
 deadlines. Investigate this separately from SQLite publication; do not identify
 it as the CI cause without evidence, change the test window, lower the minimum
 count, invent readings or manufacture timestamps to fill missed intervals.

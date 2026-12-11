@@ -7,10 +7,11 @@
 ## run. Observed: a 23.3 MiB no-op success gave a cargo build a 46.6 MiB
 ## cap, and the next real build was killed at its first crate.
 ##
-## The rules this pins: a learned cap is armed only once
-## `MinLearnedCapFinishes` finishes of the command are recorded (until then
-## the budget's cap stands), and it is never below `MinLearnedMemoryCapBytes`.
-## Before them, the first case below was capped at 46.6 MiB and killed.
+## The rules this pins: a learned cap is armed only once the command's peak
+## window holds `MinLearnedCapFinishes` peaks, so that its corroborated peak
+## is defined (until then the budget's cap stands), and it is never below
+## `MinLearnedMemoryCapBytes`. Before them, the first case below was capped
+## at 46.6 MiB and killed.
 ##
 ## ARMING AND THE FLOOR DO NOT SETTLE IT. Measured with cargo 1.95 on codetracer's plugin host engine: a cold
 ## compile peaks at 1.3 GiB, an up-to-date rerun at 25.4 MiB. After three
@@ -40,8 +41,7 @@ proc measuredSuccess(treePeak: uint64): LeaseFinishedMessage =
                                treePeakBytes: treePeak))
 
 proc capAfter(row: LearnedEstimateRow): GrantMemoryCap =
-  grantMemoryCap(row.maxObservedPeakBytes, 0'u64, Budget, 0'u64, 0'u32,
-                 row.sampleCount)
+  grantMemoryCapFor(row, 0'u64, Budget, 0'u64, 0'u32)
 
 suite "a learned cap from a run that did no work":
 
@@ -65,7 +65,7 @@ suite "a learned cap from a run that did no work":
     check cap.capBytes == MinLearnedMemoryCapBytes
     check RealPeak <= cap.capBytes
 
-  test "a command with a large recorded peak still gets f × that peak":
+  test "a command with a large corroborated peak still gets f × that peak":
     var row: LearnedEstimateRow
     for i in 1 .. int(MinLearnedCapFinishes):
       check learnFromFinish(row, measuredSuccess(3'u64 * GiB), 3'u64 * GiB, 0'u64, uint64(i))
@@ -85,8 +85,8 @@ suite "a command whose peak depends on state outside it":
 
   test "marked: the budget's cap after any number of no-op finishes":
     let row = noOpRow()
-    let cap = grantMemoryCap(row.maxObservedPeakBytes, 0'u64, Budget, 0'u64,
-      0'u32, row.sampleCount, stateDependentPeak = true)
+    let cap = grantMemoryCapFor(row, 0'u64, Budget, 0'u64, 0'u32,
+      stateDependentPeak = true)
     checkpoint "cap " & $cap.capBytes & " basis " & $cap.basis
     check cap.basis == mcbBudget
     check cap.capBytes == Budget
@@ -97,23 +97,22 @@ suite "a command whose peak depends on state outside it":
   test "marked: the free budget, never below what other leases leave":
     let row = noOpRow()
     let held = 60'u64 * GiB
-    let cap = grantMemoryCap(row.maxObservedPeakBytes, 0'u64, Budget, held,
-      0'u32, row.sampleCount, stateDependentPeak = true)
+    let cap = grantMemoryCapFor(row, 0'u64, Budget, held, 0'u32,
+      stateDependentPeak = true)
     check cap.basis == mcbBudget
     check cap.capBytes == Budget - held
 
   test "marked: a larger declaration still governs":
     let row = noOpRow()
     let declared = 8'u64 * GiB
-    let cap = grantMemoryCap(row.maxObservedPeakBytes, declared, Budget,
-      60'u64 * GiB, 0'u32, row.sampleCount, stateDependentPeak = true)
+    let cap = grantMemoryCapFor(row, declared, Budget, 60'u64 * GiB, 0'u32,
+      stateDependentPeak = true)
     check cap.basis == mcbDeclared
     check cap.capBytes == declared
 
   test "unmarked: the same row still arms a learned cap at the floor":
     let row = noOpRow()
-    let cap = grantMemoryCap(row.maxObservedPeakBytes, 0'u64, Budget, 0'u64,
-      0'u32, row.sampleCount)
+    let cap = grantMemoryCapFor(row, 0'u64, Budget, 0'u64, 0'u32)
     check cap.basis == mcbLearned
     check cap.capBytes == MinLearnedMemoryCapBytes
     # Which is the kill the issue reports: the floor is below the real peak.
@@ -140,7 +139,6 @@ suite "where the largest successful peak came from":
                           3_000'u64, "larger")
     check row.maxPeakUnixMillis == 3_000'u64
     check row.maxPeakSession == "larger"
-    let cap = grantMemoryCap(row.maxObservedPeakBytes, 0'u64, Budget, 0'u64,
-      0'u32, row.sampleCount, row.maxPeakUnixMillis, row.maxPeakSession)
+    let cap = grantMemoryCapFor(row, 0'u64, Budget, 0'u64, 0'u32)
     check cap.provenanceKnown
     check cap.previousMaxSession == "larger"

@@ -1,8 +1,7 @@
 ## Rows move between SQLite and ClickHouse without changing: every value of
 ## every storage class, as SQLite would compare it (`IS`, and `typeof`).
 ## The hub's ingest is a merge of SQLite files whose rows it keeps in
-## ClickHouse (Fleet-Store § Inserting by the lattice), so a value that
-## changed on the way would be a different fact.
+## ClickHouse, so a value that changed on the way would be a different fact.
 ##
 ## WHAT IS GUARDED, AND THE MUTATION EACH CASE IS KNOWN TO FAIL UNDER.
 ##

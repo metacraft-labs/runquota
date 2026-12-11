@@ -1,4 +1,4 @@
-## The fleet store's views (Fleet-Store § Schema, `v_*`): what Grafana and
+## The fleet store's views (`v_*`): what Grafana and
 ## the read API read.
 ##
 ## WHAT IS GUARDED, AND THE MUTATION EACH CASE IS KNOWN TO FAIL UNDER.
@@ -14,6 +14,15 @@
 ##   `owner_uid`; the newest name across hosts taken.
 ## * After a rebind the retired id keeps its fleet name, not current.
 ##   Mutation: former ids left out of `v_fleet_names`.
+## * A join that matches nothing reads NULL, never `''` or `0`: a host no
+##   registry entry names, an owner no host described, a host with no
+##   hardware. Grafana shows NULL as "no value" and drops it from a group,
+##   where `''` would be a fleet name of its own. Mutation: a view made
+##   without `join_use_nulls = 1`.
+## * `v_runs` and `v_executions` name every event column as the table
+##   does (`host_id`, never `e.host_id`), in the order the hub declares
+##   the table, which on this fresh store is the table's own. Mutation:
+##   `r.*` / `e.*` in place of the column list.
 ##
 ## NO MOCKS: a real ClickHouse server, artifacts from the observation
 ## store's export ingested by the hub's own ingest. The Windows owners are
@@ -58,7 +67,8 @@ suite "the fleet store's views":
       "FROM v_hosts ORDER BY fleet_name") == "one\tci\tlinux\t1\t1\n" &
       "two\t\tlinux\t1\t1"
     check q("SELECT count() FROM v_executions") == "8"
-    check q("SELECT count() FROM v_executions WHERE fleet_name = ''") == "0"
+    check q("SELECT count() FROM v_executions WHERE fleet_name IS NULL") ==
+      "0"
     # The name as shipped (a `default` export ships it as a redaction
     # token), from the host's own owner row.
     let shipped = q("SELECT DISTINCT name FROM users FINAL")
@@ -71,6 +81,34 @@ suite "the fleet store's views":
       "ORDER BY fleet_name") == "one\t2\ntwo\t2"
     check q("SELECT DISTINCT owner_key FROM v_runs ORDER BY owner_key") ==
       "host-one:2001\nhost-two:2001"
+
+  test "the events' columns are read by their own names":
+    # `r.*` and `e.*` over a join named the shared columns `r.host_id`
+    # and `e.host_id`, which a reader can only quote.
+    for view in ["v_runs", "v_executions"]:
+      checkpoint view
+      check q("SELECT count() FROM system.columns WHERE database = " &
+        "'fleet' AND table = '" & view & "' AND position(name, '.') > 0") ==
+        "0"
+    check q("SELECT count() FROM (SELECT host_id, hardware_id, task_id, " &
+      "owner_uid FROM v_executions)") == "8"
+    check q("SELECT count() FROM (SELECT host_id, project_id, owner_uid " &
+      "FROM v_runs)") == "4"
+    # Every event column, in the table's order (a fresh store's), before
+    # the view's own.
+    for (view, table) in [("v_runs", "runs"), ("v_executions",
+                          "executions")]:
+      checkpoint view
+      # Its stored columns: the time aliases (revision 4) are computed when
+      # read, and the view states its own times.
+      let tableColumns = q("SELECT name FROM system.columns WHERE " &
+        "database = 'fleet' AND table = '" & table & "' AND " &
+        "default_kind != 'ALIAS' ORDER BY position")
+      let viewColumns = q("SELECT name FROM system.columns WHERE " &
+        "database = 'fleet' AND table = '" & view & "' ORDER BY position")
+      check viewColumns.startsWith(tableColumns & "\n")
+    check q("SELECT toTypeName(repository) FROM v_executions LIMIT 1") ==
+      "Nullable(String)"
 
   test "a row stored twice is read once":
     for table in ["executions", "runs", "users", "hosts", "host_registry",
@@ -116,3 +154,53 @@ suite "the fleet store's views":
       "host_id = 'host-one'") == "one\t0"
     check q("SELECT count() FROM v_executions WHERE fleet_name = 'one'") ==
       "4"
+
+  test "a join that matches nothing reads NULL":
+    # A host no registry entry names, and its run and execution by an
+    # owner it never described: rows the ingest would refuse, inserted
+    # directly so every view has a join with nothing to match.
+    proc copyAsHostX(table, replaced: string) =
+      # One of host-one's rows, under host-x. The filter is in a subquery:
+      # ClickHouse resolves an alias before a column, so a WHERE beside
+      # `REPLACE ('host-x' AS host_id)` would read the alias and copy
+      # nothing.
+      discard db.execute("INSERT INTO " & table & " SELECT * REPLACE (" &
+        replaced & ") FROM (SELECT * FROM " & table & " FINAL WHERE " &
+        "host_id = 'host-one' LIMIT 1)")
+      require q("SELECT count() FROM " & table & " WHERE host_id = " &
+        "'host-x'") == "1"
+    copyAsHostX("hosts", "'host-x' AS host_id")
+    copyAsHostX("runs", "'host-x' AS host_id, 9999 AS owner_uid")
+    copyAsHostX("executions", "'host-x' AS host_id, 9999 AS owner_uid")
+    copyAsHostX("users", "'host-x' AS host_id")
+    check q("SELECT isNull(fleet_name), isNull(role), isNull(current), " &
+      "isNull(hardware_id), isNull(os) FROM v_hosts WHERE " &
+      "host_id = 'host-x'") == "1\t1\t1\t1\t1"
+    check q("SELECT isNull(fleet_name) FROM v_users WHERE " &
+      "host_id = 'host-x'") == "1"
+    check q("SELECT isNull(fleet_name), isNull(owner_name), owner_key " &
+      "FROM v_runs WHERE host_id = 'host-x'") == "1\t1\thost-x:9999"
+    check q("SELECT isNull(fleet_name), isNull(owner_name), owner_key " &
+      "FROM v_executions WHERE host_id = 'host-x'") ==
+      "1\t1\thost-x:9999"
+    # A grouping skips the unnamed host rather than naming it `''`.
+    check q("SELECT arraySort(fleet_names) FROM v_owners WHERE " &
+      "owner_key = 'host-x:2001'") == "[]"
+    check q("SELECT DISTINCT fleet_name FROM v_executions ORDER BY " &
+      "fleet_name") == "one\ntwo\n\\N"
+    # The executions the hub ingested still match everything.
+    check q("SELECT countIf(isNull(fleet_name) OR isNull(owner_name) OR " &
+      "isNull(cpu_model)) FROM v_executions WHERE host_id != 'host-x'") ==
+      "0"
+
+  test "the record of received batches is a view, with its time":
+    # Grafana may read only the views and the rollups, so the store's
+    # health is read through v_ingest_batches, never the table.
+    check q("SELECT count() FROM v_ingest_batches WHERE outcome = " &
+      "'accepted'") == "2"
+    check q("SELECT count() FROM v_ingest_batches") ==
+      q("SELECT count() FROM ingest_batches")
+    check q("SELECT countIf(received_at != fromUnixTimestamp64Milli(" &
+      "received_at_unix_millis)) FROM v_ingest_batches") == "0"
+    check q("SELECT arraySort(groupUniqArray(fleet_name)) FROM " &
+      "v_ingest_batches") == "['one','two']"

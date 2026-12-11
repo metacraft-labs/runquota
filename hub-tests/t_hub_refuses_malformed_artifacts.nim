@@ -1,12 +1,9 @@
 ## An artifact over either size limit, with an extra table, view or
 ## trigger, or with a reference to a row neither in it nor in the hub, is
-## refused with its reason, inserts nothing, is recorded and is counted
-## (RFS-F2's `t_hub_refuses_malformed_artifacts`; Fleet-Store § The hub's
-## ingest, steps 2 and 3, and the wire contract).
+## refused with its reason, inserts nothing, is recorded and is counted.
 ##
-## The milestone's MS-2 shape, "with each check removed in turn, its case
-## is accepted and the test fails", is each case's mutation, listed below
-## and run against this test.
+## "With each check removed in turn, its case is accepted and the test
+## fails" is each case's mutation, listed below and run against this test.
 ##
 ## WHAT IS GUARDED, AND THE MUTATION EACH CASE IS KNOWN TO FAIL UNDER.
 ##
@@ -25,7 +22,7 @@
 ##   CONTROL, so the refusals are the cases', not the path's.
 ##
 ## NOT HERE: an artifact under a policy weaker than its consent class
-## allows. The hub's policy floors are RFS-F4's, and so is that case.
+## allows. The hub's policy floors come later, and so does that case.
 ##
 ## NO MOCKS: the host library writes the artifacts; the forged ones are
 ## real SQLite files changed with SQLite; a real ClickHouse server.

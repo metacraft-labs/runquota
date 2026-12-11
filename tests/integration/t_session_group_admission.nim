@@ -8,7 +8,8 @@
 ## cache expires sooner goes first, and no request waits longer than the
 ## starvation bound. Group attributes belong to the group's owner (the uid the
 ## kernel reports for the connection), and a client that names no group is
-## placed in its user's `interactive` group at `high` priority.
+## placed in its user's `interactive` catch-all group at `normal` priority,
+## where each request ranks by its own arrival.
 ##
 ## Each case below names the change to the daemon that makes it fail:
 ##
@@ -28,9 +29,9 @@
 ##   times out.
 ## * `update_refused_for_other_uid` -- skipping the owner check
 ##   lets the second uid change the attributes.
-## * `missing_session_group_is_interactive` -- giving the
-##   interactive group `normal` priority serves the named group that queued
-##   first.
+## * `missing_session_group_is_interactive` -- giving the catch-all
+##   `high` priority, or the group-wide arrival place of a registered group,
+##   serves the old client ahead of the named group that queued first.
 ## * `fair_share_order` -- with the host file's order `[starvation,
 ##   fair-share, arrival]`, three busy groups each wanting the whole host
 ##   hold equal shares; hard-coding the default order (ignoring the file)
@@ -956,7 +957,9 @@ when defined(posix):
     test "missing_session_group_is_interactive":
       # A client from before session groups sends a RegisterSession with no
       # group block at all. It is admitted in its user's interactive group,
-      # at high priority: ahead of a normal-priority group that queued first.
+      # the catch-all, at normal priority, where each request ranks by its
+      # own arrival: a lane that queued first is served first (since
+      # 2026-12-10; at high the catch-all starved every lane of its uid).
       var fixture = startFixture("sgaold")
       defer: stopFixture(fixture)
       let blocker = fixture.party("blocker", group("sga-blocker"))
@@ -986,7 +989,7 @@ when defined(posix):
       let interactive = fixture.statusJson().groupNamed(InteractiveSessionGroup)
       check interactive != nil
       check interactive["owner_uid"].getBiggestInt() == int64(getuid())
-      check interactive["priority"].getStr() == "high"
+      check interactive["priority"].getStr() == "normal"
       check interactive["sessions"].getInt() == 1
 
       for _ in 0 ..< HostSlots:
@@ -996,8 +999,8 @@ when defined(posix):
       for _ in 0 ..< HostSlots:
         check not old.offer()
       blocker.releaseAll()
-      check old.collect() == HostSlots
-      check agent.collect() == 0
+      check agent.collect() == HostSlots
+      check old.collect() == 0
 
     test "fair_share_order":
       # The host file asks for equal shares: order = [starvation, fair-share,
@@ -1731,7 +1734,9 @@ when defined(windows):
     test "missing_session_group_is_interactive":
       # A client from before session groups sends a RegisterSession with no
       # group block at all. It is admitted in its user's interactive group,
-      # at high priority: ahead of a normal-priority group that queued first.
+      # the catch-all, at normal priority, where each request ranks by its
+      # own arrival: a lane that queued first is served first (since
+      # 2026-12-10; at high the catch-all starved every lane of its uid).
       let owner = currentProcessOwnerId()
       prerequisite owner.isSome,
         "this process's token user SID is unreadable"
@@ -1764,7 +1769,7 @@ when defined(windows):
       let interactive = fixture.statusJson().groupNamed(InteractiveSessionGroup)
       check interactive != nil
       check interactive["owner_uid"].getBiggestInt() == owner.get
-      check interactive["priority"].getStr() == "high"
+      check interactive["priority"].getStr() == "normal"
       check interactive["sessions"].getInt() == 1
 
       for _ in 0 ..< HostSlots:
@@ -1774,8 +1779,8 @@ when defined(windows):
       for _ in 0 ..< HostSlots:
         check not old.offer()
       blocker.releaseAll()
-      check old.collect() == HostSlots
-      check agent.collect() == 0
+      check agent.collect() == HostSlots
+      check old.collect() == 0
 
     test "fair_share_order":
       # The host file asks for equal shares: order = [starvation, fair-share,

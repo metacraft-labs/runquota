@@ -1372,12 +1372,36 @@ counted, and the error (cut at 1 KiB) and the next attempt time are kept.
 Until the ack, the next export answers the same range again, so a shipper
 that dies mid-send re-sends rather than loses.
 
-Both requests are refused (`permission denied`) from anyone but the daemon's
-own account or a host administrator, because an artifact holds every
-consenting owner's rows. A daemon without `[fleet]` answers `unavailable`:
-"this host does not ship to the fleet store". Both run outside the daemon's
-request lock, because an export can take seconds and may wait out a
-retention pass; nothing else on the host waits behind it.
+**Backfill.** The journal starts when shipping is turned on, so history from
+before then, or a fleet store that lost what it held, is recovered with
+`BackfillJournal`, the request behind the shipper's `--backfill-since`. The
+daemon appends an entry for every row of its own host in the journaled
+tables that started at or after the given instant and is still in the
+store: runs first, then their end records and the executions, then the
+profiles and extension rows, the same entries the triggers would have
+written. It first reads which runs have the run itself or an execution
+started since the instant, then journals them a batch of whole runs at a
+time (at most about 20,000 such executions), each batch its own short
+transaction that reaches its rows through the tables' indexes by run, so
+the store's write lock is never held long enough for the daemon's writer
+to give up on its own batches. A run and its executions share a batch,
+so every parent is journaled before its children. An execution started
+since the instant whose run started before it is journaled without the
+run, which the export copies as its parent. A backfill that stops part
+way has journaled whole batches, and running it again is harmless. It answers how many it appended and the earliest start the store
+still holds, which is as far back as any backfill can reach once retention
+has pruned. The entries take new `seq` values and ship through the ordinary
+export, under the ordinary consent rule, so an owner named by `share-owners`
+or `agent-owners` ships whatever its rows' start and anyone else only inside
+a consent interval. Rows the hub already holds are sent again; its inserts
+ignore a row it has, so a repeat costs transfer, not duplicates.
+
+All three requests are refused (`permission denied`) from anyone but the
+daemon's own account or a host administrator, because an artifact holds
+every consenting owner's rows. A daemon without `[fleet]` answers
+`unavailable`: "this host does not ship to the fleet store". They run
+outside the daemon's request lock, because an export can take seconds and
+may wait out a retention pass; nothing else on the host waits behind them.
 
 **Retention and the journal.** A retention pass deletes the journal entries
 at or below the acknowledged cursor, and never one above it. When a pass

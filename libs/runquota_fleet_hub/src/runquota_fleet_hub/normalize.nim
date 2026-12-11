@@ -1,6 +1,5 @@
 ## The hub's own copy of an artifact `checkArtifact` accepted: the
-## artifact's rows in a file the hub created, at the hub's schema version
-## (Fleet-Store § The hub's ingest, steps 2 and 4).
+## artifact's rows in a file the hub created, at the hub's schema version.
 ##
 ## WHY A COPY. The hub never runs a migration on what a host shipped; it
 ## reads each format version it lists with code of its own. The copy is that
@@ -25,16 +24,17 @@
 ## `execution_id` columns joins nothing and is left out, as the merge leaves
 ## it.
 ##
-## An APPROVED extension (G16, `approved`) whose shipped declaration is the
+## An APPROVED extension (`approved`) whose shipped declaration is the
 ## approved one, the same version and a ladder with the same digest, is not
 ## carried: its rows, the approved table's columns only, go to a second file
 ## (`approvedPath`), from which the ingest inserts them into the extension's
 ## fleet table. Any other declaration under an approved id is carried.
 ##
-## THE BINDING (FS-9). Every `host_id` in every table of the copy must be the
-## one the host's token is bound to, otherwise the artifact is refused
-## `refused-foreign-host`, naming the table. `users` has no `host_id`: the hub
-## keys an owner by the host that shipped it.
+## THE BINDING: a host writes only rows about itself. Every `host_id` in
+## every table of the copy must be the one the host's token is bound to,
+## otherwise the artifact is refused `refused-foreign-host`, naming the
+## table. `users` has no `host_id`: the hub keys an owner by the host that
+## shipped it.
 
 import std/[os, strutils]
 

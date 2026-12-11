@@ -19,10 +19,13 @@
 ## figure it learned under the stats key. A caller that knows the command's
 ## peak before the daemon has measured it says so with `--expect-mem SIZE`:
 ## the request then carries SIZE as its expected peak (`withExpectedMemory`),
-## which the daemon uses only while the key has no learned memory figure. It
-## is a hint, never a cap, and the lease's reservation is unchanged. A
+## which sizes admission whether or not the key has a learned memory figure.
+## It is a hint, never a cap, and the lease's reservation is unchanged. A
 ## daemon too old to read it is not sent it, and that is said on stderr
-## before the command starts; with no daemon there is nothing to size.
+## before the command starts; with no daemon there is nothing to size. When
+## the grant carries the key's corroborated peak and SIZE is far under or
+## far over it (`declarationMismatch`), one line says so on stderr before
+## the command starts; admission is unchanged.
 ##
 ## STATE-DEPENDENT PEAK. `--state-dependent-peak` says the command's peak
 ## memory depends on state the command line does not name -- an incremental
@@ -650,6 +653,10 @@ proc runRun*(args: seq[string];
   var pressure = startSingleCommandPressure()
   var lease: RunQuotaLease
   var granted = false
+  # Whether the granted lease is a host lease whose request carried the
+  # expected peak: only then is the declaration compared with the grant's
+  # corroborated peak.
+  var expectedSent = false
   try:
     pressure.noteRequested()
     let preferred = preferredWidthFor(options)
@@ -785,6 +792,7 @@ proc runRun*(args: seq[string];
       try:
         lease = session.requestLeaseWaiting(request)
         granted = true
+        expectedSent = sendExpected
         break
       except RunQuotaClientError as refusal:
         lastError = describeFailure(refusal.msg, client.lastDiagnostic)
@@ -798,6 +806,17 @@ proc runRun*(args: seq[string];
       describeFailure(failure.msg, client.lastDiagnostic))
     return 1
 
+  # A DECLARATION THAT DISAGREES WITH THE COMMAND'S RECENT RUNS, in either
+  # direction, is said in one line before the command starts. The grant
+  # carries the corroborated peak only from a daemon at
+  # `CorroboratedPeakMinor` and only once three runs agree, so neither
+  # warning rests on one run; admission is unchanged, the declaration
+  # still sizes the run.
+  if expectedSent:
+    let mismatch = declarationMismatchLine(statsKey,
+      options.expectedMemoryBytes, lease.memoryCap.corroboratedPeakBytes)
+    if mismatch.len > 0:
+      stderr.writeLine("runquota run: " & mismatch)
   let slots = grantedSlots(lease)
   var command = options.command
   var env = @[WidthEnvVar & "=" & $slots, StatsKeyEnvVar & "=" & statsKey,

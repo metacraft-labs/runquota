@@ -1,5 +1,4 @@
-## The fleet store's views: the only thing Grafana and the read API query
-## (Fleet-Store § Schema, `v_*`; § Grafana dashboards).
+## The fleet store's views: the only thing Grafana and the read API query.
 ##
 ## Every base table is a `ReplacingMergeTree`, whose duplicates collapse only
 ## when ClickHouse merges parts, so every view reads its tables `FINAL`: a
@@ -8,22 +7,22 @@
 ##
 ## * `v_fleet_names`: every host id the registry binds or bound, with its
 ##   fleet name and role; `current` is 0 for an id a rebind retired, whose
-##   rows keep their fleet name (FS-9).
+##   rows keep their fleet name.
 ## * `v_hosts`: each host with its fleet name, role, and the hardware it was
 ##   last seen on, with that hardware's operating system.
 ## * `v_users`: each host's owners, with their latest names.
 ## * `v_owners`: owners collapsed across hosts, by a view and never by a
-##   write (§ The hub's ingest, "Owners are per host on the hub"). A Windows
-##   owner (`principal_kind = 'sid'`) is one person on every host, grouped
-##   by `owner_uid`, which is derived from the SID and so equal everywhere;
-##   the shipped principal is a redaction token and is not compared. Every
-##   other owner is a person of its own host, keyed (`host_id`,
-##   `owner_uid`). `owner_key` names the owner either way. NO HOST NAMES
-##   ANOTHER'S OWNER: `name` is the owner's name only when every host that
-##   describes it agrees, NULL otherwise, and `names` lists each host's own
-##   name for it beside that host's fleet name. Taking the newest name across
-##   hosts would let any host rename another's owner by shipping a later
-##   `name_updated_at` (§ The hub's ingest, "Owners are per host").
+##   write: the hub stores each owner per host, as that host described it,
+##   so no host can write another's. A Windows owner (`principal_kind =
+##   'sid'`) is one person on every host, grouped by `owner_uid`, which is
+##   derived from the SID and so equal everywhere; the shipped principal is
+##   a redaction token and is not compared. Every other owner is a person of
+##   its own host, keyed (`host_id`, `owner_uid`). `owner_key` names the
+##   owner either way. NO HOST NAMES ANOTHER'S OWNER: `name` is the owner's
+##   name only when every host that describes it agrees, NULL otherwise, and
+##   `names` lists each host's own name for it beside that host's fleet
+##   name. Taking the newest name across hosts would let any host rename
+##   another's owner by shipping a later `name_updated_at`.
 ## * `v_runs` and `v_executions`: the events joined to their identities:
 ##   fleet name, project or task and repository, hardware, owner's latest
 ##   name, and `DateTime64(3)` start times for Grafana's time macros.
@@ -34,7 +33,7 @@
 ## * `v_execution_export`: one row per execution under exactly the columns
 ##   `runquota stats export` prints, built from the store's own column list
 ##   (`exportColumns`) and its run-verdict expressions, so a fleet export row
-##   has the local row's names, order and meaning (FS-6); plus `fleet_name`
+##   has the local row's names, order and meaning; plus `fleet_name`
 ##   and `repository`, which the read API filters on and does not print. It
 ##   reads with `join_use_nulls = 1`, the local export's LEFT JOIN meaning:
 ##   ClickHouse otherwise fills an unmatched column with its type's default,
@@ -43,9 +42,27 @@
 ##   hardware and its owner), and the run's end record, which may be
 ##   missing, is read through `coalesce` and `case`; so the setting changes
 ##   no answer today and keeps the meaning if that ever stops holding.
-##   `v_tasks` is made under the same setting, which ClickHouse requires of
-##   a view read inside another. (These three: Fleet-Store § The read API,
-##   2026-12-09.)
+##
+## A JOIN THAT MATCHES NOTHING READS NULL. Every view that joins is made
+## with `join_use_nulls = 1`: a host no registry entry names reads a NULL
+## fleet name, an owner no host described a NULL name, as SQLite's LEFT
+## JOIN gives. Without it ClickHouse fills the column with its type's
+## default, and Grafana would show and group `''` as a fleet name of its
+## own. The setting is part of each such view, so it holds however the view
+## is read: a view with a join and no setting of its own fails when read
+## under another `join_use_nulls` than the reader's (ClickHouse error 80,
+## a Nullable column where the view promised none). A view without a join
+## (`v_fleet_names`, `v_owners`, `v_hardware`) needs none.
+##
+## COLUMNS BY NAME. `v_runs` and `v_executions` list their event's columns
+## one by one (`r.host_id AS host_id`), never `r.*`: over a join ClickHouse
+## names a column the joined side also has by its qualified name,
+## `r.host_id`, which a dashboard could only quote. They are listed in the
+## order the hub declares the table (`ddl.fleetTables`), which is the
+## table's own order on a store created at this revision; a column added to
+## an older store by `ALTER TABLE` sits last in the table and in its
+## declared place in the view. A column the store gains appears in them by
+## its own name, at the next start.
 ##
 ## A view holds no data, so each is created with `CREATE OR REPLACE VIEW`
 ## at every start (`ddl.createFleetSchema`): its definition is always this
@@ -54,6 +71,11 @@
 import std/strutils
 
 import runquota_observation_store
+import ./hub_table
+
+const nulls = "SETTINGS join_use_nulls = 1"
+  ## Every view that joins is made under this (module header, "A join that
+  ## matches nothing").
 
 proc exportViewStatement(database: string): string =
   ## `v_execution_export` (module header). The aliases are the local
@@ -80,10 +102,28 @@ proc exportViewStatement(database: string): string =
     "AND u.owner_uid = e.owner_uid " &
     "LEFT JOIN " & d & "v_fleet_names AS f ON f.host_id = e.host_id " &
     "LEFT JOIN " & d & "v_tasks AS t ON t.task_id = e.task_id " &
-    "SETTINGS join_use_nulls = 1"
+    nulls
 
-proc viewStatements*(database: string): seq[string] =
-  ## The views' DDL for `database`, a plain identifier the caller checked.
+proc columnsAs(tables: openArray[HubTable]; name, alias: string): string =
+  ## Every column of table `name`, each read through `alias` and named
+  ## as itself: `r.host_id AS host_id, ...`. Written out because `r.*`
+  ## over a join names a column the joined side also has `r.host_id`, which
+  ## a reader cannot write unquoted (module header, "Columns by name").
+  var columns: seq[string] = @[]
+  for table in tables:
+    if table.name == name:
+      for column in table.columns:
+        # An ALIAS column (the time aliases) is not in `SELECT *`, so it
+        # cannot be read through the subquery; the view states its own.
+        if column.isStored:
+          columns.add(alias & "." & column.name & " AS " & column.name)
+  columns.join(", ")
+
+proc viewStatements*(database: string;
+                     tables: openArray[HubTable]): seq[string] =
+  ## The views' DDL for `database`, a plain identifier the caller checked,
+  ## over the fleet store's `tables` (`ddl.fleetTables`), whose `runs` and
+  ## `executions` columns `v_runs` and `v_executions` list.
   let d = database & "."
   proc final(table: string): string =
     "(SELECT * FROM " & d & table & " FINAL)"
@@ -109,7 +149,7 @@ proc viewStatements*(database: string): seq[string] =
       final("host_hardware") & " GROUP BY host_id) AS latest " &
       "ON latest.host_id = h.host_id " &
       "LEFT JOIN " & final("hardware_identities") & " AS hw " &
-      "ON hw.hardware_id = latest.hardware_id",
+      "ON hw.hardware_id = latest.hardware_id " & nulls,
 
     "CREATE OR REPLACE VIEW " & d & "v_users AS " &
       "SELECT u.host_id AS host_id, u.owner_uid AS owner_uid, " &
@@ -118,7 +158,8 @@ proc viewStatements*(database: string): seq[string] =
       "first_seen_at_unix_millis, u.name_updated_at_unix_millis AS " &
       "name_updated_at_unix_millis, f.fleet_name AS fleet_name " &
       "FROM " & final("users") & " AS u " &
-      "LEFT JOIN " & d & "v_fleet_names AS f ON f.host_id = u.host_id",
+      "LEFT JOIN " & d & "v_fleet_names AS f ON f.host_id = u.host_id " &
+      nulls,
 
     # The key is computed in a subquery under other names: ClickHouse
     # resolves an alias before a column, so an aggregate aliased like the
@@ -138,7 +179,8 @@ proc viewStatements*(database: string): seq[string] =
       "v_users) GROUP BY owner_key",
 
     "CREATE OR REPLACE VIEW " & d & "v_runs AS " &
-      "SELECT r.*, fromUnixTimestamp64Milli(r.started_at_unix_millis) AS " &
+      "SELECT " & columnsAs(tables, "runs", "r") & ", " &
+      "fromUnixTimestamp64Milli(r.started_at_unix_millis) AS " &
       "started_at, f.fleet_name AS fleet_name, p.name AS project, " &
       "u.name AS owner_name, if(u.principal_kind = 'sid', 'sid:' || " &
       "toString(r.owner_uid), r.host_id || ':' || toString(r.owner_uid)) " &
@@ -148,10 +190,11 @@ proc viewStatements*(database: string): seq[string] =
       "LEFT JOIN " & final("projects") & " AS p " &
       "ON p.project_id = r.project_id " &
       "LEFT JOIN " & d & "v_users AS u ON u.host_id = r.host_id " &
-      "AND u.owner_uid = r.owner_uid",
+      "AND u.owner_uid = r.owner_uid " & nulls,
 
     "CREATE OR REPLACE VIEW " & d & "v_executions AS " &
-      "SELECT e.*, fromUnixTimestamp64Milli(e.started_at_unix_millis) AS " &
+      "SELECT " & columnsAs(tables, "executions", "e") & ", " &
+      "fromUnixTimestamp64Milli(e.started_at_unix_millis) AS " &
       "started_at, f.fleet_name AS fleet_name, t.kind AS task_kind, " &
       "t.name AS task_name, t.repository_id AS repository_id, " &
       "repo.canonical_remote AS repository, hw.cpu_model AS cpu_model, " &
@@ -166,7 +209,7 @@ proc viewStatements*(database: string): seq[string] =
       "LEFT JOIN " & final("hardware_identities") & " AS hw " &
       "ON hw.hardware_id = e.hardware_id " &
       "LEFT JOIN " & d & "v_users AS u ON u.host_id = e.host_id " &
-      "AND u.owner_uid = e.owner_uid",
+      "AND u.owner_uid = e.owner_uid " & nulls,
 
     "CREATE OR REPLACE VIEW " & d & "v_hardware AS " &
       "SELECT * FROM " & final("hardware_identities"),
@@ -176,14 +219,23 @@ proc viewStatements*(database: string): seq[string] =
       "t.repository_id AS repository_id, repo.canonical_remote AS " &
       "repository FROM " & final("tasks") & " AS t " &
       "LEFT JOIN " & final("repositories") & " AS repo " &
-      "ON repo.repository_id = t.repository_id " &
-      # The setting `v_execution_export` reads it under: ClickHouse refuses
-      # a view queried under another `join_use_nulls` than it was made with.
-      "SETTINGS join_use_nulls = 1",
+      "ON repo.repository_id = t.repository_id " & nulls,
+
+    # The record of received batches: the store's health, which Grafana
+    # reads through a view like everything else (its read-only user may read
+    # only the views and the rollups), with its time as a `DateTime64(3)`
+    # for Grafana's macros.
+    "CREATE OR REPLACE VIEW " & d & "v_ingest_batches AS " &
+      "SELECT fleet_name, host_id, received_at_unix_millis, " &
+      "fromUnixTimestamp64Milli(received_at_unix_millis) AS received_at, " &
+      "digest, artifact_bytes, format_version, outcome, detail, " &
+      "rows_inserted, rows_skipped, unshipped_pruned, " &
+      "lost_until_unix_millis FROM " & d & "ingest_batches",
 
     exportViewStatement(database)]
 
 proc viewNames*(): seq[string] =
   ## The views `viewStatements` creates, in creation order.
-  for statement in viewStatements("d"):
+  # The names do not depend on the tables' columns.
+  for statement in viewStatements("d", []):
     result.add(statement.split(" AS ")[0].split(".")[^1])

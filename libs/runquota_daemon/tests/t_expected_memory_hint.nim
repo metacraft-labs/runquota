@@ -7,9 +7,10 @@
 ## * no learned row for the command in the session's scope: the effective
 ##   memory is the larger of the reservation and the hint, and the hint is
 ##   reported as applied only when it was the larger;
-## * a learned row with a non-zero memory figure: the hint plays no part,
-##   whether it is larger or smaller than the learned figure, so it can
-##   neither inflate nor lower what the daemon measured;
+## * a learned row with a non-zero memory figure: the hint STILL sizes
+##   admission, larger or smaller than the learned figure (operator
+##   decision 2026-12-10: an explicit declaration wins for admission; the
+##   learned figure keeps setting the cap). The row itself is untouched;
 ## * a learned row whose memory figure is still zero counts as no history;
 ## * a request with no command stats id has no key, so never has history:
 ##   the hint applies;
@@ -80,7 +81,7 @@ template withDaemon(tag: string; body: untyped) =
     resourceVector(milliCpu(1000), bytes(Reservation))
   body
 
-suite "the expected peak sizes only a command with no learned figure":
+suite "the expected peak sizes admission, with or without a learned figure":
 
   test "no learned row: the hint is the effective memory":
     withDaemon("no-row"):
@@ -108,30 +109,52 @@ suite "the expected peak sizes only a command with no learned figure":
       check effective.memory.value == Reservation
       check not applied
 
-  test "a learned row ignores a hint LARGER than the learned figure":
+  test "a hint LARGER than the learned figure sizes admission":
     withDaemon("row-larger-hint"):
       daemon.seedLearned(session, "known", 900'u64 * MiB)
-      var applied = true
+      var applied = false
       let effective = daemon.effectiveResources(session.id, "known",
         requested, ClientEstimate(), hint(4'u64 * GiB), applied)
-      check effective.memory.value == 900'u64 * MiB
-      check not applied
+      check effective.memory.value == 4'u64 * GiB
+      check applied
 
-  test "a learned row ignores a hint SMALLER than the learned figure":
+  test "a hint SMALLER than the learned figure sizes admission":
+    # A shared key's learned figure may belong to unlike runs; the caller's
+    # statement about this run wins. Mutation: the old "ignored once the key
+    # has history" admits at 900 MiB.
     withDaemon("row-smaller-hint"):
       daemon.seedLearned(session, "known", 900'u64 * MiB)
-      var applied = true
+      var applied = false
       let effective = daemon.effectiveResources(session.id, "known",
         requested, ClientEstimate(), hint(300'u64 * MiB), applied)
-      check effective.memory.value == 900'u64 * MiB
-      check not applied
+      check effective.memory.value == 300'u64 * MiB
+      check applied
+      # The learned row is not touched by the hint.
+      check daemon.estimates[estimateTableKey(sessionScope(session),
+        "known")].conservativeMemoryBytes == 900'u64 * MiB
 
-  test "a learned row below the reservation: the reservation, hint ignored":
+  test "the xps-nixos push: --mem 12 admits at 12 GiB over a learned 23.72":
+    # xps-nixos, 2026-12-10: `heavy/git-push@agent-harbor` had learned
+    # 25 473 648 640 bytes (1.25 x a failed run's pooled tree peak), so
+    # every push waited for 25.7 GiB of host memory although heavy-slot
+    # passed --mem 12. The learned figure is clamped to this daemon's
+    # 16 GiB budget; the declaration still wins.
+    withDaemon("xps-push"):
+      daemon.seedLearned(session, "heavy/git-push@agent-harbor",
+        25_473_648_640'u64)
+      var applied = false
+      let effective = daemon.effectiveResources(session.id,
+        "heavy/git-push@agent-harbor", requested, ClientEstimate(),
+        hint(12'u64 * GiB), applied)
+      check effective.memory.value == 12'u64 * GiB
+      check applied
+
+  test "a learned row and a hint below the reservation: the reservation":
     withDaemon("row-below-reservation"):
-      daemon.seedLearned(session, "tiny", 4'u64 * MiB)
+      daemon.seedLearned(session, "tiny", 4'u64 * GiB)
       var applied = true
       let effective = daemon.effectiveResources(session.id, "tiny",
-        requested, ClientEstimate(), hint(2'u64 * GiB), applied)
+        requested, ClientEstimate(), hint(16'u64 * MiB), applied)
       check effective.memory.value == Reservation
       check not applied
 

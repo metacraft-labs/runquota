@@ -1,3 +1,7 @@
+const PeakWindowSize* = 8
+  ## How many recent run peaks, and how many recent finishes, a learned row
+  ## keeps (`LearnedEstimateRow.peakWindow`, `recentFinishes`).
+
 type
   LibraryInfo* = object
     name*: string
@@ -25,6 +29,30 @@ type
       ## samples): a run that shared a busy host may have peaked below its
       ## grant for want of CPU, so only a run that had CPU free above its
       ## grant shows that its command left room unused.
+
+  MemoryFinishKind* = enum
+    ## How a finish ended, as far as the memory a command needs goes.
+    mfRanToEnd
+      ## It ran to its own end: succeeded, failed by exit status, crashed,
+      ## or ran on past a memory-cap warning. Its peak is a peak of the
+      ## command, and enters the peak window.
+    mfMemoryKill
+      ## Stopped for memory by something other than its own cap: an OOM
+      ## kill, or a kill (or an allocation refused) at the kill figure,
+      ## which is reported as a breach of a `budget` cap. Two among the
+      ## last finishes raise the admission figure.
+    mfStopped
+      ## Stopped any other way: timed out, cancelled, never launched, or
+      ## stopped at a cap of its own (learned, declared or the run's size).
+      ## Neither a peak of the command nor a sign the host was short.
+
+  MemoryFinish* = object
+    ## One of a command's recent finishes (`LearnedEstimateRow.recentFinishes`).
+    kind*: MemoryFinishKind
+    peakBytes*: uint64
+    leaseMemoryBytes*: uint64
+      ## For an `mfMemoryKill`, the tree's peak and the memory its lease
+      ## held; 0 for the other kinds, which the kill rule does not read.
 
   LearnedEstimateRow* = object
     scope*: string
@@ -69,6 +97,17 @@ type
       ## that carried a CPU profile. What the learned width is computed from
       ## (`learned_width`). Empty for a command whose launchers send no
       ## profiles, and for a row written before it existed.
+    peakWindow*: seq[uint64]
+      ## THE PEAK WINDOW: the tree peaks of the command's last
+      ## `PeakWindowSize` finishes that ran to their own end
+      ## (`mfRanToEnd`), oldest first. Its second-largest entry, once it
+      ## holds three, is the corroborated peak that the admission figure
+      ## and the learned cap are computed from
+      ## (`runquota_daemon/memory_caps`). Empty for a row written before it
+      ## existed, until that row's next finish.
+    recentFinishes*: seq[MemoryFinish]
+      ## The command's last `PeakWindowSize` finishes of every kind, oldest
+      ## first: what the kill rule counts its memory kills among.
 
   EstimateStore* = ref object
     mode*: PersistenceMode

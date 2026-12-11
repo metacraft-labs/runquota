@@ -51,6 +51,7 @@ when defined(windows):
 import std/[os, strutils, times]
 
 import runquota_ipc
+import runquota_observation_store
 
 const StoreFileMode* = 0o600
 
@@ -168,27 +169,58 @@ proc createStoreFile*(path: string): string =
     discard closeHandle(handle)
     ""
 
+const narrowAttempts = 3
+  ## How often one file is looked at before a mode that will not read back
+  ## as ``StoreFileMode`` is believed. See `narrowStoreFiles`.
+
 proc narrowStoreFiles*(path: string): string =
   ## Gives the store and whichever of its `-wal` and `-shm` files exist
   ## exactly ``StoreFileMode``, and checks it took. "" when every file is
   ## the daemon's alone; otherwise the first file that is not, and the
   ## access found on it.
+  ##
+  ## A FILE THAT VANISHES WHILE IT IS CHECKED IS NOT EXPOSED. SQLite deletes
+  ## `-wal` and `-shm` when the store's last connection closes, and creates
+  ## them again at the next open; on Windows that is after nearly every
+  ## write, because the connection pool cannot tell a file's identity there
+  ## (`sqlite_inproc.fileIdentity`) and so reopens. A file seen by
+  ## `fileExists` can therefore be gone -- or pending delete, which refuses
+  ## its security descriptor -- by the time its mode is read, and the read
+  ## returns -1. That used to be reported as "readable by others (mode 0?)"
+  ## and, from the periodic pass (`startStoreFileNarrower`), turned capture
+  ## off for the rest of the daemon's life while the store was healthy. So
+  ## a mode that does not read back narrow is believed only for a file that
+  ## still exists afterwards, and only after ``narrowAttempts`` looks: a
+  ## file recreated in between is a new file, checked (and narrowed) anew.
+  ## A file that exists and stays wide, or stays unreadable, is still
+  ## reported exactly as before.
   for file in storeFiles(path):
     if symlinkExists(file):
       # A link would have the mode applied to whatever it points at, and
       # its own mode read back as 0777: refuse rather than follow it.
       return file & " is a symbolic link; the store's files must be " &
         "regular files of the daemon's account"
-    if not fileExists(file):
-      continue
-    when defined(posix):
-      var info: Stat
-      if lstat(file.cstring, info) == 0 and info.st_uid != getuid():
-        return file & " is owned by uid " & $info.st_uid &
-          ", not by the daemon's account (uid " & $getuid() & ")"
-    if segmentFileMode(file) != StoreFileMode:
-      discard setSegmentFileMode(file, StoreFileMode)
-    let mode = segmentFileMode(file)
+    var mode = StoreFileMode
+    for attempt in 0 ..< narrowAttempts:
+      if not fileExists(file):
+        mode = StoreFileMode
+        break
+      when defined(posix):
+        var info: Stat
+        if lstat(file.cstring, info) == 0 and info.st_uid != getuid():
+          return file & " is owned by uid " & $info.st_uid &
+            ", not by the daemon's account (uid " & $getuid() & ")"
+      if segmentFileMode(file) != StoreFileMode:
+        discard setSegmentFileMode(file, StoreFileMode)
+      mode = segmentFileMode(file)
+      if mode == StoreFileMode:
+        break
+      if not fileExists(file):
+        # Deleted between the look and the read: nothing left to expose.
+        mode = StoreFileMode
+        break
+      if attempt + 1 < narrowAttempts:
+        sleep(10)
     if mode != StoreFileMode:
       return file & " is readable by others (mode 0" &
         (if mode < 0: "?" else: toOct(mode, 3)) &
@@ -204,14 +236,13 @@ type StoreSetAside* = object
     ## The line to log when it was set aside.
 
 proc setAsideStoreNotOwnedBy*(path: string; daemonUid: int): StoreSetAside =
-  ## A STORE ANOTHER ACCOUNT OWNS IS SET ASIDE, NOT REFUSED
-  ## (RunQuota-Observation-Store § Query Interface). An earlier daemon that
-  ## ran as another account -- a per-user daemon before the host-wide one --
-  ## leaves a store the host-wide daemon may not trust, and refusing it kept
-  ## capture off at every start, with only a root `chown` to clear it. So,
-  ## as the fleet spool does (`prepareFleetSpool`), what is not provably the
-  ## daemon's is renamed aside, never opened or deleted, and the caller then
-  ## creates a fresh store.
+  ## A STORE ANOTHER ACCOUNT OWNS IS SET ASIDE, NOT REFUSED. An earlier
+  ## daemon that ran as another account -- a per-user daemon before the
+  ## host-wide one -- leaves a store the host-wide daemon may not trust, and
+  ## refusing it kept capture off at every start, with only a root `chown`
+  ## to clear it. So, as the fleet spool does (`prepareFleetSpool`), what is
+  ## not provably the daemon's is renamed aside, never opened or deleted,
+  ## and the caller then creates a fresh store.
   ##
   ## Only when the store's directory is a real directory owned by
   ## `daemonUid`: entries in a directory somebody else controls are not the
@@ -291,7 +322,6 @@ when defined(windows):
   ## database file's own mode (sqlite.org/tempfiles.html), so a recreated
   ## one is `0600` the moment it exists, with no window and no DACL to
   ## project.
-  import runquota_observation_store
 
   type
     NarrowerArgs = tuple[path: string; intervalMillis: int;
@@ -311,8 +341,23 @@ when defined(windows):
   proc narrowPass(args: NarrowerArgs) =
     let exposed = narrowStoreFiles(args.path)
     if exposed.len > 0 and args.store.captureEnabled:
-      args.store.degradeCapture(
-        "runquota observation store: " & exposed & "; capture disabled")
+      let report = "runquota observation store: " & exposed &
+        "; capture disabled"
+      # UNDER `narrowerLock`, which `observationStoreReport` takes to read
+      # the report: this thread writes it while the daemon's own threads
+      # may be reading it for the `observations` inspection.
+      acquire(narrowerLock)
+      try:
+        args.store.degradeCapture(report)
+      finally:
+        release(narrowerLock)
+      # SAID, because nothing else would: the startup lines that print the
+      # store's report have long been printed when this pass turns capture
+      # off.
+      try:
+        stderr.writeLine("runquotad: " & report)
+      except IOError:
+        discard
 
   proc narrowerLoop(args: NarrowerArgs) {.thread.} =
     {.cast(gcsafe).}:
@@ -359,6 +404,21 @@ when defined(windows):
     acquire(narrowerLock)
     result = narrowerActive
     release(narrowerLock)
+
+proc observationStoreReport*(store: ObservationStore): string =
+  ## ``store.report``, read so that the periodic pass cannot be writing it
+  ## at the same moment (on Windows it runs on a thread of its own and
+  ## writes the report when it turns capture off). "" for no store.
+  if store.isNil:
+    return ""
+  when defined(windows):
+    acquire(narrowerLock)
+    try:
+      result = store.report
+    finally:
+      release(narrowerLock)
+  else:
+    result = store.report
 
 proc createArtifactFile*(path: string): string =
   ## Creates a fleet artifact EMPTY and narrow, and FAILS when anything is

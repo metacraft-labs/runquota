@@ -1299,7 +1299,7 @@ proc groupFor(daemon: RunQuotaDaemon; key: string): SessionGroupRow =
   if key.len > 0 and daemon.sessionGroups.hasKey(key):
     return daemon.sessionGroups[key]
   SessionGroupRow(key: key, name: InteractiveSessionGroup,
-    priority: sessionPriorityHigh)
+    priority: sessionPriorityNormal)
 
 proc sessionClass(daemon: RunQuotaDaemon; id: SessionId): string =
   ## The class of the session's group, which its leases are admitted under.
@@ -1379,9 +1379,10 @@ proc joinSessionGroup(daemon: var RunQuotaDaemon; peer: PeerIdentity;
     ownerUid: (if owner.isSome: owner.get else: 0'i64),
     priority: sessionPriorityNormal,
     sessions: 1)
-  if name == InteractiveSessionGroup:
-    # The group of a user at a terminal: high, and no cache to lose.
-    group.priority = sessionPriorityHigh
+  # The catch-all `interactive` group keeps the default `normal`: it pools
+  # every session of the user that declared no group (ssh-started steps,
+  # gates run by hand), and at `high` it went ahead of every registered
+  # lane of the same uid (2026-12-10: a lane had no grant all afternoon).
   if declaration.name.len > 0:
     if declaration.priorityPresent:
       group.priority = declaration.priority
@@ -2660,6 +2661,192 @@ proc fitsNow(daemon: RunQuotaDaemon; resources: ResourceVector;
     if used + demand.units > cap:
       return false
   true
+
+proc minimumResources(lease: LeaseRow): ResourceVector
+
+proc fitsBackfillRoom(daemon: RunQuotaDaemon; resources: ResourceVector;
+                      owner: string): bool =
+  ## Whether a request behind the held request (`backfillHeldId`) may take
+  ## `resources` without delaying it. Two limits, on each dimension the
+  ## held request asks for (the `starvation` rule since 2026-12-09):
+  ##
+  ## * THE ALLOWANCE: what was free when the hold began, less every grant
+  ##   made past it since, never given back. Capacity freed while the
+  ##   request is held is collected for it, never backfilled.
+  ## * THE ROOM: the budget, less everything other classes' reservations
+  ##   can keep from the held request (all their memory, all their CPU: a
+  ##   lending class takes its CPU back when it asks), less the held
+  ##   request's minimum, less what the leases granted past the hold still
+  ##   hold. So once the leases that held the capacity when it was held
+  ##   have ended, it fits.
+  ##
+  ## CPU is judged on the held request's machine and on its shared CPU
+  ## group, which other machines may share; memory and I/O slots on its
+  ## machine; named pools for its owner. Anything else is not limited.
+  ## With no hold, or a held request that is no longer queued, everything
+  ## fits.
+  let heldId = daemon.backfillHeldId
+  if heldId == 0'u64 or heldId notin daemon.leases:
+    return true
+  let held = daemon.leases[heldId]
+  if held.state != leaseStateQueued:
+    return true
+  let need = held.minimumResources()
+  let heldOwner = ownerKeyOf(held.peer)
+  var heldMachine, machine: MachineCapacity
+  if not daemon.machineFor(need.resolvedMachineId(), heldMachine):
+    return true
+  let heldGroup = daemon.cpuShareGroupFor(heldMachine)
+  let hasMachine = daemon.machineFor(resources.resolvedMachineId(), machine)
+  let sameMachine = hasMachine and machine.id == heldMachine.id
+  let sameGroup = hasMachine and
+    daemon.cpuShareGroupFor(machine).id == heldGroup.id
+  # What the leases granted past the hold still hold.
+  var pastMachineCpu, pastGroupCpu, pastMemory, pastIo: uint64
+  var pastPools = initTable[string, uint64]()
+  for id in daemon.backfillGrantedPast:
+    if id notin daemon.leases:
+      continue
+    let past = daemon.leases[id]
+    if not isResourceActive(past.state):
+      continue
+    var pastOn: MachineCapacity
+    if daemon.machineFor(past.resources.resolvedMachineId(), pastOn):
+      if pastOn.id == heldMachine.id:
+        pastMachineCpu += uint64(past.resources.cpu.value)
+        pastMemory += past.resources.memory.value
+        pastIo += uint64(past.resources.ioSlots(heldMachine.ioSlots))
+      if daemon.cpuShareGroupFor(pastOn).id == heldGroup.id:
+        pastGroupCpu += uint64(past.resources.cpu.value)
+    if ownerKeyOf(past.peer) == heldOwner:
+      for demand in past.resources.namedPools:
+        pastPools[demand.name] = pastPools.getOrDefault(demand.name, 0'u64) +
+          uint64(demand.units)
+  # Saturating: a room the minimum and the past grants already fill reads
+  # as none, never as a wrap.
+  proc room(budget, kept, needed, taken: uint64): uint64 =
+    let used = kept + needed + taken
+    if used >= budget: 0'u64 else: budget - used
+  var keptCpu, keptMemory: uint64
+  if heldMachine.id == DefaultMachineId:
+    for name, reservation in daemon.config.reservations.pairs:
+      if name != held.className:
+        keptCpu += reservation.cpuMilli
+        keptMemory += reservation.memoryBytes
+  let askCpu = uint64(resources.cpu.value)
+  if need.cpu.value > 0'u32 and askCpu > 0'u64 and (sameMachine or sameGroup):
+    if sameMachine and askCpu > room(
+        uint64(daemon.oversubscribed(heldMachine.cpuSlots.value)), keptCpu,
+        uint64(need.cpu.value), pastMachineCpu):
+      return false
+    if askCpu > room(uint64(daemon.oversubscribed(heldGroup.cpuSlots.value)),
+        keptCpu, uint64(need.cpu.value), pastGroupCpu):
+      return false
+    if askCpu > daemon.backfillAllowanceCpu:
+      return false
+  if sameMachine:
+    if need.memory.value > 0'u64 and resources.memory.value > 0'u64:
+      if resources.memory.value > room(heldMachine.memoryBytes.value,
+          keptMemory, need.memory.value, pastMemory):
+        return false
+      if resources.memory.value > daemon.backfillAllowanceMemory:
+        return false
+    let needIo = need.ioSlots(heldMachine.ioSlots)
+    let askIo = uint64(resources.ioSlots(heldMachine.ioSlots))
+    if needIo > 0'u32 and askIo > 0'u64:
+      if askIo > room(uint64(heldMachine.ioSlots), 0'u64, uint64(needIo),
+          pastIo):
+        return false
+      if askIo > daemon.backfillAllowanceIo:
+        return false
+  if owner == heldOwner:
+    for demand in need.namedPools:
+      let cap = uint64(daemon.config.poolCapFor(heldOwner, demand.name))
+      var asked = 0'u64
+      for other in resources.namedPools:
+        if other.name == demand.name:
+          asked += uint64(other.units)
+      if asked > room(cap, 0'u64, uint64(demand.units),
+          pastPools.getOrDefault(demand.name, 0'u64)):
+        return false
+  true
+
+proc clearBackfillHold(daemon: var RunQuotaDaemon) =
+  daemon.backfillHeldId = 0'u64
+  daemon.backfillGrantedPast.clear()
+  daemon.backfillAllowanceCpu = 0'u64
+  daemon.backfillAllowanceMemory = 0'u64
+  daemon.backfillAllowanceIo = 0'u64
+
+proc startBackfillHold(daemon: var RunQuotaDaemon; heldId: uint64) =
+  ## A request becomes the held request: nothing was granted past it yet,
+  ## and its allowance is what its machine has free now (less what other
+  ## classes' reservations keep from it now), LESS WHAT WAS RELEASED SINCE
+  ## THE LAST PASS. A pass runs on events, so the first pass that sees a
+  ## request starved is usually the one a release triggered; that release
+  ## happened while it was starved and is collected for it, not backfilled.
+  daemon.clearBackfillHold()
+  daemon.backfillHeldId = heldId
+  if heldId notin daemon.leases:
+    return
+  let held = daemon.leases[heldId]
+  var machine: MachineCapacity
+  if not daemon.machineFor(held.resources.resolvedMachineId(), machine):
+    return
+  var protectedCpu, protectedMemory: uint64
+  if machine.id == DefaultMachineId:
+    daemon.protectedFrom(held.className, protectedCpu, protectedMemory)
+  let usage = daemon.machineUsage.getOrDefault(machine.id, MachineUsage())
+  let before = daemon.usageAtLastPass.getOrDefault(machine.id, usage)
+  let group = daemon.cpuShareGroupFor(machine)
+  let usedGroup = uint64(daemon.cpuShareGroupUsage.getOrDefault(group.id,
+    0'u32))
+  let groupBefore = daemon.groupUsageAtLastPass.getOrDefault(group.id,
+    uint32(usedGroup))
+  proc left(budget, used: uint64): uint64 =
+    if used >= budget: 0'u64 else: budget - used
+  proc released(before, now: uint64): uint64 =
+    if before > now: before - now else: 0'u64
+  let freeCpu = min(
+    left(uint64(daemon.oversubscribed(machine.cpuSlots.value)),
+      uint64(usage.cpu) + protectedCpu),
+    left(uint64(daemon.oversubscribed(group.cpuSlots.value)),
+      usedGroup + protectedCpu))
+  let releasedCpu = max(released(uint64(before.cpu), uint64(usage.cpu)),
+    released(uint64(groupBefore), usedGroup))
+  daemon.backfillAllowanceCpu = left(freeCpu, releasedCpu)
+  daemon.backfillAllowanceMemory = left(
+    left(machine.memoryBytes.value, usage.memory + protectedMemory),
+    released(before.memory, usage.memory))
+  daemon.backfillAllowanceIo = left(
+    left(uint64(machine.ioSlots), uint64(usage.ioSlots)),
+    released(uint64(before.ioSlots), uint64(usage.ioSlots)))
+
+proc chargeBackfill(daemon: var RunQuotaDaemon; id: uint64) =
+  ## A lease granted past the hold: it counts against the room while it
+  ## holds capacity, and its grant comes off the allowance for good (CPU
+  ## when it shares the held request's CPU group, memory and I/O slots
+  ## when it is on the held request's machine).
+  daemon.backfillGrantedPast.incl(id)
+  if id notin daemon.leases or daemon.backfillHeldId notin daemon.leases:
+    return
+  let granted = daemon.leases[id].resources
+  var heldMachine, machine: MachineCapacity
+  if not daemon.machineFor(daemon.leases[daemon.backfillHeldId].resources.
+      resolvedMachineId(), heldMachine) or
+      not daemon.machineFor(granted.resolvedMachineId(), machine):
+    return
+  proc less(value, taken: uint64): uint64 =
+    if taken >= value: 0'u64 else: value - taken
+  if daemon.cpuShareGroupFor(machine).id ==
+      daemon.cpuShareGroupFor(heldMachine).id:
+    daemon.backfillAllowanceCpu = less(daemon.backfillAllowanceCpu,
+      uint64(granted.cpu.value))
+  if machine.id == heldMachine.id:
+    daemon.backfillAllowanceMemory = less(daemon.backfillAllowanceMemory,
+      granted.memory.value)
+    daemon.backfillAllowanceIo = less(daemon.backfillAllowanceIo,
+      uint64(granted.ioSlots(heldMachine.ioSlots)))
 
 proc freeCpuFor(daemon: RunQuotaDaemon; resources: ResourceVector;
                 className = ""): uint32 =
@@ -3966,6 +4153,30 @@ proc learnedWidthJson(history: openArray[WidthObservation];
     result.add("]}")
   result.add("]}")
 
+proc peakWindowJson(window: openArray[uint64]): string =
+  ## A row's peak window, oldest first, as a JSON array of byte counts.
+  result = "["
+  for i, peak in window:
+    if i > 0: result.add(",")
+    result.add($peak)
+  result.add("]")
+
+proc recentFinishesJson(finishes: openArray[MemoryFinish]): string =
+  ## A row's recent finishes, oldest first: `ran` (its peak is in the
+  ## window), `stopped`, or `memory-kill` with the kill's peak and its
+  ## lease's memory, which the kill rule reads.
+  result = "["
+  for i, finish in finishes:
+    if i > 0: result.add(",")
+    case finish.kind
+    of mfRanToEnd: result.add("{\"kind\":\"ran\"}")
+    of mfStopped: result.add("{\"kind\":\"stopped\"}")
+    of mfMemoryKill:
+      result.add("{\"kind\":\"memory-kill\",\"peak_bytes\":" &
+        $finish.peakBytes & ",\"lease_memory_bytes\":" &
+        $finish.leaseMemoryBytes & "}")
+  result.add("]")
+
 proc estimatesJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
   ## ``viewer`` is the caller (`host_administrator`). The figures are the
   ## host's, as the estimate path is (a command's cost is a property of the
@@ -4027,6 +4238,12 @@ proc estimatesJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
       # it is withheld exactly where the scope is.
       "\"max_peak_session\":" &
         (if shown: jsonEscape(row.maxPeakSession) else: "null") & "," &
+      # THE CORROBORATED PEAK and what it is computed from: the window of
+      # run peaks, oldest first, and the recent finishes the kill rule
+      # counts (`memory_caps.corroboratedAdmissionBytes`).
+      "\"corroborated_peak_bytes\":" & $corroboratedPeakBytes(row) & "," &
+      "\"peak_window\":" & peakWindowJson(row.peakWindow) & "," &
+      "\"recent_finishes\":" & recentFinishesJson(row.recentFinishes) & "," &
       "\"learned_width\":" & learnedWidthJson(row.widthHistory, viewer) &
     "}"
     if shown: named.add(text) else: withheld.add(text)
@@ -4488,6 +4705,12 @@ proc observationsJson(daemon: RunQuotaDaemon): string =
     # particular `verifying`, the window after the endpoint is bound and
     # before the store's open-time check has returned.
     "\"store_status\":" & jsonEscape($daemon.observationStore.status) & "," &
+    # AND THE STORE'S OWN WORDS FOR IT: which file, which write, which
+    # check. Printed once at startup otherwise, so a store that degraded
+    # mid-run -- a failed write, or the Windows narrowing pass -- said why
+    # nowhere a caller could ask.
+    "\"store_report\":" &
+      jsonEscape(observationStoreReport(daemon.observationStore)) & "," &
     "\"write_stats_disabled\":" & $(daemon.config.writeStatsDisabled) & "," &
     "\"fleet\":" & daemon.fleetJson() & "," &
     "\"accepted\":" & $daemon.observationsAccepted & "," &
@@ -5342,23 +5565,28 @@ proc effectiveResources(daemon: RunQuotaDaemon; sessionId: SessionId;
   ## "none was supplied" has to be a statable fact for the rule above to
   ## be a rule at all.
   ##
-  ## THE EXPECTED PEAK (`ExpectedMemoryMinor`) is a hint for the second
-  ## branch only, and only while the command has NO LEARNED MEMORY FIGURE
-  ## (no row, or a row whose figure is still zero, in the session's scope;
-  ## a request with no command stats id has no key and so never has one).
-  ## Then the effective memory is the larger of the reservation and the
-  ## hint, and ``expectedApplied`` says whether the hint was the larger.
-  ## Once a learned figure exists the hint plays no part, whether it is
-  ## larger or smaller than that figure: RunQuota trusts its own
-  ## measurements over a client's expectation, and this is what keeps a
-  ## hint from lowering or inflating a learned figure. Unlike the learned
-  ## figure it is not capped at the machine budget: like an estimate it is
+  ## THE EXPECTED PEAK (`ExpectedMemoryMinor`) is the client's explicit
+  ## statement of this run's peak, for the second branch: when it is sent,
+  ## the effective memory is the larger of the reservation and it, WHETHER
+  ## OR NOT the command has a learned memory figure, and
+  ## ``expectedApplied`` says whether it was the larger. A learned figure
+  ## for a key may come from unlike runs pooled under it, and the caller's
+  ## statement about this run wins for admission (operator decision,
+  ## 2026-12-10; before it, the hint was ignored once the key had a
+  ## learned figure). The learned row is untouched, and the memory cap
+  ## still comes from the row's corroborated peak, so a run past it is
+  ## warned. Unlike the learned figure it is not capped at the machine budget: like an estimate it is
   ## the client's own statement, and one no machine can hold is refused by
   ## `possible`, which names the amounts.
   result = requested
   expectedApplied = false
   if estimate.supplied:
     result.memory = bytes(estimate.memoryBytes)
+    return
+  if expected.present:
+    if expected.bytes > result.memory.value:
+      result.memory = bytes(expected.bytes)
+      expectedApplied = true
     return
   var learned = 0'u64
   if commandStatsId.len > 0 and daemon.sessions.hasKey(sessionId.value):
@@ -5367,20 +5595,16 @@ proc effectiveResources(daemon: RunQuotaDaemon; sessionId: SessionId;
     if daemon.estimates.hasKey(key):
       learned = daemon.estimates[key].conservativeMemoryBytes
   if learned == 0'u64:
-    # No history: the hint, when it is larger than the reservation.
-    if expected.present and expected.bytes > result.memory.value:
-      result.memory = bytes(expected.bytes)
-      expectedApplied = true
     return
   block:
-    # A learned figure is capped at the target machine's memory budget. The
-    # estimate only ratchets upward (see `updateEstimateFromFinish`), so one
-    # inflated sample — an OOM doubling, or a peak that absorbed another
-    # process's working set — would otherwise make every later request for
-    # this command exceed the budget, and `possible` refuses such a request
-    # forever: a permanent static-capacity deadlock no amount of waiting
-    # clears. At the cap the command runs with the whole machine to itself,
-    # which is the most any estimate can honestly ask for. A client-SUPPLIED
+    # A learned figure is capped at the target machine's memory budget. A
+    # figure above it -- two OOM kills doubled, or runs whose peaks absorbed
+    # another process's working set -- would otherwise make every later
+    # request for this command exceed the budget until the window moved,
+    # and `possible` refuses such a request outright: a static-capacity
+    # deadlock no amount of waiting clears. At the cap the command runs with
+    # the whole machine to itself, which is the most any estimate can
+    # honestly ask for. A client-SUPPLIED
     # estimate (the branch above) is the client's own statement and is not
     # capped here.
     var machine: MachineCapacity
@@ -5531,20 +5755,23 @@ proc leaseMemoryCap(daemon: RunQuotaDaemon; lease: LeaseRow;
   ## sub-lease runs inside its parent's tree and its parent's cap, and a
   ## lease with no memory (a pool-only lease) has nothing to cap.
   ##
-  ## M is the command's largest successful peak in the SESSION's scope, the
-  ## same row admission reads; D is the declaration, which is the command's
-  ## whatever launcher runs it (`DeclarationScope`). A lease whose request
-  ## said its peak depends on state outside the command is never capped
-  ## from M (`LeaseRow.stateDependentPeak`).
+  ## P (the corroborated peak) and M (the largest successful peak, reported
+  ## only) come from the command's row in the SESSION's scope, the same row
+  ## admission reads; D is the declaration, which is the command's whatever
+  ## launcher runs it (`DeclarationScope`). A lease whose request said its
+  ## peak depends on state outside the command is never capped from P
+  ## (`LeaseRow.stateDependentPeak`).
   if lease.parentLeaseId != 0'u64 or lease.resources.memory.value == 0'u64:
     return GrantMemoryCap(known: false)
   var machine: MachineCapacity
   if not daemon.machineFor(lease.resources.resolvedMachineId(), machine):
     return GrantMemoryCap(known: false)
+  # The figures are read out of the row in place: a grant copies no row
+  # (its window and width history are sequences).
+  var corroborated = 0'u64
   var maxPeak = 0'u64
   var maxPeakAt = 0'u64
   var maxPeakSession = ""
-  var finishes = 0'u32
   var declared = 0'u64
   if lease.commandStatsId.len > 0:
     if daemon.sessions.hasKey(lease.sessionId.value):
@@ -5552,15 +5779,15 @@ proc leaseMemoryCap(daemon: RunQuotaDaemon; lease: LeaseRow;
         daemon.sessions[lease.sessionId.value].sessionScope(),
         lease.commandStatsId)
       if daemon.estimates.hasKey(key):
+        corroborated = corroboratedPeakBytes(daemon.estimates[key].peakWindow)
         maxPeak = daemon.estimates[key].maxObservedPeakBytes
         maxPeakAt = daemon.estimates[key].maxPeakUnixMillis
         maxPeakSession = daemon.estimates[key].maxPeakSession
-        finishes = daemon.estimates[key].sampleCount
     let declaration = estimateTableKey(DeclarationScope, lease.commandStatsId)
     if daemon.estimates.hasKey(declaration):
       declared = daemon.estimates[declaration].declaredCapBytes
-  grantMemoryCap(maxPeak, declared, machine.memoryBytes.value,
-    othersMemoryBytes, daemon.config.memoryCapFactorMilli, finishes,
+  grantMemoryCap(corroborated, declared, machine.memoryBytes.value,
+    othersMemoryBytes, daemon.config.memoryCapFactorMilli, maxPeak,
     maxPeakAt, maxPeakSession, lease.stateDependentPeak)
 
 proc memoryKeptFromLease(daemon: RunQuotaDaemon; lease: LeaseRow): uint64 =
@@ -6618,7 +6845,14 @@ proc pendingRequest(daemon: RunQuotaDaemon; lease: LeaseRow;
     cacheDeadlineUnixMillis: group.cacheDeadlineUnixMillis,
     # Zero for a lease whose group has gone or never existed: such leases
     # then order among themselves by class and arrival, as one group would.
-    groupArrival: group.busySince,
+    # THE CATCH-ALL `interactive` group is unrelated sessions pooled by
+    # default, not one build: each of its requests takes its place from its
+    # own arrival, as if it were a group of its own. A group-wide place
+    # would keep it at the front for as long as any of its sessions is
+    # busy, which with many sessions is always (2026-12-10).
+    groupArrival:
+      if group.name == InteractiveSessionGroup: lease.queueOrder + 1'u64
+      else: group.busySince,
     localRank: priorityRank(lease.priority),
     queueOrder: lease.queueOrder,
     waitedMillis: max(0'i64, now - lease.queuedAtMillis),
@@ -7729,6 +7963,8 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
   daemon.gateHeldInLastPass = 0'u64
   daemon.gateHeldIds.clear()
   daemon.ioGateHeldIds.clear()
+  # The request `starvation` holds in this pass (0: none yet).
+  var holdThisPass = 0'u64
   while promoted < maxDecisions and plan.next(candidate):
     if not daemon.leaseFile.hasFreeSlot:
       waiting = true
@@ -7746,10 +7982,24 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
       # on a condition no grant can change.
       continue
     let minimum = lease.minimumResources()
+    # PAST A HELD REQUEST, only within its backfill room: what is granted
+    # behind it never takes what it needs (since 2026-12-09). A request ahead of it, or with no hold, is not limited.
+    let behindHold = holdThisPass != 0'u64
     let fitsLedger = daemon.fitsNow(minimum, ownerKeyOf(lease.peer),
-      className = lease.className)
+      className = lease.className) and
+      (not behindHold or daemon.fitsBackfillRoom(minimum,
+        ownerKeyOf(lease.peer)))
     let reclaimable =
-      if fitsLedger: 0'u32 else: daemon.reclaimWidth(reclaim, lease, now)
+      if fitsLedger: 0'u32
+      else:
+        let width = daemon.reclaimWidth(reclaim, lease, now)
+        var atWidth = minimum
+        atWidth.cpu = milliCpu(width)
+        if width > 0'u32 and behindHold and
+            not daemon.fitsBackfillRoom(atWidth, ownerKeyOf(lease.peer)):
+          0'u32
+        else:
+          width
     # The gate is decided BEFORE host memory, so a request it holds costs
     # no host memory sample however many passes it waits through; only the
     # one its timer lets through goes on to the memory check.
@@ -7799,6 +8049,8 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
         daemon.noteGateTimerGrant(candidate.id, now)
       let width = daemon.grantFromFree(candidate.id, minimum,
         atMinimum = daemon.closedForRange(lease, minimum, now))
+      if behindHold:
+        daemon.chargeBackfill(candidate.id)
       charged += uint64(width)
       daemon.noteGrantInPass(lease.resources.memory.value)
       plan.noteGranted(candidate.owner, uint64(width),
@@ -7827,6 +8079,8 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
         # gate on the shared timer.
         daemon.noteGateTimerGrant(candidate.id, now)
       daemon.grantQueuedLease(candidate.id, false)
+      if behindHold:
+        daemon.chargeBackfill(candidate.id)
       daemon.noteGrantInPass(lease.resources.memory.value)
       charged += uint64(width)
       inc daemon.reclaimedGranted
@@ -7839,14 +8093,31 @@ proc tryPromoteQueuedOnce(daemon: var RunQuotaDaemon;
       waiting = true
       if headWaiter == 0'u64:
         headWaiter = candidate.id
-      if candidate.starved:
-        # HELD FOR: it waits only for capacity, so nothing behind it is
-        # granted in this pass, and the slots that free up accumulate until
-        # it fits instead of going to a request that arrived later.
-        break
+      if candidate.starved and holdThisPass == 0'u64:
+        # HELD FOR: it waits only for capacity. The capacity that frees up
+        # accumulates for it, and a request behind it is granted only
+        # within its backfill room, so lighter work keeps moving without
+        # ever taking what it needs (`fitsBackfillRoom`; before
+        # 2026-12-09, nothing behind it was granted at all).
+        holdThisPass = candidate.id
+        if daemon.backfillHeldId != candidate.id:
+          # A new hold: leases granted past an earlier one are ordinary
+          # running work for this one, which waits for them to end.
+          daemon.startBackfillHold(candidate.id)
   if promoted >= maxDecisions:
     # The pass stopped early; what it did not reach may be waiting too.
     waiting = true
+  if daemon.backfillHeldId != 0'u64 and
+      (daemon.backfillHeldId notin daemon.leases or
+       daemon.leases[daemon.backfillHeldId].state != leaseStateQueued):
+    # The hold is over: the held request was granted or left the queue. A
+    # held request a pass did not reach, or passed over for pressure or
+    # host memory, keeps its hold, its allowance and its past grants.
+    daemon.clearBackfillHold()
+  # What each machine and CPU group held at the end of this pass: a hold
+  # that begins in the next pass collects what was released in between.
+  daemon.usageAtLastPass = daemon.machineUsage
+  daemon.groupUsageAtLastPass = daemon.cpuShareGroupUsage
   if headWaiter != 0'u64:
     daemon.narrowFor(headWaiter)
   elif not waiting:
@@ -10976,8 +11247,9 @@ const MaxAckErrorBytes = 1024
 
 proc handleFleetRequest(connection: var LocalConnection;
                         context: var ConnectionContext; frame: RqspFrame) =
-  ## `ExportSince` and `AckExport` (docs/database.md, "Shipping to the
-  ## fleet store"), on the connection worker and OUTSIDE the daemon lock:
+  ## `ExportSince`, `AckExport` and `BackfillJournal` (docs/database.md,
+  ## "Shipping to the fleet store"), on the connection worker and OUTSIDE
+  ## the daemon lock:
   ## only the snapshot of the store handle and `[fleet]` is taken under it.
   ##
   ## HOST ADMINISTRATOR ONLY, from peer credentials: an export holds every
@@ -11086,6 +11358,36 @@ proc handleFleetRequest(connection: var LocalConnection;
         diagInvalidArgument, refusal))
       return
     connection.sendResponse(rqExportAcked, frame.header.requestId, "")
+  of rqBackfillJournal:
+    var msg: BackfillJournalMessage
+    if not decodeBackfillJournal(frame.payload, msg):
+      connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
+        "invalid BackfillJournal payload"))
+      return
+    if not configured:
+      connection.sendError(frame.header.requestId, diagnostic(
+        diagUnavailable, "this host does not ship to the fleet store",
+        "the host file has no [fleet] table, or fleet-ship is off"))
+      return
+    # Under the fleet lock, so a backfill never interleaves with an export
+    # reading the journal it appends to.
+    acquire(sharedDaemon.fleetLock)
+    let filled =
+      try: handle.backfillJournal(msg.sinceUnixMillis)
+      finally: release(sharedDaemon.fleetLock)
+    if not filled.ok:
+      # The store's write lock held past SQLite's busy timeout is the
+      # writer's or a retention pass's turn, not a fault: say to retry.
+      let busy = "database is locked" in filled.detail
+      connection.sendError(frame.header.requestId, diagnostic(
+        (if busy: diagUnavailable else: diagInternal),
+        "fleet backfill failed: " & filled.detail,
+        (if busy: "the store was busy; run the backfill again" else: "")))
+      return
+    connection.sendResponse(rqBackfillAnswer, frame.header.requestId,
+      encodeBackfillAnswer(BackfillAnswerMessage(
+        entries: uint64(max(0'i64, filled.entries)),
+        oldestStartedAtUnixMillis: filled.oldestStartedAtUnixMillis.get(0))))
   else:
     discard
 
@@ -11159,7 +11461,8 @@ proc handleSharedConnection(accepted: AcceptedConnection;
             release(sharedDaemon.lock)
           context.preparedDeclaration = prepareDeclaration(handle, captureOn,
             context, frame)
-        if frame.header.messageKind in {rqExportSince, rqAckExport}:
+        if frame.header.messageKind in {rqExportSince, rqAckExport,
+                                        rqBackfillJournal}:
           # OUTSIDE THE LOCK, WHOLE: an export reads the store and writes an
           # artifact, which may take seconds and may wait out a retention
           # pass. Only the snapshot of what it needs is taken under the

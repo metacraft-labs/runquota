@@ -1,5 +1,4 @@
-## What a power loss may have cost, and the record of it (Fleet-Store
-## § Schema, "Durability is relaxed"; D2; FS-4).
+## What a power loss may have cost, and the record of it.
 ##
 ## THE LOSS. ClickHouse does not fsync its parts, so a batch the hub
 ## acknowledged is in the operating system's page cache until the kernel
@@ -62,7 +61,7 @@
 ##
 ## NOT REPORTED: `sync()` returns no error, so a write-back failure (a
 ## failing disk) is not seen here; the disk's own health is the SMART
-## collector's (§ Deployment).
+## collector's.
 
 import std/[posix, strutils]
 

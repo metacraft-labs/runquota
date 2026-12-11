@@ -24,7 +24,9 @@
 ## * `finishMemoryCap`: present only for a measured tree, with the
 ##   resolution's basis and the flags split as the protocol defines them.
 ## * `memoryCapReport`: the exact text shapes of the reporting section --
-##   learned (both declaration forms, "killed"), advisory, `capReached`,
+##   learned (f × the corroborated peak P, the floor tested against P, and
+##   the largest successful peak from a daemon that sends no P; both
+##   declaration forms, "killed"), advisory, `capReached`,
 ##   declared and run-size derivations, and the budget form that says "not a
 ##   regression" -- and no report without a breach.
 ## * `parseByteSize` / `formatBinaryBytes`: binary suffixes, refusals, one
@@ -58,7 +60,7 @@ const
 
 let learnedGrant = GrantMemoryCap(known: true, capBytes: 2'u64 * GiB,
   basis: mcbLearned, previousMaxBytes: 1'u64 * GiB, factorMilli: 2_000'u32,
-  budgetBytes: 16'u64 * GiB)
+  budgetBytes: 16'u64 * GiB, corroboratedPeakBytes: 1'u64 * GiB)
 let noGrant = GrantMemoryCap(known: false)
 
 suite "resolveMemoryCap":
@@ -305,7 +307,7 @@ suite "memoryCapReport":
       killedBlock, killed = true)
     check report ==
       "runquota: memory cap exceeded: cc big.c (command id cc-big)\n" &
-      "  cap 2.0 GiB = 2 × the largest successful peak, 1.0 GiB (not recorded); peak 2.0 GiB; killed\n" &
+      "  cap 2.0 GiB = 2 × the corroborated peak P, 1.0 GiB (the second-largest of the last runs); the largest successful peak was 1.0 GiB (not recorded); peak 2.0 GiB; killed\n" &
       "  If this growth is expected:\n" &
       "    for one run:     RUNQUOTA_MEMORY_CAP=off   (or RUNQUOTA_MEMORY_CAP=<size>)\n" &
       "    from now on:     runquota expect-growth cc-big --to <size>\n" &
@@ -322,7 +324,7 @@ suite "memoryCapReport":
     let report = memoryCapReport("cc big.c", "cc-big", grant, killedBlock,
       killed = true)
     checkpoint report
-    check "the largest successful peak, 1.0 GiB (recorded 2026-12-03 21:14 UTC by session `build-once`); peak 2.0 GiB" in report
+    check "the largest successful peak was 1.0 GiB (recorded 2026-12-03 21:14 UTC by session `build-once`); peak 2.0 GiB" in report
 
   test "advisory and capReached replace only the outcome":
     let advisory = memoryCapReport("x", "k", learnedGrant, FinishMemoryCap(
@@ -344,7 +346,7 @@ suite "memoryCapReport":
     let fractional = memoryCapReport("x", "k", grant, FinishMemoryCap(
       present: true, capBytes: 1536'u64 * MiB, basis: mcbLearned,
       treePeakBytes: 1600'u64 * MiB), killed = true)
-    check "cap 1.5 GiB = 1.5 × the largest successful peak, 1.0 GiB" in
+    check "cap 1.5 GiB = 1.5 × the corroborated peak P, 1.0 GiB" in
       fractional
     let declared = memoryCapReport("x", "k", learnedGrant, FinishMemoryCap(
       present: true, capBytes: 8'u64 * GiB, basis: mcbDeclared,
@@ -387,16 +389,36 @@ suite "memoryCapReport":
       "  This is not a regression. The next run waits for more free memory.\n"
 
   test "a learned cap the floor raised says so, not 2 × the peak":
-    # Mutation: the old derivation, "2 × the largest successful peak, 65.0
-    # MiB" for a 1.0 GiB cap.
+    # The floor is tested against P, which the cap is computed from, not
+    # against M: here M is 3 GiB, so 2 × M is far above the floor, and the
+    # cap is the floor because 2 × P is below it. Mutations: the old
+    # derivation, "2 × ... 65.0 MiB" for a 1.0 GiB cap; the floor tested
+    # against M (the report then says "2 × the corroborated peak" of a cap
+    # that the floor set).
     var grant = learnedGrant
-    grant.previousMaxBytes = 65'u64 * MiB
+    grant.corroboratedPeakBytes = 65'u64 * MiB
+    grant.previousMaxBytes = 3'u64 * GiB
     grant.capBytes = MinLearnedMemoryCapBytes
     let report = memoryCapReport("x", "k", grant, FinishMemoryCap(
       present: true, capBytes: MinLearnedMemoryCapBytes, basis: mcbLearned,
       treePeakBytes: 1100'u64 * MiB), killed = true)
-    check "cap 1.0 GiB = the 1.0 GiB floor (2 × the largest successful peak, 65.0 MiB (not recorded), is less); peak" in
+    checkpoint report
+    check "cap 1.0 GiB = the 1.0 GiB floor (2 × the corroborated peak P, 65.0 MiB (the second-largest of the last runs), is less); the largest successful peak was 3.0 GiB (not recorded); peak" in
       report
+
+  test "a learned cap from a daemon that sends no P names M":
+    # A daemon below `CorroboratedPeakMinor` computed its learned cap from
+    # the largest successful peak, and the report says so. Mutation:
+    # naming P (0 bytes) for such a grant.
+    var grant = learnedGrant
+    grant.corroboratedPeakBytes = 0'u64
+    let report = memoryCapReport("x", "k", grant, FinishMemoryCap(
+      present: true, capBytes: 2'u64 * GiB, basis: mcbLearned,
+      treePeakBytes: 2'u64 * GiB), killed = true)
+    checkpoint report
+    check "cap 2.0 GiB = 2 × the largest successful peak, 1.0 GiB (not recorded); peak" in
+      report
+    check "corroborated" notin report
 
   test "no breach, no report":
     check memoryCapReport("x", "k", learnedGrant, FinishMemoryCap(
@@ -415,7 +437,7 @@ suite "warn first, kill at the budget":
   let warnGrant = GrantMemoryCap(known: true, capBytes: 2'u64 * GiB,
     basis: mcbLearned, previousMaxBytes: 1'u64 * GiB,
     factorMilli: 2_000'u32, budgetBytes: 16'u64 * GiB,
-    killBytes: 10'u64 * GiB)
+    killBytes: 10'u64 * GiB, corroboratedPeakBytes: 1'u64 * GiB)
 
   proc ended(capBytes, peak: uint64; signal = 0; capKilled = false;
              reached = false; exitCode = 0; exceeded = false): ProcessCompletion =
@@ -499,7 +521,7 @@ suite "warn first, kill at the budget":
       killed = false, killBytes = resolution.warnFirstKillBytes)
     check warning ==
       "runquota: memory cap passed (warning): cc big.c (command id cc-big)\n" &
-      "  cap 2.0 GiB = 2 × the largest successful peak, 1.0 GiB (not recorded); peak 3.0 GiB; not killed: a warning; killed only past 10.0 GiB, the memory not promised to other work\n" &
+      "  cap 2.0 GiB = 2 × the corroborated peak P, 1.0 GiB (the second-largest of the last runs); the largest successful peak was 1.0 GiB (not recorded); peak 3.0 GiB; not killed: a warning; killed only past 10.0 GiB, the memory not promised to other work\n" &
       "  If this growth is expected:\n" &
       "    for one run:     RUNQUOTA_MEMORY_CAP=off   (or RUNQUOTA_MEMORY_CAP=<size>)\n" &
       "    from now on:     runquota expect-growth cc-big --to <size>\n" &
@@ -513,7 +535,7 @@ suite "warn first, kill at the budget":
     check killReport ==
       "runquota: stopped at the memory free when it started: cc big.c (command id cc-big)\n" &
       "  cap 10.0 GiB = the host budget 16.0 GiB minus 6.0 GiB granted to other work;\n" &
-      "  it passed its learned cap of 2.0 GiB first (2 × the largest successful peak, 1.0 GiB (not recorded)), which only warns. The next run waits for more free memory.\n"
+      "  it passed its learned cap of 2.0 GiB first (2 × the corroborated peak P, 1.0 GiB (the second-largest of the last runs); the largest successful peak was 1.0 GiB (not recorded)), which only warns. The next run waits for more free memory.\n"
     # K was the cap itself: killed at it, and the report does not say the
     # cap only warns. Mutation: the one shape for every K.
     var busy = warnGrant
@@ -525,7 +547,7 @@ suite "warn first, kill at the budget":
       killBytes = busyResolution.warnFirstKillBytes)
     check busyReport ==
       "runquota: stopped at the memory free when it started: cc big.c (command id cc-big)\n" &
-      "  cap 2.0 GiB = its learned cap (2 × the largest successful peak, 1.0 GiB (not recorded)):\n" &
+      "  cap 2.0 GiB = its learned cap (2 × the corroborated peak P, 1.0 GiB (the second-largest of the last runs); the largest successful peak was 1.0 GiB (not recorded)):\n" &
       "  other work held the rest of the host budget 16.0 GiB, so the cap could not only warn.\n" &
       "  The next run waits for more free memory.\n"
     # An older daemon: K is the whole budget, and nothing is "granted to

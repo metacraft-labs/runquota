@@ -1,5 +1,4 @@
-## The hub's ingest of one artifact (Fleet-Store § The hub's ingest,
-## § Inserting by the lattice).
+## The hub's ingest of one artifact.
 ##
 ## THE MERGE IS THE REFERENCE. The hub does not reimplement the
 ## observation-store library's merge rules; it runs them. For one artifact:
@@ -12,8 +11,8 @@
 ##    every row whose key is a key of the copy's rows, and, transitively,
 ##    every row those rows reference (the store's own foreign keys, and
 ##    every `owner_uid` to that host's `users` row). The keys go to
-##    ClickHouse as an external data table (the anti-join of § Inserting by
-##    the lattice), so no shipped value is in a query's text.
+##    ClickHouse as an external data table, so no shipped value is in a
+##    query's text.
 ## 3. **Merge** the copy into a staging store that holds those rows, with
 ##    `mergeObservationStore`: every check the merge makes (the host and
 ##    hardware dimension, ids recomputed from their content, collisions,
@@ -32,7 +31,7 @@
 ## inserted rows under the same keys between step 2 and step 4. Identity
 ## rows (`tasks`, `repositories`, `projects`, `hardware_identities`) are
 ## shared by every host, so the caller runs ONE ingest at a time for the
-## whole hub, not one per host. (§ Inserting by the lattice, "One writer".)
+## whole hub, not one per host.
 ##
 ## A CRASH part-way leaves a prefix of the tables, parents first. The host
 ## has not had its acknowledgement and resends; the resend gathers the

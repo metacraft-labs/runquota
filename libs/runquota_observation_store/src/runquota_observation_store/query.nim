@@ -562,8 +562,7 @@ proc exportRowJson*(columns: seq[ExportColumn];
   ## One execution as one JSON object: the row `runquota stats export`
   ## prints. THE ONE RENDERER of an export row. The daemon renders its rows
   ## with it, and so does the fleet hub's read API, so a fleet export row is
-  ## byte for byte what a local one would be for the same facts (Fleet-Store
-  ## FS-6).
+  ## byte for byte what a local one would be for the same facts.
   ##
   ## NULL IS `null`, NEVER 0 AND NEVER "". Four of these columns are NULL
   ## on every row this daemon has ever written, and a renderer that turned

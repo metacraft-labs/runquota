@@ -1,6 +1,5 @@
-## The fleet store's rollups, for trends past raw retention (Fleet-Store
-## § Schema, "Rollups"), and their drift check (§ Inserting by the lattice,
-## second line).
+## The fleet store's rollups, for trends past raw retention, and their drift
+## check.
 ##
 ## `key_daily` holds one row per (`host_id`, `hardware_id`, `task_id`,
 ## `command_stats_id`, `termination`, UTC day) of executions, and
@@ -11,7 +10,8 @@
 ## that, and `rollupDrift` checks it.
 ##
 ## * `sample_count`, `duration_ms_*` and `peak_rss_bytes_max` mean what the
-##   socket's figures mean, restricted to one day (FS-6).
+##   socket's figures mean, restricted to one day: a fleet figure named like
+##   a local one must mean what the local one means.
 ## * `cpu_ms_*` and `io_bytes_*` count and sum only the rows where both of
 ##   their columns are known, so a mean is `sum / count` of known rows.
 ## * `duration_tdigest` is a `quantilesTDigest` state at 0.5, 0.9 and 0.99;
@@ -88,8 +88,13 @@ const
   cpuMillis = "assumeNotNull(cpu_user_millis) + assumeNotNull(cpu_sys_millis)"
   ioKnown = "isNotNull(io_read_bytes) AND isNotNull(io_write_bytes)"
   ioBytes = "assumeNotNull(io_read_bytes) + assumeNotNull(io_write_bytes)"
-  executionKey = "host_id, coalesce(hardware_id, '') AS hardware_id, " &
-    "coalesce(task_id, '') AS task_id, command_stats_id, termination, " &
+  # The ids are `FixedString(71)` in `executions` and `String` here (a
+  # missing one is keyed as ''), so each is read as text first: '' would
+  # otherwise become 71 zero bytes. `termination` is `LowCardinality`.
+  executionKey = "host_id, coalesce(CAST(hardware_id AS Nullable(String)), " &
+    "'') AS hardware_id, coalesce(CAST(task_id AS Nullable(String)), '') " &
+    "AS task_id, command_stats_id, CAST(termination AS String) AS " &
+    "termination, " &
     "toDate(fromUnixTimestamp64Milli(started_at_unix_millis), 'UTC') AS day"
   ambientKey = "host_id, toStartOfHour(fromUnixTimestamp64Milli(" &
     "sampled_at_unix_millis, 'UTC')) AS hour"

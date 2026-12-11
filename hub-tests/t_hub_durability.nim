@@ -1,7 +1,8 @@
-## What a power loss may have cost is recorded, never silent (Fleet-Store
-## § Schema, "Durability is relaxed"; D2; FS-4): the hub's checkpoints in
-## `hub_checkpoints`, and the `possibly-lost` window recorded at the next
-## start.
+## What a power loss may have cost is recorded, never silent: the hub's
+## checkpoints in `hub_checkpoints`, and the `possibly-lost` window recorded
+## at the next start. The hub does not fsync its inserts, so a power loss can
+## lose batches it acknowledged; that loss is accepted for this data, but it
+## must show as a gap, never pass for a quiet period.
 ##
 ## WHAT IS GUARDED, AND THE MUTATION EACH CASE IS KNOWN TO FAIL UNDER.
 ##
@@ -26,6 +27,17 @@
 ##   checkpoint under another boot id, and a restart records the window
 ##   and says so on stderr. Mutations: no signal handling (SIGTERM kills
 ##   the hub, leaving `running`); periodic checkpoints marked `stopped`.
+## * A store made before the durability record (hub schema revision 2,
+##   with batches) is upgraded at start: `hub_checkpoints` is created,
+##   `lost_until_unix_millis` is added, the batches are kept (their new
+##   column reads 0), both revisions are recorded, and the first start
+##   records a window from the oldest batch, the one the store cannot rule
+##   out. Mutation: `hub_checkpoints` left out of the hub's tables. (The
+##   missing column is no longer this case's to guard: since hub schema
+##   revision 4, a store below it is rebuilt into the current form, which
+##   carries the column, before columns are added. Disabling the add is
+##   caught by t_hub_schema's "a column the store gained is added", on a
+##   store already at the current revision.)
 ## * The interval is refused above 300 s, ClickHouse's merge margin.
 ## * NOT GUARDED BY A TEST: the `sync()` before each checkpoint, and the
 ##   one after the start's. Only a power loss tells them apart, and a test
@@ -41,6 +53,7 @@ import std/[os, osproc, posix, streams, strutils, tempfiles, unittest]
 
 import runquota_core/sqlite_inproc
 import runquota_fleet_hub
+import runquota_observation_store
 import support/[clickhouse_fixture, hub_fixture]
 
 const hubd = currentSourcePath().parentDir.parentDir / "build" / "bin" /
@@ -85,6 +98,41 @@ suite "the hub's durability record":
     check db.newest() == later
     db.writeCheckpoint(Checkpoint(atUnixMillis: 5))
     check db.newest() == Checkpoint(atUnixMillis: 5)
+
+  test "a revision-2 store is upgraded, keeping its batches":
+    let (db, one, two) = freshHub(ch.client)
+    db.batch(one, Now - 5_000)
+    db.batch(two, Now - 9_000)
+    # The store as revision 2 left it: no checkpoints table, no window
+    # column, and revision 2 the newest recorded.
+    discard db.execute("DROP TABLE hub_checkpoints")
+    # (The time aliases came with revision 4; one reads the window column,
+    # so it goes first.)
+    discard db.execute("ALTER TABLE ingest_batches DROP COLUMN lost_until, " &
+      "DROP COLUMN received_at, DROP COLUMN lost_until_unix_millis")
+    discard db.execute("TRUNCATE TABLE hub_schema")
+    discard db.execute("INSERT INTO hub_schema (spine_version, " &
+      "hub_revision) VALUES (" & $spineSchemaVersion & ", 2)")
+    check db.execute("SELECT count() FROM system.tables WHERE database = " &
+      "currentDatabase() AND name = 'hub_checkpoints' FORMAT TSV").strip() ==
+      "0"
+
+    check createFleetSchema(ch.client, db.database) == ""
+    check db.execute("SELECT hub_revision FROM hub_schema ORDER BY " &
+      "hub_revision FORMAT TSV").strip() == "2\n" & $hubSchemaRevision
+    check db.execute("SELECT fleet_name, received_at_unix_millis, " &
+      "lost_until_unix_millis FROM ingest_batches ORDER BY fleet_name " &
+      "FORMAT TSV").strip() == "one\t" & $(Now - 5_000) & "\t0\n" &
+      "two\t" & $(Now - 9_000) & "\t0"
+    var read: Checkpoint
+    check not db.readCheckpoint(read)
+
+    let window = db.recoverDurability("boot-a", Now)
+    check window.found
+    check window.fromUnixMillis == Now - 9_000
+    check db.possiblyLost() == "one\thost-one\t" & $(Now - 9_000) & "\t" &
+      $Now & "\ntwo\thost-two\t" & $(Now - 9_000) & "\t" & $Now & "\n"
+    check db.newest() == Checkpoint(atUnixMillis: Now, bootId: "boot-a")
 
   test "what a start records, case by case":
     let later = Now + 600_000

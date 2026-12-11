@@ -203,6 +203,65 @@ proc decodeWidthHistory*(text: string): seq[WidthObservation] =
     except ValueError:
       discard
 
+proc encodePeakWindow*(window: openArray[uint64]): string =
+  ## The peak window (`LearnedEstimateRow.peakWindow`) as `;`-separated
+  ## byte counts, oldest first: the `peak_window` column's text and the
+  ## pending queue's field. It holds neither `,` nor `|`, the separators
+  ## those split on. Text, as `width_history` is, so a row stays readable
+  ## with the `sqlite3` shell.
+  for i, peak in window:
+    if i > 0: result.add(';')
+    result.add($peak)
+
+proc decodePeakWindow*(text: string): seq[uint64] =
+  ## Inverse of `encodePeakWindow`. A malformed or zero entry (no finish
+  ## records a peak of 0) is dropped, not the row; past `PeakWindowSize`
+  ## entries only the newest are kept, so a store edited by hand cannot
+  ## widen the window.
+  for entry in text.split(';'):
+    try:
+      let peak = parseUInt(entry)
+      if peak > 0'u64:
+        result.add(peak)
+    except ValueError:
+      discard
+  if result.len > PeakWindowSize:
+    result = result[result.len - PeakWindowSize .. ^1]
+
+proc encodeRecentFinishes*(finishes: openArray[MemoryFinish]): string =
+  ## The recent finishes (`LearnedEstimateRow.recentFinishes`), oldest
+  ## first and `;`-separated: `r` for one that ran to its own end, `s` for
+  ## one stopped another way, and `k:<peak>:<lease memory>` for a memory
+  ## kill. The `recent_finishes` column's text and the pending queue's
+  ## field; it holds neither `,` nor `|`.
+  for i, finish in finishes:
+    if i > 0: result.add(';')
+    case finish.kind
+    of mfRanToEnd: result.add('r')
+    of mfStopped: result.add('s')
+    of mfMemoryKill:
+      result.add("k:" & $finish.peakBytes & ":" & $finish.leaseMemoryBytes)
+
+proc decodeRecentFinishes*(text: string): seq[MemoryFinish] =
+  ## Inverse of `encodeRecentFinishes`. A malformed entry is dropped, not
+  ## the row; past `PeakWindowSize` entries only the newest are kept.
+  for entry in text.split(';'):
+    if entry == "r":
+      result.add(MemoryFinish(kind: mfRanToEnd))
+    elif entry == "s":
+      result.add(MemoryFinish(kind: mfStopped))
+    else:
+      let parts = entry.split(':')
+      if parts.len == 3 and parts[0] == "k":
+        try:
+          result.add(MemoryFinish(kind: mfMemoryKill,
+            peakBytes: parseUInt(parts[1]),
+            leaseMemoryBytes: parseUInt(parts[2])))
+        except ValueError:
+          discard
+  if result.len > PeakWindowSize:
+    result = result[result.len - PeakWindowSize .. ^1]
+
 proc addMissingColumns(path: string): bool =
   ## ADDS THE MEMORY-CAP COLUMNS TO A STORE THAT PREDATES THEM, KEEPING ITS
   ## ROWS.
@@ -255,6 +314,13 @@ proc addMissingColumns(path: string): bool =
   if "width_history" notin present:
     script.add("alter table learned_estimates add column width_history " &
       "text not null default '';\n")
+  # THE PEAK WINDOW AND THE RECENT FINISHES (`encodePeakWindow`,
+  # `encodeRecentFinishes`). An old row gets '' for both: no window yet, so
+  # it keeps its figures until its next finish recomputes them.
+  for column in ["peak_window", "recent_finishes"]:
+    if column notin present:
+      script.add("alter table learned_estimates add column " & column &
+        " text not null default '';\n")
   if script.len == 0:
     return true
   runSqlite(path, script).ok
@@ -285,6 +351,8 @@ proc initEstimateSchema(path: string): bool =
       max_peak_session text not null default '',
       taught_by text not null default '',
       width_history text not null default '',
+      peak_window text not null default '',
+      recent_finishes text not null default '',
       primary key (scope, command_stats_id, schema_version)
     );
     pragma journal_mode = WAL;
@@ -302,7 +370,7 @@ proc loadLearnedEstimates*(path: string): seq[LearnedEstimateRow] =
            declared_cap_bytes, declared_by_uid, declared_unix_millis,
            last_breach_cap_bytes, last_breach_peak_bytes,
            last_breach_unix_millis, max_peak_unix_millis, max_peak_session,
-           taught_by, width_history
+           taught_by, width_history, peak_window, recent_finishes
       from learned_estimates
      where schema_version = ?""", [sqlInt(int64(EstimateSchemaVersion))])
   # A STORE THAT WOULD NOT ANSWER YIELDS NO ESTIMATES, not a partial set.
@@ -316,7 +384,7 @@ proc loadLearnedEstimates*(path: string): seq[LearnedEstimateRow] =
   for line in run.output.splitLines():
     if line.len > 0:
       let row = line.split('|')
-      if row.len == 18:
+      if row.len == 20:
         try:
           # A malformed owner is dropped, not the row: the figures are
           # still the host's, and an owner the store cannot name is nobody.
@@ -345,7 +413,9 @@ proc loadLearnedEstimates*(path: string): seq[LearnedEstimateRow] =
             lastBreachUnixMillis: parseUInt(row[13]),
             maxPeakUnixMillis: parseUInt(row[14]),
             maxPeakSession: row[15],
-            widthHistory: decodeWidthHistory(row[17])
+            widthHistory: decodeWidthHistory(row[17]),
+            peakWindow: decodePeakWindow(row[18]),
+            recentFinishes: decodeRecentFinishes(row[19])
           ))
         except ValueError:
           # A key holding the separator splits into the wrong fields; such
@@ -360,8 +430,8 @@ const estimateUpsert = """
       max_observed_peak_bytes, declared_cap_bytes, declared_by_uid,
       declared_unix_millis, last_breach_cap_bytes, last_breach_peak_bytes,
       last_breach_unix_millis, max_peak_unix_millis, max_peak_session,
-      taught_by, width_history
-    ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      taught_by, width_history, peak_window, recent_finishes
+    ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     on conflict(scope, command_stats_id, schema_version) do update set
       conservative_memory_bytes = excluded.conservative_memory_bytes,
       recent_peak_memory_bytes = excluded.recent_peak_memory_bytes,
@@ -378,7 +448,9 @@ const estimateUpsert = """
       max_peak_unix_millis = excluded.max_peak_unix_millis,
       max_peak_session = excluded.max_peak_session,
       taught_by = excluded.taught_by,
-      width_history = excluded.width_history"""
+      width_history = excluded.width_history,
+      peak_window = excluded.peak_window,
+      recent_finishes = excluded.recent_finishes"""
 
 proc storedInt(value: uint64): SqlValue =
   ## An unsigned figure as the store's signed 64-bit integer, SATURATING at
@@ -410,7 +482,9 @@ proc upsertStatement(row: LearnedEstimateRow): BoundStatement =
     # the separator the reader splits on never reaches the store
     sqlText(row.maxPeakSession.replace('|', '_')),
     sqlText(row.taughtBy.mapIt($it).join(",")),
-    sqlText(encodeWidthHistory(row.widthHistory)))
+    sqlText(encodeWidthHistory(row.widthHistory)),
+    sqlText(encodePeakWindow(row.peakWindow)),
+    sqlText(encodeRecentFinishes(row.recentFinishes)))
 
 proc writeBatch(path: string; rows: seq[LearnedEstimateRow]): bool =
   ## Commits ``rows`` in one transaction on a pooled connection, every value
@@ -496,7 +570,9 @@ proc pendingKey(scope, commandStatsId: string): string =
 proc encodePending(row: LearnedEstimateRow): string =
   ## The key, the thirteen numbers, then the owners who taught the row
   ## (`taughtBy`, `;`-separated, possibly none), then the width history
-  ## (`encodeWidthHistory`, which holds no comma), then the length-prefixed
+  ## (`encodeWidthHistory`, which holds no comma), the peak window and the
+  ## recent finishes (`encodePeakWindow`, `encodeRecentFinishes`, neither
+  ## holding one), then the length-prefixed
   ## session, last because a session name may hold any separator. Written
   ## and read in this module only. Every field of the row is carried: a
   ## field left out here is a field the writer stores as its default and
@@ -510,6 +586,8 @@ proc encodePending(row: LearnedEstimateRow): string =
     $row.lastBreachUnixMillis & "," & $row.maxPeakUnixMillis & "," &
     row.taughtBy.mapIt($it).join(";") & "," &
     encodeWidthHistory(row.widthHistory) & "," &
+    encodePeakWindow(row.peakWindow) & "," &
+    encodeRecentFinishes(row.recentFinishes) & "," &
     $row.maxPeakSession.len & ":" & row.maxPeakSession
 
 proc decodePending(encoded: string): LearnedEstimateRow =
@@ -522,13 +600,13 @@ proc decodePending(encoded: string): LearnedEstimateRow =
     let width = parseInt(encoded[at ..< colon])
     fields[f] = encoded[colon + 1 ..< colon + 1 + width]
     at = colon + 1 + width + 1
-  let numbers = encoded[at .. ^1].split(',', maxsplit = 15)
+  let numbers = encoded[at .. ^1].split(',', maxsplit = 17)
   var taughtBy: seq[int64] = @[]
   for owner in numbers[13].split(';'):
     if owner.len > 0:
       taughtBy.add(int64(parseBiggestInt(owner)))
   # the session last, length-prefixed: a name may hold the separator
-  let tail = numbers[15]
+  let tail = numbers[17]
   let colon = tail.find(':')
   let session = tail[colon + 1 .. ^1]
   LearnedEstimateRow(
@@ -549,7 +627,9 @@ proc decodePending(encoded: string): LearnedEstimateRow =
     lastBreachUnixMillis: parseUInt(numbers[11]),
     maxPeakUnixMillis: parseUInt(numbers[12]),
     maxPeakSession: session,
-    widthHistory: decodeWidthHistory(numbers[14]))
+    widthHistory: decodeWidthHistory(numbers[14]),
+    peakWindow: decodePeakWindow(numbers[15]),
+    recentFinishes: decodeRecentFinishes(numbers[16]))
 
 proc takePendingRows(): seq[LearnedEstimateRow] =
   ## Empties the queue. REQUIRES ``writerLock``. The rows come back as

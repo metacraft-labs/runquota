@@ -89,8 +89,20 @@
 ## no sampler deriving ``foreign`` by difference could report it —
 ## measured at 86% busy, a known 12.2-point load moved the figure by 1.85
 ## points. The test waits a bounded while for headroom, re-runs a block
-## whose own OFF baseline turned out to have been out of range, and then
-## FAILS saying so rather than reporting a ratio it cannot support.
+## whose own OFF baseline turned out to have been out of range, and never
+## reports a ratio it cannot support.
+##
+## A SATURATED HOST IS A SKIP, NOT A FAILURE (changed 2026-12-10; this file
+## used to FAIL here). When the host stays busier than
+## `maxBusyForMeasurement` for the whole wait, the two cases that measure
+## against the host-wide CPU total report SKIPPED with the reason "host has
+## no CPU headroom (N% busy; ...)", which the runner counts as a reasoned
+## skip. That is a missing measuring condition, not a fault in the sampler:
+## a CI runner that starts a backlog of jobs at once sits at 100% busy (an
+## 9 December macOS run failed both cases at "busy=100.0" and nothing else).
+## On a host with headroom nothing is relaxed: a block whose own OFF
+## baseline is still out of range after its re-runs FAILS (a sampler pinned
+## at 100% is never in range), and so does every ratio, band and count.
 
 import daemon_endpoint
 import private_broker_owner
@@ -111,6 +123,7 @@ import daemon_binary
 import pinned_cpu_pressure
 import scratch_root
 import unwinding_require
+import reasoned_skip
 
 # ---------------------------------------------------------------------------
 # The synthetic load
@@ -358,11 +371,39 @@ const maxBusyForMeasurement = 70.0
   ## a load a saturated host absorbed, and a gate that asserted otherwise
   ## would be asserting that the machine was quiet.
 
+type
+  NoCpuHeadroom = object of CatchableError
+    ## The host stayed busier than `maxBusyForMeasurement` for the whole
+    ## wait. Raised by `requireHeadroom`, so every `finally` and `defer`
+    ## between it and the case stops what the case started, and turned
+    ## into a reasoned skip by `headroomTest`. Nothing else raises it.
+
+proc requireHeadroom(busyPct: float) =
+  ## The case cannot be evaluated on a host this busy: end it as a skip
+  ## that names the reading (see "A SATURATED HOST IS A SKIP" in the
+  ## header). A negative reading is not "no headroom"; the caller's own
+  ## `check busy >= 0.0` fails that.
+  if busyPct > maxBusyForMeasurement:
+    raise newException(NoCpuHeadroom, "host has no CPU headroom (" &
+      busyPct.formatFloat(ffDecimal, 1) & "% busy; this case needs at most " &
+      $int(maxBusyForMeasurement) &
+      "% to measure a load by its effect on a host-wide total)")
+
+template headroomTest(name: string; body: untyped) {.dirty.} =
+  ## `test`, for a case that measures against the host-wide CPU total: a
+  ## `NoCpuHeadroom` raised in it is reported as a skip with its reason, and
+  ## any other failure stays a failure.
+  test name:
+    try:
+      body
+    except NoCpuHeadroom as noHeadroom:
+      skipBecause(noHeadroom.msg)
+
 proc waitForHeadroom(maxSeconds: int): float =
   ## The host's busy fraction, waiting a bounded while for it to come down
-  ## far enough to measure against. Returns the last reading either way:
-  ## the caller asserts, so a machine that never settles FAILS rather than
-  ## quietly skipping.
+  ## far enough to measure against. Returns the last reading either way;
+  ## the caller passes it to `requireHeadroom`, so a machine that never
+  ## settles is reported as a skip that names its reading.
   let deadline = epochTime() + float(maxSeconds)
   result = hostBusyPct()
   while result > maxBusyForMeasurement and epochTime() < deadline:
@@ -530,7 +571,7 @@ const
 
 suite "ambient_load_attribution":
 
-  test "foreign_cpu_pct tracks a known synthetic foreign load":
+  headroomTest "foreign_cpu_pct tracks a known synthetic foreign load":
     let dir = scratchDir("cpu")
     defer: removeScratchRoot(dir)
     stopAmbientSampler()
@@ -626,9 +667,7 @@ suite "ambient_load_attribution":
       closePooledConnections()
     # Nothing below this line may run while a spinner is alive.
     check not load.running
-    requireUnwinding busyBefore <= maxBusyForMeasurement,
-      "CPU headroom precondition failed: busy=" & $busyBefore &
-      " exceeds ceiling=" & $maxBusyForMeasurement
+    requireHeadroom(busyBefore)
     check inRange
     check onWindows.len == cpuCycles
     check offWindows.len == cpuCycles
@@ -916,7 +955,7 @@ suite "ambient_load_attribution":
       check row.foreignRssBytes > 0
     closePooledConnections()
 
-  test "self is what admitted executions reported, foreign is the rest":
+  headroomTest "self is what admitted executions reported, foreign is the rest":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
     defer: restorePrivateBrokerOwner(privateOwner)
     # The gate's "alongside a known set of RunQuota-admitted executions".
@@ -1002,10 +1041,8 @@ suite "ambient_load_attribution":
       let cores = max(1, cpuinfo.countProcessors())
       let busyNow = waitForHeadroom(30)
       check busyNow >= 0.0
-      # Fatal, and unwinding: the `finally` below still stops the daemon.
-      requireUnwinding busyNow <= maxBusyForMeasurement,
-        "CPU headroom precondition failed: busy=" & $busyNow &
-        " exceeds ceiling=" & $maxBusyForMeasurement
+      # A skip, and unwinding: the `finally` below still stops the daemon.
+      requireHeadroom(busyNow)
       # THE LOAD IS SIZED FOR WHAT THIS CASE NEEDS, which is to be larger
       # than everything the admitted executions declared -- so that `self`
       # staying at the declared figure is a statement about attribution

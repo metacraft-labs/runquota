@@ -197,10 +197,16 @@ proc finishAndAwaitPublication(client: var RunQuotaClient; statsKey: string;
   let deadline = epochTime() + 10.0
   while publication(client)["published"].getInt() <= before:
     # A publisher that stopped publishing is a failure here, not a wait
-    # that quietly runs out and lets the next finish coalesce.
-    doAssert epochTime() < deadline,
-      "no publication within 10 s of a finish (published stayed " &
-        $before & ")"
+    # that quietly runs out and lets the next finish coalesce. The failure
+    # carries the daemon's whole `observations` subject: whether the
+    # finish dirtied the key at all (`requested`, `coalesced`, `dropped`;
+    # nothing is dirtied once `capture_enabled` is off) or was dirtied and
+    # never published, and the store's status and last write error.
+    if epochTime() >= deadline:
+      doAssert false,
+        "no publication within 10 s of a finish (published stayed " &
+          $before & "); observations: " &
+          client.inspectionJson("observations")
     sleep(5)
 
 suite "publication folds instead of re-reading":

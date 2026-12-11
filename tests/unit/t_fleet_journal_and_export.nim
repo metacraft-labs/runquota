@@ -41,6 +41,20 @@
 ## * A run copied as an execution's parent does not bring its owner's
 ##   ``users`` row when that owner is not eligible. Mutation: the owner
 ##   filter dropped.
+## * BACKFILL (`backfillJournal`): with the journal on, every row of this
+##   host started at or after the date is journaled, in every journaled
+##   table, parents before children (runs, then run ends and executions,
+##   then profiles and extension rows), in batches of whole runs; an
+##   execution after the date whose run started before it is journaled
+##   without its run; nothing of another host or from before the date;
+##   refused while the journal is off, before and after it was on; the
+##   oldest row the store still holds is reported. The ordinary export then
+##   ships them by the ordinary consent rule: a listed account whatever its
+##   rows' start, a consenting owner only inside an interval. One-run
+##   batches give exactly the entries one batch gives. Mutations: the host
+##   filter dropped (for executions, and for their children); the date
+##   filter dropped; executions journaled before runs; the batch loop
+##   stopping after its first batch.
 ##
 ## NO MOCKS: real SQLite files, the real migration ladder, the real writer
 ## statements, retention and export.
@@ -384,3 +398,167 @@ suite "extension rows, parents and the spool":
         $Stranger & ";") == "0"
       check scalar(p, "select count(*) from users where owner_uid = " &
         $Service & ";") == "1"
+
+suite "backfill":
+  test "this host's rows since a date are journaled, parents first, and ship by consent":
+    let dir = createTempDir("rqfleet_backfill_", "")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let (store, hw) = setup(dir)
+    check store.declareExtension(probeDeclaration()) == eoCreated
+    check store.ensureExtensionJournalTriggers()
+    # History from before shipping was turned on: nothing journals it.
+    var svc = execution("svc", hw, Service, 1000, profile = true)
+    svc.memoryProfileIntervalMillis = 1000
+    svc.memoryProfileSamples = @[10'u16, 20'u16]
+    # `straddle` started before the date and its execution after it: the
+    # execution is journaled, the run is not (the export copies it as the
+    # execution's parent).
+    check store.write(
+      [run("old", Service, 500), run("svc", Service, 1000),
+       run("early", Person, 1000), run("other", Stranger, 1000),
+       run("straddle", Service, 700)],
+      [execution("old", hw, Service, 500), svc,
+       execution("early", hw, Person, 1000),
+       execution("other", hw, Stranger, 1000),
+       execution("straddle", hw, Service, 900),
+       # Before the date, in a run that is backfilled: not journaled.
+       execution("straddle", hw, Service, 750)])
+    check appendStatementsAt(store.path,
+      [runEndInsertStatement(Host, "straddle", 950, 0)]).ok
+    check appendStatementsAt(store.path,
+      [runEndInsertStatement(Host, "svc", 1100, 0)]).ok
+    check store.insertExtensionRow(probeDeclaration(), ExtensionRow(
+      hostId: Host, executionId: svc.executionId,
+      columns: @["outcome", "note", "wall_millis"],
+      values: @[extText("pass"), extText("n"), extInt(5)])) == ewWritten
+    # Another host's rows, merged in, in every journaled table: that host
+    # ships its own.
+    check runSqlite(store.path, "pragma foreign_keys = off;\n" &
+      "insert into hosts values ('other-host', 1, '');\n" &
+      "insert into runs (run_id, host_id, tool, tool_version, " &
+      "invocation_kind, started_at_unix_millis, capture_completeness) " &
+      "values ('foreign', 'other-host', 't', '1', 'k', 2000, 'complete');").ok
+    var foreign = execution("foreign", hw, Service, 2000, profile = true)
+    foreign.hostId = "other-host"
+    foreign.hardwareId = none(string)
+    check appendStatementsAt(store.path, [executionInsertStatement(foreign),
+      runEndInsertStatement("other-host", "foreign", 2100, 0)]).ok
+    # The other host also has a run named like one of this host's, with an
+    # execution and a profile after the date: a backfill reaching rows by
+    # run id must still take only this host's.
+    check runSqlite(store.path, "pragma foreign_keys = off;\n" &
+      "insert into runs (run_id, host_id, tool, tool_version, " &
+      "invocation_kind, started_at_unix_millis, capture_completeness) " &
+      "values ('svc', 'other-host', 't', '1', 'k', 2000, 'complete');").ok
+    var namesake = execution("svc", hw, Service, 2000, profile = true)
+    namesake.hostId = "other-host"
+    namesake.hardwareId = none(string)
+    check appendStatementsAt(store.path,
+      [executionInsertStatement(namesake)]).ok
+    # Both of the other host's executions carry a profile.
+    check scalar(store.path, "select count(*) from execution_cpu_profiles " &
+      "where host_id = 'other-host';") == "2"
+
+    # Refused while the journal is off: there is no host to backfill for.
+    check not store.backfillJournal(800).ok
+    check scalar(store.path, "select count(*) from ship_journal;") == "0"
+
+    check store.setJournalHost(Host)
+    # The person consents from 5000, after their run.
+    check store.runStatement("insert into fleet_consent values (" &
+      $Person & ", 5000, null);")
+    # One execution per batch, so every run is a batch of its own.
+    let filled = store.backfillJournal(800, batchExecutions = 1)
+    check filled.ok
+    checkpoint filled.detail
+    # Every row of this host started at or after 800, in every journaled
+    # table (3 runs, 1 run end, 4 executions, a cpu and a memory profile,
+    # an extension row), and nothing of another host or from before: not
+    # `straddle`'s run nor its end record.
+    check filled.entries == 11
+    check scalar(store.path, "select group_concat(table_name, ',') from " &
+      "ship_journal j join executions e on e.execution_id = j.row_id " &
+      "and e.host_id = j.host_id where e.run_id = 'straddle';") ==
+      "executions"
+    check scalar(store.path, "select count(*) from ship_journal where " &
+      "row_id = 'straddle';") == "0"
+    check scalar(store.path, "select group_concat(table_name, ',') from " &
+      "(select distinct table_name from ship_journal order by " &
+      "table_name);") == "execution_cpu_profiles," &
+      "execution_memory_profiles,executions," &
+      extensionTableName("fleetx_probe") & ",run_ends,runs"
+    check scalar(store.path, "select count(*) from ship_journal where " &
+      "host_id <> " & encodeText(Host) & " or started_at_unix_millis < " &
+      "800;") == "0"
+    check scalar(store.path, "select count(*) from ship_journal where " &
+      "row_id in ('old', 'foreign') or row_id = " &
+      encodeText(foreign.executionId) & ";") == "0"
+    check filled.oldestStartedAtUnixMillis == some(500'i64)
+    # Parents before children, across windows: each run before its end and
+    # its executions, each execution before its profiles and extension row.
+    check scalar(store.path, "select count(*) from ship_journal c join " &
+      "executions e on e.host_id = c.host_id and e.execution_id = " &
+      "c.row_id join ship_journal p on p.table_name = 'runs' and " &
+      "p.row_id = e.run_id where c.table_name = 'executions' and " &
+      "p.seq > c.seq;") == "0"
+    check scalar(store.path, "select count(*) from ship_journal c join " &
+      "ship_journal p on p.row_id = c.row_id and p.table_name = 'runs' " &
+      "where c.table_name = 'run_ends' and p.seq > c.seq;") == "0"
+    check scalar(store.path, "select count(*) from ship_journal c join " &
+      "ship_journal p on p.row_id = c.row_id and p.table_name = " &
+      "'executions' where c.table_name not in ('runs', 'run_ends', " &
+      "'executions') and p.seq > c.seq;") == "0"
+
+    # The ordinary export ships them under the ordinary consent rule: the
+    # listed account whatever its rows' start, the person only inside an
+    # interval (their run started before it), the stranger never.
+    let exported = store.exportSince(owners, 0, dir / "spool", 7000)
+    check exported.ok
+    checkpoint exported.detail
+    var shipped: seq[string] = @[]
+    for artifact in exported.artifacts:
+      for runId in scalar(artifact.path,
+          "select run_id from executions;").splitLines():
+        if runId.len > 0:
+          shipped.add(runId)
+    # `straddle`'s execution ships too, with its run copied as its parent.
+    check shipped.len == 2
+    check shipped.toHashSet == ["straddle", "svc"].toHashSet
+
+    # Shipping turned off again: refused, and nothing more is appended.
+    let before = scalar(store.path, "select count(*) from ship_journal;")
+    check store.setJournalHost("")
+    check not store.backfillJournal(0).ok
+    check scalar(store.path, "select count(*) from ship_journal;") == before
+
+  test "the batch bound changes the transactions, not the entries":
+    let dir = createTempDir("rqfleet_backfill_windows_", "")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let (store, hw) = setup(dir)
+    var runs: seq[RunRow] = @[]
+    var executions: seq[ExecutionRow] = @[]
+    for i in 0 ..< 7:
+      # Two share a millisecond, which no batch boundary depends on.
+      let at = 1000'i64 + int64(i div 2) * 10
+      runs.add(run("w" & $i, Service, at))
+      executions.add(execution("w" & $i, hw, Service, at))
+    check store.write(runs, executions)
+    check store.setJournalHost(Host)
+    const sorted = "select group_concat(e, ',') from (select table_name " &
+      "|| ':' || row_id as e from ship_journal order by e);"
+    let whole = store.backfillJournal(0)
+    check whole.ok
+    check whole.entries == 14   # 7 runs and 7 executions
+    let wholeEntries = scalar(store.path, sorted)
+    check store.runStatement("delete from ship_journal;")
+    # One run per batch.
+    let windowed = store.backfillJournal(0, batchExecutions = 1,
+      batchRuns = 1)
+    check windowed.ok
+    # The same entries, each exactly once.
+    check windowed.entries == whole.entries
+    check scalar(store.path, sorted) == wholeEntries

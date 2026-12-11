@@ -5,37 +5,44 @@
 ## WHAT IS GUARDED, one case per rule, each with the mutation that turns it
 ## red (recorded in the commit that adds this file):
 ##
-## * test_rqm_learned_cap_is_factor_times_max: with a largest successful
-##   peak M recorded, the next grant's cap is ⌈f × M⌉, basis `learned`, with
+## * test_rqm_learned_cap_is_factor_times_max: with three runs at one peak
+##   (so the corroborated peak P is that peak, and M too), the next grant's
+##   cap is ⌈f × P⌉, basis `learned`, with
 ##   f from the host file's `[enforcement] memoryCapFactor` (2.5 here, then
 ##   1.5 after a reload); a factor below 1.5 makes the file not parse, so the
 ##   reload is refused and the cap keeps the factor in force. Mutation: use
-##   the conservative figure instead of M (the cap then follows the 1.25 ×
-##   admission figure, not M).
+##   the conservative figure instead of P (the cap then follows the 1.25 ×
+##   admission figure, not P).
 ## * test_rqm_cap_exceeded_does_not_learn: after a cap-exceeded finish -- and
 ##   after an advisory breach of a successful one -- M is unchanged, and the
-##   breach (cap, peak, time) and the outcome are recorded. The kill leaves
-##   the conservative figure; the tree that ran on raises it to 1.25 × its
-##   peak. Mutation: apply the old doubling to a cap-exceeded finish.
-## * test_rqm_outside_oom_raises_admission_only: an `lfOomKilled` finish
-##   raises the conservative figure to 2 × max(peak, the lease's memory) and
-##   leaves M alone, even with a measured block. Mutation: fold the peak into
-##   M.
+##   breach (cap, peak, time) and the outcome are recorded. The kill is not
+##   a peak of the command and leaves the conservative figure; a tree that
+##   ran on is a peak of the command, and one such run raises nothing while
+##   a second at that level sets P and the figure to 1.25 × it (since
+##   2026-12-10: no figure from a single run). Mutation: apply the old
+##   doubling to a cap-exceeded finish.
+## * test_rqm_outside_oom_raises_admission_only: one `lfOomKilled` finish is
+##   recorded and changes nothing; a second among the last 8 finishes raises
+##   the conservative figure to 2 × max(peak, the lease's memory), and
+##   neither changes M, even with a measured block. Mutations: fold the peak
+##   into M; double on the first kill.
 ## * test_rqm_only_measured_success_raises_max: a success with no block (only
-##   `ru_maxrss` and sampling), and a failure with a block, leave M at 0; a
-##   success with a block raises it. Mutation: feed M from `ru_maxrss`.
+##   `ru_maxrss` and sampling), and a failure with a block, leave M at 0 and
+##   enter the peak window; a success with a block raises M. Mutation: feed
+##   M from `ru_maxrss`.
 ## * test_rqm_first_run_cap_is_the_free_budget: a command with no row,
 ##   granted while another lease holds H, gets cap B − H, basis `budget`; a
-##   breach of it raises the conservative figure and leaves M at 0, and its
-##   report says "not a regression". Mutation: cap the first run at the
-##   reservation.
+##   breach of it that stops the tree is a memory kill: the first is
+##   recorded and leaves M at 0, a second raises the conservative figure,
+##   and its report says "not a regression". Mutation: cap the first run at
+##   the reservation.
 ## * A sub-lease carries no cap of its own (it runs inside its parent's).
 ##
 ## The finishes are sent by the ordinary client library with chosen figures
 ## (`tests/support/rqm_daemon.nim` says why that is a real client). No mocks.
 
 when defined(posix):
-  import std/[options, os, strutils, unittest]
+  import std/[json, options, os, strutils, unittest]
 
   import runquota_client
   import runquota_core
@@ -146,8 +153,9 @@ when defined(posix):
         peakBytes = cap.capBytes, capBlock = breach)
       let row = client.learnedRow("first-run")
       check row.figure("max_observed_peak_bytes") == 0'u64
-      # 2 × max(the peak, the lease's memory): the next run waits for room.
-      check row.figure("conservative_memory_bytes") == 2'u64 * cap.capBytes
+      # One kill is recorded only: the host may have been short for
+      # reasons of its own.
+      check row.figure("conservative_memory_bytes") == 0'u64
       check row.figure("last_breach_cap_bytes") == cap.capBytes
       check row.figure("last_breach_peak_bytes") == cap.capBytes
       check row.figure("last_breach_unix_millis") > 0'u64
@@ -162,6 +170,17 @@ when defined(posix):
         "to other work;" in report
       check "This is not a regression." in report
       check "memory regression" notin report
+      # A second kill at the free budget among the last 8 finishes:
+      # 2 × max(the larger kill's peak, the lease's memory), so the next
+      # run waits for room.
+      var second = session.grantOf("first-run", 1'u64 * GiB)
+      check second.memoryCap.basis == mcbBudget
+      check second.memoryCap.capBytes == cap.capBytes
+      second.finishWith(capExceeded(killedBySignal(9'u32)),
+        peakBytes = cap.capBytes,
+        capBlock = measured(cap.capBytes, cap.capBytes, mcbBudget))
+      check client.learnedRow("first-run").figure(
+        "conservative_memory_bytes") == 2'u64 * cap.capBytes
       other.release()
       session.closeSession()
 
@@ -196,11 +215,14 @@ when defined(posix):
         var client = connectDefault()
         defer: client.close()
         var session = client.registerSession(SessionName, "0")
-        var lease = session.grantOf("huge-peak")
         let peak = (1'u64 shl 63) + 5'u64
-        lease.finishWith(succeeded(), peakBytes = peak,
-          capBlock = measured(lease.memoryCap.capBytes, peak,
-            lease.memoryCap.basis))
+        # Three runs, so the window corroborates the peak and the
+        # admission figure is computed from it.
+        for _ in 1 .. 3:
+          var lease = session.grantOf("huge-peak")
+          lease.finishWith(succeeded(), peakBytes = peak,
+            capBlock = measured(lease.memoryCap.capBytes, peak,
+              lease.memoryCap.basis))
         let row = client.learnedRow("huge-peak")
         check row.figure("max_observed_peak_bytes") == uint64(high(int64))
         session.closeSession()
@@ -214,6 +236,7 @@ when defined(posix):
       check not row.isNil
       check row.figure("max_observed_peak_bytes") == uint64(high(int64))
       check row.figure("conservative_memory_bytes") == uint64(high(int64))
+      check row.figure("corroborated_peak_bytes") == uint64(high(int64))
 
     test "test_rqm_cap_exceeded_does_not_learn":
       let daemon = startRqmDaemon("rqmexc")
@@ -239,20 +262,28 @@ when defined(posix):
       check after.figure("last_breach_cap_bytes") == 2'u64 * GiB
       check after.figure("last_breach_peak_bytes") == peak
       check after.figure("last_breach_unix_millis") > 0'u64
-      # The next cap is still 2 × the old maximum.
+      # The next cap is still 2 × the corroborated peak.
       var again = session.grantOf("regress")
       check again.memoryCap.capBytes == 2'u64 * GiB
       # A success that passed its cap without being killed (advisory, or a
-      # warning under warn-first) leaves M, but admission charges what it
-      # used: 1.25 × its peak.
+      # warning under warn-first) leaves M. It ran to its end, so its peak
+      # enters the window: one such run raises nothing, a second at that
+      # level sets P, and admission charges 1.25 × it.
       again.finishWith(succeeded(), peakBytes = 3'u64 * GiB,
         capBlock = measured(2'u64 * GiB, 3'u64 * GiB, mcbLearned,
           exceededAdvisory = true))
       let advisory = client.learnedRow("regress")
-      check advisory.figure("conservative_memory_bytes") ==
-        max(conservative, 3'u64 * GiB * 5'u64 div 4'u64)
+      check advisory.figure("conservative_memory_bytes") == conservative
       check advisory.figure("max_observed_peak_bytes") == 1'u64 * GiB
       check advisory.figure("last_breach_peak_bytes") == 3'u64 * GiB
+      var third = session.grantOf("regress")
+      third.finishWith(succeeded(), peakBytes = 3'u64 * GiB,
+        capBlock = measured(2'u64 * GiB, 3'u64 * GiB, mcbLearned,
+          exceededAdvisory = true))
+      let corroborated = client.learnedRow("regress")
+      check corroborated.figure("conservative_memory_bytes") ==
+        3'u64 * GiB * 5'u64 div 4'u64
+      check corroborated.figure("max_observed_peak_bytes") == 1'u64 * GiB
       session.closeSession()
 
     test "test_rqm_outside_oom_raises_admission_only":
@@ -268,7 +299,18 @@ when defined(posix):
       let peak = 1'u64 * GiB + 512'u64 * MiB
       lease.finishWith(oomKilled(killedBySignal(9'u32)), peakBytes = peak,
         capBlock = measured(2'u64 * GiB, peak, mcbLearned))
-      let row = client.learnedRow("host-oom")
+      var row = client.learnedRow("host-oom")
+      # One kill: recorded, nothing raised.
+      check row.figure("conservative_memory_bytes") ==
+        1'u64 * GiB * 5'u64 div 4'u64
+      check row.figure("last_outcome") == uint64(ord(lfOomKilled))
+      # A second among the last 8 finishes: 2 × max(the larger kill's
+      # peak, the lease's memory).
+      var second = session.grantOf("host-oom", 1'u64 * GiB)
+      second.finishWith(oomKilled(killedBySignal(9'u32)),
+        peakBytes = 1'u64 * GiB,
+        capBlock = measured(2'u64 * GiB, 1'u64 * GiB, mcbLearned))
+      row = client.learnedRow("host-oom")
       check row.figure("conservative_memory_bytes") == 2'u64 * peak
       check row.figure("max_observed_peak_bytes") == 1'u64 * GiB
       check row.figure("last_breach_unix_millis") == 0'u64
@@ -280,13 +322,15 @@ when defined(posix):
       var client = connectDefault()
       defer: client.close()
       var session = client.registerSession(SessionName, "0")
-      # A success measured only by sampling and `ru_maxrss`: admission
-      # learns, the cap's maximum does not.
+      # A success measured only by sampling and `ru_maxrss`: its peak
+      # enters the window admission is computed from, the cap's maximum
+      # does not move.
       var unmeasured = session.grantOf("measured")
       unmeasured.finishWith(succeeded(), peakBytes = 3'u64 * GiB,
         maxRssBytes = 3'u64 * GiB)
       var row = client.learnedRow("measured")
-      check row.figure("conservative_memory_bytes") >= 3'u64 * GiB
+      check row["peak_window"].len == 1
+      check uint64(row["peak_window"][0].getBiggestInt()) == 3'u64 * GiB
       check row.figure("max_observed_peak_bytes") == 0'u64
       # A failure with a block is not a measurement of what success needs.
       var failing = session.grantOf("measured")

@@ -1,15 +1,14 @@
-## The hub's host registry and its record of the artifacts it received
-## (Fleet-Store § The hub's ingest, steps 1, 2 and 4; FS-9).
+## The hub's host registry and its record of the artifacts it received.
 ##
 ## WHO MAY SHIP. The operator issues each host a token with
 ## `runquota-hubd hosts add <fleet-name> --host-id ID` (`addHost`). The host
 ## id is bound when the token is issued, taken from that host's
 ## `runquota status --json`, so a token stolen before its host's first ship
-## binds nothing the thief chose (G4). A token is 32 random bytes from the
+## binds nothing the thief chose. A token is 32 random bytes from the
 ## operating system; the registry keeps its SHA-256 only, and a request's
 ## bearer is hashed and compared with those in the hub's memory, so the
 ## token's text never reaches ClickHouse, not even as a query parameter
-## (which ClickHouse logs, G15).
+## (which ClickHouse logs).
 ##
 ## A fleet name is issued once. A host id is bound to one fleet name, and
 ## stays taken after a rebind (`rebindHost`, for a reinstalled host), so the
@@ -19,19 +18,20 @@
 ## received, with its outcome. Two admission rules are computed from it
 ## (`admit`), never kept as counters that could drift from it:
 ##
-## * the DAILY ALLOWANCE (G5): the decompressed bytes of the artifacts
-##   accepted during the current UTC day, plus this one's, may not pass the
-##   host's allowance, 2 GiB unless the registry sets another. Over it the
-##   artifact is refused `refused-host-quota`. Refused artifacts inserted
-##   nothing, so they do not count.
-## * the MINIMUM FORMAT (G19): an artifact in an older schema version than
+## * the DAILY ALLOWANCE, so one host cannot fill the store: the
+##   decompressed bytes of the artifacts accepted during the current UTC
+##   day, plus this one's, may not pass the host's allowance, 2 GiB unless
+##   the registry sets another. Over it the artifact is refused
+##   `refused-host-quota`. Refused artifacts inserted nothing, so they do
+##   not count.
+## * the MINIMUM FORMAT: an artifact in an older schema version than
 ##   the newest one this host had accepted is refused
 ##   `refused-format-downgrade`, so a host cannot step back under a later
 ##   format's controls.
 ##
 ## Both read and write only this host's rows, and ingest is serialized for
-## the whole hub (§ Inserting by the lattice, "One writer"), so the sum read
-## before an insert is still the sum when the batch is recorded.
+## the whole hub (ONE WRITER in `ingest`), so the sum read before an insert
+## is still the sum when the batch is recorded.
 ##
 ## Registry rows are versioned (`ReplacingMergeTree(version)`) and read with
 ## `FINAL`, so a rebind replaces the row it updates.
@@ -95,7 +95,8 @@ type
     hostId*: string
     receivedAtUnixMillis*: int64
     digest*: string
-      ## The artifact's SHA-256, which a refusal names (G15).
+      ## The artifact's SHA-256, which the stored record keeps in place of
+      ## anything the artifact holds.
     artifactBytes*: int64
       ## Decompressed.
     formatVersion*: int64

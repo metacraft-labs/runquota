@@ -268,8 +268,9 @@ proc finishMemoryCap*(completion: ProcessCompletion;
   if resolution.warnBytes > 0'u64:
     # WARN FIRST. The enforced figure is the kill figure: a tree killed or
     # refused an allocation there took memory promised to others, which is
-    # a breach of the budget (the daemon raises the admission figure, as
-    # for any `budget` breach). Short of that, the block names the warning
+    # a breach of the budget (the daemon counts a tree killed or held there
+    # as a memory kill, and the peak of one that ended on its own as a run
+    # of the command). Short of that, the block names the warning
     # cap and flags a tree that passed it, so the daemon records the
     # breach and does not learn the peak as the command's new size.
     # `capExceeded` counts too: the macOS poll can see the tree past K and
@@ -326,22 +327,43 @@ proc provenanceText*(grant: GrantMemoryCap): string =
        " by session `" & grant.previousMaxSession & "`" else: "") & ")"
 
 proc learnedText(grant: GrantMemoryCap): string =
-  ## How a `learned` cap was derived: "2 × the largest successful peak, 1.0
-  ## GiB (recorded ...)", or, where the floor raised it, "the 1.0 GiB floor
-  ## (2 × the largest successful peak, 65.3 MiB (...), is less)". Saying "2 ×"
-  ## of a cap the floor set would contradict its own figures.
-  let product = grant.previousMaxBytes * uint64(grant.factorMilli)
+  ## How a `learned` cap was derived. Since 2026-12-10 the daemon computes it
+  ## from the command's corroborated peak P (the second-largest peak of its
+  ## last runs): "2 × the corroborated peak P, 1.0 GiB (the second-largest
+  ## of the last runs); the largest successful peak was 3.0 GiB (recorded
+  ## ...)", or, where the 1 GiB floor raised it above f × P, "the 1.0 GiB
+  ## floor (2 × the corroborated peak P, 65.0 MiB (...), is less); ...".
+  ## The floor is tested against the figure the cap was computed from: a
+  ## cap the floor set is never described as "2 ×" a much smaller peak.
+  ## The largest successful peak M is still named, with where it came from,
+  ## since it is what `runquota expect-growth` reports.
+  ##
+  ## A grant with no P comes from a daemon below `CorroboratedPeakMinor`,
+  ## which computed the cap from M; it is described that way.
+  let usesP = grant.corroboratedPeakBytes > 0'u64
+  let basisPeak = if usesP: grant.corroboratedPeakBytes
+                  else: grant.previousMaxBytes
+  let product = basisPeak * uint64(grant.factorMilli)
   let scaled = product div 1000'u64 +
     (if product mod 1000'u64 != 0'u64: 1'u64 else: 0'u64)
-  let fromPeak = factorText(grant.factorMilli) &
-    " × the largest successful peak, " &
-    formatBinaryBytes(grant.previousMaxBytes) & provenanceText(grant)
+  let fromPeak =
+    if usesP:
+      factorText(grant.factorMilli) & " × the corroborated peak P, " &
+        formatBinaryBytes(basisPeak) & " (the second-largest of the last runs)"
+    else:
+      factorText(grant.factorMilli) & " × the largest successful peak, " &
+        formatBinaryBytes(basisPeak) & provenanceText(grant)
+  let largest =
+    if usesP and grant.previousMaxBytes > 0'u64:
+      "; the largest successful peak was " &
+        formatBinaryBytes(grant.previousMaxBytes) & provenanceText(grant)
+    else: ""
   if grant.capBytes == MinLearnedMemoryCapBytes and
       scaled < MinLearnedMemoryCapBytes:
     "the " & formatBinaryBytes(MinLearnedMemoryCapBytes) & " floor (" &
-      fromPeak & ", is less)"
+      fromPeak & ", is less)" & largest
   else:
-    fromPeak
+    fromPeak & largest
 
 proc memoryCapReport*(command, commandStatsId: string; grant: GrantMemoryCap;
                       finishBlock: FinishMemoryCap; killed: bool;
@@ -479,3 +501,74 @@ proc memoryCapReport*(command, commandStatsId: string; grant: GrantMemoryCap;
     "  Otherwise it is a memory regression: report it to the project that " &
     "owns\n" &
     "  this command.\n"
+
+type
+  DeclarationMismatch* = enum
+    ## How a declared expected peak D compares with the command's
+    ## corroborated peak P (`declarationMismatch`).
+    dmNone
+      ## They agree well enough, or either figure is missing.
+    dmUnderDeclared
+      ## P > 1.5 × D and P − D ≥ 512 MiB: the command's recent runs use
+      ## half again what it declares, so admission at D overcommits the
+      ## host.
+    dmOverDeclared
+      ## D > 3 × P and D − P ≥ 2 GiB: the declaration holds at least three
+      ## times what recent runs use, and at least 2 GiB of it, back from
+      ## other work.
+
+const
+  UnderDeclaredFloorBytes* = 512'u64 * 1024'u64 * 1024'u64
+    ## The least P − D an under-declaration is said for.
+  OverDeclaredFloorBytes* = 2'u64 * 1024'u64 * 1024'u64 * 1024'u64
+    ## The least D − P an over-declaration is said for.
+
+proc declarationMismatch*(expectedBytes,
+                          corroboratedBytes: uint64): DeclarationMismatch =
+  ## Whether a declared expected peak (D, `--expect-mem`) disagrees with
+  ## the command's corroborated peak (P, carried by the grant), in either
+  ## direction. Both rest on P, which is defined only once three runs of
+  ## the command agree, so neither is ever said on the strength of one run;
+  ## with no P (0) or no D (0), nothing is. The byte floors keep small
+  ## commands quiet: a 100 MiB tool declared at 1 GiB wastes nothing worth
+  ## a line. The ratios are compared in integers, without a product that
+  ## could overflow.
+  let d = expectedBytes
+  let p = corroboratedBytes
+  if d == 0'u64 or p == 0'u64:
+    return dmNone
+  # P > 1.5 × D  <=>  2 × (P − D) > D  <=>  P − D > D div 2 (for an odd D,
+  # 2 × (P − D) > 2k + 1 holds exactly when P − D > k).
+  if p > d:
+    let over = p - d
+    if over > d div 2'u64 and over >= UnderDeclaredFloorBytes:
+      return dmUnderDeclared
+  # D > 3 × P  <=>  D div 3 > P, or D div 3 == P with a remainder.
+  if d > p:
+    let ratioPassed = d div 3'u64 > p or
+      (d div 3'u64 == p and d mod 3'u64 != 0'u64)
+    if ratioPassed and d - p >= OverDeclaredFloorBytes:
+      return dmOverDeclared
+  dmNone
+
+proc declarationMismatchLine*(commandStatsId: string; expectedBytes,
+                              corroboratedBytes: uint64): string =
+  ## The one line a launcher prints before the command starts when its
+  ## declared expected peak disagrees with the corroborated peak
+  ## (`declarationMismatch`); "" when it does not. Admission is unchanged
+  ## either way: the declaration still sizes the run.
+  let expected = formatBinaryBytes(expectedBytes)
+  let corroborated = formatBinaryBytes(corroboratedBytes)
+  case declarationMismatch(expectedBytes, corroboratedBytes)
+  of dmNone: ""
+  of dmUnderDeclared:
+    "under-declared: " & commandStatsId & " is expected to peak at " &
+      expected & ", but its recent runs peak at " & corroborated &
+      " (the second-largest of its last runs); admitting it at " &
+      expected & " overcommits the host. Raise the expected peak."
+  of dmOverDeclared:
+    "over-declared: " & commandStatsId & " is expected to peak at " &
+      expected & ", but its recent runs peak at " & corroborated &
+      " (the second-largest of its last runs); the declaration holds " &
+      formatBinaryBytes(expectedBytes - corroboratedBytes) &
+      " back from other work. Lower the expected peak."

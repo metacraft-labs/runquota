@@ -1,11 +1,11 @@
 ## Rows between SQLite files the hub trusts and the fleet store in
 ## ClickHouse, value for value.
 ##
-## The hub's ingest is a merge (Fleet-Store § Inserting by the lattice): the
-## rows it holds for an artifact's keys go into a staging store, the
-## observation-store library merges the artifact into it, and what the merge
-## added goes back to ClickHouse. Every value must therefore come back as
-## SQLite would compare it: the same storage class and the same bytes.
+## The hub's ingest is a merge: the rows it holds for an artifact's keys go
+## into a staging store, the observation-store library merges the artifact
+## into it, and what the merge added goes back to ClickHouse. Every value
+## must therefore come back as SQLite would compare it: the same storage
+## class and the same bytes.
 ##
 ## ONLY TRUSTED FILES. The SQLite side is always a file the hub wrote (a
 ## staging store, a normalized copy of an artifact), never a host's file
@@ -26,7 +26,8 @@
 ##   Strings become blobs in a column SQLite declares `blob`, text
 ##   otherwise.
 ## * Keys the hub asks for travel as an external data table, outside the
-##   query text (G3).
+##   query text, so no shipped value lands in ClickHouse's query log
+##   (which keeps the text, and the parameters, of every query).
 
 import std/[strutils]
 
@@ -54,10 +55,25 @@ type
     count*: int
 
 proc baseType(chType: string): string =
-  if chType.startsWith("Nullable(") and chType.endsWith(")"):
-    chType["Nullable(".len ..< chType.len - 1]
-  else:
-    chType
+  ## The type a value is written as: without `Nullable(...)` and
+  ## `LowCardinality(...)`, which change how ClickHouse stores a column but
+  ## not how `RowBinary` carries its value.
+  result = chType
+  for wrapper in ["Nullable(", "LowCardinality(", "Nullable("]:
+    if result.startsWith(wrapper) and result.endsWith(")"):
+      result = result[wrapper.len ..< result.len - 1]
+
+proc fixedLength(base: string): int =
+  ## N for `FixedString(N)`; 0 for any other type.
+  if base.startsWith("FixedString(") and base.endsWith(")"):
+    try:
+      return parseInt(base["FixedString(".len ..< base.len - 1])
+    except ValueError:
+      return 0
+  0
+
+proc isText(base: string): bool =
+  base == "String" or base.fixedLength > 0
 
 proc isNullable(column: HubColumn): bool =
   column.chType.startsWith("Nullable(")
@@ -65,7 +81,7 @@ proc isNullable(column: HubColumn): bool =
 proc sqliteColumns*(table: HubTable): seq[HubColumn] =
   ## The table's columns that SQLite has.
   for c in table.columns:
-    if not c.hubOnly:
+    if not c.hubOnly and c.isStored:
       result.add(c)
 
 proc columnOf(table: HubTable; name: string): HubColumn =
@@ -92,8 +108,9 @@ proc decodeValue(encoded: string; column: HubColumn; table: string): SqlValue =
   if encoded.len == 0:
     raise newException(TransferError, "an unreadable value in " & where)
   let body = encoded[1 .. ^1]
+  let base = column.chType.baseType
   try:
-    case column.chType.baseType
+    case (if base.isText: "String" else: base)
     of "Int64":
       if encoded[0] != 'i':
         raise newException(TransferError, "not an integer in " & where)
@@ -141,7 +158,7 @@ proc putValue(w: var RowBinaryWriter; value: SqlValue; column: HubColumn) =
     of svNull: false
     of svInt: base == "Int64"
     of svFloat: base == "Float64"
-    of svText, svBlob: base == "String"
+    of svText, svBlob: base.isText
   if not fits:
     raise newException(TransferError, (if value.kind == svNull: "NULL"
       else: "a " & $value.kind & " value") & " in " & column.name & ", " &
@@ -153,7 +170,16 @@ proc putValue(w: var RowBinaryWriter; value: SqlValue; column: HubColumn) =
   of svFloat:
     w.putFloat64(value.floatValue)
   of svText, svBlob:
-    w.putString(value.bytes)
+    let fixed = base.fixedLength
+    if fixed == 0:
+      w.putString(value.bytes)
+    elif value.bytes.len != fixed:
+      # `FixedString` pads a shorter value with zero bytes: a malformed id
+      # would be stored as another id. Refused instead.
+      raise newException(TransferError, "a value of " & $value.bytes.len &
+        " bytes in " & column.name & ", " & base)
+    else:
+      w.putRaw(value.bytes)
 
 proc readSqliteRows*(sqlitePath: string; table: HubTable;
                      filter = ""): HubRows =
@@ -199,11 +225,14 @@ proc encodeRows*(rows: HubRows; hubValues: openArray[(string, string)] = []):
   ## before inserting any.
   result = EncodedRows(table: rows.table.name, count: rows.rows.len)
   for c in rows.table.columns:
-    result.columns.add(c.name)
+    if c.isStored:
+      result.columns.add(c.name)
   var w: RowBinaryWriter
   for row in rows.rows:
     var i = 0
     for c in rows.table.columns:
+      if not c.isStored:
+        continue
       if c.hubOnly:
         var found = false
         for (name, value) in hubValues:

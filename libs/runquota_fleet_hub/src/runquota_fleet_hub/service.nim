@@ -1,25 +1,24 @@
 ## The hub's HTTP surface as plain procedures: what `runquota-hubd` answers
 ## to `POST /v1/ingest`, `GET /v1/formats`, `GET /metrics` and the read
-## routes `GET /v1/stats/top` and `GET /v1/stats/export` (§ The read API)
-## (Fleet-Store § The hub's ingest, "The wire contract"; § Grafana
-## dashboards, the hub's metrics). The HTTP server around them only moves
-## headers and bodies, so everything a host can send is tested here against
-## a real ClickHouse, without a socket.
+## routes `GET /v1/stats/top` and `GET /v1/stats/export`. The HTTP server
+## around them only moves headers and bodies, so everything a host can send
+## is tested here against a real ClickHouse, without a socket.
 ##
 ## ONE WRITER. `handleIngest` takes the service `var` and runs to the end:
-## the caller runs one at a time for the whole hub (§ Inserting by the
-## lattice, "One writer"). `runquota-hubd` calls it from its one event loop,
-## which never runs two handlers at once.
+## the caller runs one at a time for the whole hub (why: ONE WRITER in
+## `ingest`). `runquota-hubd` calls it from its one event loop, which never
+## runs two handlers at once.
 ##
 ## WHAT IS RECORDED. Every artifact from an authenticated host is recorded
 ## in `ingest_batches` with its outcome, refused or accepted, except when
 ## the hub itself failed (`503 failed`), which is not the artifact's fault.
 ## A request without a known token is counted in `/metrics` by reason only:
-## no host is known, and nothing it sent is kept (G15).
+## no host is known, and nothing it sent is kept, so an
+## unauthenticated sender cannot make the hub store or log its bytes.
 ##
 ## WHAT IS LOGGED. Nothing here logs. A refusal's detail goes back to the
 ## host that shipped the artifact and may name ids; the hub stores only the
-## reason and the digest (G15).
+## reason and the digest, never the detail.
 
 import std/[algorithm, json, monotimes, options, os, strutils, tables,
   tempfiles, times]
@@ -36,7 +35,7 @@ import ./zstd
 
 const
   maxCompressedBytes* = 64'i64 * 1024 * 1024
-    ## The compressed limit (§ The hub's ingest, step 2).
+    ## The compressed limit of a request body.
   unauthenticatedRefusal* = "refused-unauthenticated"
   tooLargeRefusal* = $arTooLarge
   malformedRefusal* = $arMalformed
