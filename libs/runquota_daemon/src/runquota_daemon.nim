@@ -4720,6 +4720,12 @@ proc observationsJson(daemon: RunQuotaDaemon): string =
     # particular `verifying`, the window after the endpoint is bound and
     # before the store's open-time check has returned.
     "\"store_status\":" & jsonEscape($daemon.observationStore.status) & "," &
+    # AND THE STORE'S OWN WORDS FOR IT: which file, which write, which
+    # check. Printed once at startup otherwise, so a store that degraded
+    # mid-run -- a failed write, or the Windows narrowing pass -- said why
+    # nowhere a caller could ask.
+    "\"store_report\":" &
+      jsonEscape(observationStoreReport(daemon.observationStore)) & "," &
     "\"write_stats_disabled\":" & $(daemon.config.writeStatsDisabled) & "," &
     "\"fleet\":" & daemon.fleetJson() & "," &
     "\"accepted\":" & $daemon.observationsAccepted & "," &

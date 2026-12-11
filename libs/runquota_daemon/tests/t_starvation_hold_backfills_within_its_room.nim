@@ -301,3 +301,20 @@ when defined(linux):
       check daemon.leases[big].state == leaseStateQueued
       check daemon.leases[light].state == leaseStateGranted
       removeDir(root)
+
+when not defined(linux):
+  # A file with no case here would print nothing and exit 0, which the
+  # runner refuses (scripts/test_case_verdict.sh): it reports one skipped
+  # case carrying its capability record instead.
+  #
+  # THE RULE IS NOT LINUX-ONLY; THIS FIXTURE IS. The hold and its backfill
+  # room (`tryPromoteQueued`) are the same code on every platform, but the
+  # cases above steer host memory through a scratch `/proc/meminfo`
+  # (`RUNQUOTA_PROC_ROOT`), which only the Linux reader honours: elsewhere
+  # the daemon samples the real host (`sampleHostMemory`), and a runner
+  # without ~106 GiB available would pass the requests over for host
+  # memory, not for the rule under test.
+  import ../../../tests/support/reasoned_skip
+  platformUnavailable(
+    "t_starvation_hold_backfills_within_its_room", "Linux",
+    "the admission rule is platform-neutral, but these cases set host memory through a scratch directory laid out as /proc (RUNQUOTA_PROC_ROOT), the Linux reader's test hook; elsewhere the real host's memory would decide the grants")
