@@ -21,16 +21,37 @@
 ##   (measured 2026-12-11); a distribution's `curl` built with a CA
 ##   directory would consult it. Mutations: `--capath` dropped; `--noproxy`
 ##   dropped; the URL before the options.
+## * curl's output is read to its end (`readToEnd`), not to the first
+##   short read: the body and the status line `--write-out` prints after it
+##   can arrive in two reads, and stopping at the first dropped the status
+##   on Windows (the hub had the artifact; the shipper recorded "no
+##   status"). Here a stream that hands out five bytes a read stands in
+##   for the pipe.
+##   Mutation: `readToEnd` as `readAll`, which stops at a short read.
 ## * Apple's `/usr/bin/curl` is refused for a pinned request on macOS only,
 ##   and only when pinning (`pinnedCurlRefusal`). Mutation: the check
 ##   dropped.
 ##
-## NO MOCKS: the module's own procedures.
+## NO MOCKS but one stand-in: the module's own procedures, and for
+## `readToEnd` a stream that hands out five bytes a read. That is the
+## behaviour of a Windows pipe that this host cannot produce, since POSIX
+## process streams read with fread. A control shows the stream does
+## trickle: `streams.readAll` stops at its first short read.
 
-import std/[options, strutils, unittest]
+import std/[options, streams, strutils, unittest]
 
 import runquota_cli_support/fleet_http
 import runquota_cli_support/fleet_ship
+
+type TrickleStream = ref object of StreamObj
+  ## Hands out at most `step` bytes a read, as a pipe does when the writer
+  ## has written only that much so far.
+  source: Stream
+  step: int
+
+proc trickleReadData(s: Stream; buffer: pointer; bufLen: int): int =
+  let t = TrickleStream(s)
+  t.source.readData(buffer, min(bufLen, t.step))
 
 suite "fleet ship rules":
   test "the backoff doubles from 5 minutes to an hour":
@@ -100,3 +121,22 @@ suite "fleet ship rules":
     check pinnedCurlRefusal("/usr/bin/curl", "", onMacos = true) == ""
     check pinnedCurlRefusal("/usr/bin/curl", "/etc/ca.pem",
       onMacos = false) == ""
+
+  test "a stream is read to its end, not to its first short read":
+    # A Windows pipe answers ReadFile with whatever has arrived, so curl's
+    # body and its status line come back in separate short reads. POSIX
+    # process streams use fread, which fills the buffer or reaches the
+    # end, so a real child cannot show it here; a stream that hands out
+    # at most a few bytes a read does, every time.
+    var source = newStringStream("first" & "second")
+    var trickle = TrickleStream(source: source, step: 5)
+    trickle.readDataImpl = trickleReadData
+    trickle.atEndImpl = proc (s: Stream): bool = TrickleStream(s).source.atEnd
+    check readToEnd(trickle) == "firstsecond"
+    # The control: streams.readAll stops at the first short read, which is
+    # the failure this guards against, so the stream really does trickle.
+    var control = TrickleStream(source: newStringStream("first" & "second"),
+      step: 5)
+    control.readDataImpl = trickleReadData
+    control.atEndImpl = proc (s: Stream): bool = TrickleStream(s).source.atEnd
+    check control.readAll() == "first"

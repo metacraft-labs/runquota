@@ -101,6 +101,20 @@ proc curlArguments*(url: string; timeoutSeconds: int; caFile = "";
     result.add(["--request", "POST", "--data-binary", "@" & bodyFile])
   result.add(["--", url])
 
+proc readToEnd*(s: Stream): string =
+  ## Everything `s` yields until its end. Not `streams.readAll`, which stops
+  ## at the first read shorter than its buffer: on a pipe that is not the
+  ## end, and curl's body and the status line `--write-out` prints after it
+  ## can arrive in two reads (they did, on Windows).
+  var buffer: array[4096, char]
+  while true:
+    let n = s.readData(addr buffer[0], buffer.len)
+    if n <= 0:
+      break
+    let at = result.len
+    result.setLen(at + n)
+    copyMem(addr result[at], addr buffer[0], n)
+
 proc pinnedCurlRefusal*(curl, caFile: string; onMacos: bool): string =
   ## Why `curl` (resolved, symbolic links followed) cannot make a pinned
   ## request, or "": on macOS, Apple's `/usr/bin/curl` falls back to the
@@ -173,8 +187,8 @@ proc fleetRequest*(url: string; headers: openArray[string];
     # curl's own messages go to stderr and never into the body. They are
     # short (`--silent --show-error`), so reading stdout first cannot fill
     # the stderr pipe.
-    let output = process.outputStream.readAll()
-    let messages = process.errorStream.readAll()
+    let output = readToEnd(process.outputStream)
+    let messages = readToEnd(process.errorStream)
     let code = process.waitForExit()
     let at = output.rfind(statusMarker)
     if code != 0:
