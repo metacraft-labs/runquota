@@ -37,7 +37,7 @@
 ## shared host's load.
 
 import private_broker_owner
-import std/[os, osproc, streams, strutils, unittest]
+import std/[json, os, osproc, streams, strutils, times, unittest]
 
 from runquota_ipc import endpointDirectoryPermissions
 import runquota_cli_support
@@ -54,6 +54,7 @@ const
   MiB = 1024'u64 * 1024'u64
   CacheKey = "m13b-cache-control-key"
   ObservedPeakBytes = 512'u64 * MiB
+  CorroboratingRuns = 3
 
 proc scratchRoot(name: string): string =
   result = getTempDir() / ("rq-c-" & $getCurrentProcessId() & "-" & name)
@@ -130,8 +131,38 @@ proc completeCorroboratedExecutions(client: var RunQuotaClient;
   ## Three executions at the same peak: a learned admission figure needs
   ## three runs of the command to agree (the second-largest peak of its
   ## recent runs), so the learned fallback below is in play only then.
-  for _ in 1 .. 3:
+  for _ in 1 .. CorroboratingRuns:
     completeOneExecution(client, statsKey, peakBytes)
+
+proc publicationsSettled(client: var RunQuotaClient; finishes: int;
+                         timeoutMs: int): bool =
+  ## EVERY PUBLICATION THE FINISHES ASKED FOR HAS LANDED. The publisher
+  ## coalesces only a key that is still pending when it is dirtied again, so
+  ## finishes that arrive while it is publishing an earlier one dirty the
+  ## key anew, and that later publication rewrites the entry whenever it
+  ## lands. One finish asked for one publication; three can ask for two,
+  ## and the entry is resident after the first. Emptying the table before
+  ## the second has landed lets the daemon publish the key back into it
+  ## (CI, macOS arm64, PR #57: "emptied: esTable"), which is the daemon
+  ## doing its job and not the state this control is about. So the
+  ## resident/emptied comparison starts only once the daemon's own counters
+  ## say nothing is left to publish: every request was either coalesced
+  ## into another, dropped, or published. `inspectionJson` does not flush
+  ## the writer, so reading the counters does not change them.
+  let deadline = epochTime() + float(timeoutMs) / 1000.0
+  while true:
+    let publication = parseJson(client.inspectionJson("observations"))[
+      "observations"]["aggregate_publication"]
+    let requested = publication["requested"].getInt()
+    if requested >= finishes and
+        publication["published"].getInt() +
+          publication["coalesced"].getInt() +
+          publication["dropped"].getInt() >= requested:
+      return true
+    if epochTime() >= deadline:
+      echo "  publication not settled: " & $publication
+      return false
+    sleep(5)
 
 type StoreGateAnswers = object
   ## THE STORE GATES, as the query interface stated them: a resource distribution over a
@@ -260,6 +291,10 @@ suite "stats_table_cache_control":
       # resident/emptied comparison. The publication suite separately tests
       # automatic publication without a setup query.
       let storeBefore = readStoreGates(client, CacheKey)
+      # ...and this settles the PUBLICATIONS: no publication the three
+      # finishes asked for may still be on its way into the table when it is
+      # emptied below (`publicationsSettled`).
+      require publicationsSettled(client, CorroboratingRuns, 10_000)
 
       # A matching slot is resident only when it carries a known estimate.
       var table = openPublishedTable()
