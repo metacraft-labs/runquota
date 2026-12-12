@@ -73,3 +73,8 @@ when defined(posix):
       check not pathExists(scene.socket)
       scene.startDaemon()
       check pathExists(scene.socket)
+else:
+  import ../support/reasoned_skip
+  platformUnavailable(
+    "t_restart_scene_stop_frees_its_endpoint", "POSIX",
+    "the scene is driven by POSIX signals and the endpoint it frees is a Unix socket path")
