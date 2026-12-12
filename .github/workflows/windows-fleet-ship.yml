@@ -14,12 +14,17 @@ name: Windows fleet shipper
 # behind (and runquota's compile gate runs there already: ci.yml,
 # windows-compile-gate).
 #
-# ON PULL REQUESTS AND BY HAND, NOT ON EVERY PUSH: Windows capacity is short,
-# and a build-and-install run takes most of an hour.
+# ON PULL REQUESTS INTO dev AND stable AND BY HAND, NOT ON EVERY PUSH:
+# Windows capacity is short, and a build-and-install run takes most of an
+# hour. No workflow runs on a pull request into `agents`: that branch is
+# gated by local checks only, and CI runs when it is promoted to dev. An
+# unfiltered `pull_request:` would run there too, so the bases are listed
+# explicitly, as in ci-reprobuild.yml and docs-pages.yml.
 
 on:
   workflow_dispatch:
   pull_request:
+    branches: [dev, stable]
     paths:
       - 'apps/**'
       - 'libs/**'
