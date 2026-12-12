@@ -15,7 +15,7 @@
 # reproducible. The
 # catalog is also locked by the flake input used by the owning Nix shell.
 # Keep this non-Nix CI pin aligned with that source constructor.
-reprobuild-packages=fa2b609faee669f0e8c6dfcd5b65cd9e360ef9cc
+reprobuild-packages=9275b5789b01d5bc8baa3de93ffff3e910968a7a
 
 # RunQuota's source-library siblings, cloned at the revisions repro.lock
 # records for them (`deps`). They are bare names on purpose: the repro engine
