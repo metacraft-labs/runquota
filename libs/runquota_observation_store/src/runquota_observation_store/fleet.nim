@@ -30,9 +30,9 @@ const
   defaultExportEntries* = 50_000
     ## ``ExportSince``'s default batch, in journal entries.
   fleetTables* = ["ship_journal", "fleet_shipping", "fleet_consent",
-                  "fleet_unshipped_pruned"]
-    ## The daemon-owned tables of schema 14. None is shipped, merged or
-    ## exported.
+                  "fleet_erasure", "fleet_unshipped_pruned"]
+    ## The daemon-owned tables of schema 14 (`fleet_erasure`: 17). None is
+    ## shipped, merged or exported as a table of its own.
   journaledSpineTables* = ["runs", "run_ends", "executions",
                            "execution_cpu_profiles",
                            "execution_memory_profiles"]
@@ -189,17 +189,32 @@ proc globMatches*(pattern, text: string): bool =
     inc p
   p == pattern.len
 
-proc ownerNamed*(owners: FleetOwners; ownerUid: int64; principal: string;
-                 name: Option[string]): bool =
-  ## Whether ``[fleet]`` names this owner: a pattern equal to its decimal
-  ## uid (POSIX) or its principal (a Windows SID), or a glob matching its
-  ## account name.
-  for pattern in owners.shareOwners & owners.agentOwners:
+proc ownerMatches(patterns: openArray[string]; ownerUid: int64;
+                  principal: string; name: Option[string]): bool =
+  ## Whether one of ``patterns`` names this owner: a pattern equal to its
+  ## decimal uid (POSIX) or its principal (a Windows SID), or a glob
+  ## matching its account name.
+  for pattern in patterns:
     if pattern == $ownerUid or pattern == principal:
       return true
     if name.isSome and globMatches(pattern, name.get):
       return true
   false
+
+proc ownerNamed*(owners: FleetOwners; ownerUid: int64; principal: string;
+                 name: Option[string]): bool =
+  ## Whether ``[fleet]`` names this owner, in either list.
+  ownerMatches(owners.shareOwners & owners.agentOwners, ownerUid,
+    principal, name)
+
+proc serviceAccountNamed*(owners: FleetOwners; ownerUid: int64;
+                          principal: string; name: Option[string]): bool =
+  ## Whether this owner is a service account whose name the ``ci`` policy
+  ## keeps: named by ``share-owners`` and NOT by ``agent-owners``. An
+  ## account in both is treated as an agent account, the side that keeps
+  ## the name redacted: a person's login names that person.
+  ownerMatches(owners.shareOwners, ownerUid, principal, name) and
+    not ownerMatches(owners.agentOwners, ownerUid, principal, name)
 
 # ---------------------------------------------------------------------------
 # The journal's switch and the extension triggers
@@ -573,6 +588,64 @@ type
       ## A lease is live but the deferral is a day old: export anyway, and
       ## it is counted.
 
+type
+  ShareState* = object
+    ## An owner's consent after `runquota fleet share on|off`.
+    ok*: bool
+    detail*: string
+      ## Why not, when ``ok`` is false.
+    sharing*: bool
+    sinceUnixMillis*: int64
+      ## The open interval's start, or 0.
+    erasurePending*: bool
+      ## An erasure is recorded and the hub has not acknowledged it.
+
+proc shareState*(store: ObservationStore; ownerUid: int64): ShareState =
+  ## ``ownerUid``'s consent as recorded. ``erasurePending`` is true while
+  ## any erasure is recorded: the hub's acknowledgement of one is what
+  ## ends it, once erasures travel to the hub.
+  let outcome = runSqlite(store.path, "select coalesce((select " &
+    "opened_at_unix_millis from fleet_consent where owner_uid = " &
+    $ownerUid & " and closed_at_unix_millis is null), 0) || '|' || " &
+    "(select count(*) from fleet_erasure where owner_uid = " & $ownerUid &
+    ");")
+  if not outcome.ok:
+    return ShareState(detail: "fleet consent unreadable: " &
+      outcome.error.strip())
+  let f = outcome.output.strip().split('|')
+  if f.len != 2:
+    return ShareState(detail: "fleet consent unreadable")
+  let since = optInt(f[0]).get(0)
+  ShareState(ok: true, sharing: since > 0, sinceUnixMillis: since,
+    erasurePending: optInt(f[1]).get(0) > 0)
+
+proc setShareConsent*(store: ObservationStore; ownerUid: int64; on: bool;
+                      nowUnixMillis: int64): ShareState =
+  ## `runquota fleet share on|off` for ``ownerUid``, which the caller took
+  ## from peer credentials. ``on`` opens an interval from now unless one is
+  ## open. ``off`` closes the open one, if any, and records the erasure of
+  ## every row of the owner that started before now, whether or not an
+  ## interval was open: what was shipped under an earlier interval is
+  ## erased too. One transaction. Never raises.
+  let sql =
+    if on:
+      "begin immediate;\ninsert into fleet_consent (owner_uid, " &
+        "opened_at_unix_millis, closed_at_unix_millis) select " & $ownerUid &
+        ", " & $nowUnixMillis & ", null where not exists (select 1 from " &
+        "fleet_consent where owner_uid = " & $ownerUid & " and " &
+        "closed_at_unix_millis is null);\ncommit;"
+    else:
+      "begin immediate;\nupdate fleet_consent set closed_at_unix_millis = " &
+        $nowUnixMillis & " where owner_uid = " & $ownerUid & " and " &
+        "closed_at_unix_millis is null;\ninsert or ignore into fleet_erasure " &
+        "(owner_uid, erased_before_unix_millis, requested_at_unix_millis) " &
+        "values (" & $ownerUid & ", " & $nowUnixMillis & ", " &
+        $nowUnixMillis & ");\ncommit;"
+  if not store.runStatement(sql):
+    return ShareState(detail: "could not record the consent: " &
+      store.lastError)
+  store.shareState(ownerUid)
+
 proc deferExport*(store: ObservationStore; leaseLive: bool;
                   nowUnixMillis: int64; decision: var FleetDeferral): string =
   ## `[fleet] defer-while-leased`, decided by the daemon at each
@@ -654,8 +727,11 @@ proc readEntries(path: string; afterSeq: int64; limit: int;
   true
 
 proc serviceOwners(path: string; owners: FleetOwners;
-                   candidates: HashSet[int64]): HashSet[int64] =
-  ## Which of ``candidates`` ``[fleet]`` names, by uid, principal or name.
+                   candidates: HashSet[int64];
+                   namedServices: var HashSet[int64]): HashSet[int64] =
+  ## Which of ``candidates`` ``[fleet]`` names, by uid, principal or name;
+  ## ``namedServices`` gets those of them whose names ``ci`` keeps
+  ## (``serviceAccountNamed``).
   if candidates.len == 0 or
       owners.shareOwners.len + owners.agentOwners.len == 0:
     return
@@ -674,10 +750,35 @@ proc serviceOwners(path: string; owners: FleetOwners;
     let name = if f[2] == "-": none(string) else: some(hexText(f[2]))
     if owners.ownerNamed(uid.get, hexText(f[1]), name):
       result.incl(uid.get)
-  # An owner with no `users` row is still named by its decimal uid.
+      if owners.serviceAccountNamed(uid.get, hexText(f[1]), name):
+        namedServices.incl(uid.get)
+  # An owner with no `users` row is still named by its decimal uid, and has
+  # no name for `ci` to keep.
   for uid in candidates:
     if uid notin seen and owners.ownerNamed(uid, $uid, none(string)):
       result.incl(uid)
+
+proc erasures(path: string): Table[int64, int64] =
+  ## Each owner's latest erasure: every row of that owner that started
+  ## before it is never exported again.
+  let outcome = runSqlite(path, "select owner_uid || '|' || " &
+    "max(erased_before_unix_millis) from fleet_erasure group by owner_uid;")
+  for line in outcome.lines:
+    let f = line.split('|')
+    if f.len == 2:
+      let owner = optInt(f[0])
+      let before = optInt(f[1])
+      if owner.isSome and before.isSome:
+        result[owner.get] = before.get
+
+proc erased(erasures: Table[int64, int64]; owner: int64;
+            startedAt: Option[int64]): bool =
+  ## Whether an erasure covers this row. A row with no start time is
+  ## treated as covered once its owner has any erasure: it cannot be shown
+  ## to have started after it.
+  if owner notin erasures:
+    return false
+  startedAt.isNone or startedAt.get < erasures[owner]
 
 proc consentIntervals(path: string):
     Table[int64, seq[(int64, Option[int64])]] =
@@ -958,11 +1059,17 @@ proc exportSince*(store: ObservationStore; owners: FleetOwners;
   for e in entries:
     if e.owner.isSome:
       candidates.incl(e.owner.get)
-  let service = serviceOwners(store.path, owners, candidates)
+  var namedServices = initHashSet[int64]()
+  let service = serviceOwners(store.path, owners, candidates, namedServices)
   let intervals = consentIntervals(store.path)
+  # An erasure is a condition on every owner, listed or consenting: a row
+  # erased once never ships again, whatever the cursor or a backfill holds.
+  let erasedBefore = erasures(store.path)
   var byClass: array[ConsentClass, seq[JournalEntry]]
   for e in entries:
     if e.owner.isNone:
+      continue
+    if erased(erasedBefore, e.owner.get, e.startedAt):
       continue
     if e.owner.get in service:
       byClass[consentService].add(e)
@@ -1043,16 +1150,24 @@ proc exportSince*(store: ObservationStore; owners: FleetOwners;
       try: removeFile(artifactPath)
       except CatchableError: discard
       continue
-    # A `ci` policy that keeps what CI hosts may share does not exist
-    # yet; until it does, both classes ship under `default`.
-    let policy = rpDefault
+    # The service class ships under `ci`, which keeps what the fleet's
+    # dashboards group by and the service accounts' names; a person's rows
+    # under `default`. The hub's floors hold each class to its policy.
+    let policy = if consentClass == consentService: rpCi else: rpDefault
+    var keepNames: seq[int64] = @[]
+    if consentClass == consentService:
+      for e in selected:
+        if e.owner.isSome and e.owner.get in namedServices and
+            e.owner.get notin keepNames:
+          keepNames.add(e.owner.get)
     let report = redactArtifactInPlace(artifactPath, policy, [
       ("artifact.format", fleetArtifactFormat),
       ("artifact.consent_class", $consentClass),
       ("artifact.host_id", selected[0].hostId),
       ("artifact.first_seq", $result.firstSeq),
       ("artifact.last_seq", $result.lastSeq),
-      ("artifact.created_at_unix_millis", $nowUnixMillis)])
+      ("artifact.created_at_unix_millis", $nowUnixMillis)],
+      keepOwnerNames = keepNames)
     if report.outcome != xoExported:
       result.detail = "could not redact the artifact: " & report.detail
       discardWritten(result.artifacts, artifactPath)

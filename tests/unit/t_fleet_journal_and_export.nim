@@ -182,6 +182,67 @@ suite "the ship journal":
     check store.write([run("r3", Service, 4000)], [])
     check scalar(store.path, "select count(*) from ship_journal;") == before
 
+proc personRuns(artifacts: seq[FleetArtifact];
+                consentClass: ConsentClass): string =
+  ## The run ids of `consentClass`'s artifact, in order, or "" when none.
+  for artifact in artifacts:
+    if artifact.consentClass == consentClass:
+      return scalar(artifact.path, "select group_concat(run_id) from " &
+        "(select run_id from executions order by run_id);")
+
+suite "consent and erasure":
+  test "share on and off: an interval, an erasure, and erased rows never ship":
+    let dir = createTempDir("rqfleet_share_", "")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let (store, hw) = setup(dir)
+    check store.setJournalHost(Host)
+    # On opens an interval; on again changes nothing.
+    var state = store.setShareConsent(Person, true, 1000)
+    check state.ok
+    check state.sharing
+    check state.sinceUnixMillis == 1000
+    state = store.setShareConsent(Person, true, 1500)
+    check state.sinceUnixMillis == 1000
+    check store.write([run("p1", Person, 1200), run("p2", Person, 2500)],
+      [execution("p1", hw, Person, 1200), execution("p2", hw, Person, 2500)])
+    # Off closes it and records the erasure of everything before it.
+    state = store.setShareConsent(Person, false, 3000)
+    check state.ok
+    check not state.sharing
+    check state.erasurePending
+    check scalar(store.path, "select owner_uid || ':' || " &
+      "erased_before_unix_millis from fleet_erasure;") == $Person & ":3000"
+    check scalar(store.path, "select closed_at_unix_millis from " &
+      "fleet_consent where owner_uid = " & $Person & ";") == "3000"
+    # Rows consented to and then erased do not ship, nor does one after off.
+    check store.write([run("p3", Person, 3500)],
+      [execution("p3", hw, Person, 3500)])
+    var exported = store.exportSince(owners, 0, dir / "spool", 3600)
+    check exported.ok
+    checkpoint exported.detail
+    check personRuns(exported.artifacts, consentPerson) == ""
+    # On again: only what starts inside the new interval ships, never the
+    # erased rows, even when a backfill journals them all again.
+    check store.setShareConsent(Person, true, 4000).sharing
+    check store.write([run("p4", Person, 4500)],
+      [execution("p4", hw, Person, 4500)])
+    check store.backfillJournal(0).ok
+    exported = store.exportSince(owners, 0, dir / "spool", 4600)
+    check exported.ok
+    check personRuns(exported.artifacts, consentPerson) == "p4"
+    # The erasure holds whatever the listing: a listed owner's rows before
+    # an erasure never ship either (the operator's route writes one too).
+    check runSqlite(store.path, "insert into fleet_erasure values (" &
+      $Service & ", 5000, 5000);").ok
+    check store.write([run("s1", Service, 4800), run("s2", Service, 5200)],
+      [execution("s1", hw, Service, 4800), execution("s2", hw, Service, 5200)])
+    check store.backfillJournal(0).ok
+    exported = store.exportSince(owners, 0, dir / "spool", 5300)
+    check exported.ok
+    check personRuns(exported.artifacts, consentService) == "s2"
+
 suite "export since the cursor":
   test "rows with their closure, by consent, redacted, under a manifest":
     let dir = createTempDir("rqfleet_export_", "")
@@ -210,7 +271,11 @@ suite "export since the cursor":
     for artifact in exported.artifacts:
       check fileExists(artifact.path)
       check artifact.digest.startsWith("sha256:")
-      check artifact.policy == rpDefault
+      # The service class ships under `ci`, a person under `default`.
+      check artifact.policy == (if artifact.consentClass == consentService:
+        rpCi else: rpDefault)
+      check scalar(artifact.path, "select value from export_manifest " &
+        "where key = 'policy';") == $artifact.policy
       let p = artifact.path
       # No code and no fleet table travels.
       check scalar(p, "select count(*) from sqlite_master where type = " &
@@ -228,8 +293,12 @@ suite "export since the cursor":
         "(select 1 from runs r where r.host_id = e.host_id and r.run_id = " &
         "e.run_id);") == "0"
       check scalar(p, "select count(*) from hosts;") == "1"
-      # The default policy redacted the task's name.
-      check "[redacted:task:" in scalar(p, "select name from tasks;")
+      # `default` redacted the task's name; `ci` keeps it for the fleet's
+      # dashboards.
+      if artifact.consentClass == consentPerson:
+        check "[redacted:task:" in scalar(p, "select name from tasks;")
+      else:
+        check "[redacted:" notin scalar(p, "select name from tasks;")
       case artifact.consentClass
       of consentService:
         check scalar(p, "select group_concat(run_id) from executions;") ==
