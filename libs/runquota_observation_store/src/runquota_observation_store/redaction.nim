@@ -158,7 +158,8 @@
 
 import std/[options, os, strutils, sysrand, tables]
 
-import ./canonical, ./extensions, ./schema, ./sha256, ./sqlite_cli
+import ./canonical, ./extensions, ./schema, ./sha256, ./sqlite_cli, ./store,
+  ./types
 
 type
   RedactionPolicy* = enum
@@ -166,6 +167,15 @@ type
     rpNone = "none"
     rpDefault = "default"
     rpStrict = "strict"
+    rpCi = "ci"
+      ## The fleet's policy for the artifacts of service and agent accounts
+      ## (docs/database.md, "Shipping to the fleet store"): `default` less
+      ## its exemptions. It keeps the command id, branch, workspace, project
+      ## name and entry point, repository remote and task name, extension
+      ## columns their declaration marks releasable, and the names of the
+      ## owners the caller lists (service accounts); the path scan still
+      ## runs on every kept text. Applied only by the fleet export: no CLI
+      ## offers it.
 
   RedactionCategory* = enum
     rcPath = "path"
@@ -316,6 +326,11 @@ proc activeCategories*(policy: RedactionPolicy): set[RedactionCategory] =
     {rcPath, rcRelativePath, rcBranch, rcWorkspace, rcCommand, rcRevision,
      rcProfile, rcOwnerName, rcOwnerPrincipal, rcProject, rcExtension,
      rcRepository, rcTask}
+  of rpCi:
+    # `default` less the columns the fleet's dashboards group by. The owner
+    # name and extension text stay active and are exempted row by row and
+    # column by column in `redactCopy`.
+    {rcPath, rcOwnerName, rcOwnerPrincipal, rcExtension}
 
 proc parseRedactionPolicy*(text: string): Option[RedactionPolicy] =
   for policy in RedactionPolicy:
@@ -581,11 +596,74 @@ proc strictRekeyStatements(path, key: string; detail: var string): string =
         encodeText(keyed) & " where " & column & " = " & encodeText(id) &
         ";\n")
 
+proc rowIdOf(field: string): BiggestInt =
+  ## A row's rowid as the text pass reads it; -1 when it is not an integer
+  ## (a column shadowing `rowid`), which matches no kept row.
+  try: parseBiggestInt(field)
+  except ValueError: -1
+
+proc releasableByTable(path: string): Table[string, seq[string]] =
+  ## The columns each extension table's recorded ladder marks releasable,
+  ## read from the copy's own registry: the statement travels with the rows.
+  for row in readExtensionRegistry(ObservationStore(path: path,
+      status: ssOpen)):
+    let columns = releasableColumns(row)
+    if columns.len > 0:
+      result[row.tableName] = columns
+
+proc rowIdsOf(path, sql: string; detail: var string): seq[BiggestInt] =
+  for line in linesOf(path, sql, detail):
+    let id = rowIdOf(line)
+    if id >= 0:
+      result.add(id)
+
 proc redactCopy(path: string; active: set[RedactionCategory];
-                report: var ExportReport): bool =
+                report: var ExportReport;
+                keepOwnerNames: openArray[int64] = [];
+                classOwners: openArray[int64] = []): bool =
   ## The rewriting pass over the destination. Returns false with the reason
-  ## in ``report.detail``.
+  ## in ``report.detail``. Under ``ci``, the names of the owners in
+  ## ``keepOwnerNames`` and the releasable extension columns are exempted,
+  ## and what ``ci`` keeps it keeps for ``classOwners`` alone: a run of any
+  ## other owner (a parent the artifact carries for an execution, since a
+  ## run can name another owner), and a project only such runs name, are
+  ## redacted as ``default`` redacts them.
   var detail = ""
+  var releasable = initTable[string, seq[string]]()
+  var keptNameRows: seq[BiggestInt] = @[]
+  var foreignRunRows: seq[BiggestInt] = @[]
+  var foreignProjectRows: seq[BiggestInt] = @[]
+  if report.policy == rpCi:
+    var owners: seq[string] = @[]
+    for owner in classOwners:
+      owners.add($owner)
+    let ownerList = "(" & (if owners.len > 0: owners.join(", ") else: "null") &
+      ")"
+    foreignRunRows = rowIdsOf(path, "select rowid from runs where " &
+      "owner_uid is null or owner_uid not in " & ownerList & ";", detail)
+    if detail.len == 0:
+      foreignProjectRows = rowIdsOf(path, "select rowid from projects where " &
+        "project_id not in (select project_id from runs where project_id " &
+        "is not null and owner_uid in " & ownerList & ");", detail)
+    if detail.len > 0:
+      report.detail = detail
+      return false
+    releasable = releasableByTable(path)
+    # `users` rows by rowid whose owner's name `ci` keeps. The owner id is
+    # an integer, which the text pass below renders as NULL, so it is read
+    # here.
+    for line in linesOf(path, "select rowid || '|' || owner_uid from users;",
+        detail):
+      let parts = line.split('|')
+      if parts.len == 2:
+        try:
+          if parseBiggestInt(parts[1]) in keepOwnerNames:
+            keptNameRows.add(parseBiggestInt(parts[0]))
+        except ValueError:
+          discard
+    if detail.len > 0:
+      report.detail = detail
+      return false
 
   let protected = protectedColumns(path, detail)
   if detail.len > 0:
@@ -659,6 +737,15 @@ proc redactCopy(path: string; active: set[RedactionCategory];
         report.detail = "unreadable row in " & table
         return false
       var assignments: seq[string] = @[]
+      # Under `ci`, another owner's run and a project only such runs name
+      # are this pass's `default` rows.
+      let rowActive =
+        if (table == "runs" and rowIdOf(fields[0]) in foreignRunRows) or
+            (table == "projects" and rowIdOf(fields[0]) in
+              foreignProjectRows):
+          activeCategories(rpDefault)
+        else:
+          active
       # A SID principal is redacted on a condition of its row
       # (`rcOwnerPrincipal`): find this row's principal kind first.
       var principalKind = ""
@@ -674,6 +761,21 @@ proc redactCopy(path: string; active: set[RedactionCategory];
           continue
         let value = decodeText(field)
         var rewritten: string
+        if table == "users" and column == "name" and
+            rowIdOf(fields[0]) in keptNameRows:
+          # A listed service account's login, which names no person.
+          continue
+        if table in releasable and column in releasable[table]:
+          # The owning product's statement that this column carries no
+          # path, branch or command shape: kept, but the path scan still
+          # runs, which costs nothing when the statement is true.
+          let scanned = redactCell(table, column, value,
+            active - {rcExtension}, report.counts, strictKey)
+          if scanned != value:
+            report.cellsRewritten += 1
+            assignments.add(quoteIdentifier(column) & " = " &
+              encodeText(scanned))
+          continue
         if table == "users" and column == "principal":
           rewritten = value
           if principalKind == "sid" and rcOwnerPrincipal in active:
@@ -684,7 +786,7 @@ proc redactCopy(path: string; active: set[RedactionCategory];
               else:
                 redactionToken(rcOwnerPrincipal, value)
         else:
-          rewritten = redactCell(table, column, value, active,
+          rewritten = redactCell(table, column, value, rowActive,
             report.counts, strictKey)
         if rewritten != value:
           report.cellsRewritten += 1
@@ -748,7 +850,10 @@ proc redactCopy(path: string; active: set[RedactionCategory];
   true
 
 proc redactArtifactInPlace*(path: string; policy: RedactionPolicy;
-                            extra: openArray[(string, string)]): ExportReport =
+                            extra: openArray[(string, string)];
+                            keepOwnerNames: openArray[int64] = [];
+                            classOwners: openArray[int64] = []):
+                            ExportReport =
   ## Applies ``policy`` to an artifact someone else built at ``path`` (the
   ## fleet export, ``fleet.nim``), records the manifest with the ``extra``
   ## keys beside the export's own, and compacts the file. The same pass as
@@ -761,7 +866,8 @@ proc redactArtifactInPlace*(path: string; policy: RedactionPolicy;
     result.detail = "no such artifact: " & path
     return
   if result.categories.len > 0:
-    if not redactCopy(path, result.categories, result):
+    if not redactCopy(path, result.categories, result, keepOwnerNames,
+        classOwners):
       return
   var manifest = manifestStatement(result)
   for (key, value) in extra:
@@ -790,7 +896,7 @@ proc fleetTablesDropStatement(path: string): string =
       result.add("drop trigger if exists " & quoteIdentifier(
         parseHexStr(line)) & ";\n")
   for table in ["ship_journal", "fleet_shipping", "fleet_consent",
-                "fleet_unshipped_pruned"]:
+                "fleet_erasure", "fleet_unshipped_pruned"]:
     result.add("drop table if exists " & table & ";\n")
 
 proc exportObservationStore*(sourcePath, destinationPath: string;
