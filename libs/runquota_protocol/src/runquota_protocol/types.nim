@@ -175,6 +175,11 @@ type
       ## journal's host started since a date (`FleetBackfillMinor`, host
       ## administrator only). Answered with `rqBackfillAnswer`.
     rqBackfillAnswer = 66
+    rqShareConsent = 67
+      ## `runquota fleet share on|off` (`FleetConsentMinor`): the caller's
+      ## own consent, for any owner; the daemon takes the owner from the
+      ## peer credentials. Answered with `rqShareAnswer`.
+    rqShareAnswer = 68
 
   MessageKind* = RqspMessageKind
 
@@ -1534,6 +1539,21 @@ type
       ## The earliest start of a run or an execution of the journal's host
       ## the store still holds (how far back a backfill reaches); 0 when it
       ## holds none.
+
+  ShareConsentMessage* = object
+    ## `rqShareConsent` (`FleetConsentMinor`). Names no owner: the daemon
+    ## acts on the caller's, from the peer credentials.
+    on*: bool
+      ## Open an interval (`on`), or close it and record the erasure of the
+      ## caller's rows that started before now (`off`).
+
+  ShareAnswerMessage* = object
+    ## `rqShareAnswer`: the caller's consent after the request.
+    sharing*: bool
+    sinceUnixMillis*: int64
+      ## The open interval's start; 0 when none is open.
+    erasurePending*: bool
+      ## An erasure is recorded that the hub has not acknowledged.
 
   DeclareIdentityMessage* = object
     ## `rqDeclareIdentity` (`IdentityMinor`): an identity's content and the

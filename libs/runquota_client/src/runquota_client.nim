@@ -3010,6 +3010,35 @@ proc backfillJournal*(client: var RunQuotaClient; sinceUnixMillis: int64;
       "invalid BackfillAnswer payload")
     raise newException(RunQuotaClientError, client.lastDiagnostic.message)
 
+proc supportsFleetConsent*(client: RunQuotaClient): bool =
+  ## Whether the daemon answers `ShareConsent`: its `HelloOk` reported
+  ## protocol minor `FleetConsentMinor` or later.
+  client.capabilities.protocolMinor >= FleetConsentMinor
+
+proc shareConsent*(client: var RunQuotaClient; on: bool;
+                   timeoutMs = 0): ShareAnswerMessage =
+  ## `runquota fleet share on|off`: opens or closes the CALLER's consent to
+  ## ship their rows to the fleet store. The daemon acts on the owner of
+  ## this connection, from its peer credentials; no owner is sent. ``off``
+  ## also records the erasure of the caller's rows that started before now.
+  ## A refusal (an owner the host's ``[fleet]`` lists, no ``[fleet]``,
+  ## capture off) raises ``RunQuotaClientError`` with the daemon's
+  ## diagnostic.
+  if not client.supportsFleetConsent():
+    client.lastDiagnostic = diagnostic(diagUnsupportedVersion,
+      "the RunQuota daemon cannot record fleet consent (protocol minor " &
+      $client.capabilities.protocolMinor & ", needs " & $FleetConsentMinor &
+      ")")
+    raise newException(RunQuotaClientError, client.lastDiagnostic.message)
+  let requestId = client.requestFrame(rqShareConsent,
+    encodeShareConsent(ShareConsentMessage(on: on)), timeoutMs)
+  let frame = client.readResponse(requestId, timeoutMs)
+  if frame.header.messageKind != rqShareAnswer or
+      not decodeShareAnswer(frame.payload, result):
+    client.lastDiagnostic = diagnostic(diagProtocol,
+      "invalid ShareAnswer payload")
+    raise newException(RunQuotaClientError, client.lastDiagnostic.message)
+
 proc ackExport*(client: var RunQuotaClient; msg: AckExportMessage;
                 timeoutMs = 0) =
   ## Records the shipper's outcome: the hub committed up to `msg.seq`, or

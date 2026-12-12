@@ -1334,8 +1334,9 @@ chain) are not journaled; they travel as the closure of the rows that
 reference them. `ambient_samples` are not shipped yet: they are host-wide and
 have no owner for the consent rule to place.
 
-The four fleet tables (`ship_journal`, `fleet_shipping`, `fleet_consent`,
-`fleet_unshipped_pruned`) and the journal triggers are the daemon's own. An
+The five fleet tables (`ship_journal`, `fleet_shipping`, `fleet_consent`,
+`fleet_erasure` (schema 17), `fleet_unshipped_pruned`) and the journal
+triggers are the daemon's own. An
 export, a merge and a fleet artifact never carry them.
 
 **Export and acknowledgement.** The shipper asks the daemon, never the file:
@@ -1349,17 +1350,41 @@ export, a merge and a fleet artifact never carry them.
   the **person** class. Consent is never retroactive; a row that started
   before the owner opted in, or after they opted out, stays on the host.
 
-Everyone else's rows never leave the host, and the cursor passes them.
+Everyone else's rows never leave the host, and the cursor passes them. And
+in either class, a row that started before its owner's latest erasure
+(`fleet_erasure`, below) is never exported again, whatever the listing, the
+interval, the cursor or a backfill says.
+
+**Consent: `runquota fleet share on|off`.** Any owner may open or close
+their own consent (`ShareConsent`, protocol minor 31). The daemon takes the
+owner from the connection's peer credentials, never from the request.
+`on` opens an interval from now. `off` closes it and records an erasure of
+every row of that owner that started before now, shipped or not, in
+`fleet_erasure`. An owner the host's `[fleet]` lists is refused, because
+that owner ships by configuration and an interval would change nothing. To
+stop such an owner shipping, remove them from the host's list; to erase
+what was shipped, the fleet hub's operator erases it there. The answer
+says whether the owner is sharing, since when, and whether an erasure is
+pending.
 
 Each class present becomes one artifact, `runquota.fleet-artifact.v1`: an
 SQLite file built fresh from the migration ladder, holding the selected rows,
 their runs, the identity rows they reference, the extension registry rows of
 the extension tables they come from, and an `export_manifest` naming the
 format, the class, the host and the range. It is copied from one read
-transaction, so it holds committed rows only. Then it is redacted under
-`default` (the table in *Export and redaction*) and vacuumed, so no redacted
-value survives in a free page. Both classes use `default` until a CI policy
-that keeps the columns CI hosts may share exists. The artifact is written
+transaction, so it holds committed rows only. Then it is redacted and
+vacuumed, so no redacted value survives in a free page. A person's artifact
+is redacted under `default` (the table in *Export and redaction*). The
+service class's is redacted under `ci`, the fleet's policy: `default` less
+what the fleet's dashboards group by. It keeps the command id, branch,
+workspace, project name and entry point, repository remote and task name,
+the extension columns their declaration marks `releasable`, and the names
+of the owners `share-owners` lists (service accounts, whose login names no
+person). An owner `agent-owners` lists keeps a redacted name, even when
+`share-owners` lists them too, because an agent often runs under a
+person's own login. The path scan still runs on every kept text, so a home
+path inside a kept column is redacted where it stands. The manifest
+records the policy and the class, which the hub holds each other to. The artifact is written
 into `fleet-spool` beside the store, readable by the daemon's account only;
 the answer gives each artifact's path, size and `sha256:` digest. An export
 with no eligible entry writes no artifact and still answers the range it

@@ -332,3 +332,37 @@ proc runFleetShip*(args: openArray[string]): int =
       break
   echo "runquota fleet ship: shipped ", shipped, " artifact(s)"
   0
+
+proc runFleetShare*(args: openArray[string]): int =
+  ## `runquota fleet share on|off`: the caller's own consent to ship their
+  ## rows to the fleet store (docs/database.md, "Shipping to the fleet
+  ## store"). ``off`` also has the rows shipped so far erased from the fleet
+  ## store, by the next ship. 0 done, 1 refused or failed, 2 a usage error.
+  if args.len != 1 or args[0] notin ["on", "off"]:
+    stderr.writeLine("usage: runquota fleet share on|off")
+    return 2
+  var client: RunQuotaClient
+  try:
+    client = connectDefault()
+  except CatchableError as e:
+    stderr.writeLine("runquota fleet share: no daemon: " & e.msg)
+    return 1
+  defer: client.close()
+  let answer =
+    try: client.shareConsent(args[0] == "on")
+    except RunQuotaClientError as e:
+      var why = e.msg
+      if client.lastDiagnostic.detail.len > 0:
+        why.add(" (" & client.lastDiagnostic.detail & ")")
+      stderr.writeLine("runquota fleet share: " & why)
+      return 1
+  if answer.sharing:
+    echo "runquota fleet share: your rows started since ",
+      $fromUnix(answer.sinceUnixMillis div 1000).utc,
+      " ship to the fleet store"
+  else:
+    echo "runquota fleet share: your rows do not ship to the fleet store"
+  if answer.erasurePending:
+    echo "runquota fleet share: the rows of yours shipped before are to be " &
+      "erased from the fleet store; the next ship asks for it"
+  0

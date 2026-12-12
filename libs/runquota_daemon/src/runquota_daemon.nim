@@ -11449,6 +11449,105 @@ proc handleFleetRequest(connection: var LocalConnection;
   else:
     discard
 
+proc handleShareConsent(connection: var LocalConnection;
+                        context: var ConnectionContext; frame: RqspFrame) =
+  ## `ShareConsent` (`runquota fleet share on|off`; docs/database.md,
+  ## "Shipping to the fleet store"), on the connection worker and outside
+  ## the daemon lock, like the fleet export.
+  ##
+  ## ANY OWNER, FOR THEMSELVES ONLY: the owner is the connection's, from
+  ## its peer credentials; the message names none. An owner the host's
+  ## `[fleet]` lists is refused: that owner ships by configuration, and an
+  ## interval would change nothing.
+  var msg: ShareConsentMessage
+  if not decodeShareConsent(frame.payload, msg):
+    connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
+      "invalid ShareConsent payload"))
+    return
+  let principal = ownerPrincipalOf(context.peer)
+  if principal.isNone:
+    connection.sendError(frame.header.requestId, diagnostic(diagDenied,
+      "fleet consent needs the caller's identity, which this connection " &
+      "did not carry"))
+    return
+  let owner = principal.get
+  var handle: ObservationStore = nil
+  var storeStatus = ssDisabled
+  var fleetPresent = false
+  var owners: FleetOwners
+  var names: seq[Option[string]] = @[]
+  acquire(sharedDaemon.lock)
+  try:
+    if sharedDaemon.daemon.observationCaptureEnabled:
+      handle = sharedDaemon.daemon.observationStore.declarationHandle()
+    elif not sharedDaemon.daemon.observationStore.isNil:
+      storeStatus = sharedDaemon.daemon.observationStore.status
+    fleetPresent = sharedDaemon.daemon.config.fleetConfigured
+    owners = FleetOwners(
+      shareOwners: sharedDaemon.daemon.config.fleetShareOwners,
+      agentOwners: sharedDaemon.daemon.config.fleetAgentOwners)
+    let known = sharedDaemon.daemon.owners.known
+    if known.hasKey(owner.ownerId):
+      names.add(known[owner.ownerId].name)
+      names.add(known[owner.ownerId].observedName)
+  finally:
+    release(sharedDaemon.lock)
+  if not fleetPresent:
+    connection.sendError(frame.header.requestId, diagnostic(diagUnavailable,
+      "this host does not ship to the fleet store",
+      "the host file has no [fleet] table"))
+    return
+  # Listed by uid, principal, or ANY name this owner is known by: the
+  # daemon's, the one it last resolved, and the store's `users.name`, which
+  # is what the export classifies by. A rename must not let a listed owner
+  # record an erasure only the configuration or the operator may make.
+  if not handle.isNil:
+    try:
+      for row in handle.runQuery("select " & selectText("name") & " from " &
+          "users where owner_uid = ? and name is not null;", [SqlValue(
+          kind: svInt, intValue: owner.ownerId)]):
+        if row.len > 0:
+          names.add(some(decodeText(row[0])))
+    except CatchableError:
+      discard
+  names.add(none(string))
+  var listed = false
+  for name in names:
+    if owners.ownerNamed(owner.ownerId, owner.principal, name):
+      listed = true
+  if listed:
+    connection.sendError(frame.header.requestId, diagnostic(diagDenied,
+      "your rows ship by this host's configuration ([fleet] share-owners " &
+      "or agent-owners), so consent changes nothing",
+      "to stop shipping, the host's [fleet] must stop listing you; to " &
+      "erase what was shipped, ask the fleet hub's operator " &
+      "(runquota-hubd owners forget)"))
+    return
+  if handle.isNil and storeStatus == ssVerifying:
+    connection.sendError(frame.header.requestId, diagnostic(diagUnavailable,
+      "fleet export not ready: the observation store is still being " &
+      "opened", "try again once it is open"))
+    return
+  if handle.isNil:
+    connection.sendError(frame.header.requestId, diagnostic(diagUnavailable,
+      "capture is off on this daemon: there is no store to record " &
+      "consent in"))
+    return
+  # Under the fleet lock, so the change never interleaves with an export
+  # deciding who is eligible.
+  acquire(sharedDaemon.fleetLock)
+  let state =
+    try: handle.setShareConsent(owner.ownerId, msg.on, unixMillisNow())
+    finally: release(sharedDaemon.fleetLock)
+  if not state.ok:
+    connection.sendError(frame.header.requestId, diagnostic(diagInternal,
+      "fleet consent failed: " & state.detail))
+    return
+  connection.sendResponse(rqShareAnswer, frame.header.requestId,
+    encodeShareAnswer(ShareAnswerMessage(sharing: state.sharing,
+      sinceUnixMillis: state.sinceUnixMillis,
+      erasurePending: state.erasurePending)))
+
 proc handleSharedConnection(accepted: AcceptedConnection;
                             socketClass: string) {.thread, gcsafe.} =
   {.cast(gcsafe).}:
@@ -11526,6 +11625,9 @@ proc handleSharedConnection(accepted: AcceptedConnection;
           # pass. Only the snapshot of what it needs is taken under the
           # lock, so shipping never makes another request wait.
           handleFleetRequest(localConnection, context, frame)
+          continue
+        if frame.header.messageKind == rqShareConsent:
+          handleShareConsent(localConnection, context, frame)
           continue
         var journal: FleetJournalPlan
         acquire(sharedDaemon.lock)

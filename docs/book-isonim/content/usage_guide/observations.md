@@ -201,8 +201,14 @@ acknowledgement and receives one redacted artifact per consent class:
 - **people who opted in**, only for rows that started while they were
   opted in.
 
-Nobody else's rows leave the host. The rows are redacted under `default`
-before they leave, and the store itself is never modified. `runquota fleet
+Nobody else's rows leave the host. A person opts in and out with
+`runquota fleet share on|off`. `off` also has the rows already shipped
+erased from the fleet store, and they never ship again. Before they leave,
+a person's rows are redacted under `default`, and the service and agent
+accounts' rows under `ci`. `ci` keeps the names the fleet's dashboards
+group by (commands, branches, projects, repositories, tests) and a service
+account's login, and still redacts paths and every person's name. The store
+itself is never modified. `runquota fleet
 status [--json]` reports whether the host ships, the journal's cursor and
 backlog, the shipper's last failure, and how many eligible rows retention
 removed before they could be shipped. The repository's `docs/database.md`

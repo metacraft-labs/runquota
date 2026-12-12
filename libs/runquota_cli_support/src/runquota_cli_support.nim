@@ -1835,6 +1835,9 @@ proc runThinApp*(programName: string): int =
         # `fleet ship`: the shipper a timer runs (`fleet_ship`).
         if args.len >= 2 and args[1] == "ship":
           return runFleetShip(args[2 .. ^1])
+        # `fleet share on|off`: the caller's own consent (`fleet_ship`).
+        if args.len >= 2 and args[1] == "share":
+          return runFleetShare(args[2 .. ^1])
         # Shipping to the fleet store, the host's half: whether this host
         # ships, the journal's cursor and backlog, the shipper's backoff and
         # the rows pruned before export (`fleet` of `observations --json`).
