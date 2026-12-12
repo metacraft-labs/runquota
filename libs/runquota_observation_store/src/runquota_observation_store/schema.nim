@@ -1119,6 +1119,41 @@ create table fleet_erasure (
   requested_at_unix_millis  integer not null,
   primary key (owner_uid, erased_before_unix_millis)
 );
+
+create trigger fleet_consent__fleet_journal after insert on fleet_consent
+when (select journal_host_id from fleet_shipping where id = 1) is not null
+begin
+  insert into ship_journal (table_name, host_id, row_id, owner_uid,
+    started_at_unix_millis)
+  values ('fleet_consent',
+    (select journal_host_id from fleet_shipping where id = 1),
+    new.owner_uid || '|' || new.opened_at_unix_millis, new.owner_uid,
+    new.opened_at_unix_millis);
+end;
+
+create trigger fleet_consent_closed__fleet_journal
+after update of closed_at_unix_millis on fleet_consent
+when (select journal_host_id from fleet_shipping where id = 1) is not null
+  and new.closed_at_unix_millis is not null
+begin
+  insert into ship_journal (table_name, host_id, row_id, owner_uid,
+    started_at_unix_millis)
+  values ('fleet_consent',
+    (select journal_host_id from fleet_shipping where id = 1),
+    new.owner_uid || '|' || new.opened_at_unix_millis, new.owner_uid,
+    new.opened_at_unix_millis);
+end;
+
+create trigger fleet_erasure__fleet_journal after insert on fleet_erasure
+when (select journal_host_id from fleet_shipping where id = 1) is not null
+begin
+  insert into ship_journal (table_name, host_id, row_id, owner_uid,
+    started_at_unix_millis)
+  values ('fleet_erasure',
+    (select journal_host_id from fleet_shipping where id = 1),
+    new.owner_uid || '|' || new.erased_before_unix_millis, new.owner_uid,
+    new.erased_before_unix_millis);
+end;
 """
 
   migrations* = [migrationV1, migrationV2, migrationV3, migrationV4,

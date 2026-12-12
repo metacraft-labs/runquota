@@ -228,6 +228,11 @@ suite "consent and erasure":
     check store.setShareConsent(Person, true, 4000).sharing
     check store.write([run("p4", Person, 4500)],
       [execution("p4", hw, Person, 4500)])
+    # A run opened before the off, with an execution after the new on: the
+    # run is erased, so its execution never ships (it could not travel
+    # without its run).
+    check store.write([run("p-long", Person, 2800)],
+      [execution("p-long", hw, Person, 4300)])
     check store.backfillJournal(0).ok
     exported = store.exportSince(owners, 0, dir / "spool", 4600)
     check exported.ok
@@ -242,6 +247,97 @@ suite "consent and erasure":
     exported = store.exportSince(owners, 0, dir / "spool", 5300)
     check exported.ok
     check personRuns(exported.artifacts, consentService) == "s2"
+
+  test "consent and erasure travel in the owner's artifact, and backfill":
+    let dir = createTempDir("rqfleet_share_ship_", "")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let (store, hw) = setup(dir)
+    check store.setJournalHost(Host)
+    check store.setShareConsent(Person, true, 1000).sharing
+    # The open interval travels in the person artifact, with no event row.
+    var exported = store.exportSince(owners, 0, dir / "spool", 1100)
+    check exported.ok
+    checkpoint exported.detail
+    check exported.artifacts.len == 1
+    if exported.artifacts.len == 1:
+      let p = exported.artifacts[0].path
+      check exported.artifacts[0].consentClass == consentPerson
+      check scalar(p, "select owner_uid || ':' || opened_at_unix_millis || " &
+        "':' || coalesce(closed_at_unix_millis, '-') from fleet_consent;") ==
+        $Person & ":1000:-"
+      check scalar(p, "select count(*) from fleet_erasure;") == "0"
+    check store.ackExport(exported.lastSeq, false, "", 0, 1200) == ""
+    # Off: the closed interval and the erasure travel next, and the erasure
+    # is pending until the hub acknowledges it.
+    check store.write([run("q1", Person, 1500)],
+      [execution("q1", hw, Person, 1500)])
+    var state = store.setShareConsent(Person, false, 2000)
+    check state.erasurePending
+    exported = store.exportSince(owners, 0, dir / "spool", 2100)
+    check exported.ok
+    check exported.artifacts.len == 1
+    if exported.artifacts.len == 1:
+      let p = exported.artifacts[0].path
+      check scalar(p, "select owner_uid || ':' || closed_at_unix_millis " &
+        "from fleet_consent;") == $Person & ":2000"
+      check scalar(p, "select owner_uid || ':' || " &
+        "erased_before_unix_millis from fleet_erasure;") == $Person & ":2000"
+      # The erased row itself does not travel.
+      check scalar(p, "select count(*) from executions;") == "0"
+    check store.shareState(Person).erasurePending
+    check store.ackExport(exported.lastSeq, false, "", 0, 2200) == ""
+    check not store.shareState(Person).erasurePending
+    # A listed owner's erasure travels in the service artifact.
+    check runSqlite(store.path, "insert into fleet_erasure values (" &
+      $Service & ", 3000, 3000);").ok
+    exported = store.exportSince(owners, 0, dir / "spool", 3100)
+    check exported.ok
+    check exported.artifacts.len == 1
+    if exported.artifacts.len == 1:
+      check exported.artifacts[0].consentClass == consentService
+      check scalar(exported.artifacts[0].path, "select owner_uid from " &
+        "fleet_erasure;") == $Service
+    check store.ackExport(exported.lastSeq, false, "", 0, 3200) == ""
+    # A backfill journals every consent and erasure row again, so a hub
+    # that lost them gets them back.
+    let before = scalar(store.path, "select count(*) from ship_journal " &
+      "where table_name in ('fleet_consent', 'fleet_erasure') and seq > " &
+      $exported.lastSeq & ";")
+    check before == "0"
+    check store.backfillJournal(0).ok
+    check scalar(store.path, "select count(*) from ship_journal where " &
+      "table_name in ('fleet_consent', 'fleet_erasure') and seq > " &
+      $exported.lastSeq & ";") == "3"
+
+  test "an erasure recorded while the journal is off travels once it is on":
+    let dir = createTempDir("rqfleet_share_off_journal_", "")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let (store, _) = setup(dir)
+    check store.setJournalHost("")
+    check store.setShareConsent(Person, true, 1000).sharing
+    let state = store.setShareConsent(Person, false, 2000)
+    check state.ok
+    check state.erasurePending
+    check scalar(store.path, "select count(*) from ship_journal;") == "0"
+    # On: the interval and the erasure are journaled, and the export carries
+    # them in the person artifact.
+    check store.setJournalHost(Host)
+    check scalar(store.path, "select group_concat(table_name, ',') from " &
+      "(select table_name from ship_journal order by seq);") ==
+      "fleet_consent,fleet_erasure"
+    let exported = store.exportSince(owners, 0, dir / "spool", 2100)
+    check exported.ok
+    check exported.artifacts.len == 1
+    if exported.artifacts.len == 1:
+      check scalar(exported.artifacts[0].path, "select owner_uid from " &
+        "fleet_erasure;") == $Person
+    check store.shareState(Person).erasurePending
+    check store.ackExport(exported.lastSeq, false, "", 0, 2200) == ""
+    check not store.shareState(Person).erasurePending
 
 suite "export since the cursor":
   test "rows with their closure, by consent, redacted, under a manifest":
@@ -277,12 +373,15 @@ suite "export since the cursor":
       check scalar(artifact.path, "select value from export_manifest " &
         "where key = 'policy';") == $artifact.policy
       let p = artifact.path
-      # No code and no fleet table travels.
+      # No code travels, and no daemon-owned table but the two whose rows
+      # the hub keeps (consent and erasure, schema 17).
       check scalar(p, "select count(*) from sqlite_master where type = " &
         "'trigger';") == "0"
       check scalar(p, "select count(*) from sqlite_master where name in " &
-        "('ship_journal', 'fleet_shipping', 'fleet_consent', " &
-        "'fleet_unshipped_pruned', 'store_metadata');") == "0"
+        "('ship_journal', 'fleet_shipping', 'fleet_unshipped_pruned', " &
+        "'store_metadata');") == "0"
+      check scalar(p, "select count(*) from sqlite_master where name in " &
+        "('fleet_consent', 'fleet_erasure');") == "2"
       check scalar(p, "select value from export_manifest where key = " &
         "'artifact.format';") == fleetArtifactFormat
       check scalar(p, "select value from export_manifest where key = " &
@@ -396,7 +495,8 @@ suite "export since the cursor":
       xoExported
     check scalar(copy, "select count(*) from sqlite_master where name in " &
       "('ship_journal', 'fleet_shipping', 'fleet_consent', " &
-      "'fleet_unshipped_pruned') or name like '%__fleet_journal';") == "0"
+      "'fleet_erasure', 'fleet_unshipped_pruned') or name like " &
+      "'%__fleet_journal';") == "0"
 
 proc probeDeclaration(): ExtensionDeclaration =
   ## An extension with a closed-set text column (a CHECK constraint in its
@@ -457,7 +557,7 @@ suite "extension rows, parents and the spool":
       check scalar(p, "select count(*) from extension_registry where " &
         "table_name = " & encodeText(table) & ";") == "1"
 
-  test "a parent run of another owner travels without that owner's identity":
+  test "a parent run of another owner travels without that owner's name":
     let dir = createTempDir("rqfleet_owner_", "")
     defer:
       closePooledConnections()
@@ -473,10 +573,13 @@ suite "extension rows, parents and the spool":
     if exported.artifacts.len == 1:
       let p = exported.artifacts[0].path
       check scalar(p, "select count(*) from runs;") == "1"
+      # The run must name a users row, so the stranger's travels, with no
+      # name: nothing but the owner id the run already holds.
       check scalar(p, "select count(*) from users where owner_uid = " &
-        $Stranger & ";") == "0"
+        $Stranger & " and name is null;") == "1"
+      check "bob" notin readFile(p)
       check scalar(p, "select count(*) from users where owner_uid = " &
-        $Service & ";") == "1"
+        $Service & " and name is not null;") == "1"
 
 suite "backfill":
   test "this host's rows since a date are journaled, parents first, and ship by consent":
@@ -555,8 +658,9 @@ suite "backfill":
     # Every row of this host started at or after 800, in every journaled
     # table (3 runs, 1 run end, 4 executions, a cpu and a memory profile,
     # an extension row), and nothing of another host or from before: not
-    # `straddle`'s run nor its end record.
-    check filled.entries == 11
+    # `straddle`'s run nor its end record. And every consent record, whatever
+    # its time (the person's one interval): a hub that lost it gets it back.
+    check filled.entries == 12
     check scalar(store.path, "select group_concat(table_name, ',') from " &
       "ship_journal j join executions e on e.execution_id = j.row_id " &
       "and e.host_id = j.host_id where e.run_id = 'straddle';") ==
@@ -567,7 +671,7 @@ suite "backfill":
       "(select distinct table_name from ship_journal order by " &
       "table_name);") == "execution_cpu_profiles," &
       "execution_memory_profiles,executions," &
-      extensionTableName("fleetx_probe") & ",run_ends,runs"
+      extensionTableName("fleetx_probe") & ",fleet_consent,run_ends,runs"
     check scalar(store.path, "select count(*) from ship_journal where " &
       "host_id <> " & encodeText(Host) & " or started_at_unix_millis < " &
       "800;") == "0"

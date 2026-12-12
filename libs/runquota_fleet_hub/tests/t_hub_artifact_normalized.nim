@@ -118,8 +118,13 @@ suite "the hub's own copy of an artifact":
     # VACUITY GUARD: with one format only, "older" is the current one and
     # this case proves nothing.
     check minimumArtifactVersion < spineSchemaVersion
-    let old = variant("old", "pragma user_version = " &
-      $minimumArtifactVersion & ";")
+    # An older artifact as a host before schema 17 writes it: without the
+    # consent tables a version-17 artifact carries, and under `default`,
+    # the only policy before `ci` (the hub's floors hold it to that).
+    let old = variant("old", "drop table fleet_consent; drop table " &
+      "fleet_erasure; update export_manifest set value = 'default' where " &
+      "key = 'policy'; pragma user_version = " & $minimumArtifactVersion &
+      ";")
     let n = normalized(old)
     check n.refusal == ""
     check sqlite(n.path, "pragma user_version;") == $spineSchemaVersion

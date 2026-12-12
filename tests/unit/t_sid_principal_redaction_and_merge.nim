@@ -220,9 +220,12 @@ suite "a SID principal is redacted, and merge treats the token as weaker":
     closePooledConnections()
     # Rewind: the version-6 trigger back, what later versions added removed
     # (version 16's two columns on fleet_shipping, version 17's
-    # fleet_erasure), and the version number to 14, so the reopen runs
-    # every migration from 15 on as a real version-14 store would.
+    # fleet_erasure and its journal triggers on fleet_consent), and the
+    # version number to 14, so the reopen runs every migration from 15 on
+    # as a real version-14 store would.
     check runSqlite(path, "drop table fleet_erasure;\n" &
+      "drop trigger fleet_consent__fleet_journal;\n" &
+      "drop trigger fleet_consent_closed__fleet_journal;\n" &
       "alter table fleet_shipping drop column " &
       "deferring_since_unix_millis;\nalter table fleet_shipping drop " &
       "column forced_after_deferral;\n" &

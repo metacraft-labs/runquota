@@ -121,6 +121,11 @@ when defined(linux) or defined(macosx):
     lease.finish(succeeded())
     session.closeSession()
 
+  proc sqliteScalar(db, sql: string): string =
+    let (text, code) = execCmdEx(quoteShell(findExe("sqlite3")) & " " &
+      quoteShell(db) & " " & quoteShell(sql))
+    if code != 0: "error: " & text else: text.strip()
+
   proc journaled(db, key: string): int =
     let (text, code) = execCmdEx(quoteShell(findExe("sqlite3")) & " " &
       quoteShell(db) & " " & quoteShell("select count(*) from ship_journal " &
@@ -392,7 +397,15 @@ when defined(linux) or defined(macosx):
         var again = connectDefault()
         let second = again.exportSince()
         again.close()
-        check second.artifacts.len == 0
+        # One person artifact: the closed interval and the erasure, which
+        # travel to the hub, and none of the caller's rows.
+        check second.artifacts.len == 1
+        if second.artifacts.len == 1:
+          let p = second.artifacts[0].path
+          check sqliteScalar(p, "select count(*) from executions;") == "0"
+          check sqliteScalar(p, "select count(*) from fleet_erasure;") == "1"
+          check sqliteScalar(p, "select count(*) from fleet_consent where " &
+            "closed_at_unix_millis is not null;") == "1"
       finally:
         if daemon != nil: stopOwned(daemon)
         try: removeDir(root)
