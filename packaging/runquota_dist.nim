@@ -101,6 +101,10 @@ const
     ## Generated once and pasted, like `RunQuotaUpgradeCode`, and for the
     ## same reason it must never change.
 
+  FleetShipTaskScriptPath* = "packaging/windows/runquota-fleet-ship-task.ps1"
+    ## The Windows counterpart of the Nix modules' shipper timer: run once
+    ## by an administrator (infra on the Windows CI hosts, home-switch.ps1
+    ## on developer machines) to register the scheduled task.
   HostConfigFileName* = "runquotad.toml"
   HostConfigTemplatePath* = "etc/runquotad.toml"
     ## The host budget file every package seeds, project-relative. Its
@@ -119,9 +123,15 @@ const
 proc runQuotaConfigurationComponents*(targetOs: TargetOs): seq[DistComponent] =
   ## POSIX packages seed the host budget through their conffile mechanism.
   ## Windows seeds it through the host directory below, outside Program Files.
+  ## Windows also ships the fleet shipper's scheduled-task script
+  ## (`FleetShipTaskScriptPath`), the install step a host that ships runs.
   if targetOs != toWindows:
     result.add(component(crConfigFile, HostConfigTemplatePath,
       subdir = "runquota", installName = HostConfigFileName))
+  else:
+    # A data file installs under `share/<package name>`, so no subdir: the
+    # release stages it at `share/runquota/` (scripts/release/build.ps1).
+    result.add(component(crDataFile, FleetShipTaskScriptPath))
 
 func runQuotaHostDirectories*(targetOs: TargetOs): seq[HostDirectory] =
   ## What the installer provisions outside the prefix. Windows only: the

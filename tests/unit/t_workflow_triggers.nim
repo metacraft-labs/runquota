@@ -112,3 +112,23 @@ suite "workflow admission":
     branches: [dev, stable]
   pull_request:
     branches: [dev, stable]"""
+
+  test "the Windows fleet shipper runs on pull requests into dev and stable":
+    ## An unfiltered `pull_request:` also admits pull requests into `agents`,
+    ## which policy keeps free of CI; the bases must be listed explicitly.
+    check eventBlock(readFile(workflowDir / "windows-fleet-ship.yml")) == """on:
+  workflow_dispatch:
+  pull_request:
+    branches: [dev, stable]
+    paths:
+      - 'apps/**'
+      - 'libs/**'
+      - 'packaging/**'
+      - 'scripts/release/**'
+      - 'tests/windows/**'
+      - 'runquota.nimble'
+      - 'config.nims'
+      - 'scripts/verify_windows_package.ps1'
+      - 'flake.lock'
+      - '.github/release.json'
+      - '.github/workflows/windows-fleet-ship.yml'"""

@@ -14,7 +14,7 @@
     # Interface catalog consumed by the selected reprobuild SDK. Keep this
     # immutable pin independent of an older workspace catalog checkout.
     runquota-package-catalog = {
-      url = "github:metacraft-labs/reprobuild-packages/2b0f2d99b2ec4b17f232cadf2df88bf86596c63a";
+      url = "github:metacraft-labs/reprobuild-packages/fa2b609faee669f0e8c6dfcd5b65cd9e360ef9cc";
       flake = false;
     };
 
@@ -124,6 +124,9 @@
                 services.runquotad.enable = true;
                 services.runquotad.members = [ "alice" ];
                 services.runquotad.hostConfig.memoryBytes = 25769803776;
+                # The shipper's launchd job, without a [fleet] table to
+                # imply it.
+                services.runquotad.fleetShip.enable = true;
               }
             ];
           };
@@ -536,15 +539,14 @@
               ];
             };
           };
-          # THE FLEET HUB, packaged apart from the hosts' binaries: it links
-          # libzstd, which no host's build needs (apps/hub-entrypoints.txt).
-          # Built from the same sources and the same build script, so the
+          # THE FLEET HUB, packaged apart from the hosts' binaries, since no
+          # host runs it (apps/hub-entrypoints.txt). Its zstd is compiled in
+          # (runquota_zstd), as the shipper's is. Built from the same sources and the same build script, so the
           # daemon a deployment runs and the schema a consumer's check creates
           # with it are the ones the hub tests exercise.
           runquota-hubd = runquota.overrideAttrs (old: {
             pname = "runquota-hubd";
             RUNQUOTA_ENTRYPOINTS = "apps/hub-entrypoints.txt";
-            buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.zstd ];
             installPhase = ''
               runHook preInstall
               mkdir -p "$out/bin"
@@ -639,6 +641,37 @@
                       RunAtLoad
                       ;
                   };
+                  # The fleet shipper's timer and unit (the full host config
+                  # has [fleet], which turns it on), and its launchd job.
+                  # Store paths are dropped, as below, so this EVALUATION
+                  # check demands no build.
+                  nixosShipTimer = builtins.toJSON {
+                    inherit (nixosEval.config.systemd.timers.runquota-fleet-ship) wantedBy timerConfig;
+                  };
+                  nixosShipService = builtins.toJSON (
+                    removeAttrs nixosEval.config.systemd.services.runquota-fleet-ship.serviceConfig [ "ExecStart" ]
+                  );
+                  nixosShipExecStart = builtins.unsafeDiscardStringContext nixosEval.config.systemd.services.runquota-fleet-ship.serviceConfig.ExecStart;
+                  # The shipper runs `curl` from PATH: the unit's and the
+                  # job's must carry a store curl first.
+                  nixosShipPath = builtins.unsafeDiscardStringContext nixosEval.config.systemd.services.runquota-fleet-ship.environment.PATH or "";
+                  darwinShipPath = builtins.unsafeDiscardStringContext darwinEval.config.launchd.daemons.runquota-fleet-ship.serviceConfig.EnvironmentVariables.PATH or "";
+                  darwinShip = builtins.toJSON (
+                    let
+                      job = darwinEval.config.launchd.daemons.runquota-fleet-ship.serviceConfig;
+                    in
+                    {
+                      inherit (job)
+                        Label
+                        UserName
+                        StartInterval
+                        ProcessType
+                        LowPriorityIO
+                        Nice
+                        ;
+                      args = map builtins.unsafeDiscardStringContext job.ProgramArguments;
+                    }
+                  );
                   nixosTmpfiles = builtins.toJSON nixosEval.config.systemd.tmpfiles.rules;
                   # The host budget file each module renders, which the
                   # daemon's strict reader must accept.
@@ -846,6 +879,37 @@
                     exit 1
                   fi
                   grep -F '/etc/runquota' darwin-activation
+
+                  # The fleet shipper: every 5 minutes with jitter, as the
+                  # daemon's account, at idle priority; the launchd job
+                  # under taskpolicy -b.
+                  printf '%s' "$nixosShipTimer" > ship-timer
+                  grep -F '"wantedBy":["timers.target"]' ship-timer
+                  grep -F '"OnUnitActiveSec":"5min"' ship-timer
+                  grep -F '"RandomizedDelaySec":"60s"' ship-timer
+                  printf '%s' "$nixosShipService" > ship-service
+                  grep -F '"User":"${hostState.user}"' ship-service
+                  grep -F '"Nice":19' ship-service
+                  grep -F '"IOSchedulingClass":"idle"' ship-service
+                  grep -F '"Type":"oneshot"' ship-service
+                  case "$nixosShipExecStart" in
+                    */bin/runquota\ fleet\ ship) ;;
+                    *) echo "unexpected shipper ExecStart: $nixosShipExecStart" >&2; exit 1 ;;
+                  esac
+                  case "$nixosShipPath" in
+                    /nix/store/*-curl-*/bin:*) ;;
+                    *) echo "the shipper unit's PATH has no store curl first: $nixosShipPath" >&2; exit 1 ;;
+                  esac
+                  case "$darwinShipPath" in
+                    /nix/store/*-curl-*/bin:*) ;;
+                    *) echo "the shipper job's PATH has no store curl first: $darwinShipPath" >&2; exit 1 ;;
+                  esac
+                  printf '%s' "$darwinShip" > darwin-ship
+                  grep -F '"StartInterval":300' darwin-ship
+                  grep -F '"ProcessType":"Background"' darwin-ship
+                  grep -F '"UserName":"${hostState.user}"' darwin-ship
+                  grep -F '"args":["/usr/sbin/taskpolicy","-b",' darwin-ship
+                  grep -F '/bin/runquota","fleet","ship"]' darwin-ship
 
                   printf '%s' "$nixosService" > nixos-service
                   grep -F 'RuntimeDirectory' nixos-service
@@ -1078,10 +1142,14 @@
           # ClickHouse refuses to start without a time-zone database, and NixOS
           # has no /usr/share/zoneinfo, hence TZDIR.
           devShells.hub = self'.devShells.default.overrideAttrs (old: {
-            nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.clickhouse ];
-            # The hub links libzstd (runquota_fleet_hub/zstd); in buildInputs
-            # so the compiler wrapper adds its headers and library path.
-            buildInputs = (old.buildInputs or [ ]) ++ [ pkgs.zstd ];
+            # openssl mints the certificate authorities the shipper's
+            # pinned-CA case needs, and socat terminates TLS in front of the
+            # hub for it (hub-tests/t_fleet_ship.nim).
+            nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [
+              pkgs.clickhouse
+              pkgs.openssl
+              pkgs.socat
+            ];
             RUNQUOTA_CLICKHOUSE = "${pkgs.clickhouse}/bin/clickhouse";
             TZDIR = "${pkgs.tzdata}/share/zoneinfo";
           });

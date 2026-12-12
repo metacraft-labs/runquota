@@ -11,7 +11,7 @@
 ## registered in ``extension_registry``.
 
 const
-  spineSchemaVersion* = 15'i64
+  spineSchemaVersion* = 16'i64
     ## The schema version this build understands. A database whose
     ## ``user_version`` exceeds it is REFUSED, never degraded (see
     ## ``openObservationStore``).
@@ -1094,10 +1094,22 @@ begin
 end;
 """
 
+  # SCHEMA VERSION 16: THE SHIPPER'S DEFERRAL. A host whose `[fleet]
+  # defer-while-leased` is true does not export while a lease is live, for
+  # at most 24 hours; the daemon decides it inside ExportSince
+  # (``fleet.deferExport``) and keeps here when deferring began (NULL: not
+  # deferring) and how many exports it made anyway after 24 hours.
+  # docs/database.md, "Shipping to the fleet store".
+  migrationV16 = """
+alter table fleet_shipping add column deferring_since_unix_millis integer;
+alter table fleet_shipping add column forced_after_deferral integer not null
+  default 0;
+"""
+
   migrations* = [migrationV1, migrationV2, migrationV3, migrationV4,
                  migrationV5, migrationV6, migrationV7, migrationV8,
                  migrationV9, migrationV10, migrationV11, migrationV12,
-                 migrationV13, migrationV14, migrationV15]
+                 migrationV13, migrationV14, migrationV15, migrationV16]
     ## Index ``i`` migrates ``user_version`` ``i`` to ``i + 1``.
 
 static:

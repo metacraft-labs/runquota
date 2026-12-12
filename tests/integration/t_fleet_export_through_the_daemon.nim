@@ -20,9 +20,25 @@
 ##   the next export carries the execution again. Mutation: the daemon not
 ##   routing `BackfillJournal` to the fleet handler (the request is
 ##   refused as unknown).
+## * `[fleet] defer-while-leased`: while a lease is held `ExportSince` is
+##   refused as deferred (stable text `fleet export deferred`) and the
+##   deferral's start is reported; once the lease ends the export runs and
+##   its ack clears the start. The shipper's configuration (hub, CA file,
+##   token file, the deferral switch) is reported by `fleet status --json`.
+##   Mutations: the daemon not consulting the deferral (the export runs);
+##   live leases not counted (it is never deferred).
+## * A daemon whose store is still being opened (its open-time
+##   `quick_check` waits behind a real `sqlite3` holding an exclusive lock)
+##   refuses `ExportSince` as not ready (stable text `fleet export not
+##   ready`), not as "capture is off", and `runquota fleet ship` then exits
+##   0 without recording a failure; once the store is open the export runs.
+##   Mutations: the daemon answering "capture is off" in that window (the
+##   shipper records a failure and backs off); the shipper not reading the
+##   not-ready text (it exits 1).
 ## * A reload without `[fleet]` turns the journal off, and `ExportSince` and
-##   `BackfillJournal` are then refused as not shipping. Mutation: the reload not re-planning the
-##   journal (a lease after it is still journaled).
+##   `BackfillJournal` are then refused as not shipping. Mutation: the
+##   reload not re-planning the journal (a lease after it is still
+##   journaled).
 ##
 ## The refusal of a non-administrator is in
 ## `t_participant_reads_aggregates_only`, which has a real second uid.
@@ -40,14 +56,22 @@ when defined(linux) or defined(macosx):
   import daemon_binary
   import pinned_cpu_pressure
   import private_daemon_fixture
+  import runquota_observation_store
+  import sqlite_lock_holder
 
   const GiB = 1024'u64 * 1024 * 1024
 
-  proc hostFile(root: string; fleet: bool) =
+  proc hostFile(root: string; fleet: bool; deferWhileLeased = false;
+                tokenFile = "") =
     var text = "schema = \"runquota.host-config.v1\"\n"
     if fleet:
       text.add("\n[fleet]\nhub = \"https://hub.example.invalid\"\n" &
+        "hub-ca-file = \"/etc/runquota/fleet-hub-ca.pem\"\n" &
         "share-owners = [\"" & $getuid() & "\"]\n")
+      if deferWhileLeased:
+        text.add("defer-while-leased = true\n")
+      if tokenFile.len > 0:
+        text.add("token-file = \"" & tokenFile & "\"\n")
     writeFile(root / "host.toml", text)
 
   proc startDaemon(root, socket: string): Process =
@@ -203,6 +227,115 @@ when defined(linux) or defined(macosx):
         if daemon != nil: stopOwned(daemon)
         try: removeDir(root)
         except CatchableError: discard
+    test "defer-while-leased: no export while a lease is held, then one":
+      let root = scratchDir("rqfleetdefer")
+      let socket = root / "ep" / "d.sock"
+      let db = root / "observations.sqlite3"
+      hostFile(root, fleet = true, deferWhileLeased = true)
+      var daemon: Process = nil
+      try:
+        daemon = startDaemon(root, socket)
+        prerequisite awaitSocket(daemon, socket),
+          daemon.startupContext("the daemon did not bind " & socket)
+        putEnv("RUNQUOTA_SOCKET", socket)
+        putEnv("RUNQUOTA_ENDPOINT_SCOPE", "private")
+        putEnv("RUNQUOTA_MEMORY_CAP", "none")
+        prerequisite awaitJournal(socket, true), "the journal never came on"
+        # The shipper's configuration is reported, paths only.
+        let configured = fleetStatus(socket)
+        check configured{"hub"}.getStr == "https://hub.example.invalid"
+        check configured{"hub_ca_file"}.getStr ==
+          "/etc/runquota/fleet-hub-ca.pem"
+        check configured{"token_file"}.kind == JNull
+        check configured{"defer_while_leased"}.getBool
+        finishOne("fleet-deferred")
+        check awaitJournaled(db, "fleet-deferred")
+
+        # A lease held: the export is deferred, and that is recorded.
+        var holder = connectDefault()
+        var session = holder.registerSession("rq-fleet-hold", "1")
+        var lease = session.requestLease(resourceRequest("fleet-hold",
+          milliCpu(100), bytes(1024'u64 * 1024'u64)))
+        check lease.active
+        var client = connectDefault()
+        expect RunQuotaClientError:
+          discard client.exportSince()
+        check client.lastDiagnostic.message.startsWith(
+          "fleet export deferred")
+        client.close()
+        let deferring = fleetStatus(socket)
+        check deferring{"store"}{"deferring_since_unix_millis"}.kind == JInt
+        check deferring{"store"}{"forced_after_deferral"}.getInt == 0
+
+        # Released: the export runs, and its ack ends the deferral.
+        lease.markStarting()
+        lease.markRunning(childProcessId = uint64(getCurrentProcessId()))
+        lease.finish(succeeded())
+        session.closeSession()
+        holder.close()
+        var after = connectDefault()
+        let answer = after.exportSince()
+        check answer.artifacts.len == 1
+        after.ackExport(AckExportMessage(seq: answer.lastSeq))
+        after.close()
+        check fleetStatus(socket){"store"}{
+          "deferring_since_unix_millis"}.kind == JNull
+      finally:
+        if daemon != nil: stopOwned(daemon)
+        try: removeDir(root)
+        except CatchableError: discard
+
+    test "a store still being opened: not ready, and the shipper waits":
+      let root = scratchDir("rqfleetopen")
+      let socket = root / "ep" / "d.sock"
+      let db = root / "observations.sqlite3"
+      let token = root / "host-token"
+      writeFile(token, "fleet-test-token\n")
+      setFilePermissions(token, {fpUserRead, fpUserWrite})
+      hostFile(root, fleet = true, tokenFile = token)
+      # A real, current-schema store, so the daemon's open takes the path
+      # that runs the check; then a real exclusive lock the check waits on.
+      block:
+        let fixture = openObservationStore(db)
+        require fixture.captureEnabled
+      let ready = root / "lock-ready"
+      var holder = startSqliteLockHolder(db, ready, exclusive = true)
+      var held = awaitSqliteLock(ready)
+      var daemon: Process = nil
+      try:
+        require held
+        daemon = startDaemon(root, socket)
+        prerequisite awaitSocket(daemon, socket),
+          daemon.startupContext("the daemon did not bind " & socket)
+        putEnv("RUNQUOTA_SOCKET", socket)
+        putEnv("RUNQUOTA_ENDPOINT_SCOPE", "private")
+        putEnv("RUNQUOTA_MEMORY_CAP", "none")
+        var client = connectDefault()
+        expect RunQuotaClientError:
+          discard client.exportSince()
+        check client.lastDiagnostic.message.startsWith(
+          "fleet export not ready")
+        client.close()
+        let (code, text) = cli(privateEnv(socket), ["fleet", "ship", "--now"])
+        checkpoint text
+        check code == 0
+        check "not ready" in text
+        # Released well inside the check's 5 s busy timeout.
+        releaseSqliteLock(holder)
+        held = false
+        prerequisite awaitJournal(socket, true), "the store never opened"
+        let status = fleetStatus(socket)
+        check status{"store"}{"consecutive_failures"}.getInt == 0
+        check status{"store"}{"last_error"}.kind == JNull
+        var after = connectDefault()
+        discard after.exportSince()
+        after.close()
+      finally:
+        if held: releaseSqliteLock(holder)
+        if daemon != nil: stopOwned(daemon)
+        try: removeDir(root)
+        except CatchableError: discard
+
 else:
   import ../support/reasoned_skip
   platformUnavailable("t_fleet_export_through_the_daemon", "Linux and macOS",

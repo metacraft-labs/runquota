@@ -1,0 +1,121 @@
+name: Windows fleet shipper
+
+# THE FLEET SHIPPER ON WINDOWS, THROUGH THE INSTALLED PACKAGE. Builds the
+# MSI exactly as a release does (scripts/release/build.ps1, the same pinned
+# release tooling), installs it, points runquotad's [fleet] at a loopback
+# test hub, registers the shipper's scheduled task with the packaged script,
+# runs it once, and checks what reached the hub, the daemon's acknowledged
+# cursor and the fleet spool's DACL (tests/windows/t_fleet_ship_task.ps1).
+#
+# WHY A GITHUB-HOSTED VM. The job installs a SYSTEM service and a SYSTEM
+# scheduled task; on the persistent self-hosted runners that would outlive
+# the job and meet the RunQuota already installed there. An ephemeral admin
+# VM runs the real MSI, service, Task Scheduler and NTFS with nothing left
+# behind (and runquota's compile gate runs there already: ci.yml,
+# windows-compile-gate).
+#
+# ON PULL REQUESTS INTO dev AND stable AND BY HAND, NOT ON EVERY PUSH:
+# Windows capacity is short, and a build-and-install run takes most of an
+# hour. No workflow runs on a pull request into `agents`: that branch is
+# gated by local checks only, and CI runs when it is promoted to dev. An
+# unfiltered `pull_request:` would run there too, so the bases are listed
+# explicitly, as in ci-reprobuild.yml and docs-pages.yml.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [dev, stable]
+    paths:
+      - 'apps/**'
+      - 'libs/**'
+      - 'packaging/**'
+      - 'scripts/release/**'
+      - 'tests/windows/**'
+      - 'runquota.nimble'
+      - 'config.nims'
+      - 'scripts/verify_windows_package.ps1'
+      - 'flake.lock'
+      - '.github/release.json'
+      - '.github/workflows/windows-fleet-ship.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  fleet-ship-task:
+    name: MSI, scheduled task and spool DACL
+    # A fork's pull request gets no secrets, so it could not build the MSI
+    # (the pinned tooling is private); it runs for this repository's own.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-2025
+    timeout-minutes: 120
+    env:
+      RELEASE_TARGET: windows-x86_64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Generate CI token
+        id: token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.CI_TOKEN_PROVIDER_APP_ID }}
+          private-key: ${{ secrets.CI_TOKEN_PROVIDER_PRIVATE_KEY }}
+          owner: metacraft-labs
+
+      # The tooling revision release.yml builds releases with, so this MSI
+      # is built the way a released one is.
+      - name: Check out the pinned release tooling
+        uses: actions/checkout@v4
+        with:
+          repository: metacraft-labs/metacraft-github-actions
+          ref: 2af8feb5fbdc1decdcab58d4bd4721cfa2e40c69
+          path: .release-tools
+          token: ${{ steps.token.outputs.token }}
+          persist-credentials: false
+
+      - name: Set tool paths
+        uses: actions/github-script@v7
+        with:
+          script: |
+            core.exportVariable('RELEASE_NODE', process.execPath);
+            core.exportVariable('RELEASE_TOOLS', require('path').resolve('.release-tools/release-tools'));
+
+      - name: Set up the Windows compiler
+        shell: pwsh
+        run: ./.release-tools/release-tools/setup-windows.ps1
+
+      - name: Authenticate pinned source dependencies
+        shell: bash
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          SCOPED_GIT_AUTH_REWRITES: "1"
+        run: |
+          source "$RELEASE_TOOLS/../git-auth/scoped-git-auth.sh"
+          scoped_git_auth_build
+          scoped_git_auth_emit >> "$GITHUB_ENV"
+
+      - name: Build and package the MSI
+        shell: pwsh
+        run: ./scripts/release/build.ps1 -Target $env:RELEASE_TARGET
+
+      - name: Install, ship from the scheduled task, check the spool
+        shell: pwsh
+        run: |
+          $msi = @(Get-ChildItem dist -Filter "runquota-*-$env:RELEASE_TARGET.msi")
+          if ($msi.Count -ne 1) { throw "expected one MSI in dist, found $($msi.Count)" }
+          ./tests/windows/t_fleet_ship_task.ps1 -Msi $msi[0].FullName -Logs test-logs/fleet-ship
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-fleet-ship-logs
+          path: test-logs/
+          if-no-files-found: warn
+          retention-days: 14

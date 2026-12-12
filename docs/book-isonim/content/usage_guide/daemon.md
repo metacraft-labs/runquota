@@ -375,6 +375,7 @@ in force from the next build.
 [fleet]
 hub                = "https://runquota-hub.example.com"
 token-file         = "/run/secrets/runquota-fleet/token"
+hub-ca-file        = "/etc/runquota/fleet-hub-ca.pem"  # the hub's CA, the only one trusted
 share-owners       = ["github-runner", "ci-*"]   # account names, uids or globs
 agent-owners       = ["agent"]                   # accounts coding agents run under
 defer-while-leased = false                       # true on benchmark hosts
@@ -386,13 +387,40 @@ store](/usage_guide/observations#shipping-to-the-fleet-store)). Removing it
 stops the journal; entries already in it stay until exported or until the
 table returns. `share-owners` and `agent-owners` are arrays of account names,
 decimal uids, or globs over names (`*` and `?` only); their rows ship.
-Absent, nobody's do. `hub` must be an `https://` URL and `token-file` an
-absolute path; they are the shipper's, and the daemon reads neither, but a
-typo is refused when the file is read rather than at the first ship.
-`defer-while-leased` is `true` or `false` (default `false`). A reload re-reads
-the table; there is no `runquota config set` spelling for it. Under Nix the
-module's `fleet` option set (`enable`, `hub`, `tokenFile`, `shareOwners`,
-`agentOwners`, `deferWhileLeased`) renders it.
+Absent, nobody's do. `hub` must be an `https://` URL, or an `http://` one on
+a loopback address (`127.0.0.1`, `[::1]`, `localhost`: a hub on this host, behind a
+local TLS terminator or under test), never plain HTTP across a network.
+`token-file` and `hub-ca-file` are absolute paths. All three are the
+shipper's: the daemon contacts no hub and reads neither file, but a typo is
+refused when the host file is read rather than at the first ship. The
+shipper trusts only the certificate authority in `hub-ca-file`, never the
+system's, so it refuses an `https://` hub without one. `defer-while-leased`
+is `true` or `false` (default `false`): while any lease is held the daemon
+defers exports, for at most a day, after which it exports anyway and counts
+it. A reload re-reads the table; there is no `runquota config set` spelling
+for it. Under Nix the module's `fleet` option set (`enable`, `hub`,
+`tokenFile`, `hubCaFile`, `shareOwners`, `agentOwners`, `deferWhileLeased`)
+renders it.
+
+**The shipper** is `runquota fleet ship`, a short-lived process a timer
+starts every five minutes; it is not part of the daemon. The NixOS and
+nix-darwin modules define that timer wherever `fleet` is enabled
+(`services.runquotad.fleetShip.enable`, with `fleetShip.cpuAffinity` on
+NixOS to keep it on a benchmark host's housekeeping CPUs): a systemd timer
+with up to a minute of jitter, at `nice 19` and idle I/O, and a launchd
+job under `taskpolicy -b`. On Windows the package installs
+`runquota-fleet-ship-task.ps1`, which an administrator runs once to
+register the equivalent scheduled task (as `SYSTEM`, the service's
+account, at below-normal priority, running the `runquota.exe` installed
+beside the service's binary; `-Remove` deletes it). The shipper sends
+with `curl`, which the Nix modules put first on its `PATH`. Against an
+`https` hub it trusts only `hub-ca-file`, and on macOS it refuses Apple's
+`/usr/bin/curl`, which also trusts the system keychain. The shipper
+reads the hub and its backoff from the daemon, sends what the journal
+holds, and records a failure and the next attempt (five minutes, doubling
+to an hour) for its next run; `--now` ignores that wait, and
+`--backfill-since YYYY-MM-DD` first journals this host's history since
+that day.
 
 ### Memory-heavy requests
 

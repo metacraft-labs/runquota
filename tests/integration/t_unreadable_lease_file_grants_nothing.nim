@@ -161,12 +161,18 @@ when defined(posix):
       ownerId: uint64(getuid()), cpuMilli: 8000, label: "crafted")
 
   proc installLeaseFile(scene: var RestartScene; bytes: string) =
-    ## Start and stop a daemon once, so the rendezvous directory exists and
-    ## passes the daemon's own verification, then put the file in place
-    ## owner-only, as the daemon writes it.
+    ## Create the rendezvous directory with the daemon's own create-and-verify
+    ## code (`prepareEndpointDir`), then put the file in place owner-only, as
+    ## the daemon writes it.
+    ##
+    ## NO DAEMON RUNS HERE, so the case's own daemon is the first and only
+    ## one on its endpoint. This used to start and stop a throwaway daemon to
+    ## create the directory; a private daemon refuses an endpoint that
+    ## already exists, so a stop of that daemon which left its socket failed
+    ## the case with "private RunQuota endpoint already exists" (once, on a
+    ## loaded CI host), with nothing to say which daemon left the path.
     if not dirExists(scene.endpointDir):
-      scene.startDaemon()
-      discard scene.stopDaemon()
+      scene.prepareEndpointDir()
     let path = scene.leaseFilePath
     let staging = path & ".test"
     writeFile(staging, bytes)
@@ -233,6 +239,15 @@ when defined(posix):
         [liveRecord(child.processID)])
       bytes.corruptRecordLabel(0)
       scene.installLeaseFile(bytes)
+      # THIS CASE'S DAEMON IS THE FIRST ON ITS ENDPOINT: nothing is at the
+      # socket path and no daemon has held the lifetime lock. A private
+      # daemon refuses an endpoint that already exists, so a daemon run
+      # before this one (installing the file used to start and stop one)
+      # is a second daemon on the path, and a stop of it that left its
+      # socket once failed this case with "private RunQuota endpoint
+      # already exists".
+      check not pathExists(scene.socket)
+      check not pathExists(scene.socket & ".lock")
       scene.startDaemon()
       check scene.requestHeld(1000)
       let status = scene.leaseFileStatus()

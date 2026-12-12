@@ -27,10 +27,17 @@
 
 import std/[monotimes, os, osproc, streams, strutils, times]
 
-proc startSqliteLockHolder*(dbPath, readyFile: string): Process =
+proc startSqliteLockHolder*(dbPath, readyFile: string;
+                           exclusive = false): Process =
   ## Starts a ``sqlite3`` process that takes the write lock on ``dbPath``
   ## (``begin immediate``) and writes ``locked`` to ``readyFile`` once it
   ## has it. The lock is held until ``releaseSqliteLock``.
+  ##
+  ## ``exclusive`` takes ``begin exclusive`` in rollback-journal mode
+  ## instead, which blocks READERS too (under WAL an exclusive writer does
+  ## not): a daemon's open-time ``quick_check`` then waits on it, holding
+  ## the daemon's store in "verifying" for as long as the test says. The
+  ## check gives up after its 5 s busy timeout, so release it before then.
   let tool = findExe("sqlite3")
   doAssert tool.len > 0,
     "the sqlite3 tool is not on PATH; the dev shell provides it"
@@ -38,7 +45,10 @@ proc startSqliteLockHolder*(dbPath, readyFile: string): Process =
     options = {poStdErrToStdOut})
   # `.timeout` lets the holder queue behind a writer that is just finishing,
   # rather than fail at once; nothing else should be writing yet.
-  result.inputStream.write(".timeout 5000\nbegin immediate;\n.once '" &
+  let begin =
+    if exclusive: "pragma journal_mode = delete;\nbegin exclusive;\n"
+    else: "begin immediate;\n"
+  result.inputStream.write(".timeout 5000\n" & begin & ".once '" &
     readyFile.replace('\\', '/') & "'\nselect 'locked';\n")
   result.inputStream.flush()
 

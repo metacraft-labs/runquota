@@ -45,6 +45,7 @@
     enable = true;
     hub = "https://runquota-hub.example.invalid";
     tokenFile = "/run/agenix/runquota-fleet/token";
+    hubCaFile = "/etc/runquota/fleet-hub-ca.pem";
     shareOwners = [
       "github-runner"
       "ci-*"

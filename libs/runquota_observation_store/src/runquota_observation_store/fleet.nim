@@ -104,6 +104,11 @@ type
     nextAttemptAtUnixMillis*: Option[int64]
     lastError*: string
     unshippedPruned*: seq[(string, int64)]
+    deferringSinceUnixMillis*: Option[int64]
+      ## When the daemon began deferring exports because a lease was live
+      ## (`deferExport`); none when it is not deferring.
+    forcedAfterDeferral*: int64
+      ## Exports made anyway after `maxDeferralMillis` of deferral.
 
   JournalEntry = object
     seq: int64
@@ -272,7 +277,9 @@ proc fleetStatus*(store: ObservationStore): FleetStatus =
     "|| '|' || consecutive_failures || '|' || " &
     "coalesce(next_attempt_at_unix_millis, '') || '|' || " &
     "coalesce(hex(last_error), '') || '|' || (select count(*) from " &
-    "ship_journal where seq > f.acked_seq) from fleet_shipping f where id = 1;")
+    "ship_journal where seq > f.acked_seq) || '|' || " &
+    "coalesce(deferring_since_unix_millis, '') || '|' || " &
+    "forced_after_deferral from fleet_shipping f where id = 1;")
   if not outcome.ok:
     result.detail = outcome.error.strip()
     return
@@ -285,7 +292,7 @@ proc fleetStatus*(store: ObservationStore): FleetStatus =
     result.unshippedPruned = readUnshippedPruned(store.path)
     return
   let f = rows[0].split('|')
-  if f.len != 8:
+  if f.len != 10:
     result.ok = false
     result.detail = "unreadable fleet_shipping row"
     return
@@ -298,6 +305,8 @@ proc fleetStatus*(store: ObservationStore): FleetStatus =
   result.nextAttemptAtUnixMillis = optInt(f[5])
   result.lastError = hexText(f[6])
   result.backlog = optInt(f[7]).get(0)
+  result.deferringSinceUnixMillis = optInt(f[8])
+  result.forcedAfterDeferral = optInt(f[9]).get(0)
   result.unshippedPruned = readUnshippedPruned(store.path)
 
 # ---------------------------------------------------------------------------
@@ -330,7 +339,10 @@ proc ackExport*(store: ObservationStore; seq: int64; failed: bool;
   if not store.runStatement(
       "update fleet_shipping set acked_seq = max(acked_seq, " & $seq &
       "), consecutive_failures = 0, last_error = null, " &
-      "next_attempt_at_unix_millis = null, last_success_at_unix_millis = " &
+      "next_attempt_at_unix_millis = null, deferring_since_unix_millis = " &
+      "case when coalesce((select max(seq) from ship_journal), 0) <= " &
+      "max(acked_seq, " & $seq & ") then null else " &
+      "deferring_since_unix_millis end, last_success_at_unix_millis = " &
       $nowUnixMillis & " where id = 1;"):
     return "could not record the acknowledgement: " & store.lastError
   ""
@@ -542,6 +554,71 @@ proc backfillJournal*(store: ObservationStore; sinceUnixMillis: int64;
     return
   result.oldestStartedAtUnixMillis = optInt(oldest.lines[0])
   result.ok = true
+
+const
+  maxDeferralMillis* = 24'i64 * 60 * 60 * 1000
+    ## How long `[fleet] defer-while-leased` may hold exports back: after
+    ## a day of deferral the host ships anyway, so a benchmark host that is
+    ## always leased still ships once a day.
+
+type
+  FleetDeferral* = enum
+    ## `deferExport`'s answer.
+    fdShip = "ship"
+      ## No lease is live: export.
+    fdDefer = "defer"
+      ## A lease is live and the deferral is younger than a day: export
+      ## nothing now.
+    fdShipForced = "ship-forced"
+      ## A lease is live but the deferral is a day old: export anyway, and
+      ## it is counted.
+
+proc deferExport*(store: ObservationStore; leaseLive: bool;
+                  nowUnixMillis: int64; decision: var FleetDeferral): string =
+  ## `[fleet] defer-while-leased`, decided by the daemon at each
+  ## ExportSince (the shipper keeps no state). `leaseLive` is whether any
+  ## lease is held now. The first deferral records when deferring began;
+  ## an export with no lease live clears it, and so does a successful
+  ## `ackExport` that leaves nothing pending, so a forced run drains the
+  ## backlog instead of one batch a day. Each export made anyway after
+  ## `maxDeferralMillis` is counted in `forced_after_deferral`.
+  ##
+  ## NOTHING PENDING, NOTHING TO DEFER. With the backlog empty an export
+  ## carries nothing, so it is an ordinary one even while a lease is live:
+  ## not counted, and it ends any deferral. Otherwise a host that is always
+  ## leased would, once drained, count a forced export at every tick, and
+  ## rows written during its next measurement would ship at once under a
+  ## start a day old; with the deferral ended they start their own.
+  ## Empty on success, else why not (then `decision` is `fdShip`). Never
+  ## raises.
+  decision = fdShip
+  let status = store.fleetStatus()
+  if not status.ok:
+    return "fleet state unreadable: " & status.detail
+  if not leaseLive or status.backlog <= 0:
+    # No lease, or nothing pending: the deferral, if any, is over. Kept,
+    # it would force the next rows' shipping at once, under a start that
+    # no longer describes anything.
+    if status.deferringSinceUnixMillis.isSome and not store.runStatement(
+        "update fleet_shipping set deferring_since_unix_millis = null " &
+        "where id = 1;"):
+      return "could not end the deferral: " & store.lastError
+    return ""
+  if status.deferringSinceUnixMillis.isNone:
+    if not store.runStatement("insert into fleet_shipping (id) values (1) " &
+        "on conflict (id) do nothing;\nupdate fleet_shipping set " &
+        "deferring_since_unix_millis = " & $nowUnixMillis & " where id = 1;"):
+      return "could not record the deferral: " & store.lastError
+    decision = fdDefer
+    return ""
+  if nowUnixMillis - status.deferringSinceUnixMillis.get < maxDeferralMillis:
+    decision = fdDefer
+    return ""
+  if not store.runStatement("update fleet_shipping set " &
+      "forced_after_deferral = forced_after_deferral + 1 where id = 1;"):
+    return "could not count the forced export: " & store.lastError
+  decision = fdShipForced
+  ""
 
 proc pruneAcknowledgedJournal*(store: ObservationStore): int64 =
   ## The retention pass's part: deletes the entries at or below the

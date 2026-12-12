@@ -19,8 +19,7 @@ if [ "${RUNQUOTA_TEST_KNOBS:-0}" = 1 ]; then
 fi
 
 # WHICH APPS. apps/entrypoints.txt by default; the fleet hub's
-# (apps/hub-entrypoints.txt) link libzstd, which only the `hub` dev shell
-# carries, so they are built only when asked for.
+# (apps/hub-entrypoints.txt), which no host installs, only when asked for.
 entrypoints="${RUNQUOTA_ENTRYPOINTS:-apps/entrypoints.txt}"
 
 while read -r name path _; do

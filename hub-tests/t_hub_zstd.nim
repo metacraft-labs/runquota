@@ -17,7 +17,7 @@
 
 import std/[os, tempfiles, unittest]
 
-import runquota_fleet_hub/zstd
+import runquota_zstd
 
 suite "bounded zstd decompression":
   var dir = ""
