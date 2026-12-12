@@ -47,6 +47,9 @@ type
     arUnknownFormat = "refused-unknown-format"
     arSchema = "refused-schema"
     arManifest = "refused-manifest"
+    arPolicy = "refused-policy"
+      ## Redacted under a policy its consent class does not allow (the
+      ## hub's floors, `policyFloorRefusal`).
 
   ArtifactCheck* = object
     refusal*: ArtifactRefusal
@@ -55,6 +58,30 @@ type
     version*: int64
     manifest*: seq[(string, string)]
     extensionTables*: seq[string]
+
+proc policyFloorRefusal*(version: int64; consentClass,
+                         policy: string): string =
+  ## Why an artifact's policy breaks the floor of its consent class, or "".
+  ## From store schema 17, where `ci` exists, a service artifact must be
+  ## under `ci` and a person's under `default`; before it, a host shipped
+  ## both under `default`, and `default` alone is accepted. Never `strict`
+  ## (its ids are re-keyed per export, so it cannot join anything) and
+  ## never `none`.
+  let wanted =
+    if version >= consentTablesVersion:
+      case consentClass
+      of "service": "ci"
+      of "person": "default"
+      else: ""
+    else:
+      if consentClass in ["service", "person"]: "default" else: ""
+  if wanted.len == 0:
+    return "an unknown consent class"
+  if policy != wanted:
+    return "a " & consentClass & " artifact at schema " & $version &
+      " must be redacted under " & wanted & ", not " &
+      (if policy.len == 0: "no policy" else: policy)
+  ""
 
 proc manifestValue*(check: ArtifactCheck; key: string): string =
   for (k, v) in check.manifest:
@@ -195,5 +222,15 @@ proc checkArtifact*(path: string): ArtifactCheck =
     result.detail = "not a fleet artifact (format " &
       (if result.manifestValue("artifact.format").len == 0: "missing"
        else: "unknown") & ")"
+    return
+  # THE POLICY FLOORS, before anything is admitted or inserted: the host
+  # classifies its owners, and the floor stops it shipping a class less
+  # redacted than the class allows.
+  let floor = policyFloorRefusal(result.version,
+    result.manifestValue("artifact.consent_class"),
+    result.manifestValue("policy"))
+  if floor.len > 0:
+    result.refusal = arPolicy
+    result.detail = floor
     return
   result.refusal = arAccepted

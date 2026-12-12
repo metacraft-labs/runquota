@@ -1367,6 +1367,27 @@ what was shipped, the fleet hub's operator erases it there. The answer
 says whether the owner is sharing, since when, and whether an erasure is
 pending.
 
+**Consent and erasure at the hub.** From store schema 17, consent
+intervals and erasures are journaled like rows. They travel in the next
+artifact of their owner's class: a listed owner's in the service artifact,
+anyone else's in the person artifact. A backfill sends them all again, and
+an erasure is pending until the hub acknowledges its batch. The hub keeps
+each interval's latest state. For each erasure it records a tombstone,
+then deletes that owner's rows of that host that started before it. The
+rows go from every table that holds them, children before parents, and a
+run is kept while another owner's execution names it. The deletes reach
+the daily rollup too. Every touched table is then compacted, so the rows
+are gone from disk. Every later ingest drops a row a tombstone covers,
+whichever host or backfill sends it, and `ingest_batches` counts both the
+rows erased and the rows erased on arrival. The operator erases an owner
+the host still lists, or one whose host is gone, with `runquota-hubd
+owners forget <fleet-name> <owner-uid> --scratch DIR`. It runs under the
+hub's writer lock and covers the name's former host ids too. The hub also
+holds each artifact to its class's policy: from schema 17 a service
+artifact must be under `ci` and a person's under `default`, and before 17
+both are under `default`. Any other policy, `strict` and `none` included,
+is refused as `refused-policy` (HTTP 422) and nothing of it is inserted.
+
 Each class present becomes one artifact, `runquota.fleet-artifact.v1`: an
 SQLite file built fresh from the migration ladder, holding the selected rows,
 their runs, the identity rows they reference, the extension registry rows of

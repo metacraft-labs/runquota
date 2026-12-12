@@ -55,7 +55,7 @@ const
   batchColumns = ["fleet_name", "host_id", "received_at_unix_millis",
     "digest", "artifact_bytes", "format_version", "outcome", "detail",
     "rows_inserted", "rows_skipped", "unshipped_pruned",
-    "lost_until_unix_millis"]
+    "lost_until_unix_millis", "rows_erased", "rows_erased_on_arrival"]
 
   acceptedOutcome* = "accepted"
 
@@ -115,6 +115,12 @@ type
     lostUntilUnixMillis*: int64
       ## For a `possibly-lost` row (`durability`), the end of the window
       ## that starts at `receivedAtUnixMillis`; 0 on every other row.
+    rowsErased*: seq[(string, int64)]
+      ## Per table, the stored rows the artifact's erasures removed
+      ## (revision 5, `consent`).
+    rowsErasedOnArrival*: seq[(string, int64)]
+      ## Per table, the artifact's own rows a tombstone covered, which were
+      ## not inserted.
 
 proc registryTables*(): seq[HubTable] =
   ## The hub's own tables, beside the artifact's (`ddl.createFleetSchema`).
@@ -136,8 +142,26 @@ proc registryTables*(): seq[HubTable] =
       col("detail", "String"), col("rows_inserted", "Map(String, Int64)"),
       col("rows_skipped", "Map(String, Int64)"),
       col("unshipped_pruned", "Map(String, Int64)"),
-      col("lost_until_unix_millis", "Int64")],
+      col("lost_until_unix_millis", "Int64"),
+      col("rows_erased", "Map(String, Int64)"),
+      col("rows_erased_on_arrival", "Map(String, Int64)")],
       engine: "MergeTree ORDER BY (fleet_name, received_at_unix_millis)"),
+    # Consent and erasure (revision 5, `consent`): the hosts' intervals as
+    # shipped, the latest state of each; and the tombstones, one per
+    # erasure, which every later ingest obeys.
+    HubTable(name: "owner_consent", columns: @[col("host_id", "String"),
+      col("owner_uid", "Int64"), col("opened_at_unix_millis", "Int64"),
+      col("closed_at_unix_millis", "Nullable(Int64)"),
+      col("version", "Int64")],
+      engine: "ReplacingMergeTree(version) ORDER BY (host_id, owner_uid, " &
+        "opened_at_unix_millis)"),
+    HubTable(name: "owner_erasure", columns: @[col("erasure_id", "String"),
+      col("host_id", "String"), col("owner_uid", "Int64"),
+      col("erased_before_unix_millis", "Int64"),
+      col("requested_at_unix_millis", "Int64"), col("source", "String"),
+      col("recorded_at_unix_millis", "Int64")],
+      engine: "ReplacingMergeTree ORDER BY (host_id, owner_uid, " &
+        "erased_before_unix_millis)"),
     # `durability`'s checkpoints: the newest by `sequence` is the one read.
     HubTable(name: "hub_checkpoints", columns: @[col("slot", "Int64"),
       col("sequence", "Int64"), col("at_unix_millis", "Int64"),
@@ -338,4 +362,6 @@ proc recordBatch*(ch: ClickHouse; batch: IngestBatch) =
   for counts in [batch.rowsInserted, batch.rowsSkipped, batch.unshippedPruned]:
     w.putMap(counts)
   w.putInt64(batch.lostUntilUnixMillis)
+  w.putMap(batch.rowsErased)
+  w.putMap(batch.rowsErasedOnArrival)
   ch.insertRowBinary("ingest_batches", batchColumns, w.buf)

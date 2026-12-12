@@ -44,8 +44,11 @@ const
     ("self_cpu_pct", "Float64"), ("self_rss_bytes", "Int64"),
     ("foreign_cpu_pct", "Float64"), ("foreign_rss_bytes", "Int64")]
     ## The ambient samples' figures, as the spine names and types them.
-  keyDailyKey = ["host_id", "hardware_id", "task_id", "command_stats_id",
-    "termination", "day"]
+  keyDailyKey* = ["host_id", "hardware_id", "task_id", "command_stats_id",
+    "termination", "owner_uid", "day"]
+    ## `owner_uid` (revision 5) so an erasure reaches the rollup
+    ## (`consent`): -1 for an execution with no owner, since a sorting key
+    ## cannot be NULL.
 
 proc col(name, chType: string): HubColumn =
   HubColumn(name: name, chType: chType, hubOnly: true)
@@ -55,7 +58,8 @@ proc rollupTables*(): seq[HubTable] =
   var keyDaily = HubTable(name: "key_daily", columns: @[
     col("host_id", "String"), col("hardware_id", "String"),
     col("task_id", "String"), col("command_stats_id", "String"),
-    col("termination", "String"), col("day", "Date"),
+    col("termination", "String"), col("owner_uid", "Int64"),
+    col("day", "Date"),
     col("sample_count", "SimpleAggregateFunction(sum, UInt64)"),
     col("duration_ms_sum", "SimpleAggregateFunction(sum, Int64)"),
     col("duration_ms_min", "SimpleAggregateFunction(min, Int64)"),
@@ -94,7 +98,7 @@ const
   executionKey = "host_id, coalesce(CAST(hardware_id AS Nullable(String)), " &
     "'') AS hardware_id, coalesce(CAST(task_id AS Nullable(String)), '') " &
     "AS task_id, command_stats_id, CAST(termination AS String) AS " &
-    "termination, " &
+    "termination, coalesce(owner_uid, -1) AS owner_uid, " &
     "toDate(fromUnixTimestamp64Milli(started_at_unix_millis), 'UTC') AS day"
   ambientKey = "host_id, toStartOfHour(fromUnixTimestamp64Milli(" &
     "sampled_at_unix_millis, 'UTC')) AS hour"
@@ -107,6 +111,17 @@ proc keyDailyFigures(): string =
     "countIf(" & cpuKnown & ") AS cpu_ms_count, sumIf(" & cpuMillis & ", " &
     cpuKnown & ") AS cpu_ms_sum, countIf(" & ioKnown & ") AS " &
     "io_bytes_count, sumIf(" & ioBytes & ", " & ioKnown & ") AS io_bytes_sum"
+
+proc keyDailySelect*(source, where: string): string =
+  ## `key_daily`'s rows computed from `source` (an `executions` table,
+  ## `FINAL` or not) under `where` ("" for every row): the materialized
+  ## view's query, which a rebuild and an erasure's recomputed day share so
+  ## the three never disagree.
+  "SELECT " & executionKey & ", " & keyDailyFigures() &
+    ", quantilesTDigestState(" & durationQuantiles & ")(duration_millis) " &
+    "AS duration_tdigest FROM " & source &
+    (if where.len > 0: " WHERE " & where else: "") & " GROUP BY " &
+    keyDailyKey.join(", ")
 
 proc rollupViewStatements*(database: string): seq[string] =
   ## The materialized views that feed the rollups, for `database`, a plain
@@ -121,10 +136,7 @@ proc rollupViewStatements*(database: string): seq[string] =
   @[
     "DROP VIEW IF EXISTS " & d & "key_daily_mv",
     "CREATE MATERIALIZED VIEW " & d & "key_daily_mv TO " & d &
-      "key_daily AS SELECT " & executionKey & ", " & keyDailyFigures() &
-      ", quantilesTDigestState(" & durationQuantiles & ")(duration_millis) " &
-      "AS duration_tdigest FROM " & d & "executions GROUP BY " &
-      keyDailyKey.join(", "),
+      "key_daily AS " & keyDailySelect(d & "executions", ""),
     "DROP VIEW IF EXISTS " & d & "ambient_hourly_mv",
     "CREATE MATERIALIZED VIEW " & d & "ambient_hourly_mv TO " & d &
       "ambient_hourly AS SELECT " & ambientKey & ", count() AS " &

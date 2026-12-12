@@ -52,6 +52,7 @@ import runquota_observation_store
 import ./approved
 import ./artifact
 import ./clickhouse
+import ./consent
 import ./ddl
 import ./normalize
 import ./registry
@@ -156,6 +157,13 @@ proc columnIndex(columns: seq[HubColumn]; name: string): int =
     if c.name == name:
       return i
   raise newException(TransferError, "no column " & name)
+
+proc findColumn(columns: seq[HubColumn]; name: string): int =
+  ## `columnIndex` for a column that may be absent: -1 then.
+  for i, c in columns:
+    if c.name == name:
+      return i
+  -1
 
 proc rowKey(row: seq[SqlValue]): string =
   ## One row's identity, storage classes included.
@@ -272,6 +280,11 @@ proc ingestArtifact*(ch: ClickHouse; host: RegisteredHost;
   # The copy's own foreign keys: the hub's file, so a failure is the hub's.
   let references = referencesOf(copy.path, byName)
   var pending: seq[(EncodedRows, TableCount)] = @[]
+  var shippedConsents: seq[ShippedConsent] = @[]
+  var shippedErasures: seq[ShippedErasure] = @[]
+  var erasedExecutions = initHashSet[string]()
+  var erasedRuns = initHashSet[string]()
+  var onArrival = initOrderedTable[string, int64]()
   try:
 
     # Step 2.
@@ -306,6 +319,70 @@ proc ingestArtifact*(ch: ClickHouse; host: RegisteredHost;
     let refusal = refusalOf(report)
     if refusal.len > 0:
       return refuse(refusal, report.detail)
+
+    # CONSENT AND ERASURE (store schema 17): the intervals and erasures the
+    # artifact carries, and every tombstone of this host, the new ones
+    # included. A row a tombstone covers is not inserted, wherever it came
+    # from (`consent`).
+    let consentFailure = readShippedConsent(artifactPath, shippedConsents,
+      shippedErasures)
+    if consentFailure.len > 0:
+      return refuse(copyFailedRefusal, consentFailure)
+    var tombstones = ch.loadTombstones(host.hostId)
+    for e in shippedErasures:
+      tombstones[e.ownerUid] = max(tombstones.getOrDefault(e.ownerUid,
+        low(int64)), e.erasedBeforeUnixMillis)
+    if tombstones.len > 0:
+      # Worked out on the stage, which holds the artifact's rows and the
+      # stored ones they reference: the executions and runs a tombstone
+      # covers. A run another owner's surviving execution names is kept.
+      let executionsTable = byName["executions"]
+      let runsTable = byName["runs"]
+      proc covered(row: seq[SqlValue]; columns: seq[HubColumn]): bool =
+        let owner = row[columns.columnIndex("owner_uid")]
+        let started = row[columns.columnIndex("started_at_unix_millis")]
+        owner.kind == svInt and started.kind == svInt and
+          owner.intValue in tombstones and
+          started.intValue < tombstones[owner.intValue]
+      # The runs first: a run the tombstone covers takes every execution
+      # it names, whoever owns it (as the host's export does), so it never
+      # comes back as a parent.
+      let runColumns = sqliteColumns(runsTable)
+      var coveredRuns = initHashSet[string]()
+      for row in readSqliteRows(stage.path, runsTable).rows:
+        if covered(row, runColumns):
+          coveredRuns.incl(rowKey(@[row[runColumns.columnIndex("host_id")],
+            row[runColumns.columnIndex("run_id")]]))
+      let execColumns = sqliteColumns(executionsTable)
+      var survivingRuns = initHashSet[string]()
+      for row in readSqliteRows(stage.path, executionsTable).rows:
+        let key = rowKey(@[row[execColumns.columnIndex("host_id")],
+          row[execColumns.columnIndex("execution_id")]])
+        let run = rowKey(@[row[execColumns.columnIndex("host_id")],
+          row[execColumns.columnIndex("run_id")]])
+        if covered(row, execColumns) or run in coveredRuns:
+          erasedExecutions.incl(key)
+        else:
+          survivingRuns.incl(run)
+      for run in coveredRuns:
+        if run notin survivingRuns:
+          erasedRuns.incl(run)
+
+    proc erasedOnArrival(table: HubTable; row: seq[SqlValue]): bool =
+      ## Whether a tombstone covers this row, through its execution or run.
+      if erasedExecutions.len == 0 and erasedRuns.len == 0:
+        return false
+      # Rows are in the table's SQLite column order (`readSqliteRows`).
+      let columns = sqliteColumns(table)
+      let hostAt = columns.findColumn("host_id")
+      let execAt = columns.findColumn("execution_id")
+      if hostAt >= 0 and execAt >= 0 and table.name != "runs" and
+          table.name != "run_ends":
+        return rowKey(@[row[hostAt], row[execAt]]) in erasedExecutions
+      let runAt = columns.findColumn("run_id")
+      if hostAt >= 0 and runAt >= 0 and table.name in ["runs", "run_ends"]:
+        return rowKey(@[row[hostAt], row[runAt]]) in erasedRuns
+      false
 
     # Step 4.
     # The approved extensions' rows, each with its execution's start: from
@@ -362,11 +439,17 @@ proc ingestArtifact*(ch: ClickHouse; host: RegisteredHost;
           held.incl(keyOf(row))
         for row in carried.rows:
           if keyOf(row) notin held:
-            fresh.rows.add(row)
+            if erasedOnArrival(table, row):
+              onArrival[name] = onArrival.getOrDefault(name) + 1
+            else:
+              fresh.rows.add(row)
       else:
         for row in readSqliteRows(stage.path, table).rows:
           if rowKey(row) notin before[name]:
-            fresh.rows.add(row)
+            if erasedOnArrival(table, row):
+              onArrival[name] = onArrival.getOrDefault(name) + 1
+            else:
+              fresh.rows.add(row)
       let shipped = count(copy.path, name)
       pending.add((encodeRows(fresh, [("host_id", host.hostId)]),
         TableCount(table: name, inserted: fresh.rows.len,
@@ -386,13 +469,36 @@ proc ingestArtifact*(ch: ClickHouse; host: RegisteredHost;
         held.incl(rowKey(@[row[keyAt[0]], row[keyAt[1]]]))
       var fresh = HubRows(table: rows.table)
       for row in rows.rows:
-        if rowKey(@[row[keyAt[0]], row[keyAt[1]]]) notin held:
-          fresh.rows.add(row)
+        let key = rowKey(@[row[keyAt[0]], row[keyAt[1]]])
+        if key notin held:
+          if key in erasedExecutions:
+            onArrival[rows.table.name] =
+              onArrival.getOrDefault(rows.table.name) + 1
+          else:
+            fresh.rows.add(row)
       pending.add((encodeRows(fresh), TableCount(table: rows.table.name,
         inserted: fresh.rows.len, skipped: rows.rows.len - fresh.rows.len)))
   except TransferError as error:
     return refuse(copyFailedRefusal, "a value that does not fit its " &
       "column: " & error.msg)
+
+  # THE ERASURES FIRST, then the rows: a tombstone is in place before any
+  # row it covers could arrive, and the erasure's recomputed rollup day is
+  # done before the fresh rows' own aggregates are added. A crash part way
+  # leaves the artifact unacknowledged; the host sends it again, and every
+  # step here is idempotent.
+  ch.recordConsent(host.hostId, shippedConsents)
+  var erasedCounts = initOrderedTable[string, int64]()
+  for e in shippedErasures:
+    let id = ch.recordTombstone(host.hostId, e.ownerUid,
+      e.erasedBeforeUnixMillis, e.requestedAtUnixMillis, "host",
+      nowUnixMillis)
+    for (table, n) in ch.eraseStored(id):
+      erasedCounts[table] = erasedCounts.getOrDefault(table) + n
+  for table, n in erasedCounts:
+    batch.rowsErased.add((table, n))
+  for table, n in onArrival:
+    batch.rowsErasedOnArrival.add((table, n))
 
   for i, (encoded, counted) in pending:
     ch.insertEncoded(encoded)

@@ -21,8 +21,12 @@
 ## * A well-formed artifact through the same path: 200. THE POSITIVE
 ##   CONTROL, so the refusals are the cases', not the path's.
 ##
-## NOT HERE: an artifact under a policy weaker than its consent class
-## allows. The hub's policy floors come later, and so does that case.
+## * The policy floors, read from the manifest of an artifact at store
+##   schema 17 or later: a service artifact under `default` (an agent's
+##   rows not under `ci`), a person's artifact under `ci`, a `strict` one
+##   and a `none` one: 422 `refused-policy`, nothing inserted. Mutation: the
+##   floor check removed (each case is then accepted, or for `strict`
+##   refused later by the merge, so its outcome differs).
 ##
 ## NO MOCKS: the host library writes the artifacts; the forged ones are
 ## real SQLite files changed with SQLite; a real ClickHouse server.
@@ -67,6 +71,18 @@ suite "the hub refuses malformed artifacts":
         "update executions set owner_uid = 'abc' where rowid = " &
         "(select min(rowid) from executions);"), 422, "refused-malformed", 0,
         0),
+      ("a service artifact under default", variant(a, dir / "svc.sqlite",
+        "update export_manifest set value = 'default' where key = " &
+        "'policy';"), 422, "refused-policy", 0, 0),
+      ("a person's artifact under ci", variant(a, dir / "person.sqlite",
+        "update export_manifest set value = 'person' where key = " &
+        "'artifact.consent_class';"), 422, "refused-policy", 0, 0),
+      ("a strict artifact", variant(a, dir / "strict.sqlite",
+        "update export_manifest set value = 'strict' where key = " &
+        "'policy';"), 422, "refused-policy", 0, 0),
+      ("an unredacted artifact", variant(a, dir / "none.sqlite",
+        "update export_manifest set value = 'none' where key = " &
+        "'policy';"), 422, "refused-policy", 0, 0),
       ("over the compressed limit", a, 413, "refused-too-large", 1000, 0),
       ("over the decompressed limit", a, 413, "refused-too-large", 0,
         getFileSize(a) - 1),

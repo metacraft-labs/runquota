@@ -61,6 +61,7 @@ import std/[asyncdispatch, asyncnet, nativesockets, net, os, parseopt, posix,
 
 import ./approved
 import ./clickhouse
+import ./consent
 import ./ddl
 import ./durability
 import ./read_api
@@ -80,6 +81,8 @@ const
                           [--daily-allowance-bytes N] [connection]
   runquota-hubd hosts rebind <fleet-name> --host-id ID [connection]
   runquota-hubd hosts list [connection]
+  runquota-hubd owners forget <fleet-name> <owner-uid> --scratch DIR
+                             [connection]
   runquota-hubd readers add|remove <name> [connection]
   runquota-hubd readers list [connection]
 connection: --clickhouse URL --clickhouse-user NAME
@@ -558,6 +561,30 @@ proc runHubd*(params: seq[string]): int =
             host.role].join("\t"))
       else:
         raise newException(UsageError, "hosts add|rebind|list")
+    of "owners":
+      # `owners forget <fleet-name> <owner_uid>`: the operator's erasure
+      # (docs/database.md, "Shipping to the fleet store"), under the
+      # writer lock, so it never runs beside an ingest.
+      if words.len != 4 or words[1] != "forget":
+        raise newException(UsageError, "owners forget <fleet-name> " &
+          "<owner-uid>")
+      var ownerUid: int64
+      try: ownerUid = parseBiggestInt(words[3])
+      except ValueError:
+        raise newException(UsageError, "owners forget: the owner is an " &
+          "owner id (an integer), not " & words[3])
+      if args.scratch.len == 0:
+        raise newException(UsageError, "owners forget needs --scratch")
+      if not holdWriterLock(args.scratch):
+        stderr.writeLine("runquota-hubd: another runquota-hubd serves from " &
+          args.scratch & "; stop it first")
+        return 1
+      let forgot = args.connect().forgetOwner(words[2], ownerUid, nowMillis())
+      if not forgot.ok:
+        stderr.writeLine("runquota-hubd: owners forget: " & forgot.detail)
+        return 1
+      for (table, n) in forgot.erased:
+        stdout.writeLine(table & "\t" & $n)
     of "readers":
       if words.len != 3 and not (words.len == 2 and words[1] == "list"):
         raise newException(UsageError, "readers add|remove <name>, " &
