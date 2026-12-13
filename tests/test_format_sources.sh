@@ -47,17 +47,14 @@ fi
 echo "ok: format_sources.sh --check passes on the tree"
 
 # --- 2. `just format` on a copy of the tree leaves no diff -------------------
-# Only what the script reads is copied: the tracked files under apps/, libs/,
-# tests/ and scripts/, and flake.nix.
+# Only what the script reads is copied: apps/, libs/, tests/ and scripts/,
+# whole, as the script walks them with `find`, and flake.nix. Not through
+# `git ls-files`: the flake's pre-commit-check runs `just lint` on a source
+# tree with no .git directory.
 copy="$scratch/tree"
 mkdir -p "$copy"
-git ls-files -z -- apps libs tests scripts flake.nix |
-  while IFS= read -r -d '' f; do
-    [ -f "$f" ] || continue
-    mkdir -p "$copy/$(dirname -- "$f")"
-    cp -p -- "$f" "$copy/$f"
-  done
-cp -R "$copy" "$scratch/before"
+cp -Rp apps libs tests scripts flake.nix "$copy/"
+cp -Rp "$copy" "$scratch/before"
 if ! out="$(bash "$copy/scripts/format_sources.sh" 2>&1)"; then
   fail "format_sources.sh exits non-zero on a copy of the tree:
 $out"
