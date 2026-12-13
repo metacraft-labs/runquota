@@ -170,6 +170,13 @@ check-static-helpers:
 test-dev-shell:
     bash tests/test_dev_shell_writes_nothing_elsewhere.sh
 
+# The flake's pure `pre-commit-check` passes on this tree, and fails on one
+# `just lint` refuses. Runs `nix build` itself (the check is a Nix build), so
+# it is not part of `just lint`, which that check runs; ci.yml's `lint` job
+# runs it as a step of its own.
+test-flake-lint-check:
+    bash tests/test_flake_lint_check_passes.sh
+
 # Documentation-site recipes (delegating to docs/book-isonim)
 dev-docs *args:
     just -f docs/book-isonim/Justfile --working-directory docs/book-isonim dev-docs {{args}}

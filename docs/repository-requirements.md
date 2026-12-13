@@ -62,7 +62,9 @@ RunQuota implements the Metacraft repository requirements locally through:
   (in `just lint`) fails when a recipe has no row or a `ci` row's workflow
   does not call it. `ci.yml` also runs the release-mode suite
   (`just test-release`, Linux x64 and ARM64), the dev-shell isolation test
-  (`just test-dev-shell`, in every `test` leg) and the package channels
+  (`just test-dev-shell`, in every `test` leg), the flake's pure
+  `pre-commit-check` (`just test-flake-lint-check`, in every `lint` leg)
+  and the package channels
   (`just build-package` and `just verify-package`, job `packages`, for the
   Linux channels; `docs/ci.md` says why the Windows channels are not run
   yet).

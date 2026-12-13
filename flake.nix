@@ -421,6 +421,17 @@
           '';
           pre-commit-check = git-hooks.lib.${system}.run {
             src = ./.;
+            # THE CHECK'S GENERATED CONFIG GOES BESIDE THE COMMITTED ONE, NOT
+            # OVER IT. git-hooks.nix's `run` symlinks the config it generates
+            # from `hooks` to `configPath` in its copy of the tree, then runs
+            # pre-commit with `-c configPath`. At the default
+            # (`.pre-commit-config.yaml`) that replaced the committed file, and
+            # `just lint`'s scripts/check_repo_requirements.sh, which requires
+            # the committed file, refused the tree this check had made, so the
+            # check could never pass. The shell does not use git-hooks.nix's
+            # installer (see `shellHook` below), so this path is read only here.
+            #   tests/test_flake_lint_check_passes.sh
+            configPath = ".pre-commit-config.flake-check.yaml";
             hooks.just-lint = {
               enable = true;
               name = "just lint";

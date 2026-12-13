@@ -24,7 +24,8 @@
 #
 # THE FLAKE'S `pre-commit-check` (git-hooks.nix) is not installed by the dev
 # shell. It runs `just lint` under `nix flake check`, from its own generated
-# config.
+# config at `.pre-commit-config.flake-check.yaml`, which exists only in the
+# check's copy of the tree. It never replaces this file.
 #
 # ON NixOS, `uv` MUST BE ON PATH FOR prek. The first two hooks come from
 # `language: python` hook repositories. The `uv` prek downloads for itself is
