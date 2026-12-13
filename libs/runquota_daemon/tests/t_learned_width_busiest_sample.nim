@@ -21,6 +21,12 @@
 ## lease is live; the test keeps half the host's CPUs busy for part of the
 ## window, so the busiest sample stands above the mean (required, as the
 ## anti-vacuity guard: the host's own load could otherwise flatten them).
+## Each stretch (quiet, burst, quiet) lasts its minimum AND until the
+## sampler has written samples inside it. A tick writes a row only when the
+## host's CPU counters moved (`rpStale` writes none), and macOS updates its
+## mach counters on its own schedule: on a CI Mac a stretch of 400 ms can
+## hold one row or none, where Linux holds twenty. A fixed window measured
+## the kernel's update rate, not the rule.
 ## A host so loaded that less than a slot is free on the mean leaves no grant
 ## to choose, and the case is skipped with the figures, as is a 1-CPU host.
 ## The sampler is stopped before the judgement, so the samples in memory and
@@ -28,7 +34,7 @@
 ## uses (`t_lease_live_before_capture_is_sampled`). No mocks: the daemon's
 ## own procs, its real sampler and a real SQLite observation store.
 
-import std/[cpuinfo, os, tables, tempfiles, unittest]
+import std/[atomics, cpuinfo, os, tables, tempfiles, unittest]
 
 import runquota_core
 import runquota_daemon {.all.}
@@ -55,11 +61,42 @@ proc testConfig(root: string): DaemonConfig =
     captureOn: true,
     ambientSampleIntervalMillis: 20)
 
-proc spin(untilMillis: int64) {.thread.} =
+var burstOn: Atomic[bool]
+  ## Raised for the burst and lowered once it has been sampled; the
+  ## spinners run while it is up.
+
+proc spin() {.thread.} =
   var x = 0'u64
-  while unixMillisNow() < untilMillis:
+  while burstOn.load(moRelaxed):
     x = x * 6364136223846793005'u64 + 1'u64
   doAssert x != 42'u64
+
+const StretchDeadlineMillis = 15_000
+  ## How long one stretch may wait for the samples it needs. It bounds a
+  ## wait, not the behaviour: the comparisons are made on whatever was
+  ## sampled, and a sampler that writes nothing fails the stretch's
+  ## `require` loudly once this passes.
+
+proc holdStretch(name: string; openedAt: int64; minMillis, samples: int):
+    int =
+  ## Keep the current stretch going until it is at least ``minMillis`` long
+  ## and the sampler has taken ``samples`` samples after ``openedAt``. The
+  ## first sample after ``openedAt`` measures an interval that began before
+  ## it, so a stretch that must be judged on its own (the burst, the quiet
+  ## after it) asks for two: the second covers the stretch alone. Answers
+  ## how many it took, which is fewer only once the deadline has passed.
+  var taken = 0
+  var pct = 0.0
+  while true:
+    let now = unixMillisNow()
+    taken = meanHostCpuBusyPct(openedAt, now, pct)
+    if (now - openedAt >= minMillis and taken >= samples) or
+        now - openedAt >= StretchDeadlineMillis:
+      break
+    sleep(20)
+  checkpoint name & ": " & $taken & " samples after " &
+    $(unixMillisNow() - openedAt) & " ms"
+  taken
 
 suite "the learned width judges the busiest sample":
   test "a grant free on the mean but not at the busiest sample shows no room":
@@ -95,15 +132,23 @@ suite "the learned width judges the busiest sample":
     require meanHostCpuBusyPct(installedAt, unixMillisNow(), firstBusy) > 0
 
     let since = unixMillisNow()
-    sleep(400)
-    # Half the host's CPUs busy for 300 ms, between two quiet stretches.
+    require holdStretch("quiet before", since, 400, 1) >= 1
+    # Half the host's CPUs busy for at least 300 ms, between two quiet
+    # stretches of at least 400 ms.
     let hostCpus = countProcessors()
-    var spinners = newSeq[Thread[int64]](max(1, hostCpus div 2))
-    let burstEnd = unixMillisNow() + 300
+    var spinners = newSeq[Thread[void]](max(1, hostCpus div 2))
+    let burstAt = unixMillisNow()
+    burstOn.store(true)
     for t in spinners.mitems:
-      createThread(t, spin, burstEnd)
-    joinThreads(spinners)
-    sleep(400)
+      createThread(t, spin)
+    var burstSamples = 0
+    try:
+      burstSamples = holdStretch("burst", burstAt, 300, 2)
+    finally:
+      burstOn.store(false)
+      joinThreads(spinners)
+    require burstSamples >= 2
+    require holdStretch("quiet after", unixMillisNow(), 400, 2) >= 2
     let finishedAt = unixMillisNow()
     # Frozen: no sample is added to the window after this.
     stopAmbientSampler()
