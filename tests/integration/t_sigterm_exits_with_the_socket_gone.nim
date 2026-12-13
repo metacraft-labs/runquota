@@ -106,6 +106,13 @@
 ## the real kernel's. Linux only: XNU refuses a connect to a full backlog
 ## (`ECONNREFUSED`) instead of parking it, so the stall has no such form on
 ## macOS.
+##
+## AND THE DEADLINE BOUNDS THE READINESS VERDICT FROM BELOW TOO. A failure
+## reported before the original bind budget has run out blames a daemon that
+## still had time to serve. Both the watchdog and the retry loop around it
+## once read the time left as truncated whole milliseconds and gave up with
+## up to a millisecond to go; the last case asserts, against an endpoint that
+## is never bound, that the failure never comes before the deadline.
 
 import ../support/reasoned_skip
 import private_broker_owner
@@ -238,6 +245,18 @@ when defined(posix):
         exc.msg.replace('\n', ' ') & "\n")
     exitnow(0)
 
+  proc ceilMillis(left: Duration): int =
+    ## A positive time left, as whole milliseconds ROUNDED UP, for the APIs
+    ## that take a millisecond count (`poll`, `sleep`, the handshake read
+    ## bound). `inMilliseconds` truncates, so 0.9 ms left reads 0: a wait of
+    ## 0 returns at once, and a caller that tests the count for "time is up"
+    ## gives its verdict while the deadline is still ahead. Rounding up can
+    ## only wait past the deadline by under a millisecond, and every caller
+    ## re-reads the clock against the deadline after the wait, so the
+    ## verdict is never early. Callers compare `left` with `DurationZero`
+    ## first; this is not the test for whether time remains.
+    int((left + initDuration(nanoseconds = 999_999)).inMilliseconds)
+
   proc boundedAttempt(socketPath: string; readBudget: int;
                       deadline: MonoTime): ReadinessAttempt =
     ## ONE READINESS ATTEMPT UNDER A TEST-OWNED WATCHDOG.
@@ -283,8 +302,7 @@ when defined(posix):
         if left <= DurationZero:
           result.watchdogFired = true
           break
-        let remaining = int((left + initDuration(nanoseconds = 999_999)).
-          inMilliseconds)
+        let remaining = ceilMillis(left)
         var pfd = TPollfd(fd: fds[0], events: POLLIN)
         let ready = poll(addr pfd, Tnfds(1), cint(remaining))
         if ready < 0:
@@ -333,9 +351,15 @@ proc proveServing(socketPath: string; deadline: MonoTime) =
   when defined(posix):
     var lastFailure: ref OSError
     while getMonoTime() < deadline:
-      let remaining = int((deadline - getMonoTime()).inMilliseconds)
-      if remaining <= 0:
+      # THE DEADLINE IS COMPARED AS A MONOTIME here as in `boundedAttempt`,
+      # and for the same reason: a truncated millisecond count reads 0.9 ms
+      # left as none, and this loop then reported the bind budget spent
+      # while it was not. The counts handed to `sleep` and the read bound
+      # are rounded up (`ceilMillis`).
+      let left = deadline - getMonoTime()
+      if left <= DurationZero:
         break
+      let remaining = ceilMillis(left)
       if not endpointIsBound(socketPath):
         sleep(min(25, remaining))
         continue
@@ -378,9 +402,9 @@ proc proveServing(socketPath: string; deadline: MonoTime) =
       else:
         raise newException(OSError, "readiness attempt in " &
           attempt.lastStep & " ended without reporting an outcome")
-      let left = int((deadline - getMonoTime()).inMilliseconds)
-      if left > 0:
-        sleep(min(25, left))
+      let stillLeft = deadline - getMonoTime()
+      if stillLeft > DurationZero:
+        sleep(min(25, ceilMillis(stillLeft)))
     if lastFailure != nil:
       raise lastFailure
     raise newException(OSError,
@@ -703,3 +727,66 @@ suite "sigterm_exits_with_the_socket_gone":
         removeDir(root)
     else:
       skipBecause("XNU refuses a connect to a full listener backlog instead of parking it, so there is no stalled connect to bound; Windows has no AF_UNIX endpoint here")
+
+  test "readiness never declares the bind budget spent before its deadline":
+    # THE SAME EARLY VERDICT AS THE WATCHDOG'S, ONE LOOP OUT. `proveServing`
+    # gives up when the original bind budget has run out, and "run out" has
+    # to mean the deadline has passed -- not that fewer than one WHOLE
+    # millisecond is left. A truncated `inMilliseconds` reads 0.9 ms as 0,
+    # so a daemon still inside its budget was reported as never serving.
+    #
+    # The endpoint is never bound, so the only possible verdict is the
+    # bind-budget failure, and the question is only WHEN it comes. Each
+    # round's deadline is under a millisecond away, which is exactly the
+    # window a truncation misreads. The clock is read after the raise has
+    # propagated, so a scheduler delay can only make a round look later,
+    # never earlier: an early round is proof, and the rounds are repeated so
+    # that preemption cannot make the defect pass by luck.
+    when defined(posix):
+      let privateOwner = bindPrivateBrokerOwnerToCaller()
+      defer: restorePrivateBrokerOwner(privateOwner)
+      let root = scratchRoot("edge")
+      var endpointPolicy6: PrivateBrokerCallerPolicyBinding
+      defer: restorePrivateBrokerPolicy(endpointPolicy6)
+      let endpointDir = rendezvousDir(root, endpointPolicy6)
+      let socketPath = endpointDir / "d.sock"
+      try:
+        require not endpointIsBound(socketPath)
+        const
+          Rounds = 20
+          LeadMicros = 900
+        var raised, namedBudget, early = 0
+        var earliestMicros = 0'i64
+        var lastFailure = ""
+        for _ in 1 .. Rounds:
+          let deadline = getMonoTime() + initDuration(microseconds = LeadMicros)
+          var failure = ""
+          var failedAt: MonoTime
+          try:
+            proveServing(socketPath, deadline)
+          except CatchableError as exc:
+            failedAt = getMonoTime()
+            failure = exc.msg
+          if failure.len == 0:
+            continue
+          inc raised
+          lastFailure = failure
+          if "original bind budget" in failure:
+            inc namedBudget
+          if failedAt < deadline:
+            inc early
+            earliestMicros = max(earliestMicros,
+              (deadline - failedAt).inMicroseconds)
+        echo "  sub-millisecond budget: ", raised, "/", Rounds,
+          " rounds failed, ", early, " of them before the deadline (earliest ",
+          earliestMicros, " us early): ", lastFailure
+        # IT FAILED EVERY TIME, which keeps the timing clause from passing
+        # vacuously, and it failed FOR THE BUDGET rather than for some other
+        # reason that would say nothing about the deadline.
+        check raised == Rounds
+        check namedBudget == Rounds
+        check early == 0
+      finally:
+        removeDir(root)
+    else:
+      skipBecause("proveServing is POSIX-only; there is no AF_UNIX endpoint to wait for on Windows")

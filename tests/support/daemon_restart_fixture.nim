@@ -15,12 +15,35 @@
 ## * a child that writes its own pid before it `exec`s `sleep`, so the test
 ##   knows which process the lease reported and can end it.
 ##
+## THE ENDPOINT IS FREE BEFORE EVERY START, OR THE SCENE SAYS WHY NOT. A
+## private `runquotad` refuses an endpoint that already exists ("private
+## RunQuota endpoint already exists"), so a daemon started on a scene binds
+## only if nothing is at its socket path. Three things put one there, and
+## each is handled where it happens rather than left to surface as the next
+## daemon's refusal:
+##
+## * a crash (`crashDaemon`): its socket is moved aside, as the record's
+##   probe does;
+## * an orderly stop (`stopDaemon`): it must remove the socket itself, and a
+##   stop that did not -- the daemon killed at the end of the stop budget, a
+##   non-zero exit, or a socket left behind -- RAISES AT THE STOP, naming
+##   which, the exit status, what is at the path and the daemon's output;
+## * a scene that needs the rendezvous directory before its first daemon
+##   (a lease file put in place by hand): `prepareEndpointDir` creates and
+##   verifies it with the daemon's own code, so no throwaway daemon runs on
+##   the endpoint first.
+##
+## And when a start still fails to bind, its message describes what is at
+## the socket path (`describePath`), so the refusal names its cause.
+##
 ## NO MOCKS: the built binaries, a real socket, real processes. POSIX only;
 ## the restart scenarios are driven through POSIX signals and the stale
 ## socket a SIGKILLed daemon leaves behind.
 
 when defined(posix):
-  import std/[json, os, osproc, posix, strtabs, strutils, times]
+  import std/[json, monotimes, os, osproc, posix, strtabs, strutils, times]
+
+  import runquota_ipc
 
   import daemon_binary
   import pinned_cpu_pressure
@@ -38,6 +61,11 @@ when defined(posix):
       ## child lives" to hold. Before the fix the grant is immediate (the
       ## record's probe: `B exit 0` at once), so three seconds separates the
       ## two by orders of magnitude even on a loaded host.
+    StopBudgetMillis* = 30_000
+      ## How long an orderly stop (SIGTERM) may take before the daemon is
+      ## killed and the stop is reported as unfinished. Measured on an idle
+      ## host at about 0.1 s and under a load of about 44 at under 1.3 s, so
+      ## the budget only ends a stop that could not run.
     GrantBudgetMillis* = 30_000
       ## How long a request may take to be granted once nothing holds the
       ## budget: one `GrantNext` poll after the child is gone, plus margin
@@ -86,14 +114,51 @@ when defined(posix):
       pinnedCpuPressureArgs(scene.root / "pressure")
     for arg in extra: result.add(arg)
 
+  proc describePath*(path: string): string =
+    ## What is at `path`, by `lstat` (a symbolic link is described, not
+    ## followed): its kind, owner uid, mode and age. For a failure message:
+    ## a daemon that refuses an existing endpoint says only that it exists,
+    ## and this says what it is and how long it has been there.
+    var info: Stat
+    if lstat(path.cstring, info) != 0:
+      let code = errno
+      return if code == ENOENT: "nothing"
+             else: "cannot be inspected (" & $strerror(code) & ")"
+    let kind =
+      if S_ISSOCK(info.st_mode): "a socket"
+      elif S_ISREG(info.st_mode): "a regular file"
+      elif S_ISDIR(info.st_mode): "a directory"
+      elif S_ISLNK(info.st_mode): "a symbolic link"
+      else: "a special file"
+    let ageMillis = int64(epochTime() * 1000) -
+      (int64(info.st_mtim.tv_sec) * 1000 + int64(info.st_mtim.tv_nsec) div
+        1_000_000)
+    kind & " owned by uid " & $info.st_uid & ", mode " &
+      toOct(int(info.st_mode) and 0o7777, 4) & ", modified " & $ageMillis &
+      " ms ago"
+
+  proc prepareEndpointDir*(scene: RestartScene) =
+    ## Create the scene's rendezvous directory and verify it, with the
+    ## daemon's own code (`runquota_ipc.ensureEndpointDir` under the private
+    ## policy the scene's daemons run with), for a scene that must put a
+    ## file beside the endpoint before its first daemon starts. No daemon
+    ## runs, so the endpoint stays free: a throwaway daemon started only to
+    ## create the directory would be one more daemon on the path, and its
+    ## stop one more chance to leave the socket the next daemon refuses.
+    ensureEndpointDir(endpointForPath(scene.socket),
+      privateRendezvousPolicy())
+
   proc startDaemon*(scene: var RestartScene; extra: openArray[string] = []) =
     ## Start a daemon on the scene's endpoint and wait until it is bound.
     ## Raises (a failed prerequisite, not a failed check) when it does not
-    ## bind, naming its output.
+    ## bind, naming its output and what is at the socket path.
     scene.daemon = startProcess(daemonPath(), env = scene.env,
       args = scene.daemonArguments(extra), options = {poStdErrToStdOut})
-    prerequisite awaitSocket(scene.daemon, scene.socket),
-      scene.daemon.startupContext("the daemon did not bind " & scene.socket)
+    if not awaitSocket(scene.daemon, scene.socket):
+      prerequisite false,
+        scene.daemon.startupContext("the daemon did not bind " &
+          scene.socket) & "; at " & scene.socket & ": " &
+          describePath(scene.socket)
 
   proc crashDaemon*(scene: var RestartScene) =
     ## End the daemon with SIGKILL, as a crash does: no orderly shutdown, no
@@ -108,15 +173,45 @@ when defined(posix):
     if pathExists(scene.socket):
       moveFile(scene.socket, scene.root / "stale.sock")
 
-  proc stopDaemon*(scene: var RestartScene): string =
+  proc stopDaemon*(scene: var RestartScene;
+                   budgetMillis = StopBudgetMillis): string =
     ## An orderly stop (SIGTERM); answers the daemon's output.
+    ##
+    ## RAISES WHEN THE STOP WAS NOT ORDERLY: the daemon was still running at
+    ## the end of the budget (it is then killed: `waitForExit` sends SIGKILL
+    ## on POSIX when its timeout runs out), it exited non-zero, or anything
+    ## is left at the socket path. Each of those leaves the endpoint to the
+    ## next daemon in a state it refuses, so the failure is named here, with
+    ## the exit status, what is at the path and the daemon's output, instead
+    ## of surfacing as that daemon's "private RunQuota endpoint already
+    ## exists". The process is closed and `scene.daemon` cleared first, so a
+    ## caller's `cleanup` still runs normally.
     if scene.daemon != nil:
+      var finished = true
       if scene.daemon.running:
         discard posix.kill(Pid(scene.daemon.processID), SIGTERM)
-        discard scene.daemon.waitForExit(30_000)
+        let started = getMonoTime()
+        discard scene.daemon.waitForExit(budgetMillis)
+        # `waitForExit` answers the same status for a daemon that exited and
+        # for one it killed at the budget; the elapsed time tells them apart.
+        # Monotonic, so a wall-clock step during the stop cannot misname it.
+        finished = (getMonoTime() - started).inMilliseconds < budgetMillis
+      let code = scene.daemon.peekExitCode()
       result = scene.daemon.output
       stopOwned(scene.daemon)
       scene.daemon = nil
+      let left = pathExists(scene.socket)
+      if finished and code == 0 and not left:
+        return
+      let what =
+        if not finished: "did not finish its orderly stop within " &
+          $budgetMillis & " ms and was killed"
+        elif code != 0: "exited with status " & $code & " on SIGTERM"
+        else: "exited 0 on SIGTERM but did not remove its socket"
+      raise newException(IOError, "the daemon on " & scene.socket & " " &
+        what & " (exit status " & $code & "); at " & scene.socket & ": " &
+        describePath(scene.socket) & "; the next daemon on this endpoint " &
+        "would refuse it. Daemon output:\n" & result.strip())
 
   proc cleanup*(scene: var RestartScene) =
     if scene.daemon != nil:

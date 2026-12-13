@@ -10,13 +10,9 @@
 ## is only what a fleet answer has and a local one does not: the hosts' fleet
 ## names and what a pooled answer combined.
 ##
-## THE HUB IS REACHED THROUGH `curl`. The `runquota` binary wraps every
-## leased command, and linking a TLS library into it would load that library
-## at every start, so it links none; it runs the system's `curl` for the one
-## request. The reader token goes to curl in a header read from its standard
-## input (`-H @-`), never on its command line, where any local user could
-## read it. A plain `http://` hub is accepted only on a loopback address,
-## where no network carries the token.
+## THE HUB IS REACHED THROUGH `curl` (`fleet_http`), with the reader token
+## on curl's standard input, never its command line. A plain `http://` hub is
+## accepted only on a loopback address, where no network carries the token.
 ##
 ## WHERE THE HUB AND THE TOKEN ARE.
 ## * The hub: `$RUNQUOTA_FLEET_HUB`, else `[fleet] hub` in the host
@@ -29,28 +25,21 @@
 ## `daemon-unreachable` worded for the hub; a `401` or `403` is `denied`;
 ## both exit 4, an instrument that is not working, never an empty result.
 
-import std/[json, os, osproc, streams, strutils, tables, uri]
+import std/[json, os, strutils, tables, uri]
 
 import runquota_core
 import runquota_daemon/host_config
 import runquota_protocol
 import runquota_protocol/stats_json
+import ./fleet_http
 import ./stats
+
+export fleet_http.FleetReply
 
 const
   fleetHubEnv* = "RUNQUOTA_FLEET_HUB"
   readerTokenFileName* = "fleet-reader-token"
-  curlTimeoutSeconds = 90
   fleetProbeLimit = 600
-
-type
-  FleetReply* = object
-    reached*: bool
-      ## Whether a hub answered at all.
-    httpStatus*: int
-    body*: string
-    failure*: string
-      ## Why no hub answered, or what curl said.
 
 proc isFleetName*(name: string): bool =
   ## The hub's rule for a fleet name (`runquota-hubd hosts add`).
@@ -64,11 +53,6 @@ proc isFleetName*(name: string): bool =
 
 proc readerTokenPath*(): string =
   getConfigDir() / "runquota" / readerTokenFileName
-
-proc isLoopbackHttp(url: string): bool =
-  let u = parseUri(url)
-  u.scheme == "http" and u.hostname in ["127.0.0.1", "localhost", "::1",
-    "[::1]"]
 
 proc fleetHub*(hub: var string; error: var string): bool =
   ## The hub's base URL. `https://`, or `http://` on a loopback address.
@@ -94,73 +78,15 @@ proc fleetHub*(hub: var string; error: var string): bool =
 proc readReaderToken*(path: string; token: var string;
                       error: var string): bool =
   ## The reader token at `path`, refused when others may read it.
-  if not fileExists(path):
-    error = "no reader token at " & path & ": ask the hub's operator " &
-      "for one (runquota-hubd readers add NAME)"
-    return false
-  when defined(posix):
-    let perms = getFilePermissions(path)
-    if perms * {fpGroupRead, fpGroupWrite, fpOthersRead,
-                fpOthersWrite} != {}:
-      error = "the reader token " & path & " may be read by others; " &
-        "chmod 600 it"
-      return false
-  try:
-    token = readFile(path).strip()
-  except IOError as e:
-    error = "the reader token " & path & " could not be read: " & e.msg
-    return false
-  if token.len == 0 or '\n' in token or '\r' in token:
-    error = "the reader token " & path & " is not one token"
-    return false
-  true
+  readTokenFile(path, "reader token", "ask the hub's operator for one " &
+    "(runquota-hubd readers add NAME)", token, error)
 
 proc fleetGet*(hub, route: string; params: openArray[(string, string)];
                token: string): FleetReply =
-  ## One GET of the read API, through `curl`. The body and the HTTP status
-  ## come back; a curl failure (no hub, TLS, timeout) is `reached = false`.
+  ## One GET of the read API (`fleet_http.fleetRequest`).
   let url = hub & route & (if params.len > 0: "?" & encodeQuery(params)
                            else: "")
-  let marker = "\n--runquota-http-status:"
-  # `-q` FIRST: curl reads no `.curlrc`, whose options (a trace file, a
-  # proxy, an output file) could write the token somewhere or move the body.
-  # A loopback `http` hub is reached directly, never through a proxy that
-  # `http_proxy` names: the token travels unencrypted there.
-  var args = @["-q", "--silent", "--show-error", "--max-time",
-    $curlTimeoutSeconds, "--proto", "=https,http", "--header", "@-",
-    "--write-out", marker & "%{http_code}"]
-  if isLoopbackHttp(hub):
-    args.add(["--noproxy", "*"])
-  args.add(["--", url])
-  var process: Process
-  try:
-    process = startProcess("curl", args = args, options = {poUsePath})
-  except OSError as e:
-    return FleetReply(failure: "curl could not be started: " & e.msg)
-  try:
-    let input = process.inputStream
-    input.write("Authorization: Bearer " & token & "\n")
-    input.close()
-    # curl's own messages go to stderr and never into the body. They are
-    # short (`--silent --show-error`), so reading stdout first cannot fill
-    # the stderr pipe.
-    let output = process.outputStream.readAll()
-    let messages = process.errorStream.readAll()
-    let code = process.waitForExit()
-    let at = output.rfind(marker)
-    if code != 0 or at < 0:
-      return FleetReply(failure: "curl failed (exit " & $code & "): " &
-        messages.strip())
-    var status = 0
-    try:
-      status = parseInt(output[at + marker.len .. ^1].strip())
-    except ValueError:
-      return FleetReply(failure: "curl reported no HTTP status")
-    FleetReply(reached: status != 0, httpStatus: status,
-      body: output[0 ..< at],
-      failure: if status == 0: "the hub did not answer" else: "")
-  finally:
-    process.close()
+  fleetRequest(url, ["Authorization: Bearer " & token])
 
 proc fleetOptionsProblem*(options: StatsOptions): string =
   ## A value the hub would refuse as `refused-parameter`, found before

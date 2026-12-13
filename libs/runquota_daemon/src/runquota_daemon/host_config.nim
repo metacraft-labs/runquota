@@ -322,9 +322,16 @@ type
       ## is on for this host, and the daemon keeps its ship journal
       ## (the daemon chapter of the book, "Shipping to the fleet store").
     fleetHub*: string
-      ## `[fleet] hub`, an `https://` URL; the shipper's, not the daemon's.
+      ## `[fleet] hub`, an `https://` URL, or an `http://` one on a loopback
+      ## address (a hub on this host, behind a local TLS terminator or
+      ## under test); the shipper's, not the daemon's.
     fleetTokenFile*: string
       ## `[fleet] token-file`, an absolute path; the shipper's.
+    fleetHubCaFile*: string
+      ## `[fleet] hub-ca-file`, an absolute path: the only certificate
+      ## authority the shipper trusts for the hub. The shipper refuses an
+      ## `https://` hub without it, and records why; the daemon, which
+      ## never contacts the hub, accepts the file either way.
     fleetShareOwners*: seq[string]
       ## `[fleet] share-owners`: account names, decimal uids or globs over
       ## names (`*`, `?`) whose rows ship as the service class.
@@ -339,6 +346,27 @@ type
       ## can say whose budget it enforced.
 
   HostConfigError* = object of ValueError
+
+proc isHttpsUrl*(url: string): bool =
+  ## `https://` and a host after it.
+  url.startsWith("https://") and url.len > "https://".len
+
+proc isLoopbackHttpUrl*(url: string): bool =
+  ## `http://` to a loopback address: `127.0.0.1`, `[::1]` or `localhost`,
+  ## with an optional port and path. Plain HTTP is allowed only there,
+  ## where no network carries the token (the rule `runquota stats --fleet`
+  ## applies to its hub).
+  const scheme = "http://"
+  # No user information: in `http://127.0.0.1:80@evil.example/` the host
+  # is evil.example, and everything before the `@` is a user name.
+  if not url.startsWith(scheme) or '@' in url:
+    return false
+  let rest = url[scheme.len .. ^1]
+  for host in ["127.0.0.1", "[::1]", "localhost"]:
+    if rest == host or rest.startsWith(host & ":") or
+        rest.startsWith(host & "/"):
+      return true
+  false
 
 proc fail(path: string; lineNo: int; msg: string) {.noreturn.} =
   raise newException(HostConfigError,
@@ -886,10 +914,10 @@ proc parseHostConfig*(text, path: string;
         for ch in hub:
           if ord(ch) <= 0x20 or ord(ch) == 0x7f:
             plain = false
-        if not hub.startsWith("https://") or hub.len <= "https://".len or
-            not plain:
-          fail(path, lineNo, "[fleet] hub must be an https:// URL, got " &
-            value)
+        if not plain or not (isHttpsUrl(hub) or isLoopbackHttpUrl(hub)):
+          fail(path, lineNo, "[fleet] hub must be an https:// URL, or an " &
+            "http:// one on a loopback address (127.0.0.1, ::1, " &
+            "localhost), got " & value)
         result.fleetHub = hub
       of "token-file":
         let file = parseQuoted(value, path, lineNo)
@@ -897,6 +925,12 @@ proc parseHostConfig*(text, path: string;
           fail(path, lineNo, "[fleet] token-file must be an absolute " &
             "path, got " & value)
         result.fleetTokenFile = file
+      of "hub-ca-file":
+        let file = parseQuoted(value, path, lineNo)
+        if not file.isAbsolute:
+          fail(path, lineNo, "[fleet] hub-ca-file must be an absolute " &
+            "path, got " & value)
+        result.fleetHubCaFile = file
       of "share-owners", "agent-owners":
         let owners = parseStringArray(value, path, lineNo)
         for owner in owners:
@@ -914,8 +948,8 @@ proc parseHostConfig*(text, path: string;
             "false, got " & value)
       else:
         fail(path, lineNo, "unknown key `" & key & "` in [fleet]; " &
-          "expected hub, token-file, share-owners, agent-owners or " &
-          "defer-while-leased")
+          "expected hub, token-file, hub-ca-file, share-owners, " &
+          "agent-owners or defer-while-leased")
     of "enforcement":
       case key
       of "cgroups":

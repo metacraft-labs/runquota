@@ -54,8 +54,12 @@
 # ZERO TOLERANCE. Every such reference was rewritten when this check was
 # added, so there is no baseline to ratchet: one match fails the check.
 #
-# ONE EXCLUSION: this script, which has to spell the patterns to search for
-# them. Its self-test assembles its samples from parts at run time.
+# TWO EXCLUSIONS: this script, which has to spell the patterns to search for
+# them (its self-test assembles its samples from parts at run time); and a
+# library's vendored third-party sources (`libs/*/src/*/vendor/`), which
+# are another project's unmodified code, not this repository's writing:
+# zstd's `MEM_write64(dt, D4)` is C, not a cited decision. Each vendored
+# directory records its origin in a VENDORED.md that IS scanned.
 #
 # ANTI-VACUITY. A scan that cannot run, or sees nothing, must not read as
 # "no references":
@@ -119,6 +123,10 @@ patterns=(
 # Files whose bytes are not prose: vector path data (`M200-520q...`) and
 # fonts. Every pattern skips them.
 not_prose=(':(exclude,glob)**/*.svg' ':(exclude,glob)**/*.woff2')
+# Vendored third-party sources (TWO EXCLUSIONS above); their VENDORED.md is
+# this repository's and stays in the scan.
+vendored=(':(exclude,glob)libs/*/src/*/vendor/**/*.[ch]'
+  ':(exclude,glob)libs/*/src/*/vendor/**/LICENSE')
 
 # Lower-case ids are checked in tracked file NAMES only (`bad_paths` below):
 # in content they are fixture labels and one wire token, `m1-lease`, which
@@ -283,7 +291,8 @@ if ((tracked < TRACKED_FILE_FLOOR)); then
   exit 1
 fi
 
-found=$(scan -- . ":(exclude,literal)$self" "${not_prose[@]}") || exit 1
+found=$(scan -- . ":(exclude,literal)$self" "${not_prose[@]}" \
+  "${vendored[@]}") || exit 1
 named=$(bad_paths "$(git ls-files)")
 if [[ -n $named ]]; then
   found=$(printf '%s\n%s' "$found" "$named" | grep -v '^$' || true)

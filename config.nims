@@ -147,6 +147,7 @@ switch("path", "libs/runquota_daemon/src")
 switch("path", "libs/runquota_cli_support/src")
 switch("path", "libs/runquota_partition/src")
 switch("path", "libs/runquota_stats_table/src")
+switch("path", "libs/runquota_zstd/src")
 switch("path", "libs/runquota_fleet_hub/src")
 
 # Shared test support. `tests/support/daemon_binary` resolves `build/bin`

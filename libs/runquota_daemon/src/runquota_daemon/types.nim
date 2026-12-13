@@ -346,6 +346,14 @@ type
     fleetAgentOwners*: seq[string]
       ## `[fleet] share-owners` and `agent-owners`: whose rows an export
       ## ships as the service and agent class.
+    fleetHub*: string
+    fleetTokenFile*: string
+    fleetHubCaFile*: string
+      ## `[fleet] hub`, `token-file` and `hub-ca-file`: the shipper's, which
+      ## the daemon only reports (`runquota fleet status --json`).
+    fleetDeferWhileLeased*: bool
+      ## `[fleet] defer-while-leased`: ExportSince defers while a lease is
+      ## live, for at most a day (`fleet.deferExport`).
     hostBusyFile*: string
       ## `--host-cpu-busy-file`: where predictive admission reads the host's
       ## busy CPU share (a percentage) instead of the ambient sampler's

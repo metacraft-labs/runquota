@@ -181,6 +181,38 @@ in
       '';
     };
 
+    fleetShip = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = cfg.hostConfig != null && cfg.hostConfig.fleet.enable;
+        defaultText = lib.literalExpression "hostConfig.fleet.enable";
+        description = ''
+          Run `runquota fleet ship` from a timer, every 5 minutes with up to
+          60 s of jitter, as the daemon's account, at the lowest CPU and I/O
+          priority (`nice 19`, idle I/O). On by default wherever
+          `hostConfig.fleet` is: a host that ships needs a shipper.
+        '';
+      };
+      cpuAffinity = lib.mkOption {
+        type = lib.types.nullOr (lib.types.listOf lib.types.ints.unsigned);
+        default = null;
+        description = ''
+          The CPUs the shipper may run on (`CPUAffinity`): on a benchmark
+          host, its housekeeping CPUs, outside the benchmark slot's
+          isolated set. Unrestricted when null.
+        '';
+      };
+      curl = lib.mkOption {
+        type = lib.types.package;
+        default = pkgs.curl;
+        defaultText = lib.literalExpression "pkgs.curl";
+        description = ''
+          The `curl` the shipper runs (it is on the unit's `PATH`; a
+          systemd unit's default `PATH` has none).
+        '';
+      };
+    };
+
     hostConfig = lib.mkOption {
       type = lib.types.nullOr (hostConfigLib.optionType);
       default = null;
@@ -461,6 +493,40 @@ in
       environment.RUNQUOTA_SOCKET = endpointPath;
       reloadTriggers = lib.optional (cfg.hostConfig != null) (hostConfigLib.render cfg.hostConfig);
       restartTriggers = lib.optionals cfg.socketActivation classSocketRestartTriggers;
+    };
+
+    # THE FLEET SHIPPER: a short-lived process a timer starts, never a part
+    # of the daemon (docs/database.md, "Shipping to the fleet store"). It
+    # runs as the daemon's account, which may export, at the lowest CPU and
+    # I/O priority the kernel offers, and is not run under a RunQuota
+    # lease: background housekeeping must not cost builds admission.
+    systemd.services.runquota-fleet-ship = lib.mkIf cfg.fleetShip.enable {
+      description = "RunQuota fleet shipper";
+      after = [ "runquotad.service" ];
+      serviceConfig = {
+        Type = "oneshot";
+        User = cfg.user;
+        Group = cfg.group;
+        Nice = 19;
+        IOSchedulingClass = "idle";
+        CPUSchedulingPolicy = "idle";
+        CPUAffinity = lib.mkIf (cfg.fleetShip.cpuAffinity != null) (
+          lib.concatMapStringsSep " " toString cfg.fleetShip.cpuAffinity
+        );
+        ExecStart = "${cfg.package}/bin/runquota fleet ship";
+      };
+      environment.RUNQUOTA_SOCKET = endpointPath;
+      # The shipper runs `curl` for its requests, found on PATH.
+      path = [ cfg.fleetShip.curl ];
+    };
+    systemd.timers.runquota-fleet-ship = lib.mkIf cfg.fleetShip.enable {
+      description = "Ship this host's RunQuota observations to the fleet store";
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnBootSec = "5min";
+        OnUnitActiveSec = "5min";
+        RandomizedDelaySec = "60s";
+      };
     };
   };
 }

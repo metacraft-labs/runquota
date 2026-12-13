@@ -56,6 +56,16 @@
 ##   filter dropped; executions journaled before runs; the batch loop
 ##   stopping after its first batch.
 ##
+## * DEFERRAL (`deferExport`, schema 16): no live lease ships and records
+##   nothing; a live lease defers and records when deferring began; within
+##   a day it stays deferred from that start; after a day it ships anyway,
+##   counted each time; a failed ack keeps the deferral; an export with no
+##   lease live ends it; an ack clears it only when nothing is left
+##   pending, so a forced run drains the backlog. Mutations: the day's
+##   bound not checked (deferred forever); a lease-free export keeping the
+##   start (the next lease is forced at once); every ack clearing it (one
+##   batch a day); the forced count not kept.
+##
 ## NO MOCKS: real SQLite files, the real migration ladder, the real writer
 ## statements, retention and export.
 
@@ -562,3 +572,140 @@ suite "backfill":
     # The same entries, each exactly once.
     check windowed.entries == whole.entries
     check scalar(store.path, sorted) == wholeEntries
+
+suite "deferral while leased":
+  test "a live lease defers for a day, then ships, counted; an ack clears it":
+    let dir = createTempDir("rqfleet_defer_", "")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let (store, hw) = setup(dir)
+    check store.setJournalHost(Host)
+    # Something pending, so there is something to defer.
+    check store.write([run("p1", Service, 500)],
+      [execution("p1", hw, Service, 500)])
+    var decision = fdDefer
+    # No lease: ship, and nothing is recorded.
+    check store.deferExport(false, 1000, decision) == ""
+    check decision == fdShip
+    check store.fleetStatus().deferringSinceUnixMillis.isNone
+    # A live lease: deferred from now.
+    check store.deferExport(true, 1000, decision) == ""
+    check decision == fdDefer
+    check store.fleetStatus().deferringSinceUnixMillis == some(1000'i64)
+    # Still live within the day: still deferred, from the same start.
+    check store.deferExport(true, 1000 + maxDeferralMillis - 1,
+      decision) == ""
+    check decision == fdDefer
+    check store.fleetStatus().deferringSinceUnixMillis == some(1000'i64)
+    check store.fleetStatus().forcedAfterDeferral == 0
+    # A day of deferral: ship anyway, counted each time.
+    check store.deferExport(true, 1000 + maxDeferralMillis, decision) == ""
+    check decision == fdShipForced
+    check store.fleetStatus().forcedAfterDeferral == 1
+    check store.deferExport(true, 2000 + maxDeferralMillis, decision) == ""
+    check decision == fdShipForced
+    check store.fleetStatus().forcedAfterDeferral == 2
+    # A failed attempt keeps the deferral; a successful ack clears it, and
+    # the count stays.
+    check store.ackExport(0, true, "hub down", 0, 3000) == ""
+    check store.fleetStatus().deferringSinceUnixMillis == some(1000'i64)
+    let shipped = store.exportSince(owners, 0, dir / "spool", 3001)
+    require shipped.ok
+    require shipped.lastSeq > 0
+    check store.ackExport(shipped.lastSeq, false, "", 0, 3001) == ""
+    let after = store.fleetStatus()
+    check after.deferringSinceUnixMillis.isNone
+    check after.forcedAfterDeferral == 2
+    # The next live lease starts a new deferral from its own time.
+    check store.write([run("p2", Service, 4000)],
+      [execution("p2", hw, Service, 4000)])
+    check store.deferExport(true, 5000, decision) == ""
+    check decision == fdDefer
+    check store.fleetStatus().deferringSinceUnixMillis == some(5000'i64)
+    # An export with no lease live ends it: a later lease is not forced by
+    # a start that no longer describes anything.
+    check store.deferExport(false, 6000, decision) == ""
+    check decision == fdShip
+    check store.fleetStatus().deferringSinceUnixMillis.isNone
+
+  test "with nothing pending a live lease neither defers nor forces":
+    # An always-leased host whose backlog is drained: there is nothing to
+    # defer, so the export is an ordinary one, uncounted, and it ends any
+    # deferral; rows written later start a deferral of their own, from
+    # their own time, rather than shipping at once under a day-old start.
+    let dir = createTempDir("rqfleet_defer_empty_", "")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let (store, hw) = setup(dir)
+    check store.setJournalHost(Host)
+    var decision = fdDefer
+    check store.deferExport(true, 1000, decision) == ""
+    check decision == fdShip
+    check store.fleetStatus().deferringSinceUnixMillis.isNone
+    check store.write([run("e1", Service, 1500)],
+      [execution("e1", hw, Service, 1500)])
+    check store.deferExport(true, 2000, decision) == ""
+    check decision == fdDefer
+    check store.deferExport(true, 2000 + maxDeferralMillis, decision) == ""
+    check decision == fdShipForced
+    check store.fleetStatus().forcedAfterDeferral == 1
+    let all = store.exportSince(owners, 0, dir / "spool", 3000)
+    require all.ok
+    require not all.remaining
+    # Acknowledged by a failed attempt only, so the start is still there:
+    # the drained backlog alone ends it, at the next export.
+    check store.ackExport(0, true, "hub down", 0, 3001) == ""
+    check store.ackExport(all.lastSeq, false, "", 0, 3002) == ""
+    check store.fleetStatus().backlog == 0
+    for at in [4000'i64, 5000 + maxDeferralMillis, 6000 + 2 * maxDeferralMillis]:
+      check store.deferExport(true, at, decision) == ""
+      check decision == fdShip
+    let drained = store.fleetStatus()
+    check drained.deferringSinceUnixMillis.isNone
+    check drained.forcedAfterDeferral == 1
+    # A deferral whose backlog drained some other way (here: the start set
+    # while rows were pending, then everything acknowledged in one go) is
+    # ended by the next export rather than forcing anything.
+    check store.write([run("e2", Service, 7000)],
+      [execution("e2", hw, Service, 7000)])
+    check store.deferExport(true, 8000, decision) == ""
+    check decision == fdDefer
+    let late = store.exportSince(owners, 0, dir / "spool", 8001)
+    require late.ok
+    check store.runStatement("update fleet_shipping set acked_seq = " &
+      $late.lastSeq & " where id = 1;")
+    check store.fleetStatus().deferringSinceUnixMillis == some(8000'i64)
+    check store.deferExport(true, 9000 + maxDeferralMillis, decision) == ""
+    check decision == fdShip
+    check store.fleetStatus().deferringSinceUnixMillis.isNone
+    check store.fleetStatus().forcedAfterDeferral == 1
+
+  test "an ack clears the deferral only when nothing is left pending":
+    let dir = createTempDir("rqfleet_defer_drain_", "")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let (store, hw) = setup(dir)
+    check store.setJournalHost(Host)
+    check store.write([run("d1", Service, 1000)],
+      [execution("d1", hw, Service, 1000)])
+    var decision = fdShip
+    check store.deferExport(true, 1000, decision) == ""
+    check decision == fdDefer
+    # A day later, forced: one small batch is exported and acknowledged
+    # while entries remain, and the deferral stays, so the rest is forced
+    # too rather than waiting another day.
+    check store.deferExport(true, 1000 + maxDeferralMillis, decision) == ""
+    check decision == fdShipForced
+    let partial = store.exportSince(owners, 1, dir / "spool", 2000)
+    check partial.ok
+    check partial.remaining
+    check store.ackExport(partial.lastSeq, false, "", 0, 2001) == ""
+    check store.fleetStatus().deferringSinceUnixMillis == some(1000'i64)
+    let rest = store.exportSince(owners, 0, dir / "spool", 2002)
+    check rest.ok
+    check not rest.remaining
+    check store.ackExport(rest.lastSeq, false, "", 0, 2003) == ""
+    check store.fleetStatus().deferringSinceUnixMillis.isNone

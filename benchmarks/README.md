@@ -43,8 +43,35 @@ Cases:
 |---|---|---|
 | `reprobuild-64` (default) | `benchmarks/fixtures/reprobuild-64-actions`: 64 independent CPU-bound actions, Reprobuild in-process, against the arm's daemon | implemented; needs a `reprobuild` engine built against this checkout (`REPRO_ENGINE`, see `scripts/run-overhead-gate.sh`) |
 | `run-64` | the same 64 actions, each started by its own `runquota run --width 1` and queued by the arm's daemon | implemented; the case for `--switch=cgroups` (below) |
+| `fleet-ship` | `run-64`'s workload, with capture on in both arms and shipping to the fleet store in the ON arm only (below) | implemented, Linux and macOS; `scripts/run-overhead-gate.sh fleet-ship` |
 | `cargo-jobserver` | a wide cargo test under `runquota jobserver` | unavailable until `runquota jobserver` exists; exits 4 |
 | `synthetic` | the gate's own instrument check: fixed CPU burns, with `--inject-percent` and a periodic `--disturbance-percent` | used by `tests/integration/t_overhead_gate_detects_overhead.nim` |
+
+**Shipping to the fleet store (`fleet-ship`).** The ship journal's appends
+run in the daemon writer's transaction and the export runs in the daemon;
+the `fleet-ship` measurement switch covers both. The case judges that
+switch alone, on top of `capture` in both arms (the journal is kept only
+where the store is): the ON arm's daemon runs with `fleet-ship=on` and a
+host file whose `[fleet]` table names a loopback hub nothing listens on
+(`http://127.0.0.1:9`) and your uid in `share-owners`, so the workload's
+rows are journaled; the OFF arm's runs with `fleet-ship=off` and no
+`[fleet]` table. While the ON arm's workload runs, a thread of the gate does
+what the shipper costs the daemon, every `--fleet-ship-cadence` seconds
+(30, the shipper's timer) of ON run time: `ExportSince`, `AckExport`, and
+deleting the artifacts. The shipper's own compression and HTTP run at idle
+priority in a process of its own and are not part of the comparison. The
+cadence counts ON run time, not wall time, so an export never lands while
+the OFF arm is being measured, where nobody would count it; an export in
+flight when the ON workload exits is waited for and counted in that round.
+Before the rounds each arm runs one probe action, the ON arm exports it, and
+the gate refuses the run (exit 4) unless the ON daemon's fleet state (what
+`runquota fleet status --json` prints) shows the journal on and that export
+acknowledged and in an artifact, and the OFF daemon's shows no shipping.
+`case_details.shipper` counts the wake-ups, exports, artifacts, rows and
+bytes of the rounds; with the default cadence a run of a few dozen rounds
+carries only a few exports, so the journal's appends are what most rounds
+measure. A cost over the budget is a defect in shipping to record and fix,
+not a reason to turn shipping off.
 
 **Enforcement switches.** `--switch=qos` (macOS) judges the priority policy
 the same way, the arms differing only by the client's `RUNQUOTA_QOS` (`off` /

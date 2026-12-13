@@ -133,6 +133,25 @@
 ##   which the case checks against each arm every round
 ##   (`reprobuildMemoryCapLevel`); on Linux each arm's engine has a
 ##   gate-owned cgroup root of its own.
+## * `fleet-ship` (Linux and macOS): the cost of shipping to the fleet
+##   store, on `run-64`'s workload. The journal's appends run in the daemon
+##   writer's transaction and the export runs in the daemon, and the
+##   `fleet-ship` measurement switch covers both, so the arms differ by it
+##   alone: capture is on in both (the journal is kept only where the store
+##   is), and only the ON arm has `fleet-ship=on` and a host file with a
+##   `[fleet]` table (`FleetShipHub`, a loopback hub nothing listens on, and
+##   the gate's uid in `share-owners`, so the workload's rows are
+##   journaled). While the ON arm's workload runs, a thread of the gate does
+##   the shipper's daemon-side load every `--fleet-ship-cadence` seconds (30)
+##   of ON run time: `ExportSince`, `AckExport` and deleting the artifacts,
+##   without the HTTP, which the real shipper does at idle priority in a
+##   process of its own. Before the first round each arm runs one probe
+##   action, the ON arm exports it, and the gate refuses to run unless the
+##   ON daemon's fleet state shows the journal on and that export
+##   acknowledged and the OFF daemon's shows no shipping
+##   (`fleetShipConfigProblem`): two arms that both journal, or neither,
+##   would pass vacuously. A cost over the budget is a defect in shipping to
+##   find and fix, not a reason to turn it off.
 ## * `cargo-jobserver`: a wide cargo test under `runquota jobserver`. Not
 ##   available until `runquota jobserver` exists; the case refuses with exit
 ##   status 4 rather than passing.
@@ -163,7 +182,7 @@
 ## own CPU pressure. The I/O pressure input (`--io-pressure-file`) reads the
 ## same file. An arm's `extraArgs` come later and win.
 
-import std/[algorithm, cpuinfo, json, monotimes, options, os, strutils, tempfiles, times]
+import std/[algorithm, cpuinfo, json, locks, monotimes, options, os, strutils, tempfiles, times]
 
 when defined(posix):
   # `std/posix` on a non-POSIX target falls back to `posix_other` (its
@@ -181,6 +200,8 @@ import runquota_core/measurement
 import runquota_core
 import runquota_process
 import runquota_daemon/host_config
+from runquota_ipc import endpointForPath
+from runquota_protocol import AckExportMessage
 
 import runquota_overhead_gate/process_cost
 import runquota_overhead_gate/statistics
@@ -250,6 +271,11 @@ type
     cpuMilli*: int
     memoryBytes*: uint64
     keepScratch*: bool
+    # fleet-ship
+    shipCadenceSeconds*: float
+      ## `--fleet-ship-cadence`: the shipper's period, in seconds of the ON
+      ## arm's run time (`FleetShipDefaultCadenceSeconds`). A test shortens
+      ## it so a short run still exports.
 
   GateResult* = object
     decision*: GateDecision
@@ -1739,6 +1765,46 @@ proc run64CaseWindowsMemoryCap(cfg: GateConfig; scratch: string): GateCase =
       "probe_output": {"off": outputs[armOff], "on": outputs[armOn]}}}
   handedBack = true
 
+proc run64PosixRound(arm: Arm; round: int; daemon: PrivateDaemon;
+                      script: string; env: seq[string]; dir, log: string;
+                      turns: int; beforeRun: proc () {.closure.} = nil;
+                      afterRun: proc () {.closure.} = nil):
+    RunCost =
+  ## One POSIX round of the `run-64` workload (`run64Script` under
+  ## `/bin/sh`) in one arm: its cost, the arm daemon's CPU until it has
+  ## gone quiet included (`settledDaemonCpuSeconds`), and a refusal when any
+  ## action failed or did not run. `beforeRun` runs once the daemon's
+  ## starting CPU is read, `afterRun` once the workload has exited (even
+  ## when the run raised), both before the daemon's settled CPU is read, so
+  ## whatever a hook starts or stops in the daemon is counted in this
+  ## round. Used by `run-64` and `fleet-ship`.
+  let before = processCpuSeconds(daemon.pid)
+  if beforeRun != nil:
+    beforeRun()
+  try:
+    result = runMeasured(["/bin/sh", "-c", script], env, dir, log)
+  finally:
+    if afterRun != nil:
+      afterRun()
+  let after = settledDaemonCpuSeconds(daemon.pid)
+  result.daemonCpuSeconds = after - before
+  result.cpuSeconds += result.daemonCpuSeconds
+  var ran = 0
+  for kind, path in walkDir(dir):
+    if kind == pcFile and path.extractFilename.startsWith("out-"):
+      if readFile(path).strip() == $turns: inc ran
+      removeFile(path)
+  if result.exitStatus != 0 or ran != run64ActionCount:
+    var tail = ""
+    try:
+      let lines = readFile(log).splitLines()
+      tail = lines[max(0, lines.len - 30) .. ^1].join("\n")
+    except IOError:
+      discard
+    raise newException(OSError, "the " & $arm & " run (round " & $round &
+      ") exited " & $result.exitStatus & " with " & $ran & " of " &
+      $run64ActionCount & " actions done; " & log & ":\n" & tail)
+
 proc run64Case*(cfg: GateConfig; scratch: string): GateCase =
   for (label, path) in [("runquotad", cfg.daemonBin), ("runquota", cfg.cliBin)]:
     if path.len == 0 or not fileExists(path):
@@ -1979,35 +2045,16 @@ proc run64Case*(cfg: GateConfig; scratch: string): GateCase =
         dying["nr_dying_descendants"]["after"][$arm] =
           %nrDyingDescendants(cgroupRoots[arm])
     else:
-      let daemon = daemons[arm]
-      let before = processCpuSeconds(daemon.pid)
-      let log = scratch / $arm / "run.log"
-      result = runMeasured(["/bin/sh", "-c", scripts[arm]], armEnv(arm),
-        dirs[arm], log)
-      if dying.kind == JObject and
-          dying["nr_dying_descendants"].kind == JObject:
-        # After the latest run of this arm: the report is built from these
-        # details once the rounds end, so it carries the last reading.
-        dying["nr_dying_descendants"]["after"][$arm] =
-          %nrDyingDescendants(cgroupRoots[arm])
-      let after = settledDaemonCpuSeconds(daemon.pid)
-      result.daemonCpuSeconds = after - before
-      result.cpuSeconds += result.daemonCpuSeconds
-      var ran = 0
-      for kind, path in walkDir(dirs[arm]):
-        if kind == pcFile and path.extractFilename.startsWith("out-"):
-          if readFile(path).strip() == $cfg.actionTurns: inc ran
-          removeFile(path)
-      if result.exitStatus != 0 or ran != run64ActionCount:
-        var tail = ""
-        try:
-          let lines = readFile(log).splitLines()
-          tail = lines[max(0, lines.len - 30) .. ^1].join("\n")
-        except IOError:
-          discard
-        raise newException(OSError, "the " & $arm & " run (round " & $round &
-          ") exited " & $result.exitStatus & " with " & $ran & " of " &
-          $run64ActionCount & " actions done; " & log & ":\n" & tail)
+      result = run64PosixRound(arm, round, daemons[arm], scripts[arm],
+        armEnv(arm), dirs[arm], scratch / $arm / "run.log", cfg.actionTurns,
+        afterRun = proc () =
+          if dying.kind == JObject and
+              dying["nr_dying_descendants"].kind == JObject:
+            # After the latest run of this arm: the report is built from
+            # these details once the rounds end, so it carries the last
+            # reading.
+            dying["nr_dying_descendants"]["after"][$arm] =
+              %nrDyingDescendants(cgroupRoots[arm]))
   result.stop = proc () =
     for arm in Arm:
       stopDaemon(daemons[arm])
@@ -2030,6 +2077,415 @@ proc run64Case*(cfg: GateConfig; scratch: string): GateCase =
       (if placementSpawnPath.len > 0: %placementSpawnPath else: newJNull()),
     "memory_cap": memoryCapJson,
     "memory_fit": memoryFitJson,
+  }
+  handedBack = true
+
+# ---------------------------------------------------------------------------
+# fleet-ship: run-64's workload, with the ship journal and a shipper's load
+# in the ON arm
+# ---------------------------------------------------------------------------
+#
+# WHAT IS COSTED, AND WHERE. Shipping to the fleet store costs the host in
+# two places (docs/database.md, "Shipping to the fleet store"): the journal's
+# appends, made by an insert trigger in the daemon writer's own transaction,
+# and the export, which the daemon runs when the shipper asks for it
+# (`ExportSince`, then `AckExport`). The shipper's own work (compressing
+# and POSTing the artifacts) runs at idle priority in a process of its own
+# and is not what this case judges; the daemon-side half of it is. So the ON
+# arm's daemon has a `[fleet]` table and `fleet-ship=on`, and while its
+# workload runs a thread of this gate plays the shipper's part against it at
+# the shipper's cadence: export, acknowledge, delete the artifacts. The OFF
+# arm's daemon has no `[fleet]` table and `fleet-ship=off`. Capture is on in
+# BOTH arms (the journal is kept only where the store is), so the arms differ
+# by shipping alone.
+#
+# THE CADENCE RUNS ON THE ON ARM'S CLOCK. The shipper's timer fires every
+# `--fleet-ship-cadence` seconds (30 by default) of the ON arm's run time,
+# not of wall time: an export the daemon ran while the OFF arm was being
+# measured would fall in nobody's window (each arm reads only its own
+# daemon), and the gate would undercount the cost it exists to find. Rounds
+# are seconds long, so with the default cadence an export lands in about one
+# ON run of every ten or more, which is the same share of a long build a
+# real shipper's timer takes. An export in flight when the ON arm's workload
+# exits is waited for, and the daemon's CPU is read once it has gone quiet
+# after it (`settledDaemonCpuSeconds`), so the whole export is counted in the
+# round it started in.
+
+const
+  FleetShipCaseName* = "fleet-ship"
+  FleetShipDefaultCadenceSeconds* = 30.0
+    ## The shipper's cadence (`runquota fleet ship` on a timer).
+  FleetShipHub* = "http://127.0.0.1:9"
+    ## The ON arm's `[fleet] hub`: a valid loopback hub (the host file
+    ## accepts plain http only on loopback) that nothing listens on. Nothing
+    ## in this case sends to it; the daemon only needs one configured to
+    ## ship.
+  FleetShipProbeStatsKey* = "gate.fleet-ship-probe"
+    ## The configuration check's probe action's own command id, so the
+    ## rounds' key learns nothing from it (`MemoryCapProbeStatsKey`).
+  fleetShipProbeWaitMillis = 15_000
+    ## How long the configuration check waits for the probe's rows to be
+    ## written and exported: the daemon writes them on a drain thread.
+  fleetShipCaptureOpenMillis = 60_000
+    ## How long the case waits for each arm's store to open (its open-time
+    ## check), before refusing the run.
+  shipperTickMillis = 50
+  shipperMaxBatches = 100
+    ## `ExportSince` calls per wake-up at most. Above the shipper's own bound
+    ## (20 a run), so a wake-up here drains what the workload wrote since the
+    ## last one: every export the cadence owes is counted in this arm.
+
+proc fleetShipHostConfig*(owner: string): string =
+  ## The ON arm's host file: a `[fleet]` table whose `share-owners` names
+  ## `owner` (the gate's uid), so the workload's rows are journaled and
+  ## exported in the service class.
+  "schema = \"runquota.host-config.v1\"\n\n[fleet]\nhub = \"" & FleetShipHub &
+    "\"\nshare-owners = [\"" & owner & "\"]\n"
+
+type
+  ShipTotals* = object
+    ## What one or more shipper wake-ups exported.
+    wakeups*: int
+    exports*: int
+      ## `ExportSince` calls answered.
+    artifacts*: int
+    rows*: uint64
+    bytes*: uint64
+    lastSeq*: uint64
+      ## The last `seq` acknowledged; 0 while nothing was.
+
+  ShipperState = object
+    ## The shipper thread's state, in shared memory. `socket` and
+    ## `cadenceMillis` are written before the thread starts and only read
+    ## after; everything else is under `lock`.
+    lock: Lock
+    thread: Thread[ptr ShipperState]
+    started: bool
+    socket: string
+    cadenceMillis: int64
+    active: bool
+      ## The ON arm's workload is running: the cadence's clock runs.
+    stopping: bool
+    activeMillis: int64
+      ## ON run time since the last wake-up.
+    totals: ShipTotals
+    error: string
+      ## The first failure; the thread exports nothing after one.
+
+proc add(total: var ShipTotals; more: ShipTotals) =
+  total.wakeups += more.wakeups
+  total.exports += more.exports
+  total.artifacts += more.artifacts
+  total.rows += more.rows
+  total.bytes += more.bytes
+  if more.lastSeq > 0:
+    total.lastSeq = more.lastSeq
+
+proc shipOnce*(socket: string): ShipTotals =
+  ## One shipper wake-up's daemon-side work, as `runquota fleet ship` does
+  ## it: `ExportSince` until nothing remains, each batch acknowledged
+  ## (`AckExport`) and its artifacts deleted, without the HTTP between.
+  ## The connection is made from the path with the endpoint policy of this
+  ## process's environment (`RUNQUOTA_ENDPOINT_SCOPE`), which the case sets
+  ## for its whole life. Raises `RunQuotaClientError` on a refusal.
+  var client = connect(endpointForPath(socket), "runquota-overhead-gate")
+  defer: client.close()
+  result.wakeups = 1
+  for _ in 0 ..< shipperMaxBatches:
+    let answer = client.exportSince()
+    inc result.exports
+    for artifact in answer.artifacts:
+      inc result.artifacts
+      result.rows += artifact.rows
+      result.bytes += artifact.sizeBytes
+      try: removeFile(artifact.path)
+      except OSError: discard
+    if answer.lastSeq > 0:
+      client.ackExport(AckExportMessage(seq: answer.lastSeq))
+      result.lastSeq = answer.lastSeq
+    if not answer.remaining:
+      break
+
+proc shipperLoop(state: ptr ShipperState) {.thread.} =
+  ## The shipper's timer: every `cadenceMillis` of ON run time, one
+  ## `shipOnce`, holding the lock so that `setShipperActive(false)` waits
+  ## for an export in flight. Ticks while the arm is idle advance nothing.
+  {.cast(gcsafe).}:
+    var last = getMonoTime()
+    while true:
+      sleep(shipperTickMillis)
+      acquire(state.lock)
+      try:
+        if state.stopping:
+          break
+        let now = getMonoTime()
+        if state.active:
+          state.activeMillis += (now - last).inMilliseconds
+        last = now
+        if state.active and state.error.len == 0 and
+            state.activeMillis >= state.cadenceMillis:
+          state.activeMillis -= state.cadenceMillis
+          try:
+            state.totals.add(shipOnce(state.socket))
+          except CatchableError as err:
+            state.error = err.msg
+      finally:
+        release(state.lock)
+
+proc stopShipper(state: ptr ShipperState)
+
+proc startShipper(socket: string; cadenceSeconds: float): ptr ShipperState =
+  result = createShared(ShipperState)
+  initLock(result.lock)
+  result.socket = socket
+  result.cadenceMillis = max(1'i64, int64(cadenceSeconds * 1000))
+  try:
+    createThread(result.thread, shipperLoop, result)
+  except CatchableError:
+    stopShipper(result)
+    raise
+  result.started = true
+
+proc setShipperActive(state: ptr ShipperState; active: bool) =
+  ## Starts or stops the cadence's clock. Stopping waits for an export in
+  ## flight, so it is counted in the run that is ending.
+  acquire(state.lock)
+  state.active = active
+  release(state.lock)
+
+proc shipperReport(state: ptr ShipperState): tuple[totals: ShipTotals,
+                                                   error: string] =
+  acquire(state.lock)
+  result = (state.totals, state.error)
+  release(state.lock)
+
+proc stopShipper(state: ptr ShipperState) =
+  ## Ends the thread and frees its state. Raises nothing; nil is nothing.
+  if state == nil:
+    return
+  if state.started:
+    acquire(state.lock)
+    state.stopping = true
+    release(state.lock)
+    joinThread(state.thread)
+  deinitLock(state.lock)
+  state.socket = ""
+  state.error = ""
+  freeShared(state)
+
+proc fleetShipConfigProblem*(fleet: array[Arm, JsonNode];
+                             probeArtifacts: int): string =
+  ## "" when each arm's daemon, after the probe action and (in the ON arm)
+  ## one shipper wake-up, reports what its configuration names (its `fleet`
+  ## object, what `runquota fleet status --json` prints): the ON arm
+  ## configured to ship, the journal on, something exported and acknowledged
+  ## and the probe's rows in an artifact; the OFF arm not shipping and its
+  ## journal off. Otherwise why not: two arms that both journal, or neither,
+  ## would make the comparison vacuous.
+  let on = fleet[armOn]
+  let off = fleet[armOff]
+  if on.isNil or on.kind != JObject:
+    return "the ON arm's daemon reports no fleet state (it predates the " &
+      "fleet store)"
+  if not on{"configured"}.getBool(false):
+    return "the ON arm's daemon does not see its [fleet] table (its fleet " &
+      "state: " & $on & ")"
+  if not on{"fleet_ship"}.getBool(false):
+    return "the ON arm's daemon has fleet-ship off (its fleet state: " &
+      $on & ")"
+  if not on{"journal_on"}.getBool(false):
+    return "the ON arm's ship journal is off (its fleet state: " & $on & ")"
+  let store = on{"store"}
+  if store.isNil or store.kind != JObject:
+    return "the ON arm's daemon has no observation store (capture is off), " &
+      "so there is nothing to journal (its fleet state: " & $on & ")"
+  let exported = store{"last_exported_seq"}.getBiggestInt(0)
+  if exported <= 0:
+    return "the ON arm's daemon exported nothing after the probe action " &
+      "(its fleet state: " & $on & ")"
+  if store{"acked_seq"}.getBiggestInt(0) != exported:
+    return "the ON arm's export was not acknowledged (its fleet state: " &
+      $on & ")"
+  if probeArtifacts < 1:
+    return "the ON arm's export carried the probe action's rows in no " &
+      "artifact, so the workload's owner is not shipped (its fleet state: " &
+      $on & ")"
+  if off.isNil or off.kind != JObject:
+    return "the OFF arm's daemon reports no fleet state"
+  if off{"configured"}.getBool(false) or off{"fleet_ship"}.getBool(false) or
+      off{"journal_on"}.getBool(false):
+    return "the OFF arm's daemon ships or journals (its fleet state: " &
+      $off & ")"
+  let offStore = off{"store"}
+  if not offStore.isNil and offStore.kind == JObject and
+      offStore{"last_exported_seq"}.getBiggestInt(0) != 0:
+    return "the OFF arm's daemon has exported (its fleet state: " & $off & ")"
+  ""
+
+proc requirePosixFanOut(caseName: string) =
+  ## The run-64 workload's shell fan-out needs `/bin/sh`; on Windows run-64
+  ## has its own driver, which the fleet-ship case does not use.
+  when not defined(posix):
+    raise newException(CaseUnavailable, "the " & caseName & " case runs " &
+      "run-64's POSIX workload (a shell fan-out of `runquota run`), and " &
+      "this is " & hostOS)
+
+proc waitForCaptureOpen*(socket: string; budgetMillis: int): string =
+  ## "" once the daemon at `socket` reports capture on; otherwise its
+  ## `store_status` when `budgetMillis` ran out. A daemon binds its endpoint
+  ## BEFORE its store's open-time check ends (`store_status` "verifying"),
+  ## and an action run or an export in that window finds no store: the
+  ## action is not captured and the export is refused as not ready.
+  let deadline = getMonoTime() + initDuration(milliseconds = budgetMillis)
+  var status = ""
+  while true:
+    let observations = inspectObservations(socket){"observations"}
+    if not observations.isNil and observations.kind == JObject:
+      if observations{"capture_enabled"}.getBool(false):
+        return ""
+      status = observations{"store_status"}.getStr("")
+    if getMonoTime() >= deadline:
+      return "capture is not on (store_status '" & status & "')"
+    sleep(50)
+
+proc fleetShipCase*(cfg: GateConfig; scratch: string): GateCase =
+  requirePosixFanOut(FleetShipCaseName)
+  for (label, path) in [("runquotad", cfg.daemonBin), ("runquota", cfg.cliBin)]:
+    if path.len == 0 or not fileExists(path):
+      raise newException(CaseUnavailable, "the " & label &
+        " binary is missing: '" & path & "'")
+  let owner =
+    when defined(posix): $getuid()
+    else: ""
+  let hostText = fleetShipHostConfig(owner)
+  # THE ENDPOINT POLICY FOR THE CASE'S WHOLE LIFE. The shipper thread
+  # connects by the daemon's path, under the policy this process's
+  # environment selects, and a variable written by one thread while another
+  # reads it is a data race; so the private scope is set here, before the
+  # thread exists, and the inspections below (which set and restore it)
+  # leave it as it is. Restored when the case stops.
+  let hadScope = existsEnv("RUNQUOTA_ENDPOINT_SCOPE")
+  let previousScope = getEnv("RUNQUOTA_ENDPOINT_SCOPE", "")
+  proc restoreScope() =
+    if hadScope: putEnv("RUNQUOTA_ENDPOINT_SCOPE", previousScope)
+    else: delEnv("RUNQUOTA_ENDPOINT_SCOPE")
+  putEnv("RUNQUOTA_ENDPOINT_SCOPE", "private")
+  var daemons: array[Arm, PrivateDaemon]
+  var shipper: ptr ShipperState = nil
+  # THE CASE OWNS WHAT IT SET UP UNTIL IT RETURNS (`run64Case`).
+  var handedBack = false
+  defer:
+    if not handedBack:
+      stopShipper(shipper)
+      for arm in Arm:
+        stopDaemon(daemons[arm])
+      restoreScope()
+  var reported = newJObject()
+  var switches: array[Arm, string]
+  var dirs: array[Arm, string]
+  var scripts: array[Arm, string]
+  let ioArgs = if cfg.actionIoClass.len > 0: @["--io-slots", "64"] else: @[]
+  for arm in Arm:
+    switches[arm] = armSwitchText(cfg, arm)
+    daemons[arm] = startDaemon(cfg, scratch, arm, switches[arm],
+      extraArgs = ioArgs,
+      hostConfigText = (if arm == armOn: hostText else: ""))
+    reported[$arm] = verifyDaemonMeasurements(daemons[arm], arm,
+      armMeasurementSet(cfg, arm))
+    # Capture is on in both arms, and the probe below must be captured.
+    let notOpen = waitForCaptureOpen(daemons[arm].socket,
+      fleetShipCaptureOpenMillis)
+    if notOpen.len > 0:
+      raise newException(CaseUnavailable, "fleet-ship configuration " &
+        "check: the " & $arm & " arm's daemon: " & notOpen)
+    dirs[arm] = scratch / $arm / "work"
+    createDir(dirs[arm])
+    scripts[arm] = run64Script(cfg.cliBin, "", cfg.actionTurns,
+      cfg.actionIoClass)
+  proc armEnv(arm: Arm): seq[string] =
+    runEnv(daemons[arm].socket, switches[arm], "off")
+  # THE CONFIGURATION CHECK, before the first round: one probe action per
+  # arm; in the ON arm, shipper wake-ups until its rows are exported (the
+  # daemon writes them on a drain thread, so they are not in the store the
+  # instant the action ends); then each daemon's fleet state must be its
+  # arm's, or the run is refused (never a pass).
+  var fleet: array[Arm, JsonNode]
+  var probeTotals: ShipTotals
+  for arm in Arm:
+    let log = dirs[arm] / "fleet-ship-probe.log"
+    let cost = runMeasured([cfg.cliBin, "run", "--width", "1", "--adapter",
+      "none", "--stats-key", FleetShipProbeStatsKey, "--", "/bin/sh", "-c",
+      "true"], armEnv(arm), dirs[arm], log)
+    if cost.exitStatus != 0:
+      raise newException(CaseUnavailable, "fleet-ship probe action failed " &
+        "in the " & $arm & " arm (exit " & $cost.exitStatus & "); log " & log)
+    if arm == armOn:
+      let deadline = getMonoTime() +
+        initDuration(milliseconds = fleetShipProbeWaitMillis)
+      while true:
+        try:
+          probeTotals.add(shipOnce(daemons[arm].socket))
+        except CatchableError as err:
+          raise newException(CaseUnavailable, "fleet-ship configuration " &
+            "check: the ON arm's daemon refused the export: " & err.msg)
+        if probeTotals.artifacts > 0 or getMonoTime() >= deadline:
+          break
+        sleep(100)
+    fleet[arm] = inspectObservations(daemons[arm].socket){"observations"}{
+      "fleet"}
+  let problem = fleetShipConfigProblem(fleet, probeTotals.artifacts)
+  if problem.len > 0:
+    raise newException(CaseUnavailable, "fleet-ship configuration check: " &
+      problem)
+  shipper = startShipper(daemons[armOn].socket, cfg.shipCadenceSeconds)
+  let shipperJson = %*{
+    "cadence_seconds": cfg.shipCadenceSeconds,
+    "clock": "the ON arm's run time",
+    "wakeups": 0, "exports": 0, "artifacts": 0, "rows": 0, "bytes": 0,
+    "last_acked_seq": 0}
+  result.name = FleetShipCaseName
+  result.run = proc (arm: Arm; round: int): RunCost =
+    let log = scratch / $arm / "run.log"
+    if arm == armOff:
+      return run64PosixRound(arm, round, daemons[arm], scripts[arm],
+        armEnv(arm), dirs[arm], log, cfg.actionTurns)
+    result = run64PosixRound(arm, round, daemons[arm], scripts[arm],
+      armEnv(arm), dirs[arm], log, cfg.actionTurns,
+      beforeRun = proc () = setShipperActive(shipper, true),
+      afterRun = proc () = setShipperActive(shipper, false))
+    let (totals, error) = shipperReport(shipper)
+    shipperJson["wakeups"] = %totals.wakeups
+    shipperJson["exports"] = %totals.exports
+    shipperJson["artifacts"] = %totals.artifacts
+    shipperJson["rows"] = %totals.rows
+    shipperJson["bytes"] = %totals.bytes
+    shipperJson["last_acked_seq"] = %totals.lastSeq
+    # A SHIPPER THAT FAILED leaves an ON arm that no longer exports, which
+    # is not the configuration being judged: the run is not a measurement.
+    if error.len > 0:
+      raise newException(OSError, "the fleet-ship shipper failed (round " &
+        $round & "): " & error)
+  result.stop = proc () =
+    stopShipper(shipper)
+    shipper = nil
+    for arm in Arm:
+      stopDaemon(daemons[arm])
+    restoreScope()
+  result.details = %*{
+    "cli": cfg.cliBin,
+    "daemon": cfg.daemonBin,
+    "actions": run64ActionCount,
+    "loop_turns_per_action": cfg.actionTurns,
+    "action_io_class": cfg.actionIoClass,
+    "cpu_milli": cfg.cpuMilli,
+    "daemon_reported_measurements": reported,
+    "host_config": {"off": newJNull(), "on": hostText},
+    "config_check": {
+      "fleet": {"off": fleet[armOff], "on": fleet[armOn]},
+      "probe_export": {"exports": probeTotals.exports,
+        "artifacts": probeTotals.artifacts, "rows": probeTotals.rows,
+        "acked_seq": probeTotals.lastSeq}},
+    "shipper": shipperJson,
   }
   handedBack = true
 
@@ -2133,7 +2589,7 @@ proc exitStatusFor*(verdict: GateVerdict): int =
 # ---------------------------------------------------------------------------
 
 const usageText = """
-runquota_overhead_gate --case=reprobuild-64|run-64|cargo-jobserver|synthetic [options]
+runquota_overhead_gate --case=reprobuild-64|run-64|fleet-ship|cargo-jobserver|synthetic [options]
 
   --measure=all|NAME          ON arm: every implemented measurement, or one
   --baseline=NAME[,NAME...]   on in BOTH arms (e.g. capture, under which
@@ -2184,6 +2640,13 @@ runquota_overhead_gate --case=reprobuild-64|run-64|cargo-jobserver|synthetic [op
     --io-class=CLASS every action declares this I/O class, both arms, with
                      64 IO slots (io-heavy makes io-pressure read)
 
+  fleet-ship (Linux, macOS): run-64's workload and options (no --switch,
+  no --cli-off); capture on in both arms, and the ON arm's daemon with a
+  [fleet] table, fleet-ship on, and the gate exporting from it as the
+  shipper does
+    --fleet-ship-cadence=30  seconds of the ON arm's run time between the
+                             shipper's wake-ups
+
   synthetic:
     --burn-iterations=N --inject-percent=0
     --disturbance-percent=0 --disturbance-every=25
@@ -2195,7 +2658,8 @@ exit: 0 pass, 1 fail, 2 usage, 3 inconclusive, 4 case unavailable,
 proc parseGateArgs*(args: openArray[string]): GateConfig =
   result = GateConfig(policy: defaultGatePolicy(), maxSeconds: 90 * 60,
     measure: "all", burnIterations: 200_000_000, disturbanceEvery: 25,
-    cpuMilli: 4000, memoryBytes: 8'u64 shl 30, actionTurns: run64LoopTurns)
+    cpuMilli: 4000, memoryBytes: 8'u64 shl 30, actionTurns: run64LoopTurns,
+    shipCadenceSeconds: FleetShipDefaultCadenceSeconds)
   for arg in args:
     let eq = arg.find('=')
     let key = if eq < 0: arg else: arg[0 ..< eq]
@@ -2233,6 +2697,7 @@ proc parseGateArgs*(args: openArray[string]): GateConfig =
       result.disturbancePercent = parseFloat(value)
     of "--disturbance-every": result.disturbanceEvery = parseInt(value)
     of "--inject-percent": result.injectPercent = parseFloat(value)
+    of "--fleet-ship-cadence": result.shipCadenceSeconds = parseFloat(value)
     else:
       raise newException(ValueError, "unknown argument: " & arg)
   if result.caseName.len == 0:
@@ -2242,6 +2707,27 @@ proc parseGateArgs*(args: openArray[string]): GateConfig =
     raise newException(ValueError, "--cli-off compares two launcher " &
       "builds on --case=run-64 alone: no --switch with it, so the arms " &
       "differ only by the build")
+  if result.caseName == FleetShipCaseName:
+    # THE CASE JUDGES ONE MEASUREMENT, ON TOP OF CAPTURE. The journal is
+    # kept only where the store is, so capture is on in both arms; the ON
+    # arm adds fleet-ship and nothing else (`armMeasurements`).
+    if result.measure == "all":
+      result.measure = $measureFleetShip
+    elif result.measure != $measureFleetShip:
+      raise newException(ValueError, "--case=" & FleetShipCaseName &
+        " judges --measure=" & $measureFleetShip & " alone, not '" &
+        result.measure & "'")
+    if result.switch.len > 0:
+      raise newException(ValueError, "--case=" & FleetShipCaseName &
+        " judges a measurement; it takes no --switch")
+    if measureFleetShip in result.baseline:
+      raise newException(ValueError, "--baseline=" & $measureFleetShip &
+        " would ship in both arms, and the case would compare two " &
+        "identical arms")
+    result.baseline.incl(measureCapture)
+    if not (result.shipCadenceSeconds > 0):
+      raise newException(ValueError, "--fleet-ship-cadence must be a " &
+        "positive number of seconds")
   if result.policy.minRounds < 2 or
       result.policy.maxRounds < result.policy.minRounds:
     raise newException(ValueError,
@@ -2252,6 +2738,7 @@ proc makeCase*(cfg: GateConfig; scratch: string): GateCase =
   of "synthetic": syntheticCase(cfg, scratch)
   of "reprobuild-64": reprobuildCase(cfg, scratch)
   of "run-64": run64Case(cfg, scratch)
+  of FleetShipCaseName: fleetShipCase(cfg, scratch)
   of "cargo-jobserver":
     # NOT YET, AND NEVER A PASS. The requirement names a wide cargo test
     # under `runquota jobserver`; until that command exists there is

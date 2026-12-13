@@ -14,6 +14,7 @@ import runquota_protocol
 import runquota_stats_table
 import runquota_cli_support/stats
 import runquota_cli_support/fleet_reader
+import runquota_cli_support/fleet_ship
 import runquota_cli_support/stop_wait
 import runquota_cli_support/config
 import runquota_cli_support/nix_hook
@@ -1831,6 +1832,9 @@ proc runThinApp*(programName: string): int =
           # `--format sizing`: the sizing records, NDJSON on stdout.
           return runSizingVerb("export", args[2 .. ^1])
       of "fleet":
+        # `fleet ship`: the shipper a timer runs (`fleet_ship`).
+        if args.len >= 2 and args[1] == "ship":
+          return runFleetShip(args[2 .. ^1])
         # Shipping to the fleet store, the host's half: whether this host
         # ships, the journal's cursor and backlog, the shipper's backoff and
         # the rows pruned before export (`fleet` of `observations --json`).

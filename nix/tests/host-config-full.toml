@@ -36,6 +36,7 @@ max-hold = "30m"
 [fleet]
 hub = "https://runquota-hub.example.invalid"
 token-file = "/run/agenix/runquota-fleet/token"
+hub-ca-file = "/etc/runquota/fleet-hub-ca.pem"
 share-owners = ["github-runner", "ci-*"]
 agent-owners = ["agent"]
 defer-while-leased = true
