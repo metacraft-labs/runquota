@@ -428,9 +428,13 @@
               language = "system";
               pass_filenames = false;
               # The pure check runs outside the developer shell.
+              # nim2 also carries nimpretty and nixfmt formats flake.nix:
+              # `just lint` runs tests/test_format_sources.sh, which needs
+              # both and fails without them rather than skipping.
               extraPackages = [
                 pkgs.just
                 pkgs.nim2
+                pkgs.nixfmt-rfc-style
               ];
             };
           };
