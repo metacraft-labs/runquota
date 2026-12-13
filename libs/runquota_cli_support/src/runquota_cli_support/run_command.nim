@@ -314,7 +314,8 @@ proc parseRunArgs*(args: seq[string]; options: var RunOptions;
       options.cap = true
       inc i
     of "--io-class":
-      if i + 1 >= args.len or not parseIoClassName(args[i + 1], options.ioClass):
+      if i + 1 >= args.len or not parseIoClassName(args[i + 1],
+          options.ioClass):
         error = "--io-class takes normal, io-heavy or exclusive-io"
         return false
       options.ioClassDeclared = true
@@ -729,7 +730,7 @@ proc runRun*(args: seq[string];
           # lease would not make it fit, and waiting would not either.
           stderr.writeLine("runquota run: no sub-lease of " &
             (if parentVar == BridgeLeaseEnvVar: "bridge lease "
-             else: "parent lease ") & $parent.get() & ": " &
+              else: "parent lease ") & $parent.get() & ": " &
             describeFailure(refusal.msg, client.lastDiagnostic))
           return 1
         # THE PARENT IS UNUSABLE -- stale, ended, or another user's. There
@@ -739,9 +740,9 @@ proc runRun*(args: seq[string];
           $parent.get() & " cannot be used (" & refusal.msg & ")" &
           (when defined(posix):
             (if jobserver.fifo.len > 0 or jobserver.nearer:
-               "; joining the jobserver bridge"
-             else: "; taking a host lease")
-           else: "; taking a host lease"))
+              "; joining the jobserver bridge"
+            else: "; taking a host lease")
+          else: "; taking a host lease"))
         when defined(posix):
           if jobserver.fifo.len > 0 or jobserver.nearer:
             session.closeSession()
@@ -845,7 +846,8 @@ proc runRun*(args: seq[string];
   let cgroupRoot = launcherCgroupRoot()
   try:
     placement = session.treePlacement(lease,
-      capMilli = (if options.cap: uint64(lease.resources.cpu.value) else: 0'u64),
+      capMilli = (if options.cap: uint64(
+          lease.resources.cpu.value) else: 0'u64),
       root = cgroupRoot,
       jobPriorityOn = launcherJobPriorityOn(),
       qosOn = launcherQosOn())
@@ -869,9 +871,9 @@ proc runRun*(args: seq[string];
             "; warns past " & $memoryCap.warnBytes & " bytes (" &
               $memoryCap.basis & "), kills past " & $memoryCap.capBytes &
               " bytes"
-           else: "")
-       elif memoryCap.measure: "lifted; measured"
-       else: "none: " & memoryCap.reason) &
+          else: "")
+      elif memoryCap.measure: "lifted; measured"
+        else: "none: " & memoryCap.reason) &
       (if memoryCap.capBytes > 0'u64 and capMode.reason.len > 0:
         "; " & capMode.reason else: ""))
 

@@ -86,8 +86,8 @@ proc virtualMachineJson*(row: VirtualMachineRow; nowMillis: int64;
     ",\"restarts\":" & $row.restarts &
     ",\"link_kind\":" & jsonEscape(
       case row.linkKind
-      of vmLinkNone: "none"
-      of vmLinkVsock: "vsock") &
+    of vmLinkNone: "none"
+    of vmLinkVsock: "vsock") &
     ",\"vsock_cid\":" & $row.vsockCid &
     ",\"link\":" & jsonEscape(if row.linked: "linked" else: "unlinked") &
     ",\"counted_at\":" &
@@ -96,7 +96,7 @@ proc virtualMachineJson*(row: VirtualMachineRow; nowMillis: int64;
     ",\"reports\":" & $row.reports &
     ",\"last_report_age_millis\":" &
       (if row.lastReportAtMillis == 0'i64: "null"
-       else: $(max(0'i64, nowMillis - row.lastReportAtMillis))) &
+        else: $(max(0'i64, nowMillis - row.lastReportAtMillis))) &
     ",\"guest\":{\"version\":" & jsonEscape(row.guestVersion) &
       ",\"name\":" & jsonEscape(row.guestName) &
       ",\"budget_cpu_milli\":" & $row.guestBudgetCpuMilli &
@@ -106,7 +106,7 @@ proc virtualMachineJson*(row: VirtualMachineRow; nowMillis: int64;
         (if row.guestUsedPresent: $row.guestUsedCpuMilli else: "null") &
       ",\"cpu_some_permille\":" &
         (if row.guestPressurePresent: $row.guestCpuSomePermille
-         else: "null") & "}" &
+          else: "null") & "}" &
     ",\"capability\":" &
       (if capability.len == 0: "null" else: jsonEscape(capability)) &
     "}"

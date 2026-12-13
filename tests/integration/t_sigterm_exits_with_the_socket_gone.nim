@@ -379,7 +379,7 @@ proc proveServing(socketPath: string; deadline: MonoTime) =
           "readiness watchdog fired at the original bind budget: the " &
           "attempt was blocked in " &
           (if attempt.lastStep.len > 0: attempt.lastStep
-           else: "its start, before connecting"))
+            else: "its start, before connecting"))
       if attempt.outcome == "ok":
         doAssert getMonoTime() <= deadline,
           "daemon served the real request only after its original bind budget"
@@ -476,8 +476,8 @@ proc report(label: string; ending: Ending) =
   echo "  ", label, ": exit=", ending.exitCode, " after ",
     ending.elapsedMillis.formatFloat(ffDecimal, 1), " ms",
     (if ending.parked.len > 0:
-       " -- OVERRAN THE BUDGET, main thread parked in " & ending.parked
-     else: "")
+      " -- OVERRAN THE BUDGET, main thread parked in " & ending.parked
+    else: "")
 
 suite "sigterm_exits_with_the_socket_gone":
 
@@ -498,7 +498,8 @@ suite "sigterm_exits_with_the_socket_gone":
       let state = hostStateDir(root)
       require fileExists(daemonPath())
 
-      let bindDeadline = getMonoTime() + initDuration(milliseconds = BindBudgetMillis)
+      let bindDeadline = getMonoTime() + initDuration(
+          milliseconds = BindBudgetMillis)
       var daemon = startDaemon(socketPath, state)
       var ending: Ending
       try:
@@ -539,7 +540,8 @@ suite "sigterm_exits_with_the_socket_gone":
       let state = hostStateDir(root)
       require fileExists(daemonPath())
 
-      let bindDeadline = getMonoTime() + initDuration(milliseconds = BindBudgetMillis)
+      let bindDeadline = getMonoTime() + initDuration(
+          milliseconds = BindBudgetMillis)
       var daemon = startDaemon(socketPath, state)
       var ending: Ending
       try:
@@ -589,7 +591,8 @@ suite "sigterm_exits_with_the_socket_gone":
       let state = hostStateDir(root)
       require fileExists(daemonPath())
 
-      let bindDeadline = getMonoTime() + initDuration(milliseconds = BindBudgetMillis)
+      let bindDeadline = getMonoTime() + initDuration(
+          milliseconds = BindBudgetMillis)
       var daemon = startDaemon(socketPath, state)
       var ending: Ending
       var sessionEnded = false
@@ -703,7 +706,8 @@ suite "sigterm_exits_with_the_socket_gone":
 
         const WatchdogBudgetMillis = 2_000
         let started = getMonoTime()
-        let deadline = started + initDuration(milliseconds = WatchdogBudgetMillis)
+        let deadline = started + initDuration(
+            milliseconds = WatchdogBudgetMillis)
         var failure = ""
         try:
           proveServing(socketPath, deadline)

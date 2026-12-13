@@ -57,7 +57,8 @@ proc linuxBlockDiskClass*(deviceNumber: string;
     case readFile(queue).strip()
     of "1": result = dcHdd
     of "0":
-      result = if device.extractFilename().startsWith("nvme"): dcNvme else: dcSsd
+      result = if device.extractFilename().startsWith(
+          "nvme"): dcNvme else: dcSsd
     else: discard
   except CatchableError:
     discard

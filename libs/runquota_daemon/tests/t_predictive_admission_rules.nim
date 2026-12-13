@@ -24,7 +24,8 @@ proc tailShape(): CpuShape =
   for k in 0 ..< ShapePoints:
     result[k] = if k < 7: 3000'u32 else: 1000'u32
 
-proc forecast(elapsed: int64; expected = 12_000'u64; known = true): LeaseForecast =
+proc forecast(elapsed: int64; expected = 12_000'u64;
+    known = true): LeaseForecast =
   LeaseForecast(chargeMilli: 3000, shapeKnown: known, shape: tailShape(),
     expectedDurationMillis: expected, elapsedMillis: elapsed)
 
@@ -170,7 +171,7 @@ suite "the CPU pressure gate":
     var gate: CpuPressureGate
     check not gate.closed
     gate.observe(sample(7.0), 10.0, 5.0, 0)
-    check not gate.closed          # between, from open: stays open
+    check not gate.closed # between, from open: stays open
     gate.observe(sample(10.5), 10.0, 5.0, 500)
     check gate.closed
     check gate.closures == 1'u64
@@ -178,7 +179,7 @@ suite "the CPU pressure gate":
     # Mutation: opening below HIGH instead of below low reopens here.
     check gate.closed
     gate.observe(sample(5.0), 10.0, 5.0, 1500)
-    check gate.closed              # not below low
+    check gate.closed # not below low
     gate.observe(sample(4.9), 10.0, 5.0, 2000)
     check not gate.closed
     check gate.allowsReclaim and gate.allowsWidening
@@ -253,11 +254,12 @@ suite "the host file's predictive keys":
     check parsed("predictive = \"off\"\n").admissionPredictive == some(false)
 
   test "bad values are refused":
+    # The last three put low above high: together, and each against the
+    # other's default.
     for bad in ["predictive = \"yes\"\n", "predictive = on\n",
                 "horizon = \"0s\"\n", "horizon = \"ten\"\n",
                 "pressure-high = \"101\"\n", "pressure-low = \"-1\"\n",
                 "pressure-high = \"x\"\n",
-                # low above high, also against the other's default
                 "pressure-high = \"20\"\npressure-low = \"30\"\n",
                 "pressure-high = \"4\"\n", "pressure-low = \"23\"\n"]:
       var refused = false

@@ -62,7 +62,8 @@ when defined(posix):
     address.sun_family = TSa_Family(AF_UNIX)
     prerequisite path.len < address.sun_path.len, "socket path too long"
     copyMem(addr address.sun_path[0], unsafeAddr path[0], path.len)
-    prerequisite bindSocket(SocketHandle(result), cast[ptr SockAddr](addr address),
+    prerequisite bindSocket(SocketHandle(result), cast[ptr SockAddr](
+        addr address),
       SockLen(sizeof(address))) == 0, "bind(2) failed for " & path
     prerequisite chmod(path.cstring, Mode(0o600)) == 0
     prerequisite listen(SocketHandle(result), 16) == 0, "listen(2) failed"

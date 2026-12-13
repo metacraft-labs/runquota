@@ -211,7 +211,8 @@ when defined(windows):
       # the last-instant read leaves both at below-normal (the stale class) and
       # this fails -- the same race, and the same failure, as the Linux leg.
       let raced = priorityAfterLaunch(niceIncrement = 0,
-        jobPriorityClass = jobPriorityClassFor(sessionPriorityLow, reclaimed = false),
+        jobPriorityClass = jobPriorityClassFor(sessionPriorityLow,
+            reclaimed = false),
         prioritySource = GroupPrioritySource(read: readFixedHigh, context: nil))
       checkpoint "child class: 0x" & toHex(raced.child) &
         "; grandchild class: 0x" & toHex(raced.grandchild)

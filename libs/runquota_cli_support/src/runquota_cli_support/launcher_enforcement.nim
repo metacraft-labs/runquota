@@ -73,7 +73,7 @@ proc launcherCgroupRoot*(mayAsk = true;
   let (switchOn, byDefault, problem) = placementSwitch(
     getEnv(CgroupRootEnvVar),
     proc (problem: var string): Option[bool] =
-      enforcementCgroupsSetting(problem, hostConfig))
+    enforcementCgroupsSetting(problem, hostConfig))
   result = currentCgroupRoot(switchOn, mayAsk, switchByDefault = byDefault)
   if problem.len > 0:
     result.reason = "off: " & unreadableHostFile(problem)

@@ -38,17 +38,17 @@ const
 
 type
   Page = object
-    path: string        ## Absolute path to the `.md` file.
-    route: string       ## The root-relative route it is published at.
-    section: string     ## "" for a root-level page.
+    path: string    ## Absolute path to the `.md` file.
+    route: string   ## The root-relative route it is published at.
+    section: string ## "" for a root-level page.
     title: string
-    order: string       ## As written; "" when absent.
+    order: string   ## As written; "" when absent.
     body: string
 
 proc slugify(heading: string): string =
   ## Lowercase, non-alphanumerics collapsed to `-`, trimmed. See the header:
   ## this is this test's own rule, stated once.
-  var lastWasDash = true  # suppresses a leading dash
+  var lastWasDash = true # suppresses a leading dash
   for ch in heading:
     if ch.isAlphaNumeric:
       result.add ch.toLowerAscii
@@ -214,7 +214,7 @@ suite "RunQuota book content":
         let route = link[0 ..< hash]
         let anchor = link[hash + 1 .. ^1]
         if route notin headingsByRoute:
-          continue  # already failed in the clause above
+          continue # already failed in the clause above
         checkpoint page.path & " -> " & link
         check anchor in headingsByRoute[route]
 

@@ -212,7 +212,7 @@ when defined(macosx):
       check none.background == 0
       check background.background == 1
       check background.schedulingPriority < none.schedulingPriority
-      checkNice(background.nice, none.nice, base = none.nice)   # the tier adds no nice
+      checkNice(background.nice, none.nice, base = none.nice) # the tier adds no nice
       # The grandchild: the child starts a process of its own.
       var tree = commandSpec([getAppFilename(), "--report", "--grandchild"])
       tree.qosTier = QosTierBackground

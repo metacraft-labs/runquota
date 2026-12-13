@@ -45,8 +45,8 @@ when defined(posix):
   import rqm_daemon
 
   const
-    NoOpPeak = 25'u64 * MiB + 410'u64 * 1024'u64  # 25.4 MiB
-    RealPeak = 1331'u64 * MiB                      # 1.3 GiB
+    NoOpPeak = 25'u64 * MiB + 410'u64 * 1024'u64 # 25.4 MiB
+    RealPeak = 1331'u64 * MiB                    # 1.3 GiB
 
   proc rowOf(client: var RunQuotaClient; id: LeaseId): JsonNode =
     for row in parseJson(client.inspectionJson("leases"))["leases"]:
@@ -123,7 +123,8 @@ when defined(posix):
           inc seen
           check cap.basis == mcbLearned
           check cap.capBytes == MinLearnedMemoryCapBytes
-          check not client.rowOf(decision.lease.id)["state_dependent_peak"].getBool()
+          check not client.rowOf(decision.lease.id)[
+              "state_dependent_peak"].getBool()
       check seen == 2
       for decision in decisions:
         var lease = decision.lease

@@ -267,7 +267,8 @@ static int rq_darwin_argmax(void) {
     importc: "rq_darwin_list_fds", nodecl.}
   proc rqUnixSocket(pid, fd: cint; pcb, conn: var culonglong; path: cstring;
                     cap: cint): cint {.importc: "rq_darwin_unix_socket", nodecl.}
-  proc rqVnode(pid, fd: cint; dev, ino: var culonglong; flags: var cuint): cint {.
+  proc rqVnode(pid, fd: cint; dev, ino: var culonglong;
+      flags: var cuint): cint {.
     importc: "rq_darwin_vnode", nodecl.}
   proc rqBsdInfo(pid: cint; ruid, uid, rgid, ppid: var cuint;
                  startSec, startUsec: var culonglong): cint {.
@@ -303,13 +304,13 @@ static int rq_darwin_argmax(void) {
   type
     DarwinFd* = object
       fd*: int
-      kind*: uint32     ## `PROX_FDTYPE_*`.
+      kind*: uint32 ## `PROX_FDTYPE_*`.
 
     UnixSocketEnd* = object
       fd*: int
-      pcb*: uint64      ## This socket's pcb handle.
-      conn*: uint64     ## Its peer's pcb handle; 0 when unconnected.
-      path*: string     ## The bound path ("" when unbound).
+      pcb*: uint64  ## This socket's pcb handle.
+      conn*: uint64 ## Its peer's pcb handle; 0 when unconnected.
+      path*: string ## The bound path ("" when unbound).
 
     ProcessIdentity* = object
       ## Who a process is and when it started: a pid and a start time name

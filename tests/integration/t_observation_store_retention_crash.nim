@@ -490,7 +490,7 @@ suite "observation_store_retention_crash":
         " ms, log total " & $calibration.walTotal & " bytes, " &
         $calibration.observations & " isolation samples, partial states: " &
         (if calibration.partialSeen.len == 0: "none"
-         else: $calibration.partialSeen)
+          else: $calibration.partialSeen)
       if calibration.walTotal >= plausibleWal:
         break
 
@@ -648,7 +648,7 @@ suite "observation_store_retention_crash":
       pruned.add(int64(keptExecutions))
     check intact or after == pruned
     echo "  outcome: " & (if intact: "rolled back whole"
-                          else: "committed whole")
+      else: "committed whole")
 
     # NOTHING IS ORPHANED either way, asserted as a join rather than as a
     # count that happens to agree.

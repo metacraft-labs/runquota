@@ -111,11 +111,11 @@ proc hiddenBridgeParent*(jobserver: InheritedJobserver):
 type
   BridgeRun* = object
     ## What `runInsideBridge` did, for the caller's report.
-    code*: int ## the exit status the client returns
+    code*: int                     ## the exit status the client returns
     completion*: ProcessCompletion ## the command's, when it ran
     ran*: bool
-    width*: int ## the width the command was given
-    reportedLeaseId*: uint64 ## the reporting sub-lease, 0 when unreported
+    width*: int                    ## the width the command was given
+    reportedLeaseId*: uint64       ## the reporting sub-lease, 0 when unreported
 
   CommandForWidth* = proc (width: int): CommandSpec {.closure.}
     ## Builds the command for the width the client took.

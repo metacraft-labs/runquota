@@ -325,7 +325,7 @@ suite "giving unused width back":
   type Run = object
     grows: seq[int] ## when each grow was asked, in ms
     narrowings: int
-    looks: int ## how often the reader check ran
+    looks: int      ## how often the reader check ran
 
   proc drive(evidence: ReaderEvidence; holds, millis: int;
              readerWaits = true; startTarget = 8): Run =
@@ -339,8 +339,8 @@ suite "giving unused width back":
       let idle = max(0, tokens - holds)
       let step = narrowing.decideDemand(tokens, idle, target, int64(now),
         proc (): bool =
-          inc looks
-          readerWaits)
+        inc looks
+        readerWaits)
       case step.action
       of demandNone: discard
       of demandNarrow:
@@ -547,8 +547,8 @@ suite "giving unused width back":
     var looks = 0
     let step = narrowing.decideDemand(0, 0, 1, 0,
       proc (): bool =
-        inc looks
-        false,
+      inc looks
+      false,
       requested = true)
     check step.action == demandGrow
     check step.slots == 8
@@ -768,9 +768,9 @@ suite "giving unused width back":
       var seenServed, seenIdle = -1
       let outcome = fifo.narrowIdleOut(8, 1,
         proc (asked: int): int =
-          seenServed = fifo.served
-          seenIdle = fifo.idleTokens()
-          asked)
+        seenServed = fifo.served
+        seenIdle = fifo.idleTokens()
+        asked)
       # When it asked, every idle token was already out of the FIFO and no
       # longer counted as served: the target asked is what is still out.
       check seenServed == 0
@@ -792,8 +792,8 @@ suite "giving unused width back":
       var asked = 0
       let outcome = fifo.narrowIdleOut(4, 1,
         proc (slots: int): int =
-          inc asked
-          slots)
+        inc asked
+        slots)
       check asked == 0
       check outcome.withheld == 0
       check outcome.inForce == 4
@@ -820,8 +820,8 @@ suite "giving unused width back":
       try:
         discard fifo.narrowIdleOut(3, 1,
           proc (asked: int): int =
-            servedWhenAsked = fifo.served
-            raise newException(RunQuotaClientError, "refused"))
+          servedWhenAsked = fifo.served
+          raise newException(RunQuotaClientError, "refused"))
       except RunQuotaClientError:
         failed = true
       check failed

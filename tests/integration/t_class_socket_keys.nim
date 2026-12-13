@@ -146,7 +146,8 @@ suite "class_socket_keys":
       # other platform's key (this host is Linux or macOS), a quote.
       let before = readFile(path)
       for (key, value) in [("reservation.ci.socket-mode", "0644"),
-                           ("reservation.ci.socket-group", "rq-no-such-group-x"),
+                           ("reservation.ci.socket-group",
+                               "rq-no-such-group-x"),
                            ("reservation.ci.allowed-groups", "CI Runners"),
                            ("reservation.ci.socket-owner", "a\"b"),
                            ("reservation.c.i.socket-mode", "0660")]:

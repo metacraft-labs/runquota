@@ -596,7 +596,7 @@ suite "observation_store_merge":
     # And a destination that is not open answers "unavailable" rather than
     # failing: degrade-never-fail reaches this path too.
     check mergeObservationStores(dir / "nothing" / "x.sqlite", a).outcome ==
-      moMerged  # a destination is CREATED, which is not the same as broken
+      moMerged # a destination is CREATED, which is not the same as broken
     check runSqlite(dest,
       "pragma user_version = " & $(spineSchemaVersion + 1) & ";").ok
     check mergeObservationStores(dest, a).outcome == moUnavailable

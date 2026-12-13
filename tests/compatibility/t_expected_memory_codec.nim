@@ -103,7 +103,8 @@ suite "expected peak on the wire":
 
   test "a ranged request keeps its range ahead of the hint":
     var ranged = baseRequest()
-    ranged.width = WidthRange(present: true, minMilli: 1000, preferredMilli: 4000,
+    ranged.width = WidthRange(present: true, minMilli: 1000,
+      preferredMilli: 4000,
       resizable: true)
     ranged.expectedMemory = ExpectedMemory(present: true, bytes: 3'u64 * GiB)
     var decoded: LeaseRequestMessage

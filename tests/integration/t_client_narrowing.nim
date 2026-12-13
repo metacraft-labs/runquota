@@ -372,7 +372,8 @@ when defined(posix):
            "--observation-db", store, "--measurement", "capture=on"]):
         if arg != "--no-write-stats":
           recorderArgs.add(arg)
-      var recorder = launchOwned(storeRoot, storeSocket, privateEnv(storeSocket),
+      var recorder = launchOwned(storeRoot, storeSocket, privateEnv(
+          storeSocket),
         recorderArgs)
       # STOPPED ONCE: the test stops it to flush the store before reading
       # it, and `defer` stops it only when the test failed before that.
@@ -420,7 +421,8 @@ when defined(posix):
       var observations = ""
       for _ in 0 ..< 200:
         observations = client.inspectionJson("observations")
-        written = parseJson(observations)["observations"]["queued"].getBiggestInt()
+        written = parseJson(observations)["observations"][
+            "queued"].getBiggestInt()
         if written >= 2:
           break
         sleep(50)

@@ -34,7 +34,7 @@ proc childRole(role: string) =
     test "a later test still runs":
       note("later")
 
-proc runChild(role: string; marker: string): tuple[code: int, steps: seq[string]] =
+proc runChild(role: string; marker: string): tuple[code: int; steps: seq[string]] =
   ## The child's own output (its deliberate FAILED report) is captured and
   ## shown only if an assertion here fails.
   removeFile(marker)

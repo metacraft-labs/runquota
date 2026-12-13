@@ -82,7 +82,7 @@ proc bruteForceOptimum(roots: seq[PartitionRoot];
 
 proc buildLineCase(rootCount: int; shardCount: int;
                    weights: openArray[int64]):
-                   tuple[req: PartitionRequest, roots: seq[PartitionRoot],
+                   tuple[req: PartitionRequest; roots: seq[PartitionRoot];
                          nodes: seq[PartitionNode]] =
   ## Each root has its own dedicated singleton dep (root_i depends on
   ## node_i). Closure cost == rootWeight + nodeWeight.

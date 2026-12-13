@@ -78,7 +78,7 @@ proc socketActivationFrom*(listenPid, listenFds: string; hasListenPid: bool;
   if count < 1 or count > maxHandedDescriptors:
     result.refusal = "runquotad: socket activation hands over " &
       (if count < 0: "an unreadable LISTEN_FDS=" & listenFds.escape
-       else: "LISTEN_FDS=" & $count) &
+        else: "LISTEN_FDS=" & $count) &
       " descriptors; runquotad serves one shared listening socket and one " &
       "per declared reservation class. " & remedy
     return

@@ -183,7 +183,7 @@ echo "dclamp-rc=$?"
       check inner.memoryOf == ParentMemory
 
     proc siblingsUnderWidth4(daemon: var NestedDaemon; olderDaemon: bool):
-        tuple[outer: OuterRun, peak, jobs: int] =
+        tuple[outer: OuterRun; peak, jobs: int] =
       ## Three concurrent `acquire --cpu 1000 --mem 2gib` under an outer
       ## `run --width 4` (128 MiB), each recording its start and end in
       ## `overlap.log` around a one-second sleep; with `olderDaemon` each is

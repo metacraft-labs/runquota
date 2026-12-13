@@ -151,7 +151,7 @@ when defined(linux):
       host.daemon = nil
 
   proc cliAs(host: Host; account: Account; args: openArray[string]):
-      tuple[code: int, output: string] =
+      tuple[code: int; output: string] =
     let process = startAs(account, host.bin / "runquota", args, host.env)
     process.inputStream.close()
     let output = process.outputStream.readAll()
@@ -160,10 +160,10 @@ when defined(linux):
     (code: code, output: output.strip())
 
   proc declare(host: Host; account: Account; id: string; size = "2G"):
-      tuple[code: int, output: string] =
+      tuple[code: int; output: string] =
     host.cliAs(account, ["expect-growth", id, "--to", size])
 
-  proc refusedForShare(answer: tuple[code: int, output: string];
+  proc refusedForShare(answer: tuple[code: int; output: string];
                        uid: int): bool =
     answer.code == 1 and ("uid " & $uid) in answer.output and
       ($Share) in answer.output

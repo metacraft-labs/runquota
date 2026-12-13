@@ -280,9 +280,9 @@ proc runFleetShip*(args: openArray[string]): int =
       let filled = client.backfillJournal(options.backfillSince.get)
       echo "runquota fleet ship: backfilled ", filled.entries,
         " journal entries", (if filled.oldestStartedAtUnixMillis > 0:
-          "; the store holds rows from " &
-          $fromUnix(filled.oldestStartedAtUnixMillis div 1000).utc
-        else: "; the store holds no rows of this host")
+        "; the store holds rows from " &
+        $fromUnix(filled.oldestStartedAtUnixMillis div 1000).utc
+      else: "; the store holds no rows of this host")
     except RunQuotaClientError as e:
       if client.refusedWith(e, notReadyMarker):
         echo "runquota fleet ship: not ready: the daemon is still opening " &

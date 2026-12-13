@@ -40,7 +40,8 @@ proc scratchDir(name: string): string =
   removeDir(result)
   createDir(result)
 
-proc hardwareById(store: ObservationStore; hardwareId: string): HardwareProfile =
+proc hardwareById(store: ObservationStore;
+    hardwareId: string): HardwareProfile =
   for row in store.readHardwareIdentities():
     if row.hardwareId == hardwareId:
       return row.hardware
@@ -178,7 +179,7 @@ suite "observation_store_host_profile":
     # so the fix is a table.
     const gib = 1024'i64 * 1024'i64 * 1024'i64
     check quantizeSwapBytes(0) == 0
-    check quantizeSwapBytes(-5) == 0          # never a negative capacity
+    check quantizeSwapBytes(-5) == 0 # never a negative capacity
     check quantizeSwapBytes(1) == 0
     check quantizeSwapBytes(gib div 2 - 1) == 0
     check quantizeSwapBytes(gib div 2) == gib # rounds to NEAREST, not down

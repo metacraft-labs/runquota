@@ -106,7 +106,7 @@ suite "a SID principal is redacted, and merge treats the token as weaker":
     # The export into the store it came from: the token is the weaker side.
     let intoReal = dir / "into-real.sqlite"
     copyStore(local, intoReal)
-    check principalOf(intoReal, SidOwner) == Sid      # the copy holds it
+    check principalOf(intoReal, SidOwner) == Sid # the copy holds it
     let first = mergeObservationStores(intoReal, exported)
     checkpoint first.detail
     check first.outcome == moMerged
@@ -241,7 +241,7 @@ suite "a SID principal is redacted, and merge treats the token as weaker":
       rcOwnerPrincipal, Sid & "1")) & ", null, 1, null);\n" &
       "pragma user_version = 14;").ok
     check not runSqlite(path, "update users set principal = 'x' where " &
-      "owner_uid = " & $(SidOwner + 1) & ";").ok       # the old trigger
+      "owner_uid = " & $(SidOwner + 1) & ";").ok # the old trigger
     let reopened = openObservationStore(path)
     check reopened.captureEnabled
     check scalar(path, "pragma user_version;") == $spineSchemaVersion

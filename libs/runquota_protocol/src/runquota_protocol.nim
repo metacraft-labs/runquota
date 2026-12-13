@@ -369,7 +369,7 @@ const StateDependentPeakMinor* = 24'u16
   ## sends it only to a daemon at this minor or above and otherwise sends the
   ## request without it (that daemon then grants the cap it always did).
   ## Numbered when it landed, as the next free minor.
-const MaxDeclaredIdentitiesPerConnection* = 4096
+const MaxDeclaredIdentitiesPerConnection*: int = 4096
   ## The most identities one connection may declare. The daemon keeps each
   ## declaration's content for the connection's lifetime, so the number is
   ## bounded per connection and further declarations are refused (counted).
@@ -505,7 +505,7 @@ const FrameFlagError* = 0x0004'u16
 const DefaultMaxFrameBytes* = 1_048_576'u32
 const DefaultMaxInflightRequests* = 32'u32
 const DefaultMaxCandidatesPerBatch* = 16'u32
-const DefaultMaxLeaseDecisionsPerBatch * = 8'u32
+const DefaultMaxLeaseDecisionsPerBatch*: uint32 = 8'u32
 
 proc libraryInfo*(): protocolTypes.LibraryInfo =
   protocolTypes.LibraryInfo(name: libraryName)
@@ -1546,9 +1546,11 @@ proc decodeLeaseDecisionBatch*(payload: string;
           (flags and DecisionCorroboratedPeakBit) != 0'u32))
     for (i, provenance, kill, peak) in capped:
       if not r.readGrantMemoryCap(decisions[i].memoryCap): return false
-      if provenance and not r.readCapProvenance(decisions[i].memoryCap): return false
+      if provenance and not r.readCapProvenance(decisions[
+          i].memoryCap): return false
       if kill and not r.readCapKill(decisions[i].memoryCap): return false
-      if peak and not r.readCorroboratedPeak(decisions[i].memoryCap): return false
+      if peak and not r.readCorroboratedPeak(decisions[
+          i].memoryCap): return false
   if r.remaining != 0: return false
   msg = LeaseDecisionBatchMessage(sessionId: sessionId(sessionRaw),
       decisions: decisions)
@@ -3021,7 +3023,8 @@ proc encodePoolsDeclared*(msg: PoolsDeclaredMessage): string =
   w.writeU32(msg.promotedLeases)
   w.data
 
-proc decodePoolsDeclared*(payload: string; msg: var PoolsDeclaredMessage): bool =
+proc decodePoolsDeclared*(payload: string;
+    msg: var PoolsDeclaredMessage): bool =
   var r = reader(payload)
   var decoded: PoolsDeclaredMessage
   var count: uint32

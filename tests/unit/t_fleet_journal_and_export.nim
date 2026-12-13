@@ -76,9 +76,9 @@ import runquota_observation_store
 
 const
   Host = "host-fleet"
-  Service = 2001'i64     # named by [fleet] through a glob over its name
-  Person = 2002'i64      # opts in for an interval
-  Stranger = 2003'i64    # neither
+  Service = 2001'i64  # named by [fleet] through a glob over its name
+  Person = 2002'i64   # opts in for an interval
+  Stranger = 2003'i64 # neither
 
 proc scalar(path, sql: string): string =
   let outcome = runSqlite(path, sql)
@@ -170,7 +170,7 @@ suite "the ship journal":
       "host_id <> " & encodeText(Host) & ";") == "0"
     # A batch that rolls back leaves neither its rows nor its entries.
     let before = scalar(store.path, "select count(*) from ship_journal;")
-    let dup = e   # the same execution id again: the batch is refused
+    let dup = e # the same execution id again: the batch is refused
     check not appendStatementsAt(store.path,
       [runInsertStatement(run("r2", Service, 3000)),
        executionInsertStatement(dup)]).ok
@@ -606,7 +606,7 @@ suite "backfill":
        execution("other", hw, Stranger, 1000),
        execution("straddle", hw, Service, 900),
        # Before the date, in a run that is backfilled: not journaled.
-       execution("straddle", hw, Service, 750)])
+        execution("straddle", hw, Service, 750)])
     check appendStatementsAt(store.path,
       [runEndInsertStatement(Host, "straddle", 950, 0)]).ok
     check appendStatementsAt(store.path,
@@ -735,7 +735,7 @@ suite "backfill":
       "|| ':' || row_id as e from ship_journal order by e);"
     let whole = store.backfillJournal(0)
     check whole.ok
-    check whole.entries == 14   # 7 runs and 7 executions
+    check whole.entries == 14 # 7 runs and 7 executions
     let wholeEntries = scalar(store.path, sorted)
     check store.runStatement("delete from ship_journal;")
     # One run per batch.
@@ -832,7 +832,8 @@ suite "deferral while leased":
     check store.ackExport(0, true, "hub down", 0, 3001) == ""
     check store.ackExport(all.lastSeq, false, "", 0, 3002) == ""
     check store.fleetStatus().backlog == 0
-    for at in [4000'i64, 5000 + maxDeferralMillis, 6000 + 2 * maxDeferralMillis]:
+    for at in [4000'i64, 5000 + maxDeferralMillis, 6000 + 2 *
+        maxDeferralMillis]:
       check store.deferExport(true, at, decision) == ""
       check decision == fdShip
     let drained = store.fleetStatus()

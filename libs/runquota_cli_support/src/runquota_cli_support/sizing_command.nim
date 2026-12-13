@@ -169,7 +169,7 @@ proc renderSizingText*(answer: JsonNode): string =
     (if baseline{"known"}.getBool(): humanBytes(baseline{"quantile_bytes"}) &
        " at the quantile, " & humanBytes(baseline{"max_bytes"}) & " max, " &
        $baseline{"samples"}.getInt() & " samples"
-     else: "unknown") & "\n")
+      else: "unknown") & "\n")
   for size in answer{"sizes"}.getElems():
     result.add("  N=" & $size{"cpus"}.getInt() & ": memory " &
       humanBytes(size{"memory_quantile_bytes"}) & " (max " &
@@ -184,12 +184,14 @@ proc renderProfileText*(answer: JsonNode): string =
   result = "status: " & answer{"status"}.getStr() & "  quantile: " &
     $answer{"quantile"}.getFloat() & "\n"
   for p in answer{"profiles"}.getElems():
-    let project = if p{"project"}.kind == JNull: "(none)" else: p{"project"}.getStr()
+    let project = if p{"project"}.kind == JNull: "(none)" else: p{
+        "project"}.getStr()
     let entry =
       if p{"entry_point"}.kind == JNull: "(none)" else: p{"entry_point"}.getStr()
     result.add(project & " / " & entry & " on " & p{"host_profile"}.getStr() &
       ": " & $p{"runs"}.getInt() & " runs, " & $p{"executions"}.getInt() &
-      " executions; peak memory " & humanBytes(p{"peak_memory_bytes"}{"quantile"}) &
+      " executions; peak memory " & humanBytes(p{"peak_memory_bytes"}{
+          "quantile"}) &
       " (max " & humanBytes(p{"peak_memory_bytes"}{"max"}) & "), duration " &
       $p{"duration_millis"}{"quantile"}.getBiggestInt() & " ms, write " &
       $p{"write_bytes_per_sec"}{"quantile"}.getBiggestInt() & " B/s\n")
@@ -249,7 +251,7 @@ proc runSizingVerb*(verb: string; args: seq[string]): int =
       echo withMeasurementKey(text, measurement)
     else:
       echo (if options.what == swSizing: renderSizingText(answer)
-            else: renderProfileText(answer)) & "\n" &
+        else: renderProfileText(answer)) & "\n" &
         measurement.renderLines().join("\n")
     statusExit(answer{"status"}.getStr())
   except CatchableError as error:

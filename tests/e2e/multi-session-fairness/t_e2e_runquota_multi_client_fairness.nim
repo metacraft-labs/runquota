@@ -174,26 +174,26 @@ suite "e2e_runquota_multi_client_fairness":
       args = [
         "--socket", socketPath,
         # Not the host's budget file: `/etc/runquota/runquotad.toml`, where
-        # a host has one, sets its own machine budget, and this daemon read
-        # it at start (on a host whose file sets 35 200 milli-CPU, the
-        # shared-CPU request fitted and the topology case failed). A path
-        # in the scratch directory that does not exist means no file.
-        "--host-config", socketPath.parentDir / "host.toml",
-        # The ledger alone decides here, not this machine's free memory
-        # (the memory-heavy grant rule of the host source).
-        "--memory-pressure-source", "unavailable",
-        # The host state -- identity and observation store -- in the scratch
-        # directory, never the machine's: without it this daemon read and wrote
-        # the host-wide store other daemons on the host are using.
-        "--host-identity-file", socketPath.parentDir / "host-id",
-        # Pinned CPU pressure: the gate never reads this host's load.
-        "--cpu-pressure-file", writeZeroCpuPressure(socketPath.parentDir),
-        "--cpu-milli", "3000",
-        "--memory-bytes", $(3072'u64 * 1024'u64 * 1024'u64),
-        "--io-slots", "1",
-        "--pool", "host/linker=1",
-        "--pool", "host/pty=1"
-      ],
+          # a host has one, sets its own machine budget, and this daemon read
+          # it at start (on a host whose file sets 35 200 milli-CPU, the
+          # shared-CPU request fitted and the topology case failed). A path
+          # in the scratch directory that does not exist means no file.
+      "--host-config", socketPath.parentDir / "host.toml",
+      # The ledger alone decides here, not this machine's free memory
+      # (the memory-heavy grant rule of the host source).
+      "--memory-pressure-source", "unavailable",
+      # The host state -- identity and observation store -- in the scratch
+      # directory, never the machine's: without it this daemon read and wrote
+      # the host-wide store other daemons on the host are using.
+      "--host-identity-file", socketPath.parentDir / "host-id",
+      # Pinned CPU pressure: the gate never reads this host's load.
+      "--cpu-pressure-file", writeZeroCpuPressure(socketPath.parentDir),
+      "--cpu-milli", "3000",
+      "--memory-bytes", $(3072'u64 * 1024'u64 * 1024'u64),
+      "--io-slots", "1",
+      "--pool", "host/linker=1",
+      "--pool", "host/pty=1"
+    ],
       options = {poStdErrToStdOut}
     )
     try:
@@ -328,20 +328,20 @@ suite "e2e_runquota_multi_client_fairness":
       args = [
         "--socket", socketPath,
         # Not the host's budget file (see the first daemon above).
-        "--host-config", socketPath.parentDir / "host.toml",
-        # The ledger alone decides here, not this machine's free memory
-        # (the memory-heavy grant rule of the host source).
-        "--memory-pressure-source", "unavailable",
-        # The host state -- identity and observation store -- in the scratch
-        # directory, never the machine's: without it this daemon read and wrote
-        # the host-wide store other daemons on the host are using.
-        "--host-identity-file", socketPath.parentDir / "host-id",
-        # Pinned CPU pressure: the gate never reads this host's load.
-        "--cpu-pressure-file", writeZeroCpuPressure(socketPath.parentDir),
-        "--cpu-milli", "2000",
-        "--memory-bytes", $(2048'u64 * 1024'u64 * 1024'u64),
-        "--io-slots", "1"
-      ],
+      "--host-config", socketPath.parentDir / "host.toml",
+      # The ledger alone decides here, not this machine's free memory
+      # (the memory-heavy grant rule of the host source).
+      "--memory-pressure-source", "unavailable",
+      # The host state -- identity and observation store -- in the scratch
+      # directory, never the machine's: without it this daemon read and wrote
+      # the host-wide store other daemons on the host are using.
+      "--host-identity-file", socketPath.parentDir / "host-id",
+      # Pinned CPU pressure: the gate never reads this host's load.
+      "--cpu-pressure-file", writeZeroCpuPressure(socketPath.parentDir),
+      "--cpu-milli", "2000",
+      "--memory-bytes", $(2048'u64 * 1024'u64 * 1024'u64),
+      "--io-slots", "1"
+    ],
       options = {poStdErrToStdOut}
     )
     try:
@@ -453,19 +453,19 @@ suite "e2e_runquota_multi_client_fairness":
       args = [
         "--socket", socketPath,
         # Not the host's budget file (see the first daemon above).
-        "--host-config", socketPath.parentDir / "host.toml",
-        # The ledger alone decides here, not this machine's free memory
-        # (the memory-heavy grant rule of the host source).
-        "--memory-pressure-source", "unavailable",
-        # The host state -- identity and observation store -- in the scratch
-        # directory, never the machine's: without it this daemon read and wrote
-        # the host-wide store other daemons on the host are using.
-        "--host-identity-file", socketPath.parentDir / "host-id",
-        # Pinned CPU pressure: the gate never reads this host's load.
-        "--cpu-pressure-file", writeZeroCpuPressure(socketPath.parentDir),
-        "--cpu-milli", "3000",
-        "--memory-bytes", $(3072'u64 * 1024'u64 * 1024'u64)
-      ],
+      "--host-config", socketPath.parentDir / "host.toml",
+      # The ledger alone decides here, not this machine's free memory
+      # (the memory-heavy grant rule of the host source).
+      "--memory-pressure-source", "unavailable",
+      # The host state -- identity and observation store -- in the scratch
+      # directory, never the machine's: without it this daemon read and wrote
+      # the host-wide store other daemons on the host are using.
+      "--host-identity-file", socketPath.parentDir / "host-id",
+      # Pinned CPU pressure: the gate never reads this host's load.
+      "--cpu-pressure-file", writeZeroCpuPressure(socketPath.parentDir),
+      "--cpu-milli", "3000",
+      "--memory-bytes", $(3072'u64 * 1024'u64 * 1024'u64)
+    ],
       options = {poStdErrToStdOut}
     )
     try:
@@ -596,22 +596,22 @@ suite "e2e_runquota_multi_client_fairness":
       args = [
         "--socket", socketPath,
         # Not the host's budget file (see the first daemon above).
-        "--host-config", socketPath.parentDir / "host.toml",
-        # The ledger alone decides here, not this machine's free memory
-        # (the memory-heavy grant rule of the host source).
-        "--memory-pressure-source", "unavailable",
-        # The host state -- identity and observation store -- in the scratch
-        # directory, never the machine's: without it this daemon read and wrote
-        # the host-wide store other daemons on the host are using.
-        "--host-identity-file", socketPath.parentDir / "host-id",
-        # Pinned CPU pressure: the gate never reads this host's load.
-        "--cpu-pressure-file", writeZeroCpuPressure(socketPath.parentDir),
-        "--machine", "host=4000," & $(4096'u64 * 1024'u64 * 1024'u64) &
-            ",1,physical",
-        "--machine", "vm=4000," & $(4096'u64 * 1024'u64 * 1024'u64) &
-            ",1,physical",
-        "--cpu-share-group", "physical=4000"
-      ],
+      "--host-config", socketPath.parentDir / "host.toml",
+      # The ledger alone decides here, not this machine's free memory
+      # (the memory-heavy grant rule of the host source).
+      "--memory-pressure-source", "unavailable",
+      # The host state -- identity and observation store -- in the scratch
+      # directory, never the machine's: without it this daemon read and wrote
+      # the host-wide store other daemons on the host are using.
+      "--host-identity-file", socketPath.parentDir / "host-id",
+      # Pinned CPU pressure: the gate never reads this host's load.
+      "--cpu-pressure-file", writeZeroCpuPressure(socketPath.parentDir),
+      "--machine", "host=4000," & $(4096'u64 * 1024'u64 * 1024'u64) &
+          ",1,physical",
+      "--machine", "vm=4000," & $(4096'u64 * 1024'u64 * 1024'u64) &
+          ",1,physical",
+      "--cpu-share-group", "physical=4000"
+    ],
       options = {poStdErrToStdOut}
     )
     try:
@@ -708,19 +708,19 @@ suite "e2e_runquota_multi_client_fairness":
       args = [
         "--socket", socketPath,
         # Not the host's budget file (see the first daemon above).
-        "--host-config", socketPath.parentDir / "host.toml",
-        # The ledger alone decides here, not this machine's free memory
-        # (the memory-heavy grant rule of the host source).
-        "--memory-pressure-source", "unavailable",
-        # The host state -- identity and observation store -- in the scratch
-        # directory, never the machine's: without it this daemon read and wrote
-        # the host-wide store other daemons on the host are using.
-        "--host-identity-file", socketPath.parentDir / "host-id",
-        # Pinned CPU pressure: the gate never reads this host's load.
-        "--cpu-pressure-file", writeZeroCpuPressure(socketPath.parentDir),
-        "--cpu-milli", "3000",
-        "--memory-bytes", $(3072'u64 * 1024'u64 * 1024'u64)
-      ],
+      "--host-config", socketPath.parentDir / "host.toml",
+      # The ledger alone decides here, not this machine's free memory
+      # (the memory-heavy grant rule of the host source).
+      "--memory-pressure-source", "unavailable",
+      # The host state -- identity and observation store -- in the scratch
+      # directory, never the machine's: without it this daemon read and wrote
+      # the host-wide store other daemons on the host are using.
+      "--host-identity-file", socketPath.parentDir / "host-id",
+      # Pinned CPU pressure: the gate never reads this host's load.
+      "--cpu-pressure-file", writeZeroCpuPressure(socketPath.parentDir),
+      "--cpu-milli", "3000",
+      "--memory-bytes", $(3072'u64 * 1024'u64 * 1024'u64)
+    ],
       options = {poStdErrToStdOut}
     )
     try:

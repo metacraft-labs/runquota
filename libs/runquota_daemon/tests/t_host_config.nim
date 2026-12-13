@@ -278,7 +278,8 @@ suite "host config: the memory cap's default":
     check defaultMemoryCapMode("freebsd") == mcmOff
 
   test "a missing host file gives this OS's default":
-    let dir = getTempDir() / ("runquota-t-host-config-cap-missing-" & $getCurrentProcessId())
+    let dir = getTempDir() / ("runquota-t-host-config-cap-missing-" &
+        $getCurrentProcessId())
     removeDir(dir)
     var problem = "stale"
     check enforcementMemoryCapMode(problem, dir / "runquotad.toml") ==
@@ -289,7 +290,8 @@ suite "host config: the memory cap's default":
         mcmKill
 
   test "a file without the key gives the default; the key overrides it":
-    let dir = getTempDir() / ("runquota-t-host-config-cap-key-" & $getCurrentProcessId())
+    let dir = getTempDir() / ("runquota-t-host-config-cap-key-" &
+        $getCurrentProcessId())
     removeDir(dir)
     createDir(dir)
     defer: removeDir(dir)
@@ -306,7 +308,8 @@ suite "host config: the memory cap's default":
       check problem == ""
 
   test "a file that does not parse gives the default, with the reason":
-    let dir = getTempDir() / ("runquota-t-host-config-cap-bad-" & $getCurrentProcessId())
+    let dir = getTempDir() / ("runquota-t-host-config-cap-bad-" &
+        $getCurrentProcessId())
     removeDir(dir)
     createDir(dir)
     defer: removeDir(dir)
@@ -368,10 +371,11 @@ suite "host config: [fleet]":
       checkpoint hub
       check parseHostConfig(fleet("hub = \"" & hub & "\""),
         "host.toml").fleetHub == hub
+    # The last two carry user information: the host is the part after the
+    # `@`, so neither names a loopback hub.
     for hub in ["http://hub.example.invalid", "http://127.0.0.10",
                 "http://localhost.example.invalid", "http://10.0.0.1:80",
                 "ftp://127.0.0.1", "https://",
-                # User information: the host is the part after the `@`.
                 "http://127.0.0.1:80@evil.example/",
                 "http://localhost:x@evil.example"]:
       checkpoint hub

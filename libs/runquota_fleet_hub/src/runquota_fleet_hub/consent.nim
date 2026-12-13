@@ -79,7 +79,8 @@ proc readShippedConsent*(artifactPath: string;
                          erasures: var seq[ShippedErasure]): string =
   ## The consent intervals and erasures an artifact carries (none before
   ## schema 17, whose artifacts have neither table): "" or why not.
-  let tables = runReadOnlyScript(artifactPath, "select name from sqlite_master " &
+  let tables = runReadOnlyScript(artifactPath,
+    "select name from sqlite_master " &
     "where type = 'table' and name in ('fleet_consent', 'fleet_erasure');")
   if not tables.ok:
     return "cannot list the artifact's tables: " & tables.error.strip()
@@ -98,7 +99,7 @@ proc readShippedConsent*(artifactPath: string;
         consents.add(ShippedConsent(ownerUid: parseBiggestInt(f[0]),
           openedAtUnixMillis: parseBiggestInt(f[1]),
           closedAtUnixMillis: (if f[2] == "-": none(int64)
-                               else: some(int64(parseBiggestInt(f[2]))))))
+          else: some(int64(parseBiggestInt(f[2]))))))
       except ValueError:
         return "an unreadable fleet_consent row"
   if "fleet_erasure" in names:

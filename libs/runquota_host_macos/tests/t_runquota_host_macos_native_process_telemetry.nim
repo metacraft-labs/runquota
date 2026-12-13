@@ -127,7 +127,7 @@ when defined(macosx):
     0
 
   proc waitForFile(path: string;
-      children: openArray[tuple[name: string, process: Process]]) =
+      children: openArray[tuple[name: string; process: Process]]) =
     let deadline = epochTime() + 5.0
     while not fileExists(path) and epochTime() < deadline:
       sleep(10)

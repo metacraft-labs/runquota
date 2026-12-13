@@ -32,7 +32,7 @@ when defined(posix):
   const RepoRoot = currentSourcePath().parentDir.parentDir
 
   proc bash(script: string; dir: string;
-            env: openArray[(string, string)] = []): tuple[code: int,
+            env: openArray[(string, string)] = []): tuple[code: int;
             output: string] =
     var vars = newStringTable(modeCaseSensitive)
     for key, value in envPairs():

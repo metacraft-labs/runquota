@@ -37,7 +37,8 @@ suite "class claims":
     check "[reservation.build]" in undeclared.refusal
     check "unset RUNQUOTA_CLASS" in undeclared.refusal
     # No class: served, with no class, into a new group or an unclassed one.
-    check classClaim("", "", none(string), declaredClasses, linuxEndpoint).served("")
+    check classClaim("", "", none(string), declaredClasses,
+        linuxEndpoint).served("")
     check classClaim("", "", some(""), declaredClasses, linuxEndpoint).served("")
     # Joining a classed group from the shared socket: refused, naming it.
     let join = classClaim("", "", some("ci"), declaredClasses, linuxEndpoint)
@@ -46,9 +47,12 @@ suite "class claims":
 
   test "a class socket gives its class and refuses another":
     # Fails when a connection on a class socket is not held to its class.
-    check classClaim("ci", "", none(string), declaredClasses, linuxEndpoint).served("ci")
-    check classClaim("ci", "ci", none(string), declaredClasses, linuxEndpoint).served("ci")
-    check classClaim("ci", "ci", some("ci"), declaredClasses, linuxEndpoint).served("ci")
+    check classClaim("ci", "", none(string), declaredClasses,
+        linuxEndpoint).served("ci")
+    check classClaim("ci", "ci", none(string), declaredClasses,
+        linuxEndpoint).served("ci")
+    check classClaim("ci", "ci", some("ci"), declaredClasses,
+        linuxEndpoint).served("ci")
     let other = classClaim("ci", "gpu", none(string), declaredClasses, linuxEndpoint)
     check "gpu" in other.refusal
     check "ci" in other.refusal

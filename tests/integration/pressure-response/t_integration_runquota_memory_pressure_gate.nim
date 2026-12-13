@@ -81,20 +81,23 @@ const
 proc conservativeEstimate(observedPeakMemoryBytes: uint64): uint64 =
   max(observedPeakMemoryBytes, (observedPeakMemoryBytes * 125'u64) div 100'u64)
 
-proc req(label: string; memoryMiB: uint64; commandStatsId = ""): ResourceRequest =
+proc req(label: string; memoryMiB: uint64;
+    commandStatsId = ""): ResourceRequest =
   result = resourceRequest(label, milliCpu(500), bytes(mib(memoryMiB)))
   result.commandStatsId = commandStatsId
 
 proc candidate(id: uint64; request: ResourceRequest): LeaseCandidate =
   toCandidate(id, request)
 
-proc findDecision(decisions: seq[OfferedLease]; candidateId: uint64): OfferedLease =
+proc findDecision(decisions: seq[OfferedLease];
+    candidateId: uint64): OfferedLease =
   for decision in decisions:
     if decision.clientCandidateId == candidateId:
       return decision
   raise newException(ValueError, "missing decision for candidate " & $candidateId)
 
-proc waitForGrant(session: var RunQuotaSession; candidateId: uint64): RunQuotaLease =
+proc waitForGrant(session: var RunQuotaSession;
+    candidateId: uint64): RunQuotaLease =
   for _ in 0 ..< 100:
     for grant in session.pollNextGrant():
       if grant.clientCandidateId == candidateId and not grant.queued:
@@ -105,7 +108,8 @@ proc waitForGrant(session: var RunQuotaSession; candidateId: uint64): RunQuotaLe
 proc launchForLease(lease: var RunQuotaLease): LaunchedProcess =
   result = launchProcess(getAppFilename(), [FixtureArg])
   lease.markStarting()
-  lease.markRunning(childProcessId = result.info.processId, cleanupRegistered = true)
+  lease.markRunning(childProcessId = result.info.processId,
+      cleanupRegistered = true)
 
 proc waitForProcessTelemetry(processId: uint64): HostProcessTreeTelemetrySample =
   ## Polls until the fixture child's ballast is resident. Sampling is much
@@ -139,7 +143,7 @@ proc finishLaunched(lease: var RunQuotaLease; child: var LaunchedProcess;
   lease.finish(peakMemoryBytes = peakMemoryBytes, processCount = processCount)
 
 proc persistedEstimate(dbPath, commandStatsId: string):
-    tuple[value: uint64, diagnostic: string] =
+    tuple[value: uint64; diagnostic: string] =
   ## The same defect `runquota_persistence.runSqlite` had, in the test that
   ## checks its output: `execProcess` reads stdout and no other stream, and the
   ## explicit `options` replaces its `poStdErrToStdOut` default, so `sqlite3`'s
@@ -180,7 +184,8 @@ proc waitForPersistedEstimate(dbPath, commandStatsId: string): uint64 =
 
 suite "integration_runquota_memory_pressure_gate":
   test "polling does not create the writer's absent database":
-    let socketDir = getTempDir() / ("runquota-estimate-probe-" & $getCurrentProcessId())
+    let socketDir = getTempDir() / ("runquota-estimate-probe-" &
+        $getCurrentProcessId())
     if dirExists(socketDir): removeScratchRoot(socketDir)
     createDir(socketDir)
     defer: removeScratchRoot(socketDir)
@@ -214,17 +219,17 @@ suite "integration_runquota_memory_pressure_gate":
       args = @[
         "--socket", socketPath,
         # The host state -- identity and observation store -- in the scratch
-        # directory, never the machine's: without it this daemon read and wrote
-        # the host-wide store other daemons on the host are using.
-        "--host-identity-file", socketPath.parentDir / "host-id",
-        "--cpu-milli", "2000",
-        "--memory-bytes", $mib(DaemonMemoryBudgetMiB),
-        "--memory-pressure-source", "deterministic-file",
-        "--memory-pressure-file", pressurePath,
-        "--memory-pressure-required",
-        "--memory-pressure-heavy-bytes", $mib(256),
-        "--estimate-db", estimateDb
-      ] & pinnedCpuPressureArgs(socketDir),
+          # directory, never the machine's: without it this daemon read and wrote
+          # the host-wide store other daemons on the host are using.
+      "--host-identity-file", socketPath.parentDir / "host-id",
+      "--cpu-milli", "2000",
+      "--memory-bytes", $mib(DaemonMemoryBudgetMiB),
+      "--memory-pressure-source", "deterministic-file",
+      "--memory-pressure-file", pressurePath,
+      "--memory-pressure-required",
+      "--memory-pressure-heavy-bytes", $mib(256),
+      "--estimate-db", estimateDb
+    ] & pinnedCpuPressureArgs(socketDir),
       options = {poStdErrToStdOut}
     )
     var persistenceFailed = false
@@ -271,8 +276,10 @@ suite "integration_runquota_memory_pressure_gate":
       criticalLease.release()
 
       writePressure(pressurePath, "low")
-      let learnedTelemetry = waitForProcessTelemetry(learnedChild.info.processId)
-      let learnedConservative = conservativeEstimate(learnedTelemetry.residentMemoryBytes)
+      let learnedTelemetry = waitForProcessTelemetry(
+          learnedChild.info.processId)
+      let learnedConservative = conservativeEstimate(
+          learnedTelemetry.residentMemoryBytes)
       learnedLease.finishLaunched(
         learnedChild,
         learnedTelemetry.residentMemoryBytes,

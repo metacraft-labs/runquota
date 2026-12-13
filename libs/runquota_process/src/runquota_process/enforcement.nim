@@ -135,19 +135,19 @@ proc linuxRecord(root: CgroupRoot; probeProblem: string; memory: MemoryProbe;
         root.path & "/" & GroupDirPrefix & "<group> (low 25, normal 100, " &
         "high 400, urgent 1600)"),
       # Enforced only as an idle entity (`cpu.idle 1`). The weight alone
-      # let a reclaimed burner take ~10% of the CPUs from a granted build
-      # on a Linux arm64 runner, so without `cpu.idle` it is degraded.
+        # let a reclaimed burner take ~10% of the CPUs from a granted build
+        # on a Linux arm64 runner, so without `cpu.idle` it is degraded.
       (if cpuIdleOffered(root):
-         entry(emReclaimed, elEnforced, "cgroup v2 cpu.idle 1 and cpu.weight " &
-           $ReclaimedCpuWeight & " of " & root.path & "/" & ReclaimedDirName &
-           ", and nice +" & $ReclaimedNiceIncrement)
-       else:
-         entry(emReclaimed, elDegraded, "cgroup v2 cpu.weight " &
-           $ReclaimedCpuWeight & " of " & root.path & "/" & ReclaimedDirName &
-           ", and nice +" & $ReclaimedNiceIncrement,
-           "this kernel has no cgroup v2 cpu.idle (Linux 5.15+), so " &
-           "reclaimed work is held by the minimum weight alone, which can " &
-           "leave it a few percent of the CPUs a granted build would use")),
+        entry(emReclaimed, elEnforced, "cgroup v2 cpu.idle 1 and cpu.weight " &
+          $ReclaimedCpuWeight & " of " & root.path & "/" & ReclaimedDirName &
+          ", and nice +" & $ReclaimedNiceIncrement)
+      else:
+        entry(emReclaimed, elDegraded, "cgroup v2 cpu.weight " &
+          $ReclaimedCpuWeight & " of " & root.path & "/" & ReclaimedDirName &
+          ", and nice +" & $ReclaimedNiceIncrement,
+          "this kernel has no cgroup v2 cpu.idle (Linux 5.15+), so " &
+          "reclaimed work is held by the minimum weight alone, which can " &
+          "leave it a few percent of the CPUs a granted build would use")),
       entry(emWidthCap, elEnforced,
         "cgroup v2 cpu.max of the tree's own leaf (runquota run --cap)"),
       linuxMemoryCapEntry(true, "", memory, memoryCapMode),
@@ -380,7 +380,7 @@ proc renderLines*(record: EnforcementRecord): seq[string] =
   ## One `enforcement: ...` line per mechanism, for `runquota status`.
   result.add("enforcement_os: " & record.os & " placement=" &
     record.placement & (if record.cgroupRoot.len > 0:
-      " cgroup_root=" & record.cgroupRoot else: ""))
+    " cgroup_root=" & record.cgroupRoot else: ""))
   for item in record.entries:
     result.add("enforcement: " & $item.mechanism & " " & $item.level &
       " (" & item.how & ")" &
@@ -546,7 +546,8 @@ proc toJson*(record: MeasurementRecord): string =
     ",\"describes\":" & jsonString(MeasurementDescribes) &
     ",\"measurements\":[" & items.join(",") & "]}"
 
-proc withMeasurementKey*(objectJson: string; record: MeasurementRecord): string =
+proc withMeasurementKey*(objectJson: string;
+    record: MeasurementRecord): string =
   ## `objectJson` (a JSON object) with `"measurement": <record>` as its
   ## first member, by text insertion so every other byte, number spelling
   ## included, is the daemon's. Anything that is not a non-empty object is

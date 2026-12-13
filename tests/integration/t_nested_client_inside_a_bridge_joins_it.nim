@@ -675,10 +675,12 @@ sleep 0.3
       defer: daemon.stop()
       discard daemon.writeFakeNim()
       for k in 1 .. 2:
-        discard daemon.writeScript("nested" & $k & ".sh", """
+        discard daemon.writeScript("nested" & $k & ".sh",
+          """
 t0=$(date +%s%N)
 "$RQN_CLI" run --verbose --width 8 --stats-key nested""" & $k &
-          """ -- "$RQN_NIM" c nested""" & $k & """ "$RQN_DIR/sleep1.sh"
+          """ -- "$RQN_NIM" c nested""" & $k &
+          """ "$RQN_DIR/sleep1.sh"
 t1=$(date +%s%N)
 echo "nested""" & $k & """-millis=$(( (t1 - t0) / 1000000 ))"
 """)

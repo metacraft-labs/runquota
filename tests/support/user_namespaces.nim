@@ -162,7 +162,7 @@ proc underPrimaryGroup*(command: openArray[string]):
         $getgid() & " is not its account's primary group " & $entry.pw_gid &
         ", which newuidmap(1) refuses, and " &
         (if sg.len == 0: "sg(1) is not installed to switch back"
-         else: "that group has no name for sg(1)") &
+          else: "that group has no name for sg(1)") &
         "; run the test from a process whose real gid is the primary group"
       return
     result.command = @[sg, $primary.gr_name, "-c",

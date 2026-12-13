@@ -147,7 +147,7 @@ when defined(posix):
       sleep(100)
 
   proc reportClass(cli: string; env: StringTableRef; className: string):
-      tuple[code: int, output: string] =
+      tuple[code: int; output: string] =
     ## `runquota pressure report --class C` (a session that claims C),
     ## ended at once by closing its input.
     let process = startProcess(cli, env = env,

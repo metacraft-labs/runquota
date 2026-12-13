@@ -80,9 +80,9 @@ proc startDaemon(socketPath, identityFile: string): DaemonHandle =
     args = @["--socket", socketPath,
              "--host-identity-file", identityFile,
              # Capture is named explicitly (on by default; this
-             # test does not lean on the default); this test reads what it records.
-             "--measurement", "capture=on",
-             "--ambient-sample-interval-millis", "0"] &
+               # test does not lean on the default); this test reads what it records.
+    "--measurement", "capture=on",
+    "--ambient-sample-interval-millis", "0"] &
       pinnedCpuPressureArgs(identityFile.parentDir),
     options = {poStdErrToStdOut})
   for _ in 0 ..< 400:
@@ -552,7 +552,7 @@ suite "observation_extension_write_path_codec":
     w.writeU32(1'u32)
     w.writeString("probe_label")
     w.writeU32(1'u32)
-    w.writeU8(200'u8)          # not an ExtensionCellKind
+    w.writeU8(200'u8) # not an ExtensionCellKind
     w.writeString("x")
     w.writeU64(0'u64)
     w.writeU64(0'u64)

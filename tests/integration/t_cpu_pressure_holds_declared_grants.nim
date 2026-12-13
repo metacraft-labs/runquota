@@ -141,7 +141,8 @@ when defined(posix):
       check client.diagnosticOf(held.lease.id) == "waiting on CPU pressure"
       check client.prediction()["gate_held"].getInt() >= 1
       check BiggestInt(held.lease.id.value) in
-        client.prediction()["gate_held_leases"].getElems().mapIt(it.getBiggestInt())
+        client.prediction()["gate_held_leases"].getElems().mapIt(
+            it.getBiggestInt())
       check client.prediction()["cpu_pressure"]["gate_closed"].getBool()
       # A second request, also held, behind it.
       let second = session.offerOne(ranged(1000, 4000))

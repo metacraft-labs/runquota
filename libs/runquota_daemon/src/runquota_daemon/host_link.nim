@@ -120,7 +120,8 @@ proc noteHostLinkGranted*(milli: uint32) {.gcsafe.} =
       wakeLink()
 
 when defined(linux):
-  proc readExactFd(fd: cint; size: int; timeoutMs: int; data: var string): bool =
+  proc readExactFd(fd: cint; size: int; timeoutMs: int;
+      data: var string): bool =
     data = newString(size)
     var got = 0
     let deadline = getMonoTime() + initDuration(milliseconds = timeoutMs)

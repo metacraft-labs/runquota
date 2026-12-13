@@ -426,9 +426,9 @@ proc usersMergeStatement(): string =
     "src.users where true on conflict (owner_uid) do update set " &
     "principal_kind = excluded.principal_kind, " &
     # The real principal wins over a token, whichever side brought it, so
-    # the result does not depend on the order of the merges. Two real
-    # principals that differ never get here (`ownerDetail` refused them),
-    # and if one did, setting it would meet the immutability trigger.
+      # the result does not depend on the order of the merges. Two real
+      # principals that differ never get here (`ownerDetail` refused them),
+      # and if one did, setting it would meet the immutability trigger.
     "principal = case when substr(users.principal, 1, " &
     $redactionTokenPrefix.len & ") = " & encodeText(redactionTokenPrefix) &
     " and substr(excluded.principal, 1, " & $redactionTokenPrefix.len &
@@ -530,7 +530,8 @@ proc identityDetail*(destinationPath, sourcePath: string): string =
     var columns = @["hex(" & table.key & ")"]
     for column in table.content:
       columns.add("'x' || hex(cast(" & column & " as blob))")
-    let outcome = runSqlite(sourcePath, "select " & columns.join(" || '|' || ") &
+    let outcome = runSqlite(sourcePath, "select " & columns.join(
+        " || '|' || ") &
       " from " & table.name & ";")
     if not outcome.ok:
       return "source identities could not be read"

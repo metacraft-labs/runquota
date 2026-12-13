@@ -194,7 +194,8 @@ when defined(posix):
       check parent.memoryCap.known
       parent.markStarting()
       parent.markRunning(childProcessId = uint64(getCurrentProcessId()))
-      var child = session.requestSubLeaseWaiting(parent.parentLeaseReference(), "child", "child",
+      var child = session.requestSubLeaseWaiting(parent.parentLeaseReference(),
+          "child", "child",
         milliCpu(500), milliCpu(500), bytes(1'u64 * GiB))
       check child.active
       check not child.memoryCap.known

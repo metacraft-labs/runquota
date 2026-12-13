@@ -288,7 +288,8 @@ suite "stats_cli_verbs":
     var endpointPolicy2: PrivateBrokerCallerPolicyBinding
     defer: restorePrivateBrokerPolicy(endpointPolicy2)
     let onSocket = rendezvousDir(onRoot, endpointPolicy2) / "d.sock"
-    require privateEndpointGroup(offSocket.parentDir) == privateEndpointGroup(onSocket.parentDir)
+    require privateEndpointGroup(offSocket.parentDir) == privateEndpointGroup(
+        onSocket.parentDir)
     let onState = hostStateDir(onRoot)
     let dbPath = onState / "observations" / "observations.sqlite3"
     putEnv("RUNQUOTA_SOCKET", onSocket)

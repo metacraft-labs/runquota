@@ -723,8 +723,8 @@ when defined(posix):
 
   type NarrowOutcome* = object
     withheld*: int ## idle tokens taken out of the FIFO for the narrowing
-    asked*: int ## the target asked for; 0 when nothing was asked
-    inForce*: int ## the target in force after the answer
+    asked*: int    ## the target asked for; 0 when nothing was asked
+    inForce*: int  ## the target in force after the answer
 
   proc narrowIdleOut*(fifo: var JobserverFifo; target, slots: int;
                       ask: proc (asked: int): int): NarrowOutcome =
@@ -927,7 +927,8 @@ when defined(posix):
         (forwardKeyboard or (signal != SIGINT and signal != SIGQUIT)):
       discard kill(Pid(forwardTarget), signal)
 
-  proc swapDisposition(sig: cint; handler: proc (s: cint) {.noconv.}): proc (s: cint) {.noconv.} {.
+  proc swapDisposition(sig: cint; handler: proc (s: cint) {.noconv.}): proc (
+      s: cint) {.noconv.} {.
     importc: "signal", header: "<signal.h>".}
     ## C `signal`, for the previous disposition `std/posix` does not return.
 
@@ -1186,14 +1187,14 @@ when defined(posix):
 
   type JobControl = object
     ## What the bridge knows of its command's job while it runs.
-    leader: bool     ## the bridge leads its group and does job control
-    group: Pid       ## the command's group when the bridge leads, else 0
-    command: Pid     ## the command's pid
-    terminal: cint   ## the session's controlling terminal, or -1
-    handed: bool     ## the bridge put the command's group in front
-    joined: bool     ## the bridge joined the command's group (orphaned)
-    parent: Pid      ## the bridge's parent when it last looked
-    orphaned: bool   ## the bridge's own group was orphaned then
+    leader: bool      ## the bridge leads its group and does job control
+    group: Pid        ## the command's group when the bridge leads, else 0
+    command: Pid      ## the command's pid
+    terminal: cint    ## the session's controlling terminal, or -1
+    handed: bool      ## the bridge put the command's group in front
+    joined: bool      ## the bridge joined the command's group (orphaned)
+    parent: Pid       ## the bridge's parent when it last looked
+    orphaned: bool    ## the bridge's own group was orphaned then
     joinRefused: bool ## the kernel refused the join (a session leader)
 
   proc ownGroupOrphaned(): bool =
@@ -1596,16 +1597,16 @@ proc acquireBridgeLease(session: var RunQuotaSession;
         milliCpu(minMilli), milliCpu(preferredMilli), bytes(memory.bytes),
         whileQueued = notice.hookFor("a sub-lease of lease " &
           $parent.get() & (if hidden:
-            " (1000m, no memory: the implicit token of a bridge whose " &
-              "FIFO this process cannot see)"
-          else:
-            " (width " & widthText(options.minWidth, preferred) &
-              ", memory " &
-              (if not options.memoryGiven: "within the parent's"
-               elif memory.clampable:
-                 "up to " & formatBinaryBytes(memory.bytes) &
-                   " of what the parent has free"
-               else: formatBinaryBytes(memory.bytes)) & ")")),
+        " (1000m, no memory: the implicit token of a bridge whose " &
+          "FIFO this process cannot see)"
+      else:
+        " (width " & widthText(options.minWidth, preferred) &
+          ", memory " &
+          (if not options.memoryGiven: "within the parent's"
+            elif memory.clampable:
+              "up to " & formatBinaryBytes(memory.bytes) &
+                " of what the parent has free"
+            else: formatBinaryBytes(memory.bytes)) & ")")),
         memoryClampable = memory.clampable)
       # Only once the clamped sub-lease is held, naming what was granted:
       # an unusable parent sends the bridge to a host lease with the memory
@@ -1751,8 +1752,8 @@ when defined(linux):
     if fields.len > 19: fields[19] else: ""
 
   type ThreadWait* = enum
-    waitNo ## not asleep where a pipe reader waits (or gone)
-    waitOnPipe ## asleep where a pipe reader waits (`TokenWaitChannels`)
+    waitNo      ## not asleep where a pipe reader waits (or gone)
+    waitOnPipe  ## asleep where a pipe reader waits (`TokenWaitChannels`)
     waitUnknown ## asleep, but where cannot be read
 
   proc classifyWait*(channel, state: string): ThreadWait =
@@ -1808,7 +1809,7 @@ when defined(linux):
     "\nVmSize:" notin readSmall(task / "status")
 
   type FileHold* = enum
-    holdNo ## it does not have the file open, or it has gone
+    holdNo         ## it does not have the file open, or it has gone
     holdYes
     holdUnreadable ## alive, but its descriptors cannot be read
 
@@ -1894,8 +1895,8 @@ when defined(linux):
   type
     ReaderLook* = enum
       lookNotWaiting ## no holder of the FIFO waits
-      lookWaiting ## a holder of the FIFO sleeps where a pipe reader waits
-      lookBlind ## the tree cannot be seen, so a reader could be missed
+      lookWaiting    ## a holder of the FIFO sleeps where a pipe reader waits
+      lookBlind      ## the tree cannot be seen, so a reader could be missed
     FifoHolder = object
       pid: string
       started: string ## its start time, so a reused pid is not taken for it
@@ -2070,9 +2071,9 @@ when not defined(linux):
 type
   ReaderEvidence* = enum
     ## What a bridge on this platform takes as a reader waiting for a token.
-    evidenceNone ## nothing: the bridge does not narrow itself
+    evidenceNone           ## nothing: the bridge does not narrow itself
     evidenceObservedReader ## a reader seen waiting (`tokenReaderWaiting`)
-    evidenceAllTokensOut ## every token out of the FIFO, the reader unseen
+    evidenceAllTokensOut   ## every token out of the FIFO, the reader unseen
 
 const PlatformReaderEvidence* =
   when defined(linux): evidenceObservedReader
@@ -2164,7 +2165,7 @@ type
   DemandAction* = enum
     demandNone
     demandNarrow ## ask `narrowTo(slots)`
-    demandGrow ## ask `requestGrow(slots)`
+    demandGrow   ## ask `requestGrow(slots)`
   DemandStep* = object
     action*: DemandAction
     slots*: int
@@ -2422,11 +2423,11 @@ when defined(posix):
     let watched = addr watch
     let step = narrowing.decideDemand(tokens, idle, target, nowMillis,
       proc (): bool =
-        when defined(linux):
-          let seen = watched[].look(nowMillis)
-          if seen == lookBlind: blind = true
-          seen == lookWaiting
-        else: false,
+      when defined(linux):
+        let seen = watched[].look(nowMillis)
+        if seen == lookBlind: blind = true
+        seen == lookWaiting
+      else: false,
       requested)
     if blind:
       # A READER THAT CANNOT BE SEEN MAY BE WAITING: the command's tree
@@ -2453,8 +2454,8 @@ when defined(posix):
       let leaseRef = addr lease
       let outcome = fifo.narrowIdleOut(target, step.slots,
         proc (asked: int): int =
-          slotsForTarget(leaseRef[].narrowTo(
-            milliCpu(uint32(asked) * 1000'u32)).cpuTargetMilli))
+        slotsForTarget(leaseRef[].narrowTo(
+          milliCpu(uint32(asked) * 1000'u32)).cpuTargetMilli))
       if outcome.asked == 0:
         return
       narrowing.noteNarrowAnswer(outcome.asked, outcome.inForce, nowMillis,
@@ -2471,7 +2472,7 @@ when defined(posix):
         say("runquota jobserver: lease " & $lease.id.value & " asked to " &
           "grow to " & $step.slots &
           (if step.requested: " (a nested client asked for tokens)"
-           else: " (every token out, a reader waiting)") &
+            else: " (every token out, a reader waiting)") &
           "; target " & $inForce)
       target = inForce
 
@@ -2729,8 +2730,8 @@ proc runJobserverVerb(args: seq[string];
         fifo.path),
       WidthEnvVar & "=" & $slots, StatsKeyEnvVar & "=" & statsKey,
       # The bridge's own lease, for a nested `runquota run` or `acquire`
-      # that joins it to report under; never `RUNQUOTA_PARENT_LEASE`
-      # (removed below), since the bridge's width is out as tokens.
+        # that joins it to report under; never `RUNQUOTA_PARENT_LEASE`
+        # (removed below), since the bridge's width is out as tokens.
       BridgeLeaseEnvVar & "=" & lease.parentLeaseValue()]
     if options.verbose:
       say("runquota jobserver: lease " & $lease.id.value &
@@ -2920,7 +2921,7 @@ proc runJobserverVerb(args: seq[string];
       say("runquota jobserver: " &
         (if failure of RunQuotaClientError:
           describeFailure(failure.msg, client.lastDiagnostic)
-         else: failure.msg))
+        else: failure.msg))
       if not ran: code = 1
       if launched:
         # Lost while the command still runs (marking it running failed):
@@ -3018,8 +3019,8 @@ proc runJobserverVerb(args: seq[string];
       JobserverSemaphoreEnvVar & "=" & sem.name,
       WidthEnvVar & "=" & $slots, StatsKeyEnvVar & "=" & statsKey,
       # The bridge's own lease, for a nested `runquota run` or `acquire`
-      # that joins it to report under; never `RUNQUOTA_PARENT_LEASE`
-      # (removed below), since the bridge's width is out as tokens.
+        # that joins it to report under; never `RUNQUOTA_PARENT_LEASE`
+        # (removed below), since the bridge's width is out as tokens.
       BridgeLeaseEnvVar & "=" & lease.parentLeaseValue()]
     if options.verbose:
       say("runquota jobserver: lease " & $lease.id.value &

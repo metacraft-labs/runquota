@@ -136,8 +136,8 @@ when defined(posix):
     # they are exactly the paths where an untested helper left a child
     # blocked and unreaped. Single-threaded use only.
     type ChildProcessFaultSite* = enum
-      faultPoll  ## the next ``poll`` fails with the injected errno
-      faultRead  ## the next ``read`` of an output pipe fails with it
+      faultPoll ## the next ``poll`` fails with the injected errno
+      faultRead ## the next ``read`` of an output pipe fails with it
 
     type PendingFault = object
       code: cint

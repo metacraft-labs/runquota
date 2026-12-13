@@ -60,5 +60,6 @@ proc unavailableProcessTreeTelemetrySample*(source: string; rootProcessId: uint6
     residentMemoryBytes: 0'u64,
     cpuTimeMicros: 0'u64,
     source: source,
-    diagnostic: diagnostic(diagUnavailable, "host process telemetry unavailable", detail)
+    diagnostic: diagnostic(diagUnavailable,
+        "host process telemetry unavailable", detail)
   )

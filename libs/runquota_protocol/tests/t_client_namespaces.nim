@@ -51,7 +51,7 @@ suite "client namespaces in Hello":
       let difference = parseClientNamespaces(decoded.desiredCapabilities)
         .differenceFrom(own)
       check difference == (if caps == "m1-lease": NamespaceDifference()
-                           else: NamespaceDifference(pid: true, user: true))
+        else: NamespaceDifference(pid: true, user: true))
 
   test "unknown namespaces add no token and read as unknown":
     check withNamespaceTokens("m1-lease", ClientNamespaces()) == "m1-lease"

@@ -26,7 +26,8 @@ proc rq_resource_request_v1_size*(): uint32 {.exportc, cdecl.} =
   uint32(sizeof(RqResourceRequestV1))
 
 proc rq_abi_layout_ok*(): bool {.exportc, cdecl.} =
-  sizeof(RqResourceRequestV1) >= (sizeof(uint32) * 4 + sizeof(uint64) * 3 + sizeof(csize_t) * 2 + sizeof(pointer) * 2)
+  sizeof(RqResourceRequestV1) >= (sizeof(uint32) * 4 + sizeof(uint64) * 3 +
+      sizeof(csize_t) * 2 + sizeof(pointer) * 2)
 
 proc makeString(value: cstring; length: csize_t): string =
   if value == nil or length == 0:
@@ -40,7 +41,8 @@ proc makeBytes(value: ptr uint8; length: csize_t): string =
   result = newString(int(length))
   copyMem(addr result[0], value, int(length))
 
-proc setError(client: ptr RqClient; status: RqStatus; message: string): RqStatus =
+proc setError(client: ptr RqClient; status: RqStatus;
+    message: string): RqStatus =
   if client != nil:
     client.lastStatus = status
     client.lastError = message
@@ -72,7 +74,8 @@ proc toResourceRequest*(request: ptr RqResourceRequestV1): ResourceRequest =
     milliCpu(request.cpuMilliSlots),
     bytes(request.memoryBytes)
   )
-  result.commandStatsId = makeBytes(request.commandStatsIdPtr, request.commandStatsIdLen)
+  result.commandStatsId = makeBytes(request.commandStatsIdPtr,
+      request.commandStatsIdLen)
   result.resources.hardMemoryLimit = bytes(request.hardMemoryLimitBytes)
   let ioValue = request.ioClass and 0xff'u32
   if ioValue <= uint32(ord(high(IoClass))):

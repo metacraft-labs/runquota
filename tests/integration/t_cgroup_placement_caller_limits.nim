@@ -98,7 +98,8 @@ when defined(linux):
   import cgroup_test_root
   import relative_nice
 
-  var MAP_ANONYMOUS_FLAG {.importc: "MAP_ANONYMOUS", header: "<sys/mman.h>".}: cint
+  var MAP_ANONYMOUS_FLAG {.importc: "MAP_ANONYMOUS",
+      header: "<sys/mman.h>".}: cint
 
   proc ownDir(): string = CgroupMountPoint & cgroupOfPid(getCurrentProcessId())
 
@@ -287,7 +288,7 @@ when defined(linux):
       quoteShell(log) & "\n" &
       (if slow: "echo waiting\n" &
         quoteShell(findExe("sleep", followSymlinks = false)) & " 30\n"
-       else: "") &
+        else: "") &
       (if lingering: quoteShell(findExe("sleep", followSymlinks = false)) &
         " 30 &\n" else: "") & "exec " &
       quoteShell(real) & " \"$@\"\n")

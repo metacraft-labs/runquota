@@ -891,8 +891,8 @@ type
     sourcePath*: string
       ## The file the budget was read from; empty when there was none, and
       ## the budget is the built-in defaults and the flags.
-    memoryBytes*: uint64      ## the local machine's memory budget
-    cpuMilli*: uint32         ## the local machine's CPU budget
+    memoryBytes*: uint64 ## the local machine's memory budget
+    cpuMilli*: uint32 ## the local machine's CPU budget
     pools*: seq[NamedPoolCapWire]
       ## The pools in force for the owner that asked for the reload: the
       ## HOST-WIDE ones (those the file or a flag sizes) and the ones that

@@ -199,9 +199,9 @@ else:
       ## garbage collection (src/libstore/gc.cc).
 
   type BoundedRun = object
-    output: string     ## stdout and stderr, merged
+    output: string ## stdout and stderr, merged
     exitCode: int
-    timedOut: bool     ## the bound passed and the process was stopped
+    timedOut: bool ## the bound passed and the process was stopped
 
   proc gcWaitLineIn(text: string): string =
     ## The first line of `text` carrying a GC-wait marker, or "".
@@ -551,7 +551,7 @@ else:
           "export PATH=" & quoteShell(fixturePath()),
           "export RUNQUOTA_ENDPOINT_GROUP=" & $memberGid,
           # This actual builder owns the broker, not the outer test or an
-          # earlier build-user probe. Keep the real group/kernel boundary.
+            # earlier build-user probe. Keep the real group/kernel boundary.
           "broker_uid=$(" & quoteShell(fixtureTools["id"]) & " -u)",
           "case \"$broker_uid\" in ''|*[!0-9]*) exit 1;; esac",
           "export RUNQUOTA_ENDPOINT_OWNER_UID=\"$broker_uid\"",
@@ -560,7 +560,7 @@ else:
           toolDir & "/runquotad --socket " & socketPath &
             " --observation-db " & dbPath &
             # Capture is named explicitly (on by default; this
-            # test does not lean on the default); this test reads it back.
+              # test does not lean on the default); this test reads it back.
             " --measurement capture=on" &
             " --host-identity-file " & rv & "/state/host-id" &
             " " & pressureArgs[0] & " " & quoteShell(pressureArgs[1]) &
@@ -701,7 +701,8 @@ else:
               "  echo '--- lease ---'",
               "  RUNQUOTA_SOCKET=" & socketPath & " " & toolDir &
                 "/runquota acquire --cpu 1000 --mem 64MB" &
-                " --label m13d-second-uid -- " & quoteShell(fixtureTools["printf"]) &
+                " --label m13d-second-uid -- " & quoteShell(fixtureTools[
+                    "printf"]) &
                 " " & quoteShell("%s\\n") & " m13d-second-uid-ok",
               "} > \"$out\" 2>&1"))
 

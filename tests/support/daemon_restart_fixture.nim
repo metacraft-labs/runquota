@@ -221,7 +221,7 @@ when defined(posix):
     except CatchableError: discard
 
   proc runquota*(scene: RestartScene; args: openArray[string];
-                 env: StringTableRef = nil): tuple[code: int, output: string] =
+                 env: StringTableRef = nil): tuple[code: int; output: string] =
     cli(if env.isNil: scene.env else: env, args)
 
   proc startRunquota*(scene: RestartScene; args: openArray[string];

@@ -10,7 +10,7 @@ export types
 const libraryName* = "runquota_persistence"
 const EstimateSchemaVersion* = 1'u32
 
-const DefaultEstimateRefreshIntervalMillis* = 30_000'i64
+const DefaultEstimateRefreshIntervalMillis*: int64 = 30_000'i64
   ## How often, at most, the writer commits a key's row when nothing a
   ## decision reads has changed since that key was last committed -- when
   ## only the sample count, the recent peak, the outcome, the time or the
@@ -44,6 +44,7 @@ var writerReady = false
 var writerStop = false
 var writerDbPath = ""
 var writerCapacity = 0
+
 # THE PENDING QUEUE IS NOT A `seq[LearnedEstimateRow]`, and under ORC it
 # cannot be.
 #
@@ -871,7 +872,8 @@ proc startEstimateStore*(path: string; queueCapacity = 128;
   createThread(writerThread, writerMain)
   EstimateStore(mode: pmSqlite, dbPath: path, queueCapacity: queueCapacity)
 
-proc enqueueEstimateWrite*(store: EstimateStore; row: LearnedEstimateRow): bool =
+proc enqueueEstimateWrite*(store: EstimateStore;
+    row: LearnedEstimateRow): bool =
   if store.isNil or store.mode != pmSqlite:
     return true
   # ENCODED OUTSIDE THE LOCK, on the thread that will free the intermediate

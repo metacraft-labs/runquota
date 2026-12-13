@@ -246,7 +246,8 @@ when defined(windows):
     var code = 0'i32
     getExitCodeProcess(process, code) != 0 and code == STILL_ACTIVE
 
-proc startSupervisedChild*(command: string; args: openArray[string]): SupervisedChild =
+proc startSupervisedChild*(command: string; args: openArray[
+    string]): SupervisedChild =
   ## Start ``command`` so that everything it spawns can be ended as a unit.
   ##
   ## POSIX process groups come from the client process substrate, rather
@@ -349,7 +350,7 @@ proc survivingProcesses*(marker: string): seq[string] =
         continue
       let handle = openProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, DWORD(pid))
       if handle == 0:
-        continue  # protected or already gone: never one of ours
+        continue # protected or already gone: never one of ours
       let commandLine =
         if stillRunning(handle): commandLineOf(handle) else: ""
       discard closeHandle(handle)

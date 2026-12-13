@@ -157,7 +157,7 @@ when defined(posix):
         checkpoint result.output
         check result.code == 0
         check fileExists(marker)
-        check readFile(marker).len == 0          # it ran unleased
+        check readFile(marker).len == 0 # it ran unleased
         check warningCount(result.output) == 1
         check refusedSocket in result.output
         check "EACCES (Permission denied)" in result.output

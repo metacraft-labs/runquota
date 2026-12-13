@@ -179,7 +179,7 @@ when defined(linux) or defined(macosx):
           # The service class ships under the fleet's `ci` policy.
           check artifact.policy == "ci"
           check artifact.digest.startsWith("sha256:")
-          check artifact.rows >= 2   # the run and the execution
+          check artifact.rows >= 2 # the run and the execution
           check fileExists(artifact.path)
           # The daemon's alone from their first instant: the artifact is
           # created 0600 before SQLite writes into it, the spool is 0700.
@@ -204,7 +204,7 @@ when defined(linux) or defined(macosx):
         # inserts are idempotent, so a re-ship costs transfer only).
         check client.supportsFleetBackfill()
         let filled = client.backfillJournal(0)
-        check filled.entries >= 2'u64   # the run and the execution
+        check filled.entries >= 2'u64 # the run and the execution
         check filled.oldestStartedAtUnixMillis > 0
         let again = client.exportSince()
         check again.firstSeq > answer.lastSeq

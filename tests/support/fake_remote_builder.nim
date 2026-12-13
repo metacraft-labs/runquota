@@ -177,7 +177,7 @@ proc fakeRemoteBuilder(): int =
       # here. Many children in turn make a steady stream of accepts.
       let slot = posix.open(getEnv(FakeSlotVar).cstring,
         O_RDWR or O_CREAT, 0o600)
-      if slot < 0 or flockSlot(slot, 2 or 4) != 0:   # LOCK_EX | LOCK_NB
+      if slot < 0 or flockSlot(slot, 2 or 4) != 0: # LOCK_EX | LOCK_NB
         if slot >= 0: discard posix.close(slot)
         fakeSay("# postpone")
       else:

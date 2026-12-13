@@ -174,8 +174,8 @@ type
     ## both are parsed everywhere, and the other platform's are refused
     ## naming it, so a file written for one host fails loudly on another
     ## instead of granting nothing.
-    hcpPosix    ## Linux and macOS: `socket-owner`, `socket-group`, `socket-mode`
-    hcpWindows  ## Windows: `allowed-users`, `allowed-groups`
+    hcpPosix ## Linux and macOS: `socket-owner`, `socket-group`, `socket-mode`
+    hcpWindows ## Windows: `allowed-users`, `allowed-groups`
 
   ClassReservation* = object
     ## `[reservation.<class>]`: the capacity a class of work holds that
@@ -1035,7 +1035,7 @@ proc parseHostConfig*(text, path: string;
               "for " & platformText(platform) & ", where who may claim a " &
               "class is set with " &
               (if platform == hcpWindows: WindowsClassSocketKeys.join(", ")
-               else: PosixClassSocketKeys.join(", ")))
+                else: PosixClassSocketKeys.join(", ")))
           case key
           of "socket-owner", "socket-group":
             let raw = parseQuoted(value, path, lineNo)
@@ -1050,7 +1050,7 @@ proc parseHostConfig*(text, path: string;
                 "] names no " & (if isGroup: "group" else: "user") &
                 " on this host; give a " &
                 (if isGroup: "group name or decimal gid"
-                 else: "user name or decimal uid"))
+                  else: "user name or decimal uid"))
             if isGroup:
               entry.socketGroup = raw
               entry.socketGroupGid = id

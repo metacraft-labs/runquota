@@ -85,7 +85,7 @@ proc fleetGet*(hub, route: string; params: openArray[(string, string)];
                token: string): FleetReply =
   ## One GET of the read API (`fleet_http.fleetRequest`).
   let url = hub & route & (if params.len > 0: "?" & encodeQuery(params)
-                           else: "")
+    else: "")
   fleetRequest(url, ["Authorization: Bearer " & token])
 
 proc fleetOptionsProblem*(options: StatsOptions): string =

@@ -654,8 +654,12 @@
                   nixosShipExecStart = builtins.unsafeDiscardStringContext nixosEval.config.systemd.services.runquota-fleet-ship.serviceConfig.ExecStart;
                   # The shipper runs `curl` from PATH: the unit's and the
                   # job's must carry a store curl first.
-                  nixosShipPath = builtins.unsafeDiscardStringContext nixosEval.config.systemd.services.runquota-fleet-ship.environment.PATH or "";
-                  darwinShipPath = builtins.unsafeDiscardStringContext darwinEval.config.launchd.daemons.runquota-fleet-ship.serviceConfig.EnvironmentVariables.PATH or "";
+                  nixosShipPath =
+                    builtins.unsafeDiscardStringContext
+                      nixosEval.config.systemd.services.runquota-fleet-ship.environment.PATH or "";
+                  darwinShipPath =
+                    builtins.unsafeDiscardStringContext
+                      darwinEval.config.launchd.daemons.runquota-fleet-ship.serviceConfig.EnvironmentVariables.PATH or "";
                   darwinShip = builtins.toJSON (
                     let
                       job = darwinEval.config.launchd.daemons.runquota-fleet-ship.serviceConfig;

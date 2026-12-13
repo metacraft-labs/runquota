@@ -63,7 +63,8 @@
 ## shared host's load.
 
 when defined(linux) or defined(macosx):
-  import std/[json, options, os, osproc, posix, sequtils, streams, strtabs, strutils,
+  import std/[json, options, os, osproc, posix, sequtils, streams, strtabs,
+    strutils,
     tables, times, unittest]
 
   import runquota_client
@@ -189,7 +190,7 @@ when defined(linux) or defined(macosx):
     ""
 
   proc sizingJson(socket: string; args: openArray[string]):
-      tuple[code: int, json: JsonNode, text: string] =
+      tuple[code: int; json: JsonNode; text: string] =
     let (code, text) = cli(privateEnv(socket), args)
     var node: JsonNode = nil
     try:
@@ -500,7 +501,8 @@ when defined(linux) or defined(macosx):
     ExecutionRow(executionId: id, hostId: s.hostId,
       hardwareId: some(s.profileId), runId: runId,
       commandStatsId: "key-" & id, leaseId: some(lease),
-      startedAtUnixMillis: requested, finishedAtUnixMillis: requested + duration,
+      startedAtUnixMillis: requested, finishedAtUnixMillis: requested +
+          duration,
       durationMillis: duration, exitStatus: 0, termination: tExited,
       attempt: 1, peakRssBytes: peak,
       cpuUserMillis: some(duration * width div 1000), cpuSysMillis: some(0'i64),
@@ -618,7 +620,7 @@ when defined(linux) or defined(macosx):
         daemon.startupContext("the daemon did not bind " & socket)
       prerequisite awaitCapture(socket), "capture never came on"
       let first = daemon
-      daemon = nil  # `stoppedStore` stops it; it is not stopped twice
+      daemon = nil # `stoppedStore` stops it; it is not stopped twice
       let store = stoppedStore(first, root)
       let identity = store.identityOf()
       prerequisite identity.hostId.len > 0,

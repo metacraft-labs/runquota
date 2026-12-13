@@ -57,7 +57,8 @@ proc lostLeasesReaped(): int =
     "lost_leases_reaped"].getInt
 
 proc waitForStatus(activeSessions, activeLeases, supervisorLost,
-                   finishedLeases: uint32; totalFinished: uint64): DaemonStatusMessage =
+                   finishedLeases: uint32;
+                       totalFinished: uint64): DaemonStatusMessage =
   var last = DaemonStatusMessage()
   var lastError = ""
   for _ in 0 ..< 80:
@@ -243,7 +244,8 @@ if helperMode.len > 0:
 
 template withDaemon(body: untyped) =
   inc daemonCounter
-  let socketDir {.inject.} = "/tmp" / ("rq" & $getCurrentProcessId() & "-" & $daemonCounter)
+  let socketDir {.inject.} = "/tmp" / ("rq" & $getCurrentProcessId() & "-" &
+      $daemonCounter)
   let socketPath {.inject.} = socketDir / "runquotad.sock"
   if dirExists(socketDir):
     removeScratchRoot(socketDir)
@@ -258,8 +260,8 @@ template withDaemon(body: untyped) =
     daemonPath(),
     args = @["--socket", socketPath,
       # The host state in the scratch directory, never the machine's.
-      "--host-identity-file", socketPath.parentDir / "host-id"] &
-      pinnedCpuPressureArgs(socketDir),
+    "--host-identity-file", socketPath.parentDir / "host-id"] &
+    pinnedCpuPressureArgs(socketDir),
     options = {poStdErrToStdOut}
   )
   try:

@@ -189,7 +189,7 @@ proc checkArtifact*(path: string): ArtifactCheck =
     result.refusal = arSchema
     result.detail = "an unexpected " & fields[0] & " named " &
       (if clickhouse.isPlainIdentifier(fields[1]): fields[1]
-       else: "(a name the hub does not print)")
+        else: "(a name the hub does not print)")
     return
   for row in expected:
     if row notin seen:
@@ -221,7 +221,7 @@ proc checkArtifact*(path: string): ArtifactCheck =
     result.refusal = arManifest
     result.detail = "not a fleet artifact (format " &
       (if result.manifestValue("artifact.format").len == 0: "missing"
-       else: "unknown") & ")"
+        else: "unknown") & ")"
     return
   # THE POLICY FLOORS, before anything is admitted or inserted: the host
   # classifies its owners, and the floor stops it shipping a class less

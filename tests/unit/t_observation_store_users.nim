@@ -125,7 +125,7 @@ suite "observation_store_users":
     check not store.insertExecution(execution("host-a", hardwareIdOf("windows"),
       "e1", some(alice)))
     check "names no users row" in store.lastError
-    check store.captureEnabled   # a refused row is not a broken store
+    check store.captureEnabled # a refused row is not a broken store
     # ...and may once the owner is recorded. The control: same row, accepted.
     check store.recordUser(alice, pkSid, AliceSid, some("HOST\\alice"), 10)
     check store.insertExecution(execution("host-a", hardwareIdOf("windows"), "e1",
@@ -276,7 +276,7 @@ suite "observation_store_users":
     check before.refusal == ""
     check before.statement == ""
     check ledger.unrecorded() == @[alice]
-    check ledger.pending(bob, 2_000).statement == ""   # never seen
+    check ledger.pending(bob, 2_000).statement == "" # never seen
     let owed = ledger.pending(alice, 2_000)
     check owed.statement.len > 0
     check owed.name == some("CORP\\alice")
@@ -295,7 +295,7 @@ suite "observation_store_users":
     check ledger.unrecorded() == @[alice]
     let reowed = ledger.pending(alice, 4_500)
     check reowed.name == some("CORP\\alice")
-    ledger.unconfirm(bob)   # never seen: nothing to do
+    ledger.unconfirm(bob) # never seen: nothing to do
     check ledger.unrecorded() == @[alice]
     let again = ledger.pending(alice, 4_500)
     ledger.confirm(again.principal, again.name)
@@ -424,7 +424,7 @@ suite "observation_store_users":
     check ab.mergeObservationStore(dir / "a.sqlite3").outcome == moMerged
     let second = ab.mergeObservationStore(dir / "b.sqlite3")
     check second.outcome == moMerged
-    check second.usersAdded == 1   # 4242 is new; Alice collapsed
+    check second.usersAdded == 1 # 4242 is new; Alice collapsed
     check ba.mergeObservationStore(dir / "b.sqlite3").outcome == moMerged
     check ba.mergeObservationStore(dir / "a.sqlite3").outcome == moMerged
 
@@ -500,7 +500,7 @@ suite "observation_store_users":
       "ram_bytes, swap_bytes, disk_class, fs_type, arch, os, os_version, " &
       "kernel_version, virtualization, cpu_share_group) values " &
       # The profile hash a daemon of that version wrote: the content
-      # address merge recomputes and checks once the copy is at schema 12.
+        # address merge recomputes and checks once the copy is at schema 12.
       "('host-old', 'p', '" & oldHash & "', 1, 'c', 1, 1, 1, 0, 'ssd', " &
       "'fs', 'amd64', " &
       "'linux', '1', '1', 'none', '');\n" &

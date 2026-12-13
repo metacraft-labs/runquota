@@ -32,9 +32,9 @@ proc fullLadder(): seq[LadderStep] =
         ladderColumn("payload", lctBlob)]),
       createIndex("by_suite", ["suite", "host_id"])],
     @[addColumn(ladderColumn("attempt", lctInteger, required = true)
-        .withDefault(int64Cell(1))),
+      .withDefault(int64Cell(1))),
       addColumn(ladderColumn("outcome", lctText)
-        .withAllowed([text("ok"), text("bad")])),
+      .withAllowed([text("ok"), text("bad")])),
       createIndex("by_attempt", ["attempt"], unique = false)]]
 
 suite "extension ladder":
@@ -130,7 +130,7 @@ suite "extension ladder":
     # The control: the same shapes, each written legally, are accepted.
     check ladderRefusal("ok", @[@[good, createIndex("i", ["a"])],
       @[addColumn(ladderColumn("n", lctInteger, required = true)
-        .withDefault(int64Cell(0)))]], 2) == ""
+      .withDefault(int64Cell(0)))]], 2) == ""
 
   test "literals are RunQuota's encoding, not the client's text":
     check sqlLiteral(text("a'b")) == "'a''b'"
@@ -182,33 +182,34 @@ suite "the declaration guard":
   test "a statement reaching past the extension's table is refused whole":
     let before = objects()
     let create = composeSteps("ladder_probe", fullLadder(), 0, 1)[0]
-    for hostile in [
-        "create table other (x integer);",
-        "drop trigger executions_immutable;",
-        "attach database '" & planted & "' as p;",
-        "insert into executions values ('h', 'e');",
-        "update extension_registry set extension_id = 'x';",
-        "create index ext_ladder_probe__x on executions (host_id);",
-        "alter table executions add column x integer;",
-        "create view v as select * from executions;",
-        "create trigger t after insert on ext_ladder_probe begin " &
-          "delete from executions; end;",
-        "pragma writable_schema = 1;",
-        "pragma quick_check(executions);",
-        "select load_extension('/nonexistent');",
-        "commit;",
-        "savepoint s;",
-        # The DEFAULT and CHECK of an added column are stored as schema text
+    let hostiles = [
+      "create table other (x integer);",
+      "drop trigger executions_immutable;",
+      "attach database '" & planted & "' as p;",
+      "insert into executions values ('h', 'e');",
+      "update extension_registry set extension_id = 'x';",
+      "create index ext_ladder_probe__x on executions (host_id);",
+      "alter table executions add column x integer;",
+      "create view v as select * from executions;",
+      "create trigger t after insert on ext_ladder_probe begin " &
+        "delete from executions; end;",
+      "pragma writable_schema = 1;",
+      "pragma quick_check(executions);",
+      "select load_extension('/nonexistent');",
+      "commit;",
+      "savepoint s;",
+      # The DEFAULT and CHECK of an added column are stored as schema text
         # and run later without the authorizer being asked; the guard's
         # expression check refuses any expression the composer does not
         # write there.
-        "alter table ext_ladder_probe add column b text default (randomblob(5));",
-        "alter table ext_ladder_probe add column c text check (c in " &
-          "(randomblob(3)));",
-        "alter table ext_ladder_probe add column d text default " &
-          "(load_extension('/nonexistent'));",
-        "alter table ext_ladder_probe add column e text check (e in " &
-          "(select name from sqlite_master));"]:
+      "alter table ext_ladder_probe add column b text default (randomblob(5));",
+      "alter table ext_ladder_probe add column c text check (c in " &
+        "(randomblob(3)));",
+      "alter table ext_ladder_probe add column d text default " &
+        "(load_extension('/nonexistent'));",
+      "alter table ext_ladder_probe add column e text check (e in " &
+        "(select name from sqlite_master));"]
+    for hostile in hostiles:
       let outcome = runGuardedDeclaration(path, "begin immediate;",
         create & "\n" & hostile,
         "insert into extension_registry values ('ladder_probe');\ncommit;",

@@ -106,7 +106,7 @@ proc seed*(ledger: var OwnerLedger; rows: openArray[UserRow]) =
 
 proc observePeerOwner*(peer: PeerIdentity;
                        resolve: OwnerNameResolver = resolveOwnerName):
-    tuple[principal: Option[OwnerPrincipal], name: Option[string]] =
+    tuple[principal: Option[OwnerPrincipal]; name: Option[string]] =
   ## The principal a peer's credentials name, and its display name as
   ## ``resolve`` answers it now. Call it WITHOUT the daemon lock.
   result.principal = ownerPrincipalOf(peer)
@@ -170,7 +170,7 @@ proc unconfirm*(ledger: var OwnerLedger; ownerId: int64) =
     ledger.known[ownerId].recorded = false
 
 proc pending*(ledger: OwnerLedger; ownerId: int64; atUnixMillis: int64):
-    tuple[principal: OwnerPrincipal, name: Option[string], statement: string] =
+    tuple[principal: OwnerPrincipal; name: Option[string]; statement: string] =
   ## The ``users`` upsert still owed for ``ownerId``: a known owner whose row
   ## is not yet committed or queued -- first seen while capture was off, or
   ## whose upsert the writer refused at the door. ``statement`` is empty when

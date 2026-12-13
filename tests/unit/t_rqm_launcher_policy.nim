@@ -317,7 +317,7 @@ suite "memoryCapReport":
   test "a learned cap names the run its peak came from":
     var grant = learnedGrant
     grant.provenanceKnown = true
-    grant.previousMaxUnixMillis = 1_796_332_440_000'u64   # 2026-12-03 21:14 UTC
+    grant.previousMaxUnixMillis = 1_796_332_440_000'u64 # 2026-12-03 21:14 UTC
     grant.previousMaxSession = "build-once"
     let killedBlock = FinishMemoryCap(present: true, capBytes: 2'u64 * GiB,
       basis: mcbLearned, treePeakBytes: 2'u64 * GiB, peakSource: mpsCgroup)
@@ -440,7 +440,8 @@ suite "warn first, kill at the budget":
     killBytes: 10'u64 * GiB, corroboratedPeakBytes: 1'u64 * GiB)
 
   proc ended(capBytes, peak: uint64; signal = 0; capKilled = false;
-             reached = false; exitCode = 0; exceeded = false): ProcessCompletion =
+             reached = false; exitCode = 0;
+                 exceeded = false): ProcessCompletion =
     ProcessCompletion(exited: signal == 0, exitCode: exitCode,
       signaled: signal != 0, signal: signal, memoryCapBytes: capBytes,
       memoryCapMeasured: true, memoryPeakBytes: peak,
@@ -543,7 +544,7 @@ suite "warn first, kill at the budget":
     let busyResolution = resolveMemoryCap(busy, mcmKill, "", false)
     let busyReport = memoryCapReport("cc big.c", "cc-big", busy,
       ended(2'u64 * GiB, 2'u64 * GiB, signal = 9, capKilled = true)
-        .finishMemoryCap(busyResolution), killed = true,
+      .finishMemoryCap(busyResolution), killed = true,
       killBytes = busyResolution.warnFirstKillBytes)
     check busyReport ==
       "runquota: stopped at the memory free when it started: cc big.c (command id cc-big)\n" &
@@ -557,7 +558,7 @@ suite "warn first, kill at the budget":
     let olderResolution = resolveMemoryCap(older, mcmKill, "", false)
     let olderReport = memoryCapReport("cc big.c", "cc-big", older,
       ended(16'u64 * GiB, 16'u64 * GiB, signal = 9, capKilled = true)
-        .finishMemoryCap(olderResolution), killed = true,
+      .finishMemoryCap(olderResolution), killed = true,
       killBytes = olderResolution.warnFirstKillBytes)
     check "  cap 16.0 GiB = the host budget 16.0 GiB;\n  it passed its learned cap of 2.0 GiB first" in
       olderReport
@@ -636,7 +637,7 @@ suite "the placement switch a launcher reads":
       none(bool)
     check placementSwitch("/sys/fs/cgroup/x", silent) == (false, false, "")
     check placementSwitch("off", silent) == (false, false, "")
-    check read == 0                      # the variable decides alone
+    check read == 0 # the variable decides alone
     check placementSwitch("", silent) == (DefaultCgroupsOn, true, "")
     check placementSwitch("  ", silent) == (DefaultCgroupsOn, true, "")
     check placementSwitch("", fileOn) == (true, false, "")

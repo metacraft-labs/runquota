@@ -130,7 +130,7 @@ proc accountsUnavailable*(): string =
 
 when defined(linux):
   proc runInAccountsHost(exe: string; env: StringTableRef):
-      tuple[code: int, output: string] =
+      tuple[code: int; output: string] =
     ## `exe`, with `env`, as the root of a host where the accounts can
     ## exist: a user and mount namespace with this user's subordinate ids
     ## mapped. Its exit code and output.
@@ -181,7 +181,7 @@ proc accountsHostProblem*(): string =
     "no two-account helper for this platform"
 
 proc enterAccountsHost*(scenario: string; extraEnv: openArray[(string,
-                        string)] = []): tuple[code: int, output: string] =
+                        string)] = []): tuple[code: int; output: string] =
   ## Run this test binary again, as the root of a host where the accounts
   ## can exist, with `InsideEnvVar` set to `scenario`. Returns its exit code
   ## and output.

@@ -57,7 +57,7 @@ proc learnedCapBytes*(maxPeakBytes: uint64; factorMilli: uint32): uint64 =
   let product = saturatingMul(maxPeakBytes, uint64(factorMilli))
   if product == high(uint64): high(uint64)
   else: product div 1000'u64 + (if product mod 1000'u64 != 0'u64: 1'u64
-                               else: 0'u64)
+    else: 0'u64)
 
 proc effectiveFactorMilli*(configured: uint32): uint32 =
   ## The factor in force: the configured one, or the default when nothing
@@ -307,7 +307,8 @@ proc learnFromFinish*(row: var LearnedEstimateRow; finish: LeaseFinishedMessage;
   row.updatedUnixMillis = nowMillis
   # The peak the cap's own mechanism measured, when the launcher sent one.
   let treePeak =
-    if capBlock.present and capBlock.treePeakBytes > 0'u64: capBlock.treePeakBytes
+    if capBlock.present and capBlock.treePeakBytes >
+        0'u64: capBlock.treePeakBytes
     else: observedPeakBytes
   if breach:
     row.lastBreachCapBytes = capBlock.capBytes

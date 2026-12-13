@@ -485,18 +485,18 @@ type
     ## The settings this hook reads from the worker's preamble; nothing else
     ## of the preamble is parsed (the raw preamble, kept only for the
     ## remote-builder child, is not part of this object).
-    cores*: int            ## `cores`; 0 means every CPU.
-    maxJobs*: int          ## `max-jobs`; 0 means no local builds.
+    cores*: int ## `cores`; 0 means every CPU.
+    maxJobs*: int ## `max-jobs`; 0 means no local builds.
     pollIntervalSecs*: int ## `build-poll-interval`, at least 1.
-    store*: string         ## `store`, to find the real store directory.
-    system*: string        ## `system`; "" when the preamble has none.
-    extraPlatforms*: seq[string]       ## `extra-platforms`.
-    systemFeatures*: seq[string]       ## `system-features`.
-    systemFeaturesKnown*: bool         ## The preamble carried it.
+    store*: string ## `store`, to find the real store directory.
+    system*: string ## `system`; "" when the preamble has none.
+    extraPlatforms*: seq[string] ## `extra-platforms`.
+    systemFeatures*: seq[string] ## `system-features`.
+    systemFeaturesKnown*: bool ## The preamble carried it.
     experimentalFeatures*: seq[string] ## `experimental-features`.
     externalBuilderSystems*: seq[string]
       ## Every platform an `external-builders` entry lists.
-    builders*: string      ## `builders`, raw.
+    builders*: string ## `builders`, raw.
     hasMachines*: bool
       ## `builders` names at least one machine, as `nix __build-remote`
       ## reads it (`buildersHaveMachines`); set by the two-argument
@@ -511,12 +511,12 @@ type
 
   DrvOutput* = object
     name*: string
-    path*: string  ## Empty for an output whose path is not known yet.
+    path*: string ## Empty for an output whose path is not known yet.
 
   TryRequest* = object
     amWilling*: bool
-    drvPath*: string   ## Empty when the worker sent one over `DrvPathLimit`.
-    platform*: string  ## The derivation's platform (`drv->platform`).
+    drvPath*: string  ## Empty when the worker sent one over `DrvPathLimit`.
+    platform*: string ## The derivation's platform (`drv->platform`).
     features*: seq[string]
       ## The derivation's required features (`getRequiredSystemFeatures`).
     relayable*: bool
@@ -604,7 +604,7 @@ proc readSettingsFrom(input: Stream): HookSettings =
     of "external-builders":
       if not externalBuilderSystemsOf(value, result.externalBuilderSystems):
         result.platformUnknown = true
-    of "builders": result.builders = value   # read as Nix reads it
+    of "builders": result.builders = value # read as Nix reads it
     else: discard
 
 proc readHookSettings*(input: Stream): HookSettings =
@@ -1012,13 +1012,13 @@ proc drvBuilder*(text: string): string =
     expectChar(text, pos, ',')
   else:
     raise newException(ValueError, "not a derivation")
-  for _ in 0 ..< 4:        # outputs, input derivations, sources, platform
+  for _ in 0 ..< 4: # outputs, input derivations, sources, platform
     skipAterm(text, pos)
     expectChar(text, pos, ',')
   parseAtermString(text, pos)
 
 proc localStoreFeatures*(settings: HookSettings):
-    tuple[known: bool, features: seq[string]] =
+    tuple[known: bool; features: seq[string]] =
   ## The local store's system features, as the worker sees them
   ## (`worker.store.config.systemFeatures`): the store URI's own
   ## `system-features` parameter when it names one; else the
@@ -1132,7 +1132,7 @@ when defined(posix):
       try: expandSymlink("/proc" / $pid / "exe")
       except OSError: ""
     elif defined(macosx):
-      var buffer = newString(4096)   # PROC_PIDPATHINFO_MAXSIZE
+      var buffer = newString(4096) # PROC_PIDPATHINFO_MAXSIZE
       let n = procPidPath(cint(pid), addr buffer[0], uint32(buffer.len))
       if n <= 0: "" else: buffer[0 ..< n]
     else:
@@ -1256,7 +1256,8 @@ when defined(posix):
     proc readlinkatC(dirfd: cint; path: cstring; buf: cstring;
                      size: csize_t): int {.
       importc: "readlinkat", header: "<unistd.h>".}
-    proc fstatatC(dirfd: cint; path: cstring; st: var Stat; flags: cint): cint {.
+    proc fstatatC(dirfd: cint; path: cstring; st: var Stat;
+        flags: cint): cint {.
       importc: "fstatat", header: "<sys/stat.h>".}
     proc fdopendirC(fd: cint): ptr DIR {.
       importc: "fdopendir", header: "<dirent.h>".}
@@ -1400,7 +1401,7 @@ when defined(posix):
           if not gone(osLastError()): unknown = true
           continue
         if after.st_dev != before.st_dev or after.st_ino != before.st_ino:
-          continue   # the number now names another file
+          continue # the number now names another file
         if fdinfoHoldsWriteFlock(text):
           return 1
       if unknown: -1 else: 0
@@ -1532,13 +1533,13 @@ static long rq_pidfd_open(int pid) {
 type
   Requester* = object
     ## Who asked the daemon for this build, as far as the hook can tell.
-    uid*: int          ## -1 when unknown.
-    gid*: int          ## -1 when unknown.
-    pid*: int          ## 0 when the client process was not found.
-    group*: string     ## `RUNQUOTA_SESSION` of the client, or "".
+    uid*: int      ## -1 when unknown.
+    gid*: int      ## -1 when unknown.
+    pid*: int      ## 0 when the client process was not found.
+    group*: string ## `RUNQUOTA_SESSION` of the client, or "".
     priority*: string
     cacheTtl*: string
-    how*: string       ## How it was found, for the log.
+    how*: string   ## How it was found, for the log.
 
 proc parseEnviron*(data: string): Table[string, string] =
   ## `/proc/<pid>/environ`: NUL-separated `NAME=value` entries.
@@ -1570,7 +1571,7 @@ proc parseProcArgs2*(data: string): tuple[argv, env: seq[string]] =
     let start = pos
     while pos < data.len and data[pos] != '\0': inc pos
     result = data[start ..< pos]
-    if pos < data.len: inc pos   # the NUL
+    if pos < data.len: inc pos # the NUL
   while result.argv.len < argc and pos < data.len:
     result.argv.add(next(data, pos))
   while pos < data.len:
@@ -1731,7 +1732,7 @@ when defined(linux):
       AttrName = 0'u16
       AttrPeer = 2'u16
       AttrUid = 7'u16
-      HeaderLen = 16 + 16   # nlmsghdr + unix_diag_msg
+      HeaderLen = 16 + 16 # nlmsghdr + unix_diag_msg
     result.uid = -1
     if inode == 0 or inode > uint64(high(uint32)):
       return
@@ -1740,18 +1741,18 @@ when defined(linux):
       return
     defer: discard posix.close(cint(fd))
     var request = ""
-    request.netlinkU32(16 + 24)              # nlmsg_len
-    request.netlinkU16(SockDiagByFamily)     # nlmsg_type
-    request.netlinkU16(NlmFRequest)          # nlmsg_flags
-    request.netlinkU32(1)                    # nlmsg_seq
-    request.netlinkU32(0)                    # nlmsg_pid
-    request.add(char(AF_UNIX))               # sdiag_family
-    request.add('\0')                        # sdiag_protocol
-    request.netlinkU16(0)                    # pad
-    request.netlinkU32(0xffffffff'u32)       # udiag_states: all
-    request.netlinkU32(uint32(inode))        # udiag_ino
+    request.netlinkU32(16 + 24) # nlmsg_len
+    request.netlinkU16(SockDiagByFamily) # nlmsg_type
+    request.netlinkU16(NlmFRequest) # nlmsg_flags
+    request.netlinkU32(1) # nlmsg_seq
+    request.netlinkU32(0) # nlmsg_pid
+    request.add(char(AF_UNIX)) # sdiag_family
+    request.add('\0') # sdiag_protocol
+    request.netlinkU16(0) # pad
+    request.netlinkU32(0xffffffff'u32) # udiag_states: all
+    request.netlinkU32(uint32(inode)) # udiag_ino
     request.netlinkU32(ShowName or ShowPeer or ShowUid)
-    request.netlinkU32(0xffffffff'u32)       # cookie: none
+    request.netlinkU32(0xffffffff'u32) # cookie: none
     request.netlinkU32(0xffffffff'u32)
     var kernel: Sockaddr_storage
     zeroMem(addr kernel, sizeof(kernel))
@@ -1806,7 +1807,8 @@ when defined(linux):
     ## Returns within about `budgetMillis`; a negative budget has no
     ## deadline. `clock` and `beforeStep` are the tests' handles on time
     ## (see `LookupClock`).
-    let now: LookupClock = if clock.isNil: LookupClock(defaultLookupClock) else: clock
+    let now: LookupClock = if clock.isNil: LookupClock(
+        defaultLookupClock) else: clock
     let deadline = now() + initDuration(milliseconds = max(0, budgetMillis))
     result = Requester(uid: -1, gid: -1, how: "the client was not found")
     var accepted: seq[UnixSocketInfo] = @[]
@@ -1921,7 +1923,8 @@ elif defined(macosx):
     ## the uid that created the client's end from the kernel's socket list,
     ## then a process of that uid holding the client's end. Returns within
     ## about `budgetMillis`; a negative budget has no deadline.
-    let now: LookupClock = if clock.isNil: LookupClock(defaultLookupClock) else: clock
+    let now: LookupClock = if clock.isNil: LookupClock(
+        defaultLookupClock) else: clock
     let deadline = now() + initDuration(milliseconds = max(0, budgetMillis))
     result = Requester(uid: -1, gid: -1, how: "the client was not found")
     var accepted: seq[UnixSocketEnd] = @[]
@@ -2020,8 +2023,8 @@ type
     euid*: proc (): int
     setGroups*: proc (groups: seq[int]): cint
       ## `setgroups(2)` with exactly `groups` (`holderGroupList`).
-    setGid*: proc (gid: int): cint     ## setgid(2): real, effective, saved
-    setUid*: proc (uid: int): cint     ## setuid(2): real, effective, saved
+    setGid*: proc (gid: int): cint ## setgid(2): real, effective, saved
+    setUid*: proc (uid: int): cint ## setuid(2): real, effective, saved
     status*: proc (): string
       ## The kernel's view of this process's credential: `/proc/self/status`
       ## on Linux, `darwinCredentialStatus` on darwin.
@@ -2053,15 +2056,15 @@ when defined(posix):
     CredentialOps(
       euid: proc (): int = int(geteuid()),
       setGroups: proc (groups: seq[int]): cint =
-        var list = newSeq[Gid](groups.len)
-        for i, group in groups: list[i] = Gid(group)
-        if list.len == 0: setgroupsCall(0, nil)
-        else: setgroupsCall(csize_t(list.len), addr list[0]),
+      var list = newSeq[Gid](groups.len)
+      for i, group in groups: list[i] = Gid(group)
+      if list.len == 0: setgroupsCall(0, nil)
+      else: setgroupsCall(csize_t(list.len), addr list[0]),
       setGid: proc (gid: int): cint = setgid(Gid(gid)),
       setUid: proc (uid: int): cint = setuid(Uid(uid)),
       status: proc (): string =
-        when defined(macosx): darwinCredentialStatus()
-        else: readFile("/proc/self/status"))
+      when defined(macosx): darwinCredentialStatus()
+      else: readFile("/proc/self/status"))
 
 proc holderGroupList*(gid, endpointGroup: int; darwin: bool): seq[int] =
   ## The group list a dropped holder gets: the endpoint's group when there
@@ -2193,7 +2196,7 @@ proc dropPrivilegesWith*(ops: CredentialOps; uid, gid: int;
     raise newException(PrivilegeDropError, "after the drop: " & problem)
   "as uid " & $uid & " gid " & $gid &
     (if endpointGroup >= 0 and endpointGroup != gid:
-       " and the endpoint's group " & $endpointGroup else: "")
+      " and the endpoint's group " & $endpointGroup else: "")
 
 # ---------------------------------------------------------------------------
 # The endpoint's group
@@ -2216,7 +2219,7 @@ type
 proc endpointGroupFor*(ops: GroupOps; endpointPath: string;
                        privateScope: bool; uid, gid: int;
                        configuredGroup: int):
-    tuple[group: int, diagnostic: string] =
+    tuple[group: int; diagnostic: string] =
   ## The group a holder dropped to `uid`/`gid` keeps besides `gid`: the
   ## group that owns the directory of `endpointPath` -- the endpoint the
   ## hook itself would connect to, never one a client names -- exactly when
@@ -2240,7 +2243,7 @@ proc endpointGroupFor*(ops: GroupOps; endpointPath: string;
       " cannot be read (" & problem & "); the holder keeps its gid alone"
     return
   if owner == gid:
-    return                      # its own gid already admits it
+    return # its own gid already admits it
   if owner == 0 or owner != configuredGroup:
     result.diagnostic = "the endpoint directory " & dir & " belongs to " &
       "group " & $owner & ", not to the endpoint's configured group (" &
@@ -2276,40 +2279,40 @@ when defined(posix):
   proc systemGroupOps*(): GroupOps =
     GroupOps(
       directoryGroup: proc (dir: string; gid: var int): string =
-        # lstat: a symbolic link is not the endpoint's directory.
-        var info: Stat
-        if lstat(dir.cstring, info) != 0:
-          return osErrorMsg(osLastError())
-        if not S_ISDIR(info.st_mode):
-          return "not a directory"
-        gid = int(info.st_gid)
-        "",
+      # lstat: a symbolic link is not the endpoint's directory.
+      var info: Stat
+      if lstat(dir.cstring, info) != 0:
+        return osErrorMsg(osLastError())
+      if not S_ISDIR(info.st_mode):
+        return "not a directory"
+      gid = int(info.st_gid)
+      "",
       account: proc (uid: int; name: var string; primaryGid: var int): bool =
-        let entry = getpwuid(Uid(uid))
-        if entry == nil or entry.pw_name == nil: return false
-        name = $entry.pw_name
-        primaryGid = int(entry.pw_gid)
-        true,
+      let entry = getpwuid(Uid(uid))
+      if entry == nil or entry.pw_name == nil: return false
+      name = $entry.pw_name
+      primaryGid = int(entry.pw_gid)
+      true,
       groupsOf: proc (name: string; baseGid: int; groups: var seq[int]): bool =
-        var room = 64
-        while room <= 65536:
-          var count = cint(room)
-          when defined(macosx):
-            var list = newSeq[cint](room)
-            let rc = getgrouplistCall(name.cstring,
-              cast[cint](uint32(baseGid)), addr list[0], count)
-          else:
-            var list = newSeq[Gid](room)
-            let rc = getgrouplistCall(name.cstring, Gid(baseGid),
-              addr list[0], count)
-          if rc >= 0:
-            groups.setLen(0)
-            for i in 0 ..< min(int(count), room):
-              # darwin passes gids as int: -2 (nobody) is 4294967294.
-              groups.add(int(cast[uint32](list[i])))
-            return true
-          room *= 4
-        false)
+      var room = 64
+      while room <= 65536:
+        var count = cint(room)
+        when defined(macosx):
+          var list = newSeq[cint](room)
+          let rc = getgrouplistCall(name.cstring,
+            cast[cint](uint32(baseGid)), addr list[0], count)
+        else:
+          var list = newSeq[Gid](room)
+          let rc = getgrouplistCall(name.cstring, Gid(baseGid),
+            addr list[0], count)
+        if rc >= 0:
+          groups.setLen(0)
+          for i in 0 ..< min(int(count), room):
+            # darwin passes gids as int: -2 (nobody) is 4294967294.
+            groups.add(int(cast[uint32](list[i])))
+          return true
+        room *= 4
+      false)
 
 # ---------------------------------------------------------------------------
 # The holder
@@ -2321,7 +2324,7 @@ type
     cpuMilli*: uint32
     memoryBytes*: uint64
     uid*, gid*: int
-    endpointGroup*: int    ## -1: none (`endpointGroupFor`).
+    endpointGroup*: int ## -1: none (`endpointGroupFor`).
     unclaimedMillis*: int
     testClaimDelayMillis*: int
       ## Test-only (`TestClaimDelayEnvVar`): delay before confirming.
@@ -2375,7 +2378,7 @@ when defined(posix):
       ## Lines from a descriptor, read without stdio buffering, so that
       ## `poll` on the descriptor says whether a line can be had.
       fd*: cint
-      limit*: int       ## A longer line is an error (-1), not an allocation.
+      limit*: int ## A longer line is an error (-1), not an allocation.
       buffer: string
 
   proc readLine*(reader: var LineReader; waitMillis: int;
@@ -2608,12 +2611,12 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
       unknownBoundMillis*: int ## How long unknown probes may last.
 
     ReleaseStep* = enum
-      rsHold            ## Keep the lease; probe again.
-      rsWarnUnknown     ## Keep it, and tell the client once that the
-                        ## build's locks cannot be seen.
-      rsReleaseFree     ## `ReleaseMisses` free probes in a row: give it back.
-      rsReleaseUnknown  ## `UnknownReleaseMillis` of unknown probes in a
-                        ## row: give it back, and tell the client.
+      rsHold           ## Keep the lease; probe again.
+      rsWarnUnknown    ## Keep it, and tell the client once that the
+                       ## build's locks cannot be seen.
+      rsReleaseFree    ## `ReleaseMisses` free probes in a row: give it back.
+      rsReleaseUnknown ## `UnknownReleaseMillis` of unknown probes in a
+                       ## row: give it back, and tell the client.
 
   proc initReleaseState*(unknownBoundMillis = UnknownReleaseMillis):
       ReleaseState =
@@ -2658,11 +2661,11 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
       ## writes that only after reading the holder's `claimed` within
       ## `ClaimConfirmMillis`, and kills the holder instead when it gives
       ## up, so a kill and a mark exclude each other.
-      lockSeen*: bool   ## A probe saw the worker hold the lock.
-      confirmed*: bool  ## The hook wrote `confirmed`.
-      hookDone*: bool   ## The hook's one line after the claim was read
+      lockSeen*: bool ## A probe saw the worker hold the lock.
+      confirmed*: bool ## The hook wrote `confirmed`.
+      hookDone*: bool ## The hook's one line after the claim was read
                         ## (or its end): nothing more is read from it.
-      said*: bool       ## `held` was already said.
+      said*: bool ## `held` was already said.
 
   proc sayHeld*(gate: var HeldGate): bool =
     ## True exactly once: the first time both conditions hold.
@@ -2789,7 +2792,7 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
   proc waitForClaim*(readLine: proc (waitMillis: int; line: var string): int;
                      unclaimedMillis, extensionMillis: int;
                      clock: proc (): int64 = monoMillis):
-      tuple[answer: int, line: string] =
+      tuple[answer: int; line: string] =
     ## A granted lease holder's wait for its claim. The grant is kept
     ## `unclaimedMillis`; each `extend` (which the hook sends, through the
     ## watcher, while it waits on the remote builder) starts that time
@@ -2864,7 +2867,7 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
     if emit("granted " & $lease.resources.cpu.value):
       let waited = waitForClaim(
         proc (waitMillis: int; got: var string): int =
-          input[].readLine(waitMillis, got),
+        input[].readLine(waitMillis, got),
         options.unclaimedMillis, RelayExtensionMillis)
       answer = waited.answer
       line = waited.line
@@ -3133,19 +3136,19 @@ static int rq_close_range(unsigned first, unsigned last, unsigned flags) {
           heldUntil = proc (worker: int; locks: seq[string];
                             input: ref LineReader;
                             markHeld: proc () {.closure.}): string =
-            # Until the watcher closes the pipe (or dies), keeping how
-            # the watcher decided and passing its warnings to the hook.
-            # The same reader as the claim's: a watcher that decides at
-            # once writes its release right behind the claim.
-            result = "watcher gone"
-            var line = ""
-            while input[].readLine(-1, line) >= 0:
-              if line.startsWith("release "):
-                result = line["release ".len .. ^1]
-              elif line == "held":
-                markHeld()
-              elif line.startsWith("warn "):
-                discard emit(line))
+          # Until the watcher closes the pipe (or dies), keeping how
+          # the watcher decided and passing its warnings to the hook.
+          # The same reader as the claim's: a watcher that decides at
+          # once writes its release right behind the claim.
+          result = "watcher gone"
+          var line = ""
+          while input[].readLine(-1, line) >= 0:
+            if line.startsWith("release "):
+              result = line["release ".len .. ^1]
+            elif line == "held":
+              markHeld()
+            elif line.startsWith("warn "):
+              discard emit(line))
       except CatchableError, Defect:
         code = 1
       exitnow(cint(code))
@@ -3181,38 +3184,38 @@ when defined(posix):
       ## one adopted from the previous hook at a remote build's `# accept`
       ## (`adoptHolders`) has only the two descriptors, and is ended by
       ## closing them, never by a signal to a pid.
-      process: Process     ## nil for an adopted holder.
-      input: cint          ## Its watcher's standard input (write end).
-      output: LineReader   ## What the holder writes.
-      event: string        ## The first event line, once read.
-      dead: bool           ## Its output ended.
+      process: Process ## nil for an adopted holder.
+      input: cint ## Its watcher's standard input (write end).
+      output: LineReader ## What the holder writes.
+      event: string ## The first event line, once read.
+      dead: bool ## Its output ended.
       adopted: bool
-      drvPath: string      ## The derivation it holds a lease for.
+      drvPath: string ## The derivation it holds a lease for.
 
     RemoteChild = object
       ## The remote-builder child (`nix __build-remote`), while one runs.
-      pid: Pid             ## 0: none.
-      input: cint          ## Its standard input (the hook writes); -1.
-      output: LineReader   ## Its standard output and error, one pipe.
+      pid: Pid           ## 0: none.
+      input: cint        ## Its standard input (the hook writes); -1.
+      output: LineReader ## Its standard output and error, one pipe.
 
     HookState = object
       settings: HookSettings
       requester: Requester
       requesterKnown: bool
-      endpointGroup: int   ## The holders' extra group, -1: none.
+      endpointGroup: int       ## The holders' extra group, -1: none.
       workerPid: int
       pending: Table[string, Holder]
       claimed: seq[Holder]
       unavailableUntil: MonoTime
       warned: bool
-      testKillDelayMillis: int  ## `TestKillDelayEnvVar`, 0: none.
+      testKillDelayMillis: int ## `TestKillDelayEnvVar`, 0: none.
       preamble: SecretBuffer
         ## Verbatim, for the remote-builder child; empty when there is no
         ## remote builder to ask.
-      verbosity: string    ## The verbosity the worker gave the hook.
-      chainOff: bool       ## No derivation goes to a remote builder any more
-                           ## (it said `# decline-permanently`, or none can
-                           ## be started).
+      verbosity: string ## The verbosity the worker gave the hook.
+      chainOff: bool ## No derivation goes to a remote builder any more
+                       ## (it said `# decline-permanently`, or none can
+                       ## be started).
       remote: RemoteChild
       builderFds: array[2, bool]
         ## Whether descriptors 4 and 5 (the worker's builder-output pipe)
@@ -3292,7 +3295,7 @@ when defined(posix):
     if state.requester.uid >= 0:
       args.add(["--uid", $state.requester.uid])
       args.add(["--gid", $(if state.requester.gid >= 0: state.requester.gid
-                           else: NoGroupGid)])
+        else: NoGroupGid)])
       if state.endpointGroup >= 0:
         args.add(["--endpoint-group", $state.endpointGroup])
     let process = startProcess(getAppFilename(), args = args,
@@ -3452,7 +3455,7 @@ when defined(posix):
       stderr.write(nixLogLine("runquota: leases for uid " &
         $state.requester.uid & " in group '" &
         (if state.requester.group.len > 0: state.requester.group
-         else: "interactive") & "' (" & state.requester.how &
+          else: "interactive") & "' (" & state.requester.how &
         (if groupNote.len > 0: "; " & groupNote else: "") & ")",
         level = 4) & "\n")
 
@@ -3640,7 +3643,7 @@ when defined(posix):
       if int(getppid()) != state.workerPid: workerExe = ""
     let program = remoteProgramFrom(getEnv("NIX_BIN_DIR"), workerExe,
       # As Nix's own last resort, the name looked up on PATH, not resolved
-      # through links (`nix` is often a link into the store).
+        # through links (`nix` is often a link into the store).
       findExe("nix", followSymlinks = false))
     if program.len == 0:
       return "no `nix` to run as the remote builder (NIX_BIN_DIR, the " &
@@ -3724,13 +3727,13 @@ when defined(posix):
 
   type
     RelayOutcome = enum
-      roAnswer     ## `answer` is the reply to write (`# postpone`).
-      roAccepted   ## The child accepted; the machine line is in `answer`.
-      roLocal      ## The child did not take it (it declined, or died or
-                   ## misbehaved before it answered, or none could be
-                   ## started): the derivation takes the LOCAL path,
-                   ## `decide`, so that nothing reaches the worker as a
-                   ## local build without a lease.
+      roAnswer   ## `answer` is the reply to write (`# postpone`).
+      roAccepted ## The child accepted; the machine line is in `answer`.
+      roLocal    ## The child did not take it (it declined, or died or
+                 ## misbehaved before it answered, or none could be
+                 ## started): the derivation takes the LOCAL path,
+                 ## `decide`, so that nothing reaches the worker as a
+                 ## local build without a lease.
 
   const RemoteName = "the remote builder (nix " & RemoteHookArg & ")"
 
@@ -3792,7 +3795,7 @@ when defined(posix):
         chainWarn(RemoteName & " " &
           (if tooLong: "wrote a line longer than " & $RemoteLineLimit &
              " bytes and " & statusText(status) & " (killed)"
-           else: statusText(status)) &
+            else: statusText(status)) &
           " before it answered about " & drv & ", which takes the local path")
         return roLocal
       if not line.startsWith("# "):
@@ -4279,7 +4282,7 @@ static int rq_ho_holds_pcb(int pid, unsigned long long pcb) {
   when defined(linux):
     proc rqHoUnixPeerIno(fd: cint): clonglong {.
       importc: "rq_ho_unix_peer_ino", nodecl.}
-    const NoUnixDiag = -1000000'i64   # RQ_HO_NO_UNIX_DIAG
+    const NoUnixDiag = -1000000'i64 # RQ_HO_NO_UNIX_DIAG
     proc rqHoHoldsIno(pid: cint; ino: culonglong): cint {.
       importc: "rq_ho_holds_ino", nodecl.}
   when defined(macosx):
@@ -4551,7 +4554,7 @@ static int rq_ho_holds_pcb(int pid, unsigned long long pcb) {
       ""
     else:
       let ino = if getEnv(TestNoUnixDiagEnvVar).len > 0: NoUnixDiag
-                else: int64(rqHoUnixPeerIno(fd))   # test-only: no unix_diag
+                else: int64(rqHoUnixPeerIno(fd)) # test-only: no unix_diag
       if ino == 0 or (ino == NoUnixDiag and hasPidfd):
         # Nobody holds the peer socket any more (nothing sent on this
         # connection can reach anyone, and the caller sends nothing on a
@@ -4624,7 +4627,7 @@ static int rq_ho_holds_pcb(int pid, unsigned long long pcb) {
     # SO_PEERPIDFD); otherwise only its pid, which a later process may have
     # been given.
     let pidfd = if getEnv(TestNoPidfdEnvVar).len > 0: cint(-ENOPROTOOPT)
-                else: rqHoPeerPidfd(fd)   # test-only: as below Linux 6.5
+                else: rqHoPeerPidfd(fd) # test-only: as below Linux 6.5
     defer:
       if pidfd >= 0: discard posix.close(pidfd)
     # Only these errors say the peer is gone (no task left to name); any
@@ -4634,7 +4637,7 @@ static int rq_ho_holds_pcb(int pid, unsigned long long pcb) {
     proc exited(): bool =
       if pidfd >= 0: pidfdExited(pidfd)
       elif reaped: true
-      elif getEnv(TestNoPidFallbackEnvVar).len > 0: false   # test-only
+      elif getEnv(TestNoPidFallbackEnvVar).len > 0: false # test-only
       else: processExited(int(pid))
     if mine and int(pid) != getCurrentProcessId() and exited() and
         peerHungUp(fd):
@@ -4646,7 +4649,7 @@ static int rq_ho_holds_pcb(int pid, unsigned long long pcb) {
       # another process, which must not be judged in its place; refused,
       # and the listener kept.
       return (if peerHungUp(fd): "has exited before it could be identified"
-              else: ExitedButHeld)
+        else: ExitedButHeld)
     var parent = -1
     var parentStart = ""
     if requireEnd:
@@ -4761,7 +4764,7 @@ static int rq_ho_holds_pcb(int pid, unsigned long long pcb) {
         return false
       inc sent
       if dieAfter >= 0 and sent >= dieAfter:
-        exitnow(9)   # test-only: die mid-handoff
+        exitnow(9) # test-only: die mid-handoff
     if not sendBounded(conn, u32(0), [], deadline): return false
     var ok = ""
     let acknowledged = readFull(conn, ok, 2, deadline) and ok == "ok"
@@ -4868,8 +4871,8 @@ static int rq_ho_holds_pcb(int pid, unsigned long long pcb) {
     let conn = rqHoConnect(name.cstring, cint(name.len))
     if conn < 0: return
     defer: discard posix.close(conn)
-    var departed = false   # unused: the next hook refuses any listener
-                           # it cannot identify, departed or not
+    var departed = false # unused: the next hook refuses any listener
+                         # it cannot identify, departed or not
     let problem = state.checkPeer(conn, departed, requireEnd = false)
     if problem.len > 0:
       chainWarn("the process on the holder handoff socket " & problem &
@@ -4980,7 +4983,7 @@ static int rq_ho_holds_pcb(int pid, unsigned long long pcb) {
       chainWarn("holder handoff disabled: cannot open its lock (" &
         osErrorMsg(osLastError()) & ")")
       return
-    if flockHo(lock, 2 or 4) != 0:   # LOCK_EX | LOCK_NB: an older hook
+    if flockHo(lock, 2 or 4) != 0: # LOCK_EX | LOCK_NB: an older hook
       discard posix.close(lock)
       try:
         stderr.write(nixLogLine("runquota: an older hook of this worker " &
@@ -4989,7 +4992,7 @@ static int rq_ho_holds_pcb(int pid, unsigned long long pcb) {
       except IOError:
         discard
       return
-    discard posix.unlink(name.cstring)   # stale: no hook holds the lock
+    discard posix.unlink(name.cstring) # stale: no hook holds the lock
     let fd = rqHoListen(name.cstring, cint(name.len))
     if fd < 0:
       discard posix.close(lock)
@@ -5051,7 +5054,7 @@ static int rq_ho_holds_pcb(int pid, unsigned long long pcb) {
     defer:
       closeHandoff(listener)
       for _, holder in state.pending:
-        holder.endHolder()   # never offered to anyone, or not taken
+        holder.endHolder() # never offered to anyone, or not taken
       state.pending.clear()
       for process in handedOff:
         var status: cint
@@ -5083,7 +5086,7 @@ static int rq_ho_holds_pcb(int pid, unsigned long long pcb) {
     while childOpen or pendingOut.len > 0:
       let readChild = childOpen and pendingOut.len < RelayBufferLimit
       var fds = [TPollfd(fd: (if readChild: state.remote.output.fd
-                              else: cint(-1)), events: POLLIN),
+        else: cint(-1)), events: POLLIN),
                  TPollfd(fd: listener.fd, events: POLLIN),
                  TPollfd(fd: (if workerOpen: cint(0) else: cint(-1)),
                    events: POLLIN),
@@ -5107,7 +5110,7 @@ static int rq_ho_holds_pcb(int pid, unsigned long long pcb) {
         if n > 0:
           pendingOut = pendingOut[n .. ^1]
         elif n < 0 and errno notin [EAGAIN, EINTR]:
-          pendingOut = ""   # the worker is gone: nothing reads it
+          pendingOut = "" # the worker is gone: nothing reads it
       if workerOpen and (fds[2].revents and (POLLIN or POLLHUP or
           POLLERR)) != 0:
         let n = posix.read(0, addr chunk[0], chunk.len)
@@ -5157,7 +5160,8 @@ static int rq_ho_holds_pcb(int pid, unsigned long long pcb) {
     if state.remote.input >= 0:
       discard posix.close(state.remote.input)
       state.remote.input = -1
-    let deadline = getMonoTime() + initDuration(milliseconds = RemoteDrainMillis)
+    let deadline = getMonoTime() + initDuration(
+        milliseconds = RemoteDrainMillis)
     var line = ""
     while getMonoTime() < deadline:
       let left = int((deadline - getMonoTime()).inMilliseconds)
@@ -5173,15 +5177,15 @@ static int rq_ho_holds_pcb(int pid, unsigned long long pcb) {
     ## `canBuildLocally` for this request, once per derivation. The builder
     ## is read from the derivation only when the platform does not match.
     if request.drvPath.len == 0:
-      return true   # declined by `decide`, as before
+      return true # declined by `decide`, as before
     if request.drvPath in state.local:
       return state.local[request.drvPath]
     let settings = state.settings
     let drvPath = request.drvPath
     result = canBuildLocally(settings, request.platform, request.features,
       proc (): string =
-        drvBuilder(readRegularFile(realStorePath(drvPath, settings.store),
-          DrvFileLimit)))
+      drvBuilder(readRegularFile(realStorePath(drvPath, settings.store),
+        DrvFileLimit)))
     state.local[request.drvPath] = result
 
   proc answerRemote(state: var HookState; request: TryRequest;

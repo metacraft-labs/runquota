@@ -626,7 +626,8 @@ when defined(posix):
         7
       check runq(daemon.env, ["jobserver", "--", "sh", "-c",
         "kill -TERM $$"]).code == 143
-      check runq(daemon.env, ["jobserver", "--", "no-such-command-rqjs"]).code ==
+      check runq(daemon.env, ["jobserver", "--",
+          "no-such-command-rqjs"]).code ==
         127
       check runq(daemon.env, ["jobserver", "--width", "0", "--",
         "true"]).code == 2
@@ -1455,7 +1456,7 @@ when defined(posix):
       writeFile(dir / "Makefile",
         "all: a b\n" &
         # The second bridge starts while the first command is in front of
-        # the terminal, and its command uses the terminal then.
+          # the terminal, and its command uses the terminal then.
         "a:\n\t@" & rq & " jobserver -- sh -c " &
         "'sleep 1; stty -echo </dev/tty && sleep 2 && echo A$$((1+1))'\n" &
         "b:\n\t@sleep 0.5; " & rq & " jobserver -- sh -c " &
@@ -1528,7 +1529,7 @@ when defined(posix):
         except CatchableError: logText = "(no bridge log)"
         prerequisite false, "cannot read the command's parent: command " &
           $child & (if kill(Pid(child), 0) == 0: " still exists"
-                    else: " is gone") & "; ps: " & psOut.strip() &
+          else: " is gone") & "; ps: " & psOut.strip() &
           "; bridge stderr: " & logText.strip()
       # The bridge's group is orphaned once the subshell has exited (and
       # its shell reaped it).
@@ -1880,7 +1881,8 @@ when defined(posix):
       let mark = daemon.root / "shim.loaded"
       # `-ldl` where `dlsym` still lives in libdl (glibc before 2.34; it is
       # an empty stub after); macOS has `dlsym` in libSystem.
-      let build = execCmdEx(quoteShell(requireTool("cc")) & " -shared -fPIC -o " &
+      let build = execCmdEx(quoteShell(requireTool("cc")) &
+          " -shared -fPIC -o " &
         quoteShell(shim) & " " &
         quoteShell(currentSourcePath().parentDir.parentDir / "support" /
           "delay_sigcont_shim.c") & (when defined(linux): " -ldl" else: ""))
@@ -2158,7 +2160,8 @@ when defined(posix):
       var daemon = startDaemon("rqjsig", 4000)
       defer: daemon.stop()
       let rq = quoteShell(cliPath())
-      for verb in ["jobserver --", "run --", "acquire --cpu 1000 --mem 64MiB --"]:
+      for verb in ["jobserver --", "run --",
+          "acquire --cpu 1000 --mem 64MiB --"]:
         let run = daemon.bashLine(rq & " " & verb &
           " sh -c 'kill -INT $$; echo SURVIVED$((1+1))' & wait", 60)
         checkpoint verb & ": " & run.output

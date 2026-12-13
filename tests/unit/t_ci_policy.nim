@@ -70,7 +70,8 @@ proc buildStore(path: string; marked: bool) =
   doAssert store.insertRun(RunRow(runId: "run", hostId: Host, tool: "t",
     toolVersion: "1", invocationKind: "test", startedAtUnixMillis: 1,
     captureCompleteness: ccComplete, ownerUid: some(ServiceUid),
-    workspaceId: some("agents-ws at /home/alice/ws-ci"), gitBranch: some("agents"),
+    workspaceId: some("agents-ws at /home/alice/ws-ci"), gitBranch: some(
+        "agents"),
     gitCommit: some("0123456789abcdef"), profile: some("release"),
     project: some("reprobuild"), entryPoint: some("ci-tests")))
   doAssert store.insertExecution(ExecutionRow(executionId: "exec",

@@ -187,8 +187,8 @@ when defined(macosx):
     drivers.setLen(0)
     var iter: MachPort = 0
     # Port 0 is ``kIOMainPortDefault`` (``kIOMasterPortDefault``).
-    if ioServiceGetMatchingServices(0, ioServiceMatching("IOBlockStorageDriver"),
-        addr iter) != 0:
+    if ioServiceGetMatchingServices(0, ioServiceMatching(
+        "IOBlockStorageDriver"), addr iter) != 0:
       return false
     defer: discard ioObjectRelease(iter)
     let statsKey = cfString("Statistics")

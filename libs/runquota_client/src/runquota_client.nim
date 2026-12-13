@@ -431,13 +431,13 @@ proc helloOver(connection: LocalConnection; clientName, clientVersion: string;
     processId: pid,
     userId: uid,
     # The namespaces this process runs in, so a daemon in other namespaces
-    # (this client in a container, the daemon on the host) knows that the
-    # uid and pids above are this process's own view and not the daemon's
-    # (`runquota_protocol/client_namespaces`).
-    #
-    # And the minor this client DECODES (`ClientMinorToken`), so a daemon
-    # knows it may add the optional blocks an older client would refuse
-    # (the grant's memory cap, `MemoryCapMinor`).
+      # (this client in a container, the daemon on the host) knows that the
+      # uid and pids above are this process's own view and not the daemon's
+      # (`runquota_protocol/client_namespaces`).
+      #
+      # And the minor this client DECODES (`ClientMinorToken`), so a daemon
+      # knows it may add the optional blocks an older client would refuse
+      # (the grant's memory cap, `MemoryCapMinor`).
     desiredCapabilities: withNamespaceTokens(
       "m1-lease " & clientMinorAnnouncement(), currentNamespaces())
   )
@@ -595,7 +595,7 @@ proc classSocketRefusal(path, className, why: string;
     className & "] (socket-owner, socket-group and socket-mode; " &
     "allowed-users and allowed-groups on Windows)" &
     (if wentToShared: ""
-     else: "; the client does not fall back to the shared socket") &
+      else: "; the client does not fall back to the shared socket") &
     ". Unset " & classEnvVarName & " to run without the class"
 
 template raiseClassRefused(path, className, why: string;
@@ -657,7 +657,7 @@ proc attemptConnect(endpoint: Endpoint;
     let code = result.osError
     when defined(windows):
       result.cause =
-        if code == 5'i32: crcKernelDenied   # ERROR_ACCESS_DENIED
+        if code == 5'i32: crcKernelDenied # ERROR_ACCESS_DENIED
         else: crcNoAnswer
     else:
       result.cause =
@@ -754,7 +754,7 @@ proc connectForClass*(className: string; endpoint = defaultEndpoint();
     raiseClassRefused(classSocketPathFor(endpoint.path, className,
       endpoint.kind, endpoint.rendezvousPath), className, error.msg,
       (if endpoint.kind == endpointUnsupported: crcUnsupportedEndpoint
-       else: crcPathTooLong))
+        else: crcPathTooLong))
   if not classSocketExists(classSocket):
     return fallbackToSharedEndpoint(classSocket.path)
   when defined(posix):
@@ -843,15 +843,15 @@ const
 
 type
   ConnectFailureKind* = enum
-    cfkNone          ## connected: there is no failure
-    cfkAbsent        ## no endpoint at the path (ENOENT, ENOTDIR)
-    cfkRefused       ## the endpoint exists and may not be used (EACCES, EPERM)
-    cfkNotListening  ## a socket file with nothing listening (ECONNREFUSED)
-    cfkUntrusted     ## the endpoint failed the trust checks
-    cfkDenied        ## a daemon answered and refused this client at Hello
-    cfkClassRefused  ## the socket of the class RUNQUOTA_CLASS names refused
-                     ## this process: never run unleased instead
-    cfkOther         ## anything else: a handshake timeout, a transport error
+    cfkNone         ## connected: there is no failure
+    cfkAbsent       ## no endpoint at the path (ENOENT, ENOTDIR)
+    cfkRefused      ## the endpoint exists and may not be used (EACCES, EPERM)
+    cfkNotListening ## a socket file with nothing listening (ECONNREFUSED)
+    cfkUntrusted    ## the endpoint failed the trust checks
+    cfkDenied       ## a daemon answered and refused this client at Hello
+    cfkClassRefused ## the socket of the class RUNQUOTA_CLASS names refused
+                    ## this process: never run unleased instead
+    cfkOther        ## anything else: a handshake timeout, a transport error
 
   ConnectFailure* = object
     ## Why `tryConnectDefault` got no session.
@@ -1110,7 +1110,7 @@ proc failureReason*(failure: ConnectFailure): string =
   ## of the warning and of the strict refusal that names what went wrong.
   result = "cannot use the RunQuota daemon at " &
     (if failure.endpoint.len > 0: failure.endpoint
-     else: "an endpoint that could not be resolved") &
+      else: "an endpoint that could not be resolved") &
     ": " & failure.errorName
   if failure.detail.len > 0:
     result.add " (" & failure.detail & ")"
@@ -1346,7 +1346,8 @@ proc registerSession*(client: var RunQuotaClient; name, version: string;
       if project.len > 0: project else: getEnv(ProjectEnvVar, ""))
     msg.entryPoint = sizingDeclaration(
       if entryPoint.len > 0: entryPoint else: getEnv(EntryPointEnvVar, ""))
-  let requestId = client.requestFrame(rqRegisterSession, encodeRegisterSession(msg), handshakeTimeoutMs())
+  let requestId = client.requestFrame(rqRegisterSession, encodeRegisterSession(
+      msg), handshakeTimeoutMs())
   let frame = client.readResponse(requestId, handshakeTimeoutMs())
   if frame.header.messageKind != rqSessionRegistered:
     client.lastDiagnostic = diagnostic(diagProtocol, "daemon did not register the session")
@@ -1504,7 +1505,7 @@ proc requestLease*(session: var RunQuotaSession;
       session.client[].capabilities.protocolMinor >= DaemonRunMinor,
     expectedMemory: session.client[].expectedForDaemon(request.expectedMemory),
     # An older daemon refuses the whole request over a requester flag it
-    # does not know, so the bit goes only where it is read.
+      # does not know, so the bit goes only where it is read.
     stateDependentPeak: request.stateDependentPeak and
       session.client[].supportsStateDependentPeak()
   )
@@ -1606,7 +1607,7 @@ proc decodeDecisionBatch(session: var RunQuotaSession; frame: RqspFrame): seq[Of
         state: if decision.kind == leaseDecisionGranted: leaseClientGranted else: leaseClientQueued,
         reclaimed: decision.kind == leaseDecisionGranted and decision.reclaimed,
         memoryCap:
-          if decision.kind == leaseDecisionGranted: decision.memoryCap
+      if decision.kind == leaseDecisionGranted: decision.memoryCap
           else: GrantMemoryCap(known: false)
       ),
       queued: decision.kind == leaseDecisionQueued,
@@ -1651,7 +1652,7 @@ type
 
   GrantPollFrame* = object
     kind*: GrantPollKind
-    decisions*: seq[OfferedLease]   ## valid when ``kind == grantPollFrame``.
+    decisions*: seq[OfferedLease] ## valid when ``kind == grantPollFrame``.
     writeDeferred*: bool
       ## ``kind == grantPollTimeout`` only: this attempt had to send a new
       ## GrantNext and could not write ANY of it within the bound -- the
@@ -1692,7 +1693,8 @@ proc pollNextGrantBounded*(session: var RunQuotaSession;
       diagnostic(diagInvalidArgument, "session is not active")
     raise newException(RunQuotaClientError, session.client[].lastDiagnostic.message)
   if timeoutMs <= 0:
-    return GrantPollFrame(kind: grantPollFrame, decisions: session.pollNextGrant())
+    return GrantPollFrame(kind: grantPollFrame,
+        decisions: session.pollNextGrant())
   if session.pendingGrantRequestId == 0'u64:
     let msg = GrantNextMessage(sessionId: session.id)
     var sentId: uint64
@@ -2121,7 +2123,7 @@ proc memoryClampNotice*(clamp: MemoryClamp; granted: uint64;
   "--mem " & formatBinaryBytes(clamp.requested) & " is more than parent " &
     "lease " & parentText &
     (if clamp.clampable: " has free"
-     else: " holds (" & formatBinaryBytes(clamp.bytes) & ")") &
+      else: " holds (" & formatBinaryBytes(clamp.bytes) & ")") &
     "; granted " & formatBinaryBytes(granted)
 
 proc bridgeLeaseFromEnvironment*(): Option[ParentLeaseRef] =
@@ -2214,7 +2216,7 @@ proc offerSubLease*(session: var RunQuotaSession; parent: ParentLeaseRef;
     sessionId: session.id,
     parentLeaseId: parent.id,
     # The run the parent was granted under, to a daemon that reads it. One
-    # below `DaemonRunMinor` knows no runs and refuses trailing bytes.
+      # below `DaemonRunMinor` knows no runs and refuses trailing bytes.
     parentRunId: parent.runId,
     sendParentRunId:
       session.client[].capabilities.protocolMinor >= DaemonRunMinor,
@@ -2903,14 +2905,14 @@ proc finish*(lease: var RunQuotaLease; outcome = succeeded();
     totals: (if carriesTotals: totals else: FinishTotals(known: false)),
     cpuProfile: (if carriesTotals: cpuProfile else: noCpuProfile()),
     sizing: (if not lease.session[].client[].supportsSizing():
-               noFinishSizing()
-             elif not lease.session[].client[].supportsIo():
-               # An older daemon refuses the I/O section's presence bit.
-               (var older = sizing; older.ioProfile = noIoProfile(); older)
-             else: sizing),
+    noFinishSizing()
+  elif not lease.session[].client[].supportsIo():
+    # An older daemon refuses the I/O section's presence bit.
+    (var older = sizing; older.ioProfile = noIoProfile(); older)
+  else: sizing),
     wantExpectedDuration: asks,
     memoryCap: (if capSupported: memoryCap
-                else: FinishMemoryCap(present: false)),
+    else: FinishMemoryCap(present: false)),
     taskId: (if lease.session[].client[].supportsIdentity(): taskId else: "")
   )
   let requestId = lease.session[].client[].requestFrame(rqLeaseFinished,
@@ -3227,7 +3229,7 @@ proc probeEndpoint*(endpoint: Endpoint; withinMs: int): EndpointProbe =
   ## waiting for a daemon to go must not take the second for the first.
   let usual = handshakeTimeoutMs()
   let bound =
-    if usual == 0: max(withinMs, 1)   # `0` is "unbounded"; the caller is not
+    if usual == 0: max(withinMs, 1) # `0` is "unbounded"; the caller is not
     else: clamp(withinMs, 1, usual)
   let started = getMonoTime()
   var connection: LocalConnection

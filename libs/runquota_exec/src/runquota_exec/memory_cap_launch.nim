@@ -324,7 +324,7 @@ proc provenanceText*(grant: GrantMemoryCap): string =
   let at = fromUnix(int64(grant.previousMaxUnixMillis div 1000'u64)).utc
   " (recorded " & at.format("yyyy-MM-dd HH:mm") & " UTC" &
     (if grant.previousMaxSession.len > 0:
-       " by session `" & grant.previousMaxSession & "`" else: "") & ")"
+      " by session `" & grant.previousMaxSession & "`" else: "") & ")"
 
 proc learnedText(grant: GrantMemoryCap): string =
   ## How a `learned` cap was derived. Since 2026-12-10 the daemon computes it
@@ -425,10 +425,12 @@ proc memoryCapReport*(command, commandStatsId: string; grant: GrantMemoryCap;
       # Killed at the kill figure after passing a learned or declared cap.
       let passed =
         if grant.basis == mcbLearned:
-          "  it passed its learned cap of " & formatBinaryBytes(grant.capBytes) &
+          "  it passed its learned cap of " & formatBinaryBytes(
+              grant.capBytes) &
             " first (" & learnedText(grant) & ")"
         else:
-          "  it passed its declared cap of " & formatBinaryBytes(grant.capBytes) &
+          "  it passed its declared cap of " & formatBinaryBytes(
+              grant.capBytes) &
             " first (runquota expect-growth)"
       # Which figure K was: the cap itself (B − H was no larger, so the cap
       # could not only warn), the whole budget (nothing else held memory,
@@ -439,7 +441,7 @@ proc memoryCapReport*(command, commandStatsId: string; grant: GrantMemoryCap;
           "  cap " & formatBinaryBytes(capBytes) & " = its " &
           (if grant.basis == mcbLearned: "learned" else: "declared") &
           " cap (" & (if grant.basis == mcbLearned: learnedText(grant)
-                      else: "runquota expect-growth") & "):\n" &
+            else: "runquota expect-growth") & "):\n" &
           "  other work held the rest of the host budget " &
           formatBinaryBytes(grant.budgetBytes) &
           ", so the cap could not only warn.\n" &
@@ -479,7 +481,7 @@ proc memoryCapReport*(command, commandStatsId: string; grant: GrantMemoryCap;
         (if grant.previousMaxBytes > 0'u64:
           "; the largest successful peak is " &
             formatBinaryBytes(grant.previousMaxBytes)
-         else: "")
+        else: "")
     of mcbRunSize:
       " = " & MemoryCapEnvVar & " for this run"
     of mcbRunLifted:

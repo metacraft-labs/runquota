@@ -68,8 +68,8 @@ type
   ConsentClass* = enum
     ## The two artifacts an export may write: one for the accounts
     ## ``[fleet]`` names, one for the owners who opted in.
-    consentService = "service"   ## service and agent accounts
-    consentPerson = "person"     ## an owner who opted in
+    consentService = "service" ## service and agent accounts
+    consentPerson = "person" ## an owner who opted in
 
   FleetArtifact* = object
     consentClass*: ConsentClass
@@ -1168,7 +1168,7 @@ proc exportSince*(store: ObservationStore; owners: FleetOwners;
       # By the owner's class alone: an interval or an erasure is never
       # inside an interval nor after an erasure.
       byClass[(if e.owner.get in service: consentService
-               else: consentPerson)].add(e)
+        else: consentPerson)].add(e)
       continue
     if erased(erasedBefore, e.owner.get, e.startedAt):
       continue

@@ -143,7 +143,8 @@ suite "cgroup placement rules":
 
   test "a group name cannot leave its directory":
     let root = "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/runquota.slice"
-    let hostile = ["..", ".", "../..", "a/../../b", "/etc", "x/", "cgroup.procs",
+    let hostile = ["..", ".", "../..", "a/../../b", "/etc", "x/",
+      "cgroup.procs",
       "cpu.weight", "reclaimed", "shared", "a\nb", "a\0b", "tab\there",
       "ünïcode", "%2E%2E", "~", "-", "@", "a:b@c-d_e"]
     var seen = initHashSet[string]()
@@ -199,13 +200,13 @@ suite "cgroup placement rules":
         else:
           i += 1
     check escapeGroupName(a) != escapeGroupName(b)
-    check escapeGroupName(c) == c   # 128 plain bytes fit unshortened
+    check escapeGroupName(c) == c # 128 plain bytes fit unshortened
 
   test "cpu.max from a grant":
     check cpuMaxFor(1000) == "100000 100000"
     check cpuMaxFor(2500) == "250000 100000"
     check cpuMaxFor(8000) == "800000 100000"
-    check cpuMaxFor(10) == "1000 100000"     # the kernel's 1 ms minimum
+    check cpuMaxFor(10) == "1000 100000" # the kernel's 1 ms minimum
     check cpuMaxFor(0) == "1000 100000"
 
   test "cap leaves and targets":
@@ -225,14 +226,18 @@ suite "cgroup placement rules":
 
   test "the root":
     const own = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.scope\n"
-    check resolveCgroupRoot("off", own, 1000, hostSwitchOn = true, isLinux = true).state == crsOff
-    check resolveCgroupRoot(" off ", own, 1000, hostSwitchOn = true, isLinux = true).state == crsOff
-    let default = resolveCgroupRoot("", own, 1000, hostSwitchOn = true, isLinux = true)
+    check resolveCgroupRoot("off", own, 1000, hostSwitchOn = true,
+        isLinux = true).state == crsOff
+    check resolveCgroupRoot(" off ", own, 1000, hostSwitchOn = true,
+        isLinux = true).state == crsOff
+    let default = resolveCgroupRoot("", own, 1000, hostSwitchOn = true,
+        isLinux = true)
     check default.state == crsDefault
     check default.path ==
       "/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/runquota.slice"
     # Another uid's manager, a system service, cgroup v1 only: no default.
-    check resolveCgroupRoot("", own, 1001, hostSwitchOn = true, isLinux = true).state == crsUnavailable
+    check resolveCgroupRoot("", own, 1001, hostSwitchOn = true,
+        isLinux = true).state == crsUnavailable
     check resolveCgroupRoot("", "0::/system.slice/ci.service\n", 1000,
       hostSwitchOn = true, isLinux = true).state == crsUnavailable
     check resolveCgroupRoot("", "1:cpu:/x\n", 1000,
@@ -274,10 +279,12 @@ suite "cgroup placement rules":
     for bad in ["/tmp/x", "relative", "/sys/fs/cgroup", "/sys/fs/cgroup/",
                 "/sys/fs/cgroup/../../etc", "/sys/fs/cgroup/a/./b",
                 "/sys/fs/cgroupX/a", "/sys/fs/cgroup/a\nb"]:
-      let resolved = resolveCgroupRoot(bad, own, 1000, hostSwitchOn = true, isLinux = true)
+      let resolved = resolveCgroupRoot(bad, own, 1000, hostSwitchOn = true,
+          isLinux = true)
       check resolved.state == crsUnavailable
       check resolved.reason.startsWith(CgroupRootEnvVar)
-    check resolveCgroupRoot("", own, 1000, hostSwitchOn = true, isLinux = false).state ==
+    check resolveCgroupRoot("", own, 1000, hostSwitchOn = true,
+        isLinux = false).state ==
       crsUnavailable
 
 proc entryOf(record: EnforcementRecord;
@@ -347,7 +354,8 @@ suite "capability records":
           check item["level"].getStr != "enforced"
           check item["gap"].getStr.len > 0
       check "not enforced: priority: " in record.summaryLine
-    check "macOS has no hard CPU cap" in enforcementRecordFor("macos").summaryLine
+    check "macOS has no hard CPU cap" in enforcementRecordFor(
+        "macos").summaryLine
     check "width-cap=enforced" in enforcementRecordFor("windows").summaryLine
     check "no backend for plan9" in enforcementRecordFor("plan9").summaryLine
 
@@ -364,8 +372,8 @@ suite "capability records":
     check off.entries[1].mechanism == emReclaimed
     check off.entries[1].level == elEnforced
     check "below-normal" in off.entries[1].how
-    check off.entries[2].level == elEnforced          # width-cap
-    check off.gaps.len == 2                            # priority, memory-cap
+    check off.entries[2].level == elEnforced # width-cap
+    check off.gaps.len == 2 # priority, memory-cap
     # ON: the lower tiers (idle/below-normal/normal/above-normal, i.e.
     # reclaimed/low/normal/high) are enforced by a Job Object priority class
     # per group and the reclaimed tree is forced all the way to idle; but the
@@ -416,7 +424,8 @@ when defined(linux):
       if not niceRoomFrom(launcherNice):
         skipBecause(noNiceRoomReason(launcherNice))
       else:
-        let parts = launchAndReport(CgroupTarget(), ReclaimedNiceIncrement).split('|')
+        let parts = launchAndReport(CgroupTarget(),
+            ReclaimedNiceIncrement).split('|')
         check parts[0] == ""
         check parts[1] == ""
         check childNice(parts[2]) == nicedBy(ReclaimedNiceIncrement)
@@ -435,7 +444,7 @@ when defined(linux):
         check parts[0] == target.leafPath
         check parts[1] == ""
         let report = parts[2].splitWhitespace()
-        checkNice(childNice(parts[2]), launcherNice)   # placed: no fallback nice
+        checkNice(childNice(parts[2]), launcherNice) # placed: no fallback nice
         check report[1] == target.leafPath[CgroupMountPoint.len .. ^1]
         check not dirExists(target.leafPath)
         check not dirExists(target.dirPath)

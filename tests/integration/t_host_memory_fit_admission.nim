@@ -315,7 +315,8 @@ when defined(linux):
       writeMeminfo(procRoot, 64'u64 * GiB, 30'u64 * GiB)
       let samplesBefore = client.pressure()["samples"].getInt
       let decisions = session.offerCandidates([
-        toCandidate(20, resourceRequest("a", milliCpu(1000), bytes(16'u64 * GiB))),
+        toCandidate(20, resourceRequest("a", milliCpu(1000), bytes(16'u64 *
+            GiB))),
         toCandidate(21, resourceRequest("b", milliCpu(1000), bytes(16'u64 * GiB)))])
       check decisions.len == 2
       var grantedCount = 0

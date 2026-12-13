@@ -394,7 +394,8 @@ proc redactPathsIn*(value: string; includeRelative: bool;
     i = j
 
 proc columnCategory*(table, column: string;
-                     active: set[RedactionCategory]): Option[RedactionCategory] =
+                     active: set[RedactionCategory]): Option[
+                         RedactionCategory] =
   ## The wholesale category for one column, if the policy activated it.
   for entry in spineColumnCategories:
     if entry[0] == table and entry[1] == column and entry[2] in active:

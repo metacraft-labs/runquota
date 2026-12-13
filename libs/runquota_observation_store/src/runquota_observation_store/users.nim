@@ -102,7 +102,7 @@ proc readUsers*(store: ObservationStore): seq[UserRow] =
       name: if row[3].isNullField: none(string) else: some(decodeText(row[3])),
       firstSeenAtUnixMillis: parseBiggestInt(row[4]),
       nameUpdatedAtUnixMillis:
-        if row[5].isNullField: none(int64) else: some(parseBiggestInt(row[5]))))
+      if row[5].isNullField: none(int64) else: some(parseBiggestInt(row[5]))))
 
 proc userRow*(store: ObservationStore; ownerUid: int64): Option[UserRow] =
   ## The row for ``ownerUid``, if there is one.

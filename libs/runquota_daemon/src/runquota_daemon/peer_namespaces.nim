@@ -68,9 +68,9 @@ import runquota_protocol
 type
   NamespaceEvidence* = enum
     ## What the kernel showed about one of the peer's namespaces.
-    neUnknown  ## could not be read: no evidence either way
-    neSame     ## the peer shares the daemon's namespace
-    neForeign  ## the peer is in a namespace nested below the daemon's
+    neUnknown ## could not be read: no evidence either way
+    neSame    ## the peer shares the daemon's namespace
+    neForeign ## the peer is in a namespace nested below the daemon's
 
   NamespaceIdentity* = object
     ## A namespace as nsfs names it: the device and inode a `stat` of a

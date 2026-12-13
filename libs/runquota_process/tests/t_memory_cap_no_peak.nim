@@ -20,7 +20,8 @@ when defined(linux):
   import cgroup_test_root
 
 when defined(linux):
-  var MAP_ANONYMOUS_FLAG {.importc: "MAP_ANONYMOUS", header: "<sys/mman.h>".}: cint
+  var MAP_ANONYMOUS_FLAG {.importc: "MAP_ANONYMOUS",
+      header: "<sys/mman.h>".}: cint
 
   if paramCount() >= 2 and paramStr(1) == "--alloc":
     let size = parseInt(paramStr(2)) * 1024 * 1024
@@ -53,7 +54,8 @@ when defined(linux):
         check child.info.memoryCapApplied
         let completion = child.waitForCompletion(30_000)
         child.close()
-        checkpoint "exit " & $completion.exitCode & " signal " & $completion.signal & " " & completion.stderr
+        checkpoint "exit " & $completion.exitCode & " signal " &
+            $completion.signal & " " & completion.stderr
         check completion.signaled
         check completion.memoryCapMeasured
         check completion.capKilled

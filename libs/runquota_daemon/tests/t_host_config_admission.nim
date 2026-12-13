@@ -132,7 +132,8 @@ suite "the [admission] table":
     check parseDurationMillis("120s", millis) and millis == 120_000
     check parseDurationMillis("2m", millis) and millis == 120_000
     check parseDurationMillis("0s", millis) and millis == 0
-    for bad in ["", "s", "120", "1.5s", "-1s", "12h", "1 s", "9999999999999999999s"]:
+    for bad in ["", "s", "120", "1.5s", "-1s", "12h", "1 s",
+        "9999999999999999999s"]:
       check not parseDurationMillis(bad, millis)
     check parsed("[admission]\nmax-wait = \"0s\"\n").admissionMaxWaitMillis ==
       some(0'i64)
@@ -160,7 +161,8 @@ suite "the [admission] table":
         # `oversubscription` is a key (a quoted fraction) since classes
         # and the oversubscription target were added.
         ("[admission]\noversubscription = 0\n", "double-quoted"),
-        ("[admission]\noversubmission = \"0\"\n", "unknown key `oversubmission`"),
+        ("[admission]\noversubmission = \"0\"\n",
+            "unknown key `oversubmission`"),
         ("[admissions]\n", "unknown table")]:
       let message = refusal(text)
       check needle in message
@@ -293,9 +295,11 @@ suite "[enforcement] cgroups":
     check parseHostConfig("", "test.toml").enforcementCgroups.isNone
     check parseHostConfig("", "test.toml").enforcementCgroups.get(false) == false
     for (text, needle) in [
-        ("[enforcement]\ncgroups = \"yes\"\n", "cgroups must be \"on\" or \"off\""),
+        ("[enforcement]\ncgroups = \"yes\"\n",
+            "cgroups must be \"on\" or \"off\""),
         ("[enforcement]\ncgroups = on\n", "double-quoted"),
-        ("[enforcement]\ncpu = \"on\"\n", "unknown key `cpu` in [enforcement]")]:
+        ("[enforcement]\ncpu = \"on\"\n",
+            "unknown key `cpu` in [enforcement]")]:
       let message = refusal(text)
       check needle in message
       if needle notin message:
@@ -335,7 +339,8 @@ suite "[enforcement] job-priority":
         ("[enforcement]\njob-priority = \"yes\"\n",
          "job-priority must be \"on\" or \"off\""),
         ("[enforcement]\njob-priority = on\n", "double-quoted"),
-        ("[enforcement]\nweight = \"on\"\n", "unknown key `weight` in [enforcement]")]:
+        ("[enforcement]\nweight = \"on\"\n",
+            "unknown key `weight` in [enforcement]")]:
       let message = refusal(text)
       check needle in message
       if needle notin message:
@@ -378,7 +383,8 @@ suite "[enforcement] qos":
     for (text, needle) in [
         ("[enforcement]\nqos = \"yes\"\n", "qos must be \"on\" or \"off\""),
         ("[enforcement]\nqos = on\n", "double-quoted"),
-        ("[enforcement]\nweight = \"on\"\n", "unknown key `weight` in [enforcement]")]:
+        ("[enforcement]\nweight = \"on\"\n",
+            "unknown key `weight` in [enforcement]")]:
       let message = refusal(text)
       check needle in message
       if needle notin message:
@@ -396,13 +402,13 @@ suite "[enforcement] qos":
     let root = scratch("enforcement-qos-reader")
     let path = root / "runquotad.toml"
     var problem = "stale"
-    check enforcementQosOn(problem, path) == false      # no file: off
+    check enforcementQosOn(problem, path) == false # no file: off
     check problem == ""
     writeFile(path, "[enforcement]\nqos = \"on\"\n")
     check enforcementQosOn(problem, path) == true
     check problem == ""
     writeFile(path, "[enforcement]\nqos = \"maybe\"\n")
-    check enforcementQosOn(problem, path) == false      # refused: off, says why
+    check enforcementQosOn(problem, path) == false # refused: off, says why
     check "qos must be" in problem
 
   test "runquota config set writes it and refuses anything but on or off":

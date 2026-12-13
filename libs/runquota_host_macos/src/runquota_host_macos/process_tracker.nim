@@ -166,7 +166,7 @@ when defined(macosx):
       if next in tracker.present:
         continue
       if not tracker.watch(next):
-        continue          # gone already (ESRCH): not a member
+        continue # gone already (ESRCH): not a member
       var start, footprint, lifetimeMax: uint64
       var identity: MacosTreeMember
       if not startOf(next, start, footprint, lifetimeMax) or

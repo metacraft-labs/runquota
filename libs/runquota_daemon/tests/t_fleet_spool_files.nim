@@ -65,7 +65,7 @@ when defined(posix):
       var aside = ""
       check prepareFleetSpool(spool, aside) == ""
       check aside.len > 0 and aside.startsWith(spool & ".set-aside-")
-      check symlinkExists(aside)           # the link moved, as a link
+      check symlinkExists(aside) # the link moved, as a link
       check not symlinkExists(spool)
       check dirExists(spool)
       check modeOf(spool) == DirOnly

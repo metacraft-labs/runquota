@@ -30,9 +30,9 @@ when defined(posix):
 
   type
     LockState* = enum
-      lockMissing  ## No file at the lock path.
-      lockFree     ## The file exists and nobody holds an exclusive lock.
-      lockHeld     ## A process holds an exclusive lock on it.
+      lockMissing ## No file at the lock path.
+      lockFree    ## The file exists and nobody holds an exclusive lock.
+      lockHeld    ## A process holds an exclusive lock on it.
       lockUnreadable
 
   const
@@ -49,7 +49,8 @@ when defined(posix):
   var ONoFollow {.importc: "O_NOFOLLOW", header: "<fcntl.h>".}: cint
     ## Not exported by `std/posix`.
 
-  const IsolationKeys* = ["RUNQUOTA_ENDPOINT_SCOPE", "RUNQUOTA_ENDPOINT_OWNER_UID",
+  const IsolationKeys* = ["RUNQUOTA_ENDPOINT_SCOPE",
+    "RUNQUOTA_ENDPOINT_OWNER_UID",
     "RUNQUOTA_ENDPOINT_GROUP", "RUNQUOTA_SOCKET", "RUNQUOTA_USER_ENDPOINT_DIR",
     "RUNQUOTA_EXIT_WITH_PARENT", "RUNQUOTA_EXIT_WITH_PARENT_PID",
     "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES", "RUNQUOTA_PARENT_LEASE",
@@ -177,7 +178,8 @@ when defined(posix):
     ## has not bound yet outlives the failure. A helper that starts a daemon
     ## and waits for it before handing it back cannot do that -- its caller's
     ## `defer` does not exist yet -- and must use `launchOwned` instead.
-    startProcess(daemonPath(), env = env, args = daemonArgs(root, socket, extra),
+    startProcess(daemonPath(), env = env, args = daemonArgs(root, socket,
+        extra),
       options = {poStdErrToStdOut})
 
   proc awaitSocket*(daemon: Process; socket: string;
@@ -243,7 +245,7 @@ when defined(posix):
       discard
 
   proc cli*(env: StringTableRef; args: openArray[string] = ["status", "--json"]):
-      tuple[code: int, output: string] =
+      tuple[code: int; output: string] =
     ## The real `runquota` CLI, with the given environment.
     var process = startProcess(cliPath(), env = env, args = args,
       options = {poStdErrToStdOut})

@@ -285,7 +285,7 @@ when defined(linux):
       let before = cpuNs()
       spinChunk(x)
       result = max(result, cpuNs() - before)
-    if (x and 1) == 2: echo x   # keep the work
+    if (x and 1) == 2: echo x # keep the work
 
   const
     MaxTickNs = 10_000_000'i64
@@ -310,7 +310,7 @@ when defined(linux):
 
   type
     BurnerRecord = object
-      value: int64        ## CPU ns (burn-until) or end ns (burn-work)
+      value: int64 ## CPU ns (burn-until) or end ns (burn-work)
       cgroup: string
       nice: int
 
@@ -427,7 +427,8 @@ when defined(linux):
         let lowCpu = sumOf(lows)
         let highCpu = sumOf(highs)
         echo "over " & $WindowSeconds & " s on CPUs " & $cpus & ": low tool (" &
-          $spawned & " processes) " & formatFloat(seconds(lowCpu), ffDecimal, 2) &
+          $spawned & " processes) " & formatFloat(seconds(lowCpu), ffDecimal,
+              2) &
           " CPU-s, high build (2 processes) " &
           formatFloat(seconds(highCpu), ffDecimal, 2) & " CPU-s"
         let lowLeaf = relativeCgroup(testRoot / groupDirName(lowGroup) /
@@ -575,7 +576,7 @@ when defined(linux):
           $burnerShares & "; reclaimed cpu.weight per round " &
           $reclaimedWeights & ", cpu.idle per round " &
           (if kernelOffersCpuIdle: $reclaimedIdles
-           else: "(this kernel has no cpu.idle)")
+            else: "(this kernel has no cpu.idle)")
         check slowdown < SlowdownBound
         burnerSession.closeSession()
 
@@ -608,7 +609,7 @@ when defined(linux):
         let (jsonCode, jsonText) = cli(env, ["status", "--json"])
         check jsonCode == 0
         let parsed = parseJson(jsonText)
-        check parsed.hasKey("session_groups")   # the daemon's part is kept
+        check parsed.hasKey("session_groups") # the daemon's part is kept
         let record = parsed["enforcement"]
         check record["os"].getStr == "linux"
         check record["placement"].getStr == "on"
@@ -674,7 +675,8 @@ when defined(linux):
             "rq-test-cap-" & groupTag), args).finish()
           check code == 0
           if capped:
-            check "cgroup " & testRoot / groupDirName("rq-test-cap-" & groupTag) /
+            check "cgroup " & testRoot / groupDirName("rq-test-cap-" &
+                groupTag) /
               CapLeafPrefix in text
             check "not enforced" notin text
           used[i] = sumOf(records(dir, "c" & $i))

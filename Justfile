@@ -55,6 +55,7 @@ lint:
     bash scripts/check_recipe_test_discovery.sh 2>&1 | tee -a test-logs/lint.log
     bash scripts/check_recipe_schedule.sh 2>&1 | tee -a test-logs/lint.log
     bash scripts/check_private_references.sh 2>&1 | tee -a test-logs/lint.log
+    bash tests/test_format_sources.sh 2>&1 | tee -a test-logs/lint.log
 
 format:
     bash scripts/format_sources.sh

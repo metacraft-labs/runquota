@@ -25,7 +25,7 @@ import runquota_core
 import runquota_host_linux
 
 when defined(linux):
-  let ticks = 100'u64  # USER_HZ on every Linux the launcher supports
+  let ticks = 100'u64 # USER_HZ on every Linux the launcher supports
 
   proc statLine(pid: int; ppid: int; blkioTicks: uint64): string =
     ## A `/proc/<pid>/stat` line with 52 fields, shaped as Linux 6.x prints
@@ -34,10 +34,10 @@ when defined(linux):
     for n in 5 .. 52:
       fields.add(
         case n
-        of 14: "200"                     # utime
-        of 15: "100"                     # stime
-        of 20: "1"                       # threads
-        of 24: "256"                     # rss pages
+        of 14: "200" # utime
+        of 15: "100" # stime
+        of 20: "1" # threads
+        of 24: "256" # rss pages
         of 26, 27, 28, 29, 30: "18446744073709551615"
         of 42: $blkioTicks
         of 45, 46, 47, 48, 49, 50, 51: "18446744073709551614"

@@ -66,7 +66,7 @@ when defined(posix):
       "pressure-floor = \"2000\"\n" &
       "pressure-max-hold = \"" & $MaxHoldMillis & "ms\"\n" &
       # ONE timer grant per interval, so the cases below can tell the bound
-      # (the default lets one per 8 CPU slots, at least 2).
+        # (the default lets one per 8 CPU slots, at least 2).
       "pressure-hold-grants = \"1\"\n")
     writePsi(root / "cpu-pressure", 0.0, 0.0)
     writePsi(root / "io-pressure", 0.0, 0.0)
@@ -74,9 +74,9 @@ when defined(posix):
       daemonArgs(root, socket,
         ["--cpu-milli", $BudgetMilli, "--memory-bytes", $(64'u64 * GiB),
          # Enough IO slots that the ledger never decides these cases: the
-         # gate is what is under test.
-         "--io-slots", "8",
-         "--measurement", "io-pressure=" & (if ioMeasured: "on" else: "off")]))
+           # gate is what is under test.
+          "--io-slots", "8",
+          "--measurement", "io-pressure=" & (if ioMeasured: "on" else: "off")]))
 
   proc useDaemon(socket: string) =
     putEnv("RUNQUOTA_ENDPOINT_SCOPE", "private")

@@ -220,11 +220,11 @@ when defined(windows):
       var lease = session.requestLeaseWaiting(ranged(2000, 8000),
         pollMillis = 100, maxPolls = 100,
         whileQueued = proc (queuedMillis: int64) =
-          if not held:
-            held = true
-            closedWhileHeld = daemon.gateClosed()
-            loweredAt = getMonoTime()
-            writePressure(root, 1.0))
+        if not held:
+          held = true
+          closedWhileHeld = daemon.gateClosed()
+          loweredAt = getMonoTime()
+          writePressure(root, 1.0))
       let releasedAfter = (getMonoTime() - loweredAt).inMilliseconds
       checkpoint "granted " & $releasedAfter & " ms after the pressure fell"
       check held

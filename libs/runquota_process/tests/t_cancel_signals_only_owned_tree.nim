@@ -124,15 +124,15 @@ when defined(posix):
         var child = launchProcess(commandSpec([sleepExe, "30"],
           stdio = inheritStdio, createProcessGroup = false))
         if child.processGroupId != int(getpgrp()):
-          return 10   # the premise: the child shares the launcher's group
+          return 10 # the premise: the child shares the launcher's group
         let started = epochTime()
         let completion = child.waitForCompletion(timeout = 200)
         if epochTime() - started > 10.0:
-          return 11   # the command was not ended
+          return 11 # the command was not ended
         if not completion.timedOut:
           return 12
         if not alive(sibling):
-          return 13   # the sibling in the launcher's group was signalled
+          return 13 # the sibling in the launcher's group was signalled
         child.close()
         0)
       check exited
@@ -150,7 +150,7 @@ when defined(posix):
         while waitpid(Pid(child.pid), status, 0) < 0 and errno == EINTR:
           discard
         if not WIFSIGNALED(status) or WTERMSIG(status) != SIGKILL:
-          return 11   # the command was not the one killed
+          return 11 # the command was not the one killed
         if not alive(sibling):
           return 13
         child.close()
@@ -178,7 +178,7 @@ when defined(posix):
         discard child.waitForCompletion(timeout = 200)
         if not endsWithin(grandchild, 3000):
           discard kill(grandchild, SIGKILL)
-          return 12   # the group the launch made was not signalled
+          return 12 # the group the launch made was not signalled
         if not alive(sibling):
           return 13
         child.close()
@@ -218,7 +218,7 @@ when defined(linux):
             launcherPid = int(getpid()), capSequence = 1)
           var child = launchProcess(spec)
           if child.info.cgroupPath.len == 0:
-            return 20   # not placed: the premise does not hold
+            return 20 # not placed: the premise does not hold
           if not child.cgroupTarget.isCapLeaf:
             return 21
           let descendant = waitForPid(marker)
@@ -231,7 +231,7 @@ when defined(linux):
             discard
           if not endsWithin(descendant, 3000):
             discard kill(descendant, SIGKILL)
-            return 12   # the leaf was not killed
+            return 12 # the leaf was not killed
           if not alive(sibling):
             return 13
           child.close()

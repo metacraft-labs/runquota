@@ -32,8 +32,8 @@ const
   MiB = 1'u64 shl 20
   GiB = 1'u64 shl 30
   Budget = 64'u64 * GiB
-  NoOpPeak = 23'u64 * MiB + 307'u64 * 1024'u64   # 23.3 MiB
-  RealPeak = 20'u64 * NoOpPeak                    # what the next cold run needs
+  NoOpPeak = 23'u64 * MiB + 307'u64 * 1024'u64 # 23.3 MiB
+  RealPeak = 20'u64 * NoOpPeak                 # what the next cold run needs
 
 proc measuredSuccess(treePeak: uint64): LeaseFinishedMessage =
   LeaseFinishedMessage(finish: succeeded(), peakMemoryBytes: treePeak,
@@ -58,7 +58,8 @@ suite "a learned cap from a run that did no work":
   test "after enough finishes the cap is learned, and never below the floor":
     var row: LearnedEstimateRow
     for i in 1 .. int(MinLearnedCapFinishes):
-      check learnFromFinish(row, measuredSuccess(NoOpPeak), NoOpPeak, 0'u64, uint64(i))
+      check learnFromFinish(row, measuredSuccess(NoOpPeak), NoOpPeak, 0'u64,
+          uint64(i))
     let cap = capAfter(row)
     checkpoint "cap " & $cap.capBytes & " basis " & $cap.basis
     check cap.basis == mcbLearned
@@ -68,15 +69,16 @@ suite "a learned cap from a run that did no work":
   test "a command with a large corroborated peak still gets f × that peak":
     var row: LearnedEstimateRow
     for i in 1 .. int(MinLearnedCapFinishes):
-      check learnFromFinish(row, measuredSuccess(3'u64 * GiB), 3'u64 * GiB, 0'u64, uint64(i))
+      check learnFromFinish(row, measuredSuccess(3'u64 * GiB), 3'u64 * GiB,
+          0'u64, uint64(i))
     let cap = capAfter(row)
     check cap.basis == mcbLearned
     check cap.capBytes == 6'u64 * GiB
 
 suite "a command whose peak depends on state outside it":
   const
-    CargoNoOp = 25'u64 * MiB + 410'u64 * 1024'u64   # 25.4 MiB
-    CargoCold = 1331'u64 * MiB                     # 1.3 GiB
+    CargoNoOp = 25'u64 * MiB + 410'u64 * 1024'u64         # 25.4 MiB
+    CargoCold = 1331'u64 * MiB                            # 1.3 GiB
 
   proc noOpRow(): LearnedEstimateRow =
     for i in 1 .. int(MinLearnedCapFinishes):

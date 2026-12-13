@@ -138,7 +138,7 @@ when defined(linux) or defined(macosx):
       processCount = 1'u32)
     lease.release()
 
-  proc executionsWithTheirRun(dbPath: string): tuple[executions: int,
+  proc executionsWithTheirRun(dbPath: string): tuple[executions: int;
       withRun: int] =
     ## How many executions the store holds, and how many name a run that
     ## has its `runs` row.

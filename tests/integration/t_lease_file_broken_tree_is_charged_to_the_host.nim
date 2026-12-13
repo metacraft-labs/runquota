@@ -62,12 +62,12 @@ when defined(posix):
       setFilePermissions(scene.endpointDir,
         {fpUserRead, fpUserWrite, fpUserExec})
       var file = createLeaseFile(scene.leaseFilePath, 0x5151'u64, [
-        record(1, 1, 2000, pid),   # its own parent
-        record(2, 3, 1000, pid),   # a cycle ...
-        record(3, 2, 1000, pid),   # ... of two
-        record(4, 99, 1000, pid),  # a parent not in the file
-        record(5, 0, 1000, pid),   # a well-formed root
-        record(6, 5, 500, pid)],   # and its sub-lease
+        record(1, 1, 2000, pid),  # its own parent
+        record(2, 3, 1000, pid),  # a cycle ...
+        record(3, 2, 1000, pid),  # ... of two
+        record(4, 99, 1000, pid), # a parent not in the file
+        record(5, 0, 1000, pid),  # a well-formed root
+        record(6, 5, 500, pid)],  # and its sub-lease
         slotCount = 16)
       prerequisite file.state == lfsOpen,
         "the hand-built lease file was not written: " & file.reason
@@ -113,7 +113,7 @@ when defined(posix):
       setFilePermissions(scene.endpointDir,
         {fpUserRead, fpUserWrite, fpUserExec})
       var file = createLeaseFile(scene.leaseFilePath, 0x5151'u64, [
-        record(11, 99, 4000, pid),  # its parent is not in the file
+        record(11, 99, 4000, pid), # its parent is not in the file
         record(12, 11, 4000, pid),
         record(13, 12, 4000, pid)],
         slotCount = 16)

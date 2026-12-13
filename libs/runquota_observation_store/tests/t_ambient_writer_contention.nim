@@ -74,9 +74,11 @@ suite "ambient writer contention":
       let ticksWhileBlocked = ambientSamplerTicks() - before
       let timingAfter = ambientSamplerTiming()
       let windowMillis = (getMonoTime() - windowStarted).inMilliseconds
-      echo "  capacity=", capacity, " ticksDuringBlockedFlush=", ticksWhileBlocked,
+      echo "  capacity=", capacity, " ticksDuringBlockedFlush=",
+          ticksWhileBlocked,
         " windowMillis=", windowMillis,
-        " hostReadNanos=", timingAfter.hostReadNanos - timingBefore.hostReadNanos,
+        " hostReadNanos=", timingAfter.hostReadNanos -
+            timingBefore.hostReadNanos,
         " maxHostReadNanos=", timingAfter.maxHostReadNanos,
         " timerFallbacks=", timingAfter.timerFallbacks
       check ticksWhileBlocked >= 10

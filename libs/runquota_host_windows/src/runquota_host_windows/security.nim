@@ -68,7 +68,7 @@ when defined(windows):
     NoSuchPathError* = 3
 
     ReadControl = 0x00020000'i32
-    FileObjectType = 1'i32              # SE_FILE_OBJECT
+    FileObjectType = 1'i32 # SE_FILE_OBJECT
     KernelObjectType = 6'i32
       ## SE_OBJECT_TYPE's SE_KERNEL_OBJECT (accctrl.h; Microsoft Learn,
       ## "SE_OBJECT_TYPE enumeration": SE_UNKNOWN_OBJECT_TYPE=0,

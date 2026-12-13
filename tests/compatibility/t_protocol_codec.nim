@@ -437,7 +437,8 @@ suite "RQSP protocol and codec":
 
     for decision in RetirementDecision:
       let answer = DaemonRetirementMessage(decision: decision,
-        daemonProcessId: 4242'u64, daemonImageDigest: "sha256:" & repeat('b', 64),
+        daemonProcessId: 4242'u64, daemonImageDigest: "sha256:" & repeat('b',
+            64),
         otherConnections: 3'u32, detail: "exits once its 3 other client " &
           "connection(s) close")
       var decodedAnswer: DaemonRetirementMessage

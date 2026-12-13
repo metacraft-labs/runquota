@@ -76,7 +76,8 @@
 ##   the "kernel reported a zero capacity" branch, are unreachable from a
 ##   test that is not allowed to mock the kernel.
 
-import std/[algorithm, atomics, cpuinfo, json, monotimes, os, osproc, strutils, times, unittest]
+import std/[algorithm, atomics, cpuinfo, json, monotimes, os, osproc, strutils,
+    times, unittest]
 import runquota_observation_store/ids
 
 when defined(windows):
@@ -499,8 +500,10 @@ suite "host_load_reading_invariants":
         "after": capacityEndpointJson(after, afterEvidence),
         "wallDeltaMillis": after.atUnixMillis - before.atUnixMillis,
         "totalDeltaMillis": after.cpuTotalMillis - before.cpuTotalMillis,
-        "monoEndpointLowerNs": afterEvidence.monoOpenedNs - beforeEvidence.monoClosedNs,
-        "monoEndpointUpperNs": afterEvidence.monoClosedNs - beforeEvidence.monoOpenedNs})
+        "monoEndpointLowerNs": afterEvidence.monoOpenedNs -
+            beforeEvidence.monoClosedNs,
+        "monoEndpointUpperNs": afterEvidence.monoClosedNs -
+            beforeEvidence.monoOpenedNs})
       # A span whose endpoint could not be pinned to a counter update is
       # a MACHINE that stopped reporting, not a tolerance to widen: it is
       # counted and asserted to be zero rather than skipped.

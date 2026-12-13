@@ -144,7 +144,7 @@ when defined(posix):
     prerequisite listen(SocketHandle(result), 8) == 0
 
   proc runWithClass(env: StringTableRef; className: string):
-      tuple[code: int, output: string] =
+      tuple[code: int; output: string] =
     ## `runquota run -- true` with `RUNQUOTA_CLASS` set.
     let local = newStringTable(modeCaseSensitive)
     for key, value in env: local[key] = value
@@ -152,7 +152,7 @@ when defined(posix):
     local["RUNQUOTA_HANDSHAKE_TIMEOUT_MS"] = "1500"
     cli(local, ["run", "--", trueCommand()])
 
-  template refused(run: tuple[code: int, output: string]; className: string;
+  template refused(run: tuple[code: int; output: string]; className: string;
                    socket: string) =
     ## A template, not a proc: `check` must expand in the test's own body,
     ## or a failed check prints beside an `[OK]` and fails only through the
@@ -283,7 +283,8 @@ when defined(posix):
         # sockets nor named pipes): not an invalid class, and its hint must
         # not tell the user to name a valid one.
         try:
-          var client = connectForClass("ci", Endpoint(kind: endpointUnsupported),
+          var client = connectForClass("ci", Endpoint(
+              kind: endpointUnsupported),
             "rqcr")
           client.close()
           check false

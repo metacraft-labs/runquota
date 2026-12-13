@@ -46,14 +46,14 @@ proc testDaemon(root: string; memory: uint64): RunQuotaDaemon =
     estimateQueueCapacity: 8,
     observationDbPath: root / "observations.db",
     # NOT THE HOST'S MEMORY. The default pressure source is the host, and
-    # with it `possible` also refuses a memory-heavy request larger than the
-    # HOST's total memory plus the floor (the fit rule, `hostFitRuleApplies`).
-    # This file is about the learned estimate capped at the configured
-    # budget, so the answer must not depend on the machine running it: on a
-    # 7 GiB runner an 8 GB budget is otherwise "impossible" and the cases
-    # fail for a reason they do not test. The host-memory refusal has tests
-    # of its own (`tests/integration/t_host_memory_fit_admission`, "a request
-    # that can never fit host memory is refused when offered").
+      # with it `possible` also refuses a memory-heavy request larger than the
+      # HOST's total memory plus the floor (the fit rule, `hostFitRuleApplies`).
+      # This file is about the learned estimate capped at the configured
+      # budget, so the answer must not depend on the machine running it: on a
+      # 7 GiB runner an 8 GB budget is otherwise "impossible" and the cases
+      # fail for a reason they do not test. The host-memory refusal has tests
+      # of its own (`tests/integration/t_host_memory_fit_admission`, "a request
+      # that can never fit host memory is refused when offered").
     pressureSource: pressureSourceUnavailable)
   initDaemon(config)
 
@@ -79,7 +79,7 @@ suite "learned estimates are capped at the machine memory budget":
     var daemon = testDaemon(root, Budget)
     let session = SessionRow(id: sessionId(7'u64), name: "reprobuild action")
     daemon.seedLearned(session, "repro provider compile edge",
-      30_000_000_000'u64)  # ~28 GiB learned against an 8 GB budget
+      30_000_000_000'u64) # ~28 GiB learned against an 8 GB budget
     let requested = resourceVector(milliCpu(1000), bytes(134_217_728'u64))
     let effective = daemon.effectiveResources(session.id,
       "repro provider compile edge", requested, ClientEstimate())

@@ -243,8 +243,8 @@ when leaseFileSupported:
       let path = dir / "leases"
       var file = createLeaseFile(path, 7, [], slotCount = 4)
       var old = sampleRecord(9)
-      old.originRunId = 0xFFFF'u64   # not written in version 1
-      old.parentLeaseId = 2          # not written in version 1
+      old.originRunId = 0xFFFF'u64 # not written in version 1
+      old.parentLeaseId = 2 # not written in version 1
       old.recordVersion = 1
       let slot = file.takeSlot(9)
       file.commitSlot(slot, old)

@@ -147,8 +147,8 @@ proc registryTables*(): seq[HubTable] =
       col("rows_erased_on_arrival", "Map(String, Int64)")],
       engine: "MergeTree ORDER BY (fleet_name, received_at_unix_millis)"),
     # Consent and erasure (revision 5, `consent`): the hosts' intervals as
-    # shipped, the latest state of each; and the tombstones, one per
-    # erasure, which every later ingest obeys.
+      # shipped, the latest state of each; and the tombstones, one per
+      # erasure, which every later ingest obeys.
     HubTable(name: "owner_consent", columns: @[col("host_id", "String"),
       col("owner_uid", "Int64"), col("opened_at_unix_millis", "Int64"),
       col("closed_at_unix_millis", "Nullable(Int64)"),

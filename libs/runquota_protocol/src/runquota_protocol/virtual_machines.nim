@@ -201,7 +201,8 @@ proc encodeMachineLinked*(msg: MachineLinkedMessage): string =
   w.writeDiagnostic(msg.diagnostic)
   w.data
 
-proc decodeMachineLinked*(payload: string; msg: var MachineLinkedMessage): bool =
+proc decodeMachineLinked*(payload: string;
+    msg: var MachineLinkedMessage): bool =
   var r = reader(payload)
   var decoded: MachineLinkedMessage
   if not r.readBool(decoded.accepted): return false
@@ -223,7 +224,8 @@ proc encodeMachineReport*(msg: MachineReportMessage): string =
   w.writeU32(if msg.pressurePresent: msg.cpuSomePermille else: 0'u32)
   w.data
 
-proc decodeMachineReport*(payload: string; msg: var MachineReportMessage): bool =
+proc decodeMachineReport*(payload: string;
+    msg: var MachineReportMessage): bool =
   ## Structural. Reserved flag bits are ignored, so a later guest can add a
   ## figure an older host reads as absent.
   var r = reader(payload)

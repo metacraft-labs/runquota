@@ -58,9 +58,9 @@ proc finishWith*(lease: var RunQuotaLease; outcome: LeaseFinish;
   lease.finish(outcome = outcome, peakMemoryBytes = peakBytes,
     processCount = 1'u32,
     totals = (if maxRssBytes > 0'u64:
-                FinishTotals(known: true, maxRssBytes: maxRssBytes,
-                  durationMillis: 10'u64)
-              else: FinishTotals(known: false)),
+    FinishTotals(known: true, maxRssBytes: maxRssBytes,
+      durationMillis: 10'u64)
+  else: FinishTotals(known: false)),
     memoryCap = capBlock)
   lease.release()
 
@@ -132,7 +132,7 @@ when defined(posix):
     except CatchableError: discard
 
   proc rqmCli*(daemon: RqmDaemon; args: openArray[string]):
-      tuple[code: int, output: string] =
+      tuple[code: int; output: string] =
     ## The real `runquota` CLI against this daemon.
     cli(privateEnv(daemon.socket), args)
 
@@ -212,6 +212,6 @@ elif defined(windows):
     putEnv("RUNQUOTA_SOCKET", result.socket)
 
   proc rqmCli*(daemon: RqmDaemon; args: openArray[string]):
-      tuple[code: int, output: string] =
+      tuple[code: int; output: string] =
     ## The real `runquota` CLI against this daemon.
     runq(daemon.env, args)

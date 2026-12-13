@@ -71,8 +71,8 @@ proc testDaemon(tag: string; memoryBytes = 8'u64 * GiB): RunQuotaDaemon =
     namedPoolCaps: initTable[string, uint32](),
     version: "test",
     # Admission here must depend on the ledger alone. The default source is
-    # the HOST's memory pressure, which would make a waiter's grant a fact
-    # about whatever else this machine is running.
+      # the HOST's memory pressure, which would make a waiter's grant a fact
+      # about whatever else this machine is running.
     pressureSource: pressureSourceUnavailable,
     estimateDbPath: root / "estimates.db",
     estimateQueueCapacity: 8,

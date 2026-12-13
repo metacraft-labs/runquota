@@ -146,7 +146,7 @@ proc finishHex*(ctx: var Sha256): string =
   tail[0] = '\x80'
   # Padding to 56 bytes past a block boundary, then the 64-bit length.
   let padding = (if ctx.pendingLen < 56: 56 - ctx.pendingLen
-                 else: 120 - ctx.pendingLen)
+    else: 120 - ctx.pendingLen)
   for shiftIndex in 0 ..< 8:
     tail[padding + shiftIndex] = char((bitLength shr
       (uint64(7 - shiftIndex) * 8'u64)) and 0xff'u64)

@@ -61,7 +61,7 @@ proc userPeer(uid: uint64): PeerIdentity =
   PeerIdentity(kind: peerIdentityUser, processId: 4242'u64, userId: uid,
     groupId: uid)
 
-type SavedEnv = seq[tuple[name: string, present: bool, value: string]]
+type SavedEnv = seq[tuple[name: string; present: bool; value: string]]
 
 proc saveEnv(): SavedEnv =
   for name in ["RUNQUOTA_ENDPOINT_SCOPE", "RUNQUOTA_PROC_ROOT"]:
@@ -779,7 +779,7 @@ when defined(linux):
       check "0.00 GiB set aside" notin daemon.reason(light).detail
       removeDir(root)
 
-    proc ruleTwoControl(withB: bool): tuple[stamped: bool, aGranted: bool] =
+    proc ruleTwoControl(withB: bool): tuple[stamped: bool; aGranted: bool] =
       ## The reviewer's E3 / E4: warning 80, 14 of 64 GiB available (78% in
       ## use, low), alice's 6 GiB lease; A (and in E3 B), 2 GiB each, wait
       ## on a pool of two units and starve; both units free at once.

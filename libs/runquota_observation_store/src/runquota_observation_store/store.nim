@@ -100,7 +100,8 @@ proc degradeCapture*(store: ObservationStore; report: string) =
 # Opening, integrity, and migration
 # ---------------------------------------------------------------------------
 
-proc readUserVersion(path: string; version: var int64; detail: var string): bool =
+proc readUserVersion(path: string; version: var int64;
+    detail: var string): bool =
   let outcome = runSqlite(path, "pragma user_version;")
   if not outcome.ok:
     detail = outcome.error.strip()
@@ -226,7 +227,8 @@ proc pendingObservationStore*(path: string): ObservationStore =
       ": verifying; capture starts once the store has been checked",
     schemaVersion: -1)
 
-proc openObservationStore*(path: string; createParent = true): ObservationStore =
+proc openObservationStore*(path: string;
+    createParent = true): ObservationStore =
   ## Opens (creating if necessary) the store at ``path``. Never raises.
   ##
   ## ``createParent = false`` is for a store that lives in a PROVISIONED

@@ -31,7 +31,8 @@ when defined(windows):
         " -j --jobserver-fds=runquota-sem-1 --jobserver-auth=runquota-sem-1"
       check bridgeMakeflagsWindows(" -k -j9 --jobserver-auth=old", 2, "s") ==
         " -k -j --jobserver-fds=s --jobserver-auth=s"
-      check bridgeMakeflagsWindows("ks --jobserver-fds=3 -j --jobs=3", 3, "s") ==
+      check bridgeMakeflagsWindows("ks --jobserver-fds=3 -j --jobs=3", 3,
+          "s") ==
         " ks -j --jobserver-fds=s --jobserver-auth=s"
 
     test "the semaphore a MAKEFLAGS names, and joining an inherited bridge":

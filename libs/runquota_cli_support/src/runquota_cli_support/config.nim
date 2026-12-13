@@ -109,7 +109,7 @@ proc showFile(path: string): int =
     else: "unset -> default " & describeValue(defaultMemory, true) & ", " &
       (if physical > 0: $DefaultMemoryBudgetPercent & "% of " &
         humanBytes(physical) & " physical memory"
-       else: "physical memory unreadable"))
+        else: "physical memory unreadable"))
   echo "  machine.cpu_milli    = " & (
     if host.cpuMilli.isSome: $host.cpuMilli.get
     else: "unset -> default " & $builtinCpuMilli() & " (" &
@@ -119,20 +119,20 @@ proc showFile(path: string): int =
   echo "  admission.order = " & (
     if host.admissionOrder.isSome: host.admissionOrder.get.join(",")
     else: "unset -> default starvation,priority,cache-deadline,arrival")
+  let maxWait = host.admissionMaxWaitMillis
   echo "  admission.max-wait = " & (
-    if host.admissionMaxWaitMillis.isSome:
-      $host.admissionMaxWaitMillis.get & "ms"
+    if maxWait.isSome: $maxWait.get & "ms"
     else: "unset -> default 120s")
   echo "  admission.share-between-users = " & (
     if host.shareBetweenUsers.isSome: host.shareBetweenUsers.get
     else: "unset -> default drf")
+  let predictive = host.admissionPredictive
   echo "  admission.predictive = " & (
-    if host.admissionPredictive.isSome:
-      (if host.admissionPredictive.get: "on" else: "off")
+    if predictive.isSome: (if predictive.get: "on" else: "off")
     else: "unset -> default off")
+  let horizon = host.admissionHorizonMillis
   echo "  admission.horizon = " & (
-    if host.admissionHorizonMillis.isSome:
-      $host.admissionHorizonMillis.get & "ms"
+    if horizon.isSome: $horizon.get & "ms"
     else: "unset -> default 10s")
   echo "  admission.pressure-high = " & (
     if host.pressureHighPct.isSome: $host.pressureHighPct.get
@@ -143,17 +143,17 @@ proc showFile(path: string): int =
   echo "  admission.pressure-floor = " & (
     if host.pressureFloorMilli.isSome: $host.pressureFloorMilli.get & " milli-CPU"
     else: "unset -> default a quarter of the CPU budget, at least 1000")
+  let maxHold = host.pressureMaxHoldMillis
   echo "  admission.pressure-max-hold = " & (
-    if host.pressureMaxHoldMillis.isSome:
-      $host.pressureMaxHoldMillis.get & "ms"
+    if maxHold.isSome: $maxHold.get & "ms"
     else: "unset -> default " & $DefaultPressureMaxHoldMillis & "ms")
   echo "  admission.pressure-hold-grants = " & (
     if host.pressureHoldGrantsLimit.isSome: $host.pressureHoldGrantsLimit.get
     else: "unset -> default one per " & $PressureHoldGrantsPerSlots &
       " CPU slots of the budget, at least " & $MinPressureHoldGrants)
+  let memoryFloor = host.memoryFloorBytes
   echo "  memory.floor_bytes = " & (
-    if host.memoryFloorBytes.isSome:
-      describeValue(host.memoryFloorBytes.get, true)
+    if memoryFloor.isSome: describeValue(memoryFloor.get, true)
     else: "unset -> default " & describeValue(DefaultMemoryFloorBytes, true))
   echo "  memory.warning = " & (
     if host.memoryWarningPct.isSome: $host.memoryWarningPct.get

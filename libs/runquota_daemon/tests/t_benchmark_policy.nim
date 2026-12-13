@@ -66,7 +66,8 @@ suite "[benchmark] table":
     check host.benchmarkMaxQueueWaitMillis == some(90_000'i64)
     check host.benchmarkMaxHoldMillis == some(120_000'i64)
   test "a zero or malformed bound is refused (a zero bound would disable it)":
-    expect HostConfigError: discard parseHostConfig(Head & "max-hold = \"0s\"\n", "t")
+    expect HostConfigError: discard parseHostConfig(Head &
+        "max-hold = \"0s\"\n", "t")
     expect HostConfigError: discard parseHostConfig(Head & "max-hold = 5\n", "t")
   test "an unknown key is refused":
     expect HostConfigError: discard parseHostConfig(Head & "x = \"1s\"\n", "t")

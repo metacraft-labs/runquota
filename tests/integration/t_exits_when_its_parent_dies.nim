@@ -251,7 +251,8 @@ suite "exits_when_its_parent_dies":
       defer: restorePrivateBrokerPolicy(endpointPolicy)
       var tree: Tree
       try:
-        startTree(tree, endpointPolicy, "startup", exitWithParent = true, dieBeforeExec = true)
+        startTree(tree, endpointPolicy, "startup", exitWithParent = true,
+            dieBeforeExec = true)
         let ended = reapWithin(tree, ExitBudgetMillis)
         checkpoint("daemon ended=" & $ended & "; log:\n" & daemonLog(tree))
         check ended

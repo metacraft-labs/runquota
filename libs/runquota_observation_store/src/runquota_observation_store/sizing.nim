@@ -140,7 +140,7 @@ proc readSizingRuns*(store: ObservationStore; query: SizingQuery): SizingRead =
     selectText("r.run_id"), selectText("r.host_id"), selectText("p.name"),
     selectText("r.entry_point"), selectInt("r.started_at_unix_millis"),
     # The run's verdict with its end record, never the registration row
-    # alone: a run the daemon lost observations of is `incomplete` (step 1).
+      # alone: a run the daemon lost observations of is `incomplete` (step 1).
     selectText(runVerdictCompleteness("r", "x"))
   ].join(" || '|' || ") & " from runs r" & runVerdictJoin("r", "x") &
     " left join projects p on p.project_id = r.project_id" &
@@ -168,7 +168,8 @@ proc readSizingRuns*(store: ObservationStore; query: SizingQuery): SizingRead =
     selectText("e.host_id"), selectText("e.run_id"),
     selectText("e.execution_id"), selectInt("e.lease_id"),
     selectText("e.hardware_id"), selectInt("e.requested_at_unix_millis"),
-    selectInt("e.started_at_unix_millis"), selectInt("e.finished_at_unix_millis"),
+    selectInt("e.started_at_unix_millis"), selectInt(
+        "e.finished_at_unix_millis"),
     selectInt("e.duration_millis"), selectInt("e.peak_rss_bytes"),
     selectInt("e.cpu_user_millis"), selectInt("e.cpu_sys_millis"),
     selectInt("e.cpu_granted_milli"), selectInt("e.io_write_bytes"),
@@ -386,12 +387,13 @@ proc sizingAnswerJson*(figures: SizingFigures; status: SizingAnswerStatus;
         ",\"memory_max_bytes\":" & $size.memoryMaxBytes &
         ",\"makespan_quantile_millis\":" & $size.makespanQuantileMillis &
         ",\"makespan_max_millis\":" & $size.makespanMaxMillis &
-        ",\"write_quantile_bytes_per_sec\":" & $size.writeQuantileBytesPerSecond &
+        ",\"write_quantile_bytes_per_sec\":" &
+        $size.writeQuantileBytesPerSecond &
         ",\"write_max_bytes_per_sec\":" & $size.writeMaxBytesPerSecond &
         ",\"total_bytes\":" &
           (if baselineKnown:
-             $(size.memoryQuantileBytes + figures.baselineQuantileBytes)
-           else: "null"))
+            $(size.memoryQuantileBytes + figures.baselineQuantileBytes)
+          else: "null"))
     result.add("}")
   result.add("],\"caveats\":[")
   for i, caveat in caveats:
@@ -471,7 +473,7 @@ proc profileAnswerJson*(runs: seq[SizingRun]; status: SizingAnswerStatus;
     ",\"read_truncated\":" & $readTruncated &
     ",\"caveats\":" &
       (if readTruncated: "[" & jsonString(readTruncatedCaveat) & "]"
-       else: "[]") &
+        else: "[]") &
     ",\"profiles\":["
   for i, key in keys:
     let g = groups[key]
@@ -519,7 +521,8 @@ proc sizingExportLines*(runs: seq[SizingRun]; ambient: seq[AmbientPoint];
     value
   proc optText(value: Option[string]; category: RedactionCategory): string =
     if value.isNone: "null" else: jsonString(text(value.get, category))
-  var header = "{\"type\":\"header\",\"format\":" & jsonString(SizingExportFormat) &
+  var header = "{\"type\":\"header\",\"format\":" & jsonString(
+      SizingExportFormat) &
     ",\"redaction\":{\"policy\":" & jsonString($policy) & ",\"categories\":["
   var first = true
   for category in RedactionCategory:
@@ -531,10 +534,10 @@ proc sizingExportLines*(runs: seq[SizingRun]; ambient: seq[AmbientPoint];
     ",\"current_host_profile\":" & jsonString(query.currentProfile) &
     ",\"query\":{\"project\":" &
       (if query.project.len > 0: jsonString(text(query.project, rcProject))
-       else: "null") &
+        else: "null") &
     ",\"entry_point\":" &
       (if query.entryPoint.len > 0: jsonString(text(query.entryPoint, rcProject))
-       else: "null") &
+        else: "null") &
     ",\"since_unix_millis\":" & $query.sinceUnixMillis &
     ",\"scope\":" & jsonString(if query.allUsers: "host" else: "owner") &
     "},\"read_truncated\":" & $readTruncated & "}")
@@ -553,7 +556,8 @@ proc sizingExportLines*(runs: seq[SizingRun]; ambient: seq[AmbientPoint];
         ",\"execution_id\":" & jsonString(e.executionId) &
         ",\"lease_id\":" & (if e.leaseId >= 0: $e.leaseId else: "null") &
         ",\"hardware_id\":" & jsonString(e.hardwareId) &
-        ",\"command_stats_id\":" & jsonString(text(e.commandStatsId, rcCommand)) &
+        ",\"command_stats_id\":" & jsonString(text(e.commandStatsId,
+            rcCommand)) &
         ",\"requested_at_unix_millis\":" & jsonOptInt(e.requestedAt) &
         ",\"started_at_unix_millis\":" & $e.startedAt &
         ",\"finished_at_unix_millis\":" & $e.finishedAt &

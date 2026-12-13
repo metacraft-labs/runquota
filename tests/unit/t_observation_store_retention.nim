@@ -264,8 +264,8 @@ suite "observation_store_retention":
     check store.executionIds().len == 10
 
     var policy = noRetention()
-    policy.maxExecutionAgeMillis = some(55_000'i64)  # keeps 50k..100k -> 6
-    policy.maxExecutions = some(2'i64)               # then keeps 90k, 100k
+    policy.maxExecutionAgeMillis = some(55_000'i64) # keeps 50k..100k -> 6
+    policy.maxExecutions = some(2'i64) # then keeps 90k, 100k
     let report = store.applyRetention(theHost, 100_000, policy)
 
     check report.applied

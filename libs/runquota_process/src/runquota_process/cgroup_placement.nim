@@ -677,7 +677,8 @@ proc readCgroupInterfaceFile*(path: string): string {.nimcall, gcsafe,
 when defined(linux):
   import std/locks
   var O_DIRECTORY {.importc, header: "<fcntl.h>".}: cint
-  proc flock(fd: cint; operation: cint): cint {.importc, header: "<sys/file.h>".}
+  proc flock(fd: cint; operation: cint): cint {.importc,
+      header: "<sys/file.h>".}
   var
     LOCK_SH {.importc, header: "<sys/file.h>".}: cint
     LOCK_EX {.importc, header: "<sys/file.h>".}: cint
@@ -980,7 +981,7 @@ when defined(linux):
         elif got == 0:
           open = false
         elif errno != EINTR:
-          return      # EAGAIN: nothing more now
+          return # EAGAIN: nothing more now
     while true:
       let left = int((deadline - getMonoTime()).inMilliseconds)
       if left <= 0:
@@ -1626,7 +1627,8 @@ when defined(posix):
     # for a leaf that only measures (`max`: advisory mode, a lifted run),
     # which must not change how the tree uses memory. A kernel that does
     # not account swap has no such file, and nothing to escape into.
-    if target.memoryMax != "max" and fileExists(leaf / memoryFile("memory.swap.max")):
+    if target.memoryMax != "max" and fileExists(leaf / memoryFile(
+        "memory.swap.max")):
       if not writeCgroupFile(leaf / memoryFile("memory.swap.max"), "0", problem, gone):
         if gone and not dirExists(leaf):
           vanished = true
@@ -1641,8 +1643,8 @@ when defined(posix):
         return false
       memory.problem = "memory cap not applied: " & problem
       return true
-    if not writeCgroupFile(leaf / memoryFile("memory.max"), target.memoryMax, problem,
-        gone):
+    if not writeCgroupFile(leaf / memoryFile("memory.max"), target.memoryMax,
+        problem, gone):
       if gone and not dirExists(leaf):
         vanished = true
         memory.problem = problem
@@ -2269,8 +2271,8 @@ proc readLeafMemory*(target: CgroupTarget; events: var MemoryEvents;
     let leaf = target.leafPath
     var text = ""
     var vanished = false
-    if not readCgroupFile(leaf / memoryFile("memory.events.local"), text, problem,
-        vanished):
+    if not readCgroupFile(leaf / memoryFile("memory.events.local"), text,
+        problem, vanished):
       return false
     let local = parseMemoryEvents(text)
     if not local.known:
