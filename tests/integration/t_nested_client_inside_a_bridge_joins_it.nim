@@ -56,7 +56,14 @@
 ## NOTHING IS COUNTED TWICE. The host ledger's held CPU and memory
 ## (`runquota status --json`: the machine's reserved figures and every
 ## session group's held figures) are the same before the nested run starts
-## and while it runs.
+## and while it runs. The bridge there is `--width 8`, not `1:8`: a bridge
+## whose tokens sit unused narrows itself after one resize poll (the
+## narrowing case below), and the nested commands here take no tokens, so a
+## `1:8` bridge's own width would move between the two snapshots whenever
+## the host is slow between steps. Pinned at its minimum it cannot narrow,
+## so any change is the nested client's. The script sleeps a second before
+## each snapshot, longer than any narrowing needs, so the comparison holds
+## by construction rather than by a fast host.
 ##
 ## A BRIDGE THAT IS ITSELF A SUB-LEASE. The CI per-step shape: an outer
 ## `runquota run` leases the step, its command runs `runquota jobserver`
@@ -229,21 +236,30 @@ done
     test "the nested run adds nothing to the host ledger":
       var daemon = startNestedDaemon("rqbrl", 8000)
       defer: daemon.stop()
+      # `--width 8`: the bridge's minimum is its whole width, so it cannot
+      # narrow itself, and the one-second gaps -- far past the one resize
+      # poll after which a `1:8` bridge with unused tokens narrows -- cannot
+      # move the ledger. Only the nested clients could.
       let script = daemon.writeScript("ledger.sh", """
 echo "bridge-width=$RUNQUOTA_RUN_WIDTH"
 "$RQN_CLI" status --json > "$RQN_DIR/status-before.json"
-"$RQN_CLI" run --width 1:8 --stats-key inner-run -- sh -c '"$RQN_CLI" status --json > "$RQN_DIR/status-during.json"; echo inner-ran'
+sleep 1
+"$RQN_CLI" run --width 1:8 --stats-key inner-run -- sh -c 'sleep 1; "$RQN_CLI" status --json > "$RQN_DIR/status-during.json"; echo inner-ran'
 echo "inner-run-rc=$?"
-"$RQN_CLI" acquire --cpu 1000 --mem 1GiB --stats-key inner-acquire -- sh -c '"$RQN_CLI" status --json > "$RQN_DIR/status-during-acquire.json"; echo acquire-ran'
+sleep 1
+"$RQN_CLI" acquire --cpu 1000 --mem 1GiB --stats-key inner-acquire -- sh -c 'sleep 1; "$RQN_CLI" status --json > "$RQN_DIR/status-during-acquire.json"; echo acquire-ran'
 echo "inner-acquire-rc=$?"
 """)
-      let outer = daemon.runOuter(["jobserver", "--width", "1:8",
+      let outer = daemon.runOuter(["jobserver", "--verbose", "--width", "8",
         "--stats-key", "bridge", "--", "sh", script], OuterBoundSeconds)
       checkpoint outer.output
       prerequisite "bridge-width=8" in outer.output,
         "the bridge was not granted the whole 8-CPU budget:\n" & outer.output
       check not outer.timedOut
       check outer.code == 0
+      # The bridge's width held still, so the comparison below is about the
+      # nested clients alone.
+      check "narrowed itself" notin outer.output
       check "inner-ran" in outer.output
       check "acquire-ran" in outer.output
       # `--mem` cannot apply there, and says so.
