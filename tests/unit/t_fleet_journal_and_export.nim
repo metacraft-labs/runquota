@@ -30,6 +30,14 @@
 ## * A retention pass deletes the acknowledged entries only. Mutation:
 ##   the pass not pruning the journal.
 ## * A full export carries none of the fleet tables.
+## * An export leaves no pooled SQLite connection open on the artifact it
+##   built, under either name, for either class or policy, nor on a full
+##   export's copy under ``ci``. Windows cannot rename or delete an open
+##   file, so a connection left in the pool there fails the publish
+##   (``moveFile``) and every clean-up after it; on POSIX the rename
+##   succeeds and only the pool's count shows it. Mutation: the
+##   ``closePooledConnections`` in ``redaction.releasableByTable`` dropped
+##   (the service class's ``.partial`` and the ``ci`` copy each keep one).
 ## * A re-export of an unacknowledged range does not count its pruned rows
 ##   again. Mutation: counting every pruned entry of the range.
 ## * An extension row ships with its parent execution (journaled and
@@ -497,6 +505,34 @@ suite "export since the cursor":
       "('ship_journal', 'fleet_shipping', 'fleet_consent', " &
       "'fleet_erasure', 'fleet_unshipped_pruned') or name like " &
       "'%__fleet_journal';") == "0"
+
+  test "an export leaves no pooled connection open on what it built":
+    let dir = createTempDir("rqfleet_pool_", "")
+    defer:
+      closePooledConnections()
+      removeDir(dir)
+    let (store, hw) = setup(dir)
+    check store.setJournalHost(Host)
+    check store.runStatement("insert into fleet_consent values (" &
+      $Person & ", 0, null);")
+    check store.write([run("svc", Service, 1000), run("p", Person, 1000)],
+      [execution("svc", hw, Service, 1000),
+       execution("p", hw, Person, 1000)])
+    let exported = store.exportSince(owners, 0, dir / "spool", 2000)
+    check exported.ok
+    checkpoint exported.detail
+    # Both classes, so both policies: `ci` (the service class) is the one
+    # whose redaction reads the copy's extension registry.
+    check exported.artifacts.len == 2
+    for artifact in exported.artifacts:
+      checkpoint $artifact.consentClass
+      check pooledConnectionCount(artifact.path & ".partial") == 0
+      check pooledConnectionCount(artifact.path) == 0
+    # A full export under `ci` goes through the same redaction pass.
+    let copy = dir / "export-ci.sqlite"
+    check exportObservationStore(store.path, copy, rpCi).outcome ==
+      xoExported
+    check pooledConnectionCount(copy) == 0
 
 proc probeDeclaration(): ExtensionDeclaration =
   ## An extension with a closed-set text column (a CHECK constraint in its
