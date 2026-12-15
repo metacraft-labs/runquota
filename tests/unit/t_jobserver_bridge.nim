@@ -686,6 +686,42 @@ suite "giving unused width back":
       check classifyWait("0", "") == waitNo
       check classifyWait("", "S") == waitNo
 
+    test "only a thread whose wait stays hidden look after look blinds " &
+        "the watch":
+      # A hidden wait reads `0` at every look while the thread sleeps. A
+      # thread caught queued on its way to sleep reads `0` until the
+      # scheduler dequeues it (up to 183 ms measured on a loaded host), and
+      # on a loaded host another thread may be caught at the next look.
+      # Neither of those is a hidden wait.
+      const a = "/proc/10/task/10"
+      const b = "/proc/10/task/11"
+      const poll = 100'i64
+      var waits: UnknownWaits
+      check not waits.noteLook(@[], 0)
+      # Other threads at each look, or the same one with a gap: never.
+      check not waits.noteLook(@[a], 100)
+      check not waits.noteLook(@[b], 200)
+      check not waits.noteLook(@[a], 300)
+      check not waits.noteLook(@[], 400)
+      # The same thread at every look, whatever else reads `0` beside it:
+      # not before both the looks and the time are reached.
+      var now = 1_000'i64
+      check not waits.noteLook(@[a], now)
+      while now + poll < 1_000 + UnknownWaitMillis:
+        now += poll
+        check not waits.noteLook(@[a, b], now)
+      now = 1_000 + UnknownWaitMillis
+      check waits.noteLook(@[a], now)
+      # A look at which it reads anything else starts it again.
+      check not waits.noteLook(@[b], now + poll)
+      # Looks that span the time but are too few (a bridge whose own polls
+      # were held up) are not enough either.
+      var sparse: UnknownWaits
+      check not sparse.noteLook(@[a], 0)
+      check not sparse.noteLook(@[a], 2 * UnknownWaitMillis)
+      check sparse.noteLook(@[a], 2 * UnknownWaitMillis + poll)
+      check UnknownWaitLooks == 3
+
   test "which evidence each platform has":
     when defined(linux):
       check PlatformReaderEvidence == evidenceObservedReader
