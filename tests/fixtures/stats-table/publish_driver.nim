@@ -19,10 +19,16 @@
 ## returns a snapshot whose five words are not all equal has torn.
 ##
 ## Commands:
-##   hammer <path> <slots> <key> <durationMs> <readyFile>
+##   hammer <path> <slots> <key> <durationMs> <readyFile> [stopFile]
 ##   hold <path> <slots> <key> <durationMs> <readyFile>
-##   rebind <path> <keyA> <keyB> <durationMs> <readyFile>
+##   rebind <path> <keyA> <keyB> <durationMs> <readyFile> [stopFile]
 ##   read-at <path> <key> <iterations> <baseOffsetBytes> [avoidBaseHex]
+##
+## A continuous writer (`hammer`, `rebind`) given a ``stopFile`` keeps
+## writing until that file exists, and ``durationMs`` is then only its bound.
+## The reader decides how long it needs the writer: it reads until its
+## fixture is real, which on a contended host takes longer than any fixed
+## duration chosen in advance.
 
 import std/[os, strutils, times]
 
@@ -56,8 +62,35 @@ proc stampedPayload(key: string; generation: uint64): PublishedEstimate =
 
 proc nowMillis(): float = epochTime() * 1000.0
 
+const StopPollMillis = 5.0
+  ## How often a continuous writer looks for its stop file. A `stat` per
+  ## publication would slow the writer the reader is meant to contend with,
+  ## so the file is looked for at most this often.
+
+type WriterClock = object
+  ## When a continuous writer stops: once ``stopFile`` exists, or at
+  ## ``deadline`` (the command's ``durationMs``) whichever comes first.
+  deadline: float
+  stopFile: string
+  nextPoll: float
+
+proc initWriterClock(durationMs: int; stopFile: string): WriterClock =
+  let now = nowMillis()
+  WriterClock(deadline: now + float(durationMs), stopFile: stopFile,
+    nextPoll: now + StopPollMillis)
+
+proc keepWriting(clock: var WriterClock): bool =
+  let now = nowMillis()
+  if now >= clock.deadline:
+    return false
+  if clock.stopFile.len > 0 and now >= clock.nextPoll:
+    clock.nextPoll = now + StopPollMillis
+    if fileExists(clock.stopFile):
+      return false
+  true
+
 proc runHammer(path: string; slots: int; key: string; durationMs: int;
-               readyFile: string): int =
+               readyFile: string; stopFile = ""): int =
   var pub = createStatsPublisher(path, slots)
   if not pub.available:
     echo "ERROR could not create " & path
@@ -66,9 +99,9 @@ proc runHammer(path: string; slots: int; key: string; durationMs: int;
   echo "ready"
   flushFile(stdout)
   writeFile(readyFile, "ready")
-  let deadline = nowMillis() + float(durationMs)
+  var clock = initWriterClock(durationMs, stopFile)
   var generation = 0'u64
-  while nowMillis() < deadline:
+  while clock.keepWriting():
     for _ in 0 ..< 64:
       inc generation
       discard pub.publishEstimate(key, stampedPayload(key, generation))
@@ -104,7 +137,7 @@ proc runHold(path: string; slots: int; key: string; durationMs: int;
   0
 
 proc runRebind(path: string; keyA, keyB: string; durationMs: int;
-               readyFile: string): int =
+               readyFile: string; stopFile = ""): int =
   ## ONE SLOT, TWO KEYS. With a single slot every key probes the same entry,
   ## so each publication of the other key EVICTS the resident one — the
   ## rebind hazard, driven continuously instead of hoped for.
@@ -123,9 +156,9 @@ proc runRebind(path: string; keyA, keyB: string; durationMs: int;
   echo "ready"
   flushFile(stdout)
   writeFile(readyFile, "ready")
-  let deadline = nowMillis() + float(durationMs)
+  var clock = initWriterClock(durationMs, stopFile)
   var generation = 0'u64
-  while nowMillis() < deadline:
+  while clock.keepWriting():
     for _ in 0 ..< 32:
       inc generation
       let low = 1'u64 + (generation mod 1000'u64)
@@ -249,16 +282,17 @@ when isMainModule:
     quit 2
   case args[0]
   of "hammer":
-    if args.len != 6: quit 2
+    if args.len notin [6, 7]: quit 2
     quit runHammer(args[1], parseInt(args[2]), args[3], parseInt(args[4]),
-      args[5])
+      args[5], if args.len > 6: args[6] else: "")
   of "hold":
     if args.len != 6: quit 2
     quit runHold(args[1], parseInt(args[2]), args[3], parseInt(args[4]),
       args[5])
   of "rebind":
-    if args.len != 6: quit 2
-    quit runRebind(args[1], args[2], args[3], parseInt(args[4]), args[5])
+    if args.len notin [6, 7]: quit 2
+    quit runRebind(args[1], args[2], args[3], parseInt(args[4]), args[5],
+      if args.len > 6: args[6] else: "")
   of "read-at":
     if args.len notin [5, 6]: quit 2
     quit runReadAt(args[1], args[2], parseInt(args[3]), parseInt(args[4]),
