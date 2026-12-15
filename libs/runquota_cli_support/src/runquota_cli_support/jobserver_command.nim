@@ -102,8 +102,11 @@
 ## waiting between walks counts only once it is checked to be the same
 ## process, still holding the FIFO. When the tree cannot be read (no
 ## `children` files, a live process whose descriptors are hidden, or a
-## holder asleep where its wait channel cannot be read) the bridge stops
-## narrowing and asks for its preferred width back. A zombie, or a process
+## holder thread asleep whose wait channel reads `0` at
+## `UnknownWaitLooks` looks in a row spanning `UnknownWaitMillis` -- one
+## such reading is the kernel's answer for a sleeper still on its run
+## queue, not a hidden wait) the bridge stops narrowing and asks for its
+## preferred width back. A zombie, or a process
 ## that has given up its memory map on its way out, holds nothing and does
 ## not count as hidden -- once every thread of it has; a process whose main
 ## thread alone has exited (`pthread_exit`) is read through its live
