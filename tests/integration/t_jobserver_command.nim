@@ -2395,16 +2395,24 @@ when defined(posix):
       defer: daemon.stop()
       let pgidFile = daemon.root / "command.pgid"
       var bridge = spawnSession(@[cliPath(), "jobserver", "--", "sh", "-c",
-        "ps -o pgid= -p $$ > " & quoteShell(pgidFile) & "; sleep 30"],
+        "ps -o pgid= -p $$ > " & quoteShell(pgidFile) & "; exec sleep 30"],
         daemon.terminalEnv(), terminal = true)
       defer: bridge.finish()
       let commandGroup = pidFromFile(pgidFile, 30)
       prerequisite commandGroup > 0, "the command never started"
       check commandGroup == bridge.pid
+      # The pgid is visible before the shell has reaped ps. If ^C arrives
+      # then, the shell can see a successful ps and go on to start sleep
+      # after the interrupt. Wait for that same pid to exec sleep first.
+      let command = daemon.awaitRunningLease(30)
+      prerequisite command > 0, "the bridge's lease never reported a child"
+      prerequisite bridge.awaitExec(command, "sleep"), "sleep never started"
+      check getpgid(Pid(command)) == bridge.pid
       bridge.send("\x03")
       check bridge.awaitExit(15)
       checkpoint bridge.output
       check WIFSIGNALED(bridge.status) and WTERMSIG(bridge.status) == SIGINT
+      check processGone(command)
       check daemon.awaitNoLeases()
 
       # An interactive shell in it: its background job takes a group of its

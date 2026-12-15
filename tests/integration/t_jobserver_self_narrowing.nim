@@ -37,7 +37,7 @@
 ##    other, as before.
 ## 5. GROWTH BACKS OFF WHEN ITS TOKENS GO UNUSED, on Linux too: ninja keeps
 ##    the FIFO open and sleeps in `ppoll` while it wants no token, so it
-##    reads as a waiting reader. Over three `sleep 8` edges the bridge asks
+##    reads as a waiting reader. Over one `sleep 8` edge the bridge asks
 ##    to grow at most about log2(8 s / poll) times, not every two polls (33
 ##    times at the first implementation). The same for a make holding its
 ##    tokens with demand guessed as on macOS
@@ -418,9 +418,15 @@ when defined(linux) or defined(macosx):
       defer: daemon.stop()
       let dir = daemon.root / "ninja"
       createDir(dir)
+      # Start ninja after the bridge has had time to narrow, as on a loaded
+      # host. With three independent edges, ninja can then start only one,
+      # take a grown token when it finishes and legitimately reset backoff
+      # for another eight seconds. One edge needs only the implicit token
+      # throughout, however late ninja starts. Case 13 covers real demand.
       writeFile(dir / "build.ninja", "rule s\n  command = sleep 8\n" &
-        "build a: s\nbuild b: s\nbuild c: s\n")
-      var bridge = startBridge(daemon.env, dir, ["ninja"])
+        "build a: s\n")
+      var bridge = startBridge(daemon.env, dir,
+        ["sh", "-c", "sleep 1.5; exec ninja"])
       defer: bridge.close()
       var output = ""
       check bridge.finish("bridge", output) == 0
@@ -429,6 +435,8 @@ when defined(linux) or defined(macosx):
         output.linesSaying("narrowed itself"), " narrowings"
       # log2(8000 / 100) is about 6.3, plus the first ask, which waits for
       # nothing. Without the backoff: 33.
+      check output.linesSaying("narrowed itself to 1 ") > 0
+      check grows > 0
       check grows <= 8
 
     test "with demand guessed (as on macOS), a make holding its tokens " &
@@ -664,21 +672,53 @@ when defined(linux) or defined(macosx):
         defer: daemon.stop()
         var client = connectDefault()
         defer: client.close()
-        let script = "for i in $(seq 32); do python3 -c \"import " &
-          "threading,time; [threading.Thread(target=time.sleep," &
-          "args=(12,)).start() for _ in range(128)]\" & done; wait"
+        # Hold all 4096 threads for the entire sample. A failed fork or
+        # thread creation must fail the test, not make the bridge cheaper.
+        writeFile(daemon.root / "worker.py", """
+import os, threading, time
+done = threading.Event()
+for _ in range(128):
+    threading.Thread(target=done.wait, args=(90,)).start()
+open("ready-" + str(os.getpid()), "w").close()
+while not os.path.exists("release") and threading.active_count() > 1:
+    time.sleep(0.1)
+done.set()
+""")
+        # pollCompletion also walks every thread once a second for resource
+        # telemetry. Those unrelated scans can cost more than the reader
+        # check itself. Measure only the bridge's search for FIFO holders.
+        daemon.env["RUNQUOTA_MEASUREMENT"] = "tree-sampling=off,profiles=off"
+        let script = "for i in $(seq 32); do python3 worker.py & done; wait"
         var bridge = startBridge(daemon.env, daemon.root,
           ["sh", "-c", script])
         defer: bridge.close()
+        defer: writeFile(daemon.root / "release", "")
         check waitFor(proc (): bool = client.targetOfOnlyBridge() == 1000, 5)
-        var cpu = 0.0
-        while bridge.running:
-          let sample = cpuSecondsOf(bridge.processID)
-          if sample >= 0.0: cpu = sample
-          sleep(200)
+        check waitFor(proc (): bool =
+          var ready = 0
+          for _ in walkFiles(daemon.root / "ready-*"): inc ready
+          ready == 32, 30)
+        proc reads(): int =
+          # syscr counts read system calls, including the empty children
+          # files. Each full walk costs at least one per worker thread.
+          for line in lines("/proc/" & $bridge.processID & "/io"):
+            if line.startsWith("syscr:"):
+              return parseInt(line.splitWhitespace()[1])
+          raise newException(IOError, "missing syscr in /proc/pid/io")
+        let before = reads()
+        sleep(12_000)
+        let calls = reads() - before
+        let cpu = cpuSecondsOf(bridge.processID)
+        writeFile(daemon.root / "release", "")
         check bridge.finish("bridge") == 0
         echo "    measured: narrowed bridge CPU ",
-          formatFloat(cpu, ffDecimal, 2), " s over 12 s of 32 x 128 threads"
+          formatFloat(cpu, ffDecimal, 2), " s, ", calls,
+          " reads over 12 s of 32 x 128 threads"
+        # Walk at 0, 1, 3, 7 and 11 s at most, then every 4 s. Allow one
+        # walk's worth of reads for ordinary polling and lease traffic.
+        check calls >= 2 * 32 * 128
+        check calls < 6 * 32 * 128
+        check cpu >= 0.0
         check cpu < 1.0
 
     suite "runquota jobserver: readers the bridge must still see":

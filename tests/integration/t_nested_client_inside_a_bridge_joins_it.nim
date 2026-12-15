@@ -92,7 +92,11 @@
 ## the narrowed bridge to grow, and waits a little longer for the answer:
 ## each of three runs, after idle gaps of 1 s and 0.3 s, gets width 8 on a
 ## free host, and the bridge narrows itself in between. At the first
-## implementation the second and third got width 1.
+## implementation the second and third got width 1. These width checks
+## isolate the grow from scheduler latency by extending the post-ask
+## wait in test builds. For the normal deadlines the test owns the real
+## bridge FIFOs directly, so it can leave the request unread until the
+## client finishes without depending on which process runs first.
 ##
 ## ...AND ONLY WHEN A GROW COULD HELP. RunQuota widens a lease toward the
 ## width it last asked to grow to whenever CPU is free, and only the
@@ -119,8 +123,9 @@
 ## only prints the width it was given.
 
 when defined(posix):
-  import std/[json, os, strtabs, strutils, unittest]
+  import std/[json, monotimes, os, strtabs, strutils, times, unittest]
 
+  import runquota_cli_support/jobserver_command
   import runquota_protocol
   import nested_clients_fixture
   import ../support/reasoned_skip
@@ -649,16 +654,47 @@ echo "expect-joined-rc=$?"
         "jobserver bridge" in outer.output
       check "expected peak" notin outer.output
 
+    test "a nested run starts with what it has when the grow comes late":
+      var daemon = startNestedDaemon("rqbrlate", 8000)
+      defer: daemon.stop()
+      discard daemon.writeFakeNim()
+      daemon.env.del("RUNQUOTA_TEST_GROW_WAIT_MS")
+      daemon.env.del("RUNQUOTA_TEST_TOKEN_WAIT_MS")
+      var fifo = openJobserverFifo(0)
+      defer: fifo.closeJobserverFifo()
+      check fifo.openGrowRequests()
+      daemon.env["RUNQUOTA_JOBSERVER_FIFO"] = fifo.path
+      daemon.env["MAKEFLAGS"] = "-j8 --jobserver-auth=fifo:" & fifo.path
+      let start = getMonoTime()
+      let run = daemon.runOuter(["run", "--verbose", "--width", "8",
+        "--stats-key", "late", "--", daemon.env["RQN_NIM"], "c", "late"], 10)
+      let elapsed = inMilliseconds(getMonoTime() - start)
+      checkpoint run.output
+      check not run.timedOut
+      check run.code == 0
+      check "asked the jobserver bridge to grow" in run.output
+      check "late width=1 parallelBuild=1" in run.output
+      # Both polls round their remaining time down to whole milliseconds.
+      check elapsed >= 100 + 200 - 2
+      check fifo.takeGrowRequests() == 1
+
     test "a bridge narrowed by an idle gap grows back for a nested run":
       var daemon = startNestedDaemon("rqbrn", 8000)
       defer: daemon.stop()
+      daemon.env["RUNQUOTA_TEST_GROW_WAIT_MS"] = "10000"
       discard daemon.writeFakeNim()
       let script = daemon.writeScript("idle.sh", """
 echo "bridge-width=$RUNQUOTA_RUN_WIDTH"
 "$RQN_CLI" run --width 8 --stats-key first -- "$RQN_NIM" c first
+# Once the grow FIFO appears, there are no tokens to collect. Ask at
+# once so a delayed client in poll() cannot be mistaken for a blocked
+# reader on two consecutive looks and trigger a guessed grow first.
+export RUNQUOTA_TEST_TOKEN_WAIT_MS=0
 sleep 1
+while [ ! -p "${RUNQUOTA_JOBSERVER_FIFO%/*}/grow" ]; do sleep 0.02; done
 "$RQN_CLI" run --width 8 --stats-key after-idle -- "$RQN_NIM" c after-idle
 sleep 0.3
+while [ ! -p "${RUNQUOTA_JOBSERVER_FIFO%/*}/grow" ]; do sleep 0.02; done
 "$RQN_CLI" run --width 8 --stats-key after-short -- "$RQN_NIM" c after-short
 """)
       let outer = daemon.runOuter(["jobserver", "--verbose", "--width",
@@ -674,6 +710,13 @@ sleep 0.3
       # Not vacuous: the bridge did narrow itself in the idle gaps, so each
       # later run's width came from a grow.
       check outer.output.count("narrowed itself to 1 ") >= 2
+      when defined(linux):
+        # Linux can distinguish a real request from guessed demand on
+        # macOS, where an empty FIFO alone can trigger a grow.
+        check outer.output.count("a nested client asked for tokens") >= 2
+        if getEnv("RUNQUOTA_TEST_KNOBS") == "1":
+          let knob = "RUNQUOTA_TEST_GROW_WAIT_MS=10000 applied"
+          check outer.output.count(knob) >= 2
 
     test "a bridge that cannot grow offers no grow FIFO, so a nested run " &
         "short of tokens starts at once":
@@ -689,6 +732,7 @@ sleep 0.3
       # must still work (the case above).
       var daemon = startNestedDaemon("rqbrg", 8000)
       defer: daemon.stop()
+      daemon.env["RUNQUOTA_TEST_GROW_WAIT_MS"] = "10000"
       discard daemon.writeFakeNim()
       for k in 1 .. 2:
         discard daemon.writeScript("nested" & $k & ".sh",
@@ -705,6 +749,7 @@ echo "nested""" & $k & """-millis=$(( (t1 - t0) / 1000000 ))"
 echo "bridge-width=$RUNQUOTA_RUN_WIDTH"
 "$RQN_CLI" run --width 8 --stats-key holder1 -- "$RQN_NIM" c holder1 "$RQN_DIR/nested1.sh"
 sleep 1
+while [ ! -p "${RUNQUOTA_JOBSERVER_FIFO%/*}/grow" ]; do sleep 0.02; done
 "$RQN_CLI" run --width 8 --stats-key holder2 -- "$RQN_NIM" c holder2 "$RQN_DIR/nested2.sh"
 """)
       let outer = daemon.runOuter(["jobserver", "--verbose", "--width",

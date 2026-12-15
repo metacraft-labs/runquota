@@ -102,8 +102,11 @@
 ## waiting between walks counts only once it is checked to be the same
 ## process, still holding the FIFO. When the tree cannot be read (no
 ## `children` files, a live process whose descriptors are hidden, or a
-## holder asleep where its wait channel cannot be read) the bridge stops
-## narrowing and asks for its preferred width back. A zombie, or a process
+## holder thread asleep whose wait channel is absent or reads `0` at
+## `UnknownWaitLooks` looks in a row spanning `UnknownWaitMillis` -- one
+## such reading is the kernel's answer for a sleeper still on its run
+## queue, not a hidden wait) the bridge stops narrowing and asks for its
+## preferred width back. A zombie, or a process
 ## that has given up its memory map on its way out, holds nothing and does
 ## not count as hidden -- once every thread of it has; a process whose main
 ## thread alone has exited (`pthread_exit`) is read through its live
@@ -200,6 +203,8 @@
 ## hangs. Nothing is printed when standard error is not a terminal or the
 ## grant is immediate.
 import std/[monotimes, options, os, strutils, times]
+when defined(linux):
+  import std/tables
 when defined(posix):
   import std/posix
 when defined(windows):
@@ -1745,10 +1750,10 @@ when defined(linux):
       return @[]
     text[close + 2 .. ^1].splitWhitespace()
 
-  proc startTimeOf(pid: string): string =
+  proc startTimeOf(pid, procRoot: string): string =
     ## When `pid` started (ticks since boot), or "" once it has gone: with
     ## the pid it names one process, since a reused pid starts later.
-    let fields = statFields(readSmall("/proc" / pid / "stat"))
+    let fields = statFields(readSmall(procRoot / pid / "stat"))
     if fields.len > 19: fields[19] else: ""
 
   type ThreadWait* = enum
@@ -1760,42 +1765,92 @@ when defined(linux):
     ## One thread's wait, from its `wchan` (`channel`) and its state letter
     ## (`state`, field 3 of its `stat`). The kernel prints `0` both for a
     ## thread that is not asleep and for one whose wait channel it will not
-    ## show (no kallsyms, or a ptrace access check this process fails), so a
-    ## `0` from a thread asleep (`S`, `D`) says nothing: `waitUnknown`.
+    ## show (a failed ptrace access check). Without kallsyms the file
+    ## itself is absent. Either reading from a thread asleep (`S`, `D`)
+    ## says nothing: `waitUnknown`. A vanished task has no state either.
+    ## A zero can also mean a thread set its sleeping state but is still
+    ## on a run queue, which a loaded host can keep it on for tens of
+    ## milliseconds: `stat` already says `S`, and `get_wchan` answers `0`
+    ## for any task still queued. `ReaderWatch.look` tells that passing
+    ## reading from a hidden wait by asking again at later looks.
     ## https://man7.org/linux/man-pages/man5/proc_pid_wchan.5.html
+    ## https://github.com/torvalds/linux/blob/v6.18/kernel/sched/core.c
+    ## (`get_wchan`)
     let name = channel.strip()
-    if name.len == 0:
-      waitNo
-    elif name != "0":
+    if name notin ["", "0"]:
       if name.split('.')[0] in TokenWaitChannels: waitOnPipe else: waitNo
     elif state in ["S", "D"]:
       waitUnknown
     else:
       waitNo
 
-  proc holderWait(pid: string): ThreadWait =
+  proc holderWait(pid, procRoot: string; unknown: var seq[string]): ThreadWait =
     ## Whether a thread of `pid` sleeps where a pipe reader waits. One read
-    ## of `wchan` per thread (and of its `stat` only when that reads `0`),
-    ## so it is asked only of processes already known to hold the FIFO.
+    ## of `wchan` per thread on the common path. Only an absent or zero
+    ## channel needs a second read bracketed by the task's state.
+    ## Identify each unknown sleeper by its directory and start time so
+    ## that a thread reusing a tid starts a fresh count.
     result = waitNo
-    proc stateOf(task: string): string =
+    proc stateOf(task: string): tuple[state, started: string] =
       let fields = statFields(readSmall(task / "stat"))
-      if fields.len > 0: fields[0] else: ""
-    for kind, task in walkDir("/proc" / pid / "task"):
+      if fields.len > 19: result = (fields[0], fields[19])
+    for kind, task in walkDir(procRoot / pid / "task"):
       var channel = readSmall(task / "wchan")
-      var state = ""
-      if channel.strip() == "0":
-        # `0` is also what a thread that was running a moment ago shows. It
-        # counts as unreadable only when the thread is asleep both before
-        # and after a second read of its wait channel that still says `0`.
+      var state, started: string
+      if channel.strip() in ["", "0"]:
+        # A thread can be on its way to sleep or already gone. Count an
+        # unreadable channel only if the task is asleep in the same state
+        # before and after the second read.
         let before = stateOf(task)
         channel = readSmall(task / "wchan")
         let after = stateOf(task)
-        state = if before == after: after else: ""
+        if before == after:
+          (state, started) = after
       case classifyWait(channel, state)
       of waitOnPipe: return waitOnPipe
-      of waitUnknown: result = waitUnknown
+      of waitUnknown:
+        result = waitUnknown
+        unknown.add task & ":" & started
       of waitNo: discard
+
+  const
+    UnknownWaitLooks* = 3
+      ## How many looks in a row a thread of a FIFO holder must read asleep
+      ## with a missing or zero wait channel before the watch is blind...
+    UnknownWaitMillis* = 1_000
+      ## ...and for how long, from the first of them. A wait the kernel
+      ## hides stays hidden at every look while the thread sleeps. A thread
+      ## caught still queued after setting its sleeping state
+      ## (`classifyWait`) reads normally once the scheduler has dequeued
+      ## it: within 20 ms on a quiet host, but up to 183 ms measured at load
+      ## 213 on 32 cores, longer than a resize poll. So the rule is
+      ## measured in time as well as in looks, with a margin of five over
+      ## the longest seen.
+
+  type UnknownWaits* = object
+    ## The threads that read `waitUnknown` at the last look, each with the
+    ## number of looks in a row it has read so and when the first of them
+    ## was (`ReaderWatch.look`).
+    tasks: Table[string, tuple[looks: int; since: int64]]
+
+  proc noteLook*(waits: var UnknownWaits; unknown: seq[string];
+                 nowMillis: int64): bool =
+    ## Records one look, at monotonic `nowMillis`, at which the threads
+    ## `unknown` (task identities) read `waitUnknown`. True when one of
+    ## them has read so at `UnknownWaitLooks` looks in a row, this one
+    ## included, spanning at least `UnknownWaitMillis`. A thread not in
+    ## `unknown` starts again from nothing.
+    # Without kallsyms every sleeping thread may be here. Index the last
+    # look so that comparing two looks costs one lookup per sleeper.
+    var next: typeof(waits.tasks)
+    for task in unknown:
+      var entry = waits.tasks.getOrDefault(task, (looks: 0, since: nowMillis))
+      inc entry.looks
+      next[task] = entry
+      if entry.looks >= UnknownWaitLooks and
+          nowMillis - entry.since >= UnknownWaitMillis:
+        result = true
+    waits.tasks = next
 
   proc taskHasLeft(task: string): bool =
     ## Whether the task whose procfs directory is `task` (`/proc/<pid>` for
@@ -1908,6 +1963,7 @@ when defined(linux):
       ## and a holder seen waiting is checked to be the same process and to
       ## hold the FIFO still before it counts.
       commandPid: int
+      procRoot: string
       fifoPath: string
       reaperPid: int
         ## The bridge, when it is the reaper of what its command orphans
@@ -1920,13 +1976,19 @@ when defined(linux):
       nextWalk: int64 ## monotonic milliseconds; 0: walk at the next look
       walkEvery: int ## the current interval between walks
       blind: bool
+      unknownWaits: UnknownWaits
+        ## Holder threads asleep where the kernel showed no wait channel,
+        ## and for how long (`UnknownWaitLooks`, `UnknownWaitMillis`).
 
   proc initReaderWatch*(commandPid: int; fifoPath: string; reaperPid = 0;
-                        skipPids: seq[int] = @[]): ReaderWatch =
+                        skipPids: seq[int] = @[];
+                        procRoot = "/proc"): ReaderWatch =
     ## A watch over `commandPid`'s tree for readers of `fifoPath`, and over
     ## the other children of `reaperPid` (not 0 when the bridge is the
-    ## reaper of what the command orphans) but `skipPids`.
+    ## reaper of what the command orphans) but `skipPids`. Read procfs
+    ## under `procRoot`, as in `holdsFile`.
     ReaderWatch(commandPid: commandPid, fifoPath: fifoPath,
+      procRoot: procRoot,
       reaperPid: reaperPid, skipPids: skipPids,
       walkEvery: HolderRebuildMillis)
 
@@ -1942,14 +2004,14 @@ when defined(linux):
     ## Whether the last look could not see the whole tree.
     watch.blind
 
-  proc childrenOf(pid: string): seq[string] =
+  proc childrenOf(pid, procRoot: string): seq[string] =
     ## The children of every thread of `pid`.
-    for kind, task in walkDir("/proc" / pid / "task"):
+    for kind, task in walkDir(procRoot / pid / "task"):
       for child in readSmall(task / "children").splitWhitespace():
         result.add child
 
   proc noteHolder(watch: var ReaderWatch; pid: string) =
-    let started = startTimeOf(pid)
+    let started = startTimeOf(pid, watch.procRoot)
     if started.len > 0:
       watch.holders.add FifoHolder(pid: pid, started: started)
 
@@ -1976,13 +2038,13 @@ when defined(linux):
     watch.device = fifo.st_dev
     watch.inode = fifo.st_ino
     let root = $watch.commandPid
-    if dirExists("/proc" / root) and
-        not fileExists("/proc" / root / "task" / root / "children"):
+    if dirExists(watch.procRoot / root) and
+        not fileExists(watch.procRoot / root / "task" / root / "children"):
       watch.blind = true
       return
     var pending = @[root]
     if watch.reaperPid > 0:
-      for child in childrenOf($watch.reaperPid):
+      for child in childrenOf($watch.reaperPid, watch.procRoot):
         var pid = 0
         try: pid = parseInt(child)
         except ValueError: continue
@@ -1992,19 +2054,19 @@ when defined(linux):
     while pending.len > 0 and seen < MaxTreeProcesses:
       let pid = pending.pop()
       inc seen
-      case holdsFile(pid, watch.device, watch.inode)
+      case holdsFile(pid, watch.device, watch.inode, watch.procRoot)
       of holdYes: watch.noteHolder(pid)
       of holdUnreadable: watch.blind = true
       of holdNo: discard
-      for child in childrenOf(pid):
+      for child in childrenOf(pid, watch.procRoot):
         pending.add child
 
   proc stillHolds(watch: ReaderWatch; holder: FifoHolder): bool =
     ## Whether a holder found earlier is the same process (same start time)
     ## and still has the FIFO open: between walks a holder may have closed
     ## it, or ended and its pid been given to an unrelated process.
-    startTimeOf(holder.pid) == holder.started and
-      holdsFile(holder.pid, watch.device, watch.inode) == holdYes
+    startTimeOf(holder.pid, watch.procRoot) == holder.started and
+      holdsFile(holder.pid, watch.device, watch.inode, watch.procRoot) == holdYes
 
   proc look*(watch: var ReaderWatch; nowMillis: int64): ReaderLook =
     ## Whether a process of the command's tree waits to read a token: it has
@@ -2012,8 +2074,13 @@ when defined(linux):
     ## reader waits (`TokenWaitChannels`). A process that holds the FIFO and
     ## waits on something else in the same `select` or `poll` reads as
     ## waiting too -- ninja does, while it wants no token -- which is why
-    ## growth backs off (`GrowBackoff`). Blind when a holder sleeps where its
-    ## wait channel cannot be read (`classifyWait`).
+    ## growth backs off (`GrowBackoff`). Blind when a thread of a holder
+    ## sleeps where its wait channel cannot be read (`classifyWait`) at
+    ## `UnknownWaitLooks` looks in a row over `UnknownWaitMillis`. Until
+    ## then such a thread is not taken for a waiting reader, nor does it end
+    ## the watch: a hidden reader waits on and reads the same at every look,
+    ## while a thread caught on its way to sleep reads normally once the
+    ## scheduler has dequeued it.
     if nowMillis >= watch.nextWalk:
       watch.walkTree()
       watch.walkEvery =
@@ -2031,15 +2098,17 @@ when defined(linux):
       for holder in watch.holders:
         if holder.pid == root: known = true
       if not known:
-        case holdsFile(root, watch.device, watch.inode)
+        case holdsFile(root, watch.device, watch.inode, watch.procRoot)
         of holdYes: watch.noteHolder(root)
         of holdUnreadable: watch.blind = true
         of holdNo: discard
     if watch.blind:
       return lookBlind
+    var unknown: seq[string]
     var i = 0
     while i < watch.holders.len:
-      let wait = holderWait(watch.holders[i].pid)
+      var unknownHere: seq[string]
+      let wait = holderWait(watch.holders[i].pid, watch.procRoot, unknownHere)
       if wait == waitNo:
         inc i
         continue
@@ -2049,8 +2118,18 @@ when defined(linux):
         watch.holders.delete(i)
         continue
       if wait == waitOnPipe:
+        # A reader is seen; hidden waits keep their count.
         return lookWaiting
-      # Asleep where the kernel will not say: a reader could be missed.
+      unknown.add unknownHere
+      inc i
+    # ASLEEP WHERE THE KERNEL WILL NOT SAY, LOOK AFTER LOOK: a reader could
+    # be missed. A `0` at one look alone is no such sign: under load a
+    # thread that has just set its sleeping state can stay queued for tens
+    # of milliseconds or more, and `get_wchan` answers `0` for it
+    # (`classifyWait`). Taken at once, such a reading turned narrowing off
+    # for good in 2 to 5 of 20 runs of a nested-client case on a loaded
+    # host.
+    if watch.unknownWaits.noteLook(unknown, nowMillis):
       watch.blind = true
       return lookBlind
     lookNotWaiting

@@ -130,6 +130,10 @@ when defined(runquotaTestKnobs):
       ## and said on stderr when applied. The real wait is too short for a
       ## test to send a signal into it reliably. A shipped binary ignores
       ## the variable.
+    GrowWaitTestVar = "RUNQUOTA_TEST_GROW_WAIT_MS"
+      ## Independent of the initial collection window: a test of the
+      ## bridge's answer can let the daemon and bridge run even on a busy
+      ## host, without delaying a client when no grow FIFO is offered.
     MaxTokenWaitTestMillis = 10_000
 
 const TokenWaitMillis* = 100
@@ -212,16 +216,16 @@ when defined(posix):
       if ignoredAtStart(sig): signal(sig, SIG_IGN)
       else: signal(sig, onKeyboardSignal)
 
-  proc tokenWaitMillis(who: string): int =
-    ## `TokenWaitMillis`, or in a test build the test knob's value (said
-    ## when applied).
-    result = TokenWaitMillis
+  proc tokenWaitMillis(who: string; grow = false): int =
+    ## The initial or post-request wait, overridden only in a test build.
+    result = if grow: GrowAnswerMillis else: TokenWaitMillis
     when defined(runquotaTestKnobs):
-      let text = getEnv(TokenWaitTestVar)
+      let name = if grow: GrowWaitTestVar else: TokenWaitTestVar
+      let text = getEnv(name)
       if text.len > 0:
         try:
           result = max(0, min(parseInt(text), MaxTokenWaitTestMillis))
-          stderr.writeLine(who & ": test knob " & TokenWaitTestVar & "=" &
+          stderr.writeLine(who & ": test knob " & name & "=" &
             $result & " applied")
         except ValueError:
           discard
@@ -398,7 +402,7 @@ when defined(posix):
         if verbose:
           stderr.writeLine(who & ": asked the jobserver bridge to grow (" &
             $(1 + tokens.held.len) & " of " & $wanted & " collected)")
-        collected = tokens.takeTokens(wanted - 1, GrowAnswerMillis)
+        collected = tokens.takeTokens(wanted - 1, tokenWaitMillis(who, grow = true))
       if not collected:
         tokens.giveTokensBack()
         result.code = 128 + int(pendingSignal)

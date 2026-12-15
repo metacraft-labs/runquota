@@ -24,7 +24,9 @@
 ##    directory as root would see them, with each `fd` entry a symlink to a
 ##    real FIFO, compared by device and inode as `/proc`'s own are. The
 ##    function under test is the one the bridge calls, with `/proc` as its
-##    root.
+##    root. A scratch tree also models a kernel built without kallsyms,
+##    where a live task has no `wchan` file. A process cannot turn that
+##    kernel option off on a running host.
 ##
 ## The rest against real tools and a real daemon is in
 ## `tests/integration/t_jobserver_command.nim` and
@@ -668,7 +670,7 @@ suite "giving unused width back":
     check daemonOnly.widthAfterDaemonLost(3, 8) == 3
 
   when defined(linux):
-    test "a wait channel of 0 from a sleeping thread cannot be read":
+    test "an absent or zero wait channel is unknown only for a sleeper":
       check classifyWait("pipe_read\n", "S") == waitOnPipe
       # What Linux 6.18.55 reports for a thread blocked on the jobserver's
       # FIFO, in a `read` and in `select`/`poll` (make, ninja): without them
@@ -678,13 +680,52 @@ suite "giving unused width back":
         waitOnPipe
       check classifyWait("do_poll.constprop.0", "S") == waitOnPipe
       check classifyWait("do_nanosleep", "S") == waitNo
-      # `0` from a running thread is no wait; from a sleeping one (no
-      # kallsyms, or a ptrace check failed) it says nothing.
+      # A failed ptrace check shows `0`, a kernel without kallsyms has
+      # no file. Both need the thread's state to distinguish a sleeper.
       check classifyWait("0", "R") == waitNo
       check classifyWait("0", "S") == waitUnknown
       check classifyWait("0", "D") == waitUnknown
       check classifyWait("0", "") == waitNo
-      check classifyWait("", "S") == waitNo
+      check classifyWait("", "S") == waitUnknown
+      check classifyWait("", "D") == waitUnknown
+      check classifyWait("", "R") == waitNo
+      check classifyWait("", "") == waitNo
+
+    test "only a thread whose wait stays hidden look after look blinds " &
+        "the watch":
+      # A hidden wait reads `0` at every look while the thread sleeps. A
+      # thread caught queued on its way to sleep reads `0` until the
+      # scheduler dequeues it (up to 183 ms measured on a loaded host), and
+      # on a loaded host another thread may be caught at the next look.
+      # Neither of those is a hidden wait.
+      const a = "/proc/10/task/10"
+      const b = "/proc/10/task/11"
+      const poll = 100'i64
+      var waits: UnknownWaits
+      check not waits.noteLook(@[], 0)
+      # Other threads at each look, or the same one with a gap: never.
+      check not waits.noteLook(@[a], 100)
+      check not waits.noteLook(@[b], 200)
+      check not waits.noteLook(@[a], 300)
+      check not waits.noteLook(@[], 400)
+      # The same thread at every look, whatever else reads `0` beside it:
+      # not before both the looks and the time are reached.
+      var now = 1_000'i64
+      check not waits.noteLook(@[a], now)
+      while now + poll < 1_000 + UnknownWaitMillis:
+        now += poll
+        check not waits.noteLook(@[a, b], now)
+      now = 1_000 + UnknownWaitMillis
+      check waits.noteLook(@[a], now)
+      # A look at which it reads anything else starts it again.
+      check not waits.noteLook(@[b], now + poll)
+      # Looks that span the time but are too few (a bridge whose own polls
+      # were held up) are not enough either.
+      var sparse: UnknownWaits
+      check not sparse.noteLook(@[a], 0)
+      check not sparse.noteLook(@[a], 2 * UnknownWaitMillis)
+      check sparse.noteLook(@[a], 2 * UnknownWaitMillis + poll)
+      check UnknownWaitLooks == 3
 
   test "which evidence each platform has":
     when defined(linux):
@@ -1030,19 +1071,45 @@ suite "giving unused width back":
     # /proc's own are. The real, unprivileged view is the case above.
     when defined(linux):
       proc fakeTask(dir, state: string; hasMap: bool;
-                    fds: openArray[string] = []) =
+                    fds: openArray[string] = []; started = 0) =
         ## One task directory as procfs shows it: `stat` with `state` in
         ## field 3, `status` with `VmSize` only while it has a memory map,
         ## and an `fd` directory whose entries link to `fds`.
         createDir(dir / "fd")
         var fields = @[state]
         for i in 1 .. 25: fields.add "0"
+        fields[19] = $started
         writeFile(dir / "stat", "4242 (python3) " & fields.join(" ") & "\n")
         writeFile(dir / "status", "Name:\tpython3\nState:\t" & state &
           "\n" & (if hasMap: "VmSize:\t  10000 kB\n" else: "") &
           "Threads:\t2\n")
         for i, target in fds:
           createSymlink(target, dir / "fd" / $(i + 3))
+
+      test "a sleeping FIFO holder without wchan blinds the watch only " &
+          "after three looks spanning a second":
+        var fifo = openJobserverFifo(0)
+        defer: fifo.closeJobserverFifo()
+        let root = createTempDir("rqproc", "")
+        defer: removeDir(root)
+        let leader = root / "4242"
+        let task = leader / "task" / "4242"
+        fakeTask(leader, "S", true, [fifo.path])
+        fakeTask(task, "R", true)
+        writeFile(task / "children", "")
+        let worker = leader / "task" / "4243"
+        fakeTask(worker, "S", true)
+        var watch = initReaderWatch(4242, fifo.path, procRoot = root)
+        check watch.look(0) == lookNotWaiting
+        check watch.holderCount == 1
+        check watch.look(500) == lookNotWaiting
+        # The worker exits. Its replacement has the same tid, so only
+        # the start time shows that the first two looks belong to another
+        # thread. The running leader must never count.
+        fakeTask(worker, "S", true, started = 42)
+        check watch.look(1_000) == lookNotWaiting
+        check watch.look(1_500) == lookNotWaiting
+        check watch.look(2_000) == lookBlind
 
       test "a leader that has left is read through its live threads even " &
           "when its own fd directory opens empty (root's view)":
