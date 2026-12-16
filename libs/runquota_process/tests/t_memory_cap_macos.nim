@@ -68,6 +68,7 @@ const
   SleepArgument = "--sleep-pidfile"           ## <path>: write the pid, sleep 20 s
   ForkStormArgument = "--fork-storm"          ## <dir>: fork children, bounded
   StormPidFile = "storm.pid"
+  StormPidStagingSuffix = ".storm-pid"        ## beside the storm's dir, renamed in
   StormMaxChildren = 300
   StormLifetimeMillis = 8_000
   StormChildMillis = 3_000
@@ -149,8 +150,18 @@ when defined(macosx):
       # orphaned storm holds at most `StormMaxChildren` processes (300; it
       # forks them in about 0.3 s) and is gone about 3 s after its last
       # fork. It writes its own pid so the test kills it in any case.
+      #
+      # THE PID FILE APPEARS WHOLE, BY RENAME. `writeFile` creates the file
+      # and then writes it, and a storm at background priority is often
+      # killed by the cap between the two: the test then read an empty
+      # file and its cleanup failed on `parseInt("")` (seen on a CI
+      # runner). Written beside `dir` (a name inside it would be read as a
+      # child's pid) and renamed in, the file either holds the pid or does
+      # not exist, and a storm killed before the rename is already gone.
       let dir = paramStr(2)
-      writeFile(dir / StormPidFile, $getpid())
+      let pidStaging = dir & StormPidStagingSuffix
+      writeFile(pidStaging, $getpid())
+      moveFile(pidStaging, dir / StormPidFile)
       let started = epochTime()
       var forked = 0
       while forked < StormMaxChildren and
@@ -404,6 +415,8 @@ when defined(macosx):
             if kind == pcFile and path.extractFilename != StormPidFile:
               discard kill(Pid(parseInt(path.extractFilename)), SIGKILL)
           removeDir(dir)
+          # A storm killed between its write and its rename leaves this.
+          removeFile(dir & StormPidStagingSuffix)
       check totalForked > 0
       check totalSurvivors == 0
 
