@@ -25,6 +25,8 @@ import std/[algorithm, json, monotimes, options, os, strutils, tables,
 
 import runquota_observation_store
 import ./approved
+import ./benchmarks
+import ./bench_read
 import ./artifact
 import ./clickhouse
 import ./ingest
@@ -77,6 +79,9 @@ type
     rollupDrift*: int64
       ## `rollups.rollupDrift` as last computed; -1 before it is, or when
       ## computing it failed.
+    bench*: BenchSettings
+      ## The organisation and GitHub's keys, for benchmark tokens
+      ## (`benchmarks`).
     now*: proc (): int64 {.gcsafe.}
       ## Unix milliseconds; replaceable so a test can move to another day.
     metrics: HubMetrics
@@ -247,7 +252,8 @@ proc handleIngest*(service: var HubService; authorization, contentType,
   try:
     createDir(work)
     outcome = ingestArtifact(service.ch, host, artifactPath, work, now,
-      unshippedPruned = pruned, approved = service.approved)
+      unshippedPruned = pruned, approved = service.approved,
+      bench = service.bench)
   except CatchableError as error:
     # ClickHouse unreachable, a full disk: the hub's failure, not the
     # artifact's. Not recorded; the host resends after its backoff.
@@ -353,6 +359,20 @@ proc handleMetrics*(service: HubService): HubResponse =
     lines.add("runquota_hub_rollup_drift " & $service.rollupDrift)
   HubResponse(status: 200, contentType: "text/plain; version=0.0.4",
     body: lines.join("\n") & "\n")
+
+proc handleBenchReadRequest*(service: var HubService; route, query,
+                             authorization: string): HubResponse =
+  ## A benchmark read (`bench_read.handleBenchRead`), counted in `/metrics`
+  ## like the other reads.
+  let outcome = service.ch.handleBenchRead(route, query, authorization,
+    service.bench, service.now())
+  service.metrics.reads.mgetOrPut((route, outcome.reason), 0) += 1
+  if outcome.status == 200:
+    HubResponse(status: 200, contentType: "application/json",
+      body: outcome.body)
+  else:
+    jsonResponse(outcome.status, %*{"outcome": outcome.reason,
+      "detail": outcome.detail})
 
 proc handleReadRequest*(service: var HubService; route, query,
                         authorization: string): HubResponse =

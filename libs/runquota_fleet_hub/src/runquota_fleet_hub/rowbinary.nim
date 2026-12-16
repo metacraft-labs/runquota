@@ -59,6 +59,12 @@ proc putString*(w: var RowBinaryWriter; value: string) =
   w.putVarUInt(uint64(value.len))
   w.buf.add(value)
 
+proc putStringArray*(w: var RowBinaryWriter; values: openArray[string]) =
+  ## `Array(String)`: the count as a VarUInt, then each string.
+  w.putVarUInt(uint64(values.len))
+  for v in values:
+    w.putString(v)
+
 proc putMap*(w: var RowBinaryWriter; entries: openArray[(string, int64)]) =
   ## A `Map(String, Int64)`, which RowBinary writes as an
   ## `Array(Tuple(String, Int64))`: the entry count, then each key and value

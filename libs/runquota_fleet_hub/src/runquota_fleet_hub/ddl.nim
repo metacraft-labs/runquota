@@ -86,7 +86,8 @@ import ./views
 export hub_table
 
 const
-  hubSchemaRevision* = 5'i64
+  hubSchemaRevision* = 6'i64
+    ## 6: the benchmark tables and registries (`benchmarks`).
     ## 5: `key_daily` keyed by owner too, `owner_consent`, `owner_erasure`
     ## and the erased-row counts (`consent`).
     ## The revision of the hub's own DDL (its tables and columns beside the
@@ -264,9 +265,11 @@ proc artifactTablesIn(detail: var string): seq[HubTable] =
     detail = names.error.strip()
     return @[]
   for name in names.outputLines:
-    if name in consentTables:
+    if name in consentTables or name in benchTables:
       # The hosts' consent and erasure rows are not stored as shipped: the
-      # hub keeps them in its own `owner_consent` and `owner_erasure`.
+      # hub keeps them in its own `owner_consent` and `owner_erasure`. Its
+      # benchmark tables are its own too, with what it verified of each
+      # record (`benchmarks`).
       continue
     var table = describeTable(path, name, detail)
     if table.name.len == 0:
@@ -312,7 +315,8 @@ proc createTableStatement*(table: HubTable; database: string): string =
     columns.add(columnDefinition(c))
   columns.add(table.indexes)
   "CREATE TABLE IF NOT EXISTS " & database & "." & table.name & " (" &
-    columns.join(", ") & ") ENGINE = " & table.engineClause
+    columns.join(", ") & ") ENGINE = " & table.engineClause &
+    (if table.ttl.len > 0: " TTL " & table.ttl else: "")
 
 proc fleetTables*(detail: var string;
                   extensionTables: openArray[HubTable] = [];

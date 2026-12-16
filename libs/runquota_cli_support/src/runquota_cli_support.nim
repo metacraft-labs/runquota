@@ -1837,7 +1837,13 @@ proc runThinApp*(programName: string): int =
         # with the CI job's OIDC token (`bench`).
         if args.len >= 2 and args[1] == "record":
           return runBenchRecord(args[2 .. ^1])
-        stderr.writeLine(benchUsage)
+        # `bench compare` and `bench history`: reads of the fleet hub.
+        if args.len >= 2 and args[1] == "compare":
+          return runBenchCompare(args[2 .. ^1])
+        if args.len >= 2 and args[1] == "history":
+          return runBenchHistory(args[2 .. ^1])
+        stderr.writeLine(benchUsage & "\n" & compareUsage & "\n" &
+          historyUsage)
         return 2
       of "fleet":
         # `fleet ship`: the shipper a timer runs (`fleet_ship`).

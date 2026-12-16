@@ -32,6 +32,9 @@ type
     indexes*: seq[string]
       ## Data-skipping index clauses (`INDEX <name> <expr> TYPE <type>
       ## GRANULARITY 1`).
+    ttl*: string
+      ## The `TTL` clause's expression, after the engine and its sorting
+      ## key; "" for none.
 
 proc isStored*(column: HubColumn): bool =
   ## A column that holds values (not an `ALIAS`).

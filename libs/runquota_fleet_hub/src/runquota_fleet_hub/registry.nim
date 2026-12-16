@@ -122,6 +122,11 @@ type
       ## Per table, the artifact's own rows a tombstone covered, which were
       ## not inserted.
 
+const benchExpiry = "toDateTime(intDiv(recorded_at_unix_millis, 1000)) + " &
+  "INTERVAL 90 DAY DELETE WHERE attested_push = 0"
+  ## A benchmark row that is not an attested push leaves 90 days after it
+  ## was recorded (§ Retention).
+
 proc registryTables*(): seq[HubTable] =
   ## The hub's own tables, beside the artifact's (`ddl.createFleetSchema`).
   proc col(name, chType: string): HubColumn =
@@ -162,6 +167,65 @@ proc registryTables*(): seq[HubTable] =
       col("recorded_at_unix_millis", "Int64")],
       engine: "ReplacingMergeTree ORDER BY (host_id, owner_uid, " &
         "erased_before_unix_millis)"),
+    # Benchmarks (revision 6, `benchmarks`): the hosts' records and results
+    # as shipped, with what the hub decided of each record's token; the
+    # attestations it verified; the operator's registries of repositories
+    # and of the hosts and classes allowed to produce baselines; and every
+    # signing key GitHub has published, kept across rotations. A record
+    # that is not an attested push leaves after 90 days, its results and
+    # attestation with it; an attested push is kept.
+    HubTable(name: "benchmark_records", columns: @[col("host_id", "String"),
+      col("record_id", "String"), col("hardware_id", "String"),
+      col("owner_uid", "Int64"), col("task_id", "String"),
+      col("run_id", "Nullable(String)"), col("git_commit", "Nullable(String)"),
+      col("git_ref", "Nullable(String)"), col("mode", "String"),
+      col("recorded_at_unix_millis", "Int64"), col("attested", "UInt8"),
+      col("attested_push", "UInt8"), col("unattested_reason", "String"),
+      col("received_at_unix_millis", "Int64")],
+      engine: "ReplacingMergeTree ORDER BY (host_id, record_id)",
+      ttl: benchExpiry),
+    HubTable(name: "benchmark_results", columns: @[col("host_id", "String"),
+      col("record_id", "String"), col("metric", "String"),
+      col("unit", "String"), col("value", "Float64"),
+      col("direction", "String"), col("samples", "Int64"),
+      col("shape", "String"), col("verdict", "Nullable(String)"),
+      col("condition_gap", "Nullable(String)"),
+      col("extra", "Nullable(String)"),
+      col("recorded_at_unix_millis", "Int64"),
+      col("attested_push", "UInt8")],
+      engine: "ReplacingMergeTree ORDER BY (host_id, record_id, metric)",
+      ttl: benchExpiry),
+    HubTable(name: "benchmark_attestations", columns: @[
+      col("host_id", "String"), col("record_id", "String"),
+      col("task_id", "String"), col("mode", "String"),
+      col("github_repository_id", "Int64"),
+      col("repository_owner_id", "Int64"), col("repository", "String"),
+      col("sha", "String"), col("ref", "String"),
+      col("event_name", "String"), col("workflow_ref", "String"),
+      col("job_workflow_ref", "String"), col("run_id", "Int64"),
+      col("run_attempt", "Int64"), col("runner_environment", "String"),
+      col("jti", "String"), col("iat", "Int64"), col("exp", "Int64"),
+      col("recorded_at_unix_millis", "Int64"), col("attested_push", "UInt8"),
+      col("verified_at_unix_millis", "Int64")],
+      engine: "ReplacingMergeTree ORDER BY (host_id, record_id)",
+      ttl: benchExpiry),
+    HubTable(name: "bench_repositories", columns: @[
+      col("github_repository_id", "Int64"), col("repository_id", "String"),
+      col("canonical_remote", "String"),
+      col("mainline_refs", "Array(String)"),
+      col("workflows", "Array(String)"), col("removed", "UInt8"),
+      col("version", "Int64")],
+      engine: "ReplacingMergeTree(version) ORDER BY github_repository_id"),
+    HubTable(name: "bench_hosts", columns: @[col("fleet_name", "String"),
+      col("bench_class", "String"), col("hardware_id", "String"),
+      col("description", "String"), col("revoked", "UInt8"),
+      col("version", "Int64")],
+      engine: "ReplacingMergeTree(version) ORDER BY (fleet_name, " &
+        "bench_class)"),
+    HubTable(name: "oidc_keys", columns: @[col("kid", "String"),
+      col("modulus", "String"), col("exponent", "String"),
+      col("seen_at_unix_millis", "Int64")],
+      engine: "ReplacingMergeTree(seen_at_unix_millis) ORDER BY kid"),
     # `durability`'s checkpoints: the newest by `sequence` is the one read.
     HubTable(name: "hub_checkpoints", columns: @[col("slot", "Int64"),
       col("sequence", "Int64"), col("at_unix_millis", "Int64"),

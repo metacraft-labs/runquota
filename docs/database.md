@@ -1520,6 +1520,98 @@ never the token):
 default, `runquotad --measurement fleet-ship=off`) is the daemon-side switch
 for the journal; it does nothing on a host without `[fleet]`.
 
+### Benchmark records
+
+A continuous benchmark records its results through the daemon, which knows
+the hardware they were measured on, and the fleet store keeps them as the
+history a new run is compared with.
+
+**Recording (schema version 18).** `runquota bench record --suite NAME
+[--direction smaller|bigger] [--mode measure|correctness] FILE.json` reads
+the benchmark interchange file, a JSON array with one object per metric:
+
+```json
+[{"name": "wall", "unit": "ms", "value": 12.5, "samples": 10,
+  "shape": "unimodal", "direction": "smaller",
+  "extra": "alert-threshold=110%"}]
+```
+
+`name`, `unit`, `value`, `samples` (1 or more) and `shape` are required;
+`direction`, `verdict`, `condition_gap` and `extra` are optional. An entry
+without `direction` takes `--direction`; when neither gives one, or a
+metric is named twice, or a field is missing or past its bound, the whole
+file is refused, naming each problem. The suite is a task of kind `bench`
+in the repository GitHub Actions names (`GITHUB_SERVER_URL`,
+`GITHUB_REPOSITORY`), else the checkout's `origin`; the commit and ref come
+from `GITHUB_SHA` and `GITHUB_REF`, else from the checkout.
+
+The CLI sends it to the daemon (`RecordBenchmark`, protocol minor 32). The
+daemon stamps the record with its host, its current hardware identity, the
+caller (from the connection's peer credentials) and the time, and writes
+one `benchmark_records` row and one `benchmark_results` row per metric in
+one transaction. A daemon with capture off, or without a known host or
+hardware identity, refuses the record: a benchmark without its hardware is
+not a benchmark. Bounds: at most 1,024 results; a metric, unit, shape,
+verdict or condition gap at most 256 bytes; `extra` at most 4 KiB.
+
+**The token.** In GitHub Actions with `id-token: write`, the CLI requests
+the job's OIDC token with the audience `runquota-hub/attest/<host_id>`,
+naming the host whose daemon records it
+(https://docs.github.com/en/actions/security-for-github-actions/security-hardening-your-deployments/about-security-hardening-with-openid-connect).
+The daemon reads the token's claims, without verifying the signature,
+which is the fleet hub's work, and refuses the record when the token has
+expired, names another host's audience, has no `jti` or one the store
+already holds, or when the caller is not a service account (an owner
+`[fleet] share-owners` names and `agent-owners` does not). A token taken
+from a job's log later is expired; one taken while it is live is good on
+its own host only, and once. Without a token, any caller records
+unattested history.
+
+**Shipping.** The record is journaled and ships with its results in the
+artifact of its owner's class, by the same consent and erasure as a run:
+whole under `ci` for a service account, apart from the path scan; under
+`default` for a person who consents, with the token, its `jti` and the
+results' `extra` removed and the ref a token. A full export and a merge
+never carry the benchmark tables; a backfill journals the records since its
+date; retention keeps the tasks a record names.
+
+**At the hub.** The hub verifies each record's token against GitHub's
+published keys, which it fetches with `curl` and keeps across rotations,
+with the `openssl` binary: the signature (RS256), the issuer, the audience
+naming the record's own host (which the hub has bound to the shipping
+credential), the organisation (`--github-owner-id`), a repository the
+operator registered (`runquota-hubd bench repos add <github-repository-id>
+<remote> --mainline REF`) whose chain id is the record's, the commit, a
+self-hosted runner, the times, and that neither its `jti` nor its (run,
+attempt, suite) attested another record. A record that fails is kept
+unattested, with the reason. A record that is not an attested push leaves
+the hub after 90 days. An owner's erasure removes their records and results
+like their runs.
+
+**Comparing.** A baseline is the median of the newest attested mainline
+pushes of the suite (the first attempt of each commit), from hosts the
+operator approved in the caller's hardware class: `runquota-hubd bench
+approve <fleet-name> <hardware-id>` prints the class the hardware projects
+to (its architecture, CPU model, cores, RAM rounded down to a power-of-two
+GiB, disk class, virtualization and CPU share group, never the kernel or
+OS version), and records it when run again with `--class <id>`.
+
+```text
+runquota bench compare --suite NAME [--baseline-runs 10]
+                       [--threshold 120% | --threshold-from-extra] FILE.json
+runquota bench history --suite NAME [--metric M] [--repository R] [--limit 50] [--json]
+```
+
+`compare` reads `GET /v1/bench/baseline` with the job's OIDC token
+(audience `runquota-hub/read`, its own repository only) or a reader token
+naming the repository, and exits 0 for no regression, 1 for a regression
+past the threshold in a metric's direction (with a `::warning::` line in
+GitHub Actions), 3 when no metric has three baseline results in the class,
+4 when the comparison is unavailable (no token, no hub, no daemon), and 2
+on a usage or input error. It prints a markdown comment beginning
+`<!-- runquota-bench:<suite>:<runner os> -->`, which the workflow finds
+and updates. `history` prints each approved class's records, newest first.
+
 ## State-boundary requirements
 
 Any persistent RunQuota state must document schema ownership, migrations, backup,

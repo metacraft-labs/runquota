@@ -380,7 +380,14 @@ proc ackExport*(store: ObservationStore; seq: int64; failed: bool;
   if seq < 0 or seq > status.lastExportedSeq:
     return "acknowledged seq " & $seq & " is past the last export (" &
       $status.lastExportedSeq & ")"
+  # A benchmark record's token goes once the hub has it: it names the
+  # GitHub account that triggered the job, which the record's owner (the
+  # runner account) does not speak for, and the hub keeps what it verified.
   if not store.runStatement(
+      "update benchmark_records set oidc_jwt = null where oidc_jwt is not " &
+      "null and record_id in (select row_id from ship_journal where " &
+      "table_name = 'benchmark_records' and host_id = " &
+      "benchmark_records.host_id and seq <= " & $seq & ");\n" &
       "update fleet_shipping set acked_seq = max(acked_seq, " & $seq &
       "), consecutive_failures = 0, last_error = null, " &
       "next_attempt_at_unix_millis = null, deferring_since_unix_millis = " &

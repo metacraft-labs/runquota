@@ -60,6 +60,8 @@ import std/[asyncdispatch, asyncnet, nativesockets, net, os, parseopt, posix,
   strutils, tables, times]
 
 import ./approved
+import ./benchmarks
+import ./bench_read
 import ./clickhouse
 import ./consent
 import ./ddl
@@ -75,7 +77,9 @@ const
   usageText* = """usage:
   runquota-hubd serve --listen HOST:PORT --scratch DIR
                       [--approved-extensions FILE]
-                      [--checkpoint-interval-millis N] [connection]
+                      [--checkpoint-interval-millis N]
+                      [--github-owner-id N] [--oidc-jwks-url URL]
+                      [connection]
   runquota-hubd schema --scratch DIR [--approved-extensions FILE] [connection]
   runquota-hubd hosts add <fleet-name> --host-id ID [--role ROLE]
                           [--daily-allowance-bytes N] [connection]
@@ -85,6 +89,15 @@ const
                              [connection]
   runquota-hubd readers add|remove <name> [connection]
   runquota-hubd readers list [connection]
+  runquota-hubd bench repos add <github-repository-id> <remote>
+                                --mainline REF [--mainline REF]...
+                                [--workflow REF]... [connection]
+  runquota-hubd bench repos remove <github-repository-id> [connection]
+  runquota-hubd bench repos list [connection]
+  runquota-hubd bench approve <fleet-name> <hardware-id> [--class ID]
+                              [connection]
+  runquota-hubd bench revoke <fleet-name> <class> [connection]
+  runquota-hubd bench hosts [connection]
 connection: --clickhouse URL --clickhouse-user NAME
             --clickhouse-password-file PATH --database NAME"""
 
@@ -94,6 +107,9 @@ type
     clickhouse, user, passwordFile, database: string
     listen, scratch, hostId, role, approvedFile: string
     dailyAllowanceBytes, checkpointIntervalMillis: int64
+    githubOwnerId: int64
+    jwksUrl, benchClass: string
+    mainline, workflow: seq[string]
     help: bool
       ## `--help` or `-h` anywhere: print the usage, run nothing.
 
@@ -130,6 +146,17 @@ proc parseArgs(params: seq[string]): HubdArgs =
       of "host-id": result.hostId = value
       of "role": result.role = value
       of "approved-extensions": result.approvedFile = value
+      of "oidc-jwks-url": result.jwksUrl = value
+      of "class": result.benchClass = value
+      of "mainline": result.mainline.add(value)
+      of "workflow": result.workflow.add(value)
+      of "github-owner-id":
+        try: result.githubOwnerId = parseBiggestInt(value)
+        except ValueError:
+          raise newException(UsageError, "--github-owner-id: " & value)
+        if result.githubOwnerId <= 0:
+          raise newException(UsageError, "--github-owner-id: a positive " &
+            "number, the organisation's GitHub id")
       of "daily-allowance-bytes":
         try: result.dailyAllowanceBytes = parseBiggestInt(value)
         except ValueError:
@@ -351,7 +378,8 @@ proc drain(client: AsyncSocket) {.async.} =
     discard
 
 const routeTable* = [("/v1/ingest", "POST"), ("/v1/formats", "GET"),
-  ("/metrics", "GET"), (topRoute, "GET"), (exportRoute, "GET")]
+  ("/metrics", "GET"), (topRoute, "GET"), (exportRoute, "GET"),
+  (baselineRoute, "GET"), (historyRoute, "GET")]
   ## Every path the hub answers, with its method: the hub's whole vocabulary
   ## (module header).
 
@@ -372,6 +400,9 @@ proc route*(service: var HubService; request: HubRequest): HubResponse =
       request.body)
   of "/v1/formats": handleFormats()
   of "/metrics": service.handleMetrics()
+  of baselineRoute, historyRoute:
+    service.handleBenchReadRequest(request.path, request.query,
+      request.header("Authorization"))
   else:
     service.handleReadRequest(request.path, request.query,
       request.header("Authorization"))
@@ -525,6 +556,8 @@ proc runHubd*(params: seq[string]): int =
       let service = new HubService
       service[] = newHubService(ch, args.scratch)
       service.approved = approved
+      service.bench = BenchSettings(githubOwnerId: args.githubOwnerId,
+        jwksUrl: args.jwksUrl)
       let bootId = currentBootId()
       stopOnSignals(ch, bootId)
       let window = ch.recoverDurability(bootId, nowMillis())
@@ -601,6 +634,79 @@ proc runHubd*(params: seq[string]): int =
             stdout.writeLine(reader.name & "\t" & $reader.addedAtUnixMillis)
       else:
         raise newException(UsageError, "readers add|remove|list")
+    of "bench":
+      # Benchmarks (docs/database.md, "Benchmark records"): the
+      # repositories whose mainline pushes produce baselines, and the hosts
+      # and hardware classes allowed to produce them.
+      if words.len < 2:
+        raise newException(UsageError, "bench repos|approve|revoke|hosts")
+      let ch = args.connect()
+      case words[1]
+      of "repos":
+        if words.len == 3 and words[2] == "list":
+          for r in ch.loadBenchRepositories().values:
+            stdout.writeLine([$r.githubRepositoryId, r.canonicalRemote,
+              r.mainlineRefs.join(","), r.workflows.join(",")].join("\t"))
+        elif words.len == 5 and words[2] == "add":
+          var id: int64
+          try: id = parseBiggestInt(words[3])
+          except ValueError:
+            raise newException(UsageError, "bench repos add: the GitHub " &
+              "repository id is a number, not " & words[3])
+          let failure = ch.addBenchRepository(id, words[4], args.mainline,
+            args.workflow, nowMillis())
+          if failure.len > 0:
+            stderr.writeLine("runquota-hubd: bench repos add: " & failure)
+            return 1
+        elif words.len == 4 and words[2] == "remove":
+          var id: int64
+          try: id = parseBiggestInt(words[3])
+          except ValueError:
+            raise newException(UsageError, "bench repos remove: the GitHub " &
+              "repository id is a number, not " & words[3])
+          ch.removeBenchRepository(id, nowMillis())
+        else:
+          raise newException(UsageError, "bench repos add|remove|list")
+      of "approve":
+        if words.len != 4:
+          raise newException(UsageError, "bench approve <fleet-name> " &
+            "<hardware-id> [--class ID]")
+        var found = false
+        for host in ch.loadRegistry().hosts:
+          if host.fleetName == words[2]:
+            found = true
+        if not found:
+          stderr.writeLine("runquota-hubd: no host is registered as " &
+            words[2])
+          return 1
+        var description = ""
+        let class = ch.benchClassOf(words[3], description)
+        if class.len == 0:
+          stderr.writeLine("runquota-hubd: the hub holds no hardware " &
+            "identity " & words[3])
+          return 1
+        stdout.writeLine("class " & class & ": " & description)
+        # The operator confirms by naming the class back: a host's own
+        # claim decides nothing until then.
+        if args.benchClass.len == 0:
+          stdout.writeLine("not approved: run again with --class " & class &
+            " to approve " & words[2] & " in this class")
+          return 0
+        if args.benchClass != class:
+          stderr.writeLine("runquota-hubd: --class " & args.benchClass &
+            " is not this hardware's class")
+          return 1
+        discard ch.approveBenchHost(words[2], words[3], nowMillis(),
+          description)
+        stdout.writeLine("approved " & words[2] & " in class " & class)
+      of "revoke":
+        if words.len != 4:
+          raise newException(UsageError, "bench revoke <fleet-name> <class>")
+        ch.revokeBenchHost(words[2], words[3], nowMillis())
+      of "hosts":
+        stdout.write(ch.benchHostsText())
+      else:
+        raise newException(UsageError, "bench repos|approve|revoke|hosts")
     else:
       raise newException(UsageError, "unknown command " & words[0])
     0

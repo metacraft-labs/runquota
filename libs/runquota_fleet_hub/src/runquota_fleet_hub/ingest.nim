@@ -50,6 +50,7 @@ import runquota_core/sha256
 import runquota_core/sqlite_inproc
 import runquota_observation_store
 import ./approved
+import ./benchmarks
 import ./artifact
 import ./clickhouse
 import ./consent
@@ -232,7 +233,8 @@ proc ingestArtifact*(ch: ClickHouse; host: RegisteredHost;
                      artifactPath, scratchDir: string; nowUnixMillis: int64;
                      unshippedPruned: seq[(string, int64)] = @[];
                      approved: seq[ApprovedExtension] = @[];
-                     stopAfterTables = -1): IngestResult =
+                     stopAfterTables = -1;
+                     bench = BenchSettings()): IngestResult =
   ## The module header's five steps for one artifact `host` shipped, using
   ## `scratchDir` (empty, private to this ingest). The caller runs one
   ## ingest at a time for the whole hub. `stopAfterTables` stops after that
@@ -285,6 +287,8 @@ proc ingestArtifact*(ch: ClickHouse; host: RegisteredHost;
   var erasedExecutions = initHashSet[string]()
   var erasedRuns = initHashSet[string]()
   var onArrival = initOrderedTable[string, int64]()
+  var benchRecords: seq[ShippedRecord] = @[]
+  var benchResults: seq[ShippedResult] = @[]
   try:
 
     # Step 2.
@@ -367,6 +371,34 @@ proc ingestArtifact*(ch: ClickHouse; host: RegisteredHost;
       for run in coveredRuns:
         if run notin survivingRuns:
           erasedRuns.incl(run)
+
+    # BENCHMARK RECORDS (store schema 18): bound to this host like every
+    # row, and dropped on arrival when a tombstone covers their owner at the
+    # time they were recorded; their results go with them.
+    var shippedRecords: seq[ShippedRecord] = @[]
+    var shippedResults: seq[ShippedResult] = @[]
+    let benchFailure = readShippedBenchmarks(artifactPath, host.hostId,
+      shippedRecords, shippedResults)
+    if benchFailure.startsWith("foreign:"):
+      return refuse(foreignHostRefusal, benchFailure["foreign:".len .. ^1].
+        strip())
+    if benchFailure.len > 0:
+      return refuse(copyFailedRefusal, benchFailure)
+    var droppedRecords = initHashSet[string]()
+    for r in shippedRecords:
+      if r.ownerUid in tombstones and
+          r.recordedAtUnixMillis < tombstones[r.ownerUid]:
+        droppedRecords.incl(r.recordId)
+        onArrival["benchmark_records"] =
+          onArrival.getOrDefault("benchmark_records") + 1
+      else:
+        benchRecords.add(r)
+    for x in shippedResults:
+      if x.recordId in droppedRecords:
+        onArrival["benchmark_results"] =
+          onArrival.getOrDefault("benchmark_results") + 1
+      else:
+        benchResults.add(x)
 
     proc erasedOnArrival(table: HubTable; row: seq[SqlValue]): bool =
       ## Whether a tombstone covers this row, through its execution or run.
@@ -506,6 +538,19 @@ proc ingestArtifact*(ch: ClickHouse; host: RegisteredHost;
     if i == stopAfterTables:
       return IngestResult(refusal: interruptedRefusal, digest: batch.digest,
         tables: result.tables)
+
+  # The benchmark records, verified, after the rows they name (their task
+  # and hardware identity came with the stored tables).
+  # A tool the hub needs (curl, openssl) or GitHub's keys unavailable is
+  # the hub's failure: the artifact is sent again, and every step above is
+  # idempotent, so nothing is decided on a fault of the hub's.
+  try:
+    for (table, n) in ch.recordBenchmarks(host.hostId, benchRecords,
+        benchResults, bench, nowUnixMillis):
+      result.tables.add(TableCount(table: table, inserted: int(n),
+        skipped: 0))
+  except BenchToolError as error:
+    return refuse(internalFailure, error.msg)
 
   # Step 5.
   batch.outcome = acceptedOutcome

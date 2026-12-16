@@ -13,7 +13,9 @@
 ## reached through an execution (profiles, extension and carried rows),
 ## then the executions (the owner's own, and every execution of a run the
 ## tombstone covers, whoever owns it: a run's executions go with it, as on
-## the host), then those runs, with their run ends.
+## the host), then those runs, with their run ends; then the owner's
+## benchmark records made before the erasure, their results and
+## attestations first.
 ## `key_daily` twice. Before the executions go, every day an erased
 ## execution counts in (another owner's, in a covered run; the owner's own,
 ## past the erasure's day) is recomputed without it.
@@ -255,6 +257,17 @@ proc eraseStored*(ch: ClickHouse; erasure: string): seq[(string, int64)] =
   let runs = erase("runs", "(host_id, run_id) IN (" & erasedRuns & ")")
   if runs > 0:
     result.add(("runs", runs))
+  # The owner's benchmark records made before the erasure, their results
+  # and attestations first (`benchmarks`).
+  let erasedRecords = "SELECT b.host_id, b.record_id FROM benchmark_records " &
+    "AS b INNER JOIN " & tomb & " AS t ON b.host_id = t.host_id AND " &
+    "b.owner_uid = t.owner_uid WHERE b.recorded_at_unix_millis < " &
+    "t.erased_before_unix_millis"
+  for table in ["benchmark_results", "benchmark_attestations",
+                "benchmark_records"]:
+    let n = erase(table, "(host_id, record_id) IN (" & erasedRecords & ")")
+    if n > 0:
+      result.add((table, n))
   # The rollup, by day: every day up to the erasure's own is the owner's
   # rows deleted; that day is recomputed from the raw rows that remain.
   let owner = "(host_id, owner_uid) IN (SELECT host_id, owner_uid FROM " &
@@ -283,7 +296,8 @@ proc eraseStored*(ch: ClickHouse; erasure: string): seq[(string, int64)] =
   # later erasure, and with it every host that sends one.
   # https://clickhouse.com/docs/en/operations/system-tables/parts
   var erasable = ch.executionTables()
-  erasable.add(["executions", "run_ends", "runs", "key_daily"])
+  erasable.add(["executions", "run_ends", "runs", "key_daily",
+    "benchmark_results", "benchmark_attestations", "benchmark_records"])
   for table in erasable:
     let partitions = ch.execute("SELECT DISTINCT partition_id FROM " &
       "system.parts WHERE database = currentDatabase() AND table = " &

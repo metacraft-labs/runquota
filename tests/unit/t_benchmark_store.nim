@@ -16,7 +16,8 @@
 ##   ref, `extra`, its results, and the closure the hub needs (the suite's
 ##   task and repository, the hardware identity, the owner's row).
 ##   Mutations: the results not copied; the task closure leaving out the
-##   record's task.
+##   record's task. Once acknowledged, the host drops the token and keeps
+##   its jti.
 ## * A person's record ships only inside their consent, under `default`:
 ##   no token, no `extra`, the ref a token; a stranger's never ships.
 ##   Mutation: the token kept in a person's artifact.
@@ -156,6 +157,11 @@ suite "benchmark records travel by consent":
       $Service & ";") == "ci-runner-1"
     check scalar(art, "select value from export_manifest where key = " &
       "'policy';") == "ci"
+    # Once the hub has it, the host keeps no copy of the token: it names
+    # the GitHub account that triggered the job.
+    check store.ackExport(exported.lastSeq, false, "", 0, 2100) == ""
+    check scalar(store.path, "select coalesce(oidc_jwt, 'gone') || ' ' || " &
+      "oidc_jti from benchmark_records;") == "gone j-1"
 
   test "a person's record ships inside consent under default; a stranger's never":
     let dir = createTempDir("rq-bench-", "")

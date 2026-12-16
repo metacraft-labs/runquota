@@ -76,12 +76,13 @@ proc freshHub*(server: ClickHouse): (ClickHouse, RegisteredHost,
   (db, registry.hosts[0], registry.hosts[1])
 
 proc ingest*(db: ClickHouse; host: RegisteredHost; artifact, dir: string;
-             stopAfterTables = -1): IngestResult =
+             stopAfterTables = -1; bench = BenchSettings();
+             now = Now): IngestResult =
   ## `artifact` ingested as `host` ships it, with a scratch directory of
   ## its own under `dir`.
   let scratch = createTempDir("rq_hub_scratch_", "", dir)
-  db.ingestArtifact(host, artifact, scratch, Now,
-    stopAfterTables = stopAfterTables)
+  db.ingestArtifact(host, artifact, scratch, now,
+    stopAfterTables = stopAfterTables, bench = bench)
 
 proc count*(db: ClickHouse; table: string): string =
   db.execute("SELECT count() FROM " & table).strip()
