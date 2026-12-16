@@ -820,6 +820,111 @@ proc appendStatementsAt*(path: string;
   SqliteOutcome(ok: outcome.ok, exitCode: (if outcome.ok: 0 else: 1),
     output: outcome.output, error: outcome.error)
 
+proc benchmarkRecordProblem(record: BenchmarkRecord;
+                            results: openArray[BenchmarkResult]): string =
+  ## Why ``record`` cannot be written, or "". Every bound of
+  ## docs/database.md, "Benchmark records", checked before any write, so a
+  ## refused record leaves nothing behind.
+  proc within(label: string; value: Option[string];
+              limit = maxBenchmarkTextBytes): string =
+    if value.isSome and value.get.len > limit:
+      label & " is over " & $limit & " bytes" else: ""
+  if results.len == 0:
+    return "a benchmark record needs at least one result: no results"
+  if results.len > maxBenchmarkResults:
+    return "a benchmark record holds at most " & $maxBenchmarkResults &
+      " results, not " & $results.len
+  if record.recordId.len == 0 or record.recordId.len > maxBenchmarkTextBytes:
+    return "the record id is empty or over " & $maxBenchmarkTextBytes &
+      " bytes"
+  if record.task.kind != "bench":
+    return "the suite must be a task of kind bench, not " & record.task.kind
+  if not validTaskContent(record.task.kind, record.task.name) or
+      not isCanonicalRemote(record.task.canonicalRemote):
+    return "the suite's name or repository is not a valid task identity"
+  for problem in [within("git_commit", record.gitCommit),
+                  within("git_ref", record.gitRef),
+                  within("the token", record.oidcJwt, maxBenchmarkTokenBytes),
+                  within("the token's jti", record.oidcJti)]:
+    if problem.len > 0:
+      return problem
+  if record.oidcJwt.isSome != record.oidcJti.isSome:
+    return "a token and its jti come together"
+  var seen = initTable[string, bool]()
+  for r in results:
+    if r.metric.len == 0:
+      return "a result names no metric"
+    if seen.hasKey(r.metric):
+      return "metric " & r.metric & " is named twice"
+    seen[r.metric] = true
+    for problem in [within("metric " & r.metric, some(r.metric)),
+                    within("the unit of " & r.metric, some(r.unit)),
+                    within("the shape of " & r.metric, some(r.shape)),
+                    within("the verdict of " & r.metric, r.verdict),
+                    within("the condition gap of " & r.metric,
+                      r.conditionGap),
+                    within("the extra of " & r.metric, r.extra,
+                      maxBenchmarkExtraBytes)]:
+      if problem.len > 0:
+        return problem
+    if r.value != r.value or r.value == Inf or r.value == NegInf:
+      return "the value of " & r.metric & " is not a finite number"
+    if r.samples <= 0:
+      return "the samples of " & r.metric & " must be at least 1"
+  ""
+
+proc recordBenchmark*(store: ObservationStore; record: BenchmarkRecord;
+                      results: openArray[BenchmarkResult]): string =
+  ## ``RecordBenchmark``'s write (schema 18): the suite's task and
+  ## repository (insert or ignore), the record and its results, in ONE
+  ## transaction, so a record never exists without its results. "" when
+  ## written, else why not; a refused record writes nothing. The record's
+  ## journal trigger ships it with its results (``fleet.nim``).
+  let problem = benchmarkRecordProblem(record, results)
+  if problem.len > 0:
+    return problem
+  if record.oidcJti.isSome:
+    let used = runSqlite(store.path, "select count(*) from " &
+      "benchmark_records where oidc_jti = " & encodeText(record.oidcJti.get) &
+      ";")
+    if not used.ok:
+      return "cannot read the store: " & used.error.strip()
+    if used.output.strip() != "0":
+      return "the token was already used: its jti is in the store"
+  let ids = taskIdentityIds(record.task)
+  var statements = @[
+    identityUpsert("repositories", "repository_id",
+      ["repository_id", "canonical_remote"],
+      [sqlText(ids.repositoryId), sqlText(record.task.canonicalRemote)]) &
+    identityUpsert("tasks", "task_id",
+      ["task_id", "repository_id", "kind", "name"],
+      [sqlText(ids.taskId), sqlText(ids.repositoryId),
+       sqlText(record.task.kind), sqlText(record.task.name)]),
+    insertStatement("benchmark_records", ["host_id", "record_id",
+      "hardware_id", "owner_uid", "task_id", "run_id", "git_commit",
+      "git_ref", "mode", "recorded_at_unix_millis", "oidc_jwt", "oidc_jti"],
+      [sqlText(record.hostId), sqlText(record.recordId),
+       sqlText(record.hardwareId), sqlInt(record.ownerUid),
+       sqlText(ids.taskId), optText(record.runId), optText(record.gitCommit),
+       optText(record.gitRef), sqlText($record.mode),
+       sqlInt(record.recordedAtUnixMillis), optText(record.oidcJwt),
+       optText(record.oidcJti)])]
+  for r in results:
+    statements.add(insertStatement("benchmark_results", ["host_id",
+      "record_id", "metric", "unit", "value", "direction", "samples",
+      "shape", "verdict", "condition_gap", "extra"],
+      [sqlText(record.hostId), sqlText(record.recordId), sqlText(r.metric),
+       sqlText(r.unit), sqlFloat(r.value), sqlText($r.direction),
+       sqlInt(r.samples), sqlText(r.shape), optText(r.verdict),
+       optText(r.conditionGap), optText(r.extra)]))
+  let written = appendStatementsAt(store.path, statements)
+  if not written.ok:
+    let error = written.error.strip()
+    if "oidc_jti" in error:
+      return "the token was already used: its jti is in the store"
+    return "cannot write the benchmark record: " & error
+  ""
+
 proc ambientInsertStatement*(row: AmbientSampleRow): string =
   ## Compose on the sampling thread before copying bytes to the writer queue.
   ## Nothing for a sample with no ``hardware_id`` (``insertAmbientSample``).

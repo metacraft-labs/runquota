@@ -24,7 +24,11 @@ const ClassSocketsServed* = defined(linux)
   ## each platform has to be shown to do before its daemon relies on it.
   ## Until then a daemon elsewhere announces `ClassesMinor` and keeps that
   ## minor's behaviour (the class block accepted on its one socket).
-const RqspProtocolMinor* = (when ClassSocketsServed: 32'u16 else: 32'u16)
+const RqspProtocolMinor* = (when ClassSocketsServed: 33'u16 else: 33'u16)
+  ## MINOR 33 (`RecordBenchmarkMinor`) ON BOTH ARMS: a CI job may record a
+  ## benchmark through the daemon, which stamps its host and hardware, on
+  ## every platform.
+  ##
   ## MINOR 32 (`LadderReleaseMinor`) ON BOTH ARMS: an extension's ladder may
   ## release a column an earlier version declared, on every platform.
   ##
@@ -466,6 +470,10 @@ const WarnFirstMinor* = 28'u16
   ## `learned` or `declared` block without the bit (an older daemon) kills
   ## only past the machine's budget. Numbered when it landed, as the next
   ## free minor.
+const RecordBenchmarkMinor* = 33'u16
+  ## The first minor that answers `RecordBenchmark` (docs/database.md,
+  ## "Benchmark records"). A client sends it to no older daemon. Numbered
+  ## when it landed, as the next free minor.
 const FleetConsentMinor* = 31'u16
   ## The first minor that answers `ShareConsent` (docs/database.md,
   ## "Shipping to the fleet store"). A client sends it to no older daemon.
@@ -3623,6 +3631,106 @@ proc decodeShareAnswer*(payload: string; msg: var ShareAnswerMessage): bool =
   if not r.readBool(decoded.erasurePending): return false
   if r.remaining != 0: return false
   decoded.sinceUnixMillis = int64(since)
+  msg = decoded
+  true
+
+# ---------------------------------------------------------------------------
+# Benchmark records (`RecordBenchmarkMinor`)
+# ---------------------------------------------------------------------------
+
+const
+  benchmarkResultsMax* = 1024
+    ## Results per record, as the store bounds them.
+  benchmarkTextMax* = 256
+    ## A metric, unit, shape, verdict, condition gap, task, run, commit or
+    ## ref, and an answer's ids.
+  benchmarkExtraMax* = 4096
+  benchmarkTokenMax* = 8192
+
+proc readBounded(r: var BinaryReader; value: var string; limit: int): bool =
+  if not r.readString(value): return false
+  value.len <= limit
+
+proc encodeRecordBenchmark*(msg: RecordBenchmarkMessage): string =
+  var w = writer()
+  w.writeString(msg.taskId)
+  w.writeString(msg.runId)
+  w.writeString(msg.gitCommit)
+  w.writeString(msg.gitRef)
+  w.writeBool(msg.correctness)
+  w.writeString(msg.oidcJwt)
+  w.writeU32(uint32(msg.results.len))
+  for r in msg.results:
+    w.writeString(r.metric)
+    w.writeString(r.unit)
+    w.writeU64(cast[uint64](r.value))
+    w.writeBool(r.bigger)
+    w.writeU64(r.samples)
+    w.writeString(r.shape)
+    w.writeString(r.verdict)
+    w.writeString(r.conditionGap)
+    w.writeString(r.extra)
+  w.data
+
+proc decodeRecordBenchmark*(payload: string;
+                            msg: var RecordBenchmarkMessage): bool =
+  ## Every string within its bound, at most `benchmarkResultsMax` results,
+  ## a finite value, flags 0 or 1, and nothing left over. What the store
+  ## also requires (a metric once, at least one sample) is the daemon's
+  ## to refuse with a reason.
+  var r = reader(payload)
+  var decoded: RecordBenchmarkMessage
+  var flag: uint8
+  if not r.readBounded(decoded.taskId, benchmarkTextMax): return false
+  if not r.readBounded(decoded.runId, benchmarkTextMax): return false
+  if not r.readBounded(decoded.gitCommit, benchmarkTextMax): return false
+  if not r.readBounded(decoded.gitRef, benchmarkTextMax): return false
+  if not r.readU8(flag) or flag > 1'u8: return false
+  decoded.correctness = flag == 1'u8
+  if not r.readBounded(decoded.oidcJwt, benchmarkTokenMax): return false
+  var count: uint32
+  if not r.readU32(count): return false
+  if count > uint32(benchmarkResultsMax): return false
+  for _ in 0'u32 ..< count:
+    var e: BenchmarkResultWire
+    var bits: uint64
+    if not r.readBounded(e.metric, benchmarkTextMax): return false
+    if not r.readBounded(e.unit, benchmarkTextMax): return false
+    if not r.readU64(bits): return false
+    e.value = cast[float64](bits)
+    if e.value != e.value or e.value == Inf or e.value == NegInf:
+      return false
+    if not r.readU8(flag) or flag > 1'u8: return false
+    e.bigger = flag == 1'u8
+    if not r.readU64(e.samples): return false
+    if not r.readBounded(e.shape, benchmarkTextMax): return false
+    if not r.readBounded(e.verdict, benchmarkTextMax): return false
+    if not r.readBounded(e.conditionGap, benchmarkTextMax): return false
+    if not r.readBounded(e.extra, benchmarkExtraMax): return false
+    decoded.results.add(e)
+  if r.remaining != 0: return false
+  msg = decoded
+  true
+
+proc encodeBenchmarkRecorded*(msg: BenchmarkRecordedMessage): string =
+  var w = writer()
+  w.writeString(msg.recordId)
+  w.writeString(msg.hostId)
+  w.writeString(msg.hardwareId)
+  w.writeBool(msg.attestable)
+  w.data
+
+proc decodeBenchmarkRecorded*(payload: string;
+                              msg: var BenchmarkRecordedMessage): bool =
+  var r = reader(payload)
+  var decoded: BenchmarkRecordedMessage
+  var flag: uint8
+  if not r.readBounded(decoded.recordId, benchmarkTextMax): return false
+  if not r.readBounded(decoded.hostId, benchmarkTextMax): return false
+  if not r.readBounded(decoded.hardwareId, benchmarkTextMax): return false
+  if not r.readU8(flag) or flag > 1'u8: return false
+  decoded.attestable = flag == 1'u8
+  if r.remaining != 0: return false
   msg = decoded
   true
 

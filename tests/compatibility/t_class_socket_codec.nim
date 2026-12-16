@@ -63,11 +63,12 @@ suite "class_socket_codec":
   test "the minor number":
     check ClassSocketsMinor == 13'u16
     check ClassSocketsMinor > ClassesMinor
-    # Every platform's daemon announces at least the ladder-release minor
-    # (32), which passes this one; whether class sockets exist is
+    # Every platform's daemon announces at least the benchmark-record minor
+    # (33), which passes this one; whether class sockets exist is
     # `ClassSocketsServed`, and no client gates on the minor for them.
     check RqspProtocolMinor >= ClassSocketsMinor
-    check RqspProtocolMinor == LadderReleaseMinor
+    check RqspProtocolMinor == RecordBenchmarkMinor
+    check RecordBenchmarkMinor == LadderReleaseMinor + 1'u16
     check LadderReleaseMinor == FleetConsentMinor + 1'u16
     check FleetConsentMinor == CorroboratedPeakMinor + 1'u16
     check CorroboratedPeakMinor == FleetBackfillMinor + 1'u16

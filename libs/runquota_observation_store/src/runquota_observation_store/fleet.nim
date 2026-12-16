@@ -30,15 +30,22 @@ const
   defaultExportEntries* = 50_000
     ## ``ExportSince``'s default batch, in journal entries.
   fleetTables* = ["ship_journal", "fleet_shipping", "fleet_consent",
-                  "fleet_erasure", "fleet_unshipped_pruned"]
-    ## The daemon-owned tables of schema 14 (`fleet_erasure`: 17). None is
-    ## shipped, merged or exported as a table of its own.
+                  "fleet_erasure", "fleet_unshipped_pruned",
+                  "benchmark_records", "benchmark_results"]
+    ## The daemon-owned tables of schema 14 (`fleet_erasure`: 17; the
+    ## benchmark tables: 18). None is merged or part of a full export; the
+    ## consent and benchmark tables travel to the hub in artifacts.
   consentTables* = ["fleet_consent", "fleet_erasure"]
     ## The daemon-owned tables whose rows travel to the hub (schema 17):
     ## consent intervals and erasures, placed in the artifact of their
     ## owner's class. Keyed in the journal by ``owner_uid|time``.
   consentTablesVersion* = 17'i64
     ## The first store schema whose artifacts carry ``consentTables``.
+  benchTables* = ["benchmark_records", "benchmark_results"]
+    ## Benchmark records and their results (schema 18). A record is
+    ## journaled, keyed by ``record_id``; its results travel with it.
+  benchTablesVersion* = 18'i64
+    ## The first store schema whose artifacts carry ``benchTables``.
   journaledSpineTables* = ["runs", "run_ends", "executions",
                            "execution_cpu_profiles",
                            "execution_memory_profiles"]
@@ -155,7 +162,9 @@ proc lines(outcome: SqliteOutcome): seq[string] =
 proc keyColumn*(table: string): string =
   ## The second column of a journaled table's merge key (the first is
   ## ``host_id``).
-  if table in ["runs", "run_ends"]: "run_id" else: "execution_id"
+  if table in ["runs", "run_ends"]: "run_id"
+  elif table == "benchmark_records": "record_id"
+  else: "execution_id"
 
 proc isExtensionTable(name: string): bool =
   name.startsWith(extensionTablePrefix)
@@ -582,6 +591,19 @@ proc backfillJournal*(store: ObservationStore; sinceUnixMillis: int64;
       $result.entries & " entries: " & store.lastError
     return
   result.entries += consent
+  # This host's benchmark records since the date, each with its results.
+  let records = store.runCountingStatement("begin immediate;\n" &
+    "insert into ship_journal (table_name, host_id, row_id, owner_uid, " &
+    "started_at_unix_millis) select 'benchmark_records', host_id, " &
+    "record_id, owner_uid, recorded_at_unix_millis from benchmark_records " &
+    "where host_id = " & encodeText(status.journalHostId) & " and " &
+    "recorded_at_unix_millis >= " & $sinceUnixMillis & ";\nselect " &
+    "changes();\ncommit;")
+  if records < 0:
+    result.detail = "could not journal the benchmark records after " &
+      $result.entries & " entries: " & store.lastError
+    return
+  result.entries += records
   for batch in batches:
     if not store.stillShipping(status.journalHostId, result.entries,
         result.detail):
@@ -596,10 +618,14 @@ proc backfillJournal*(store: ObservationStore; sinceUnixMillis: int64;
   if not store.stillShipping(status.journalHostId, result.entries,
       result.detail):
     return
-  let oldest = runSqlite(store.path, "select min(m) from (select " &
-    "min(started_at_unix_millis) as m from runs where host_id = " &
+  # `none` when the store holds no row of this host: NULL would print as an
+  # empty answer, which reads as a failure.
+  let oldest = runSqlite(store.path, "select ifnull(min(m), 'none') from " &
+    "(select min(started_at_unix_millis) as m from runs where host_id = " &
     encodeText(status.journalHostId) & " union all select " &
     "min(started_at_unix_millis) from executions where host_id = " &
+    encodeText(status.journalHostId) & " union all select " &
+    "min(recorded_at_unix_millis) from benchmark_records where host_id = " &
     encodeText(status.journalHostId) & ");")
   if not oldest.ok or oldest.lines.len == 0:
     result.detail = "journaled " & $result.entries & " entries, but could " &
@@ -918,6 +944,8 @@ proc createArtifactSchema*(path: string; detail: var string;
     # table never does.
     if table in consentTables and atVersion >= consentTablesVersion:
       continue
+    if table in benchTables and atVersion >= benchTablesVersion:
+      continue
     drops.add("drop table if exists " & table & ";\n")
   drops.add("drop table if exists " & storeMetadataTable & ";\n")
   let dropped = runSqlite(path, drops)
@@ -993,6 +1021,8 @@ proc copyScript(artifactPath: string; entries: seq[JournalEntry];
   var copyOrder: seq[string] = @[]
   for t in order:
     if t in tables: copyOrder.add(t)
+  if "benchmark_records" in tables:
+    copyOrder.add("benchmark_records")
   for t in tables:
     if t notin copyOrder and isExtensionTable(t) and extensionSql.hasKey(t):
       copyOrder.add(t)
@@ -1001,12 +1031,17 @@ proc copyScript(artifactPath: string; entries: seq[JournalEntry];
     result.add("insert or ignore into art." & t & " select x.* from main." &
       t & " x join temp.sel s on s.table_name = " & encodeText(t) &
       " and x.host_id = s.host_id and x." & key & " = s.row_id;\n")
+  # A record's results travel with it.
+  if "benchmark_records" in tables:
+    result.add("insert or ignore into art.benchmark_results select x.* from " &
+      "main.benchmark_results x join art.benchmark_records r on " &
+      "r.host_id = x.host_id and r.record_id = x.record_id;\n")
   # The parent execution of every copied profile and extension row: the
   # journal may hold a child whose execution was journaled before it (and
   # already acknowledged) or never (it predates the journal). A child
   # shares its execution's owner and start, so the parent is as eligible.
   for t in copyOrder:
-    if t != "executions" and t != "runs" and t != "run_ends":
+    if t notin ["executions", "runs", "run_ends", "benchmark_records"]:
       result.add("insert or ignore into art.executions select x.* from " &
         "main.executions x join art." & t & " c on c.host_id = x.host_id " &
         "and c.execution_id = x.execution_id;\n")
@@ -1021,7 +1056,8 @@ insert or ignore into art.hosts select h.* from main.hosts h
   where h.host_id in (select host_id from temp.sel);
 insert or ignore into art.users select u.* from main.users u
   where u.owner_uid in (select owner_uid from art.executions
-                        union select owner_uid from art.runs)
+                        union select owner_uid from art.runs
+                        union select owner_uid from art.benchmark_records)
     and u.owner_uid in (select owner_uid from temp.owners);
 insert or ignore into art.users (owner_uid, principal_kind, principal, name,
     first_seen_at_unix_millis, name_updated_at_unix_millis)
@@ -1033,12 +1069,16 @@ insert or ignore into art.users (owner_uid, principal_kind, principal, name,
     and u.owner_uid not in (select owner_uid from temp.owners);
 insert or ignore into art.host_hardware select hh.* from main.host_hardware hh
   where exists (select 1 from art.executions e where e.host_id = hh.host_id
-                and e.hardware_id = hh.hardware_id);
+                and e.hardware_id = hh.hardware_id)
+     or exists (select 1 from art.benchmark_records b
+                where b.host_id = hh.host_id
+                and b.hardware_id = hh.hardware_id);
 insert or ignore into art.hardware_identities select hi.* from
   main.hardware_identities hi
   where hi.hardware_id in (select hardware_id from art.host_hardware);
 insert or ignore into art.tasks select t.* from main.tasks t
-  where t.task_id in (select task_id from art.executions);
+  where t.task_id in (select task_id from art.executions
+                      union select task_id from art.benchmark_records);
 insert or ignore into art.repositories select r.* from main.repositories r
   where r.repository_id in (select repository_id from art.tasks);
 insert or ignore into art.projects select p.* from main.projects p
@@ -1172,7 +1212,8 @@ proc exportSince*(store: ObservationStore; owners: FleetOwners;
       continue
     if erased(erasedBefore, e.owner.get, e.startedAt):
       continue
-    if e.table notin ["runs", "run_ends"] and e.rowId in underErasedRuns:
+    if e.table notin ["runs", "run_ends", "benchmark_records"] and
+        e.rowId in underErasedRuns:
       continue
     if e.owner.get in service:
       byClass[consentService].add(e)
@@ -1253,6 +1294,19 @@ proc exportSince*(store: ObservationStore; owners: FleetOwners;
       try: removeFile(artifactPath)
       except CatchableError: discard
       continue
+    # A person's benchmark record travels without the job's token, which
+    # names the repository and the GitHub account that triggered the job,
+    # and without the free text of its results: such a record is never
+    # attested, and is history only (docs/database.md, "Benchmark records").
+    if consentClass == consentPerson:
+      let trimmed = runSqlite(artifactPath, "update benchmark_records set " &
+        "oidc_jwt = null, oidc_jti = null;\nupdate benchmark_results set " &
+        "extra = null;")
+      if not trimmed.ok:
+        result.detail = "could not trim the benchmark records: " &
+          trimmed.error.strip()
+        discardWritten(result.artifacts, artifactPath)
+        return
     # The service class ships under `ci`, which keeps what the fleet's
     # dashboards group by and the service accounts' names; a person's rows
     # under `default`. The hub's floors hold each class to its policy.

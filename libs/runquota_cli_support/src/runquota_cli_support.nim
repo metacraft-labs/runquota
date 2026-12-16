@@ -15,6 +15,7 @@ import runquota_stats_table
 import runquota_cli_support/stats
 import runquota_cli_support/fleet_reader
 import runquota_cli_support/fleet_ship
+import runquota_cli_support/bench
 import runquota_cli_support/stop_wait
 import runquota_cli_support/config
 import runquota_cli_support/nix_hook
@@ -1831,6 +1832,13 @@ proc runThinApp*(programName: string): int =
         if args.len >= 2 and args[1] == "export":
           # `--format sizing`: the sizing records, NDJSON on stdout.
           return runSizingVerb("export", args[2 .. ^1])
+      of "bench":
+        # `bench record`: a benchmark run's results, through the daemon,
+        # with the CI job's OIDC token (`bench`).
+        if args.len >= 2 and args[1] == "record":
+          return runBenchRecord(args[2 .. ^1])
+        stderr.writeLine(benchUsage)
+        return 2
       of "fleet":
         # `fleet ship`: the shipper a timer runs (`fleet_ship`).
         if args.len >= 2 and args[1] == "ship":

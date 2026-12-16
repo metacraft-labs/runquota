@@ -11,7 +11,7 @@
 ## registered in ``extension_registry``.
 
 const
-  spineSchemaVersion* = 17'i64
+  spineSchemaVersion* = 18'i64
     ## The schema version this build understands. A database whose
     ## ``user_version`` exceeds it is REFUSED, never degraded (see
     ## ``openObservationStore``).
@@ -1156,11 +1156,65 @@ begin
 end;
 """
 
+  # SCHEMA VERSION 18: BENCHMARK RECORDS. A `runquota bench record` call
+  # writes one record (the suite, the claimed commit and ref, the job's
+  # OIDC token, stamped by the daemon with host, hardware, caller and
+  # time) and one result per metric. Daemon-owned like the fleet tables:
+  # never part of a full export or a merge; the record is journaled, and
+  # its results travel with it in the artifact of its owner's class.
+  # docs/database.md, "Benchmark records".
+  migrationV18 = """
+create table benchmark_records (
+  host_id                 text not null references hosts(host_id),
+  record_id               text not null,
+  hardware_id             text not null
+                            references hardware_identities(hardware_id),
+  owner_uid               integer not null,
+  task_id                 text not null references tasks(task_id),
+  run_id                  text,
+  git_commit              text,
+  git_ref                 text,
+  mode                    text not null
+                            check (mode in ('measure', 'correctness')),
+  recorded_at_unix_millis integer not null,
+  oidc_jwt                text,
+  oidc_jti                text unique,
+  primary key (host_id, record_id)
+);
+
+create table benchmark_results (
+  host_id       text not null,
+  record_id     text not null,
+  metric        text not null,
+  unit          text not null,
+  value         real not null,
+  direction     text not null check (direction in ('smaller', 'bigger')),
+  samples       integer not null check (samples > 0),
+  shape         text not null,
+  verdict       text,
+  condition_gap text,
+  extra         text,
+  primary key (host_id, record_id, metric),
+  foreign key (host_id, record_id)
+    references benchmark_records(host_id, record_id)
+);
+
+create trigger benchmark_records__fleet_journal
+after insert on benchmark_records
+when new.host_id = (select journal_host_id from fleet_shipping where id = 1)
+begin
+  insert into ship_journal (table_name, host_id, row_id, owner_uid,
+    started_at_unix_millis)
+  values ('benchmark_records', new.host_id, new.record_id, new.owner_uid,
+    new.recorded_at_unix_millis);
+end;
+"""
+
   migrations* = [migrationV1, migrationV2, migrationV3, migrationV4,
                  migrationV5, migrationV6, migrationV7, migrationV8,
                  migrationV9, migrationV10, migrationV11, migrationV12,
                  migrationV13, migrationV14, migrationV15, migrationV16,
-                 migrationV17]
+                 migrationV17, migrationV18]
     ## Index ``i`` migrates ``user_version`` ``i`` to ``i + 1``.
 
 static:

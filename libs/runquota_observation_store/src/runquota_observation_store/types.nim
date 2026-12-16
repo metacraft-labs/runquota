@@ -14,6 +14,17 @@ import std/options
 import runquota_core/types as coreTypes
 export coreTypes.CaptureCompleteness
 
+const
+  maxBenchmarkResults* = 1024
+    ## Results per benchmark record.
+  maxBenchmarkTextBytes* = 256
+    ## A result's metric, unit, shape, verdict or condition gap; a record's
+    ## commit, ref and id.
+  maxBenchmarkExtraBytes* = 4096
+    ## A result's `extra`.
+  maxBenchmarkTokenBytes* = 8192
+    ## A record's OIDC token.
+
 type
   LibraryInfo* = object
     name*: string
@@ -127,6 +138,49 @@ type
     canonicalRemote*: string
     kind*: string
     name*: string
+
+  BenchmarkMode* = enum
+    ## Policy § 6: only `measure` records are compared.
+    bmMeasure = "measure"
+    bmCorrectness = "correctness"
+
+  BenchmarkDirection* = enum
+    ## Which way is better, per metric.
+    bdSmaller = "smaller"
+    bdBigger = "bigger"
+
+  BenchmarkRecord* = object
+    ## One `runquota bench record` call (schema 18, `benchmark_records`):
+    ## the suite, the claimed commit and ref, the job's token, stamped by
+    ## the daemon with its host, hardware, the caller and the time.
+    recordId*: string
+    hostId*: string
+    hardwareId*: string
+    ownerUid*: int64
+    task*: TaskIdentity
+      ## The suite, a task of kind `bench` in its repository.
+    runId*: Option[string]
+    gitCommit*: Option[string]
+    gitRef*: Option[string]
+    mode*: BenchmarkMode
+    recordedAtUnixMillis*: int64
+    oidcJwt*: Option[string]
+      ## The GitHub Actions OIDC token, verified by the fleet hub only.
+    oidcJti*: Option[string]
+      ## Its `jti`: the store accepts a token once.
+
+  BenchmarkResult* = object
+    ## One metric of a record (`benchmark_results`): an entry of the
+    ## benchmark interchange JSON.
+    metric*: string
+    unit*: string
+    value*: float64
+    direction*: BenchmarkDirection
+    samples*: int64
+    shape*: string
+    verdict*: Option[string]
+    conditionGap*: Option[string]
+    extra*: Option[string]
 
   RunRow* = object
     runId*: string

@@ -34,6 +34,7 @@ import runquota_admission
 import runquota_codec
 import runquota_core
 import runquota_core/process_owned
+import runquota_core/jwt
 import runquota_core/sqlite_inproc
 import runquota_core/image_digest
 import runquota_core/measurement
@@ -11561,6 +11562,156 @@ proc handleShareConsent(connection: var LocalConnection;
       sinceUnixMillis: state.sinceUnixMillis,
       erasurePending: state.erasurePending)))
 
+proc benchmarkTokenProblem(token, hostId: string;
+                           nowUnixMillis: int64): (string, Option[string]) =
+  ## Why the daemon will not record with ``token`` (docs/database.md,
+  ## "Benchmark records"), or "" and the token's ``jti``. The daemon reads
+  ## the claims and does not verify the signature, which the fleet hub
+  ## does: what it can decide here is that a token taken later is expired,
+  ## that a token for another host is not this host's, and that a token is
+  ## used once (the store refuses a ``jti`` it holds).
+  let parts = parseJwt(token)
+  if not parts.parsed:
+    return ("the OIDC token does not parse: " & parts.detail, none(string))
+  let nowSeconds = nowUnixMillis div 1000
+  let exp = parts.intClaim("exp")
+  if exp.isNone or exp.get <= nowSeconds:
+    return ("the OIDC token has expired, or names no expiry: request it " &
+      "just before recording", none(string))
+  let nbf = parts.intClaim("nbf")
+  if nbf.isSome and nbf.get > nowSeconds + 60:
+    return ("the OIDC token is not valid yet", none(string))
+  let wanted = attestAudience(hostId)
+  if wanted notin parts.audiences:
+    return ("the OIDC token's audience is not " & wanted & ", this host's",
+      none(string))
+  let jti = parts.stringClaim("jti")
+  if jti.isNone or jti.get.len == 0:
+    return ("the OIDC token has no jti", none(string))
+  ("", jti)
+
+proc handleRecordBenchmark(connection: var LocalConnection;
+                           context: var ConnectionContext; frame: RqspFrame) =
+  ## `RecordBenchmark` (`runquota bench record`; docs/database.md,
+  ## "Benchmark records"), on the connection worker and outside the daemon
+  ## lock, like `ShareConsent`.
+  ##
+  ## THE DAEMON STAMPS what the client cannot claim: this host, its
+  ## current hardware identity, the caller (peer credentials) and the time.
+  ## A record with a token is accepted from a service account only (named
+  ## by `[fleet] share-owners`, not `agent-owners`), and only with a token
+  ## that has not expired, names this host's audience and was not used.
+  var msg: RecordBenchmarkMessage
+  if not decodeRecordBenchmark(frame.payload, msg):
+    connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
+      "invalid RecordBenchmark payload"))
+    return
+  let principal = ownerPrincipalOf(context.peer)
+  if principal.isNone:
+    connection.sendError(frame.header.requestId, diagnostic(diagDenied,
+      "a benchmark record needs the caller's identity, which this " &
+      "connection did not carry"))
+    return
+  let owner = principal.get
+  if not context.declaredTasks.hasKey(msg.taskId):
+    connection.sendError(frame.header.requestId, diagnostic(
+      diagInvalidArgument, "the suite's task is not declared on this " &
+      "connection", "declare the repository and the task (kind bench) " &
+      "first"))
+    return
+  let declared = context.declaredTasks[msg.taskId]
+  let task = TaskIdentity(
+    canonicalRemote: context.declaredRepositories[declared.repositoryId],
+    kind: declared.kind, name: declared.name)
+  if task.kind != "bench":
+    connection.sendError(frame.header.requestId, diagnostic(
+      diagInvalidArgument, "the suite must be a task of kind bench, not " &
+      task.kind))
+    return
+  var handle: ObservationStore = nil
+  var hostId = ""
+  var hardwareId = ""
+  var owners: FleetOwners
+  var names: seq[Option[string]] = @[]
+  acquire(sharedDaemon.lock)
+  try:
+    if sharedDaemon.daemon.observationCaptureEnabled:
+      handle = sharedDaemon.daemon.observationStore.declarationHandle()
+      hostId = sharedDaemon.daemon.observationHostId
+      hardwareId = sharedDaemon.daemon.observationHardwareId
+    owners = FleetOwners(
+      shareOwners: sharedDaemon.daemon.config.fleetShareOwners,
+      agentOwners: sharedDaemon.daemon.config.fleetAgentOwners)
+    let known = sharedDaemon.daemon.owners.known
+    if known.hasKey(owner.ownerId):
+      names.add(known[owner.ownerId].name)
+      names.add(known[owner.ownerId].observedName)
+  finally:
+    release(sharedDaemon.lock)
+  # No store, no host, no hardware: no record. A benchmark without its
+  # hardware is not a benchmark.
+  if handle.isNil or hostId.len == 0 or hardwareId.len == 0:
+    connection.sendError(frame.header.requestId, diagnostic(diagUnavailable,
+      "capture is off on this daemon, or its host or hardware identity is " &
+      "not known: a benchmark is recorded with its hardware",
+      "turn on capture (the observation store)"))
+    return
+  let now = unixMillisNow()
+  var jti = none(string)
+  if msg.oidcJwt.len > 0:
+    # The service class by any name this owner is known by, the store's
+    # `users.name` included, as the export classifies it.
+    try:
+      for row in handle.runQuery("select " & selectText("name") & " from " &
+          "users where owner_uid = ? and name is not null;", [SqlValue(
+          kind: svInt, intValue: owner.ownerId)]):
+        if row.len > 0:
+          names.add(some(decodeText(row[0])))
+    except CatchableError:
+      discard
+    names.add(none(string))
+    var service = false
+    for name in names:
+      if owners.serviceAccountNamed(owner.ownerId, owner.principal, name):
+        service = true
+    if not service:
+      connection.sendError(frame.header.requestId, diagnostic(diagDenied,
+        "only a service account this host's [fleet] share-owners names " &
+        "may record with an OIDC token",
+        "record without the token, or run the job as the benchmark " &
+        "runner account"))
+      return
+    let (problem, tokenJti) = benchmarkTokenProblem(msg.oidcJwt, hostId, now)
+    if problem.len > 0:
+      connection.sendError(frame.header.requestId, diagnostic(
+        diagInvalidArgument, problem))
+      return
+    jti = tokenJti
+  proc optional(text: string): Option[string] =
+    if text.len > 0: some(text) else: none(string)
+  let record = BenchmarkRecord(recordId: opaqueId("bench-"), hostId: hostId,
+    hardwareId: hardwareId, ownerUid: owner.ownerId, task: task,
+    runId: optional(msg.runId), gitCommit: optional(msg.gitCommit),
+    gitRef: optional(msg.gitRef),
+    mode: (if msg.correctness: bmCorrectness else: bmMeasure),
+    recordedAtUnixMillis: now, oidcJwt: optional(msg.oidcJwt), oidcJti: jti)
+  var results: seq[BenchmarkResult] = @[]
+  for e in msg.results:
+    results.add(BenchmarkResult(metric: e.metric, unit: e.unit,
+      value: e.value, direction: (if e.bigger: bdBigger else: bdSmaller),
+      samples: int64(min(e.samples, uint64(high(int64)))), shape: e.shape,
+      verdict: optional(e.verdict), conditionGap: optional(e.conditionGap),
+      extra: optional(e.extra)))
+  let refused = handle.recordBenchmark(record, results)
+  if refused.len > 0:
+    connection.sendError(frame.header.requestId, diagnostic(
+      diagInvalidArgument, "the benchmark record was refused: " & refused))
+    return
+  connection.sendResponse(rqBenchmarkRecorded, frame.header.requestId,
+    encodeBenchmarkRecorded(BenchmarkRecordedMessage(
+      recordId: record.recordId, hostId: hostId, hardwareId: hardwareId,
+      attestable: jti.isSome)))
+
 proc handleSharedConnection(accepted: AcceptedConnection;
                             socketClass: string) {.thread, gcsafe.} =
   {.cast(gcsafe).}:
@@ -11641,6 +11792,9 @@ proc handleSharedConnection(accepted: AcceptedConnection;
           continue
         if frame.header.messageKind == rqShareConsent:
           handleShareConsent(localConnection, context, frame)
+          continue
+        if frame.header.messageKind == rqRecordBenchmark:
+          handleRecordBenchmark(localConnection, context, frame)
           continue
         var journal: FleetJournalPlan
         acquire(sharedDaemon.lock)

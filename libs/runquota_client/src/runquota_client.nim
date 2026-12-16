@@ -2780,6 +2780,39 @@ proc declareTask*(session: var RunQuotaSession; canonicalRemote, kind,
   client[].declaredIdentities.incl(task)
   task
 
+proc supportsRecordBenchmark*(client: RunQuotaClient): bool =
+  ## Whether the daemon answers `RecordBenchmark`: its `HelloOk` reported
+  ## protocol minor `RecordBenchmarkMinor` or later.
+  client.capabilities.protocolMinor >= RecordBenchmarkMinor
+
+proc recordBenchmark*(session: var RunQuotaSession;
+                      msg: RecordBenchmarkMessage;
+                      timeoutMs = 0): BenchmarkRecordedMessage =
+  ## `runquota bench record`: sends a benchmark record for the daemon to
+  ## stamp with its host, hardware, the caller and the time, and write.
+  ## ``msg.taskId`` is a task of kind `bench` declared on this session's
+  ## connection (``declareTask``). A refusal (capture off, a token that has
+  ## expired or names another host, a caller that may not attest, a record
+  ## the store refuses) raises ``RunQuotaClientError`` with the daemon's
+  ## diagnostic.
+  if session.client.isNil:
+    raise newException(RunQuotaClientError, "the session has no client")
+  let client = session.client
+  if not client[].supportsRecordBenchmark():
+    client[].lastDiagnostic = diagnostic(diagUnsupportedVersion,
+      "the RunQuota daemon cannot record benchmarks (protocol minor " &
+      $client[].capabilities.protocolMinor & ", needs " &
+      $RecordBenchmarkMinor & ")")
+    raise newException(RunQuotaClientError, client[].lastDiagnostic.message)
+  let requestId = client[].requestFrame(rqRecordBenchmark,
+    encodeRecordBenchmark(msg), timeoutMs)
+  let frame = client[].readResponse(requestId, timeoutMs)
+  if frame.header.messageKind != rqBenchmarkRecorded or
+      not decodeBenchmarkRecorded(frame.payload, result):
+    client[].lastDiagnostic = diagnostic(diagProtocol,
+      "invalid BenchmarkRecorded payload")
+    raise newException(RunQuotaClientError, client[].lastDiagnostic.message)
+
 proc queryPressure*(client: var RunQuotaClient; scope = psAll;
                     groupName = ""; timeoutMs = 0): string =
   ## The daemon's build-wait pressure figures as JSON (`QueryPressure`).

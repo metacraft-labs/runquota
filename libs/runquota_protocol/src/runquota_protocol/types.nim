@@ -180,6 +180,12 @@ type
       ## own consent, for any owner; the daemon takes the owner from the
       ## peer credentials. Answered with `rqShareAnswer`.
     rqShareAnswer = 68
+    rqRecordBenchmark = 69
+      ## `RecordBenchmarkMinor`: a benchmark record (a suite's results, the
+      ## claimed commit and ref, the job's OIDC token) for the daemon to
+      ## stamp with its host, hardware, the caller and the time, and write.
+      ## Answered with `rqBenchmarkRecorded`.
+    rqBenchmarkRecorded = 70
 
   MessageKind* = RqspMessageKind
 
@@ -1556,6 +1562,44 @@ type
       ## The open interval's start; 0 when none is open.
     erasurePending*: bool
       ## An erasure is recorded that the hub has not acknowledged.
+
+  BenchmarkResultWire* = object
+    ## One metric of a `RecordBenchmark` (the benchmark interchange JSON's
+    ## entry).
+    metric*: string
+    unit*: string
+    value*: float64
+    bigger*: bool
+      ## The direction: `bigger` is better, else `smaller`.
+    samples*: uint64
+    shape*: string
+    verdict*: string
+      ## "" for none, as `conditionGap` and `extra`.
+    conditionGap*: string
+    extra*: string
+
+  RecordBenchmarkMessage* = object
+    ## `rqRecordBenchmark` (`RecordBenchmarkMinor`). Names no host,
+    ## hardware or owner: the daemon stamps them. The suite is a task of
+    ## kind `bench` declared on this connection (`DeclareIdentity`).
+    taskId*: string
+    runId*: string
+      ## "" for none, as `gitCommit`, `gitRef` and `oidcJwt`.
+    gitCommit*: string
+    gitRef*: string
+    correctness*: bool
+      ## The policy's `correctness` mode; else `measure`.
+    oidcJwt*: string
+    results*: seq[BenchmarkResultWire]
+
+  BenchmarkRecordedMessage* = object
+    ## `rqBenchmarkRecorded`: what the daemon wrote.
+    recordId*: string
+    hostId*: string
+    hardwareId*: string
+    attestable*: bool
+      ## A token came with the record and passed the daemon's checks; the
+      ## hub decides whether it attests.
 
   DeclareIdentityMessage* = object
     ## `rqDeclareIdentity` (`IdentityMinor`): an identity's content and the

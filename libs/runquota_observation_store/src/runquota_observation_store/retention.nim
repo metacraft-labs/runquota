@@ -248,10 +248,10 @@ const IdentityPruneChunk* = 512
   ## ``tasks_by_repository``), so a queued writer batch never waits on one
   ## for longer than SQLite's busy timeout.
 
-proc pruneUnreferenced(store: ObservationStore; table, key, referrer,
-                       referrerKey: string; removed: var int64;
-                       detail: var string): bool =
-  ## Deletes every row of ``table`` that no row of ``referrer`` references,
+proc pruneUnreferenced(store: ObservationStore; table, key: string;
+                       referrers: openArray[(string, string)];
+                       removed: var int64; detail: var string): bool =
+  ## Deletes every row of ``table`` that no row of any ``referrers`` names,
   ## store-wide, in chunks of ``IdentityPruneChunk``. EACH CHUNK DECIDES
   ## AND DELETES IN ONE TRANSACTION: SQLite runs one write transaction at a
   ## time, so a writer batch that names one of these ids either commits
@@ -264,8 +264,12 @@ proc pruneUnreferenced(store: ObservationStore; table, key, referrer,
   ## decides again inside its own transaction, and the report counts what
   ## that delete removed (``changes()``), not what the read saw: a batch
   ## that referenced an id in between kept its row.
-  let unreferenced = " from " & table & " t where not exists (select 1 from " &
-    referrer & " r where r." & referrerKey & " = t." & key & ")"
+  var unreferenced = " from " & table & " t where "
+  for i, (referrer, referrerKey) in referrers:
+    if i > 0:
+      unreferenced.add(" and ")
+    unreferenced.add("not exists (select 1 from " & referrer & " r where r." &
+      referrerKey & " = t." & key & ")")
   while true:
     let pending = store.scalar("select count(*) from (select 1" &
       unreferenced & " limit " & $IdentityPruneChunk & ");")
@@ -346,11 +350,13 @@ proc applyRetention*(store: ObservationStore; hostId: string;
   # repositories (a task references its repository). Only the spine's
   # references count: an extension row is opaque, so an identity named only
   # by one is pruned like any other.
-  if not store.pruneUnreferenced("tasks", "task_id", "executions",
-      "task_id", result.tasksRemoved, result.detail):
+  # A benchmark record names its suite's task too (schema 18).
+  if not store.pruneUnreferenced("tasks", "task_id", [("executions",
+      "task_id"), ("benchmark_records", "task_id")], result.tasksRemoved,
+      result.detail):
     return
-  if not store.pruneUnreferenced("repositories", "repository_id", "tasks",
-      "repository_id", result.repositoriesRemoved, result.detail):
+  if not store.pruneUnreferenced("repositories", "repository_id", [("tasks",
+      "repository_id")], result.repositoriesRemoved, result.detail):
     return
   # THE SHIP JOURNAL'S ACKNOWLEDGED ENTRIES, and only those: an entry above
   # the cursor stays until an export reaches it, which skips a row this pass

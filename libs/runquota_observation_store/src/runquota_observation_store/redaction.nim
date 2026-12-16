@@ -291,10 +291,13 @@ const
     ## and an extension row that cannot be joined is a row the receiver
     ## cannot use for anything at all.
 
-  spineColumnCategories*: array[10, (string, string, RedactionCategory)] = [
+  spineColumnCategories*: array[12, (string, string, RedactionCategory)] = [
     ("runs", "workspace_id", rcWorkspace),
     ("runs", "git_branch", rcBranch),
     ("runs", "git_commit", rcRevision),
+    # A benchmark record's claimed ref and commit, as a run's (schema 18).
+    ("benchmark_records", "git_ref", rcBranch),
+    ("benchmark_records", "git_commit", rcRevision),
     ("runs", "profile", rcProfile),
     ("executions", "command_stats_id", rcCommand),
     ("users", "name", rcOwnerName),
@@ -901,7 +904,8 @@ proc fleetTablesDropStatement(path: string): string =
   ## The daemon-owned fleet tables and their journal triggers, dropped from
   ## a full export's copy: the ship journal, the cursor, consent and the
   ## pruned counts describe this host's shipping and are never exported
-  ## (docs/database.md, "Shipping to the fleet store").
+  ## (docs/database.md, "Shipping to the fleet store"); benchmark records
+  ## (schema 18) carry the CI job's token, and travel only to the hub.
   let triggers = runSqlite(path,
     "select hex(name) from sqlite_master where type = 'trigger' and " &
     "substr(name, -15) = '__fleet_journal';")
@@ -910,7 +914,8 @@ proc fleetTablesDropStatement(path: string): string =
       result.add("drop trigger if exists " & quoteIdentifier(
         parseHexStr(line)) & ";\n")
   for table in ["ship_journal", "fleet_shipping", "fleet_consent",
-                "fleet_erasure", "fleet_unshipped_pruned"]:
+                "fleet_erasure", "fleet_unshipped_pruned",
+                "benchmark_results", "benchmark_records"]:
     result.add("drop table if exists " & table & ";\n")
 
 proc exportObservationStore*(sourcePath, destinationPath: string;
