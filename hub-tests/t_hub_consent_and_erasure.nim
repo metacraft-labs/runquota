@@ -15,6 +15,18 @@
 ##   neither returns when the service artifact that carried them is sent
 ##   again. Mutation: the hub keeping a covered run another owner's
 ##   execution names.
+## * Every rollup day an erased execution counts in follows: the service
+##   account's day that counted its execution in the person's session, and
+##   the person's own next day, which an execution of that session started
+##   after midnight counted. After the erasure, and after one that splits a
+##   day, every `key_daily` key matches the raw rows (`rollupDrift` finds
+##   none). Mutations: those days not recomputed; the owner's own days left
+##   out of them.
+## * A crash between an erasure's rollup delete and its recompute leaves
+##   no day short: the erasure applied after one (every affected day's rows
+##   gone, none recomputed, as a crash leaves them) and the erasure applied
+##   again after one at its own step both leave the days whole. Mutation:
+##   either recompute made only when its delete found rows.
 ## * A row erased once never comes back: the person's first artifact sent
 ##   again is accepted, inserts none of their rows, and counts them as
 ##   erased on arrival. Mutation: the ingest's tombstone filter removed.
@@ -38,6 +50,8 @@ import runquota_observation_store
 import support/[artifacts, clickhouse_fixture, hub_fixture]
 
 const
+  DriftNow = 2 * 86_400_000'i64
+    ## A clock on 1970-01-03: the drift window covers the test's two days.
   Host = "host-one"
   Service = 2001'i64
   Person = 3001'i64
@@ -107,7 +121,10 @@ suite "consent and erasure at the hub":
     # A person's session with one service account's execution in it.
     let mixed = appendStatementsAt(store.path, [
       runInsertStatement(runRow("p-mixed", Person, 1200)),
-      executionInsertStatement(execRow("p-mixed", hw, Service, 1200, 1))])
+      executionInsertStatement(execRow("p-mixed", hw, Service, 1200, 1)),
+      # And the person's own step, after midnight: a day past the erasure's.
+      executionInsertStatement(execRow("p-mixed", hw, Person, 86_400_500,
+        3))])
     require mixed.ok
     var exported = store.exportSince(owners, 0, dir / "spool", 2500)
     require exported.ok
@@ -127,7 +144,7 @@ suite "consent and erasure at the hub":
       check ingested.refusal == ""
     check store.ackExport(exported.lastSeq, false, "", 0, 2600) == ""
     # Anti-vacuity: the person's rows are there, rollup included.
-    check db.ownerRows("executions", Person) == "4"
+    check db.ownerRows("executions", Person) == "5"
     check db.profilesOf(Person) == "2"
     check db.ownerRows("key_daily", Person) != "0"
     check db.ownerRows("executions", Service) == "5"
@@ -153,6 +170,9 @@ suite "consent and erasure at the hub":
     check db.execute("SELECT count() FROM executions WHERE run_id = " &
       "'p-mixed'").strip() == "0"
     check db.ownerRows("key_daily", Service) != "0"
+    # Its rollup no longer counts the execution erased with the person's
+    # run: nothing differs from the raw rows.
+    check db.rollupDrift(DriftNow) == 0
     check db.execute("SELECT closed_at_unix_millis FROM owner_consent " &
       "FINAL WHERE owner_uid = " & $Person).strip() == "3000"
     check db.execute("SELECT source || ':' || toString(" &
@@ -173,21 +193,28 @@ suite "consent and erasure at the hub":
       "'p-mixed'").strip() == "0"
     check db.ownerRows("executions", Service) == "4"
     check db.execute("SELECT max(rows_erased_on_arrival['executions']) " &
-      "FROM ingest_batches").strip() == "4"
-    # The erasure itself recorded what it removed: the person's four
+      "FROM ingest_batches").strip() == "5"
+    # The erasure itself recorded what it removed: the person's five
     # executions and the service account's one in the person's session.
     check db.execute("SELECT max(rows_erased['executions']) FROM " &
-      "ingest_batches").strip() == "5"
+      "ingest_batches").strip() == "6"
 
     # A tombstone between the service account's two runs, on one UTC day:
     # the earlier run goes, and the day's rollup is recomputed from what
     # remains, the later run's two executions.
     let between = db.recordTombstone(Host, Service, 3000, 3000, "host", Now)
     check db.eraseStored(between).len > 0
+    # A crash in a later attempt, after the executions went and the day's
+    # rollup rows were deleted, before the day was recomputed; the host
+    # sends the artifact again and the erasure is applied again.
+    discard db.execute("DELETE FROM key_daily WHERE owner_uid = " &
+      $Service, [("lightweight_deletes_sync", "2")])
+    discard db.eraseStored(between)
     check db.ownerRows("executions", Service) == "2"
     check db.ownerRows("runs", Service) == "1"
     check db.execute("SELECT sum(sample_count) FROM key_daily WHERE " &
       "owner_uid = " & $Service).strip() == "2"
+    check db.rollupDrift(DriftNow) == 0
 
     # The operator erases a listed service account the host keeps shipping.
     let forgot = db.forgetOwner("one", Service, Now)
@@ -205,3 +232,38 @@ suite "consent and erasure at the hub":
       "ingest_batches WHERE outcome = 'erased-by-operator'").strip() == "2"
     # An unknown fleet name is refused, and erases nothing.
     check not db.forgetOwner("no-such-host", Service, Now).ok
+
+  test "a crash between an erasure's rollup delete and its recompute":
+    let (db, one, _) = freshHub(ch.client)
+    let owners = FleetOwners(shareOwners: @["ci-runner-*"])
+    let store = openObservationStore(dir / "store.sqlite")
+    require store.captureEnabled
+    require store.ensureHostRow(Host, "boot")
+    let hw = store.ensureHostHardware(Host, hardware())
+    require store.recordUser(Service, pkUid, $Service, some("ci-runner-1"), 1)
+    require store.recordUser(Person, pkUid, $Person, some("alice"), 1)
+    require store.setJournalHost(Host)
+    require store.setShareConsent(Person, true, 500).sharing
+    store.write(hw, [("svc-1", Service, 1500'i64), ("p-1", Person, 1000'i64)])
+    require appendStatementsAt(store.path, [
+      runInsertStatement(runRow("p-mixed", Person, 1200)),
+      executionInsertStatement(execRow("p-mixed", hw, Service, 1200, 1))]).ok
+    var exported = store.exportSince(owners, 0, dir / "spool", 2500)
+    require exported.ok
+    for artifact in exported.artifacts:
+      check db.ingest(one, artifact.path, dir).refusal == ""
+    check store.ackExport(exported.lastSeq, false, "", 0, 2600) == ""
+    check db.rollupDrift(DriftNow) == 0
+    # An earlier attempt at the erasure below deleted every day's rollup
+    # rows it would recompute, then stopped.
+    discard db.execute("DELETE FROM key_daily WHERE 1",
+      [("lightweight_deletes_sync", "2")])
+    check store.setShareConsent(Person, false, 3000).erasurePending
+    exported = store.exportSince(owners, 0, dir / "spool", 3100)
+    require exported.ok
+    require exported.artifacts.len == 1
+    check db.ingest(one, exported.artifacts[0].path, dir).refusal == ""
+    # The service account's day is whole again; nothing differs.
+    check db.ownerRows("key_daily", Service) != "0"
+    check db.ownerRows("key_daily", Person) == "0"
+    check db.rollupDrift(DriftNow) == 0

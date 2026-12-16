@@ -14,8 +14,11 @@
 ## then the executions (the owner's own, and every execution of a run the
 ## tombstone covers, whoever owns it: a run's executions go with it, as on
 ## the host), then those runs, with their run ends.
-## Then `key_daily`: the owner's rows of every day up to the erasure's day,
-## and that day recomputed from the raw rows that remain. Each `DELETE` is
+## `key_daily` twice. Before the executions go, every day an erased
+## execution counts in (another owner's, in a covered run; the owner's own,
+## past the erasure's day) is recomputed without it.
+## After the deletes, the owner's rows of every day up to the erasure's
+## day go, and that day is recomputed from the raw rows that remain. Each `DELETE` is
 ## a lightweight one, applied synchronously
 ## (https://clickhouse.com/docs/en/sql-reference/statements/delete), and
 ## `OPTIMIZE ... PARTITION ID ... FINAL` then rewrites each partition a
@@ -214,6 +217,27 @@ proc eraseStored*(ch: ClickHouse; erasure: string): seq[(string, int64)] =
           own.incl(table & "|" & line)
       discard ch.execute("DELETE FROM " & table & " WHERE " & where,
         @id & @syncDelete)
+  # EVERY ROLLUP DAY AN ERASED EXECUTION COUNTS IN, before the executions
+  # go: another owner's (a service account's step in a person's session)
+  # and the owner's own past the erasure's day (a covered run that crossed
+  # midnight). Those (host, owner, day) are known only while the
+  # executions exist, so they are recomputed now from the executions that
+  # remain once the erased ones are left out. Both statements always run,
+  # whatever the delete found: a rerun after a crash between them (the
+  # rows deleted, the recompute not made) recomputes, and a rerun after
+  # both recomputes the same figures. Once the executions are gone there is
+  # no such day. The rows replaced here are not counted as erased.
+  let dayOf = "toDate(fromUnixTimestamp64Milli(started_at_unix_millis), " &
+    "'UTC')"
+  let affectedDays = "SELECT host_id, coalesce(owner_uid, -1), " & dayOf &
+    " FROM executions WHERE (host_id, execution_id) IN (" &
+    erasedExecutions & ")"
+  discard erase("key_daily", "(host_id, owner_uid, day) IN (" &
+    affectedDays & ")")
+  discard ch.execute("INSERT INTO key_daily " & keyDailySelect(
+    "executions FINAL", "(host_id, coalesce(owner_uid, -1), " & dayOf &
+    ") IN (" & affectedDays & ") AND (host_id, execution_id) NOT IN (" &
+    erasedExecutions & ")"), id)
   for table in ch.executionTables():
     let n = erase(table, "(host_id, execution_id) IN (" & erasedExecutions &
       ")")
@@ -241,11 +265,13 @@ proc eraseStored*(ch: ClickHouse; erasure: string): seq[(string, int64)] =
   let rollup = erase("key_daily", owner & " AND day <= " & boundary)
   if rollup > 0:
     result.add(("key_daily", rollup))
-    discard ch.execute("INSERT INTO key_daily " & keyDailySelect(
-      "executions FINAL", "(host_id, coalesce(owner_uid, -1)) IN (SELECT " &
-      "host_id, owner_uid FROM owner_erasure WHERE erasure_id = " &
-      "{e:String}) AND toDate(fromUnixTimestamp64Milli(" &
-      "started_at_unix_millis), 'UTC') = " & boundary), id)
+  # Always, as above: a crash after the delete must not leave the day
+  # empty on the rerun, which deletes nothing.
+  discard ch.execute("INSERT INTO key_daily " & keyDailySelect(
+    "executions FINAL", "(host_id, coalesce(owner_uid, -1)) IN (SELECT " &
+    "host_id, owner_uid FROM owner_erasure WHERE erasure_id = " &
+    "{e:String}) AND toDate(fromUnixTimestamp64Milli(" &
+    "started_at_unix_millis), 'UTC') = " & boundary), id)
   # THE ROWS LEAVE THE DISK: every partition of every table an erasure
   # deletes from that still holds a part with masked rows, read from
   # `system.parts` rather than from this run's counts. So a run that
