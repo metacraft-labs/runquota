@@ -606,11 +606,24 @@ proc rowIdOf(field: string): BiggestInt =
 proc releasableByTable(path: string): Table[string, seq[string]] =
   ## The columns each extension table's recorded ladder marks releasable,
   ## read from the copy's own registry: the statement travels with the rows.
-  for row in readExtensionRegistry(ObservationStore(path: path,
-      status: ssOpen)):
-    let columns = releasableColumns(row)
-    if columns.len > 0:
-      result[row.tableName] = columns
+  ##
+  ## THE READ LEAVES NO CONNECTION OPEN ON ``path``. ``readExtensionRegistry``
+  ## reads through a POOLED connection, which the pool keeps open once the
+  ## read is done. ``path`` is a copy its caller goes on to rename (the fleet
+  ## export publishes its ``.partial`` by ``moveFile``) or to delete (every
+  ## failed export removes it), and Windows refuses to rename or delete a
+  ## file any handle still holds open, where POSIX does not care. So the
+  ## connection this read opened is closed here, by the reader that opened
+  ## it. Every other read of the copy runs on a fresh connection that is
+  ## closed when it ends (``runSqlite`` with SQL text).
+  try:
+    for row in readExtensionRegistry(ObservationStore(path: path,
+        status: ssOpen)):
+      let columns = releasableColumns(row)
+      if columns.len > 0:
+        result[row.tableName] = columns
+  finally:
+    closePooledConnections(path)
 
 proc rowIdsOf(path, sql: string; detail: var string): seq[BiggestInt] =
   for line in linesOf(path, sql, detail):

@@ -60,6 +60,49 @@ proc waitForReady(path: string; timeoutMs: int): bool =
     sleep(5)
   false
 
+# HOW LONG A CONTENDED READER READS. Both contention cases used to read for a
+# fixed 1.2 s and then assert that the fixture had been real: enough coherent
+# hits, at least one exhausted retry budget, both sides of the rebind. Those
+# floors are anti-vacuity guards -- they say whether the run tested anything
+# -- and a fixed window made them measure how much a contended host let the
+# reader do in 1.2 s instead. A hosted arm64 runner let it take 894 coherent
+# snapshots against 3 069 411 exhausted budgets, and the case failed with
+# every property it exists for intact (torn=0). A reader starved of CPU fails
+# the other way, with hits and no exhausted budget at all.
+#
+# So the reader now reads for at least the old window, and then until its
+# fixture is real, bounded by `ReadWindowMaxSeconds`; reaching the bound fails
+# the case and names what was missing. No floor was lowered and no check
+# removed. The writer is told to stop through a stop file once the reader is
+# done, so it writes for exactly as long as the reader reads; its own
+# duration is only a bound for the case in which the stop file never comes.
+const
+  ReadWindowMinSeconds = 1.2
+    ## The window both cases read for before, and still read for at least.
+  ReadWindowMaxSeconds = 20.0
+    ## How long a reader may keep reading for its fixture to become real. It
+    ## bounds a wait, not the behaviour: every check is made on whatever was
+    ## read, and a fixture still not real at this bound fails loudly.
+  WriterBoundMillis = 30_000
+    ## The writer's own bound. Above `ReadWindowMaxSeconds`, so the writer
+    ## never stops before the reader does; the stop file normally ends it.
+  ReaderHitFloor = 1000
+    ## The retry case's anti-vacuity floor on coherent hits.
+
+proc readWindowOpen(startedAt: float; fixtureReal: bool): bool =
+  ## Whether a contended reader keeps reading: always within the minimum
+  ## window, then only until the fixture is real or the bound is reached.
+  let elapsed = epochTime() - startedAt
+  if elapsed < ReadWindowMinSeconds: true
+  elif fixtureReal: false
+  else: elapsed < ReadWindowMaxSeconds
+
+proc stopWriter(writer: Process; stopFile: string) =
+  ## Ask a continuous writer started with ``stopFile`` to stop, and reap it.
+  writeFile(stopFile, "stop")
+  discard writer.waitForExit(15000)
+  writer.close()
+
 suite "stats_table_concurrency":
 
   setup:
@@ -101,9 +144,11 @@ suite "stats_table_concurrency":
     defer: removeDir(root)
     let path = root / "stats-table"
     let ready = root / "ready"
+    let stop = root / "stop"
 
     var writer = startProcess(driverBinary,
-      args = ["hammer", path, "16", "hot-key", "1500", ready],
+      args = ["hammer", path, "16", "hot-key", $WriterBoundMillis, ready,
+              stop],
       options = {poStdErrToStdOut})
     check waitForReady(ready, 8000)
 
@@ -114,8 +159,10 @@ suite "stats_table_concurrency":
     var coherent = 0
     var torn = 0
     var gaveUp = 0
-    let deadline = epochTime() + 1.2
-    while epochTime() < deadline:
+    # The fixture is real once the reader has both outcomes the checks below
+    # need: enough coherent hits, and at least one exhausted budget.
+    let startedAt = epochTime()
+    while readWindowOpen(startedAt, hits > ReaderHitFloor and gaveUp > 0):
       case table.lookupEstimate("hot-key", estimate)
       of stlHit:
         inc hits
@@ -136,17 +183,24 @@ suite "stats_table_concurrency":
       else:
         discard
 
+    let readSeconds = epochTime() - startedAt
     let retries = table.retryCount
     let tornCounter = table.tornCount
     table.close()
-    discard writer.waitForExit(15000)
-    writer.close()
+    stopWriter(writer, stop)
 
     echo "  reader: hits=" & $hits & " coherent=" & $coherent &
-      " torn=" & $torn & " gaveUp=" & $gaveUp & " retries=" & $retries
+      " torn=" & $torn & " gaveUp=" & $gaveUp & " retries=" & $retries &
+      " read=" & formatFloat(readSeconds, ffDecimal, 2) & "s"
 
     # THE FIXTURE MUST BE REAL BEFORE THE ASSERTION MEANS ANYTHING.
-    check hits > 1000
+    if not (hits > ReaderHitFloor and gaveUp > 0):
+      checkpoint "THE FIXTURE NEVER BECAME REAL in " &
+        formatFloat(readSeconds, ffDecimal, 2) &
+            " s of reading: needs hits > " &
+        $ReaderHitFloor & " (got " & $hits & ") and gaveUp > 0 (got " &
+        $gaveUp & ")"
+    check hits > ReaderHitFloor
     # THE CLAUSE THE GATE NAMES. Zero here is a run in which the writer was
     # idle and this whole file asserted nothing.
     check retries > 0'u64
@@ -166,12 +220,14 @@ suite "stats_table_concurrency":
     defer: removeDir(root)
     let path = root / "stats-table"
     let ready = root / "ready"
+    let stop = root / "stop"
 
     # ONE SLOT, so every publication of `cold-key` evicts `warm-key` and
     # vice versa: the rebind hazard driven continuously rather than hoped
     # for.
     var writer = startProcess(driverBinary,
-      args = ["rebind", path, "warm-key", "cold-key", "1500", ready],
+      args = ["rebind", path, "warm-key", "cold-key", $WriterBoundMillis,
+              ready, stop],
       options = {poStdErrToStdOut})
     check waitForReady(ready, 8000)
 
@@ -182,8 +238,11 @@ suite "stats_table_concurrency":
     var misses = 0
     var wrongKeyPayloads = 0
     var incoherent = 0
-    let deadline = epochTime() + 1.2
-    while epochTime() < deadline:
+    # The fixture is real once the reader has seen both sides of the
+    # alternation and retried at least once: the three floors checked below.
+    let startedAt = epochTime()
+    while readWindowOpen(startedAt,
+        hits > 0 and misses > 0 and table.retryCount > 0'u64):
       case table.lookupEstimate("warm-key", estimate)
       of stlHit:
         inc hits
@@ -201,16 +260,22 @@ suite "stats_table_concurrency":
       of stlUnavailable:
         discard
 
+    let readSeconds = epochTime() - startedAt
     let retries = table.retryCount
     table.close()
-    discard writer.waitForExit(15000)
-    writer.close()
+    stopWriter(writer, stop)
 
     echo "  rebind: hits=" & $hits & " misses=" & $misses &
-      " wrongKey=" & $wrongKeyPayloads & " retries=" & $retries
+      " wrongKey=" & $wrongKeyPayloads & " retries=" & $retries &
+      " read=" & formatFloat(readSeconds, ffDecimal, 2) & "s"
 
     # BOTH OUTCOMES MUST HAVE HAPPENED, or the test saw only one side of the
     # alternation and the rebind was never under this reader at all.
+    if not (hits > 0 and misses > 0 and retries > 0'u64):
+      checkpoint "THE FIXTURE NEVER BECAME REAL in " &
+        formatFloat(readSeconds, ffDecimal, 2) & " s of reading: needs " &
+        "hits > 0 (got " & $hits & "), misses > 0 (got " & $misses &
+        ") and retries > 0 (got " & $retries & ")"
     check hits > 0
     check misses > 0
     check retries > 0'u64

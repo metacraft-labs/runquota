@@ -746,6 +746,24 @@ proc closePooledConnections*(path = "") =
     for db in toClose:
       closeConnection(db)
 
+proc pooledConnectionCount*(path = ""): int =
+  ## How many connections the pool holds open (to ``path`` only, when
+  ## given), idle or in use. Read-only. For the tests that assert a caller
+  ## released the connections it opened on a file before renaming or
+  ## deleting it: Windows refuses both while any handle holds the file open,
+  ## so on POSIX a left-over connection is invisible unless counted here.
+  {.cast(gcsafe).}:
+    acquire(poolLock)
+    try:
+      for i in 0 ..< poolCapacity:
+        if pool[i].db.isNil:
+          continue
+        if path.len > 0 and not pool[i].samePath(path):
+          continue
+        inc result
+    finally:
+      release(poolLock)
+
 # ---------------------------------------------------------------------------
 # Running statements
 # ---------------------------------------------------------------------------
