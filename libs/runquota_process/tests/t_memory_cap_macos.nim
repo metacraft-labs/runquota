@@ -56,7 +56,7 @@
 ## the process, and the kernel's own footprint accounting. macOS only: the
 ## Linux and Windows caps are the tree's cgroup leaf and Job Object, tested
 ## with their own launchers.
-import std/[os, strutils, times, unittest]
+import std/[os, osproc, strutils, times, unittest]
 
 import runquota_process
 
@@ -72,7 +72,10 @@ const
   StormLifetimeMillis = 8_000
   StormChildMillis = 3_000
   StormForkEveryMillis = 1
-  StormRounds = 5
+  StormRounds = 60
+    ## The escape is a race: about 2% of rounds at background priority
+    ## without the halt wait (4 children in 180 rounds). Sixty rounds make a
+    ## regression fail most runs; five, as before, failed about one in ten.
   ReapRaceLaunches = 200
   SpikeRounds = 3
   SharedGroupArgument = "--launch-in-shared-group"
@@ -346,7 +349,28 @@ when defined(macosx):
         # millisecond, so the kill meets a tree that is forking densely: a
         # walk of it then always misses a child forked while it ran, which
         # is what only the freeze can stop.
-        let script = quoteShell(self) & " " & ForkStormArgument & " " &
+        #
+        # THE STORM RUNS AT BACKGROUND PRIORITY (`taskpolicy -b`), which
+        # starves its threads of CPU, so one is often descheduled INSIDE
+        # `fork()`. That is the race a freeze that stops at the first quiet
+        # walk loses: SIGSTOP takes effect when the thread leaves the
+        # kernel, so the fork completes after the walk and its child escapes.
+        # At normal priority the race shows only on a loaded host (2 children
+        # in 5 rounds on a CI runner at load ~38, 1 in 50 rounds at ~30, none
+        # in 240 at ~25). At background priority, without the wait for the
+        # tree to halt, 2 of 3 runs lost children at load 9-23. With it, 0 in
+        # 180 rounds.
+        #
+        # NO WAIT FOR THE STORM before the allocation: the kill must be able
+        # to land on a storm that has only just started forking, which is
+        # where the race showed. A starved storm may fork nothing in a round
+        # (it did in all 5 rounds once, at load ~46); over `StormRounds`
+        # rounds `totalForked > 0` below still guards against a run that
+        # measured nothing. A wait for the storm's first children was tried
+        # and removed: it took the race away (0 escapes in 180 rounds
+        # without the fix).
+        let script = "/usr/sbin/taskpolicy -b " & quoteShell(self) & " " &
+          ForkStormArgument & " " &
           quoteShell(dir) & " & " & quoteShell(self) & " " &
           HoldArgument & " 160 20000; wait"
         try:
@@ -355,8 +379,18 @@ when defined(macosx):
           for kind, path in walkDir(dir):
             if kind == pcFile and path.extractFilename != StormPidFile:
               inc totalForked
-              if not waitGone(parseInt(path.extractFilename), 1.0):
+              let child = parseInt(path.extractFilename)
+              if not waitGone(child, 1.0):
                 inc totalSurvivors
+                # WHAT KIND OF SURVIVOR, so a failure says whether the kill
+                # missed it or it is merely slow to die on a loaded host:
+                # `S` (still in its sleep: never signalled, an escape), `T`
+                # (stopped but not killed), `R`/`U`/`Z` (killed, still
+                # exiting). Then whether it is gone a few seconds later.
+                let state = execProcess("/bin/ps -o stat= -p " & $child).strip()
+                checkpoint "survivor " & $child & " in round " & $round &
+                  ": state at 1 s '" & state & "', gone by 4 s: " &
+                  $waitGone(child, 3.0)
         finally:
           # WHATEVER THE OUTCOME, nothing of the storm outlives the round:
           # the storm first (so it forks no more), then every child it

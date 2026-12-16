@@ -139,6 +139,7 @@ proc sampleMacosProcessTreeTelemetry*(rootProcessId: uint64): HostProcessTreeTel
 export process_telemetry.readMacosProcessDiskIo,
   process_telemetry.MacosTreeMember, process_telemetry.macosTreeMembers,
   process_telemetry.stillMacosTreeMember,
+  process_telemetry.macosTreeMemberHalted,
   process_telemetry.readMacosProcessFootprint,
   process_telemetry.readMacosTreeMember,
   process_telemetry.liveMacosTreeMember,

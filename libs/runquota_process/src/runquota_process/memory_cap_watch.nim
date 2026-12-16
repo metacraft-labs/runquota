@@ -38,7 +38,7 @@
 ##
 ## Static-helper library rules apply (no `ref` types).
 
-import std/[hashes, sets]
+import std/[hashes, os, sets, times]
 
 when defined(posix):
   import std/posix
@@ -130,6 +130,28 @@ const
     ## frozen in two rounds; the bound only keeps a pathological tree from
     ## holding the launcher.
 
+  HaltWaitMillis = 2_000
+    ## A bound on waiting for stopped processes to halt (see `settled` in
+    ## `killMacosTree`). A stopped thread halts as soon as it leaves the
+    ## kernel, so this is reached only on a host that does not schedule it
+    ## for that long; the kill then goes ahead with what was found.
+
+proc waitTreeHalted(members: openArray[MacosTreeMember]) =
+  ## Wait, at most `HaltWaitMillis`, until no member has a running thread.
+  when defined(macosx):
+    let deadline = epochTime() + HaltWaitMillis / 1000
+    while true:
+      var running = false
+      for member in members:
+        if not macosTreeMemberHalted(member):
+          running = true
+          break
+      if not running or epochTime() >= deadline:
+        return
+      sleep(1)
+  else:
+    discard members
+
 proc hash*(member: MacosTreeMember): Hash =
   !$(hash(member.pid) !& hash(member.startSeconds) !&
     hash(member.startMicroseconds))
@@ -186,6 +208,15 @@ proc killMacosTree*(root: MacosTreeMember; processGroupId: int;
       if member notin stopped and signalMember(member, SIGSTOP):
         stopped.incl(member)
         order.add(member)
+    # SETTLED: every process stopped so far has actually halted. A walk that
+    # finds nothing new is final only after that, because SIGSTOP takes
+    # effect when a thread leaves the kernel: a thread inside `fork()` when
+    # the stop was posted still creates its child, after a walk that saw its
+    # parent as stopped. Seen on a loaded macOS host (load ~30): one child in
+    # about 50 fork storms escaped the kill. So a quiet walk is followed by a
+    # wait until no stopped process has a running thread, and then one more
+    # walk, which finds any child such a fork created.
+    var settled = false
     for _ in 0 ..< FreezeRounds:
       var grew = false
       for start in roots:
@@ -200,8 +231,13 @@ proc killMacosTree*(root: MacosTreeMember; processGroupId: int;
       # Walk next round from everything stopped so far: a stopped process's
       # children are found from it even once its parent is gone.
       roots = order
-      if not grew:
+      if grew:
+        settled = false
+        continue
+      if settled:
         break
+      waitTreeHalted(order)
+      settled = true
     if group > 0:
       discard kill(Pid(-group), SIGKILL)
     for member in order:

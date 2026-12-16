@@ -36,6 +36,9 @@ when defined(macosx):
       pti_resident_size {.importc.}: uint64
       pti_total_user {.importc.}: uint64
       pti_total_system {.importc.}: uint64
+      pti_numrunning {.importc.}: int32
+        ## Threads running or runnable. A thread of a process that has been
+        ## sent SIGSTOP keeps counting here until it actually halts.
 
     RusageInfoV4 {.importc: "struct rusage_info_v4",
                     header: "<sys/resource.h>", bycopy.} = object
@@ -366,6 +369,33 @@ proc stillMacosTreeMember*(member: MacosTreeMember): bool =
   else:
     discard member
     false
+
+proc macosTreeMemberHalted*(member: MacosTreeMember): bool =
+  ## Whether `member` can no longer run user code or finish a system call:
+  ## none of its threads is running or runnable (`pti_numrunning` 0), or it
+  ## is no longer the process the walk found (exited, a zombie, a reused
+  ## pid).
+  ##
+  ## WHY THIS AND NOT THE PROCESS STATE. `kill(pid, SIGSTOP)` returns once
+  ## the stop is posted, and the process reports itself stopped from then
+  ## on, but a thread that is inside a system call finishes it before it
+  ## halts. A thread inside `fork()` thus creates its child AFTER a walk
+  ## that already saw the parent as stopped, and that child is never found.
+  ## Only once no thread is running is the process's set of children final.
+  when defined(macosx):
+    if not stillMacosTreeMember(member):
+      return true
+    var info: ProcTaskInfo
+    let bytes = procPidInfo(DarwinPid(member.pid), ProcPidTaskInfo, 0'u64,
+      addr info, cint(sizeof(info)))
+    if bytes != cint(sizeof(info)):
+      # Unreadable: gone between the two calls, or not ours to read. Either
+      # way waiting on it would not change what a walk finds.
+      return not stillMacosTreeMember(member)
+    info.pti_numrunning == 0
+  else:
+    discard member
+    true
 
 proc readMacosProcessFootprint*(processId: uint64; footprintBytes,
                                 lifetimeMaxBytes: var uint64): bool =
