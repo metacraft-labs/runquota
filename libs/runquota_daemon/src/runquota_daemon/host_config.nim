@@ -1588,3 +1588,137 @@ proc writeHostConfigAtomically*(path, text: string) =
       err.msg & ". The host file needs the rights the install step gave " &
       "its directory: an elevated prompt on Windows (Administrators or " &
       "SYSTEM), root on Linux and macOS")
+
+# ---------------------------------------------------------------------------
+# The edit lock
+# ---------------------------------------------------------------------------
+#
+# TWO OVERLAPPING EDITS USED TO LOSE ONE. `runquota config set` and `unset`
+# read the file, edit it in memory and rename a temporary over it. The rename
+# keeps a reader from seeing half a file, but two overlapping edits each start
+# from the same file, and the later rename drops the earlier edit while both
+# print `wrote <file>`. So each holds an EXCLUSIVE lock on `<file>.lock`,
+# beside the file, from before its read until after its rename, waiting while
+# another edit holds it: overlapping edits are applied one after the other,
+# each to the file the other wrote.
+#
+# A SEPARATE LOCK FILE, never the host file itself: the host file is replaced
+# by a rename, and a lock on the replaced inode would no longer guard the
+# path. The lock file is created on first use and never removed, because
+# removing it would let a waiting edit lock a file a new edit no longer sees.
+# It is created only in an existing directory (the writer's rule: the install
+# step provisions the directory, never this verb).
+#
+# POSIX: `flock(LOCK_EX)`, released by `LOCK_UN` and in any case when the
+# process exits. Windows: `LockFileEx` with `LOCKFILE_EXCLUSIVE_LOCK` on the
+# first byte, released by `UnlockFileEx` and when the handle closes.
+# https://man7.org/linux/man-pages/man2/flock.2.html
+# https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-lockfileex
+
+when defined(windows):
+  import std/winlean
+
+  type HostConfigEditLock* = object
+    handle: Handle
+    held: bool
+
+  const
+    LockfileExclusiveLock = 0x00000002'i32
+    OpenAlways = 4'i32
+
+  proc lockFileEx(file: Handle; flags, reserved, lowBytes, highBytes: int32;
+                  overlapped: pointer): WINBOOL {.
+    stdcall, dynlib: "kernel32", importc: "LockFileEx".}
+  proc unlockFileEx(file: Handle; reserved, lowBytes, highBytes: int32;
+                    overlapped: pointer): WINBOOL {.
+    stdcall, dynlib: "kernel32", importc: "UnlockFileEx".}
+else:
+  type HostConfigEditLock* = object
+    fd: cint
+    held: bool
+
+  proc flockCall(fd: cint; operation: cint): cint {.importc: "flock",
+      header: "<sys/file.h>".}
+  var
+    LOCK_EX {.importc, header: "<sys/file.h>".}: cint
+    LOCK_UN {.importc, header: "<sys/file.h>".}: cint
+
+proc hostConfigEditLockPath*(path: string): string =
+  ## The lock file that serialises edits of `path`.
+  path & ".lock"
+
+proc acquireHostConfigEditLock*(path: string): HostConfigEditLock =
+  ## Take the edit lock of host file `path`, waiting while another edit
+  ## holds it. Raises `HostConfigError` naming the lock file when it cannot
+  ## be opened or taken, and the install step when the directory is missing
+  ## (it is never created here).
+  let dir = parentDir(path)
+  if dir.len > 0 and not dirExists(dir):
+    raise newException(HostConfigError, dir & " does not exist. It is " &
+      "created by the install step (the runquota package or the Nix " &
+      "module), never by `runquota config`; see \"Provisioning the " &
+      "host-wide state directory\" in runquota's docs/database.md")
+  let lockPath = hostConfigEditLockPath(path)
+  when defined(windows):
+    let handle = createFileW(newWideCString(lockPath),
+      GENERIC_READ or GENERIC_WRITE,
+      FILE_SHARE_READ or FILE_SHARE_WRITE or FILE_SHARE_DELETE, nil,
+      OpenAlways, FILE_ATTRIBUTE_NORMAL, 0)
+    if handle == INVALID_HANDLE_VALUE:
+      raise newException(HostConfigError, "cannot open the edit lock " &
+        lockPath & ": " & osErrorMsg(osLastError()))
+    var overlapped: array[32, byte]
+    if lockFileEx(handle, LockfileExclusiveLock, 0, 1, 0,
+        addr overlapped) == 0:
+      let message = osErrorMsg(osLastError())
+      discard closeHandle(handle)
+      raise newException(HostConfigError, "cannot take the edit lock " &
+        lockPath & ": " & message)
+    HostConfigEditLock(handle: handle, held: true)
+  else:
+    let fd = posix.open(cstring(lockPath), O_RDWR or O_CREAT or O_CLOEXEC,
+      Mode(0o644))
+    if fd < 0:
+      raise newException(HostConfigError, "cannot open the edit lock " &
+        lockPath & ": " & osErrorMsg(osLastError()))
+    while flockCall(fd, LOCK_EX) != 0:
+      if errno != EINTR:
+        let message = osErrorMsg(osLastError())
+        discard posix.close(fd)
+        raise newException(HostConfigError, "cannot take the edit lock " &
+          lockPath & ": " & message)
+    HostConfigEditLock(fd: fd, held: true)
+
+proc release*(lock: var HostConfigEditLock) =
+  ## Give the edit lock back. Idempotent. The lock file stays.
+  if not lock.held:
+    return
+  lock.held = false
+  when defined(windows):
+    var overlapped: array[32, byte]
+    discard unlockFileEx(lock.handle, 0, 1, 0, addr overlapped)
+    discard closeHandle(lock.handle)
+  else:
+    discard flockCall(lock.fd, LOCK_UN)
+    discard posix.close(lock.fd)
+
+const HostConfigEditPauseEnvVar* = "RUNQUOTA_TEST_CONFIG_EDIT_PAUSE"
+  ## TEST ONLY. Names a file `P`. `hostConfigEditPausePoint` then creates
+  ## `P.reached` and waits until `P` exists, so a test can hold one
+  ## `runquota config set` between its read and its rename while a second
+  ## one starts, and so force the overlap the edit lock exists for. Unset,
+  ## the pause point does nothing.
+
+proc hostConfigEditPausePoint*() =
+  ## Called by `runquota config set` and `unset` after reading the file and
+  ## before renaming the new one over it. See `HostConfigEditPauseEnvVar`.
+  ## The wait is bounded (60 s) so a test that never releases it fails
+  ## instead of hanging.
+  let gate = getEnv(HostConfigEditPauseEnvVar)
+  if gate.len == 0:
+    return
+  writeFile(gate & ".reached", $getCurrentProcessId() & "\n")
+  var waited = 0
+  while not fileExists(gate) and waited < 60_000:
+    sleep(20)
+    waited += 20

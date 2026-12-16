@@ -270,29 +270,45 @@ proc runConfig*(args: seq[string]): int =
   of "reload":
     reloadDaemon("")
   else:
-    var changed = false
-    var text: string
+    # THE EDIT LOCK, from before the read until after the rename, so an edit
+    # that overlaps another is applied to the file the other wrote and
+    # neither is lost (see "The edit lock" in host_config). The reload is
+    # asked for after the release: it needs no lock, and holding one across
+    # a request to the daemon would make every other edit wait for it.
+    var lock: HostConfigEditLock
     try:
-      text = editHostConfig(options.file, options.key, options.value,
-        unset = options.verb == "unset", changed)
+      lock = acquireHostConfigEditLock(options.file)
     except HostConfigError as err:
       echo "runquota config " & options.verb & ": " & err.msg
       return 1
-    except IOError as err:
-      echo "runquota config " & options.verb & ": cannot read " &
-        options.file & ": " & err.msg
-      return 1
-    if not changed:
-      echo options.file & " already " & (if options.verb == "unset":
-        "leaves " & options.key & " unset" else: "has " & options.key &
-        " = " & options.value) & "; nothing written"
-    else:
+    var changed = false
+    try:
+      var text: string
       try:
-        writeHostConfigAtomically(options.file, text)
+        text = editHostConfig(options.file, options.key, options.value,
+          unset = options.verb == "unset", changed)
       except HostConfigError as err:
         echo "runquota config " & options.verb & ": " & err.msg
         return 1
-      echo "wrote " & options.file
+      except IOError as err:
+        echo "runquota config " & options.verb & ": cannot read " &
+          options.file & ": " & err.msg
+        return 1
+      # Between the read and the rename (a no-op unless a test asks for it).
+      hostConfigEditPausePoint()
+      if not changed:
+        echo options.file & " already " & (if options.verb == "unset":
+          "leaves " & options.key & " unset" else: "has " & options.key &
+          " = " & options.value) & "; nothing written"
+      else:
+        try:
+          writeHostConfigAtomically(options.file, text)
+        except HostConfigError as err:
+          echo "runquota config " & options.verb & ": " & err.msg
+          return 1
+        echo "wrote " & options.file
+    finally:
+      lock.release()
     if options.reload and changed:
       reloadDaemon(options.file)
     else:

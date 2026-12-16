@@ -571,6 +571,14 @@ elevated prompt on Windows, root elsewhere. They never create the directory;
 on an unprovisioned host they say so and write nothing. `--file PATH` edits
 another file, and `--no-reload` skips the reload.
 
+Two `set` or `unset` commands that overlap — two administrators, or two
+scripts — are **applied one after the other**, each to the file the other
+wrote, so neither edit is lost. Each holds an exclusive lock on `<file>.lock`,
+beside the file, from before it reads the file until after it has renamed the
+new one over it, and waits while another holds it. The reload is asked for
+after the lock is given back. The lock file is created the first time and
+left in place; it holds no data. (`--file PATH` locks `PATH.lock`.)
+
 ### Reloading under a running daemon
 
 One daemon serves every workspace on the host, so restarting it to change a
