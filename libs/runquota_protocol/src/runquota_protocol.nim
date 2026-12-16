@@ -24,7 +24,10 @@ const ClassSocketsServed* = defined(linux)
   ## each platform has to be shown to do before its daemon relies on it.
   ## Until then a daemon elsewhere announces `ClassesMinor` and keeps that
   ## minor's behaviour (the class block accepted on its one socket).
-const RqspProtocolMinor* = (when ClassSocketsServed: 31'u16 else: 31'u16)
+const RqspProtocolMinor* = (when ClassSocketsServed: 32'u16 else: 32'u16)
+  ## MINOR 32 (`LadderReleaseMinor`) ON BOTH ARMS: an extension's ladder may
+  ## release a column an earlier version declared, on every platform.
+  ##
   ## MINOR 31 (`FleetConsentMinor`) ON BOTH ARMS: any owner may open or
   ## close their own consent to ship to the fleet store, on every platform.
   ##
@@ -480,6 +483,22 @@ const CorroboratedPeakMinor* = 30'u16
   ## bit only on a connection whose client announced this minor, and only
   ## when the command has a P. A client reading no bit has P = 0 and says
   ## nothing. Numbered when it landed, as the next free minor.
+const LadderReleaseMinor* = 32'u16
+  ## The first minor whose data-form `DeclareExtension` may carry operation
+  ## kind 4, RELEASE A COLUMN: a later step's mark that a column an earlier
+  ## step declared is releasable from that version on
+  ## (`runquota_ladder.releaseColumn`). It composes no DDL; the store
+  ## records it with the ladder, and an export policy that keeps releasable
+  ## extension text reads it. Both directions are gated on the client's
+  ## announced minor, as `ExtensionSchemaMinor` is: a daemon reads kind 4
+  ## only from a client that announced this minor or above, and answers
+  ## anyone else's `refused-format`, as for any kind its minor does not
+  ## define. A client sends a ladder with a release only to a daemon at
+  ## this minor or above; against an older daemon it refuses the
+  ## declaration itself, `refused-unstorable-version`, sending nothing,
+  ## since that daemon could not record the mark (a product may declare
+  ## the version before the release there). Numbered when it landed, as the
+  ## next free minor.
 const ClientMinorToken* = "rqsp-minor="
   ## The `Hello.desiredCapabilities` token by which a client announces the
   ## protocol minor it decodes (`rqsp-minor=14`): what lets a daemon add
@@ -2518,7 +2537,8 @@ proc encodeDeclareExtension*(msg: DeclareExtensionMessage): string =
   ## `ExtensionSchemaMinor`), else the data form: after the session,
   ## the extension id, the owner and the version, a u32 count of steps;
   ## per step a u32 count of operations; per operation a u8 kind (1 create
-  ## the table, 2 add a column, 3 create an index) and its payload.
+  ## the table, 2 add a column, 3 create an index, 4 release a column) and
+  ## its payload.
   var w = writer()
   w.writeU64(msg.sessionId.value)
   w.writeString(msg.extensionId)
@@ -2535,9 +2555,12 @@ proc encodeDeclareExtension*(msg: DeclareExtensionMessage): string =
 
 proc decodeDeclareExtension*(payload: string;
                              msg: var DeclareExtensionMessage;
-                             declarative = false): bool =
+                             declarative = false;
+                             releases = false): bool =
   ## ``declarative`` is whether the sender announced
-  ## `ExtensionSchemaMinor` or above, which is what decides the form.
+  ## `ExtensionSchemaMinor` or above, which is what decides the form;
+  ## ``releases`` whether it announced `LadderReleaseMinor` or above, which
+  ## decides whether operation kind 4 (release a column) is defined.
   var r = reader(payload)
   var sessionRaw: uint64
   var extensionId, owner: string
@@ -2560,7 +2583,7 @@ proc decodeDeclareExtension*(payload: string;
     # bounds every count and refuses an operation kind or a flag bit this
     # minor does not define.
     var pos = r.pos
-    if not decodeLadder(payload, pos, steps): return false
+    if not decodeLadder(payload, pos, steps, releases): return false
     r.pos = pos
   if declarative and r.remaining != 0: return false
   msg = DeclareExtensionMessage(

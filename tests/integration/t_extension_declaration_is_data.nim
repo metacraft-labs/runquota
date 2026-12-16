@@ -27,6 +27,15 @@
 ## 3. The control: the same client library a product uses declares a ladder
 ##    in the data form and it is `created`, so the refusals above are about
 ##    the form and not about declarations at all.
+## 4. A later version that RELEASES a column (operation kind 4,
+##    `LadderReleaseMinor`) declared through the client library migrates
+##    the table, and the store records the release in its ladder. The same
+##    release sent by a raw client that announced the minor before it is
+##    `refused-format` (kind 4 is not defined at that minor), and the client
+##    library refuses it itself, `refused-unstorable-version`, against a
+##    daemon below that minor. Mutations: gate the daemon's decoder on the
+##    data form's minor alone, and the raw minor-31 release is migrated;
+##    drop the client's check, and it sends kind 4 to an older daemon.
 ##
 ## NO MOCKS: the built `runquotad` with capture on, a real store, real
 ## frames over the real socket. The older client is the protocol's own
@@ -156,6 +165,47 @@ when defined(linux) or defined(macosx):
     test "the control: the client library's data-form declaration is created":
       check controlOutcome == ""
 
+    let unmarked = @[createTable([ladderColumn("suite", lctText),
+      ladderColumn("detail", lctText)])]
+    let released = @[unmarked, @[releaseColumn("suite")]]
+
+    test "a release from a client below its minor is refused as its format":
+      var connection = connectEndpoint(endpointForPath(socket))
+      defer: connection.close()
+      let session = rawSession(connection, int(LadderReleaseMinor) - 1)
+      let created = declaredAnswer(rawRequest(connection, rqDeclareExtension,
+        3, encodeDeclareExtension(DeclareExtensionMessage(sessionId: session,
+          extensionId: "decl_old_release", owner: "decl-test",
+          schemaVersion: 1, declarative: true, steps: @[unmarked]))))
+      check created.accepted
+      let answer = declaredAnswer(rawRequest(connection, rqDeclareExtension, 4,
+        encodeDeclareExtension(DeclareExtensionMessage(sessionId: session,
+          extensionId: "decl_old_release", owner: "decl-test",
+          schemaVersion: 2, declarative: true, steps: released))))
+      check not answer.accepted
+      check answer.outcome == "refused-format"
+
+    test "a later version releases a column through the client library":
+      check current.declareExtension("decl_release", "decl-test", 1,
+        @[unmarked]) == ""
+      check current.declareExtension("decl_release", "decl-test", 2,
+        released) == ""
+      # Up to date: the same ladder again is accepted.
+      check current.declareExtension("decl_release", "decl-test", 2,
+        released) == ""
+
+    test "the client refuses a release to a daemon below its minor":
+      var older = runquota_client.connectDefault()
+      defer: older.close()
+      older.capabilities.protocolMinor = LadderReleaseMinor - 1
+      var session = older.registerSession("older-daemon", "0")
+      check session.declareExtension("decl_release_old", "decl-test", 2,
+        released) == "refused-unstorable-version"
+      # The control: the version before the release is declared there.
+      check session.declareExtension("decl_release_old", "decl-test", 1,
+        released) == ""
+      session.closeSession()
+
     current.closeSession()
     client.close()
     stopOwned(daemon)
@@ -168,6 +218,22 @@ when defined(linux) or defined(macosx):
       check "ext_hostile" notin objects.split(',')
       check "ext_decl_keyed" notin objects.split(',')
       check "ext_decl_kind" notin objects.split(',')
+      check "ext_decl_release" in objects.split(',')
+      let ladder = execProcess("sqlite3", args = [store,
+        "select schema_version || '|' || hex(ladder) from " &
+        "extension_registry where extension_id = 'decl_release';"],
+        options = {poUsePath}).strip()
+      check ladder == "2|" & encodeLadder(@[@[createTable([
+        ladderColumn("suite", lctText), ladderColumn("detail", lctText)])],
+        @[releaseColumn("suite")]]).toHex
+      check execProcess("sqlite3", args = [store,
+        "select schema_version from extension_registry where " &
+        "extension_id = 'decl_old_release';"],
+        options = {poUsePath}).strip() == "1"
+      check execProcess("sqlite3", args = [store,
+        "select schema_version from extension_registry where " &
+        "extension_id = 'decl_release_old';"],
+        options = {poUsePath}).strip() == "1"
       check not fileExists(planted)
     removeDir(root)
 else:

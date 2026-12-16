@@ -161,6 +161,13 @@ schema version and a forward-only migration ladder. RunQuota creates
 `ext_<extension_id>`, migrates it forward, accepts an older client unchanged,
 and refuses one declaring a version it cannot reach.
 
+A column may be marked *releasable*: the declaring product's statement that it
+holds no path, branch name or command shape, so the fleet's `ci` export policy
+keeps its text where every other extension text is redacted. A column is
+marked where it is declared, or by a later version that releases it
+(`releaseColumn`), which changes no table and keeps every row already stored.
+Releasing needs a daemon at protocol minor 32 or later.
+
 **RunQuota never interprets an extension column.** It creates, migrates, prunes
 and merges those tables; what is in them is the declaring product's business.
 That is structural rather than a matter of care: no concrete extension table

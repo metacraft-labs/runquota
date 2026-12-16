@@ -4,10 +4,10 @@
 ## WHY A LADDER IS DATA. A declaration used to carry SQL text that the daemon
 ## ran with its own rights on the whole store, so a client could drop a spine
 ## trigger or attach a file. Here a ladder is a list of steps, each a list of
-## three kinds of operation (create the table, add a column, create an
-## index), and RunQuota alone writes the SQL. The two key columns, the
-## primary key on them and the foreign key to ``executions`` are always
-## RunQuota's, so the table's shape holds by construction.
+## four kinds of operation (create the table, add a column, create an
+## index, release a column), and RunQuota alone writes the SQL. The two key
+## columns, the primary key on them and the foreign key to ``executions``
+## are always RunQuota's, so the table's shape holds by construction.
 ##
 ## ONE COMPOSER FOR EVERY CALLER. The store composes a declaration it is
 ## given; the client composes the same steps when it talks to a daemon that
@@ -23,7 +23,12 @@
 ## A column may be marked RELEASABLE: the owning product's statement that the
 ## column carries no path, branch name or command shape, so an export policy
 ## that redacts extension text may keep it. RunQuota records the mark and
-## does not interpret the column (the store's opaque-extensions rule).
+## does not interpret the column (the store's opaque-extensions rule). A
+## column is marked where it is declared, or by a RELEASE in a later step:
+## the owner's statement about a column an earlier version declared, from
+## that version on. A release composes no SQL; the mark lives in the
+## recorded ladder alone, so the rows the table already holds stay as they
+## are (protocol minor ``LadderReleaseMinor``).
 
 import std/[math, sets, strutils]
 
@@ -60,11 +65,14 @@ type
 
   LadderOpKind* = enum
     ## On the wire an operation's kind is its ordinal plus one (1 create the
-    ## table, 2 add a column, 3 create an index); a case discriminant must
-    ## start at zero.
+    ## table, 2 add a column, 3 create an index, 4 release a column); a case
+    ## discriminant must start at zero.
     lokCreateTable
     lokAddColumn
     lokCreateIndex
+    lokReleaseColumn
+      ## Marks a column an EARLIER step declared releasable, from this
+      ## step's version on. Composes no DDL.
 
   LadderOp* = object
     case kind*: LadderOpKind
@@ -76,6 +84,8 @@ type
       indexName*: string
       unique*: bool
       indexColumns*: seq[string]
+    of lokReleaseColumn:
+      releasedName*: string
 
   LadderStep* = seq[LadderOp]
     ## Step ``i`` takes the extension's table from version ``i`` to ``i + 1``.
@@ -228,8 +238,15 @@ proc stepsRefusal*(steps: openArray[LadderStep]; upTo: int): string =
   columns.incl(LadderKeyHostColumn)
   columns.incl(LadderKeyExecutionColumn)
   var indexes = initHashSet[string]()
+  var releasable = initHashSet[string]()
+    # Every column marked releasable so far, where it was declared or by a
+    # release.
   for stepIndex in 0 ..< upTo:
     let step = steps[stepIndex]
+    # The columns earlier steps declared: a release names one of them, never
+    # a column its own step adds (that column is marked where it is
+    # declared).
+    let earlier = columns
     if step.len == 0:
       return "step " & $stepIndex & " is empty"
     if step.len > MaxLadderOpsPerStep:
@@ -250,6 +267,7 @@ proc stepsRefusal*(steps: openArray[LadderStep]; upTo: int): string =
           if column.name in columns:
             return "column " & column.name & " is declared twice"
           columns.incl(column.name)
+          if column.releasable: releasable.incl(column.name)
       of lokAddColumn:
         if first:
           return "step 0 must begin by creating the table"
@@ -258,6 +276,7 @@ proc stepsRefusal*(steps: openArray[LadderStep]; upTo: int): string =
         if op.column.name in columns:
           return "column " & op.column.name & " is declared twice"
         columns.incl(op.column.name)
+        if op.column.releasable: releasable.incl(op.column.name)
       of lokCreateIndex:
         if first:
           return "step 0 must begin by creating the table"
@@ -274,6 +293,19 @@ proc stepsRefusal*(steps: openArray[LadderStep]; upTo: int): string =
           if name notin columns:
             return "index " & op.indexName & " names column " & name.escape &
               ", which the table does not have at that step"
+      of lokReleaseColumn:
+        if first:
+          return "step 0 must begin by creating the table"
+        let name = op.releasedName
+        if name in [LadderKeyHostColumn, LadderKeyExecutionColumn]:
+          return "release names " & name & ", a key column"
+        if not isLadderIdentifier(name) or name notin earlier:
+          return "release names column " & name.escape &
+            ", which no earlier step declares"
+        if name in releasable:
+          return "release names column " & name &
+            ", which is already releasable"
+        releasable.incl(name)
   ""
 
 proc ladderRefusal*(extensionId: string; steps: openArray[LadderStep];
@@ -295,7 +327,7 @@ proc ladderColumnNames*(steps: openArray[LadderStep]; upTo: int): seq[string] =
       of lokCreateTable:
         for column in op.columns: result.add(column.name)
       of lokAddColumn: result.add(op.column.name)
-      of lokCreateIndex: discard
+      of lokCreateIndex, lokReleaseColumn: discard
 
 proc columnDefinition(column: LadderColumn): string =
   result = column.name & " " & ($column.columnType)[3 .. ^1].toLowerAscii
@@ -310,6 +342,8 @@ proc columnDefinition(column: LadderColumn): string =
     result.add(" check (" & column.name & " in (" & literals.join(", ") & "))")
 
 proc composeOp(extensionId: string; op: LadderOp): string =
+  ## The statement for one operation; "" for a release, which changes no
+  ## table.
   let table = ladderTableName(extensionId)
   case op.kind
   of lokCreateTable:
@@ -328,20 +362,27 @@ proc composeOp(extensionId: string; op: LadderOp): string =
   of lokCreateIndex:
     "create " & (if op.unique: "unique " else: "") & "index " & table & "__" &
       op.indexName & " on " & table & " (" & op.indexColumns.join(", ") & ");"
+  of lokReleaseColumn:
+    ""
 
 proc composeSteps*(extensionId: string; steps: openArray[LadderStep];
                    fromVersion, toVersion: int): seq[string] =
   ## The DDL taking the extension's table from ``fromVersion`` to
   ## ``toVersion``: one string per step, its statements separated by
   ## newlines. The caller has checked ``ladderRefusal`` for ``toVersion``.
+  ## A step of releases alone composes "": it changes no table, only the
+  ## ladder the store records.
   for stepIndex in fromVersion ..< toVersion:
     var statements: seq[string] = @[]
     for op in steps[stepIndex]:
-      statements.add(composeOp(extensionId, op))
+      let statement = composeOp(extensionId, op)
+      if statement.len > 0:
+        statements.add(statement)
     result.add(statements.join("\n"))
 
 proc releasableColumns*(steps: openArray[LadderStep]; upTo: int): seq[string] =
-  ## The columns the first ``upTo`` steps mark releasable, in order.
+  ## The columns the first ``upTo`` steps mark releasable, in the order they
+  ## are marked: where a column is declared, or by a later release.
   for stepIndex in 0 ..< min(upTo, steps.len):
     for op in steps[stepIndex]:
       case op.kind
@@ -351,6 +392,16 @@ proc releasableColumns*(steps: openArray[LadderStep]; upTo: int): seq[string] =
       of lokAddColumn:
         if op.column.releasable: result.add(op.column.name)
       of lokCreateIndex: discard
+      of lokReleaseColumn:
+        if op.releasedName notin result: result.add(op.releasedName)
+
+proc hasReleases*(steps: openArray[LadderStep]; upTo: int): bool =
+  ## Whether any of the first ``upTo`` steps releases a column, which only
+  ## a daemon at ``LadderReleaseMinor`` or above can be told.
+  for stepIndex in 0 ..< min(upTo, steps.len):
+    for op in steps[stepIndex]:
+      if op.kind == lokReleaseColumn: return true
+  false
 
 # -------------------------------------------------------------------------
 # Builders, so a product spells a ladder without writing a variant literal.
@@ -382,6 +433,11 @@ proc createIndex*(name: string; columns: openArray[string];
   LadderOp(kind: lokCreateIndex, indexName: name, unique: unique,
     indexColumns: @columns)
 
+proc releaseColumn*(name: string): LadderOp =
+  ## Marks ``name``, a column an earlier step declared, releasable from
+  ## this step's version on.
+  LadderOp(kind: lokReleaseColumn, releasedName: name)
+
 proc ladderText*(value: string): LadderValue = LadderValue(kind: lvText, text: value)
 proc ladderInt*(value: int64): LadderValue = LadderValue(kind: lvInt, number: value)
 proc ladderReal*(value: float64): LadderValue = LadderValue(kind: lvReal, real: value)
@@ -408,6 +464,7 @@ proc `==`*(a, b: LadderOp): bool =
   of lokCreateIndex:
     a.indexName == b.indexName and a.unique == b.unique and
       a.indexColumns == b.indexColumns
+  of lokReleaseColumn: a.releasedName == b.releasedName
 
 # -------------------------------------------------------------------------
 # The canonical encoding. ONE BYTE FORM for a ladder, used on the wire (the
@@ -471,7 +528,7 @@ proc putColumn(output: var string; column: LadderColumn) =
 proc encodeLadder*(steps: openArray[LadderStep]): string =
   ## A u32 count of steps; per step a u32 count of operations; per
   ## operation a u8 kind (1 create the table, 2 add a column, 3 create an
-  ## index) and its payload.
+  ## index, 4 release a column) and its payload.
   result.putU32(uint32(steps.len))
   for step in steps:
     result.putU32(uint32(step.len))
@@ -490,6 +547,8 @@ proc encodeLadder*(steps: openArray[LadderStep]): string =
         result.putU32(uint32(op.indexColumns.len))
         for name in op.indexColumns:
           result.putString(name)
+      of lokReleaseColumn:
+        result.putString(op.releasedName)
 
 type LadderCursor = object
   data: string
@@ -576,11 +635,14 @@ proc takeColumn(c: var LadderCursor; column: var LadderColumn): bool =
   true
 
 proc decodeLadder*(data: string; pos: var int;
-                   steps: var seq[LadderStep]): bool =
+                   steps: var seq[LadderStep];
+                   releases = true): bool =
   ## Reads ``encodeLadder``'s form from ``data`` at ``pos`` and advances
   ## ``pos`` past it. Every count is bounded before anything is allocated,
   ## and an operation kind this form does not define is refused. Leaves
-  ## ``pos`` and ``steps`` unchanged on a refusal.
+  ## ``pos`` and ``steps`` unchanged on a refusal. ``releases`` false reads
+  ## the form as it was before kind 4 (a release) existed, which refuses
+  ## it: the wire form from a client below ``LadderReleaseMinor``.
   var c = LadderCursor(data: data, pos: pos)
   var stepCount: uint32
   if not c.takeU32(stepCount): return false
@@ -625,6 +687,11 @@ proc decodeLadder*(data: string; pos: var int;
           columns.add(column)
         step.add(LadderOp(kind: lokCreateIndex, indexName: name,
           unique: uniqueRaw == 1, indexColumns: columns))
+      of 4:
+        if not releases: return false
+        var name: string
+        if not c.takeString(name, MaxLadderIdentifier): return false
+        step.add(LadderOp(kind: lokReleaseColumn, releasedName: name))
       else:
         return false
     decoded.add(step)

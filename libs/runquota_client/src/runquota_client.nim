@@ -2430,6 +2430,13 @@ proc declareExtension*(session: var RunQuotaSession;
   ## A ladder that breaks a rule of the data form is refused here, as
   ## ``refused-format``, before anything is sent.
   ##
+  ## A RELEASE (`releaseColumn`) composes no DDL: the mark is data the
+  ## daemon records with the ladder, which a daemon below
+  ## `LadderReleaseMinor` can neither read nor record. A ladder whose steps
+  ## up to the version release a column is therefore refused here against
+  ## such a daemon, as ``refused-unstorable-version``, and nothing is sent;
+  ## a product that must run there declares the version before the release.
+  ##
   ## OVER THE SOCKET, for the same reason ``queryStats`` is: this library
   ## does not link the observation store and must not. A product owns its
   ## extension's schema; RunQuota owns where and how it is stored, and the
@@ -2450,12 +2457,18 @@ proc declareExtension*(session: var RunQuotaSession;
     return "refused-unstorable-version"
   if ladderRefusal(extensionId, steps, version).len > 0:
     return "refused-format"
+  let daemonMinor = session.client[].capabilities.protocolMinor
+  if hasReleases(steps, version) and daemonMinor < LadderReleaseMinor:
+    session.client[].lastDiagnostic = diagnostic(diagProtocol,
+      "the ladder releases a column, which the daemon's protocol minor " &
+      $daemonMinor & " predates (" & $LadderReleaseMinor & ")")
+    return "refused-unstorable-version"
   var msg = DeclareExtensionMessage(
     sessionId: session.id,
     extensionId: extensionId,
     owner: owner,
     schemaVersion: uint32(version))
-  if session.client[].capabilities.protocolMinor >= ExtensionSchemaMinor:
+  if daemonMinor >= ExtensionSchemaMinor:
     # Only the steps the version reaches: a later step is not part of this
     # declaration, and one past a wire bound would make it undecodable.
     msg.declarative = true
