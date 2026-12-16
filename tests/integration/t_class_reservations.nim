@@ -459,10 +459,15 @@ when defined(posix):
       check "above the CPU budget" in output
       let row = fixture.statusJson().classRow("ci")
       check row != nil and row["reservation"]["cpu_milli"].getInt() == 1000
-      # `config set` refuses before writing.
+      # `config set` refuses before writing. ON THE FIXTURE'S OWN FILE
+      # (`--file`): without it the edit names the host's file, so the
+      # unchanged-file check below compared a file nothing tried to edit,
+      # and the edit took its lock in the host's state directory (or, where
+      # that directory does not exist, refused for that reason instead).
       let before = readFile(fixture.root / "host.toml")
       let (setCode, setOutput) = cli(fixture.env, ["config", "set",
-        "reservation.ci.lend", "maybe"])
+        "reservation.ci.lend", "maybe", "--file", fixture.root / "host.toml",
+        "--no-reload"])
       check setCode != 0
       check "true or false" in setOutput
       check readFile(fixture.root / "host.toml") == before
