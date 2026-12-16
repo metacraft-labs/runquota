@@ -28,10 +28,17 @@
 ##      seconds wholly inside each phase -- ONLY WHEN THE BURNERS GOT THEIR
 ##      CPU. The burners are bounded by CPU time, so on a host without 8
 ##      idle CPUs the first phase stretches and the nominal curve is simply
-##      not what ran. Whether they got it is read from the same clocks
-##      (every burner's wall time within 5% of its CPU time); when they did
-##      not, the nominal comparison is skipped and the output says so and
-##      why. The tolerance is never widened to make a loaded host pass.
+##      not what ran. Whether they got it is read from the same clocks, at
+##      one threshold and at two grains: every burner's wall time within
+##      5% of its CPU time over its life, AND, in every second and
+##      learned-shape point a nominal comparison judges, the burners' CPU
+##      within 5% of the nominal figure. The second is needed because the
+##      first averages: a burner that loses its core for 400 ms of its 20 s
+##      ran 1.02x its CPU, while the second it lost holds 1200 of the
+##      nominal 2000 milli-CPUs (a deterministic case reproduces such a
+##      run). When they did not get it, the nominal comparisons are
+##      skipped and the output says so and why. The tolerance is never
+##      widened to make a loaded host pass.
 ##    Neither per-second comparison judges the seconds of the phase
 ##    change (from the first phase's first burner ending to the second's
 ##    last starting): the profile and the clocks split that edge between
@@ -65,7 +72,8 @@
 ## shared host's load.
 
 when defined(linux) or defined(macosx):
-  import std/[json, monotimes, options, os, osproc, strtabs, strutils, unittest]
+  import std/[json, math, monotimes, options, os, osproc, strtabs, strutils,
+    unittest]
   import std/posix
 
   import runquota_client
@@ -167,7 +175,7 @@ when defined(linux) or defined(macosx):
       "--host-identity-file", root / "host-id",
       "--observation-db", root / "observations.sqlite3",
       # Capture is named explicitly (on by default; this
-      # test does not lean on the default); this test reads what it records.
+        # test does not lean on the default); this test reads what it records.
       "--measurement", "capture=on",
       "--estimate-db", root / "est.sqlite",
       "--cpu-milli", "16000",
@@ -187,7 +195,7 @@ when defined(linux) or defined(macosx):
       sleep(50)
 
   proc acquire(env: StringTableRef; cpuMilli: int; key, script: string):
-      tuple[code: int, output: string] =
+      tuple[code: int; output: string] =
     cli(env, ["acquire", "--cpu", $cpuMilli, "--stats-key", key, "--",
       "/bin/sh", "-c", script])
 
@@ -216,16 +224,22 @@ when defined(linux) or defined(macosx):
       ## falls in the one-second profile interval) and is stretched to the
       ## end, so it can sit well below the phase it belongs to.
 
+  proc nominalShapePoint(k: int): float64 =
+    ## The nominal curve at point `k` of the 20-point shape: points 1-5 lie
+    ## in the first phase (1.5 s each, 8000 milli-CPUs), 8 to the last whole
+    ## point in the second (2000). -1 for the points no nominal comparison
+    ## judges.
+    if k in shapeFirstWhole .. 5: 8000.0
+    elif k in 8 .. shapeLastWhole: 2000.0
+    else: -1.0
+
   proc nominalShapeMisses(shape: openArray[int]): seq[string] =
-    ## The 20-point shape against the nominal curve: points 1-5 lie in the
-    ## first phase (1.5 s each, 8000 milli-CPUs), 8 to the last whole point
-    ## in the second (2000). Each miss is reported as "k: actual vs nominal".
-    for k in shapeFirstWhole .. 5:
-      if not within(float64(shape[k]), 8000.0, 0.10):
-        result.add($k & ": " & $shape[k] & " vs 8000")
-    for k in 8 .. shapeLastWhole:
-      if not within(float64(shape[k]), 2000.0, 0.10):
-        result.add($k & ": " & $shape[k] & " vs 2000")
+    ## The 20-point shape against the nominal curve. Each miss is reported
+    ## as "k: actual vs nominal".
+    for k in shapeFirstWhole .. shapeLastWhole:
+      let nominal = nominalShapePoint(k)
+      if nominal >= 0.0 and not within(float64(shape[k]), nominal, 0.10):
+        result.add($k & ": " & $shape[k] & " vs " & $int(nominal))
 
   proc edgeSeconds(edgeStartMillis, edgeEndMillis: int64): Slice[int] =
     ## The profile seconds the phase change touches: every second that
@@ -237,7 +251,7 @@ when defined(linux) or defined(macosx):
   proc perSecondMisses[T: SomeInteger](samples: openArray[T];
                        truth: openArray[float64];
                        edge: Slice[int]):
-                       tuple[misses: seq[string], compared: int] =
+                       tuple[misses: seq[string]; compared: int] =
     ## The profile against the burners' own CPU, second by second, within
     ## 10%. Skipped: the first sample (it includes the launch), the last
     ## (it may be partial), seconds the burners used no CPU in, and the
@@ -260,6 +274,106 @@ when defined(linux) or defined(macosx):
       if not within(float64(samples[i]), expected, 0.10):
         result.misses.add($i & ": " & $samples[i] & " vs " &
           formatFloat(expected, ffDecimal, 0))
+
+  proc secondNominals(count: int; phase1EndNs: int64;
+                      edge: Slice[int]): seq[float64] =
+    ## The nominal curve per profile second, for the seconds the nominal
+    ## comparison judges: those wholly inside the first phase (8000) or the
+    ## second (2000), but neither the first (it holds the launch), the last
+    ## (it may be partial) nor the seconds in `edge`. -1 for every other
+    ## second. `phase1EndNs` is the first phase's end after the clock mark.
+    for i in 0 ..< count:
+      let lo = int64(i) * 1_000_000_000'i64
+      let hi = lo + 1_000_000_000'i64
+      result.add(
+        if i == 0 or i == count - 1 or i in edge: -1.0
+        elif hi <= phase1EndNs and i < 10: 8000.0
+        elif lo >= phase1EndNs: 2000.0
+        else: -1.0)
+
+  proc nominalSecondMisses[T: SomeInteger](samples: openArray[T];
+                           nominals: openArray[float64]): seq[string] =
+    ## The profile against the nominal curve, within 10%, in the seconds
+    ## `nominals` judges. Each miss is reported as "i: actual vs nominal".
+    for i in 0 ..< min(samples.len, nominals.len):
+      if nominals[i] < 0.0: continue
+      if not within(float64(samples[i]), nominals[i], 0.10):
+        result.add($i & ": " & $samples[i] & " vs " & $nominals[i])
+
+  const starvedStretch = 1.05
+    ## How much longer than the CPU it used a burner may run -- and how far
+    ## short of the nominal curve the tree may fall in one window that a
+    ## nominal comparison judges -- before the nominal curve no longer
+    ## describes what ran.
+
+  proc worstBurnerStretch(burns: openArray[Burn]): float64 =
+    ## The largest wall/CPU ratio of any burner over its whole life. Each is
+    ## bounded by CPU time, so one that shared its core ran longer than the
+    ## CPU it used.
+    for b in burns:
+      if b.cpuMicros > 0:
+        result = max(result,
+          float64(b.endNs - b.startNs) / 1000.0 / float64(b.cpuMicros))
+
+  proc nominalStarvation(burns: openArray[Burn]; origin: int64;
+                         nominals: openArray[float64];
+                         shapeBinMillis: float64): string =
+    ## Why the nominal curve is NOT what ran, or "" when it is: DID THE
+    ## BURNERS GET THEIR CPU? Asked twice, at the same threshold.
+    ##
+    ## * Over each burner's whole life: its wall time within
+    ##   `starvedStretch` of its CPU time.
+    ## * In every window a nominal comparison judges -- each second
+    ##   `nominals` names, and each point `nominalShapePoint` names, of
+    ##   `shapeBinMillis` each -- the burners' own CPU within
+    ##   `starvedStretch` of the nominal figure. The whole-life ratio
+    ##   cannot see this: a burner of 20 CPU-seconds that loses its core
+    ##   for 400 ms ran 1.02x its CPU, yet the second it lost holds 1200
+    ##   milli-CPUs where the nominal curve says 2000. The nominal
+    ##   comparisons judge each window at 10%, so a starvation is judged
+    ##   at the same grain.
+    ##
+    ## Only a shortfall counts. A window ABOVE the nominal figure is not
+    ## the host's doing, and the nominal comparison is left to judge it.
+    let whole = worstBurnerStretch(burns)
+    if whole > starvedStretch:
+      return "a burner ran " & formatFloat(whole, ffDecimal, 2) &
+        "x longer than the CPU it used"
+    for i, nominal in nominals:
+      if nominal < 0.0: continue
+      let used = cpuMilliIn(burns, origin, float64(i) * 1000.0,
+        float64(i + 1) * 1000.0)
+      if used * starvedStretch < nominal:
+        return "the burners used " & $int(round(used)) &
+          " of the nominal " & $int(nominal) & " milli-CPUs in second " & $i
+    for k in 0 ..< 20:
+      let nominal = nominalShapePoint(k)
+      if nominal < 0.0: continue
+      let used = cpuMilliIn(burns, origin, shapeBinMillis * float64(k),
+        shapeBinMillis * float64(k + 1))
+      if used * starvedStretch < nominal:
+        return "the burners used " & $int(round(used)) &
+          " of the nominal " & $int(nominal) &
+          " milli-CPUs over learned-shape point " & $k
+    ""
+
+  proc syntheticBurn(startMillis, cpuMillis: int64; stallAtMillis = 0'i64;
+                     stallMillis = 0'i64): Burn =
+    ## For the deterministic cases: a burner's clocks, from a clock mark at
+    ## 0, had it run from `startMillis` with a core to itself until it used
+    ## `cpuMillis`, except for `stallMillis` from `stallAtMillis`, when it
+    ## had none. One checkpoint every 5 ms, as `burn` writes them.
+    result.startNs = startMillis * 1_000_000
+    result.clock.add((result.startNs, 0'i64))
+    var at = startMillis
+    var used = 0'i64
+    while used < cpuMillis:
+      at += 5
+      if not (at > stallAtMillis and at <= stallAtMillis + stallMillis):
+        used = min(cpuMillis, used + 5)
+      result.clock.add((at * 1_000_000, used * 1_000_000))
+    result.endNs = at * 1_000_000
+    result.cpuMicros = cpuMillis * 1000
 
   let self = getAppFilename()
 
@@ -362,177 +476,166 @@ when defined(linux) or defined(macosx):
         check row.cpuUserMillis == some(int64(high(uint64) div 1000'u64))
 
   template curveCase(measurement: string) =
-      let root = scratchDir("rqprofile")
-      defer: removeDir(root)
-      let socket = root / "ep" / "d.sock"
-      let daemon = startDaemon(root, socket,
-        ["--ambient-sample-interval-millis", "250",
-         "--profile-uncontended-pct", "100"])
-      defer: stopOwned(daemon)
-      prerequisite awaitSocket(daemon, socket),
-        daemon.startupContext("the daemon did not bind " & socket)
-      prerequisite awaitCapture(socket), "capture never came on"
-      var env = privateEnv(socket)
-      # BOTH WAYS: with profiles alone, and with tree sampling on as well.
-      # The profile-only walk used to read second 10 low (1978 vs 2231
-      # milli-CPU) because its interval boundaries drifted a few ms per
-      # second behind the launch-relative grid, so the first phase's last
-      # ms fell into sample 9; the boundaries are on the grid now and the
-      # case must hold without tree sampling's extra readings.
-      env["RUNQUOTA_MEASUREMENT"] = measurement
-      var script = quoteShell(self) & " --mark " & quoteShell(root / "mark") &
-        "; "
-      for i in 0 ..< 8:
-        script.add(quoteShell(self) & " --burn 10 " &
-          quoteShell(root / ("p1-" & $i)) & " & ")
-      script.add("wait; ")
-      for i in 0 ..< 2:
-        script.add(quoteShell(self) & " --burn 20 " &
-          quoteShell(root / ("p2-" & $i)) & " & ")
-      script.add("wait")
-      let (code, text) = acquire(env, 8000, "profile-fixture", script)
-      checkpoint text
-      check code == 0
+    let root = scratchDir("rqprofile")
+    defer: removeDir(root)
+    let socket = root / "ep" / "d.sock"
+    let daemon = startDaemon(root, socket,
+      ["--ambient-sample-interval-millis", "250",
+       "--profile-uncontended-pct", "100"])
+    defer: stopOwned(daemon)
+    prerequisite awaitSocket(daemon, socket),
+      daemon.startupContext("the daemon did not bind " & socket)
+    prerequisite awaitCapture(socket), "capture never came on"
+    var env = privateEnv(socket)
+    # BOTH WAYS: with profiles alone, and with tree sampling on as well.
+    # The profile-only walk used to read second 10 low (1978 vs 2231
+    # milli-CPU) because its interval boundaries drifted a few ms per
+    # second behind the launch-relative grid, so the first phase's last
+    # ms fell into sample 9; the boundaries are on the grid now and the
+    # case must hold without tree sampling's extra readings.
+    env["RUNQUOTA_MEASUREMENT"] = measurement
+    var script = quoteShell(self) & " --mark " & quoteShell(root / "mark") &
+      "; "
+    for i in 0 ..< 8:
+      script.add(quoteShell(self) & " --burn 10 " &
+        quoteShell(root / ("p1-" & $i)) & " & ")
+    script.add("wait; ")
+    for i in 0 ..< 2:
+      script.add(quoteShell(self) & " --burn 20 " &
+        quoteShell(root / ("p2-" & $i)) & " & ")
+    script.add("wait")
+    let (code, text) = acquire(env, 8000, "profile-fixture", script)
+    checkpoint text
+    check code == 0
 
-      let origin = parseBiggestInt(readFile(root / "mark").strip())
-      var burns: seq[Burn] = @[]
-      for i in 0 ..< 8: burns.add(readBurn(root / ("p1-" & $i)))
-      for i in 0 ..< 2: burns.add(readBurn(root / ("p2-" & $i)))
+    let origin = parseBiggestInt(readFile(root / "mark").strip())
+    var burns: seq[Burn] = @[]
+    for i in 0 ..< 8: burns.add(readBurn(root / ("p1-" & $i)))
+    for i in 0 ..< 2: burns.add(readBurn(root / ("p2-" & $i)))
 
-      let estimates = estimatesJson(socket)
-      let store = stoppedStore(daemon, root)
-      let profiles = store.readCpuProfiles()
-      let executions = store.readExecutions()
-      check profiles.len == 1
-      check executions.len == 1
-      prerequisite profiles.len == 1 and executions.len == 1,
-        "no profile or execution was stored"
-      let profile = profiles[0]
-      let samples = profile.samples
-      checkpoint "interval " & $profile.intervalMillis & " samples " & $samples
-      echo "profile interval ", profile.intervalMillis, " ms: ", samples
-      check profile.intervalMillis == 1000
-      check profile.source == "client-tree"
+    let estimates = estimatesJson(socket)
+    let store = stoppedStore(daemon, root)
+    let profiles = store.readCpuProfiles()
+    let executions = store.readExecutions()
+    check profiles.len == 1
+    check executions.len == 1
+    prerequisite profiles.len == 1 and executions.len == 1,
+      "no profile or execution was stored"
+    let profile = profiles[0]
+    let samples = profile.samples
+    checkpoint "interval " & $profile.intervalMillis & " samples " & $samples
+    echo "profile interval ", profile.intervalMillis, " ms: ", samples
+    check profile.intervalMillis == 1000
+    check profile.source == "client-tree"
 
-      # The tree's real CPU per second, from the burners' own clocks.
-      proc truth(i: int): float64 =
-        cpuMilliIn(burns, origin, float64(i) * 1000.0, float64(i + 1) * 1000.0)
-      var phase1End = 0'i64
-      for i in 0 ..< 8: phase1End = max(phase1End, burns[i].endNs - origin)
-      checkpoint "first phase ended at " & $(phase1End div 1_000_000) & " ms"
-      # The phase change, from the first burner of the first phase to end
-      # to the last of the second to start: the falling and rising edges.
-      var edgeStart = high(int64)
-      var edgeEnd = phase1End
-      for i in 0 ..< 8: edgeStart = min(edgeStart, burns[i].endNs - origin)
-      for i in 8 ..< 10: edgeEnd = max(edgeEnd, burns[i].startNs - origin)
-      let edge = edgeSeconds(edgeStart div 1_000_000, edgeEnd div 1_000_000)
-      checkpoint "phase change from " & $(edgeStart div 1_000_000) & " to " &
-        $(edgeEnd div 1_000_000) & " ms: seconds " & $edge
-      # DID THE BURNERS GET THEIR CPU? Each is bounded by CPU time, so one
-      # that shared its core ran longer than the CPU it used. Within 5%,
-      # every one of them had a core to itself and the nominal curve is
-      # what ran; otherwise it is not, and comparing against it would test
-      # the host's load rather than the sampler.
-      var worstStretch = 0.0
-      for b in burns:
-        if b.cpuMicros > 0:
-          worstStretch = max(worstStretch,
-            float64(b.endNs - b.startNs) / 1000.0 / float64(b.cpuMicros))
-      let gotTheirCpu = worstStretch <= 1.05
-      let starvedReason = "a burner ran " &
-        formatFloat(worstStretch, ffDecimal, 2) &
-        "x longer than the CPU it used, so the host did not give the tree " &
-        "8 then 2 idle CPUs; the per-second and shape comparisons against " &
-        "the burners' own clocks above stand in for it"
-      checkpoint "worst burner wall/CPU " & formatFloat(worstStretch, ffDecimal, 3)
+    # The tree's real CPU per second, from the burners' own clocks.
+    proc truth(i: int): float64 =
+      cpuMilliIn(burns, origin, float64(i) * 1000.0, float64(i + 1) * 1000.0)
+    var phase1End = 0'i64
+    for i in 0 ..< 8: phase1End = max(phase1End, burns[i].endNs - origin)
+    checkpoint "first phase ended at " & $(phase1End div 1_000_000) & " ms"
+    # The phase change, from the first burner of the first phase to end
+    # to the last of the second to start: the falling and rising edges.
+    var edgeStart = high(int64)
+    var edgeEnd = phase1End
+    for i in 0 ..< 8: edgeStart = min(edgeStart, burns[i].endNs - origin)
+    for i in 8 ..< 10: edgeEnd = max(edgeEnd, burns[i].startNs - origin)
+    let edge = edgeSeconds(edgeStart div 1_000_000, edgeEnd div 1_000_000)
+    checkpoint "phase change from " & $(edgeStart div 1_000_000) & " to " &
+      $(edgeEnd div 1_000_000) & " ms: seconds " & $edge
+    # DID THE BURNERS GET THEIR CPU, over each one's life and in every
+    # window a nominal comparison judges (`nominalStarvation` says why
+    # both)? If so, the nominal curve is what ran; otherwise it is not,
+    # and comparing against it would test the host's load rather than
+    # the sampler.
+    let nominals = secondNominals(samples.len, phase1End, edge)
+    let shapeBin = float64(executions[0].durationMillis) / 20.0
+    let starvation = nominalStarvation(burns, origin, nominals, shapeBin)
+    let gotTheirCpu = starvation.len == 0
+    let starvedReason = starvation &
+      ", so the host did not give the tree " &
+      "8 then 2 idle CPUs; the per-second and shape comparisons against " &
+      "the burners' own clocks above stand in for it"
+    checkpoint "worst burner wall/CPU " &
+      formatFloat(worstBurnerStretch(burns), ffDecimal, 3)
 
-      # Every full second but the boundary seconds: within 10% of the real
-      # use (perSecondMisses says which are boundary seconds and why).
-      var truths: seq[float64] = @[]
-      for i in 0 ..< samples.len: truths.add(truth(i))
-      let (mismatches, compared) = perSecondMisses(samples, truths, edge)
-      checkpoint "against the burners' own CPU: " & $mismatches
-      check mismatches.len == 0
-      # Not vacuous: the phase change leaves most of a ~30 s run compared.
-      # Counted by the comparison itself, so a skip rule that swallowed
-      # the run fails here and not only in the deterministic case.
-      checkpoint "seconds compared " & $compared
-      check compared >= 20
+    # Every full second but the boundary seconds: within 10% of the real
+    # use (perSecondMisses says which are boundary seconds and why).
+    var truths: seq[float64] = @[]
+    for i in 0 ..< samples.len: truths.add(truth(i))
+    let (mismatches, compared) = perSecondMisses(samples, truths, edge)
+    checkpoint "against the burners' own CPU: " & $mismatches
+    check mismatches.len == 0
+    # Not vacuous: the phase change leaves most of a ~30 s run compared.
+    # Counted by the comparison itself, so a skip rule that swallowed
+    # the run fails here and not only in the deterministic case.
+    checkpoint "seconds compared " & $compared
+    check compared >= 20
 
-      # Against the nominal curve, the seconds wholly inside each phase --
-      # when that is the curve that ran.
-      var nominalMisses: seq[string] = @[]
-      if not gotTheirCpu:
-        echo "SKIPPED the nominal-curve comparison: ", starvedReason
-      for i in (if gotTheirCpu: 1 else: samples.len) ..< samples.len - 1:
-        let lo = int64(i) * 1_000_000_000'i64
-        let hi = lo + 1_000_000_000'i64
-        let nominal =
-          if hi <= phase1End and i < 10: 8000.0
-          elif lo >= phase1End: 2000.0
-          else: -1.0
-        if nominal < 0.0 or i in edge: continue
-        if not within(float64(samples[i]), nominal, 0.10):
-          nominalMisses.add($i & ": " & $samples[i] & " vs " & $nominal)
-      checkpoint "against the nominal curve: " & $nominalMisses
-      check nominalMisses.len == 0
-      # And the curve spans the run: ~30 s, CPU-time totals ~120 s.
-      check samples.len >= 29
-      let row = executions[0]
-      check row.cpuUserMillis.isSome
-      if row.cpuUserMillis.isSome:
-        check within(float64(row.cpuUserMillis.get +
-          row.cpuSysMillis.get(0)), 120_000.0, 0.10)
+    # Against the nominal curve, the seconds wholly inside each phase --
+    # when that is the curve that ran.
+    var nominalMisses: seq[string] = @[]
+    if gotTheirCpu:
+      nominalMisses = nominalSecondMisses(samples, nominals)
+    else:
+      echo "SKIPPED the nominal-curve comparison: ", starvedReason
+    checkpoint "against the nominal curve: " & $nominalMisses
+    check nominalMisses.len == 0
+    # And the curve spans the run: ~30 s, CPU-time totals ~120 s.
+    check samples.len >= 29
+    let row = executions[0]
+    check row.cpuUserMillis.isSome
+    if row.cpuUserMillis.isSome:
+      check within(float64(row.cpuUserMillis.get +
+        row.cpuSysMillis.get(0)), 120_000.0, 0.10)
 
-      # The daemon folded it into the key's learned shape.
-      checkpoint $estimates
-      var found = false
-      for entry in estimates["cpu_estimates"]:
-        if not entry["key"].getStr.endsWith("profile-fixture"):
-          continue
-        found = true
-        check entry["profiles_folded"].getInt == 1
-        let shape = entry["shape_milli_cpu"]
-        check shape.kind == JArray and shape.len == 20
-        if shape.kind == JArray and shape.len == 20:
-          # Each point against the burners' real CPU over its twentieth of
-          # the run (the launcher's duration). Skipped: the first (it holds
-          # the launch), the last (the profile's last sample is partial and
-          # is stretched to the end), and any point within one profile
-          # interval of the phase change, where the profile's one-second
-          # resolution blurs a step the clocks see exactly.
-          let duration = float64(row.durationMillis)
-          let bin = duration / 20.0
-          let change = float64(phase1End) / 1e6
-          var shapeMisses: seq[string] = @[]
-          for k in shapeFirstWhole .. shapeLastWhole:
-            let lo = bin * float64(k)
-            let hi = lo + bin
-            if hi > change - 1000.0 and lo < change + 1000.0:
-              continue
-            let expected = cpuMilliIn(burns, origin, lo, hi)
-            if not within(float64(shape[k].getInt), expected, 0.10):
-              shapeMisses.add($k & ": " & $shape[k].getInt & " vs " &
-                formatFloat(expected, ffDecimal, 0))
-          checkpoint "shape against the burners' own CPU: " & $shapeMisses
-          check shapeMisses.len == 0
-          # And, when the nominal curve is what ran, against that curve.
-          if gotTheirCpu:
-            var points: seq[int] = @[]
-            for point in shape:
-              points.add(point.getInt)
-            let nominalShape = nominalShapeMisses(points)
-            checkpoint "shape against the nominal curve: " & $nominalShape
-            check nominalShape.len == 0
-          else:
-            echo "SKIPPED the nominal-shape comparison: ", starvedReason
-        let widths = entry["expected_duration_by_width"]
-        check widths.len == 1
-        if widths.len == 1:
-          check widths[0]["cpu_milli"].getInt == 8000
-          check widths[0]["expected_duration_millis"].getInt >= 29_000
-      check found
+    # The daemon folded it into the key's learned shape.
+    checkpoint $estimates
+    var found = false
+    for entry in estimates["cpu_estimates"]:
+      if not entry["key"].getStr.endsWith("profile-fixture"):
+        continue
+      found = true
+      check entry["profiles_folded"].getInt == 1
+      let shape = entry["shape_milli_cpu"]
+      check shape.kind == JArray and shape.len == 20
+      if shape.kind == JArray and shape.len == 20:
+        # Each point against the burners' real CPU over its twentieth of
+        # the run (the launcher's duration). Skipped: the first (it holds
+        # the launch), the last (the profile's last sample is partial and
+        # is stretched to the end), and any point within one profile
+        # interval of the phase change, where the profile's one-second
+        # resolution blurs a step the clocks see exactly.
+        let bin = shapeBin
+        let change = float64(phase1End) / 1e6
+        var shapeMisses: seq[string] = @[]
+        for k in shapeFirstWhole .. shapeLastWhole:
+          let lo = bin * float64(k)
+          let hi = lo + bin
+          if hi > change - 1000.0 and lo < change + 1000.0:
+            continue
+          let expected = cpuMilliIn(burns, origin, lo, hi)
+          if not within(float64(shape[k].getInt), expected, 0.10):
+            shapeMisses.add($k & ": " & $shape[k].getInt & " vs " &
+              formatFloat(expected, ffDecimal, 0))
+        checkpoint "shape against the burners' own CPU: " & $shapeMisses
+        check shapeMisses.len == 0
+        # And, when the nominal curve is what ran, against that curve.
+        if gotTheirCpu:
+          var points: seq[int] = @[]
+          for point in shape:
+            points.add(point.getInt)
+          let nominalShape = nominalShapeMisses(points)
+          checkpoint "shape against the nominal curve: " & $nominalShape
+          check nominalShape.len == 0
+        else:
+          echo "SKIPPED the nominal-shape comparison: ", starvedReason
+      let widths = entry["expected_duration_by_width"]
+      check widths.len == 1
+      if widths.len == 1:
+        check widths[0]["cpu_milli"].getInt == 8000
+        check widths[0]["expected_duration_millis"].getInt >= 29_000
+    check found
 
   suite "CPU profiles":
     test "the nominal shape comparison skips the partial last point":
@@ -588,6 +691,56 @@ when defined(linux) or defined(macosx):
       high[12] = 2300
       check perSecondMisses(high, truth, edge).misses ==
         @["12: 2300 vs 2000."]
+
+    test "the nominal comparisons are skipped when the host starved one second":
+      # A run on a shared macOS CI host (runquota ad20688): every burner
+      # ran within 2% of its CPU over its life (worst 1.020), yet second 20
+      # read 1215 against the nominal 2000 and learned-shape point 13 read
+      # 1484. The profile matched the burners' own clocks in every second
+      # and point; the nominal comparisons failed on those two alone.
+      # Modelled here: both second-phase burners lose their core for
+      # 400 ms in second 20.
+      var burns: seq[Burn] = @[]
+      for _ in 0 ..< 8: burns.add(syntheticBurn(5, 10_000))
+      for _ in 0 ..< 2: burns.add(syntheticBurn(10_010, 20_000, 20_200, 400))
+      check formatFloat(worstBurnerStretch(burns), ffDecimal, 3) == "1.020"
+      let nominals = secondNominals(31, 10_005_000_000'i64,
+        edgeSeconds(10_005, 10_010))
+      var exact: seq[int] = @[]
+      for i in 0 ..< 31:
+        exact.add(int(cpuMilliIn(burns, 0, float64(i) * 1000.0,
+          float64(i + 1) * 1000.0) + 0.5))
+      # A profile that read the burners exactly fails the nominal curve on
+      # second 20, as that run did: the whole-life ratio alone let it run.
+      check nominalSecondMisses(exact, nominals) == @["20: 1200 vs 2000.0"]
+      let shapeBin = float64(burns[^1].endNs) / 1e6 / 20.0
+      check nominalStarvation(burns, 0, nominals, shapeBin) ==
+        "the burners used 1200 of the nominal 2000 milli-CPUs in second 20"
+      # Negative controls. Without the stall, the nominal curve is what ran
+      # and is compared.
+      var steady = burns
+      for i in 8 ..< 10: steady[i] = syntheticBurn(10_010, 20_000)
+      check nominalStarvation(steady, 0, nominals, shapeBin) == ""
+      # The threshold is the whole-life one, 1.05: a second 40 ms short
+      # (1920 of 2000) is the nominal curve, one 50 ms short (1900) is not.
+      for i in 8 ..< 10: steady[i] = syntheticBurn(10_010, 20_000, 20_200, 40)
+      check nominalStarvation(steady, 0, nominals, shapeBin) == ""
+      for i in 8 ..< 10: steady[i] = syntheticBurn(10_010, 20_000, 20_200, 50)
+      check nominalStarvation(steady, 0, nominals, shapeBin) ==
+        "the burners used 1900 of the nominal 2000 milli-CPUs in second 20"
+      # The learned shape is judged at its own grain: with no second
+      # judged, the same stall is still caught, over point 13 (that run's
+      # read 1484).
+      var noSeconds: seq[float64] = @[]
+      for _ in 0 ..< 31: noSeconds.add(-1.0)
+      check nominalStarvation(burns, 0, noSeconds, shapeBin) ==
+        "the burners used 1474 of the nominal 2000 milli-CPUs over " &
+        "learned-shape point 13"
+      # And a whole-life stretch past 1.05 is still reported as such.
+      var slow = burns
+      for i in 8 ..< 10: slow[i] = syntheticBurn(10_010, 20_000, 20_200, 1600)
+      check nominalStarvation(slow, 0, nominals, shapeBin) ==
+        "a burner ran 1.08x longer than the CPU it used"
 
     test "a tree burning 8 CPUs for 10 s then 2 for 20 s yields that curve (profiles alone)":
       curveCase("profiles=on,tree-sampling=off")

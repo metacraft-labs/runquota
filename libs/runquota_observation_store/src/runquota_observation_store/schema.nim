@@ -11,7 +11,7 @@
 ## registered in ``extension_registry``.
 
 const
-  spineSchemaVersion* = 16'i64
+  spineSchemaVersion* = 17'i64
     ## The schema version this build understands. A database whose
     ## ``user_version`` exceeds it is REFUSED, never degraded (see
     ## ``openObservationStore``).
@@ -1106,10 +1106,61 @@ alter table fleet_shipping add column forced_after_deferral integer not null
   default 0;
 """
 
+  # SCHEMA VERSION 17: ERASURE. `runquota fleet share off` records that the
+  # owner's rows that started before it are to be erased from the fleet
+  # store and never exported again; export reads it as a condition on every
+  # owner, listed or consenting. Daemon-owned, like the other fleet tables:
+  # never exported, merged or shipped as a table of its own.
+  # docs/database.md, "Shipping to the fleet store".
+  migrationV17 = """
+create table fleet_erasure (
+  owner_uid                 integer not null,
+  erased_before_unix_millis integer not null,
+  requested_at_unix_millis  integer not null,
+  primary key (owner_uid, erased_before_unix_millis)
+);
+
+create trigger fleet_consent__fleet_journal after insert on fleet_consent
+when (select journal_host_id from fleet_shipping where id = 1) is not null
+begin
+  insert into ship_journal (table_name, host_id, row_id, owner_uid,
+    started_at_unix_millis)
+  values ('fleet_consent',
+    (select journal_host_id from fleet_shipping where id = 1),
+    new.owner_uid || '|' || new.opened_at_unix_millis, new.owner_uid,
+    new.opened_at_unix_millis);
+end;
+
+create trigger fleet_consent_closed__fleet_journal
+after update of closed_at_unix_millis on fleet_consent
+when (select journal_host_id from fleet_shipping where id = 1) is not null
+  and new.closed_at_unix_millis is not null
+begin
+  insert into ship_journal (table_name, host_id, row_id, owner_uid,
+    started_at_unix_millis)
+  values ('fleet_consent',
+    (select journal_host_id from fleet_shipping where id = 1),
+    new.owner_uid || '|' || new.opened_at_unix_millis, new.owner_uid,
+    new.opened_at_unix_millis);
+end;
+
+create trigger fleet_erasure__fleet_journal after insert on fleet_erasure
+when (select journal_host_id from fleet_shipping where id = 1) is not null
+begin
+  insert into ship_journal (table_name, host_id, row_id, owner_uid,
+    started_at_unix_millis)
+  values ('fleet_erasure',
+    (select journal_host_id from fleet_shipping where id = 1),
+    new.owner_uid || '|' || new.erased_before_unix_millis, new.owner_uid,
+    new.erased_before_unix_millis);
+end;
+"""
+
   migrations* = [migrationV1, migrationV2, migrationV3, migrationV4,
                  migrationV5, migrationV6, migrationV7, migrationV8,
                  migrationV9, migrationV10, migrationV11, migrationV12,
-                 migrationV13, migrationV14, migrationV15, migrationV16]
+                 migrationV13, migrationV14, migrationV15, migrationV16,
+                 migrationV17]
     ## Index ``i`` migrates ``user_version`` ``i`` to ``i + 1``.
 
 static:

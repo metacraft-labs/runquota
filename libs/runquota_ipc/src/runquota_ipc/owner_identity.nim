@@ -58,11 +58,13 @@ when defined(windows):
 
   proc convertSidToStringSidW(
     Sid: pointer, StringSid: ptr ptr uint16
-  ): WINBOOL {.stdcall, dynlib: "advapi32.dll", importc: "ConvertSidToStringSidW".}
+  ): WINBOOL {.stdcall, dynlib: "advapi32.dll",
+      importc: "ConvertSidToStringSidW".}
 
   proc convertStringSidToSidW(
     StringSid: WideCString, Sid: ptr pointer
-  ): WINBOOL {.stdcall, dynlib: "advapi32.dll", importc: "ConvertStringSidToSidW".}
+  ): WINBOOL {.stdcall, dynlib: "advapi32.dll",
+      importc: "ConvertStringSidToSidW".}
 
   proc lookupAccountSidW(
     lpSystemName: pointer, Sid: pointer, Name: ptr uint16, cchName: ptr int32,

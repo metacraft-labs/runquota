@@ -57,7 +57,7 @@ proc startDaemon(socketPath, hostConfig, stateDir: string;
     "--host-identity-file", stateDir / "host-id",
     "--ambient-sample-interval-millis", "0", "--no-write-stats",
     # Admission here must depend on the ledger alone, not on how busy this
-    # machine happens to be.
+      # machine happens to be.
     "--memory-pressure-source", "unavailable"]
   args.add(pinnedCpuPressureArgs(stateDir))
   for arg in extraArgs:

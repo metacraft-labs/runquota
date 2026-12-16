@@ -129,12 +129,12 @@ suite "forking_lease_completion":
       args = @[
         "--socket", socketPath,
         # The host state -- identity and observation store -- in the scratch
-        # directory, never the machine's: without it this daemon read and wrote
-        # the host-wide store other daemons on the host are using.
-        "--host-identity-file", socketPath.parentDir / "host-id",
-        "--cpu-milli", "2000",
-        "--memory-bytes", $((1024'u64 * 1024'u64 * 1024'u64))
-      ] & pinnedCpuPressureArgs(socketDir),
+          # directory, never the machine's: without it this daemon read and wrote
+          # the host-wide store other daemons on the host are using.
+      "--host-identity-file", socketPath.parentDir / "host-id",
+      "--cpu-milli", "2000",
+      "--memory-bytes", $((1024'u64 * 1024'u64 * 1024'u64))
+    ] & pinnedCpuPressureArgs(socketDir),
       options = {poStdErrToStdOut}
     )
     try:

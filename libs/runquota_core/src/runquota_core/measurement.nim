@@ -103,10 +103,10 @@ const
 
   measurementRegistry*: array[Measurement, MeasurementInfo] = [
     # IMPLEMENTED, AND ON BY DEFAULT before a gate run passes with it on, by
-    # the operator's decision of 2026-12-04: a store that is empty when its
-    # history is first needed is the larger cost. The overhead gate still
-    # measures it, and a measured cost is work to do, not a reason to turn
-    # the default off. `capture=off` or `--no-write-stats` turns it off.
+      # the operator's decision of 2026-12-04: a store that is empty when its
+      # history is first needed is the larger cost. The overhead gate still
+      # measures it, and a measured cost is work to do, not a reason to turn
+      # the default off. `capture=off` or `--no-write-stats` turns it off.
     measureCapture: MeasurementInfo(side: measuredByDaemon, implemented: true,
       defaultOn: true),
     # On by default. It writes into the observation store, so it samples

@@ -52,10 +52,10 @@ type
     ## Why a lost lease's child was judged gone or present. Reported rather
     ## than collapsed to a bool so a test -- or a later diagnostic -- can say
     ## WHICH check fired.
-    cvNoChild    ## pid 0: the lease never reported ``LeaseRunning``
-    cvExited     ## the pid no longer names a live process
-    cvPidReused  ## the pid is live, but its start stamp is not the child's
-    cvAlive      ## the child is still running, or existence is unsettled
+    cvNoChild ## pid 0: the lease never reported ``LeaseRunning``
+    cvExited ## the pid no longer names a live process
+    cvPidReused ## the pid is live, but its start stamp is not the child's
+    cvAlive ## the child is still running, or existence is unsettled
 
 proc childGone*(verdict: ChildVerdict): bool =
   ## True when the reservation can be released: nothing that the lease

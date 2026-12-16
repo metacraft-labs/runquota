@@ -59,8 +59,8 @@ when defined(posix):
     daemonArgs(root, socket,
       ["--cpu-milli", "8000", "--memory-bytes", $(64'u64 * GiB),
        # ONE IO SLOT, the default, named so the case does not depend on it.
-       "--io-slots", "1",
-       "--measurement", "io-pressure=on"]))
+        "--io-slots", "1",
+        "--measurement", "io-pressure=on"]))
   # THE DAEMON STOPS HOWEVER THE CASES END: a setup step that raises (a
   # refused finish, say) must not leave a private daemon behind.
   try:

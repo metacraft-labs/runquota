@@ -222,16 +222,16 @@ when defined(windows):
           inc i
           if i >= s.len or s[i] notin {'\\', '"', 'n'}: ok = false; return ""
         inc i
-      if i >= s.len: ok = false; return ""  # unterminated value
-      inc i  # closing quote
+      if i >= s.len: ok = false; return "" # unterminated value
+      inc i # closing quote
       if i < s.len and s[i] == ',':
         inc i
-        if i >= s.len: ok = false; return ""  # trailing comma
+        if i >= s.len: ok = false; return "" # trailing comma
       elif i != s.len:
         ok = false; return ""
     blockText
 
-  proc checkExposition(text: string): tuple[ok: bool, why: string] =
+  proc checkExposition(text: string): tuple[ok: bool; why: string] =
     ## Hand-parse the Prometheus text exposition format (0.0.4) well enough to
     ## stand in for `promtool check metrics` when it is off PATH: every sample
     ## line is `name[{labels}] value`, names and values are well formed, label

@@ -35,6 +35,12 @@
 ##   Mutations: the daemon answering "capture is off" in that window (the
 ##   shipper records a failure and backs off); the shipper not reading the
 ##   not-ready text (it exits 1).
+## * `runquota fleet share on|off`, through the real CLI and daemon: an
+##   owner the host lists is refused (it ships by configuration); an
+##   unlisted owner's `on` makes their next leased run ship in the person
+##   class under `default`, and `off` records an erasure, after which the
+##   export carries none of their rows. Mutations: the daemon not refusing
+##   a listed owner; the export ignoring the erasure.
 ## * A reload without `[fleet]` turns the journal off, and `ExportSince` and
 ##   `BackfillJournal` are then refused as not shipping. Mutation: the
 ##   reload not re-planning the journal (a lease after it is still
@@ -62,12 +68,12 @@ when defined(linux) or defined(macosx):
   const GiB = 1024'u64 * 1024 * 1024
 
   proc hostFile(root: string; fleet: bool; deferWhileLeased = false;
-                tokenFile = "") =
+                tokenFile = ""; shareOwner = $getuid()) =
     var text = "schema = \"runquota.host-config.v1\"\n"
     if fleet:
       text.add("\n[fleet]\nhub = \"https://hub.example.invalid\"\n" &
         "hub-ca-file = \"/etc/runquota/fleet-hub-ca.pem\"\n" &
-        "share-owners = [\"" & $getuid() & "\"]\n")
+        "share-owners = [\"" & shareOwner & "\"]\n")
       if deferWhileLeased:
         text.add("defer-while-leased = true\n")
       if tokenFile.len > 0:
@@ -114,6 +120,11 @@ when defined(linux) or defined(macosx):
     lease.markRunning(childProcessId = uint64(getCurrentProcessId()))
     lease.finish(succeeded())
     session.closeSession()
+
+  proc sqliteScalar(db, sql: string): string =
+    let (text, code) = execCmdEx(quoteShell(findExe("sqlite3")) & " " &
+      quoteShell(db) & " " & quoteShell(sql))
+    if code != 0: "error: " & text else: text.strip()
 
   proc journaled(db, key: string): int =
     let (text, code) = execCmdEx(quoteShell(findExe("sqlite3")) & " " &
@@ -165,9 +176,10 @@ when defined(linux) or defined(macosx):
         if answer.artifacts.len == 1:
           let artifact = answer.artifacts[0]
           check artifact.consentClass == "service"
-          check artifact.policy == "default"
+          # The service class ships under the fleet's `ci` policy.
+          check artifact.policy == "ci"
           check artifact.digest.startsWith("sha256:")
-          check artifact.rows >= 2   # the run and the execution
+          check artifact.rows >= 2 # the run and the execution
           check fileExists(artifact.path)
           # The daemon's alone from their first instant: the artifact is
           # created 0600 before SQLite writes into it, the spool is 0700.
@@ -192,7 +204,7 @@ when defined(linux) or defined(macosx):
         # inserts are idempotent, so a re-ship costs transfer only).
         check client.supportsFleetBackfill()
         let filled = client.backfillJournal(0)
-        check filled.entries >= 2'u64   # the run and the execution
+        check filled.entries >= 2'u64 # the run and the execution
         check filled.oldestStartedAtUnixMillis > 0
         let again = client.exportSince()
         check again.firstSeq > answer.lastSeq
@@ -332,6 +344,69 @@ when defined(linux) or defined(macosx):
         after.close()
       finally:
         if held: releaseSqliteLock(holder)
+        if daemon != nil: stopOwned(daemon)
+        try: removeDir(root)
+        except CatchableError: discard
+
+    test "fleet share on and off, for the caller only":
+      let root = scratchDir("rqfleetshare")
+      let socket = root / "ep" / "d.sock"
+      let db = root / "observations.sqlite3"
+      hostFile(root, fleet = true)
+      var daemon: Process = nil
+      try:
+        daemon = startDaemon(root, socket)
+        prerequisite awaitSocket(daemon, socket),
+          daemon.startupContext("the daemon did not bind " & socket)
+        putEnv("RUNQUOTA_SOCKET", socket)
+        putEnv("RUNQUOTA_ENDPOINT_SCOPE", "private")
+        putEnv("RUNQUOTA_MEMORY_CAP", "none")
+        prerequisite awaitJournal(socket, true), "the journal never came on"
+        # Listed (share-owners names this uid): refused, nothing recorded.
+        let (listedCode, listedText) = cli(privateEnv(socket),
+          ["fleet", "share", "on"])
+        checkpoint listedText
+        check listedCode == 1
+        check "by this host's configuration" in listedText
+        # Not listed: the host lists someone else.
+        hostFile(root, fleet = true, shareOwner = "ci-nobody-*")
+        check cli(privateEnv(socket), ["config", "reload"])[0] == 0
+        let (onCode, onText) = cli(privateEnv(socket),
+          ["fleet", "share", "on"])
+        checkpoint onText
+        check onCode == 0
+        check "ship to the fleet store" in onText
+        finishOne("fleet-shared")
+        check awaitJournaled(db, "fleet-shared")
+        var client = connectDefault()
+        let first = client.exportSince()
+        client.close()
+        check first.artifacts.len == 1
+        if first.artifacts.len == 1:
+          check first.artifacts[0].consentClass == "person"
+          check first.artifacts[0].policy == "default"
+        # Off: the erasure is recorded, and the export carries none of the
+        # caller's rows again, re-journaled or not.
+        let (offCode, offText) = cli(privateEnv(socket),
+          ["fleet", "share", "off"])
+        checkpoint offText
+        check offCode == 0
+        check "erased" in offText
+        finishOne("fleet-after-off")
+        check awaitJournaled(db, "fleet-after-off")
+        var again = connectDefault()
+        let second = again.exportSince()
+        again.close()
+        # One person artifact: the closed interval and the erasure, which
+        # travel to the hub, and none of the caller's rows.
+        check second.artifacts.len == 1
+        if second.artifacts.len == 1:
+          let p = second.artifacts[0].path
+          check sqliteScalar(p, "select count(*) from executions;") == "0"
+          check sqliteScalar(p, "select count(*) from fleet_erasure;") == "1"
+          check sqliteScalar(p, "select count(*) from fleet_consent where " &
+            "closed_at_unix_millis is not null;") == "1"
+      finally:
         if daemon != nil: stopOwned(daemon)
         try: removeDir(root)
         except CatchableError: discard

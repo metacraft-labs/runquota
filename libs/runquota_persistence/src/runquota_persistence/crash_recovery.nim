@@ -225,11 +225,11 @@ type
       ## is written, without the version-2 fields (compatibility tests).
 
   LeaseFileVerdict* = enum
-    lfvAbsent      ## no file: nothing to charge
-    lfvOtherBoot   ## a file of another boot: no lease in it can still run
-    lfvRead        ## read; `records` holds every committed record
-    lfvRefused     ## a version this build cannot read, or a record that
-                   ## fails validation: grant nothing
+    lfvAbsent    ## no file: nothing to charge
+    lfvOtherBoot ## a file of another boot: no lease in it can still run
+    lfvRead      ## read; `records` holds every committed record
+    lfvRefused   ## a version this build cannot read, or a record that
+                 ## fails validation: grant nothing
 
   LeaseFileLoad* = object
     verdict*: LeaseFileVerdict
@@ -243,13 +243,13 @@ type
       ## Why it was refused, naming the slot where one is to blame.
 
   LeaseFileState* = enum
-    lfsOff          ## no lease file: an in-process daemon, or an endpoint
-                    ## with no file system; nothing is recorded
-    lfsOpen         ## mapped and recording
-    lfsRefused      ## a file this build cannot read: no grant until it is
-                    ## gone (or a release that reads it replaces this one)
-    lfsUnavailable  ## the file could not be created or mapped: no grant
-                    ## until it can be (retried at each admission decision)
+    lfsOff         ## no lease file: an in-process daemon, or an endpoint
+                   ## with no file system; nothing is recorded
+    lfsOpen        ## mapped and recording
+    lfsRefused     ## a file this build cannot read: no grant until it is
+                   ## gone (or a release that reads it replaces this one)
+    lfsUnavailable ## the file could not be created or mapped: no grant
+                   ## until it can be (retried at each admission decision)
 
   LeaseFile* = object
     ## The daemon's handle on its lease file. Every write goes through the

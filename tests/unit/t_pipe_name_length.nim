@@ -53,7 +53,7 @@ import runquota_ipc
 const
   dotPrefix = "\\\\.\\pipe\\"
   questionPrefix = "\\\\?\\pipe\\"
-  cyrillic = "ж"       # Ж: 2 bytes in UTF-8, 1 UTF-16 code unit
+  cyrillic = "ж"             # Ж: 2 bytes in UTF-8, 1 UTF-16 code unit
   supplementary = "\u{1D11E}" # 𝄞: 4 bytes in UTF-8, 2 UTF-16 code units
 
 proc repeated(text: string; count: int): string =
@@ -151,12 +151,12 @@ proc writtenHoldsNul(name: string): bool =
 
 suite "malformed UTF-8 counts as the wide conversion makes it":
   const
-    fiveByteLead = "\xF8\x88\x80\x80\x80"   # F8: no UTF-8 lead at all
+    fiveByteLead = "\xF8\x88\x80\x80\x80"    # F8: no UTF-8 lead at all
     sixByteLead = "\xFC\x84\x80\x80\x80\x80" # FC: likewise
-    outOfRangeLead = "\xF5\x80\x80\x80"     # F5-F7: beyond U+10FFFF
-    truncatedFourByte = "\xF0\x9D"          # a 4-byte lead cut short
-    loneSurrogate = "\xED\xA0\x80"          # U+D800 encoded directly
-    pastMaxF4 = "\xF4\x90\x80\x80"          # U+110000: past U+10FFFF
+    outOfRangeLead = "\xF5\x80\x80\x80"      # F5-F7: beyond U+10FFFF
+    truncatedFourByte = "\xF0\x9D"           # a 4-byte lead cut short
+    loneSurrogate = "\xED\xA0\x80"           # U+D800 encoded directly
+    pastMaxF4 = "\xF4\x90\x80\x80"           # U+110000: past U+10FFFF
 
   test "each malformed sequence counts the units newWideCString makes":
     # The expected numbers are std/widestrs' decoding, spelled out: an

@@ -45,7 +45,8 @@ import std/[os, strutils, unittest]
 import runquota_client
 import runquota_ipc
 
-proc pathTooLongFailure(endpoint: Endpoint; raised: var string): ConnectFailure =
+proc pathTooLongFailure(endpoint: Endpoint;
+    raised: var string): ConnectFailure =
   ## What `tryConnectDefault`'s `OSError` arm makes of connecting to
   ## `endpoint`; `raised` names what the connect raised, which must be
   ## `EndpointPathTooLongError`.

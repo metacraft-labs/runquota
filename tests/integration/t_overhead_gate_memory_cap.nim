@@ -383,7 +383,7 @@ when defined(linux):
         let unsafe = memoryCapUnitUnsafeAtLaunch(onRoot)
         echo "  units above the root: " &
           (if unsafe.len == 0: "safe, kill branch checked"
-           else: "unsafe (" & unsafe & "), advisory branch checked")
+            else: "unsafe (" & unsafe & "), advisory branch checked")
         let probed = probeMemoryCapLevel(cfg.cliBin, runEnv(daemon.socketPath,
           switches, onRoot, memoryCap = arms[armOn]), scratch,
           armCapBytes(arms[armOn]))

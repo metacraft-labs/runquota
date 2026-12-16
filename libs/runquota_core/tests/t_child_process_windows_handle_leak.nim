@@ -52,7 +52,8 @@ when defined(windows):
       "GetProcessHandleCount failed"
 
   proc captureOnce() =
-    let captured = runCapturedProcess("cmd.exe", ["/c", "echo handle-leak-probe"])
+    let captured = runCapturedProcess("cmd.exe", ["/c",
+        "echo handle-leak-probe"])
     check captured.ok
     check captured.failure == ""
 

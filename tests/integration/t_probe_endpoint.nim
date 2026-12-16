@@ -90,8 +90,8 @@ suite "probing a daemon endpoint":
       check probeEndpoint(endpointForPath(path), 300) == probeSilent
       let took = (getMonoTime() - started).inMilliseconds
       checkpoint "the probe took " & $took & " ms"
-      check took >= 250        # it did wait for an answer
-      check took < 10_000      # but not the 30 s handshake bound
+      check took >= 250 # it did wait for an answer
+      check took < 10_000 # but not the 30 s handshake bound
     else:
       echo "SKIPPED: a silent peer needs a Unix socket bound by hand; " &
         "Windows names its endpoints as pipes"
@@ -152,8 +152,8 @@ suite "probing a daemon endpoint":
       check probeEndpoint(endpointForPath(path), 300) == probeSilent
       let took = (getMonoTime() - started).inMilliseconds
       checkpoint "the probe took " & $took & " ms"
-      check took >= 250        # it did wait for the listener
-      check took < 10_000      # but gave up within the time allowed
+      check took >= 250 # it did wait for the listener
+      check took < 10_000 # but gave up within the time allowed
     else:
       echo "SKIPPED: only Linux answers a full Unix-socket backlog with " &
         "EAGAIN; macOS answers ECONNREFUSED, which is the answer a dead " &

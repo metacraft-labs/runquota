@@ -30,7 +30,7 @@ when defined(windows):
       defer:
         try: child.terminate() except CatchableError: discard
         child.close()
-      sleep(300)  # let the child appear in a Toolhelp32 snapshot
+      sleep(300) # let the child appear in a Toolhelp32 snapshot
       let me = uint64(getCurrentProcessId())
       let kid = uint64(child.processID)
       check processCreationMicros(kid) >= processCreationMicros(me)

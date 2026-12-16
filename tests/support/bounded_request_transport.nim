@@ -133,7 +133,8 @@ when defined(posix):
       except OSError:
         return
 
-  proc probe(executable, mode, endpoint: string): tuple[code: int, output: string] =
+  proc probe(executable, mode, endpoint: string): tuple[code: int;
+      output: string] =
     let child = startProcess(executable,
       args = ["--request-probe", mode, endpoint], options = {poStdErrToStdOut})
     try:
@@ -197,7 +198,8 @@ when defined(posix):
     let daemon = startProcess(daemonPath(), args = @["--socket", endpoint,
       "--cpu-milli", "1000", "--memory-bytes", $(128 * 1024 * 1024),
       "--io-slots", "1", "--no-write-stats",
-      "--host-identity-file", root / "host-id", "--estimate-db", root / "estimate.db"] &
+      "--host-identity-file", root / "host-id", "--estimate-db", root /
+          "estimate.db"] &
       pinnedCpuPressureArgs(root),
       options = {poStdErrToStdOut})
     defer:

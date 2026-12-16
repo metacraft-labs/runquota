@@ -456,5 +456,5 @@ suite "learned I/O class":
     e.foldIo(totals(1000, 8000), io(4 * MiB), series)
     check e.hasIoShape
     let shape = e.ioShape()
-    check shape[0] == 1024'u32     # KiB/s in the first twentieth
+    check shape[0] == 1024'u32 # KiB/s in the first twentieth
     check shape[ShapePoints - 1] == 0'u32

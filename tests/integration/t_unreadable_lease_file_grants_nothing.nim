@@ -85,7 +85,7 @@ when defined(posix):
     SlotCount = 4
     FixedSize = 96
     StateCommitted = 2'u32
-    OwnerKindProcess = 2'u8   ## `peerIdentityProcess`
+    OwnerKindProcess = 2'u8        ## `peerIdentityProcess`
     MiB = 1024'u64 * 1024'u64
 
   type Committed = object
@@ -131,9 +131,9 @@ when defined(posix):
       result.putU64(s + 64, 0'u64)
       result.putU64(s + 72, record.ownerId)
       result[s + 80] = char(OwnerKindProcess)
-      result[s + 81] = char(0)   # ioNormal
-      result[s + 82] = char(0)   # leasePurposeWork
-      result[s + 83] = char(0)   # priorityNormal
+      result[s + 81] = char(0) # ioNormal
+      result[s + 82] = char(0) # leasePurposeWork
+      result[s + 83] = char(0) # priorityNormal
       result.putU32(s + 84, 1'u32)
       var v = s + FixedSize
       for text in ["local", "", record.label]:
@@ -142,7 +142,7 @@ when defined(posix):
         for ch in text:
           result[v] = ch
           inc v
-      result.putU16(v, 0'u16)  # no pools
+      result.putU16(v, 0'u16) # no pools
       v += 2
       result.putU32(s + 88, uint32(v - (s + FixedSize)))
       result.putU32(s + 92, 0'u32)

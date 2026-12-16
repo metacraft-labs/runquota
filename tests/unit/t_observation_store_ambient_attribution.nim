@@ -58,8 +58,8 @@ const
 
   perProcessInterfaces = [
     # Every documented way of asking an operating system about a PROCESS
-    # rather than about the MACHINE. None of these may appear anywhere in
-    # the sampler or on the daemon's sampling path.
+      # rather than about the MACHINE. None of these may appear anywhere in
+      # the sampler or on the daemon's sampling path.
     "proc_listpids", "proc_pidinfo", "proc_listchildpids", "proc_pid_rusage",
     "libproc.h", "sys/proc_info.h", "kinfo_proc", "KERN_PROC",
     "task_for_pid", "ProcessTreeTelemetry", "processTreeRows",
@@ -401,8 +401,9 @@ suite "observation_store_ambient_attribution":
     # Real hardware, so a refusal below is the schema's refusal of the
     # negative value, not the writer's refusal of a sample without a
     # hardware_id.
-    let hardwareId = store.ensureHostHardware(hostId, HardwareProfile(cpuModel: "cpu", physicalCores: 1,
-        logicalCores: 1, ramBytes: 1 shl 30, swapBytes: 0, diskClass: dcSsd,
+    let hardwareId = store.ensureHostHardware(hostId, HardwareProfile(
+        cpuModel: "cpu", physicalCores: 1, logicalCores: 1, ramBytes: 1 shl 30,
+        swapBytes: 0, diskClass: dcSsd,
         fsType: "ext4", arch: "x86_64", os: "linux", osVersion: "6",
         kernelVersion: "6.1", virtualization: "bare-metal", cpuShareGroup: ""))
     check hardwareId.len > 0
@@ -660,7 +661,8 @@ suite "observation_store_ambient_attribution":
     check not readerTimestampProvenance(ambientText, pairText.replace(
       "atUnixMillis: closedWall)", "atUnixMillis: closedWall + 1)"))
     check not readerTimestampProvenance(ambientText, pairText.replace(
-      "let closedWall = unixMillisNow()", "let closedWall = unixMillisNow() + 1"))
+      "let closedWall = unixMillisNow()",
+      "let closedWall = unixMillisNow() + 1"))
     check not readerTimestampProvenance(ambientText,
       pairText & "\nresult.atUnixMillis = unixMillisNow()\n")
     # `atUnixMillis` is not a substring of `sampledAtUnixMillis` -- the
@@ -721,12 +723,12 @@ suite "observation_store_ambient_attribution":
     check ioQueueDepthUnmeasured < 0.0
     let (previous, current) = pair(1_000_000, 8_000_000)
     check attributeAmbientSample("host-a", previous, current, [
-        ]).ioQueueDepth ==
+      ]).ioQueueDepth ==
       ioQueueDepthUnmeasured
     var measured = current
     measured.ioQueueDepth = 0.0
     check attributeAmbientSample("host-a", previous, measured, [
-        ]).ioQueueDepth ==
+      ]).ioQueueDepth ==
       0.0
 
   test "the daemon's sampling path performs no process-tree inspection":

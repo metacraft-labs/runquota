@@ -176,7 +176,7 @@ when defined(macosx):
 
   type
     BurnerRecord = object
-      value: int64        ## CPU ns (burn-until) or end ns (burn-work)
+      value: int64 ## CPU ns (burn-until) or end ns (burn-work)
       nice, background, schedulingPriority: int
 
   proc records(dir, prefix: string): seq[BurnerRecord] =
@@ -386,7 +386,8 @@ when defined(macosx):
       let normalCpu = sumOf(normals)
       echo "over " & $WindowSeconds & " s, host load " & loadNow() &
         ": reclaimed burner (" & $cpuCount & " processes) " &
-        formatFloat(seconds(recCpu), ffDecimal, 2) & " CPU-s, unlowered tree (" &
+        formatFloat(seconds(recCpu), ffDecimal, 2) &
+            " CPU-s, unlowered tree (" &
         $cpuCount & " processes) " &
         formatFloat(seconds(normalCpu), ffDecimal, 2) & " CPU-s"
       check recCpu * 10 < normalCpu
@@ -472,7 +473,7 @@ when defined(macosx):
       let refNice = parseInt(refState[0])
       checkNice(parseInt(rec[0]), nicedFrom(refNice, ReclaimedNiceIncrement),
         base = refNice)
-      check rec[1] == "0"                      # no background policy
+      check rec[1] == "0" # no background policy
 
     test "the capability record names what is and is not enforced":
       # THE MEMORY CAP'S LEVEL IS THE HOST FILE'S. With no `[enforcement]

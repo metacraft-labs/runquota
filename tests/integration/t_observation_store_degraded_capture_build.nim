@@ -84,9 +84,9 @@ proc startDaemon(socketPath, observationDb, identityFile: string):
     daemonPath(),
     args = @["--socket", socketPath, "--observation-db", observationDb,
             # Capture is named explicitly (on by default; this
-            # test does not lean on the default); this test reads what it records.
-            "--measurement", "capture=on",
-            "--host-identity-file", identityFile] &
+              # test does not lean on the default); this test reads what it records.
+    "--measurement", "capture=on",
+    "--host-identity-file", identityFile] &
       pinnedCpuPressureArgs(identityFile.parentDir),
     options = {poStdErrToStdOut}
   )

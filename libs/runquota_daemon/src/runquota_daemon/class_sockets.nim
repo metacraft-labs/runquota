@@ -206,7 +206,7 @@ proc startClassSockets*(plans: seq[ClassSocketPlan];
     discard policy
 
 proc adoptClassSockets*(plans: seq[ClassSocketPlan];
-                        handed: seq[tuple[className: string, fd: int]];
+                        handed: seq[tuple[className: string; fd: int]];
                         policy: RendezvousPolicy) =
   ## Take the class sockets systemd created (socket activation). Every
   ## declared class must have exactly one descriptor and every descriptor a
@@ -248,8 +248,8 @@ proc adoptClassSockets*(plans: seq[ClassSocketPlan];
           "class " & plan.className & " at " & plan.endpoint.path &
           " that socket activation handed over has " &
           (if not state.found: "no file at its path"
-           else: "mode " & classSocketModeText(state.mode) & ", owner uid " &
-             $state.ownerUid & ", group gid " & $state.groupGid) &
+            else: "mode " & classSocketModeText(state.mode) & ", owner uid " &
+              $state.ownerUid & ", group gid " & $state.groupGid) &
           ", and the host file declares " & accessText(plan) &
           " (owner uid " & $wantOwner & "); make the socket unit's " &
           "SocketUser, SocketGroup and SocketMode match the class's keys")
@@ -348,7 +348,7 @@ proc reconcileClassSockets*(plans: seq[ClassSocketPlan]) =
       # and a re-apply the kernel still refuses (a `chown` that fails) puts
       # back the ones already applied, so a refused reload changes no
       # socket.
-      var changes: seq[tuple[index: int, after: ClassSocketPlan]] = @[]
+      var changes: seq[tuple[index: int; after: ClassSocketPlan]] = @[]
       for plan in plans:
         if current.hasKey(plan.className):
           let index = current[plan.className]
@@ -407,7 +407,7 @@ proc classSocketChangeFd*(): cint =
   else:
     cint(-1)
 
-proc liveClassListeners*(): seq[tuple[className: string, fd: cint]] =
+proc liveClassListeners*(): seq[tuple[className: string; fd: cint]] =
   ## The class listeners to wait on now. Also CLOSES the ones a reload
   ## retired and drains the change pipe: called only by the accept loop,
   ## which is therefore the one thread that closes a descriptor it might be

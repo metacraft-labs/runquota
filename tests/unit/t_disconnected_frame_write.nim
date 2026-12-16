@@ -34,7 +34,8 @@ when defined(posix):
       try:
         connection.sendFrame(Frame, timeoutMs)
       except OSError as error:
-        return if error.errorCode in [int32(EPIPE), int32(ECONNRESET)]: 0 else: 2
+        return if error.errorCode in [int32(EPIPE), int32(
+            ECONNRESET)]: 0 else: 2
       return 3
     defer: peer.close()
     connection.sendFrame(Frame, timeoutMs)

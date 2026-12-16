@@ -542,10 +542,13 @@ when isMainModule:
         "environment:\n" &
         "  " & exitWithParentEnvVar & "=1  stop (as on SIGTERM) when the " &
         "process that started runquotad exits; POSIX only, ignored on Windows\n" &
-        "  " & exitWithParentPidEnvVar & "=PID  expected owner recorded before spawning\n" &
+        "  " & exitWithParentPidEnvVar &
+            "=PID  expected owner recorded before spawning\n" &
         "  " & listenPidEnvVar & ", " & listenFdsEnvVar & "  systemd socket " &
-        "activation (sd_listen_fds(3)): with " & listenPidEnvVar & " equal to " &
-        "this pid and " & listenFdsEnvVar & "=1, serve the listening socket on " &
+        "activation (sd_listen_fds(3)): with " & listenPidEnvVar &
+            " equal to " &
+        "this pid and " & listenFdsEnvVar &
+            "=1, serve the listening socket on " &
         "descriptor 3 instead of binding one; it must be bound at the " &
         "configured endpoint (--socket); POSIX only"
       quit 0

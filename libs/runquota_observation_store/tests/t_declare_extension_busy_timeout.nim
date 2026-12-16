@@ -151,7 +151,7 @@ suite "declare_extension_busy_timeout":
         let errorAfter = store.lastError
 
         check waited >= 4.5
-        check not doneWhenAnswered   # the lock really outlasted the declaration
+        check not doneWhenAnswered # the lock really outlasted the declaration
         check "locked" in errorAfter
         check run.outcome == eoUnavailable
         check statusAfter == ssOpen

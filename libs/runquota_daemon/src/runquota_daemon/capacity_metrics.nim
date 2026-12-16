@@ -480,7 +480,8 @@ proc expositionText*(snap: CapacitySnapshot): string =
     result.family("runquota_host_cpu_busy_ratio", "gauge",
       "Share of the host's whole CPU capacity that was busy, from the " &
       "ambient sampler's latest reading.")
-    result.sample("runquota_host_cpu_busy_ratio", "", ratio(snap.ambient.busyPct))
+    result.sample("runquota_host_cpu_busy_ratio", "", ratio(
+        snap.ambient.busyPct))
     result.family("runquota_host_cpu_foreign_ratio", "gauge",
       "Busy share less what clients reported their running leases used, " &
       "from the same reading.")
@@ -560,7 +561,7 @@ proc expositionText*(snap: CapacitySnapshot): string =
   groupFamily("runquota_group_oldest_pending_wait_seconds", "gauge",
     "How long the session group's longest-waiting queued request has waited.",
     proc (g: GroupSnapshot): string =
-      secondsOfMillis(g.live.oldestPendingWaitMillis))
+    secondsOfMillis(g.live.oldestPendingWaitMillis))
   groupFamily("runquota_group_cpu_used_seconds_total", "counter",
     "CPU time (user + system) of the session group's finished lease trees, " &
     "as their launchers reported it at exit.",

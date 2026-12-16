@@ -100,9 +100,9 @@ when defined(linux):
         break
     if closeParen < 0:
       return false
-    var field = 2    # the ')' ends field 2
+    var field = 2 # the ')' ends field 2
     var i = closeParen + 1
-    var values: array[42, int64]   # field N at index N - 1, up to field 42
+    var values: array[42, int64] # field N at index N - 1, up to field 42
     while i < content.len and field < 42:
       while i < content.len and content[i] in {' ', '\n'}:
         inc i
@@ -126,7 +126,7 @@ when defined(linux):
           number = number * 10 + digit
         inc i
       while i < content.len and content[i] notin {' ', '\n'}:
-        inc i   # field 3, the state letter, is not a number
+        inc i # field 3, the state letter, is not a number
       values[field - 1] = if negative: -number else: number
     if field < 24:
       return false
@@ -146,11 +146,11 @@ when defined(linux):
       ppid: uint64(max(0'i64, values[3])),
       threads: max(1'i64, values[19]),
       residentMemoryBytes:
-        if rssPages > 0: uint64(rssPages) * pageSizeBytes else: 0'u64,
+      if rssPages > 0: uint64(rssPages) * pageSizeBytes else: 0'u64,
       cpuTimeMicros: ticksToMicros(utime + stime),
       cumulativeCpuTimeMicros: ticksToMicros(utime + stime + cutime + cstime),
       blkioWaitMicros:
-        if field >= 42: ticksToMicros(uint64(max(0'i64, values[41])))
+      if field >= 42: ticksToMicros(uint64(max(0'i64, values[41])))
         else: 0'u64)
     true
 
@@ -467,7 +467,7 @@ when defined(linux):
       baseAvailableBytes: available,
       reclaimableCacheBytes: arc,
       availableBytes:
-        if available > high(uint64) - arc: high(uint64) else: available + arc)
+      if available > high(uint64) - arc: high(uint64) else: available + arc)
 
   proc sampleLinuxProcessTreeTelemetry*(root: string; rootProcessId: uint64;
                                         withIo = false):
@@ -506,8 +506,8 @@ when defined(linux):
         cumulativeCpuTimeMicros: totals.cumulativeMicros,
         cumulativeCpuKnown: true,
         # The bytes are known when at least one member's `io` was read; one
-        # that could not be is left out, so the figure is a lower bound
-        # then, never a guess.
+          # that could not be is left out, so the figure is a lower bound
+          # then, never a guess.
         ioBytes: totals.ioBytes,
         ioKnown: withIo and totals.ioMissing < totals.processes,
         ioWaitMicros: totals.blkioMicros,

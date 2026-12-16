@@ -11,7 +11,8 @@ when defined(posix):
       importc, header: "<unistd.h>".}
   when defined(linux):
     type
-      LinuxPeerCred {.importc: "struct ucred", header: "<sys/socket.h>", bycopy.} = object
+      LinuxPeerCred {.importc: "struct ucred", header: "<sys/socket.h>",
+          bycopy.} = object
         pid {.importc: "pid".}: Pid
         uid {.importc: "uid".}: Uid
         gid {.importc: "gid".}: Gid
@@ -69,18 +70,18 @@ when defined(windows):
     WinHandle = winlean.Handle
 
   proc createNamedPipeW(
-    lpName: WideCString,
-    dwOpenMode: int32,
-    dwPipeMode: int32,
-    nMaxInstances: int32,
-    nOutBufferSize: int32,
-    nInBufferSize: int32,
-    nDefaultTimeOut: int32,
+    lpName: WideCString;
+    dwOpenMode: int32;
+    dwPipeMode: int32;
+    nMaxInstances: int32;
+    nOutBufferSize: int32;
+    nInBufferSize: int32;
+    nDefaultTimeOut: int32;
     lpSecurityAttributes: pointer
   ): WinHandle {.stdcall, dynlib: "kernel32.dll", importc: "CreateNamedPipeW".}
 
   proc connectNamedPipe(
-    hNamedPipe: WinHandle, lpOverlapped: pointer
+    hNamedPipe: WinHandle; lpOverlapped: pointer
   ): WINBOOL {.stdcall, dynlib: "kernel32.dll", importc: "ConnectNamedPipe".}
 
   proc disconnectNamedPipe(
@@ -88,14 +89,16 @@ when defined(windows):
   ): WINBOOL {.stdcall, dynlib: "kernel32.dll", importc: "DisconnectNamedPipe".}
 
   proc waitNamedPipeW(
-    lpName: WideCString, nTimeOut: int32
+    lpName: WideCString; nTimeOut: int32
   ): WINBOOL {.stdcall, dynlib: "kernel32.dll", importc: "WaitNamedPipeW".}
 
   proc getNamedPipeClientProcessId(
-    Pipe: WinHandle, ClientProcessId: ptr int32
-  ): WINBOOL {.stdcall, dynlib: "kernel32.dll", importc: "GetNamedPipeClientProcessId".}
+    Pipe: WinHandle; ClientProcessId: ptr int32
+  ): WINBOOL {.stdcall, dynlib: "kernel32.dll",
+      importc: "GetNamedPipeClientProcessId".}
 
-  proc closeHandleW(hObject: WinHandle): WINBOOL {.stdcall, dynlib: "kernel32.dll", importc: "CloseHandle".}
+  proc closeHandleW(hObject: WinHandle): WINBOOL {.stdcall,
+      dynlib: "kernel32.dll", importc: "CloseHandle".}
 
 import runquota_ipc/types as ipcTypes
 import runquota_ipc/segment_mode
@@ -1050,7 +1053,7 @@ when defined(posix):
       result.message = "runquota " & label & " " & path & ": mode " &
         modeText(result.mode) & " is not a " &
         (if wantDirectory: "directory" elif wantSocket: "socket"
-         else: "regular file") &
+          else: "regular file") &
         "; refusing to use it as a rendezvous path"
       return
     if result.ownerUid != expectedOwnerUid:
@@ -1243,10 +1246,11 @@ when defined(windows):
       result.reason = trustForeignOwner
       result.message = "runquota " & label & " " & path &
         ": refusing a directory owned by " &
-        (if owner.len > 0: windowsPrincipalText(owner) else: "an unreadable owner") &
+        (if owner.len > 0: windowsPrincipalText(
+            owner) else: "an unreadable owner") &
         "; this process runs as " &
         (if expectedOwnerSid.len > 0: windowsPrincipalText(expectedOwnerSid)
-         else: "an account whose SID could not be read") &
+          else: "an account whose SID could not be read") &
         ", and only that account, SYSTEM (" & windowsSystemSid &
         ") or Administrators (" & windowsAdministratorsSid &
         ") may own it -- the owner of a directory can rewrite its ACL, so " &
@@ -2051,7 +2055,7 @@ when defined(windows):
     # instances must omit it. We also reject remote clients for security.
     var openMode = PIPE_ACCESS_DUPLEX_W
     if first:
-      openMode = openMode or 0x00080000'i32  # FILE_FLAG_FIRST_PIPE_INSTANCE
+      openMode = openMode or 0x00080000'i32 # FILE_FLAG_FIRST_PIPE_INSTANCE
     let mode = PIPE_TYPE_BYTE_W or PIPE_READMODE_BYTE_W or PIPE_WAIT_W or
       PIPE_REJECT_REMOTE_CLIENTS_W
     let security = pipeSecurity()
@@ -2308,7 +2312,8 @@ proc connectEndpoint*(endpoint: Endpoint;
           socket.connectUnix(endpoint.path)
       else:
         socket.connectUnix(endpoint.path)
-      LocalConnection(kind: endpointUnixSocket, socket: socket, endpoint: endpoint)
+      LocalConnection(kind: endpointUnixSocket, socket: socket,
+          endpoint: endpoint)
   of endpointNamedPipe:
     requireFitsPipeName(endpoint.path)
     when defined(windows):
@@ -2349,7 +2354,7 @@ proc connectEndpoint*(endpoint: Endpoint;
         if handle != INVALID_HANDLE_VALUE:
           break
         let err = osLastError().int32
-        if err != 231'i32:  # Windows: ERROR_PIPE_BUSY
+        if err != 231'i32: # Windows: ERROR_PIPE_BUSY
           raiseLastWinError("CreateFileW failed for " & endpoint.path)
         let remaining = inMilliseconds(deadline - getMonoTime())
         if remaining <= 0:
@@ -2361,7 +2366,8 @@ proc connectEndpoint*(endpoint: Endpoint;
         # has gone, which the next CreateFileW then reports).
         discard waitNamedPipeW(wide, int32(min(remaining, 250'i64)))
       requireTrustedPipeOwner(handle, endpoint.path)
-      LocalConnection(kind: endpointNamedPipe, pipeHandle: int(handle), endpoint: endpoint)
+      LocalConnection(kind: endpointNamedPipe, pipeHandle: int(handle),
+          endpoint: endpoint)
     else:
       raise newException(OSError, "named-pipe endpoints are only supported on Windows")
   else:
@@ -2772,7 +2778,7 @@ when defined(posix):
         if entry != nil: name = $entry.gr_name
         return "the daemon's account (uid " & $euid & ") is not in group " &
           (if name.len > 0: "`" & name & "` (gid " & $access.groupGid & ")"
-           else: "gid " & $access.groupGid) &
+            else: "gid " & $access.groupGid) &
           ", so it cannot give the socket that group"
     ""
 
@@ -2780,8 +2786,10 @@ when defined(posix):
     ## chown and chmod `path` to `access`; the error, or "".
     if access.ownerUid >= 0 or access.groupGid >= 0:
       if posix.chown(path.cstring,
-          (if access.ownerUid >= 0: Uid(access.ownerUid) else: cast[Uid](-1'i32)),
-          (if access.groupGid >= 0: Gid(access.groupGid) else: cast[Gid](-1'i32))) != 0:
+          (if access.ownerUid >= 0: Uid(access.ownerUid) else: cast[Uid](
+              -1'i32)),
+          (if access.groupGid >= 0: Gid(access.groupGid) else: cast[Gid](
+              -1'i32))) != 0:
         return "chown " & path & ": " & $strerror(errno)
     if posix.chmod(path.cstring, Mode(access.mode)) != 0:
       return "chmod " & path & ": " & $strerror(errno)
@@ -3006,7 +3014,8 @@ proc acceptConnection*(listener: var LocalListener): LocalConnection =
       # `accept(2)` never inherits the listener's CLOEXEC flag, so the accepted
       # descriptor has to be marked separately.
       setCloseOnExec(cint(client.getFd()))
-      LocalConnection(kind: endpointUnixSocket, socket: client, endpoint: listener.endpoint)
+      LocalConnection(kind: endpointUnixSocket, socket: client,
+          endpoint: listener.endpoint)
   of endpointNamedPipe:
     when defined(windows):
       # Windows: ConnectNamedPipe on the pre-created instance, then pre-create
@@ -3462,7 +3471,8 @@ proc writeFrame*(connection: var LocalConnection; frame: string;
               connection.socket.poisonAfterPartialWrite()
             frameDiagnostic = frameWriteTimeoutDiagnostic(result, timeoutMs)
             return
-          var fds = TPollfd(fd: cint(connection.socket.getFd()), events: POLLOUT)
+          var fds = TPollfd(fd: cint(connection.socket.getFd()),
+              events: POLLOUT)
           let ready = poll(addr fds, Tnfds(1), cint(remainingMs))
           if ready == 0:
             result =

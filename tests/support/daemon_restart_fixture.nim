@@ -36,6 +36,9 @@
 ## And when a start still fails to bind, its message describes what is at
 ## the socket path (`describePath`), so the refusal names its cause.
 ##
+## A START ENDS WHEN THE DAEMON ANSWERS, NOT WHEN IT BINDS. `startDaemon`
+## waits for both; see there for why the bind alone is not enough.
+##
 ## NO MOCKS: the built binaries, a real socket, real processes. POSIX only;
 ## the restart scenarios are driven through POSIX signals and the stale
 ## socket a SIGKILLed daemon leaves behind.
@@ -66,6 +69,12 @@ when defined(posix):
       ## killed and the stop is reported as unfinished. Measured on an idle
       ## host at about 0.1 s and under a load of about 44 at under 1.3 s, so
       ## the budget only ends a stop that could not run.
+    StartBudgetMillis* = 30_000
+      ## How long a daemon that has bound may take to answer its first
+      ## request (`startDaemon`). Between the two it only takes over the
+      ## lease file and starts its threads, well under a second on an idle
+      ## host; the bound is as generous as `awaitSocket`'s, so only a start
+      ## that cannot finish reaches it.
     GrantBudgetMillis* = 30_000
       ## How long a request may take to be granted once nothing holds the
       ## budget: one `GrantNext` poll after the child is gone, plus margin
@@ -148,10 +157,65 @@ when defined(posix):
     ensureEndpointDir(endpointForPath(scene.socket),
       privateRendezvousPolicy())
 
+  proc awaitServing(scene: RestartScene; budgetMillis: int): string =
+    ## "" once the scene's daemon answers `runquota status --json` (the CLI
+    ## exits 0); otherwise why it had not by the end of `budgetMillis`.
+    ##
+    ## THE BUDGET BOUNDS EVERY ATTEMPT TOO. A connection made before the
+    ## daemon serves waits in its listen backlog, so one `status` usually
+    ## spans the whole wait; it is given only what is left of the budget,
+    ## and `waitForExit` ends it there (SIGKILL, on POSIX), so a daemon that
+    ## accepts and never answers fails the start at the bound instead of
+    ## hanging the test. An attempt that fails sooner (the CLI's own
+    ## handshake bound) is retried while the daemon runs.
+    let deadline = getMonoTime() + initDuration(milliseconds = budgetMillis)
+    var last = "no `runquota status` was answered"
+    while true:
+      let left = int((deadline - getMonoTime()).inMilliseconds)
+      if left <= 0:
+        return "it did not answer within " & $budgetMillis & " ms (" & last &
+          ")"
+      if not scene.daemon.running:
+        return "it exited before it answered (" & last & ")"
+      # The shipped CLI, as every client of the scene (`startRunquota`,
+      # which is declared below this).
+      let status = startProcess(cliPath(), env = scene.env,
+        args = ["status", "--json"], options = {poStdErrToStdOut})
+      discard status.waitForExit(left)
+      if status.running:
+        # Not expected on POSIX, where `waitForExit` kills at its bound.
+        status.kill()
+        discard status.waitForExit(10_000)
+      let code = status.peekExitCode()
+      let text = status.output.strip()
+      status.close()
+      if code == 0:
+        return ""
+      last =
+        if getMonoTime() >= deadline:
+          "`runquota status` still had no answer when the bound ran out"
+        else:
+          "`runquota status` exited " & $code & ": " &
+            text[0 ..< min(400, text.len)]
+      sleep(25)
+
   proc startDaemon*(scene: var RestartScene; extra: openArray[string] = []) =
-    ## Start a daemon on the scene's endpoint and wait until it is bound.
-    ## Raises (a failed prerequisite, not a failed check) when it does not
-    ## bind, naming its output and what is at the socket path.
+    ## Start a daemon on the scene's endpoint and wait until it has FINISHED
+    ## STARTING: bound, and answering requests. Raises (a failed
+    ## prerequisite, not a failed check) when it does not, naming which step
+    ## is missing, its output and what is at the socket path and, for an
+    ## unfinished start, at the lease file's.
+    ##
+    ## BOUND IS NOT STARTED. `runquotad` binds and listens, and only then
+    ## takes over its lease file (`startLeaseFile`: it reads the previous
+    ## run's file, then replaces it with its own) and starts the workers that
+    ## serve connections. `awaitSocket` returns as soon as the socket
+    ## listens, so a scene that looked at the lease file right after a start
+    ## could look before the daemon had written it: the case of two daemons
+    ## in one directory checks each one's file at once, and failed so on a
+    ## slow CI runner (no file at `<socket>.leases`). The first answer to a
+    ## request comes from a worker, and the workers start after the lease
+    ## file, so once the daemon answers, its start is complete.
     scene.daemon = startProcess(daemonPath(), env = scene.env,
       args = scene.daemonArguments(extra), options = {poStdErrToStdOut})
     if not awaitSocket(scene.daemon, scene.socket):
@@ -159,6 +223,12 @@ when defined(posix):
         scene.daemon.startupContext("the daemon did not bind " &
           scene.socket) & "; at " & scene.socket & ": " &
           describePath(scene.socket)
+    let unfinished = scene.awaitServing(StartBudgetMillis)
+    if unfinished.len > 0:
+      prerequisite false,
+        scene.daemon.startupContext("the daemon bound " & scene.socket &
+          " but did not finish starting: " & unfinished) & "; at " &
+          scene.leaseFilePath & ": " & describePath(scene.leaseFilePath)
 
   proc crashDaemon*(scene: var RestartScene) =
     ## End the daemon with SIGKILL, as a crash does: no orderly shutdown, no
@@ -221,7 +291,7 @@ when defined(posix):
     except CatchableError: discard
 
   proc runquota*(scene: RestartScene; args: openArray[string];
-                 env: StringTableRef = nil): tuple[code: int, output: string] =
+                 env: StringTableRef = nil): tuple[code: int; output: string] =
     cli(if env.isNil: scene.env else: env, args)
 
   proc startRunquota*(scene: RestartScene; args: openArray[string];

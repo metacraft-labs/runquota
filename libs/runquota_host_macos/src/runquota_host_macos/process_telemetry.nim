@@ -314,8 +314,8 @@ proc sampleMacosProcessTreeTelemetryNative*(
       maxProcessFootprintBytes: maxProcessFootprintBytes,
       footprintKnown: true,
       # The live members' own bytes: a member that exits takes its bytes
-      # with it (macOS keeps no reaped share), so the sampler's clamp keeps
-      # the series from falling and the figure is a lower bound.
+        # with it (macOS keeps no reaped share), so the sampler's clamp keeps
+        # the series from falling and the figure is a lower bound.
       ioBytes: diskBytes,
       ioKnown: true,
       source: TelemetrySource,

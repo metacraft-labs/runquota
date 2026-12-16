@@ -110,7 +110,8 @@ proc readStartupLines[P](output: Stream; process: var P; count: Positive;
         let status = osproc.peekExitCode(process)
       elif P is LaunchedProcess:
         let status =
-          if runquota_process.pollCompletion(process): process.completion.exitCode
+          if runquota_process.pollCompletion(
+              process): process.completion.exitCode
           else: -1
       else:
         {.error: "startup reader requires an actual supported process handle".}

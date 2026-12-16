@@ -60,7 +60,8 @@ when defined($1):
       check true
 """ % [OtherPlatform]
 
-  ConvertedSource = WholeFileGuardedSource & """
+  ConvertedSource = WholeFileGuardedSource &
+      """
 
 when not defined($1):
   import $2

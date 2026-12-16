@@ -196,7 +196,7 @@ proc foldIo*(estimate: var CpuShapeEstimate; totals: FinishTotals;
     let bytes = io.readBytes + io.writeBytes
     estimate.ioRates.pushRing(
       (if bytes > high(uint64) div 1000'u64: high(uint64)
-       else: bytes * 1000'u64 div totals.durationMillis))
+        else: bytes * 1000'u64 div totals.durationMillis))
   if series.waitKnown:
     let active = series.waitMicros + totals.totalCpuMicros
     if active > 0'u64:

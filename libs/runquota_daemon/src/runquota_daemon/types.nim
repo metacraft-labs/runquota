@@ -91,9 +91,9 @@ type
     ## and the file over built-in defaults), and a reload that
     ## let a file edit override it would make the flag mean "until someone
     ## edits the file".
-    memoryBytes*: Option[Bytes]      ## `--memory-bytes`
-    cpuSlots*: Option[MilliCpu]      ## `--cpu-milli`
-    pools*: Table[string, uint32]    ## `--pool NAME=UNITS`
+    memoryBytes*: Option[Bytes] ## `--memory-bytes`
+    cpuSlots*: Option[MilliCpu] ## `--cpu-milli`
+    pools*: Table[string, uint32] ## `--pool NAME=UNITS`
     machines*: bool
       ## `--machine` was given: the topology is the command line's. The
       ## file's `[machine]` keys have nothing to size only when one of them

@@ -65,7 +65,7 @@ when defined(posix):
         check completion.exited and completion.exitCode == 0
         if watched:
           check child.waitWakeups <= 4
-          check child.exitWatchFd < 0     # closed once the root is reaped
+          check child.exitWatchFd < 0 # closed once the root is reaped
         else:
           echo "SKIPPED wake-up bound: no exit descriptor on this kernel"
         child.close())

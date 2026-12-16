@@ -101,7 +101,8 @@
 ## change through the shipped CLI.
 
 when defined(posix):
-  import std/[json, monotimes, net, os, osproc, posix, streams, strtabs, strutils,
+  import std/[json, monotimes, net, os, osproc, posix, streams, strtabs,
+    strutils,
     tempfiles, times, unittest]
 
   import runquota_client
@@ -338,7 +339,8 @@ when defined(posix):
     let decisions = p.session.offerCandidates([toCandidate(id, request)])
     doAssert decisions.len == 1
     doAssert decisions[0].lease.active,
-      "the daemon refused a request outright: " & decisions[0].diagnostic.message
+      "the daemon refused a request outright: " & decisions[
+          0].diagnostic.message
     if not decisions[0].queued:
       p.held.add(decisions[0].lease)
       return true
@@ -671,9 +673,12 @@ when defined(posix):
         early.close()
       let declared = fixture.statusJson()
       let now = unixMillisNow()
-      check declared.groupNamed("sga-none")["cache_deadline_unix_millis"].kind == JNull
-      let lateDeadline = declared.groupNamed("sga-late")["cache_deadline_unix_millis"].getBiggestInt()
-      let earlyDeadline = declared.groupNamed("sga-early")["cache_deadline_unix_millis"].getBiggestInt()
+      check declared.groupNamed("sga-none")[
+          "cache_deadline_unix_millis"].kind == JNull
+      let lateDeadline = declared.groupNamed("sga-late")[
+          "cache_deadline_unix_millis"].getBiggestInt()
+      let earlyDeadline = declared.groupNamed("sga-early")[
+          "cache_deadline_unix_millis"].getBiggestInt()
       check earlyDeadline < lateDeadline
       check uint64(earlyDeadline) > now + 200_000'u64
       check blocker.offer(HostSlots)
@@ -1371,7 +1376,8 @@ when defined(windows):
     let decisions = p.session.offerCandidates([toCandidate(id, request)])
     doAssert decisions.len == 1
     doAssert decisions[0].lease.active,
-      "the daemon refused a request outright: " & decisions[0].diagnostic.message
+      "the daemon refused a request outright: " & decisions[
+          0].diagnostic.message
     if not decisions[0].queued:
       p.held.add(decisions[0].lease)
       return true
@@ -1541,9 +1547,12 @@ when defined(windows):
         early.close()
       let declared = fixture.statusJson()
       let now = unixMillisNow()
-      check declared.groupNamed("sga-none")["cache_deadline_unix_millis"].kind == JNull
-      let lateDeadline = declared.groupNamed("sga-late")["cache_deadline_unix_millis"].getBiggestInt()
-      let earlyDeadline = declared.groupNamed("sga-early")["cache_deadline_unix_millis"].getBiggestInt()
+      check declared.groupNamed("sga-none")[
+          "cache_deadline_unix_millis"].kind == JNull
+      let lateDeadline = declared.groupNamed("sga-late")[
+          "cache_deadline_unix_millis"].getBiggestInt()
+      let earlyDeadline = declared.groupNamed("sga-early")[
+          "cache_deadline_unix_millis"].getBiggestInt()
       check earlyDeadline < lateDeadline
       check uint64(earlyDeadline) > now + 200_000'u64
       check blocker.offer(HostSlots)
@@ -1919,7 +1928,8 @@ when defined(windows):
       var env = hostEnv(pipe)
       cleanGroupEnv(env)
       var refused = startProcess(daemonPath(), env = env,
-        args = daemonArgs(root, pipe, ["--cpu-milli", $(HostSlots * SlotMilli)]),
+        args = daemonArgs(root, pipe, ["--cpu-milli", $(HostSlots *
+            SlotMilli)]),
         options = {poStdErrToStdOut})
       let said = refused.outputStream.readToEnd()
       let code = refused.waitForExit(30_000)

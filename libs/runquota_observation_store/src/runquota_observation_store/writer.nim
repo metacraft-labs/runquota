@@ -366,9 +366,9 @@ proc runQueuedLocked(runId: string): bool =
   false
 
 type RunRowFate = enum
-  rfRequeued    ## back at the front of the queue; neither settled nor lost
-  rfHandedBack  ## given up, and owed by the daemon now; settled, not lost
-  rfLost        ## gone: settled, counted dropped and charged to its run
+  rfRequeued   ## back at the front of the queue; neither settled nor lost
+  rfHandedBack ## given up, and owed by the daemon now; settled, not lost
+  rfLost       ## gone: settled, counted dropped and charged to its run
 
 proc requeueRunsLocked(statements, runIds, attempts: openArray[string]):
     seq[RunRowFate] =

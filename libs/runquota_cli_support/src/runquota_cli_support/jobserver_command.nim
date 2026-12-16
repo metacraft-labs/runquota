@@ -102,8 +102,11 @@
 ## waiting between walks counts only once it is checked to be the same
 ## process, still holding the FIFO. When the tree cannot be read (no
 ## `children` files, a live process whose descriptors are hidden, or a
-## holder asleep where its wait channel cannot be read) the bridge stops
-## narrowing and asks for its preferred width back. A zombie, or a process
+## holder thread asleep whose wait channel reads `0` at
+## `UnknownWaitLooks` looks in a row spanning `UnknownWaitMillis` -- one
+## such reading is the kernel's answer for a sleeper still on its run
+## queue, not a hidden wait) the bridge stops narrowing and asks for its
+## preferred width back. A zombie, or a process
 ## that has given up its memory map on its way out, holds nothing and does
 ## not count as hidden -- once every thread of it has; a process whose main
 ## thread alone has exited (`pthread_exit`) is read through its live
@@ -723,8 +726,8 @@ when defined(posix):
 
   type NarrowOutcome* = object
     withheld*: int ## idle tokens taken out of the FIFO for the narrowing
-    asked*: int ## the target asked for; 0 when nothing was asked
-    inForce*: int ## the target in force after the answer
+    asked*: int    ## the target asked for; 0 when nothing was asked
+    inForce*: int  ## the target in force after the answer
 
   proc narrowIdleOut*(fifo: var JobserverFifo; target, slots: int;
                       ask: proc (asked: int): int): NarrowOutcome =
@@ -927,7 +930,8 @@ when defined(posix):
         (forwardKeyboard or (signal != SIGINT and signal != SIGQUIT)):
       discard kill(Pid(forwardTarget), signal)
 
-  proc swapDisposition(sig: cint; handler: proc (s: cint) {.noconv.}): proc (s: cint) {.noconv.} {.
+  proc swapDisposition(sig: cint; handler: proc (s: cint) {.noconv.}): proc (
+      s: cint) {.noconv.} {.
     importc: "signal", header: "<signal.h>".}
     ## C `signal`, for the previous disposition `std/posix` does not return.
 
@@ -1186,14 +1190,14 @@ when defined(posix):
 
   type JobControl = object
     ## What the bridge knows of its command's job while it runs.
-    leader: bool     ## the bridge leads its group and does job control
-    group: Pid       ## the command's group when the bridge leads, else 0
-    command: Pid     ## the command's pid
-    terminal: cint   ## the session's controlling terminal, or -1
-    handed: bool     ## the bridge put the command's group in front
-    joined: bool     ## the bridge joined the command's group (orphaned)
-    parent: Pid      ## the bridge's parent when it last looked
-    orphaned: bool   ## the bridge's own group was orphaned then
+    leader: bool      ## the bridge leads its group and does job control
+    group: Pid        ## the command's group when the bridge leads, else 0
+    command: Pid      ## the command's pid
+    terminal: cint    ## the session's controlling terminal, or -1
+    handed: bool      ## the bridge put the command's group in front
+    joined: bool      ## the bridge joined the command's group (orphaned)
+    parent: Pid       ## the bridge's parent when it last looked
+    orphaned: bool    ## the bridge's own group was orphaned then
     joinRefused: bool ## the kernel refused the join (a session leader)
 
   proc ownGroupOrphaned(): bool =
@@ -1596,16 +1600,16 @@ proc acquireBridgeLease(session: var RunQuotaSession;
         milliCpu(minMilli), milliCpu(preferredMilli), bytes(memory.bytes),
         whileQueued = notice.hookFor("a sub-lease of lease " &
           $parent.get() & (if hidden:
-            " (1000m, no memory: the implicit token of a bridge whose " &
-              "FIFO this process cannot see)"
-          else:
-            " (width " & widthText(options.minWidth, preferred) &
-              ", memory " &
-              (if not options.memoryGiven: "within the parent's"
-               elif memory.clampable:
-                 "up to " & formatBinaryBytes(memory.bytes) &
-                   " of what the parent has free"
-               else: formatBinaryBytes(memory.bytes)) & ")")),
+        " (1000m, no memory: the implicit token of a bridge whose " &
+          "FIFO this process cannot see)"
+      else:
+        " (width " & widthText(options.minWidth, preferred) &
+          ", memory " &
+          (if not options.memoryGiven: "within the parent's"
+            elif memory.clampable:
+              "up to " & formatBinaryBytes(memory.bytes) &
+                " of what the parent has free"
+            else: formatBinaryBytes(memory.bytes)) & ")")),
         memoryClampable = memory.clampable)
       # Only once the clamped sub-lease is held, naming what was granted:
       # an unusable parent sends the bridge to a host lease with the memory
@@ -1751,8 +1755,8 @@ when defined(linux):
     if fields.len > 19: fields[19] else: ""
 
   type ThreadWait* = enum
-    waitNo ## not asleep where a pipe reader waits (or gone)
-    waitOnPipe ## asleep where a pipe reader waits (`TokenWaitChannels`)
+    waitNo      ## not asleep where a pipe reader waits (or gone)
+    waitOnPipe  ## asleep where a pipe reader waits (`TokenWaitChannels`)
     waitUnknown ## asleep, but where cannot be read
 
   proc classifyWait*(channel, state: string): ThreadWait =
@@ -1761,7 +1765,14 @@ when defined(linux):
     ## thread that is not asleep and for one whose wait channel it will not
     ## show (no kallsyms, or a ptrace access check this process fails), so a
     ## `0` from a thread asleep (`S`, `D`) says nothing: `waitUnknown`.
+    ## That includes a thread that has set its sleeping state but is still
+    ## on a run queue, which a loaded host can keep it on for tens of
+    ## milliseconds: `stat` already says `S`, and `get_wchan` answers `0`
+    ## for any task still queued. `ReaderWatch.look` tells that passing
+    ## reading from a hidden wait by asking again at later looks.
     ## https://man7.org/linux/man-pages/man5/proc_pid_wchan.5.html
+    ## https://github.com/torvalds/linux/blob/v6.18/kernel/sched/core.c
+    ## (`get_wchan`)
     let name = channel.strip()
     if name.len == 0:
       waitNo
@@ -1772,10 +1783,12 @@ when defined(linux):
     else:
       waitNo
 
-  proc holderWait(pid: string): ThreadWait =
+  proc holderWait(pid: string; unknown: var seq[string]): ThreadWait =
     ## Whether a thread of `pid` sleeps where a pipe reader waits. One read
     ## of `wchan` per thread (and of its `stat` only when that reads `0`),
     ## so it is asked only of processes already known to hold the FIFO.
+    ## `unknown` gets the procfs directory of each thread that read
+    ## `waitUnknown`, unless one waits on a pipe and the answer is that.
     result = waitNo
     proc stateOf(task: string): string =
       let fields = statFields(readSmall(task / "stat"))
@@ -1793,8 +1806,49 @@ when defined(linux):
         state = if before == after: after else: ""
       case classifyWait(channel, state)
       of waitOnPipe: return waitOnPipe
-      of waitUnknown: result = waitUnknown
+      of waitUnknown:
+        result = waitUnknown
+        unknown.add task
       of waitNo: discard
+
+  const
+    UnknownWaitLooks* = 3
+      ## How many looks in a row a thread of a FIFO holder must read asleep
+      ## with a wait channel of `0` before the watch is blind...
+    UnknownWaitMillis* = 1_000
+      ## ...and for how long, from the first of them. A wait the kernel
+      ## hides stays hidden at every look while the thread sleeps. A thread
+      ## caught still queued after setting its sleeping state
+      ## (`classifyWait`) reads normally once the scheduler has dequeued
+      ## it: within 20 ms on a quiet host, but up to 183 ms measured at load
+      ## 213 on 32 cores, longer than a resize poll. So the rule is
+      ## measured in time as well as in looks, with a margin of five over
+      ## the longest seen.
+
+  type UnknownWaits* = object
+    ## The threads that read `waitUnknown` at the last look, each with the
+    ## number of looks in a row it has read so and when the first of them
+    ## was (`ReaderWatch.look`).
+    tasks: seq[tuple[task: string; looks: int; since: int64]]
+
+  proc noteLook*(waits: var UnknownWaits; unknown: seq[string];
+                 nowMillis: int64): bool =
+    ## Records one look, at monotonic `nowMillis`, at which the threads
+    ## `unknown` (procfs directories) read `waitUnknown`. True when one of
+    ## them has read so at `UnknownWaitLooks` looks in a row, this one
+    ## included, spanning at least `UnknownWaitMillis`. A thread not in
+    ## `unknown` starts again from nothing.
+    var next: seq[tuple[task: string; looks: int; since: int64]]
+    for task in unknown:
+      var entry = (task: task, looks: 1, since: nowMillis)
+      for earlier in waits.tasks:
+        if earlier.task == task:
+          entry = (task: task, looks: earlier.looks + 1, since: earlier.since)
+      next.add entry
+      if entry.looks >= UnknownWaitLooks and
+          nowMillis - entry.since >= UnknownWaitMillis:
+        result = true
+    waits.tasks = next
 
   proc taskHasLeft(task: string): bool =
     ## Whether the task whose procfs directory is `task` (`/proc/<pid>` for
@@ -1808,7 +1862,7 @@ when defined(linux):
     "\nVmSize:" notin readSmall(task / "status")
 
   type FileHold* = enum
-    holdNo ## it does not have the file open, or it has gone
+    holdNo         ## it does not have the file open, or it has gone
     holdYes
     holdUnreadable ## alive, but its descriptors cannot be read
 
@@ -1894,8 +1948,8 @@ when defined(linux):
   type
     ReaderLook* = enum
       lookNotWaiting ## no holder of the FIFO waits
-      lookWaiting ## a holder of the FIFO sleeps where a pipe reader waits
-      lookBlind ## the tree cannot be seen, so a reader could be missed
+      lookWaiting    ## a holder of the FIFO sleeps where a pipe reader waits
+      lookBlind      ## the tree cannot be seen, so a reader could be missed
     FifoHolder = object
       pid: string
       started: string ## its start time, so a reused pid is not taken for it
@@ -1919,6 +1973,9 @@ when defined(linux):
       nextWalk: int64 ## monotonic milliseconds; 0: walk at the next look
       walkEvery: int ## the current interval between walks
       blind: bool
+      unknownWaits: UnknownWaits
+        ## Holder threads asleep where the kernel showed no wait channel,
+        ## and for how long (`UnknownWaitLooks`, `UnknownWaitMillis`).
 
   proc initReaderWatch*(commandPid: int; fifoPath: string; reaperPid = 0;
                         skipPids: seq[int] = @[]): ReaderWatch =
@@ -2011,8 +2068,13 @@ when defined(linux):
     ## reader waits (`TokenWaitChannels`). A process that holds the FIFO and
     ## waits on something else in the same `select` or `poll` reads as
     ## waiting too -- ninja does, while it wants no token -- which is why
-    ## growth backs off (`GrowBackoff`). Blind when a holder sleeps where its
-    ## wait channel cannot be read (`classifyWait`).
+    ## growth backs off (`GrowBackoff`). Blind when a thread of a holder
+    ## sleeps where its wait channel cannot be read (`classifyWait`) at
+    ## `UnknownWaitLooks` looks in a row over `UnknownWaitMillis`. Until
+    ## then such a thread is not taken for a waiting reader, nor does it end
+    ## the watch: a hidden reader waits on and reads the same at every look,
+    ## while a thread caught on its way to sleep reads normally once the
+    ## scheduler has dequeued it.
     if nowMillis >= watch.nextWalk:
       watch.walkTree()
       watch.walkEvery =
@@ -2036,9 +2098,11 @@ when defined(linux):
         of holdNo: discard
     if watch.blind:
       return lookBlind
+    var unknown: seq[string]
     var i = 0
     while i < watch.holders.len:
-      let wait = holderWait(watch.holders[i].pid)
+      var unknownHere: seq[string]
+      let wait = holderWait(watch.holders[i].pid, unknownHere)
       if wait == waitNo:
         inc i
         continue
@@ -2048,8 +2112,18 @@ when defined(linux):
         watch.holders.delete(i)
         continue
       if wait == waitOnPipe:
+        # A reader is seen; the threads that read `0` keep their count.
         return lookWaiting
-      # Asleep where the kernel will not say: a reader could be missed.
+      unknown.add unknownHere
+      inc i
+    # ASLEEP WHERE THE KERNEL WILL NOT SAY, LOOK AFTER LOOK: a reader could
+    # be missed. A `0` at one look alone is no such sign: under load a
+    # thread that has just set its sleeping state can stay queued for tens
+    # of milliseconds or more, and `get_wchan` answers `0` for it
+    # (`classifyWait`). Taken at once, such a reading turned narrowing off
+    # for good in 2 to 5 of 20 runs of a nested-client case on a loaded
+    # host.
+    if watch.unknownWaits.noteLook(unknown, nowMillis):
       watch.blind = true
       return lookBlind
     lookNotWaiting
@@ -2070,9 +2144,9 @@ when not defined(linux):
 type
   ReaderEvidence* = enum
     ## What a bridge on this platform takes as a reader waiting for a token.
-    evidenceNone ## nothing: the bridge does not narrow itself
+    evidenceNone           ## nothing: the bridge does not narrow itself
     evidenceObservedReader ## a reader seen waiting (`tokenReaderWaiting`)
-    evidenceAllTokensOut ## every token out of the FIFO, the reader unseen
+    evidenceAllTokensOut   ## every token out of the FIFO, the reader unseen
 
 const PlatformReaderEvidence* =
   when defined(linux): evidenceObservedReader
@@ -2164,7 +2238,7 @@ type
   DemandAction* = enum
     demandNone
     demandNarrow ## ask `narrowTo(slots)`
-    demandGrow ## ask `requestGrow(slots)`
+    demandGrow   ## ask `requestGrow(slots)`
   DemandStep* = object
     action*: DemandAction
     slots*: int
@@ -2422,11 +2496,11 @@ when defined(posix):
     let watched = addr watch
     let step = narrowing.decideDemand(tokens, idle, target, nowMillis,
       proc (): bool =
-        when defined(linux):
-          let seen = watched[].look(nowMillis)
-          if seen == lookBlind: blind = true
-          seen == lookWaiting
-        else: false,
+      when defined(linux):
+        let seen = watched[].look(nowMillis)
+        if seen == lookBlind: blind = true
+        seen == lookWaiting
+      else: false,
       requested)
     if blind:
       # A READER THAT CANNOT BE SEEN MAY BE WAITING: the command's tree
@@ -2453,8 +2527,8 @@ when defined(posix):
       let leaseRef = addr lease
       let outcome = fifo.narrowIdleOut(target, step.slots,
         proc (asked: int): int =
-          slotsForTarget(leaseRef[].narrowTo(
-            milliCpu(uint32(asked) * 1000'u32)).cpuTargetMilli))
+        slotsForTarget(leaseRef[].narrowTo(
+          milliCpu(uint32(asked) * 1000'u32)).cpuTargetMilli))
       if outcome.asked == 0:
         return
       narrowing.noteNarrowAnswer(outcome.asked, outcome.inForce, nowMillis,
@@ -2471,7 +2545,7 @@ when defined(posix):
         say("runquota jobserver: lease " & $lease.id.value & " asked to " &
           "grow to " & $step.slots &
           (if step.requested: " (a nested client asked for tokens)"
-           else: " (every token out, a reader waiting)") &
+            else: " (every token out, a reader waiting)") &
           "; target " & $inForce)
       target = inForce
 
@@ -2729,8 +2803,8 @@ proc runJobserverVerb(args: seq[string];
         fifo.path),
       WidthEnvVar & "=" & $slots, StatsKeyEnvVar & "=" & statsKey,
       # The bridge's own lease, for a nested `runquota run` or `acquire`
-      # that joins it to report under; never `RUNQUOTA_PARENT_LEASE`
-      # (removed below), since the bridge's width is out as tokens.
+        # that joins it to report under; never `RUNQUOTA_PARENT_LEASE`
+        # (removed below), since the bridge's width is out as tokens.
       BridgeLeaseEnvVar & "=" & lease.parentLeaseValue()]
     if options.verbose:
       say("runquota jobserver: lease " & $lease.id.value &
@@ -2920,7 +2994,7 @@ proc runJobserverVerb(args: seq[string];
       say("runquota jobserver: " &
         (if failure of RunQuotaClientError:
           describeFailure(failure.msg, client.lastDiagnostic)
-         else: failure.msg))
+        else: failure.msg))
       if not ran: code = 1
       if launched:
         # Lost while the command still runs (marking it running failed):
@@ -3018,8 +3092,8 @@ proc runJobserverVerb(args: seq[string];
       JobserverSemaphoreEnvVar & "=" & sem.name,
       WidthEnvVar & "=" & $slots, StatsKeyEnvVar & "=" & statsKey,
       # The bridge's own lease, for a nested `runquota run` or `acquire`
-      # that joins it to report under; never `RUNQUOTA_PARENT_LEASE`
-      # (removed below), since the bridge's width is out as tokens.
+        # that joins it to report under; never `RUNQUOTA_PARENT_LEASE`
+        # (removed below), since the bridge's width is out as tokens.
       BridgeLeaseEnvVar & "=" & lease.parentLeaseValue()]
     if options.verbose:
       say("runquota jobserver: lease " & $lease.id.value &

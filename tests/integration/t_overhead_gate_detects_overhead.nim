@@ -42,15 +42,22 @@
 ##   foreign load (see the spreads above), so this case does not depend on
 ##   the host being quiet; a host so loaded that even CPU time
 ##   cannot establish the overhead within the time limit ends inconclusive,
-##   and that is the scheduler's verdict on the host, not the gate's. The
-##   case therefore first measures, on real children with no overhead
-##   injected, how widely the host spreads CPU time, works out with
-##   `roundsForHalfWidth` how many rounds a 2% overhead needs at that
-##   spread, and SKIPS with the measured figures when the time limit cannot
-##   fit them, instead of failing on the host's noise (measured on a 32-CPU
-##   host at load 16-37: the same commit passed and failed). When it does
-##   run, the verdict must be FAIL. Real processes are not used for the
-##   no-overhead pass, for the reason given above.
+##   and that is the scheduler's verdict on the host, not the gate's.
+##
+##   So the case judges the run by the noise the run itself met
+##   (`judgeRealRun`): a FAIL passes; a PASS is always a red; an
+##   INCONCLUSIVE run SKIPS, printing its figures, only when its own CPU
+##   interval at the end is still wider than the +-0.7% that resolves 2%
+##   (`requiredHalfWidth`), and is a red when the run reached that precision
+##   and still did not find the overhead. It once decided instead from a
+##   ten-round no-overhead probe before the run, and that forecast did not
+##   hold: on a 24-CPU host at load 17-25 a probe measured a 2.05% CPU
+##   spread and the run that followed met 13.6%, ended inconclusive and
+##   failed the test. A scripted host that turns noisy after the probe's
+##   rounds pins this ("a host that turns noisy after the probe is a skip,
+##   not a red"). The gate's own bar (`decide`) is the same in every case.
+##   Real processes are not used for the no-overhead pass, for the reason
+##   given above.
 ##
 ## THE INJECTED OVERHEAD. In the ON arm each run does 2% more work. That is
 ## twice the 1% budget, so the gate must FAIL it.
@@ -82,10 +89,10 @@
 ## The model is deterministic, so the count is fixed; the threshold states
 ## what the design promises, with room for the expected few.
 ##
-## TIME. The seeded cases take well under a second. The real-process case,
-## after a ten-round probe of about half a minute,
+## TIME. The seeded and scripted cases take seconds. The real-process case
 ## stops as soon as its CPU lower bound clears 1%, about 15-30 rounds of
-## two one-second children, so a minute or two on a loaded host.
+## two one-second children, so a minute or two; on a host too noisy for
+## that it runs to its four-minute limit and skips.
 
 when defined(posix):
   import std/[json, math, os, random, strutils, tempfiles, unittest]
@@ -109,16 +116,14 @@ when defined(posix):
     roundLevelSigma = 0.05
       ## A round's common level, shared by both arms: the gate's ratio must
       ## remove it, and does.
-    probeRounds = 10
-      ## Real-child rounds, with no overhead injected, that size the host's
-      ## CPU-time spread before the real-process case commits four minutes.
-    spreadSlack = 1.25
-      ## The probe's spread comes from ten rounds and the host's load moves;
-      ## the case plans for a quarter more spread than it saw.
     requiredHalfWidth = 0.007
-      ## Detecting 2% against a 1% budget needs the CPU interval's lower bound
-      ## above 1%, i.e. a half-width under 1% around a mean near 2%; 0.7%
-      ## leaves room for the mean landing a little low.
+      ## The CPU precision at which a run resolves a 2% overhead: detecting
+      ## 2% against a 1% budget needs the CPU interval's lower bound above
+      ## 1%, i.e. a half-width under 1% around a mean near 2%; 0.7% leaves
+      ## room for the mean landing a little low. A real-child run that ends
+      ## inconclusive with its CPU interval narrower than this resolved 2%
+      ## and did not find it, which is a red; one wider than this met more
+      ## noise than its time limit could average away, which is a skip.
     runSigma = 0.01
       ## Per-run CPU noise; wall carries it plus as much again of its own.
 
@@ -157,13 +162,8 @@ when defined(posix):
     defer: gateCase.stop()
     runGate(cfg, gateCase, progress = false)
 
-  proc runReal(cfg: GateConfig; maxRounds = 0): GateResult =
-    ## `maxRounds` > 0 caps the run below the config's own limit (the host
-    ## probe wants a fixed, small number of rounds).
-    var cfg = cfg
-    if maxRounds > 0:
-      cfg.policy.minRounds = maxRounds
-      cfg.policy.maxRounds = maxRounds
+  proc runReal(cfg: GateConfig): GateResult =
+    ## The gate over real children of this binary (the `synthetic` case).
     let scratch = createTempDir("rqgate-test", "")
     defer: removeDir(scratch)
     let gateCase = makeCase(cfg, scratch)
@@ -173,6 +173,99 @@ when defined(posix):
   proc describe(outcome: GateResult): string =
     $outcome.decision.verdict & ": " & outcome.decision.reason & " after " &
       $outcome.rounds.len & " rounds"
+
+  type
+    RealJudgement = enum
+      ## What the real-child case makes of one gate run (header, "REAL CHILD
+      ## PROCESSES").
+      realDetected = "detected"
+        ## FAIL: the gate found the injected overhead. The case passes.
+      realUnresolved = "unresolved"
+        ## INCONCLUSIVE, and the run's own CPU interval never got narrow
+        ## enough to resolve 2%: the host's noise, reported as a skip.
+      realMissed = "missed"
+        ## Anything else: PASS, INCONCLUSIVE at a precision that does
+        ## resolve 2%, or costs that are not costs. The case fails.
+
+    GateRunner = proc (cfg: GateConfig): GateResult
+      ## Runs the gate over one cost source with `cfg`. The real case passes
+      ## real children; the reproduction below passes a scripted host.
+
+  proc judgeRealRun(cfg: GateConfig; outcome: GateResult;
+                    bar = requiredHalfWidth): tuple[judgement: RealJudgement;
+                                                    why: string] =
+    ## The real-child case's judgement of one gate run with a 2% injected
+    ## overhead (header, "REAL CHILD PROCESSES"). It rests on the noise the
+    ## run itself met, never on a forecast: only a run whose own CPU
+    ## interval is still wider than `bar` at its end may be excused, and
+    ## then as a skip. The gate's own bar (`decide`) is not touched.
+    let cpu = outcome.decision.estimates[metricCpu]
+    let figures = describe(outcome) & "; cpu overhead " &
+      formatFloat(cpu.overhead * 100, ffDecimal, 2) & "% [" &
+      formatFloat(cpu.lower * 100, ffDecimal, 2) & "%, " &
+      formatFloat(cpu.upper * 100, ffDecimal, 2) & "%], +-" &
+      formatFloat(cpu.halfWidth * 100, ffDecimal, 2) & "% against the +-" &
+      formatFloat(bar * 100, ffDecimal, 2) & "% that resolves 2%"
+    for r in outcome.rounds:
+      # Costs that are not costs are a broken measurement path, which no
+      # amount of host noise excuses.
+      if not (r.offWall > 0 and r.onWall > 0 and r.offCpu > 0 and
+              r.onCpu > 0):
+        return (realMissed, "a round measured a cost that is not " &
+          "positive: " & figures)
+    case outcome.decision.verdict
+    of verdictFail:
+      if outcome.rounds.len >= cfg.policy.minRounds:
+        (realDetected, figures)
+      else:
+        (realMissed, "failed before the minimum rounds: " & figures)
+    of verdictInconclusive:
+      # Two rounds at least, so there is an interval to judge: a run that
+      # measured less than that in its time limit did not meet noise, it
+      # did not run.
+      if outcome.rounds.len >= 2 and cpu.halfWidth > bar:
+        (realUnresolved, figures)
+      else:
+        (realMissed, "the run resolved 2% and still did not find it: " &
+          figures)
+    of verdictPass:
+      (realMissed, "the gate passed a 2% overhead: " & figures)
+    of verdictContinue:
+      (realMissed, "the gate stopped without a verdict: " & figures)
+
+  proc realChildCase(cfg: GateConfig; run: GateRunner):
+      tuple[judgement: RealJudgement; why: string] =
+    ## The real-child case's procedure: run the gate once, with the 2%
+    ## injected overhead, and judge that run. There is no probe: a short
+    ## measurement before the run does not predict the noise the run will
+    ## meet on a shared host (the run's own spread was measured at 13.6%
+    ## right after a probe saw 2.05%), so a pass/skip decision taken from
+    ## one would turn the host's noise into a red.
+    judgeRealRun(cfg, run(cfg))
+
+  proc driftingHost(seed: int64; quietRuns: int; noisySigma: float):
+      GateRunner =
+    ## A scripted host whose CPU-time noise is quiet for its first
+    ## `quietRuns` runs, across every gate run started on it, and
+    ## `noisySigma` per run after that -- the host of the issue, whose probe
+    ## saw a 2% spread and whose run met 13.6%. Each arm's work is the gate's
+    ## own `syntheticIterations`, so the injected overhead is the real case's.
+    var rng = initRand(seed)
+    var runs = 0
+    result = proc (cfg: GateConfig): GateResult =
+      var gateCase: GateCase
+      gateCase.name = "synthetic-drifting"
+      gateCase.run = proc (arm: Arm; round: int): RunCost =
+        let sigma = if runs < quietRuns: runSigma else: noisySigma
+        inc runs
+        let work = float(cfg.syntheticIterations(round, arm)) *
+          secondsPerIteration
+        let noise = rng.gauss(0, sigma)
+        result.cpuSeconds = work * exp(noise)
+        result.wallSeconds = work * exp(noise + rng.gauss(0, sigma))
+      gateCase.stop = proc () = discard
+      gateCase.details = newJNull()
+      runGate(cfg, gateCase, progress = false)
 
   suite "measurement overhead gate":
     test "--cli-off compares two launcher builds on run-64 alone":
@@ -249,60 +342,98 @@ when defined(posix):
         check outcome.rounds.len == 10
         check outcome.decision.verdict == verdictInconclusive
         check exitStatusFor(outcome.decision.verdict) == exitInconclusive
+        # The reason names both intervals, and that either lower bound can
+        # fail the run: naming only the widest read as if wall time had to
+        # resolve before CPU time could fail it.
+        let reason = outcome.decision.reason
+        check "wall " in reason and "cpu " in reason
+        check "either lower bound" in reason
 
-    test "the round count a spread needs is the t-interval's":
-      # The arithmetic the real-process case's host check rests on, pinned
-      # to values worked by hand: half-width = t * spread / sqrt(n), so a
-      # 1.6% spread needs about (2.0 * 1.6 / 0.5)^2 = 41 rounds for +-0.5%.
-      let n = roundsForHalfWidth(0.016, 0.005)
-      check n in 38 .. 46
-      let e = estimate(
-        block:
-          var rs: seq[RoundSample]
-          for i in 0 ..< n:
-            # Alternate +-spread-ish log-ratios around zero.
-            let d = if i mod 2 == 0: 0.016 else: -0.016
-            rs.add RoundSample(offWall: 1, onWall: exp(d), offCpu: 1,
-              onCpu: exp(d))
-          rs, metricCpu)
-      check e.halfWidth > 0
-      # A noisier host needs more rounds, never fewer.
-      check roundsForHalfWidth(0.05, 0.005) > n
-      # A spread nothing can average away, and one that is not a number.
-      check roundsForHalfWidth(10.0, 0.005, limit = 1000) == 1001
-      check roundsForHalfWidth(Inf, 0.005, limit = 1000) == 1001
-      check roundsForHalfWidth(NaN, 0.005, limit = 1000) == 1001
-      check logRatioSpread([RoundSample(offWall: 1, onWall: 1, offCpu: 1,
-        onCpu: 1)], metricCpu) == Inf
+    test "a host that turns noisy after the probe is a skip, not a red":
+      # The issue's host: quiet while the probe measured it (CPU spread
+      # about 1.4%), 13.6% while the run did, and out of time after 73
+      # rounds. A 2% overhead cannot be resolved at that noise, so the case
+      # must skip, whatever the gate's verdict; it may never come out red.
+      let cfg = syntheticConfig(2, 73)
+      var unresolved = 0
+      for seed in seeds:
+        # Quiet for 22 runs: the warm-up pair and the ten rounds the case
+        # once spent on a probe, so a probe would have seen a quiet host.
+        let host = driftingHost(seed, quietRuns = 22,
+          noisySigma = 0.136 / sqrt(2.0))
+        let (judgement, why) = realChildCase(cfg, host)
+        checkpoint "seed " & $seed & ": " & $judgement & ": " & why
+        check judgement in {realDetected, realUnresolved}
+        if judgement == realUnresolved:
+          inc unresolved
+      echo "    ", unresolved, " of ", seeds.len, " seeds unresolved"
+      # Not vacuous: the noise really does leave most runs unresolved.
+      check unresolved * 2 >= seeds.len
+
+    test "the real-child judgement: detected, unresolved or missed":
+      # The judgement the real-child case rests on, pinned on rounds whose
+      # verdicts `decide` itself reaches. Mutation: judging every
+      # inconclusive run unresolved (the case would then skip a run that
+      # resolved 2% and missed it), or every run that is not a FAIL missed
+      # (the issue's red on a noisy host).
+      let cfg = syntheticConfig(2, 20)
+      proc outcomeOf(cpuMean, cpuStep, wallMean, wallStep: float;
+                     n = 20): GateResult =
+        for i in 0 ..< n:
+          let sign = if i mod 2 == 0: 1.0 else: -1.0
+          result.rounds.add RoundSample(
+            offWall: 1, onWall: exp(wallMean + sign * wallStep),
+            offCpu: 1, onCpu: exp(cpuMean + sign * cpuStep))
+        result.decision = decide(result.rounds, cfg.policy,
+          exhausted = true)
+      # FAIL on CPU alone, with wall unresolved: detected.
+      let detected = outcomeOf(0.02, 0.002, 0.02, 0.10)
+      check detected.decision.verdict == verdictFail
+      check judgeRealRun(cfg, detected).judgement == realDetected
+      # PASS: a 2% overhead passed is always a red.
+      let passed = outcomeOf(0.0, 0.001, 0.0, 0.001)
+      check passed.decision.verdict == verdictPass
+      check judgeRealRun(cfg, passed).judgement == realMissed
+      # INCONCLUSIVE with the run's own CPU interval at about +-5%: the
+      # host's noise, a skip.
+      let noisy = outcomeOf(0.02, 0.10, 0.02, 0.10)
+      check noisy.decision.verdict == verdictInconclusive
+      check noisy.decision.estimates[metricCpu].halfWidth > requiredHalfWidth
+      check judgeRealRun(cfg, noisy).judgement == realUnresolved
+      # INCONCLUSIVE with CPU at about +-0.2% around 0.5%: the run could
+      # resolve 2% and did not find it. A red, whatever wall did.
+      let blind = outcomeOf(0.005, 0.002, 0.02, 0.10)
+      check blind.decision.verdict == verdictInconclusive
+      check blind.decision.estimates[metricCpu].halfWidth < requiredHalfWidth
+      check judgeRealRun(cfg, blind).judgement == realMissed
+      # One round in the whole time limit is not noise met; it is a case
+      # that did not run.
+      let stalled = outcomeOf(0.02, 0.10, 0.02, 0.10, n = 1)
+      check stalled.decision.verdict == verdictInconclusive
+      check judgeRealRun(cfg, stalled).judgement == realMissed
+      # A cost that is not positive is a broken path, never excused.
+      var broken = outcomeOf(0.02, 0.10, 0.02, 0.10)
+      broken.rounds[3].onCpu = 0
+      check judgeRealRun(cfg, broken).judgement == realMissed
 
     test "real child processes: a 2% injected overhead fails the gate":
+      # Header, "REAL CHILD PROCESSES": FAIL passes, PASS fails, and an
+      # inconclusive run is a skip only when its own CPU interval shows the
+      # host could not resolve 2% in the time limit.
       let cfg = syntheticConfig(2, 500, maxMinutes = 4)
-      # The host check (header, "REAL CHILD PROCESSES"): can this host,
-      # right now, establish a 2% overhead within the time limit? Measure
-      # the spread of CPU time on real children with no overhead injected.
-      let probeCfg = syntheticConfig(0, probeRounds)
-      let probe = runReal(probeCfg, probeRounds)
-      let spread = logRatioSpread(probe.rounds, metricCpu)
-      let secondsPerRound = probe.elapsedSeconds / float(probe.rounds.len)
-      let affordable = int(cfg.maxSeconds / secondsPerRound)
-      let needed = roundsForHalfWidth(spread * spreadSlack, requiredHalfWidth)
-      echo "    host check: cpu spread ", spread * 100, "% over ",
-        probe.rounds.len, " probe rounds, ", secondsPerRound,
-        " s/round; ", needed, " rounds needed, ", affordable, " affordable"
-      if needed > affordable:
-        echo "    SKIPPED: the host is too loaded to establish a 2% overhead ",
-          "within ", cfg.maxSeconds, " s (needs ", needed, " rounds, fits ",
-          affordable, "); the seeded cases above still judge the decision ",
-          "logic"
+      let (judgement, why) = realChildCase(cfg, runReal)
+      echo "    ", judgement, ": ", why
+      case judgement
+      of realDetected:
+        discard
+      of realUnresolved:
+        echo "    SKIPPED: the host was too noisy during the run to ",
+          "establish a 2% overhead within ", cfg.maxSeconds, " s (", why,
+          "); the seeded cases above still judge the decision logic"
         skip()
-      else:
-        let outcome = runReal(cfg)
-        echo "    ", describe(outcome), " in ", outcome.elapsedSeconds, " s"
-        check outcome.decision.verdict == verdictFail
-        check outcome.rounds.len >= cfg.policy.minRounds
-        for r in outcome.rounds:
-          check r.offWall > 0 and r.onWall > 0
-          check r.offCpu > 0 and r.onCpu > 0
+      of realMissed:
+        checkpoint why
+        fail()
 
 when not defined(posix):
   import ../support/reasoned_skip

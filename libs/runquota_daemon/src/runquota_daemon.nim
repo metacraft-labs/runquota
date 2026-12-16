@@ -600,7 +600,7 @@ proc hostStateDirectoryRefusal(config: DaemonConfig): string =
       return ""
     let trust = inspectPath(directory, wantDirectory = true,
       requiredMode =
-        (if directory == hostWideStateDir: hostStateDirectoryMode else: -1),
+      (if directory == hostWideStateDir: hostStateDirectoryMode else: -1),
       expectedOwnerUid = int64(getuid()),
       label = "host state directory")
     # `trustMissing` is NOT refused here: `resolveHostIdentity` already
@@ -1617,7 +1617,7 @@ proc setLeaseCharge(daemon: var RunQuotaDaemon; id: uint64;
       held.cpu += charge - old
     else:
       held.cpu = (if held.cpu >= old - charge: held.cpu - (old - charge)
-                  else: 0'u32)
+        else: 0'u32)
     daemon.classUsage[lease.className] = held
   let since =
     if lease.chargeSinceMillis != 0'i64: lease.chargeSinceMillis
@@ -2039,18 +2039,18 @@ proc leaseFileReport*(daemon: RunQuotaDaemon): string =
   case file.state
   of lfsOff:
     "no lease file" & (if file.reason.len > 0: " (" & file.reason & ")"
-                       else: "")
+      else: "")
   of lfsOpen:
     "lease file: " & file.path & " slots=" & $file.slotCount &
       " recharged=" & $daemon.leaseFileRecharged &
       (if daemon.leaseFileBrokenTree > 0:
-         " (" & $daemon.leaseFileBrokenTree & " sub-lease record(s) with " &
-           "no host lease above them charged as host leases)"
-       else: "") &
+        " (" & $daemon.leaseFileBrokenTree & " sub-lease record(s) with " &
+          "no host lease above them charged as host leases)"
+      else: "") &
       (if daemon.leaseFileDiscarded.len > 0:
-         " (the previous file was discarded: " & daemon.leaseFileDiscarded &
-           ")"
-       else: "") & " run=" & runIdText(daemon.runId)
+        " (the previous file was discarded: " & daemon.leaseFileDiscarded &
+          ")"
+      else: "") & " run=" & runIdText(daemon.runId)
   of lfsRefused:
     "LEASE FILE REFUSED: " & file.path & " format version " &
       $file.foundVersion & ": " & file.reason & "; no lease is granted " &
@@ -2836,8 +2836,9 @@ proc chargeBackfill(daemon: var RunQuotaDaemon; id: uint64) =
     return
   let granted = daemon.leases[id].resources
   var heldMachine, machine: MachineCapacity
-  if not daemon.machineFor(daemon.leases[daemon.backfillHeldId].resources.
-      resolvedMachineId(), heldMachine) or
+  let heldMachineId =
+    daemon.leases[daemon.backfillHeldId].resources.resolvedMachineId()
+  if not daemon.machineFor(heldMachineId, heldMachine) or
       not daemon.machineFor(granted.resolvedMachineId(), machine):
     return
   proc less(value, taken: uint64): uint64 =
@@ -3096,7 +3097,8 @@ proc waitingDiagnostic(daemon: var RunQuotaDaemon;
       "%) and RunQuota's leases hold at least admission.pressure-floor; " &
       "a request held for admission.pressure-max-hold is let through, " &
       "admission.pressure-hold-grants of them per interval")
-  if daemon.memoryPass.active and lease.id.value notin daemon.memoryPass.reached and
+  if daemon.memoryPass.active and
+      lease.id.value notin daemon.memoryPass.reached and
       lease.queueDiagnostic.message in ["waiting on host memory",
         "waiting on host memory pressure"]:
     # Not reached by this pass (its decision limit): the last pass that
@@ -3128,7 +3130,7 @@ proc leaseDecision(lease: LeaseRow; kind: LeaseDecisionKind;
     diagnostic: if kind == leaseDecisionQueued: lease.queueDiagnostic else: diagnostic,
     reclaimed: kind == leaseDecisionGranted and lease.reclaimed,
     memoryCap:
-      if kind == leaseDecisionGranted: lease.memoryCap
+    if kind == leaseDecisionGranted: lease.memoryCap
       else: GrantMemoryCap(known: false)
   )
 
@@ -3227,17 +3229,17 @@ proc sessionGroupsJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
       if group.ownerKnown: some(group.ownerUid) else: none(int64))
     result.add("{" &
       (if visible:
-         "\"name\":" & jsonEscape(group.name) & "," &
-         "\"owner_uid\":" &
-           (if group.ownerKnown: $group.ownerUid else: "null") & ","
-       else: "\"other_owner\":true,") &
+        "\"name\":" & jsonEscape(group.name) & "," &
+        "\"owner_uid\":" &
+          (if group.ownerKnown: $group.ownerUid else: "null") & ","
+      else: "\"other_owner\":true,") &
       "\"priority\":" & jsonEscape(sessionPriorityName(group.priority)) & "," &
       "\"class\":" &
         (if group.className.len > 0: jsonEscape(group.className)
-         else: "null") & "," &
+          else: "null") & "," &
       "\"cache_deadline_unix_millis\":" &
         (if group.cacheDeadlinePresent: $group.cacheDeadlineUnixMillis
-         else: "null") & "," &
+          else: "null") & "," &
       "\"sessions\":" & $max(0, group.sessions) & "," &
       "\"queued_leases\":" & $queued & "," &
       "\"active_leases\":" & $active & "," &
@@ -3351,7 +3353,8 @@ proc applyPressureReport(daemon: var RunQuotaDaemon;
       classFigures.pressure.noteWait(kind, length,
         daemon.config.pressureLongWaitMillis)
 
-proc expectedUncontendedMillis(daemon: RunQuotaDaemon; lease: LeaseRow): uint64 =
+proc expectedUncontendedMillis(daemon: RunQuotaDaemon;
+    lease: LeaseRow): uint64 =
   ## The learned expected uncontended duration of `lease`'s command at its
   ## granted width (`cpu_shape`), or 0 when none is known: no key, or no
   ## uncontended run at that width that the daemon could judge.
@@ -3390,9 +3393,9 @@ proc capacityCopy(daemon: RunQuotaDaemon): CapacityCopy =
     result.hostMemory = HostMemoryFigures(sampled: true,
       totalBytes: sample.totalBytes, availableBytes: sample.availableBytes,
       level: (case level
-        of pressureWarning: 1
-        of pressureCritical: 2
-        else: 0),
+      of pressureWarning: 1
+      of pressureCritical: 2
+      else: 0),
       sampleUnixMillis: daemon.lastMemorySampleUnixMillis)
 
 proc capacitySnapshot(copy: CapacityCopy): CapacitySnapshot =
@@ -3564,12 +3567,12 @@ proc admissionPredictionJson(daemon: RunQuotaDaemon): string =
       ",\"read\":" & $gate.read &
       ",\"available\":" & $gate.lastSample.available &
       ",\"some_avg10_pct\":" & (if gate.lastSample.available:
-        $gate.lastSample.someAvg10Pct else: "null") &
+    $gate.lastSample.someAvg10Pct else: "null") &
       ",\"detail\":" & jsonEscape(gate.lastSample.detail) &
       ",\"gate_closed\":" & $gate.closed &
       ",\"closures\":" & $gate.closures & "}" &
     # DECLARED-WIDTH ADMISSION UNDER PRESSURE: the floor below which grants
-    # go on, the bound on a held request's wait, and what the gate held.
+      # go on, the bound on a held request's wait, and what the gate held.
     ",\"pressure_floor_milli\":" & $daemon.effectivePressureFloorMilli() &
     ",\"pressure_max_hold_millis\":" & $daemon.config.pressureMaxHoldMillis &
     ",\"pressure_hold_grants\":" & $daemon.effectivePressureHoldGrants() &
@@ -3600,7 +3603,7 @@ proc ioPressureJson(daemon: RunQuotaDaemon): string =
     ",\"read\":" & $gate.read &
     ",\"available\":" & $available &
     # The 0..100 reading, whatever the platform; on Linux the avg10 of the
-    # PSI line named beside it.
+      # PSI line named beside it.
     ",\"reading_pct\":" &
       (if available: $gate.lastSample.someAvg10Pct else: "null") &
     ",\"psi_line\":" & jsonEscape(LinuxIoPressureLine) &
@@ -3651,11 +3654,11 @@ proc vmLinkJson(daemon: RunQuotaDaemon): string =
   ## and what it did with them.
   "{\"vsock_port\":" &
     (if daemon.config.vmLinkVsockPort == 0'u32: "null"
-     else: $daemon.config.vmLinkVsockPort) &
+      else: $daemon.config.vmLinkVsockPort) &
     ",\"listening\":" & $daemon.vmLinkListening &
     ",\"error\":" &
       (if daemon.vmLinkError.len == 0: "null"
-       else: jsonEscape(daemon.vmLinkError)) &
+        else: jsonEscape(daemon.vmLinkError)) &
     ",\"links_accepted\":" & $daemon.vmLinksAccepted &
     ",\"links_refused\":" & $daemon.vmLinksRefused &
     ",\"reports_accepted\":" & $daemon.vmReportsAccepted &
@@ -3821,7 +3824,7 @@ proc statusJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
     "," & daemon.admission.rejectedJson() &
     ",\"admission_passes_abandoned\":" & $daemon.passesAbandoned &
     # Identity declarations (one-way) and finishes naming an undeclared
-    # task: the only place either refusal is reported.
+      # task: the only place either refusal is reported.
     ",\"identity_declarations_refused\":" &
       $daemon.identityDeclarationsRefused &
     ",\"identity_references_refused\":" &
@@ -3838,14 +3841,14 @@ proc statusJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
     ",\"capacity\":" & capacityJson(capacitySnapshot(daemon.capacityCopy()),
       metricsTextfileJson(daemon.config),
       proc (ownerKnown: bool; ownerUid: int64): bool =
-        viewer.sees(if ownerKnown: some(ownerUid) else: none(int64))) &
+      viewer.sees(if ownerKnown: some(ownerUid) else: none(int64))) &
     ",\"pressure\":" & daemon.pressureJson(psAll, "", viewer) &
     ",\"admission_prediction\":" & daemon.admissionPredictionJson() &
     ",\"io_pressure\":" & daemon.ioPressureJson() &
     # `[machine] write_bytes_per_sec`: reported, never admitted against.
     ",\"write_bytes_per_sec\":" &
       (if daemon.config.writeBytesPerSec > 0: $daemon.config.writeBytesPerSec
-       else: "null") &
+        else: "null") &
     # Registered VMs and what each is charged; the link listener (host) and
     # this daemon's own link to its host (guest).
     ",\"virtual_machines\":" & daemon.virtualMachinesJson(viewer) &
@@ -3927,8 +3930,8 @@ proc leasesJson(daemon: RunQuotaDaemon; viewer: Viewer;
       "\"purpose\":" & jsonEscape(lease.purpose.purposeName) & "," &
       "\"resources\":" & inspectionResourceJson(lease.resources) & "," &
       # THE CLASS THE I/O GATE JUDGES IT BY, beside the one it is charged
-      # by (`resources.io_class`, as the client sent it): a learned class
-      # is judged by the gate only and charges no IO slot.
+        # by (`resources.io_class`, as the client sent it): a learned class
+        # is judged by the gate only and charges no IO slot.
       "\"io_class\":" & jsonEscape($lease.effectiveIoClass) & "," &
       "\"io_class_learned\":" & $lease.ioClassLearned & "," &
       # THE EXPECTED PEAK the request sent (0 when none), and whether it
@@ -3965,7 +3968,7 @@ proc leasesJson(daemon: RunQuotaDaemon; viewer: Viewer;
       "\"width\":{\"min_milli\":" & $lease.cpuMinMilli &
         ",\"preferred_milli\":" & $lease.cpuPreferredMilli &
         # LEARNED WIDTH: the preferred width above is the command's learned
-        # one, put in place of the default the client sent.
+          # one, put in place of the default the client sent.
         ",\"preferred_width_learned\":" & $lease.preferredWidthLearned &
         ",\"preferred_sent_milli\":" & $lease.preferredWidthSentMilli &
         ",\"granted_milli\":" & $lease.grantCpuMilli &
@@ -3982,8 +3985,8 @@ proc leasesJson(daemon: RunQuotaDaemon; viewer: Viewer;
       # The registered VM this lease holds the shape of, or null.
       "\"virtual_machine\":" &
         (if daemon.virtualMachines.hasKey(id):
-           jsonEscape(daemon.virtualMachines[id].name)
-         else: "null") & "," &
+          jsonEscape(daemon.virtualMachines[id].name)
+        else: "null") & "," &
       "\"diagnostic\":{\"code\":" & jsonEscape($lease.queueDiagnostic.code) &
         ",\"message\":" & jsonEscape(lease.queueDiagnostic.message) &
         ",\"detail\":" & jsonEscape(lease.queueDiagnostic.detail) & "}" &
@@ -4317,10 +4320,10 @@ proc estimatesJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
       "\"io_learned\":" & $estimate.ioLearned & "," &
       "\"conservative_io_rate_bytes\":" &
         (if estimate.ioLearned: $estimate.conservativeIoRateBytes()
-         else: "null") & "," &
+          else: "null") & "," &
       "\"conservative_io_wait_permille\":" &
         (if estimate.ioWaitMeasured: $estimate.conservativeIoWaitPermille()
-         else: "null") & "," &
+          else: "null") & "," &
       "\"learned_io_class\":" & jsonEscape(
         $estimate.learnedIoClass(daemon.config.ioHeavyRateBytes)) & "," &
       "\"io_shape_kib_per_sec\":" &
@@ -4330,7 +4333,7 @@ proc estimatesJson(daemon: RunQuotaDaemon; viewer: Viewer): string =
       "\"contended_skipped\":" & $estimate.contendedSkipped & "," &
       "\"unjudged_skipped\":" & $estimate.unjudgedSkipped & "," &
       "\"shape_milli_cpu\":" & (if estimate.hasShape: "[" & shapeText & "]"
-                                 else: "null") & "," &
+        else: "null") & "," &
       "\"expected_duration_by_width\":[" & widthsText & "]}"
     if shown: named.add(text) else: withheld.add(text)
   withheld.sort()
@@ -4566,10 +4569,10 @@ proc aggregatePublicationJson(): string =
     "\"published\":" & $publicationsCompleted & "," &
     "\"dropped\":" & $publicationsDropped & "," &
     # THE COUNT THAT MAKES THE RULE TESTABLE. A synchronous drain per
-    # finished lease is the defect; a drain per query and a drain per
-    # publication batch are not. Only a counter can tell those apart from
-    # outside, and without one the regression is invisible in every
-    # functional assertion the suite makes.
+      # finished lease is the defect; a drain per query and a drain per
+      # publication batch are not. Only a counter can tell those apart from
+      # outside, and without one the regression is invisible in every
+      # functional assertion the suite makes.
     "\"synchronous_drains\":" & $observationWriterFlushes() & "," &
     # ONE STORE READ PER KEY, NOT PER PUBLICATION: how often a
     # key's fold was seeded from the store, how often that read failed, and
@@ -4605,9 +4608,9 @@ proc retentionJson(intervalMillis: int): string =
     "\"carried_rows_removed\":" & $retentionCarriedRowsRemoved() & "," &
     "\"ambient_samples_removed\":" & $retentionAmbientSamplesRemoved() & "," &
     # WALL-CLOCK INSTANTS, NOT A DURATION. A caller that wants to know
-    # whether something it did fell inside a pass needs both edges of the
-    # pass on the same clock its own timestamps came from; a duration
-    # answers a different question and cannot be turned back into this one.
+      # whether something it did fell inside a pass needs both edges of the
+      # pass on the same clock its own timestamps came from; a duration
+      # answers a different question and cannot be turned back into this one.
     "\"last_pass_started_at_unix_millis\":" &
       $retentionLastPassStartedAtUnixMillis() & "," &
     "\"last_pass_finished_at_unix_millis\":" &
@@ -4692,7 +4695,7 @@ proc fleetJson(daemon: RunQuotaDaemon): string =
     ",\"next_attempt_at_unix_millis\":" &
       optMillis(status.nextAttemptAtUnixMillis) &
     ",\"last_error\":" & (if status.lastError.len > 0:
-      jsonEscape(status.lastError) else: "null") &
+    jsonEscape(status.lastError) else: "null") &
     ",\"deferring_since_unix_millis\":" &
       optMillis(status.deferringSinceUnixMillis) &
     ",\"forced_after_deferral\":" & $status.forcedAfterDeferral &
@@ -4717,8 +4720,8 @@ proc observationsJson(daemon: RunQuotaDaemon): string =
     "\"capture_enabled\":" & $(daemon.observationCaptureEnabled()) & "," &
     "\"store_path\":" & jsonEscape(daemon.observationStore.path) & "," &
     # WHY capture is or is not on, which `capture_enabled` cannot say: in
-    # particular `verifying`, the window after the endpoint is bound and
-    # before the store's open-time check has returned.
+      # particular `verifying`, the window after the endpoint is bound and
+      # before the store's open-time check has returned.
     "\"store_status\":" & jsonEscape($daemon.observationStore.status) & "," &
     # AND THE STORE'S OWN WORDS FOR IT: which file, which write, which
     # check. Printed once at startup otherwise, so a store that degraded
@@ -4856,8 +4859,8 @@ proc toWire(profile: ProfileIdentity): ProfileIdentityWire =
   ProfileIdentityWire(
     hostId: profile.hostId,
     # THE WIRE KEEPS ITS FIELD NAMES (schema 12): `profile_id` and
-    # `profile_hash` both carry the hardware identity, which is its own
-    # content address, and the host travels beside it as before.
+      # `profile_hash` both carry the hardware identity, which is its own
+      # content address, and the host travels beside it as before.
     profileIdPresent: profile.hardwareId.isSome,
     profileId: profile.hardwareId.get(""),
     profileHash: profile.hardwareId.get(""),
@@ -5308,7 +5311,7 @@ proc handleHello(daemon: var RunQuotaDaemon; connection: var LocalConnection;
           "; on Windows the owner id is the hash of the token user SID " &
             peer.sid & ", and a client that declares 0 predates it -- " &
             "upgrade the client together with the daemon"
-         else: "")))
+        else: "")))
     return false
   let owner = ownerPrincipalOf(peer)
   if owner.isSome:
@@ -5346,7 +5349,7 @@ proc handleHello(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     capabilities: effectiveCaps,
     flow: defaultFlowControlLimits(),
     # THE CONNECTION'S CLASS, on a class socket only: the shared socket's
-    # answer stays the bytes a minor-12 client decodes.
+      # answer stays the bytes a minor-12 client decodes.
     connectionClass: context.socketClass,
     # THIS RUN, to a client that decodes it (`DaemonRunMinor`); an older
     # client is sent the bytes above.
@@ -6048,7 +6051,7 @@ proc openObservationRun(daemon: var RunQuotaDaemon; session: SessionRow) =
     captureCompleteness: ccComplete,
     droppedObservations: 0,
     # SIZING DECLARATIONS (schema 8): what the session said it works for.
-    # NULL, not "", when it said nothing.
+      # NULL, not "", when it said nothing.
     project:
       if session.project.len > 0: some(session.project) else: none(string),
     entryPoint:
@@ -6310,9 +6313,9 @@ proc captureObservation(daemon: var RunQuotaDaemon; lease: LeaseRow;
     executionId: executionId,
     hostId: daemon.observationHostId,
     # The profile current when this ran. NULL only when detection
-    # could not establish one: a wrong profile id would be worse than an
-    # absent one, because an aggregate would then be reported against
-    # hardware that was never measured.
+      # could not establish one: a wrong profile id would be worse than an
+      # absent one, because an aggregate would then be reported against
+      # hardware that was never measured.
     hardwareId:
       if daemon.observationHardwareId.len > 0:
         some(daemon.observationHardwareId)
@@ -6337,10 +6340,12 @@ proc captureObservation(daemon: var RunQuotaDaemon; lease: LeaseRow;
     # NULL, NOT ZERO, WHEN THE CLIENT SENT NO TOTALS: an older client, or a
     # launcher that never reaped the root. Zero would be a measurement.
     cpuUserMillis:
-      if finish.totals.known: some(clientInt64(finish.totals.cpuUserMicros div 1000))
+      if finish.totals.known: some(clientInt64(
+          finish.totals.cpuUserMicros div 1000))
       else: none(int64),
     cpuSysMillis:
-      if finish.totals.known: some(clientInt64(finish.totals.cpuSysMicros div 1000))
+      if finish.totals.known: some(clientInt64(
+          finish.totals.cpuSysMicros div 1000))
       else: none(int64),
     maxProcesses: int64(finish.processCount),
     majorPageFaults: clientInt64(max(finish.majorPageFaults,
@@ -6730,7 +6735,7 @@ proc captureDeferredBatch(daemon: var RunQuotaDaemon;
       executionId: opaqueId("exec-"),
       hostId: daemon.observationHostId,
       hardwareId:
-        if daemon.observationHardwareId.len > 0:
+      if daemon.observationHardwareId.len > 0:
           some(daemon.observationHardwareId)
         else:
           none(string),
@@ -6752,9 +6757,9 @@ proc captureDeferredBatch(daemon: var RunQuotaDaemon;
       ioReadBytes: none(int64),
       ioWriteBytes: none(int64),
       # PER-ROW, not merely per-run. The verdict belongs at both
-      # granularities, and a reader that filtered executions without
-      # joining `runs` would otherwise see rows with nothing on them
-      # saying the window they came from lost records.
+        # granularities, and a reader that filtered executions without
+        # joining `runs` would otherwise see rows with nothing on them
+        # saying the window they came from lost records.
       captureCompleteness: msg.completeness,
       droppedObservations: 0,
       # FROM PEER CREDENTIALS, exactly as on the admitted path. A
@@ -6859,12 +6864,12 @@ proc pendingRequest(daemon: RunQuotaDaemon; lease: LeaseRow;
     cacheDeadlinePresent: group.cacheDeadlinePresent,
     cacheDeadlineUnixMillis: group.cacheDeadlineUnixMillis,
     # Zero for a lease whose group has gone or never existed: such leases
-    # then order among themselves by class and arrival, as one group would.
-    # THE CATCH-ALL `interactive` group is unrelated sessions pooled by
-    # default, not one build: each of its requests takes its place from its
-    # own arrival, as if it were a group of its own. A group-wide place
-    # would keep it at the front for as long as any of its sessions is
-    # busy, which with many sessions is always (2026-12-10).
+      # then order among themselves by class and arrival, as one group would.
+      # THE CATCH-ALL `interactive` group is unrelated sessions pooled by
+      # default, not one build: each of its requests takes its place from its
+      # own arrival, as if it were a group of its own. A group-wide place
+      # would keep it at the front for as long as any of its sessions is
+      # busy, which with many sessions is always (2026-12-10).
     groupArrival:
       if group.name == InteractiveSessionGroup: lease.queueOrder + 1'u64
       else: group.busySince,
@@ -7200,7 +7205,8 @@ proc forecastOf(daemon: RunQuotaDaemon; lease: LeaseRow;
   if lease.reclaimed or lease.resizable or lease.commandStatsId.len == 0 or
       not daemon.sessions.hasKey(lease.sessionId.value):
     return
-  let key = estimateTableKey(daemon.sessions[lease.sessionId.value].sessionScope(),
+  let key = estimateTableKey(daemon.sessions[
+      lease.sessionId.value].sessionScope(),
     lease.commandStatsId)
   if not daemon.cpuEstimates.hasKey(key):
     return
@@ -7314,7 +7320,7 @@ proc reclaimWidth(daemon: var RunQuotaDaemon; view: var ReclaimView;
     daemon.lastReclaimDecision = "lease " & $lease.id.value &
       (if daemon.cpuPressure.lastSample.available:
         ": the CPU pressure gate is closed"
-       else: ": no CPU pressure reading (" &
+      else: ": no CPU pressure reading (" &
          daemon.cpuPressure.lastSample.detail & ")")
     return 0'u32
   if not view.built:
@@ -7603,7 +7609,7 @@ proc computeSetAside(daemon: var RunQuotaDaemon;
   # THE LEASES THAT CAN STILL CURE, in grant order, with prefix sums: a
   # request's curing memory is the sum of those granted by its
   # `starvedGrantSeq`, one binary search away.
-  var curing: seq[tuple[seq: uint64, id: uint64, memory: uint64]] = @[]
+  var curing: seq[tuple[seq: uint64; id: uint64; memory: uint64]] = @[]
   for id, other in daemon.leases.pairs:
     if other.state.isResourceActive and other.parentLeaseId == 0'u64 and
         other.grantSeq > 0'u64 and
@@ -7611,7 +7617,7 @@ proc computeSetAside(daemon: var RunQuotaDaemon;
         (other.curedSinceMillis == 0'i64 or
          now - other.curedSinceMillis < maxWait):
       curing.add((other.grantSeq, id, other.resources.memory.value))
-  curing.sort(proc (x, y: tuple[seq: uint64, id: uint64, memory: uint64]): int =
+  curing.sort(proc (x, y: tuple[seq: uint64; id: uint64; memory: uint64]): int =
     cmp(x.seq, y.seq))
   var prefix = newSeq[uint64](curing.len + 1)
   for i, entry in curing:
@@ -9398,7 +9404,7 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     if not decoded:
       connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
           "invalid " & (if frame.header.messageKind == rqLeaseNarrow:
-            "LeaseNarrow" else: "DeclareLeasePlan") & " payload"))
+        "LeaseNarrow" else: "DeclareLeasePlan") & " payload"))
       return
     var owned = false
     for id in context.sessionIds:
@@ -9482,7 +9488,7 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     if not decoded:
       connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
           "invalid " & (if frame.header.messageKind == rqLeaseResized:
-            "LeaseResized" else: "LeaseGrowRequest") & " payload"))
+        "LeaseResized" else: "LeaseGrowRequest") & " payload"))
       return
     # Only on the connection that registered the session, as `DeclarePools`
     # and `RequestSubLease`: a session id is a small integer, and another
@@ -11449,6 +11455,105 @@ proc handleFleetRequest(connection: var LocalConnection;
   else:
     discard
 
+proc handleShareConsent(connection: var LocalConnection;
+                        context: var ConnectionContext; frame: RqspFrame) =
+  ## `ShareConsent` (`runquota fleet share on|off`; docs/database.md,
+  ## "Shipping to the fleet store"), on the connection worker and outside
+  ## the daemon lock, like the fleet export.
+  ##
+  ## ANY OWNER, FOR THEMSELVES ONLY: the owner is the connection's, from
+  ## its peer credentials; the message names none. An owner the host's
+  ## `[fleet]` lists is refused: that owner ships by configuration, and an
+  ## interval would change nothing.
+  var msg: ShareConsentMessage
+  if not decodeShareConsent(frame.payload, msg):
+    connection.sendError(frame.header.requestId, diagnostic(diagProtocol,
+      "invalid ShareConsent payload"))
+    return
+  let principal = ownerPrincipalOf(context.peer)
+  if principal.isNone:
+    connection.sendError(frame.header.requestId, diagnostic(diagDenied,
+      "fleet consent needs the caller's identity, which this connection " &
+      "did not carry"))
+    return
+  let owner = principal.get
+  var handle: ObservationStore = nil
+  var storeStatus = ssDisabled
+  var fleetPresent = false
+  var owners: FleetOwners
+  var names: seq[Option[string]] = @[]
+  acquire(sharedDaemon.lock)
+  try:
+    if sharedDaemon.daemon.observationCaptureEnabled:
+      handle = sharedDaemon.daemon.observationStore.declarationHandle()
+    elif not sharedDaemon.daemon.observationStore.isNil:
+      storeStatus = sharedDaemon.daemon.observationStore.status
+    fleetPresent = sharedDaemon.daemon.config.fleetConfigured
+    owners = FleetOwners(
+      shareOwners: sharedDaemon.daemon.config.fleetShareOwners,
+      agentOwners: sharedDaemon.daemon.config.fleetAgentOwners)
+    let known = sharedDaemon.daemon.owners.known
+    if known.hasKey(owner.ownerId):
+      names.add(known[owner.ownerId].name)
+      names.add(known[owner.ownerId].observedName)
+  finally:
+    release(sharedDaemon.lock)
+  if not fleetPresent:
+    connection.sendError(frame.header.requestId, diagnostic(diagUnavailable,
+      "this host does not ship to the fleet store",
+      "the host file has no [fleet] table"))
+    return
+  # Listed by uid, principal, or ANY name this owner is known by: the
+  # daemon's, the one it last resolved, and the store's `users.name`, which
+  # is what the export classifies by. A rename must not let a listed owner
+  # record an erasure only the configuration or the operator may make.
+  if not handle.isNil:
+    try:
+      for row in handle.runQuery("select " & selectText("name") & " from " &
+          "users where owner_uid = ? and name is not null;", [SqlValue(
+          kind: svInt, intValue: owner.ownerId)]):
+        if row.len > 0:
+          names.add(some(decodeText(row[0])))
+    except CatchableError:
+      discard
+  names.add(none(string))
+  var listed = false
+  for name in names:
+    if owners.ownerNamed(owner.ownerId, owner.principal, name):
+      listed = true
+  if listed:
+    connection.sendError(frame.header.requestId, diagnostic(diagDenied,
+      "your rows ship by this host's configuration ([fleet] share-owners " &
+      "or agent-owners), so consent changes nothing",
+      "to stop shipping, the host's [fleet] must stop listing you; to " &
+      "erase what was shipped, ask the fleet hub's operator " &
+      "(runquota-hubd owners forget)"))
+    return
+  if handle.isNil and storeStatus == ssVerifying:
+    connection.sendError(frame.header.requestId, diagnostic(diagUnavailable,
+      "fleet export not ready: the observation store is still being " &
+      "opened", "try again once it is open"))
+    return
+  if handle.isNil:
+    connection.sendError(frame.header.requestId, diagnostic(diagUnavailable,
+      "capture is off on this daemon: there is no store to record " &
+      "consent in"))
+    return
+  # Under the fleet lock, so the change never interleaves with an export
+  # deciding who is eligible.
+  acquire(sharedDaemon.fleetLock)
+  let state =
+    try: handle.setShareConsent(owner.ownerId, msg.on, unixMillisNow())
+    finally: release(sharedDaemon.fleetLock)
+  if not state.ok:
+    connection.sendError(frame.header.requestId, diagnostic(diagInternal,
+      "fleet consent failed: " & state.detail))
+    return
+  connection.sendResponse(rqShareAnswer, frame.header.requestId,
+    encodeShareAnswer(ShareAnswerMessage(sharing: state.sharing,
+      sinceUnixMillis: state.sinceUnixMillis,
+      erasurePending: state.erasurePending)))
+
 proc handleSharedConnection(accepted: AcceptedConnection;
                             socketClass: string) {.thread, gcsafe.} =
   {.cast(gcsafe).}:
@@ -11527,6 +11632,9 @@ proc handleSharedConnection(accepted: AcceptedConnection;
           # lock, so shipping never makes another request wait.
           handleFleetRequest(localConnection, context, frame)
           continue
+        if frame.header.messageKind == rqShareConsent:
+          handleShareConsent(localConnection, context, frame)
+          continue
         var journal: FleetJournalPlan
         acquire(sharedDaemon.lock)
         try:
@@ -11571,36 +11679,36 @@ proc connectionWorker() {.thread, gcsafe.} =
   ## that keeps handing out leases in that state is worse than one that
   ## stops.
   {.cast(gcsafe).}:
-   while true:
-    var queued: QueuedConnection
-    if not dequeueConnection(queued):
-      break
-    let accepted = queued.accepted
-    beginServing(accepted)
-    try:
-      handleSharedConnection(accepted, queued.socketClass)
-    except CatchableError as error:
-      # The descriptor is ours to release: `handleSharedConnection` closes
-      # its `LocalConnection` on every path it reaches, so anything arriving
-      # here either never built one or died holding a wrapper that closing
-      # again would not help. Forgotten first, as every close of a served
-      # connection is (`stopServing`).
-      stopServing(servedDescriptor(accepted))
-      accepted.close()
-      # Counted through the one helper, which also carries the "said once"
-      # rule. THIS ARM IS NOT LIMITED TO POST-HELLO FAILURES: it wraps the
-      # whole of `handleSharedConnection`, so a raise out of
-      # `localConnection()`, out of the first `receiveFrameOrDiagnostic` or
-      # out of `handleHello` arrives here as well. The two arms inside
-      # `handleSharedConnection` cover the pre-Hello endings that raise
-      # NOTHING AT ALL -- a peer that says nothing, and a Hello that was
-      # answered with a refusal -- which is the case an `except` cannot see.
-      noteConnectionFailure("runquota connection handling failed: " & error.msg)
-    finally:
-      # EVERY ADMITTED CONNECTION IS COUNTED OUT, however its handling
-      # ended: a retiring daemon waits for this count to reach zero, and a
-      # connection that raised is as finished as one that returned.
-      connectionEnded()
+    while true:
+      var queued: QueuedConnection
+      if not dequeueConnection(queued):
+        break
+      let accepted = queued.accepted
+      beginServing(accepted)
+      try:
+        handleSharedConnection(accepted, queued.socketClass)
+      except CatchableError as error:
+        # The descriptor is ours to release: `handleSharedConnection` closes
+        # its `LocalConnection` on every path it reaches, so anything arriving
+        # here either never built one or died holding a wrapper that closing
+        # again would not help. Forgotten first, as every close of a served
+        # connection is (`stopServing`).
+        stopServing(servedDescriptor(accepted))
+        accepted.close()
+        # Counted through the one helper, which also carries the "said once"
+        # rule. THIS ARM IS NOT LIMITED TO POST-HELLO FAILURES: it wraps the
+        # whole of `handleSharedConnection`, so a raise out of
+        # `localConnection()`, out of the first `receiveFrameOrDiagnostic` or
+        # out of `handleHello` arrives here as well. The two arms inside
+        # `handleSharedConnection` cover the pre-Hello endings that raise
+        # NOTHING AT ALL -- a peer that says nothing, and a Hello that was
+        # answered with a refusal -- which is the case an `except` cannot see.
+        noteConnectionFailure("runquota connection handling failed: " & error.msg)
+      finally:
+        # EVERY ADMITTED CONNECTION IS COUNTED OUT, however its handling
+        # ended: a retiring daemon waits for this count to reach zero, and a
+        # connection that raised is as finished as one that returned.
+        connectionEnded()
 
 type
   ListenerReadiness = object
@@ -11608,9 +11716,9 @@ type
     shared: bool
       ## The shared listener has a connection queued (or the wait gave up,
       ## and the caller goes to the shared `accept` as it always did).
-    readyClass: seq[tuple[className: string, fd: cint]]
+    readyClass: seq[tuple[className: string; fd: cint]]
       ## Class sockets with a connection queued.
-    failedClass: seq[tuple[className: string, fd: cint]]
+    failedClass: seq[tuple[className: string; fd: cint]]
       ## Class sockets whose descriptor reports an error.
 
 # ---------------------------------------------------------------------------
@@ -11874,7 +11982,7 @@ when defined(posix):
       dialOwnEndpoint(endpointPath)
 
   proc waitForAnyConnection(acceptHandle: int;
-      classListeners: seq[tuple[className: string, fd: cint]];
+      classListeners: seq[tuple[className: string; fd: cint]];
       changeFd: cint): ListenerReadiness =
     ## PARK UNTIL THERE IS A CONNECTION TO ACCEPT, OR UNTIL WE ARE STOPPING.
     ## Returns with no answer of its own: the caller re-reads the flag and
@@ -12104,7 +12212,7 @@ else:
       dialOwnEndpoint(endpointPath)
 
   proc waitForAnyConnection(acceptHandle: int;
-      classListeners: seq[tuple[className: string, fd: cint]];
+      classListeners: seq[tuple[className: string; fd: cint]];
       changeFd: cint): ListenerReadiness =
     ## No class sockets are served here yet
     ## (`runquota_protocol.ClassSocketsServed`), and `ConnectNamedPipe` is
@@ -12378,7 +12486,7 @@ proc handToWorker(accepted: AcceptedConnection; socketClass = "") =
   connectionEnded()
   noteConnectionFailure("runquota refused a connection" &
     (if socketClass.len > 0: " on the socket of class " & socketClass
-     else: "") & ": " & failure)
+      else: "") & ": " & failure)
 
 proc serve*(config: DaemonConfig): int =
   # A SOCKET-ACTIVATION HAND-OVER THAT CANNOT BE SERVED IS REFUSED FIRST.
@@ -12441,7 +12549,7 @@ proc serve*(config: DaemonConfig): int =
   except ClassSocketProblem as error:
     echo "runquotad: " &
       (if config.hostConfigSource.len > 0: config.hostConfigSource & ": "
-       else: "") & error.msg
+        else: "") & error.msg
     flushFile(stdout)
     if activated: listener.close()
     when defined(posix):

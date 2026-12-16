@@ -120,22 +120,22 @@ proc renderGrowthText*(commandId: string;
   result.add("largest successful peak: " &
     (if answer.maxObservedPeakBytes > 0'u64:
       formatBinaryBytes(answer.maxObservedPeakBytes)
-     else: "none recorded") & "\n")
+    else: "none recorded") & "\n")
   result.add("declared cap: " &
     (if answer.declaredCapBytes > 0'u64:
       formatBinaryBytes(answer.declaredCapBytes) & ", declared by uid " &
         $answer.declaredByUid & " at " & timeText(answer.declaredUnixMillis)
-     else: "none") & "\n")
+    else: "none") & "\n")
   result.add("last breach: " &
     (if answer.lastBreachUnixMillis > 0'u64:
       "cap " & formatBinaryBytes(answer.lastBreachCapBytes) & ", peak " &
         formatBinaryBytes(answer.lastBreachPeakBytes) & " at " &
         timeText(answer.lastBreachUnixMillis)
-     else: "none") & "\n")
+    else: "none") & "\n")
   result.add("admission figure: " &
     (if answer.conservativeMemoryBytes > 0'u64:
       formatBinaryBytes(answer.conservativeMemoryBytes)
-     else: "none learned") & "\n")
+    else: "none learned") & "\n")
   result.add("cap factor: " & factorText(answer.factorMilli) & "\n")
 
 proc renderGrowthJson*(commandId: string;

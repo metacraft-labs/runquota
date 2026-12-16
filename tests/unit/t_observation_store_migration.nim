@@ -344,7 +344,7 @@ pragma user_version = 7;
       project: some("p"), entryPoint: some("build")))
     let row = ExecutionRow(executionId: "exec-8", hostId: "host-7",
       # The version-7 profile is a hardware identity now (schema 12),
-      # under the profile_hash the version-7 daemon stored.
+        # under the profile_hash the version-7 daemon stored.
       hardwareId: some("hash"), runId: "run-8", commandStatsId: "k",
       startedAtUnixMillis: 5100, finishedAtUnixMillis: 6100,
       durationMillis: 1000, termination: tExited, attempt: 1,

@@ -43,7 +43,7 @@ proc teach(session: var RunQuotaSession; key: string; peak: uint64;
         lease.memoryCap.basis))
 
 proc runWith(daemon: RqmDaemon; key, expected: string):
-    tuple[code: int, output: string] =
+    tuple[code: int; output: string] =
   when defined(windows):
     daemon.rqmCli(["run", "--stats-key", key, "--expect-mem", expected,
       "--", getEnv("ComSpec", "cmd.exe"), "/c", "echo", "COMMAND-RAN"])

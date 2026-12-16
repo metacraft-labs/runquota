@@ -171,7 +171,7 @@ when defined(posix):
     let process = startProcess(
       daemonPath(),
       # The pin goes to a per-process temp directory, not beside the
-      # socket: the endpoint directory is what this daemon must refuse.
+        # socket: the endpoint directory is what this daemon must refuse.
       args = @["--socket", socketPath] & pinnedCpuPressureArgs(),
       options = {poStdErrToStdOut}
     )
@@ -216,9 +216,9 @@ proc startDaemon(socketPath, observationDb, identityFile: string):
     daemonPath(),
     args = @["--socket", socketPath, "--observation-db", observationDb,
             # Capture is named explicitly (on by default; this
-            # test does not lean on the default); this test reads what it records.
-            "--measurement", "capture=on",
-            "--host-identity-file", identityFile] &
+              # test does not lean on the default); this test reads what it records.
+    "--measurement", "capture=on",
+    "--host-identity-file", identityFile] &
       pinnedCpuPressureArgs(identityFile.parentDir),
     options = {poStdErrToStdOut}
   )

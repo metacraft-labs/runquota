@@ -56,7 +56,11 @@
 ## NOTHING IS COUNTED TWICE. The host ledger's held CPU and memory
 ## (`runquota status --json`: the machine's reserved figures and every
 ## session group's held figures) are the same before the nested run starts
-## and while it runs.
+## and while it runs. Neither nested command takes the bridge's tokens, so
+## they sit idle and a bridge left to narrow itself gives its width back
+## about one resize poll after it starts; the bridge here is kept from
+## narrowing, so the figures compared move only if a nested client adds to
+## them.
 ##
 ## A BRIDGE THAT IS ITSELF A SUB-LEASE. The CI per-step shape: an outer
 ## `runquota run` leases the step, its command runs `runquota jobserver`
@@ -237,11 +241,30 @@ echo "inner-run-rc=$?"
 "$RQN_CLI" acquire --cpu 1000 --mem 1GiB --stats-key inner-acquire -- sh -c '"$RQN_CLI" status --json > "$RQN_DIR/status-during-acquire.json"; echo acquire-ran'
 echo "inner-acquire-rc=$?"
 """)
-      let outer = daemon.runOuter(["jobserver", "--width", "1:8",
+      # THE BRIDGE MUST NOT NARROW ITSELF while the figures are read. Neither
+      # nested command takes the bridge's tokens (`sh` is given no width
+      # flag), so all seven sit idle in the FIFO from the start, and a bridge
+      # that narrows itself gives seven slots back once they have been idle
+      # for one resize poll (100 ms). The script reads its three figures
+      # within about 25 ms on a quiet host; on a loaded one the last read
+      # came after the narrowing, and the host's reserved CPU had fallen
+      # from 8000 to 1000 between two reads that the nested clients never
+      # touched. So, as in the control below, the bridge is told the daemon
+      # predates client narrowing (`RUNQUOTA_TEST_ASSUME_DAEMON_MINOR`) and
+      # keeps its grant: what the figures then show is the nested clients'
+      # contribution alone, however slowly the script runs.
+      let env = newStringTable(modeCaseSensitive)
+      for key, value in daemon.env: env[key] = value
+      env["RUNQUOTA_TEST_ASSUME_DAEMON_MINOR"] = $(ClientNarrowMinor - 1)
+      let outer = daemon.runWith(env, ["jobserver", "--width", "1:8",
         "--stats-key", "bridge", "--", "sh", script], OuterBoundSeconds)
       checkpoint outer.output
       prerequisite "bridge-width=8" in outer.output,
         "the bridge was not granted the whole 8-CPU budget:\n" & outer.output
+      prerequisite "RUNQUOTA_TEST_ASSUME_DAEMON_MINOR=" &
+        $(ClientNarrowMinor - 1) & " applied" in outer.output,
+        "the bridge did not apply the knob that keeps it from narrowing " &
+        "itself, so the figures could move with its width:\n" & outer.output
       check not outer.timedOut
       check outer.code == 0
       check "inner-ran" in outer.output
@@ -675,10 +698,12 @@ sleep 0.3
       defer: daemon.stop()
       discard daemon.writeFakeNim()
       for k in 1 .. 2:
-        discard daemon.writeScript("nested" & $k & ".sh", """
+        discard daemon.writeScript("nested" & $k & ".sh",
+          """
 t0=$(date +%s%N)
 "$RQN_CLI" run --verbose --width 8 --stats-key nested""" & $k &
-          """ -- "$RQN_NIM" c nested""" & $k & """ "$RQN_DIR/sleep1.sh"
+          """ -- "$RQN_NIM" c nested""" & $k &
+          """ "$RQN_DIR/sleep1.sh"
 t1=$(date +%s%N)
 echo "nested""" & $k & """-millis=$(( (t1 - t0) / 1000000 ))"
 """)

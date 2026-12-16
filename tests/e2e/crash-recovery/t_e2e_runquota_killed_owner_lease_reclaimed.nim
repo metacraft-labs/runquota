@@ -173,7 +173,8 @@ proc childEnv(socketPath: string): StringTableRef =
     result[key] = value
   result["RUNQUOTA_SOCKET"] = socketPath
 
-proc startPrivateDaemon(fixturePolicy: var PrivateBrokerCallerPolicyBinding; tag: string; log: CaseLog): PrivateDaemon =
+proc startPrivateDaemon(fixturePolicy: var PrivateBrokerCallerPolicyBinding;
+    tag: string; log: CaseLog): PrivateDaemon =
   result.root = scratchRoot(tag)
   fixturePolicy = bindPrivateBrokerPolicyToCaller(privateEndpointGroup(result.root))
   setFilePermissions(result.root, endpointDirectoryPermissions())
@@ -271,7 +272,7 @@ proc killPid(pid: int) =
 
 type ChildRef = object
   pid: int
-  stamp: uint64   ## as the daemon recorded it at LeaseRunning
+  stamp: uint64 ## as the daemon recorded it at LeaseRunning
 
 proc killChild(child: var ChildRef) =
   ## Kills the lease's child if -- and only if -- its pid still names it.
@@ -284,7 +285,7 @@ proc killChild(child: var ChildRef) =
 
 proc killAbruptly(process: Process) =
   when defined(windows):
-    process.terminate()     # TerminateProcess: no cleanup runs
+    process.terminate() # TerminateProcess: no cleanup runs
   else:
     discard kill(Pid(process.processID), SIGKILL)
   discard process.waitForExit(5000)
@@ -465,10 +466,10 @@ suite "e2e_runquota_killed_owner_lease_reclaimed":
     var daemon = startPrivateDaemon(endpointPolicy, "cli", log)
     var cli: Process = nil
     var child = ChildRef()
-    var completed = false   # as in the case above
+    var completed = false # as in the case above
     try:
       let childSeconds =
-        when defined(windows): "600"   # the job must be what ends it
+        when defined(windows): "600" # the job must be what ends it
         else: "3"
       let args = @["acquire", "--cpu", "1000", "--mem",
         $(HolderBytes div MiB) & "mib", "--label", "killed-cli", "--",
@@ -484,8 +485,8 @@ suite "e2e_runquota_killed_owner_lease_reclaimed":
         env = cliEnv, options = {poParentStreams})
       let cliLeaseRunning = waitFor(log, "cli lease running", 10_000,
         proc (): bool =
-          let row = daemon.leaseRow("killed-cli")
-          row.kind != JNull and row["state"].getStr == "running")
+        let row = daemon.leaseRow("killed-cli")
+        row.kind != JNull and row["state"].getStr == "running")
       if not cliLeaseRunning:
         # What the CLI and the daemon were doing instead, for the case log.
         log.note("cli pid " & $cli.processID & " running: " & $cli.running &

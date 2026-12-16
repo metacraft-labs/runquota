@@ -62,11 +62,11 @@ import runquota_process
 
 const
   MiB = 1024'u64 * 1024'u64
-  HoldArgument = "--hold"         ## <MiB> <milliseconds>
-  HoldLaterArgument = "--hold-later" ## <delay ms> <MiB> <milliseconds>
-  SpikeArgument = "--spike"       ## <MiB> <milliseconds to live after>
-  SleepArgument = "--sleep-pidfile" ## <path>: write the pid, sleep 20 s
-  ForkStormArgument = "--fork-storm" ## <dir>: fork children, bounded
+  HoldArgument = "--hold"                     ## <MiB> <milliseconds>
+  HoldLaterArgument = "--hold-later"          ## <delay ms> <MiB> <milliseconds>
+  SpikeArgument = "--spike"                   ## <MiB> <milliseconds to live after>
+  SleepArgument = "--sleep-pidfile"           ## <path>: write the pid, sleep 20 s
+  ForkStormArgument = "--fork-storm"          ## <dir>: fork children, bounded
   StormPidFile = "storm.pid"
   StormMaxChildren = 300
   StormLifetimeMillis = 8_000

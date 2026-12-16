@@ -113,8 +113,8 @@ suite "canonical remote, rule version 1":
     check isCanonicalRemote("local:" & 'a'.repeat(64))
     check not isCanonicalRemote("local:" & 'A'.repeat(40))
     check not isCanonicalRemote("local:abc")
-    check not isCanonicalRemote("github.com/O/N")      # github path case
-    check not isCanonicalRemote("GitLab.com/o/n")      # host case
+    check not isCanonicalRemote("github.com/O/N") # github path case
+    check not isCanonicalRemote("GitLab.com/o/n") # host case
     check not isCanonicalRemote("https://github.com/o/n")
     check not isCanonicalRemote("github.com/o/n.git")
     check not isCanonicalRemote("github.com/o/n/")

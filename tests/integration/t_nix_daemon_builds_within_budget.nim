@@ -198,7 +198,7 @@ builtins.genList (i: builtins.derivation {
       nixStarted: bool
       storeUri: string
       clientEnv: StringTableRef
-      clients: seq[Process]   ## Every nix-build this case started.
+      clients: seq[Process] ## Every nix-build this case started.
       recordLeases: bool
         ## Each build writes the daemon's lease and session listings, taken
         ## while it holds its lease, into the ledger (`recordedLeases`).
@@ -226,8 +226,8 @@ builtins.genList (i: builtins.derivation {
       "build-hook = " & (if hook: cliPath() & " nix-build-hook" else: "") &
       "\n" &
       (if remote: "builders = @" & root / "machines" & "\n"
-       elif builders.len > 0: "builders = " & builders & "\n"
-       else: ""))
+        elif builders.len > 0: "builders = " & builders & "\n"
+        else: ""))
 
   proc writeRemoteBuilder(root: string) =
     ## THE STAND-IN REMOTE MACHINE (see the header): `ssh-ng://localhost`,
@@ -403,7 +403,7 @@ builtins.genList (i: builtins.derivation {
         cpuMilli: lease["resources"]["cpu_milli"].getInt()))
 
   proc recordedLeases(root: string):
-      tuple[leases: seq[SeenLease], withoutOwnLease: seq[string]] =
+      tuple[leases: seq[SeenLease]; withoutOwnLease: seq[string]] =
     ## EVERY lease in every build's record, once each: each build wrote the
     ## daemon's whole lease and session listings while it held its own lease
     ## (`rqcli` in the worker script), and every live lease in any of them is
@@ -467,7 +467,8 @@ builtins.genList (i: builtins.derivation {
     var env = newStringTable(modeCaseSensitive)
     for key, value in fixture.clientEnv: env[key] = value
     if group.len > 0: env["RUNQUOTA_SESSION"] = group
-    result = startProcess(tool("nix-build"), workingDir = fixture.root, env = env,
+    result = startProcess(tool("nix-build"), workingDir = fixture.root,
+        env = env,
       args = ["--store", fixture.storeUri, fixture.root / "work.nix",
         "--argstr", "tag", tag, "--argstr", "count", $count,
         "--argstr", "ledger", fixture.root / "ledger",
@@ -478,11 +479,11 @@ builtins.genList (i: builtins.derivation {
         "--argstr", "rqcli", (if fixture.recordLeases: cliPath() else: ""),
         "--argstr", "rqsocket", fixture.rqSocket, "--no-out-link",
         # Talkative: the hook says whose leases they are and how it knows.
-        "-v"],
+      "-v"],
       options = {poStdErrToStdOut})
     fixture.clients.add(result)
 
-  proc finish(build: Process; seconds: int): tuple[code: int, output: string] =
+  proc finish(build: Process; seconds: int): tuple[code: int; output: string] =
     ## Waits for a client; `stopNix` closes it (and kills it first if it is
     ## still running when the case ends).
     let code = build.waitForExit(seconds * 1000)
@@ -510,7 +511,7 @@ builtins.genList (i: builtins.derivation {
     discard execCmd("chmod -R u+w " & quoteShell(root))
     removeDir(root)
 
-  proc twoSessions(fixture: var NixFixture; tag: string): seq[tuple[code: int,
+  proc twoSessions(fixture: var NixFixture; tag: string): seq[tuple[code: int;
       output: string]] =
     let a = fixture.startBuild(tag & "a", "nixs-a", Derivations, "1.5")
     let b = fixture.startBuild(tag & "b", "nixs-b", Derivations, "1.5")

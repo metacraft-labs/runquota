@@ -229,7 +229,7 @@ proc profileKey(profile: ProfileIdentityWire): string =
   ## answers unless pooling is asked for by name, so the host is part of
   ## the key.
   profile.hostId & "\0" & (if profile.profileIdPresent: profile.profileId
-                            else: "")
+    else: "")
 
 proc profileLabel*(profile: ProfileIdentityWire): string
 
@@ -559,7 +559,7 @@ proc statusLines*(view: StatsAnswerView): string =
     lines.add("diagnostic: " & $view.diagnostic.code & ": " &
       view.diagnostic.message &
       (if view.diagnostic.detail.len > 0: " (" & view.diagnostic.detail & ")"
-       else: ""))
+        else: ""))
   for caveat in view.caveats:
     lines.add("! " & caveat)
   lines.join("\n")
@@ -623,7 +623,7 @@ proc summaryJson(summary: ProfileSummary): string =
     ended.add(jsonEscape(name) & ":" & $count)
   "{\"profile\":{\"profile_id\":" &
     (if summary.profile.profileIdPresent:
-       jsonEscape(summary.profile.profileId) else: "null") &
+      jsonEscape(summary.profile.profileId) else: "null") &
     ",\"host_id\":" & jsonEscape(summary.profile.hostId) &
     ",\"cpu_model\":" & jsonEscape(summary.profile.cpuModel) &
     ",\"logical_cores\":" & $summary.profile.logicalCores & "}" &
@@ -631,9 +631,9 @@ proc summaryJson(summary: ProfileSummary): string =
     ",\"complete_runs\":" & $summary.completeRuns &
     ",\"duration_millis\":" &
     (if summary.durationsPresent:
-       "{\"p50\":" & $summary.p50Millis & ",\"p90\":" & $summary.p90Millis &
-         ",\"max\":" & $summary.maxMillis & "}"
-     else: "null") &
+      "{\"p50\":" & $summary.p50Millis & ",\"p90\":" & $summary.p90Millis &
+        ",\"max\":" & $summary.maxMillis & "}"
+    else: "null") &
     ",\"peak_rss_bytes\":" &
     (if summary.peakPresent: $summary.peakRssBytes else: "null") &
     ",\"ended\":{" & ended.join(",") & "}" &
@@ -685,12 +685,12 @@ proc metadataJson(view: StatsAnswerView): string =
     ",\"capture_enabled\":" & (if view.captureEnabled: "true" else: "false") &
     ",\"scope_applied\":" &
     jsonEscape(case view.scopeApplied
-      of statsScopeWireOwner: "owner-uid"
-      of statsScopeWireHost: "host") &
+    of statsScopeWireOwner: "owner-uid"
+    of statsScopeWireHost: "host") &
     ",\"span_applied\":" &
     jsonEscape(case view.spanApplied
-      of profileSpanWireSingle: "single-profile"
-      of profileSpanWireAll: "all-profiles") &
+    of profileSpanWireSingle: "single-profile"
+    of profileSpanWireAll: "all-profiles") &
     ",\"owner_uid\":" &
     (if view.ownerUidPresent: $view.ownerUid else: "null") &
     ",\"diagnostic\":{\"code\":" & jsonEscape($view.diagnostic.code) &
@@ -720,7 +720,7 @@ proc renderJson*(view: StatsAnswerView): string =
       # own it.
       groups.add("{\"profile\":{\"profile_id\":" &
         (if group.profile.profileIdPresent:
-           jsonEscape(group.profile.profileId) else: "null") &
+          jsonEscape(group.profile.profileId) else: "null") &
         ",\"host_id\":" & jsonEscape(group.profile.hostId) &
         ",\"cpu_model\":" & jsonEscape(group.profile.cpuModel) &
         ",\"logical_cores\":" & $group.profile.logicalCores &

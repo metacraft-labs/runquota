@@ -228,12 +228,14 @@ jobs:
 
   var missingProbs: seq[string]
   let one = parseConsumers(Table.splitLines()[0..1].join("\n"), missingProbs)
-  if checkLane(one, RequiredConsumers, @[("good.yml", withoutComments(Good))]).len > 0:
+  if checkLane(one, RequiredConsumers, @[("good.yml", withoutComments(
+      Good))]).len > 0:
     pass("an undeclared required consumer is reported")
   else: fail("an undeclared required consumer was not reported")
 
   let pushOnly = Good.replace("  pull_request:\n    branches: [main, dev]\n", "")
-  if checkLane(cs, RequiredConsumers, @[("p.yml", withoutComments(pushOnly))]).len == 4:
+  if checkLane(cs, RequiredConsumers, @[("p.yml", withoutComments(
+      pushOnly))]).len == 4:
     pass("a lane that does not run on pull_request is reported for every job")
   else: fail("a push-only lane was not reported for all four jobs")
 

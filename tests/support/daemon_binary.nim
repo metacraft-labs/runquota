@@ -106,13 +106,14 @@ proc checkedBinary(name: string): string =
       culprit = path
 
   if culprit.len > 0:
-    raise newException(AppBinaryUnusable, name & " is STALE -- it predates the sources it is built from, " &
+    raise newException(AppBinaryUnusable, name &
+      " is STALE -- it predates the sources it is built from, " &
       "so this test would exercise an old binary and report a result that " &
       "belongs to the build rather than to the code.\n" &
       "  binary: " & result & " (" & $binaryTime.utc & ")\n" &
       "  newer source: " & culprit & " (" & $stalest.utc & ")\n" &
       (if override.len > 0: "  rebuild: repro build .#test-apps\n"
-       else: "  rebuild: scripts/run_tests.sh, or scripts/build_apps.sh\n") &
+        else: "  rebuild: scripts/run_tests.sh, or scripts/build_apps.sh\n") &
       "An `nim c -r` of a test file recompiles the test and the client " &
       "library but NOT the apps.")
 

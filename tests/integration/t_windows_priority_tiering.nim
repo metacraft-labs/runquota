@@ -165,8 +165,10 @@ when defined(windows):
         # Low group over-spawns one burner per logical CPU; the normal group
         # runs two. The low tree is LOWERED to below-normal (unprivileged); the
         # normal tree keeps the normal class (no raise, so no privilege needed).
-        let lowClass = jobPriorityClassFor(sessionPriorityLow, reclaimed = false)
-        let highClass = jobPriorityClassFor(sessionPriorityNormal, reclaimed = false)
+        let lowClass = jobPriorityClassFor(sessionPriorityLow,
+            reclaimed = false)
+        let highClass = jobPriorityClassFor(sessionPriorityNormal,
+            reclaimed = false)
         var low = launchProcess(toolSpec(cpu, cores(), t0, t1,
           dir / "low", lowClass))
         var high = launchProcess(toolSpec(cpu, 2, t0, t1,
@@ -187,7 +189,8 @@ when defined(windows):
         let lowCpu = sumCpu(lows)
         let highCpu = sumCpu(highs)
         checkpoint "over " & $WindowSeconds & " s on one CPU: low tool (" &
-          $lows.len & " procs) " & $(lowCpu div 10_000) & " ms, normal build (" &
+          $lows.len & " procs) " & $(lowCpu div 10_000) &
+              " ms, normal build (" &
           $highs.len & " procs) " & $(highCpu div 10_000) & " ms"
         # The normal build, two processes, takes more CPU than the low tool's
         # one-per-CPU swarm: the split follows the priority classes, not the

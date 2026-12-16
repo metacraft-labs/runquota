@@ -297,13 +297,13 @@ proc simulateFairShare(groups: openArray[SimGroup]; capacity: uint64;
   ## daemon end of the same figure is `fair_share_order` and
   ## `fair_share_unequal_sizes` in tests/integration/t_session_group_admission.
   const Step = 1000'i64
-  type Running = tuple[group: string, cpu: uint64, endsAt: int64]
+  type Running = tuple[group: string; cpu: uint64; endsAt: int64]
   var held, sizes, durations = initTable[string, uint64]()
   var arrivals = initTable[string, uint64]()
   var owners = initTable[string, string]()
   var recent = initTable[string, float64]()
   var running: seq[Running] = @[]
-  var queue: seq[tuple[id: uint64, group: string, queuedAt: int64]] = @[]
+  var queue: seq[tuple[id: uint64; group: string; queuedAt: int64]] = @[]
   var nextId = 1'u64
   var free = capacity
   for g in groups:
@@ -364,7 +364,7 @@ proc simulateFairShare(groups: openArray[SimGroup]; capacity: uint64;
         plan.noteGranted(next.owner, size, 0, next.groupKey)
       elif next.starved:
         break
-    var left: seq[tuple[id: uint64, group: string, queuedAt: int64]] = @[]
+    var left: seq[tuple[id: uint64; group: string; queuedAt: int64]] = @[]
     for entry in queue:
       if entry.id notin granted:
         left.add(entry)

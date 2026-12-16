@@ -23,7 +23,8 @@
 ## `runquota run`, so without this the tests would measure their runner.
 
 when defined(posix):
-  import std/[algorithm, json, monotimes, os, osproc, streams, strtabs, strutils, times]
+  import std/[algorithm, json, monotimes, os, osproc, streams, strtabs,
+      strutils, times]
 
   import daemon_binary
   import private_daemon_fixture

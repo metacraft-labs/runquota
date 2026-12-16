@@ -12,7 +12,7 @@ type
   EndpointKind* = enum
     endpointUnsupported
     endpointUnixSocket
-    endpointNamedPipe  # Windows: native local transport per spec.
+    endpointNamedPipe # Windows: native local transport per spec.
 
   PeerIdentityKind* = enum
     peerIdentityUnavailable

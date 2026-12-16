@@ -147,7 +147,8 @@ nim-stew .
 
     let resolved = resolveBookSiblings(nested, siblings)
     check resolved.ok
-    check resolved.workspaceRoot == normalizedPath(absolutePath(checkout.parentDir))
+    check resolved.workspaceRoot == normalizedPath(absolutePath(
+        checkout.parentDir))
 
   test "ONE missing repo skips the whole set and names it":
     let siblings = readBookSiblingSpec(BookDir)

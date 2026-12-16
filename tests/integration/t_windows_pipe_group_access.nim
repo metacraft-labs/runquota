@@ -166,8 +166,8 @@ when defined(windows):
     ## there, plain inheritance (`startProcess` with no explicit `env=`)
     ## carries it on into the daemon `rq_identity_service` launches.
     var value = "" # `reg.exe`'s own literal `\0` text marks a REG_MULTI_SZ
-                    # separator; an actual embedded NUL byte here would
-                    # truncate the argument before it ever reaches reg.exe.
+                   # separator; an actual embedded NUL byte here would
+                   # truncate the argument before it ever reaches reg.exe.
     for (key, val) in vars:
       if value.len > 0: value.add("\\0")
       value.add(key & "=" & val)

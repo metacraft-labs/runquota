@@ -132,7 +132,8 @@ when defined(windows):
     GenericExecute = 0x2000_0000'u32
     GenericAll = 0x1000_0000'u32
 
-    OwnerImplicitRights = ReadControl or WriteDac or WriteOwner or DeleteRight or
+    OwnerImplicitRights = ReadControl or WriteDac or WriteOwner or
+        DeleteRight or
       SynchronizeRight or FileReadAttributes or FileWriteAttributes
       ## What a POSIX owner has whatever the mode says: it may read the
       ## attributes, change the mode, and remove its own file. None of these

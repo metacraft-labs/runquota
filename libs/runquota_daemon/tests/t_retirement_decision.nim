@@ -133,7 +133,7 @@ suite "RetireDaemon decision":
   test "a handover to an idle daemon still retires it":
     resetRetirementState()
     defer: resetRetirementState()
-    check admitConnection()   # the requester's own connection, and no other
+    check admitConnection() # the requester's own connection, and no other
     let daemon = RunQuotaDaemon(imageDigest: RunningImage)
     let answer = daemon.retirementAnswer(selfPeer(),
       RetireDaemonMessage(expectedImageDigest: OtherImage),

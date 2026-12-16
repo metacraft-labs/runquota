@@ -14,7 +14,7 @@
     # Interface catalog consumed by the selected reprobuild SDK. Keep this
     # immutable pin independent of an older workspace catalog checkout.
     runquota-package-catalog = {
-      url = "github:metacraft-labs/reprobuild-packages/fa2b609faee669f0e8c6dfcd5b65cd9e360ef9cc";
+      url = "github:metacraft-labs/reprobuild-packages/9275b5789b01d5bc8baa3de93ffff3e910968a7a";
       flake = false;
     };
 
@@ -421,6 +421,17 @@
           '';
           pre-commit-check = git-hooks.lib.${system}.run {
             src = ./.;
+            # THE CHECK'S GENERATED CONFIG GOES BESIDE THE COMMITTED ONE, NOT
+            # OVER IT. git-hooks.nix's `run` symlinks the config it generates
+            # from `hooks` to `configPath` in its copy of the tree, then runs
+            # pre-commit with `-c configPath`. At the default
+            # (`.pre-commit-config.yaml`) that replaced the committed file, and
+            # `just lint`'s scripts/check_repo_requirements.sh, which requires
+            # the committed file, refused the tree this check had made, so the
+            # check could never pass. The shell does not use git-hooks.nix's
+            # installer (see `shellHook` below), so this path is read only here.
+            #   tests/test_flake_lint_check_passes.sh
+            configPath = ".pre-commit-config.flake-check.yaml";
             hooks.just-lint = {
               enable = true;
               name = "just lint";
@@ -428,9 +439,13 @@
               language = "system";
               pass_filenames = false;
               # The pure check runs outside the developer shell.
+              # nim2 also carries nimpretty and nixfmt formats flake.nix:
+              # `just lint` runs tests/test_format_sources.sh, which needs
+              # both and fails without them rather than skipping.
               extraPackages = [
                 pkgs.just
                 pkgs.nim2
+                pkgs.nixfmt-rfc-style
               ];
             };
           };
@@ -654,8 +669,12 @@
                   nixosShipExecStart = builtins.unsafeDiscardStringContext nixosEval.config.systemd.services.runquota-fleet-ship.serviceConfig.ExecStart;
                   # The shipper runs `curl` from PATH: the unit's and the
                   # job's must carry a store curl first.
-                  nixosShipPath = builtins.unsafeDiscardStringContext nixosEval.config.systemd.services.runquota-fleet-ship.environment.PATH or "";
-                  darwinShipPath = builtins.unsafeDiscardStringContext darwinEval.config.launchd.daemons.runquota-fleet-ship.serviceConfig.EnvironmentVariables.PATH or "";
+                  nixosShipPath =
+                    builtins.unsafeDiscardStringContext
+                      nixosEval.config.systemd.services.runquota-fleet-ship.environment.PATH or "";
+                  darwinShipPath =
+                    builtins.unsafeDiscardStringContext
+                      darwinEval.config.launchd.daemons.runquota-fleet-ship.serviceConfig.EnvironmentVariables.PATH or "";
                   darwinShip = builtins.toJSON (
                     let
                       job = darwinEval.config.launchd.daemons.runquota-fleet-ship.serviceConfig;

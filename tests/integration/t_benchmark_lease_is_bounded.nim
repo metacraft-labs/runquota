@@ -63,8 +63,8 @@ when defined(posix):
       var granted = other.requestLeaseWaiting(work(1000), 20, 1000)
       let waited = epochTime() - started
       check granted.active
-      check waited >= 1.0     # it really was gated while the benchmark queued
-      check waited < 8.0      # and released by the bound, not by `running`
+      check waited >= 1.0 # it really was gated while the benchmark queued
+      check waited < 8.0 # and released by the bound, not by `running`
       check client.daemonStatus().activeLeases == 2'u32
       # The benchmark's session is told it was denied, not left waiting.
       var denied = false

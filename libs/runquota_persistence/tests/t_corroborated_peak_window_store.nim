@@ -134,7 +134,8 @@ suite "the peak window in the learned-estimate store":
     check decodeRecentFinishes(encodeRecentFinishes(finishes)) == finishes
     check decodeRecentFinishes("r;q;k:1;k:5:6;s") == @[
       MemoryFinish(kind: mfRanToEnd),
-      MemoryFinish(kind: mfMemoryKill, peakBytes: 5'u64, leaseMemoryBytes: 6'u64),
+      MemoryFinish(kind: mfMemoryKill, peakBytes: 5'u64,
+          leaseMemoryBytes: 6'u64),
       MemoryFinish(kind: mfStopped)]
     check encodeRecentFinishes(finishes).find(',') < 0
     check encodeRecentFinishes(finishes).find('|') < 0

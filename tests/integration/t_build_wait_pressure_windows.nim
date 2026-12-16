@@ -144,7 +144,8 @@ when defined(windows):
   # A real queued `runquota run`
   # -------------------------------------------------------------------
 
-  proc runQueuedBehindHolder(daemon: var Daemon; measurement: string): JsonNode =
+  proc runQueuedBehindHolder(daemon: var Daemon;
+      measurement: string): JsonNode =
     ## Hold the one CPU for 2.5 s while `runquota run` waits for it, then read
     ## the run's group from the daemon.
     useDaemon(daemon)

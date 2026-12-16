@@ -274,7 +274,7 @@ suite "daemon retirement":
     lateSession.closeSession()
     late.close()
     sleep(300)
-    check daemon.running   # the holder is still connected
+    check daemon.running # the holder is still connected
 
     before.release()
     held.closeSession()

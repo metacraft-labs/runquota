@@ -247,7 +247,7 @@ proc runVmHold*(args: seq[string]; clientVersion: string): int =
       stderr.writeLine("runquota vm hold: registration refused: " &
         client.lastDiagnostic.message &
         (if client.lastDiagnostic.detail.len > 0:
-           " (" & client.lastDiagnostic.detail & ")" else: ""))
+          " (" & client.lastDiagnostic.detail & ")" else: ""))
       return 1
     echo "granted " & $lease.id.value
     flushFile(stdout)

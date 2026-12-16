@@ -222,11 +222,11 @@ when defined(linux) or defined(macosx):
   type
     JobTimes = object
       started: bool
-      startNs: int64     ## the earliest burner start
-      wideEndNs: int64   ## the end of the wide phase
-      endNs: int64       ## the end of the last burner
+      startNs: int64   ## the earliest burner start
+      wideEndNs: int64 ## the end of the wide phase
+      endNs: int64     ## the end of the last burner
       nice: int
-      cgroup: string     ## the tail burner's cgroup
+      cgroup: string   ## the tail burner's cgroup
 
   proc jobScript(dir: string; wide, tail: float64): string =
     ## Three burners: two for `wide` seconds, one for `wide + tail`: 3 CPUs
@@ -333,7 +333,8 @@ when defined(linux) or defined(macosx):
     newJNull()
 
   proc reclaimedGranted(socket: string): int =
-    inspect(socket, "status")["admission_prediction"]["reclaimed_granted"].getInt
+    inspect(socket, "status")["admission_prediction"][
+        "reclaimed_granted"].getInt
 
   proc ordered(a, b: JobTimes): (JobTimes, JobTimes) =
     if a.startNs <= b.startNs: (a, b) else: (b, a)
@@ -341,7 +342,7 @@ when defined(linux) or defined(macosx):
   proc seconds(ns: int64): string = formatFloat(float64(ns) / 1e9, ffDecimal, 2)
 
   proc pair(root: string; env: StringTableRef; wide, tail: float64):
-      tuple[makespanNs: int64, first, second: JobTimes, outputs: string] =
+      tuple[makespanNs: int64; first, second: JobTimes; outputs: string] =
     ## Two identical jobs started together; the makespan from their launch
     ## to both exits.
     let t0 = monoNs()

@@ -317,7 +317,8 @@ suite "shared_endpoint_fixed_path":
         var raised = false
         var message = ""
         try:
-          ensureEndpointDir(unixEndpoint(hostWideEndpointDir / endpointSocketName))
+          ensureEndpointDir(unixEndpoint(hostWideEndpointDir /
+              endpointSocketName))
         except EndpointTrustError as error:
           raised = true
           message = error.msg
@@ -363,7 +364,8 @@ suite "shared_endpoint_fixed_path":
       let (loneOut, loneCode) = runsAsWritten(degraded, lone)
       checkpoint provisionEndpointDirCommand(lone, degraded) & " -> " & loneOut
       check loneCode == 0
-      check "runquota-no-such-group-m13d" notin provisionEndpointDirCommand(lone, degraded)
+      check "runquota-no-such-group-m13d" notin provisionEndpointDirCommand(
+          lone, degraded)
       check dirExists(lone)
       check modeOf(lone) == degraded.directoryMode
       # The control: the shared scope's remedy still names its group, and runs.
@@ -819,9 +821,11 @@ when defined(posix):
       for ownerState in 0 .. 2:
         for groupState in 0 .. 2:
           if ownerState == 0: delEnv("RUNQUOTA_ENDPOINT_OWNER_UID")
-          else: putEnv("RUNQUOTA_ENDPOINT_OWNER_UID", if ownerState == 1: "" else: "0")
+          else: putEnv("RUNQUOTA_ENDPOINT_OWNER_UID", if ownerState ==
+              1: "" else: "0")
           if groupState == 0: delEnv("RUNQUOTA_ENDPOINT_GROUP")
-          else: putEnv("RUNQUOTA_ENDPOINT_GROUP", if groupState == 1: "" else: $otherThan(fixtureGid))
+          else: putEnv("RUNQUOTA_ENDPOINT_GROUP", if groupState ==
+              1: "" else: $otherThan(fixtureGid))
           let ownerBefore = getEnv("RUNQUOTA_ENDPOINT_OWNER_UID")
           let groupBefore = getEnv("RUNQUOTA_ENDPOINT_GROUP")
           block:

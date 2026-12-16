@@ -73,11 +73,13 @@ when defined(windows):
 
   proc globalMemoryStatusEx(
     lpBuffer: ptr MEMORYSTATUSEX
-  ): WINBOOL {.stdcall, dynlib: "kernel32.dll", importc: "GlobalMemoryStatusEx".}
+  ): WINBOOL {.stdcall, dynlib: "kernel32.dll",
+      importc: "GlobalMemoryStatusEx".}
 
   proc createToolhelp32Snapshot(
     dwFlags: int32; th32ProcessID: int32
-  ): Handle {.stdcall, dynlib: "kernel32.dll", importc: "CreateToolhelp32Snapshot".}
+  ): Handle {.stdcall, dynlib: "kernel32.dll",
+      importc: "CreateToolhelp32Snapshot".}
 
   proc process32FirstW(
     hSnapshot: Handle; lppe: ptr PROCESSENTRY32W
@@ -96,7 +98,8 @@ when defined(windows):
   proc k32GetProcessMemoryInfo(
     hProcess: Handle; ppsmemCounters: ptr PROCESS_MEMORY_COUNTERS;
     cb: int32
-  ): WINBOOL {.stdcall, dynlib: "kernel32.dll", importc: "K32GetProcessMemoryInfo".}
+  ): WINBOOL {.stdcall, dynlib: "kernel32.dll",
+      importc: "K32GetProcessMemoryInfo".}
 
   proc getProcessTimes(
     hProcess: Handle; lpCreationTime, lpExitTime, lpKernelTime,
@@ -195,7 +198,7 @@ when defined(windows):
           let childBorn = creationOf(pid)
           let parentBorn = creationOf(ppid)
           if childBorn != 0 and parentBorn != 0 and childBorn < parentBorn:
-            continue  # recycled parent PID: not our descendant
+            continue # recycled parent PID: not our descendant
           result.incl(pid)
           changed = true
 
@@ -253,7 +256,8 @@ when defined(windows):
       diagnostic: okDiagnostic()
     )
 
-  proc sampleWindowsProcessTreeTelemetry*(rootProcessId: uint64): HostProcessTreeTelemetrySample =
+  proc sampleWindowsProcessTreeTelemetry*(
+    rootProcessId: uint64): HostProcessTreeTelemetrySample =
     # Windows: enumerate processes via Toolhelp32, build the parent/child tree
     # rooted at rootProcessId, then sum WorkingSetSize and CPU time across the
     # tree. Mirrors sampleMacosProcessTreeTelemetry's contract: rootAlive=false
@@ -330,7 +334,8 @@ else:
       "backend is only active on Windows"
     )
 
-  proc sampleWindowsProcessTreeTelemetry*(rootProcessId: uint64): HostProcessTreeTelemetrySample =
+  proc sampleWindowsProcessTreeTelemetry*(
+    rootProcessId: uint64): HostProcessTreeTelemetrySample =
     unavailableProcessTreeTelemetrySample(
       "windows-toolhelp32",
       rootProcessId,

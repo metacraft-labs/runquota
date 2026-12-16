@@ -197,14 +197,14 @@ when defined(posix):
       let root = scratch()
       defer: removeDir(root)
       let socket = root / "runquotad.sock"
-      check not lifetimeLockHeld(socket)       # no file: nobody holds it
+      check not lifetimeLockHeld(socket) # no file: nobody holds it
       let held = acquireLifetimeLock(socket)
       check modeOf(lifetimeLockPath(socket)) == 0o600
       check lifetimeLockHeld(socket)
       # The probe released what it took: the holder's lock is intact.
       let probe = posix.open(lifetimeLockPath(socket).cstring, O_RDONLY)
       doAssert probe >= 0
-      check flockCall(probe, 1 or 4) != 0      # LOCK_SH | LOCK_NB
+      check flockCall(probe, 1 or 4) != 0 # LOCK_SH | LOCK_NB
       discard posix.close(probe)
       var refused = false
       try: discard acquireLifetimeLock(socket)
@@ -248,7 +248,7 @@ when defined(posix):
       let held = acquireStartLock(socket)
       let other = posix.open(startLockPath(socket).cstring, O_RDONLY)
       doAssert other >= 0
-      check flockCall(other, 2 or 4) != 0      # LOCK_EX | LOCK_NB
+      check flockCall(other, 2 or 4) != 0 # LOCK_EX | LOCK_NB
       discard posix.close(other)
       releaseEndpointLock(held)
       check modeOf(startLockPath(socket)) == 0o600

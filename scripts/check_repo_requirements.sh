@@ -80,7 +80,9 @@ require_contains flake.nix "scripts/install-git-hooks.sh"
 # every commit there), and it is the file both pre-commit and prek read. A
 # `prek.toml` would be read by prek INSTEAD of it, so its rules would silently
 # stop applying to prek. The flake's git-hooks.nix `pre-commit-check` runs the
-# same `just lint` under `nix flake check`.
+# same `just lint` under `nix flake check`, from a config it generates at its
+# own `configPath`, so this file is the committed one there too
+# (tests/test_flake_lint_check_passes.sh, `just test-flake-lint-check`).
 require_file .pre-commit-config.yaml
 [ ! -L .pre-commit-config.yaml ] || fail ".pre-commit-config.yaml must be the committed file, not a symlink"
 git ls-files --error-unmatch .pre-commit-config.yaml >/dev/null 2>&1 \

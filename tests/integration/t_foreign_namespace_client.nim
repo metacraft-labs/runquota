@@ -176,7 +176,8 @@ else:
           for k, v in env: clientEnv[k] = v
           clientEnv["RUNQUOTA_SESSION"] = "rqns-session"
           let p = startProcess(unshareExe, env = clientEnv, args = nsArgs(@[
-            cliPath(), "run", "--verbose", "--width", "1", "--", "/bin/sh", "-c",
+            cliPath(), "run", "--verbose", "--width", "1", "--", "/bin/sh",
+                "-c",
             "echo $$ > '" & pidFile & "'; sleep 3"]),
             options = {poStdErrToStdOut})
           defer:
@@ -207,12 +208,13 @@ else:
           check "no daemon reached" notin output
           let inner = parseInt(readFile(pidFile).strip())
           check inner != host
-          check inner < 100   # the namespace's own numbering, not a host pid
+          check inner < 100 # the namespace's own numbering, not a host pid
 
       test "a lost supervisor in another pid namespace does not pin its lease":
         whenNamespaces(nsProblem):
           let p = startProcess(unshareExe, env = env, args = nsArgs(@[
-            cliPath(), "run", "--width", "1", "--", "/bin/sh", "-c", "sleep 60"]),
+            cliPath(), "run", "--width", "1", "--", "/bin/sh", "-c",
+                "sleep 60"]),
             options = {poStdErrToStdOut})
           defer:
             if p.running:

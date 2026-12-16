@@ -125,7 +125,8 @@ when defined(linux) or defined(macosx):
       let root = scratchDir("rqcap")
       defer: removeDir(root)
       let socket = root / "ep" / "d.sock"
-      let daemon = startDaemon(root, socket, ["--ambient-sample-interval-millis", "0"])
+      let daemon = startDaemon(root, socket, [
+          "--ambient-sample-interval-millis", "0"])
       defer: stopOwned(daemon)
       prerequisite awaitSocket(daemon, socket),
         daemon.startupContext("the daemon did not bind " & socket)
@@ -175,7 +176,8 @@ when defined(linux) or defined(macosx):
       let root = scratchDir("rqcapsat")
       defer: removeDir(root)
       let socket = root / "ep" / "d.sock"
-      let daemon = startDaemon(root, socket, ["--ambient-sample-interval-millis", "0"])
+      let daemon = startDaemon(root, socket, [
+          "--ambient-sample-interval-millis", "0"])
       defer: stopOwned(daemon)
       prerequisite awaitSocket(daemon, socket),
         daemon.startupContext("the daemon did not bind " & socket)

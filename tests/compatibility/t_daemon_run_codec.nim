@@ -163,7 +163,7 @@ suite "daemon run on the wire":
       decoded.width.preferredMilli == 2000'u32
     # A reserved bit is refused, as is a truncated word.
     var reserved = wire
-    reserved[^4] = char(9)  # bit 3: still reserved (bit 1 is
+    reserved[^4] = char(9) # bit 3: still reserved (bit 1 is
                             # ExpectedMemoryBit, bit 2 StateDependentPeakBit)
     check not decodeLeaseRequest(reserved, decoded)
     check not decodeLeaseRequest(wire[0 .. ^2], decoded)

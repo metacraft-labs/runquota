@@ -234,7 +234,7 @@ when defined(linux):
       let root = getTempDir() / ("rq-gate-pass-" & $getCurrentProcessId())
       removeDir(root)
       createDir(root / "proc")
-      var saved: seq[tuple[name: string, present: bool, value: string]]
+      var saved: seq[tuple[name: string; present: bool; value: string]]
       for name in ["RUNQUOTA_ENDPOINT_SCOPE", "RUNQUOTA_PROC_ROOT"]:
         saved.add((name, existsEnv(name), getEnv(name)))
       defer:

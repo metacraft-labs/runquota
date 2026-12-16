@@ -86,7 +86,9 @@ import ./views
 export hub_table
 
 const
-  hubSchemaRevision* = 4'i64
+  hubSchemaRevision* = 5'i64
+    ## 5: `key_daily` keyed by owner too, `owner_consent`, `owner_erasure`
+    ## and the erased-row counts (`consent`).
     ## The revision of the hub's own DDL (its tables and columns beside the
     ## artifact's): raised with every change to it. 2: `reader_registry`.
     ## 3: `hub_checkpoints`, and `ingest_batches.lost_until_unix_millis`.
@@ -262,6 +264,10 @@ proc artifactTablesIn(detail: var string): seq[HubTable] =
     detail = names.error.strip()
     return @[]
   for name in names.outputLines:
+    if name in consentTables:
+      # The hosts' consent and erasure rows are not stored as shipped: the
+      # hub keeps them in its own `owner_consent` and `owner_erasure`.
+      continue
     var table = describeTable(path, name, detail)
     if table.name.len == 0:
       return @[]
@@ -498,6 +504,30 @@ proc migrateToRevision4(ch: ClickHouse; database: string;
       return "the revision 4 migration stopped at " & failure
   ""
 
+proc migrateToRevision5(ch: ClickHouse; database: string;
+                        tables: openArray[HubTable]): string =
+  ## `key_daily` re-keyed by owner (revision 5): its rows are aggregates
+  ## that never held the owner, so it is rebuilt from the raw executions
+  ## still stored. A day past raw retention has no owner to rebuild by and
+  ## is dropped. "" on success, otherwise why not.
+  let d = database & "."
+  var keyDaily: HubTable
+  for table in tables:
+    if table.name == "key_daily":
+      keyDaily = table
+  if keyDaily.name.len == 0:
+    return "the revision 5 migration found no key_daily definition"
+  try:
+    discard ch.execute("DROP VIEW IF EXISTS " & d & "key_daily_mv")
+    discard ch.execute("DROP TABLE IF EXISTS " & d & "key_daily")
+    discard ch.execute(createTableStatement(keyDaily, database))
+    if existingColumns(ch, database, "executions").len > 0:
+      discard ch.execute("INSERT INTO " & d & "key_daily " &
+        keyDailySelect(d & "executions FINAL", ""))
+  except ClickHouseError as error:
+    return "the revision 5 migration stopped at key_daily: " & error.msg
+  ""
+
 proc createFleetSchema*(ch: ClickHouse; database: string;
                         extensionTables: openArray[HubTable] = []): string =
   ## The database and every fleet table in it, created or migrated (the
@@ -523,6 +553,10 @@ proc createFleetSchema*(ch: ClickHouse; database: string;
         "." & $hubSchemaRevision
     if (spine, revision) != (0'i64, 0'i64) and revision < 4:
       let failure = migrateToRevision4(ch, database, tables)
+      if failure.len > 0:
+        return failure
+    if (spine, revision) != (0'i64, 0'i64) and revision < 5:
+      let failure = migrateToRevision5(ch, database, tables)
       if failure.len > 0:
         return failure
     for table in tables:

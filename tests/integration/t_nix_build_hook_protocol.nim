@@ -592,7 +592,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
       # of file. Once its sent copies are closed, `leaked` counts what the
       # hook kept.
       var sentEnds: seq[cint] = @[]
-      var probes: seq[(cint, bool)] = @[]   # (kept end, kept is a writer)
+      var probes: seq[(cint, bool)] = @[] # (kept end, kept is a writer)
       proc ends(n: int; sockets = false): seq[cint] =
         for k in 0 ..< n:
           var pair: array[2, cint]
@@ -603,11 +603,11 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
           else:
             doAssert pipe(pair) == 0
             if k mod 2 == 0:
-              result.add(pair[0])           # send the read end
-              probes.add((pair[1], true))   # keep the writer
+              result.add(pair[0]) # send the read end
+              probes.add((pair[1], true)) # keep the writer
             else:
-              result.add(pair[1])           # send the write end
-              probes.add((pair[0], false))  # keep the reader
+              result.add(pair[1]) # send the write end
+              probes.add((pair[0], false)) # keep the reader
         for e in result: sentEnds.add(e)
       case variant
       of "sockets":
@@ -656,7 +656,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
       process: Process
       started: bool
       buffer: string
-      transcript: seq[string]   ## Every line the hook wrote.
+      transcript: seq[string] ## Every line the hook wrote.
 
     Fixture = object
       root: string
@@ -664,7 +664,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
       rqDaemon: Process
       rqStarted: bool
       hook: HookRun
-      hookEnv: StringTableRef   ## Exactly what the hook was started with.
+      hookEnv: StringTableRef ## Exactly what the hook was started with.
       lockFds: seq[cint]
 
   proc startDaemon(fixture: var Fixture; cpus: int) =
@@ -853,9 +853,9 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
     "answered '" & answer & "': " &
       (if fixture.transcriptHas("the holder for " & drvPath &
             ": confirmation late"):
-         "the hook reported a late confirmation of the claim"
-       else:
-         "the hook reported no late confirmation: it had no grant to claim")
+        "the hook reported a late confirmation of the claim"
+      else:
+        "the hook reported no late confirmation: it had no grant to claim")
 
   template checkClaimed(fixture: untyped; drvPath: string) =
     ## Fails the test that uses it, by name and with the cause, unless a
@@ -1004,7 +1004,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
       fixture.hook.process.inputStream.close()
       check fixture.hook.process.waitForExit(5000) == 0
       var elapsed = 0
-      discard fixture.nextReply(elapsed)   # drain what is left
+      discard fixture.nextReply(elapsed) # drain what is left
       for line in fixture.hook.transcript:
         check holdsNoSecret(line)
         check line.startsWith("# ") or line.startsWith("@nix ")
@@ -1618,7 +1618,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
       fixture.hook.process.inputStream.close()
       check fixture.hook.process.waitForExit(5000) == 0
       var elapsed = 0
-      discard fixture.nextReply(elapsed)   # drain what is left
+      discard fixture.nextReply(elapsed) # drain what is left
       var reports: seq[string] = @[]
       for line in fixture.hook.transcript:
         let at = line.find("a lease was given back (")
@@ -1762,7 +1762,7 @@ static socklen_t rq_test_unix_addr(struct sockaddr_storage *out,
       let (b, _) = fixture.writeDrv("b")
       check fixture.ask(b, willing = true) == "postpone"
       check fixture.queued() == 1
-      check fixture.remoteStarts().len == 0     # nothing asked it yet
+      check fixture.remoteStarts().len == 0 # nothing asked it yet
       # A derivation for a platform this host does not build: relayed with
       # its features, and accepted by the remote builder.
       let (f, _) = fixture.writeDrv("f")
@@ -2161,7 +2161,7 @@ int main(int argc, char **argv) {
       # The usual preamble plus one setting that takes it over the bound.
       var big = remotePreamble("local?real=" & fixture.root / "store",
         cores = 2, maxJobs = 4)
-      big.setLen(big.len - 8)               # the terminating 0
+      big.setLen(big.len - 8) # the terminating 0
       big.add(wireU64(1) & wireString("zz-oversize") &
         wireString(repeat('o', PreambleLimit)) & wireU64(0))
       fixture.send(big)
@@ -2568,7 +2568,7 @@ int main(int argc, char **argv) {
     f
 
   proc queueBehind(fixture: var Fixture; tags: openArray[string]):
-      tuple[aFd: cint, ids: seq[int]] =
+      tuple[aFd: cint; ids: seq[int]] =
     ## A local derivation `a` takes the whole budget; each of `tags` queues
     ## behind it. Their lease ids.
     let (a, lockOfA) = fixture.writeDrv("a")
@@ -2890,7 +2890,7 @@ int main(int argc, char **argv) {
           break
         sleep(100)
       check oldGone
-      check previous.process.running   # its remote build still runs
+      check previous.process.running # its remote build still runs
       fixture.dropLock(aFd)
 
   suite "the holder handoff, review round 5":
@@ -3204,7 +3204,7 @@ int main(int argc, char **argv) {
       var before: Stat
       check stat(name.cstring, before) == 0
       let firstPid = fixture.hook.process.processID
-      discard kill(Pid(firstPid), SIGSTOP)   # (see the previous case)
+      discard kill(Pid(firstPid), SIGSTOP) # (see the previous case)
       var first = fixture.nextHook()
       defer:
         discard kill(Pid(firstPid), SIGCONT)
@@ -3287,7 +3287,7 @@ int main(int argc, char **argv) {
       let took = (getMonoTime() - started).inMilliseconds
       checkpoint("the hook exited " & $code & " after " & $took & " ms")
       check took < 5000
-      check code == 1   # the fake fails its remote build
+      check code == 1 # the fake fails its remote build
       check holder.running
       fixture.dropLock(aFd)
 
@@ -3369,7 +3369,7 @@ int main(int argc, char **argv) {
           check not fixture.transcriptHas("adopted ")
           check previous.runHas(
             (when defined(macosx): "has left before it could be identified"
-             else: "has exited before it could be identified"))
+              else: "has exited before it could be identified"))
           var renewed = false
           for _ in 0 ..< 20:
             let now = fixture.leaseIds("b")
@@ -3518,7 +3518,7 @@ int main(int argc, char **argv) {
       let fd = socket(AF_UNIX, SOCK_STREAM, 0)
       check bindSocket(fd, cast[ptr SockAddr](addr address), length) == 0
       check listen(fd, 4) == 0
-      discard posix.close(fd)   # the listener is gone; its file stays
+      discard posix.close(fd) # the listener is gone; its file stays
       var info: Stat
       check stat(name.cstring, info) == 0
       fixture.startHook(extraEnv = @[("TMPDIR", fixture.root)])
@@ -3553,7 +3553,7 @@ int main(int argc, char **argv) {
           # longer names a process.
           fixture.startHook(extraEnv = fixture.handoffEnv("accept-hold") &
             (if noPidfd: @[(TestNoPidfdEnvVar, "1")]
-             else: @[(TestNoPidFallbackEnvVar, "1")]),
+              else: @[(TestNoPidFallbackEnvVar, "1")]),
             builderLog = fixture.root / "builder.log")
           fixture.send(remotePreamble("local?real=" & fixture.root / "store",
             cores = 2, maxJobs = 4))
@@ -3628,7 +3628,7 @@ int main(int argc, char **argv) {
         name, outPath, "fork"], options = {})
       var zombie = 0
       defer:
-        if zombie > 0: discard kill(Pid(-zombie), SIGKILL)   # R, with Q's group
+        if zombie > 0: discard kill(Pid(-zombie), SIGKILL) # R, with Q's group
         parent.kill()
         discard parent.waitForExit(3000)
         parent.close()
@@ -3674,10 +3674,12 @@ int main(int argc, char **argv) {
                             ("child-sends", false), ("handover-shut", false),
                             ("handover-shut", true)]:
       if noPidfd and not defined(linux): continue
-      test "a_peer_whose_" & (if mode == "handover-shut": "shut_" else: "") & (if mode != "child-sends":
-          "connector_handed_the_connection_on" else:
-          "strangers_child_used_the_connection") & "_is_refused" &
-          (if noPidfd: "_without_a_pidfd" else: ""):
+      let shutPart = if mode == "handover-shut": "shut_" else: ""
+      let peerPart =
+        if mode != "child-sends": "connector_handed_the_connection_on"
+        else: "strangers_child_used_the_connection"
+      let pidfdPart = if noPidfd: "_without_a_pidfd" else: ""
+      test "a_peer_whose_" & shutPart & peerPart & "_is_refused" & pidfdPart:
         # handover: a child of the worker (this test starts it) connects,
         # forks R, which keeps the connection, closes its own copy and
         # stays running: the pid the kernel reports names a child of the
@@ -3799,9 +3801,9 @@ int main(int argc, char **argv) {
     when defined(linux):
       for withPidfd in [false, true]:
         test "without_unix_diag_" & (if withPidfd:
-            "a_pidfd_alone_identifies_the_next_hook" else:
-            "and_without_a_pidfd_the_next_hook_is_refused"):
-          # TEST-ONLY KNOBS, JUSTIFIED: `RUNQUOTA_NIX_HOOK_TEST_NO_UNIX_DIAG`
+          "a_pidfd_alone_identifies_the_next_hook" else:
+          "and_without_a_pidfd_the_next_hook_is_refused"):
+        # TEST-ONLY KNOBS, JUSTIFIED: `RUNQUOTA_NIX_HOOK_TEST_NO_UNIX_DIAG`
           # (and, for the refusal, `RUNQUOTA_NIX_HOOK_TEST_NO_PIDFD`), the
           # daemon's environment, act as a kernel built without unix_diag
           # (and below 6.5). With a pidfd the next hook is identified by it
@@ -3966,8 +3968,8 @@ int main(int argc, char **argv) {
           var direct = startProcess(findExe("unshare"), args = ["-rn",
             getAppFilename(), "handoff-connect-fork", name, "handover"],
             options = {})
-          let helper = direct.processID   # unshare execs the helper in place
-          # THE HELPER AND ITS CHILD, KILLED: its process group.
+          let helper = direct.processID # unshare execs the helper in place
+                                        # THE HELPER AND ITS CHILD, KILLED: its process group.
           defer:
             discard kill(Pid(-helper), SIGKILL)
             discard direct.waitForExit(3000)

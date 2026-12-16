@@ -575,8 +575,8 @@ proc exportRowJson*(columns: seq[ExportColumn];
     let cell = cells[index]
     parts.add(jsonEscape(column.name) & ":" &
       (if cell.isNull: "null"
-       elif cell.kind == exportInt: cell.text
-       else: jsonEscape(cell.text)))
+        elif cell.kind == exportInt: cell.text
+        else: jsonEscape(cell.text)))
   "{" & parts.join(",") & "}"
 
 proc queryExport*(store: ObservationStore;

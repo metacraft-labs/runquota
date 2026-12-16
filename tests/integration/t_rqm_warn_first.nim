@@ -38,7 +38,8 @@ when defined(linux):
   import rqm_daemon
   import cgroup_test_root
 
-  var MAP_ANONYMOUS_FLAG {.importc: "MAP_ANONYMOUS", header: "<sys/mman.h>".}: cint
+  var MAP_ANONYMOUS_FLAG {.importc: "MAP_ANONYMOUS",
+      header: "<sys/mman.h>".}: cint
 
   proc allocateAndTouch(mib: int): bool =
     ## Anonymous memory the kernel must charge: every page written.
@@ -63,7 +64,8 @@ when defined(linux):
 
   const Key = "rqm-warn-first"
 
-  proc runAlloc(env: StringTableRef; mib: int): tuple[code: int, output: string] =
+  proc runAlloc(env: StringTableRef; mib: int): tuple[code: int;
+      output: string] =
     cli(env, ["run", "--stats-key", Key, "--", getAppFilename(), "--alloc",
       $mib])
 

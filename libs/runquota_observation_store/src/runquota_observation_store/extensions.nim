@@ -655,7 +655,7 @@ proc declareExtension*(store: ObservationStore;
     " where extension_id = " & encodeText(declaration.extensionId) &
     " and schema_version = " & encodeInt(registered.schemaVersion) &
     " and " & (if registered.ladder.len == 0: "ladder is null"
-               else: "ladder = x'" & registered.ladder.toHex() & "'") &
+    else: "ladder = x'" & registered.ladder.toHex() & "'") &
     ";\n")
   after.add(recordLadderStatement(declaration.extensionId, ladder))
   after.add(extensionShapeGate(tableName))
@@ -676,7 +676,7 @@ proc declareExtension*(store: ObservationStore;
 proc admitExtensionRow*(store: ObservationStore;
                         declaration: ExtensionDeclaration;
                         row: ExtensionRow):
-    tuple[outcome: ExtensionWrite, statement: string] =
+    tuple[outcome: ExtensionWrite; statement: string] =
   ## Every check ``insertExtensionRow`` makes, WITHOUT executing anything,
   ## returning the statement that would be run.
   ##
@@ -826,7 +826,8 @@ proc pruneExecutions*(store: ObservationStore; hostId: string;
     "and m.name = " & encodeText(extensionTablePrefix) &
     " || r.extension_id order by r.extension_id;")
   if not registry.ok:
-    result.detail = "retention registry could not be read: " & registry.error.strip()
+    result.detail = "retention registry could not be read: " &
+        registry.error.strip()
     return
   var extensionIds: seq[string] = @[]
   for row in splitRows(registry.output):

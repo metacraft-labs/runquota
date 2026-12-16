@@ -176,7 +176,7 @@ when defined(linux) or defined(macosx):
         var otherSession = other.registerSession("rq-identity", "1",
           project = "rqidentity-undeclared", entryPoint = "test")
         var undeclared = otherSession.runningLease("identity-undeclared")
-        undeclared.finish(succeeded(), taskId = task)   # acknowledged
+        undeclared.finish(succeeded(), taskId = task) # acknowledged
         check undeclared.state == leaseClientFinished
         check other.counter("identity_references_refused") == 1
         otherSession.closeSession()

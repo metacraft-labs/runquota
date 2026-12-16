@@ -285,7 +285,8 @@ suite "observation_store_round_trip":
     # persisted even if it reaches the writer. The sample names real
     # hardware, so the refusal below is the schema's and not the writer's
     # refusal of a sample without a hardware_id; the control proves it.
-    let ambientHardware = store.ensureHostHardware("h1", HardwareProfile(cpuModel: "cpu", physicalCores: 1,
+    let ambientHardware = store.ensureHostHardware("h1", HardwareProfile(
+      cpuModel: "cpu", physicalCores: 1,
       logicalCores: 1, ramBytes: 1 shl 30, swapBytes: 0, diskClass: dcSsd,
       fsType: "ext4", arch: "x86_64", os: "linux", osVersion: "6",
       kernelVersion: "6.1", virtualization: "bare-metal", cpuShareGroup: ""))

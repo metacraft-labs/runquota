@@ -110,7 +110,7 @@ when defined(linux) or defined(macosx):
         delEnv("RUNQUOTA_MEASUREMENT")
 
     test "sizing-data: a waited-for child's writes are in the root's totals":
-      require(not onTmpfs(dir))  # set RUNQUOTA_TEST_DISK_DIR to a disk
+      require(not onTmpfs(dir)) # set RUNQUOTA_TEST_DISK_DIR to a disk
       if getuid() == Uid(0):
         echo "    NOTE: running as root, which can also read an exited ",
           "child's /proc io; this run does not tell the two routes apart"

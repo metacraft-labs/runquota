@@ -63,11 +63,12 @@ suite "class_socket_codec":
   test "the minor number":
     check ClassSocketsMinor == 13'u16
     check ClassSocketsMinor > ClassesMinor
-    # Every platform's daemon announces at least the corroborated-peak
-    # minor (30), which passes this one; whether class sockets exist is
+    # Every platform's daemon announces at least the fleet-consent minor
+    # (31), which passes this one; whether class sockets exist is
     # `ClassSocketsServed`, and no client gates on the minor for them.
     check RqspProtocolMinor >= ClassSocketsMinor
-    check RqspProtocolMinor == CorroboratedPeakMinor
+    check RqspProtocolMinor == FleetConsentMinor
+    check FleetConsentMinor == CorroboratedPeakMinor + 1'u16
     check CorroboratedPeakMinor == FleetBackfillMinor + 1'u16
     check FleetBackfillMinor == WarnFirstMinor + 1'u16
     check WarnFirstMinor == FreeMemoryClampMinor + 1'u16
@@ -146,7 +147,7 @@ when defined(posix):
       sleep(100)
 
   proc reportClass(cli: string; env: StringTableRef; className: string):
-      tuple[code: int, output: string] =
+      tuple[code: int; output: string] =
     ## `runquota pressure report --class C` (a session that claims C),
     ## ended at once by closing its input.
     let process = startProcess(cli, env = env,

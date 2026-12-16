@@ -108,7 +108,7 @@ when defined(posix):
     result["RUNQUOTA_ENDPOINT_GROUP"] = $int64(getegid())
 
   proc cli(env: StringTableRef; args = @["status", "--json"]):
-      tuple[code: int, output: string] =
+      tuple[code: int; output: string] =
     let captured = runCapturedProcess(cliPath(), args, env = env,
       options = {})
     prerequisite captured.failure.len == 0, captured.failure
@@ -334,7 +334,8 @@ when defined(posix):
       # scratch alias above always covers the regression, on every POSIX host.
       let alternate = when defined(macosx): "/private/var/run" else: "/var/run"
       if dirExists(alternate) and dirExists(parentDir(hostWideEndpointDir)) and
-          expandFilename(alternate) == expandFilename(parentDir(hostWideEndpointDir)):
+          expandFilename(alternate) == expandFilename(parentDir(
+              hostWideEndpointDir)):
         check endpointDirectoryTrust(unixEndpoint(alternate & "/" & hostName &
           "/" & absent & "/child/d.sock"), policy).reason == trustWrongType
       check not dirExists(hostWideEndpointDir & "/" & absent)

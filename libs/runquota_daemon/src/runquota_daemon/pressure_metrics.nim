@@ -208,7 +208,8 @@ proc secondsText(micros: uint64): string =
 proc millisSecondsText(millis: uint64): string =
   $(millis div 1000) & "." & align($(millis mod 1000), 3, '0')
 
-proc averageJson(avg: DecayingAverage; total: uint64; nowMillis: int64): string =
+proc averageJson(avg: DecayingAverage; total: uint64;
+    nowMillis: int64): string =
   let a = avg.averages(nowMillis)
   "{\"avg10\":" & ratioText(a[0]) & ",\"avg60\":" & ratioText(a[1]) &
     ",\"avg300\":" & ratioText(a[2]) & ",\"total_micros\":" & $total & "}"
@@ -242,7 +243,7 @@ proc pressureFiguresJson*(figures: PressureFigures; nowMillis: int64): string =
   result.add("}")
 
 proc expositionFamilies*(output: var string; prefix: string;
-                         scopes: openArray[tuple[labels: string,
+                         scopes: openArray[tuple[labels: string;
                            figures: PressureFigures]];
                          nowMillis: int64) =
   ## The pressure series of `scopes` in Prometheus text format, one family
@@ -275,9 +276,9 @@ proc expositionFamilies*(output: var string; prefix: string;
     let name = prefix & "_pressure_" & which & "_seconds_total"
     output.family(name, "counter",
       (case which
-       of "wall": "Wall time covered by build-wait pressure reports."
-       of "some": "Time in which at least one reported command was held up."
-       else: "Time in which every reported command was held up."))
+        of "wall": "Wall time covered by build-wait pressure reports."
+        of "some": "Time in which at least one reported command was held up."
+        else: "Time in which every reported command was held up."))
     for scope in scopes:
       let value =
         case which

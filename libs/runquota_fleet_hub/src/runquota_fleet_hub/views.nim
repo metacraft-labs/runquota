@@ -162,8 +162,8 @@ proc viewStatements*(database: string;
       nulls,
 
     # The key is computed in a subquery under other names: ClickHouse
-    # resolves an alias before a column, so an aggregate aliased like the
-    # column the key reads would be read inside the key.
+      # resolves an alias before a column, so an aggregate aliased like the
+      # column the key reads would be read inside the key.
     "CREATE OR REPLACE VIEW " & d & "v_owners AS " &
       "SELECT owner_key, any(kind) AS principal_kind, " &
       "if(uniqExact(owner_name) = 1, any(owner_name), NULL) AS name, " &

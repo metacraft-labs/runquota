@@ -133,7 +133,8 @@ suite "m5_process_exec_bench_contract":
     check not profile.implicitShell
     check profile.outputCapture.contains("bounded")
 
-    var outputChild = launchProcess(commandSpec([getAppFilename(), FixtureOutput]))
+    var outputChild = launchProcess(commandSpec([getAppFilename(),
+        FixtureOutput]))
     let output = outputChild.waitForCompletion(3000)
     outputChild.close()
     check output.exited
@@ -162,7 +163,8 @@ suite "m5_process_exec_bench_contract":
     check cancelled.elapsedMillis < 3500
 
   test "process helper applies cwd and environment to child":
-    let cwdDir = getTempDir() / ("runquota-m5-direct-cwd-env-" & $getCurrentProcessId())
+    let cwdDir = getTempDir() / ("runquota-m5-direct-cwd-env-" &
+        $getCurrentProcessId())
     prepareDir(cwdDir)
     try:
       var child = launchProcess(commandSpec(
@@ -302,7 +304,8 @@ suite "m5_process_exec_bench_contract":
       # No shebang: the kernel answers ENOEXEC. `execvp` retried such a file
       # through `/bin/sh`, and dropping that when moving to `execve` would have
       # silently broken every caller that relies on it.
-      let scriptDir = getTempDir() / ("runquota-m5-noexec-" & $getCurrentProcessId())
+      let scriptDir = getTempDir() / ("runquota-m5-noexec-" &
+          $getCurrentProcessId())
       prepareDir(scriptDir)
       try:
         let script = scriptDir / "runquota-m5-shebangless"
@@ -375,12 +378,12 @@ suite "m5_process_exec_bench_contract":
       args = @[
         "--socket", socketPath,
         # The host state -- identity and observation store -- in the scratch
-        # directory, never the machine's: without it this daemon read and wrote
-        # the host-wide store other daemons on the host are using.
-        "--host-identity-file", socketPath.parentDir / "host-id",
-        "--cpu-milli", "2000",
-        "--memory-bytes", $((1024'u64 * 1024'u64 * 1024'u64))
-      ] & pinnedCpuPressureArgs(socketDir),
+          # directory, never the machine's: without it this daemon read and wrote
+          # the host-wide store other daemons on the host are using.
+      "--host-identity-file", socketPath.parentDir / "host-id",
+      "--cpu-milli", "2000",
+      "--memory-bytes", $((1024'u64 * 1024'u64 * 1024'u64))
+    ] & pinnedCpuPressureArgs(socketDir),
       options = {poStdErrToStdOut}
     )
     try:

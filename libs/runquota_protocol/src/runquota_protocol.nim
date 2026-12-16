@@ -24,7 +24,10 @@ const ClassSocketsServed* = defined(linux)
   ## each platform has to be shown to do before its daemon relies on it.
   ## Until then a daemon elsewhere announces `ClassesMinor` and keeps that
   ## minor's behaviour (the class block accepted on its one socket).
-const RqspProtocolMinor* = (when ClassSocketsServed: 30'u16 else: 30'u16)
+const RqspProtocolMinor* = (when ClassSocketsServed: 31'u16 else: 31'u16)
+  ## MINOR 31 (`FleetConsentMinor`) ON BOTH ARMS: any owner may open or
+  ## close their own consent to ship to the fleet store, on every platform.
+  ##
   ## MINOR 30 (`CorroboratedPeakMinor`) ON BOTH ARMS: a grant carries the
   ## command's corroborated peak, which a launcher compares with a declared
   ## expected peak, on every platform.
@@ -366,7 +369,7 @@ const StateDependentPeakMinor* = 24'u16
   ## sends it only to a daemon at this minor or above and otherwise sends the
   ## request without it (that daemon then grants the cap it always did).
   ## Numbered when it landed, as the next free minor.
-const MaxDeclaredIdentitiesPerConnection* = 4096
+const MaxDeclaredIdentitiesPerConnection*: int = 4096
   ## The most identities one connection may declare. The daemon keeps each
   ## declaration's content for the connection's lifetime, so the number is
   ## bounded per connection and further declarations are refused (counted).
@@ -460,6 +463,10 @@ const WarnFirstMinor* = 28'u16
   ## `learned` or `declared` block without the bit (an older daemon) kills
   ## only past the machine's budget. Numbered when it landed, as the next
   ## free minor.
+const FleetConsentMinor* = 31'u16
+  ## The first minor that answers `ShareConsent` (docs/database.md,
+  ## "Shipping to the fleet store"). A client sends it to no older daemon.
+  ## Numbered when it landed, as the next free minor.
 const CorroboratedPeakMinor* = 30'u16
   ## The first daemon minor that SENDS THE COMMAND'S CORROBORATED PEAK P in
   ## a grant: a cap block flagged `DecisionCorroboratedPeakBit` is followed
@@ -498,7 +505,7 @@ const FrameFlagError* = 0x0004'u16
 const DefaultMaxFrameBytes* = 1_048_576'u32
 const DefaultMaxInflightRequests* = 32'u32
 const DefaultMaxCandidatesPerBatch* = 16'u32
-const DefaultMaxLeaseDecisionsPerBatch * = 8'u32
+const DefaultMaxLeaseDecisionsPerBatch*: uint32 = 8'u32
 
 proc libraryInfo*(): protocolTypes.LibraryInfo =
   protocolTypes.LibraryInfo(name: libraryName)
@@ -1539,9 +1546,11 @@ proc decodeLeaseDecisionBatch*(payload: string;
           (flags and DecisionCorroboratedPeakBit) != 0'u32))
     for (i, provenance, kill, peak) in capped:
       if not r.readGrantMemoryCap(decisions[i].memoryCap): return false
-      if provenance and not r.readCapProvenance(decisions[i].memoryCap): return false
+      if provenance and not r.readCapProvenance(decisions[
+          i].memoryCap): return false
       if kill and not r.readCapKill(decisions[i].memoryCap): return false
-      if peak and not r.readCorroboratedPeak(decisions[i].memoryCap): return false
+      if peak and not r.readCorroboratedPeak(decisions[
+          i].memoryCap): return false
   if r.remaining != 0: return false
   msg = LeaseDecisionBatchMessage(sessionId: sessionId(sessionRaw),
       decisions: decisions)
@@ -3014,7 +3023,8 @@ proc encodePoolsDeclared*(msg: PoolsDeclaredMessage): string =
   w.writeU32(msg.promotedLeases)
   w.data
 
-proc decodePoolsDeclared*(payload: string; msg: var PoolsDeclaredMessage): bool =
+proc decodePoolsDeclared*(payload: string;
+    msg: var PoolsDeclaredMessage): bool =
   var r = reader(payload)
   var decoded: PoolsDeclaredMessage
   var count: uint32
@@ -3554,6 +3564,42 @@ proc decodeBackfillAnswer*(payload: string;
   if oldest > uint64(high(int64)): return false
   if r.remaining != 0: return false
   decoded.oldestStartedAtUnixMillis = int64(oldest)
+  msg = decoded
+  true
+
+proc encodeShareConsent*(msg: ShareConsentMessage): string =
+  var w = writer()
+  w.writeBool(msg.on)
+  w.data
+
+proc decodeShareConsent*(payload: string; msg: var ShareConsentMessage): bool =
+  ## One flag byte, 0 or 1, and nothing else: no owner travels.
+  var r = reader(payload)
+  var flag: uint8
+  if not r.readU8(flag): return false
+  if flag > 1'u8: return false
+  if r.remaining != 0: return false
+  msg = ShareConsentMessage(on: flag == 1'u8)
+  true
+
+proc encodeShareAnswer*(msg: ShareAnswerMessage): string =
+  var w = writer()
+  w.writeBool(msg.sharing)
+  w.writeU64(uint64(max(0'i64, msg.sinceUnixMillis)))
+  w.writeBool(msg.erasurePending)
+  w.data
+
+proc decodeShareAnswer*(payload: string; msg: var ShareAnswerMessage): bool =
+  ## An instant past `int64` is refused, not wrapped.
+  var r = reader(payload)
+  var decoded: ShareAnswerMessage
+  var since: uint64
+  if not r.readBool(decoded.sharing): return false
+  if not r.readU64(since): return false
+  if since > uint64(high(int64)): return false
+  if not r.readBool(decoded.erasurePending): return false
+  if r.remaining != 0: return false
+  decoded.sinceUnixMillis = int64(since)
   msg = decoded
   true
 

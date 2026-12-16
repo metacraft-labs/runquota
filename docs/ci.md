@@ -46,6 +46,7 @@ Classes:
 | `check-repo-requirements` | within | `lint` | `bash scripts/check_repo_requirements.sh` | |
 | `check-static-helpers` | within | `test` | `bash scripts/static_helper_gate.sh` | |
 | `test-dev-shell` | ci | `ci.yml` | | Job `test`, on every leg. The test enters `nix develop` itself, from a scratch repository and from a copy of this one. |
+| `test-flake-lint-check` | ci | `ci.yml` | | Job `lint`, on every leg. The test runs `nix build` of `checks.<system>.pre-commit-check` itself, on a scratch copy of this tree and on one that `just lint` refuses, so it cannot be part of `just lint`, which that check runs. |
 | `dev-docs` | tool | | | Serves the documentation site locally. |
 | `build-docs` | tool | | | Builds the documentation site; `docs-pages.yml` builds and deploys it, after running the book's own `test` recipe (`docs/book-isonim/Justfile`) in the book's flake shell. |
 | `serve-docs` | tool | | | Serves the documentation site locally. |

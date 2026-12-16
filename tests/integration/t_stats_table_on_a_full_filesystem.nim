@@ -126,7 +126,8 @@ exit 0
     result.tablePath = root / "stats-table"
     let p = startProcess(unshareExe, env = privateEnv(result.socket),
       args = ["--user", "--map-root-user", "--mount", "--pid", "--fork",
-        "--kill-child", "--mount-proc", "sh", "-c", Harness, "sh", root, outDir, daemonPath(), cliPath(), fill],
+        "--kill-child", "--mount-proc", "sh", "-c", Harness, "sh", root, outDir,
+        daemonPath(), cliPath(), fill],
       options = {poStdErrToStdOut})
     result.harnessOutput = p.outputStream.readAll()
     result.harnessCode = p.waitForExit()

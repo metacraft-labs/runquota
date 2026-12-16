@@ -76,6 +76,15 @@ jobs:
           nix-github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Run linters
         run: nix develop --profile "$RUNNER_TEMP/runquota-lint-shell" --command just lint
+      - name: The flake's pure lint check passes
+        # `checks.<system>.pre-commit-check` runs `just lint` in the Nix
+        # sandbox, from git-hooks.nix's generated config. No job built it,
+        # and from 2026-11-24 to 2026-12-13 it failed on every tree. The
+        # test builds it itself; the outer shell only supplies `just`. It
+        # runs even when the lint step failed: the two answer different
+        # questions.
+        if: success() || failure()
+        run: nix develop --profile "$RUNNER_TEMP/runquota-lint-shell" --command just test-flake-lint-check
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4

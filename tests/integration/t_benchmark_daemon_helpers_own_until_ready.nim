@@ -242,7 +242,8 @@ when defined(linux):
       setFilePermissions(root, endpointDirectoryPermissions())
       var raised = ""
       try:
-        var daemon = observationWrite.startArmDaemon(root / "d.sock", root / "host-id",
+        var daemon = observationWrite.startArmDaemon(root / "d.sock", root /
+          "host-id",
           captureOn = false, readyBudgetMillis = NoBudget)
         observationWrite.stopDaemon(daemon)
         checkpoint "the daemon answered within a budget of 0 ms"
@@ -260,7 +261,8 @@ when defined(linux):
       let policy = bindPrivateBrokerPolicyToCaller(privateEndpointGroup(root))
       defer: restorePrivateBrokerPolicy(policy)
       setFilePermissions(root, endpointDirectoryPermissions())
-      var daemon = observationWrite.startArmDaemon(root / "d.sock", root / "host-id",
+      var daemon = observationWrite.startArmDaemon(root / "d.sock", root /
+        "host-id",
         captureOn = false)
       check daemon.running
       observationWrite.stopDaemon(daemon)

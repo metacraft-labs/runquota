@@ -125,9 +125,9 @@ when defined(windows):
     let process = startProcess(daemonPath(),
       args = @["--socket", socketPath, "--observation-db", observationDb,
                # Capture is named explicitly (on by default; this test does not lean
-               # on the default); the identity is resolved only where it is on.
-               "--measurement", "capture=on",
-               "--host-identity-file", identityFile] &
+                 # on the default); the identity is resolved only where it is on.
+      "--measurement", "capture=on",
+      "--host-identity-file", identityFile] &
              pinnedCpuPressureArgs(),
       options = {poStdErrToStdOut})
     for _ in 0 ..< 400:
@@ -408,9 +408,9 @@ else:
     let process = startProcess(daemonPath(),
       args = @["--socket", socketPath, "--observation-db", observationDb,
                # Capture is named explicitly (on by default; this test does not lean
-               # on the default); the identity is resolved only where it is on.
-               "--measurement", "capture=on",
-               "--host-identity-file", identityFile] &
+                 # on the default); the identity is resolved only where it is on.
+      "--measurement", "capture=on",
+      "--host-identity-file", identityFile] &
              pinnedCpuPressureArgs(),
       options = {poStdErrToStdOut})
     for _ in 0 ..< 400:
@@ -448,7 +448,8 @@ else:
       check ownerOf(state) == int64(getuid())
       var endpointPolicy1: PrivateBrokerCallerPolicyBinding
       defer: restorePrivateBrokerPolicy(endpointPolicy1)
-      var daemon = startDaemon(endpointPolicy1, root / "ep" / "d.sock", root / "obs.sqlite",
+      var daemon = startDaemon(endpointPolicy1, root / "ep" / "d.sock", root /
+        "obs.sqlite",
         state / "host-id")
       try:
         check daemon.startupLines[1].contains("capture enabled")
@@ -472,7 +473,8 @@ else:
       check modeOf(state) == 0o777
       var endpointPolicy2: PrivateBrokerCallerPolicyBinding
       defer: restorePrivateBrokerPolicy(endpointPolicy2)
-      var daemon = startDaemon(endpointPolicy2, root / "ep" / "d.sock", root / "obs.sqlite",
+      var daemon = startDaemon(endpointPolicy2, root / "ep" / "d.sock", root /
+        "obs.sqlite",
         state / "host-id")
       try:
         check daemon.startupLines[1].contains("capture enabled")
@@ -508,13 +510,15 @@ else:
       check chmod(state.cstring, Mode(0o777)) == 0
       var endpointPolicy3: PrivateBrokerCallerPolicyBinding
       defer: restorePrivateBrokerPolicy(endpointPolicy3)
-      var first = startDaemon(endpointPolicy3, root / "ep" / "d1.sock", root / "obs.sqlite",
+      var first = startDaemon(endpointPolicy3, root / "ep" / "d1.sock", root /
+        "obs.sqlite",
         state / "host-id")
       let firstReport = first.startupLines[2]
       first.stop()
       var endpointPolicy4: PrivateBrokerCallerPolicyBinding
       defer: restorePrivateBrokerPolicy(endpointPolicy4)
-      var second = startDaemon(endpointPolicy4, root / "ep" / "d2.sock", root / "obs.sqlite",
+      var second = startDaemon(endpointPolicy4, root / "ep" / "d2.sock", root /
+        "obs.sqlite",
         state / "host-id")
       try:
         check second.startupLines[2] == firstReport
@@ -538,7 +542,8 @@ else:
         defer: removeDir(root)
         var endpointPolicy5: PrivateBrokerCallerPolicyBinding
         defer: restorePrivateBrokerPolicy(endpointPolicy5)
-        var daemon = startDaemon(endpointPolicy5, root / "ep" / "d.sock", root / "obs.sqlite",
+        var daemon = startDaemon(endpointPolicy5, root / "ep" / "d.sock", root /
+          "obs.sqlite",
           foreign / "rq-m13d-host-id")
         try:
           let report = daemon.startupLines[2]
@@ -564,7 +569,8 @@ else:
       defer: removeDir(root)
       var endpointPolicy6: PrivateBrokerCallerPolicyBinding
       defer: restorePrivateBrokerPolicy(endpointPolicy6)
-      var daemon = startDaemon(endpointPolicy6, root / "ep" / "d.sock", root / "obs.sqlite",
+      var daemon = startDaemon(endpointPolicy6, root / "ep" / "d.sock", root /
+        "obs.sqlite",
         root / "absent" / "host-id")
       try:
         let report = daemon.startupLines[2]

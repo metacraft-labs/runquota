@@ -446,7 +446,7 @@ suite "stats_table_publication":
         let exitStatus = cast[uint32](int32(status))
         echo "  write through a client mapping: exit status 0x" &
           toHex(exitStatus) & (if childOutput.len > 0:
-            " (" & childOutput.strip() & ")" else: "")
+          " (" & childOutput.strip() & ")" else: "")
         check exitStatus == StatusAccessViolation
 
       # ...and the table is intact FOR EVERY OTHER CLIENT ON THE HOST, which

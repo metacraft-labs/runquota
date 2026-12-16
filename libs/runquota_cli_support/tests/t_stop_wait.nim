@@ -55,13 +55,13 @@ proc run(daemon: ModelDaemon; timeoutMillis: int64;
       return false
     inc daemon.probes
     daemon.probeTimes.add(now)
-    daemon.lastCloseAt = now   # the probe is a Hello and an immediate close
+    daemon.lastCloseAt = now # the probe is a Hello and an immediate close
     true
   result = waitUntilUnreachable(stillAnswers, timeoutMillis,
     nowMillis = proc(): int64 = clock,
     pause = proc(millis: int64) =
-      doAssert millis > 0, "a pause of " & $millis & " ms"
-      clock += millis)
+    doAssert millis > 0, "a pause of " & $millis & " ms"
+    clock += millis)
   elapsed = clock
 
 suite "daemon stop --wait probing":

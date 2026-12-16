@@ -379,7 +379,7 @@ when defined(linux):
 
   proc cliAs(host: Host; account: Account; args: openArray[string];
              extraEnv: openArray[(string, string)] = []):
-      tuple[code: int, output: string] =
+      tuple[code: int; output: string] =
     ## The shipped `runquota` CLI as `account`, with the clients'
     ## environment and `extraEnv` on top; stderr merged into the output.
     var env = host.clientEnv
@@ -401,7 +401,7 @@ when defined(linux):
       return newJObject()
     parseJson(output.strip().splitLines()[^1])
 
-  proc reload(host: Host; body: string): tuple[code: int, output: string] =
+  proc reload(host: Host; body: string): tuple[code: int; output: string] =
     host.writeHostFile(body)
     host.cliAs(RqdAccount, ["config", "reload"])
 
@@ -423,8 +423,8 @@ when defined(linux):
     env["RQCS_WAIT_MS"] = $waitMillis
     # `RUNQUOTA_CLASS` as a launcher exports it; the role passes it on.
     if className.len > 0: env[ClassEnvVar] = className
-    result.process = startAs(account, host.bin / getAppFilename().extractFilename,
-      [], env)
+    let clientExe = host.bin / getAppFilename().extractFilename
+    result.process = startAs(account, clientExe, [], env)
 
   proc readUntil(client: var Client; prefixes: openArray[string]): string =
     ## The first line starting with one of `prefixes`, or "" at end of output.
@@ -712,7 +712,8 @@ when defined(linux):
         "than declared (" & expected & ")"
     # The sockets as declared, and nothing for an undeclared class.
     let ci = socketState(ciSocket)
-    expect ci.isSocket and ci.mode == 0o660 and ci.groupGid == ClassGroup.gid and
+    expect ci.isSocket and ci.mode == 0o660 and ci.groupGid ==
+        ClassGroup.gid and
       ci.ownerUid == RqdAccount.uid, "class-ci.sock is 0660, group ci, owner rqd"
     let gpu = socketState(gpuSocket)
     expect gpu.isSocket and gpu.mode == 0o600 and

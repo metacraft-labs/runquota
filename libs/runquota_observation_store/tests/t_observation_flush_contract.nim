@@ -27,7 +27,8 @@
 ## No mocks: the barrier is a real database writer lock, not an assumed
 ## minimum duration for a large batch on a particular disk.
 
-import std/[atomics, monotimes, options, os, osproc, streams, strutils, tempfiles, times, unittest]
+import std/[atomics, monotimes, options, os, osproc, streams, strutils,
+    tempfiles, times, unittest]
 
 import runquota_observation_store
 

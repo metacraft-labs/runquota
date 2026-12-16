@@ -102,7 +102,8 @@ when not defined(posix):
     test "wire format, widths, locks, requester, privilege drop":
       skipBecause("the build hook runs only on POSIX; here the verb refuses, which the \"platform\" suite asserts")
 else:
-  import std/[monotimes, os, osproc, posix, streams, strtabs, strutils, tables, tempfiles,
+  import std/[monotimes, os, osproc, posix, streams, strtabs, strutils, tables,
+    tempfiles,
     times, unittest]
 
   import runquota_cli_support/nix_hook
@@ -177,11 +178,11 @@ else:
         wireString("/nix/store/z-y.drv") & wireStrings([])
       let input = newStringStream(wire)
       let settings = readHookSettings(input)
-      check settings.cores == 0      # over its bound: the default
-      check settings.maxJobs == 3    # and the next setting is still read
+      check settings.cores == 0 # over its bound: the default
+      check settings.maxJobs == 3 # and the next setting is still read
       var request: TryRequest
       check readTry(input, request)
-      check request.drvPath == ""    # over its bound: declined, not allocated
+      check request.drvPath == "" # over its bound: declined, not allocated
       check not request.amWilling
       check readTry(input, request)
       check request.drvPath == "/nix/store/z-y.drv"
@@ -196,7 +197,7 @@ else:
       let settings = readHookSettings(newStringStream(wire))
       check settings.cores == 1 shl 20
       check settings.maxJobs == 0
-      check settings.pollIntervalSecs == 5   # does not parse: the default
+      check settings.pollIntervalSecs == 5 # does not parse: the default
 
     test "a feature list that cannot be followed is an error, not a loop":
       let wire = wireString("try") & wireU64(1) & wireString("s") &
@@ -212,9 +213,9 @@ else:
   suite "width":
     test "the lease is as wide as NIX_BUILD_CORES":
       check leaseCpusFor(2, 32) == 2
-      check leaseCpusFor(0, 32) == 32   # cores = 0: every CPU
+      check leaseCpusFor(0, 32) == 32 # cores = 0: every CPU
       check leaseCpusFor(0, 0) == 1
-      check leaseCpusFor(64, 32) == 32  # never wider than the host
+      check leaseCpusFor(64, 32) == 32 # never wider than the host
 
   suite "lock paths":
     const drvText = "Derive([(\"dev\",\"/nix/store/aaa-x-dev\",\"\",\"\")," &
@@ -364,7 +365,7 @@ else:
         createSymlink(lock, root / "4242" / "fd" / "4")
         createSymlink(other, root / "4242" / "fd" / "5")
         writeFile(root / "4242" / "fdinfo" / "4",
-          "pos:\t0\n")   # open, not locked: the probe looks at every link
+          "pos:\t0\n") # open, not locked: the probe looks at every link
         writeFile(root / "4242" / "fdinfo" / "5", "pos:\t0\n")
         var statted: seq[string] = @[]
         let recording = ProbeOps(statAt: proc (dir: cint; name: string;
@@ -507,7 +508,7 @@ else:
         var status: cint
         discard waitpid(child, status, 0)
         check watch.workerGone() == 1
-        check pinned.workerGone() == 1     # ENOENT once it is reaped
+        check pinned.workerGone() == 1 # ENOENT once it is reaped
 
       test "an exited worker not yet reaped: the pidfd sees it, the pin not":
         # The worker exits but its parent (here, this test) has not reaped
@@ -556,7 +557,7 @@ else:
     when true:
       test "the release decision, scripted":
         proc drive(probes: seq[int]; stepMillis = 100'i64):
-            tuple[at: int, step: ReleaseStep, warned: int] =
+            tuple[at: int; step: ReleaseStep; warned: int] =
           var state = initReleaseState()
           var now = 0'i64
           for i, probe in probes:
@@ -591,14 +592,14 @@ else:
         var script = @[1, 0, 0, 0]
         discard probeUntilFree(
           probe = proc (): int =
-            result = script[0]
-            script.delete(0),
+          result = script[0]
+          script.delete(0),
           workerGone = proc (): int = 0,
           warn = proc (message: string) = discard,
           clock = proc (): int64 = clock,
           pause = proc (millis: int) =
-            pauses.add(millis)
-            clock += int64(millis))
+          pauses.add(millis)
+          clock += int64(millis))
         check pauses == @[100, 100, 100, 100]
 
       test "the lease is the build's only from the first held probe":
@@ -611,9 +612,9 @@ else:
         var clock = 0'i64
         discard probeUntilFree(
           probe = proc (): int =
-            inc probes
-            result = script[0]
-            script.delete(0),
+          inc probes
+          result = script[0]
+          script.delete(0),
           workerGone = proc (): int = 0,
           warn = proc (message: string) = discard,
           onHeld = proc () = heldAt.add(probes),
@@ -625,8 +626,8 @@ else:
         heldAt = @[]
         discard probeUntilFree(
           probe = proc (): int =
-            result = script[0]
-            script.delete(0),
+          result = script[0]
+          script.delete(0),
           workerGone = proc (): int = 0,
           warn = proc (message: string) = discard,
           onHeld = proc () = heldAt.add(0),
@@ -640,14 +641,14 @@ else:
         # gives up, so the watcher must never say `held` without it.
         var gate = HeldGate()
         gate.lockSeen = true
-        check not gate.sayHeld()        # held probe, no confirmation
+        check not gate.sayHeld() # held probe, no confirmation
         check not gate.sayHeld()
         gate.confirmed = true
-        check gate.sayHeld()            # the confirmation completes it
-        check not gate.sayHeld()        # and only once
+        check gate.sayHeld() # the confirmation completes it
+        check not gate.sayHeld() # and only once
         var other = HeldGate()
         other.confirmed = true
-        check not other.sayHeld()       # confirmed, lock not yet seen
+        check not other.sayHeld() # confirmed, lock not yet seen
         other.lockSeen = true
         check other.sayHeld()
         check not other.sayHeld()
@@ -658,8 +659,8 @@ else:
         var warnings: seq[string] = @[]
         let how = probeUntilFree(
           probe = proc (): int =
-            result = script[0]
-            script.delete(0),
+          result = script[0]
+          script.delete(0),
           workerGone = proc (): int = 0,
           warn = proc (message: string) = warnings.add(message),
           clock = proc (): int64 = clock,
@@ -672,8 +673,8 @@ else:
         var calls = 0
         let unknown = probeUntilFree(
           probe = proc (): int =
-            inc calls
-            if calls <= 400: -1 else: 0,
+          inc calls
+          if calls <= 400: -1 else: 0,
           workerGone = proc (): int = 0,
           warn = proc (message: string) = warnings.add(message),
           clock = proc (): int64 = clock,
@@ -686,8 +687,8 @@ else:
         clock = 0
         script = @[0, 0, 0]
         check probeUntilFree(probe = proc (): int =
-            result = script[0]
-            script.delete(0),
+          result = script[0]
+          script.delete(0),
           workerGone = proc (): int = -1,
           warn = proc (message: string) = discard,
           clock = proc (): int64 = clock,
@@ -998,9 +999,9 @@ else:
         var calls = 0
         let found = findRequester(getCurrentProcessId(),
           clock = proc (): MonoTime =
-            inc calls
-            if calls == 1: start
-            else: start + initDuration(milliseconds = RequesterLookupMillis + 1))
+          inc calls
+          if calls == 1: start
+          else: start + initDuration(milliseconds = RequesterLookupMillis + 1))
         check found.pid == 0
         check found.how == "no client process found within " &
           $RequesterLookupMillis & " ms"
@@ -1076,14 +1077,14 @@ else:
       CredentialOps(
         euid: proc (): int = (if root: 0 else: 1000),
         setGroups: proc (groups: seq[int]): cint =
-          calls[].add("setgroups " & groups.join(","))
-          cint(if failAt == "setgroups": -1 else: 0),
+        calls[].add("setgroups " & groups.join(","))
+        cint(if failAt == "setgroups": -1 else: 0),
         setGid: proc (gid: int): cint =
-          calls[].add("setgid " & $gid)
-          cint(if failAt == "setgid": -1 else: 0),
+        calls[].add("setgid " & $gid)
+        cint(if failAt == "setgid": -1 else: 0),
         setUid: proc (uid: int): cint =
-          calls[].add("setuid " & $uid)
-          cint(if failAt == "setuid" or (uid == 0 and not regain): -1 else: 0),
+        calls[].add("setuid " & $uid)
+        cint(if failAt == "setuid" or (uid == 0 and not regain): -1 else: 0),
         status: proc (): string = status)
 
     test "groups, then gid, then uid, then the checks":
@@ -1214,16 +1215,16 @@ else:
                     groupsOk = true): GroupOps =
       GroupOps(
         directoryGroup: proc (dir: string; gid: var int): string =
-          gid = dirGroup
-          dirProblem,
+        gid = dirGroup
+        dirProblem,
         account: proc (uid: int; n: var string; g: var int): bool =
-          n = name
-          g = primary
-          name.len > 0,
+        n = name
+        g = primary
+        name.len > 0,
         groupsOf: proc (n: string; baseGid: int;
                         found: var seq[int]): bool =
-          found = groups
-          groupsOk)
+        found = groups
+        groupsOk)
 
     const socket = "/run/runquota/runquota.sock"
 
@@ -1461,7 +1462,7 @@ else:
         preamble)
       check s.builders == "ssh-ng://b aarch64-linux"
       check s.hasMachines
-      check preamble.contents() == wire   # every byte, the credential too
+      check preamble.contents() == wire # every byte, the credential too
       # ...and it is not part of the settings object, which is logged.
       check "secret" notin $s
       preamble.wipe()
@@ -1496,7 +1497,7 @@ else:
       releasedTotal = 0
       var buffer = newSecretBuffer(release = checkingRelease)
       let chunk = repeat('s', 1000)
-      for _ in 0 ..< 200:        # 200 kB: several growths
+      for _ in 0 ..< 200: # 200 kB: several growths
         buffer.add(chunk)
       check buffer.len == 200_000
       check buffer.contents() == repeat('s', 200_000)
@@ -1508,7 +1509,7 @@ else:
       var buffer = newSecretBuffer()
       buffer.add("github.com=secret-token")
       buffer.registerForSignals()
-      buffer.add(repeat('t', 50_000))     # grows: the registration follows
+      buffer.add(repeat('t', 50_000)) # grows: the registration follows
       wipeRegisteredSecret()
       check buffer.contents() == repeat('\0', buffer.len)
       buffer.wipe()
@@ -1825,8 +1826,8 @@ else:
       # No line at all: the grant goes back at the unclaimed time.
       let quiet = waitForClaim(
         proc (waitMillis: int; line: var string): int =
-          now += waitMillis
-          0,
+        now += waitMillis
+        0,
         unclaimedMillis = 3000, extensionMillis = 300_000, clock = clock)
       check quiet.answer == 0
       check now == 3000
@@ -1834,9 +1835,9 @@ else:
       now = 0
       let claimed = waitForClaim(
         proc (waitMillis: int; line: var string): int =
-          now += 100
-          line = "claim 42\t/nix/store/x.lock"
-          1,
+        now += 100
+        line = "claim 42\t/nix/store/x.lock"
+        1,
         unclaimedMillis = 3000, extensionMillis = 300_000, clock = clock)
       check claimed.answer == 1
       check claimed.line == "claim 42\t/nix/store/x.lock"
@@ -1848,14 +1849,14 @@ else:
       var calls = 0
       let extended = waitForClaim(
         proc (waitMillis: int; line: var string): int =
-          inc calls
-          if calls > 1_000_000: return -1
-          if waitMillis < 1000:
-            now += waitMillis
-            return 0
-          now += 1000
-          line = "extend"
-          1,
+        inc calls
+        if calls > 1_000_000: return -1
+        if waitMillis < 1000:
+          now += waitMillis
+          return 0
+        now += 1000
+        line = "extend"
+        1,
         unclaimedMillis = 3000, extensionMillis = 300_000, clock = clock)
       check extended.answer == 0
       # Exactly the unclaimed time plus the extension (fails when the
@@ -1868,13 +1869,13 @@ else:
       var sent = 0
       let stopped = waitForClaim(
         proc (waitMillis: int; line: var string): int =
-          if sent < 5:
-            inc sent
-            now += 1000
-            line = "extend"
-            return 1
-          now += waitMillis
-          0,
+        if sent < 5:
+          inc sent
+          now += 1000
+          line = "extend"
+          return 1
+        now += waitMillis
+        0,
         unclaimedMillis = 3000, extensionMillis = 300_000, clock = clock)
       check stopped.answer == 0
       check now == 8000
@@ -2087,10 +2088,10 @@ else:
       let dir = createTempDir("rqstale", "")
       defer: removeDir(dir)
       let me = getCurrentProcessId()
-      writeFile(dir / ($me & "-1.sock"), "")         # live, read fails
+      writeFile(dir / ($me & "-1.sock"), "") # live, read fails
       writeFile(dir / ($me & "-1.sock.lock"), "")
-      writeFile(dir / "1-1.sock", "")                # pid 1: EPERM, live
-      writeFile(dir / "999999-1.sock", "")           # no such process
+      writeFile(dir / "1-1.sock", "") # pid 1: EPERM, live
+      writeFile(dir / "999999-1.sock", "") # no such process
       writeFile(dir / "999999-1.sock.lock", "")
       removeStaleHandoffs(dir, proc (pid: int): string = "")
       check fileExists(dir / ($me & "-1.sock"))

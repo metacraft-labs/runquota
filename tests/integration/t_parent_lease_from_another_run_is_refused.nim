@@ -46,7 +46,7 @@ when defined(posix):
       $holdSeconds], cpuMilli = 2000))
 
   proc jobserverWithParent(scene: RestartScene; value: string):
-      tuple[code: int, output: string] =
+      tuple[code: int; output: string] =
     let env = newStringTable(modeCaseSensitive)
     for key, item in scene.env.pairs: env[key] = item
     env["RUNQUOTA_PARENT_LEASE"] = value

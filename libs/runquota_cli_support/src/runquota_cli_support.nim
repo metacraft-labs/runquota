@@ -153,7 +153,7 @@ proc printAdmissionCounters(statusJson: string) =
   let hostId = parsed{"host_id"}
   echo "host_id: " &
     (if not hostId.isNil and hostId.kind == JString: hostId.getStr()
-     else: "none")
+      else: "none")
   # `$` and not `getBiggestInt`: a saturated counter is past `int64`, and
   # std/json keeps such a number as its own text, which `$` prints as is.
   echo "total_rejected: " & $parsed["total_rejected"]
@@ -227,7 +227,7 @@ proc printSessionGroups(statusJson: string) =
       " owner_uid=" & owner &
       " priority=" & group{"priority"}.getStr() &
       (if not classNode.isNil and classNode.kind == JString:
-         " class=" & classNode.getStr() else: "") &
+        " class=" & classNode.getStr() else: "") &
       " cache_deadline=" & deadline &
       " sessions=" & $group{"sessions"}.getBiggestInt() &
       " queued=" & $group{"queued_leases"}.getBiggestInt() &
@@ -364,7 +364,7 @@ proc printStatus(json: bool): int =
       if statusJson.len > 0: statusJson else: inspectionStatusJson(status)
     echo withEnforcement(daemonJson, enforcement, hostMeasurementRecord(),
       (if placementOn: memoryCapUnitJson(memoryUnits, memoryUnitPolicies)
-       else: nil))
+        else: nil))
   else:
     echo "sessions: " & $status.activeSessions
     echo "leases: " & $status.activeLeases
@@ -523,7 +523,7 @@ proc runSessionSet(args: seq[string]): int =
       (if answer.cacheDeadlinePresent:
         format(fromUnix(int64(answer.cacheDeadlineUnixMillis div 1000'u64)).utc,
           "yyyy-MM-dd'T'HH:mm:ss'Z'")
-       else: "none") & " sessions=" & $answer.sessions
+      else: "none") & " sessions=" & $answer.sessions
     0
   except RunQuotaClientError as error:
     let detail = client.lastDiagnostic.detail
@@ -727,15 +727,15 @@ proc runDaemonStop*(args: seq[string]): int =
   var everAnswered = false
   let stopped = waitUntilUnreachable(
     stillAnswers = proc(remainingMillis: int64): bool =
-      let probe = probeEndpoint(endpoint,
-        int(min(remainingMillis, int64(high(int32)))))
-      if probe == probeAnswered:
-        everAnswered = true
-      probe != probeNobodyListens,
+    let probe = probeEndpoint(endpoint,
+      int(min(remainingMillis, int64(high(int32)))))
+    if probe == probeAnswered:
+      everAnswered = true
+    probe != probeNobodyListens,
     timeoutMillis = secondsToMillis(int64(timeoutSeconds)),
     nowMillis = proc(): int64 = getMonoTime().ticks div 1_000_000,
     pause = proc(millis: int64) =
-      sleepInPieces(millis, proc(piece: int) = sleep(piece)))
+    sleepInPieces(millis, proc(piece: int) = sleep(piece)))
   if stopped:
     echo "runquotad (pid " & $answer.daemonProcessId & ") has stopped"
     return 0
@@ -1218,7 +1218,7 @@ proc runDebugAcquire(args: seq[string]): int =
       let run = runInsideBridge(jobserver, "runquota acquire", versionString(),
         label, statsKey, slots, slots, explicitWidth = false, verbose = false,
         # In this process's group, as `runquota run` keeps its command: the
-        # terminal's interrupt then reaches the command itself.
+          # terminal's interrupt then reaches the command itself.
         proc (width: int): CommandSpec =
           commandSpec(command, createProcessGroup = false))
       if run.ran:
@@ -1355,7 +1355,7 @@ proc runDebugAcquire(args: seq[string]): int =
         stderr.writeLine("runquota acquire: " & parentVar & "=" &
           $parent.get() & " cannot be used (" & refusal.msg & ")" &
           (if toBridge: "; joining the jobserver bridge"
-           else: "; taking a host lease"))
+            else: "; taking a host lease"))
         when defined(posix):
           if toBridge:
             session.closeSession()
@@ -1835,6 +1835,9 @@ proc runThinApp*(programName: string): int =
         # `fleet ship`: the shipper a timer runs (`fleet_ship`).
         if args.len >= 2 and args[1] == "ship":
           return runFleetShip(args[2 .. ^1])
+        # `fleet share on|off`: the caller's own consent (`fleet_ship`).
+        if args.len >= 2 and args[1] == "share":
+          return runFleetShare(args[2 .. ^1])
         # Shipping to the fleet store, the host's half: whether this host
         # ships, the journal's cursor and backlog, the shipper's backoff and
         # the rows pruned before export (`fleet` of `observations --json`).

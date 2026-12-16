@@ -129,7 +129,7 @@ proc runHonestRole(socketPath: string) =
       startedAtUnixMillis = execution.startedAt,
       finishedAtUnixMillis = execution.finishedAt,
       finish =
-        if execution.completion.exited and execution.completion.exitCode > 0:
+      if execution.completion.exited and execution.completion.exitCode > 0:
           failed(uint32(execution.completion.exitCode))
         else:
           succeeded(),
@@ -412,9 +412,9 @@ proc startDaemon(socketPath, dbPath, identityFile: string): DaemonHandle =
   let process = startProcess(daemonPath(),
     args = @["--socket", socketPath, "--observation-db", dbPath,
             # Capture is named explicitly (on by default; this
-            # test does not lean on the default); this test reads what it records.
-            "--measurement", "capture=on",
-            "--host-identity-file", identityFile] &
+              # test does not lean on the default); this test reads what it records.
+    "--measurement", "capture=on",
+    "--host-identity-file", identityFile] &
       pinnedCpuPressureArgs(identityFile.parentDir),
     options = {poStdErrToStdOut})
   for _ in 0 ..< 400:

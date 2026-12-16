@@ -854,8 +854,10 @@ suite "ambient_load_attribution":
       " written=", ambientSamplesWritten(), " stale=", ambientReadingsStale(),
       " discontinuous=", ambientReadingsDiscontinuous(),
       " unavailable=", ambientReadingsUnavailable(),
-      " collided=", ambientSamplesCollided(), " dropped=", ambientSamplesDropped(),
-      " failures=", ambientSampleFailures(), " withoutLease=", ambientTicksWithoutLease()
+      " collided=", ambientSamplesCollided(), " dropped=",
+          ambientSamplesDropped(),
+      " failures=", ambientSampleFailures(), " withoutLease=",
+          ambientTicksWithoutLease()
     echo "  m11 mem timing: hostReads=", timing.hostReads,
       " hostReadTotalNs=", timing.hostReadNanos,
       " hostReadMaxNs=", timing.maxHostReadNanos,
@@ -924,7 +926,8 @@ suite "ambient_load_attribution":
       "GB known=", (float(knownBytes) / 1e9).formatFloat(ffDecimal, 3),
       "GB ratio=", (measured / float(knownBytes)).formatFloat(ffDecimal, 3),
       " pooledRatio=", (pooled / float(knownBytes)).formatFloat(ffDecimal, 3),
-      " cycles=", positive, "/", paired.len, " above 0.3x (reported, not gated)",
+      " cycles=", positive, "/", paired.len,
+          " above 0.3x (reported, not gated)",
       " samples=", emptyRows.len, "/", fullRows.len
     # THE ONE HOST-MEASURED ASSERTION IN THIS ARM, and -- like the CPU
     # arm's -- a claim about LIVENESS and not about tracking: a real kernel
@@ -981,7 +984,7 @@ suite "ambient_load_attribution":
     # only writer and the rows are unambiguous.
     let daemon = startProcess(daemonBinary,
       # `--no-write-stats` says "not enabled" explicitly, whatever the
-      # default: a capturing daemon here would open the HOST-WIDE store.
+        # default: a capturing daemon here would open the HOST-WIDE store.
       args = @["--socket", socketPath, "--cpu-milli", "64000",
                "--memory-bytes", "68719476736", "--no-write-stats"] &
              pinnedCpuPressureArgs(dir),
@@ -1201,9 +1204,9 @@ suite "ambient_load_attribution":
       args = @["--socket", socketPath, "--observation-db", dbPath,
                "--host-identity-file", dir / "host-id",
                # Capture is named explicitly (on by default; this
-               # test does not lean on the default); this test reads what it records.
-               "--measurement", "capture=on",
-               "--ambient-sample-interval-millis", $cadenceMillis] &
+                 # test does not lean on the default); this test reads what it records.
+      "--measurement", "capture=on",
+      "--ambient-sample-interval-millis", $cadenceMillis] &
              pinnedCpuPressureArgs(dir),
       options = {poStdErrToStdOut})
     var startupLines: seq[string] = @[]
@@ -1476,9 +1479,9 @@ suite "ambient_load_attribution":
         args = @["--socket", socketPath, "--observation-db", dbPath,
                  "--host-identity-file", root / "host-id",
                  # Capture is named explicitly (on by default; this
-                 # test does not lean on the default); this test reads what it records.
-                 "--measurement", "capture=on",
-                 "--ambient-sample-interval-millis", $cadenceMillis] &
+                   # test does not lean on the default); this test reads what it records.
+        "--measurement", "capture=on",
+        "--ambient-sample-interval-millis", $cadenceMillis] &
                pinnedCpuPressureArgs(root),
         options = {poStdErrToStdOut})
       # The three startup lines, so the daemon is past initialisation and

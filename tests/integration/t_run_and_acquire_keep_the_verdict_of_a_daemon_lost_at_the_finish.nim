@@ -105,7 +105,7 @@ when defined(posix):
     result.process = startProcess(cliPath(), env = daemon.env,
       args = @verbArgs & @["--", "sh", "-c", script],
       # Explicitly empty: `startProcess`'s default merges stderr into
-      # stdout, and where the notice goes is part of the contract.
+        # stdout, and where the notice goes is part of the contract.
       options = {})
 
   proc release(launched: Launched) =
@@ -197,5 +197,6 @@ else:
   # case carrying its capability record instead.
   import ../support/reasoned_skip
   platformUnavailable(
-    "t_run_and_acquire_keep_the_verdict_of_a_daemon_lost_at_the_finish", "POSIX",
+    "t_run_and_acquire_keep_the_verdict_of_a_daemon_lost_at_the_finish",
+    "POSIX",
     "not ported: it SIGKILLs a private runquotad on a Unix-domain socket so the socket closes under its clients (private_daemon_fixture); the Windows named-pipe daemon has its own fixture (windows_daemon_fixture) and this file has no cases on it")

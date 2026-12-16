@@ -303,7 +303,8 @@ suite "stats_table_cache_control":
       for _ in 0 ..< 400:
         table.close()
         table = openPublishedTable()
-        if table.available and table.lookupEstimate(CacheKey, estimate) == stlHit and
+        if table.available and
+            table.lookupEstimate(CacheKey, estimate) == stlHit and
             estimate.knowledge == statsTableKnown:
           resident = true
           break

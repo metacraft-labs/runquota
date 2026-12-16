@@ -553,37 +553,39 @@ when defined(windows):
     ## two apart.
 
   proc createJobObjectW(
-    lpJobAttributes: pointer, lpName: WideCString
+    lpJobAttributes: pointer; lpName: WideCString
   ): Handle {.stdcall, dynlib: "kernel32.dll", importc: "CreateJobObjectW".}
 
   proc setInformationJobObject(
-    hJob: Handle, JobObjectInformationClass: int32,
-    lpJobObjectInformation: pointer, cbJobObjectInformationLength: int32
-  ): WINBOOL {.stdcall, dynlib: "kernel32.dll", importc: "SetInformationJobObject".}
+    hJob: Handle; JobObjectInformationClass: int32;
+    lpJobObjectInformation: pointer; cbJobObjectInformationLength: int32
+  ): WINBOOL {.stdcall, dynlib: "kernel32.dll",
+      importc: "SetInformationJobObject".}
 
   proc queryInformationJobObject(
-    hJob: Handle, JobObjectInformationClass: int32,
-    lpJobObjectInformation: pointer, cbJobObjectInformationLength: int32,
+    hJob: Handle; JobObjectInformationClass: int32;
+    lpJobObjectInformation: pointer; cbJobObjectInformationLength: int32;
     lpReturnLength: ptr int32
-  ): WINBOOL {.stdcall, dynlib: "kernel32.dll", importc: "QueryInformationJobObject".}
+  ): WINBOOL {.stdcall, dynlib: "kernel32.dll",
+      importc: "QueryInformationJobObject".}
 
   proc terminateJobObject(
-    hJob: Handle, uExitCode: uint32
+    hJob: Handle; uExitCode: uint32
   ): WINBOOL {.stdcall, dynlib: "kernel32.dll", importc: "TerminateJobObject".}
 
   proc setPriorityClass(
-    hProcess: Handle, dwPriorityClass: uint32
+    hProcess: Handle; dwPriorityClass: uint32
   ): WINBOOL {.stdcall, dynlib: "kernel32.dll", importc: "SetPriorityClass".}
 
   proc initializeProcThreadAttributeList(
-    lpAttributeList: pointer, dwAttributeCount: int32, dwFlags: int32,
+    lpAttributeList: pointer; dwAttributeCount: int32; dwFlags: int32;
     lpSize: ptr csize_t
   ): WINBOOL {.stdcall, dynlib: "kernel32.dll",
     importc: "InitializeProcThreadAttributeList".}
 
   proc updateProcThreadAttribute(
-    lpAttributeList: pointer, dwFlags: int32, attribute: uint,
-    lpValue: pointer, cbSize: csize_t, lpPreviousValue: pointer,
+    lpAttributeList: pointer; dwFlags: int32; attribute: uint;
+    lpValue: pointer; cbSize: csize_t; lpPreviousValue: pointer;
     lpReturnSize: ptr csize_t
   ): WINBOOL {.stdcall, dynlib: "kernel32.dll",
     importc: "UpdateProcThreadAttribute".}
@@ -594,32 +596,32 @@ when defined(windows):
     importc: "DeleteProcThreadAttributeList".}
 
   proc createProcessExW(
-    lpApplicationName: WideCString, lpCommandLine: WideCString,
-    lpProcessAttributes, lpThreadAttributes: pointer,
-    bInheritHandles: WINBOOL, dwCreationFlags: int32,
-    lpEnvironment: WideCString, lpCurrentDirectory: WideCString,
-    lpStartupInfo: pointer, lpProcessInformation: var PROCESS_INFORMATION
+    lpApplicationName: WideCString; lpCommandLine: WideCString;
+    lpProcessAttributes, lpThreadAttributes: pointer;
+    bInheritHandles: WINBOOL; dwCreationFlags: int32;
+    lpEnvironment: WideCString; lpCurrentDirectory: WideCString;
+    lpStartupInfo: pointer; lpProcessInformation: var PROCESS_INFORMATION
   ): WINBOOL {.stdcall, dynlib: "kernel32.dll", importc: "CreateProcessW".}
     ## The same `CreateProcessW` entry point `winlean.createProcessW` already
     ## binds, redeclared to take a `pointer` for `lpStartupInfo` so it can be
     ## a `StartupInfoExW`'s address instead of a plain `STARTUPINFO`'s.
 
   proc createIoCompletionPort(
-    fileHandle: Handle, existingCompletionPort: Handle,
-    completionKey: uint, numberOfConcurrentThreads: int32
+    fileHandle: Handle; existingCompletionPort: Handle;
+    completionKey: uint; numberOfConcurrentThreads: int32
   ): Handle {.stdcall, dynlib: "kernel32.dll",
     importc: "CreateIoCompletionPort".}
 
   proc getQueuedCompletionStatus(
-    completionPort: Handle, lpNumberOfBytesTransferred: ptr uint32,
-    lpCompletionKey: ptr uint, lpOverlapped: ptr pointer,
+    completionPort: Handle; lpNumberOfBytesTransferred: ptr uint32;
+    lpCompletionKey: ptr uint; lpOverlapped: ptr pointer;
     dwMilliseconds: int32
   ): WINBOOL {.stdcall, dynlib: "kernel32.dll",
     importc: "GetQueuedCompletionStatus".}
 
   proc postQueuedCompletionStatus(
-    completionPort: Handle, bytesTransferred: uint32,
-    completionKey: uint, overlapped: pointer
+    completionPort: Handle; bytesTransferred: uint32;
+    completionKey: uint; overlapped: pointer
   ): WINBOOL {.stdcall, dynlib: "kernel32.dll",
     importc: "PostQueuedCompletionStatus".}
 
@@ -1018,7 +1020,8 @@ const windowsCancelledExitCode* = 1'u32
   ## recognise it rather than restate the number.
 
 proc commandSpec*(argv: openArray[string]; cwd = ""; env: openArray[string] = [];
-                  stdoutLimit = DefaultOutputLimit; stderrLimit = DefaultOutputLimit;
+                  stdoutLimit = DefaultOutputLimit;
+                      stderrLimit = DefaultOutputLimit;
                   createProcessGroup = true; inheritEnv = true;
                   stdio = captureStdio;
                   unsetEnv: openArray[string] = []): CommandSpec =
@@ -1443,9 +1446,11 @@ when defined(posix):
           child.ioTotals = ioTotalsFromRusage(usage)
 
   proc buildCompletion(child: LaunchedProcess; status: cint; elapsedMillis: uint64;
-                       stdoutText, stderrText: string; stdoutBytes, stderrBytes: uint64;
+                       stdoutText, stderrText: string; stdoutBytes,
+                           stderrBytes: uint64;
                        timedOut: bool; peakResidentMemoryBytes: uint64;
-                       processCount: uint32; telemetrySource: string): ProcessCompletion =
+                       processCount: uint32;
+                           telemetrySource: string): ProcessCompletion =
     result = ProcessCompletion(
       processId: uint64(child.pid),
       processGroupId: uint64(child.processGroupId),
@@ -1991,25 +1996,25 @@ when defined(windows):
         backend: backendProfile(),
         fallbackNice: spec.placementFallbackNice,
         # The cap is in force when the tree is in its Job Object and, in
-        # kill mode, the watcher that terminates the job at the cap runs.
-        memoryCapApplied: memoryCapMeasuring and
-          (spec.memoryCapBytes == 0 or spec.memoryCapAction != mcaKill or
-           memoryCapThread != 0'u64),
-        memoryCapProblem:
-          (if not (spec.memoryCapBytes > 0 or spec.memoryCapMeasure): ""
-           elif job == 0: "the tree is in no Job Object"
-           elif spec.memoryCapBytes > 0 and spec.memoryCapAction == mcaKill and
-               memoryCapThread == 0'u64:
-             "the watcher that terminates the job at the cap did not start"
-           else: "")
-      ),
+          # kill mode, the watcher that terminates the job at the cap runs.
+      memoryCapApplied: memoryCapMeasuring and
+        (spec.memoryCapBytes == 0 or spec.memoryCapAction != mcaKill or
+         memoryCapThread != 0'u64),
+      memoryCapProblem:
+        (if not (spec.memoryCapBytes > 0 or spec.memoryCapMeasure): ""
+          elif job == 0: "the tree is in no Job Object"
+          elif spec.memoryCapBytes > 0 and spec.memoryCapAction == mcaKill and
+              memoryCapThread == 0'u64:
+            "the watcher that terminates the job at the cap did not start"
+          else: "")
+    ),
       winStdoutClosed: spec.stdio == inheritStdio,
       winStderrClosed: spec.stdio == inheritStdio,
       winProcessHandle: uint64(created.procInfo.hProcess),
       winStdoutHandle: (if spec.stdio == inheritStdio: 0'u64
-                        else: uint64(stdoutRead)),
+      else: uint64(stdoutRead)),
       winStderrHandle: (if spec.stdio == inheritStdio: 0'u64
-                        else: uint64(stderrRead)),
+      else: uint64(stderrRead)),
       winJobHandle: uint64(job),
       winMemoryCapThread: memoryCapThread,
       winMemoryCapState: memoryCapState,
@@ -2599,7 +2604,7 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
         else:
           memoryCap.problem = "the macOS tree tracker could not be armed: " &
             (if memoryCap.tracker.problem.len > 0: memoryCap.tracker.problem
-             else: "the root could not be read")
+              else: "the root could not be read")
           close(memoryCap.tracker)
     var sampler = initCpuProfileSampler()
     if profiles or sizingData or ioSeries:
@@ -2644,16 +2649,16 @@ proc launchProcess*(spec: CommandSpec): LaunchedProcess =
         qosTier: qosTierWanted,
         spawnedByClone3: spawnedByClone3,
         # macOS arms its own tracker; Linux's cap is the cgroup leaf.
-        memoryCapApplied:
-          (when defined(macosx): memoryCap.applied else: memoryCapApplied),
-        memoryCapProblem:
-          (when defined(macosx): memoryCap.problem
-           elif defined(linux):
-             (if memoryStageProblem.len == 0: memoryCapProblem
+      memoryCapApplied:
+        (when defined(macosx): memoryCap.applied else: memoryCapApplied),
+      memoryCapProblem:
+        (when defined(macosx): memoryCap.problem
+          elif defined(linux):
+            (if memoryStageProblem.len == 0: memoryCapProblem
               elif memoryCapProblem.len == 0: memoryStageProblem
               else: memoryStageProblem & "; " & memoryCapProblem)
-           else: memoryCapProblem)
-      ),
+          else: memoryCapProblem)
+    ),
       cgroupTarget: placedTarget,
       memoryCap: memoryCap,
       memoryCapBytes: spec.memoryCapBytes,
@@ -2736,7 +2741,8 @@ when defined(linux):
     completion.capReached = verdict.capReached
     completion.oomKilledOutsideCap = verdict.oomKilledOutsideCap
 
-proc buildCompletion(child: LaunchedProcess; timedOut: bool): ProcessCompletion =
+proc buildCompletion(child: LaunchedProcess;
+    timedOut: bool): ProcessCompletion =
   when defined(posix):
     result = buildCompletion(
       child,
@@ -2779,7 +2785,8 @@ proc buildCompletion(child: LaunchedProcess; timedOut: bool): ProcessCompletion 
       stderr: child.stderrText,
       stdoutBytes: child.stdoutBytes,
       stderrBytes: child.stderrBytes,
-      elapsedMillis: uint64(max(0, int((epochTime() - child.startedSeconds) * 1000.0))),
+      elapsedMillis: uint64(max(0, int((epochTime() - child.startedSeconds) *
+          1000.0))),
       peakResidentMemoryBytes: child.peakResidentMemoryBytes,
       processCount: child.processCount,
       telemetrySource: child.telemetrySource
@@ -3174,8 +3181,8 @@ when defined(posix):
       ## `takeGroupSignal`).
       pid*: Pid
       lifeline: cint ## the write end this process holds; -1 when none
-      witness: cint  ## the read end of the guard's reports; -1 when none
-      reported: array[64, bool]    ## a report of the signal is held
+      witness: cint ## the read end of the guard's reports; -1 when none
+      reported: array[64, bool] ## a report of the signal is held
       reportedAt: array[64, MonoTime] ## when it was read
 
   when defined(linux):
@@ -3689,7 +3696,8 @@ proc nextWaitMillis*(child: LaunchedProcess; timeout: int): int =
         result.consider((max(child.memoryCap.lastReadingSeconds,
           child.startedSeconds) + MemoryCapIntervalSeconds - now) * 1000.0)
 
-proc waitForCompletion*(child: var LaunchedProcess; timeout = -1): ProcessCompletion =
+proc waitForCompletion*(child: var LaunchedProcess;
+    timeout = -1): ProcessCompletion =
   when defined(posix):
     var timedOut = false
 
@@ -3860,7 +3868,8 @@ proc waitForExit*(child: var LaunchedProcess; timeout = -1): int =
   else:
     -1
 
-proc cancelAndWait*(child: var LaunchedProcess; timeout = 3000): ProcessCompletion =
+proc cancelAndWait*(child: var LaunchedProcess;
+    timeout = 3000): ProcessCompletion =
   child.terminate()
   child.waitForCompletion(timeout)
 

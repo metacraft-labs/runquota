@@ -367,7 +367,8 @@ else:
     ("stats-top.json", "stats top --all-users --json"),
     ("sizing-export.ndjson", "observations export --format sizing --project " &
       Project & " --all-users --redact none"),
-    ("profile-wide.json", "profile --project " & Project & " --all-users --json"),
+    ("profile-wide.json", "profile --project " & Project &
+        " --all-users --json"),
     ("profile-own.json", "profile --project " & Project & " --json"),
     ("sizing-wide.json", "sizing --project " & Project &
       " --cpus 1 --all-users --json"),
@@ -639,11 +640,11 @@ else:
           toolDir & "/runquotad --socket " & socketPath &
             " --observation-db " & dbPath &
             # Capture is off by default; the rows under test are captured.
-            " --measurement capture=on" &
-            " --host-identity-file " & rv & "/state/host-id" &
-            " " & quoteShell(pressureArgs[0]) & " " &
-            quoteShell(pressureArgs[1]) &
-            " > " & rv & "/daemon.log 2>&1 &",
+          " --measurement capture=on" &
+          " --host-identity-file " & rv & "/state/host-id" &
+          " " & quoteShell(pressureArgs[0]) & " " &
+          quoteShell(pressureArgs[1]) &
+          " > " & rv & "/daemon.log 2>&1 &",
           "pid=$!",
           "export RUNQUOTA_SOCKET=" & quoteShell(socketPath),
           "export RUNQUOTA_STRICT=1",
@@ -711,7 +712,7 @@ else:
           writeFile(aHeldScript, script(
             "id -u > " & aDir & "/uid",
             # A's own view, read while its lease is held: the A1 control,
-            # and where this test learns A's session id for `explain`.
+              # and where this test learns A's session id for `explain`.
             cli & " sessions --json > " & aDir & "/sessions.json 2> " &
               aDir & "/sessions.err || true",
             cli & " leases --json > " & aDir & "/leases.json 2> " &
@@ -782,7 +783,7 @@ else:
           var bHeldLines = @[
             "id -u > " & bDir & "/uid",
             # Pressure reports are one-way frames on the run's own
-            # connection; give the daemon time to fold B's in.
+              # connection; give the daemon time to fold B's in.
             sleepTool & " 1"]
           bHeldLines.add(queryLines(cli, bDir, aSessionFile))
           bHeldLines.add(@[
@@ -800,13 +801,14 @@ else:
             "  " & finishedLeaseCommand(cli, "rqpr-b-done", BDoneKey),
             "  echo \"acquire_exit=$?\"",
             # Both finished rows must have landed before the queries run, or
-            # an empty answer could be timing, not scoping. The RANKING is
-            # the one widened read that may name A's key, so it is the wait.
+              # an empty answer could be timing, not scoping. The RANKING is
+              # the one widened read that may name A's key, so it is the wait.
             "  j=0",
             "  while [ $j -lt 300 ]; do",
             "    " & cli & " stats top --all-users --json > " & bDir &
               "/top-wait.json 2>/dev/null || true",
-            "    if grep -q -F " & ADoneKey & " " & bDir & "/top-wait.json && " &
+            "    if grep -q -F " & ADoneKey & " " & bDir &
+                "/top-wait.json && " &
               "grep -q -F " & BDoneKey & " " & bDir & "/top-wait.json; then",
             "      break",
             "    fi",
@@ -841,14 +843,14 @@ else:
 
           # ----- S: stats rows ------------------------------------------
           let bExport = readJson(bDir / "stats-export.json")
-          check strOf(bExport, "scope_applied") == "owner-uid"     # S1
-          check intOf(bExport, "owner_uid") == bUid                # S1
+          check strOf(bExport, "scope_applied") == "owner-uid" # S1
+          check intOf(bExport, "owner_uid") == bUid # S1
           let bRows = elemsOf(bExport, "rows")
-          for row in bRows:                                         # S2
+          for row in bRows: # S2
             check intOf(row, "owner_uid") == bUid
             check strOf(row, "command_stats_id") != ADoneKey
-          check ADoneKey notin rawText(bDir / "stats-export.json")  # S2
-          var bOwnRow = false                                       # S3
+          check ADoneKey notin rawText(bDir / "stats-export.json") # S2
+          var bOwnRow = false # S3
           for row in bRows:
             if strOf(row, "command_stats_id") == BDoneKey and
                 row.hasKey("duration_millis") and
@@ -856,12 +858,12 @@ else:
               bOwnRow = true
           check bOwnRow
 
-          let bExportA = readJson(bDir / "stats-export-a.json")     # S4
+          let bExportA = readJson(bDir / "stats-export-a.json") # S4
           check bExportA.kind == JObject
           check strOf(bExportA, "scope_applied") == "owner-uid"
           check elemsOf(bExportA, "rows").len == 0
 
-          let bTop = readJson(bDir / "stats-top.json")              # S5
+          let bTop = readJson(bDir / "stats-top.json") # S5
           check strOf(bTop, "scope_applied") == "host"
           var aRanked = false
           for profile in elemsOf(bTop, "profiles"):
@@ -873,13 +875,13 @@ else:
 
           # ----- Z: sizing ----------------------------------------------
           let bSizing = readNdjson(bDir / "sizing-export.ndjson")
-          let bHeader = sizingHeader(bSizing)                       # Z1
+          let bHeader = sizingHeader(bSizing) # Z1
           check bHeader.kind == JObject
           if bHeader.kind == JObject:
             check strOf(bHeader{"query"}, "scope") == "owner"
           let bSizingKeys = exportedExecutionKeys(bSizing)
-          check ADoneKey notin bSizingKeys                          # Z1
-          check BDoneKey in bSizingKeys                             # Z2
+          check ADoneKey notin bSizingKeys # Z1
+          check BDoneKey in bSizingKeys # Z2
 
           # F1: A FLEET EXPORT IS A HOST ADMINISTRATOR'S ONLY. B is refused
           # as denied; the admin control (below) gets past the check and is
@@ -887,7 +889,7 @@ else:
           # `handleFleetRequest` gives B the admin's answer.
           check "only a host administrator may export" in
             rawText(bDir / "export.txt.err")
-          let profileWide = readJson(bDir / "profile-wide.json")    # Z3
+          let profileWide = readJson(bDir / "profile-wide.json") # Z3
           let profileOwn = readJson(bDir / "profile-own.json")
           check strOf(profileWide, "scope") == "host"
           check strOf(profileOwn, "scope") == "owner"
@@ -902,7 +904,7 @@ else:
 
           # ----- I: inspection ------------------------------------------
           let bSessions = elemsOf(readJson(bDir / "sessions.json"), "sessions")
-          check bSessions.anyIt(it.isOtherOwner)                    # I1
+          check bSessions.anyIt(it.isOtherOwner) # I1
           for session in bSessions:
             if session.isOtherOwner:
               check session.len == 1
@@ -912,7 +914,7 @@ else:
           check AGroup notin rawText(bDir / "sessions.json")
 
           let bLeases = elemsOf(readJson(bDir / "leases.json"), "leases")
-          check bLeases.anyIt(it.isOtherOwner)                      # I2
+          check bLeases.anyIt(it.isOtherOwner) # I2
           for lease in bLeases:
             if lease.isOtherOwner:
               check intOf(lease, "id") > 0
@@ -926,13 +928,13 @@ else:
             intOf(it, "session_id") > 0)
 
           let bExplain = elemsOf(readJson(bDir / "explain-a.json"), "leases")
-          check bExplain.len >= 1                                   # I3
+          check bExplain.len >= 1 # I3
           for lease in bExplain:
             check lease.isOtherOwner
             check not lease.hasKey("session_id")
           check AHeldKey notin rawText(bDir / "explain-a.json")
 
-          let bStatus = readJson(bDir / "status.json")              # I4
+          let bStatus = readJson(bDir / "status.json") # I4
           check bStatus.kind == JObject
           let bGroups = elemsOf(bStatus, "session_groups")
           check bGroups.anyIt(it.isOtherOwner)
@@ -1017,10 +1019,10 @@ else:
           let adminDone = waitForFile(adminDir / "done", 120, daemon)
           if not adminDone and fileExists(daemonLog): echo readFile(daemonLog)
           requireUnwinding(adminDone, "the administrator's queries never ran")
-          check uidIn(adminDir / "uid") == daemonUid               # U
+          check uidIn(adminDir / "uid") == daemonUid # U
 
           let adminExport = readJson(adminDir / "stats-export.json")
-          check strOf(adminExport, "scope_applied") == "host"       # C1
+          check strOf(adminExport, "scope_applied") == "host" # C1
           check elemsOf(adminExport, "rows").anyIt(
             strOf(it, "command_stats_id") == ADoneKey and
             intOf(it, "owner_uid") == aUid)
@@ -1032,7 +1034,7 @@ else:
             check strOf(adminHeader{"query"}, "scope") == "host"
           check ADoneKey in exportedExecutionKeys(adminSizing)
 
-          let adminLeases =                                         # C3
+          let adminLeases = # C3
             elemsOf(readJson(adminDir / "leases.json"), "leases")
           check not adminLeases.anyIt(it.isOtherOwner)
           check adminLeases.anyIt(strOf(it, "command_stats_id") == AHeldKey and
@@ -1046,7 +1048,7 @@ else:
           let adminExportErr = rawText(adminDir / "export.txt.err")
           check "does not ship to the fleet store" in adminExportErr
           check "only a host administrator" notin adminExportErr
-          check elemsOf(readJson(adminDir / "estimates.json"),     # C4
+          check elemsOf(readJson(adminDir / "estimates.json"), # C4
             "estimates").anyIt(strOf(it, "scope") == "session:" & ASession and
             strOf(it, "command_stats_id") == ATaughtKey)
           check elemsOf(readJson(adminDir / "topology.json"), "pools").anyIt(

@@ -86,7 +86,8 @@ when defined(linux):
 const MiB = 1'u64 shl 20
 
 when defined(linux):
-  var MAP_ANONYMOUS_FLAG {.importc: "MAP_ANONYMOUS", header: "<sys/mman.h>".}: cint
+  var MAP_ANONYMOUS_FLAG {.importc: "MAP_ANONYMOUS",
+      header: "<sys/mman.h>".}: cint
 
   proc allocateAndTouch(mib: int): bool =
     ## Anonymous memory the kernel must charge: every page written.
@@ -443,15 +444,18 @@ suite "memory cap rules":
       check preloadFileSet(dir / "set")
 
   test "the capability record's memory entry":
-    let root = CgroupRoot(state: crsDefault, path: "/sys/fs/cgroup/u/runquota.slice")
+    let root = CgroupRoot(state: crsDefault,
+        path: "/sys/fs/cgroup/u/runquota.slice")
     proc memoryEntry(record: EnforcementRecord): EnforcementEntry =
       for item in record.entries:
         if item.mechanism == emMemoryCap:
           return item
     let available = MemoryProbe(available: true)
-    check memoryEntry(enforcementRecordFor("linux", root, "", memory = available,
+    check memoryEntry(enforcementRecordFor("linux", root, "",
+      memory = available,
       memoryCapMode = mcmKill)).level == elEnforced
-    check memoryEntry(enforcementRecordFor("linux", root, "", memory = available,
+    check memoryEntry(enforcementRecordFor("linux", root, "",
+      memory = available,
       memoryCapMode = mcmAdvisory)).level == elDegraded
     let off = memoryEntry(enforcementRecordFor("linux", root, "",
       memory = available))
@@ -647,8 +651,8 @@ when defined(linux):
         spec.cgroupPriority = GroupPrioritySource(
           read: proc (context: pointer; priority: var SessionPriority): bool {.
               nimcall, gcsafe, raises: [].} =
-            priority = sessionPriorityHigh
-            true)
+          priority = sessionPriorityHigh
+          true)
         var child = launchProcess(spec)
         let info = child.info
         let completion = child.waitForCompletion(60_000)
@@ -821,23 +825,25 @@ when defined(linux):
             restoreLauncherPreload()
         checkpoint "controller-root: " & rootOnly.stdout
         check info.cgroupPath.extractFilename == SharedLeafName
-        check "leaf=0" in rootOnly.stdout   # no memory files in the leaf
-        check "group=1" in rootOnly.stdout  # the group directory has them
+        check "leaf=0" in rootOnly.stdout # no memory files in the leaf
+        check "group=1" in rootOnly.stdout # the group directory has them
         check "below=" in rootOnly.stdout
         check "memory" notin rootOnly.stdout.split("below=")[^1]
         check not info.memoryCapApplied
         check not rootOnly.memoryCapMeasured
         let controller = staged("controller", info, leafMax)
         check info.cgroupPath.extractFilename == SharedLeafName
-        check leafMax == "max"      # the memory files exist: controller on
+        check leafMax == "max" # the memory files exist: controller on
         # Every stage spawns by `clone3`, as every placed tree does, so the
         # stages differ only by the cap's own steps.
-        check info.spawnedByClone3 == not hostPreload and not info.memoryCapApplied
+        check info.spawnedByClone3 == not hostPreload and
+            not info.memoryCapApplied
         check not controller.memoryCapMeasured
         let leaf = staged("leaf", info, leafMax)
         check info.cgroupPath.extractFilename.startsWith(CapLeafPrefix)
         check leafMax == "max"
-        check info.spawnedByClone3 == not hostPreload and not info.memoryCapApplied
+        check info.spawnedByClone3 == not hostPreload and
+            not info.memoryCapApplied
         check not leaf.memoryCapMeasured
         let limits = staged("limits", info, leafMax)
         check leafMax == $(64 * MiB)

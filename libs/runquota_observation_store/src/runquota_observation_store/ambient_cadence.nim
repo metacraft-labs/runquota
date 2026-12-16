@@ -7,7 +7,8 @@ when defined(macosx):
   import std/posix
   import posix/kqueue
 
-  let noteCritical {.importc: "NOTE_CRITICAL", header: "<sys/event.h>", nodecl.}: cuint
+  let noteCritical {.importc: "NOTE_CRITICAL", header: "<sys/event.h>",
+      nodecl.}: cuint
 
 type AmbientCadence* = object
   millis: int

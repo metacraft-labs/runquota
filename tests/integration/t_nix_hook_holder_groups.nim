@@ -77,7 +77,7 @@ when defined(linux):
     if systemGroupOps().groupsOf(name, gid, groups): groups else: @[]
 
   proc dropAndConnect(uid, gid, endpointGroup: int; root: string):
-      tuple[status: string, dropped: string, connected: string,
+      tuple[status: string; dropped: string; connected: string;
             reach: string] =
     ## In a forked child: the real drop, then a session. The child writes
     ## its findings to a pipe; the parent (still root) reads them.
@@ -100,7 +100,7 @@ when defined(linux):
         # scratch directory itself, so a refused connect is the endpoint
         # directory's group at work and not an unreachable ancestor.
         report.add("reach=" & (if access(root.cstring, X_OK) == 0: "ok"
-                               else: "denied " & $strerror(errno)) & "\n")
+          else: "denied " & $strerror(errno)) & "\n")
         var client = connectDefault()
         var session = client.registerSession("holder-groups", "test")
         session.closeSession()
@@ -351,7 +351,7 @@ when defined(linux):
     else:
       body
 
-  proc inNamespace(unshare, root, role: string): tuple[code: int,
+  proc inNamespace(unshare, root, role: string): tuple[code: int;
       output: string] =
     ## This binary again, in `role`, as root of a user namespace whose ids
     ## 1..65535 map to this user's subordinate ids (`--map-auto`). Started
@@ -372,7 +372,7 @@ when defined(linux):
     inner.close()
 
   suite "the holder's groups, as root in a user namespace":
-    discard cliPath()      # refuse a stale build before anything starts
+    discard cliPath() # refuse a stale build before anything starts
     # THE PREREQUISITES, each named, and each failing every case that needs
     # it rather than ending the binary: `unshare` on PATH; a way to start it
     # as this account's primary group (`newuidmap` refuses a process whose

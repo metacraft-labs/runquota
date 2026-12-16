@@ -64,8 +64,8 @@ type DaemonHandle = object
 proc startDaemon(socketPath: string): DaemonHandle =
   let process = startProcess(daemonPath(), args = @["--socket", socketPath,
       # The host state in the scratch directory, never the machine's.
-      "--host-identity-file", socketPath.parentDir / "host-id"] &
-      pinnedCpuPressureArgs(socketPath.parentDir),
+    "--host-identity-file", socketPath.parentDir / "host-id"] &
+    pinnedCpuPressureArgs(socketPath.parentDir),
     options = {poStdErrToStdOut})
   for _ in 0 ..< 400:
     if endpointIsBound(socketPath): break

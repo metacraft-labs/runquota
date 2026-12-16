@@ -47,9 +47,9 @@ suite "admission counters":
     counters.noteGrantWait(700_000_000)
     check counters.waitCount == 4
     check counters.totalWaitMicros == 700_002_001'u64
-    check counters.waitBuckets[0] == 2      # 0 and 1000
-    check counters.waitBuckets[1] == 3      # + 1001
-    check counters.waitBuckets[6] == 3      # 700 s is above 10 min
+    check counters.waitBuckets[0] == 2 # 0 and 1000
+    check counters.waitBuckets[1] == 3 # + 1001
+    check counters.waitBuckets[6] == 3 # 700 s is above 10 min
     for i in 1 ..< counters.waitBuckets.len:
       check counters.waitBuckets[i] >= counters.waitBuckets[i - 1]
 

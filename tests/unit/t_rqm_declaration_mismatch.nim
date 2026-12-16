@@ -33,7 +33,7 @@ import runquota_daemon/memory_caps
 const
   MiB = 1024'u64 * 1024'u64
   GiB = 1024'u64 * MiB
-  PushPeak = 20_379_650_703'u64   # 18.98 GiB
+  PushPeak = 20_379_650_703'u64 # 18.98 GiB
 
 suite "a declaration that disagrees with the corroborated peak":
   test "under-declared: git push at 12 GiB, its runs at 18.98 GiB":

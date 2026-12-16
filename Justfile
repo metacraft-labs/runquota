@@ -55,6 +55,7 @@ lint:
     bash scripts/check_recipe_test_discovery.sh 2>&1 | tee -a test-logs/lint.log
     bash scripts/check_recipe_schedule.sh 2>&1 | tee -a test-logs/lint.log
     bash scripts/check_private_references.sh 2>&1 | tee -a test-logs/lint.log
+    bash tests/test_format_sources.sh 2>&1 | tee -a test-logs/lint.log
 
 format:
     bash scripts/format_sources.sh
@@ -168,6 +169,13 @@ check-static-helpers:
 # `test` job runs it as a step of its own.
 test-dev-shell:
     bash tests/test_dev_shell_writes_nothing_elsewhere.sh
+
+# The flake's pure `pre-commit-check` passes on this tree, and fails on one
+# `just lint` refuses. Runs `nix build` itself (the check is a Nix build), so
+# it is not part of `just lint`, which that check runs; ci.yml's `lint` job
+# runs it as a step of its own.
+test-flake-lint-check:
+    bash tests/test_flake_lint_check_passes.sh
 
 # Documentation-site recipes (delegating to docs/book-isonim)
 dev-docs *args:

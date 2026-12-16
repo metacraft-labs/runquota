@@ -172,8 +172,8 @@ proc judgeLightFit*(sample: HostAvailableMemorySample;
     (if heldTooLong:
       " (held by set-asides for a full max-wait already, so judged " &
         "against the sample alone)"
-     else:
+    else:
       " and " & gib(setAsideBytes) & " set aside for " &
         (if setAsideFor.len > 0: setAsideFor
-         else: "a starved memory-heavy request")) &
+          else: "a starved memory-heavy request")) &
     ", request " & gib(requestBytes) & "; source " & sample.source

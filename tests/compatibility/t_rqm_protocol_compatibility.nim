@@ -203,7 +203,8 @@ suite "test_rqm_protocol_compatibility":
 
   test "the finish's block round-trips with its flags, and refuses unknown ones":
     for cap in [capBlock(1'u64 shl 30, 2'u64 shl 30, advisory = true),
-                capBlock(1'u64 shl 30, 1'u64 shl 30, mcbRunSize, reached = true),
+                capBlock(1'u64 shl 30, 1'u64 shl 30, mcbRunSize,
+                    reached = true),
                 capBlock(0'u64, 7'u64 shl 30, mcbRunLifted),
                 capBlock(4'u64 shl 30, 1'u64 shl 30, mcbBudget)]:
       checkpoint($cap)

@@ -124,23 +124,24 @@ when defined(macosx):
         mclNone
       # Each of these would make the ON arm no different from the OFF arm,
       # or cap it at another size: none passes for the gate's cap.
-      for state in [
-          # No action has run with the cap in place yet.
-          "kill at 4G (RUNQUOTA_MEMORY_CAP=4G), will be enforced: each " &
-            "capped action by a footprint walk of its tree",
-          # run-64's cap, which kills the fixture's interface extraction.
-          "kill at 1G (RUNQUOTA_MEMORY_CAP=1G), enforced: each capped " &
-            "action by a footprint walk of its tree",
-          "advisory (host file), enforced: each capped action by a " &
-            "footprint walk of its tree",
-          "kill (host file), enforced: each capped action by a footprint " &
-            "walk of its tree",
-          "not applied: this build runs inside a parent lease's tree, " &
-            "whose launcher applies the cap",
-          "kill at 4G (RUNQUOTA_MEMORY_CAP=4G), memory cap not enforced: x",
-          "does not apply: this build ran its actions without RunQuota " &
-            "leases, and a launch with no grant has no cap",
-          ""]:
+      let unknownStates = [
+        # No action has run with the cap in place yet.
+        "kill at 4G (RUNQUOTA_MEMORY_CAP=4G), will be enforced: each " &
+          "capped action by a footprint walk of its tree",
+        # run-64's cap, which kills the fixture's interface extraction.
+        "kill at 1G (RUNQUOTA_MEMORY_CAP=1G), enforced: each capped " &
+          "action by a footprint walk of its tree",
+        "advisory (host file), enforced: each capped action by a " &
+          "footprint walk of its tree",
+        "kill (host file), enforced: each capped action by a footprint " &
+          "walk of its tree",
+        "not applied: this build runs inside a parent lease's tree, " &
+          "whose launcher applies the cap",
+        "kill at 4G (RUNQUOTA_MEMORY_CAP=4G), memory cap not enforced: x",
+        "does not apply: this build ran its actions without RunQuota " &
+          "leases, and a launch with no grant has no cap",
+        ""]
+      for state in unknownStates:
         check reprobuildMemoryCapLevel(state) == mclUnknown
       # An engine that predates the cap on its actions states nothing.
       check reprobuildMemoryCapState("runQuota: active (lease authority)\n") ==

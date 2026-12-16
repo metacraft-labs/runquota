@@ -48,7 +48,8 @@ proc waitForQuietDaemon(totalFinished: uint64): DaemonStatusMessage =
     sleep(50)
   raise newException(
     OSError,
-    "daemon did not settle after concurrent clients: sessions=" & $last.activeSessions &
+    "daemon did not settle after concurrent clients: sessions=" &
+    $last.activeSessions &
       " leases=" & $last.activeLeases &
       " queued=" & $last.queuedLeases &
       " lost=" & $last.supervisorLostLeases &
@@ -79,13 +80,13 @@ suite "e2e_runquota_concurrent_short_lived_clients":
       args = @[
         "--socket", socketPath,
         # The host state -- identity and observation store -- in the scratch
-        # directory, never the machine's: without it this daemon read and wrote
-        # the host-wide store other daemons on the host are using.
-        "--host-identity-file", socketPath.parentDir / "host-id",
-        "--cpu-milli", "32000",
-        "--memory-bytes", $(32'u64 * 1024'u64 * 1024'u64 * 1024'u64),
-        "--pool", "link=2"
-      ] & pinnedCpuPressureArgs(socketPath.parentDir),
+          # directory, never the machine's: without it this daemon read and wrote
+          # the host-wide store other daemons on the host are using.
+      "--host-identity-file", socketPath.parentDir / "host-id",
+      "--cpu-milli", "32000",
+      "--memory-bytes", $(32'u64 * 1024'u64 * 1024'u64 * 1024'u64),
+      "--pool", "link=2"
+    ] & pinnedCpuPressureArgs(socketPath.parentDir),
       options = {poStdErrToStdOut}
     )
     try:
