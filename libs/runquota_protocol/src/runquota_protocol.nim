@@ -24,7 +24,13 @@ const ClassSocketsServed* = defined(linux)
   ## each platform has to be shown to do before its daemon relies on it.
   ## Until then a daemon elsewhere announces `ClassesMinor` and keeps that
   ## minor's behaviour (the class block accepted on its one socket).
-const RqspProtocolMinor* = (when ClassSocketsServed: 32'u16 else: 32'u16)
+const RqspProtocolMinor* = (when ClassSocketsServed: 34'u16 else: 34'u16)
+  ## MINOR 34 (`RunExtensionMinor`) ON BOTH ARMS: an extension may be keyed
+  ## on the run rather than on an execution, on every platform.
+  ##
+  ## MINOR 33 (`RunAttributionMinor`) ON BOTH ARMS: a session may state the
+  ## workspace, commit and branch its run was built from, on every platform.
+  ##
   ## MINOR 32 (`LadderReleaseMinor`) ON BOTH ARMS: an extension's ladder may
   ## release a column an earlier version declared, on every platform.
   ##
@@ -499,6 +505,28 @@ const LadderReleaseMinor* = 32'u16
   ## since that daemon could not record the mark (a product may declare
   ## the version before the release there). Numbered when it landed, as the
   ## next free minor.
+const RunAttributionMinor* = 33'u16
+  ## The first minor whose `RegisterSession` may carry the ATTRIBUTION
+  ## BLOCK: the workspace id, commit and branch the session's run was built
+  ## from, which the daemon writes into the run's `runs` row in place of
+  ## NULL. The block trails the class block; a registration that states an
+  ## attribution and names no class writes the class block empty, which a
+  ## daemon at this minor reads as "no class" when the attribution follows
+  ## it. A client sends the block only to a daemon at this minor or above
+  ## (an older daemon refuses trailing bytes); an older client sends none,
+  ## and its run's columns stay NULL. Numbered when it landed, as the next
+  ## free minor.
+const RunExtensionMinor* = 34'u16
+  ## The first minor that understands RUN-KEYED EXTENSIONS: operation kind
+  ## 5 of a data-form `DeclareExtension` (create a table keyed on the run,
+  ## `runquota_ladder.createRunTable`) and the one-way `RunExtensionRow`
+  ## (kind 69). Both directions are gated on the announced minor, as
+  ## `LadderReleaseMinor` is: a daemon reads kind 5 only from a client
+  ## that announced this minor or above, and a client sends a run-keyed
+  ## ladder or row only to a daemon at this minor or above; against an
+  ## older daemon it answers the declaration itself
+  ## `refused-unstorable-version`, sending nothing. Numbered when it
+  ## landed, as the next free minor.
 const ClientMinorToken* = "rqsp-minor="
   ## The `Hello.desiredCapabilities` token by which a client announces the
   ## protocol minor it decodes (`rqsp-minor=14`): what lets a daemon add
@@ -833,7 +861,14 @@ proc encodeRegisterSession*(msg: RegisterSessionMessage): string =
   # group name, an empty project and entry point). Only a minor-12 daemon is
   # ever sent it (the client checks), and it reads those empty blocks
   # followed by a class as "no group, nothing declared, this class".
-  let classed = msg.group.className.len > 0
+  # THE ATTRIBUTION BLOCK FOLLOWS THE CLASS BLOCK, so a registration that
+  # states an attribution writes every earlier block, empty where it says
+  # nothing (an empty class among them). Only a daemon at
+  # `RunAttributionMinor` is ever sent it (the client checks), and it reads
+  # an empty class followed by an attribution as "no class".
+  let attributed = msg.attribution.workspaceId.len > 0 or
+    msg.attribution.gitCommit.len > 0 or msg.attribution.gitBranch.len > 0
+  let classed = msg.group.className.len > 0 or attributed
   let sizing = msg.project.len > 0 or msg.entryPoint.len > 0 or classed
   if msg.group.name.len > 0 or sizing:
     w.writeString(msg.group.name)
@@ -846,7 +881,36 @@ proc encodeRegisterSession*(msg: RegisterSessionMessage): string =
     w.writeString(msg.entryPoint)
   if classed:
     w.writeString(msg.group.className)
+  if attributed:
+    w.writeString(msg.attribution.workspaceId)
+    w.writeString(msg.attribution.gitCommit)
+    w.writeString(msg.attribution.gitBranch)
   w.data
+
+proc isCommitHex*(value: string): bool =
+  ## Whether ``value`` spells a git object id: 40 (SHA-1) or 64 (SHA-256)
+  ## lowercase hex digits.
+  if value.len != 40 and value.len != 64:
+    return false
+  for ch in value:
+    if ch notin {'0' .. '9', 'a' .. 'f'}:
+      return false
+  true
+
+proc attributionProblem*(attribution: RunAttribution): string =
+  ## Why a daemon would refuse this attribution, or "" if it may be sent:
+  ## a workspace id or branch beyond `MaxAttributionBytes` or holding a
+  ## control character, or a commit that is not a git object id.
+  for (label, value) in [("workspace id", attribution.workspaceId),
+                         ("branch", attribution.gitBranch)]:
+    if value.len > MaxAttributionBytes:
+      return label & " is longer than " & $MaxAttributionBytes & " bytes"
+    for ch in value:
+      if ord(ch) < 0x20 or ord(ch) == 0x7f:
+        return label & " holds a control character"
+  if attribution.gitCommit.len > 0 and not isCommitHex(attribution.gitCommit):
+    return "commit is not 40 or 64 lowercase hex digits"
+  ""
 
 proc decodeRegisterSession*(payload: string;
     msg: var RegisterSessionMessage): bool =
@@ -861,6 +925,7 @@ proc decodeRegisterSession*(payload: string;
   var project = ""
   var entryPoint = ""
   var className = ""
+  var attribution = RunAttribution()
   if r.remaining != 0:
     if not r.readString(group.name): return false
     if not r.readBool(group.priorityPresent): return false
@@ -875,10 +940,24 @@ proc decodeRegisterSession*(payload: string;
         return false
       if r.remaining != 0:
         if not r.readString(className): return false
+        if r.remaining != 0:
+          # THE ATTRIBUTION BLOCK (`RunAttributionMinor`). An empty class
+          # before it is "no class"; an attribution that states nothing,
+          # or one the client library would refuse to send, is malformed.
+          if not r.readString(attribution.workspaceId): return false
+          if not r.readString(attribution.gitCommit): return false
+          if not r.readString(attribution.gitBranch): return false
+          if attribution.workspaceId.len == 0 and
+              attribution.gitCommit.len == 0 and
+              attribution.gitBranch.len == 0:
+            return false
+          if attributionProblem(attribution).len > 0: return false
+          if className.len > 0 and classNameProblem(className).len > 0:
+            return false
         # An empty class is not something the encoder writes, and a name
         # outside the class-name rule (`classNameProblem`) is refused: the
         # client library refuses to send one.
-        if classNameProblem(className).len > 0: return false
+        elif classNameProblem(className).len > 0: return false
       # A sizing block that declares nothing, with no class after it, is
       # not something the encoder writes.
       elif project.len == 0 and entryPoint.len == 0: return false
@@ -892,7 +971,8 @@ proc decodeRegisterSession*(payload: string;
     group.className = className
   if r.remaining != 0: return false
   msg = RegisterSessionMessage(name: name, version: version, metadata: metadata,
-    group: group, project: project, entryPoint: entryPoint)
+    group: group, project: project, entryPoint: entryPoint,
+    attribution: attribution)
   true
 
 proc encodeUpdateSessionGroup*(msg: UpdateSessionGroupMessage): string =
@@ -2537,8 +2617,8 @@ proc encodeDeclareExtension*(msg: DeclareExtensionMessage): string =
   ## `ExtensionSchemaMinor`), else the data form: after the session,
   ## the extension id, the owner and the version, a u32 count of steps;
   ## per step a u32 count of operations; per operation a u8 kind (1 create
-  ## the table, 2 add a column, 3 create an index, 4 release a column) and
-  ## its payload.
+  ## the table, 2 add a column, 3 create an index, 4 release a column, 5
+  ## create a run-keyed table) and its payload.
   var w = writer()
   w.writeU64(msg.sessionId.value)
   w.writeString(msg.extensionId)
@@ -2556,11 +2636,14 @@ proc encodeDeclareExtension*(msg: DeclareExtensionMessage): string =
 proc decodeDeclareExtension*(payload: string;
                              msg: var DeclareExtensionMessage;
                              declarative = false;
-                             releases = false): bool =
+                             releases = false;
+                             runTables = false): bool =
   ## ``declarative`` is whether the sender announced
   ## `ExtensionSchemaMinor` or above, which is what decides the form;
   ## ``releases`` whether it announced `LadderReleaseMinor` or above, which
-  ## decides whether operation kind 4 (release a column) is defined.
+  ## decides whether operation kind 4 (release a column) is defined;
+  ## ``runTables`` whether it announced `RunExtensionMinor` or above, which
+  ## decides whether kind 5 (create a run-keyed table) is.
   var r = reader(payload)
   var sessionRaw: uint64
   var extensionId, owner: string
@@ -2583,7 +2666,8 @@ proc decodeDeclareExtension*(payload: string;
     # bounds every count and refuses an operation kind or a flag bit this
     # minor does not define.
     var pos = r.pos
-    if not decodeLadder(payload, pos, steps, releases): return false
+    if not decodeLadder(payload, pos, steps, releases, runTables):
+      return false
     r.pos = pos
   if declarative and r.remaining != 0: return false
   msg = DeclareExtensionMessage(
@@ -2672,6 +2756,25 @@ proc decodeExtensionRow*(payload: string; msg: var ExtensionRowMessage): bool =
     schemaVersion: schemaVersion,
     columns: columns,
     values: values)
+  true
+
+proc encodeRunExtensionRow*(msg: RunExtensionRowMessage): string =
+  ## `ExtensionRow`'s form, with the row's index within the run (a u64,
+  ## at most 2^32 - 1) in the place of the lease.
+  encodeExtensionRow(ExtensionRowMessage(sessionId: msg.sessionId,
+    leaseId: leaseId(uint64(msg.rowIndex)), extensionId: msg.extensionId,
+    schemaVersion: msg.schemaVersion, columns: msg.columns,
+    values: msg.values))
+
+proc decodeRunExtensionRow*(payload: string;
+                            msg: var RunExtensionRowMessage): bool =
+  var row: ExtensionRowMessage
+  if not decodeExtensionRow(payload, row): return false
+  if row.leaseId.value > uint64(high(uint32)): return false
+  msg = RunExtensionRowMessage(sessionId: row.sessionId,
+    rowIndex: uint32(row.leaseId.value), extensionId: row.extensionId,
+    schemaVersion: row.schemaVersion, columns: row.columns,
+    values: row.values)
   true
 
 proc extensionRowRefusal*(msg: ExtensionRowMessage): string =

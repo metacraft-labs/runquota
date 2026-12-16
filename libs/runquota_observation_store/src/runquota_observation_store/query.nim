@@ -457,6 +457,65 @@ proc queryExtensionRows*(store: ObservationStore; query: RowQuery;
       columns: names,
       values: values))
 
+proc queryRunExtensionRows*(store: ObservationStore; query: RowQuery;
+                            extensionId: string;
+                            columns: openArray[string]):
+    seq[ExtensionQueryRow] =
+  ## The rows of a RUN-KEYED extension (``createRunTable``) the caller may
+  ## see, with ``run_id`` and ``row_index`` as the first two columns of
+  ## each, then the caller's.
+  ##
+  ## THE SCOPE IS THE RUN'S OWNER, under the same rule as an execution's
+  ## (``ownerPredicate``): ``runs.owner_uid`` is the registering session's
+  ## peer credentials, so a run another user registered is never visible
+  ## to a scope-to-me query. A run has no hardware and no stats key, so
+  ## those are empty on every row, and the span does not narrow it beyond
+  ## its host. RunQuota writes only the run's key into the statement;
+  ## every other column name arrived from the caller.
+  if store.isNil or not store.captureEnabled:
+    return @[]
+  if not isStorableIdentifier(extensionId):
+    return @[]
+  let entry = store.extensionRegistryEntry(extensionId)
+  if entry.isNone or not entry.get.isRunKeyed:
+    return @[]
+  var selected: seq[string] = @[]
+  var names = @[keyRunColumn, keyRowIndexColumn]
+  for name in columns:
+    if not isStorableIdentifier(name):
+      return @[]
+    selected.add(selectText("x." & name))
+    names.add(name)
+  var params: seq[SqlValue] = @[]
+  let owner = ownerPredicate(query.scope, query.ownerUid, params, "r.")
+  var hostClause = ""
+  if query.span == spanSingleProfile:
+    params.add(sqlText(query.hostId))
+    hostClause = " and x." & keyHostColumn & " = ?"
+  let sql = "select " & (@[selectText("x." & keyHostColumn),
+      selectText("x." & keyRunColumn), selectText("x." & keyRowIndexColumn),
+      selectText("r.owner_uid")] & selected).join(" || '|' || ") &
+    " from " & extensionTableName(extensionId) & " x join runs r on " &
+    "r.host_id = x." & keyHostColumn & " and r.run_id = x." & keyRunColumn &
+    " where 1 = 1" & owner & hostClause &
+    " order by r.started_at_unix_millis, x." & keyHostColumn & ", x." &
+    keyRunColumn & ", x." & keyRowIndexColumn & limitClause(query.limit) & ";"
+  for row in store.runQuery(sql, params):
+    var values: seq[string] = @[decodeText(row[1]), decodeText(row[2])]
+    for index in 0 ..< selected.len:
+      let field = row[4 + index]
+      values.add(if field.isNullField: nullMarker else: decodeText(field))
+    let ownerField = row[3]
+    result.add(ExtensionQueryRow(
+      hostId: decodeText(row[0]),
+      executionId: "",
+      statsKey: "",
+      ownerUid:
+      if ownerField.isNullField: none(int64)
+        else: some(parseBiggestInt(decodeText(ownerField))),
+      columns: names,
+      values: values))
+
 proc textColumn(name, expression: string): ExportColumn =
   ExportColumn(name: name, kind: exportText, expression: expression)
 

@@ -206,9 +206,18 @@ proc orphanReport*(store: ObservationStore): OrphanReport =
     if not store.extensionTableExists(table):
       continue
     result.extensionTablesChecked.add(entry.extensionId)
-    let count = store.scalar("select count(*) from " & table & " x where " &
-      "not exists (select 1 from executions e where e.host_id = x." &
-      keyHostColumn & " and e.execution_id = x." & keyExecutionColumn & ");")
+    # A RUN-KEYED TABLE'S PARENT IS ITS RUN: an orphan is a row whose run
+    # is gone, counted with the execution-keyed orphans.
+    let count =
+      if entry.isRunKeyed:
+        store.scalar("select count(*) from " & table & " x where not " &
+          "exists (select 1 from runs r where r.host_id = x." & keyHostColumn &
+          " and r.run_id = x." & keyRunColumn & ");")
+      else:
+        store.scalar("select count(*) from " & table & " x where " &
+          "not exists (select 1 from executions e where e.host_id = x." &
+          keyHostColumn & " and e.execution_id = x." & keyExecutionColumn &
+          ");")
     if count > 0:
       result.extensionRowsWithoutExecution += count
   result.checked = true

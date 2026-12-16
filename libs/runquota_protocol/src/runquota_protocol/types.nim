@@ -180,6 +180,10 @@ type
       ## own consent, for any owner; the daemon takes the owner from the
       ## peer credentials. Answered with `rqShareAnswer`.
     rqShareAnswer = 68
+    rqRunExtensionRow = 69
+      ## One row of a RUN-KEYED extension table, attached to the run the
+      ## session registered (`RunExtensionMinor`). One-way, like
+      ## `rqExtensionRow`.
 
   MessageKind* = RqspMessageKind
 
@@ -258,6 +262,18 @@ type
       ## group named after the class. Travels in its own trailing block of
       ## `RegisterSession`, only to a daemon at `ClassesMinor` or above.
 
+  RunAttribution* = object
+    ## A run's attribution, as its client states it. Each field is empty
+    ## when not stated, and the daemon then writes NULL, never "".
+    workspaceId*: string
+      ## A stable id for the workspace, never a path; at most
+      ## `MaxAttributionBytes`.
+    gitCommit*: string
+      ## The commit checked out: 40 or 64 lowercase hex digits.
+    gitBranch*: string
+      ## The branch checked out, at most `MaxAttributionBytes`; empty on a
+      ## detached head.
+
   RegisterSessionMessage* = object
     name*: string
     version*: string
@@ -272,6 +288,12 @@ type
       ## for and through which entry point (`build`, `test`, a CI job name).
       ## Empty means not declared. Travel as a trailing block after the
       ## group block, written only to a daemon at `SizingMinor` or above.
+    attribution*: RunAttribution
+      ## What the session's run was built from (`RunAttributionMinor`): the
+      ## workspace, commit and branch the daemon writes into the run's
+      ## `runs` row. Travels as a trailing block after the class block,
+      ## written only to a daemon at `RunAttributionMinor` or above and
+      ## only when something is stated.
 
   SessionRegisteredMessage* = object
     sessionId*: SessionId
@@ -1152,6 +1174,19 @@ type
     accepted*: bool
     outcome*: string
 
+  RunExtensionRowMessage* = object
+    ## One row of a RUN-KEYED extension table (`RunExtensionMinor`),
+    ## attached to the run the session registered. The daemon resolves the
+    ## session to its run, as it resolves a lease to its execution; the
+    ## client numbers its rows within the run (``rowIndex``), which with
+    ## the run is the row's key. One-way.
+    sessionId*: SessionId
+    rowIndex*: uint32
+    extensionId*: string
+    schemaVersion*: uint32
+    columns*: seq[string]
+    values*: seq[ExtensionCellWire]
+
   ExtensionRowMessage* = object
     ## One extension row, attached to the execution one of this client's
     ## leases produced.
@@ -1475,6 +1510,9 @@ const
     ## work per N on its request path, so the list is short.
   MaxSizingDeclarationBytes* = 128
     ## The longest project or entry point a session may declare.
+  MaxAttributionBytes* = 256
+    ## The longest workspace id or branch a session may state
+    ## (`RunAttributionMinor`).
 
 type
   ExpectGrowthAction* = enum

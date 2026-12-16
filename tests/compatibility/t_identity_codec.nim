@@ -84,7 +84,11 @@ suite "DeclareIdentity":
     check kind == rqLeaseNarrow
     check messageKindFromWire(59'u16, kind)
     check kind == rqDeclareLeasePlan
-    check not messageKindFromWire(69'u16, kind)
+    # 69 is `RunExtensionRow` (`RunExtensionMinor`); the first kind past
+    # the last one defined is still refused.
+    check messageKindFromWire(69'u16, kind)
+    check kind == rqRunExtensionRow
+    check not messageKindFromWire(70'u16, kind)
     check IdentityMinor == 23'u16
     check IdentityMinor == LearnedWidthMinor + 1'u16
     check RqspProtocolMinor >= IdentityMinor
