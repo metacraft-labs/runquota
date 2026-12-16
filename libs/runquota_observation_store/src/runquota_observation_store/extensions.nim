@@ -427,9 +427,11 @@ proc registeredSteps*(row: ExtensionRegistryRow;
 
 proc releasableColumns*(row: ExtensionRegistryRow): seq[string] =
   ## The columns the registered ladder marks RELEASABLE, in the order the
-  ## ladder adds them: the owning product's statement that each carries no
-  ## path, branch name or command shape, which an export policy that
-  ## redacts extension text reads. Empty when no ladder is recorded, so an
+  ## ladder marks them (where a column is declared, or by a later step's
+  ## release, which reaches every row the column holds, whenever written,
+  ## once the store is at that step's version): the owning product's
+  ## statement that each carries no path, branch name or command shape,
+  ## which an export policy that redacts extension text reads. Empty when no ladder is recorded, so an
   ## extension whose ladder RunQuota never saw has nothing releasable.
   var steps: seq[LadderStep]
   if row.registeredSteps(steps):

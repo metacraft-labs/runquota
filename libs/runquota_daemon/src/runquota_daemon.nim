@@ -6464,6 +6464,11 @@ proc declaresData(context: ConnectionContext): bool =
   ## which is what its client announced (`ExtensionSchemaMinor`).
   context.clientMinor >= ExtensionSchemaMinor
 
+proc declaresReleases(context: ConnectionContext): bool =
+  ## Whether this connection's ladders may release a column (operation kind
+  ## 4), which is what its client announced (`LadderReleaseMinor`).
+  context.clientMinor >= LadderReleaseMinor
+
 var declarationLock: Lock
   ## Serializes the store half of every `DeclareExtension`, which runs
   ## OUTSIDE the daemon-wide lock (`prepareDeclaration`). The daemon-wide
@@ -6502,7 +6507,8 @@ proc prepareDeclaration(store: ObservationStore; captureOn: bool;
       store.isNil:
     return
   var msg: DeclareExtensionMessage
-  if not decodeDeclareExtension(frame.payload, msg, context.declaresData()):
+  if not decodeDeclareExtension(frame.payload, msg, context.declaresData(),
+      context.declaresReleases()):
     return
   if not context.ownsSession(msg.sessionId.value):
     return
@@ -9958,7 +9964,8 @@ proc handleRequest(daemon: var RunQuotaDaemon; connection: var LocalConnection;
     if prepared.requestId != frame.header.requestId:
       prepared = PreparedDeclaration()
     var msg: DeclareExtensionMessage
-    if not decodeDeclareExtension(frame.payload, msg, context.declaresData()):
+    if not decodeDeclareExtension(frame.payload, msg, context.declaresData(),
+      context.declaresReleases()):
       if context.declaresData():
         # A LADDER THAT BREAKS A WIRE RULE IS A REFUSED FORMAT, not a broken
         # peer: an unknown operation kind, a flag bit this minor does not

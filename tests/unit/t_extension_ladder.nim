@@ -400,3 +400,119 @@ suite "the ladder's one byte form":
     var back: seq[LadderStep]
     check decodeLadder(parseHexStr(expected), back)
     check back == steps
+
+suite "releasing a column":
+  # A RELEASE (operation kind 4, protocol minor `LadderReleaseMinor`) is the
+  # owner's mark, in a later step, that a column an earlier step declared is
+  # releasable from that version on. It composes no DDL: the table and the
+  # rows it holds stay as they are, and the mark lives in the ladder.
+  #
+  # Mutations each case is known to fail under: `releasableColumns`
+  # ignoring releases; `stepsRefusal` accepting a release of a column no
+  # earlier step declares, of a key column, or of one already releasable;
+  # the composer writing a statement for a release; the decoder reading
+  # kind 4 from the form before `LadderReleaseMinor`.
+  proc unmarked(): LadderStep =
+    @[createTable([ladderColumn("suite", lctText),
+      ladderColumn("test_id", lctText), ladderColumn("error_message", lctText)])]
+
+  test "a later step releases an earlier column, composing no DDL":
+    let steps = @[unmarked(),
+      @[releaseColumn("suite"), releaseColumn("test_id")]]
+    check ladderRefusal("ladder_probe", steps, 2) == ""
+    check releasableColumns(steps, 1).len == 0
+    check releasableColumns(steps, 2) == @["suite", "test_id"]
+    check hasReleases(steps, 2)
+    check not hasReleases(steps, 1)
+    let composed = composeSteps("ladder_probe", steps, 0, 2)
+    check composed.len == 2
+    check composed[1] == ""
+    check composeSteps("ladder_probe", steps, 1, 2) == @[""]
+    # The table's columns are the ones step 0 made; a release adds none.
+    check ladderColumnNames(steps, 2) == ladderColumnNames(steps, 1)
+    # A release beside other operations composes only theirs.
+    let mixed = @[unmarked(),
+      @[addColumn(ladderColumn("attempt", lctInteger)),
+        releaseColumn("suite"), createIndex("by_suite", ["suite"])]]
+    check ladderRefusal("ladder_probe", mixed, 2) == ""
+    check composeSteps("ladder_probe", mixed, 1, 2) == @[
+      "alter table ext_ladder_probe add column attempt integer;\n" &
+      "create index ext_ladder_probe__by_suite on ext_ladder_probe (suite);"]
+    check releasableColumns(mixed, 2) == @["suite"]
+    # An added column released in a still later step.
+    let later = @[unmarked(), @[addColumn(ladderColumn("lane", lctText))],
+      @[releaseColumn("lane")]]
+    check ladderRefusal("ladder_probe", later, 3) == ""
+    check releasableColumns(later, 3) == @["lane"]
+
+  test "each release rule refuses, naming what broke it":
+    template refused(steps: seq[LadderStep]; upTo: int; needle: string) =
+      let why = ladderRefusal("ok", steps, upTo)
+      checkpoint why
+      check needle in why
+    # No such column in any earlier step.
+    refused(@[unmarked(), @[releaseColumn("missing")]], 2,
+      "no earlier step declares")
+    # Declared by the same step: it is marked where it is declared.
+    refused(@[unmarked(), @[addColumn(ladderColumn("lane", lctText)),
+      releaseColumn("lane")]], 2, "no earlier step declares")
+    # Step 0 has no earlier step, and must begin with the create.
+    refused(@[@[releaseColumn("suite")]], 1, "must begin by creating")
+    refused(@[unmarked() & @[releaseColumn("suite")]], 1,
+      "no earlier step declares")
+    # A key column.
+    refused(@[unmarked(), @[releaseColumn("host_id")]], 2, "key column")
+    refused(@[unmarked(), @[releaseColumn("execution_id")]], 2, "key column")
+    # Already releasable: marked where declared, released before, or twice
+    # in one step.
+    refused(@[@[createTable([ladderColumn("suite", lctText,
+      releasable = true)])], @[releaseColumn("suite")]], 2,
+      "already releasable")
+    refused(@[unmarked(), @[releaseColumn("suite")],
+      @[releaseColumn("suite")]], 3, "already releasable")
+    refused(@[unmarked(), @[releaseColumn("suite"), releaseColumn("suite")]],
+      2, "already releasable")
+    # A name that is not an identifier.
+    refused(@[unmarked(), @[releaseColumn("Suite")]], 2,
+      "no earlier step declares")
+    # The control: a step past the declared version is not checked.
+    check ladderRefusal("ok", @[unmarked(), @[releaseColumn("missing")]],
+      1) == ""
+
+  test "the bytes are the wire form, pinned":
+    # Kind 4, then the column's name as a string.
+    let steps = @[@[createTable([ladderColumn("a", lctText)])],
+      @[releaseColumn("a")]]
+    let expected =
+      "02000000" &
+      "01000000" & "01" & "01000000" &
+        "01000000" & "61" & "01" & "00" & "00000000" &
+      "01000000" & "04" & "01000000" & "61"
+    check encodeLadder(steps).toHex.toLowerAscii == expected
+    var back: seq[LadderStep]
+    check decodeLadder(parseHexStr(expected), back)
+    check back == steps
+    check back != @[steps[0], @[releaseColumn("b")]]
+    # The form before `LadderReleaseMinor` does not define kind 4.
+    var pos = 0
+    var before: seq[LadderStep]
+    check not decodeLadder(parseHexStr(expected), pos, before,
+      releases = false)
+    check pos == 0
+    # The control: the same reader takes a ladder without a release.
+    check decodeLadder(encodeLadder(steps[0 .. 0]), pos, before,
+      releases = false)
+
+  test "the protocol reads a release only from a client at its minor":
+    check LadderReleaseMinor == FleetConsentMinor + 1'u16
+    check RqspProtocolMinor >= LadderReleaseMinor
+    let steps = @[@[createTable([ladderColumn("a", lctText)])],
+      @[releaseColumn("a")]]
+    let frame = encodeDeclareExtension(DeclareExtensionMessage(
+      sessionId: sessionId(7'u64), extensionId: "ladder_probe",
+      owner: "owner", schemaVersion: 2, declarative: true, steps: steps))
+    var decoded: DeclareExtensionMessage
+    check not decodeDeclareExtension(frame, decoded, declarative = true)
+    check decodeDeclareExtension(frame, decoded, declarative = true,
+      releases = true)
+    check decoded.steps == steps

@@ -59,8 +59,8 @@ the mechanism was deliberately built and gated against a synthetic
 extension so that no one product's shape decided what it can express.
 
 **A declaration is data, never SQL.** A ladder is a list of steps, and each
-step is a list of three kinds of operation: create the table, add a column,
-create an index. A column has a name, one of four types (`text`, `integer`,
+step is a list of four kinds of operation: create the table, add a column,
+create an index, release a column. A column has a name, one of four types (`text`, `integer`,
 `real`, `blob`), whether it is required, an optional default, an optional
 list of allowed values, and whether it is *releasable*. RunQuota writes every
 statement itself: the two key columns, the primary key on them and the
@@ -90,6 +90,24 @@ that rewrites a step instead of adding one. A releasable column is the owning
 product's statement that the column carries no path, branch name or command
 shape, so an export policy that redacts extension text may keep it.
 RunQuota records the mark with the ladder and does not interpret the column.
+A column is marked where it is declared, or **released** by a later step:
+`releaseColumn(name)` marks a column an earlier step declared releasable
+from that step's version on. A release composes no SQL, so the table and
+every row it already holds stay as they are; the mark lives only in the
+recorded ladder, and it covers the column's rows whenever they were
+written, since the mark is about the column. A release is refused
+`refused-format` when no earlier step declares the column, when it names a
+key column, or when the column is already releasable (marked where it was
+declared, or released before). It is protocol minor 32
+(`LadderReleaseMinor`, operation kind 4): a daemon reads it only from a
+client that announced that minor, and answers an older client's kind 4
+`refused-format`; a client refuses a ladder with a release to an older
+daemon itself, `refused-unstorable-version`, and sends nothing, so a
+product that must run there declares the version before the release. The
+store's schema does not change. A RunQuota that predates releases cannot
+decode a recorded ladder holding one, and reads it as it reads any ladder
+it cannot decode: nothing in it is releasable, and every declaration of
+that extension conflicts with it.
 An extension registered while ladders were SQL text has no recorded ladder,
 and conflicts with nothing, until a data-form declaration records one: the
 first declaration of its registered version, or the first that migrates it.
@@ -1399,7 +1417,8 @@ is redacted under `default` (the table in *Export and redaction*). The
 service class's is redacted under `ci`, the fleet's policy: `default` less
 what the fleet's dashboards group by. It keeps the command id, branch,
 workspace, project name and entry point, repository remote and task name,
-the extension columns their declaration marks `releasable`, and the names
+the extension columns their declaration marks `releasable` (where declared,
+or by a later release in the ladder up to the registered version), and the names
 of the owners `share-owners` lists (service accounts, whose login names no
 person). An owner `agent-owners` lists keeps a redacted name, even when
 `share-owners` lists them too, because an agent often runs under a

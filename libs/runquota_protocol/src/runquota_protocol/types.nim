@@ -1139,6 +1139,8 @@ type
     steps*: seq[LadderStep]
       ## ``steps[i]`` takes the table from version ``i`` to ``i + 1``;
       ## RunQuota composes the DDL from them.
+      ## A release (operation kind 4) is read only from a client that
+      ## announced ``LadderReleaseMinor`` or above.
 
   ExtensionDeclaredMessage* = object
     ## What happened, in the store's own vocabulary.
