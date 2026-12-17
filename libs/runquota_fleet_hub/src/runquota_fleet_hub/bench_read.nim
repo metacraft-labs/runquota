@@ -186,11 +186,11 @@ const candidateStatement = "SELECT e.host_id AS host_id, e.record_id AS " &
   "INNER JOIN benchmark_results AS res FINAL ON res.host_id = e.host_id " &
   "AND res.record_id = e.record_id " &
   "WHERE (SELECT metric FROM req) = '' OR res.metric = (SELECT metric FROM " &
-  "req) FORMAT JSONEachRow SETTINGS readonly = 1, max_execution_time = 30"
+  "req) FORMAT JSONEachRow SETTINGS max_execution_time = 30"
 
 const classStatement = "SELECT any(" & benchClassExpr & ") AS class FROM " &
   "hardware_identities AS h WHERE h.hardware_id = (SELECT hardware_id FROM " &
-  "req) FORMAT JSONEachRow SETTINGS readonly = 1"
+  "req) FORMAT JSONEachRow"
 
 proc requestTable(repositoryId: string; request: BenchRequest;
                   withHardware: bool): string =
@@ -209,7 +209,8 @@ proc candidates(ch: ClickHouse; repositoryId: string; request: BenchRequest;
   ## The newest `cap` eligible records and their results. `cap` is the
   ## statement's one typed parameter, a number.
   let answer = ch.selectWithExternal(candidateStatement,
-    [("param_cap", $cap), ("max_result_rows", $(cap * benchmarkResultsMax)),
+    [readOnlyParam, ("param_cap", $cap),
+     ("max_result_rows", $(cap * benchmarkResultsMax)),
      ("result_overflow_mode", "throw")], "req", requestColumns,
     requestTable(repositoryId, request, withHardware))
   var byRecord = initOrderedTable[string, BenchCandidate]()
@@ -335,8 +336,9 @@ proc handleBenchRead*(ch: ClickHouse; route, query, authorization: string;
           "parameter repository is required with a reader token")
       repositoryId = repositoryId(canonical.get)
     if route == baselineRoute:
-      let classRows = jsonRows(ch.selectWithExternal(classStatement, [], "req",
-        requestColumns, requestTable(repositoryId, request, true)))
+      let classRows = jsonRows(ch.selectWithExternal(classStatement,
+        [readOnlyParam], "req", requestColumns,
+        requestTable(repositoryId, request, true)))
       let class = if classRows.len == 1: classRows[0]["class"].getStr else: ""
       # Room for re-runs: a commit's later attempts are read and set aside.
       let found = ch.candidates(repositoryId, request, true,

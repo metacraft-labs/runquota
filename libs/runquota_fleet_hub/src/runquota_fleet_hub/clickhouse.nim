@@ -23,7 +23,21 @@
 ## Errors raise `ClickHouseError` carrying the server's message. The message
 ## can quote a statement, never a row, because no row is in a statement.
 
-import std/[httpclient, strutils, uri]
+import std/[httpclient, monotimes, strutils, times, uri]
+
+const readOnlyParam* = ("readonly", "2")
+  ## A read statement's request parameter: read-only, settings still
+  ## changeable by the statement's own SETTINGS
+  ## (https://clickhouse.com/docs/operations/settings/permissions-for-queries#readonly).
+  ## Sent with the request rather than in the statement because ClickHouse
+  ## honours `cancel_http_readonly_queries_on_client_close` only for a
+  ## request that is read-only itself: measured on 26.2.5, a statement with
+  ## `readonly = 1` only in its SETTINGS kept running after its client went
+  ## away, one sent with this parameter stopped.
+
+const defaultTimeoutMillis* = 120_000
+  ## A statement's client timeout when `ClickHouse.timeoutMillis` is 0:
+  ## ingest's, whose waited-for async inserts can take long on a busy server.
 
 type
   ClickHouse* = object
@@ -33,6 +47,20 @@ type
     password*: string
     database*: string
       ## The default database of every request, "" for the server's.
+    timeoutMillis*: int
+      ## How long a request may wait for ClickHouse to send anything
+      ## (`std/httpclient`'s timeout, per socket read); 0 for
+      ## `defaultTimeoutMillis`.
+    deadline*: MonoTime
+      ## When set (not the zero `MonoTime`), no request starts after it, and
+      ## each wait for data from ClickHouse is capped at what is left of it:
+      ## a read's deadline (`read_workers`, A READ HAS A DEADLINE). It is
+      ## not a wall-clock bound on a response that keeps arriving.
+    cancelOnClientClose*: bool
+      ## Send `cancel_http_readonly_queries_on_client_close = 1`, so a
+      ## read-only statement stops on the server when the client gives up
+      ## on it. See
+      ## https://clickhouse.com/docs/operations/settings/settings#cancel_http_readonly_queries_on_client_close
 
   ClickHouseError* = object of CatchableError
     httpStatus*: int
@@ -77,6 +105,13 @@ proc stringArrayParam*(values: openArray[string]): string =
     result.add("'" & escapeParamText(v) & "'")
   result.add("]")
 
+proc remainingMillis*(ch: ClickHouse): int =
+  ## What is left of `ch.deadline`, in milliseconds; `high(int)` without
+  ## one.
+  if ch.deadline == default(MonoTime):
+    return high(int)
+  int((ch.deadline - getMonoTime()).inMilliseconds)
+
 proc request(ch: ClickHouse; query: string;
              params: openArray[(string, string)]; body: string;
              multipart: MultipartData = nil): string =
@@ -85,8 +120,17 @@ proc request(ch: ClickHouse; query: string;
     fields.add(("database", ch.database))
   for (name, value) in params:
     fields.add((name, value))
+  if ch.cancelOnClientClose:
+    fields.add(("cancel_http_readonly_queries_on_client_close", "1"))
   let url = ch.endpoint & "/?" & encodeQuery(fields)
-  var client = newHttpClient(timeout = 120_000)
+  var timeout =
+    if ch.timeoutMillis > 0: ch.timeoutMillis else: defaultTimeoutMillis
+  let left = ch.remainingMillis()
+  if left <= 0:
+    raise newException(ClickHouseError,
+      "the request's deadline passed before ClickHouse was asked")
+  timeout = min(timeout, left)
+  var client = newHttpClient(timeout = timeout)
   defer: client.close()
   client.headers = newHttpHeaders({
     "X-ClickHouse-User": ch.user,

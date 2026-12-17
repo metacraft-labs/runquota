@@ -40,6 +40,9 @@ type
     body*: string
     failure*: string
       ## Why no hub answered, or what curl said.
+    retryAfterSeconds*: int
+      ## The answer's `Retry-After` in seconds (RFC 9110, 10.2.3); 0 when it
+      ## has none, gives a date, or this curl cannot report it.
 
 proc isLoopbackHttp*(url: string): bool =
   ## `http://` to a loopback address, without user information: the only
@@ -74,6 +77,11 @@ proc readTokenFile*(path, what, hint: string; token: var string;
     return false
   true
 
+const retryMarker = "--runquota-retry-after:"
+  ## What `--write-out` prints before the `Retry-After` header's value
+  ## (`%header{retry-after}`, curl 7.84 and later). A curl that does not
+  ## know the variable prints something that is not a number there, which
+  ## reads as no header.
 const statusMarker = "--runquota-http-status:"
   ## What `--write-out` prints after the body, then the HTTP status; the
   ## last occurrence is curl's. No control character in it: it travels on
@@ -87,7 +95,8 @@ proc curlArguments*(url: string; timeoutSeconds: int; caFile = "";
   ## https://curl.se/docs/manpage.html
   result = @["-q", "--silent", "--show-error", "--max-time",
     $timeoutSeconds, "--proto", "=https,http", "--header", "@-",
-    "--write-out", statusMarker & "%{http_code}"]
+    "--write-out", retryMarker & "%header{retry-after}" & statusMarker &
+      "%{http_code}"]
   if isLoopbackHttp(url):
     result.add(["--noproxy", "*"])
   if caFile.len > 0:
@@ -209,8 +218,18 @@ proc fleetRequest*(url: string; headers: openArray[string];
       status = parseInt(output[at + statusMarker.len .. ^1].strip())
     except ValueError:
       return FleetReply(failure: "curl reported no HTTP status")
+    # The retry marker is the last one before the status marker.
+    let retryAt = output.rfind(retryMarker, last = at)
+    var retryAfter = 0
+    if retryAt >= 0:
+      try:
+        retryAfter = max(0, parseInt(output[retryAt + retryMarker.len ..< at].
+          strip()))
+      except ValueError:
+        retryAfter = 0
     FleetReply(reached: status != 0, httpStatus: status,
-      body: output[0 ..< at],
+      body: output[0 ..< (if retryAt >= 0: retryAt else: at)],
+      retryAfterSeconds: retryAfter,
       failure: if status == 0: "the hub did not answer" else: "")
   finally:
     process.close()

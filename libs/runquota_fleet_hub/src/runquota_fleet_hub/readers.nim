@@ -83,10 +83,12 @@ proc sameDigest(a, b: string): bool =
   diff == 0
 
 proc isReaderTokenForm*(bearer: string): bool =
-  ## Whether `bearer` has a reader token's form: the prefix and 64 hex
-  ## digits. Only a value of that form is hashed.
+  ## Whether `bearer` has a reader token's form: the prefix and 64
+  ## lowercase hex digits, as `newReaderToken` writes them. Only a value of
+  ## that form is hashed.
   bearer.startsWith(readerTokenPrefix) and
-    bearer.len == readerTokenPrefix.len + 64
+    bearer.len == readerTokenPrefix.len + 64 and
+    isLowerHex(bearer[readerTokenPrefix.len .. ^1])
 
 proc authenticateReader*(registry: ReaderRegistry; bearer: string):
     Option[Reader] =
@@ -98,6 +100,13 @@ proc authenticateReader*(registry: ReaderRegistry; bearer: string):
     if not reader.removed and sameDigest(presented, reader.tokenSha256):
       return some(reader)
   none(Reader)
+
+proc activeTokenDigests*(registry: ReaderRegistry): seq[string] =
+  ## The SHA-256 of every reader token not removed: what the hub's read
+  ## workers seed their known readers with (`read_workers`).
+  for reader in registry.readers:
+    if not reader.removed:
+      result.add(reader.tokenSha256)
 
 proc newReaderToken(): string =
   var raw: array[32, byte]

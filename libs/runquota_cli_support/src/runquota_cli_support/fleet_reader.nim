@@ -25,7 +25,7 @@
 ## `daemon-unreachable` worded for the hub; a `401` or `403` is `denied`;
 ## both exit 4, an instrument that is not working, never an empty result.
 
-import std/[json, os, strutils, tables, uri]
+import std/[json, os, strutils, tables, times, uri]
 
 import runquota_core
 import runquota_daemon/host_config
@@ -81,12 +81,42 @@ proc readReaderToken*(path: string; token: var string;
   readTokenFile(path, "reader token", "ask the hub's operator for one " &
     "(runquota-hubd readers add NAME)", token, error)
 
+const
+  busyRetryBudgetMillis* = 30_000
+    ## How long `fleetGet` keeps asking a hub that answers `refused-busy`.
+  maxBusyWaitSeconds = 10
+    ## The longest `Retry-After` honoured at once.
+
+proc isRefusedBusy*(reply: FleetReply): bool =
+  ## Whether the hub refused the read only because it was answering as many
+  ## reads as it takes at once (`503 refused-busy`).
+  if not reply.reached or reply.httpStatus != 503:
+    return false
+  try: parseJson(reply.body){"outcome"}.getStr("") == "refused-busy"
+  except CatchableError: false
+
 proc fleetGet*(hub, route: string; params: openArray[(string, string)];
-               token: string): FleetReply =
-  ## One GET of the read API (`fleet_http.fleetRequest`).
+               token: string;
+               retryBudgetMillis = busyRetryBudgetMillis): FleetReply =
+  ## One GET of the read API (`fleet_http.fleetRequest`). A BUSY HUB IS
+  ## ASKED AGAIN: the hub refuses a read beyond the few it answers at once
+  ## with `503 refused-busy` and a `Retry-After`, rather than queueing it,
+  ## so the read is sent again after that many seconds (1 when absent, at
+  ## most `maxBusyWaitSeconds`) for as long as `retryBudgetMillis` allows,
+  ## 30 s by default. Then the last answer is returned as it came, and the
+  ## caller reports it as it reports any unavailable hub (exit 4).
   let url = hub & route & (if params.len > 0: "?" & encodeQuery(params)
     else: "")
-  fleetRequest(url, ["Authorization: Bearer " & token])
+  let started = epochTime()
+  while true:
+    result = fleetRequest(url, ["Authorization: Bearer " & token])
+    if not result.isRefusedBusy:
+      return
+    let wait = clamp(result.retryAfterSeconds, 1, maxBusyWaitSeconds)
+    let spent = int((epochTime() - started) * 1000)
+    if spent + wait * 1000 > retryBudgetMillis:
+      return
+    sleep(wait * 1000)
 
 proc fleetOptionsProblem*(options: StatsOptions): string =
   ## A value the hub would refuse as `refused-parameter`, found before

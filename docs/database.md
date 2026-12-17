@@ -1612,6 +1612,14 @@ on a usage or input error. It prints a markdown comment beginning
 `<!-- runquota-bench:<suite>:<runner os> -->`, which the workflow finds
 and updates. `history` prints each approved class's records, newest first.
 
+A busy hub refuses a benchmark read at once rather than queueing it, as it
+does a stats read: it answers a few reads at a time, at most two for one
+token and at most two OIDC-token reads in all, and answers the rest `503
+refused-busy` with a `Retry-After`. `compare` and `history` wait that long and
+ask again, for up to 30 seconds, then report the comparison as unavailable
+(exit 4). A busy hub still accepts what hosts ship: reads never hold up
+ingest.
+
 ## State-boundary requirements
 
 Any persistent RunQuota state must document schema ownership, migrations, backup,

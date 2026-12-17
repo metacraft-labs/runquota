@@ -27,7 +27,24 @@
 ## ONE WRITER. Requests are handled on one event loop and every handler runs
 ## to its end without yielding, so one ingest runs at a time for the whole
 ## hub (why: ONE WRITER in `ingest`). A scrape of `/metrics` waits for an
-## ingest in progress.
+## ingest in progress. The read workers (below) write one thing: GitHub's
+## keys, fetched when a benchmark read finds them due, an idempotent write
+## to `oidc_keys` that ingest makes too.
+##
+## READS NEVER HOLD THE LOOP. The read routes, the stats reads and the
+## benchmark reads, are answered by a fixed pool of
+## `read_workers.readWorkers` worker threads, so an ingest never waits on a
+## read. At most that many reads are in flight for the hub and at most
+## `read_workers.readsPerReader` for one bearer; within that, OIDC
+## benchmark reads hold at most `read_workers.oidcReads` workers and
+## bearers not known to be a reader's at most
+## `read_workers.unverifiedReads`. A read over any of these is refused at
+## once, `503 refused-busy` with a `Retry-After`, and never queued. A read
+## has a deadline of `read_workers.readDeadlineMillis`, past which it is
+## `503 failed`. On the loop a read is only read, refused when its bearer
+## has no token's form, admitted or refused, and answered
+## (`read_workers`). The hub listens only once the workers have read the
+## registry's reader tokens, so a reader is known from the first request.
 ##
 ## THE COMPRESSED LIMIT AT THE SOCKET. The hub reads its requests itself
 ## (`readHead`, `readBody`), bounded, rather than with `std/asynchttpserver`, whose
@@ -67,6 +84,7 @@ import ./consent
 import ./ddl
 import ./durability
 import ./read_api
+import ./read_workers
 import ./readers
 import ./registry
 import ./service
@@ -353,6 +371,9 @@ proc writeResponse(client: AsyncSocket; response: HubResponse) {.async.} =
     reasonPhrase(response.status) & "\r\n"
   if response.contentType.len > 0:
     head.add("Content-Type: " & response.contentType & "\r\n")
+  if response.retryAfterSeconds > 0:
+    # RFC 9110, 10.2.3: a delay in seconds.
+    head.add("Retry-After: " & $response.retryAfterSeconds & "\r\n")
   head.add("Content-Length: " & $response.body.len & "\r\n" &
     "Connection: close\r\n\r\n")
   await client.send(head & response.body)
@@ -413,7 +434,11 @@ proc serveHub*(service: ref HubService; host: string; port: Port;
   ## per connection; `announce` is called with the bound address once the
   ## socket listens. Requests are READ concurrently, at most
   ## `maxConnections` at once, and HANDLED one at a time: `route` runs to
-  ## its end without yielding.
+  ## its end without yielding. The read routes are the exception: their
+  ## work runs on the read workers (`read_workers`), and the connection
+  ## awaits the answer while the loop serves others.
+  let reads = startReadPool(service.ch)
+  discard await reads.seeded
   let server = newAsyncSocket()
   server.setSockOpt(OptReuseAddr, true)
   server.bindAddr(port, host)
@@ -456,8 +481,18 @@ proc serveHub*(service: ref HubService; host: string; port: Port;
           return
         request.body = data
         var response: HubResponse
-        {.cast(gcsafe).}:
-          response = route(service[], request)
+        if (request.path in readRoutes or request.path in benchRoutes) and
+            request.httpMethod == "GET":
+          var now = 0'i64
+          {.cast(gcsafe).}:
+            now = service.now()
+          let outcome = await reads.read(request.path, request.query,
+            request.header("Authorization"), service.bench, now)
+          {.cast(gcsafe).}:
+            response = service[].readResponse(request.path, outcome)
+        else:
+          {.cast(gcsafe).}:
+            response = route(service[], request)
         await client.writeResponse(response)
       else:
         await client.writeResponse(refusal)

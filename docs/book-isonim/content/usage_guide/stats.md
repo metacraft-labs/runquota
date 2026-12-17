@@ -230,3 +230,10 @@ command line.
 answered, that no token is configured, or that the hub's answer could not be
 read. `denied` (exit 4) means that the hub refused your token. Neither is ever
 an empty result.
+
+**A busy hub refuses at once, and `runquota` asks again.** The hub answers a
+few reads at a time, and at most two of any one reader's at once. A read beyond
+that is not queued: the hub answers it at once with HTTP 503 `refused-busy` and
+a `Retry-After`. `runquota stats --fleet` waits that long and asks again, for
+up to 30 seconds, and then reports the hub as `hub-unreachable`. A busy hub
+still accepts what hosts ship: reads never hold up ingest.

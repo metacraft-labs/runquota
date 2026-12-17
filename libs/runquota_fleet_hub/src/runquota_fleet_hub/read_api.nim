@@ -30,8 +30,8 @@
 ## typed `{name:Type}` parameter would be safe from injection but ClickHouse
 ## logs it, substituted, in `system.query_log`, where a shipped stats key or
 ## repository must not survive. Only the limit, a number this module
-## parsed, is a parameter. Every read runs with `readonly = 1`, a time limit
-## and a row limit.
+## parsed, is a parameter. Every read is sent read-only
+## (`clickhouse.readOnlyParam`) and runs with a time limit and a row limit.
 ##
 ## LISTS COME BACK HEX-ENCODED, element by element: a host id or hardware id
 ## is a value a host shipped, and joining such values with a separator would
@@ -100,6 +100,9 @@ type
       ## For a `503`, what failed, for the operator and the tests; never
       ## sent to the reader. ClickHouse's message can quote a statement but
       ## no request value, since none is in a statement.
+    retryAfterSeconds*: int
+      ## For a `503 refused-busy` (`read_workers`), the `Retry-After` the
+      ## answer carries; 0 for none.
 
 proc refuse(status: int; reason, detail: string): ReadOutcome =
   ReadOutcome(status: status, reason: reason, detail: detail)
@@ -172,22 +175,32 @@ proc parseReadQuery*(route, query: string; request: var ReadRequest;
       return false
   true
 
-proc bearerOf(authorization: string): string =
+proc bearerOf*(authorization: string): string =
+  ## The token of a `Bearer` `Authorization` value; "" for any other.
   const scheme = "Bearer "
   if authorization.startsWith(scheme): authorization[scheme.len .. ^1].strip()
   else: ""
+
+proc refuseBearerForm*(authorization: string): ReadOutcome =
+  ## The refusal of an `authorization` that carries no token of either
+  ## form; status 0 when it carries one. Reads nothing, so the hub can
+  ## refuse such a request on its event loop (`read_workers`), and a request
+  ## without a token costs the hub no query.
+  let bearer = bearerOf(authorization)
+  if bearer.len == 0:
+    return refuse(401, refusedUnauthenticated, "no bearer token")
+  if not isReaderTokenForm(bearer) and not isHostTokenForm(bearer):
+    return refuse(401, refusedUnauthenticated, "unknown token")
+  ReadOutcome(status: 0)
 
 proc authorizeRead*(ch: ClickHouse; authorization: string): ReadOutcome =
   ## Whether `authorization` carries a reader token: status 200 when it
   ## does. A host's token is refused as one, since host tokens are
   ## never reader tokens; anything else is an unknown token.
+  let malformed = refuseBearerForm(authorization)
+  if malformed.status != 0:
+    return malformed
   let bearer = bearerOf(authorization)
-  if bearer.len == 0:
-    return refuse(401, refusedUnauthenticated, "no bearer token")
-  # A bearer of neither token's form is refused before anything is read,
-  # so a request without a token costs the hub no query.
-  if not isReaderTokenForm(bearer) and not isHostTokenForm(bearer):
-    return refuse(401, refusedUnauthenticated, "unknown token")
   if ch.loadReaders().authenticateReader(bearer).isSome:
     return ReadOutcome(status: 200, reason: "ok")
   if ch.loadRegistry().authenticate(bearer).isSome:
@@ -239,7 +252,7 @@ proc intOut(expression: string): string =
   "if(isNull(" & expression & "), 'N', concat('i', toString(" &
     "assumeNotNull(" & expression & "))))"
 
-const readSettings = " SETTINGS readonly = 1, max_execution_time = " &
+const readSettings = " SETTINGS max_execution_time = " &
   $readTimeoutSeconds & ", result_overflow_mode = 'throw'"
   ## The row limit is sent beside these as an HTTP-interface setting
   ## (`run`): ClickHouse takes no query parameter inside SETTINGS.
@@ -334,7 +347,7 @@ proc run(ch: ClickHouse; statement: string; filter: string;
   ## One read. `max_result_rows` is a second bound behind each statement's
   ## own LIMIT: a statement that lost its LIMIT fails rather than answers
   ## without one.
-  ch.selectWithExternal(statement, [("param_limit", $limit),
+  ch.selectWithExternal(statement, [readOnlyParam, ("param_limit", $limit),
     ("max_result_rows", $limit)], "filter",
     [("name", "String"), ("value", "String")], filter)
 

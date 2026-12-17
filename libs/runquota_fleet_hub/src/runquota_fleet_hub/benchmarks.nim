@@ -34,8 +34,8 @@
 ## NO SHIPPED VALUE IN A STATEMENT'S TEXT (`clickhouse.nim`): rows go in
 ## as RowBinary, and the replay check sends its keys as an external table.
 
-import std/[base64, json, options, os, osproc, sets, streams, strutils, tables,
-  tempfiles]
+import std/[atomics, base64, json, monotimes, options, os, osproc, sets,
+  streams, strutils, tables, tempfiles]
 
 import runquota_core/identity_ids
 import runquota_core/jwt
@@ -130,11 +130,14 @@ type
     repositoryId*, canonicalRemote*: string
     mainlineRefs*, workflows*: seq[string]
 
-var lastKeyFetchOk = false
+var lastKeyFetchOk: Atomic[bool]
   ## Whether that fetch succeeded.
-var lastKeyFetchAttempt = 0'i64
+var lastKeyFetchAttempt: Atomic[int64]
   ## When the keys were last fetched, successfully or not: the rate bound
-  ## of an unknown `kid`. The hub ingests one artifact at a time.
+  ## of an unknown `kid`. ATOMIC because two threads ask: ingest on the
+  ## hub's event loop, and benchmark reads on its read workers
+  ## (`read_workers`). `currentKeys` claims a fetch by compare-and-swap, so
+  ## of everyone who finds one due in the same minute, one fetches.
 
 # ---------------------------------------------------------------------------
 # The artifact's records
@@ -254,16 +257,20 @@ proc fetchKeys*(ch: ClickHouse; settings: BenchSettings;
   ## Fetches GitHub's keys and records each RSA key as published now: ""
   ## or why not. A key no longer published keeps its last time
   ## (`keyGraceMillis`).
-  lastKeyFetchAttempt = nowUnixMillis
-  lastKeyFetchOk = false
+  lastKeyFetchAttempt.store(nowUnixMillis)
+  lastKeyFetchOk.store(false)
   let curl = findExe("curl")
   if curl.len == 0:
     return "no curl on PATH"
   let url = if settings.jwksUrl.len > 0: settings.jwksUrl else: githubJwksUrl
+  # Within a read's deadline when `ch` carries one (`read_workers`).
+  let seconds = min(30, ch.remainingMillis() div 1000)
+  if seconds < 1:
+    return "no time is left to fetch the keys"
   var body = ""
   try:
     let p = startProcess(curl, args = ["-q", "--silent", "--show-error",
-      "--fail", "--max-time", "30", "--proto", "=https,file", "--", url],
+      "--fail", "--max-time", $seconds, "--proto", "=https,file", "--", url],
       options = {poStdErrToStdOut})
     body = p.outputStream.readAll()
     let code = p.waitForExit()
@@ -296,9 +303,18 @@ proc fetchKeys*(ch: ClickHouse; settings: BenchSettings;
     return "the keys are not the JWKS JSON GitHub publishes"
   if count == 0:
     return "the JWKS holds no RSA key"
-  ch.insertRowBinary("oidc_keys", ["kid", "modulus", "exponent",
+  # Stored whatever is left of a read's deadline: the fetch succeeded and
+  # this minute's fetch is claimed, so dropping the keys now would leave
+  # every read refused until the next minute. A worker's write, the one a
+  # read makes (`read_workers`), is idempotent: `oidc_keys` keeps the
+  # newest sighting of each `kid`.
+  var store = ch
+  store.deadline = default(MonoTime)
+  store.timeoutMillis = 0
+  store.cancelOnClientClose = false
+  store.insertRowBinary("oidc_keys", ["kid", "modulus", "exponent",
     "seen_at_unix_millis"], w.buf)
-  lastKeyFetchOk = true
+  lastKeyFetchOk.store(true)
   ""
 
 proc currentKeys*(ch: ClickHouse; settings: BenchSettings;
@@ -314,12 +330,16 @@ proc currentKeys*(ch: ClickHouse; settings: BenchSettings;
       unknown = true
   let due = nowUnixMillis - result.newestUnixMillis >= keyRefreshMillis or
     unknown
-  if due and nowUnixMillis - lastKeyFetchAttempt >= unknownKeyRefreshMillis:
-    if ch.fetchKeys(settings, nowUnixMillis).len == 0:
-      result = ch.loadKeys()
+  if due:
+    var last = lastKeyFetchAttempt.load()
+    if nowUnixMillis - last >= unknownKeyRefreshMillis and
+        lastKeyFetchAttempt.compareExchange(last, nowUnixMillis):
+      if ch.fetchKeys(settings, nowUnixMillis).len == 0:
+        result = ch.loadKeys()
   result.decided = true
   for kid in kids:
-    if kid.len > 0 and not result.keys.hasKey(kid) and not lastKeyFetchOk:
+    if kid.len > 0 and not result.keys.hasKey(kid) and
+        not lastKeyFetchOk.load():
       result.decided = false
 
 proc derLength(n: int): string =

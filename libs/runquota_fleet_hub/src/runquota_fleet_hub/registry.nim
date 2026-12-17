@@ -294,15 +294,22 @@ proc sameDigest(a, b: string): bool =
     diff = diff or (ord(a[i]) xor ord(b[i]))
   diff == 0
 
+proc isLowerHex*(text: string): bool =
+  ## Whether `text` is lowercase hexadecimal digits only, as a token is
+  ## written (`newToken`); false for "".
+  text.len > 0 and text.allCharsInSet({'0' .. '9', 'a' .. 'f'})
+
 proc isHostTokenForm*(bearer: string): bool =
-  ## Whether `bearer` has a host token's form: the prefix and 64 hex digits.
-  bearer.startsWith(tokenPrefix) and bearer.len == tokenPrefix.len + 64
+  ## Whether `bearer` has a host token's form: the prefix and 64 lowercase
+  ## hex digits. A made-up value of another form is refused unread.
+  bearer.startsWith(tokenPrefix) and bearer.len == tokenPrefix.len + 64 and
+    isLowerHex(bearer[tokenPrefix.len .. ^1])
 
 proc authenticate*(registry: HostRegistry; bearer: string):
     Option[RegisteredHost] =
   ## The host whose token `bearer` is, if any. Only a value of the token's
   ## form is hashed, so a stored hash presented as a token never matches.
-  if not bearer.startsWith(tokenPrefix) or bearer.len != tokenPrefix.len + 64:
+  if not isHostTokenForm(bearer):
     return none(RegisteredHost)
   let presented = sha256Hex(bearer)
   for host in registry.hosts:

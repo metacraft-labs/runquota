@@ -7,7 +7,9 @@
 ## ONE WRITER. `handleIngest` takes the service `var` and runs to the end:
 ## the caller runs one at a time for the whole hub (why: ONE WRITER in
 ## `ingest`). `runquota-hubd` calls it from its one event loop, which never
-## runs two handlers at once.
+## runs two handlers at once. The read routes' ClickHouse work runs off that
+## loop, on the read workers (`read_workers`); only their counting
+## (`readResponse`) runs on it.
 ##
 ## WHAT IS RECORDED. Every artifact from an authenticated host is recorded
 ## in `ingest_batches` with its outcome, refused or accepted, except when
@@ -50,6 +52,8 @@ type
     status*: int
     contentType*: string
     body*: string
+    retryAfterSeconds*: int
+      ## Sent as `Retry-After` when above 0: a read refused as busy.
 
   HubMetrics = object
     batches: Table[(string, string), int64]
@@ -360,30 +364,37 @@ proc handleMetrics*(service: HubService): HubResponse =
   HubResponse(status: 200, contentType: "text/plain; version=0.0.4",
     body: lines.join("\n") & "\n")
 
-proc handleBenchReadRequest*(service: var HubService; route, query,
-                             authorization: string): HubResponse =
-  ## A benchmark read (`bench_read.handleBenchRead`), counted in `/metrics`
-  ## like the other reads.
-  let outcome = service.ch.handleBenchRead(route, query, authorization,
-    service.bench, service.now())
+proc readResponse*(service: var HubService; route: string;
+                   outcome: ReadOutcome): HubResponse =
+  ## The answer to a read route, counted in `/metrics` by route and outcome.
+  ## A refusal's body names its reason and, for a parameter, which one;
+  ## never a value the request carried. `runquota-hubd` gets `outcome` from
+  ## its read workers (`read_workers`), so it calls this on its event loop,
+  ## where the counters live.
   service.metrics.reads.mgetOrPut((route, outcome.reason), 0) += 1
   if outcome.status == 200:
     HubResponse(status: 200, contentType: "application/json",
       body: outcome.body)
   else:
-    jsonResponse(outcome.status, %*{"outcome": outcome.reason,
+    var response = jsonResponse(outcome.status, %*{"outcome": outcome.reason,
       "detail": outcome.detail})
+    response.retryAfterSeconds = outcome.retryAfterSeconds
+    response
 
 proc handleReadRequest*(service: var HubService; route, query,
                         authorization: string): HubResponse =
-  ## A read route (`read_api.handleRead`), counted in `/metrics` by route
-  ## and outcome. A refusal's body names its reason and, for a parameter,
-  ## which one; never a value the request carried.
-  let outcome = service.ch.handleRead(route, query, authorization)
-  service.metrics.reads.mgetOrPut((route, outcome.reason), 0) += 1
-  if outcome.status == 200:
-    HubResponse(status: 200, contentType: "application/json",
-      body: outcome.body)
-  else:
-    jsonResponse(outcome.status, %*{"outcome": outcome.reason,
-      "detail": outcome.detail})
+  ## A read route (`read_api.handleRead`) answered on the calling thread,
+  ## then counted (`readResponse`). For library use and the tests;
+  ## `runquota-hubd` answers reads on its read workers instead, so that
+  ## none waits on ClickHouse on the event loop.
+  service.readResponse(route,
+    service.ch.handleRead(route, query, authorization))
+
+proc handleBenchReadRequest*(service: var HubService; route, query,
+                             authorization: string): HubResponse =
+  ## A benchmark read (`bench_read.handleBenchRead`) answered on the
+  ## calling thread, then counted like the other reads (`readResponse`).
+  ## For library use and the tests; `runquota-hubd` answers benchmark reads
+  ## on its read workers too.
+  service.readResponse(route, service.ch.handleBenchRead(route, query,
+    authorization, service.bench, service.now()))
