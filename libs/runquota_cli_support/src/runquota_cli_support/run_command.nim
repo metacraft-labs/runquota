@@ -3,7 +3,7 @@
 ##
 ##   runquota run [--width MIN[:PREF]] [--mem SIZE] [--stats-key KEY]
 ##                [--expect-mem SIZE] [--state-dependent-peak]
-##                [--adapter NAME] [--cap] [--verbose]
+##                [--adapter NAME] [--cap] [--lane NAME] [--verbose]
 ##                -- COMMAND [ARG...]
 ##
 ## This is the bridge for build tools that have no RunQuota client of
@@ -68,6 +68,18 @@
 ## is reported on stderr: refusing would make `--cap` unusable in a command
 ## line shared across operating systems, and the gap is in the capability
 ## record.
+##
+## LANE. `--lane NAME` puts the step in session group NAME, its lane: a
+## group named for a line of work, whose priority agents set. It is
+## `RUNQUOTA_SESSION=NAME` for this step and everything below it: set in
+## this process's environment before anything connects, so the session
+## registers in the lane and the command, and the RunQuota clients it starts,
+## inherit it. It replaces an inherited `RUNQUOTA_SESSION`; the group's
+## priority and cache deadline follow the usual rules (the environment's,
+## applied only by the session that creates the group). A step started as its
+## own service unit inherits none of its agent's environment, and without a
+## lane it lands in the owner's `interactive` group. A name the group rule
+## refuses is a bad argument, refused before anything starts.
 ##
 ## NESTED. Started under a parent lease (`RUNQUOTA_PARENT_LEASE`, which a
 ## supervising client exports to the tree it launches), the lease is a
@@ -149,6 +161,9 @@ type
       ## `--state-dependent-peak`: the command's peak depends on state it
       ## does not name; its lease gets no learned memory cap (STATE-DEPENDENT
       ## PEAK above).
+    lane*: string
+      ## `--lane NAME`: the session group this step runs in, or "" to keep
+      ## the inherited `RUNQUOTA_SESSION` (LANE above).
     verbose*: bool
     listAdapters*: bool
     command*: seq[string]
@@ -334,6 +349,19 @@ proc parseRunArgs*(args: seq[string]; options: var RunOptions;
     of "--state-dependent-peak":
       options.stateDependentPeak = true
       inc i
+    of "--lane":
+      # THE GROUP-NAME RULE, checked here rather than at registration: a
+      # name the daemon would refuse must stop the step before its command
+      # starts, with the reason, and not after a connect.
+      if i + 1 >= args.len:
+        error = "--lane needs a session group name"
+        return false
+      let problem = sessionGroupNameProblem(args[i + 1])
+      if problem.len > 0:
+        error = "--lane: " & problem
+        return false
+      options.lane = args[i + 1]
+      i += 2
     of "--verbose", "-v":
       options.verbose = true
       inc i
@@ -349,7 +377,7 @@ proc parseRunArgs*(args: seq[string]; options: var RunOptions;
     error = "missing command; usage: runquota run [--width MIN[:PREF]] " &
       "[--mem SIZE] [--stats-key KEY] [--expect-mem SIZE] " &
       "[--state-dependent-peak] [--io-class CLASS] [--adapter NAME] " &
-      "-- COMMAND [ARG...]"
+      "[--lane NAME] -- COMMAND [ARG...]"
     return false
   true
 
@@ -574,6 +602,11 @@ proc runRun*(args: seq[string];
   if options.listAdapters:
     echo renderAdapterList()
     return 0
+  # THE LANE IS SET BEFORE ANYTHING CONNECTS OR STARTS (LANE above): every
+  # path below -- a session registered here, a sub-lease under a parent or a
+  # bridge, the unleased fallback -- then runs the command with it.
+  if options.lane.len > 0:
+    putEnv(SessionGroupEnvVar, options.lane)
   let statsKey =
     if options.statsKey.len > 0: options.statsKey
     else: deriveStatsKey(options.command, getCurrentDir())
