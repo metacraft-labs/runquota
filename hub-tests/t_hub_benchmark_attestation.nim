@@ -100,7 +100,8 @@ suite "benchmark records at the hub":
     let bench = BenchSettings(githubOwnerId: Owner,
       jwksUrl: "file://" & dir / "jwks.json")
     check db.addBenchRepository(RepoId, "https://github.com/o/bench-repo",
-      @["refs/heads/dev"], @[], Now) == ""
+      @["refs/heads/dev"], @["o/bench-repo/.github/workflows/b.yml@refs/heads/dev"],
+      Now) == ""
 
     let store = openObservationStore(dir / "store.sqlite")
     require store.captureEnabled

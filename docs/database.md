@@ -1581,7 +1581,7 @@ with the `openssl` binary: the signature (RS256), the issuer, the audience
 naming the record's own host (which the hub has bound to the shipping
 credential), the organisation (`--github-owner-id`), a repository the
 operator registered (`runquota-hubd bench repos add <github-repository-id>
-<remote> --mainline REF`) whose chain id is the record's, the commit, a
+<remote> --mainline REF --workflow REF`) whose chain id is the record's, the commit, a
 self-hosted runner, the times, and that neither its `jti` nor its (run,
 attempt, suite) attested another record. A record that fails is kept
 unattested, with the reason. A record that is not an attested push leaves
@@ -1589,11 +1589,17 @@ the hub after 90 days. An owner's erasure removes their records and results
 like their runs.
 
 **Comparing.** A baseline is the median of the newest attested mainline
-pushes of the suite (the first attempt of each commit), from hosts the
-operator approved in the caller's hardware class: `runquota-hubd bench
+pushes of the suite. An attested mainline push is a token whose event is
+`push`, whose `ref` is one of the repository's `--mainline` refs and whose
+`job_workflow_ref` is one of its `--workflow` refs: the file that defines
+the job, at its ref, which for a job in a reusable workflow is the called
+file. A repository cannot be registered without at least one. A pull
+request can change the workflow it runs, but not these claims. The
+baseline counts the first attempt of each commit, from hosts the operator
+approved in the caller's hardware class: `runquota-hubd bench
 approve <fleet-name> <hardware-id>` prints the class the hardware projects
-to (its architecture, CPU model, cores, RAM rounded down to a power-of-two
-GiB, disk class, virtualization and CPU share group, never the kernel or
+to (its architecture, CPU model, cores, RAM rounded up to a whole GiB,
+disk class, virtualization and CPU share group, never the kernel or
 OS version), and records it when run again with `--class <id>`.
 
 ```text
