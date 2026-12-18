@@ -106,7 +106,7 @@
 
 import daemon_endpoint
 import private_broker_owner
-import std/[algorithm, atomics, cpuinfo, math, os, osproc, streams,
+import std/[algorithm, atomics, cpuinfo, math, monotimes, os, osproc, streams,
             strutils, sysrand, times, unittest]
 
 when defined(windows):
@@ -124,6 +124,7 @@ import pinned_cpu_pressure
 import scratch_root
 import unwinding_require
 import reasoned_skip
+import clock_span
 
 # ---------------------------------------------------------------------------
 # The synthetic load
@@ -568,6 +569,13 @@ const
     ## measured loss on this platform is between one in eight on a quiet
     ## host and a little over one in four while the rest of this suite is
     ## running. The allowance is roughly twice the worse of those.
+  clockBandLow = 0.95
+  clockBandHigh = 1.05
+    ## The capacity identity's band. A wall/monotonic split wider than it
+    ## is a guest that was not running while the wall clock advanced, and
+    ## a tick budget taken from the wall clock is not a measurement. Inside
+    ## the band the floor and the ceiling come from the monotonic clock,
+    ## which is the clock the sampler's sleep keeps.
 
 suite "ambient_load_attribution":
 
@@ -1200,6 +1208,7 @@ suite "ambient_load_attribution":
     # derived from: a sampler cannot have ticked more often than its
     # configured cadence allows in the time it has been alive.
     let daemonStartedAt = epochTime()
+    let daemonStartedMono = getMonoTime()
     let daemon = startProcess(daemonBinary,
       args = @["--socket", socketPath, "--observation-db", dbPath,
                "--host-identity-file", dir / "host-id",
@@ -1213,6 +1222,9 @@ suite "ambient_load_attribution":
     var rowsWhileRunning: seq[AmbientSampleRow] = @[]
     var ticksPossible = 0
     var eligibleTicks = 0
+    var clockSkips: seq[string] = @[]
+    var eligibleWall = 0'i64
+    var eligibleMono = 0'i64
     # The in-flight figures this test's client declares about its own lease
     # (over the socket write path). Held as constants so the daemon's
     # `self_*` can be asserted to
@@ -1248,6 +1260,7 @@ suite "ambient_load_attribution":
       # Taken AFTER the grant returned, so the daemon granted it no later
       # than this: a budget measured from here can only be an undercount.
       let leaseGrantedAt = epochTime()
+      let leaseGrantedMono = getMonoTime()
 
       # THE SOCKET WRITE PATH CLOSES THE ATTRIBUTION DEFERRAL, AND THIS IS
       # WHERE IT SHOWS.
@@ -1283,6 +1296,14 @@ suite "ambient_load_attribution":
       # sampler's first tick. What is left is what the window really
       # offered: 39 for a window of exactly `cadenceWindowMillis`.
       #
+      # THE ELAPSED TIME IS THE MONOTONIC CLOCK. `epochTime` is the wall
+      # clock, and a paused guest advances it while the sampler sleeps:
+      # a 10 s sleep then has a wall window near 22 s and `eligibleTicks`
+      # near 100, against the ~39 rows the monotonic window can contain.
+      # When the two clocks disagree by more than `clockBandLow` ..
+      # `clockBandHigh`, the case skips and names both deltas. When they
+      # agree, the budget below is `eligibleMono`.
+      #
       # IT USED TO BE MEASURED FROM THE PROCESS'S CREATION, and that mixed
       # two origins: `4 * defaultAmbientFlushSamples` was the closed ticks
       # of the window that starts at the GRANT, and the time from
@@ -1292,8 +1313,16 @@ suite "ambient_load_attribution":
       # went negative -- `eligible=-22` after a twelve-second start on a
       # loaded host, a figure no sampler could be held to or measured by.
       let storeReadAt = epochTime()
-      eligibleTicks = int((storeReadAt - leaseGrantedAt) * 1000.0 /
-        float(cadenceMillis)) - defaultAmbientFlushSamples - 1
+      let storeReadMono = getMonoTime()
+      eligibleWall = int64((storeReadAt - leaseGrantedAt) * 1000.0)
+      eligibleMono = (storeReadMono - leaseGrantedMono).inMilliseconds
+      let eligibleSplit = clockDiscontinuityReason(eligibleWall, eligibleMono,
+        clockBandLow, clockBandHigh)
+      if eligibleSplit.len > 0:
+        clockSkips.add("eligible window " & eligibleSplit)
+      if eligibleMono > 0:
+        eligibleTicks = int(float(eligibleMono) / float(cadenceMillis)) -
+          defaultAmbientFlushSamples - 1
       let store = openObservationStore(dbPath)
       check store.captureEnabled
       rowsWhileRunning = store.readAmbientSamples()
@@ -1302,8 +1331,14 @@ suite "ambient_load_attribution":
       # cadence before it reads anything, so this is an upper bound and not
       # an estimate; it is read after the rows so that it can only be
       # generous.
-      ticksPossible = int((epochTime() - daemonStartedAt) * 1000.0 /
-        float(cadenceMillis))
+      let lifeWall = int64((epochTime() - daemonStartedAt) * 1000.0)
+      let lifeMono = (getMonoTime() - daemonStartedMono).inMilliseconds
+      let lifeSplit = clockDiscontinuityReason(lifeWall, lifeMono,
+        clockBandLow, clockBandHigh)
+      if lifeSplit.len > 0:
+        clockSkips.add("lifetime window " & lifeSplit)
+      if lifeMono > 0:
+        ticksPossible = int(float(lifeMono) / float(cadenceMillis))
       check store.readExecutions().len == 0
       # One `runs` row, written at session registration. It is the only
       # thing the spine learned in this window.
@@ -1319,7 +1354,9 @@ suite "ambient_load_attribution":
       closePooledConnections()
       daemon.close()
 
-    # EVERY BOUND HERE IS DERIVED, none is a guess about the wall clock.
+    # EVERY BOUND HERE IS DERIVED from the monotonic clock, once the wall
+    # clock has been shown to agree with it. A wider split skips the case
+    # instead of judging the bounds.
     #
     # The floor is a fraction of `eligibleTicks` -- the ticks whose batch
     # had certainly closed and which a live lease could have let write --
@@ -1340,107 +1377,113 @@ suite "ambient_load_attribution":
       " floor=", max(eligibleTicks div cadenceLossAllowance,
         defaultAmbientFlushSamples + 1),
       " ticksPossible=", ticksPossible,
-      " window=", cadenceWindowMillis, "ms"
-    check eligibleTicks > defaultAmbientFlushSamples
-    check rowsWhileRunning.len >= eligibleTicks div cadenceLossAllowance
-    check rowsWhileRunning.len > defaultAmbientFlushSamples
-    check rowsWhileRunning.len <= ticksPossible
-    let hostIds = block:
-      var ids: seq[string] = @[]
+      " window=", cadenceWindowMillis, "ms",
+      " wallMs=", eligibleWall,
+      " monoMs=", eligibleMono
+    if clockSkips.len > 0 and testStatusIMPL != TestStatus.FAILED:
+      echo "  CAPABILITY: ", clockDiscontinuityReport(clockSkips)
+      skip()
+    if testStatusIMPL != TestStatus.SKIPPED:
+      check eligibleTicks > defaultAmbientFlushSamples
+      check rowsWhileRunning.len >= eligibleTicks div cadenceLossAllowance
+      check rowsWhileRunning.len > defaultAmbientFlushSamples
+      check rowsWhileRunning.len <= ticksPossible
+      let hostIds = block:
+        var ids: seq[string] = @[]
+        for row in rowsWhileRunning:
+          if row.hostId notin ids:
+            ids.add(row.hostId)
+        ids
+      check hostIds.len == 1
+      check isOpaqueId(hostIds[0], "host-")
+      check readFile(dir / "host-id").strip() == hostIds[0]
+
+      var previousAt = 0'i64
+      var gaps: seq[float] = @[]
+      # Rows are split at the instant the client's report was SENT, and the
+      # two halves carry opposite assertions.
+      #
+      # THE SPLIT IS NOT A HEDGE, it is the only honest way to state this: a
+      # sampler tick can fall between the lease being granted and the report
+      # arriving, and such a row has genuinely never been told anything. The
+      # ORIGINAL attribution assertion is what governs it, unchanged. Everything from
+      # a full cadence after the report onwards has been told, and must show
+      # it. `reportedAt + cadenceMillis` skips the one tick that may have
+      # been in flight across the send.
+      #
+      # AND THE "BEFORE" HALF IS A TOLERANCE, NOT AN ASSERTED HALF. The
+      # report is sent before the first eligible tick, so in practice it is
+      # EMPTY -- every observed run reports `before=0`. It is kept because
+      # a slower host could land a tick there and that row would be
+      # legitimately untold, not because it proves anything. Nothing here
+      # relies on it, and the attribution property it used to carry -- that a lease
+      # RESERVATION never becomes a measurement -- is carried instead by the
+      # exact equality in the "after" half below: `self` must be the sum of
+      # what was DECLARED to the bit, so a daemon that added the lease's
+      # requested 1000 milli-CPU / 256 MiB to it fails there. That is the
+      # mutation this split was checked against, and where it fails.
+      var rowsBeforeReport = 0
+      var rowsAfterReport = 0
       for row in rowsWhileRunning:
-        if row.hostId notin ids:
-          ids.add(row.hostId)
-      ids
-    check hostIds.len == 1
-    check isOpaqueId(hostIds[0], "host-")
-    check readFile(dir / "host-id").strip() == hostIds[0]
+        check row.sampledAtUnixMillis > previousAt
+        if previousAt > 0:
+          gaps.add(float(row.sampledAtUnixMillis - previousAt))
+        previousAt = row.sampledAtUnixMillis
+        check row.memAvailableBytes > 0
+        if row.sampledAtUnixMillis <= reportedAt:
+          # Nothing had reached the self columns yet, so everything the
+          # machine did is foreign. A lease RESERVATION is not a measurement
+          # and must not become one: the lease was granted before this row
+          # and its requested 1000 milli-CPU / 256 MiB appear nowhere.
+          inc rowsBeforeReport
+          check row.selfCpuPct == 0.0
+          check row.selfRssBytes == 0
+          check row.foreignCpuPct == row.cpuBusyPct
+        elif row.sampledAtUnixMillis > reportedAt + cadenceMillis:
+          # The protocol carries in-flight client figures, so `self_*`
+          # is the sum of what clients declared -- exactly, and nothing else.
+          inc rowsAfterReport
+          check row.selfCpuPct == reportedCpuPct
+          check row.selfRssBytes == int64(reportedRssBytes)
+          check row.foreignCpuPct == max(0.0, row.cpuBusyPct - reportedCpuPct)
+      # NON-VACUITY, and it is the whole reason the split is safe to make.
+      # "Every row after the report shows the declared figures" is trivially
+      # true of an empty set, and an empty set is exactly what a daemon that
+      # silently dropped the report would produce. The "after" half is
+      # therefore REQUIRED non-empty; the "before" half is not, for the
+      # reason given above, and claiming both were would be a claim this
+      # test does not make.
+      echo "  m13 self columns: before=", rowsBeforeReport,
+        " after=", rowsAfterReport, " of ", rowsWhileRunning.len
+      check rowsAfterReport > 0
+      # And the split loses AT MOST ONE ROW -- the single tick that may have
+      # been in flight while the report crossed the socket. A wider hole
+      # would mean rows escaping both assertions, which is how a split like
+      # this quietly becomes a way of not asserting anything.
+      check rowsWhileRunning.len - rowsBeforeReport - rowsAfterReport <= 1
+      # A FIXED cadence: the median gap is the configured interval, not a
+      # burst at shutdown and not a function of anything the daemon was asked
+      # to do.
+      #
+      # The gap count is an INVARIANT of the walk above -- one gap between
+      # each adjacent pair -- and not a second opinion about how many rows
+      # there were. It used to read `>= 4`, which restates
+      # `rowsWhileRunning.len >= 5` in different units and made one shortfall
+      # report itself as two independent failures. Stated as the invariant it
+      # instead catches a row whose instant is not a real one: `previousAt`
+      # only starts a gap once it has seen a positive timestamp, so a zero or
+      # negative `sampled_at` anywhere in the run drops a gap and shows up
+      # here.
+      check gaps.len == rowsWhileRunning.len - 1
+      let medianGap = median(gaps)
+      check medianGap >= float(cadenceMillis) * 0.8
+      check medianGap <= float(cadenceMillis) * 2.5
 
-    var previousAt = 0'i64
-    var gaps: seq[float] = @[]
-    # Rows are split at the instant the client's report was SENT, and the
-    # two halves carry opposite assertions.
-    #
-    # THE SPLIT IS NOT A HEDGE, it is the only honest way to state this: a
-    # sampler tick can fall between the lease being granted and the report
-    # arriving, and such a row has genuinely never been told anything. The
-    # ORIGINAL attribution assertion is what governs it, unchanged. Everything from
-    # a full cadence after the report onwards has been told, and must show
-    # it. `reportedAt + cadenceMillis` skips the one tick that may have
-    # been in flight across the send.
-    #
-    # AND THE "BEFORE" HALF IS A TOLERANCE, NOT AN ASSERTED HALF. The
-    # report is sent before the first eligible tick, so in practice it is
-    # EMPTY -- every observed run reports `before=0`. It is kept because
-    # a slower host could land a tick there and that row would be
-    # legitimately untold, not because it proves anything. Nothing here
-    # relies on it, and the attribution property it used to carry -- that a lease
-    # RESERVATION never becomes a measurement -- is carried instead by the
-    # exact equality in the "after" half below: `self` must be the sum of
-    # what was DECLARED to the bit, so a daemon that added the lease's
-    # requested 1000 milli-CPU / 256 MiB to it fails there. That is the
-    # mutation this split was checked against, and where it fails.
-    var rowsBeforeReport = 0
-    var rowsAfterReport = 0
-    for row in rowsWhileRunning:
-      check row.sampledAtUnixMillis > previousAt
-      if previousAt > 0:
-        gaps.add(float(row.sampledAtUnixMillis - previousAt))
-      previousAt = row.sampledAtUnixMillis
-      check row.memAvailableBytes > 0
-      if row.sampledAtUnixMillis <= reportedAt:
-        # Nothing had reached the self columns yet, so everything the
-        # machine did is foreign. A lease RESERVATION is not a measurement
-        # and must not become one: the lease was granted before this row
-        # and its requested 1000 milli-CPU / 256 MiB appear nowhere.
-        inc rowsBeforeReport
-        check row.selfCpuPct == 0.0
-        check row.selfRssBytes == 0
-        check row.foreignCpuPct == row.cpuBusyPct
-      elif row.sampledAtUnixMillis > reportedAt + cadenceMillis:
-        # The protocol carries in-flight client figures, so `self_*`
-        # is the sum of what clients declared -- exactly, and nothing else.
-        inc rowsAfterReport
-        check row.selfCpuPct == reportedCpuPct
-        check row.selfRssBytes == int64(reportedRssBytes)
-        check row.foreignCpuPct == max(0.0, row.cpuBusyPct - reportedCpuPct)
-    # NON-VACUITY, and it is the whole reason the split is safe to make.
-    # "Every row after the report shows the declared figures" is trivially
-    # true of an empty set, and an empty set is exactly what a daemon that
-    # silently dropped the report would produce. The "after" half is
-    # therefore REQUIRED non-empty; the "before" half is not, for the
-    # reason given above, and claiming both were would be a claim this
-    # test does not make.
-    echo "  m13 self columns: before=", rowsBeforeReport,
-      " after=", rowsAfterReport, " of ", rowsWhileRunning.len
-    check rowsAfterReport > 0
-    # And the split loses AT MOST ONE ROW -- the single tick that may have
-    # been in flight while the report crossed the socket. A wider hole
-    # would mean rows escaping both assertions, which is how a split like
-    # this quietly becomes a way of not asserting anything.
-    check rowsWhileRunning.len - rowsBeforeReport - rowsAfterReport <= 1
-    # A FIXED cadence: the median gap is the configured interval, not a
-    # burst at shutdown and not a function of anything the daemon was asked
-    # to do.
-    #
-    # The gap count is an INVARIANT of the walk above -- one gap between
-    # each adjacent pair -- and not a second opinion about how many rows
-    # there were. It used to read `>= 4`, which restates
-    # `rowsWhileRunning.len >= 5` in different units and made one shortfall
-    # report itself as two independent failures. Stated as the invariant it
-    # instead catches a row whose instant is not a real one: `previousAt`
-    # only starts a gap once it has seen a positive timestamp, so a zero or
-    # negative `sampled_at` anywhere in the run drops a gap and shows up
-    # here.
-    check gaps.len == rowsWhileRunning.len - 1
-    let medianGap = median(gaps)
-    check medianGap >= float(cadenceMillis) * 0.8
-    check medianGap <= float(cadenceMillis) * 2.5
-
-    # And the sampler stopped with the daemon.
-    let settled = openObservationStore(dbPath).readAmbientSamples()
-    sleep(cadenceMillis * 4)
-    check openObservationStore(dbPath).readAmbientSamples().len == settled.len
-    closePooledConnections(dbPath)
+      # And the sampler stopped with the daemon.
+      let settled = openObservationStore(dbPath).readAmbientSamples()
+      sleep(cadenceMillis * 4)
+      check openObservationStore(dbPath).readAmbientSamples().len == settled.len
+      closePooledConnections(dbPath)
 
   test "an idle daemon writes NO ambient rows, a leased one writes rows":
     let privateOwner = bindPrivateBrokerOwnerToCaller()
